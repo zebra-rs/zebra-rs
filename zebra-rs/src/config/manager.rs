@@ -393,6 +393,13 @@ pub struct ConfigManager {
     /// A copy says only what the one before it did not: the same
     /// CONFIG_DB has the same faults at every copy.
     config_db_said: RefCell<Vec<String>>,
+    /// The candidates of the sessions that have been in configure mode,
+    /// each out of here while a command of its session runs
+    /// (`config::private`).
+    pub candidates: RefCell<HashMap<super::session::SessionKey, super::private::SessionCandidate>>,
+    /// What the session whose command is running is to be told at its
+    /// `commit`; `None` when no session's command is.
+    pub session_notes: RefCell<Option<super::private::Notes>>,
     /// What the last commits produced, for `rollback`.
     pub history: CommitHistory,
     /// Who is being served now: the login name of the session whose
@@ -670,6 +677,8 @@ impl ConfigManager {
             config_db_left_out: RefCell::new(None),
             config_db_seen: Cell::new(None),
             config_db_said: RefCell::new(Vec::new()),
+            candidates: RefCell::new(HashMap::new()),
+            session_notes: RefCell::new(None),
             history: CommitHistory::default(),
             commit_user: RefCell::new(None),
             commit_comment: RefCell::new(None),
@@ -2846,7 +2855,29 @@ impl ConfigManager {
                 // asks zebra-rs for its running config before it writes
                 // anything, and would wait for a commit that waits for
                 // it.
-                match self.config_db_write_for(&req.mode, &req.input) {
+                //
+                // It is the session's own candidate that is committed,
+                // so the question is asked with that candidate in place
+                // (`config::private`), and only where there is a copy of
+                // CONFIG_DB to ask it of.
+                let write = if self.sonic_mirrored() {
+                    let entered = self.session_enter(req.session, &req.mode);
+                    let mut write = self.config_db_write_for(&req.mode, &req.input);
+                    // A commit that goes to the writer does not pass
+                    // through the `commit` command, which is where a
+                    // session is told, once, that another commit changed
+                    // a leaf it has edited.
+                    if matches!(write, ConfigDbWrite::Patch(_))
+                        && let Some(refusal) = self.commit_refusal()
+                    {
+                        write = ConfigDbWrite::Refused(refusal);
+                    }
+                    self.session_leave(entered);
+                    write
+                } else {
+                    ConfigDbWrite::No
+                };
+                match write {
                     ConfigDbWrite::No => {}
                     ConfigDbWrite::Refused(why) => {
                         resp.code = ExecCode::Show;
@@ -2871,15 +2902,9 @@ impl ConfigManager {
                         return;
                     }
                 }
-                match self.modes.get(&req.mode) {
-                    Some(mode) => {
-                        self.commit_user.replace(req.user);
-                        (resp.code, resp.output, resp.paths) = self.execute(mode, &req.input);
-                        self.commit_user.replace(None);
-                    }
-                    None => {
-                        resp.code = ExecCode::Nomatch;
-                    }
+                match self.execute_for(req.session, req.user, &req.mode, &req.input) {
+                    Some(reply) => (resp.code, resp.output, resp.paths) = reply,
+                    None => resp.code = ExecCode::Nomatch,
                 }
                 // Stamped after `execute` so a `commit` that changed
                 // the hostname reports the just-promoted value.
@@ -2900,9 +2925,24 @@ impl ConfigManager {
                     // CONFIG_DB has the change, and the commit is made
                     // here. The line is `commit`, as it was when it was
                     // parked for the writer.
+                    //
+                    // It is the commit of the session that typed it: of
+                    // that session's candidate, in its name, and
+                    // answered as its `commit` command answers.
                     (Ok(()), Some(mode)) => {
                         resp.code = ExecCode::Show;
-                        resp.output = self.commit_written().err().unwrap_or_default();
+                        let entered = self.session_enter(req.session, &req.mode);
+                        self.commit_user.replace(req.user.clone());
+                        resp.output = match self.commit_written() {
+                            Ok(()) => {
+                                // Typed by an operator: it confirms a
+                                // `commit confirmed`.
+                                self.confirm_commit();
+                                self.commit_note()
+                            }
+                            Err(why) => why,
+                        };
+                        self.commit_user.replace(None);
                         let candidate = self.store.candidate.borrow().clone();
                         let (_, _, state) = parse(
                             &req.input,
@@ -2911,6 +2951,7 @@ impl ConfigManager {
                             State::new(),
                         );
                         resp.paths = state.paths;
+                        self.session_leave(entered);
                     }
                     (Ok(()), None) => resp.code = ExecCode::Nomatch,
                 }
@@ -2921,8 +2962,10 @@ impl ConfigManager {
                 let mut resp = CompletionResponse::new();
                 match self.modes.get(&req.mode) {
                     Some(mode) => {
+                        let entered = self.session_enter(req.session, &req.mode);
                         (resp.code, resp.comps) =
                             self.completion(mode, &req.input, req.interactive).await;
+                        self.session_leave(entered);
                     }
                     None => {
                         resp.code = ExecCode::Nomatch;
@@ -2930,6 +2973,7 @@ impl ConfigManager {
                 }
                 let _ = req.resp.send(resp);
             }
+            Message::SessionEnd { key } => self.session_end(&key),
             Message::ConfirmTimeout { generation } => self.confirm_timeout(generation),
             Message::Deploy(req) => {
                 self.commit_user.replace(req.user);
