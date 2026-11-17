@@ -7,10 +7,11 @@ use super::check;
 use super::commands::Mode;
 use super::commands::{configure_mode_create, exec_mode_create, prettify_json};
 use super::configs::{carbon_copy, delete, set};
+use super::confirm::PendingConfirm;
 use super::cradle::spawn_cradle;
 use super::dhcpc::spawn_dhcpc;
 use super::files::load_config_file;
-use super::history::CommitHistory;
+use super::history::{CommitHistory, Origin};
 use super::isis::{despawn_isis, spawn_isis};
 use super::json::{DocError, json_read};
 use super::label_check;
@@ -394,6 +395,10 @@ pub struct ConfigManager {
     config_db_said: RefCell<Vec<String>>,
     /// What the last commits produced, for `rollback`.
     pub history: CommitHistory,
+    /// The `commit confirmed` awaiting its confirmation, if one is.
+    pub confirm: RefCell<Option<PendingConfirm>>,
+    /// The number of its timer, and of the next one after it.
+    pub confirm_generation: Cell<u64>,
     pub modes: HashMap<String, Mode>,
     pub tx: Sender<Message>,
     pub rx: Receiver<Message>,
@@ -661,6 +666,8 @@ impl ConfigManager {
             config_db_seen: Cell::new(None),
             config_db_said: RefCell::new(Vec::new()),
             history: CommitHistory::default(),
+            confirm: RefCell::new(None),
+            confirm_generation: Cell::new(0),
             tx,
             rx,
             cm_clients: RefCell::new(HashMap::new()),
@@ -1105,7 +1112,7 @@ impl ConfigManager {
     /// fails validation: mandatory nodes, the leaf value checks, or a label
     /// check it would newly break.
     pub fn commit_config(&self) -> anyhow::Result<()> {
-        self.commit(false, false)
+        self.commit(false, Origin::Commit)
     }
 
     /// Commit the startup config. As [`Self::commit_config`], except that a
@@ -1120,11 +1127,22 @@ impl ConfigManager {
     /// is not `startup`: a file that is missing, or sets nothing, is
     /// committed this way too.
     fn commit_startup_config(&self, from_file: bool) -> anyhow::Result<()> {
-        self.commit(true, from_file)
+        let origin = if from_file {
+            Origin::ConfigFile
+        } else {
+            Origin::Commit
+        };
+        self.commit(true, origin)
     }
 
-    fn commit(&self, startup: bool, from_file: bool) -> anyhow::Result<()> {
-        self.commit_as(startup, from_file, SonicChange::Refused, false)
+    /// Commit the candidate while the daemon runs, as a commit made by
+    /// `origin`.
+    pub(super) fn commit_as(&self, origin: Origin) -> anyhow::Result<()> {
+        self.commit(false, origin)
+    }
+
+    fn commit(&self, startup: bool, origin: Origin) -> anyhow::Result<()> {
+        self.commit_with(startup, origin, SonicChange::Refused, false)
     }
 
     /// Whether the commit of a candidate whose change of `sonic` is
@@ -1133,17 +1151,17 @@ impl ConfigManager {
     /// writer is, so that CONFIG_DB is not changed for a candidate that
     /// is then refused here ([`Self::config_db_write_for`]).
     fn commit_check(&self) -> anyhow::Result<()> {
-        self.commit_as(false, false, SonicChange::Written, true)
+        self.commit_with(false, Origin::Commit, SonicChange::Written, true)
     }
 
     /// Commit the candidate, or with `check_only` say whether it would
     /// be committed. `sonic` is how the commit stands to the copy of
     /// CONFIG_DB: said by the caller with each commit, since it is the
     /// one who knows whether CONFIG_DB has the change.
-    fn commit_as(
+    fn commit_with(
         &self,
         startup: bool,
-        from_file: bool,
+        origin: Origin,
         sonic: SonicChange,
         check_only: bool,
     ) -> anyhow::Result<()> {
@@ -1677,14 +1695,19 @@ impl ConfigManager {
             despawn_stamp(self);
         }
 
+        let base = self.store.running.borrow().clone();
         self.store.commit();
         // The candidate's lines are the running config's now. A commit
         // that changed none is not one to roll back to, and that is what
         // keeps the configuration a daemon starts with nothing in out of
         // the history.
         if running != candidate {
-            self.history.record(candidate, from_file);
+            self.history.record(candidate, origin);
         }
+        // A `commit confirmed` awaits confirmation and this is another
+        // commit (its own takes it out first): going back keeps this one.
+        let committed = self.store.running.borrow().clone();
+        self.confirm_carry(&base, &committed);
 
         // External gRPC subscribers — post-commit, so a reader that
         // fetches state on an event sees the committed tree (the JSON
@@ -2188,7 +2211,7 @@ impl ConfigManager {
     /// running config's own copy. That much is seen without rendering
     /// either tree ([`Config::same_as`]); only trees that differ are
     /// rendered, and the renderings decide.
-    fn has_uncommitted(&self) -> bool {
+    pub(super) fn has_uncommitted(&self) -> bool {
         if self
             .store
             .running
@@ -2545,7 +2568,7 @@ impl ConfigManager {
     /// has it; made, it prints nothing.
     fn commit_written(&self) -> Result<(), String> {
         let made = self
-            .commit_as(false, false, SonicChange::Written, false)
+            .commit_with(false, Origin::Commit, SonicChange::Written, false)
             .map_err(|why| refused_after_config_db(&why.to_string()));
         if made.is_ok() {
             // The subtree is what was written now, not what the last
@@ -2855,6 +2878,7 @@ impl ConfigManager {
                 }
                 let _ = req.resp.send(resp);
             }
+            Message::ConfirmTimeout { generation } => self.confirm_timeout(generation),
             Message::Deploy(req) => {
                 let resp = self.deploy(&req.config);
                 let _ = req.resp.send(resp);

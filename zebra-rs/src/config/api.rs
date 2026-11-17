@@ -167,6 +167,10 @@ pub enum Message {
         request: ExecuteRequest,
         outcome: Result<(), String>,
     },
+    /// The timer of a `commit confirmed` ran out (`config::confirm`).
+    ConfirmTimeout {
+        generation: u64,
+    },
     DisplayTx(DisplayTxRequest),
     ClearTx(ClearTxRequest),
     /// Register a per-instance (e.g. per-VRF) show channel under a
