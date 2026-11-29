@@ -1,0 +1,13 @@
+Friday 3:10 PM · 20 min · Hall B2
+New routing stack zebra-rs on SONiC
+
+Kunihiro Ishiguro
+Creator of GNU Zebra and zebra-rs, exploring the future of AI-driven network automation.
+
+This session introduces a two-stage deployment to modernize SONiC’s routing architecture by adopting zebra-rs as a next-generation routing stack.
+
+In stage one, we focused on an in-place replacement of FRR with zebra-rs. Unlike a traditional L3-only routing daemon, zebra-rs provides native YANG-based configuration with commit/rollback semantics across L3, L2, and supporting services such as DHCP, DNS, VRRP, and IPsec. This enables a unified, idempotent management model for SONiC, allowing operators to manage network state declaratively—similar to a “kubectl apply for routers” using YAML.
+
+In stage two, we leveraged zebra-rs’s native SAI API integration to minimize the translation and adaptation layers required in FRR-based pipelines. By reducing API conversion overhead, we simplify the control-to-data-plane path and make advanced operational capabilities—especially graceful restart—more straightforward to implement and maintain.
+
+Attendees will gain a practical view of architecture, migration strategy, and the operational benefits of a fully integrated and cloud-native management approach for SONiC.
