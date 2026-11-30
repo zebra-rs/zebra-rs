@@ -126,6 +126,11 @@ class Deck:
     def section(self, title, sub, notes):
         slide = self.prs.slides.add_slide(self.prs.slide_layouts[L_SECTION])
         t = slide.shapes.title
+        # Setting only `top` on a placeholder that inherits its position writes
+        # a zero-size box at x=0, and the title runs off the slide's left edge.
+        # Take the rest of the box from the layout.
+        inherited = slide.slide_layout.placeholders.get(idx=t.placeholder_format.idx)
+        t.left, t.width, t.height = inherited.left, inherited.width, inherited.height
         t.top = Inches(1.35)
         t.text_frame.text = title
         text(slide, sub, 0.37, 2.3, 7.4, 0.5, size=18, color=BLUE)
