@@ -8066,6 +8066,7 @@ mod neighbor_group_wiring_tests {
     /// its scope-id outright.
     #[tokio::test]
     async fn resolve_session_ifindex_prefers_local_address() {
+        use crate::bgp::peer::State;
         use std::net::{SocketAddr, SocketAddrV6};
         let mut bgp = fresh_bgp();
         config_peer(&mut bgp, arg_words(&["10.0.3.2"]), ConfigOp::Set).unwrap();
@@ -8083,6 +8084,7 @@ mod neighbor_group_wiring_tests {
             "without a local address, the peer-address subnet decides",
         );
 
+        peer.state = State::Established;
         peer.param.local_addr = Some("10.0.99.1:34567".parse().unwrap());
         assert_eq!(
             peer.resolve_session_ifindex(subnets),
@@ -8100,6 +8102,223 @@ mod neighbor_group_wiring_tests {
             peer.resolve_session_ifindex(subnets),
             Some(9),
             "a link-local local address must resolve by its scope-id",
+        );
+    }
+
+    /// The local socket address counts only while Established: a
+    /// connection that never got there (e.g. a dial made while the link
+    /// was down, sourced from the management interface and completed
+    /// over an asymmetric path once the link returned) still leaves its
+    /// address in `param.local_addr`.
+    #[tokio::test]
+    async fn resolve_session_ifindex_ignores_local_address_until_established() {
+        use crate::bgp::peer::State;
+        let mut bgp = fresh_bgp();
+        config_peer(&mut bgp, arg_words(&["10.1.1.1"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.1.1.2/30", 1024));
+        bgp.connected_subnets
+            .record(&link_addr_on("172.20.20.11/24", 2));
+        let ip: IpAddr = "10.1.1.1".parse().unwrap();
+        let subnets = &bgp.connected_subnets;
+        let peer = bgp.peers.get_mut(&ip).unwrap();
+        peer.param.local_addr = Some("172.20.20.11:40000".parse().unwrap());
+
+        for state in [
+            State::Idle,
+            State::Connect,
+            State::Active,
+            State::OpenSent,
+            State::OpenConfirm,
+        ] {
+            peer.state = state;
+            assert_eq!(
+                peer.resolve_session_ifindex(subnets),
+                Some(1024),
+                "not established ({state:?}): the peer-address subnet decides",
+            );
+        }
+
+        peer.state = State::Established;
+        assert_eq!(
+            peer.resolve_session_ifindex(subnets),
+            Some(2),
+            "established: the session's local address decides",
+        );
+    }
+
+    /// Through `bfd_reconcile_all` (what an address event runs): a
+    /// connection that died before Established must not move the
+    /// single-hop BFD session off the link.
+    #[tokio::test]
+    async fn bfd_key_ignores_local_address_of_failed_connection() {
+        use crate::bgp::peer::State;
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.1.1.2/30", 1024));
+        bgp.connected_subnets
+            .record(&link_addr_on("172.20.20.11/24", 2));
+        config_peer(&mut bgp, arg_words(&["10.1.1.1"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.1.1.1", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.1.1.1".parse().unwrap();
+        let key_ifindex = |bgp: &Bgp| {
+            bgp.peers
+                .get(&ip)
+                .and_then(|p| p.bfd_session_key)
+                .map(|k| k.ifindex)
+        };
+        assert_eq!(key_ifindex(&bgp), Some(1024), "subscribed on the link");
+        while bfd_rx.try_recv().is_ok() {}
+
+        {
+            let peer = bgp.peers.get_mut(&ip).unwrap();
+            peer.state = State::Active;
+            peer.param.local_addr = Some("172.20.20.11:40000".parse().unwrap());
+        }
+        bfd_reconcile_all(&mut bgp);
+        assert_eq!(
+            key_ifindex(&bgp),
+            Some(1024),
+            "a failed connection's local address must not re-key the session",
+        );
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "no Unsubscribe/Subscribe: the Up session must be left alone",
+        );
+    }
+
+    /// Once the session ends, the local address no longer counts: with
+    /// the local and peer addresses on different interfaces, the BFD key
+    /// follows the local address while Established and the peer-address
+    /// subnet after the session ends (design doc, edge case 2), each
+    /// change being an Unsubscribe of the old key and a Subscribe of the
+    /// new one.
+    #[tokio::test]
+    async fn bfd_key_after_session_ends() {
+        use crate::bgp::peer::State;
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.0.3.1/24", 8));
+        bgp.connected_subnets
+            .record(&link_addr_on("10.0.99.1/24", 7));
+        config_peer(&mut bgp, arg_words(&["10.0.3.2"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.0.3.2", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.0.3.2".parse().unwrap();
+        let key_ifindex = |bgp: &Bgp| {
+            bgp.peers
+                .get(&ip)
+                .and_then(|p| p.bfd_session_key)
+                .map(|k| k.ifindex)
+        };
+        let rekey = |bfd_rx: &mut mpsc::UnboundedReceiver<ClientReq>| {
+            let old = match bfd_rx.try_recv().expect("the re-key unsubscribes") {
+                ClientReq::Unsubscribe { key, .. } => key.ifindex,
+                other => panic!("expected Unsubscribe, got {other:?}"),
+            };
+            let new = match bfd_rx.try_recv().expect("the re-key resubscribes") {
+                ClientReq::Subscribe { key, .. } => key.ifindex,
+                other => panic!("expected Subscribe, got {other:?}"),
+            };
+            assert!(bfd_rx.try_recv().is_err(), "one re-key, nothing more");
+            (old, new)
+        };
+        assert_eq!(
+            key_ifindex(&bgp),
+            Some(8),
+            "configured: the peer-address subnet"
+        );
+        while bfd_rx.try_recv().is_ok() {}
+
+        {
+            let peer = bgp.peers.get_mut(&ip).unwrap();
+            peer.state = State::Established;
+            peer.param.local_addr = Some("10.0.99.1:34567".parse().unwrap());
+        }
+        bfd_reconcile_all(&mut bgp);
+        assert_eq!(key_ifindex(&bgp), Some(7), "established: the local address");
+        assert_eq!(rekey(&mut bfd_rx), (8, 7));
+
+        bgp.peers.get_mut(&ip).unwrap().state = State::Active;
+        bfd_reconcile_all(&mut bgp);
+        assert_eq!(
+            key_ifindex(&bgp),
+            Some(8),
+            "after the session ends: the peer-address subnet"
+        );
+        assert_eq!(rekey(&mut bfd_rx), (7, 8));
+    }
+
+    /// The fast-external-failover fallback for an unpinned peer must
+    /// match the link, not the interface a failed connection was
+    /// sourced from.
+    #[tokio::test]
+    async fn fast_external_failover_unpinned_peer_ignores_failed_connection() {
+        use crate::bgp::peer::State;
+        use crate::rib::api::RibRx;
+        let mut bgp = fresh_bgp();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.1.1.2/30", 1024));
+        bgp.connected_subnets
+            .record(&link_addr_on("172.20.20.11/24", 2));
+        config_peer(&mut bgp, arg_words(&["10.1.1.1"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.1.1.1", "65001"]), ConfigOp::Set).unwrap();
+        let _ = drain_stop_events(&mut bgp);
+        let _ = drain_start_events(&mut bgp);
+
+        let victim = park_peer(&mut bgp, "10.1.1.1", State::Active);
+        let ip: IpAddr = "10.1.1.1".parse().unwrap();
+        bgp.peers.get_mut(&ip).unwrap().param.local_addr =
+            Some("172.20.20.11:40000".parse().unwrap());
+        assert_eq!(bgp.peers.get(&ip).unwrap().session_ifindex, None);
+
+        bgp.process_rib_msg(RibRx::LinkDown(2));
+        assert!(
+            drain_stop_events(&mut bgp).is_empty(),
+            "the management interface going down must not reset the peer",
+        );
+        bgp.process_rib_msg(RibRx::LinkDown(1024));
+        assert_eq!(
+            drain_stop_events(&mut bgp),
+            vec![victim],
+            "the link going down must"
+        );
+    }
+
+    /// `link_up_kick` must re-kick a parked peer when its link returns,
+    /// even if a failed connection was sourced from another interface.
+    #[tokio::test]
+    async fn link_up_kick_ignores_failed_connection() {
+        use crate::bgp::peer::State;
+        use crate::rib::api::RibRx;
+        let mut bgp = fresh_bgp();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.1.1.2/30", 1024));
+        bgp.connected_subnets
+            .record(&link_addr_on("172.20.20.11/24", 2));
+        config_peer(&mut bgp, arg_words(&["10.1.1.1"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.1.1.1", "65001"]), ConfigOp::Set).unwrap();
+        let _ = drain_stop_events(&mut bgp);
+        let _ = drain_start_events(&mut bgp);
+
+        let victim = park_peer(&mut bgp, "10.1.1.1", State::Active);
+        let ip: IpAddr = "10.1.1.1".parse().unwrap();
+        bgp.peers.get_mut(&ip).unwrap().param.local_addr =
+            Some("172.20.20.11:40000".parse().unwrap());
+
+        bgp.process_rib_msg(RibRx::LinkUp(2));
+        assert!(
+            drain_start_events(&mut bgp).is_empty(),
+            "the management interface coming up must not kick the peer",
+        );
+        bgp.process_rib_msg(RibRx::LinkUp(1024));
+        assert_eq!(
+            drain_start_events(&mut bgp),
+            vec![victim],
+            "the link coming up must"
         );
     }
 

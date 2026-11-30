@@ -1853,17 +1853,21 @@ impl Peer {
         self.is_ebgp() && self.config.transport.ebgp_multihop.is_none()
     }
 
-    /// Resolve the interface this peer's session rides right now, most
-    /// precise source first: the interface key itself for unnumbered
-    /// peers; the link-local connect scope; then the *local* socket
-    /// address of the live/last connection (a v6 scope-id directly,
-    /// else the connected subnet the local address sits on — unlike
-    /// the peer address, the local address stays unambiguous across
-    /// parallel links to the same neighbor); and only then the subnet
-    /// covering the peer address. The owning instance snapshots this
-    /// into [`Self::session_ifindex`] when the session establishes
-    /// (FRR caches `peer->nexthop.ifp` the same way); the live form
-    /// remains the fallback for peers that never established.
+    /// Resolve the interface this peer's session rides, most precise
+    /// source first: the interface key itself for unnumbered peers; the
+    /// link-local connect scope; then, while Established, the *local*
+    /// socket address of the session (a v6 scope-id directly, else the
+    /// connected subnet the local address sits on — unlike the peer
+    /// address, the local address stays unambiguous across parallel
+    /// links to the same neighbor); and only then the subnet covering
+    /// the peer address. The owning instance snapshots this into
+    /// [`Self::session_ifindex`] when the session establishes (FRR
+    /// caches `peer->nexthop.ifp` the same way).
+    ///
+    /// The local address counts only while Established:
+    /// `param.local_addr` is also written by connections that never
+    /// get there, e.g. a dial sourced from another interface while the
+    /// link was down, which must not move the session's interface.
     pub fn resolve_session_ifindex(
         &self,
         subnets: &super::connected::ConnectedSubnets,
@@ -1875,7 +1879,9 @@ impl Peer {
             // v6 link-local numbered peer
             return Some(scope);
         }
-        if let Some(local) = self.param.local_addr {
+        if self.state.is_established()
+            && let Some(local) = self.param.local_addr
+        {
             if let std::net::SocketAddr::V6(v6) = local
                 && v6.scope_id() != 0
             {
