@@ -15,6 +15,9 @@ fn sonic() -> (Rc<Entry>, Vec<String>) {
 fn manager(name: &str) -> ConfigManager {
     let path = std::env::temp_dir().join(format!("zebra-rs-sonic-{name}-{}", std::process::id()));
     let cm = test_support::manager(&path, Vec::new(), Default::default());
+    // The feature without the copy of CONFIG_DB: how configuration is
+    // read and written is the feature's, whatever the models are.
+    crate::config::sonic::set_enabled(true);
     let configure = &cm.modes.get("configure").expect("configure mode").entry;
     graft(configure, &sonic().0);
     // These tests type `set sonic …` to say what the schema takes. On a

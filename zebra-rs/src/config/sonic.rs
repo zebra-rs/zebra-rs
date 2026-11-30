@@ -46,6 +46,45 @@ pub const EXT_TABLE: &str = "sonic:table";
 /// The list of the model an entry made from a list is.
 pub const EXT_LIST: &str = "sonic:list";
 
+// Whether this daemon runs with `--feature sonic`.
+//
+// More than the `sonic` subtree hangs on it. SONiC's models need things
+// of the configuration layer that zebra-rs's own models never did: lists
+// addressed by all their keys, a `pattern` matched against the whole of
+// a value and no more of the line, a value kept whole by the block
+// format whatever characters it holds, and JSON that is JSON whatever a
+// value holds. Each of those is a change of how every configuration is
+// read and written, so each is made only here, where it is asked for.
+// Without the feature the configuration layer is the one it was.
+//
+// One daemon has one configuration manager, which sets this where it is
+// made, before it reads anything. In the tests there are many managers,
+// one or more to a test and a test to a thread, so there the switch is
+// the thread's.
+#[cfg(not(test))]
+static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+thread_local! {
+    static ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether `--feature sonic` is on, and with it the reading and writing
+/// of configuration that SONiC's models need.
+pub fn enabled() -> bool {
+    #[cfg(not(test))]
+    return ENABLED.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    return ENABLED.with(|on| on.get());
+}
+
+/// Turn the feature on or off: the configuration manager, as it is made.
+pub fn set_enabled(on: bool) {
+    #[cfg(not(test))]
+    ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    ENABLED.with(|enabled| enabled.set(on));
+}
+
 /// The directory of SONiC's models under the YANG path, when the image
 /// has one.
 pub fn models_dir(yang_path: &str) -> Option<std::path::PathBuf> {

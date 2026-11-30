@@ -6,10 +6,89 @@ pub enum Token {
     Comment(String),
     LeftBrace,
     RightBrace,
+    LeftBracket,
+    RightBracket,
     SemiColon,
 }
 
+/// Split the block format into its tokens.
+///
+/// With `--feature sonic` a word is everything up to the end of its
+/// statement (`tokenizer_whole`). Without it the tokenizer is the one it
+/// was (`tokenizer_classic`), with its narrower idea of a word.
 pub fn tokenizer(input: String) -> Vec<Token> {
+    if super::sonic::enabled() {
+        tokenizer_whole(input)
+    } else {
+        tokenizer_classic(input)
+    }
+}
+
+fn tokenizer_classic(input: String) -> Vec<Token> {
+    let mut tokens = Vec::<Token>::new();
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            ch if ch.is_whitespace() => {
+                continue;
+            }
+            'a'..='z' | 'A'..='Z' | '0'..='9' | ':' | '/' => {
+                // ':' as a leader covers IPv6 prefixes that start with the
+                // double-colon shorthand: `::/0`, `::1/128`, etc. Without
+                // it the tokenizer dropped the leading `:` characters and
+                // mis-tokenized `::/0` as `0`, so the file loader emitted
+                // `set ... route 0 nexthop ...`. libyang then rejected
+                // the line as not-a-valid-IPv6-prefix and the default
+                // route silently disappeared. CLI input arrives already
+                // split by the shell, so the bug only surfaced on
+                // startup-config / saved-config loads.
+                //
+                // '/' as a leader covers absolute filesystem paths used as
+                // leaf values (e.g. `source-path /etc/zebra-rs/lua/sgt.json`
+                // for `lua-map` / `lua-script`). '/' was already a valid
+                // continuation char, so without it as a leader the loader
+                // dropped the leading slash and emitted a relative path,
+                // which then failed to open at the wrong cwd.
+                let s: String = iter::once(ch)
+                    .chain(from_fn(|| {
+                        chars.by_ref().next_if(|c| {
+                            c.is_alphabetic()
+                                || c.is_ascii_digit()
+                                || c == &'_'
+                                || c == &'.'
+                                || c == &'-'
+                                || c == &'/'
+                                || c == &':'
+                        })
+                    }))
+                    .collect();
+                tokens.push(Token::String(s));
+            }
+            '"' => {
+                let _s: String = chars
+                    .by_ref()
+                    .take_while(|c| c.is_alphabetic() || c.is_ascii_digit() || c == &'.')
+                    .collect();
+            }
+            '#' => {
+                let s: String = chars.by_ref().take_while(|c| c != &'\n').collect();
+                tokens.push(Token::Comment(s));
+            }
+            '{' => {
+                tokens.push(Token::LeftBrace);
+            }
+            '}' => tokens.push(Token::RightBrace),
+            '[' => tokens.push(Token::LeftBracket),
+            ']' => tokens.push(Token::RightBracket),
+            ';' => tokens.push(Token::SemiColon),
+            _ => {}
+        }
+    }
+    tokens
+}
+
+fn tokenizer_whole(input: String) -> Vec<Token> {
     let mut tokens = Vec::<Token>::new();
     let mut chars = input.chars().peekable();
     // Whether a statement has begun and not ended: a word has been read
@@ -84,8 +163,34 @@ mod tests {
 
     /// A value is one word whatever characters it holds, up to the end
     /// of its statement.
+    /// Without `--feature sonic` a word is what it was: letters, digits
+    /// and `_.-/:`, with anything else dropped between words, a `#` a
+    /// comment wherever it is, and brackets tokens of their own.
+    #[test]
+    fn without_the_feature_a_word_is_what_it_was() {
+        assert!(!crate::config::sonic::enabled());
+        assert_eq!(words("lanes 1,2,3,4;"), ["lanes", "1", "2", "3", "4"]);
+        assert_eq!(words("route ::/0 {"), ["route", "::/0"]);
+        assert_eq!(
+            words("description port #3;\nmtu 9100;"),
+            ["description", "port", "mtu", "9100"]
+        );
+        assert_eq!(
+            tokenizer("member [a];".to_string()),
+            [
+                Token::String("member".into()),
+                Token::LeftBracket,
+                Token::String("a".into()),
+                Token::RightBracket,
+                Token::SemiColon
+            ]
+        );
+    }
+
     #[test]
     fn test_tokenizer_keeps_a_value_whole() {
+        // The behaviour of `--feature sonic`; without it, see below.
+        crate::config::sonic::set_enabled(true);
         assert_eq!(words("lanes 1,2,3,4;"), ["lanes", "1,2,3,4"]);
         assert_eq!(words("offset -10;"), ["offset", "-10"]);
         assert_eq!(

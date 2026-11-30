@@ -934,32 +934,34 @@ pub fn serve(cli: Cli, addr: VtyAddr) -> anyhow::Result<()> {
         );
     }
 
-    let builder = Server::builder()
-        .add_service(ExecServer::with_interceptor(
-            exec_service,
-            interceptor.clone(),
-        ))
-        .add_service(ShowServer::with_interceptor(
-            show_service,
-            interceptor.clone(),
-        ))
-        .add_service(ApplyServer::with_interceptor(
-            apply_service,
-            interceptor.clone(),
-        ))
-        .add_service(ConfigServiceServer::with_interceptor(
-            config_service,
-            machine_interceptor.clone(),
-        ))
-        .add_service(ShowProviderServiceServer::with_interceptor(
-            show_provider,
-            machine_interceptor,
-        ))
-        .add_service(WriterServiceServer::with_interceptor(
-            config_db_writer,
-            interceptor.clone(),
-        ))
-        .add_service(ClearServer::with_interceptor(clear_service, interceptor));
+    let builder =
+        Server::builder()
+            .add_service(ExecServer::with_interceptor(
+                exec_service,
+                interceptor.clone(),
+            ))
+            .add_service(ShowServer::with_interceptor(
+                show_service,
+                interceptor.clone(),
+            ))
+            .add_service(ApplyServer::with_interceptor(
+                apply_service,
+                interceptor.clone(),
+            ))
+            .add_service(ConfigServiceServer::with_interceptor(
+                config_service,
+                machine_interceptor.clone(),
+            ))
+            .add_service(ShowProviderServiceServer::with_interceptor(
+                show_provider,
+                machine_interceptor,
+            ))
+            // Served only with `--feature sonic`: without it there is no
+            // CONFIG_DB to write, and no such service.
+            .add_optional_service(super::sonic::enabled().then(|| {
+                WriterServiceServer::with_interceptor(config_db_writer, interceptor.clone())
+            }))
+            .add_service(ClearServer::with_interceptor(clear_service, interceptor));
 
     match addr {
         VtyAddr::Tcp(addr) => {

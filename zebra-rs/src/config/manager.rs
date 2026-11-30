@@ -640,6 +640,11 @@ impl ConfigManager {
                 .unwrap_or_else(|| PathBuf::from("/etc/zebra-rs/zebra-rs.conf")),
         };
 
+        // `--feature sonic` changes how configuration is read and
+        // written, not only what there is to configure (`sonic::enabled`),
+        // so it is settled before anything is read.
+        super::sonic::set_enabled(feature_enabled(&features, "zebra-features", "sonic"));
+
         let (tx, rx) = mpsc::channel(255);
         let (cradle_port_tx, cradle_port_rx) = mpsc::unbounded_channel();
         let mut cm = Self {

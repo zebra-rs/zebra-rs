@@ -334,7 +334,14 @@ pub fn comps_add_all(
             // The key that is typed next, not every key of the list: a
             // list with several (`member <vlan> <port>`) offered the
             // hints and the candidates of all of them at each.
-            for key in entry.key.iter().skip(s.key_index()).take(1) {
+            // With `--feature sonic`, that is, where a list is addressed
+            // by all its keys.
+            let (skip, take) = if super::sonic::enabled() {
+                (s.key_index(), 1)
+            } else {
+                (0, usize::MAX)
+            };
+            for key in entry.key.iter().skip(skip).take(take) {
                 for subent in entry.dir.borrow().iter() {
                     if &subent.name == key {
                         comps_as_leaf(comps, subent);
@@ -422,6 +429,8 @@ mod tests {
     /// its own hint, and its own candidates where it has them.
     #[test]
     fn each_key_of_a_list_has_its_own_completions() {
+        // The behaviour of `--feature sonic`; without it, see below.
+        crate::config::sonic::set_enabled(true);
         let leaf = |name: &str, kind: (&str, YangType), dynamic: Option<&str>| {
             let mut leaf = Entry::new_leaf(name.to_string());
             leaf.type_node = Some(TypeNode::new(kind.0.to_string(), kind.1));

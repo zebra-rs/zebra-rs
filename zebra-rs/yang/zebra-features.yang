@@ -87,7 +87,20 @@ module zebra-features {
        else changes the subtree: a document given to `vtyctl apply`
        that would is refused.
 
+       SONiC's models need more of the configuration layer than
+       zebra-rs's own, and the feature turns that on as well, for the
+       whole configuration:
+         - a list is addressed by all its keys, not the first;
+         - a `pattern` is matched against the whole of a value, and a
+           patterned value may be followed by more of the command;
+         - in the block format a value is a word up to the end of its
+           statement, whatever characters it holds;
+         - in JSON a value is a number only where JSON has it one, and
+           a string is escaped;
+         - the service a writer of CONFIG_DB calls is served.
+       Without the feature each of these is as it was.
+
        Without SONiC's models under the YANG path the feature is
-       reported at startup and adds nothing.";
+       reported at startup and there is no `sonic` subtree.";
   }
 }

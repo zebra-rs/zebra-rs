@@ -21,7 +21,13 @@ const INDENT_LEVEL: usize = 2;
 /// value made the whole document unreadable. Anything else is a string,
 /// with what a string has to escape escaped: a value is free text where
 /// its leaf is (a description, a banner).
+///
+/// With `--feature sonic`, whose tables hold such values. Without it a
+/// value is written as it was (`format_json_value_classic`).
 fn format_json_value(value: &str) -> String {
+    if !super::sonic::enabled() {
+        return format_json_value_classic(value);
+    }
     if value == "true" || value == "false" {
         return value.to_string();
     }
@@ -29,6 +35,28 @@ fn format_json_value(value: &str) -> String {
         return value.to_string();
     }
     serde_json::Value::String(value.to_string()).to_string()
+}
+
+/// A value for JSON output as it was written before `--feature sonic`:
+/// a number where Rust's parsers take it for one, and a string as it is.
+fn format_json_value_classic(value: &str) -> String {
+    // Check if it's a boolean
+    if value == "true" || value == "false" {
+        return value.to_string();
+    }
+
+    // Check if it's an integer (positive or negative)
+    if value.parse::<i64>().is_ok() {
+        return value.to_string();
+    }
+
+    // Check if it's a floating point number
+    if value.parse::<f64>().is_ok() {
+        return value.to_string();
+    }
+
+    // Default case: treat as string and add quotes
+    format!("\"{}\"", value)
 }
 
 /// Whether `text` is a JSON number: `-`, an integer with no leading
@@ -328,7 +356,11 @@ impl Config {
             // below puts it. Such a leaf-list is written one statement
             // to a member, each after the name: the same lines to the
             // loader, in the same order.
-            let hash = self.list.borrow().iter().any(|v| v.starts_with('#'));
+            //
+            // With `--feature sonic` only: without it the block format
+            // is read and written as it was.
+            let hash =
+                super::sonic::enabled() && self.list.borrow().iter().any(|v| v.starts_with('#'));
             if hash && !brace {
                 let indent = " ".repeat(depth * INDENT_LEVEL);
                 for (at, value) in self.list.borrow().iter().enumerate() {
@@ -421,6 +453,14 @@ impl Config {
         }
     }
 
+    /// Helper method to marshal keys (list entries)
+    fn marshal_keys(&self, out: &mut String) {
+        let keys = self.keys.borrow();
+        for (pos, key) in keys.iter().enumerate() {
+            key.json_marshal(pos, out);
+        }
+    }
+
     /// Helper method to marshal the entries of a list node. An entry is
     /// one object with all its keys, also where the list has several
     /// (RFC 7951 §5.4): the nodes of the keys before the last are not
@@ -468,11 +508,32 @@ impl Config {
         let has_configs = !self.configs.borrow().is_empty();
 
         // Handle different node types
+        // With `--feature sonic` a list is its entries, each with all
+        // its keys. Without it a node is written as it was: a key node
+        // an object by itself.
+        let entries = super::sonic::enabled();
         if has_keys {
             // This is a list node
             out.push_str(&format!("\"{}\": [", self.name));
-            self.marshal_entries(out);
+            if entries {
+                self.marshal_entries(out);
+            } else {
+                self.marshal_keys(out);
+            }
             out.push(']');
+        } else if !entries && self.has_prefix() {
+            // This is a keyed entry
+            out.push('{');
+            out.push_str(&format!(
+                "\"{}\":{}",
+                self.prefix,
+                format_json_value(&self.name)
+            ));
+            self.marshal_keys(out);
+            self.marshal_configs(out);
+            if !has_configs && self.keys.borrow().is_empty() {
+                out.push('}');
+            }
         } else {
             // This is a regular node
             self.marshal_key_value(out);
@@ -497,7 +558,16 @@ impl Config {
     pub fn json(&self, out: &mut String) {
         if !self.keys.borrow().is_empty() {
             out.push('[');
-            self.marshal_entries(out);
+            if super::sonic::enabled() {
+                self.marshal_entries(out);
+            } else {
+                for (pos, key) in self.keys.borrow().iter().enumerate() {
+                    if pos != 0 {
+                        out.push(',');
+                    }
+                    key.json_marshal(0, out);
+                }
+            }
             out.push(']');
             return;
         }
@@ -555,8 +625,11 @@ impl Config {
     ///
     /// A key node holds key nodes only then: the lists inside an entry
     /// are among its `configs`.
+    ///
+    /// There are such nodes only with `--feature sonic`, where a list
+    /// is addressed by all its keys.
     pub fn is_partial_key(&self) -> bool {
-        !self.prefix.is_empty() && !self.keys.borrow().is_empty()
+        super::sonic::enabled() && !self.prefix.is_empty() && !self.keys.borrow().is_empty()
     }
 
     /// The entries of this list node: the key nodes under it, or for a
@@ -650,7 +723,15 @@ impl Config {
     pub fn validate(&self, errors: &mut Vec<String>) {
         // A list's requirements are of its entries. A node of a key
         // that is not the last has entries under it and is not one.
-        let entries = if self.prefix.is_empty() {
+        // Without `--feature sonic` every key node is an entry, of the
+        // node it is under, as it was.
+        let entries = if !super::sonic::enabled() {
+            self.keys
+                .borrow()
+                .iter()
+                .map(|key| (vec![(key.prefix.clone(), key.name.clone())], key.clone()))
+                .collect()
+        } else if self.prefix.is_empty() {
             self.entries()
         } else {
             Vec::new()
@@ -915,7 +996,7 @@ pub fn delete(paths: Vec<CommandPath>, mut config: Rc<Config>) -> bool {
                     return false;
                 };
                 config = next;
-                if paths.get(at + 1).is_some_and(key_matched) {
+                if super::sonic::enabled() && paths.get(at + 1).is_some_and(key_matched) {
                     partial_keys.push(config.clone());
                 }
             }
@@ -1283,6 +1364,8 @@ mod tests {
     /// the tree lists, in their order.
     #[test]
     fn a_leaf_list_member_is_read_back_whatever_it_begins_with() {
+        // The behaviour of `--feature sonic`; without it, see below.
+        crate::config::sonic::set_enabled(true);
         let member = |root: &Rc<Config>, list: &str, value: &str| {
             let paths = vec![
                 CommandPath {
@@ -1899,12 +1982,24 @@ mod tests {
         assert_eq!(members(&root), None);
     }
 
+    /// Without `--feature sonic` a value is written for JSON as it was.
+    #[test]
+    fn without_the_feature_a_value_is_written_as_it_was() {
+        assert!(!crate::config::sonic::enabled());
+        assert_eq!(format_json_value("9100"), "9100");
+        assert_eq!(format_json_value("uplink"), "\"uplink\"");
+        assert_eq!(format_json_value("007"), "007");
+        assert_eq!(format_json_value("a\"b"), "\"a\"b\"");
+    }
+
     /// A value is written as a JSON number only where it is one, and as
     /// a string with its quotes, backslashes and control characters
     /// escaped: whatever the value, what is written is JSON, and reads
     /// back as the value.
     #[test]
     fn a_value_is_written_as_json() {
+        // The behaviour of `--feature sonic`; without it, see below.
+        crate::config::sonic::set_enabled(true);
         for (value, written) in [
             ("9100", "9100"),
             ("0", "0"),

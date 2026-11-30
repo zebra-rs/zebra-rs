@@ -155,9 +155,16 @@ pub fn spanned_to_list(
                 return;
             }
             let mut p = p.clone();
+            // With `--feature sonic` an entry is addressed by all its
+            // keys. Without it, by the first, as it was.
+            let keys = if super::sonic::enabled() {
+                &entry.key[..]
+            } else {
+                &entry.key[..entry.key.len().min(1)]
+            };
             // A list entry is addressed by all its keys, in the order
             // the list names them, wherever they are in the object.
-            for key in entry.key.iter() {
+            for key in keys.iter() {
                 let Some(me) = entries.iter().find(|e| e.key == *key) else {
                     // A list entry without a key field can't be
                     // addressed at all — report it instead of silently
@@ -174,11 +181,11 @@ pub fn spanned_to_list(
                 };
                 p.push(me.value.key_value());
             }
-            if !entry.key.is_empty() {
+            if !keys.is_empty() {
                 lines.push(format!("set {}", p.join(" ")));
             }
             for me in entries.iter() {
-                if entry.key.contains(&me.key) {
+                if keys.contains(&me.key) {
                     continue;
                 }
                 match entry_dir(entry.clone(), &me.key) {

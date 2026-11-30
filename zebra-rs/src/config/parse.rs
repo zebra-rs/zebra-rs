@@ -142,7 +142,17 @@ fn match_regexp(s: &str, regstr: &str) -> (MatchType, usize) {
     // matches at all, `[0-9]` of `([0-9])|([1-2][0-9])`, and the match
     // it reports stops short of a value the pattern accepts (`/3` of
     // `10.0.0.0/31`).
-    let Ok(regex) = Regex::new(&format!("^(?:{regstr})$")) else {
+    //
+    // Only with `--feature sonic`, whose models have such patterns.
+    // Without it the pattern is compiled as it is written, as before.
+    let anchored;
+    let source = if super::sonic::enabled() {
+        anchored = format!("^(?:{regstr})$");
+        anchored.as_str()
+    } else {
+        regstr
+    };
+    let Ok(regex) = Regex::new(source) else {
         return (MatchType::None, 0);
     };
     let result = regex_match_full(&regex, trimmed, trimmed_len);
@@ -158,7 +168,16 @@ fn match_regexp(s: &str, regstr: &str) -> (MatchType, usize) {
 /// and interior matches are rejected and an under-specified pattern
 /// can't silently leak past the value into later command tokens.
 fn regex_match_full(regex: &Regex, trimmed: &str, pos: usize) -> (MatchType, usize) {
-    if regex.is_match(trimmed) {
+    let whole = if super::sonic::enabled() {
+        regex.is_match(trimmed)
+    } else {
+        // The pattern is not anchored: search, and ask whether what was
+        // found is the whole of the value.
+        regex
+            .find(trimmed)
+            .is_some_and(|m| m.start() == 0 && m.end() == trimmed.len())
+    };
+    if whole {
         (MatchType::Exact, pos)
     } else {
         (MatchType::None, 0)
@@ -177,7 +196,9 @@ fn match_string(s: &str, node: &TypeNode) -> (MatchType, usize) {
         return match_word(s);
     };
     let whole = match_regexp(s, pattern);
-    if whole.0 != MatchType::None {
+    // The first word by itself is tried only with `--feature sonic`:
+    // without it a patterned value is the rest of the line or nothing.
+    if whole.0 != MatchType::None || !super::sonic::enabled() {
         return whole;
     }
     let (_, word) = match_word(s);
@@ -780,7 +801,8 @@ pub fn parse(
     let mut key_presence = false;
     // This token is the value of a key, as opposed to the keyword of
     // the list, which also leaves the state at `Key`.
-    let key_value = s.ymatch == YangMatch::Key;
+    // Only with `--feature sonic` is a list addressed by all its keys.
+    let key_value = super::sonic::enabled() && s.ymatch == YangMatch::Key;
     match s.ymatch {
         YangMatch::Dir | YangMatch::DirMatched | YangMatch::KeyMatched => {
             next = mx.matched_entry.clone();
@@ -1090,12 +1112,32 @@ mod tests {
         assert_eq!(pos, 0);
     }
 
+    /// Without `--feature sonic` a pattern is searched for and a
+    /// patterned value is the rest of the line, as they were: a pattern
+    /// whose first alternative matches short is refused, and so is a
+    /// value followed by more of the command.
+    #[test]
+    fn without_the_feature_a_pattern_is_matched_as_it_was() {
+        assert!(!crate::config::sonic::enabled());
+        let pat = r"[0-9]+/(([0-9])|([1-2][0-9])|(3[0-2]))";
+        assert_eq!(match_regexp("10/3", pat), (MatchType::Exact, 4));
+        assert_eq!(match_regexp("10/31", pat), (MatchType::None, 0));
+        let key = patterned(r"Vlan[0-9]+");
+        assert_eq!(match_string("Vlan100", &key), (MatchType::Exact, 7));
+        assert_eq!(
+            match_string("Vlan100 vlanid 100", &key),
+            (MatchType::None, 0)
+        );
+    }
+
     /// A pattern with alternatives matches the whole value when one of
     /// them does, whichever comes first: the ietf-inet-types prefix
     /// pattern ends `/(([0-9])|([1-2][0-9])|(3[0-2]))`, and `/31` is a
     /// value of it although `/3` matches the first alternative.
     #[test]
     fn match_regexp_tries_every_alternative() {
+        // The behaviour of `--feature sonic`; without it, see below.
+        crate::config::sonic::set_enabled(true);
         let pat = r"(([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])\.){3}([0-9]|[1-9][0-9]|1[0-9][0-9]|2[0-4][0-9]|25[0-5])/(([0-9])|([1-2][0-9])|(3[0-2]))";
         assert_eq!(match_regexp("10.0.0.0/31", pat), (MatchType::Exact, 11));
         assert_eq!(match_regexp("10.0.0.0/3", pat), (MatchType::Exact, 10));
@@ -1117,6 +1159,8 @@ mod tests {
     /// list key ahead of the entry's leaves.
     #[test]
     fn match_string_takes_the_first_word_before_more_tokens() {
+        // The behaviour of `--feature sonic`; without it, see below.
+        crate::config::sonic::set_enabled(true);
         let key = patterned(r"Vlan[0-9]+");
         assert_eq!(match_string("Vlan100", &key), (MatchType::Exact, 7));
         assert_eq!(
@@ -1137,6 +1181,8 @@ mod tests {
     /// all of it: a description is not cut at its first word.
     #[test]
     fn match_string_prefers_the_rest_of_the_line() {
+        // The behaviour of `--feature sonic`; without it, see below.
+        crate::config::sonic::set_enabled(true);
         let line = patterned(r".*");
         assert_eq!(match_string("abc def ghi", &line), (MatchType::Exact, 11));
         let words = patterned(r"[a-z ]+");

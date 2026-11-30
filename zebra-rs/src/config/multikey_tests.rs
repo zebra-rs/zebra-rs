@@ -8,14 +8,44 @@
 //!
 //! None of the daemon's own models has such a list, so the schema of
 //! `testdata/test-multikey.yang` is put under `set` and `delete` here.
+//!
+//! All of it is behind `--feature sonic`, whose models do have them.
+//! Without the feature a list is addressed by its first key, as it was:
+//! `without_the_feature_a_list_has_one_key`.
 
 use super::test_support::{candidate, commit, edit, run, running};
 use super::*;
+
+/// The same schema on a daemon without `--feature sonic`.
+fn plain(name: &str) -> ConfigManager {
+    let cm = manager(name);
+    crate::config::sonic::set_enabled(false);
+    cm
+}
+
+/// Without `--feature sonic` nothing here is so: a list is addressed by
+/// its first key, as it was, and what follows that key is the entry's.
+#[test]
+fn without_the_feature_a_list_has_one_key() {
+    let cm = plain("no-feature");
+    // The line with both keys is not a command: the words after the
+    // first key are looked for among the entry's leaves.
+    assert_eq!(
+        code(&cm, "set mk member Vlan100 Ethernet0 mode untagged"),
+        ExecCode::Nomatch
+    );
+    assert_eq!(code(&cm, "set mk member Vlan100"), ExecCode::Incomplete);
+    assert_eq!(candidate(&cm), "");
+}
 
 fn manager(name: &str) -> ConfigManager {
     let path =
         std::env::temp_dir().join(format!("zebra-rs-multikey-{name}-{}", std::process::id()));
     let cm = test_support::manager(&path, Vec::new(), Default::default());
+    // A list is addressed by all its keys only with `--feature sonic`.
+    // The feature is turned on by itself here, without SONiC's models:
+    // these tests are of the lists, on a schema of their own.
+    crate::config::sonic::set_enabled(true);
 
     let mut yang = YangStore::new();
     yang.add_path(concat!(env!("CARGO_MANIFEST_DIR"), "/src/config/testdata"));

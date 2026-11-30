@@ -130,7 +130,15 @@ the device and is made when the writer has written it; with no writer
 connected the commit is refused. `save` leaves the subtree out, and
 `rollback` keeps it as CONFIG_DB has it. The models are read from a
 directory named `sonic` under the YANG path; without them the flag is
-reported at startup and adds nothing.
+reported at startup and there is no `sonic` subtree.
+
+The flag also changes how the whole configuration is read and written,
+because SONiC's models need it: a list is addressed by all its keys, a
+`pattern` is matched against the whole of a value, the block format
+keeps a value whole whatever characters it holds (`lanes 1,2,3,4`), and
+JSON output escapes strings and writes a number only where JSON has one.
+Without the flag all of that is unchanged, and the daemon does not serve
+the interface a writer of CONFIG_DB uses.
 `docs/design/sonic-junos-style-config.md` has the design.
 
 The DHCP *client* is not among them. `interface <name> ipv4 address
