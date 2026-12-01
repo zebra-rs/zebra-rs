@@ -2,19 +2,10 @@
 
 *zebra-rs 26.11.4 · SONiC master (Debian 13) · November 2026 · DRAFT*
 
-> **Draft notes, to resolve before this is published**
->
-> 1. **FIB sync is blocked on current SONiC master.** SONiC's host
->    firewall (`caclmgrd`) now lets only UID 300, FRR's user, connect to
->    `fpmsyncd` on `127.0.0.1:2620`. zebra-rs runs as root in its
->    container, so its FPM connection never completes and no route
->    reaches the ASIC. Step 5 shows the symptom and a lab-only
->    workaround. The image needs a real fix first.
-> 2. All output below is from a SONiC **virtual switch**. Nothing here
->    has been run on hardware.
->
-> The source is published: the `zebra-rs-container` branch of
-> `zebra-rs/sonic-buildimage`, which pins a commit of zebra-rs's `main`.
+> **Draft note.** All output below is from a SONiC **virtual switch**.
+> Nothing here has been run on hardware. The source is published: the
+> `zebra-rs-container` branch of `zebra-rs/sonic-buildimage`, which pins
+> a commit of zebra-rs's `main`.
 
 SONiC runs its routing stack in one container, named `bgp`. Today that
 container holds FRR. This guide replaces it with **zebra-rs**: one Rust
@@ -418,8 +409,10 @@ rsyslogd                         RUNNING   pid 19, uptime 0:04:27
 supervisor-proc-exit-listener    RUNNING   pid 16, uptime 0:04:29
 zebra-rs                         RUNNING   pid 24, uptime 0:04:27
 
-admin@sonic:~$ docker exec bgp ps -o args= -C zebra-rs
-/usr/bin/zebra-rs --claim-main-bgp --feature sonic --config-file /etc/zebra-rs/zebra-rs.conf
+admin@sonic:~$ docker exec bgp ps -o user=,args= -C zebra-rs,fpmsyncd,bgpcfgd
+frr      /usr/bin/zebra-rs --claim-main-bgp --feature sonic --config-file /etc/zebra-rs/zebra-rs.conf
+root     fpmsyncd
+root     /usr/bin/python3 /usr/local/bin/bgpcfgd
 ```
 
 One `zebra-rs` where FRR has `mgmtd`, `zebra`, `staticd`, `bgpd` and
@@ -497,26 +490,44 @@ advertise a route it cannot yet forward. zebra-rs implements the same
 gate: a route is held until its acknowledgement arrives, a withdrawal
 is never held, and a lost acknowledgement releases on a timeout.
 
-> **If no route says `offloaded`** (draft note 1): on current SONiC
-> master the host firewall drops zebra-rs's FPM connection. You can see
-> it stuck:
->
-> ```console
-> admin@sonic:~$ sudo ss -tnp | grep 2620
-> SYN-SENT 0 1 127.0.0.1:49688 127.0.0.1:2620 users:(("zebra-rs",pid=4034,fd=18))
-> admin@sonic:~$ sudo iptables -S OUTPUT | grep 2620
-> -A OUTPUT -o lo -p tcp -m tcp --dport 2620 -m owner --uid-owner 300 -j ACCEPT
-> -A OUTPUT -o lo -p tcp -m tcp --dport 2620 -j DROP
-> ```
->
-> In a lab, and only there, this lets it through until `caclmgrd`
-> rewrites its rules:
->
-> ```bash
-> sudo iptables -I OUTPUT 1 -o lo -p tcp --dport 2620 -j ACCEPT
-> ```
->
-> The output above was captured that way.
+### Why zebra-rs runs as `frr`
+
+In the process list above zebra-rs runs as the user `frr`, not as root.
+That is what lets step 2 of the chart happen at all.
+
+SONiC's host firewall, `caclmgrd`, restricts who may talk to
+`fpmsyncd`. Only UID 300, the routing stack's user, may connect to its
+port on the loopback interface; everyone else is dropped, root
+included:
+
+```console
+admin@sonic:~$ sudo iptables -S OUTPUT | grep 2620
+-A OUTPUT -o lo -p tcp -m tcp --dport 2620 -m owner --uid-owner 300 -j ACCEPT
+-A OUTPUT -o lo -p tcp -m tcp --dport 2620 -j DROP
+```
+
+FRR's daemons run as that user, and so does zebra-rs in this image. The
+container creates the same `frr` user with the same UID, starts
+zebra-rs as it, and gives the binary the three capabilities it then
+needs in place of being root:
+
+| Capability | For |
+|---|---|
+| `cap_net_bind_service` | listening on BGP's port, 179 |
+| `cap_net_admin` | programming routes in the kernel |
+| `cap_net_raw` | raw sockets |
+
+```console
+admin@sonic:~$ docker exec bgp getcap /usr/bin/zebra-rs
+/usr/bin/zebra-rs cap_net_bind_service,cap_net_admin,cap_net_raw=ep
+
+admin@sonic:~$ sudo ss -tnp | grep 2620
+ESTAB 0 0 127.0.0.1:2620  127.0.0.1:49700 users:(("fpmsyncd",pid=4235,fd=33))
+ESTAB 0 0 127.0.0.1:49700 127.0.0.1:2620  users:(("zebra-rs",pid=4219,fd=18))
+```
+
+If that connection shows `SYN-SENT` instead of `ESTAB`, the firewall is
+dropping it: check which user zebra-rs runs as.
 
 ## Step 6: Connect to vty
 
@@ -584,7 +595,8 @@ IPv4 Unicast Summary:
 BGP router identifier 10.1.0.1, local AS number 65100 VRF default vrf-id 0
 RIB entries 2
 Peers 32
-...
+FIB-pending suppression: enabled, 0 held, 0 released by timeout
+
 Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down State        PfxRcd/Snt Hostname
 10.0.0.1        4      65200        10         4        0    0    0 00:01:21 Established         1/1 sonic2
 10.0.0.3        4      65200        10         4        0    0    0 00:01:21 Established         1/2 sonic2
@@ -861,9 +873,9 @@ what `bgpcfgd` made of it.
 | Output wraps or pages at the wrong place | a serial console has no window size | `stty rows R cols C` on the VM |
 | `commit` says `no writer of CONFIG_DB is connected` | the writer service is not running | `systemctl status zebra-rs-configdb-writer`; `sudo systemctl start` it |
 | `commit` fails in the first minute after boot, but the change is there | SONiC's updater verifies CONFIG_DB while other services are still writing it | wait for the system to settle; `compare` shows what is still pending |
-| No route says `offloaded`, BGP shows "released by timeout" | the FPM connection is blocked (draft note 1) | see the end of step 5 |
+| No route says `offloaded`, BGP shows "released by timeout" | the FPM connection to `fpmsyncd` is not up | `sudo ss -tnp \| grep 2620`; `SYN-SENT` means the host firewall is dropping it, so check that zebra-rs runs as `frr` (end of step 5) |
 | No BGP neighbors at all in `show ip bgp summary` | `bgpcfgd` is waiting for a table | `sudo grep bgpcfgd /var/log/syslog` |
-| `set sonic ...` is `No such command` | zebra-rs runs without `--feature sonic`, or SONiC's YANG models are not in the container | check `docker exec bgp ps -o args= -C zebra-rs` |
+| `set sonic ...` is `No such command` | zebra-rs runs without `--feature sonic`, or SONiC's YANG models are not in the container | check `docker exec bgp ps -o user=,args= -C zebra-rs` |
 
 Where to look:
 
@@ -894,7 +906,7 @@ Working, on the virtual switch:
   over eBGP with an FRR SONiC;
 - SONiC's `show` and `config` commands for BGP, and its monitors;
 - routes through FPM to the ASIC, with the offload acknowledgement and
-  `suppress-fib-pending` (subject to draft note 1);
+  `suppress-fib-pending`;
 - all 146 SONiC YANG modules as the schema of the `sonic` subtree;
 - `commit` of `sonic` edits through SONiC's Generic Config Updater.
 
