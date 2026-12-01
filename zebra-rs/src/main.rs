@@ -277,6 +277,11 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
         rib.system_hostname = Some(rib::hostname::SystemHostname::from_env());
     }
 
+    // With `--feature sdplane` the data plane reads the kernel's routes
+    // by device: a cross-connect SID is installed on the interface its
+    // next hop is on (`Rib::cross_connect_ifindex`).
+    rib.sdplane = config::feature_enabled(&arg.feature, "zebra-features", "sdplane");
+
     let policy = Policy::new();
 
     let config = ConfigManager::new(

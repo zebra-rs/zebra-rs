@@ -116,6 +116,16 @@ module zebra-features {
        The feature adds `segment-routing sid-interface <name>`: the
        interface such SIDs are installed on in place of `sr0`. Without
        the leaf, and without the feature, they are on `sr0` as
-       before.";
+       before.
+
+       It also changes where a cross-connect SID is installed, with
+       the leaf or without it. sdplane sends an End.DX4 or End.DX6
+       packet out of the device of the SID's route. With the feature
+       such a SID is on the interface its next hop (`nh4`, `nh6`) is
+       on, by a connected route of the main table, and moves as that
+       route comes and goes. It is on `sr0`, as it is without the
+       feature, while there is no such interface: the next hop is
+       behind a gateway, covered by no route or link-local, or the
+       interface is down.";
   }
 }

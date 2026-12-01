@@ -145,9 +145,10 @@ the interface a writer of CONFIG_DB uses.
 reads the kernel's routes and forwards in their place. It adds
 `segment-routing sid-interface <name>`, which installs the local SRv6
 SIDs that have no outgoing interface on the named interface, where they
-are on the `sr0` dummy by default: see
+are on the `sr0` dummy by default. It also installs an End.DX4 or
+End.DX6 SID on the interface its next hop is on, with that leaf or
+without it. See
 [The device of a local SID](ch-04-00-srv6.md#the-device-of-a-local-sid).
-Without that leaf the flag changes nothing.
 
 The DHCP *client* is not among them. `interface <name> ipv4 address
 dhcp`, `ipv6 address autoconf`, `ipv6 address dhcpv6` and their options

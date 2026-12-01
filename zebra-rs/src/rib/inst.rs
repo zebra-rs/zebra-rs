@@ -16,6 +16,7 @@ use crate::context::{Timer, TimerType};
 use crate::fib::sysctl::sysctl_enable;
 use crate::fib::{FibChannel, FibHandle, FibMessage, FibNeighbor, FibNexthop};
 use crate::fib::{fib_dump, fib_resync};
+use crate::rib::resolve::{Resolve, ResolveOpt, rib_resolve, rib_resolve_v6};
 use crate::rib::route::{
     AddrRecoveryState, ipv4_nexthop_sync, ipv6_nexthop_sync, nexthop_orphan_gc,
 };
@@ -1592,6 +1593,14 @@ pub struct Rib {
     /// existed (operator-managed) — leave it alone on exit.
     pub sr0_owned: bool,
 
+    /// Started with `--feature sdplane`: an End.DX4 or End.DX6 SID is
+    /// installed on the interface its next hop is on, where it is on the
+    /// `sr0` dummy without the feature
+    /// ([`Self::cross_connect_ifindex`]). The feature also puts
+    /// `segment-routing sid-interface` in the schema, which is all the
+    /// fields below need of it.
+    pub sdplane: bool,
+
     /// `segment-routing sid-interface` (`--feature sdplane`) as the
     /// lines of a commit leave it. It takes effect at the commit's end
     /// ([`Self::sid_interface_commit`]), so that a commit replacing the
@@ -1606,6 +1615,11 @@ pub struct Rib {
     /// SID device when it changes ([`Self::sid_device_sync`]). A SID
     /// whose owner named its interface (End.X, uA) is not one.
     pub sid_device_sids: BTreeSet<Ipv6Addr>,
+    /// The prefixes of the static routes with an `action`, which follow
+    /// their device as the registry SIDs above do. They are installed
+    /// with the route and are not in the registry; the set keeps
+    /// [`Self::sid_device_sync`] from walking the IPv6 table for them.
+    pub static_sid_routes: BTreeSet<Ipv6Net>,
 
     /// Per-address state for kernel-driven address recovery. Keyed by
     /// (ifindex, prefix). Entries are created lazily on the first
@@ -1741,9 +1755,11 @@ impl Rib {
             retired_srgb_timer: None,
             rib_sync_interval: DEFAULT_RIB_SYNC_INTERVAL_SEC,
             sr0_owned: false,
+            sdplane: false,
             sid_interface_config: None,
             sid_interface: None,
             sid_device_sids: BTreeSet::new(),
+            static_sid_routes: BTreeSet::new(),
             addr_recovery: BTreeMap::new(),
             overrun_resync_last: None,
         };
@@ -2111,7 +2127,10 @@ impl Rib {
     /// actions; all four ride on the sr0 dummy so the install can stay
     /// in table=main + kind=Unicast. End.X / uA already run on the
     /// actual outgoing interface and never hit this path.
-    pub fn resolve_sid_ifindex(&self, behavior: SidBehavior) -> Option<u32> {
+    ///
+    /// `nh` is the SID's next hop, which only the cross-connects are
+    /// asked for; the unspecified address when it has none.
+    pub fn resolve_sid_ifindex(&self, behavior: SidBehavior, nh: IpAddr) -> Option<u32> {
         match behavior {
             // These bind their seg6local action to the SID device (the
             // sr0 dummy, or `segment-routing sid-interface`), not the
@@ -2125,13 +2144,48 @@ impl Rib {
             // kernel strips it exactly like the decap group.
             behavior if rides_sid_device(behavior) => self.resolve_sid_device_ifindex(),
             // The cross-connects need a real device for the same reason,
-            // and stay on sr0 whatever `sid-interface` says: a data plane
-            // that reads the kernel's routes by device (sdplane) sends an
-            // End.DX4 / End.DX6 out of its route's device, and the
-            // adjacency is not on that interface unless by accident.
-            SidBehavior::EndDX4 | SidBehavior::EndDX6 => self.resolve_sr0_ifindex(),
+            // and are never on `sid-interface`: a data plane that reads
+            // the kernel's routes by device (sdplane) sends an End.DX4 /
+            // End.DX6 out of its route's device, and the adjacency is not
+            // on that interface unless by accident. With `--feature
+            // sdplane` they are on the adjacency's own interface.
+            SidBehavior::EndDX4 | SidBehavior::EndDX6 => self
+                .cross_connect_ifindex(nh)
+                .or_else(|| self.resolve_sr0_ifindex()),
             _ => self.resolve_lo_ifindex(),
         }
+    }
+
+    /// With `--feature sdplane`, the interface an End.DX4 / End.DX6 SID
+    /// is installed on: the one its next hop is on, by a connected route
+    /// of the main table. `None` leaves the SID on sr0, which is where
+    /// it is without the feature:
+    ///
+    /// - the next hop is behind a gateway, or no route covers it. The
+    ///   SID's device is read as where the adjacency is, and the next
+    ///   hop is no adjacency of the interface a gateway is on;
+    /// - it is link-local, which every interface has a route for;
+    /// - the interface is down or the loopback (see
+    ///   [`sid_interface_ifindex`]).
+    ///
+    /// [`Self::sid_device_sync`] moves the SID when the answer changes.
+    fn cross_connect_ifindex(&self, nh: IpAddr) -> Option<u32> {
+        if !self.sdplane || nh.is_unspecified() {
+            return None;
+        }
+        let opt = ResolveOpt::default();
+        let resolve = match nh {
+            IpAddr::V4(addr) => rib_resolve(&self.table, addr, &opt),
+            IpAddr::V6(addr) if addr.is_unicast_link_local() => return None,
+            IpAddr::V6(addr) => rib_resolve_v6(&self.table_v6, addr, &opt),
+        };
+        let Resolve::Onlink(ifindex) = resolve else {
+            return None;
+        };
+        self.links
+            .get(&ifindex)
+            .filter(|link| link.is_up() && !link.is_loopback())
+            .map(|link| link.index)
     }
 
     /// The device of a local SID with no outgoing interface of its own:
@@ -2194,12 +2248,12 @@ impl Rib {
     async fn sid_install(&mut self, mut sid: Sid) {
         let original_ifindex = sid.ifindex;
         if sid.ifindex == 0
-            && let Some(ifindex) = self.resolve_sid_ifindex(sid.behavior)
+            && let Some(ifindex) = self.resolve_sid_ifindex(sid.behavior, sid_next_hop(&sid))
         {
             sid.ifindex = ifindex;
         }
-        // A SID the RIB gave the SID device follows it from here on.
-        if original_ifindex == 0 && rides_sid_device(sid.behavior) {
+        // A SID the RIB gave its device follows it from here on.
+        if original_ifindex == 0 && follows_device(sid.behavior) {
             self.sid_device_sids.insert(sid.addr);
         } else {
             self.sid_device_sids.remove(&sid.addr);
@@ -2333,13 +2387,16 @@ impl Rib {
         }
     }
 
-    /// Move every local SID that is on the SID device to the device the
-    /// configuration and the link table name now
-    /// ([`Self::resolve_sid_device_ifindex`]). Called when
-    /// `segment-routing sid-interface` changed and when a link of that
-    /// name appeared, went away, came up or went down; a SID already on
-    /// the right device is left alone, so a call with nothing to do
-    /// costs a walk of the two tables.
+    /// Move every local SID the RIB gave a device to the device it has
+    /// now ([`Self::resolve_sid_ifindex`]): `segment-routing
+    /// sid-interface` or sr0 for a SID with no outgoing interface, and
+    /// with `--feature sdplane` the next hop's interface or sr0 for a
+    /// cross-connect. Called when the leaf changed, when a link of its
+    /// name appeared, went away, came up or went down, and with the
+    /// feature after each resolve of the RIB, which is when a next hop's
+    /// connected route came or went. A SID already on the right device
+    /// is left alone, so a call with nothing to do costs a lookup for
+    /// each such SID.
     ///
     /// A move is the route's delete and then its add, not one replace:
     /// a reader of the routes of one device (sdplane takes those of its
@@ -2348,19 +2405,17 @@ impl Rib {
     /// When the old device went down the kernel dropped the route
     /// itself and the delete finds none, which is as good.
     pub(crate) async fn sid_device_sync(&mut self) {
-        let Some(device) = self.resolve_sid_device_ifindex() else {
-            return;
-        };
-
         // The SID registry: what IS-IS, OSPFv3 and BGP allocated.
-        let moving: Vec<Sid> = self
+        let moving: Vec<(Sid, u32)> = self
             .sid_device_sids
             .iter()
             .filter_map(|addr| self.sids.get(addr))
-            .filter(|sid| sid.ifindex != device)
-            .cloned()
+            .filter_map(|sid| {
+                let device = self.resolve_sid_ifindex(sid.behavior, sid_next_hop(sid))?;
+                (sid.ifindex != device).then(|| (sid.clone(), device))
+            })
             .collect();
-        for mut sid in moving {
+        for (mut sid, device) in moving {
             if crate::rib::tracing::rib_srv6() {
                 tracing::info!(
                     "[sid_device_sync] addr={} behavior={:?} ifindex {} -> {}",
@@ -2386,14 +2441,20 @@ impl Rib {
         // Static routes with an `action`: they are installed with the
         // route and never enter the registry (`Self::ipv6_route_add`
         // gives them their device).
-        let moving: Vec<(Ipv6Net, RibEntry)> = self
-            .table_v6
+        let moving: Vec<(Ipv6Net, RibEntry, u32)> = self
+            .static_sid_routes
             .iter()
-            .flat_map(|(prefix, entries)| entries.iter().map(move |entry| (prefix, entry)))
-            .filter(|(_, entry)| static_sid_off_device(entry, device))
-            .map(|(prefix, entry)| (prefix, entry.clone()))
+            .filter_map(|prefix| {
+                let entries = self.table_v6.get(prefix)?;
+                let entry = entries.iter().find(|e| e.rtype == RibType::Static)?;
+                let Nexthop::Uni(uni) = &entry.nexthop else {
+                    return None;
+                };
+                let device = self.resolve_sid_ifindex(uni.seg6local_action?, uni.addr)?;
+                (uni.ifindex_origin != Some(device)).then(|| (*prefix, entry.clone(), device))
+            })
             .collect();
-        for (prefix, old) in moving {
+        for (prefix, old, device) in moving {
             let Nexthop::Uni(uni) = &old.nexthop else {
                 continue;
             };
@@ -4606,6 +4667,12 @@ impl Rib {
                 self.rib_sync_timer = None;
                 self.ipv4_route_resolve().await;
                 self.ipv6_route_resolve().await;
+                // A cross-connect SID is on its next hop's interface with
+                // `--feature sdplane`: the connected route that says which
+                // may have come or gone.
+                if self.sdplane {
+                    self.sid_device_sync().await;
+                }
                 // After both families' routes have been (re)selected and
                 // any now-invalid ones withdrawn, drop the kernel
                 // nexthop objects for recursive groups that went
@@ -6785,15 +6852,27 @@ fn rides_sid_device(behavior: SidBehavior) -> bool {
     )
 }
 
-/// Whether `entry` is a static route with an `action` that rides the
-/// SID device and is on another than `device`.
-fn static_sid_off_device(entry: &RibEntry, device: u32) -> bool {
+/// A behavior whose device the RIB chooses, and moves when its choice
+/// changes ([`Rib::sid_device_sync`]): the ones on the SID device, and
+/// the cross-connects, which with `--feature sdplane` are on their next
+/// hop's interface.
+fn follows_device(behavior: SidBehavior) -> bool {
+    rides_sid_device(behavior) || matches!(behavior, SidBehavior::EndDX4 | SidBehavior::EndDX6)
+}
+
+/// A registry SID's next hop as [`Rib::resolve_sid_ifindex`] takes it.
+/// The registry has IPv6 next hops only.
+fn sid_next_hop(sid: &Sid) -> IpAddr {
+    IpAddr::V6(sid.nh6.unwrap_or(Ipv6Addr::UNSPECIFIED))
+}
+
+/// Whether `entry` is a static route with an `action` whose device the
+/// RIB chooses ([`follows_device`]).
+pub(super) fn is_static_sid_route(entry: &RibEntry) -> bool {
     entry.rtype == RibType::Static
         && matches!(
             &entry.nexthop,
-            Nexthop::Uni(uni)
-                if uni.seg6local_action.is_some_and(rides_sid_device)
-                    && uni.ifindex_origin != Some(device)
+            Nexthop::Uni(uni) if uni.seg6local_action.is_some_and(follows_device)
         )
 }
 
@@ -9889,6 +9968,63 @@ mod sid_device_tests {
         rib.links.insert(ifindex, link(ifindex, &name, up));
     }
 
+    /// The device of a SID of `behavior` that has no next hop.
+    fn device(rib: &Rib, behavior: SidBehavior) -> Option<u32> {
+        rib.resolve_sid_ifindex(behavior, IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+    }
+
+    /// The device of an End.DX6, or an End.DX4, whose next hop is `nh`.
+    fn dx_device(rib: &Rib, nh: &str) -> Option<u32> {
+        let nh: IpAddr = nh.parse().unwrap();
+        let behavior = if nh.is_ipv4() {
+            SidBehavior::EndDX4
+        } else {
+            SidBehavior::EndDX6
+        };
+        rib.resolve_sid_ifindex(behavior, nh)
+    }
+
+    /// Put a route of `rtype` to `prefix` on `ifindex` in the main table.
+    fn route(rib: &mut Rib, rtype: RibType, prefix: &str, ifindex: u32) {
+        let mut entry = RibEntry::new(rtype);
+        entry.set_valid(true);
+        if rtype == RibType::Connected {
+            entry.ifindex = ifindex;
+        } else {
+            entry.nexthop = Nexthop::Uni(NexthopUni {
+                addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                ifindex_origin: Some(ifindex),
+                valid: true,
+                ..Default::default()
+            });
+        }
+        match prefix.parse::<IpNet>().unwrap() {
+            IpNet::V4(prefix) => rib.table.entry(prefix).or_default().push(entry),
+            IpNet::V6(prefix) => rib.table_v6.entry(prefix).or_default().push(entry),
+        }
+    }
+
+    fn connected(rib: &mut Rib, prefix: &str, ifindex: u32) {
+        route(rib, RibType::Connected, prefix, ifindex);
+    }
+
+    /// Take the connected route to `prefix` out of the main table.
+    fn disconnect(rib: &mut Rib, prefix: &str) {
+        let connected = |e: &RibEntry| e.rtype == RibType::Connected;
+        match prefix.parse::<IpNet>().unwrap() {
+            IpNet::V4(prefix) => {
+                if let Some(entries) = rib.table.get_mut(&prefix) {
+                    entries.retain(|e| !connected(e));
+                }
+            }
+            IpNet::V6(prefix) => {
+                if let Some(entries) = rib.table_v6.get_mut(&prefix) {
+                    entries.retain(|e| !connected(e));
+                }
+            }
+        }
+    }
+
     fn device_of(rib: &Rib, addr: &str) -> u32 {
         rib.sids[&addr.parse::<Ipv6Addr>().unwrap()].ifindex
     }
@@ -9934,9 +10070,9 @@ mod sid_device_tests {
             SidBehavior::EndDX4,
             SidBehavior::EndDX6,
         ] {
-            assert_eq!(rib.resolve_sid_ifindex(behavior), Some(SR0), "{behavior:?}");
+            assert_eq!(device(&rib, behavior), Some(SR0), "{behavior:?}");
         }
-        assert_eq!(rib.resolve_sid_ifindex(SidBehavior::EndDT2U), None);
+        assert_eq!(device(&rib, SidBehavior::EndDT2U), None);
     }
 
     /// With the leaf the SIDs with no outgoing interface are on the
@@ -9956,14 +10092,10 @@ mod sid_device_tests {
             SidBehavior::EndT,
             SidBehavior::EndB6Encap,
         ] {
-            assert_eq!(
-                rib.resolve_sid_ifindex(behavior),
-                Some(RIF0),
-                "{behavior:?}"
-            );
+            assert_eq!(device(&rib, behavior), Some(RIF0), "{behavior:?}");
         }
         for behavior in [SidBehavior::EndDX4, SidBehavior::EndDX6] {
-            assert_eq!(rib.resolve_sid_ifindex(behavior), Some(SR0), "{behavior:?}");
+            assert_eq!(device(&rib, behavior), Some(SR0), "{behavior:?}");
         }
 
         // The loopback is not taken: the kernel strips a seg6local
@@ -9972,16 +10104,16 @@ mod sid_device_tests {
         lo.flags |= LinkFlags::Loopback;
         rib.links.insert(LO, lo);
         rib.sid_interface = Some("lo".to_string());
-        assert_eq!(rib.resolve_sid_ifindex(SidBehavior::End), Some(SR0));
+        assert_eq!(device(&rib, SidBehavior::End), Some(SR0));
         rib.links.remove(&LO);
         rib.sid_interface = Some("rif0".to_string());
 
         // Down: the kernel takes no route on it.
         set_link_up(&mut rib, RIF0, false);
-        assert_eq!(rib.resolve_sid_ifindex(SidBehavior::End), Some(SR0));
+        assert_eq!(device(&rib, SidBehavior::End), Some(SR0));
         // Absent, and another name than any link's.
         rib.links.remove(&RIF0);
-        assert_eq!(rib.resolve_sid_ifindex(SidBehavior::End), Some(SR0));
+        assert_eq!(device(&rib, SidBehavior::End), Some(SR0));
     }
 
     /// A registry SID follows the device: to the interface when the leaf
@@ -10190,5 +10322,190 @@ mod sid_device_tests {
             .await;
         assert_eq!(static_device(&rib, "fcbb:5::1/128"), Some(RIF0));
         assert_eq!(static_device(&rib, "fcbb:5::d6/128"), Some(RIF0));
+    }
+
+    /// Without `--feature sdplane` a cross-connect is on sr0 wherever
+    /// its next hop is.
+    #[tokio::test]
+    async fn a_cross_connect_is_on_sr0_without_the_feature() {
+        let mut rib = rib(true);
+        connected(&mut rib, "2001:db8:20::/64", RIF0);
+        connected(&mut rib, "192.0.2.0/24", RIF0);
+        assert_eq!(dx_device(&rib, "2001:db8:20::2"), Some(SR0));
+        assert_eq!(dx_device(&rib, "192.0.2.2"), Some(SR0));
+    }
+
+    /// With the feature a cross-connect is on the interface its next hop
+    /// is connected on, End.DX4 by the IPv4 table and End.DX6 by the
+    /// IPv6 one, and on sr0 when there is no such interface.
+    #[tokio::test]
+    async fn the_feature_puts_a_cross_connect_on_its_next_hops_interface() {
+        let mut rib = rib(true);
+        rib.sdplane = true;
+        rib.links.insert(RIF1, link(RIF1, "rif1", true));
+        connected(&mut rib, "2001:db8:20::/64", RIF1);
+        connected(&mut rib, "192.0.2.0/24", RIF1);
+        assert_eq!(dx_device(&rib, "2001:db8:20::2"), Some(RIF1));
+        assert_eq!(dx_device(&rib, "192.0.2.2"), Some(RIF1));
+
+        // `sid-interface` is for the SIDs with no outgoing interface: a
+        // cross-connect is not on it.
+        rib.sid_interface = Some("rif0".to_string());
+        assert_eq!(device(&rib, SidBehavior::End), Some(RIF0));
+        assert_eq!(dx_device(&rib, "2001:db8:20::2"), Some(RIF1));
+        rib.sid_interface = None;
+
+        // No route covers the next hop.
+        assert_eq!(dx_device(&rib, "2001:db8:99::2"), Some(SR0));
+        assert_eq!(dx_device(&rib, "198.51.100.2"), Some(SR0));
+        // No next hop at all.
+        assert_eq!(device(&rib, SidBehavior::EndDX6), Some(SR0));
+        // Behind a gateway: the route that covers it is not a connected
+        // one, and the next hop is no adjacency of the gateway's
+        // interface.
+        route(&mut rib, RibType::Isis, "2001:db8:30::/64", RIF1);
+        route(&mut rib, RibType::Static, "203.0.113.0/24", RIF1);
+        assert_eq!(dx_device(&rib, "2001:db8:30::2"), Some(SR0));
+        assert_eq!(dx_device(&rib, "203.0.113.2"), Some(SR0));
+        // Link-local: every interface has a route for it.
+        connected(&mut rib, "fe80::/64", RIF1);
+        assert_eq!(dx_device(&rib, "fe80::2"), Some(SR0));
+
+        // The interface is down, or not in the link table.
+        set_link_up(&mut rib, RIF1, false);
+        assert_eq!(dx_device(&rib, "2001:db8:20::2"), Some(SR0));
+        rib.links.remove(&RIF1);
+        assert_eq!(dx_device(&rib, "192.0.2.2"), Some(SR0));
+
+        // The loopback: one of the router's own addresses.
+        let mut lo = link(LO, "lo", true);
+        lo.flags |= LinkFlags::Loopback;
+        rib.links.insert(LO, lo);
+        connected(&mut rib, "2001:db8:1::1/128", LO);
+        assert_eq!(dx_device(&rib, "2001:db8:1::1"), Some(SR0));
+    }
+
+    /// A static End.DX6 and End.DX4 follow the connected route of their
+    /// next hop: on sr0 until it is there, on its interface while it is,
+    /// and on sr0 again when it goes.
+    #[tokio::test]
+    async fn a_static_cross_connect_follows_its_next_hop() {
+        let mut rib = rib(true);
+        rib.sdplane = true;
+        rib.sid_interface = Some("rif0".to_string());
+        rib.links.insert(RIF1, link(RIF1, "rif1", true));
+        let dx6: Ipv6Net = "fcbb:5::e6/128".parse().unwrap();
+        let dx4: Ipv6Net = "fcbb:5::e4/128".parse().unwrap();
+        rib.ipv6_route_add(
+            &dx6,
+            static_action(SidBehavior::EndDX6, Some("2001:db8:20::2")),
+            RT_TABLE_MAIN,
+        )
+        .await;
+        let mut entry = static_action(SidBehavior::EndDX4, None);
+        if let Nexthop::Uni(uni) = &mut entry.nexthop {
+            uni.addr = "192.0.2.2".parse().unwrap();
+        }
+        rib.ipv6_route_add(&dx4, entry, RT_TABLE_MAIN).await;
+        assert_eq!(static_device(&rib, "fcbb:5::e6/128"), Some(SR0));
+        assert_eq!(static_device(&rib, "fcbb:5::e4/128"), Some(SR0));
+
+        // The addresses come: what a resolve of the RIB finds.
+        connected(&mut rib, "2001:db8:20::/64", RIF1);
+        connected(&mut rib, "192.0.2.0/24", RIF1);
+        rib.sid_device_sync().await;
+        assert_eq!(static_device(&rib, "fcbb:5::e6/128"), Some(RIF1));
+        assert_eq!(static_device(&rib, "fcbb:5::e4/128"), Some(RIF1));
+        // The next hops are the configured ones still.
+        let nh = |rib: &Rib, prefix: &Ipv6Net| -> Option<IpAddr> {
+            let entries = rib.table_v6.get(prefix)?;
+            let entry = entries.iter().find(|e| e.rtype == RibType::Static)?;
+            match &entry.nexthop {
+                Nexthop::Uni(uni) => Some(uni.addr),
+                _ => None,
+            }
+        };
+        assert_eq!(nh(&rib, &dx6), Some("2001:db8:20::2".parse().unwrap()));
+        assert_eq!(nh(&rib, &dx4), Some("192.0.2.2".parse().unwrap()));
+
+        // One of them goes.
+        disconnect(&mut rib, "192.0.2.0/24");
+        rib.sid_device_sync().await;
+        assert_eq!(static_device(&rib, "fcbb:5::e6/128"), Some(RIF1));
+        assert_eq!(static_device(&rib, "fcbb:5::e4/128"), Some(SR0));
+
+        // A route added while the next hop is connected is there at once.
+        let other: Ipv6Net = "fcbb:5::e7/128".parse().unwrap();
+        rib.ipv6_route_add(
+            &other,
+            static_action(SidBehavior::EndDX6, Some("2001:db8:20::3")),
+            RT_TABLE_MAIN,
+        )
+        .await;
+        assert_eq!(static_device(&rib, "fcbb:5::e7/128"), Some(RIF1));
+    }
+
+    /// The static routes with an `action` are known by prefix, for the
+    /// sync not to walk the table: in at the add, out when the route is
+    /// replaced by one without an action, and out at the delete.
+    #[tokio::test]
+    async fn the_static_action_routes_are_indexed() {
+        let mut rib = rib(true);
+        let prefix: Ipv6Net = "fcbb:5::d6/128".parse().unwrap();
+        rib.ipv6_route_add(
+            &prefix,
+            static_action(SidBehavior::EndDT6, None),
+            RT_TABLE_MAIN,
+        )
+        .await;
+        assert!(rib.static_sid_routes.contains(&prefix));
+
+        let mut plain = RibEntry::new(RibType::Static);
+        plain.distance = 1;
+        plain.nexthop = Nexthop::Uni(NexthopUni {
+            addr: "2001:db8:20::2".parse().unwrap(),
+            weight: 1,
+            ..Default::default()
+        });
+        rib.ipv6_route_add(&prefix, plain.clone(), RT_TABLE_MAIN)
+            .await;
+        assert!(!rib.static_sid_routes.contains(&prefix), "no action now");
+
+        rib.ipv6_route_add(
+            &prefix,
+            static_action(SidBehavior::EndDX6, None),
+            RT_TABLE_MAIN,
+        )
+        .await;
+        assert!(rib.static_sid_routes.contains(&prefix));
+        // Another protocol's route to the prefix is not the static one.
+        let mut isis = RibEntry::new(RibType::Isis);
+        isis.nexthop = plain.nexthop.clone();
+        rib.ipv6_route_del(&prefix, isis, RT_TABLE_MAIN).await;
+        assert!(rib.static_sid_routes.contains(&prefix));
+        rib.ipv6_route_del(&prefix, RibEntry::new(RibType::Static), RT_TABLE_MAIN)
+            .await;
+        assert!(rib.static_sid_routes.is_empty());
+    }
+
+    /// A cross-connect SID of the registry whose owner named no interface
+    /// follows its next hop as a static one does.
+    #[tokio::test]
+    async fn a_registry_cross_connect_follows_its_next_hop() {
+        let mut rib = rib(true);
+        rib.sdplane = true;
+        rib.links.insert(RIF1, link(RIF1, "rif1", true));
+        let mut dx6 = sid("fcbb:1:0:0:e6::", SidBehavior::EndDX6);
+        dx6.nh6 = Some("2001:db8:20::2".parse().unwrap());
+        rib.sid_install(dx6).await;
+        assert_eq!(device_of(&rib, "fcbb:1:0:0:e6::"), SR0);
+
+        connected(&mut rib, "2001:db8:20::/64", RIF1);
+        rib.sid_device_sync().await;
+        assert_eq!(device_of(&rib, "fcbb:1:0:0:e6::"), RIF1);
+
+        disconnect(&mut rib, "2001:db8:20::/64");
+        rib.sid_device_sync().await;
+        assert_eq!(device_of(&rib, "fcbb:1:0:0:e6::"), SR0);
     }
 }

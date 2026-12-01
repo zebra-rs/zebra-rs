@@ -1394,9 +1394,17 @@ impl Rib {
         if let Nexthop::Uni(uni) = &mut entry.nexthop
             && let Some(action) = uni.seg6local_action
             && uni.ifindex_origin.is_none()
-            && let Some(ifindex) = self.resolve_sid_ifindex(action)
+            && let Some(ifindex) = self.resolve_sid_ifindex(action, uni.addr)
         {
             uni.ifindex_origin = Some(ifindex);
+        }
+        // Such a route follows its device (`Rib::sid_device_sync`).
+        if entry.rtype == RibType::Static {
+            if super::inst::is_static_sid_route(&entry) {
+                self.static_sid_routes.insert(*prefix);
+            } else {
+                self.static_sid_routes.remove(prefix);
+            }
         }
 
         let before = selected_v6(&self.table_v6, prefix).cloned();
@@ -1439,6 +1447,9 @@ impl Rib {
     pub async fn ipv6_route_del(&mut self, prefix: &Ipv6Net, entry: RibEntry, table_id: u32) {
         self.route_record
             .del(entry.rtype, table_id, (*prefix).into());
+        if entry.rtype == RibType::Static {
+            self.static_sid_routes.remove(prefix);
+        }
         let before = selected_v6(&self.table_v6, prefix).cloned();
         if entry.is_protocol() {
             let replace = rib_replace_v6(&mut self.table_v6, prefix, entry.rtype);
