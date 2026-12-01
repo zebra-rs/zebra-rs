@@ -10,6 +10,7 @@ pub mod configdb;
 pub mod endpoint;
 pub mod frr;
 pub mod mcp;
+pub mod out;
 pub mod show;
 pub mod watch;
 

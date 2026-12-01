@@ -10,6 +10,7 @@
 //! runs as root. Exit status: 0 done, 3 the daemon is not reachable, 4
 //! the caller is not allowed to be the writer, 1 anything else.
 
+use crate::outln;
 use anyhow::Result;
 use std::process::exit;
 use tonic::Request;
@@ -54,7 +55,7 @@ pub async fn wait(host: &str, timeout: u32) -> Result<()> {
     };
     if order.id != 0 {
         // The patch is JSON already: it goes in as it is.
-        println!("{{\"id\": {}, \"patch\": {}}}", order.id, order.patch);
+        outln!("{{\"id\": {}, \"patch\": {}}}", order.id, order.patch);
     }
     Ok(())
 }

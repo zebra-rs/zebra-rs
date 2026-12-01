@@ -16,6 +16,7 @@
 pub mod command;
 pub mod json;
 
+use crate::{out, outln};
 use command::Action;
 
 use crate::show::FetchError;
@@ -80,17 +81,17 @@ fn report(command: &str, err: FetchError) -> i32 {
             eprintln!("Exiting: failed to connect to any daemons. ({why})");
         }
         FetchError::Rejected(why) => {
-            println!("% Unknown command: {command} ({why})");
+            outln!("% Unknown command: {command} ({why})");
         }
-        FetchError::Failed(why) => println!("% {command}: {why}"),
+        FetchError::Failed(why) => outln!("% {command}: {why}"),
     }
     1
 }
 
 fn print_output(text: &str) {
-    print!("{text}");
+    out!("{text}");
     if !text.is_empty() && !text.ends_with('\n') {
-        println!();
+        outln!();
     }
 }
 
@@ -102,7 +103,7 @@ async fn fetch_json(host: &str, command: &str) -> Result<serde_json::Value, Fetc
 
 fn print_json(value: &serde_json::Value) {
     // serde_json cannot fail on a `Value`.
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_string())
     );
@@ -147,7 +148,7 @@ async fn run_one(host: &str, line: &str) -> i32 {
             .await
             .map(|text| print_output(&text)),
         Action::Unsupported(why) => {
-            println!("% Unknown command: {line} (zebra-rs vtysh compatibility: {why})");
+            outln!("% Unknown command: {line} (zebra-rs vtysh compatibility: {why})");
             return 1;
         }
     };
