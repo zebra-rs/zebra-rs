@@ -1,3 +1,4 @@
+use crate::{out, outln};
 use anyhow::Result;
 use std::process::exit;
 use tonic::Request;
@@ -44,7 +45,7 @@ fn exec_show_fallback(code: i32, lines: &str) -> Option<&str> {
 }
 
 fn print_show_output(text: &str, last_ended_with_newline: &mut bool) {
-    print!("{text}");
+    out!("{text}");
     if !text.is_empty() {
         *last_ended_with_newline = text.ends_with('\n');
     }
@@ -213,7 +214,7 @@ pub async fn show(host: &str, command: &str, json: bool) -> Result<()> {
         }
     }
     if !last_ended_with_newline {
-        println!();
+        outln!();
     }
 
     Ok(())

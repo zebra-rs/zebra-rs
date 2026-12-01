@@ -1,3 +1,4 @@
+use crate::{out, outln};
 use anyhow::Result;
 use std::io::Write;
 use std::process::exit;
@@ -51,9 +52,9 @@ pub async fn watch(host: &str, json: bool, path: Vec<String>) -> Result<()> {
     // the watched path; each later event is one commit.
     while let Some(event) = stream.message().await? {
         if json {
-            println!("{}", event.json);
+            outln!("{}", event.json);
         } else {
-            print!("{}", format_event(&event));
+            out!("{}", format_event(&event));
         }
         std::io::stdout().flush()?;
     }

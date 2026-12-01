@@ -1,3 +1,4 @@
+use crate::outln;
 use anyhow::Result;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -43,7 +44,7 @@ pub async fn apply(host: &str, filename: &str, command: Option<&String>) -> Resu
             } else {
                 format!("set {}", line)
             };
-            println!("line:{}", line);
+            outln!("line:{}", line);
             vec.push(ApplyRequest { line: line + "\n" });
         }
     } else if !filename.is_empty() {
@@ -82,9 +83,9 @@ pub async fn apply(host: &str, filename: &str, command: Option<&String>) -> Resu
     let reply = response.into_inner();
 
     if reply.apply_code == ApplyCode::Applied as i32 {
-        println!("applied");
+        outln!("applied");
     } else {
-        println!("error reply: {}", reply.description)
+        outln!("error reply: {}", reply.description)
     }
 
     Ok(())
