@@ -705,6 +705,9 @@ impl Rib {
         // to deliver — redirect its End.DT46 service SID to the Mirror SID.
         self.reconcile_egress_redirects().await;
         self.reconcile_egress_mpls_redirects().await;
+        // `segment-routing sid-interface` went down: the kernel dropped
+        // the SID routes that were on it, and they go to sr0.
+        self.sid_device_link_event(&link.name).await;
         self.schedule_rib_sync();
     }
 
@@ -896,6 +899,9 @@ impl Rib {
         // End.DT46 service SID from its Mirror SID redirect form.
         self.reconcile_egress_redirects().await;
         self.reconcile_egress_mpls_redirects().await;
+        // `segment-routing sid-interface` came up: the SIDs that waited
+        // on sr0 move to it.
+        self.sid_device_link_event(&link_name).await;
         // Mirror link_down: schedule a deferred Resolve so recursive
         // groups (e.g. a static whose first segment was unreachable
         // while the link was down) re-evaluate now that the IS-IS

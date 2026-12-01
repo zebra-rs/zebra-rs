@@ -2598,6 +2598,16 @@ impl FibHandle {
             let mut response = self.handle.clone().request(req).unwrap();
             while let Some(m) = response.next().await {
                 if let NetlinkPayload::Error(e) = m.payload {
+                    // Already gone: the kernel drops a device's routes
+                    // when the device goes down or away, which is what
+                    // happens to the SIDs on `segment-routing
+                    // sid-interface` before they are moved off it.
+                    if matches!(
+                        e.to_io().raw_os_error(),
+                        Some(libc::ESRCH) | Some(libc::ENOENT)
+                    ) {
+                        continue;
+                    }
                     tracing::warn!("DelRoute seg6local error: prefix={prefix} err={e}");
                 }
             }

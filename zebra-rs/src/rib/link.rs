@@ -1167,6 +1167,9 @@ impl Rib {
             if !link.is_up() {
                 self.make_link_up(link.index).await;
             }
+            // A link that appears already up sends no LinkUp: when it is
+            // `segment-routing sid-interface`, the SIDs move to it here.
+            self.sid_device_link_event(&link.name).await;
         }
 
         // Fan out an MTU change on an already-known link to protocol
@@ -1512,7 +1515,12 @@ impl Rib {
         // subscribers instead of falling through to default VRF.
         self.api_link_del(oslink.index);
         let master = self.links.get(&oslink.index).and_then(|l| l.master);
-        self.links.remove(&oslink.index);
+        let removed = self.links.remove(&oslink.index);
+        // `segment-routing sid-interface` went away: the kernel dropped
+        // the SID routes that were on it, and they go to sr0.
+        if let Some(link) = removed {
+            self.sid_device_link_event(&link.name).await;
+        }
         // Re-publish AFTER the removal so the surviving ports are read
         // against a table this link is already out of: deleting the
         // bridge's VXLAN is exactly how they lose an EVI, and reading

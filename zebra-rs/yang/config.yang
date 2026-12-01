@@ -5417,6 +5417,36 @@ module config {
          which is the natural owner of the SID/label space and the
          per-block / per-locator install state.";
 
+      leaf sid-interface {
+        if-feature feat:sdplane;
+        ext:help "Interface local SRv6 SIDs are installed on in place of sr0";
+        ext:dynamic "rib:interface";
+        type string;
+        description
+          "The interface a local SRv6 SID is installed on when it has
+           no outgoing interface of its own: End, uN, End.T, End.DT4,
+           End.DT6, End.DT46, End.M and End.B6.Encaps, whoever
+           allocated it (IS-IS, OSPFv3, BGP, a static route). The
+           kernel needs a device for such a route and forwards without
+           it; a data plane that reads the kernel's routes by device,
+           as sdplane does by its router interfaces, sees the SID only
+           on a device it knows.
+
+           While the interface is absent or down the SIDs are on the
+           sr0 dummy, as they are without this leaf, and they move
+           when it comes up. The loopback is not taken, and leaves
+           them on sr0: the kernel strips the action of a SID
+           installed there. A move is a delete of the route and an
+           add, never a replace, so that a reader of one device's
+           routes is told of both.
+
+           End.X and uA are on their adjacency's interface and stay
+           there. End.DX4 and End.DX6 stay on sr0: their device is
+           read as where to send, and that is not this interface.
+
+           Only with `--feature sdplane`.";
+      }
+
       list block {
         ext:help "SR-MPLS label block (SRGB + SRLB)";
         key "name";

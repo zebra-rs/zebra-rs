@@ -103,4 +103,19 @@ module zebra-features {
        Without SONiC's models under the YANG path the feature is
        reported at startup and there is no `sonic` subtree.";
   }
+
+  feature sdplane {
+    description
+      "zebra-rs is the control plane of an sdplane software router,
+       which reads the kernel's routes and forwards in their place. It
+       takes a local SRv6 SID (a `seg6local` route) only when the
+       route's device is one of its router interfaces, and zebra-rs
+       installs a SID that has no outgoing interface of its own on the
+       `sr0` dummy, which is none of them.
+
+       The feature adds `segment-routing sid-interface <name>`: the
+       interface such SIDs are installed on in place of `sr0`. Without
+       the leaf, and without the feature, they are on `sr0` as
+       before.";
+  }
 }
