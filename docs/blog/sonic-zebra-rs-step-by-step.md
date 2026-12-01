@@ -1,8 +1,8 @@
 # SONiC with zebra-rs, step by step: build the image, boot it, configure it
 
-*zebra-rs 26.11.4 · SONiC master (Debian 13) · November 2026 · DRAFT*
+*zebra-rs 26.12.1 · SONiC master (Debian 13) · December 2026*
 
-> **Draft note.** All output below is from a SONiC **virtual switch**.
+> **Note.** All output below is from a SONiC **virtual switch**.
 > Nothing here has been run on hardware. The source is published: the
 > `zebra-rs-container` branch of `zebra-rs/sonic-buildimage`, which pins
 > a commit of zebra-rs's `main`.
