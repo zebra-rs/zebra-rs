@@ -348,6 +348,13 @@ impl CommitHistory {
         self.dir.replace(Some(dir.to_path_buf()));
     }
 
+    /// How many commits have been recorded, those no longer kept
+    /// included: it moves with every commit the history has, and with
+    /// nothing else.
+    pub fn recorded(&self) -> u64 {
+        self.next_seq.get()
+    }
+
     pub fn len(&self) -> usize {
         self.records.borrow().len()
     }

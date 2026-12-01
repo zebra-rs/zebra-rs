@@ -612,6 +612,104 @@ async fn a_commit_writes_config_db_through_the_writer() {
     assert_eq!(cm.history.len(), 1);
 }
 
+/// A line typed in the session of `ctx`, as [`session`] types one in no
+/// session.
+async fn typed_by(cm: &mut ConfigManager, ctx: &Context, line: &str) -> String {
+    let (tx, mut rx) = oneshot::channel();
+    let request = super::super::api::ExecuteRequest {
+        mode: "configure".to_string(),
+        input: line.to_string(),
+        ctx: ctx.clone(),
+        resp: tx,
+    };
+    cm.process_message(Message::Execute(request)).await;
+    loop {
+        tokio::select! {
+            reply = &mut rx => return reply.expect("a reply").output,
+            Some(message) = cm.rx.recv() => cm.process_message(message).await,
+        }
+    }
+}
+
+/// Every session has a candidate of its own, and a `commit` writes to
+/// CONFIG_DB what its own session has pending and nobody else's. The
+/// commit is made of that session's candidate when the writer has
+/// answered, in that session's name and with its comment; the other
+/// session's edits are still its own to commit.
+#[tokio::test]
+async fn a_session_has_its_own_edits_written() {
+    let mut cm = manager("sessions");
+    let db = shared(tables());
+    import(&cm, tables());
+    let orders = writer(&cm, db.clone(), None);
+    tokio::task::yield_now().await;
+
+    let alice = Context::session(Some((1, 1)), Some("alice".to_string()));
+    let bob = Context::session(Some((2, 2)), Some("bob".to_string()));
+    typed_by(&mut cm, &alice, "set sonic PORT Ethernet0 mtu 1500").await;
+    typed_by(&mut cm, &bob, "set sonic PORT Ethernet4 mtu 9000").await;
+    assert_eq!(
+        typed_by(&mut cm, &alice, "compare formal").await,
+        "-sonic PORT Ethernet0 mtu 9100\n+sonic PORT Ethernet0 mtu 1500\n"
+    );
+
+    assert_eq!(
+        typed_by(&mut cm, &alice, "commit comment smaller frames").await,
+        ""
+    );
+    assert_eq!(orders.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let written = db.lock().unwrap().clone();
+    assert_eq!(written["PORT"]["Ethernet0"]["mtu"], "1500");
+    assert!(written["PORT"]["Ethernet4"].get("mtu").is_none());
+    assert!(running(&cm).contains("sonic PORT Ethernet0 mtu 1500\n"));
+    assert!(!running(&cm).contains("Ethernet4 mtu"));
+    let history = cm.commit_history();
+    assert!(history.contains("alice"), "{history}");
+    assert!(history.contains("smaller frames"), "{history}");
+    assert_eq!(typed_by(&mut cm, &alice, "compare formal").await, "");
+
+    // Bob's edit is still pending, in his session, on what is running
+    // now, and his commit writes it.
+    assert_eq!(
+        typed_by(&mut cm, &bob, "compare formal").await,
+        "+sonic PORT Ethernet4 mtu 9000\n"
+    );
+    // He is told that someone committed meanwhile: Alice did.
+    assert_eq!(
+        typed_by(&mut cm, &bob, "commit").await,
+        "Note: others committed while these edits were pending; see `show commit history`\n"
+    );
+    assert_eq!(orders.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(db.lock().unwrap()["PORT"]["Ethernet4"]["mtu"], "9000");
+    assert_eq!(cm.history.len(), 2);
+
+    // A copy of CONFIG_DB changes what is running under a session's
+    // edits as a commit does, and is not one: there is nothing in the
+    // history to send the session to. On a device every commit of
+    // `sonic` comes back as such a copy, the session's own first.
+    let carol = Context::session(Some((3, 3)), Some("carol".to_string()));
+    typed_by(
+        &mut cm,
+        &carol,
+        "set sonic PORT Ethernet0 admin_status down",
+    )
+    .await;
+    let mut copied = db.lock().unwrap().clone();
+    copied["PORT"]["Ethernet4"]["description"] = serde_json::json!("set on the host");
+    *db.lock().unwrap() = copied.clone();
+    assert_eq!(import(&cm, copied).apply_code, ApplyCode::Applied);
+    assert_eq!(
+        typed_by(&mut cm, &carol, "compare formal").await,
+        "-sonic PORT Ethernet0 admin_status up\n+sonic PORT Ethernet0 admin_status down\n"
+    );
+    assert_eq!(typed_by(&mut cm, &carol, "commit").await, "");
+    assert!(running(&cm).contains("sonic PORT Ethernet4 description set on the host\n"));
+    assert_eq!(
+        db.lock().unwrap()["PORT"]["Ethernet0"]["admin_status"],
+        "down"
+    );
+}
+
 /// What the writer refuses is not committed, here or there, and the
 /// reason is the answer. The edits stay to be corrected.
 #[tokio::test]

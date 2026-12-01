@@ -152,6 +152,16 @@ pub struct SessionCandidate {
     /// The running config `tree` is an edit of.
     base: Rc<Config>,
     notes: Notes,
+    /// How many commits the history had recorded when `base` was the
+    /// running config ([`CommitHistory::recorded`]). The running config
+    /// also changes without a commit, where it has a copy of CONFIG_DB
+    /// that follows CONFIG_DB (`config::configdb`): the session is told
+    /// of commits others made, which it can look up in the history, and
+    /// a copy is not one. Its own commit of `sonic` comes back as such a
+    /// copy before it is made here.
+    ///
+    /// [`CommitHistory::recorded`]: super::history::CommitHistory::recorded
+    recorded: u64,
     /// `tree` holds a config file whose commit was refused: see
     /// `ConfigStore::refused_load`, which is this while the session's
     /// command runs.
@@ -187,6 +197,7 @@ impl ConfigManager {
         candidate: Rc<Config>,
         base: &Rc<Config>,
         notes: Option<&mut Notes>,
+        recorded: u64,
     ) -> Rc<Config> {
         let running = self.store.running.borrow().clone();
         if Rc::ptr_eq(base, &running) {
@@ -228,7 +239,12 @@ impl ConfigManager {
         let Some(notes) = notes else {
             return candidate;
         };
-        notes.others = true;
+        // Others committed if the history has commits the session has
+        // not seen. What else changed the running config is a copy of
+        // CONFIG_DB, which is told only where it met an edit, below.
+        if self.history.recorded() != recorded {
+            notes.others = true;
+        }
 
         // The rebase left each leaf both changed with the committed
         // value. The session's edit goes back on it, unless the commit
@@ -321,8 +337,14 @@ impl ConfigManager {
         let mut candidates = self.candidates.borrow_mut();
         let (tree, refused_load) = match candidates.get_mut(&key) {
             Some(known) => {
-                known.tree = self.carry(known.tree.clone(), &known.base, Some(&mut known.notes));
+                known.tree = self.carry(
+                    known.tree.clone(),
+                    &known.base,
+                    Some(&mut known.notes),
+                    known.recorded,
+                );
                 known.base = running.clone();
+                known.recorded = self.history.recorded();
                 (known.tree.clone(), known.refused_load)
             }
             None if !create => return None,
@@ -341,6 +363,7 @@ impl ConfigManager {
                         tree: tree.clone(),
                         base: running.clone(),
                         notes: Notes::default(),
+                        recorded: self.history.recorded(),
                         refused_load,
                     },
                 );
@@ -363,7 +386,7 @@ impl ConfigManager {
         let Some(entered) = entered else {
             return;
         };
-        let shared = self.carry(entered.shared, &entered.running, None);
+        let shared = self.carry(entered.shared, &entered.running, None, 0);
         let tree = self.store.candidate.replace(shared);
         let refused_load = self.store.refused_load.replace(entered.shared_refused_load);
         // Whatever the command did (an edit, a commit, a discard, a
@@ -383,6 +406,7 @@ impl ConfigManager {
         }
         candidate.tree = tree;
         candidate.base = base;
+        candidate.recorded = self.history.recorded();
         candidate.refused_load = refused_load;
     }
 
