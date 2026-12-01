@@ -1,3 +1,4 @@
+use crate::{out, outln};
 use anyhow::Result;
 use std::process::exit;
 use tonic::Request;
@@ -52,9 +53,9 @@ pub async fn clear(host: &str, command: &str) -> Result<()> {
     let reply = response.into_inner();
 
     if !reply.str.is_empty() {
-        print!("{}", reply.str);
+        out!("{}", reply.str);
         if !reply.str.ends_with('\n') {
-            println!();
+            outln!();
         }
     }
 

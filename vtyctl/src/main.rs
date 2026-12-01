@@ -8,6 +8,7 @@ pub mod apply;
 pub mod clear;
 pub mod endpoint;
 pub mod mcp;
+pub mod out;
 pub mod show;
 pub mod watch;
 
