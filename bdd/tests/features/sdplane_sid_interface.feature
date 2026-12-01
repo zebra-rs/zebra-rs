@@ -32,7 +32,9 @@ Feature: segment-routing sid-interface puts local SIDs on a named interface
     Then kernel route "fcbb:1::/128" in namespace "z1" should eventually contain "action End dev sr0"
     And kernel route "fcbb:1:0:0:d6::/128" in namespace "z1" should eventually contain "action End.DT6"
     And kernel route "fcbb:1:0:0:d6::/128" in namespace "z1" should eventually contain "dev sr0"
-    And kernel route "fcbb:1:0:0:e6::/128" in namespace "z1" should eventually contain "dev sr0"
+    # The cross-connect is on its next hop's interface with the feature,
+    # whatever the leaf says (sdplane_cross_connect.feature).
+    And kernel route "fcbb:1:0:0:e6::/128" in namespace "z1" should eventually contain "nh6 2001:db8:12::2 dev rif0"
     # An End.X is on its adjacency's interface, with the feature or not.
     And command "ip -6 route show proto isis" in namespace "z1" should eventually contain "action End.X nh6 2001:db8:12::2 dev rif0"
 
@@ -46,8 +48,7 @@ Feature: segment-routing sid-interface puts local SIDs on a named interface
     When I apply command "set segment-routing sid-interface rif0" in namespace "z1"
     Then kernel route "fcbb:1::/128" in namespace "z1" should eventually contain "action End dev rif0"
     And kernel route "fcbb:1:0:0:d6::/128" in namespace "z1" should eventually contain "dev rif0"
-    # The cross-connect stays: its device is read as where to send.
-    And kernel route "fcbb:1:0:0:e6::/128" in namespace "z1" should eventually contain "dev sr0"
+    And kernel route "fcbb:1:0:0:e6::/128" in namespace "z1" should eventually contain "nh6 2001:db8:12::2 dev rif0"
     And command "ip -6 route show proto isis" in namespace "z1" should eventually contain "action End.X nh6 2001:db8:12::2 dev rif0"
     And show command "show ipv6 route" in namespace "z1" should eventually contain "rif0, seg6local End"
     # A static route added now is on the interface at once.
@@ -61,6 +62,9 @@ Feature: segment-routing sid-interface puts local SIDs on a named interface
     Then kernel route "fcbb:1::/128" in namespace "z1" should eventually contain "action End dev rif1"
     And kernel route "fcbb:1:0:0:d6::/128" in namespace "z1" should eventually contain "dev rif1"
     And kernel route "fcbb:1:0:0:1::/128" in namespace "z1" should eventually contain "dev rif1"
+    # The cross-connect is not on the named interface: its device is
+    # read as where to send, and its next hop is on rif0.
+    And kernel route "fcbb:1:0:0:e6::/128" in namespace "z1" should eventually contain "nh6 2001:db8:12::2 dev rif0"
 
   Scenario: The SIDs wait on sr0 while the interface is down
     Given the test topology exists
@@ -88,7 +92,7 @@ Feature: segment-routing sid-interface puts local SIDs on a named interface
     Then kernel route "fcbb:1::/128" in namespace "z1" should eventually contain "action End dev sr0"
     And kernel route "fcbb:1:0:0:d6::/128" in namespace "z1" should eventually contain "dev sr0"
     And kernel route "fcbb:1:0:0:1::/128" in namespace "z1" should eventually contain "dev sr0"
-    And kernel route "fcbb:1:0:0:e6::/128" in namespace "z1" should eventually contain "dev sr0"
+    And kernel route "fcbb:1:0:0:e6::/128" in namespace "z1" should eventually contain "nh6 2001:db8:12::2 dev rif0"
 
   Scenario: Teardown topology
     Given the test topology exists

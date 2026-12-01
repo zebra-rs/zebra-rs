@@ -5441,8 +5441,10 @@ module config {
            routes is told of both.
 
            End.X and uA are on their adjacency's interface and stay
-           there. End.DX4 and End.DX6 stay on sr0: their device is
-           read as where to send, and that is not this interface.
+           there. End.DX4 and End.DX6 are never on this interface:
+           their device is read as where to send. The feature puts
+           them on the interface their next hop is on (see the
+           feature's description).
 
            Only with `--feature sdplane`.";
       }
