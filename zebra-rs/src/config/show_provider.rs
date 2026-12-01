@@ -76,7 +76,7 @@ impl pb::show_provider_service_server::ShowProviderService for ShowProviderBridg
                 .await
                 .map_err(|_| tonic::Status::unavailable("config manager unavailable"))?;
         }
-        tracing::info!(names = ?names, "show provider registered");
+        tracing::debug!(names = ?names, "show provider registered");
 
         let (orders_tx, orders_rx) = mpsc::channel(ORDER_BUFFER);
         tokio::spawn(bridge(
