@@ -10,12 +10,11 @@
 >    container, so its FPM connection never completes and no route
 >    reaches the ASIC. Step 5 shows the symptom and a lab-only
 >    workaround. The image needs a real fix first.
-> 2. **The branches are not all published.** The guide builds the
->    `zebra-rs-container` branch of `zebra-rs/sonic-buildimage`, whose
->    latest commits are local, and it pins zebra-rs's `sonic` branch,
->    which is draft PR #2701.
-> 3. All output below is from a SONiC **virtual switch**. Nothing here
+> 2. All output below is from a SONiC **virtual switch**. Nothing here
 >    has been run on hardware.
+>
+> The source is published: the `zebra-rs-container` branch of
+> `zebra-rs/sonic-buildimage`, which pins a commit of zebra-rs's `main`.
 
 SONiC runs its routing stack in one container, named `bgp`. Today that
 container holds FRR. This guide replaces it with **zebra-rs**: one Rust
