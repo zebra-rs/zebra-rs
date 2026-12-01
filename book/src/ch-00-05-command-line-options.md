@@ -141,6 +141,14 @@ Without the flag all of that is unchanged, and the daemon does not serve
 the interface a writer of CONFIG_DB uses.
 `docs/design/sonic-junos-style-config.md` has the design.
 
+`--feature sdplane` is for a router whose data plane is sdplane, which
+reads the kernel's routes and forwards in their place. It adds
+`segment-routing sid-interface <name>`, which installs the local SRv6
+SIDs that have no outgoing interface on the named interface, where they
+are on the `sr0` dummy by default: see
+[The device of a local SID](ch-04-00-srv6.md#the-device-of-a-local-sid).
+Without that leaf the flag changes nothing.
+
 The DHCP *client* is not among them. `interface <name> ipv4 address
 dhcp`, `ipv6 address autoconf`, `ipv6 address dhcpv6` and their options
 are there without any flag, and so is the use of the name servers they

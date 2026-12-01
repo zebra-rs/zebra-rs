@@ -9085,6 +9085,8 @@ module test-insomnia-gated {
         let warnings = feature_warnings(&[
             "insomnia",
             "etree",
+            "sonic",
+            "sdplane",
             "zebra-features:insomnia",
             "iana-bgp-types:graceful-restart",
         ]);
@@ -9741,6 +9743,35 @@ module test-insomnia-gated {
 
     fn shipped_tree(features: &[&str]) -> Rc<Entry> {
         shipped_tree_mode("configure", features)
+    }
+
+    /// `segment-routing sid-interface` is there only with `--feature
+    /// sdplane`. The rest of `segment-routing` is there either way.
+    #[test]
+    fn shipped_sid_interface_gated_on_sdplane() {
+        let child = |e: &Rc<Entry>, name: &str| -> Option<Rc<Entry>> {
+            e.dir.borrow().iter().find(|c| c.name == name).cloned()
+        };
+        let segment_routing = |features: &[&str]| {
+            let set = child(&shipped_tree(features), "set").expect("set subtree");
+            child(&set, "segment-routing").expect("segment-routing subtree")
+        };
+
+        let stock = segment_routing(&[]);
+        assert!(child(&stock, "locator").is_some());
+        assert!(
+            child(&stock, "sid-interface").is_none(),
+            "sid-interface must be absent on a stock start"
+        );
+        // Another feature does not bring it.
+        assert!(child(&segment_routing(&["insomnia"]), "sid-interface").is_none());
+
+        let sdplane = segment_routing(&["sdplane"]);
+        assert!(child(&sdplane, "locator").is_some());
+        assert!(
+            child(&sdplane, "sid-interface").is_some(),
+            "sid-interface with --feature sdplane"
+        );
     }
 
     /// The whole VyOS-style `firewall` subtree (firewall.yang, used
