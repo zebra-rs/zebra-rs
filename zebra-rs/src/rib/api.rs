@@ -160,6 +160,13 @@ pub enum RibRx {
     /// renamed the system itself (`rib::hostname`): a subscriber left
     /// with the OS name then looks at that name again.
     HostnameUpdate(Option<String>),
+    /// The name of the interface the RIB installs a local SRv6 SID with
+    /// no outgoing interface on (End, uN, End.DT*): `segment-routing
+    /// sid-interface` while that interface is up, the `sr0` dummy
+    /// otherwise. Sent to every subscriber when it changes and replayed
+    /// to one that subscribes later, for a protocol to show its own
+    /// SIDs where they are. One that was never told has them on `sr0`.
+    SidDevice(String),
     /// Bridge FDB entry just learned (or installed) on this host —
     /// emitted by RIB when a `FibMessage::NewNeighbor` for an
     /// AF_BRIDGE entry resolves to a known VNI. The EVPN advertise
@@ -569,6 +576,15 @@ impl Rib {
     pub fn api_hostname_update(&self, hostname: Option<String>) {
         for (_, sub) in self.client_registry.iter() {
             let _ = sub.rib_rx_tx.send(RibRx::HostnameUpdate(hostname.clone()));
+        }
+    }
+
+    /// Push the device of the local SIDs with no outgoing interface
+    /// ([`RibRx::SidDevice`]) to every subscriber: the SIDs are in the
+    /// main table, whatever VRF their owner runs in.
+    pub fn api_sid_device_update(&self, name: &str) {
+        for (_, sub) in self.client_registry.iter() {
+            let _ = sub.rib_rx_tx.send(RibRx::SidDevice(name.to_string()));
         }
     }
 

@@ -447,6 +447,12 @@ pub struct Isis {
     /// locator's prefix changes underneath us.
     pub sr_end_sid: Option<std::net::Ipv6Addr>,
 
+    /// The interface the RIB installs the End / uN SID on, as it told
+    /// (`RibRx::SidDevice`): `segment-routing sid-interface`, or the sr0
+    /// dummy. `None` until the RIB says otherwise, which is sr0. Only
+    /// `show isis route` reads it, for its local SID table.
+    pub sid_device: Option<String>,
+
     /// End.M (Mirror SID) addresses currently registered with the RIB
     /// SID registry for egress protection. Tracked so `update_mirror_sids`
     /// can SidDel the previous set before re-adding the entries that still
@@ -930,6 +936,7 @@ impl Isis {
                 sr_block: None,
                 sr_locator: None,
                 sr_end_sid: None,
+                sid_device: None,
                 installed_mirror_sids: std::collections::BTreeSet::new(),
                 installed_mirror_routes: std::collections::BTreeSet::new(),
                 mirror_labels: std::collections::BTreeMap::new(),
@@ -1900,6 +1907,9 @@ impl Isis {
             }
             RibRx::HostnameUpdate(hostname) => {
                 self.rib_hostname_update(hostname);
+            }
+            RibRx::SidDevice(name) => {
+                self.sid_device = Some(name);
             }
             // Redistribute deliveries from RIB — initial walk (chunks
             // ending in `bulk: Eor`) plus steady-state deltas

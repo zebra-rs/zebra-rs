@@ -272,6 +272,12 @@ and table, and a `Local SRv6 SIDs:` table when SRv6 is enabled. The
 `Label(s)` column is the route's Prefix-SID label, marked `(impl-null)`
 when the next hop is the destination and pops it.
 
+The `Interface` of a local SID is the device its route is installed on:
+the adjacency's interface for an End.X or uA SID, and for the End or uN
+SID the `sr0` dummy, or the interface
+[`segment-routing sid-interface`](ch-04-00-srv6.md#segment-routing-sid-interface)
+names while it is up.
+
 ```
 r1> show isis route
 Area 49.0001:
