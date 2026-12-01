@@ -11,6 +11,258 @@
 # Fields "distribution" and "urgency" are optional per-entry; if you omit them,
 # changelog-gen.sh defaults to distribution "unstable" and urgency "medium".
 
+- semver: 26.12.1
+  date: 2026-12-01T18:00:00+09:00
+  distribution: unstable
+  urgency: medium
+  packager: Kunihiro Ishiguro <kunihiro@zebra.rs>
+  changes:
+    - note: |
+        ### Upgrade notes
+        * BGP takes a family from a neighbor only when the session
+          negotiated it: both OPENs carried it, or ours did and the
+          neighbor sent no Multiprotocol capability at all. The NLRI
+          of any other family is ignored, with one info line per
+          family and session. IPv4 unicast from a neighbor whose
+          OPEN did not list it used to be installed, and so was
+          every family our own OPEN did not carry
+        * A change to a neighbor's own `add-path`,
+          `graceful-restart` or `long-lived-graceful-restart`
+          statements resets its session, and so does a change to its
+          families while its OPEN is out and the session is not yet
+          Established. They used to wait for the next `clear bgp`
+        * `long-lived-graceful-restart` is on only with `enabled
+          true`. `enabled false` used to turn it on, and so did a
+          `restart-time` with no `enabled` leaf
+        * `neighbor <address> enabled false` is an administrative
+          shutdown, shown as `Idle (Admin)`. The line used to be
+          accepted and do nothing
+        * A route learned with a link-local IPv6 next-hop is
+          advertised with this router's own address as next-hop to
+          every neighbor. It used to go out with the link-local
+          unchanged to an iBGP neighbor without `next-hop-self`, and
+          to an eBGP neighbor with `next-hop-unchanged` or
+          `route-server-client`, which could not use it unless it
+          sat on the same link. FRR does the same
+        * On an exchange LAN where members peer with a zebra-rs
+          route server by link-local address and announce no global
+          next-hop, traffic between two members now passes through
+          the server
+        * Such a route is not advertised over an IPv4-transport
+          session whose interface has no global IPv6 address: there
+          is no address of ours to put in it
+        * `update-source <address>` on a neighbor-group: an address
+          of the other family now clears a member's source, where it
+          left the earlier one in place
+        * A static route's `segments` list is visited in the order
+          written, as iproute2's `segs`. A list of two or more
+          segments was visited last segment first, and `encap-type
+          H.Encap.Red` dropped the first one. A list written
+          backwards to make up for it has to be turned round
+        * `vtyctl apply` commits only the lines of its document. The
+          uncommitted edits of a configure session used to be
+          committed with it, and thrown away when the apply was
+          refused; they now stay pending, changed only where the
+          apply changed the running config. A whole-config document
+          still replaces them
+        * `delete` names its target in full: `delete interface eth1`
+          with only `eth10` configured is refused, where it removed
+          the whole `interface` list. An empty document given to
+          `vtyctl apply` applies nothing; it deleted the running
+          config
+        * `show co`, `show com` and `show comm` are ambiguous between
+          `show commit` and `show community-set`, and `r` in
+          configure mode between `rollback` and `run`
+        * An OSPFv2 virtual link whose far end is reached only
+          through a default route sends its first Hello one
+          HelloInterval after the link comes up. It was sent at once
+        * The FPM stream no longer carries the loopback and
+          link-local routes (127.0.0.0/8, ::1/128, fe80::/10)
+        * `vtyctl` ends quietly with status 141 when the reader of
+          its output goes away (a pager left early, `| head -1`).
+          It panicked
+        * Building `vty` needs `libncurses-dev`. Without it the
+          build stops with a message, rather than produce a shell
+          that cannot see the terminal
+    - note: |
+        ### BGP: address families follow the OPENs
+        * The receive side takes a family only from a session that
+          negotiated it, as the send side always did (started by
+          @kurokiyokiyo for IPv4 unicast, then widened to every
+          family). What is not negotiated is dropped from MP_REACH,
+          MP_UNREACH and the IPv4 NLRI fields, and its End-of-RIB
+          ends no stale period
+        * A neighbor whose OPEN has no Multiprotocol capability at
+          all is taken to support unicast, labeled unicast and
+          flowspec for IPv4 and IPv6, and EVPN, as FRR does. `show
+          bgp neighbor` says the family is taken as supported
+        * The Reserved octet of the Multiprotocol capability is
+          ignored (RFC 4760): a neighbor that sent it non-zero was
+          sent none of that family
+        * ADD-PATH and extended message are negotiated per OPEN. An
+          attempt that exchanged OPENs and ended before Established
+          left its capabilities to the next connection, which could
+          then send path identifiers, or an UPDATE above 4096
+          bytes, to a neighbor that had not asked for them
+        * MUP routes are withdrawn on treat-as-withdraw and on a
+          loop reject, as every other family is
+        * With `rib-sharding` above 1 the session-up IPv4 dump goes
+          only to the neighbors that negotiated IPv4 unicast, and is
+          completed only for the session that started it
+        * A session reset that does not fit on the event queue (a
+          config change, `clear bgp`, BFD down or interface down
+          during an ingest backlog) is kept and run. It was dropped
+          with nothing logged
+    - note: |
+        ### BGP: link-local next-hops
+        * An IPv6 unicast route learned with a link-local next-hop
+          is pinned to the interface it was received on (contributed
+          by @kurokiyokiyo). The RIB used to resolve it to the first
+          interface with a connected fe80::/64. A neighbor
+          configured by its link-local address is pinned as an
+          interface neighbor is
+        * A change of `bestpath always-compare-med` or `bestpath med
+          missing-as-worst` re-runs best path for the prefixes
+          learned only from interface neighbors too, IPv6 and
+          IPv4 over RFC 8950
+        * With `encapsulation-type srv6`: a re-announcement without
+          a SID withdraws the neighbor's earlier path, an
+          interface-neighbor route no longer takes another path's
+          SRv6 transport, and a link-local path whose SIDs cannot
+          serve IPv6 is pinned
+        * A link-local next-hop is never passed along (see the
+          upgrade notes); the route-server chapter of the book says
+          what that means for an exchange LAN
+    - note: |
+        ### BGP: update-source by interface, shutdown, restart
+        * `update-source <interface>` (and `transport
+          local-address`) on a neighbor, a neighbor-group and a
+          per-VRF neighbor, as SONiC's templates write it
+          (`update-source Loopback4096`). The name stands for that
+          interface's address of the neighbor's family, the one
+          sharing the most leading bits with the neighbor's, and
+          follows the interface's link and address events. While
+          the interface gives no address the neighbor is not dialed
+        * `neighbor <address> enabled false` stops the session and
+          refuses to dial or accept until `enabled true`; SONiC's
+          `config bgp shutdown neighbor` writes it
+        * `--claim-main-bgp`: at startup the main-table BGP routes
+          an earlier run left in the kernel are taken back and
+          swept, like the leftovers of the other protocols. Off by
+          default, for a host where zebra-rs is the only BGP
+          speaker: there a restart used to leave a path that had
+          gone away in the kernel
+    - note: |
+        ### Configuration: compare, commit history, rollback
+        * `compare` in configure mode prints only what `commit`
+          would change: removed lines with `-`, added lines with
+          `+`, inside the blocks they are in. `compare formal` lists
+          the changed `set` lines, and `show | compare` reaches the
+          same command
+        * The configurations of the last 50 commits that changed
+          something are kept, in memory until the daemon restarts.
+          `show commit history` lists them, commit 0 the running
+          config, each with its time and a revision that does not
+          change, `<daemon start>-<count>`
+        * `rollback <n>` and `rollback revision <id>` put a commit's
+          configuration in the candidate; nothing changes until
+          `commit`, which is itself a new commit 0. `compare
+          rollback <n>` and `compare rollback revision <id>` show
+          the difference without loading anything
+        * A `vtyctl apply` leaves a session's uncommitted edits
+          pending and carries them over what it committed (see the
+          upgrade notes); a refused apply puts them back the same
+          way
+        * A static route's `segments` list or MPLS `label` stack
+          reordered in one commit is applied as configured. A swap
+          of two values lost one, and a value put in front was
+          appended
+        * A replaced configuration tree is freed. Every commit and
+          every discard left one allocated
+    - note: |
+        ### SONiC
+        * `--feature sonic`: a `sonic` configuration subtree whose
+          schema is SONiC's own YANG models, holding a copy of
+          CONFIG_DB. It is edited in the candidate like the rest;
+          `compare config-db` prints the pending edits as the JSON
+          Patch `config apply-patch` takes, and `commit` hands that
+          patch to a writer process on the device (`vtyctl
+          config-db`) and is made when the writer has written it.
+          Without the flag nothing of it runs and the configuration
+          is read and written as before
+        * `vtyctl vtysh -c '<FRR command>'`, or the binary started
+          under the name `vtysh`: what SONiC's tooling runs. Text
+          `show` and `clear bgp` commands are mapped, and BGP
+          summary and route JSON are re-shaped into FRR's schema
+          for bgpmon, `show ip bgp summary` and route_check. A
+          `json` command it does not know is refused, never passed
+          through
+        * JSON gains what those tools read: a route's `offloaded`
+          and `uptime`; a summary peer's `session_state`,
+          `established_msec`, `local_as`, `description` and
+          `hostname`; a family's `rib_entries`
+        * libyang 2.5, which reads SONiC's models
+        * Docs: the architecture of zebra-rs on SONiC, the plan and
+          BGP gap list after the first SONiC VS runs, a
+          step-by-step guide, and the design of a Junos-style
+          configuration experience
+    - note: |
+        ### SRv6
+        * A SID whose flavor the kernel does not perform (USD
+          anywhere, PSP on End.X) is installed with the flavors it
+          does, rather than not at all: `flavor usd` used to leave
+          the End SID, and `flavor psp` every End.X SID, out of the
+          kernel. Each such SID is reported once
+        * The shows print a local SID's flavors, `seg6local End
+          (USD)`, and `show ipv6 route` names the ones the kernel
+          left out, `[USD not in kernel]`. `show segment-routing
+          srv6 sid`, `show ospfv3 srv6` and `show isis route` print
+          them too, and the JSON forms gain `flavors`. `show ospfv3
+          database detail` names the endpoint behavior, `28 (End
+          (USD))`
+        * `--feature sdplane`, for a router whose data plane reads
+          the kernel's routes by device. `segment-routing
+          sid-interface <name>` installs the SIDs with no outgoing
+          interface (End, uN, End.T, End.DT4, End.DT6, End.DT46,
+          End.M, End.B6.Encaps) on that interface in place of the
+          `sr0` dummy, and on `sr0` while it is down. With the
+          flag, and with the leaf or without, an End.DX4 or End.DX6
+          SID is installed on the interface its next hop is
+          connected on. A move is a delete of the route and an add,
+          never a replace
+        * `show isis route` names the interface its End SID is
+          installed on
+        * A static `action End` route on the same device as a
+          protocol's End SID is installed at once; it came a second
+          late
+    - note: |
+        ### OSPF
+        * Redistribution originates an LSA only for a route that is
+          new or changed, each route by itself, in OSPFv2 and
+          OSPFv3: 199 added routes cost 199 LS Updates, where they
+          cost 20,102. A redistributed route no longer originates a
+          Router-LSA, and the `default-information originate` LSA
+          is looked at again only when the default route changes
+        * Packets of up to 64 KB are received: two zebra-rs routers
+          synchronize up to 1,819 AS-external LSAs, where the limit
+          was 453. A truncated datagram and a failed send are
+          logged, at most one line per 10 seconds
+        * An OSPFv2 virtual link's first Hello waits for the route
+          to its far end, so a multi-hop virtual adjacency no
+          longer starts one HelloInterval late
+        * Docs: an assessment of RFC 4222 against the
+          implementation, and a plan for sizing packets to the MTU
+    - note: |
+        ### vty, vtyctl and build
+        * The `vty` of the Ubuntu 26.04 package clears the screen
+          on Ctrl-L and has bracketed paste again. It was built
+          without a terminfo library and saw no capability of any
+          terminal
+        * `vtyctl show ... | less`, left early, no longer panics
+          with "failed printing to stdout: Broken pipe"
+        * `show provider registered` is a debug log line; `make
+          run` starts the daemon with no feature
+
 - semver: 26.11.4
   date: 2026-11-14T18:00:00+09:00
   distribution: unstable
