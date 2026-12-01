@@ -1611,6 +1611,11 @@ pub struct Rib {
     /// it is up, in place of the `sr0` dummy
     /// ([`Self::resolve_sid_device_ifindex`]).
     pub sid_interface: Option<String>,
+    /// The name of the SID device the protocols were last told
+    /// (`RibRx::SidDevice`), and what one subscribing now is told. `None`
+    /// until it is first told, which is while nothing ever moved a SID
+    /// off sr0: a protocol takes its SIDs to be there.
+    pub sid_device_announced: Option<String>,
     /// The registry SIDs whose device the RIB chose and which follow the
     /// SID device when it changes ([`Self::sid_device_sync`]). A SID
     /// whose owner named its interface (End.X, uA) is not one.
@@ -1758,6 +1763,7 @@ impl Rib {
             sdplane: false,
             sid_interface_config: None,
             sid_interface: None,
+            sid_device_announced: None,
             sid_device_sids: BTreeSet::new(),
             static_sid_routes: BTreeSet::new(),
             addr_recovery: BTreeMap::new(),
@@ -2482,6 +2488,30 @@ impl Rib {
             self.ipv6_route_del(&prefix, old, RT_TABLE_MAIN).await;
             self.ipv6_route_add(&prefix, entry, RT_TABLE_MAIN).await;
         }
+
+        self.sid_device_announce();
+    }
+
+    /// Tell the protocols the SID device when it is another than they
+    /// were last told (`RibRx::SidDevice`), so that each shows its SIDs
+    /// where they are. After the SIDs moved: until then the name told
+    /// before is the right one.
+    fn sid_device_announce(&mut self) {
+        let Some(name) = self
+            .resolve_sid_device_ifindex()
+            .and_then(|ifindex| self.links.get(&ifindex))
+            .map(|link| link.name.clone())
+        else {
+            return;
+        };
+        // Never told and on sr0: what every protocol takes it to be.
+        if self.sid_device_announced.is_none() && name == SR0_DUMMY_NAME {
+            return;
+        }
+        if self.sid_device_announced.as_deref() != Some(name.as_str()) {
+            self.api_sid_device_update(&name);
+            self.sid_device_announced = Some(name);
+        }
     }
 
     /// Change the device a SID is recorded on, with the next-hop group
@@ -3065,6 +3095,13 @@ impl Rib {
             && tx
                 .send(RibRx::HostnameUpdate(Some(hostname.clone())))
                 .is_err()
+        {
+            return false;
+        }
+        // The SID device, likewise: a protocol spawned after the SIDs
+        // moved off sr0 was not there to be told.
+        if let Some(name) = &self.sid_device_announced
+            && tx.send(RibRx::SidDevice(name.clone())).is_err()
         {
             return false;
         }
@@ -10507,5 +10544,70 @@ mod sid_device_tests {
         disconnect(&mut rib, "2001:db8:20::/64");
         rib.sid_device_sync().await;
         assert_eq!(device_of(&rib, "fcbb:1:0:0:e6::"), SR0);
+    }
+
+    /// A protocol subscribed to `rib`: its end of the channel.
+    fn subscribe(rib: &mut Rib, id: u32) -> UnboundedReceiver<RibRx> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        rib.subscribe(
+            crate::rib::client::ProtoId::from_raw(id),
+            tx,
+            "isis".to_string(),
+            0,
+            false,
+        );
+        rx
+    }
+
+    /// The SID devices `rx` was told since the last call, in order.
+    fn told(rx: &mut UnboundedReceiver<RibRx>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|msg| match msg {
+                RibRx::SidDevice(name) => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The protocols are told the SID device when it changes, once each
+    /// time, and one that subscribes later is told what it is. While the
+    /// SIDs never left sr0 nobody is told anything: sr0 is what a
+    /// protocol takes it to be.
+    #[tokio::test]
+    async fn the_protocols_are_told_the_sid_device() {
+        let mut rib = rib(true);
+        let mut early = subscribe(&mut rib, 1);
+        rib.sid_install(sid("fcbb:1::", SidBehavior::End)).await;
+        rib.sid_device_sync().await;
+        assert!(told(&mut early).is_empty(), "sr0, and never told");
+
+        let args = Args(VecDeque::from(["rif0".to_string()]));
+        rib.sid_interface_config_exec(args, ConfigOp::Set);
+        rib.sid_interface_commit().await;
+        assert_eq!(told(&mut early), ["rif0"]);
+        // Nothing changed: nothing is said.
+        rib.sid_device_sync().await;
+        rib.sid_device_link_event("rif0").await;
+        assert!(told(&mut early).is_empty());
+
+        // Subscribed after the move: told at once.
+        let mut late = subscribe(&mut rib, 2);
+        assert_eq!(told(&mut late), ["rif0"]);
+
+        // Down, and the SIDs are on sr0: that is said now, since rif0 was.
+        set_link_up(&mut rib, RIF0, false);
+        rib.sid_device_link_event("rif0").await;
+        assert_eq!(told(&mut early), ["sr0"]);
+        assert_eq!(told(&mut late), ["sr0"]);
+        set_link_up(&mut rib, RIF0, true);
+        rib.sid_device_link_event("rif0").await;
+        assert_eq!(told(&mut early), ["rif0"]);
+
+        // The leaf is deleted.
+        let args = Args(VecDeque::from(["rif0".to_string()]));
+        rib.sid_interface_config_exec(args, ConfigOp::Delete);
+        rib.sid_interface_commit().await;
+        assert_eq!(told(&mut early), ["sr0"]);
+        assert_eq!(told(&mut late), ["rif0", "sr0"]);
     }
 }

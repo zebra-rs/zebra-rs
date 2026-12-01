@@ -1951,15 +1951,12 @@ fn write_local_sids(buf: &mut String, isis: &Isis) -> std::fmt::Result {
             None => (if table_bound { "End.T" } else { "End" }, 128),
         };
         let masked = mask_v6(addr, prefix_len);
-        // End / uN SIDs install on the sr0 dummy in the FIB. IS-IS
-        // doesn't track that device directly, so look it up by name in
-        // the link table — falls back to the dummy's canonical name if
-        // the netlink listener hasn't surfaced it yet.
+        // End / uN SIDs install on the SID device in the FIB: the sr0
+        // dummy, or `segment-routing sid-interface`. The RIB chooses it
+        // and says which (`RibRx::SidDevice`); it is sr0 until it does.
         let iface = isis
-            .links
-            .values()
-            .find(|l| l.state.name == crate::rib::inst::SR0_DUMMY_NAME)
-            .map(|l| l.state.name.clone())
+            .sid_device
+            .clone()
             .unwrap_or_else(|| crate::rib::inst::SR0_DUMMY_NAME.to_string());
         rows.push(LocalSidRow {
             prefix: format!("{}/{}", masked, prefix_len),
@@ -5105,6 +5102,45 @@ fn write_flex_algo_routes(
 mod tests {
     use super::*;
     use crate::rib::{Locator, LocatorBehavior};
+
+    /// The End SID's row of the local SID table names the interface the
+    /// RIB installed the SID on, as the RIB told it (`RibRx::SidDevice`):
+    /// `segment-routing sid-interface`, or sr0 again once that is gone.
+    /// It is sr0 until the RIB says. It used to be sr0 whatever the RIB
+    /// did.
+    #[tokio::test]
+    async fn the_local_sid_table_names_the_device_the_rib_told() {
+        use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+        use crate::rib::api::RibRx;
+
+        let mut isis = fresh_isis();
+        isis.sr_end_sid = Some("fcbb:1::".parse().unwrap());
+        isis.sr_locator = Some(Locator {
+            prefix: Some("fcbb:1::/64".parse().unwrap()),
+            ..Default::default()
+        });
+        // The row's columns: prefix, interface, next hop, action.
+        let row = |isis: &Isis| -> Vec<String> {
+            let mut buf = String::new();
+            write_local_sids(&mut buf, isis).unwrap();
+            buf.lines()
+                .find(|line| line.contains("fcbb:1::/128"))
+                .unwrap_or_else(|| panic!("no End row in:\n{buf}"))
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        };
+        assert_eq!(row(&isis), ["fcbb:1::/128", "sr0", "-", "seg6local", "End"]);
+
+        isis.process_rib_msg(RibRx::SidDevice("rif0".to_string()));
+        assert_eq!(
+            row(&isis),
+            ["fcbb:1::/128", "rif0", "-", "seg6local", "End"]
+        );
+
+        isis.process_rib_msg(RibRx::SidDevice("sr0".to_string()));
+        assert_eq!(row(&isis), ["fcbb:1::/128", "sr0", "-", "seg6local", "End"]);
+    }
 
     #[test]
     fn locator_row_classic_when_resolved_with_no_behavior() {
