@@ -162,5 +162,5 @@ async fn bridge(
             })
             .await;
     }
-    tracing::info!(names = ?names, "show provider withdrawn");
+    tracing::debug!(names = ?names, "show provider withdrawn");
 }
