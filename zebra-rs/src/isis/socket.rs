@@ -77,11 +77,16 @@ pub fn isis_socket(ifindex: u32) -> Result<Socket, std::io::Error> {
 /// level — so joining every group up front also means a live
 /// `network-type` (P2P↔LAN) or `is-type` (L1/L2) change needs no re-join.
 ///
-/// A failed join is logged but non-fatal: it must not tear down the link
-/// (e.g. a non-multicast circuit such as a passive loopback, where RX of
-/// these groups is irrelevant), and it keeps the previous "warn and skip
-/// on socket error" contract of the caller intact for the fatal cases
-/// (bind / filter) only.
+/// A failed join is logged but non-fatal: it must not tear down the
+/// link, and it keeps the previous "warn and skip on socket error"
+/// contract of the caller intact for the fatal cases (bind / filter)
+/// only.
+///
+/// One failure is no warning. A socket is made for every link the daemon
+/// sees, and a link with no Ethernet address (a TUN device, an IP
+/// tunnel) has no multicast filter for these groups: the kernel answers
+/// `EINVAL` ([`no_ethernet_address`]). IS-IS has no frame to send on
+/// such a link either. That is said once for the link, at debug.
 fn join_isis_multicast(fd: i32, ifindex: u32) {
     for group in [L1_ISS, L2_ISS, P2P_ISS] {
         let mreq = isis_mreq(ifindex, &group);
@@ -96,6 +101,14 @@ fn join_isis_multicast(fd: i32, ifindex: u32) {
         };
         if ret != 0 {
             let err = std::io::Error::last_os_error();
+            if no_ethernet_address(&err) {
+                // The two other groups would get the same answer.
+                tracing::debug!(
+                    "isis: ifindex {} has no Ethernet address, multicast groups not joined",
+                    ifindex
+                );
+                return;
+            }
             tracing::warn!(
                 "isis: PACKET_ADD_MEMBERSHIP for {:02x?} on ifindex {} failed: {}",
                 group,
@@ -104,6 +117,17 @@ fn join_isis_multicast(fd: i32, ifindex: u32) {
             );
         }
     }
+}
+
+/// Whether a failed `PACKET_ADD_MEMBERSHIP` says the link has no Ethernet
+/// address. The kernel refuses a `PACKET_MR_MULTICAST` group whose
+/// address is not the length of the device's own with `EINVAL`
+/// (`packet_mc_add`, `packet_dev_mc`), and the request built by
+/// [`isis_mreq`] gives it no other reason for that answer: a device
+/// whose hardware address is not 6 octets long, which a TUN device (0)
+/// and an IPv4 tunnel (4) are. Any other error is a failure to report.
+fn no_ethernet_address(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EINVAL)
 }
 
 /// Build the `PACKET_MR_MULTICAST` membership request for one group MAC on
@@ -156,6 +180,23 @@ mod tests {
             // Padding bytes past the address length stay zero.
             assert_eq!(&mreq.mr_address[6..], &[0, 0]);
         }
+    }
+
+    /// A join refused with `EINVAL` is the kernel saying the link's
+    /// hardware address is not 6 octets long: a TUN device or an IP
+    /// tunnel, which every link event of one used to bring three
+    /// warnings for. Any other failure is still one to warn about: a
+    /// link that went away, memory, a missing capability.
+    #[test]
+    fn only_einval_means_no_ethernet_address() {
+        let err = std::io::Error::from_raw_os_error;
+        assert!(no_ethernet_address(&err(libc::EINVAL)));
+        for errno in [libc::ENODEV, libc::ENOMEM, libc::EPERM, libc::ENOBUFS] {
+            assert!(!no_ethernet_address(&err(errno)), "errno {errno}");
+        }
+        // An error that carries no errno is not that answer either.
+        let other = std::io::Error::other("no errno");
+        assert!(!no_ethernet_address(&other));
     }
 
     /// Guard the exact IS-IS group MACs — AllL1ISs, AllL2ISs, AllISs.
