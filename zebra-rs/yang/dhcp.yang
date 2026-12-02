@@ -17,8 +17,8 @@ module dhcp {
   }
 
   description
-    "VyOS-derived DHCP server and relay configuration, ported from the
-     VyOS rolling interface definitions (vyos-1x interface-definitions/
+    "DHCP server and relay configuration, ported from the VyOS rolling
+     interface definitions (vyos-1x interface-definitions/
      service_dhcp-server.xml.in, service_dhcpv6-server.xml.in,
      service_dhcp-relay.xml.in, service_dhcpv6-relay.xml.in and
      include/dhcp/). Enforced by the out-of-process insomnia daemon,
@@ -83,7 +83,8 @@ module dhcp {
   revision "2026-11-08" {
     description
       "Replaced the unused IETF dhc draft model (2016-08-25, mounted at
-       `system dhcp`) with the VyOS-derived relay trees.";
+       `system dhcp`) with the relay trees (`service dhcp-relay`,
+       `service dhcpv6-relay`).";
   }
 
   // ---------------------------------------------------------------
