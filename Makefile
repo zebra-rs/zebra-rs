@@ -58,6 +58,12 @@ read:
 cap:
 	sudo setcap 'cap_net_bind_service=ep cap_net_admin=ep cap_net_bind_service=ep cap_net_broadcast=ep cap_net_raw=ep' target/debug/zebra
 
+# What `run` gives the daemon on its command line. Empty by default;
+# `make run RUN_ARGS="--no-nhid"` passes any other flag.
+RUN_ARGS ?=
+
+.PHONY: run insomnia
+
 run:
 	@mkdir -p /tmp/ipc/pair
 	@mkdir -p /tmp/ipc/sync
@@ -65,10 +71,16 @@ run:
 	@sudo rm -f /tmp/ipc/pair/config-ng_bgpd
 	@RUSTFLAGS="--cfg tokio_unstable" cargo build --bin zebra-rs --release
 	@sudo setcap 'cap_net_bind_service=ep cap_net_admin=ep cap_net_bind_service=ep cap_net_broadcast=ep cap_net_raw=ep' target/release/zebra-rs
-	@target/release/zebra-rs
+	@target/release/zebra-rs $(RUN_ARGS)
 	#target/release/zebra-rs --no-nhid
 	#target/release/zebra-rs --log-format elasticsearch
 	#target/release/zebra-rs --log-output file
+
+# `run` with `--feature insomnia`: the daemon has the trees the insomnia
+# daemon enforces (firewall, vpn, vrrp, service) and takes its show
+# providers.
+insomnia: RUN_ARGS += --feature insomnia
+insomnia: run
 
 clean:
 	cargo cache --remove-dir all
