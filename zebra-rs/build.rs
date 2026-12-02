@@ -1,5 +1,9 @@
 use std::process::Command;
 
+// Not used here: named so that the version pin in Cargo.toml (see the
+// comment there) is not an unused dependency to cargo.
+use syntree_layout as _;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::compile_protos("../proto/vty.proto")?;
     // Running-config subscription API (zebra.config.v1).

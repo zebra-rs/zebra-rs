@@ -236,6 +236,15 @@ net-route = "0.4.2"
 [build-dependencies]
 tonic-prost-build.workspace = true
 chrono = "0.4"
+# A pin, not a dependency of this crate's own. libyang builds its parser
+# with parol, and parol 5.0.5 asks for syntree 0.19 and syntree_layout
+# "0.5". syntree_layout 0.5.1 (2026-12-02) moved to syntree 0.20 and
+# shows its types in its API, so a fresh resolution takes both syntree
+# versions and parol does not compile ("mismatched types" in
+# parol/src/utils/mod.rs). There is no Cargo.lock in the repository:
+# every CI run, nightly and release build resolves afresh.
+# Drop this once parol builds against syntree 0.20, or 0.5.1 is yanked.
+syntree_layout = "=0.5.0"
 
 [dev-dependencies]
 # Paused-clock tests (`#[tokio::test(start_paused = true)]`). Dev-only:
