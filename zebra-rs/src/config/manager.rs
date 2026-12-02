@@ -10762,7 +10762,7 @@ module test-insomnia-gated {
             "listen-interface",
             "log-level",
             "client-class",
-            "shared-network-name",
+            "pool",
             "vrf",
         ] {
             assert!(
@@ -10790,7 +10790,7 @@ module test-insomnia-gated {
             "log-level",
             "preference",
             "global-parameters",
-            "shared-network-name",
+            "pool",
             "vrf",
         ] {
             assert!(
@@ -10809,8 +10809,8 @@ module test-insomnia-gated {
     fn dhcp_server_commands_parse_only_with_insomnia() {
         use crate::config::parse::{State, parse};
 
-        let n = "set service dhcp-server shared-network-name LAN";
-        let sn = "set service dhcp-server shared-network-name LAN subnet 10.1.0.0/24";
+        let n = "set service dhcp-server pool LAN";
+        let sn = "set service dhcp-server pool LAN subnet 10.1.0.0/24";
         let ok = [
             "set service dhcp-server disable".to_string(),
             "set service dhcp-server listen-address 192.0.2.2".to_string(),
@@ -10856,7 +10856,7 @@ module test-insomnia-gated {
             format!("{sn} static-mapping phone duid 00:03:00:01:02:00:00:00:00:02"),
             format!("{sn} static-mapping printer description lobby"),
             format!("{sn} static-mapping printer disable"),
-            "set service dhcp-server vrf red shared-network-name LAN subnet 10.1.0.0/24 subnet-id 1"
+            "set service dhcp-server vrf red pool LAN subnet 10.1.0.0/24 subnet-id 1"
                 .to_string(),
             "set service dhcp-server vrf red listen-interface lanred".to_string(),
             "set service dhcpv6-server disable".to_string(),
@@ -10864,32 +10864,32 @@ module test-insomnia-gated {
             "set service dhcpv6-server listen-interface eth1".to_string(),
             "set service dhcpv6-server preference 255".to_string(),
             "set service dhcpv6-server global-parameters name-server 2001:db8::53".to_string(),
-            "set service dhcpv6-server shared-network-name LAN interface eth1".to_string(),
-            "set service dhcpv6-server shared-network-name LAN option sip-server sip.example"
+            "set service dhcpv6-server pool LAN interface eth1".to_string(),
+            "set service dhcpv6-server pool LAN option sip-server sip.example"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 subnet-id 1"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 subnet-id 1"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 range 0 start 2001:db8:1::100"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 range 0 start 2001:db8:1::100"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 range 0 stop 2001:db8:1::1ff"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 range 0 stop 2001:db8:1::1ff"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 range 1 prefix 2001:db8:1:0:8000::/65"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 range 1 prefix 2001:db8:1:0:8000::/65"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 lease-time default 3600"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 lease-time default 3600"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: prefix-length 48"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: prefix-length 48"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: delegated-length 56"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: delegated-length 56"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 static-mapping c1 duid 00:03:00:01:02:00:00:00:00:01"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 static-mapping c1 duid 00:03:00:01:02:00:00:00:00:01"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 static-mapping c1 ipv6-address 2001:db8:1::10"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 static-mapping c1 ipv6-address 2001:db8:1::10"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 static-mapping c1 ipv6-prefix 2001:db8:9000::/56"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 static-mapping c1 ipv6-prefix 2001:db8:9000::/56"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 option vendor-option cisco tftp-server 2001:db8::69"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 option vendor-option cisco tftp-server 2001:db8::69"
                 .to_string(),
-            "set service dhcpv6-server vrf red shared-network-name LAN subnet 2001:db8:1::/64 subnet-id 1"
+            "set service dhcpv6-server vrf red pool LAN subnet 2001:db8:1::/64 subnet-id 1"
                 .to_string(),
         ];
 
@@ -10904,11 +10904,11 @@ module test-insomnia-gated {
             format!("{sn} static-mapping printer mac not-a-mac"),
             "set service dhcp-server listen-address 2001:db8::1".to_string(),
             "set service dhcp-server log-level trace".to_string(),
-            "set service dhcp-server shared-network-name LAN subnet 2001:db8::/64".to_string(),
+            "set service dhcp-server pool LAN subnet 2001:db8::/64".to_string(),
             "set service dhcpv6-server preference 256".to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: prefix-length 31"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: prefix-length 31"
                 .to_string(),
-            "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: delegated-length 97"
+            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: delegated-length 97"
                 .to_string(),
             // Not carried over (dhcp.yang module description).
             "set service dhcp-server hostfile-update".to_string(),
@@ -11077,7 +11077,7 @@ module test-insomnia-gated {
         // the same name stay plain set lines.
         let config = shipped_tree(&["insomnia"]);
         let (code, _, state) = parse(
-            "set service dhcp-server shared-network-name LAN subnet 10.1.0.0/24 range 0 start 10.1.0.100",
+            "set service dhcp-server pool LAN subnet 10.1.0.0/24 range 0 start 10.1.0.100",
             config,
             None,
             State::new(),
@@ -11199,16 +11199,14 @@ module test-insomnia-gated {
         let entry = shipped_tree(&["insomnia"]);
 
         let store = ConfigStore::new();
-        let sn = "set service dhcp-server shared-network-name LAN subnet 10.1.0.0/24";
-        let sn6 = "set service dhcpv6-server shared-network-name LAN subnet 2001:db8:1::/64";
+        let sn = "set service dhcp-server pool LAN subnet 10.1.0.0/24";
+        let sn6 = "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64";
         for cmd in [
             "set service dhcp-server listen-interface eth1".to_string(),
             "set service dhcp-server client-class VOIP vendor-class-id value voip".to_string(),
-            "set service dhcp-server shared-network-name LAN authoritative".to_string(),
-            "set service dhcp-server shared-network-name LAN option name-server 192.0.2.53"
-                .to_string(),
-            "set service dhcp-server shared-network-name LAN option name-server 192.0.2.54"
-                .to_string(),
+            "set service dhcp-server pool LAN authoritative".to_string(),
+            "set service dhcp-server pool LAN option name-server 192.0.2.53".to_string(),
+            "set service dhcp-server pool LAN option name-server 192.0.2.54".to_string(),
             format!("{sn} subnet-id 1"),
             format!("{sn} lease 3600"),
             format!("{sn} exclude 10.1.0.100"),
@@ -11219,8 +11217,7 @@ module test-insomnia-gated {
             format!("{sn} range 0 stop 10.1.0.199"),
             format!("{sn} static-mapping printer ip-address 10.1.0.10"),
             format!("{sn} static-mapping printer mac 02:00:00:00:00:01"),
-            "set service dhcp-server vrf red shared-network-name T subnet 10.1.0.0/24 subnet-id 7"
-                .to_string(),
+            "set service dhcp-server vrf red pool T subnet 10.1.0.0/24 subnet-id 7".to_string(),
             "set service dhcpv6-server preference 10".to_string(),
             "set service dhcpv6-server global-parameters name-server 2001:db8::53".to_string(),
             format!("{sn6} subnet-id 1"),
@@ -11250,11 +11247,11 @@ module test-insomnia-gated {
 
         assert_eq!(
             subtree("dhcp-server"),
-            r#"{"client-class": [{"name":"VOIP","vendor-class-id":{"value":"voip"}}],"listen-interface": ["eth1"],"shared-network-name": [{"name":"LAN","authoritative":null,"option":{"name-server": ["192.0.2.53","192.0.2.54"]},"subnet": [{"prefix":"10.1.0.0/24","exclude": ["10.1.0.100"],"lease":3600,"option":{"default-router":"10.1.0.1","ip-forwarding":null,"static-route": [{"prefix":"198.51.100.0/24","next-hop":"10.1.0.1"}]},"range": [{"name":0,"start":"10.1.0.100","stop":"10.1.0.199"}],"static-mapping": [{"name":"printer","ip-address":"10.1.0.10","mac":"02:00:00:00:00:01"}],"subnet-id":1}]}],"vrf": [{"name":"red","shared-network-name": [{"name":"T","subnet": [{"prefix":"10.1.0.0/24","subnet-id":7}]}]}]}"#
+            r#"{"client-class": [{"name":"VOIP","vendor-class-id":{"value":"voip"}}],"listen-interface": ["eth1"],"pool": [{"name":"LAN","authoritative":null,"option":{"name-server": ["192.0.2.53","192.0.2.54"]},"subnet": [{"prefix":"10.1.0.0/24","exclude": ["10.1.0.100"],"lease":3600,"option":{"default-router":"10.1.0.1","ip-forwarding":null,"static-route": [{"prefix":"198.51.100.0/24","next-hop":"10.1.0.1"}]},"range": [{"name":0,"start":"10.1.0.100","stop":"10.1.0.199"}],"static-mapping": [{"name":"printer","ip-address":"10.1.0.10","mac":"02:00:00:00:00:01"}],"subnet-id":1}]}],"vrf": [{"name":"red","pool": [{"name":"T","subnet": [{"prefix":"10.1.0.0/24","subnet-id":7}]}]}]}"#
         );
         assert_eq!(
             subtree("dhcpv6-server"),
-            r#"{"global-parameters":{"name-server": ["2001:db8::53"]},"preference":10,"shared-network-name": [{"name":"LAN","subnet": [{"prefix":"2001:db8:1::/64","prefix-delegation":{"prefix": [{"prefix":"2001:db8:8000::","delegated-length":56,"prefix-length":48}]},"range": [{"name":0,"start":"2001:db8:1::100","stop":"2001:db8:1::1ff"}],"static-mapping": [{"name":"c1","duid":"00:03:00:01:02:00:00:00:00:01","ipv6-address": ["2001:db8:1::10"]}],"subnet-id":1}]}]}"#
+            r#"{"global-parameters":{"name-server": ["2001:db8::53"]},"pool": [{"name":"LAN","subnet": [{"prefix":"2001:db8:1::/64","prefix-delegation":{"prefix": [{"prefix":"2001:db8:8000::","delegated-length":56,"prefix-length":48}]},"range": [{"name":0,"start":"2001:db8:1::100","stop":"2001:db8:1::1ff"}],"static-mapping": [{"name":"c1","duid":"00:03:00:01:02:00:00:00:00:01","ipv6-address": ["2001:db8:1::10"]}],"subnet-id":1}]}],"preference":10}"#
         );
     }
 

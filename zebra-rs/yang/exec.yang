@@ -131,14 +131,14 @@ module exec {
   // `show dhcp[v6] server [vrf <name>] <view> [pool <name>]`: one
   // grouping for both families, VyOS's spelling (`show dhcp server vrf
   // <name> leases`) and zebra-rs's `show <feature> vrf <name> <view>`
-  // order. The pool filter is the shared network.
+  // order. The pool filter is a `pool <name>` of the config tree.
   grouping dhcp-server-pool-filter {
     list pool {
-      ext:help "Only this shared network";
-      ext:presence "Only this shared network";
+      ext:help "Only this pool";
+      ext:presence "Only this pool";
       key "name";
       leaf name {
-        ext:help "Shared network name";
+        ext:help "Pool name";
         type string;
       }
     }
