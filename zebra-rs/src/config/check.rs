@@ -578,8 +578,8 @@ mod tests {
             ("/vrf", vec!["default"]),
             ("/vrf/table-id", vec!["default", "10"]),
             (
-                "/service/dhcp-server/vrf/pool/subnet/subnet-id",
-                vec!["default", "LAN", "10.1.0.0/24", "1"],
+                "/service/dhcp-server/vrf/pool/subnet-id",
+                vec!["default", "LAN", "1"],
             ),
             (
                 "/service/dhcpv6-relay/vrf/listen-interface",
@@ -592,14 +592,11 @@ mod tests {
         for (path, keys) in [
             ("/vrf", vec!["red"]),
             (
-                "/service/dhcp-server/vrf/pool/subnet/subnet-id",
-                vec!["red", "default", "10.1.0.0/24", "1"],
+                "/service/dhcp-server/vrf/pool/subnet-id",
+                vec!["red", "default", "1"],
             ),
             // Not a VRF list: a pool may be called anything.
-            (
-                "/service/dhcp-server/pool/subnet/subnet-id",
-                vec!["default", "10.1.0.0/24", "1"],
-            ),
+            ("/service/dhcp-server/pool/subnet-id", vec!["default", "1"]),
             ("/interface/description", vec!["default", "x"]),
         ] {
             assert!(reserved_vrf(path, &keys).is_ok(), "{path} {keys:?}");

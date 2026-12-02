@@ -5770,8 +5770,8 @@ module config {
     }
 
     // VyOS-derived system services (see dhcp.yang), under VyOS's own
-    // `service` node so `set service …` lines port verbatim.
-    // insomnia-only. Each DHCP tree is instantiated twice: for the
+    // `service` node: a relay line ports verbatim, and dhcp.yang says
+    // where a server line differs. insomnia-only. Each DHCP tree is instantiated twice: for the
     // default VRF, and per VRF under `vrf <name>`, zebra-rs's
     // `<feature> vrf <name>` convention (VyOS spells the server's
     // `vrf name <n> service dhcp-server`, and has no per-VRF relay).
