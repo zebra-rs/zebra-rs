@@ -10809,8 +10809,10 @@ module test-insomnia-gated {
     fn dhcp_server_commands_parse_only_with_insomnia() {
         use crate::config::parse::{State, parse};
 
+        // A pool is one subnet: `subnet` is a leaf of the pool, and what
+        // VyOS has under a subnet entry is beside it.
         let n = "set service dhcp-server pool LAN";
-        let sn = "set service dhcp-server pool LAN subnet 10.1.0.0/24";
+        let n6 = "set service dhcpv6-server pool LAN";
         let ok = [
             "set service dhcp-server disable".to_string(),
             "set service dhcp-server listen-address 192.0.2.2".to_string(),
@@ -10828,92 +10830,89 @@ module test-insomnia-gated {
             format!("{n} description office"),
             format!("{n} option domain-name example.com"),
             format!("{n} option name-server 192.0.2.53"),
-            format!("{sn} subnet-id 1"),
-            format!("{sn} option default-router 10.1.0.1"),
-            format!("{sn} option static-route 198.51.100.0/24 next-hop 10.1.0.1"),
-            format!("{sn} option domain-search example.com"),
-            format!("{sn} option ntp-server 192.0.2.123"),
-            format!("{sn} option client-prefix-length 24"),
-            format!("{sn} option interface-mtu 1500"),
-            format!("{sn} option ip-forwarding"),
-            format!("{sn} option ipv6-only-preferred 1800"),
-            format!("{sn} option time-offset -3600"),
-            format!("{sn} option time-zone Asia/Tokyo"),
-            format!("{sn} option vendor-option ubiquiti unifi-controller 10.1.0.5"),
-            format!("{sn} option wpad-url http://wpad.example/wpad.dat"),
-            format!("{sn} option bootfile-name pxelinux.0"),
-            format!("{sn} option bootfile-server 10.1.0.9"),
-            format!("{sn} exclude 10.1.0.100"),
-            format!("{sn} ignore-client-id"),
-            format!("{sn} lease 3600"),
-            format!("{sn} client-class VOIP"),
-            format!("{sn} range 0 start 10.1.0.100"),
-            format!("{sn} range 0 stop 10.1.0.199"),
-            format!("{sn} range 0 client-class VOIP"),
-            format!("{sn} range 0 option default-router 10.1.0.2"),
-            format!("{sn} static-mapping printer ip-address 10.1.0.10"),
-            format!("{sn} static-mapping printer mac 02:00:00:00:00:01"),
-            format!("{sn} static-mapping phone duid 00:03:00:01:02:00:00:00:00:02"),
-            format!("{sn} static-mapping printer description lobby"),
-            format!("{sn} static-mapping printer disable"),
-            "set service dhcp-server vrf red pool LAN subnet 10.1.0.0/24 subnet-id 1"
-                .to_string(),
+            format!("{n} subnet 10.1.0.0/24"),
+            format!("{n} subnet-id 1"),
+            format!("{n} option default-router 10.1.0.1"),
+            format!("{n} option static-route 198.51.100.0/24 next-hop 10.1.0.1"),
+            format!("{n} option domain-search example.com"),
+            format!("{n} option ntp-server 192.0.2.123"),
+            format!("{n} option client-prefix-length 24"),
+            format!("{n} option interface-mtu 1500"),
+            format!("{n} option ip-forwarding"),
+            format!("{n} option ipv6-only-preferred 1800"),
+            format!("{n} option time-offset -3600"),
+            format!("{n} option time-zone Asia/Tokyo"),
+            format!("{n} option vendor-option ubiquiti unifi-controller 10.1.0.5"),
+            format!("{n} option wpad-url http://wpad.example/wpad.dat"),
+            format!("{n} option bootfile-name pxelinux.0"),
+            format!("{n} option bootfile-server 10.1.0.9"),
+            format!("{n} exclude 10.1.0.100"),
+            format!("{n} ignore-client-id"),
+            format!("{n} lease 3600"),
+            format!("{n} client-class VOIP"),
+            format!("{n} range 0 start 10.1.0.100"),
+            format!("{n} range 0 stop 10.1.0.199"),
+            format!("{n} range 0 client-class VOIP"),
+            format!("{n} range 0 option default-router 10.1.0.2"),
+            format!("{n} static-mapping printer ip-address 10.1.0.10"),
+            format!("{n} static-mapping printer mac 02:00:00:00:00:01"),
+            format!("{n} static-mapping phone duid 00:03:00:01:02:00:00:00:00:02"),
+            format!("{n} static-mapping printer description lobby"),
+            format!("{n} static-mapping printer disable"),
+            "set service dhcp-server vrf red pool LAN subnet 10.1.0.0/24".to_string(),
+            "set service dhcp-server vrf red pool LAN subnet-id 1".to_string(),
+            "set service dhcp-server vrf red pool LAN range 0 start 10.1.0.100".to_string(),
             "set service dhcp-server vrf red listen-interface lanred".to_string(),
             "set service dhcpv6-server disable".to_string(),
             "set service dhcpv6-server disable-route-autoinstall".to_string(),
             "set service dhcpv6-server listen-interface eth1".to_string(),
             "set service dhcpv6-server preference 255".to_string(),
             "set service dhcpv6-server global-parameters name-server 2001:db8::53".to_string(),
-            "set service dhcpv6-server pool LAN interface eth1".to_string(),
-            "set service dhcpv6-server pool LAN option sip-server sip.example"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 subnet-id 1"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 range 0 start 2001:db8:1::100"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 range 0 stop 2001:db8:1::1ff"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 range 1 prefix 2001:db8:1:0:8000::/65"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 lease-time default 3600"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: prefix-length 48"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: delegated-length 56"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 static-mapping c1 duid 00:03:00:01:02:00:00:00:00:01"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 static-mapping c1 ipv6-address 2001:db8:1::10"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 static-mapping c1 ipv6-prefix 2001:db8:9000::/56"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 option vendor-option cisco tftp-server 2001:db8::69"
-                .to_string(),
-            "set service dhcpv6-server vrf red pool LAN subnet 2001:db8:1::/64 subnet-id 1"
-                .to_string(),
+            format!("{n6} description office"),
+            format!("{n6} interface eth1"),
+            format!("{n6} option sip-server sip.example"),
+            format!("{n6} subnet 2001:db8:1::/64"),
+            format!("{n6} subnet-id 1"),
+            format!("{n6} range 0 start 2001:db8:1::100"),
+            format!("{n6} range 0 stop 2001:db8:1::1ff"),
+            format!("{n6} range 1 prefix 2001:db8:1:0:8000::/65"),
+            format!("{n6} lease-time default 3600"),
+            format!("{n6} prefix-delegation prefix 2001:db8:8000:: prefix-length 48"),
+            format!("{n6} prefix-delegation prefix 2001:db8:8000:: delegated-length 56"),
+            format!("{n6} static-mapping c1 duid 00:03:00:01:02:00:00:00:00:01"),
+            format!("{n6} static-mapping c1 ipv6-address 2001:db8:1::10"),
+            format!("{n6} static-mapping c1 ipv6-prefix 2001:db8:9000::/56"),
+            format!("{n6} option vendor-option cisco tftp-server 2001:db8::69"),
+            "set service dhcpv6-server vrf red pool LAN subnet 2001:db8:1::/64".to_string(),
+            "set service dhcpv6-server vrf red pool LAN subnet-id 1".to_string(),
         ];
 
         let bad_with_insomnia = [
-            format!("{sn} subnet-id 0"),
-            format!("{sn} subnet-id 4294967295"),
-            format!("{sn} option client-prefix-length 33"),
-            format!("{sn} option interface-mtu 575"),
-            format!("{sn} option bootfile-size 17"),
-            format!("{sn} option default-router 2001:db8::1"),
-            format!("{sn} range 0 start 2001:db8::1"),
-            format!("{sn} static-mapping printer mac not-a-mac"),
+            format!("{n} subnet-id 0"),
+            format!("{n} subnet-id 4294967295"),
+            format!("{n} option client-prefix-length 33"),
+            format!("{n} option interface-mtu 575"),
+            format!("{n} option bootfile-size 17"),
+            format!("{n} option default-router 2001:db8::1"),
+            format!("{n} range 0 start 2001:db8::1"),
+            format!("{n} static-mapping printer mac not-a-mac"),
             "set service dhcp-server listen-address 2001:db8::1".to_string(),
             "set service dhcp-server log-level trace".to_string(),
-            "set service dhcp-server pool LAN subnet 2001:db8::/64".to_string(),
+            format!("{n} subnet 2001:db8::/64"),
+            format!("{n6} subnet 10.1.0.0/24"),
             "set service dhcpv6-server preference 256".to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: prefix-length 31"
-                .to_string(),
-            "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64 prefix-delegation prefix 2001:db8:8000:: delegated-length 97"
-                .to_string(),
+            format!("{n6} prefix-delegation prefix 2001:db8:8000:: prefix-length 31"),
+            format!("{n6} prefix-delegation prefix 2001:db8:8000:: delegated-length 97"),
+            // VyOS's shape: the subnet is a leaf here, not a list whose
+            // entries hold the ranges and mappings.
+            format!("{n} subnet 10.1.0.0/24 subnet-id 1"),
+            format!("{n} subnet 10.1.0.0/24 range 0 start 10.1.0.100"),
+            format!("{n6} subnet 2001:db8:1::/64 subnet-id 1"),
+            format!("{n6} subnet 2001:db8:1::/64 range 0 start 2001:db8:1::100"),
             // Not carried over (dhcp.yang module description).
             "set service dhcp-server hostfile-update".to_string(),
             format!("{n} ping-check"),
-            format!("{sn} dynamic-dns-update send-updates enable"),
+            format!("{n} dynamic-dns-update send-updates enable"),
             "set service dhcp-server high-availability mode active-active".to_string(),
             "set service dhcp-server client-class VOIP vendor-class-id substring value voip"
                 .to_string(),
@@ -10931,7 +10930,7 @@ module test-insomnia-gated {
 
         let entry = shipped_tree(&[]);
         for cmd in [
-            format!("{sn} subnet-id 1"),
+            format!("{n} subnet-id 1"),
             "set service dhcpv6-server listen-interface eth1".to_string(),
         ] {
             let (code, _, _) = parse(&cmd, entry.clone(), None, State::new());
@@ -11077,7 +11076,7 @@ module test-insomnia-gated {
         // the same name stay plain set lines.
         let config = shipped_tree(&["insomnia"]);
         let (code, _, state) = parse(
-            "set service dhcp-server pool LAN subnet 10.1.0.0/24 range 0 start 10.1.0.100",
+            "set service dhcp-server pool LAN range 0 start 10.1.0.100",
             config,
             None,
             State::new(),
@@ -11188,8 +11187,8 @@ module test-insomnia-gated {
     /// the marshal contract, as for [`dhcp_relay_json_marshal_contract`]:
     /// insomnia's Kea backend subscribes to each subtree, this golden
     /// pins what the JSON subscription delivers, and insomnia's backend
-    /// tests pin the parse half. Covers nested keyed lists (shared
-    /// network → subnet → range / static-mapping), the option container
+    /// tests pin the parse half. Covers nested keyed lists (pool →
+    /// range / static-mapping), the pool's `subnet` leaf, the option container
     /// with a leaf-list, a keyed static-route list and a presence leaf,
     /// numeric leaves (subnet-id, lease, lengths), and the per-VRF list.
     #[test]
@@ -11199,34 +11198,40 @@ module test-insomnia-gated {
         let entry = shipped_tree(&["insomnia"]);
 
         let store = ConfigStore::new();
-        let sn = "set service dhcp-server pool LAN subnet 10.1.0.0/24";
-        let sn6 = "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64";
+        let n = "set service dhcp-server pool LAN";
+        let n6 = "set service dhcpv6-server pool LAN";
         for cmd in [
             "set service dhcp-server listen-interface eth1".to_string(),
             "set service dhcp-server client-class VOIP vendor-class-id value voip".to_string(),
             "set service dhcp-server pool LAN authoritative".to_string(),
             "set service dhcp-server pool LAN option name-server 192.0.2.53".to_string(),
             "set service dhcp-server pool LAN option name-server 192.0.2.54".to_string(),
-            format!("{sn} subnet-id 1"),
-            format!("{sn} lease 3600"),
-            format!("{sn} exclude 10.1.0.100"),
-            format!("{sn} option default-router 10.1.0.1"),
-            format!("{sn} option ip-forwarding"),
-            format!("{sn} option static-route 198.51.100.0/24 next-hop 10.1.0.1"),
-            format!("{sn} range 0 start 10.1.0.100"),
-            format!("{sn} range 0 stop 10.1.0.199"),
-            format!("{sn} static-mapping printer ip-address 10.1.0.10"),
-            format!("{sn} static-mapping printer mac 02:00:00:00:00:01"),
-            "set service dhcp-server vrf red pool T subnet 10.1.0.0/24 subnet-id 7".to_string(),
+            format!("{n} subnet 10.1.0.0/24"),
+            format!("{n} subnet-id 1"),
+            format!("{n} lease 3600"),
+            format!("{n} exclude 10.1.0.100"),
+            format!("{n} option default-router 10.1.0.1"),
+            format!("{n} option ip-forwarding"),
+            format!("{n} option static-route 198.51.100.0/24 next-hop 10.1.0.1"),
+            format!("{n} range 0 start 10.1.0.100"),
+            format!("{n} range 0 stop 10.1.0.199"),
+            format!("{n} static-mapping printer ip-address 10.1.0.10"),
+            format!("{n} static-mapping printer mac 02:00:00:00:00:01"),
+            "set service dhcp-server vrf red pool T subnet 10.1.0.0/24".to_string(),
+            "set service dhcp-server vrf red pool T subnet-id 7".to_string(),
             "set service dhcpv6-server preference 10".to_string(),
             "set service dhcpv6-server global-parameters name-server 2001:db8::53".to_string(),
-            format!("{sn6} subnet-id 1"),
-            format!("{sn6} range 0 start 2001:db8:1::100"),
-            format!("{sn6} range 0 stop 2001:db8:1::1ff"),
-            format!("{sn6} prefix-delegation prefix 2001:db8:8000:: prefix-length 48"),
-            format!("{sn6} prefix-delegation prefix 2001:db8:8000:: delegated-length 56"),
-            format!("{sn6} static-mapping c1 duid 00:03:00:01:02:00:00:00:00:01"),
-            format!("{sn6} static-mapping c1 ipv6-address 2001:db8:1::10"),
+            format!("{n6} subnet 2001:db8:1::/64"),
+            format!("{n6} subnet-id 1"),
+            format!("{n6} interface eth1"),
+            format!("{n6} option name-server 2001:db8::54"),
+            format!("{n6} lease-time default 3600"),
+            format!("{n6} range 0 start 2001:db8:1::100"),
+            format!("{n6} range 0 stop 2001:db8:1::1ff"),
+            format!("{n6} prefix-delegation prefix 2001:db8:8000:: prefix-length 48"),
+            format!("{n6} prefix-delegation prefix 2001:db8:8000:: delegated-length 56"),
+            format!("{n6} static-mapping c1 duid 00:03:00:01:02:00:00:00:00:01"),
+            format!("{n6} static-mapping c1 ipv6-address 2001:db8:1::10"),
         ] {
             let candidate = store.candidate.borrow().clone();
             let (code, _, state) = parse(&cmd, entry.clone(), None, State::new());
@@ -11247,11 +11252,74 @@ module test-insomnia-gated {
 
         assert_eq!(
             subtree("dhcp-server"),
-            r#"{"client-class": [{"name":"VOIP","vendor-class-id":{"value":"voip"}}],"listen-interface": ["eth1"],"pool": [{"name":"LAN","authoritative":null,"option":{"name-server": ["192.0.2.53","192.0.2.54"]},"subnet": [{"prefix":"10.1.0.0/24","exclude": ["10.1.0.100"],"lease":3600,"option":{"default-router":"10.1.0.1","ip-forwarding":null,"static-route": [{"prefix":"198.51.100.0/24","next-hop":"10.1.0.1"}]},"range": [{"name":0,"start":"10.1.0.100","stop":"10.1.0.199"}],"static-mapping": [{"name":"printer","ip-address":"10.1.0.10","mac":"02:00:00:00:00:01"}],"subnet-id":1}]}],"vrf": [{"name":"red","pool": [{"name":"T","subnet": [{"prefix":"10.1.0.0/24","subnet-id":7}]}]}]}"#
+            r#"{"client-class": [{"name":"VOIP","vendor-class-id":{"value":"voip"}}],"listen-interface": ["eth1"],"pool": [{"name":"LAN","authoritative":null,"exclude": ["10.1.0.100"],"lease":3600,"option":{"default-router":"10.1.0.1","ip-forwarding":null,"name-server": ["192.0.2.53","192.0.2.54"],"static-route": [{"prefix":"198.51.100.0/24","next-hop":"10.1.0.1"}]},"range": [{"name":0,"start":"10.1.0.100","stop":"10.1.0.199"}],"static-mapping": [{"name":"printer","ip-address":"10.1.0.10","mac":"02:00:00:00:00:01"}],"subnet":"10.1.0.0/24","subnet-id":1}],"vrf": [{"name":"red","pool": [{"name":"T","subnet":"10.1.0.0/24","subnet-id":7}]}]}"#
         );
         assert_eq!(
             subtree("dhcpv6-server"),
-            r#"{"global-parameters":{"name-server": ["2001:db8::53"]},"pool": [{"name":"LAN","subnet": [{"prefix":"2001:db8:1::/64","prefix-delegation":{"prefix": [{"prefix":"2001:db8:8000::","delegated-length":56,"prefix-length":48}]},"range": [{"name":0,"start":"2001:db8:1::100","stop":"2001:db8:1::1ff"}],"static-mapping": [{"name":"c1","duid":"00:03:00:01:02:00:00:00:00:01","ipv6-address": ["2001:db8:1::10"]}],"subnet-id":1}]}],"preference":10}"#
+            r#"{"global-parameters":{"name-server": ["2001:db8::53"]},"pool": [{"name":"LAN","interface":"eth1","lease-time":{"default":3600},"option":{"name-server": ["2001:db8::54"]},"prefix-delegation":{"prefix": [{"prefix":"2001:db8:8000::","delegated-length":56,"prefix-length":48}]},"range": [{"name":0,"start":"2001:db8:1::100","stop":"2001:db8:1::1ff"}],"static-mapping": [{"name":"c1","duid":"00:03:00:01:02:00:00:00:00:01","ipv6-address": ["2001:db8:1::10"]}],"subnet":"2001:db8:1::/64","subnet-id":1}],"preference":10}"#
+        );
+    }
+
+    /// A pool is its subnet: one without `subnet` or without `subnet-id`
+    /// is refused at commit, in both trees and per VRF, and the refusal
+    /// names the pool. A complete pool passes.
+    #[test]
+    fn dhcp_pool_needs_its_subnet() {
+        use crate::config::parse::{State, parse};
+
+        let entry = shipped_tree(&["insomnia"]);
+        let errors = |cmds: &[&str]| {
+            let store = ConfigStore::new();
+            for cmd in cmds {
+                let candidate = store.candidate.borrow().clone();
+                let (code, _, state) = parse(cmd, entry.clone(), None, State::new());
+                assert_eq!(code, ExecCode::Success, "parse `{cmd}`");
+                set(path_try_trim("set", state.paths), candidate);
+            }
+            let mut errors = Vec::new();
+            store.candidate.borrow().validate(&mut errors);
+            errors
+        };
+
+        assert_eq!(
+            errors(&[
+                "set service dhcp-server pool LAN subnet 10.1.0.0/24",
+                "set service dhcp-server pool LAN subnet-id 1",
+                "set service dhcp-server pool LAN range 0 start 10.1.0.100",
+                "set service dhcp-server pool LAN range 0 stop 10.1.0.199",
+                "set service dhcpv6-server pool LAN subnet 2001:db8:1::/64",
+                "set service dhcpv6-server pool LAN subnet-id 1",
+            ]),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            errors(&[
+                "set service dhcp-server pool LAN range 0 start 10.1.0.100",
+                "set service dhcp-server pool LAN range 0 stop 10.1.0.199",
+            ]),
+            [
+                "'service dhcp-server pool LAN' missing mandatory node 'subnet-id'",
+                "'service dhcp-server pool LAN' missing mandatory node 'subnet'",
+            ]
+        );
+        assert_eq!(
+            errors(&[
+                "set service dhcp-server pool LAN subnet 10.1.0.0/24",
+                "set service dhcp-server pool LAN subnet-id 1",
+                "set service dhcp-server pool GUEST subnet 10.2.0.0/24",
+            ]),
+            ["'service dhcp-server pool GUEST' missing mandatory node 'subnet-id'"]
+        );
+        assert_eq!(
+            errors(&["set service dhcp-server vrf red pool T subnet-id 7"]),
+            ["'service dhcp-server vrf red pool T' missing mandatory node 'subnet'"]
+        );
+        assert_eq!(
+            errors(&["set service dhcpv6-server pool LAN interface eth1"]),
+            [
+                "'service dhcpv6-server pool LAN' missing mandatory node 'subnet-id'",
+                "'service dhcpv6-server pool LAN' missing mandatory node 'subnet'",
+            ]
         );
     }
 

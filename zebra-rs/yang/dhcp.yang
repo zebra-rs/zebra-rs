@@ -30,18 +30,27 @@ module dhcp {
      This module is a grouping library in the vrrp.yang / ipsec.yang
      style: config.yang instantiates the groupings under an
      insomnia-gated top-level `container service`, VyOS's own home for
-     DHCP, so a VyOS `set service dhcp-server …` line ports with one
-     substitution (below). The same groupings are instantiated again
+     DHCP. A VyOS relay line ports verbatim; a server line differs in
+     the two ways below. The same groupings are instantiated again
      under a per-VRF `vrf` list, zebra-rs's `<feature> vrf <name>`
      convention (VyOS spells the server's `vrf name <n> service
      dhcp-server`, and has no per-VRF relay).
 
-     One node is renamed, in both server trees: VyOS's
-     `shared-network-name <name>` is `pool <name>` here. It is the word
-     the show commands already use (`show dhcp server leases pool
-     <name>`, VyOS's spelling too), so the configuration and the show
-     output now name the same thing the same way. Everything below a
-     pool keeps VyOS's leaf names.
+     Both server trees differ from VyOS in the same two ways:
+     - VyOS's `shared-network-name <name>` is `pool <name>` here. It is
+       the word the show commands already use (`show dhcp server leases
+       pool <name>`, VyOS's spelling too), so the configuration and the
+       show output name the same thing the same way.
+     - A pool is one subnet. VyOS has a `subnet <prefix>` list under the
+       shared network, with the ranges, static mappings and options
+       under each entry. Here `subnet <prefix>` is a leaf of the pool,
+       and everything VyOS has under a subnet sits beside it, directly
+       under the pool: `pool LAN subnet 10.1.0.0/24`, `pool LAN range 0
+       start …`. The leaves VyOS has at both levels (`option`,
+       `description` and `disable`; `option` and `interface` for
+       DHCPv6) are one leaf. What is given up is several subnets on one
+       link, which is what a shared network is for.
+     The leaf names themselves are VyOS's.
 
      Deliberately not carried over, because insomnia cannot apply them
      (a leaf that is not enforced stays out of the schema, so `set`
@@ -63,15 +72,17 @@ module dhcp {
      that names it. Defaults are not declared here: insomnia applies
      VyOS's defaults when rendering, so the JSON batch carries only what
      the operator set. The structural rules VyOS checks in verify() that
-     fit YANG are `mandatory` here (subnet-id, range start and stop, a
-     static route's next-hop, a delegated prefix's lengths); the rest
-     (ranges inside their subnet, duplicate subnet-ids, missing client
-     classes, …) are applied by insomnia, which skips what fails them
-     with a warning.";
+     fit YANG are `mandatory` here (a pool's subnet and subnet-id, range
+     start and stop, a static route's next-hop, a delegated prefix's
+     lengths); the rest (ranges inside their subnet, duplicate
+     subnet-ids, missing client classes, …) are applied by insomnia,
+     which skips what fails them with a warning.";
 
   revision "2026-12-02" {
     description
-      "Renamed the server trees' `shared-network-name` list to `pool`.";
+      "Renamed the server trees' `shared-network-name` list to `pool`,
+       and made a pool one subnet: `subnet` is a leaf of the pool, and
+       what was under a subnet entry is under the pool.";
   }
 
   revision "2026-11-09" {
@@ -383,15 +394,25 @@ module dhcp {
       uses option-v4;
     }
     list pool {
-      ext:help "DHCP pool: the subnets of one physical network";
+      ext:help "DHCP pool: a subnet with its ranges and static mappings";
       key "name";
       leaf name {
         ext:help "Pool name";
         type string;
       }
+      leaf subnet {
+        ext:help "IPv4 subnet of this pool";
+        mandatory true;
+        type inet:ipv4-prefix;
+      }
+      uses subnet-id;
       leaf authoritative {
-        ext:help "Option to make DHCP server authoritative for this physical network";
+        ext:help "Option to make DHCP server authoritative for this pool";
         type empty;
+      }
+      leaf client-class {
+        ext:help "DHCP client class";
+        type string;
       }
       leaf description {
         ext:help "Description";
@@ -401,18 +422,59 @@ module dhcp {
         ext:help "Disable instance";
         type empty;
       }
+      leaf-list exclude {
+        ext:help "IP address to exclude from DHCP lease range";
+        type inet:ipv4-address;
+      }
+      leaf ignore-client-id {
+        ext:help "Ignore client identifier for lease lookups";
+        type empty;
+      }
+      leaf lease {
+        ext:help "Lease timeout in seconds (VyOS default: 86400)";
+        type uint32;
+      }
       uses option-v4;
-      list subnet {
-        ext:help "DHCP subnet of this pool";
-        key "prefix";
-        leaf prefix {
-          ext:help "IPv4 subnet";
-          type inet:ipv4-prefix;
+      list range {
+        ext:help "DHCP lease range";
+        key "name";
+        leaf name {
+          ext:help "Range name";
+          type string;
         }
-        uses subnet-id;
-        uses option-v4;
+        leaf start {
+          ext:help "First IP address for DHCP lease range";
+          mandatory true;
+          type inet:ipv4-address;
+        }
+        leaf stop {
+          ext:help "Last IP address for DHCP lease range";
+          mandatory true;
+          type inet:ipv4-address;
+        }
         leaf client-class {
           ext:help "DHCP client class";
+          type string;
+        }
+        uses option-v4;
+      }
+      list static-mapping {
+        ext:help "Hostname for static mapping reservation";
+        key "name";
+        leaf name {
+          ext:help "Host name";
+          type string;
+        }
+        leaf ip-address {
+          ext:help "Fixed IP address of static mapping";
+          type inet:ipv4-address;
+        }
+        leaf mac {
+          ext:help "Media Access Control (MAC) address";
+          type yang:mac-address;
+        }
+        leaf duid {
+          ext:help "DHCP unique identifier (DUID) to be sent by client";
           type string;
         }
         leaf description {
@@ -423,70 +485,7 @@ module dhcp {
           ext:help "Disable instance";
           type empty;
         }
-        leaf-list exclude {
-          ext:help "IP address to exclude from DHCP lease range";
-          type inet:ipv4-address;
-        }
-        leaf ignore-client-id {
-          ext:help "Ignore client identifier for lease lookups";
-          type empty;
-        }
-        leaf lease {
-          ext:help "Lease timeout in seconds (VyOS default: 86400)";
-          type uint32;
-        }
-        list range {
-          ext:help "DHCP lease range";
-          key "name";
-          leaf name {
-            ext:help "Range name";
-            type string;
-          }
-          leaf start {
-            ext:help "First IP address for DHCP lease range";
-            mandatory true;
-            type inet:ipv4-address;
-          }
-          leaf stop {
-            ext:help "Last IP address for DHCP lease range";
-            mandatory true;
-            type inet:ipv4-address;
-          }
-          leaf client-class {
-            ext:help "DHCP client class";
-            type string;
-          }
-          uses option-v4;
-        }
-        list static-mapping {
-          ext:help "Hostname for static mapping reservation";
-          key "name";
-          leaf name {
-            ext:help "Host name";
-            type string;
-          }
-          leaf ip-address {
-            ext:help "Fixed IP address of static mapping";
-            type inet:ipv4-address;
-          }
-          leaf mac {
-            ext:help "Media Access Control (MAC) address";
-            type yang:mac-address;
-          }
-          leaf duid {
-            ext:help "DHCP unique identifier (DUID) to be sent by client";
-            type string;
-          }
-          leaf description {
-            ext:help "Description";
-            type string;
-          }
-          leaf disable {
-            ext:help "Disable instance";
-            type empty;
-          }
-          uses option-v4;
-        }
+        uses option-v4;
       }
     }
   }
@@ -521,12 +520,18 @@ module dhcp {
       }
     }
     list pool {
-      ext:help "DHCPv6 pool: the subnets of one link";
+      ext:help "DHCPv6 pool: a subnet with its ranges, delegated prefixes and static mappings";
       key "name";
       leaf name {
         ext:help "Pool name";
         type string;
       }
+      leaf subnet {
+        ext:help "IPv6 subnet of this pool";
+        mandatory true;
+        type inet:ipv6-prefix;
+      }
+      uses subnet-id;
       leaf description {
         ext:help "Description";
         type string;
@@ -539,126 +544,112 @@ module dhcp {
         ext:help "Interface";
         type string;
       }
-      uses option-v6;
-      list subnet {
-        ext:help "IPv6 DHCP subnet of this pool";
-        key "prefix";
-        leaf prefix {
-          ext:help "IPv6 subnet";
-          type inet:ipv6-prefix;
+      container lease-time {
+        ext:help "Parameters relating to the lease time";
+        leaf default {
+          ext:help "Default time (in seconds) that will be assigned to a lease";
+          type uint32 {
+            range "1..4294967295";
+          }
         }
-        uses subnet-id;
-        uses option-v6;
-        leaf interface {
-          ext:help "Interface";
+        leaf maximum {
+          ext:help "Maximum time (in seconds) that will be assigned to a lease";
+          type uint32 {
+            range "1..4294967295";
+          }
+        }
+        leaf minimum {
+          ext:help "Minimum time (in seconds) that will be assigned to a lease";
+          type uint32 {
+            range "1..4294967295";
+          }
+        }
+      }
+      uses option-v6;
+      list range {
+        ext:help "Parameters setting ranges for assigning IPv6 addresses";
+        key "name";
+        leaf name {
+          ext:help "Range name";
           type string;
         }
-        container lease-time {
-          ext:help "Parameters relating to the lease time";
-          leaf default {
-            ext:help "Default time (in seconds) that will be assigned to a lease";
-            type uint32 {
-              range "1..4294967295";
-            }
-          }
-          leaf maximum {
-            ext:help "Maximum time (in seconds) that will be assigned to a lease";
-            type uint32 {
-              range "1..4294967295";
-            }
-          }
-          leaf minimum {
-            ext:help "Minimum time (in seconds) that will be assigned to a lease";
-            type uint32 {
-              range "1..4294967295";
-            }
-          }
+        leaf prefix {
+          ext:help "IPv6 prefix defining range of addresses to assign";
+          type inet:ipv6-prefix;
         }
-        list range {
-          ext:help "Parameters setting ranges for assigning IPv6 addresses";
-          key "name";
-          leaf name {
-            ext:help "Range name";
-            type string;
-          }
+        leaf start {
+          ext:help "First in range of consecutive IPv6 addresses to assign";
+          type inet:ipv6-address;
+        }
+        leaf stop {
+          ext:help "Last in range of consecutive IPv6 addresses";
+          type inet:ipv6-address;
+        }
+        uses option-v6;
+      }
+      container prefix-delegation {
+        ext:help "Parameters relating to IPv6 prefix delegation";
+        list prefix {
+          ext:help "IPv6 prefix to be used in prefix delegation";
+          key "prefix";
           leaf prefix {
-            ext:help "IPv6 prefix defining range of addresses to assign";
-            type inet:ipv6-prefix;
-          }
-          leaf start {
-            ext:help "First in range of consecutive IPv6 addresses to assign";
+            ext:help "IPv6 prefix address";
             type inet:ipv6-address;
           }
-          leaf stop {
-            ext:help "Last in range of consecutive IPv6 addresses";
+          leaf prefix-length {
+            ext:help "Length in bits of prefix";
+            mandatory true;
+            type uint8 {
+              range "32..64";
+            }
+          }
+          leaf delegated-length {
+            ext:help "Length in bits of prefixes to be delegated";
+            mandatory true;
+            type uint8 {
+              range "32..96";
+            }
+          }
+          leaf excluded-prefix {
+            ext:help "IPv6 prefix to be excluded from prefix delegation";
             type inet:ipv6-address;
           }
-          uses option-v6;
-        }
-        container prefix-delegation {
-          ext:help "Parameters relating to IPv6 prefix delegation";
-          list prefix {
-            ext:help "IPv6 prefix to be used in prefix delegation";
-            key "prefix";
-            leaf prefix {
-              ext:help "IPv6 prefix address";
-              type inet:ipv6-address;
-            }
-            leaf prefix-length {
-              ext:help "Length in bits of prefix";
-              mandatory true;
-              type uint8 {
-                range "32..64";
-              }
-            }
-            leaf delegated-length {
-              ext:help "Length in bits of prefixes to be delegated";
-              mandatory true;
-              type uint8 {
-                range "32..96";
-              }
-            }
-            leaf excluded-prefix {
-              ext:help "IPv6 prefix to be excluded from prefix delegation";
-              type inet:ipv6-address;
-            }
-            leaf excluded-prefix-length {
-              ext:help "Length in bits of excluded prefix";
-              type uint8 {
-                range "33..128";
-              }
+          leaf excluded-prefix-length {
+            ext:help "Length in bits of excluded prefix";
+            type uint8 {
+              range "33..128";
             }
           }
         }
-        list static-mapping {
-          ext:help "Hostname for static mapping reservation";
-          key "name";
-          leaf name {
-            ext:help "Host name";
-            type string;
-          }
-          leaf disable {
-            ext:help "Disable instance";
-            type empty;
-          }
-          leaf mac {
-            ext:help "Media Access Control (MAC) address";
-            type yang:mac-address;
-          }
-          leaf duid {
-            ext:help "DHCP unique identifier (DUID) to be sent by client";
-            type string;
-          }
-          leaf-list ipv6-address {
-            ext:help "Client IPv6 address for this static mapping";
-            type inet:ipv6-address;
-          }
-          leaf-list ipv6-prefix {
-            ext:help "Client IPv6 prefix for this static mapping";
-            type inet:ipv6-prefix;
-          }
-          uses option-v6;
+      }
+      list static-mapping {
+        ext:help "Hostname for static mapping reservation";
+        key "name";
+        leaf name {
+          ext:help "Host name";
+          type string;
         }
+        leaf disable {
+          ext:help "Disable instance";
+          type empty;
+        }
+        leaf mac {
+          ext:help "Media Access Control (MAC) address";
+          type yang:mac-address;
+        }
+        leaf duid {
+          ext:help "DHCP unique identifier (DUID) to be sent by client";
+          type string;
+        }
+        leaf-list ipv6-address {
+          ext:help "Client IPv6 address for this static mapping";
+          type inet:ipv6-address;
+        }
+        leaf-list ipv6-prefix {
+          ext:help "Client IPv6 prefix for this static mapping";
+          type inet:ipv6-prefix;
+        }
+        uses option-v6;
       }
     }
   }
