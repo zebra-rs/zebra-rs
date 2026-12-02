@@ -17,8 +17,8 @@ module dhcp {
   }
 
   description
-    "VyOS-derived DHCP server and relay configuration, ported from the
-     VyOS rolling interface definitions (vyos-1x interface-definitions/
+    "DHCP server and relay configuration, ported from the VyOS rolling
+     interface definitions (vyos-1x interface-definitions/
      service_dhcp-server.xml.in, service_dhcpv6-server.xml.in,
      service_dhcp-relay.xml.in, service_dhcpv6-relay.xml.in and
      include/dhcp/). Enforced by the out-of-process insomnia daemon,
@@ -30,11 +30,18 @@ module dhcp {
      This module is a grouping library in the vrrp.yang / ipsec.yang
      style: config.yang instantiates the groupings under an
      insomnia-gated top-level `container service`, VyOS's own home for
-     DHCP, so a VyOS `set service dhcp-server …` line ports verbatim.
-     The same groupings are instantiated again under a per-VRF `vrf`
-     list, zebra-rs's `<feature> vrf <name>` convention (VyOS spells the
-     server's `vrf name <n> service dhcp-server`, and has no per-VRF
-     relay).
+     DHCP, so a VyOS `set service dhcp-server …` line ports with one
+     substitution (below). The same groupings are instantiated again
+     under a per-VRF `vrf` list, zebra-rs's `<feature> vrf <name>`
+     convention (VyOS spells the server's `vrf name <n> service
+     dhcp-server`, and has no per-VRF relay).
+
+     One node is renamed, in both server trees: VyOS's
+     `shared-network-name <name>` is `pool <name>` here. It is the word
+     the show commands already use (`show dhcp server leases pool
+     <name>`, VyOS's spelling too), so the configuration and the show
+     output now name the same thing the same way. Everything below a
+     pool keeps VyOS's leaf names.
 
      Deliberately not carried over, because insomnia cannot apply them
      (a leaf that is not enforced stays out of the schema, so `set`
@@ -62,6 +69,11 @@ module dhcp {
      classes, …) are applied by insomnia, which skips what fails them
      with a warning.";
 
+  revision "2026-12-02" {
+    description
+      "Renamed the server trees' `shared-network-name` list to `pool`.";
+  }
+
   revision "2026-11-09" {
     description
       "Added the DHCP server trees (`service dhcp-server`,
@@ -71,7 +83,8 @@ module dhcp {
   revision "2026-11-08" {
     description
       "Replaced the unused IETF dhc draft model (2016-08-25, mounted at
-       `system dhcp`) with the VyOS-derived relay trees.";
+       `system dhcp`) with the relay trees (`service dhcp-relay`,
+       `service dhcpv6-relay`).";
   }
 
   // ---------------------------------------------------------------
@@ -369,11 +382,11 @@ module dhcp {
       }
       uses option-v4;
     }
-    list shared-network-name {
-      ext:help "Name of DHCP shared network";
+    list pool {
+      ext:help "DHCP pool: the subnets of one physical network";
       key "name";
       leaf name {
-        ext:help "Shared network name";
+        ext:help "Pool name";
         type string;
       }
       leaf authoritative {
@@ -390,7 +403,7 @@ module dhcp {
       }
       uses option-v4;
       list subnet {
-        ext:help "DHCP subnet for shared network";
+        ext:help "DHCP subnet of this pool";
         key "prefix";
         leaf prefix {
           ext:help "IPv4 subnet";
@@ -507,11 +520,11 @@ module dhcp {
         type inet:ipv6-address;
       }
     }
-    list shared-network-name {
-      ext:help "DHCPv6 shared network name";
+    list pool {
+      ext:help "DHCPv6 pool: the subnets of one link";
       key "name";
       leaf name {
-        ext:help "Shared network name";
+        ext:help "Pool name";
         type string;
       }
       leaf description {
@@ -528,7 +541,7 @@ module dhcp {
       }
       uses option-v6;
       list subnet {
-        ext:help "IPv6 DHCP subnet for this shared network";
+        ext:help "IPv6 DHCP subnet of this pool";
         key "prefix";
         leaf prefix {
           ext:help "IPv6 subnet";

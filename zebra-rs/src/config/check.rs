@@ -578,7 +578,7 @@ mod tests {
             ("/vrf", vec!["default"]),
             ("/vrf/table-id", vec!["default", "10"]),
             (
-                "/service/dhcp-server/vrf/shared-network-name/subnet/subnet-id",
+                "/service/dhcp-server/vrf/pool/subnet/subnet-id",
                 vec!["default", "LAN", "10.1.0.0/24", "1"],
             ),
             (
@@ -592,12 +592,12 @@ mod tests {
         for (path, keys) in [
             ("/vrf", vec!["red"]),
             (
-                "/service/dhcp-server/vrf/shared-network-name/subnet/subnet-id",
+                "/service/dhcp-server/vrf/pool/subnet/subnet-id",
                 vec!["red", "default", "10.1.0.0/24", "1"],
             ),
-            // Not a VRF list: a shared network may be called anything.
+            // Not a VRF list: a pool may be called anything.
             (
-                "/service/dhcp-server/shared-network-name/subnet/subnet-id",
+                "/service/dhcp-server/pool/subnet/subnet-id",
                 vec!["default", "10.1.0.0/24", "1"],
             ),
             ("/interface/description", vec!["default", "x"]),
