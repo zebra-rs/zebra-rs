@@ -7,6 +7,8 @@ use nom_derive::*;
 pub enum IsisPrefixCode {
     #[default]
     PrefixSid = 3,
+    /// RFC 7794 §2.1 — IPv4/IPv6 Extended Reachability Attribute Flags.
+    PrefixAttrFlags = 4,
     Srv6EndSid = 5,
     /// draft-ietf-rtgwg-srv6-egress-protection — SRv6 Mirror SID
     /// sub-TLV inside the SRv6 Locator TLV (RFC 9352). Carries the
@@ -24,6 +26,7 @@ impl From<IsisPrefixCode> for u8 {
         use IsisPrefixCode::*;
         match typ {
             PrefixSid => 3,
+            PrefixAttrFlags => 4,
             Srv6EndSid => 5,
             Srv6MirrorSid => 8,
             Ipv4SourceRouterId => 11,
@@ -38,6 +41,7 @@ impl From<u8> for IsisPrefixCode {
         use IsisPrefixCode::*;
         match typ {
             3 => PrefixSid,
+            4 => PrefixAttrFlags,
             5 => Srv6EndSid,
             8 => Srv6MirrorSid,
             11 => Ipv4SourceRouterId,
