@@ -3953,7 +3953,16 @@ impl FibHandle {
         let mut response = self.handle.clone().request(req).unwrap();
         while let Some(msg) = response.next().await {
             if let NetlinkPayload::Error(e) = msg.payload {
-                tracing::info!("link_set_up error: {}", e);
+                // Gone already: a link deleted or moved to another
+                // network namespace right after the kernel announced
+                // it. Every new link is brought up, so a harness that
+                // makes veth pairs here and moves them out gets this
+                // answer for each.
+                if e.to_io().raw_os_error() == Some(libc::ENODEV) {
+                    tracing::debug!("link_set_up: ifindex {} is gone", ifindex);
+                } else {
+                    tracing::info!("link_set_up error: {}", e);
+                }
             }
         }
     }
