@@ -2,8 +2,8 @@ use std::fmt::{Display, Formatter, Result};
 
 use super::prefix::{
     IsisMirrorSub2Tlv, IsisSub2ProtectedLocators, IsisSub2SidStructure, IsisSub2Tlv,
-    IsisSubIpv4SourceRouterId, IsisSubIpv6SourceRouterId, IsisSubSrv6EndSid, IsisSubSrv6MirrorSid,
-    IsisSubTlv, PrefixSidFlags,
+    IsisSubIpv4SourceRouterId, IsisSubIpv6SourceRouterId, IsisSubPrefixAttrFlags,
+    IsisSubSrv6EndSid, IsisSubSrv6MirrorSid, IsisSubTlv, PrefixAttrFlags, PrefixSidFlags,
 };
 use super::{
     BindingPrefix, IsisBindingSubTlv, IsisSubPrefixSid, IsisTlvExtIpReach, IsisTlvExtIpReachEntry,
@@ -97,12 +97,35 @@ impl Display for IsisSubTlv {
         use IsisSubTlv::*;
         match self {
             PrefixSid(v) => write!(f, "{}", v),
+            PrefixAttrFlags(v) => write!(f, "{}", v),
             Srv6EndSid(v) => write!(f, "{}", v),
             Srv6MirrorSid(v) => write!(f, "{}", v),
             Ipv4SourceRouterId(v) => write!(f, "{}", v),
             Ipv6SourceRouterId(v) => write!(f, "{}", v),
-            Unknown(v) => write!(f, "Unknown: Code {}, Length {}", v.code, v.len),
+            // Indented as the other sub-TLVs of a prefix are: it used to
+            // start at the left margin, under no prefix in particular.
+            Unknown(v) => write!(f, "   Unknown: Code {}, Length {}", v.code, v.len),
         }
+    }
+}
+
+impl Display for IsisSubPrefixAttrFlags {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(f, "   Prefix Attribute Flags: {}", self.flags)
+    }
+}
+
+impl Display for PrefixAttrFlags {
+    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
+        write!(
+            f,
+            "X:{} R:{} N:{} E:{} A:{}",
+            self.x_flag() as u8,
+            self.r_flag() as u8,
+            self.n_flag() as u8,
+            self.e_flag() as u8,
+            self.a_flag() as u8
+        )
     }
 }
 

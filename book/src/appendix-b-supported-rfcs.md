@@ -102,7 +102,7 @@ implementation; the corresponding features track the referenced draft revision.
 | RFC 5311 | Simplified Extension of the LSP Space for IS-IS (LSP fragmentation). |
 | RFC 6119 | IPv6 Traffic Engineering in IS-IS (IPv6 SRLG and TE). |
 | RFC 6232 | Purge Originator Identification TLV for IS-IS. |
-| RFC 7794 | IS-IS Prefix Attributes for Extended IPv4 and IPv6 Reachability. |
+| RFC 7794 | IS-IS Prefix Attributes for Extended IPv4 and IPv6 Reachability — the IPv4 and IPv6 Source Router ID sub-TLVs; the attribute flags sub-TLV (X, R, N, with E of RFC 9088 and A of RFC 9352) is decoded and shown, not originated. |
 | RFC 8570 | IS-IS Traffic Engineering Attributes — unidirectional delay, min/max delay, delay variation and link loss, measured by STAMP or configured statically, with the Anomalous bit. |
 | RFC 8667 | IS-IS Extensions for Segment Routing (SR-MPLS). |
 | RFC 9479 | IS-IS Application-Specific Link Attributes (ASLA). |

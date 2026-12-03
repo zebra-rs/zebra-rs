@@ -122,6 +122,32 @@ pub fn json_round_trip_test() {
     let deserialized: prefix::IsisSubTlv = serde_json::from_str(&serialized).unwrap();
     assert_eq!(v6_tlv, deserialized);
 
+    // Test the RFC 7794 Prefix Attribute Flags sub-TLV: the flags by
+    // name, the octets after the first only when there are any.
+    let attr = prefix::IsisSubPrefixAttrFlags {
+        flags: prefix::PrefixAttrFlags::new()
+            .with_x_flag(true)
+            .with_n_flag(true),
+        extra: Vec::new(),
+    };
+    let attr_tlv = prefix::IsisSubTlv::PrefixAttrFlags(attr);
+    let serialized = serde_json::to_string(&attr_tlv).unwrap();
+    assert_eq!(
+        serialized,
+        r#"{"prefix-attr-flags":{"flags":{"a_flag":false,"e_flag":false,"n_flag":true,"r_flag":false,"x_flag":true}}}"#
+    );
+    let deserialized: prefix::IsisSubTlv = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(attr_tlv, deserialized);
+
+    let attr_long = prefix::IsisSubTlv::PrefixAttrFlags(prefix::IsisSubPrefixAttrFlags {
+        flags: prefix::PrefixAttrFlags::new().with_r_flag(true),
+        extra: vec![0xAB],
+    });
+    let serialized = serde_json::to_string(&attr_long).unwrap();
+    assert!(serialized.contains(r#""extra":[171]"#), "{serialized}");
+    let deserialized: prefix::IsisSubTlv = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(attr_long, deserialized);
+
     println!("All round-trip JSON serialization/deserialization tests passed!");
 }
 

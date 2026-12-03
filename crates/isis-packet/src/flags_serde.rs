@@ -25,7 +25,8 @@ use crate::sub::area_proxy::AreaSidFlags;
 use crate::sub::cap::{RouterCapFlags, SegmentRoutingCapFlags, Srv6Flags};
 use crate::sub::neigh::AdjSidFlags;
 use crate::sub::prefix::{
-    BindingFlags, Ipv4ControlInfo, Ipv6ControlInfo, MultiTopologyId, PrefixSidFlags, Srv6TlvFlags,
+    BindingFlags, Ipv4ControlInfo, Ipv6ControlInfo, MultiTopologyId, PrefixAttrFlags,
+    PrefixSidFlags, Srv6TlvFlags,
 };
 
 /// Generate field-decoded `Serialize` + `Deserialize` for a
@@ -75,6 +76,14 @@ bitfield_serde!(PrefixSidFlags {
     p_flag: bool,
     n_flag: bool,
     r_flag: bool,
+} reserved { resvd: u8 });
+
+bitfield_serde!(PrefixAttrFlags {
+    a_flag: bool,
+    e_flag: bool,
+    n_flag: bool,
+    r_flag: bool,
+    x_flag: bool,
 } reserved { resvd: u8 });
 
 bitfield_serde!(Ipv4ControlInfo {

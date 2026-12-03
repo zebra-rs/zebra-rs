@@ -25,6 +25,8 @@ impl_parse_subs!(IsisSubTlv, IsisSub2Tlv, IsisMirrorSub2Tlv);
 pub enum IsisSubTlv {
     #[nom(Selector = "IsisPrefixCode::PrefixSid")]
     PrefixSid(IsisSubPrefixSid),
+    #[nom(Selector = "IsisPrefixCode::PrefixAttrFlags")]
+    PrefixAttrFlags(IsisSubPrefixAttrFlags),
     #[nom(Selector = "IsisPrefixCode::Srv6EndSid")]
     Srv6EndSid(IsisSubSrv6EndSid),
     #[nom(Selector = "IsisPrefixCode::Srv6MirrorSid")]
@@ -353,6 +355,7 @@ impl IsisSubTlv {
         use IsisSubTlv::*;
         match self {
             PrefixSid(v) => v.len(),
+            PrefixAttrFlags(v) => v.len(),
             Srv6EndSid(v) => v.len(),
             Srv6MirrorSid(v) => v.len(),
             Ipv4SourceRouterId(v) => v.len(),
@@ -365,12 +368,95 @@ impl IsisSubTlv {
         use IsisSubTlv::*;
         match self {
             PrefixSid(v) => v.tlv_emit(buf),
+            PrefixAttrFlags(v) => v.tlv_emit(buf),
             Srv6EndSid(v) => v.tlv_emit(buf),
             Srv6MirrorSid(v) => v.tlv_emit(buf),
             Ipv4SourceRouterId(v) => v.tlv_emit(buf),
             Ipv6SourceRouterId(v) => v.tlv_emit(buf),
             Unknown(v) => v.tlv_emit(buf),
         }
+    }
+}
+
+/// The flags of the first octet of the Prefix Attribute Flags sub-TLV
+/// ([`IsisSubPrefixAttrFlags`]). Bit 0 of the registry is the octet's
+/// most significant bit:
+///
+/// - X (bit 0, RFC 7794): the prefix was redistributed into IS-IS from
+///   another protocol. TLVs 135 and 235 have no other way to say so.
+/// - R (bit 1, RFC 7794): the prefix was leaked from one level to
+///   another, upwards or downwards.
+/// - N (bit 2, RFC 7794): the prefix identifies the advertising node
+///   (a host prefix of one of its addresses).
+/// - E (bit 3, RFC 9088): entropy label capability (ELC).
+/// - A (bit 4, RFC 9352): the prefix is an anycast address.
+#[bitfield(u8, debug = true)]
+#[derive(PartialEq)]
+pub struct PrefixAttrFlags {
+    #[bits(3)]
+    pub resvd: u8,
+    pub a_flag: bool,
+    pub e_flag: bool,
+    pub n_flag: bool,
+    pub r_flag: bool,
+    pub x_flag: bool,
+}
+
+/// RFC 7794 §2.1 — IPv4/IPv6 Extended Reachability Attribute Flags
+/// sub-TLV (type 4), carried by a prefix of TLVs 135, 235, 236 and 237
+/// and of the SRv6 Locator TLV.
+///
+/// The value is a string of flag octets of any length: bits that were
+/// not sent are zero, and undefined bits are ignored. Every assigned bit
+/// is in the first octet ([`PrefixAttrFlags`]); the octets after it are
+/// kept as received, so that the sub-TLV is emitted at the length it
+/// came with. A value of no octets at all reads as all flags clear, and
+/// is emitted as one zero octet, which says the same.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IsisSubPrefixAttrFlags {
+    pub flags: PrefixAttrFlags,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<u8>,
+}
+
+impl IsisSubPrefixAttrFlags {
+    /// The value's length on the wire: the flags octet and what follows
+    /// it, as far as a sub-TLV's one-octet length reaches.
+    fn value_len(&self) -> usize {
+        (1 + self.extra.len()).min(u8::MAX as usize)
+    }
+}
+
+impl ParseBe<IsisSubPrefixAttrFlags> for IsisSubPrefixAttrFlags {
+    /// `input` is the sub-TLV's whole value (`parse_subs` cut it at the
+    /// sub-TLV's length), and all of it is taken.
+    fn parse_be(input: &[u8]) -> IResult<&[u8], Self> {
+        let (flags, extra) = match input.split_first() {
+            Some((first, rest)) => (PrefixAttrFlags::from(*first), rest.to_vec()),
+            None => (PrefixAttrFlags::new(), Vec::new()),
+        };
+        Ok((&input[input.len()..], Self { flags, extra }))
+    }
+}
+
+impl TlvEmitter for IsisSubPrefixAttrFlags {
+    fn typ(&self) -> u8 {
+        IsisPrefixCode::PrefixAttrFlags.into()
+    }
+
+    fn len(&self) -> u8 {
+        self.value_len() as u8
+    }
+
+    fn emit(&self, buf: &mut BytesMut) {
+        buf.put_u8(self.flags.into());
+        buf.put(&self.extra[..self.value_len() - 1]);
+    }
+}
+
+impl From<IsisSubPrefixAttrFlags> for IsisSubTlv {
+    fn from(v: IsisSubPrefixAttrFlags) -> Self {
+        IsisSubTlv::PrefixAttrFlags(v)
     }
 }
 
@@ -1531,6 +1617,155 @@ mod tests {
         let (rest, second) = IsisSubTlv::parse_subs(rest).expect("second");
         assert!(matches!(second, IsisSubTlv::Ipv4SourceRouterId(_)));
         assert!(rest.is_empty());
+    }
+
+    /// The Extended IP Reachability TLV a Cisco IOS router sends with
+    /// `metric-style wide`: each prefix carries the RFC 7794 Prefix
+    /// Attribute Flags sub-TLV (type 4, one octet, no flag set). It was
+    /// shown as `Unknown: Code 4, Length 1`.
+    #[test]
+    fn prefix_attr_flags_of_a_cisco_ios_lsp() {
+        #[rustfmt::skip]
+        let raw = [
+            // 192.168.1.0/24, metric 10: control 0x58 = sub-TLVs + /24,
+            // 3 octets of sub-TLVs: code 4, length 1, flags 0x00.
+            0, 0, 0, 10, 0x58, 192, 168, 1, 3, 4, 1, 0x00,
+            // 192.168.3.0/24, the same.
+            0, 0, 0, 10, 0x58, 192, 168, 3, 3, 4, 1, 0x00,
+        ];
+        let (rest, tlv) = IsisTlvExtIpReach::parse_be(&raw).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(tlv.entries.len(), 2);
+        for (entry, prefix) in tlv.entries.iter().zip(["192.168.1.0/24", "192.168.3.0/24"]) {
+            assert_eq!(entry.prefix, prefix.parse().unwrap());
+            assert_eq!(entry.metric, 10);
+            let [IsisSubTlv::PrefixAttrFlags(attr)] = entry.subs.as_slice() else {
+                panic!("expected one Prefix Attribute Flags, got {:?}", entry.subs);
+            };
+            assert_eq!(u8::from(attr.flags), 0);
+            assert!(attr.extra.is_empty());
+            assert_eq!(
+                entry.to_string(),
+                format!(
+                    "  Extended IP Reachability: {prefix} (Metric: 10)\n   \
+                     Prefix Attribute Flags: X:0 R:0 N:0 E:0 A:0"
+                )
+            );
+        }
+        // And back to the same octets.
+        let mut buf = BytesMut::new();
+        tlv.emit(&mut buf);
+        assert_eq!(&buf[..], &raw[..]);
+    }
+
+    /// Bit 0 of the registry is the octet's most significant bit: X
+    /// 0x80, R 0x40, N 0x20 (RFC 7794), E 0x10 (RFC 9088), A 0x08
+    /// (RFC 9352). The three low bits are not assigned and are kept.
+    #[test]
+    fn prefix_attr_flags_bit_positions() {
+        for (octet, shown) in [
+            (0x80u8, "X:1 R:0 N:0 E:0 A:0"),
+            (0x40, "X:0 R:1 N:0 E:0 A:0"),
+            (0x20, "X:0 R:0 N:1 E:0 A:0"),
+            (0x10, "X:0 R:0 N:0 E:1 A:0"),
+            (0x08, "X:0 R:0 N:0 E:0 A:1"),
+            (0xE0, "X:1 R:1 N:1 E:0 A:0"),
+            (0x07, "X:0 R:0 N:0 E:0 A:0"),
+        ] {
+            let raw = [4, 1, octet];
+            let (rest, sub) = IsisSubTlv::parse_subs(&raw).expect("parse");
+            assert!(rest.is_empty());
+            let IsisSubTlv::PrefixAttrFlags(attr) = &sub else {
+                panic!("expected Prefix Attribute Flags, got {sub:?}");
+            };
+            assert_eq!(attr.flags.to_string(), shown, "octet {octet:#04x}");
+            let mut buf = BytesMut::new();
+            sub.emit(&mut buf);
+            assert_eq!(&buf[..], &raw[..], "octet {octet:#04x}");
+        }
+        let flags = PrefixAttrFlags::new().with_x_flag(true).with_n_flag(true);
+        assert_eq!(u8::from(flags), 0xA0);
+    }
+
+    /// The value is a string of octets of any length (RFC 7794 2.1).
+    /// Octets after the first hold no assigned bit and come back out as
+    /// they came in; no octet at all is all flags clear, and is emitted
+    /// as one zero octet. The sub-TLV after it is still found.
+    #[test]
+    fn prefix_attr_flags_of_other_lengths() {
+        #[rustfmt::skip]
+        let raw = [
+            4u8, 3, 0x20, 0xAB, 0xCD,  // three octets: N, then two more.
+            4, 0,                      // no octet.
+            11, 4, 10, 0, 0, 1,        // Ipv4SourceRouterId, to be reached.
+        ];
+        let (rest, long) = IsisSubTlv::parse_subs(&raw).expect("long");
+        let IsisSubTlv::PrefixAttrFlags(attr) = &long else {
+            panic!("expected Prefix Attribute Flags, got {long:?}");
+        };
+        assert!(attr.flags.n_flag() && !attr.flags.x_flag());
+        assert_eq!(attr.extra, [0xAB, 0xCD]);
+        assert_eq!(long.len(), 3);
+        let mut buf = BytesMut::new();
+        long.emit(&mut buf);
+        assert_eq!(&buf[..], &raw[..5]);
+
+        let (rest, empty) = IsisSubTlv::parse_subs(rest).expect("empty");
+        let IsisSubTlv::PrefixAttrFlags(attr) = &empty else {
+            panic!("expected Prefix Attribute Flags, got {empty:?}");
+        };
+        assert_eq!(u8::from(attr.flags), 0);
+        assert!(attr.extra.is_empty());
+        let mut buf = BytesMut::new();
+        empty.emit(&mut buf);
+        assert_eq!(&buf[..], &[4, 1, 0]);
+
+        let (rest, last) = IsisSubTlv::parse_subs(rest).expect("last");
+        assert!(matches!(last, IsisSubTlv::Ipv4SourceRouterId(_)));
+        assert!(rest.is_empty());
+    }
+
+    /// A sub-TLV's length is one octet: a value built with more than
+    /// 254 octets after the flags is emitted at 255, its length octet
+    /// saying what is there.
+    #[test]
+    fn prefix_attr_flags_emit_stays_within_one_length_octet() {
+        let sub = IsisSubTlv::PrefixAttrFlags(IsisSubPrefixAttrFlags {
+            flags: PrefixAttrFlags::new().with_r_flag(true),
+            extra: vec![0x11; 400],
+        });
+        assert_eq!(sub.len(), 255);
+        let mut buf = BytesMut::new();
+        sub.emit(&mut buf);
+        assert_eq!(buf.len(), 2 + 255);
+        assert_eq!(&buf[..3], &[4, 255, 0x40]);
+        let (rest, back) = IsisSubTlv::parse_subs(&buf).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(back.len(), 255);
+    }
+
+    /// The sub-TLV is read under an IPv6 prefix as under an IPv4 one,
+    /// and an unknown sub-TLV of a prefix is shown indented under it.
+    #[test]
+    fn prefix_attr_flags_under_an_ipv6_prefix() {
+        #[rustfmt::skip]
+        let raw = [
+            // metric 10, flags 0x20 = sub-TLVs present, /64, 2001:db8::.
+            0u8, 0, 0, 10, 0x20, 64, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+            // 6 octets of sub-TLVs: flags N, then an unknown code 200.
+            6, 4, 1, 0x20, 200, 1, 0xFF,
+        ];
+        let (rest, tlv) = IsisTlvIpv6Reach::parse_be(&raw).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(
+            tlv.entries[0].to_string(),
+            "  IPv6 Reachability: 2001:db8::/64 (Metric: 10)\n   \
+             Prefix Attribute Flags: X:0 R:0 N:1 E:0 A:0\n   \
+             Unknown: Code 200, Length 1"
+        );
+        let mut buf = BytesMut::new();
+        tlv.emit(&mut buf);
+        assert_eq!(&buf[..], &raw[..]);
     }
 
     #[test]
