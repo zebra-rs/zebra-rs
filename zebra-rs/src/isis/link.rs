@@ -1112,6 +1112,14 @@ impl Isis {
                 // configured for this interface name into the fresh link.
                 self.replay_interface_config(&name);
             }
+            // Gone already: deleted or moved to another network
+            // namespace right after the kernel announced it. There is
+            // no link to skip, and its LinkDel follows.
+            Err(e) if super::socket::link_is_gone(&e) => {
+                tracing::debug!(
+                    "isis: link {name} (ifindex={ifindex}) is gone, no socket opened for it"
+                );
+            }
             Err(e) => {
                 tracing::warn!(
                     "isis: skip link {name} (ifindex={ifindex}); raw socket open failed: {e}"

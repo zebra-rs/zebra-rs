@@ -82,11 +82,18 @@ pub fn isis_socket(ifindex: u32) -> Result<Socket, std::io::Error> {
 /// contract of the caller intact for the fatal cases (bind / filter)
 /// only.
 ///
-/// One failure is no warning. A socket is made for every link the daemon
-/// sees, and a link with no Ethernet address (a TUN device, an IP
-/// tunnel) has no multicast filter for these groups: the kernel answers
-/// `EINVAL` ([`no_ethernet_address`]). IS-IS has no frame to send on
-/// such a link either. That is said once for the link, at debug.
+/// Two failures are no warning ([`expected_join_failure`]). A socket is
+/// made for every link the daemon sees, and
+///
+/// - a link with no Ethernet address (a TUN device, an IP tunnel) has no
+///   multicast filter for these groups, and IS-IS no frame to send on it:
+///   the kernel answers `EINVAL`;
+/// - a link can be gone by the time it is asked for, deleted or moved to
+///   another network namespace right after the kernel announced it: the
+///   answer is `ENODEV`. A test harness that makes its veth pairs in the
+///   daemon's namespace and moves them out does that for every one.
+///
+/// Either is said once for the link, at debug.
 fn join_isis_multicast(fd: i32, ifindex: u32) {
     for group in [L1_ISS, L2_ISS, P2P_ISS] {
         let mreq = isis_mreq(ifindex, &group);
@@ -101,11 +108,12 @@ fn join_isis_multicast(fd: i32, ifindex: u32) {
         };
         if ret != 0 {
             let err = std::io::Error::last_os_error();
-            if no_ethernet_address(&err) {
+            if let Some(why) = expected_join_failure(&err) {
                 // The two other groups would get the same answer.
                 tracing::debug!(
-                    "isis: ifindex {} has no Ethernet address, multicast groups not joined",
-                    ifindex
+                    "isis: ifindex {} {}, multicast groups not joined",
+                    ifindex,
+                    why
                 );
                 return;
             }
@@ -119,15 +127,34 @@ fn join_isis_multicast(fd: i32, ifindex: u32) {
     }
 }
 
-/// Whether a failed `PACKET_ADD_MEMBERSHIP` says the link has no Ethernet
-/// address. The kernel refuses a `PACKET_MR_MULTICAST` group whose
-/// address is not the length of the device's own with `EINVAL`
-/// (`packet_mc_add`, `packet_dev_mc`), and the request built by
-/// [`isis_mreq`] gives it no other reason for that answer: a device
-/// whose hardware address is not 6 octets long, which a TUN device (0)
-/// and an IPv4 tunnel (4) are. Any other error is a failure to report.
-fn no_ethernet_address(err: &std::io::Error) -> bool {
-    err.raw_os_error() == Some(libc::EINVAL)
+/// What a failed `PACKET_ADD_MEMBERSHIP` says of the link when the
+/// failure is one to expect, and `None` when it is one to report.
+///
+/// - `EINVAL`: the link has no Ethernet address. The kernel refuses a
+///   `PACKET_MR_MULTICAST` group whose address is not the length of the
+///   device's own (`packet_mc_add`, `packet_dev_mc`), and the request
+///   built by [`isis_mreq`] gives it no other reason for that answer: a
+///   device whose hardware address is not 6 octets long, which a TUN
+///   device (0) and an IPv4 tunnel (4) are.
+/// - `ENODEV`: no device has that ifindex in this network namespace any
+///   more ([`link_is_gone`]).
+fn expected_join_failure(err: &std::io::Error) -> Option<&'static str> {
+    if err.raw_os_error() == Some(libc::EINVAL) {
+        Some("has no Ethernet address")
+    } else if link_is_gone(err) {
+        Some("is gone")
+    } else {
+        None
+    }
+}
+
+/// Whether a socket call failed because the link it names is not there:
+/// `ENODEV`, from `bind` as from the membership request. The link was
+/// deleted, or moved to another network namespace, between the kernel's
+/// announcement of it and the call. Nothing is wrong, and nothing is
+/// left to do for the link.
+pub(crate) fn link_is_gone(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::ENODEV)
 }
 
 /// Build the `PACKET_MR_MULTICAST` membership request for one group MAC on
@@ -182,21 +209,40 @@ mod tests {
         }
     }
 
-    /// A join refused with `EINVAL` is the kernel saying the link's
-    /// hardware address is not 6 octets long: a TUN device or an IP
-    /// tunnel, which every link event of one used to bring three
-    /// warnings for. Any other failure is still one to warn about: a
-    /// link that went away, memory, a missing capability.
+    /// Two answers to the join are to be expected, and each used to
+    /// bring three warnings for every link event: `EINVAL`, the kernel
+    /// saying the link's hardware address is not 6 octets long (a TUN
+    /// device, an IP tunnel), and `ENODEV`, the link gone before it was
+    /// asked for (a veth made here and moved to another namespace). Any
+    /// other failure is still one to warn about: memory, a missing
+    /// capability.
     #[test]
-    fn only_einval_means_no_ethernet_address() {
+    fn the_join_failures_to_expect_are_einval_and_enodev() {
         let err = std::io::Error::from_raw_os_error;
-        assert!(no_ethernet_address(&err(libc::EINVAL)));
-        for errno in [libc::ENODEV, libc::ENOMEM, libc::EPERM, libc::ENOBUFS] {
-            assert!(!no_ethernet_address(&err(errno)), "errno {errno}");
+        assert_eq!(
+            expected_join_failure(&err(libc::EINVAL)),
+            Some("has no Ethernet address")
+        );
+        assert_eq!(expected_join_failure(&err(libc::ENODEV)), Some("is gone"));
+        for errno in [libc::ENOMEM, libc::EPERM, libc::ENOBUFS, libc::ENXIO] {
+            assert_eq!(expected_join_failure(&err(errno)), None, "errno {errno}");
         }
-        // An error that carries no errno is not that answer either.
+        // An error that carries no errno is neither answer.
         let other = std::io::Error::other("no errno");
-        assert!(!no_ethernet_address(&other));
+        assert_eq!(expected_join_failure(&other), None);
+    }
+
+    /// Only `ENODEV` says the link is gone. A missing capability
+    /// (`EPERM`), which is what a daemon without `CAP_NET_RAW` gets
+    /// opening the socket, is not that, and has to stay a warning.
+    #[test]
+    fn only_enodev_means_the_link_is_gone() {
+        let err = std::io::Error::from_raw_os_error;
+        assert!(link_is_gone(&err(libc::ENODEV)));
+        for errno in [libc::EPERM, libc::EACCES, libc::EINVAL, libc::ENXIO] {
+            assert!(!link_is_gone(&err(errno)), "errno {errno}");
+        }
+        assert!(!link_is_gone(&std::io::Error::other("no errno")));
     }
 
     /// Guard the exact IS-IS group MACs — AllL1ISs, AllL2ISs, AllISs.
