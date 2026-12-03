@@ -111,7 +111,18 @@ impl Display for IsisSubTlv {
 
 impl Display for IsisSubPrefixAttrFlags {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        write!(f, "   Prefix Attribute Flags: {}", self.flags)
+        let flags = self.flags();
+        write!(f, "   Prefix Attribute Flags: {}", flags)?;
+        // A bit that has no name here, or an octet after the first: the
+        // named flags alone would say nothing was there.
+        if flags.resvd() != 0 || !self.extra.is_empty() {
+            write!(f, " (value {:02x}", u8::from(flags))?;
+            for octet in &self.extra {
+                write!(f, " {:02x}", octet)?;
+            }
+            write!(f, ")")?;
+        }
+        Ok(())
     }
 }
 

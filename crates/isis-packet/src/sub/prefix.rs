@@ -390,6 +390,10 @@ impl IsisSubTlv {
 ///   (a host prefix of one of its addresses).
 /// - E (bit 3, RFC 9088): entropy label capability (ELC).
 /// - A (bit 4, RFC 9352): the prefix is an anycast address.
+///
+/// The three low bits (registry bits 5 to 7) are not named here. They
+/// are kept as received and emitted back; whether the registry has
+/// since given any of them a meaning is not this codec's to say.
 #[bitfield(u8, debug = true)]
 #[derive(PartialEq)]
 pub struct PrefixAttrFlags {
@@ -407,23 +411,43 @@ pub struct PrefixAttrFlags {
 /// and of the SRv6 Locator TLV.
 ///
 /// The value is a string of flag octets of any length: bits that were
-/// not sent are zero, and undefined bits are ignored. Every assigned bit
-/// is in the first octet ([`PrefixAttrFlags`]); the octets after it are
-/// kept as received, so that the sub-TLV is emitted at the length it
-/// came with. A value of no octets at all reads as all flags clear, and
-/// is emitted as one zero octet, which says the same.
+/// not sent are zero, and undefined bits are ignored. Every bit named
+/// here is in the first octet ([`PrefixAttrFlags`]).
+///
+/// The value is emitted exactly as it was received, octet for octet: a
+/// received LSP's TLVs are emitted again when a purge is forwarded with
+/// a Purge Originator Identification added, and a value that came back
+/// longer than it arrived would push the prefix entry or its TLV past
+/// the length it was framed with. So the octets after the first are
+/// kept, and a value of no octets at all, which reads as all flags
+/// clear, is remembered as that (`flags` is `None`) and emitted with no
+/// octet, not as one zero octet.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IsisSubPrefixAttrFlags {
-    pub flags: PrefixAttrFlags,
+    /// The value's first octet. `None` when the value has no octet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flags: Option<PrefixAttrFlags>,
+    /// The octets after the first, as received. There are none without
+    /// a first octet: with `flags` `None` these are not emitted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra: Vec<u8>,
 }
 
 impl IsisSubPrefixAttrFlags {
-    /// The value's length on the wire: the flags octet and what follows
-    /// it, as far as a sub-TLV's one-octet length reaches.
+    /// The flags as a reader takes them: a value with no octet has every
+    /// flag clear.
+    pub fn flags(&self) -> PrefixAttrFlags {
+        self.flags.unwrap_or_default()
+    }
+
+    /// The value's length on the wire: nothing without a first octet,
+    /// else that octet and what follows it, as far as a sub-TLV's
+    /// one-octet length reaches.
     fn value_len(&self) -> usize {
-        (1 + self.extra.len()).min(u8::MAX as usize)
+        match self.flags {
+            Some(_) => (1 + self.extra.len()).min(u8::MAX as usize),
+            None => 0,
+        }
     }
 }
 
@@ -432,8 +456,8 @@ impl ParseBe<IsisSubPrefixAttrFlags> for IsisSubPrefixAttrFlags {
     /// sub-TLV's length), and all of it is taken.
     fn parse_be(input: &[u8]) -> IResult<&[u8], Self> {
         let (flags, extra) = match input.split_first() {
-            Some((first, rest)) => (PrefixAttrFlags::from(*first), rest.to_vec()),
-            None => (PrefixAttrFlags::new(), Vec::new()),
+            Some((first, rest)) => (Some(PrefixAttrFlags::from(*first)), rest.to_vec()),
+            None => (None, Vec::new()),
         };
         Ok((&input[input.len()..], Self { flags, extra }))
     }
@@ -449,8 +473,10 @@ impl TlvEmitter for IsisSubPrefixAttrFlags {
     }
 
     fn emit(&self, buf: &mut BytesMut) {
-        buf.put_u8(self.flags.into());
-        buf.put(&self.extra[..self.value_len() - 1]);
+        if let Some(flags) = self.flags {
+            buf.put_u8(flags.into());
+            buf.put(&self.extra[..self.value_len() - 1]);
+        }
     }
 }
 
@@ -1642,7 +1668,7 @@ mod tests {
             let [IsisSubTlv::PrefixAttrFlags(attr)] = entry.subs.as_slice() else {
                 panic!("expected one Prefix Attribute Flags, got {:?}", entry.subs);
             };
-            assert_eq!(u8::from(attr.flags), 0);
+            assert_eq!(attr.flags, Some(PrefixAttrFlags::new()));
             assert!(attr.extra.is_empty());
             assert_eq!(
                 entry.to_string(),
@@ -1660,7 +1686,7 @@ mod tests {
 
     /// Bit 0 of the registry is the octet's most significant bit: X
     /// 0x80, R 0x40, N 0x20 (RFC 7794), E 0x10 (RFC 9088), A 0x08
-    /// (RFC 9352). The three low bits are not assigned and are kept.
+    /// (RFC 9352). The three low bits are not named and are kept.
     #[test]
     fn prefix_attr_flags_bit_positions() {
         for (octet, shown) in [
@@ -1678,7 +1704,7 @@ mod tests {
             let IsisSubTlv::PrefixAttrFlags(attr) = &sub else {
                 panic!("expected Prefix Attribute Flags, got {sub:?}");
             };
-            assert_eq!(attr.flags.to_string(), shown, "octet {octet:#04x}");
+            assert_eq!(attr.flags().to_string(), shown, "octet {octet:#04x}");
             let mut buf = BytesMut::new();
             sub.emit(&mut buf);
             assert_eq!(&buf[..], &raw[..], "octet {octet:#04x}");
@@ -1688,9 +1714,9 @@ mod tests {
     }
 
     /// The value is a string of octets of any length (RFC 7794 2.1).
-    /// Octets after the first hold no assigned bit and come back out as
-    /// they came in; no octet at all is all flags clear, and is emitted
-    /// as one zero octet. The sub-TLV after it is still found.
+    /// Octets after the first come back out as they came in, and no
+    /// octet at all, which reads as all flags clear, comes back out as
+    /// no octet. The sub-TLV after it is still found.
     #[test]
     fn prefix_attr_flags_of_other_lengths() {
         #[rustfmt::skip]
@@ -1703,7 +1729,7 @@ mod tests {
         let IsisSubTlv::PrefixAttrFlags(attr) = &long else {
             panic!("expected Prefix Attribute Flags, got {long:?}");
         };
-        assert!(attr.flags.n_flag() && !attr.flags.x_flag());
+        assert!(attr.flags().n_flag() && !attr.flags().x_flag());
         assert_eq!(attr.extra, [0xAB, 0xCD]);
         assert_eq!(long.len(), 3);
         let mut buf = BytesMut::new();
@@ -1714,11 +1740,17 @@ mod tests {
         let IsisSubTlv::PrefixAttrFlags(attr) = &empty else {
             panic!("expected Prefix Attribute Flags, got {empty:?}");
         };
-        assert_eq!(u8::from(attr.flags), 0);
+        assert_eq!(attr.flags, None);
+        assert_eq!(u8::from(attr.flags()), 0);
         assert!(attr.extra.is_empty());
+        assert_eq!(empty.len(), 0);
+        assert_eq!(
+            empty.to_string(),
+            "   Prefix Attribute Flags: X:0 R:0 N:0 E:0 A:0"
+        );
         let mut buf = BytesMut::new();
         empty.emit(&mut buf);
-        assert_eq!(&buf[..], &[4, 1, 0]);
+        assert_eq!(&buf[..], &[4, 0]);
 
         let (rest, last) = IsisSubTlv::parse_subs(rest).expect("last");
         assert!(matches!(last, IsisSubTlv::Ipv4SourceRouterId(_)));
@@ -1731,7 +1763,7 @@ mod tests {
     #[test]
     fn prefix_attr_flags_emit_stays_within_one_length_octet() {
         let sub = IsisSubTlv::PrefixAttrFlags(IsisSubPrefixAttrFlags {
-            flags: PrefixAttrFlags::new().with_r_flag(true),
+            flags: Some(PrefixAttrFlags::new().with_r_flag(true)),
             extra: vec![0x11; 400],
         });
         assert_eq!(sub.len(), 255);
@@ -1766,6 +1798,94 @@ mod tests {
         let mut buf = BytesMut::new();
         tlv.emit(&mut buf);
         assert_eq!(&buf[..], &raw[..]);
+    }
+
+    /// A value that is parsed is emitted at the length it came with,
+    /// whatever that length. A received LSP's TLVs are emitted again
+    /// when a purge is forwarded with a Purge Originator Identification
+    /// (`maybe_insert_poi_on_forward`), past the splitter that keeps a
+    /// TLV within 255 octets, so a sub-TLV that grew on the way through
+    /// would grow its TLV past its own length octet.
+    ///
+    /// The first form of this sub-TLV emitted a value of no octets as
+    /// one zero octet. A TLV 135 of 31 prefixes, each with `04 00`, is
+    /// 248 octets and came back as 279 under a length octet of 255; one
+    /// prefix with 86 of them overran the sub-TLV block's own length
+    /// octet, which is a debug assertion in `emit_sub_tlvs`.
+    #[test]
+    fn prefix_attr_flags_never_grow_on_the_way_through() {
+        // Every value length a sub-TLV block of one prefix can hold.
+        for len in 0..=253usize {
+            let mut raw = vec![4u8, len as u8];
+            raw.extend((0..len).map(|i| i as u8));
+            let (rest, sub) = IsisSubTlv::parse_subs(&raw).expect("parse");
+            assert!(rest.is_empty());
+            assert_eq!(sub.len() as usize, len, "value of {len} octets");
+            let mut buf = BytesMut::new();
+            sub.emit(&mut buf);
+            assert_eq!(&buf[..], &raw[..], "value of {len} octets");
+        }
+
+        // 31 prefixes of TLV 135, each /0 with a sub-TLV of no octets.
+        let mut value = Vec::new();
+        for metric in 1..=31u8 {
+            value.extend([0, 0, 0, metric, 0x40, 2, 4, 0]);
+        }
+        assert_eq!(value.len(), 248);
+        let (rest, tlv) = IsisTlvExtIpReach::parse_be(&value).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(tlv.entries.len(), 31);
+        assert_eq!(tlv.value_wire_len(), 248);
+        let mut buf = BytesMut::new();
+        tlv.emit(&mut buf);
+        assert_eq!(&buf[..], &value[..]);
+
+        // One prefix whose sub-TLV block is 86 of them: 172 octets.
+        let mut value = vec![0u8, 0, 0, 10, 0x40, 172];
+        for _ in 0..86 {
+            value.extend([4, 0]);
+        }
+        let (rest, tlv) = IsisTlvExtIpReach::parse_be(&value).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(tlv.entries[0].subs.len(), 86);
+        let mut buf = BytesMut::new();
+        tlv.emit(&mut buf);
+        assert_eq!(&buf[..], &value[..]);
+
+        // The same under an IPv6 prefix: 28 prefixes of 9 octets.
+        let mut value = Vec::new();
+        for metric in 1..=28u8 {
+            value.extend([0, 0, 0, metric, 0x20, 0, 2, 4, 0]);
+        }
+        assert_eq!(value.len(), 252);
+        let (rest, tlv) = IsisTlvIpv6Reach::parse_be(&value).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(tlv.entries.len(), 28);
+        let mut buf = BytesMut::new();
+        tlv.emit(&mut buf);
+        assert_eq!(&buf[..], &value[..]);
+    }
+
+    /// A first octet with a bit this codec does not name, or a value of
+    /// more than one octet, shows its octets beside the named flags:
+    /// the flags alone would say nothing was there.
+    #[test]
+    fn prefix_attr_flags_show_what_is_not_named() {
+        for (raw, shown) in [
+            (&[4u8, 1, 0x26][..], "X:0 R:0 N:1 E:0 A:0 (value 26)"),
+            (
+                &[4, 3, 0x06, 0xAB, 0xCD][..],
+                "X:0 R:0 N:0 E:0 A:0 (value 06 ab cd)",
+            ),
+            (&[4, 2, 0x80, 0x00][..], "X:1 R:0 N:0 E:0 A:0 (value 80 00)"),
+            (&[4, 1, 0xF8][..], "X:1 R:1 N:1 E:1 A:1"),
+        ] {
+            let (_, sub) = IsisSubTlv::parse_subs(raw).expect("parse");
+            assert_eq!(
+                sub.to_string(),
+                format!("   Prefix Attribute Flags: {shown}")
+            );
+        }
     }
 
     #[test]
