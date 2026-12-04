@@ -2807,10 +2807,20 @@ impl Bgp {
                 // local socket address resolves the link
                 // unambiguously — and clear when the session ends, so
                 // the link-down sweep never acts on a stale mapping.
+                // The local address itself is kept past the session
+                // (`Peer::session_local_addr`): it is what a neighbor
+                // that is not established resolves from, until another
+                // connection establishes. The single-hop BFD key reads
+                // it too, at the next address or config event as
+                // before: reconciling here would move the key of a
+                // loopback-sourced session onto the loopback at once
+                // (`Peer::resolve_session_ifindex` does not tell a
+                // loopback from a link yet).
                 {
                     let subnets = &self.connected_subnets;
                     if let Some(peer) = self.peers.get_mut_by_idx(ident) {
                         if became_established {
+                            peer.session_local_addr = peer.param.local_addr;
                             peer.session_ifindex = peer.resolve_session_ifindex(subnets);
                         } else if !peer.state.is_established() {
                             peer.session_ifindex = None;
@@ -4320,7 +4330,8 @@ impl Bgp {
                 // Prefer the ifindex pinned at session establish — it
                 // survives AddrDel reordering and disambiguates
                 // parallel links; live resolution covers peers that
-                // never established.
+                // are not established (from the last established
+                // session's local address, else the peer address).
                 p.session_ifindex
                     .or_else(|| p.resolve_session_ifindex(&self.connected_subnets))
                     == Some(ifindex)

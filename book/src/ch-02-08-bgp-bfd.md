@@ -142,6 +142,18 @@ known, the session starts un-keyed (helper-backed features off) and is
 re-keyed automatically the moment the covering address is learned — the
 same keying also lets the Echo helper attach for BGP neighbours.
 
+Once a BGP session with the neighbour has established, the interface is
+the one that session's local address is on, and it stays that one after
+the session ends. This is what names the interface of a neighbour whose
+own address is on no connected subnet (`disable-connected-check`, or a
+neighbour configured by link-local address): its BFD session starts
+un-keyed and is re-keyed at the first interface-address change after
+its first BGP session has established. A connection that does not reach
+Established never changes the key, so a dial made from another
+interface while the link was down leaves the BFD session on the link.
+Re-keying replaces the BFD session; if the old one was Up, the
+neighbour sees it go down.
+
 ## Instance-level defaults
 
 A `bfd {}` block directly under `router bgp` supplies defaults for **every**

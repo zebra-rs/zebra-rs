@@ -1600,7 +1600,10 @@ pub(super) fn bfd_apply_ident(bgp: &mut Bgp, ident: usize) -> Option<()> {
         // Key single-hop sessions by the egress interface. `resolve_session_
         // ifindex` picks the most precise source: the interface key itself
         // for an unnumbered (`PeerOrigin::Interface`) peer, the link-local
-        // connect scope, the local socket's scope/subnet, then the subnet
+        // connect scope, the scope/subnet of the local address of the last
+        // connection that reached Established (one that never does is not
+        // a source, and the address stays one after the session ends, so
+        // the key does not follow the BGP state), then the subnet
         // covering the peer address. This is mandatory for a v6 link-local
         // remote: `write_packet_v6` needs a pinned egress ifindex to route to
         // `fe80::`, and `ConnectedSubnets::ifindex_for` deliberately returns
@@ -8061,12 +8064,11 @@ mod neighbor_group_wiring_tests {
     }
 
     /// `resolve_session_ifindex` precedence: the *local* socket address
-    /// beats the peer-address subnet (it stays unambiguous across
-    /// parallel links), and a link-local v6 local address resolves by
-    /// its scope-id outright.
+    /// of the last established connection beats the peer-address subnet
+    /// (it stays unambiguous across parallel links), and a link-local v6
+    /// local address resolves by its scope-id outright.
     #[tokio::test]
     async fn resolve_session_ifindex_prefers_local_address() {
-        use crate::bgp::peer::State;
         use std::net::{SocketAddr, SocketAddrV6};
         let mut bgp = fresh_bgp();
         config_peer(&mut bgp, arg_words(&["10.0.3.2"]), ConfigOp::Set).unwrap();
@@ -8084,15 +8086,14 @@ mod neighbor_group_wiring_tests {
             "without a local address, the peer-address subnet decides",
         );
 
-        peer.state = State::Established;
-        peer.param.local_addr = Some("10.0.99.1:34567".parse().unwrap());
+        peer.session_local_addr = Some("10.0.99.1:34567".parse().unwrap());
         assert_eq!(
             peer.resolve_session_ifindex(subnets),
             Some(7),
             "the local socket address must win over the peer-address subnet",
         );
 
-        peer.param.local_addr = Some(SocketAddr::V6(SocketAddrV6::new(
+        peer.session_local_addr = Some(SocketAddr::V6(SocketAddrV6::new(
             "fe80::1".parse().unwrap(),
             179,
             0,
@@ -8105,14 +8106,24 @@ mod neighbor_group_wiring_tests {
         );
     }
 
-    /// The local socket address counts only while Established: a
-    /// connection that never got there (e.g. a dial made while the link
-    /// was down, sourced from the management interface and completed
-    /// over an asymmetric path once the link returned) still leaves its
-    /// address in `param.local_addr`.
+    /// Only a connection that reached Established counts: one that
+    /// never got there (e.g. a dial made while the link was down,
+    /// sourced from the management interface and completed over an
+    /// asymmetric path once the link returned) leaves its address in
+    /// `param.local_addr` and nowhere else. What an established
+    /// connection left is read in every state, so the answer does not
+    /// change when the session ends.
     #[tokio::test]
-    async fn resolve_session_ifindex_ignores_local_address_until_established() {
+    async fn resolve_session_ifindex_reads_only_an_established_connection() {
         use crate::bgp::peer::State;
+        const STATES: [State; 6] = [
+            State::Idle,
+            State::Connect,
+            State::Active,
+            State::OpenSent,
+            State::OpenConfirm,
+            State::Established,
+        ];
         let mut bgp = fresh_bgp();
         config_peer(&mut bgp, arg_words(&["10.1.1.1"]), ConfigOp::Set).unwrap();
         bgp.connected_subnets
@@ -8122,29 +8133,26 @@ mod neighbor_group_wiring_tests {
         let ip: IpAddr = "10.1.1.1".parse().unwrap();
         let subnets = &bgp.connected_subnets;
         let peer = bgp.peers.get_mut(&ip).unwrap();
-        peer.param.local_addr = Some("172.20.20.11:40000".parse().unwrap());
 
-        for state in [
-            State::Idle,
-            State::Connect,
-            State::Active,
-            State::OpenSent,
-            State::OpenConfirm,
-        ] {
+        peer.param.local_addr = Some("172.20.20.11:40000".parse().unwrap());
+        for state in STATES {
             peer.state = state;
             assert_eq!(
                 peer.resolve_session_ifindex(subnets),
                 Some(1024),
-                "not established ({state:?}): the peer-address subnet decides",
+                "{state:?}: the address of a connection is not the session's",
             );
         }
 
-        peer.state = State::Established;
-        assert_eq!(
-            peer.resolve_session_ifindex(subnets),
-            Some(2),
-            "established: the session's local address decides",
-        );
+        peer.session_local_addr = peer.param.local_addr;
+        for state in STATES {
+            peer.state = state;
+            assert_eq!(
+                peer.resolve_session_ifindex(subnets),
+                Some(2),
+                "{state:?}: the last established session's local address decides",
+            );
+        }
     }
 
     /// Through `bfd_reconcile_all` (what an address event runs): a
@@ -8188,66 +8196,362 @@ mod neighbor_group_wiring_tests {
         );
     }
 
-    /// Once the session ends, the local address no longer counts: with
-    /// the local and peer addresses on different interfaces, the BFD key
-    /// follows the local address while Established and the peer-address
-    /// subnet after the session ends (design doc, edge case 2), each
-    /// change being an Unsubscribe of the old key and a Subscribe of the
-    /// new one.
+    /// A TCP connection whose near end has the local address `local`, a
+    /// loopback address that stands for an interface's. Returns the
+    /// near end, and the far end for the caller to hold: dropped, it
+    /// closes the connection.
+    async fn connection_from(local: &str) -> (tokio::net::TcpStream, tokio::net::TcpStream) {
+        let listener = tokio::net::TcpListener::bind((local, 0)).await.unwrap();
+        let far = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (near, _) = listener.accept().await.unwrap();
+        (near, far)
+    }
+
+    /// The neighbor's dial completes on a connection sourced from
+    /// `local`, through the FSM as in a running daemon:
+    /// `fsm_connected()` reads the local address off the socket and the
+    /// peer is in OpenSent. Returns the far end to hold.
+    async fn dial_completes(bgp: &mut Bgp, ip: IpAddr, local: &str) -> tokio::net::TcpStream {
+        use crate::bgp::inst::Message;
+        use crate::bgp::peer::{Event, State};
+        let (near, far) = connection_from(local).await;
+        let peer = bgp.peers.get_mut(&ip).unwrap();
+        peer.state = State::Connect;
+        let ident = peer.ident;
+        bgp.process_msg(Message::Event(ident, Event::Connected(near)));
+        let peer = bgp.peers.get(&ip).unwrap();
+        assert_eq!(peer.state, State::OpenSent);
+        assert_eq!(
+            peer.param.local_addr.map(|a| a.ip()),
+            Some(local.parse().unwrap()),
+        );
+        far
+    }
+
+    /// The neighbor's OPEN and KEEPALIVE arrive on the connection that
+    /// is in OpenSent: the session establishes, through
+    /// `Bgp::process_msg` as in a running daemon.
+    fn session_establishes(bgp: &mut Bgp, ip: IpAddr, remote_as: u16) {
+        use crate::bgp::inst::Message;
+        use crate::bgp::peer::{Event, State};
+        let peer = bgp.peers.get(&ip).unwrap();
+        let (ident, conn) = (peer.ident, peer.primary_conn_id.unwrap());
+        let header = BgpHeader::new(BgpType::Open, BGP_HEADER_LEN + 10);
+        let open = OpenPacket::new(
+            header,
+            remote_as,
+            180,
+            &Ipv4Addr::new(2, 2, 2, 2),
+            BgpCap::default(),
+        );
+        bgp.process_msg(Message::Event(ident, Event::BGPOpen(conn, open)));
+        assert_eq!(bgp.peers.get(&ip).unwrap().state, State::OpenConfirm);
+        bgp.process_msg(Message::Event(ident, Event::KeepAliveMsg(conn)));
+        assert_eq!(bgp.peers.get(&ip).unwrap().state, State::Established);
+    }
+
+    /// The session ends (an `Event::Stop`, as fast-external-failover and
+    /// BFD-down send), through `Bgp::process_msg`.
+    fn session_ends(bgp: &mut Bgp, ip: IpAddr) {
+        use crate::bgp::inst::Message;
+        use crate::bgp::peer::Event;
+        let ident = bgp.peers.get(&ip).unwrap().ident;
+        bgp.process_msg(Message::Event(ident, Event::Stop));
+        assert!(!bgp.peers.get(&ip).unwrap().state.is_established());
+    }
+
+    /// The Unsubscribe and Subscribe of one BFD re-key, as the
+    /// interfaces of the old and the new key; nothing else is queued.
+    fn bfd_rekey(bfd_rx: &mut mpsc::UnboundedReceiver<ClientReq>) -> (u32, u32) {
+        let old = match bfd_rx.try_recv().expect("the re-key unsubscribes") {
+            ClientReq::Unsubscribe { key, .. } => key.ifindex,
+            other => panic!("expected Unsubscribe, got {other:?}"),
+        };
+        let new = match bfd_rx.try_recv().expect("the re-key resubscribes") {
+            ClientReq::Subscribe { key, .. } => key.ifindex,
+            other => panic!("expected Subscribe, got {other:?}"),
+        };
+        assert!(bfd_rx.try_recv().is_err(), "one re-key, nothing more");
+        (old, new)
+    }
+
+    /// The interface a neighbor's single-hop BFD session is keyed by.
+    fn bfd_key_ifindex(bgp: &Bgp, ip: IpAddr) -> Option<u32> {
+        bgp.peers
+            .get(&ip)
+            .and_then(|p| p.bfd_session_key)
+            .map(|k| k.ifindex)
+    }
+
+    /// With the local and the peer address on different interfaces (an
+    /// off-subnet neighbor under `disable-connected-check`, a neighbor
+    /// configured by link-local address, parallel links), the BFD key
+    /// follows the session that establishes and stays when the session
+    /// ends. A key that went back to the peer-address subnet then, and
+    /// forward again at the address event after the next Established,
+    /// moved a BFD session that was Up once per outage, and the
+    /// neighbor's BFD took each move for a failure.
     #[tokio::test]
-    async fn bfd_key_after_session_ends() {
-        use crate::bgp::peer::State;
+    async fn bfd_key_follows_the_established_session_and_stays_after_it() {
+        use crate::bgp::inst::Message;
+        use crate::bgp::peer::Event;
+        const SESSION: &str = "127.0.0.7"; // on ifindex 7
+        const MANAGEMENT: &str = "127.0.0.2"; // on ifindex 2
         let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
         config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
         bgp.connected_subnets
             .record(&link_addr_on("10.0.3.1/24", 8));
         bgp.connected_subnets
-            .record(&link_addr_on("10.0.99.1/24", 7));
+            .record(&link_addr_on("127.0.0.7/32", 7));
+        bgp.connected_subnets
+            .record(&link_addr_on("127.0.0.2/32", 2));
         config_peer(&mut bgp, arg_words(&["10.0.3.2"]), ConfigOp::Set).unwrap();
         config_remote_as(&mut bgp, arg_words(&["10.0.3.2", "65001"]), ConfigOp::Set).unwrap();
         let ip: IpAddr = "10.0.3.2".parse().unwrap();
-        let key_ifindex = |bgp: &Bgp| {
-            bgp.peers
-                .get(&ip)
-                .and_then(|p| p.bfd_session_key)
-                .map(|k| k.ifindex)
-        };
-        let rekey = |bfd_rx: &mut mpsc::UnboundedReceiver<ClientReq>| {
-            let old = match bfd_rx.try_recv().expect("the re-key unsubscribes") {
-                ClientReq::Unsubscribe { key, .. } => key.ifindex,
-                other => panic!("expected Unsubscribe, got {other:?}"),
-            };
-            let new = match bfd_rx.try_recv().expect("the re-key resubscribes") {
-                ClientReq::Subscribe { key, .. } => key.ifindex,
-                other => panic!("expected Subscribe, got {other:?}"),
-            };
-            assert!(bfd_rx.try_recv().is_err(), "one re-key, nothing more");
-            (old, new)
-        };
+        let session_ifindex = |bgp: &Bgp| bgp.peers.get(&ip).unwrap().session_ifindex;
         assert_eq!(
-            key_ifindex(&bgp),
+            bfd_key_ifindex(&bgp, ip),
             Some(8),
-            "configured: the peer-address subnet"
+            "configured: the peer-address subnet",
         );
         while bfd_rx.try_recv().is_ok() {}
 
-        {
-            let peer = bgp.peers.get_mut(&ip).unwrap();
-            peer.state = State::Established;
-            peer.param.local_addr = Some("10.0.99.1:34567".parse().unwrap());
-        }
+        // Connected, not established: the connection does not count yet.
+        let _far = dial_completes(&mut bgp, ip, SESSION).await;
         bfd_reconcile_all(&mut bgp);
-        assert_eq!(key_ifindex(&bgp), Some(7), "established: the local address");
-        assert_eq!(rekey(&mut bfd_rx), (8, 7));
-
-        bgp.peers.get_mut(&ip).unwrap().state = State::Active;
-        bfd_reconcile_all(&mut bgp);
-        assert_eq!(
-            key_ifindex(&bgp),
-            Some(8),
-            "after the session ends: the peer-address subnet"
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "a connection in OpenSent must not re-key the session",
         );
-        assert_eq!(rekey(&mut bfd_rx), (7, 8));
+
+        // Established: the session's local address is the neighbor's
+        // from here on, and the next address event keys BFD by it.
+        session_establishes(&mut bgp, ip, 65001);
+        assert_eq!(
+            session_ifindex(&bgp),
+            Some(7),
+            "pinned from the session's local address, not the peer-address subnet",
+        );
+        bfd_reconcile_all(&mut bgp);
+        assert_eq!(bfd_rekey(&mut bfd_rx), (8, 7));
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(7));
+        bfd_reconcile_all(&mut bgp);
+        assert!(bfd_rx.try_recv().is_err(), "the next one: nothing to do");
+
+        // The session ends: the pin goes, the key stays.
+        session_ends(&mut bgp, ip);
+        assert_eq!(session_ifindex(&bgp), None);
+        bfd_reconcile_all(&mut bgp);
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "the key must not go back to the peer-address subnet",
+        );
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(7));
+
+        // A connection from another interface that dies before
+        // Established changes nothing.
+        let far = dial_completes(&mut bgp, ip, MANAGEMENT).await;
+        bfd_reconcile_all(&mut bgp);
+        let peer = bgp.peers.get(&ip).unwrap();
+        let (ident, conn) = (peer.ident, peer.primary_conn_id.unwrap());
+        bgp.process_msg(Message::Event(ident, Event::ConnFail(conn)));
+        drop(far);
+        assert!(!bgp.peers.get(&ip).unwrap().state.is_established());
+        bfd_reconcile_all(&mut bgp);
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "a failed connection must not re-key the session",
+        );
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(7));
+
+        // Established again where it ran before: nothing to do.
+        let _far = dial_completes(&mut bgp, ip, SESSION).await;
+        session_establishes(&mut bgp, ip, 65001);
+        bfd_reconcile_all(&mut bgp);
+        assert!(bfd_rx.try_recv().is_err(), "the same link: no re-key");
+        assert_eq!(session_ifindex(&bgp), Some(7));
+    }
+
+    /// The reported sequence, through the FSM: a session on the link,
+    /// the links go down, the dial made meanwhile is sourced from the
+    /// management interface and completes over an asymmetric path when
+    /// the links return. Neither that connection nor the address event
+    /// that follows moves the BFD session off the link, and the
+    /// link-down sweep and the link-up kick still take the link for the
+    /// neighbor's, not the management interface.
+    #[tokio::test]
+    async fn dial_from_management_leaves_the_neighbor_on_its_link() {
+        use crate::bgp::peer::State;
+        use crate::rib::api::RibRx;
+        const LINK: &str = "127.0.0.11"; // on ifindex 1024, with 10.1.1.2/30
+        const MANAGEMENT: &str = "127.0.0.12"; // on ifindex 2
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.1.1.2/30", 1024));
+        bgp.connected_subnets
+            .record(&link_addr_on("127.0.0.11/32", 1024));
+        bgp.connected_subnets
+            .record(&link_addr_on("127.0.0.12/32", 2));
+        config_peer(&mut bgp, arg_words(&["10.1.1.1"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.1.1.1", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.1.1.1".parse().unwrap();
+        let ident = bgp.peers.get(&ip).unwrap().ident;
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(1024));
+        while bfd_rx.try_recv().is_ok() {}
+
+        let _far = dial_completes(&mut bgp, ip, LINK).await;
+        session_establishes(&mut bgp, ip, 65001);
+        assert_eq!(bgp.peers.get(&ip).unwrap().session_ifindex, Some(1024));
+        session_ends(&mut bgp, ip);
+
+        let _far = dial_completes(&mut bgp, ip, MANAGEMENT).await;
+        bfd_reconcile_all(&mut bgp);
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "the BFD session must stay where it is, on the link",
+        );
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(1024));
+
+        let _ = drain_stop_events(&mut bgp);
+        bgp.process_rib_msg(RibRx::LinkDown(2));
+        assert!(
+            drain_stop_events(&mut bgp).is_empty(),
+            "the management interface going down must not reset the peer",
+        );
+        bgp.process_rib_msg(RibRx::LinkDown(1024));
+        assert_eq!(
+            drain_stop_events(&mut bgp),
+            vec![ident],
+            "the link going down must",
+        );
+
+        park_peer(&mut bgp, "10.1.1.1", State::Active);
+        let _ = drain_start_events(&mut bgp);
+        bgp.process_rib_msg(RibRx::LinkUp(2));
+        assert!(
+            drain_start_events(&mut bgp).is_empty(),
+            "the management interface coming up must not kick the peer",
+        );
+        bgp.process_rib_msg(RibRx::LinkUp(1024));
+        assert_eq!(
+            drain_start_events(&mut bgp),
+            vec![ident],
+            "the link coming up must",
+        );
+    }
+
+    /// A neighbor whose address is on no connected subnet
+    /// (`disable-connected-check`) has nothing but its session to name
+    /// its link. Once a session has run there, the link coming back
+    /// kicks the parked neighbor, and the link going down resets one
+    /// that is connecting; before, neither can.
+    #[tokio::test]
+    async fn off_subnet_neighbor_is_found_by_the_link_of_its_last_session() {
+        use crate::bgp::peer::State;
+        use crate::rib::api::RibRx;
+        let mut bgp = fresh_bgp();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.0.0.1/24", 5));
+        config_peer(&mut bgp, arg_words(&["192.0.2.1"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["192.0.2.1", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        let _ = drain_stop_events(&mut bgp);
+        let _ = drain_start_events(&mut bgp);
+
+        // A connection that has not established names no link.
+        let victim = park_peer(&mut bgp, "192.0.2.1", State::Connect);
+        bgp.peers.get_mut(&ip).unwrap().param.local_addr = Some("10.0.0.1:40000".parse().unwrap());
+        bgp.process_rib_msg(RibRx::LinkDown(5));
+        assert!(drain_stop_events(&mut bgp).is_empty());
+
+        // As the transition into Established leaves it, after the
+        // session ended.
+        bgp.peers.get_mut(&ip).unwrap().session_local_addr =
+            Some("10.0.0.1:40000".parse().unwrap());
+
+        park_peer(&mut bgp, "192.0.2.1", State::Active);
+        bgp.process_rib_msg(RibRx::LinkUp(6));
+        assert!(
+            drain_start_events(&mut bgp).is_empty(),
+            "another interface coming up must not kick the peer",
+        );
+        bgp.process_rib_msg(RibRx::LinkUp(5));
+        assert_eq!(
+            drain_start_events(&mut bgp),
+            vec![victim],
+            "the link of the last session coming up must",
+        );
+
+        park_peer(&mut bgp, "192.0.2.1", State::Connect);
+        bgp.process_rib_msg(RibRx::LinkDown(6));
+        assert!(drain_stop_events(&mut bgp).is_empty());
+        bgp.process_rib_msg(RibRx::LinkDown(5));
+        assert_eq!(
+            drain_stop_events(&mut bgp),
+            vec![victim],
+            "the link of the last session going down resets a connecting peer",
+        );
+    }
+
+    /// A dynamic neighbor's BFD session is keyed by the interface its
+    /// connection arrived on from the accept, also when its source
+    /// address is on no connected subnet, and reaching Established does
+    /// not move it. Subscribed on ifindex 0 and moved once the session
+    /// was Established, a BFD session that had come Up was taken from
+    /// under the neighbor, whose BFD-down reset reaped the peer; the
+    /// next accept began the same again.
+    #[tokio::test]
+    async fn dynamic_peer_bfd_key_is_the_arrival_interface() {
+        use super::super::dynamic_neighbors::{
+            config_listen_range, config_listen_range_neighbor_group,
+        };
+        use super::super::peer::try_dynamic_accept;
+
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        bgp.asn = 65001;
+        config_neighbor_group_remote_as(&mut bgp, arg_words(&["G", "65002"]), ConfigOp::Set)
+            .unwrap();
+        config_listen_range(&mut bgp, arg_words(&["192.0.2.0/24"]), ConfigOp::Set).unwrap();
+        config_listen_range_neighbor_group(
+            &mut bgp,
+            arg_words(&["192.0.2.0/24", "G"]),
+            ConfigOp::Set,
+        )
+        .unwrap();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("127.0.0.9/32", 9));
+        assert!(bfd_rx.try_recv().is_err(), "no peer yet");
+
+        let (near, _far) = connection_from("127.0.0.9").await;
+        let source: IpAddr = "192.0.2.7".parse().unwrap();
+        assert!(try_dynamic_accept(&mut bgp, source, near).is_none());
+        let key = match bfd_rx.try_recv().expect("the accept subscribed") {
+            ClientReq::Subscribe { key, .. } => key,
+            other => panic!("expected Subscribe, got {other:?}"),
+        };
+        assert_eq!(
+            (key.remote, key.ifindex, key.multihop),
+            (source, 9, false),
+            "keyed by the interface the connection arrived on",
+        );
+        assert!(bfd_rx.try_recv().is_err(), "one Subscribe");
+
+        session_establishes(&mut bgp, source, 65002);
+        bfd_reconcile_all(&mut bgp);
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "Established where the accept put it: no re-key",
+        );
+        let peer = bgp.peers.get(&source).unwrap();
+        assert_eq!(peer.bfd_session_key, Some(key));
+        assert_eq!(peer.session_ifindex, Some(9));
     }
 
     /// The fast-external-failover fallback for an unpinned peer must

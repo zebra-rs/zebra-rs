@@ -24,8 +24,9 @@ immediately hard-resets every session that
   [`ebgp-multihop`](ch-02-11-bgp-ttl-security.md) is intentionally
   reachable through other paths and is left to hold-timer/NHT, and
 - **rides the downed interface** — unnumbered interface-neighbors match
-  by their interface, numbered neighbors by the connected subnet their
-  address lives on.
+  by their interface, numbered neighbors by the interface their
+  session's local address is on, or, before any session has
+  established, by the connected subnet their address lives on.
 
 The reset is the same teardown as
 [`clear bgp <peer>`](ch-02-25-bgp-clear.md): routes learned from the
