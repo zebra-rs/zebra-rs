@@ -1213,6 +1213,16 @@ pub struct Peer {
     /// (FRR's cached `peer->nexthop.ifp`). `None` while not
     /// established — the sweep falls back to live resolution.
     pub session_ifindex: Option<u32>,
+    /// The local socket address of the last connection that reached
+    /// Established, which [`Self::resolve_session_ifindex`] reads. Set
+    /// by the owning instance on the transition into Established and,
+    /// for a dynamic neighbor, by the accept that creates it (the only
+    /// connection it has). Unlike [`PeerParam::local_addr`] it is not
+    /// touched by a connection that never establishes; unlike
+    /// [`Self::session_ifindex`] it is kept when the session ends, so
+    /// the interface the neighbor resolves to, and with it the
+    /// single-hop BFD key, does not move with the BGP state.
+    pub session_local_addr: Option<SocketAddr>,
     /// Pending session-down cause, parked by the initiator right
     /// before it sends `Event::Stop` (fast-external-failover,
     /// BFD-down, `clear … hard`). Consumed (`take`) by [`fsm`] when
@@ -1516,6 +1526,7 @@ impl Peer {
             // interface-address events (see `shared_network`).
             shared_network: true,
             session_ifindex: None,
+            session_local_addr: None,
             down_reason: None,
             last_reset: None,
             otc_role_mismatch: None,
@@ -1853,17 +1864,25 @@ impl Peer {
         self.is_ebgp() && self.config.transport.ebgp_multihop.is_none()
     }
 
-    /// Resolve the interface this peer's session rides right now, most
-    /// precise source first: the interface key itself for unnumbered
-    /// peers; the link-local connect scope; then the *local* socket
-    /// address of the live/last connection (a v6 scope-id directly,
-    /// else the connected subnet the local address sits on — unlike
-    /// the peer address, the local address stays unambiguous across
-    /// parallel links to the same neighbor); and only then the subnet
-    /// covering the peer address. The owning instance snapshots this
-    /// into [`Self::session_ifindex`] when the session establishes
-    /// (FRR caches `peer->nexthop.ifp` the same way); the live form
-    /// remains the fallback for peers that never established.
+    /// Resolve the interface this peer's session rides, most precise
+    /// source first: the interface key itself for unnumbered peers; the
+    /// link-local connect scope; then the *local* socket address of the
+    /// last connection that reached Established
+    /// ([`Self::session_local_addr`]: a v6 scope-id directly, else the
+    /// connected subnet the local address sits on — unlike the peer
+    /// address, the local address stays unambiguous across parallel
+    /// links to the same neighbor); and only then the subnet covering
+    /// the peer address. The owning instance snapshots this into
+    /// [`Self::session_ifindex`] when the session establishes (FRR
+    /// caches `peer->nexthop.ifp` the same way).
+    ///
+    /// Not `param.local_addr`: that is written by every connection,
+    /// also one that never establishes, e.g. a dial sourced from
+    /// another interface while the link was down, which must not move
+    /// the session's interface. Nor is the answer tied to the FSM
+    /// state: the single-hop BFD session is keyed by it, and a key
+    /// that changed when the session ended would move a session that
+    /// is Up at the next address event.
     pub fn resolve_session_ifindex(
         &self,
         subnets: &super::connected::ConnectedSubnets,
@@ -1875,7 +1894,7 @@ impl Peer {
             // v6 link-local numbered peer
             return Some(scope);
         }
-        if let Some(local) = self.param.local_addr {
+        if let Some(local) = self.session_local_addr {
             if let std::net::SocketAddr::V6(v6) = local
                 && v6.scope_id() != 0
             {
@@ -4400,14 +4419,25 @@ pub(super) fn try_dynamic_accept(
     // interface scope is needed here.
     let rest = handle_peer_connection(&mut bgp.peers, peer_addr, None, stream);
 
+    // This connection is the only one the peer has, and the peer goes
+    // with it: its local address names the interface the session
+    // arrived on from the start, where a static neighbor waits for
+    // Established (`Peer::session_local_addr`).
+    if let Some(peer) = bgp.peers.get_mut(&peer_addr) {
+        peer.session_local_addr = peer.param.local_addr;
+    }
+
     // Attach BFD the way a config commit does for a static neighbor. A
     // dynamic peer has no `bfd` leaf of its own, so an instance-wide
     // `router bgp bfd enabled` is what turns it on, and nothing else
     // reconciles on accept: the session used to wait for an unrelated
     // BFD config change or address event. Run after the connection is
-    // taken so the single-hop key's ifindex can come from the socket's
-    // local address. The group's `update-source <interface>` gives the
-    // session its local address, so find that first.
+    // taken and its local address recorded above, so the single-hop
+    // key's ifindex is the arrival interface from the start and not 0
+    // until an address event after Established: a session that came Up
+    // on the 0 key would be moved then, and the neighbor's BFD would
+    // take that for a failure. The group's `update-source <interface>`
+    // gives the session its local address, so find that first.
     if let Some(ident) = bgp.peers.get(&peer_addr).map(|peer| peer.ident) {
         super::config::update_source_resolve(bgp, ident);
     }

@@ -370,8 +370,10 @@ Notes on the sweep:
 - **VRF instances work for free**: the RIB fans `LinkDown` out
   VRF-filtered (`client_registry.iter_vrf`), so each per-VRF BGP
   instance only ever sees its own interfaces.
-- **Dynamic peers** are address-keyed and matched via `ifindex_for`
-  like static ones; their teardown path is the normal FSM one.
+- **Dynamic peers** are address-keyed and resolved like static ones,
+  except that the connection that creates one counts from the accept
+  (it is the only connection the peer has); their teardown path is the
+  normal FSM one.
 
 ### Edge cases & deliberate simplifications
 
@@ -383,13 +385,24 @@ Notes on the sweep:
    connected subnet the local address sits on) and cleared when the
    session ends; the link-down sweep consults it before live
    resolution. An established session now survives `AddrDel`
-   reordering. Live resolution remains the fallback for
-   never-established peers.
+   reordering. Live resolution remains the fallback for peers that are
+   not established. The local address it reads is that of the last
+   connection that reached Established (`Peer.session_local_addr`,
+   kept after the session ends), never that of a connection that did
+   not: a dial made while the link was down is sourced from another
+   interface. The single-hop BFD key uses the same resolution, so it
+   does not change with the BGP state. It is reconciled on address and
+   config events, not on the transition into Established: the resolver
+   does not yet tell a loopback the session is sourced from apart from
+   a link, and such a session's key would move onto the loopback at
+   once.
 2. **Peer address covered by two connected subnets on different
    interfaces** (parallel links): *closed by the same follow-up* for
    established sessions — the local socket address is unambiguous per
-   link. Non-established peers still fall back to first-match
-   `ifindex_for` on the peer address.
+   link. A peer that is not established resolves from its last
+   established session's local address; one that never established
+   falls back to `ifindex_for` on the peer address, which takes the
+   longest covering prefix.
 3. **GTSM iBGP.** FRR technically fails over a directly connected GTSM
    *iBGP* peer; we scope to eBGP only — the feature is named
    *external*, XR documents "directly adjacent **external** peers",
