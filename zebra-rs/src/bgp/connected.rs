@@ -111,16 +111,21 @@ impl ConnectedSubnets {
     /// The interface a directly-connected `ip` lives on, if known — used to
     /// key single-hop BFD sessions so the XDP data plane (Echo
     /// reflector + expiration watchdog) can attach to the right link.
-    /// IPv6 link-locals are excluded: `fe80::/64` is recorded by *every*
-    /// v6 interface, so a covering match would be meaningless (link-local
-    /// peering is the interface-peer machinery's job).
+    /// With several covering networks the longest prefix decides, as the
+    /// kernel's own route lookup does: a /30 link inside a wider subnet
+    /// on another interface (a management /16, say) is that link, and
+    /// the map's order would name the wider one first. IPv6 link-locals
+    /// are excluded: `fe80::/64` is recorded by *every* v6 interface, so
+    /// a covering match would be meaningless (link-local peering is the
+    /// interface-peer machinery's job).
     pub fn ifindex_for(&self, ip: IpAddr) -> Option<u32> {
         if matches!(ip, IpAddr::V6(a) if a.is_unicast_link_local()) {
             return None;
         }
         self.nets
             .iter()
-            .find(|(net, _)| net.contains(&ip))
+            .filter(|(net, _)| net.contains(&ip))
+            .max_by_key(|(net, _)| net.prefix_len())
             .map(|(_, r)| r.ifindex)
             .filter(|&ifindex| ifindex != 0)
     }
@@ -292,5 +297,44 @@ mod tests {
 
         t.forget(&v4_on("10.0.0.1", 24, 7));
         assert_eq!(t.ifindex_for(ip("10.0.0.2")), None, "subnet gone");
+    }
+
+    /// A link whose subnet lies inside a wider connected subnet on
+    /// another interface: the longest covering prefix names the link.
+    /// The map orders a supernet before its subnets, so the first
+    /// covering entry is the widest one.
+    #[test]
+    fn ifindex_for_takes_the_longest_covering_prefix() {
+        let mut t = ConnectedSubnets::new();
+        t.record(&v4_on("10.0.0.5", 16, 2)); // management
+        t.record(&v4_on("10.0.1.2", 30, 7)); // the link
+        t.record(&v4_on("10.0.0.9", 8, 3)); // wider still
+        assert_eq!(t.ifindex_for(ip("10.0.1.1")), Some(7), "the /30 link");
+        assert_eq!(t.ifindex_for(ip("10.0.1.2")), Some(7), "our own address");
+        assert_eq!(
+            t.ifindex_for(ip("10.0.9.9")),
+            Some(2),
+            "only the /16 and /8"
+        );
+        assert_eq!(t.ifindex_for(ip("10.9.9.9")), Some(3), "only the /8");
+
+        let mut t = ConnectedSubnets::new();
+        t.record(&LinkAddr {
+            ifindex: 2,
+            ..v6("2001:db8::5", 32)
+        });
+        t.record(&LinkAddr {
+            ifindex: 7,
+            ..v6("2001:db8:0:1::2", 64)
+        });
+        assert_eq!(t.ifindex_for(ip("2001:db8:0:1::1")), Some(7));
+        assert_eq!(t.ifindex_for(ip("2001:db8:0:2::1")), Some(2));
+
+        // The link goes: the wider subnet is what is left.
+        let mut t = ConnectedSubnets::new();
+        t.record(&v4_on("10.0.0.5", 16, 2));
+        t.record(&v4_on("10.0.1.2", 30, 7));
+        t.forget(&v4_on("10.0.1.2", 30, 7));
+        assert_eq!(t.ifindex_for(ip("10.0.1.1")), Some(2));
     }
 }
