@@ -147,12 +147,12 @@ the one that session's local address is on, and it stays that one after
 the session ends. This is what names the interface of a neighbour whose
 own address is on no connected subnet (`disable-connected-check`, or a
 neighbour configured by link-local address): its BFD session starts
-un-keyed and is re-keyed at the first interface-address change after
-its first BGP session has established. A connection that does not reach
-Established never changes the key, so a dial made from another
-interface while the link was down leaves the BFD session on the link.
-Re-keying replaces the BFD session; if the old one was Up, the
-neighbour sees it go down.
+un-keyed and is re-keyed when its first BGP session establishes. A
+connection that does not reach Established never changes the key, so a
+dial made from another interface while the link was down leaves the BFD
+session on the link. Re-keying replaces the BFD session; if the old one
+was Up, the neighbour sees it go down and resets the BGP session that
+has just established. That happens once: the key then stays.
 
 A session sourced from a loopback address is not on the loopback: `lo`,
 a dummy interface and a VRF device have no neighbour, and never name

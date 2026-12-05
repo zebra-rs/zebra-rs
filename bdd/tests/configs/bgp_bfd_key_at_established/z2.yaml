@@ -1,0 +1,26 @@
+# z2: the other end. The neighbor is z1's link address, the session is
+# sourced from the loopback z1 peers with. Its BFD session is on i1 from
+# the start: the neighbor's address is on i1's subnet.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.2/32
+- if-name: i1
+  ipv4:
+    address: 10.0.0.2/24
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 10.255.0.2
+    neighbor:
+    - remote-address: 10.0.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      update-source: 10.255.0.2
+      disable-connected-check: {}
+      bfd:
+        enabled: true
