@@ -1,16 +1,17 @@
 use crate::config::api::{ClearTxResponse, DeployResponse, DisplayTxRequest, DisplayTxResponse};
 
-use super::api::{CompletionResponse, ConfigOp, ExecuteResponse, Message};
+use super::api::{CompletionResponse, ConfigOp, Context, ExecuteResponse, Message};
 use super::bfd::{despawn_bfd, spawn_bfd};
 use super::bgp::{despawn_bgp, spawn_bgp};
 use super::check;
 use super::commands::Mode;
 use super::commands::{configure_mode_create, exec_mode_create, prettify_json};
 use super::configs::{carbon_copy, delete, set};
+use super::confirm::PendingConfirm;
 use super::cradle::spawn_cradle;
 use super::dhcpc::spawn_dhcpc;
 use super::files::load_config_file;
-use super::history::CommitHistory;
+use super::history::{CommitHistory, Origin};
 use super::isis::{despawn_isis, spawn_isis};
 use super::json::{DocError, json_read};
 use super::label_check;
@@ -66,6 +67,17 @@ fn document_mark(document: &str) -> (usize, u64) {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     document.hash(&mut hasher);
     (document.len(), hasher.finish())
+}
+
+/// The line of `req` as a `commit` that may have CONFIG_DB written is
+/// looked at: without its comment, which goes with the caller as it does
+/// when the line is run (`ConfigManager::execute_as`). `commit comment
+/// <text>` is then the `commit` it is.
+fn commit_line(req: &super::api::ExecuteRequest) -> (String, Context) {
+    match super::commands::split_commit_comment(&req.input) {
+        Some((command, Some(comment))) => (command, req.ctx.commented(comment)),
+        _ => (req.input.clone(), req.ctx.clone()),
+    }
 }
 
 /// How long a commit waits for the writer of CONFIG_DB. SONiC's updater
@@ -392,8 +404,16 @@ pub struct ConfigManager {
     /// A copy says only what the one before it did not: the same
     /// CONFIG_DB has the same faults at every copy.
     config_db_said: RefCell<Vec<String>>,
+    /// The candidates of the sessions that have been in configure mode,
+    /// each out of here while a command of its session runs
+    /// (`config::private`).
+    pub candidates: RefCell<HashMap<super::session::SessionKey, super::private::SessionCandidate>>,
     /// What the last commits produced, for `rollback`.
     pub history: CommitHistory,
+    /// The `commit confirmed` awaiting its confirmation, if one is.
+    pub confirm: RefCell<Option<PendingConfirm>>,
+    /// The number of its timer, and of the next one after it.
+    pub confirm_generation: Cell<u64>,
     pub modes: HashMap<String, Mode>,
     pub tx: Sender<Message>,
     pub rx: Receiver<Message>,
@@ -660,7 +680,10 @@ impl ConfigManager {
             config_db_left_out: RefCell::new(None),
             config_db_seen: Cell::new(None),
             config_db_said: RefCell::new(Vec::new()),
+            candidates: RefCell::new(HashMap::new()),
             history: CommitHistory::default(),
+            confirm: RefCell::new(None),
+            confirm_generation: Cell::new(0),
             tx,
             rx,
             cm_clients: RefCell::new(HashMap::new()),
@@ -955,9 +978,14 @@ impl ConfigManager {
 
     /// Every line among `lines` (config lines without `set`) whose
     /// leaf value fails its [`check::value_check`], as commit errors. A
-    /// failed [`check::startup_tolerant_check`] is one too, except in the
-    /// `startup` config, where it is only logged.
-    fn value_errors(&self, lines: impl Iterator<Item = String>, startup: bool) -> Vec<String> {
+    /// failed [`check::startup_tolerant_check`] is one too, except in a
+    /// commit that is held to what the startup config is: there it is
+    /// only logged, as `tolerated` names the commit.
+    fn value_errors(
+        &self,
+        lines: impl Iterator<Item = String>,
+        tolerated: Option<&str>,
+    ) -> Vec<String> {
         let mut errors = Vec::new();
         for line in lines {
             let Some(paths) = self.paths(line.clone()) else {
@@ -975,18 +1003,16 @@ impl ConfigManager {
             if let Some(check) = check::startup_tolerant_check(&path)
                 && let Err(e) = check(value)
             {
-                if startup {
-                    tracing::warn!("startup config: '{line}': {e}; ignored");
-                } else {
-                    errors.push(format!("'{line}': {e}"));
+                match tolerated {
+                    Some(what) => tracing::warn!("{what}: '{line}': {e}; ignored"),
+                    None => errors.push(format!("'{line}': {e}")),
                 }
             }
             let keys: Vec<&str> = args.0.iter().map(String::as_str).collect();
             if let Err(e) = check::reserved_vrf(&path, &keys) {
-                if startup {
-                    tracing::warn!("startup config: '{line}': {e}");
-                } else {
-                    errors.push(format!("'{line}': {e}"));
+                match tolerated {
+                    Some(what) => tracing::warn!("{what}: '{line}': {e}"),
+                    None => errors.push(format!("'{line}': {e}")),
                 }
             }
         }
@@ -1104,8 +1130,13 @@ impl ConfigManager {
     /// Commit the candidate. Refuses it, dispatching nothing, when it
     /// fails validation: mandatory nodes, the leaf value checks, or a label
     /// check it would newly break.
+    ///
+    /// An operator's commit with nothing about the operator: what the
+    /// tests of everything a commit checks and dispatches type. The
+    /// `commit` command is [`Self::commit_as`].
+    #[cfg(test)]
     pub fn commit_config(&self) -> anyhow::Result<()> {
-        self.commit(false, false)
+        self.commit(false, Origin::Commit, &Context::default())
     }
 
     /// Commit the startup config. As [`Self::commit_config`], except that a
@@ -1119,12 +1150,41 @@ impl ConfigManager {
     /// file. It is what the commit history marks the commit with, and
     /// is not `startup`: a file that is missing, or sets nothing, is
     /// committed this way too.
-    fn commit_startup_config(&self, from_file: bool) -> anyhow::Result<()> {
-        self.commit(true, from_file)
+    fn commit_startup_config(&self, from_file: bool, ctx: &Context) -> anyhow::Result<()> {
+        let origin = if from_file {
+            Origin::ConfigFile
+        } else {
+            Origin::Commit
+        };
+        self.commit(true, origin, ctx)
     }
 
-    fn commit(&self, startup: bool, from_file: bool) -> anyhow::Result<()> {
-        self.commit_as(startup, from_file, SonicChange::Refused, false)
+    /// Commit the candidate while the daemon runs, as a commit made by
+    /// `origin` for the caller `ctx`: its user and its comment are
+    /// recorded with it.
+    pub(super) fn commit_as(&self, origin: Origin, ctx: &Context) -> anyhow::Result<()> {
+        self.commit(false, origin, ctx)
+    }
+
+    /// Commit the candidate as the daemon's rollback of a `commit
+    /// confirmed` nobody confirmed (`config::confirm`).
+    ///
+    /// The candidate is then a configuration that was running. What it
+    /// fails of the checks the startup config is only warned about, it
+    /// failed while it ran, and the unconfirmed commit cured it or was
+    /// refused: it is held to those no more now than then. Refusing it
+    /// for one would leave the router with the very change that may
+    /// have cut the operator off.
+    pub(super) fn commit_rollback(&self) -> anyhow::Result<()> {
+        self.commit(true, Origin::Unconfirmed, &Context::default())
+    }
+
+    /// `startup`: the candidate is held to what the startup config is,
+    /// which a check that only a new commit must pass is logged for and
+    /// does not refuse. The startup config itself, and a rollback to a
+    /// configuration that was running ([`Self::commit_rollback`]).
+    fn commit(&self, startup: bool, origin: Origin, ctx: &Context) -> anyhow::Result<()> {
+        self.commit_with(startup, origin, ctx, SonicChange::Refused, false)
     }
 
     /// Whether the commit of a candidate whose change of `sonic` is
@@ -1133,20 +1193,33 @@ impl ConfigManager {
     /// writer is, so that CONFIG_DB is not changed for a candidate that
     /// is then refused here ([`Self::config_db_write_for`]).
     fn commit_check(&self) -> anyhow::Result<()> {
-        self.commit_as(false, false, SonicChange::Written, true)
+        self.commit_with(
+            false,
+            Origin::Commit,
+            &Context::default(),
+            SonicChange::Written,
+            true,
+        )
     }
 
     /// Commit the candidate, or with `check_only` say whether it would
     /// be committed. `sonic` is how the commit stands to the copy of
     /// CONFIG_DB: said by the caller with each commit, since it is the
     /// one who knows whether CONFIG_DB has the change.
-    fn commit_as(
+    fn commit_with(
         &self,
         startup: bool,
-        from_file: bool,
+        origin: Origin,
+        ctx: &Context,
         sonic: SonicChange,
         check_only: bool,
     ) -> anyhow::Result<()> {
+        // What such a check's warning calls the commit.
+        let what = if origin == Origin::Unconfirmed {
+            "rollback of an unconfirmed commit"
+        } else {
+            "startup config"
+        };
         let mut errors = Vec::<String>::new();
         self.store.candidate.borrow().validate(&mut errors);
         if self.sonic_mirrored() {
@@ -1198,7 +1271,7 @@ impl ConfigManager {
             diff.lines()
                 .filter_map(|l| l.strip_prefix('+'))
                 .map(str::to_string),
-            startup,
+            startup.then_some(what),
         );
         if !errors.is_empty() {
             return Err(anyhow::anyhow!(errors.join("\n")));
@@ -1214,7 +1287,7 @@ impl ConfigManager {
                 return Err(anyhow::anyhow!(etree.join("\n")));
             }
             for error in &etree {
-                tracing::warn!("startup config: {error}");
+                tracing::warn!("{what}: {error}");
             }
         }
 
@@ -1229,7 +1302,7 @@ impl ConfigManager {
                 return Err(anyhow::anyhow!(addresses.join("\n")));
             }
             for error in &addresses {
-                tracing::warn!("startup config: {error}");
+                tracing::warn!("{what}: {error}");
             }
         }
 
@@ -1243,7 +1316,7 @@ impl ConfigManager {
                 return Err(anyhow::anyhow!(modes.join("\n")));
             }
             for error in &modes {
-                tracing::warn!("startup config: {error}");
+                tracing::warn!("{what}: {error}");
             }
         }
 
@@ -1259,7 +1332,7 @@ impl ConfigManager {
                 return Err(anyhow::anyhow!(pd.errors.join("\n")));
             }
             for error in &pd.errors {
-                tracing::warn!("startup config: {error}");
+                tracing::warn!("{what}: {error}");
             }
         }
         if !pd.warnings.is_empty() && !check_only {
@@ -1279,7 +1352,7 @@ impl ConfigManager {
                 return Err(anyhow::anyhow!(max_prefix.join("\n")));
             }
             for error in &max_prefix {
-                tracing::warn!("startup config: {error}");
+                tracing::warn!("{what}: {error}");
             }
         }
 
@@ -1298,7 +1371,7 @@ impl ConfigManager {
                 return Err(anyhow::anyhow!(discards.join("\n")));
             }
             for error in &discards {
-                tracing::warn!("startup config: {error}; the route is a blackhole");
+                tracing::warn!("{what}: {error}; the route is a blackhole");
             }
         }
 
@@ -1320,7 +1393,7 @@ impl ConfigManager {
                 return Err(anyhow::anyhow!(violations.join("\n")));
             }
             for violation in &violations {
-                tracing::warn!("startup config: {violation}");
+                tracing::warn!("{what}: {violation}");
             }
         }
         // Everything that refuses a commit is above this line, and
@@ -1677,14 +1750,25 @@ impl ConfigManager {
             despawn_stamp(self);
         }
 
+        let base = self.store.running.borrow().clone();
         self.store.commit();
         // The candidate's lines are the running config's now. A commit
         // that changed none is not one to roll back to, and that is what
         // keeps the configuration a daemon starts with nothing in out of
         // the history.
         if running != candidate {
-            self.history.record(candidate, from_file);
+            // The daemon's own commits are nobody's.
+            let user = match origin {
+                Origin::Commit | Origin::Apply => ctx.user.clone(),
+                Origin::ConfigFile | Origin::Unconfirmed | Origin::Start => None,
+            };
+            self.history
+                .record(candidate, origin, user, ctx.comment.clone());
         }
+        // A `commit confirmed` awaits confirmation and this is another
+        // commit (its own takes it out first): going back keeps this one.
+        let committed = self.store.running.borrow().clone();
+        self.confirm_carry(&base, &committed);
 
         // External gRPC subscribers — post-commit, so a reader that
         // fetches state on an event sees the committed tree (the JSON
@@ -1740,7 +1824,15 @@ impl ConfigManager {
         Ok((format_type, cmds))
     }
 
+    /// Load the config file and commit it, as the daemon does when it
+    /// starts.
     pub fn load_config(&self) {
+        self.load_config_for(&Context::default());
+    }
+
+    /// Load the config file and commit it, for the caller `ctx`: the
+    /// daemon at startup, or the session that typed `load`.
+    pub fn load_config_for(&self, ctx: &Context) {
         // The startup load used to be completely silent: an unreadable
         // file, a shadowed path (`~/.zebra-rs/zebra-rs.conf` wins over
         // /etc when both exist), and per-command rejections were all
@@ -1787,12 +1879,15 @@ impl ConfigManager {
                         );
                         return;
                     };
+                    // The file's lines, a `commit` among them included,
+                    // are the file's and not an operator's.
+                    let line = ctx.line_of(Origin::ConfigFile);
                     for cmd in cmds.iter() {
                         // `execute` answers a successful set/delete
                         // with `Show` (same contract the Deploy
                         // handler checks); anything else means the
                         // command was refused.
-                        let (code, _output, _paths) = self.execute(mode, cmd);
+                        let (code, _output, _paths) = self.execute_as(&line, mode, cmd);
                         if code != ExecCode::Show {
                             rejected.push(cmd.clone());
                         }
@@ -1836,7 +1931,7 @@ impl ConfigManager {
         // operator hand-edited into an invalid state (e.g. a bare
         // `router isis afi-safi ipv4`) is diagnosable, rather than the
         // daemon silently coming up with no config.
-        if let Err(e) = self.commit_startup_config(from_file) {
+        if let Err(e) = self.commit_startup_config(from_file, ctx) {
             tracing::error!(
                 "startup config {} rejected by commit validation: {}",
                 self.config_path.display(),
@@ -1973,6 +2068,51 @@ impl ConfigManager {
         output
     }
 
+    /// Load the config file as the daemon does when it starts, and tell
+    /// the commit history what the daemon then runs.
+    pub fn load_startup_config(&self) {
+        self.load_config();
+        let mut running = String::new();
+        self.store.running.borrow().list(&mut running);
+        self.history.started_with(running);
+    }
+
+    /// Keep the commit history in `dir`, or without one in the
+    /// directory beside the config file that is named after it
+    /// (`zebra-rs.conf.commits`). Called before the config file is
+    /// loaded, so that its commit joins the history kept there.
+    ///
+    /// A config file that is there and is not a file has no such
+    /// directory: `-c /dev/null`, the way to start with no
+    /// configuration, would have every daemon started so on the host
+    /// keep its commits in the one `/dev/null.commits`, and read the
+    /// others' as its own. The history is then in memory only, unless
+    /// `dir` is given.
+    pub fn keep_history(&self, dir: Option<&Path>) {
+        match dir.map(Path::to_path_buf).or_else(|| self.history_beside()) {
+            Some(dir) => self.history.keep_in(&dir),
+            None => tracing::info!(
+                "commit history: {} is not a regular file; kept in memory only \
+                 (--commit-history-dir names a directory)",
+                self.config_path.display()
+            ),
+        }
+    }
+
+    /// The directory the commit history is kept in by default: beside
+    /// the config file, named after it. `None` when what is at the
+    /// config file's path is not a regular file.
+    fn history_beside(&self) -> Option<PathBuf> {
+        // Not followed by a check of what the file is when it is read:
+        // a file that is not there yet is a regular file to be.
+        let special = std::fs::metadata(&self.config_path).is_ok_and(|meta| !meta.is_file());
+        (!special).then(|| {
+            let mut name = self.config_path.clone().into_os_string();
+            name.push(".commits");
+            PathBuf::from(name)
+        })
+    }
+
     /// The configuration of commit `n` of the history, as a tree of its
     /// own for the caller to keep or to read.
     ///
@@ -2037,7 +2177,33 @@ impl ConfigManager {
         }
     }
 
+    /// Run a line typed by an operator of whom nothing is known, on the
+    /// candidate that is there: [`Self::execute_as`] with no context,
+    /// which is what a test of a command types.
+    #[cfg(test)]
     pub fn execute(&self, mode: &Mode, input: &str) -> (ExecCode, String, Vec<CommandPath>) {
+        self.execute_as(&Context::default(), mode, input)
+    }
+
+    /// Run a line in `mode` for the caller `ctx`, on the candidate that
+    /// is in place. The context goes on to the handler of the command.
+    pub fn execute_as(
+        &self,
+        ctx: &Context,
+        mode: &Mode,
+        input: &str,
+    ) -> (ExecCode, String, Vec<CommandPath>) {
+        // `commit … comment <text>`: the text is the rest of the line,
+        // spaces and all, which the parser would not take as one value.
+        // It goes with this line and no further: not a commit after
+        // all, or a refused one, leaves it to no later commit.
+        if let Some((command, comment)) = super::commands::split_commit_comment(input) {
+            return match comment {
+                Some(comment) => self.execute_as(&ctx.commented(comment), mode, &command),
+                None => (ExecCode::Incomplete, String::new(), Vec::new()),
+            };
+        }
+
         let state = State::new();
 
         let candidate = self.store.candidate.borrow().clone();
@@ -2075,7 +2241,7 @@ impl ConfigManager {
         // Lookup command.
         let path = paths_str(&state.paths);
         if let Some(f) = mode.fmap.get(&path) {
-            let (code, input) = f(self);
+            let (code, input) = f(self, ctx);
             return (code, input, state.paths);
         }
         // A command that carries values is installed under its path
@@ -2083,7 +2249,7 @@ impl ConfigManager {
         if !mode.amap.is_empty() {
             let (path, args) = path_from_command(&state.paths);
             if let Some(f) = mode.amap.get(&path) {
-                let (code, output) = f(self, args);
+                let (code, output) = f(self, ctx, args);
                 return (code, output, state.paths);
             }
         }
@@ -2188,7 +2354,7 @@ impl ConfigManager {
     /// running config's own copy. That much is seen without rendering
     /// either tree ([`Config::same_as`]); only trees that differ are
     /// rendered, and the renderings decide.
-    fn has_uncommitted(&self) -> bool {
+    pub(super) fn has_uncommitted(&self) -> bool {
         if self
             .store
             .running
@@ -2242,7 +2408,13 @@ impl ConfigManager {
     /// set aside. The document runs on it as on any candidate, and so
     /// either completes it and brings the startup config up, or is
     /// refused with it, which drops it.
-    fn deploy(&self, config: &str) -> DeployResponse {
+    ///
+    /// `user` is the login name of the caller, which the commit is
+    /// recorded with.
+    pub(super) fn deploy_as(&self, config: &str, user: Option<String>) -> DeployResponse {
+        // The document's lines are the apply's: a `commit` among them
+        // is recorded as an apply, and confirms no `commit confirmed`.
+        let ctx = Context::session(None, user).line_of(Origin::Apply);
         let mode = self.modes.get("configure").unwrap();
 
         // A document with no line in it applies nothing. Its format
@@ -2324,7 +2496,7 @@ impl ConfigManager {
         let put_back = |edits| self.put_back(edits);
 
         for cmd in cmds.iter() {
-            let (code, _output, _paths) = self.execute(mode, cmd);
+            let (code, _output, _paths) = self.execute_as(&ctx, mode, cmd);
             if code != ExecCode::Show {
                 put_back(edits);
                 return DeployResponse {
@@ -2340,7 +2512,7 @@ impl ConfigManager {
         // Err *before* any dispatch. Surface it instead of swallowing
         // it, and drop the rejected lines so they don't linger into the
         // next apply.
-        if let Err(e) = self.commit_config() {
+        if let Err(e) = self.commit_as(Origin::Apply, &ctx) {
             put_back(edits);
             return DeployResponse {
                 apply_code: ApplyCode::MissingMandatory,
@@ -2543,9 +2715,9 @@ impl ConfigManager {
     ///
     /// `Err` is what `commit` prints when it is not made, as its handler
     /// has it; made, it prints nothing.
-    fn commit_written(&self) -> Result<(), String> {
+    fn commit_written(&self, ctx: &Context) -> Result<(), String> {
         let made = self
-            .commit_as(false, false, SonicChange::Written, false)
+            .commit_with(false, ctx.origin(), ctx, SonicChange::Written, false)
             .map_err(|why| refused_after_config_db(&why.to_string()));
         if made.is_ok() {
             // The subtree is what was written now, not what the last
@@ -2762,6 +2934,23 @@ impl ConfigManager {
         changes
     }
 
+    /// [`Self::deploy_as`] for a caller of whom nothing is known.
+    #[cfg(test)]
+    pub(super) fn deploy(&self, config: &str) -> DeployResponse {
+        self.deploy_as(config, None)
+    }
+
+    /// What `show commit history` prints: the commits kept, and under
+    /// them the commit that awaits confirmation, if one does. The same
+    /// for a session's `show` and for `vtyctl show`.
+    pub(super) fn commit_history(&self) -> String {
+        let mut listing = self.history.render();
+        if let Some(status) = self.confirm_status() {
+            listing.push_str(&status);
+        }
+        listing
+    }
+
     pub async fn process_message(&mut self, m: Message) {
         match m {
             Message::Execute(req) => {
@@ -2773,7 +2962,30 @@ impl ConfigManager {
                 // asks zebra-rs for its running config before it writes
                 // anything, and would wait for a commit that waits for
                 // it.
-                match self.config_db_write_for(&req.mode, &req.input) {
+                //
+                // It is the session's own candidate that is committed,
+                // so the question is asked with that candidate in place
+                // (`config::private`), and only where there is a copy of
+                // CONFIG_DB to ask it of.
+                let write = if self.sonic_mirrored() {
+                    let (line, ctx) = commit_line(&req);
+                    self.with_session(&ctx, &req.mode, &line, || {
+                        let write = self.config_db_write_for(&req.mode, &line);
+                        // A commit that goes to the writer does not pass
+                        // through the `commit` command, which is where a
+                        // session is told, once, that another commit
+                        // changed a leaf it has edited.
+                        match (write, self.commit_refusal(&ctx)) {
+                            (ConfigDbWrite::Patch(_), Some(refusal)) => {
+                                ConfigDbWrite::Refused(refusal)
+                            }
+                            (write, _) => write,
+                        }
+                    })
+                } else {
+                    ConfigDbWrite::No
+                };
+                match write {
                     ConfigDbWrite::No => {}
                     ConfigDbWrite::Refused(why) => {
                         resp.code = ExecCode::Show;
@@ -2798,13 +3010,9 @@ impl ConfigManager {
                         return;
                     }
                 }
-                match self.modes.get(&req.mode) {
-                    Some(mode) => {
-                        (resp.code, resp.output, resp.paths) = self.execute(mode, &req.input);
-                    }
-                    None => {
-                        resp.code = ExecCode::Nomatch;
-                    }
+                match self.execute_for(&req.ctx, &req.mode, &req.input) {
+                    Some(reply) => (resp.code, resp.output, resp.paths) = reply,
+                    None => resp.code = ExecCode::Nomatch,
                 }
                 // Stamped after `execute` so a `commit` that changed
                 // the hostname reports the just-promoted value.
@@ -2825,17 +3033,31 @@ impl ConfigManager {
                     // CONFIG_DB has the change, and the commit is made
                     // here. The line is `commit`, as it was when it was
                     // parked for the writer.
+                    //
+                    // It is the commit of the session that typed it: of
+                    // that session's candidate, in its name, and
+                    // answered as its `commit` command answers.
                     (Ok(()), Some(mode)) => {
                         resp.code = ExecCode::Show;
-                        resp.output = self.commit_written().err().unwrap_or_default();
-                        let candidate = self.store.candidate.borrow().clone();
-                        let (_, _, state) = parse(
-                            &req.input,
-                            mode.entry.clone(),
-                            Some(candidate),
-                            State::new(),
-                        );
-                        resp.paths = state.paths;
+                        let (line, ctx) = commit_line(&req);
+                        (resp.output, resp.paths) =
+                            self.with_session(&ctx, &req.mode, &line, || {
+                                let output = match self.commit_written(&ctx) {
+                                    Ok(()) => {
+                                        // Typed by an operator: it
+                                        // confirms a `commit confirmed`.
+                                        if ctx.typed() {
+                                            self.confirm_commit();
+                                        }
+                                        self.commit_note(&ctx)
+                                    }
+                                    Err(why) => why,
+                                };
+                                let candidate = self.store.candidate.borrow().clone();
+                                let (_, _, state) =
+                                    parse(&line, mode.entry.clone(), Some(candidate), State::new());
+                                (output, state.paths)
+                            });
                     }
                     (Ok(()), None) => resp.code = ExecCode::Nomatch,
                 }
@@ -2844,19 +3066,19 @@ impl ConfigManager {
             }
             Message::Completion(req) => {
                 let mut resp = CompletionResponse::new();
-                match self.modes.get(&req.mode) {
-                    Some(mode) => {
-                        (resp.code, resp.comps) =
-                            self.completion(mode, &req.input, req.interactive).await;
-                    }
-                    None => {
-                        resp.code = ExecCode::Nomatch;
-                    }
+                match self
+                    .completion_for(req.session, &req.mode, &req.input, req.interactive)
+                    .await
+                {
+                    Some(reply) => (resp.code, resp.comps) = reply,
+                    None => resp.code = ExecCode::Nomatch,
                 }
                 let _ = req.resp.send(resp);
             }
+            Message::SessionEnd { key } => self.session_end(&key),
+            Message::ConfirmTimeout { generation } => self.confirm_timeout(generation),
             Message::Deploy(req) => {
-                let resp = self.deploy(&req.config);
+                let resp = self.deploy_as(&req.config, req.user);
                 let _ = req.resp.send(resp);
             }
             Message::DisplayTx(req) => {
@@ -2888,7 +3110,9 @@ impl ConfigManager {
                     .collect::<Vec<_>>()
                     == ["show", "commit", "history"]
                 {
-                    reply_static_show(req, self.history.render(), self.history.render_json());
+                    // The text is the one a session's `show` has: the
+                    // commit that awaits confirmation is in it.
+                    reply_static_show(req, self.commit_history(), self.history.render_json());
                     return;
                 }
                 // `show running-config [formal|json|yaml]` is owned by the
@@ -2927,29 +3151,34 @@ impl ConfigManager {
                 // running-config above: the candidate store lives here, and
                 // without this arm the request would fall through to the rib
                 // task, which has no handler for it.
+                //
+                // The candidate is the one of the session that asks, as
+                // that session's own `show` has it: `vtyctl show` run
+                // from a vty shell is that shell's session.
                 if req.paths.iter().any(|p| p.name == "candidate-config") {
-                    let candidate = || self.store.candidate.borrow();
-                    let render_json = || {
-                        let mut compact = String::new();
-                        candidate().json(&mut compact);
-                        super::commands::prettify_json(compact)
-                    };
-                    let text = if req.paths.iter().any(|p| p.name == "formal") {
-                        let mut out = String::new();
-                        candidate().formal(&mut out);
-                        out
-                    } else if req.paths.iter().any(|p| p.name == "yaml") {
-                        let mut out = String::new();
-                        candidate().yaml(&mut out);
-                        out
-                    } else if req.paths.iter().any(|p| p.name == "json") {
-                        render_json()
-                    } else {
-                        let mut out = String::new();
-                        candidate().format(&mut out);
-                        out
-                    };
-                    let json = render_json();
+                    let (text, json) = self.with_candidate_of(req.session, |candidate| {
+                        let render_json = || {
+                            let mut compact = String::new();
+                            candidate.json(&mut compact);
+                            super::commands::prettify_json(compact)
+                        };
+                        let text = if req.paths.iter().any(|p| p.name == "formal") {
+                            let mut out = String::new();
+                            candidate.formal(&mut out);
+                            out
+                        } else if req.paths.iter().any(|p| p.name == "yaml") {
+                            let mut out = String::new();
+                            candidate.yaml(&mut out);
+                            out
+                        } else if req.paths.iter().any(|p| p.name == "json") {
+                            render_json()
+                        } else {
+                            let mut out = String::new();
+                            candidate.format(&mut out);
+                            out
+                        };
+                        (text, render_json())
+                    });
                     reply_static_show(req, text, json);
                     return;
                 }
@@ -3325,7 +3554,7 @@ fn top_from_exec(exec: &Rc<Entry>, name: &str) -> Option<Rc<Entry>> {
 }
 
 pub async fn event_loop(mut config: ConfigManager) {
-    config.load_config();
+    config.load_startup_config();
     loop {
         tokio::select! {
             Some(msg) = config.rx.recv() => {
@@ -3518,6 +3747,46 @@ pub(crate) mod test_support {
             assert_eq!(run(cm, line), "", "`{line}`");
         }
         assert_eq!(run(cm, "commit"), "");
+    }
+
+    /// What `vtyctl show` and MCP are answered for an exec-mode `line`
+    /// asked by `session`: the second phase of a show, which a
+    /// session's own reply does not go through. The text, or the JSON
+    /// of `-j`.
+    pub async fn shown(
+        cm: &mut ConfigManager,
+        session: Option<crate::config::session::SessionKey>,
+        line: &str,
+        json: bool,
+    ) -> String {
+        use crate::config::api::{DisplayRequest, DisplayTxRequest};
+        use tokio::time::timeout;
+
+        let paths = {
+            let mode = cm.modes.get("exec").expect("exec mode");
+            cm.execute(mode, line).2
+        };
+        let (resp, answered) = oneshot::channel();
+        cm.process_message(Message::DisplayTx(DisplayTxRequest {
+            paths: paths.clone(),
+            session,
+            resp,
+        }))
+        .await;
+        let wait = std::time::Duration::from_secs(5);
+        let answer = timeout(wait, answered)
+            .await
+            .expect("no answer to the show")
+            .expect("the manager answers");
+        let (resp, mut output) = mpsc::channel(4);
+        answer
+            .tx
+            .send(DisplayRequest { paths, json, resp })
+            .expect("the answer takes the request");
+        timeout(wait, output.recv())
+            .await
+            .expect("no output")
+            .expect("output")
     }
 
     /// The running config, as a commit diffs it.
@@ -3983,7 +4252,7 @@ mod save_config_tests {
             valid.iter().all(|l| candidate.lines().any(|c| c == l)),
             "{candidate}"
         );
-        let errors = cm.value_errors(candidate.lines().map(str::to_string), false);
+        let errors = cm.value_errors(candidate.lines().map(str::to_string), None);
         assert_eq!(errors, Vec::<String>::new(), "{candidate}");
 
         // The reflector modes (design D3) are enumerations YANG checks
@@ -4515,7 +4784,10 @@ mod save_config_tests {
             // The same candidate, loaded as the startup config, only warns.
             let mut candidate = String::new();
             cm.store.candidate.borrow().list(&mut candidate);
-            let errors = cm.value_errors(candidate.lines().map(str::to_string), true);
+            let errors = cm.value_errors(
+                candidate.lines().map(str::to_string),
+                Some("startup config"),
+            );
             assert_eq!(errors, Vec::<String>::new(), "{candidate}");
             cm.store.discard();
         }
@@ -4562,7 +4834,10 @@ mod save_config_tests {
             let mut candidate = String::new();
             cm.store.candidate.borrow().list(&mut candidate);
             assert!(candidate.contains(&line), "{candidate}");
-            let errors = cm.value_errors(candidate.lines().map(str::to_string), true);
+            let errors = cm.value_errors(
+                candidate.lines().map(str::to_string),
+                Some("startup config"),
+            );
             assert_eq!(errors, Vec::<String>::new(), "{candidate}");
             cm.store.discard();
         }
@@ -4575,7 +4850,7 @@ mod save_config_tests {
         let mut candidate = String::new();
         cm.store.candidate.borrow().list(&mut candidate);
         assert!(candidate.contains(&valid), "{candidate}");
-        let errors = cm.value_errors(candidate.lines().map(str::to_string), false);
+        let errors = cm.value_errors(candidate.lines().map(str::to_string), None);
         assert_eq!(errors, Vec::<String>::new(), "{candidate}");
     }
 
@@ -4602,7 +4877,10 @@ mod save_config_tests {
         );
         let mut candidate = String::new();
         cm.store.candidate.borrow().list(&mut candidate);
-        let errors = cm.value_errors(candidate.lines().map(str::to_string), true);
+        let errors = cm.value_errors(
+            candidate.lines().map(str::to_string),
+            Some("startup config"),
+        );
         assert_eq!(errors, Vec::<String>::new(), "{candidate}");
         cm.store.discard();
 
@@ -4611,7 +4889,7 @@ mod save_config_tests {
         assert_eq!(code, ExecCode::Show, "set rejected: {output:?}");
         let mut candidate = String::new();
         cm.store.candidate.borrow().list(&mut candidate);
-        let errors = cm.value_errors(candidate.lines().map(str::to_string), false);
+        let errors = cm.value_errors(candidate.lines().map(str::to_string), None);
         assert_eq!(errors, Vec::<String>::new(), "{candidate}");
     }
 

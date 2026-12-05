@@ -332,7 +332,10 @@ mod tests {
     fn call<T>(message: T, session: Option<SessionKey>) -> tonic::Request<T> {
         let mut request = tonic::Request::new(message);
         if let Some(key) = session {
-            request.extensions_mut().insert(SessionContext { key });
+            request.extensions_mut().insert(SessionContext {
+                key,
+                peer_pid: key.0 as i32,
+            });
         }
         request
     }
