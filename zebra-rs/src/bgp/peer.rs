@@ -2630,6 +2630,19 @@ pub fn fsm_start(peer: &mut Peer) -> State {
         peer.timer.idle_hold_timer = None;
         return State::Idle;
     }
+    if peer.is_passive() {
+        // A passive peer waits in Active for the neighbor's connection
+        // and never dials. The timers hold to that: `update_timers` parks
+        // it there with no idle hold timer, and a failed connection arms
+        // no redial. But the instance queues a start event for every
+        // parked peer whose link came up (`Bgp::link_up_kick`) or whose
+        // subnet appeared (`Bgp::refresh_connected`), and that one dialed.
+        // A dial in flight is from before the peer was passive: give it
+        // up, with the ConnectRetryTimer that would repeat it.
+        peer.task.connect = None;
+        peer.timer.connect_retry = None;
+        return State::Active;
+    }
     peer.first_start = false;
     // eBGP directly-connected-network check: a single-hop eBGP peer that
     // is not on a connected subnet must not be dialed unless the operator
@@ -4792,6 +4805,65 @@ pub(super) fn test_peer(passive: bool) -> Peer {
     peer.config.transport.passive = passive;
     peer.first_start = false;
     peer
+}
+
+#[cfg(test)]
+mod fsm_start_passive_tests {
+    use super::*;
+
+    /// A passive peer waits for the neighbor's connection. The timers
+    /// send it no start event, but the instance does, to every parked
+    /// peer whose link came up or whose subnet appeared: it must not
+    /// dial on one.
+    #[tokio::test]
+    async fn a_start_event_does_not_dial_a_passive_peer() {
+        for state in [State::Idle, State::Active] {
+            let mut peer = test_peer(true);
+            peer.state = state;
+
+            let (next, _) = fsm_next_state(&mut peer, Event::Start);
+
+            assert_eq!(next, State::Active, "from {state:?}");
+            assert!(peer.task.connect.is_none(), "from {state:?}");
+            assert!(
+                peer.timer.connect_retry.is_none(),
+                "nothing to redial, from {state:?}"
+            );
+        }
+    }
+
+    /// A dial made before the peer was passive is given up at the next
+    /// start event: in Connect that is the ConnectRetryTimer, which
+    /// would otherwise dial again.
+    #[tokio::test]
+    async fn a_start_event_gives_up_the_dial_of_a_passive_peer() {
+        let mut peer = test_peer(false);
+        let (next, _) = fsm_next_state(&mut peer, Event::Start);
+        assert_eq!(next, State::Connect);
+        peer.state = next;
+        assert!(peer.task.connect.is_some());
+        assert!(peer.timer.connect_retry.is_some());
+
+        peer.config.transport.passive = true;
+        let (next, _) = fsm_next_state(&mut peer, Event::Start);
+
+        assert_eq!(next, State::Active);
+        assert!(peer.task.connect.is_none());
+        assert!(peer.timer.connect_retry.is_none());
+    }
+
+    /// The other gates come first: a passive peer that cannot be
+    /// started stays in Idle.
+    #[tokio::test]
+    async fn a_start_event_leaves_a_shut_down_passive_peer_idle() {
+        let mut peer = test_peer(true);
+        peer.config.shutdown = true;
+
+        let (next, _) = fsm_next_state(&mut peer, Event::Start);
+
+        assert_eq!(next, State::Idle);
+        assert!(peer.task.connect.is_none());
+    }
 }
 
 #[cfg(test)]
