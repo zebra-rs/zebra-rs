@@ -922,6 +922,48 @@ mod sweep_tests {
     /// A statically configured peer whose address happens to fall
     /// inside the range is NOT dynamic — provenance, not address
     /// containment, decides. Sweeping it would delete operator config.
+    /// A source inside a listen-range opens a connection and sends
+    /// nothing. The peer it made waits in OpenSent on the hold timer of
+    /// that state (RFC 4271 §8.2.2), and when the timer runs out the
+    /// peer is reaped and its `listen-limit` slot is free again. With no
+    /// timer there, each such connection held a slot for as long as its
+    /// source kept the socket open, and `listen-limit` of them shut
+    /// every other source of every range out.
+    #[tokio::test]
+    async fn a_silent_connection_gives_its_slot_back() {
+        use crate::bgp::Message;
+        use crate::bgp::peer::{Event, State};
+        use crate::bgp::timer;
+
+        let mut bgp = fresh_bgp();
+        bgp.asn = 65001;
+        config_neighbor_group_remote_as(&mut bgp, arg_words(&["A", "65002"]), ConfigOp::Set)
+            .unwrap();
+        configure_range(&mut bgp, "10.1.0.0/24", "A");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _silent = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        let peer_addr = addr("10.1.0.7");
+        assert!(try_dynamic_accept(&mut bgp, peer_addr, server).is_none());
+        assert_eq!(bgp.dynamic_peer_count, 1);
+        let peer = bgp.peers.get_mut(&peer_addr).unwrap();
+        assert_eq!(peer.state, State::OpenSent);
+        let hold_timer = peer.timer.hold_timer.as_ref().expect("a hold timer runs");
+        assert_eq!(hold_timer.duration_sec(), timer::OPEN_SENT_HOLD_TIME);
+
+        // Four minutes pass.
+        let ident = peer.ident;
+        peer.timer.hold_timer = Some(timer::start_hold_timer_ms(peer, 1));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        bgp.process_msg(Message::Event(ident, Event::HoldTimerExpires));
+
+        assert!(bgp.peers.get(&peer_addr).is_none(), "the peer is reaped");
+        assert_eq!(bgp.dynamic_peer_count, 0, "and its slot is free");
+    }
+
     #[tokio::test]
     async fn sweep_spares_static_peers_inside_the_prefix() {
         let mut bgp = fresh_bgp();

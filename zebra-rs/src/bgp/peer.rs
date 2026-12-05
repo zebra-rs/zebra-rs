@@ -3264,6 +3264,10 @@ pub fn fsm_connected(peer: &mut Peer, role: Role, stream: TcpStream) -> State {
         peer.egress_depth.clone(),
     ));
     peer_send_open(peer);
+    // RFC 4271 §8.2.2: bound the wait for the remote's OPEN. Armed here
+    // and not only in `update_timers`, which an accepted connection
+    // (`handle_peer_connection`) does not pass through.
+    peer.timer.hold_timer = Some(timer::start_open_sent_hold_timer(peer));
     State::OpenSent
 }
 
@@ -3285,6 +3289,15 @@ pub fn fsm_holdtimer_expires(peer: &mut Peer) -> State {
     // not re-arm anything.
     let live = matches!(peer.state, State::OpenConfirm | State::Established);
     let hold_ms = (peer.param.hold_time as u64) * 1000;
+    // No hold timer runs before a connection is up, nor on a session
+    // that negotiated a hold time of zero: an expiry there was queued
+    // by a timer the peer has since left behind (the one of OpenSent,
+    // overtaken by the OPEN or by the connection's failure), and must
+    // not end what came after it.
+    if matches!(peer.state, State::Idle | State::Connect | State::Active) || (live && hold_ms == 0)
+    {
+        return peer.state;
+    }
     let last = peer.last_rx_ms.load(Ordering::Relaxed);
     if live && hold_ms > 0 && last != 0 {
         let elapsed = monotonic_ms().saturating_sub(last);
@@ -3292,6 +3305,27 @@ pub fn fsm_holdtimer_expires(peer: &mut Peer) -> State {
             peer.timer.hold_timer = Some(timer::start_hold_timer_ms(peer, hold_ms - elapsed));
             return peer.state;
         }
+    }
+    if peer.state == State::OpenSent {
+        // Only the timer this wait runs on ends it. An expiry queued
+        // by the one of an earlier connection, which failed and was
+        // replaced while the event sat in the channel, finds a timer
+        // that still has time left.
+        if !peer
+            .timer
+            .hold_timer
+            .as_ref()
+            .is_some_and(|timer| timer.remaining().is_zero())
+        {
+            return peer.state;
+        }
+        // RFC 4271 §8.2.2, OpenSent HoldTimer_Expires: NOTIFICATION,
+        // drop the connection, Idle. The idle hold timer redials.
+        bgp_fsm_trace!(
+            peer,
+            secs = timer::OPEN_SENT_HOLD_TIME,
+            "bgp: no OPEN from the neighbor within the OpenSent hold time — closing the connection",
+        );
     }
     peer_send_notification(peer, NotifyCode::HoldTimerExpired, 0, Vec::new());
     State::Idle
@@ -7327,6 +7361,258 @@ mod holdtimer_starvation_tests {
         assert_eq!(next, State::Idle, "stale UPDATE must not resurrect");
         assert!(matches!(effect, FsmEffect::None));
         assert_eq!(peer.counter[BgpType::Update as usize].rcvd, 0);
+    }
+}
+
+#[cfg(test)]
+mod open_sent_hold_timer_tests {
+    use super::*;
+
+    /// A loopback TCP pair: the half the peer takes, and the remote's,
+    /// which the test keeps open and silent.
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    /// A peer waiting in OpenSent on a connection whose NOTIFICATIONs
+    /// the test can read, with a hold timer that has `ms` left.
+    fn open_sent_peer(ms: u64) -> (Peer, UnboundedReceiver<BytesMut>) {
+        let mut peer = test_peer(false);
+        peer.state = State::OpenSent;
+        let conn_id = peer.alloc_conn_id();
+        peer.primary_role = Some(Role::Active);
+        peer.primary_conn_id = Some(conn_id);
+        let (packet_tx, packet_rx) = mpsc::unbounded_channel::<BytesMut>();
+        peer.packet_tx = Some(packet_tx);
+        peer.timer.hold_timer = Some(timer::start_hold_timer_ms(&peer, ms));
+        (peer, packet_rx)
+    }
+
+    fn open_with_hold_time(hold_time: u16) -> OpenPacket {
+        let header = BgpHeader::new(BgpType::Open, BGP_HEADER_LEN + 10);
+        OpenPacket::new(
+            header,
+            65002,
+            hold_time,
+            &Ipv4Addr::new(2, 2, 2, 2),
+            BgpCap::default(),
+        )
+    }
+
+    fn hold_timer_secs(peer: &Peer) -> Option<u64> {
+        peer.timer.hold_timer.as_ref().map(Timer::duration_sec)
+    }
+
+    /// RFC 4271 §8.2.2: the connection our dial made is up, the OPEN is
+    /// out, and the HoldTimer runs at the large value. `update_timers`,
+    /// which the FSM driver runs on the transition, keeps it and stops
+    /// the ConnectRetryTimer.
+    #[tokio::test]
+    async fn a_completed_dial_arms_the_open_sent_hold_timer() {
+        let mut peer = test_peer(false);
+        peer.state = State::Connect;
+        peer.timer.connect_retry = Some(timer::start_connect_retry_timer(&peer));
+        let (stream, _remote) = tcp_pair().await;
+
+        let (next, _) = fsm_next_state(&mut peer, Event::Connected(stream));
+        assert_eq!(next, State::OpenSent);
+        assert_eq!(hold_timer_secs(&peer), Some(timer::OPEN_SENT_HOLD_TIME));
+
+        peer.state = next;
+        timer::update_timers(&mut peer);
+        assert_eq!(hold_timer_secs(&peer), Some(timer::OPEN_SENT_HOLD_TIME));
+        assert!(peer.timer.connect_retry.is_none());
+        assert!(peer.timer.keepalive.is_none());
+    }
+
+    /// An accepted connection reaches OpenSent without the FSM driver
+    /// (`handle_peer_connection` sets the state itself), so nothing
+    /// runs `update_timers` for it. It is the connection a remote can
+    /// open and leave silent, and it needs the timer the most.
+    #[tokio::test]
+    async fn an_accepted_connection_arms_the_open_sent_hold_timer() {
+        let mut peers = PeerMap::default();
+        let addr: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut peer = test_peer(true);
+        peer.address = addr;
+        peer.state = State::Active;
+        peers.insert(addr, peer);
+        let (stream, _remote) = tcp_pair().await;
+
+        assert!(handle_peer_connection(&mut peers, addr, None, stream).is_none());
+
+        let peer = peers.get(&addr).unwrap();
+        assert_eq!(peer.state, State::OpenSent);
+        assert_eq!(hold_timer_secs(peer), Some(timer::OPEN_SENT_HOLD_TIME));
+    }
+
+    /// The timer fires and no OPEN has come: Hold Timer Expired goes
+    /// out and the peer is back in Idle, where the idle hold timer
+    /// redials. Before, nothing ended the wait: the peer stayed in
+    /// OpenSent for as long as the remote kept the socket open.
+    #[tokio::test]
+    async fn expiry_in_open_sent_notifies_and_goes_idle() {
+        let (mut peer, mut packet_rx) = open_sent_peer(1);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HoldTimerExpires);
+
+        assert_eq!(next, State::Idle);
+        let bytes = packet_rx.try_recv().expect("a NOTIFICATION goes out");
+        assert_eq!(bytes[18], BgpType::Notification as u8);
+        assert_eq!(bytes[19], u8::from(NotifyCode::HoldTimerExpired));
+
+        peer.state = next;
+        timer::update_timers(&mut peer);
+        assert!(peer.timer.hold_timer.is_none());
+        assert!(peer.timer.idle_hold_timer.is_some(), "the redial is paced");
+    }
+
+    /// An expiry that sat in the channel while its connection failed
+    /// and another took its place must not end the new one: the timer
+    /// that runs now has time left.
+    #[tokio::test]
+    async fn expiry_of_an_earlier_timer_does_not_end_the_wait() {
+        let (mut peer, mut packet_rx) = open_sent_peer(60_000);
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HoldTimerExpires);
+
+        assert_eq!(next, State::OpenSent);
+        assert!(packet_rx.try_recv().is_err(), "no NOTIFICATION");
+        assert!(peer.timer.hold_timer.is_some());
+    }
+
+    /// The same expiry, arriving after the connection failed and before
+    /// another is up, finds no hold timer at all. It used to send the
+    /// peer from Connect or Active to Idle, dropping the dial in flight.
+    #[tokio::test]
+    async fn expiry_without_a_connection_is_ignored() {
+        for state in [State::Idle, State::Connect, State::Active] {
+            let mut peer = test_peer(false);
+            peer.state = state;
+
+            let (next, _) = fsm_next_state(&mut peer, Event::HoldTimerExpires);
+
+            assert_eq!(next, state);
+        }
+    }
+
+    /// The remote's OPEN ends the wait: the negotiated hold timer takes
+    /// the place of the large one.
+    #[tokio::test]
+    async fn the_open_replaces_the_open_sent_hold_timer() {
+        let (mut peer, _packet_rx) = open_sent_peer(60_000);
+        peer.timer.hold_timer = Some(timer::start_open_sent_hold_timer(&peer));
+
+        let conn = peer.primary_conn_id.unwrap();
+        let (next, _) = fsm_next_state(&mut peer, Event::BGPOpen(conn, open_with_hold_time(90)));
+
+        assert_eq!(next, State::OpenConfirm);
+        assert_eq!(hold_timer_secs(&peer), Some(90));
+        assert!(peer.timer.keepalive.is_some());
+    }
+
+    /// A hold time of zero means no hold timer and no KEEPALIVEs (RFC
+    /// 4271 §4.2). The one of OpenSent must not stay behind: it would
+    /// end, four minutes later, a session that is right to be silent.
+    /// Nor may an expiry it had already queued.
+    #[tokio::test]
+    async fn an_open_with_hold_time_zero_stops_the_hold_timer() {
+        let (mut peer, mut packet_rx) = open_sent_peer(60_000);
+        peer.timer.hold_timer = Some(timer::start_open_sent_hold_timer(&peer));
+
+        let conn = peer.primary_conn_id.unwrap();
+        let (next, _) = fsm_next_state(&mut peer, Event::BGPOpen(conn, open_with_hold_time(0)));
+
+        assert_eq!(next, State::OpenConfirm);
+        assert!(peer.timer.hold_timer.is_none());
+        assert!(peer.timer.keepalive.is_none());
+        while packet_rx.try_recv().is_ok() {}
+
+        for state in [State::OpenConfirm, State::Established] {
+            peer.state = state;
+            let (next, _) = fsm_next_state(&mut peer, Event::HoldTimerExpires);
+            assert_eq!(next, state);
+            assert!(packet_rx.try_recv().is_err(), "no NOTIFICATION");
+        }
+    }
+
+    /// Only the OPEN ends the wait. A KEEPALIVE that arrives in OpenSent
+    /// is not what the timer waits for, and must not start it over: a
+    /// remote sending nothing but KEEPALIVEs would hold the peer in
+    /// OpenSent for good.
+    #[tokio::test]
+    async fn a_keepalive_in_open_sent_does_not_restart_the_hold_timer() {
+        let (mut peer, _packet_rx) = open_sent_peer(60_000);
+        // What an earlier session negotiated is still in `param`.
+        peer.param.hold_time = 30;
+        let elapsed = std::time::Duration::from_millis(200);
+        tokio::time::sleep(elapsed).await;
+
+        let conn = peer.primary_conn_id.unwrap();
+        let (next, _) = fsm_next_state(&mut peer, Event::KeepAliveMsg(conn));
+        // Let the timer task take a refresh, had one been sent.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert_eq!(next, State::OpenSent);
+        let timer = peer.timer.hold_timer.as_ref().unwrap();
+        assert_eq!(timer.duration_sec(), 60);
+        assert!(timer.remaining() <= std::time::Duration::from_secs(60) - elapsed);
+    }
+
+    /// The primary dies in OpenConfirm with a connection parked whose
+    /// OPEN has not come: the session goes on over it, in OpenSent, and
+    /// waits for an OPEN again. The hold timer the dead connection
+    /// negotiated gives way to the large one.
+    #[tokio::test]
+    async fn falling_back_to_open_sent_rearms_the_large_hold_timer() {
+        let (mut peer, _packet_rx) = open_sent_peer(60_000);
+        peer.param.hold_time = 9;
+        peer.param.keepalive = 3;
+        timer::update_open_timers(&mut peer, &open_with_hold_time(9));
+        assert_eq!(hold_timer_secs(&peer), Some(9));
+
+        timer::update_timers(&mut peer);
+
+        assert_eq!(hold_timer_secs(&peer), Some(timer::OPEN_SENT_HOLD_TIME));
+        assert!(peer.timer.keepalive.is_none());
+    }
+
+    /// The expiry rides the normal lane, behind the OPEN it races: on
+    /// the priority lane it could overtake an OPEN already queued and
+    /// end a handshake that had completed on the wire.
+    #[tokio::test(start_paused = true)]
+    async fn the_open_sent_hold_timer_fires_on_the_normal_lane() {
+        let (tx, mut rx) = mpsc::channel::<Message>(64);
+        let (ptx, mut prx) = mpsc::channel::<Message>(64);
+        let mut peer = Peer::new(
+            1,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            65002,
+            "10.0.0.2".parse().unwrap(),
+            None,
+            tx,
+            crate::context::ProtoContext::default_table_no_rib(),
+        );
+        peer.ptx = ptx;
+        let _timer = timer::start_open_sent_hold_timer(&peer);
+
+        let before = std::time::Duration::from_secs(timer::OPEN_SENT_HOLD_TIME - 1);
+        assert!(
+            tokio::time::timeout(before, rx.recv()).await.is_err(),
+            "not before four minutes"
+        );
+        let fired = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await;
+        assert!(matches!(
+            fired,
+            Ok(Some(Message::Event(_, Event::HoldTimerExpires)))
+        ));
+        assert!(prx.try_recv().is_err());
     }
 }
 
