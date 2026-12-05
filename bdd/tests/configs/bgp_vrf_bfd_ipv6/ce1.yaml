@@ -1,0 +1,29 @@
+# ce1: an ordinary eBGP neighbor of pe1 over IPv6, with BFD.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.1.1/32
+  ipv6:
+    address: 2001:db8:8::1/128
+- if-name: pe1
+  ipv6:
+    address: 2001:db8:1::2/64
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.1.1
+    neighbor:
+    - remote-address: 2001:db8:1::1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+      bfd:
+        enabled: true
+    afi-safi:
+    - name: ipv6
+      redistribute:
+        connected: {}

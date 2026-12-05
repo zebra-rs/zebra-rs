@@ -27,6 +27,14 @@ const CTLNAMES: &[(&str, &str)] = &[
     // in Active. The accept dispatcher then routes the connection to the
     // owning VRF task by source IP. Mirrors FRR's `bgp_vrf` enablement.
     ("net.ipv4.tcp_l3mdev_accept", "1"),
+    // The same for UDP, and for the same reason: BFD has one socket per
+    // port, in no VRF, for the sessions of every VRF. Without this the
+    // kernel does not deliver it a control packet that arrives on a VRF
+    // interface, and the BFD session of a neighbor in a VRF (a PE-CE
+    // session under `router bgp vrf`) never leaves Down. The packet's
+    // interface, which the socket is told, is what finds the session.
+    // One sysctl for both address families.
+    ("net.ipv4.udp_l3mdev_accept", "1"),
     // The kernel's ceiling: it caps the sysctl at 2^20 - 1, and an ILM's
     // label must be below it, so 1048574 is the last usable label. The
     // dynamic label space ends there (`rib::label_space::PLATFORM_LABELS`).

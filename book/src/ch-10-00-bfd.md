@@ -425,7 +425,8 @@ native timers would allow.
   RFC 5880 §6.8.4 evaluated in an XDP `bpf_timer` — see
   [Offloading expiration detection](#offloading-expiration-detection-detect-offload)),
   configurable on OSPFv2/v3 and IS-IS interfaces and on single-hop BGP
-  neighbours.
+  neighbours. BGP neighbours **in a VRF** (`router bgp vrf`, single-hop
+  — see [BGP BFD](ch-02-08-bgp-bfd.md#a-neighbour-in-a-vrf)).
 - **Not yet:** configurable control-packet timers (the intervals are
   fixed at the defaults); BFD for **static routes**; per-VRF OSPF BFD;
   a BFD `profile` mechanism.
