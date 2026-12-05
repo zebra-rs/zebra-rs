@@ -1681,27 +1681,45 @@ pub(super) fn bfd_apply_ident(bgp: &mut Bgp, ident: usize) -> Option<()> {
         return Some(());
     };
 
-    // Drop a stale subscription before adding the new one — only when the
-    // *key* changed (hop-mode flip, update-source change) or BFD turned
-    // off. A params-only change must not unsubscribe: that could tear the
-    // session down if we were its last subscriber. Re-sending `Subscribe`
-    // on the same key applies the new Echo params to the live session
-    // (`Bfd::update_echo_params`).
-    if let Some(old) = current
-        && want != current
-    {
-        let _ = client_tx.send(ClientReq::Unsubscribe {
-            client: "bgp".to_string(),
-            key: old,
-        });
-    }
-    if enable {
-        let _ = client_tx.send(ClientReq::Subscribe {
-            client: "bgp".to_string(),
-            key: desired_key,
-            params,
-            notifier: bgp.bfd_event_tx.clone(),
-        });
+    match current {
+        // The key changed under a session we hold: one request, and BFD
+        // works out what it takes. When only the interface differs (it is
+        // learned when the session establishes, or when an address
+        // arrives) the BFD session moves there in place, and the neighbor
+        // sees nothing. A hop-mode flip or an update-source change is
+        // another session: the old one ends and a new one starts.
+        Some(old) if enable && old != desired_key => {
+            let _ = client_tx.send(ClientReq::Rekey {
+                client: "bgp".to_string(),
+                old,
+                new: desired_key,
+                params,
+                notifier: bgp.bfd_event_tx.clone(),
+            });
+        }
+        _ => {
+            // BFD turned off: drop the subscription. A params-only change
+            // must not unsubscribe: that could tear the session down if we
+            // were its last subscriber. Re-sending `Subscribe` on the same
+            // key applies the new Echo params to the live session
+            // (`Bfd::update_echo_params`).
+            if let Some(old) = current
+                && want != current
+            {
+                let _ = client_tx.send(ClientReq::Unsubscribe {
+                    client: "bgp".to_string(),
+                    key: old,
+                });
+            }
+            if enable {
+                let _ = client_tx.send(ClientReq::Subscribe {
+                    client: "bgp".to_string(),
+                    key: desired_key,
+                    params,
+                    notifier: bgp.bfd_event_tx.clone(),
+                });
+            }
+        }
     }
 
     if let Some(peer) = bgp.peers.get_mut_by_idx(ident) {
@@ -6844,17 +6862,16 @@ mod bfd_wiring_tests {
         assert!(multihop.multihop, "iBGP until remote-as lands");
 
         config_remote_as(&mut bgp, arg_words(&["10.0.0.5", "65002"]), ConfigOp::Set).unwrap();
-        match bfd_rx.try_recv().expect("the re-key unsubscribes") {
-            ClientReq::Unsubscribe { key, .. } => assert_eq!(key, multihop),
-            other => panic!("expected Unsubscribe, got {other:?}"),
-        }
-        match bfd_rx.try_recv().expect("the re-key resubscribes") {
-            ClientReq::Subscribe { key, params, .. } => {
-                assert!(!key.multihop, "eBGP is single-hop");
+        match bfd_rx.try_recv().expect("the re-key") {
+            ClientReq::Rekey {
+                old, new, params, ..
+            } => {
+                assert_eq!(old, multihop);
+                assert!(!new.multihop, "eBGP is single-hop");
                 assert_eq!(params.dst_port, BFD_SINGLE_HOP_PORT);
                 assert_eq!(params.min_ttl, 255);
             }
-            other => panic!("expected Subscribe, got {other:?}"),
+            other => panic!("expected Rekey, got {other:?}"),
         }
 
         config_remote_as(&mut bgp, arg_words(&["10.0.0.5", "65002"]), ConfigOp::Set).unwrap();
@@ -6895,19 +6912,15 @@ mod bfd_wiring_tests {
         });
         bfd_reconcile_all(&mut bgp);
 
-        match bfd_rx
-            .try_recv()
-            .expect("re-key unsubscribes the stale key")
-        {
-            ClientReq::Unsubscribe { key, .. } => assert_eq!(key.ifindex, 0),
-            other => panic!("expected Unsubscribe, got {other:?}"),
-        }
-        match bfd_rx.try_recv().expect("re-key resubscribes") {
-            ClientReq::Subscribe { key, params, .. } => {
-                assert_eq!(key.ifindex, 3, "keyed by the connected interface");
+        match bfd_rx.try_recv().expect("the re-key") {
+            ClientReq::Rekey {
+                old, new, params, ..
+            } => {
+                assert_eq!(old.ifindex, 0, "from the stale key");
+                assert_eq!(new.ifindex, 3, "keyed by the connected interface");
                 assert!(params.detect_offload);
             }
-            other => panic!("expected Subscribe, got {other:?}"),
+            other => panic!("expected Rekey, got {other:?}"),
         }
     }
 
@@ -6963,16 +6976,13 @@ mod bfd_wiring_tests {
         )
         .unwrap();
 
-        // The stale wildcard-local session is dropped …
-        match bfd_rx.try_recv().expect("unsubscribe stale key") {
-            ClientReq::Unsubscribe { key, .. } => {
-                assert_eq!(key, first_key, "old wildcard-local session removed");
-            }
-            other => panic!("expected Unsubscribe, got {other:?}"),
-        }
-        // … and re-created with the update-source as the local address.
-        match bfd_rx.try_recv().expect("resubscribe with update-source") {
-            ClientReq::Subscribe { key, .. } => {
+        // The session is re-keyed from the stale wildcard local to the
+        // update-source. Another local address is another session: BFD
+        // ends the old one and starts a new one.
+        match bfd_rx.try_recv().expect("re-key to the update-source") {
+            ClientReq::Rekey { old, new: key, .. } => {
+                assert_eq!(old, first_key, "from the wildcard-local session");
+                assert!(!old.differs_only_by_interface(&key));
                 assert_eq!(
                     key.local,
                     IpAddr::V4(Ipv4Addr::new(10, 0, 0, 100)),
@@ -6999,8 +7009,7 @@ mod bfd_wiring_tests {
             ConfigOp::Set,
         )
         .unwrap();
-        let _ = bfd_rx.try_recv().expect("unsubscribe wildcard");
-        let _ = bfd_rx.try_recv().expect("subscribe 10.0.0.100");
+        let _ = bfd_rx.try_recv().expect("re-key to 10.0.0.100");
 
         // Delete update-source → session rebuilt with the wildcard local.
         config_transport_local_address(
@@ -7009,21 +7018,16 @@ mod bfd_wiring_tests {
             ConfigOp::Delete,
         )
         .unwrap();
-        match bfd_rx.try_recv().expect("unsubscribe 10.0.0.100") {
-            ClientReq::Unsubscribe { key, .. } => {
-                assert_eq!(key.local, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 100)));
-            }
-            other => panic!("expected Unsubscribe, got {other:?}"),
-        }
-        match bfd_rx.try_recv().expect("resubscribe wildcard") {
-            ClientReq::Subscribe { key, .. } => {
+        match bfd_rx.try_recv().expect("re-key to the wildcard") {
+            ClientReq::Rekey { old, new, .. } => {
+                assert_eq!(old.local, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 100)));
                 assert_eq!(
-                    key.local,
+                    new.local,
                     IpAddr::V4(Ipv4Addr::UNSPECIFIED),
                     "cleared update-source ⇒ wildcard local again",
                 );
             }
-            other => panic!("expected Subscribe, got {other:?}"),
+            other => panic!("expected Rekey, got {other:?}"),
         }
     }
 
@@ -7045,19 +7049,18 @@ mod bfd_wiring_tests {
             other => panic!("expected Subscribe, got {other:?}"),
         }
 
-        // override arrives → unsubscribe single-hop, subscribe multihop.
+        // override arrives → re-key from single-hop to multihop.
         config_peer_bfd_multihop(&mut bgp, arg_words(&["10.0.0.6", "true"]), ConfigOp::Set)
             .unwrap();
-        match bfd_rx.try_recv().expect("unsubscribe stale key") {
-            ClientReq::Unsubscribe { key, .. } => assert!(!key.multihop),
-            other => panic!("expected Unsubscribe, got {other:?}"),
-        }
-        match bfd_rx.try_recv().expect("resubscribe multihop") {
-            ClientReq::Subscribe { key, params, .. } => {
-                assert!(key.multihop);
+        match bfd_rx.try_recv().expect("the re-key") {
+            ClientReq::Rekey {
+                old, new, params, ..
+            } => {
+                assert!(!old.multihop);
+                assert!(new.multihop);
                 assert_eq!(params.dst_port, BFD_MULTI_HOP_PORT);
             }
-            other => panic!("expected Subscribe, got {other:?}"),
+            other => panic!("expected Rekey, got {other:?}"),
         }
     }
 
@@ -8264,19 +8267,21 @@ mod neighbor_group_wiring_tests {
         assert!(!bgp.peers.get(&ip).unwrap().state.is_established());
     }
 
-    /// The Unsubscribe and Subscribe of one BFD re-key, as the
+    /// One BFD re-key that changes the interface alone, as the
     /// interfaces of the old and the new key; nothing else is queued.
+    /// BFD moves such a session in place: it is not unsubscribed and
+    /// subscribed again, which the neighbor would see as BFD going down.
     fn bfd_rekey(bfd_rx: &mut mpsc::UnboundedReceiver<ClientReq>) -> (u32, u32) {
-        let old = match bfd_rx.try_recv().expect("the re-key unsubscribes") {
-            ClientReq::Unsubscribe { key, .. } => key.ifindex,
-            other => panic!("expected Unsubscribe, got {other:?}"),
+        let (old, new) = match bfd_rx.try_recv().expect("the re-key") {
+            ClientReq::Rekey { old, new, .. } => (old, new),
+            other => panic!("expected Rekey, got {other:?}"),
         };
-        let new = match bfd_rx.try_recv().expect("the re-key resubscribes") {
-            ClientReq::Subscribe { key, .. } => key.ifindex,
-            other => panic!("expected Subscribe, got {other:?}"),
-        };
+        assert!(
+            old.differs_only_by_interface(&new),
+            "the same session on another interface: {old:?} -> {new:?}",
+        );
         assert!(bfd_rx.try_recv().is_err(), "one re-key, nothing more");
-        (old, new)
+        (old.ifindex, new.ifindex)
     }
 
     /// The interface a neighbor's single-hop BFD session is keyed by.
@@ -10845,16 +10850,10 @@ mod neighbor_group_wiring_tests {
             .unwrap();
         config_peer(&mut bgp, arg_words(&["10.0.0.5"]), ConfigOp::Set).unwrap();
         config_peer_bfd_enable(&mut bgp, arg_words(&["10.0.0.5", "true"]), ConfigOp::Set).unwrap();
-        let mut next_key = |what: &str| {
-            let unsubscribed = match bfd_rx.try_recv() {
-                Ok(ClientReq::Unsubscribe { key, .. }) => Some(key),
-                Ok(ClientReq::Subscribe { key, .. }) => return (None, key),
-                other => panic!("{what}: expected a ClientReq, got {other:?}"),
-            };
-            match bfd_rx.try_recv() {
-                Ok(ClientReq::Subscribe { key, .. }) => (unsubscribed, key),
-                other => panic!("{what}: expected Subscribe, got {other:?}"),
-            }
+        let mut next_key = |what: &str| match bfd_rx.try_recv() {
+            Ok(ClientReq::Rekey { old, new, .. }) => (Some(old), new),
+            Ok(ClientReq::Subscribe { key, .. }) => (None, key),
+            other => panic!("{what}: expected Rekey or Subscribe, got {other:?}"),
         };
         let (_, ibgp) = next_key("enable");
         assert!(ibgp.multihop, "iBGP until the group is bound");

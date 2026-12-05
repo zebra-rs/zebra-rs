@@ -1919,24 +1919,40 @@ impl BgpVrf {
         let want = enable.then_some(key);
         let want_params = enable.then_some(params);
         let client = self.bfd_client();
-        // A key/params change re-subscribes (BFD treats a repeat
-        // Subscribe on the same key as an in-place param update); a
-        // disable or key change unsubscribes the stale key first.
-        if let Some(old) = current
-            && want != current
-        {
-            let _ = bfd_client_tx.send(ClientReq::Unsubscribe {
-                client: client.clone(),
-                key: old,
-            });
-        }
-        if enable {
-            let _ = bfd_client_tx.send(ClientReq::Subscribe {
-                client,
-                key,
-                params,
-                notifier: self.bfd_notifier.clone(),
-            });
+        match current {
+            // A key change under a session we hold is one request: BFD
+            // moves the session in place when only the interface differs
+            // (the neighbor then sees nothing), and replaces it otherwise.
+            Some(old) if enable && old != key => {
+                let _ = bfd_client_tx.send(ClientReq::Rekey {
+                    client,
+                    old,
+                    new: key,
+                    params,
+                    notifier: self.bfd_notifier.clone(),
+                });
+            }
+            _ => {
+                // A params change re-subscribes (BFD treats a repeat
+                // Subscribe on the same key as an in-place param update);
+                // a disable unsubscribes.
+                if let Some(old) = current
+                    && want != current
+                {
+                    let _ = bfd_client_tx.send(ClientReq::Unsubscribe {
+                        client: client.clone(),
+                        key: old,
+                    });
+                }
+                if enable {
+                    let _ = bfd_client_tx.send(ClientReq::Subscribe {
+                        client,
+                        key,
+                        params,
+                        notifier: self.bfd_notifier.clone(),
+                    });
+                }
+            }
         }
         if let Some(peer) = self.peers.get_mut_by_idx(ident) {
             peer.bfd_session_key = want;
@@ -7525,6 +7541,44 @@ mod tests {
             })
             .collect();
         assert_eq!(started, vec![ident]);
+    }
+
+    /// A key that changes under a session the VRF holds is one request
+    /// to BFD, which works out what it takes. Here the interface gives
+    /// another source address: that is another session, and BFD replaces
+    /// it. (A change of interface alone it moves in place.)
+    #[tokio::test]
+    async fn vrf_bfd_key_change_is_one_request() {
+        use crate::bfd::inst::ClientReq;
+        use crate::rib::api::RibRx;
+        let (mut vrf, a, mut bfd_rx) = vrf_with_source_ce_lo(25, true);
+        vrf.process_rib_msg(vrf_link(7, "ce-lo"));
+        vrf.process_rib_msg(RibRx::AddrAdd(vrf_addr("10.255.0.3/32", 7)));
+        let first = match bfd_rx
+            .try_recv()
+            .expect("subscribe from the interface address")
+        {
+            ClientReq::Subscribe { key, .. } => key,
+            other => panic!("expected Subscribe, got {other:?}"),
+        };
+        assert_eq!(
+            first.local,
+            "10.255.0.3".parse::<std::net::IpAddr>().unwrap()
+        );
+
+        // A lower address on the interface is the one it gives now.
+        vrf.process_rib_msg(RibRx::AddrAdd(vrf_addr("10.255.0.1/32", 7)));
+
+        match bfd_rx.try_recv().expect("the re-key") {
+            ClientReq::Rekey { old, new, .. } => {
+                assert_eq!(old, first);
+                assert_eq!(new.local, "10.255.0.1".parse::<std::net::IpAddr>().unwrap());
+                assert_eq!(new.remote, a);
+                assert!(!old.differs_only_by_interface(&new));
+            }
+            other => panic!("expected Rekey, got {other:?}"),
+        }
+        assert!(bfd_rx.try_recv().is_err(), "one request, nothing more");
     }
 
     /// The per-VRF BFD session is sourced from the interface's address:

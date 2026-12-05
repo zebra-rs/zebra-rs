@@ -25,7 +25,6 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::time::{Instant, sleep_until};
 
 use super::inst::Message;
-use super::session::SessionKey;
 
 /// Commands the event loop sends to a session's timer task.
 #[derive(Debug, Clone, Copy)]
@@ -55,8 +54,13 @@ pub struct InitialParams {
 /// Per-session timer task body. Runs until the cmd channel closes
 /// (the [`crate::context::Task`] handle is dropped) or [`TimerCmd::Shutdown`]
 /// arrives.
+///
+/// The task names its session by local discriminator, not by key: the
+/// key changes when the session moves to another interface
+/// ([`super::inst::Bfd::rekey`]), the discriminator never does. A tick
+/// or an expiry queued before a move still finds its session after it.
 pub async fn session_timer(
-    key: SessionKey,
+    disc: u32,
     initial: InitialParams,
     mut cmd_rx: UnboundedReceiver<TimerCmd>,
     event_tx: UnboundedSender<Message>,
@@ -84,12 +88,12 @@ pub async fn session_timer(
                 // reports as "actual with jitter" (matches FRR).
                 let (deadline, actual_tx_us) = arm_tx(tx_us, detect_mult);
                 next_tx = deadline;
-                if event_tx.send(Message::TxTick { key, actual_tx_us }).is_err() {
+                if event_tx.send(Message::TxTick { disc, actual_tx_us }).is_err() {
                     return; // event loop gone
                 }
             }
             _ = &mut det_sleep, if detect_at.is_some() => {
-                if event_tx.send(Message::DetectExpired { key }).is_err() {
+                if event_tx.send(Message::DetectExpired { disc }).is_err() {
                     return;
                 }
                 // Don't rearm — the FSM transition to Down means there
@@ -236,15 +240,7 @@ mod tests {
     /// every ~13 ms, i.e. many over the run.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn tx_not_starved_by_received_updates() {
-        use super::super::session::SessionKey;
-        use std::net::{IpAddr, Ipv4Addr};
-
-        let key = SessionKey {
-            local: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            remote: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
-            ifindex: 0,
-            multihop: false,
-        };
+        let disc = 0x1234_5678;
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         let initial = InitialParams {
@@ -252,7 +248,7 @@ mod tests {
             detection_time_us: 45_000,
             detect_mult: 3,
         };
-        let task = tokio::spawn(session_timer(key, initial, cmd_rx, event_tx));
+        let task = tokio::spawn(session_timer(disc, initial, cmd_rx, event_tx));
 
         let mut tx_ticks = 0u32;
         for _ in 0..30 {

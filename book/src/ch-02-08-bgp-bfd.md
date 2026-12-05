@@ -142,6 +142,20 @@ known, the session starts un-keyed (helper-backed features off) and is
 re-keyed automatically the moment the covering address is learned — the
 same keying also lets the Echo helper attach for BGP neighbours.
 
+Re-keying to another interface moves the BFD session in place: it keeps
+its discriminators, its state and its timers, the next control packet
+leaves on the new interface, and the neighbour sees no change. `show
+bfd peers` shows the new `Interface` with the same `ID` and an `Uptime`
+that goes on. Three cases start a new session in its place, which the
+neighbour sees as BFD going down, and which resets a BGP session that is
+up:
+
+- the local address or the hop mode changes with it (an `update-source`
+  or `bfd multihop` change): that is another session;
+- the session runs Echo or `detect-offload`: both live in the eBPF
+  program on the session's interface;
+- another protocol uses the same BFD session.
+
 Once a BGP session with the neighbour has established, the interface is
 the one that session's local address is on, and it stays that one after
 the session ends. This is what names the interface of a neighbour whose
@@ -150,9 +164,8 @@ neighbour configured by link-local address): its BFD session starts
 un-keyed and is re-keyed when its first BGP session establishes. A
 connection that does not reach Established never changes the key, so a
 dial made from another interface while the link was down leaves the BFD
-session on the link. Re-keying replaces the BFD session; if the old one
-was Up, the neighbour sees it go down and resets the BGP session that
-has just established. That happens once: the key then stays.
+session on the link. The move at Established is in place, as above:
+the BGP session that has just come up is not reset by it.
 
 A session sourced from a loopback address is not on the loopback: `lo`,
 a dummy interface and a VRF device have no neighbour, and never name
