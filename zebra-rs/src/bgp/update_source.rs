@@ -18,7 +18,10 @@
 //! The interface is one of the neighbor's own VRF. The default
 //! instance asks its interface table (`config::update_source_resolve`);
 //! a per-VRF task keeps a [`SourceInterfaces`] of what the RIB tells it
-//! of its VRF (`BgpVrf::update_source_resolve`).
+//! of its VRF (`BgpVrf::update_source_resolve`). The same table says
+//! which of the VRF's interfaces a neighbor is connected on
+//! ([`SourceInterfaces::subnets`]), for the neighbor's single-hop BFD
+//! session.
 //!
 //! An interface that gives no address leaves the neighbor *pending*
 //! ([`super::peer::Peer::update_source_pending`]): it is not dialed,
@@ -31,6 +34,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use super::connected::ConnectedSubnets;
 use super::interface_addrs::InterfaceAddrs;
 use super::peer::{Peer, State};
 use crate::rib::api::RibRx;
@@ -154,7 +158,8 @@ pub fn adopt(peer: &mut Peer, want: Option<IpAddr>) -> Adopted {
 
 /// The interfaces of one VRF and their addresses, as a per-VRF BGP task
 /// is told of them by the RIB: what an `update-source <interface>` of a
-/// neighbor in that VRF is resolved against.
+/// neighbor in that VRF is resolved against, and where the interface a
+/// neighbor is connected on is looked up ([`Self::subnets`]).
 ///
 /// A subscriber of a VRF is sent the links of that VRF only, with their
 /// addresses, at subscribe time and as they change; an interface that
@@ -171,6 +176,9 @@ pub struct SourceInterfaces {
     index_by_name: BTreeMap<String, u32>,
     name_by_index: BTreeMap<u32, String>,
     addrs: InterfaceAddrs,
+    /// The networks of those addresses, each with its interface, and
+    /// the interfaces no neighbor can be on.
+    subnets: ConnectedSubnets,
 }
 
 impl SourceInterfaces {
@@ -179,10 +187,20 @@ impl SourceInterfaces {
     /// for anything else, which is not looked at.
     pub fn rib_event(&mut self, msg: &RibRx) -> bool {
         match msg {
-            RibRx::LinkAdd(link) => self.link_add(link.index, &link.name),
+            RibRx::LinkAdd(link) => {
+                self.link_add(link.index, &link.name);
+                self.subnets
+                    .set_loopback(link.index, link.is_loopback_like());
+            }
             RibRx::LinkDel(ifindex) => self.link_del(*ifindex),
-            RibRx::AddrAdd(addr) => self.addrs.record(addr),
-            RibRx::AddrDel(addr) => self.addrs.forget(addr),
+            RibRx::AddrAdd(addr) => {
+                self.addrs.record(addr);
+                self.subnets.record(addr);
+            }
+            RibRx::AddrDel(addr) => {
+                self.addrs.forget(addr);
+                self.subnets.forget(addr);
+            }
             _ => return false,
         }
         true
@@ -205,6 +223,7 @@ impl SourceInterfaces {
         {
             self.name_by_index.remove(&old);
             self.addrs.purge_ifindex(old);
+            self.subnets.purge_ifindex(old);
         }
     }
 
@@ -217,6 +236,7 @@ impl SourceInterfaces {
         // A deleted link's addresses are not reliably withdrawn one by
         // one (see `InterfaceAddrs::purge_ifindex`).
         self.addrs.purge_ifindex(index);
+        self.subnets.purge_ifindex(index);
     }
 
     /// The address interface `ifname` gives a session to `peer`
@@ -224,6 +244,16 @@ impl SourceInterfaces {
     pub fn resolve(&self, ifname: &str, peer: IpAddr) -> Option<IpAddr> {
         let ifindex = *self.index_by_name.get(ifname)?;
         resolve(&self.addrs, ifindex, peer)
+    }
+
+    /// The connected networks of this VRF's interfaces: which interface
+    /// a neighbor's address is on
+    /// ([`Peer::resolve_session_ifindex`]). The default instance's
+    /// table (`Bgp::connected_subnets`) holds the default VRF's
+    /// interfaces only, so a CE is never found there, and two VRFs may
+    /// use one subnet.
+    pub fn subnets(&self) -> &ConnectedSubnets {
+        &self.subnets
     }
 }
 
@@ -449,6 +479,62 @@ mod tests {
         // Anything else is not a link or address event.
         assert!(!vrf.rib_event(&RibRx::LinkUp(7)));
         assert!(!vrf.rib_event(&RibRx::RouterIdUpdate(Ipv4Addr::LOCALHOST)));
+    }
+
+    /// The interface a neighbor is connected on, from the same events:
+    /// the one whose address is in a network with the neighbor's.
+    #[test]
+    fn the_connected_interface_follows_the_rib_events() {
+        let ce = ip("192.0.2.2");
+        let ce6 = ip("2001:db8:1::2");
+        let mut vrf = SourceInterfaces::default();
+        assert_eq!(vrf.subnets().ifindex_for(ce), None);
+
+        vrf.rib_event(&link_add(7, "ce1"));
+        vrf.rib_event(&RibRx::AddrAdd(addr("192.0.2.1/24", 7)));
+        vrf.rib_event(&RibRx::AddrAdd(addr("2001:db8:1::1/64", 7)));
+        assert_eq!(vrf.subnets().ifindex_for(ce), Some(7));
+        assert_eq!(vrf.subnets().ifindex_for(ce6), Some(7));
+        // Not a neighbor of another network.
+        assert_eq!(vrf.subnets().ifindex_for(ip("198.51.100.2")), None);
+
+        vrf.rib_event(&RibRx::AddrDel(addr("192.0.2.1/24", 7)));
+        assert_eq!(vrf.subnets().ifindex_for(ce), None);
+        assert_eq!(vrf.subnets().ifindex_for(ce6), Some(7));
+
+        // The interface leaves the VRF with no `AddrDel` of its own.
+        vrf.rib_event(&RibRx::LinkDel(7));
+        assert_eq!(vrf.subnets().ifindex_for(ce6), None);
+
+        // The name under a new ifindex, with no `LinkDel` of the old
+        // one: the network is not the old ifindex's any more.
+        vrf.rib_event(&link_add(7, "ce1"));
+        vrf.rib_event(&RibRx::AddrAdd(addr("192.0.2.1/24", 7)));
+        vrf.rib_event(&link_add(11, "ce1"));
+        assert_eq!(vrf.subnets().ifindex_for(ce), None);
+        vrf.rib_event(&RibRx::AddrAdd(addr("192.0.2.1/24", 11)));
+        assert_eq!(vrf.subnets().ifindex_for(ce), Some(11));
+    }
+
+    /// No neighbor is on the VRF device itself, nor on a dummy device in
+    /// the VRF: a network configured there names no interface.
+    #[test]
+    fn a_loopback_like_interface_of_the_vrf_is_no_neighbors() {
+        use netlink_packet_route::link::LinkFlags;
+        let ce = ip("192.0.2.2");
+        let mut vrf = SourceInterfaces::default();
+        let mut master = test_link(5, "vrf-cust");
+        master.flags = LinkFlags::Up | LinkFlags::LowerUp | LinkFlags::Noarp;
+        // Its address is reported before the link, or after: the same.
+        vrf.rib_event(&RibRx::AddrAdd(addr("192.0.2.1/24", 5)));
+        assert_eq!(vrf.subnets().ifindex_for(ce), Some(5));
+        vrf.rib_event(&RibRx::LinkAdd(master));
+        assert_eq!(vrf.subnets().ifindex_for(ce), None);
+
+        // The network on a link as well: the link's.
+        vrf.rib_event(&link_add(7, "ce1"));
+        vrf.rib_event(&RibRx::AddrAdd(addr("192.0.2.3/24", 7)));
+        assert_eq!(vrf.subnets().ifindex_for(ce), Some(7));
     }
 
     /// An ifindex that changes its name, and a name that changes its

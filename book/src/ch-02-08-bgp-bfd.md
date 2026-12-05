@@ -197,6 +197,58 @@ router bgp {
 }
 ```
 
+## A neighbour in a VRF
+
+A neighbour under `router bgp vrf <name>` takes the same `bfd {}` block:
+
+```
+router bgp {
+  vrf cust-a {
+    rd 65000:1;
+    neighbor 10.1.0.2 {
+      remote-as 65001;
+      bfd { enabled true; }
+    }
+  }
+}
+```
+
+The session is single-hop, whatever the session type: there is no
+`multihop` leaf in a VRF, and no instance-level `bfd {}` default.
+
+It is on the interface the CE is connected on: the one of the VRF's
+interfaces whose address is in a network with the CE's. That interface
+is what puts the control packets into the VRF. BFD sends from one socket
+that belongs to no VRF, and a packet it sends on an interface is routed
+by that interface's VRF. It is also what tells two VRFs apart that use
+the same subnet: their CEs have one address, and a BFD session each
+(`show bfd peers`, abridged):
+
+```
+BFD Peers:
+    peer 10.1.0.2 (single-hop)
+        Interface: ce1
+        Status: up
+    peer 10.1.0.2 (single-hop)
+        Interface: ce2
+        Status: up
+```
+
+A neighbour configured before its interface has an address has a
+session on no interface, which cannot come up; it is moved to the
+interface when the address is there. A CE whose address is in no
+connected network of the VRF (one reached by a static route, a session
+between loopbacks) stays that way: in a VRF the interface is not learned
+from the BGP session, as it is in the default instance.
+
+For the other direction zebra-rs sets `net.ipv4.udp_l3mdev_accept` to 1
+at startup, next to `net.ipv4.tcp_l3mdev_accept`, which BGP in a VRF
+needs for its own connections. Without it the kernel delivers a socket
+that is in no VRF nothing that arrives on a VRF's interface, and the
+session never leaves `Down`. The sysctl is the host's, for IPv4 and
+IPv6: every UDP socket that is not bound to a VRF is delivered what
+arrives in one.
+
 ## Verifying
 
 ```
