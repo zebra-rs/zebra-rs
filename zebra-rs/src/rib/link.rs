@@ -127,6 +127,11 @@ impl Link {
     pub fn is_loopback(&self) -> bool {
         self.flags.is_loopback()
     }
+
+    /// No neighbor can be on this link ([`LinkFlagsExt::is_loopback_like`]).
+    pub fn is_loopback_like(&self) -> bool {
+        self.flags.is_loopback_like()
+    }
 }
 
 /// Kernel address scope (`ifa_scope`), the `RT_SCOPE_*` value from the

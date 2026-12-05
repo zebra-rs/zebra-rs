@@ -392,10 +392,17 @@ Notes on the sweep:
    not: a dial made while the link was down is sourced from another
    interface. The single-hop BFD key uses the same resolution, so it
    does not change with the BGP state. It is reconciled on address and
-   config events, not on the transition into Established: the resolver
-   does not yet tell a loopback the session is sourced from apart from
-   a link, and such a session's key would move onto the loopback at
-   once.
+   config events. A local address on an interface no neighbor can be
+   on names no interface: `lo`, a dummy device and a VRF master
+   (`IFF_LOOPBACK`, or `IFF_NOARP` without `IFF_POINTOPOINT`; learned
+   from `RibRx::LinkAdd`, `ConnectedSubnets::set_loopback`). A session
+   sourced from a loopback address rides whatever link its route
+   takes: it resolves by the subnet of the peer address, and to no
+   interface when the peer is on none (eBGP between loopbacks under
+   `disable-connected-check`), so it has no failover pin and its
+   single-hop BFD session is un-keyed. Keyed by the loopback, that BFD
+   session was sent and expected on an interface the neighbor is never
+   heard on.
 2. **Peer address covered by two connected subnets on different
    interfaces** (parallel links): *closed by the same follow-up* for
    established sessions — the local socket address is unambiguous per

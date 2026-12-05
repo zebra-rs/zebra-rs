@@ -1604,7 +1604,9 @@ pub(super) fn bfd_apply_ident(bgp: &mut Bgp, ident: usize) -> Option<()> {
         // connection that reached Established (one that never does is not
         // a source, and the address stays one after the session ends, so
         // the key does not follow the BGP state), then the subnet
-        // covering the peer address. This is mandatory for a v6 link-local
+        // covering the peer address. An address on a loopback names no
+        // interface, so a session between loopbacks stays un-keyed and
+        // BFD goes where its route does. This is mandatory for a v6 link-local
         // remote: `write_packet_v6` needs a pinned egress ifindex to route to
         // `fe80::`, and `ConnectedSubnets::ifindex_for` deliberately returns
         // `None` for link-locals (fe80::/64 is on every v6 interface). It
@@ -8552,6 +8554,118 @@ mod neighbor_group_wiring_tests {
         let peer = bgp.peers.get(&source).unwrap();
         assert_eq!(peer.bfd_session_key, Some(key));
         assert_eq!(peer.session_ifindex, Some(9));
+    }
+
+    /// `lo`, or a dummy device: a link no neighbor can be on.
+    fn loopback_link(index: u32, name: &str) -> crate::rib::Link {
+        use netlink_packet_route::link::LinkFlags;
+        crate::rib::Link {
+            flags: LinkFlags::Up | LinkFlags::LowerUp | LinkFlags::Loopback,
+            ..named_link(index, name)
+        }
+    }
+
+    /// eBGP between loopbacks under `disable-connected-check`: the
+    /// neighbor's address is on no connected subnet and the session is
+    /// sourced from a loopback address. The session rides no single
+    /// interface, and the loopback least of all: its single-hop BFD
+    /// session stays un-keyed, sent and received wherever the route to
+    /// the neighbor goes. Keyed by the loopback at the first address
+    /// event after Established, BFD was pinned to an interface the
+    /// neighbor is never heard on, and went down for good.
+    #[tokio::test]
+    async fn a_loopback_sourced_session_is_not_on_the_loopback() {
+        use crate::rib::api::RibRx;
+        const LOOPBACK: &str = "127.0.0.9"; // on ifindex 9
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.process_rib_msg(RibRx::LinkAdd(loopback_link(9, "lo9")));
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("127.0.0.9/32", 9)));
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("10.0.3.1/24", 8)));
+        config_peer(&mut bgp, arg_words(&["10.255.0.2"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.255.0.2", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.255.0.2".parse().unwrap();
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(0), "on no connected subnet");
+        while bfd_rx.try_recv().is_ok() {}
+
+        let _far = dial_completes(&mut bgp, ip, LOOPBACK).await;
+        session_establishes(&mut bgp, ip, 65001);
+        assert_eq!(
+            bgp.peers.get(&ip).unwrap().session_ifindex,
+            None,
+            "no link to fail over with",
+        );
+
+        // The next address event reconciles every BFD key.
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("192.0.2.1/24", 8)));
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "the session must not be re-keyed"
+        );
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(0));
+    }
+
+    /// A neighbor on a connected subnet whose session is sourced from a
+    /// loopback address (`update-source`): the session rides the
+    /// neighbor's link. The loopback names nothing, so the subnet of the
+    /// neighbor's address decides, for the BFD key and for
+    /// fast-external-failover alike.
+    #[tokio::test]
+    async fn a_loopback_sourced_session_to_a_connected_neighbor_is_on_its_link() {
+        use crate::rib::api::RibRx;
+        const LOOPBACK: &str = "127.0.0.9"; // on ifindex 9
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.process_rib_msg(RibRx::LinkAdd(loopback_link(9, "lo9")));
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("127.0.0.9/32", 9)));
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("10.0.3.1/24", 8)));
+        config_peer(&mut bgp, arg_words(&["10.0.3.2"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.0.3.2", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.0.3.2".parse().unwrap();
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(8));
+        while bfd_rx.try_recv().is_ok() {}
+
+        let _far = dial_completes(&mut bgp, ip, LOOPBACK).await;
+        session_establishes(&mut bgp, ip, 65001);
+        assert_eq!(bgp.peers.get(&ip).unwrap().session_ifindex, Some(8));
+
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("192.0.2.1/24", 8)));
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "the session must not be re-keyed"
+        );
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(8));
+    }
+
+    /// The address of a loopback recorded before the loopback itself is
+    /// taken for a link's. When the link arrives and says what it is, the
+    /// BFD key that was computed from it is put right at once, not at
+    /// the next address event.
+    #[tokio::test]
+    async fn a_link_found_to_be_a_loopback_gives_the_bfd_key_back() {
+        use crate::rib::api::RibRx;
+        const LOOPBACK: &str = "127.0.0.9"; // on ifindex 9
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("127.0.0.9/32", 9)));
+        config_peer(&mut bgp, arg_words(&["10.255.0.2"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.255.0.2", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.255.0.2".parse().unwrap();
+        let _far = dial_completes(&mut bgp, ip, LOOPBACK).await;
+        session_establishes(&mut bgp, ip, 65001);
+        bfd_reconcile_all(&mut bgp);
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(9), "nothing says what 9 is");
+        while bfd_rx.try_recv().is_ok() {}
+
+        bgp.process_rib_msg(RibRx::LinkAdd(loopback_link(9, "lo9")));
+        assert_eq!(bfd_rekey(&mut bfd_rx), (9, 0));
+
+        // Told the same again, nothing moves.
+        bgp.process_rib_msg(RibRx::LinkAdd(loopback_link(9, "lo9")));
+        assert!(bfd_rx.try_recv().is_err());
     }
 
     /// The fast-external-failover fallback for an unpinned peer must

@@ -2811,11 +2811,7 @@ impl Bgp {
                 // (`Peer::session_local_addr`): it is what a neighbor
                 // that is not established resolves from, until another
                 // connection establishes. The single-hop BFD key reads
-                // it too, at the next address or config event as
-                // before: reconciling here would move the key of a
-                // loopback-sourced session onto the loopback at once
-                // (`Peer::resolve_session_ifindex` does not tell a
-                // loopback from a link yet).
+                // it too, at the next address or config event.
                 {
                     let subnets = &self.connected_subnets;
                     if let Some(peer) = self.peers.get_mut_by_idx(ident) {
@@ -5182,6 +5178,17 @@ impl Bgp {
                 };
                 if vxlan_changed {
                     self.etree_imet_reconcile();
+                }
+                // Whether a neighbor can be on the link at all decides
+                // whether a session sourced from one of its addresses
+                // rides it (`ConnectedSubnets::ifindex_for`), and the
+                // single-hop BFD key follows. The link's addresses may
+                // have been recorded before the link itself.
+                if self
+                    .connected_subnets
+                    .set_loopback(link.index, link.is_loopback_like())
+                {
+                    super::config::bfd_reconcile_all(self);
                 }
                 // The name came back under a new ifindex (the link was
                 // deleted and re-created): remove the interface-neighbor
