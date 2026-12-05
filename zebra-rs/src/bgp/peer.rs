@@ -2620,6 +2620,27 @@ fn addr_is_v6_link_local(addr: &IpAddr) -> bool {
 }
 
 pub fn fsm_start(peer: &mut Peer) -> State {
+    // RFC 4271 §8.2.2: the start events are ignored in OpenSent,
+    // OpenConfirm and Established. One reaches a peer there when the
+    // timer or the kick that sent it was armed while the peer was still
+    // parked: the redial pacer of Active is left running by an accepted
+    // connection (`handle_peer_connection` runs no `update_timers`), and
+    // `Bgp::link_up_kick` and `Bgp::refresh_connected` queue theirs
+    // behind whatever the peer does next. Dialing here put the peer back
+    // in Connect with the connection it had taken still attached: the
+    // handshake on it was lost, and a neighbor that never completed it
+    // kept the connection for good, the peer showing Active.
+    //
+    // What ends a wait in OpenSent is the hold timer of that state
+    // (`timer::start_open_sent_hold_timer`), which a dial from here also
+    // dropped. Without that timer this guard would leave a peer whose
+    // neighbor connects in and stays silent in OpenSent for good.
+    if matches!(
+        peer.state,
+        State::OpenSent | State::OpenConfirm | State::Established
+    ) {
+        return peer.state;
+    }
     if peer.max_prefix.overflow.is_some() {
         return State::Idle;
     }
@@ -5988,6 +6009,125 @@ mod fsm_idle_hold_tests {
         assert_eq!(next, State::OpenSent);
         assert_eq!(peer.primary_conn_id, Some(primary_id));
         assert!(peer.collision.is_none(), "no third connection is parked");
+    }
+}
+
+#[cfg(test)]
+mod fsm_start_with_connection_tests {
+    use super::*;
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+        (server, client)
+    }
+
+    /// A peer whose dial failed sits in Active on the redial pacer, and
+    /// takes the connection its neighbor opens. The pacer is still
+    /// running (an accepted connection runs no `update_timers`), and
+    /// its start event arrives in OpenSent. It must do nothing: the
+    /// peer went back to Connect and dialed again, the accepted
+    /// connection still attached and the OPEN on it never answered.
+    #[tokio::test]
+    async fn the_redial_pacer_does_not_dial_over_an_accepted_connection() {
+        let mut peers = PeerMap::default();
+        let addr: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut peer = test_peer(false);
+        peer.address = addr;
+        peer.state = State::Active;
+        peer.timer.connect_retry = Some(timer::start_dial_retry_timer(&peer));
+        peers.insert(addr, peer);
+        let (stream, _remote) = tcp_pair().await;
+
+        assert!(handle_peer_connection(&mut peers, addr, None, stream).is_none());
+        let peer = peers.get_mut(&addr).unwrap();
+        assert_eq!(peer.state, State::OpenSent);
+        assert!(peer.timer.connect_retry.is_some(), "the pacer still runs");
+        let accepted = peer.primary_conn_id;
+
+        let (next, _) = fsm_next_state(peer, Event::Start);
+
+        assert_eq!(next, State::OpenSent);
+        assert!(peer.task.connect.is_none(), "no dial");
+        assert_eq!(peer.primary_conn_id, accepted);
+
+        // The neighbor's OPEN then completes the handshake on it.
+        let header = BgpHeader::new(BgpType::Open, BGP_HEADER_LEN + 10);
+        let open = OpenPacket::new(
+            header,
+            65002,
+            180,
+            &Ipv4Addr::new(2, 2, 2, 2),
+            BgpCap::default(),
+        );
+        let (next, _) = fsm_next_state(peer, Event::BGPOpen(accepted.unwrap(), open));
+        assert_eq!(next, State::OpenConfirm);
+    }
+
+    /// A neighbor that connects in and never sends its OPEN. The start
+    /// event of the pacer leaves the hold timer of OpenSent running,
+    /// and the wait ends when that timer does: the two changes need
+    /// each other. With the start event obeyed, the dial dropped the
+    /// timer and left the connection attached; with it ignored and no
+    /// timer, nothing would take the peer out of OpenSent.
+    #[tokio::test]
+    async fn a_silent_accepted_connection_ends_at_the_hold_timer() {
+        let mut peers = PeerMap::default();
+        let addr: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut peer = test_peer(false);
+        peer.address = addr;
+        peer.state = State::Active;
+        peer.timer.connect_retry = Some(timer::start_dial_retry_timer(&peer));
+        peers.insert(addr, peer);
+        let (stream, _silent) = tcp_pair().await;
+        assert!(handle_peer_connection(&mut peers, addr, None, stream).is_none());
+        let peer = peers.get_mut(&addr).unwrap();
+
+        let (next, _) = fsm_next_state(peer, Event::Start);
+
+        assert_eq!(next, State::OpenSent);
+        let hold_timer = peer.timer.hold_timer.as_ref().expect("still running");
+        assert_eq!(hold_timer.duration_sec(), timer::OPEN_SENT_HOLD_TIME);
+
+        // Four minutes pass.
+        peer.timer.hold_timer = Some(timer::start_hold_timer_ms(peer, 1));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let (next, _) = fsm_next_state(peer, Event::HoldTimerExpires);
+        assert_eq!(next, State::Idle);
+    }
+
+    /// The same for a start event that was queued while the peer was
+    /// parked and is handled after its session came up: it used to end
+    /// an Established session by dialing over it.
+    #[tokio::test]
+    async fn a_start_event_does_not_touch_a_connected_peer() {
+        for state in [State::OpenSent, State::OpenConfirm, State::Established] {
+            let mut peer = test_peer(false);
+            peer.state = state;
+
+            let (next, _) = fsm_next_state(&mut peer, Event::Start);
+
+            assert_eq!(next, state);
+            assert!(peer.task.connect.is_none(), "no dial in {state:?}");
+            assert!(peer.timer.connect_retry.is_none());
+        }
+    }
+
+    /// A parked peer still starts: in Connect the event is the
+    /// ConnectRetryTimer replacing a dial that hangs.
+    #[tokio::test]
+    async fn a_start_event_still_dials_a_parked_peer() {
+        for state in [State::Idle, State::Connect, State::Active] {
+            let mut peer = test_peer(false);
+            peer.state = state;
+
+            let (next, _) = fsm_next_state(&mut peer, Event::Start);
+
+            assert_eq!(next, State::Connect, "from {state:?}");
+            assert!(peer.task.connect.is_some());
+        }
     }
 }
 
