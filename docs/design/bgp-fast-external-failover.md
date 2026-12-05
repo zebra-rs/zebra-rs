@@ -393,7 +393,10 @@ Notes on the sweep:
    interface. The single-hop BFD key uses the same resolution, so it
    does not change with the BGP state. It is reconciled on the
    transition into Established, when the address it reads can change,
-   and on address and config events. A local address on an interface
+   and on address and config events. A reconcile that changes the
+   interface alone moves the BFD session in place (`ClientReq::Rekey`:
+   same discriminators and state, nothing for the neighbor to see), so
+   it does not reset the BGP session. A local address on an interface
    no neighbor can be
    on names no interface: `lo`, a dummy device and a VRF master
    (`IFF_LOOPBACK`, or `IFF_NOARP` without `IFF_POINTOPOINT`; learned

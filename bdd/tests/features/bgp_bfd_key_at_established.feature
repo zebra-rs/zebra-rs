@@ -23,11 +23,12 @@ Feature: The BFD session moves to the session's interface at Established
   session's local address says it: i1.
 
   The BFD session used to stay where it was until the next interface
-  address change, however much later, and was replaced then. Replacing
-  it is seen by the neighbor as BFD going down, and resets the BGP
-  session. It is now replaced when the BGP session establishes: the one
-  reset comes at once, on a session that has carried nothing yet, and
-  the BFD session is on i1 from there on.
+  address change, however much later. It is now put on i1 when the BGP
+  session establishes, and it is moved there in place: it keeps its
+  discriminators and its state, so z2 sees no change, and the BGP session
+  that has just come up is not reset. Replacing the BFD session, as was
+  done before, is seen by the neighbor as BFD going down: z2 reset the
+  BGP session once, 7 seconds after start.
 
   Config files:
   - z1.yaml: neighbor 10.255.0.2, `disable-connected-check`, `bfd enabled true`.
@@ -46,28 +47,30 @@ Feature: The BFD session moves to the session's interface at Established
     Then show command "show bfd peers" in namespace "z1" should eventually contain "Interface: i1"
     And show command "show bfd peers" in namespace "z2" should contain "Interface: i1"
 
-  Scenario: The session comes back with BFD up on the link
+  Scenario: The move resets nobody
     Given the test topology exists
-    # z2 sees the replaced BFD session as down and resets the BGP session.
+    # Longer than the BFD detection time (900 ms): a neighbor that took
+    # the move for BFD going down has reset the session by now.
     When I wait 5 seconds
-    Then BGP session in "z1" to "10.255.0.2" should eventually be "Established"
-    And BGP session in "z2" to "10.0.0.1" should eventually be "Established"
-    And show command "show bfd peers" in namespace "z1" should eventually contain "Status: up"
-    And show command "show bfd peers" in namespace "z2" should eventually contain "Status: up"
+    Then BGP session in "z1" to "10.255.0.2" should be "Established"
+    And BGP session in "z2" to "10.0.0.1" should be "Established"
+    # A session that was never reset shows no such line.
+    And show command "show bgp neighbor 10.255.0.2" in namespace "z1" should not contain "Last reset"
+    And show command "show bgp neighbor 10.0.0.1" in namespace "z2" should not contain "Last reset"
+    And show command "show bfd peers" in namespace "z1" should contain "Status: up"
+    And show command "show bfd peers" in namespace "z2" should contain "Status: up"
     And show command "show bfd peers" in namespace "z1" should contain "Interface: i1"
     And show command "show bfd peers" in namespace "z1" should not contain "Interface: -"
 
-  Scenario: It is not replaced again
+  Scenario: It stays there
     Given the test topology exists
-    When I wait 25 seconds
+    When I wait 15 seconds
     Then BGP session in "z1" to "10.255.0.2" should be "Established"
     And BGP session in "z2" to "10.0.0.1" should be "Established"
-    # `Last reset HH:MM:SS`: none in the last 20 seconds.
-    And show command "show bgp neighbor 10.255.0.2" in namespace "z1" should not contain "Last reset 00:00:0"
-    And show command "show bgp neighbor 10.255.0.2" in namespace "z1" should not contain "Last reset 00:00:1"
-    And show command "show bgp neighbor 10.0.0.1" in namespace "z2" should not contain "Last reset 00:00:0"
-    And show command "show bgp neighbor 10.0.0.1" in namespace "z2" should not contain "Last reset 00:00:1"
+    And show command "show bgp neighbor 10.255.0.2" in namespace "z1" should not contain "Last reset"
+    And show command "show bgp neighbor 10.0.0.1" in namespace "z2" should not contain "Last reset"
     And show command "show bfd peers" in namespace "z1" should contain "Status: up"
+    And show command "show bfd peers" in namespace "z1" should contain "Interface: i1"
     And show command "show bfd peers" in namespace "z2" should contain "Status: up"
 
   # Pure P2P topology (no bridge): deleting each namespace destroys the

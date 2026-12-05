@@ -38,6 +38,20 @@ pub struct SessionKey {
     pub multihop: bool,
 }
 
+impl SessionKey {
+    /// Whether `other` names the same session on another interface: the
+    /// same two addresses and the same hop mode, so the same packets
+    /// between the same two systems, and only the interface they are
+    /// pinned to differs. Such a session can be moved in place
+    /// ([`SessionTable::rekey`]). Any other difference is another session.
+    pub fn differs_only_by_interface(&self, other: &SessionKey) -> bool {
+        self.local == other.local
+            && self.remote == other.remote
+            && self.multihop == other.multihop
+            && self.ifindex != other.ifindex
+    }
+}
+
 /// Which halves of the BFD Echo function (RFC 5880 §6.4) are enabled on a
 /// session — the two roles are independent (cf. FRR's `echo-mode` plus
 /// `echo-receive-interval`):
@@ -506,6 +520,24 @@ impl SessionTable {
         Some(session)
     }
 
+    /// Move the session at `old` to `new`. Only the key changes: the
+    /// discriminators, the state, the negotiated timing and the counters
+    /// are the session's own and go with it, so the neighbor sees the same
+    /// session go on. Returns `false`, and changes nothing, when there is
+    /// no session at `old` or already one at `new`.
+    pub fn rekey(&mut self, old: &SessionKey, new: SessionKey) -> bool {
+        if self.by_key.contains_key(&new) {
+            return false;
+        }
+        let Some(mut session) = self.by_key.remove(old) else {
+            return false;
+        };
+        session.key = new;
+        self.by_local_disc.insert(session.local_disc, new);
+        self.by_key.insert(new, session);
+        true
+    }
+
     pub fn get_by_key(&self, key: &SessionKey) -> Option<&Session> {
         self.by_key.get(key)
     }
@@ -587,6 +619,70 @@ mod tests {
         assert!(t.get_by_key(&k).is_none());
         assert!(t.get_by_disc(d).is_none());
         assert!(t.is_empty());
+    }
+
+    /// A re-keyed session is the same session: found under the new key
+    /// and by its discriminator, gone from the old key.
+    #[test]
+    fn rekey_keeps_the_session_and_its_discriminator() {
+        let mut t = SessionTable::new();
+        let old = key(1, 2);
+        let new = SessionKey { ifindex: 7, ..old };
+        let d = t.insert(old, SessionParams::default());
+        t.get_by_key_mut(&old).unwrap().remote_disc = 0xabcd;
+        t.get_by_key_mut(&old).unwrap().stats.rx_count = 3;
+
+        assert!(t.rekey(&old, new));
+
+        assert!(t.get_by_key(&old).is_none());
+        let s = t.get_by_key(&new).expect("session at the new key");
+        assert_eq!(s.key, new);
+        assert_eq!(s.local_disc, d);
+        assert_eq!(s.remote_disc, 0xabcd);
+        assert_eq!(s.stats.rx_count, 3);
+        assert_eq!(t.get_by_disc(d).expect("still found by disc").key, new);
+        assert_eq!(t.len(), 1);
+    }
+
+    /// Nothing moves onto a key that is taken, and nothing moves from a
+    /// key that is empty.
+    #[test]
+    fn rekey_refuses_a_taken_or_a_missing_key() {
+        let mut t = SessionTable::new();
+        let a = key(1, 2);
+        let b = SessionKey { ifindex: 7, ..a };
+        let da = t.insert(a, SessionParams::default());
+        let db = t.insert(b, SessionParams::default());
+
+        assert!(!t.rekey(&a, b), "the new key is taken");
+        assert_eq!(t.get_by_key(&a).unwrap().local_disc, da);
+        assert_eq!(t.get_by_key(&b).unwrap().local_disc, db);
+
+        let c = SessionKey { ifindex: 9, ..a };
+        let d = SessionKey { ifindex: 11, ..a };
+        assert!(!t.rekey(&c, d), "no session at the old key");
+        assert!(t.get_by_key(&d).is_none());
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn only_the_interface_may_differ_for_a_move() {
+        let a = key(1, 2);
+        assert!(a.differs_only_by_interface(&SessionKey { ifindex: 7, ..a }));
+        assert!(!a.differs_only_by_interface(&a), "the same key is no move");
+        assert!(!a.differs_only_by_interface(&SessionKey {
+            ifindex: 7,
+            multihop: !a.multihop,
+            ..a
+        }));
+        assert!(!a.differs_only_by_interface(&SessionKey {
+            ifindex: 7,
+            ..key(3, 2)
+        }));
+        assert!(!a.differs_only_by_interface(&SessionKey {
+            ifindex: 7,
+            ..key(1, 3)
+        }));
     }
 
     #[test]

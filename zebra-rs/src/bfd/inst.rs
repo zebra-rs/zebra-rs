@@ -122,6 +122,27 @@ pub enum ClientReq {
     /// Drop `client`'s interest in `key`. When the last subscriber
     /// unsubscribes, BFD tears the session down.
     Unsubscribe { client: ClientId, key: SessionKey },
+    /// `client`'s session is no longer the one at `old` but the one at
+    /// `new`. When the two keys name the same session on another
+    /// interface ([`SessionKey::differs_only_by_interface`]) the session
+    /// itself moves there: it keeps its discriminators, its state and its
+    /// timers, and the neighbor sees no change at all. A client whose
+    /// view of the egress interface changes (BGP learns it when the
+    /// session establishes, or when an interface address arrives) sends
+    /// this and not `Unsubscribe` + `Subscribe`: that pair starts a new
+    /// session in Down, which the neighbor takes for BFD going down.
+    ///
+    /// Any other case is that pair, done in one step: a change of
+    /// address or of hop mode, a session someone else also uses, a key
+    /// that already has a session, or one with Echo or detect-offload
+    /// (see [`Bfd::rekey`]).
+    Rekey {
+        client: ClientId,
+        old: SessionKey,
+        new: SessionKey,
+        params: SessionParams,
+        notifier: UnboundedSender<BfdEvent>,
+    },
     /// Drop every subscription `client` holds, in one shot, tearing down
     /// any session left with no subscribers. Used at task teardown when a
     /// client (e.g. a per-VRF BGP task) can't enumerate its own live keys —
@@ -162,14 +183,18 @@ pub enum Message {
         ttl: u8,
         multihop: bool,
     },
-    /// Periodic transmission timer fired for `key`. `actual_tx_us` is the
-    /// jittered interval (RFC 5880 §6.8.7) the timer just scheduled, stored on
-    /// the session for `show bfd peers` ("actual with jitter").
-    TxTick { key: SessionKey, actual_tx_us: u32 },
-    /// Detection timer fired for `key`. With the in-kernel expiration
-    /// watchdog armed this is the stretched *backstop* firing (helper dead or
-    /// wedged); otherwise it is the primary RFC 5880 §6.8.4 detection.
-    DetectExpired { key: SessionKey },
+    /// Periodic transmission timer fired for the session with this local
+    /// discriminator. `actual_tx_us` is the jittered interval (RFC 5880
+    /// §6.8.7) the timer just scheduled, stored on the session for `show
+    /// bfd peers` ("actual with jitter"). By discriminator and not by key,
+    /// like the two helper events below: a session that moved to another
+    /// interface ([`Bfd::rekey`]) has a new key and the same discriminator.
+    TxTick { disc: u32, actual_tx_us: u32 },
+    /// Detection timer fired for the session with this local
+    /// discriminator. With the in-kernel expiration watchdog armed this is
+    /// the stretched *backstop* firing (helper dead or wedged); otherwise
+    /// it is the primary RFC 5880 §6.8.4 detection.
+    DetectExpired { disc: u32 },
     /// The eBPF data plane reported that our originated Echo for the
     /// session with this local discriminator stopped returning (Echo detection
     /// timeout). Drives the session Down with `EchoFunctionFailed`.
@@ -365,6 +390,13 @@ impl Bfd {
                 notifier,
             } => self.subscribe(client, key, params, notifier),
             ClientReq::Unsubscribe { client, key } => self.unsubscribe(&client, &key),
+            ClientReq::Rekey {
+                client,
+                old,
+                new,
+                params,
+                notifier,
+            } => self.rekey(client, old, new, params, notifier),
             ClientReq::UnsubscribeClient { client } => self.unsubscribe_client(&client),
         }
     }
@@ -428,6 +460,88 @@ impl Bfd {
         }
     }
 
+    /// Move `client` from the session at `old` to the one at `new`
+    /// ([`ClientReq::Rekey`]).
+    ///
+    /// The session itself moves, in place, when all of these hold:
+    ///
+    /// - the keys differ by the interface alone, so it is the same session
+    ///   between the same two addresses;
+    /// - `client` is its only subscriber: anyone else still expects it at
+    ///   `old`;
+    /// - there is no session at `new` to collide with;
+    /// - it runs neither Echo nor the in-kernel expiration watchdog. Both
+    ///   live in the eBPF program attached to the session's interface, and
+    ///   that program is attached to a new interface some time after it is
+    ///   asked for. A watchdog armed there at once would report the session
+    ///   down for packets it could not see yet. A fresh session does not
+    ///   meet this: it is Down for a second or more before it arms anything.
+    ///   The same goes for `params` that ask for either.
+    ///
+    /// What moves with it is everything but the key: both discriminators,
+    /// the state, the negotiated timing, the counters, the running timer
+    /// task with its deadlines, and the subscription. The next control
+    /// packet leaves on the new interface with the same discriminators.
+    ///
+    /// Otherwise this is [`Self::unsubscribe`] at `old` and
+    /// [`Self::subscribe`] at `new`.
+    pub fn rekey(
+        &mut self,
+        client: ClientId,
+        old: SessionKey,
+        new: SessionKey,
+        params: SessionParams,
+        notifier: UnboundedSender<BfdEvent>,
+    ) {
+        if old == new {
+            // Nothing to leave: a `Subscribe` on the session it has.
+            self.subscribe(client, new, params, notifier);
+            return;
+        }
+        if !self.can_move(&client, &old, &new, &params) {
+            self.unsubscribe(&client, &old);
+            self.subscribe(client, new, params, notifier);
+            return;
+        }
+        self.sessions.rekey(&old, new);
+        if let Some(handle) = self.timer_handles.remove(&old) {
+            self.timer_handles.insert(new, handle);
+        }
+        self.subscribers.remove(&old);
+        bfd_info!(
+            ?old,
+            ?new,
+            "bfd: session moved to another interface, in place",
+        );
+        // From here it is a `Subscribe` on a session that exists: it
+        // applies `params`, tells the client the state under the new key,
+        // and records the client there.
+        self.subscribe(client, new, params, notifier);
+    }
+
+    /// Whether the session at `old` can move to `new` in place for
+    /// `client`; see [`Self::rekey`] for the conditions.
+    fn can_move(
+        &self,
+        client: &str,
+        old: &SessionKey,
+        new: &SessionKey,
+        params: &SessionParams,
+    ) -> bool {
+        old.differs_only_by_interface(new)
+            && params.echo_mode.is_off()
+            && !params.detect_offload
+            && self.sessions.get_by_key(new).is_none()
+            && self
+                .sessions
+                .get_by_key(old)
+                .is_some_and(|s| s.echo_mode.is_off() && !s.detect_offload)
+            && self
+                .subscribers
+                .get(old)
+                .is_some_and(|subs| subs.len() == 1 && subs.contains_key(client))
+    }
+
     /// Drop every subscription held by `client`, tearing down each session
     /// left with no remaining subscribers. Lets a client clear all its
     /// interest at teardown without enumerating its own keys — the per-key
@@ -481,7 +595,7 @@ impl Bfd {
             detect_mult: params.detect_mult,
         };
         let main_tx = self.main_tx.clone();
-        let task = Task::spawn(session_timer(key, initial, cmd_rx, main_tx));
+        let task = Task::spawn(session_timer(disc, initial, cmd_rx, main_tx));
         self.timer_handles.insert(
             key,
             TimerHandle {
@@ -634,8 +748,8 @@ impl Bfd {
                 Some(msg) = self.rx.recv() => match msg {
                     Message::Recv { packet, src, dst, ifindex, ttl, multihop } =>
                         self.on_recv(packet, src, dst, ifindex, ttl, multihop),
-                    Message::TxTick { key, actual_tx_us } => self.on_tx_tick(key, actual_tx_us),
-                    Message::DetectExpired { key } => self.on_detect_expired(key),
+                    Message::TxTick { disc, actual_tx_us } => self.on_tx_tick(disc, actual_tx_us),
+                    Message::DetectExpired { disc } => self.on_detect_expired(disc),
                     Message::EchoDown { discr } => self.on_echo_down(discr),
                     Message::DetectDown { discr } => self.on_detect_down(discr),
                     Message::HelperReady => self.on_helper_ready(),
@@ -811,13 +925,15 @@ impl Bfd {
         })
     }
 
-    fn on_tx_tick(&mut self, key: SessionKey, actual_tx_us: u32) {
+    fn on_tx_tick(&mut self, disc: u32, actual_tx_us: u32) {
         // Record the jittered interval the timer just scheduled so `show bfd
         // peers` can report it ("actual with jitter"). Separate lookups keep
         // the mutable borrow from overlapping the `&self` send below.
-        if let Some(session) = self.sessions.get_by_key_mut(&key) {
-            session.actual_tx_us = actual_tx_us;
-        }
+        let Some(session) = self.sessions.get_by_disc_mut(disc) else {
+            return; // A tick of a session that is gone.
+        };
+        session.actual_tx_us = actual_tx_us;
+        let key = session.key;
         self.transmit(key, false);
     }
 
@@ -877,10 +993,11 @@ impl Bfd {
         }
     }
 
-    fn on_detect_expired(&mut self, key: SessionKey) {
-        let Some(session) = self.sessions.get_by_key_mut(&key) else {
+    fn on_detect_expired(&mut self, disc: u32) {
+        let Some(session) = self.sessions.get_by_disc_mut(disc) else {
             return;
         };
+        let key = session.key;
         let change = session.handle_event(Event::DetectExpired);
         if let Some(change) = change {
             self.notify_state_change(key, change);
@@ -1222,10 +1339,270 @@ mod tests {
         let key = loopback_key(9);
         let (tx, _rx) = mpsc::unbounded_channel();
         bfd.subscribe("test".into(), key, SessionParams::default(), tx);
-        bfd.on_tx_tick(key, 1_000_000);
-        bfd.on_tx_tick(key, 1_000_000);
+        let disc = bfd.sessions.get_by_key(&key).unwrap().local_disc;
+        bfd.on_tx_tick(disc, 1_000_000);
+        bfd.on_tx_tick(disc, 1_000_000);
         let stats = bfd.sessions.get_by_key(&key).unwrap().stats;
         assert_eq!((stats.tx_count, stats.tx_failed_count), (2, 0));
+    }
+
+    /// The key a session moves to: the same session on interface 7.
+    fn on_interface(key: SessionKey, ifindex: u32) -> SessionKey {
+        SessionKey { ifindex, ..key }
+    }
+
+    /// The state the instance mirrors to a client at subscribe time.
+    fn mirrored(rx: &mut mpsc::UnboundedReceiver<BfdEvent>) -> (SessionKey, bfd_packet::State) {
+        match rx.try_recv().expect("a mirror event") {
+            BfdEvent::StateChange { key, change } => {
+                assert_eq!(change.from, change.to, "a mirror, not a transition");
+                (key, change.to)
+            }
+        }
+    }
+
+    /// A session whose key changes by the interface alone moves in
+    /// place: same discriminators, same state, same counters, the same
+    /// timer task, and the client hears the state under the new key.
+    /// Nothing about it restarts, so the neighbor sees no change.
+    #[tokio::test]
+    async fn rekey_moves_the_session_in_place() {
+        let mut bfd = fresh_bfd();
+        let old = loopback_key(40);
+        let new = on_interface(old, 7);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        bfd.subscribe("bgp".into(), old, SessionParams::default(), tx.clone());
+        assert_eq!(mirrored(&mut rx), (old, bfd_packet::State::Down));
+        let disc = {
+            let s = bfd.sessions.get_by_key_mut(&old).unwrap();
+            s.local_state = bfd_packet::State::Up;
+            s.remote_state = bfd_packet::State::Up;
+            s.remote_disc = 0x00c0_ffee;
+            s.stats.rx_count = 5;
+            s.local_disc
+        };
+
+        bfd.process_client_req(ClientReq::Rekey {
+            client: "bgp".into(),
+            old,
+            new,
+            params: SessionParams::default(),
+            notifier: tx,
+        });
+
+        assert!(bfd.sessions.get_by_key(&old).is_none());
+        let s = bfd.sessions.get_by_key(&new).expect("the session, moved");
+        assert_eq!(s.key, new);
+        assert_eq!(s.local_disc, disc, "our discriminator is kept");
+        assert_eq!(s.remote_disc, 0x00c0_ffee, "and the neighbor's");
+        assert_eq!(s.local_state, bfd_packet::State::Up, "and the state");
+        assert_eq!(s.stats.rx_count, 5);
+        assert_eq!(bfd.sessions.len(), 1);
+        // The client is told the state it is in, under the new key.
+        assert_eq!(mirrored(&mut rx), (new, bfd_packet::State::Up));
+        assert!(rx.try_recv().is_err(), "and no transition");
+        // The subscription and the timer task went with it.
+        assert!(!bfd.subscribers.contains_key(&old));
+        assert!(bfd.subscribers[&new].contains_key("bgp"));
+        assert!(!bfd.timer_handles.contains_key(&old));
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !bfd.timer_handles[&new].cmd_tx.is_closed(),
+            "the timer task was not shut down",
+        );
+    }
+
+    /// The timer task names its session by discriminator, so a tick or
+    /// an expiry queued before the move is not lost with the old key: a
+    /// lost expiry would leave a dead session Up.
+    #[tokio::test]
+    async fn timer_events_find_a_moved_session() {
+        let mut bfd = fresh_bfd();
+        let old = loopback_key(41);
+        let new = on_interface(old, 7);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        bfd.subscribe("bgp".into(), old, SessionParams::default(), tx.clone());
+        let disc = {
+            let s = bfd.sessions.get_by_key_mut(&old).unwrap();
+            s.local_state = bfd_packet::State::Up;
+            s.local_disc
+        };
+        bfd.rekey("bgp".into(), old, new, SessionParams::default(), tx);
+        while rx.try_recv().is_ok() {}
+
+        bfd.on_tx_tick(disc, 300_000);
+        assert_eq!(bfd.sessions.get_by_key(&new).unwrap().stats.tx_count, 1);
+
+        bfd.on_detect_expired(disc);
+        match rx.try_recv().expect("the expiry takes the session down") {
+            BfdEvent::StateChange { key, change } => {
+                assert_eq!(key, new, "reported under the key the client holds");
+                assert_eq!(change.to, bfd_packet::State::Down);
+                assert_eq!(change.diag, bfd_packet::Diag::ControlDetectionTimeExpired);
+            }
+        }
+    }
+
+    /// Someone else still uses the session at the old key: it stays
+    /// where it is for them, and the mover gets a session of its own.
+    #[tokio::test]
+    async fn rekey_of_a_shared_session_leaves_it_and_starts_another() {
+        let mut bfd = fresh_bfd();
+        let old = loopback_key(42);
+        let new = on_interface(old, 7);
+        let (tx_bgp, mut rx_bgp) = mpsc::unbounded_channel();
+        let (tx_ospf, _rx_ospf) = mpsc::unbounded_channel();
+        bfd.subscribe("bgp".into(), old, SessionParams::default(), tx_bgp.clone());
+        bfd.subscribe("ospf".into(), old, SessionParams::default(), tx_ospf);
+        let disc = bfd.sessions.get_by_key(&old).unwrap().local_disc;
+        bfd.sessions.get_by_key_mut(&old).unwrap().local_state = bfd_packet::State::Up;
+        while rx_bgp.try_recv().is_ok() {}
+
+        bfd.rekey("bgp".into(), old, new, SessionParams::default(), tx_bgp);
+
+        let kept = bfd.sessions.get_by_key(&old).expect("still there for ospf");
+        assert_eq!(kept.local_disc, disc);
+        assert_eq!(kept.local_state, bfd_packet::State::Up);
+        assert!(bfd.subscribers[&old].contains_key("ospf"));
+        assert!(!bfd.subscribers[&old].contains_key("bgp"));
+        let fresh = bfd.sessions.get_by_key(&new).expect("a session for bgp");
+        assert_ne!(fresh.local_disc, disc, "another session");
+        assert_eq!(mirrored(&mut rx_bgp), (new, bfd_packet::State::Down));
+    }
+
+    /// The new key already has a session: the mover joins it, and the
+    /// one it leaves is torn down as on any last unsubscribe.
+    #[tokio::test]
+    async fn rekey_onto_a_key_with_a_session_joins_that_one() {
+        let mut bfd = fresh_bfd();
+        let old = loopback_key(43);
+        let new = on_interface(old, 7);
+        let (tx_bgp, _rx_bgp) = mpsc::unbounded_channel();
+        let (tx_ospf, _rx_ospf) = mpsc::unbounded_channel();
+        bfd.subscribe("bgp".into(), old, SessionParams::default(), tx_bgp.clone());
+        bfd.subscribe("ospf".into(), new, SessionParams::default(), tx_ospf);
+        let theirs = bfd.sessions.get_by_key(&new).unwrap().local_disc;
+
+        bfd.rekey("bgp".into(), old, new, SessionParams::default(), tx_bgp);
+
+        assert!(bfd.sessions.get_by_key(&old).is_none());
+        assert!(!bfd.timer_handles.contains_key(&old));
+        assert_eq!(bfd.sessions.get_by_key(&new).unwrap().local_disc, theirs);
+        assert_eq!(bfd.subscribers[&new].len(), 2);
+        assert_eq!(bfd.sessions.len(), 1);
+    }
+
+    /// Another address or another hop mode is another session, whatever
+    /// the interface: the old one ends and a new one starts in Down.
+    #[tokio::test]
+    async fn rekey_to_another_address_or_hop_mode_replaces_the_session() {
+        let old = loopback_key(44);
+        let other_local = SessionKey {
+            local: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 200)),
+            ifindex: 7,
+            ..old
+        };
+        let other_remote = SessionKey {
+            remote: IpAddr::V4(Ipv4Addr::new(127, 0, 0, 201)),
+            ifindex: 7,
+            ..old
+        };
+        let other_hop = SessionKey {
+            multihop: true,
+            ..old
+        };
+        for new in [other_local, other_remote, other_hop] {
+            let mut bfd = fresh_bfd();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            bfd.subscribe("bgp".into(), old, SessionParams::default(), tx.clone());
+            let disc = bfd.sessions.get_by_key(&old).unwrap().local_disc;
+            bfd.sessions.get_by_key_mut(&old).unwrap().local_state = bfd_packet::State::Up;
+            while rx.try_recv().is_ok() {}
+
+            bfd.rekey("bgp".into(), old, new, SessionParams::default(), tx);
+
+            assert!(bfd.sessions.get_by_key(&old).is_none(), "{new:?}");
+            assert!(bfd.sessions.get_by_disc(disc).is_none(), "{new:?}");
+            assert!(!bfd.subscribers.contains_key(&old), "{new:?}");
+            assert_eq!(mirrored(&mut rx), (new, bfd_packet::State::Down));
+        }
+    }
+
+    /// A session with Echo or the in-kernel watchdog is not moved: both
+    /// live in the program on its interface. Nor is one that would have
+    /// either after the move. The session that replaces it holds the
+    /// reference on the eBPF data plane of its own interface, and the
+    /// old interface's is given back, also when the new one wants none.
+    #[tokio::test]
+    async fn rekey_of_an_offloaded_session_replaces_it() {
+        let old = echo_key(45);
+        let new = on_interface(old, ECHO_TEST_IFINDEX - 1);
+        let echo = echo_params(EchoMode::Both, 50, 50);
+        let plain = SessionParams::default();
+        for (had, wants) in [
+            (echo, echo),
+            (detect_params(), detect_params()),
+            (plain, echo),
+            (plain, detect_params()),
+            (echo, plain),
+            (detect_params(), plain),
+        ] {
+            let mut bfd = fresh_bfd();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            bfd.subscribe("bgp".into(), old, had, tx.clone());
+            let disc = bfd.sessions.get_by_key(&old).unwrap().local_disc;
+            bfd.sessions.get_by_key_mut(&old).unwrap().local_state = bfd_packet::State::Up;
+            while rx.try_recv().is_ok() {}
+
+            bfd.rekey("bgp".into(), old, new, wants, tx);
+
+            assert!(
+                bfd.sessions.get_by_disc(disc).is_none(),
+                "{had:?} {wants:?}"
+            );
+            assert_eq!(mirrored(&mut rx), (new, bfd_packet::State::Down));
+            assert_eq!(bfd.reflectors.refcount(old.ifindex), 0, "{had:?} {wants:?}");
+            assert_eq!(
+                bfd.reflectors.refcount(new.ifindex),
+                u32::from(wants != plain),
+                "{had:?} {wants:?}",
+            );
+        }
+    }
+
+    /// A move to the key the session already has leaves it alone: it is
+    /// not unsubscribed first, which would end it.
+    #[tokio::test]
+    async fn rekey_to_the_same_key_keeps_the_session() {
+        let mut bfd = fresh_bfd();
+        let key = loopback_key(47);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        bfd.subscribe("bgp".into(), key, SessionParams::default(), tx.clone());
+        let disc = bfd.sessions.get_by_key(&key).unwrap().local_disc;
+        bfd.sessions.get_by_key_mut(&key).unwrap().local_state = bfd_packet::State::Up;
+        while rx.try_recv().is_ok() {}
+
+        bfd.rekey("bgp".into(), key, key, SessionParams::default(), tx);
+
+        assert_eq!(bfd.sessions.get_by_key(&key).unwrap().local_disc, disc);
+        assert_eq!(mirrored(&mut rx), (key, bfd_packet::State::Up));
+    }
+
+    /// A move from a key that has no session is a plain subscribe.
+    #[tokio::test]
+    async fn rekey_with_no_session_at_the_old_key_subscribes() {
+        let mut bfd = fresh_bfd();
+        let old = loopback_key(46);
+        let new = on_interface(old, 7);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        bfd.rekey("bgp".into(), old, new, SessionParams::default(), tx);
+
+        assert!(bfd.sessions.get_by_key(&new).is_some());
+        assert!(bfd.subscribers[&new].contains_key("bgp"));
+        assert_eq!(mirrored(&mut rx), (new, bfd_packet::State::Down));
     }
 
     /// A control packet whose received TTL is below a single-hop

@@ -2827,12 +2827,11 @@ impl Bgp {
                 // the BGP session is now, not at whatever address event
                 // comes next. Until then a neighbor configured by
                 // link-local address had a BFD session with no interface
-                // to send on, and any other neighbor whose own address
-                // names another interface, or none, had its BFD session
-                // replaced (the neighbor sees that as BFD down) by an
-                // unrelated address change at some later time. A session
-                // on the interface its key already names, and one that
-                // rides none, are not touched.
+                // to send on. A session on the interface its key already
+                // names, and one that rides none, are not touched. One
+                // whose interface changes is moved there by BFD in place
+                // (`ClientReq::Rekey`): the neighbor sees nothing, and the
+                // BGP session that has just come up is not reset.
                 if became_established {
                     super::config::bfd_apply_ident(self, ident);
                 }
