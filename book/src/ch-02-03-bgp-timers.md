@@ -100,6 +100,16 @@ idle-hold, delay-open — are configured per neighbor under the IETF
 `neighbor … timers` container and are documented in their respective
 sections (their semantics match RFC 4271 unchanged).
 
+One timer of the session has no knob. Between the moment a TCP
+connection is up and our OPEN is sent, and the moment the neighbor's
+OPEN arrives (the `OpenSent` state), a hold timer of 240 seconds runs,
+the value RFC 4271 §8.2.2 suggests. A neighbor that takes the
+connection and never sends an OPEN is sent NOTIFICATION *Hold Timer
+Expired*, the connection is closed, and the session starts over after
+idle-hold. The configured hold-time takes over when the OPEN arrives.
+`show bgp neighbor` shows the timer as `Next hold timer expires in N
+seconds` in both states.
+
 These knobs control session liveness and reconnect cadence; they do
 not interact with the MRAI debounce above. The advertisement pipeline
 runs only against peers in the `Established` state, so MRAI tuning

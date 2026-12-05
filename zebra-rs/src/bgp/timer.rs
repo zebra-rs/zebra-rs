@@ -201,6 +201,25 @@ fn start_hold_timer(peer: &Peer) -> Timer {
     )
 }
 
+/// How long a connection may sit in OpenSent before the remote's OPEN
+/// arrives. RFC 4271 §8.2.2 sets the HoldTimer to "a large value" on
+/// entering OpenSent and suggests 4 minutes.
+pub const OPEN_SENT_HOLD_TIME: u64 = 240;
+
+/// The hold timer of OpenSent: the connection is up and our OPEN is
+/// out, and nothing else bounds the wait for the remote's. A remote
+/// that takes the connection and stays silent sends no TCP error
+/// either, so without this the peer sat in OpenSent for as long as the
+/// remote kept the socket open. [`update_open_timers`] replaces it with
+/// the negotiated hold timer when the OPEN arrives.
+///
+/// On the normal lane, unlike the hold timer of a live session: the
+/// OPEN arrives on that lane too, and an expiry on the priority lane
+/// could overtake one that is already queued behind an ingest backlog.
+pub fn start_open_sent_hold_timer(peer: &Peer) -> Timer {
+    start_timer!(peer, tx, OPEN_SENT_HOLD_TIME, Event::HoldTimerExpires)
+}
+
 /// Short re-arm used by the [`super::peer::fsm_holdtimer_expires`]
 /// liveness guard: the wire was alive within the hold time, so park
 /// the expiry for exactly the window that remains.
@@ -258,6 +277,12 @@ pub fn start_stale_timer(peer: &Peer, afi_safi: AfiSafi, stale_time: u32) -> Tim
 }
 
 pub fn refresh_hold_timer(peer: &mut Peer) {
+    // The negotiated hold timer is what traffic refreshes. The one that
+    // runs in OpenSent bounds the wait for the OPEN, and only the OPEN
+    // ends it: a KEEPALIVE that arrives there instead must not extend it.
+    if !matches!(peer.state, State::OpenConfirm | State::Established) {
+        return;
+    }
     // A guard re-arm from `fsm_holdtimer_expires` runs shorter than
     // the negotiated hold time; refreshing it would keep expiring the
     // session early forever. Once real traffic is being processed
@@ -275,10 +300,14 @@ pub fn update_open_timers(peer: &mut Peer, packet: &OpenPacket) {
     peer.param_rx.hold_time = packet.hold_time;
     peer.param_rx.keepalive = packet.hold_time / 3;
 
-    // Hold timer negotiation.
+    // Hold timer negotiation. With a hold time of zero neither timer
+    // runs (RFC 4271 §4.2), so the one that ran in OpenSent has to go:
+    // left in place it would expire a session that sends no KEEPALIVE.
     if packet.hold_time == 0 {
         peer.param.hold_time = 0;
         peer.param.keepalive = 0;
+        peer.timer.hold_timer = None;
+        peer.timer.keepalive = None;
     } else {
         let hold_time = peer.config.timer.hold_time() as u16;
         peer.param.hold_time = min(packet.hold_time, hold_time);
@@ -372,7 +401,12 @@ pub fn update_timers(peer: &mut Peer) {
             // must not clobber the handshake. `fsm_conn_fail`
             // restarts it if this connection dies.
             peer.timer.connect_retry = None;
-            peer.timer.hold_timer = None;
+            // RFC 4271 §8.2.2: the HoldTimer runs at a large value
+            // until the remote's OPEN arrives. `fsm_connected` armed
+            // it; a session that falls back from OpenConfirm onto a
+            // parked connection (`fall_back_to_collision`) comes here
+            // with the negotiated one, and waits for an OPEN again.
+            peer.timer.hold_timer = Some(start_open_sent_hold_timer(peer));
             peer.timer.keepalive = None;
         }
         OpenConfirm | Established => {
