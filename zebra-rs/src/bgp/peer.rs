@@ -1883,6 +1883,14 @@ impl Peer {
     /// state: the single-hop BFD session is keyed by it, and a key
     /// that changed when the session ended would move a session that
     /// is Up at the next address event.
+    ///
+    /// A local address on an interface no neighbor can be on (`lo`, a
+    /// dummy device, a VRF master) names nothing: the subnet lookup
+    /// does not answer with such an interface
+    /// ([`super::connected::ConnectedSubnets::ifindex_for`]), and the
+    /// resolution goes on to the subnet of the peer address. A session
+    /// between loopbacks rides whatever link its route takes, and
+    /// resolves to none.
     pub fn resolve_session_ifindex(
         &self,
         subnets: &super::connected::ConnectedSubnets,

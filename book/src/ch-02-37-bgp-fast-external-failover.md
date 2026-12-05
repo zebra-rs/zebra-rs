@@ -26,7 +26,11 @@ immediately hard-resets every session that
 - **rides the downed interface** — unnumbered interface-neighbors match
   by their interface, numbered neighbors by the interface their
   session's local address is on, or, before any session has
-  established, by the connected subnet their address lives on.
+  established, by the connected subnet their address lives on. A
+  loopback address (on `lo`, a dummy interface or a VRF device) is on
+  no such interface: a session sourced from one matches by the
+  connected subnet of the neighbor's address, and a session between
+  loopbacks matches no interface and is left to the hold timer or BFD.
 
 The reset is the same teardown as
 [`clear bgp <peer>`](ch-02-25-bgp-clear.md): routes learned from the

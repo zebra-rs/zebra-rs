@@ -46,6 +46,11 @@ struct SubnetRef {
 #[derive(Debug, Default)]
 pub struct ConnectedSubnets {
     nets: BTreeMap<IpNet, SubnetRef>,
+    /// The interfaces no neighbor can be on (`Link::is_loopback_like`:
+    /// `lo`, a dummy device, a VRF master), from `RibRx::LinkAdd`. Their
+    /// addresses are recorded like any other, for [`Self::covers`], but
+    /// [`Self::ifindex_for`] never answers with one of them.
+    loopbacks: BTreeSet<u32>,
 }
 
 impl ConnectedSubnets {
@@ -84,6 +89,7 @@ impl ConnectedSubnets {
     /// moved into another netns emits only RTM_DELLINK — so the LinkDel
     /// handler sweeps them here wholesale.
     pub fn purge_ifindex(&mut self, ifindex: u32) {
+        self.loopbacks.remove(&ifindex);
         self.nets.retain(|_, entry| {
             entry.addrs.retain(|(_, ifi)| *ifi != ifindex);
             if let Some((_, survivor)) = entry.addrs.iter().next()
@@ -93,6 +99,17 @@ impl ConnectedSubnets {
             }
             !entry.addrs.is_empty()
         });
+    }
+
+    /// Record whether `ifindex` is an interface no neighbor can be on.
+    /// Returns whether that changed what [`Self::ifindex_for`] answers
+    /// for its addresses.
+    pub fn set_loopback(&mut self, ifindex: u32, loopback: bool) -> bool {
+        if loopback {
+            self.loopbacks.insert(ifindex)
+        } else {
+            self.loopbacks.remove(&ifindex)
+        }
     }
 
     /// True while no interface address is known. The connected check
@@ -118,6 +135,13 @@ impl ConnectedSubnets {
     /// are excluded: `fe80::/64` is recorded by *every* v6 interface, so
     /// a covering match would be meaningless (link-local peering is the
     /// interface-peer machinery's job).
+    ///
+    /// An address on an interface no neighbor can be on
+    /// ([`Self::set_loopback`]) names no interface: nothing is sent or
+    /// received there for a session sourced from a loopback address,
+    /// and a single-hop BFD session pinned to it never comes up. The
+    /// longest covering prefix still decides whose address it is: a
+    /// wider subnet on a link does not claim a loopback's address.
     pub fn ifindex_for(&self, ip: IpAddr) -> Option<u32> {
         if matches!(ip, IpAddr::V6(a) if a.is_unicast_link_local()) {
             return None;
@@ -128,6 +152,7 @@ impl ConnectedSubnets {
             .max_by_key(|(net, _)| net.prefix_len())
             .map(|(_, r)| r.ifindex)
             .filter(|&ifindex| ifindex != 0)
+            .filter(|ifindex| !self.loopbacks.contains(ifindex))
     }
 }
 
@@ -336,5 +361,34 @@ mod tests {
         t.record(&v4_on("10.0.1.2", 30, 7));
         t.forget(&v4_on("10.0.1.2", 30, 7));
         assert_eq!(t.ifindex_for(ip("10.0.1.1")), Some(2));
+    }
+
+    /// An address on an interface no neighbor can be on names no
+    /// interface, whatever else covers it, and a neighbor that address's
+    /// subnet covers is not on that interface either. The connected
+    /// check still counts the subnet.
+    #[test]
+    fn ifindex_for_does_not_answer_a_loopback() {
+        let mut t = ConnectedSubnets::new();
+        t.record(&v4_on("10.255.0.1", 32, 1)); // lo
+        t.record(&v4_on("10.255.1.1", 24, 9)); // a dummy device
+        t.record(&v4_on("10.0.0.5", 8, 2)); // a link whose subnet covers both
+        assert_eq!(t.ifindex_for(ip("10.255.0.1")), Some(1), "not known yet");
+        assert!(t.set_loopback(1, true));
+        assert!(t.set_loopback(9, true));
+        assert!(!t.set_loopback(9, true), "known already");
+
+        assert_eq!(t.ifindex_for(ip("10.255.0.1")), None);
+        assert_eq!(t.ifindex_for(ip("10.255.1.1")), None);
+        assert_eq!(t.ifindex_for(ip("10.255.1.2")), None, "nobody is there");
+        assert_eq!(t.ifindex_for(ip("10.0.0.6")), Some(2), "the link");
+        assert!(t.covers(ip("10.255.1.2")));
+
+        // The device goes, and its ifindex comes back as a link.
+        t.purge_ifindex(9);
+        t.record(&v4_on("10.255.1.1", 24, 9));
+        assert_eq!(t.ifindex_for(ip("10.255.1.2")), Some(9));
+        assert!(t.set_loopback(1, false));
+        assert_eq!(t.ifindex_for(ip("10.255.0.1")), Some(1));
     }
 }

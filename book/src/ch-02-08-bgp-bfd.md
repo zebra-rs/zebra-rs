@@ -154,6 +154,14 @@ interface while the link was down leaves the BFD session on the link.
 Re-keying replaces the BFD session; if the old one was Up, the
 neighbour sees it go down.
 
+A session sourced from a loopback address is not on the loopback: `lo`,
+a dummy interface and a VRF device have no neighbour, and never name
+the interface. If the neighbour's own address is on a connected subnet,
+that link does. If it is not (eBGP between loopbacks with
+`disable-connected-check`), the single-hop BFD session stays un-keyed:
+its packets follow the route to the neighbour, and the helper-backed
+features are off.
+
 ## Instance-level defaults
 
 A `bfd {}` block directly under `router bgp` supplies defaults for **every**
