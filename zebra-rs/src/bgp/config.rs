@@ -8742,6 +8742,35 @@ mod neighbor_group_wiring_tests {
         );
     }
 
+    /// The kick reaches every parked peer on the link, a passive one
+    /// too. A passive peer does not dial on it.
+    #[tokio::test]
+    async fn link_up_kick_does_not_make_a_passive_peer_dial() {
+        use crate::bgp::inst::Message;
+        use crate::bgp::peer::{Event, State};
+        use crate::rib::api::RibRx;
+        let mut bgp = fresh_bgp();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.1.1.2/30", 1024));
+        config_peer(&mut bgp, arg_words(&["10.1.1.1"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.1.1.1", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.1.1.1".parse().unwrap();
+        bgp.peers.get_mut(&ip).unwrap().config.transport.passive = true;
+        let _ = drain_stop_events(&mut bgp);
+        let _ = drain_start_events(&mut bgp);
+        let ident = park_peer(&mut bgp, "10.1.1.1", State::Active);
+
+        bgp.process_rib_msg(RibRx::LinkUp(1024));
+        for ident in drain_start_events(&mut bgp) {
+            bgp.process_msg(Message::Event(ident, Event::Start));
+        }
+
+        let peer = bgp.peers.get_by_idx(ident).unwrap();
+        assert_eq!(peer.state, State::Active);
+        assert!(peer.task.connect.is_none(), "a passive peer never dials");
+    }
+
     /// `disable-connected-check` is a presence flag: Set/Delete toggle
     /// it and a change to a live session is bounced (FRR resets the peer
     /// on this flag); a no-op set does not bounce, an Idle peer is not
