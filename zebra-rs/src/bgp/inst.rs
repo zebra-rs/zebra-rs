@@ -2810,8 +2810,7 @@ impl Bgp {
                 // The local address itself is kept past the session
                 // (`Peer::session_local_addr`): it is what a neighbor
                 // that is not established resolves from, until another
-                // connection establishes. The single-hop BFD key reads
-                // it too, at the next address or config event.
+                // connection establishes.
                 {
                     let subnets = &self.connected_subnets;
                     if let Some(peer) = self.peers.get_mut_by_idx(ident) {
@@ -2822,6 +2821,20 @@ impl Bgp {
                             peer.session_ifindex = None;
                         }
                     }
+                }
+                // The single-hop BFD key reads the same address, so this
+                // is the moment it can change: put the BFD session where
+                // the BGP session is now, not at whatever address event
+                // comes next. Until then a neighbor configured by
+                // link-local address had a BFD session with no interface
+                // to send on, and any other neighbor whose own address
+                // names another interface, or none, had its BFD session
+                // replaced (the neighbor sees that as BFD down) by an
+                // unrelated address change at some later time. A session
+                // on the interface its key already names, and one that
+                // rides none, are not touched.
+                if became_established {
+                    super::config::bfd_apply_ident(self, ident);
                 }
 
                 self.gc_dynamic_peer_if_session_ended(ident, prev_state);

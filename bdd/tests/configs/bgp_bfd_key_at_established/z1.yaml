@@ -1,0 +1,29 @@
+# z1: eBGP to z2's loopback (10.255.0.2), reached by a static route over
+# i1, with no `update-source`: the session is sourced from i1's address.
+# The neighbor's address is on no connected subnet, so only the session
+# itself says which interface it is on.
+interface:
+- if-name: i1
+  ipv4:
+    address: 10.0.0.1/24
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.255.0.2/32
+        nexthop:
+        - address: 10.0.0.2
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.0.1
+    neighbor:
+    - remote-address: 10.255.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+      disable-connected-check: {}
+      bfd:
+        enabled: true

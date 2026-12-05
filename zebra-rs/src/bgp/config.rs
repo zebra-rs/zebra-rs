@@ -8330,14 +8330,14 @@ mod neighbor_group_wiring_tests {
         );
 
         // Established: the session's local address is the neighbor's
-        // from here on, and the next address event keys BFD by it.
+        // from here on, and BFD is keyed by it at once. No address
+        // event is needed, and a later one finds nothing to do.
         session_establishes(&mut bgp, ip, 65001);
         assert_eq!(
             session_ifindex(&bgp),
             Some(7),
             "pinned from the session's local address, not the peer-address subnet",
         );
-        bfd_reconcile_all(&mut bgp);
         assert_eq!(bfd_rekey(&mut bfd_rx), (8, 7));
         assert_eq!(bfd_key_ifindex(&bgp, ip), Some(7));
         bfd_reconcile_all(&mut bgp);
@@ -8596,6 +8596,7 @@ mod neighbor_group_wiring_tests {
             None,
             "no link to fail over with",
         );
+        assert!(bfd_rx.try_recv().is_err(), "Established re-keys nothing");
 
         // The next address event reconciles every BFD key.
         bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("192.0.2.1/24", 8)));
@@ -8630,6 +8631,7 @@ mod neighbor_group_wiring_tests {
         let _far = dial_completes(&mut bgp, ip, LOOPBACK).await;
         session_establishes(&mut bgp, ip, 65001);
         assert_eq!(bgp.peers.get(&ip).unwrap().session_ifindex, Some(8));
+        assert!(bfd_rx.try_recv().is_err(), "Established re-keys nothing");
 
         bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("192.0.2.1/24", 8)));
         assert!(

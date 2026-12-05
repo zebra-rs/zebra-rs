@@ -391,8 +391,10 @@ Notes on the sweep:
    kept after the session ends), never that of a connection that did
    not: a dial made while the link was down is sourced from another
    interface. The single-hop BFD key uses the same resolution, so it
-   does not change with the BGP state. It is reconciled on address and
-   config events. A local address on an interface no neighbor can be
+   does not change with the BGP state. It is reconciled on the
+   transition into Established, when the address it reads can change,
+   and on address and config events. A local address on an interface
+   no neighbor can be
    on names no interface: `lo`, a dummy device and a VRF master
    (`IFF_LOOPBACK`, or `IFF_NOARP` without `IFF_POINTOPOINT`; learned
    from `RibRx::LinkAdd`, `ConnectedSubnets::set_loopback`). A session
