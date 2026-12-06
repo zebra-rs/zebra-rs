@@ -1848,6 +1848,33 @@ impl BgpVrf {
         self.bfd_client_tx = bfd_client_tx;
     }
 
+    /// The session of `ident` has come up, if it has: keep the local
+    /// address of its connection ([`Peer::keep_session_local_addr`])
+    /// and put the BFD session where the BGP session is.
+    ///
+    /// It is what gives a CE on no connected network of the VRF an
+    /// interface: its loopback, say, reached by a static route. No
+    /// subnet covers such an address, but the connection to it has its
+    /// local address on the link it runs over, and that names the
+    /// interface. Until the session is up there is nothing to read it
+    /// from, and the BFD session is on no interface, which in a VRF
+    /// cannot send ([`Self::bfd_reconcile`]). As for the default
+    /// instance (`Bgp::process_msg`).
+    ///
+    /// A local address on an interface no neighbor can be on names
+    /// nothing here either: a session sourced from a loopback of the
+    /// VRF leaves the BFD session of an off-subnet CE where it was.
+    fn session_established(&mut self, ident: usize) {
+        let Some(peer) = self.peers.get_mut_by_idx(ident) else {
+            return;
+        };
+        if !peer.state.is_established() {
+            return;
+        }
+        peer.keep_session_local_addr();
+        self.bfd_reconcile(ident);
+    }
+
     /// Reconcile the BFD session for one CE peer, single-hop only.
     ///
     /// A trimmed per-VRF counterpart of the global `bfd_apply_ident`.
@@ -1858,7 +1885,8 @@ impl BgpVrf {
     ///   * `min_ttl` is 255 (GTSM), never the multihop value;
     ///   * the interface comes from this VRF's own interfaces
     ///     ([`Self::source_interfaces`]): the one the CE's address is
-    ///     connected on.
+    ///     connected on, or the one the BGP session to it is sourced
+    ///     from ([`Self::session_established`]).
     ///
     /// The interface is what makes the session work at all in a VRF.
     /// BFD sends from one socket that is in no VRF, so a packet with no
@@ -1872,7 +1900,8 @@ impl BgpVrf {
     ///
     /// Nothing is sent when the session and its parameters are the ones
     /// asked for last, so this is run for every neighbor after each
-    /// link or address event ([`Self::process_rib_msg`]).
+    /// link or address event ([`Self::process_rib_msg`]), and for a
+    /// neighbor whose session has come up.
     pub fn bfd_reconcile(&mut self, ident: usize) {
         use crate::bfd::inst::ClientReq;
         use crate::bfd::session::{EchoMode, SessionKey, SessionParams};
@@ -1897,11 +1926,14 @@ impl BgpVrf {
             std::net::IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
         });
         // The interface the CE is on: the scope of a link-local CE, else
-        // the interface of the connected network its address is in
-        // (`Peer::resolve_session_ifindex`, as for the default instance).
-        // None is known before the RIB has reported that interface's
-        // address: the session is asked for all the same, with no
-        // interface, and is moved there when the address comes.
+        // the interface the last established session was sourced from,
+        // else the interface of the connected network the CE's address
+        // is in (`Peer::resolve_session_ifindex`, as for the default
+        // instance). None is known before the RIB has reported that
+        // interface's address, nor, for a CE on no connected network,
+        // before its session has come up: the session is asked for all
+        // the same, with no interface, and is moved there when the
+        // interface is known.
         let ifindex = peer
             .resolve_session_ifindex(self.source_interfaces.subnets())
             .unwrap_or(0);
@@ -2274,6 +2306,10 @@ impl BgpVrf {
         use super::super::peer::{BgpTop, fsm};
         match msg {
             Message::Event(ident, event) => {
+                let was_established = self
+                    .peers
+                    .get_by_idx(ident)
+                    .is_some_and(|peer| peer.state.is_established());
                 // Build a fresh `VrfExporter` per call so the
                 // shared `route_update_ipv4` path emits Export to
                 // the global Bgp instance when this VRF's
@@ -2314,6 +2350,9 @@ impl BgpVrf {
                 // Per-VRF tasks don't drive the global shard pool (their
                 // RIB is the VRF's own); ingest stays synchronous.
                 fsm(&mut top, &mut self.peers, ident, event, None);
+                if !was_established {
+                    self.session_established(ident);
+                }
             }
             Message::Accept(_, _) => {
                 // Active-connect path is driven by `Event(...)` from
@@ -7799,6 +7838,187 @@ mod tests {
             other => panic!("expected Subscribe, got {other:?}"),
         }
         assert!(bfd_rx.try_recv().is_err());
+    }
+
+    // ---- the interface a session names when it comes up --------------------
+
+    /// The CE's dial completes on a connection sourced from `local`, a
+    /// loopback address standing for an interface address of the VRF.
+    /// Through `process_msg`, as in a running task: the peer is in
+    /// OpenSent. Returns the far end to hold.
+    async fn vrf_dial_completes(
+        vrf: &mut BgpVrf,
+        ce: std::net::IpAddr,
+        local: &str,
+    ) -> tokio::net::TcpStream {
+        use crate::bgp::peer::{Event, State};
+        let listener = tokio::net::TcpListener::bind((local, 0)).await.unwrap();
+        let far = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (near, _) = listener.accept().await.unwrap();
+        let peer = vrf.peers.get_mut(&ce).unwrap();
+        peer.state = State::Connect;
+        let ident = peer.ident;
+        vrf.process_msg(Message::Event(ident, Event::Connected(near)));
+        let peer = vrf.peers.get(&ce).unwrap();
+        assert_eq!(peer.state, State::OpenSent);
+        assert_eq!(
+            peer.param.local_addr.map(|a| a.ip()),
+            Some(local.parse().unwrap()),
+        );
+        far
+    }
+
+    /// The CE's OPEN and KEEPALIVE arrive on the connection that is in
+    /// OpenSent: the session establishes, through `process_msg`.
+    fn vrf_session_establishes(vrf: &mut BgpVrf, ce: std::net::IpAddr) {
+        use crate::bgp::peer::{Event, State};
+        use bgp_packet::{BGP_HEADER_LEN, BgpCap, BgpHeader, BgpType, OpenPacket};
+        let peer = vrf.peers.get(&ce).unwrap();
+        let (ident, conn) = (peer.ident, peer.primary_conn_id.unwrap());
+        let header = BgpHeader::new(BgpType::Open, BGP_HEADER_LEN + 10);
+        let open = OpenPacket::new(
+            header,
+            65001,
+            180,
+            &Ipv4Addr::new(2, 2, 2, 2),
+            BgpCap::default(),
+        );
+        vrf.process_msg(Message::Event(ident, Event::BGPOpen(conn, open)));
+        assert_eq!(vrf.peers.get(&ce).unwrap().state, State::OpenConfirm);
+        vrf.process_msg(Message::Event(ident, Event::KeepAliveMsg(conn)));
+        assert_eq!(vrf.peers.get(&ce).unwrap().state, State::Established);
+    }
+
+    /// A CE on no connected network of the VRF: its loopback, reached by
+    /// a static route. No subnet names its interface, and the BFD
+    /// session is asked for on none, where in a VRF it cannot send. The
+    /// BGP session to it is sourced from the interface it leaves on, and
+    /// once it is up that names the link: BFD moves the session there in
+    /// place. A connection that has not established names nothing.
+    #[tokio::test]
+    async fn vrf_bfd_of_a_ce_on_no_connected_network_follows_the_session() {
+        use crate::rib::api::RibRx;
+        let (mut vrf, mut bfd_rx) = vrf_for_bfd(33, "vrf-bfd");
+        vrf.process_rib_msg(vrf_link(9, "ce1"));
+        vrf.process_rib_msg(RibRx::AddrAdd(vrf_addr("127.0.0.9/32", 9)));
+        let ce = add_bfd_ce(&mut vrf, "10.255.0.2");
+        let (_, first) = bfd_request(&mut bfd_rx);
+        assert_eq!(first.ifindex, 0, "no subnet covers the CE");
+
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.9").await;
+        assert!(bfd_rx.try_recv().is_err(), "not established yet");
+
+        vrf_session_establishes(&mut vrf, ce);
+        let (old, on_link) = bfd_request(&mut bfd_rx);
+        assert_eq!(old, Some(first));
+        assert!(first.differs_only_by_interface(&on_link));
+        assert_eq!(on_link.ifindex, 9);
+        assert!(
+            vrf.peers.get(&ce).unwrap().session_local_routed,
+            "dialed, with no update-source: the kernel chose the address",
+        );
+    }
+
+    /// The interface stays the session's when the session ends: a BFD
+    /// session that moved off it then would have nowhere to send from
+    /// until the next one is up. A session that comes up from another
+    /// interface moves it, and the interface's address going takes it
+    /// away.
+    #[tokio::test]
+    async fn vrf_bfd_keeps_the_interface_of_the_last_session() {
+        use crate::bgp::peer::Event;
+        use crate::rib::api::RibRx;
+        let (mut vrf, mut bfd_rx) = vrf_for_bfd(34, "vrf-bfd");
+        vrf.process_rib_msg(vrf_link(9, "ce1"));
+        vrf.process_rib_msg(RibRx::AddrAdd(vrf_addr("127.0.0.9/32", 9)));
+        vrf.process_rib_msg(vrf_link(11, "ce2"));
+        vrf.process_rib_msg(RibRx::AddrAdd(vrf_addr("127.0.0.11/32", 11)));
+        let ce = add_bfd_ce(&mut vrf, "10.255.0.2");
+        let (_, first) = bfd_request(&mut bfd_rx);
+        let ident = vrf.peers.get(&ce).unwrap().ident;
+
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.9").await;
+        vrf_session_establishes(&mut vrf, ce);
+        let (_, on_ce1) = bfd_request(&mut bfd_rx);
+        assert_eq!(on_ce1.ifindex, 9);
+
+        vrf.process_msg(Message::Event(ident, Event::Stop));
+        assert!(!vrf.peers.get(&ce).unwrap().state.is_established());
+        assert!(bfd_rx.try_recv().is_err(), "the session ended: no move");
+
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.11").await;
+        assert!(bfd_rx.try_recv().is_err(), "not established yet");
+        vrf_session_establishes(&mut vrf, ce);
+        let (old, on_ce2) = bfd_request(&mut bfd_rx);
+        assert_eq!(old, Some(on_ce1));
+        assert_eq!(on_ce2.ifindex, 11);
+
+        vrf.process_rib_msg(RibRx::AddrDel(vrf_addr("127.0.0.11/32", 11)));
+        let (old, none) = bfd_request(&mut bfd_rx);
+        assert_eq!(old, Some(on_ce2));
+        assert_eq!(none, first);
+    }
+
+    /// A CE on a connected network has its interface from the start, and
+    /// its session is sourced from that interface: coming up changes
+    /// nothing, and BFD is sent nothing. Nor is it for a message of a
+    /// session that is up already.
+    #[tokio::test]
+    async fn vrf_bfd_of_a_connected_ce_is_not_touched_at_established() {
+        use crate::bgp::peer::Event;
+        use crate::rib::api::RibRx;
+        let (mut vrf, mut bfd_rx) = vrf_for_bfd(35, "vrf-bfd");
+        vrf.process_rib_msg(vrf_link(9, "ce1"));
+        vrf.process_rib_msg(RibRx::AddrAdd(vrf_addr("127.0.0.9/24", 9)));
+        let ce = add_bfd_ce(&mut vrf, "127.0.0.200");
+        let (_, key) = bfd_request(&mut bfd_rx);
+        assert_eq!(key.ifindex, 9);
+
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.9").await;
+        vrf_session_establishes(&mut vrf, ce);
+        assert!(bfd_rx.try_recv().is_err(), "the same interface");
+
+        let peer = vrf.peers.get(&ce).unwrap();
+        let (ident, conn) = (peer.ident, peer.primary_conn_id.unwrap());
+        vrf.process_msg(Message::Event(ident, Event::KeepAliveMsg(conn)));
+        assert!(bfd_rx.try_recv().is_err());
+    }
+
+    /// A CE on one interface of the VRF, with `update-source` the
+    /// address of another: the session is sourced from that address and
+    /// still leaves by the CE's own link. Coming up does not take the
+    /// BFD session to the interface of the source
+    /// ([`Peer::session_local_routed`]).
+    #[tokio::test]
+    async fn vrf_bfd_of_a_ce_sourced_from_another_interface_stays_on_its_link() {
+        use crate::rib::api::RibRx;
+        let (mut vrf, mut bfd_rx) = vrf_for_bfd(36, "vrf-bfd");
+        vrf.process_rib_msg(vrf_link(9, "ce1"));
+        vrf.process_rib_msg(RibRx::AddrAdd(vrf_addr("127.0.0.9/24", 9)));
+        vrf.process_rib_msg(vrf_link(11, "ce2"));
+        vrf.process_rib_msg(RibRx::AddrAdd(vrf_addr("127.1.0.11/32", 11)));
+        let ce = add_bfd_ce(&mut vrf, "127.0.0.200");
+        let (_, key) = bfd_request(&mut bfd_rx);
+        assert_eq!(key.ifindex, 9);
+        let ce2_addr: std::net::IpAddr = "127.1.0.11".parse().unwrap();
+        vrf.peers
+            .get_mut(&ce)
+            .unwrap()
+            .config
+            .transport
+            .update_source = Some(ce2_addr);
+        let ident = vrf.peers.get(&ce).unwrap().ident;
+        vrf.bfd_reconcile(ident);
+        let (_, sourced) = bfd_request(&mut bfd_rx);
+        assert_eq!(sourced.local, ce2_addr);
+        assert_eq!(sourced.ifindex, 9, "the source alone names no interface");
+
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.1.0.11").await;
+        vrf_session_establishes(&mut vrf, ce);
+        assert!(!vrf.peers.get(&ce).unwrap().session_local_routed);
+        assert!(bfd_rx.try_recv().is_err(), "the CE is on ce1");
     }
 
     /// The per-VRF BFD session is sourced from the interface's address:
