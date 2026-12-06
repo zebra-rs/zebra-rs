@@ -1647,7 +1647,9 @@ is given), and Router Advertisements (RDNSS, DNSSL).**
   not with resolved itself), and TCP needs `tcp_l3mdev_accept`. The
   servers of a VRF interface are set all the same: with those sysctls
   they answer, and where the host is not to ask them, the
-  `no-name-server` leaves say so.
+  `no-name-server` leaves say so. (zebra-rs sets both at startup,
+  `fib/netlink/sysctl.rs`: the TCP one for BGP in a VRF, the UDP one,
+  later, for BFD in a VRF.)
 - **Not root.** Configuring resolved takes root, and so does reading
   PID 1's namespace.
   - A zebra-rs that has file capabilities and is not root (`make run`)

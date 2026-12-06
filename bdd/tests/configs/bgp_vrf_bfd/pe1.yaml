@@ -1,0 +1,56 @@
+# pe1: two VRFs with the same subnet, 10.1.0.0/30, and a CE at 10.1.0.2
+# in each, both with BFD. The BFD sessions have the same addresses and
+# are told apart by their interfaces, ce1 and ce2.
+vrf:
+- name: vrf-a
+  ipv4:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+- name: vrf-b
+  ipv4:
+    route-target:
+      import:
+      - 65000:200
+      export:
+      - 65000:200
+interface:
+- if-name: lo
+  ipv4:
+    address: 1.1.1.1/32
+- if-name: ce1
+  vrf: vrf-a
+  ipv4:
+    address: 10.1.0.1/30
+- if-name: ce2
+  vrf: vrf-b
+  ipv4:
+    address: 10.1.0.1/30
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 1.1.1.1
+    vrf:
+    - name: vrf-a
+      rd: 65000:1
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv4
+          enabled: true
+        bfd:
+          enabled: true
+    - name: vrf-b
+      rd: 65000:2
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65002
+        afi-safi:
+        - name: ipv4
+          enabled: true
+        bfd:
+          enabled: true

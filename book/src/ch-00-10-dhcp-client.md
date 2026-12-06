@@ -395,9 +395,9 @@ on it.
 **VRF.** systemd-resolved does not know about VRFs. The name servers of
 an interface in a VRF are set all the same, but its queries to them are
 answered only with `net.ipv4.udp_l3mdev_accept` and
-`net.ipv4.tcp_l3mdev_accept` set to 1. Without them, `no-name-server`
-on that interface keeps the router from asking servers that will not
-answer it.
+`net.ipv4.tcp_l3mdev_accept` set to 1. zebra-rs sets both when it
+starts. Where they have been turned off again, `no-name-server` on that
+interface keeps the router from asking servers that will not answer it.
 
 **Restart.** zebra-rs leaves the name servers set when it stops, and
 sets them again from the resumed lease when it starts. What it does not
