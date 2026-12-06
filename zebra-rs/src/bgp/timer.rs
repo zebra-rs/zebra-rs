@@ -6,7 +6,7 @@ use rand::RngExt;
 use crate::config::{Args, ConfigOp};
 use crate::context::Timer;
 
-use super::peer::{Event, Peer, PeerType, State};
+use super::peer::{ConnId, Event, Peer, PeerType, State};
 use super::{Bgp, Message};
 
 #[derive(Debug, Default, Clone)]
@@ -218,6 +218,23 @@ pub const OPEN_SENT_HOLD_TIME: u64 = 240;
 /// could overtake one that is already queued behind an ingest backlog.
 pub fn start_open_sent_hold_timer(peer: &Peer) -> Timer {
     start_timer!(peer, tx, OPEN_SENT_HOLD_TIME, Event::HoldTimerExpires)
+}
+
+/// The same timer for a connection parked for RFC 4271 §6.8, which is in
+/// OpenSent too: our OPEN went out on it when it was parked. The primary's
+/// timer does not cover it. Once the remote's OPEN has come on the
+/// primary, that one runs at the negotiated hold time and the remote's
+/// KEEPALIVEs refresh it, while the parked one can stay open and silent.
+///
+/// The expiry names the connection: by the time it is handled the conn
+/// may have been promoted, or another parked in its place.
+pub fn start_collision_hold_timer(peer: &Peer, conn_id: ConnId) -> Timer {
+    start_timer!(
+        peer,
+        tx,
+        OPEN_SENT_HOLD_TIME,
+        Event::CollisionHoldTimerExpires(conn_id)
+    )
 }
 
 /// Short re-arm used by the [`super::peer::fsm_holdtimer_expires`]

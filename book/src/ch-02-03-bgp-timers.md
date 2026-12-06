@@ -110,6 +110,13 @@ idle-hold. The configured hold-time takes over when the OPEN arrives.
 `show bgp neighbor` shows the timer as `Next hold timer expires in N
 seconds` in both states.
 
+The same timer runs on the second connection of a collision. When the
+neighbor and this router dial each other at once, both connections are
+kept until RFC 4271 §6.8 can tell which one survives, and our OPEN goes
+out on both. A second connection on which the neighbor's OPEN has not
+arrived after 240 seconds is sent *Hold Timer Expired* and closed, and
+the session carries on over the first.
+
 These knobs control session liveness and reconnect cadence; they do
 not interact with the MRAI debounce above. The advertisement pipeline
 runs only against peers in the `Established` state, so MRAI tuning
