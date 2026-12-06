@@ -14,10 +14,10 @@ use super::checksum_calc;
 use super::error::{IsisIResult, IsisParseError};
 use super::util::{ParseBe, TlvEmitter, u32_u8_3};
 use super::{
-    IsisTlvAreaProxy, IsisTlvExtIpReach, IsisTlvExtIsReach, IsisTlvIpv6Reach, IsisTlvIpv6Srlg,
-    IsisTlvMtIpReach, IsisTlvMtIpv6Reach, IsisTlvMtIsReach, IsisTlvMultiTopology, IsisTlvRestart,
-    IsisTlvRouterCap, IsisTlvSidLabelBinding, IsisTlvSrlg, IsisTlvSrv6, IsisTlvType, IsisType,
-    many0_complete,
+    IsisTlvAreaProxy, IsisTlvExtIpReach, IsisTlvExtIsReach, IsisTlvIpExtReach, IsisTlvIpIntReach,
+    IsisTlvIpv6Reach, IsisTlvIpv6Srlg, IsisTlvIsReach, IsisTlvMtIpReach, IsisTlvMtIpv6Reach,
+    IsisTlvMtIsReach, IsisTlvMultiTopology, IsisTlvRestart, IsisTlvRouterCap,
+    IsisTlvSidLabelBinding, IsisTlvSrlg, IsisTlvSrv6, IsisTlvType, IsisType, many0_complete,
 };
 
 // IS-IS discriminator.
@@ -517,6 +517,8 @@ impl IsisPsnp {
 pub enum IsisTlv {
     #[nom(Selector = "IsisTlvType::AreaAddr")]
     AreaAddr(IsisTlvAreaAddr),
+    #[nom(Selector = "IsisTlvType::IsReach")]
+    IsReach(IsisTlvIsReach),
     #[nom(Selector = "IsisTlvType::IsNeighbor")]
     IsNeighbor(IsisTlvIsNeighbor),
     #[nom(Selector = "IsisTlvType::Padding")]
@@ -537,8 +539,12 @@ pub enum IsisTlv {
     MtIsReach(IsisTlvMtIsReach),
     #[nom(Selector = "IsisTlvType::Srv6")]
     Srv6(IsisTlvSrv6),
+    #[nom(Selector = "IsisTlvType::IpIntReach")]
+    IpIntReach(IsisTlvIpIntReach),
     #[nom(Selector = "IsisTlvType::ProtSupported")]
     ProtoSupported(IsisTlvProtoSupported),
+    #[nom(Selector = "IsisTlvType::IpExtReach")]
+    IpExtReach(IsisTlvIpExtReach),
     #[nom(Selector = "IsisTlvType::Ipv4IfAddr")]
     Ipv4IfAddr(IsisTlvIpv4IfAddr),
     #[nom(Selector = "IsisTlvType::TeRouterId")]
@@ -606,6 +612,11 @@ impl IsisTlv {
             Srv6(v) => v.value_wire_len(),
             RouterCap(v) => v.value_wire_len(),
             AreaProxy(v) => v.value_wire_len(),
+            // Fixed-stride lists whose u8 `len()` stops at the last
+            // entry one TLV holds.
+            IsReach(v) => v.value_wire_len(),
+            IpIntReach(v) => v.value_wire_len(),
+            IpExtReach(v) => v.value_wire_len(),
             // Fixed-stride lists whose u8 `len()` would wrap.
             LspEntries(v) => v.entries.len() * 16,
             MultiTopology(v) => v.entries.len() * 2,
@@ -637,6 +648,7 @@ impl IsisTlv {
         use IsisTlv::*;
         match self {
             AreaAddr(v) => v.tlv_emit(buf),
+            IsReach(v) => v.tlv_emit(buf),
             IsNeighbor(v) => v.tlv_emit(buf),
             Padding(v) => v.tlv_emit(buf),
             LspEntries(v) => v.tlv_emit(buf),
@@ -646,7 +658,9 @@ impl IsisTlv {
             ExtIsReach(v) => v.tlv_emit(buf),
             MtIsReach(v) => v.tlv_emit(buf),
             Srv6(v) => v.tlv_emit(buf),
+            IpIntReach(v) => v.tlv_emit(buf),
             ProtoSupported(v) => v.tlv_emit(buf),
+            IpExtReach(v) => v.tlv_emit(buf),
             Ipv4IfAddr(v) => v.tlv_emit(buf),
             TeRouterId(v) => v.tlv_emit(buf),
             ExtIpReach(v) => v.tlv_emit(buf),

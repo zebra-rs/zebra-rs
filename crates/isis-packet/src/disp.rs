@@ -180,6 +180,7 @@ impl Display for IsisTlv {
         use IsisTlv::*;
         match self {
             AreaAddr(v) => write!(f, "{}", v),
+            IsReach(v) => write!(f, "{}", v),
             IsNeighbor(v) => write!(f, "{}", v),
             Padding(v) => write!(f, "{}", v),
             LspEntries(v) => write!(f, "{}", v),
@@ -189,7 +190,9 @@ impl Display for IsisTlv {
             ExtIsReach(v) => write!(f, "{}", v),
             MtIsReach(v) => write!(f, "{}", v),
             Srv6(v) => write!(f, "{}", v),
+            IpIntReach(v) => write!(f, "{}", v),
             ProtoSupported(v) => write!(f, "{}", v),
+            IpExtReach(v) => write!(f, "{}", v),
             Ipv4IfAddr(v) => write!(f, "{}", v),
             TeRouterId(v) => write!(f, "{}", v),
             ExtIpReach(v) => write!(f, "{}", v),

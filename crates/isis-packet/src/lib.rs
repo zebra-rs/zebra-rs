@@ -2,6 +2,7 @@ mod checksum;
 mod disp;
 mod error;
 mod flags_serde;
+mod narrow;
 mod nsap;
 mod padding;
 mod parser;
@@ -14,6 +15,10 @@ mod util;
 pub use checksum::*;
 pub use disp::*;
 pub use error::*;
+pub use narrow::{
+    IsisTlvIpExtReach, IsisTlvIpIntReach, IsisTlvIpReach, IsisTlvIpReachEntry, IsisTlvIsReach,
+    IsisTlvIsReachEntry, NARROW_METRIC_MAX, NarrowOptMetric,
+};
 pub use nsap::Nsap;
 pub use packet_utils::Algo;
 pub use parser::*;

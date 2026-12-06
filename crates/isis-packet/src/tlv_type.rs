@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 pub enum IsisTlvType {
     #[default]
     AreaAddr = 1,
+    /// IS Reachability (ISO 10589): a router's neighbours, each with a
+    /// six-bit metric. The old-style form of [`IsisTlvType::ExtIsReach`].
+    IsReach = 2,
     IsNeighbor = 6,
     Padding = 8,
     LspEntries = 9,
@@ -32,7 +35,15 @@ pub enum IsisTlvType {
     ExtIsReach = 22,
     MtIsReach = 222,
     Srv6 = 27,
+    /// IP Internal Reachability (RFC 1195): a router's own IPv4
+    /// prefixes, each with a six-bit metric. The old-style form of
+    /// [`IsisTlvType::ExtIpReach`].
+    IpIntReach = 128,
     ProtSupported = 129,
+    /// IP External Reachability (RFC 1195): the IPv4 prefixes a router
+    /// brought in from outside the routing domain, in the same form as
+    /// [`IsisTlvType::IpIntReach`].
+    IpExtReach = 130,
     Ipv4IfAddr = 132,
     TeRouterId = 134,
     ExtIpReach = 135,
@@ -75,6 +86,7 @@ impl IsisTlvType {
         matches!(
             self,
             AreaAddr
+                | IsReach
                 | IsNeighbor
                 | Padding
                 | LspEntries
@@ -85,7 +97,9 @@ impl IsisTlvType {
                 | ExtIsReach
                 | MtIsReach
                 | Srv6
+                | IpIntReach
                 | ProtSupported
+                | IpExtReach
                 | Ipv4IfAddr
                 | TeRouterId
                 | ExtIpReach
@@ -112,6 +126,7 @@ impl From<IsisTlvType> for u8 {
         use IsisTlvType::*;
         match typ {
             AreaAddr => 1,
+            IsReach => 2,
             IsNeighbor => 6,
             Padding => 8,
             LspEntries => 9,
@@ -122,7 +137,9 @@ impl From<IsisTlvType> for u8 {
             ExtIsReach => 22,
             MtIsReach => 222,
             Srv6 => 27,
+            IpIntReach => 128,
             ProtSupported => 129,
+            IpExtReach => 130,
             Ipv4IfAddr => 132,
             TeRouterId => 134,
             ExtIpReach => 135,
@@ -150,6 +167,7 @@ impl From<u8> for IsisTlvType {
         use IsisTlvType::*;
         match typ {
             1 => AreaAddr,
+            2 => IsReach,
             6 => IsNeighbor,
             8 => Padding,
             9 => LspEntries,
@@ -160,7 +178,9 @@ impl From<u8> for IsisTlvType {
             22 => ExtIsReach,
             222 => MtIsReach,
             27 => Srv6,
+            128 => IpIntReach,
             129 => ProtSupported,
+            130 => IpExtReach,
             132 => Ipv4IfAddr,
             134 => TeRouterId,
             135 => ExtIpReach,

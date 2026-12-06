@@ -257,11 +257,35 @@ r1.00-00                  *      192  0x00000002  0x3738      1152  0/0/0
 ...
 ```
 
+A router with narrow metrics lists its neighbours and its IPv4 prefixes
+in the old-style TLVs: IS Reachability (2), IP Internal Reachability
+(128) and IP External Reachability (130), each with a metric of 0 to 63.
+`detail` decodes them:
+
+```
+...
+  IS Reachability:
+   Neighbor ID: 0000.0000.0002.00, Metric: 10
+   Neighbor ID: 0000.0000.0003.01, Metric: 10
+  IP Internal Reachability: 10.0.12.0/24 (Metric: 10)
+  IP Internal Reachability: 1.1.1.1/32 (Metric: 0)
+  IP External Reachability: 192.0.2.0/24 (Metric: 20, External Metric, Down)
+...
+```
+
+`External Metric` is the I/E bit: the metric is of the external type,
+which does not compare with an internal one. `Down` is the up/down bit
+of RFC 5302: the prefix was passed from level 2 into level 1. These
+TLVs are shown only. zebra-rs sends wide metrics (TLVs 22 and 135) and
+computes routes from them, so a router that sends only the old-style
+TLVs contributes no routes.
+
 JSON: `{ level_1, level_2 }`, arrays of `{ lsp_id, system_id,
 originated, pdu_len, seq_number, checksum, holdtime, att_bit, p_bit,
 ol_bit }`. `detail` returns one array of decoded LSPs from both levels,
 `{ pdu_len, hold_time, lsp_id, seq_number, checksum, types, tlvs }`,
-where `hold_time` is the lifetime carried in the LSP.
+where `hold_time` is the lifetime carried in the LSP. The old-style TLVs
+are `is-reach`, `ip-int-reach` and `ip-ext-reach`.
 
 ## Routes, topology and SPF
 
