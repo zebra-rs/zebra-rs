@@ -1,0 +1,29 @@
+# z2: its neighbor is the address z1 sources the session from,
+# 10.2.0.1, which is not on the link: a static route reaches it, and
+# `disable-connected-check` lets the session to it up.
+interface:
+- if-name: z1
+  ipv4:
+    address: 10.1.0.2/30
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.2.0.0/30
+        nexthop:
+        - address: 10.1.0.1
+  bgp:
+    global:
+      as: 65002
+      router-id: 2.2.2.2
+    neighbor:
+    - remote-address: 10.2.0.1
+      remote-as: 65001
+      timers: {connect-retry-time: 3}
+      enabled: true
+      disable-connected-check: {}
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      bfd:
+        enabled: true

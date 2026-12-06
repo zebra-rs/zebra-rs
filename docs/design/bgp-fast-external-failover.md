@@ -390,7 +390,15 @@ Notes on the sweep:
    connection that reached Established (`Peer.session_local_addr`,
    kept after the session ends), never that of a connection that did
    not: a dial made while the link was down is sourced from another
-   interface. The single-hop BFD key uses the same resolution, so it
+   interface. The local address comes before the peer address only
+   when the kernel chose it (`Peer.session_local_routed`: the
+   connection was dialed, with no `update-source`), which puts it on
+   the interface the route to the neighbor leaves by. One an operator
+   chose (`update-source`, or the address the neighbor dialed) is on
+   the interface it was configured on: the peer-address subnet is
+   asked first then, and the local address only for a peer on no
+   connected network. The single-hop BFD key uses the same
+   resolution, so it
    does not change with the BGP state. It is reconciled on the
    transition into Established, when the address it reads can change,
    and on address and config events. A reconcile that changes the
@@ -411,7 +419,8 @@ Notes on the sweep:
 2. **Peer address covered by two connected subnets on different
    interfaces** (parallel links): *closed by the same follow-up* for
    established sessions — the local socket address is unambiguous per
-   link. A peer that is not established resolves from its last
+   link, when the kernel chose it (see 1). A peer that is not
+   established resolves from its last
    established session's local address; one that never established
    falls back to `ifindex_for` on the peer address, which takes the
    longest covering prefix.

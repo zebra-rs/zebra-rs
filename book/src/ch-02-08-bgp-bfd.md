@@ -167,6 +167,17 @@ dial made from another interface while the link was down leaves the BFD
 session on the link. The move at Established is in place, as above:
 the BGP session that has just come up is not reset by it.
 
+The local address names the interface when the kernel chose it: a
+session this router dialed, with no `update-source`. Such an address is
+on the interface the route to the neighbour leaves by. An address an
+operator chose is on the interface it was configured on, which need not
+be the neighbour's link: the neighbour's `update-source`, or, for a
+session the neighbour dialed, the address it was told to dial. For such
+a session the neighbour's own address comes first. A neighbour on a
+connected subnet is on that link whatever its session is sourced from,
+and the session's local address names the interface only of a neighbour
+on no connected subnet.
+
 A session sourced from a loopback address is not on the loopback: `lo`,
 a dummy interface and a VRF device have no neighbour, and never name
 the interface. If the neighbour's own address is on a connected subnet,

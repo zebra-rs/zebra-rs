@@ -8070,8 +8070,12 @@ mod neighbor_group_wiring_tests {
 
     /// `resolve_session_ifindex` precedence: the *local* socket address
     /// of the last established connection beats the peer-address subnet
-    /// (it stays unambiguous across parallel links), and a link-local v6
-    /// local address resolves by its scope-id outright.
+    /// (it stays unambiguous across parallel links) when the kernel
+    /// chose it, and a link-local v6 local address resolves by its
+    /// scope-id outright. A local address an operator chose is on the
+    /// interface it was configured on, not on the one the session
+    /// leaves by: it names the link only for a neighbor on no connected
+    /// network.
     #[tokio::test]
     async fn resolve_session_ifindex_prefers_local_address() {
         use std::net::{SocketAddr, SocketAddrV6};
@@ -8092,23 +8096,42 @@ mod neighbor_group_wiring_tests {
         );
 
         peer.session_local_addr = Some("10.0.99.1:34567".parse().unwrap());
+        peer.session_local_routed = true;
         assert_eq!(
             peer.resolve_session_ifindex(subnets),
             Some(7),
             "the local socket address must win over the peer-address subnet",
         );
 
-        peer.session_local_addr = Some(SocketAddr::V6(SocketAddrV6::new(
-            "fe80::1".parse().unwrap(),
-            179,
-            0,
-            9,
-        )));
+        peer.session_local_routed = false;
         assert_eq!(
             peer.resolve_session_ifindex(subnets),
-            Some(9),
-            "a link-local local address must resolve by its scope-id",
+            Some(8),
+            "an address an operator chose must not: the neighbor is on its own link",
         );
+        let off_subnet: IpAddr = "192.0.2.1".parse().unwrap();
+        let on_link = std::mem::replace(&mut peer.address, off_subnet);
+        assert_eq!(
+            peer.resolve_session_ifindex(subnets),
+            Some(7),
+            "on no connected network, the local address is all there is",
+        );
+        peer.address = on_link;
+
+        for routed in [true, false] {
+            peer.session_local_routed = routed;
+            peer.session_local_addr = Some(SocketAddr::V6(SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                179,
+                0,
+                9,
+            )));
+            assert_eq!(
+                peer.resolve_session_ifindex(subnets),
+                Some(9),
+                "a link-local local address must resolve by its scope-id",
+            );
+        }
     }
 
     /// Only a connection that reached Established counts: one that
@@ -8149,7 +8172,8 @@ mod neighbor_group_wiring_tests {
             );
         }
 
-        peer.session_local_addr = peer.param.local_addr;
+        peer.primary_role = Some(crate::bgp::peer::Role::Active);
+        peer.keep_session_local_addr();
         for state in STATES {
             peer.state = state;
             assert_eq!(
@@ -8380,6 +8404,162 @@ mod neighbor_group_wiring_tests {
         bfd_reconcile_all(&mut bgp);
         assert!(bfd_rx.try_recv().is_err(), "the same link: no re-key");
         assert_eq!(session_ifindex(&bgp), Some(7));
+    }
+
+    /// A neighbor on interface 8, by its address, and a BFD session for
+    /// it: there from the start, as the subnet of its address says.
+    /// `127.0.0.7` stands for an address of interface 7, another link.
+    fn neighbor_on_8_with_bfd() -> (Bgp, mpsc::UnboundedReceiver<ClientReq>, IpAddr) {
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.connected_subnets
+            .record(&link_addr_on("10.0.3.1/24", 8));
+        bgp.connected_subnets
+            .record(&link_addr_on("127.0.0.7/32", 7));
+        config_peer(&mut bgp, arg_words(&["10.0.3.2"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.0.3.2", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.0.3.2".parse().unwrap();
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(8));
+        while bfd_rx.try_recv().is_ok() {}
+        (bgp, bfd_rx, ip)
+    }
+
+    /// The neighbor dials, and the connection arrives on `local`:
+    /// through `Bgp::process_msg` as in a running daemon, the peer is in
+    /// OpenSent on a connection it accepted. Returns the far end to
+    /// hold.
+    async fn accept_completes(bgp: &mut Bgp, ip: IpAddr, local: &str) -> tokio::net::TcpStream {
+        use crate::bgp::inst::Message;
+        use crate::bgp::peer::{Role, State};
+        let (near, far) = connection_from(local).await;
+        bgp.peers.get_mut(&ip).unwrap().state = State::Active;
+        bgp.process_msg(Message::Accept(near, std::net::SocketAddr::new(ip, 40000)));
+        let peer = bgp.peers.get(&ip).unwrap();
+        assert_eq!(peer.state, State::OpenSent);
+        assert_eq!(peer.primary_role, Some(Role::Passive));
+        assert_eq!(
+            peer.param.local_addr.map(|a| a.ip()),
+            Some(local.parse().unwrap()),
+        );
+        far
+    }
+
+    /// An `update-source` on another interface than the neighbor's link
+    /// does not take the neighbor there. The session is sourced from
+    /// that address and still leaves by the link, where the neighbor
+    /// is. Resolved by the local address, the BFD session was moved to
+    /// the other interface when the session came up and never came up
+    /// there, and the neighbor's BFD reset the BGP session each time
+    /// it had.
+    #[tokio::test]
+    async fn update_source_on_another_link_leaves_the_neighbor_on_its_own() {
+        use crate::rib::api::RibRx;
+        const SOURCE: &str = "127.0.0.7"; // on ifindex 7
+        let (mut bgp, mut bfd_rx, ip) = neighbor_on_8_with_bfd();
+        config_transport_local_address(&mut bgp, arg_words(&["10.0.3.2", SOURCE]), ConfigOp::Set)
+            .unwrap();
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(8));
+        while bfd_rx.try_recv().is_ok() {}
+
+        let _far = dial_completes(&mut bgp, ip, SOURCE).await;
+        session_establishes(&mut bgp, ip, 65001);
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "the BFD session must stay on the neighbor's link",
+        );
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(8));
+        let peer = bgp.peers.get(&ip).unwrap();
+        assert_eq!(peer.session_ifindex, Some(8));
+        let ident = peer.ident;
+
+        // Fast-external-failover reads the same interface.
+        let _ = drain_stop_events(&mut bgp);
+        bgp.process_rib_msg(RibRx::LinkDown(7));
+        assert!(
+            drain_stop_events(&mut bgp).is_empty(),
+            "the interface of the source going down must not reset the peer",
+        );
+        bgp.process_rib_msg(RibRx::LinkDown(8));
+        assert_eq!(drain_stop_events(&mut bgp), vec![ident]);
+
+        // The statement goes while the session it sourced is the last
+        // one: the address that session left is still one an operator
+        // chose, and the BFD session, which loses its source address,
+        // must not take the interface of it now.
+        config_transport_local_address(&mut bgp, arg_words(&["10.0.3.2"]), ConfigOp::Delete)
+            .unwrap();
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(8));
+    }
+
+    /// Nor does a connection the neighbor dialed: it arrives on the
+    /// address the neighbor was told to dial, which is on whatever
+    /// interface our operator put it on.
+    #[tokio::test]
+    async fn accepted_connection_on_another_link_leaves_the_neighbor_on_its_own() {
+        const DIALED: &str = "127.0.0.7"; // on ifindex 7
+        let (mut bgp, mut bfd_rx, ip) = neighbor_on_8_with_bfd();
+
+        let _far = accept_completes(&mut bgp, ip, DIALED).await;
+        session_establishes(&mut bgp, ip, 65001);
+        assert!(
+            bfd_rx.try_recv().is_err(),
+            "the BFD session must stay on the neighbor's link",
+        );
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(8));
+        assert_eq!(bgp.peers.get(&ip).unwrap().session_ifindex, Some(8));
+
+        // The next session is one we dialed, and the kernel sourced it
+        // from interface 7: the route to the neighbor leaves there.
+        session_ends(&mut bgp, ip);
+        let _far = dial_completes(&mut bgp, ip, DIALED).await;
+        session_establishes(&mut bgp, ip, 65001);
+        assert_eq!(bfd_rekey(&mut bfd_rx), (8, 7));
+        assert_eq!(bgp.peers.get(&ip).unwrap().session_ifindex, Some(7));
+    }
+
+    /// A neighbor on no connected network has nothing but the local
+    /// address of its session to name its link, whoever chose that
+    /// address: an `update-source` that is the address of the link
+    /// toward it, or the address the neighbor dialed.
+    #[tokio::test]
+    async fn off_subnet_neighbor_takes_the_link_of_an_address_an_operator_chose() {
+        const LINK: &str = "127.0.0.7"; // on ifindex 7
+        for accepted in [false, true] {
+            let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+            config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+            config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+            bgp.connected_subnets
+                .record(&link_addr_on("10.0.3.1/24", 8));
+            bgp.connected_subnets
+                .record(&link_addr_on("127.0.0.7/32", 7));
+            config_peer(&mut bgp, arg_words(&["192.0.2.1"]), ConfigOp::Set).unwrap();
+            config_remote_as(&mut bgp, arg_words(&["192.0.2.1", "65001"]), ConfigOp::Set).unwrap();
+            let ip: IpAddr = "192.0.2.1".parse().unwrap();
+            if !accepted {
+                config_transport_local_address(
+                    &mut bgp,
+                    arg_words(&["192.0.2.1", LINK]),
+                    ConfigOp::Set,
+                )
+                .unwrap();
+            }
+            assert_eq!(bfd_key_ifindex(&bgp, ip), Some(0), "accepted: {accepted}");
+            while bfd_rx.try_recv().is_ok() {}
+
+            let _far = if accepted {
+                accept_completes(&mut bgp, ip, LINK).await
+            } else {
+                dial_completes(&mut bgp, ip, LINK).await
+            };
+            session_establishes(&mut bgp, ip, 65001);
+            assert_eq!(bfd_rekey(&mut bfd_rx), (0, 7), "accepted: {accepted}");
+            assert_eq!(
+                bgp.peers.get(&ip).unwrap().session_ifindex,
+                Some(7),
+                "accepted: {accepted}",
+            );
+        }
     }
 
     /// The reported sequence, through the FSM: a session on the link,
