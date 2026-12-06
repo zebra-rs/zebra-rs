@@ -53,8 +53,43 @@ style — its own, and the pseudonode LSP of every LAN it is the
 Designated IS of — reads the LSPs it already holds under the new style,
 and runs SPF.
 
-The setting belongs to the default instance. A per-VRF instance
-(`router isis vrf <name>`) uses wide metrics.
+### Per-VRF instances
+
+Each IS-IS instance has its own style. A per-VRF instance takes the
+same leaf, and is on `wide` without it whatever the default instance is
+on:
+
+```
+set router isis vrf vrf-a metric-style narrow
+```
+
+```yaml
+router:
+  isis:
+    net: 49.0094.0000.0000.0001.00
+    vrf:
+    - name: vrf-a
+      net: 49.0094.0000.0000.0011.00
+      metric-style: narrow
+```
+
+This is what a provider edge sets on the VRF of a customer router that
+still runs narrow metrics: its core instance and its other VRFs stay on
+wide. `show isis vrf <name> summary` has the instance's style and its
+warnings:
+
+```
+v1> show isis vrf vrf-a summary
+LSP MTU: 1492 bytes
+Metric style: narrow
+v1> show isis summary
+LSP MTU: 1492 bytes
+Metric style: wide
+```
+
+`show isis vrf <name>` has no `detail` forms. What a per-VRF instance
+advertises for an interface whose metric is above 63 is read in a
+neighbour's `show isis database detail`.
 
 ## What goes in the old-style TLVs
 

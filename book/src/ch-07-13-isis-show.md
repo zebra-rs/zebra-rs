@@ -385,8 +385,9 @@ The `Type` column follows the router's
 TLVs alone, and they are `IS`, `pseudo_IS` and `IP internal`. `IP
 external` is a prefix of the old-style TLV 130 with an external metric,
 under `narrow` and `transition`: its metric is the path's, plus 64, plus
-the one advertised. This router's own prefixes are `IP internal`, at
-metric 0.
+the one advertised. This router's own prefixes are at metric 0, and
+`IP internal` unless it redistributes them with an external metric
+type.
 
 `detail` leaves out the SPF trees and lists each route with its next
 hops, the neighbor's SRGB base and the Prefix-SID label:
