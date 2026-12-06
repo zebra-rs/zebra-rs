@@ -1,0 +1,23 @@
+# t3 — starts with no `metric-style`, which is wide. LAN priority 100
+# makes it the DIS of the LAN it shares with t2 (t2 sits at the default
+# 64), so the LAN's pseudonode LSP is t3's and follows t3's metric style.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.92.3/32
+- if-name: vt3ns
+  ipv4:
+    address: 192.168.93.3/24
+router:
+  isis:
+    net: 49.0092.0000.0000.0003.00
+    hostname: t3
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: vt3ns
+      priority: 100
+      ipv4:
+        enabled: true

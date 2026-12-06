@@ -34,6 +34,74 @@ pub enum MtId {
     Ipv6Unicast,
 }
 
+/// `router isis metric-style`: which reachability TLVs this router sends
+/// and computes from.
+///
+/// The old-style TLVs (IS Reachability 2, IP Internal Reachability 128,
+/// IP External Reachability 130) carry a six-bit metric; the wide ones
+/// (22, 135) a 24- and a 32-bit one, and sub-TLVs. A router in
+/// `transition` sends both and computes from both (RFC 3787 section 5),
+/// which is what lets a domain move from one style to the other one
+/// router at a time.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, EnumString, Display)]
+pub enum MetricStyle {
+    /// TLVs 22 and 135 only. The default.
+    #[default]
+    #[strum(serialize = "wide")]
+    Wide,
+    /// TLVs 2, 128 and 130 only.
+    #[strum(serialize = "narrow")]
+    Narrow,
+    /// Both styles, sent and used.
+    #[strum(serialize = "transition")]
+    Transition,
+}
+
+impl MetricStyle {
+    /// The largest metric an old-style TLV carries.
+    pub const NARROW_MAX: u32 = isis_packet::NARROW_METRIC_MAX as u32;
+
+    /// TLVs 22 and 135 are sent.
+    pub fn sends_wide(self) -> bool {
+        self != MetricStyle::Narrow
+    }
+
+    /// TLVs 2, 128 and 130 are sent.
+    pub fn sends_narrow(self) -> bool {
+        self != MetricStyle::Wide
+    }
+
+    /// TLVs 22 and 135 are computed from.
+    pub fn uses_wide(self) -> bool {
+        self.sends_wide()
+    }
+
+    /// TLVs 2, 128 and 130 are computed from.
+    pub fn uses_narrow(self) -> bool {
+        self.sends_narrow()
+    }
+
+    /// The longest path taken for one, if there is a limit: MaxPathMetric
+    /// of ISO 10589, for a router that computes from narrow metrics
+    /// alone. What costs more is unreachable.
+    pub fn max_path_metric(self) -> Option<u32> {
+        (self == MetricStyle::Narrow).then_some(1023)
+    }
+
+    /// The metric a configured one is advertised at. A router that
+    /// sends an old-style TLV has six bits for it, and says the same in
+    /// every TLV it sends: a link or a prefix whose two metrics differ
+    /// costs one thing to a router reading narrow metrics and another
+    /// to one reading wide (RFC 3787 section 5.1).
+    pub fn advertised(self, metric: u32) -> u32 {
+        if self.sends_narrow() {
+            metric.min(Self::NARROW_MAX)
+        } else {
+            metric
+        }
+    }
+}
+
 impl MtId {
     /// 12-bit wire identifier per RFC 5120 §7.2 / §7.3.
     pub fn wire_id(self) -> u16 {
@@ -48,6 +116,7 @@ impl Isis {
     pub fn callback_build(&mut self) {
         self.callback_add("/router/isis/net", config_net);
         self.callback_add("/router/isis/is-type", config_is_type);
+        self.callback_add("/router/isis/metric-style", config_metric_style);
         self.callback_add("/router/isis/hostname", config_hostname);
         self.callback_add("/router/isis/area-proxy", config_area_proxy);
         self.callback_add(
@@ -536,6 +605,9 @@ pub struct IsisConfig {
     pub system_hostname: Option<String>,
     pub is_type: Option<IsLevel>,
 
+    /// `/router/isis/metric-style`; `None` is [`MetricStyle::Wide`].
+    pub metric_style: Option<MetricStyle>,
+
     /// Set when /router/isis/area-proxy is committed (the presence
     /// container): this router participates in RFC 9666 Area Proxy and
     /// advertises the Area Proxy TLV in its L2 LSP fragment 0.
@@ -903,6 +975,7 @@ impl Default for IsisConfig {
             hostname: Default::default(),
             system_hostname: Default::default(),
             is_type: Default::default(),
+            metric_style: Default::default(),
             area_proxy: false,
             area_proxy_sys_id: Default::default(),
             area_proxy_priority: Default::default(),
@@ -982,6 +1055,10 @@ impl IsisConfig {
 
     pub fn is_type(&self) -> IsLevel {
         self.is_type.unwrap_or(IsLevel::L1L2)
+    }
+
+    pub fn metric_style(&self) -> MetricStyle {
+        self.metric_style.unwrap_or_default()
     }
 
     pub fn area_proxy_priority(&self) -> u8 {
@@ -1113,6 +1190,45 @@ fn config_net(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
         }
     }
 
+    Some(())
+}
+
+/// `/router/isis/metric-style` — which reachability TLVs this router
+/// sends and computes from.
+///
+/// A change is a change of what this router says and of what it reads:
+/// its router LSPs and the pseudonode LSPs of the LANs it is the DIS of
+/// are built again, every router's IPv4 prefixes are read again from the
+/// LSPs already here, and SPF runs on the neighbours the new style reads.
+fn config_metric_style(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
+    let prev = isis.config.metric_style();
+    if op.is_set() {
+        let style = args.string()?.parse::<MetricStyle>().ok()?;
+        isis.config.metric_style = Some(style);
+    } else {
+        isis.config.metric_style = None;
+    }
+    if isis.config.metric_style() == prev {
+        return Some(());
+    }
+
+    for level in [Level::L1, Level::L2] {
+        super::lsdb::rebuild_reach_v4(&mut isis.top(), level);
+        if !has_level(isis.config.is_type(), level) {
+            continue;
+        }
+        let _ = isis.tx.send(Message::LspOriginate(level, None));
+        for (_, link) in isis.links.iter() {
+            if *link.state.dis_status.get(&level) == link::DisStatus::Myself
+                && let Some((neighbor_id, _)) = link.state.adj.get(&level)
+            {
+                let _ = isis
+                    .tx
+                    .send(Message::DisOriginate(level, *neighbor_id, None));
+            }
+        }
+        let _ = isis.tx.send(Message::SpfCalc(level));
+    }
     Some(())
 }
 
@@ -2532,5 +2648,135 @@ mod system_hostname_tests {
         originated(&mut isis, Level::L2, os_name().as_deref());
         told(&mut isis, None);
         assert_eq!(regenerated(&mut isis), []);
+    }
+}
+
+#[cfg(test)]
+mod metric_style_tests {
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{DisStatus, IsisLink, LinkConfig, LinkState, LinkTimer};
+    use crate::isis::lsdb::Lsa;
+    use isis_packet::{
+        IsisLsp, IsisNeighborId, IsisSysId, IsisTlv, IsisTlvIpIntReach, IsisTlvIpReachEntry,
+    };
+    use std::collections::VecDeque;
+
+    fn set(isis: &mut Isis, style: &str, op: ConfigOp) {
+        let args = Args(VecDeque::from([style.to_string()]));
+        config_metric_style(isis, args, op).unwrap();
+    }
+
+    /// `wide` is what a router with no `metric-style` does, and the
+    /// three values are the three spellings.
+    #[test]
+    fn the_default_is_wide() {
+        assert_eq!(IsisConfig::default().metric_style(), MetricStyle::Wide);
+        for (name, style) in [
+            ("wide", MetricStyle::Wide),
+            ("narrow", MetricStyle::Narrow),
+            ("transition", MetricStyle::Transition),
+        ] {
+            assert_eq!(name.parse::<MetricStyle>(), Ok(style));
+            assert_eq!(style.to_string(), name);
+        }
+        // Only a style that sends an old-style TLV has six bits for a metric.
+        assert_eq!(MetricStyle::Wide.advertised(100), 100);
+        assert_eq!(MetricStyle::Narrow.advertised(100), 63);
+        assert_eq!(MetricStyle::Transition.advertised(100), 63);
+        assert_eq!(MetricStyle::Narrow.advertised(63), 63);
+    }
+
+    /// A change of metric style changes what this router says and what
+    /// it reads, and nothing else would make it do either: its router
+    /// LSP and the pseudonode LSP of the LAN it is the DIS of are built
+    /// again, SPF runs, and the prefixes of the LSPs already here are
+    /// read again — here one in an old-style TLV, which is no prefix
+    /// under `wide` and is one under `narrow`. Setting the style it
+    /// already has does nothing.
+    #[tokio::test]
+    async fn a_change_of_metric_style_is_said_and_read_at_once() {
+        let mut isis = fresh_isis();
+        let peer = IsisSysId {
+            id: [0, 0, 0, 0, 0, 9],
+        };
+        let lsp = IsisLsp {
+            lsp_id: IsisLspId::new(peer, 0, 0),
+            hold_time: 1200,
+            tlvs: vec![IsisTlv::IpIntReach(IsisTlvIpIntReach {
+                entries: vec![IsisTlvIpReachEntry::new(
+                    "192.0.2.0/24".parse().unwrap(),
+                    20,
+                )],
+            })],
+            ..Default::default()
+        };
+        isis.lsdb
+            .get_mut(&Level::L2)
+            .map
+            .insert(lsp.lsp_id, Lsa::new(lsp));
+
+        let pseudonode = IsisNeighborId::from_sys_id(&isis.config.net.sys_id(), 1);
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        let mut link = IsisLink {
+            ifindex: 7,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: netlink_packet_route::link::LinkFlags::empty(),
+            circuit_id: 1,
+            config: LinkConfig::default(),
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        };
+        *link.state.adj.get_mut(&Level::L2) = Some((pseudonode, None));
+        *link.state.dis_status.get_mut(&Level::L2) = DisStatus::Myself;
+        isis.links.insert(7, link);
+
+        // What the change asked for: (router LSPs, pseudonode LSPs, SPF runs).
+        fn asked(isis: &mut Isis) -> (Vec<Level>, Vec<(Level, IsisNeighborId)>, Vec<Level>) {
+            let (mut lsps, mut pseudonodes, mut spfs) = (Vec::new(), Vec::new(), Vec::new());
+            while let Ok(msg) = isis.rx.try_recv() {
+                match msg {
+                    Message::LspOriginate(level, _) => lsps.push(level),
+                    Message::DisOriginate(level, id, _) => pseudonodes.push((level, id)),
+                    Message::SpfCalc(level) => spfs.push(level),
+                    _ => {}
+                }
+            }
+            (lsps, pseudonodes, spfs)
+        }
+        let read = |isis: &Isis| -> Vec<String> {
+            isis.reach_map
+                .get(&Level::L2)
+                .get(&link::Afi::Ip)
+                .get(&peer)
+                .map(|entries| entries.iter().map(|e| e.prefix.to_string()).collect())
+                .unwrap_or_default()
+        };
+        asked(&mut isis);
+        let both = vec![Level::L1, Level::L2];
+
+        set(&mut isis, "narrow", ConfigOp::Set);
+        assert_eq!(isis.config.metric_style(), MetricStyle::Narrow);
+        assert_eq!(
+            asked(&mut isis),
+            (both.clone(), vec![(Level::L2, pseudonode)], both.clone())
+        );
+        assert_eq!(read(&isis), ["192.0.2.0/24"]);
+
+        set(&mut isis, "narrow", ConfigOp::Set);
+        assert_eq!(asked(&mut isis), (vec![], vec![], vec![]));
+
+        set(&mut isis, "narrow", ConfigOp::Delete);
+        assert_eq!(isis.config.metric_style(), MetricStyle::Wide);
+        assert_eq!(
+            asked(&mut isis),
+            (both.clone(), vec![(Level::L2, pseudonode)], both)
+        );
+        assert_eq!(read(&isis), Vec::<String>::new());
+
+        set(&mut isis, "wide", ConfigOp::Set);
+        assert_eq!(asked(&mut isis), (vec![], vec![], vec![]));
     }
 }

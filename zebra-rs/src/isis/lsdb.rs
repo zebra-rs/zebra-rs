@@ -13,7 +13,7 @@ use crate::isis::{
     srmpls::{IsisLabelMap, LabelBlock, LabelConfig},
 };
 
-use super::config::MtId;
+use super::config::{MetricStyle, MtId};
 use super::graph::{ReachMapV4, ReachMapV6};
 use super::hostname::Hostname;
 use super::inst::MsgSender;
@@ -180,6 +180,10 @@ pub(super) struct SysStateRefs<'a> {
     pub hostname: &'a mut Hostname,
     pub label_map: &'a mut IsisLabelMap,
     pub reach_v4: &'a mut ReachMapV4,
+    /// The metric style `reach_v4` is read under: which of TLV 135 and
+    /// the old-style TLVs 128 and 130 a router's IPv4 prefixes are taken
+    /// from. A change of style rebuilds every router's.
+    pub metric_style: MetricStyle,
     pub reach_v6: &'a mut ReachMapV6,
     pub mt_membership: &'a mut BTreeMap<IsisSysId, BTreeSet<MtId>>,
     pub mt2_reach_v6: &'a mut ReachMapV6,
@@ -231,7 +235,9 @@ pub(super) struct SysStateRefs<'a> {
 ///     Missing fragment 0 (or fragment 0 lacking the TLV) clears
 ///     the corresponding scalar map entry.
 ///   - TLV 135 (ExtIpReach), TLV 236 (Ipv6Reach), TLV 237
-///     (MtIpv6Reach mt=2) → union across all fragments.
+///     (MtIpv6Reach mt=2) → union across all fragments. The IPv4
+///     prefixes are the ones the metric style reads: TLV 135, the
+///     old-style TLVs 128 and 130, or both (`graph::reach_v4`).
 ///   - SRv6 End SID → first encountered across all fragments.
 ///
 /// Skipped when `sys_id` is the local origin: self-originated maps
@@ -404,7 +410,7 @@ pub(super) fn rebuild_sys_state(
     }
 
     // --- Distributable (union across fragments) ---------------------
-    let mut v4_entries: Vec<IsisTlvExtIpReachEntry> = Vec::new();
+    let v4_entries = super::graph::reach_v4(s.metric_style, frags.iter().copied());
     let mut v6_entries: Vec<IsisTlvIpv6ReachEntry> = Vec::new();
     let mut mt2_v6_entries: Vec<IsisTlvIpv6ReachEntry> = Vec::new();
     let mut end_sid: Option<super::srv6::Srv6EndSidInfo> = None;
@@ -413,7 +419,6 @@ pub(super) fn rebuild_sys_state(
     for f in &frags {
         for tlv in &f.tlvs {
             match tlv {
-                IsisTlv::ExtIpReach(t) => v4_entries.extend(t.entries.iter().cloned()),
                 IsisTlv::Ipv6Reach(t) => v6_entries.extend(t.entries.iter().cloned()),
                 IsisTlv::MtIpv6Reach(t) if t.mt.id() == 2 => {
                     mt2_v6_entries.extend(t.entries.iter().cloned());
@@ -577,6 +582,7 @@ pub fn insert_lsp(top: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>)
                 hostname: top.hostname.get_mut(&level),
                 label_map: top.label_map.get_mut(&level),
                 reach_v4: top.reach_map.get_mut(&level).get_mut(&Afi::Ip),
+                metric_style: top.up_config.metric_style(),
                 reach_v6: top.reach_map_v6.get_mut(&level),
                 mt_membership: top.mt_membership.get_mut(&level),
                 mt2_reach_v6: top.mt2_reach_map_v6.get_mut(&level),
@@ -684,6 +690,31 @@ pub fn insert_self_originate(
     prev
 }
 
+/// Read every router's IPv4 prefixes again from the LSPs already here.
+/// The metric style says which TLVs they are taken from, so a change of
+/// style changes them with no LSP arriving. Our own are not in the map
+/// (see `rebuild_sys_state`).
+pub(super) fn rebuild_reach_v4(top: &mut IsisTop, level: Level) {
+    let style = top.config.metric_style();
+    let self_sys_id = top.config.net.sys_id();
+    let mut routers: BTreeMap<IsisSysId, Vec<&IsisLsp>> = BTreeMap::new();
+    for (id, lsa) in top.lsdb.get(&level).iter() {
+        if !id.is_pseudo() && id.sys_id() != self_sys_id {
+            routers.entry(id.sys_id()).or_default().push(&lsa.lsp);
+        }
+    }
+    let reach = top.reach_map.get_mut(&level).get_mut(&Afi::Ip);
+    for (sys_id, mut frags) in routers {
+        frags.sort_by_key(|lsp| lsp.lsp_id.fragment_id());
+        let entries = super::graph::reach_v4(style, frags.into_iter());
+        if entries.is_empty() {
+            reach.remove(&sys_id);
+        } else {
+            reach.insert(sys_id, entries);
+        }
+    }
+}
+
 pub fn remove_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
     if top.lsdb.get_mut(&level).remove(&key).is_none() {
         return;
@@ -710,6 +741,7 @@ pub fn remove_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
             hostname: top.hostname.get_mut(&level),
             label_map: top.label_map.get_mut(&level),
             reach_v4: top.reach_map.get_mut(&level).get_mut(&Afi::Ip),
+            metric_style: top.config.metric_style(),
             reach_v6: top.reach_map_v6.get_mut(&level),
             mt_membership: top.mt_membership.get_mut(&level),
             mt2_reach_v6: top.mt2_reach_map_v6.get_mut(&level),
@@ -900,6 +932,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -931,6 +964,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -959,6 +993,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1015,6 +1050,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1092,6 +1128,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1120,6 +1157,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1194,6 +1232,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1224,6 +1263,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1347,6 +1387,7 @@ mod tests {
                 hostname: &mut Hostname::default(),
                 label_map: &mut IsisLabelMap::default(),
                 reach_v4: &mut ReachMapV4::default(),
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut ReachMapV6::default(),
                 mt_membership: &mut BTreeMap::new(),
                 mt2_reach_v6: &mut ReachMapV6::default(),
@@ -1427,6 +1468,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1456,6 +1498,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1516,6 +1559,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1547,6 +1591,7 @@ mod tests {
                 hostname: &mut hostname,
                 label_map: &mut label_map,
                 reach_v4: &mut reach_v4,
+                metric_style: MetricStyle::Wide,
                 reach_v6: &mut reach_v6,
                 mt_membership: &mut mt_membership,
                 mt2_reach_v6: &mut mt2_reach_v6,
@@ -1558,5 +1603,76 @@ mod tests {
             },
         );
         assert!(!peer_algos.contains_key(&peer));
+    }
+}
+
+#[cfg(test)]
+mod metric_style_tests {
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer};
+
+    /// A router's IPv4 prefixes are read as its LSPs arrive and leave,
+    /// from the TLVs the metric style reads: an LSP that lists them in
+    /// the old-style TLV 128 gives a router that reads wide metrics
+    /// none, and one that reads narrow metrics all of them — those of
+    /// the fragments still here, when one is removed.
+    #[tokio::test]
+    async fn an_arriving_lsp_is_read_under_the_metric_style() {
+        let peer = IsisSysId {
+            id: [0, 0, 0, 0, 0, 9],
+        };
+        let fragment = |n: u8| IsisLsp {
+            lsp_id: IsisLspId::new(peer, 0, n),
+            hold_time: 1200,
+            seq_number: 1,
+            tlvs: vec![IsisTlv::IpIntReach(IsisTlvIpIntReach {
+                entries: vec![IsisTlvIpReachEntry::new(
+                    format!("192.0.{n}.0/24").parse().unwrap(),
+                    20,
+                )],
+            })],
+            ..Default::default()
+        };
+        for (style, read) in [
+            (MetricStyle::Wide, [vec![], vec![]]),
+            (
+                MetricStyle::Narrow,
+                [vec!["192.0.0.0/24", "192.0.1.0/24"], vec!["192.0.1.0/24"]],
+            ),
+        ] {
+            let mut isis = fresh_isis();
+            isis.config.metric_style = Some(style);
+            let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+            Box::leak(Box::new(prx));
+            isis.links.insert(
+                7,
+                IsisLink {
+                    ifindex: 7,
+                    ptx,
+                    read_task: tokio::spawn(async {}),
+                    flags: netlink_packet_route::link::LinkFlags::empty(),
+                    circuit_id: 0,
+                    config: LinkConfig::default(),
+                    state: LinkState::default(),
+                    timer: LinkTimer::default(),
+                },
+            );
+            let prefixes = |isis: &crate::isis::Isis| -> Vec<String> {
+                isis.reach_map
+                    .get(&Level::L2)
+                    .get(&Afi::Ip)
+                    .get(&peer)
+                    .map(|entries| entries.iter().map(|e| e.prefix.to_string()).collect())
+                    .unwrap_or_default()
+            };
+            for n in [0, 1] {
+                let mut top = isis.link_top(7).unwrap();
+                insert_lsp(&mut top, Level::L2, fragment(n), Vec::new());
+            }
+            assert_eq!(prefixes(&isis), read[0], "{style}: both fragments");
+            remove_lsp(&mut isis.top(), Level::L2, IsisLspId::new(peer, 0, 0));
+            assert_eq!(prefixes(&isis), read[1], "{style}: one removed");
+        }
     }
 }

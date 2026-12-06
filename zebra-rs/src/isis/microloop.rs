@@ -752,6 +752,7 @@ mod tests {
             prefix_sid: None,
             no_php: false,
             dest_vertex: Some(1),
+            external: false,
             backup_as_primary: false,
         }
     }

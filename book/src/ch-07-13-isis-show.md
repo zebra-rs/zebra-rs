@@ -40,7 +40,8 @@ for the operational digest.
 
 ### `show isis summary`
 
-The LSP buffer size this router originates with, the L1 area-password
+The LSP buffer size this router originates with, its
+[metric style](ch-07-14-isis-metric-style.md), the L1 area-password
 and L2 domain-password authentication (each only when set, with
 `, send-only` when so configured), and the configured SRv6 locator's
 status (only when a locator is configured).
@@ -48,7 +49,22 @@ status (only when a locator is configured).
 ```
 r1> show isis summary
 LSP MTU: 1492 bytes
+Metric style: wide
 Domain-password (L2): mode md5, key-id 1
+```
+
+Two warnings can follow `Metric style:`. The first lists what is
+configured and has no TLV under `metric-style narrow` (Segment Routing,
+Flexible Algorithm, TI-LFA, Area Proxy). The second lists, per level,
+the routers whose neighbours and IPv4 prefixes this router does not
+use, because they advertise them only in the metric style it does not
+read:
+
+```
+t1> show isis summary
+LSP MTU: 1492 bytes
+Metric style: narrow
+  Warning: L2 routers whose neighbours and IPv4 prefixes are not used (they advertise wide metrics only): t3
 ```
 
 With an SRv6 locator, a table follows:
@@ -62,9 +78,12 @@ LOC_N1               2001:db8:a:1::/64        Classic  Up
 
 An unresolved locator shows `Down` with an empty prefix and behavior.
 
-JSON: `{ lsp_mtu, area_password, domain_password, srv6_locator }`. The
-passwords are `{ mode, key_id, send_only }` and the locator is
-`{ name, prefix, behavior, status }`, each `null` when not configured.
+JSON: `{ lsp_mtu, metric_style, area_password, domain_password,
+srv6_locator }`. The passwords are `{ mode, key_id, send_only }` and the
+locator is `{ name, prefix, behavior, status }`, each `null` when not
+configured. The warnings are `metric_style_needs_wide`, an array of the
+configured features, and `metric_style_unused_routers`, an array of
+`{ level, system_id, hostname }`; each is left out when empty.
 
 ### `show isis hostname`
 
@@ -162,6 +181,10 @@ Interface: r2-r4, State: Up, Active, Circuit Id: 0x04
     Adjacency: Up 0000.0000.0004.02
 ```
 
+Under [`metric-style narrow` or `transition`](ch-07-14-isis-metric-style.md)
+a metric above 63 is advertised as 63, and the line shows both:
+`Metric: 100 (advertised as 63, metric-style narrow)`.
+
 Each level block then dumps the last Hello sent on the circuit. A
 `Hello Authentication:` block (mode, key ID, send-only, and the
 tx-signed / rx-good / rx-bad / rx-no-auth counters) follows when hello
@@ -177,7 +200,8 @@ level_1_info, level_2_info, authentication, ip_prefixes,
 ipv6_link_locals, ipv6_prefixes }`, leaving out what does not apply.
 The level blocks are `{ metric, active_neighbors, hello_interval,
 holddown_count, padding, csnp_interval, psnp_interval, lan_priority,
-dis, adjacency }`.
+dis, adjacency }`, with `advertised_metric` when the metric style
+advertises another metric than the configured one.
 
 ### `show isis dis statistics` / `show isis dis history`
 
@@ -275,10 +299,12 @@ in the old-style TLVs: IS Reachability (2), IP Internal Reachability
 
 `External Metric` is the I/E bit: the metric is of the external type,
 which does not compare with an internal one. `Down` is the up/down bit
-of RFC 5302: the prefix was passed from level 2 into level 1. These
-TLVs are shown only. zebra-rs sends wide metrics (TLVs 22 and 135) and
-computes routes from them, so a router that sends only the old-style
-TLVs contributes no routes.
+of RFC 5302: the prefix was passed from level 2 into level 1. Whether
+zebra-rs sends these TLVs and computes routes from them is the router's
+[`metric-style`](ch-07-14-isis-metric-style.md). By default it is
+`wide`: the router sends TLVs 22 and 135 and computes routes from
+those, and a router that sends only the old-style TLVs contributes no
+routes.
 
 JSON: `{ level_1, level_2 }`, arrays of `{ lsp_id, system_id,
 originated, pdu_len, seq_number, checksum, holdtime, att_bit, p_bit,
@@ -351,6 +377,16 @@ IS-IS L2 IPv6 routing table:
  Prefix                 Metric  Interface  Nexthop                    Label(s)
  -----------------------------------------------------------------------------
 ```
+
+The `Type` column follows the router's
+[`metric-style`](ch-07-14-isis-metric-style.md). Under `wide` and
+`transition` a router, a pseudonode and a prefix are `TE-IS`,
+`pseudo_TE-IS` and `IP TE`. Under `narrow` the tree is one of old-style
+TLVs alone, and they are `IS`, `pseudo_IS` and `IP internal`. `IP
+external` is a prefix of the old-style TLV 130 with an external metric,
+under `narrow` and `transition`: its metric is the path's, plus 64, plus
+the one advertised. This router's own prefixes are `IP internal`, at
+metric 0.
 
 `detail` leaves out the SPF trees and lists each route with its next
 hops, the neighbor's SRGB base and the Prefix-SID label:

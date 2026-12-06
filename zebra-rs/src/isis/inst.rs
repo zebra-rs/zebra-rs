@@ -31,7 +31,7 @@ use crate::{
 
 use super::config::{IsisConfig, MtId};
 use super::flood;
-use super::graph::{LspMap, ReachMapV4, ReachMapV6, ReachTopology};
+use super::graph::{LspMap, ReachMapV4, ReachMapV6};
 use super::ifsm::{csnp_timer, has_level};
 use super::link::{Afis, CircuitIdMap, IsisLinks, LinkTop};
 use super::lsdb::insert_self_originate;
@@ -2981,22 +2981,19 @@ impl Isis {
         // path re-fires it when a peer echoes a higher seq — without this
         // guard each trigger would bump the sequence and re-flood, and the
         // reflected bump would loop the sequence unbounded. A pseudonode
-        // LSP carries only ExtIsReach (TLV 22), so comparing the
-        // neighbor-id set is exact and ignores auth/other TLVs. `base =
-        // Some` means we must reclaim ownership above a reflected seq, so
-        // originate regardless.
+        // LSP carries only its members, in TLV 22, in the old-style TLV 2
+        // or in both as the metric style has it, so comparing the members
+        // each TLV lists is exact and ignores auth/other TLVs — and a
+        // change of metric style, which moves the same members to another
+        // TLV, is a change. `base = Some` means we must reclaim ownership
+        // above a reflected seq, so originate regardless.
         if base.is_none() {
-            let members = |lsp: &IsisLsp| -> std::collections::BTreeSet<IsisNeighborId> {
-                ReachTopology::Base
-                    .entries(lsp)
-                    .map(|e| e.neighbor_id)
-                    .collect()
-            };
-            let new_members: std::collections::BTreeSet<IsisNeighborId> =
-                fragments.iter().flat_map(&members).collect();
+            let members = super::lsp::pseudonode_members;
+            let new_members: std::collections::BTreeSet<_> =
+                fragments.iter().flat_map(members).collect();
             let self_sys = top.config.net.sys_id();
             let pseudo_id = neighbor_id.pseudo_id();
-            let cur_members: std::collections::BTreeSet<IsisNeighborId> = top
+            let cur_members: std::collections::BTreeSet<_> = top
                 .lsdb
                 .get(&level)
                 .iter()
@@ -5313,6 +5310,444 @@ mod parallel_link_graph_tests {
         for (name, g) in [("base", base), ("mt2", mt2)] {
             let (_, first_hops) = edges_and_first_hops(g);
             assert_eq!(first_hops, BTreeSet::from([7, 8]), "{name}: ECMP");
+        }
+    }
+}
+
+#[cfg(test)]
+mod metric_style_tests {
+    use std::collections::BTreeSet;
+
+    use super::commit_and_microloop_gate_tests::fresh_isis;
+    use super::*;
+    use crate::isis::config::{
+        IsisRedistAfi, IsisRedistMetricType, IsisRedistSource, IsisRedistribute, MetricStyle,
+    };
+    use crate::isis::graph::graph;
+    use crate::isis::link::{
+        DisStatus, IsisLink, LinkConfig, LinkState, LinkTimer, LinkV4Addr, NetworkType,
+    };
+    use crate::isis::lsdb::Lsa;
+    use crate::isis::lsp::{dis_generate, lsp_generate, pseudonode_members};
+    use crate::isis::neigh::Neighbor;
+    use crate::isis::nfsm::NfsmState;
+    use crate::spf::SpfOpt;
+
+    const STYLES: [MetricStyle; 3] = [
+        MetricStyle::Wide,
+        MetricStyle::Narrow,
+        MetricStyle::Transition,
+    ];
+
+    fn sys(n: u8) -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        }
+    }
+
+    fn link(ifindex: u32) -> IsisLink {
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        let mut link = IsisLink {
+            ifindex,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: netlink_packet_route::link::LinkFlags::empty(),
+            circuit_id: 0,
+            config: LinkConfig::default(),
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        };
+        link.state.set_level(IsLevel::L1L2);
+        link
+    }
+
+    /// Our router with two point-to-point links to one peer — interface 7
+    /// at metric 10 and interface 8 at metric 100, which an old-style TLV
+    /// has no room for — a `network` statement, and a static route it
+    /// redistributes at metric 200 with an external metric type.
+    fn router(style: MetricStyle) -> Isis {
+        let mut isis = fresh_isis();
+        isis.config.metric_style = Some(style);
+        let to_peer = IsisNeighborId::from_sys_id(&sys(9), 0);
+        for (ifindex, metric, addr) in [(7, 10, "10.0.7.1/24"), (8, 100, "10.0.8.1/24")] {
+            let mut link = link(ifindex);
+            *link.state.adj.get_mut(&Level::L2) = Some((to_peer, None));
+            link.config.metric = Some(metric);
+            link.config.enable.v4 = true;
+            link.state.v4addr.push(LinkV4Addr {
+                prefix: addr.parse().unwrap(),
+                secondary: false,
+            });
+            link.config.enable.v6 = true;
+            link.state
+                .v6addr
+                .push(format!("2001:db8:{ifindex}::1/64").parse().unwrap());
+            isis.links.insert(ifindex, link);
+        }
+        isis.config
+            .networks_v4
+            .insert("192.0.2.0/24".parse().unwrap());
+        isis.config.redistribute.insert(
+            (IsisRedistAfi::Ipv4, IsisRedistSource::Static),
+            IsisRedistribute {
+                metric: Some(200),
+                metric_type: Some(IsisRedistMetricType::External),
+                ..Default::default()
+            },
+        );
+        let prefix: ipnet::Ipv4Net = "198.51.100.0/24".parse().unwrap();
+        isis.redist_v4.insert(
+            (crate::rib::RibType::Static, prefix),
+            crate::rib::RouteEntryV4 {
+                prefix,
+                nexthop: "10.0.7.2".parse().unwrap(),
+                subtype: crate::rib::RibSubType::Default,
+                metric: 0,
+                tag: 0,
+                ifindex: 7,
+            },
+        );
+        isis
+    }
+
+    /// What a router's LSPs list, TLV by TLV: its neighbours' metrics in
+    /// TLV 22 and in the old-style TLV 2, its IPv4 prefixes in TLV 135
+    /// and in the old-style TLVs 128 and 130 (those with the I/E bit),
+    /// and the metrics of its IPv6 prefixes in TLV 236.
+    #[derive(Debug, Default, PartialEq)]
+    struct Listed {
+        tlv_22: Vec<u32>,
+        tlv_2: Vec<u8>,
+        tlv_135: Vec<(String, u32)>,
+        tlv_128: Vec<(String, u8, bool)>,
+        tlv_130: Vec<(String, u8, bool)>,
+        tlv_236: Vec<u32>,
+    }
+
+    fn listed(lsps: &[IsisLsp]) -> Listed {
+        let old = |entries: &[IsisTlvIpReachEntry]| -> Vec<(String, u8, bool)> {
+            entries
+                .iter()
+                .map(|e| (e.prefix().unwrap().to_string(), e.metric, e.external))
+                .collect()
+        };
+        let mut out = Listed::default();
+        for tlv in lsps.iter().flat_map(|lsp| lsp.tlvs.iter()) {
+            match tlv {
+                IsisTlv::ExtIsReach(t) => out.tlv_22.extend(t.entries.iter().map(|e| e.metric)),
+                IsisTlv::IsReach(t) => out.tlv_2.extend(t.entries.iter().map(|e| e.metric)),
+                IsisTlv::ExtIpReach(t) => out
+                    .tlv_135
+                    .extend(t.entries.iter().map(|e| (e.prefix.to_string(), e.metric))),
+                IsisTlv::IpIntReach(t) => out.tlv_128.extend(old(&t.entries)),
+                IsisTlv::IpExtReach(t) => out.tlv_130.extend(old(&t.entries)),
+                IsisTlv::Ipv6Reach(t) => out.tlv_236.extend(t.entries.iter().map(|e| e.metric)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `wide` — the default — says a router's neighbours and prefixes in
+    /// TLVs 22 and 135 and in nothing else. `narrow` says them in the
+    /// old-style TLVs alone: its own prefixes in 128, those it
+    /// redistributes in 130, the one with room for the metric type. A
+    /// metric above 63 is said as 63. `transition` says both, at one
+    /// metric: a link that costs 100 to a router reading wide metrics and
+    /// 63 to one reading narrow is two topologies. A link's IPv6 prefix
+    /// (TLV 236, which has no old-style form and is sent under every
+    /// style) costs what the link does.
+    #[tokio::test]
+    async fn a_router_lsp_is_in_the_tlvs_of_its_metric_style() {
+        let wide = |a, b, c| {
+            vec![
+                ("10.0.7.0/24".to_string(), 10),
+                ("10.0.8.0/24".to_string(), a),
+                ("192.0.2.0/24".to_string(), b),
+                ("198.51.100.0/24".to_string(), c),
+            ]
+        };
+        let own = vec![
+            ("10.0.7.0/24".to_string(), 10, false),
+            ("10.0.8.0/24".to_string(), 63, false),
+            ("192.0.2.0/24".to_string(), 10, false),
+        ];
+        let redistributed = vec![("198.51.100.0/24".to_string(), 63, true)];
+
+        let mut isis = router(MetricStyle::Wide);
+        assert_eq!(isis.config.metric_style, Some(MetricStyle::Wide));
+        isis.config.metric_style = None;
+        assert_eq!(
+            listed(&lsp_generate(&mut isis.top(), Level::L2, None)),
+            Listed {
+                tlv_22: vec![10, 100],
+                tlv_135: wide(100, 10, 200),
+                tlv_236: vec![10, 100],
+                ..Default::default()
+            },
+            "wide, the default"
+        );
+
+        let mut isis = router(MetricStyle::Narrow);
+        assert_eq!(
+            listed(&lsp_generate(&mut isis.top(), Level::L2, None)),
+            Listed {
+                tlv_2: vec![10, 63],
+                tlv_128: own.clone(),
+                tlv_130: redistributed.clone(),
+                tlv_236: vec![10, 63],
+                ..Default::default()
+            },
+            "narrow"
+        );
+
+        let mut isis = router(MetricStyle::Transition);
+        assert_eq!(
+            listed(&lsp_generate(&mut isis.top(), Level::L2, None)),
+            Listed {
+                tlv_22: vec![10, 63],
+                tlv_2: vec![10, 63],
+                tlv_135: wide(63, 10, 63),
+                tlv_128: own,
+                tlv_130: redistributed,
+                tlv_236: vec![10, 63],
+            },
+            "transition"
+        );
+    }
+
+    /// An old-style TLV holds 23 neighbours or 21 prefixes, and the
+    /// codec emits no more of one than that: a router with more says
+    /// them in as many TLVs as it takes, and loses none.
+    #[tokio::test]
+    async fn old_style_tlvs_are_split_at_what_one_holds() {
+        let mut isis = fresh_isis();
+        isis.config.metric_style = Some(MetricStyle::Narrow);
+        for n in 0..50u8 {
+            isis.config
+                .networks_v4
+                .insert(format!("192.0.{n}.0/24").parse().unwrap());
+            let mut link = link(100 + u32::from(n));
+            *link.state.adj.get_mut(&Level::L2) =
+                Some((IsisNeighborId::from_sys_id(&sys(n + 1), 0), None));
+            isis.links.insert(link.ifindex, link);
+        }
+        let lsps = lsp_generate(&mut isis.top(), Level::L2, None);
+        let (mut neighbours, mut prefixes) = (0, 0);
+        for tlv in lsps.iter().flat_map(|lsp| lsp.tlvs.iter()) {
+            match tlv {
+                IsisTlv::IsReach(t) => {
+                    assert!(t.entries.len() <= IsisTlvIsReach::MAX_ENTRIES);
+                    neighbours += t.entries.len();
+                }
+                IsisTlv::IpIntReach(t) => {
+                    assert!(t.entries.len() <= IsisTlvIpIntReach::MAX_ENTRIES);
+                    prefixes += t.entries.len();
+                }
+                _ => {}
+            }
+        }
+        assert_eq!((neighbours, prefixes), (50, 50));
+        // And what was built is what is sent.
+        for lsp in &lsps {
+            let buf = crate::isis::lsp::lsp_emit(&mut lsp.clone(), Level::L2, None);
+            let (_, parsed) = isis_packet::parse(&buf).expect("our own LSP parses");
+            let IsisPdu::L2Lsp(parsed) = parsed.pdu else {
+                panic!("an L2 LSP");
+            };
+            assert_eq!(listed(&[parsed]), listed(std::slice::from_ref(lsp)));
+        }
+    }
+
+    /// The LAN whose DIS we are, with one neighbour up on it.
+    fn lan(style: MetricStyle) -> (Isis, IsisNeighborId) {
+        let mut isis = fresh_isis();
+        isis.config.metric_style = Some(style);
+        let pseudonode = IsisNeighborId::from_sys_id(&isis.config.net.sys_id(), 1);
+        let mut link = link(7);
+        *link.state.adj.get_mut(&Level::L2) = Some((pseudonode, None));
+        *link.state.dis_status.get_mut(&Level::L2) = DisStatus::Myself;
+        let mut nbr = Neighbor::new(isis.tx.clone(), 7, NetworkType::Lan, sys(9), None);
+        nbr.state = NfsmState::Up;
+        link.state.nbrs.get_mut(&Level::L2).insert(sys(9), nbr);
+        isis.links.insert(7, link);
+        (isis, pseudonode)
+    }
+
+    /// A pseudonode LSP is the list of the LAN's members and nothing
+    /// else. A router that computes from narrow metrics finds them in TLV
+    /// 2 alone, so the DIS says them where its metric style says a
+    /// router's neighbours — and an LSP that lists the same members in
+    /// another TLV is another LSP: the origination that follows a change
+    /// of style must not be taken for one that changes nothing.
+    #[tokio::test]
+    async fn a_pseudonode_lsp_lists_its_members_in_the_tlvs_of_its_metric_style() {
+        let mut said = Vec::new();
+        for style in STYLES {
+            let (mut isis, _) = lan(style);
+            let own = isis.config.net.sys_id();
+            let lsps = dis_generate(&mut isis.top(), Level::L2, 7, None);
+            let members: Vec<(u8, IsisSysId)> = lsps
+                .iter()
+                .flat_map(pseudonode_members)
+                .map(|(code, neighbor_id)| (code, neighbor_id.sys_id()))
+                .collect();
+            let expected: Vec<(u8, IsisSysId)> = match style {
+                MetricStyle::Wide => vec![(22, own), (22, sys(9))],
+                MetricStyle::Narrow => vec![(2, own), (2, sys(9))],
+                MetricStyle::Transition => vec![(22, own), (22, sys(9)), (2, own), (2, sys(9))],
+            };
+            assert_eq!(members, expected, "{style}");
+            said.push(members);
+        }
+        assert!(said[0] != said[1] && said[1] != said[2] && said[0] != said[2]);
+    }
+
+    /// Our own LSP as the LSDB has it under `style`, listing the peer
+    /// once for each of `order`'s interfaces, and the peer's, listing us.
+    fn parallel(style: MetricStyle, order: [u32; 2]) -> Isis {
+        let mut isis = router(style);
+        let own = isis.config.net.sys_id();
+        let metric = |ifindex: &u32| -> u32 {
+            style.advertised(isis.links.get(ifindex).unwrap().config.metric())
+        };
+        let reach = |to: IsisSysId, metrics: Vec<u32>| -> Vec<IsisTlv> {
+            let to = IsisNeighborId::from_sys_id(&to, 0);
+            let mut tlvs = Vec::new();
+            if style.sends_wide() {
+                tlvs.push(IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+                    entries: metrics
+                        .iter()
+                        .map(|metric| IsisTlvExtIsReachEntry {
+                            neighbor_id: to,
+                            metric: *metric,
+                            subs: Vec::new(),
+                        })
+                        .collect(),
+                }));
+            }
+            if style.sends_narrow() {
+                tlvs.push(IsisTlv::IsReach(IsisTlvIsReach {
+                    virtual_flag: 0,
+                    entries: metrics
+                        .iter()
+                        .map(|metric| IsisTlvIsReachEntry::new(to, *metric as u8))
+                        .collect(),
+                }));
+            }
+            tlvs
+        };
+        let lsps = [
+            (own, true, reach(sys(9), order.iter().map(metric).collect())),
+            (sys(9), false, reach(own, vec![metric(&7), metric(&8)])),
+        ];
+        for (sys_id, originated, tlvs) in lsps {
+            let lsp = IsisLsp {
+                lsp_id: IsisLspId::new(sys_id, 0, 0),
+                hold_time: 1200,
+                tlvs,
+                ..Default::default()
+            };
+            let mut lsa = Lsa::new(lsp);
+            lsa.originated = originated;
+            isis.lsdb
+                .get_mut(&Level::L2)
+                .map
+                .insert(lsa.lsp.lsp_id, lsa);
+        }
+        isis
+    }
+
+    /// A LAN's members are listed once, by its pseudonode, in the base
+    /// topology, and the IPv6 multi-topology graph takes them from
+    /// there: from TLV 2 when that is where the metric style reads a
+    /// router's neighbours. Read from TLV 22 whatever the style, a LAN
+    /// whose DIS sends narrow metrics has no member in MT 2, and no IPv6
+    /// route crosses it.
+    #[tokio::test]
+    async fn mt2_reads_a_lans_members_where_the_metric_style_does() {
+        use crate::isis::graph::graph_mt2;
+        for style in STYLES {
+            let mut isis = fresh_isis();
+            isis.config.metric_style = Some(style);
+            let own = isis.config.net.sys_id();
+            let lan = IsisNeighborId::from_sys_id(&sys(9), 1);
+            let mt2 = |to: IsisNeighborId| {
+                IsisTlv::MtIsReach(IsisTlvMtIsReach {
+                    mt: MultiTopologyId::from(MtId::Ipv6Unicast.wire_id()),
+                    entries: vec![IsisTlvExtIsReachEntry {
+                        neighbor_id: to,
+                        metric: 10,
+                        subs: Vec::new(),
+                    }],
+                })
+            };
+            let members = IsisTlv::IsReach(IsisTlvIsReach {
+                virtual_flag: 0,
+                entries: vec![
+                    IsisTlvIsReachEntry::new(IsisNeighborId::from_sys_id(&sys(9), 0), 0),
+                    IsisTlvIsReachEntry::new(IsisNeighborId::from_sys_id(&own, 0), 0),
+                ],
+            });
+            let lsps = [
+                (IsisLspId::new(own, 0, 0), true, vec![mt2(lan)]),
+                (IsisLspId::new(sys(9), 0, 0), false, vec![mt2(lan)]),
+                (IsisLspId::from_neighbor_id(lan, 0), false, vec![members]),
+            ];
+            for (lsp_id, originated, tlvs) in lsps {
+                let lsp = IsisLsp {
+                    lsp_id,
+                    hold_time: 1200,
+                    tlvs,
+                    ..Default::default()
+                };
+                let mut lsa = Lsa::new(lsp);
+                lsa.originated = originated;
+                isis.lsdb.get_mut(&Level::L2).map.insert(lsp_id, lsa);
+            }
+            for sys_id in [own, sys(9)] {
+                isis.mt_membership
+                    .get_mut(&Level::L2)
+                    .insert(sys_id, BTreeSet::from([MtId::Ipv6Unicast]));
+            }
+            let (graph, _, _) = graph_mt2(&mut isis.top(), Level::L2);
+            let pseudonode = isis.lsp_map.get_mut(&Level::L2).get(&lan);
+            let members = graph[&pseudonode].olinks.len();
+            assert_eq!(members, if style.uses_narrow() { 2 } else { 0 }, "{style}");
+        }
+    }
+
+    /// One of our own entries is paired with the interface that has its
+    /// metric. Under `narrow` and `transition` the metric an entry has is
+    /// the one the style advertises — 63 for the interface configured at
+    /// 100 — so the pairing compares with that: against the configured
+    /// one no interface matches, the entry takes whichever is free, and
+    /// the cheaper link is installed through the dearer interface.
+    #[tokio::test]
+    async fn our_own_links_are_paired_by_the_metric_the_style_advertises() {
+        for style in STYLES {
+            let dear = style.advertised(100);
+            for order in [[7, 8], [8, 7]] {
+                let mut isis = parallel(style, order);
+                let (graph, source, _) = graph(&mut isis.top(), Level::L2);
+                let source = source.expect("our router");
+                let olinks = &graph[&source].olinks;
+                let edges: BTreeSet<(u32, u32)> =
+                    olinks.iter().map(|l| (l.cost, l.link_id)).collect();
+                assert_eq!(
+                    edges,
+                    BTreeSet::from([(10, 7), (dear, 8)]),
+                    "{style} {order:?}"
+                );
+                let tree = crate::spf::spf(&graph, source, &SpfOpt::full_path());
+                let first_hops: BTreeSet<u32> = tree[&olinks[0].to]
+                    .first_hop_links
+                    .iter()
+                    .map(|(_, link_id)| *link_id)
+                    .collect();
+                assert_eq!(first_hops, BTreeSet::from([7]), "{style} {order:?}");
+            }
         }
     }
 }

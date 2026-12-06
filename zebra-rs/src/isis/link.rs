@@ -21,8 +21,8 @@ use crate::rib::link::LinkAddr;
 use crate::rib::{Link, LinkFlagsExt, MacAddr};
 
 use super::config::{
-    self, IsisAuthConfig, IsisConfig, MtId, auth_set_key_id, auth_set_password, auth_set_send_only,
-    auth_set_type,
+    self, IsisAuthConfig, IsisConfig, MetricStyle, MtId, auth_set_key_id, auth_set_password,
+    auth_set_send_only, auth_set_type,
 };
 use super::graph::{ReachMapV4, ReachMapV6};
 use super::ifsm::{self, has_level};
@@ -2524,6 +2524,10 @@ struct InterfaceDetailJson {
 #[derive(Serialize)]
 struct LevelInfo {
     metric: u32,
+    /// The metric as the metric style advertises it, when that is not
+    /// the configured one: an old-style TLV has six bits for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    advertised_metric: Option<u32>,
     active_neighbors: u32,
     hello_interval: u64,
     holddown_count: u32,
@@ -2604,11 +2608,27 @@ fn padding_column(config: &LinkConfig) -> String {
     }
 }
 
-pub fn show_detail_entry(buf: &mut String, link: &IsisLink, level: Level) -> std::fmt::Result {
+/// The metric a link is advertised at, when the metric style advertises
+/// another than the configured one.
+fn advertised_metric(link: &IsisLink, style: MetricStyle) -> Option<u32> {
+    let advertised = style.advertised(link.config.metric());
+    (advertised != link.config.metric()).then_some(advertised)
+}
+
+pub fn show_detail_entry(
+    buf: &mut String,
+    link: &IsisLink,
+    level: Level,
+    style: MetricStyle,
+) -> std::fmt::Result {
+    let advertised = advertised_metric(link, style)
+        .map(|metric| format!(" (advertised as {metric}, metric-style {style})"))
+        .unwrap_or_default();
     writeln!(
         buf,
-        "    Metric: {}, Active neighbors: {}",
+        "    Metric: {}{}, Active neighbors: {}",
         link.config.metric(),
+        advertised,
         link.state.nbrs_up.get(&level)
     )?;
     let padding = padding_column(&link.config);
@@ -2642,11 +2662,12 @@ pub fn show_detail_entry(buf: &mut String, link: &IsisLink, level: Level) -> std
     Ok(())
 }
 
-fn build_level_info(link: &IsisLink, level: Level) -> LevelInfo {
+fn build_level_info(link: &IsisLink, level: Level, style: MetricStyle) -> LevelInfo {
     let padding = padding_column(&link.config);
 
     LevelInfo {
         metric: link.config.metric(),
+        advertised_metric: advertised_metric(link, style),
         active_neighbors: *link.state.nbrs_up.get(&level),
         hello_interval: link.config.hello_interval(),
         holddown_count: link.config.holddown_count(),
@@ -2664,6 +2685,7 @@ pub fn show_detail(
     _args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
+    let style = isis.config.metric_style();
     if json {
         // JSON output
         let mut interfaces = Vec::new();
@@ -2706,10 +2728,10 @@ pub fn show_detail(
                 };
 
                 if has_level(link.state.level(), Level::L1) {
-                    interface_detail.level_1_info = Some(build_level_info(link, Level::L1));
+                    interface_detail.level_1_info = Some(build_level_info(link, Level::L1, style));
                 }
                 if has_level(link.state.level(), Level::L2) {
-                    interface_detail.level_2_info = Some(build_level_info(link, Level::L2));
+                    interface_detail.level_2_info = Some(build_level_info(link, Level::L2, style));
                 }
 
                 interfaces.push(interface_detail);
@@ -2755,11 +2777,11 @@ pub fn show_detail(
                 }
                 if has_level(link.state.level(), Level::L1) {
                     writeln!(buf, "  Level-1 Information:")?;
-                    show_detail_entry(&mut buf, link, Level::L1)?;
+                    show_detail_entry(&mut buf, link, Level::L1, style)?;
                 }
                 if has_level(link.state.level(), Level::L2) {
                     writeln!(buf, "  Level-2 Information:")?;
-                    show_detail_entry(&mut buf, link, Level::L2)?;
+                    show_detail_entry(&mut buf, link, Level::L2, style)?;
                 }
                 // Hello authentication block. Empty string when no
                 // auth is configured so the block disappears

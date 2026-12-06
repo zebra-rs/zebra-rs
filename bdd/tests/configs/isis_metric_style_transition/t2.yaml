@@ -1,0 +1,30 @@
+# t2 — `metric-style transition`: it says its neighbours and prefixes in
+# both styles and reads both, so it reaches the narrow router on one side
+# and the wide one on the other.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.92.2/32
+- if-name: t2-t1
+  ipv4:
+    address: 192.168.92.2/30
+- if-name: vt2ns
+  ipv4:
+    address: 192.168.93.2/24
+router:
+  isis:
+    net: 49.0092.0000.0000.0002.00
+    hostname: t2
+    is-type: level-2-only
+    metric-style: transition
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: t2-t1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+    - if-name: vt2ns
+      ipv4:
+        enabled: true

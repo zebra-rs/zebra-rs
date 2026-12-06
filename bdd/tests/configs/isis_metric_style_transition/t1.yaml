@@ -1,0 +1,23 @@
+# t1 — starts at `metric-style narrow`: the router of the domain that has
+# not been moved to wide metrics yet.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.92.1/32
+- if-name: t1-t2
+  ipv4:
+    address: 192.168.92.1/30
+router:
+  isis:
+    net: 49.0092.0000.0000.0001.00
+    hostname: t1
+    is-type: level-2-only
+    metric-style: narrow
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: t1-t2
+      network-type: point-to-point
+      ipv4:
+        enabled: true
