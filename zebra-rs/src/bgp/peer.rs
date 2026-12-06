@@ -1233,6 +1233,16 @@ pub struct Peer {
     /// the interface the neighbor resolves to, and with it the
     /// single-hop BFD key, does not move with the BGP state.
     pub session_local_addr: Option<SocketAddr>,
+    /// Whether the kernel chose [`Self::session_local_addr`]: the
+    /// connection was dialed, and no `update-source` named its source.
+    /// Such an address is on the interface the route to the neighbor
+    /// leaves on. Any other was chosen by an operator, ours
+    /// (`update-source`) or the neighbor's (an accepted connection
+    /// arrives on the address the neighbor was told to dial), and may
+    /// be on any interface. Recorded with the address
+    /// ([`Self::keep_session_local_addr`]) and read with it
+    /// ([`Self::resolve_session_ifindex`]).
+    pub session_local_routed: bool,
     /// Pending session-down cause, parked by the initiator right
     /// before it sends `Event::Stop` (fast-external-failover,
     /// BFD-down, `clear … hard`). Consumed (`take`) by [`fsm`] when
@@ -1537,6 +1547,7 @@ impl Peer {
             shared_network: true,
             session_ifindex: None,
             session_local_addr: None,
+            session_local_routed: false,
             down_reason: None,
             last_reset: None,
             otc_role_mismatch: None,
@@ -1886,6 +1897,17 @@ impl Peer {
     /// [`Self::session_ifindex`] when the session establishes (FRR
     /// caches `peer->nexthop.ifp` the same way).
     ///
+    /// The local address comes before the peer address only when the
+    /// kernel chose it ([`Self::session_local_routed`]): it is then on
+    /// the interface the route to the neighbor leaves on, which is why
+    /// it names the link. One an operator chose is on the interface it
+    /// is configured on, and that need not be the link: a neighbor on
+    /// one link, sourced from the address of another (`update-source`,
+    /// or the address the neighbor dials), is still reached over its
+    /// own. For such a session the subnet covering the peer address is
+    /// asked first, and the local address only for a neighbor on no
+    /// connected network, where it is all there is to go by.
+    ///
     /// Not `param.local_addr`: that is written by every connection,
     /// also one that never establishes, e.g. a dial sourced from
     /// another interface while the link was down, which must not move
@@ -1912,17 +1934,30 @@ impl Peer {
             // v6 link-local numbered peer
             return Some(scope);
         }
-        if let Some(local) = self.session_local_addr {
-            if let std::net::SocketAddr::V6(v6) = local
-                && v6.scope_id() != 0
-            {
-                return Some(v6.scope_id());
-            }
-            if let Some(ifindex) = subnets.ifindex_for(local.ip()) {
-                return Some(ifindex);
-            }
+        let local = self.session_local_addr;
+        if let Some(std::net::SocketAddr::V6(v6)) = local
+            && v6.scope_id() != 0
+        {
+            return Some(v6.scope_id());
         }
-        subnets.ifindex_for(self.address)
+        let of_local = || local.and_then(|local| subnets.ifindex_for(local.ip()));
+        let of_peer = || subnets.ifindex_for(self.address);
+        if self.session_local_routed {
+            of_local().or_else(of_peer)
+        } else {
+            of_peer().or_else(of_local)
+        }
+    }
+
+    /// The connection the peer has now is the session's: keep its local
+    /// address ([`Self::session_local_addr`]) and whether the kernel
+    /// chose it ([`Self::session_local_routed`]). For the owning
+    /// instance on the transition into Established, and for the accept
+    /// that creates a dynamic neighbor.
+    pub fn keep_session_local_addr(&mut self) {
+        self.session_local_addr = self.param.local_addr;
+        self.session_local_routed = self.primary_role == Some(Role::Active)
+            && self.config.transport.update_source.is_none();
     }
 
     /// The interface a link-local next-hop from this peer is on: the link
@@ -4547,11 +4582,14 @@ pub(super) fn try_dynamic_accept(
     let rest = handle_peer_connection(&mut bgp.peers, peer_addr, None, stream);
 
     // This connection is the only one the peer has, and the peer goes
-    // with it: its local address names the interface the session
-    // arrived on from the start, where a static neighbor waits for
-    // Established (`Peer::session_local_addr`).
+    // with it: its local address is the session's from the start,
+    // where a static neighbor waits for Established
+    // (`Peer::session_local_addr`). It is the address the neighbor
+    // dialed, so it names the interface of a neighbor on no connected
+    // network, and the neighbor's own subnet does of one that is on
+    // one (`Peer::resolve_session_ifindex`).
     if let Some(peer) = bgp.peers.get_mut(&peer_addr) {
-        peer.session_local_addr = peer.param.local_addr;
+        peer.keep_session_local_addr();
     }
 
     // Attach BFD the way a config commit does for a static neighbor. A

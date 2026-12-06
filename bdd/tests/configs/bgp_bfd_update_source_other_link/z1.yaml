@@ -1,0 +1,27 @@
+# z1: eBGP to z2 (10.1.0.2, on e1), sourced from 10.2.0.1, which is the
+# address of e2, another link. `bfd enabled true` puts a single-hop BFD
+# session beside the BGP session. The neighbor is on e1 whatever the
+# session is sourced from.
+interface:
+- if-name: e1
+  ipv4:
+    address: 10.1.0.1/30
+- if-name: e2
+  ipv4:
+    address: 10.2.0.1/30
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    neighbor:
+    - remote-address: 10.1.0.2
+      remote-as: 65002
+      timers: {connect-retry-time: 3}
+      enabled: true
+      update-source: 10.2.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      bfd:
+        enabled: true

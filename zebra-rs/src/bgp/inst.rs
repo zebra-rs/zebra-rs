@@ -2815,7 +2815,7 @@ impl Bgp {
                     let subnets = &self.connected_subnets;
                     if let Some(peer) = self.peers.get_mut_by_idx(ident) {
                         if became_established {
-                            peer.session_local_addr = peer.param.local_addr;
+                            peer.keep_session_local_addr();
                             peer.session_ifindex = peer.resolve_session_ifindex(subnets);
                         } else if !peer.state.is_established() {
                             peer.session_ifindex = None;
