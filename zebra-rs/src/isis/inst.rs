@@ -31,7 +31,7 @@ use crate::{
 
 use super::config::{IsisConfig, MtId};
 use super::flood;
-use super::graph::{LspMap, ReachMapV4, ReachMapV6};
+use super::graph::{LspMap, ReachMapV4, ReachMapV6, ReachTopology};
 use super::ifsm::{csnp_timer, has_level};
 use super::link::{Afis, CircuitIdMap, IsisLinks, LinkTop};
 use super::lsdb::insert_self_originate;
@@ -2987,13 +2987,9 @@ impl Isis {
         // originate regardless.
         if base.is_none() {
             let members = |lsp: &IsisLsp| -> std::collections::BTreeSet<IsisNeighborId> {
-                lsp.tlvs
-                    .iter()
-                    .filter_map(|t| match t {
-                        IsisTlv::ExtIsReach(r) => Some(r.entries.iter().map(|e| e.neighbor_id)),
-                        _ => None,
-                    })
-                    .flatten()
+                ReachTopology::Base
+                    .entries(lsp)
+                    .map(|e| e.neighbor_id)
                     .collect()
             };
             let new_members: std::collections::BTreeSet<IsisNeighborId> =

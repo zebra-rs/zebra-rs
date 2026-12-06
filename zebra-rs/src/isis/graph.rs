@@ -209,17 +209,13 @@ pub fn graph(
                 continue;
             }
             let from_id = top.lsp_map.get_mut(&level).get(neighbor_id);
-            for tlv in &lsp.tlvs {
-                if let IsisTlv::ExtIsReach(ext_reach) = tlv {
-                    for entry in &ext_reach.entries {
-                        let to_sys = entry.neighbor_id.sys_id();
-                        if !inside.contains(&to_sys) && to_sys != *proxy_id {
-                            boundary_rev
-                                .entry(entry.neighbor_id)
-                                .or_default()
-                                .push(from_id);
-                        }
-                    }
+            for entry in ReachTopology::Base.entries(lsp) {
+                let to_sys = entry.neighbor_id.sys_id();
+                if !inside.contains(&to_sys) && to_sys != *proxy_id {
+                    boundary_rev
+                        .entry(entry.neighbor_id)
+                        .or_default()
+                        .push(from_id);
                 }
             }
         }
@@ -236,67 +232,61 @@ pub fn graph(
         // rib-builder only consumes first_hop_links anyway.
         let own_router_lsp = *is_originated && !lsp.lsp_id.is_pseudo();
 
-        let mut position = 0;
-        for tlv in &lsp.tlvs {
-            if let IsisTlv::ExtIsReach(ext_reach) = tlv {
-                for entry in &ext_reach.entries {
-                    let entry_key = (lsp.lsp_id, position);
-                    position += 1;
-                    let neighbor_lsp_id: IsisLspId = entry.neighbor_id.into();
+        for (position, entry) in ReachTopology::Base.entries(lsp).enumerate() {
+            let entry_key = (lsp.lsp_id, position);
+            let neighbor_lsp_id: IsisLspId = entry.neighbor_id.into();
 
-                    // RFC 9666 §3.2: classify the edge and resolve
-                    // proxy-pointing adjacencies.
-                    let mut metric = entry.metric;
-                    if let Some((inside, proxy_id)) = proxy_ctx.as_ref() {
-                        if entry.neighbor_id.sys_id() == *proxy_id {
-                            // An outside router's adjacency toward the
-                            // proxy: materialize an inter-area edge to
-                            // every Inside Edge Router advertising this
-                            // outside router, restoring two-way
-                            // connectivity for the inside SPF.
-                            let cost = super::area_proxy::encode_inter_metric(entry.metric);
-                            for &edge_id in boundary_rev.get(neighbor_id).into_iter().flatten() {
-                                let link = spf::Link::with_id(node_id, edge_id, cost, 0);
-                                if let Some(from) = graph.get_mut(&node_id) {
-                                    from.olinks.push(link.clone());
-                                }
-                                if let Some(to) = graph.get_mut(&edge_id) {
-                                    to.ilinks.push(link);
-                                }
-                            }
-                            continue;
+            // RFC 9666 §3.2: classify the edge and resolve
+            // proxy-pointing adjacencies.
+            let mut metric = entry.metric;
+            if let Some((inside, proxy_id)) = proxy_ctx.as_ref() {
+                if entry.neighbor_id.sys_id() == *proxy_id {
+                    // An outside router's adjacency toward the
+                    // proxy: materialize an inter-area edge to
+                    // every Inside Edge Router advertising this
+                    // outside router, restoring two-way
+                    // connectivity for the inside SPF.
+                    let cost = super::area_proxy::encode_inter_metric(entry.metric);
+                    for &edge_id in boundary_rev.get(neighbor_id).into_iter().flatten() {
+                        let link = spf::Link::with_id(node_id, edge_id, cost, 0);
+                        if let Some(from) = graph.get_mut(&node_id) {
+                            from.olinks.push(link.clone());
                         }
-                        let from_inside = inside.contains(&neighbor_id.sys_id());
-                        let to_inside = inside.contains(&entry.neighbor_id.sys_id());
-                        metric = if from_inside && to_inside {
-                            super::area_proxy::encode_intra_metric(metric)
-                        } else {
-                            super::area_proxy::encode_inter_metric(metric)
-                        };
+                        if let Some(to) = graph.get_mut(&edge_id) {
+                            to.ilinks.push(link);
+                        }
                     }
-
-                    if top.lsdb.get(&level).get(&neighbor_lsp_id).is_none() {
-                        continue;
-                    }
-                    let to_id = top
-                        .lsp_map
-                        .get_mut(&level)
-                        .get(&neighbor_lsp_id.neighbor_id());
-
-                    let link_id = if own_router_lsp {
-                        own_ifindex.get(&entry_key).copied().unwrap_or(0)
-                    } else {
-                        0
-                    };
-
-                    let link = spf::Link::with_id(node_id, to_id, metric, link_id);
-                    if let Some(from_id) = graph.get_mut(&node_id) {
-                        from_id.olinks.push(link.clone());
-                    }
-                    if let Some(to_id) = graph.get_mut(&to_id) {
-                        to_id.ilinks.push(link);
-                    }
+                    continue;
                 }
+                let from_inside = inside.contains(&neighbor_id.sys_id());
+                let to_inside = inside.contains(&entry.neighbor_id.sys_id());
+                metric = if from_inside && to_inside {
+                    super::area_proxy::encode_intra_metric(metric)
+                } else {
+                    super::area_proxy::encode_inter_metric(metric)
+                };
+            }
+
+            if top.lsdb.get(&level).get(&neighbor_lsp_id).is_none() {
+                continue;
+            }
+            let to_id = top
+                .lsp_map
+                .get_mut(&level)
+                .get(&neighbor_lsp_id.neighbor_id());
+
+            let link_id = if own_router_lsp {
+                own_ifindex.get(&entry_key).copied().unwrap_or(0)
+            } else {
+                0
+            };
+
+            let link = spf::Link::with_id(node_id, to_id, metric, link_id);
+            if let Some(from_id) = graph.get_mut(&node_id) {
+                from_id.olinks.push(link.clone());
+            }
+            if let Some(to_id) = graph.get_mut(&to_id) {
+                to_id.ilinks.push(link);
             }
         }
     }
@@ -343,21 +333,17 @@ fn create_graph_vertex(
 
 /// Collect adjacency SIDs from our originated LSP
 fn collect_adjacency_sids(lsp: &IsisLsp, sids: &mut BTreeMap<u32, IsisSysId>) {
-    for tlv in &lsp.tlvs {
-        if let IsisTlv::ExtIsReach(ext_reach) = tlv {
-            for entry in &ext_reach.entries {
-                for sub in &entry.subs {
-                    if let neigh::IsisSubTlv::LanAdjSid(adj_sid) = sub
-                        && let SidLabelValue::Label(label) = adj_sid.sid
-                    {
-                        sids.insert(label, adj_sid.system_id);
-                    }
-                    if let neigh::IsisSubTlv::AdjSid(adj_sid) = sub
-                        && let SidLabelValue::Label(label) = adj_sid.sid
-                    {
-                        sids.insert(label, entry.neighbor_id.sys_id());
-                    }
-                }
+    for entry in ReachTopology::Base.entries(lsp) {
+        for sub in &entry.subs {
+            if let neigh::IsisSubTlv::LanAdjSid(adj_sid) = sub
+                && let SidLabelValue::Label(label) = adj_sid.sid
+            {
+                sids.insert(label, adj_sid.system_id);
+            }
+            if let neigh::IsisSubTlv::AdjSid(adj_sid) = sub
+                && let SidLabelValue::Label(label) = adj_sid.sid
+            {
+                sids.insert(label, entry.neighbor_id.sys_id());
             }
         }
     }
@@ -513,30 +499,25 @@ fn process_outgoing_links_mt2(
         // Pseudonode LSPs do not advertise MtIsReach. Their TLV 22
         // entries list every attached router; in MT 2 we want one
         // edge per attached router that participates in MT 2.
-        for tlv in &lsp.tlvs {
-            let IsisTlv::ExtIsReach(ext_reach) = tlv else {
+        for entry in ReachTopology::Base.entries(lsp) {
+            let neighbor_id = entry.neighbor_id;
+            let to_sys_id = neighbor_id.sys_id();
+            let mt2_capable = top
+                .mt_membership
+                .get(&level)
+                .get(&to_sys_id)
+                .map(|set| set.contains(&MtId::Ipv6Unicast))
+                .unwrap_or(false);
+            if !mt2_capable {
                 continue;
-            };
-            for entry in &ext_reach.entries {
-                let neighbor_id = entry.neighbor_id;
-                let to_sys_id = neighbor_id.sys_id();
-                let mt2_capable = top
-                    .mt_membership
-                    .get(&level)
-                    .get(&to_sys_id)
-                    .map(|set| set.contains(&MtId::Ipv6Unicast))
-                    .unwrap_or(false);
-                if !mt2_capable {
-                    continue;
-                }
-                let to_id = top.lsp_map.get_mut(&level).get(&neighbor_id);
-                links.push(spf::Link {
-                    from: from_id,
-                    to: to_id,
-                    cost: entry.metric,
-                    link_id: 0,
-                });
             }
+            let to_id = top.lsp_map.get_mut(&level).get(&neighbor_id);
+            links.push(spf::Link {
+                from: from_id,
+                to: to_id,
+                cost: entry.metric,
+                link_id: 0,
+            });
         }
         return;
     }
@@ -694,63 +675,56 @@ pub fn graph_flex_algo(
         let node_id = top.lsp_map.get_mut(&level).get(neighbor_id);
         let own_router_lsp = *is_originated && !lsp.lsp_id.is_pseudo();
 
-        let mut position = 0;
-        for tlv in &lsp.tlvs {
-            let IsisTlv::ExtIsReach(ext_reach) = tlv else {
-                continue;
+        for (position, entry_reach) in ReachTopology::Base.entries(lsp).enumerate() {
+            let own_ifx = if own_router_lsp {
+                own_ifindex.get(&(lsp.lsp_id, position)).copied()
+            } else {
+                None
             };
-            for entry_reach in &ext_reach.entries {
-                let own_ifx = if own_router_lsp {
-                    own_ifindex.get(&(lsp.lsp_id, position)).copied()
-                } else {
-                    None
-                };
-                position += 1;
-                let neighbor_lsp_id: IsisLspId = entry_reach.neighbor_id.into();
+            let neighbor_lsp_id: IsisLspId = entry_reach.neighbor_id.into();
 
-                if top.lsdb.get(&level).get(&neighbor_lsp_id).is_none() {
-                    continue;
+            if top.lsdb.get(&level).get(&neighbor_lsp_id).is_none() {
+                continue;
+            }
+
+            if link_prune_reason(&advertised_link_attrs(entry_reach), constraints).is_some() {
+                continue;
+            }
+
+            // Edge cost per the FAD metric-type (RFC 9350 §5.1).
+            // metric-type 1 routes on the link's Min delay, as RFC 9479
+            // §4.2 selects it from what the link advertises — never a
+            // legacy inline value the applicable ASLA did not point to.
+            // Our own links too: costed from the interface's current
+            // delay, a link whose delay we do not advertise — a Min
+            // configured without a Max, one changed since our LSP was
+            // flooded — stayed in our topology at a cost no other
+            // router saw, or at all where every other router pruned
+            // it, and routers computing one algorithm differently loop.
+            // A link that advertises no delay is pruned (RFC 9350 §15).
+            // Everything else uses the IGP metric.
+            let cost = if constraints.metric_type == FadMetricType::MinUnidirLinkDelay {
+                match super::flex_algo::peer_min_delay(entry_reach) {
+                    Some(d) => d,
+                    None => continue,
                 }
+            } else {
+                entry_reach.metric
+            };
 
-                if link_prune_reason(&advertised_link_attrs(entry_reach), constraints).is_some() {
-                    continue;
-                }
+            let to_id = top
+                .lsp_map
+                .get_mut(&level)
+                .get(&neighbor_lsp_id.neighbor_id());
 
-                // Edge cost per the FAD metric-type (RFC 9350 §5.1).
-                // metric-type 1 routes on the link's Min delay, as RFC 9479
-                // §4.2 selects it from what the link advertises — never a
-                // legacy inline value the applicable ASLA did not point to.
-                // Our own links too: costed from the interface's current
-                // delay, a link whose delay we do not advertise — a Min
-                // configured without a Max, one changed since our LSP was
-                // flooded — stayed in our topology at a cost no other
-                // router saw, or at all where every other router pruned
-                // it, and routers computing one algorithm differently loop.
-                // A link that advertises no delay is pruned (RFC 9350 §15).
-                // Everything else uses the IGP metric.
-                let cost = if constraints.metric_type == FadMetricType::MinUnidirLinkDelay {
-                    match super::flex_algo::peer_min_delay(entry_reach) {
-                        Some(d) => d,
-                        None => continue,
-                    }
-                } else {
-                    entry_reach.metric
-                };
+            let link_id = own_ifx.unwrap_or(0);
 
-                let to_id = top
-                    .lsp_map
-                    .get_mut(&level)
-                    .get(&neighbor_lsp_id.neighbor_id());
-
-                let link_id = own_ifx.unwrap_or(0);
-
-                let link = spf::Link::with_id(node_id, to_id, cost, link_id);
-                if let Some(from) = graph.get_mut(&node_id) {
-                    from.olinks.push(link.clone());
-                }
-                if let Some(to) = graph.get_mut(&to_id) {
-                    to.ilinks.push(link);
-                }
+            let link = spf::Link::with_id(node_id, to_id, cost, link_id);
+            if let Some(from) = graph.get_mut(&node_id) {
+                from.olinks.push(link.clone());
+            }
+            if let Some(to) = graph.get_mut(&to_id) {
+                to.ilinks.push(link);
             }
         }
     }
@@ -758,18 +732,23 @@ pub fn graph_flex_algo(
     (graph, source_node, adjacency_sids)
 }
 
-/// Which of this router's reach entries an own-entry pairing reads: the
-/// base topology's (TLV 22), as the algorithm-0 and Flexible Algorithm
-/// graphs do, or MT 2's (TLV 222), as the IPv6 multi-topology graph does.
+/// A topology an LSP lists neighbours in: the base topology (TLV 22),
+/// which the algorithm-0 and Flexible Algorithm graphs are built from,
+/// or MT 2 (TLV 222), which the IPv6 multi-topology graph is built from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReachTopology {
+pub(super) enum ReachTopology {
     Base,
     Mt2,
 }
 
 impl ReachTopology {
-    /// The topology's reach entries in one LSP, in order.
-    fn entries(self, lsp: &IsisLsp) -> impl Iterator<Item = &IsisTlvExtIsReachEntry> {
+    /// The topology's reach entries in one LSP, in order. What reads an
+    /// LSP's neighbours reads them here — the graphs, and what looks a
+    /// link's SIDs or TE metrics up afterwards — so they all see the same
+    /// entries in the same order. An entry's place in that order is what
+    /// pairs one of our own with its interface. BGP-LS export is the one
+    /// reader that does not: it translates an LSP TLV by TLV.
+    pub(super) fn entries(self, lsp: &IsisLsp) -> impl Iterator<Item = &IsisTlvExtIsReachEntry> {
         lsp.tlvs
             .iter()
             .filter_map(move |tlv| match (self, tlv) {
@@ -901,21 +880,16 @@ pub(super) fn flex_algo_pruned_edges(
             continue;
         }
         let from = lsa.lsp.lsp_id.neighbor_id();
-        for tlv in &lsa.lsp.tlvs {
-            let IsisTlv::ExtIsReach(ext_reach) = tlv else {
+        for entry in ReachTopology::Base.entries(&lsa.lsp) {
+            if lsdb.get(&entry.neighbor_id.into()).is_none() {
                 continue;
-            };
-            for entry in &ext_reach.entries {
-                if lsdb.get(&entry.neighbor_id.into()).is_none() {
-                    continue;
-                }
-                if let Some(why) = link_prune_reason(&advertised_link_attrs(entry), constraints) {
-                    out.push(PrunedEdge {
-                        from,
-                        to: entry.neighbor_id,
-                        why,
-                    });
-                }
+            }
+            if let Some(why) = link_prune_reason(&advertised_link_attrs(entry), constraints) {
+                out.push(PrunedEdge {
+                    from,
+                    to: entry.neighbor_id,
+                    why,
+                });
             }
         }
     }
@@ -925,7 +899,10 @@ pub(super) fn flex_algo_pruned_edges(
 #[cfg(test)]
 mod tests {
     use isis_packet::neigh::IsisSubTlv as NeighSubTlv;
-    use isis_packet::{IsisLsp, IsisSubAsla, IsisSubLinkLoss, IsisTlvExtIsReach};
+    use isis_packet::{
+        IsisLsp, IsisSubAsla, IsisSubLinkLoss, IsisTlvExtIsReach, IsisTlvIsReach,
+        IsisTlvIsReachEntry, IsisTlvMtIsReach, MultiTopologyId,
+    };
 
     use super::*;
     use crate::isis::flex_algo::LinkAttrs;
@@ -1009,5 +986,67 @@ mod tests {
                 "own: {own}"
             );
         }
+    }
+
+    /// The one reader of an LSP's neighbours. The base topology's are
+    /// every TLV 22's, in the order the LSP has them; MT 2's are the
+    /// TLV 222s of that topology alone. The old-style TLV 2 is in
+    /// neither: this router computes from wide metrics only.
+    #[test]
+    fn a_topology_reads_its_own_reach_tlvs_in_order() {
+        fn edge(to: u8, metric: u32) -> IsisTlvExtIsReachEntry {
+            IsisTlvExtIsReachEntry {
+                neighbor_id: IsisNeighborId::from_sys_id(&sys(to), 0),
+                metric,
+                subs: Vec::new(),
+            }
+        }
+        fn mt(id: u16, entries: Vec<IsisTlvExtIsReachEntry>) -> IsisTlv {
+            IsisTlv::MtIsReach(IsisTlvMtIsReach {
+                mt: MultiTopologyId::from(id),
+                entries,
+            })
+        }
+        fn read(topology: ReachTopology, lsp: &IsisLsp) -> Vec<(u8, u32)> {
+            topology
+                .entries(lsp)
+                .map(|e| (e.neighbor_id.sys_id().id[5], e.metric))
+                .collect()
+        }
+
+        let lsp = IsisLsp {
+            lsp_id: IsisLspId::new(sys(1), 0, 0),
+            hold_time: 1200,
+            tlvs: vec![
+                IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+                    entries: vec![edge(2, 10), edge(3, 20)],
+                }),
+                mt(2, vec![edge(4, 30)]),
+                IsisTlv::IsReach(IsisTlvIsReach {
+                    virtual_flag: 0,
+                    entries: vec![IsisTlvIsReachEntry::new(
+                        IsisNeighborId::from_sys_id(&sys(5), 0),
+                        40,
+                    )],
+                }),
+                mt(3, vec![edge(6, 50)]),
+                // A second TLV 22, with a second link to the first neighbour.
+                IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+                    entries: vec![edge(2, 60)],
+                }),
+                mt(2, vec![edge(7, 70)]),
+            ],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            read(ReachTopology::Base, &lsp),
+            vec![(2, 10), (3, 20), (2, 60)]
+        );
+        assert_eq!(read(ReachTopology::Mt2, &lsp), vec![(4, 30), (7, 70)]);
+
+        let empty = IsisLsp::default();
+        assert_eq!(read(ReachTopology::Base, &empty), vec![]);
+        assert_eq!(read(ReachTopology::Mt2, &empty), vec![]);
     }
 }

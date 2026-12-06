@@ -67,6 +67,7 @@ pub(super) fn key_for_tlv(tlv: &IsisTlv) -> Option<TlvKey> {
 
 use super::auth;
 use super::config::{IsisAuthConfig, IsisAuthType, IsisConfig, MtId};
+use super::graph::ReachTopology;
 use super::ifsm::has_level;
 use super::inst::{IsisTop, Message};
 use super::level::Level;
@@ -648,27 +649,22 @@ pub fn proxy_generate(
         if lsa.lsp.hold_time == 0 || !usable(&lsa.lsp.lsp_id.sys_id()) {
             continue;
         }
-        for tlv in &lsa.lsp.tlvs {
-            let IsisTlv::ExtIsReach(reach) = tlv else {
+        for entry in ReachTopology::Base.entries(&lsa.lsp) {
+            let nsys = entry.neighbor_id.sys_id();
+            if inside.contains(&nsys) || nsys == proxy_id {
                 continue;
-            };
-            for entry in &reach.entries {
-                let nsys = entry.neighbor_id.sys_id();
-                if inside.contains(&nsys) || nsys == proxy_id {
-                    continue;
-                }
-                if outside
-                    .get(&entry.neighbor_id)
-                    .is_none_or(|(m, _)| entry.metric < *m)
-                {
-                    let subs: Vec<neigh::IsisSubTlv> = entry
-                        .subs
-                        .iter()
-                        .filter(|s| matches!(s, neigh::IsisSubTlv::AdjSid(a) if !a.flags.l_flag()))
-                        .cloned()
-                        .collect();
-                    outside.insert(entry.neighbor_id, (entry.metric, subs));
-                }
+            }
+            if outside
+                .get(&entry.neighbor_id)
+                .is_none_or(|(m, _)| entry.metric < *m)
+            {
+                let subs: Vec<neigh::IsisSubTlv> = entry
+                    .subs
+                    .iter()
+                    .filter(|s| matches!(s, neigh::IsisSubTlv::AdjSid(a) if !a.flags.l_flag()))
+                    .cloned()
+                    .collect();
+                outside.insert(entry.neighbor_id, (entry.metric, subs));
             }
         }
     }
