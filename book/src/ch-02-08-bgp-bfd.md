@@ -247,10 +247,15 @@ BFD Peers:
 
 A neighbour configured before its interface has an address has a
 session on no interface, which cannot come up; it is moved to the
-interface when the address is there. A CE whose address is in no
-connected network of the VRF (one reached by a static route, a session
-between loopbacks) stays that way: in a VRF the interface is not learned
-from the BGP session, as it is in the default instance.
+interface when the address is there.
+
+A CE whose address is in no connected network of the VRF (its loopback,
+reached by a static route) has no interface until its BGP session is
+up. The interface is then the one that session's local address is on,
+as in the default instance, and the BFD session is moved there and
+comes up. That needs the local address to be on a link: when the
+session is sourced from a loopback of the VRF as well, nothing names
+the interface, and the BFD session stays on none and down.
 
 For the other direction zebra-rs sets `net.ipv4.udp_l3mdev_accept` to 1
 at startup, next to `net.ipv4.tcp_l3mdev_accept`, which BGP in a VRF

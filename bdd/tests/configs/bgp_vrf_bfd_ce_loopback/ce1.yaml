@@ -1,0 +1,29 @@
+# ce1: eBGP to pe1's link address, sourced from the loopback pe1 has as
+# its neighbor, with BFD.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.2/32
+- if-name: pe1
+  ipv4:
+    address: 10.1.0.2/30
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.255.0.2
+    neighbor:
+    - remote-address: 10.1.0.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      update-source: 10.255.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      bfd:
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.9.9.0/24
