@@ -3,13 +3,13 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 
 use isis_packet::neigh;
 use isis_packet::srv6::EncapType;
-use isis_packet::{Algo, IsisNeighborId, IsisSysId, IsisTlv, SidLabelValue};
+use isis_packet::{Algo, IsisNeighborId, IsisSysId, SidLabelValue};
 
 use crate::rib;
 use crate::spf;
 use crate::spf::srv6::{CsidBits, RepairSeg, pack_carriers, sid_bits, sid_block};
 
-use super::graph::LspMap;
+use super::graph::{LspMap, ReachTopology};
 use super::inst::IsisTop;
 use super::level::Level;
 use super::link::Afi;
@@ -302,45 +302,40 @@ fn srv6_endx_sid_for_link(
         if lsp_id.sys_id() != from_sys || lsp_id.is_pseudo() {
             continue;
         }
-        for tlv in &lsa.lsp.tlvs {
-            let IsisTlv::ExtIsReach(reach) = tlv else {
+        for entry in ReachTopology::Base.entries(&lsa.lsp) {
+            if entry.neighbor_id != target_neighbor_id {
                 continue;
-            };
-            for entry in &reach.entries {
-                if entry.neighbor_id != target_neighbor_id {
-                    continue;
-                }
-                for sub in &entry.subs {
-                    let (algo, info) = match sub {
-                        neigh::IsisSubTlv::Srv6EndXSid(endx) => (
-                            endx.algo,
-                            Srv6EndXInfo {
-                                sid: endx.sid,
-                                behavior: endx.behavior,
-                                structure: endx_structure(&endx.sub2s),
-                            },
-                        ),
-                        neigh::IsisSubTlv::Srv6LanEndXSid(lan_endx) => {
-                            // LAN End.X identifies its member by system_id.
-                            if to_sys.as_ref() != Some(&lan_endx.system_id) {
-                                continue;
-                            }
-                            (
-                                lan_endx.algo,
-                                Srv6EndXInfo {
-                                    sid: lan_endx.sid,
-                                    behavior: lan_endx.behavior,
-                                    structure: endx_structure(&lan_endx.sub2s),
-                                },
-                            )
+            }
+            for sub in &entry.subs {
+                let (algo, info) = match sub {
+                    neigh::IsisSubTlv::Srv6EndXSid(endx) => (
+                        endx.algo,
+                        Srv6EndXInfo {
+                            sid: endx.sid,
+                            behavior: endx.behavior,
+                            structure: endx_structure(&endx.sub2s),
+                        },
+                    ),
+                    neigh::IsisSubTlv::Srv6LanEndXSid(lan_endx) => {
+                        // LAN End.X identifies its member by system_id.
+                        if to_sys.as_ref() != Some(&lan_endx.system_id) {
+                            continue;
                         }
-                        _ => continue,
-                    };
-                    if Some(algo) == want && algo_n.is_none() {
-                        algo_n = Some(info);
-                    } else if algo == Algo::Spf && algo_0.is_none() {
-                        algo_0 = Some(info);
+                        (
+                            lan_endx.algo,
+                            Srv6EndXInfo {
+                                sid: lan_endx.sid,
+                                behavior: lan_endx.behavior,
+                                structure: endx_structure(&lan_endx.sub2s),
+                            },
+                        )
                     }
+                    _ => continue,
+                };
+                if Some(algo) == want && algo_n.is_none() {
+                    algo_n = Some(info);
+                } else if algo == Algo::Spf && algo_0.is_none() {
+                    algo_0 = Some(info);
                 }
             }
         }
@@ -480,45 +475,40 @@ fn adj_sid_label_for_link(
         if lsp_id.sys_id() != from_sys || lsp_id.is_pseudo() {
             continue;
         }
-        for tlv in &lsa.lsp.tlvs {
-            let IsisTlv::ExtIsReach(reach) = tlv else {
+        for entry in ReachTopology::Base.entries(&lsa.lsp) {
+            if entry.neighbor_id != target_neighbor_id {
                 continue;
-            };
-            for entry in &reach.entries {
-                if entry.neighbor_id != target_neighbor_id {
-                    continue;
-                }
-                for sub in &entry.subs {
-                    match sub {
-                        neigh::IsisSubTlv::AdjSid(adj) => {
-                            if let Some(l) = resolve_sid_to_label(
+            }
+            for sub in &entry.subs {
+                match sub {
+                    neigh::IsisSubTlv::AdjSid(adj) => {
+                        if let Some(l) = resolve_sid_to_label(
+                            top,
+                            level,
+                            &from_sys,
+                            &adj.sid,
+                            SrBlockKind::Local,
+                        ) {
+                            return Some(l);
+                        }
+                    }
+                    neigh::IsisSubTlv::LanAdjSid(lan_adj) => {
+                        let Some(to_sys) = top.lsp_map.get(&level).resolve(to_vertex) else {
+                            continue;
+                        };
+                        if &lan_adj.system_id == to_sys
+                            && let Some(l) = resolve_sid_to_label(
                                 top,
                                 level,
                                 &from_sys,
-                                &adj.sid,
+                                &lan_adj.sid,
                                 SrBlockKind::Local,
-                            ) {
-                                return Some(l);
-                            }
+                            )
+                        {
+                            return Some(l);
                         }
-                        neigh::IsisSubTlv::LanAdjSid(lan_adj) => {
-                            let Some(to_sys) = top.lsp_map.get(&level).resolve(to_vertex) else {
-                                continue;
-                            };
-                            if &lan_adj.system_id == to_sys
-                                && let Some(l) = resolve_sid_to_label(
-                                    top,
-                                    level,
-                                    &from_sys,
-                                    &lan_adj.sid,
-                                    SrBlockKind::Local,
-                                )
-                            {
-                                return Some(l);
-                            }
-                        }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         }

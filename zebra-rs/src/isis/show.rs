@@ -11,6 +11,7 @@ use prefix_trie::PrefixMap;
 use serde::Serialize;
 
 use super::Hostname;
+use super::graph::ReachTopology;
 use super::lsdb::Lsdb;
 use super::rib::{IsisRibFamily, SpfNexthop, SpfRoute, V4, V6, ipv6_capable_set};
 use super::tilfa::{RepairPathMpls, RepairPathSrv6};
@@ -865,17 +866,12 @@ impl<'a> LinkTeIndex<'a> {
         let mut links: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (_, lsa) in isis.lsdb.get(&level).iter() {
             let from = lsa.lsp.lsp_id.neighbor_id();
-            for tlv in &lsa.lsp.tlvs {
-                let IsisTlv::ExtIsReach(ext_reach) = tlv else {
-                    continue;
-                };
-                for entry in &ext_reach.entries {
-                    if let Some(te) = LinkTeJson::from_entry(entry) {
-                        links
-                            .entry((from, entry.neighbor_id))
-                            .or_default()
-                            .push((entry.metric, te));
-                    }
+            for entry in ReachTopology::Base.entries(&lsa.lsp) {
+                if let Some(te) = LinkTeJson::from_entry(entry) {
+                    links
+                        .entry((from, entry.neighbor_id))
+                        .or_default()
+                        .push((entry.metric, te));
                 }
             }
         }
