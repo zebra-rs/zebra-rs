@@ -1,0 +1,41 @@
+# n2 — `metric-style narrow`, between the point-to-point link to n1 and
+# the LAN it shares with n3 (vn2ns, on br0).
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.90.2/32
+  ipv6:
+    address: 2001:db8:90::2/128
+- if-name: n2-n1
+  ipv4:
+    address: 192.168.90.2/30
+  ipv6:
+    address: 2001:db8:90:a::2/64
+- if-name: vn2ns
+  ipv4:
+    address: 192.168.91.2/24
+  ipv6:
+    address: 2001:db8:90:b::2/64
+router:
+  isis:
+    net: 49.0090.0000.0000.0002.00
+    hostname: n2
+    is-type: level-2-only
+    metric-style: narrow
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: n2-n1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: vn2ns
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true

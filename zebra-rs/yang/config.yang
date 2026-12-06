@@ -3250,6 +3250,45 @@ module config {
           }
         }
 
+        leaf metric-style {
+          ext:help "Metric style: wide (default), narrow or transition";
+          type enumeration {
+            enum wide {
+              description
+                "Send and use the wide-metric TLVs only: Extended IS
+                 Reachability (22) and Extended IP Reachability (135).";
+            }
+            enum narrow {
+              description
+                "Send and use the old-style TLVs only: IS Reachability
+                 (2), IP Internal Reachability (128) and IP External
+                 Reachability (130).";
+            }
+            enum transition {
+              description
+                "Send and use both styles.";
+            }
+          }
+          description
+            "Which reachability TLVs this router sends and computes routes
+             from. Absent is wide.
+
+             An old-style TLV carries a six-bit metric, so under narrow
+             and transition a metric above 63 is advertised as 63, and
+             under narrow a destination further than 1023 is unreachable
+             (ISO 10589 MaxPathMetric). The old-style TLVs carry no
+             sub-TLVs: Segment Routing, Flexible Algorithm, TI-LFA,
+             traffic-engineering attributes and Area Proxy need wide or
+             transition. IPv6 reachability (TLV 236) and the
+             multi-topology TLVs have no old-style form and are sent and
+             used under every style.
+
+             transition is for moving a domain from one style to the
+             other one router at a time (RFC 3787 section 5): where a
+             neighbour or a prefix is advertised in both styles, the
+             lower metric is used.";
+        }
+
         container area-proxy {
           ext:help "Area Proxy (RFC 9666) — present the L1 area as one L2 node";
           presence "Enable Area Proxy participation";

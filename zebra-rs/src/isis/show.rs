@@ -4,14 +4,14 @@ use std::fmt::Write;
 use isis_packet::neigh::IsisSubTlv as NeighSubTlv;
 use isis_packet::prefix::IsisSubTlv as PrefixSubTlv;
 use isis_packet::{
-    IsisNeighborId, IsisSysId, IsisTlv, IsisTlvExtIpReachEntry, IsisTlvExtIsReachEntry,
-    IsisTlvIpv6ReachEntry, Nsap, SidLabelValue,
+    IsisNeighborId, IsisSysId, IsisTlv, IsisTlvExtIsReachEntry, IsisTlvIpv6ReachEntry, Nsap,
+    SidLabelValue,
 };
 use prefix_trie::PrefixMap;
 use serde::Serialize;
 
 use super::Hostname;
-use super::graph::ReachTopology;
+use super::graph::{ReachTopology, ReachV4, reach_v4};
 use super::lsdb::Lsdb;
 use super::rib::{IsisRibFamily, SpfNexthop, SpfRoute, V4, V6, ipv6_capable_set};
 use super::tilfa::{RepairPathMpls, RepairPathSrv6};
@@ -357,9 +357,75 @@ struct IsisSrv6LocatorJson {
     status: String,
 }
 
+/// A router whose reachability this router does not read: it sends it
+/// in the one metric style this router is not configured for.
+#[derive(Serialize)]
+struct IsisOtherStyleRouterJson {
+    level: u8,
+    system_id: String,
+    hostname: String,
+}
+
+/// What is configured that the metric style has no TLV for: the
+/// old-style TLVs carry a metric and nothing else, so under `narrow`
+/// nothing this router sends says any of these.
+fn metric_style_needs_wide(isis: &Isis) -> Vec<&'static str> {
+    if isis.config.metric_style().sends_wide() {
+        return Vec::new();
+    }
+    [
+        (isis.config.sr_mpls_enabled, "segment-routing mpls"),
+        (isis.config.sr_srv6_enabled, "segment-routing srv6"),
+        (!isis.flex_algo.config.is_empty(), "flex-algo"),
+        (isis.config.ti_lfa_enabled, "fast-reroute ti-lfa"),
+        (isis.config.area_proxy, "area-proxy"),
+    ]
+    .into_iter()
+    .filter_map(|(configured, name)| configured.then_some(name))
+    .collect()
+}
+
+/// The routers at `level` that list their neighbours and IPv4 prefixes
+/// in one metric style, and that the one this router does not read. To
+/// this router they have no neighbour and no IPv4 prefix, which is how
+/// a domain with two styles in it and no router in `transition` falls
+/// in two.
+fn other_style_routers(isis: &Isis, level: Level) -> Vec<IsisSysId> {
+    let style = isis.config.metric_style();
+    // Per router: (lists something in wide TLVs, in old-style TLVs).
+    let mut sends: BTreeMap<IsisSysId, (bool, bool)> = BTreeMap::new();
+    for (id, lsa) in isis.lsdb.get(&level).iter() {
+        if id.is_pseudo() || lsa.originated {
+            continue;
+        }
+        let (wide, narrow) = sends.entry(id.sys_id()).or_default();
+        for tlv in &lsa.lsp.tlvs {
+            match tlv {
+                IsisTlv::ExtIsReach(_) | IsisTlv::ExtIpReach(_) => *wide = true,
+                IsisTlv::IsReach(_) | IsisTlv::IpIntReach(_) | IsisTlv::IpExtReach(_) => {
+                    *narrow = true
+                }
+                _ => {}
+            }
+        }
+    }
+    sends
+        .into_iter()
+        .filter(|(_, (wide, narrow))| {
+            (*wide && !*narrow && !style.uses_wide()) || (*narrow && !*wide && !style.uses_narrow())
+        })
+        .map(|(sys_id, _)| sys_id)
+        .collect()
+}
+
 #[derive(Serialize)]
 struct IsisSummaryJson {
     lsp_mtu: u16,
+    metric_style: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    metric_style_needs_wide: Vec<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    metric_style_unused_routers: Vec<IsisOtherStyleRouterJson>,
     area_password: Option<IsisPasswordJson>,
     domain_password: Option<IsisPasswordJson>,
     srv6_locator: Option<IsisSrv6LocatorJson>,
@@ -399,8 +465,23 @@ fn show_isis_summary(
                 status: status.to_string(),
             }
         });
+        let unused_routers = [Level::L1, Level::L2]
+            .into_iter()
+            .flat_map(|level| {
+                other_style_routers(isis, level)
+                    .into_iter()
+                    .map(move |sys_id| IsisOtherStyleRouterJson {
+                        level: level.digit(),
+                        system_id: sys_id.to_string(),
+                        hostname: hostname_for(isis, &level, &sys_id),
+                    })
+            })
+            .collect();
         let view = IsisSummaryJson {
             lsp_mtu: isis.config.lsp_mtu_size(),
+            metric_style: isis.config.metric_style().to_string(),
+            metric_style_needs_wide: metric_style_needs_wide(isis),
+            metric_style_unused_routers: unused_routers,
             area_password: pw_json(&isis.config.area_password),
             domain_password: pw_json(&isis.config.domain_password),
             srv6_locator,
@@ -416,6 +497,37 @@ fn show_isis_summary(
     // unconditionally so operators can confirm the configured value
     // matches what's on the wire without having to grep the database.
     writeln!(buf, "LSP MTU: {} bytes", isis.config.lsp_mtu_size())?;
+
+    // Metric style, and the two things that go wrong with one silently:
+    // a feature configured that the style has no TLV for, and a router
+    // whose reachability is in the style this one does not read.
+    let style = isis.config.metric_style();
+    writeln!(buf, "Metric style: {style}")?;
+    let needs_wide = metric_style_needs_wide(isis);
+    if !needs_wide.is_empty() {
+        writeln!(
+            buf,
+            "  Warning: configured, and not advertised under metric-style {style}: {}",
+            needs_wide.join(", ")
+        )?;
+    }
+    for level in [Level::L1, Level::L2] {
+        let routers = other_style_routers(isis, level);
+        if routers.is_empty() {
+            continue;
+        }
+        let names: Vec<String> = routers
+            .iter()
+            .map(|sys_id| hostname_for(isis, &level, sys_id))
+            .collect();
+        writeln!(
+            buf,
+            "  Warning: {level} routers whose neighbours and IPv4 prefixes are not used \
+             (they advertise {} metrics only): {}",
+            if style.uses_wide() { "narrow" } else { "wide" },
+            names.join(", ")
+        )?;
+    }
 
     // Authentication state. Only the L1 area-password and L2
     // domain-password live at the instance scope; per-interface
@@ -1762,6 +1874,10 @@ where
     F::Prefix: std::fmt::Display,
 {
     let capable = F::spf_capable_set(isis, level, mt2_mode);
+    // A tree of old-style TLVs alone names its vertices as such: `IS`
+    // and `IP internal` where one of wide TLVs has `TE-IS` and `IP TE`.
+    // The MT 2 tree is of wide TLVs under every style.
+    let narrow = !mt2_mode && !isis.config.metric_style().uses_wide();
 
     let mut nodes: Vec<(usize, &spf::Path)> = spf_result.iter().map(|(k, v)| (*k, v)).collect();
     nodes.sort_by_key(|(_, p)| (p.cost, p.id));
@@ -1820,7 +1936,7 @@ where
             for entry in entries.iter() {
                 prefixes.push(TopoPrefixJson {
                     prefix: F::trunc_prefix(F::entry_prefix(entry)).to_string(),
-                    prefix_type: F::spf_prefix_type(is_self).to_string(),
+                    prefix_type: F::spf_prefix_type(entry, is_self, narrow).to_string(),
                     metric: super::area_proxy::display_metric(isis, level, path.cost)
                         + F::entry_metric(entry),
                     nexthop: nexthop_str.clone(),
@@ -2145,6 +2261,10 @@ where
     writeln!(buf, " {}", "-".repeat(total - 2))?;
 
     let capable = F::spf_capable_set(isis, level, mt2_mode);
+    // A tree of old-style TLVs alone names its vertices as such: `IS`
+    // and `IP internal` where one of wide TLVs has `TE-IS` and `IP TE`.
+    // The MT 2 tree is of wide TLVs under every style.
+    let narrow = !mt2_mode && !isis.config.metric_style().uses_wide();
 
     let mut nodes: Vec<(usize, &spf::Path)> = spf_result.iter().map(|(k, v)| (*k, v)).collect();
     nodes.sort_by_key(|(_, p)| (p.cost, p.id));
@@ -2223,7 +2343,7 @@ where
                     metric: 0,
                     kind: 3,
                     vertex: F::trunc_prefix(F::entry_prefix(&entry)).to_string(),
-                    typ: F::spf_prefix_type(true),
+                    typ: F::spf_prefix_type(&entry, true, narrow),
                     hops: vec![(String::new(), String::new(), node_hostname.clone())],
                 });
             }
@@ -2263,10 +2383,11 @@ where
             hops.push((String::new(), String::new(), local_hostname.clone()));
         }
 
-        let (typ, kind) = if is_pseudo {
-            ("pseudo_TE-IS", 1u8)
-        } else {
-            ("TE-IS", 2u8)
+        let (typ, kind) = match (is_pseudo, narrow) {
+            (true, false) => ("pseudo_TE-IS", 1u8),
+            (false, false) => ("TE-IS", 2u8),
+            (true, true) => ("pseudo_IS", 1u8),
+            (false, true) => ("IS", 2u8),
         };
         rows.push(TreeRow {
             metric: super::area_proxy::display_metric(isis, level, path.cost),
@@ -2301,7 +2422,7 @@ where
                         + F::entry_metric(entry),
                     kind: 3,
                     vertex: F::trunc_prefix(F::entry_prefix(entry)).to_string(),
-                    typ: F::spf_prefix_type(false),
+                    typ: F::spf_prefix_type(entry, false, narrow),
                     hops: vec![(pnh.clone(), piface.clone(), node_hostname.clone())],
                 });
             }
@@ -2487,8 +2608,9 @@ trait IsisRibFamilyShow: IsisRibFamily {
         sys_id: &IsisSysId,
         mt2_mode: bool,
     ) -> Vec<Self::Entry>;
-    /// "Type" column / field for a prefix row in the SPF tree.
-    fn spf_prefix_type(is_self: bool) -> &'static str;
+    /// "Type" column / field for a prefix row in the SPF tree. `narrow`
+    /// is whether the tree is one of old-style TLVs alone.
+    fn spf_prefix_type(entry: &Self::Entry, is_self: bool, narrow: bool) -> &'static str;
     /// Family tag in JSON rows.
     const FAMILY: &'static str;
     /// Per-level IS-IS RIB for this family.
@@ -2576,21 +2698,26 @@ impl IsisRibFamilyShow for V4 {
         level: &Level,
         sys_id: &IsisSysId,
         _mt2_mode: bool,
-    ) -> Vec<IsisTlvExtIpReachEntry> {
-        let mut out = Vec::new();
-        for (id, lsa) in isis.lsdb.get(level).iter() {
-            if id.sys_id() == *sys_id && !id.is_pseudo() {
-                for tlv in &lsa.lsp.tlvs {
-                    if let IsisTlv::ExtIpReach(t) = tlv {
-                        out.extend(t.entries.iter().cloned());
-                    }
-                }
-            }
-        }
-        out
+    ) -> Vec<ReachV4> {
+        reach_v4(
+            isis.config.metric_style(),
+            isis.lsdb
+                .get(level)
+                .iter()
+                .filter(|(id, _)| id.sys_id() == *sys_id && !id.is_pseudo())
+                .map(|(_, lsa)| &lsa.lsp),
+        )
     }
-    fn spf_prefix_type(is_self: bool) -> &'static str {
-        if is_self { "IP internal" } else { "IP TE" }
+    fn spf_prefix_type(entry: &ReachV4, is_self: bool, narrow: bool) -> &'static str {
+        // An external metric is said only by the old-style TLV 130, and
+        // is why the route costs 64 more than its path and its metric.
+        if entry.external {
+            "IP external"
+        } else if is_self || narrow {
+            "IP internal"
+        } else {
+            "IP TE"
+        }
     }
     const FAMILY: &'static str = "ipv4";
     fn rib<'a>(isis: &'a Isis, level: &Level) -> &'a PrefixMap<Self::Prefix, SpfRoute<Self>> {
@@ -2700,7 +2827,11 @@ impl IsisRibFamilyShow for V6 {
         }
         out
     }
-    fn spf_prefix_type(_is_self: bool) -> &'static str {
+    fn spf_prefix_type(
+        _entry: &IsisTlvIpv6ReachEntry,
+        _is_self: bool,
+        _narrow: bool,
+    ) -> &'static str {
         "IP6 internal"
     }
     const FAMILY: &'static str = "ipv6";
@@ -5099,6 +5230,150 @@ mod tests {
     use super::*;
     use crate::rib::{Locator, LocatorBehavior};
 
+    /// `show isis summary` says the metric style, and the two things
+    /// that go wrong with one silently: what is configured and has no
+    /// TLV under `narrow`, and the routers whose neighbours and prefixes
+    /// are only in the style this router does not read. A router that
+    /// lists them in both styles is read under every style, and a router
+    /// in `transition` reads every one.
+    #[tokio::test]
+    async fn the_summary_says_the_metric_style_and_what_it_leaves_unused() {
+        use crate::config::Args;
+        use crate::isis::config::MetricStyle;
+        use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+        use crate::isis::lsdb::Lsa;
+        use isis_packet::{
+            IsisLsp, IsisLspId, IsisTlvExtIsReach, IsisTlvIsReach, IsisTlvIsReachEntry,
+        };
+        use std::collections::VecDeque;
+
+        let sys = |n: u8| IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        };
+        let wide = || -> IsisTlv {
+            IsisTlvExtIsReach {
+                entries: vec![IsisTlvExtIsReachEntry {
+                    neighbor_id: IsisNeighborId::from_sys_id(&sys(9), 0),
+                    metric: 10,
+                    subs: Vec::new(),
+                }],
+            }
+            .into()
+        };
+        let narrow = || -> IsisTlv {
+            IsisTlvIsReach {
+                virtual_flag: 0,
+                entries: vec![IsisTlvIsReachEntry::new(
+                    IsisNeighborId::from_sys_id(&sys(9), 0),
+                    10,
+                )],
+            }
+            .into()
+        };
+        let mut isis = fresh_isis();
+        // Router 2 is on wide metrics, 3 on narrow, 4 in transition.
+        for (n, tlvs) in [
+            (2, vec![wide()]),
+            (3, vec![narrow()]),
+            (4, vec![wide(), narrow()]),
+        ] {
+            let lsp = IsisLsp {
+                lsp_id: IsisLspId::new(sys(n), 0, 0),
+                hold_time: 1200,
+                tlvs,
+                ..Default::default()
+            };
+            isis.lsdb
+                .get_mut(&Level::L2)
+                .map
+                .insert(lsp.lsp_id, Lsa::new(lsp));
+        }
+        isis.config.sr_mpls_enabled = true;
+        isis.config.ti_lfa_enabled = true;
+        let summary =
+            |isis: &Isis, json| show_isis_summary(isis, Args(VecDeque::new()), json).unwrap();
+        let json = |isis: &Isis| -> serde_json::Value {
+            serde_json::from_str(&summary(isis, true)).unwrap()
+        };
+
+        // Wide, the default: Segment Routing has its TLVs, and the
+        // narrow router is the one not read.
+        let text = summary(&isis, false);
+        assert!(
+            text.contains(&format!(
+                "Metric style: wide\n  Warning: L2 routers whose neighbours and IPv4 prefixes \
+                 are not used (they advertise narrow metrics only): {}\n",
+                sys(3)
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("not advertised"), "{text}");
+        assert_eq!(json(&isis)["metric_style"], "wide");
+        assert!(json(&isis).get("metric_style_needs_wide").is_none());
+
+        isis.config.metric_style = Some(MetricStyle::Narrow);
+        let text = summary(&isis, false);
+        assert!(
+            text.contains(&format!(
+                "Metric style: narrow\n  Warning: configured, and not advertised under \
+                 metric-style narrow: segment-routing mpls, fast-reroute ti-lfa\n  Warning: L2 \
+                 routers whose neighbours and IPv4 prefixes are not used (they advertise wide \
+                 metrics only): {}\n",
+                sys(2)
+            )),
+            "{text}"
+        );
+        let view = json(&isis);
+        assert_eq!(view["metric_style"], "narrow");
+        assert_eq!(
+            view["metric_style_needs_wide"],
+            serde_json::json!(["segment-routing mpls", "fast-reroute ti-lfa"])
+        );
+        assert_eq!(
+            view["metric_style_unused_routers"],
+            serde_json::json!([{
+                "level": 2,
+                "system_id": sys(2).to_string(),
+                "hostname": sys(2).to_string(),
+            }])
+        );
+
+        isis.config.metric_style = Some(MetricStyle::Transition);
+        let text = summary(&isis, false);
+        assert!(text.contains("Metric style: transition\n"), "{text}");
+        assert!(!text.contains("Warning"), "{text}");
+        let view = json(&isis);
+        assert!(view.get("metric_style_needs_wide").is_none());
+        assert!(view.get("metric_style_unused_routers").is_none());
+    }
+
+    /// A prefix row of the SPF tree says what the prefix was read from:
+    /// `IP TE` for the wide TLV 135, `IP internal` in a tree of
+    /// old-style TLVs alone, as for this router's own, and `IP external`
+    /// for one whose metric is of the external type, which is why its
+    /// route costs 64 more than its path and its metric. Every one was
+    /// `IP TE`.
+    #[test]
+    fn a_prefix_row_of_the_spf_tree_says_what_it_was_read_from() {
+        let entry = |external| ReachV4 {
+            entry: isis_packet::IsisTlvExtIpReachEntry {
+                metric: 10,
+                flags: isis_packet::prefix::Ipv4ControlInfo::new(),
+                prefix: "10.0.0.1/32".parse().unwrap(),
+                subs: Vec::new(),
+            },
+            external,
+        };
+        let typ = |external, is_self, narrow| {
+            <V4 as IsisRibFamilyShow>::spf_prefix_type(&entry(external), is_self, narrow)
+        };
+        assert_eq!(typ(false, false, false), "IP TE");
+        assert_eq!(typ(false, false, true), "IP internal");
+        assert_eq!(typ(false, true, false), "IP internal");
+        assert_eq!(typ(true, false, true), "IP external");
+        assert_eq!(typ(true, false, false), "IP external", "transition");
+    }
+
     /// The End SID's row of the local SID table names the interface the
     /// RIB installed the SID on, as the RIB told it (`RibRx::SidDevice`):
     /// `segment-routing sid-interface`, or sr0 again once that is gone.
@@ -5411,6 +5686,7 @@ mod tests {
             prefix_sid: None,
             no_php: false,
             dest_vertex: None,
+            external: false,
             backup_as_primary: false,
         }
     }
@@ -5492,7 +5768,7 @@ mod tests {
             if n == 3 {
                 subs.push(prefix_sid(Algo::FlexAlgo(128), 103));
             }
-            let entry = IsisTlvExtIpReachEntry {
+            let entry = isis_packet::IsisTlvExtIpReachEntry {
                 metric: 10,
                 flags: Ipv4ControlInfo::new(),
                 prefix: format!("10.0.0.{n}/32").parse().unwrap(),
@@ -5501,7 +5777,7 @@ mod tests {
             isis.reach_map
                 .get_mut(&Level::L2)
                 .get_mut(&Afi::Ip)
-                .insert(rtr(n), vec![entry]);
+                .insert(rtr(n), vec![entry.into()]);
             isis.label_map.get_mut(&Level::L2).insert(
                 rtr(n),
                 LabelConfig {

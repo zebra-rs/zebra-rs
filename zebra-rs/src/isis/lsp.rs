@@ -183,6 +183,44 @@ impl SplittableTlv for IsisTlvMtIsReach {
     }
 }
 
+impl SplittableTlv for IsisTlvIsReach {
+    type Entry = IsisTlvIsReachEntry;
+    fn fresh(&self) -> Self {
+        Self {
+            virtual_flag: self.virtual_flag,
+            entries: Vec::new(),
+        }
+    }
+    fn entries_mut(&mut self) -> &mut Vec<Self::Entry> {
+        &mut self.entries
+    }
+    fn into_entries(self) -> Vec<Self::Entry> {
+        self.entries
+    }
+    fn value_wire_len(&self) -> usize {
+        IsisTlvIsReach::value_wire_len(self)
+    }
+}
+
+impl<const CODE: u8> SplittableTlv for IsisTlvIpReach<CODE>
+where
+    Self: Into<IsisTlv>,
+{
+    type Entry = IsisTlvIpReachEntry;
+    fn fresh(&self) -> Self {
+        Self::default()
+    }
+    fn entries_mut(&mut self) -> &mut Vec<Self::Entry> {
+        &mut self.entries
+    }
+    fn into_entries(self) -> Vec<Self::Entry> {
+        self.entries
+    }
+    fn value_wire_len(&self) -> usize {
+        IsisTlvIpReach::<CODE>::value_wire_len(self)
+    }
+}
+
 impl SplittableTlv for IsisTlvMtIpv6Reach {
     type Entry = IsisTlvIpv6ReachEntry;
     fn fresh(&self) -> Self {
@@ -208,7 +246,9 @@ impl SplittableTlv for IsisTlvMtIpv6Reach {
 /// placement is stable per entry order. Covers TLV 135 (Extended IP
 /// Reachability), 236 (IPv6 Reachability), 222 (MT IS Reachability)
 /// and 237 (MT IPv6 Reachability); the MT variants keep their MT ID
-/// prefix on every output instance.
+/// prefix on every output instance. Covers the old-style TLVs 2, 128
+/// and 130 too, whose fixed-size entries make that 23 neighbours or 21
+/// prefixes an instance; TLV 2 keeps its Virtual Flag on each.
 fn split_tlv_entries<T: SplittableTlv>(t: T) -> Vec<IsisTlv> {
     let template = t.fresh();
     let mut out: Vec<IsisTlv> = Vec::new();
@@ -250,6 +290,9 @@ fn split_distributable_at_255(tlv: IsisTlv) -> Vec<IsisTlv> {
         IsisTlv::Ipv6Reach(t) => split_tlv_entries(t),
         IsisTlv::MtIsReach(t) => split_tlv_entries(t),
         IsisTlv::MtIpv6Reach(t) => split_tlv_entries(t),
+        IsisTlv::IsReach(t) => split_tlv_entries(t),
+        IsisTlv::IpIntReach(t) => split_tlv_entries(t),
+        IsisTlv::IpExtReach(t) => split_tlv_entries(t),
         other => vec![other],
     }
 }
@@ -379,6 +422,27 @@ fn pack_into_fragments(
     frags
 }
 
+/// The members a pseudonode LSP lists, each with the code of the TLV
+/// that lists it: 22, or the old-style 2. What a pseudonode LSP says is
+/// this set and nothing else, so two that agree on it say the same.
+pub(super) fn pseudonode_members(lsp: &IsisLsp) -> Vec<(u8, IsisNeighborId)> {
+    let mut members = Vec::new();
+    for tlv in &lsp.tlvs {
+        match tlv {
+            IsisTlv::ExtIsReach(reach) => {
+                let code = IsisTlvType::ExtIsReach.into();
+                members.extend(reach.entries.iter().map(|e| (code, e.neighbor_id)));
+            }
+            IsisTlv::IsReach(reach) => {
+                let code = IsisTlvType::IsReach.into();
+                members.extend(reach.entries.iter().map(|e| (code, e.neighbor_id)));
+            }
+            _ => {}
+        }
+    }
+    members
+}
+
 pub fn dis_generate(
     top: &mut IsisTop,
     level: Level,
@@ -399,34 +463,47 @@ pub fn dis_generate(
     // (RFC 5306 §3.1 exit-failure), the LAN's pseudonode is too.
     let types = IsisLspTypes::from(level.digit()).with_ol_bits(top.overloaded);
 
-    // Build the single TLV 22 listing the DIS itself plus every Up
-    // neighbor on this LAN, then defer to the same splitter/packer
-    // used by router LSPs. Pseudonode LSPs carry no anchor TLVs
-    // (no hostname / cap / OL bit lives here — those belong to the
-    // DIS's own router LSP).
-    let mut is_reach = IsisTlvExtIsReach::default();
-    is_reach.entries.push(IsisTlvExtIsReachEntry {
-        neighbor_id: IsisNeighborId::from_sys_id(&top.config.net.sys_id(), 0),
-        metric: 0,
-        subs: vec![],
-    });
+    // List the DIS itself plus every Up neighbor on this LAN, each at
+    // metric 0, then defer to the same splitter/packer used by router
+    // LSPs. Pseudonode LSPs carry no anchor TLVs (no hostname / cap /
+    // OL bit lives here — those belong to the DIS's own router LSP).
+    // The list goes in TLV 22, in the old-style TLV 2, or in both, as
+    // the metric style has it: a router that computes from narrow
+    // metrics finds the LAN's members in TLV 2 alone.
+    let mut members = vec![IsisNeighborId::from_sys_id(&top.config.net.sys_id(), 0)];
     if let Some(link) = top.links.get(&ifindex) {
         for (sys_id, nbr) in link.state.nbrs.get(&level).iter() {
             if nbr.state == NfsmState::Up {
-                is_reach.entries.push(IsisTlvExtIsReachEntry {
-                    neighbor_id: IsisNeighborId::from_sys_id(sys_id, 0),
-                    metric: 0,
-                    subs: vec![],
-                });
+                members.push(IsisNeighborId::from_sys_id(sys_id, 0));
             }
         }
     }
 
-    let distributable: Vec<IsisTlv> = if is_reach.entries.is_empty() {
-        Vec::new()
-    } else {
-        split_distributable_at_255(IsisTlv::ExtIsReach(is_reach))
-    };
+    let style = top.config.metric_style();
+    let mut distributable: Vec<IsisTlv> = Vec::new();
+    if style.sends_wide() {
+        let is_reach = IsisTlvExtIsReach {
+            entries: members
+                .iter()
+                .map(|neighbor_id| IsisTlvExtIsReachEntry {
+                    neighbor_id: *neighbor_id,
+                    metric: 0,
+                    subs: vec![],
+                })
+                .collect(),
+        };
+        distributable.extend(split_distributable_at_255(IsisTlv::ExtIsReach(is_reach)));
+    }
+    if style.sends_narrow() {
+        let is_reach = IsisTlvIsReach {
+            virtual_flag: 0,
+            entries: members
+                .iter()
+                .map(|neighbor_id| IsisTlvIsReachEntry::new(*neighbor_id, 0))
+                .collect(),
+        };
+        distributable.extend(split_distributable_at_255(is_reach.into()));
+    }
 
     // RFC 9666 §4.2: pseudonodes within the Inside Area MUST also
     // advertise the Area Proxy TLV in their L2 LSP — an Inside Edge
@@ -1410,17 +1487,28 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
         anchors.push(te_router_id.into());
     }
 
-    // IS Reachability.
+    // IS Reachability. The metric style says where a neighbour goes:
+    // TLV 22, one instance an adjacency, with the sub-TLVs; the
+    // old-style TLV 2, which has room for the neighbour and a six-bit
+    // metric and nothing else; or both, at one metric.
+    let style = top.config.metric_style();
+    let mut narrow_is_reach = IsisTlvIsReach::default();
     for (_, link) in top.links.iter() {
         let Some((adj, _)) = &link.state.adj.get(&level) else {
             continue;
         };
+        let metric = style.advertised(link.config.metric());
+        if style.sends_narrow() {
+            narrow_is_reach
+                .entries
+                .push(IsisTlvIsReachEntry::new(*adj, narrow_metric(metric)));
+        }
 
         // Ext IS Reach.
         let mut ext_is_reach = IsisTlvExtIsReach::default();
         let mut is_reach = IsisTlvExtIsReachEntry {
             neighbor_id: *adj,
-            metric: link.config.metric(),
+            metric,
             subs: Vec::new(),
         };
         // Per-link ASLA sub-TLV (RFC 9479) carrying the Extended Admin
@@ -1514,7 +1602,9 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
 
         ext_is_reach.entries.push(is_reach);
 
-        distributable.push(ext_is_reach.into());
+        if style.sends_wide() {
+            distributable.push(ext_is_reach.into());
+        }
 
         // Shared Risk Link Group TLVs (138 / 139) — per-adjacency,
         // RFC 5307 (v4) / RFC 6119 (v6). Resolve the link's SRLG
@@ -1593,6 +1683,10 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
                 }
             }
         }
+    }
+
+    if !narrow_is_reach.entries.is_empty() {
+        distributable.push(narrow_is_reach.into());
     }
 
     // MT IS Reach (TLV 222) for MT 2 — RFC 5120 §7.2. Mirrors the
@@ -1679,7 +1773,14 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
     // kernel secondary) mask to the same prefix — advertise it once.
     // First entry wins, which also keeps the primary's Prefix-SID
     // sub-TLVs when a duplicate would have carried none.
+    //
+    // A router that sends old-style TLVs puts the same prefixes at the
+    // same metrics in them: its own in IP Internal Reachability (128),
+    // those it redistributes in IP External Reachability (130), which
+    // is the one with room for an external metric type.
     let mut ext_ip_reach = IsisTlvExtIpReach::default();
+    let mut ip_int_reach = IsisTlvIpIntReach::default();
+    let mut ip_ext_reach = IsisTlvIpExtReach::default();
     let mut seen_v4: BTreeSet<Ipv4Net> = BTreeSet::new();
     for (_, link) in top.links.iter() {
         if link.config.enable.v4 && has_level(link.state.level(), level) {
@@ -1725,8 +1826,9 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
                         .with_prefixlen(prefix.prefix_len() as usize)
                         .with_sub_tlv(has_subs)
                         .with_distribution(false);
+                    let metric = style.advertised(link.config.metric());
                     let mut entry = IsisTlvExtIpReachEntry {
-                        metric: link.config.metric(),
+                        metric,
                         flags,
                         prefix,
                         subs: vec![],
@@ -1738,6 +1840,11 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
                         entry.subs.push(prefix::IsisSubTlv::PrefixSid(sid));
                     }
                     ext_ip_reach.entries.push(entry);
+                    if style.sends_narrow() {
+                        ip_int_reach
+                            .entries
+                            .push(IsisTlvIpReachEntry::new(prefix, narrow_metric(metric)));
+                    }
                 }
             }
         }
@@ -1747,30 +1854,54 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
     // no interface to inherit a metric from, so it looks like a
     // default-cost interface route in receivers' RIBs rather than a
     // zero-cost shortcut.
-    ext_ip_reach.entries.extend(
-        top.config
-            .networks_v4
-            .iter()
-            .map(|prefix| ext_ip_reach_entry(*prefix, 10)),
-    );
+    for prefix in top.config.networks_v4.iter() {
+        ext_ip_reach.entries.push(ext_ip_reach_entry(*prefix, 10));
+        if style.sends_narrow() {
+            ip_int_reach
+                .entries
+                .push(IsisTlvIpReachEntry::new(*prefix, 10));
+        }
+    }
     // Redistributed IPv4 prefixes (`router isis / afi-safi ipv4 /
     // redistribute / <source>`). For each route delivered by RIB into
     // `top.redist_v4`, look up the per-(afi, source) override in
     // `top.config.redistribute`; respect `level` (target-side
     // filter), `metric` (static override), and `metric-type`
-    // (rib-metric-as-* uses the RIB cost; internal/external set is
-    // for the IPv6 X-bit / legacy TLV split — TLV 135 has no I/E bit
-    // so the type only affects metric source for IPv4).
-    ext_ip_reach.entries.extend(collect_redist_entries(
+    // (rib-metric-as-* uses the RIB cost; internal/external is the
+    // IPv6 X bit and the I/E bit of the old-style TLV 130 — TLV 135
+    // has no such bit, so there the type only says where the metric
+    // comes from).
+    for (prefix, metric, external) in collect_redist_entries(
         top.redist_v4,
         &top.config.redistribute,
         IsisRedistAfi::Ipv4,
         level,
         |route| route.metric,
-        |prefix, metric, _| ext_ip_reach_entry(prefix, metric),
-    ));
-    if !ext_ip_reach.entries.is_empty() {
+        |prefix, metric, metric_type| {
+            (
+                prefix,
+                style.advertised(metric),
+                redist_external_bit(metric_type),
+            )
+        },
+    ) {
+        ext_ip_reach
+            .entries
+            .push(ext_ip_reach_entry(prefix, metric));
+        if style.sends_narrow() {
+            let mut entry = IsisTlvIpReachEntry::new(prefix, narrow_metric(metric));
+            entry.external = external;
+            ip_ext_reach.entries.push(entry);
+        }
+    }
+    if style.sends_wide() && !ext_ip_reach.entries.is_empty() {
         distributable.push(ext_ip_reach.into());
+    }
+    if !ip_int_reach.entries.is_empty() {
+        distributable.push(ip_int_reach.into());
+    }
+    if !ip_ext_reach.entries.is_empty() {
+        distributable.push(ip_ext_reach.into());
     }
 
     // IPv6 Reachability.
@@ -1781,7 +1912,9 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
     // fallback — the same chain the MT IS-reach (TLV 222) uses above, so
     // a per-topology metric applies consistently to both the adjacency
     // and the prefix cost. In legacy (non-MT) mode there is a single
-    // topology, so the plain interface metric leaf is the metric.
+    // topology, so the plain interface metric leaf is the metric, as the
+    // metric style advertises it: TLV 236 has no old-style form, and a
+    // link's IPv6 prefix costs what the link does.
     let mt_v6 = top.config.mt_enabled && top.config.mt_topologies.contains(&MtId::Ipv6Unicast);
     let mut ipv6_reach = IsisTlvIpv6Reach::default();
     // Mask + dedup, the TLV 135 discipline above: RFC 5308 prefixes
@@ -1794,7 +1927,7 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
             let metric = if mt_v6 {
                 link.config.mt_metric(MtId::Ipv6Unicast)
             } else {
-                link.config.metric()
+                style.advertised(link.config.metric())
             };
             for v6addr in link.state.v6addr.iter() {
                 let prefix = v6addr.apply_mask();
@@ -2239,6 +2372,14 @@ fn proxy_prefix_sid(src: &IsisSubPrefixSid) -> IsisSubPrefixSid {
         algo: src.algo,
         sid: src.sid.clone(),
     }
+}
+
+/// A metric the style has brought within six bits already, as the
+/// octet an old-style entry holds.
+fn narrow_metric(metric: u32) -> u8 {
+    u8::try_from(metric)
+        .unwrap_or(NARROW_METRIC_MAX)
+        .min(NARROW_METRIC_MAX)
 }
 
 /// TLV 135 entry of the plain shape shared by `network` statements

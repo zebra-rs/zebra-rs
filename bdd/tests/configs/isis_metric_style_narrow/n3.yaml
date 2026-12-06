@@ -1,0 +1,44 @@
+# n3 — `metric-style narrow`, on the LAN with n2 (vn3ns, on br0). It
+# redistributes a static route with an external metric type, which an
+# old-style router says in the I/E bit of IP External Reachability (130).
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.90.3/32
+  ipv6:
+    address: 2001:db8:90::3/128
+- if-name: vn3ns
+  ipv4:
+    address: 192.168.91.3/24
+  ipv6:
+    address: 2001:db8:90:b::3/64
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 203.0.113.0/24
+        nexthop:
+        - address: 192.168.91.2
+  isis:
+    net: 49.0090.0000.0000.0003.00
+    hostname: n3
+    is-type: level-2-only
+    metric-style: narrow
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        static:
+          level: level-2
+          metric: 20
+          metric-type: external
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: vn3ns
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true

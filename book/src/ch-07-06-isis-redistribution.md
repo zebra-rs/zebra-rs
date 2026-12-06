@@ -97,6 +97,14 @@ Extended IP Reachability TLV (135) has no equivalent I/E bit, so for
 IPv4 `metric-type` only chooses the metric source — the prefix is
 carried the same way either way.
 
+A router with [`metric-style narrow` or `transition`](ch-07-14-isis-metric-style.md)
+also lists the redistributed IPv4 prefixes in the old-style IP External
+Reachability TLV (130), which does have the bit: there the `external`
+variants set I/E, and a router that reads narrow metrics prefers a route
+with an internal metric to one with an external metric whatever the two
+cost. The metric of that TLV is six bits, so one above 63 is advertised
+as 63.
+
 ## Filtering OSPF by route subtype
 
 The `ospf` source accepts a `match` filter that narrows which OSPF

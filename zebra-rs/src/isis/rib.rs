@@ -23,7 +23,7 @@ use isis_packet::srv6::EncapType;
 
 use super::config::MtId;
 use super::flex_algo::{FadConstraints, FlexAlgoEntry};
-use super::graph::{LspMap, graph, graph_flex_algo, graph_mt2};
+use super::graph::{LspMap, ReachV4, graph, graph_flex_algo, graph_mt2};
 use super::inst::{Isis, IsisTop, Message};
 use super::level::Level;
 use super::link::{Afi, IsisLink, LinkTop, nbr_v4_pick, v4_primary_where};
@@ -42,8 +42,8 @@ pub trait IsisRibFamily: Sized + 'static {
     type Addr: Ord + Copy + std::fmt::Debug + PartialEq;
     type Prefix: Ord + Copy + prefix_trie::Prefix;
     type Backup: std::fmt::Debug + Clone + PartialEq;
-    /// Concrete reach-entry type (IPv4: `IsisTlvExtIpReachEntry`,
-    /// IPv6: `IsisTlvIpv6ReachEntry`).
+    /// Concrete reach-entry type (IPv4: `ReachV4`, a TLV 135 entry and
+    /// its metric type; IPv6: `IsisTlvIpv6ReachEntry`).
     type Entry;
 
     fn addr_to_ip(addr: Self::Addr) -> IpAddr;
@@ -77,6 +77,19 @@ pub trait IsisRibFamily: Sized + 'static {
 
     /// Extract the metric from a reach entry.
     fn entry_metric(e: &Self::Entry) -> u32;
+
+    /// Whether a reach entry's metric is of the external type, which
+    /// only an old-style IPv4 entry can say.
+    fn entry_external(_e: &Self::Entry) -> bool {
+        false
+    }
+
+    /// Whether the family's prefixes are old-style ones under
+    /// `metric-style narrow`. Such a prefix's own metric counts toward
+    /// MaxPathMetric as a link's does. IPv6 has no old-style TLV: its
+    /// prefixes keep their 32-bit metric, and the limit is on the path
+    /// to the router that advertises them.
+    const NARROW_REACH: bool = false;
 
     /// Resolve the Prefix-SID (if present) for a reach entry.
     /// Returns `(sid_label, prefix_sid_tuple, no_php)`.
@@ -114,7 +127,8 @@ impl IsisRibFamily for V4 {
     type Addr = Ipv4Addr;
     type Prefix = Ipv4Net;
     type Backup = RepairPathMpls;
-    type Entry = IsisTlvExtIpReachEntry;
+    type Entry = ReachV4;
+    const NARROW_REACH: bool = true;
 
     fn addr_to_ip(addr: Ipv4Addr) -> IpAddr {
         IpAddr::V4(addr)
@@ -153,23 +167,27 @@ impl IsisRibFamily for V4 {
         level: &Level,
         sys_id: &IsisSysId,
         _mt2_mode: bool,
-    ) -> Option<&'a Vec<IsisTlvExtIpReachEntry>> {
+    ) -> Option<&'a Vec<ReachV4>> {
         top.reach_map.get(level).get(&Afi::Ip).get(sys_id)
     }
 
-    fn entry_prefix(e: &IsisTlvExtIpReachEntry) -> Ipv4Net {
+    fn entry_prefix(e: &ReachV4) -> Ipv4Net {
         e.prefix
     }
 
-    fn entry_metric(e: &IsisTlvExtIpReachEntry) -> u32 {
+    fn entry_metric(e: &ReachV4) -> u32 {
         e.metric
+    }
+
+    fn entry_external(e: &ReachV4) -> bool {
+        e.external
     }
 
     fn resolve_sid(
         top: &IsisTop,
         level: &Level,
         sys_id: &IsisSysId,
-        e: &IsisTlvExtIpReachEntry,
+        e: &ReachV4,
     ) -> (Option<u32>, Option<(SidLabelValue, LabelConfig)>, bool) {
         let sid = if let Some(prefix_sid) = e.prefix_sid() {
             match prefix_sid.sid {
@@ -346,6 +364,12 @@ pub fn spf_schedule_top(top: &mut IsisTop, level: Level) {
 /// SRv6 TI-LFA backups. All other fields are address-family-independent.
 pub struct SpfRoute<F: IsisRibFamily> {
     pub metric: u32,
+    /// The metric is of the external type: the prefix was taken from an
+    /// old-style TLV 130 entry with the I/E bit set. Such a route loses
+    /// to one of the internal type whatever the two cost (RFC 5302
+    /// section 3.2), so this is the first thing two routes to a prefix
+    /// are compared on.
+    pub external: bool,
     pub nhops: BTreeMap<F::Addr, SpfNexthop<F>>,
     pub sid: Option<u32>,
     pub prefix_sid: Option<(SidLabelValue, LabelConfig)>,
@@ -376,6 +400,7 @@ impl<F: IsisRibFamily> Clone for SpfRoute<F> {
     fn clone(&self) -> Self {
         Self {
             metric: self.metric,
+            external: self.external,
             nhops: self.nhops.clone(),
             sid: self.sid,
             prefix_sid: self.prefix_sid.clone(),
@@ -390,6 +415,7 @@ impl<F: IsisRibFamily> std::fmt::Debug for SpfRoute<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpfRoute")
             .field("metric", &self.metric)
+            .field("external", &self.external)
             .field("nhops", &self.nhops)
             .field("sid", &self.sid)
             .field("prefix_sid", &self.prefix_sid)
@@ -403,6 +429,7 @@ impl<F: IsisRibFamily> std::fmt::Debug for SpfRoute<F> {
 impl<F: IsisRibFamily> PartialEq for SpfRoute<F> {
     fn eq(&self, other: &Self) -> bool {
         self.metric == other.metric
+            && self.external == other.external
             && self.nhops == other.nhops
             && self.sid == other.sid
             && self.prefix_sid == other.prefix_sid
@@ -934,6 +961,15 @@ fn build_rib_from_spf<F: IsisRibFamily>(
 ) -> PrefixMap<F::Prefix, SpfRoute<F>> {
     let mut rib: PrefixMap<F::Prefix, SpfRoute<F>> = PrefixMap::new();
 
+    // MaxPathMetric of ISO 10589, for a router that computes from narrow
+    // metrics alone: a router further than it is unreachable, and so is
+    // a prefix whose own old-style metric takes the path past it. MT 2
+    // is a topology of wide metrics under every style.
+    let max_path_metric = top
+        .config
+        .metric_style()
+        .max_path_metric()
+        .filter(|_| !mt2_mode);
     // RFC 9666 §3.2: the L2 graph packs (inter-area, intra-area)
     // metric fields into the SPF cost while Area Proxy is in force
     // (see `area_proxy::encode_inter_metric`); collapse installed
@@ -1034,19 +1070,24 @@ fn build_rib_from_spf<F: IsisRibFamily>(
             continue;
         }
 
+        let vertex_metric = if packed_cost {
+            super::area_proxy::decode_metric(nhops.cost)
+        } else {
+            nhops.cost
+        };
+        if max_path_metric.is_some_and(|max| vertex_metric > max) {
+            continue;
+        }
+
         // TI-LFA backup stamping is deferred to the second pass below
         // so it sees the stabilised equal-metric merge.
         if let Some(entries) = F::reach_entries(top, &level, &dest_sys_id, mt2_mode) {
             for entry in entries.iter() {
                 let prefix = F::entry_prefix(entry);
                 let (sid, prefix_sid, no_php) = F::resolve_sid(top, &level, &dest_sys_id, entry);
-                let vertex_metric = if packed_cost {
-                    super::area_proxy::decode_metric(nhops.cost)
-                } else {
-                    nhops.cost
-                };
                 let route = SpfRoute::<F> {
                     metric: vertex_metric + F::entry_metric(entry),
+                    external: F::entry_external(entry),
                     nhops: spf_nhops.clone(),
                     sid,
                     prefix_sid,
@@ -1054,12 +1095,20 @@ fn build_rib_from_spf<F: IsisRibFamily>(
                     dest_vertex: Some(*node),
                     backup_as_primary: top.config.fast_reroute_backup_as_primary,
                 };
+                if F::NARROW_REACH && max_path_metric.is_some_and(|max| route.metric > max) {
+                    continue;
+                }
 
                 let tprefix = F::trunc_prefix(prefix);
                 if let Some(curr) = rib.get_mut(&tprefix) {
-                    if curr.metric > route.metric {
+                    // A route of the internal metric type is the better
+                    // one whatever the two cost; between two of a type,
+                    // the cheaper.
+                    let (curr_rank, rank) =
+                        ((curr.external, curr.metric), (route.external, route.metric));
+                    if curr_rank > rank {
                         *curr = route;
-                    } else if curr.metric == route.metric {
+                    } else if curr_rank == rank {
                         // Equal metric: anycast / shared loopback / sibling
                         // routes.  Merge primaries for ECMP at the RIB level.
                         // The post-loop backup pass skips multi-primary routes
@@ -2237,6 +2286,7 @@ fn build_rib6_from_flex_algo(
             prefix_sid: None,
             no_php: false,
             dest_vertex: Some(*node),
+            external: false,
             backup_as_primary: top.config.fast_reroute_backup_as_primary,
         };
 
@@ -2465,6 +2515,7 @@ fn build_rib_from_flex_algo(
                 // Prefix-SID flags, so per-algo no-PHP isn't carried yet.
                 no_php: false,
                 dest_vertex: Some(*node),
+                external: false,
                 backup_as_primary: top.config.fast_reroute_backup_as_primary,
             };
 
@@ -2797,6 +2848,7 @@ mod tests {
             prefix_sid: None,
             no_php: false,
             dest_vertex: None,
+            external: false,
             backup_as_primary: false,
         }
     }
@@ -3047,6 +3099,7 @@ mod tests {
             prefix_sid: None,
             no_php: false,
             dest_vertex: None,
+            external: false,
             backup_as_primary: false,
         };
         let entry = make_rib_entry(&route, Level::L2);
@@ -3211,6 +3264,7 @@ mod tests {
             prefix_sid: None,
             no_php: false,
             dest_vertex: None,
+            external: false,
             backup_as_primary: false,
         };
         let entry = make_rib_entry(&route, Level::L2);
@@ -3262,6 +3316,7 @@ mod tests {
             prefix_sid: None,
             no_php: false,
             dest_vertex: None,
+            external: false,
             backup_as_primary: true,
         };
         let entry = make_rib_entry(&route, Level::L2);
@@ -3353,6 +3408,7 @@ mod tests {
             prefix_sid: None,
             no_php: false,
             dest_vertex: None,
+            external: false,
             backup_as_primary: false,
         };
         let entry = make_rib_entry::<V6>(&route, Level::L1);
@@ -3392,6 +3448,7 @@ mod tests {
                 prefix_sid: None,
                 no_php: false,
                 dest_vertex: None,
+                external: false,
                 backup_as_primary: false,
             }
         }
@@ -3471,6 +3528,7 @@ mod tests {
             prefix_sid: None,
             no_php: false,
             dest_vertex: None,
+            external: false,
             backup_as_primary: false,
         };
         assert_eq!(
@@ -3516,5 +3574,300 @@ mod tests {
         // Transit hop (adjacency=false) always swaps, no-PHP or not.
         assert_eq!(ilm_uni_labels(16800, false, false), vec![16800]);
         assert_eq!(ilm_uni_labels(16800, false, true), vec![16800]);
+    }
+}
+
+#[cfg(test)]
+mod metric_style_tests {
+    //! Routes from the old-style reachability TLVs, from the LSDB to the
+    //! route table: what the metric style reads, how an external metric
+    //! ranks, and MaxPathMetric.
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::*;
+    use crate::isis::config::MetricStyle;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{LinkConfig, LinkState, LinkTimer, LinkV4Addr, NetworkType};
+    use crate::isis::lsdb::{Lsa, rebuild_reach_v4};
+    use crate::isis::neigh::Neighbor;
+    use crate::isis::packet::NeighborAddr4;
+    use crate::spf::SpfOpt;
+
+    fn sys(n: u8) -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        }
+    }
+
+    fn neighbours(entries: &[(u8, u8)]) -> IsisTlv {
+        IsisTlv::IsReach(IsisTlvIsReach {
+            virtual_flag: 0,
+            entries: entries
+                .iter()
+                .map(|(to, metric)| {
+                    IsisTlvIsReachEntry::new(IsisNeighborId::from_sys_id(&sys(*to), 0), *metric)
+                })
+                .collect(),
+        })
+    }
+
+    fn internal(entries: &[(&str, u8)]) -> IsisTlv {
+        IsisTlv::IpIntReach(IsisTlvIpIntReach {
+            entries: entries
+                .iter()
+                .map(|(prefix, metric)| IsisTlvIpReachEntry::new(prefix.parse().unwrap(), *metric))
+                .collect(),
+        })
+    }
+
+    fn external(entries: &[(&str, u8)]) -> IsisTlv {
+        IsisTlv::IpExtReach(IsisTlvIpExtReach {
+            entries: entries
+                .iter()
+                .map(|(prefix, metric)| {
+                    let mut entry = IsisTlvIpReachEntry::new(prefix.parse().unwrap(), *metric);
+                    entry.external = true;
+                    entry
+                })
+                .collect(),
+        })
+    }
+
+    /// Our router (system 0), with a point-to-point link to each of
+    /// `links`' routers — (interface, neighbour, metric) — and an LSDB of
+    /// `lsps`, all in old-style TLVs. Our own LSP lists the links.
+    fn domain(style: MetricStyle, links: &[(u32, u8, u8)], lsps: Vec<(u8, Vec<IsisTlv>)>) -> Isis {
+        let mut isis = fresh_isis();
+        isis.config.metric_style = Some(style);
+        assert_eq!(isis.config.net.sys_id(), sys(0));
+        for &(ifindex, to, metric) in links {
+            let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+            Box::leak(Box::new(prx));
+            let mut link = IsisLink {
+                ifindex,
+                ptx,
+                read_task: tokio::spawn(async {}),
+                flags: netlink_packet_route::link::LinkFlags::empty(),
+                circuit_id: 0,
+                config: LinkConfig::default(),
+                state: LinkState::default(),
+                timer: LinkTimer::default(),
+            };
+            *link.state.adj.get_mut(&Level::L2) =
+                Some((IsisNeighborId::from_sys_id(&sys(to), 0), None));
+            link.config.metric = Some(u32::from(metric));
+            link.state.v4addr.push(LinkV4Addr {
+                prefix: format!("10.0.{ifindex}.1/24").parse().unwrap(),
+                secondary: false,
+            });
+            let addr = format!("10.0.{ifindex}.2").parse().unwrap();
+            let mut nbr = Neighbor::new(isis.tx.clone(), ifindex, NetworkType::P2p, sys(to), None);
+            nbr.addr4.insert(addr, NeighborAddr4::new(addr, None));
+            link.state.nbrs.get_mut(&Level::L2).insert(sys(to), nbr);
+            isis.links.insert(ifindex, link);
+        }
+        let own: Vec<(u8, u8)> = links.iter().map(|(_, to, metric)| (*to, *metric)).collect();
+        let mut all = vec![(0, vec![neighbours(&own)])];
+        all.extend(lsps);
+        for (from, tlvs) in all {
+            let lsp = IsisLsp {
+                lsp_id: IsisLspId::new(sys(from), 0, 0),
+                hold_time: 1200,
+                tlvs,
+                ..Default::default()
+            };
+            let mut lsa = Lsa::new(lsp);
+            lsa.originated = from == 0;
+            isis.lsdb
+                .get_mut(&Level::L2)
+                .map
+                .insert(lsa.lsp.lsp_id, lsa);
+        }
+        rebuild_reach_v4(&mut isis.top(), Level::L2);
+        isis
+    }
+
+    /// The IPv6 routes the LSDB gives over the same tree: prefix to
+    /// metric. `prefixes` is what each router advertises in TLV 236, or
+    /// with `mt2` in the MT 2 topology's TLV 237, the tree then being
+    /// read as that topology's.
+    fn routes_v6(
+        isis: &mut Isis,
+        prefixes: &[(u8, &str, u32)],
+        mt2: bool,
+    ) -> BTreeMap<String, u32> {
+        for (from, prefix, metric) in prefixes {
+            let entry = IsisTlvIpv6ReachEntry {
+                metric: *metric,
+                flags: isis_packet::prefix::Ipv6ControlInfo::new(),
+                prefix: prefix.parse().unwrap(),
+                subs: Vec::new(),
+            };
+            let map = if mt2 {
+                &mut isis.mt2_reach_map_v6
+            } else {
+                &mut isis.reach_map_v6
+            };
+            map.get_mut(&Level::L2).insert(sys(*from), vec![entry]);
+        }
+        for link in isis.links.map.values_mut() {
+            for nbr in link.state.nbrs.get_mut(&Level::L2).values_mut() {
+                nbr.addr6l.push("fe80::2".parse().unwrap());
+            }
+        }
+        let mut top = isis.top();
+        let (graph, source, _) = graph(&mut top, Level::L2);
+        let source = source.expect("our router");
+        let tree = crate::spf::spf(&graph, source, &SpfOpt::full_path());
+        let rib = build_rib_from_spf::<V6>(
+            &mut top,
+            Level::L2,
+            source,
+            &tree,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            mt2,
+        );
+        rib.iter()
+            .map(|(prefix, route)| (prefix.to_string(), route.metric))
+            .collect()
+    }
+
+    /// The routes the LSDB gives: prefix to (metric, external metric
+    /// type, the interfaces it leaves through).
+    fn routes(isis: &mut Isis) -> BTreeMap<String, (u32, bool, Vec<u32>)> {
+        let mut top = isis.top();
+        let (graph, source, _) = graph(&mut top, Level::L2);
+        let source = source.expect("our router");
+        let tree = crate::spf::spf(&graph, source, &SpfOpt::full_path());
+        let rib = build_rib_from_spf::<V4>(
+            &mut top,
+            Level::L2,
+            source,
+            &tree,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        rib.iter()
+            .map(|(prefix, route)| {
+                let ifindexes = route.nhops.values().map(|nhop| nhop.ifindex).collect();
+                (
+                    prefix.to_string(),
+                    (route.metric, route.external, ifindexes),
+                )
+            })
+            .collect()
+    }
+
+    /// A router that sends old-style TLVs alone has no neighbour and no
+    /// prefix to one that reads wide metrics — the default, and what
+    /// every release before this one did. `narrow` and `transition` read
+    /// them.
+    #[tokio::test]
+    async fn old_style_tlvs_are_routes_under_narrow_and_transition_only() {
+        let lsps = || {
+            vec![(
+                9,
+                vec![neighbours(&[(0, 10)]), internal(&[("192.0.2.0/24", 20)])],
+            )]
+        };
+        let mut isis = domain(MetricStyle::Wide, &[(7, 9, 10)], lsps());
+        assert_eq!(routes(&mut isis), BTreeMap::new());
+        for style in [MetricStyle::Narrow, MetricStyle::Transition] {
+            let mut isis = domain(style, &[(7, 9, 10)], lsps());
+            assert_eq!(
+                routes(&mut isis),
+                BTreeMap::from([("192.0.2.0/24".to_string(), (30, false, vec![7]))]),
+                "{style}"
+            );
+        }
+    }
+
+    /// RFC 5302 section 3.2: a route with an external metric loses to
+    /// one with an internal metric whatever the two cost. Here the
+    /// external one is the cheaper — 10 to its router and a metric of 1,
+    /// which RFC 3787 section 5 reads as 65 — and the internal one, at
+    /// 90, is the route. Alone, the external one is.
+    #[tokio::test]
+    async fn an_external_metric_loses_to_an_internal_one_whatever_they_cost() {
+        let links = [(7, 9, 10), (8, 10, 60)];
+        let by_external = (
+            9,
+            vec![neighbours(&[(0, 10)]), external(&[("203.0.113.0/24", 1)])],
+        );
+        let by_internal = (
+            10,
+            vec![neighbours(&[(0, 60)]), internal(&[("203.0.113.0/24", 30)])],
+        );
+        let nothing = (10, vec![neighbours(&[(0, 60)])]);
+
+        let mut isis = domain(
+            MetricStyle::Narrow,
+            &links,
+            vec![by_external.clone(), by_internal],
+        );
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([("203.0.113.0/24".to_string(), (90, false, vec![8]))])
+        );
+        let mut isis = domain(MetricStyle::Narrow, &links, vec![by_external, nothing]);
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([("203.0.113.0/24".to_string(), (75, true, vec![7]))])
+        );
+    }
+
+    /// ISO 10589 MaxPathMetric: to a router that computes from narrow
+    /// metrics alone, what is further than 1023 is unreachable. A chain
+    /// of routers 63 apart puts the sixteenth at 1008: a prefix of
+    /// metric 15 there is the last one reachable. `transition` computes
+    /// from wide metrics too and has no such limit.
+    ///
+    /// An IPv6 prefix has no old-style TLV and keeps its 32-bit metric:
+    /// the sixteenth router's is reachable whatever it costs, and the
+    /// seventeenth's is not, that router being past the limit. The MT 2
+    /// topology is one of wide metrics under every style, where a link
+    /// of metric 1000 is an ordinary one: it has no limit.
+    #[tokio::test]
+    async fn a_destination_further_than_max_path_metric_is_unreachable_under_narrow() {
+        let chain = || -> Vec<(u8, Vec<IsisTlv>)> {
+            (1..=17u8)
+                .map(|n| {
+                    let mut tlvs = vec![neighbours(&[(n - 1, 63), (n + 1, 63)])];
+                    match n {
+                        16 => tlvs.push(internal(&[("10.16.0.0/24", 15), ("10.16.1.0/24", 16)])),
+                        17 => tlvs.push(internal(&[("10.17.0.0/24", 0)])),
+                        _ => {}
+                    }
+                    (n, tlvs)
+                })
+                .collect()
+        };
+        let v6 = [(16, "2001:db8:16::/64", 2000), (17, "2001:db8:17::/64", 0)];
+        let mut isis = domain(MetricStyle::Narrow, &[(7, 1, 63)], chain());
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([("10.16.0.0/24".to_string(), (1023, false, vec![7]))])
+        );
+        let every_v6 = BTreeMap::from([
+            ("2001:db8:16::/64".to_string(), 3008),
+            ("2001:db8:17::/64".to_string(), 1071),
+        ]);
+        assert_eq!(
+            routes_v6(&mut isis, &v6, false),
+            BTreeMap::from([("2001:db8:16::/64".to_string(), 3008)])
+        );
+        assert_eq!(routes_v6(&mut isis, &v6, true), every_v6, "MT 2");
+        let mut isis = domain(MetricStyle::Transition, &[(7, 1, 63)], chain());
+        assert_eq!(routes_v6(&mut isis, &v6, false), every_v6);
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([
+                ("10.16.0.0/24".to_string(), (1023, false, vec![7])),
+                ("10.16.1.0/24".to_string(), (1024, false, vec![7])),
+                ("10.17.0.0/24".to_string(), (1071, false, vec![7])),
+            ])
+        );
     }
 }

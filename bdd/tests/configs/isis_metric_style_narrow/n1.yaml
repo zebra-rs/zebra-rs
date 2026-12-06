@@ -1,0 +1,33 @@
+# n1 — `metric-style narrow`. Its point-to-point link to n2 is configured
+# at metric 100, which the six bits of an old-style TLV have no room for:
+# it is advertised as 63, for the link and for its prefixes.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.90.1/32
+  ipv6:
+    address: 2001:db8:90::1/128
+- if-name: n1-n2
+  ipv4:
+    address: 192.168.90.1/30
+  ipv6:
+    address: 2001:db8:90:a::1/64
+router:
+  isis:
+    net: 49.0090.0000.0000.0001.00
+    hostname: n1
+    is-type: level-2-only
+    metric-style: narrow
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: n1-n2
+      network-type: point-to-point
+      metric: 100
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
