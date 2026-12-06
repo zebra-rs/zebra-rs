@@ -4681,10 +4681,11 @@ module config {
           // VRF's routing table. The `vrf` key is a plain string
           // (staging-friendly, like `router static`'s per-VRF list)
           // so the VRF need not yet exist at the top-level `vrf` list
-          // when this config is parsed. Exposed subset: net / is-type,
-          // the instance + per-interface timers, and afi-safi network
-          // / redistribution; more leaves land as the per-VRF surface
-          // widens toward full parity with the default instance.
+          // when this config is parsed. Exposed subset: net / is-type
+          // / metric-style, the instance + per-interface timers, and
+          // afi-safi network / redistribution; more leaves land as the
+          // per-VRF surface widens toward full parity with the default
+          // instance.
           key "name";
           leaf name {
             ext:help "VRF name";
@@ -4706,6 +4707,35 @@ module config {
               enum level-1-2;
               enum level-2-only;
             }
+          }
+          leaf metric-style {
+            ext:help "Metric style: wide (default), narrow or transition";
+            // Forwarded to the child's `/router/isis/metric-style`
+            // callback. The style is the instance's own: a VRF whose
+            // CE runs narrow metrics does not put the default instance,
+            // or another VRF, on them.
+            type enumeration {
+              enum wide {
+                description
+                  "Send and use the wide-metric TLVs only: Extended IS
+                   Reachability (22) and Extended IP Reachability
+                   (135).";
+              }
+              enum narrow {
+                description
+                  "Send and use the old-style TLVs only: IS Reachability
+                   (2), IP Internal Reachability (128) and IP External
+                   Reachability (130).";
+              }
+              enum transition {
+                description
+                  "Send and use both styles.";
+              }
+            }
+            description
+              "Which reachability TLVs this VRF's instance sends and
+               computes routes from. Absent is wide. See the leaf of the
+               same name under `router isis`.";
           }
           leaf te-router-id {
             ext:help "Traffic-engineering stable Router ID";

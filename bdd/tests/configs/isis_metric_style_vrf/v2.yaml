@@ -1,0 +1,23 @@
+# v2 — a router on `metric-style narrow`, the neighbour of v1's vrf-a
+# instance over v2-v1. Its loopback is the prefix v1 learns in the VRF.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.94.2/32
+- if-name: v2-v1
+  ipv4:
+    address: 192.168.94.2/30
+router:
+  isis:
+    net: 49.0094.0000.0000.0002.00
+    hostname: v2
+    is-type: level-2-only
+    metric-style: narrow
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: v2-v1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
