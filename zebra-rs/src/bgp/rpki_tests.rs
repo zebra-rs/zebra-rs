@@ -514,8 +514,8 @@ async fn without_rpki_every_route_is_not_found() {
     }
 }
 
-/// An instance that was never attached — a VRF's, for now — finds every
-/// route not-found although the daemon has VRPs.
+/// An instance that was never attached finds every route not-found
+/// although the daemon has VRPs.
 #[tokio::test]
 async fn an_instance_that_is_not_attached_finds_nothing() {
     let mut lab = Lab::new(1);
@@ -524,6 +524,50 @@ async fn an_instance_that_is_not_attached_finds_nothing() {
     lab.vrps(&[("192.0.2.0/24", 24, 65009)]).await;
     lab.announce(a, P4, "65002 65001", NH4).await;
     assert_eq!(lab.state(P4, a), Some(NotFound));
+}
+
+/// A VRF's task is given the RPKI task's handle when the default
+/// instance starts it, and subscribes for itself: its route table has
+/// the column of validation codes as soon as `rpki` is in use. Nothing
+/// is configured for it under the VRF.
+#[tokio::test]
+async fn a_vrf_task_is_attached_when_it_is_started() {
+    let mut lab = Lab::new(1);
+    assert!(lab.bgp.rpki_handle.is_some());
+    let cfg = crate::bgp::vrf_config::BgpVrfConfig::default();
+    let handle = lab.bgp.spawn_vrf_task("red", &cfg, 16, None, None);
+    // The VRF's subscription reaches the RPKI task; the VRPs after it.
+    lab.vrps(&[("192.0.2.0/24", 24, 65009)]).await;
+
+    let show = |tx: tokio::sync::mpsc::UnboundedSender<crate::config::DisplayRequest>| async move {
+        let paths = ["show", "bgp"]
+            .iter()
+            .map(|name| crate::config::CommandPath {
+                name: name.to_string(),
+                ..Default::default()
+            })
+            .collect();
+        let (resp, mut rx) = mpsc::channel(1);
+        tx.send(crate::config::DisplayRequest {
+            paths,
+            json: false,
+            resp,
+        })
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the VRF's task answers")
+            .unwrap()
+    };
+    // The title line is moved over by the column of validation codes.
+    let out = show(handle.show_tx.clone()).await;
+    assert!(out.contains("\n     Network"), "{out}");
+
+    // Without the handle a VRF's task has nothing to read.
+    lab.bgp.rpki_handle = None;
+    let bare = lab.bgp.spawn_vrf_task("blue", &cfg, 17, None, None);
+    let out = show(bare.show_tx.clone()).await;
+    assert!(out.contains("\n    Network"), "{out}");
 }
 
 /// The origin of a route with an empty AS_PATH — one originated inside
@@ -1260,6 +1304,33 @@ async fn show_bgp_rpki_is_answered_by_the_instance() {
         let out = table(&lab.bgp, Args(Default::default()), false).unwrap();
         assert!(out.contains("\nV"), "N={n}:\n{out}");
         assert!(!out.contains("\nI"), "N={n}:\n{out}");
+    }
+}
+
+/// `show bgp vrf X rpki …` for a VRF with no BGP task — not configured
+/// under `router bgp`, or not yet started — comes to the default
+/// instance with `vrf` in its path, and is told so rather than answered
+/// from the default instance's routes.
+#[tokio::test]
+async fn show_bgp_vrf_rpki_for_a_vrf_that_is_not_running_says_so() {
+    use crate::config::Args;
+    let mut lab = Lab::new(1);
+    let a = lab.peer(NH4, 65002, |_| {});
+    lab.vrps(&[("192.0.2.0/24", 24, 65009)]).await;
+    lab.announce(a, P4, "65002 65001", NH4).await;
+    for path in [
+        "/show/bgp/vrf/rpki",
+        "/show/bgp/vrf/rpki/ipv4",
+        "/show/bgp/vrf/rpki/ipv6",
+    ] {
+        let f = lab
+            .bgp
+            .show_cb
+            .get(path)
+            .unwrap_or_else(|| panic!("{path}"));
+        let args = Args(["red".to_string(), "invalid".to_string()].into());
+        let out = f(&lab.bgp, args, false).unwrap();
+        assert_eq!(out, "% BGP VRF red is not running\n", "{path}");
     }
 }
 

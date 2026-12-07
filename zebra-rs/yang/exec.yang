@@ -46,7 +46,8 @@ module exec {
   // IPv4/IPv6 unicast Loc-RIB selectors shared by the default-VRF
   // `show bgp …` tree and the per-VRF `show bgp vrf <name> …` tree. A
   // bare address does a longest-match lookup; a prefix matches exactly;
-  // `longer-prefix` widens it to equal-or-more-specific.
+  // `longer-prefix` widens it to equal-or-more-specific; `rpki` picks
+  // the routes in one origin validation state.
   grouping bgp-show-afi-rib {
     list ipv4 {
       ext:help "BGP IPv4 unicast RIB";
@@ -90,6 +91,30 @@ module exec {
       }
       leaf longer-prefix {
         ext:help "Prefixes equal to or more specific than the given prefix";
+        type empty;
+      }
+    }
+    // The unicast routes in one RPKI origin validation state (RFC
+    // 6811): `show bgp rpki invalid`, `show bgp rpki valid ipv6`,
+    // `show bgp vrf X rpki invalid`. No family keyword is IPv4 unicast,
+    // as for `show bgp` itself.
+    list rpki {
+      ext:help "Routes by RPKI origin validation state";
+      key state;
+      leaf state {
+        ext:help "Validation state";
+        type enumeration {
+          enum valid;
+          enum invalid;
+          enum not-found;
+        }
+      }
+      leaf ipv4 {
+        ext:help "IPv4 unicast";
+        type empty;
+      }
+      leaf ipv6 {
+        ext:help "IPv6 unicast";
         type empty;
       }
     }
@@ -814,29 +839,6 @@ module exec {
         }
       }
       uses bgp-show-afi-rib;
-      // The unicast routes in one RPKI origin validation state (RFC
-      // 6811): `show bgp rpki invalid`, `show bgp rpki valid ipv6`. No
-      // family keyword is IPv4 unicast, as for `show bgp` itself.
-      list rpki {
-        ext:help "Routes by RPKI origin validation state";
-        key state;
-        leaf state {
-          ext:help "Validation state";
-          type enumeration {
-            enum valid;
-            enum invalid;
-            enum not-found;
-          }
-        }
-        leaf ipv4 {
-          ext:help "IPv4 unicast";
-          type empty;
-        }
-        leaf ipv6 {
-          ext:help "IPv6 unicast";
-          type empty;
-        }
-      }
       // VPNv4 (SAFI 128) Loc-RIB across every route distinguisher.
       // Mirrors the `ipv4` list above: a bare address after `vpnv4`
       // does a longest-match lookup inside each RD's table; a prefix

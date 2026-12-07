@@ -1467,6 +1467,10 @@ pub struct Bgp {
     /// may give another origin validation state. Closed and idle until
     /// [`Bgp::rpki_attach`].
     pub rpki_rx: UnboundedReceiver<crate::rpki::RpkiRx>,
+    /// The RPKI task's handle, kept for the VRFs: each VRF's task is
+    /// given it when it is started ([`Bgp::spawn_vrf_task`]) and
+    /// subscribes for itself.
+    pub rpki_handle: Option<crate::rpki::Handle>,
     /// Handle into the BFD instance's client-request channel — used
     /// by the per-neighbor `bfd { enabled }` path to submit
     /// `ClientReq::Subscribe` / `Unsubscribe`. `None` means BFD has
@@ -1721,6 +1725,7 @@ impl Bgp {
             // The sender is dropped here: nothing arrives until
             // `rpki_attach` puts a subscribed channel in its place.
             rpki_rx: mpsc::unbounded_channel().1,
+            rpki_handle: None,
             bfd_client_tx,
             bfd_event_tx,
             bfd_event_rx,
@@ -2443,21 +2448,7 @@ impl Bgp {
         };
         let kernel = self.rib_known_vrfs.get(name).cloned();
         let srv6 = self.alloc_vrf_sid(&cfg);
-        let new_handle = super::vrf::spawn_bgp_vrf(
-            name.to_string(),
-            &cfg,
-            &self.neighbor_groups,
-            self.router_id,
-            self.asn,
-            preserved_label,
-            kernel,
-            &self.rib_subscriber,
-            srv6,
-            self.tracing.clone(),
-            self.vrf_global_tx.clone(),
-            self.policy_tx.clone(),
-            self.bfd_client_tx.clone(),
-        );
+        let new_handle = self.spawn_vrf_task(name, &cfg, preserved_label, kernel, srv6);
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
@@ -3339,21 +3330,7 @@ impl Bgp {
             // VRFs (None for MPLS-mode, or srv6 before the locator
             // resolves — reconciled on the next locator update).
             let srv6 = self.alloc_vrf_sid(&cfg);
-            let handle = super::vrf::spawn_bgp_vrf(
-                name.clone(),
-                &cfg,
-                &self.neighbor_groups,
-                self.router_id,
-                self.asn,
-                label,
-                kernel,
-                &self.rib_subscriber,
-                srv6,
-                self.tracing.clone(),
-                self.vrf_global_tx.clone(),
-                self.policy_tx.clone(),
-                self.bfd_client_tx.clone(),
-            );
+            let handle = self.spawn_vrf_task(&name, &cfg, label, kernel, srv6);
             self.seed_mup_segment_catalog(&handle);
             self.register_vrf_show(&name, &handle);
             self.vrf_registry.insert(name, handle);
@@ -3806,21 +3783,7 @@ impl Bgp {
         // installs the decap, now that the kernel table id is known.
         let srv6 = self.preserved_srv6(preserved_sid);
         let table_id = kernel.table_id;
-        let new_handle = super::vrf::spawn_bgp_vrf(
-            name.to_string(),
-            &cfg,
-            &self.neighbor_groups,
-            self.router_id,
-            self.asn,
-            preserved_label,
-            Some(kernel),
-            &self.rib_subscriber,
-            srv6,
-            self.tracing.clone(),
-            self.vrf_global_tx.clone(),
-            self.policy_tx.clone(),
-            self.bfd_client_tx.clone(),
-        );
+        let new_handle = self.spawn_vrf_task(name, &cfg, preserved_label, Some(kernel), srv6);
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
@@ -6534,6 +6497,36 @@ impl Bgp {
         self.rib_subscriber.send_ilm_del(label, entry);
     }
 
+    /// Start the task of VRF `name`, with what every VRF's task is
+    /// given of this instance. A VRF's task is started in four places —
+    /// at a commit, and again for its kernel device, its label or its
+    /// SID — and they differ in `label`, `kernel` and `srv6` alone.
+    pub(super) fn spawn_vrf_task(
+        &self,
+        name: &str,
+        cfg: &super::vrf_config::BgpVrfConfig,
+        label: u32,
+        kernel: Option<RibKnownVrf>,
+        srv6: Option<super::vrf::Srv6VrfSid>,
+    ) -> super::vrf::BgpVrfHandle {
+        super::vrf::spawn_bgp_vrf(
+            name.to_string(),
+            cfg,
+            &self.neighbor_groups,
+            self.router_id,
+            self.asn,
+            label,
+            kernel,
+            &self.rib_subscriber,
+            srv6,
+            self.tracing.clone(),
+            self.vrf_global_tx.clone(),
+            self.policy_tx.clone(),
+            self.bfd_client_tx.clone(),
+            self.rpki_handle.clone(),
+        )
+    }
+
     /// A per-VRF label from the service labels, or 0 with the dynamic
     /// range full: the VRF spawns label-less and
     /// `service_labels_reconcile` relabels it once room returns.
@@ -6564,21 +6557,7 @@ impl Bgp {
         // A relabel swaps only the MPLS label; the End.DT46 SID (for an
         // srv6-mode VRF) is preserved and re-installed unchanged.
         let srv6 = self.preserved_srv6(preserved_sid);
-        let new_handle = super::vrf::spawn_bgp_vrf(
-            name.to_string(),
-            &cfg,
-            &self.neighbor_groups,
-            self.router_id,
-            self.asn,
-            label,
-            kernel,
-            &self.rib_subscriber,
-            srv6,
-            self.tracing.clone(),
-            self.vrf_global_tx.clone(),
-            self.policy_tx.clone(),
-            self.bfd_client_tx.clone(),
-        );
+        let new_handle = self.spawn_vrf_task(name, &cfg, label, kernel, srv6);
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
@@ -8413,7 +8392,16 @@ impl Bgp {
     /// The RPKI task answers the subscription with
     /// [`RpkiRx::ChangedAll`](crate::rpki::RpkiRx): a route validated
     /// before the task saw the subscription may have missed a change.
+    ///
+    /// The handle is kept for the VRFs, whose tasks are attached as
+    /// they are started. `spawn_bgp` calls this before the instance has
+    /// read any configuration, so no VRF's task is running yet.
     pub fn rpki_attach(&mut self, handle: crate::rpki::Handle) {
+        debug_assert!(
+            self.vrf_registry.is_empty(),
+            "a VRF task started before the instance was attached validates nothing"
+        );
+        self.rpki_handle = Some(handle.clone());
         let view = super::rpki::RpkiView::new(handle.db, self.asn);
         if let Some(pool) = self.shards.as_ref() {
             pool.broadcast(|| super::shard::ShardMsg::RpkiAttach(view.clone()));
@@ -8427,22 +8415,11 @@ impl Bgp {
         self.rpki_rx = rx;
     }
 
-    /// VRPs changed: bring the origin validation state of the received
-    /// IPv4 and IPv6 unicast routes they cover up to date, from the
-    /// Adj-RIB-In. No Route Refresh is sent (RFC 9324): every received
-    /// route is kept, whatever `soft-reconfiguration inbound` says.
-    ///
-    /// The whole walk runs in one step. A change that covers the full
-    /// table costs what a change of every neighbor's inbound policy
-    /// costs; spreading it over turns of the event loop comes with the
-    /// RTR client, for which such changes are routine.
+    /// VRPs changed: look again at the received routes they cover
+    /// ([`route_rpki_changed`](super::route::route_rpki_changed)). Each
+    /// VRF's task is told by the RPKI task itself and does the same for
+    /// its own routes.
     pub(super) fn process_rpki_msg(&mut self, msg: crate::rpki::RpkiRx) {
-        use bgp_packet::{Afi, AfiSafi, Safi};
-
-        let (v4, v6) = match msg {
-            crate::rpki::RpkiRx::Changed { v4, v6 } => (Some(v4), Some(v6)),
-            crate::rpki::RpkiRx::ChangedAll => (None, None),
-        };
         let import_dispatcher = super::vrf::VrfImportDispatcher {
             rib_known_vrfs: &self.rib_known_vrfs,
             vrf_registry: &self.vrf_registry,
@@ -8467,35 +8444,7 @@ impl Bgp {
             vrf_transport_v6: None,
             as_sets_withdraw: self.as_sets_withdraw,
         };
-
-        // IPv4 unicast: the shards hold the Adj-RIB-In.
-        if v4.as_ref().is_none_or(|within| !within.is_empty()) {
-            let replay_all = super::route::rpki_out_policy_in_use(
-                &self.peers,
-                AfiSafi::new(Afi::Ip, Safi::Unicast),
-            );
-            match self.shards.as_ref() {
-                // The answers come back through `process_shard_result`.
-                Some(pool) => pool.broadcast(|| super::shard::ShardMsg::RpkiRevalidateV4 {
-                    within: v4.clone(),
-                    replay_all,
-                }),
-                None => {
-                    let outs = bgp_ref
-                        .shard
-                        .handle(super::shard::ShardMsg::RpkiRevalidateV4 {
-                            within: v4,
-                            replay_all,
-                        });
-                    super::route::route_rpki_apply_v4(&mut bgp_ref, &mut self.peers, None, outs);
-                }
-            }
-        }
-
-        // IPv6 unicast: main's, at every shard count.
-        if v6.as_ref().is_none_or(|within| !within.is_empty()) {
-            super::route::route_rpki_revalidate_v6(&mut bgp_ref, &mut self.peers, v6.as_deref());
-        }
+        super::route::route_rpki_changed(&mut bgp_ref, &mut self.peers, self.shards.as_ref(), msg);
     }
 
     /// `maximum-prefix` at N>1: the last answer of a barrier round may end the

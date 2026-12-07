@@ -378,6 +378,92 @@ fn show_bgp_rpki_grammar_routes_to_bgp() {
     }
 }
 
+/// `show bgp vrf X rpki <state> [ipv4|ipv6]`: the same selector inside
+/// a VRF. The manager takes `vrf X` out and hands the VRF's task the
+/// command the default instance would get; while no task runs for the
+/// VRF the default instance answers under the path with `vrf` in it.
+#[test]
+fn show_bgp_vrf_rpki_grammar_routes_to_the_vrf() {
+    let cm = manager("show-bgp-vrf-rpki");
+    let exec = cm.modes.get("exec").expect("exec mode");
+    let cases: [(&str, &str, &str, &[&str]); 5] = [
+        (
+            "show bgp vrf red rpki valid",
+            "/show/bgp/vrf/rpki",
+            "/show/bgp/rpki",
+            &["valid"],
+        ),
+        (
+            "show bgp vrf red rpki invalid",
+            "/show/bgp/vrf/rpki",
+            "/show/bgp/rpki",
+            &["invalid"],
+        ),
+        (
+            "show bgp vrf red rpki not-found",
+            "/show/bgp/vrf/rpki",
+            "/show/bgp/rpki",
+            &["not-found"],
+        ),
+        (
+            "show bgp vrf red rpki invalid ipv4",
+            "/show/bgp/vrf/rpki/ipv4",
+            "/show/bgp/rpki/ipv4",
+            &["invalid"],
+        ),
+        (
+            "show bgp vrf red rpki invalid ipv6",
+            "/show/bgp/vrf/rpki/ipv6",
+            "/show/bgp/rpki/ipv6",
+            &["invalid"],
+        ),
+    ];
+    for (cmd, path, in_vrf, args) in cases {
+        let (code, _, state) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(code, ExecCode::Success, "parse `{cmd}`");
+        assert_eq!(show_proto(&state.paths), "bgp", "routing for `{cmd}`");
+        // As the default instance gets it, with the VRF's name first.
+        let (got, got_args) = path_from_command(&state.paths);
+        assert_eq!(got, path, "`{cmd}`");
+        assert_eq!(got_args.0[0], "red", "`{cmd}`");
+        assert_eq!(
+            got_args.0.iter().skip(1).collect::<Vec<_>>(),
+            args,
+            "`{cmd}`"
+        );
+        // As the VRF's task gets it.
+        let (name, rewritten) = vrf_redirect_split(&state.paths).expect("a VRF command");
+        assert_eq!(name, "red", "`{cmd}`");
+        let (got, got_args) = path_from_command(&rewritten);
+        assert_eq!(got, in_vrf, "`{cmd}`");
+        assert_eq!(got_args.0, args, "`{cmd}`");
+    }
+
+    let refused = [
+        ("show bgp vrf red rpki", ExecCode::Incomplete),
+        ("show bgp vrf red rpki notfound", ExecCode::Nomatch),
+        ("show bgp vrf red rpki invalid vpnv4", ExecCode::Nomatch),
+    ];
+    for (cmd, code) in refused {
+        let (got, _, _) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(got, code, "`{cmd}`");
+    }
+
+    // What was there under `show bgp vrf X` parses as it did: an
+    // address after the name is still a lookup in the IPv4 table.
+    for (cmd, path) in [
+        ("show bgp vrf red", "/show/bgp/vrf"),
+        ("show bgp vrf red ipv4", "/show/bgp/vrf/ipv4"),
+        ("show bgp vrf red 10.0.0.1", "/show/bgp/vrf/ipv4"),
+        ("show bgp vrf red ipv6", "/show/bgp/vrf/ipv6"),
+        ("show bgp vrf red summary", "/show/bgp/vrf/summary"),
+    ] {
+        let (code, _, state) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(code, ExecCode::Success, "parse `{cmd}`");
+        assert_eq!(path_from_command(&state.paths).0, path, "`{cmd}`");
+    }
+}
+
 /// A commit reaches the task as one line per node that differs, and the
 /// database follows each commit: an entry added, its max-length changed
 /// and removed, an origin AS added and removed, a prefix removed, the

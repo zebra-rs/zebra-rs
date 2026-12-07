@@ -277,6 +277,10 @@ pub fn compute_vrf_neighbor_diff(
 /// `global_tx` is the shared sender every VRF task uses to push
 /// back to the global runtime (one channel, fanned in from every
 /// VRF).
+///
+/// `rpki` is the RPKI task's handle: the VRF's task reads the daemon's
+/// validation database through it and subscribes to its changes
+/// ([`BgpVrf::rpki_attach`]). `None` only where no such task runs.
 pub fn spawn_bgp_vrf(
     name: String,
     cfg: &BgpVrfConfig,
@@ -291,6 +295,7 @@ pub fn spawn_bgp_vrf(
     global_tx: UnboundedSender<BgpGlobalMsg>,
     policy_tx: UnboundedSender<crate::policy::Message>,
     bfd_client_tx: Option<UnboundedSender<crate::bfd::inst::ClientReq>>,
+    rpki: Option<crate::rpki::Handle>,
 ) -> BgpVrfHandle {
     // Snapshot for logging + ILM install so we can move
     // `kernel` into the ctx-building arm without re-borrowing
@@ -342,6 +347,11 @@ pub fn spawn_bgp_vrf(
     // the Subscribe would be answered into a channel the actor does not
     // have yet.
     vrf.subscribe_policy(policy_tx);
+    // Before any neighbor exists: every route this VRF receives is
+    // validated against the daemon's one database.
+    if let Some(rpki) = rpki {
+        vrf.rpki_attach(rpki);
+    }
     vrf.set_bfd_client(bfd_client_tx);
     // Inter-AS Option AB: re-export imported VPNv4 routes (see the field
     // doc on `BgpVrf`). Carried from the staged VRF config.
@@ -1044,6 +1054,7 @@ mod tests {
             global_tx,
             policy_tx,
             /* bfd */ None,
+            /* rpki */ None,
         )
     }
 

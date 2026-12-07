@@ -1,0 +1,126 @@
+# pe1 has one CE in VRF red and one in VRF blue. `rpki` is the daemon's:
+# nothing under `router bgp vrf` turns validation on, and both VRFs read
+# the same VRPs. The policy that drops invalid routes is on red's
+# neighbor only.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+- name: blue
+  ipv4:
+    route-target:
+      import:
+      - 65000:2
+      export:
+      - 65000:2
+  ipv6:
+    route-target:
+      import:
+      - 65000:2
+      export:
+      - 65000:2
+rpki:
+  static:
+  # ce1's AS: 10.1.1.0/24 and 2001:db8:11::/48 are valid.
+  - prefix: 10.1.1.0/24
+    origin-as:
+    - as: 65001
+  - prefix: 2001:db8:11::/48
+    origin-as:
+    - as: 65001
+  # Another AS: 10.1.2.0/24 and 2001:db8:12::/48 are invalid.
+  - prefix: 10.1.2.0/24
+    origin-as:
+    - as: 65009
+  - prefix: 2001:db8:12::/48
+    origin-as:
+    - as: 65009
+  # The same for what ce2 originates, in AS 65002.
+  - prefix: 10.2.1.0/24
+    origin-as:
+    - as: 65002
+  - prefix: 2001:db8:21::/48
+    origin-as:
+    - as: 65002
+  - prefix: 10.2.2.0/24
+    origin-as:
+    - as: 65009
+  - prefix: 2001:db8:22::/48
+    origin-as:
+    - as: 65009
+  # No VRP covers 10.1.3.0/24, 10.2.3.0/24 or their IPv6 twins: not-found.
+policy:
+- name: DROP-INVALID
+  entry:
+  - number: 10
+    action: deny
+    match:
+      rpki: invalid
+  - number: 20
+    action: permit
+interface:
+- if-name: lo
+  ipv4:
+    address: 1.1.1.1/32
+- if-name: ce1
+  vrf: red
+  ipv4:
+    address: 192.168.1.1/30
+  ipv6:
+    address: 2001:db8:61::1/64
+- if-name: ce2
+  vrf: blue
+  ipv4:
+    address: 192.168.2.1/30
+  ipv6:
+    address: 2001:db8:62::1/64
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 1.1.1.1
+    vrf:
+    - name: red
+      rd: 65000:1
+      neighbor:
+      - remote-address: 192.168.1.2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv4
+          enabled: true
+          policy:
+            in: DROP-INVALID
+      - remote-address: 2001:db8:61::2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv4
+          enabled: false
+        - name: ipv6
+          enabled: true
+          policy:
+            in: DROP-INVALID
+    - name: blue
+      rd: 65000:2
+      neighbor:
+      - remote-address: 192.168.2.2
+        remote-as: 65002
+        afi-safi:
+        - name: ipv4
+          enabled: true
+      - remote-address: 2001:db8:62::2
+        remote-as: 65002
+        afi-safi:
+        - name: ipv4
+          enabled: false
+        - name: ipv6
+          enabled: true

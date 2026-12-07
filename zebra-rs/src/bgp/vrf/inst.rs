@@ -213,6 +213,11 @@ pub struct BgpVrf {
     /// SID. Empty until the first snapshot arrives.
     pub color_policy: super::super::color_policy::ColorPolicy,
     pub flex_algo_srv6_routes: super::super::color_policy::FlexAlgoSrv6Shadow,
+    /// Changes of the VRPs, from the RPKI task, for the routes of this
+    /// VRF they may give another origin validation state. The VRF's
+    /// own subscription: the default instance relays nothing. Closed
+    /// and idle until [`Self::rpki_attach`].
+    pub rpki_rx: UnboundedReceiver<crate::rpki::RpkiRx>,
     /// Sender toward the policy actor, set by
     /// [`Self::subscribe_policy`] at spawn. `None` in unit tests that
     /// build a `BgpVrf` directly, which simply means their peers never
@@ -947,6 +952,8 @@ impl BgpVrf {
             import_transport_v6: std::collections::BTreeMap::new(),
             color_policy: Default::default(),
             flex_algo_srv6_routes: Default::default(),
+            // `rpki_attach` puts a subscribed channel in its place.
+            rpki_rx: mpsc::unbounded_channel().1,
             policy_tx: None,
             policy_rx: policy_chan.rx,
             policy_reply_tx: policy_chan.tx,
@@ -2039,6 +2046,68 @@ impl BgpVrf {
         self.policy_tx = Some(policy_tx);
     }
 
+    /// The name this VRF's task subscribes to the RPKI task under: the
+    /// one it has with the policy task. The default instance is `bgp`.
+    /// A respawn subscribes under it again and takes the old task's
+    /// place.
+    pub fn rpki_subscriber(&self) -> String {
+        format!("bgp-vrf:{}", self.name)
+    }
+
+    /// Read the daemon's validation database from now on, and subscribe
+    /// to its changes: the routes this VRF's neighbors send are given
+    /// their origin validation state like those of the default instance,
+    /// against the same VRPs. Whether an AS may originate a prefix does
+    /// not depend on the table the route was learned in.
+    ///
+    /// Called by `spawn_bgp_vrf` before any neighbor exists. The RPKI
+    /// task answers the subscription with
+    /// [`RpkiRx::ChangedAll`](crate::rpki::RpkiRx). When this task ends,
+    /// the channel closes and the RPKI task forgets the subscriber at
+    /// its next change.
+    pub fn rpki_attach(&mut self, handle: crate::rpki::Handle) {
+        self.shard.rpki = super::super::rpki::RpkiView::new(handle.db, self.asn);
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = handle.tx.send(crate::rpki::Message::Subscribe {
+            who: self.rpki_subscriber(),
+            tx,
+        });
+        self.rpki_rx = rx;
+    }
+
+    /// VRPs changed: look again at the routes this VRF's neighbors sent
+    /// that they cover
+    /// ([`route_rpki_changed`](super::super::route::route_rpki_changed)).
+    /// A route whose state changed and that a policy tells apart goes
+    /// through the receive path again, with what that does in a VRF:
+    /// the VRF's table, and the export of its best path to the VPN
+    /// tables.
+    pub(crate) fn process_rpki_msg(&mut self, msg: crate::rpki::RpkiRx) {
+        let exporter = self.exporter();
+        let mut top = super::super::peer::BgpTop {
+            router_id: &self.router_id,
+            srv6_ipv6_export: None,
+            local_rib: &mut self.local_rib,
+            shard: &mut self.shard,
+            tx: &self.tx,
+            rib_client: &self.ctx.rib,
+            attr_store: &mut self.attr_store,
+            update_groups: &mut self.update_groups,
+            interface_addrs: &self.interface_addrs,
+            vrf_export: Some(&exporter),
+            color_policy: Some(&self.color_policy),
+            flex_algo_routes: None,
+            flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
+            vrf_import: None,
+            nexthop_cache: None,
+            vrf_transport_v4: Some(&self.transport_v4),
+            vrf_transport_v6: Some(&self.transport_v6),
+            as_sets_withdraw: true,
+        };
+        // A VRF's tables are its own task's: no pool.
+        super::super::route::route_rpki_changed(&mut top, &mut self.peers, None, msg);
+    }
+
     /// global task sends [`BgpVrfMsg::Shutdown`] or when the
     /// inbound channel is closed (i.e. every sender — the global
     /// task plus any per-peer holds — has dropped).
@@ -2280,6 +2349,11 @@ impl BgpVrf {
                     // the global task because we subscribed under our own
                     // proto — see `policy_rx`.
                     self.process_policy_msg(msg);
+                }
+                Some(msg) = self.rpki_rx.recv() => {
+                    // VRPs changed. Told by the RPKI task itself, under
+                    // this VRF's own subscription.
+                    self.process_rpki_msg(msg);
                 }
                 Some(event) = self.bfd_event_rx.recv() => {
                     // BFD state change for one of this VRF's CE sessions;
@@ -4389,6 +4463,10 @@ pub fn serve_vrf(mut vrf: BgpVrf) -> Task<()> {
         vrf.event_loop().await;
     })
 }
+
+#[cfg(test)]
+#[path = "rpki_tests.rs"]
+mod rpki_tests;
 
 #[cfg(test)]
 mod tests {

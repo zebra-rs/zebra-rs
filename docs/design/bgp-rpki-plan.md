@@ -361,7 +361,7 @@ same works on a neighbor under `router bgp vrf X`.
 | `show rpki prefix P [origin-as N]` | VRPs covering P; with `origin-as`, the state a route `(P, N)` would get |
 | `show rpki as-number N` | VRPs naming AS N |
 | `show bgp rpki {valid\|invalid\|not-found} [ipv4\|ipv6]` | Loc-RIB routes in that state (IPv4 unicast when no family is named) |
-| `show bgp vrf X …` | the same BGP commands inside a VRF |
+| `show bgp vrf X …` | the same BGP commands inside a VRF, `show bgp vrf X rpki {valid\|invalid\|not-found} [ipv4\|ipv6]` among them |
 | `clear rpki cache [NAME]` | drop the session and resynchronise with Reset Query; the cache's data stays in use until the new End of Data |
 
 Existing BGP output gains:
@@ -382,7 +382,9 @@ The family comes after the state, not before it as first written
 (`show bgp ipv4 rpki invalid`): `ipv4` and `ipv6` under `show bgp` are
 lists keyed by a prefix, an address or `summary`, and the word after
 them is taken for that key. `rpki` is a list of its own under
-`show bgp`, keyed by the state, with `ipv4` and `ipv6` as leaves.
+`show bgp`, keyed by the state, with `ipv4` and `ipv6` as leaves. It is
+part of the grouping `bgp-show-afi-rib`, which `show bgp` and
+`show bgp vrf <name>` both use.
 
 ### 3.4 Tracing
 
@@ -420,9 +422,10 @@ Three separate things, all covered:
    from a CE / peer in a VRF gets a state from the one shared database, and
    a policy bound to a VRF neighbor can `match rpki`. No configuration
    under `router bgp vrf X`. Each `BgpVrf` subscribes to the RPKI actor at
-   spawn (as it does to the policy actor) and unsubscribes at despawn; it
-   must not rely on the default task relaying, although the default task
-   could (the `BgpVrfMsg::Tracing` mirror pattern).
+   spawn (as it does to the policy actor); it must not rely on the default
+   task relaying, although the default task could (the
+   `BgpVrfMsg::Tracing` mirror pattern). There is no unsubscribe at
+   despawn: the task's channel closes and the actor forgets it (§5.3).
 2. **Reaching a cache through a VRF.** `rpki cache NAME vrf V` builds the
    session socket with `ProtoContext::for_vrf_no_rib`. The actor learns VRF
    ids the way protocols do — config intent plus `RibRx::VrfAdd` — and the
@@ -715,10 +718,58 @@ bytes, enforce the fixed length of each type, and never panic on input.
   originated routes, RFC 8893's effective origin AS for outbound
   `match rpki`, labeled-unicast → PR 8.
 
-### PR 4 — VRF
-* `BgpVrf` subscribes / unsubscribes; `show bgp vrf X … rpki`.
-* BDD: an eBGP neighbor in a VRF, policy on it, same add / remove cycle;
-  a second VRF without the policy is unaffected.
+### PR 4 — VRF — built
+* `Bgp::rpki_attach` keeps the RPKI task's handle. `Bgp::spawn_vrf_task`
+  is the one place a VRF's task is started from — the four call sites (a
+  commit, the kernel device, a new label, a new SID) differed in `label`,
+  `kernel` and `srv6` alone — and hands the handle to `spawn_bgp_vrf`,
+  which calls `BgpVrf::rpki_attach` before the VRF has a neighbor: an
+  `RpkiView` of the same `Arc<RpkiDb>` with the AS the VRF's task was
+  started with (a change of the instance's AS starts the VRFs' tasks
+  again), and a subscription under `bgp-vrf:<name>`, the name the VRF
+  has with the policy task.
+* No unsubscribe: when a VRF's task ends its channel closes and the RPKI
+  task forgets it at the next change; a task started again under the
+  same name takes the entry over (§5.3).
+* Re-evaluation is the default instance's. `route_rpki_changed`
+  (`route.rs`) is what `Bgp::process_rpki_msg` did, called by both with
+  their own `BgpTop`. In a VRF there is no pool, so the walk and the
+  receive run in the VRF's task in one step; no next hop is tracked for
+  a VRF neighbor's route; and the receive path exports the VRF's best
+  path: a route inbound policy lets in again is exported to the VPN
+  tables, one it now drops is withdrawn from them.
+* A route imported into the VRF is in no neighbor's Adj-RIB-In, which is
+  what the walk reads, and was given no state when it came: `not-found`,
+  whatever the VRPs say (§4.2 item 3).
+* Show: the `rpki` list moved into the grouping `bgp-show-afi-rib`, so
+  `show bgp vrf X rpki <state> [ipv4|ipv6]` parses; the VRF's task
+  answers `/show/bgp/rpki[/ipv4|/ipv6]` with PR 3's renderers, which are
+  generic over the instance, and the default instance answers
+  `% BGP VRF X is not running` while the VRF has no task. The V/I/N
+  column, the detail line and the JSON key need nothing: they read
+  `shard.rpki`, which a VRF now has.
+* Tests: `bgp/vrf/rpki_tests.rs`, a VRF's instance attached to the real
+  RPKI task — states in both families with install and VPN export, an
+  instance that was given no handle, the VRF's AS for an empty path, the
+  inbound deny followed through VRPs going and coming (table, VPN
+  export, advertisement, no Route Refresh), a state changed in place
+  (nothing sent to the RIB or to the default instance), two VRFs and the
+  default instance each told under their own name with one VRF's policy
+  dropping what the other keeps, a task started again, outbound
+  `match rpki`, an imported route, and the task as it runs: its event
+  loop follows a change and answers the three show paths. In
+  `bgp/rpki_tests.rs`: a VRF's task started through
+  `Bgp::spawn_vrf_task` is attached, and the answer for a VRF that is
+  not running. The grammar through the manager. BDD
+  `bgp_rpki_vrf.feature`: a CE in each of two VRFs of one PE, an IPv4
+  and an IPv6 session each, static VRPs, `match rpki invalid` deny on
+  one VRF's sessions only — states in both VRFs, the drop in one and
+  not the other read from the VRF's table, its kernel table and the VPN
+  tables, a VRP removed and added again with the CE's Route Refresh
+  counters, a VRP that authorizes the origin, `delete rpki`.
+* Not here: `show bgp vrf X neighbor A received-routes` does not exist,
+  so the state of a route a VRF neighbor's policy dropped cannot be read
+  in a VRF.
 
 ### PR 5 — RTR client over TCP
 * `rtr.rs` FSM and timers; `list cache`; union bookkeeping; Expire;
@@ -835,6 +886,9 @@ open; it blocks nothing before PR 9.
   grammar path with a `config/manager.rs` parse test.
 * A per-VRF task never sees instance-scoped config; `BgpVrf` gets RPKI
   data only through its own subscription to the actor.
+* A VRF's task is started from four places. Anything every VRF's task
+  must be given goes through `Bgp::spawn_vrf_task`, not through one of
+  them.
 * The V/I/N column shifts route lines by one character when `rpki` is
   configured; BDD steps that match a line prefix such as `*>` keep working
   only because they are substring matches — check before relying on it.

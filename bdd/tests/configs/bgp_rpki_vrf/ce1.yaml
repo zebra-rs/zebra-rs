@@ -1,0 +1,48 @@
+# ce1 is the CE of VRF red: it originates three prefixes of each family
+# in AS 65001 and has no `rpki` of its own.
+interface:
+- if-name: pe1
+  ipv4:
+    address: 192.168.1.2/30
+  ipv6:
+    address: 2001:db8:61::2/64
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.1.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    # IPv4 unicast is on for every neighbor unless it is turned off: on
+    # the IPv6 session it is, so that each family has one session and
+    # one inbound policy on pe1.
+    neighbor:
+    - remote-address: 192.168.1.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    - remote-address: 2001:db8:61::1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.1.0/24
+      - prefix: 10.1.2.0/24
+      - prefix: 10.1.3.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:11::/48
+      - prefix: 2001:db8:12::/48
+      - prefix: 2001:db8:13::/48
