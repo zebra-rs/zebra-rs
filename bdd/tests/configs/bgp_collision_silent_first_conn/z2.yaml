@@ -1,0 +1,23 @@
+# z2: iBGP to z1 across the shared L2 link 10.0.0.0/24 (step-assigned to
+# the veth), with the lower router-id, and one network to advertise so
+# that the feature can see the session carry a route.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    tracing:
+      fsm: null
+    neighbor:
+    - remote-address: 10.0.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      timers:
+        hold-time: 30
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.99.0.0/24

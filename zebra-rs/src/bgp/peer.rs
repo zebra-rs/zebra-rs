@@ -116,10 +116,12 @@ pub struct CollisionConn {
     /// dead. Processed if this conn takes the session over
     /// (`fall_back_to_collision`).
     pub open: Option<OpenPacket>,
-    /// The hold timer of this conn, which is in OpenSent: our OPEN went
-    /// out on it when it was parked, and the remote's has yet to come
-    /// ([`fsm_collision_hold_timer_expires`]). Held for its `Drop`,
-    /// which stops it when the conn leaves the slot.
+    /// The timer of this conn. Until the remote's OPEN comes on it, the
+    /// hold timer of OpenSent: our OPEN went out on it when it was
+    /// parked ([`fsm_collision_hold_timer_expires`]). Once that OPEN is
+    /// held (`open`), the time the primary has left to deliver its own
+    /// ([`fsm_held_open_timer_expires`]). Held for its `Drop`, which
+    /// stops it when the conn leaves the slot.
     #[allow(dead_code)]
     pub hold_timer: Timer,
 }
@@ -152,6 +154,10 @@ pub enum Event {
     /// ([`CollisionConn::hold_timer`]): the remote's OPEN did not come
     /// on it.
     CollisionHoldTimerExpires(ConnId),
+    /// The time the primary connection had to deliver its OPEN, once
+    /// the remote's came on the parked connection named here and was
+    /// held ([`timer::HELD_OPEN_TIME`]), is over.
+    HeldOpenTimerExpires(ConnId),
     KeepaliveTimerExpires, // 11
     IdleHoldTimerExpires,  // 13
     Connected(TcpStream),  // 17
@@ -1316,6 +1322,13 @@ pub struct Peer {
     /// parked conn could still win §6.8 (`fsm_bgp_keepalive`). That
     /// conn's death completes the handshake on it (`collision_closed`).
     pub held_keepalive: Option<ConnId>,
+    /// When the remote's OPEN was first held on a parked conn
+    /// (`CollisionConn::open`) for the sake of the primary conn named
+    /// here, which is in OpenSent. That primary has
+    /// [`timer::HELD_OPEN_TIME`] from then on to deliver its own OPEN
+    /// ([`held_open_time_left`]). The conn is named because the time is
+    /// its own: a conn that takes the primary slot later starts anew.
+    pub held_open_since: Option<(ConnId, Instant)>,
     pub tx: mpsc::Sender<Message>,
     /// Priority-lane sender ([`super::Bgp`]'s `ptx`) for the keepalive
     /// and hold timer events, so they are serviced ahead of an ingest
@@ -1590,6 +1603,7 @@ impl Peer {
             open_log: Default::default(),
             notification_sent: None,
             held_keepalive: None,
+            held_open_since: None,
             cap_send: BgpCap::default(),
             cap_recv: BgpCap::default(),
             cap_map: CapAfiMap::new(),
@@ -2373,6 +2387,7 @@ pub fn fsm_next_state(peer: &mut Peer, event: Event) -> (State, FsmEffect) {
         Event::CollisionHoldTimerExpires(id) => {
             (fsm_collision_hold_timer_expires(peer, id), FsmEffect::None)
         }
+        Event::HeldOpenTimerExpires(id) => (fsm_held_open_timer_expires(peer, id), FsmEffect::None),
         Event::KeepaliveTimerExpires => (fsm_keepalive_expires(peer), FsmEffect::None),
         Event::IdleHoldTimerExpires => (fsm_idle_hold_timer_expires(peer), FsmEffect::None),
         Event::Connected(stream) => match peer.state {
@@ -2861,6 +2876,61 @@ fn fall_back_to_collision(peer: &mut Peer, mut collision: CollisionConn) -> Stat
     }
 }
 
+/// What is left of the time the primary conn, in OpenSent, has to
+/// deliver its OPEN now that the remote's is to be held on the parked
+/// conn. The time starts with the first OPEN held for this primary and is
+/// not started over by a later one: the remote gives a conn up when its
+/// own hold timer finds its OPEN unanswered, and dials again. With a hold
+/// time shorter than [`timer::HELD_OPEN_TIME`], a time started over for
+/// each of those conns would never run out.
+fn held_open_time_left(peer: &mut Peer) -> std::time::Duration {
+    let since = match (peer.held_open_since, peer.primary_conn_id) {
+        (Some((id, since)), Some(primary)) if id == primary => since,
+        (_, primary) => {
+            let now = Instant::now();
+            peer.held_open_since = primary.map(|id| (id, now));
+            now
+        }
+    };
+    std::time::Duration::from_secs(timer::HELD_OPEN_TIME).saturating_sub(since.elapsed())
+}
+
+/// The remote's OPEN came on the parked conn, where it is held because
+/// §6.8 would keep the primary, and [`timer::HELD_OPEN_TIME`] later the
+/// primary has still not delivered its own. The remote is alive and
+/// speaks on the conn it opened; on the one it would have answered at
+/// once it says nothing. The primary is closed (Cease, Connection
+/// Collision Resolution) and the session goes on over the parked conn,
+/// as it does when the primary fails (`fsm_conn_fail`).
+///
+/// Before, only the hold timer of OpenSent ended this wait
+/// ([`fsm_holdtimer_expires`]), four minutes after the primary came up.
+/// The remote, meanwhile, waited in OpenConfirm for the KEEPALIVE that
+/// answers its OPEN, gave the conn up at its own hold time and dialed
+/// again, every time.
+fn fsm_held_open_timer_expires(peer: &mut Peer, id: ConnId) -> State {
+    // Only while the primary is still silent, and only the conn the
+    // timer was armed for: by the time the expiry is handled the
+    // primary's OPEN may have resolved the collision, or another conn
+    // may be parked.
+    if peer.state != State::OpenSent {
+        return peer.state;
+    }
+    let Some(collision) = peer
+        .collision
+        .take_if(|collision| collision.conn_id == id && collision.open.is_some())
+    else {
+        return peer.state;
+    };
+    bgp_fsm_trace!(
+        peer,
+        secs = timer::HELD_OPEN_TIME,
+        "bgp: no OPEN from the neighbor on the first connection within the held-OPEN time — closing it, the session goes on over the one the neighbor opened",
+    );
+    close_primary(peer, NotifyCode::Cease, 7); // ConnectionCollisionResolution
+    fall_back_to_collision(peer, collision)
+}
+
 /// Whether the current primary conn's KEEPALIVE was held
 /// (`fsm_bgp_keepalive`). Clears the hold either way.
 fn take_held_keepalive(peer: &mut Peer) -> bool {
@@ -3104,9 +3174,32 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
                     // primary's OPEN resolves the collision (the
                     // `ConnTag::Primary` arm below); its death leaves the
                     // session to this conn (`fall_back_to_collision`).
-                    collision.open = Some(packet);
-                    peer.collision = Some(collision);
-                    return peer.state;
+                    //
+                    // So does its silence. A primary that is alive
+                    // delivers its OPEN within moments of this one: the
+                    // remote sends it when it takes the connection. One
+                    // that has not within `timer::HELD_OPEN_TIME` is
+                    // given up (`fsm_held_open_timer_expires`).
+                    let left = held_open_time_left(peer);
+                    if !left.is_zero() {
+                        collision.open = Some(packet);
+                        collision.hold_timer =
+                            timer::start_held_open_timer(peer, collision.conn_id, left);
+                        peer.collision = Some(collision);
+                        return peer.state;
+                    }
+                    // The primary had that time already, while an earlier
+                    // conn of the remote was parked here: the remote gave
+                    // that one up, unanswered, and dialed again. The
+                    // session goes on over this conn at once, and this
+                    // OPEN is processed as the primary's.
+                    bgp_fsm_trace!(
+                        peer,
+                        secs = timer::HELD_OPEN_TIME,
+                        "bgp: no OPEN from the neighbor on the first connection within the held-OPEN time — closing it, the session goes on over the one the neighbor opened",
+                    );
+                    close_primary(peer, NotifyCode::Cease, 7); // ConnectionCollisionResolution
+                    promote_collision_to_primary(peer, collision);
                 }
                 ConnTag::Collision => {
                     // The arriving conn (collision) loses to a primary
@@ -3452,8 +3545,10 @@ pub fn fsm_holdtimer_expires(peer: &mut Peer) -> State {
         }
         // A conn the neighbor opened is parked, and its OPEN is held:
         // it lost §6.8 to this one for as long as this one could still
-        // speak (`process_open`). It has not, and this is where the
-        // wait for it ends: Hold Timer Expired goes out on it, it is
+        // speak (`process_open`). It has not. The time an OPEN is held
+        // is bounded on its own (`fsm_held_open_timer_expires`), and
+        // this is the OPEN that came in the last seconds of the hold
+        // time: Hold Timer Expired goes out on this conn, it is
         // closed, and the session goes on over the parked conn, as it
         // does when this one fails (`fsm_conn_fail`). Idle dropped both:
         // the neighbor saw the conn it had opened, and completed its
@@ -3496,7 +3591,8 @@ fn fsm_collision_hold_timer_expires(peer: &mut Peer, id: ConnId) -> State {
     // Only the conn the timer was armed for, and only while it is
     // silent. One that has been promoted waits on the peer's own hold
     // timer, and one whose OPEN is held (`CollisionConn::open`) has
-    // spoken: the primary's hold timer bounds the wait for that one.
+    // spoken: what is bounded then is the wait for the primary
+    // (`fsm_held_open_timer_expires`).
     let Some(collision) = peer
         .collision
         .take_if(|collision| collision.conn_id == id && collision.open.is_none())
@@ -6593,6 +6689,259 @@ mod fsm_idle_hold_tests {
         assert!(types_on(&mut parked_rx).is_empty());
     }
 
+    const COLLISION_RESOLUTION: (u8, u8) = (6, 7);
+
+    /// The remote's OPEN on the parked conn, which loses §6.8 to our
+    /// dial: the remote's identifier is the lower one.
+    fn hold_open(peer: &mut Peer, collision_id: ConnId) {
+        let open = open_with_id(Ipv4Addr::new(1, 1, 1, 1));
+        peer.state = fsm_next_state(peer, Event::BGPOpen(collision_id, open)).0;
+    }
+
+    fn held_open_time() -> std::time::Duration {
+        std::time::Duration::from_secs(timer::HELD_OPEN_TIME)
+    }
+
+    /// The remote's OPEN on the parked conn is held for the sake of our
+    /// dial, which §6.8 would keep and which has not spoken. From then
+    /// on our dial has the held-OPEN time to deliver its own: the timer
+    /// of the parked conn counts it, and the peer notes whose time it is.
+    #[tokio::test]
+    async fn a_held_open_gives_the_primary_the_held_open_time() {
+        let (mut peer, primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+
+        hold_open(&mut peer, collision_id);
+
+        assert_eq!(peer.state, State::OpenSent);
+        assert_eq!(peer.primary_conn_id, Some(primary_id));
+        let collision = peer.collision.as_ref().unwrap();
+        assert!(collision.open.is_some());
+        let left = collision.hold_timer.remaining();
+        assert!(left <= held_open_time(), "{left:?}");
+        assert!(
+            left > held_open_time() - std::time::Duration::from_secs(1),
+            "{left:?}"
+        );
+        assert_eq!(peer.held_open_since.map(|(id, _)| id), Some(primary_id));
+        assert!(types_on(&mut primary_rx).is_empty());
+        assert!(types_on(&mut parked_rx).is_empty());
+
+        // Idle forgets it with the conns.
+        peer.state = State::Idle;
+        timer::update_timers(&mut peer);
+        assert!(peer.held_open_since.is_none());
+    }
+
+    /// The time is over and our dial has still said nothing. The remote
+    /// is alive, on the conn it opened. Our dial is closed, with the
+    /// Cease that closes the conn a collision does not keep, and the
+    /// session goes on over the parked conn, whose OPEN is answered now.
+    ///
+    /// This wait used to last until the hold timer of OpenSent: four
+    /// minutes, in which the remote, unanswered in OpenConfirm, gave its
+    /// conn up at its own hold time and dialed again.
+    #[tokio::test]
+    async fn a_primary_silent_for_the_held_open_time_leaves_the_session_to_the_parked_conn() {
+        let (mut peer, _primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        hold_open(&mut peer, collision_id);
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HeldOpenTimerExpires(collision_id));
+
+        assert_eq!(next, State::OpenConfirm);
+        assert_eq!(peer.primary_conn_id, Some(collision_id));
+        assert_eq!(peer.primary_role, Some(Role::Passive));
+        assert!(peer.collision.is_none());
+        assert_eq!(peer.remote_id, Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(
+            notifications_on(&mut primary_rx),
+            vec![COLLISION_RESOLUTION]
+        );
+        assert_eq!(types_on(&mut parked_rx), vec![BgpType::Keepalive as u8]);
+        assert_eq!(
+            peer.timer.hold_timer.as_ref().map(Timer::duration_sec),
+            Some(u64::from(peer.param.hold_time)),
+            "the hold timer the OPEN negotiated",
+        );
+        peer.state = next;
+        let (next, _) = fsm_next_state(&mut peer, Event::KeepAliveMsg(collision_id));
+        assert_eq!(next, State::Established);
+    }
+
+    /// The remote's KEEPALIVE came on the parked conn as well and is
+    /// held with the OPEN: the handshake is complete the moment the
+    /// session goes over.
+    #[tokio::test]
+    async fn the_held_open_time_completes_a_handshake_whose_keepalive_is_held() {
+        let (mut peer, _primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        hold_open(&mut peer, collision_id);
+        peer.state = fsm_next_state(&mut peer, Event::KeepAliveMsg(collision_id)).0;
+        assert_eq!(peer.state, State::OpenSent);
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HeldOpenTimerExpires(collision_id));
+
+        assert_eq!(next, State::Established);
+        assert_eq!(peer.primary_conn_id, Some(collision_id));
+        assert_eq!(
+            notifications_on(&mut primary_rx),
+            vec![COLLISION_RESOLUTION]
+        );
+        assert_eq!(types_on(&mut parked_rx), vec![BgpType::Keepalive as u8]);
+    }
+
+    /// The expiry names the parked conn its OPEN was held on, and ends
+    /// the wait only while there is one: a conn parked in its place, a
+    /// parked conn that has sent no OPEN, and a primary that has spoken
+    /// in the meantime are left as they are.
+    #[tokio::test]
+    async fn a_held_open_expiry_with_nothing_to_end_is_ignored() {
+        // Another conn is parked now, its OPEN held as well.
+        let (mut peer, primary_id, collision_id, mut primary_rx, _parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        hold_open(&mut peer, collision_id);
+        let earlier_id = peer.alloc_conn_id();
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HeldOpenTimerExpires(earlier_id));
+
+        assert_eq!(next, State::OpenSent);
+        assert_eq!(peer.primary_conn_id, Some(primary_id));
+        assert!(peer.collision.as_ref().unwrap().open.is_some());
+        assert!(types_on(&mut primary_rx).is_empty());
+
+        // The parked conn has sent no OPEN: nothing is held.
+        let (mut peer, primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HeldOpenTimerExpires(collision_id));
+
+        assert_eq!(next, State::OpenSent);
+        assert_eq!(peer.primary_conn_id, Some(primary_id));
+        assert!(peer.collision.is_some());
+        assert!(types_on(&mut primary_rx).is_empty());
+        assert!(types_on(&mut parked_rx).is_empty());
+
+        // The primary is past OpenSent with an OPEN still held beside it.
+        let (mut peer, primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        hold_open(&mut peer, collision_id);
+        peer.state = State::OpenConfirm;
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HeldOpenTimerExpires(collision_id));
+
+        assert_eq!(next, State::OpenConfirm);
+        assert_eq!(peer.primary_conn_id, Some(primary_id));
+        assert!(peer.collision.as_ref().unwrap().open.is_some());
+        assert!(types_on(&mut primary_rx).is_empty());
+        assert!(types_on(&mut parked_rx).is_empty());
+    }
+
+    /// The primary's OPEN comes within the time: it resolves the
+    /// collision as before, and the expiry that follows finds nothing
+    /// parked.
+    #[tokio::test]
+    async fn a_primary_that_speaks_within_the_held_open_time_keeps_the_session() {
+        let (mut peer, primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        hold_open(&mut peer, collision_id);
+
+        let open = open_with_id(Ipv4Addr::new(1, 1, 1, 1));
+        peer.state = fsm_next_state(&mut peer, Event::BGPOpen(primary_id, open)).0;
+        assert_eq!(peer.state, State::OpenConfirm);
+        assert!(peer.collision.is_none());
+        assert_eq!(notifications_on(&mut parked_rx), vec![COLLISION_RESOLUTION]);
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HeldOpenTimerExpires(collision_id));
+
+        assert_eq!(next, State::OpenConfirm);
+        assert_eq!(peer.primary_conn_id, Some(primary_id));
+        assert!(notifications_on(&mut primary_rx).is_empty());
+    }
+
+    /// The time is the primary's and starts with the first OPEN held
+    /// for it. A remote gives its conn up when its hold timer finds its
+    /// OPEN unanswered, and dials again: the OPEN on that next conn is
+    /// held for what is left, not for the whole time once more. With a
+    /// hold time below the held-OPEN time, a time started over for each
+    /// conn would never run out.
+    #[tokio::test]
+    async fn a_later_held_open_does_not_start_the_time_over() {
+        let (mut peer, primary_id, collision_id, _primary_rx, _parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        let spent = std::time::Duration::from_secs(4);
+        let since = Instant::now().checked_sub(spent).unwrap();
+        peer.held_open_since = Some((primary_id, since));
+
+        hold_open(&mut peer, collision_id);
+
+        assert_eq!(peer.state, State::OpenSent);
+        assert_eq!(peer.held_open_since, Some((primary_id, since)));
+        let left = peer.collision.as_ref().unwrap().hold_timer.remaining();
+        assert!(left <= held_open_time() - spent, "{left:?}");
+        assert!(
+            left > held_open_time() - spent - std::time::Duration::from_secs(1),
+            "{left:?}"
+        );
+    }
+
+    /// The primary had its time while an earlier conn of the remote was
+    /// parked, and the remote gave that one up. Its next OPEN is not
+    /// held: our dial is closed and the session goes on over the conn
+    /// that OPEN came on, at once.
+    #[tokio::test]
+    async fn a_primary_that_had_its_time_gives_way_to_the_next_open() {
+        let (mut peer, primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        let since = Instant::now().checked_sub(held_open_time()).unwrap();
+        peer.held_open_since = Some((primary_id, since));
+
+        let open = open_with_id(Ipv4Addr::new(1, 1, 1, 1));
+        let (next, _) = fsm_next_state(&mut peer, Event::BGPOpen(collision_id, open));
+
+        assert_eq!(next, State::OpenConfirm);
+        assert_eq!(peer.primary_conn_id, Some(collision_id));
+        assert_eq!(peer.primary_role, Some(Role::Passive));
+        assert!(peer.collision.is_none());
+        assert_eq!(peer.remote_id, Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(
+            notifications_on(&mut primary_rx),
+            vec![COLLISION_RESOLUTION]
+        );
+        assert_eq!(types_on(&mut parked_rx), vec![BgpType::Keepalive as u8]);
+        assert_eq!(
+            peer.timer.hold_timer.as_ref().map(Timer::duration_sec),
+            Some(u64::from(peer.param.hold_time)),
+        );
+        peer.state = next;
+        let (next, _) = fsm_next_state(&mut peer, Event::KeepAliveMsg(collision_id));
+        assert_eq!(next, State::Established);
+    }
+
+    /// The time belongs to the conn it was started for. One noted for a
+    /// primary that is gone says nothing about the conn in the slot
+    /// now, which gets the whole time.
+    #[tokio::test]
+    async fn the_time_of_an_earlier_primary_is_not_this_ones() {
+        let (mut peer, primary_id, collision_id, mut primary_rx, _parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        let earlier_primary = peer.alloc_conn_id();
+        let since = Instant::now().checked_sub(held_open_time()).unwrap();
+        peer.held_open_since = Some((earlier_primary, since));
+
+        hold_open(&mut peer, collision_id);
+
+        assert_eq!(peer.state, State::OpenSent, "held, not taken over");
+        assert_eq!(peer.primary_conn_id, Some(primary_id));
+        assert_eq!(peer.held_open_since.map(|(id, _)| id), Some(primary_id));
+        let left = peer.collision.as_ref().unwrap().hold_timer.remaining();
+        assert!(
+            left > held_open_time() - std::time::Duration::from_secs(1),
+            "{left:?}"
+        );
+        assert!(types_on(&mut primary_rx).is_empty());
+    }
+
     /// A conn the remote opens while our dial is in OpenSent is parked,
     /// with the hold timer of OpenSent: our OPEN goes out on it too.
     #[tokio::test]
@@ -8382,6 +8731,41 @@ mod open_sent_hold_timer_tests {
 
         assert_eq!(hold_timer_secs(&peer), Some(timer::OPEN_SENT_HOLD_TIME));
         assert!(peer.timer.keepalive.is_none());
+    }
+
+    /// The timer armed for a held OPEN runs for what is left of the
+    /// time, names the parked conn, and rides the normal lane like the
+    /// OPEN it races.
+    #[tokio::test(start_paused = true)]
+    async fn the_held_open_timer_names_its_conn_on_the_normal_lane() {
+        let (tx, mut rx) = mpsc::channel::<Message>(64);
+        let (ptx, mut prx) = mpsc::channel::<Message>(64);
+        let mut peer = Peer::new(
+            1,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            65002,
+            "10.0.0.2".parse().unwrap(),
+            None,
+            tx,
+            crate::context::ProtoContext::default_table_no_rib(),
+        );
+        peer.ptx = ptx;
+        let parked_id = peer.alloc_conn_id();
+        let left = std::time::Duration::from_secs(3);
+        let _timer = timer::start_held_open_timer(&peer, parked_id, left);
+
+        let before = left - std::time::Duration::from_millis(500);
+        assert!(
+            tokio::time::timeout(before, rx.recv()).await.is_err(),
+            "not before the time is over"
+        );
+        let fired = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv()).await;
+        assert!(matches!(
+            fired,
+            Ok(Some(Message::Event(_, Event::HeldOpenTimerExpires(id)))) if id == parked_id
+        ));
+        assert!(prx.try_recv().is_err());
     }
 
     /// The expiry rides the normal lane, behind the OPEN it races: on

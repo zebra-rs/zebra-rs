@@ -1,0 +1,24 @@
+# z1: iBGP to z2 across the shared L2 link 10.0.0.0/24 (step-assigned to
+# the veth). The router-id is the higher of the two, so that RFC 4271 §6.8
+# keeps the connection z1 opens when both routers dial each other.
+#
+# The feature makes z1 deaf on that connection: a packet filter drops
+# what z2 sends from port 179. `hold-time 30` is how long z2, unanswered
+# on a connection, waits before it gives it up. `tracing fsm` is for
+# whoever reads the log of a run that failed.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 2.2.2.2
+    tracing:
+      fsm: null
+    neighbor:
+    - remote-address: 10.0.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      timers:
+        hold-time: 30
