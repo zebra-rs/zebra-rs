@@ -1,0 +1,41 @@
+# r2 — between the two tunnels: `gre1` (GRE over IPv4) to r1 and `gre2`
+# (GRE over IPv6, ip6gre) to r3. No `network-type` on either.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.94.2/32
+  ipv6:
+    address: 2001:db8:94::2/128
+- if-name: gre1
+  ipv4:
+    address: 10.0.96.2/30
+  ipv6:
+    address: 2001:db8:96:1::2/64
+- if-name: gre2
+  ipv4:
+    address: 10.0.96.5/30
+  ipv6:
+    address: 2001:db8:96:2::2/64
+router:
+  isis:
+    net: 49.0094.0000.0000.0002.00
+    hostname: r2
+    is-type: level-2-only
+    # Below the MTU of both tunnels (1476 and 1448).
+    lsp-mtu: 1400
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: gre1
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: gre2
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true

@@ -11,7 +11,7 @@ use crate::rib::MacAddr;
 
 use super::auth;
 use super::config::IsisAuthType;
-use super::link::{Afis, HelloPaddingPolicy, LinkTop, NetworkType};
+use super::link::{Afis, HelloPaddingPolicy, LinkTop};
 use super::lsp::{Packet, PacketMessage};
 use super::neigh::Neighbor;
 use super::{Level, Message, NfsmState};
@@ -222,7 +222,7 @@ pub fn hello_generate(link: &LinkTop, level: Level) -> IsisHello {
     let resolved = auth::resolve_send(&link.config.hello_auth, link.key_chains, chrono::Utc::now());
     auth::append_auth_tlv(&mut hello.tlvs, resolved.as_ref());
     if link.config.hello_padding() == HelloPaddingPolicy::Always {
-        hello.padding(link.config.hello_pad_target(link.state.mtu as usize));
+        hello.padding(link.hello_pad_target());
     }
     hello
 }
@@ -312,7 +312,7 @@ pub fn hello_p2p_generate(link: &LinkTop, level: Level) -> IsisP2pHello {
     let resolved = auth::resolve_send(&link.config.hello_auth, link.key_chains, chrono::Utc::now());
     auth::append_auth_tlv(&mut hello.tlvs, resolved.as_ref());
     if link.config.hello_padding() == HelloPaddingPolicy::Always {
-        hello.padding(link.config.hello_pad_target(link.state.mtu as usize));
+        hello.padding(link.hello_pad_target());
     }
     hello
 }
@@ -381,7 +381,7 @@ pub fn hello_send(link: &mut LinkTop, level: Level) -> Result<()> {
         }
     }
 
-    let hello = if link.config.network_type() == NetworkType::P2p {
+    let hello = if link.is_p2p() {
         IsisPdu::P2pHello(hello_p2p_generate(link, level))
     } else {
         match level {

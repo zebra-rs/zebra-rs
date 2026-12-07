@@ -28,7 +28,7 @@ use super::graph::{ReachMapV4, ReachMapV6};
 use super::ifsm::{self, has_level};
 use super::lsp::PacketMessage;
 use super::neigh::Neighbor;
-use super::network::{P2P_ISS, read_packet, write_packet};
+use super::network::{Framing, P2P_ISS, read_packet, write_packet};
 use super::nfsm::NfsmState;
 use super::socket::isis_socket;
 use super::srmpls::IsisLabelMap;
@@ -280,13 +280,25 @@ pub struct LinkTop<'a> {
 }
 
 impl<'a> LinkTop<'a> {
+    /// The circuit's type: see [`LinkConfig::network_type`].
+    pub fn network_type(&self) -> NetworkType {
+        self.config.network_type(*self.flags)
+    }
+
     pub fn is_p2p(&self) -> bool {
-        // When we have user configuration.
-        if let Some(network_type) = self.config.network_type {
-            return network_type == NetworkType::P2p;
-        }
-        // Otherwise check interface flags.
-        (*self.flags & LinkFlags::Pointopoint) == LinkFlags::Pointopoint
+        self.network_type().is_p2p()
+    }
+
+    /// How this link frames a PDU, from its interface flags.
+    pub fn framing(&self) -> Framing {
+        Framing::of(*self.flags)
+    }
+
+    /// What Hello padding fills a PDU toward, as the padder counts it:
+    /// the payload the configuration asks for, in the link's framing.
+    pub fn hello_pad_target(&self) -> usize {
+        let payload = self.config.hello_pad_target(self.state.mtu as usize);
+        self.framing().pad_target(payload)
     }
 
     pub fn is_lan(&self) -> bool {
@@ -674,8 +686,24 @@ impl LinkConfig {
         self.circuit_type.unwrap_or(IsLevel::L1L2)
     }
 
-    pub fn network_type(&self) -> NetworkType {
-        self.network_type.unwrap_or(NetworkType::Lan)
+    /// The circuit's type on a link with these interface flags: the
+    /// configured `network-type`, and without one what the kernel says
+    /// the link is, point-to-point for a device flagged POINTOPOINT (a
+    /// tunnel) and a LAN for any other.
+    ///
+    /// There is one answer, and the flags are an argument so that there
+    /// can be no other. There used to be two: this getter said LAN for
+    /// every unconfigured link, and `is_p2p` looked at the flag. Hellos
+    /// were built by the first and read by the second, so a tunnel with
+    /// no `network-type` sent LAN Hellos, dropped the LAN Hellos it got,
+    /// and never had a neighbour.
+    pub fn network_type(&self, flags: LinkFlags) -> NetworkType {
+        self.network_type
+            .unwrap_or(if flags.contains(LinkFlags::Pointopoint) {
+                NetworkType::P2p
+            } else {
+                NetworkType::Lan
+            })
     }
 
     pub fn metric(&self) -> u32 {
@@ -1040,7 +1068,7 @@ impl IsisLink {
         let (ptx, prx) = mpsc::unbounded_channel();
         // Socket for read/write per interface.
         let read_task = tokio::spawn(read_packet(sock.clone(), tx.clone()));
-        tokio::spawn(write_packet(sock, prx));
+        tokio::spawn(write_packet(sock, prx, Framing::of(link.flags)));
         let mut is_link = Self {
             ifindex: link.index,
             ptx,
@@ -1058,14 +1086,13 @@ impl IsisLink {
         Ok(is_link)
     }
 
-    /// Same circuit-type resolution as [`LinkTop::is_p2p`]: explicit
-    /// `network-type` config wins, otherwise the kernel POINTOPOINT
-    /// interface flag decides.
+    /// The circuit's type: see [`LinkConfig::network_type`].
+    pub fn network_type(&self) -> NetworkType {
+        self.config.network_type(self.flags)
+    }
+
     pub fn is_p2p(&self) -> bool {
-        if let Some(network_type) = self.config.network_type {
-            return network_type == NetworkType::P2p;
-        }
-        (self.flags & LinkFlags::Pointopoint) == LinkFlags::Pointopoint
+        self.network_type().is_p2p()
     }
 
     /// The TE metrics this link advertises: statically configured
@@ -2176,14 +2203,14 @@ pub fn config_network_type(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Opt
 
     let (ifindex, type_changed) = {
         let link = isis.links.get_mut_by_name(&name)?;
-        let old_type = link.config.network_type();
+        let old_type = link.network_type();
 
         if op.is_set() {
             link.config.network_type = Some(network_type);
         } else {
             link.config.network_type = None;
         }
-        let new_type = link.config.network_type();
+        let new_type = link.network_type();
         (link.ifindex, old_type != new_type)
     };
 
@@ -2415,7 +2442,7 @@ fn dis_column(link: &IsisLink, level: Level) -> &'static str {
     if link.flags.is_loopback() {
         return "N/A";
     }
-    if link.config.network_type() != NetworkType::Lan {
+    if link.network_type() != NetworkType::Lan {
         return "N/A";
     }
     match link.state.dis_status.get(&level) {
@@ -2447,7 +2474,7 @@ pub fn show(isis: &Isis, _args: Args, json: bool) -> std::result::Result<String,
                     ifindex: link.ifindex,
                     circuit_id: format!("0x{:02X}", link.circuit_id),
                     is_up: link.state.is_up(),
-                    network_type: link.config.network_type().to_string(),
+                    network_type: link.network_type().to_string(),
                     level: link.state.level.to_string(),
                     dis: dis_column(link, level).to_string(),
                     adjacency: adjacency_column(link, level),
@@ -2478,7 +2505,7 @@ pub fn show(isis: &Isis, _args: Args, json: bool) -> std::result::Result<String,
             link.state.name,
             circ_id,
             link_state,
-            link.config.network_type().to_string(),
+            link.network_type().to_string(),
             link.state.level.to_string(),
             dis_column(link, level),
             adjacency_column(link, level),
@@ -2719,7 +2746,7 @@ pub fn show_detail(
                     // always hold a reservation (enable is refused on id
                     // exhaustion); 0x00 is a defensive render.
                     circuit_id: format!("0x{:02X}", link.circuit_id),
-                    network_type: format!("{}", link.config.network_type()),
+                    network_type: format!("{}", link.network_type()),
                     level: format!("{}", link.state.level()),
                     snpa: link.state.mac.map(|mac| mac.to_string()),
                     mtu: link.state.mtu,
@@ -2768,7 +2795,7 @@ pub fn show_detail(
                 writeln!(
                     buf,
                     "  Type: {}, Level: {}, SNPA: {}, MTU: {}",
-                    link.config.network_type(),
+                    link.network_type(),
                     link.state.level(),
                     link.state.mac.unwrap_or(MacAddr::from([0, 0, 0, 0, 0, 0])),
                     link.state.mtu,
@@ -3816,5 +3843,67 @@ mod active_neighbor_tests {
         neighbor(&mut link, Level::L1, "0000.0000.0004", NfsmState::Up);
         assert_eq!(active_neighbors(&link, Level::L2), 0);
         assert_eq!(active_neighbors(&link, Level::L1), 1);
+    }
+}
+
+#[cfg(test)]
+mod network_type_tests {
+    use super::*;
+
+    fn link(flags: LinkFlags) -> IsisLink {
+        let (ptx, prx) = mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        IsisLink {
+            ifindex: 3,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags,
+            circuit_id: 0,
+            config: LinkConfig::default(),
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        }
+    }
+
+    /// A link with no `network-type` is what the kernel says it is: a
+    /// device flagged POINTOPOINT, a tunnel, is a point-to-point
+    /// circuit, and any other a LAN. The configuration, where there is
+    /// one, is the answer on either.
+    ///
+    /// The answer used to depend on who asked. Hellos were built from a
+    /// getter that said LAN for every unconfigured link, and read by
+    /// `is_p2p`, which looked at the flag: a tunnel with no
+    /// `network-type` sent LAN Hellos, refused the ones it got, showed
+    /// `lan` and a DIS column, and never had a neighbour.
+    #[tokio::test]
+    async fn an_unconfigured_tunnel_is_a_point_to_point_circuit() {
+        let up = LinkFlags::Up | LinkFlags::LowerUp;
+        let ethernet = up | LinkFlags::Broadcast | LinkFlags::Multicast;
+        let tunnel = up | LinkFlags::Pointopoint | LinkFlags::Noarp;
+
+        let mut gre = link(tunnel);
+        assert_eq!(gre.network_type(), NetworkType::P2p);
+        assert!(gre.is_p2p());
+        assert_eq!(dis_column(&gre, Level::L2), "N/A");
+        gre.config.network_type = Some(NetworkType::Lan);
+        assert_eq!(gre.network_type(), NetworkType::Lan);
+        assert!(!gre.is_p2p());
+        assert_eq!(dis_column(&gre, Level::L2), "Selecting");
+
+        let mut eth = link(ethernet);
+        assert_eq!(eth.network_type(), NetworkType::Lan);
+        assert!(!eth.is_p2p());
+        assert_eq!(dis_column(&eth, Level::L2), "Selecting");
+        eth.config.network_type = Some(NetworkType::P2p);
+        assert_eq!(eth.network_type(), NetworkType::P2p);
+        assert!(eth.is_p2p());
+        assert_eq!(dis_column(&eth, Level::L2), "N/A");
+
+        // The same answer from the configuration alone, which is what a
+        // Hello is built from.
+        let config = LinkConfig::default();
+        assert_eq!(config.network_type(tunnel), NetworkType::P2p);
+        assert_eq!(config.network_type(ethernet), NetworkType::Lan);
+        assert_eq!(config.network_type(LinkFlags::empty()), NetworkType::Lan);
     }
 }
