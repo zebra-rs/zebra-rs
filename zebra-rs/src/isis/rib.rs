@@ -3599,7 +3599,7 @@ mod metric_style_tests {
         }
     }
 
-    fn neighbours(entries: &[(u8, u8)]) -> IsisTlv {
+    pub(super) fn neighbours(entries: &[(u8, u8)]) -> IsisTlv {
         IsisTlv::IsReach(IsisTlvIsReach {
             virtual_flag: 0,
             entries: entries
@@ -3611,7 +3611,7 @@ mod metric_style_tests {
         })
     }
 
-    fn internal(entries: &[(&str, u8)]) -> IsisTlv {
+    pub(super) fn internal(entries: &[(&str, u8)]) -> IsisTlv {
         IsisTlv::IpIntReach(IsisTlvIpIntReach {
             entries: entries
                 .iter()
@@ -3620,7 +3620,7 @@ mod metric_style_tests {
         })
     }
 
-    fn wide_neighbours(entries: &[(u8, u32)]) -> IsisTlv {
+    pub(super) fn wide_neighbours(entries: &[(u8, u32)]) -> IsisTlv {
         IsisTlv::ExtIsReach(IsisTlvExtIsReach {
             entries: entries
                 .iter()
@@ -3633,7 +3633,7 @@ mod metric_style_tests {
         })
     }
 
-    fn wide_prefixes(entries: &[(&str, u32)]) -> IsisTlv {
+    pub(super) fn wide_prefixes(entries: &[(&str, u32)]) -> IsisTlv {
         IsisTlv::ExtIpReach(IsisTlvExtIpReach {
             entries: entries
                 .iter()
@@ -3663,7 +3663,11 @@ mod metric_style_tests {
     /// Our router (system 0), with a point-to-point link to each of
     /// `links`' routers — (interface, neighbour, metric) — and an LSDB of
     /// `lsps`. Our own LSP lists the links in the TLVs `style` sends.
-    fn domain(style: MetricStyle, links: &[(u32, u8, u8)], lsps: Vec<(u8, Vec<IsisTlv>)>) -> Isis {
+    pub(super) fn domain(
+        style: MetricStyle,
+        links: &[(u32, u8, u8)],
+        lsps: Vec<(u8, Vec<IsisTlv>)>,
+    ) -> Isis {
         let mut isis = fresh_isis();
         isis.config.metric_style = Some(style);
         assert_eq!(isis.config.net.sys_id(), sys(0));
@@ -3726,7 +3730,7 @@ mod metric_style_tests {
     /// metric. `prefixes` is what each router advertises in TLV 236, or
     /// with `mt2` in the MT 2 topology's TLV 237, the tree then being
     /// read as that topology's.
-    fn routes_v6(
+    pub(super) fn routes_v6(
         isis: &mut Isis,
         prefixes: &[(u8, &str, u32)],
         mt2: bool,
@@ -3770,7 +3774,7 @@ mod metric_style_tests {
 
     /// The routes the LSDB gives: prefix to (metric, external metric
     /// type, the interfaces it leaves through).
-    fn routes(isis: &mut Isis) -> BTreeMap<String, (u32, bool, Vec<u32>)> {
+    pub(super) fn routes(isis: &mut Isis) -> BTreeMap<String, (u32, bool, Vec<u32>)> {
         let mut top = isis.top();
         let (graph, source, _) = graph(&mut top, Level::L2);
         let source = source.expect("our router");
@@ -3964,6 +3968,120 @@ mod metric_style_tests {
                 ]),
                 "{style}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod two_way_tests {
+    //! The two-way connectivity check, from the LSDB to the route table:
+    //! a link one end alone reports carries no route.
+    use std::collections::BTreeMap;
+
+    use super::metric_style_tests::{
+        domain, internal, neighbours, routes, routes_v6, wide_neighbours, wide_prefixes,
+    };
+    use crate::isis::config::MetricStyle;
+
+    fn route(prefix: &str, metric: u32, ifindex: u32) -> (String, (u32, bool, Vec<u32>)) {
+        (prefix.to_string(), (metric, false, vec![ifindex]))
+    }
+
+    /// We list router 9, our end of the adjacency being up. Its LSP is
+    /// of before the adjacency, or its end is down: it lists nobody.
+    /// There is no route to what it advertises until it lists us — a
+    /// route there was, as soon as we had its LSP.
+    #[tokio::test]
+    async fn a_neighbour_that_does_not_list_us_is_not_routed_to() {
+        let links = [(7, 9, 10)];
+        let prefix = || wide_prefixes(&[("192.0.2.0/24", 20)]);
+
+        let mut isis = domain(MetricStyle::Wide, &links, vec![(9, vec![prefix()])]);
+        assert_eq!(routes(&mut isis), BTreeMap::new());
+
+        let mut isis = domain(
+            MetricStyle::Wide,
+            &links,
+            vec![(9, vec![wide_neighbours(&[(0, 10)]), prefix()])],
+        );
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([route("192.0.2.0/24", 30, 7)])
+        );
+    }
+
+    /// Router 9 still lists router 10, which has dropped the adjacency
+    /// and lists router 8 alone. The path through 9 is the shorter, 40
+    /// against 80, and leads to a router that has no adjacency with 9:
+    /// the route is the one through 8. With no other way to it, router
+    /// 10 is not reached at all.
+    #[tokio::test]
+    async fn a_link_one_end_has_left_is_not_a_path() {
+        let nine = (9, vec![wide_neighbours(&[(0, 10), (10, 10)])]);
+        let eight = (8, vec![wide_neighbours(&[(0, 50), (10, 10)])]);
+        let prefix = wide_prefixes(&[("192.0.2.0/24", 20)]);
+
+        let ten = (10, vec![wide_neighbours(&[(8, 10)]), prefix.clone()]);
+        let mut isis = domain(
+            MetricStyle::Wide,
+            &[(7, 9, 10), (8, 8, 50)],
+            vec![nine.clone(), eight, ten],
+        );
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([route("192.0.2.0/24", 80, 8)])
+        );
+
+        let ten = (10, vec![wide_neighbours(&[]), prefix.clone()]);
+        let mut isis = domain(MetricStyle::Wide, &[(7, 9, 10)], vec![nine.clone(), ten]);
+        assert_eq!(routes(&mut isis), BTreeMap::new());
+
+        // Listed back, the link is the path.
+        let ten = (10, vec![wide_neighbours(&[(9, 10)]), prefix]);
+        let mut isis = domain(MetricStyle::Wide, &[(7, 9, 10)], vec![nine, ten]);
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([route("192.0.2.0/24", 40, 7)])
+        );
+    }
+
+    /// A router on wide metrics and one on narrow metrics do not read
+    /// each other's neighbours, so neither has a link to the other. Its
+    /// IPv6 prefixes each read all the same, TLV 236 having one form:
+    /// they were routes, over a link that was no link, with the IPv4
+    /// prefixes beside them unreachable. Now neither family is routed,
+    /// until one of the two reads both styles.
+    #[tokio::test]
+    async fn a_neighbour_on_the_other_metric_style_is_not_routed_to_in_ipv6_either() {
+        let links = [(7, 9, 10)];
+        let v6 = [(9, "2001:db8:9::/64", 20)];
+        let narrow = || {
+            vec![(
+                9,
+                vec![neighbours(&[(0, 10)]), internal(&[("192.0.2.0/24", 20)])],
+            )]
+        };
+        let wide = || {
+            vec![(
+                9,
+                vec![
+                    wide_neighbours(&[(0, 10)]),
+                    wide_prefixes(&[("192.0.2.0/24", 20)]),
+                ],
+            )]
+        };
+        let reached = BTreeMap::from([("2001:db8:9::/64".to_string(), 30)]);
+
+        for (ours, theirs, expected) in [
+            (MetricStyle::Wide, narrow(), BTreeMap::new()),
+            (MetricStyle::Narrow, wide(), BTreeMap::new()),
+            (MetricStyle::Wide, wide(), reached.clone()),
+            (MetricStyle::Narrow, narrow(), reached.clone()),
+            (MetricStyle::Transition, narrow(), reached.clone()),
+            (MetricStyle::Transition, wide(), reached.clone()),
+        ] {
+            let mut isis = domain(ours, &links, theirs);
+            assert_eq!(routes_v6(&mut isis, &v6, false), expected, "{ours}");
         }
     }
 }

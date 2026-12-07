@@ -236,6 +236,45 @@ impl LspMap {
 }
 
 /// Build SPF graph from IS-IS LSDB
+/// The links the systems of a graph report: (from, to), by vertex.
+type ReportedLinks = BTreeSet<(usize, usize)>;
+
+/// Every link of `graph`, as reported: what the two-way connectivity
+/// check asks of a graph whose links are all that its systems list.
+fn reported_links(graph: &spf::Graph) -> ReportedLinks {
+    graph
+        .values()
+        .flat_map(|vertex| vertex.olinks.iter())
+        .map(|link| (link.from, link.to))
+        .collect()
+}
+
+/// The two-way connectivity check: a link from one system to another is
+/// part of the topology only when the second reports a link back to the
+/// first. `reported` is who lists whom; a link whose reverse is not in
+/// it is taken out of `graph`.
+///
+/// A router lists a neighbour from the moment its own end of the
+/// adjacency is up, and goes on listing it until its own end is down.
+/// The other end may not be up yet, or be down already — the router
+/// there restarted, its interface left IS-IS, its hold timer is the
+/// shorter — and a path over such a link leads to a router that does
+/// not forward along it. The far end's own LSP says which it is.
+///
+/// The check is between systems, not links: of two parallel links one
+/// end lists once, both stay.
+///
+/// It was not made at all. A route was installed over a link as soon as
+/// one end listed it, and through a router for as long as a stale
+/// neighbour of it did.
+fn retain_two_way(graph: &mut spf::Graph, reported: &ReportedLinks) {
+    let two_way = |link: &spf::Link| reported.contains(&(link.to, link.from));
+    for vertex in graph.values_mut() {
+        vertex.olinks.retain(two_way);
+        vertex.ilinks.retain(two_way);
+    }
+}
+
 pub fn graph(
     top: &mut IsisTop,
     level: Level,
@@ -416,6 +455,13 @@ pub fn graph(
         }
     }
 
+    // Every link above is one a system lists in what the metric style
+    // reads. An outside router's link to an Area Proxy is in as the
+    // links to the Inside Edge Routers that list it, so the boundary is
+    // checked like any other link.
+    let reported = reported_links(&graph);
+    retain_two_way(&mut graph, &reported);
+
     (graph, source_node, adjacency_sids)
 }
 
@@ -474,6 +520,24 @@ fn collect_adjacency_sids(lsp: &IsisLsp, sids: &mut BTreeMap<u32, IsisSysId>) {
     }
 }
 
+/// Whether a router is in the MT 2 (IPv6 unicast) topology. Another
+/// router is when its TLV 229 says so. This one, `own`, is whenever the
+/// topology's graph is built at all: its being in MT 2 is its
+/// configuration, and its own LSP is not read into the membership map.
+///
+/// Read from the map alone, this router was in its own topology as the
+/// root and to nobody else: no neighbour's link to it and no LAN's was
+/// in the graph, which the two-way check would have read as nobody
+/// reporting it.
+fn in_mt2(top: &IsisTop, level: Level, own: Option<IsisSysId>, sys_id: &IsisSysId) -> bool {
+    own.as_ref() == Some(sys_id)
+        || top
+            .mt_membership
+            .get(&level)
+            .get(sys_id)
+            .is_some_and(|set| set.contains(&MtId::Ipv6Unicast))
+}
+
 /// Build the MT 2 (IPv6 unicast) SPF graph. Mirrors `graph()` but
 /// walks `IsisTlv::MtIsReach` entries with mt=2 and includes only
 /// peers whose TLV 229 named MT 2. Our own originated LSP is always
@@ -502,21 +566,18 @@ pub fn graph_mt2(
         // unconditionally — their attached-router participation is
         // already gated when the link emission picks neighbours.
         // Real router peers still gate by mt2 capability.
-        if !is_originated && !is_pseudo {
-            let sys_id = neighbor_id.sys_id();
-            let mt2_capable = top
-                .mt_membership
-                .get(&level)
-                .get(&sys_id)
-                .map(|set| set.contains(&MtId::Ipv6Unicast))
-                .unwrap_or(false);
-            if !mt2_capable {
-                continue;
-            }
+        if !is_originated && !is_pseudo && !in_mt2(top, level, None, &neighbor_id.sys_id()) {
+            continue;
         }
         let lsp = lsa.lsp.clone();
         nodes_to_process.push((neighbor_id, is_originated, lsp));
     }
+
+    // This router, by the LSP it originated.
+    let own = nodes_to_process
+        .iter()
+        .find(|(_, originated, lsp)| *originated && !lsp.lsp_id.is_pseudo())
+        .map(|(neighbor_id, _, _)| neighbor_id.sys_id());
 
     // Same own-entry pairing as graph(), over our MT 2 reach entries:
     // stamps link_id = ifindex onto the first-hop edges emitted from our
@@ -557,6 +618,7 @@ pub fn graph_mt2(
         let vertex = create_graph_vertex_mt2(
             top,
             level,
+            own,
             node_id,
             neighbor_id,
             lsp,
@@ -564,8 +626,24 @@ pub fn graph_mt2(
             own_router_lsp,
             &own_ifindex,
         );
-        graph.insert(node_id, vertex);
+        // One vertex for a system, with the links of all its fragments:
+        // a later fragment adds its links to those of the earlier ones.
+        match graph.entry(node_id) {
+            std::collections::btree_map::Entry::Occupied(mut held) => {
+                held.get_mut().olinks.extend(vertex.olinks);
+            }
+            std::collections::btree_map::Entry::Vacant(free) => {
+                free.insert(vertex);
+            }
+        }
     }
+
+    // RFC 5120 section 6: the reverse-connectivity check is made within
+    // the topology. The links above are this topology's: a router's are
+    // the ones it lists in MT 2, a LAN's are to the members that are in
+    // MT 2, so a member is on the LAN here when it lists the LAN in MT 2.
+    let reported = reported_links(&graph);
+    retain_two_way(&mut graph, &reported);
 
     (graph, source_node, adjacency_sids)
 }
@@ -573,6 +651,7 @@ pub fn graph_mt2(
 fn create_graph_vertex_mt2(
     top: &mut IsisTop,
     level: Level,
+    own: Option<IsisSysId>,
     node_id: usize,
     neighbor_id: &IsisNeighborId,
     lsp: &IsisLsp,
@@ -614,6 +693,7 @@ fn create_graph_vertex_mt2(
     process_outgoing_links_mt2(
         top,
         level,
+        own,
         node_id,
         lsp,
         lans,
@@ -628,6 +708,7 @@ fn create_graph_vertex_mt2(
 fn process_outgoing_links_mt2(
     top: &mut IsisTop,
     level: Level,
+    own: Option<IsisSysId>,
     from_id: usize,
     lsp: &IsisLsp,
     lans: &BaseTopology,
@@ -641,14 +722,7 @@ fn process_outgoing_links_mt2(
         // one edge per attached router that participates in MT 2.
         for entry in lans.entries(&lsp.lsp_id) {
             let neighbor_id = entry.neighbor_id;
-            let to_sys_id = neighbor_id.sys_id();
-            let mt2_capable = top
-                .mt_membership
-                .get(&level)
-                .get(&to_sys_id)
-                .map(|set| set.contains(&MtId::Ipv6Unicast))
-                .unwrap_or(false);
-            if !mt2_capable {
+            if !in_mt2(top, level, own, &neighbor_id.sys_id()) {
                 continue;
             }
             let to_id = top.lsp_map.get_mut(&level).get(&neighbor_id);
@@ -676,13 +750,14 @@ fn process_outgoing_links_mt2(
         } else {
             0
         };
-        process_neighbor_link_mt2(top, level, from_id, entry, link_id, links);
+        process_neighbor_link_mt2(top, level, own, from_id, entry, link_id, links);
     }
 }
 
 fn process_neighbor_link_mt2(
     top: &mut IsisTop,
     level: Level,
+    own: Option<IsisSysId>,
     from_id: usize,
     entry: &IsisTlvExtIsReachEntry,
     link_id: u32,
@@ -701,17 +776,8 @@ fn process_neighbor_link_mt2(
     //   - Real router targets must advertise MT 2; non-MT-2 routers
     //     are not in the MT 2 graph, so emitting an edge to them
     //     would be a dangling reference.
-    if !neighbor_lsp_id.is_pseudo() {
-        let to_sys_id = neighbor_lsp_id.sys_id();
-        let mt2_capable = top
-            .mt_membership
-            .get(&level)
-            .get(&to_sys_id)
-            .map(|set| set.contains(&MtId::Ipv6Unicast))
-            .unwrap_or(false);
-        if !mt2_capable {
-            return;
-        }
+    if !neighbor_lsp_id.is_pseudo() && !in_mt2(top, level, own, &neighbor_lsp_id.sys_id()) {
+        return;
     }
 
     let to_id = top
@@ -811,6 +877,15 @@ pub fn graph_flex_algo(
         |link| ReachTopology::Base.link_metric(link, style),
     );
 
+    // RFC 9350 section 13: "No specific two-way connectivity check is
+    // performed during the Flex-Algorithm path computation. The result
+    // of the existing Flex-Algorithm-agnostic, two-way connectivity
+    // check is used". So a link is reported here by its entry, before
+    // the algorithm prunes it: pruned one way, a link is still a link
+    // the other way. A router that is not in the algorithm has no vertex
+    // and reports nothing, which takes the links to it out as well.
+    let mut reported = ReportedLinks::new();
+
     // Edge construction with per-link affinity filtering.
     for (neighbor_id, is_originated, lsp) in nodes_to_process.iter() {
         let node_id = top.lsp_map.get_mut(&level).get(neighbor_id);
@@ -827,6 +902,12 @@ pub fn graph_flex_algo(
             if top.lsdb.get(&level).get(&neighbor_lsp_id).is_none() {
                 continue;
             }
+
+            let to_id = top
+                .lsp_map
+                .get_mut(&level)
+                .get(&neighbor_lsp_id.neighbor_id());
+            reported.insert((node_id, to_id));
 
             if link_prune_reason(&advertised_link_attrs(entry_reach), constraints).is_some() {
                 continue;
@@ -853,11 +934,6 @@ pub fn graph_flex_algo(
                 entry_reach.metric
             };
 
-            let to_id = top
-                .lsp_map
-                .get_mut(&level)
-                .get(&neighbor_lsp_id.neighbor_id());
-
             let link_id = own_ifx.unwrap_or(0);
 
             let link = spf::Link::with_id(node_id, to_id, cost, link_id);
@@ -869,6 +945,8 @@ pub fn graph_flex_algo(
             }
         }
     }
+
+    retain_two_way(&mut graph, &reported);
 
     (graph, source_node, adjacency_sids)
 }
@@ -1651,5 +1729,397 @@ mod tests {
             prefixes(MetricStyle::Narrow, &lsp),
             vec![("10.0.2.0/24".to_string(), 30, false, false)]
         );
+    }
+}
+
+#[cfg(test)]
+mod two_way_tests {
+    //! The two-way connectivity check, in each of the three graphs: a
+    //! link from one system to another is in the graph only when the
+    //! second reports a link back to the first.
+    use isis_packet::neigh::IsisSubTlv as NeighSubTlv;
+    use isis_packet::{
+        IsisSubAsla, IsisSubLinkLoss, IsisTlvExtIsReach, IsisTlvIsReach, IsisTlvIsReachEntry,
+        IsisTlvMtIsReach, MultiTopologyId,
+    };
+
+    use super::*;
+    use crate::isis::inst::Isis;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+
+    const STYLES: [MetricStyle; 5] = [
+        MetricStyle::Wide,
+        MetricStyle::Narrow,
+        MetricStyle::Transition,
+        MetricStyle::NarrowTransition,
+        MetricStyle::WideTransition,
+    ];
+
+    /// A system in these tests: the last octet of its system ID and its
+    /// pseudonode ID. `(0, 0)` is this router, `(9, 1)` a LAN of router 9.
+    type Node = (u8, u8);
+
+    fn id(node: Node) -> IsisNeighborId {
+        let sys = IsisSysId {
+            id: [0, 0, 0, 0, 0, node.0],
+        };
+        IsisNeighborId::from_sys_id(&sys, node.1)
+    }
+
+    fn wide(to: &[Node]) -> IsisTlv {
+        IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+            entries: to.iter().map(|to| wide_entry(*to, Vec::new())).collect(),
+        })
+    }
+
+    fn wide_entry(to: Node, subs: Vec<NeighSubTlv>) -> IsisTlvExtIsReachEntry {
+        IsisTlvExtIsReachEntry {
+            neighbor_id: id(to),
+            metric: 10,
+            subs,
+        }
+    }
+
+    fn narrow(to: &[Node]) -> IsisTlv {
+        IsisTlv::IsReach(IsisTlvIsReach {
+            virtual_flag: 0,
+            entries: to
+                .iter()
+                .map(|to| IsisTlvIsReachEntry::new(id(*to), 10))
+                .collect(),
+        })
+    }
+
+    /// The neighbours `to` as a router on `style` lists them.
+    fn listed(style: MetricStyle, to: &[Node]) -> Vec<IsisTlv> {
+        let mut tlvs = Vec::new();
+        if style.sends_wide() {
+            tlvs.push(wide(to));
+        }
+        if style.sends_narrow() {
+            tlvs.push(narrow(to));
+        }
+        tlvs
+    }
+
+    fn mt2(to: &[Node]) -> IsisTlv {
+        IsisTlv::MtIsReach(IsisTlvMtIsReach {
+            mt: MultiTopologyId::from(MtId::Ipv6Unicast.wire_id()),
+            entries: to.iter().map(|to| wide_entry(*to, Vec::new())).collect(),
+        })
+    }
+
+    /// An entry whose link loses `loss`, as a Flexible Algorithm reads it.
+    fn lossy(to: Node, loss: u32) -> IsisTlv {
+        let asla = NeighSubTlv::Asla(IsisSubAsla {
+            l_flag: false,
+            sabm: vec![0x10],
+            udabm: vec![],
+            subs: vec![NeighSubTlv::LinkLoss(IsisSubLinkLoss {
+                anomalous: false,
+                loss,
+            })],
+        });
+        IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+            entries: vec![wide_entry(to, vec![asla])],
+        })
+    }
+
+    /// This router on `style`, with a database of `lsps`: the system,
+    /// the fragment, what it lists. Every other router of them is in the
+    /// IPv6 topology and in algorithm 128, but for those of `outside`.
+    /// This router is in neither map, as in the daemon: what it is in is
+    /// its configuration, and its own LSP is not read back into them.
+    fn isis(style: MetricStyle, lsps: Vec<(Node, u8, Vec<IsisTlv>)>, outside: &[u8]) -> Isis {
+        let mut isis = fresh_isis();
+        isis.config.metric_style = Some(style);
+        assert_eq!(
+            IsisNeighborId::from_sys_id(&isis.config.net.sys_id(), 0),
+            id((0, 0))
+        );
+        for (node, fragment, tlvs) in lsps {
+            let lsp = IsisLsp {
+                lsp_id: IsisLspId::from_neighbor_id(id(node), fragment),
+                hold_time: 1200,
+                tlvs,
+                ..Default::default()
+            };
+            let mut lsa = Lsa::new(lsp);
+            lsa.originated = node == (0, 0);
+            isis.lsdb
+                .get_mut(&Level::L2)
+                .map
+                .insert(lsa.lsp.lsp_id, lsa);
+            if node.1 == 0 && node != US && !outside.contains(&node.0) {
+                let sys_id = id(node).sys_id();
+                isis.mt_membership
+                    .get_mut(&Level::L2)
+                    .insert(sys_id, BTreeSet::from([MtId::Ipv6Unicast]));
+                isis.peer_algos
+                    .get_mut(&Level::L2)
+                    .insert(sys_id, BTreeSet::from([128]));
+            }
+        }
+        isis
+    }
+
+    /// The graph's links, each from the system that reports it.
+    fn links(isis: &Isis, graph: &spf::Graph) -> BTreeSet<(Node, Node)> {
+        let map = isis.lsp_map.get(&Level::L2);
+        let node = |vertex: usize| {
+            let id = map.resolve_neighbor(vertex).expect("a vertex of the map");
+            (id.sys_id().id[5], id.pseudo_id())
+        };
+        graph
+            .values()
+            .flat_map(|vertex| vertex.olinks.iter())
+            .map(|link| (node(link.from), node(link.to)))
+            .collect()
+    }
+
+    /// A link's other end holds the same link as an incoming one: the
+    /// reverse SPF, which TI-LFA's Q space is, walks those.
+    fn incoming_mirror_outgoing(graph: &spf::Graph) {
+        let pairs = |incoming: bool| -> Vec<(usize, usize, u32)> {
+            let mut all: Vec<_> = graph
+                .values()
+                .flat_map(|v| if incoming { &v.ilinks } else { &v.olinks })
+                .map(|link| (link.from, link.to, link.cost))
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(pairs(true), pairs(false));
+    }
+
+    const US: Node = (0, 0);
+
+    /// Router 9 and this router report each other: the link is in the
+    /// graph, both ways. Router 8 this router reports, and it reports
+    /// nobody — its end of the adjacency is not up, or its LSP is of
+    /// before the adjacency: that link is no path to it or through it.
+    /// Router 7 reports this router, which does not report it.
+    ///
+    /// None of the three was looked at: every link a router reported was
+    /// a link, and a route went out over an adjacency the far end did
+    /// not have.
+    #[tokio::test]
+    async fn a_link_is_in_the_graph_when_both_ends_report_it() {
+        for style in STYLES {
+            let mut isis = isis(
+                style,
+                vec![
+                    (US, 0, listed(style, &[(9, 0), (8, 0)])),
+                    ((9, 0), 0, listed(style, &[US])),
+                    ((8, 0), 0, listed(style, &[])),
+                    ((7, 0), 0, listed(style, &[US])),
+                ],
+                &[],
+            );
+            let (graph, _, _) = graph(&mut isis.top(), Level::L2);
+            assert_eq!(
+                links(&isis, &graph),
+                BTreeSet::from([(US, (9, 0)), ((9, 0), US)]),
+                "{style}"
+            );
+            incoming_mirror_outgoing(&graph);
+        }
+    }
+
+    /// A LAN is a system of its own, and the check is the same between
+    /// a router and the LAN's pseudonode: the router lists the LAN, the
+    /// LAN lists the router. Router 8 lists the LAN and is not a member
+    /// the DIS lists; router 7 is listed and has left.
+    #[tokio::test]
+    async fn a_router_and_its_lan_report_each_other() {
+        let lan: Node = (9, 1);
+        for style in STYLES {
+            let mut isis = isis(
+                style,
+                vec![
+                    (US, 0, listed(style, &[lan])),
+                    ((9, 0), 0, listed(style, &[lan])),
+                    ((8, 0), 0, listed(style, &[lan])),
+                    ((7, 0), 0, listed(style, &[])),
+                    (lan, 0, listed(style, &[US, (9, 0), (7, 0)])),
+                ],
+                &[],
+            );
+            let (graph, _, _) = graph(&mut isis.top(), Level::L2);
+            assert_eq!(
+                links(&isis, &graph),
+                BTreeSet::from([(US, lan), (lan, US), ((9, 0), lan), (lan, (9, 0))]),
+                "{style}"
+            );
+            incoming_mirror_outgoing(&graph);
+        }
+    }
+
+    /// What a router does not read, it has not been told. To a router on
+    /// wide metrics a neighbour on narrow ones lists nobody, and the
+    /// other way about: there is no link between the two, though each
+    /// lists the other. One of them in transition reads the other.
+    #[tokio::test]
+    async fn a_link_reported_in_a_style_that_is_not_read_is_not_reported() {
+        for (ours, theirs, link) in [
+            (MetricStyle::Wide, MetricStyle::Narrow, false),
+            (MetricStyle::Narrow, MetricStyle::Wide, false),
+            (MetricStyle::Wide, MetricStyle::NarrowTransition, false),
+            (MetricStyle::Narrow, MetricStyle::WideTransition, false),
+            (MetricStyle::Transition, MetricStyle::Narrow, true),
+            (MetricStyle::Transition, MetricStyle::Wide, true),
+            (MetricStyle::Wide, MetricStyle::WideTransition, true),
+            (MetricStyle::Narrow, MetricStyle::NarrowTransition, true),
+        ] {
+            let mut isis = isis(
+                ours,
+                vec![
+                    (US, 0, listed(ours, &[(9, 0)])),
+                    ((9, 0), 0, listed(theirs, &[US])),
+                ],
+                &[],
+            );
+            let (graph, _, _) = graph(&mut isis.top(), Level::L2);
+            let expected = if link {
+                BTreeSet::from([(US, (9, 0)), ((9, 0), US)])
+            } else {
+                BTreeSet::new()
+            };
+            assert_eq!(links(&isis, &graph), expected, "{ours} next to {theirs}");
+        }
+    }
+
+    /// RFC 5120 section 6: "A reverse-connectivity check within SPF MUST
+    /// follow the according MT to assure the bi-directional reachability
+    /// within the same MT." Router 9 is in the IPv6 topology and lists
+    /// this router in the base topology alone — the link between them
+    /// carries no IPv6 at its end: the link is not in the IPv6 topology,
+    /// though this router lists it there. Router 8 lists it there too.
+    #[tokio::test]
+    async fn the_ipv6_topology_checks_the_links_of_the_ipv6_topology() {
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, vec![wide(&[(9, 0), (8, 0)]), mt2(&[(9, 0), (8, 0)])]),
+                ((9, 0), 0, vec![wide(&[US])]),
+                ((8, 0), 0, vec![wide(&[US]), mt2(&[US])]),
+            ],
+            &[],
+        );
+        let (graph, _, _) = graph_mt2(&mut isis.top(), Level::L2);
+        assert_eq!(
+            links(&isis, &graph),
+            BTreeSet::from([(US, (8, 0)), ((8, 0), US)])
+        );
+    }
+
+    /// A LAN's pseudonode lists its members once, for every topology
+    /// (RFC 5120 section 3). A member is on the LAN in the IPv6 topology
+    /// when it lists the LAN there: router 8 is in the topology, by
+    /// another link, and not on this LAN in it.
+    #[tokio::test]
+    async fn a_lan_is_in_the_ipv6_topology_to_the_members_that_list_it_there() {
+        let lan: Node = (9, 1);
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, vec![wide(&[lan]), mt2(&[lan])]),
+                ((9, 0), 0, vec![wide(&[lan]), mt2(&[lan])]),
+                ((8, 0), 0, vec![wide(&[lan])]),
+                (lan, 0, vec![wide(&[US, (9, 0), (8, 0)])]),
+            ],
+            &[],
+        );
+        let (graph, _, _) = graph_mt2(&mut isis.top(), Level::L2);
+        assert_eq!(
+            links(&isis, &graph),
+            BTreeSet::from([(US, lan), (lan, US), ((9, 0), lan), (lan, (9, 0))])
+        );
+    }
+
+    /// A router's links are those of all its LSP fragments. The IPv6
+    /// topology kept those of the last fragment read: a router with a
+    /// second fragment, of prefixes, had no link out in that topology,
+    /// and with the check no link in.
+    #[tokio::test]
+    async fn the_ipv6_topology_reads_every_fragment_of_a_router() {
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, vec![mt2(&[(9, 0)])]),
+                (US, 1, vec![]),
+                ((9, 0), 0, vec![mt2(&[US])]),
+                ((9, 0), 1, vec![mt2(&[(8, 0)])]),
+                ((9, 0), 2, vec![]),
+                ((8, 0), 0, vec![mt2(&[(9, 0)])]),
+            ],
+            &[],
+        );
+        let (graph, source, _) = graph_mt2(&mut isis.top(), Level::L2);
+        assert_eq!(
+            links(&isis, &graph),
+            BTreeSet::from([
+                (US, (9, 0)),
+                ((9, 0), US),
+                ((9, 0), (8, 0)),
+                ((8, 0), (9, 0)),
+            ])
+        );
+        assert!(source.is_some());
+    }
+
+    fn loss(max: u32) -> FadConstraints {
+        FadConstraints {
+            max_link_loss: Some(max),
+            ..Default::default()
+        }
+    }
+
+    /// RFC 9350 section 13: "No specific two-way connectivity check is
+    /// performed during the Flex-Algorithm path computation. The result
+    /// of the existing Flex-Algorithm-agnostic, two-way connectivity
+    /// check is used". A link the algorithm prunes one way — here by
+    /// what this router's end of it loses — is still a link the other
+    /// way, as it is to every other router of the algorithm: the far end
+    /// reports it, pruned or not.
+    #[tokio::test]
+    async fn a_flexible_algorithm_uses_the_check_of_the_base_topology() {
+        let five_percent = 1_666_667;
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, vec![lossy((9, 0), 3_333_334)]),
+                ((9, 0), 0, vec![lossy(US, 0)]),
+            ],
+            &[],
+        );
+        let (graph, _, _) = graph_flex_algo(&mut isis.top(), Level::L2, 128, &loss(five_percent));
+        assert_eq!(links(&isis, &graph), BTreeSet::from([((9, 0), US)]));
+        incoming_mirror_outgoing(&graph);
+    }
+
+    /// And a link the far end does not report is in no algorithm's
+    /// graph: router 8 lists nobody. Nor is a link to a router that is
+    /// not in the algorithm, router 7, whatever it lists: it is pruned
+    /// from the computation, and reports nothing to it.
+    #[tokio::test]
+    async fn a_flexible_algorithm_has_no_link_the_far_end_does_not_report() {
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, vec![wide(&[(9, 0), (8, 0), (7, 0)])]),
+                ((9, 0), 0, vec![wide(&[US])]),
+                ((8, 0), 0, vec![wide(&[])]),
+                ((7, 0), 0, vec![wide(&[US])]),
+            ],
+            &[7],
+        );
+        let (graph, _, _) =
+            graph_flex_algo(&mut isis.top(), Level::L2, 128, &FadConstraints::default());
+        assert_eq!(
+            links(&isis, &graph),
+            BTreeSet::from([(US, (9, 0)), ((9, 0), US)])
+        );
+        incoming_mirror_outgoing(&graph);
     }
 }

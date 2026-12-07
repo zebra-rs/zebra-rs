@@ -1,0 +1,35 @@
+# w1 — the end that gives the link to w2 up first when it dies silently:
+# it holds w2 for the 30 s w2's Hellos ask. Its own Hellos on that link
+# ask to be held for 300 s (3 s x 100), so w2 goes on listing w1 long
+# after w1 has stopped listing w2.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.93.1/32
+- if-name: w1-w2
+  ipv4:
+    address: 192.168.93.1/30
+- if-name: w1-w3
+  ipv4:
+    address: 192.168.93.9/30
+router:
+  isis:
+    net: 49.0093.0000.0000.0001.00
+    hostname: w1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: w1-w2
+      network-type: point-to-point
+      metric: 15
+      hello:
+        multiplier: 100
+      ipv4:
+        enabled: true
+    - if-name: w1-w3
+      network-type: point-to-point
+      metric: 100
+      ipv4:
+        enabled: true
