@@ -3103,6 +3103,46 @@ async fn isis_lsp_snp_should_go_to_allis(world: &mut World, interface: String, n
     );
 }
 
+/// Assert that the capture started by
+/// `I start capturing IS-IS frames sent on interface ...` holds no IS-IS
+/// frame: nothing was sent on `interface` since it began. For an
+/// interface IS-IS does not run on — never enabled, or taken off — where
+/// a Hello, an LSP and a sequence-numbers PDU are each a fault.
+///
+/// The capture has to have started. tcpdump writes the 24-octet file
+/// header as soon as it opens the dump file (`-U`), so a file that is
+/// missing or shorter fails the step: a tcpdump that never ran must not
+/// read as silence.
+#[then(expr = "no IS-IS frame should have been sent on interface {string} in namespace {string}")]
+async fn isis_no_frame_sent(world: &mut World, interface: String, namespace: String) {
+    let scoped = world.ns(&namespace);
+    let pcap = isis_out_capture_path(&scoped, &interface);
+    // The dump file is root-owned; make it readable for the harness user.
+    let _ = netns::exec_in_netns(&scoped, "chmod", &["644", &pcap]).await;
+    let bytes = fs::read(&pcap)
+        .unwrap_or_else(|e| panic!("no capture file {} ({}): was the capture started?", pcap, e));
+    assert!(
+        bytes.len() >= 24,
+        "capture file {} has no pcap header ({} octets): tcpdump did not start",
+        pcap,
+        bytes.len()
+    );
+    let frames = pcap_isis_frames(&bytes);
+    let summary = frames
+        .iter()
+        .map(|(_, frame)| format!("type {} -> {:02x?}", isis_pdu_type(frame), &frame[0..6]))
+        .collect::<Vec<_>>();
+    assert!(
+        frames.is_empty(),
+        "{} IS-IS frame(s) were sent on {} in {}: {:?}",
+        frames.len(),
+        interface,
+        scoped,
+        summary
+    );
+    println!("✓ No IS-IS frame sent on {} in {}", interface, scoped);
+}
+
 /// Model a peer that only accepts IS-IS frames sent to a group MAC — how
 /// a hardware NOS behaves when its IS-IS CPU trap matches the AllISs /
 /// AllL1ISs / AllL2ISs DMACs and a unicast IS-IS frame, not being IP,

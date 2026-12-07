@@ -1265,11 +1265,81 @@ impl Isis {
         self.link_state_down_inner(ifindex, true);
     }
 
-    /// Protocol-only bounce used by configuration changes (network type,
-    /// passive mode). The kernel link is still forwarding, so this must not
-    /// claim kernel-autonomous TI-LFA activation or arm MLA.
+    /// Protocol-only teardown used by configuration changes: the bounce
+    /// of a change of network type or of passive mode, and the first half
+    /// of `link_leave`. The kernel link is still forwarding, so this must
+    /// not claim kernel-autonomous TI-LFA activation or arm MLA, and the
+    /// link's flags stay what the kernel says.
     fn link_state_down_admin(&mut self, ifindex: u32) {
         self.link_state_down_inner(ifindex, false);
+    }
+
+    /// IS-IS stops running on the interface: its last address family
+    /// was taken off it, or it was made passive. The adjacencies end
+    /// now, and with them what was asked of BFD and of STAMP on their
+    /// behalf.
+    ///
+    /// Elsewhere a neighbour's hold timer running out is what releases
+    /// those (`nbr_hold_timer_expire`), and that is why they are released
+    /// here: the teardown drops the neighbours and their timers, and
+    /// nothing received on the interface is read from now on, so no
+    /// timer is left to run out. That is the session of each Up
+    /// neighbour, and the session kept for a neighbour held down after a
+    /// BFD failure, with its pin: the pin waits for that session to come
+    /// up or for the neighbour's Hellos to stop, and neither is seen by
+    /// an interface IS-IS is not on.
+    ///
+    /// A bounce is not this. IS-IS stays on the interface, the adjacency
+    /// is expected back and takes its session up again, and a neighbour
+    /// held down stays held.
+    pub(super) fn link_leave(&mut self, ifindex: u32) {
+        let mut released: Vec<SessionKey> = Vec::new();
+        if let Some(link) = self.links.get_mut(&ifindex) {
+            if link.config.bfd.resolve(&self.config.bfd).enable {
+                released = Self::link_bfd_keys(ifindex, link);
+            }
+            released.extend(link.state.bfd_holddown_nbr.drain().map(|(key, _)| key));
+            for level in [Level::L1, Level::L2] {
+                link.state.bfd_holddown.get_mut(&level).clear();
+            }
+        }
+
+        self.link_state_down_admin(ifindex);
+
+        for key in released {
+            let _ = self.tx.send(Message::BfdUnsubscribe(key));
+        }
+        // Diff-gated: a no-op when the link holds no measurement session.
+        let _ = self.tx.send(Message::StampReconcile(ifindex));
+    }
+
+    /// The BFD sessions of a link's Up adjacencies: the selection of
+    /// `packet::bfd_session_key`, v4 preferred and v6 link-local as the
+    /// fallback, so that a key built here is the one subscribed.
+    pub(super) fn link_bfd_keys(ifindex: u32, link: &IsisLink) -> Vec<SessionKey> {
+        let local_v4 = v4_primary(&link.state.v4addr).map(|e| e.prefix.addr());
+        let local_v6ll = v6ll_pick(&link.state.v6laddr);
+        let mut keys = Vec::new();
+        for level in [Level::L1, Level::L2] {
+            for nbr in link.state.nbrs.get(&level).values() {
+                if nbr.state != NfsmState::Up {
+                    continue;
+                }
+                let remote_v4 = nbr_v4_pick(&link.state.v4addr, &nbr.addr4);
+                let remote_v6ll = nbr_v6ll_pick(&nbr.addr6l);
+                if let Some((local, remote)) =
+                    super::packet::bfd_session_addrs(local_v4, remote_v4, local_v6ll, remote_v6ll)
+                {
+                    keys.push(SessionKey {
+                        local,
+                        remote,
+                        ifindex,
+                        multihop: false,
+                    });
+                }
+            }
+        }
+        keys
     }
 
     fn link_state_down_inner(&mut self, ifindex: u32, local_failure: bool) {
@@ -1301,8 +1371,12 @@ impl Isis {
         let Some(link) = self.links.get_mut(&ifindex) else {
             return;
         };
-        link.flags &= !LinkFlags::Up;
-        link.flags &= !LinkFlags::LowerUp;
+        // The flags say what the kernel says: an administrative teardown
+        // ends the protocol on a link that is as up as it was.
+        if local_failure {
+            link.flags &= !LinkFlags::Up;
+            link.flags &= !LinkFlags::LowerUp;
+        }
         let was_enabled = link.config.enabled();
 
         // Tear down per-level adjacency state. Each neighbor returns
@@ -1677,6 +1751,8 @@ fn config_afi_enable(isis: &mut Isis, mut args: Args, op: ConfigOp, afi: Afi) ->
 
     // Currently IS-IS is enabled on this interface.
     let enabled = link.config.enabled();
+    // The interface IS-IS leaves with this change, if it does.
+    let mut left = None;
 
     // The global per-AFI interface count drives the AFI's NLPID in the
     // Protocols Supported TLV (RFC 1195) of our self-originated LSP, so
@@ -1736,17 +1812,28 @@ fn config_afi_enable(isis: &mut Isis, mut args: Args, op: ConfigOp, afi: Afi) ->
         }
     } else {
         if !link.config.enabled() {
-            // Enable -> Disable. Return the circuit id for reuse. Any
-            // pseudonode LSP still floating under the old id ages out or
-            // is purged via the normal DIS-loss path; a same-commit
-            // re-enable of another interface may pick this id up.
+            // Enable -> Disable. Return the circuit id for reuse; a
+            // same-commit re-enable of another interface may pick this
+            // id up. The pseudonode LSP this router originated under it
+            // as DIS is purged by the teardown below.
             if let Some(id) = isis.circuit_ids.release(&name) {
                 tracing::debug!("isis: circuit id 0x{id:02X} released from {name}");
             }
             link.circuit_id = 0;
             let msg = Message::Ifsm(IfsmEvent::Stop, link.ifindex, None);
             let _ = isis.tx.send(msg);
+            left = Some(link.ifindex);
         }
+    }
+
+    // IS-IS has left the interface, and its adjacencies go with it, now.
+    // `Stop` ends the Hellos and nothing more: the neighbours stayed, Up,
+    // each until its hold timer ran out — the LSP listed them and routes
+    // crossed the interface for up to that long, with nothing received
+    // there being read any more — and the expiry then asked for a Hello,
+    // which started the Hellos again on the interface IS-IS had left.
+    if let Some(ifindex) = left {
+        isis.link_leave(ifindex);
     }
 
     // Re-originate the self-LSP whenever this interface's participation in
@@ -2256,15 +2343,25 @@ pub fn config_passive(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<(
     let name = args.string()?;
     let passive = args.boolean()?;
 
-    let (ifindex, changed) = {
+    let (ifindex, changed, passive) = {
         let link = isis.links.get_mut_by_name(&name)?;
         let old = link.config.passive;
         link.config.passive = op.is_set() && passive;
-        (link.ifindex, old != link.config.passive)
+        (
+            link.ifindex,
+            old != link.config.passive,
+            link.config.passive,
+        )
     };
 
     if changed {
-        isis.link_state_down_admin(ifindex);
+        if passive {
+            // No Hello protocol from here on: the adjacencies end and do
+            // not come back, so what is held for them is released.
+            isis.link_leave(ifindex);
+        } else {
+            isis.link_state_down_admin(ifindex);
+        }
         isis.link_state_up(ifindex);
     }
 

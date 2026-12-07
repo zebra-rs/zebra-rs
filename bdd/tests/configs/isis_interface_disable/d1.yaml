@@ -1,0 +1,37 @@
+# d1 — the router IS-IS is taken off interfaces of. On the link to d2 its
+# Hellos ask to be held for 300 s (3 s x 100), so d2 goes on holding the
+# adjacency for as long as d1 says nothing more there. The link to d3 has
+# BFD. A third interface, d1-x, is in no configuration at all.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.94.1/32
+- if-name: d1-d2
+  ipv4:
+    address: 192.168.94.1/30
+- if-name: d1-d3
+  ipv4:
+    address: 192.168.94.5/30
+router:
+  isis:
+    net: 49.0094.0000.0000.0001.00
+    hostname: d1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: d1-d2
+      network-type: point-to-point
+      metric: 15
+      hello:
+        multiplier: 100
+      ipv4:
+        enabled: true
+    - if-name: d1-d3
+      network-type: point-to-point
+      metric: 25
+      ipv4:
+        enabled: true
+      bfd:
+        enabled: true
