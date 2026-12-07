@@ -640,6 +640,49 @@ module exec {
         type empty;
       }
     }
+    // The validation database is one per daemon, so `show rpki` takes
+    // no `vrf`. Answered by the RPKI task (`is_rpki` in the manager).
+    container rpki {
+      ext:help "RPKI validation database";
+      presence "Show the validation database summary";
+      container table {
+        ext:help "Every VRP (Validated ROA Payload) in effect";
+        presence "Show the VRPs of both address families";
+        leaf ipv4 {
+          ext:help "IPv4 VRPs";
+          type empty;
+        }
+        leaf ipv6 {
+          ext:help "IPv6 VRPs";
+          type empty;
+        }
+      }
+      list prefix {
+        ext:help "VRPs covering a prefix";
+        key value;
+        leaf value {
+          ext:help "Prefix, or an address (its host route)";
+          type union {
+            type inet:ipv4-prefix;
+            type inet:ipv6-prefix;
+            type inet:ipv4-address;
+            type inet:ipv6-address;
+          }
+        }
+        leaf origin-as {
+          ext:help "The validation state of a route to the prefix from this AS";
+          type inet:as-number;
+        }
+      }
+      list as-number {
+        ext:help "VRPs naming an AS";
+        key value;
+        leaf value {
+          ext:help "AS number";
+          type inet:as-number;
+        }
+      }
+    }
     container stamp {
       ext:help "STAMP (RFC 8762) link delay measurement";
       presence "Show STAMP session summary";

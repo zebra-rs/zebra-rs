@@ -1,7 +1,8 @@
 # RPKI for BGP — RTR client, origin validation, VRF, ASPA
 
-**Status: decisions confirmed 2026-12-06; PR 1 (the RTR codec, §6) is
-built, nothing else is.** The proposals of §2 were accepted as written;
+**Status: decisions confirmed 2026-12-06; PR 1 (the RTR codec) and PR 2
+(the RPKI task, static VRPs, `show rpki`) of §6 are built. Nothing
+validates a route yet.** The proposals of §2 were accepted as written;
 §8 records how each open question was closed, and the one (ASPA timing)
 that still is open.
 
@@ -272,6 +273,11 @@ Schema notes:
 * `list static { key prefix; list origin-as { key as; leaf max-length; } }`
   — two nested single-key lists give the one-line `set` form above. The
   tree has no composite-key list today, so this avoids needing one.
+* A static prefix with host bits (`192.0.2.1/24`) fails the commit, as
+  does a `max-length` outside the prefix's range (`check::rpki_static`).
+  Other spellings the schema's types take — `2001:DB8::/32`, an AS
+  written `065001` — are list entries of their own; they come to one VRP
+  in the table, which is there while any of them is configured.
 * `must` is parsed but not evaluated: range and consistency checks
   (`max-length` between the prefix length and 32 / 128, timer ranges of
   §1.1, `expire-interval` greater than `refresh-interval` and
@@ -419,12 +425,13 @@ FRR shape). If it is ever needed, the hook is a named database on
 ```
 crates/rtr-packet/            PDU codec, both directions, no I/O
 zebra-rs/src/rpki/
-  mod.rs      RpkiState, OriginAs, public handle types
+  mod.rs      what the rest of the daemon uses
   inst.rs     the actor: config, show, subscriptions, source bookkeeping
   rtr.rs      one RTR session: FSM, timers, pending set
-  table.rs    VrpTable + validate()
+  table.rs    RpkiState, Vrp, VrpTable + validate(), RpkiDb
   config.rs   /rpki/... callbacks
   show.rs     show rpki ...
+crates/bgp-packet/            OriginAs, As4Path::origin_as
 ```
 
 ### 5.2 Data
@@ -552,19 +559,49 @@ bytes, enforce the fixed length of each type, and never panic on input.
   no IPv6 route), so the vectors are RFC-derived only. First contact with
   Routinator / StayRTR happens in PR 5; record a fixture there.
 
-### PR 2 — RPKI actor, static VRPs, `show rpki` (no effect on routing)
+### PR 2 — RPKI actor, static VRPs, `show rpki` (no effect on routing) — built
 * `zebra-rs/src/rpki/` with `inst.rs`, `table.rs`, `config.rs`, `show.rs`;
-  spawn + config / show subscription in `main.rs`.
-* `container rpki { list static … }` in `config.yang`; `show rpki`,
-  `show rpki table`, `show rpki prefix`, `show rpki as-number` in
-  `exec.yang`. Grammar pinned by a `config/manager.rs` parse test.
-* `validate()` unit tests: the RFC 6811 truth table, AS 0, AS_SET origin,
-  empty path, max-length edges, v4 and v6.
+  the task is spawned from `main.rs` like the policy task and subscribed
+  as `"rpki"` for config and show. `Rpki.db` is the `Arc<RpkiDb>` PR 3
+  hands to BGP.
+* `OriginAs` and `As4Path::origin_as` are in `bgp-packet` already (they
+  were listed under PR 3): `validate()` takes the origin, and the tests
+  of the chain AS_PATH → origin → state belong beside it.
+* `container rpki { list static … }` in `config.yang`. The commit check
+  of §3.1 is strict at startup too: the leaves are new, so no file an
+  earlier release wrote can hold a value it refuses.
+* The lines of a commit edit the configured entries; the database
+  follows at `CommitEnd`, in one write, so a reader sees the VRPs of
+  before the commit or of after it. The configured entries are kept
+  under their words as written (§3.1), and a `Delete` of a max-length
+  takes back only the value it names: the manager sends the `Delete` of
+  the old value and the `Set` of the new one, and the handler does not
+  rely on their order.
+* `show rpki`, `show rpki table [ipv4|ipv6]`, `show rpki prefix P
+  [origin-as N]`, `show rpki as-number N` in `exec.yang`, text and JSON.
+  `P` may be an address (its host route). With `origin-as` every covering
+  VRP is listed with its result: `match`, `origin AS differs`,
+  `longer than max-length`, `AS 0 matches no route`. Routed by `is_rpki`,
+  anchored on the root and ahead of the `any`-node tests in
+  `SHOW_PROTOS`, so `show bgp … rpki …` stays BGP's.
+* Left to the PR that has a caller for it (a binary crate fails clippy on
+  code nothing calls): `Message::Subscribe` / `RpkiRx` and the
+  `RpkiDb.sources` gate of §5.2 → PR 3; `show rpki cache`,
+  `clear rpki cache`, `rpki tracing` and the names of the cache sources
+  in the `Source` column (`cache-<bit>` for now) → PR 5.
+* Tests: `validate()` on the RFC 6811 truth table, AS 0, an AS_SET
+  origin, an empty path and a confederation tail, max-length edges, v4
+  and v6, several covering VRPs; source bookkeeping (a VRP stays while
+  any source holds it); the config handler for every line shape and both
+  orders of a changed max-length; show output, text and JSON; and, in
+  `config/rpki_tests.rs`, the grammar of both trees, the routing, the
+  commit check, and real commits and a startup load through the manager
+  into the task.
 
 ### PR 3 — validation, `match rpki`, show column, re-evaluation (default instance)
-* `As4Path::origin_as`; `BgpRib.rpki`; state computed before inbound
-  policy on main and in the shard; `RpkiDb` handle passed to `Bgp` and the
-  pool workers at spawn.
+* `BgpRib.rpki`; state computed before inbound policy on main and in the
+  shard; `RpkiDb` handle passed to `Bgp` and the pool workers at spawn;
+  the `RpkiDb.sources` gate (§5.2).
 * `PolicyEntry.match_rpki`, the `match rpki` leaf, the extra argument
   through `apply_policy_net` / `policy_list_apply_net` / `entry_matches`
   and every caller; OSPF / IS-IS skip lists.

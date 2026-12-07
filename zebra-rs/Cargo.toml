@@ -152,6 +152,7 @@ libyang = "2.5"
 #libyang = { path = "../../libyang" }
 regex = "1.10"
 similar = "3"
+smallvec = { version = "1", features = ["union"] }
 dirs = "7"
 async-trait = "0.1"
 prefix-trie = "0.10.2"

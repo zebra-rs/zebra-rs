@@ -31,6 +31,7 @@ mod policy;
 mod resolver;
 use policy::Policy;
 mod rib;
+mod rpki;
 use rib::{LogFormatType, LogOutputType, Rib, logging_config, tracing_set};
 mod ospf;
 mod pim;
@@ -283,6 +284,7 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
     rib.sdplane = config::feature_enabled(&arg.feature, "zebra-features", "sdplane");
 
     let policy = Policy::new();
+    let rpki = rpki::Rpki::new();
 
     let config = ConfigManager::new(
         yang_path,
@@ -296,8 +298,10 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
 
     config.subscribe("rib", rib.cm.tx.clone());
     config.subscribe("policy", policy.cm.tx.clone());
+    config.subscribe("rpki", rpki.cm.tx.clone());
     config.subscribe_show("rib", rib.show.tx.clone());
     config.subscribe_show("policy", policy.show.tx.clone());
+    config.subscribe_show("rpki", rpki.show.tx.clone());
 
     let cli = Cli::new(config.tx.clone(), config.config_db_writer.clone());
 
@@ -306,6 +310,8 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
     config::serve(cli, vty_addr)?;
 
     policy::serve(policy);
+
+    rpki::serve(rpki);
 
     rib::serve(rib);
 

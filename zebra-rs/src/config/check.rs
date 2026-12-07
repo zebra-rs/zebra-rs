@@ -521,6 +521,45 @@ pub fn reserved_vrf(path: &str, keys: &[&str]) -> Result<(), String> {
     }
 }
 
+/// `rpki static <prefix> origin-as <as> max-length <n>`: what the
+/// schema cannot say about a VRP. `path` is the callback path of a
+/// line and `args` its keys and value, in order.
+///
+/// * The prefix has no host bits. `192.0.2.1/24` is not the prefix of
+///   anything, and where it is a slip for `192.0.2.1/32` the VRP of the
+///   whole /24 is not what was meant.
+/// * The max-length is no shorter than the prefix and no longer than an
+///   address of its family, as RFC 8210 §5.1 has it for a VRP from a
+///   cache ("MUST NOT be less than the Prefix Length"). An entry outside
+///   that range stands for no VRP, and the RPKI task would leave it out.
+pub fn rpki_static(path: &str, args: &[&str]) -> Result<(), String> {
+    if path != "/rpki/static" && !path.starts_with("/rpki/static/") {
+        return Ok(());
+    }
+    // Words the schema's types let through and these do not parse are
+    // not this check's to explain.
+    let Some(net) = args.first().and_then(|w| w.parse::<ipnet::IpNet>().ok()) else {
+        return Ok(());
+    };
+    if path == "/rpki/static" && net.addr() != net.network() {
+        return Err(format!(
+            "{net} has host bits set; the prefix is {}",
+            net.trunc()
+        ));
+    }
+    if path == "/rpki/static/origin-as/max-length"
+        && let Some(len) = args.get(2).and_then(|w| w.parse::<u8>().ok())
+        && !(net.prefix_len()..=net.max_prefix_len()).contains(&len)
+    {
+        return Err(format!(
+            "max-length {len} must be between {} and {} for {net}",
+            net.prefix_len(),
+            net.max_prefix_len()
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{maximum_prefix, maximum_prefix_line};
@@ -1144,5 +1183,104 @@ mod tests {
         ] {
             assert!(check(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn rpki_static_prefix_has_no_host_bits() {
+        use super::rpki_static;
+
+        let path = "/rpki/static";
+        for ok in ["192.0.2.0/24", "0.0.0.0/0", "192.0.2.1/32", "2001:db8::/32"] {
+            assert_eq!(rpki_static(path, &[ok]), Ok(()), "{ok}");
+        }
+        // Another spelling of a network is not host bits.
+        assert_eq!(rpki_static(path, &["2001:0DB8::/32"]), Ok(()));
+        assert_eq!(
+            rpki_static(path, &["192.0.2.1/24"]),
+            Err("192.0.2.1/24 has host bits set; the prefix is 192.0.2.0/24".to_string())
+        );
+        assert_eq!(
+            rpki_static(path, &["2001:db8::1/32"]),
+            Err("2001:db8::1/32 has host bits set; the prefix is 2001:db8::/32".to_string())
+        );
+        assert!(rpki_static(path, &["10.0.0.0/7"]).is_ok());
+        assert!(rpki_static(path, &["11.0.0.0/7"]).is_err());
+        // Said once, on the line of the prefix: not again on each line
+        // under it.
+        assert_eq!(
+            rpki_static("/rpki/static/origin-as", &["192.0.2.1/24", "65001"]),
+            Ok(())
+        );
+        assert_eq!(
+            rpki_static(
+                "/rpki/static/origin-as/max-length",
+                &["192.0.2.1/24", "65001", "24"]
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn rpki_static_max_length_is_within_the_prefix_and_the_family() {
+        use super::rpki_static;
+
+        let path = "/rpki/static/origin-as/max-length";
+        let check = |prefix: &str, len: &str| rpki_static(path, &[prefix, "65001", len]);
+        for (prefix, len) in [
+            ("192.0.2.0/24", "24"),
+            ("192.0.2.0/24", "25"),
+            ("192.0.2.0/24", "32"),
+            ("0.0.0.0/0", "0"),
+            ("192.0.2.1/32", "32"),
+            ("2001:db8::/32", "32"),
+            ("2001:db8::/32", "48"),
+            ("2001:db8::/32", "128"),
+            ("::/0", "0"),
+        ] {
+            assert_eq!(check(prefix, len), Ok(()), "{prefix} {len}");
+        }
+        assert_eq!(
+            check("192.0.2.0/24", "23"),
+            Err("max-length 23 must be between 24 and 32 for 192.0.2.0/24".to_string())
+        );
+        assert_eq!(
+            check("192.0.2.0/24", "33"),
+            Err("max-length 33 must be between 24 and 32 for 192.0.2.0/24".to_string())
+        );
+        // What the schema's 0..128 lets through for an IPv4 prefix.
+        assert!(check("192.0.2.0/24", "128").is_err());
+        assert!(check("192.0.2.0/24", "0").is_err());
+        assert_eq!(
+            check("2001:db8::/32", "31"),
+            Err("max-length 31 must be between 32 and 128 for 2001:db8::/32".to_string())
+        );
+        // Lines of other nodes are not looked at, whatever they hold.
+        assert_eq!(
+            rpki_static("/rpki/static/origin-as", &["192.0.2.0/24", "23"]),
+            Ok(())
+        );
+        assert_eq!(
+            rpki_static(
+                "/rpki/statics/origin-as/max-length",
+                &["192.0.2.0/24", "1", "23"]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            rpki_static("/router/static/ipv4/route", &["192.0.2.1/24"]),
+            Ok(())
+        );
+        assert_eq!(
+            rpki_static(
+                "/policy/entry/match/max-length",
+                &["192.0.2.0/24", "1", "23"]
+            ),
+            Ok(())
+        );
+        // Not this check's to explain: the schema's types refuse these.
+        assert_eq!(rpki_static(path, &[]), Ok(()));
+        assert_eq!(rpki_static(path, &["nonsense", "1", "23"]), Ok(()));
+        assert_eq!(rpki_static(path, &["192.0.2.0/24", "1"]), Ok(()));
+        assert_eq!(rpki_static(path, &["192.0.2.0/24", "1", "x"]), Ok(()));
     }
 }
