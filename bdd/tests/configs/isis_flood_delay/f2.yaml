@@ -1,0 +1,27 @@
+# f2 — point-to-point to f1, a LAN of two routers with f3.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.95.2/32
+- if-name: f2-f1
+  ipv4:
+    address: 192.168.95.2/30
+- if-name: f2-f3
+  ipv4:
+    address: 192.168.95.5/30
+router:
+  isis:
+    net: 49.0095.0000.0000.0002.00
+    hostname: f2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: f2-f1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+    - if-name: f2-f3
+      ipv4:
+        enabled: true

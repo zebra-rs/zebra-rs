@@ -1,0 +1,20 @@
+# c2 — the neighbor on the LAN; the CSNPs are sent from its namespace, in its name.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.97.2/32
+- if-name: c2-c1
+  ipv4:
+    address: 192.168.97.2/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0002.00
+    hostname: c2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: c2-c1
+      ipv4:
+        enabled: true

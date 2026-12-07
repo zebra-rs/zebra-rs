@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use bytes::BytesMut;
 use isis_packet::*;
+use tokio::time::Instant;
 
 use crate::context::Timer;
 
@@ -20,12 +22,43 @@ impl LspFloodMap {
     }
 }
 
+/// One version of an LSP: a new one has another sequence number, and
+/// a purge has the sequence number of what it purges and no lifetime.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LspVersion {
+    seq_number: u32,
+    checksum: u16,
+    purge: bool,
+}
+
+impl LspVersion {
+    fn of(lsp: &IsisLsp) -> Self {
+        Self {
+            seq_number: lsp.seq_number,
+            checksum: lsp.checksum,
+            purge: lsp.hold_time == 0,
+        }
+    }
+}
+
+/// An LSP that went out on a circuit: which version, and when.
+struct LspSent {
+    version: LspVersion,
+    at: Instant,
+}
+
 #[derive(Default)]
 pub struct LspFlood {
     pub srm: LspFloodMap,
     pub srm_timer: Option<Timer>,
     pub ssn: LspFloodMap,
     pub ssn_timer: Option<Timer>,
+    /// The LSPs sent on the circuit within the last
+    /// [`LSP_RESEND_INTERVAL_MS`].
+    sent: BTreeMap<IsisLspId, LspSent>,
+    /// The pass for the LSPs a pass put off, see
+    /// [`LSP_RESEND_INTERVAL_MS`].
+    resend_timer: Option<Timer>,
 }
 
 impl Lsdb {
@@ -144,12 +177,18 @@ pub fn ssn_clear_other(top: &mut LinkTop, level: Level, lsp_id: &IsisLspId) {
 }
 
 pub fn srm_advertise(top: &mut LinkTop, level: Level, ifindex: u32) {
+    let now = Instant::now();
+    let resend_interval = Duration::from_millis(LSP_RESEND_INTERVAL_MS);
+
     // Extract SRM entries first to avoid borrow checker issues.
     let srm_entries: Vec<IsisLspId> = {
         let Some(adj) = top.lsdb.get_mut(&level).adj.get_mut(&ifindex) else {
             return;
         };
         adj.srm_timer = None;
+        adj.resend_timer = None;
+        adj.sent
+            .retain(|_, sent| now.duration_since(sent.at) < resend_interval);
 
         if adj.srm.0.is_empty() {
             return;
@@ -193,6 +232,10 @@ pub fn srm_advertise(top: &mut LinkTop, level: Level, ifindex: u32) {
     // silence rather than a leak.
     let boundary = level == Level::L2 && top.is_outside_circuit();
 
+    // The soonest an LSP this pass puts off may go, see
+    // `LSP_RESEND_INTERVAL_MS`.
+    let mut resend_in: Option<Duration> = None;
+
     // Send LSPs for each SRM entry.
     for lsp_id in srm_entries {
         if boundary
@@ -208,7 +251,20 @@ pub fn srm_advertise(top: &mut LinkTop, level: Level, ifindex: u32) {
             continue;
         }
         let lsdb = top.lsdb.get(&level);
+        let mut sent = None;
         if let Some(lsa) = lsdb.get(&lsp_id) {
+            let version = LspVersion::of(&lsa.lsp);
+
+            // This version went out on this circuit a moment ago: it
+            // keeps its SRM flag and waits for the rest of the interval.
+            if let Some(last) = lsdb.adj.get(&ifindex).and_then(|adj| adj.sent.get(&lsp_id))
+                && last.version == version
+            {
+                let wait = resend_interval.saturating_sub(now.duration_since(last.at));
+                resend_in = Some(resend_in.map_or(wait, |soonest| soonest.min(wait)));
+                continue;
+            }
+
             let hold_time = lsa.hold_timer.as_ref().map_or(0, |timer| timer.rem_sec()) as u16;
 
             if !lsa.bytes.is_empty() {
@@ -221,13 +277,23 @@ pub fn srm_advertise(top: &mut LinkTop, level: Level, ifindex: u32) {
                     level,
                     top.dest(),
                 ));
+                sent = Some(LspSent { version, at: now });
             }
         }
 
         // Clear SRM flag after sending.
         if let Some(adj) = top.lsdb.get_mut(&level).adj.get_mut(&ifindex) {
             adj.srm.0.remove(&lsp_id);
+            if let Some(sent) = sent {
+                adj.sent.insert(lsp_id, sent);
+            }
         }
+    }
+
+    if let Some(wait) = resend_in
+        && let Some(adj) = top.lsdb.get_mut(&level).adj.get_mut(&ifindex)
+    {
+        adj.resend_timer = Some(resend_timer(top.tx, level, ifindex, wait));
     }
 }
 
@@ -360,9 +426,55 @@ pub fn ssn_advertise(link: &mut LinkTop, level: Level) {
     }
 }
 
+/// How long an LSP marked for a circuit (its SRM flag) waits before the
+/// circuit's marked LSPs are sent, in milliseconds.
+///
+/// The wait gathers what is marked together, the fragments of one
+/// origination or the LSPs a CSNP asks for, into one pass over the
+/// circuit. It is on the path of every LSP at every hop, so it is what
+/// flooding costs per hop.
+///
+/// 33 ms is `minimumBroadcastLSPTransmissionInterval`, the interval
+/// ISO 10589 puts between two LSPs on a LAN (7.3.15.6 in the text of
+/// RFC 1142). It is used here as the wait before a pass, on every
+/// circuit type.
+///
+/// This was `Timer::once(0, …)`, and [`Timer::once`] takes whole
+/// seconds and makes zero one: every LSP waited a second at every hop.
+pub(crate) const LSP_FLOOD_DELAY_MS: u64 = 33;
+
 fn srm_timer(tx: &MsgSender, level: Level, ifindex: u32) -> Timer {
     let tx = tx.clone();
-    Timer::once(0, move || {
+    Timer::once_ms(LSP_FLOOD_DELAY_MS, move || {
+        let tx = tx.clone();
+        let msg = Message::Srm(level, ifindex);
+        async move {
+            let _ = tx.send(msg);
+        }
+    })
+}
+
+/// The least time between two sends of the same version of an LSP on
+/// one circuit, in milliseconds.
+///
+/// A pass sends every LSP marked for the circuit, and a neighbour can
+/// have any of them marked again at once: a PSNP that asks for it, or
+/// a CSNP that does not list it. When passes were a second apart that
+/// was at most one copy a second. With passes [`LSP_FLOOD_DELAY_MS`]
+/// apart it would be thirty, of a whole database for one short CSNP.
+/// So a version that went out less than this long ago keeps its mark
+/// and goes when the interval is over, if it is still marked then. A
+/// new version, or a purge, is another version: it goes at once.
+///
+/// A second is what the bound was. ISO 10589 has five,
+/// `minimumLSPTransmissionInterval`, for the LSP a neighbour on a
+/// point-to-point link has not acknowledged.
+pub(crate) const LSP_RESEND_INTERVAL_MS: u64 = 1000;
+
+/// The pass for the LSPs a pass put off, `wait` from now.
+fn resend_timer(tx: &MsgSender, level: Level, ifindex: u32, wait: Duration) -> Timer {
+    let tx = tx.clone();
+    Timer::once_ms((wait.as_millis() as u64).max(1), move || {
         let tx = tx.clone();
         let msg = Message::Srm(level, ifindex);
         async move {
@@ -380,4 +492,410 @@ fn ssn_timer(tx: &MsgSender, level: Level, ifindex: u32) -> Timer {
             let _ = tx.send(msg);
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+    use tokio::time::Instant;
+
+    use super::*;
+
+    const IFINDEX: u32 = 7;
+    const DELAY: Duration = Duration::from_millis(LSP_FLOOD_DELAY_MS);
+
+    fn lsp_id(n: u8) -> IsisLspId {
+        IsisLspId {
+            id: [0, 0, 0, 0, 0, n, 0, 0],
+        }
+    }
+
+    fn lsdb_with_circuits(ifindexes: &[u32]) -> Lsdb {
+        let mut lsdb = Lsdb::default();
+        for ifindex in ifindexes {
+            lsdb.adj_set(*ifindex);
+        }
+        lsdb
+    }
+
+    /// The next pass over a circuit: its level and its interface. A pass
+    /// that does not come is a failure, not a test that never ends.
+    async fn next_pass(rx: &mut UnboundedReceiver<Message>) -> (Level, u32) {
+        match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
+            Ok(Some(Message::Srm(level, ifindex))) => (level, ifindex),
+            Ok(_) => panic!("not a pass over a circuit"),
+            Err(_) => panic!("no pass over a circuit"),
+        }
+    }
+
+    /// Nothing more is on its way: the clock runs on for two seconds, and
+    /// a timer still armed would fire in them.
+    async fn no_more_passes(rx: &mut UnboundedReceiver<Message>) {
+        let more = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert!(more.is_err(), "a pass nothing asked for");
+    }
+
+    /// An LSP marked for a circuit goes out `LSP_FLOOD_DELAY_MS` later:
+    /// that wait is paid at every hop an LSP crosses, and it was a whole
+    /// second while the timer was armed with zero seconds, which
+    /// `Timer::once` makes one.
+    #[tokio::test(start_paused = true)]
+    async fn a_marked_lsp_is_sent_after_the_flood_delay() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut lsdb = lsdb_with_circuits(&[IFINDEX]);
+
+        let marked = Instant::now();
+        lsdb.srm_set(&tx, Level::L2, &lsp_id(1), IFINDEX);
+
+        assert_eq!(next_pass(&mut rx).await, (Level::L2, IFINDEX));
+        assert_eq!(marked.elapsed(), DELAY);
+        // Far from the second it used to be, whatever the value becomes.
+        assert!(DELAY < Duration::from_millis(100));
+        no_more_passes(&mut rx).await;
+    }
+
+    /// What is marked while the wait runs goes out in the same pass: a
+    /// later mark neither starts a second pass nor puts the first one off.
+    #[tokio::test(start_paused = true)]
+    async fn lsps_marked_during_the_wait_share_one_pass() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut lsdb = lsdb_with_circuits(&[IFINDEX]);
+
+        let marked = Instant::now();
+        lsdb.srm_set(&tx, Level::L2, &lsp_id(1), IFINDEX);
+        // The timer's task starts its clock when it first runs.
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_millis(LSP_FLOOD_DELAY_MS / 2)).await;
+        lsdb.srm_set(&tx, Level::L2, &lsp_id(2), IFINDEX);
+
+        assert_eq!(next_pass(&mut rx).await, (Level::L2, IFINDEX));
+        assert_eq!(marked.elapsed(), DELAY);
+        let flags = lsdb.adj.get(&IFINDEX).expect("the circuit");
+        assert_eq!(flags.srm.0.len(), 2, "both wait for that pass");
+
+        // One pass, not two.
+        no_more_passes(&mut rx).await;
+    }
+
+    /// An LSP of our own is marked for every circuit, each with its own
+    /// wait.
+    #[tokio::test(start_paused = true)]
+    async fn an_lsp_marked_for_all_circuits_is_sent_on_each() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut lsdb = lsdb_with_circuits(&[IFINDEX, IFINDEX + 1]);
+
+        let marked = Instant::now();
+        lsdb.srm_set_all(&tx, Level::L1, &lsp_id(1));
+
+        let mut passes = vec![next_pass(&mut rx).await, next_pass(&mut rx).await];
+        passes.sort_by_key(|(_, ifindex)| *ifindex);
+        assert_eq!(passes, [(Level::L1, IFINDEX), (Level::L1, IFINDEX + 1)]);
+        assert_eq!(marked.elapsed(), DELAY);
+        no_more_passes(&mut rx).await;
+    }
+
+    /// An LSP that came in on one circuit is marked for the others, and
+    /// goes on after the same wait: this is the hop of an LSP crossing a
+    /// router. Nothing is sent back where it came from.
+    #[tokio::test(start_paused = true)]
+    async fn a_received_lsp_goes_on_over_the_other_circuits() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut lsdb = lsdb_with_circuits(&[IFINDEX, IFINDEX + 1]);
+
+        let received = Instant::now();
+        lsdb.srm_set_other(&tx, Level::L2, &lsp_id(1), IFINDEX);
+
+        assert_eq!(next_pass(&mut rx).await, (Level::L2, IFINDEX + 1));
+        assert_eq!(received.elapsed(), DELAY);
+
+        let came_from = lsdb.adj.get(&IFINDEX).expect("the circuit");
+        assert!(came_from.srm.0.is_empty());
+        assert!(came_from.srm_timer.is_none());
+        no_more_passes(&mut rx).await;
+    }
+
+    // -- The least time between two sends of one version on one circuit.
+
+    use crate::isis::Isis;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer};
+    use crate::isis::lsdb::Lsa;
+
+    const OTHER_IFINDEX: u32 = 8;
+    const RESEND: Duration = Duration::from_millis(LSP_RESEND_INTERVAL_MS);
+
+    /// An instance with circuits 7 and 8, each with flood state at
+    /// Level 2, and what the instance hands to the wire.
+    fn isis_with_two_circuits() -> (Isis, UnboundedReceiver<PacketMessage>) {
+        let mut isis = fresh_isis();
+        let (ptx, prx) = mpsc::unbounded_channel();
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            isis.links.insert(
+                ifindex,
+                IsisLink {
+                    ifindex,
+                    ptx: ptx.clone(),
+                    read_task: tokio::spawn(async {}),
+                    flags: netlink_packet_route::link::LinkFlags::empty(),
+                    circuit_id: 0,
+                    config: LinkConfig::default(),
+                    state: LinkState::default(),
+                    timer: LinkTimer::default(),
+                },
+            );
+            // An LSP is not sent on a circuit it does not fit.
+            isis.links.get_mut(&ifindex).unwrap().state.mtu = 1500;
+            isis.lsdb.get_mut(&Level::L2).adj_set(ifindex);
+        }
+        (isis, prx)
+    }
+
+    /// The database holds this version of LSP `n`. Its last two bytes
+    /// say which LSP and which version it is, for [`sent`].
+    fn hold(isis: &mut Isis, n: u8, seq_number: u32, checksum: u16, hold_time: u16) {
+        let mut lsa = Lsa::new(IsisLsp {
+            lsp_id: lsp_id(n),
+            seq_number,
+            checksum,
+            hold_time,
+            ..Default::default()
+        });
+        lsa.bytes = vec![0; 64];
+        lsa.bytes[62] = n;
+        lsa.bytes[63] = seq_number as u8;
+        isis.lsdb.get_mut(&Level::L2).map.insert(lsp_id(n), lsa);
+    }
+
+    /// Version `seq_number` of LSP `n`, as it is first received.
+    fn hold_version(isis: &mut Isis, n: u8, seq_number: u32) {
+        hold(isis, n, seq_number, 0x1111, 1200);
+    }
+
+    fn mark(isis: &mut Isis, ifindex: u32, n: u8) {
+        let mut top = isis.link_top(ifindex).unwrap();
+        srm_set(&mut top, Level::L2, &lsp_id(n));
+    }
+
+    fn is_marked(isis: &Isis, ifindex: u32, n: u8) -> bool {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&ifindex).unwrap();
+        flood.srm.0.contains_key(&lsp_id(n))
+    }
+
+    fn pass(isis: &mut Isis, ifindex: u32) {
+        let mut top = isis.link_top(ifindex).unwrap();
+        srm_advertise(&mut top, Level::L2, ifindex);
+    }
+
+    /// What went to the wire since the last call: (circuit, LSP, version).
+    fn sent(prx: &mut UnboundedReceiver<PacketMessage>) -> Vec<(u32, u8, u8)> {
+        let mut out = Vec::new();
+        while let Ok(PacketMessage::Send(packet, ifindex, _, _)) = prx.try_recv() {
+            let Packet::Bytes(bytes) = packet else {
+                panic!("an LSP is sent as the bytes it was received in");
+            };
+            out.push((ifindex, bytes[62], bytes[63]));
+        }
+        out
+    }
+
+    /// A version that went out on a circuit is not sent on it again
+    /// within the interval, however often it is marked: a neighbour that
+    /// keeps asking gets one copy an interval, as it did when passes
+    /// were a second apart. It keeps its mark and goes when the interval
+    /// is over.
+    #[tokio::test(start_paused = true)]
+    async fn the_same_version_is_not_sent_again_within_the_interval() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        hold_version(&mut isis, 1, 1);
+
+        let first = Instant::now();
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+        assert!(!is_marked(&isis, IFINDEX, 1));
+
+        for _ in 0..3 {
+            mark(&mut isis, IFINDEX, 1);
+            pass(&mut isis, IFINDEX);
+            assert_eq!(sent(&mut prx), []);
+            assert!(is_marked(&isis, IFINDEX, 1), "it is still to be sent");
+        }
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, IFINDEX));
+        assert_eq!(first.elapsed(), RESEND);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+        assert!(!is_marked(&isis, IFINDEX, 1));
+        no_more_passes(&mut isis.rx).await;
+
+        // No more often than the passes of a second apart allowed.
+        assert!(RESEND >= Duration::from_secs(1));
+    }
+
+    /// The wait is what is left of the interval, not a new one, and it
+    /// holds back nothing else: another LSP marked meanwhile goes in the
+    /// pass that puts the first one off.
+    #[tokio::test(start_paused = true)]
+    async fn an_lsp_put_off_waits_for_the_rest_of_the_interval_alone() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        hold_version(&mut isis, 1, 1);
+        hold_version(&mut isis, 2, 1);
+
+        let first = Instant::now();
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+
+        tokio::time::advance(Duration::from_millis(400)).await;
+        mark(&mut isis, IFINDEX, 1);
+        mark(&mut isis, IFINDEX, 2);
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, IFINDEX));
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 2, 1)]);
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, IFINDEX));
+        assert_eq!(first.elapsed(), RESEND);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+        no_more_passes(&mut isis.rx).await;
+    }
+
+    /// Two LSPs put off in one pass each go when their own interval is
+    /// over: the next pass is for the first of them, and it puts the
+    /// other off again.
+    #[tokio::test(start_paused = true)]
+    async fn lsps_put_off_together_each_go_at_their_own_time() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        hold_version(&mut isis, 1, 1);
+        hold_version(&mut isis, 2, 1);
+
+        let first = Instant::now();
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        tokio::time::advance(Duration::from_millis(300)).await;
+        mark(&mut isis, IFINDEX, 2);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1), (IFINDEX, 2, 1)]);
+
+        tokio::time::advance(Duration::from_millis(200)).await;
+        mark(&mut isis, IFINDEX, 1);
+        mark(&mut isis, IFINDEX, 2);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), []);
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, IFINDEX));
+        assert_eq!(first.elapsed(), RESEND);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, IFINDEX));
+        assert_eq!(first.elapsed(), RESEND + Duration::from_millis(300));
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 2, 1)]);
+        no_more_passes(&mut isis.rx).await;
+    }
+
+    /// The pass for what is put off is asked for once, whether or not
+    /// it is then run.
+    #[tokio::test(start_paused = true)]
+    async fn the_pass_for_what_is_put_off_is_asked_for_once() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, IFINDEX));
+        no_more_passes(&mut isis.rx).await;
+    }
+
+    /// Another version is another LSP to send: a new sequence number,
+    /// a purge of the same one, or the same number with another
+    /// checksum all go in the next pass.
+    #[tokio::test(start_paused = true)]
+    async fn another_version_goes_at_once() {
+        // (sequence number, checksum, lifetime) after (1, 0x1111, 1200).
+        for (seq_number, checksum, hold_time) in
+            [(2, 0x1111, 1200), (1, 0x1111, 0), (1, 0x2222, 1200)]
+        {
+            let (mut isis, mut prx) = isis_with_two_circuits();
+            hold(&mut isis, 1, 1, 0x1111, 1200);
+            mark(&mut isis, IFINDEX, 1);
+            pass(&mut isis, IFINDEX);
+            assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+
+            hold(&mut isis, 1, seq_number, checksum, hold_time);
+            mark(&mut isis, IFINDEX, 1);
+            pass(&mut isis, IFINDEX);
+            assert_eq!(
+                sent(&mut prx),
+                [(IFINDEX, 1, seq_number as u8)],
+                "{seq_number} {checksum:#x} {hold_time}"
+            );
+            assert!(!is_marked(&isis, IFINDEX, 1));
+        }
+    }
+
+    /// The interval is kept for each circuit: what went out on one is
+    /// sent on another at once.
+    #[tokio::test(start_paused = true)]
+    async fn each_circuit_has_its_own_interval() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+
+        mark(&mut isis, OTHER_IFINDEX, 1);
+        pass(&mut isis, OTHER_IFINDEX);
+        assert_eq!(sent(&mut prx), [(OTHER_IFINDEX, 1, 1)]);
+    }
+
+    /// An LSP that is acknowledged while it waits has lost its mark, and
+    /// is not sent when its turn comes.
+    #[tokio::test(start_paused = true)]
+    async fn an_lsp_acknowledged_while_it_waits_is_not_sent() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+
+        let mut top = isis.link_top(IFINDEX).unwrap();
+        srm_clear(&mut top, Level::L2, &lsp_id(1));
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, IFINDEX));
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), []);
+        no_more_passes(&mut isis.rx).await;
+    }
+
+    /// Once the interval is over the version may go again at once, and
+    /// a circuit whose adjacency starts again has no interval to wait
+    /// for: the new neighbour is sent the database as it is marked.
+    #[tokio::test(start_paused = true)]
+    async fn the_interval_ends_and_a_new_adjacency_has_none() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+
+        tokio::time::advance(RESEND).await;
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)], "the interval is over");
+
+        isis.lsdb.get_mut(&Level::L2).adj_clear(IFINDEX);
+        isis.lsdb.get_mut(&Level::L2).adj_set(IFINDEX);
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)], "a new adjacency");
+    }
 }

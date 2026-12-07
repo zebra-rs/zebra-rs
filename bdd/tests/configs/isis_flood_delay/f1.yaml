@@ -1,0 +1,22 @@
+# f1 — one end of the line. Its link to f2 is point-to-point; the
+# feature changes that link's metric to 77 and times the change to f5.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.95.1/32
+- if-name: f1-f2
+  ipv4:
+    address: 192.168.95.1/30
+router:
+  isis:
+    net: 49.0095.0000.0000.0001.00
+    hostname: f1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: f1-f2
+      network-type: point-to-point
+      ipv4:
+        enabled: true

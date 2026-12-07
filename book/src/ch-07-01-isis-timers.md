@@ -253,6 +253,38 @@ accumulated floor. `LspOriginate` is the front-door message;
 Both share the generic `Throttle` type defined in
 `isis/throttle.rs` (also used by SPF).
 
+## LSP flooding delay
+
+An LSP that is to go out on a circuit, our own after a generation or
+a neighbour's on its way through, is not sent the instant it is
+marked for that circuit. It is sent 33 ms later, together with
+everything else marked for the circuit in that time: the fragments of
+one generation, or the LSPs a CSNP showed the neighbour to be
+missing, go out in one pass.
+
+| Timer | Value | Configurable |
+|---|---|---|
+| LSP flooding delay | 33 ms | no |
+| LSP re-send interval | 1 s | no |
+
+The delay is paid at every hop, on point-to-point links and LANs
+alike, so it sets how fast a change crosses the network: a router
+*n* hops away holds the new LSP about *n* × 33 ms after it was
+generated. The originator's `lsp-gen-interval` wait comes before it
+and the receiver's `spf-interval` wait after it.
+
+33 ms is `minimumBroadcastLSPTransmissionInterval`, the interval
+ISO 10589 puts between two LSPs sent on a LAN.
+
+**Re-send interval.** A neighbour can have an LSP marked again as
+soon as it was sent: a PSNP that asks for it, or a CSNP that does not
+list it. The same version of an LSP is not sent on the same circuit
+twice within a second: it keeps its mark and goes when the second is
+over, if it is still marked then. One short CSNP therefore brings a
+neighbour the database at most once a second, however often it is
+repeated. A new version, or a purge, is not held back by the copy
+before it, and each circuit keeps its own interval.
+
 ## SPF throttle — spf-interval
 
 zebra-rs schedules SPF after any LSDB change that could affect the
@@ -349,6 +381,8 @@ qualifiers can be added later if a deployment needs them.
 | lsp-gen-interval initial-wait | 50 ms | instance |
 | lsp-gen-interval secondary-wait | 5000 ms | instance |
 | lsp-gen-interval maximum-wait | 5000 ms | instance |
+| LSP flooding delay | 33 ms | fixed |
+| LSP re-send interval | 1 s | fixed |
 
 ## Example configurations
 

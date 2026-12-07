@@ -1,0 +1,21 @@
+# n2 — configured twelve seconds after n1: the new neighbor.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.96.2/32
+- if-name: n2-n1
+  ipv4:
+    address: 192.168.96.2/30
+router:
+  isis:
+    net: 49.0096.0000.0000.0002.00
+    hostname: n2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: n2-n1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
