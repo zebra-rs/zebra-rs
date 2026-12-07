@@ -3,27 +3,80 @@
 //! BGP hands a target [`BmpEvent`]s, on a queue that belongs to one BMP
 //! session; a target hands BGP [`BmpNotice`]s, on BGP's own message channel.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::SystemTime;
 
 use bmp_packet::{BgpPdu, PeerDown, PeerDownReason, PeerType, PerPeerHeader};
 use bytes::{Bytes, BytesMut};
+use ipnet::IpNet;
 use tokio::sync::mpsc;
 
-use bgp_packet::NotificationPacket;
+use bgp_packet::{BgpAttr, NotificationPacket};
 
 use crate::bgp::peer::{self, Peer};
 
+use super::config::BmpFamily;
+
+/// Who a BMP message is about, on one session: a neighbor, or a RIB of
+/// the router's own that BMP reports as if a peer had sent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum BmpPeerId {
+    /// A neighbor of the default instance, by `Peer::ident`.
+    Neighbor(usize),
+    /// The Loc-RIB of the default instance (RFC 9069).
+    LocRib,
+}
+
+/// A Peer Up, with the name its peer goes by on the session and the
+/// epoch of this announcement of it.
+///
+/// A route is reported under a name and an epoch. The target task sends
+/// it only while that is the last Peer Up it sent under the name, so a
+/// route can neither precede the Peer Up it belongs to nor follow the
+/// Peer Down that ended it, whatever order the two reach the queue in.
+#[derive(Debug)]
+pub struct BmpPeerUp {
+    pub id: BmpPeerId,
+    pub epoch: u32,
+    pub up: bmp_packet::PeerUp,
+}
+
+/// One route of a monitored RIB: what is to be said about `prefix`.
+#[derive(Debug, Clone)]
+pub struct BmpRoute {
+    pub peer: BmpPeerId,
+    pub epoch: u32,
+    pub prefix: IpNet,
+    /// The attributes of the path, as the RIB holds them. `None`: the
+    /// prefix is withdrawn.
+    pub attr: Option<Arc<BgpAttr>>,
+    /// The next hop of an IPv4 route that has an IPv6 one (RFC 8950). It
+    /// is not in the attributes: the row keeps it apart.
+    pub nexthop6: Option<Ipv6Addr>,
+    /// When the route changed. `None` for a row of the initial dump: the
+    /// RIB does not record when a path was selected.
+    pub time: Option<SystemTime>,
+}
+
 /// One thing for a target to tell its monitoring station. The target task
-/// encodes it; the BGP task only builds the event, and shares it between the
-/// targets by reference.
+/// encodes it; the BGP task only builds the event, and shares what is large
+/// in it between the targets by reference.
 #[derive(Debug, Clone)]
 pub enum BmpEvent {
-    /// A session reached Established.
-    PeerUp(Arc<bmp_packet::PeerUp>),
-    /// A session reported with [`BmpEvent::PeerUp`] is over.
-    PeerDown(Arc<PeerDown>),
+    /// A session reached Established, or a RIB is announced.
+    PeerUp(Arc<BmpPeerUp>),
+    /// What was reported with [`BmpEvent::PeerUp`] under `id` is over.
+    PeerDown { id: BmpPeerId, down: Arc<PeerDown> },
+    /// A route of a RIB announced with [`BmpEvent::PeerUp`].
+    Route(BmpRoute),
+    /// Every route `family` had when the RIB was announced has been sent
+    /// (RFC 7854 §3.3: the End-of-RIB that closes the initial dump).
+    EndOfRib {
+        peer: BmpPeerId,
+        epoch: u32,
+        family: BmpFamily,
+    },
 }
 
 /// A target task reporting to the BGP task.

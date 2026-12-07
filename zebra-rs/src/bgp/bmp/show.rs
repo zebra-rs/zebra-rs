@@ -3,7 +3,9 @@
 use std::fmt::Write;
 use std::time::{Duration, Instant};
 
-use bmp_packet::{TYPE_INITIATION, TYPE_PEER_DOWN, TYPE_PEER_UP, TYPE_TERMINATION};
+use bmp_packet::{
+    TYPE_INITIATION, TYPE_PEER_DOWN, TYPE_PEER_UP, TYPE_ROUTE_MONITORING, TYPE_TERMINATION,
+};
 use serde::Serialize;
 
 use crate::bgp::inst::Bgp;
@@ -17,7 +19,24 @@ struct SentJson {
     termination: u64,
     peer_up: u64,
     peer_down: u64,
+    route_monitoring: u64,
     octets: u64,
+}
+
+/// What of one family the target is shown.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct MonitorJson {
+    afi_safi: &'static str,
+    views: Vec<&'static str>,
+}
+
+/// The Loc-RIB on the session that is up.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct LocRibJson {
+    /// `running` or `complete`.
+    dump: &'static str,
+    /// Routes the initial dump has sent.
+    dumped: u64,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -52,8 +71,15 @@ struct TargetJson {
     failed_connects: u64,
     overruns: u64,
     queued: usize,
+    /// The most events the queue of the session that is up has held at
+    /// once, and the bound past which the session is reset.
+    queue_peak: usize,
+    queue_limit: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_close: Option<LastCloseJson>,
+    monitor: Vec<MonitorJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loc_rib: Option<LocRibJson>,
     sent: SentJson,
 }
 
@@ -85,15 +111,36 @@ fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
         failed_connects: status.failures,
         overruns: target.overruns,
         queued: target.queued(),
+        queue_peak: target.queue_peak().0,
+        queue_limit: target.queue_peak().1,
         last_close: status.last_close.map(|(at, reason)| LastCloseJson {
             ago: since(at),
             reason,
+        }),
+        monitor: target
+            .config
+            .afi_safi
+            .iter()
+            .filter(|(_, views)| views.loc_rib)
+            .map(|(family, _)| MonitorJson {
+                afi_safi: family.as_str(),
+                views: vec!["loc-rib"],
+            })
+            .collect(),
+        loc_rib: target.loc_rib().map(|loc_rib| LocRibJson {
+            dump: if loc_rib.dump.is_some() {
+                "running"
+            } else {
+                "complete"
+            },
+            dumped: loc_rib.dumped,
         }),
         sent: SentJson {
             initiation: target.shared.sent(TYPE_INITIATION),
             termination: target.shared.sent(TYPE_TERMINATION),
             peer_up: target.shared.sent(TYPE_PEER_UP),
             peer_down: target.shared.sent(TYPE_PEER_DOWN),
+            route_monitoring: target.shared.sent(TYPE_ROUTE_MONITORING),
             octets: target
                 .shared
                 .octets
@@ -167,12 +214,47 @@ fn render(view: &BmpJson) -> Result<String, std::fmt::Error> {
                 last.reason
             )?;
         }
+        if t.monitor.is_empty() {
+            writeln!(buf, "  Monitoring: sessions only")?;
+        } else {
+            let monitored: Vec<String> = t
+                .monitor
+                .iter()
+                .flat_map(|m| {
+                    m.views
+                        .iter()
+                        .map(move |view| format!("{} {view}", m.afi_safi))
+                })
+                .collect();
+            writeln!(buf, "  Monitoring: {}", monitored.join(", "))?;
+        }
+        if let Some(loc_rib) = &t.loc_rib {
+            writeln!(
+                buf,
+                "  Loc-RIB: initial dump {}, {} routes",
+                loc_rib.dump, loc_rib.dumped
+            )?;
+        }
         writeln!(
             buf,
-            "  Sent: {} initiation, {} peer up, {} peer down, {} termination, {} octets",
-            t.sent.initiation, t.sent.peer_up, t.sent.peer_down, t.sent.termination, t.sent.octets
+            "  Sent: {} initiation, {} peer up, {} peer down, {} route monitoring, \
+             {} termination, {} octets",
+            t.sent.initiation,
+            t.sent.peer_up,
+            t.sent.peer_down,
+            t.sent.route_monitoring,
+            t.sent.termination,
+            t.sent.octets
         )?;
-        writeln!(buf, "  Queued: {}", t.queued)?;
+        if t.queue_limit == 0 {
+            writeln!(buf, "  Queued: {}", t.queued)?;
+        } else {
+            writeln!(
+                buf,
+                "  Queued: {}, at most {} of {}",
+                t.queued, t.queue_peak, t.queue_limit
+            )?;
+        }
     }
     Ok(buf)
 }
@@ -216,15 +298,20 @@ mod tests {
             failed_connects: 1,
             overruns: 0,
             queued: 0,
+            queue_peak: 0,
+            queue_limit: 0,
             last_close: Some(LastCloseJson {
                 ago: 90_061,
                 reason: "the monitoring station closed the connection".to_string(),
             }),
+            monitor: Vec::new(),
+            loc_rib: None,
             sent: SentJson {
                 initiation: 2,
                 termination: 0,
                 peer_up: 3,
                 peer_down: 1,
+                route_monitoring: 0,
                 octets: 512,
             },
         }
@@ -248,8 +335,51 @@ mod tests {
              \x20 Retry: 30 to 720 seconds\n\
              \x20 Sessions: 2 opened, 1 failed connects, 0 overruns\n\
              \x20 Last close: 1d01h01m ago, the monitoring station closed the connection\n\
-             \x20 Sent: 2 initiation, 3 peer up, 1 peer down, 0 termination, 512 octets\n\
+             \x20 Monitoring: sessions only\n\
+             \x20 Sent: 2 initiation, 3 peer up, 1 peer down, 0 route monitoring, \
+             0 termination, 512 octets\n\
              \x20 Queued: 0\n"
+        );
+    }
+
+    #[test]
+    fn renders_what_is_monitored_and_where_the_dump_is() {
+        let running = TargetJson {
+            monitor: vec![
+                MonitorJson {
+                    afi_safi: "ipv4",
+                    views: vec!["loc-rib"],
+                },
+                MonitorJson {
+                    afi_safi: "ipv6",
+                    views: vec!["loc-rib"],
+                },
+            ],
+            loc_rib: Some(LocRibJson {
+                dump: "running",
+                dumped: 4000,
+            }),
+            queued: 32_768,
+            queue_peak: 32_768,
+            queue_limit: 65_536,
+            ..target()
+        };
+        let out = render(&BmpJson {
+            peers_up: 2,
+            targets: vec![running],
+        })
+        .unwrap();
+        assert!(
+            out.contains("  Monitoring: ipv4 loc-rib, ipv6 loc-rib\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  Loc-RIB: initial dump running, 4000 routes\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("  Queued: 32768, at most 32768 of 65536\n"),
+            "{out}"
         );
     }
 

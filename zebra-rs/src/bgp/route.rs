@@ -2191,9 +2191,10 @@ impl BgpRib {
 /// `P: Debug`/`P: Default` bounds on `LocalRibTable`).
 pub struct LocalRibTable<P>(
     pub PrefixMap<P, Vec<BgpRib>>,         // Cands.
-    pub PrefixMap<P, BgpRib>,              // Selected.
+    pub PrefixMap<P, BgpRib>,              // Selected. Written by `set_selected` only.
     pub MultipathCfg,                      // Per-family multipath policy.
     pub super::max_prefix::PeerPathCounts, // Candidate rows per source peer.
+    pub BestJournal<P>,                    // Prefixes whose selected path changed.
 );
 
 impl<P> Default for LocalRibTable<P> {
@@ -2203,8 +2204,73 @@ impl<P> Default for LocalRibTable<P> {
             PrefixMap::default(),
             MultipathCfg::default(),
             Default::default(),
+            BestJournal::default(),
         )
     }
+}
+
+/// The prefixes whose selected path changed since the journal was last
+/// taken, for a reader that follows the Loc-RIB as it changes (BMP,
+/// RFC 9069).
+///
+/// It is off unless somebody reads it, and then a selection costs one
+/// comparison more. It names prefixes, not changes: the reader looks each
+/// one up and reports what is selected now, so a prefix that changed twice
+/// between two readings is reported once, with its last state.
+///
+/// It sits on the table because the table is where every change ends up.
+/// Best-path selection is called from a hundred places — a received route,
+/// a withdraw, a session going down, `network`, redistribution, next-hop
+/// tracking, a soft reset, a multipath or MED knob — and at N>1 the pool
+/// selects and main's table only mirrors the result. All of them write the
+/// selected path through [`LocalRibTable::set_selected`].
+pub struct BestJournal<P>(Option<Vec<P>>);
+
+impl<P> Default for BestJournal<P> {
+    fn default() -> Self {
+        BestJournal(None)
+    }
+}
+
+impl<P> BestJournal<P> {
+    /// Start or stop recording. Stopping forgets what was recorded.
+    pub fn set_enabled(&mut self, on: bool) {
+        match (on, self.0.is_some()) {
+            (true, false) => self.0 = Some(Vec::new()),
+            (false, true) => self.0 = None,
+            _ => {}
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(|log| log.is_empty())
+    }
+
+    fn record(&mut self, prefix: P) {
+        if let Some(log) = &mut self.0 {
+            log.push(prefix);
+        }
+    }
+
+    /// What was recorded since the last call, in the order it happened. A
+    /// prefix may be in it more than once.
+    pub fn take(&mut self) -> Vec<P> {
+        self.0.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+}
+
+/// Whether two selected rows say the same about a prefix to somebody who
+/// follows the Loc-RIB: the same path, with the same attributes and the
+/// same next hop.
+fn same_selected(a: &BgpRib, b: &BgpRib) -> bool {
+    a.ident == b.ident
+        && a.remote_id == b.remote_id
+        && a.enhe_egress == b.enhe_egress
+        && (Arc::ptr_eq(&a.attr, &b.attr) || a.attr == b.attr)
 }
 
 /// Instance-level MED knobs (zebra-bgp-bestpath.yang): `router bgp
@@ -2496,6 +2562,34 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         (replaced, selected, next_id)
     }
 
+    /// Write the selected path of `prefix` — `None`: it has none — and
+    /// note the prefix in the journal when that changes what the Loc-RIB
+    /// says about it. The one place a selected path is put in or taken
+    /// out: [`Self::select_best_path`] where this table selects, the
+    /// mirror of the pool's selection where it does not.
+    /// ([`Self::set_local_label`] restamps the label of the path that is
+    /// there, which is no part of what the journal's reader reports.)
+    pub fn set_selected(&mut self, prefix: P, best: Option<BgpRib>) {
+        match best {
+            Some(best) => {
+                let changed = self.4.is_enabled()
+                    && !self
+                        .1
+                        .get(&prefix)
+                        .is_some_and(|old| same_selected(old, &best));
+                self.1.insert(prefix, best);
+                if changed {
+                    self.4.record(prefix);
+                }
+            }
+            None => {
+                if self.1.remove(&prefix).is_some() {
+                    self.4.record(prefix);
+                }
+            }
+        }
+    }
+
     pub fn remove(&mut self, prefix: P, id: u32, ident: usize) -> Vec<BgpRib> {
         // Do not create an entry for an unknown prefix: a caller that returns
         // early on an empty result would leave it behind.
@@ -2514,7 +2608,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         let mut selected = Vec::new();
 
         if !self.0.contains_key(&prefix) {
-            self.1.remove(&prefix);
+            self.set_selected(prefix, None);
             return selected;
         }
 
@@ -2526,7 +2620,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
 
         if is_empty {
             self.0.remove(&prefix);
-            self.1.remove(&prefix);
+            self.set_selected(prefix, None);
             return selected;
         }
 
@@ -2552,11 +2646,11 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         // unreachable, every candidate is (a reachable one would have
         // won) — the prefix has no usable path, so withdraw it.
         if !best.nexthop_reachable {
-            self.1.remove(&prefix);
+            self.set_selected(prefix, None);
             return selected;
         }
 
-        self.1.insert(prefix, best.clone());
+        self.set_selected(prefix, Some(best.clone()));
         selected.push(best.clone());
 
         // Multipath: install the paths that tie with the winner through
@@ -36605,7 +36699,122 @@ mod multipath_tests {
                 relax,
             },
             Default::default(),
+            Default::default(),
         )
+    }
+
+    fn net(prefix: &str) -> Ipv4Net {
+        prefix.parse().unwrap()
+    }
+
+    /// Off unless somebody reads it: a table nobody follows keeps no
+    /// list of what changed.
+    #[test]
+    fn the_journal_is_off_until_it_is_asked_for() {
+        let mut t = table(1, false);
+        assert!(!t.4.is_enabled());
+        t.update(net("10.1.0.0/16"), ebgp_row(1, "65001", [192, 0, 2, 1]));
+        t.remove(net("10.1.0.0/16"), 0, 1);
+        t.select_best_path(net("10.1.0.0/16"));
+        assert!(t.4.is_empty());
+        assert!(t.4.take().is_empty());
+    }
+
+    /// It names a prefix when what is selected for it changes: a first
+    /// path, another path, the same path with other attributes, none.
+    #[test]
+    fn the_journal_names_a_prefix_whose_selected_path_changed() {
+        let mut t = table(1, false);
+        t.4.set_enabled(true);
+        let p = net("10.1.0.0/16");
+
+        t.update(p, ebgp_row(1, "65001 65009", [192, 0, 2, 1]));
+        assert_eq!(t.4.take(), [p], "a first path");
+
+        // The same path, announced again as it is: nothing to tell.
+        t.update(p, ebgp_row(1, "65001 65009", [192, 0, 2, 1]));
+        assert!(t.4.is_empty(), "the same path again");
+
+        // A path that loses changes the candidates, not the selection.
+        t.update(p, ebgp_row(2, "65002 65008 65009", [192, 0, 2, 2]));
+        assert!(t.4.is_empty(), "a path that is not selected");
+
+        // The selected path with another attribute.
+        t.update(p, ebgp_row(1, "65001 65007", [192, 0, 2, 1]));
+        assert_eq!(t.4.take(), [p], "other attributes");
+
+        // A better path from the other neighbor.
+        t.update(p, ebgp_row(2, "65002", [192, 0, 2, 2]));
+        assert_eq!(t.4.take(), [p], "another path");
+
+        // It goes: the first one is selected again.
+        t.remove(p, 0, 2);
+        t.select_best_path(p);
+        assert_eq!(t.4.take(), [p], "the path before it");
+
+        // The last one goes.
+        t.remove(p, 0, 1);
+        t.select_best_path(p);
+        assert_eq!(t.4.take(), [p], "no path");
+        assert!(t.1.get(&p).is_none());
+
+        // A prefix that had no selected path and still has none.
+        t.select_best_path(net("10.9.0.0/16"));
+        assert!(t.4.is_empty(), "nothing before, nothing after");
+    }
+
+    /// A path whose next hop does not resolve is not selected, so the
+    /// prefix is named when that changes, in either direction.
+    #[test]
+    fn the_journal_follows_next_hop_reachability() {
+        let mut t = table(1, false);
+        t.4.set_enabled(true);
+        let p = net("10.1.0.0/16");
+        let mut row = ebgp_row(1, "65001", [192, 0, 2, 1]);
+        row.nexthop_reachable = false;
+        t.update(p, row);
+        assert!(t.1.get(&p).is_none());
+        assert!(t.4.is_empty(), "never selected");
+
+        t.update(p, ebgp_row(1, "65001", [192, 0, 2, 1]));
+        assert_eq!(t.4.take(), [p], "it resolves");
+
+        let mut row = ebgp_row(1, "65001", [192, 0, 2, 1]);
+        row.nexthop_reachable = false;
+        t.update(p, row);
+        assert!(t.1.get(&p).is_none());
+        assert_eq!(t.4.take(), [p], "it no longer resolves");
+    }
+
+    /// An IPv4 route keeps its attributes when the IPv6 next hop it was
+    /// learned with (RFC 8950) changes; the prefix is named all the same.
+    #[test]
+    fn the_journal_sees_a_new_ipv6_next_hop_of_an_ipv4_route() {
+        let mut t = table(1, false);
+        t.4.set_enabled(true);
+        let p = net("10.1.0.0/16");
+        t.update(p, enhe_row(1, "65001", 1, 7));
+        assert_eq!(t.4.take(), [p]);
+        t.update(p, enhe_row(1, "65001", 1, 7));
+        assert!(t.4.is_empty(), "the same next hop");
+        t.update(p, enhe_row(1, "65001", 2, 7));
+        assert_eq!(t.4.take(), [p], "another next hop");
+    }
+
+    /// Turning it off forgets what it held, and it starts empty again.
+    #[test]
+    fn the_journal_forgets_when_it_is_turned_off() {
+        let mut t = table(1, false);
+        t.4.set_enabled(true);
+        t.update(net("10.1.0.0/16"), ebgp_row(1, "65001", [192, 0, 2, 1]));
+        assert!(!t.4.is_empty());
+        // Asked for again while it is on: what it holds stays.
+        t.4.set_enabled(true);
+        assert!(!t.4.is_empty());
+        t.4.set_enabled(false);
+        assert!(t.4.is_empty());
+        t.4.set_enabled(true);
+        assert!(t.4.is_empty());
     }
 
     /// An iBGP path: `ebgp_row` with the peer type flipped.

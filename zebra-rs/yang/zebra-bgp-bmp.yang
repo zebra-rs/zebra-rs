@@ -47,23 +47,34 @@ module zebra-bgp-bmp {
              source-address 192.0.2.1;
              min-retry 30;
              max-retry 720;
+             afi-safi ipv4 {
+               loc-rib;
+             }
            }
          }
        }
 
      A target needs both `address` and `port` before the router
      connects to it; until then it stays idle. A change to `address`,
-     `port` or `source-address` closes the session (Termination,
-     reason 0) and opens a new one. Deleting the target closes it for
-     good (Termination, reason 4).
+     `port`, `source-address` or to what is monitored closes the
+     session (Termination, reason 0) and opens a new one. Deleting the
+     target closes it for good (Termination, reason 4).
 
-     Sent today: Initiation, Termination, and Peer Up / Peer Down for
-     the neighbors of the default instance. Route Monitoring and
-     Statistics Reports are not sent yet; the leaves that select what
-     to monitor arrive with them.";
+     Sent today: Initiation, Termination, Peer Up / Peer Down for the
+     neighbors of the default instance, and Route Monitoring for the
+     Loc-RIB of the families named under `afi-safi`. The Adj-RIBs and
+     Statistics Reports are not sent yet; their leaves arrive with
+     them.";
 
   reference
-    "RFC 7854: BGP Monitoring Protocol (BMP)";
+    "RFC 7854: BGP Monitoring Protocol (BMP)
+     RFC 9069: Support for Local RIB in the BGP Monitoring Protocol
+     (BMP)";
+
+  revision 2026-12-07 {
+    description
+      "`afi-safi <family> loc-rib`: Route Monitoring for the Loc-RIB.";
+  }
 
   revision 2026-12-06 {
     description
@@ -146,6 +157,44 @@ module zebra-bgp-bmp {
             "Upper bound of the wait between connection attempts. A
              value below `min-retry` is read as `min-retry`.";
           reference "RFC 7854 §3.2";
+        }
+
+        list afi-safi {
+          ext:help "Address family whose routes are monitored";
+          key "name";
+          description
+            "An address family the monitoring station is sent routes
+             of. Which of the family's RIBs it is sent is said by the
+             flags inside; a family with none is not monitored. A
+             change here closes the session and opens a new one, on
+             which everything is sent again.";
+
+          leaf name {
+            ext:help "Address family";
+            type enumeration {
+              enum ipv4 {
+                description "IPv4 unicast.";
+              }
+              enum ipv6 {
+                description "IPv6 unicast.";
+              }
+            }
+            description
+              "The address family, by the name it has under `router
+               bgp afi-safi`.";
+          }
+
+          leaf loc-rib {
+            ext:help "Monitor the Loc-RIB: the path selected per prefix";
+            type empty;
+            description
+              "Send the family's Loc-RIB: for each prefix the path BGP
+               selected, routes the router originates included. The
+               whole table is sent when the session opens, and each
+               change after that. The Loc-RIB is reported as a peer of
+               its own (peer type 3) named `global`.";
+            reference "RFC 9069";
+          }
         }
       }
     }

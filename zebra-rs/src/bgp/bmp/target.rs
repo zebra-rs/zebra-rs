@@ -14,16 +14,19 @@
 //! wait or to grow. A queue per session also means nothing queued for one
 //! session can be written into the next.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use bmp_packet::{
-    BmpMessage, Initiation, InitiationTlv, Termination, TerminationReason, TerminationTlv,
+    BmpMessage, Initiation, InitiationTlv, PerPeerHeader, RouteMonitoring, Termination,
+    TerminationReason, TerminationTlv,
 };
 use bytes::BytesMut;
+use ipnet::IpNet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
@@ -32,11 +35,16 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::bgp::inst::Message;
 use crate::context::{ProtoContext, Task};
 
-use super::config::BmpTargetConfig;
-use super::event::{BmpEvent, BmpNotice};
+use crate::bgp::route::BgpRib;
+
+use super::config::{BmpFamily, BmpTargetConfig};
+use super::event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute};
+use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity};
+use super::update;
 
 /// Events a session's queue holds before the station counts as not keeping
-/// up. An entry is a pointer; the bound is there to be a bound.
+/// up. An entry is small — a prefix and a reference to attributes the RIB
+/// holds anyway — and the bound is there to be a bound.
 pub const QUEUE_LEN: usize = 65_536;
 
 /// Encoded octets waiting for the socket above which no more events are
@@ -198,11 +206,16 @@ impl TargetShared {
     }
 }
 
-/// The queue of one session, as the BGP task holds it.
+/// The queue of one session, as the BGP task holds it, and what is fed
+/// into it besides the neighbors' sessions.
 #[derive(Debug)]
 struct Feed {
     session: u64,
     tx: mpsc::Sender<BmpEvent>,
+    /// The Loc-RIB, once it has been announced on this session.
+    loc_rib: Option<LocRibFeed>,
+    /// The most events the queue has held at once.
+    peak: usize,
 }
 
 /// The BGP task's end of a target.
@@ -277,7 +290,7 @@ impl TargetHandle {
         if self.config == *config {
             return;
         }
-        if self.config.endpoint_changed(config) {
+        if self.config.session_changed(config) {
             self.feed = None;
         }
         self.config = config.clone();
@@ -301,7 +314,12 @@ impl TargetHandle {
 
     /// [`BmpNotice::Up`]: the task opened a session.
     pub fn attach(&mut self, session: u64, tx: mpsc::Sender<BmpEvent>) {
-        self.feed = Some(Feed { session, tx });
+        self.feed = Some(Feed {
+            session,
+            tx,
+            loc_rib: None,
+            peak: 0,
+        });
     }
 
     /// [`BmpNotice::Down`]: the task closed a session. One this side gave
@@ -322,11 +340,14 @@ impl TargetHandle {
     /// full queue ends the session: the station gets nothing more from it,
     /// and everything again from the next.
     pub fn feed(&mut self, name: &str, event: BmpEvent) {
-        let Some(feed) = &self.feed else {
+        let Some(feed) = &mut self.feed else {
             return;
         };
         match feed.tx.try_send(event) {
-            Ok(()) => {}
+            Ok(()) => {
+                let queued = feed.tx.max_capacity() - feed.tx.capacity();
+                feed.peak = feed.peak.max(queued);
+            }
             Err(TrySendError::Full(_)) => {
                 tracing::warn!(
                     bmp_target = %name,
@@ -353,6 +374,229 @@ impl TargetHandle {
         self.feed
             .as_ref()
             .map_or(0, |f| f.tx.max_capacity() - f.tx.capacity())
+    }
+
+    /// The most events the session's queue has held at once, and how
+    /// many it holds at most.
+    pub fn queue_peak(&self) -> (usize, usize) {
+        self.feed
+            .as_ref()
+            .map_or((0, 0), |f| (f.peak, f.tx.max_capacity()))
+    }
+
+    /// How many rows the initial dump may queue now. The dump takes no
+    /// more than half of the queue: the other half is for what changes
+    /// meanwhile, which is not held back and cannot wait.
+    fn dump_room(&self) -> usize {
+        self.feed.as_ref().map_or(0, |f| {
+            let queued = f.tx.max_capacity() - f.tx.capacity();
+            (f.tx.max_capacity() / 2).saturating_sub(queued)
+        })
+    }
+
+    /// The Loc-RIB as the session is fed it, if it is.
+    pub fn loc_rib(&self) -> Option<&LocRibFeed> {
+        self.feed.as_ref()?.loc_rib.as_ref()
+    }
+
+    /// Who the Loc-RIB is to be announced as on the session, the router
+    /// being `identity`: nobody without a session, without a Loc-RIB to
+    /// show, or while the router does not know who it is.
+    fn loc_rib_wanted(&self, identity: LocRibIdentity) -> Option<LocRibIdentity> {
+        (self.feed.is_some() && self.config.has_loc_rib() && identity.is_known())
+            .then_some(identity)
+    }
+
+    /// Whether the Loc-RIB is announced on the session as it should be.
+    pub fn loc_rib_in_step(&self, identity: LocRibIdentity) -> bool {
+        self.loc_rib().map(|l| l.identity) == self.loc_rib_wanted(identity)
+    }
+
+    /// Bring the Loc-RIB on the session in step with who the router is:
+    /// announce it when it is not announced, and when the AS or the BGP
+    /// Identifier it was announced with is no longer the router's, take
+    /// it back first (RFC 9069 §5.3). A Peer Down drops every route a
+    /// station holds for the peer, so the dump starts over. Says whether
+    /// a dump was started.
+    pub fn loc_rib_sync(&mut self, name: &str, identity: LocRibIdentity, epoch: u32) -> bool {
+        if self.loc_rib_in_step(identity) {
+            return false;
+        }
+        if let Some(old) = self.loc_rib() {
+            let down = Arc::new(loc_rib::peer_down(&old.up.up));
+            self.feed(
+                name,
+                BmpEvent::PeerDown {
+                    id: BmpPeerId::LocRib,
+                    down,
+                },
+            );
+            if let Some(feed) = &mut self.feed {
+                feed.loc_rib = None;
+            }
+        }
+        match self.loc_rib_wanted(identity) {
+            Some(identity) => self.loc_rib_start(name, identity, epoch),
+            None => false,
+        }
+    }
+
+    /// Announce the Loc-RIB on the session and start its dump.
+    fn loc_rib_start(&mut self, name: &str, identity: LocRibIdentity, epoch: u32) -> bool {
+        let families = self.config.loc_rib_families();
+        if families.is_empty() || self.feed.is_none() {
+            return false;
+        }
+        let Some(up) = loc_rib::peer_up(identity, &families) else {
+            return false;
+        };
+        let up = Arc::new(BmpPeerUp {
+            id: BmpPeerId::LocRib,
+            epoch,
+            up,
+        });
+        self.feed(name, BmpEvent::PeerUp(up.clone()));
+        let Some(feed) = &mut self.feed else {
+            return false;
+        };
+        feed.loc_rib = Some(LocRibFeed {
+            up,
+            identity,
+            dump: Some(DumpCursor::new(&families)),
+            families,
+            dumped: 0,
+        });
+        true
+    }
+
+    /// The selected path of `prefix` changed: `row` is the new one, or
+    /// `None` when the prefix has none left.
+    pub fn loc_rib_route(
+        &mut self,
+        name: &str,
+        family: BmpFamily,
+        prefix: IpNet,
+        row: Option<&BgpRib>,
+        time: Option<SystemTime>,
+    ) {
+        let Some(loc_rib) = self.loc_rib().filter(|l| l.families.contains(&family)) else {
+            return;
+        };
+        let event = BmpEvent::Route(route_event(loc_rib.up.epoch, prefix, row, time));
+        self.feed(name, event);
+    }
+
+    /// Whether the initial dump of the session is still running.
+    pub fn dump_running(&self) -> bool {
+        self.loc_rib().is_some_and(|l| l.dump.is_some())
+    }
+
+    /// Where the dump is, and how many rows it may queue now. `None`
+    /// when there is no dump; zero rows when the queue is half full, and
+    /// the cursor is then parked until a later tick.
+    pub fn dump_next(&mut self) -> Option<(BmpFamily, Option<IpNet>, usize)> {
+        let room = self.dump_room().min(loc_rib::DUMP_CHUNK);
+        let cursor = self.feed.as_mut()?.loc_rib.as_mut()?.dump.as_mut()?;
+        let (family, after) = cursor.position()?;
+        cursor.parked = room == 0;
+        Some((family, after, room))
+    }
+
+    /// Queue one chunk of the dump: `rows` of `family`, which end the
+    /// family's table when `done`.
+    pub fn dump_rows<'a>(
+        &mut self,
+        name: &str,
+        family: BmpFamily,
+        rows: impl Iterator<Item = (IpNet, &'a BgpRib)>,
+        done: bool,
+    ) {
+        let Some(epoch) = self.loc_rib().map(|l| l.up.epoch) else {
+            return;
+        };
+        let mut count = 0;
+        let mut last = None;
+        for (prefix, row) in rows {
+            self.feed(
+                name,
+                BmpEvent::Route(route_event(epoch, prefix, Some(row), None)),
+            );
+            count += 1;
+            last = Some(prefix);
+        }
+        if done {
+            self.feed(
+                name,
+                BmpEvent::EndOfRib {
+                    peer: BmpPeerId::LocRib,
+                    epoch,
+                    family,
+                },
+            );
+        }
+        // The session may be gone by now: the queue was full after all.
+        let Some(loc_rib) = self.feed.as_mut().and_then(|f| f.loc_rib.as_mut()) else {
+            return;
+        };
+        let Some(cursor) = &mut loc_rib.dump else {
+            return;
+        };
+        cursor.advance(count, last);
+        loc_rib.dumped = cursor.rows;
+        if done && cursor.family_done() {
+            loc_rib.dump = None;
+        }
+    }
+}
+
+/// A row of the Loc-RIB as a route event. An IPv4 route learned with an
+/// IPv6 next hop keeps that next hop beside its attributes.
+fn route_event(
+    epoch: u32,
+    prefix: IpNet,
+    row: Option<&BgpRib>,
+    time: Option<SystemTime>,
+) -> BmpRoute {
+    let nexthop6 = match prefix {
+        IpNet::V4(_) => row.and_then(|r| r.enhe_egress).map(|(nexthop, _)| nexthop),
+        IpNet::V6(_) => None,
+    };
+    BmpRoute {
+        peer: BmpPeerId::LocRib,
+        epoch,
+        prefix,
+        attr: row.map(|r| r.attr.clone()),
+        nexthop6,
+        time,
+    }
+}
+
+/// The peers a session has announced and not taken back: the per-peer
+/// header of each, and the epoch its routes go under.
+#[derive(Debug, Default)]
+struct Announced(HashMap<BmpPeerId, (u32, PerPeerHeader)>);
+
+impl Announced {
+    /// The header for a route of `peer` reported under `epoch`, stamped
+    /// with `time`. `None` when that is not the announcement in force:
+    /// the route is of a peer that is gone, or of an earlier life of it.
+    fn header(
+        &self,
+        peer: BmpPeerId,
+        epoch: u32,
+        time: Option<SystemTime>,
+    ) -> Option<PerPeerHeader> {
+        let (current, header) = self.0.get(&peer)?;
+        if *current != epoch {
+            return None;
+        }
+        let mut header = header.clone();
+        match time {
+            Some(time) => header.set_time(time),
+            // RFC 7854 §4.2: zero when the time is not known.
+            None => (header.ts_sec, header.ts_usec) = (0, 0),
+        }
+        Some(header)
     }
 }
 
@@ -385,7 +629,7 @@ enum SessionEnd {
     Io(io::Error),
     /// The queue was full.
     Overrun,
-    /// `address`, `port` or `source-address` changed.
+    /// `address`, `port`, `source-address` or what is monitored changed.
     Reconfigured,
     /// The target was deleted, or the BGP task is gone.
     Stopped,
@@ -589,15 +833,16 @@ impl TargetTask {
         // session up, and then it says why on the control channel; until
         // that arrives there is only nothing more to take.
         let mut fed = true;
+        let mut announced = Announced::default();
         let end = loop {
             tokio::select! {
                 biased;
                 ctl = self.ctl_rx.recv() => match ctl {
                     None | Some(TargetCtl::Stop) => break SessionEnd::Stopped,
                     Some(TargetCtl::Reconfig(config)) => {
-                        let moved = self.config.endpoint_changed(&config);
+                        let restart = self.config.session_changed(&config);
                         self.config = config;
-                        if moved {
+                        if restart {
                             break SessionEnd::Reconfigured;
                         }
                     }
@@ -621,7 +866,7 @@ impl TargetTask {
                     Err(e) => break SessionEnd::Io(e),
                 },
                 event = rx.recv(), if fed && out.len() < OUT_HIGH => match event {
-                    Some(event) => self.encode(event, &mut out),
+                    Some(event) => self.encode(event, &mut announced, &mut out),
                     None => fed = false,
                 },
                 written = wr.write_buf(&mut out), if !out.is_empty() => match written {
@@ -674,10 +919,43 @@ impl TargetTask {
         self.shared.count(message);
     }
 
-    fn encode(&self, event: BmpEvent, out: &mut BytesMut) {
+    fn encode(&self, event: BmpEvent, announced: &mut Announced, out: &mut BytesMut) {
         let message = match event {
-            BmpEvent::PeerUp(up) => BmpMessage::PeerUp((*up).clone()),
-            BmpEvent::PeerDown(down) => BmpMessage::PeerDown((*down).clone()),
+            BmpEvent::PeerUp(up) => {
+                announced.0.insert(up.id, (up.epoch, up.up.peer.clone()));
+                BmpMessage::PeerUp(up.up.clone())
+            }
+            BmpEvent::PeerDown { id, down } => {
+                announced.0.remove(&id);
+                BmpMessage::PeerDown((*down).clone())
+            }
+            BmpEvent::Route(route) => {
+                let Some(peer) = announced.header(route.peer, route.epoch, route.time) else {
+                    return;
+                };
+                let Some(update) = update::route(&route) else {
+                    tracing::warn!(
+                        bmp_target = %self.name,
+                        prefix = %route.prefix,
+                        "bmp: a route has no encoding as an UPDATE; not reported",
+                    );
+                    return;
+                };
+                BmpMessage::RouteMonitoring(RouteMonitoring { peer, update })
+            }
+            BmpEvent::EndOfRib {
+                peer,
+                epoch,
+                family,
+            } => {
+                let Some(peer) = announced.header(peer, epoch, None) else {
+                    return;
+                };
+                let Some(update) = update::end_of_rib(family) else {
+                    return;
+                };
+                BmpMessage::RouteMonitoring(RouteMonitoring { peer, update })
+            }
         };
         self.emit(&message, out);
     }

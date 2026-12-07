@@ -77,6 +77,8 @@
 /router/bgp/bfd/enabled
 /router/bgp/bmp/target
 /router/bgp/bmp/target/address
+/router/bgp/bmp/target/afi-safi
+/router/bgp/bmp/target/afi-safi/loc-rib
 /router/bgp/bmp/target/max-retry
 /router/bgp/bmp/target/min-retry
 /router/bgp/bmp/target/port
