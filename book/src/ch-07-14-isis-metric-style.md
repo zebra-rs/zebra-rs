@@ -40,6 +40,13 @@ router:
 | `wide` (the default) | TLVs 22 and 135 | TLVs 22 and 135 |
 | `narrow` | TLVs 2, 128 and 130 | TLVs 2, 128 and 130 |
 | `transition` | both | both, at the lower metric where they differ |
+| `narrow-transition` | TLVs 2, 128 and 130 | both, as `transition` |
+| `wide-transition` | TLVs 22 and 135 | both, as `transition` |
+
+`wide` and `narrow` are the two styles. The other three are for
+[moving a domain](#moving-a-domain-to-wide-metrics) from one to the
+other: `transition` sends both styles, and the two one-way styles send
+one and read both.
 
 A router reads only what its style says. A router on `wide` and one on
 `narrow` hold each other's LSPs and form an adjacency, and neither has a
@@ -108,9 +115,10 @@ many TLVs as it takes.
 ### A metric above 63
 
 The interface `metric` and the redistribution `metric` accept values an
-old-style TLV has no room for. Under `narrow` and `transition` such a
-metric is **advertised as 63**, and the configuration is left as it is,
-so that going back to `wide` restores it. `show isis interface detail`
+old-style TLV has no room for. A style that sends the old-style TLVs —
+`narrow`, `transition` and `narrow-transition` — **advertises such a
+metric as 63**, and the configuration is left as it is, so that a style
+that sends wide TLVs alone restores it. `show isis interface detail`
 shows both:
 
 ```
@@ -144,7 +152,8 @@ n1.00-00                  *      123  0x00000002  0x6bc7      1199  0/0/0
 Under `transition` the wide TLVs carry 63 too. A router that reads wide
 metrics and one that reads narrow ones must find the same cost on a
 link, or each computes its routes on a different topology (RFC 3787
-section 5.1).
+section 5.1). `wide-transition` sends no old-style TLV, and advertises
+the metric as configured.
 
 ### External metrics
 
@@ -192,28 +201,30 @@ unreachable (ISO 10589 MaxPathMetric). With links of at most 63, sixteen
 hops at full metric are within it and the seventeenth is not. The limit
 is on the path to a router and, for an IPv4 prefix, on that path plus
 the prefix's own metric; an IPv6 prefix keeps its 32-bit metric and is
-reachable when its router is. `transition` and `wide` have no such
-limit.
+reachable when its router is. No other style has the limit: a router
+that reads wide metrics too may be reading a path of them.
 
 ## What needs wide metrics
 
 The old-style TLVs carry a metric and nothing else. A router on `narrow`
-sends no TLV 22 and no TLV 135, so nothing it sends can say:
+or `narrow-transition` sends no TLV 22 and no TLV 135, so nothing it
+sends can say:
 
 - a Prefix-SID or an Adjacency-SID (Segment Routing, MPLS or SRv6
   End.X);
-- a link's traffic-engineering attributes — delay, loss, affinity, SRLG
-  — which a [Flexible Algorithm](ch-07-11-isis-flexalgo.md) prunes and
-  costs links by;
-- what TI-LFA builds a repair path from;
+- a link's traffic-engineering attributes — delay, loss, affinity —
+  which a [Flexible Algorithm](ch-07-11-isis-flexalgo.md) prunes and
+  costs links by (the [SRLG](ch-07-02-isis-srlg.md) TLVs are TLVs of
+  their own, and are sent under every style);
+- what [TI-LFA](ch-12-00-nexthop-protect.md) builds a repair path from;
 - the adjacencies [Area Proxy](ch-07-12-isis-area-proxy.md) copies into
   the Proxy LSP;
 - the links and prefixes BGP-LS exports, which are read from the wide
   TLVs.
 
-Configuring one of these together with `metric-style narrow` is
-accepted, and `show isis summary` says what is configured and not
-advertised:
+Configuring one of these together with `metric-style narrow` or
+`narrow-transition` is accepted, and `show isis summary` says what is
+configured and not advertised:
 
 ```
 n1> show isis summary
@@ -222,9 +233,9 @@ Metric style: narrow
   Warning: configured, and not advertised under metric-style narrow: segment-routing mpls, fast-reroute ti-lfa
 ```
 
-Use `transition` on a router that needs them while narrow routers remain
-in the domain: it sends the wide TLVs, sub-TLVs included, next to the
-old-style ones. A Flexible Algorithm's topology is built from TLV 22
+Use `transition` on a router that needs them while routers on `narrow`
+remain in the domain: it sends the wide TLVs, sub-TLVs included, next to
+the old-style ones. A Flexible Algorithm's topology is built from TLV 22
 alone under every style.
 
 **IPv6** is not affected. IPv6 reachability (TLV 236) and the
@@ -238,9 +249,14 @@ metrics, wide ones under every style.
 
 ## Moving a domain to wide metrics
 
-`transition` is what lets a domain move from one style to the other
-without a moment in which two routers cannot read each other. The order
-is that of RFC 3787 section 5.1:
+Going from `narrow` straight to `wide` on one router cuts it off from
+every router still on `narrow`. The three transition styles are what let
+a domain move without a moment in which two routers cannot read each
+other. There are two ways, of two passes and of three.
+
+### Sending both styles
+
+The order is that of RFC 3787 section 5.1:
 
 1. Every router is on `narrow`.
 2. Set each router to `transition`, one at a time. A router in
@@ -252,8 +268,65 @@ is that of RFC 3787 section 5.1:
 4. With every router on `wide`, raise the metrics that 63 was too small
    for.
 
-Going from `narrow` straight to `wide` on one router cuts it off from
-every router still on `narrow`.
+Between the two passes every router says each neighbour and each IPv4
+prefix twice, and its LSPs are that much larger (see
+[LSP MTU and Fragmentation](ch-07-05-isis-lsp-mtu.md#metric-style-and-lsp-size)).
+
+### Sending one style at a time
+
+`narrow-transition` and `wide-transition` send one style and read both,
+so no router ever says anything twice:
+
+1. Every router is on `narrow`.
+2. Set each router to `narrow-transition`. Nothing changes on the wire:
+   each router sends what it sent, and now reads wide metrics too.
+3. When every router reads both, set each to `wide-transition`, one at
+   a time. It sends wide metrics, which the others already read, and
+   still reads their narrow ones. Its metrics above 63 are advertised
+   as configured from this point.
+4. When every router sends wide metrics, set each to `wide`.
+
+Part of the way through step 3 the database has routers in each style
+and none in both. Here `m3`, the Designated IS of a LAN, has been moved
+and `m1` and `m2` have not:
+
+```
+m1> show isis database detail
+...
+m2.00-00                         107  0x00000003  0x909f      1189  0/0/0
+  Area address: 49.0096
+  Protocol Supported: IPv4
+  LSP Buffer Size: 1492
+  Hostname: m2
+  IS Reachability:
+   Neighbor ID: 0000.0000.0003.02, Metric: 10
+   Neighbor ID: 0000.0000.0001.00, Metric: 10
+  IP Internal Reachability: 10.0.96.2/32 (Metric: 10)
+  IP Internal Reachability: 192.168.97.0/24 (Metric: 10)
+  IP Internal Reachability: 192.168.96.0/30 (Metric: 10)
+
+m3.00-00                          76  0x00000004  0xf268      1195  0/0/0
+  Area address: 49.0096
+  Protocol Supported: IPv4
+  LSP Buffer Size: 1492
+  Hostname: m3
+  Extended IS Reachability:
+   Neighbor ID: 0000.0000.0003.02, Metric: 10
+  Extended IP Reachability: 10.0.96.3/32 (Metric: 10)
+  Extended IP Reachability: 192.168.97.0/24 (Metric: 10)
+
+m3.02-00                          51  0x00000002  0x8a3a      1195  0/0/0
+  Extended IS Reachability:
+   Neighbor ID: 0000.0000.0003.00, Metric: 0
+   Neighbor ID: 0000.0000.0002.00, Metric: 0
+```
+
+A one-way style is of use only in a domain every router of which reads
+both styles. A router on `wide-transition` next to one on plain `narrow`
+reads it and is not read by it; `transition` on either is what joins
+those two.
+
+### Two metrics for one link
 
 Where a router lists a neighbour or a prefix in both styles at two
 different metrics — another vendor's router may send 63 in the old-style
@@ -279,11 +352,12 @@ The cure is `transition` on one of the two routers.
 
 ## Other implementations
 
-The three values are those of FRRouting's `metric-style`. Cisco IOS has
-`metric-style narrow`, `wide` and `transition`, and its `narrow
-transition` and `wide transition`, which send one style and accept both,
-have no counterpart here yet. Junos sends both styles unless
-`wide-metrics-only` is configured, which is what `transition` does.
+`wide`, `narrow` and `transition` are the values of FRRouting's
+`metric-style`. The five are those of Cisco IOS, whose `metric-style
+narrow transition` and `metric-style wide transition` are
+`narrow-transition` and `wide-transition` here. Junos sends both styles
+unless `wide-metrics-only` is configured, which is what `transition`
+does.
 
 ## Show commands
 
@@ -296,3 +370,17 @@ have no counterpart here yet. Junos sends both styles unless
 - [`show isis route`](ch-07-13-isis-show.md#show-isis-route-detail) — the
   SPF tree, whose `Type` column follows the metric style and marks a
   prefix with an external metric.
+
+## Related
+
+- [Route Redistribution](ch-07-06-isis-redistribution.md) — the
+  external metric type, and the IP External Reachability TLV (130) a
+  redistributed prefix is in under the narrow styles.
+- [LSP MTU and Fragmentation](ch-07-05-isis-lsp-mtu.md#metric-style-and-lsp-size)
+  — what each style costs in LSP space.
+- [Flexible Algorithm](ch-07-11-isis-flexalgo.md),
+  [Area Proxy](ch-07-12-isis-area-proxy.md) and
+  [Fast Failover (TI-LFA)](ch-12-00-nexthop-protect.md) — each needs a
+  style that sends wide metrics.
+- [PE-CE routing with a per-VRF IGP](ch-02-36-bgp-l3vpn-pe-ce.md) — the
+  per-VRF instance a customer on narrow metrics is attached to.

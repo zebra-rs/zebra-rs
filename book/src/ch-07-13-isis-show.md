@@ -54,8 +54,9 @@ Domain-password (L2): mode md5, key-id 1
 ```
 
 Two warnings can follow `Metric style:`. The first lists what is
-configured and has no TLV under `metric-style narrow` (Segment Routing,
-Flexible Algorithm, TI-LFA, Area Proxy). The second lists, per level,
+configured and has no TLV under a style that sends the old-style TLVs
+alone, `narrow` or `narrow-transition` (Segment Routing, Flexible
+Algorithm, TI-LFA, Area Proxy). The second lists, per level,
 the routers whose neighbours and IPv4 prefixes this router does not
 use, because they advertise them only in the metric style it does not
 read:
@@ -181,8 +182,9 @@ Interface: r2-r4, State: Up, Active, Circuit Id: 0x04
     Adjacency: Up 0000.0000.0004.02
 ```
 
-Under [`metric-style narrow` or `transition`](ch-07-14-isis-metric-style.md)
-a metric above 63 is advertised as 63, and the line shows both:
+Under a [`metric-style`](ch-07-14-isis-metric-style.md) that sends the
+old-style TLVs (`narrow`, `transition`, `narrow-transition`) a metric
+above 63 is advertised as 63, and the line shows both:
 `Metric: 100 (advertised as 63, metric-style narrow)`.
 
 Each level block then dumps the last Hello sent on the circuit. A
@@ -379,13 +381,13 @@ IS-IS L2 IPv6 routing table:
 ```
 
 The `Type` column follows the router's
-[`metric-style`](ch-07-14-isis-metric-style.md). Under `wide` and
-`transition` a router, a pseudonode and a prefix are `TE-IS`,
-`pseudo_TE-IS` and `IP TE`. Under `narrow` the tree is one of old-style
-TLVs alone, and they are `IS`, `pseudo_IS` and `IP internal`. `IP
-external` is a prefix of the old-style TLV 130 with an external metric,
-under `narrow` and `transition`: its metric is the path's, plus 64, plus
-the one advertised. This router's own prefixes are at metric 0, and
+[`metric-style`](ch-07-14-isis-metric-style.md). Under `narrow` the tree
+is one of old-style TLVs alone, and a router, a pseudonode and a prefix
+are `IS`, `pseudo_IS` and `IP internal`. Under every other style they
+are `TE-IS`, `pseudo_TE-IS` and `IP TE`. `IP external` is a prefix of
+the old-style TLV 130 with an external metric, under every style that
+reads that TLV: its metric is the path's, plus 64, plus the one
+advertised. This router's own prefixes are at metric 0, and
 `IP internal` unless it redistributes them with an external metric
 type.
 

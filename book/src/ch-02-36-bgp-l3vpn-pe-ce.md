@@ -122,6 +122,12 @@ for an external it self-originated, so the PE's `redistribute isis` only
 picks up the CE's routes, not the ones it injected with `redistribute
 bgp`.
 
+A customer whose routers still run IS-IS narrow metrics is met by the
+per-VRF instance alone: `set router isis vrf vrf-cust metric-style
+narrow` puts that VRF's instance on narrow metrics while the core
+instance and the other VRFs stay on wide. See
+[Metric Style](ch-07-14-isis-metric-style.md#per-vrf-instances).
+
 ### Variant 2 — IGP on C-CE, BGP on PE-CE
 
 Only the `C-CE` segment runs the IGP; the `CE-PE` link is eBGP. Here the

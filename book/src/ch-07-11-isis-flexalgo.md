@@ -407,6 +407,13 @@ Everything here follows from the sections above; violations mostly fail
    untouched).
 8. For `min-unidir-link-delay`: **delay must be configured/advertised
    on every usable link** — no delay, no link.
+9. **A [`metric-style`](ch-07-14-isis-metric-style.md) that sends wide
+   metrics on every participant** — `wide` (the default), `transition`
+   or `wide-transition`. An algorithm's topology is built from the
+   Extended IS Reachability TLV (22) alone, whatever the style. A
+   router on `narrow` or `narrow-transition` sends none, so it has no
+   link in any algorithm; `show isis summary` warns that `flex-algo` is
+   configured and not advertised.
 
 ## Applying at runtime
 

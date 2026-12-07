@@ -43,6 +43,13 @@ pub enum MtId {
 /// `transition` sends both and computes from both (RFC 3787 section 5),
 /// which is what lets a domain move from one style to the other one
 /// router at a time.
+///
+/// What a router sends and what it computes from are two questions, and
+/// the two one-way styles answer them apart: `narrow-transition` and
+/// `wide-transition` send one style and compute from both. A domain
+/// moved through them — every router to `narrow-transition`, then each
+/// to `wide-transition`, then each to `wide` — has no router that sends
+/// both styles, and no LSP that says everything twice.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, EnumString, Display)]
 pub enum MetricStyle {
     /// TLVs 22 and 135 only. The default.
@@ -55,6 +62,12 @@ pub enum MetricStyle {
     /// Both styles, sent and used.
     #[strum(serialize = "transition")]
     Transition,
+    /// TLVs 2, 128 and 130 sent; both styles used.
+    #[strum(serialize = "narrow-transition")]
+    NarrowTransition,
+    /// TLVs 22 and 135 sent; both styles used.
+    #[strum(serialize = "wide-transition")]
+    WideTransition,
 }
 
 impl MetricStyle {
@@ -63,22 +76,28 @@ impl MetricStyle {
 
     /// TLVs 22 and 135 are sent.
     pub fn sends_wide(self) -> bool {
-        self != MetricStyle::Narrow
+        matches!(
+            self,
+            MetricStyle::Wide | MetricStyle::Transition | MetricStyle::WideTransition
+        )
     }
 
     /// TLVs 2, 128 and 130 are sent.
     pub fn sends_narrow(self) -> bool {
-        self != MetricStyle::Wide
+        matches!(
+            self,
+            MetricStyle::Narrow | MetricStyle::Transition | MetricStyle::NarrowTransition
+        )
     }
 
-    /// TLVs 22 and 135 are computed from.
+    /// TLVs 22 and 135 are computed from: by every style but `narrow`.
     pub fn uses_wide(self) -> bool {
-        self.sends_wide()
+        self != MetricStyle::Narrow
     }
 
-    /// TLVs 2, 128 and 130 are computed from.
+    /// TLVs 2, 128 and 130 are computed from: by every style but `wide`.
     pub fn uses_narrow(self) -> bool {
-        self.sends_narrow()
+        self != MetricStyle::Wide
     }
 
     /// The longest path taken for one, if there is a limit: MaxPathMetric
@@ -2668,7 +2687,7 @@ mod metric_style_tests {
     }
 
     /// `wide` is what a router with no `metric-style` does, and the
-    /// three values are the three spellings.
+    /// five values are the five spellings.
     #[test]
     fn the_default_is_wide() {
         assert_eq!(IsisConfig::default().metric_style(), MetricStyle::Wide);
@@ -2676,6 +2695,8 @@ mod metric_style_tests {
             ("wide", MetricStyle::Wide),
             ("narrow", MetricStyle::Narrow),
             ("transition", MetricStyle::Transition),
+            ("narrow-transition", MetricStyle::NarrowTransition),
+            ("wide-transition", MetricStyle::WideTransition),
         ] {
             assert_eq!(name.parse::<MetricStyle>(), Ok(style));
             assert_eq!(style.to_string(), name);
@@ -2684,7 +2705,42 @@ mod metric_style_tests {
         assert_eq!(MetricStyle::Wide.advertised(100), 100);
         assert_eq!(MetricStyle::Narrow.advertised(100), 63);
         assert_eq!(MetricStyle::Transition.advertised(100), 63);
+        assert_eq!(MetricStyle::NarrowTransition.advertised(100), 63);
+        assert_eq!(MetricStyle::WideTransition.advertised(100), 100);
         assert_eq!(MetricStyle::Narrow.advertised(63), 63);
+    }
+
+    /// What a style sends and what it computes from are two questions.
+    /// The one-way styles send one style and compute from both, and
+    /// only a router that computes from narrow metrics alone has a
+    /// MaxPathMetric.
+    #[test]
+    fn a_style_says_what_is_sent_and_what_is_computed_from() {
+        use MetricStyle::*;
+        // (style, sends wide, sends narrow, computes from wide, from narrow)
+        for (style, sends_wide, sends_narrow, uses_wide, uses_narrow) in [
+            (Wide, true, false, true, false),
+            (Narrow, false, true, false, true),
+            (Transition, true, true, true, true),
+            (NarrowTransition, false, true, true, true),
+            (WideTransition, true, false, true, true),
+        ] {
+            assert_eq!(
+                (
+                    style.sends_wide(),
+                    style.sends_narrow(),
+                    style.uses_wide(),
+                    style.uses_narrow()
+                ),
+                (sends_wide, sends_narrow, uses_wide, uses_narrow),
+                "{style}"
+            );
+            assert_eq!(
+                style.max_path_metric(),
+                (style == Narrow).then_some(1023),
+                "{style}"
+            );
+        }
     }
 
     /// A change of metric style changes what this router says and what

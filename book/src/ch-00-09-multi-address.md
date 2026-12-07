@@ -99,7 +99,7 @@ same-subnet duplicate whose subnet the primary already covers, so:
   the Router-LSA immediately.
 - **IS-IS** — TLV 132 in Hellos lists *every* interface address
   (secondaries included — they are real, pingable addresses), but
-  Extended IP Reachability advertises each subnet once, and the
+  the LSP's IPv4 reachability advertises each subnet once, and the
   self-LSP re-originates as soon as an address is added or removed.
   When choosing the neighbor's address for SPF nexthops and
   BFD/STAMP session endpoints, the peer address sharing a subnet with

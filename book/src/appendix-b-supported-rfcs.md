@@ -89,14 +89,16 @@ implementation; the corresponding features track the referenced draft revision.
 | RFC / Internet-Draft | Description |
 | --- | --- |
 | ISO/IEC 10589 | Intermediate System to Intermediate System (IS-IS) — the base link-state routing standard. |
-| RFC 1195 | Use of OSI IS-IS for Routing in TCP/IP and Dual Environments (IPv4 reachability). |
+| RFC 1195 | Use of OSI IS-IS for Routing in TCP/IP and Dual Environments (IPv4 reachability) — with the IS Reachability TLV (2) of ISO 10589, its IP Internal and IP External Reachability TLVs (128, 130) are the narrow metrics of `metric-style narrow`. |
+| RFC 3787 | Recommendations for Interoperable IP Networks Using IS-IS — section 5, moving a domain between narrow and wide metrics: `metric-style transition`, `narrow-transition` and `wide-transition`, and the lower of two metrics where the styles disagree. |
+| RFC 5302 | Domain-Wide Prefix Distribution with Two-Level IS-IS — the internal and external metric types of the narrow-metric TLVs, and an internal metric preferred to an external one within a level (section 3.2); the up/down bit is decoded and shown. |
 | RFC 5308 | Routing IPv6 with IS-IS. |
 | RFC 5120 | Multi-Topology (MT) Routing in IS-IS. |
 | RFC 5301 | Dynamic Hostname Exchange Mechanism for IS-IS. |
 | RFC 5303 | Three-Way Handshake for IS-IS Point-to-Point Adjacencies. |
 | RFC 5304 | IS-IS Cryptographic Authentication (MD5). |
 | RFC 5310 | IS-IS Generic Cryptographic Authentication (HMAC-SHA family). |
-| RFC 5305 | IS-IS Extensions for Traffic Engineering (extended reachability TLVs). |
+| RFC 5305 | IS-IS Extensions for Traffic Engineering — the extended reachability TLVs (22, 135): the wide metrics, and the default `metric-style`. |
 | RFC 5306 | Restart Signaling for IS-IS (graceful restart). |
 | RFC 5307 | IS-IS Extensions in Support of GMPLS — Shared Risk Link Group (SRLG) advertisement. |
 | RFC 5311 | Simplified Extension of the LSP Space for IS-IS (LSP fragmentation). |

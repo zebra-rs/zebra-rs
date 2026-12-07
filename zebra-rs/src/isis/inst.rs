@@ -5333,10 +5333,12 @@ mod metric_style_tests {
     use crate::isis::nfsm::NfsmState;
     use crate::spf::SpfOpt;
 
-    const STYLES: [MetricStyle; 3] = [
+    const STYLES: [MetricStyle; 5] = [
         MetricStyle::Wide,
         MetricStyle::Narrow,
         MetricStyle::Transition,
+        MetricStyle::NarrowTransition,
+        MetricStyle::WideTransition,
     ];
 
     fn sys(n: u8) -> IsisSysId {
@@ -5475,31 +5477,50 @@ mod metric_style_tests {
         ];
         let redistributed = vec![("198.51.100.0/24".to_string(), 63, true)];
 
+        let all_wide = || Listed {
+            tlv_22: vec![10, 100],
+            tlv_135: wide(100, 10, 200),
+            tlv_236: vec![10, 100],
+            ..Default::default()
+        };
+        let all_narrow = || Listed {
+            tlv_2: vec![10, 63],
+            tlv_128: own.clone(),
+            tlv_130: redistributed.clone(),
+            tlv_236: vec![10, 63],
+            ..Default::default()
+        };
+
         let mut isis = router(MetricStyle::Wide);
         assert_eq!(isis.config.metric_style, Some(MetricStyle::Wide));
         isis.config.metric_style = None;
         assert_eq!(
             listed(&lsp_generate(&mut isis.top(), Level::L2, None)),
-            Listed {
-                tlv_22: vec![10, 100],
-                tlv_135: wide(100, 10, 200),
-                tlv_236: vec![10, 100],
-                ..Default::default()
-            },
+            all_wide(),
             "wide, the default"
         );
 
         let mut isis = router(MetricStyle::Narrow);
         assert_eq!(
             listed(&lsp_generate(&mut isis.top(), Level::L2, None)),
-            Listed {
-                tlv_2: vec![10, 63],
-                tlv_128: own.clone(),
-                tlv_130: redistributed.clone(),
-                tlv_236: vec![10, 63],
-                ..Default::default()
-            },
+            all_narrow(),
             "narrow"
+        );
+
+        // The one-way styles send what the style they are named for
+        // sends, to the octet: accepting the other style too changes
+        // nothing a neighbour sees.
+        let mut isis = router(MetricStyle::NarrowTransition);
+        assert_eq!(
+            listed(&lsp_generate(&mut isis.top(), Level::L2, None)),
+            all_narrow(),
+            "narrow-transition"
+        );
+        let mut isis = router(MetricStyle::WideTransition);
+        assert_eq!(
+            listed(&lsp_generate(&mut isis.top(), Level::L2, None)),
+            all_wide(),
+            "wide-transition"
         );
 
         let mut isis = router(MetricStyle::Transition);
@@ -5594,14 +5615,23 @@ mod metric_style_tests {
                 .map(|(code, neighbor_id)| (code, neighbor_id.sys_id()))
                 .collect();
             let expected: Vec<(u8, IsisSysId)> = match style {
-                MetricStyle::Wide => vec![(22, own), (22, sys(9))],
-                MetricStyle::Narrow => vec![(2, own), (2, sys(9))],
+                MetricStyle::Wide | MetricStyle::WideTransition => {
+                    vec![(22, own), (22, sys(9))]
+                }
+                MetricStyle::Narrow | MetricStyle::NarrowTransition => {
+                    vec![(2, own), (2, sys(9))]
+                }
                 MetricStyle::Transition => vec![(22, own), (22, sys(9)), (2, own), (2, sys(9))],
             };
             assert_eq!(members, expected, "{style}");
             said.push(members);
         }
+        // Wide, narrow and transition are three LSPs. A one-way style
+        // says what the style it is named for says, so going from
+        // `narrow` to `narrow-transition` originates nothing.
         assert!(said[0] != said[1] && said[1] != said[2] && said[0] != said[2]);
+        assert_eq!(said[3], said[1], "narrow-transition");
+        assert_eq!(said[4], said[0], "wide-transition");
     }
 
     /// Our own LSP as the LSDB has it under `style`, listing the peer
@@ -5719,11 +5749,12 @@ mod metric_style_tests {
     }
 
     /// One of our own entries is paired with the interface that has its
-    /// metric. Under `narrow` and `transition` the metric an entry has is
-    /// the one the style advertises — 63 for the interface configured at
-    /// 100 — so the pairing compares with that: against the configured
-    /// one no interface matches, the entry takes whichever is free, and
-    /// the cheaper link is installed through the dearer interface.
+    /// metric. Under a style that sends the old-style TLVs the metric an
+    /// entry has is the one the style advertises — 63 for the interface
+    /// configured at 100 — so the pairing compares with that: against
+    /// the configured one no interface matches, the entry takes
+    /// whichever is free, and the cheaper link is installed through the
+    /// dearer interface.
     #[tokio::test]
     async fn our_own_links_are_paired_by_the_metric_the_style_advertises() {
         for style in STYLES {
