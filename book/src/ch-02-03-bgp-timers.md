@@ -117,6 +117,14 @@ out on both. A second connection on which the neighbor's OPEN has not
 arrived after 240 seconds is sent *Hold Timer Expired* and closed, and
 the session carries on over the first.
 
+The reverse holds as well. The neighbor's OPEN can arrive on the second
+connection while the first, the one §6.8 would keep, is still silent;
+that OPEN is held. When the 240 seconds of the first connection are
+over, it is sent *Hold Timer Expired* and closed, and the session
+carries on over the second with the OPEN that was held, instead of
+starting over. A neighbor that never answers on the connections this
+router opens, but opens its own, comes up this way.
+
 These knobs control session liveness and reconnect cadence; they do
 not interact with the MRAI debounce above. The advertisement pipeline
 runs only against peers in the `Established` state, so MRAI tuning
