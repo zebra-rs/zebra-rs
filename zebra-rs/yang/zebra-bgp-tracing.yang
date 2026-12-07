@@ -69,6 +69,14 @@ module zebra-bgp-tracing {
      key off set vs delete and never read a value, so `type empty` is
      the honest type here.";
 
+  revision 2026-12-06 {
+    description
+      "Add the `bmp` category: the BGP Monitoring Protocol sessions to
+       the monitoring stations (`router bgp bmp target`), opening and
+       closing. Instance-scoped: a target belongs to the instance, not
+       to a neighbour.";
+  }
+
   revision 2026-07-23 {
     description
       "Add the `sharding` category, covering the instance-lifetime
@@ -291,6 +299,18 @@ module zebra-bgp-tracing {
            Instance-scoped only, and deliberately absent from the
            per-neighbour block: the values it reports are chosen once for
            the whole BGP instance, before any neighbour exists.";
+      }
+
+      leaf bmp {
+        ext:help "Trace BGP Monitoring Protocol sessions";
+        type empty;
+        description
+          "Log each BMP session to a monitoring station (`router bgp bmp
+           target`) as it opens and as it closes, with the reason it
+           closed. Instance-scoped only: a target is the instance's, so
+           the per-neighbour block has no such leaf. A station that does
+           not keep up is logged as a warning whether or not this is
+           set.";
       }
     }
   }

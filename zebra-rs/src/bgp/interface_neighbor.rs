@@ -371,6 +371,7 @@ fn teardown_peer(bgp: &mut Bgp, ifindex: u32) {
         // neighbor-group inheritance registered before it leaves the map.
         super::config::bfd_release_ident(bgp, peer_idx);
         super::config::policy_release_ident(bgp, peer_idx);
+        bgp.bmp_peer_removed(peer_idx);
     }
     bgp.peers.remove_by_key(&PeerKey::Interface(ifindex));
 }

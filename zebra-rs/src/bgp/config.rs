@@ -447,6 +447,7 @@ pub(super) fn remove_peer_full(bgp: &mut Bgp, addr: IpAddr) -> Option<()> {
     // and an instance-wide `bfd enabled` has none to fire.
     bfd_release_ident(bgp, peer_idx);
     policy_release_ident(bgp, peer_idx);
+    bgp.bmp_peer_removed(peer_idx);
     bgp.peers.remove(&addr);
     // Keep the shared listener's TCP MSS minimum in step with the peer
     // set: a whole-neighbor delete may drop the peer that owned the
@@ -6437,6 +6438,10 @@ impl Bgp {
         self.callback_add("/router/bgp/mup-c/pfcp/port", config_mup_c_pfcp_port);
         self.callback_add("/router/bgp/mup-c/srv6/locator", config_mup_c_srv6_locator);
         self.callback_add("/router/bgp/mup-c/architecture", config_mup_c_architecture);
+
+        // BGP Monitoring Protocol targets, under `router bgp bmp`.
+        // Augmented in by zebra-bgp-bmp.yang.
+        self.bmp_callback_build();
 
         // EVPN Assisted Replication role + AR-IP (RFC 9574), under
         // `router bgp afi-safi evpn assisted-replication`. Augmented in by

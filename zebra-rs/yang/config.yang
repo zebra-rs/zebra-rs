@@ -64,6 +64,10 @@ module config {
     prefix zbmupc;
   }
 
+  import zebra-bgp-bmp {
+    prefix zbbmp;
+  }
+
   import zebra-bgp-redistribute {
     prefix zbr;
   }

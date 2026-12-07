@@ -898,6 +898,10 @@ module exec {
           type empty;
         }
       }
+      leaf bmp {
+        ext:help "BGP Monitoring Protocol (BMP) targets";
+        type empty;
+      }
       container mup-c {
         ext:help "MUP Controller (MUP-C) status";
         presence "MUP Controller (MUP-C) status";

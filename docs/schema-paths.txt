@@ -83,6 +83,13 @@
 /router/bgp/bfd/echo-receive-interval	leaf
 /router/bgp/bfd/echo-transmit-interval	leaf
 /router/bgp/bfd/enabled	leaf
+/router/bgp/bmp	container
+/router/bgp/bmp/target	list keys=name
+/router/bgp/bmp/target/address	leaf
+/router/bgp/bmp/target/max-retry	leaf
+/router/bgp/bmp/target/min-retry	leaf
+/router/bgp/bmp/target/port	leaf
+/router/bgp/bmp/target/source-address	leaf
 /router/bgp/color-policy	p-container
 /router/bgp/color-policy/color	list keys=value
 /router/bgp/color-policy/color/flex-algorithm	leaf
@@ -310,6 +317,7 @@
 /router/bgp/tracing/adj-out	leaf
 /router/bgp/tracing/all	leaf
 /router/bgp/tracing/bfd	leaf
+/router/bgp/tracing/bmp	leaf
 /router/bgp/tracing/fsm	leaf
 /router/bgp/tracing/label	leaf
 /router/bgp/tracing/packet	container

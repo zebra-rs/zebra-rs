@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use serde::Serialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -160,7 +160,11 @@ pub enum Event {
     /// `ConnId` was ever minted. Handled only in Connect — a stale
     /// dial failure must not tear down a session that superseded it.
     DialFail,
-    BGPOpen(ConnId, OpenPacket),          // 19
+    BGPOpen(ConnId, OpenPacket), // 19
+    /// The octets of the OPEN the [`Event::BGPOpen`] that follows was
+    /// parsed from. They are kept for a BMP Peer Up
+    /// ([`super::bmp::open_log::OpenLog`]) and mean nothing to the FSM.
+    BGPOpenRaw(ConnId, Bytes),
     NotifMsg(ConnId, NotificationPacket), // 25
     KeepAliveMsg(ConnId),                 // 26
     UpdateMsg(UpdatePacket),              // 27
@@ -1299,6 +1303,15 @@ pub struct Peer {
     /// in OpenSent/OpenConfirm; cleared (one way or the other) when the
     /// first OPEN on either connection lets us pick the winner.
     pub collision: Option<CollisionConn>,
+    /// The OPENs of this peer's connections, as sent and as received: a
+    /// BMP Peer Up carries the pair of the connection the session runs
+    /// on. Kept whether or not BMP is configured, since a target can be
+    /// configured while the session is already up.
+    pub open_log: super::bmp::open_log::OpenLog,
+    /// The last NOTIFICATION sent on the primary connection, as it went
+    /// out. Cleared when a session reaches Established, so at the end of a
+    /// session it is the one that ended it: a BMP Peer Down carries it.
+    pub notification_sent: Option<Bytes>,
     /// The primary conn whose KEEPALIVE arrived in OpenConfirm while the
     /// parked conn could still win §6.8 (`fsm_bgp_keepalive`). That
     /// conn's death completes the handshake on it (`collision_closed`).
@@ -1574,6 +1587,8 @@ impl Peer {
             primary_conn_id: None,
             conn_id_next: 0,
             collision: None,
+            open_log: Default::default(),
+            notification_sent: None,
             held_keepalive: None,
             cap_send: BgpCap::default(),
             cap_recv: BgpCap::default(),
@@ -1644,6 +1659,22 @@ impl Peer {
     pub fn alloc_conn_id(&mut self) -> ConnId {
         self.conn_id_next += 1;
         self.conn_id_next
+    }
+
+    /// The connections that own a slot: the primary and the one parked
+    /// for RFC 4271 §6.8.
+    fn live_conns(&self) -> super::bmp::open_log::LiveConns {
+        [
+            self.primary_conn_id,
+            self.collision.as_ref().map(|c| c.conn_id),
+        ]
+    }
+
+    /// Keep the OPEN that is about to go out on `conn`.
+    fn log_open_sent(&mut self, conn: ConnId, open: &BytesMut) {
+        let live = self.live_conns();
+        self.open_log
+            .record_sent(conn, Bytes::copy_from_slice(open), live);
     }
 
     pub fn is_passive(&self) -> bool {
@@ -2386,6 +2417,11 @@ pub fn fsm_next_state(peer: &mut Peer, event: Event) -> (State, FsmEffect) {
             Some(conn) => (fsm_bgp_open(peer, conn, packet), FsmEffect::None),
             None => (peer.state, FsmEffect::None),
         },
+        Event::BGPOpenRaw(id, open) => {
+            let live = peer.live_conns();
+            peer.open_log.record_received(id, open, live);
+            (peer.state, FsmEffect::None)
+        }
         Event::NotifMsg(id, packet) => match resolve_conn(peer, id) {
             Some(conn) => (fsm_bgp_notification(peer, conn, packet), FsmEffect::None),
             None => (peer.state, FsmEffect::None),
@@ -2565,6 +2601,9 @@ pub fn fsm(
             // with the session coming up) must not mislabel the next
             // reset.
             peer.down_reason = None;
+            // Nor may a NOTIFICATION of an attempt before this session be
+            // taken for the one that ends it.
+            peer.notification_sent = None;
             // The extended next-hop the egress engines and the session-up
             // dump below use (review finding #29).
             peer.refresh_enhe_next_hop(bgp_ref.interface_addrs);
@@ -3668,6 +3707,15 @@ pub async fn peer_packet_parse(
                     // (Our own half was stamped on `opt` when this
                     // reader was spawned, in `peer_start_reader`.)
                     opt.as4.recv = p.bgp_cap.as4.is_some();
+                    // The octets first: by the time the FSM acts on the
+                    // OPEN, and may make the session Established on it,
+                    // they are on record.
+                    let _ = tx
+                        .send(Message::Event(
+                            ident,
+                            Event::BGPOpenRaw(conn, Bytes::copy_from_slice(rx)),
+                        ))
+                        .await;
                     let _ = tx
                         .send(Message::Event(ident, Event::BGPOpen(conn, *p)))
                         .await;
@@ -4035,6 +4083,9 @@ pub fn peer_send_open(peer: &mut Peer) {
         return;
     };
     let bytes = build_open_packet(peer);
+    if let Some(conn) = peer.primary_conn_id {
+        peer.log_open_sent(conn, &bytes);
+    }
     peer.counter[BgpType::Open as usize].sent += 1;
     bgp_packet_trace!(peer, PacketKind::Open, Direction::Send, "send OPEN");
     let _ = packet_tx.send(bytes);
@@ -4260,6 +4311,7 @@ pub fn peer_send_notification(peer: &mut Peer, code: NotifyCode, sub_code: u8, d
         sub_code,
         "send NOTIFICATION"
     );
+    peer.notification_sent = Some(Bytes::copy_from_slice(&bytes));
     let _ = packet_tx.send(bytes);
 }
 
@@ -4363,6 +4415,7 @@ fn start_collision_conn(peer: &mut Peer, role: Role, stream: TcpStream) {
     });
     // Mirror peer_send_open but target the collision packet_tx.
     let bytes = build_open_packet(peer);
+    peer.log_open_sent(conn_id, &bytes);
     peer.counter[BgpType::Open as usize].sent += 1;
     bgp_packet_trace!(
         peer,
@@ -5652,6 +5705,62 @@ mod fsm_idle_hold_tests {
         assert_eq!(peer.state, State::OpenSent);
         assert!(peer.task.connect.is_some(), "the pending dial goes on");
         assert_eq!(peer.primary_role, Some(Role::Passive));
+    }
+
+    /// The OPENs kept for a BMP Peer Up are those of the conn the session
+    /// runs on (`OpenLog`). Here that is a conn the neighbor opened while
+    /// our dial was in OpenSent: it is parked, the dial dies, and the
+    /// session goes on over the parked conn — reported with the OPEN that
+    /// went out on it and the OPEN it brought, not with the dial's.
+    #[tokio::test]
+    async fn the_opens_on_record_are_those_of_the_conn_that_carries_the_session() {
+        // Our dial is connected and its OPEN is out.
+        let mut peer = test_peer(false);
+        let primary_id = peer.alloc_conn_id();
+        let (packet_tx, packet_rx) = mpsc::unbounded_channel::<BytesMut>();
+        Box::leak(Box::new(packet_rx));
+        peer.packet_tx = Some(packet_tx);
+        peer.primary_role = Some(Role::Active);
+        peer.primary_conn_id = Some(primary_id);
+        peer.state = State::OpenSent;
+        peer_send_open(&mut peer);
+        let on_the_dial = peer.open_log.sent(primary_id).expect("the dial's OPEN");
+
+        // The neighbor's own connection is parked next to it.
+        let addr: IpAddr = "10.0.0.2".parse().unwrap();
+        let mut peers = PeerMap::new();
+        peers.insert(addr, peer);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        assert!(handle_peer_connection(&mut peers, addr, None, stream).is_none());
+        let peer = peers.get_mut(&addr).unwrap();
+        let parked_id = peer.collision.as_ref().expect("parked").conn_id;
+        let on_the_parked = peer
+            .open_log
+            .sent(parked_id)
+            .expect("the parked conn's OPEN");
+        assert_eq!(
+            peer.open_log.sent(primary_id),
+            Some(on_the_dial),
+            "the dial may still win: its OPEN is kept"
+        );
+
+        // The neighbor's OPEN on the parked conn, octets first as the
+        // reader sends them. Its BGP Identifier is the lower one, so the
+        // OPEN waits for the dial, which never speaks and then dies.
+        let theirs = || open_with_id(Ipv4Addr::new(10, 0, 0, 0));
+        let octets = BytesMut::from(theirs()).freeze();
+        fsm_next_state(peer, Event::BGPOpenRaw(parked_id, octets.clone()));
+        peer.state = fsm_next_state(peer, Event::BGPOpen(parked_id, theirs())).0;
+        peer.state = fsm_next_state(peer, Event::ConnFail(primary_id)).0;
+        assert_eq!(peer.state, State::OpenConfirm);
+        assert_eq!(peer.primary_conn_id, Some(parked_id));
+
+        let up = super::super::bmp::event::peer_up(peer).expect("both OPENs are on record");
+        assert_eq!(up.sent_open.as_bytes(), &on_the_parked[..]);
+        assert_eq!(up.received_open.as_bytes(), &octets[..]);
     }
 
     /// The remote's OPEN as `test_peer` expects it (AS 65002), carrying

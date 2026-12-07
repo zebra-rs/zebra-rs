@@ -9498,6 +9498,8 @@ impl Bgp {
             .set(show_bgp_mup)
             .path("/show/bgp/mup/summary")
             .set(show_bgp_mup_summary)
+            .path("/show/bgp/bmp")
+            .set(super::bmp::show::show_bgp_bmp)
             .path("/show/bgp/mup-c")
             .set(show_bgp_mup_c)
             .path("/show/bgp/mup-c/session")

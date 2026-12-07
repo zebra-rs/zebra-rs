@@ -161,6 +161,17 @@ macro_rules! bgp_vrf_trace {
     };
 }
 
+/// Conditional BMP trace (a session to a monitoring station opening or
+/// closing). Instance-scoped — a target belongs to the instance.
+#[macro_export]
+macro_rules! bgp_bmp_trace {
+    ($tracing:expr, $($arg:tt)*) => {
+        if $tracing.should_trace_bmp() {
+            tracing::info!(proto = "bgp", category = "bmp", $($arg)*);
+        }
+    };
+}
+
 /// Conditional BFD-interaction trace (session state changes,
 /// client-readiness). Instance-scoped — the BFD client is a single
 /// per-instance channel, not a per-peer resource.
@@ -296,6 +307,9 @@ pub struct BgpTracing {
     /// spawn/exit. Mirrored into [`TRACE_SHARDING`] because those sites
     /// run where no `BgpTracing` is in reach — see [`trace_sharding`].
     pub sharding: bool,
+    /// BMP sessions to the monitoring stations, opening and closing.
+    /// Instance-scoped: a target is not a neighbor's.
+    pub bmp: bool,
 }
 
 impl BgpTracing {
@@ -366,6 +380,10 @@ impl BgpTracing {
 
     pub fn should_trace_sharding(&self) -> bool {
         self.all || self.sharding
+    }
+
+    pub fn should_trace_bmp(&self) -> bool {
+        self.all || self.bmp
     }
 }
 
@@ -454,6 +472,7 @@ fn apply_tracing(t: &mut BgpTracing, rest: &str, args: &mut Args, op: ConfigOp) 
         "/vrf" => t.vrf = op.is_set(),
         "/bfd" => t.bfd = op.is_set(),
         "/sharding" => t.sharding = op.is_set(),
+        "/bmp" => t.bmp = op.is_set(),
         other => {
             let pkt = other.strip_prefix("/packet/")?;
             let (typ, sub) = match pkt.split_once('/') {
@@ -561,6 +580,13 @@ mod tests {
         assert!(t.sharding);
         apply_tracing(&mut t, "/sharding", &mut args(&[]), ConfigOp::Delete);
         assert!(!t.sharding);
+
+        apply_tracing(&mut t, "/bmp", &mut args(&[]), ConfigOp::Set);
+        assert!(t.bmp && t.should_trace_bmp());
+        apply_tracing(&mut t, "/bmp", &mut args(&[]), ConfigOp::Delete);
+        assert!(!t.bmp && !t.should_trace_bmp());
+        t.all = true;
+        assert!(t.should_trace_bmp(), "`all` covers it");
     }
 
     #[test]

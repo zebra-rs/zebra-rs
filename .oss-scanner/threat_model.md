@@ -84,9 +84,10 @@ environment.
   (`crates/rtr-packet/tests/roundtrip.rs`; codec only so far — no daemon
   code reads RTR from the network yet),
   `bmp_packet::BmpMessage::parse` / `BmpMessage::frame_len`
-  (`crates/bmp-packet/tests/roundtrip.rs`; codec only so far, and a BMP
-  sender never parses what a monitoring station sends — the parse side is
-  for tests and collectors).
+  (`crates/bmp-packet/tests/roundtrip.rs`; the daemon's BMP sender,
+  `zebra-rs/src/bgp/bmp/`, connects out to the stations it is configured
+  with and reads what one sends only to throw it away, unparsed — the
+  parse side is for tests and collectors).
 - Daemon bugs: run zebra-rs in a network namespace and attack it from another
   one. The abstract vty socket is per namespace, so several daemons coexist.
   `python3-scapy` is installed for OSPF/IS-IS/BFD frames. Example:
