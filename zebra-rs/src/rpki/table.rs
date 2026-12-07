@@ -1,6 +1,7 @@
 //! The VRP table and origin validation (RFC 6811 §2).
 
 use std::fmt;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use bgp_packet::OriginAs;
@@ -29,6 +30,22 @@ impl RpkiState {
             RpkiState::Valid => "valid",
             RpkiState::NotFound => "not-found",
             RpkiState::Invalid => "invalid",
+        }
+    }
+
+    /// The state [`as_str`](Self::as_str) spells `keyword`.
+    pub fn from_keyword(keyword: &str) -> Option<Self> {
+        [RpkiState::Valid, RpkiState::NotFound, RpkiState::Invalid]
+            .into_iter()
+            .find(|state| state.as_str() == keyword)
+    }
+
+    /// The one-letter code of the `show bgp` tables.
+    pub fn code(self) -> char {
+        match self {
+            RpkiState::Valid => 'V',
+            RpkiState::NotFound => 'N',
+            RpkiState::Invalid => 'I',
         }
     }
 }
@@ -337,6 +354,8 @@ fn vrp_of(prefix: IpNet, entry: &Entry) -> (Vrp, Sources) {
 #[derive(Default)]
 pub struct RpkiDb {
     vrp: RwLock<VrpTable>,
+    /// The sources configured to feed the table, one bit each.
+    sources: AtomicU32,
 }
 
 impl RpkiDb {
@@ -346,6 +365,42 @@ impl RpkiDb {
 
     pub fn write(&self) -> RwLockWriteGuard<'_, VrpTable> {
         self.vrp.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether anything is configured to feed the table, that is,
+    /// whether `rpki` is in use. While it is not, every route is
+    /// NotFound without a lookup, and nothing shows a validation state.
+    pub fn active(&self) -> bool {
+        self.sources.load(Ordering::Relaxed) != 0
+    }
+
+    /// `source` is, or is no longer, configured to feed the table.
+    pub fn set_source(&self, source: Sources, configured: bool) {
+        if configured {
+            self.sources.fetch_or(source, Ordering::Relaxed);
+        } else {
+            self.sources.fetch_and(!source, Ordering::Relaxed);
+        }
+    }
+
+    /// The state of a route to `prefix` from `origin`: one lookup under
+    /// the read lock, or none while nothing feeds the table.
+    pub fn validate(&self, prefix: IpNet, origin: OriginAs) -> RpkiState {
+        if !self.active() {
+            return RpkiState::NotFound;
+        }
+        self.read().validate(prefix, origin)
+    }
+}
+
+impl fmt::Debug for RpkiDb {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let table = self.read();
+        f.debug_struct("RpkiDb")
+            .field("ipv4", &table.v4_len())
+            .field("ipv6", &table.v6_len())
+            .field("sources", &self.sources.load(Ordering::Relaxed))
+            .finish()
     }
 }
 

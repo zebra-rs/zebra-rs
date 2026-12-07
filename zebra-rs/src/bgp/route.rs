@@ -12,6 +12,7 @@ use crate::bgp::timer::{start_adv_timer_evpn, start_stale_timer};
 use crate::policy::{AsPathPrependConfig, CommunityMatcher, PolicyList, StandardMatcher};
 use crate::rib::tracing::fib_l2_fdb;
 use crate::rib::{self, MacAddr, api::FdbEntry};
+use crate::rpki::RpkiState;
 use crate::{bgp_adj_in_trace, bgp_adj_out_trace};
 
 use super::adj_rib::{AdjRib, AdjRibTable, Out};
@@ -980,12 +981,15 @@ fn table_map_apply<'a>(
     let best = best?;
     // Bound name doesn't resolve to a policy: deny-all.
     let policy = tm.policy.as_ref()?;
+    // The state the route was given on receipt is not offered to a
+    // table-map: a change of it does not re-run the map.
     let decision = policy_list_apply_net(
         policy,
         prefix,
         (*best.attr).clone(),
         best.weight,
         best.tag,
+        RpkiState::NotFound,
         router_id,
     )?;
     let mut mapped = best.clone();
@@ -2058,6 +2062,19 @@ pub struct BgpRib {
     /// unchanged. `None` on originated rows and when the field was zero
     /// (the interface-less model).
     pub evpn_gw_ip: Option<IpAddr>,
+    /// The route's origin validation state (RFC 6811) against the VRPs
+    /// of `rpki`, for `match rpki` and for show.
+    ///
+    /// Given to a received IPv4 or IPv6 unicast route before its
+    /// inbound policy runs, kept on the Adj-RIB-In row and on the
+    /// Loc-RIB row, and brought up to date when a VRP that covers the
+    /// prefix changes. NotFound on every other row, RFC 6811's state for
+    /// a route nothing was looked up for.
+    ///
+    /// It is never an input to best-path selection (RFC 8481 section 5
+    /// leaves what to do with it to policy), so two rows that differ in
+    /// this field alone select the same.
+    pub rpki: RpkiState,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2171,6 +2188,7 @@ impl BgpRib {
             vxlan_vtep: None,
             evpn_label2: None,
             evpn_gw_ip: None,
+            rpki: RpkiState::NotFound,
         }
     }
 
@@ -4204,6 +4222,7 @@ pub fn route_apply_policy_in(
     nlri: &Ipv4Nlri,
     bgp_attr: BgpAttr,
     weight: u32,
+    rpki: RpkiState,
 ) -> Option<PolicyDecision> {
     apply_policy_in_pure(
         peer.prefix_set_at(afi_safi, InOut::Input),
@@ -4215,6 +4234,7 @@ pub fn route_apply_policy_in(
         // Ingress: the route arrives untagged and inbound policy is what
         // may stamp it.
         0,
+        rpki,
     )
 }
 
@@ -4228,6 +4248,11 @@ pub fn route_apply_policy_in(
 /// Mutates nothing (takes config by reference, not `&mut Peer`), so the
 /// batch ingest / advertise paths can run it in parallel across a
 /// packet's prefixes (RIB sharding C.1 / C.2).
+///
+/// `rpki` is the route's origin validation state, for `match rpki`:
+/// the one just computed for a received IPv4 / IPv6 unicast route, the
+/// one stored on the row for a route being advertised, and
+/// [`RpkiState::NotFound`] for a route of a family that is not validated.
 pub fn apply_policy_net(
     prefix_cfg: &super::PrefixSetValue,
     policy_cfg: &super::PolicyListValue,
@@ -4236,6 +4261,7 @@ pub fn apply_policy_net(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
+    rpki: RpkiState,
 ) -> Option<PolicyDecision> {
     if prefix_cfg.name.is_some() {
         let Some(prefix_set) = &prefix_cfg.prefix_set else {
@@ -4249,7 +4275,7 @@ pub fn apply_policy_net(
         let Some(policy_list) = &policy_cfg.policy_list else {
             return None;
         };
-        return policy_list_apply_net(policy_list, prefix, bgp_attr, weight, tag, router_id);
+        return policy_list_apply_net(policy_list, prefix, bgp_attr, weight, tag, rpki, router_id);
     }
     Some(PolicyDecision {
         attr: bgp_attr,
@@ -4268,6 +4294,7 @@ pub fn apply_policy_in_pure(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
+    rpki: RpkiState,
 ) -> Option<PolicyDecision> {
     apply_policy_net(
         prefix_cfg,
@@ -4277,6 +4304,7 @@ pub fn apply_policy_in_pure(
         bgp_attr,
         weight,
         tag,
+        rpki,
     )
 }
 
@@ -4378,6 +4406,7 @@ pub fn route_apply_policy_out(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
+    rpki: RpkiState,
 ) -> Option<PolicyDecision> {
     let decision = apply_policy_net(
         &ctx.out_policy.prefix_set,
@@ -4387,6 +4416,7 @@ pub fn route_apply_policy_out(
         bgp_attr,
         weight,
         tag,
+        rpki,
     );
     // Egress (Adj-RIB-Out) Lua hook after native out-policy. Runs on the
     // canonical member's encode; under Model B a scripted peer is a
@@ -4410,6 +4440,7 @@ pub fn route_apply_policy_out_at(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
+    rpki: RpkiState,
 ) -> Option<PolicyDecision> {
     apply_policy_net(
         peer.prefix_set_at(afi_safi, InOut::Output),
@@ -4419,6 +4450,7 @@ pub fn route_apply_policy_out_at(
         bgp_attr,
         weight,
         tag,
+        rpki,
     )
 }
 
@@ -4433,6 +4465,7 @@ pub fn route_apply_policy_in_v6(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
+    rpki: RpkiState,
 ) -> Option<PolicyDecision> {
     apply_policy_net(
         peer.prefix_set_at(afi_safi, InOut::Input),
@@ -4442,6 +4475,7 @@ pub fn route_apply_policy_in_v6(
         bgp_attr,
         weight,
         tag,
+        rpki,
     )
 }
 
@@ -4454,6 +4488,7 @@ pub fn route_apply_policy_out_v6(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
+    rpki: RpkiState,
 ) -> Option<PolicyDecision> {
     apply_policy_net(
         peer.prefix_set_at(afi_safi, InOut::Output),
@@ -4463,6 +4498,7 @@ pub fn route_apply_policy_out_v6(
         bgp_attr,
         weight,
         tag,
+        rpki,
     )
 }
 
@@ -4765,7 +4801,8 @@ pub fn route_ipv4_update(
     };
     let decision = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        route_apply_policy_in(peer, afi_safi, nlri, attr.clone(), 0)
+        // VPNv4 only comes this way, and is not validated.
+        route_apply_policy_in(peer, afi_safi, nlri, attr.clone(), 0, RpkiState::NotFound)
     };
     let jobs = route_ipv4_update_decided(
         peer_ident,
@@ -5761,9 +5798,17 @@ fn compute_advertise_outcome(
         // off-main in a shard worker); VPNv4 reads its own per-AFI Output
         // policy from the peer.
         let decision = if afi_safi == AfiSafi::new(Afi::Ip, Safi::Unicast) {
-            route_apply_policy_out(&ctx, &nlri, attr, best.weight, best.tag)
+            route_apply_policy_out(&ctx, &nlri, attr, best.weight, best.tag, best.rpki)
         } else {
-            route_apply_policy_out_at(peer, afi_safi, &nlri, attr, best.weight, best.tag)
+            route_apply_policy_out_at(
+                peer,
+                afi_safi,
+                &nlri,
+                attr,
+                best.weight,
+                best.tag,
+                best.rpki,
+            )
         };
         if let Some(decision) = decision {
             bgp_adj_out_trace!(peer, prefix = %prefix, "advertise");
@@ -6403,9 +6448,9 @@ impl BatchAfi for V4Batch {
         let (afi, safi) = Self::afi_safi(rd);
         let afi_safi = AfiSafi::new(afi, safi);
         let decision = if afi_safi == AfiSafi::new(Afi::Ip, Safi::Unicast) {
-            route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag)
+            route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag, rib.rpki)
         } else {
-            route_apply_policy_out_at(peer, afi_safi, &nlri, attr, rib.weight, rib.tag)
+            route_apply_policy_out_at(peer, afi_safi, &nlri, attr, rib.weight, rib.tag, rib.rpki)
         };
         let Some(decision) = decision else {
             return false;
@@ -6488,9 +6533,15 @@ fn compute_advertise_outcome_v6(
 ) -> AdvertiseOutcome<Ipv6Nlri> {
     if let Some((nlri, attr)) = route_update_ipv6(peer, prefix, best, bgp, add_path) {
         // Per-AFI Output policy: v6-unicast or VPNv6, picked by the caller.
-        if let Some(decision) =
-            route_apply_policy_out_v6(peer, afi_safi, &nlri, attr, best.weight, best.tag)
-        {
+        if let Some(decision) = route_apply_policy_out_v6(
+            peer,
+            afi_safi,
+            &nlri,
+            attr,
+            best.weight,
+            best.tag,
+            best.rpki,
+        ) {
             AdvertiseOutcome::Advertise(nlri, decision.attr)
         } else {
             AdvertiseOutcome::Withdraw
@@ -6647,7 +6698,7 @@ impl BatchAfi for V6Batch {
         let (afi, safi) = Self::afi_safi(rd);
         let afi_safi = AfiSafi::new(afi, safi);
         let Some(decision) =
-            route_apply_policy_out_v6(peer, afi_safi, &nlri, attr, rib.weight, rib.tag)
+            route_apply_policy_out_v6(peer, afi_safi, &nlri, attr, rib.weight, rib.tag, rib.rpki)
         else {
             return false;
         };
@@ -8183,7 +8234,7 @@ fn route_soft_out_peer_table_v6vpn(
             continue;
         };
         let Some(decision) =
-            route_apply_policy_out_v6(peer, afi_safi, &nlri, attr, rib.weight, rib.tag)
+            route_apply_policy_out_v6(peer, afi_safi, &nlri, attr, rib.weight, rib.tag, rib.rpki)
         else {
             continue;
         };
@@ -8317,9 +8368,10 @@ fn route_soft_out_peer_table(
                 attr,
                 rib.weight,
                 rib.tag,
+                rib.rpki,
             )
         } else {
-            route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag)
+            route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag, rib.rpki)
         };
         let Some(decision) = decision else {
             continue;
@@ -8488,7 +8540,7 @@ fn route_soft_out_peer_table_v6(peer_idx: usize, bgp: &mut BgpTop, peers: &mut P
             continue;
         };
         let Some(decision) =
-            route_apply_policy_out_v6(peer, afi_safi, &nlri, attr, rib.weight, rib.tag)
+            route_apply_policy_out_v6(peer, afi_safi, &nlri, attr, rib.weight, rib.tag, rib.rpki)
         else {
             continue;
         };
@@ -8723,6 +8775,9 @@ fn route_soft_in_peer_table(
                     &nlri,
                     pre_attr,
                     pre_weight,
+                    // The state the stored row holds, which a change of
+                    // the VRPs keeps current; a VPNv4 row's is NotFound.
+                    stored.rpki,
                 )
             };
 
@@ -8756,6 +8811,169 @@ fn route_soft_in_peer_table(
                 }
             }
         }
+    }
+}
+
+/// Whether an outbound policy of `afi_safi`, on any neighbor, has a
+/// `match rpki`. A route whose origin validation state changed may then
+/// have to be advertised or withdrawn even where no inbound policy
+/// looks at the state.
+pub(super) fn rpki_out_policy_in_use(peers: &PeerMap, afi_safi: AfiSafi) -> bool {
+    peers.iter_all().any(|(_, peer)| {
+        peer.policy_list_at(afi_safi, InOut::Output)
+            .policy_list
+            .as_ref()
+            .is_some_and(|list| list.uses_rpki())
+    })
+}
+
+/// Main's half of an IPv4 unicast re-validation: act on what a shard
+/// answered a [`ShardMsg::RpkiRevalidateV4`] with.
+///
+/// A row to receive again ([`ShardOut::RpkiReplayV4`]) goes the way the
+/// UPDATE it came in went, from the point where the Adj-RIB-In row is
+/// written: the next hop of the pre-policy attribute is tracked and
+/// resolved here, the shard runs inbound policy against the new state
+/// and selects, and the delta is reduced into FIB and advertisements.
+/// This is not the soft-in replay, which leaves next hop tracking
+/// alone: a route that `match rpki invalid` kept out and a new VRP now
+/// lets in has had no next hop tracked at all.
+///
+/// At N>1 the route is sent back to its shard, which drops it if the
+/// neighbor has sent the prefix again in the meantime
+/// ([`ShardMsg::RpkiReplayV4`]), and the delta comes back through
+/// `process_shard_result` like any other.
+pub(super) fn route_rpki_apply_v4(
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    shards: Option<&super::shard::pool::ShardPool>,
+    outs: Vec<ShardOut>,
+) {
+    let mut jobs: Vec<(usize, Ipv4AdvertiseJob)> = Vec::new();
+    for out in outs {
+        match out {
+            ShardOut::RpkiStateV4 {
+                prefix,
+                ident,
+                id,
+                state,
+            } => {
+                // At N=1 the shard that answered is the table main reads.
+                if shards.is_some() {
+                    bgp.shard.set_rpki_v4(prefix, ident, id, state);
+                }
+            }
+            ShardOut::RpkiReplayV4 { ident, nlri, row } => {
+                // The neighbor's role as a route reflector client is
+                // read now, as the soft-in replay does: the stored row
+                // has the role of when it was learned.
+                let Some(from_client) = peers
+                    .get_by_idx(ident)
+                    .map(|peer| peer.is_ibgp() && peer.is_reflector_client())
+                else {
+                    continue;
+                };
+                let nexthop_reachable = row.enhe_egress.is_some()
+                    || nht_track_received_attr(bgp, &row.attr, super::nht::NhtDep::V4(nlri.prefix));
+                let msg = ShardMsg::RpkiReplayV4 {
+                    expect: row.attr.clone(),
+                    update: ShardUpdateV4 {
+                        ident,
+                        rd: None,
+                        nlri: nlri.clone(),
+                        peer_router_id: row.router_id,
+                        typ: row.typ,
+                        from_client,
+                        attr: (*row.attr).clone(),
+                        label: None,
+                        nexthop: None,
+                        enhe_egress: row.enhe_egress,
+                        stale: row.stale,
+                        nexthop_reachable,
+                        vrf_transit_only: false,
+                        decision: None,
+                        compute_policy: true,
+                    },
+                };
+                match shards {
+                    Some(pool) => {
+                        pool.dispatch(pool.shard_of(std::net::IpAddr::V4(nlri.prefix.addr())), msg);
+                    }
+                    None => {
+                        for delta in bgp.shard.handle(msg) {
+                            if let Some(job) = reduce_bestpath_v4_nht_fib(bgp, delta) {
+                                jobs.push(job);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (ident, job) in jobs {
+        apply_ipv4_advertise_job(job, ident, BTreeMap::new(), bgp, peers);
+    }
+}
+
+/// IPv6 unicast re-validation after a change of VRPs: look again at
+/// every neighbor's Adj-RIB-In rows to a prefix inside one of `within`
+/// (all rows for `None`). IPv6 unicast is main's at every shard count,
+/// so the walk and what follows from it are both here.
+///
+/// A row whose state changed is received again through
+/// [`route_ipv6_update`] when a policy can tell — the neighbor's inbound
+/// policy has a `match rpki`, or an outbound policy of the family has —
+/// and has its state set on the Loc-RIB row otherwise.
+///
+/// A row held for a neighbor whose session is down (graceful restart)
+/// is not received again: the receive path reads the live session (the
+/// interface a link-local next hop is pinned to), and the neighbor
+/// sends the route afresh when it is back. Its state is still set.
+pub(super) fn route_rpki_revalidate_v6(
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    within: Option<&[Ipv6Net]>,
+) {
+    let v6u = AfiSafi::new(Afi::Ip6, Safi::Unicast);
+    let replay_all = rpki_out_policy_in_use(peers, v6u);
+    let view = bgp.shard.rpki.clone();
+    let idents: Vec<usize> = bgp.shard.adj_in.keys().copied().collect();
+    let mut replays: Vec<(usize, Ipv6Nlri, BgpRib)> = Vec::new();
+    for ident in idents {
+        let Some(adj_in) = bgp.shard.adj_in.get_mut(&ident) else {
+            continue;
+        };
+        let changed = super::rpki::revalidate(&view, &mut adj_in.v6, within);
+        if changed.is_empty() {
+            continue;
+        }
+        let replay = peers.get_by_idx(ident).is_some_and(|peer| {
+            peer.state.is_established()
+                && (replay_all
+                    || peer
+                        .policy_list_at(v6u, InOut::Input)
+                        .policy_list
+                        .as_ref()
+                        .is_some_and(|list| list.uses_rpki()))
+        });
+        for (prefix, row) in changed {
+            if replay {
+                let nlri = Ipv6Nlri {
+                    id: row.remote_id,
+                    prefix,
+                };
+                replays.push((ident, nlri, row));
+            } else {
+                bgp.shard
+                    .set_rpki_v6(prefix, ident, row.remote_id, row.rpki);
+            }
+        }
+    }
+    for (ident, nlri, row) in replays {
+        route_ipv6_update(
+            ident, &nlri, None, None, &row.attr, None, bgp, peers, row.stale,
+        );
     }
 }
 
@@ -9072,9 +9290,16 @@ pub fn route_ipv6_update(
     } else {
         AfiSafi::new(Afi::Ip6, Safi::Unicast)
     };
+    // Origin validation (RFC 6811) of an IPv6 unicast route, before the
+    // inbound policy that may match on the state. VPNv6 is not validated.
+    let rpki = if rd.is_none() {
+        bgp.shard.rpki.state(IpNet::V6(nlri.prefix), attr)
+    } else {
+        RpkiState::NotFound
+    };
     let decision = {
         let peer = peers.get_by_idx(ident).expect("peer must exist");
-        route_apply_policy_in_v6(peer, afi_safi, nlri, attr.clone(), 0, 0)
+        route_apply_policy_in_v6(peer, afi_safi, nlri, attr.clone(), 0, 0, rpki)
     };
 
     let dep = match rd {
@@ -9134,6 +9359,7 @@ pub fn route_ipv6_update(
         nexthop_reachable,
         vrf_transit_only,
         decision,
+        rpki,
     }));
 
     for delta in deltas {
@@ -9458,6 +9684,7 @@ pub fn route_labelv4_update(
             &lu.nlri,
             attr.clone(),
             0,
+            RpkiState::NotFound,
         )
     };
 
@@ -9583,6 +9810,7 @@ pub fn route_labelv6_update(
             attr.clone(),
             0,
             0,
+            RpkiState::NotFound,
         )
     };
 
@@ -13318,6 +13546,8 @@ fn entry_matches_bgpls(
         // object has no tag of its own, but `set tag` earlier in this
         // policy gives one a value this clause can read.
         match_tag,
+        // A Link-State object is not validated: its state is NotFound.
+        match_rpki,
         // Set actions and bookkeeping: not conditions.
         local_pref: _,
         med: _,
@@ -13370,6 +13600,11 @@ fn entry_matches_bgpls(
     // Comparing against a hard 0 made every such rule dead.
     if let Some(want) = match_tag
         && *want != tag
+    {
+        return false;
+    }
+    if let Some(want) = match_rpki
+        && *want != RpkiState::NotFound
     {
         return false;
     }
@@ -16543,9 +16778,15 @@ pub(super) fn route_advertise_to_peers_v6(
             // leaked denied prefixes and dropped its set actions). A
             // denied candidate is left out of `newly`, so the diff below
             // withdraws it if it was sent before.
-            let Some(decision) =
-                route_apply_policy_out_v6(peer, afi_safi, &nlri, attr, cand.weight, cand.tag)
-            else {
+            let Some(decision) = route_apply_policy_out_v6(
+                peer,
+                afi_safi,
+                &nlri,
+                attr,
+                cand.weight,
+                cand.tag,
+                cand.rpki,
+            ) else {
                 continue;
             };
             let attr = bgp.attr_store.intern(decision.attr);
@@ -16993,6 +17234,7 @@ impl LabeledAfi for LabeledV4 {
             attr,
             weight,
             0,
+            RpkiState::NotFound,
         )
     }
     fn reach(nhop: IpAddr, label: Label, nlri: Ipv4Nlri) -> MpReachAttr {
@@ -17063,6 +17305,7 @@ impl LabeledAfi for LabeledV6 {
             attr,
             weight,
             0,
+            RpkiState::NotFound,
         )
     }
     fn reach(nhop: IpAddr, label: Label, nlri: Ipv6Nlri) -> MpReachAttr {
@@ -17612,6 +17855,7 @@ pub fn policy_list_apply(
         bgp_attr,
         weight,
         0,
+        RpkiState::NotFound,
         local_addr,
     )
 }
@@ -17626,6 +17870,7 @@ pub fn policy_list_apply_net(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
+    rpki: RpkiState,
     local_addr: Ipv4Addr,
 ) -> Option<PolicyDecision> {
     use crate::policy::{PolicyAction, SetNextHop};
@@ -17635,7 +17880,14 @@ pub fn policy_list_apply_net(
         tag,
     };
     for entry in policy_list.entry.values() {
-        if !entry_matches(entry, prefix, &decision.attr, decision.weight, decision.tag) {
+        if !entry_matches(
+            entry,
+            prefix,
+            &decision.attr,
+            decision.weight,
+            decision.tag,
+            rpki,
+        ) {
             continue;
         }
         // `call <policy>`: run the callee after this entry's match
@@ -17669,6 +17921,7 @@ pub fn policy_list_apply_net(
                 decision.attr,
                 decision.weight,
                 decision.tag,
+                rpki,
                 local_addr,
             )?;
         }
@@ -17751,9 +18004,15 @@ fn entry_matches(
     bgp_attr: &BgpAttr,
     weight: u32,
     tag: u32,
+    rpki: RpkiState,
 ) -> bool {
     if let Some(want) = entry.match_tag
         && want != tag
+    {
+        return false;
+    }
+    if let Some(want) = entry.match_rpki
+        && want != rpki
     {
         return false;
     }
@@ -17989,6 +18248,14 @@ fn entry_matches_evpn(
     // table-wide deny.
     if let Some(want) = entry.match_tag
         && want != 0
+    {
+        return false;
+    }
+    // EVPN routes are not validated: their state is NotFound, and that
+    // is what the clause is compared with. Skipping it would let
+    // `match rpki invalid` with `action deny` drop every EVPN route.
+    if let Some(want) = entry.match_rpki
+        && want != RpkiState::NotFound
     {
         return false;
     }
@@ -18329,7 +18596,8 @@ pub(super) fn route_sync_v4_chunk(peer: &mut Peer, bgp: &mut BgpTop, chunk: usiz
             let Some((nlri, attr)) = route_update_ipv4(&ctx, &prefix, &rib, add_path) else {
                 continue;
             };
-            let Some(decision) = route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag)
+            let Some(decision) =
+                route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag, rib.rpki)
             else {
                 continue;
             };
@@ -18474,7 +18742,9 @@ pub fn route_sync_ipv4(peer: &mut Peer, bgp: &mut BgpTop) {
             continue;
         };
 
-        let Some(decision) = route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag) else {
+        let Some(decision) =
+            route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag, rib.rpki)
+        else {
             continue;
         };
 
@@ -18565,6 +18835,7 @@ pub fn route_sync_ipv6(peer: &mut Peer, bgp: &mut BgpTop) {
             attr,
             rib.weight,
             rib.tag,
+            rib.rpki,
         ) else {
             continue;
         };
@@ -18667,6 +18938,7 @@ fn vpnv4_dump(peer: &mut Peer, bgp: &mut BgpTop, missing_only: bool) {
                 attr,
                 rib.weight,
                 rib.tag,
+                rib.rpki,
             ) else {
                 continue;
             };
@@ -18759,6 +19031,7 @@ fn vpnv6_dump(peer: &mut Peer, bgp: &mut BgpTop, missing_only: bool) {
                 attr,
                 rib.weight,
                 rib.tag,
+                rib.rpki,
             ) else {
                 continue;
             };
@@ -19128,6 +19401,7 @@ pub fn route_sync_labelv4(peer: &mut Peer, bgp: &mut BgpTop) {
             attr,
             best.weight,
             best.tag,
+            best.rpki,
         ) else {
             continue;
         };
@@ -19195,6 +19469,7 @@ pub fn route_sync_labelv6(peer: &mut Peer, bgp: &mut BgpTop) {
             attr,
             best.weight,
             best.tag,
+            best.rpki,
         ) else {
             continue;
         };
@@ -27505,6 +27780,7 @@ mod policy_apply_tests {
                 BgpAttr::new(),
                 0,
                 tag_in,
+                RpkiState::NotFound,
                 std::net::Ipv4Addr::UNSPECIFIED,
             )
         }
@@ -27581,6 +27857,100 @@ mod policy_apply_tests {
     /// `call` semantics, which are asymmetric and easy to get subtly
     /// wrong: a callee deny denies the caller, but a callee permit does
     /// NOT terminate the caller — it only reports "not denied".
+    /// `match rpki`: an entry with the clause is the route's entry only
+    /// when the route's origin validation state is the one it names. The
+    /// state is the row's: a called policy sees the same one.
+    mod rpki_semantics {
+        use super::*;
+        use crate::policy::{PolicyAction, PolicyList};
+        use crate::rpki::RpkiState::{Invalid, NotFound, Valid};
+
+        fn apply(list: &PolicyList, rpki: RpkiState) -> bool {
+            super::super::policy_list_apply_net(
+                list,
+                IpNet::V4(Ipv4Net::from_str("10.0.0.0/24").unwrap()),
+                BgpAttr::new(),
+                0,
+                0,
+                rpki,
+                std::net::Ipv4Addr::UNSPECIFIED,
+            )
+            .is_some()
+        }
+
+        fn matching(state: RpkiState, action: PolicyAction) -> PolicyList {
+            let mut list = PolicyList::default();
+            list.entry(10).match_rpki = Some(state);
+            list.entry(10).action = action;
+            list
+        }
+
+        #[test]
+        fn the_entry_is_the_routes_only_in_the_state_it_names() {
+            for want in [Valid, Invalid, NotFound] {
+                let list = matching(want, PolicyAction::Permit);
+                for state in [Valid, Invalid, NotFound] {
+                    assert_eq!(
+                        apply(&list, state),
+                        state == want,
+                        "match rpki {want} against a route that is {state}"
+                    );
+                }
+            }
+        }
+
+        /// The policy the feature is for: drop invalid, take the rest.
+        #[test]
+        fn deny_invalid_then_permit() {
+            let mut list = matching(Invalid, PolicyAction::Deny);
+            list.entry(20).action = PolicyAction::Permit;
+            assert!(!apply(&list, Invalid));
+            assert!(apply(&list, Valid));
+            assert!(apply(&list, NotFound));
+        }
+
+        /// An entry without the clause does not look at the state.
+        #[test]
+        fn an_entry_without_the_clause_takes_every_state() {
+            let mut list = PolicyList::default();
+            list.entry(10).action = PolicyAction::Permit;
+            for state in [Valid, Invalid, NotFound] {
+                assert!(apply(&list, state));
+            }
+        }
+
+        /// The clause is one condition among the entry's others.
+        #[test]
+        fn the_clause_composes_with_the_others() {
+            let mut list = matching(Valid, PolicyAction::Permit);
+            list.entry(10).match_tag = Some(7);
+            assert!(!apply(&list, Valid), "valid, but untagged");
+            let tagged = super::super::policy_list_apply_net(
+                &list,
+                IpNet::V4(Ipv4Net::from_str("10.0.0.0/24").unwrap()),
+                BgpAttr::new(),
+                0,
+                7,
+                Valid,
+                std::net::Ipv4Addr::UNSPECIFIED,
+            );
+            assert!(tagged.is_some());
+        }
+
+        /// A called policy is asked about the same route in the same
+        /// state.
+        #[test]
+        fn a_called_policy_sees_the_state() {
+            let mut outer = PolicyList::default();
+            outer.entry(10).call_name = Some("INNER".to_string());
+            outer.entry(10).call_policy =
+                Some(std::sync::Arc::new(matching(Valid, PolicyAction::Permit)));
+            outer.entry(10).action = PolicyAction::Permit;
+            assert!(apply(&outer, Valid));
+            assert!(!apply(&outer, Invalid));
+        }
+    }
+
     mod call_semantics {
         use super::*;
         use crate::policy::{NumericSet, PolicyAction, PolicyList};
@@ -28366,6 +28736,47 @@ mod policy_apply_tests {
             evpn_apply(&zero, &evpn_mac(100), attr_with("1", None, None)).is_some(),
             "tag 0 is what an untagged route carries"
         );
+    }
+
+    /// Only IPv4 and IPv6 unicast routes are validated: an EVPN route
+    /// is not-found, and that is the one state `match rpki` holds for.
+    /// An entry that drops invalid routes must not drop the EVPN table.
+    #[test]
+    fn match_rpki_on_evpn_matches_only_not_found() {
+        use crate::rpki::RpkiState;
+        for (state, matches) in [
+            (RpkiState::NotFound, true),
+            (RpkiState::Valid, false),
+            (RpkiState::Invalid, false),
+        ] {
+            let mut list = PolicyList::default();
+            list.entry(10).match_rpki = Some(state);
+            assert_eq!(
+                evpn_apply(&list, &evpn_mac(100), attr_with("1", None, None)).is_some(),
+                matches,
+                "match rpki {state} against an EVPN route"
+            );
+        }
+    }
+
+    /// The same for a BGP-LS object.
+    #[test]
+    fn match_rpki_on_bgpls_matches_only_not_found() {
+        use crate::rpki::RpkiState;
+        for (state, matches) in [
+            (RpkiState::NotFound, true),
+            (RpkiState::Valid, false),
+            (RpkiState::Invalid, false),
+        ] {
+            let mut list = PolicyList::default();
+            list.entry(10).match_rpki = Some(state);
+            assert_eq!(
+                super::policy_list_apply_bgpls(&list, BgpAttr::new(), 0, Ipv4Addr::UNSPECIFIED)
+                    .is_some(),
+                matches,
+                "match rpki {state} against a BGP-LS object"
+            );
+        }
     }
 
     #[test]
@@ -30918,14 +31329,31 @@ mod local_as_tests {
 
         // VPNv4: the bound deny policy filters the route out.
         assert!(
-            super::route_apply_policy_out_at(&peer, vpnv4, &nlri, BgpAttr::default(), 0, 0)
-                .is_none(),
+            super::route_apply_policy_out_at(
+                &peer,
+                vpnv4,
+                &nlri,
+                BgpAttr::default(),
+                0,
+                0,
+                crate::rpki::RpkiState::NotFound,
+            )
+            .is_none(),
             "VPNv4 Output policy (deny) must filter the route",
         );
         // v4-unicast: no binding for this family → default permit; the
         // VPNv4 deny must not leak across families.
         assert!(
-            super::route_apply_policy_out_at(&peer, v4u, &nlri, BgpAttr::default(), 0, 0).is_some(),
+            super::route_apply_policy_out_at(
+                &peer,
+                v4u,
+                &nlri,
+                BgpAttr::default(),
+                0,
+                0,
+                crate::rpki::RpkiState::NotFound,
+            )
+            .is_some(),
             "v4-unicast has no Output policy → permit (no cross-family leak)",
         );
     }

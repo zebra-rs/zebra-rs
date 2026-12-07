@@ -296,6 +296,7 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
         rib.label_space.clone(),
     )?;
 
+    *config.rpki.borrow_mut() = Some(rpki.handle());
     config.subscribe("rib", rib.cm.tx.clone());
     config.subscribe("policy", policy.cm.tx.clone());
     config.subscribe("rpki", rpki.cm.tx.clone());

@@ -65,7 +65,7 @@ pub fn spawn_bgp(config: &ConfigManager) {
     // peer-sharding` leaf (else `ZEBRA_BGP_PEER_TASK`, else off) before any
     // peer establishes.
     crate::bgp::peer_egress::init_peer_task(configured_peer_task(config));
-    let bgp = inst::Bgp::new(
+    let mut bgp = inst::Bgp::new(
         ctx,
         rib_rx,
         config.rib_subscriber(),
@@ -74,6 +74,11 @@ pub fn spawn_bgp(config: &ConfigManager) {
         nd_client_tx,
         config.tx.clone(),
     );
+    // Origin validation: read the daemon's validation database, and be
+    // told when its VRPs change.
+    if let Some(handle) = config.rpki.borrow().clone() {
+        bgp.rpki_attach(handle);
+    }
     // Hand the IS-IS task a sender into BGP so the BGP-LS producer
     // (RFC 9552) can push Link-State add/withdraw. `spawn_isis` captures
     // this by value, so `commit_config` pre-spawns BGP before IS-IS when

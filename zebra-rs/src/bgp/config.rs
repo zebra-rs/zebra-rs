@@ -29,8 +29,17 @@ fn config_global_asn(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> 
     if op == ConfigOp::Set && !args.is_empty() {
         let asn = args.u32()?;
         bgp.asn = asn;
+        // The origin of a route with an empty AS_PATH, for RPKI
+        // origin validation.
+        bgp.shard.rpki.set_local_as(asn);
     }
     Some(())
+}
+
+/// `router bgp global as <asn>`, for tests outside this module.
+#[cfg(test)]
+pub(crate) fn config_global_asn_for_test(bgp: &mut Bgp, args: Args) {
+    config_global_asn(bgp, args, ConfigOp::Set).unwrap();
 }
 
 fn config_global_router_id(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
@@ -15101,6 +15110,7 @@ mod transit_label_tests {
                 weight: 0,
                 tag: 0,
             }),
+            rpki: crate::rpki::RpkiState::NotFound,
         })
     }
 

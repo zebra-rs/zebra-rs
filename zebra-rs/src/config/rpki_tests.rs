@@ -257,6 +257,127 @@ fn show_rpki_routing_is_anchored_on_the_root() {
     assert_eq!(show_proto(&paths(&["show", "rpki", "policy"])), "rpki");
 }
 
+/// `policy P entry N match rpki <state>`: the three states parse to the
+/// path the policy task dispatches on, anything else is refused, and a
+/// commit keeps the line.
+#[test]
+fn match_rpki_grammar() {
+    let cm = manager("match-rpki");
+    for state in ["valid", "invalid", "not-found"] {
+        let line = format!("policy P entry 10 match rpki {state}");
+        let paths = cm
+            .paths(line.clone())
+            .unwrap_or_else(|| panic!("`{line}` parses"));
+        let (path, args) = path_from_command(&paths);
+        assert_eq!(path, "/policy/entry/match/rpki", "`{line}`");
+        assert_eq!(args.0, ["P", "10", state], "`{line}`");
+    }
+
+    let configure = cm.modes.get("configure").expect("configure mode");
+    let refused = [
+        ("set policy P entry 10 match rpki", ExecCode::Incomplete),
+        (
+            "set policy P entry 10 match rpki notfound",
+            ExecCode::Nomatch,
+        ),
+        (
+            "set policy P entry 10 match rpki unknown",
+            ExecCode::Nomatch,
+        ),
+        ("set policy P entry 10 match rpki 1", ExecCode::Nomatch),
+        // One state to an entry: it is a leaf.
+        (
+            "set policy P entry 10 match rpki valid invalid",
+            ExecCode::Nomatch,
+        ),
+    ];
+    for (line, code) in refused {
+        assert_eq!(cm.execute(configure, line).0, code, "`{line}`");
+    }
+    assert_eq!(test_support::candidate(&cm), "");
+
+    commit(
+        &cm,
+        &[
+            "set policy P entry 10 match rpki invalid",
+            "set policy P entry 10 action deny",
+        ],
+    );
+    let config = running(&cm);
+    assert!(
+        config.contains("policy P entry 10 match rpki invalid"),
+        "{config}"
+    );
+    // The leaf takes the last state set, and goes with a delete.
+    commit(&cm, &["set policy P entry 10 match rpki not-found"]);
+    let config = running(&cm);
+    assert!(
+        config.contains("policy P entry 10 match rpki not-found"),
+        "{config}"
+    );
+    assert!(!config.contains("match rpki invalid"), "{config}");
+    commit(&cm, &["delete policy P entry 10 match rpki"]);
+    assert!(!running(&cm).contains("rpki"), "{}", running(&cm));
+}
+
+/// `show bgp rpki <state> [ipv4|ipv6]`: a BGP command — it shows BGP's
+/// routes — although `rpki` is in it.
+#[test]
+fn show_bgp_rpki_grammar_routes_to_bgp() {
+    let cm = manager("show-bgp-rpki");
+    let exec = cm.modes.get("exec").expect("exec mode");
+    let cases: [(&str, &str, &[&str]); 6] = [
+        ("show bgp rpki valid", "/show/bgp/rpki", &["valid"]),
+        ("show bgp rpki invalid", "/show/bgp/rpki", &["invalid"]),
+        ("show bgp rpki not-found", "/show/bgp/rpki", &["not-found"]),
+        (
+            "show bgp rpki invalid ipv4",
+            "/show/bgp/rpki/ipv4",
+            &["invalid"],
+        ),
+        (
+            "show bgp rpki not-found ipv6",
+            "/show/bgp/rpki/ipv6",
+            &["not-found"],
+        ),
+        (
+            "show bgp rpki valid ipv6",
+            "/show/bgp/rpki/ipv6",
+            &["valid"],
+        ),
+    ];
+    for (cmd, path, args) in cases {
+        let (code, _, state) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(code, ExecCode::Success, "parse `{cmd}`");
+        let (got, got_args) = path_from_command(&state.paths);
+        assert_eq!(got, path, "`{cmd}`");
+        assert_eq!(got_args.0, args, "`{cmd}`");
+        assert_eq!(show_proto(&state.paths), "bgp", "routing for `{cmd}`");
+    }
+
+    let refused = [
+        ("show bgp rpki", ExecCode::Incomplete),
+        ("show bgp rpki notfound", ExecCode::Nomatch),
+        ("show bgp rpki invalid ipv5", ExecCode::Nomatch),
+        ("show bgp rpki invalid vpnv4", ExecCode::Nomatch),
+    ];
+    for (cmd, code) in refused {
+        let (got, _, _) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(got, code, "`{cmd}`");
+    }
+
+    // `show bgp` and its families parse as they did.
+    for (cmd, path) in [
+        ("show bgp", "/show/bgp"),
+        ("show bgp ipv4", "/show/bgp/ipv4"),
+        ("show bgp ipv6", "/show/bgp/ipv6"),
+    ] {
+        let (code, _, state) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(code, ExecCode::Success, "parse `{cmd}`");
+        assert_eq!(path_from_command(&state.paths).0, path, "`{cmd}`");
+    }
+}
+
 /// A commit reaches the task as one line per node that differs, and the
 /// database follows each commit: an entry added, its max-length changed
 /// and removed, an origin AS added and removed, a prefix removed, the

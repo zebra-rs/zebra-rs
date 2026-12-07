@@ -1463,6 +1463,10 @@ pub struct Bgp {
     pub tracing: super::tracing::BgpTracing,
     pub policy_tx: UnboundedSender<policy::Message>,
     pub policy_rx: UnboundedReceiver<policy::PolicyRx>,
+    /// Changes of the VRPs, from the RPKI task, for the routes they
+    /// may give another origin validation state. Closed and idle until
+    /// [`Bgp::rpki_attach`].
+    pub rpki_rx: UnboundedReceiver<crate::rpki::RpkiRx>,
     /// Handle into the BFD instance's client-request channel — used
     /// by the per-neighbor `bfd { enabled }` path to submit
     /// `ClientReq::Subscribe` / `Unsubscribe`. `None` means BFD has
@@ -1714,6 +1718,9 @@ impl Bgp {
             tracing: super::tracing::BgpTracing::default(),
             policy_tx,
             policy_rx: policy_chan.rx,
+            // The sender is dropped here: nothing arrives until
+            // `rpki_attach` puts a subscribed channel in its place.
+            rpki_rx: mpsc::unbounded_channel().1,
             bfd_client_tx,
             bfd_event_tx,
             bfd_event_rx,
@@ -4013,7 +4020,7 @@ impl Bgp {
                 }
                 None => std::collections::BTreeMap::new(),
             };
-        super::show::show_adj_rib_routes(&table, self.router_id, json)
+        super::show::show_adj_rib_routes(&table, self.router_id, json, false)
             .unwrap_or_else(|e| format!("Error formatting output: {}", e))
     }
 
@@ -4058,7 +4065,7 @@ impl Bgp {
                 .collect(),
             None => std::collections::BTreeMap::new(),
         };
-        super::show::show_adj_rib_routes(&table, self.router_id, json)
+        super::show::show_adj_rib_routes(&table, self.router_id, json, false)
             .unwrap_or_else(|e| format!("Error formatting output: {}", e))
     }
 
@@ -4078,7 +4085,7 @@ impl Bgp {
             return format!("% No such neighbor: {}", addr);
         };
         let table = self.gather_adj_in_v4(ident).await;
-        super::show::show_adj_rib_routes(&table, self.router_id, json)
+        super::show::show_adj_rib_routes(&table, self.router_id, json, self.shard.rpki.active())
             .unwrap_or_else(|e| format!("Error formatting output: {}", e))
     }
 
@@ -8190,6 +8197,9 @@ impl Bgp {
                 Some(msg) = self.policy_rx.recv() => {
                     self.process_policy_msg(msg).await;
                 }
+                Some(msg) = self.rpki_rx.recv() => {
+                    self.process_rpki_msg(msg);
+                }
                 Some(event) = self.bfd_event_rx.recv() => {
                     self.process_bfd_event(event);
                 }
@@ -8233,10 +8243,15 @@ impl Bgp {
         // else is a best-path delta for the reduce below.
         let mut deltas = Vec::with_capacity(result.out.len());
         let mut multipath = Vec::new();
+        // A re-validation's answers: one result answers one message, and
+        // a shard answers a `RpkiRevalidateV4` with these alone.
+        let mut rpki = Vec::new();
         // Handled after the deltas, which a teardown must not overtake.
         let mut barrier_answers = Vec::new();
         for out in result.out {
             match out {
+                super::shard::ShardOut::RpkiReplayV4 { .. }
+                | super::shard::ShardOut::RpkiStateV4 { .. } => rpki.push(out),
                 super::shard::ShardOut::MaxPrefixBarrierV4 {
                     ident,
                     seq,
@@ -8347,7 +8362,7 @@ impl Bgp {
                 other => deltas.push(other),
             }
         }
-        if deltas.is_empty() && multipath.is_empty() {
+        if deltas.is_empty() && multipath.is_empty() && rpki.is_empty() {
             self.max_prefix_barrier_answers(barrier_answers);
             return;
         }
@@ -8381,7 +8396,106 @@ impl Bgp {
         if !deltas.is_empty() {
             super::route::route_apply_bestpath_v4_batch(&mut bgp_ref, &mut self.peers, deltas);
         }
+        if !rpki.is_empty() {
+            super::route::route_rpki_apply_v4(
+                &mut bgp_ref,
+                &mut self.peers,
+                self.shards.as_ref(),
+                rpki,
+            );
+        }
         self.max_prefix_barrier_answers(barrier_answers);
+    }
+
+    /// Read the daemon's validation database from now on, in this task
+    /// and in every pool shard, and subscribe to its changes.
+    ///
+    /// The RPKI task answers the subscription with
+    /// [`RpkiRx::ChangedAll`](crate::rpki::RpkiRx): a route validated
+    /// before the task saw the subscription may have missed a change.
+    pub fn rpki_attach(&mut self, handle: crate::rpki::Handle) {
+        let view = super::rpki::RpkiView::new(handle.db, self.asn);
+        if let Some(pool) = self.shards.as_ref() {
+            pool.broadcast(|| super::shard::ShardMsg::RpkiAttach(view.clone()));
+        }
+        self.shard.rpki = view;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let _ = handle.tx.send(crate::rpki::Message::Subscribe {
+            who: "bgp".to_string(),
+            tx,
+        });
+        self.rpki_rx = rx;
+    }
+
+    /// VRPs changed: bring the origin validation state of the received
+    /// IPv4 and IPv6 unicast routes they cover up to date, from the
+    /// Adj-RIB-In. No Route Refresh is sent (RFC 9324): every received
+    /// route is kept, whatever `soft-reconfiguration inbound` says.
+    ///
+    /// The whole walk runs in one step. A change that covers the full
+    /// table costs what a change of every neighbor's inbound policy
+    /// costs; spreading it over turns of the event loop comes with the
+    /// RTR client, for which such changes are routine.
+    pub(super) fn process_rpki_msg(&mut self, msg: crate::rpki::RpkiRx) {
+        use bgp_packet::{Afi, AfiSafi, Safi};
+
+        let (v4, v6) = match msg {
+            crate::rpki::RpkiRx::Changed { v4, v6 } => (Some(v4), Some(v6)),
+            crate::rpki::RpkiRx::ChangedAll => (None, None),
+        };
+        let import_dispatcher = super::vrf::VrfImportDispatcher {
+            rib_known_vrfs: &self.rib_known_vrfs,
+            vrf_registry: &self.vrf_registry,
+        };
+        let mut bgp_ref = BgpTop {
+            router_id: &self.router_id,
+            srv6_ipv6_export: self.srv6_ipv6_export.as_ref(),
+            local_rib: &mut self.local_rib,
+            shard: &mut self.shard,
+            tx: &self.tx,
+            rib_client: &self.ctx.rib,
+            attr_store: &mut self.attr_store,
+            update_groups: &mut self.update_groups,
+            interface_addrs: &self.interface_addrs,
+            vrf_export: None,
+            color_policy: Some(&self.color_policy),
+            flex_algo_routes: Some(&self.flex_algo_routes),
+            flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
+            vrf_import: Some(&import_dispatcher),
+            nexthop_cache: Some(&mut self.nexthop_cache),
+            vrf_transport_v4: None,
+            vrf_transport_v6: None,
+            as_sets_withdraw: self.as_sets_withdraw,
+        };
+
+        // IPv4 unicast: the shards hold the Adj-RIB-In.
+        if v4.as_ref().is_none_or(|within| !within.is_empty()) {
+            let replay_all = super::route::rpki_out_policy_in_use(
+                &self.peers,
+                AfiSafi::new(Afi::Ip, Safi::Unicast),
+            );
+            match self.shards.as_ref() {
+                // The answers come back through `process_shard_result`.
+                Some(pool) => pool.broadcast(|| super::shard::ShardMsg::RpkiRevalidateV4 {
+                    within: v4.clone(),
+                    replay_all,
+                }),
+                None => {
+                    let outs = bgp_ref
+                        .shard
+                        .handle(super::shard::ShardMsg::RpkiRevalidateV4 {
+                            within: v4,
+                            replay_all,
+                        });
+                    super::route::route_rpki_apply_v4(&mut bgp_ref, &mut self.peers, None, outs);
+                }
+            }
+        }
+
+        // IPv6 unicast: main's, at every shard count.
+        if v6.as_ref().is_none_or(|within| !within.is_empty()) {
+            super::route::route_rpki_revalidate_v6(&mut bgp_ref, &mut self.peers, v6.as_deref());
+        }
     }
 
     /// `maximum-prefix` at N>1: the last answer of a barrier round may end the
@@ -8562,6 +8676,8 @@ impl Bgp {
                 };
 
                 let rib = super::route::BgpRib {
+                    // An exported route is not validated.
+                    rpki: crate::rpki::RpkiState::NotFound,
                     evpn_label2: None,
                     evpn_gw_ip: None,
                     remote_id: 0,
@@ -8773,6 +8889,8 @@ impl Bgp {
                 };
 
                 let rib = super::route::BgpRib {
+                    // An exported route is not validated.
+                    rpki: crate::rpki::RpkiState::NotFound,
                     evpn_label2: None,
                     evpn_gw_ip: None,
                     remote_id: 0,
@@ -9921,6 +10039,10 @@ mod v4_receive_afi_tests;
 #[cfg(test)]
 #[path = "multipath_pool_tests.rs"]
 mod multipath_pool_tests;
+
+#[cfg(test)]
+#[path = "rpki_tests.rs"]
+mod rpki_tests;
 
 #[cfg(test)]
 #[path = "enhe_pool_tests.rs"]

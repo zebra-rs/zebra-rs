@@ -249,6 +249,35 @@ pub enum ShardMsg {
     /// a withdraw or an add from past the barrier.
     MaxPrefixBarrierV4 { ident: usize, seq: u64 },
 
+    /// The validation database the shard gives received IPv4 unicast
+    /// routes their origin validation state from (`bgp/rpki.rs`). A pool
+    /// worker starts without one and finds every route not-found; main
+    /// broadcasts this when the instance is attached to the RPKI task.
+    RpkiAttach(super::super::rpki::RpkiView),
+
+    /// VRPs changed: look again at the shard's IPv4 unicast Adj-RIB-In
+    /// rows to a prefix inside one of `within`, or at all of them for
+    /// `None`. A row whose state changed is answered with
+    /// [`ShardOut::RpkiReplayV4`] when a policy can tell — its
+    /// neighbor's inbound policy has a `match rpki`, or `replay_all`
+    /// says an outbound policy of the family has — and with
+    /// [`ShardOut::RpkiStateV4`] otherwise. Broadcast at N>1.
+    RpkiRevalidateV4 {
+        within: Option<std::sync::Arc<[ipnet::Ipv4Net]>>,
+        replay_all: bool,
+    },
+
+    /// Receive `update` again — the route of an Adj-RIB-In row main was
+    /// handed by [`ShardOut::RpkiReplayV4`], with its next hop tracked
+    /// and resolved — provided the row is still the one handed over:
+    /// its attribute is `expect`. If the neighbor has sent the prefix
+    /// again or withdrawn it since, nothing is done. Answered like an
+    /// [`Self::UpdateV4`].
+    RpkiReplayV4 {
+        expect: std::sync::Arc<bgp_packet::BgpAttr>,
+        update: ShardUpdateV4,
+    },
+
     /// Tear the shard task down; its event loop exits on the next
     /// iteration. Used at daemon shutdown.
     Shutdown,
@@ -356,6 +385,10 @@ pub struct ShardUpdateV6 {
     /// Inter-AS Option AB for VPNv6 (see [`ShardUpdateV4::vrf_transit_only`]).
     pub vrf_transit_only: bool,
     pub decision: Option<PolicyDecision>,
+    /// The origin validation state main gave the route before it ran
+    /// the inbound policy that made `decision`; the shard stores it on
+    /// the row. NotFound for VPNv6, which is not validated.
+    pub rpki: crate::rpki::RpkiState,
 }
 
 /// IPv4-or-IPv6 Labeled-Unicast NLRI — lets one `UpdateLu` /
@@ -496,6 +529,28 @@ pub enum ShardOut {
         ident: usize,
         sent: usize,
         advertised: Vec<(Ipv4Nlri, BgpRib)>,
+    },
+
+    /// From a [`ShardMsg::RpkiRevalidateV4`]: the validation state of
+    /// this Adj-RIB-In row changed and a policy can tell. `row` is the
+    /// stored row as it now is, state included. Main tracks and resolves
+    /// its next hop and sends the route back as a
+    /// [`ShardMsg::RpkiReplayV4`], to be received again.
+    RpkiReplayV4 {
+        ident: usize,
+        nlri: Ipv4Nlri,
+        row: BgpRib,
+    },
+
+    /// From a [`ShardMsg::RpkiRevalidateV4`]: the validation state of
+    /// the Loc-RIB row of `prefix` from neighbor `ident`, path-id `id`,
+    /// is now `state`, and no policy looks at it. The shard has updated
+    /// its row; at N>1 main does the same on its read replica.
+    RpkiStateV4 {
+        prefix: ipnet::Ipv4Net,
+        ident: usize,
+        id: u32,
+        state: crate::rpki::RpkiState,
     },
 }
 

@@ -1,11 +1,13 @@
 //! The RPKI task: owner of the `rpki` configuration and of the
 //! validation database.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::Error;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::{
     Args, ConfigChannel, ConfigOp, ConfigRequest, DisplayRequest, ShowChannel, path_from_command,
@@ -15,6 +17,90 @@ use super::config::StaticConfig;
 use super::table::{RpkiDb, SOURCE_STATIC, Vrp};
 
 pub type ShowCallback = fn(&Rpki, Args, bool) -> Result<String, Error>;
+
+/// To the RPKI task, from a task that validates routes.
+pub enum Message {
+    /// Tell `who` of every change to the VRPs in effect from now on. The
+    /// first thing it is told is [`RpkiRx::ChangedAll`]: what it validated
+    /// before it subscribed may be out of date.
+    Subscribe {
+        who: String,
+        tx: UnboundedSender<RpkiRx>,
+    },
+}
+
+/// From the RPKI task to its subscribers, always after the database
+/// holds the change it tells of. A route validated just before the
+/// write is validated again when its task reads the message, and one
+/// validated just after already has the new answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpkiRx {
+    /// VRPs of these prefixes came into effect or went out of it. Only a
+    /// route to a prefix inside one of them can have changed state. No
+    /// prefix of a list lies inside another of that list.
+    Changed {
+        v4: Arc<[Ipv4Net]>,
+        v6: Arc<[Ipv6Net]>,
+    },
+    /// The state of any route may have changed.
+    ChangedAll,
+}
+
+/// More changed prefixes than this in one step are told as
+/// [`RpkiRx::ChangedAll`]: one walk of every route is then cheaper than
+/// a range scan for each.
+const CHANGED_ALL_ABOVE: usize = 10_000;
+
+/// What a task that validates routes holds of the RPKI task: the
+/// database to read, and where to subscribe to its changes.
+#[derive(Clone)]
+pub struct Handle {
+    pub db: Arc<RpkiDb>,
+    pub tx: UnboundedSender<Message>,
+}
+
+/// `prefixes` without those that lie inside another of them.
+fn outermost<P>(prefixes: BTreeSet<P>, contains: impl Fn(&P, &P) -> bool) -> Arc<[P]>
+where
+    P: Copy + Ord,
+{
+    // A prefix sorts before every prefix inside it (network address,
+    // then length), so the last one kept is the only one to ask.
+    let mut out: Vec<P> = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        if out.last().is_none_or(|last| !contains(last, &prefix)) {
+            out.push(prefix);
+        }
+    }
+    out.into()
+}
+
+/// The message that tells of a change to the VRPs of `prefixes`, or
+/// `None` when there are none.
+fn changed(prefixes: &BTreeSet<IpNet>) -> Option<RpkiRx> {
+    if prefixes.is_empty() {
+        return None;
+    }
+    if prefixes.len() > CHANGED_ALL_ABOVE {
+        return Some(RpkiRx::ChangedAll);
+    }
+    let mut v4 = BTreeSet::new();
+    let mut v6 = BTreeSet::new();
+    for prefix in prefixes {
+        match prefix {
+            IpNet::V4(p) => {
+                v4.insert(*p);
+            }
+            IpNet::V6(p) => {
+                v6.insert(*p);
+            }
+        }
+    }
+    Some(RpkiRx::Changed {
+        v4: outermost(v4, |a: &Ipv4Net, b| a.contains(b)),
+        v6: outermost(v6, |a: &Ipv6Net, b| a.contains(b)),
+    })
+}
 
 /// The last time the VRPs in effect changed, and by how many.
 pub struct LastChange {
@@ -27,6 +113,11 @@ pub struct Rpki {
     pub cm: ConfigChannel,
     pub show: ShowChannel,
     pub(super) show_cb: HashMap<String, ShowCallback>,
+    /// Where the tasks that validate routes subscribe.
+    pub tx: UnboundedSender<Message>,
+    rx: UnboundedReceiver<Message>,
+    /// Who is told of a change, by name: `bgp`, and a VRF's instance.
+    subscribers: BTreeMap<String, UnboundedSender<RpkiRx>>,
     /// The validation database. This task is its only writer.
     pub db: Arc<RpkiDb>,
     /// `rpki static` as configured.
@@ -40,10 +131,14 @@ pub struct Rpki {
 
 impl Rpki {
     pub fn new() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
         let mut rpki = Self {
             cm: ConfigChannel::new(),
             show: ShowChannel::new(),
             show_cb: HashMap::new(),
+            tx,
+            rx,
+            subscribers: BTreeMap::new(),
             db: Arc::new(RpkiDb::default()),
             statics: StaticConfig::default(),
             statics_dirty: false,
@@ -52,6 +147,33 @@ impl Rpki {
         };
         rpki.show_build();
         rpki
+    }
+
+    /// The handle a task that validates routes is given.
+    pub fn handle(&self) -> Handle {
+        Handle {
+            db: self.db.clone(),
+            tx: self.tx.clone(),
+        }
+    }
+
+    /// One message of a task that validates routes.
+    pub fn process_msg(&mut self, msg: Message) {
+        match msg {
+            Message::Subscribe { who, tx } => {
+                // Whatever it validated so far was against a table this
+                // task may have changed since.
+                let _ = tx.send(RpkiRx::ChangedAll);
+                self.subscribers.insert(who, tx);
+            }
+        }
+    }
+
+    /// Tell every subscriber of a change the database now holds. One
+    /// whose task has ended is forgotten.
+    fn notify(&mut self, msg: RpkiRx) {
+        self.subscribers
+            .retain(|_, tx| tx.send(msg.clone()).is_ok());
     }
 
     /// One message of the configuration manager. The lines of a commit
@@ -85,16 +207,34 @@ impl Rpki {
         for line in refused {
             tracing::warn!("{line}; not installed");
         }
+        self.install_statics(vrps);
+    }
+
+    /// Make `vrps` the VRPs the database holds from the static
+    /// configuration, in one write, and tell the subscribers which
+    /// prefixes' VRPs are no longer the same.
+    fn install_statics(&mut self, vrps: BTreeSet<Vrp>) {
         let (mut added, mut removed) = (0, 0);
+        // The prefixes whose VRPs in effect are no longer the same.
+        let mut prefixes = BTreeSet::new();
         {
             let mut table = self.db.write();
             for vrp in self.static_vrps.difference(&vrps) {
-                removed += usize::from(table.remove(vrp, SOURCE_STATIC));
+                if table.remove(vrp, SOURCE_STATIC) {
+                    removed += 1;
+                    prefixes.insert(vrp.prefix);
+                }
             }
             for vrp in vrps.difference(&self.static_vrps) {
-                added += usize::from(table.insert(*vrp, SOURCE_STATIC));
+                if table.insert(*vrp, SOURCE_STATIC) {
+                    added += 1;
+                    prefixes.insert(vrp.prefix);
+                }
             }
         }
+        // Before the message: a route validated between the two is
+        // validated again when its task reads the message.
+        self.db.set_source(SOURCE_STATIC, !vrps.is_empty());
         self.static_vrps = vrps;
         if added + removed > 0 {
             self.last_change = Some(LastChange {
@@ -102,6 +242,34 @@ impl Rpki {
                 added,
                 removed,
             });
+        }
+        if let Some(msg) = changed(&prefixes) {
+            self.notify(msg);
+        }
+    }
+
+    /// For the tests of the tasks that validate routes: make `vrps`
+    /// (prefix, max-length, origin AS) the static VRPs, as a commit of
+    /// `rpki static` does, after taking in what those tasks sent.
+    #[cfg(test)]
+    pub fn set_statics_for_test(&mut self, vrps: &[(&str, u8, u32)]) {
+        self.pump_for_test();
+        let vrps = vrps
+            .iter()
+            .map(|(prefix, max_len, asn)| Vrp {
+                prefix: prefix.parse().unwrap(),
+                max_len: *max_len,
+                asn: *asn,
+            })
+            .collect();
+        self.install_statics(vrps);
+    }
+
+    /// Take in every message the tasks that validate routes have sent.
+    #[cfg(test)]
+    pub fn pump_for_test(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.process_msg(msg);
         }
     }
 
@@ -132,6 +300,9 @@ impl Rpki {
                 }
                 Some(msg) = self.show.rx.recv() => {
                     self.process_show_msg(msg).await;
+                }
+                Some(msg) = self.rx.recv() => {
+                    self.process_msg(msg);
                 }
             }
         }
@@ -358,5 +529,223 @@ mod tests {
         commit_end(&mut rpki);
         assert_eq!(change(&rpki), None);
         assert_eq!(rpki.db.read().v4_len(), 0);
+    }
+
+    /// A subscriber on its channel, as BGP attaches itself.
+    fn subscribe(rpki: &mut Rpki, who: &str) -> tokio::sync::mpsc::UnboundedReceiver<RpkiRx> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        rpki.tx
+            .send(Message::Subscribe {
+                who: who.to_string(),
+                tx,
+            })
+            .unwrap();
+        rpki.pump_for_test();
+        rx
+    }
+
+    fn told(rx: &mut tokio::sync::mpsc::UnboundedReceiver<RpkiRx>) -> Vec<RpkiRx> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            out.push(msg);
+        }
+        out
+    }
+
+    fn changed_msg(v4: &[&str], v6: &[&str]) -> RpkiRx {
+        RpkiRx::Changed {
+            v4: v4.iter().map(|p| p.parse().unwrap()).collect(),
+            v6: v6.iter().map(|p| p.parse().unwrap()).collect(),
+        }
+    }
+
+    /// Whatever a new subscriber validated before, it validated against
+    /// a table that may have changed since: it is told to look at
+    /// everything, once.
+    #[test]
+    fn a_subscriber_is_first_told_that_anything_may_have_changed() {
+        let mut rpki = Rpki::new();
+        let mut rx = subscribe(&mut rpki, "bgp");
+        assert_eq!(told(&mut rx), [RpkiRx::ChangedAll]);
+        commit_end(&mut rpki);
+        assert_eq!(told(&mut rx), []);
+    }
+
+    /// A commit tells of the prefixes whose VRPs changed: each once,
+    /// however many of its VRPs did, and none that lies inside another
+    /// one of the list. The database holds the change by then.
+    #[test]
+    fn a_commit_tells_the_subscribers_which_prefixes_changed() {
+        let mut rpki = Rpki::new();
+        let mut rx = subscribe(&mut rpki, "bgp");
+        let mut other = subscribe(&mut rpki, "bgp vrf red");
+        told(&mut rx);
+        told(&mut other);
+
+        for (prefix, asn) in [
+            ("192.0.2.0/24", "65001"),
+            ("192.0.2.0/24", "65002"),
+            ("192.0.2.128/25", "65001"),
+            ("198.51.100.0/24", "65001"),
+            ("2001:db8::/32", "65001"),
+            ("2001:db8:1::/48", "65001"),
+        ] {
+            send(&mut rpki, line(prefix, Some(asn), None), ConfigOp::Set);
+        }
+        assert_eq!(told(&mut rx), [], "nothing before the commit ends");
+        commit_end(&mut rpki);
+        assert_eq!(state(&rpki, "192.0.2.0/24", 65002), RpkiState::Valid);
+        let want = changed_msg(&["192.0.2.0/24", "198.51.100.0/24"], &["2001:db8::/32"]);
+        assert_eq!(told(&mut rx), std::slice::from_ref(&want));
+        assert_eq!(told(&mut other), [want]);
+
+        // A commit that leaves the VRPs as they are tells nothing.
+        send(
+            &mut rpki,
+            line("192.0.2.0/24", Some("65001"), None),
+            ConfigOp::Set,
+        );
+        commit_end(&mut rpki);
+        assert_eq!(told(&mut rx), []);
+
+        // One VRP of a prefix goes, the other stays: the prefix changed.
+        send(
+            &mut rpki,
+            line("192.0.2.0/24", Some("65002"), None),
+            ConfigOp::Delete,
+        );
+        // And a prefix inside one that did not change is told by itself.
+        send(
+            &mut rpki,
+            line("2001:db8:1::/48", Some("65001"), None),
+            ConfigOp::Delete,
+        );
+        commit_end(&mut rpki);
+        assert_eq!(state(&rpki, "192.0.2.0/24", 65002), RpkiState::Invalid);
+        assert_eq!(
+            told(&mut rx),
+            [changed_msg(&["192.0.2.0/24"], &["2001:db8:1::/48"])]
+        );
+    }
+
+    /// The database says it is in use while something feeds it, and the
+    /// subscribers read that before they read of the change: a route is
+    /// not-found, without a lookup, until the first VRP is configured
+    /// and again after the last one goes.
+    #[test]
+    fn the_database_is_in_use_while_a_static_vrp_is_configured() {
+        let mut rpki = Rpki::new();
+        let mut rx = subscribe(&mut rpki, "bgp");
+        told(&mut rx);
+        let origin = OriginAs::As(65009);
+        let prefix: IpNet = "192.0.2.0/24".parse().unwrap();
+        assert!(!rpki.db.active());
+
+        // An entry that stands for no VRP does not put it in use.
+        send(&mut rpki, line("192.0.2.0/24", None, None), ConfigOp::Set);
+        commit_end(&mut rpki);
+        assert!(!rpki.db.active());
+        assert_eq!(told(&mut rx), []);
+
+        send(
+            &mut rpki,
+            line("192.0.2.0/24", Some("65001"), None),
+            ConfigOp::Set,
+        );
+        commit_end(&mut rpki);
+        assert!(rpki.db.active());
+        assert_eq!(rpki.db.validate(prefix, origin), RpkiState::Invalid);
+        assert_eq!(told(&mut rx), [changed_msg(&["192.0.2.0/24"], &[])]);
+
+        send(
+            &mut rpki,
+            line("192.0.2.0/24", Some("65001"), None),
+            ConfigOp::Delete,
+        );
+        commit_end(&mut rpki);
+        assert!(!rpki.db.active());
+        assert_eq!(rpki.db.validate(prefix, origin), RpkiState::NotFound);
+        assert_eq!(told(&mut rx), [changed_msg(&["192.0.2.0/24"], &[])]);
+    }
+
+    /// A subscriber whose task has ended is dropped at the next change;
+    /// one that subscribes again under its name takes its own place.
+    #[test]
+    fn a_subscriber_that_is_gone_is_forgotten() {
+        let mut rpki = Rpki::new();
+        let gone = subscribe(&mut rpki, "bgp");
+        let mut stays = subscribe(&mut rpki, "bgp vrf red");
+        assert_eq!(rpki.subscribers.len(), 2);
+        drop(gone);
+        send(
+            &mut rpki,
+            line("192.0.2.0/24", Some("65001"), None),
+            ConfigOp::Set,
+        );
+        commit_end(&mut rpki);
+        assert_eq!(rpki.subscribers.keys().collect::<Vec<_>>(), ["bgp vrf red"]);
+        assert_eq!(told(&mut stays).len(), 2);
+
+        let mut again = subscribe(&mut rpki, "bgp vrf red");
+        assert_eq!(rpki.subscribers.len(), 1);
+        send(
+            &mut rpki,
+            line("192.0.2.0/24", Some("65001"), None),
+            ConfigOp::Delete,
+        );
+        commit_end(&mut rpki);
+        assert_eq!(told(&mut stays), [], "its channel was replaced");
+        assert_eq!(
+            told(&mut again),
+            [RpkiRx::ChangedAll, changed_msg(&["192.0.2.0/24"], &[])]
+        );
+    }
+
+    /// No prefixes, no message; more than a subscriber should be handed
+    /// one by one, and it is told to look at everything.
+    #[test]
+    fn a_change_too_large_to_list_is_everything() {
+        assert_eq!(changed(&BTreeSet::new()), None);
+        let hosts = |n: u32| -> BTreeSet<IpNet> {
+            (0..n)
+                .map(|i| {
+                    IpNet::V4(Ipv4Net::new(std::net::Ipv4Addr::from(0x0a00_0000 + i), 32).unwrap())
+                })
+                .collect()
+        };
+        let at = CHANGED_ALL_ABOVE as u32;
+        let Some(RpkiRx::Changed { v4, v6 }) = changed(&hosts(at)) else {
+            panic!("the limit itself is still a list");
+        };
+        assert_eq!((v4.len(), v6.len()), (CHANGED_ALL_ABOVE, 0));
+        assert_eq!(changed(&hosts(at + 1)), Some(RpkiRx::ChangedAll));
+    }
+
+    /// Of the prefixes of a change only those inside no other one are
+    /// listed, each family by itself and in order.
+    #[test]
+    fn a_prefix_inside_another_one_of_the_change_is_left_out() {
+        let prefixes: BTreeSet<IpNet> = [
+            "10.0.0.0/8",
+            "10.1.0.0/16",
+            "10.1.2.0/24",
+            "10.255.255.255/32",
+            "11.0.0.0/8",
+            "192.0.2.0/25",
+            "192.0.2.128/25",
+            "2001:db8::/32",
+            "2001:db8:ffff::/48",
+            "2001:db9::/32",
+        ]
+        .iter()
+        .map(|p| p.parse().unwrap())
+        .collect();
+        assert_eq!(
+            changed(&prefixes),
+            Some(changed_msg(
+                &["10.0.0.0/8", "11.0.0.0/8", "192.0.2.0/25", "192.0.2.128/25"],
+                &["2001:db8::/32", "2001:db9::/32"]
+            ))
+        );
     }
 }
