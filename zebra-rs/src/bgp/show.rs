@@ -86,6 +86,10 @@ pub async fn process_vrf_show(vrf: &BgpVrf, msg: DisplayRequest) {
         "/show/bgp/ipv4/longer-prefix" => show_bgp_ipv4_longer(vrf, args, msg.json),
         "/show/bgp/ipv6" => show_bgp_ipv6(vrf, args, msg.json),
         "/show/bgp/ipv6/longer-prefix" => show_bgp_ipv6_longer(vrf, args, msg.json),
+        // `show bgp vrf <name> rpki <state> [ipv4|ipv6]`: this VRF's
+        // routes in one RPKI origin validation state.
+        "/show/bgp/rpki" | "/show/bgp/rpki/ipv4" => show_bgp_rpki_ipv4(vrf, args, msg.json),
+        "/show/bgp/rpki/ipv6" => show_bgp_rpki_ipv6(vrf, args, msg.json),
         // `show bgp vrf <name> mup` — the manager strips `vrf <name>`, so
         // the per-VRF task sees `/show/bgp/mup` and renders the MUP routes
         // the global instance mirrored to it (by matching RD).
@@ -9991,6 +9995,12 @@ impl Bgp {
             .path("/show/bgp/vrf/ipv6")
             .set(show_bgp_vrf_not_running)
             .path("/show/bgp/vrf/ipv6/longer-prefix")
+            .set(show_bgp_vrf_not_running)
+            .path("/show/bgp/vrf/rpki")
+            .set(show_bgp_vrf_not_running)
+            .path("/show/bgp/vrf/rpki/ipv4")
+            .set(show_bgp_vrf_not_running)
+            .path("/show/bgp/vrf/rpki/ipv6")
             .set(show_bgp_vrf_not_running)
             .path("/show/bgp/vrf/mup")
             .set(show_bgp_vrf_not_running)

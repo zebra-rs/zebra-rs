@@ -578,7 +578,7 @@ mod tests {
     fn a_commit_tells_the_subscribers_which_prefixes_changed() {
         let mut rpki = Rpki::new();
         let mut rx = subscribe(&mut rpki, "bgp");
-        let mut other = subscribe(&mut rpki, "bgp vrf red");
+        let mut other = subscribe(&mut rpki, "bgp-vrf:red");
         told(&mut rx);
         told(&mut other);
 
@@ -674,7 +674,7 @@ mod tests {
     fn a_subscriber_that_is_gone_is_forgotten() {
         let mut rpki = Rpki::new();
         let gone = subscribe(&mut rpki, "bgp");
-        let mut stays = subscribe(&mut rpki, "bgp vrf red");
+        let mut stays = subscribe(&mut rpki, "bgp-vrf:red");
         assert_eq!(rpki.subscribers.len(), 2);
         drop(gone);
         send(
@@ -683,10 +683,10 @@ mod tests {
             ConfigOp::Set,
         );
         commit_end(&mut rpki);
-        assert_eq!(rpki.subscribers.keys().collect::<Vec<_>>(), ["bgp vrf red"]);
+        assert_eq!(rpki.subscribers.keys().collect::<Vec<_>>(), ["bgp-vrf:red"]);
         assert_eq!(told(&mut stays).len(), 2);
 
-        let mut again = subscribe(&mut rpki, "bgp vrf red");
+        let mut again = subscribe(&mut rpki, "bgp-vrf:red");
         assert_eq!(rpki.subscribers.len(), 1);
         send(
             &mut rpki,

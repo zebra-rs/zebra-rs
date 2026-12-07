@@ -8827,6 +8827,54 @@ pub(super) fn rpki_out_policy_in_use(peers: &PeerMap, afi_safi: AfiSafi) -> bool
     })
 }
 
+/// VRPs changed: bring the origin validation state of the received
+/// IPv4 and IPv6 unicast routes they cover up to date, from the
+/// Adj-RIB-In of the instance `bgp` is the view of — the default one,
+/// or a VRF's. No Route Refresh is sent (RFC 9324): every received
+/// route is kept, whatever `soft-reconfiguration inbound` says.
+///
+/// The whole walk runs in one step. A change that covers the full
+/// table costs what a change of every neighbor's inbound policy
+/// costs; spreading it over turns of the event loop comes with the
+/// RTR client, for which such changes are routine.
+///
+/// With a pool (`shards`) the IPv4 unicast answers come back through
+/// `process_shard_result`. A VRF has none.
+pub(super) fn route_rpki_changed(
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    shards: Option<&super::shard::pool::ShardPool>,
+    msg: crate::rpki::RpkiRx,
+) {
+    let (v4, v6) = match msg {
+        crate::rpki::RpkiRx::Changed { v4, v6 } => (Some(v4), Some(v6)),
+        crate::rpki::RpkiRx::ChangedAll => (None, None),
+    };
+
+    // IPv4 unicast: the shards hold the Adj-RIB-In.
+    if v4.as_ref().is_none_or(|within| !within.is_empty()) {
+        let replay_all = rpki_out_policy_in_use(peers, AfiSafi::new(Afi::Ip, Safi::Unicast));
+        match shards {
+            Some(pool) => pool.broadcast(|| ShardMsg::RpkiRevalidateV4 {
+                within: v4.clone(),
+                replay_all,
+            }),
+            None => {
+                let outs = bgp.shard.handle(ShardMsg::RpkiRevalidateV4 {
+                    within: v4,
+                    replay_all,
+                });
+                route_rpki_apply_v4(bgp, peers, None, outs);
+            }
+        }
+    }
+
+    // IPv6 unicast: main's, at every shard count.
+    if v6.as_ref().is_none_or(|within| !within.is_empty()) {
+        route_rpki_revalidate_v6(bgp, peers, v6.as_deref());
+    }
+}
+
 /// Main's half of an IPv4 unicast re-validation: act on what a shard
 /// answered a [`ShardMsg::RpkiRevalidateV4`] with.
 ///

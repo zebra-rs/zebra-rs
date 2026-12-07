@@ -1,0 +1,44 @@
+# ce2 is the CE of VRF blue: it originates three prefixes of each family
+# in AS 65002 and has no `rpki` of its own.
+interface:
+- if-name: pe1
+  ipv4:
+    address: 192.168.2.2/30
+  ipv6:
+    address: 2001:db8:62::2/64
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 10.0.2.1
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.2.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    - remote-address: 2001:db8:62::1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.2.1.0/24
+      - prefix: 10.2.2.0/24
+      - prefix: 10.2.3.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:21::/48
+      - prefix: 2001:db8:22::/48
+      - prefix: 2001:db8:23::/48
