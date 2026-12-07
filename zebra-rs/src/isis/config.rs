@@ -1046,9 +1046,6 @@ impl Default for IsisConfig {
 impl IsisConfig {
     const DEFAULT_REFRESH_TIME: u16 = 15 * 60;
     const DEFAULT_HOLD_TIME: u16 = 1200;
-    // RFC 4444 §3.1 storm-protection floor for accepting new LSP versions.
-    // 100 ms matches IOS-XR's default.
-    const DEFAULT_MIN_LSP_ARRIVAL_TIME_MS: u32 = 100;
     // IOS-XR-style SPF exponential-backoff defaults (in milliseconds).
     const DEFAULT_SPF_INITIAL_WAIT_MS: u32 = 50;
     const DEFAULT_SPF_SECONDARY_WAIT_MS: u32 = 200;
@@ -1125,9 +1122,17 @@ impl IsisConfig {
         self.hold_time.unwrap_or(Self::DEFAULT_HOLD_TIME)
     }
 
-    pub fn min_lsp_arrival_time(&self) -> u32 {
+    /// The least time, in milliseconds, between two versions of one LSP
+    /// that are both taken from a neighbour, when one is configured.
+    ///
+    /// There is none by default. A router whose LSP has just been sent
+    /// to a new neighbour builds the version that lists that neighbour
+    /// `lsp-gen-interval initial-wait` later, 50 ms by default, and a
+    /// window longer than that drops it. IOS XR, the one implementation
+    /// with such a limit for IS-IS (`min-lsp-arrivaltime`), leaves it off
+    /// until it is configured.
+    pub fn min_lsp_arrival_time(&self) -> Option<u32> {
         self.min_lsp_arrival_time
-            .unwrap_or(Self::DEFAULT_MIN_LSP_ARRIVAL_TIME_MS)
     }
 
     pub fn spf_initial_wait(&self) -> u32 {
@@ -2834,5 +2839,31 @@ mod metric_style_tests {
 
         set(&mut isis, "wide", ConfigOp::Set);
         assert_eq!(asked(&mut isis), (vec![], vec![], vec![]));
+    }
+}
+
+#[cfg(test)]
+mod min_lsp_arrival_time_tests {
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use std::collections::VecDeque;
+
+    fn configure(isis: &mut Isis, ms: &str, op: ConfigOp) {
+        let args = Args(VecDeque::from([ms.to_string()]));
+        config_min_lsp_arrival_time(isis, args, op).unwrap();
+    }
+
+    /// There is no limit until one is configured, and none again once
+    /// it is deleted.
+    #[tokio::test]
+    async fn there_is_no_limit_unless_one_is_configured() {
+        assert_eq!(IsisConfig::default().min_lsp_arrival_time(), None);
+
+        let mut isis = fresh_isis();
+        assert_eq!(isis.config.min_lsp_arrival_time(), None);
+        configure(&mut isis, "200", ConfigOp::Set);
+        assert_eq!(isis.config.min_lsp_arrival_time(), Some(200));
+        configure(&mut isis, "200", ConfigOp::Delete);
+        assert_eq!(isis.config.min_lsp_arrival_time(), None);
     }
 }
