@@ -177,7 +177,8 @@ this way; `spf-interval` already bounds what that costs in SPF runs.
 `min-lsp-arrival-time` is an optional per-LSP receive-side floor:
 once it is configured, a new version of an LSP we already have that
 arrives within the window after the last accepted version of *the
-same LSP ID* is dropped.
+same LSP ID* is ignored: not stored, not sent on to other
+neighbours, and not acknowledged.
 
 | YANG leaf | Default | Range | Units |
 |---|---|---|---|
@@ -187,9 +188,12 @@ same LSP ID* is dropped.
 harmless. A router that gains a neighbour sends it the LSP it holds
 and, `lsp-gen-interval` `initial-wait` later (50 ms by default), the
 version that lists the new neighbour: a longer window drops that
-second version. A dropped version is not asked for again at once. It
-comes back with a later database synchronisation, about ten seconds
-later on a point-to-point link, and until then the link is not used.
+second version. An ignored version comes back when it is sent
+again: five seconds later on a point-to-point link, where the
+neighbour has had no acknowledgement and retransmits it, and at the
+next CSNP of the DIS on a LAN, up to ten seconds later. Until then
+the link is not used. A window longer than five seconds ignores the
+first retransmission too.
 IOS XR, the one implementation with such a limit for IS-IS
 (`min-lsp-arrivaltime`), also leaves it off until it is configured.
 Releases up to v26.12.2 applied a window of 100 ms when the leaf was
@@ -202,7 +206,7 @@ Drop matrix:
 | First time we see this LSP ID | Accept |
 | Higher seq number, no window configured | Accept |
 | Higher seq number, outside window | Accept, refresh per-LSP timestamp |
-| Higher seq number, inside window | **Drop** (storm protection) |
+| Higher seq number, inside window | **Ignore**, no acknowledgement (storm protection) |
 | Same or smaller seq number | Drop (RFC 1195 standard rule) |
 | Self-originated LSP (insert path) | Window not consulted |
 
@@ -265,7 +269,8 @@ missing, go out in one pass.
 | Timer | Value | Configurable |
 |---|---|---|
 | LSP flooding delay | 33 ms | no |
-| LSP re-send interval | 1 s | no |
+| LSP re-send interval, LAN | 1 s | no |
+| LSP retransmission interval, point-to-point | 5 s | no |
 
 The delay is paid at every hop, on point-to-point links and LANs
 alike, so it sets how fast a change crosses the network: a router
@@ -284,6 +289,21 @@ over, if it is still marked then. One short CSNP therefore brings a
 neighbour the database at most once a second, however often it is
 repeated. A new version, or a purge, is not held back by the copy
 before it, and each circuit keeps its own interval.
+
+**Retransmission.** On a point-to-point link the neighbour
+acknowledges every LSP with a PSNP, and an LSP stays marked for the
+link until it is acknowledged. It is sent again five seconds after it
+was last sent, and every five seconds after that, until the
+acknowledgement comes or the adjacency ends: an LSP that was lost on
+the link, or whose acknowledgement was, arrives five seconds late and
+not at the next CSNP. Five seconds is ISO 10589's
+`minimumLSPTransmissionInterval`. It is also the least time between
+two sends of the same version on such a link, in the place of the
+second of a LAN.
+
+On a LAN nobody acknowledges an LSP and it is sent once. What makes
+up for a lost one there is the CSNP of the DIS: a router that sees a
+newer LSP in it than the one it holds asks for it with a PSNP.
 
 ## SPF throttle — spf-interval
 
@@ -382,7 +402,8 @@ qualifiers can be added later if a deployment needs them.
 | lsp-gen-interval secondary-wait | 5000 ms | instance |
 | lsp-gen-interval maximum-wait | 5000 ms | instance |
 | LSP flooding delay | 33 ms | fixed |
-| LSP re-send interval | 1 s | fixed |
+| LSP re-send interval, LAN | 1 s | fixed |
+| LSP retransmission interval, point-to-point | 5 s | fixed |
 
 ## Example configurations
 

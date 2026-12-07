@@ -1,0 +1,26 @@
+# v1 — the router whose LSP changes twice.
+#
+# `csnp-interval 600`: after the CSNP at the start of the adjacency there
+# is none for ten minutes, so a version that is not taken comes again
+# only if it is sent again.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.101.1/32
+- if-name: v1-v2
+  ipv4:
+    address: 192.168.101.1/30
+router:
+  isis:
+    net: 49.0101.0000.0000.0001.00
+    hostname: v1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: v1-v2
+      network-type: point-to-point
+      csnp-interval: 600
+      ipv4:
+        enabled: true

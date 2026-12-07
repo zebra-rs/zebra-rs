@@ -516,6 +516,24 @@ fn mt_id_from_wire(wire: u16) -> Option<crate::isis::config::MtId> {
     }
 }
 
+/// Whether `min-lsp-arrival-time` has this router ignore a newer
+/// version of an LSP that arrives now: a limit is configured, and the
+/// version this router holds was taken less than the limit ago.
+///
+/// There is no limit unless one is configured, and none for an LSP
+/// this router does not hold. The time is that of the version that was
+/// taken, so the versions ignored since do not extend it.
+pub fn arrives_too_soon(top: &LinkTop, level: Level, lsp_id: &IsisLspId) -> bool {
+    let Some(window_ms) = top.up_config.min_lsp_arrival_time() else {
+        return false;
+    };
+    top.lsdb
+        .get(&level)
+        .get(lsp_id)
+        .and_then(|lsa| lsa.last_received)
+        .is_some_and(|last| last.elapsed() < Duration::from_millis(window_ms as u64))
+}
+
 pub fn insert_lsp(top: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>) -> Option<Lsa> {
     let key = lsp.lsp_id;
 
@@ -540,10 +558,7 @@ pub fn insert_lsp(top: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>)
             );
             return None;
         }
-        if let Some(window_ms) = top.up_config.min_lsp_arrival_time()
-            && let Some(last) = lsa.last_received
-            && last.elapsed() < Duration::from_millis(window_ms as u64)
-        {
+        if arrives_too_soon(top, level, &lsp.lsp_id) {
             isis_database_trace!(
                 top.tracing,
                 Lsdb,

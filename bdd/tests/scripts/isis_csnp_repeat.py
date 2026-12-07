@@ -3,12 +3,15 @@
 the LSPs it sends.
 
     isis_csnp_repeat.py IFACE SYSTEM-ID COUNT INTERVAL-MS WINDOW-MS MIN MAX
+                        [START-LSP-ID END-LSP-ID]
 
 Sends COUNT level-2 CSNPs out IFACE, one every INTERVAL-MS, from
-SYSTEM-ID (written 0000.0000.0002) and from IFACE's own MAC address: the
-router of the namespace this runs in. Each CSNP covers every LSP ID and
-lists none, which tells its receiver that the sender holds nothing and
-is to be sent every LSP.
+SYSTEM-ID (written 0000.0000.0002) and from IFACE's own MAC address:
+that of the router of the namespace this runs in, whoever SYSTEM-ID
+names. Each CSNP covers every LSP ID and lists none, which tells its
+receiver that the sender holds nothing and is to be sent every LSP.
+With START-LSP-ID and END-LSP-ID (written 0000.0000.0001.00-00) it
+covers that range instead, and asks for the LSPs in it.
 
 Counts the level-2 LSPs that arrive on IFACE from the first CSNP until
 WINDOW-MS after it, and fails unless there are MIN to MAX of them: fewer
@@ -35,16 +38,23 @@ def system_id(text):
     return octets
 
 
-def csnp(source):
-    """A level-2 CSNP from `source` for the whole range of LSP IDs, with
-    no LSP entry in it."""
+def lsp_id(text):
+    octets = bytes.fromhex(text.replace(".", "").replace("-", ""))
+    if len(octets) != 8:
+        sys.exit(f"{text}: an LSP ID is eight octets")
+    return octets
+
+
+def csnp(source, start, end):
+    """A level-2 CSNP from `source` for the LSP IDs `start` to `end`,
+    with no LSP entry in it."""
     return (
         bytes([0x83, CSNP_FIXED, 1, 0, L2_CSNP, 1, 0, 0])
         + struct.pack("!H", CSNP_FIXED)  # PDU length: no TLV follows
         + source
         + bytes([0])  # circuit ID of the source
-        + bytes(8)  # Start LSP ID
-        + bytes([0xFF] * 8)  # End LSP ID
+        + start
+        + end
     )
 
 
@@ -63,14 +73,17 @@ def is_l2_lsp(frame):
 
 
 def main():
-    if len(sys.argv) != 8:
+    if len(sys.argv) not in (8, 10):
         sys.exit(__doc__)
     iface = sys.argv[1]
     source = system_id(sys.argv[2])
     count, interval_ms, window_ms, least, most = (int(arg) for arg in sys.argv[3:8])
+    start_id, end_id = bytes(8), bytes([0xFF] * 8)
+    if len(sys.argv) == 10:
+        start_id, end_id = lsp_id(sys.argv[8]), lsp_id(sys.argv[9])
     with open(f"/sys/class/net/{iface}/address") as f:
         mac = bytes.fromhex(f.read().strip().replace(":", ""))
-    frame = frame_of(mac, csnp(source))
+    frame = frame_of(mac, csnp(source, start_id, end_id))
 
     arrivals = []
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL)) as sock:
