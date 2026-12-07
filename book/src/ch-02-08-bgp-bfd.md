@@ -186,6 +186,12 @@ that link does. If it is not (eBGP between loopbacks with
 its packets follow the route to the neighbour, and the helper-backed
 features are off.
 
+A bridge without a port is such an interface too, for as long as it has
+none: it holds a loopback address as a dummy interface does, and nobody
+is on it. With its first port it is a link, and names the interface as
+any link does; the BFD session of a neighbour that is affected moves at
+once, in place.
+
 ## Instance-level defaults
 
 A `bfd {}` block directly under `router bgp` supplies defaults for **every**

@@ -407,8 +407,12 @@ Notes on the sweep:
    it does not reset the BGP session. A local address on an interface
    no neighbor can be
    on names no interface: `lo`, a dummy device and a VRF master
-   (`IFF_LOOPBACK`, or `IFF_NOARP` without `IFF_POINTOPOINT`; learned
-   from `RibRx::LinkAdd`, `ConnectedSubnets::set_loopback`). A session
+   (`IFF_LOOPBACK`, or `IFF_NOARP` without `IFF_POINTOPOINT`), and a
+   bridge without a port (`Link::has_port`; learned
+   from `RibRx::LinkAdd`, `ConnectedSubnets::set_loopback`). A bridge
+   has the flags of an Ethernet link, and its ports are not all in its
+   VRF, so the RIB counts them and announces the bridge again when it
+   gets its first port or loses its last. A session
    sourced from a loopback address rides whatever link its route
    takes: it resolves by the subnet of the peer address, and to no
    interface when the peer is on none (eBGP between loopbacks under

@@ -8855,6 +8855,87 @@ mod neighbor_group_wiring_tests {
         assert!(bfd_rx.try_recv().is_err());
     }
 
+    /// A bridge, as the RIB announces one: the flags of an Ethernet
+    /// link, and whether it has a port.
+    fn bridge_link(index: u32, name: &str, has_port: bool) -> crate::rib::Link {
+        use netlink_packet_route::link::LinkFlags;
+        crate::rib::Link {
+            flags: LinkFlags::Up | LinkFlags::LowerUp | LinkFlags::Broadcast,
+            bridge: true,
+            has_port,
+            ..named_link(index, name)
+        }
+    }
+
+    /// A bridge without a port holds a "loopback address" as a dummy
+    /// device does, and nobody is on it either: a session between such
+    /// addresses rides no single interface, and its single-hop BFD
+    /// session stays un-keyed. Keyed by the bridge when the session
+    /// established, BFD was sent to an interface with nothing behind
+    /// it, went down, and took the BGP session with it.
+    ///
+    /// With its first port the bridge is a link, and the address on it
+    /// names it as the address of any link does; without its last one
+    /// it is nobody's again. The RIB says which, and the BFD session
+    /// follows at once.
+    #[tokio::test]
+    async fn a_session_sourced_from_a_bridge_without_a_port_is_not_on_the_bridge() {
+        use crate::rib::api::RibRx;
+        const LOOPBACK: &str = "127.0.0.9"; // on ifindex 9
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        bgp.process_rib_msg(RibRx::LinkAdd(bridge_link(9, "br9", false)));
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("127.0.0.9/32", 9)));
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("10.0.3.1/24", 8)));
+        config_peer(&mut bgp, arg_words(&["10.255.0.2"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.255.0.2", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.255.0.2".parse().unwrap();
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(0), "on no connected subnet");
+        while bfd_rx.try_recv().is_ok() {}
+
+        let _far = dial_completes(&mut bgp, ip, LOOPBACK).await;
+        session_establishes(&mut bgp, ip, 65001);
+        assert_eq!(
+            bgp.peers.get(&ip).unwrap().session_ifindex,
+            None,
+            "no link to fail over with",
+        );
+        assert!(bfd_rx.try_recv().is_err(), "Established re-keys nothing");
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("192.0.2.1/24", 8)));
+        assert!(bfd_rx.try_recv().is_err(), "nor does an address event");
+
+        // The bridge gets a port, and loses it.
+        bgp.process_rib_msg(RibRx::LinkAdd(bridge_link(9, "br9", true)));
+        assert_eq!(bfd_rekey(&mut bfd_rx), (0, 9), "a link now");
+        bgp.process_rib_msg(RibRx::LinkAdd(bridge_link(9, "br9", true)));
+        assert!(bfd_rx.try_recv().is_err(), "told the same again");
+        bgp.process_rib_msg(RibRx::LinkAdd(bridge_link(9, "br9", false)));
+        assert_eq!(bfd_rekey(&mut bfd_rx), (9, 0), "nobody is on it again");
+    }
+
+    /// A neighbor on the subnet of a bridge with ports (an SVI) is on
+    /// the bridge, as it is on any link.
+    #[tokio::test]
+    async fn a_neighbor_on_a_bridge_with_a_port_is_on_the_bridge() {
+        use crate::rib::api::RibRx;
+        let (mut bgp, mut bfd_rx) = fresh_bgp_with_bfd();
+        config_global_asn(&mut bgp, arg_words(&["65000"]), ConfigOp::Set).unwrap();
+        config_bgp_bfd_enable(&mut bgp, arg_words(&["true"]), ConfigOp::Set).unwrap();
+        // Read before its port, as a bridge with a lower ifindex is.
+        bgp.process_rib_msg(RibRx::LinkAdd(bridge_link(9, "br9", false)));
+        bgp.process_rib_msg(RibRx::AddrAdd(link_addr_on("10.0.9.1/24", 9)));
+        config_peer(&mut bgp, arg_words(&["10.0.9.2"]), ConfigOp::Set).unwrap();
+        config_remote_as(&mut bgp, arg_words(&["10.0.9.2", "65001"]), ConfigOp::Set).unwrap();
+        let ip: IpAddr = "10.0.9.2".parse().unwrap();
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(0), "nobody is on it yet");
+        while bfd_rx.try_recv().is_ok() {}
+
+        bgp.process_rib_msg(RibRx::LinkAdd(bridge_link(9, "br9", true)));
+        assert_eq!(bfd_rekey(&mut bfd_rx), (0, 9));
+        assert_eq!(bfd_key_ifindex(&bgp, ip), Some(9));
+    }
+
     /// The fast-external-failover fallback for an unpinned peer must
     /// match the link, not the interface a failed connection was
     /// sourced from.
@@ -10576,6 +10657,7 @@ mod neighbor_group_wiring_tests {
             vni: None,
             vrf_table: None,
             bridge: false,
+            has_port: false,
             vxlan_local: None,
             vxlan_metadata: None,
             parent: None,
@@ -10615,6 +10697,7 @@ mod neighbor_group_wiring_tests {
             vni: None,
             vrf_table: None,
             bridge: false,
+            has_port: false,
             vxlan_local: None,
             vxlan_metadata: None,
             parent: None,
@@ -14807,6 +14890,7 @@ mod es_linkadd_resync_tests {
             vni: None,
             vrf_table: None,
             bridge: false,
+            has_port: false,
             vxlan_local: None,
             vxlan_metadata: None,
             parent: None,

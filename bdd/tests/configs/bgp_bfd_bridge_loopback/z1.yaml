@@ -1,0 +1,41 @@
+# z1: eBGP to the neighbor's loopback address (10.255.0.2), sourced from
+# our own (10.255.0.1), across the shared L2 link 10.0.0.0/24
+# (step-assigned to the veth). The loopback address is on `lo1`, a bridge
+# without a port, which the feature creates before the daemon starts.
+# `disable-connected-check` lets the TTL-1 session up, and `bfd` puts a
+# single-hop BFD session beside it. Neither address is on the link, and
+# nobody is on the bridge: the BFD session belongs to no interface.
+interface:
+- if-name: lo1
+  ipv4:
+    address: 10.255.0.1/32
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.255.0.2/32
+        nexthop:
+        - address: 10.0.0.2
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.255.0.1
+    timer:
+      adv-interval:
+        ibgp: 1
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.255.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+      update-source: 10.255.0.1
+      disable-connected-check: {}
+      bfd:
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.1.1/32
