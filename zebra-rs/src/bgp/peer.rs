@@ -3411,6 +3411,25 @@ pub fn fsm_holdtimer_expires(peer: &mut Peer) -> State {
         {
             return peer.state;
         }
+        // A conn the neighbor opened is parked, and its OPEN is held:
+        // it lost §6.8 to this one for as long as this one could still
+        // speak (`process_open`). It has not, and this is where the
+        // wait for it ends: Hold Timer Expired goes out on it, it is
+        // closed, and the session goes on over the parked conn, as it
+        // does when this one fails (`fsm_conn_fail`). Idle dropped both:
+        // the neighbor saw the conn it had opened, and completed its
+        // half of the handshake on, closed with no NOTIFICATION, and a
+        // neighbor that never answers on the conns we open, but opens
+        // its own, was dropped at every expiry and never established.
+        if let Some(collision) = peer.collision.take_if(|collision| collision.open.is_some()) {
+            bgp_fsm_trace!(
+                peer,
+                secs = timer::OPEN_SENT_HOLD_TIME,
+                "bgp: no OPEN from the neighbor within the OpenSent hold time — closing the connection, the session goes on over the one the neighbor opened",
+            );
+            close_primary(peer, NotifyCode::HoldTimerExpired, 0);
+            return fall_back_to_collision(peer, collision);
+        }
         // RFC 4271 §8.2.2, OpenSent HoldTimer_Expires: NOTIFICATION,
         // drop the connection, Idle. The idle hold timer redials.
         bgp_fsm_trace!(
@@ -6322,6 +6341,147 @@ mod fsm_idle_hold_tests {
         assert!(peer.collision.as_ref().unwrap().open.is_some());
         assert_eq!(peer.primary_conn_id, Some(primary_id));
         assert!(notifications_on(&mut parked_rx).is_empty());
+    }
+
+    /// Our dial in OpenSent on a conn whose NOTIFICATIONs the test can
+    /// read, its hold timer `ms` from expiry, and a conn parked beside
+    /// it. Returns the peer, the two conn ids (primary, parked) and what
+    /// is queued on each conn.
+    #[allow(clippy::type_complexity)]
+    fn silent_primary_with_parked_conn(
+        ms: u64,
+    ) -> (
+        Peer,
+        ConnId,
+        ConnId,
+        UnboundedReceiver<BytesMut>,
+        UnboundedReceiver<BytesMut>,
+    ) {
+        let (mut peer, primary_id, collision_id) = peer_with_collision();
+        let (packet_tx, primary_rx) = mpsc::unbounded_channel::<BytesMut>();
+        peer.packet_tx = Some(packet_tx);
+        peer.timer.hold_timer = Some(timer::start_hold_timer_ms(&peer, ms));
+        let (collision, parked_rx) = readable_collision_conn(collision_id);
+        peer.collision = Some(collision);
+        (peer, primary_id, collision_id, primary_rx, parked_rx)
+    }
+
+    /// The message types queued on a conn, in order.
+    fn types_on(rx: &mut UnboundedReceiver<BytesMut>) -> Vec<u8> {
+        let mut seen = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            seen.push(bytes[18]);
+        }
+        seen
+    }
+
+    /// Our dial is up and the remote never speaks on it; the remote's
+    /// own dial is parked, and its OPEN came. That conn loses §6.8 to
+    /// ours and was kept with its OPEN for the day ours dies. The hold
+    /// timer of OpenSent is that day: Hold Timer Expired goes out on
+    /// our dial, which is closed, and the session goes on over the
+    /// parked conn, whose OPEN is answered now.
+    ///
+    /// It used to go to Idle, where both conns are dropped: the remote,
+    /// waiting in OpenConfirm on a conn that worked, saw it closed with
+    /// no NOTIFICATION, and the session started over with a redial.
+    #[tokio::test]
+    async fn a_silent_primary_leaves_the_session_to_a_parked_conn_that_sent_its_open() {
+        let (mut peer, _primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(1);
+        let remote_id = Ipv4Addr::new(1, 1, 1, 1); // lower: our dial wins
+        peer.state = fsm_next_state(
+            &mut peer,
+            Event::BGPOpen(collision_id, open_with_id(remote_id)),
+        )
+        .0;
+        assert_eq!(peer.state, State::OpenSent, "held, our dial may yet speak");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HoldTimerExpires);
+
+        assert_eq!(next, State::OpenConfirm);
+        assert_eq!(peer.primary_conn_id, Some(collision_id));
+        assert_eq!(peer.primary_role, Some(Role::Passive));
+        assert!(peer.collision.is_none());
+        assert_eq!(peer.remote_id, remote_id, "the held OPEN is processed");
+        assert_eq!(notifications_on(&mut primary_rx), vec![HOLD_TIMER_EXPIRED]);
+        assert_eq!(
+            types_on(&mut parked_rx),
+            vec![BgpType::Keepalive as u8],
+            "the OPEN is answered, and nothing else is said on that conn",
+        );
+        // The hold timer the OPEN negotiated, not the one that expired.
+        assert_eq!(
+            peer.timer.hold_timer.as_ref().map(Timer::duration_sec),
+            Some(u64::from(peer.param.hold_time)),
+        );
+        assert!(peer.timer.keepalive.is_some());
+        // The remote's KEEPALIVE, which is still to come, completes it.
+        peer.state = next;
+        let (next, _) = fsm_next_state(&mut peer, Event::KeepAliveMsg(collision_id));
+        assert_eq!(next, State::Established);
+    }
+
+    /// The remote, in OpenConfirm on its own dial, has sent its
+    /// KEEPALIVE there as well, and that one is held with the OPEN: the
+    /// handshake is complete the moment the session goes over.
+    #[tokio::test]
+    async fn a_silent_primary_leaves_an_established_session_to_a_parked_conn_in_open_confirm() {
+        let (mut peer, _primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(1);
+        let open = open_with_id(Ipv4Addr::new(1, 1, 1, 1));
+        peer.state = fsm_next_state(&mut peer, Event::BGPOpen(collision_id, open)).0;
+        peer.state = fsm_next_state(&mut peer, Event::KeepAliveMsg(collision_id)).0;
+        assert_eq!(peer.state, State::OpenSent);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HoldTimerExpires);
+
+        assert_eq!(next, State::Established);
+        assert_eq!(peer.primary_conn_id, Some(collision_id));
+        assert_eq!(notifications_on(&mut primary_rx), vec![HOLD_TIMER_EXPIRED]);
+        assert_eq!(types_on(&mut parked_rx), vec![BgpType::Keepalive as u8]);
+    }
+
+    /// A parked conn that is silent too is no session to go on with:
+    /// the expiry ends the wait as it does with nothing parked. Hold
+    /// Timer Expired goes out on our dial, and Idle drops both conns.
+    #[tokio::test]
+    async fn a_silent_primary_and_a_silent_parked_conn_go_to_idle() {
+        let (mut peer, primary_id, _collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(1);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HoldTimerExpires);
+
+        assert_eq!(next, State::Idle);
+        assert_eq!(peer.primary_conn_id, Some(primary_id), "not promoted");
+        assert_eq!(notifications_on(&mut primary_rx), vec![HOLD_TIMER_EXPIRED]);
+        peer.state = next;
+        timer::update_timers(&mut peer);
+        assert!(peer.collision.is_none());
+        assert!(peer.primary_conn_id.is_none());
+        assert!(types_on(&mut parked_rx).is_empty());
+    }
+
+    /// An expiry queued by the timer of an earlier connection finds a
+    /// timer with time left, and ends nothing: not the wait, and not
+    /// the primary in favour of a parked conn that sent its OPEN.
+    #[tokio::test]
+    async fn a_stale_expiry_does_not_hand_the_session_to_the_parked_conn() {
+        let (mut peer, primary_id, collision_id, mut primary_rx, mut parked_rx) =
+            silent_primary_with_parked_conn(60_000);
+        let open = open_with_id(Ipv4Addr::new(1, 1, 1, 1));
+        peer.state = fsm_next_state(&mut peer, Event::BGPOpen(collision_id, open)).0;
+
+        let (next, _) = fsm_next_state(&mut peer, Event::HoldTimerExpires);
+
+        assert_eq!(next, State::OpenSent);
+        assert_eq!(peer.primary_conn_id, Some(primary_id));
+        assert!(peer.collision.as_ref().unwrap().open.is_some());
+        assert!(types_on(&mut primary_rx).is_empty());
+        assert!(types_on(&mut parked_rx).is_empty());
     }
 
     /// A conn the remote opens while our dial is in OpenSent is parked,
