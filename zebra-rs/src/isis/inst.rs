@@ -5843,7 +5843,13 @@ mod flex_algo_graph_tests {
                 }
             })
             .collect();
-        for (sys, originated, edges) in [(own, true, entries), (peer, false, vec![])] {
+        // The peer lists us back: a link is one when both ends report it.
+        let back = IsisTlvExtIsReachEntry {
+            neighbor_id: IsisNeighborId::from_sys_id(&own, 0),
+            metric: 10,
+            subs: Vec::new(),
+        };
+        for (sys, originated, edges) in [(own, true, entries), (peer, false, vec![back])] {
             let lsp = IsisLsp {
                 lsp_id: IsisLspId::new(sys, 0, 0),
                 hold_time: 1200,
@@ -5941,7 +5947,13 @@ mod flex_algo_graph_tests {
                 subs: delay.into_iter().collect(),
             })],
         };
-        for (sys, originated, edges) in [(own, true, vec![entry]), (peer, false, vec![])] {
+        // The peer lists us back: a link is one when both ends report it.
+        let back = IsisTlvExtIsReachEntry {
+            neighbor_id: IsisNeighborId::from_sys_id(&own, 0),
+            metric: 10,
+            subs: Vec::new(),
+        };
+        for (sys, originated, edges) in [(own, true, vec![entry]), (peer, false, vec![back])] {
             let lsp = IsisLsp {
                 lsp_id: IsisLspId::new(sys, 0, 0),
                 hold_time: 1200,

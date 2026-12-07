@@ -1,0 +1,30 @@
+# w3 — reaches w1 through w2 at 35, or over its own link to w1 at 110.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.93.3/32
+- if-name: w3-w2
+  ipv4:
+    address: 192.168.93.6/30
+- if-name: w3-w1
+  ipv4:
+    address: 192.168.93.10/30
+router:
+  isis:
+    net: 49.0093.0000.0000.0003.00
+    hostname: w3
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: w3-w2
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true
+    - if-name: w3-w1
+      network-type: point-to-point
+      metric: 100
+      ipv4:
+        enabled: true

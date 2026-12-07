@@ -1,0 +1,32 @@
+# w2 — holds the adjacency to w1 for as long as w1's Hellos asked, 300 s.
+# The link to w1 costs 15 at both ends, a metric no other link has: an
+# entry "0000.0000.0001.00, Metric: 15" in the database is w2 listing w1.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.93.2/32
+- if-name: w2-w1
+  ipv4:
+    address: 192.168.93.2/30
+- if-name: w2-w3
+  ipv4:
+    address: 192.168.93.5/30
+router:
+  isis:
+    net: 49.0093.0000.0000.0002.00
+    hostname: w2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: w2-w1
+      network-type: point-to-point
+      metric: 15
+      ipv4:
+        enabled: true
+    - if-name: w2-w3
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true
