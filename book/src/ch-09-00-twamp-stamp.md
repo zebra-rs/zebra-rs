@@ -353,7 +353,10 @@ and the MT IS Reach TLV 222 when multi-topology is enabled). TLV 22 is
 a wide-metric TLV: a router whose
 [`metric-style`](ch-07-14-isis-metric-style.md) sends narrow metrics
 alone (`narrow`, `narrow-transition`) sends none, and advertises the
-measurements only in TLV 222, with multi-topology.
+measurements only in TLV 222, with multi-topology. Where a link's
+measurements or configured values are advertised in neither,
+`show isis summary` says so: its metric-style warning lists
+`interface te-metric`.
 
 | Sub-TLV | Code | RFC |
 |---|---|---|

@@ -26,6 +26,11 @@ Feature: IS-IS with narrow metrics (metric-style narrow)
   - Segment Routing and TI-LFA need the wide TLVs. Configured with
     narrow metrics they are accepted, and `show isis summary` says they
     are not advertised.
+  - A link's delay is a sub-TLV of the neighbour's entry in TLV 22, so
+    it is not advertised either, and the summary says that too. With
+    the IPv6 topology of multi-topology the link has an entry in TLV
+    222 as well, under every style: the delay is in it, and the summary
+    stops naming it.
   - n1's one neighbour is on a point-to-point circuit, which holds no
     DIS election: `show isis interface detail` counts it all the same.
 
@@ -93,6 +98,18 @@ Feature: IS-IS with narrow metrics (metric-style narrow)
     And I apply command "set router isis fast-reroute ti-lfa" in namespace "n1"
     Then show command "show isis summary" in namespace "n1" should eventually contain "Warning: configured, and not advertised under metric-style narrow: segment-routing mpls, fast-reroute ti-lfa"
     And ping from "n1" to "10.0.90.3" should eventually succeed
+
+  # Last before the teardown: multi-topology on n1 alone moves its IPv6
+  # prefixes to a topology n2 and n3 are not in.
+  Scenario: A link's delay with narrow metrics is warned about, until TLV 222 carries it
+    Given the test topology exists
+    When I apply command "set router isis interface n1-n2 te-metric unidirectional-delay 2000" in namespace "n1"
+    Then show command "show isis summary" in namespace "n1" should eventually contain "Warning: configured, and not advertised under metric-style narrow: segment-routing mpls, fast-reroute ti-lfa, interface te-metric"
+    When I apply command "set router isis multi-topology ipv6-unicast" in namespace "n1"
+    Then show command "show isis database detail" in namespace "n1" should eventually contain "Unidirectional Link Delay: 2000 us"
+    And show command "show isis database detail" in namespace "n1" should not contain "Extended IS Reachability"
+    And show command "show isis summary" in namespace "n1" should eventually not contain "interface te-metric"
+    And show command "show isis summary" in namespace "n1" should contain "Warning: configured, and not advertised under metric-style narrow: segment-routing mpls, fast-reroute ti-lfa"
 
   Scenario: Teardown topology
     Given the test topology exists
