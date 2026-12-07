@@ -1,0 +1,27 @@
+router:
+  bgp:
+    global:
+      as: 65030
+      router-id: 192.168.33.1
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    # The scripted speaker on h1 never listens on 179. Passive parks the
+    # peer in Active, so its connect is always accepted.
+    - remote-address: 192.168.33.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65031
+      transport:
+        passive-mode: true
+    - remote-address: 192.168.33.4
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65033
