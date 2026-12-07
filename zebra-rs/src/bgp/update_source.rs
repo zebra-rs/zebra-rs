@@ -285,6 +285,7 @@ pub(crate) fn test_link(index: u32, name: &str) -> crate::rib::Link {
         vni: None,
         vrf_table: None,
         bridge: false,
+        has_port: false,
         vxlan_local: None,
         vxlan_metadata: None,
         parent: None,
@@ -535,6 +536,30 @@ mod tests {
         vrf.rib_event(&link_add(7, "ce1"));
         vrf.rib_event(&RibRx::AddrAdd(addr("192.0.2.3/24", 7)));
         assert_eq!(vrf.subnets().ifindex_for(ce), Some(7));
+    }
+
+    /// A bridge of the VRF is a link while it has a port. Its ports are
+    /// not this VRF's links and are never reported here: the bridge's
+    /// own announcement says whether it has one.
+    #[test]
+    fn a_bridge_of_the_vrf_is_a_link_while_it_has_a_port() {
+        use netlink_packet_route::link::LinkFlags;
+        let ce = ip("192.0.2.2");
+        let bridge = |has_port: bool| {
+            let mut bridge = test_link(6, "br-cust");
+            bridge.flags = LinkFlags::Up | LinkFlags::LowerUp | LinkFlags::Broadcast;
+            bridge.bridge = true;
+            bridge.has_port = has_port;
+            RibRx::LinkAdd(bridge)
+        };
+        let mut vrf = SourceInterfaces::default();
+        vrf.rib_event(&bridge(false));
+        vrf.rib_event(&RibRx::AddrAdd(addr("192.0.2.1/24", 6)));
+        assert_eq!(vrf.subnets().ifindex_for(ce), None, "nobody is on it");
+        vrf.rib_event(&bridge(true));
+        assert_eq!(vrf.subnets().ifindex_for(ce), Some(6), "an SVI");
+        vrf.rib_event(&bridge(false));
+        assert_eq!(vrf.subnets().ifindex_for(ce), None);
     }
 
     /// An ifindex that changes its name, and a name that changes its

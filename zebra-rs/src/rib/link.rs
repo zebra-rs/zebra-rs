@@ -74,6 +74,15 @@ pub struct Link {
     /// bridge ⇒ L2 port in the bridge's flood domain, VRF ⇒ routed port.
     #[serde(skip)]
     pub bridge: bool,
+    /// This bridge has a port: some link's `master` is this device.
+    /// False on every link that is not a bridge. The RIB keeps it
+    /// ([`Rib::bridge_ports_reread`]), and announces the bridge again
+    /// when it changes: a subscriber is sent the links of its own VRF
+    /// only, and the ports of a bridge in a VRF are not among them, so
+    /// it cannot count them itself. A bridge without a port is an
+    /// interface no neighbor can be on ([`Self::is_loopback_like`]).
+    #[serde(skip)]
+    pub has_port: bool,
     /// Lower-device ifindex from `IFLA_LINK` on stacked devices — for
     /// an 802.1Q sub-interface, the interface the VLAN rides on. None
     /// for top-level links. Not the same as `master` (enslavement).
@@ -114,6 +123,7 @@ impl Link {
             vxlan_metadata: link.vxlan_metadata,
             vrf_table: link.vrf_table,
             bridge: link.bridge,
+            has_port: false,
             parent: link.parent,
             vlan_id: link.vlan_id,
             mtu_error: None,
@@ -128,9 +138,14 @@ impl Link {
         self.flags.is_loopback()
     }
 
-    /// No neighbor can be on this link ([`LinkFlagsExt::is_loopback_like`]).
+    /// No neighbor can be on this link: its flags say so
+    /// ([`LinkFlagsExt::is_loopback_like`]: `lo`, a dummy device, a VRF
+    /// master), or it is a bridge without a port. Such a bridge has the
+    /// flags of an Ethernet link and carrier, and holds an address as a
+    /// dummy device does; what is sent to it goes nowhere. With its
+    /// first port it is a link again.
     pub fn is_loopback_like(&self) -> bool {
-        self.flags.is_loopback_like()
+        self.flags.is_loopback_like() || (self.bridge && !self.has_port)
     }
 }
 
@@ -1131,6 +1146,10 @@ impl Rib {
             }
         } else {
             let mut link = Link::from(fib_link);
+            // A bridge read after its ports: the kernel lists links by
+            // ifindex at startup, and a port may be older than its
+            // bridge. The other order is taken below.
+            link.has_port = link.bridge && bridge_has_port(&self.links, link.index);
             // `show interface` reports whether the link accepts MPLS
             // packets; it used to say `disabled` on every link.
             link.label = sysctl_mpls_enable(&link.name).is_ok();
@@ -1292,6 +1311,14 @@ impl Rib {
                 // Re-announce the updated link as an upsert.
                 self.api_link_add_vrf(&link, now_vrf_id);
             }
+        }
+
+        // The bridge this link joined has a port now, and the one it
+        // left may have none: whether a neighbor can be on either
+        // changed with that (`Link::is_loopback_like`). A link that
+        // appears as a port had no master before.
+        if prev_master != now_master {
+            self.bridge_ports_reread([prev_master, now_master]);
         }
 
         // Reconcile FIB's VNI→ifindex map across (prev_vni → now_vni)
@@ -1526,6 +1553,8 @@ impl Rib {
         if let Some(link) = removed {
             self.sid_device_link_event(&link.name).await;
         }
+        // The bridge it was a port of may have none now.
+        self.bridge_ports_reread([master]);
         // Re-publish AFTER the removal so the surviving ports are read
         // against a table this link is already out of: deleting the
         // bridge's VXLAN is exactly how they lose an EVI, and reading
@@ -1533,6 +1562,32 @@ impl Rib {
         // deleted link is published as well, since its own membership is
         // now empty.
         self.publish_l2_evis([master], oslink.index);
+    }
+
+    /// Read again whether each of `bridges` has a port
+    /// ([`Link::has_port`]), from the current link table, and announce
+    /// a bridge whose answer changed to the subscribers of its VRF
+    /// again: `RibRx::LinkAdd` is an upsert, and the bridge's ports are
+    /// not all theirs to see.
+    ///
+    /// Called when a link's `master` may have changed: a link appeared,
+    /// moved between masters, or was deleted. A master that is not a
+    /// bridge (a VRF device), or is not known yet, is passed over; a
+    /// bridge that appears after its ports reads them itself
+    /// ([`Self::link_add`]).
+    fn bridge_ports_reread(&mut self, bridges: impl IntoIterator<Item = Option<u32>>) {
+        for bridge in bridges.into_iter().flatten() {
+            let has_port = bridge_has_port(&self.links, bridge);
+            let Some(link) = self.links.get_mut(&bridge) else {
+                continue;
+            };
+            if !link.bridge || link.has_port == has_port {
+                continue;
+            }
+            link.has_port = has_port;
+            let link = link.clone();
+            self.api_link_add(&link);
+        }
     }
 
     /// Publish [`RibRx::L2PortEvis`] for `port` and for every port of
@@ -2636,6 +2691,7 @@ mod tests {
             vni: None,
             vrf_table: None,
             bridge: false,
+            has_port: false,
             vxlan_local: None,
             vxlan_metadata: None,
             parent: None,
@@ -3359,6 +3415,12 @@ pub fn port_evis(links: &BTreeMap<u32, Link>, port: u32) -> BTreeSet<u32> {
         .collect()
 }
 
+/// Whether any link is enslaved to `bridge`. Index 0 is "no link" and
+/// has no port.
+pub fn bridge_has_port(links: &BTreeMap<u32, Link>, bridge: u32) -> bool {
+    bridge != 0 && links.values().any(|link| link.master == Some(bridge))
+}
+
 /// Every port enslaved to `bridge`, including its VXLAN slaves. Used to
 /// re-publish membership for a whole bridge when anything about it moves,
 /// since one VXLAN change alters the EVI set of every port on it.
@@ -3396,6 +3458,7 @@ mod l2_port_evi_tests {
             vxlan_metadata: None,
             vrf_table: None,
             bridge: master.is_none(),
+            has_port: false,
             parent: None,
             vlan_id: None,
             mtu_error: None,
@@ -3506,5 +3569,217 @@ mod l2_port_evi_tests {
         let mut ports = bridge_ports(&t, 10);
         ports.sort();
         assert_eq!(ports, vec![11, 12]);
+    }
+}
+
+/// Whether a bridge has a port ([`Link::has_port`]), through the
+/// kernel's link events ([`Rib::link_add`], [`Rib::link_delete`]), and
+/// what the subscribers of the bridge's VRF are told of it.
+#[cfg(test)]
+mod bridge_port_tests {
+    use super::*;
+    use crate::rib::api::RibRx;
+    use crate::rib::client::ProtoId;
+    use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+    // `link_add` sets the sysctls of a new link by its name and brings a
+    // link that is down up by its ifindex, in the kernel the test runs
+    // on. So: names and ifindexes no host has, and every link up.
+    const BR: u32 = 0x7fff_0010;
+    const BR2: u32 = 0x7fff_0011;
+    const P1: u32 = 0x7fff_0021;
+    const P2: u32 = 0x7fff_0022;
+    const VRF: u32 = 0x7fff_0030;
+
+    fn fib(index: u32, name: &str, master: Option<u32>) -> FibLink {
+        FibLink {
+            index,
+            name: name.to_string(),
+            flags: LinkFlags::Up | LinkFlags::LowerUp | LinkFlags::Broadcast | LinkFlags::Multicast,
+            mtu: 1500,
+            master,
+            ..Default::default()
+        }
+    }
+
+    fn bridge(index: u32, name: &str, master: Option<u32>) -> FibLink {
+        FibLink {
+            bridge: true,
+            ..fib(index, name, master)
+        }
+    }
+
+    /// A RIB with one subscriber in VRF `vrf_id`.
+    fn subscribe(rib: &mut Rib, id: u32, vrf_id: u32) -> UnboundedReceiver<RibRx> {
+        let (tx, rx) = unbounded_channel();
+        rib.client_registry
+            .register_with_id(ProtoId::from_raw(id), "bgp", tx, vrf_id, false);
+        rx
+    }
+
+    /// Each announcement of link `ifindex` since the last call: whether
+    /// it said that no neighbor can be on the link.
+    fn told(rx: &mut UnboundedReceiver<RibRx>, ifindex: u32) -> Vec<bool> {
+        let mut told = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let RibRx::LinkAdd(link) = msg
+                && link.index == ifindex
+            {
+                told.push(link.is_loopback_like());
+            }
+        }
+        told
+    }
+
+    /// A bridge is a link from its first port to its last, and an
+    /// interface nobody is on before and after. Its subscribers are
+    /// told when that changes, and not otherwise.
+    #[tokio::test]
+    async fn a_bridge_is_a_link_while_it_has_a_port() {
+        let mut rib = Rib::new(false).expect("rib");
+        let mut rx = subscribe(&mut rib, 0, 0);
+        rib.link_add(bridge(BR, "zzbr0", None)).await;
+        assert_eq!(told(&mut rx, BR), [true], "a new bridge has no port");
+
+        // A link of its own, then a port of the bridge.
+        rib.link_add(fib(P1, "zzp1", None)).await;
+        assert_eq!(told(&mut rx, BR), [] as [bool; 0]);
+        rib.link_add(fib(P1, "zzp1", Some(BR))).await;
+        assert_eq!(told(&mut rx, BR), [false], "the first port");
+        assert!(rib.links[&BR].has_port);
+
+        // A second one, which appears as a port already.
+        rib.link_add(fib(P2, "zzp2", Some(BR))).await;
+        assert_eq!(told(&mut rx, BR), [] as [bool; 0], "it had one");
+
+        // One leaves and one is left; that one is deleted.
+        rib.link_add(fib(P1, "zzp1", None)).await;
+        assert_eq!(told(&mut rx, BR), [] as [bool; 0], "one is left");
+        assert!(rib.links[&BR].has_port);
+        rib.link_delete(fib(P2, "zzp2", Some(BR))).await;
+        assert_eq!(told(&mut rx, BR), [true], "the last port is gone");
+        assert!(!rib.links[&BR].has_port);
+    }
+
+    /// A link that appears as a port is the bridge's first port, and a
+    /// port that moves to another bridge leaves the one and joins the
+    /// other.
+    #[tokio::test]
+    async fn a_port_counts_for_the_bridge_it_is_in() {
+        let mut rib = Rib::new(false).expect("rib");
+        let mut rx = subscribe(&mut rib, 0, 0);
+        rib.link_add(bridge(BR, "zzbr0", None)).await;
+        rib.link_add(bridge(BR2, "zzbr1", None)).await;
+        assert_eq!(told(&mut rx, BR), [true]);
+
+        rib.link_add(fib(P1, "zzp1", Some(BR))).await;
+        assert!(rib.links[&BR].has_port && !rib.links[&BR2].has_port);
+        while rx.try_recv().is_ok() {}
+
+        rib.link_add(fib(P1, "zzp1", Some(BR2))).await;
+        assert!(!rib.links[&BR].has_port && rib.links[&BR2].has_port);
+        let mut bridges = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            if let RibRx::LinkAdd(link) = msg
+                && link.bridge
+            {
+                bridges.push((link.index, link.is_loopback_like()));
+            }
+        }
+        assert_eq!(bridges, [(BR, true), (BR2, false)]);
+    }
+
+    /// At startup the kernel lists links by ifindex, and a port may be
+    /// older than its bridge: the bridge has it when it is read, and is
+    /// announced once, as a link.
+    #[tokio::test]
+    async fn a_bridge_read_after_its_port_has_it() {
+        let mut rib = Rib::new(false).expect("rib");
+        let mut rx = subscribe(&mut rib, 0, 0);
+        rib.link_add(fib(P1, "zzp1", Some(BR))).await;
+        rib.link_add(bridge(BR, "zzbr0", None)).await;
+        assert_eq!(told(&mut rx, BR), [false]);
+        assert!(rib.links[&BR].has_port);
+
+        // A master that is no bridge, read after its member, has none.
+        rib.link_add(fib(P2, "zzp2", Some(VRF))).await;
+        rib.link_add(fib(VRF, "zzvrf", None)).await;
+        assert!(!rib.links[&VRF].has_port);
+    }
+
+    /// A bridge in a VRF: its ports are in no VRF, so the subscribers of
+    /// the VRF are never sent them, and are told by the bridge's own
+    /// announcement. A VRF device is a master too and no bridge:
+    /// nothing is said of it when a link joins it.
+    #[tokio::test]
+    async fn a_bridge_in_a_vrf_is_announced_to_the_vrf() {
+        let mut rib = Rib::new(false).expect("rib");
+        rib.vrfs.insert(
+            "zzvrf".to_string(),
+            crate::rib::Vrf {
+                name: "zzvrf".to_string(),
+                table_id: 100,
+                ifindex: VRF,
+                router_id: std::net::Ipv4Addr::UNSPECIFIED,
+                router_id_config: None,
+                mpls_ttl_propagate: None,
+                owned: false,
+                ipv4_import_rts: Default::default(),
+                ipv4_export_rts: Default::default(),
+                ipv6_import_rts: Default::default(),
+                ipv6_export_rts: Default::default(),
+                mup_import_rts: Default::default(),
+                mup_export_rts: Default::default(),
+            },
+        );
+        let mut default = subscribe(&mut rib, 0, 0);
+        let mut in_vrf = subscribe(&mut rib, 1, 100);
+        let mut device = fib(VRF, "zzvrf", None);
+        device.flags = LinkFlags::Up | LinkFlags::LowerUp | LinkFlags::Noarp;
+        device.vrf_table = Some(100);
+        rib.link_add(device).await;
+        while default.try_recv().is_ok() {}
+
+        rib.link_add(bridge(BR, "zzbr0", Some(VRF))).await;
+        assert_eq!(told(&mut in_vrf, BR), [true]);
+        assert!(!rib.links[&VRF].has_port, "a VRF device has no ports");
+        assert_eq!(told(&mut default, VRF), [] as [bool; 0]);
+
+        rib.link_add(fib(P1, "zzp1", Some(BR))).await;
+        let mut seen = Vec::new();
+        while let Ok(msg) = in_vrf.try_recv() {
+            if let RibRx::LinkAdd(link) = msg {
+                seen.push((link.index, link.is_loopback_like()));
+            }
+        }
+        assert_eq!(seen, [(BR, false)], "the bridge, and not its port");
+        assert_eq!(told(&mut default, BR), [] as [bool; 0], "not theirs");
+    }
+
+    /// The rule itself: the flags of a link, or a bridge without a port.
+    #[test]
+    fn a_bridge_without_a_port_is_loopback_like() {
+        let link = |bridge: bool, has_port: bool, flags: LinkFlags| {
+            let mut link = Link::from(fib(BR, "zzbr0", None));
+            (link.bridge, link.has_port, link.flags) = (bridge, has_port, flags);
+            link.is_loopback_like()
+        };
+        let ethernet = LinkFlags::Up | LinkFlags::LowerUp | LinkFlags::Broadcast;
+        assert!(link(true, false, ethernet), "a bridge without a port");
+        assert!(!link(true, true, ethernet), "a bridge with one");
+        assert!(!link(false, false, ethernet), "an Ethernet link has none");
+        assert!(link(false, false, ethernet | LinkFlags::Noarp), "a dummy");
+        assert!(link(true, true, ethernet | LinkFlags::Noarp));
+    }
+
+    /// Index 0 is "no link": a link whose master reads 0 is no port.
+    #[test]
+    fn index_zero_has_no_port() {
+        let mut links = BTreeMap::new();
+        links.insert(P1, Link::from(fib(P1, "zzp1", Some(0))));
+        links.insert(P2, Link::from(fib(P2, "zzp2", Some(BR))));
+        assert!(!bridge_has_port(&links, 0));
+        assert!(bridge_has_port(&links, BR));
+        assert!(!bridge_has_port(&links, BR2));
     }
 }

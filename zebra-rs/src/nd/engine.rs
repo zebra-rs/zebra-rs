@@ -1015,6 +1015,7 @@ pub(crate) mod fixtures {
             vni: None,
             vrf_table: None,
             bridge: false,
+            has_port: false,
             vxlan_local: None,
             vxlan_metadata: None,
             parent: None,
