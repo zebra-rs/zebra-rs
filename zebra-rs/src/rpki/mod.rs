@@ -7,15 +7,18 @@
 //! prefix does not depend on the routing table the route was learned in.
 //!
 //! For now the table is filled from the configuration alone
-//! (`rpki static`), and is read by `show rpki …` alone: nothing here
-//! changes routing yet. The RTR client that learns VRPs from a cache,
-//! and the BGP side that marks routes Valid / Invalid / NotFound for
-//! policy to match, build on it. `docs/design/bgp-rpki-plan.md` has the
-//! whole design.
+//! (`rpki static`); the RTR client that learns VRPs from a cache builds
+//! on it. A task that validates routes holds a [`Handle`]: it reads the
+//! database through it, and subscribes to be told ([`RpkiRx`]) which
+//! prefixes' VRPs changed, so that it can look at its routes to them
+//! again. BGP is that task (`bgp/rpki.rs`): it marks each received
+//! route Valid / Invalid / NotFound for policy to match and does nothing
+//! else with the state. `docs/design/bgp-rpki-plan.md` has the whole
+//! design.
 //!
 //! * [`table`] — the VRP table and the validation of a route against it.
 //! * [`config`] — the `rpki static` list.
-//! * [`inst`] — the task: configuration in, database out.
+//! * [`inst`] — the task: configuration in, database and changes out.
 //! * [`show`] — `show rpki …`.
 
 mod config;
@@ -23,4 +26,7 @@ mod inst;
 mod show;
 mod table;
 
-pub use inst::{Rpki, serve};
+pub use inst::{Handle, Message, Rpki, RpkiRx, serve};
+pub use table::{RpkiDb, RpkiState};
+#[cfg(test)]
+pub use table::{SOURCE_STATIC, Vrp};

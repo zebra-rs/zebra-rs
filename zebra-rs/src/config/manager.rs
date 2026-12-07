@@ -435,6 +435,12 @@ pub struct ConfigManager {
     /// instances through [`RibSubscriber::label_space`].
     pub label_space: crate::rib::label_space::SharedLabelSpace,
     pub policy_tx: UnboundedSender<crate::policy::Message>,
+    /// The RPKI task's validation database and where to subscribe to
+    /// its changes. Set once at start-up, before any configuration is
+    /// applied (`main.rs`); a BGP instance takes a clone at its spawn.
+    /// `None` only where no RPKI task runs (unit tests): BGP then finds
+    /// every route not-found.
+    pub rpki: RefCell<Option<crate::rpki::Handle>>,
     /// Sender side of the BFD client-request channel. Populated by
     /// [`super::bfd::spawn_bfd`], which a consumer protocol (BGP / OSPF /
     /// IS-IS) calls eagerly before its own spawn; cleared by `despawn_bfd`
@@ -673,6 +679,7 @@ impl ConfigManager {
             next_proto_id: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
             label_space,
             policy_tx,
+            rpki: RefCell::new(None),
             bfd_client_tx: RefCell::new(None),
             stamp_client_tx: RefCell::new(None),
             nd_client_tx: RefCell::new(None),

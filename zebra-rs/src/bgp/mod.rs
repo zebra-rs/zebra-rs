@@ -51,6 +51,8 @@ pub mod policy;
 pub use policy::*;
 
 pub mod route;
+
+pub mod rpki;
 pub use route::*;
 
 pub mod shard;

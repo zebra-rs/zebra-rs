@@ -750,6 +750,39 @@ fn ospf_interface_config_name(proto: &str, paths: &[CommandPath]) -> Option<Stri
 }
 
 #[cfg(test)]
+mod redist_policy_tests {
+    use super::redist_policy_eval;
+    use crate::policy::{PolicyAction, PolicyList};
+    use crate::rpki::RpkiState;
+
+    /// A redistributed route has no origin validation state: an entry
+    /// with `match rpki` is not its entry, whatever state it names —
+    /// as with every other clause only a BGP route can meet. The policy
+    /// written to drop invalid BGP routes then drops nothing here, and
+    /// one that takes only valid routes takes nothing.
+    #[test]
+    fn an_entry_that_matches_on_rpki_is_passed_over() {
+        let prefix: ipnet::IpNet = "10.0.0.0/24".parse().unwrap();
+        for state in [RpkiState::Valid, RpkiState::Invalid, RpkiState::NotFound] {
+            let mut drop_it = PolicyList::default();
+            drop_it.entry(10).match_rpki = Some(state);
+            drop_it.entry(10).action = PolicyAction::Deny;
+            drop_it.entry(20).action = PolicyAction::Permit;
+            assert_eq!(
+                redist_policy_eval(&drop_it, prefix, 20),
+                Some(20),
+                "{state}"
+            );
+
+            let mut take_it = PolicyList::default();
+            take_it.entry(10).match_rpki = Some(state);
+            take_it.entry(10).action = PolicyAction::Permit;
+            assert_eq!(redist_policy_eval(&take_it, prefix, 20), None, "{state}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod interface_config_path_tests {
     use super::*;
 
@@ -3037,6 +3070,7 @@ fn redist_policy_eval(
             || entry.match_evpn_route_type.is_some()
             || entry.match_evpn_vni.is_some()
             || entry.match_color.is_some()
+            || entry.match_rpki.is_some()
         {
             continue;
         }

@@ -814,6 +814,29 @@ module exec {
         }
       }
       uses bgp-show-afi-rib;
+      // The unicast routes in one RPKI origin validation state (RFC
+      // 6811): `show bgp rpki invalid`, `show bgp rpki valid ipv6`. No
+      // family keyword is IPv4 unicast, as for `show bgp` itself.
+      list rpki {
+        ext:help "Routes by RPKI origin validation state";
+        key state;
+        leaf state {
+          ext:help "Validation state";
+          type enumeration {
+            enum valid;
+            enum invalid;
+            enum not-found;
+          }
+        }
+        leaf ipv4 {
+          ext:help "IPv4 unicast";
+          type empty;
+        }
+        leaf ipv6 {
+          ext:help "IPv6 unicast";
+          type empty;
+        }
+      }
       // VPNv4 (SAFI 128) Loc-RIB across every route distinguisher.
       // Mirrors the `ipv4` list above: a bare address after `vpnv4`
       // does a longest-match lookup inside each RD's table; a prefix

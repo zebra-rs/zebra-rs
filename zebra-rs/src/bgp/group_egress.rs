@@ -291,8 +291,10 @@ impl Engine {
         };
         let built = super::route::route_update_ipv4(&ctx, &prefix, &rib, self.add_path).and_then(
             |(nlri, attr)| {
-                super::route::route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag)
-                    .map(|d| (nlri, d))
+                super::route::route_apply_policy_out(
+                    &ctx, &nlri, attr, rib.weight, rib.tag, rib.rpki,
+                )
+                .map(|d| (nlri, d))
             },
         );
         let Some((nlri, decision)) = built else {
@@ -532,6 +534,65 @@ mod tests {
             prefix: prefix.parse().unwrap(),
             rib: rib(src, "192.0.2.1"),
         });
+    }
+
+    /// An outbound policy that denies what is `invalid` and permits the
+    /// rest.
+    fn deny_invalid() -> Arc<super::super::policy::OutPolicy> {
+        use crate::policy::{PolicyAction, PolicyList};
+        let mut list = PolicyList::default();
+        list.entry(10).match_rpki = Some(crate::rpki::RpkiState::Invalid);
+        list.entry(10).action = PolicyAction::Deny;
+        list.entry(20).action = PolicyAction::Permit;
+        Arc::new(super::super::policy::OutPolicy {
+            prefix_set: Default::default(),
+            policy_list: super::super::policy::PolicyListValue {
+                name: Some("DROP-INVALID".to_string()),
+                policy_list: Some(list),
+            },
+        })
+    }
+
+    /// The group's outbound policy is given the row's origin validation
+    /// state: with `match rpki invalid` and `action deny` an invalid
+    /// route goes to no member, and one that turns invalid is withdrawn.
+    #[test]
+    fn the_out_policy_reads_the_rpki_state() {
+        let mut engine = Engine::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut ctx = SyncCtx::for_test();
+        ctx.packet_tx = Some(tx);
+        ctx.out_policy = deny_invalid();
+        engine.handle(GroupEgressDeltaV4::AddMember {
+            ident: 1,
+            ctx: Box::new(ctx),
+            add_path: false,
+        });
+        let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
+        let mut invalid = rib(99, "192.0.2.1");
+        invalid.rpki = crate::rpki::RpkiState::Invalid;
+
+        engine.handle(GroupEgressDeltaV4::Advertise {
+            prefix,
+            rib: invalid.clone(),
+        });
+        assert!(rx.try_recv().is_err(), "an invalid route is not advertised");
+
+        engine.handle(GroupEgressDeltaV4::Advertise {
+            prefix,
+            rib: rib(99, "192.0.2.1"),
+        });
+        assert!(rx.try_recv().is_ok(), "a not-found route is");
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        engine.handle(GroupEgressDeltaV4::Advertise {
+            prefix,
+            rib: invalid,
+        });
+        assert!(
+            rx.try_recv().is_ok(),
+            "it is withdrawn when it turns invalid"
+        );
     }
 
     #[test]

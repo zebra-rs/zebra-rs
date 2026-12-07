@@ -258,6 +258,12 @@ pub struct BgpShard {
     /// default-permit placeholder so the shard applies real inbound
     /// route-maps / prefix-lists at N>1.
     pub in_policy: BTreeMap<usize, Arc<InPolicy>>,
+
+    /// The validation database a received unicast route is given its
+    /// origin validation state from (`bgp/rpki.rs`). Without one — a
+    /// per-VRF shard, a pool worker before
+    /// [`ShardMsg::RpkiAttach`] — every route is not-found.
+    pub rpki: super::rpki::RpkiView,
 }
 
 impl BgpShard {

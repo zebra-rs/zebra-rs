@@ -1,10 +1,11 @@
 # RPKI for BGP — RTR client, origin validation, VRF, ASPA
 
-**Status: decisions confirmed 2026-12-06; PR 1 (the RTR codec) and PR 2
-(the RPKI task, static VRPs, `show rpki`) of §6 are built. Nothing
-validates a route yet.** The proposals of §2 were accepted as written;
-§8 records how each open question was closed, and the one (ASPA timing)
-that still is open.
+**Status: decisions confirmed 2026-12-06; PR 1 (the RTR codec), PR 2
+(the RPKI task, static VRPs, `show rpki`) and PR 3 (validation in the
+default instance, `match rpki`, the show column, re-evaluation) of §6
+are built. The VRPs are the static ones: there is no RTR client yet.**
+The proposals of §2 were accepted as written; §8 records how each open
+question was closed, and the one (ASPA timing) that still is open.
 
 Plan for RPKI-based route security in zebra-rs BGP: an RPKI-to-Router (RTR)
 client that receives Validated ROA Payloads (VRPs) from validator caches, a
@@ -29,9 +30,9 @@ draft-ietf-sidrops-aspa-verification. Vendor behaviour was looked up on
 > §1.1 and §1.2 were checked against the RFC text when PR 1 was written:
 > RFC 6810, 6811 and 8210 are in `rfc/bgp/`, and every PDU length, type
 > code, error code and timer range below is pinned by a test in
-> `crates/rtr-packet`. RFC 8481, 8893, 8097 and 9324 are still summarised
-> from memory; add their text and re-read it in the PR that implements
-> them.
+> `crates/rtr-packet`. RFC 8481 and 9324 were added and re-read for PR 3
+> (§1.2, §1.3). RFC 8893 and 8097 are still summarised from memory; add
+> their text and re-read it in the PR that implements them.
 
 ## 0. What is already in the tree
 
@@ -133,14 +134,23 @@ covered and NotFound otherwise. AS 0 in a VRP never matches (RFC 7607): it
 makes the covered space Invalid unless another VRP matches.
 
 RFC 8481: set the state on **every** route — eBGP, iBGP, locally
-originated — and **apply no policy by default**. The operator's policy is
-the only thing that acts on the state.
+originated (section 4, with the router's own AS as the origin of a route
+that has no AS_PATH) — and **apply no policy by default** (section 5).
+The operator's policy is the only thing that acts on the state. PR 3
+sets it on every received IPv4 / IPv6 unicast route; a locally
+originated route stays `not-found` until PR 8.
 
 ### 1.3 Change without Route Refresh (RFC 9324)
 
 New VRP data must not make the router ask its neighbors for a Route
 Refresh. Either keep the full Adj-RIB-In or keep the routes dropped by
-validation. zebra-rs keeps the full Adj-RIB-In already (§0).
+validation (section 5: "MUST either keep the full Adj-RIB-In or
+implement the specification in Section 4"). zebra-rs keeps the full
+Adj-RIB-In already (§0), for every neighbor and whatever
+`soft-reconfiguration inbound` says, so there is no knob to add. Section
+4 also wants the RPKI check run before any policy that may change path
+attributes: the state is computed from the route as received, and
+computed again from the Adj-RIB-In row, which is that route.
 
 ### 1.4 Later pieces
 
@@ -334,9 +344,11 @@ same works on a neighbor under `router bgp vrf X`.
 * Outbound (first cut): compared with the state stored on the Loc-RIB row,
   i.e. the state the route had on receipt. RFC 8893's effective-origin
   rule is PR 8.
-* Non-BGP consumers (OSPF / IS-IS redistribution policy): `match rpki`
-  joins the "BGP-only match never holds" list in `ospf/inst.rs` and its
-  twins.
+* Non-BGP consumers: `match rpki` joins the "BGP-only match never
+  holds" list of OSPF's redistribution policy (`ospf/inst.rs`, one
+  function for v2 and v3). IS-IS evaluates no policy list.
+* EVPN and BGP-LS have matchers of their own; there the clause holds
+  for `not-found` only, the state every route of those families has.
 * Table-map and redistribution-into-BGP policies see `not-found`.
 
 ### 3.3 Show and clear
@@ -348,7 +360,7 @@ same works on a neighbor under `router bgp vrf X`.
 | `show rpki table [ipv4\|ipv6]` | every VRP: prefix, max-length, origin AS, sources |
 | `show rpki prefix P [origin-as N]` | VRPs covering P; with `origin-as`, the state a route `(P, N)` would get |
 | `show rpki as-number N` | VRPs naming AS N |
-| `show bgp [ipv4\|ipv6] rpki {valid\|invalid\|not-found}` | Loc-RIB routes in that state |
+| `show bgp rpki {valid\|invalid\|not-found} [ipv4\|ipv6]` | Loc-RIB routes in that state (IPv4 unicast when no family is named) |
 | `show bgp vrf X …` | the same BGP commands inside a VRF |
 | `clear rpki cache [NAME]` | drop the session and resynchronise with Reset Query; the cache's data stays in use until the new End of Data |
 
@@ -365,6 +377,12 @@ Existing BGP output gains:
 database). Every command renders JSON under `-j`. Grammar goes in
 `exec.yang` (`show rpki`, the `rpki` selector under `show bgp`) and
 `configure.yang`'s `clear` container.
+
+The family comes after the state, not before it as first written
+(`show bgp ipv4 rpki invalid`): `ipv4` and `ipv6` under `show bgp` are
+lists keyed by a prefix, an address or `summary`, and the word after
+them is taken for that key. `rpki` is a list of its own under
+`show bgp`, keyed by the state, with `ipv4` and `ipv6` as leaves.
 
 ### 3.4 Tracing
 
@@ -431,6 +449,9 @@ zebra-rs/src/rpki/
   table.rs    RpkiState, Vrp, VrpTable + validate(), RpkiDb
   config.rs   /rpki/... callbacks
   show.rs     show rpki ...
+zebra-rs/src/bgp/rpki.rs      RpkiView (the database as one instance reads
+                              it), the Adj-RIB-In walk, the shard's side
+                              of a re-evaluation
 crates/bgp-packet/            OriginAs, As4Path::origin_as
 ```
 
@@ -461,7 +482,7 @@ pub struct RpkiDb { vrp: RwLock<VrpTable>, sources: AtomicU32 /* 0 = skip lookup
 
 ```rust
 // to the actor
-enum Message { Subscribe { who: String, tx }, Unsubscribe { who: String } }
+enum Message { Subscribe { who: String, tx } }
 // from the actor, always sent after the table write
 enum RpkiRx {
     Changed { v4: Arc<[Ipv4Net]>, v6: Arc<[Ipv6Net]> },  // prefixes of the VRPs that changed
@@ -472,7 +493,10 @@ enum RpkiRx {
 `who` is `bgp` or `bgp-vrf:<name>`. The lists are deduplicated and a
 prefix already covered by another entry of the list is dropped. Above a
 threshold (to be measured; start at 10 000 entries) the actor sends
-`ChangedAll`.
+`ChangedAll`. A subscription is answered with `ChangedAll` at once. There
+is no `Unsubscribe`: a subscriber whose channel is closed is dropped at
+the next change, and one that subscribes again under its name replaces
+its entry.
 
 ### 5.4 Re-evaluation
 
@@ -498,6 +522,50 @@ On `Changed`, per BGP task (and per shard at N>1, via a new
 The walk is chunked and yields between chunks so keepalives and the
 liveness lane are not starved; a full table against a full VRP set is a
 few million trie lookups.
+
+As built in PR 3, which differs in four places:
+
+* **The row is received again, not replayed as soft-in replays it.**
+  Soft-in adds the row as reachable and does not track its next hop
+  (it builds its `BgpTop` without the next-hop cache): right for a
+  policy edit, where the route was usually in before, and wrong for a
+  route that validation kept out and now lets in — it would be
+  installed and advertised before its next hop is known to resolve, and
+  would not follow the next hop afterwards. So a changed row goes
+  through the receive path a second time: next-hop tracking on main,
+  then validation, inbound policy, Loc-RIB, best-path, FIB and
+  advertisement where an UPDATE gets them. For IPv4 at N>1 that is a
+  round trip — the shard that owns the row hands it to main
+  (`ShardOut::RpkiReplayV4`), main tracks the next hop and sends it back
+  (`ShardMsg::RpkiReplayV4`) — and the shard applies it only if the
+  Adj-RIB-In still holds the very attribute it handed out
+  (`Arc::ptr_eq`): an UPDATE or a withdraw that arrived in between
+  wins. IPv6 is received on main and is replayed there.
+* **Outbound policies count too.** A row is also received again when an
+  outbound policy of its family, on any neighbor, has a `match rpki`:
+  that is what runs the advertisement again. With neither, the state is
+  written on the Adj-RIB-In and Loc-RIB rows (and on main's replica of
+  the IPv4 Loc-RIB at N>1, `ShardOut::RpkiStateV4`) and nothing else
+  happens.
+* **`uses_rpki` is computed when it is asked for**, by `PolicyList::
+  uses_rpki()` on the policy snapshot, not kept as a flag.
+* **The walk is one step, not chunked.** With static VRPs a change is a
+  commit and covers a few prefixes; a `ChangedAll` costs what a change
+  of every neighbor's inbound policy costs today. Chunking comes with
+  the RTR client (PR 5), where a change that covers the full table is
+  routine.
+
+The range scan also reaches a prefix a neighbor sent with host bits set
+(`10.0.0.1/24`): the NLRI parser does not mask them, the Adj-RIB-In
+keeps the row under the address as sent, and that key lies in the range
+of every prefix its network is inside. A key in the range whose network
+is outside (`10.0.0.1/8` under `10.0.0.0/16`) is looked at too; no VRP
+of its prefix changed and its state comes out as it was.
+
+IPv6 rows of a neighbor whose session is down (kept through a graceful
+restart) are not received again — the receive path reads the live
+session — and have their state written in place: inbound policy sees
+the new state when the neighbor sends the route again.
 
 Start-up order is not controlled: BGP sessions may come up before the
 first cache synchronises, in which case routes are first accepted as
@@ -598,21 +666,49 @@ bytes, enforce the fixed length of each type, and never panic on input.
   commit check, and real commits and a startup load through the manager
   into the task.
 
-### PR 3 — validation, `match rpki`, show column, re-evaluation (default instance)
-* `BgpRib.rpki`; state computed before inbound policy on main and in the
-  shard; `RpkiDb` handle passed to `Bgp` and the pool workers at spawn;
-  the `RpkiDb.sources` gate (§5.2).
-* `PolicyEntry.match_rpki`, the `match rpki` leaf, the extra argument
-  through `apply_policy_net` / `policy_list_apply_net` / `entry_matches`
-  and every caller; OSPF / IS-IS skip lists.
-* `RpkiRx` subscription, `ShardMsg::RpkiRevalidate`, `InPolicy.uses_rpki`,
-  the chunked walk of §5.4.
-* Show: the V/I/N column, detail line, JSON key,
-  `show bgp [ipv4|ipv6] rpki <state>`.
-* Unit tests at N=1 and N>1. BDD `bgp_rpki.feature`, static VRPs only:
-  states V / I / N on v4 and v6; `match rpki invalid` deny; removing the
-  static VRP brings the route back **while the neighbor's Route Refresh
-  counter does not move**; adding one removes it again.
+### PR 3 — validation, `match rpki`, show column, re-evaluation (default instance) — built
+* `BgpRib.rpki`, on the Adj-RIB-In row and the Loc-RIB row; computed
+  before inbound policy, in the shard for IPv4 unicast
+  (`handle_update_v4`) and on main for IPv6 unicast
+  (`route_ipv6_update`), from `RpkiView` — the `Arc<RpkiDb>` and the
+  instance's AS, which the configuration sets after the instance exists
+  and the shards read through a shared atomic. `ConfigManager.rpki`
+  carries the task's handle to `spawn_bgp`; `Bgp::rpki_attach` hands the
+  view to the pool and subscribes. A VRF's instance is not attached
+  (PR 4) and finds every route `not-found`.
+* The `RpkiDb.sources` gate: `validate()` answers `not-found` without a
+  lookup while no source is configured, and the show output of §3.3
+  reads the same bit.
+* `PolicyEntry.match_rpki`, the `match rpki` leaf, the state as an
+  argument through `apply_policy_net` / `policy_list_apply_net` /
+  `entry_matches` and every caller; the other matchers as §3.2 says.
+* Re-evaluation as §5.4 records it, with its four differences from the
+  first design.
+* Show: the V/I/N column in `show bgp [ipv4|ipv6]`, `longer-prefix` and
+  `received-routes`; the detail line; the JSON key; `show bgp rpki
+  <state> [ipv4|ipv6]` (§3.3 on the word order).
+* Tests: the scenarios of `bgp/rpki_tests.rs` run at one shard and with
+  a pool of two, against the real RPKI task — states in both families,
+  the local AS for an empty path, the inbound deny, VRPs going and
+  coming with no Route Refresh sent, a state changed in place (same
+  row, nothing sent to the RIB or to a neighbor), outbound `match rpki`,
+  a `call`ed policy, next-hop tracking of a route let in again, a
+  policy bound after the routes were received (inbound through the
+  soft-in replay, outbound, and the dump to a neighbor that comes up
+  later), an IPv6 row of a neighbor that is down, the AS number the
+  configuration sets, and at N>1 a newer UPDATE and a withdraw that
+  overtake the round trip. Unit
+  tests of the walk, the task's messages, the policy handler and the
+  matchers, the show output (and that it is unchanged without `rpki`),
+  and the grammar through the manager. BDD `bgp_rpki.feature`: three
+  routers, an IPv4 and an IPv6 session each way, static VRPs — states
+  V / I / N in both families, `match rpki invalid` deny, a VRP removed
+  and added again with the Route Refresh counters read on both ends, a
+  VRP that authorizes the origin, a grown max-length, `delete rpki`.
+* Not here, and where it goes: VRF instances → PR 4; the chunked walk →
+  PR 5; the book and `CHANGELOG.yaml` → PR 7; validation of locally
+  originated routes, RFC 8893's effective origin AS for outbound
+  `match rpki`, labeled-unicast → PR 8.
 
 ### PR 4 — VRF
 * `BgpVrf` subscribes / unsubscribes; `show bgp vrf X … rpki`.

@@ -222,8 +222,10 @@ impl Engine {
     fn advertise(&mut self, prefix: Ipv4Net, mut rib: BgpRib) {
         let built = super::route::route_update_ipv4(&self.ctx, &prefix, &rib, self.add_path)
             .and_then(|(nlri, attr)| {
-                super::route::route_apply_policy_out(&self.ctx, &nlri, attr, rib.weight, rib.tag)
-                    .map(|d| (nlri, d))
+                super::route::route_apply_policy_out(
+                    &self.ctx, &nlri, attr, rib.weight, rib.tag, rib.rpki,
+                )
+                .map(|d| (nlri, d))
             });
         let Some((nlri, decision)) = built else {
             // Filtered: withdraw any prior advertisement of this path.
@@ -365,6 +367,59 @@ mod tests {
             rx.try_recv().is_err(),
             "a re-advertise of the same attr is deduped (no resend)"
         );
+    }
+
+    /// An outbound policy that denies what is `invalid` and permits the
+    /// rest.
+    fn deny_invalid() -> Arc<super::super::policy::OutPolicy> {
+        use crate::policy::{PolicyAction, PolicyList};
+        let mut list = PolicyList::default();
+        list.entry(10).match_rpki = Some(crate::rpki::RpkiState::Invalid);
+        list.entry(10).action = PolicyAction::Deny;
+        list.entry(20).action = PolicyAction::Permit;
+        Arc::new(super::super::policy::OutPolicy {
+            prefix_set: Default::default(),
+            policy_list: super::super::policy::PolicyListValue {
+                name: Some("DROP-INVALID".to_string()),
+                policy_list: Some(list),
+            },
+        })
+    }
+
+    /// The task's outbound policy is given the row's origin validation
+    /// state: with `match rpki invalid` and `action deny` an invalid
+    /// route is not advertised, and one that turns invalid is withdrawn.
+    #[test]
+    fn engine_out_policy_reads_the_rpki_state() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut ctx = SyncCtx::for_test();
+        ctx.packet_tx = Some(tx);
+        ctx.out_policy = deny_invalid();
+        let mut engine = Engine {
+            ctx,
+            add_path: false,
+            adj_out: AdjRibTable::new(),
+            attr_store: BgpAttrStore::new(),
+        };
+        let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
+        let mut invalid = rib(5, "192.0.2.1");
+        invalid.rpki = crate::rpki::RpkiState::Invalid;
+
+        engine.advertise(prefix, invalid.clone());
+        assert!(rx.try_recv().is_err(), "an invalid route is not advertised");
+        assert!(engine.adj_out.0.is_empty());
+
+        engine.advertise(prefix, rib(5, "192.0.2.1"));
+        assert!(rx.try_recv().is_ok(), "a not-found route is");
+        assert_eq!(engine.adj_out.0.len(), 1);
+        let _ = std::iter::from_fn(|| rx.try_recv().ok()).count();
+
+        engine.advertise(prefix, invalid);
+        assert!(
+            rx.try_recv().is_ok(),
+            "it is withdrawn when it turns invalid"
+        );
+        assert!(engine.adj_out.0.is_empty());
     }
 
     #[test]

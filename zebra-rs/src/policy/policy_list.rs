@@ -28,6 +28,20 @@ impl PolicyList {
     pub fn lookup(&mut self, seq: &u32) -> Option<&mut PolicyEntry> {
         self.entry.get_mut(seq)
     }
+
+    /// Whether the verdict can depend on a route's origin validation
+    /// state: an entry of this policy, or of one it calls, has a
+    /// `match rpki`. A change of that state then has to run the policy
+    /// again.
+    pub fn uses_rpki(&self) -> bool {
+        self.entry.values().any(|entry| {
+            entry.match_rpki.is_some()
+                || entry
+                    .call_policy
+                    .as_ref()
+                    .is_some_and(|callee| callee.uses_rpki())
+        })
+    }
 }
 
 /// Per-entry terminal action. `permit` accepts the route and stops
@@ -294,6 +308,15 @@ pub struct PolicyEntry {
     /// `CHECK_IDF_ISOLATION`), so it has to survive in the RIB between
     /// the two — the same lifecycle as `weight`, and stored beside it.
     pub match_tag: Option<u32>,
+    /// `match rpki valid | invalid | not-found` — the route's origin
+    /// validation state (RFC 6811) is this one.
+    ///
+    /// The state is given to a received IPv4 or IPv6 unicast route by
+    /// the BGP instance that receives it, before its inbound policy
+    /// runs. Every other route — another family, a locally originated or
+    /// redistributed one — is `not-found`, as RFC 6811 has it for a
+    /// route nothing was looked up for.
+    pub match_rpki: Option<crate::rpki::RpkiState>,
     // Set.
     pub local_pref: Option<NumericSet>,
     pub med: Option<NumericSet>,
@@ -758,6 +781,21 @@ impl ConfigBuilder {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
                 entry.match_tag = None;
+                Ok(())
+            })
+            .path("/entry/match/rpki")
+            .set(|policy, cache, name, seq, args| {
+                let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
+                let entry = list.entry(seq);
+                let state = args.string().context(ARG_ERR)?;
+                entry.match_rpki =
+                    Some(crate::rpki::RpkiState::from_keyword(&state).context(ARG_ERR)?);
+                Ok(())
+            })
+            .del(|policy, cache, name, seq, _args| {
+                let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
+                let entry = list.lookup(&seq).context(ARG_ERR)?;
+                entry.match_rpki = None;
                 Ok(())
             })
             .path("/entry/set/tag")
@@ -1775,6 +1813,9 @@ fn entry_to_json(seq: u32, entry: &PolicyEntry) -> serde_json::Value {
     if let Some(x) = &entry.match_evpn_vni {
         m.insert("evpn_vni".into(), json!(x));
     }
+    if let Some(x) = &entry.match_rpki {
+        m.insert("rpki".into(), json!(x.as_str()));
+    }
 
     let mut s = Map::new();
     if let Some(x) = &entry.local_pref {
@@ -1958,6 +1999,9 @@ fn write_entry(buf: &mut String, seq: u32, entry: &PolicyEntry) {
     if let Some(color) = &entry.match_color {
         let _ = writeln!(buf, "  match: color {}", color);
     }
+    if let Some(state) = &entry.match_rpki {
+        let _ = writeln!(buf, "  match: rpki {}", state);
+    }
     if let Some(s) = &entry.local_pref {
         let _ = writeln!(buf, "  set: local-preference {} {}", s.op_str(), s.value());
     }
@@ -2105,6 +2149,118 @@ mod tests {
     fn parse_evpn_route_type_rejects_unknown() {
         assert!(parse_evpn_route_type("type1").is_err());
         assert!(parse_evpn_route_type("").is_err());
+    }
+
+    fn args(items: &[&str]) -> Args {
+        Args(items.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// `policy P entry 10 match rpki <state>` and its `delete`, through
+    /// the handlers the configuration manager's lines reach.
+    #[test]
+    fn match_rpki_is_set_and_deleted() {
+        use crate::rpki::RpkiState;
+        let path = || "/policy/entry/match/rpki".to_string();
+        let mut policy = PolicyConfig::new();
+        for (keyword, state) in [
+            ("valid", RpkiState::Valid),
+            ("invalid", RpkiState::Invalid),
+            ("not-found", RpkiState::NotFound),
+        ] {
+            policy
+                .exec(path(), args(&["P", "10", keyword]), ConfigOp::Set)
+                .unwrap();
+            assert_eq!(policy.cache["P"].entry[&10].match_rpki, Some(state));
+        }
+        // What the schema would not let through is refused here too,
+        // and leaves the entry as it was.
+        for keyword in ["notfound", "Valid", ""] {
+            assert!(
+                policy
+                    .exec(path(), args(&["P", "10", keyword]), ConfigOp::Set)
+                    .is_err(),
+                "{keyword:?}"
+            );
+        }
+        assert!(
+            policy
+                .exec(path(), args(&["P", "10"]), ConfigOp::Set)
+                .is_err()
+        );
+        assert_eq!(
+            policy.cache["P"].entry[&10].match_rpki,
+            Some(RpkiState::NotFound)
+        );
+
+        policy
+            .exec(path(), args(&["P", "10", "not-found"]), ConfigOp::Delete)
+            .unwrap();
+        assert_eq!(policy.cache["P"].entry[&10].match_rpki, None);
+        assert!(
+            policy
+                .exec(path(), args(&["Q", "10", "valid"]), ConfigOp::Delete)
+                .is_err(),
+            "no such policy"
+        );
+    }
+
+    /// `show policy` spells the clause as the configuration does, in
+    /// text and in JSON.
+    #[test]
+    fn show_entry_names_the_rpki_state() {
+        use crate::rpki::RpkiState;
+        for (state, keyword) in [
+            (RpkiState::Valid, "valid"),
+            (RpkiState::Invalid, "invalid"),
+            (RpkiState::NotFound, "not-found"),
+        ] {
+            let entry = PolicyEntry {
+                action: PolicyAction::Deny,
+                match_rpki: Some(state),
+                ..Default::default()
+            };
+            let mut buf = String::new();
+            write_entry(&mut buf, 10, &entry);
+            assert_eq!(buf, format!(" entry: 10 deny\n  match: rpki {keyword}\n"));
+            let json = entry_to_json(10, &entry);
+            assert_eq!(json["match"]["rpki"], keyword, "{json}");
+        }
+        let plain = PolicyEntry::default();
+        let mut buf = String::new();
+        write_entry(&mut buf, 10, &plain);
+        assert!(!buf.contains("rpki"), "{buf}");
+        assert!(!entry_to_json(10, &plain).to_string().contains("rpki"));
+    }
+
+    /// A policy looks at the state when one of its entries does, or one
+    /// of an entry's callees — however deep.
+    #[test]
+    fn uses_rpki_follows_the_calls() {
+        use crate::rpki::RpkiState;
+        let mut plain = PolicyList::default();
+        plain.entry(10).match_tag = Some(1);
+        assert!(!plain.uses_rpki());
+        assert!(!PolicyList::default().uses_rpki());
+
+        let mut direct = PolicyList::default();
+        direct.entry(10).action = PolicyAction::Permit;
+        direct.entry(20).match_rpki = Some(RpkiState::Invalid);
+        assert!(direct.uses_rpki());
+
+        let calling = |callee: &PolicyList| {
+            let mut list = PolicyList::default();
+            list.entry(10).call_name = Some("X".to_string());
+            list.entry(10).call_policy = Some(std::sync::Arc::new(callee.clone()));
+            list
+        };
+        assert!(calling(&direct).uses_rpki());
+        assert!(calling(&calling(&direct)).uses_rpki());
+        assert!(!calling(&calling(&plain)).uses_rpki());
+
+        // A callee that is not resolved decides nothing about it.
+        let mut dangling = PolicyList::default();
+        dangling.entry(10).call_name = Some("MISSING".to_string());
+        assert!(!dangling.uses_rpki());
     }
 }
 

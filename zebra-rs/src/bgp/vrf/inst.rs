@@ -2595,6 +2595,8 @@ impl BgpVrf {
         };
 
         let rib = super::super::route::BgpRib {
+            // An imported route is not validated.
+            rpki: crate::rpki::RpkiState::NotFound,
             evpn_label2: None,
             evpn_gw_ip: None,
             remote_id: import_id,
@@ -2869,6 +2871,8 @@ impl BgpVrf {
         };
 
         let rib = super::super::route::BgpRib {
+            // An imported route is not validated.
+            rpki: crate::rpki::RpkiState::NotFound,
             evpn_label2: None,
             evpn_gw_ip: None,
             remote_id: import_id,
@@ -3506,6 +3510,7 @@ impl BgpVrf {
         attr: std::sync::Arc<bgp_packet::BgpAttr>,
     ) -> super::super::route::BgpRib {
         super::super::route::BgpRib {
+            rpki: crate::rpki::RpkiState::NotFound,
             evpn_label2: None,
             evpn_gw_ip: None,
             remote_id: 0,

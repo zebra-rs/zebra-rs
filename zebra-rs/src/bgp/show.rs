@@ -414,6 +414,21 @@ RPKI validation codes: V valid, I invalid, N Not found
     Network            Next Hop            Metric LocPrf Weight Path
 "#;
 
+/// The title line of the tables above, without and with the column of
+/// RPKI validation codes in front of the status codes.
+const SHOW_BGP_TITLE: &str = "\n    Network";
+const SHOW_BGP_TITLE_RPKI: &str = "\n     Network";
+
+/// [`SHOW_BGP_HEADER`], its title line moved over by the column of
+/// RPKI validation codes when `rpki` is in use.
+fn push_bgp_header(buf: &mut String, rpki: bool) {
+    if rpki {
+        buf.push_str(&SHOW_BGP_HEADER.replace(SHOW_BGP_TITLE, SHOW_BGP_TITLE_RPKI));
+    } else {
+        buf.push_str(SHOW_BGP_HEADER);
+    }
+}
+
 fn show_med(attr: &BgpAttr) -> String {
     if let Some(med) = &attr.med {
         med.to_string()
@@ -633,6 +648,11 @@ struct BgpRouteJson {
     /// as not to be propagated beyond customers. Absent when unmarked.
     #[serde(skip_serializing_if = "Option::is_none")]
     otc_as: Option<u32>,
+    /// The route's RPKI origin validation state (RFC 6811): `valid`,
+    /// `invalid` or `not-found`. Absent while `rpki` is not in use, and
+    /// on an advertised route.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpki_validation_state: Option<&'static str>,
 }
 
 /// Render the standard / extended / large COMMUNITIES attributes of a
@@ -698,7 +718,9 @@ fn path_marker(rib: &BgpRib) -> &'static str {
 }
 
 /// `render_unicast_table` but reports the entry's real `best_path`.
-fn bgp_route_json(prefix: String, rib: &BgpRib) -> BgpRouteJson {
+/// `rpki`: whether `rpki` is in use, and the route's validation state
+/// is therefore shown.
+fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool) -> BgpRouteJson {
     let aspath_str = show_aspath(&rib.attr);
     let origin_str = show_origin(&rib.attr);
     let (community, ext_community, large_community) = show_communities(&rib.attr);
@@ -723,6 +745,7 @@ fn bgp_route_json(prefix: String, rib: &BgpRib) -> BgpRouteJson {
         large_community,
         unknown_attributes: show_unknown_attrs(&rib.attr),
         otc_as: rib.attr.otc.map(|o| o.asn),
+        rpki_validation_state: rpki.then(|| rib.rpki.as_str()),
     }
 }
 
@@ -997,11 +1020,17 @@ struct BgpVpnv4RouteJson {
 
 /// One Loc-RIB row in `show bgp` table format. Shared by the full
 /// table dump and the `longer-prefix` filter so both render identically.
+/// With `rpki` (`rpki` is in use) the row starts with the route's
+/// validation code, V / I / N.
 fn write_bgp_route_line(
     buf: &mut String,
     prefix: &str,
     rib: &BgpRib,
+    rpki: bool,
 ) -> std::result::Result<(), std::fmt::Error> {
+    if rpki {
+        buf.push(rib.rpki.code());
+    }
     let stale = if rib.stale { "S" } else { " " };
     let valid = "*";
     let best = path_marker(rib);
@@ -1032,6 +1061,7 @@ fn write_bgp_route_line(
 fn render_unicast_table<P>(
     table: &PrefixMap<P, Vec<BgpRib>>,
     json: bool,
+    rpki: bool,
 ) -> std::result::Result<String, std::fmt::Error>
 where
     P: Prefix + std::fmt::Display,
@@ -1072,6 +1102,7 @@ where
                     large_community,
                     unknown_attributes: show_unknown_attrs(&rib.attr),
                     otc_as: rib.attr.otc.map(|o| o.asn),
+                    rpki_validation_state: rpki.then(|| rib.rpki.as_str()),
                 });
             }
         }
@@ -1081,10 +1112,10 @@ where
     }
 
     let mut buf = String::new();
-    buf.push_str(SHOW_BGP_HEADER);
+    push_bgp_header(&mut buf, rpki);
     for (key, value) in table.iter() {
         for rib in value.iter() {
-            write_bgp_route_line(&mut buf, &key.to_string(), rib)?;
+            write_bgp_route_line(&mut buf, &key.to_string(), rib, rpki)?;
         }
     }
     Ok(buf)
@@ -1929,6 +1960,11 @@ fn write_bgp_entry_detail<V: BgpShowView>(
             writeln!(out, "    AS path: {}", aspath)?;
         }
 
+        // RPKI origin validation state (RFC 6811), while `rpki` is in use.
+        if bgp.shard().rpki.active() {
+            writeln!(out, "    RPKI validation state: {}", rib.rpki)?;
+        }
+
         // Communities (RFC 1997), extended communities (RFC 4360), and
         // large communities (RFC 8092) — one line each, only when the
         // attribute is carried and decodes to a non-empty list.
@@ -2048,7 +2084,7 @@ fn show_bgp_ipv4<V: BgpShowView>(
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     let Some(tok) = args.string() else {
-        return render_unicast_table(&bgp.shard().v4.0, json);
+        return render_unicast_table(&bgp.shard().v4.0, json, bgp.shard().rpki.active());
     };
     // `summary` arrives as the list-key value (an enum arm of the key
     // union — see exec.yang), not as a separate path element.
@@ -2104,20 +2140,21 @@ fn show_bgp_ipv4_longer<V: BgpShowView>(
         writeln!(out, "% Malformed IPv4 prefix: {tok}")?;
         return Ok(out);
     };
+    let rpki = bgp.shard().rpki.active();
     if json {
         let mut routes: Vec<BgpRouteJson> = Vec::new();
         for (prefix, ribs) in bgp.shard().v4.0.children(&net) {
             for rib in ribs.iter() {
-                routes.push(bgp_route_json(prefix.to_string(), rib));
+                routes.push(bgp_route_json(prefix.to_string(), rib, rpki));
             }
         }
         return Ok(serde_json::to_string_pretty(&routes)
             .unwrap_or_else(|e| format!("{{\"error\": \"Failed to serialize routes: {}\"}}", e)));
     }
-    out.push_str(SHOW_BGP_HEADER);
+    push_bgp_header(&mut out, rpki);
     for (prefix, ribs) in bgp.shard().v4.0.children(&net) {
         for rib in ribs.iter() {
-            write_bgp_route_line(&mut out, &prefix.to_string(), rib)?;
+            write_bgp_route_line(&mut out, &prefix.to_string(), rib, rpki)?;
         }
     }
     Ok(out)
@@ -2131,7 +2168,7 @@ fn show_bgp_ipv6<V: BgpShowView>(
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     let Some(tok) = args.string() else {
-        return render_unicast_table(&bgp.shard().v6.0, json);
+        return render_unicast_table(&bgp.shard().v6.0, json, bgp.shard().rpki.active());
     };
     if tok == "summary" {
         return show_bgp_summary_one(bgp, AfiSafi::new(Afi::Ip6, Safi::Unicast), json);
@@ -2185,30 +2222,104 @@ fn show_bgp_ipv6_longer<V: BgpShowView>(
         writeln!(out, "% Malformed IPv6 prefix: {tok}")?;
         return Ok(out);
     };
+    let rpki = bgp.shard().rpki.active();
     if json {
         let mut routes: Vec<BgpRouteJson> = Vec::new();
         for (prefix, ribs) in bgp.shard().v6.0.children(&net) {
             for rib in ribs.iter() {
-                routes.push(bgp_route_json(prefix.to_string(), rib));
+                routes.push(bgp_route_json(prefix.to_string(), rib, rpki));
             }
         }
         return Ok(serde_json::to_string_pretty(&routes)
             .unwrap_or_else(|e| format!("{{\"error\": \"Failed to serialize routes: {}\"}}", e)));
     }
-    out.push_str(SHOW_BGP_HEADER);
+    push_bgp_header(&mut out, rpki);
     for (prefix, ribs) in bgp.shard().v6.0.children(&net) {
         for rib in ribs.iter() {
-            write_bgp_route_line(&mut out, &prefix.to_string(), rib)?;
+            write_bgp_route_line(&mut out, &prefix.to_string(), rib, rpki)?;
         }
     }
     Ok(out)
 }
 
-// Common helper function for displaying Adj-RIB routes
+/// The Loc-RIB rows of `table` in validation state `state`, in table
+/// format or as a JSON array.
+fn render_rpki_state<P>(
+    table: &PrefixMap<P, Vec<BgpRib>>,
+    state: crate::rpki::RpkiState,
+    json: bool,
+    rpki: bool,
+) -> std::result::Result<String, std::fmt::Error>
+where
+    P: Prefix + std::fmt::Display,
+{
+    let rows = table.iter().flat_map(|(prefix, ribs)| {
+        let prefix = prefix.to_string();
+        ribs.iter()
+            .filter(move |rib| rib.rpki == state)
+            .map(move |rib| (prefix.clone(), rib))
+    });
+    if json {
+        let routes: Vec<BgpRouteJson> = rows
+            .map(|(prefix, rib)| bgp_route_json(prefix, rib, rpki))
+            .collect();
+        return Ok(serde_json::to_string_pretty(&routes)
+            .unwrap_or_else(|e| format!("{{\"error\": \"Failed to serialize routes: {}\"}}", e)));
+    }
+    let mut out = String::new();
+    push_bgp_header(&mut out, rpki);
+    for (prefix, rib) in rows {
+        write_bgp_route_line(&mut out, &prefix, rib, rpki)?;
+    }
+    Ok(out)
+}
+
+/// The validation state `show bgp rpki <state>` names.
+fn rpki_state_arg(args: &mut Args) -> std::result::Result<crate::rpki::RpkiState, String> {
+    let Some(tok) = args.string() else {
+        return Err(String::from(
+            "% Specify a validation state: valid, invalid or not-found\n",
+        ));
+    };
+    crate::rpki::RpkiState::from_keyword(&tok)
+        .ok_or_else(|| format!("% Unknown validation state: {tok}\n"))
+}
+
+/// `show bgp rpki <valid|invalid|not-found> [ipv4]` — the IPv4 unicast
+/// routes in that RPKI origin validation state (RFC 6811). While `rpki`
+/// is not in use every route is not-found.
+fn show_bgp_rpki_ipv4<V: BgpShowView>(
+    bgp: &V,
+    mut args: Args,
+    json: bool,
+) -> std::result::Result<String, std::fmt::Error> {
+    match rpki_state_arg(&mut args) {
+        Ok(state) => render_rpki_state(&bgp.shard().v4.0, state, json, bgp.shard().rpki.active()),
+        Err(e) => Ok(e),
+    }
+}
+
+/// `show bgp rpki <valid|invalid|not-found> ipv6` — the IPv6 unicast
+/// twin of [`show_bgp_rpki_ipv4`].
+fn show_bgp_rpki_ipv6<V: BgpShowView>(
+    bgp: &V,
+    mut args: Args,
+    json: bool,
+) -> std::result::Result<String, std::fmt::Error> {
+    match rpki_state_arg(&mut args) {
+        Ok(state) => render_rpki_state(&bgp.shard().v6.0, state, json, bgp.shard().rpki.active()),
+        Err(e) => Ok(e),
+    }
+}
+
+// Common helper function for displaying Adj-RIB routes. `rpki`: show
+// each route's RPKI validation state — for an Adj-RIB-In, while `rpki`
+// is in use. An advertised route has none to show.
 pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
     routes: &std::collections::BTreeMap<P, Vec<crate::bgp::route::BgpRib>>,
     router_id: Ipv4Addr,
     json: bool,
+    rpki: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     if json {
         let mut route_list: Vec<BgpRouteJson> = Vec::new();
@@ -2248,6 +2359,7 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
                     large_community,
                     unknown_attributes: show_unknown_attrs(&rib.attr),
                     otc_as: rib.attr.otc.map(|o| o.asn),
+                    rpki_validation_state: rpki.then(|| rib.rpki.as_str()),
                 });
             }
         }
@@ -2271,14 +2383,24 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
         "              i internal, r RIB-failure, S Stale, R Removed"
     )?;
     writeln!(buf, "Origin codes: i - IGP, e - EGP, ? - incomplete")?;
+    if rpki {
+        writeln!(
+            buf,
+            "RPKI validation codes: V valid, I invalid, N Not found"
+        )?;
+    }
     writeln!(buf)?;
     writeln!(
         buf,
-        "    Network            Next Hop            Metric LocPrf Weight Path"
+        "{}    Network            Next Hop            Metric LocPrf Weight Path",
+        if rpki { " " } else { "" }
     )?;
 
     for (key, value) in routes.iter() {
         for rib in value.iter() {
+            if rpki {
+                buf.push(rib.rpki.code());
+            }
             let stale = if rib.stale { "S" } else { " " };
             let valid = "*";
             let best = path_marker(rib);
@@ -2333,7 +2455,7 @@ fn show_bgp_advertised(
     };
 
     // Display Adj-RIB-Out routes (routes to be advertised after policy application)
-    show_adj_rib_routes(&peer.adj_out.v4.0, bgp.router_id, json)
+    show_adj_rib_routes(&peer.adj_out.v4.0, bgp.router_id, json, false)
 }
 
 fn show_bgp_received(
@@ -2359,7 +2481,7 @@ fn show_bgp_received(
         .adj_in(peer.ident)
         .map(|a| &a.v4.0)
         .unwrap_or(&empty);
-    show_adj_rib_routes(table, bgp.router_id, json)
+    show_adj_rib_routes(table, bgp.router_id, json, bgp.shard.rpki.active())
 }
 
 /// `show bgp neighbor <X> advertised-routes ipv6` — the v6-unicast twin
@@ -2382,7 +2504,7 @@ fn show_bgp_advertised_ipv6(
         None => return Ok(format!("% No such neighbor: {}", addr)),
     };
 
-    show_adj_rib_routes(&peer.adj_out.v6.0, bgp.router_id, json)
+    show_adj_rib_routes(&peer.adj_out.v6.0, bgp.router_id, json, false)
 }
 
 /// `show bgp neighbor <X> received-routes ipv6` — the v6-unicast twin of
@@ -2410,7 +2532,7 @@ fn show_bgp_received_ipv6(
         .adj_in(peer.ident)
         .map(|a| &a.v6.0)
         .unwrap_or(&empty);
-    show_adj_rib_routes(table, bgp.router_id, json)
+    show_adj_rib_routes(table, bgp.router_id, json, bgp.shard.rpki.active())
 }
 
 /// The "BGP router identifier" field of the summary headers.
@@ -7581,6 +7703,346 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
     }
 }
 
+/// The RPKI origin validation state in `show bgp`: a column of codes in
+/// the tables, a line in the detail view, a key in the JSON, and the
+/// `show bgp rpki <state>` filter — all of it only while `rpki` is in
+/// use, so that a router without it shows what it always did.
+#[cfg(test)]
+mod rpki_show_tests {
+    use super::*;
+    use crate::rpki::RpkiState;
+    use std::collections::VecDeque;
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    struct TestView {
+        rib: LocalRib,
+        shard: super::super::shard::BgpShard,
+        peers: PeerMap,
+    }
+    impl BgpShowView for TestView {
+        fn local_rib(&self) -> &LocalRib {
+            &self.rib
+        }
+        fn shard(&self) -> &super::super::shard::BgpShard {
+            &self.shard
+        }
+        fn peers(&self) -> &PeerMap {
+            &self.peers
+        }
+        fn router_id(&self) -> Ipv4Addr {
+            Ipv4Addr::new(10, 0, 0, 1)
+        }
+        fn asn(&self) -> u32 {
+            65000
+        }
+    }
+
+    fn row(state: RpkiState, path: &str, nexthop: &str) -> BgpRib {
+        let attr = BgpAttr {
+            origin: Some(bgp_packet::Origin::Igp),
+            aspath: Some(path.parse().unwrap()),
+            nexthop: nexthop
+                .parse::<Ipv4Addr>()
+                .ok()
+                .map(bgp_packet::BgpNexthop::Ipv4),
+            ..Default::default()
+        };
+        let mut rib = BgpRib::new(
+            1,
+            Ipv4Addr::new(10, 0, 0, 2),
+            BgpRibType::EBGP,
+            0,
+            0,
+            &attr,
+            None,
+            None,
+            false,
+        );
+        rib.rpki = state;
+        rib.best_path = true;
+        rib
+    }
+
+    /// Three IPv4 routes and two IPv6 ones, one in each state; `in_use`
+    /// says whether `rpki` is configured.
+    fn view(in_use: bool) -> TestView {
+        let mut shard = super::super::shard::BgpShard::default();
+        for (prefix, state) in [
+            ("192.0.2.0/24", RpkiState::Valid),
+            ("198.51.100.0/24", RpkiState::Invalid),
+            ("203.0.113.0/24", RpkiState::NotFound),
+        ] {
+            shard.v4.0.insert(
+                prefix.parse().unwrap(),
+                vec![row(state, "65002 65001", "10.0.0.2")],
+            );
+        }
+        for (prefix, state) in [
+            ("2001:db8:1::/48", RpkiState::Valid),
+            ("2001:db8:2::/48", RpkiState::Invalid),
+        ] {
+            shard
+                .v6
+                .0
+                .insert(prefix.parse().unwrap(), vec![row(state, "65002 65001", "")]);
+        }
+        if in_use {
+            let db = Arc::new(crate::rpki::RpkiDb::default());
+            db.set_source(crate::rpki::SOURCE_STATIC, true);
+            shard.rpki = super::super::rpki::RpkiView::new(db, 65000);
+        }
+        TestView {
+            rib: LocalRib::default(),
+            shard,
+            peers: PeerMap::new(),
+        }
+    }
+
+    fn args(items: &[&str]) -> Args {
+        Args(items.iter().map(|s| s.to_string()).collect::<VecDeque<_>>())
+    }
+
+    /// The lines of `out` below the title line.
+    fn rows(out: &str) -> Vec<&str> {
+        let at = out.find("Network").expect("a title line");
+        out[at..].lines().skip(1).collect()
+    }
+
+    fn title(out: &str) -> &str {
+        out.lines().find(|l| l.contains("Network")).unwrap()
+    }
+
+    /// The table without `rpki`: the title line and the rows are what
+    /// they were before there was anything to show.
+    #[test]
+    fn the_table_is_unchanged_while_rpki_is_not_in_use() {
+        let out = show_bgp_ipv4(&view(false), args(&[]), false).unwrap();
+        assert!(out.starts_with(SHOW_BGP_HEADER), "{out}");
+        assert_eq!(
+            title(&out),
+            "    Network            Next Hop            Metric LocPrf Weight Path"
+        );
+        assert_eq!(
+            rows(&out),
+            [
+                " *>  192.0.2.0/24       10.0.0.2                               0 65002 65001 i",
+                " *>  198.51.100.0/24    10.0.0.2                               0 65002 65001 i",
+                " *>  203.0.113.0/24     10.0.0.2                               0 65002 65001 i",
+            ]
+        );
+    }
+
+    /// With `rpki`, each row is the same row behind its code, and the
+    /// title line moves over with it.
+    #[test]
+    fn the_table_gains_a_column_of_codes() {
+        let plain = show_bgp_ipv4(&view(false), args(&[]), false).unwrap();
+        let out = show_bgp_ipv4(&view(true), args(&[]), false).unwrap();
+        assert_eq!(title(&out), format!(" {}", title(&plain)));
+        let coded: Vec<String> = rows(&plain)
+            .iter()
+            .zip(['V', 'I', 'N'])
+            .map(|(row, code)| format!("{code}{row}"))
+            .collect();
+        assert_eq!(rows(&out), coded);
+        assert!(out.contains("RPKI validation codes: V valid, I invalid, N Not found"));
+
+        let out = show_bgp_ipv6(&view(true), args(&[]), false).unwrap();
+        let codes: Vec<&str> = rows(&out).iter().map(|row| &row[..4]).collect();
+        assert_eq!(codes, ["V *>", "I *>"]);
+        // `longer-prefix` renders the same rows.
+        let out = show_bgp_ipv4_longer(&view(true), args(&["198.51.0.0/16"]), false).unwrap();
+        assert_eq!(rows(&out).len(), 1, "{out}");
+        assert!(rows(&out)[0].starts_with("I *>  198.51.100.0/24"), "{out}");
+        let out = show_bgp_ipv4_longer(&view(false), args(&["198.51.0.0/16"]), false).unwrap();
+        assert!(rows(&out)[0].starts_with(" *>  198.51.100.0/24"), "{out}");
+    }
+
+    /// The JSON names the state under `rpki_validation_state`, and has
+    /// no such key without `rpki`.
+    #[test]
+    fn the_json_names_the_state() {
+        for (show, want) in [
+            (
+                show_bgp_ipv4(&view(true), args(&[]), true).unwrap(),
+                vec!["valid", "invalid", "not-found"],
+            ),
+            (
+                show_bgp_ipv6(&view(true), args(&[]), true).unwrap(),
+                vec!["valid", "invalid"],
+            ),
+            (
+                show_bgp_ipv4_longer(&view(true), args(&["192.0.2.0/24"]), true).unwrap(),
+                vec!["valid"],
+            ),
+        ] {
+            let json: serde_json::Value = serde_json::from_str(&show).unwrap();
+            let states: Vec<&str> = json
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|route| route["rpki_validation_state"].as_str().unwrap())
+                .collect();
+            assert_eq!(states, want);
+        }
+        for show in [
+            show_bgp_ipv4(&view(false), args(&[]), true).unwrap(),
+            show_bgp_ipv6(&view(false), args(&[]), true).unwrap(),
+            show_bgp_ipv4_longer(&view(false), args(&["192.0.2.0/24"]), true).unwrap(),
+            show_bgp_rpki_ipv4(&view(false), args(&["not-found"]), true).unwrap(),
+        ] {
+            assert!(!show.contains("rpki"), "{show}");
+        }
+    }
+
+    /// The detail view of a prefix has a line for the state, after the
+    /// AS path it was computed from.
+    #[test]
+    fn the_detail_view_has_a_line_for_the_state() {
+        for (prefix, state) in [
+            ("192.0.2.0/24", "valid"),
+            ("198.51.100.0/24", "invalid"),
+            ("203.0.113.0/24", "not-found"),
+        ] {
+            let out = show_bgp_ipv4(&view(true), args(&[prefix]), false).unwrap();
+            let lines: Vec<&str> = out.lines().collect();
+            let at = lines
+                .iter()
+                .position(|l| *l == format!("    RPKI validation state: {state}"))
+                .unwrap_or_else(|| panic!("no state line for {prefix}:\n{out}"));
+            assert_eq!(lines[at - 1], "    AS path: 65002 65001", "{out}");
+
+            let out = show_bgp_ipv4(&view(false), args(&[prefix]), false).unwrap();
+            assert!(out.contains("AS path: 65002 65001"), "{out}");
+            assert!(!out.contains("RPKI"), "{out}");
+        }
+        let out = show_bgp_ipv6(&view(true), args(&["2001:db8:2::/48"]), false).unwrap();
+        assert!(
+            out.contains("    RPKI validation state: invalid\n"),
+            "{out}"
+        );
+    }
+
+    /// `show bgp rpki <state> [ipv4|ipv6]`: the routes in that state.
+    #[test]
+    fn the_filter_lists_the_routes_in_one_state() {
+        let v = view(true);
+        for (state, prefix, code) in [
+            ("valid", "192.0.2.0/24", 'V'),
+            ("invalid", "198.51.100.0/24", 'I'),
+            ("not-found", "203.0.113.0/24", 'N'),
+        ] {
+            let out = show_bgp_rpki_ipv4(&v, args(&[state]), false).unwrap();
+            assert_eq!(rows(&out).len(), 1, "{state}:\n{out}");
+            assert!(
+                rows(&out)[0].starts_with(&format!("{code} *>  {prefix}")),
+                "{state}:\n{out}"
+            );
+            assert_eq!(
+                title(&out),
+                title(&show_bgp_ipv4(&v, args(&[]), false).unwrap())
+            );
+
+            let json = show_bgp_rpki_ipv4(&v, args(&[state]), true).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+            let routes = json.as_array().unwrap();
+            assert_eq!(routes.len(), 1);
+            assert_eq!(routes[0]["prefix"], prefix);
+            assert_eq!(routes[0]["rpki_validation_state"], state);
+            assert_eq!(routes[0]["best"], true);
+        }
+        let out = show_bgp_rpki_ipv6(&v, args(&["invalid"]), false).unwrap();
+        assert_eq!(rows(&out).len(), 1);
+        assert!(rows(&out)[0].starts_with("I *>  2001:db8:2::/48"), "{out}");
+        let out = show_bgp_rpki_ipv6(&v, args(&["not-found"]), false).unwrap();
+        assert!(rows(&out).is_empty(), "{out}");
+        assert_eq!(
+            show_bgp_rpki_ipv6(&v, args(&["not-found"]), true).unwrap(),
+            "[]"
+        );
+    }
+
+    /// Without `rpki` every route is not-found, and the table has no
+    /// column of codes.
+    #[test]
+    fn the_filter_without_rpki_finds_every_route_not_found() {
+        // The rows of `view` carry states a router without `rpki` never
+        // computes: there, a row is not-found.
+        let mut v = view(false);
+        for rows in v.shard.v4.0.values_mut() {
+            rows[0].rpki = RpkiState::NotFound;
+        }
+        for state in ["valid", "invalid"] {
+            let out = show_bgp_rpki_ipv4(&v, args(&[state]), false).unwrap();
+            assert!(rows(&out).is_empty(), "{out}");
+        }
+        let out = show_bgp_rpki_ipv4(&v, args(&["not-found"]), false).unwrap();
+        assert_eq!(out, show_bgp_ipv4(&v, args(&[]), false).unwrap());
+        assert_eq!(rows(&out).len(), 3);
+    }
+
+    /// A state has to be named, and has to be one of the three.
+    #[test]
+    fn the_filter_refuses_what_is_not_a_state() {
+        let v = view(true);
+        assert_eq!(
+            show_bgp_rpki_ipv4(&v, args(&[]), false).unwrap(),
+            "% Specify a validation state: valid, invalid or not-found\n"
+        );
+        assert_eq!(
+            show_bgp_rpki_ipv6(&v, args(&["notfound"]), false).unwrap(),
+            "% Unknown validation state: notfound\n"
+        );
+    }
+
+    /// `show bgp neighbor X received-routes`: the Adj-RIB-In rows carry
+    /// the state too, and the listing shows it the same way; an
+    /// advertised route has none, and its listing never does.
+    #[test]
+    fn an_adj_rib_listing_shows_the_state_when_asked() {
+        let routes: std::collections::BTreeMap<Ipv4Net, Vec<BgpRib>> = [
+            ("192.0.2.0/24", RpkiState::Valid),
+            ("198.51.100.0/24", RpkiState::Invalid),
+        ]
+        .into_iter()
+        .map(|(prefix, state)| {
+            (
+                prefix.parse().unwrap(),
+                vec![row(state, "65002 65001", "10.0.0.2")],
+            )
+        })
+        .collect();
+        let router_id = Ipv4Addr::new(10, 0, 0, 1);
+        let plain = show_adj_rib_routes(&routes, router_id, false, false).unwrap();
+        let coded = show_adj_rib_routes(&routes, router_id, false, true).unwrap();
+        assert!(!plain.contains("RPKI"), "{plain}");
+        assert_eq!(
+            title(&plain),
+            "    Network            Next Hop            Metric LocPrf Weight Path"
+        );
+        assert!(coded.contains("\nRPKI validation codes: V valid, I invalid, N Not found\n\n"));
+        assert_eq!(title(&coded), format!(" {}", title(&plain)));
+        assert_eq!(
+            rows(&coded)[..2],
+            [
+                format!("V{}", rows(&plain)[0]),
+                format!("I{}", rows(&plain)[1])
+            ]
+        );
+        assert!(rows(&plain)[0].starts_with(" *>  192.0.2.0/24"), "{plain}");
+        // Nothing else of the listing differs.
+        assert_eq!(rows(&coded)[2..], rows(&plain)[2..]);
+
+        let json = show_adj_rib_routes(&routes, router_id, true, true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json[0]["rpki_validation_state"], "valid");
+        assert_eq!(json[1]["rpki_validation_state"], "invalid");
+        let json = show_adj_rib_routes(&routes, router_id, true, false).unwrap();
+        assert!(!json.contains("rpki"), "{json}");
+    }
+}
+
 #[cfg(test)]
 mod detail_tests {
     use super::*;
@@ -9480,6 +9942,12 @@ impl Bgp {
             .set(show_bgp_ipv6::<Bgp>)
             .path("/show/bgp/ipv6/longer-prefix")
             .set(show_bgp_ipv6_longer::<Bgp>)
+            .path("/show/bgp/rpki")
+            .set(show_bgp_rpki_ipv4::<Bgp>)
+            .path("/show/bgp/rpki/ipv4")
+            .set(show_bgp_rpki_ipv4::<Bgp>)
+            .path("/show/bgp/rpki/ipv6")
+            .set(show_bgp_rpki_ipv6::<Bgp>)
             .path("/show/bgp/vpnv4")
             .set(show_bgp_vpnv4)
             .path("/show/bgp/vpnv6")

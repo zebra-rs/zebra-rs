@@ -167,6 +167,14 @@ impl BgpShard {
                     received: self.adj_in_count(ident, Afi::Ip, Safi::Unicast),
                 }]
             }
+            ShardMsg::RpkiAttach(view) => {
+                self.rpki = view;
+                Vec::new()
+            }
+            ShardMsg::RpkiRevalidateV4 { within, replay_all } => {
+                self.rpki_revalidate_v4(within.as_deref(), replay_all)
+            }
+            ShardMsg::RpkiReplayV4 { expect, update } => self.rpki_replay_v4(&expect, update),
             ShardMsg::Show(_) | ShardMsg::Shutdown => Vec::new(),
         }
     }
@@ -222,7 +230,8 @@ impl BgpShard {
             let Some((nlri, attr)) = route_update_ipv4(&ctx, &prefix, &rib, params.add_path) else {
                 continue;
             };
-            let Some(decision) = route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag)
+            let Some(decision) =
+                route_apply_policy_out(&ctx, &nlri, attr, rib.weight, rib.tag, rib.rpki)
             else {
                 continue;
             };
@@ -446,6 +455,13 @@ impl BgpShard {
         );
         rib.enhe_egress = enhe_egress;
         rib.from_client = from_client;
+        // Origin validation (RFC 6811) of an IPv4 unicast route, before
+        // inbound policy, which may match on the state. On the pre-policy
+        // AS_PATH: a policy that prepends does not change who originated
+        // the route. VPNv4 is not validated and stays not-found.
+        if rd.is_none() {
+            rib.rpki = self.rpki.state(ipnet::IpNet::V4(nlri.prefix), &rib.attr);
+        }
         // Adj-RIB-In keeps the pre-policy attribute (soft-reconfig replay).
         self.adj_in_mut(ident).add(rd, nlri.prefix, rib.clone());
 
@@ -464,6 +480,7 @@ impl BgpShard {
                     (*rib.attr).clone(),
                     0,
                     rib.tag,
+                    rib.rpki,
                 ),
                 None => crate::bgp::route::apply_policy_net(
                     &Default::default(),
@@ -473,6 +490,7 @@ impl BgpShard {
                     (*rib.attr).clone(),
                     0,
                     rib.tag,
+                    rib.rpki,
                 ),
             }
         } else {
@@ -774,6 +792,7 @@ impl BgpShard {
             nexthop_reachable,
             vrf_transit_only,
             decision,
+            rpki,
         } = u;
 
         // Adj-RIB-In keeps the pre-policy attribute (soft-reconfig
@@ -792,6 +811,7 @@ impl BgpShard {
         );
         rib.enhe_egress = enhe_egress;
         rib.from_client = from_client;
+        rib.rpki = rpki;
         match rd {
             Some(rd) => self
                 .adj_in_mut(ident)
@@ -1144,6 +1164,9 @@ impl BgpShard {
                         pre,
                         0,
                         stored.tag,
+                        // The state the stored row holds, which a
+                        // change of the VRPs keeps current.
+                        stored.rpki,
                     ),
                     None => crate::bgp::route::apply_policy_net(
                         &Default::default(),
@@ -1153,6 +1176,9 @@ impl BgpShard {
                         pre,
                         0,
                         stored.tag,
+                        // The state the stored row holds, which a
+                        // change of the VRPs keeps current.
+                        stored.rpki,
                     ),
                 };
                 match decision {
@@ -1305,6 +1331,7 @@ mod tests {
                 weight: 100,
                 tag: 0,
             }),
+            rpki: crate::rpki::RpkiState::NotFound,
         })
     }
 
@@ -1386,6 +1413,7 @@ mod tests {
                 weight: 100,
                 tag: 202,
             }),
+            rpki: crate::rpki::RpkiState::NotFound,
         }));
         let [ShardOut::BestPathV6 { selected, .. }] = &out[..] else {
             panic!("expected one BestPathV6");
@@ -1591,6 +1619,7 @@ mod tests {
                 weight: 0,
                 tag: 0,
             }),
+            rpki: crate::rpki::RpkiState::NotFound,
         })
     }
 

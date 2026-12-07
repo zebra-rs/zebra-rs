@@ -6671,6 +6671,24 @@ module config {
                policy in the other direction set. 0 means untagged and
                cannot be matched, matching FRR.";
           }
+          leaf "rpki" {
+            ext:help "Match the RPKI origin validation state";
+            type enumeration {
+              enum valid;
+              enum invalid;
+              enum not-found;
+            }
+            description
+              "Match the route's origin validation state (RFC 6811)
+               against the VRPs of `rpki`: `valid` when a VRP that
+               covers the prefix names the route's origin AS and a
+               max-length the prefix is within, `invalid` when VRPs
+               cover the prefix and none does, `not-found` when none
+               covers it. A received IPv4 or IPv6 unicast route is
+               given its state before the neighbor's inbound policy
+               runs; any other route is `not-found`. Nothing but a
+               policy acts on the state.";
+          }
           leaf "color" {
             ext:help "Match the BGP Color community";
             type uint32;
