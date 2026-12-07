@@ -18,6 +18,7 @@ members = [
   "crates/nd-packet",
   "crates/dhcp-packet",
   "crates/stamp-packet",
+  "crates/rtr-packet",
   "crates/fixedbuf",
   "bdd",
   "tools/bgp-bench",

@@ -1,0 +1,716 @@
+# RPKI for BGP — RTR client, origin validation, VRF, ASPA
+
+**Status: decisions confirmed 2026-12-06; PR 1 (the RTR codec, §6) is
+built, nothing else is.** The proposals of §2 were accepted as written;
+§8 records how each open question was closed, and the one (ASPA timing)
+that still is open.
+
+Plan for RPKI-based route security in zebra-rs BGP: an RPKI-to-Router (RTR)
+client that receives Validated ROA Payloads (VRPs) from validator caches, a
+VRP table, RFC 6811 origin validation of every IPv4/IPv6 unicast route,
+policy matching on the result, re-evaluation on VRP change without Route
+Refresh (RFC 9324), the configuration / show / clear CLI, and the same in a
+VRF. ASPA path verification is a later phase (§7).
+
+Out of scope: BGPsec (RFC 8205); running a validator (zebra-rs is an RTR
+client only — Routinator, rpki-client + StayRTR, FORT or RTRTR sit in
+front of it); SLURM files (RFC 8416, a validator-side feature — §2.10
+gives the local equivalent).
+
+References: RFC 6810 / 8210 (RTR v0 / v1), RFC 6811 + 8481 (origin
+validation and its clarifications), RFC 9324 (no Route Refresh), RFC 8893
+(export), RFC 8097 (validation-state extended community), RFC 9234 (BGP
+Role, already implemented — `bgp-rfc9234-plan.md`),
+draft-ietf-sidrops-8210bis (RTR v2) and
+draft-ietf-sidrops-aspa-verification. Vendor behaviour was looked up on
+2026-12-06; the pages are listed at the end.
+
+> §1.1 and §1.2 were checked against the RFC text when PR 1 was written:
+> RFC 6810, 6811 and 8210 are in `rfc/bgp/`, and every PDU length, type
+> code, error code and timer range below is pinned by a test in
+> `crates/rtr-packet`. RFC 8481, 8893, 8097 and 9324 are still summarised
+> from memory; add their text and re-read it in the PR that implements
+> them.
+
+## 0. What is already in the tree
+
+| Piece | Status |
+|---|---|
+| RTR client, VRP table, origin validation, ASPA | none |
+| `show bgp` header | already prints `RPKI validation codes: V valid, I invalid, N Not found` (`bgp/show.rs` `SHOW_BGP_HEADER`); no column behind it. `write_bgp_route_line` emits four status characters (`{stale}{valid}{best}{internal}`) |
+| Adj-RIB-In | **always stored, with the pre-policy attribute**, for every peer: the shard ingest does `adj_in_mut(ident).add(..)` unconditionally (`bgp/shard/dispatch.rs`, "Adj-RIB-In keeps the pre-policy attribute"). `soft-reconfiguration inbound` (`PeerConfig.soft_reconfig_in`) only chooses, on a *policy edit*, between replaying the stored table and sending Route Refresh (`peer.rs::apply_soft_in_peer`). RFC 9324's "keep the full Adj-RIB-In" is therefore already met |
+| Per-row replay | `route_soft_in_peer` / `route_soft_in_peer_table` (`route.rs`), shard half `handle_soft_in_v4` (`shard/dispatch.rs`) — re-runs inbound policy over a peer's stored rows and reports best-path deltas |
+| Inbound policy | `apply_policy_net` → `policy_list_apply_net` → `entry_matches(entry, prefix, attr, weight, tag)` (`route.rs`); one dual-stack path for v4/v6, in and out. Match clauses are fields on `PolicyEntry` (`policy/policy_list.rs`); the schema is `list policy / list entry / container match` in `config.yang` |
+| Sharding | at N>1 inbound policy runs in the shard against a replicated snapshot (`InPolicy`, pushed by `ShardMsg::PolicyReplace` from `Bgp::shard_replace_in_policy`); `BgpVrf` holds an inline `BgpShard` and never uses the pool |
+| Policy actor | `policy::serve`, `Message::{Subscribe,Register,…}`, `PolicyRx` (`policy/inst.rs`); spawned unconditionally in `main.rs` and subscribed to config + show. Both `Bgp` and each `BgpVrf` hold their own `policy_rx` — the shape to copy for an RPKI actor |
+| Per-VRF BGP | one `BgpVrf` task per `router bgp vrf X` (`bgp/vrf/`), sockets through `ProtoContext::for_vrf` (`SO_BINDTODEVICE`); shares `route.rs` ingest and the `BgpShowView` renderers with the default instance |
+| VRF-bound sockets outside BGP | `ProtoContext::for_vrf_no_rib(vrf_id, vrf_ifname)` exists (`context/proto.rs`) |
+| BGP Role | `otc-local-role` per neighbor (`PeerConfig.otc_local_role`) — the relationship ASPA needs is already configured |
+| AS_PATH helpers | `As4Path::contains_as_set_or_confed_set`, `strip_confed_segments`, `neighboring_as` (`crates/bgp-packet/src/attrs/aspath.rs`); no origin-AS helper |
+| RFC 8097 extended community | not decoded; the codec names `TransOpaque = 0x03` only, and 8097 is non-transitive opaque `0x43` |
+| Prefix trie | `prefix-trie = "0.10.2"` is already a dependency of `zebra-rs` |
+| TCP-AO | neighbor `tcp-ao { key-chain }`, key chains resolved through the policy actor |
+| Shared read-mostly state | precedent: `script::REGISTRY` is a `RwLock<Arc<Scripts>>` |
+| BDD helpers | scripted peers and servers live in `bdd/tests/scripts/*.py` |
+
+## 1. Semantics to implement (normative summary)
+
+### 1.1 RTR (RFC 8210, falling back to RFC 6810)
+
+PDUs — 8-octet header: version, type, a 16-bit field (session-id, error
+code, or flags + zero for Router Key; zero otherwise), length of the
+whole PDU. Fields the RFC marks "zero" and the flag bits above bit 0 are
+sent as zero and ignored on receipt.
+
+| Type | Name | Direction | Length |
+|---|---|---|---|
+| 0 | Serial Notify | cache → router | 12 |
+| 1 | Serial Query | router → cache | 12 |
+| 2 | Reset Query | router → cache | 8 |
+| 3 | Cache Response | cache → router | 8 |
+| 4 | IPv4 Prefix | cache → router | 20 |
+| 6 | IPv6 Prefix | cache → router | 32 |
+| 7 | End of Data | cache → router | 24 (v1, carries Refresh / Retry / Expire), 12 (v0) |
+| 8 | Cache Reset | cache → router | 8 |
+| 9 | Router Key (v1) | cache → router | variable — BGPsec; parsed and ignored |
+| 10 | Error Report | both | variable |
+| 11 | ASPA (v2 draft) | cache → router | variable — §7 |
+
+* **Session.** Connect, send Reset Query (or Serial Query when we hold a
+  session-id and serial), receive Cache Response, a run of prefix PDUs
+  (flag bit 0: 1 announce, 0 withdraw), End of Data. The set takes effect
+  **only at End of Data**, atomically.
+* **Incremental update.** Serial Notify, or the Refresh timer, triggers a
+  Serial Query. Cache Reset in reply means "I cannot give you a delta":
+  send Reset Query.
+* **Session-id mismatch** (RFC 8210 §5.1). A Reset Query's Cache Response
+  *sets* the session-id. Any later PDU that carries another one — the
+  Cache Response to a Serial Query, a Serial Notify, an End of Data —
+  means the cache is a different instance: send Error Report 0 (Corrupt
+  Data), close, and **flush everything learned from that cache at once**,
+  then reconnect with a Reset Query. The RFC makes the flush a MUST, so
+  the old set is *not* kept until the new End of Data. With the union of
+  §2.11 only that cache's contribution goes; a route it alone covered is
+  NotFound until the resync (fail-open).
+* **Timers** (v1, from End of Data; v0 uses the defaults): Refresh 3600 s
+  (1–86400), Retry 600 s (1–7200), Expire 7200 s (600–172800); a cache
+  must send Expire larger than both others. Expire runs from the last
+  successful End of Data; when it fires the cache's data is dropped.
+  **A TCP drop alone never flushes data.**
+* **Version negotiation** (RFC 8210 §7). Every connection starts with our
+  Reset Query or Serial Query at the highest version we implement. A
+  cache that answers in a lower version, or sends Error Report 4
+  (Unsupported Protocol Version) and closes, makes us retry at the lower
+  version. The negotiated version is remembered per cache. **A Serial
+  Notify that arrives before the first answer is ignored**, whatever
+  version it carries (version 0 caches send them early). Once negotiated,
+  a PDU in another version drops the session with Error Report 8.
+* **Errors.** Error codes 0–8; all are fatal except 2. Corrupt Data,
+  Withdrawal of Unknown Record and Duplicate Announcement: send Error
+  Report, close, reconnect with Reset Query. No Data Available: keep what
+  we have, retry after Retry. **An Error Report is never answered with an
+  Error Report** (§5.11): a broken one just drops the session.
+* **Transport.** Plain TCP, port 323 (`rpki-rtr`); in practice caches
+  listen elsewhere (Routinator 3323, StayRTR 8282), so the port is always
+  configurable. Protected transports: TCP-AO, SSH, TLS (324), TCP-MD5.
+
+### 1.2 Origin validation (RFC 6811, RFC 8481)
+
+A VRP is `(prefix, max-length, origin AS)`. For a route `(P, origin)`:
+
+1. *Covering* VRPs: every VRP whose prefix contains P (equal or shorter).
+2. None → **NotFound**.
+3. Any covering VRP with `VRP.asn == origin`, `origin` usable and
+   `len(P) <= VRP.max-length` → **Valid**.
+4. Otherwise → **Invalid**.
+
+Origin AS of a route: the rightmost AS of the final AS_PATH segment when
+that segment is an AS_SEQUENCE; **the local AS** when the AS_PATH is empty
+or its final segment is a confederation segment; **none** when the final
+segment is an AS_SET. "None" matches no VRP, so such a route is Invalid if
+covered and NotFound otherwise. AS 0 in a VRP never matches (RFC 7607): it
+makes the covered space Invalid unless another VRP matches.
+
+RFC 8481: set the state on **every** route — eBGP, iBGP, locally
+originated — and **apply no policy by default**. The operator's policy is
+the only thing that acts on the state.
+
+### 1.3 Change without Route Refresh (RFC 9324)
+
+New VRP data must not make the router ask its neighbors for a Route
+Refresh. Either keep the full Adj-RIB-In or keep the routes dropped by
+validation. zebra-rs keeps the full Adj-RIB-In already (§0).
+
+### 1.4 Later pieces
+
+* RFC 8893: an outbound `match` on the state uses the *effective* origin AS
+  as the route will be sent (after `local-as`, `as-override`,
+  `remove-private-as`, prepends).
+* RFC 8097: non-transitive opaque extended community `0x4300`, last octet
+  0 valid / 1 not-found / 2 invalid; iBGP only.
+
+## 2. Decisions (confirmed 2026-12-06)
+
+1. **Own codec crate, `crates/rtr-packet`.** Every protocol here has an
+   in-house codec crate (`bgp-packet`, `bfd-packet`, `stamp-packet`, …);
+   RTR is about a dozen PDU types, most of fixed length. NLnet Labs' `rpki` crate has an
+   RTR client, but it brings its own session model and dependency tree for
+   little code saved. The crate encodes both directions so tests and a BDD
+   stub can speak the cache side.
+2. **A top-level RPKI actor, `zebra-rs/src/rpki/`, not a BGP sub-module.**
+   It owns the `rpki { … }` configuration, the RTR sessions and the VRP
+   table, and is spawned unconditionally in `main.rs` next to the policy
+   actor (idle when unconfigured). Reason: the data is one per router and
+   has several readers — the default BGP task, every `BgpVrf` task and the
+   shard pool workers.
+3. **One VRP database for the whole daemon**, shared by the default
+   instance and all VRFs (§4). No per-VRF databases.
+4. **The table is shared by handle; changes are announced by message.**
+   `Arc<RpkiDb>` with the VRP tries behind a `RwLock`
+   (precedent: `script::REGISTRY`). Readers take the read lock for one
+   UPDATE's worth of lookups. Only the RPKI actor writes: a delta is
+   applied in place under the write lock; a full replacement is built
+   outside the lock and swapped in. **After** the write it sends
+   `RpkiRx::Changed` to every subscriber. A route validated just before
+   the write is re-validated when its task handles the message; one
+   validated just after already has the new answer. No lost update, no
+   ordering requirement beyond "message after write".
+5. **Validation state is a field on the row**: `BgpRib.rpki: RpkiState`
+   (`NotFound` default, `Valid`, `Invalid`; `repr(u8)` with the RFC 8097
+   values). Computed where inbound policy is computed — on the main task at
+   N=1 and in a VRF, in the shard at N>1 — immediately before policy, stored
+   on the Adj-RIB-In row and copied to the Loc-RIB row.
+6. **Policy only; never in best-path.** `match rpki {valid|invalid|not-found}`
+   is the single consumer. There is no implicit drop and no best-path step.
+   IOS / IOS-XE put validity into best-path selection by default and the
+   NLNOG guide tells operators to turn that off; XR and SR OS offer it as a
+   knob. Not offered here (§8.6).
+7. **Always on, every instance.** When the database has at least one source
+   (a cache or a static entry), every received IPv4/IPv6 unicast route in
+   every BGP instance gets a state. No enable knob, per RFC 8481's "mark
+   everything, act on nothing". With an empty database every route is
+   NotFound and the lookup is skipped. The V/I/N column is printed only
+   when `rpki` is configured (§8.3 for the per-VRF opt-in alternative).
+8. **Families: IPv4 unicast and IPv6 unicast (SAFI 1) only.** VPN, EVPN,
+   flowspec, labeled-unicast and the rest stay `NotFound` and unvalidated.
+9. **Re-evaluation is targeted and replays from Adj-RIB-In** (§5.4). It
+   never sends Route Refresh and does not depend on
+   `soft-reconfiguration inbound`.
+10. **Local static VRPs** (`rpki static …`), the Junos `static record` /
+    SR OS `static-entry` equivalent. They are one more source in the union,
+    cover the "my validator is wrong about this prefix" case, and make the
+    whole validation path testable in BDD before any RTR code exists.
+11. **Several caches: the union.** The router holds a session to every
+    configured cache; a VRP is in effect while at least one source
+    announces it (per-source bitmask on the entry). Additions therefore
+    take effect as soon as any cache has them and removals when the last
+    one drops them — fail-open in both directions. No `preference` in the
+    first cut (§8.4).
+12. **Transport: plain TCP first, TCP-AO second** (the key-chain machinery
+    exists). SSH and TLS need new dependencies and are deferred.
+13. **State spelling: `valid`, `invalid`, `not-found`** everywhere (config,
+    show, JSON), matching the existing legend and IOS; FRR's `notfound` is
+    not offered as an alias.
+
+## 3. CLI
+
+### 3.1 Configuration
+
+```
+rpki {
+  cache rtr1 {
+    address 192.0.2.10;          // IPv4 or IPv6
+    port 3323;                   // default 323
+    vrf mgmt;                    // VRF the session is made in; default: default VRF
+    source-address 192.0.2.1;    // optional
+    refresh-interval 300;        // optional overrides of the values the
+    retry-interval 60;           //   cache sends in End of Data
+    expire-interval 7200;
+    tcp-ao { key-chain RTR; }    // PR 6
+  }
+  cache rtr2 {
+    address 2001:db8::10;
+  }
+  static 192.0.2.0/24 {
+    origin-as 65001 { max-length 24; }   // max-length default: the prefix length
+    origin-as 65002;
+  }
+  static 2001:db8:100::/40 {
+    origin-as 0;                 // AS 0: nobody may originate this space
+  }
+  tracing { session; packet; table; }
+}
+```
+
+Set form: `set rpki cache rtr1 address 192.0.2.10`,
+`set rpki static 192.0.2.0/24 origin-as 65001 max-length 24`.
+
+YAML (what BDD configs use):
+
+```yaml
+rpki:
+  cache:
+    - name: rtr1
+      address: 192.0.2.10
+      port: 3323
+  static:
+    - prefix: 192.0.2.0/24
+      origin-as:
+        - as: 65001
+          max-length: 24
+```
+
+Schema notes:
+
+* `container rpki` at the root of `config.yang`'s `grouping config`, beside
+  `list policy` and the `*-set` lists. Presence-free: an empty container is
+  "not configured".
+* `list cache { key name; }` — a name, not the address, is the key, so two
+  caches on one host (different ports) are expressible and show / trace
+  lines have a stable label. `address` is required for the session to
+  start; a cache without one sits in `Idle (no address)`.
+* `list static { key prefix; list origin-as { key as; leaf max-length; } }`
+  — two nested single-key lists give the one-line `set` form above. The
+  tree has no composite-key list today, so this avoids needing one.
+* `must` is parsed but not evaluated: range and consistency checks
+  (`max-length` between the prefix length and 32 / 128, timer ranges of
+  §1.1, `expire-interval` greater than `refresh-interval` and
+  `retry-interval`) go in `config/check.rs` and the config callbacks.
+* Changing `address`, `port`, `vrf`, `source-address` or `tcp-ao` resets
+  that cache's session; timer overrides apply at the next End of Data.
+  Deleting a cache removes its contribution immediately.
+
+No knob is added under `router bgp` or `router bgp vrf X` in the first cut.
+
+### 3.2 Policy
+
+```
+policy RPKI-IN {
+    entry 10 {
+        action deny;
+        match {
+            rpki invalid;
+        }
+    }
+    entry 20 {
+        action permit;
+        match {
+            rpki valid;
+        }
+        set {
+            local-preference {
+                set 200;
+            }
+        }
+    }
+    entry 30 {
+        action permit;
+    }
+}
+
+router bgp {
+    neighbor 198.51.100.1 {
+        afi-safi ipv4 {
+            policy {
+                in RPKI-IN;
+            }
+        }
+    }
+}
+```
+
+The neighbor attachment is the existing per-AFI binding, unchanged; the
+same works on a neighbor under `router bgp vrf X`.
+
+* New leaf `match / rpki`, `enumeration { valid; invalid; not-found; }`,
+  → `PolicyEntry.match_rpki: Option<RpkiState>`.
+* Inbound: compared with the state just computed for the route.
+* Outbound (first cut): compared with the state stored on the Loc-RIB row,
+  i.e. the state the route had on receipt. RFC 8893's effective-origin
+  rule is PR 8.
+* Non-BGP consumers (OSPF / IS-IS redistribution policy): `match rpki`
+  joins the "BGP-only match never holds" list in `ospf/inst.rs` and its
+  twins.
+* Table-map and redistribution-into-BGP policies see `not-found`.
+
+### 3.3 Show and clear
+
+| Command | Output |
+|---|---|
+| `show rpki` | summary: caches and their state, VRP counts per family and per source, time and size of the last change |
+| `show rpki cache [NAME]` | per cache: address, port, VRF, state, protocol version, session-id, serial, Refresh / Retry / Expire (configured, received, remaining), VRPs contributed, last End of Data, connects, resets, last error |
+| `show rpki table [ipv4\|ipv6]` | every VRP: prefix, max-length, origin AS, sources |
+| `show rpki prefix P [origin-as N]` | VRPs covering P; with `origin-as`, the state a route `(P, N)` would get |
+| `show rpki as-number N` | VRPs naming AS N |
+| `show bgp [ipv4\|ipv6] rpki {valid\|invalid\|not-found}` | Loc-RIB routes in that state |
+| `show bgp vrf X …` | the same BGP commands inside a VRF |
+| `clear rpki cache [NAME]` | drop the session and resynchronise with Reset Query; the cache's data stays in use until the new End of Data |
+
+Existing BGP output gains:
+
+* A leading one-character column `V` / `I` / `N` on route lines in the
+  table views (Loc-RIB and `received-routes`), printed only when `rpki` is
+  configured; otherwise the lines are byte-identical to today.
+* `show bgp P` detail: a line `RPKI validation state: valid`.
+* JSON: `"rpki_validation_state": "valid" | "invalid" | "not-found"`,
+  absent when `rpki` is not configured.
+
+`show rpki …` is answered by the RPKI actor and is not VRF-scoped (one
+database). Every command renders JSON under `-j`. Grammar goes in
+`exec.yang` (`show rpki`, the `rpki` selector under `show bgp`) and
+`configure.yang`'s `clear` container.
+
+### 3.4 Tracing
+
+`rpki tracing { all; session; packet; table; }` in a
+`zebra-rpki-tracing.yang` module (pattern: `zebra-rib-tracing.yang`):
+`session` = connect / FSM / timers, `packet` = one line per PDU, `table` =
+VRP add / remove. BGP tracing gains a `rpki` category for per-route state
+changes during re-evaluation.
+
+## 4. VRF support
+
+### 4.1 What commercial vendors do
+
+| Vendor | In a VRF? | Shape |
+|---|---|---|
+| Cisco IOS-XR | yes | `bgp origin-as validation enable` under the VRF's address family; `rpki server` stays under the global `router bgp`; `bind-source` to reach a cache through a VRF. Reported working on 6.5.3 / 6.6.3 (community sources, not Cisco documentation) |
+| Juniper Junos | yes | a policy's `from validation-database` queries the validation database of its own routing instance and falls back to the primary instance |
+| Nokia SR OS | yes, from 19.7.R1 | `enable-origin-validation` on the VPRN BGP group; `rpki-session` under the base router or the management instance |
+| Cisco IOS / IOS-XE | apparently not | one lab report found no way to enable it in a VRF |
+| Arista EOS, Huawei VRP | not confirmed | nothing found either way |
+| FRR 10.0 (reference) | yes | `rpki` configured inside the `vrf` node, with its own caches |
+
+The pattern on the service-provider platforms: **one set of cache
+sessions, validation usable per VRF, and "which VRF do I reach the cache
+through" as a separate knob.** The use case is Internet-in-a-VRF: transit
+and peering sessions live in a VRF and need exactly the validation the
+default table would get.
+
+### 4.2 Design
+
+Three separate things, all covered:
+
+1. **Validation inside a VRF.** `BgpVrf` shares the ingest path, so
+   decision 7 applies unchanged: every IPv4/IPv6 unicast route received
+   from a CE / peer in a VRF gets a state from the one shared database, and
+   a policy bound to a VRF neighbor can `match rpki`. No configuration
+   under `router bgp vrf X`. Each `BgpVrf` subscribes to the RPKI actor at
+   spawn (as it does to the policy actor) and unsubscribes at despawn; it
+   must not rely on the default task relaying, although the default task
+   could (the `BgpVrfMsg::Tracing` mirror pattern).
+2. **Reaching a cache through a VRF.** `rpki cache NAME vrf V` builds the
+   session socket with `ProtoContext::for_vrf_no_rib`. The actor learns VRF
+   ids the way protocols do — config intent plus `RibRx::VrfAdd` — and the
+   session waits in `Idle (vrf not ready)` until both are present.
+3. **Routes that cross between tables.** A route imported into a VRF from
+   VPNv4/v6, or exported from one, is not a received unicast route there:
+   it is not validated and shows `not-found`. Validation happens where the
+   route was learned from a neighbor.
+
+What is deliberately not provided: per-VRF caches or per-VRF VRP sets (the
+FRR shape). If it is ever needed, the hook is a named database on
+`RpkiDb` and a `rpki database NAME` leaf under the VRF.
+
+## 5. Architecture
+
+### 5.1 Modules
+
+```
+crates/rtr-packet/            PDU codec, both directions, no I/O
+zebra-rs/src/rpki/
+  mod.rs      RpkiState, OriginAs, public handle types
+  inst.rs     the actor: config, show, subscriptions, source bookkeeping
+  rtr.rs      one RTR session: FSM, timers, pending set
+  table.rs    VrpTable + validate()
+  config.rs   /rpki/... callbacks
+  show.rs     show rpki ...
+```
+
+### 5.2 Data
+
+```rust
+pub enum RpkiState { Valid = 0, NotFound = 1, Invalid = 2 }   // RFC 8097 values
+pub enum OriginAs { As(u32), None }                           // None: AS_SET tail
+
+struct VrpEntry { max_len: u8, asn: u32, sources: u32 }       // bit per cache, bit 31 = static
+struct VrpTable {
+    v4: PrefixMap<Ipv4Net, SmallVec<[VrpEntry; 1]>>,
+    v6: PrefixMap<Ipv6Net, SmallVec<[VrpEntry; 1]>>,
+}
+pub struct RpkiDb { vrp: RwLock<VrpTable>, sources: AtomicU32 /* 0 = skip lookups */ }
+```
+
+* `validate(prefix, origin)` walks the covering nodes (at most 33 / 129)
+  and applies §1.2. Global VRP count is of the order of 10^6; the table is
+  tens of megabytes.
+* `As4Path::origin_as(local_as) -> OriginAs` is added to `bgp-packet`
+  beside `neighboring_as`, implementing the §1.2 origin rule (including
+  confederation tails).
+* An entry is *in effect* while `sources != 0`. The actor reports a change
+  only when an entry goes between zero and non-zero.
+
+### 5.3 Messages
+
+```rust
+// to the actor
+enum Message { Subscribe { who: String, tx }, Unsubscribe { who: String } }
+// from the actor, always sent after the table write
+enum RpkiRx {
+    Changed { v4: Arc<[Ipv4Net]>, v6: Arc<[Ipv6Net]> },  // prefixes of the VRPs that changed
+    ChangedAll,                                           // initial sync, or a very large delta
+}
+```
+
+`who` is `bgp` or `bgp-vrf:<name>`. The lists are deduplicated and a
+prefix already covered by another entry of the list is dropped. Above a
+threshold (to be measured; start at 10 000 entries) the actor sends
+`ChangedAll`.
+
+### 5.4 Re-evaluation
+
+A changed VRP for prefix Q can alter the state of exactly the routes whose
+prefix lies inside Q. `AdjRibTable` is a `BTreeMap` keyed by `Ipv4Net` /
+`Ipv6Net`, which `ipnet` orders by address and then length, so those rows
+are one contiguous range starting at Q (pin this with a unit test).
+
+On `Changed`, per BGP task (and per shard at N>1, via a new
+`ShardMsg::RpkiRevalidate` fanned out by the main task):
+
+1. For each peer, for each Q: range-scan the peer's v4 / v6 Adj-RIB-In.
+2. Recompute the state of each row. Unchanged → next row.
+3. Changed → store it on the Adj-RIB-In row, then:
+   * if the peer's inbound policy uses `match rpki` (a `uses_rpki` flag
+     computed when the `InPolicy` snapshot is built, following `call`
+     chains): replay that one row through the same per-row path soft-in
+     uses — policy, Loc-RIB, best-path, FIB, advertise;
+   * otherwise update the state on the Loc-RIB row in place; no best-path
+     run, no advertisement.
+4. `ChangedAll` is the same walk over every row.
+
+The walk is chunked and yields between chunks so keepalives and the
+liveness lane are not starved; a full table against a full VRP set is a
+few million trie lookups.
+
+Start-up order is not controlled: BGP sessions may come up before the
+first cache synchronises, in which case routes are first accepted as
+`not-found` and corrected by the `ChangedAll` that follows the first End
+of Data (§8.5).
+
+### 5.5 RTR session FSM
+
+`Idle → Connecting → Syncing(reset) → Synced ⇄ Syncing(serial)`, with
+`Retry` wait on any failure. PDUs between Cache Response and End of Data
+accumulate in a pending set; End of Data hands the actor one delta
+(serial query) or one complete set (reset query), which the actor diffs
+against that cache's current contribution before writing. Expire is
+tracked per cache by the actor, independent of the TCP state. A
+session-id mismatch is the one session failure that also clears the
+cache's contribution straight away (§1.1); every other failure leaves it
+to Expire.
+
+The codec (`rtr_packet::Packet::decode`) hands the FSM one PDU at a time
+with the version it was sent in, and rejects a bad header as soon as its
+eight octets are in. What the FSM adds on top: the version and session-id
+comparisons, `Timers::clamped()` on a received End of Data, and the
+answer to a `ParseError` — `ErrorReport::new(err.error_code(), <the PDU
+still at the front of the buffer>, text)` unless `!err.reportable()`,
+then close.
+
+Bounds: every fixed-layout PDU is length-checked before parsing; Error
+Report text and an oversized PDU are capped; a per-cache VRP ceiling
+(compile-time, a few million) turns a runaway cache into a session error
+instead of an allocation failure. The codec keeps the parsing rules the
+other packet crates follow: parse from a bounded slice, reject trailing
+bytes, enforce the fixed length of each type, and never panic on input.
+
+## 6. Phases (one PR each, smallest first)
+
+### PR 1 — codec (`crates/rtr-packet`) — built
+* RFC 6810 / 8210 / 6811 text into `rfc/bgp/`.
+* PDU types 0–10 for v0 and v1, parse and emit, both directions; Router
+  Key decoded structurally and left to the caller; a bad version, type or
+  length → typed `ParseError` carrying the header and mapping to the Error
+  Report code (4, 5 or 0).
+* Two entry points: `Packet::parse` (exactly one PDU) and
+  `Packet::decode` (off a growing `BytesMut`; `Ok(None)` while
+  incomplete; buffer untouched on error).
+* A PDU is capped at 65 535 octets (`MAX_PDU_LEN`): only Router Key and
+  Error Report are variable, and the cap is checked from the header.
+* Not in the codec, by design: session-id / serial tracking, timer range
+  enforcement (`Timers::is_valid` / `clamped` are offered, parsing accepts
+  any value), host bits in a prefix (kept as sent; `net()` masks them),
+  duplicate announcements and unknown withdrawals.
+* Tests: round-trip of every PDU in both versions against byte strings
+  written out from the RFC diagrams, v0 vs v1 End of Data, every wrong
+  length for every fixed-length type, truncated / over-length / trailing
+  input, prefix / max-length combinations, Error Report inner lengths,
+  stream decoding in every chunk size, and a deterministic
+  no-panic sweep (truncations, single-octet changes, random bodies).
+* **Not done: a byte stream recorded from a real cache.** The public
+  cache tried from the development host was unreachable (IPv4 timed out,
+  no IPv6 route), so the vectors are RFC-derived only. First contact with
+  Routinator / StayRTR happens in PR 5; record a fixture there.
+
+### PR 2 — RPKI actor, static VRPs, `show rpki` (no effect on routing)
+* `zebra-rs/src/rpki/` with `inst.rs`, `table.rs`, `config.rs`, `show.rs`;
+  spawn + config / show subscription in `main.rs`.
+* `container rpki { list static … }` in `config.yang`; `show rpki`,
+  `show rpki table`, `show rpki prefix`, `show rpki as-number` in
+  `exec.yang`. Grammar pinned by a `config/manager.rs` parse test.
+* `validate()` unit tests: the RFC 6811 truth table, AS 0, AS_SET origin,
+  empty path, max-length edges, v4 and v6.
+
+### PR 3 — validation, `match rpki`, show column, re-evaluation (default instance)
+* `As4Path::origin_as`; `BgpRib.rpki`; state computed before inbound
+  policy on main and in the shard; `RpkiDb` handle passed to `Bgp` and the
+  pool workers at spawn.
+* `PolicyEntry.match_rpki`, the `match rpki` leaf, the extra argument
+  through `apply_policy_net` / `policy_list_apply_net` / `entry_matches`
+  and every caller; OSPF / IS-IS skip lists.
+* `RpkiRx` subscription, `ShardMsg::RpkiRevalidate`, `InPolicy.uses_rpki`,
+  the chunked walk of §5.4.
+* Show: the V/I/N column, detail line, JSON key,
+  `show bgp [ipv4|ipv6] rpki <state>`.
+* Unit tests at N=1 and N>1. BDD `bgp_rpki.feature`, static VRPs only:
+  states V / I / N on v4 and v6; `match rpki invalid` deny; removing the
+  static VRP brings the route back **while the neighbor's Route Refresh
+  counter does not move**; adding one removes it again.
+
+### PR 4 — VRF
+* `BgpVrf` subscribes / unsubscribes; `show bgp vrf X … rpki`.
+* BDD: an eBGP neighbor in a VRF, policy on it, same add / remove cycle;
+  a second VRF without the policy is unaffected.
+
+### PR 5 — RTR client over TCP
+* `rtr.rs` FSM and timers; `list cache`; union bookkeeping; Expire;
+  `show rpki cache`, `clear rpki cache`; `rpki tracing`.
+* `bdd/tests/scripts/rtr_cache.py`: a stub cache serving a VRP file, with
+  a way to bump the serial, restart with a new session-id, answer Cache
+  Reset, and speak v0 only. BDD: initial sync, incremental add / withdraw,
+  session-id change, cache down then Expire, two caches (union), version
+  fallback.
+* Manual interop: Routinator, StayRTR (fed by rpki-client), RTRTR.
+
+### PR 6 — cache in a VRF, source address, TCP-AO
+* `vrf`, `source-address`, `tcp-ao { key-chain }` on a cache; a key-chain
+  consumer must `Register` with the policy actor or nothing is installed.
+
+### PR 7 — documentation
+* Book: a new BGP chapter (next free number, `ch-02-50-bgp-rpki.md`
+  today) + `SUMMARY.md`; `match rpki` in `ch-05-02-policy-match.md`; the
+  legend and new commands in `ch-02-48-bgp-show.md`; rows for RFC 6810,
+  6811, 8210, 8481, 9324 in `appendix-b-supported-rfcs.md`;
+  `show-commands-json-output.md` catalogue. `CHANGELOG.yaml` at the
+  release cut.
+
+### PR 8 — optional follow-ups
+* RFC 8893: outbound `match rpki` on the effective origin AS, with a
+  targeted soft-out when VRPs change.
+* RFC 8097: decode and display the community (`ovs:valid` …); a
+  per-neighbor send knob for iBGP (must join `UpdateGroupSig`); an option
+  to take the state from an iBGP peer's community. Low priority: NLNOG
+  advises against signalling the state over iBGP because every state
+  change becomes an iBGP update.
+* Validation of locally originated routes for display.
+* Labeled-unicast.
+
+### PR 9 — ASPA (§7)
+
+## 7. ASPA (later phase, sketch only)
+
+The verification draft was in IESG evaluation and RTR v2 still a draft
+when this was written (per the 2026-12 survey; not re-checked). Re-read
+the current revisions before starting. BIRD 2.16 and OpenBGPD 7.8 are the
+interop references.
+
+* **RTR v2.** Open at version 2, fall back to 1 then 0. ASPA PDU (type
+  11): customer AS + provider AS list; an announce replaces that cache's
+  previous record for the customer.
+* **Table.** `customer AS → provider set`, the union across sources, with
+  the same per-source bookkeeping and `Changed`-style notification (keyed
+  by customer AS; re-evaluation finds affected routes by AS_PATH content,
+  which needs an index or a full walk — to be designed).
+* **Verification.** Two procedures, chosen by who sent the route. The
+  relationship comes from `otc-local-role`:
+
+  | Local role toward the neighbor | Route came from | Procedure |
+  |---|---|---|
+  | `provider` | a customer | upstream |
+  | `peer` | a lateral peer | upstream |
+  | `route-server` | an RS client | upstream |
+  | `route-server-client` | a route server | upstream |
+  | `customer` | a provider | downstream |
+  | none | — | not verified |
+
+  Outcome `valid` / `invalid` / `unknown`. A path with an AS_SET, or whose
+  first AS is not the neighbor's (unless the neighbor is a route server),
+  is `invalid`.
+* **CLI.** `match aspa {valid|invalid|unknown}`; `show rpki aspa
+  [customer N]`; an `A`-style code or a detail line in `show bgp`.
+  Family scope as for ROV.
+
+## 8. Questions closed on 2026-12-06, and the one still open
+
+Questions 1–7 each had a proposal and were closed in favour of it. The
+alternative is kept on each line because it is the first thing to revisit
+if the choice turns out wrong. Question 8 had no proposal and is still
+open; it blocks nothing before PR 9.
+
+1. **Codec:** own `crates/rtr-packet`. Not NLnet Labs' `rpki` crate.
+2. **Config root:** top-level `rpki { … }`. Not under `router bgp`
+   (IOS-XR, Arista).
+3. **VRF opt-in:** always validate in every instance. No per-VRF /
+   per-address-family enable as on IOS-XR and SR OS. Always-on only
+   marks; the visible cost is an `I` on customer routes in an L3VPN VRF
+   whose origin AS is private.
+4. **Several caches:** the union. No FRR-style preference groups with
+   fail-over.
+5. **Start-up:** accept routes before the first cache sync and correct
+   them afterwards (fail-open). No hold of inbound unicast until a cache
+   has synchronised.
+6. **Best-path knob:** none; policy-only. No "invalid is unusable" /
+   "prefer valid" at instance level (SR OS, IOS-XR).
+7. **Cache by hostname:** addresses only in the first cut.
+8. **ASPA timing — open:** start on the draft or wait for the RFC? ASPA
+   is the last phase either way (PR 9); decide when PR 5 is in, against
+   the draft revisions current then.
+
+## 9. Gotchas to carry into implementation
+
+* Adj-RIB-In is always stored; do **not** gate re-evaluation on
+  `soft-reconfiguration inbound`, and do not call the Route Refresh
+  fallback in `apply_soft_in_peer` from the RPKI path.
+* Replay a re-evaluated row through the existing soft-in per-row path, not
+  a second implementation of ingest — the replay must re-derive everything
+  ingest derives.
+* N>1: the v4 Loc-RIB and Adj-RIB-In live in the pool. The pool workers
+  need the `RpkiDb` handle, re-evaluation must be dispatched to them, and
+  any show that reads Adj-RIB-In must gather from them. The main-side
+  mirror rows carry the state because it is a `BgpRib` field.
+* A state change with unchanged attributes must still reach the Loc-RIB
+  row (show reads it) without triggering an advertisement, unless an
+  outbound policy or a future RFC 8097 send knob depends on it.
+* Any per-neighbor *outbound* knob added later (RFC 8097 send, RFC 8893)
+  must join `UpdateGroupSig` and bump `SIGNATURE_VERSION`.
+* A new YANG module only loads if `config.yang` imports it; pin every new
+  grammar path with a `config/manager.rs` parse test.
+* A per-VRF task never sees instance-scoped config; `BgpVrf` gets RPKI
+  data only through its own subscription to the actor.
+* The V/I/N column shifts route lines by one character when `rpki` is
+  configured; BDD steps that match a line prefix such as `*>` keep working
+  only because they are substring matches — check before relying on it.
+* BDD: a `should not contain` on a dropped Invalid route is vacuous until
+  a positive assertion shows the route was there; end every feature with
+  Teardown.
+* `cargo fmt` before every commit; full suite is
+  `cargo test --workspace --exclude bdd`.
+
+## Sources (vendor behaviour, read 2026-12-06)
+
+* NLNOG BGP Filter Guide, "Rejecting RPKI Invalid BGP Routes" — https://bgpfilterguide.nlnog.net/guides/reject_invalids/
+* "RPKI on IOS-XR (VRF)", CCIE SP lab notes — https://ccie-sp.gitbook.io/ccie-spv5.1-labs/labs/bgp-rpki/rpki-on-ios-xr-vrf
+* NLnet Labs RPKI list, "RPKI on IOS-XR and VRF's", 2020-03 — https://lists.nlnetlabs.nl/pipermail/rpki/2020-March/000152.html
+* Juniper, "BGP Origin Validation" — https://www.juniper.net/documentation/us/en/software/junos/bgp/topics/topic-map/bgp_origin_validation.html
+* Nokia 7750 SR Unicast Routing Protocols Guide, BGP prefix origin validation — https://infocenter.nokia.com/public/7750SR222R1A/topic/com.nokia.Unicast_Guide/bgp_prefix_orig-d497e11185.html
+* FRRouting release notes (per-VRF RPKI) — https://www.github.com/FRRouting/frr/releases

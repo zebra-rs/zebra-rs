@@ -1,0 +1,17 @@
+[package]
+name = "rtr-packet"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Codec for the RPKI-to-Router protocol (RFC 6810 version 0, RFC 8210 version 1)"
+
+[dependencies]
+bytes = "1.9"
+ipnet = "2.10"
+
+[dev-dependencies]
+hex-literal = "1.0"
+
+[lints]
+workspace = true
