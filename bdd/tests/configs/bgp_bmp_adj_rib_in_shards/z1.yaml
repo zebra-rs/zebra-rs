@@ -51,7 +51,7 @@ router:
     bmp:
       target:
       # The station is shown both RIBs of both families. With shard
-      # workers, what was received of IPv4 is the one that is not sent.
+      # workers, what was received of IPv4 comes from them.
       - name: c1
         address: 192.168.50.3
         port: 5000
