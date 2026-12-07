@@ -126,10 +126,6 @@ pub fn nbr_hold_timer_expire(
     // a half-populated state. Drop the row so the next hello starts
     // from scratch.
     link.state.nbrs.get_mut(&level).remove(&sys_id);
-    if was_up {
-        let counter = link.state.nbrs_up.get_mut(&level);
-        *counter = counter.saturating_sub(1);
-    }
 
     // RFC 5882 §5: if the timed-out adjacency was Up and had BFD attached,
     // release the BFD session — but only when `release_bfd` is set. The

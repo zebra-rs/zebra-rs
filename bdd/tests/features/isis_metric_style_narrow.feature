@@ -26,6 +26,8 @@ Feature: IS-IS with narrow metrics (metric-style narrow)
   - Segment Routing and TI-LFA need the wide TLVs. Configured with
     narrow metrics they are accepted, and `show isis summary` says they
     are not advertised.
+  - n1's one neighbour is on a point-to-point circuit, which holds no
+    DIS election: `show isis interface detail` counts it all the same.
 
   Config files: n1.yaml  n2.yaml  n3.yaml
 
@@ -65,7 +67,7 @@ Feature: IS-IS with narrow metrics (metric-style narrow)
 
   Scenario: A metric above 63 is advertised as 63
     Given the test topology exists
-    Then show command "show isis interface detail" in namespace "n1" should contain "Metric: 100 (advertised as 63, metric-style narrow)"
+    Then show command "show isis interface detail" in namespace "n1" should contain "Metric: 100 (advertised as 63, metric-style narrow), Active neighbors: 1"
     And show command "show isis database detail" in namespace "n2" should contain "Neighbor ID: 0000.0000.0002.00, Metric: 63"
     And show command "show isis database detail" in namespace "n2" should contain "IP Internal Reachability: 192.168.90.0/30 (Metric: 63)"
     And show command "show isis database detail" in namespace "n2" should contain "IPv6 Reachability: 2001:db8:90:a::/64 (Metric: 63)"

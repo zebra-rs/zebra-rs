@@ -29,6 +29,7 @@ use super::ifsm::{self, has_level};
 use super::lsp::PacketMessage;
 use super::neigh::Neighbor;
 use super::network::{P2P_ISS, read_packet, write_packet};
+use super::nfsm::NfsmState;
 use super::socket::isis_socket;
 use super::srmpls::IsisLabelMap;
 use super::tracing::IsisTracing;
@@ -933,9 +934,6 @@ pub struct LinkState {
     // Neighbors.
     pub nbrs: Levels<BTreeMap<IsisSysId, Neighbor>>,
 
-    // Up neighbors.
-    pub nbrs_up: Levels<u32>,
-
     // Neighbours whose attached BFD session is currently Down (RFC 5882
     // §3.2 hold-down). While a neighbour's system-id sits in this set the
     // NFSM refuses to (re-)promote its adjacency to Up even though IIHs keep
@@ -1336,9 +1334,7 @@ impl Isis {
                 let _ = self.tx.send(Message::LspPurge(level, lsp_id));
             }
 
-            // Reset per-level Up-neighbor counter and adjacency
-            // bookkeeping.
-            *link.state.nbrs_up.get_mut(&level) = 0;
+            // Reset per-level adjacency bookkeeping.
             *link.state.adj.get_mut(&level) = None;
             *link.timer.csnp.get_mut(&level) = None;
             self.lsdb.get_mut(&level).adj_clear(ifindex);
@@ -2200,7 +2196,7 @@ pub fn config_network_type(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Opt
     // so a stale P2P adj indefinitely blocks the LAN transition and
     // our LSP keeps advertising the P2P-style ExtIsReach. Bounce
     // the link via link_state_down + link_state_up — drops nbrs,
-    // clears adj / dis_status / nbrs_up, re-originates LSP, and
+    // clears adj / dis_status, re-originates LSP, and
     // schedules SPF for both levels. Adjacencies rebuild through
     // the normal hello / NFSM path under the new type.
     if type_changed {
@@ -2615,6 +2611,21 @@ fn advertised_metric(link: &IsisLink, style: MetricStyle) -> Option<u32> {
     (advertised != link.config.metric()).then_some(advertised)
 }
 
+/// The neighbours of `link` that are Up at `level`.
+///
+/// Counted from the neighbours when asked. There was a counter beside
+/// them, set by the DIS election and by nothing else: a point-to-point
+/// circuit holds no election, and said `Active neighbors: 0` with its
+/// adjacency Up.
+fn active_neighbors(link: &IsisLink, level: Level) -> u32 {
+    link.state
+        .nbrs
+        .get(&level)
+        .values()
+        .filter(|nbr| nbr.state == NfsmState::Up)
+        .count() as u32
+}
+
 pub fn show_detail_entry(
     buf: &mut String,
     link: &IsisLink,
@@ -2629,7 +2640,7 @@ pub fn show_detail_entry(
         "    Metric: {}{}, Active neighbors: {}",
         link.config.metric(),
         advertised,
-        link.state.nbrs_up.get(&level)
+        active_neighbors(link, level)
     )?;
     let padding = padding_column(&link.config);
     writeln!(
@@ -2668,7 +2679,7 @@ fn build_level_info(link: &IsisLink, level: Level, style: MetricStyle) -> LevelI
     LevelInfo {
         metric: link.config.metric(),
         advertised_metric: advertised_metric(link, style),
-        active_neighbors: *link.state.nbrs_up.get(&level),
+        active_neighbors: active_neighbors(link, level),
         hello_interval: link.config.hello_interval(),
         holddown_count: link.config.holddown_count(),
         padding,
@@ -3740,5 +3751,70 @@ mod dis_history_tests {
 
         assert_eq!(stats.history[1].from_sys_id, None);
         assert_eq!(stats.history[1].to_sys_id, Some(c));
+    }
+}
+
+#[cfg(test)]
+mod active_neighbor_tests {
+    use super::*;
+
+    fn sys_id(s: &str) -> IsisSysId {
+        s.parse().unwrap()
+    }
+
+    fn link() -> IsisLink {
+        let (ptx, prx) = mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        IsisLink {
+            ifindex: 3,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: LinkFlags::empty(),
+            circuit_id: 0,
+            config: LinkConfig::default(),
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        }
+    }
+
+    fn neighbor(link: &mut IsisLink, level: Level, id: &str, state: NfsmState) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Box::leak(Box::new(rx));
+        let mut nbr = Neighbor::new(tx, link.ifindex, NetworkType::P2p, sys_id(id), None);
+        nbr.state = state;
+        link.state.nbrs.get_mut(&level).insert(sys_id(id), nbr);
+    }
+
+    /// A point-to-point circuit holds no DIS election, which was the
+    /// one place the count of Up neighbours was set: with its adjacency
+    /// Up the circuit said `Active neighbors: 0`. The count is of the
+    /// neighbours that are Up, at the level asked for, whatever the
+    /// circuit.
+    #[tokio::test]
+    async fn the_up_neighbours_of_a_point_to_point_circuit_are_counted() {
+        let mut link = link();
+        assert_eq!(active_neighbors(&link, Level::L2), 0);
+
+        neighbor(&mut link, Level::L2, "0000.0000.0002", NfsmState::Up);
+        neighbor(&mut link, Level::L2, "0000.0000.0003", NfsmState::Init);
+        assert_eq!(active_neighbors(&link, Level::L2), 1);
+        assert_eq!(active_neighbors(&link, Level::L1), 0);
+
+        let mut text = String::new();
+        show_detail_entry(&mut text, &link, Level::L2, MetricStyle::Wide).unwrap();
+        assert!(
+            text.starts_with("    Metric: 10, Active neighbors: 1\n"),
+            "{text}"
+        );
+        let info = build_level_info(&link, Level::L2, MetricStyle::Wide);
+        assert_eq!(info.active_neighbors, 1);
+
+        // An adjacency that falls back to Init is one no more, and one
+        // at the other level is that level's.
+        let nbrs = link.state.nbrs.get_mut(&Level::L2);
+        nbrs.get_mut(&sys_id("0000.0000.0002")).unwrap().state = NfsmState::Init;
+        neighbor(&mut link, Level::L1, "0000.0000.0004", NfsmState::Up);
+        assert_eq!(active_neighbors(&link, Level::L2), 0);
+        assert_eq!(active_neighbors(&link, Level::L1), 1);
     }
 }

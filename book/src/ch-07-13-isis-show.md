@@ -182,6 +182,9 @@ Interface: r2-r4, State: Up, Active, Circuit Id: 0x04
     Adjacency: Up 0000.0000.0004.02
 ```
 
+`Active neighbors:` is the number of neighbours that are Up at the
+level, on a point-to-point circuit as on a LAN.
+
 Under a [`metric-style`](ch-07-14-isis-metric-style.md) that sends the
 old-style TLVs (`narrow`, `transition`, `narrow-transition`) a metric
 above 63 is advertised as 63, and the line shows both:

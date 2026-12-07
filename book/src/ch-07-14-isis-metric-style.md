@@ -125,10 +125,10 @@ shows both:
 n1> show isis interface detail
 ...
 Interface: n1-n2, State: Up, Active, Circuit Id: 0x02
-  Type: p2p, Level: L2, SNPA: ba:f6:15:1f:b8:6b, MTU: 1500
+  Type: p2p, Level: L2, SNPA: 7a:43:48:b6:f7:de, MTU: 1500
   LSP MTU: 1497
   Level-2 Information:
-    Metric: 100 (advertised as 63, metric-style narrow), Active neighbors: 0
+    Metric: 100 (advertised as 63, metric-style narrow), Active neighbors: 1
 ```
 
 and the neighbours compute with 63:

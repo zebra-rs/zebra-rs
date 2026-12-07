@@ -877,8 +877,6 @@ pub fn hello_p2p_recv(link: &mut LinkTop, pdu: IsisP2pHello, mac: Option<MacAddr
             }
             *link.state.adj.get_mut(&level) = None;
             link.lsdb.get_mut(&level).adj_clear(nbr.ifindex);
-            let counter = link.state.nbrs_up.get_mut(&level);
-            *counter = counter.saturating_sub(1);
             nbr.event(Message::Ifsm(HelloOriginate, nbr.ifindex, Some(level)));
         }
 
