@@ -11,6 +11,197 @@
 # Fields "distribution" and "urgency" are optional per-entry; if you omit them,
 # changelog-gen.sh defaults to distribution "unstable" and urgency "medium".
 
+- semver: 26.12.2
+  date: 2026-12-06T18:00:00+09:00
+  distribution: unstable
+  urgency: medium
+  packager: Kunihiro Ishiguro <kunihiro@zebra.rs>
+  changes:
+    - note: |
+        ### Upgrade notes
+        * The DHCP servers' `shared-network-name <name>` list is
+          `pool <name>`, in `service dhcp-server`, `service
+          dhcpv6-server` and their `vrf <name>` copies. It is the
+          word `show dhcp server leases pool <name>` already
+          uses. A saved configuration with `shared-network-name`
+          no longer parses, and there is no alias
+        * A DHCP pool is one subnet: `subnet <prefix>` is a leaf of
+          the pool, and what was under a subnet entry is directly
+          under the pool (`pool LAN subnet 10.1.0.0/24`, `pool LAN
+          range 0 start 10.1.0.100`). `subnet` and `subnet-id` are
+          mandatory. Several subnets on one link are one pool
+          each. A line of the old shape no longer parses
+        * The JSON a configuration subscriber receives follows:
+          the key is `pool`, and a pool has `"subnet": "<prefix>"`
+          where it had a list of subnets. insomnia reads it from
+          zebra-rs/insomnia#38 on, and refuses the old shape
+        * zebra-rs sets `net.ipv4.udp_l3mdev_accept` to 1 at
+          startup, as it does `net.ipv4.tcp_l3mdev_accept`, so
+          that BFD hears a neighbor in a VRF. The setting is the
+          host's: every UDP socket bound to no VRF is delivered
+          what arrives in one
+        * A BGP neighbor that takes the connection and sends no
+          OPEN is sent NOTIFICATION Hold Timer Expired after 240
+          seconds, and the peer starts again from Idle. The wait
+          had no bound
+        * A `passive-mode` BGP neighbor is not dialed when its
+          interface comes up or gets its address. Where the
+          neighbor listens, the session used to come up on that
+          dial
+    - note: |
+        ### IS-IS: narrow metrics
+        * `router isis metric-style` says which metric TLVs the
+          router sends and computes routes from, in the default
+          instance and in `router isis vrf <name>`, each instance
+          its own. Absent is `wide`, which is what it did before:
+          Extended IS Reachability (22) and Extended IP
+          Reachability (135). A router with narrow metrics, the
+          Cisco IOS default, was shown and contributed no routes
+        * `narrow` sends and reads the old-style TLVs: IS
+          Reachability (2), IP Internal Reachability (128) and IP
+          External Reachability (130). `transition` sends and
+          reads both styles, at the lower metric where the two
+          differ (RFC 3787)
+        * `narrow-transition` and `wide-transition` send one style
+          and read both, as Cisco's `metric-style narrow
+          transition` and `wide transition` do. A domain moved
+          through them has no router that says each neighbour and
+          each IPv4 prefix twice
+        * An old-style metric is six bits. Every style that sends
+          an old-style TLV advertises a metric above 63 as 63,
+          `transition` in its wide TLVs too, so that the two say
+          one topology. The configuration is kept, and `show isis
+          interface detail` has the advertised metric next to it
+        * Redistributed prefixes go in TLV 130, with the I/E bit
+          of `metric-type external`. An external metric is read
+          as 64 plus its six bits, and its route ranks below every
+          route of an internal metric (RFC 5302). Under `narrow`
+          a router further than 1023 is unreachable
+        * IPv6 reachability, the multi-topology TLVs and the SRLG
+          TLVs have no old-style form and are sent under every
+          style. Segment Routing, Flexible Algorithm, TI-LFA and
+          Area Proxy have no TLV under `narrow` and
+          `narrow-transition`: they are accepted, and `show isis
+          summary` warns of them. It also names the routers whose
+          neighbours and prefixes are only in the style this
+          router does not read
+        * A change of style takes effect at once: the router
+          originates its LSPs again, reads the LSDB again and
+          runs SPF
+        * `show isis database detail` decodes TLVs 2, 128 and 130,
+          which it printed as unknown TLVs. The SPF tree of `show
+          isis route` says `IS`, `pseudo_IS`, `IP internal` and
+          `IP external` under narrow
+        * Book: a metric-style chapter with the five styles and
+          the two migration orders; narrow metrics in the
+          overview, the supported-RFC list (RFC 3787, RFC 5302),
+          LSP MTU and redistribution
+    - note: |
+        ### IS-IS: Prefix Attribute Flags, quieter logs
+        * The Prefix Attribute Flags sub-TLV (RFC 7794), which a
+          Cisco IOS router with wide metrics puts on every prefix,
+          is decoded under TLVs 135, 235, 236, 237 and the SRv6
+          Locator TLV. `show isis database detail` prints `Prefix
+          Attribute Flags: X:0 R:0 N:0 E:0 A:0` where it printed
+          `Unknown: Code 4, Length 1`, and the JSON has
+          `prefix-attr-flags`. The router does not originate the
+          sub-TLV or act on its flags
+        * An unknown sub-TLV of a prefix is indented under the
+          prefix, as the known ones are
+        * A link with no Ethernet address (a TUN device, an IP
+          tunnel) brought three `PACKET_ADD_MEMBERSHIP ... Invalid
+          argument` warnings each time it appeared. It is one
+          debug line
+        * A link deleted, or moved to another network namespace,
+          right after it appeared brought `No such device` lines
+          at info and warn (`link_set_up error`, `skip link`).
+          They are debug lines
+    - note: |
+        ### BGP: the BFD session is on the session's link
+        * The interface of a neighbor's single-hop BFD session,
+          which fast-external-failover reads too, is taken from
+          the local address of the last connection that reached
+          Established, and stays after the session ends (started
+          by @kurokiyokiyo). A connection that never established
+          used to name it: a dial made from the management
+          interface while the links were down left the BFD
+          session there, Down
+        * A neighbor's address resolves to the connected network
+          with the longest prefix. With a management interface on
+          10.0.0.5/16 and a link on 10.0.1.2/30, the neighbor
+          10.0.1.1 resolved to the management interface
+        * A loopback, a dummy device and a VRF device name no
+          session interface. A session between loopbacks under
+          `disable-connected-check`, or one with `update-source
+          <loopback>`, had its BFD session put on `lo` at the next
+          address event, where it went down and took BGP with it
+        * Only a local address the kernel chose names the link.
+          With `update-source` of another link's address, the BFD
+          session moved to that link when BGP came up, timed out
+          and reset BGP every few seconds
+        * The BFD session moves to the session's interface when
+          the BGP session establishes. It moved at the next
+          address or configuration event, however much later
+        * BFD moves a session to another interface in place: the
+          discriminators, the state, the timing and the counters
+          go with it, and the neighbor sees no change. It used to
+          end the session and start one in Down, which the
+          neighbor took for BFD down. A session with Echo or
+          detect-offload is still replaced
+        * `bfd enabled true` on a `router bgp vrf <name>` neighbor
+          gave a BFD session that stayed Down for good. It comes
+          up, IPv4 and IPv6, on the interface of the VRF the
+          neighbor is on; two VRFs with one subnet and a CE at
+          the same address each have their own session. A CE on
+          no connected network of its VRF (its loopback, reached
+          by a static route) gets its interface from the BGP
+          session at Established. Not covered: a session sourced
+          from a loopback of the VRF
+    - note: |
+        ### BGP: the wait for an OPEN has a bound
+        * A hold timer of 240 seconds runs in OpenSent (RFC 4271
+          §8.2.2). A neighbor that took the connection and sent
+          nothing kept the peer there for as long as it kept the
+          socket open; for a listen-range that was a
+          `listen-limit` slot per silent connection, never given
+          back. `show bgp neighbor` shows `Next hold timer expires
+          in N seconds` in OpenSent as well. A KEEPALIVE or
+          ROUTE-REFRESH received there does not refresh the timer
+        * The second connection of a collision (§6.8) has the same
+          timer. Left open and silent, it could hold the peer in
+          OpenConfirm, sending its KEEPALIVEs and none of its
+          routes, until the neighbor sent an UPDATE
+        * A start event does nothing in OpenSent, OpenConfirm and
+          Established. One queued while the peer was still in
+          Idle or Active (the redial pacer, a link that came up,
+          an `update-source` that resolved) dialed again and lost
+          the handshake on a connection just accepted
+        * A `passive-mode` neighbor does not dial when its
+          interface comes up or its subnet appears
+    - note: |
+        ### DHCP server configuration
+        * `pool <name>` replaces `shared-network-name <name>`, and
+          a pool is one subnet, with its ranges, static mappings
+          and options directly under it (see the upgrade notes).
+          A pool without `subnet` or `subnet-id` is refused at
+          commit
+        * The leaves VyOS has at both levels are one leaf:
+          `option`, `description` and `disable` for DHCPv4,
+          `option` and `interface` for DHCPv6. The other leaves
+          keep VyOS's names
+    - note: |
+        ### Build, logs and docs
+        * `syntree_layout` is pinned to 0.5.0. Since 2026-12-02 a
+          build with no lock file did not compile: 0.5.1 moved to
+          syntree 0.20, and parol 5.0.5, which builds libyang's
+          parser, hands it a syntree 0.19 tree
+        * `show provider withdrawn` is a debug log line, as `show
+          provider registered` is
+        * `make insomnia` runs the daemon with `--feature
+          insomnia`, and `make run RUN_ARGS="..."` gives it any
+          other flag
+        * Docs: the SONiC guide is no longer a draft
+
 - semver: 26.12.1
   date: 2026-12-01T18:00:00+09:00
   distribution: unstable
