@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::config::{Args, Builder};
 
+use super::cache::Cache;
 use super::inst::{Rpki, ShowCallback};
 use super::table::{RpkiState, SOURCE_STATIC, Sources, Vrp, VrpTable};
 
@@ -31,15 +32,20 @@ impl Rpki {
             .set(show_prefix_origin)
             .path("/show/rpki/as-number")
             .set(show_as_number)
+            .path("/show/rpki/cache")
+            .set(show_cache)
             .map();
     }
 }
 
-/// The names of the sources in `sources`, the local configuration last.
-fn source_names(sources: Sources) -> Vec<String> {
-    let mut names: Vec<String> = (0..31)
-        .filter(|bit| sources & (1 << bit) != 0)
-        .map(|bit| format!("cache-{bit}"))
+/// The names of the sources in `sources`: the caches by name, the local
+/// configuration last.
+fn source_names(rpki: &Rpki, sources: Sources) -> Vec<String> {
+    let mut names: Vec<String> = rpki
+        .caches
+        .values()
+        .filter(|cache| sources & cache.source != 0)
+        .map(|cache| cache.name.clone())
         .collect();
     if sources & SOURCE_STATIC != 0 {
         names.push("static".to_string());
@@ -78,12 +84,12 @@ impl Row {
         }
     }
 
-    fn json(&self) -> VrpJson {
+    fn json(&self, rpki: &Rpki) -> VrpJson {
         VrpJson {
             prefix: self.vrp.prefix.to_string(),
             max_length: self.vrp.max_len,
             origin_as: self.vrp.asn,
-            sources: source_names(self.sources),
+            sources: source_names(rpki, self.sources),
             matches: self.result.map(|r| r.is_ok()),
             reason: self.result.and_then(|r| r.err()),
         }
@@ -93,11 +99,11 @@ impl Row {
 /// The rows as a table. The prefix column is as wide as its longest
 /// prefix (an IPv6 one can take 43 columns and most take far fewer), and
 /// so is the source column when a result follows it.
-fn write_rows(buf: &mut String, rows: &[Row]) -> std::fmt::Result {
+fn write_rows(buf: &mut String, rpki: &Rpki, rows: &[Row]) -> std::fmt::Result {
     let prefixes: Vec<String> = rows.iter().map(|r| r.vrp.prefix.to_string()).collect();
     let sources: Vec<String> = rows
         .iter()
-        .map(|r| source_names(r.sources).join(","))
+        .map(|r| source_names(rpki, r.sources).join(","))
         .collect();
     let width = prefixes.iter().map(String::len).max().unwrap_or(0).max(6);
     let source_width = sources.iter().map(String::len).max().unwrap_or(0).max(6);
@@ -132,20 +138,20 @@ fn write_rows(buf: &mut String, rows: &[Row]) -> std::fmt::Result {
     Ok(())
 }
 
-fn rows_json(rows: &[Row]) -> Vec<VrpJson> {
-    rows.iter().map(Row::json).collect()
+fn rows_json(rpki: &Rpki, rows: &[Row]) -> Vec<VrpJson> {
+    rows.iter().map(|row| row.json(rpki)).collect()
 }
 
 /// A listing of VRPs, or `empty` when there is none to list.
-fn render_rows(rows: &[Row], empty: &str, json: bool) -> Result<String, Error> {
+fn render_rows(rpki: &Rpki, rows: &[Row], empty: &str, json: bool) -> Result<String, Error> {
     if json {
-        return Ok(serde_json::to_string_pretty(&rows_json(rows))?);
+        return Ok(serde_json::to_string_pretty(&rows_json(rpki, rows))?);
     }
     let mut buf = String::new();
     if rows.is_empty() {
         writeln!(buf, "{empty}")?;
     } else {
-        write_rows(&mut buf, rows)?;
+        write_rows(&mut buf, rpki, rows)?;
     }
     Ok(buf)
 }
@@ -177,6 +183,18 @@ struct CountsJson {
 struct SourceJson {
     source: String,
     vrps: usize,
+    /// Of a cache: where its session stands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<&'static str>,
+}
+
+/// Where the session of `cache` stands.
+fn cache_state(cache: &Cache) -> &'static str {
+    if cache.entry.address.is_none() {
+        "idle (no address)"
+    } else {
+        cache.state.as_str()
+    }
 }
 
 #[derive(Serialize)]
@@ -195,7 +213,7 @@ struct SummaryJson {
 }
 
 /// `show rpki` as of `now`.
-fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, Error> {
+pub(super) fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, Error> {
     let (ipv4, ipv6) = {
         let table = rpki.db.read();
         (table.v4_len(), table.v6_len())
@@ -211,10 +229,20 @@ fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, Error> {
             ipv4,
             ipv6,
         },
-        sources: vec![SourceJson {
-            source: "static".to_string(),
-            vrps: rpki.static_vrps.len(),
-        }],
+        sources: rpki
+            .caches
+            .values()
+            .map(|cache| SourceJson {
+                source: cache.name.clone(),
+                vrps: cache.v4 + cache.v6,
+                state: Some(cache_state(cache)),
+            })
+            .chain([SourceJson {
+                source: "static".to_string(),
+                vrps: rpki.static_vrps.len(),
+                state: None,
+            }])
+            .collect(),
         last_change: last,
     };
     if json {
@@ -230,7 +258,10 @@ fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, Error> {
     )?;
     writeln!(buf, "  Sources:")?;
     for source in &summary.sources {
-        writeln!(buf, "    {}: {}", source.source, source.vrps)?;
+        match source.state {
+            Some(state) => writeln!(buf, "    {}: {}, {state}", source.source, source.vrps)?,
+            None => writeln!(buf, "    {}: {}", source.source, source.vrps)?,
+        }
     }
     match &summary.last_change {
         Some(last) => writeln!(
@@ -262,17 +293,17 @@ fn table_rows(table: &VrpTable, v4: bool, v6: bool) -> Vec<Row> {
 
 fn show_table(rpki: &Rpki, _args: Args, json: bool) -> Result<String, Error> {
     let rows = table_rows(&rpki.db.read(), true, true);
-    render_rows(&rows, "No VRPs", json)
+    render_rows(rpki, &rows, "No VRPs", json)
 }
 
 fn show_table_v4(rpki: &Rpki, _args: Args, json: bool) -> Result<String, Error> {
     let rows = table_rows(&rpki.db.read(), true, false);
-    render_rows(&rows, "No IPv4 VRPs", json)
+    render_rows(rpki, &rows, "No IPv4 VRPs", json)
 }
 
 fn show_table_v6(rpki: &Rpki, _args: Args, json: bool) -> Result<String, Error> {
     let rows = table_rows(&rpki.db.read(), false, true);
-    render_rows(&rows, "No IPv6 VRPs", json)
+    render_rows(rpki, &rows, "No IPv6 VRPs", json)
 }
 
 /// The prefix a `show rpki prefix` asks about: a prefix, or an address,
@@ -313,7 +344,7 @@ fn show_prefix(rpki: &Rpki, mut args: Args, json: bool) -> Result<String, Error>
             prefix: prefix.to_string(),
             origin_as: None,
             validation_state: None,
-            vrps: rows_json(&rows),
+            vrps: rows_json(rpki, &rows),
         })?);
     }
     let mut buf = String::new();
@@ -321,7 +352,7 @@ fn show_prefix(rpki: &Rpki, mut args: Args, json: bool) -> Result<String, Error>
         writeln!(buf, "No VRP covers {prefix}")?;
     } else {
         writeln!(buf, "VRPs covering {prefix}:")?;
-        write_rows(&mut buf, &rows)?;
+        write_rows(&mut buf, rpki, &rows)?;
     }
     Ok(buf)
 }
@@ -353,7 +384,7 @@ fn show_prefix_origin(rpki: &Rpki, mut args: Args, json: bool) -> Result<String,
             prefix: prefix.to_string(),
             origin_as: Some(asn),
             validation_state: Some(state.as_str()),
-            vrps: rows_json(&rows),
+            vrps: rows_json(rpki, &rows),
         })?);
     }
     let mut buf = String::new();
@@ -361,7 +392,7 @@ fn show_prefix_origin(rpki: &Rpki, mut args: Args, json: bool) -> Result<String,
     if rows.is_empty() {
         writeln!(buf, "No VRP covers {prefix}")?;
     } else {
-        write_rows(&mut buf, &rows)?;
+        write_rows(&mut buf, rpki, &rows)?;
     }
     Ok(buf)
 }
@@ -377,7 +408,225 @@ fn show_as_number(rpki: &Rpki, mut args: Args, json: bool) -> Result<String, Err
             .map(Row::new)
             .collect()
     };
-    render_rows(&rows, &format!("No VRP names AS {asn}"), json)
+    render_rows(rpki, &rows, &format!("No VRP names AS {asn}"), json)
+}
+
+/// One of a cache's three intervals.
+#[derive(Serialize)]
+struct IntervalJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    configured: Option<u32>,
+    /// As the cache sent it in its last End of Data.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received: Option<u32>,
+    in_use: u32,
+    /// Seconds until the timer of this interval runs out, while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remaining: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ErrorJson {
+    seconds_ago: u64,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct CacheJson {
+    name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    address: Option<String>,
+    port: u16,
+    state: &'static str,
+    state_seconds: u64,
+    protocol_version: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_id: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    serial: Option<u32>,
+    vrps: CountsJson,
+    refresh: IntervalJson,
+    retry: IntervalJson,
+    expire: IntervalJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_end_of_data_seconds_ago: Option<u64>,
+    connections: u64,
+    reset_queries: u64,
+    serial_queries: u64,
+    failures: u64,
+    flushes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_error: Option<ErrorJson>,
+}
+
+fn cache_json(cache: &Cache, now: Instant) -> CacheJson {
+    let session = &cache.session;
+    let (overrides, received, in_use) = (session.overrides(), session.received(), session.timers());
+    let ago = |at: Instant| now.saturating_duration_since(at).as_secs();
+    let left = |at: Option<Instant>| at.map(|at| at.saturating_duration_since(now).as_secs());
+    let held = session.held();
+    CacheJson {
+        name: cache.name.clone(),
+        address: cache.entry.address.map(|address| address.to_string()),
+        port: cache.entry.port.unwrap_or(rtr_packet::RTR_PORT),
+        state: cache_state(cache),
+        state_seconds: ago(cache.since),
+        protocol_version: session.version().as_u8(),
+        session_id: held.map(|held| held.session_id),
+        serial: held.map(|held| held.serial),
+        vrps: CountsJson {
+            total: cache.v4 + cache.v6,
+            ipv4: cache.v4,
+            ipv6: cache.v6,
+        },
+        refresh: IntervalJson {
+            configured: overrides.refresh,
+            received: received.map(|t| t.refresh),
+            in_use: in_use.refresh,
+            remaining: left(session.refresh_at()),
+        },
+        retry: IntervalJson {
+            configured: overrides.retry,
+            received: received.map(|t| t.retry),
+            in_use: in_use.retry,
+            remaining: left(session.retry_at()),
+        },
+        expire: IntervalJson {
+            configured: overrides.expire,
+            received: received.map(|t| t.expire),
+            in_use: in_use.expire,
+            remaining: left(session.expire_at()),
+        },
+        last_end_of_data_seconds_ago: session.stats.last_sync.map(ago),
+        connections: session.stats.connects,
+        reset_queries: session.stats.reset_queries,
+        serial_queries: session.stats.serial_queries,
+        failures: session.stats.failures,
+        flushes: session.stats.flushes,
+        last_error: session
+            .stats
+            .last_error
+            .as_ref()
+            .map(|(at, text)| ErrorJson {
+                seconds_ago: ago(*at),
+                text: text.clone(),
+            }),
+    }
+}
+
+fn write_interval(buf: &mut String, name: &str, interval: &IntervalJson) -> std::fmt::Result {
+    let or_dash = |value: Option<u32>| value.map_or("-".to_string(), |v| v.to_string());
+    writeln!(
+        buf,
+        "    {:<8}  {:>10}  {:>8}  {:>6}  {:>9}",
+        name,
+        or_dash(interval.configured),
+        or_dash(interval.received),
+        interval.in_use,
+        interval
+            .remaining
+            .map_or("-".to_string(), |secs| format_elapsed(Duration::from_secs(
+                secs
+            ))),
+    )
+}
+
+fn write_cache(buf: &mut String, cache: &CacheJson) -> std::fmt::Result {
+    writeln!(buf, "RPKI cache {}", cache.name)?;
+    match &cache.address {
+        Some(address) => writeln!(buf, "  Address: {address}, port {}", cache.port)?,
+        None => writeln!(buf, "  Address: not configured")?,
+    }
+    writeln!(
+        buf,
+        "  State: {}, for {}",
+        cache.state,
+        format_elapsed(Duration::from_secs(cache.state_seconds))
+    )?;
+    writeln!(buf, "  Protocol version: {}", cache.protocol_version)?;
+    match (cache.session_id, cache.serial) {
+        (Some(session_id), Some(serial)) => {
+            writeln!(buf, "  Session ID: {session_id}, serial: {serial}")?
+        }
+        _ => writeln!(buf, "  Session ID: none")?,
+    }
+    writeln!(
+        buf,
+        "  VRPs: {} (IPv4 {}, IPv6 {})",
+        cache.vrps.total, cache.vrps.ipv4, cache.vrps.ipv6
+    )?;
+    writeln!(
+        buf,
+        "  Intervals in seconds:\n    {:<8}  {:>10}  {:>8}  {:>6}  {:>9}",
+        "", "Configured", "Received", "In use", "Remaining"
+    )?;
+    write_interval(buf, "Refresh", &cache.refresh)?;
+    write_interval(buf, "Retry", &cache.retry)?;
+    write_interval(buf, "Expire", &cache.expire)?;
+    match cache.last_end_of_data_seconds_ago {
+        Some(secs) => writeln!(
+            buf,
+            "  Last End of Data: {} ago",
+            format_elapsed(Duration::from_secs(secs))
+        )?,
+        None => writeln!(buf, "  Last End of Data: never")?,
+    }
+    writeln!(
+        buf,
+        "  Connections: {}, Reset Queries: {}, Serial Queries: {}",
+        cache.connections, cache.reset_queries, cache.serial_queries
+    )?;
+    writeln!(
+        buf,
+        "  Failures: {}, flushes: {}",
+        cache.failures, cache.flushes
+    )?;
+    match &cache.last_error {
+        Some(error) => writeln!(
+            buf,
+            "  Last error: {} ago, {}",
+            format_elapsed(Duration::from_secs(error.seconds_ago)),
+            error.text
+        ),
+        None => writeln!(buf, "  Last error: none"),
+    }
+}
+
+/// `show rpki cache [NAME]` as of `now`: the cache `only`, or each.
+pub(super) fn caches(
+    rpki: &Rpki,
+    only: Option<&str>,
+    now: Instant,
+    json: bool,
+) -> Result<String, Error> {
+    let caches: Vec<CacheJson> = rpki
+        .caches
+        .values()
+        .filter(|cache| only.is_none_or(|only| only == cache.name))
+        .map(|cache| cache_json(cache, now))
+        .collect();
+    if json {
+        return Ok(serde_json::to_string_pretty(&caches)?);
+    }
+    let mut buf = String::new();
+    match (caches.is_empty(), only) {
+        (true, Some(only)) => writeln!(buf, "% RPKI cache {only} is not configured")?,
+        (true, None) => writeln!(buf, "No RPKI cache is configured")?,
+        (false, _) => {
+            for (i, cache) in caches.iter().enumerate() {
+                if i > 0 {
+                    writeln!(buf)?;
+                }
+                write_cache(&mut buf, cache)?;
+            }
+        }
+    }
+    Ok(buf)
+}
+
+fn show_cache(rpki: &Rpki, mut args: Args, json: bool) -> Result<String, Error> {
+    let now = tokio::time::Instant::now().into_std();
+    caches(rpki, args.string().as_deref(), now, json)
 }
 
 #[cfg(test)]
@@ -436,6 +685,7 @@ mod tests {
             [
                 "/show/rpki",
                 "/show/rpki/as-number",
+                "/show/rpki/cache",
                 "/show/rpki/prefix",
                 "/show/rpki/prefix/origin-as",
                 "/show/rpki/table",
@@ -609,42 +859,15 @@ mod tests {
         );
     }
 
+    // The sources of a VRP named after its caches, and `show rpki cache`:
+    // `cache_tests.rs`, where there are caches to name.
     #[test]
-    fn sources_are_named_caches_first() {
-        assert_eq!(source_names(SOURCE_STATIC), ["static"]);
-        assert_eq!(source_names(1), ["cache-0"]);
-        assert_eq!(
-            source_names(SOURCE_STATIC | (1 << 30) | (1 << 2)),
-            ["cache-2", "cache-30", "static"]
-        );
-        assert!(source_names(0).is_empty());
-
+    fn the_static_source_is_named() {
         let rpki = Rpki::new();
-        rpki.db
-            .write()
-            .insert(vrp("192.0.2.0/24", 24, 65001), SOURCE_STATIC | 1);
-        assert_eq!(
-            run(&rpki, "/show/rpki/table", &[], false),
-            "Prefix        Max  Origin AS   Source\n\
-             192.0.2.0/24   24  65001       cache-0,static\n"
-        );
-        // The column is as wide as its longest entry where a result
-        // follows it.
-        rpki.db
-            .write()
-            .insert(vrp("192.0.2.0/24", 24, 65002), SOURCE_STATIC);
-        assert_eq!(
-            run(
-                &rpki,
-                "/show/rpki/prefix/origin-as",
-                &["192.0.2.0/24", "65001"],
-                false
-            ),
-            "Route 192.0.2.0/24 from AS 65001: valid\n\
-             Prefix        Max  Origin AS   Source          Result\n\
-             192.0.2.0/24   24  65001       cache-0,static  match\n\
-             192.0.2.0/24   24  65002       static          origin AS differs\n"
-        );
+        assert_eq!(source_names(&rpki, SOURCE_STATIC), ["static"]);
+        assert!(source_names(&rpki, 0).is_empty());
+        // A bit no cache has names nothing.
+        assert!(source_names(&rpki, 1).is_empty());
     }
 
     #[test]

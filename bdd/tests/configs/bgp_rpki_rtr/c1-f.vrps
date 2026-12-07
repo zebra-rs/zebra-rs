@@ -1,0 +1,7 @@
+# c1-e, down: no listener, no connection.
+session 9
+timers 1800 30 3600
+mismatch corrupt
+down
+10.1.0.0/24 24 65001
+2001:db8:1::/48 48 65001

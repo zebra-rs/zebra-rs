@@ -1,0 +1,7 @@
+# c1-a with the VRP of 10.2.0.0/24 withdrawn and one for 10.3.0.0/24
+# announced: serial 2 of session 7.
+session 7
+timers 1800 30 3600
+10.1.0.0/24 24 65001
+10.3.0.0/24 24 65001
+2001:db8:1::/48 48 65001

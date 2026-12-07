@@ -707,6 +707,17 @@ module exec {
           type inet:as-number;
         }
       }
+      // `show rpki cache [NAME]`: a presence list, so that the bare form
+      // (every cache) is a command and a name narrows it to one.
+      list cache {
+        ext:help "RPKI caches and their RTR sessions (bare shows all)";
+        ext:presence "Show every RPKI cache";
+        key name;
+        leaf name {
+          ext:help "Show only this cache";
+          type string;
+        }
+      }
     }
     container stamp {
       ext:help "STAMP (RFC 8762) link delay measurement";

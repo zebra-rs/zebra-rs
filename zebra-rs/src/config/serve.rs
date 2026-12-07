@@ -538,6 +538,35 @@ impl Show for ShowService {
     }
 }
 
+/// The most show output sent as one message of the reply stream. A
+/// receiver refuses a message above its limit (4 MiB unless it raised
+/// it) and with it the whole reply, so a longer output goes out in
+/// pieces; every client writes the pieces one after another.
+const SHOW_PIECE_MAX: usize = 1024 * 1024;
+
+/// `text` in pieces of at most `max` octets: cut after a line feed where
+/// a piece has one, at a character boundary where it has none. Empty
+/// text is one empty piece.
+fn show_pieces(mut text: &str, max: usize) -> Vec<&str> {
+    // A character is at most four octets, so a piece is never empty.
+    debug_assert!(max >= 4);
+    let mut pieces = Vec::new();
+    while text.len() > max {
+        let mut end = max;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if let Some(line_feed) = text[..end].rfind('\n') {
+            end = line_feed + 1;
+        }
+        let (piece, rest) = text.split_at(end);
+        pieces.push(piece);
+        text = rest;
+    }
+    pieces.push(text);
+    pieces
+}
+
 /// Forward protocol-task show output to the gRPC response stream.
 ///
 /// Show handlers that answer always send at least one item (an empty
@@ -545,6 +574,8 @@ impl Show for ShowService {
 /// a single item means no handler picked the command up. Surface that
 /// as a NotFound status instead of a clean empty stream, which clients
 /// would otherwise render as empty-output-and-success.
+///
+/// An item above [`SHOW_PIECE_MAX`] is sent as several messages.
 async fn forward_show_stream(
     mut bus_rx: mpsc::Receiver<String>,
     tx: mpsc::Sender<Result<ShowReply, tonic::Status>>,
@@ -553,8 +584,17 @@ async fn forward_show_stream(
     let mut sent_any = false;
     while let Some(item) = bus_rx.recv().await {
         sent_any = true;
-        if tx.send(Ok(ShowReply { str: item })).await.is_err() {
-            return;
+        if item.len() <= SHOW_PIECE_MAX {
+            if tx.send(Ok(ShowReply { str: item })).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        for piece in show_pieces(&item, SHOW_PIECE_MAX) {
+            let str = piece.to_string();
+            if tx.send(Ok(ShowReply { str })).await.is_err() {
+                return;
+            }
         }
     }
     if !sent_any {
@@ -1125,6 +1165,86 @@ mod tests {
         assert_eq!(rx.recv().await.unwrap().unwrap().str, "line one\n");
         assert_eq!(rx.recv().await.unwrap().unwrap().str, "");
         assert!(rx.recv().await.is_none());
+    }
+
+    #[test]
+    fn show_output_is_cut_at_line_ends() {
+        assert_eq!(show_pieces("", 8), [""]);
+        assert_eq!(show_pieces("12345678", 8), ["12345678"]);
+        // After the last line feed that fits.
+        assert_eq!(
+            show_pieces("ab\ncd\nefgh\nij\n", 8),
+            ["ab\ncd\n", "efgh\nij\n"]
+        );
+        assert_eq!(show_pieces("abc\ndefgh", 8), ["abc\n", "defgh"]);
+        // A line feed that is the piece's last octet is one that fits.
+        assert_eq!(show_pieces("abcdefg\nhi", 8), ["abcdefg\n", "hi"]);
+        // A line longer than a piece is cut where it must be, between
+        // characters: "é" is two octets.
+        assert_eq!(show_pieces("123456789", 8), ["12345678", "9"]);
+        assert_eq!(show_pieces("1234567é9", 8), ["1234567", "é9"]);
+        assert_eq!(
+            show_pieces("ab\n1234567890123456789\ncd", 8),
+            ["ab\n", "12345678", "90123456", "789\ncd"]
+        );
+        // Nothing is lost and no piece is over the size, whatever it is.
+        let text = "α line\nβ\n\nγγγγγγγγγγγγγγγγγγγγγγγγγγγγγγγ\nend";
+        for max in 4..=text.len() + 1 {
+            let pieces = show_pieces(text, max);
+            assert_eq!(pieces.concat(), text, "max {max}");
+            assert!(pieces.iter().all(|p| !p.is_empty() && p.len() <= max));
+        }
+    }
+
+    /// An output larger than a client takes in one message arrives in
+    /// messages it does take, whole.
+    #[tokio::test]
+    async fn forward_show_stream_sends_a_large_output_in_pieces() {
+        let row = "10.0.0.0/24        24  65001       cache\n";
+        let rows = 5 * 1024 * 1024 / row.len() + 7;
+        let large = row.repeat(rows);
+        let (bus_tx, bus_rx) = mpsc::channel::<String>(4);
+        let (tx, mut rx) = mpsc::channel(4);
+        bus_tx.send("head\n".to_string()).await.unwrap();
+        bus_tx.send(large.clone()).await.unwrap();
+        bus_tx.send(String::new()).await.unwrap();
+        drop(bus_tx);
+        let task = tokio::spawn(forward_show_stream(bus_rx, tx, "show x".to_string()));
+
+        let mut parts = Vec::new();
+        while let Some(reply) = rx.recv().await {
+            parts.push(reply.unwrap().str);
+        }
+        task.await.unwrap();
+        assert_eq!(parts[0], "head\n");
+        assert_eq!(parts.last().unwrap(), "");
+        let body = &parts[1..parts.len() - 1];
+        // Whole rows, as many as fit in a piece; the rest in the last.
+        let fit = SHOW_PIECE_MAX / row.len();
+        assert_eq!(body.len(), rows.div_ceil(fit));
+        for part in &body[..body.len() - 1] {
+            assert_eq!(part.len(), fit * row.len());
+        }
+        assert_eq!(body.last().unwrap().len(), (rows % fit) * row.len());
+        assert_eq!(body.concat(), large);
+    }
+
+    /// A client that goes away in the middle of a large output ends the
+    /// forwarding.
+    #[tokio::test]
+    async fn forward_show_stream_stops_when_the_client_is_gone() {
+        let (bus_tx, bus_rx) = mpsc::channel::<String>(4);
+        let (tx, mut rx) = mpsc::channel(1);
+        bus_tx.send("x\n".repeat(SHOW_PIECE_MAX)).await.unwrap();
+        let task = tokio::spawn(forward_show_stream(bus_rx, tx, "show x".to_string()));
+        assert_eq!(rx.recv().await.unwrap().unwrap().str.len(), SHOW_PIECE_MAX);
+        drop(rx);
+        // The bus is still open: only the client's leaving ends the task.
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("ended")
+            .unwrap();
+        drop(bus_tx);
     }
 
     #[tokio::test]

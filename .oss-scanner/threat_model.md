@@ -24,6 +24,19 @@ Untrusted:
   protocol has it, is optional and checked after parsing.
 - **PFCP (UDP 8805)** when the MUP controller (`zebra-rs/src/mup_c`) is
   configured; PFCP sessions become BGP MUP routes.
+- **RPKI-to-Router (RTR, TCP, port 323 unless configured)** when
+  `rpki cache` is configured. zebra-rs is the client: it connects out to
+  each configured cache (`zebra-rs/src/rpki/conn.rs`) and listens for
+  nothing. The transport is plain TCP with no authentication, so the
+  cache and anything on the path to it are untrusted: the PDUs are
+  decoded by `rtr_packet::Packet::decode` and drive the session in
+  `zebra-rs/src/rpki/rtr.rs`. What a cache says decides the validation
+  state (valid / invalid / not-found) of every BGP route, in every VRF,
+  and so what `match rpki` in a policy accepts or drops; each cache
+  can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`) and
+  walk its BGP tables again at each change. The text of an Error Report
+  reaches the log and `show rpki cache` only through
+  `ErrorReport::printable_text`.
 - **Data-plane-derived state:** MACs learned from frames (bridge FDB) and
   IGMP/MLD snooping (MDB) reach EVPN route origination through netlink and
   cradle. The netlink messages themselves come from the kernel and are trusted.
@@ -52,7 +65,7 @@ environment.
 - Most: `crates/bgp-packet`, `crates/isis-packet`, `crates/ospf-packet`,
   `crates/bfd-packet`, `crates/stamp-packet`, `crates/pim-packet`,
   `crates/nd-packet`, `crates/rtr-packet`, `crates/bmp-packet`, `crates/packet-utils`; then the receive paths and state
-  machines that consume them under `zebra-rs/src/{bgp,ospf,isis,bfd,stamp,pim,nd,mup_c}`
+  machines that consume them under `zebra-rs/src/{bgp,ospf,isis,bfd,stamp,pim,nd,mup_c,rpki}`
   (adjacency/session FSMs, LSDB and LSP flooding, SPF/TI-LFA inputs, BGP RIB,
   policy, RFC 7606 error handling, graceful restart).
 - Also in scope: route installation (`zebra-rs/src/rib`, `zebra-rs/src/fib`),
@@ -81,8 +94,11 @@ environment.
   `SenderPacket::parse` / `ReflectorPacket::parse`
   (`crates/stamp-packet/tests/roundtrip.rs`),
   `rtr_packet::Packet::parse` / `Packet::decode`
-  (`crates/rtr-packet/tests/roundtrip.rs`; codec only so far — no daemon
-  code reads RTR from the network yet),
+  (`crates/rtr-packet/tests/roundtrip.rs`, and octets recorded from
+  StayRTR, RTRTR and Routinator in `tests/real_caches.rs`; the daemon's
+  RTR client reads a cache's stream through `Packet::decode`, and
+  `zebra-rs/src/rpki/rtr_tests.rs` drives the session with scripted
+  PDUs and no socket),
   `bmp_packet::BmpMessage::parse` / `BmpMessage::frame_len`
   (`crates/bmp-packet/tests/roundtrip.rs`; the daemon's BMP sender,
   `zebra-rs/src/bgp/bmp/`, connects out to the stations it is configured

@@ -1,0 +1,37 @@
+# z1 is the neighbor whose routes z2 validates: it originates four
+# prefixes in AS 65001 and has no `rpki` of its own.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    # IPv4 unicast is on for every neighbor unless it is turned off: on
+    # the IPv6 session it is, so that each family has one session.
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.0.0/24
+      - prefix: 10.2.0.0/24
+      - prefix: 10.3.0.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:1::/48

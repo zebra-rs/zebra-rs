@@ -1,0 +1,109 @@
+module zebra-rpki-tracing {
+  yang-version "1";
+
+  namespace "urn:ietf:params:xml:ns:yang:zebra-rpki-tracing";
+  prefix "zrpt";
+
+  import config {
+    prefix config;
+  }
+
+  import configure {
+    prefix configure;
+  }
+
+  import extension {
+    prefix ext;
+  }
+
+  organization
+    "zebra-rs";
+
+  contact
+    "https://github.com/zebra-rs";
+
+  description
+    "Conditional tracing for the RPKI task, attached under the top-level
+     `rpki` container:
+
+       rpki {
+         tracing { session; packet; table; }
+       }
+
+     There is one RPKI task and one validation database per daemon, so
+     there is one scope. The categories follow what the task does with a
+     cache:
+
+       * `session` - the RTR session of each cache: connections, state
+         changes, queries answered (End of Data), and every error.
+       * `packet` - one line per PDU sent and received. A cache's whole
+         database is one PDU per VRP: with a public cache that is
+         several hundred thousand lines for each Reset Query.
+       * `table` - what each End of Data changed in the validation
+         database.
+
+     Without any of them the task still logs, as warnings, what an
+     operator has to know without asking: a cache that fails (once, and
+     again only after it has answered a query in between) and data that
+     is dropped.
+
+     Each leaf is a presence flag - name it to enable, delete it to
+     disable - as in the IS-IS / OSPF / BGP / PIM / RIB `tracing`
+     blocks.";
+
+  revision 2026-12-07 {
+    description
+      "Initial revision - `rpki tracing` with `all`, `session`, `packet`
+       and `table`.";
+  }
+
+  grouping rpki-tracing-extension {
+    description
+      "The `tracing` block attached under `rpki`. Kept in a grouping so
+       the candidate-`set` and `delete` subtrees stay identical by
+       construction.";
+
+    container tracing {
+      ext:help "RPKI conditional tracing";
+      description
+        "Per-category log toggles of the RPKI task.";
+
+      leaf all {
+        ext:help "Enable every tracing category";
+        type empty;
+        description
+          "Master switch - when present, every category below is traced
+           regardless of its individual toggle.";
+      }
+      leaf session {
+        ext:help "Trace RTR sessions (connections, state changes, End of Data, errors)";
+        type empty;
+      }
+      leaf packet {
+        ext:help "Trace every RTR PDU sent and received (one line per VRP of a cache)";
+        type empty;
+      }
+      leaf table {
+        ext:help "Trace what each End of Data changes in the validation database";
+        type empty;
+      }
+    }
+  }
+
+  /* =========================================================
+   * Augments into the zebra-rs configure tree
+   * ========================================================= */
+
+  augment "/configure:set/config:rpki" {
+    description
+      "`rpki tracing` in the candidate-set subtree.";
+    uses rpki-tracing-extension;
+  }
+
+  augment "/configure:delete/config:rpki" {
+    description
+      "Same attachment for the delete subtree so
+       `delete rpki tracing ...` is path-valid.";
+    uses rpki-tracing-extension;
+  }
+}

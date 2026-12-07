@@ -1,0 +1,5 @@
+# rtr2 replaced by a cache that speaks version 0 only (RFC 6810). The VRP
+# of 10.1.0.0/24 is back, that of 10.2.0.0/24 is gone.
+session 21
+version 0
+10.1.0.0/24 24 65001

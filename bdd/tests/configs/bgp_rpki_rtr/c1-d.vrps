@@ -1,0 +1,9 @@
+# The cache restarted: Session ID 8, serial 1 again. It answers the
+# router's Serial Query under its own Session ID, so it is the router
+# that finds the two do not match. 10.2.0.0/24 has no VRP any more and
+# that of 10.3.0.0/24 names another AS.
+session 8
+timers 1800 30 3600
+10.1.0.0/24 24 65001
+10.3.0.0/24 24 65009
+2001:db8:1::/48 48 65001

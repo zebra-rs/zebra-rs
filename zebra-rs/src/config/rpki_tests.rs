@@ -1,11 +1,12 @@
-//! `rpki` through the manager: the grammar of `set rpki static …` and of
-//! `show rpki …`, the commit check, and a commit's lines as the RPKI
-//! task takes them. The task is the real one, fed what the manager sends
-//! its subscriber.
+//! `rpki` through the manager: the grammar of `set rpki static …`, of
+//! `set rpki cache …` and of `show rpki …`, the commit checks, and a
+//! commit's lines as the RPKI task takes them. The task is the real one,
+//! fed what the manager sends its subscriber.
 
 use super::test_support::{commit, edit, running};
 use super::*;
 use crate::rpki::Rpki;
+use crate::rpki::cache_tests::{self, Dials};
 
 fn temp_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(format!("zebra-rs-rpki-{name}-{}", std::process::id()))
@@ -22,12 +23,29 @@ fn subscribed(cm: &ConfigManager) -> Rpki {
     rpki
 }
 
+/// As [`subscribed`], with a task that opens no socket: the connections
+/// it asks for are noted in what comes with it.
+fn subscribed_offline(cm: &ConfigManager) -> (Rpki, Dials) {
+    let (rpki, dials) = cache_tests::rpki();
+    cm.subscribe("rpki", rpki.cm.tx.clone());
+    (rpki, dials)
+}
+
+/// Where the connections asked for since the last call go to.
+fn dialed(dials: &Dials) -> Vec<String> {
+    std::mem::take(&mut *dials.lock().unwrap())
+        .iter()
+        .map(|dial| dial.remote.to_string())
+        .collect()
+}
+
 /// Give the task everything the manager has sent it, and return the
-/// `Set` and `Delete` lines among it, sorted: a commit promises no order.
+/// `Set`, `Delete` and `Clear` lines among it, sorted: a commit promises
+/// no order.
 fn deliver(rpki: &mut Rpki) -> Vec<String> {
     let mut lines = Vec::new();
     while let Ok(msg) = rpki.cm.rx.try_recv() {
-        if matches!(msg.op, ConfigOp::Set | ConfigOp::Delete) {
+        if matches!(msg.op, ConfigOp::Set | ConfigOp::Delete | ConfigOp::Clear) {
             let (path, args) = path_from_command(&msg.paths);
             let args: Vec<&str> = args.0.iter().map(String::as_str).collect();
             lines.push(format!("{:?} {path} {}", msg.op, args.join(" ")));
@@ -140,8 +158,10 @@ fn rpki_static_grammar() {
 fn show_rpki_grammar_routes_to_the_rpki_task() {
     let cm = manager("show");
     let exec = cm.modes.get("exec").expect("exec mode");
-    let cases: [(&str, &str, &[&str]); 11] = [
+    let cases: [(&str, &str, &[&str]); 13] = [
         ("show rpki", "/show/rpki", &[]),
+        ("show rpki cache", "/show/rpki/cache", &[]),
+        ("show rpki cache rtr1", "/show/rpki/cache", &["rtr1"]),
         ("show rpki table", "/show/rpki/table", &[]),
         ("show rpki table ipv4", "/show/rpki/table/ipv4", &[]),
         ("show rpki table ipv6", "/show/rpki/table/ipv6", &[]),
@@ -208,6 +228,8 @@ fn show_rpki_grammar_routes_to_the_rpki_task() {
         ("show rpki as-number x", ExecCode::Nomatch),
         // One database for the daemon: there is no per-VRF view.
         ("show rpki vrf red", ExecCode::Nomatch),
+        // One cache at a time, or all of them.
+        ("show rpki cache rtr1 rtr2", ExecCode::Nomatch),
     ];
     for (cmd, code) in refused {
         let (got, _, _) = parse(cmd, exec.entry.clone(), None, State::new());
@@ -751,4 +773,394 @@ fn the_saved_config_loads_into_the_database_at_startup() {
             "{name}"
         );
     }
+}
+
+/// The config grammar of a cache: a name, and under it the address, the
+/// port and the three intervals, each inside the range RFC 8210 §6 gives
+/// it. `rpki tracing` beside it.
+#[test]
+fn rpki_cache_grammar() {
+    let cm = manager("cache-grammar");
+    let cases: [(&str, &str, &[&str]); 14] = [
+        ("rpki cache rtr1", "/rpki/cache", &["rtr1"]),
+        (
+            "rpki cache rtr1 address 192.0.2.10",
+            "/rpki/cache/address",
+            &["rtr1", "192.0.2.10"],
+        ),
+        (
+            "rpki cache rtr1 address 2001:db8::10",
+            "/rpki/cache/address",
+            &["rtr1", "2001:db8::10"],
+        ),
+        (
+            "rpki cache rtr1 port 3323",
+            "/rpki/cache/port",
+            &["rtr1", "3323"],
+        ),
+        (
+            "rpki cache rtr1 port 65535",
+            "/rpki/cache/port",
+            &["rtr1", "65535"],
+        ),
+        (
+            "rpki cache rtr1 refresh-interval 1",
+            "/rpki/cache/refresh-interval",
+            &["rtr1", "1"],
+        ),
+        (
+            "rpki cache rtr1 refresh-interval 86400",
+            "/rpki/cache/refresh-interval",
+            &["rtr1", "86400"],
+        ),
+        (
+            "rpki cache rtr1 retry-interval 7200",
+            "/rpki/cache/retry-interval",
+            &["rtr1", "7200"],
+        ),
+        (
+            "rpki cache rtr1 expire-interval 600",
+            "/rpki/cache/expire-interval",
+            &["rtr1", "600"],
+        ),
+        (
+            "rpki cache rtr1 expire-interval 172800",
+            "/rpki/cache/expire-interval",
+            &["rtr1", "172800"],
+        ),
+        ("rpki tracing all", "/rpki/tracing/all", &[]),
+        ("rpki tracing session", "/rpki/tracing/session", &[]),
+        ("rpki tracing packet", "/rpki/tracing/packet", &[]),
+        ("rpki tracing table", "/rpki/tracing/table", &[]),
+    ];
+    for (line, path, args) in cases {
+        let paths = cm
+            .paths(line.to_string())
+            .unwrap_or_else(|| panic!("`{line}` parses"));
+        let (got, got_args) = path_from_command(&paths);
+        assert_eq!(got, path, "`{line}`");
+        assert_eq!(got_args.0, args, "`{line}`");
+    }
+
+    let configure = cm.modes.get("configure").expect("configure mode");
+    let refused = [
+        ("set rpki cache", ExecCode::Incomplete),
+        ("set rpki cache rtr1 address", ExecCode::Incomplete),
+        ("set rpki cache rtr1 address nonsense", ExecCode::Nomatch),
+        // An address, not a prefix and not a host name.
+        (
+            "set rpki cache rtr1 address 192.0.2.0/24",
+            ExecCode::Nomatch,
+        ),
+        (
+            "set rpki cache rtr1 address rpki.example.net",
+            ExecCode::Nomatch,
+        ),
+        ("set rpki cache rtr1 port 0", ExecCode::Nomatch),
+        ("set rpki cache rtr1 port 65536", ExecCode::Nomatch),
+        ("set rpki cache rtr1 refresh-interval 0", ExecCode::Nomatch),
+        (
+            "set rpki cache rtr1 refresh-interval 86401",
+            ExecCode::Nomatch,
+        ),
+        ("set rpki cache rtr1 retry-interval 0", ExecCode::Nomatch),
+        ("set rpki cache rtr1 retry-interval 7201", ExecCode::Nomatch),
+        ("set rpki cache rtr1 expire-interval 599", ExecCode::Nomatch),
+        (
+            "set rpki cache rtr1 expire-interval 172801",
+            ExecCode::Nomatch,
+        ),
+        // Not yet: the session is made in the default VRF, from the
+        // address the kernel picks, without TCP-AO.
+        ("set rpki cache rtr1 vrf mgmt", ExecCode::Nomatch),
+        (
+            "set rpki cache rtr1 source-address 192.0.2.1",
+            ExecCode::Nomatch,
+        ),
+        ("set rpki tracing bogus", ExecCode::Nomatch),
+    ];
+    for (line, code) in refused {
+        assert_eq!(cm.execute(configure, line).0, code, "`{line}`");
+    }
+    assert_eq!(test_support::candidate(&cm), "");
+}
+
+/// A commit's `rpki cache` lines reach the task, which dials the cache
+/// at the commit's end, starts it over when its address or port changes
+/// and on `clear rpki cache`, and forgets it when it is deleted.
+#[test]
+fn a_commit_starts_changes_and_removes_a_cache() {
+    let cm = manager("cache-commit");
+    let (mut rpki, dials) = subscribed_offline(&cm);
+
+    commit(
+        &cm,
+        &[
+            "set rpki cache rtr1 address 192.0.2.10",
+            "set rpki cache rtr1 retry-interval 30",
+            "set rpki cache rtr2 address 2001:db8::10",
+            "set rpki cache rtr2 port 3323",
+            "set rpki tracing session",
+        ],
+    );
+    assert_eq!(
+        running(&cm),
+        "rpki cache rtr1\n\
+         rpki cache rtr1 address 192.0.2.10\n\
+         rpki cache rtr1 retry-interval 30\n\
+         rpki cache rtr2\n\
+         rpki cache rtr2 address 2001:db8::10\n\
+         rpki cache rtr2 port 3323\n\
+         rpki tracing session\n"
+    );
+    assert!(!rpki.db.active());
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Set /rpki/cache rtr1",
+            "Set /rpki/cache rtr2",
+            "Set /rpki/cache/address rtr1 192.0.2.10",
+            "Set /rpki/cache/address rtr2 2001:db8::10",
+            "Set /rpki/cache/port rtr2 3323",
+            "Set /rpki/cache/retry-interval rtr1 30",
+            "Set /rpki/tracing/session ",
+        ]
+    );
+    assert!(rpki.db.active());
+    assert_eq!(dialed(&dials), ["192.0.2.10:323", "[2001:db8::10]:3323"]);
+
+    // An interval, and tracing: no session is touched.
+    commit(
+        &cm,
+        &[
+            "set rpki cache rtr1 retry-interval 60",
+            "set rpki tracing packet",
+        ],
+    );
+    deliver(&mut rpki);
+    assert_eq!(dialed(&dials), NONE);
+
+    // The port: that cache starts over.
+    commit(&cm, &["set rpki cache rtr2 port 8282"]);
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Delete /rpki/cache/port rtr2 3323",
+            "Set /rpki/cache/port rtr2 8282",
+        ]
+    );
+    assert_eq!(dialed(&dials), ["[2001:db8::10]:8282"]);
+
+    // `clear rpki cache [NAME]`: `vtyctl clear` has the line parsed in
+    // configure mode, where the `clear` tree is.
+    let configure = cm.modes.get("configure").expect("configure mode");
+    let clear = |line: &str| cm.execute(configure, line).0;
+    assert_eq!(clear("clear rpki cache rtr1"), ExecCode::Show);
+    assert_eq!(deliver(&mut rpki), ["Clear /clear/rpki/cache rtr1"]);
+    assert_eq!(dialed(&dials), ["192.0.2.10:323"]);
+    assert_eq!(clear("clear rpki cache"), ExecCode::Show);
+    assert_eq!(deliver(&mut rpki), ["Clear /clear/rpki/cache "]);
+    assert_eq!(dialed(&dials), ["192.0.2.10:323", "[2001:db8::10]:8282"]);
+    assert_eq!(clear("clear rpki cache nope"), ExecCode::Show);
+    assert_eq!(deliver(&mut rpki), ["Clear /clear/rpki/cache nope"]);
+    assert_eq!(dialed(&dials), NONE);
+    assert_eq!(clear("clear rpki cache rtr1 rtr2"), ExecCode::Nomatch);
+    assert_eq!(clear("clear rpki"), ExecCode::Incomplete);
+    assert_eq!(deliver(&mut rpki), NONE);
+
+    // One cache deleted, then the other: nothing feeds the table.
+    commit(&cm, &["delete rpki cache rtr1"]);
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Delete /rpki/cache rtr1",
+            "Delete /rpki/cache/address rtr1 192.0.2.10",
+            "Delete /rpki/cache/retry-interval rtr1 60",
+        ]
+    );
+    assert!(rpki.db.active());
+    commit(&cm, &["delete rpki cache"]);
+    deliver(&mut rpki);
+    assert!(!rpki.db.active());
+    assert_eq!(dialed(&dials), NONE);
+    assert_eq!(running(&cm), "rpki tracing packet\nrpki tracing session\n");
+}
+
+/// What the schema cannot say about the cache list fails the commit
+/// (`check::rpki_cache`).
+#[test]
+fn a_cache_list_the_schema_cannot_refuse_fails_the_commit() {
+    let cm = manager("cache-check");
+    let (mut rpki, dials) = subscribed_offline(&cm);
+    commit(&cm, &["set rpki cache rtr1 address 192.0.2.10"]);
+    deliver(&mut rpki);
+    dialed(&dials);
+    let before = running(&cm);
+
+    let refused: [(&[&str], &str); 6] = [
+        (
+            &["set rpki cache static address 192.0.2.11"],
+            "rpki cache static: `static` names the local configuration (rpki static); \
+             use another name",
+        ),
+        // Against the other two as configured.
+        (
+            &[
+                "set rpki cache rtr1 expire-interval 600",
+                "set rpki cache rtr1 refresh-interval 600",
+                "set rpki cache rtr1 retry-interval 60",
+            ],
+            "rpki cache rtr1: expire-interval 600 must be greater than refresh-interval 600",
+        ),
+        (
+            &[
+                "set rpki cache rtr1 expire-interval 700",
+                "set rpki cache rtr1 refresh-interval 60",
+                "set rpki cache rtr1 retry-interval 701",
+            ],
+            "rpki cache rtr1: expire-interval 700 must be greater than retry-interval 701",
+        ),
+        // And against their defaults where they are not.
+        (
+            &["set rpki cache rtr1 expire-interval 3600"],
+            "rpki cache rtr1: expire-interval 3600 must be greater than \
+             refresh-interval 3600 (the default)",
+        ),
+        (
+            &[
+                "set rpki cache rtr1 expire-interval 600",
+                "set rpki cache rtr1 refresh-interval 300",
+            ],
+            "rpki cache rtr1: expire-interval 600 must be greater than \
+             retry-interval 600 (the default)",
+        ),
+        (
+            &["set rpki cache rtr1 refresh-interval 7200"],
+            "rpki cache rtr1: expire-interval 7200 (the default) must be greater than \
+             refresh-interval 7200",
+        ),
+    ];
+    for (lines, error) in refused {
+        for line in lines {
+            edit(&cm, line);
+        }
+        assert_eq!(
+            cm.commit_config().expect_err(error).to_string(),
+            error,
+            "{lines:?}"
+        );
+        cm.store.discard();
+    }
+    assert_eq!(running(&cm), before);
+    assert_eq!(deliver(&mut rpki), NONE);
+    assert_eq!(dialed(&dials), NONE);
+
+    // The edges pass.
+    commit(
+        &cm,
+        &[
+            "set rpki cache rtr1 expire-interval 601",
+            "set rpki cache rtr1 refresh-interval 600",
+            "set rpki cache rtr1 retry-interval 600",
+            "set rpki cache rtr2 refresh-interval 7199",
+            "set rpki cache rtr3 expire-interval 3601",
+        ],
+    );
+
+    // A cache for every source bit there is, and one too many.
+    let cm = manager("cache-check-count");
+    let lines: Vec<String> = (0..31).map(|i| format!("set rpki cache c{i:02}")).collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    commit(&cm, &lines);
+    edit(&cm, "set rpki cache c31");
+    assert_eq!(
+        cm.commit_config().expect_err("32 caches").to_string(),
+        "rpki cache: 32 caches, 31 at most"
+    );
+}
+
+/// The startup config: what `save` writes for `rpki cache` is what a
+/// start reads back, and the caches are dialed.
+#[test]
+fn the_saved_caches_are_dialed_at_startup() {
+    let saved = "rpki {\n\
+                 \x20 cache rtr1 {\n\
+                 \x20   address 192.0.2.10;\n\
+                 \x20   expire-interval 900;\n\
+                 \x20   port 3323;\n\
+                 \x20   refresh-interval 300;\n\
+                 \x20   retry-interval 60;\n\
+                 \x20 }\n\
+                 \x20 cache rtr2 {\n\
+                 \x20   address 2001:db8::10;\n\
+                 \x20 }\n\
+                 \x20 tracing {\n\
+                 \x20   session;\n\
+                 \x20 }\n\
+                 }\n";
+
+    let cm = manager("cache-save");
+    commit(
+        &cm,
+        &[
+            "set rpki cache rtr1 address 192.0.2.10",
+            "set rpki cache rtr1 port 3323",
+            "set rpki cache rtr1 refresh-interval 300",
+            "set rpki cache rtr1 retry-interval 60",
+            "set rpki cache rtr1 expire-interval 900",
+            "set rpki cache rtr2 address 2001:db8::10",
+            "set rpki tracing session",
+        ],
+    );
+    assert_eq!(cm.serialize_running(ConfigFormat::Cli), saved);
+    let yaml = cm.serialize_running(ConfigFormat::Yaml);
+    assert_eq!(
+        yaml,
+        "rpki:\n\
+         \x20 cache:\n\
+         \x20 - name: rtr1\n\
+         \x20   address: 192.0.2.10\n\
+         \x20   expire-interval: 900\n\
+         \x20   port: 3323\n\
+         \x20   refresh-interval: 300\n\
+         \x20   retry-interval: 60\n\
+         \x20 - name: rtr2\n\
+         \x20   address: 2001:db8::10\n\
+         \x20 tracing:\n\
+         \x20   session: null\n"
+    );
+
+    for (name, text) in [
+        ("cache-startup-cli", saved),
+        ("cache-startup-yaml", yaml.as_str()),
+    ] {
+        let path = temp_path(name);
+        std::fs::write(&path, text).expect("startup config written");
+        let cm = test_support::manager(&path, Vec::new(), Default::default());
+        let (mut rpki, dials) = subscribed_offline(&cm);
+        cm.load_config();
+        let _ = std::fs::remove_file(&path);
+        deliver(&mut rpki);
+        assert_eq!(
+            dialed(&dials),
+            ["192.0.2.10:3323", "[2001:db8::10]:323"],
+            "{name}"
+        );
+        assert!(rpki.db.active(), "{name}");
+    }
+
+    // A startup config the commit check would refuse is loaded all the
+    // same, with a warning: the cache runs.
+    let path = temp_path("cache-startup-bad");
+    std::fs::write(
+        &path,
+        "rpki {\n  cache rtr1 {\n    address 192.0.2.10;\n    expire-interval 600;\n  }\n}\n",
+    )
+    .expect("startup config written");
+    let cm = test_support::manager(&path, Vec::new(), Default::default());
+    let (mut rpki, dials) = subscribed_offline(&cm);
+    cm.load_config();
+    let _ = std::fs::remove_file(&path);
+    deliver(&mut rpki);
+    assert_eq!(dialed(&dials), ["192.0.2.10:323"]);
 }

@@ -1,0 +1,6 @@
+# rtr2 as it starts: the VRP of 10.1.0.0/24 that rtr1 has too, and one
+# for 10.2.0.0/24 that rtr1 has not.
+session 21
+timers 1800 30 3600
+10.1.0.0/24 24 65001
+10.2.0.0/24 24 65001

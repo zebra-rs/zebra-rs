@@ -1,0 +1,4 @@
+# c2-a without the VRP of 10.1.0.0/24.
+session 21
+timers 1800 30 3600
+10.2.0.0/24 24 65001

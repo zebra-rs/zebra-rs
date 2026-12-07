@@ -137,6 +137,9 @@ pub type Sources = u32;
 /// The local configuration (`rpki static`). The low bits are the caches'.
 pub const SOURCE_STATIC: Sources = 1 << 31;
 
+/// How many caches there can be: one bit of [`Sources`] each.
+pub const MAX_CACHES: usize = 31;
+
 /// One (max-length, origin AS) pair of a prefix. Never held with no
 /// source: the last source to go removes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +153,7 @@ struct Entry {
 type Entries = SmallVec<[Entry; 1]>;
 
 /// Every VRP in effect, by prefix.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct VrpTable {
     v4: PrefixMap<Ipv4Net, Entries>,
     v6: PrefixMap<Ipv6Net, Entries>,
@@ -319,6 +322,27 @@ impl VrpTable {
         out
     }
 
+    /// Whether `source` holds `vrp`.
+    pub fn holds(&self, vrp: &Vrp, source: Sources) -> bool {
+        let entries = match vrp.prefix {
+            IpNet::V4(prefix) => self.v4.get(&prefix),
+            IpNet::V6(prefix) => self.v6.get(&prefix),
+        };
+        entries.is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.max_len == vrp.max_len && e.asn == vrp.asn && e.sources & source != 0)
+        })
+    }
+
+    /// The VRPs `source` holds, IPv4 first, each family in prefix order.
+    pub fn held_by(&self, source: Sources) -> impl Iterator<Item = Vrp> + '_ {
+        self.iter_v4()
+            .chain(self.iter_v6())
+            .filter(move |(_, sources)| sources & source != 0)
+            .map(|(vrp, _)| vrp)
+    }
+
     /// Every IPv4 VRP in effect, in prefix order, with its sources.
     pub fn iter_v4(&self) -> impl Iterator<Item = (Vrp, Sources)> + '_ {
         self.v4
@@ -365,6 +389,14 @@ impl RpkiDb {
 
     pub fn write(&self) -> RwLockWriteGuard<'_, VrpTable> {
         self.vrp.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Put `table` in the place of the one in use. The readers wait for
+    /// the exchange of the two and for nothing else: the old table is
+    /// taken apart after the lock is given back.
+    pub fn replace(&self, table: VrpTable) {
+        let old = std::mem::replace(&mut *self.write(), table);
+        drop(old);
     }
 
     /// Whether anything is configured to feed the table, that is,
