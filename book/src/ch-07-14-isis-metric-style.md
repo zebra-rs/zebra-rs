@@ -379,6 +379,11 @@ Metric style: narrow
   Warning: L2 routers whose neighbours and IPv4 prefixes are not used (they advertise wide metrics only): t3
 ```
 
+Nothing is routed to a router named there, its IPv6 prefixes included.
+They are read under every style, but a path to the router needs a link
+that [both ends report](ch-07-00-isis.md#links-used-when-both-ends-report-them),
+and its end of every link is in the style that is not read.
+
 The cure is `transition` on one of the two routers.
 
 ## Other implementations
