@@ -65,7 +65,14 @@ Feature: IS-IS SRv6 Mirror SID egress NODE protection — stale-route retention
     # retention reinstalls it as a seg6 H.Encaps route to peb's Mirror SID
     # over pe1-peb.
     When I stop zebra-rs in namespace "pea"
-    Then kernel route "fcbb:bbbb:3::/48" in namespace "pe1" should eventually contain "seg6"
+    # The backup is in the kernel while pea is up as well, beside the
+    # native route and at a worse metric, so "seg6" is in the output
+    # before anything has failed. What the failure takes away is the
+    # native route: that is waited for first, and what is left is the
+    # retained route. Without it this scenario was over twenty
+    # milliseconds after the stop, three seconds before pe1 knew.
+    Then kernel route "fcbb:bbbb:3::/48" in namespace "pe1" should eventually not contain "dev pe1-pea"
+    And kernel route "fcbb:bbbb:3::/48" in namespace "pe1" should eventually contain "seg6"
     And kernel route "fcbb:bbbb:3::/48" in namespace "pe1" should eventually contain "fcbb:bbbb:4:1::"
 
   Scenario: Recovery — pea returns and its real locator route supersedes
