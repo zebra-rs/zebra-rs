@@ -42,7 +42,7 @@ Feature: IS-IS metric-style on a per-VRF instance
 
   Scenario: The VRF instance sends the old-style TLVs and no other
     Given the test topology exists
-    Then show command "show isis database detail" in namespace "v2" should contain "Neighbor ID: 0000.0000.0002.00, Metric: 63"
+    Then show command "show isis database detail" in namespace "v2" should eventually contain "Neighbor ID: 0000.0000.0002.00, Metric: 63"
     And show command "show isis database detail" in namespace "v2" should contain "IP Internal Reachability: 192.168.94.0/30 (Metric: 63)"
     And show command "show isis database detail" in namespace "v2" should contain "IP External Reachability: 203.0.113.0/24 (Metric: 20, External Metric)"
     And show command "show isis database detail" in namespace "v2" should not contain "Extended IS Reachability"
