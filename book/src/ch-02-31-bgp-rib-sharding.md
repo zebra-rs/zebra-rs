@@ -43,6 +43,13 @@ Forwarding correctness is unaffected at any shard count: sharding changes
 ipv4`, session-up sync, and `show bgp neighbor <peer> received-routes` all
 read the same routes whether you run 1 shard or 16.
 
+One thing is not available above one shard: a [BMP](ch-02-50-bgp-bmp.md)
+station cannot be sent the IPv4 routes of the neighbors as they were
+received (`afi-safi ipv4 adj-rib-in-pre`). The leaf is accepted, and
+`show bgp bmp` lists it under `Not sent:`. What inbound policy left of
+those routes, the Loc-RIB, and everything of IPv6 are sent at every shard
+count.
+
 A note on core budget: the worker shards and the outbound-policy worker pool
 share the machine's cores (the daemon splits them roughly
 `max(1, cores − shards)`). More shards is therefore **not** monotonically
