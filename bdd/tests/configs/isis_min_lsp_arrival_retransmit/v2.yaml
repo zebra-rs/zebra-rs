@@ -1,0 +1,29 @@
+# v2 — the router with a limit on how often it takes a new version of
+# an LSP: `min-lsp-arrival-time 8000`.
+#
+# `csnp-interval 600`: after the CSNP at the start of the adjacency there
+# is none for ten minutes, so a version that is not taken comes again
+# only if it is sent again.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.101.2/32
+- if-name: v2-v1
+  ipv4:
+    address: 192.168.101.2/30
+router:
+  isis:
+    net: 49.0101.0000.0000.0002.00
+    hostname: v2
+    is-type: level-2-only
+    timers:
+      min-lsp-arrival-time: 8000
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: v2-v1
+      network-type: point-to-point
+      csnp-interval: 600
+      ipv4:
+        enabled: true

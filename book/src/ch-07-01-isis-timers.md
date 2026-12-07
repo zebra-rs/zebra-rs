@@ -177,7 +177,8 @@ this way; `spf-interval` already bounds what that costs in SPF runs.
 `min-lsp-arrival-time` is an optional per-LSP receive-side floor:
 once it is configured, a new version of an LSP we already have that
 arrives within the window after the last accepted version of *the
-same LSP ID* is dropped.
+same LSP ID* is ignored: not stored, not sent on to other
+neighbours, and not acknowledged.
 
 | YANG leaf | Default | Range | Units |
 |---|---|---|---|
@@ -187,9 +188,12 @@ same LSP ID* is dropped.
 harmless. A router that gains a neighbour sends it the LSP it holds
 and, `lsp-gen-interval` `initial-wait` later (50 ms by default), the
 version that lists the new neighbour: a longer window drops that
-second version. A dropped version is not asked for again at once. It
-comes back with a later database synchronisation, about ten seconds
-later on a point-to-point link, and until then the link is not used.
+second version. An ignored version comes back when it is sent
+again: five seconds later on a point-to-point link, where the
+neighbour has had no acknowledgement and retransmits it, and at the
+next CSNP of the DIS on a LAN, up to ten seconds later. Until then
+the link is not used. A window longer than five seconds ignores the
+first retransmission too.
 IOS XR, the one implementation with such a limit for IS-IS
 (`min-lsp-arrivaltime`), also leaves it off until it is configured.
 Releases up to v26.12.2 applied a window of 100 ms when the leaf was
@@ -202,7 +206,7 @@ Drop matrix:
 | First time we see this LSP ID | Accept |
 | Higher seq number, no window configured | Accept |
 | Higher seq number, outside window | Accept, refresh per-LSP timestamp |
-| Higher seq number, inside window | **Drop** (storm protection) |
+| Higher seq number, inside window | **Ignore**, no acknowledgement (storm protection) |
 | Same or smaller seq number | Drop (RFC 1195 standard rule) |
 | Self-originated LSP (insert path) | Window not consulted |
 

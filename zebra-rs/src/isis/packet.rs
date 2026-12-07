@@ -1321,6 +1321,25 @@ pub fn lsp_recv(link: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>) 
                 // the peer's copy over our own.
                 let _ = link.tx.send(Message::ProxyOriginate(Some(lsp.seq_number)));
             } else {
+                // A version `min-lsp-arrival-time` has this router ignore
+                // is ignored altogether: not stored, not sent on, and
+                // not acknowledged, as if it had not arrived. That is
+                // how OSPF's MinLSArrival works (RFC 2328 13, step 5a),
+                // and the acknowledgement is the point of it: without
+                // one the neighbour on a point-to-point circuit sends
+                // the version again, and by then the limit is over. It
+                // used to be acknowledged, and what was sent on was the
+                // old version.
+                if lsdb::arrives_too_soon(link, level, &lsp.lsp_id) {
+                    isis_pdu_trace!(
+                        link,
+                        &level,
+                        "[LSP:Recv] {} inside min-lsp-arrival-time, ignored",
+                        lsp.lsp_id
+                    );
+                    return;
+                }
+
                 // 7.3.15.1 e.1 — install + re-flood.
                 //
                 // RFC 6232 §3: if this is a purge without POI, we
@@ -2646,5 +2665,197 @@ mod snp_recv_tests {
             recv_csnp(&mut isis, Level::L2, pdu);
         }
         assert_eq!(to_send(&isis), [5, 155, 255]);
+    }
+}
+
+#[cfg(test)]
+mod lsp_recv_arrival_limit_tests {
+    use super::*;
+    use crate::isis::Isis;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer, NetworkType};
+
+    /// The circuit the LSP arrives on, and another one it is sent on.
+    const IFINDEX: u32 = 7;
+    const OTHER_IFINDEX: u32 = 8;
+
+    fn sys(n: u8) -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        }
+    }
+
+    /// The LSP of a third router, as the neighbour floods it.
+    fn id() -> IsisLspId {
+        IsisLspId::new(sys(9), 0, 0)
+    }
+
+    /// An instance with `min-lsp-arrival-time` as given and two
+    /// circuits. Router 2 is the neighbour on the first, which is of
+    /// the given type; both have their flooding state.
+    fn isis_with_limit(limit_ms: Option<u32>, network_type: NetworkType) -> Isis {
+        let mut isis = fresh_isis();
+        isis.config.min_lsp_arrival_time = limit_ms;
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            let mut link = IsisLink {
+                ifindex,
+                ptx: ptx.clone(),
+                read_task: tokio::spawn(async {}),
+                flags: netlink_packet_route::link::LinkFlags::empty(),
+                circuit_id: 0,
+                config: LinkConfig {
+                    network_type: Some(network_type),
+                    ..Default::default()
+                },
+                state: LinkState::default(),
+                timer: LinkTimer::default(),
+            };
+            if ifindex == IFINDEX {
+                let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, network_type, sys(2), None);
+                nbr.state = NfsmState::Up;
+                link.state.nbrs.get_mut(&Level::L2).insert(sys(2), nbr);
+                *link.state.adj.get_mut(&Level::L2) =
+                    Some((IsisNeighborId::from_sys_id(&sys(2), 0), None));
+            }
+            isis.links.insert(ifindex, link);
+            isis.lsdb.get_mut(&Level::L2).adj_set(ifindex);
+        }
+        isis
+    }
+
+    /// Version `seq_number` of the LSP arrives from the neighbour.
+    fn receive(isis: &mut Isis, seq_number: u32) {
+        let lsp = IsisLsp {
+            lsp_id: id(),
+            hold_time: 1200,
+            seq_number,
+            ..Default::default()
+        };
+        lsp_recv(
+            &mut isis.link_top(IFINDEX).unwrap(),
+            Level::L2,
+            lsp,
+            Vec::new(),
+        );
+    }
+
+    /// The version of the LSP the database holds.
+    fn held(isis: &Isis) -> Option<u32> {
+        let lsdb = isis.lsdb.get(&Level::L2);
+        lsdb.get(&id()).map(|lsa| lsa.lsp.seq_number)
+    }
+
+    /// The version the next PSNP to the neighbour acknowledges.
+    fn acknowledged(isis: &Isis) -> Option<u32> {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&IFINDEX).unwrap();
+        flood.ssn.0.get(&id()).map(|entry| entry.seq_number)
+    }
+
+    /// Whether the LSP is to be sent on the given circuit.
+    fn to_send_on(isis: &Isis, ifindex: u32) -> bool {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&ifindex).unwrap();
+        flood.srm.0.contains_key(&id())
+    }
+
+    /// The PSNP has gone and the LSP has been sent on: nothing is
+    /// pending for it on either circuit.
+    fn settle(isis: &mut Isis) {
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            let flood = isis.lsdb.get_mut(&Level::L2).adj.get_mut(&ifindex).unwrap();
+            flood.ssn.0.clear();
+            flood.srm.0.clear();
+        }
+    }
+
+    /// A version `min-lsp-arrival-time` has this router ignore is not
+    /// acknowledged. Acknowledged, the neighbour takes it for delivered
+    /// and does not send it again, and this router keeps the old
+    /// version until a CSNP shows the difference. It is not sent on
+    /// either: what would go is the old version.
+    #[tokio::test]
+    async fn a_version_that_arrives_too_soon_is_not_acknowledged_and_not_sent_on() {
+        let mut isis = isis_with_limit(Some(60_000), NetworkType::P2p);
+        receive(&mut isis, 1);
+        assert_eq!(held(&isis), Some(1));
+        assert_eq!(acknowledged(&isis), Some(1));
+        assert!(to_send_on(&isis, OTHER_IFINDEX));
+        settle(&mut isis);
+
+        receive(&mut isis, 2);
+        assert_eq!(held(&isis), Some(1), "ignored");
+        assert_eq!(acknowledged(&isis), None);
+        assert!(!to_send_on(&isis, OTHER_IFINDEX));
+    }
+
+    /// Ignored is as if it had not arrived: an LSP this router was about
+    /// to send the neighbour is still to be sent.
+    #[tokio::test]
+    async fn a_version_that_arrives_too_soon_changes_nothing_on_its_circuit() {
+        let mut isis = isis_with_limit(Some(60_000), NetworkType::P2p);
+        receive(&mut isis, 1);
+        settle(&mut isis);
+        flood::srm_set(&mut isis.link_top(IFINDEX).unwrap(), Level::L2, &id());
+
+        receive(&mut isis, 2);
+        assert!(to_send_on(&isis, IFINDEX));
+    }
+
+    /// On a LAN there is no acknowledgement to leave out; the version is
+    /// not stored and not sent on.
+    #[tokio::test]
+    async fn on_a_lan_a_version_that_arrives_too_soon_is_not_sent_on() {
+        let mut isis = isis_with_limit(Some(60_000), NetworkType::Lan);
+        receive(&mut isis, 1);
+        assert!(to_send_on(&isis, OTHER_IFINDEX));
+        settle(&mut isis);
+
+        receive(&mut isis, 2);
+        assert_eq!(held(&isis), Some(1));
+        assert!(!to_send_on(&isis, OTHER_IFINDEX));
+    }
+
+    /// When the limit is over the version is taken, acknowledged and
+    /// sent on: this is the neighbour sending it again.
+    #[tokio::test]
+    async fn after_the_limit_the_version_is_taken_and_acknowledged() {
+        let mut isis = isis_with_limit(Some(10), NetworkType::P2p);
+        receive(&mut isis, 1);
+        settle(&mut isis);
+        receive(&mut isis, 2);
+        assert_eq!(held(&isis), Some(1), "inside the limit");
+        assert_eq!(acknowledged(&isis), None);
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        receive(&mut isis, 2);
+        assert_eq!(held(&isis), Some(2));
+        assert_eq!(acknowledged(&isis), Some(2));
+        assert!(to_send_on(&isis, OTHER_IFINDEX));
+    }
+
+    /// With no limit a version right behind another is taken and
+    /// acknowledged.
+    #[tokio::test]
+    async fn without_a_limit_every_version_is_taken_and_acknowledged() {
+        let mut isis = isis_with_limit(None, NetworkType::P2p);
+        receive(&mut isis, 1);
+        settle(&mut isis);
+        receive(&mut isis, 2);
+        assert_eq!(held(&isis), Some(2));
+        assert_eq!(acknowledged(&isis), Some(2));
+        assert!(to_send_on(&isis, OTHER_IFINDEX));
+    }
+
+    /// The limit is on new versions. The version this router holds,
+    /// sent again by a neighbour that has not had its acknowledgement,
+    /// is acknowledged whenever it comes.
+    #[tokio::test]
+    async fn the_version_held_is_acknowledged_inside_the_limit() {
+        let mut isis = isis_with_limit(Some(60_000), NetworkType::P2p);
+        receive(&mut isis, 1);
+        settle(&mut isis);
+        receive(&mut isis, 1);
+        assert_eq!(acknowledged(&isis), Some(1));
     }
 }
