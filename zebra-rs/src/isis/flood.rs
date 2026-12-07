@@ -53,11 +53,13 @@ pub struct LspFlood {
     pub srm_timer: Option<Timer>,
     pub ssn: LspFloodMap,
     pub ssn_timer: Option<Timer>,
-    /// The LSPs sent on the circuit within the last
-    /// [`LSP_RESEND_INTERVAL_MS`].
+    /// The LSPs sent on the circuit within its interval:
+    /// [`LSP_RETRANSMIT_INTERVAL_MS`] on a point-to-point circuit,
+    /// [`LSP_RESEND_INTERVAL_MS`] on a LAN.
     sent: BTreeMap<IsisLspId, LspSent>,
-    /// The pass for the LSPs a pass put off, see
-    /// [`LSP_RESEND_INTERVAL_MS`].
+    /// The pass for the LSPs that are to go when their interval is over:
+    /// those a pass put off, and on a point-to-point circuit those it
+    /// sent, which go again unless they are acknowledged.
     resend_timer: Option<Timer>,
 }
 
@@ -178,7 +180,18 @@ pub fn ssn_clear_other(top: &mut LinkTop, level: Level, lsp_id: &IsisLspId) {
 
 pub fn srm_advertise(top: &mut LinkTop, level: Level, ifindex: u32) {
     let now = Instant::now();
-    let resend_interval = Duration::from_millis(LSP_RESEND_INTERVAL_MS);
+
+    // On a point-to-point circuit an LSP is sent until the neighbour
+    // acknowledges it (ISO 10589 7.3.15.5 a): it keeps its SRM flag when
+    // it is sent, and what clears the flag is a sequence numbers PDU of
+    // the neighbour, or the LSP itself coming back. On a LAN nobody
+    // acknowledges an LSP and it is sent once.
+    let until_acknowledged = top.is_p2p();
+    let resend_interval = Duration::from_millis(if until_acknowledged {
+        LSP_RETRANSMIT_INTERVAL_MS
+    } else {
+        LSP_RESEND_INTERVAL_MS
+    });
 
     // Extract SRM entries first to avoid borrow checker issues.
     let srm_entries: Vec<IsisLspId> = {
@@ -232,8 +245,9 @@ pub fn srm_advertise(top: &mut LinkTop, level: Level, ifindex: u32) {
     // silence rather than a leak.
     let boundary = level == Level::L2 && top.is_outside_circuit();
 
-    // The soonest an LSP this pass puts off may go, see
-    // `LSP_RESEND_INTERVAL_MS`.
+    // The soonest an LSP that is still marked after this pass may go:
+    // one the pass puts off, or one it sends on a point-to-point
+    // circuit.
     let mut resend_in: Option<Duration> = None;
 
     // Send LSPs for each SRM entry.
@@ -281,12 +295,23 @@ pub fn srm_advertise(top: &mut LinkTop, level: Level, ifindex: u32) {
             }
         }
 
-        // Clear SRM flag after sending.
-        if let Some(adj) = top.lsdb.get_mut(&level).adj.get_mut(&ifindex) {
+        let Some(adj) = top.lsdb.get_mut(&level).adj.get_mut(&ifindex) else {
+            continue;
+        };
+        let Some(sent) = sent else {
+            // Nothing went out: there is no such LSP any more, or
+            // nothing of it to send.
             adj.srm.0.remove(&lsp_id);
-            if let Some(sent) = sent {
-                adj.sent.insert(lsp_id, sent);
-            }
+            continue;
+        };
+        adj.sent.insert(lsp_id, sent);
+        if until_acknowledged {
+            // Still marked: it goes again an interval from now unless
+            // the neighbour has acknowledged it by then.
+            resend_in =
+                Some(resend_in.map_or(resend_interval, |soonest| soonest.min(resend_interval)));
+        } else {
+            adj.srm.0.remove(&lsp_id);
         }
     }
 
@@ -466,12 +491,31 @@ fn srm_timer(tx: &MsgSender, level: Level, ifindex: u32) -> Timer {
 /// and goes when the interval is over, if it is still marked then. A
 /// new version, or a purge, is another version: it goes at once.
 ///
-/// A second is what the bound was. ISO 10589 has five,
-/// `minimumLSPTransmissionInterval`, for the LSP a neighbour on a
-/// point-to-point link has not acknowledged.
+/// A second is what the bound was. It is the interval of a LAN; a
+/// point-to-point circuit has [`LSP_RETRANSMIT_INTERVAL_MS`].
 pub(crate) const LSP_RESEND_INTERVAL_MS: u64 = 1000;
 
-/// The pass for the LSPs a pass put off, `wait` from now.
+/// How long a point-to-point circuit waits for an LSP it has sent to be
+/// acknowledged before it sends the LSP again, in milliseconds.
+///
+/// ISO 10589 7.3.15.5: an LSP sent on a point-to-point circuit keeps
+/// its SRM flag, a sequence numbers PDU of the neighbour clears it, and
+/// "the interval between two consecutive transmissions of the same LSP
+/// shall be at least minimumLSPTransmissionInterval", five seconds. A
+/// neighbour acknowledges within a second, so an LSP is sent twice only
+/// when it, or its acknowledgement, was lost.
+///
+/// The LSP used to lose its flag when it was sent, as on a LAN, and an
+/// LSP that was lost was not sent again: the neighbour kept the old one
+/// until a CSNP showed the difference.
+///
+/// It is also the least time between two sends of the same version on
+/// such a circuit, whoever asks, in the place of
+/// [`LSP_RESEND_INTERVAL_MS`].
+pub(crate) const LSP_RETRANSMIT_INTERVAL_MS: u64 = 5000;
+
+/// The pass for the LSPs that are to go when their interval is over,
+/// `wait` from now.
 fn resend_timer(tx: &MsgSender, level: Level, ifindex: u32, wait: Duration) -> Timer {
     let tx = tx.clone();
     Timer::once_ms((wait.as_millis() as u64).max(1), move || {
@@ -699,6 +743,267 @@ mod tests {
         }
         out
     }
+
+    // -- A point-to-point circuit: sent until acknowledged.
+
+    const P2P_IFINDEX: u32 = 9;
+    const RETRANSMIT: Duration = Duration::from_millis(LSP_RETRANSMIT_INTERVAL_MS);
+
+    /// An instance with circuit 7, a LAN, and circuit 9, a point-to-point
+    /// circuit, each with flood state at Level 2, and what the instance
+    /// hands to the wire.
+    fn isis_with_a_point_to_point_circuit() -> (Isis, UnboundedReceiver<PacketMessage>) {
+        use crate::isis::link::NetworkType;
+
+        let mut isis = fresh_isis();
+        let (ptx, prx) = mpsc::unbounded_channel();
+        for (ifindex, network_type) in
+            [(IFINDEX, NetworkType::Lan), (P2P_IFINDEX, NetworkType::P2p)]
+        {
+            isis.links.insert(
+                ifindex,
+                IsisLink {
+                    ifindex,
+                    ptx: ptx.clone(),
+                    read_task: tokio::spawn(async {}),
+                    flags: netlink_packet_route::link::LinkFlags::empty(),
+                    circuit_id: 0,
+                    config: LinkConfig {
+                        network_type: Some(network_type),
+                        ..Default::default()
+                    },
+                    state: LinkState::default(),
+                    timer: LinkTimer::default(),
+                },
+            );
+            isis.links.get_mut(&ifindex).unwrap().state.mtu = 1500;
+            isis.lsdb.get_mut(&Level::L2).adj_set(ifindex);
+        }
+        (isis, prx)
+    }
+
+    /// What a PSNP of the neighbour that lists the LSP does.
+    fn acknowledge(isis: &mut Isis, ifindex: u32, n: u8) {
+        let mut top = isis.link_top(ifindex).unwrap();
+        srm_clear(&mut top, Level::L2, &lsp_id(n));
+    }
+
+    /// No pass in the next `secs` seconds: longer than any interval.
+    async fn no_pass_for(rx: &mut UnboundedReceiver<Message>, secs: u64) {
+        let more = tokio::time::timeout(Duration::from_secs(secs), rx.recv()).await;
+        assert!(more.is_err(), "a pass nothing asked for");
+    }
+
+    /// On a point-to-point circuit an LSP that is sent stays marked, and
+    /// goes again every five seconds until the neighbour acknowledges
+    /// it. It was sent once, and an LSP that was lost on the way was not
+    /// sent again.
+    #[tokio::test(start_paused = true)]
+    async fn on_a_point_to_point_circuit_an_lsp_is_sent_until_it_is_acknowledged() {
+        // ISO 10589's minimumLSPTransmissionInterval.
+        assert_eq!(RETRANSMIT, Duration::from_secs(5));
+        let (mut isis, mut prx) = isis_with_a_point_to_point_circuit();
+        hold_version(&mut isis, 1, 1);
+
+        let first = Instant::now();
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+        assert!(is_marked(&isis, P2P_IFINDEX, 1), "not acknowledged yet");
+
+        for again in 1..=3 {
+            assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, P2P_IFINDEX));
+            assert_eq!(first.elapsed(), RETRANSMIT * again);
+            pass(&mut isis, P2P_IFINDEX);
+            assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+            assert!(is_marked(&isis, P2P_IFINDEX, 1));
+        }
+
+        acknowledge(&mut isis, P2P_IFINDEX, 1);
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, P2P_IFINDEX));
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), []);
+        no_pass_for(&mut isis.rx, 30).await;
+    }
+
+    /// The usual case: the neighbour acknowledges within a second, and
+    /// the LSP has gone once.
+    #[tokio::test(start_paused = true)]
+    async fn an_lsp_that_is_acknowledged_is_not_sent_again() {
+        let (mut isis, mut prx) = isis_with_a_point_to_point_circuit();
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        acknowledge(&mut isis, P2P_IFINDEX, 1);
+        assert!(!is_marked(&isis, P2P_IFINDEX, 1));
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, P2P_IFINDEX));
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), []);
+        no_pass_for(&mut isis.rx, 30).await;
+    }
+
+    /// On a LAN nobody acknowledges an LSP: it is sent once and is no
+    /// longer marked, and nothing is armed to send it again.
+    #[tokio::test(start_paused = true)]
+    async fn on_a_lan_an_lsp_is_sent_once() {
+        let (mut isis, mut prx) = isis_with_a_point_to_point_circuit();
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, IFINDEX, 1);
+        pass(&mut isis, IFINDEX);
+        assert_eq!(sent(&mut prx), [(IFINDEX, 1, 1)]);
+        assert!(!is_marked(&isis, IFINDEX, 1));
+        no_pass_for(&mut isis.rx, 30).await;
+    }
+
+    /// A new version does not wait for the old one to be acknowledged,
+    /// and it is the new one that is sent again.
+    #[tokio::test(start_paused = true)]
+    async fn a_new_version_is_sent_at_once_and_is_what_is_sent_again() {
+        let (mut isis, mut prx) = isis_with_a_point_to_point_circuit();
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let second = Instant::now();
+        hold_version(&mut isis, 1, 2);
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 2)]);
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, P2P_IFINDEX));
+        assert_eq!(second.elapsed(), RETRANSMIT);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 2)]);
+    }
+
+    /// A neighbour that asks for the LSP again, with a PSNP or a CSNP,
+    /// gets it when the five seconds are over, not before: that is the
+    /// least time between two sends of an LSP on such a circuit.
+    #[tokio::test(start_paused = true)]
+    async fn on_a_point_to_point_circuit_asking_again_does_not_bring_it_sooner() {
+        let (mut isis, mut prx) = isis_with_a_point_to_point_circuit();
+        hold_version(&mut isis, 1, 1);
+
+        let first = Instant::now();
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+
+        // Past the interval of a LAN.
+        tokio::time::advance(RESEND + Duration::from_millis(500)).await;
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), []);
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, P2P_IFINDEX));
+        assert_eq!(first.elapsed(), RETRANSMIT);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+    }
+
+    /// Two LSPs sent two seconds apart are each sent again five seconds
+    /// after their own time.
+    #[tokio::test(start_paused = true)]
+    async fn lsps_sent_at_different_times_are_each_sent_again_at_their_own() {
+        let (mut isis, mut prx) = isis_with_a_point_to_point_circuit();
+        hold_version(&mut isis, 1, 1);
+        hold_version(&mut isis, 2, 1);
+
+        let first = Instant::now();
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        mark(&mut isis, P2P_IFINDEX, 2);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1), (P2P_IFINDEX, 2, 1)]);
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, P2P_IFINDEX));
+        assert_eq!(first.elapsed(), RETRANSMIT);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, P2P_IFINDEX));
+        assert_eq!(first.elapsed(), RETRANSMIT + Duration::from_secs(2));
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 2, 1)]);
+    }
+
+    /// An LSP that has gone from the database, or has nothing to send,
+    /// does not stay marked for ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_lsp_that_does_not_go_out_does_not_stay_marked() {
+        let (mut isis, mut prx) = isis_with_a_point_to_point_circuit();
+
+        // Gone after it was sent.
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+        isis.lsdb.get_mut(&Level::L2).map.remove(&lsp_id(1));
+        assert_eq!(next_pass(&mut isis.rx).await, (Level::L2, P2P_IFINDEX));
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), []);
+        assert!(!is_marked(&isis, P2P_IFINDEX, 1));
+        no_pass_for(&mut isis.rx, 30).await;
+
+        // Never there.
+        mark(&mut isis, P2P_IFINDEX, 2);
+        pass(&mut isis, P2P_IFINDEX);
+        assert!(!is_marked(&isis, P2P_IFINDEX, 2));
+
+        // There, with no bytes to send.
+        hold_version(&mut isis, 3, 1);
+        isis.lsdb
+            .get_mut(&Level::L2)
+            .map
+            .get_mut(&lsp_id(3))
+            .unwrap()
+            .bytes
+            .clear();
+        mark(&mut isis, P2P_IFINDEX, 3);
+        pass(&mut isis, P2P_IFINDEX);
+        assert!(!is_marked(&isis, P2P_IFINDEX, 3));
+        assert_eq!(sent(&mut prx), []);
+
+        // The two marks armed a pass each time; neither left one behind
+        // to send anything again.
+        for _ in 0..10 {
+            let armed = tokio::time::timeout(Duration::from_secs(30), isis.rx.recv()).await;
+            let Ok(Some(_)) = armed else {
+                break;
+            };
+            pass(&mut isis, P2P_IFINDEX);
+        }
+        assert_eq!(sent(&mut prx), []);
+    }
+
+    /// When the adjacency ends, what was not acknowledged is nobody's
+    /// to send any more.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_the_adjacency_ends_the_sending() {
+        let (mut isis, mut prx) = isis_with_a_point_to_point_circuit();
+        hold_version(&mut isis, 1, 1);
+        mark(&mut isis, P2P_IFINDEX, 1);
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), [(P2P_IFINDEX, 1, 1)]);
+
+        isis.lsdb.get_mut(&Level::L2).adj_clear(P2P_IFINDEX);
+        no_pass_for(&mut isis.rx, 30).await;
+
+        // A new adjacency starts with nothing marked.
+        isis.lsdb.get_mut(&Level::L2).adj_set(P2P_IFINDEX);
+        assert!(!is_marked(&isis, P2P_IFINDEX, 1));
+        pass(&mut isis, P2P_IFINDEX);
+        assert_eq!(sent(&mut prx), []);
+    }
+
+    // -- A LAN: the least time between two sends of one version.
 
     /// A version that went out on a circuit is not sent on it again
     /// within the interval, however often it is marked: a neighbour that

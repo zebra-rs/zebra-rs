@@ -1,0 +1,26 @@
+# u1 — the router whose LSP changes while u2 cannot hear it.
+#
+# `csnp-interval 600`: after the CSNP at the start of the adjacency there
+# is none for ten minutes, so an LSP that is lost comes again only if it
+# is sent again.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.100.1/32
+- if-name: u1-u2
+  ipv4:
+    address: 192.168.100.1/30
+router:
+  isis:
+    net: 49.0100.0000.0000.0001.00
+    hostname: u1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: u1-u2
+      network-type: point-to-point
+      csnp-interval: 600
+      ipv4:
+        enabled: true

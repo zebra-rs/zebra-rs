@@ -265,7 +265,8 @@ missing, go out in one pass.
 | Timer | Value | Configurable |
 |---|---|---|
 | LSP flooding delay | 33 ms | no |
-| LSP re-send interval | 1 s | no |
+| LSP re-send interval, LAN | 1 s | no |
+| LSP retransmission interval, point-to-point | 5 s | no |
 
 The delay is paid at every hop, on point-to-point links and LANs
 alike, so it sets how fast a change crosses the network: a router
@@ -284,6 +285,21 @@ over, if it is still marked then. One short CSNP therefore brings a
 neighbour the database at most once a second, however often it is
 repeated. A new version, or a purge, is not held back by the copy
 before it, and each circuit keeps its own interval.
+
+**Retransmission.** On a point-to-point link the neighbour
+acknowledges every LSP with a PSNP, and an LSP stays marked for the
+link until it is acknowledged. It is sent again five seconds after it
+was last sent, and every five seconds after that, until the
+acknowledgement comes or the adjacency ends: an LSP that was lost on
+the link, or whose acknowledgement was, arrives five seconds late and
+not at the next CSNP. Five seconds is ISO 10589's
+`minimumLSPTransmissionInterval`. It is also the least time between
+two sends of the same version on such a link, in the place of the
+second of a LAN.
+
+On a LAN nobody acknowledges an LSP and it is sent once. What makes
+up for a lost one there is the CSNP of the DIS: a router that sees a
+newer LSP in it than the one it holds asks for it with a PSNP.
 
 ## SPF throttle — spf-interval
 
@@ -382,7 +398,8 @@ qualifiers can be added later if a deployment needs them.
 | lsp-gen-interval secondary-wait | 5000 ms | instance |
 | lsp-gen-interval maximum-wait | 5000 ms | instance |
 | LSP flooding delay | 33 ms | fixed |
-| LSP re-send interval | 1 s | fixed |
+| LSP re-send interval, LAN | 1 s | fixed |
+| LSP retransmission interval, point-to-point | 5 s | fixed |
 
 ## Example configurations
 
