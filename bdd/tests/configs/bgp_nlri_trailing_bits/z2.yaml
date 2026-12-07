@@ -1,0 +1,16 @@
+router:
+  bgp:
+    global:
+      as: 65032
+      router-id: 192.168.33.3
+    neighbor:
+    - remote-address: 192.168.33.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65031
+      transport:
+        passive-mode: true

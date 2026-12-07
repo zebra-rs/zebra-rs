@@ -46,7 +46,10 @@ impl ParseNlri<Ipv4Nlri> for Ipv4Nlri {
         let mut paddr = [0u8; 4];
         paddr[..psize].copy_from_slice(&input[..psize]);
         let (input, _) = take(psize).parse(input)?;
-        let prefix = Ipv4Net::new(Ipv4Addr::from(paddr), plen).expect("Ipv4Net crete error");
+        // The bits after the length mean nothing (RFC 4271 section 4.3).
+        let prefix = Ipv4Net::new(Ipv4Addr::from(paddr), plen)
+            .expect("Ipv4Net crete error")
+            .trunc();
         let nlri = Ipv4Nlri { id, prefix };
         Ok((input, nlri))
     }

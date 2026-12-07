@@ -82,7 +82,10 @@ impl ParseNlri<Vpnv4Nlri> for Vpnv4Nlri {
         let mut paddr = [0u8; 4];
         paddr[..psize].copy_from_slice(&input[..psize]);
         let (input, _) = take(psize).parse(input)?;
-        let prefix = Ipv4Net::new(Ipv4Addr::from(paddr), plen).expect("Ipv4Net create error");
+        // The bits after the length mean nothing (RFC 4760 section 5).
+        let prefix = Ipv4Net::new(Ipv4Addr::from(paddr), plen)
+            .expect("Ipv4Net create error")
+            .trunc();
 
         let nlri = Ipv4Nlri { id, prefix };
 

@@ -316,14 +316,23 @@ fn parse_prefix(input: &[u8], afi: Afi) -> IResult<&[u8], FlowspecPrefix> {
             if offset > length {
                 return Err(nom::Err::Error(make_error(input, ErrorKind::Verify)));
             }
-            let psize = nlri_psize(length - offset);
+            let bits = length - offset;
+            let psize = nlri_psize(bits);
             let (input, pbytes) = take(psize).parse(input)?;
+            let mut pattern = pbytes.to_vec();
+            // What pads the pattern to an octet boundary "MUST be ignored
+            // on decoding" (RFC 8956 section 3.1).
+            if !bits.is_multiple_of(8)
+                && let Some(last) = pattern.last_mut()
+            {
+                *last &= 0xff << (8 - bits % 8);
+            }
             Ok((
                 input,
                 FlowspecPrefix::V6 {
                     length,
                     offset,
-                    pattern: pbytes.to_vec(),
+                    pattern,
                 },
             ))
         }
@@ -336,8 +345,11 @@ fn parse_prefix(input: &[u8], afi: Afi) -> IResult<&[u8], FlowspecPrefix> {
             let (input, pbytes) = take(psize).parse(input)?;
             let mut octets = [0u8; 4];
             octets[..psize].copy_from_slice(pbytes);
+            // Encoded as in an UPDATE (RFC 8955 sections 4.2.2.1 and
+            // 4.2.2.2), where the bits after the length mean nothing.
             let net = Ipv4Net::new(Ipv4Addr::from(octets), length)
-                .map_err(|_| nom::Err::Error(make_error(input, ErrorKind::Verify)))?;
+                .map_err(|_| nom::Err::Error(make_error(input, ErrorKind::Verify)))?
+                .trunc();
             Ok((input, FlowspecPrefix::V4(net)))
         }
     }

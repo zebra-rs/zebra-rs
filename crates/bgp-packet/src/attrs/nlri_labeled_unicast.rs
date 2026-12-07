@@ -101,7 +101,10 @@ impl ParseNlri<Labelv4Nlri> for Labelv4Nlri {
         let mut paddr = [0u8; 4];
         paddr[..psize].copy_from_slice(&input[..psize]);
         let (input, _) = take(psize).parse(input)?;
-        let prefix = Ipv4Net::new(Ipv4Addr::from(paddr), plen).expect("Ipv4Net create error");
+        // The bits after the length mean nothing (RFC 4760 section 5).
+        let prefix = Ipv4Net::new(Ipv4Addr::from(paddr), plen)
+            .expect("Ipv4Net create error")
+            .trunc();
 
         let nlri = Ipv4Nlri { id, prefix };
         Ok((input, Labelv4Nlri { label, nlri }))
@@ -185,7 +188,10 @@ impl ParseNlri<Labelv6Nlri> for Labelv6Nlri {
         let mut paddr = [0u8; 16];
         paddr[..psize].copy_from_slice(&input[..psize]);
         let (input, _) = take(psize).parse(input)?;
-        let prefix = Ipv6Net::new(Ipv6Addr::from(paddr), plen).expect("Ipv6Net create error");
+        // The bits after the length mean nothing (RFC 4760 section 5).
+        let prefix = Ipv6Net::new(Ipv6Addr::from(paddr), plen)
+            .expect("Ipv6Net create error")
+            .trunc();
 
         let nlri = Ipv6Nlri { id, prefix };
         Ok((input, Labelv6Nlri { label, nlri }))
