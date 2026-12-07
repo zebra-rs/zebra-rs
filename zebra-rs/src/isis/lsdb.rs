@@ -68,7 +68,8 @@ pub struct Lsa {
     pub bytes: Vec<u8>,
     // When this entry was inserted via the receive path. None for
     // self-originated LSPs and as the pre-fill on fresh entries.
-    // Used by `insert_lsp` to enforce min-lsp-arrival-time.
+    // Used by `insert_lsp` to enforce min-lsp-arrival-time, when one
+    // is configured.
     pub last_received: Option<Instant>,
 }
 
@@ -524,9 +525,11 @@ pub fn insert_lsp(top: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>)
     }
 
     // Sequence-number and min-lsp-arrival-time gating against the
-    // existing entry. RFC 4444 §3.1: storm-protect by ignoring new
-    // versions that arrive within the arrival window after the last
-    // accepted version of the same LSP.
+    // existing entry. The second is off unless `min-lsp-arrival-time`
+    // is configured: it then ignores a new version that arrives within
+    // that window after the last accepted version of the same LSP, the
+    // way OSPF's MinLSArrival does (RFC 2328 13, step 5a). ISO 10589
+    // has no such rule.
     let tlvs_changed = if let Some(lsa) = top.lsdb.get(&level).get(&lsp.lsp_id) {
         if lsp.seq_number <= lsa.lsp.seq_number {
             isis_database_trace!(
@@ -537,9 +540,9 @@ pub fn insert_lsp(top: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>)
             );
             return None;
         }
-        let window = Duration::from_millis(top.up_config.min_lsp_arrival_time() as u64);
-        if let Some(last) = lsa.last_received
-            && last.elapsed() < window
+        if let Some(window_ms) = top.up_config.min_lsp_arrival_time()
+            && let Some(last) = lsa.last_received
+            && last.elapsed() < Duration::from_millis(window_ms as u64)
         {
             isis_database_trace!(
                 top.tracing,
@@ -1673,6 +1676,123 @@ mod metric_style_tests {
             assert_eq!(prefixes(&isis), read[0], "{style}: both fragments");
             remove_lsp(&mut isis.top(), Level::L2, IsisLspId::new(peer, 0, 0));
             assert_eq!(prefixes(&isis), read[1], "{style}: one removed");
+        }
+    }
+}
+
+#[cfg(test)]
+mod min_lsp_arrival_time_tests {
+    use super::*;
+    use crate::isis::Isis;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer};
+
+    const IFINDEX: u32 = 7;
+
+    /// The LSP of a neighbour, fragment `fragment`.
+    fn lsp_id(fragment: u8) -> IsisLspId {
+        let peer = IsisSysId {
+            id: [0, 0, 0, 0, 0, 9],
+        };
+        IsisLspId::new(peer, 0, fragment)
+    }
+
+    /// An instance with one circuit and `min-lsp-arrival-time` as given.
+    fn isis_with_limit(limit_ms: Option<u32>) -> Isis {
+        let mut isis = fresh_isis();
+        isis.config.min_lsp_arrival_time = limit_ms;
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        isis.links.insert(
+            IFINDEX,
+            IsisLink {
+                ifindex: IFINDEX,
+                ptx,
+                read_task: tokio::spawn(async {}),
+                flags: netlink_packet_route::link::LinkFlags::empty(),
+                circuit_id: 0,
+                config: LinkConfig::default(),
+                state: LinkState::default(),
+                timer: LinkTimer::default(),
+            },
+        );
+        isis
+    }
+
+    /// Version `seq` of fragment `fragment` arrives on the circuit.
+    fn receive(isis: &mut Isis, fragment: u8, seq: u32) {
+        let lsp = IsisLsp {
+            lsp_id: lsp_id(fragment),
+            hold_time: 1200,
+            seq_number: seq,
+            ..Default::default()
+        };
+        let mut top = isis.link_top(IFINDEX).unwrap();
+        insert_lsp(&mut top, Level::L2, lsp, Vec::new());
+    }
+
+    /// The version of fragment `fragment` the database holds.
+    fn held(isis: &Isis, fragment: u8) -> Option<u32> {
+        isis.lsdb
+            .get(&Level::L2)
+            .get(&lsp_id(fragment))
+            .map(|lsa| lsa.lsp.seq_number)
+    }
+
+    /// With no `min-lsp-arrival-time` there is no limit: the version
+    /// that comes right behind another is taken. A router sends a new
+    /// neighbour the LSP it has and, 50 ms later, the one that lists
+    /// that neighbour; a limit of 100 ms by default dropped the second.
+    #[tokio::test]
+    async fn without_a_limit_a_new_version_is_taken_at_once() {
+        let mut isis = isis_with_limit(None);
+        receive(&mut isis, 0, 1);
+        receive(&mut isis, 0, 2);
+        assert_eq!(held(&isis, 0), Some(2));
+    }
+
+    /// A configured limit drops the version that arrives inside it,
+    /// and keeps the one it has. The wait tells milliseconds from a
+    /// smaller unit.
+    #[tokio::test]
+    async fn a_limit_drops_a_new_version_inside_the_window() {
+        let mut isis = isis_with_limit(Some(60_000));
+        receive(&mut isis, 0, 1);
+        assert_eq!(held(&isis, 0), Some(1), "the first version is taken");
+        std::thread::sleep(Duration::from_millis(100));
+        receive(&mut isis, 0, 2);
+        assert_eq!(held(&isis, 0), Some(1));
+    }
+
+    /// Past the window the new version is taken.
+    #[tokio::test]
+    async fn a_limit_takes_a_new_version_after_the_window() {
+        let mut isis = isis_with_limit(Some(10));
+        receive(&mut isis, 0, 1);
+        std::thread::sleep(Duration::from_millis(50));
+        receive(&mut isis, 0, 2);
+        assert_eq!(held(&isis, 0), Some(2));
+    }
+
+    /// The window is kept for each LSP: another fragment that arrives
+    /// inside it is taken.
+    #[tokio::test]
+    async fn a_limit_is_kept_for_each_lsp() {
+        let mut isis = isis_with_limit(Some(60_000));
+        receive(&mut isis, 0, 1);
+        receive(&mut isis, 1, 1);
+        assert_eq!(held(&isis, 0), Some(1));
+        assert_eq!(held(&isis, 1), Some(1));
+    }
+
+    /// An older version is not taken, limit or none.
+    #[tokio::test]
+    async fn an_older_version_is_never_taken() {
+        for limit in [None, Some(60_000)] {
+            let mut isis = isis_with_limit(limit);
+            receive(&mut isis, 0, 2);
+            receive(&mut isis, 0, 1);
+            assert_eq!(held(&isis, 0), Some(2), "limit {limit:?}");
         }
     }
 }

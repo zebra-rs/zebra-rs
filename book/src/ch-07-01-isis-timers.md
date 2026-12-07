@@ -170,24 +170,37 @@ running too late.
 ## min-lsp-arrival-time — storm protection on the receive side
 
 When a peer's LSP arrives with a higher sequence number than the
-copy in our LSDB, we install the new version and re-flood. Without
-a rate limit a misbehaving neighbour (or a flapping path) can drive
-arbitrarily fast LSDB churn and SPF reschedules.
+copy in our LSDB, we install the new version and re-flood. A
+misbehaving neighbour (or a flapping path) can drive fast LSDB churn
+this way; `spf-interval` already bounds what that costs in SPF runs.
 
-`min-lsp-arrival-time` is a per-LSP receive-side floor: if a new
-version of an LSP we already have arrives within the configured
-window after the last accepted version of *the same LSP ID*, we
-drop the new copy.
+`min-lsp-arrival-time` is an optional per-LSP receive-side floor:
+once it is configured, a new version of an LSP we already have that
+arrives within the window after the last accepted version of *the
+same LSP ID* is dropped.
 
 | YANG leaf | Default | Range | Units |
 |---|---|---|---|
-| `/router/isis/timers/min-lsp-arrival-time` | 100 | 1..600000 | milliseconds |
+| `/router/isis/timers/min-lsp-arrival-time` | unset (no limit) | 1..600000 | milliseconds |
+
+**Off by default.** ISO 10589 has no such rule, and a window is not
+harmless. A router that gains a neighbour sends it the LSP it holds
+and, `lsp-gen-interval` `initial-wait` later (50 ms by default), the
+version that lists the new neighbour: a longer window drops that
+second version. A dropped version is not asked for again at once. It
+comes back with a later database synchronisation, about ten seconds
+later on a point-to-point link, and until then the link is not used.
+IOS XR, the one implementation with such a limit for IS-IS
+(`min-lsp-arrivaltime`), also leaves it off until it is configured.
+Releases up to v26.12.2 applied a window of 100 ms when the leaf was
+unset.
 
 Drop matrix:
 
 | Incoming LSP situation | Action |
 |---|---|
 | First time we see this LSP ID | Accept |
+| Higher seq number, no window configured | Accept |
 | Higher seq number, outside window | Accept, refresh per-LSP timestamp |
 | Higher seq number, inside window | **Drop** (storm protection) |
 | Same or smaller seq number | Drop (RFC 1195 standard rule) |
@@ -195,9 +208,11 @@ Drop matrix:
 
 The window is checked per-LSP-ID, not per-sender, so it does not
 penalise legitimately fast updates to *different* LSPs during the
-same burst. Default matches IOS-XR; values much below 50 ms defeat
-the purpose, values above a few hundred milliseconds risk masking
-genuinely fast topology changes.
+same burst. Configure it only against a neighbour known to
+re-originate faster than this router should follow, and keep it
+short: any window longer than the neighbours' `initial-wait` can
+drop the version a neighbour builds right after an adjacency comes
+up.
 
 ## LSP generation throttle — lsp-gen-interval
 
@@ -327,7 +342,7 @@ qualifiers can be added later if a deployment needs them.
 | psnp-interval | 2 s | per-interface |
 | lsp-refresh-interval | 900 s | instance |
 | hold-time (max LSP lifetime) | 1200 s | instance |
-| min-lsp-arrival-time | 100 ms | instance |
+| min-lsp-arrival-time | unset (no limit) | instance |
 | spf-interval initial-wait | 50 ms | instance |
 | spf-interval secondary-wait | 200 ms | instance |
 | spf-interval maximum-wait | 5000 ms | instance |
@@ -364,8 +379,6 @@ aggressively under any disturbance.
 
 ```
 router isis
-  timers
-    min-lsp-arrival-time 50
   spf-interval
     initial-wait 20
     secondary-wait 100
@@ -387,7 +400,7 @@ prefer BFD over aggressive hellos.
 |---|---|
 | `timers/lsp-refresh-interval` | `lsp-refresh-interval` |
 | `timers/hold-time` | `max-lsp-lifetime` |
-| `timers/min-lsp-arrival-time` | `min-lsp-arrival-time` |
+| `timers/min-lsp-arrival-time` | `min-lsp-arrivaltime` (three waits there, one window here) |
 | `spf-interval/{initial,secondary,maximum}-wait` | `spf-interval initial-wait … secondary-wait … maximum-wait …` |
 | `lsp-gen-interval/{initial,secondary,maximum}-wait` | `lsp-gen-interval initial-wait … secondary-wait … maximum-wait …` |
 | `interface/<n>/hello/interval` | `isis hello-interval` (interface) |
