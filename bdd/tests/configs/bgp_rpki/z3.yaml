@@ -1,0 +1,21 @@
+# z3 is behind z2 and has no `rpki`: it shows what z2 passes on.
+router:
+  bgp:
+    global:
+      as: 65003
+      router-id: 192.168.0.3
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002

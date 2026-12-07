@@ -1,0 +1,73 @@
+# z2.yaml with the policy that drops invalid routes bound to what z1
+# sends, in both families.
+rpki:
+  static:
+  # Names z1's AS: 10.1.0.0/24 is valid.
+  - prefix: 10.1.0.0/24
+    origin-as:
+    - as: 65001
+  # Names another AS: 10.2.0.0/24 is invalid.
+  - prefix: 10.2.0.0/24
+    origin-as:
+    - as: 65009
+  # Names z1's AS, to /24 and no longer: 10.4.0.128/25 is invalid.
+  - prefix: 10.4.0.0/24
+    origin-as:
+    - as: 65001
+  # No VRP covers 10.3.0.0/24 or 2001:db8:3::/48: not-found.
+  - prefix: 2001:db8:1::/48
+    origin-as:
+    - as: 65001
+  - prefix: 2001:db8:2::/48
+    origin-as:
+    - as: 65009
+policy:
+- name: DROP-INVALID
+  entry:
+  - number: 10
+    action: deny
+    match:
+      rpki: invalid
+  - number: 20
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.0.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          in: DROP-INVALID
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:60::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+        policy:
+          in: DROP-INVALID
+      enabled: true
+      remote-as: 65001
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65003
+    - remote-address: 2001:db8:60::3
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65003
