@@ -13,6 +13,7 @@ use std::time::Duration;
 use bgp_packet::{Afi, AfiSafi, Safi};
 
 use crate::bgp::inst::Bgp;
+use crate::bgp::shard::ShardMsg;
 use crate::config::{Args, ConfigOp};
 
 use super::event::PeerFamilies;
@@ -457,20 +458,18 @@ impl Bgp {
         self.shard.v4.5.set_enabled(post.0);
         self.shard.v6.5.set_enabled(post.1);
 
-        // With shard workers the IPv4 Adj-RIBs-In are theirs: the rows
-        // a session's dump would read, and the log of what changes in
-        // them. Nothing here reads either yet, so the view is not sent
-        // at all — half of it would be a table with holes that ends in
-        // an End-of-RIB all the same.
-        let pooled = self.shards.is_some();
-        if pre.0 && pooled && !std::mem::replace(&mut self.bmp.received_v4_withheld, true) {
-            tracing::warn!(
-                "bmp: `afi-safi ipv4 adj-rib-in-pre` is not sent while `router bgp shards` \
-                 is above 1",
-            );
+        // With shard workers the IPv4 Adj-RIBs-In are theirs, and so is
+        // the noting of what changes in them: each hands what it noted
+        // over with its answers, and it is taken into the log here. They
+        // are told when that begins — a run of its own each time — and
+        // when it ends.
+        if let Some(pool) = &self.shards
+            && self.shard.bmp_received.is_enabled(v4) != pre.0
+        {
+            let run = pre.0.then(|| self.bmp.received_run_starts());
+            pool.broadcast(|| ShardMsg::BmpReceivedV4 { run });
         }
-        self.bmp.received_v4_withheld = pre.0 && pooled;
-        self.shard.bmp_received.set_enabled(v4, pre.0 && !pooled);
+        self.shard.bmp_received.set_enabled(v4, pre.0);
         self.shard.bmp_received.set_enabled(v6, pre.1);
     }
 
@@ -482,7 +481,16 @@ impl Bgp {
             if peer.state.is_established()
                 && let Some(up) = super::event::peer_up(peer)
             {
-                self.bmp.record_peer(peer.ident, up, PeerFamilies::of(peer));
+                let ident = peer.ident;
+                let epoch = self
+                    .bmp
+                    .record_peer(ident, up, PeerFamilies::of(peer))
+                    .epoch;
+                // The shard workers mark what they say of the neighbor
+                // with it.
+                if let Some(pool) = &self.shards {
+                    pool.broadcast(|| ShardMsg::BmpPeer { ident, epoch });
+                }
             }
         }
     }

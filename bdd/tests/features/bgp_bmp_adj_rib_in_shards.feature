@@ -3,16 +3,16 @@
 Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard workers
   As a network operator
   I want a router that spreads its IPv4 routes over shard workers to send
-  a monitoring station what its inbound policy left of each neighbor's
-  routes, and to say what it does not send,
-  so that I can monitor such a router and know what the station lacks.
+  a monitoring station both RIBs of each neighbor, as one that does not
+  spread them does,
+  so that how many shards a router runs is nothing the station sees.
 
   With `router bgp shards` above 1 the IPv4 routes of the neighbors are
   held by the workers; the main task keeps a mirror of what they accept.
-  `adj-rib-in-post` is sent from that mirror, like at one shard: in the
-  dump, and as it changes. `adj-rib-in-pre` of IPv4 is not sent — the
-  routes as received are with the workers — and `show bgp bmp` says so.
-  IPv6 is not spread over the workers, and both of its RIBs are sent.
+  `adj-rib-in-post` is sent from that mirror, like at one shard.
+  `adj-rib-in-pre` of IPv4 is sent from the workers: the dump asks each
+  for its part of a neighbor's table, and each says what changes in its
+  part as it happens. IPv6 is not spread over the workers.
 
   The station and its files are those of @bgp_bmp_adj_rib_in. z2 announces
   10.2.1.0/24, 10.2.2.0/24, 10.2.3.0/24 and 2001:db8:2::/48; z1's inbound
@@ -33,7 +33,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard work
                             └── BMP, TCP 5000 ──┘
   ```
 
-  Scenario: A session opens with what policy left, and says what is not sent
+  Scenario: A session opens with both RIBs, from the workers and from the mirror
     Given a clean test environment
     When I create bridge "br0"
     And I create namespace "z1" with IP "192.168.50.1/24" on bridge "br0"
@@ -58,49 +58,76 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard work
     # each closed.
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post routes=3 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.3.0/24,2001:db8:2::/48"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post route=10.2.3.0/24 as_path=65099_65002 next_hop=192.168.50.2"
-    # What was received: IPv6 alone, and no End-of-RIB for a table of IPv4
-    # that is not coming.
-    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=1 eor=ipv6 prefixes=2001:db8:2::/48"
+    # What was received, whichever worker holds it: the route policy
+    # denies is there, and the other has the path the neighbor sent.
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=4 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.2.0/24,10.2.3.0/24,2001:db8:2::/48"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre route=10.2.3.0/24 as_path=65002 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=zero view=pre announce=10.2.2.0/24 as_path=65002 next_hop=192.168.50.2"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post, ipv6 adj-rib-in-pre, ipv6 adj-rib-in-post"
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "Not sent: ipv4 adj-rib-in-pre (router bgp shards is above 1)"
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 4 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 7 routes"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "type=error"
 
-  # The workers accept a route and say so to the main task; the station
-  # is told from there. The route that is accepted comes after the one
-  # that is denied, so the denied one was not on its way.
-  Scenario: A change is told after policy, as the workers report it
+  # A worker takes a route into its part of the neighbor's Adj-RIB-In and
+  # says so with its answer; the station is told from there, before it is
+  # told what policy left. The route that is denied is received all the
+  # same; the one that is accepted comes after it, so the denied one was
+  # not on its way to the other RIB.
+  Scenario: A change is told in both RIBs, as the workers report it
     Given the test topology exists
     When I apply command "set prefix-set Z2-DENIED prefixes 10.2.5.0/24" in namespace "z1"
     And I apply command "set router bgp afi-safi ipv4 network 10.2.5.0/24" in namespace "z2"
     And I apply command "set router bgp afi-safi ipv4 network 10.2.4.0/24" in namespace "z2"
     Then command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=set view=post announce=10.2.4.0/24 as_path=65002 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=set view=pre announce=10.2.4.0/24 as_path=65002 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=pre announce=10.2.5.0/24 as_path=65002 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post routes=4 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.3.0/24,10.2.4.0/24,2001:db8:2::/48"
-    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "announce=10.2.5.0/24"
-    # Nothing of IPv4 as received, in the dump or after it.
-    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "view=pre announce=10."
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=6 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.2.0/24,10.2.3.0/24,10.2.4.0/24,10.2.5.0/24,2001:db8:2::/48"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "view=post announce=10.2.5.0/24"
+    # Told once: the worker that holds the route is the one that notes it.
+    And command "grep -c time=set.view=pre.announce=10.2.4.0/24 /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "1"
+    And command "grep -c time=set.view=pre.announce=10.2.4.0/24 /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "2"
     When I apply command "delete router bgp afi-safi ipv4 network 10.2.4.0/24" in namespace "z2"
-    Then command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=post withdraw=10.2.4.0/24"
+    Then command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=pre withdraw=10.2.4.0/24"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=post withdraw=10.2.4.0/24"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post routes=3 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.3.0/24,2001:db8:2::/48"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=5 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.2.0/24,10.2.3.0/24,10.2.5.0/24,2001:db8:2::/48"
     # IPv6 is the main task's own: told as received, and after policy.
     When I apply command "set router bgp afi-safi ipv6 network 2001:db8:3::/48" in namespace "z2"
     Then command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=pre announce=2001:db8:3::/48 as_path=65002 next_hop=2001:db8:50::2"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=post announce=2001:db8:3::/48 as_path=65002 next_hop=2001:db8:50::2"
 
+  # BMP has no resume: a station that comes back is told everything again.
+  # The workers are asked for their parts of the neighbor's table as it is
+  # now, the route that came after the first session among them.
+  Scenario: A station that restarts is sent both RIBs again
+    Given the test topology exists
+    When I execute "touch /tmp/bgp_bmp_adj_rib_in_shards.log.close" in namespace "h1"
+    Then command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=1 type=closed"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=2 type=initiation"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=zero view=pre announce=10.2.5.0/24 as_path=65002 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/pre routes=6 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.2.0/24,10.2.3.0/24,10.2.5.0/24,2001:db8:2::/48,2001:db8:3::/48"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/post routes=4 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.3.0/24,2001:db8:2::/48,2001:db8:3::/48"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 10 routes"
+
   # The session ends: one Peer Down. The workers sweep the neighbor's
   # routes and report each as gone a moment later; none of that is sent,
   # the Peer Down took the routes with it (RFC 7854 §4.9). When the
-  # session is back its routes are told as the workers accept them.
+  # session is back its routes are told as the workers take them: as
+  # received, and as accepted.
   Scenario: The routes of a neighbor that goes away go with its Peer Down
     Given the test topology exists
     When I apply command "set router bgp neighbor 192.168.50.1 enabled false" in namespace "z2"
-    Then command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=1 type=peer_down peer=192.168.50.2 peer_type=0"
-    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually not contain "table=192.168.50.2/"
+    Then command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=2 type=peer_down peer=192.168.50.2 peer_type=0"
+    # The station keeps the tables of its first connection as they were
+    # when it closed; the ones that go are those of this one.
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually not contain "conn=2 table=192.168.50.2/"
     And show command "show bgp ipv4" in namespace "z1" should eventually not contain "10.2.1.0/24"
     When I apply command "set router bgp neighbor 192.168.50.1 enabled true" in namespace "z2"
     Then BGP session in "z1" to "192.168.50.2" should eventually be "Established"
-    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post routes=4 eor=none prefixes=10.2.1.0/24,10.2.3.0/24,2001:db8:2::/48,2001:db8:3::/48"
-    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=post announce=10.2.1.0/24 as_path=65002 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/post routes=4 eor=none prefixes=10.2.1.0/24,10.2.3.0/24,2001:db8:2::/48,2001:db8:3::/48"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/pre routes=6 eor=none prefixes=10.2.1.0/24,10.2.2.0/24,10.2.3.0/24,10.2.5.0/24,2001:db8:2::/48,2001:db8:3::/48"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=set view=post announce=10.2.1.0/24 as_path=65002 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=set view=pre announce=10.2.2.0/24 as_path=65002 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "withdraw=10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "withdraw=10.2.3.0/24"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "type=error"

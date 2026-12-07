@@ -26,7 +26,7 @@ use bmp_packet::{
     TerminationReason, TerminationTlv,
 };
 use bytes::BytesMut;
-use ipnet::IpNet;
+use ipnet::{IpNet, Ipv4Net};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
@@ -234,6 +234,11 @@ pub enum DumpJob {
         peer: DumpPeer,
         family: BmpFamily,
         after: Option<IpNet>,
+        /// Where shard workers hold the table: the worker whose part is
+        /// being walked, and whether it was asked for the chunk and has
+        /// not answered.
+        worker: usize,
+        asked: bool,
     },
     /// The candidate paths, for what policy left of every neighbor's
     /// routes.
@@ -521,15 +526,11 @@ impl TargetHandle {
     /// Start the initial dump of the Adj-RIBs-In on the session that
     /// just opened: `peers` are the neighbors it was told of. Says
     /// whether there is anything to dump.
-    pub fn adj_in_start(
-        &mut self,
-        peers: impl Iterator<Item = (usize, DumpPeer)>,
-        received_v4: bool,
-    ) -> bool {
+    pub fn adj_in_start(&mut self, peers: impl Iterator<Item = (usize, DumpPeer)>) -> bool {
         let Some(feed) = &mut self.feed else {
             return false;
         };
-        feed.adj_in = AdjInDump::new(&self.config, peers, received_v4);
+        feed.adj_in = AdjInDump::new(&self.config, peers);
         feed.adj_in_dumped = 0;
         feed.adj_in.is_some()
     }
@@ -572,12 +573,15 @@ impl TargetHandle {
             && let Some((step, after)) = dump.position()
         {
             dump.parked = room == 0;
+            let (worker, asked) = dump.worker();
             let job = match step {
                 DumpStep::Received { ident, family } => DumpJob::Received {
                     ident,
                     peer: dump.peer(ident)?,
                     family,
                     after,
+                    worker,
+                    asked,
                 },
                 DumpStep::Accepted { family } => DumpJob::Accepted { family, after },
             };
@@ -614,6 +618,100 @@ impl TargetHandle {
         self.adj_in_advance(0, None, true);
     }
 
+    /// The session that is being fed, if there is one.
+    pub fn session(&self) -> Option<u64> {
+        self.feed.as_ref().map(|feed| feed.session)
+    }
+
+    /// A shard worker was asked for the next chunk of the table the
+    /// Adj-RIBs-In dump is walking. Its answer moves the dump on
+    /// ([`Self::dump_gathered`]); no tick does until then.
+    pub fn dump_asked(&mut self) {
+        if let Some(dump) = self.feed.as_mut().and_then(|feed| feed.adj_in.as_mut()) {
+            dump.asked();
+        }
+    }
+
+    /// Whether the dump waits for a shard worker's answer.
+    #[cfg(test)]
+    pub fn dump_waiting(&self) -> bool {
+        self.feed
+            .as_ref()
+            .and_then(|feed| feed.adj_in.as_ref())
+            .is_some_and(|dump| dump.worker().1)
+    }
+
+    /// `worker` answers for a chunk of neighbor `ident`'s IPv4
+    /// Adj-RIB-In, asked for on `session`. The neighbor as the session
+    /// was told of it, if that is the answer the dump waits for: the
+    /// session is still the one being fed, and its dump is at that
+    /// neighbor's table, at that worker's part, and has asked.
+    pub fn dump_awaits(&self, session: u64, ident: usize, worker: usize) -> Option<DumpPeer> {
+        let feed = self.feed.as_ref().filter(|feed| feed.session == session)?;
+        let dump = feed.adj_in.as_ref()?;
+        let at = DumpStep::Received {
+            ident,
+            family: BmpFamily::Ipv4,
+        };
+        (dump.position()?.0 == at && dump.worker() == (worker, true))
+            .then(|| dump.peer(ident))
+            .flatten()
+    }
+
+    /// Queue the chunk a shard worker answered with: `rows` of a
+    /// neighbor's IPv4 Adj-RIB-In, each prefix with the paths the
+    /// neighbor sent for it. `done`: the worker has no more, and the
+    /// walk goes on with the next worker's part — or, after the last
+    /// worker's, the table is closed with its End-of-RIB.
+    pub fn dump_gathered(
+        &mut self,
+        name: &str,
+        rib: NeighborRib,
+        rows: &[(Ipv4Net, Vec<BgpRib>)],
+        done: bool,
+        last_worker: bool,
+    ) {
+        let rows = rows
+            .iter()
+            .map(|(prefix, paths)| (IpNet::V4(*prefix), paths.as_slice()));
+        if !done || last_worker {
+            self.dump_received(name, rib, BmpFamily::Ipv4, rows, done);
+            return;
+        }
+        // This worker's part ends here; the table does not.
+        let (count, _) = self.received_rows(name, &rib, rows);
+        // The session may be gone by now: the queue was full after all.
+        if let Some(feed) = &mut self.feed
+            && let Some(dump) = &mut feed.adj_in
+        {
+            dump.advance(count, None);
+            feed.adj_in_dumped = dump.rows;
+            dump.next_worker();
+        }
+    }
+
+    /// Queue `rows` of a neighbor's Adj-RIB-In, each prefix with the
+    /// paths the neighbor sent for it. Says how many routes that was and
+    /// which prefix was the last.
+    fn received_rows<'a>(
+        &mut self,
+        name: &str,
+        rib: &NeighborRib,
+        rows: impl Iterator<Item = (IpNet, &'a [BgpRib])>,
+    ) -> (usize, Option<IpNet>) {
+        let mut count = 0;
+        let mut last = None;
+        for (prefix, paths) in rows {
+            for path in paths {
+                let route = rib.route(prefix, path.remote_id, Some(path), None);
+                self.feed(name, BmpEvent::Route(route));
+                count += 1;
+            }
+            last = Some(prefix);
+        }
+        (count, last)
+    }
+
     /// Queue one chunk of a neighbor's Adj-RIB-In: `rows` of `family`,
     /// each prefix with the paths the neighbor sent for it, which end the
     /// table when `done`.
@@ -625,16 +723,7 @@ impl TargetHandle {
         rows: impl Iterator<Item = (IpNet, &'a [BgpRib])>,
         done: bool,
     ) {
-        let mut count = 0;
-        let mut last = None;
-        for (prefix, paths) in rows {
-            for path in paths {
-                let route = rib.route(prefix, path.remote_id, Some(path), None);
-                self.feed(name, BmpEvent::Route(route));
-                count += 1;
-            }
-            last = Some(prefix);
-        }
+        let (count, last) = self.received_rows(name, &rib, rows);
         if done {
             self.feed(name, rib.end_of_rib(family));
         }

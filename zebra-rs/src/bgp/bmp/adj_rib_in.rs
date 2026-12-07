@@ -24,6 +24,17 @@
 //! * **A session that ends.** A Peer Down takes every route of the
 //!   neighbor with it, so the sweep of its tables is not reported
 //!   ([`BgpShard::bmp_adj_in_pause`](crate::bgp::shard::BgpShard::bmp_adj_in_pause)).
+//! * **Shard workers.** With `router bgp shards` above 1 the IPv4
+//!   Adj-RIBs-In are held by the workers, each a part of every
+//!   neighbor's. A worker keeps the same log of its part and sends it
+//!   with its answers, and the dump asks the workers for a neighbor's
+//!   table one after the other, a chunk at a time. Both come back on the
+//!   one channel a worker answers on, in the order the worker saw its
+//!   table, which is what lets a chunk and a change of the same prefix
+//!   be told apart. A change is marked with the epoch of the Peer Up
+//!   the worker was told of for the neighbor
+//!   ([`ShardMsg::BmpPeer`](crate::bgp::shard::ShardMsg::BmpPeer)): what
+//!   a worker noted of a session that has ended since is not passed on.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::Ipv6Addr;
@@ -51,6 +62,10 @@ pub struct Received {
     pub attr: Option<Arc<BgpAttr>>,
     /// The next hop of an IPv4 route that has an IPv6 one (RFC 8950).
     pub nexthop6: Option<Ipv6Addr>,
+    /// From a shard worker: the epoch of the Peer Up the worker knew the
+    /// neighbor by when the table changed. `None` from the BGP task's
+    /// own shard, whose tables change in step with its sessions.
+    pub epoch: Option<u32>,
 }
 
 /// The changes to the neighbors' Adj-RIBs-In of IPv4 and IPv6 unicast
@@ -60,8 +75,9 @@ pub struct Received {
 /// in or taken out ([`BgpShard::adj_in_add_v4`] and its siblings), so it
 /// says what the tables say: the dump of a session and the changes after
 /// it are read from the same rows. It is off unless a target is shown
-/// the view, per family; the log of a shard worker is never on, which is
-/// why what was received of IPv4 is withheld at shards > 1.
+/// the view, per family. A shard worker keeps one for the IPv4 tables it
+/// holds, hands it over with each answer ([`Self::take_stamped`]), and
+/// the BGP task puts that at the end of its own ([`Self::extend`]).
 ///
 /// [`BgpShard::adj_in_add_v4`]: crate::bgp::shard::BgpShard::adj_in_add_v4
 #[derive(Debug, Default)]
@@ -119,6 +135,7 @@ impl ReceivedLog {
             path_id: new.remote_id,
             attr: Some(new.attr.clone()),
             nexthop6: new.enhe_egress.map(|(nexthop, _)| nexthop),
+            epoch: None,
         });
     }
 
@@ -133,7 +150,30 @@ impl ReceivedLog {
             path_id,
             attr: None,
             nexthop6: None,
+            epoch: None,
         });
+    }
+
+    /// What a shard worker recorded since the last call, each change
+    /// marked with the epoch `epoch_of` gives its neighbor. A change of
+    /// a neighbor that has none — no Peer Up is out for it — is dropped.
+    pub fn take_stamped(&mut self, epoch_of: impl Fn(usize) -> Option<u32>) -> Vec<Received> {
+        let mut log = std::mem::take(&mut self.log);
+        log.retain_mut(|change| {
+            change.epoch = epoch_of(change.ident);
+            change.epoch.is_some()
+        });
+        log
+    }
+
+    /// What a shard worker recorded goes after what is here, if its
+    /// family is still followed.
+    pub fn extend(&mut self, changes: Vec<Received>) {
+        for change in changes {
+            if self.is_enabled(family_of(change.prefix)) {
+                self.log.push(change);
+            }
+        }
     }
 
     /// What was recorded since the last call, in the order it happened.
@@ -179,6 +219,12 @@ pub struct AdjInDump {
     steps: VecDeque<DumpStep>,
     /// The last prefix sent of that table; `None` before its first.
     after: Option<IpNet>,
+    /// When shard workers hold the table: the worker whose part of it is
+    /// being walked. `after` is a position in that part.
+    worker: usize,
+    /// That worker has been asked for the next chunk and has not
+    /// answered.
+    asked: bool,
     /// Routes sent so far.
     pub rows: u64,
     /// The last tick found no room in the queue.
@@ -188,12 +234,10 @@ pub struct AdjInDump {
 impl AdjInDump {
     /// The dump of a session opened under `config` while `peers` were
     /// Established. `None` when there is nothing to walk: no neighbor, or
-    /// no Adj-RIB-In to show. `received_v4` is whether the IPv4
-    /// Adj-RIBs-In are there to be read (`Bmp::received_v4_withheld`).
+    /// no Adj-RIB-In to show.
     pub fn new(
         config: &BmpTargetConfig,
         peers: impl Iterator<Item = (usize, DumpPeer)>,
-        received_v4: bool,
     ) -> Option<Self> {
         let peers: BTreeMap<usize, DumpPeer> = peers.collect();
         let carried = |family| {
@@ -202,11 +246,7 @@ impl AdjInDump {
                 .any(|peer| peer.families.add_path(family).is_some())
         };
         let mut steps = VecDeque::new();
-        let received: Vec<BmpFamily> = config
-            .families(BmpView::PrePolicy)
-            .into_iter()
-            .filter(|family| received_v4 || *family != BmpFamily::Ipv4)
-            .collect();
+        let received: Vec<BmpFamily> = config.families(BmpView::PrePolicy);
         for (ident, peer) in &peers {
             for family in &received {
                 if peer.families.add_path(*family).is_some() {
@@ -226,6 +266,8 @@ impl AdjInDump {
             peers,
             steps,
             after: None,
+            worker: 0,
+            asked: false,
             rows: 0,
             parked: false,
         })
@@ -246,12 +288,32 @@ impl AdjInDump {
         self.peers.iter().map(|(ident, peer)| (*ident, *peer))
     }
 
+    /// The shard worker whose part of the table is being walked, and
+    /// whether it has been asked for the next chunk and not answered.
+    pub fn worker(&self) -> (usize, bool) {
+        (self.worker, self.asked)
+    }
+
+    /// The worker was asked for the next chunk.
+    pub fn asked(&mut self) {
+        self.asked = true;
+    }
+
     /// `rows` routes were sent, the last prefix walked being `last`.
     pub fn advance(&mut self, rows: usize, last: Option<IpNet>) {
         self.rows += rows as u64;
+        self.asked = false;
         if last.is_some() {
             self.after = last;
         }
+    }
+
+    /// The worker's part of the table has no more rows: the walk goes on
+    /// with the next worker's, from its first prefix.
+    pub fn next_worker(&mut self) {
+        self.worker += 1;
+        self.after = None;
+        self.asked = false;
     }
 
     /// The table being walked has no more rows. Says whether the dump is
@@ -259,6 +321,8 @@ impl AdjInDump {
     pub fn step_done(&mut self) -> bool {
         self.steps.pop_front();
         self.after = None;
+        self.worker = 0;
+        self.asked = false;
         self.steps.is_empty()
     }
 }
@@ -499,7 +563,7 @@ mod tests {
             (1, peer(10, Some(false), Some(false))),
             (2, peer(11, Some(true), None)),
         ];
-        let dump = AdjInDump::new(&config, peers.into_iter(), true).unwrap();
+        let dump = AdjInDump::new(&config, peers.into_iter()).unwrap();
         assert_eq!(dump.peer(2), Some(peer(11, Some(true), None)));
         assert_eq!(dump.peer(3), None);
         assert_eq!(dump.peers().count(), 2);
@@ -533,13 +597,13 @@ mod tests {
 
         let only_post = config(&[(V4, BmpView::PostPolicy), (V6, BmpView::PostPolicy)]);
         assert_eq!(
-            steps(AdjInDump::new(&only_post, peers(), true).unwrap()),
+            steps(AdjInDump::new(&only_post, peers()).unwrap()),
             [DumpStep::Accepted { family: V4 }]
         );
 
         let only_pre = config(&[(V4, BmpView::PrePolicy)]);
         assert_eq!(
-            steps(AdjInDump::new(&only_pre, peers(), true).unwrap()),
+            steps(AdjInDump::new(&only_pre, peers()).unwrap()),
             [DumpStep::Received {
                 ident: 1,
                 family: V4
@@ -550,45 +614,82 @@ mod tests {
     #[test]
     fn there_is_no_dump_without_a_neighbor_or_without_a_view() {
         let shown = config(&[(V4, BmpView::PrePolicy), (V4, BmpView::PostPolicy)]);
-        assert!(AdjInDump::new(&shown, [].into_iter(), true).is_none());
+        assert!(AdjInDump::new(&shown, [].into_iter()).is_none());
 
         let loc_rib = config(&[(V4, BmpView::LocRib)]);
         let peers = [(1, peer(10, Some(false), Some(false)))];
-        assert!(AdjInDump::new(&loc_rib, peers.into_iter(), true).is_none());
+        assert!(AdjInDump::new(&loc_rib, peers.into_iter()).is_none());
 
         // The neighbor carries only a family that is not shown.
         let v6 = config(&[(V6, BmpView::PrePolicy), (V6, BmpView::PostPolicy)]);
         let peers = [(1, peer(10, Some(false), None))];
-        assert!(AdjInDump::new(&v6, peers.into_iter(), true).is_none());
+        assert!(AdjInDump::new(&v6, peers.into_iter()).is_none());
     }
 
-    /// With the IPv4 Adj-RIBs-In out of reach their walk is left out, and
-    /// nothing else is.
+    /// A table held by shard workers is walked a worker at a time: the
+    /// position is in one worker's part, the next worker's starts from
+    /// its first prefix, and the next table from the first worker.
     #[test]
-    fn a_withheld_view_is_not_walked() {
-        let config = config(&[
-            (V4, BmpView::PrePolicy),
-            (V4, BmpView::PostPolicy),
-            (V6, BmpView::PrePolicy),
-        ]);
-        let peers = [(1, peer(10, Some(false), Some(false)))];
-        assert_eq!(
-            steps(AdjInDump::new(&config, peers.into_iter(), false).unwrap()),
-            [
-                DumpStep::Received {
-                    ident: 1,
-                    family: V6
-                },
-                DumpStep::Accepted { family: V4 },
-            ]
-        );
+    fn the_dump_walks_a_table_a_worker_at_a_time() {
+        let config = config(&[(V4, BmpView::PrePolicy), (V4, BmpView::PostPolicy)]);
+        let peers = [(1, peer(10, Some(false), None))];
+        let mut dump = AdjInDump::new(&config, peers.into_iter()).unwrap();
+        assert_eq!(dump.worker(), (0, false));
+        dump.asked();
+        assert_eq!(dump.worker(), (0, true));
+        let last: IpNet = "10.0.0.0/8".parse().unwrap();
+        dump.advance(3, Some(last));
+        assert_eq!(dump.worker(), (0, false), "answered");
+        assert_eq!(dump.position().unwrap().1, Some(last));
+
+        dump.asked();
+        dump.next_worker();
+        assert_eq!(dump.worker(), (1, false));
+        assert_eq!(dump.position().unwrap().1, None, "from its first prefix");
+
+        dump.asked();
+        assert!(!dump.step_done());
+        assert_eq!(dump.worker(), (0, false), "the next table");
+        assert_eq!(dump.rows, 3);
+    }
+
+    /// A worker hands its log over marked with the epoch it knows each
+    /// neighbor by, and without what it recorded of a neighbor it knows
+    /// by none. The BGP task takes that after its own, family by family.
+    #[test]
+    fn a_workers_log_is_handed_over_marked_with_the_session() {
+        let mut worker = both();
+        worker.added(3, net("10.1.0.0/16"), None, &path(0, 1));
+        worker.added(4, net("10.2.0.0/16"), None, &path(0, 1));
+        worker.removed(3, net("10.1.0.0/16"), 0);
+        let handed = worker.take_stamped(|ident| (ident == 3).then_some(77));
+        assert!(worker.is_empty());
+        let said: Vec<(usize, Option<u32>, bool)> = handed
+            .iter()
+            .map(|r| (r.ident, r.epoch, r.attr.is_some()))
+            .collect();
+        assert_eq!(said, [(3, Some(77), true), (3, Some(77), false)]);
+
+        let mut main = ReceivedLog::default();
+        main.set_enabled(BmpFamily::Ipv4, true);
+        main.added(9, net("10.9.0.0/16"), None, &path(0, 1));
+        main.extend(handed.clone());
+        let order: Vec<(usize, Option<u32>)> =
+            main.take().iter().map(|r| (r.ident, r.epoch)).collect();
+        assert_eq!(order, [(9, None), (3, Some(77)), (3, Some(77))]);
+
+        // A family nobody follows any more is not taken.
+        let mut main = ReceivedLog::default();
+        main.set_enabled(BmpFamily::Ipv6, true);
+        main.extend(handed);
+        assert!(main.is_empty());
     }
 
     #[test]
     fn the_dump_remembers_where_it_is_in_a_table() {
         let config = config(&[(V4, BmpView::PrePolicy), (V4, BmpView::PostPolicy)]);
         let peers = [(1, peer(10, Some(false), None))];
-        let mut dump = AdjInDump::new(&config, peers.into_iter(), true).unwrap();
+        let mut dump = AdjInDump::new(&config, peers.into_iter()).unwrap();
         let last: IpNet = "10.0.0.0/8".parse().unwrap();
         dump.advance(3, Some(last));
         assert_eq!(dump.position().unwrap().1, Some(last));

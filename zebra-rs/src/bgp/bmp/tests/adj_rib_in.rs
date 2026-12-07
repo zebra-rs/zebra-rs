@@ -13,7 +13,11 @@ use ipnet::{IpNet, Ipv4Net};
 
 use crate::bgp::route::{BgpRib, BgpRibType, ORIGINATED_PEER};
 
-use super::super::adj_rib_in::DumpPeer;
+use crate::bgp::shard::pool::{ShardPool, ShardResult};
+use crate::bgp::shard::{ShardMsg, ShardOut};
+
+use super::super::Gathered;
+use super::super::adj_rib_in::{DumpPeer, Received, ReceivedLog};
 use super::super::config::BmpView;
 use super::super::event::{BmpEvent, BmpPeerId, PeerFamilies};
 use super::super::update::tests::{decode, decode_add_path};
@@ -851,50 +855,6 @@ async fn what_the_pool_accepts_is_reported_from_the_mirror() {
     );
 }
 
-/// With shard workers holding the IPv4 Adj-RIBs-In, what was received of
-/// IPv4 is not sent at all: no dump of it, no End-of-RIB that would
-/// close a dump that was never made, and no change. Everything else is.
-#[tokio::test]
-async fn a_view_that_is_withheld_is_neither_dumped_nor_followed() {
-    let station = Station::new().await;
-    let mut router = Router::new();
-    // As `Bgp::apply_bmp_commit_diff` leaves things with a shard pool.
-    router.bmp.received_v4_withheld = true;
-    router.shard.bmp_received.set_enabled(V4, false);
-    router.neighbor(2, both());
-    router.accept(2, "10.1.0.0/16", 0, "65002");
-    router.receive(2, "2001:db8:1::/48", 0, "65002");
-    router.upkeep();
-    router.add(
-        "c1",
-        showing(station.port(), &[(V4, PRE), (V4, POST), (V6, PRE)]),
-    );
-    let mut conn = opened(&mut router, &station, &[65002]).await;
-    router.dump("c1").await;
-    assert_eq!(
-        read(&mut conn, 4).await,
-        [
-            "65002/pre +2001:db8:1::/48 path=65002",
-            "65002/pre eor ipv6",
-            "65002/post +10.1.0.0/16 path=65002",
-            "65002/post eor ipv4",
-        ]
-    );
-
-    router.receive(2, "10.2.0.0/16", 0, "65002");
-    router.accept(2, "10.2.0.0/16", 0, "65002");
-    router.upkeep();
-    router.receive(2, "2001:db8:2::/48", 0, "65002");
-    router.upkeep();
-    assert_eq!(
-        read(&mut conn, 2).await,
-        [
-            "65002/post +10.2.0.0/16 path=65002",
-            "65002/pre +2001:db8:2::/48 path=65002",
-        ]
-    );
-}
-
 /// The events a queue holds, taken off it.
 fn drain(rx: &mut mpsc::Receiver<BmpEvent>, into: &mut Vec<BmpEvent>) {
     while let Ok(event) = rx.try_recv() {
@@ -943,14 +903,14 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     let peer = router.dump_peer(2);
     let handle = router.bmp.targets.get_mut("c1").unwrap();
     handle.attach(u64::MAX, tx);
-    assert!(handle.adj_in_start([peer].into_iter(), true));
+    assert!(handle.adj_in_start([peer].into_iter()));
 
     // Half of eight is four.
-    router.bmp.dump_tick(&router.shard);
+    router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 4);
     assert_eq!(router.target("c1").adj_in_dump(), Some((true, 4)));
     // No room: nothing is queued, and nothing is skipped.
-    router.bmp.dump_tick(&router.shard);
+    router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 4);
     assert_eq!(router.target("c1").adj_in_dump(), Some((true, 4)));
 
@@ -959,7 +919,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     for _ in 0..2 {
         read.push(rx.recv().await.unwrap());
     }
-    router.bmp.dump_tick(&router.shard);
+    router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 4);
     assert_eq!(router.target("c1").adj_in_dump(), Some((true, 6)));
 
@@ -967,7 +927,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     while router.target("c1").dump_running() {
         drain(&mut rx, &mut read);
         assert!(read.len() <= 100, "the dump goes round in circles");
-        router.bmp.dump_tick(&router.shard);
+        router.bmp.dump_tick(&router.shard, None);
     }
     drain(&mut rx, &mut read);
     let said: Vec<String> = read.iter().map(event_said).collect();
@@ -1011,11 +971,11 @@ async fn a_walk_shared_by_many_neighbors_stays_within_the_queue() {
     ];
     let handle = router.bmp.targets.get_mut("c1").unwrap();
     handle.attach(u64::MAX, tx);
-    assert!(handle.adj_in_start(peers.into_iter(), true));
+    assert!(handle.adj_in_start(peers.into_iter()));
 
     // Room for four: the first prefix gives three routes, the second
     // takes the chunk past four, and the third waits.
-    router.bmp.dump_tick(&router.shard);
+    router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 6);
 
     let mut read = Vec::new();
@@ -1024,7 +984,7 @@ async fn a_walk_shared_by_many_neighbors_stays_within_the_queue() {
         drain(&mut rx, &mut read);
         turns += 1;
         assert!(turns <= 100, "the dump goes round in circles");
-        router.bmp.dump_tick(&router.shard);
+        router.bmp.dump_tick(&router.shard, None);
         assert!(router.target("c1").is_up(), "the queue was overrun");
     }
     drain(&mut rx, &mut read);
@@ -1100,8 +1060,8 @@ async fn a_change_during_the_dump_is_reported_at_once() {
     let peer = router.dump_peer(2);
     let handle = router.bmp.targets.get_mut("c1").unwrap();
     handle.attach(u64::MAX, tx);
-    assert!(handle.adj_in_start([peer].into_iter(), true));
-    router.bmp.dump_tick(&router.shard);
+    assert!(handle.adj_in_start([peer].into_iter()));
+    router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").adj_in_dump(), Some((true, 16)));
 
     // The dump stands after 10.15.0.0/16 of what was received. One
@@ -1145,7 +1105,7 @@ async fn a_change_during_the_dump_is_reported_at_once() {
         turns += 1;
         assert!(turns <= 100, "the dump goes round in circles");
         router.upkeep();
-        router.bmp.dump_tick(&router.shard);
+        router.bmp.dump_tick(&router.shard, None);
     }
     assert_eq!(ends, 2, "one End-of-RIB per view");
 
@@ -1161,6 +1121,424 @@ async fn a_change_during_the_dump_is_reported_at_once() {
     assert_eq!(held, expected);
 }
 
+/// Two shard workers, each with its part of the neighbors' IPv4
+/// Adj-RIBs-In: `parts[w]` is what worker `w` holds, as the neighbor
+/// and the second octets of its 10.x.0.0/16 there.
+fn workers(parts: [&[(usize, &[u8])]; 2]) -> (ShardPool, mpsc::UnboundedReceiver<ShardResult>) {
+    let shards = parts
+        .iter()
+        .map(|part| {
+            let mut shard = BgpShard::default();
+            for (ident, seconds) in part.iter() {
+                for second in seconds.iter() {
+                    let prefix: Ipv4Net = format!("10.{second}.0.0/16").parse().unwrap();
+                    let attr = attr(*ident, IpNet::V4(prefix), &format!("6500{ident}"));
+                    shard.adj_in_add_v4(*ident, None, prefix, &row(*ident, 0, &attr));
+                }
+            }
+            shard
+        })
+        .collect();
+    let (tx, rx) = mpsc::unbounded_channel();
+    (ShardPool::spawn(shards, tx), rx)
+}
+
+/// A worker's answer to the dump, handed to the BGP task's side as its
+/// loop hands it over. Says which worker answered, for which neighbor,
+/// with how many prefixes, and whether its part ends there.
+async fn answer(
+    router: &mut Router,
+    pool: &ShardPool,
+    results: &mut mpsc::UnboundedReceiver<ShardResult>,
+) -> (usize, usize, usize, bool) {
+    let mut result = timeout(PATIENCE, results.recv())
+        .await
+        .expect("the worker answers")
+        .unwrap();
+    assert_eq!(result.out.len(), 1, "{:?}", result.out);
+    let Some(ShardOut::BmpAdjInV4 {
+        target,
+        session,
+        ident,
+        rows,
+        done,
+    }) = result.out.pop()
+    else {
+        panic!("not an answer to the dump");
+    };
+    let said = (result.shard, ident, rows.len(), done);
+    router.bmp.adj_in_gathered(Gathered {
+        worker: result.shard,
+        workers: pool.n(),
+        target,
+        session,
+        ident,
+        rows,
+        done,
+    });
+    said
+}
+
+/// [`Router::dump`] with shard workers: what they answer moves the dump
+/// on, as its wake-ups do.
+async fn pooled_dump(
+    router: &mut Router,
+    pool: &ShardPool,
+    results: &mut mpsc::UnboundedReceiver<ShardResult>,
+) {
+    let started = std::time::Instant::now();
+    while router.target("c1").dump_running() {
+        assert!(started.elapsed() < PATIENCE, "the dump does not end");
+        if router.target("c1").dump_waiting() {
+            answer(router, pool, results).await;
+        } else {
+            timeout(PATIENCE, router.bmp.tick_rx.recv())
+                .await
+                .expect("the dump wakes the BGP task")
+                .unwrap();
+            router.bmp.dump_tick(&router.shard, Some(pool));
+        }
+    }
+}
+
+/// With shard workers a neighbor's IPv4 Adj-RIB-In is in parts, one a
+/// worker, the prefixes of one among those of the other. The dump asks
+/// the workers one after the other, each for as much as the queue has
+/// room for and from where its last answer ended, asks nobody while an
+/// answer is out or the queue is full, and closes the table once, after
+/// the last worker's part.
+#[tokio::test]
+async fn the_dump_asks_each_shard_worker_for_its_part_a_chunk_at_a_time() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.neighbor(2, v4_only());
+    router.neighbor(3, v4_only());
+    let (pool, mut results) = workers([
+        &[(2, &[1, 3, 5, 7, 9, 11])],
+        &[(2, &[0, 2, 4]), (3, &[20, 21])],
+    ]);
+    router.add("c1", showing(station.port(), &[(V4, PRE)]));
+    let _conn = station.accept().await;
+    assert_eq!(router.notice().await, "up");
+
+    // A queue of eight that nothing reads but this test, in place of the
+    // session's own.
+    let (tx, mut rx) = mpsc::channel(8);
+    let peers = [router.dump_peer(2), router.dump_peer(3)];
+    let handle = router.bmp.targets.get_mut("c1").unwrap();
+    handle.attach(u64::MAX, tx);
+    assert!(handle.adj_in_start(peers.into_iter()));
+    while router.bmp.tick_rx.try_recv().is_ok() {}
+
+    // Half of eight is four: the first worker is asked for four, and
+    // the dump waits for its answer, not for a wake-up.
+    router.bmp.dump_tick(&router.shard, Some(&pool));
+    assert!(router.target("c1").dump_waiting());
+    assert_eq!(router.target("c1").queued(), 0);
+    assert!(router.bmp.tick_rx.try_recv().is_err(), "woken for nothing");
+    // Its answer is out: a tick asks nobody.
+    router.bmp.dump_tick(&router.shard, Some(&pool));
+    assert_eq!(
+        answer(&mut router, &pool, &mut results).await,
+        (0, 2, 4, false)
+    );
+    assert_eq!(router.target("c1").queued(), 4);
+    assert_eq!(router.target("c1").adj_in_dump(), Some((true, 4)));
+    // No room: nobody is asked.
+    router.bmp.dump_tick(&router.shard, Some(&pool));
+    assert!(!router.target("c1").dump_waiting());
+
+    let mut read = Vec::new();
+    let mut answers = Vec::new();
+    let mut turns = 0;
+    while router.target("c1").dump_running() {
+        turns += 1;
+        assert!(turns <= 50, "the dump goes round in circles");
+        drain(&mut rx, &mut read);
+        router.bmp.dump_tick(&router.shard, Some(&pool));
+        if router.target("c1").dump_waiting() {
+            answers.push(answer(&mut router, &pool, &mut results).await);
+        }
+    }
+    drain(&mut rx, &mut read);
+    assert_eq!(
+        answers,
+        [
+            (0, 2, 2, true),
+            (1, 2, 3, true),
+            (0, 3, 0, true),
+            (1, 3, 2, true)
+        ],
+        "the rest of the first worker's part, then the second worker's"
+    );
+    let said: Vec<String> = read.iter().map(event_said).collect();
+    let mut expected: Vec<String> = [1, 3, 5, 7, 9, 11, 0, 2, 4]
+        .iter()
+        .map(|second| format!("pre +10.{second}.0.0/16"))
+        .collect();
+    expected.push("pre eor".to_string());
+    expected.extend((20..22).map(|second| format!("pre +10.{second}.0.0/16")));
+    expected.push("pre eor".to_string());
+    assert_eq!(said, expected, "every route once, each table closed once");
+    assert_eq!(router.target("c1").overruns, 0);
+    assert_eq!(router.target("c1").adj_in_dump(), Some((false, 11)));
+    assert!(router.target("c1").queue_peak().0 <= 5);
+
+    // Every question had its answer above: what the workers answer now
+    // is to this one.
+    pool.broadcast(|| ShardMsg::BmpAdjInV4 {
+        target: 0,
+        session: 0,
+        ident: 99,
+        after: None,
+        max: 1,
+    });
+    for _ in 0..pool.n() {
+        let result = timeout(PATIENCE, results.recv())
+            .await
+            .expect("the worker answers")
+            .unwrap();
+        assert!(
+            matches!(&result.out[..], [ShardOut::BmpAdjInV4 { ident: 99, .. }]),
+            "a worker was asked twice: {:?}",
+            result.out
+        );
+    }
+}
+
+/// An answer moves the dump on only if the dump waits for it: from the
+/// worker it asked, for the neighbor whose table it is at, on the
+/// session and for the target that asked.
+#[tokio::test]
+async fn a_shard_workers_answer_the_dump_does_not_wait_for_is_left_aside() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.neighbor(2, v4_only());
+    router.neighbor(3, v4_only());
+    let (pool, mut results) = workers([&[(2, &[1, 2])], &[(2, &[0]), (3, &[20])]]);
+    router.add("c1", showing(station.port(), &[(V4, PRE)]));
+    let _conn = station.accept().await;
+    assert_eq!(router.notice().await, "up");
+    let (tx, _rx) = mpsc::channel(8);
+    let peers = [router.dump_peer(2), router.dump_peer(3)];
+    let handle = router.bmp.targets.get_mut("c1").unwrap();
+    handle.attach(7, tx);
+    assert!(handle.adj_in_start(peers.into_iter()));
+    let id = handle.id;
+
+    let stray = |worker: usize, target: u64, session: u64, ident: usize| {
+        let prefix: Ipv4Net = "10.77.0.0/16".parse().unwrap();
+        let attr = attr(ident, IpNet::V4(prefix), "65009");
+        Gathered {
+            worker,
+            workers: 2,
+            target,
+            session,
+            ident,
+            rows: vec![(prefix, vec![row(ident, 0, &attr)])],
+            done: true,
+        }
+    };
+    // Nobody was asked yet.
+    router.bmp.adj_in_gathered(stray(0, id, 7, 2));
+    assert_eq!(router.target("c1").queued(), 0);
+
+    router.bmp.dump_tick(&router.shard, Some(&pool));
+    assert!(router.target("c1").dump_waiting());
+    // Not the worker that was asked, not this session, not this target,
+    // not the neighbor whose table the dump is at.
+    for (worker, target, session, ident) in [
+        (1, id, 7, 2),
+        (0, id, 8, 2),
+        (0, id + 1, 7, 2),
+        (0, id, 7, 3),
+    ] {
+        router
+            .bmp
+            .adj_in_gathered(stray(worker, target, session, ident));
+        let which = format!("worker {worker}, target {target}, session {session}, {ident}");
+        assert_eq!(router.target("c1").queued(), 0, "{which}");
+        assert!(router.target("c1").dump_waiting(), "{which}");
+    }
+    // The one it waits for.
+    assert_eq!(
+        answer(&mut router, &pool, &mut results).await,
+        (0, 2, 2, true)
+    );
+    assert_eq!(router.target("c1").queued(), 2);
+    assert_eq!(router.target("c1").adj_in_dump(), Some((true, 2)));
+}
+
+/// With shard workers the IPv6 Adj-RIBs-In stay with the BGP task: the
+/// dump reads them where they are, and asks the workers for IPv4 alone.
+#[tokio::test]
+async fn with_shard_workers_the_dump_reads_ipv6_where_it_is() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.neighbor(2, both());
+    router.receive(2, "2001:db8:1::/48", 0, "65002");
+    router.upkeep();
+    let (pool, mut results) = workers([&[(2, &[1])], &[(2, &[0])]]);
+    router.add("c1", showing(station.port(), &[(V4, PRE), (V6, PRE)]));
+    let mut conn = opened(&mut router, &station, &[65002]).await;
+    pooled_dump(&mut router, &pool, &mut results).await;
+    assert_eq!(
+        read(&mut conn, 5).await,
+        [
+            "65002/pre +10.1.0.0/16 path=65002",
+            "65002/pre +10.0.0.0/16 path=65002",
+            "65002/pre eor ipv4",
+            "65002/pre +2001:db8:1::/48 path=65002",
+            "65002/pre eor ipv6",
+        ]
+    );
+    assert_eq!(router.target("c1").adj_in_dump(), Some((false, 3)));
+}
+
+/// A neighbor's session ends while a worker is asked for its table —
+/// and, with `again`, the neighbor is back before the answer is. What
+/// the worker answers is of the session the Peer Down ended: none of it
+/// is queued, and the dump goes on with the next neighbor.
+async fn a_session_ends_while_a_worker_is_asked(again: bool) {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.neighbor(2, v4_only());
+    router.neighbor(3, v4_only());
+    let (pool, mut results) = workers([&[(2, &[1, 2])], &[(2, &[0]), (3, &[20])]]);
+    router.add("c1", showing(station.port(), &[(V4, PRE)]));
+    let mut conn = opened(&mut router, &station, &[65002, 65003]).await;
+
+    router.bmp.dump_tick(&router.shard, Some(&pool));
+    assert!(router.target("c1").dump_waiting());
+    router.bmp.peer_down(2, connection_failed());
+    if again {
+        router.neighbor(2, v4_only());
+    }
+    assert_eq!(
+        answer(&mut router, &pool, &mut results).await,
+        (0, 2, 2, true)
+    );
+    pooled_dump(&mut router, &pool, &mut results).await;
+
+    let mut expected = vec!["down 65002"];
+    if again {
+        expected.push("up 65002");
+    }
+    expected.extend(["65003/pre +10.20.0.0/16 path=65003", "65003/pre eor ipv4"]);
+    assert_eq!(read(&mut conn, expected.len()).await, expected);
+    // Not queued either: the target task would have dropped the rows.
+    assert_eq!(router.target("c1").adj_in_dump(), Some((false, 1)));
+}
+
+#[tokio::test]
+async fn a_neighbor_that_went_down_while_a_shard_worker_was_asked_is_not_dumped() {
+    a_session_ends_while_a_worker_is_asked(false).await;
+}
+
+#[tokio::test]
+async fn a_neighbor_that_came_up_again_while_a_shard_worker_was_asked_is_not_dumped() {
+    a_session_ends_while_a_worker_is_asked(true).await;
+}
+
+/// What a shard worker hands over: `prefix` came from neighbor 2, and
+/// the worker knew the neighbor by the Peer Up of `epoch` then.
+fn worker_noted(prefix: &str, epoch: u32) -> Vec<Received> {
+    let prefix: IpNet = prefix.parse().unwrap();
+    let attr = attr(2, prefix, "65002");
+    let mut log = ReceivedLog::default();
+    log.set_enabled(V4, true);
+    log.added(2, prefix, None, &row(2, 0, &attr));
+    log.take_stamped(|_| Some(epoch))
+}
+
+/// A shard worker says what changed in its tables a moment after the
+/// fact. What it noted of a session that has ended since is of a
+/// neighbor the stations were told is gone, and is not reported under
+/// the Peer Up of its next session.
+#[tokio::test]
+async fn what_a_shard_worker_noted_of_a_session_that_is_over_is_not_reported() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.neighbor(2, v4_only());
+    router.add("c1", showing(station.port(), &[(V4, PRE)]));
+    let mut conn = opened(&mut router, &station, &[65002]).await;
+    router.dump("c1").await;
+    assert_eq!(said(&conn.expect().await), "65002/pre eor ipv4");
+
+    let run = router.bmp.received_run_starts();
+    let first = router.bmp.peers[&2].epoch;
+    let log = &mut router.shard.bmp_received;
+    router
+        .bmp
+        .worker_noted(log, run, worker_noted("10.1.0.0/16", first));
+    router.upkeep();
+    assert_eq!(
+        said(&conn.expect().await),
+        "65002/pre +10.1.0.0/16 path=65002"
+    );
+
+    // The session ends and the neighbor is back before the worker's last
+    // word of the old session is taken.
+    router.bmp.peer_down(2, connection_failed());
+    router.neighbor(2, v4_only());
+    let second = router.bmp.peers[&2].epoch;
+    assert_ne!(first, second);
+    let log = &mut router.shard.bmp_received;
+    router
+        .bmp
+        .worker_noted(log, run, worker_noted("10.2.0.0/16", first));
+    router
+        .bmp
+        .worker_noted(log, run, worker_noted("10.3.0.0/16", second));
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 3).await,
+        [
+            "down 65002",
+            "up 65002",
+            "65002/pre +10.3.0.0/16 path=65002",
+        ]
+    );
+}
+
+/// The workers note what changes while a target is shown what was
+/// received, in runs: the view may be taken away and given back, and
+/// their tables change unnoted in between. What a worker noted in a run
+/// that is over is not reported in the next.
+#[tokio::test]
+async fn what_a_shard_worker_noted_in_a_run_that_is_over_is_not_reported() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.neighbor(2, v4_only());
+    router.add("c1", showing(station.port(), &[(V4, PRE)]));
+    let mut conn = opened(&mut router, &station, &[65002]).await;
+    router.dump("c1").await;
+    assert_eq!(said(&conn.expect().await), "65002/pre eor ipv4");
+
+    let epoch = router.bmp.peers[&2].epoch;
+    let log = &mut router.shard.bmp_received;
+    let first = router.bmp.received_run_starts();
+    router
+        .bmp
+        .worker_noted(log, first, worker_noted("10.1.0.0/16", epoch));
+    let second = router.bmp.received_run_starts();
+    assert_ne!(first, second);
+    router
+        .bmp
+        .worker_noted(log, first, worker_noted("10.2.0.0/16", epoch));
+    router
+        .bmp
+        .worker_noted(log, second, worker_noted("10.3.0.0/16", epoch));
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "65002/pre +10.1.0.0/16 path=65002",
+            "65002/pre +10.3.0.0/16 path=65002",
+        ]
+    );
+}
+
 mod instance {
     use bgp_packet::{
         AddPathSendReceive, AddPathValue, Afi, AfiSafi, BgpCap, CapMultiProtocol, Safi,
@@ -1170,13 +1548,13 @@ mod instance {
 
     use crate::bgp::inst::Bgp;
     use crate::bgp::policy::PolicyListValue;
-    use crate::config::{Args, ConfigOp};
+    use crate::config::ConfigOp;
     use crate::policy::{PolicyAction, PolicyList};
     use crate::rib::api::RibRx;
     use crate::rib::nht::NexthopResolution;
 
     use super::super::instance::{
-        NEIGHBOR, close_with_notification, config, configure_neighbor, fresh_bgp, neighbor,
+        Far, NEIGHBOR, close_with_notification, config, configure_neighbor, fresh_bgp, neighbor,
         run_until, session_comes_up, session_comes_up_with, set, station_session, target_to,
     };
     use super::*;
@@ -1202,7 +1580,7 @@ mod instance {
                 .await
                 .expect("the dump wakes the BGP task")
                 .unwrap();
-            bgp.bmp.dump_tick(&bgp.shard);
+            bgp.bmp.dump_tick(&bgp.shard, bgp.shards.as_ref());
         }
     }
 
@@ -1304,7 +1682,6 @@ mod instance {
         view(&mut bgp, "ipv4", "adj-rib-in-pre");
         bgp.apply_bmp_commit_diff();
         assert_eq!(noted(&bgp), [true, false, false, false, false, false]);
-        assert!(!bgp.bmp.received_v4_withheld);
 
         view(&mut bgp, "ipv6", "adj-rib-in-post");
         bgp.apply_bmp_commit_diff();
@@ -1363,53 +1740,6 @@ mod instance {
             Some(TerminationReason::AdminClosed)
         );
         let _again = station_session(&mut bgp, &station).await;
-    }
-
-    /// With shard workers the IPv4 Adj-RIBs-In are theirs: what was
-    /// received of IPv4 is withheld, `show` says so, and nothing else is
-    /// affected.
-    #[tokio::test]
-    async fn with_shard_workers_what_was_received_of_ipv4_is_withheld() {
-        let station = Station::new().await;
-        let mut bgp = fresh_bgp();
-        let (tx, rx) = mpsc::unbounded_channel();
-        bgp.shards = Some(crate::bgp::shard::pool::ShardPool::spawn(
-            (0..2).map(|_| Default::default()).collect(),
-            tx,
-        ));
-        bgp.shard_results_rx = rx;
-        target_to(&mut bgp, &station);
-        view(&mut bgp, "ipv4", "adj-rib-in-post");
-        view(&mut bgp, "ipv6", "adj-rib-in-pre");
-        bgp.apply_bmp_commit_diff();
-        assert!(!bgp.bmp.received_v4_withheld, "not asked for");
-        let show = |bgp: &Bgp| {
-            super::super::super::show::show_bgp_bmp(bgp, Args(Default::default()), false).unwrap()
-        };
-        assert!(!show(&bgp).contains("Not sent"), "{}", show(&bgp));
-
-        view(&mut bgp, "ipv4", "adj-rib-in-pre");
-        bgp.apply_bmp_commit_diff();
-        assert!(bgp.bmp.received_v4_withheld);
-        assert!(!bgp.shard.bmp_received.is_enabled(V4));
-        assert!(bgp.shard.bmp_received.is_enabled(V6));
-        assert!(bgp.shard.v4.5.is_recording());
-        let out = show(&bgp);
-        assert!(
-            out.contains("  Not sent: ipv4 adj-rib-in-pre (router bgp shards is above 1)\n"),
-            "{out}"
-        );
-        assert!(
-            out.contains(
-                "  Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post, ipv6 adj-rib-in-pre\n"
-            ),
-            "{out}"
-        );
-
-        unview(&mut bgp, "ipv4", "adj-rib-in-pre");
-        bgp.apply_bmp_commit_diff();
-        assert!(!bgp.bmp.received_v4_withheld);
-        assert!(!show(&bgp).contains("Not sent"));
     }
 
     /// The whole way: an UPDATE off a real connection is reported as
@@ -1706,63 +2036,112 @@ mod instance {
         bgp
     }
 
+    /// One turn of the BGP task's loop with shard workers, short of
+    /// its upkeep: a message, a worker's answer or a wake-up of the dump,
+    /// whichever is there, or nothing for a moment.
+    async fn pooled_turn(bgp: &mut Bgp) {
+        tokio::select! {
+            Some(message) = bgp.rx.recv() => bgp.process_msg(message),
+            Some(result) = bgp.shard_results_rx.recv() => bgp.process_shard_result(result),
+            Some(()) = bgp.bmp.tick_rx.recv() => {
+                bgp.bmp.dump_tick(&bgp.shard, bgp.shards.as_ref());
+            }
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+
     /// [`run_until`] for an instance with shard workers: what they
     /// answer is handled too, as the BGP task's loop does.
     async fn run_pooled_until(bgp: &mut Bgp, mut done: impl FnMut(&Bgp) -> bool) {
         let started = std::time::Instant::now();
         while !done(bgp) {
             assert!(started.elapsed() < PATIENCE, "the workers do not answer");
-            tokio::select! {
-                Some(message) = bgp.rx.recv() => bgp.process_msg(message),
-                Some(result) = bgp.shard_results_rx.recv() => bgp.process_shard_result(result),
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
+            pooled_turn(bgp).await;
             bgp.event_upkeep();
         }
     }
 
+    /// The next `count` messages a station is sent, while the BGP task's
+    /// loop turns.
+    async fn read_pooled(bgp: &mut Bgp, conn: &mut Conn, count: usize) -> Vec<String> {
+        let started = std::time::Instant::now();
+        let mut read = Vec::new();
+        while read.len() < count {
+            assert!(
+                started.elapsed() < PATIENCE,
+                "the station is not sent it, only {read:?}"
+            );
+            tokio::select! {
+                message = conn.next() => read.push(said(&message.expect("a message"))),
+                _ = pooled_turn(bgp) => bgp.event_upkeep(),
+            }
+        }
+        read
+    }
+
+    /// A 10.x.0.0/16 whose routes worker `worker` holds: the `nth` one.
+    fn held_by(bgp: &Bgp, worker: usize, nth: usize) -> String {
+        let pool = bgp.shards.as_ref().unwrap();
+        (1..=255u8)
+            .map(|second| Ipv4Addr::new(10, second, 0, 0))
+            .filter(|addr| pool.shard_of((*addr).into()) == worker)
+            .nth(nth)
+            .map(|addr| format!("{addr}/16"))
+            .expect("each worker holds some")
+    }
+
     /// With shard workers the neighbor's IPv4 routes are theirs, and the
-    /// main task mirrors what they accept. What policy left of them is
-    /// reported from the mirror, live and in the dump; what was received
-    /// of IPv4 is not sent; and a session that ends is one Peer Down,
+    /// main task mirrors what they accept. Both views are reported all
+    /// the same, live and in the dump: what was received from what each
+    /// worker notes and holds of the neighbor's Adj-RIB-In, what policy
+    /// left of it from the mirror. A session that ends is one Peer Down,
     /// whatever the workers sweep afterwards.
     #[tokio::test]
-    async fn with_shard_workers_what_policy_left_is_reported_from_the_mirror() {
+    async fn with_shard_workers_both_views_are_reported() {
         let station = Station::new().await;
         let mut bgp = pooled_bgp();
         target_to(&mut bgp, &station);
         view(&mut bgp, "ipv4", "adj-rib-in-pre");
         view(&mut bgp, "ipv4", "adj-rib-in-post");
         bgp.apply_bmp_commit_diff();
-        assert!(bgp.bmp.received_v4_withheld);
         let mut conn = station_session(&mut bgp, &station).await;
         let (mut far, _, _) = session_comes_up(&mut bgp).await;
         assert_eq!(said(&conn.expect().await), "up 65002");
 
-        far.send(&update("10.1.0.0/16", "192.0.2.9")).await;
-        far.send(&update("10.2.0.0/16", "192.0.2.9")).await;
-        run_pooled_until(&mut bgp, |bgp| {
-            accepted(bgp, "10.1.0.0/16") && accepted(bgp, "10.2.0.0/16")
-        })
-        .await;
+        // One route for each worker.
+        let (a, b) = (held_by(&bgp, 0, 0), held_by(&bgp, 1, 0));
+        for prefix in [&a, &b] {
+            far.send(&update(prefix, "192.0.2.9")).await;
+            assert_eq!(
+                read_pooled(&mut bgp, &mut conn, 2).await,
+                [
+                    format!("65002/pre +{prefix} path=65002"),
+                    format!("65002/post +{prefix} path=65002"),
+                ]
+            );
+        }
         // The Adj-RIB-In is not the main task's.
-        assert!(!received(&bgp, "10.1.0.0/16"));
-        let mut learned = read(&mut conn, 2).await;
-        learned.sort();
+        assert!(!received(&bgp, &a));
+        assert!(accepted(&bgp, &a));
+
+        // A route policy denies is received all the same; the withdrawal
+        // that follows it is the next thing said.
+        let c = held_by(&bgp, 0, 1);
+        deny_all(&mut bgp, true);
+        far.send(&update(&c, "192.0.2.9")).await;
+        far.send(&withdraw(&a)).await;
         assert_eq!(
-            learned,
+            read_pooled(&mut bgp, &mut conn, 3).await,
             [
-                "65002/post +10.1.0.0/16 path=65002",
-                "65002/post +10.2.0.0/16 path=65002",
+                format!("65002/pre +{c} path=65002"),
+                format!("65002/pre -{a}"),
+                format!("65002/post -{a}"),
             ]
         );
 
-        far.send(&withdraw("10.1.0.0/16")).await;
-        run_pooled_until(&mut bgp, |bgp| !accepted(bgp, "10.1.0.0/16")).await;
-        assert_eq!(said(&conn.expect().await), "65002/post -10.1.0.0/16");
-
-        // A station that comes now gets the mirror's rows, and no table
-        // of what was received.
+        // A station that comes now gets what each worker holds of the
+        // neighbor's Adj-RIB-In, the first worker's part first, closed
+        // once; then the mirror's rows.
         let again = Station::new().await;
         let port = again.port().to_string();
         set(&mut bgp, "/router/bgp/bmp/target", &["c2"]);
@@ -1782,32 +2161,320 @@ mod instance {
         run_pooled_until(&mut bgp, |bgp| bgp.bmp.targets["c2"].is_up()).await;
         assert!(matches!(second.expect().await, BmpMessage::Initiation(_)));
         assert_eq!(said(&second.expect().await), "up 65002");
-        let started = std::time::Instant::now();
-        while bgp.bmp.targets["c2"].dump_running() {
-            assert!(started.elapsed() < PATIENCE, "the dump does not end");
-            timeout(PATIENCE, bgp.bmp.tick_rx.recv())
-                .await
-                .expect("the dump wakes the BGP task")
-                .unwrap();
-            bgp.bmp.dump_tick(&bgp.shard);
-        }
         assert_eq!(
-            read(&mut second, 2).await,
-            ["65002/post +10.2.0.0/16 path=65002", "65002/post eor ipv4"]
+            read_pooled(&mut bgp, &mut second, 5).await,
+            [
+                format!("65002/pre +{c} path=65002"),
+                format!("65002/pre +{b} path=65002"),
+                "65002/pre eor ipv4".to_string(),
+                format!("65002/post +{b} path=65002"),
+                "65002/post eor ipv4".to_string(),
+            ]
         );
+        assert_eq!(bgp.bmp.targets["c2"].adj_in_dump(), Some((false, 3)));
 
         // The session ends. The workers sweep its routes and say so a
         // moment later; by then the neighbor is no longer one the
         // stations were told of, and they hear of no route: what follows
         // the Peer Down is the neighbor's next session.
         close_with_notification(&mut bgp);
-        assert!(accepted(&bgp, "10.2.0.0/16"), "the workers have not said");
-        run_pooled_until(&mut bgp, |bgp| !accepted(bgp, "10.2.0.0/16")).await;
+        assert!(accepted(&bgp, &b), "the workers have not said");
+        run_pooled_until(&mut bgp, |bgp| !accepted(bgp, &b)).await;
         assert!(bgp.shard.v4.5.is_empty(), "read at the end of the turn");
+        assert!(bgp.shard.bmp_received.is_empty());
         session_comes_up(&mut bgp).await;
         for conn in [&mut conn, &mut second] {
             assert_eq!(read(conn, 2).await, ["down 65002", "up 65002"]);
         }
+    }
+
+    /// The workers note what changes in their tables only while a target
+    /// is shown what was received of IPv4: they are told when that
+    /// begins and when it ends.
+    #[tokio::test]
+    async fn with_shard_workers_they_note_only_while_a_target_is_shown_what_was_received() {
+        /// The neighbor sends `prefix`; whether a worker handed over
+        /// anything it noted by the time the route is accepted.
+        async fn noted(bgp: &mut Bgp, far: &mut Far, prefix: &str) -> bool {
+            far.send(&update(prefix, "192.0.2.9")).await;
+            let started = std::time::Instant::now();
+            let mut noted = false;
+            while !accepted(bgp, prefix) {
+                assert!(started.elapsed() < PATIENCE, "{prefix} is not accepted");
+                tokio::select! {
+                    Some(message) = bgp.rx.recv() => bgp.process_msg(message),
+                    Some(result) = bgp.shard_results_rx.recv() => {
+                        noted |= result
+                            .out
+                            .iter()
+                            .any(|out| matches!(out, ShardOut::BmpReceivedV4 { .. }));
+                        bgp.process_shard_result(result);
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+                }
+                bgp.event_upkeep();
+            }
+            noted
+        }
+
+        let station = Station::new().await;
+        let mut bgp = pooled_bgp();
+        target_to(&mut bgp, &station);
+        view(&mut bgp, "ipv4", "adj-rib-in-post");
+        view(&mut bgp, "ipv6", "adj-rib-in-pre");
+        bgp.apply_bmp_commit_diff();
+        let _conn = station_session(&mut bgp, &station).await;
+        let (mut far, _, _) = session_comes_up(&mut bgp).await;
+        assert!(!noted(&mut bgp, &mut far, "10.1.0.0/16").await);
+
+        view(&mut bgp, "ipv4", "adj-rib-in-pre");
+        bgp.apply_bmp_commit_diff();
+        assert!(bgp.shard.bmp_received.is_enabled(V4));
+        assert!(noted(&mut bgp, &mut far, "10.2.0.0/16").await);
+
+        unview(&mut bgp, "ipv4", "adj-rib-in-pre");
+        bgp.apply_bmp_commit_diff();
+        assert!(!bgp.shard.bmp_received.is_enabled(V4));
+        assert!(!noted(&mut bgp, &mut far, "10.3.0.0/16").await);
+    }
+
+    /// The BGP task hears from a worker a moment after the fact. When a
+    /// session ends and the neighbor is back before the task has heard
+    /// what the workers noted of the old session, none of that is
+    /// reported: the stations were told the neighbor went down, and what
+    /// they hear next of its routes is of the session that is up.
+    #[tokio::test]
+    async fn with_shard_workers_what_a_session_that_is_over_sent_is_not_reported() {
+        let station = Station::new().await;
+        let mut bgp = pooled_bgp();
+        target_to(&mut bgp, &station);
+        view(&mut bgp, "ipv4", "adj-rib-in-pre");
+        bgp.apply_bmp_commit_diff();
+        let mut conn = station_session(&mut bgp, &station).await;
+        let (mut far, _, _) = session_comes_up(&mut bgp).await;
+        assert_eq!(said(&conn.expect().await), "up 65002");
+
+        // The neighbor sends a route, and a worker notes it. The BGP
+        // task does not get to that answer before the session ends.
+        far.send(&update("10.1.0.0/16", "192.0.2.9")).await;
+        let mut unheard = Vec::new();
+        leave_unheard(&mut bgp, &mut unheard, |out| {
+            matches!(out, ShardOut::BmpReceivedV4 { .. })
+        })
+        .await;
+        close_with_notification(&mut bgp);
+        let (mut far, _, _) = session_comes_up(&mut bgp).await;
+        for result in unheard {
+            bgp.process_shard_result(result);
+            bgp.event_upkeep();
+        }
+
+        far.send(&update("10.9.0.0/16", "192.0.2.9")).await;
+        assert_eq!(
+            read_pooled(&mut bgp, &mut conn, 3).await,
+            [
+                "down 65002",
+                "up 65002",
+                "65002/pre +10.9.0.0/16 path=65002",
+            ]
+        );
+    }
+
+    /// Take what the workers answer off the channel without handling
+    /// it, as a BGP task that is behind leaves it there, until an answer
+    /// has what `last` looks for. Messages are handled meanwhile.
+    async fn leave_unheard(
+        bgp: &mut Bgp,
+        unheard: &mut Vec<ShardResult>,
+        last: impl Fn(&ShardOut) -> bool,
+    ) {
+        let started = std::time::Instant::now();
+        loop {
+            assert!(started.elapsed() < PATIENCE, "the worker does not answer");
+            tokio::select! {
+                Some(message) = bgp.rx.recv() => {
+                    bgp.process_msg(message);
+                    bgp.event_upkeep();
+                }
+                Some(result) = bgp.shard_results_rx.recv() => {
+                    let found = result.out.iter().any(&last);
+                    unheard.push(result);
+                    if found {
+                        return;
+                    }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    }
+
+    /// The target `name`, shown what was received of IPv4, staged.
+    fn target_shown_received(bgp: &mut Bgp, name: &str, station: &Station) {
+        let port = station.port().to_string();
+        set(bgp, "/router/bgp/bmp/target", &[name]);
+        set(bgp, "/router/bgp/bmp/target/address", &[name, "127.0.0.1"]);
+        set(bgp, "/router/bgp/bmp/target/port", &[name, &port]);
+        set(bgp, "/router/bgp/bmp/target/afi-safi", &[name, "ipv4"]);
+        set(
+            bgp,
+            "/router/bgp/bmp/target/afi-safi/adj-rib-in-pre",
+            &[name, "ipv4"],
+        );
+    }
+
+    /// The view is taken away and given back while the BGP task is
+    /// behind on what the workers answer. A route came before, and a
+    /// worker noted it; it was withdrawn in between, and no worker noted
+    /// that. The station that is shown the view now starts from what the
+    /// workers hold — no such route — and is not told afterwards of the
+    /// route as the worker noted it in the run that is over.
+    #[tokio::test]
+    async fn with_shard_workers_what_was_noted_before_the_view_was_taken_away_is_not_reported() {
+        // A target that is shown no RIB keeps the neighbor announced as
+        // it is throughout.
+        let station = Station::new().await;
+        let mut bgp = pooled_bgp();
+        target_to(&mut bgp, &station);
+        let mut conn = station_session(&mut bgp, &station).await;
+        let first = Station::new().await;
+        target_shown_received(&mut bgp, "c2", &first);
+        bgp.apply_bmp_commit_diff();
+        let _first = first.accept().await;
+        run_until(&mut bgp, |bgp| bgp.bmp.targets["c2"].is_up()).await;
+        let (mut far, _, _) = session_comes_up(&mut bgp).await;
+        assert_eq!(said(&conn.expect().await), "up 65002");
+
+        let noted = |out: &ShardOut| matches!(out, ShardOut::BmpReceivedV4 { .. });
+        let withdrawn = |out: &ShardOut| {
+            matches!(
+                out,
+                ShardOut::BestPathV4 { selected, replaced, .. }
+                    if selected.is_empty() && !replaced.is_empty()
+            )
+        };
+        let mut unheard = Vec::new();
+        far.send(&update("10.1.0.0/16", "192.0.2.9")).await;
+        leave_unheard(&mut bgp, &mut unheard, noted).await;
+
+        // Nobody is shown the view: the withdrawal is not noted.
+        config(
+            &mut bgp,
+            ConfigOp::Delete,
+            "/router/bgp/bmp/target",
+            &["c2"],
+        );
+        bgp.apply_bmp_commit_diff();
+        assert!(!bgp.shard.bmp_received.is_enabled(V4));
+        far.send(&withdraw("10.1.0.0/16")).await;
+        leave_unheard(&mut bgp, &mut unheard, withdrawn).await;
+        assert!(
+            !unheard.last().unwrap().out.iter().any(noted),
+            "noted all the same"
+        );
+
+        // Somebody is again, and its session is up before the BGP task
+        // has heard any of the above.
+        let second = Station::new().await;
+        target_shown_received(&mut bgp, "c3", &second);
+        bgp.apply_bmp_commit_diff();
+        let mut second = second.accept().await;
+        run_until(&mut bgp, |bgp| bgp.bmp.targets["c3"].is_up()).await;
+        assert!(matches!(second.expect().await, BmpMessage::Initiation(_)));
+        assert_eq!(said(&second.expect().await), "up 65002");
+        for result in unheard {
+            bgp.process_shard_result(result);
+            bgp.event_upkeep();
+        }
+        assert_eq!(
+            read_pooled(&mut bgp, &mut second, 1).await,
+            ["65002/pre eor ipv4"]
+        );
+
+        // What the neighbor sends now is noted and reported.
+        far.send(&update("10.2.0.0/16", "192.0.2.9")).await;
+        assert_eq!(
+            read_pooled(&mut bgp, &mut second, 1).await,
+            ["65002/pre +10.2.0.0/16 path=65002"]
+        );
+    }
+
+    /// A commit that leaves the view where it is leaves the workers'
+    /// noting as it is: what one noted before the commit, and the BGP
+    /// task hears after it, is reported.
+    #[tokio::test]
+    async fn with_shard_workers_a_commit_that_changes_no_view_loses_nothing() {
+        let station = Station::new().await;
+        let mut bgp = pooled_bgp();
+        target_to(&mut bgp, &station);
+        view(&mut bgp, "ipv4", "adj-rib-in-pre");
+        bgp.apply_bmp_commit_diff();
+        let mut conn = station_session(&mut bgp, &station).await;
+        let (mut far, _, _) = session_comes_up(&mut bgp).await;
+        assert_eq!(said(&conn.expect().await), "up 65002");
+
+        far.send(&update("10.1.0.0/16", "192.0.2.9")).await;
+        let mut unheard = Vec::new();
+        leave_unheard(&mut bgp, &mut unheard, |out| {
+            matches!(out, ShardOut::BmpReceivedV4 { .. })
+        })
+        .await;
+
+        // Another target, shown the same.
+        let other = Station::new().await;
+        target_shown_received(&mut bgp, "c2", &other);
+        bgp.apply_bmp_commit_diff();
+        for result in unheard {
+            bgp.process_shard_result(result);
+            bgp.event_upkeep();
+        }
+        assert_eq!(
+            read_pooled(&mut bgp, &mut conn, 1).await,
+            ["65002/pre +10.1.0.0/16 path=65002"]
+        );
+    }
+
+    /// A target configured while the neighbor is up, with shard workers:
+    /// the workers are told of the Peer Up the neighbor is announced
+    /// with, so the dump has what each holds and what the neighbor sends
+    /// afterwards is reported.
+    #[tokio::test]
+    async fn with_shard_workers_a_target_configured_later_is_sent_what_the_workers_hold() {
+        let station = Station::new().await;
+        let mut bgp = pooled_bgp();
+        let (mut far, _, _) = session_comes_up(&mut bgp).await;
+        let (a, b) = (held_by(&bgp, 0, 0), held_by(&bgp, 1, 0));
+        far.send(&update(&a, "192.0.2.9")).await;
+        far.send(&update(&b, "192.0.2.9")).await;
+        run_pooled_until(&mut bgp, |bgp| accepted(bgp, &a) && accepted(bgp, &b)).await;
+
+        target_to(&mut bgp, &station);
+        view(&mut bgp, "ipv4", "adj-rib-in-pre");
+        bgp.apply_bmp_commit_diff();
+        let mut conn = station_session(&mut bgp, &station).await;
+        assert_eq!(said(&conn.expect().await), "up 65002");
+        assert_eq!(
+            read_pooled(&mut bgp, &mut conn, 3).await,
+            [
+                format!("65002/pre +{a} path=65002"),
+                format!("65002/pre +{b} path=65002"),
+                "65002/pre eor ipv4".to_string(),
+            ]
+        );
+        assert_eq!(bgp.bmp.targets["c1"].adj_in_dump(), Some((false, 2)));
+
+        let c = held_by(&bgp, 1, 1);
+        far.send(&update(&c, "192.0.2.9")).await;
+        far.send(&withdraw(&a)).await;
+        let mut changes = read_pooled(&mut bgp, &mut conn, 2).await;
+        // Of two workers: in no order.
+        changes.sort();
+        assert_eq!(
+            changes,
+            [
+                format!("65002/pre +{c} path=65002"),
+                format!("65002/pre -{a}"),
+            ]
+        );
     }
 
     /// The RIB says whether `nexthop` resolves.

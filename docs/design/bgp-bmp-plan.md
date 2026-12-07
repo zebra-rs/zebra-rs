@@ -11,10 +11,10 @@ and cannot change it. References consulted: RFC 7854 (BMP), RFC 8671
 Status: **design agreed (2026-12-06). Phase 1 — the codec,
 `crates/bmp-packet` — phase 2 — the sender skeleton: targets, the
 session to the station, Peer Up and Peer Down — phase 3 — the Loc-RIB
-(RFC 9069) of IPv4 and IPv6 unicast — and phase 4a — the Adj-RIBs-In of
-IPv4 and IPv6 unicast, before and after inbound policy — are in the
-tree. Phase 4b — what was received of IPv4 at shards > 1 — and phases 5
-and 6 are not started.** The four decisions in §8 are locked. What a
+(RFC 9069) of IPv4 and IPv6 unicast — and phase 4 — the Adj-RIBs-In of
+IPv4 and IPv6 unicast, before and after inbound policy (4a), and what
+was received of IPv4 at shards > 1 (4b) — are in the tree. Phases 5 and
+6 are not started.** The four decisions in §8 are locked. What a
 phase settled that this plan had left open is marked *(as built)*.
 
 ## 0. What is already in the tree
@@ -398,6 +398,27 @@ The RIB is owned by the BGP tasks, so they walk it; the target task cannot.
   station turns out to want one.
 * The Adj-RIBs-In go first, then the Loc-RIB: one cursor at a time per
   session, sharing the half of the queue the dump may take.
+
+*As built* (phase 4b, what was received of IPv4 at shards > 1):
+
+* A neighbor's IPv4 Adj-RIB-In is then in parts, one a worker. **The
+  dump asks the workers one after the other**, each for a chunk — the
+  prefixes after a position, as many as the queue has room for
+  (`ShardMsg::BmpAdjInV4`) — and waits for the answer instead of a
+  tick. The position is a prefix *in that worker's part*; the next
+  worker starts from its first; the End-of-RIB follows the last
+  worker's last chunk. So the table is not sent in prefix order, which
+  nothing asks for.
+* **The answer comes among the worker's results**
+  (`ShardOut::BmpAdjInV4`), not on a channel of its own as
+  `DumpAdjInV4` answers `show`. A chunk and a change of the same prefix
+  then reach the BGP task in the order the worker had them, and that
+  is the whole of the ordering argument: a change the worker noted
+  before the chunk arrives before it, one after it arrives after.
+* An answer is taken only if the dump still waits for it (the target,
+  its session, the neighbor whose table it is at, the worker it asked).
+  If the neighbor is no longer the one the session was told of, the
+  walk of its table stops there, as it does at N=1.
 * `Adj-RIB-In: initial dump running|complete, N routes` in
   `show bgp bmp` counts both parts.
 
@@ -457,6 +478,17 @@ Established before the workers have answered for the last one — the
 station is then sent withdrawals of routes that session never
 announced. It ignores them; closing that would take the session epoch
 through the pool.
+
+*As built* (phase 4b): **the epoch does go through the pool, for what
+was received.** The workers are told the epoch of each Peer Up
+(`ShardMsg::BmpPeer`, broadcast at the FSM step, before anything the
+session sends is dispatched) and forget it at `PeerDown`. A change a
+worker notes carries the epoch it holds for the neighbor; one of a
+neighbor it holds none for is not handed over; and
+`Bmp::adj_rib_in_upkeep` drops one whose epoch is not that of the Peer
+Up that is out. So nothing a worker says of a session that is over is
+reported under the next. What is left as it was: the *post-policy*
+withdrawals above, which come from the mirror and carry no epoch.
 
 ### 3.7 UPDATE synthesis
 
@@ -623,6 +655,22 @@ names:
   named: the dump (a chunked gather like `ShardMsg::DumpAdjInV4`), and
   the changes — each worker's own `ReceivedLog`, returned with its
   results.
+* *As built* (phase 4b): **a worker keeps the same `ReceivedLog`** for
+  the IPv4 tables it holds — the wrappers that write it are the
+  worker's too — and hands it over after each message it handles
+  (`BgpShard::bmp_flush`, `ShardOut::BmpReceivedV4`), each change
+  marked with the neighbor's epoch (§3.6). The BGP task puts that at
+  the end of its own log, and the once-per-turn read goes on as before:
+  nothing downstream knows where a change was noted. The view is no
+  longer withheld, and `Not sent:` is gone with it.
+* The workers note only while a target is shown the view
+  (`ShardMsg::BmpReceivedV4`), **in runs**: each time the view begins
+  the BGP task starts a new run, the workers hand over under the run
+  they were told, and what comes under an earlier one is dropped. A
+  view taken away and given back while the BGP task is behind on the
+  workers' results would otherwise report, after the new session's
+  dump, a route as a worker noted it before the gap — whatever became
+  of it unnoted in between.
 * Found on the way, outside BMP and not fixed here: a neighbor that is
   sent path identifiers (`add-path send`) is not sent a `network` added
   or deleted while its session is up, until a soft reset out; and
@@ -706,6 +754,7 @@ Behaviour:
   them restarts the session, as for `loc-rib`. A view that is configured
   and cannot be sent — IPv4 `adj-rib-in-pre` at shards > 1 — is kept in
   the configuration and in `Monitoring:`, and named under `Not sent:`.
+  (Phase 4b sends it, and there is no such view any more.)
 * *As built* in phase 3 the key of `afi-safi` is **an enumeration of its
   own, `ipv4` and `ipv6`**, not the shared `afi-safi` name enum: the
   shared one would offer `vpnv4`, `evpn` and the rest at the prompt and
@@ -737,7 +786,8 @@ Behaviour:
   initial dump running|complete, N routes`, `Queued: N, at most M of
   65536` (the peak of the session that is up) — and `route monitoring`
   among the messages sent. Phase 4a adds `Adj-RIB-In: initial dump
-  running|complete, N routes` and `Not sent: <view> (<why>)`.
+  running|complete, N routes` and `Not sent: <view> (<why>)`; phase 4b
+  takes the second out again.
 * A `bmp` tracing category under `router bgp tracing` for session events.
   *As built*: instance-scoped only, like `sharding`; it gates the session
   up / down lines, and an overrun is a warning whether or not it is set.
@@ -759,7 +809,7 @@ earlier one is reviewed — its shape may change the next.
 | 2 | Sender skeleton — **done** | YANG + config + commit diff; target task with connect / backoff / Initiation / Termination; the bounded per-session queue and overrun → reset (§3.5 layers 2 and 3, brought forward from phase 3: Peer Up already needs a queue); keep both OPENs of the connection that wins (also after an RFC 4271 §6.8 collision); Peer Up / Peer Down for global-instance peers (`iter_all()`, so unnumbered peers are included); `show bgp bmp`; the `bmp` tracing category; BDD collector | 1 |
 | 3 | Loc-RIB (RFC 9069) — **done** | emulated peer, IPv4 + IPv6 unicast, the `afi-safi` leaves, paced dump, live deltas, session epoch | 2 |
 | 4a | Adj-RIB-In — **done** | post-policy and pre-policy, IPv4 + IPv6 unicast: the two leaves, the dump at session open, the changes from the tables, path identifiers, the L flag. At shards > 1 everything but pre-policy IPv4, which is withheld and said so | 3 |
-| 4b | Adj-RIB-In, pre-policy IPv4 at shards > 1 | the pool gather for the dump, and the workers' own change log returned with their results (§3.8) | 4a |
+| 4b | Adj-RIB-In, pre-policy IPv4 at shards > 1 — **done** | the dump asks the workers for their parts of a neighbor's table, a chunk at a time; each worker's own change log comes back with its results, marked with the session's epoch (§3.4, §3.6, §3.8) | 4a |
 | 5 | Breadth | Statistics Reports with the new counters; VRF instances; labeled-unicast, VPN, EVPN and the other families | 4 |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
 
@@ -810,8 +860,10 @@ of two neighbors (one with path identifiers), a route announced and
 withdrawn, a route policy denies, a neighbor lost and back, a change of
 policy, a station that restarts, and a RIB taken out of the
 configuration; `bgp_bmp_adj_rib_in_shards.feature` runs the router with
-4 shards: what policy left from the mirror, what is not sent, and a
-session that ends while the workers still hold its routes. Its negative
+4 shards: both RIBs of a neighbor, from the workers and from the mirror
+(phase 4b: what was received of IPv4 too, a route policy denies among
+it), a station that restarts, and a session that ends while the workers
+still hold its routes. Its negative
 assertions are the two things the first cut got wrong (§3.8): no
 withdrawal of a route that was never kept, and a route sent again as it
 is told once. Scenarios:

@@ -32,9 +32,9 @@ use super::{BgpShard, ShardMsg, ShardOut};
 /// (so main can attribute results) and the best-path deltas it produced.
 #[derive(Debug)]
 pub struct ShardResult {
-    /// Set by the worker for result attribution / debug logging; main
-    /// currently processes the deltas without needing the source index.
-    #[allow(dead_code)]
+    /// Set by the worker for result attribution: the answer to a BMP
+    /// dump ([`ShardOut::BmpAdjInV4`]) is checked against the worker
+    /// that was asked.
     pub shard: usize,
     pub out: Vec<ShardOut>,
 }
@@ -56,7 +56,10 @@ impl ShardWorker {
             if matches!(msg, ShardMsg::Shutdown) {
                 break;
             }
-            let out = self.shard.handle(msg);
+            let mut out = self.shard.handle(msg);
+            // BMP: what the message changed in the Adj-RIBs-In, if a
+            // station is shown that.
+            self.shard.bmp_flush(&mut out);
             // Reply to every message (even empty) so main can account
             // per-message; if main is gone, wind the thread down.
             if self

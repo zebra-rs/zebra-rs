@@ -278,6 +278,37 @@ pub enum ShardMsg {
         update: ShardUpdateV4,
     },
 
+    /// BMP: note what changes in the IPv4 unicast Adj-RIBs-In from here
+    /// on, as run `run`, or — `None` — stop and forget what was noted. A
+    /// pool worker hands what it noted over with each answer, as
+    /// [`ShardOut::BmpReceivedV4`], under the run it was told. Broadcast
+    /// at N>1 when a BMP target is first shown what was received of
+    /// IPv4, and when none is any more.
+    BmpReceivedV4 { run: Option<u32> },
+
+    /// BMP: a Peer Up is out for neighbor `ident`, under `epoch`.
+    /// Broadcast at N>1 before anything the session sends is dispatched,
+    /// so a worker's inbox has it between the routes of the neighbor's
+    /// last session and those of this one; [`Self::PeerDown`] forgets it.
+    /// What a worker notes of the neighbor's Adj-RIB-In for BMP carries
+    /// the epoch it holds, and the main task drops what is of a session
+    /// that is over.
+    BmpPeer { ident: usize, epoch: u32 },
+
+    /// BMP: the next chunk of neighbor `ident`'s IPv4 unicast Adj-RIB-In
+    /// on this shard — up to `max` prefixes after `after` — for the
+    /// initial dump of the session `session` of target `target`.
+    /// Answered with [`ShardOut::BmpAdjInV4`] among the shard's results,
+    /// not on a channel of its own: a chunk and a change of the same
+    /// prefix then reach the main task in the order the shard had them.
+    BmpAdjInV4 {
+        target: u64,
+        session: u64,
+        ident: usize,
+        after: Option<ipnet::Ipv4Net>,
+        max: usize,
+    },
+
     /// Tear the shard task down; its event loop exits on the next
     /// iteration. Used at daemon shutdown.
     Shutdown,
@@ -551,6 +582,29 @@ pub enum ShardOut {
         ident: usize,
         id: u32,
         state: crate::rpki::RpkiState,
+    },
+
+    /// BMP: what the message just handled changed in the shard's IPv4
+    /// unicast Adj-RIBs-In, in order, each change with the epoch the
+    /// shard knows its neighbor by ([`ShardMsg::BmpPeer`]). Put at the
+    /// end of a pool worker's answer while it is told to note them
+    /// ([`ShardMsg::BmpReceivedV4`]), under the run it was told: what is
+    /// of a run that ended is not the main task's to report — the tables
+    /// changed unnoted since.
+    BmpReceivedV4 {
+        run: u32,
+        changes: Vec<crate::bgp::bmp::adj_rib_in::Received>,
+    },
+
+    /// Answer to a [`ShardMsg::BmpAdjInV4`]: `rows` are the prefixes
+    /// asked for with the paths the neighbor sent for each, and `done`
+    /// says the shard has none after them.
+    BmpAdjInV4 {
+        target: u64,
+        session: u64,
+        ident: usize,
+        rows: Vec<(ipnet::Ipv4Net, Vec<BgpRib>)>,
+        done: bool,
     },
 }
 

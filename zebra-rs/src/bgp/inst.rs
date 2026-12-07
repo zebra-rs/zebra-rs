@@ -1845,7 +1845,14 @@ impl Bgp {
             (false, true) => {
                 if let Some(up) = super::bmp::event::peer_up(peer) {
                     let families = super::bmp::PeerFamilies::of(peer);
-                    self.bmp.peer_up(ident, up, families);
+                    let epoch = self.bmp.peer_up(ident, up, families);
+                    // The shard workers are told before anything the
+                    // session sends is handed to them: what they say of
+                    // the neighbor's Adj-RIB-In from here on is of this
+                    // session, and is marked so.
+                    if let Some(pool) = &self.shards {
+                        pool.broadcast(|| super::shard::ShardMsg::BmpPeer { ident, epoch });
+                    }
                 } else {
                     tracing::debug!(
                         peer = %peer.address,
@@ -8159,7 +8166,7 @@ impl Bgp {
                 Some(()) = self.bmp.tick_rx.recv() => {
                     // One chunk of the initial dump of every BMP
                     // session that has one running; it re-arms itself.
-                    self.bmp.dump_tick(&self.shard);
+                    self.bmp.dump_tick(&self.shard, self.shards.as_ref());
                 }
                 Some(ident) = self.sync_tick_rx.recv() => {
                     // Tier 1a: one chunk of a peer's resumable IPv4
@@ -8229,8 +8236,35 @@ impl Bgp {
         let mut rpki = Vec::new();
         // Handled after the deltas, which a teardown must not overtake.
         let mut barrier_answers = Vec::new();
+        let worker = result.shard;
         for out in result.out {
             match out {
+                // BMP: what the message changed in the worker's IPv4
+                // Adj-RIBs-In goes after what this turn's upkeep is to
+                // report already, and a chunk of a session's first pass
+                // over a neighbor's table goes to the session that asked.
+                super::shard::ShardOut::BmpReceivedV4 { run, changes } => {
+                    self.bmp
+                        .worker_noted(&mut self.shard.bmp_received, run, changes);
+                }
+                super::shard::ShardOut::BmpAdjInV4 {
+                    target,
+                    session,
+                    ident,
+                    rows,
+                    done,
+                } => {
+                    let workers = self.shards.as_ref().map_or(1, |pool| pool.n());
+                    self.bmp.adj_in_gathered(super::bmp::Gathered {
+                        worker,
+                        workers,
+                        target,
+                        session,
+                        ident,
+                        rows,
+                        done,
+                    });
+                }
                 super::shard::ShardOut::RpkiReplayV4 { .. }
                 | super::shard::ShardOut::RpkiStateV4 { .. } => rpki.push(out),
                 super::shard::ShardOut::MaxPrefixBarrierV4 {
