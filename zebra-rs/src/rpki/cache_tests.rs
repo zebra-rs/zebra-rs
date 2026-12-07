@@ -586,6 +586,48 @@ fn a_vrp_stays_in_effect_while_one_source_has_it() {
     let c2 = &lab.rpki.caches["c2"];
     assert_eq!((c2.v4, c2.v6), (1, 1));
 }
+/// A VRP is its prefix, its max-length and its origin AS. One that
+/// differs from a held one in the max-length or in the AS alone is
+/// another VRP, not a second announcement of it; and a full answer that
+/// has a VRP no longer takes it out, in both families.
+#[test]
+fn a_vrp_is_told_from_the_others_of_its_prefix() {
+    let mut lab = Lab::new();
+    let mut dial = lab.synced("c1", "192.0.2.1", 0, &[a(), c()]);
+    let longer = vrp("192.0.2.0/24", 25, 65001);
+    let other = vrp("192.0.2.0/24", 24, 65009);
+    let sorted = |mut rows: Vec<String>| {
+        rows.sort();
+        rows
+    };
+
+    lab.changes(1, &mut dial, 1, vec![announce(longer), announce(other)]);
+    assert_eq!(lab.state("c1"), State::Synced);
+    assert_eq!(
+        sorted(lab.table()),
+        [
+            "192.0.2.0/24 24 65001 c1",
+            "192.0.2.0/24 24 65009 c1",
+            "192.0.2.0/24 25 65001 c1",
+            "2001:db8::/32 48 65003 c1",
+        ]
+    );
+    assert_eq!(lab.validate("192.0.2.0/25", 65001), RpkiState::Valid);
+    assert_eq!(lab.validate("192.0.2.0/24", 65009), RpkiState::Valid);
+
+    // The cache is asked for everything again, and has two of the four.
+    lab.pdus(2, &dial, vec![notify(7, 3)]);
+    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 2"]);
+    lab.pdus(2, &dial, vec![Pdu::CacheReset]);
+    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    let all = vec![response(7), announce(longer), announce(other), end(7, 3)];
+    lab.pdus(2, &dial, all);
+    assert_eq!(
+        sorted(lab.table()),
+        ["192.0.2.0/24 24 65009 c1", "192.0.2.0/24 25 65001 c1"]
+    );
+    assert_eq!(lab.validate("2001:db8::/32", 65003), RpkiState::NotFound);
+}
 
 /// A whole table at once: the subscribers are told to look at every
 /// route, and the table is exchanged, not written entry by entry.
@@ -1194,7 +1236,8 @@ fn show_with_no_cache() {
 /// Run `test` on a runtime of its own, and fail when it is not done in
 /// thirty seconds of real time. A task that spins — a timer that is due
 /// and is never taken — leaves a current-thread runtime no turn for the
-/// test, which would hang where it should fail.
+/// test, and a test that waits for what never comes has no end: either
+/// would hang where it should fail.
 fn on_a_runtime_of_its_own<F, Fut>(paused: bool, test: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
@@ -1215,7 +1258,7 @@ where
     match wait.recv_timeout(Duration::from_secs(30)) {
         Ok(()) => thread.join().unwrap(),
         Err(RecvTimeoutError::Timeout) => {
-            panic!("the task spins: the test has not had a turn for 30 seconds")
+            panic!("not done in 30 seconds: the task spins, or what the test waits for never comes")
         }
         // The test failed: its own panic is the one to show.
         Err(RecvTimeoutError::Disconnected) => {

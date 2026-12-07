@@ -700,6 +700,15 @@ mod rpki_cache_tests {
                 "rpki cache rtr1: expire-interval 900 must be greater than retry-interval 900",
             ]
         );
+        // Against the default of what is not configured.
+        assert_eq!(
+            rpki_cache(&leaves(&["rtr1 expire-interval 3600"])),
+            [
+                "rpki cache rtr1: expire-interval 3600 must be greater than \
+              refresh-interval 3600 (the default)"
+            ]
+        );
+        assert_eq!(rpki_cache(&leaves(&["rtr1 expire-interval 3601"])), NONE);
         // Each cache by itself, in the order of the names.
         assert_eq!(
             rpki_cache(&leaves(&[

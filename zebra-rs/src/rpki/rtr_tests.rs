@@ -408,6 +408,29 @@ fn a_serial_notify_asks_at_once() {
     assert_eq!(peer.session.state(), State::Synced);
 }
 
+/// A Serial Notify taken note of during an answer is that connection's:
+/// it asks nothing of the next one.
+#[test]
+fn a_serial_notify_does_not_outlive_its_connection() {
+    let mut peer = synced(&[a()]);
+    assert_eq!(peer.tick(300), ["send v1 Serial Query session 7 serial 10"]);
+    assert_eq!(peer.feed(300, v1(response(7))), NONE);
+    // The answer may end short of serial 12: noted.
+    assert_eq!(peer.feed(300, v1(notify(7, 12))), NONE);
+    assert_eq!(peer.lost(301, "gone"), ["close"]);
+
+    assert_eq!(peer.tick(361), ["connect"]);
+    assert_eq!(
+        peer.connected(361),
+        ["send v1 Serial Query session 7 serial 10"]
+    );
+    assert_eq!(peer.feed(361, v1(response(7))), NONE);
+    // This answer ends at 11, and nothing on this connection said there
+    // is more.
+    assert_eq!(peer.feed(361, v1(end(7, 11))), ["install +[] -[]"]);
+    assert_eq!(peer.session.state(), State::Synced);
+}
+
 /// RFC 8210 §7: "The router MUST ignore any Serial Notify PDUs it might
 /// receive from the cache during this initial startup period, regardless
 /// of the Protocol Version field".
@@ -514,6 +537,8 @@ fn another_session_id_ends_the_session_and_flushes() {
     assert_eq!(peer.report().pdu, bytes(&v1(notify(9, 2))));
     assert_eq!(peer.held(), "[]");
     assert_eq!(peer.session.stats.flushes, 3);
+    // The Refresh timer of the session that ended does not run on.
+    assert_eq!(peer.session.refresh_at(), None);
 }
 
 /// RFC 8210 §5.6 and §12, in the answer to a Reset Query.
@@ -1030,6 +1055,18 @@ fn another_version_inside_a_session_ends_it() {
         "{:?}",
         peer.last
     );
+
+    // And inside a first answer whose version the session took: a cache
+    // that answers a version 1 query in version 0 has settled on that.
+    let mut peer = asking();
+    assert_eq!(peer.feed(0, v0(response(7))), NONE);
+    assert_eq!(peer.session.version(), Version::V0);
+    assert_eq!(
+        peer.feed(0, v1(announce(a()))),
+        ["close v0 Error Report 8 (Unexpected Protocol Version): \
+          a version 1 PDU in a version 0 session"]
+    );
+    assert_eq!(peer.session.state(), State::Retry);
 }
 
 #[test]
@@ -1457,6 +1494,8 @@ fn an_answer_with_too_many_vrps_is_refused() {
         peer.last
     );
     assert_eq!(peer.held(), "[a]");
+    // The cache is asked for everything next, not from this serial again.
+    assert_eq!(peer.session.held(), None);
 }
 
 #[test]

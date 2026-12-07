@@ -239,11 +239,16 @@ mod tests {
         Packet::new(Version::V1, pdu)
     }
 
-    async fn next(rx: &mut mpsc::Receiver<(u64, ConnEvent)>) -> (u64, ConnEvent) {
-        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+    /// What `f` comes to, which it has five seconds for: a test that
+    /// waits for what never comes fails, it does not hang.
+    async fn in_time<T>(f: impl Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(5), f)
             .await
-            .expect("an event in time")
-            .expect("the queue is open")
+            .expect("done in time")
+    }
+
+    async fn next(rx: &mut mpsc::Receiver<(u64, ConnEvent)>) -> (u64, ConnEvent) {
+        in_time(rx.recv()).await.expect("the queue is open")
     }
 
     /// A listener, and a connection to it under number 7.
@@ -255,7 +260,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
         let tx = tcp()(7, listener.local_addr().unwrap(), events);
-        let (cache, _) = listener.accept().await.unwrap();
+        let (cache, _) = in_time(listener.accept()).await.unwrap();
         assert!(matches!(next(&mut rx).await, (7, ConnEvent::Open)));
         (cache, tx, rx)
     }
@@ -266,7 +271,7 @@ mod tests {
 
         tx.send(ConnCmd::Send(v1(Pdu::ResetQuery))).unwrap();
         let mut query = [0u8; 8];
-        cache.read_exact(&mut query).await.unwrap();
+        in_time(cache.read_exact(&mut query)).await.unwrap();
         assert_eq!(&query[..], &bytes(&v1(Pdu::ResetQuery))[..]);
 
         // Two PDUs and the first half of a third in one write: the two
@@ -324,6 +329,12 @@ mod tests {
             other => panic!("{other:?}"),
         }
 
+        // What the cache sends from here on is not read: the bad PDU is
+        // still at the front, and would be reported again.
+        cache.write_all(&bytes(&v1(Pdu::CacheReset))).await.unwrap();
+        let more = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await;
+        assert!(more.is_err(), "{more:?}");
+
         // The last word goes out, and then the connection closes.
         let report = v1(Pdu::ErrorReport(ErrorReport::new(
             ErrorCode::UnsupportedPduType,
@@ -332,11 +343,11 @@ mod tests {
         )));
         tx.send(ConnCmd::Close(report.clone())).unwrap();
         let mut got = Vec::new();
-        cache.read_to_end(&mut got).await.unwrap();
+        in_time(cache.read_to_end(&mut got)).await.unwrap();
         assert_eq!(got, &bytes(&report)[..]);
         // Nothing was read after the bad PDU, and the task says nothing
         // of a close it was told to make.
-        assert!(rx.recv().await.is_none());
+        assert!(in_time(rx.recv()).await.is_none());
     }
 
     #[tokio::test]
@@ -344,9 +355,21 @@ mod tests {
         let (mut cache, tx, mut rx) = pair().await;
         drop(tx);
         let mut got = Vec::new();
-        cache.read_to_end(&mut got).await.unwrap();
+        in_time(cache.read_to_end(&mut got)).await.unwrap();
         assert!(got.is_empty());
-        assert!(rx.recv().await.is_none());
+        assert!(in_time(rx.recv()).await.is_none());
+    }
+
+    /// A connection that is given up before it is open is not opened.
+    #[tokio::test]
+    async fn a_handle_dropped_before_the_connection_is_open_opens_none() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        // The task has not had a turn yet when its handle goes.
+        drop(tcp()(7, listener.local_addr().unwrap(), events));
+        let accepted = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
+        assert!(accepted.is_err(), "connected all the same");
+        assert!(in_time(rx.recv()).await.is_none());
     }
 
     #[tokio::test]
