@@ -237,6 +237,42 @@ pub fn start_collision_hold_timer(peer: &Peer, conn_id: ConnId) -> Timer {
     )
 }
 
+/// How long a primary connection in OpenSent has to deliver its OPEN
+/// once the remote's has come on the connection parked beside it and is
+/// held there, because RFC 4271 §6.8 would keep the primary.
+///
+/// A remote sends its OPEN when it takes a connection, so one that has
+/// spoken on its own dial and is alive on ours has spoken there too,
+/// within a round trip. Across a run of the BDD suite at concurrency 32
+/// the longest such wait was 14 ms. Ten seconds is three transmissions of
+/// that OPEN lost in a row at a retransmission timeout of one second
+/// (1 + 2 + 4), with room to spare, and well inside the hold time a
+/// remote in OpenConfirm usually gives us to answer its own OPEN. A
+/// remote with a shorter one dials again, and the time is not started
+/// over for it ([`super::peer::Peer::held_open_since`]).
+pub const HELD_OPEN_TIME: u64 = 10;
+
+/// The rest of [`HELD_OPEN_TIME`] for the primary, armed on the parked
+/// connection whose OPEN is held and named by the expiry: by the time it
+/// is handled another conn may be parked.
+///
+/// On the normal lane, as the OpenSent hold timers: the primary's OPEN
+/// arrives on that lane, and an expiry on the priority lane could
+/// overtake one that is already queued.
+pub fn start_held_open_timer(peer: &Peer, conn_id: ConnId, left: std::time::Duration) -> Timer {
+    let ident = peer.ident;
+    let tx = peer.tx.clone();
+
+    Timer::once_ms(left.as_millis() as u64, move || {
+        let tx = tx.clone();
+        async move {
+            let _ = tx
+                .send(Message::Event(ident, Event::HeldOpenTimerExpires(conn_id)))
+                .await;
+        }
+    })
+}
+
 /// Short re-arm used by the [`super::peer::fsm_holdtimer_expires`]
 /// liveness guard: the wire was alive within the hold time, so park
 /// the expiry for exactly the window that remains.
@@ -391,6 +427,7 @@ pub fn update_timers(peer: &mut Peer) {
             // tasks cancel and the FD is released.
             peer.collision = None;
             peer.held_keepalive = None;
+            peer.held_open_since = None;
         }
         Connect => {
             // The ConnectRetryTimer keeps running while we dial (RFC

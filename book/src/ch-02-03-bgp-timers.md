@@ -117,13 +117,21 @@ out on both. A second connection on which the neighbor's OPEN has not
 arrived after 240 seconds is sent *Hold Timer Expired* and closed, and
 the session carries on over the first.
 
-The reverse holds as well. The neighbor's OPEN can arrive on the second
-connection while the first, the one §6.8 would keep, is still silent;
-that OPEN is held. When the 240 seconds of the first connection are
-over, it is sent *Hold Timer Expired* and closed, and the session
-carries on over the second with the OPEN that was held, instead of
-starting over. A neighbor that never answers on the connections this
-router opens, but opens its own, comes up this way.
+The reverse wait is shorter. The neighbor's OPEN can arrive on the
+second connection while the first, the one §6.8 would keep, is still
+silent. That OPEN is held, and from then on the first connection has
+10 seconds to deliver one too. A neighbor sends its OPEN as soon as a
+connection is up, so a first connection that is alive has delivered it
+long before. If none has come, the first connection is sent
+NOTIFICATION *Cease* (Connection Collision Resolution) and closed, and
+the session carries on over the second with the OPEN that was held. A
+neighbor that never answers on the connections this router opens, but
+opens its own, comes up this way.
+
+The 10 seconds are counted once for a connection, and have no knob
+either. A neighbor whose OPEN is not answered gives its connection up
+at its own hold time and dials again; its next OPEN is held for what is
+left of the 10 seconds, and answered at once when they are over.
 
 These knobs control session liveness and reconnect cadence; they do
 not interact with the MRAI debounce above. The advertisement pipeline
