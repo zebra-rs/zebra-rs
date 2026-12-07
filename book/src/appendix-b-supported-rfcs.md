@@ -34,7 +34,8 @@ implementation; the corresponding features track the referenced draft revision.
 | RFC 9774 | Deprecation of AS_SET and AS_CONFED_SET in BGP (`as-sets-withdraw`, on by default). |
 | RFC 9234 | Route Leak Prevention and Detection Using Roles in UPDATE and OPEN Messages — `otc-local-role`, the BGP Role capability and the Only-to-Customer attribute. |
 | RFC 4456 | BGP Route Reflection — an alternative to full IBGP mesh. |
-| RFC 7854 | BGP Monitoring Protocol (BMP) — the session to a monitoring station (`router bgp bmp target`): Initiation, Termination, Peer Up and Peer Down for the neighbors of the default instance. Route Monitoring, Statistics Reports and Route Mirroring are not sent. |
+| RFC 7854 | BGP Monitoring Protocol (BMP) — the session to a monitoring station (`router bgp bmp target`): Initiation, Termination, Peer Up and Peer Down for the neighbors of the default instance, and Route Monitoring for the Loc-RIB (RFC 9069). The Adj-RIB-In, Statistics Reports and Route Mirroring are not sent. |
+| RFC 9069 | Support for Local RIB in BMP — `bmp target … afi-safi <ipv4\|ipv6> loc-rib`: the selected path per prefix of the default instance, announced as a peer of type 3 named `global`, sent whole when the session opens and then as it changes. Unfiltered (F flag clear); VRF tables are not sent. |
 | RFC 7947 | Internet Exchange BGP Route Server — `route-server-client` (transparent AS_PATH and next-hop toward clients; path hiding via ADD-PATH). |
 | RFC 2385 | Protection of BGP Sessions via the TCP MD5 Signature Option. |
 | RFC 5925 | The TCP Authentication Option (TCP-AO). |

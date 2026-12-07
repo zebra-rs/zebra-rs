@@ -16,11 +16,14 @@ use tokio::time::timeout;
 
 use crate::bgp::inst::Message;
 use crate::bgp::peer;
+use crate::bgp::shard::BgpShard;
 use crate::context::ProtoContext;
 
 use super::event::{DownCause, notification_bytes};
 use super::target::{QUEUE_LEN, SysInfo, TargetHandle, TargetState};
-use super::{Bmp, BmpNotice, BmpTargetConfig};
+use super::{Bmp, BmpNotice, BmpTargetConfig, LocRibIdentity};
+
+mod loc_rib;
 
 /// Nothing here should take long; a test that waits this long has failed.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -112,10 +115,20 @@ fn config(port: u16) -> BmpTargetConfig {
     }
 }
 
-/// The BGP task's side, without a BGP task: the state it keeps and the
-/// channel the target tasks report on.
+/// Who the router is: AS 65001, BGP Identifier 1.1.1.1.
+fn identity() -> LocRibIdentity {
+    LocRibIdentity {
+        asn: 65001,
+        router_id: Ipv4Addr::new(1, 1, 1, 1),
+    }
+}
+
+/// The BGP task's side, without a BGP task: the state it keeps, its
+/// Loc-RIB tables, and the channel the target tasks report on.
 struct Router {
     bmp: Bmp,
+    shard: BgpShard,
+    identity: LocRibIdentity,
     tx: mpsc::Sender<Message>,
     rx: mpsc::Receiver<Message>,
 }
@@ -123,8 +136,15 @@ struct Router {
 impl Router {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel(64);
+        // The tables note what changes, as they do once a target is
+        // shown a Loc-RIB (`Bgp::apply_bmp_commit_diff`).
+        let mut shard = BgpShard::default();
+        shard.v4.4.set_enabled(true);
+        shard.v6.4.set_enabled(true);
         Router {
             bmp: Bmp::default(),
+            shard,
+            identity: identity(),
             tx,
             rx,
         }
@@ -160,7 +180,8 @@ impl Router {
             BmpNotice::Up { .. } => "up",
             BmpNotice::Down { .. } => "down",
         };
-        self.bmp.notice(notice, &Default::default());
+        self.bmp
+            .notice(notice, &Default::default(), Some(self.identity));
         kind
     }
 
@@ -295,7 +316,7 @@ async fn sessions_are_reported_from_the_ones_already_up() {
 }
 
 fn peer_up_of(router: &Router, ident: usize) -> bmp_packet::PeerUp {
-    (*router.bmp.peers[&ident]).clone()
+    router.bmp.peers[&ident].up.clone()
 }
 
 /// RFC 7854 §4.5, reason 4: closed for good.
@@ -571,7 +592,9 @@ async fn a_notice_of_a_replaced_task_is_ignored() {
 
     router.bmp.targets.remove("c1").unwrap().stop();
     router.add("c1", config(station.port()));
-    router.bmp.notice(stale, &Default::default());
+    router
+        .bmp
+        .notice(stale, &Default::default(), Some(identity()));
     assert!(!router.target("c1").is_up());
 
     let _conn = station.accept().await;
@@ -681,7 +704,7 @@ mod instance {
 
     const NEIGHBOR: &str = "127.0.0.1";
 
-    fn fresh_bgp() -> Bgp {
+    pub(super) fn fresh_bgp() -> Bgp {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let (_rib_rx_tx, rib_rx) = mpsc::unbounded_channel();
         Box::leak(Box::new(inbound_rx));
@@ -713,18 +736,18 @@ mod instance {
     }
 
     /// Run the config callback of `path`, as a commit does for each line.
-    fn config(bgp: &mut Bgp, op: ConfigOp, path: &str, args: &[&str]) {
+    pub(super) fn config(bgp: &mut Bgp, op: ConfigOp, path: &str, args: &[&str]) {
         let callback = *bgp.callbacks.get(path).unwrap_or_else(|| panic!("{path}"));
         let args = Args(args.iter().map(|s| s.to_string()).collect::<VecDeque<_>>());
         assert!(callback(bgp, args, op).is_some(), "{path} {op:?}");
     }
 
-    fn set(bgp: &mut Bgp, path: &str, args: &[&str]) {
+    pub(super) fn set(bgp: &mut Bgp, path: &str, args: &[&str]) {
         config(bgp, ConfigOp::Set, path, args);
     }
 
     /// `router bgp bmp target c1` towards `station`, committed.
-    fn target_to(bgp: &mut Bgp, station: &Station) {
+    pub(super) fn target_to(bgp: &mut Bgp, station: &Station) {
         let port = station.port().to_string();
         set(bgp, "/router/bgp/bmp/target", &["c1"]);
         set(bgp, "/router/bgp/bmp/target/address", &["c1", "127.0.0.1"]);
@@ -734,23 +757,24 @@ mod instance {
     }
 
     /// Handle what is queued for the BGP task until `done` says so.
-    async fn run_until(bgp: &mut Bgp, mut done: impl FnMut(&Bgp) -> bool) {
+    pub(super) async fn run_until(bgp: &mut Bgp, mut done: impl FnMut(&Bgp) -> bool) {
         while !done(bgp) {
             let message = timeout(PATIENCE, bgp.rx.recv())
                 .await
                 .expect("the BGP task is sent what the test waits for")
                 .unwrap();
             bgp.process_msg(message);
+            bgp.event_upkeep();
         }
     }
 
-    fn neighbor(bgp: &Bgp) -> &peer::Peer {
+    pub(super) fn neighbor(bgp: &Bgp) -> &peer::Peer {
         bgp.peers.get(&NEIGHBOR.parse().unwrap()).unwrap()
     }
 
     /// The neighbor's end of a BGP connection.
-    struct Far {
-        stream: TcpStream,
+    pub(super) struct Far {
+        pub(super) stream: TcpStream,
         buf: BytesMut,
     }
 
@@ -772,7 +796,7 @@ mod instance {
             }
         }
 
-        async fn send(&mut self, message: &[u8]) {
+        pub(super) async fn send(&mut self, message: &[u8]) {
             self.stream.write_all(message).await.unwrap();
         }
     }
@@ -810,7 +834,7 @@ mod instance {
     /// Configure the neighbor and bring its session up: the neighbor
     /// connects, both OPENs and the KEEPALIVE cross a real connection.
     /// Returns the neighbor's end and the OPEN each side sent.
-    async fn session_comes_up(bgp: &mut Bgp) -> (Far, Vec<u8>, Vec<u8>) {
+    pub(super) async fn session_comes_up(bgp: &mut Bgp) -> (Far, Vec<u8>, Vec<u8>) {
         if bgp.peers.get(&NEIGHBOR.parse().unwrap()).is_none() {
             set(bgp, "/router/bgp/global/as", &["65001"]);
             set(bgp, "/router/bgp/global/router-id", &["1.1.1.1"]);
@@ -855,7 +879,7 @@ mod instance {
         assert!(!neighbor(bgp).state.is_established());
     }
 
-    async fn station_session(bgp: &mut Bgp, station: &Station) -> Conn {
+    pub(super) async fn station_session(bgp: &mut Bgp, station: &Station) -> Conn {
         let mut conn = station.accept().await;
         run_until(bgp, |bgp| bgp.bmp.targets["c1"].is_up()).await;
         assert!(matches!(conn.expect().await, BmpMessage::Initiation(_)));

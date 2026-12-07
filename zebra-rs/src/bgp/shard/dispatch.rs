@@ -317,14 +317,7 @@ impl BgpShard {
                 self.v4.0.remove(&prefix);
             }
         }
-        match best {
-            Some(b) => {
-                self.v4.1.insert(prefix, b.clone());
-            }
-            None => {
-                self.v4.1.remove(&prefix);
-            }
-        }
+        self.v4.set_selected(prefix, best.cloned());
     }
 
     /// Copy the owning pool shard's selection flags (`best_path`,

@@ -3,8 +3,9 @@
 BMP (RFC 7854) lets a **monitoring station** follow a router's BGP
 without logging in to ask. The router opens a TCP session to the station
 and reports, as it happens, which neighbors are up, what each side said
-in its OPEN, and how each session ended. A station such as OpenBMP,
-goBMP or pmacct turns that into a history of the network's BGP sessions.
+in its OPEN, how each session ended, and — when asked to — the routes
+the router selected: its Loc-RIB (RFC 9069). A station such as OpenBMP,
+goBMP or pmacct turns that into a history of the network's BGP.
 
 The session is one way. The router sends; whatever the station sends is
 read and thrown away. A station cannot change anything on the router.
@@ -15,16 +16,24 @@ router bgp {
     target collector1 {
       address 192.0.2.10;
       port 5000;
+      afi-safi ipv4 {
+        loc-rib;
+      }
+      afi-safi ipv6 {
+        loc-rib;
+      }
     }
   }
 }
 ```
 
-> **What is sent today.** The session itself and the neighbors' sessions:
-> Initiation, Termination, Peer Up and Peer Down. Routes (Route
-> Monitoring), counters (Statistics Reports) and the neighbors of a VRF
-> are not sent yet. A station that draws a table of routes from BMP shows
-> the neighbors and no routes.
+> **What is sent today.** The session itself, the neighbors' sessions,
+> and the Loc-RIB of IPv4 and IPv6 unicast: Initiation, Termination,
+> Peer Up, Peer Down and Route Monitoring. What each neighbor sent
+> (Adj-RIB-In) and what is sent to each neighbor (Adj-RIB-Out), counters
+> (Statistics Reports), the other address families and the neighbors and
+> tables of a VRF are not sent yet. A station shows the neighbors and
+> the routes the router selected, not which neighbor offered what.
 
 ## Targets
 
@@ -39,10 +48,14 @@ that is slow or down does not hold up another.
 | `source-address <ip>` | chosen by the kernel | The address the session is opened from. It must be of the family of `address`. |
 | `min-retry <1-3600>` | 30 | Seconds before the first new attempt after a failure. |
 | `max-retry <1-86400>` | 720 | The longest wait between attempts, in seconds. |
+| `afi-safi <ipv4\|ipv6>` | none | An address family whose routes the station is sent. What of it is said inside. |
+| `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
 
 A target is dialed once it has both `address` and `port`; until then it
 is `idle`. The router always connects to the station. It does not listen
 for one.
+
+A target with no `afi-safi` is told of sessions and of no route.
 
 The session is opened from the default VRF.
 
@@ -68,7 +81,8 @@ carries:
   When two connections to a neighbor collide (RFC 4271 section 6.8), the
   OPENs are those of the connection the session runs on.
 
-**Peer Down**, when a session reported up ends, with why:
+**Peer Down**, when a session reported up ends, with why (reason 6 is
+the Loc-RIB's, [below](#the-loc-rib)):
 
 | Reason | Meaning | When |
 | --- | --- | --- |
@@ -85,14 +99,71 @@ why a station sees reason 4 for a session a zebra-rs neighbor cleared.
 
 | Reason | When |
 | --- | --- |
-| 0, administratively closed | `address`, `port` or `source-address` changed. The router connects again at once, to the new station. |
+| 0, administratively closed | `address`, `port`, `source-address` or what is monitored changed. The router connects again at once, to the new station. |
 | 2, out of resources | The station did not keep up (below). |
 | 4, permanently administratively closed | The target was deleted. The router does not connect again. |
+
+## The Loc-RIB
+
+`afi-safi <family> loc-rib` sends the station the routes BGP selected:
+for each prefix of the family the one best path, as `show bgp ipv4` and
+`show bgp ipv6` mark it with `>`. A route the router originates itself
+(`network`, redistribution) is among them.
+
+**How it is announced.** There is no neighbor behind a Loc-RIB, and BMP
+reports routes per neighbor, so the router announces one that does not
+exist (RFC 9069). After the Peer Ups of the real sessions the station
+gets a Peer Up of **peer type 3** with:
+
+- a zero address and zero ports;
+- the router's own AS number and BGP identifier;
+- the table's name, `global`;
+- an OPEN nobody sent, twice — as the one sent and the one received. It
+  tells the station how to read the routes that follow: AS numbers are
+  four octets, the families are the ones monitored, and when IPv4 is
+  monitored an IPv4 route may have an IPv6 next hop (RFC 8950), as routes
+  learned from an `interface-neighbor` do.
+
+**The routes.** Each is a **Route Monitoring** message carrying a BGP
+UPDATE for one prefix. The router writes the UPDATE from its table; it
+is not the one a neighbor sent, and it always has four-octet AS numbers.
+A route the router originates has an empty AS path and the next hop
+`0.0.0.0` or `::`.
+
+First comes every route the table holds, family by family, each family
+closed by an End-of-RIB (an UPDATE that announces and withdraws nothing).
+These have no timestamp: when a path was selected is not recorded. After
+that each change is sent when it happens, with the time: a new or a
+changed path as an announcement, a prefix with no path left as a
+withdraw. Changes are not held back while the first pass is running, so
+during it a prefix may be sent twice, and a withdraw may name a prefix
+the station was never sent. What the station ends up with is the table.
+
+What follows from "the selected path":
+
+- A second path that loses is not sent, and neither are the other
+  members of a multipath set. When the best path goes and another takes
+  its place, the station gets the other one as an announcement, not a
+  withdraw first.
+- A path whose next hop does not resolve is not selected, so the station
+  gets a withdraw when a next hop stops resolving and the route again
+  when it resolves.
+- With `suppress-fib-pending` a route is sent when it is selected, not
+  when the kernel has it.
+- A prefix that changes several times within one turn of BGP's work is
+  sent once, as it is at the end.
+
+**When the router's identity changes.** The Loc-RIB is announced under
+the router's AS number and BGP identifier. If either changes, the station
+gets a **Peer Down** for the old one — reason 6, with the table's name —
+then a Peer Up under the new one and every route again. A router that
+has no BGP identifier yet announces no Loc-RIB until it has one.
 
 ## When the session fails
 
 BMP has no way to resume. A new session starts from nothing: the
-Initiation, then a Peer Up for every session that is up.
+Initiation, a Peer Up for every session that is up, and the Loc-RIB
+from its first route.
 
 The first attempt after a failure waits `min-retry`. Each one after that
 waits twice as long, up to `max-retry`. A session that lasted a minute
@@ -114,11 +185,21 @@ takes it within two seconds. The station is dialed again after the wait,
 which an overrun never shortens, and is told everything again. A slow
 station costs a bounded amount of memory and no BGP convergence time.
 
+The first pass over the Loc-RIB cannot fill the queue. It takes at most
+half of it, a thousand routes at a time between BGP's other work, and
+waits while the station catches up; a full table is simply sent at the
+station's pace. Changes are different: they are queued as they happen,
+so a station too slow for the rate at which the table changes is reset
+and starts over.
+
 ## Changing a target
 
 - `min-retry` and `max-retry` take effect without touching the session.
 - `address`, `port` or `source-address` closes the session with a
   Termination and opens one to the new station at once.
+- Adding or removing something under `afi-safi` does the same, to the
+  same station: a station cannot be told that a table it was promised is
+  no longer coming, so it is told everything again on a new session.
 - `delete router bgp bmp target <name>` closes it for good.
 
 ## Show
@@ -135,8 +216,10 @@ BMP target collector1
   Retry: 30 to 720 seconds
   Sessions: 2 opened, 1 failed connects, 0 overruns
   Last close: 1d01h01m ago, the monitoring station closed the connection
-  Sent: 2 initiation, 3 peer up, 1 peer down, 0 termination, 512 octets
-  Queued: 0
+  Monitoring: ipv4 loc-rib, ipv6 loc-rib
+  Loc-RIB: initial dump complete, 920417 routes
+  Sent: 2 initiation, 4 peer up, 1 peer down, 921034 route monitoring, 0 termination, 71204991 octets
+  Queued: 0, at most 32768 of 65536
 ```
 
 - **State** is `idle` (no `address` or no `port`), `connecting`,
@@ -145,8 +228,15 @@ BMP target collector1
   is told of.
 - **Sessions**, **Sent** and **Last close** count from when the target
   was configured, across its sessions.
-- **Queued** is what the current session has not been sent yet. It is 0
-  on a station that keeps up.
+- **Monitoring** is what the station is shown besides sessions; a
+  target with no `afi-safi` says `sessions only`.
+- **Loc-RIB** is there while the Loc-RIB is announced on the session:
+  whether its first pass is `running` or `complete`, and how many routes
+  that pass has sent.
+- **Queued** is what the current session has not been sent yet, then the
+  most it has held at once and the size at which the session is reset.
+  It is 0 on a station that keeps up. The first pass over a large table
+  takes it to half and no further.
 
 With `-j` / `--json` the same is an object with `peers_up` and a
 `targets` array, the times in whole seconds.
@@ -164,7 +254,9 @@ or not tracing is on. See [Conditional Tracing](ch-02-10-bgp-tracing.md).
 | `bmp targets NAME` | `bmp target NAME` |
 | `bmp connect HOST port P min-retry A max-retry B` | `address HOST`, `port P`, `min-retry`, `max-retry` |
 | `bmp connect … source-interface IFNAME` | `source-address <ip>`: an address, not an interface |
-| `bmp monitor …`, `bmp stats interval`, `bmp mirror`, `bmp listener` | not yet |
+| `bmp monitor ipv4 unicast loc-rib` | `afi-safi ipv4 { loc-rib; }` |
+| `bmp monitor ipv6 unicast loc-rib` | `afi-safi ipv6 { loc-rib; }` |
+| `bmp monitor … pre-policy`, `… post-policy`, `bmp stats interval`, `bmp mirror`, `bmp listener` | not yet |
 
 FRR takes `min-retry` and `max-retry` in milliseconds. zebra-rs takes
 seconds.

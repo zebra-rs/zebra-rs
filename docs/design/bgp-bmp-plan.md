@@ -9,9 +9,10 @@ and cannot change it. References consulted: RFC 7854 (BMP), RFC 8671
 `bmp targets` configuration model.
 
 Status: **design agreed (2026-12-06). Phase 1 — the codec,
-`crates/bmp-packet` — and phase 2 — the sender skeleton: targets, the
-session to the station, Peer Up and Peer Down — are in the tree; phases 3
-to 6 are not started.** The four decisions in §8 are locked. What phase 2
+`crates/bmp-packet` — phase 2 — the sender skeleton: targets, the
+session to the station, Peer Up and Peer Down — and phase 3 — the
+Loc-RIB (RFC 9069) of IPv4 and IPv6 unicast — are in the tree; phases 4
+to 6 are not started.** The four decisions in §8 are locked. What a phase
 settled that this plan had left open is marked *(as built)*.
 
 ## 0. What is already in the tree
@@ -20,7 +21,7 @@ Verified against `main` at `aa4ff91b` (v26.12.2); the RPKI row at `c5d13fb7`.
 
 | Piece | State |
 |---|---|
-| BMP code | when the plan was written: none. Now `crates/bmp-packet` (phase 1) and `zebra-rs/src/bgp/bmp/` with `zebra-bgp-bmp.yang` (phase 2) |
+| BMP code | when the plan was written: none. Now `crates/bmp-packet` (phase 1) and `zebra-rs/src/bgp/bmp/` with `zebra-bgp-bmp.yang` (phases 2 and 3) |
 | Pre-policy Adj-RIB-In | **kept for every peer, always.** The receive path stores the pre-policy row unconditionally (`shard/dispatch.rs` `handle_update_v4`, and the v6 / LU siblings; `peer.adj_in` for the main-owned families). `soft-reconfiguration inbound` only chooses replay over Route Refresh (`peer.rs` `soft_reconfig_in`). Pre-policy monitoring therefore costs no extra memory |
 | Post-policy Adj-RIB-In | the peer's **candidate rows in the Loc-RIB** (`LocalRibTable.0`, interned post-policy attribute, keyed by `ident` + `remote_id`). A denied route has an Adj-RIB-In row and no candidate |
 | Loc-RIB | `LocalRibTable.1` (selected). Sharded families (v4/v6 unicast, labeled-unicast, VPNv4/6) live in `BgpShard`; EVPN, MUP, flowspec, BGP-LS and SR-Policy are main-owned in `LocalRib` |
@@ -189,11 +190,16 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
     targets, and the Peer Up of every Established session.
   * `config.rs` — staged target configuration and the commit diff.
   * `event.rs` — `BmpEvent`, `BmpNotice`, and the building of a Peer Up and
-    a Peer Down from a `Peer` (the view enum joins in phase 3).
+    a Peer Down from a `Peer`.
   * `open_log.rs` — the OPENs of a peer's connections (§3.2.1).
-  * `target.rs` — the per-target task: connect, backoff, encode, write.
-  * `dump.rs` — the initial-dump cursor driven by the owning BGP task
-    (phase 3).
+  * `target.rs` — the per-target task: connect, backoff, encode, write;
+    and `TargetHandle`, the BGP task's end of it, which holds the feed of
+    the session that is up.
+  * `loc_rib.rs` — the Loc-RIB's emulated peer (its OPEN, Peer Up, Peer
+    Down) and the initial-dump cursor driven by the owning BGP task
+    (*as built*; the plan called it `dump.rs`).
+  * `update.rs` — the UPDATE of a Route Monitoring message, from a row
+    (§3.7).
   * `show.rs` — `show bgp bmp`.
 * **`zebra-rs/yang/zebra-bgp-bmp.yang`** — the config augment (§4).
 
@@ -214,11 +220,18 @@ pub enum BmpEvent {
 }
 ```
 
-(A sketch. *As built* in phase 2, the two session events are the codec's
-own messages, shared between the targets by reference:
-`PeerUp(Arc<bmp_packet::PeerUp>)` and `PeerDown(Arc<bmp_packet::PeerDown>)`.
-A Peer Down is made from the Peer Up it ends, so the two always name the
-same peer. The route events of phases 3 on stay as sketched.)
+(A sketch. *As built*, the two session events carry the codec's own
+messages, shared between the targets by reference:
+`PeerUp(Arc<BmpPeerUp>)` — the `bmp_packet::PeerUp` with the peer's
+`BmpPeerId` (`Neighbor(ident)` or `LocRib`) and its epoch — and
+`PeerDown { id, down: Arc<bmp_packet::PeerDown> }`. A Peer Down is made
+from the Peer Up it ends, so the two always name the same peer. The route
+events are `Route(BmpRoute { peer, epoch, prefix, attr, nexthop6, time })`
+and `EndOfRib { peer, epoch, family }`: no `view` yet, because the peer
+says it — a Loc-RIB is a peer of its own; phase 4 adds the view for the
+two Adj-RIB-Ins of one neighbor. `nexthop6` is the IPv6 next hop of an
+IPv4 route learned with one (RFC 8950), which the row keeps beside its
+attributes.)
 
 * A route event is an NLRI and an `Arc<BgpAttr>` the RIB already holds, so a
   tap is a pointer clone. **Encoding happens in the target task**, off the BGP
@@ -336,6 +349,26 @@ The RIB is owned by the BGP tasks, so they walk it; the target task cannot.
   a chunked gather modeled on `ShardMsg::DumpAdjInV4`. The post-policy and
   Loc-RIB dumps read main's replica.
 
+*As built* (phase 3, the Loc-RIB):
+
+* **The position is a resume key**: the last prefix sent
+  (`DumpCursor`), and the next chunk is
+  `PrefixMap::iter_from(&last, false)` — prefix-trie's cursor
+  pagination, which goes on correctly when that prefix has since been
+  removed. No key snapshot, so a dump of a full table holds one prefix.
+* **No separate gauge.** The queue is a `tokio::mpsc` channel, whose
+  sender knows its depth (`max_capacity() - capacity()`). The dump takes
+  what is free below **half** of the queue, at most 1000 rows a tick; a
+  tick that finds none parks, and the next look is 20 ms later. The other
+  half is for the changes, which are not paced.
+* The tick is a channel of its own on `Bmp` (`tick_rx`, one more arm of
+  the BGP task's `select!`), one chain of wake-ups for all the dumps
+  that run.
+* The cursor lives with the session's feed in `TargetHandle`, so it is
+  gone with the session, and a new session starts a new one.
+* The End-of-RIB of a family is queued with the chunk that ends its
+  table, also when that takes the queue one over half.
+
 ### 3.5 Backpressure
 
 Three layers, weakest first:
@@ -370,6 +403,16 @@ make layer 3 rarer; it is deferred until a real collector shows the need (§9).
 * VRF peers and global peers come from different tasks, but they are disjoint
   `(peer type, distinguisher)` namespaces, so their relative order is free.
 
+*As built* (phase 3): the epoch is one counter on `Bmp`, stepped for
+every Peer Up made — a neighbor's, and the Loc-RIB's each time it is
+announced on a session. The target task keeps, per session, the peers it
+has sent a Peer Up for and not a Peer Down, each with its epoch and
+per-peer header; a route or an End-of-RIB whose peer is not there, or is
+there under another epoch, is dropped, and the others take their header
+from that entry. Nothing in phase 3 can produce a stale route — the
+Loc-RIB's events all come from one task in order — so the drop is tested
+by feeding one; phase 4's pool results are what it is for.
+
 ### 3.7 UPDATE synthesis
 
 Route Monitoring carries UPDATEs **generated from RIB rows**, for the dump and
@@ -390,6 +433,17 @@ for live changes alike — one encoder, one code path (§8, decision 3).
   required for correctness.
 * **Timestamp**: wall-clock time at the tap for live events; 0 (unavailable)
   for dump rows, because `BgpRib` records no receive time.
+
+*As built* (phase 3, `update.rs`): one prefix per UPDATE, **no packing
+yet** — the dump of a full table is a million small messages, and packing
+is the optimization named above. An IPv4 route goes in the NLRI field
+with NEXT_HOP (`0.0.0.0` for a route originated here); one learned with
+an IPv6 next hop (RFC 8950) goes in MP_REACH_NLRI with that next hop, and
+the Loc-RIB's fabricated OPEN carries the Extended Next Hop capability
+whenever IPv4 is monitored so that a station can read it. An IPv6 route
+goes in MP_REACH_NLRI (`::` when originated here). The End-of-RIB is the
+empty UPDATE for IPv4 and the empty MP_UNREACH_NLRI for IPv6
+(RFC 4724 §2).
 
 ### 3.8 Where each view is tapped
 
@@ -435,6 +489,42 @@ Notes:
   * multipath members — best path only until a path-status encoding exists.
 * **Adj-RIB-Out is last** because of its three owners, and because the group
   engine applies split horizon at fan time rather than storing it per member.
+
+*As built* (phase 3) — **the Loc-RIB tap is the table mutation**, the
+alternative above, not the advertise fan-out:
+
+* `select_best_path` has some 140 callers, and at shards > 1 the pool
+  selects and main's table only mirrors (`BgpShard::mirror_v4`). What they
+  share is the write of the selected map, `LocalRibTable.1`. That write is
+  now one function, `LocalRibTable::set_selected`, and it notes the prefix
+  in a **journal** on the table (`BestJournal`, the table's fifth field)
+  when the selected path is put in, taken out, or replaced by one that
+  says something else (another source, other attributes, another RFC 8950
+  next hop).
+* The journal is **off unless a target is shown the family's Loc-RIB**
+  (`apply_bmp_commit_diff` turns it on and off), so a router without BMP
+  pays one branch per selection.
+* It names prefixes, not changes. Once per turn of the BGP task's loop
+  (`event_upkeep` → `Bmp::loc_rib_upkeep`) the prefixes are sorted,
+  de-duplicated, looked up, and reported **as they are then**: a prefix
+  that changed twice in a turn is one message. That is state compression
+  per turn, for free; the coalescing queue of §3.5 would be the same
+  across turns.
+* The three edge cases come out of the table as intended, with no code of
+  their own: an unreachable next hop is not selected, hence a withdraw;
+  `suppress-fib-pending` does not gate selection; a multipath set reports
+  its best path.
+* The parity test is BDD (`bgp_bmp_loc_rib.feature`): the station's table
+  after the dump, after churn, after a neighbor is lost and back, and
+  after a restart, matched whole against what `show bgp` holds.
+* **Who the Loc-RIB is.** The emulated peer carries the router's AS and
+  BGP Identifier, so `loc_rib_upkeep` also compares them with what each
+  session was told: a difference is a Peer Down (reason 6) and a Peer Up,
+  and the dump again. A router with no AS or no identifier yet announces
+  no Loc-RIB. The comparison is skipped while a commit is open: a
+  replaced `router-id` is deleted first, and for that moment the router
+  goes by the identifier the RIB picked — BDD caught that as a Peer Up
+  for a router that never was.
 
 ### 3.9 VRF
 
@@ -505,9 +595,17 @@ Behaviour:
 * **Commit-time diff**, like `mup-c`: callbacks stage and mark dirty; the diff
   at `CommitEnd` spawns, reconfigures or tears down target tasks.
 * *As built* in phase 2 the module has `target <name>` with `address`,
-  `port`, `source-address`, `min-retry` and `max-retry`. `afi-safi` and its
-  flags come with phase 3, `stats-interval` with phase 5: a leaf is added
-  with the code that reads it.
+  `port`, `source-address`, `min-retry` and `max-retry`. Phase 3 adds
+  `afi-safi <name>` with `loc-rib`; `adj-rib-in-pre` / `adj-rib-in-post`
+  come with phase 4, `stats-interval` with phase 5: a leaf is added with
+  the code that reads it.
+* *As built* in phase 3 the key of `afi-safi` is **an enumeration of its
+  own, `ipv4` and `ipv6`**, not the shared `afi-safi` name enum: the
+  shared one would offer `vpnv4`, `evpn` and the rest at the prompt and
+  accept them into a configuration that then monitors nothing. The names
+  are the shared ones, so a family joins by adding its `enum`. A family
+  entry with no flag under it monitors nothing and does not touch the
+  session.
 * A change to `address`, `port` or `source-address` reconnects the target. A
   change to its monitored views resets the session (a collector cannot be told
   that a view stopped other than by Peer Down / a new session); adding a
@@ -528,13 +626,16 @@ Behaviour:
   views, queue depth and high-water mark, overrun count, messages sent per
   type, dump progress while one is running. JSON form alongside, as for other
   shows. *As built* in phase 2: everything but the views, the high-water mark
-  and the dump progress, which come with the phases that add them.
+  and the dump progress; phase 3 adds them — `Monitoring:`, `Loc-RIB:
+  initial dump running|complete, N routes`, `Queued: N, at most M of
+  65536` (the peak of the session that is up) — and `route monitoring`
+  among the messages sent.
 * A `bmp` tracing category under `router bgp tracing` for session events.
   *As built*: instance-scoped only, like `sharding`; it gates the session
   up / down lines, and an overrun is a warning whether or not it is set.
 * Book: a new BGP chapter ("BGP Monitoring Protocol", `ch-02-50-bgp-bmp.md`),
-  plus the RFCs in `appendix-b-supported-rfcs.md` as each lands (RFC 7854 is
-  in, with what of it is sent).
+  plus the RFCs in `appendix-b-supported-rfcs.md` as each lands (RFC 7854
+  and RFC 9069 are in, with what of each is sent).
 * `CHANGELOG.yaml`: the entries are written when a release is cut, not by
   the feature PR. Phase 2 is the first an operator can see, so the next cut
   owes one; the codec alone changed nothing they run.
@@ -548,7 +649,7 @@ earlier one is reviewed — its shape may change the next.
 |---|---|---|---|
 | 1 | `bmp-packet` codec — **done** | common header, per-peer header (all flags and peer types), Initiation, Termination, Peer Up, Peer Down, Route Monitoring, Statistics Report; emit + parse; round-trip and truncation tests. **No daemon change** | nothing |
 | 2 | Sender skeleton — **done** | YANG + config + commit diff; target task with connect / backoff / Initiation / Termination; the bounded per-session queue and overrun → reset (§3.5 layers 2 and 3, brought forward from phase 3: Peer Up already needs a queue); keep both OPENs of the connection that wins (also after an RFC 4271 §6.8 collision); Peer Up / Peer Down for global-instance peers (`iter_all()`, so unnumbered peers are included); `show bgp bmp`; the `bmp` tracing category; BDD collector | 1 |
-| 3 | Loc-RIB (RFC 9069) | emulated peer, IPv4 + IPv6 unicast, the `afi-safi` leaves, paced dump, live deltas, session epoch | 2 |
+| 3 | Loc-RIB (RFC 9069) — **done** | emulated peer, IPv4 + IPv6 unicast, the `afi-safi` leaves, paced dump, live deltas, session epoch | 2 |
 | 4 | Adj-RIB-In | post-policy and pre-policy, IPv4 + IPv6 unicast, at one shard; then the pool gather for the pre-policy dump at shards > 1 | 3 |
 | 5 | Breadth | Statistics Reports with the new counters; VRF instances; labeled-unicast, VPN, EVPN and the other families | 4 |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
@@ -576,7 +677,18 @@ turns out larger than expected.
   scenarios below, the collector restart, and a deleted target; the Peer
   Down reasons there are 4, 2, 3 and 1, the last two made with
   `maximum-prefix`, which is what makes a zebra-rs send a NOTIFICATION on
-  demand. Scenarios:
+  demand. *As built* in phase 3 the collector decodes Route Monitoring
+  (4-octet AS, no ADD-PATH — the Loc-RIB's encoding) and keeps **the
+  table a station would hold** in `<log>.rib`, rewritten whole after each
+  change: a summary line per connection and peer whose `prefixes=` is the
+  sorted list, so one `should eventually contain` asserts the table, no
+  more and no less, and a line per route with its path and next hop,
+  which shows the *current* state where the log would also match an old
+  one. `bgp_bmp_loc_rib.feature` covers the third, fourth (Loc-RIB only)
+  and last scenarios below, plus a neighbor lost and back, a family taken
+  out of the configuration, and a new `router-id`. **Not in BDD**: a
+  collector that stops reading (unit-tested: the overrun, and the dump
+  that parks at half the queue). Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and

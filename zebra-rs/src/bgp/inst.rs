@@ -1854,6 +1854,26 @@ impl Bgp {
         }
     }
 
+    /// BMP: who the Loc-RIB's peer says it is (RFC 9069 §5.1) — the
+    /// router's AS and BGP Identifier. `None` in the middle of a commit:
+    /// a statement that is replaced is deleted first, so for a moment
+    /// `router-id` is the one the RIB picked, and a station is not to be
+    /// told of a router that never was.
+    pub(crate) fn bmp_identity(&self) -> Option<super::bmp::LocRibIdentity> {
+        (!self.commit_open).then_some(super::bmp::LocRibIdentity {
+            asn: self.asn,
+            router_id: self.router_id,
+        })
+    }
+
+    /// BMP: report what this turn of the loop changed in the Loc-RIB.
+    fn bmp_upkeep(&mut self) {
+        if self.bmp.is_active() {
+            let identity = self.bmp_identity();
+            self.bmp.loc_rib_upkeep(&mut self.shard, identity);
+        }
+    }
+
     /// BMP: a neighbor is being removed from the configuration. If its
     /// session was reported up, it is reported down: the connection is
     /// about to be closed without a NOTIFICATION.
@@ -3082,7 +3102,10 @@ impl Bgp {
                 }
                 self.mup_c_view.apply(ev);
             }
-            Message::Bmp(notice) => self.bmp.notice(notice, &self.tracing),
+            Message::Bmp(notice) => {
+                let identity = self.bmp_identity();
+                self.bmp.notice(notice, &self.tracing, identity);
+            }
             Message::Relisten => {
                 // Intercepted in `event_loop` before this dispatcher
                 // (the rebind is async, this method is not). Nothing to
@@ -8083,6 +8106,7 @@ impl Bgp {
         self.evpn_dad_drain();
         self.label_chunk_upkeep();
         self.etree_role_drain();
+        self.bmp_upkeep();
     }
 
     pub async fn event_loop(&mut self) {
@@ -8143,6 +8167,11 @@ impl Bgp {
                     } else {
                         self.process_msg(msg);
                     }
+                }
+                Some(()) = self.bmp.tick_rx.recv() => {
+                    // One chunk of the initial dump of every BMP
+                    // session that has one running; it re-arms itself.
+                    self.bmp.dump_tick(&self.shard);
                 }
                 Some(ident) = self.sync_tick_rx.recv() => {
                     // Tier 1a: one chunk of a peer's resumable IPv4
