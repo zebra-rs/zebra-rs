@@ -181,3 +181,104 @@ for as long as the router at its near end listed the one at the far end.
 BDD coverage: `isis_two_way_check` — three routers in a triangle; the
 cheap link dies silently, and one end holds it ten times as long as the
 other.
+
+## Interfaces: where IS-IS runs
+
+IS-IS runs on an interface while an address family is enabled on it:
+
+```
+set router isis interface d1-d2 ipv4 enabled true
+```
+
+and on no other. The daemon knows every interface of the system; it
+sends IS-IS PDUs on the ones named this way, and reads them there.
+
+Deleting the last address family takes IS-IS off the interface, and the
+adjacencies on it end with the change. `d1` has two neighbours:
+
+```
+d1> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+d2                  d1-d2       2  Up            29       369f.9ea6.e7e1
+d3                  d1-d3       2  Up            29       a21c.9fcc.f116
+```
+
+```
+delete router isis interface d1-d2 ipv4 enabled
+```
+
+```
+d1> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+d3                  d1-d3       2  Up            27       a21c.9fcc.f116
+```
+
+The LSP `d1` originates next does not list `d2`, and its routes no
+longer cross the interface. From then on `d1` sends nothing there: no
+Hello, no LSP, no sequence-number PDU.
+
+IS-IS has no PDU that says an adjacency is over, so the far end is not
+told. It holds the adjacency for as long as the last Hello it received
+asked for, 30 seconds with the default timers. `d1` had asked for 300
+(`hello multiplier 100`, see
+[Timer Configuration](ch-07-01-isis-timers.md)):
+
+```
+d2> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+d1                  d2-d1       2  Up            297      bad3.e2c9.5fce
+```
+
+Nothing is routed over an adjacency held this way: `d1` does not list
+`d2` any more, and a link is
+[used only when both ends report it](#links-used-when-both-ends-report-them).
+
+With [BFD](ch-07-03-isis-bfd.md) on the interface the far end knows
+within the detection time. The session IS-IS asked for is released with
+the adjacency, the far end's session fails, and its adjacency goes with
+it. IS-IS is taken off the interface to `d3`, which has BFD:
+
+```
+delete router isis interface d1-d3 ipv4 enabled
+```
+
+```
+d1> show bfd peers
+BFD Peers:
+    No BFD sessions
+
+d3> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+```
+
+`d3` keeps its own session and goes on probing, as after any BFD
+failure (see
+[Hold-down while BFD is Down](ch-07-03-isis-bfd.md#hold-down-while-bfd-is-down)).
+When the address family is enabled on `d1` again the adjacency comes
+back as on a new interface, and on `d3` once the session is up.
+
+Making an interface [passive](ch-07-07-isis-passive.md) ends its
+adjacencies and releases their sessions in the same way; the
+interface's prefixes stay advertised. Deleting the whole `interface`
+entry takes IS-IS off the interface like deleting its last address
+family.
+
+Releases up to v26.12.2 stopped the Hellos and nothing else. The
+neighbours stayed Up until their hold timers ran out, in the LSP and in
+the routes for as long, and when a timer ran out Hellos started again on
+the interface, one every Hello interval. A change of an interface's
+hardware address started them on any interface, one in no IS-IS
+configuration included.
+
+A point-to-point circuit has no Designated IS, and no election is run
+on one. The same releases ran one there when the interface's hardware
+address changed: the router found its one neighbour up, elected itself,
+and listed a pseudonode in place of the neighbour, which is a link the
+neighbour does not report and so one that
+[no router uses](#links-used-when-both-ends-report-them).
+
+BDD coverage: `isis_interface_disable` — the address of a live
+point-to-point interface is changed; IS-IS is taken off a plain link
+and a link with BFD, put back, and the whole entry deleted; what is
+sent on an interface it left, and on one it was never on, is read from
+a capture.

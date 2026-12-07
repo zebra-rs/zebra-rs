@@ -46,6 +46,13 @@ unsubscribed when it goes down. Both IPv4 and IPv6 adjacencies are
 covered: an IPv6(-only) adjacency runs its session over the two ends'
 link-local addresses.
 
+Taking IS-IS off the interface (deleting its last `ipv4`/`ipv6 enabled`)
+or making it [passive](ch-07-07-isis-passive.md) ends the adjacency
+and releases its session with the change. The neighbour sees its own
+session fail and drops the adjacency within the detection time, where
+without BFD it would hold it until its hold timer ran out (see
+[Interfaces: where IS-IS runs](ch-07-00-isis.md#interfaces-where-is-is-runs)).
+
 ## Hold-down while BFD is Down
 
 Tearing the adjacency down on a BFD `Down` is only half of RFC 5882;
@@ -66,8 +73,9 @@ level, and only while `bfd enabled` is in effect for the interface.
 > To make this work, the BFD session deliberately stays subscribed
 > across the teardown — it keeps probing while the adjacency is down,
 > precisely so it can observe the recovery and lift the pin. The
-> session is released only when the neighbour ages out for good or BFD
-> is unconfigured.
+> session is released only when the neighbour ages out for good, BFD
+> is unconfigured, or IS-IS leaves the interface (taken off it, or the
+> interface made passive).
 
 ## Echo
 

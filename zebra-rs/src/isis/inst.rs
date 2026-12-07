@@ -2454,33 +2454,8 @@ impl Isis {
         let mut actions: Vec<(crate::bfd::session::SessionKey, bool)> = Vec::new();
         for (ifindex, link) in self.links.iter() {
             let enable = link.config.bfd.resolve(&self.config.bfd).enable;
-            let local_v4 = super::link::v4_primary(&link.state.v4addr).map(|e| e.prefix.addr());
-            let local_v6ll = super::link::v6ll_pick(&link.state.v6laddr);
-            for level in [Level::L1, Level::L2] {
-                for nbr in link.state.nbrs.get(&level).values() {
-                    if nbr.state != NfsmState::Up {
-                        continue;
-                    }
-                    // v4-preferred / v6-link-local fallback, same selection as
-                    // the NFSM subscribe path (see packet::bfd_session_key).
-                    let remote_v4 = super::link::nbr_v4_pick(&link.state.v4addr, &nbr.addr4);
-                    let remote_v6ll = super::link::nbr_v6ll_pick(&nbr.addr6l);
-                    let Some((local, remote)) = super::packet::bfd_session_addrs(
-                        local_v4,
-                        remote_v4,
-                        local_v6ll,
-                        remote_v6ll,
-                    ) else {
-                        continue;
-                    };
-                    let key = crate::bfd::session::SessionKey {
-                        local,
-                        remote,
-                        ifindex: *ifindex,
-                        multihop: false,
-                    };
-                    actions.push((key, enable));
-                }
+            for key in Self::link_bfd_keys(*ifindex, link) {
+                actions.push((key, enable));
             }
         }
         for (key, enable) in actions {
@@ -6096,6 +6071,495 @@ mod link_mac_tests {
 
         assert!(isis.links.get(&9).is_none());
         assert!(isis.rx.try_recv().is_err());
+    }
+}
+
+#[cfg(test)]
+mod interface_leave_tests {
+    use std::collections::VecDeque;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use netlink_packet_route::link::LinkFlags;
+    use tokio::sync::mpsc;
+
+    use super::commit_and_microloop_gate_tests::fresh_isis;
+    use super::*;
+    use crate::bfd::session::SessionKey;
+    use crate::config::{Args, ConfigOp};
+    use crate::isis::NeighborAddr4;
+    use crate::isis::link::{
+        self, IsisLink, LinkConfig, LinkState, LinkTimer, LinkV4Addr, NetworkType,
+    };
+    use crate::isis::lsp::PacketMessage;
+    use crate::isis::neigh::Neighbor;
+    use crate::rib::MacAddr;
+
+    const IFINDEX: u32 = 7;
+    const NAME: &str = "eth7";
+    const OWN: Ipv4Addr = Ipv4Addr::new(192, 168, 94, 1);
+    const PEER: Ipv4Addr = Ipv4Addr::new(192, 168, 94, 2);
+    const HELD: Ipv4Addr = Ipv4Addr::new(192, 168, 94, 3);
+    const EARLY: Ipv4Addr = Ipv4Addr::new(192, 168, 94, 4);
+
+    fn sys(n: u8) -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        }
+    }
+
+    fn key(remote: Ipv4Addr) -> SessionKey {
+        SessionKey {
+            local: IpAddr::V4(OWN),
+            remote: IpAddr::V4(remote),
+            ifindex: IFINDEX,
+            multihop: false,
+        }
+    }
+
+    /// This router, with a NET, and one point-to-point interface IS-IS is
+    /// enabled on for IPv4 — and what the interface is given to send.
+    fn router() -> (Isis, mpsc::UnboundedReceiver<PacketMessage>) {
+        let mut isis = fresh_isis();
+        isis.config.net = "49.0094.0000.0000.0001.00".parse().unwrap();
+        let (ptx, prx) = mpsc::unbounded_channel();
+        let mut link = IsisLink {
+            ifindex: IFINDEX,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: LinkFlags::Up | LinkFlags::LowerUp,
+            circuit_id: 1,
+            config: LinkConfig::default(),
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        };
+        link.state.name = NAME.to_string();
+        link.state.set_level(IsLevel::L2);
+        link.state.v4addr.push(LinkV4Addr {
+            prefix: format!("{OWN}/29").parse().unwrap(),
+            secondary: false,
+        });
+        link.config.network_type = Some(NetworkType::P2p);
+        link.config.enable.v4 = true;
+        isis.config.enable.v4 = 1;
+        isis.links.insert(IFINDEX, link);
+        let _ = queued(&mut isis);
+        (isis, prx)
+    }
+
+    /// An Up neighbour on the interface, at `PEER`.
+    fn neighbour_up(isis: &mut Isis) {
+        let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, NetworkType::P2p, sys(9), None);
+        nbr.state = NfsmState::Up;
+        nbr.addr4.insert(PEER, NeighborAddr4::new(PEER, None));
+        let link = isis.links.get_mut(&IFINDEX).unwrap();
+        link.state.nbrs.get_mut(&Level::L2).insert(sys(9), nbr);
+        *link.state.adj.get_mut(&Level::L2) = Some((IsisNeighborId::from_sys_id(&sys(9), 0), None));
+    }
+
+    /// A neighbour the handshake has not finished with, at `EARLY`: no
+    /// session was asked for it, so there is none of its to give up.
+    fn neighbour_not_up(isis: &mut Isis) {
+        let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, NetworkType::P2p, sys(7), None);
+        nbr.state = NfsmState::Init;
+        nbr.addr4.insert(EARLY, NeighborAddr4::new(EARLY, None));
+        let link = isis.links.get_mut(&IFINDEX).unwrap();
+        link.state.nbrs.get_mut(&Level::L2).insert(sys(7), nbr);
+    }
+
+    /// BFD on the interface: a session is asked for each Up neighbour.
+    fn bfd_on(isis: &mut Isis) {
+        isis.links.get_mut(&IFINDEX).unwrap().config.bfd.enable = Some(true);
+    }
+
+    /// A second neighbour, held down since its BFD session failed: its
+    /// entry is gone and the session is kept, to see it come back.
+    fn neighbour_held_down(isis: &mut Isis) {
+        let link = isis.links.get_mut(&IFINDEX).unwrap();
+        link.state.bfd_holddown.get_mut(&Level::L2).insert(sys(8));
+        link.state
+            .bfd_holddown_nbr
+            .insert(key(HELD), (Level::L2, sys(8)));
+    }
+
+    fn queued(isis: &mut Isis) -> Vec<Message> {
+        let mut queued = Vec::new();
+        while let Ok(msg) = isis.rx.try_recv() {
+            queued.push(msg);
+        }
+        queued
+    }
+
+    /// Run the interface events among `queued`, as the instance's loop
+    /// would, and whatever they queue in turn.
+    fn run_ifsm(isis: &mut Isis, mut pending: Vec<Message>) {
+        while !pending.is_empty() {
+            for msg in pending {
+                if let Message::Ifsm(event, ifindex, level) = msg {
+                    isis.process_ifsm(event, ifindex, level);
+                }
+            }
+            pending = queued(isis);
+        }
+    }
+
+    fn sent(prx: &mut mpsc::UnboundedReceiver<PacketMessage>) -> usize {
+        let mut sent = 0;
+        while prx.try_recv().is_ok() {
+            sent += 1;
+        }
+        sent
+    }
+
+    fn released(queued: &[Message]) -> Vec<SessionKey> {
+        let mut released: Vec<SessionKey> = queued
+            .iter()
+            .filter_map(|msg| match msg {
+                Message::BfdUnsubscribe(key) => Some(*key),
+                _ => None,
+            })
+            .collect();
+        released.sort();
+        released
+    }
+
+    fn take_isis_off(isis: &mut Isis) {
+        let args = Args(VecDeque::from([NAME.to_string(), "true".to_string()]));
+        link::config_ipv4_enable(isis, args, ConfigOp::Delete).unwrap();
+    }
+
+    /// The control for the tests that follow: where IS-IS is enabled, a
+    /// Hello that is asked for is sent and the periodic one is armed.
+    #[tokio::test]
+    async fn a_hello_is_sent_on_an_interface_isis_is_enabled_on() {
+        let (mut isis, mut prx) = router();
+
+        isis.process_ifsm(IfsmEvent::HelloOriginate, IFINDEX, None);
+
+        assert_eq!(sent(&mut prx), 1);
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.timer.hello.l2.is_some());
+        assert!(link.state.hello.l2.is_some());
+    }
+
+    /// Every way a Hello is asked for, where IS-IS is not enabled:
+    /// nothing is sent and no timer is armed to ask again.
+    #[tokio::test]
+    async fn no_hello_is_sent_on_an_interface_isis_is_not_enabled_on() {
+        let (mut isis, mut prx) = router();
+        isis.links.get_mut(&IFINDEX).unwrap().config.enable.v4 = false;
+
+        for event in [
+            IfsmEvent::Start,
+            IfsmEvent::HelloOriginate,
+            IfsmEvent::HelloTimerExpire,
+        ] {
+            for level in [None, Some(Level::L2)] {
+                isis.process_ifsm(event, IFINDEX, level);
+            }
+        }
+
+        assert_eq!(sent(&mut prx), 0);
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.timer.hello.l1.is_none() && link.timer.hello.l2.is_none());
+        assert!(link.state.hello.l2.is_none());
+    }
+
+    /// An interface that is in no IS-IS configuration has a link record
+    /// like any other, and its hardware address changes when the kernel
+    /// says so: a bridge that takes a port, a bond its first member.
+    /// The refresh of the SNPA asks for a Hello, and one was sent, and
+    /// then one every Hello interval, on an interface IS-IS was never
+    /// on.
+    #[tokio::test]
+    async fn a_change_of_address_starts_no_hello_where_isis_is_not_enabled() {
+        let (mut isis, mut prx) = router();
+        isis.links.get_mut(&IFINDEX).unwrap().config = LinkConfig::default();
+
+        isis.link_mac(IFINDEX, MacAddr::from([2, 0, 0, 0, 0, 1]));
+        let pending = queued(&mut isis);
+        assert!(!pending.is_empty(), "the change of address is acted on");
+        run_ifsm(&mut isis, pending);
+
+        assert_eq!(sent(&mut prx), 0);
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.timer.hello.l1.is_none() && link.timer.hello.l2.is_none());
+    }
+
+    /// IS-IS is taken off an interface. Its neighbours are gone when the
+    /// change has been applied, not when their hold timers run out: the
+    /// LSP that follows does not list them and the routes that follow
+    /// do not cross the interface. Nothing that is queued sends a Hello.
+    #[tokio::test]
+    async fn taking_isis_off_an_interface_ends_its_adjacencies_at_once() {
+        let (mut isis, mut prx) = router();
+        neighbour_up(&mut isis);
+
+        take_isis_off(&mut isis);
+
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(!link.config.enabled());
+        assert!(link.state.nbrs.l2.is_empty());
+        assert!(link.state.adj.l2.is_none());
+        assert!(
+            link.flags.contains(LinkFlags::Up | LinkFlags::LowerUp),
+            "the link itself is as up as it was"
+        );
+        let pending = queued(&mut isis);
+        let has = |want: fn(&Message) -> bool| pending.iter().any(want);
+        assert!(has(|msg| matches!(
+            msg,
+            Message::Ifsm(IfsmEvent::Stop, IFINDEX, None)
+        )));
+        assert!(has(|msg| matches!(
+            msg,
+            Message::LspOriginate(Level::L2, None)
+        )));
+        assert!(has(|msg| matches!(msg, Message::SpfCalc(Level::L2))));
+        assert_eq!(released(&pending), vec![], "no BFD on this interface");
+        run_ifsm(&mut isis, pending);
+        assert_eq!(sent(&mut prx), 0);
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.timer.hello.l2.is_none() && link.state.hello.l2.is_none());
+    }
+
+    /// What was asked of BFD and of STAMP for the adjacencies is released
+    /// with them: the session of the Up neighbour and the one kept for a
+    /// neighbour held down. No hold timer is left to run out and release
+    /// them later, as it did, thirty seconds on.
+    #[tokio::test]
+    async fn taking_isis_off_an_interface_releases_what_bfd_holds_for_it() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        neighbour_not_up(&mut isis);
+        neighbour_held_down(&mut isis);
+
+        take_isis_off(&mut isis);
+
+        let pending = queued(&mut isis);
+        assert_eq!(released(&pending), vec![key(PEER), key(HELD)]);
+        assert!(
+            pending
+                .iter()
+                .any(|msg| matches!(msg, Message::StampReconcile(IFINDEX)))
+        );
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.state.bfd_holddown.l2.is_empty());
+        assert!(link.state.bfd_holddown_nbr.is_empty());
+    }
+
+    /// The key a session is given up under is the key it was asked for
+    /// under, and both are made in one place. The reconcile that a
+    /// change of `bfd {}` runs asks for the session of each Up
+    /// neighbour where BFD is on and gives it up where it is off, and
+    /// has nothing to say about a neighbour that is not Up.
+    #[tokio::test]
+    async fn a_bfd_change_reconciles_the_session_of_each_up_neighbour() {
+        use crate::bfd::inst::ClientReq;
+
+        let (mut isis, _prx) = router();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.bfd_client_tx = Some(tx);
+        neighbour_up(&mut isis);
+        neighbour_not_up(&mut isis);
+
+        bfd_on(&mut isis);
+        isis.bfd_reconcile_all();
+        let mut asked = Vec::new();
+        while let Ok(req) = rx.try_recv() {
+            asked.push(req);
+        }
+        assert!(
+            matches!(asked.as_slice(), [ClientReq::Subscribe { key: k, .. }] if *k == key(PEER))
+        );
+
+        isis.links.get_mut(&IFINDEX).unwrap().config.bfd.enable = Some(false);
+        isis.bfd_reconcile_all();
+        let mut asked = Vec::new();
+        while let Ok(req) = rx.try_recv() {
+            asked.push(req);
+        }
+        assert!(
+            matches!(asked.as_slice(), [ClientReq::Unsubscribe { key: k, .. }] if *k == key(PEER))
+        );
+    }
+
+    /// On a LAN whose Designated IS this router is, the pseudonode LSP
+    /// it originated is purged as IS-IS leaves, under the circuit id it
+    /// was originated with: the id has been given back by then, and the
+    /// next interface to be enabled may take it.
+    #[tokio::test]
+    async fn taking_isis_off_a_lan_purges_the_pseudonode_lsp_of_its_dis() {
+        use crate::isis::link::DisStatus;
+
+        let (mut isis, _prx) = router();
+        let pseudonode = IsisNeighborId::from_sys_id(&isis.config.net.sys_id(), 1);
+        let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, NetworkType::Lan, sys(9), None);
+        nbr.state = NfsmState::Up;
+        {
+            let link = isis.links.get_mut(&IFINDEX).unwrap();
+            link.config.network_type = Some(NetworkType::Lan);
+            link.state.nbrs.get_mut(&Level::L2).insert(sys(9), nbr);
+            *link.state.adj.get_mut(&Level::L2) = Some((pseudonode, None));
+            *link.state.dis_status.get_mut(&Level::L2) = DisStatus::Myself;
+        }
+
+        take_isis_off(&mut isis);
+
+        let pending = queued(&mut isis);
+        let purged = IsisLspId::from_neighbor_id(pseudonode, 0);
+        assert!(
+            pending
+                .iter()
+                .any(|msg| matches!(msg, Message::LspPurge(Level::L2, id) if *id == purged))
+        );
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert_eq!(link.circuit_id, 0);
+        assert!(link.state.nbrs.l2.is_empty() && link.state.adj.l2.is_none());
+        assert!(matches!(link.state.dis_status.l2, DisStatus::NotSelected));
+    }
+
+    /// A point-to-point link has no Designated IS. An election asked for
+    /// there, by a change of the interface's hardware address or by
+    /// whatever else asks, leaves the adjacency as it is: listed under
+    /// the neighbour's own id, with no pseudonode.
+    #[tokio::test]
+    async fn a_point_to_point_link_elects_no_designated_is() {
+        use crate::isis::link::DisStatus;
+
+        let (mut isis, _prx) = router();
+        neighbour_up(&mut isis);
+        let adjacency = Some((IsisNeighborId::from_sys_id(&sys(9), 0), None));
+
+        isis.process_ifsm(IfsmEvent::DisSelection, IFINDEX, None);
+        isis.process_ifsm(IfsmEvent::DisSelection, IFINDEX, Some(Level::L2));
+        isis.link_mac(IFINDEX, MacAddr::from([2, 0, 0, 0, 0, 1]));
+        let pending = queued(&mut isis);
+        run_ifsm(&mut isis, pending);
+
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(matches!(link.state.dis_status.l2, DisStatus::NotSelected));
+        assert_eq!(link.state.adj.l2, adjacency);
+        assert!(link.timer.csnp.l2.is_none());
+    }
+
+    /// The control for the test above: the same neighbour and the same
+    /// event on a LAN, and this router is its Designated IS.
+    #[tokio::test]
+    async fn a_lan_elects_its_designated_is() {
+        use crate::isis::link::DisStatus;
+
+        let (mut isis, _prx) = router();
+        let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, NetworkType::Lan, sys(9), None);
+        nbr.state = NfsmState::Up;
+        {
+            let link = isis.links.get_mut(&IFINDEX).unwrap();
+            link.config.network_type = Some(NetworkType::Lan);
+            link.state.nbrs.get_mut(&Level::L2).insert(sys(9), nbr);
+        }
+
+        isis.process_ifsm(IfsmEvent::DisSelection, IFINDEX, Some(Level::L2));
+
+        let own = IsisNeighborId::from_sys_id(&isis.config.net.sys_id(), 1);
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(matches!(link.state.dis_status.l2, DisStatus::Myself));
+        assert_eq!(link.state.adj.l2, Some((own, None)));
+    }
+
+    /// An interface made passive runs no Hello protocol from then on, so
+    /// its adjacency does not come back and its session is released too.
+    #[tokio::test]
+    async fn making_an_interface_passive_releases_what_bfd_holds_for_it() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+
+        let args = Args(VecDeque::from([NAME.to_string(), "true".to_string()]));
+        link::config_passive(&mut isis, args, ConfigOp::Set).unwrap();
+
+        assert!(isis.links.get(&IFINDEX).unwrap().state.nbrs.l2.is_empty());
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+    }
+
+    /// Making the interface active again is a bounce like any other, and
+    /// there is nothing on a passive interface to release.
+    #[tokio::test]
+    async fn making_an_interface_active_again_starts_it() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        isis.links.get_mut(&IFINDEX).unwrap().config.passive = true;
+
+        let args = Args(VecDeque::from([NAME.to_string(), "true".to_string()]));
+        link::config_passive(&mut isis, args, ConfigOp::Delete).unwrap();
+
+        let pending = queued(&mut isis);
+        assert_eq!(released(&pending), vec![]);
+        assert!(
+            pending
+                .iter()
+                .any(|msg| matches!(msg, Message::Ifsm(IfsmEvent::Start, IFINDEX, None)))
+        );
+    }
+
+    /// A change of network type is a bounce: IS-IS stays on the
+    /// interface, and the adjacency it drops is expected back under the
+    /// new type, to take its session up again. Nothing is released, and
+    /// a neighbour held down stays held.
+    #[tokio::test]
+    async fn a_change_of_network_type_keeps_what_bfd_holds_for_it() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        neighbour_held_down(&mut isis);
+
+        let args = Args(VecDeque::from([NAME.to_string(), "lan".to_string()]));
+        link::config_network_type(&mut isis, args, ConfigOp::Set).unwrap();
+
+        let pending = queued(&mut isis);
+        assert_eq!(released(&pending), vec![]);
+        assert!(
+            !pending
+                .iter()
+                .any(|msg| matches!(msg, Message::StampReconcile(_)))
+        );
+        assert!(
+            pending
+                .iter()
+                .any(|msg| matches!(msg, Message::Ifsm(IfsmEvent::Start, IFINDEX, None)))
+        );
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(
+            link.state.nbrs.l2.is_empty(),
+            "the bounce drops the neighbour"
+        );
+        assert_eq!(link.state.bfd_holddown_nbr.len(), 1);
+        assert!(link.state.bfd_holddown.l2.contains(&sys(8)));
+    }
+
+    /// A link the kernel reports down is another matter, and is as it
+    /// was: the adjacencies go, and the sessions stay, the held-down one
+    /// to see the neighbour come back.
+    #[tokio::test]
+    async fn a_link_that_goes_down_keeps_what_bfd_holds_for_it() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        neighbour_held_down(&mut isis);
+
+        isis.link_state_down(IFINDEX);
+
+        let pending = queued(&mut isis);
+        assert_eq!(released(&pending), vec![]);
+        assert!(
+            !pending
+                .iter()
+                .any(|msg| matches!(msg, Message::StampReconcile(_)))
+        );
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.state.nbrs.l2.is_empty());
+        assert!(!link.flags.contains(LinkFlags::Up));
+        assert_eq!(link.state.bfd_holddown_nbr.len(), 1);
+        assert!(link.state.bfd_holddown.l2.contains(&sys(8)));
     }
 }
 

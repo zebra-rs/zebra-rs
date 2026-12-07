@@ -345,11 +345,23 @@ pub fn hello_send(link: &mut LinkTop, level: Level) -> Result<()> {
         return Ok(());
     }
 
+    // IS-IS is not enabled on this interface: nothing is sent on it.
+    // The instance holds a link record for every interface of the
+    // system, and most never run IS-IS. `Start` is only sent for an
+    // enabled one, but a Hello is asked for from many places that do not
+    // know — a change of the interface's hardware address, a neighbour's
+    // hold timer running out, a configuration leaf of the interface —
+    // and any of them, reaching here, sent a Hello and armed the
+    // periodic one: on an interface IS-IS had been taken off, and on one
+    // it had never been on. This is the single choke point for Hello
+    // transmission, so the guard covers the immediate send in
+    // `hello_originate` and the periodic `HelloTimerExpire` path alike.
+    if !link.config.enabled() {
+        return Ok(());
+    }
+
     // Passive circuit (operator-set `passive`, or any loopback): never
-    // emit Hellos. This is the single choke point for Hello transmission,
-    // so guarding here suppresses both the immediate send in
-    // `hello_originate` and the periodic `HelloTimerExpire` path, no
-    // matter which config callback armed them.
+    // emit Hellos, for the same reason and at the same point.
     if link.is_passive() {
         return Ok(());
     }
@@ -461,11 +473,12 @@ pub fn has_level(is_level: IsLevel, level: Level) -> bool {
 }
 
 pub fn hello_originate(link: &mut LinkTop, level: Level) {
-    // Passive circuits (incl. loopbacks) run no Hello protocol: don't
-    // send, and make sure no periodic timer survives a transition into
-    // passive. `hello_send` guards too, but clearing the timer here
-    // avoids arming a no-op repeat.
-    if link.is_passive() {
+    // An interface IS-IS is not enabled on, and a passive circuit (incl.
+    // loopbacks), run no Hello protocol: don't send, and make sure no
+    // periodic timer survives a transition into either. `hello_send`
+    // guards too, but clearing the timer here avoids arming a no-op
+    // repeat.
+    if !link.config.enabled() || link.is_passive() {
         *link.timer.hello.get_mut(&level) = None;
         return;
     }
@@ -591,6 +604,18 @@ pub fn dis_schedule(link: &mut LinkTop, level: Level) {
 }
 
 pub fn dis_selection(link: &mut LinkTop, level: Level) {
+    // A point-to-point circuit has no Designated IS: its one adjacency is
+    // listed under the neighbour's own id, and there is no pseudonode.
+    // An election is asked for here all the same — by a change of the
+    // interface's hardware address, by a `priority` leaf, by a timer
+    // armed while the circuit was a LAN and run out after it had been
+    // made point-to-point. It found the one neighbour Up, elected this
+    // router, and put a pseudonode where the adjacency was: the LSP then
+    // listed a LAN the neighbour did not, and the link was one-way.
+    if link.is_p2p() {
+        return;
+    }
+
     // 8.4.5 LAN designated intermediate systems
     //
     // A LAN Designated Intermediate System is the highest priority Intermediate

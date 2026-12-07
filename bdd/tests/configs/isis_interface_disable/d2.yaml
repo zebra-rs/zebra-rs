@@ -1,0 +1,24 @@
+# d2 — holds the adjacency to d1 for the 300 s d1's Hellos ask. The link
+# costs 15 at both ends, a metric no other link has: an entry
+# "0000.0000.0002.00, Metric: 15" in the database is d1 listing d2.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.94.2/32
+- if-name: d2-d1
+  ipv4:
+    address: 192.168.94.2/30
+router:
+  isis:
+    net: 49.0094.0000.0000.0002.00
+    hostname: d2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: d2-d1
+      network-type: point-to-point
+      metric: 15
+      ipv4:
+        enabled: true
