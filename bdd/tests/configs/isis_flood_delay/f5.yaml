@@ -1,0 +1,21 @@
+# f5 — the other end of the line, on a LAN of two routers with f4. The
+# feature changes that link's metric to 66 and times the change to f1.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.95.5/32
+- if-name: f5-f4
+  ipv4:
+    address: 192.168.95.14/30
+router:
+  isis:
+    net: 49.0095.0000.0000.0005.00
+    hostname: f5
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: f5-f4
+      ipv4:
+        enabled: true
