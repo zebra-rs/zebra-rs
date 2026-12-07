@@ -1191,10 +1191,49 @@ fn show_with_no_cache() {
     );
 }
 
+/// Run `test` on a runtime of its own, and fail when it is not done in
+/// thirty seconds of real time. A task that spins — a timer that is due
+/// and is never taken — leaves a current-thread runtime no turn for the
+/// test, which would hang where it should fail.
+fn on_a_runtime_of_its_own<F, Fut>(paused: bool, test: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()>,
+{
+    use std::sync::mpsc::RecvTimeoutError;
+
+    let (done, wait) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let mut builder = tokio::runtime::Builder::new_current_thread();
+        builder.enable_all();
+        if paused {
+            builder.start_paused(true);
+        }
+        builder.build().unwrap().block_on(test());
+        let _ = done.send(());
+    });
+    match wait.recv_timeout(Duration::from_secs(30)) {
+        Ok(()) => thread.join().unwrap(),
+        Err(RecvTimeoutError::Timeout) => {
+            panic!("the task spins: the test has not had a turn for 30 seconds")
+        }
+        // The test failed: its own panic is the one to show.
+        Err(RecvTimeoutError::Disconnected) => {
+            if let Err(panic) = thread.join() {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+}
+
 /// The task as it runs: its event loop takes the connections' events
 /// and keeps the sessions' timers, on the clock of the runtime.
-#[tokio::test(start_paused = true)]
-async fn the_task_runs_its_caches_by_the_clock() {
+#[test]
+fn the_task_runs_its_caches_by_the_clock() {
+    on_a_runtime_of_its_own(true, by_the_clock);
+}
+
+async fn by_the_clock() {
     use crate::config::{CommandPath, ConfigRequest, DisplayRequest};
 
     fn cp(name: &str, ymatch: i32) -> CommandPath {
@@ -1310,8 +1349,12 @@ async fn the_task_runs_its_caches_by_the_clock() {
 
 /// The whole of it over TCP: the task, its connector, and a cache that
 /// is a listener on the loopback.
-#[tokio::test]
-async fn a_cache_over_tcp() {
+#[test]
+fn a_cache_over_tcp() {
+    on_a_runtime_of_its_own(false, over_tcp);
+}
+
+async fn over_tcp() {
     use bytes::BytesMut;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
