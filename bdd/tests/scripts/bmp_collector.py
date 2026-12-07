@@ -24,6 +24,13 @@ Connections are numbered from 1 in the order they were accepted.
       next_hop=192.168.50.2
   conn=1 type=route_monitoring peer=0.0.0.0 ... time=set withdraw=10.2.1.0/24
   conn=1 type=route_monitoring peer=0.0.0.0 ... time=zero eor=ipv4
+  conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002
+      bgp_id=2.2.2.2 time=zero view=pre announce=10.2.1.0/24 as_path=65002
+      next_hop=192.168.50.2
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=set view=post
+      withdraw=10.2.1.0/24
+  conn=1 type=route_monitoring peer=192.168.50.4 ... time=zero view=pre
+      announce=10.3.1.0/24 path_id=1 as_path=65003 next_hop=192.168.50.4
   conn=1 type=peer_down peer=0.0.0.0 peer_type=3 ... reason=6 tlv_3=global
   conn=1 type=termination reason=4
   conn=1 type=closed
@@ -32,13 +39,24 @@ Connections are numbered from 1 in the order they were accepted.
 is written as an underscore. `sent_as` / `rcvd_as` is the AS of the OPEN: the
 4-octet AS capability when there is one, the My Autonomous System field when
 not; `sent_mp` / `rcvd_mp` are the AFI/SAFI pairs of its Multiprotocol
-capabilities. `time=zero` says the per-peer header carries no timestamp.
+capabilities, and `sent_add_path` / `rcvd_add_path` the AFI/SAFI/mode
+triples of its ADD-PATH capability (mode 1 receive, 2 send, 3 both), when
+it has one. `time=zero` says the per-peer header carries no timestamp.
 
 Route Monitoring (RFC 7854 §4.6): the UPDATE is read with 4-octet AS
-numbers and no ADD-PATH, which is how a Loc-RIB (peer type 3, RFC 9069) is
-sent. `announce` / `withdraw` list the prefixes, comma-separated; `as_path`
-is the path with `_` between the AS numbers, or `empty`; `eor` names the
+numbers. `view` names the RIB of a neighbor the route is of: `pre` for its
+Adj-RIB-In as received, `post` for what inbound policy left of it (the L
+flag of the per-peer header); a Loc-RIB (peer type 3, RFC 9069) has none.
+`announce` / `withdraw` list the prefixes, comma-separated; `as_path` is
+the path with `_` between the AS numbers, or `empty`; `eor` names the
 family an End-of-RIB closes.
+
+Path identifiers: the UPDATEs of a neighbor are read as that session's
+OPENs say, the two the Peer Up carried. A family has path identifiers
+(RFC 7911) when the neighbor's OPEN offers to send them and the router's
+to receive them; `path_id` then lists the identifier of each prefix of the
+list before it. A router that writes them when it should not, or the
+other way round, shows as garbled prefixes or as `type=error`.
 
 The table: besides the log the station keeps, per connection and per peer,
 the routes it was told and not told to forget, as a station does: an
@@ -49,9 +67,14 @@ Peer Up of the peer empties. After every change it writes them all to
   conn=1 table=loc_rib routes=2 eor=ipv4 prefixes=10.1.1.0/24,10.2.1.0/24
   conn=1 table=loc_rib route=10.1.1.0/24 as_path=empty next_hop=0.0.0.0
   conn=1 table=loc_rib route=10.2.1.0/24 as_path=65002 next_hop=192.168.50.2
+  conn=1 table=192.168.50.4/pre routes=1 eor=ipv4 prefixes=10.3.1.0/24#1
+  conn=1 table=192.168.50.4/pre route=10.3.1.0/24 path_id=1 as_path=65003
+      next_hop=192.168.50.4
 
-`table` is `loc_rib` for peer type 3 and the peer's address otherwise. The
-tables of a connection that closed stay in the file.
+`table` is `loc_rib` for peer type 3; a neighbor has two, its address with
+`/pre` and with `/post`, and a Peer Up or Peer Down of it empties both. A
+path with an identifier is a route of its own, written `prefix#id` in the
+summary. The tables of a connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
 says what the table holds, no more and no less.
 
@@ -117,7 +140,9 @@ def tlvs(data, what):
     return out
 
 
-def per_peer(data):
+def per_peer(data, view=False):
+    """The words of a per-peer header: (fields, flags, rest). With `view`
+    the L flag of a neighbor is told as `view=pre` / `view=post`."""
     need(data, PER_PEER_HEADER, "per_peer_header")
     peer_type, flags = data[0], data[1]
     distinguisher = data[2:10]
@@ -135,8 +160,12 @@ def per_peer(data):
     ]
     if any(distinguisher):
         fields.append(f"rd={distinguisher.hex()}")
-    if flags & 0x7F:
-        fields.append(f"flags=0x{flags & 0x7f:02x}")
+    shown = 0x7F
+    if view and peer_type != 3:
+        shown = 0x3F
+        fields.append("view=post" if flags & 0x40 else "view=pre")
+    if flags & shown:
+        fields.append(f"flags=0x{flags & shown:02x}")
     return fields, flags, data[PER_PEER_HEADER:]
 
 
@@ -153,8 +182,10 @@ def bgp_pdu(data, what):
 
 
 def open_fields(pdu, prefix):
-    """What an OPEN says: AS, identifier, hold time, capability codes and
-    the families of its Multiprotocol capabilities."""
+    """What an OPEN says: (fields, add_path). The fields are its AS,
+    identifier, hold time, capability codes and the families of its
+    Multiprotocol capabilities; `add_path` maps a family of its ADD-PATH
+    capability (RFC 7911) to the mode."""
     if pdu[18] != 1:
         raise Malformed(f"{prefix}_open_is_type_{pdu[18]}")
     body = pdu[BGP_HEADER:]
@@ -164,6 +195,7 @@ def open_fields(pdu, prefix):
     asn = my_as
     caps = set()
     families = set()
+    add_path = {}
     while len(params) >= 2:
         ptype, plen = params[0], params[1]
         value = params[2 : 2 + plen]
@@ -180,6 +212,11 @@ def open_fields(pdu, prefix):
             if code == 1 and clen == 4:
                 afi, _reserved, safi = struct.unpack("!HBB", cval)
                 families.add((afi, safi))
+            if code == 69:
+                while len(cval) >= 4:
+                    afi, safi, mode = struct.unpack("!HBB", cval[:4])
+                    add_path[(afi, safi)] = mode
+                    cval = cval[4:]
     fields = [
         f"{prefix}_as={asn}",
         f"{prefix}_id={ipaddress.IPv4Address(bgp_id)}",
@@ -188,39 +225,53 @@ def open_fields(pdu, prefix):
     ]
     if families:
         fields.append(f"{prefix}_mp={','.join(f'{a}/{s}' for a, s in sorted(families))}")
-    return fields
+    if add_path:
+        text = ",".join(f"{a}/{s}/{m}" for (a, s), m in sorted(add_path.items()))
+        fields.append(f"{prefix}_add_path={text}")
+    return fields, add_path
 
 
-def nlri(data, version, what):
-    """The prefixes of an NLRI field: length in bits, then the octets."""
+def nlri(data, version, what, add_path=False):
+    """The routes of an NLRI field, each (prefix, path identifier): length
+    in bits, then the octets; with `add_path` four octets of path
+    identifier come first (RFC 7911 §3), without it the identifier is
+    None."""
     size = 4 if version == 4 else 16
     out = []
     while data:
+        path_id = None
+        if add_path:
+            need(data, 4, what)
+            (path_id,) = struct.unpack("!I", data[:4])
+            data = data[4:]
+        need(data, 1, what)
         bits = data[0]
         octets = (bits + 7) // 8
         if bits > size * 8:
             raise Malformed(f"prefix_length_of_{what}")
         need(data, 1 + octets, what)
         raw = data[1 : 1 + octets] + bytes(size - octets)
-        out.append(ipaddress.ip_network((raw, bits), strict=False))
+        out.append((ipaddress.ip_network((raw, bits), strict=False), path_id))
         data = data[1 + octets :]
     return out
 
 
-def update_fields(pdu):
-    """What an UPDATE says, read with 4-octet AS numbers and no ADD-PATH:
-    (announced, withdrawn, as_path, next_hop, eor)."""
+def update_fields(pdu, add_path=frozenset()):
+    """What an UPDATE says, read with 4-octet AS numbers and with path
+    identifiers in the families of `add_path`: (announced, withdrawn,
+    as_path, next_hop, eor)."""
     if pdu[18] != 2:
         raise Malformed(f"route_monitoring_pdu_is_type_{pdu[18]}")
     body = pdu[BGP_HEADER:]
     need(body, 2, "update")
     (wlen,) = struct.unpack("!H", body[:2])
     need(body, 2 + wlen + 2, "update")
-    withdrawn = nlri(body[2 : 2 + wlen], 4, "withdrawn_routes")
+    v4_ids = (1, 1) in add_path
+    withdrawn = nlri(body[2 : 2 + wlen], 4, "withdrawn_routes", v4_ids)
     (alen,) = struct.unpack("!H", body[2 + wlen : 4 + wlen])
     need(body, 4 + wlen + alen, "update")
     attrs = body[4 + wlen : 4 + wlen + alen]
-    announced = nlri(body[4 + wlen + alen :], 4, "nlri")
+    announced = nlri(body[4 + wlen + alen :], 4, "nlri", v4_ids)
     as_path, next_hop, eor = None, None, None
     if wlen == 0 and alen == 0 and not announced:
         eor = "ipv4"
@@ -263,13 +314,15 @@ def update_fields(pdu):
                 next_hop = ipaddress.IPv4Address(nh)
             else:
                 raise Malformed(f"mp_reach_next_hop_of_{nh_len}_octets")
-            announced += nlri(value[4 + nh_len + 1 :], 4 if afi == 1 else 6, "mp_reach")
+            ids = (afi, safi) in add_path
+            announced += nlri(value[4 + nh_len + 1 :], 4 if afi == 1 else 6, "mp_reach", ids)
         elif code == 15:  # MP_UNREACH_NLRI
             need(value, 3, "mp_unreach")
             afi, safi = struct.unpack("!HB", value[:3])
             if safi != 1 or afi not in (1, 2):
                 raise Malformed(f"mp_unreach_of_{afi}/{safi}")
-            gone = nlri(value[3:], 4 if afi == 1 else 6, "mp_unreach")
+            ids = (afi, safi) in add_path
+            gone = nlri(value[3:], 4 if afi == 1 else 6, "mp_unreach", ids)
             if gone:
                 withdrawn += gone
             elif alen == head + length and not announced:
@@ -277,19 +330,53 @@ def update_fields(pdu):
     return announced, withdrawn, as_path, next_hop, eor
 
 
-def prefix_key(prefix):
-    return (prefix.version, int(prefix.network_address), prefix.prefixlen)
+def route_key(route):
+    prefix, path_id = route
+    return (prefix.version, int(prefix.network_address), prefix.prefixlen, path_id or 0)
 
 
-def table_of(body):
-    """The name of the table a per-peer header speaks of."""
+def route_text(route):
+    prefix, path_id = route
+    return str(prefix) if path_id is None else f"{prefix}#{path_id}"
+
+
+def route_words(key, routes):
+    """`key=<prefixes>`, and `path_id=<identifiers>` when they have any."""
+    words = [f"{key}=" + ",".join(str(prefix) for prefix, _ in routes)]
+    if any(path_id is not None for _, path_id in routes):
+        words.append("path_id=" + ",".join(str(path_id) for _, path_id in routes))
+    return words
+
+
+def peer_of(body):
+    """Whose RIBs a per-peer header speaks of: `loc_rib`, or the address
+    of the neighbor."""
     return "loc_rib" if body[0] == 3 else str(per_peer(body)[0][0]).split("=", 1)[1]
 
 
-def describe(typ, body):
+def table_of(body):
+    """The name of the table a Route Monitoring message speaks of: the
+    Loc-RIB, or one of the two RIBs of a neighbor."""
+    peer = peer_of(body)
+    if peer == "loc_rib":
+        return peer
+    return f"{peer}/post" if body[1] & 0x40 else f"{peer}/pre"
+
+
+def negotiated_add_path(sent, received):
+    """The families the neighbor's UPDATEs carry path identifiers in: the
+    neighbor (whose OPEN was `received`) offers to send them, and the
+    router (whose OPEN was `sent`) to receive them."""
+    return frozenset(
+        family for family, mode in received.items() if mode & 2 and sent.get(family, 0) & 1
+    )
+
+
+def describe(typ, body, add_path_of=lambda peer: frozenset()):
     """The words of one message, and what it does to the station's tables:
-    None, ("reset", table), or ("update", table, announced, withdrawn,
-    as_path, next_hop, eor)."""
+    None, ("reset", peer, add_path), or ("update", table, announced,
+    withdrawn, as_path, next_hop, eor). `add_path_of` says which families
+    of a peer's UPDATEs carry path identifiers."""
     name = TYPES.get(typ, f"unknown_{typ}")
     fields = [f"type={name}"]
     action = None
@@ -322,11 +409,12 @@ def describe(typ, body):
         ]
         sent, rest = bgp_pdu(rest[20:], "sent_open")
         received, rest = bgp_pdu(rest, "received_open")
-        fields += open_fields(sent, "sent")
-        fields += open_fields(received, "rcvd")
+        sent_fields, sent_add_path = open_fields(sent, "sent")
+        rcvd_fields, rcvd_add_path = open_fields(received, "rcvd")
+        fields += sent_fields + rcvd_fields
         for t, value in tlvs(rest, "peer_up_tlv"):
             fields.append(f"tlv_{t}={word(value.decode('utf-8', 'replace'))}")
-        action = ("reset", table_of(body))
+        action = ("reset", peer_of(body), negotiated_add_path(sent_add_path, rcvd_add_path))
     elif typ == 2:  # Peer Down
         peer, _flags, rest = per_peer(body)
         fields += peer
@@ -346,20 +434,21 @@ def describe(typ, body):
         elif reason == 6:  # RFC 9069 §5.3: the Loc-RIB, with its TLVs
             for t, value in tlvs(data, "peer_down_tlv"):
                 fields.append(f"tlv_{t}={word(value.decode('utf-8', 'replace'))}")
-        action = ("reset", table_of(body))
+        action = ("reset", peer_of(body), frozenset())
     elif typ == 0:  # Route Monitoring
-        peer, _flags, rest = per_peer(body)
+        peer, _flags, rest = per_peer(body, view=True)
         fields += peer
         pdu, extra = bgp_pdu(rest, "update")
         if extra:
             raise Malformed("octets_after_the_update")
-        announced, withdrawn, as_path, next_hop, eor = update_fields(pdu)
+        add_path = add_path_of(peer_of(body))
+        announced, withdrawn, as_path, next_hop, eor = update_fields(pdu, add_path)
         if announced:
-            fields.append("announce=" + ",".join(str(p) for p in announced))
+            fields += route_words("announce", announced)
             fields.append(f"as_path={as_path if as_path is not None else 'none'}")
             fields.append(f"next_hop={next_hop if next_hop is not None else 'none'}")
         if withdrawn:
-            fields.append("withdraw=" + ",".join(str(p) for p in withdrawn))
+            fields += route_words("withdraw", withdrawn)
         if eor:
             fields.append(f"eor={eor}")
         if not (announced or withdrawn or eor):
@@ -387,8 +476,11 @@ class Station:
         self.log_id = (stat.st_dev, stat.st_ino)
         self.lock = threading.Lock()
         self.conns = {}
-        # (conn, table) -> ({prefix: (as_path, next_hop)}, {family of an EoR})
+        # (conn, table) -> ({(prefix, path id): (as_path, next_hop)},
+        #                    {family of an EoR})
         self.tables = {}
+        # (conn, peer) -> the families its UPDATEs carry path identifiers in
+        self.add_path = {}
         self.rib_path = log_path + ".rib"
         # There from the start, and empty: a step may read it before the
         # first route arrives.
@@ -412,32 +504,43 @@ class Station:
             if action is not None:
                 self.apply(conn_id, action)
 
+    def describe(self, conn_id, typ, body):
+        """`describe`, reading a neighbor's UPDATEs as its Peer Up says."""
+        with self.lock:
+            add_path = {peer: fams for (conn, peer), fams in self.add_path.items() if conn == conn_id}
+        return describe(typ, body, lambda peer: add_path.get(peer, frozenset()))
+
     def apply(self, conn_id, action):
         """Do to the tables what a message says, and write them out."""
-        key = (conn_id, action[1])
         if action[0] == "reset":
-            if self.tables.pop(key, None) is None:
+            _, peer, add_path = action
+            self.add_path[(conn_id, peer)] = add_path
+            names = [peer] if peer == "loc_rib" else [f"{peer}/pre", f"{peer}/post"]
+            dropped = [self.tables.pop((conn_id, name), None) for name in names]
+            if all(table is None for table in dropped):
                 return
         else:
-            _, _, announced, withdrawn, as_path, next_hop, eor = action
-            routes, eors = self.tables.setdefault(key, ({}, set()))
-            for prefix in withdrawn:
-                routes.pop(prefix, None)
-            for prefix in announced:
-                routes[prefix] = (as_path, next_hop)
+            _, table, announced, withdrawn, as_path, next_hop, eor = action
+            routes, eors = self.tables.setdefault((conn_id, table), ({}, set()))
+            for route in withdrawn:
+                routes.pop(route, None)
+            for route in announced:
+                routes[route] = (as_path, next_hop)
             if eor:
                 eors.add(eor)
         lines = []
         for (conn, table), (routes, eors) in sorted(self.tables.items()):
             head = f"conn={conn} table={table}"
-            prefixes = sorted(routes, key=prefix_key)
+            held = sorted(routes, key=route_key)
             lines.append(
-                f"{head} routes={len(prefixes)} eor={','.join(sorted(eors)) or 'none'} "
-                f"prefixes={','.join(str(p) for p in prefixes) or 'none'}"
+                f"{head} routes={len(held)} eor={','.join(sorted(eors)) or 'none'} "
+                f"prefixes={','.join(route_text(r) for r in held) or 'none'}"
             )
-            for prefix in prefixes:
-                as_path, next_hop = routes[prefix]
-                lines.append(f"{head} route={prefix} as_path={as_path} next_hop={next_hop}")
+            for route in held:
+                as_path, next_hop = routes[route]
+                prefix, path_id = route
+                ident = "" if path_id is None else f" path_id={path_id}"
+                lines.append(f"{head} route={prefix}{ident} as_path={as_path} next_hop={next_hop}")
         # Whole or not at all: a step reads it while it changes.
         tmp = self.rib_path + ".tmp"
         with open(tmp, "w") as f:
@@ -457,7 +560,7 @@ class Station:
                     if len(buf) < length:
                         break
                     body, buf = buf[COMMON_HEADER:length], buf[length:]
-                    self.write(conn_id, *describe(typ, body))
+                    self.write(conn_id, *self.describe(conn_id, typ, body))
                 chunk = sock.recv(65536)
                 if not chunk:
                     if buf:

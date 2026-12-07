@@ -1,0 +1,66 @@
+# z1 runs with shard workers (the feature starts it with 4): the IPv4
+# routes of its neighbors are held by the workers, and the main task
+# mirrors what they accept. The policy is the one of @bgp_bmp_adj_rib_in:
+# one prefix denied, one with an AS put in front of its path.
+prefix-set:
+- name: Z2-DENIED
+  prefixes:
+  - prefix: 10.2.2.0/24
+- name: Z2-PREPENDED
+  prefixes:
+  - prefix: 10.2.3.0/24
+policy:
+- name: FROM-Z2
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: Z2-DENIED
+  - number: 20
+    action: permit
+    match:
+      prefix-set: Z2-PREPENDED
+    set:
+      as-path-prepend:
+        asn: 65099
+  - number: 30
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    hostname: z1
+    tracing:
+      bmp: null
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          in: FROM-Z2
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    bmp:
+      target:
+      # The station is shown both RIBs of both families. With shard
+      # workers, what was received of IPv4 is the one that is not sent.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        afi-safi:
+        - name: ipv4
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+        - name: ipv6
+          adj-rib-in-pre: null
+          adj-rib-in-post: null

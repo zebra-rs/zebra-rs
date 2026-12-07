@@ -1,0 +1,21 @@
+router:
+  bgp:
+    global:
+      as: 65003
+      router-id: 3.3.3.3
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        add-path: send
+      enabled: true
+      remote-as: 65001
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.3.1.0/24
