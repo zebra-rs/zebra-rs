@@ -8,6 +8,7 @@ members = [
   "vtypam",
   "crates/bgp-packet",
   "crates/bgp-macros",
+  "crates/bmp-packet",
   "crates/packet-utils",
   "crates/isis-packet",
   "crates/isis-macros",
