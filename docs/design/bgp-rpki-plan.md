@@ -555,12 +555,17 @@ As built in PR 3, which differs in four places:
   the RTR client (PR 5), where a change that covers the full table is
   routine.
 
-The range scan also reaches a prefix a neighbor sent with host bits set
-(`10.0.0.1/24`): the NLRI parser does not mask them, the Adj-RIB-In
-keeps the row under the address as sent, and that key lies in the range
-of every prefix its network is inside. A key in the range whose network
-is outside (`10.0.0.1/8` under `10.0.0.0/16`) is looked at too; no VRP
-of its prefix changed and its state comes out as it was.
+The range scan does not need a key to have its host bits clear. The
+Adj-RIB-In keeps a row under the prefix as it is given, and `ipnet`
+orders by the address as stored, so a row whose key has bits set after
+its length (`10.0.0.129/25`) lies in the range of every prefix its
+network is inside, and is found. A key in the range whose network is
+outside (`10.0.0.129/8` under `10.0.0.0/16`) is looked at too; no VRP
+of its prefix changed and its state comes out as it was. When this was
+built a neighbor could make such a row: the NLRI parser kept the
+trailing bits of a received prefix, which only a length that is not a
+multiple of eight has (`19 0a 00 00 81` for `10.0.0.128/25`). Clearing
+them is its own change (#2779).
 
 IPv6 rows of a neighbor whose session is down (kept through a graceful
 restart) are not received again — the receive path reads the live

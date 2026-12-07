@@ -102,8 +102,8 @@ pub trait Covering: Ord + Copy {
     /// `ipnet` orders prefixes by address and then by length, so every
     /// prefix inside `self` has a key from `self` itself (its network
     /// address, its length) up to the host route of its last address —
-    /// also one a neighbor sent with host bits set, which is kept under
-    /// the address as sent. The only other keys between the two are of
+    /// also one whose key has bits set after its length, which the table
+    /// keeps as it is given. The only other keys between the two are of
     /// such prefixes too: one whose network lies outside `self`.
     fn span(&self) -> (Self, Self);
     fn net(&self) -> IpNet;
@@ -139,9 +139,10 @@ impl Covering for Ipv6Net {
 /// Returns each row whose state changed, as it is now.
 ///
 /// No prefix of `within` lies inside another (the RPKI task sees to it),
-/// so no row is looked at twice. A row sent with host bits may be looked
-/// at without being inside any of them ([`Covering::span`]); no VRP of
-/// its prefix changed, and its state comes out as it was.
+/// so no row is looked at twice. A row whose key has bits set after its
+/// length may be looked at without being inside any of them
+/// ([`Covering::span`]); no VRP of its prefix changed, and its state
+/// comes out as it was.
 pub fn revalidate<P: Covering>(
     view: &RpkiView,
     table: &mut AdjRibTable<In, P>,
@@ -573,11 +574,11 @@ mod tests {
         assert!(states(&table).iter().all(|s| s.2 == RpkiState::NotFound));
     }
 
-    /// A neighbor can send a prefix with host bits set, and it is kept
-    /// under the address as sent. Such a key is one of the prefixes
-    /// inside Q under another spelling, and is found; or it lies between
-    /// their keys without being one of them, and its state does not
-    /// change. Neither ends the scan early.
+    /// A key can have bits set after its length: the table keeps a
+    /// prefix as it is given. Such a key is one of the prefixes inside Q
+    /// under another spelling, and is found; or it lies between their
+    /// keys without being one of them, and its state does not change.
+    /// Neither ends the scan early.
     #[test]
     fn revalidate_finds_a_row_whose_key_has_host_bits() {
         let (db, view) = view(&[]);
