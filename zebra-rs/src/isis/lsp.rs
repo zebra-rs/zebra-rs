@@ -2220,7 +2220,13 @@ pub fn csnp_generate(link: &LinkTop, level: Level) -> Vec<IsisCsnp> {
     let mut csnps: Vec<IsisCsnp> = vec![];
     let mut tlvs = IsisTlvLspEntries::default();
 
-    let mut start: Option<IsisLspId> = Some(IsisLspId::start());
+    // The range of each CSNP: the first starts at the first LSP ID
+    // there is, each one after it where the one before ended, and the
+    // last ends at the last LSP ID there is. A receiver sends every LSP
+    // it holds in a CSNP's range that the CSNP does not list (ISO 10589
+    // 7.3.15.2 c), so an LSP ID no CSNP of the set has in its range is
+    // an LSP this router is never sent.
+    let mut start = IsisLspId::start();
 
     let mut entry_size = 0;
     for (_lsp_id, lsa) in link.lsdb.get(&level).iter() {
@@ -2233,9 +2239,6 @@ pub fn csnp_generate(link: &LinkTop, level: Level) -> Vec<IsisCsnp> {
         {
             continue;
         }
-        if start.is_none() {
-            start = Some(lsa.lsp.lsp_id);
-        }
         let entry = IsisLspEntry::from_lsp(&lsa.lsp);
         tlvs.entries.push(entry);
 
@@ -2243,19 +2246,20 @@ pub fn csnp_generate(link: &LinkTop, level: Level) -> Vec<IsisCsnp> {
         if entry_size == entry_size_max {
             let mut csnp_tlvs: Vec<IsisTlv> = vec![tlvs.clone().into()];
             auth::append_auth_tlv(&mut csnp_tlvs, resolved.as_ref());
+            let end = lsa.lsp.lsp_id;
             let csnp = IsisCsnp {
                 pdu_len: 0,
                 source_id,
                 source_id_circuit: 0,
-                start: start.unwrap_or(IsisLspId::start()),
-                end: lsa.lsp.lsp_id,
+                start,
+                end,
                 tlvs: csnp_tlvs,
             };
             csnps.push(csnp);
 
             tlvs.entries.clear();
             entry_size = 0;
-            start = None;
+            start = lsp_id_after(&end).unwrap_or(end);
         }
     }
     if !tlvs.entries.is_empty() {
@@ -2265,14 +2269,27 @@ pub fn csnp_generate(link: &LinkTop, level: Level) -> Vec<IsisCsnp> {
             pdu_len: 0,
             source_id,
             source_id_circuit: 0,
-            start: start.unwrap_or(IsisLspId::start()),
+            start,
             end: IsisLspId::end(),
             tlvs: csnp_tlvs,
         };
         csnps.push(csnp);
+    } else if let Some(last) = csnps.last_mut() {
+        // The database filled the last CSNP to its last entry.
+        last.end = IsisLspId::end();
     }
 
     csnps
+}
+
+/// The LSP ID that follows this one in the order a database and the
+/// range of a CSNP run in. There is none after the last.
+fn lsp_id_after(lsp_id: &IsisLspId) -> Option<IsisLspId> {
+    u64::from_be_bytes(lsp_id.id)
+        .checked_add(1)
+        .map(|next| IsisLspId {
+            id: next.to_be_bytes(),
+        })
 }
 
 /// Per-level auth config for SNPs and LSPs. RFC 5304 §3 pins L1

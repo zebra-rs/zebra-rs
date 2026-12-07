@@ -1,0 +1,20 @@
+# s2 — the neighbor the CSNPs are sent from.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.98.2/32
+- if-name: s2-s1
+  ipv4:
+    address: 192.168.98.2/24
+router:
+  isis:
+    net: 49.0098.0000.0000.0002.00
+    hostname: s2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: s2-s1
+      ipv4:
+        enabled: true

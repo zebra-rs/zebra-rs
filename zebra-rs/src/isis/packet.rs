@@ -936,8 +936,10 @@ pub fn csnp_recv(link: &mut LinkTop, level: Level, pdu: IsisCsnp) {
     if link.state.adj.get(&level).is_none() {
         return;
     }
+    if !snp_from_an_adjacency(link, level, &pdu.source_id) {
+        return;
+    }
 
-    // TODO: Need to check CSNP's LSP ID start and end.
     let mut lsdb: BTreeMap<IsisLspId, u32> = BTreeMap::new();
     for (_, lsa) in link.lsdb.get(&level).iter() {
         lsdb.insert(lsa.lsp.lsp_id, lsa.lsp.seq_number);
@@ -1015,8 +1017,14 @@ pub fn csnp_recv(link: &mut LinkTop, level: Level, pdu: IsisCsnp) {
     // sequence number or zero Remaining Lifetime) with LSPIDs within the range
     // specified for the CSNP by the Start LSPID and End LSPID fields, which
     // were not mentioned in the Complete Sequence Numbers PDU
+    //
+    // A CSNP speaks for its range only. A database that does not fit one
+    // CSNP comes as a set of them, each with a part of it, and an LSP
+    // outside a CSNP's range is one that another CSNP of the set lists,
+    // not one the neighbour lacks. Both bounds are in the range, and a
+    // range that ends before it starts has nothing in it.
     for (lsp_id, seq_number) in lsdb.iter() {
-        if *seq_number != 0 {
+        if *seq_number != 0 && pdu.start <= *lsp_id && *lsp_id <= pdu.end {
             flood::srm_set(link, level, lsp_id);
         }
     }
@@ -1085,6 +1093,9 @@ pub fn psnp_recv(link: &mut LinkTop, level: Level, pdu: IsisPsnp) {
 
     // Adjacency check.
     if link.state.adj.get(&level).is_none() {
+        return;
+    }
+    if !snp_from_an_adjacency(link, level, &pdu.source_id) {
         return;
     }
 
@@ -1160,6 +1171,25 @@ pub fn psnp_recv(link: &mut LinkTop, level: Level, pdu: IsisPsnp) {
             }
         }
     }
+}
+
+/// Whether a sequence numbers PDU, complete or partial, received on
+/// this circuit is to be taken: ISO 10589 7.3.15.2 takes it from a
+/// system the circuit has an adjacency with at that level, in state Up.
+///
+/// The PDU names its sender, and the neighbours of a circuit are kept
+/// under the system ID their Hellos come from, on a LAN and on a
+/// point-to-point circuit alike. A sequence numbers PDU is acted on at
+/// once: an LSP it reports as older, or a CSNP does not list, is sent.
+/// Taken from anyone, a CSNP that lists nothing has the whole database
+/// sent by a system this router has no adjacency with, and a PSNP on a
+/// point-to-point circuit acknowledges an LSP the neighbour never got.
+fn snp_from_an_adjacency(link: &LinkTop, level: Level, source_id: &IsisSysId) -> bool {
+    link.state
+        .nbrs
+        .get(&level)
+        .get(source_id)
+        .is_some_and(|nbr| nbr.state == NfsmState::Up)
 }
 
 /// Whether an LSP received on this circuit is to be taken: ISO 10589
@@ -2103,5 +2133,395 @@ mod lsp_recv_adjacency_tests {
             lsp_recv(&mut top, Level::L2, lsp(), Vec::new());
         }
         assert!(held(&isis));
+    }
+}
+
+#[cfg(test)]
+mod snp_recv_tests {
+    use super::*;
+    use crate::isis::Isis;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer, NetworkType};
+    use crate::isis::lsdb::Lsa;
+
+    const IFINDEX: u32 = 7;
+    const NONE: [u8; 0] = [];
+
+    fn sys(n: u8) -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        }
+    }
+
+    /// The LSP of router `n`.
+    fn id(n: u8) -> IsisLspId {
+        IsisLspId::new(sys(n), 0, 0)
+    }
+
+    /// An instance with one circuit of the given type. Router 2 is its
+    /// neighbour at Level 2, in the given state, and the circuit has its
+    /// adjacency registered and its flooding state, as it has when the
+    /// neighbour is Up on a point-to-point circuit or the DIS is known
+    /// on a LAN. On a LAN this router is the DIS: a DIS is who takes a
+    /// PSNP there.
+    fn isis_with_neighbor(network_type: NetworkType, state: NfsmState) -> Isis {
+        let mut isis = fresh_isis();
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        let mut link = IsisLink {
+            ifindex: IFINDEX,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: netlink_packet_route::link::LinkFlags::empty(),
+            circuit_id: 0,
+            config: LinkConfig {
+                network_type: Some(network_type),
+                ..Default::default()
+            },
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        };
+        link.state.mtu = 1500;
+        let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, network_type, sys(2), None);
+        nbr.state = state;
+        link.state.nbrs.get_mut(&Level::L2).insert(sys(2), nbr);
+        *link.state.adj.get_mut(&Level::L2) = Some((IsisNeighborId::from_sys_id(&sys(2), 0), None));
+        if network_type == NetworkType::Lan {
+            *link.state.dis_status.get_mut(&Level::L2) = DisStatus::Myself;
+        }
+        isis.links.insert(IFINDEX, link);
+        isis.lsdb.get_mut(&Level::L2).adj_set(IFINDEX);
+        isis
+    }
+
+    /// The database holds version `seq_number` of the LSP of router `n`.
+    fn hold(isis: &mut Isis, n: u8, seq_number: u32) {
+        let lsa = Lsa::new(IsisLsp {
+            lsp_id: id(n),
+            hold_time: 1200,
+            seq_number,
+            checksum: 0x1111,
+            ..Default::default()
+        });
+        isis.lsdb.get_mut(&Level::L2).map.insert(id(n), lsa);
+    }
+
+    fn entries(listed: &[(u8, u32)]) -> Vec<IsisTlv> {
+        let entries = listed
+            .iter()
+            .map(|(n, seq_number)| IsisLspEntry {
+                lsp_id: id(*n),
+                hold_time: 1200,
+                seq_number: *seq_number,
+                checksum: 0x1111,
+            })
+            .collect();
+        vec![IsisTlvLspEntries { entries }.into()]
+    }
+
+    /// A CSNP of router `source` for the whole range of LSP IDs.
+    fn csnp(source: u8, listed: &[(u8, u32)]) -> IsisCsnp {
+        csnp_for(source, IsisLspId::start(), IsisLspId::end(), listed)
+    }
+
+    fn csnp_for(source: u8, start: IsisLspId, end: IsisLspId, listed: &[(u8, u32)]) -> IsisCsnp {
+        IsisCsnp {
+            pdu_len: 0,
+            source_id: sys(source),
+            source_id_circuit: 0,
+            start,
+            end,
+            tlvs: entries(listed),
+        }
+    }
+
+    fn psnp(source: u8, listed: &[(u8, u32)]) -> IsisPsnp {
+        IsisPsnp {
+            pdu_len: 0,
+            source_id: sys(source),
+            source_id_circuit: 0,
+            tlvs: entries(listed),
+        }
+    }
+
+    fn recv_csnp(isis: &mut Isis, level: Level, pdu: IsisCsnp) {
+        csnp_recv(&mut isis.link_top(IFINDEX).unwrap(), level, pdu);
+    }
+
+    fn recv_psnp(isis: &mut Isis, level: Level, pdu: IsisPsnp) {
+        psnp_recv(&mut isis.link_top(IFINDEX).unwrap(), level, pdu);
+    }
+
+    /// The routers whose LSP is to be sent on the circuit.
+    fn to_send(isis: &Isis) -> Vec<u8> {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&IFINDEX).unwrap();
+        flood.srm.0.keys().map(|lsp_id| lsp_id.id[5]).collect()
+    }
+
+    /// The routers whose LSP the next PSNP on the circuit lists.
+    fn to_report(isis: &Isis) -> Vec<u8> {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&IFINDEX).unwrap();
+        flood.ssn.0.keys().map(|lsp_id| lsp_id.id[5]).collect()
+    }
+
+    /// What a CSNP is for: the neighbour lists what it holds, and what
+    /// it does not list, or lists as older, it is sent.
+    #[tokio::test]
+    async fn a_csnp_from_a_neighbor_that_is_up_is_taken() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            for n in [3, 4, 5] {
+                hold(&mut isis, n, 5);
+            }
+            recv_csnp(&mut isis, Level::L2, csnp(2, &[(3, 5), (4, 4), (6, 1)]));
+            assert_eq!(to_send(&isis), [4, 5], "{network_type:?}");
+            assert_eq!(to_report(&isis), [6], "{network_type:?}");
+        }
+    }
+
+    /// A CSNP that names a system the circuit has no neighbour of does
+    /// nothing: no LSP is sent for it, and none is asked for.
+    #[tokio::test]
+    async fn a_csnp_from_a_system_that_is_no_neighbor_is_dropped() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            for n in [3, 4, 5] {
+                hold(&mut isis, n, 5);
+            }
+            recv_csnp(&mut isis, Level::L2, csnp(9, &[(3, 5), (4, 4), (6, 1)]));
+            assert_eq!(to_send(&isis), NONE, "{network_type:?}");
+            assert_eq!(to_report(&isis), NONE, "{network_type:?}");
+        }
+    }
+
+    /// The same for a CSNP in this router's own name, which is what one
+    /// of its own that comes back from the wire is.
+    #[tokio::test]
+    async fn a_csnp_in_this_routers_own_name_is_dropped() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        hold(&mut isis, 3, 5);
+        let own = isis.config.net.sys_id();
+        let mut pdu = csnp(2, &[]);
+        pdu.source_id = own;
+        recv_csnp(&mut isis, Level::L2, pdu);
+        assert_eq!(to_send(&isis), NONE);
+    }
+
+    /// A neighbour whose Hello has been seen and nothing more, or one
+    /// BFD holds down, is no adjacency.
+    #[tokio::test]
+    async fn a_csnp_from_a_neighbor_that_is_not_up_is_dropped() {
+        for state in [NfsmState::Down, NfsmState::Init] {
+            let mut isis = isis_with_neighbor(NetworkType::Lan, state);
+            hold(&mut isis, 3, 5);
+            recv_csnp(&mut isis, Level::L2, csnp(2, &[(6, 1)]));
+            assert_eq!(to_send(&isis), NONE, "{state:?}");
+            assert_eq!(to_report(&isis), NONE, "{state:?}");
+        }
+    }
+
+    /// Router 2 is a neighbour at Level 2. At Level 1 the circuit has an
+    /// adjacency with another router, and a CSNP of Level 1 in router
+    /// 2's name is no neighbour's.
+    #[tokio::test]
+    async fn a_csnp_is_taken_from_a_neighbor_of_its_own_level() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        {
+            let link = isis.links.get_mut(&IFINDEX).unwrap();
+            *link.state.adj.get_mut(&Level::L1) =
+                Some((IsisNeighborId::from_sys_id(&sys(8), 0), None));
+        }
+        isis.lsdb.get_mut(&Level::L1).adj_set(IFINDEX);
+        let lsa = Lsa::new(IsisLsp {
+            lsp_id: id(3),
+            hold_time: 1200,
+            seq_number: 5,
+            ..Default::default()
+        });
+        isis.lsdb.get_mut(&Level::L1).map.insert(id(3), lsa);
+
+        recv_csnp(&mut isis, Level::L1, csnp(2, &[]));
+        let flood = isis.lsdb.get(&Level::L1).adj.get(&IFINDEX).unwrap();
+        assert!(flood.srm.0.is_empty());
+    }
+
+    /// A CSNP speaks for its range: what this router holds outside it
+    /// is in another CSNP of the set. Both bounds are in the range.
+    #[tokio::test]
+    async fn a_csnp_has_only_what_is_in_its_range_sent() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        for n in 1..=7 {
+            hold(&mut isis, n, 5);
+        }
+        recv_csnp(&mut isis, Level::L2, csnp_for(2, id(2), id(6), &[(4, 5)]));
+        assert_eq!(to_send(&isis), [2, 3, 5, 6]);
+    }
+
+    /// An entry is acted on wherever it is: the range is for what the
+    /// CSNP does not list.
+    #[tokio::test]
+    async fn a_csnp_entry_is_acted_on_whatever_the_range() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        for n in 1..=7 {
+            hold(&mut isis, n, 5);
+        }
+        let pdu = csnp_for(2, id(3), id(4), &[(3, 5), (4, 5), (7, 4), (9, 1)]);
+        recv_csnp(&mut isis, Level::L2, pdu);
+        assert_eq!(to_send(&isis), [7]);
+        assert_eq!(to_report(&isis), [9]);
+    }
+
+    /// A range that ends before it starts has nothing in it.
+    #[tokio::test]
+    async fn a_csnp_whose_range_ends_before_it_starts_has_nothing_sent() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        for n in 1..=7 {
+            hold(&mut isis, n, 5);
+        }
+        recv_csnp(&mut isis, Level::L2, csnp_for(2, id(6), id(2), &[]));
+        assert_eq!(to_send(&isis), NONE);
+    }
+
+    /// A PSNP asks for an LSP, by reporting an older one, or
+    /// acknowledges one. From a neighbour that is Up it is taken, on a
+    /// LAN by the DIS.
+    #[tokio::test]
+    async fn a_psnp_from_a_neighbor_that_is_up_is_taken() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            hold(&mut isis, 3, 5);
+            recv_psnp(&mut isis, Level::L2, psnp(2, &[(3, 4), (6, 1)]));
+            assert_eq!(to_send(&isis), [3], "{network_type:?}");
+            assert_eq!(to_report(&isis), [6], "{network_type:?}");
+        }
+    }
+
+    /// A PSNP that names a system the circuit has no neighbour of, or a
+    /// neighbour that is not Up, does nothing. On a point-to-point
+    /// circuit that includes the acknowledgement: the LSP that was to
+    /// be sent is still to be sent.
+    #[tokio::test]
+    async fn a_psnp_from_a_system_that_is_no_neighbor_is_dropped() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            for (source, state) in [
+                (9, NfsmState::Up),
+                (2, NfsmState::Init),
+                (2, NfsmState::Down),
+            ] {
+                let what = format!("{network_type:?} from {source} {state:?}");
+                let mut isis = isis_with_neighbor(network_type, state);
+                hold(&mut isis, 3, 5);
+                hold(&mut isis, 4, 5);
+                flood::srm_set(&mut isis.link_top(IFINDEX).unwrap(), Level::L2, &id(4));
+
+                recv_psnp(
+                    &mut isis,
+                    Level::L2,
+                    psnp(source, &[(3, 4), (4, 5), (6, 1)]),
+                );
+                assert_eq!(to_send(&isis), [4], "{what}");
+                assert_eq!(to_report(&isis), NONE, "{what}");
+            }
+        }
+    }
+
+    /// The CSNPs this router sends for a database of `count` LSPs.
+    fn csnps_for_a_database_of(count: u8) -> (Isis, Vec<IsisCsnp>) {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        for n in 1..=count {
+            hold(&mut isis, n, 5);
+        }
+        let csnps = csnp_generate(&isis.link_top(IFINDEX).unwrap(), Level::L2);
+        (isis, csnps)
+    }
+
+    fn after(lsp_id: &IsisLspId) -> IsisLspId {
+        IsisLspId {
+            id: (u64::from_be_bytes(lsp_id.id) + 1).to_be_bytes(),
+        }
+    }
+
+    /// A database that does not fit one CSNP goes out as a set. The
+    /// ranges of the set leave no LSP ID out: the first starts at the
+    /// first there is, each starts where the one before ended, and the
+    /// last ends at the last there is. An LSP ID in no range is an LSP
+    /// the neighbour would never send this router.
+    #[tokio::test]
+    async fn the_csnps_of_a_set_cover_every_lsp_id() {
+        // One CSNP lists fifteen LSPs: a part of one, exactly one, one
+        // and a part, exactly two, two and a part.
+        for (count, pdus) in [(7, 1), (15, 1), (16, 2), (30, 2), (40, 3)] {
+            let (_isis, csnps) = csnps_for_a_database_of(count);
+            assert_eq!(csnps.len(), pdus, "{count} LSPs");
+            assert_eq!(csnps[0].start, IsisLspId::start(), "{count} LSPs");
+            assert_eq!(csnps[pdus - 1].end, IsisLspId::end(), "{count} LSPs");
+            for pair in csnps.windows(2) {
+                assert_eq!(pair[1].start, after(&pair[0].end), "{count} LSPs");
+            }
+            // Each lists what it holds in its own range, and all of it.
+            let mut listed = 0;
+            for pdu in &csnps {
+                for tlv in &pdu.tlvs {
+                    let IsisTlv::LspEntries(tlv) = tlv else {
+                        continue;
+                    };
+                    for entry in &tlv.entries {
+                        assert!(pdu.start <= entry.lsp_id && entry.lsp_id <= pdu.end);
+                        listed += 1;
+                    }
+                }
+            }
+            assert_eq!(listed, count as usize, "{count} LSPs");
+        }
+    }
+
+    /// Two routers with the same database: the CSNPs of one have the
+    /// other send nothing, however many CSNPs the database takes.
+    #[tokio::test]
+    async fn the_csnps_of_a_neighbor_with_the_same_database_have_nothing_sent() {
+        for count in [7, 15, 16, 30, 40] {
+            let (mut isis, csnps) = csnps_for_a_database_of(count);
+            for mut pdu in csnps {
+                pdu.source_id = sys(2);
+                recv_csnp(&mut isis, Level::L2, pdu);
+            }
+            assert_eq!(to_send(&isis), NONE, "{count} LSPs");
+            assert_eq!(to_report(&isis), NONE, "{count} LSPs");
+        }
+    }
+
+    /// An LSP the neighbour does not hold is sent once the set has been
+    /// taken, wherever its ID falls: before the first the neighbour
+    /// holds, between two CSNPs of the set, after the last.
+    #[tokio::test]
+    async fn the_csnps_of_a_neighbor_have_what_it_does_not_hold_sent() {
+        // The neighbour holds the LSPs of routers 10, 20 .. 250 only.
+        let mut neighbor = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        for n in (10..=250).step_by(10) {
+            hold(&mut neighbor, n, 5);
+        }
+        let csnps = csnp_generate(&neighbor.link_top(IFINDEX).unwrap(), Level::L2);
+        assert_eq!(csnps.len(), 2);
+
+        // This router holds those, and one before, one between the two
+        // CSNPs, one after.
+        let between = (csnps[0].end.id[5] + 5, csnps[1].start.id[5]);
+        assert_eq!(
+            between,
+            (155, 150),
+            "150 ends the first, 160 is the next listed"
+        );
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        for n in (10..=250).step_by(10) {
+            hold(&mut isis, n, 5);
+        }
+        for n in [5, 155, 255] {
+            hold(&mut isis, n, 5);
+        }
+        for mut pdu in csnps {
+            pdu.source_id = sys(2);
+            recv_csnp(&mut isis, Level::L2, pdu);
+        }
+        assert_eq!(to_send(&isis), [5, 155, 255]);
     }
 }
