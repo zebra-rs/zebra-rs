@@ -45,6 +45,33 @@ fn hexdump(data: &[u8]) {
     }
 }
 
+/// The IS-IS PDU of a frame the socket filter has let through.
+///
+/// The filter (`ISIS_BPF_FILTER`) has two arms, and they pass two
+/// shapes of frame:
+///
+/// - on an Ethernet-like link the PDU follows the three octets of the
+///   802.2 LLC header, `FE FE 03`;
+/// - on a GRE tunnel OSI is carried under protocol type 0x00FE with no
+///   LLC header at all (RFC 1701): the frame *is* the PDU, and begins
+///   with the IS-IS discriminator 0x83.
+///
+/// A bare PDU cannot begin with `FE FE`, so the first two octets tell
+/// the two apart, as they do in the filter. Taking three octets off
+/// every frame misread every PDU of the second shape, and panicked on a
+/// frame of two octets, of which the filter asks no more than a first
+/// octet of 0x83: one such frame ended the link's read task. The kernel
+/// delivers one on a tunnel whose GRE header is twelve octets or more
+/// (a key and a checksum, say); with a shorter header its GRE demux
+/// wants more payload than that.
+fn pdu(frame: &[u8]) -> &[u8] {
+    if frame.len() >= LLC_HDR.len() && frame[..2] == LLC_HDR[..2] {
+        &frame[LLC_HDR.len()..]
+    } else {
+        frame
+    }
+}
+
 pub async fn read_packet(sock: Arc<AsyncFd<Socket>>, tx: UnboundedSender<Message>) {
     let mut buf = [0u8; 1024 * 16];
     let mut iov = [IoSliceMut::new(&mut buf)];
@@ -66,24 +93,25 @@ pub async fn read_packet(sock: Arc<AsyncFd<Socket>>, tx: UnboundedSender<Message
                 let Some(input) = msg.iovs().next() else {
                     return Err(ErrorKind::UnexpectedEof.into());
                 };
-                let Ok(mut packet) = isis_packet::parse(&input[3..]) else {
+                let input = pdu(input);
+                let Ok(mut packet) = isis_packet::parse(input) else {
                     isis_info!(
                         "Error Packet parse on {} len {}",
                         addr.ifindex(),
                         input.len(),
                     );
-                    hexdump(&input[3..]);
+                    hexdump(input);
                     return Err(ErrorKind::UnexpectedEof.into());
                 };
 
-                if packet.1.pdu_type.is_lsp() && !isis_packet::is_valid_checksum(&input[3..]) {
+                if packet.1.pdu_type.is_lsp() && !isis_packet::is_valid_checksum(input) {
                     return Err(ErrorKind::UnexpectedEof.into());
                 }
                 // Always preserve the raw PDU bytes — the auth-verify
                 // path reads them to recompute HMAC against the exact
                 // byte sequence the peer signed, and the existing LSP
                 // install path needs them too.
-                packet.1.bytes = input[3..].to_vec();
+                packet.1.bytes = input.to_vec();
 
                 let mac = addr.addr().map(MacAddr::from);
 
@@ -182,6 +210,40 @@ pub async fn write_packet(sock: Arc<AsyncFd<Socket>>, mut rx: UnboundedReceiver<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A P2P Hello's first octets: the discriminator, the length of the
+    /// fixed header, the version, the ID length and the PDU type.
+    const HELLO: [u8; 5] = [0x83, 20, 1, 0, 17];
+
+    /// On an Ethernet-like link the frame is the LLC header and the
+    /// PDU, and the PDU is what follows the three octets.
+    #[test]
+    fn the_pdu_of_an_llc_frame_follows_the_llc_header() {
+        let frame = [&LLC_HDR[..], &HELLO[..]].concat();
+        assert_eq!(pdu(&frame), &HELLO[..]);
+        // The LLC header and nothing after it is an empty PDU.
+        assert_eq!(pdu(&LLC_HDR), &[] as &[u8]);
+    }
+
+    /// On a GRE tunnel there is no LLC header: the frame is the PDU,
+    /// first octet 0x83. Three octets off it left the parser an ID
+    /// length where the discriminator is, and no PDU ever parsed.
+    #[test]
+    fn a_frame_with_no_llc_header_is_the_pdu() {
+        assert_eq!(pdu(&HELLO), &HELLO[..]);
+    }
+
+    /// The filter's GRE arm asks for a first octet of 0x83 and no more,
+    /// so a frame can be shorter than an LLC header. It is taken as it
+    /// is, for the parser to refuse: `&frame[3..]` of two octets was a
+    /// panic in the read task.
+    #[test]
+    fn a_frame_shorter_than_an_llc_header_is_taken_whole() {
+        for frame in [&[0x83, 0x1b][..], &[0x83], &[], &[0xFE, 0xFE], &[0xFE]] {
+            assert_eq!(pdu(frame), frame, "{frame:02x?}");
+            assert!(isis_packet::parse(pdu(frame)).is_err(), "{frame:02x?}");
+        }
+    }
 
     /// Frames up to the 802.3 maximum state their own payload length —
     /// the unpadded PDUs and every Hello on a standard 1500-byte link.
