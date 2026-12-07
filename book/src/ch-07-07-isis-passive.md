@@ -66,7 +66,8 @@ What `passive` changes, and what it does not:
 
 Toggling `passive` bounces the circuit: an adjacency that had formed
 while it was active is torn down, the self-LSP is re-originated, and SPF
-is re-run.
+is re-run. A [BFD](ch-07-03-isis-bfd.md) session held for that adjacency
+is released when the interface becomes passive.
 
 ## Loopbacks are implicitly passive
 
