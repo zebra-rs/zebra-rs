@@ -28,7 +28,7 @@ use bgp_packet::{AS_TRANS, Afi, BGP_HEADER_LEN, BgpCap, BgpHeader, BgpType, Open
 use bmp_packet::{BgpPdu, PeerDown, PeerDownReason, PeerDownTlv, PeerUpTlv, PerPeerHeader};
 use bytes::BytesMut;
 use ipnet::IpNet;
-use prefix_trie::Prefix;
+use prefix_trie::{Prefix, PrefixMap};
 
 use crate::bgp::route::{BgpRib, LocalRibTable};
 
@@ -197,11 +197,32 @@ pub fn rows_after<P>(
 where
     P: Prefix + Copy,
 {
+    entries_after(&table.1, after, max)
+}
+
+/// [`rows_after`] for the candidate paths of `table`: up to `max`
+/// prefixes that follow `after`, each with every path it has, whoever
+/// each is from.
+pub fn candidates_after<P>(
+    table: &LocalRibTable<P>,
+    after: Option<P>,
+    max: usize,
+) -> (Vec<(P, &Vec<BgpRib>)>, bool)
+where
+    P: Prefix + Copy,
+{
+    entries_after(&table.0, after, max)
+}
+
+fn entries_after<P, T>(map: &PrefixMap<P, T>, after: Option<P>, max: usize) -> (Vec<(P, &T)>, bool)
+where
+    P: Prefix + Copy,
+{
     let mut iter = match after {
-        Some(after) => table.1.iter_from(&after, false),
-        None => table.1.iter(),
+        Some(after) => map.iter_from(&after, false),
+        None => map.iter(),
     };
-    let rows: Vec<(P, &BgpRib)> = iter.by_ref().take(max).collect();
+    let rows: Vec<(P, &T)> = iter.by_ref().take(max).collect();
     let done = rows.len() < max || iter.next().is_none();
     (rows, done)
 }

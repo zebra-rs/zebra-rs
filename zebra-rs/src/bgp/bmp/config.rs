@@ -15,6 +15,7 @@ use bgp_packet::{Afi, AfiSafi, Safi};
 use crate::bgp::inst::Bgp;
 use crate::config::{Args, ConfigOp};
 
+use super::event::PeerFamilies;
 use super::target::{SysInfo, TargetHandle};
 
 /// RFC 7854 §3.2 suggests these two.
@@ -55,12 +56,60 @@ impl BmpFamily {
     }
 }
 
+/// A RIB of a family that a target can be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BmpView {
+    /// `adj-rib-in-pre`: what each neighbor sent (RFC 7854 §5).
+    PrePolicy,
+    /// `adj-rib-in-post`: what inbound policy left of it.
+    PostPolicy,
+    /// `loc-rib`: the path selected for each prefix (RFC 9069).
+    LocRib,
+}
+
+impl BmpView {
+    pub const ALL: [BmpView; 3] = [BmpView::PrePolicy, BmpView::PostPolicy, BmpView::LocRib];
+
+    /// The name the view has in the configuration.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BmpView::PrePolicy => "adj-rib-in-pre",
+            BmpView::PostPolicy => "adj-rib-in-post",
+            BmpView::LocRib => "loc-rib",
+        }
+    }
+}
+
 /// What of one family a target is shown. A flag per RIB; a family with
 /// none set is not monitored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct BmpViews {
-    /// `loc-rib`: the path selected for each prefix (RFC 9069).
+    pub adj_rib_in_pre: bool,
+    pub adj_rib_in_post: bool,
     pub loc_rib: bool,
+}
+
+impl BmpViews {
+    pub fn has(self, view: BmpView) -> bool {
+        match view {
+            BmpView::PrePolicy => self.adj_rib_in_pre,
+            BmpView::PostPolicy => self.adj_rib_in_post,
+            BmpView::LocRib => self.loc_rib,
+        }
+    }
+
+    pub fn set(&mut self, view: BmpView, on: bool) {
+        match view {
+            BmpView::PrePolicy => self.adj_rib_in_pre = on,
+            BmpView::PostPolicy => self.adj_rib_in_post = on,
+            BmpView::LocRib => self.loc_rib = on,
+        }
+    }
+
+    /// The views that are set, in the order they are sent.
+    pub fn iter(self) -> impl Iterator<Item = BmpView> {
+        BmpView::ALL.into_iter().filter(move |view| self.has(*view))
+    }
 }
 
 /// One `target`, as configured.
@@ -104,13 +153,25 @@ impl BmpTargetConfig {
             || self.source_address != new.source_address
     }
 
-    /// The families whose Loc-RIB the target is shown, IPv4 first.
-    pub fn loc_rib_families(&self) -> Vec<BmpFamily> {
+    /// Whether the target is shown `view` of `family`.
+    pub fn shows(&self, family: BmpFamily, view: BmpView) -> bool {
+        self.afi_safi
+            .get(&family)
+            .is_some_and(|views| views.has(view))
+    }
+
+    /// The families the target is shown `view` of, IPv4 first.
+    pub fn families(&self, view: BmpView) -> Vec<BmpFamily> {
         self.afi_safi
             .iter()
-            .filter(|(_, views)| views.loc_rib)
+            .filter(|(_, views)| views.has(view))
             .map(|(family, _)| *family)
             .collect()
+    }
+
+    /// The families whose Loc-RIB the target is shown, IPv4 first.
+    pub fn loc_rib_families(&self) -> Vec<BmpFamily> {
+        self.families(BmpView::LocRib)
     }
 
     /// Whether the target is shown a Loc-RIB at all.
@@ -118,12 +179,22 @@ impl BmpTargetConfig {
         self.afi_safi.values().any(|views| views.loc_rib)
     }
 
+    /// What the target is shown: the families that have a view set, each
+    /// with its views. A family named with none is as good as not named.
+    pub fn monitored(&self) -> Vec<(BmpFamily, BmpViews)> {
+        self.afi_safi
+            .iter()
+            .filter(|(_, views)| **views != BmpViews::default())
+            .map(|(family, views)| (*family, *views))
+            .collect()
+    }
+
     /// Whether a session opened under `self` cannot go on under `new`:
     /// it would run to another station, or show it other RIBs. A station
     /// cannot be told that a RIB it was promised is no longer coming, so
     /// a change to what is monitored starts the session over.
     pub fn session_changed(&self, new: &Self) -> bool {
-        self.endpoint_changed(new) || self.loc_rib_families() != new.loc_rib_families()
+        self.endpoint_changed(new) || self.monitored() != new.monitored()
     }
 
     pub fn min_retry(&self) -> Duration {
@@ -248,23 +319,46 @@ fn config_target_afi_safi(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option
     })
 }
 
-/// `… bmp target <name> afi-safi <family> loc-rib`
-fn config_target_loc_rib(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+/// One of the flags under `afi-safi <family>`.
+fn stage_view(bgp: &mut Bgp, mut args: Args, op: ConfigOp, view: BmpView) -> Option<()> {
     let (name, family) = target_family(&mut args)?;
     let set = op.is_set();
     stage(bgp, name, op, |t| {
         if set {
-            t.afi_safi.entry(family).or_default().loc_rib = true;
+            t.afi_safi.entry(family).or_default().set(view, true);
         } else if let Some(views) = t.afi_safi.get_mut(&family) {
             // The family's own entry may already be gone, deleted whole.
-            views.loc_rib = false;
+            views.set(view, false);
         }
     })
+}
+
+/// `… bmp target <name> afi-safi <family> adj-rib-in-pre`
+fn config_target_adj_rib_in_pre(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    stage_view(bgp, args, op, BmpView::PrePolicy)
+}
+
+/// `… bmp target <name> afi-safi <family> adj-rib-in-post`
+fn config_target_adj_rib_in_post(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    stage_view(bgp, args, op, BmpView::PostPolicy)
+}
+
+/// `… bmp target <name> afi-safi <family> loc-rib`
+fn config_target_loc_rib(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    stage_view(bgp, args, op, BmpView::LocRib)
 }
 
 impl Bgp {
     pub(crate) fn bmp_callback_build(&mut self) {
         self.callback_add("/router/bgp/bmp/target/afi-safi", config_target_afi_safi);
+        self.callback_add(
+            "/router/bgp/bmp/target/afi-safi/adj-rib-in-pre",
+            config_target_adj_rib_in_pre,
+        );
+        self.callback_add(
+            "/router/bgp/bmp/target/afi-safi/adj-rib-in-post",
+            config_target_adj_rib_in_post,
+        );
         self.callback_add(
             "/router/bgp/bmp/target/afi-safi/loc-rib",
             config_target_loc_rib,
@@ -335,17 +429,49 @@ impl Bgp {
             _ => {}
         }
 
-        // The Loc-RIB tables note which prefixes change only while a
-        // target is shown them.
-        let monitored = |family| {
+        // The tables note what changes in them only while a target is
+        // shown it: the selected paths for the Loc-RIB, the candidate
+        // paths for the Adj-RIBs-In after policy, and what the neighbors
+        // send for the Adj-RIBs-In before it.
+        let monitored = |family, view| {
             self.bmp
                 .targets
                 .values()
-                .any(|t| t.config.loc_rib_families().contains(&family))
+                .any(|t| t.config.shows(family, view))
         };
-        let (v4, v6) = (monitored(BmpFamily::Ipv4), monitored(BmpFamily::Ipv6));
-        self.shard.v4.4.set_enabled(v4);
-        self.shard.v6.4.set_enabled(v6);
+        let (v4, v6) = (BmpFamily::Ipv4, BmpFamily::Ipv6);
+        let loc_rib = (
+            monitored(v4, BmpView::LocRib),
+            monitored(v6, BmpView::LocRib),
+        );
+        let post = (
+            monitored(v4, BmpView::PostPolicy),
+            monitored(v6, BmpView::PostPolicy),
+        );
+        let pre = (
+            monitored(v4, BmpView::PrePolicy),
+            monitored(v6, BmpView::PrePolicy),
+        );
+        self.shard.v4.4.set_enabled(loc_rib.0);
+        self.shard.v6.4.set_enabled(loc_rib.1);
+        self.shard.v4.5.set_enabled(post.0);
+        self.shard.v6.5.set_enabled(post.1);
+
+        // With shard workers the IPv4 Adj-RIBs-In are theirs: the rows
+        // a session's dump would read, and the log of what changes in
+        // them. Nothing here reads either yet, so the view is not sent
+        // at all — half of it would be a table with holes that ends in
+        // an End-of-RIB all the same.
+        let pooled = self.shards.is_some();
+        if pre.0 && pooled && !std::mem::replace(&mut self.bmp.received_v4_withheld, true) {
+            tracing::warn!(
+                "bmp: `afi-safi ipv4 adj-rib-in-pre` is not sent while `router bgp shards` \
+                 is above 1",
+            );
+        }
+        self.bmp.received_v4_withheld = pre.0 && pooled;
+        self.shard.bmp_received.set_enabled(v4, pre.0 && !pooled);
+        self.shard.bmp_received.set_enabled(v6, pre.1);
     }
 
     /// Record the Peer Up of every session that is Established now. A
@@ -356,7 +482,7 @@ impl Bgp {
             if peer.state.is_established()
                 && let Some(up) = super::event::peer_up(peer)
             {
-                self.bmp.record_peer(peer.ident, up);
+                self.bmp.record_peer(peer.ident, up, PeerFamilies::of(peer));
             }
         }
     }

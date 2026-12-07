@@ -48,6 +48,8 @@ module zebra-bgp-bmp {
              min-retry 30;
              max-retry 720;
              afi-safi ipv4 {
+               adj-rib-in-pre;
+               adj-rib-in-post;
                loc-rib;
              }
            }
@@ -62,7 +64,8 @@ module zebra-bgp-bmp {
 
      Sent today: Initiation, Termination, Peer Up / Peer Down for the
      neighbors of the default instance, and Route Monitoring for the
-     Loc-RIB of the families named under `afi-safi`. The Adj-RIBs and
+     Adj-RIBs-In (before and after inbound policy) and the Loc-RIB of
+     the families named under `afi-safi`. The Adj-RIBs-Out and
      Statistics Reports are not sent yet; their leaves arrive with
      them.";
 
@@ -73,7 +76,9 @@ module zebra-bgp-bmp {
 
   revision 2026-12-07 {
     description
-      "`afi-safi <family> loc-rib`: Route Monitoring for the Loc-RIB.";
+      "`afi-safi <family>`: Route Monitoring for the Loc-RIB
+       (`loc-rib`) and for the Adj-RIBs-In (`adj-rib-in-pre`,
+       `adj-rib-in-post`).";
   }
 
   revision 2026-12-06 {
@@ -182,6 +187,40 @@ module zebra-bgp-bmp {
             description
               "The address family, by the name it has under `router
                bgp afi-safi`.";
+          }
+
+          leaf adj-rib-in-pre {
+            ext:help "Monitor the Adj-RIBs-In: routes as neighbors sent them";
+            type empty;
+            description
+              "Send, for every neighbor of the default instance, the
+               routes of this family the neighbor sent, before inbound
+               policy: what `show bgp neighbor <n> received-routes`
+               lists. The routes of the neighbors that are Established
+               when the session opens are sent then, each neighbor's
+               closed by an End-of-RIB; after that each change to what
+               the router holds is: a route sent again as it is says
+               nothing. A route that inbound policy denies is in this
+               view and not in `adj-rib-in-post`.
+
+               With `router bgp shards` above 1 the IPv4 view is not
+               sent: the Adj-RIBs-In of IPv4 unicast are then held by
+               the shard workers, and reading them there is not built
+               yet.";
+            reference "RFC 7854 §5: Route Monitoring, pre-policy";
+          }
+
+          leaf adj-rib-in-post {
+            ext:help "Monitor the Adj-RIBs-In after inbound policy";
+            type empty;
+            description
+              "Send, for every neighbor of the default instance, the
+               routes of this family that inbound policy accepted, with
+               the attributes policy left them: the neighbor's
+               candidate paths in `show bgp`. Sent as
+               `adj-rib-in-pre` is, with the L flag set in the
+               per-peer header.";
+            reference "RFC 7854 §5: Route Monitoring, post-policy";
           }
 
           leaf loc-rib {

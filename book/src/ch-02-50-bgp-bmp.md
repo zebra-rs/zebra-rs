@@ -3,9 +3,11 @@
 BMP (RFC 7854) lets a **monitoring station** follow a router's BGP
 without logging in to ask. The router opens a TCP session to the station
 and reports, as it happens, which neighbors are up, what each side said
-in its OPEN, how each session ended, and — when asked to — the routes
-the router selected: its Loc-RIB (RFC 9069). A station such as OpenBMP,
-goBMP or pmacct turns that into a history of the network's BGP.
+in its OPEN, how each session ended, and — when asked to — the routes:
+what each neighbor sent (its Adj-RIB-In), what the router's inbound
+policy made of that, and what the router selected (its Loc-RIB, RFC
+9069). A station such as OpenBMP, goBMP or pmacct turns that into a
+history of the network's BGP.
 
 The session is one way. The router sends; whatever the station sends is
 read and thrown away. A station cannot change anything on the router.
@@ -17,6 +19,8 @@ router bgp {
       address 192.0.2.10;
       port 5000;
       afi-safi ipv4 {
+        adj-rib-in-pre;
+        adj-rib-in-post;
         loc-rib;
       }
       afi-safi ipv6 {
@@ -28,12 +32,16 @@ router bgp {
 ```
 
 > **What is sent today.** The session itself, the neighbors' sessions,
-> and the Loc-RIB of IPv4 and IPv6 unicast: Initiation, Termination,
-> Peer Up, Peer Down and Route Monitoring. What each neighbor sent
-> (Adj-RIB-In) and what is sent to each neighbor (Adj-RIB-Out), counters
-> (Statistics Reports), the other address families and the neighbors and
-> tables of a VRF are not sent yet. A station shows the neighbors and
-> the routes the router selected, not which neighbor offered what.
+> and of IPv4 and IPv6 unicast the Adj-RIBs-In — before and after
+> inbound policy — and the Loc-RIB: Initiation, Termination, Peer Up,
+> Peer Down and Route Monitoring. What is sent to each neighbor
+> (Adj-RIB-Out), counters (Statistics Reports), the other address
+> families and the neighbors and tables of a VRF are not sent yet.
+>
+> With `router bgp shards` above 1, `afi-safi ipv4 adj-rib-in-pre` is
+> accepted and **not sent**: the IPv4 routes as received are then held
+> by the shard workers. `show bgp bmp` says so. Everything else is sent
+> at every shard count.
 
 ## Targets
 
@@ -49,6 +57,8 @@ that is slow or down does not hold up another.
 | `min-retry <1-3600>` | 30 | Seconds before the first new attempt after a failure. |
 | `max-retry <1-86400>` | 720 | The longest wait between attempts, in seconds. |
 | `afi-safi <ipv4\|ipv6>` | none | An address family whose routes the station is sent. What of it is said inside. |
+| `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
+| `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
 | `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
 
 A target is dialed once it has both `address` and `port`; until then it
@@ -102,6 +112,69 @@ why a station sees reason 4 for a session a zebra-rs neighbor cleared.
 | 0, administratively closed | `address`, `port`, `source-address` or what is monitored changed. The router connects again at once, to the new station. |
 | 2, out of resources | The station did not keep up (below). |
 | 4, permanently administratively closed | The target was deleted. The router does not connect again. |
+
+## The Adj-RIBs-In
+
+A station is shown two RIBs of each neighbor, each asked for by itself:
+
+- `afi-safi <family> adj-rib-in-pre` — the neighbor's routes **as
+  received**: what `show bgp neighbor <address> received-routes` lists.
+  A route that inbound policy denies is in it, and a route that policy
+  changes is in it as the neighbor sent it.
+- `afi-safi <family> adj-rib-in-post` — what **inbound policy left** of
+  them: the neighbor's paths that are candidates for selection, with the
+  attributes policy gave them. A path is in it whether or not it is the
+  one selected, and whether or not its next hop resolves.
+
+Comparing the two shows what policy filtered and what it rewrote. Both
+are RIBs of the same neighbor: their routes go under the per-peer header
+of the neighbor's Peer Up — its address, AS number and BGP identifier —
+and the **L flag** of that header is set on the routes of the second.
+
+**The routes.** Each is a Route Monitoring message carrying a BGP UPDATE
+for one path. The router writes the UPDATE from its table; it is not the
+octets the neighbor sent:
+
+- AS numbers are always four octets, whatever the session negotiated,
+  and the header says so (its A flag is clear).
+- A **path identifier** (RFC 7911) is written exactly when the session
+  negotiated receiving them for the family, a zero included. That is how
+  a station that read the two OPENs of the Peer Up expects to read the
+  UPDATEs, and each path of a prefix is a route of its own.
+- An IPv4 route that came with an IPv6 next hop (RFC 8950) is written
+  with it.
+
+**When a session to the station opens.** After the Peer Ups, the station
+gets every route of both RIBs of each neighbor that is Established:
+first what each neighbor sent, a neighbor and a family at a time, then
+what policy left, a family at a time. Each RIB of each neighbor is closed
+by an **End-of-RIB** per family the neighbor's session carries. These
+routes have no timestamp. Then comes the Loc-RIB, if it is shown.
+
+**After that** each change is sent when it happens, with the time:
+
+- A route the neighbor announces is sent as received, then — if policy
+  accepts it — as policy left it. A route policy denies is sent in the
+  first RIB only.
+- A withdrawal takes the route out of both.
+- A change of policy, applied to the routes the router already holds
+  (`clear bgp ... soft in`, or a commit that changes the policy), changes
+  only what policy leaves: the station is sent the routes that are
+  accepted now, the ones that changed, and a withdraw for the ones that
+  are denied now — in the second RIB, and nothing in the first.
+- A route the neighbor sends again unchanged — after a route refresh,
+  say — is not sent again, in either RIB.
+
+What "as received" does not include: a route the router refuses before
+it reaches the Adj-RIB-In — its own AS in the path, a malformed
+attribute treated as a withdraw — is in neither RIB, as it is not in
+`received-routes`.
+
+**When a neighbor's session ends** the station gets its Peer Down, and
+nothing else: the Peer Down takes every route of both RIBs with it (RFC
+7854 section 4.9). A neighbor whose session comes up while the station
+is connected is announced with a Peer Up and its routes are sent as they
+arrive. It gets no End-of-RIB: there was no table to go through.
 
 ## The Loc-RIB
 
@@ -162,8 +235,9 @@ has no BGP identifier yet announces no Loc-RIB until it has one.
 ## When the session fails
 
 BMP has no way to resume. A new session starts from nothing: the
-Initiation, a Peer Up for every session that is up, and the Loc-RIB
-from its first route.
+Initiation, a Peer Up for every session that is up, and every RIB the
+station is shown from its first route — the Adj-RIBs-In, then the
+Loc-RIB.
 
 The first attempt after a failure waits `min-retry`. Each one after that
 waits twice as long, up to `max-retry`. A session that lasted a minute
@@ -185,21 +259,23 @@ takes it within two seconds. The station is dialed again after the wait,
 which an overrun never shortens, and is told everything again. A slow
 station costs a bounded amount of memory and no BGP convergence time.
 
-The first pass over the Loc-RIB cannot fill the queue. It takes at most
-half of it, a thousand routes at a time between BGP's other work, and
-waits while the station catches up; a full table is simply sent at the
-station's pace. Changes are different: they are queued as they happen,
-so a station too slow for the rate at which the table changes is reset
-and starts over.
+The first pass over the tables — the Adj-RIBs-In and the Loc-RIB —
+cannot fill the queue. It takes at most half of it, a thousand routes at
+a time between BGP's other work, and waits while the station catches up;
+a full table from every neighbor is simply sent at the station's pace.
+Changes are different: they are queued as they happen, so a station too
+slow for the rate at which the tables change is reset and starts over.
 
 ## Changing a target
 
 - `min-retry` and `max-retry` take effect without touching the session.
 - `address`, `port` or `source-address` closes the session with a
   Termination and opens one to the new station at once.
-- Adding or removing something under `afi-safi` does the same, to the
-  same station: a station cannot be told that a table it was promised is
-  no longer coming, so it is told everything again on a new session.
+- Adding or removing something under `afi-safi` — a family, or one of
+  `adj-rib-in-pre`, `adj-rib-in-post` and `loc-rib` — does the same, to
+  the same station: a station cannot be told that a table it was
+  promised is no longer coming, so it is told everything again on a new
+  session.
 - `delete router bgp bmp target <name>` closes it for good.
 
 ## Show
@@ -216,9 +292,10 @@ BMP target collector1
   Retry: 30 to 720 seconds
   Sessions: 2 opened, 1 failed connects, 0 overruns
   Last close: 1d01h01m ago, the monitoring station closed the connection
-  Monitoring: ipv4 loc-rib, ipv6 loc-rib
+  Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post, ipv4 loc-rib, ipv6 loc-rib
+  Adj-RIB-In: initial dump complete, 1840922 routes
   Loc-RIB: initial dump complete, 920417 routes
-  Sent: 2 initiation, 4 peer up, 1 peer down, 921034 route monitoring, 0 termination, 71204991 octets
+  Sent: 2 initiation, 4 peer up, 1 peer down, 2762011 route monitoring, 0 termination, 213614973 octets
   Queued: 0, at most 32768 of 65536
 ```
 
@@ -230,6 +307,11 @@ BMP target collector1
   was configured, across its sessions.
 - **Monitoring** is what the station is shown besides sessions; a
   target with no `afi-safi` says `sessions only`.
+- **Not sent** follows it when something configured is not sent:
+  `ipv4 adj-rib-in-pre (router bgp shards is above 1)`.
+- **Adj-RIB-In** is there while the session is up and shown an
+  Adj-RIB-In: whether the first pass over the neighbors' tables is
+  `running` or `complete`, and how many routes that pass has sent.
 - **Loc-RIB** is there while the Loc-RIB is announced on the session:
   whether its first pass is `running` or `complete`, and how many routes
   that pass has sent.
@@ -254,9 +336,11 @@ or not tracing is on. See [Conditional Tracing](ch-02-10-bgp-tracing.md).
 | `bmp targets NAME` | `bmp target NAME` |
 | `bmp connect HOST port P min-retry A max-retry B` | `address HOST`, `port P`, `min-retry`, `max-retry` |
 | `bmp connect … source-interface IFNAME` | `source-address <ip>`: an address, not an interface |
+| `bmp monitor ipv4 unicast pre-policy` | `afi-safi ipv4 { adj-rib-in-pre; }` |
+| `bmp monitor ipv4 unicast post-policy` | `afi-safi ipv4 { adj-rib-in-post; }` |
 | `bmp monitor ipv4 unicast loc-rib` | `afi-safi ipv4 { loc-rib; }` |
-| `bmp monitor ipv6 unicast loc-rib` | `afi-safi ipv6 { loc-rib; }` |
-| `bmp monitor … pre-policy`, `… post-policy`, `bmp stats interval`, `bmp mirror`, `bmp listener` | not yet |
+| `bmp monitor ipv6 unicast …` | the same under `afi-safi ipv6` |
+| `bmp stats interval`, `bmp mirror`, `bmp listener` | not yet |
 
 FRR takes `min-retry` and `max-retry` in milliseconds. zebra-rs takes
 seconds.

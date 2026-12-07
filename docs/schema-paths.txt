@@ -87,6 +87,8 @@
 /router/bgp/bmp/target	list keys=name
 /router/bgp/bmp/target/address	leaf
 /router/bgp/bmp/target/afi-safi	list keys=name
+/router/bgp/bmp/target/afi-safi/adj-rib-in-post	leaf
+/router/bgp/bmp/target/afi-safi/adj-rib-in-pre	leaf
 /router/bgp/bmp/target/afi-safi/loc-rib	leaf
 /router/bgp/bmp/target/max-retry	leaf
 /router/bgp/bmp/target/min-retry	leaf

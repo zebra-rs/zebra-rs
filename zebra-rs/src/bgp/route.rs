@@ -2213,6 +2213,7 @@ pub struct LocalRibTable<P>(
     pub MultipathCfg,                      // Per-family multipath policy.
     pub super::max_prefix::PeerPathCounts, // Candidate rows per source peer.
     pub BestJournal<P>,                    // Prefixes whose selected path changed.
+    pub PathJournal<P>,                    // Candidate paths that came, went or changed.
 );
 
 impl<P> Default for LocalRibTable<P> {
@@ -2223,6 +2224,7 @@ impl<P> Default for LocalRibTable<P> {
             MultipathCfg::default(),
             Default::default(),
             BestJournal::default(),
+            PathJournal::default(),
         )
     }
 }
@@ -2281,14 +2283,101 @@ impl<P> BestJournal<P> {
     }
 }
 
-/// Whether two selected rows say the same about a prefix to somebody who
-/// follows the Loc-RIB: the same path, with the same attributes and the
-/// same next hop.
-fn same_selected(a: &BgpRib, b: &BgpRib) -> bool {
+/// One candidate path of a table: the prefix, the peer it is from
+/// (`BgpRib::ident`) and the path identifier the peer gave it
+/// (`BgpRib::remote_id`).
+pub type PathKey<P> = (P, usize, u32);
+
+/// The candidate paths that came, went or changed since the journal was
+/// last taken, for a reader that follows what inbound policy leaves of
+/// each neighbor's routes (BMP, the post-policy Adj-RIB-In of RFC 7854).
+///
+/// The twin of [`BestJournal`], one table over: that one follows the
+/// selected paths, this one the candidates they are selected from. It is
+/// off unless somebody reads it, it names paths and not changes — the
+/// reader looks each one up and reports it as it is now, or as gone — and
+/// it sits on the table for the same reason: a candidate is put in by a
+/// received route, a soft reset, `network`, redistribution, and at N>1 by
+/// the mirror of what the pool did, and all of them go through
+/// [`LocalRibTable::update`], [`LocalRibTable::remove`] or the mirror.
+///
+/// A path replaced by one that says the same is not noted: a soft reset
+/// that changes nothing for a route says nothing about it.
+pub struct PathJournal<P> {
+    log: Option<Vec<PathKey<P>>>,
+    /// Recording is suspended ([`Self::pause`]).
+    paused: bool,
+}
+
+impl<P> Default for PathJournal<P> {
+    fn default() -> Self {
+        PathJournal {
+            log: None,
+            paused: false,
+        }
+    }
+}
+
+impl<P> PathJournal<P> {
+    /// Start or stop recording. Stopping forgets what was recorded.
+    pub fn set_enabled(&mut self, on: bool) {
+        match (on, self.log.is_some()) {
+            (true, false) => self.log = Some(Vec::new()),
+            (false, true) => self.log = None,
+            _ => {}
+        }
+    }
+
+    /// Whether a change is noted right now.
+    pub fn is_recording(&self) -> bool {
+        self.log.is_some() && !self.paused
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.log.as_ref().is_none_or(|log| log.is_empty())
+    }
+
+    /// Suspend or resume recording, and say whether it was suspended. For
+    /// the sweep of a session that ended: every path of the neighbor
+    /// goes, and the reader is told so in one word, not path by path.
+    pub fn pause(&mut self, paused: bool) -> bool {
+        std::mem::replace(&mut self.paused, paused)
+    }
+
+    pub(crate) fn record(&mut self, prefix: P, ident: usize, id: u32) {
+        if self.paused {
+            return;
+        }
+        if let Some(log) = &mut self.log {
+            log.push((prefix, ident, id));
+        }
+    }
+
+    /// What was recorded since the last call, in the order it happened. A
+    /// path may be in it more than once.
+    pub fn take(&mut self) -> Vec<PathKey<P>> {
+        self.log.as_mut().map(std::mem::take).unwrap_or_default()
+    }
+}
+
+/// Whether two rows of one path say the same to somebody who follows the
+/// table: the same path, with the same attributes and the same next hop.
+/// For the selected path of a prefix, and for a candidate and the row
+/// that replaces it.
+pub(crate) fn same_selected(a: &BgpRib, b: &BgpRib) -> bool {
     a.ident == b.ident
         && a.remote_id == b.remote_id
         && a.enhe_egress == b.enhe_egress
         && (Arc::ptr_eq(&a.attr, &b.attr) || a.attr == b.attr)
+}
+
+/// Whether a row says the same as the one it replaces to somebody who
+/// follows a neighbor's routes, before policy or after it:
+/// [`same_selected`], and neither is a route kept past the end of the
+/// session it came on while the other is not. A stale row that the
+/// neighbor sends again is one its new session had not sent before.
+pub(crate) fn same_candidate(old: &BgpRib, new: &BgpRib) -> bool {
+    same_selected(old, new) && old.stale == new.stale
 }
 
 /// Instance-level MED knobs (zebra-bgp-bestpath.yang): `router bgp
@@ -2553,6 +2642,10 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             self.3.add(rib.ident);
             self.3.sub(rib.ident, replaced.len());
         }
+        // The path is new, or not what it was.
+        if self.5.is_recording() && !matches!(&replaced[..], [old] if same_candidate(old, &rib)) {
+            self.5.record(prefix, rib.ident, rib.remote_id);
+        }
 
         // Allocate local_id for the new/updated rib
         let mut next_id = 1u32;
@@ -2618,6 +2711,9 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             .extract_if(.., |r| r.ident == ident && r.remote_id == id)
             .collect();
         self.3.sub(ident, removed.len());
+        if !removed.is_empty() {
+            self.5.record(prefix, ident, id);
+        }
         removed
     }
 
@@ -9061,8 +9157,7 @@ pub fn route_ipv4_withdraw(
         if rib_in {
             let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
             bgp.shard
-                .adj_in_mut(peer.ident)
-                .remove(rd, nlri.prefix, nlri.id);
+                .adj_in_remove_v4(peer.ident, rd, nlri.prefix, nlri.id);
         }
     }
 
@@ -9544,10 +9639,7 @@ pub fn route_ipv6_withdraw(
                 .shard
                 .adj_in_mut(peer.ident)
                 .remove_v6vpn(rd, nlri.prefix, nlri.id),
-            None => bgp
-                .shard
-                .adj_in_mut(peer.ident)
-                .remove_v6(nlri.prefix, nlri.id),
+            None => bgp.shard.adj_in_remove_v6(peer.ident, nlri.prefix, nlri.id),
         };
     }
 
@@ -15117,6 +15209,21 @@ pub fn route_from_peer(
 const PIC_RETENTION_HOLDDOWN: u32 = 600;
 
 pub fn route_clean(
+    peer_id: usize,
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    shards: Option<&super::shard::pool::ShardPool>,
+) {
+    // BMP reports the end of a session with one Peer Down, which takes
+    // every route of the neighbor with it (RFC 7854 §4.9). The sweep
+    // below is therefore not reported route by route: what follows the
+    // Adj-RIBs-In looks away while it runs.
+    let was_paused = bgp.shard.bmp_adj_in_pause(true);
+    route_clean_sweep(peer_id, bgp, peers, shards);
+    bgp.shard.bmp_adj_in_pause(was_paused);
+}
+
+fn route_clean_sweep(
     peer_id: usize,
     bgp: &mut BgpTop,
     peers: &mut PeerMap,
@@ -37176,6 +37283,7 @@ mod multipath_tests {
             },
             Default::default(),
             Default::default(),
+            Default::default(),
         )
     }
 
@@ -37291,6 +37399,127 @@ mod multipath_tests {
         assert!(t.4.is_empty());
         t.4.set_enabled(true);
         assert!(t.4.is_empty());
+    }
+
+    /// The journal of the candidate paths is off like the other one: a
+    /// table nobody follows keeps no list.
+    #[test]
+    fn the_path_journal_is_off_until_it_is_asked_for() {
+        let mut t = table(1, false);
+        assert!(!t.5.is_recording());
+        t.update(net("10.1.0.0/16"), ebgp_row(1, "65001", [192, 0, 2, 1]));
+        t.remove(net("10.1.0.0/16"), 0, 1);
+        assert!(t.5.is_empty());
+        assert!(t.5.take().is_empty());
+    }
+
+    /// It names a path — prefix, neighbor, path identifier — when the
+    /// path comes, changes or goes, selected or not.
+    #[test]
+    fn the_path_journal_names_a_path_that_came_changed_or_went() {
+        let mut t = table(1, false);
+        t.5.set_enabled(true);
+        let p = net("10.1.0.0/16");
+
+        t.update(p, ebgp_row(1, "65001 65009", [192, 0, 2, 1]));
+        assert_eq!(t.5.take(), [(p, 1, 0)], "a first path");
+
+        // The same path, announced again as it is: nothing to tell.
+        t.update(p, ebgp_row(1, "65001 65009", [192, 0, 2, 1]));
+        assert!(t.5.is_empty(), "the same path again");
+
+        // A path that loses is a candidate all the same.
+        t.update(p, ebgp_row(2, "65002 65008 65009", [192, 0, 2, 2]));
+        assert_eq!(t.5.take(), [(p, 2, 0)], "a path that is not selected");
+
+        // Other attributes; and another path identifier is another path.
+        t.update(p, ebgp_row(2, "65002 65007 65009", [192, 0, 2, 2]));
+        assert_eq!(t.5.take(), [(p, 2, 0)], "other attributes");
+        let mut second = ebgp_row(2, "65002 65007 65009", [192, 0, 2, 2]);
+        second.remote_id = 7;
+        t.update(p, second);
+        assert_eq!(t.5.take(), [(p, 2, 7)], "another path of the neighbor");
+        assert_eq!(t.candidates(p).len(), 3);
+
+        // Whether the next hop resolves is not what the neighbor said.
+        let mut row = ebgp_row(1, "65001 65009", [192, 0, 2, 1]);
+        row.nexthop_reachable = false;
+        t.update(p, row);
+        assert!(t.5.is_empty(), "the next hop no longer resolves");
+
+        // A path kept past the end of its session, and sent again by
+        // the next one: the same to look at, and new to that session.
+        let mut kept = ebgp_row(2, "65002 65007 65009", [192, 0, 2, 2]);
+        kept.stale = true;
+        t.update(p, kept);
+        assert_eq!(t.5.take(), [(p, 2, 0)], "kept as stale");
+        t.update(p, ebgp_row(2, "65002 65007 65009", [192, 0, 2, 2]));
+        assert_eq!(t.5.take(), [(p, 2, 0)], "sent again");
+
+        // A path that goes; one that is not there to go.
+        t.remove(p, 7, 2);
+        assert_eq!(t.5.take(), [(p, 2, 7)], "a path goes");
+        t.remove(p, 7, 2);
+        t.remove(net("10.9.0.0/16"), 0, 1);
+        assert!(t.5.is_empty(), "nothing went");
+        t.remove(p, 0, 1);
+        t.remove(p, 0, 2);
+        assert_eq!(t.5.take(), [(p, 1, 0), (p, 2, 0)], "in the order they went");
+    }
+
+    /// An IPv4 path keeps its attributes when the IPv6 next hop it came
+    /// with (RFC 8950) changes; the path is named all the same.
+    #[test]
+    fn the_path_journal_sees_a_new_ipv6_next_hop_of_an_ipv4_route() {
+        let mut t = table(1, false);
+        t.5.set_enabled(true);
+        let p = net("10.1.0.0/16");
+        t.update(p, enhe_row(1, "65001", 1, 7));
+        assert_eq!(t.5.take(), [(p, 1, 0)]);
+        t.update(p, enhe_row(1, "65001", 1, 7));
+        assert!(t.5.is_empty(), "the same next hop");
+        t.update(p, enhe_row(1, "65001", 2, 7));
+        assert_eq!(t.5.take(), [(p, 1, 0)], "another next hop");
+    }
+
+    /// While it is paused nothing is noted, and what it held stays; it
+    /// says whether it was paused, so that a pause inside a pause ends
+    /// where the outer one does.
+    #[test]
+    fn the_path_journal_notes_nothing_while_it_is_paused() {
+        let mut t = table(1, false);
+        t.5.set_enabled(true);
+        let p = net("10.1.0.0/16");
+        t.update(p, ebgp_row(1, "65001", [192, 0, 2, 1]));
+
+        assert!(!t.5.pause(true));
+        assert!(!t.5.is_recording());
+        t.update(net("10.2.0.0/16"), ebgp_row(1, "65001", [192, 0, 2, 1]));
+        t.remove(p, 0, 1);
+        assert!(t.5.pause(true), "it was paused");
+        assert!(t.5.pause(false));
+        assert!(t.5.is_recording());
+        assert_eq!(t.5.take(), [(p, 1, 0)], "what it held before");
+
+        t.remove(net("10.2.0.0/16"), 0, 1);
+        assert_eq!(t.5.take(), [(net("10.2.0.0/16"), 1, 0)], "it goes on");
+    }
+
+    /// Turning it off forgets what it held, and it starts empty again.
+    #[test]
+    fn the_path_journal_forgets_when_it_is_turned_off() {
+        let mut t = table(1, false);
+        t.5.set_enabled(true);
+        t.update(net("10.1.0.0/16"), ebgp_row(1, "65001", [192, 0, 2, 1]));
+        assert!(!t.5.is_empty());
+        // Asked for again while it is on: what it holds stays.
+        t.5.set_enabled(true);
+        assert!(!t.5.is_empty());
+        t.5.set_enabled(false);
+        assert!(t.5.is_empty());
+        assert!(!t.5.is_recording());
+        t.5.set_enabled(true);
+        assert!(t.5.is_empty());
     }
 
     /// An iBGP path: `ebgp_row` with the peer type flipped.

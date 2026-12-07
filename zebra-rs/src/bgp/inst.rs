@@ -1844,7 +1844,8 @@ impl Bgp {
         match (was, peer.state.is_established()) {
             (false, true) => {
                 if let Some(up) = super::bmp::event::peer_up(peer) {
-                    self.bmp.peer_up(ident, up);
+                    let families = super::bmp::PeerFamilies::of(peer);
+                    self.bmp.peer_up(ident, up, families);
                 } else {
                     tracing::debug!(
                         peer = %peer.address,
@@ -1878,11 +1879,12 @@ impl Bgp {
         })
     }
 
-    /// BMP: report what this turn of the loop changed in the Loc-RIB.
+    /// BMP: report what this turn of the loop changed in the RIBs the
+    /// targets are shown: the Adj-RIBs-In and the Loc-RIB.
     fn bmp_upkeep(&mut self) {
         if self.bmp.is_active() {
             let identity = self.bmp_identity();
-            self.bmp.loc_rib_upkeep(&mut self.shard, identity);
+            self.bmp.upkeep(&mut self.shard, identity);
         }
     }
 
@@ -8211,7 +8213,7 @@ impl Bgp {
     /// batch (Phase E.1), then serial bucketing — via the same post-work
     /// the synchronous path runs. Reachable only at N>1, where
     /// v4-unicast ingest fanned out to the pool.
-    fn process_shard_result(&mut self, result: super::shard::pool::ShardResult) {
+    pub(super) fn process_shard_result(&mut self, result: super::shard::pool::ShardResult) {
         // A2 step ③ — peel the DumpV4 barrier acks off the delta stream.
         // For each shard's `DumpDoneV4`: record what it advertised into the
         // peer's Adj-RIB-Out (so a later withdraw reaches the peer),

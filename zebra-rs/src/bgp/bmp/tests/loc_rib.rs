@@ -21,7 +21,11 @@ use super::*;
 fn monitoring(port: u16, families: &[BmpFamily]) -> BmpTargetConfig {
     let mut config = config(port);
     for family in families {
-        config.afi_safi.insert(*family, BmpViews { loc_rib: true });
+        let views = BmpViews {
+            loc_rib: true,
+            ..Default::default()
+        };
+        config.afi_safi.insert(*family, views);
     }
     config
 }
@@ -77,19 +81,18 @@ impl Router {
     }
 
     /// What the BGP task does at the end of each turn of its loop.
-    fn upkeep(&mut self) {
-        self.bmp
-            .loc_rib_upkeep(&mut self.shard, Some(self.identity));
+    pub(super) fn upkeep(&mut self) {
+        self.bmp.upkeep(&mut self.shard, Some(self.identity));
     }
 
     /// The same in the middle of a commit, where who the router is
     /// cannot be said.
     fn upkeep_in_commit(&mut self) {
-        self.bmp.loc_rib_upkeep(&mut self.shard, None);
+        self.bmp.upkeep(&mut self.shard, None);
     }
 
     /// Take the wake-ups of the initial dump until it is complete.
-    async fn dump(&mut self, name: &str) {
+    pub(super) async fn dump(&mut self, name: &str) {
         let started = std::time::Instant::now();
         while self.target(name).dump_running() {
             assert!(started.elapsed() < PATIENCE, "the dump does not end");
@@ -235,7 +238,7 @@ async fn a_target_without_loc_rib_is_not_shown_one() {
     router.upkeep();
     // The next thing it hears is the next thing it is told.
     let first = peer_up(1);
-    router.bmp.peer_up(1, first.clone());
+    router.bmp.peer_up(1, first.clone(), Default::default());
     assert_eq!(conn.expect().await, BmpMessage::PeerUp(first));
 }
 
@@ -528,7 +531,9 @@ async fn a_route_of_an_announcement_that_is_over_is_not_sent() {
         BmpEvent::Route(BmpRoute {
             peer,
             epoch,
+            post_policy: false,
             prefix: prefix.parse().unwrap(),
+            path_id: None,
             attr: Some(std::sync::Arc::new(attr("65002", nexthop.clone()))),
             nexthop6: None,
             time: None,
@@ -669,7 +674,7 @@ async fn the_loc_rib_waits_for_the_router_to_know_who_it_is() {
     assert!(matches!(conn.expect().await, BmpMessage::PeerDown(_)));
     assert!(router.target("c1").loc_rib().is_none());
     let first = peer_up(1);
-    router.bmp.peer_up(1, first.clone());
+    router.bmp.peer_up(1, first.clone(), Default::default());
     assert_eq!(conn.expect().await, BmpMessage::PeerUp(first));
 }
 

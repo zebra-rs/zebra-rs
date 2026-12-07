@@ -1,0 +1,76 @@
+# What z2 sends is not what z1 keeps: one prefix is denied, one has an AS
+# put in front of its path, the rest pass as they are. The two RIBs a
+# station is shown of z2 differ in exactly that.
+prefix-set:
+- name: Z2-DENIED
+  prefixes:
+  - prefix: 10.2.2.0/24
+- name: Z2-PREPENDED
+  prefixes:
+  - prefix: 10.2.3.0/24
+policy:
+- name: FROM-Z2
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: Z2-DENIED
+  - number: 20
+    action: permit
+    match:
+      prefix-set: Z2-PREPENDED
+    set:
+      as-path-prepend:
+        asn: 65099
+  - number: 30
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    hostname: z1
+    tracing:
+      bmp: null
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          in: FROM-Z2
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    # z3 sends path identifiers (RFC 7911): its routes are reported with
+    # them, as a station that read the OPENs of its Peer Up expects.
+    - remote-address: 192.168.50.4
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        add-path: receive
+      enabled: true
+      remote-as: 65003
+    bmp:
+      target:
+      # The monitoring station on h1, shown both RIBs of every neighbor
+      # in both families. One second between attempts: the station starts
+      # after the routers have converged, and is dialed again soon after
+      # it closes.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        afi-safi:
+        - name: ipv4
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+        - name: ipv6
+          adj-rib-in-pre: null
+          adj-rib-in-post: null

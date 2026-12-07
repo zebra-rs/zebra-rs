@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use bmp_packet::{
-    BmpMessage, Initiation, InitiationTlv, PerPeerHeader, RouteMonitoring, Termination,
+    BmpMessage, Initiation, InitiationTlv, PeerFlags, PerPeerHeader, RouteMonitoring, Termination,
     TerminationReason, TerminationTlv,
 };
 use bytes::BytesMut;
@@ -37,8 +37,9 @@ use crate::context::{ProtoContext, Task};
 
 use crate::bgp::route::BgpRib;
 
-use super::config::{BmpFamily, BmpTargetConfig};
-use super::event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute};
+use super::adj_rib_in::{AdjInDump, DumpPeer, DumpStep};
+use super::config::{BmpFamily, BmpTargetConfig, BmpView};
+use super::event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute, NeighborRib};
 use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity};
 use super::update;
 
@@ -214,8 +215,37 @@ struct Feed {
     tx: mpsc::Sender<BmpEvent>,
     /// The Loc-RIB, once it has been announced on this session.
     loc_rib: Option<LocRibFeed>,
+    /// The initial dump of the Adj-RIBs-In, until it is complete.
+    adj_in: Option<AdjInDump>,
+    /// Routes that dump sent, kept for `show` after it is complete.
+    adj_in_dumped: u64,
     /// The most events the queue has held at once.
     peak: usize,
+}
+
+/// The next chunk of a session's initial dump: the table to read, and
+/// the prefix to go on after.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DumpJob {
+    /// The Adj-RIB-In of the neighbor `ident`, which the session was told
+    /// of as `peer`.
+    Received {
+        ident: usize,
+        peer: DumpPeer,
+        family: BmpFamily,
+        after: Option<IpNet>,
+    },
+    /// The candidate paths, for what policy left of every neighbor's
+    /// routes.
+    Accepted {
+        family: BmpFamily,
+        after: Option<IpNet>,
+    },
+    /// The selected paths: the Loc-RIB.
+    LocRib {
+        family: BmpFamily,
+        after: Option<IpNet>,
+    },
 }
 
 /// The BGP task's end of a target.
@@ -318,6 +348,8 @@ impl TargetHandle {
             session,
             tx,
             loc_rib: None,
+            adj_in: None,
+            adj_in_dumped: 0,
             peak: 0,
         });
     }
@@ -331,7 +363,6 @@ impl TargetHandle {
     }
 
     /// Whether a session is being fed.
-    #[cfg(test)]
     pub fn is_up(&self) -> bool {
         self.feed.is_some()
     }
@@ -454,6 +485,7 @@ impl TargetHandle {
             id: BmpPeerId::LocRib,
             epoch,
             up,
+            families: Default::default(),
         });
         self.feed(name, BmpEvent::PeerUp(up.clone()));
         let Some(feed) = &mut self.feed else {
@@ -482,28 +514,200 @@ impl TargetHandle {
         let Some(loc_rib) = self.loc_rib().filter(|l| l.families.contains(&family)) else {
             return;
         };
-        let event = BmpEvent::Route(route_event(loc_rib.up.epoch, prefix, row, time));
+        let event = BmpEvent::Route(BmpRoute::loc_rib(loc_rib.up.epoch, prefix, row, time));
         self.feed(name, event);
+    }
+
+    /// Start the initial dump of the Adj-RIBs-In on the session that
+    /// just opened: `peers` are the neighbors it was told of. Says
+    /// whether there is anything to dump.
+    pub fn adj_in_start(
+        &mut self,
+        peers: impl Iterator<Item = (usize, DumpPeer)>,
+        received_v4: bool,
+    ) -> bool {
+        let Some(feed) = &mut self.feed else {
+            return false;
+        };
+        feed.adj_in = AdjInDump::new(&self.config, peers, received_v4);
+        feed.adj_in_dumped = 0;
+        feed.adj_in.is_some()
+    }
+
+    /// A route of a neighbor's Adj-RIB-In changed: `route` says how, in
+    /// `view` of `family`. Queued when the session is shown that.
+    pub fn adj_in_route(&mut self, name: &str, family: BmpFamily, view: BmpView, route: &BmpRoute) {
+        if self.feed.is_some() && self.config.shows(family, view) {
+            self.feed(name, BmpEvent::Route(route.clone()));
+        }
+    }
+
+    /// The initial dump of the Adj-RIBs-In on the session, if the
+    /// session is shown any: whether it is still running, and the routes
+    /// it has sent.
+    pub fn adj_in_dump(&self) -> Option<(bool, u64)> {
+        let feed = self.feed.as_ref()?;
+        let shown = self
+            .config
+            .afi_safi
+            .values()
+            .any(|views| views.adj_rib_in_pre || views.adj_rib_in_post);
+        shown.then_some((feed.adj_in.is_some(), feed.adj_in_dumped))
     }
 
     /// Whether the initial dump of the session is still running.
     pub fn dump_running(&self) -> bool {
-        self.loc_rib().is_some_and(|l| l.dump.is_some())
+        self.feed.as_ref().is_some_and(|f| f.adj_in.is_some())
+            || self.loc_rib().is_some_and(|l| l.dump.is_some())
     }
 
-    /// Where the dump is, and how many rows it may queue now. `None`
-    /// when there is no dump; zero rows when the queue is half full, and
-    /// the cursor is then parked until a later tick.
-    pub fn dump_next(&mut self) -> Option<(BmpFamily, Option<IpNet>, usize)> {
+    /// What the dump reads next, and how many rows it may queue now.
+    /// `None` when there is no dump; zero rows when the queue is half
+    /// full, and the dump is then parked until a later tick. The
+    /// Adj-RIBs-In go first, then the Loc-RIB.
+    pub fn dump_job(&mut self) -> Option<(DumpJob, usize)> {
         let room = self.dump_room().min(loc_rib::DUMP_CHUNK);
-        let cursor = self.feed.as_mut()?.loc_rib.as_mut()?.dump.as_mut()?;
+        let feed = self.feed.as_mut()?;
+        if let Some(dump) = &mut feed.adj_in
+            && let Some((step, after)) = dump.position()
+        {
+            dump.parked = room == 0;
+            let job = match step {
+                DumpStep::Received { ident, family } => DumpJob::Received {
+                    ident,
+                    peer: dump.peer(ident)?,
+                    family,
+                    after,
+                },
+                DumpStep::Accepted { family } => DumpJob::Accepted { family, after },
+            };
+            return Some((job, room));
+        }
+        let cursor = feed.loc_rib.as_mut()?.dump.as_mut()?;
         let (family, after) = cursor.position()?;
         cursor.parked = room == 0;
-        Some((family, after, room))
+        Some((DumpJob::LocRib { family, after }, room))
     }
 
-    /// Queue one chunk of the dump: `rows` of `family`, which end the
-    /// family's table when `done`.
+    /// `count` routes of the table the Adj-RIBs-In dump is walking were
+    /// queued, `last` being the last prefix walked; `done` when the
+    /// table ends there.
+    fn adj_in_advance(&mut self, count: usize, last: Option<IpNet>, done: bool) {
+        // The session may be gone by now: the queue was full after all.
+        let Some(feed) = &mut self.feed else {
+            return;
+        };
+        let Some(dump) = &mut feed.adj_in else {
+            return;
+        };
+        dump.advance(count, last);
+        feed.adj_in_dumped = dump.rows;
+        if done && dump.step_done() {
+            feed.adj_in = None;
+        }
+    }
+
+    /// The table the Adj-RIBs-In dump was to walk is not walked: the
+    /// neighbor it is of is no longer the one the session was told of,
+    /// and a Peer Down has said so.
+    pub fn dump_skip(&mut self) {
+        self.adj_in_advance(0, None, true);
+    }
+
+    /// Queue one chunk of a neighbor's Adj-RIB-In: `rows` of `family`,
+    /// each prefix with the paths the neighbor sent for it, which end the
+    /// table when `done`.
+    pub fn dump_received<'a>(
+        &mut self,
+        name: &str,
+        rib: NeighborRib,
+        family: BmpFamily,
+        rows: impl Iterator<Item = (IpNet, &'a [BgpRib])>,
+        done: bool,
+    ) {
+        let mut count = 0;
+        let mut last = None;
+        for (prefix, paths) in rows {
+            for path in paths {
+                let route = rib.route(prefix, path.remote_id, Some(path), None);
+                self.feed(name, BmpEvent::Route(route));
+                count += 1;
+            }
+            last = Some(prefix);
+        }
+        if done {
+            self.feed(name, rib.end_of_rib(family));
+        }
+        self.adj_in_advance(count, last, done);
+    }
+
+    /// Queue one chunk of what policy left of the neighbors' routes:
+    /// `rows` are prefixes of `family` with their candidate paths, which
+    /// end the table when `done`. A path is reported when it is from a
+    /// neighbor the session was told of when it opened, and `current`
+    /// still gives that neighbor the epoch it had then. No more than
+    /// about `room` routes are queued; the walk goes on from where this
+    /// stopped. At the end of the table each of those neighbors gets its
+    /// End-of-RIB — in a chunk of their own when the routes of this one
+    /// leave no room for them, so that a session with many neighbors
+    /// does not close its dump with a burst on top of a full chunk.
+    pub fn dump_accepted<'a>(
+        &mut self,
+        name: &str,
+        family: BmpFamily,
+        rows: impl Iterator<Item = (IpNet, &'a Vec<BgpRib>)>,
+        done: bool,
+        room: usize,
+        current: impl Fn(usize) -> Option<u32>,
+    ) {
+        let Some(dump) = self.feed.as_ref().and_then(|f| f.adj_in.as_ref()) else {
+            return;
+        };
+        let ribs: HashMap<usize, NeighborRib> = dump
+            .peers()
+            .filter(|(ident, peer)| {
+                peer.families.add_path(family).is_some() && current(*ident) == Some(peer.epoch)
+            })
+            .map(|(ident, peer)| {
+                let rib = NeighborRib {
+                    ident,
+                    epoch: peer.epoch,
+                    families: peer.families,
+                    post_policy: true,
+                };
+                (ident, rib)
+            })
+            .collect();
+        let mut count = 0;
+        let mut last = None;
+        let mut walked_all = true;
+        for (prefix, paths) in rows {
+            if count >= room {
+                walked_all = false;
+                break;
+            }
+            for path in paths {
+                if let Some(rib) = ribs.get(&path.ident) {
+                    let route = rib.route(prefix, path.remote_id, Some(path), None);
+                    self.feed(name, BmpEvent::Route(route));
+                    count += 1;
+                }
+            }
+            last = Some(prefix);
+        }
+        let done = done && walked_all && (count == 0 || count + ribs.len() <= room);
+        if done {
+            let mut ended: Vec<&NeighborRib> = ribs.values().collect();
+            ended.sort_unstable_by_key(|rib| rib.ident);
+            for rib in ended {
+                self.feed(name, rib.end_of_rib(family));
+            }
+        }
+        self.adj_in_advance(count, last, done);
+    }
+
+    /// Queue one chunk of the Loc-RIB's dump: `rows` of `family`, which
+    /// end the family's table when `done`.
     pub fn dump_rows<'a>(
         &mut self,
         name: &str,
@@ -519,7 +723,7 @@ impl TargetHandle {
         for (prefix, row) in rows {
             self.feed(
                 name,
-                BmpEvent::Route(route_event(epoch, prefix, Some(row), None)),
+                BmpEvent::Route(BmpRoute::loc_rib(epoch, prefix, Some(row), None)),
             );
             count += 1;
             last = Some(prefix);
@@ -530,6 +734,7 @@ impl TargetHandle {
                 BmpEvent::EndOfRib {
                     peer: BmpPeerId::LocRib,
                     epoch,
+                    post_policy: false,
                     family,
                 },
             );
@@ -549,28 +754,6 @@ impl TargetHandle {
     }
 }
 
-/// A row of the Loc-RIB as a route event. An IPv4 route learned with an
-/// IPv6 next hop keeps that next hop beside its attributes.
-fn route_event(
-    epoch: u32,
-    prefix: IpNet,
-    row: Option<&BgpRib>,
-    time: Option<SystemTime>,
-) -> BmpRoute {
-    let nexthop6 = match prefix {
-        IpNet::V4(_) => row.and_then(|r| r.enhe_egress).map(|(nexthop, _)| nexthop),
-        IpNet::V6(_) => None,
-    };
-    BmpRoute {
-        peer: BmpPeerId::LocRib,
-        epoch,
-        prefix,
-        attr: row.map(|r| r.attr.clone()),
-        nexthop6,
-        time,
-    }
-}
-
 /// The peers a session has announced and not taken back: the per-peer
 /// header of each, and the epoch its routes go under.
 #[derive(Debug, Default)]
@@ -578,12 +761,15 @@ struct Announced(HashMap<BmpPeerId, (u32, PerPeerHeader)>);
 
 impl Announced {
     /// The header for a route of `peer` reported under `epoch`, stamped
-    /// with `time`. `None` when that is not the announcement in force:
-    /// the route is of a peer that is gone, or of an earlier life of it.
+    /// with `time`; `post_policy` says which of a neighbor's two RIBs the
+    /// route is of (the L flag, RFC 7854 §4.2). `None` when that is not
+    /// the announcement in force: the route is of a peer that is gone, or
+    /// of an earlier life of it.
     fn header(
         &self,
         peer: BmpPeerId,
         epoch: u32,
+        post_policy: bool,
         time: Option<SystemTime>,
     ) -> Option<PerPeerHeader> {
         let (current, header) = self.0.get(&peer)?;
@@ -591,6 +777,9 @@ impl Announced {
             return None;
         }
         let mut header = header.clone();
+        if post_policy {
+            header.flags = header.flags.with(PeerFlags::L, true);
+        }
         match time {
             Some(time) => header.set_time(time),
             // RFC 7854 §4.2: zero when the time is not known.
@@ -930,7 +1119,9 @@ impl TargetTask {
                 BmpMessage::PeerDown((*down).clone())
             }
             BmpEvent::Route(route) => {
-                let Some(peer) = announced.header(route.peer, route.epoch, route.time) else {
+                let Some(peer) =
+                    announced.header(route.peer, route.epoch, route.post_policy, route.time)
+                else {
                     return;
                 };
                 let Some(update) = update::route(&route) else {
@@ -946,9 +1137,10 @@ impl TargetTask {
             BmpEvent::EndOfRib {
                 peer,
                 epoch,
+                post_policy,
                 family,
             } => {
-                let Some(peer) = announced.header(peer, epoch, None) else {
+                let Some(peer) = announced.header(peer, epoch, post_policy, None) else {
                     return;
                 };
                 let Some(update) = update::end_of_rib(family) else {
