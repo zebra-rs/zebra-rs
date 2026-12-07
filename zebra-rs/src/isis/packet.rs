@@ -959,7 +959,7 @@ pub fn csnp_recv(link: &mut LinkTop, level: Level, pdu: IsisCsnp) {
                         // If the reported value is newer than the database
                         // value, Set SSNflag, and if C is a non-broadcast
                         // circuit Clear SRMflag.
-                        flood::ssn_set(link, level, lsp);
+                        ssn_set_held(link, level, &lsp.lsp_id);
 
                         if link.is_p2p() {
                             flood::srm_clear(link, level, &lsp.lsp_id);
@@ -1123,7 +1123,7 @@ pub fn psnp_recv(link: &mut LinkTop, level: Level, pdu: IsisPsnp) {
                         // If the reported value is newer than the database
                         // value, Set SSNflag, and if C is a non-broadcast
                         // circuit Clear SRMflag.
-                        flood::ssn_set(link, level, lsp);
+                        ssn_set_held(link, level, &lsp.lsp_id);
 
                         if link.is_p2p() {
                             flood::srm_clear(link, level, &lsp.lsp_id);
@@ -1171,6 +1171,31 @@ pub fn psnp_recv(link: &mut LinkTop, level: Level, pdu: IsisPsnp) {
             }
         }
     }
+}
+
+/// Set the SSN flag of an LSP this router holds: the next PSNP on the
+/// circuit lists it, as this router holds it.
+///
+/// The SSN flag belongs to the LSP in the database (ISO 10589 7.3.15.2
+/// b, 7.3.15.4), and a PSNP lists the flagged LSPs with the sequence
+/// numbers they have there. That is what makes a PSNP a request when a
+/// neighbour reports a newer LSP: the neighbour reads an older sequence
+/// number than its own and sends its LSP. The flag used to be set with
+/// the entry the neighbour had sent, so the PSNP gave the neighbour its
+/// own sequence number back. The neighbour read that this router had
+/// the LSP, on a point-to-point circuit as an acknowledgement, and
+/// sent nothing: a newer LSP learned of from a CSNP was not fetched,
+/// and a CSNP is all a LAN has for an LSP that was lost on the way.
+fn ssn_set_held(link: &mut LinkTop, level: Level, lsp_id: &IsisLspId) {
+    let Some(held) = link
+        .lsdb
+        .get(&level)
+        .get(lsp_id)
+        .map(|lsa| IsisLspEntry::from_lsp(&lsa.lsp))
+    else {
+        return;
+    };
+    flood::ssn_set(link, level, &held);
 }
 
 /// Whether a sequence numbers PDU, complete or partial, received on
@@ -2262,6 +2287,104 @@ mod snp_recv_tests {
     fn to_report(isis: &Isis) -> Vec<u8> {
         let flood = isis.lsdb.get(&Level::L2).adj.get(&IFINDEX).unwrap();
         flood.ssn.0.keys().map(|lsp_id| lsp_id.id[5]).collect()
+    }
+
+    /// What the next PSNP on the circuit lists: (router, sequence number,
+    /// checksum).
+    fn report(isis: &Isis) -> Vec<(u8, u32, u16)> {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&IFINDEX).unwrap();
+        flood
+            .ssn
+            .0
+            .values()
+            .map(|entry| (entry.lsp_id.id[5], entry.seq_number, entry.checksum))
+            .collect()
+    }
+
+    /// An entry of a sequence numbers PDU as a neighbour holds the LSP:
+    /// another checksum than this router's copy has.
+    fn theirs(n: u8, seq_number: u32) -> Vec<IsisTlv> {
+        let entries = vec![IsisLspEntry {
+            lsp_id: id(n),
+            hold_time: 900,
+            seq_number,
+            checksum: 0x2222,
+        }];
+        vec![IsisTlvLspEntries { entries }.into()]
+    }
+
+    /// A neighbour reports a newer LSP than the one this router holds.
+    /// The PSNP that answers lists the LSP as this router holds it: the
+    /// neighbour reads an older sequence number than its own there and
+    /// sends its LSP. Given its own sequence number back it would read
+    /// that this router has the LSP, and send nothing.
+    #[tokio::test]
+    async fn a_newer_lsp_in_a_csnp_is_asked_for_with_the_version_held() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            hold(&mut isis, 3, 5);
+            hold(&mut isis, 4, 5);
+            let mut pdu = csnp(2, &[(4, 5)]);
+            pdu.tlvs.extend(theirs(3, 7));
+            recv_csnp(&mut isis, Level::L2, pdu);
+            assert_eq!(report(&isis), [(3, 5, 0x1111)], "{network_type:?}");
+        }
+    }
+
+    /// The same for a PSNP, which a neighbour on a point-to-point
+    /// circuit sends for an LSP it has just taken, and the DIS of a LAN
+    /// gets from a router that asks.
+    #[tokio::test]
+    async fn a_newer_lsp_in_a_psnp_is_asked_for_with_the_version_held() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            hold(&mut isis, 3, 5);
+            let mut pdu = psnp(2, &[]);
+            pdu.tlvs = theirs(3, 7);
+            recv_psnp(&mut isis, Level::L2, pdu);
+            assert_eq!(report(&isis), [(3, 5, 0x1111)], "{network_type:?}");
+        }
+    }
+
+    /// An LSP this router does not hold at all is asked for with
+    /// sequence number zero, which is older than any.
+    #[tokio::test]
+    async fn an_lsp_that_is_not_held_is_asked_for_with_sequence_number_zero() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        let mut pdu = csnp(2, &[]);
+        pdu.tlvs = theirs(3, 7);
+        recv_csnp(&mut isis, Level::L2, pdu);
+        assert_eq!(report(&isis), [(3, 0, 0x2222)]);
+
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        let mut pdu = psnp(2, &[]);
+        pdu.tlvs = theirs(3, 7);
+        recv_psnp(&mut isis, Level::L2, pdu);
+        assert_eq!(report(&isis), [(3, 0, 0x2222)]);
+    }
+
+    /// On a point-to-point circuit the neighbour that reports a newer
+    /// LSP is not sent this router's older one.
+    #[tokio::test]
+    async fn a_newer_lsp_at_the_neighbor_is_not_sent_the_older_one() {
+        let mut isis = isis_with_neighbor(NetworkType::P2p, NfsmState::Up);
+        hold(&mut isis, 3, 5);
+        flood::srm_set(&mut isis.link_top(IFINDEX).unwrap(), Level::L2, &id(3));
+        let mut pdu = psnp(2, &[]);
+        pdu.tlvs = theirs(3, 7);
+        recv_psnp(&mut isis, Level::L2, pdu);
+        assert_eq!(to_send(&isis), NONE);
+        assert_eq!(report(&isis), [(3, 5, 0x1111)]);
+
+        // The same when it is a CSNP that reports it.
+        let mut isis = isis_with_neighbor(NetworkType::P2p, NfsmState::Up);
+        hold(&mut isis, 3, 5);
+        flood::srm_set(&mut isis.link_top(IFINDEX).unwrap(), Level::L2, &id(3));
+        let mut pdu = csnp(2, &[]);
+        pdu.tlvs = theirs(3, 7);
+        recv_csnp(&mut isis, Level::L2, pdu);
+        assert_eq!(to_send(&isis), NONE);
+        assert_eq!(report(&isis), [(3, 5, 0x1111)]);
     }
 
     /// What a CSNP is for: the neighbour lists what it holds, and what
