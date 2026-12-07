@@ -989,6 +989,9 @@ impl ConfigManager {
                     errors.push(format!("'{line}': {e}"));
                 }
             }
+            if let Err(e) = check::rpki_static(&path, &keys) {
+                errors.push(format!("'{line}': {e}"));
+            }
         }
         errors
     }
@@ -3229,6 +3232,14 @@ fn is_process(paths: &[CommandPath]) -> bool {
     ) && paths.get(1).is_some_and(|p| p.name == "process")
 }
 
+/// `show rpki ...` — the validation database, one per daemon, served
+/// by the RPKI task. Anchored on the root: `show bgp ... rpki ...` is
+/// BGP's.
+fn is_rpki(paths: &[CommandPath]) -> bool {
+    paths.first().is_some_and(|p| p.name == "show")
+        && paths.get(1).is_some_and(|p| p.name == "rpki")
+}
+
 /// `show pim ...`, `show igmp ...` and `show mroute` — all served by
 /// the PIM task (IGMP membership tracking and the multicast routing
 /// table live inside the PIM module).
@@ -3273,6 +3284,9 @@ const SHOW_PROTOS: &[ShowProto] = &[
     // First: a process name is a free-form key (`show process
     // kea-dhcp4@red`) and must not be taken for another protocol's node.
     (is_process, "process", "Process"),
+    // Before the `any`-node tests below: nothing after `show rpki` is
+    // theirs, whatever a key under it is called.
+    (is_rpki, "rpki", "RPKI"),
     (is_bgp, "bgp", "BGP"),
     (is_ospfv3, "ospfv3", "OSPFv3"),
     (is_ospf, "ospf", "OSPF"),
@@ -11403,3 +11417,7 @@ mod sonic_tests;
 #[cfg(test)]
 #[path = "configdb_tests.rs"]
 mod configdb_tests;
+
+#[cfg(test)]
+#[path = "rpki_tests.rs"]
+mod rpki_tests;

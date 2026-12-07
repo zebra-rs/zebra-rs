@@ -410,6 +410,28 @@ pub struct As4Path {
     pub length: u32,
 }
 
+/// The Route Origin ASN of a route (RFC 6811 §2), as
+/// [`As4Path::origin_as`] derives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OriginAs {
+    /// The route originates from this AS.
+    As(u32),
+    /// The RFC's distinguished value "NONE": the path ends in an AS_SET,
+    /// so no single AS originates the route. No VRP can match it; a
+    /// route with this origin is Invalid when a VRP covers its prefix
+    /// and NotFound otherwise.
+    None,
+}
+
+impl fmt::Display for OriginAs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OriginAs::As(asn) => write!(f, "{asn}"),
+            OriginAs::None => f.write_str("none"),
+        }
+    }
+}
+
 impl AttrEmitter for As4Path {
     fn attr_flags(&self) -> AttrFlags {
         AttrFlags::new().with_transitive(true)
@@ -463,7 +485,7 @@ impl As4Path {
     /// AS-Path rendered exactly like FRR's `aspath->str`, the form FRR runs
     /// its AS-path access-list regexes against. Segments are space-joined;
     /// AS_SET / AS_CONFED_SET members are comma-separated inside their
-    /// delimiters (e.g. `65001 {65010,65011} 65003`). Used only for policy
+    /// delimiters (e.g. `65001 {65010 65011} 65003`). Used only for policy
     /// AS-path matching so patterns behave identically to FRR; `show`
     /// output continues to use [`as_path_display`](Self::as_path_display).
     pub fn as_path_frr_string(&self) -> String {
@@ -853,6 +875,35 @@ impl As4Path {
             .iter()
             .find(|seg| seg.typ == AS_SEQ)
             .and_then(|seg| seg.asn.first().copied())
+    }
+
+    /// The Route Origin ASN of RFC 6811 §2, the AS a route is validated
+    /// against the RPKI as coming from. It is read off the *final*
+    /// segment of the path:
+    ///
+    /// - an AS_SEQUENCE: its rightmost AS;
+    /// - an AS_CONFED_SEQUENCE or AS_CONFED_SET, or no segment at all
+    ///   (a route originated inside this AS or its confederation):
+    ///   `local_as`, the speaker's own AS;
+    /// - anything else — an AS_SET: [`OriginAs::None`], which no VRP
+    ///   matches.
+    ///
+    /// A final AS_SEQUENCE with no AS in it names no origin either. A
+    /// received AS_PATH cannot have one (a zero-length segment is
+    /// malformed), so this only keeps a hand-built path from being read
+    /// as locally originated.
+    pub fn origin_as(&self, local_as: u32) -> OriginAs {
+        let Some(last) = self.segs.back() else {
+            return OriginAs::As(local_as);
+        };
+        match last.typ {
+            AS_SEQ => last
+                .asn
+                .last()
+                .map_or(OriginAs::None, |&asn| OriginAs::As(asn)),
+            AS_CONFED_SEQ | AS_CONFED_SET => OriginAs::As(local_as),
+            _ => OriginAs::None,
+        }
     }
 
     /// Consolidate continuous AS_SEQUENCE segments into one.
@@ -1646,5 +1697,67 @@ mod tests {
         aspath.remove_private_as_mut(200);
         aspath.prepend_mut(As4Path::from(vec![200]));
         assert_eq!(aspath.to_string(), "200");
+    }
+
+    /// RFC 6811 §2, "Route Origin ASN": read off the final segment.
+    #[test]
+    fn origin_as_is_read_off_the_final_segment() {
+        const LOCAL: u32 = 64500;
+        let origin = |path: &str| As4Path::from_str(path).unwrap().origin_as(LOCAL);
+
+        // AS_SEQUENCE: its rightmost AS.
+        assert_eq!(origin("65001"), OriginAs::As(65001));
+        assert_eq!(origin("65003 65002 65001"), OriginAs::As(65001));
+        assert_eq!(origin("65003 4200000001"), OriginAs::As(4_200_000_001));
+        // A prepended origin is still the origin.
+        assert_eq!(origin("65002 65001 65001 65001"), OriginAs::As(65001));
+        // An AS_SET earlier in the path does not matter; only the final
+        // segment is read.
+        assert_eq!(origin("{65010 65011} 65001"), OriginAs::As(65001));
+        assert_eq!(origin("(64512) 65002 65001"), OriginAs::As(65001));
+
+        // The AS_PATH is empty: the speaker's own AS.
+        assert_eq!(As4Path::new().origin_as(LOCAL), OriginAs::As(LOCAL));
+        // Ends in a confederation segment, of either kind: the same.
+        assert_eq!(origin("(64512 64513)"), OriginAs::As(LOCAL));
+        assert_eq!(origin("65002 65001 (64512)"), OriginAs::As(LOCAL));
+        assert_eq!(origin("[64512 64513]"), OriginAs::As(LOCAL));
+
+        // Ends in an AS_SET: the distinguished value NONE.
+        assert_eq!(origin("65002 {65010 65011}"), OriginAs::None);
+        assert_eq!(origin("{65010}"), OriginAs::None);
+        // Also when a confederation segment precedes it.
+        assert_eq!(origin("(64512) {65010 65011}"), OriginAs::None);
+    }
+
+    /// A segment type this codec does not know, and an AS_SEQUENCE with
+    /// nothing in it, name no origin. Neither is read as "originated
+    /// here", which would let a local VRP match.
+    #[test]
+    fn origin_as_of_a_path_no_as_ends_is_none() {
+        let path = |typ: u8, asn: Vec<u32>| As4Path {
+            segs: VecDeque::from(vec![
+                As4Segment {
+                    typ: AS_SEQ,
+                    asn: vec![65002],
+                },
+                As4Segment { typ, asn },
+            ]),
+            length: 0,
+        };
+        assert_eq!(path(AS_SEQ, vec![]).origin_as(64500), OriginAs::None);
+        assert_eq!(path(9, vec![65001]).origin_as(64500), OriginAs::None);
+        assert_eq!(path(0, vec![65001]).origin_as(64500), OriginAs::None);
+        // The control: the same shape with a real final sequence.
+        assert_eq!(
+            path(AS_SEQ, vec![65001]).origin_as(64500),
+            OriginAs::As(65001)
+        );
+    }
+
+    #[test]
+    fn origin_as_displays_as_the_number_or_none() {
+        assert_eq!(OriginAs::As(65001).to_string(), "65001");
+        assert_eq!(OriginAs::None.to_string(), "none");
     }
 }
