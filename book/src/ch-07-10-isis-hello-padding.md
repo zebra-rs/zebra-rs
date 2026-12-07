@@ -31,6 +31,10 @@ byte-identical to FRR and Cisco IOS behaviour. The interface MTU is
 read from the kernel via netlink; there is no separate zebra-rs MTU
 configuration.
 
+A [GRE tunnel](ch-07-15-isis-gre.md) has neither header: the frame is
+the PDU, and the padder fills it to the tunnel's MTU itself, 1476 octets
+on a `gre` tunnel over a 1500-octet link.
+
 ## Frames above 1500 bytes: the jumbo LLC EtherType
 
 IS-IS rides IEEE 802.3 with an 802.2 LLC header, so the two bytes after

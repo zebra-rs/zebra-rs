@@ -1,0 +1,32 @@
+# r1 — IS-IS on the GRE tunnel `gre1` (IPv4 underlay) to r2. The tunnel
+# is made by the feature with `ip tunnel add`; no `network-type` here:
+# the kernel says the device is point-to-point, and so is the circuit.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.94.1/32
+  ipv6:
+    address: 2001:db8:94::1/128
+- if-name: gre1
+  ipv4:
+    address: 10.0.96.1/30
+  ipv6:
+    address: 2001:db8:96:1::1/64
+router:
+  isis:
+    net: 49.0094.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    # Below the MTU of both tunnels (1476 and 1448).
+    lsp-mtu: 1400
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: gre1
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true

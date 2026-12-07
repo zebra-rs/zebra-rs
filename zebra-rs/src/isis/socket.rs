@@ -1,4 +1,5 @@
-use std::os::fd::AsRawFd;
+use std::io::IoSlice;
+use std::os::fd::{AsRawFd, RawFd};
 
 use nix::sys::socket::{self, LinkAddr, SockaddrLike};
 use socket2::{Domain, SockFilter, Socket, Type};
@@ -169,7 +170,7 @@ fn isis_mreq(ifindex: u32, group: &[u8; 6]) -> libc::packet_mreq {
     mreq
 }
 
-pub fn link_addr(protocol: u16, ifindex: u32, addr: Option<[u8; 6]>) -> LinkAddr {
+fn sockaddr_ll(protocol: u16, ifindex: u32, addr: Option<[u8; 6]>) -> libc::sockaddr_ll {
     let mut sll = libc::sockaddr_ll {
         sll_family: libc::AF_PACKET as u16,
         sll_protocol: protocol.to_be(),
@@ -183,8 +184,63 @@ pub fn link_addr(protocol: u16, ifindex: u32, addr: Option<[u8; 6]>) -> LinkAddr
         sll.sll_halen = 6;
         sll.sll_addr[..6].copy_from_slice(&addr);
     }
+    sll
+}
+
+pub fn link_addr(protocol: u16, ifindex: u32, addr: Option<[u8; 6]>) -> LinkAddr {
+    let sll = sockaddr_ll(protocol, ifindex, addr);
     let ssl_len = std::mem::size_of_val(&sll) as libc::socklen_t;
     unsafe { LinkAddr::from_raw(&sll as *const _ as *const _, Some(ssl_len)) }.unwrap()
+}
+
+/// The longest hardware address a network device has (the kernel's
+/// `MAX_ADDR_LEN`).
+const MAX_ADDR_LEN: usize = 32;
+
+/// The address a frame is sent to: a `sockaddr_ll` with the room behind
+/// it that the longest hardware address takes.
+///
+/// A `sockaddr_ll` has eight octets for the address, which is enough
+/// for Ethernet's six. But a send on a `SOCK_DGRAM` packet socket is
+/// refused, `EINVAL`, when the address handed over is shorter than the
+/// *device's* own, whatever length the address states (`packet_snd`:
+/// `msg_namelen < dev->addr_len + offsetof(sockaddr_ll, sll_addr)`). An
+/// ip6gre tunnel's hardware address is its local IPv6 address, sixteen
+/// octets: with a plain `sockaddr_ll` no frame was ever sent on one.
+#[repr(C)]
+struct SendAddr {
+    sll: libc::sockaddr_ll,
+    room: [u8; MAX_ADDR_LEN - 8],
+}
+
+/// Send `iov` as one frame out of `ifindex`, under `protocol`, to the
+/// link-layer address `dest` where the link has addresses.
+pub fn send_frame(
+    fd: RawFd,
+    iov: &[IoSlice<'_>],
+    protocol: u16,
+    ifindex: u32,
+    dest: Option<[u8; 6]>,
+) -> std::io::Result<usize> {
+    let mut addr = SendAddr {
+        sll: sockaddr_ll(protocol, ifindex, dest),
+        room: [0; MAX_ADDR_LEN - 8],
+    };
+    // Zeroed and then filled in: `msghdr` has padding fields on some C
+    // libraries, which a literal would have to name.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_name = &mut addr as *mut SendAddr as *mut libc::c_void;
+    msg.msg_namelen = std::mem::size_of::<SendAddr>() as libc::socklen_t;
+    // An `IoSlice` is an `iovec` (the standard library says so), and
+    // `sendmsg` does not write through the pointer.
+    msg.msg_iov = iov.as_ptr() as *mut libc::iovec;
+    msg.msg_iovlen = iov.len() as _;
+    let sent = unsafe { libc::sendmsg(fd, &msg, 0) };
+    if sent < 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(sent as usize)
+    }
 }
 
 #[cfg(test)]
@@ -243,6 +299,40 @@ mod tests {
             assert!(!link_is_gone(&err(errno)), "errno {errno}");
         }
         assert!(!link_is_gone(&std::io::Error::other("no errno")));
+    }
+
+    /// The address a frame is sent to has room for a hardware address
+    /// of any device, behind a `sockaddr_ll` laid out as the kernel
+    /// reads it: twelve octets, then the address. Twenty octets in all,
+    /// a `sockaddr_ll` and no more, is what an ip6gre tunnel refuses.
+    #[test]
+    fn the_send_address_has_room_for_any_hardware_address() {
+        let before_addr = std::mem::offset_of!(libc::sockaddr_ll, sll_addr);
+        assert_eq!(before_addr, 12);
+        assert_eq!(std::mem::offset_of!(SendAddr, sll), 0);
+        assert_eq!(std::mem::size_of::<SendAddr>(), before_addr + MAX_ADDR_LEN);
+        // An ip6gre tunnel's address is an IPv6 address.
+        assert!(std::mem::size_of::<SendAddr>() >= before_addr + 16);
+        assert!(std::mem::size_of::<libc::sockaddr_ll>() < before_addr + 16);
+    }
+
+    /// What the frame is sent under and to is in the `sockaddr_ll`: the
+    /// protocol in network order, the interface, and the six octets of
+    /// a group address, or no address at all on a link that has none.
+    #[test]
+    fn the_sockaddr_names_the_protocol_the_link_and_the_group() {
+        let sll = sockaddr_ll(0x00FE, 7, None);
+        assert_eq!(sll.sll_family, libc::AF_PACKET as u16);
+        assert_eq!(sll.sll_protocol, 0x00FEu16.to_be());
+        assert_eq!(sll.sll_ifindex, 7);
+        assert_eq!(sll.sll_halen, 0);
+        assert_eq!(sll.sll_addr, [0; 8]);
+
+        let sll = sockaddr_ll(53, 7, Some(P2P_ISS));
+        assert_eq!(sll.sll_protocol, 53u16.to_be());
+        assert_eq!(sll.sll_halen, 6);
+        assert_eq!(&sll.sll_addr[..6], &P2P_ISS[..]);
+        assert_eq!(&sll.sll_addr[6..], &[0, 0]);
     }
 
     /// Guard the exact IS-IS group MACs — AllL1ISs, AllL2ISs, AllISs.

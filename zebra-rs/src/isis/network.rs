@@ -9,11 +9,13 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use netlink_packet_route::link::LinkFlags;
+
 use crate::isis_info;
 use crate::rib::MacAddr;
 
 use super::lsp::{Packet, PacketMessage};
-use super::socket::link_addr;
+use super::socket::send_frame;
 use super::{Level, Message};
 
 fn hexdump(data: &[u8]) {
@@ -165,7 +167,88 @@ fn llc_length_type(payload_len: usize) -> u16 {
     }
 }
 
-pub async fn write_packet(sock: Arc<AsyncFd<Socket>>, mut rx: UnboundedReceiver<PacketMessage>) {
+/// The GRE protocol type of OSI (RFC 1701): what a tunnel carries an
+/// IS-IS PDU under, and what the socket filter's second arm asks for.
+pub const GRE_PROTO_OSI: u16 = 0x00FE;
+
+/// How a link carries an IS-IS PDU: what goes before it in the frame,
+/// and what the frame says it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Framing {
+    /// An IEEE 802 link: the PDU follows an 802.2 LLC header, the frame
+    /// goes to one of the IS-IS group addresses, and its length/type
+    /// field is its length (or the jumbo-LLC EtherType).
+    Llc,
+    /// A point-to-point link with no Ethernet header, a GRE tunnel
+    /// above all: the frame is the PDU, under protocol type 0x00FE.
+    /// There is no LLC header and no address to send to.
+    Bare,
+}
+
+impl Framing {
+    /// The framing of a link with these interface flags, which is the
+    /// rule FRR's `open_packet_socket` has: a broadcast link is LLC, a
+    /// point-to-point link that is not one is bare. Anything else (the
+    /// loopback) sends nothing, and stays LLC.
+    ///
+    /// Sending LLC on a tunnel put `FE FE 03` after the GRE header and
+    /// the frame's length where the GRE protocol type goes. Another
+    /// zebra-rs read it (the socket filter looks for the LLC octets
+    /// first), and no other router did: to FRR it is a "protocol
+    /// mismatch", dropped before the PDU is looked at.
+    pub fn of(flags: LinkFlags) -> Self {
+        if flags.contains(LinkFlags::Pointopoint) && !flags.contains(LinkFlags::Broadcast) {
+            Self::Bare
+        } else {
+            Self::Llc
+        }
+    }
+
+    /// What precedes the PDU in the frame.
+    pub fn header(self) -> &'static [u8] {
+        match self {
+            Self::Llc => &LLC_HDR,
+            Self::Bare => &[],
+        }
+    }
+
+    /// What to give the Hello padder for the padded PDU to fill a
+    /// payload of `payload` octets. The padder leaves room for an LLC
+    /// header whatever the link, so on a link that sends none the three
+    /// octets are given back: the PDU is the whole of the payload
+    /// there, and a Hello padded to a tunnel's MTU is that long.
+    pub fn pad_target(self, payload: usize) -> usize {
+        payload + LLC_HDR.len() - self.header().len()
+    }
+
+    /// The protocol field of the frame that carries a PDU of `pdu_len`
+    /// octets.
+    fn protocol(self, pdu_len: usize) -> u16 {
+        match self {
+            Self::Llc => llc_length_type(LLC_HDR.len() + pdu_len),
+            Self::Bare => GRE_PROTO_OSI,
+        }
+    }
+
+    /// The link-layer address the frame goes to: the group the caller
+    /// names, else the level's. A bare link has none.
+    fn dest(self, level: Level, dest: Option<MacAddr>) -> Option<[u8; 6]> {
+        match self {
+            Self::Llc => Some(match (dest, level) {
+                (Some(dest), _) => dest.octets(),
+                (None, Level::L1) => L1_ISS,
+                (None, Level::L2) => L2_ISS,
+            }),
+            Self::Bare => None,
+        }
+    }
+}
+
+pub async fn write_packet(
+    sock: Arc<AsyncFd<Socket>>,
+    mut rx: UnboundedReceiver<PacketMessage>,
+    framing: Framing,
+) {
     // Exits the loop when the event loop drops the sender on
     // instance teardown — same pattern as `ospf::network` and
     // `ospf::network_v6`.
@@ -179,29 +262,15 @@ pub async fn write_packet(sock: Arc<AsyncFd<Socket>>, mut rx: UnboundedReceiver<
             Packet::Bytes(buf) => buf,
         };
 
-        let iov = [IoSlice::new(&LLC_HDR), IoSlice::new(&buf)];
+        // An empty first slice on a bare link: the frame is the PDU.
+        let iov = [IoSlice::new(framing.header()), IoSlice::new(&buf)];
 
-        let iss = if let Some(dest) = dest {
-            dest.octets()
-        } else if level == Level::L1 {
-            L1_ISS
-        } else {
-            L2_ISS
-        };
-
-        let payload_len = LLC_HDR.len() + buf.len();
-        let sockaddr = link_addr(llc_length_type(payload_len), ifindex, Some(iss));
+        let protocol = framing.protocol(buf.len());
+        let dest = framing.dest(level, dest);
 
         let _res = sock
             .async_io(Interest::WRITABLE, |sock| {
-                socket::sendmsg(
-                    sock.as_raw_fd(),
-                    &iov,
-                    &[],
-                    socket::MsgFlags::empty(),
-                    Some(&sockaddr),
-                )
-                .map_err(|e| std::io::Error::from_raw_os_error(e as i32))
+                send_frame(sock.as_raw_fd(), &iov, protocol, ifindex, dest)
             })
             .await;
     }
@@ -243,6 +312,101 @@ mod tests {
             assert_eq!(pdu(frame), frame, "{frame:02x?}");
             assert!(isis_packet::parse(pdu(frame)).is_err(), "{frame:02x?}");
         }
+    }
+
+    /// The interface flags say how a link frames a PDU, by the rule FRR
+    /// has: LLC on a broadcast link, the bare PDU on a point-to-point
+    /// link that is not one. A GRE tunnel is the second kind, and LLC
+    /// on it is what no other router reads.
+    #[test]
+    fn the_interface_flags_say_how_a_link_frames() {
+        let up = LinkFlags::Up | LinkFlags::LowerUp;
+        let ethernet = up | LinkFlags::Broadcast | LinkFlags::Multicast;
+        let tunnel = up | LinkFlags::Pointopoint | LinkFlags::Noarp;
+        assert_eq!(Framing::of(ethernet), Framing::Llc);
+        assert_eq!(Framing::of(tunnel), Framing::Bare);
+        // A link that says both is an Ethernet with one neighbour.
+        assert_eq!(Framing::of(ethernet | LinkFlags::Pointopoint), Framing::Llc);
+        // The loopback, and a link that says nothing, send as before.
+        assert_eq!(Framing::of(up | LinkFlags::Loopback), Framing::Llc);
+        assert_eq!(Framing::of(LinkFlags::empty()), Framing::Llc);
+    }
+
+    /// An LLC frame: the header, the length of header and PDU as the
+    /// type, and the group address the caller names or the level's.
+    #[test]
+    fn an_llc_frame_has_the_header_its_length_and_a_group_address() {
+        let llc = Framing::Llc;
+        assert_eq!(llc.header(), &LLC_HDR[..]);
+        assert_eq!(llc.protocol(50), 53);
+        assert_eq!(llc.protocol(1497), 1500);
+        assert_eq!(llc.protocol(1498), ETH_P_JUMBO_LLC);
+        assert_eq!(llc.dest(Level::L1, None), Some(L1_ISS));
+        assert_eq!(llc.dest(Level::L2, None), Some(L2_ISS));
+        let all = Some(MacAddr::from(P2P_ISS));
+        assert_eq!(llc.dest(Level::L1, all), Some(P2P_ISS));
+        assert_eq!(llc.dest(Level::L2, all), Some(P2P_ISS));
+    }
+
+    /// A bare frame: nothing before the PDU, protocol type 0x00FE
+    /// whatever the length, and no address. It was an LLC frame with
+    /// its length for a protocol type, 0x05C4 for a padded Hello, which
+    /// FRR drops as a "protocol mismatch".
+    #[test]
+    fn a_bare_frame_is_the_pdu_under_the_osi_protocol_type() {
+        let bare = Framing::Bare;
+        assert_eq!(GRE_PROTO_OSI, 0x00FE);
+        assert!(bare.header().is_empty());
+        for pdu_len in [42, 1473, 1476, 1497, 4096] {
+            assert_eq!(bare.protocol(pdu_len), GRE_PROTO_OSI, "{pdu_len}");
+        }
+        for level in [Level::L1, Level::L2] {
+            assert_eq!(bare.dest(level, None), None);
+            assert_eq!(bare.dest(level, Some(MacAddr::from(P2P_ISS))), None);
+        }
+    }
+
+    /// What either framing sends, the reader reads back as the PDU.
+    #[test]
+    fn the_reader_takes_the_pdu_out_of_either_framing() {
+        for framing in [Framing::Llc, Framing::Bare] {
+            let frame = [framing.header(), &HELLO[..]].concat();
+            assert_eq!(pdu(&frame), &HELLO[..], "{framing:?}");
+        }
+    }
+
+    /// A Hello is padded to the link's payload: with an LLC header the
+    /// PDU is three octets short of it, and without one the PDU is all
+    /// of it. On a tunnel of MTU 1476 the padded Hello is 1476 octets,
+    /// as FRR's is, and was 1473.
+    #[test]
+    fn a_hello_is_padded_to_the_payload_the_framing_leaves() {
+        use isis_packet::{IsLevel, IsisP2pHello};
+
+        let padded = |framing: Framing, mtu: usize| {
+            let mut hello = IsisP2pHello {
+                circuit_type: IsLevel::L2,
+                source_id: "0000.0000.0001".parse().unwrap(),
+                hold_time: 30,
+                pdu_len: 0,
+                circuit_id: 1,
+                tlvs: Vec::new(),
+            };
+            hello.padding(framing.pad_target(mtu));
+            let packet = isis_packet::IsisPacket::from(
+                isis_packet::IsisType::P2pHello,
+                isis_packet::IsisPdu::P2pHello(hello),
+            );
+            let mut buf = BytesMut::new();
+            packet.emit(&mut buf);
+            framing.header().len() + buf.len()
+        };
+        for mtu in [1476, 1448, 1500] {
+            assert_eq!(padded(Framing::Bare, mtu), mtu, "bare, MTU {mtu}");
+            assert_eq!(padded(Framing::Llc, mtu), mtu, "LLC, MTU {mtu}");
+        }
+        assert_eq!(Framing::Llc.pad_target(1500), 1500);
+        assert_eq!(Framing::Bare.pad_target(1476), 1479);
     }
 
     /// Frames up to the 802.3 maximum state their own payload length —
