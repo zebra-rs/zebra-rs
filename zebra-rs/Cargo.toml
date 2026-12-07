@@ -182,6 +182,7 @@ isis-packet = { path = "../crates/isis-packet" }
 isis-macros = { path = "../crates/isis-macros" }
 packet-utils = { path = "../crates/packet-utils" }
 pim-packet = { path = "../crates/pim-packet" }
+rtr-packet = { path = "../crates/rtr-packet" }
 bfd-packet = { path = "../crates/bfd-packet" }
 nd-packet = { path = "../crates/nd-packet" }
 dhcp-packet = { path = "../crates/dhcp-packet" }

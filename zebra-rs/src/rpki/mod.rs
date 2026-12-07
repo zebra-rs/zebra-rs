@@ -6,25 +6,42 @@
 //! against that one table (RFC 6811): whether an AS may originate a
 //! prefix does not depend on the routing table the route was learned in.
 //!
-//! For now the table is filled from the configuration alone
-//! (`rpki static`); the RTR client that learns VRPs from a cache builds
-//! on it. A task that validates routes holds a [`Handle`]: it reads the
-//! database through it, and subscribes to be told ([`RpkiRx`]) which
-//! prefixes' VRPs changed, so that it can look at its routes to them
-//! again. BGP is that task (`bgp/rpki.rs`): it marks each received
+//! The table is the union of its sources: the configuration
+//! (`rpki static`) and each cache the task has an RTR session with
+//! (`rpki cache`, RFC 8210 and RFC 6810). A VRP is in effect while one
+//! source has it. A task that validates routes holds a [`Handle`]: it
+//! reads the database through it, and subscribes to be told ([`RpkiRx`])
+//! which prefixes' VRPs changed, so that it can look at its routes to
+//! them again. BGP is that task (`bgp/rpki.rs`): it marks each received
 //! route Valid / Invalid / NotFound for policy to match and does nothing
 //! else with the state. `docs/design/bgp-rpki-plan.md` has the whole
 //! design.
 //!
 //! * [`table`] — the VRP table and the validation of a route against it.
 //! * [`config`] — the `rpki static` list.
-//! * [`inst`] — the task: configuration in, database and changes out.
+//! * [`rtr`] — one RTR session as a state machine: events and the time
+//!   in, what to send and what to install out. No socket, no clock.
+//! * [`conn`] — one TCP connection to a cache: PDUs in and out.
+//! * [`cache`] — the `rpki cache` list, and each cache's session,
+//!   connection and share of the table.
+//! * [`tracing`] — `rpki tracing`.
+//! * [`inst`] — the task: configuration, connections and timers in,
+//!   database and changes out.
 //! * [`show`] — `show rpki …`.
 
+mod cache;
 mod config;
+mod conn;
 mod inst;
+mod rtr;
 mod show;
 mod table;
+mod tracing;
+
+#[cfg(test)]
+pub(crate) mod cache_tests;
+#[cfg(test)]
+mod rtr_tests;
 
 pub use inst::{Handle, Message, Rpki, RpkiRx, serve};
 pub use table::{RpkiDb, RpkiState};

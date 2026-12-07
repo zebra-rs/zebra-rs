@@ -560,6 +560,182 @@ pub fn rpki_static(path: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a config line can carry a node [`rpki_cache`] reads.
+pub fn rpki_cache_line(line: &str) -> bool {
+    line.starts_with("rpki cache ")
+}
+
+/// How many caches there can be: each has one bit of a VRP's sources
+/// (`rpki::table::MAX_CACHES`).
+const RPKI_MAX_CACHES: usize = 31;
+
+/// `rpki cache <name> …`: what the schema cannot say about the list.
+/// `leaves` are a whole config's [`rpki_cache_line`]s as (callback path,
+/// arguments); the result is one error per finding.
+///
+/// * A cache is not named `static`: that is what the local
+///   configuration is called where the sources of a VRP are listed.
+/// * There are no more caches than a VRP has source bits for.
+/// * The Expire interval is greater than the Refresh and the Retry
+///   interval, as RFC 8210 §6 requires of a cache. An interval that is
+///   not configured counts with its default, which is what the session
+///   runs with until the cache has sent its own.
+pub fn rpki_cache(leaves: &[(String, Vec<String>)]) -> Vec<String> {
+    // refresh, retry, expire, as configured.
+    let mut caches: BTreeMap<&str, [Option<u32>; 3]> = BTreeMap::new();
+    for (path, args) in leaves {
+        let Some(leaf) = path.strip_prefix("/rpki/cache") else {
+            continue;
+        };
+        let Some(name) = args.first() else {
+            continue;
+        };
+        let intervals = caches.entry(name).or_default();
+        let at = match leaf {
+            "/refresh-interval" => 0,
+            "/retry-interval" => 1,
+            "/expire-interval" => 2,
+            _ => continue,
+        };
+        intervals[at] = args.get(1).and_then(|word| word.parse().ok());
+    }
+    let mut errors = Vec::new();
+    if caches.contains_key("static") {
+        errors.push(
+            "rpki cache static: `static` names the local configuration (rpki static); \
+             use another name"
+                .to_string(),
+        );
+    }
+    if caches.len() > RPKI_MAX_CACHES {
+        errors.push(format!(
+            "rpki cache: {} caches, {RPKI_MAX_CACHES} at most",
+            caches.len()
+        ));
+    }
+    for (name, [refresh, retry, expire]) in caches {
+        let said = |value: Option<u32>, default: u32| match value {
+            Some(value) => value.to_string(),
+            None => format!("{default} (the default)"),
+        };
+        let expire_secs = expire.unwrap_or(7200);
+        for (what, value, default) in [
+            ("refresh-interval", refresh, 3600),
+            ("retry-interval", retry, 600),
+        ] {
+            if expire_secs <= value.unwrap_or(default) {
+                errors.push(format!(
+                    "rpki cache {name}: expire-interval {} must be greater than {what} {}",
+                    said(expire, 7200),
+                    said(value, default)
+                ));
+            }
+        }
+    }
+    errors
+}
+
+#[cfg(test)]
+mod rpki_cache_tests {
+    use super::{rpki_cache, rpki_cache_line};
+
+    fn leaves(lines: &[&str]) -> Vec<(String, Vec<String>)> {
+        lines
+            .iter()
+            .map(|line| {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                match words.as_slice() {
+                    [name] => ("/rpki/cache".to_string(), vec![name.to_string()]),
+                    [name, leaf, value] => (
+                        format!("/rpki/cache/{leaf}"),
+                        vec![name.to_string(), value.to_string()],
+                    ),
+                    _ => panic!("{line}"),
+                }
+            })
+            .collect()
+    }
+
+    const NONE: [&str; 0] = [];
+
+    #[test]
+    fn only_cache_lines_are_read() {
+        assert!(rpki_cache_line("rpki cache rtr1"));
+        assert!(rpki_cache_line("rpki cache rtr1 expire-interval 600"));
+        assert!(!rpki_cache_line("rpki static 192.0.2.0/24"));
+        assert!(!rpki_cache_line("rpki tracing session"));
+        assert!(!rpki_cache_line(
+            "router bgp neighbor 192.0.2.1 description rpki cache "
+        ));
+        // A line of another subtree that got in is passed over.
+        let other = vec![("/rpki/static".to_string(), vec!["192.0.2.0/24".to_string()])];
+        assert_eq!(rpki_cache(&other), NONE);
+        assert_eq!(rpki_cache(&[]), NONE);
+    }
+
+    #[test]
+    fn expire_is_above_refresh_and_retry() {
+        // Nothing configured: the defaults are a legal set.
+        assert_eq!(
+            rpki_cache(&leaves(&["rtr1", "rtr1 address 192.0.2.1"])),
+            NONE
+        );
+        // One above passes, equal does not.
+        assert_eq!(
+            rpki_cache(&leaves(&[
+                "rtr1 refresh-interval 900",
+                "rtr1 retry-interval 900",
+                "rtr1 expire-interval 901",
+            ])),
+            NONE
+        );
+        assert_eq!(
+            rpki_cache(&leaves(&[
+                "rtr1 refresh-interval 900",
+                "rtr1 retry-interval 900",
+                "rtr1 expire-interval 900",
+            ])),
+            [
+                "rpki cache rtr1: expire-interval 900 must be greater than refresh-interval 900",
+                "rpki cache rtr1: expire-interval 900 must be greater than retry-interval 900",
+            ]
+        );
+        // Each cache by itself, in the order of the names.
+        assert_eq!(
+            rpki_cache(&leaves(&[
+                "rtr2 refresh-interval 7200",
+                "rtr1 expire-interval 600",
+                "rtr1 refresh-interval 60",
+                "rtr3 retry-interval 600",
+            ])),
+            [
+                "rpki cache rtr1: expire-interval 600 must be greater than \
+                 retry-interval 600 (the default)",
+                "rpki cache rtr2: expire-interval 7200 (the default) must be greater than \
+                 refresh-interval 7200",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_name_and_the_number_of_caches() {
+        assert_eq!(rpki_cache(&leaves(&["static"])).len(), 1);
+        assert_eq!(rpki_cache(&leaves(&["static1", "Static"])), NONE);
+
+        let names: Vec<String> = (0..32).map(|i| format!("c{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(rpki_cache(&leaves(&names[..31])), NONE);
+        assert_eq!(
+            rpki_cache(&leaves(&names)),
+            ["rpki cache: 32 caches, 31 at most"]
+        );
+        // A cache counts once, however many lines it has.
+        let mut lines = names[..31].to_vec();
+        lines.extend(["c00 port 3323", "c00 retry-interval 5"]);
+        assert_eq!(rpki_cache(&leaves(&lines)), NONE);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{maximum_prefix, maximum_prefix_line};

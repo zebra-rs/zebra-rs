@@ -1293,6 +1293,20 @@ impl ConfigManager {
             }
         }
 
+        // RPKI caches: a name the list cannot take, more caches than
+        // there is room for, an Expire interval that is not above the
+        // other two. A startup config is only warned about, as above:
+        // the task then runs the cache with intervals it can use.
+        let caches = check::rpki_cache(&self.checked_lines(&candidate, check::rpki_cache_line));
+        if !caches.is_empty() {
+            if !startup {
+                return Err(anyhow::anyhow!(caches.join("\n")));
+            }
+            for error in &caches {
+                tracing::warn!("startup config: {error}");
+            }
+        }
+
         // A static route is a blackhole or an unreachable route, not
         // both. A startup config is only warned about, as above; the
         // route is then the one that says nothing. Only a config with

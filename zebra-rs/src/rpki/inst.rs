@@ -13,8 +13,11 @@ use crate::config::{
     Args, ConfigChannel, ConfigOp, ConfigRequest, DisplayRequest, ShowChannel, path_from_command,
 };
 
+use super::cache::{Cache, CacheConfig};
 use super::config::StaticConfig;
+use super::conn::{self, ConnEvent, Connector};
 use super::table::{RpkiDb, SOURCE_STATIC, Vrp};
+use super::tracing::Tracing;
 
 pub type ShowCallback = fn(&Rpki, Args, bool) -> Result<String, Error>;
 
@@ -49,7 +52,7 @@ pub enum RpkiRx {
 /// More changed prefixes than this in one step are told as
 /// [`RpkiRx::ChangedAll`]: one walk of every route is then cheaper than
 /// a range scan for each.
-const CHANGED_ALL_ABOVE: usize = 10_000;
+pub(super) const CHANGED_ALL_ABOVE: usize = 10_000;
 
 /// What a task that validates routes holds of the RPKI task: the
 /// database to read, and where to subscribe to its changes.
@@ -77,7 +80,7 @@ where
 
 /// The message that tells of a change to the VRPs of `prefixes`, or
 /// `None` when there are none.
-fn changed(prefixes: &BTreeSet<IpNet>) -> Option<RpkiRx> {
+pub(super) fn changed(prefixes: &BTreeSet<IpNet>) -> Option<RpkiRx> {
     if prefixes.is_empty() {
         return None;
     }
@@ -127,11 +130,46 @@ pub struct Rpki {
     /// The VRPs the database holds from the static configuration.
     pub(super) static_vrps: BTreeSet<Vrp>,
     pub(super) last_change: Option<LastChange>,
+    /// `rpki cache` as configured.
+    pub(super) cache_config: CacheConfig,
+    /// Whether a line of the commit in progress was one of
+    /// `cache_config`.
+    pub(super) caches_dirty: bool,
+    /// The caches as they run, by name.
+    pub(super) caches: BTreeMap<String, Cache>,
+    /// How a connection to a cache is opened.
+    pub(super) connector: Connector,
+    /// The number of the next connection.
+    pub(super) next_conn: u64,
+    /// Where every connection reports, and where this task reads them.
+    pub(super) conn_tx: mpsc::Sender<(u64, ConnEvent)>,
+    conn_rx: mpsc::Receiver<(u64, ConnEvent)>,
+    /// `rpki tracing`.
+    pub(super) tracing: Tracing,
+}
+
+/// The time on the clock the timers of this task run by.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+/// Wait until `deadline`, or for ever when there is none.
+async fn until(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        None => std::future::pending().await,
+    }
 }
 
 impl Rpki {
     pub fn new() -> Self {
+        Self::with_connector(conn::tcp())
+    }
+
+    /// A task that reaches its caches through `connector`.
+    pub(super) fn with_connector(connector: Connector) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (conn_tx, conn_rx) = mpsc::channel(conn::EVENT_QUEUE);
         let mut rpki = Self {
             cm: ConfigChannel::new(),
             show: ShowChannel::new(),
@@ -144,6 +182,14 @@ impl Rpki {
             statics_dirty: false,
             static_vrps: BTreeSet::new(),
             last_change: None,
+            cache_config: CacheConfig::default(),
+            caches_dirty: false,
+            caches: BTreeMap::new(),
+            connector,
+            next_conn: 1,
+            conn_tx,
+            conn_rx,
+            tracing: Tracing::default(),
         };
         rpki.show_build();
         rpki
@@ -171,35 +217,52 @@ impl Rpki {
 
     /// Tell every subscriber of a change the database now holds. One
     /// whose task has ended is forgotten.
-    fn notify(&mut self, msg: RpkiRx) {
+    pub(super) fn notify(&mut self, msg: RpkiRx) {
         self.subscribers
             .retain(|_, tx| tx.send(msg.clone()).is_ok());
     }
 
     /// One message of the configuration manager. The lines of a commit
-    /// edit the configured entries; the database follows at the commit's
-    /// end, in one step.
+    /// edit the configured entries; the database and the caches follow
+    /// at the commit's end, in one step.
     pub fn process_cm_msg(&mut self, msg: ConfigRequest) {
         match msg.op {
             ConfigOp::Set | ConfigOp::Delete => {
                 let (path, args) = path_from_command(&msg.paths);
-                if !StaticConfig::handles(&path) {
-                    return;
-                }
-                match self.statics.exec(&path, args, msg.op) {
-                    Ok(()) => self.statics_dirty = true,
-                    Err(e) => tracing::warn!("{e:#}"),
+                if StaticConfig::handles(&path) {
+                    match self.statics.exec(&path, args, msg.op) {
+                        Ok(()) => self.statics_dirty = true,
+                        Err(e) => tracing::warn!("{e:#}"),
+                    }
+                } else if CacheConfig::handles(&path) {
+                    self.cache_line(&path, args, msg.op);
+                } else if Tracing::handles(&path)
+                    && let Err(e) = self.tracing.exec(&path, msg.op)
+                {
+                    tracing::warn!("{e:#}");
                 }
             }
-            ConfigOp::CommitEnd => self.commit(),
+            ConfigOp::CommitEnd => self.commit(now()),
+            ConfigOp::Clear => {
+                let (path, mut args) = path_from_command(&msg.paths);
+                if path == "/clear/rpki/cache" {
+                    self.clear_caches(args.string().as_deref(), now());
+                }
+            }
             _ => {}
         }
+    }
+
+    /// The end of a commit, at `now`: the static VRPs, then the caches.
+    pub(super) fn commit(&mut self, now: Instant) {
+        self.commit_statics();
+        self.commit_caches(now);
     }
 
     /// Bring the database to what the static configuration now stands
     /// for. A reader sees the VRPs of before the commit or those of
     /// after it, never a mix.
-    fn commit(&mut self) {
+    fn commit_statics(&mut self) {
         if !std::mem::take(&mut self.statics_dirty) {
             return;
         }
@@ -294,6 +357,7 @@ impl Rpki {
 
     pub async fn event_loop(&mut self) {
         loop {
+            let deadline = self.deadline();
             tokio::select! {
                 Some(msg) = self.cm.rx.recv() => {
                     self.process_cm_msg(msg);
@@ -303,6 +367,12 @@ impl Rpki {
                 }
                 Some(msg) = self.rx.recv() => {
                     self.process_msg(msg);
+                }
+                Some((id, event)) = self.conn_rx.recv() => {
+                    self.conn_event(now(), id, event);
+                }
+                () = until(deadline) => {
+                    self.tick(now());
                 }
             }
         }

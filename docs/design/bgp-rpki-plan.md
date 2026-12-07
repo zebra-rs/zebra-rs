@@ -293,8 +293,14 @@ Schema notes:
   §1.1, `expire-interval` greater than `refresh-interval` and
   `retry-interval`) go in `config/check.rs` and the config callbacks.
 * Changing `address`, `port`, `vrf`, `source-address` or `tcp-ao` resets
-  that cache's session; timer overrides apply at the next End of Data.
-  Deleting a cache removes its contribution immediately.
+  that cache's session. A changed timer override is the interval in use
+  from the commit on, and is what each timer runs for the next time it
+  is started; a timer that is running is left alone. Deleting a cache
+  removes its contribution immediately.
+* A cache may not be named `static` (the name the `Source` column gives
+  the configuration), and there are at most 31 caches: a VRP's sources
+  are one bit each in a 32-bit word. Both are commit checks
+  (`check::rpki_cache`), with the timer ordering above.
 
 No knob is added under `router bgp` or `router bgp vrf X` in the first cut.
 
@@ -391,8 +397,15 @@ part of the grouping `bgp-show-afi-rib`, which `show bgp` and
 `rpki tracing { all; session; packet; table; }` in a
 `zebra-rpki-tracing.yang` module (pattern: `zebra-rib-tracing.yang`):
 `session` = connect / FSM / timers, `packet` = one line per PDU, `table` =
-VRP add / remove. BGP tracing gains a `rpki` category for per-route state
-changes during re-evaluation.
+what an answer did to the table (VRPs announced and withdrawn, and how
+many came into effect or went out of it). A line is in force when it is
+entered, not at the commit. A failure of a session is a warning with or
+without tracing, once: a cache that is down says so the first time and
+not at every Retry interval, until it has answered a query again or the
+error is another one.
+
+Not built: a `rpki` category in BGP tracing for per-route state changes
+during re-evaluation.
 
 ## 4. VRF support
 
@@ -590,7 +603,9 @@ against that cache's current contribution before writing. Expire is
 tracked per cache by the actor, independent of the TCP state. A
 session-id mismatch is the one session failure that also clears the
 cache's contribution straight away (§1.1); every other failure leaves it
-to Expire.
+to Expire. The mismatch is found by the router (a PDU under another
+Session ID) or by the cache, which then answers a Serial Query with
+Error Report 0; PR 5's notes in §6 have what real caches do.
 
 The codec (`rtr_packet::Packet::decode`) hands the FSM one PDU at a time
 with the version it was sent in, and rejects a bad header as soon as its
@@ -633,7 +648,8 @@ bytes, enforce the fixed length of each type, and never panic on input.
 * **Not done: a byte stream recorded from a real cache.** The public
   cache tried from the development host was unreachable (IPv4 timed out,
   no IPv6 route), so the vectors are RFC-derived only. First contact with
-  Routinator / StayRTR happens in PR 5; record a fixture there.
+  Routinator / StayRTR happens in PR 5; record a fixture there
+  (done: `tests/real_caches.rs`).
 
 ### PR 2 — RPKI actor, static VRPs, `show rpki` (no effect on routing) — built
 * `zebra-rs/src/rpki/` with `inst.rs`, `table.rs`, `config.rs`, `show.rs`;
@@ -771,15 +787,109 @@ bytes, enforce the fixed length of each type, and never panic on input.
   so the state of a route a VRF neighbor's policy dropped cannot be read
   in a VRF.
 
-### PR 5 — RTR client over TCP
-* `rtr.rs` FSM and timers; `list cache`; union bookkeeping; Expire;
-  `show rpki cache`, `clear rpki cache`; `rpki tracing`.
-* `bdd/tests/scripts/rtr_cache.py`: a stub cache serving a VRP file, with
-  a way to bump the serial, restart with a new session-id, answer Cache
-  Reset, and speak v0 only. BDD: initial sync, incremental add / withdraw,
-  session-id change, cache down then Expire, two caches (union), version
-  fallback.
-* Manual interop: Routinator, StayRTR (fed by rpki-client), RTRTR.
+### PR 5 — RTR client over TCP — built
+* `rpki/rtr.rs`: one session as a state machine with no socket and no
+  clock. In: `start`, `stop`, `restart`, `connected`, `lost`, `garbled`,
+  `packet`, `tick`, each with the time. Out: a list of `Connect`,
+  `Send`, `Close` (with or without an Error Report), `Install` (a full
+  set or a delta) and `Flush`. `rpki/conn.rs`: one task per TCP
+  connection that frames PDUs and nothing else; all of them report to
+  the RPKI task over one bounded channel (16), so a cache that sends
+  faster than the table is written is read slower. `rpki/cache.rs`: the
+  `rpki cache` list, and per cache the session, the connection and the
+  source bit. The RPKI task is the only writer of the table and the only
+  place a timer runs: `Rpki::deadline()` is the earliest of every
+  session's and the event loop sleeps until it.
+* Version: a session starts in version 1, takes the version of the
+  cache's first answer and keeps it across connections; a PDU in another
+  version later is Error Report 8. An Error Report 4 in version 0 to a
+  version 1 query is the fallback of RFC 8210 §7: version 0, a new
+  connection at once and a Reset Query, since the serial held belongs to
+  the other version. `clear rpki cache` starts in version 1 again.
+* Session ID: a PDU under another one is answered with Error Report 0,
+  the cache's data is flushed and the session starts over at once with a
+  Reset Query (§5.1). Error Report 0 from the cache in answer to a
+  Serial Query is taken for the same thing found from the other side,
+  and treated alike. Any other error — an Error Report, a PDU out of
+  place, one that cannot be read, a withdrawal of what is not held, an
+  announcement of what is — closes the connection, forgets the serial
+  and asks for everything after the Retry interval; the data stays. A
+  connection that is lost keeps the serial: the next query is a Serial
+  Query, except when it was lost while a Serial Query waited for its
+  answer.
+* Timers: Refresh, Retry and Expire are the cache's (clamped to the
+  ranges of RFC 8210 §6), a configured one in its place, the defaults
+  3600 / 600 / 7200 before the first version 1 End of Data and in
+  version 0. A Refresh that is not below Expire, which a configured
+  value next to a received one can come to, is run as half of Expire.
+  Expire runs whatever the connection does and is the only thing
+  besides a Session ID mismatch, the cache's removal and its own
+  withdrawals that takes a cache's VRPs out. A query that is not
+  answered to its End of Data within 60 seconds fails the session, as
+  does an answer of more than 4,000,000 VRPs (Error Report 1).
+* Union: a source bit per cache. A full answer is diffed against what
+  the cache has in the table; a delta is applied as sent. Above 10,000
+  changes the table is cloned, changed and swapped in, so a reader sees
+  the old one or the new one; above 10,000 changed prefixes subscribers
+  get `ChangedAll`. The walk that follows runs in one step: the chunked
+  walk of §5.4 is not built. A million VRPs from a cold start are in the
+  table one second after the connection.
+* Configuration acts at the end of the commit. A changed `address` or
+  `port` starts the cache over (its data stays until the new End of
+  Data); a deleted cache takes its VRPs with it at once.
+* `show rpki cache [NAME]` and the per-cache line of `show rpki`; the
+  `Source` column names the caches. `clear rpki cache [NAME]`.
+* Text from a cache — the text of an Error Report — goes to the log and
+  to `show rpki cache` with its control characters replaced
+  (`ErrorReport::printable_text`): StayRTR ends it with a NUL, and a
+  line feed or an escape sequence would be the cache writing in the log
+  or on the operator's terminal.
+* Found on the way, in the vty server: a show reply above 4 MiB was one
+  gRPC message, which no client takes (`show rpki table` with a real
+  cache is 70 MB; a full BGP table would do the same).
+  `forward_show_stream` now sends a large output in pieces of up to
+  1 MiB, cut at line ends. The table is still rendered whole in the
+  task's memory first.
+* Tests: `rpki/rtr_tests.rs` (the session against a scripted cache with
+  a clock of its own, every rule above), `rpki/cache_tests.rs` (the
+  task with a connector that records: the list, the union, Expire, the
+  show output, the event loop under a paused clock, and one cache over
+  real TCP), `rpki/conn.rs`, the grammar and the commit through the
+  manager, `check::rpki_cache`.
+  `crates/rtr-packet/tests/real_caches.rs`: octets recorded from the
+  three caches below.
+* BDD `bgp_rpki_rtr.feature` with the stub cache
+  `bdd/tests/scripts/rtr_cache.py`, which serves a VRP file and is
+  steered by copying another over it: initial sync and validation,
+  a delta after Serial Notify, Cache Reset, a new Session ID found by
+  the router and found by the cache, a cache that is down across
+  several Retry intervals and back, two caches (the second over IPv6)
+  and a VRP that stays until the last one withdraws it, the fallback to
+  version 0, `clear rpki cache`, the commit checks, a cache removed.
+  Expire is not in it: its shortest interval is ten minutes. It is in
+  the unit tests, and was watched once in real time (below).
+* Interop, by hand on 2026-12-07, each cache in a container serving a
+  few VRPs from a local file, then StayRTR with the public set:
+
+  | | StayRTR 0.6.4 | RTRTR 0.3.3 | Routinator 0.16.2 |
+  |---|---|---|---|
+  | initial sync, version 1 | yes | yes | yes |
+  | Serial Notify, then a delta | yes | yes | yes |
+  | Serial Query under a Session ID of before its restart | Error Report 0, closes | Cache Reset | Cache Reset |
+  | what the router does | flush, new connection, Reset Query | Reset Query on the same connection, no flush | the same |
+  | a version 2 query (not sent by zebra-rs) | Error Report 4 in version 1 | answered in version 2 | answered in version 2 |
+
+  Routinator's Refresh interval is the time to its next validation run,
+  so it differs from one End of Data to the next. With StayRTR stopped,
+  the data went out 600.0 s after the last End of Data (its Expire
+  interval), and came back with a Reset Query when the cache did. The
+  public set through StayRTR — 1,044,049 VRPs, three router keys passed
+  over — was in the table 1.1 s after the connection, in 170 MB of
+  resident memory for the whole daemon; rendering `show rpki table`
+  for it as text and as JSON left that at 690 MB.
+* Not here: `vrf`, `source-address`, `tcp-ao` (PR 6); the chunked walk;
+  BGP's `rpki` tracing category; a show that streams the table instead
+  of rendering it whole.
 
 ### PR 6 — cache in a VRF, source address, TCP-AO
 * `vrf`, `source-address`, `tcp-ao { key-chain }` on a cache; a key-chain

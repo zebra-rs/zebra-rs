@@ -453,6 +453,29 @@ impl ErrorReport {
         ErrorCode::from_u16(self.code)
     }
 
+    /// The text as it can be put in a log line or on a terminal.
+    ///
+    /// The text is the peer's and nothing in it is to be trusted: a line
+    /// feed would start a log line of the peer's making, an escape
+    /// sequence would be obeyed by the terminal of whoever reads it. So
+    /// every control character is replaced (U+FFFD) and the text is cut
+    /// to [`MAX_ERROR_TEXT_LEN`] characters. NULs at its end are dropped
+    /// first: caches written in C or Go send the text as a C string.
+    pub fn printable_text(&self) -> String {
+        self.text
+            .trim_end_matches('\0')
+            .chars()
+            .take(MAX_ERROR_TEXT_LEN)
+            .map(|c| {
+                if c.is_control() {
+                    char::REPLACEMENT_CHARACTER
+                } else {
+                    c
+                }
+            })
+            .collect()
+    }
+
     /// `b` is the whole PDU; its length is already known to be within
     /// the Error Report bounds.
     fn parse(header: Header, b: &[u8]) -> Result<Self, ParseError> {
@@ -598,8 +621,9 @@ impl fmt::Display for Pdu {
                     Some(code) => write!(f, "{name} {} ({code})", report.code)?,
                     None => write!(f, "{name} {}", report.code)?,
                 }
-                if !report.text.is_empty() {
-                    write!(f, ": {}", report.text)?;
+                let text = report.printable_text();
+                if !text.is_empty() {
+                    write!(f, ": {text}")?;
                 }
                 Ok(())
             }

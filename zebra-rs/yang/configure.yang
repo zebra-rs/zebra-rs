@@ -194,6 +194,23 @@ module configure {
 
   container clear {
     ext:help "Clear operational state";
+    container rpki {
+      ext:help "RPKI clear actions";
+      // `clear rpki cache [NAME]`: drop the RTR session of the cache (of
+      // every cache, bare) and ask it for everything again with a Reset
+      // Query. What was learned from it stays in use until the answer is
+      // complete. A presence list, as `clear isis neighbor [<id>]` is:
+      // the bare node is a command, a name narrows it to one cache.
+      list cache {
+        ext:help "Restart RTR sessions (bare restarts all)";
+        ext:presence "Restart the RTR session of every cache";
+        key name;
+        leaf name {
+          ext:help "Restart only the session of this cache";
+          type string;
+        }
+      }
+    }
     container isis {
       ext:help "IS-IS clear actions";
       // Force-recalculate the IS-IS SPF instead of waiting for the

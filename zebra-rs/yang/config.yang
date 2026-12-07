@@ -212,6 +212,10 @@ module config {
     prefix zrft;
   }
 
+  import zebra-rpki-tracing {
+    prefix zrpt;
+  }
+
   import openconfig-isis-types {
     prefix isis;
   }
@@ -5828,6 +5832,53 @@ module config {
     // it sits at the top level and not under `router bgp`.
     container rpki {
       ext:help "RPKI (Resource Public Key Infrastructure) validation";
+      // A cache the VRPs are learned from over RTR (RFC 8210, and RFC
+      // 6810 when the cache speaks version 0 only). The name is the key,
+      // not the address: two caches on one host, on different ports, are
+      // two entries, and show and log lines have a label that stays. The
+      // database holds the union of what every cache and `static` say.
+      list cache {
+        ext:help "RPKI cache to learn VRPs from over RTR (RFC 8210)";
+        key "name";
+        leaf name {
+          ext:help "Name of the cache";
+          // `static` is refused at commit (`check::rpki_cache`): it is
+          // what the local configuration is called as a source.
+          type string;
+        }
+        leaf address {
+          ext:help "Address of the cache; without one no session is made";
+          type inet:ip-address;
+        }
+        leaf port {
+          ext:help "TCP port of the cache (default 323)";
+          type uint16 {
+            range "1..65535";
+          }
+        }
+        // The three intervals of RFC 8210 section 6, with its ranges. A
+        // version 1 cache sends its own in every End of Data; one set
+        // here is used in its place. The commit check holds the Expire
+        // interval above the other two (`check::rpki_cache`).
+        leaf refresh-interval {
+          ext:help "Seconds between polls of the cache, in place of the cache's own (default 3600)";
+          type uint32 {
+            range "1..86400";
+          }
+        }
+        leaf retry-interval {
+          ext:help "Seconds before a failed query is tried again, in place of the cache's own (default 600)";
+          type uint32 {
+            range "1..7200";
+          }
+        }
+        leaf expire-interval {
+          ext:help "Seconds the cache's data stays in use without a successful query, in place of the cache's own (default 7200)";
+          type uint32 {
+            range "600..172800";
+          }
+        }
+      }
       list static {
         ext:help "Locally configured Validated ROA Payload (VRP)";
         key "prefix";
