@@ -1162,6 +1162,30 @@ pub fn psnp_recv(link: &mut LinkTop, level: Level, pdu: IsisPsnp) {
     }
 }
 
+/// Whether an LSP received on this circuit is to be taken: ISO 10589
+/// 7.3.15.1 takes it from a neighbour the circuit has an adjacency with.
+///
+/// On a point-to-point circuit that is `link.state.adj`, set when the
+/// neighbour comes Up. On a LAN `link.state.adj` is something else, the
+/// pseudonode the circuit is attached to, and it is known only when the
+/// DIS election has run: a tenth of a second after the neighbour came Up
+/// for the DIS itself, two tenths for the others, which need the DIS's
+/// next Hello to learn the LAN ID and run the election again. The DIS
+/// floods its own LSP and the pseudonode's as soon as it is elected.
+/// Dropped here, they are not sent again, and the CSNP that follows
+/// brings back an LSP that is missing but not one that is out of date.
+/// So on a LAN the test is the adjacency itself: a neighbour that is Up.
+fn lsp_from_an_adjacency(link: &LinkTop, level: Level) -> bool {
+    if link.is_p2p() {
+        return link.state.adj.get(&level).is_some();
+    }
+    link.state
+        .nbrs
+        .get(&level)
+        .values()
+        .any(|nbr| nbr.state == NfsmState::Up)
+}
+
 // SRM and SSN
 #[isis_pdu_handler(Lsp, Recv)]
 pub fn lsp_recv(link: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>) {
@@ -1174,7 +1198,7 @@ pub fn lsp_recv(link: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>) 
     isis_pdu_trace!(link, &level, "[LSP:Rev] {} {}", lsp.lsp_id, link.state.name);
 
     // Adjacency check.
-    if link.state.adj.get(&level).is_none() {
+    if !lsp_from_an_adjacency(link, level) {
         return;
     }
 
@@ -1953,5 +1977,131 @@ mod three_way_state_only_tests {
             &mut nbr,
             &three_way(NfsmState::Up, Some(sys(0x99)))
         ));
+    }
+}
+
+#[cfg(test)]
+mod lsp_recv_adjacency_tests {
+    use super::*;
+    use crate::isis::Isis;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer, NetworkType};
+
+    const IFINDEX: u32 = 7;
+
+    fn sys(n: u8) -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        }
+    }
+
+    /// An IS-IS instance with one circuit of the given type and one
+    /// neighbour on it at Level 2, in the given state. Nothing else is
+    /// set: no DIS has been elected, no adjacency registered.
+    fn isis_with_neighbor(network_type: NetworkType, state: NfsmState) -> Isis {
+        let mut isis = fresh_isis();
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        let mut link = IsisLink {
+            ifindex: IFINDEX,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: netlink_packet_route::link::LinkFlags::empty(),
+            circuit_id: 0,
+            config: LinkConfig {
+                network_type: Some(network_type),
+                ..Default::default()
+            },
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        };
+        let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, network_type, sys(2), None);
+        nbr.state = state;
+        link.state.nbrs.get_mut(&Level::L2).insert(sys(2), nbr);
+        isis.links.insert(IFINDEX, link);
+        isis
+    }
+
+    /// The LSP of a third router, as the neighbour floods it.
+    fn lsp() -> IsisLsp {
+        IsisLsp {
+            lsp_id: IsisLspId::new(sys(9), 0, 0),
+            hold_time: 1200,
+            seq_number: 1,
+            ..Default::default()
+        }
+    }
+
+    fn held(isis: &Isis) -> bool {
+        isis.lsdb.get(&Level::L2).get(&lsp().lsp_id).is_some()
+    }
+
+    /// On a LAN the DIS floods its own LSP and the pseudonode's as soon
+    /// as it is elected, and the other routers finish the same election
+    /// a tenth of a second later, when the DIS's Hello has told them the
+    /// LAN ID. An LSP that arrives in between comes from a neighbour
+    /// that is Up, and is taken: nothing sends it again.
+    #[tokio::test]
+    async fn a_lan_takes_an_lsp_before_its_dis_election_is_done() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        {
+            let mut top = isis.link_top(IFINDEX).unwrap();
+            assert!(top.state.adj.get(&Level::L2).is_none(), "no DIS yet");
+            lsp_recv(&mut top, Level::L2, lsp(), Vec::new());
+        }
+        assert!(held(&isis));
+    }
+
+    /// A neighbour that is not Up is no adjacency: its Hello has been
+    /// seen and nothing more, or BFD holds it down.
+    #[tokio::test]
+    async fn a_lan_drops_an_lsp_while_no_neighbor_is_up() {
+        for state in [NfsmState::Down, NfsmState::Init] {
+            let mut isis = isis_with_neighbor(NetworkType::Lan, state);
+            lsp_recv(
+                &mut isis.link_top(IFINDEX).unwrap(),
+                Level::L2,
+                lsp(),
+                Vec::new(),
+            );
+            assert!(!held(&isis), "{state:?}");
+        }
+    }
+
+    /// The neighbour is Up at Level 2 only: an LSP of Level 1 has no
+    /// adjacency to come from.
+    #[tokio::test]
+    async fn a_lan_drops_an_lsp_of_a_level_without_a_neighbor() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        lsp_recv(
+            &mut isis.link_top(IFINDEX).unwrap(),
+            Level::L1,
+            lsp(),
+            Vec::new(),
+        );
+        assert!(isis.lsdb.get(&Level::L1).get(&lsp().lsp_id).is_none());
+    }
+
+    /// A point-to-point circuit keeps its rule: the adjacency is
+    /// registered when the neighbour comes Up, and taken away when the
+    /// neighbour stops reporting us.
+    #[tokio::test]
+    async fn a_point_to_point_circuit_takes_an_lsp_from_its_registered_adjacency() {
+        let mut isis = isis_with_neighbor(NetworkType::P2p, NfsmState::Up);
+        lsp_recv(
+            &mut isis.link_top(IFINDEX).unwrap(),
+            Level::L2,
+            lsp(),
+            Vec::new(),
+        );
+        assert!(!held(&isis), "not registered");
+
+        {
+            let mut top = isis.link_top(IFINDEX).unwrap();
+            *top.state.adj.get_mut(&Level::L2) =
+                Some((IsisNeighborId::from_sys_id(&sys(2), 0), None));
+            lsp_recv(&mut top, Level::L2, lsp(), Vec::new());
+        }
+        assert!(held(&isis));
     }
 }
