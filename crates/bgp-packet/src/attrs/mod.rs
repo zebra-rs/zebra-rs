@@ -126,3 +126,6 @@ pub use nlri_srpolicy::*;
 
 pub mod srpolicy;
 pub use srpolicy::*;
+
+#[cfg(test)]
+mod nlri_trailing_bits_tests;

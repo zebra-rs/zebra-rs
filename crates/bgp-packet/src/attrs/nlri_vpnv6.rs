@@ -81,7 +81,10 @@ impl ParseNlri<Vpnv6Nlri> for Vpnv6Nlri {
         let mut paddr = [0u8; 16];
         paddr[..psize].copy_from_slice(&input[..psize]);
         let (input, _) = take(psize).parse(input)?;
-        let prefix = Ipv6Net::new(Ipv6Addr::from(paddr), plen).expect("Ipv6Net create error");
+        // The bits after the length mean nothing (RFC 4760 section 5).
+        let prefix = Ipv6Net::new(Ipv6Addr::from(paddr), plen)
+            .expect("Ipv6Net create error")
+            .trunc();
 
         let nlri = Ipv6Nlri { id, prefix };
 
