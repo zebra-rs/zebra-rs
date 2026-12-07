@@ -51,7 +51,7 @@ environment.
 ## Components that matter most / least
 - Most: `crates/bgp-packet`, `crates/isis-packet`, `crates/ospf-packet`,
   `crates/bfd-packet`, `crates/stamp-packet`, `crates/pim-packet`,
-  `crates/nd-packet`, `crates/packet-utils`; then the receive paths and state
+  `crates/nd-packet`, `crates/rtr-packet`, `crates/packet-utils`; then the receive paths and state
   machines that consume them under `zebra-rs/src/{bgp,ospf,isis,bfd,stamp,pim,nd,mup_c}`
   (adjacency/session FSMs, LSDB and LSP flooding, SPF/TI-LFA inputs, BGP RIB,
   policy, RFC 7606 error handling, graceful restart).
@@ -79,7 +79,10 @@ environment.
   `ospf_packet::parse` / `parse_v3` (`crates/ospf-packet/tests/ospfv2.rs`),
   `ControlPacket::parse` (`crates/bfd-packet/tests/roundtrip.rs`),
   `SenderPacket::parse` / `ReflectorPacket::parse`
-  (`crates/stamp-packet/tests/roundtrip.rs`).
+  (`crates/stamp-packet/tests/roundtrip.rs`),
+  `rtr_packet::Packet::parse` / `Packet::decode`
+  (`crates/rtr-packet/tests/roundtrip.rs`; codec only so far — no daemon
+  code reads RTR from the network yet).
 - Daemon bugs: run zebra-rs in a network namespace and attack it from another
   one. The abstract vty socket is per namespace, so several daemons coexist.
   `python3-scapy` is installed for OSPF/IS-IS/BFD frames. Example:
