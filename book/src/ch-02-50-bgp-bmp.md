@@ -38,10 +38,9 @@ router bgp {
 > (Adj-RIB-Out), counters (Statistics Reports), the other address
 > families and the neighbors and tables of a VRF are not sent yet.
 >
-> With `router bgp shards` above 1, `afi-safi ipv4 adj-rib-in-pre` is
-> accepted and **not sent**: the IPv4 routes as received are then held
-> by the shard workers. `show bgp bmp` says so. Everything else is sent
-> at every shard count.
+> All of it is sent at every `router bgp shards` count. Above 1 the
+> shard workers hold the IPv4 routes as received, and a station is sent
+> them from there: the first pass and the changes alike.
 
 ## Targets
 
@@ -307,8 +306,6 @@ BMP target collector1
   was configured, across its sessions.
 - **Monitoring** is what the station is shown besides sessions; a
   target with no `afi-safi` says `sessions only`.
-- **Not sent** follows it when something configured is not sent:
-  `ipv4 adj-rib-in-pre (router bgp shards is above 1)`.
 - **Adj-RIB-In** is there while the session is up and shown an
   Adj-RIB-In: whether the first pass over the neighbors' tables is
   `running` or `complete`, and how many routes that pass has sent.
