@@ -56,7 +56,8 @@ Domain-password (L2): mode md5, key-id 1
 Two warnings can follow `Metric style:`. The first lists what is
 configured and has no TLV under a style that sends the old-style TLVs
 alone, `narrow` or `narrow-transition` (Segment Routing, Flexible
-Algorithm, TI-LFA, Area Proxy). The second lists, per level,
+Algorithm, TI-LFA, Area Proxy, and an interface's affinity, delay and
+loss). The second lists, per level,
 the routers whose neighbours and IPv4 prefixes this router does not
 use, because they advertise them only in the metric style it does not
 read:
@@ -83,7 +84,10 @@ JSON: `{ lsp_mtu, metric_style, area_password, domain_password,
 srv6_locator }`. The passwords are `{ mode, key_id, send_only }` and the
 locator is `{ name, prefix, behavior, status }`, each `null` when not
 configured. The warnings are `metric_style_needs_wide`, an array of the
-configured features, and `metric_style_unused_routers`, an array of
+configured features (an interface's `affinity` and `te-metric` among
+them, as `interface affinity` and `interface te-metric`; see
+[What needs wide metrics](ch-07-14-isis-metric-style.md#what-needs-wide-metrics)),
+and `metric_style_unused_routers`, an array of
 `{ level, system_id, hostname }`; each is left out when empty.
 
 ### `show isis hostname`
@@ -181,6 +185,9 @@ Interface: r2-r4, State: Up, Active, Circuit Id: 0x04
     LAN priority: 64, DIS status: Other
     Adjacency: Up 0000.0000.0004.02
 ```
+
+`Active neighbors:` is the number of neighbours that are Up at the
+level, on a point-to-point circuit as on a LAN.
 
 Under a [`metric-style`](ch-07-14-isis-metric-style.md) that sends the
 old-style TLVs (`narrow`, `transition`, `narrow-transition`) a metric

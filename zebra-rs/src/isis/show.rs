@@ -18,7 +18,7 @@ use super::tilfa::{RepairPathMpls, RepairPathSrv6};
 use super::{Isis, inst::ShowCallback};
 
 use crate::config::{Args, Builder};
-use crate::isis::link::Afi;
+use crate::isis::link::{Afi, IsisLink, LinkTeMetric};
 use crate::isis::{Level, hostname, link, neigh};
 use crate::rib;
 // use spf_rs as spf;
@@ -369,20 +369,50 @@ struct IsisOtherStyleRouterJson {
 /// What is configured that the metric style has no TLV for: the
 /// old-style TLVs carry a metric and nothing else, so under `narrow`
 /// nothing this router sends says any of these.
+///
+/// The last two are a link's own: its affinity and its delay and loss
+/// are sub-TLVs of the neighbour's entry in TLV 22, and the delay and
+/// loss are there whether configured or measured, so a measurement that
+/// runs is one whose result goes nowhere.
 fn metric_style_needs_wide(isis: &Isis) -> Vec<&'static str> {
     if isis.config.metric_style().sends_wide() {
         return Vec::new();
     }
+    let unsent = |has: fn(&IsisLink) -> bool| {
+        isis.links
+            .values()
+            .any(|link| has(link) && !link_attributes_in_mt2(isis, link))
+    };
     [
         (isis.config.sr_mpls_enabled, "segment-routing mpls"),
         (isis.config.sr_srv6_enabled, "segment-routing srv6"),
         (!isis.flex_algo.config.is_empty(), "flex-algo"),
         (isis.config.ti_lfa_enabled, "fast-reroute ti-lfa"),
         (isis.config.area_proxy, "area-proxy"),
+        (unsent(link_has_affinity), "interface affinity"),
+        (unsent(link_has_te_metric), "interface te-metric"),
     ]
     .into_iter()
     .filter_map(|(configured, name)| configured.then_some(name))
     .collect()
+}
+
+/// Whether the link's attributes are sent whatever the metric style.
+/// With the IPv6 topology of multi-topology, a link IPv6 is enabled on
+/// has an entry in TLV 222 as well, which no style takes away, and the
+/// attributes are in that entry as they are in the one in TLV 22.
+fn link_attributes_in_mt2(isis: &Isis, link: &IsisLink) -> bool {
+    mt2_v6_active(isis) && link.config.enable.v6
+}
+
+fn link_has_affinity(link: &IsisLink) -> bool {
+    !link.config.affinity.is_empty()
+}
+
+/// A delay or a loss configured on the link, or a measurement of them
+/// enabled on it.
+fn link_has_te_metric(link: &IsisLink) -> bool {
+    link.config.te_metric != LinkTeMetric::default() || link.config.te_metric_measurement.enabled()
 }
 
 /// The routers at `level` that list their neighbours and IPv4 prefixes
@@ -5368,6 +5398,121 @@ mod tests {
         assert_eq!(view["metric_style"], "narrow-transition");
         assert!(view.get("metric_style_needs_wide").is_some());
         assert!(view.get("metric_style_unused_routers").is_none());
+    }
+
+    /// A link's affinity and its delay and loss are sub-TLVs of the
+    /// neighbour's entry in TLV 22. Under a style that sends no wide TLV
+    /// they were dropped and nothing said so: a delay measurement ran,
+    /// and its result went nowhere. The summary names them with the
+    /// rest of what the style has no TLV for, unless the link's entry
+    /// in TLV 222 has them: the IPv6 topology of multi-topology, on a
+    /// link IPv6 is enabled on.
+    #[tokio::test]
+    async fn the_summary_names_the_link_attributes_a_narrow_style_does_not_send() {
+        use crate::config::Args;
+        use crate::isis::config::{MetricStyle, MtId};
+        use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+        use crate::isis::link::{LinkConfig, LinkState, LinkTimer};
+        use std::collections::VecDeque;
+
+        fn link(ifindex: u32) -> IsisLink {
+            let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+            Box::leak(Box::new(prx));
+            IsisLink {
+                ifindex,
+                ptx,
+                read_task: tokio::spawn(async {}),
+                flags: netlink_packet_route::link::LinkFlags::empty(),
+                circuit_id: 0,
+                config: LinkConfig::default(),
+                state: LinkState::default(),
+                timer: LinkTimer::default(),
+            }
+        }
+        fn config(isis: &mut Isis, ifindex: u32) -> &mut LinkConfig {
+            &mut isis.links.get_mut(&ifindex).unwrap().config
+        }
+        let needs = |isis: &Isis| metric_style_needs_wide(isis);
+        let both = ["interface affinity", "interface te-metric"];
+
+        let mut isis = fresh_isis();
+        isis.config.metric_style = Some(MetricStyle::Narrow);
+        isis.links.insert(3, link(3));
+        isis.links.insert(4, link(4));
+        // A link with nothing on it has nothing unsent.
+        assert!(needs(&isis).is_empty());
+
+        // A configured loss, a measurement, a configured delay: each is
+        // the link's `te-metric`.
+        config(&mut isis, 3).te_metric.loss = Some(100);
+        assert_eq!(needs(&isis), ["interface te-metric"]);
+        config(&mut isis, 3).te_metric = LinkTeMetric::default();
+        assert!(needs(&isis).is_empty());
+        config(&mut isis, 4).te_metric_measurement.enable = Some(true);
+        assert_eq!(needs(&isis), ["interface te-metric"]);
+        config(&mut isis, 4).te_metric_measurement.enable = Some(false);
+        assert!(needs(&isis).is_empty());
+        config(&mut isis, 3).te_metric.unidirectional_delay = Some(2000);
+        assert_eq!(needs(&isis), ["interface te-metric"]);
+        // An affinity is named for itself, and once however many links.
+        config(&mut isis, 4).affinity.insert("red".into());
+        assert_eq!(needs(&isis), both);
+        config(&mut isis, 3).affinity.insert("red".into());
+        assert_eq!(needs(&isis), both);
+        config(&mut isis, 3).affinity.clear();
+
+        // They come after what the instance has configured, in the one
+        // warning, and in the JSON view.
+        isis.config.sr_mpls_enabled = true;
+        let text = show_isis_summary(&isis, Args(VecDeque::new()), false).unwrap();
+        assert!(
+            text.contains(
+                "Metric style: narrow\n  Warning: configured, and not advertised under \
+                 metric-style narrow: segment-routing mpls, interface affinity, interface \
+                 te-metric\n"
+            ),
+            "{text}"
+        );
+        let json = show_isis_summary(&isis, Args(VecDeque::new()), true).unwrap();
+        let view: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            view["metric_style_needs_wide"],
+            serde_json::json!([
+                "segment-routing mpls",
+                "interface affinity",
+                "interface te-metric"
+            ])
+        );
+        isis.config.sr_mpls_enabled = false;
+
+        // Every style that sends the wide TLVs sends them; the other
+        // one that does not is `narrow-transition`.
+        for style in [
+            MetricStyle::Wide,
+            MetricStyle::Transition,
+            MetricStyle::WideTransition,
+        ] {
+            isis.config.metric_style = Some(style);
+            assert!(needs(&isis).is_empty(), "{style}");
+        }
+        isis.config.metric_style = Some(MetricStyle::NarrowTransition);
+        assert_eq!(needs(&isis), both);
+
+        // With the IPv6 topology a link IPv6 is enabled on has an entry
+        // in TLV 222, attributes and all. Link 3 is one first, then 4.
+        isis.config.mt_enabled = true;
+        isis.config.mt_topologies.insert(MtId::Ipv6Unicast);
+        config(&mut isis, 3).enable.v6 = true;
+        assert_eq!(needs(&isis), ["interface affinity"]);
+        config(&mut isis, 4).enable.v6 = true;
+        assert!(needs(&isis).is_empty());
+        // IPv6 on the link is not enough: without the topology there is
+        // no TLV 222.
+        isis.config.mt_topologies.clear();
+        assert_eq!(needs(&isis), both);
+        isis.config.mt_topologies.insert(MtId::Ipv6Unicast);
+        isis.config.mt_enabled = false;
+        assert_eq!(needs(&isis), both);
     }
 
     /// A prefix row of the SPF tree says what the prefix was read from:

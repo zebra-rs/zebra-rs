@@ -646,9 +646,6 @@ pub fn dis_selection(link: &mut LinkTop, level: Level) {
         );
     }
 
-    // Update link's neighbors Up count.
-    *link.state.nbrs_up.get_mut(&level) = nbrs_up;
-
     // DIS selection and get new status and new sys_id.
     let (new_status, new_sys_id, lan_id, reason) = if nbrs_up == 0 {
         (

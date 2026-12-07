@@ -125,10 +125,10 @@ shows both:
 n1> show isis interface detail
 ...
 Interface: n1-n2, State: Up, Active, Circuit Id: 0x02
-  Type: p2p, Level: L2, SNPA: ba:f6:15:1f:b8:6b, MTU: 1500
+  Type: p2p, Level: L2, SNPA: 7a:43:48:b6:f7:de, MTU: 1500
   LSP MTU: 1497
   Level-2 Information:
-    Metric: 100 (advertised as 63, metric-style narrow), Active neighbors: 0
+    Metric: 100 (advertised as 63, metric-style narrow), Active neighbors: 1
 ```
 
 and the neighbours compute with 63:
@@ -214,8 +214,10 @@ sends can say:
   End.X);
 - a link's traffic-engineering attributes — delay, loss, affinity —
   which a [Flexible Algorithm](ch-07-11-isis-flexalgo.md) prunes and
-  costs links by (the [SRLG](ch-07-02-isis-srlg.md) TLVs are TLVs of
-  their own, and are sent under every style);
+  costs links by, and which a
+  [delay or loss measurement](ch-09-00-twamp-stamp.md) fills in (the
+  [SRLG](ch-07-02-isis-srlg.md) TLVs are TLVs of their own, and are
+  sent under every style);
 - what [TI-LFA](ch-12-00-nexthop-protect.md) builds a repair path from;
 - the adjacencies [Area Proxy](ch-07-12-isis-area-proxy.md) copies into
   the Proxy LSP;
@@ -232,6 +234,35 @@ LSP MTU: 1492 bytes
 Metric style: narrow
   Warning: configured, and not advertised under metric-style narrow: segment-routing mpls, fast-reroute ti-lfa
 ```
+
+The names in the warning are those of the configuration:
+
+| Name | Configured as |
+|---|---|
+| `segment-routing mpls`, `segment-routing srv6` | `router isis segment-routing …` |
+| `flex-algo` | a `router isis flex-algo` definition |
+| `fast-reroute ti-lfa` | `router isis fast-reroute ti-lfa` |
+| `area-proxy` | `router isis area-proxy` |
+| `interface affinity` | an `affinity` on one interface or more |
+| `interface te-metric` | a `te-metric` on one interface or more: a configured delay or loss, or `te-metric measurement enabled` |
+
+The two interface names are for the attributes of a link. With a delay
+configured on n1's link to n2, the same warning reads:
+
+```
+n1> show isis summary
+LSP MTU: 1492 bytes
+Metric style: narrow
+  Warning: configured, and not advertised under metric-style narrow: segment-routing mpls, fast-reroute ti-lfa, interface te-metric
+```
+
+A measurement that is enabled goes on measuring, and under these two
+styles its result is advertised nowhere, which is why it is named. One
+case is left out: with the IPv6 topology of
+[multi-topology](ch-07-00-isis.md), a link IPv6 is enabled on has an
+entry in TLV 222 under every style, and its affinity, delay and loss are
+in that entry. Such a link is not counted, and the name goes when no
+other link is.
 
 Use `transition` on a router that needs them while routers on `narrow`
 remain in the domain: it sends the wide TLVs, sub-TLVs included, next to

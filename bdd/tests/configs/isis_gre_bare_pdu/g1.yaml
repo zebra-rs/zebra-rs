@@ -1,0 +1,22 @@
+# g1 — IS-IS on the GRE tunnel `gre1` (made by the feature with `ip
+# tunnel add`) and on nothing else. The peer on the tunnel is a script.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.97.1/32
+- if-name: gre1
+  ipv4:
+    address: 10.0.99.1/30
+router:
+  isis:
+    net: 49.0097.0000.0000.0001.00
+    hostname: g1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: gre1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
