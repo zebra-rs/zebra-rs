@@ -95,6 +95,7 @@
   - [Flexible Algorithm (Flex-Algo)](ch-07-11-isis-flexalgo.md)
   - [Area Proxy (RFC 9666)](ch-07-12-isis-area-proxy.md)
   - [Metric Style (Narrow and Wide Metrics)](ch-07-14-isis-metric-style.md)
+  - [IS-IS over GRE Tunnels](ch-07-15-isis-gre.md)
 - [OSPFv2](ch-08-00-ospf.md)
   - [Minimum Working Example](ch-08-04-ospf-minimum-working-example.md)
   - [Area Configuration](ch-08-05-ospf-area-configuration.md)
