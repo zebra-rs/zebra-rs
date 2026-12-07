@@ -16,7 +16,8 @@ Feature: BGP Monitoring Protocol — the session to a monitoring station
   from 1, closes its connections when /tmp/bgp_bmp.log.close is touched,
   and exits when its log is removed.
 
-  Route Monitoring and Statistics Reports are not sent yet.
+  The target here names no `afi-safi`, so the station is told of sessions
+  and of no route. The Loc-RIB is @bgp_bmp_loc_rib.
 
   Test Topology:
   ```
@@ -128,11 +129,14 @@ Feature: BGP Monitoring Protocol — the session to a monitoring station
     And I wait 3 seconds
     And command "grep -c type=initiation /tmp/bgp_bmp.log" in namespace "h1" should eventually contain "2"
     And command "cat /tmp/bgp_bmp.log" in namespace "h1" should not contain "type=error"
+    # Routes came and went on both routers; a target with no `afi-safi`
+    # was told of none. (@bgp_bmp_loc_rib is the same station with one.)
+    And command "cat /tmp/bgp_bmp.log" in namespace "h1" should not contain "type=route_monitoring"
 
   # Removing its log is what stops the station.
   Scenario: Teardown
     Given the test topology exists
-    When I execute "rm -f /tmp/bgp_bmp.log /tmp/bgp_bmp.log.close" in namespace "h1"
+    When I execute "rm -f /tmp/bgp_bmp.log /tmp/bgp_bmp.log.close /tmp/bgp_bmp.log.rib" in namespace "h1"
     And I stop zebra-rs in namespace "z1"
     And I stop zebra-rs in namespace "z2"
     And I delete namespace "z1"

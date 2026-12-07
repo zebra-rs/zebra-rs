@@ -1,0 +1,43 @@
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    hostname: z1
+    tracing:
+      bmp: null
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    # What z1 originates is in its Loc-RIB too (RFC 9069 §1). The IPv6
+    # prefix has no neighbor to go to; the station is told all the same.
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.1.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:1::/48
+    bmp:
+      target:
+      # The monitoring station on h1, shown the Loc-RIB of both families.
+      # One second between attempts: the station starts after the routers
+      # have converged, and is dialed again soon after it closes.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        afi-safi:
+        - name: ipv4
+          loc-rib: null
+        - name: ipv6
+          loc-rib: null
