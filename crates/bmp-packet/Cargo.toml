@@ -1,0 +1,16 @@
+[package]
+name = "bmp-packet"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Codec for the BGP Monitoring Protocol (BMP, RFC 7854) with the RFC 8671 / RFC 9069 extensions"
+
+[dependencies]
+bytes = "1.9"
+
+[dev-dependencies]
+hex-literal = "1.0"
+
+[lints]
+workspace = true
