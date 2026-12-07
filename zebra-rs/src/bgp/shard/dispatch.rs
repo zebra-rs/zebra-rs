@@ -140,6 +140,42 @@ impl BgpShard {
                 let _ = reply.send(slice);
                 Vec::new()
             }
+            ShardMsg::BmpReceivedV4 { run } => {
+                self.bmp_received
+                    .set_enabled(crate::bgp::bmp::BmpFamily::Ipv4, run.is_some());
+                if let Some(run) = run {
+                    self.bmp_run = run;
+                }
+                Vec::new()
+            }
+            ShardMsg::BmpPeer { ident, epoch } => {
+                self.bmp_epochs.insert(ident, epoch);
+                Vec::new()
+            }
+            ShardMsg::BmpAdjInV4 {
+                target,
+                session,
+                ident,
+                after,
+                max,
+            } => {
+                let (rows, done) = self.adj_in(ident).map_or((Vec::new(), true), |a| {
+                    let (rows, done) =
+                        crate::bgp::bmp::adj_rib_in::received_after(&a.v4, after, max);
+                    let rows = rows
+                        .into_iter()
+                        .map(|(prefix, paths)| (prefix, paths.to_vec()))
+                        .collect();
+                    (rows, done)
+                });
+                vec![ShardOut::BmpAdjInV4 {
+                    target,
+                    session,
+                    ident,
+                    rows,
+                    done,
+                }]
+            }
             ShardMsg::CountAdjInV4All { reply } => {
                 // Count-only twin of `DumpAdjInV4`: reply with this shard's
                 // per-peer IPv4-unicast Adj-RIB-In prefix counts (the prefixes
@@ -1137,7 +1173,11 @@ impl BgpShard {
         for nlri in lu {
             out.push(self.best_path_delta_lu(ident, nlri, Vec::new()));
         }
+        // The slice goes whole, and nothing of that is noted for BMP: a
+        // station is told of the session's end by one Peer Down. The
+        // neighbor is no longer known by the Peer Up it had.
         self.adj_in_drop(ident);
+        self.bmp_epochs.remove(&ident);
         out
     }
 
@@ -1741,6 +1781,174 @@ mod tests {
             rib_in: true,
         });
         assert_eq!(said(&mut shard), [("10.0.0.0/24".to_string(), false)]);
+    }
+
+    /// What a pool worker hands over for BMP after a message: the
+    /// changes the message made to the IPv4 Adj-RIBs-In, as (neighbor,
+    /// prefix, epoch, announced).
+    fn handed_over(shard: &mut BgpShard, msg: ShardMsg) -> Vec<(usize, String, Option<u32>, bool)> {
+        handed_over_under(shard, msg)
+            .into_iter()
+            .flat_map(|(_, changes)| changes)
+            .collect()
+    }
+
+    /// [`handed_over`], with the run each lot is handed over under.
+    #[allow(clippy::type_complexity)]
+    fn handed_over_under(
+        shard: &mut BgpShard,
+        msg: ShardMsg,
+    ) -> Vec<(u32, Vec<(usize, String, Option<u32>, bool)>)> {
+        let mut out = shard.handle(msg);
+        shard.bmp_flush(&mut out);
+        out.into_iter()
+            .filter_map(|out| match out {
+                ShardOut::BmpReceivedV4 { run, changes } => Some((
+                    run,
+                    changes
+                        .iter()
+                        .map(|r| (r.ident, r.prefix.to_string(), r.epoch, r.attr.is_some()))
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A pool worker notes what changes in its IPv4 Adj-RIBs-In while it
+    /// is told to, and hands that over after each message, marked with
+    /// the Peer Up it knows the neighbor by. Of a neighbor it knows by
+    /// none it hands over nothing. A session's end is no change of the
+    /// table to report, and it ends the Peer Up: what the neighbor sends
+    /// afterwards goes under the next one.
+    #[test]
+    fn a_worker_marks_what_it_notes_with_the_neighbors_peer_up() {
+        let mut shard = BgpShard::default();
+        shard.handle(ShardMsg::BmpPeer { ident: 1, epoch: 7 });
+        let quiet = handed_over(&mut shard, update_v4(1, "10.0.0.0/24", "192.0.2.1", true));
+        assert!(quiet.is_empty(), "not told to note anything: {quiet:?}");
+
+        shard.handle(ShardMsg::BmpReceivedV4 { run: Some(3) });
+        assert_eq!(
+            handed_over_under(&mut shard, update_v4(1, "10.0.1.0/24", "192.0.2.1", true)),
+            [(3, vec![(1, "10.0.1.0/24".to_string(), Some(7), true)])],
+            "one lot, under the run the worker was told"
+        );
+        // Denied by policy, and received all the same.
+        assert_eq!(
+            handed_over(&mut shard, update_v4(1, "10.0.2.0/24", "192.0.2.1", false)),
+            [(1, "10.0.2.0/24".to_string(), Some(7), true)]
+        );
+        assert_eq!(
+            handed_over(
+                &mut shard,
+                ShardMsg::WithdrawV4 {
+                    ident: 1,
+                    rd: None,
+                    nlri: v4("10.0.1.0/24"),
+                    rib_in: true,
+                }
+            ),
+            [(1, "10.0.1.0/24".to_string(), Some(7), false)]
+        );
+
+        // A neighbor no Peer Up is out for.
+        let unknown = handed_over(&mut shard, update_v4(2, "10.0.3.0/24", "192.0.2.2", true));
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert!(
+            shard.bmp_received.is_empty(),
+            "and it is not kept for later"
+        );
+
+        // The session ends: the table goes, and nothing says so here.
+        let down = handed_over(&mut shard, ShardMsg::PeerDown { ident: 1 });
+        assert!(down.is_empty(), "{down:?}");
+        assert!(shard.adj_in(1).is_none_or(|a| a.v4.0.is_empty()));
+        let between = handed_over(&mut shard, update_v4(1, "10.0.4.0/24", "192.0.2.1", true));
+        assert!(between.is_empty(), "the Peer Up ended: {between:?}");
+
+        shard.handle(ShardMsg::BmpPeer { ident: 1, epoch: 9 });
+        assert_eq!(
+            handed_over(&mut shard, update_v4(1, "10.0.5.0/24", "192.0.2.1", true)),
+            [(1, "10.0.5.0/24".to_string(), Some(9), true)]
+        );
+
+        shard.handle(ShardMsg::BmpReceivedV4 { run: None });
+        let off = handed_over(&mut shard, update_v4(1, "10.0.6.0/24", "192.0.2.1", true));
+        assert!(off.is_empty(), "{off:?}");
+
+        // Told again: what it notes now is of another run.
+        shard.handle(ShardMsg::BmpReceivedV4 { run: Some(4) });
+        assert_eq!(
+            handed_over_under(&mut shard, update_v4(1, "10.0.7.0/24", "192.0.2.1", true)),
+            [(4, vec![(1, "10.0.7.0/24".to_string(), Some(9), true)])]
+        );
+    }
+
+    /// The first pass of a BMP session over a neighbor's Adj-RIB-In asks
+    /// a worker for its part of the table a chunk at a time: the
+    /// prefixes after a position, no more than asked for, each with the
+    /// paths the neighbor sent — a route policy denied among them — and
+    /// whether the part ends there.
+    #[test]
+    fn a_worker_answers_for_a_neighbors_table_a_chunk_at_a_time() {
+        let mut shard = BgpShard::default();
+        shard.handle(update_v4(1, "10.0.0.0/24", "192.0.2.1", true));
+        shard.handle(update_v4(1, "10.0.1.0/24", "192.0.2.1", false));
+        shard.handle(update_v4(1, "10.0.2.0/24", "192.0.2.1", true));
+        shard.handle(update_v4(2, "10.9.0.0/24", "192.0.2.2", true));
+        let ask = |shard: &mut BgpShard, ident: usize, after: Option<&str>, max: usize| {
+            let out = shard.handle(ShardMsg::BmpAdjInV4 {
+                target: 4,
+                session: 6,
+                ident,
+                after: after.map(|after| after.parse().unwrap()),
+                max,
+            });
+            match &out[..] {
+                [
+                    ShardOut::BmpAdjInV4 {
+                        target: 4,
+                        session: 6,
+                        ident: of,
+                        rows,
+                        done,
+                    },
+                ] if *of == ident => {
+                    let prefixes: Vec<String> = rows
+                        .iter()
+                        .map(|(prefix, paths)| {
+                            assert_eq!(paths.len(), 1, "{prefix}");
+                            assert_eq!(paths[0].ident, ident, "{prefix}");
+                            prefix.to_string()
+                        })
+                        .collect();
+                    (prefixes, *done)
+                }
+                other => panic!("not the answer: {other:?}"),
+            }
+        };
+        let chunk = |prefixes: &[&str], done: bool| {
+            (
+                prefixes.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
+                done,
+            )
+        };
+        assert_eq!(
+            ask(&mut shard, 1, None, 2),
+            chunk(&["10.0.0.0/24", "10.0.1.0/24"], false)
+        );
+        assert_eq!(
+            ask(&mut shard, 1, Some("10.0.1.0/24"), 2),
+            chunk(&["10.0.2.0/24"], true)
+        );
+        assert_eq!(
+            ask(&mut shard, 1, None, 3),
+            chunk(&["10.0.0.0/24", "10.0.1.0/24", "10.0.2.0/24"], true)
+        );
+        assert_eq!(ask(&mut shard, 2, None, 8), chunk(&["10.9.0.0/24"], true));
+        // A neighbor that sent this worker nothing.
+        assert_eq!(ask(&mut shard, 3, None, 8), chunk(&[], true));
     }
 
     #[test]

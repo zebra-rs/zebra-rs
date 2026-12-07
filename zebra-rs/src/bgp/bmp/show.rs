@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::bgp::inst::Bgp;
 use crate::config::Args;
 
-use super::config::{BmpFamily, BmpView};
+use super::config::BmpView;
 use super::target::{TargetHandle, TargetState};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -29,9 +29,6 @@ struct SentJson {
 struct MonitorJson {
     afi_safi: &'static str,
     views: Vec<&'static str>,
-    /// The views among them that are configured and not sent.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    withheld: Vec<&'static str>,
 }
 
 /// The initial dump of a RIB on the session that is up.
@@ -106,13 +103,7 @@ struct BmpJson {
     targets: Vec<TargetJson>,
 }
 
-/// `received_v4_withheld`: `Bmp::received_v4_withheld`.
-fn target_json(
-    name: &str,
-    target: &TargetHandle,
-    now: Instant,
-    received_v4_withheld: bool,
-) -> TargetJson {
+fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
     let status = target.shared.status();
     let since = |at: Instant| now.saturating_duration_since(at).as_secs();
     TargetJson {
@@ -146,15 +137,6 @@ fn target_json(
             .map(|(family, views)| MonitorJson {
                 afi_safi: family.as_str(),
                 views: views.iter().map(BmpView::as_str).collect(),
-                withheld: views
-                    .iter()
-                    .filter(|view| {
-                        received_v4_withheld
-                            && family == BmpFamily::Ipv4
-                            && *view == BmpView::PrePolicy
-                    })
-                    .map(BmpView::as_str)
-                    .collect(),
             })
             .collect(),
         adj_rib_in: target
@@ -256,22 +238,6 @@ fn render(view: &BmpJson) -> Result<String, std::fmt::Error> {
                 .collect();
             writeln!(buf, "  Monitoring: {}", monitored.join(", "))?;
         }
-        let withheld: Vec<String> = t
-            .monitor
-            .iter()
-            .flat_map(|m| {
-                m.withheld
-                    .iter()
-                    .map(move |view| format!("{} {view}", m.afi_safi))
-            })
-            .collect();
-        if !withheld.is_empty() {
-            writeln!(
-                buf,
-                "  Not sent: {} (router bgp shards is above 1)",
-                withheld.join(", ")
-            )?;
-        }
         if let Some(adj_rib_in) = &t.adj_rib_in {
             writeln!(
                 buf,
@@ -319,7 +285,7 @@ pub fn show_bgp_bmp(bgp: &Bgp, _args: Args, json: bool) -> Result<String, std::f
             .bmp
             .targets
             .iter()
-            .map(|(name, target)| target_json(name, target, now, bgp.bmp.received_v4_withheld))
+            .map(|(name, target)| target_json(name, target, now))
             .collect(),
     };
     if json {
@@ -401,12 +367,10 @@ mod tests {
                 MonitorJson {
                     afi_safi: "ipv4",
                     views: vec!["adj-rib-in-pre", "adj-rib-in-post", "loc-rib"],
-                    withheld: Vec::new(),
                 },
                 MonitorJson {
                     afi_safi: "ipv6",
                     views: vec!["loc-rib"],
-                    withheld: Vec::new(),
                 },
             ],
             adj_rib_in: Some(DumpJson::new(false, 1200)),
@@ -428,7 +392,6 @@ mod tests {
             ),
             "{out}"
         );
-        assert!(!out.contains("Not sent"), "{out}");
         assert!(
             out.contains("  Adj-RIB-In: initial dump complete, 1200 routes\n"),
             "{out}"
@@ -439,32 +402,6 @@ mod tests {
         );
         assert!(
             out.contains("  Queued: 32768, at most 32768 of 65536\n"),
-            "{out}"
-        );
-    }
-
-    /// A view that is configured and not sent is listed as configured,
-    /// and then as not sent.
-    #[test]
-    fn renders_a_view_that_is_withheld() {
-        let withheld = TargetJson {
-            monitor: vec![MonitorJson {
-                afi_safi: "ipv4",
-                views: vec!["adj-rib-in-pre", "adj-rib-in-post"],
-                withheld: vec!["adj-rib-in-pre"],
-            }],
-            ..target()
-        };
-        let out = render(&BmpJson {
-            peers_up: 2,
-            targets: vec![withheld],
-        })
-        .unwrap();
-        assert!(
-            out.contains(
-                "  Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post\n\
-                 \x20 Not sent: ipv4 adj-rib-in-pre (router bgp shards is above 1)\n"
-            ),
             "{out}"
         );
     }

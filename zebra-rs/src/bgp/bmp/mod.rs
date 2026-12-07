@@ -43,11 +43,12 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::bgp::route::{BgpRib, PathKey};
-use crate::bgp::shard::BgpShard;
+use crate::bgp::shard::pool::ShardPool;
+use crate::bgp::shard::{BgpShard, ShardMsg};
 use crate::bgp::tracing::BgpTracing;
 use crate::bgp_bmp_trace;
 
-use adj_rib_in::DumpPeer;
+use adj_rib_in::{DumpPeer, Received, ReceivedLog};
 pub use config::{BmpFamily, BmpTargetConfig, BmpView};
 use event::NeighborRib;
 pub use event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, DownCause, PeerFamilies};
@@ -72,13 +73,12 @@ pub struct Bmp {
     /// per-peer header from, so that the two always name the same peer.
     /// Empty while there is no target.
     pub peers: BTreeMap<usize, Arc<BmpPeerUp>>,
-    /// `afi-safi ipv4 adj-rib-in-pre` is configured and not sent: the
-    /// IPv4 Adj-RIBs-In are held by shard workers (`router bgp shards`
-    /// above 1), and neither their rows nor what changes in them is read
-    /// from there yet.
-    pub received_v4_withheld: bool,
     /// The epoch of the last Peer Up made ([`BmpPeerUp::epoch`]).
     epoch: u32,
+    /// With shard workers: the run their noting of the IPv4 Adj-RIBs-In
+    /// is in, one for each time a target is first shown what was
+    /// received of IPv4 ([`Self::received_run_starts`]).
+    received_run: u32,
     /// Wakes the BGP task for the next chunk of an initial dump
     /// ([`Self::dump_tick`]). The task polls [`Self::tick_rx`].
     tick_tx: UnboundedSender<()>,
@@ -96,8 +96,8 @@ impl Default for Bmp {
             dirty: false,
             targets: BTreeMap::new(),
             peers: BTreeMap::new(),
-            received_v4_withheld: false,
             epoch: 0,
+            received_run: 0,
             tick_tx,
             tick_rx,
             tick_armed: false,
@@ -143,10 +143,12 @@ impl Bmp {
 
     /// A session reached Established. Its Adj-RIB-In is empty: what the
     /// neighbor sends from here on is reported as it arrives, and there
-    /// is nothing to dump.
-    pub fn peer_up(&mut self, ident: usize, up: bmp_packet::PeerUp, families: PeerFamilies) {
+    /// is nothing to dump. Returns the epoch of its Peer Up.
+    pub fn peer_up(&mut self, ident: usize, up: bmp_packet::PeerUp, families: PeerFamilies) -> u32 {
         let up = self.record_peer(ident, up, families);
+        let epoch = up.epoch;
         self.feed(BmpEvent::PeerUp(up));
+        epoch
     }
 
     /// A session ended. One that was never reported up is not reported
@@ -200,7 +202,7 @@ impl Bmp {
                     };
                     (*ident, peer)
                 });
-                if handle.adj_in_start(peers, !self.received_v4_withheld) {
+                if handle.adj_in_start(peers) {
                     self.arm_tick(None);
                 }
                 // Then the Loc-RIB, and every route in it.
@@ -263,7 +265,10 @@ impl Bmp {
     ///
     /// A neighbor no session was told of has nothing reported: it went
     /// down in this turn and its Peer Down is on its way, or the path is
-    /// not a neighbor's at all (one the router originates).
+    /// not a neighbor's at all (one the router originates). Neither has
+    /// what a shard worker noted of a session that has ended since: the
+    /// worker marked it with the Peer Up it knew, which is not the one
+    /// that is out now.
     pub fn adj_rib_in_upkeep(&mut self, shard: &mut BgpShard) {
         if shard.bmp_received.is_empty() && shard.v4.5.is_empty() && shard.v6.5.is_empty() {
             return;
@@ -282,6 +287,9 @@ impl Bmp {
             let Some(up) = self.peers.get(&change.ident) else {
                 continue;
             };
+            if change.epoch.is_some_and(|epoch| epoch != up.epoch) {
+                continue;
+            }
             let family = match change.prefix {
                 IpNet::V4(_) => BmpFamily::Ipv4,
                 IpNet::V6(_) => BmpFamily::Ipv6,
@@ -391,11 +399,29 @@ impl Bmp {
         }
     }
 
+    /// The shard workers are to note what changes in the IPv4
+    /// Adj-RIBs-In from here on: the run they hand it over under.
+    pub fn received_run_starts(&mut self) -> u32 {
+        self.received_run = self.received_run.wrapping_add(1);
+        self.received_run
+    }
+
+    /// A shard worker hands over what it noted under `run`: it goes
+    /// after what `log` holds. Not if the run is over: the view was
+    /// taken away and given back since, the workers' tables changed
+    /// unnoted in between, and the sessions that are shown the view now
+    /// start from what the tables hold.
+    pub fn worker_noted(&self, log: &mut ReceivedLog, run: u32, changes: Vec<Received>) {
+        if run == self.received_run {
+            log.extend(changes);
+        }
+    }
+
     /// One chunk of every initial dump that is running, then a wake-up
     /// for the next. A dump whose queue is half full does nothing this
     /// time; when none could, the next look is a little later, and the
     /// target tasks write meanwhile.
-    pub fn dump_tick(&mut self, shard: &BgpShard) {
+    pub fn dump_tick(&mut self, shard: &BgpShard, pool: Option<&ShardPool>) {
         self.tick_armed = false;
         let mut running = false;
         let mut moved = false;
@@ -405,6 +431,11 @@ impl Bmp {
             let Some((job, room)) = target.dump_job() else {
                 continue;
             };
+            // A shard worker was asked for the next chunk: its answer
+            // moves this dump on ([`Self::adj_in_gathered`]), not a tick.
+            if matches!(job, DumpJob::Received { asked: true, .. }) {
+                continue;
+            }
             if room > 0 {
                 moved = true;
                 match job {
@@ -413,6 +444,8 @@ impl Bmp {
                         peer,
                         family,
                         after,
+                        worker,
+                        ..
                     } => {
                         // A neighbor that went down since the session
                         // opened took its routes with it, and one that
@@ -420,6 +453,26 @@ impl Bmp {
                         if epoch_of(ident) != Some(peer.epoch) {
                             target.dump_skip();
                             running |= target.dump_running();
+                            continue;
+                        }
+                        // With shard workers the IPv4 table is theirs,
+                        // each a part of it: ask the one whose part the
+                        // dump is at, for as much as there is room for.
+                        if let Some(pool) = pool
+                            && family == BmpFamily::Ipv4
+                            && let Some(session) = target.session()
+                        {
+                            pool.dispatch(
+                                worker,
+                                ShardMsg::BmpAdjInV4 {
+                                    target: target.id,
+                                    session,
+                                    ident,
+                                    after: v4(after),
+                                    max: room,
+                                },
+                            );
+                            target.dump_asked();
                             continue;
                         }
                         let rib = NeighborRib {
@@ -483,6 +536,57 @@ impl Bmp {
             self.arm_tick((!moved).then_some(DUMP_PARK));
         }
     }
+
+    /// A shard worker answers for a chunk of a neighbor's IPv4
+    /// Adj-RIB-In. If the dump that asked still waits for it, the chunk
+    /// is queued and the dump goes on: in that worker's part of the
+    /// table, in the next worker's, or — after the last — with the next
+    /// table. An answer nobody waits for is of a session that is over.
+    ///
+    /// The rows are the neighbor's as the worker had them when it took
+    /// the question, and the question was sent while the neighbor was
+    /// the one the session was told of. If it no longer is, its session
+    /// has ended since: its Peer Down took the table, and the walk of it
+    /// stops.
+    pub fn adj_in_gathered(&mut self, answer: Gathered) {
+        let Some((name, target)) = self
+            .targets
+            .iter_mut()
+            .find(|(_, target)| target.id == answer.target)
+        else {
+            return;
+        };
+        let Some(peer) = target.dump_awaits(answer.session, answer.ident, answer.worker) else {
+            return;
+        };
+        if self.peers.get(&answer.ident).map(|up| up.epoch) != Some(peer.epoch) {
+            target.dump_skip();
+        } else {
+            let rib = NeighborRib {
+                ident: answer.ident,
+                epoch: peer.epoch,
+                families: peer.families,
+                post_policy: false,
+            };
+            let last_worker = answer.worker + 1 >= answer.workers;
+            target.dump_gathered(name, rib, &answer.rows, answer.done, last_worker);
+        }
+        self.arm_tick(None);
+    }
+}
+
+/// A shard worker's answer to the dump of a neighbor's IPv4 Adj-RIB-In
+/// ([`ShardOut::BmpAdjInV4`](crate::bgp::shard::ShardOut::BmpAdjInV4)).
+pub struct Gathered {
+    /// The worker that answers, of `workers`.
+    pub worker: usize,
+    pub workers: usize,
+    /// The target and the session whose dump asked.
+    pub target: u64,
+    pub session: u64,
+    pub ident: usize,
+    pub rows: Vec<(Ipv4Net, Vec<BgpRib>)>,
+    pub done: bool,
 }
 
 /// The candidate path `key` names among `rows`, the paths of its prefix.

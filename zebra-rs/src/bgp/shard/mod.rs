@@ -268,10 +268,21 @@ pub struct BgpShard {
 
     /// What changed in the neighbors' unicast Adj-RIBs-In since it was
     /// last read, for BMP's pre-policy view ([`ReceivedLog`]). Written
-    /// where the tables are ([`Self::adj_in_add_v4`] and its siblings);
-    /// turned on for the main task's own shard alone. A pool worker and
-    /// a VRF instance leave it off, and nothing reads theirs.
+    /// where the tables are ([`Self::adj_in_add_v4`] and its siblings).
+    /// The main task reads its own shard's once per turn; a pool worker
+    /// hands its over with each answer ([`Self::bmp_flush`]). A VRF
+    /// instance leaves it off.
     pub bmp_received: ReceivedLog,
+
+    /// On a pool worker: the epoch of the Peer Up that is out for each
+    /// neighbor ([`ShardMsg::BmpPeer`]), until its session ends
+    /// ([`ShardMsg::PeerDown`]). What the worker says of a neighbor's
+    /// Adj-RIB-In for BMP is marked with it.
+    pub bmp_epochs: BTreeMap<usize, u32>,
+
+    /// On a pool worker: the run its noting of the Adj-RIBs-In for BMP
+    /// is in ([`ShardMsg::BmpReceivedV4`]).
+    pub bmp_run: u32,
 }
 
 impl BgpShard {
@@ -285,6 +296,28 @@ impl BgpShard {
         self.v4.5.pause(paused);
         self.v6.5.pause(paused);
         self.bmp_received.pause(paused)
+    }
+
+    /// A pool worker has handled a message: what that changed in its
+    /// IPv4 Adj-RIBs-In goes at the end of its answer, each change with
+    /// the epoch of the neighbor's Peer Up. The two messages that change
+    /// which Peer Up a neighbor is known by — the Peer Up itself and the
+    /// end of the session — note nothing, so every change of one message
+    /// is of the session the worker knows the neighbor by now.
+    pub fn bmp_flush(&mut self, out: &mut Vec<ShardOut>) {
+        if self.bmp_received.is_empty() {
+            return;
+        }
+        let epochs = &self.bmp_epochs;
+        let changes = self
+            .bmp_received
+            .take_stamped(|ident| epochs.get(&ident).copied());
+        if !changes.is_empty() {
+            out.push(ShardOut::BmpReceivedV4 {
+                run: self.bmp_run,
+                changes,
+            });
+        }
     }
 
     /// Install or clear a peer's replicated inbound policy snapshot

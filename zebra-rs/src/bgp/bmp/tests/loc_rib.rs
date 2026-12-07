@@ -100,7 +100,7 @@ impl Router {
                 .await
                 .expect("the dump wakes the BGP task")
                 .unwrap();
-            self.bmp.dump_tick(&self.shard);
+            self.bmp.dump_tick(&self.shard, None);
         }
     }
 }
@@ -400,10 +400,10 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     assert_eq!(router.target("c1").queued(), 1, "the Peer Up");
 
     // Half of eight is four: three rows beside the Peer Up.
-    router.bmp.dump_tick(&router.shard);
+    router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 4);
     // No room: nothing is queued, and nothing is skipped.
-    router.bmp.dump_tick(&router.shard);
+    router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 4);
     let cursor = |router: &Router| {
         let loc_rib = router.target("c1").loc_rib().unwrap();
@@ -416,7 +416,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     for _ in 0..2 {
         read.push(rx.recv().await.unwrap());
     }
-    router.bmp.dump_tick(&router.shard);
+    router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 4);
     assert_eq!(cursor(&router), Some((5, false)));
 
@@ -426,7 +426,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
             read.push(event);
         }
         assert!(read.len() <= 100, "the dump goes round in circles");
-        router.bmp.dump_tick(&router.shard);
+        router.bmp.dump_tick(&router.shard, None);
     }
     while let Ok(event) = rx.try_recv() {
         read.push(event);
@@ -471,7 +471,7 @@ async fn a_change_during_the_dump_is_reported_at_once() {
     let handle = router.bmp.targets.get_mut("c1").unwrap();
     handle.attach(u64::MAX, tx);
     assert!(handle.loc_rib_sync("c1", identity(), 77));
-    router.bmp.dump_tick(&router.shard);
+    router.bmp.dump_tick(&router.shard, None);
 
     // The dump stands after 10.2.0.0/16. One prefix behind it is
     // withdrawn, one ahead of it changes, one ahead of it goes.
@@ -500,7 +500,7 @@ async fn a_change_during_the_dump_is_reported_at_once() {
         turns += 1;
         assert!(turns <= 100, "the dump goes round in circles");
         router.upkeep();
-        router.bmp.dump_tick(&router.shard);
+        router.bmp.dump_tick(&router.shard, None);
     }
 
     let expected: std::collections::BTreeMap<String, String> = [
@@ -752,7 +752,7 @@ mod instance {
                 .await
                 .expect("the dump wakes the BGP task")
                 .unwrap();
-            bgp.bmp.dump_tick(&bgp.shard);
+            bgp.bmp.dump_tick(&bgp.shard, bgp.shards.as_ref());
         }
     }
 

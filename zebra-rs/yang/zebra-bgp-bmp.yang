@@ -201,12 +201,7 @@ module zebra-bgp-bmp {
                closed by an End-of-RIB; after that each change to what
                the router holds is: a route sent again as it is says
                nothing. A route that inbound policy denies is in this
-               view and not in `adj-rib-in-post`.
-
-               With `router bgp shards` above 1 the IPv4 view is not
-               sent: the Adj-RIBs-In of IPv4 unicast are then held by
-               the shard workers, and reading them there is not built
-               yet.";
+               view and not in `adj-rib-in-post`.";
             reference "RFC 7854 §5: Route Monitoring, pre-policy";
           }
 
