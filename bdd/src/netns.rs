@@ -1,7 +1,9 @@
 use anyhow::{Context, Result, bail};
+use std::future::Future;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::process::Command;
 
@@ -551,6 +553,90 @@ pub async fn spawn_in_netns_env(
         .with_context(|| format!("Failed to spawn {} in netns {}", cmd, netns))
 }
 
+/// What every start of a zebra-rs daemon waits before the daemon is asked
+/// anything, however early it answers. A second is what the start steps
+/// slept before they waited for an answer at all, and scenarios lean on
+/// it: a step that reads a log line or a kernel route once, right after a
+/// start, counts on the daemon having had this long.
+pub const ZEBRA_START_SETTLE: Duration = Duration::from_secs(1);
+
+/// How long, after [`ZEBRA_START_SETTLE`], a started zebra-rs is given to
+/// answer on its vty socket. A release build needs none of it, also in a
+/// 32-feature burst: of the 1,440 starts of a full run not one needed a
+/// second question. A debug build in the same burst has been seen to
+/// take two seconds.
+pub const ZEBRA_READY_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The pause between two questions to a daemon that has not answered yet.
+pub const ZEBRA_READY_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How a wait for an answer ended: how many times the question was asked,
+/// and how long after the first one the answer came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Answered {
+    pub probes: u32,
+    pub after: Duration,
+}
+
+/// Ask `probe` until it answers `Ok`, `interval` apart, and give up once
+/// `timeout` has passed since the first question: the error is the last
+/// refusal, with the number of questions asked. The first question is
+/// asked at once, and at least one is asked whatever `timeout` is.
+pub async fn poll_until<F, Fut>(
+    timeout: Duration,
+    interval: Duration,
+    mut probe: F,
+) -> Result<Answered>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<()>>,
+{
+    let started = Instant::now();
+    let mut probes = 0;
+    loop {
+        probes += 1;
+        match probe().await {
+            Ok(()) => {
+                return Ok(Answered {
+                    probes,
+                    after: started.elapsed(),
+                });
+            }
+            Err(e) if started.elapsed() >= timeout => {
+                return Err(e.context(format!(
+                    "no answer to {probes} question(s) in {:.1} s",
+                    started.elapsed().as_secs_f64()
+                )));
+            }
+            Err(_) => tokio::time::sleep(interval).await,
+        }
+    }
+}
+
+/// Wait until the zebra-rs daemon just spawned in `netns` answers on its
+/// vty socket, which is what the next step will talk to.
+///
+/// A start step used to sleep a second and return. `vtyctl` connects once
+/// and does not try again, so a daemon that was not on its socket after
+/// the second failed the step after the start with `Can't connect to
+/// unix:zebra-rs/vty`, and every scenario after that one with it —
+/// whether it was late or had not started at all, which the message
+/// does not tell apart. A daemon that has not started says nothing
+/// anywhere: with `--daemon` its standard error is `/dev/null`.
+///
+/// The question is `show version`, which the configuration manager
+/// answers itself: an answer says that the socket is bound and that the
+/// manager's event loop, which an `apply` goes through, is running.
+pub async fn wait_zebra_ready(netns: &str) -> Result<Answered> {
+    tokio::time::sleep(ZEBRA_START_SETTLE).await;
+    poll_until(ZEBRA_READY_TIMEOUT, ZEBRA_READY_INTERVAL, || async {
+        exec_in_netns(netns, "vtyctl", &["show", "show version"])
+            .await
+            .map(|_| ())
+    })
+    .await
+}
+
 /// Bring the namespace-side veth administratively up or down.
 /// Caller passes the veth name (typically `v{logical}ns`).
 pub async fn set_link_state(netns: &str, veth: &str, up: bool) -> Result<()> {
@@ -589,8 +675,41 @@ pub async fn pidfile_alive(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// SIGKILL the PID recorded in `path` and remove the file. Best-effort:
-/// missing file, dead process, or unparseable contents are not errors.
+/// How long a killed process is given to be gone. A zebra-rs is gone a
+/// quarter of a second after its SIGKILL at the latest measured.
+pub const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The pause between two looks at a process that is still there.
+const EXIT_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Wait until process `pid` is gone from the process table, for at most
+/// `timeout`. A process that has been sent SIGKILL is not gone yet: it
+/// still has to be torn down, and what it held is released on the way.
+pub async fn wait_pid_gone(pid: u32, timeout: Duration) -> Result<Answered> {
+    let proc_dir = format!("/proc/{pid}");
+    poll_until(timeout, EXIT_INTERVAL, || async {
+        if Path::new(&proc_dir).exists() {
+            bail!("process {pid} is still there")
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// SIGKILL the PID recorded in `path`, wait until that process is gone,
+/// and remove the file. Best-effort: missing file, dead process, or
+/// unparseable contents are not errors.
+///
+/// The wait is what makes a stop a stop. `kill` returns when the signal
+/// is sent, and a zebra-rs holds the address of its vty socket until it
+/// has been torn down: for one or two milliseconds when it has no
+/// configuration, for 70 to 230 with `router isis` and one to sixteen
+/// interfaces, the process and the address going in the same
+/// millisecond. A daemon started in the namespace before that finds the
+/// address in use and exits, on a standard error nobody reads, having
+/// logged nothing. A scenario that stops a daemon and starts it again
+/// with nothing in between took about twenty milliseconds from the one
+/// to the other.
 ///
 /// We delete via `sudo rm` because zebra-rs is launched with `sudo ip
 /// netns exec ...`, so the pid file is owned by root and `/tmp` has
@@ -603,6 +722,9 @@ pub async fn kill_pidfile(path: &Path) -> Result<()> {
             .stderr(Stdio::null())
             .status()
             .await;
+        if let Err(e) = wait_pid_gone(pid, EXIT_TIMEOUT).await {
+            println!("  killed process of {}: {e:#}", path.display());
+        }
     }
     let _ = Command::new("sudo")
         .arg("rm")
@@ -743,7 +865,132 @@ pub async fn ping4(netns: &str, target: &str, count: u32, timeout_secs: u32) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::collections::HashSet;
+
+    const TICK: Duration = Duration::from_millis(5);
+
+    /// A probe that refuses its first `refusals` questions and counts
+    /// every one it is asked.
+    async fn refuse_first(asked: &Cell<u32>, refusals: u32) -> Result<()> {
+        asked.set(asked.get() + 1);
+        if asked.get() > refusals {
+            Ok(())
+        } else {
+            bail!("refused question {}", asked.get())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_probe_answered_at_once_is_asked_once() {
+        let asked = Cell::new(0);
+        let answered = poll_until(Duration::from_secs(5), TICK, || refuse_first(&asked, 0))
+            .await
+            .unwrap();
+        assert_eq!(answered.probes, 1);
+        assert_eq!(asked.get(), 1);
+        assert!(answered.after < Duration::from_secs(1), "{answered:?}");
+    }
+
+    #[tokio::test]
+    async fn a_probe_is_asked_again_until_it_answers() {
+        let asked = Cell::new(0);
+        let answered = poll_until(Duration::from_secs(5), TICK, || refuse_first(&asked, 3))
+            .await
+            .unwrap();
+        assert_eq!(answered.probes, 4);
+        assert_eq!(asked.get(), 4);
+        // Three refusals, a pause after each.
+        assert!(answered.after >= TICK * 3, "{answered:?}");
+    }
+
+    #[tokio::test]
+    async fn a_probe_never_answered_is_given_up_at_the_timeout() {
+        let asked = Cell::new(0);
+        let timeout = TICK * 10;
+        let started = Instant::now();
+        let err = poll_until(timeout, TICK, || refuse_first(&asked, u32::MAX))
+            .await
+            .unwrap_err();
+        let took = started.elapsed();
+        assert!(took >= timeout, "gave up after {took:?}");
+        assert!(took < Duration::from_secs(5), "gave up after {took:?}");
+        // The last refusal, and how many questions it took to get there.
+        let text = format!("{err:#}");
+        let last = format!("refused question {}", asked.get());
+        assert!(text.contains(&last), "{text}");
+        let count = format!("no answer to {} question(s)", asked.get());
+        assert!(text.contains(&count), "{text}");
+    }
+
+    /// A child process of this test, which is its parent: killed, it
+    /// stays in the process table until this test waits for it.
+    fn child() -> std::process::Child {
+        std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("sleep")
+    }
+
+    #[tokio::test]
+    async fn a_process_that_is_gone_is_not_waited_for() {
+        let mut child = child();
+        let pid = child.id();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let gone = wait_pid_gone(pid, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(gone.probes, 1, "{gone:?}");
+    }
+
+    /// Killed is not gone: a killed child stays in the process table until
+    /// its parent, this test, waits for it. However long that takes, the
+    /// wait does not end before it.
+    #[tokio::test]
+    async fn a_killed_process_is_there_until_it_is_gone() {
+        let mut child = child();
+        let pid = child.id();
+        child.kill().unwrap();
+        let err = wait_pid_gone(pid, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!("process {pid} is still there")),
+            "{err:#}"
+        );
+        child.wait().unwrap();
+        let gone = wait_pid_gone(pid, Duration::from_secs(5)).await.unwrap();
+        assert_eq!(gone.probes, 1, "{gone:?}");
+    }
+
+    #[tokio::test]
+    async fn a_process_that_stays_is_given_up_at_the_timeout() {
+        let mut child = child();
+        let pid = child.id();
+        let timeout = Duration::from_millis(50);
+        let started = Instant::now();
+        let result = wait_pid_gone(pid, timeout).await;
+        let took = started.elapsed();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let text = format!("{:#}", result.unwrap_err());
+        assert!(
+            text.contains(&format!("process {pid} is still there")),
+            "{text}"
+        );
+        // At the timeout it was given, not at the one a stop uses.
+        assert!(took >= timeout, "gave up after {took:?}");
+        assert!(took < EXIT_TIMEOUT / 2, "gave up after {took:?}");
+    }
+
+    #[tokio::test]
+    async fn a_probe_is_asked_once_when_there_is_no_time_at_all() {
+        let asked = Cell::new(0);
+        let err = poll_until(Duration::ZERO, TICK, || refuse_first(&asked, u32::MAX))
+            .await
+            .unwrap_err();
+        assert_eq!(asked.get(), 1);
+        assert!(format!("{err:#}").contains("refused question 1"), "{err:#}");
+    }
 
     /// IFNAMSIZ (16) less the trailing NUL.
     const IFNAME_MAX: usize = 15;

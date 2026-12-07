@@ -525,6 +525,49 @@ async fn ping_should_fail(world: &mut World, namespace: String, target: String) 
     println!("✓ ping from {} to {} failed (as expected)", scoped, target);
 }
 
+/// The end of every `I start zebra-rs …` step: wait until the daemon
+/// answers on its vty socket (`netns::wait_zebra_ready`), which is what
+/// the next step talks to, once and with no second try.
+///
+/// A daemon that needed more than the first question says so in the
+/// feature's log, so that a run shows how often a start outlasted the
+/// second every start waits. One that never answers fails the start step
+/// itself, with what it has logged since it was started, rather than the
+/// step after it with `Can't connect`.
+async fn zebra_rs_ready(world: &World, scoped: &str, pid_file: &str) {
+    match netns::wait_zebra_ready(scoped).await {
+        Ok(answered) if answered.probes > 1 => println!(
+            "  zebra-rs in namespace {} was not on its vty socket after {:?}: it answered {:.1} s later, at question {}",
+            scoped,
+            netns::ZEBRA_START_SETTLE,
+            answered.after.as_secs_f64(),
+            answered.probes
+        ),
+        Ok(_) => {}
+        Err(e) => {
+            let process = if netns::pidfile_alive(Path::new(pid_file)).await {
+                "its process is running"
+            } else {
+                "its process is not running"
+            };
+            // Of this start only: the file holds earlier runs' lines too.
+            let log = world.daemon_log_since(scoped);
+            let lines: Vec<&str> = log.lines().collect();
+            let logged = if lines.is_empty() {
+                "it has logged nothing since it was started".to_string()
+            } else {
+                format!(
+                    "the last lines it logged:\n{}",
+                    lines[lines.len().saturating_sub(10)..].join("\n")
+                )
+            };
+            panic!(
+                "zebra-rs in namespace {scoped} does not answer on its vty socket ({process}): {e:#}\n{logged}"
+            );
+        }
+    }
+}
+
 #[when(expr = "I start zebra-rs in namespace {string}")]
 async fn start_zebra_rs(world: &mut World, namespace: String) {
     let scoped = world.ns(&namespace);
@@ -562,8 +605,7 @@ async fn start_zebra_rs(world: &mut World, namespace: String) {
     .await
     .expect("Failed to start zebra-rs");
 
-    // Wait a moment for zebra-rs to start
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
 
     println!(
         "✓ zebra-rs started in namespace {} (pid file {})",
@@ -594,7 +636,7 @@ async fn start_zebra_rs_leftover_sweep(world: &mut World, namespace: String, sec
     )
     .await
     .expect("Failed to start zebra-rs");
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
     println!(
         "✓ zebra-rs started in namespace {} sweeping leftovers after {}s (pid file {})",
         scoped, secs, pid_file
@@ -623,7 +665,7 @@ async fn start_zebra_rs_feature(world: &mut World, namespace: String, feature: S
     )
     .await
     .expect("Failed to start zebra-rs");
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
     println!(
         "✓ zebra-rs started in namespace {} with feature {} (pid file {})",
         scoped, feature, pid_file
@@ -789,7 +831,7 @@ async fn start_zebra_rs_sharded(world: &mut World, namespace: String, shards: us
     .await
     .expect("Failed to start zebra-rs");
 
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
 
     println!(
         "✓ zebra-rs started in namespace {} with {} shards (pid file {})",
@@ -826,7 +868,7 @@ async fn start_zebra_rs_sharded_peer_task(world: &mut World, namespace: String, 
     .await
     .expect("Failed to start zebra-rs");
 
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
 
     println!(
         "✓ zebra-rs started in namespace {} with {} shards + peer task (pid file {})",
@@ -859,7 +901,7 @@ async fn start_zebra_rs_egress_group_task(world: &mut World, namespace: String) 
     .await
     .expect("Failed to start zebra-rs");
 
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
 
     println!(
         "✓ zebra-rs started in namespace {} with egress group task (pid file {})",
@@ -900,7 +942,7 @@ async fn start_zebra_rs_sharded_egress_group_task(
     .await
     .expect("Failed to start zebra-rs");
 
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
 
     println!(
         "✓ zebra-rs started in namespace {} with {} shards + egress group task (pid file {})",
@@ -934,7 +976,7 @@ async fn start_zebra_rs_sync_chunk(world: &mut World, namespace: String, chunk: 
     .await
     .expect("Failed to start zebra-rs");
 
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
 
     println!(
         "✓ zebra-rs started in namespace {} with sync chunk {} (pid file {})",
@@ -982,7 +1024,7 @@ async fn start_zebra_rs_sync_chunk_egress(
     .await
     .expect("Failed to start zebra-rs");
 
-    tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    zebra_rs_ready(world, &scoped, &pid_file).await;
     println!(
         "✓ zebra-rs started in namespace {} (sync chunk {}, egress high {}, writer delay {}ms)",
         scoped, chunk, egress_high, writer_delay
