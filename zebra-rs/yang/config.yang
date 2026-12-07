@@ -3251,7 +3251,7 @@ module config {
         }
 
         leaf metric-style {
-          ext:help "Metric style: wide (default), narrow or transition";
+          ext:help "Metric style: wide (default), narrow, transition, narrow-transition or wide-transition";
           type enumeration {
             enum wide {
               description
@@ -3268,25 +3268,40 @@ module config {
               description
                 "Send and use both styles.";
             }
+            enum narrow-transition {
+              description
+                "Send the old-style TLVs only, and use both styles.";
+            }
+            enum wide-transition {
+              description
+                "Send the wide-metric TLVs only, and use both styles.";
+            }
           }
           description
             "Which reachability TLVs this router sends and computes routes
              from. Absent is wide.
 
-             An old-style TLV carries a six-bit metric, so under narrow
-             and transition a metric above 63 is advertised as 63, and
-             under narrow a destination further than 1023 is unreachable
-             (ISO 10589 MaxPathMetric). The old-style TLVs carry no
-             sub-TLVs: Segment Routing, Flexible Algorithm, TI-LFA,
-             traffic-engineering attributes and Area Proxy need wide or
-             transition. IPv6 reachability (TLV 236) and the
+             An old-style TLV carries a six-bit metric, so a style that
+             sends one (narrow, transition, narrow-transition)
+             advertises a metric above 63 as 63, and under narrow a
+             destination further than 1023 is unreachable (ISO 10589
+             MaxPathMetric). The old-style TLVs carry no sub-TLVs:
+             Segment Routing, Flexible Algorithm, TI-LFA,
+             traffic-engineering attributes and Area Proxy need a style
+             that sends the wide TLVs (wide, transition,
+             wide-transition). IPv6 reachability (TLV 236) and the
              multi-topology TLVs have no old-style form and are sent and
              used under every style.
 
-             transition is for moving a domain from one style to the
-             other one router at a time (RFC 3787 section 5): where a
-             neighbour or a prefix is advertised in both styles, the
-             lower metric is used.";
+             The three transition styles are for moving a domain from
+             one style to the other one router at a time (RFC 3787
+             section 5). transition sends both styles. narrow-transition
+             and wide-transition send one and use both, so a domain
+             moved through them (every router to narrow-transition,
+             then each to wide-transition, then each to wide) has no
+             router that says everything twice. Where a neighbour or a
+             prefix is advertised in both styles, the lower metric is
+             used.";
         }
 
         container area-proxy {
@@ -4709,7 +4724,7 @@ module config {
             }
           }
           leaf metric-style {
-            ext:help "Metric style: wide (default), narrow or transition";
+            ext:help "Metric style: wide (default), narrow, transition, narrow-transition or wide-transition";
             // Forwarded to the child's `/router/isis/metric-style`
             // callback. The style is the instance's own: a VRF whose
             // CE runs narrow metrics does not put the default instance,
@@ -4730,6 +4745,14 @@ module config {
               enum transition {
                 description
                   "Send and use both styles.";
+              }
+              enum narrow-transition {
+                description
+                  "Send the old-style TLVs only, and use both styles.";
+              }
+              enum wide-transition {
+                description
+                  "Send the wide-metric TLVs only, and use both styles.";
               }
             }
             description

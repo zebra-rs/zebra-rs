@@ -1,0 +1,29 @@
+# m2 — starts on `metric-style narrow`, between the point-to-point link
+# to m1 and the LAN it shares with m3 (vm2ns, on br0).
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.96.2/32
+- if-name: m2-m1
+  ipv4:
+    address: 192.168.96.2/30
+- if-name: vm2ns
+  ipv4:
+    address: 192.168.97.2/24
+router:
+  isis:
+    net: 49.0096.0000.0000.0002.00
+    hostname: m2
+    is-type: level-2-only
+    metric-style: narrow
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: m2-m1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+    - if-name: vm2ns
+      ipv4:
+        enabled: true

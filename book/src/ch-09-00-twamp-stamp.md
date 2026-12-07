@@ -349,7 +349,11 @@ the A bit is marked `(A)`, as in `show isis database detail`:
 ### IS-IS (RFC 8570)
 
 The metrics are sub-TLVs of the Extended IS Reachability TLV (TLV 22,
-and the MT IS Reach TLV 222 when multi-topology is enabled):
+and the MT IS Reach TLV 222 when multi-topology is enabled). TLV 22 is
+a wide-metric TLV: a router whose
+[`metric-style`](ch-07-14-isis-metric-style.md) sends narrow metrics
+alone (`narrow`, `narrow-transition`) sends none, and advertises the
+measurements only in TLV 222, with multi-topology.
 
 | Sub-TLV | Code | RFC |
 |---|---|---|

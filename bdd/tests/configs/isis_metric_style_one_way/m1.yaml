@@ -1,0 +1,25 @@
+# m1 — starts on `metric-style narrow`, like the whole domain. The
+# feature raises the metric of its link to m2 to 100 once m1 is on
+# `narrow-transition`: advertised at 63 for as long as m1 sends
+# old-style TLVs, and at 100 once it sends wide ones.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.96.1/32
+- if-name: m1-m2
+  ipv4:
+    address: 192.168.96.1/30
+router:
+  isis:
+    net: 49.0096.0000.0000.0001.00
+    hostname: m1
+    is-type: level-2-only
+    metric-style: narrow
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: m1-m2
+      network-type: point-to-point
+      ipv4:
+        enabled: true

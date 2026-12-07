@@ -281,6 +281,13 @@ The SR behaviour has its own BDD feature,
   65536 (per-link metrics cap at 65535 for the comparison). Far above
   realistic inside-area diameters, but worth knowing if you run
   deliberately huge metrics.
+- **Metric style.** Area Proxy needs a
+  [`metric-style`](ch-07-14-isis-metric-style.md) that sends wide
+  metrics — `wide` (the default), `transition` or `wide-transition`:
+  the adjacencies of the Proxy LSP are copied from the Extended IS
+  Reachability TLV (22). Under `narrow` or `narrow-transition` the
+  configuration is accepted, and `show isis summary` warns that
+  `area-proxy` is configured and not advertised.
 - **Scope.** IPv4 and IPv6 prefixes are merged into the Proxy LSP;
   the SR merges cover SR-MPLS (SRv6 locator and MSD merging are not
   implemented), Multi-Topology is not merged, and — as the RFC itself

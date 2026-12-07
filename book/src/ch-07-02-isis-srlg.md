@@ -91,6 +91,10 @@ have IPv6 addresses. Values past the per-TLV cap (59 for v4 / 53 for
 v6, derived from the on-wire one-byte length) are split across
 additional TLVs of the same code.
 
+Both are TLVs of their own and not sub-TLVs of a reachability TLV, so
+they are sent under every
+[`metric-style`](ch-07-14-isis-metric-style.md), `narrow` included.
+
 ## Architecture
 
 The SRLG table lives inside the IS-IS instance and is staged through

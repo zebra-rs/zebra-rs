@@ -3620,6 +3620,33 @@ mod metric_style_tests {
         })
     }
 
+    fn wide_neighbours(entries: &[(u8, u32)]) -> IsisTlv {
+        IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+            entries: entries
+                .iter()
+                .map(|(to, metric)| IsisTlvExtIsReachEntry {
+                    neighbor_id: IsisNeighborId::from_sys_id(&sys(*to), 0),
+                    metric: *metric,
+                    subs: Vec::new(),
+                })
+                .collect(),
+        })
+    }
+
+    fn wide_prefixes(entries: &[(&str, u32)]) -> IsisTlv {
+        IsisTlv::ExtIpReach(IsisTlvExtIpReach {
+            entries: entries
+                .iter()
+                .map(|(prefix, metric)| IsisTlvExtIpReachEntry {
+                    metric: *metric,
+                    flags: isis_packet::prefix::Ipv4ControlInfo::new(),
+                    prefix: prefix.parse().unwrap(),
+                    subs: Vec::new(),
+                })
+                .collect(),
+        })
+    }
+
     fn external(entries: &[(&str, u8)]) -> IsisTlv {
         IsisTlv::IpExtReach(IsisTlvIpExtReach {
             entries: entries
@@ -3635,7 +3662,7 @@ mod metric_style_tests {
 
     /// Our router (system 0), with a point-to-point link to each of
     /// `links`' routers — (interface, neighbour, metric) — and an LSDB of
-    /// `lsps`, all in old-style TLVs. Our own LSP lists the links.
+    /// `lsps`. Our own LSP lists the links in the TLVs `style` sends.
     fn domain(style: MetricStyle, links: &[(u32, u8, u8)], lsps: Vec<(u8, Vec<IsisTlv>)>) -> Isis {
         let mut isis = fresh_isis();
         isis.config.metric_style = Some(style);
@@ -3667,7 +3694,15 @@ mod metric_style_tests {
             isis.links.insert(ifindex, link);
         }
         let own: Vec<(u8, u8)> = links.iter().map(|(_, to, metric)| (*to, *metric)).collect();
-        let mut all = vec![(0, vec![neighbours(&own)])];
+        let own_wide: Vec<(u8, u32)> = own.iter().map(|(to, m)| (*to, u32::from(*m))).collect();
+        let mut own_tlvs = Vec::new();
+        if style.sends_wide() {
+            own_tlvs.push(wide_neighbours(&own_wide));
+        }
+        if style.sends_narrow() {
+            own_tlvs.push(neighbours(&own));
+        }
+        let mut all = vec![(0, own_tlvs)];
         all.extend(lsps);
         for (from, tlvs) in all {
             let lsp = IsisLsp {
@@ -3762,10 +3797,9 @@ mod metric_style_tests {
 
     /// A router that sends old-style TLVs alone has no neighbour and no
     /// prefix to one that reads wide metrics — the default, and what
-    /// every release before this one did. `narrow` and `transition` read
-    /// them.
+    /// every release before this one did. Every other style reads them.
     #[tokio::test]
-    async fn old_style_tlvs_are_routes_under_narrow_and_transition_only() {
+    async fn old_style_tlvs_are_routes_under_every_style_but_wide() {
         let lsps = || {
             vec![(
                 9,
@@ -3774,11 +3808,63 @@ mod metric_style_tests {
         };
         let mut isis = domain(MetricStyle::Wide, &[(7, 9, 10)], lsps());
         assert_eq!(routes(&mut isis), BTreeMap::new());
-        for style in [MetricStyle::Narrow, MetricStyle::Transition] {
+        for style in [
+            MetricStyle::Narrow,
+            MetricStyle::Transition,
+            MetricStyle::NarrowTransition,
+            MetricStyle::WideTransition,
+        ] {
             let mut isis = domain(style, &[(7, 9, 10)], lsps());
             assert_eq!(
                 routes(&mut isis),
                 BTreeMap::from([("192.0.2.0/24".to_string(), (30, false, vec![7]))]),
+                "{style}"
+            );
+        }
+    }
+
+    /// What a router computes from is not what it sends. Next to one
+    /// neighbour on narrow metrics and one on wide, `narrow` has a route
+    /// through the first and `wide` through the second; `transition`
+    /// and the two one-way styles have both, the one-way styles while
+    /// sending one style only.
+    #[tokio::test]
+    async fn the_one_way_styles_compute_from_both_styles() {
+        let lsps = || {
+            vec![
+                (
+                    9,
+                    vec![neighbours(&[(0, 10)]), internal(&[("192.0.2.0/24", 20)])],
+                ),
+                (
+                    10,
+                    vec![
+                        wide_neighbours(&[(0, 10)]),
+                        wide_prefixes(&[("198.51.100.0/24", 20)]),
+                    ],
+                ),
+            ]
+        };
+        let links = [(7, 9, 10), (8, 10, 10)];
+        let narrow = ("192.0.2.0/24".to_string(), (30, false, vec![7]));
+        let wide = ("198.51.100.0/24".to_string(), (30, false, vec![8]));
+        for (style, expected) in [
+            (MetricStyle::Narrow, vec![narrow.clone()]),
+            (MetricStyle::Wide, vec![wide.clone()]),
+            (MetricStyle::Transition, vec![narrow.clone(), wide.clone()]),
+            (
+                MetricStyle::NarrowTransition,
+                vec![narrow.clone(), wide.clone()],
+            ),
+            (
+                MetricStyle::WideTransition,
+                vec![narrow.clone(), wide.clone()],
+            ),
+        ] {
+            let mut isis = domain(style, &links, lsps());
+            assert_eq!(
+                routes(&mut isis),
+                expected.into_iter().collect::<BTreeMap<_, _>>(),
                 "{style}"
             );
         }
@@ -3821,8 +3907,8 @@ mod metric_style_tests {
     /// ISO 10589 MaxPathMetric: to a router that computes from narrow
     /// metrics alone, what is further than 1023 is unreachable. A chain
     /// of routers 63 apart puts the sixteenth at 1008: a prefix of
-    /// metric 15 there is the last one reachable. `transition` computes
-    /// from wide metrics too and has no such limit.
+    /// metric 15 there is the last one reachable. The three transition
+    /// styles compute from wide metrics too and have no such limit.
     ///
     /// An IPv6 prefix has no old-style TLV and keeps its 32-bit metric:
     /// the sixteenth router's is reachable whatever it costs, and the
@@ -3859,15 +3945,25 @@ mod metric_style_tests {
             BTreeMap::from([("2001:db8:16::/64".to_string(), 3008)])
         );
         assert_eq!(routes_v6(&mut isis, &v6, true), every_v6, "MT 2");
-        let mut isis = domain(MetricStyle::Transition, &[(7, 1, 63)], chain());
-        assert_eq!(routes_v6(&mut isis, &v6, false), every_v6);
-        assert_eq!(
-            routes(&mut isis),
-            BTreeMap::from([
-                ("10.16.0.0/24".to_string(), (1023, false, vec![7])),
-                ("10.16.1.0/24".to_string(), (1024, false, vec![7])),
-                ("10.17.0.0/24".to_string(), (1071, false, vec![7])),
-            ])
-        );
+        // Only a router that computes from narrow metrics alone has
+        // the limit: one that reads wide metrics too, whatever it
+        // sends, may be reading a path of them.
+        for style in [
+            MetricStyle::Transition,
+            MetricStyle::NarrowTransition,
+            MetricStyle::WideTransition,
+        ] {
+            let mut isis = domain(style, &[(7, 1, 63)], chain());
+            assert_eq!(routes_v6(&mut isis, &v6, false), every_v6, "{style}");
+            assert_eq!(
+                routes(&mut isis),
+                BTreeMap::from([
+                    ("10.16.0.0/24".to_string(), (1023, false, vec![7])),
+                    ("10.16.1.0/24".to_string(), (1024, false, vec![7])),
+                    ("10.17.0.0/24".to_string(), (1071, false, vec![7])),
+                ]),
+                "{style}"
+            );
+        }
     }
 }

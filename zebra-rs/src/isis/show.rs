@@ -388,7 +388,7 @@ fn metric_style_needs_wide(isis: &Isis) -> Vec<&'static str> {
 /// The routers at `level` that list their neighbours and IPv4 prefixes
 /// in one metric style, and that the one this router does not read. To
 /// this router they have no neighbour and no IPv4 prefix, which is how
-/// a domain with two styles in it and no router in `transition` falls
+/// a domain with two styles in it and no router that reads both falls
 /// in two.
 fn other_style_routers(isis: &Isis, level: Level) -> Vec<IsisSysId> {
     let style = isis.config.metric_style();
@@ -5232,10 +5232,11 @@ mod tests {
 
     /// `show isis summary` says the metric style, and the two things
     /// that go wrong with one silently: what is configured and has no
-    /// TLV under `narrow`, and the routers whose neighbours and prefixes
-    /// are only in the style this router does not read. A router that
-    /// lists them in both styles is read under every style, and a router
-    /// in `transition` reads every one.
+    /// TLV under a style that sends the old-style ones alone, and the
+    /// routers whose neighbours and prefixes are only in the style this
+    /// router does not read. A router that lists them in both styles is
+    /// read under every style, and a router in one of the three
+    /// transition styles reads every one.
     #[tokio::test]
     async fn the_summary_says_the_metric_style_and_what_it_leaves_unused() {
         use crate::config::Args;
@@ -5338,12 +5339,34 @@ mod tests {
             }])
         );
 
-        isis.config.metric_style = Some(MetricStyle::Transition);
+        // A style that sends the wide TLVs and reads both styles has
+        // nothing to warn of.
+        for style in [MetricStyle::Transition, MetricStyle::WideTransition] {
+            isis.config.metric_style = Some(style);
+            let text = summary(&isis, false);
+            assert!(text.contains(&format!("Metric style: {style}\n")), "{text}");
+            assert!(!text.contains("Warning"), "{text}");
+            let view = json(&isis);
+            assert!(view.get("metric_style_needs_wide").is_none());
+            assert!(view.get("metric_style_unused_routers").is_none());
+        }
+
+        // `narrow-transition` reads every router, and sends no more
+        // than `narrow` does: Segment Routing still has no TLV.
+        isis.config.metric_style = Some(MetricStyle::NarrowTransition);
         let text = summary(&isis, false);
-        assert!(text.contains("Metric style: transition\n"), "{text}");
-        assert!(!text.contains("Warning"), "{text}");
+        assert!(
+            text.contains(
+                "Metric style: narrow-transition\n  Warning: configured, and not advertised \
+                 under metric-style narrow-transition: segment-routing mpls, fast-reroute \
+                 ti-lfa\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("are not used"), "{text}");
         let view = json(&isis);
-        assert!(view.get("metric_style_needs_wide").is_none());
+        assert_eq!(view["metric_style"], "narrow-transition");
+        assert!(view.get("metric_style_needs_wide").is_some());
         assert!(view.get("metric_style_unused_routers").is_none());
     }
 

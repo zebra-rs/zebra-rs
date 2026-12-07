@@ -39,6 +39,27 @@ new buffer size takes effect immediately. See the fragmentation BDD
 feature (`isis_fragmentation_ipv4`) for a worked example that fragments
 at both a tight 400-byte cap and the standard 1500-byte MTU.
 
+### Metric style and LSP size
+
+What a router says of its neighbours and IPv4 prefixes is in the TLVs
+of its [`metric-style`](ch-07-14-isis-metric-style.md), and the two
+styles are not the same size:
+
+| | Wide (TLVs 22, 135) | Narrow (TLVs 2, 128, 130) |
+|---|---|---|
+| A neighbour | 11 octets, plus its sub-TLVs | 11 octets |
+| An IPv4 prefix | 5 to 9 octets, plus its sub-TLVs | 12 octets |
+| In one TLV | as many as fit in 255 octets | 23 neighbours; 21 prefixes |
+
+A router with more than one TLV holds sends several of the same code,
+and they are spread across fragments like any other.
+
+Under `metric-style transition` a router says every neighbour and every
+IPv4 prefix **twice**, once in each style, and reaches its buffer size
+with about half as many. A router that is already close to fragmenting
+is better moved to wide metrics through `narrow-transition` and
+`wide-transition`, which send one style at a time.
+
 ## Transmit MTU — `lsp-mtu`
 
 `lsp-mtu` sets the maximum byte size of an LSP PDU this router will

@@ -1,0 +1,24 @@
+# m3 — starts on `metric-style narrow`. LAN priority 100 makes it the
+# DIS of the LAN it shares with m2 (m2 sits at the default 64), so the
+# LAN's pseudonode LSP is m3's and is in the TLVs m3's style sends.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.96.3/32
+- if-name: vm3ns
+  ipv4:
+    address: 192.168.97.3/24
+router:
+  isis:
+    net: 49.0096.0000.0000.0003.00
+    hostname: m3
+    is-type: level-2-only
+    metric-style: narrow
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: vm3ns
+      priority: 100
+      ipv4:
+        enabled: true

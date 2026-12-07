@@ -97,9 +97,10 @@ Extended IP Reachability TLV (135) has no equivalent I/E bit, so for
 IPv4 `metric-type` only chooses the metric source — the prefix is
 carried the same way either way.
 
-A router with [`metric-style narrow` or `transition`](ch-07-14-isis-metric-style.md)
-also lists the redistributed IPv4 prefixes in the old-style IP External
-Reachability TLV (130), which does have the bit: there the `external`
+A router whose [`metric-style`](ch-07-14-isis-metric-style.md) sends the
+old-style TLVs (`narrow`, `transition`, `narrow-transition`) lists the
+redistributed IPv4 prefixes in the old-style IP External Reachability
+TLV (130), which does have the bit: there the `external`
 variants set I/E, and a router that reads narrow metrics prefers a route
 with an internal metric to one with an external metric whatever the two
 cost. The metric of that TLV is six bits, so one above 63 is advertised
@@ -134,14 +135,20 @@ interface and `network` prefixes:
 
 | Family       | TLV  | Notes                                       |
 |---           |---   |---                                          |
-| IPv4         | 135  | Extended IP Reachability (RFC 5305)         |
+| IPv4         | 135  | Extended IP Reachability (RFC 5305), when the [metric style](ch-07-14-isis-metric-style.md) sends wide metrics (the default) |
+| IPv4         | 130  | IP External Reachability (RFC 1195), when the metric style sends narrow metrics; I/E bit per type, metric at most 63 |
 | IPv6         | 236  | IPv6 Reachability (RFC 5308); X-bit per type |
 | IPv6 (MT 2)  | 237  | MT IPv6 Reachability when multi-topology is on |
 
-Because external prefixes share the TLV space with internal ones, a
+A router on `metric-style transition` sends both IPv4 rows. The
+router's own interface and `network` prefixes are in TLV 135 and, in the
+narrow styles, in the IP Internal Reachability TLV (128).
+
+In TLV 135 external prefixes share the TLV with internal ones, so a
 receiver does not, for IPv4, distinguish a redistributed prefix from a
 native IS-IS one purely from the wire — both resolve through normal
-SPF. Distinguishing the source is what the IPv6 X-bit provides.
+SPF. Distinguishing the source is what the IPv6 X-bit provides, and in
+the narrow styles the separate TLV 130 with its I/E bit.
 
 ## Worked example
 
@@ -199,7 +206,8 @@ To confirm a prefix was actually placed into (or removed from) the
 **originating** router's self-LSP, look at its own LSP body, which
 `show isis database detail` prints TLV-by-TLV. The redistributed prefix
 shows up as an Extended IP Reachability entry under r1's LSP (the one
-flagged `*`):
+flagged `*`) — or as an `IP External Reachability` one when r1 sends
+narrow metrics:
 
 ```text
 zebra# show isis database detail

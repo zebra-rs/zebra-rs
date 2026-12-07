@@ -115,9 +115,9 @@ fn narrow_reach_v4(entry: &IsisTlvIpReachEntry) -> Option<ReachV4> {
 
 /// The IPv4 prefixes a router's LSP fragments advertise, as the metric
 /// style reads them: TLV 135 under `wide`, the old-style TLVs 128 and 130
-/// under `narrow`, both under `transition`.
+/// under `narrow`, both under `transition` and the two one-way styles.
 ///
-/// A router in transition lists each prefix twice. The TLV 135 entry is
+/// A router in `transition` lists each prefix twice. The TLV 135 entry is
 /// the one kept — the Prefix-SID is there — at the lower of the two
 /// metrics (RFC 3787 section 5.2); an external metric is never the lower
 /// one. A prefix only the old-style TLVs list is taken from them.
@@ -947,10 +947,11 @@ pub(super) struct BaseReach {
 /// one's place.
 ///
 /// `wide` reads TLV 22 and `narrow` the old-style TLV 2, entry for
-/// entry. `transition` reads both, and a router in transition lists each
-/// of its links twice, so the two are one link and not two: the TLV 22
-/// entries are the ones kept, each at the lower of the two metrics (RFC
-/// 3787 section 5.2). Nothing says which TLV 2 entry is which of several
+/// entry. `transition` and the two one-way styles read both, and a
+/// router in `transition` lists each of its links twice, so the two are
+/// one link and not two: the TLV 22 entries are the ones kept, each at
+/// the lower of the two metrics (RFC 3787 section 5.2). Nothing says
+/// which TLV 2 entry is which of several
 /// parallel links to one neighbour, so the cheapest in one style is
 /// taken for the cheapest in the other, and so on up. A neighbour only
 /// TLV 2 lists follows the TLV 22 entries of the LSP that lists it.
@@ -1414,7 +1415,8 @@ mod tests {
     /// old-style TLV 2. `transition` reads both, and a neighbour listed
     /// in both is one link, not two: two would be two equal-cost paths
     /// where there is one, and a link TI-LFA could not protect, its twin
-    /// being left in the graph.
+    /// being left in the graph. The one-way styles read as `transition`
+    /// does, whichever style they send.
     #[test]
     fn the_metric_style_says_which_tlvs_neighbours_are_read_from() {
         let lsps = [fragment(
@@ -1427,10 +1429,17 @@ mod tests {
             base(MetricStyle::Narrow, &lsps),
             vec![vec![(2, 10), (4, 30)]]
         );
-        assert_eq!(
-            base(MetricStyle::Transition, &lsps),
-            vec![vec![(2, 10), (3, 20), (4, 30)]]
-        );
+        for style in [
+            MetricStyle::Transition,
+            MetricStyle::NarrowTransition,
+            MetricStyle::WideTransition,
+        ] {
+            assert_eq!(
+                base(style, &lsps),
+                vec![vec![(2, 10), (3, 20), (4, 30)]],
+                "{style}"
+            );
+        }
     }
 
     /// RFC 3787 section 5.2: where the two styles disagree on a link, it
@@ -1552,9 +1561,9 @@ mod tests {
     }
 
     /// `wide` reads a router's IPv4 prefixes from TLV 135 and `narrow`
-    /// from the old-style TLVs 128 and 130; `transition` reads both, a
-    /// prefix listed in both once. An external metric is one in 64..=127
-    /// (RFC 3787 section 5).
+    /// from the old-style TLVs 128 and 130; `transition` and the one-way
+    /// styles read both, a prefix listed in both once. An external
+    /// metric is one in 64..=127 (RFC 3787 section 5).
     #[test]
     fn the_metric_style_says_which_tlvs_ipv4_prefixes_are_read_from() {
         let lsp = v4_lsp(
@@ -1576,15 +1585,22 @@ mod tests {
                 row("10.0.3.0/24", 7, false, false),
             ]
         );
-        assert_eq!(
-            prefixes(MetricStyle::Transition, &lsp),
-            vec![
-                row("10.0.0.1/32", 10, false, true),
-                row("10.0.1.0/24", 20, false, false),
-                row("10.0.2.0/24", 69, true, false),
-                row("10.0.3.0/24", 7, false, false),
-            ]
-        );
+        for style in [
+            MetricStyle::Transition,
+            MetricStyle::NarrowTransition,
+            MetricStyle::WideTransition,
+        ] {
+            assert_eq!(
+                prefixes(style, &lsp),
+                vec![
+                    row("10.0.0.1/32", 10, false, true),
+                    row("10.0.1.0/24", 20, false, false),
+                    row("10.0.2.0/24", 69, true, false),
+                    row("10.0.3.0/24", 7, false, false),
+                ],
+                "{style}"
+            );
+        }
     }
 
     /// Where the two styles disagree on a prefix it costs the lower of

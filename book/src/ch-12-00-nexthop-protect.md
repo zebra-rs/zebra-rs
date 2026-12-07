@@ -324,6 +324,14 @@ gateways and there is no indirection to swap. Everything still
 down, SPF reconverges — but failover for the link-up class is back to
 detection + SPF + per-prefix FIB churn.
 
+In IS-IS the SIDs a repair rides on are sub-TLVs of the wide-metric
+TLVs, so TI-LFA needs a
+[`metric-style`](ch-07-14-isis-metric-style.md) that sends them:
+`wide` (the default), `transition` or `wide-transition`. A router on
+`narrow` or `narrow-transition` advertises no SID, and its
+`show isis summary` lists `segment-routing` and `fast-reroute ti-lfa`
+as configured and not advertised.
+
 ## Verifying
 
 ```
