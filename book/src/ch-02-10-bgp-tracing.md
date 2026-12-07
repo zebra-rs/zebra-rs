@@ -31,7 +31,8 @@ enables it. The instance-scoped categories (`vpn`, `srv6`, `vrf`, `bfd`,
 `label`) are most useful at the instance scope, since they are not tied to
 a single session; `sharding` exists **only** at the instance scope — the
 values it reports are chosen once for the whole BGP instance, before any
-neighbour exists.
+neighbour exists. So does `bmp`: a monitoring station belongs to the
+instance, not to a neighbour.
 
 ## The `all` master switch
 
@@ -63,6 +64,7 @@ Absence means the category is silent.
 | `vrf` | instance | Per-VRF task lifecycle — spawn / respawn / despawn / shutdown, inbound-connection routing, and the staged per-VRF config observed at commit. |
 | `bfd` | instance | BGP's interaction with the BFD client — session state changes and client-readiness that drive RFC 5882 peer teardown. |
 | `sharding` | instance only | The instance-lifetime concurrency knobs frozen at spawn — the RIB shard count and the per-peer egress-task model, each with the source it came from (config, environment, or default) — plus update-group egress task spawn/exit. |
+| `bmp` | instance only | The BMP sessions to the monitoring stations (`router bgp bmp target`): each one opening and closing, with the reason it closed. See [BGP Monitoring Protocol](ch-02-50-bgp-bmp.md). |
 
 > **Warnings stay on.** Tracing categories gate *diagnostic* `info`/`debug`
 > detail only. Operator-facing **warnings and errors** — missing RD,
