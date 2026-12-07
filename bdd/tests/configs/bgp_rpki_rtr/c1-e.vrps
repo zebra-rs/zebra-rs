@@ -1,0 +1,8 @@
+# The cache restarted again: Session ID 9. This time it finds the
+# mismatch itself and ends the session with Error Report 0 (Corrupt
+# Data). 10.3.0.0/24 has no VRP any more.
+session 9
+timers 1800 30 3600
+mismatch corrupt
+10.1.0.0/24 24 65001
+2001:db8:1::/48 48 65001

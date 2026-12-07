@@ -1,0 +1,9 @@
+# c1-b with a VRP for 10.2.0.0/24 in z1's AS, and a cache that cannot say
+# what changed: a Serial Query is answered with Cache Reset.
+session 7
+timers 1800 30 3600
+reset
+10.1.0.0/24 24 65001
+10.2.0.0/24 24 65001
+10.3.0.0/24 24 65001
+2001:db8:1::/48 48 65001

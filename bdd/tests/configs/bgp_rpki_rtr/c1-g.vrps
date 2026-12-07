@@ -1,0 +1,5 @@
+# c1-e without the VRP of 10.1.0.0/24.
+session 9
+timers 1800 30 3600
+mismatch corrupt
+2001:db8:1::/48 48 65001

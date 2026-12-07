@@ -1,0 +1,44 @@
+# z2.yaml with a second cache, rtr2, reached over IPv6: the other
+# rtr_cache.py on h1.
+#
+# The cache sends its own intervals with every End of Data. Until the
+# first one the defaults of RFC 8210 are in use, and their Retry interval
+# is ten minutes: `retry-interval` is set here so that a connection that
+# fails is tried again within the scenario.
+rpki:
+  cache:
+  - name: rtr1
+    address: 192.168.0.10
+    port: 3323
+    retry-interval: 2
+  - name: rtr2
+    address: 2001:db8:60::10
+    port: 3324
+    retry-interval: 2
+  tracing:
+    session: null
+    packet: null
+    table: null
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.0.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:60::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65001
