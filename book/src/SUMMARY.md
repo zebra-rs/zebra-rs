@@ -77,6 +77,7 @@
   - [BFD](ch-02-08-bgp-bfd.md)
   - [Route Reflector](ch-02-09-bgp-route-reflector.md)
   - [RIB Sharding (Parallel Route Processing)](ch-02-31-bgp-rib-sharding.md)
+  - [BGP Monitoring Protocol (BMP)](ch-02-50-bgp-bmp.md)
   - [Show Commands](ch-02-48-bgp-show.md)
   - [Clearing BGP Sessions](ch-02-25-bgp-clear.md)
   - [Conditional Tracing](ch-02-10-bgp-tracing.md)

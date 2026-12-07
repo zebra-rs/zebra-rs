@@ -6,6 +6,7 @@ pub use constant::*;
 
 pub mod afi_knob;
 pub mod auth;
+pub mod bmp;
 pub mod config;
 pub mod connected;
 pub mod dynamic_neighbors;

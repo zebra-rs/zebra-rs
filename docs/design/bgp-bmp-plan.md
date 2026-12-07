@@ -9,8 +9,10 @@ and cannot change it. References consulted: RFC 7854 (BMP), RFC 8671
 `bmp targets` configuration model.
 
 Status: **design agreed (2026-12-06). Phase 1 — the codec,
-`crates/bmp-packet` — is in the tree; phases 2 to 6 are not started.** The
-four decisions in §8 are locked.
+`crates/bmp-packet` — and phase 2 — the sender skeleton: targets, the
+session to the station, Peer Up and Peer Down — are in the tree; phases 3
+to 6 are not started.** The four decisions in §8 are locked. What phase 2
+settled that this plan had left open is marked *(as built)*.
 
 ## 0. What is already in the tree
 
@@ -18,7 +20,7 @@ Verified against `main` at `aa4ff91b` (v26.12.2); the RPKI row at `c5d13fb7`.
 
 | Piece | State |
 |---|---|
-| BMP code | none — no codec, no YANG, no task |
+| BMP code | when the plan was written: none. Now `crates/bmp-packet` (phase 1) and `zebra-rs/src/bgp/bmp/` with `zebra-bgp-bmp.yang` (phase 2) |
 | Pre-policy Adj-RIB-In | **kept for every peer, always.** The receive path stores the pre-policy row unconditionally (`shard/dispatch.rs` `handle_update_v4`, and the v6 / LU siblings; `peer.adj_in` for the main-owned families). `soft-reconfiguration inbound` only chooses replay over Route Refresh (`peer.rs` `soft_reconfig_in`). Pre-policy monitoring therefore costs no extra memory |
 | Post-policy Adj-RIB-In | the peer's **candidate rows in the Loc-RIB** (`LocalRibTable.0`, interned post-policy attribute, keyed by `ident` + `remote_id`). A denied route has an Adj-RIB-In row and no candidate |
 | Loc-RIB | `LocalRibTable.1` (selected). Sharded families (v4/v6 unicast, labeled-unicast, VPNv4/6) live in `BgpShard`; EVPN, MUP, flowspec, BGP-LS and SR-Policy are main-owned in `LocalRib` |
@@ -156,10 +158,10 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
 ```
   BGP main task ──┐
   (global)        │  BmpEvent (Arc'd rows, not bytes)
-                  ├──▶ per-target bounded queue ──▶ target task ──TCP──▶ collector
-  BgpVrf tasks ───┘     try_send, never awaited      encode + write
+                  ├──▶ per-session bounded queue ──▶ target task ──TCP──▶ collector
+  BgpVrf tasks ───┘     try_send, never awaited       encode + write
         ▲                                                │
-        └──────── depth gauge / target up / target down ─┘
+        └──── depth gauge / session up / session down ───┘
 ```
 
 ### 3.1 Module layout
@@ -183,10 +185,15 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
   * a stream reader calls `BmpMessage::frame_len` to learn how many octets to
     wait for, then `BmpMessage::parse`.
 * **`zebra-rs/src/bgp/bmp/`** — the sender:
+  * `mod.rs` — `Bmp`, the BGP task's side: the staged and the running
+    targets, and the Peer Up of every Established session.
   * `config.rs` — staged target configuration and the commit diff.
-  * `event.rs` — `BmpEvent`, peer identity, the view enum.
+  * `event.rs` — `BmpEvent`, `BmpNotice`, and the building of a Peer Up and
+    a Peer Down from a `Peer` (the view enum joins in phase 3).
+  * `open_log.rs` — the OPENs of a peer's connections (§3.2.1).
   * `target.rs` — the per-target task: connect, backoff, encode, write.
-  * `dump.rs` — the initial-dump cursor driven by the owning BGP task.
+  * `dump.rs` — the initial-dump cursor driven by the owning BGP task
+    (phase 3).
   * `show.rs` — `show bgp bmp`.
 * **`zebra-rs/yang/zebra-bgp-bmp.yang`** — the config augment (§4).
 
@@ -207,17 +214,60 @@ pub enum BmpEvent {
 }
 ```
 
-(A sketch — the first sender PR fixes the real shape.)
+(A sketch. *As built* in phase 2, the two session events are the codec's
+own messages, shared between the targets by reference:
+`PeerUp(Arc<bmp_packet::PeerUp>)` and `PeerDown(Arc<bmp_packet::PeerDown>)`.
+A Peer Down is made from the Peer Up it ends, so the two always name the
+same peer. The route events of phases 3 on stay as sketched.)
 
 * A route event is an NLRI and an `Arc<BgpAttr>` the RIB already holds, so a
   tap is a pointer clone. **Encoding happens in the target task**, off the BGP
   main loop.
-* The tap is `Option`al state on `Bgp` / `BgpVrf`. With no target configured
-  it is one `is_none()` branch per site.
+* The tap is state on `Bgp` / `BgpVrf` (`Bgp::bmp`, *as built*). With no
+  target configured it is one `is_active()` branch per site.
 * Each target has a view/family filter; the tap checks it before building an
   event, so an unmonitored view costs nothing.
 * **The BGP task never awaits a collector.** Sends are `try_send` on a bounded
   queue; what happens when it is full is §3.5.
+
+#### 3.2.1 Peer Up and Peer Down *(as built, phase 2)*
+
+* **One tap.** Every state change goes through `peer::fsm()`, whose one
+  production caller (`Bgp::process_msg`) already keeps the state before the
+  step. `Bgp::bmp_session_transition` runs after it: into Established is a
+  Peer Up, out of it a Peer Down. `BgpTop` is not touched. A neighbor
+  deleted while Established never takes that step — its `Peer` is dropped —
+  so `remove_peer_full` and the interface-neighbor teardown call
+  `Bgp::bmp_peer_removed`.
+* **The OPENs.** The FSM kept neither: it built ours and handed it to the
+  writer, and took the neighbor's apart. `Peer::open_log` (`OpenLog`) now
+  keeps both, **by `ConnId`**, for the primary connection and the one
+  parked for RFC 4271 §6.8, and forgets a connection once it owns no slot.
+  Ours is recorded where it is built (`peer_send_open`,
+  `start_collision_conn`). The neighbor's octets come from the reader in
+  `Event::BGPOpenRaw`, sent just before `Event::BGPOpen`, so they are on
+  record before the FSM can make the session Established on that OPEN. The
+  Peer Up asks for the pair of `primary_conn_id`, which is the connection
+  the session runs on however §6.8 was resolved. The log is kept whether or
+  not a target is configured, because one can be configured later.
+* **The NOTIFICATIONs.** `peer_send_notification` records what it sent in
+  `Peer::notification_sent`; entering Established clears it, so at the end
+  of a session it is the one that ended it. A received one is written out
+  again from the parsed packet (it keeps code, subcode and data, so nothing
+  is lost) before the FSM consumes the event.
+* **The reason** (RFC 7854 §4.9), in this order: a NOTIFICATION we sent →
+  1; `NotificationReceived` → 3; `ConnectionFailed` → 4; otherwise 2 with
+  the FSM event — 10 for a hold timer that expired without a NOTIFICATION
+  on record, 2 (ManualStop) for `clear`, shutdown, a configuration change,
+  BFD or the interface going down and a deleted neighbor, 0 when nothing
+  fits.
+* **Not a BMP matter, but BMP shows it:** zebra-rs ends a session it
+  clears or shuts down with `Event::Stop`, which sends **no NOTIFICATION**
+  (no Cease / Administrative Reset or Shutdown, RFC 4486). Those sessions
+  are therefore reason 2, and a zebra-rs neighbor that clears is reason 4.
+  Sending the Cease would make them 1 and 3.
+* A session whose OPENs are not on record is not reported up, and a session
+  never reported up is never reported down.
 
 ### 3.3 Target task
 
@@ -240,6 +290,24 @@ One task per configured target:
 
 The read half is polled only to detect EOF; anything the station sends is
 discarded.
+
+*As built* (phase 2):
+
+* **The queue belongs to a session, not to a target.** The task makes one
+  when a session opens and hands its sender to BGP in the "up" notice
+  (`BmpNotice::Up`); BGP drops it when the session ends. An event can
+  therefore never be queued for one session and sent on the next.
+* Targets and sessions are numbered from one process-wide counter, and a
+  notice names both. One from a task that has since been replaced under
+  the same name, or about a session BGP already gave up, is ignored.
+* The Initiation is sent again on a session that is up when the host name
+  changes (RFC 7854 §4.3).
+* A connection attempt gives up after 30 s. TCP keepalive (60 s idle, 10 s
+  interval) notices a station that vanished while there is nothing to send.
+* The last write of a session — what was encoded, then the Termination —
+  may take 2 s. On delete the task is detached to do it.
+* An overrun closes with Termination reason 2 (out of resources).
+* A change of `min-retry` / `max-retry` does not touch the session.
 
 ### 3.4 Initial table dump
 
@@ -436,6 +504,10 @@ Behaviour:
 
 * **Commit-time diff**, like `mup-c`: callbacks stage and mark dirty; the diff
   at `CommitEnd` spawns, reconfigures or tears down target tasks.
+* *As built* in phase 2 the module has `target <name>` with `address`,
+  `port`, `source-address`, `min-retry` and `max-retry`. `afi-safi` and its
+  flags come with phase 3, `stats-interval` with phase 5: a leaf is added
+  with the code that reads it.
 * A change to `address`, `port` or `source-address` reconnects the target. A
   change to its monitored views resets the session (a collector cannot be told
   that a view stopped other than by Peer Down / a new session); adding a
@@ -451,16 +523,21 @@ Behaviour:
 
 ## 5. Show, tracing, docs
 
-* `show bgp bmp` — per target: state (idle / connecting / up), collector
-  address, uptime, reconnect count and last close reason, monitored views,
-  queue depth and high-water mark, overrun count, messages sent per type, dump
-  progress while one is running. JSON form alongside, as for other shows.
-* A `bmp` tracing category under `router bgp tracing` for session events and
-  overruns.
-* Book: a new BGP chapter ("BGP Monitoring Protocol"), plus the RFCs in
-  `appendix-b-supported-rfcs.md` as each lands.
-* `CHANGELOG.yaml` entry from the first PR an operator can see (phase 2);
-  the codec alone changes nothing they run.
+* `show bgp bmp` — per target: state (idle / connecting / waiting / up),
+  collector address, uptime, reconnect count and last close reason, monitored
+  views, queue depth and high-water mark, overrun count, messages sent per
+  type, dump progress while one is running. JSON form alongside, as for other
+  shows. *As built* in phase 2: everything but the views, the high-water mark
+  and the dump progress, which come with the phases that add them.
+* A `bmp` tracing category under `router bgp tracing` for session events.
+  *As built*: instance-scoped only, like `sharding`; it gates the session
+  up / down lines, and an overrun is a warning whether or not it is set.
+* Book: a new BGP chapter ("BGP Monitoring Protocol", `ch-02-50-bgp-bmp.md`),
+  plus the RFCs in `appendix-b-supported-rfcs.md` as each lands (RFC 7854 is
+  in, with what of it is sent).
+* `CHANGELOG.yaml`: the entries are written when a release is cut, not by
+  the feature PR. Phase 2 is the first an operator can see, so the next cut
+  owes one; the codec alone changed nothing they run.
 
 ## 6. Phasing
 
@@ -470,8 +547,8 @@ earlier one is reviewed — its shape may change the next.
 | # | PR | Content | Depends on |
 |---|---|---|---|
 | 1 | `bmp-packet` codec — **done** | common header, per-peer header (all flags and peer types), Initiation, Termination, Peer Up, Peer Down, Route Monitoring, Statistics Report; emit + parse; round-trip and truncation tests. **No daemon change** | nothing |
-| 2 | Sender skeleton | YANG + config + commit diff; target task with connect / backoff / Initiation / Termination; keep both OPENs of the connection that wins (also after an RFC 4271 §6.8 collision); Peer Up / Peer Down for global-instance peers (`iter_all()`, so unnumbered peers are included); `show bgp bmp`; BDD collector | 1 |
-| 3 | Loc-RIB (RFC 9069) | emulated peer, IPv4 + IPv6 unicast, paced dump, live deltas, bounded queue and overrun → resync, session epoch | 2 |
+| 2 | Sender skeleton — **done** | YANG + config + commit diff; target task with connect / backoff / Initiation / Termination; the bounded per-session queue and overrun → reset (§3.5 layers 2 and 3, brought forward from phase 3: Peer Up already needs a queue); keep both OPENs of the connection that wins (also after an RFC 4271 §6.8 collision); Peer Up / Peer Down for global-instance peers (`iter_all()`, so unnumbered peers are included); `show bgp bmp`; the `bmp` tracing category; BDD collector | 1 |
+| 3 | Loc-RIB (RFC 9069) | emulated peer, IPv4 + IPv6 unicast, the `afi-safi` leaves, paced dump, live deltas, session epoch | 2 |
 | 4 | Adj-RIB-In | post-policy and pre-policy, IPv4 + IPv6 unicast, at one shard; then the pool gather for the pre-policy dump at shards > 1 | 3 |
 | 5 | Breadth | Statistics Reports with the new counters; VRF instances; labeled-unicast, VPN, EVPN and the other families | 4 |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
@@ -488,7 +565,18 @@ turns out larger than expected.
   high-water mark and resumes below it.
 * **BDD**: a scripted collector in `bdd/tests/scripts/` (next to the existing
   scripted BGP senders) that accepts the session, parses BMP, and writes one
-  JSON line per message for the steps to assert on. Scenarios:
+  line per message for the steps to assert on. *As built*:
+  `bmp_collector.py`, standard library only, one line of `key=value` words
+  per message (a step matches with `should eventually contain`, and the
+  step splits a command on spaces, so JSON would not pass through it). It
+  closes its connections when `<log>.close` is touched, and **exits when
+  its log is removed or replaced**: a `spawn`ed script outlives the
+  feature's namespaces, and one left from an earlier run took the trigger
+  file meant for the next run's. `bgp_bmp.feature` covers the first two
+  scenarios below, the collector restart, and a deleted target; the Peer
+  Down reasons there are 4, 2, 3 and 1, the last two made with
+  `maximum-prefix`, which is what makes a zebra-rs send a NOTIFICATION on
+  demand. Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and

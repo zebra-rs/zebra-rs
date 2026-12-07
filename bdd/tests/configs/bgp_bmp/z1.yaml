@@ -1,0 +1,30 @@
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    # The sysName of the Initiation.
+    hostname: z1
+    tracing:
+      bmp: null
+    # Routes go out a second after they change, not 30: two scenarios
+    # wait for a neighbor to react to a route.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    bmp:
+      target:
+      # The monitoring station on h1. One second between attempts, so that
+      # a session the station closes is back before a step gives up.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2

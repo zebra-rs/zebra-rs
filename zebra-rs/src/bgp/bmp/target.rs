@@ -1,0 +1,789 @@
+//! One target: the task that keeps a BMP session to a monitoring station,
+//! and the handle the BGP task holds on it.
+//!
+//! The task connects, backs off when it cannot, opens every session with an
+//! Initiation, and then writes what the BGP task queues for it. It reads
+//! only to notice that the station has gone: BMP is one way (RFC 7854 §3.2)
+//! and whatever the station sends is thrown away.
+//!
+//! **The BGP task never waits for a station.** Each session has its own
+//! bounded queue, created by the task when the session opens and handed to
+//! BGP in [`BmpNotice::Up`]. BGP feeds it with `try_send`; a queue that is
+//! full means the station does not keep up, and the answer is to end that
+//! session and start again from nothing ([`TargetCtl::Overrun`]), never to
+//! wait or to grow. A queue per session also means nothing queued for one
+//! session can be written into the next.
+
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bmp_packet::{
+    BmpMessage, Initiation, InitiationTlv, Termination, TerminationReason, TerminationTlv,
+};
+use bytes::BytesMut;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+use crate::bgp::inst::Message;
+use crate::context::{ProtoContext, Task};
+
+use super::config::BmpTargetConfig;
+use super::event::{BmpEvent, BmpNotice};
+
+/// Events a session's queue holds before the station counts as not keeping
+/// up. An entry is a pointer; the bound is there to be a bound.
+pub const QUEUE_LEN: usize = 65_536;
+
+/// Encoded octets waiting for the socket above which no more events are
+/// taken off the queue: what is not yet encoded stays in the queue, where
+/// it is counted.
+const OUT_HIGH: usize = 64 * 1024;
+
+/// How long a connection attempt may take. Left to itself, TCP gives up on
+/// a station that does not answer only after minutes.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long the last write of a session — what was encoded, then the
+/// Termination — may take before the connection is closed anyway.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A session that lived this long was a working one: the next connection
+/// attempt waits `min-retry` again. A shorter one keeps the wait growing,
+/// so that a station which accepts and drops cannot be dialed in a loop.
+const STABLE_SESSION: Duration = Duration::from_secs(60);
+
+/// TCP keepalive: a station that vanished is noticed even while there is
+/// nothing to send it.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(60);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Numbers the targets and their sessions, across every task: a notice
+/// names both, and neither is ever used twice.
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What an Initiation says about the router (RFC 7854 §4.3): both are
+/// mandatory there.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SysInfo {
+    /// sysName: the host name.
+    pub name: String,
+    /// sysDescr: the software and its version.
+    pub descr: String,
+}
+
+impl SysInfo {
+    fn initiation(&self) -> BmpMessage {
+        BmpMessage::Initiation(Initiation {
+            tlvs: vec![
+                InitiationTlv::SysDescr(self.descr.clone()),
+                InitiationTlv::SysName(self.name.clone()),
+            ],
+        })
+    }
+}
+
+/// The BGP task to a target task.
+#[derive(Debug)]
+pub enum TargetCtl {
+    /// The target's configuration changed.
+    Reconfig(BmpTargetConfig),
+    /// The router's host name changed: say so in a new Initiation.
+    SysInfo(SysInfo),
+    /// The queue of this session was full: end the session.
+    Overrun(u64),
+    /// The target was deleted: end for good.
+    Stop,
+}
+
+/// Where a target is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetState {
+    /// No `address` or no `port`: nowhere to connect to.
+    #[default]
+    Idle,
+    Connecting,
+    /// Between two attempts.
+    Waiting,
+    Up,
+}
+
+impl TargetState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TargetState::Idle => "idle",
+            TargetState::Connecting => "connecting",
+            TargetState::Waiting => "waiting",
+            TargetState::Up => "up",
+        }
+    }
+}
+
+/// What `show bgp bmp` reads about a target. Written by the target task.
+#[derive(Debug, Default, Clone)]
+pub struct TargetStatus {
+    pub state: TargetState,
+    /// When `state` was entered.
+    pub since: Option<Instant>,
+    /// In [`TargetState::Waiting`]: when the next attempt is made.
+    pub retry_at: Option<Instant>,
+    /// The session's own addresses, while it is up.
+    pub local: Option<SocketAddr>,
+    pub remote: Option<SocketAddr>,
+    /// Sessions opened.
+    pub sessions: u64,
+    /// Connection attempts that failed.
+    pub failures: u64,
+    /// How the last session, or the last attempt, ended.
+    pub last_close: Option<(Instant, String)>,
+}
+
+/// Shared between a target task and its handle.
+#[derive(Debug, Default)]
+pub struct TargetShared {
+    pub status: Mutex<TargetStatus>,
+    /// Messages sent, by BMP message type.
+    pub sent: [AtomicU64; 7],
+    /// Octets written to the socket.
+    pub octets: AtomicU64,
+}
+
+impl TargetShared {
+    pub fn status(&self) -> TargetStatus {
+        self.status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|e| e.into_inner().clone())
+    }
+
+    fn update(&self, f: impl FnOnce(&mut TargetStatus)) {
+        let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
+        f(&mut status);
+    }
+
+    fn enter(&self, state: TargetState) {
+        self.update(|s| {
+            s.state = state;
+            s.since = Some(Instant::now());
+            s.retry_at = None;
+            if state != TargetState::Up {
+                s.local = None;
+                s.remote = None;
+            }
+        });
+    }
+
+    fn closed(&self, why: &str) {
+        self.update(|s| s.last_close = Some((Instant::now(), why.to_string())));
+    }
+
+    fn count(&self, message: &BmpMessage) {
+        if let Some(n) = self.sent.get(usize::from(message.typ())) {
+            n.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn sent(&self, typ: u8) -> u64 {
+        self.sent
+            .get(usize::from(typ))
+            .map_or(0, |n| n.load(Ordering::Relaxed))
+    }
+}
+
+/// The queue of one session, as the BGP task holds it.
+#[derive(Debug)]
+struct Feed {
+    session: u64,
+    tx: mpsc::Sender<BmpEvent>,
+}
+
+/// The BGP task's end of a target.
+#[derive(Debug)]
+pub struct TargetHandle {
+    /// This incarnation of the target ([`BmpNotice::Up::id`]).
+    pub id: u64,
+    /// The configuration the task runs under.
+    pub config: BmpTargetConfig,
+    pub shared: Arc<TargetShared>,
+    /// Sessions ended because their queue was full.
+    pub overruns: u64,
+    ctl_tx: UnboundedSender<TargetCtl>,
+    /// `None` only after [`Self::stop`]. Dropping it aborts the task.
+    task: Option<Task<()>>,
+    /// The session being fed. `None` while there is none, and from the
+    /// moment this side gives a session up until the task opens the next.
+    feed: Option<Feed>,
+}
+
+impl TargetHandle {
+    pub fn spawn(
+        name: String,
+        config: BmpTargetConfig,
+        sys: SysInfo,
+        bgp_tx: mpsc::Sender<Message>,
+        ctx: ProtoContext,
+    ) -> Self {
+        Self::spawn_with_queue(name, config, sys, bgp_tx, ctx, QUEUE_LEN)
+    }
+
+    /// [`Self::spawn`] with the session queue of a given length, so that a
+    /// test fills it with a handful of events.
+    pub fn spawn_with_queue(
+        name: String,
+        config: BmpTargetConfig,
+        sys: SysInfo,
+        bgp_tx: mpsc::Sender<Message>,
+        ctx: ProtoContext,
+        queue_len: usize,
+    ) -> Self {
+        let id = next_id();
+        let shared = Arc::new(TargetShared::default());
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let task = TargetTask {
+            name,
+            id,
+            config: config.clone(),
+            sys,
+            bgp_tx,
+            ctx,
+            ctl_rx,
+            shared: shared.clone(),
+            backoff: Backoff::default(),
+            queue_len,
+        };
+        TargetHandle {
+            id,
+            config,
+            shared,
+            overruns: 0,
+            ctl_tx,
+            task: Some(Task::spawn(task.run())),
+            feed: None,
+        }
+    }
+
+    /// The configuration changed. A session that cannot go on under the
+    /// new one is given up here and now; the task, which draws the same
+    /// conclusion from the same two configurations, closes it.
+    pub fn reconfig(&mut self, config: &BmpTargetConfig) {
+        if self.config == *config {
+            return;
+        }
+        if self.config.endpoint_changed(config) {
+            self.feed = None;
+        }
+        self.config = config.clone();
+        let _ = self.ctl_tx.send(TargetCtl::Reconfig(config.clone()));
+    }
+
+    pub fn set_sys_info(&self, sys: SysInfo) {
+        let _ = self.ctl_tx.send(TargetCtl::SysInfo(sys));
+    }
+
+    /// The target was deleted. The task is not aborted: it is told to stop
+    /// and left to itself, so that it can say goodbye to the station
+    /// (Termination, reason 4) before it closes the connection.
+    pub fn stop(mut self) {
+        self.feed = None;
+        let _ = self.ctl_tx.send(TargetCtl::Stop);
+        if let Some(task) = self.task.take() {
+            task.detach();
+        }
+    }
+
+    /// [`BmpNotice::Up`]: the task opened a session.
+    pub fn attach(&mut self, session: u64, tx: mpsc::Sender<BmpEvent>) {
+        self.feed = Some(Feed { session, tx });
+    }
+
+    /// [`BmpNotice::Down`]: the task closed a session. One this side gave
+    /// up earlier is not the one being fed now.
+    pub fn detach(&mut self, session: u64) {
+        if self.feed.as_ref().is_some_and(|f| f.session == session) {
+            self.feed = None;
+        }
+    }
+
+    /// Whether a session is being fed.
+    #[cfg(test)]
+    pub fn is_up(&self) -> bool {
+        self.feed.is_some()
+    }
+
+    /// Queue an event for the session, if there is one. Never waits. A
+    /// full queue ends the session: the station gets nothing more from it,
+    /// and everything again from the next.
+    pub fn feed(&mut self, name: &str, event: BmpEvent) {
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        match feed.tx.try_send(event) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!(
+                    bmp_target = %name,
+                    "bmp: the monitoring station does not keep up; resetting the session",
+                );
+                self.overruns += 1;
+                let _ = self.ctl_tx.send(TargetCtl::Overrun(feed.session));
+                self.feed = None;
+            }
+            // The task closed the session; its notice is on its way.
+            Err(TrySendError::Closed(_)) => self.feed = None,
+        }
+    }
+
+    /// Say that `session` overran, as [`Self::feed`] does: for the test of
+    /// a word that reaches the task after that session is over.
+    #[cfg(test)]
+    pub fn overrun_of(&self, session: u64) {
+        let _ = self.ctl_tx.send(TargetCtl::Overrun(session));
+    }
+
+    /// Events queued for the session and not yet encoded.
+    pub fn queued(&self) -> usize {
+        self.feed
+            .as_ref()
+            .map_or(0, |f| f.tx.max_capacity() - f.tx.capacity())
+    }
+}
+
+/// The wait before the next connection attempt: `min-retry` first, doubled
+/// by every attempt that follows, never above `max-retry` (RFC 7854 §3.2).
+#[derive(Debug, Default)]
+pub struct Backoff {
+    /// The wait the next call gives. `None`: start at `min-retry`.
+    next: Option<Duration>,
+}
+
+impl Backoff {
+    pub fn next(&mut self, min: Duration, max: Duration) -> Duration {
+        let max = max.max(min);
+        let wait = self.next.map_or(min, |wait| wait.clamp(min, max));
+        self.next = Some(wait.saturating_mul(2).min(max));
+        wait
+    }
+
+    pub fn reset(&mut self) {
+        self.next = None;
+    }
+}
+
+/// Why a session ended.
+#[derive(Debug)]
+enum SessionEnd {
+    /// The station closed the connection.
+    Closed,
+    Io(io::Error),
+    /// The queue was full.
+    Overrun,
+    /// `address`, `port` or `source-address` changed.
+    Reconfigured,
+    /// The target was deleted, or the BGP task is gone.
+    Stopped,
+}
+
+impl SessionEnd {
+    /// The Termination to end the session with, when the connection is
+    /// still ours to write to.
+    fn termination(&self) -> Option<TerminationReason> {
+        match self {
+            SessionEnd::Closed | SessionEnd::Io(_) => None,
+            SessionEnd::Overrun => Some(TerminationReason::OutOfResources),
+            SessionEnd::Reconfigured => Some(TerminationReason::AdminClosed),
+            SessionEnd::Stopped => Some(TerminationReason::PermanentlyAdminClosed),
+        }
+    }
+
+    /// Whether the next connection attempt waits `min-retry` again.
+    ///
+    /// After a session that lasted it does: that was a working station.
+    /// After a shorter one the wait keeps growing, so that a station which
+    /// accepts and drops is not dialed in a loop. An overrun never resets
+    /// it, however long the session was: the next session costs the
+    /// station everything again, and it did not keep up with this one.
+    fn resets_backoff(&self, lived: Duration) -> bool {
+        match self {
+            SessionEnd::Closed | SessionEnd::Io(_) => lived >= STABLE_SESSION,
+            SessionEnd::Overrun | SessionEnd::Stopped => false,
+            // The operator pointed the target elsewhere: no reason to
+            // make them wait.
+            SessionEnd::Reconfigured => true,
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            SessionEnd::Closed => "the monitoring station closed the connection".to_string(),
+            SessionEnd::Io(e) => format!("connection lost: {e}"),
+            SessionEnd::Overrun => "the monitoring station did not keep up".to_string(),
+            SessionEnd::Reconfigured => "the target's configuration changed".to_string(),
+            SessionEnd::Stopped => "the target was deleted".to_string(),
+        }
+    }
+}
+
+/// What a control message means to a task that has no session.
+enum Idle {
+    /// Nothing that changes what the task is doing.
+    Carry,
+    /// Start over: there is somewhere new to connect to.
+    Restart,
+    Exit,
+}
+
+struct TargetTask {
+    name: String,
+    id: u64,
+    config: BmpTargetConfig,
+    sys: SysInfo,
+    bgp_tx: mpsc::Sender<Message>,
+    ctx: ProtoContext,
+    ctl_rx: UnboundedReceiver<TargetCtl>,
+    shared: Arc<TargetShared>,
+    backoff: Backoff,
+    queue_len: usize,
+}
+
+impl TargetTask {
+    async fn run(mut self) {
+        loop {
+            let Some(remote) = self.config.remote() else {
+                self.shared.enter(TargetState::Idle);
+                match self.ctl_rx.recv().await.map(|ctl| self.idle_ctl(ctl)) {
+                    None | Some(Idle::Exit) => return,
+                    Some(Idle::Carry | Idle::Restart) => continue,
+                }
+            };
+
+            self.shared.enter(TargetState::Connecting);
+            let source = self.config.source_address;
+            let connected = tokio::select! {
+                biased;
+                ctl = self.ctl_rx.recv() => match ctl.map(|ctl| self.idle_ctl(ctl)) {
+                    None | Some(Idle::Exit) => return,
+                    // The attempt in flight is dropped with this branch.
+                    Some(Idle::Restart | Idle::Carry) => continue,
+                },
+                connected = connect(&self.ctx, remote, source) => connected,
+            };
+
+            let wait = match connected {
+                Ok(stream) => {
+                    let opened = Instant::now();
+                    let end = self.session(stream, remote).await;
+                    let lived = opened.elapsed();
+                    self.shared.closed(&end.describe());
+                    if end.resets_backoff(lived) {
+                        self.backoff.reset();
+                    }
+                    match end {
+                        SessionEnd::Stopped => return,
+                        SessionEnd::Reconfigured => continue,
+                        SessionEnd::Overrun | SessionEnd::Closed | SessionEnd::Io(_) => {
+                            self.next_wait()
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.shared.update(|s| s.failures += 1);
+                    self.shared.closed(&format!("connect failed: {e}"));
+                    self.next_wait()
+                }
+            };
+
+            if !self.wait(wait).await {
+                return;
+            }
+        }
+    }
+
+    fn next_wait(&mut self) -> Duration {
+        self.backoff
+            .next(self.config.min_retry(), self.config.max_retry())
+    }
+
+    /// A control message outside a session.
+    fn idle_ctl(&mut self, ctl: TargetCtl) -> Idle {
+        match ctl {
+            TargetCtl::Stop => Idle::Exit,
+            TargetCtl::Reconfig(config) => {
+                let moved = self.config.endpoint_changed(&config);
+                self.config = config;
+                if moved {
+                    self.backoff.reset();
+                    Idle::Restart
+                } else {
+                    Idle::Carry
+                }
+            }
+            TargetCtl::SysInfo(sys) => {
+                self.sys = sys;
+                Idle::Carry
+            }
+            // About a session that is over.
+            TargetCtl::Overrun(_) => Idle::Carry,
+        }
+    }
+
+    /// Sit out the time before the next attempt. `false`: the task ends.
+    async fn wait(&mut self, wait: Duration) -> bool {
+        let until = Instant::now() + wait;
+        self.shared.enter(TargetState::Waiting);
+        self.shared.update(|s| s.retry_at = Some(until));
+        let sleep = tokio::time::sleep(wait);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                biased;
+                ctl = self.ctl_rx.recv() => match ctl.map(|ctl| self.idle_ctl(ctl)) {
+                    None | Some(Idle::Exit) => return false,
+                    Some(Idle::Restart) => return true,
+                    Some(Idle::Carry) => {}
+                },
+                () = &mut sleep => return true,
+            }
+        }
+    }
+
+    /// Run one session over `stream`, to its end.
+    async fn session(&mut self, stream: TcpStream, remote: SocketAddr) -> SessionEnd {
+        let session = next_id();
+        let local = stream.local_addr().ok();
+        let (mut rd, mut wr) = stream.into_split();
+        let (tx, mut rx) = mpsc::channel(self.queue_len);
+
+        // The Initiation is the first thing in the buffer, so it is the
+        // first thing on the wire whatever BGP queues after the notice.
+        let mut out = BytesMut::with_capacity(4096);
+        self.emit(&self.sys.initiation(), &mut out);
+
+        self.shared.enter(TargetState::Up);
+        self.shared.update(|s| {
+            s.sessions += 1;
+            s.local = local;
+            s.remote = Some(remote);
+        });
+        let up = BmpNotice::Up {
+            target: self.name.clone(),
+            id: self.id,
+            session,
+            tx,
+        };
+        if self.bgp_tx.send(Message::Bmp(up)).await.is_err() {
+            return SessionEnd::Stopped;
+        }
+
+        // What the station sends is read to be thrown away, and to see the
+        // connection close.
+        let mut scratch = [0u8; 512];
+        // The BGP task let go of the queue. It does that when it gives the
+        // session up, and then it says why on the control channel; until
+        // that arrives there is only nothing more to take.
+        let mut fed = true;
+        let end = loop {
+            tokio::select! {
+                biased;
+                ctl = self.ctl_rx.recv() => match ctl {
+                    None | Some(TargetCtl::Stop) => break SessionEnd::Stopped,
+                    Some(TargetCtl::Reconfig(config)) => {
+                        let moved = self.config.endpoint_changed(&config);
+                        self.config = config;
+                        if moved {
+                            break SessionEnd::Reconfigured;
+                        }
+                    }
+                    Some(TargetCtl::SysInfo(sys)) => {
+                        // RFC 7854 §4.3: an Initiation may be sent again
+                        // when something it says has changed.
+                        if sys != self.sys {
+                            self.sys = sys;
+                            self.emit(&self.sys.initiation(), &mut out);
+                        }
+                    }
+                    Some(TargetCtl::Overrun(of)) => {
+                        if of == session {
+                            break SessionEnd::Overrun;
+                        }
+                    }
+                },
+                read = rd.read(&mut scratch) => match read {
+                    Ok(0) => break SessionEnd::Closed,
+                    Ok(_) => {}
+                    Err(e) => break SessionEnd::Io(e),
+                },
+                event = rx.recv(), if fed && out.len() < OUT_HIGH => match event {
+                    Some(event) => self.encode(event, &mut out),
+                    None => fed = false,
+                },
+                written = wr.write_buf(&mut out), if !out.is_empty() => match written {
+                    Ok(n) => {
+                        self.shared.octets.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Err(e) => break SessionEnd::Io(e),
+                },
+            }
+        };
+
+        // `out` holds whole messages, of which the first may be half
+        // written: the rest of it has to go out before anything else can.
+        if let Some(reason) = end.termination() {
+            let bye = BmpMessage::Termination(Termination {
+                tlvs: vec![TerminationTlv::Reason(reason)],
+            });
+            self.emit(&bye, &mut out);
+            let flushed = tokio::time::timeout(CLOSE_TIMEOUT, async {
+                let before = out.len();
+                let result = wr.write_all_buf(&mut out).await;
+                self.shared
+                    .octets
+                    .fetch_add((before - out.len()) as u64, Ordering::Relaxed);
+                if result.is_ok() {
+                    let _ = wr.shutdown().await;
+                }
+            })
+            .await;
+            if flushed.is_err() {
+                tracing::debug!(bmp_target = %self.name, "bmp: session closed before it was flushed");
+            }
+        }
+        drop(rx);
+
+        let down = BmpNotice::Down {
+            target: self.name.clone(),
+            id: self.id,
+            session,
+            reason: end.describe(),
+        };
+        if self.bgp_tx.send(Message::Bmp(down)).await.is_err() {
+            return SessionEnd::Stopped;
+        }
+        end
+    }
+
+    fn emit(&self, message: &BmpMessage, out: &mut BytesMut) {
+        message.emit(out);
+        self.shared.count(message);
+    }
+
+    fn encode(&self, event: BmpEvent, out: &mut BytesMut) {
+        let message = match event {
+            BmpEvent::PeerUp(up) => BmpMessage::PeerUp((*up).clone()),
+            BmpEvent::PeerDown(down) => BmpMessage::PeerDown((*down).clone()),
+        };
+        self.emit(&message, out);
+    }
+}
+
+/// Open the TCP connection to the station, from `source` when one is
+/// configured.
+async fn connect(
+    ctx: &ProtoContext,
+    remote: SocketAddr,
+    source: Option<IpAddr>,
+) -> io::Result<TcpStream> {
+    let socket = match remote {
+        SocketAddr::V4(_) => ctx.tcp_socket_v4()?,
+        SocketAddr::V6(_) => ctx.tcp_socket_v6()?,
+    };
+    if let Some(source) = source {
+        if source.is_ipv4() != remote.is_ipv4() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source-address is not of the address family of address",
+            ));
+        }
+        socket.bind(SocketAddr::new(source, 0))?;
+    }
+    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(remote)).await {
+        Ok(connected) => connected?,
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no answer from the monitoring station",
+            ));
+        }
+    };
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    // Not worth losing the session over.
+    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+    Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MIN: Duration = Duration::from_secs(30);
+    const MAX: Duration = Duration::from_secs(720);
+
+    #[test]
+    fn only_a_session_that_worked_resets_the_wait() {
+        let lasted = STABLE_SESSION;
+        let short = STABLE_SESSION - Duration::from_millis(1);
+        let lost = || SessionEnd::Io(io::ErrorKind::BrokenPipe.into());
+
+        assert!(SessionEnd::Closed.resets_backoff(lasted));
+        assert!(lost().resets_backoff(lasted));
+        // Accepted and dropped: the wait keeps growing.
+        assert!(!SessionEnd::Closed.resets_backoff(short));
+        assert!(!lost().resets_backoff(short));
+        // A station that did not keep up, however long it was connected.
+        assert!(!SessionEnd::Overrun.resets_backoff(lasted));
+        // Pointed elsewhere by the operator: at once.
+        assert!(SessionEnd::Reconfigured.resets_backoff(Duration::ZERO));
+    }
+
+    #[test]
+    fn backoff_doubles_from_min_to_max() {
+        let mut backoff = Backoff::default();
+        let waits: Vec<u64> = (0..7).map(|_| backoff.next(MIN, MAX).as_secs()).collect();
+        assert_eq!(waits, [30, 60, 120, 240, 480, 720, 720]);
+    }
+
+    #[test]
+    fn backoff_starts_again_after_a_reset() {
+        let mut backoff = Backoff::default();
+        backoff.next(MIN, MAX);
+        backoff.next(MIN, MAX);
+        backoff.reset();
+        assert_eq!(backoff.next(MIN, MAX), MIN);
+    }
+
+    /// The two leaves can change between two attempts: the wait that was
+    /// due is brought inside the new bounds.
+    #[test]
+    fn backoff_follows_new_bounds() {
+        let mut backoff = Backoff::default();
+        for _ in 0..4 {
+            backoff.next(MIN, MAX);
+        }
+        // 480 s was due.
+        assert_eq!(
+            backoff.next(MIN, Duration::from_secs(100)),
+            Duration::from_secs(100)
+        );
+        assert_eq!(
+            backoff.next(Duration::from_secs(300), MAX),
+            Duration::from_secs(300)
+        );
+    }
+
+    #[test]
+    fn backoff_with_max_below_min_stays_at_min() {
+        let mut backoff = Backoff::default();
+        let max = Duration::from_secs(10);
+        assert_eq!(backoff.next(MIN, max), MIN);
+        assert_eq!(backoff.next(MIN, max), MIN);
+    }
+}

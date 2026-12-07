@@ -1,0 +1,17 @@
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 2.2.2.2
+    # Routes go out a second after they change, not 30: two scenarios
+    # wait for a neighbor to react to a route.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001

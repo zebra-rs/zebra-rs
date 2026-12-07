@@ -386,6 +386,18 @@ sharing. See [RIB Sharding](ch-02-31-bgp-rib-sharding.md).
 JSON: `{ total_entries, active_entries, main_entries, shard_entries,
 attributes: [ { refcnt, store, attr } ] }`.
 
+### `show bgp bmp`
+
+The BMP targets: for each, the state of its session to the monitoring
+station (`idle`, `connecting`, `waiting`, `up`), the station and the
+local endpoint, the retry bounds, how many sessions were opened and how
+many attempts failed, why the last session closed, and what was sent.
+The first line counts the Established sessions a station is told of. See
+[BGP Monitoring Protocol](ch-02-50-bgp-bmp.md).
+
+JSON: `{ peers_up, targets: [ { name, state, state_for, address, port,
+sessions, failed_connects, overruns, queued, sent: { … } } ] }`.
+
 ## Per-VRF BGP
 
 ### `show bgp vrf [<name>] [summary|neighbor|ipv4|ipv6|mup]`

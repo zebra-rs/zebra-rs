@@ -75,6 +75,12 @@
 /router/bgp/bfd/echo-receive-interval
 /router/bgp/bfd/echo-transmit-interval
 /router/bgp/bfd/enabled
+/router/bgp/bmp/target
+/router/bgp/bmp/target/address
+/router/bgp/bmp/target/max-retry
+/router/bgp/bmp/target/min-retry
+/router/bgp/bmp/target/port
+/router/bgp/bmp/target/source-address
 /router/bgp/color-policy/color
 /router/bgp/color-policy/color/flex-algorithm
 /router/bgp/dynamic-neighbors/listen-limit

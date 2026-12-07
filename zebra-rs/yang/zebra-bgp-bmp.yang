@@ -1,0 +1,163 @@
+module zebra-bgp-bmp {
+  yang-version "1";
+
+  namespace "urn:ietf:params:xml:ns:yang:zebra-bgp-bmp";
+  prefix "zbbmp";
+
+  import ietf-bgp {
+    prefix bgp;
+  }
+
+  import config {
+    prefix config;
+  }
+
+  import configure {
+    prefix configure;
+  }
+
+  import ietf-inet-types {
+    prefix inet;
+  }
+
+  import extension {
+    prefix ext;
+  }
+
+  organization
+    "zebra-rs";
+
+  contact
+    "https://github.com/zebra-rs";
+
+  description
+    "BGP Monitoring Protocol (BMP) sender. Adds a `bmp` container
+     directly under the BGP instance. Each `target` is one monitoring
+     station: the router opens a TCP connection to it and sends, one
+     way, what it knows about its BGP sessions. The station sends
+     nothing back.
+
+     Resulting CLI / config shape:
+
+       router bgp {
+         bmp {
+           target collector1 {
+             address 192.0.2.10;
+             port 5000;
+             source-address 192.0.2.1;
+             min-retry 30;
+             max-retry 720;
+           }
+         }
+       }
+
+     A target needs both `address` and `port` before the router
+     connects to it; until then it stays idle. A change to `address`,
+     `port` or `source-address` closes the session (Termination,
+     reason 0) and opens a new one. Deleting the target closes it for
+     good (Termination, reason 4).
+
+     Sent today: Initiation, Termination, and Peer Up / Peer Down for
+     the neighbors of the default instance. Route Monitoring and
+     Statistics Reports are not sent yet; the leaves that select what
+     to monitor arrive with them.";
+
+  reference
+    "RFC 7854: BGP Monitoring Protocol (BMP)";
+
+  revision 2026-12-06 {
+    description
+      "Initial revision: `bmp target` with the connection parameters.";
+  }
+
+  grouping bgp-bmp-extension {
+    description
+      "BMP sender config, hung directly off the BGP instance.";
+
+    container bmp {
+      ext:help "BGP Monitoring Protocol (BMP, RFC 7854)";
+      description
+        "BGP Monitoring Protocol sender.";
+
+      list target {
+        ext:help "Monitoring station to send BMP to";
+        key "name";
+        description
+          "A monitoring station. Each target is an independent TCP
+           session with its own retry state.";
+
+        leaf name {
+          ext:help "Target name";
+          type string;
+          description
+            "Name of the target. Local to this router: it appears in
+             `show bgp bmp` and in the log, never on the wire.";
+        }
+
+        leaf address {
+          ext:help "Address of the monitoring station";
+          type inet:ip-address;
+          description
+            "Address the router connects to. Together with `port` it is
+             required: a target without both stays idle.";
+        }
+
+        leaf port {
+          ext:help "TCP port of the monitoring station";
+          type uint16 {
+            range "1..65535";
+          }
+          description
+            "TCP port the router connects to. BMP has no assigned port;
+             it is whatever the monitoring station listens on.";
+        }
+
+        leaf source-address {
+          ext:help "Local address the session is sourced from";
+          type inet:ip-address;
+          description
+            "Local address bound before the connect. Unset leaves the
+             choice to the kernel. It must be of the same family as
+             `address`.";
+        }
+
+        leaf min-retry {
+          ext:help "First wait before a reconnect (default 30)";
+          type uint32 {
+            range "1..3600";
+          }
+          units "seconds";
+          default 30;
+          description
+            "How long the router waits before it connects again after a
+             failed attempt or a lost session. The wait doubles with
+             each attempt that follows, up to `max-retry`.";
+          reference "RFC 7854 §3.2";
+        }
+
+        leaf max-retry {
+          ext:help "Longest wait before a reconnect (default 720)";
+          type uint32 {
+            range "1..86400";
+          }
+          units "seconds";
+          default 720;
+          description
+            "Upper bound of the wait between connection attempts. A
+             value below `min-retry` is read as `min-retry`.";
+          reference "RFC 7854 §3.2";
+        }
+      }
+    }
+  }
+
+  augment "/configure:set/config:router/bgp:bgp" {
+    description "BMP sender config under the BGP instance (set).";
+    uses bgp-bmp-extension;
+  }
+
+  augment "/configure:delete/config:router/bgp:bgp" {
+    description "BMP sender config under the BGP instance (delete).";
+    uses bgp-bmp-extension;
+  }
+}

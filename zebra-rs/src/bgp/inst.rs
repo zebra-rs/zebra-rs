@@ -117,6 +117,9 @@ pub enum Message {
     /// mup-c`; MUP route origination from these lands in a
     /// follow-up. Mirrors the IS-IS `BgpLs` producer seam.
     MupC(crate::mup_c::inst::MupCEvent),
+    /// A BMP target task reports that its session to the monitoring
+    /// station opened or closed ([`super::bmp::BmpNotice`]).
+    Bmp(super::bmp::BmpNotice),
     /// `router bgp port <0-65535>` changed: close the BGP listen
     /// sockets and reopen them on the (new) configured port — or leave
     /// them closed when the port is 0. Sent by the config callback
@@ -906,6 +909,11 @@ pub struct Bgp {
     /// commit; consumed (and cleared) at `CommitEnd` to decide whether to
     /// reconfigure a running controller.
     pub mup_c_dirty: bool,
+    /// BGP Monitoring Protocol (`router bgp bmp`): the staged targets,
+    /// the running ones, and what they are told about the Established
+    /// sessions. Empty, and every tap a no-op, while no target is
+    /// configured.
+    pub bmp: super::bmp::Bmp,
     /// VRF-first MUP Segment Discovery change-detection: keyed by VRF name →
     /// the last resolved segment inputs [`Bgp::reconcile_mup_segment`]
     /// dispatched to that VRF (RD, NLRI, End.DT46 SID, export RTs, and the
@@ -1598,6 +1606,7 @@ impl Bgp {
             mup_c: None,
             mup_c_view: crate::mup_c::inst::MupCView::default(),
             mup_c_dirty: false,
+            bmp: Default::default(),
             mup_segment_desired: BTreeMap::new(),
             mup_segment_catalog: Default::default(),
             local_fdb: Default::default(),
@@ -1796,6 +1805,62 @@ impl Bgp {
         let resolved = self.hostname();
         for (_, peer) in self.peers.iter_mut_all() {
             peer.local_hostname = resolved.clone();
+        }
+        // It is also the sysName of a BMP Initiation: a session that is
+        // up says so again (RFC 7854 §4.3).
+        if self.bmp.is_active() {
+            let sys = self.bmp_sys_info();
+            for target in self.bmp.targets.values() {
+                target.set_sys_info(sys.clone());
+            }
+        }
+    }
+
+    /// BMP: a session of the default instance began or ended in the FSM
+    /// step that just ran. `prev` is the state before it; `received` is
+    /// the NOTIFICATION the step's event carried, if it was one.
+    fn bmp_session_transition(
+        &mut self,
+        ident: usize,
+        prev: Option<super::peer::State>,
+        received: Option<bytes::Bytes>,
+    ) {
+        let was = prev.is_some_and(|s| s.is_established());
+        let Some(peer) = self.peers.get_mut_by_idx(ident) else {
+            return;
+        };
+        match (was, peer.state.is_established()) {
+            (false, true) => {
+                if let Some(up) = super::bmp::event::peer_up(peer) {
+                    self.bmp.peer_up(ident, up);
+                } else {
+                    tracing::debug!(
+                        peer = %peer.address,
+                        "bmp: no OPEN on record for the session; not reported",
+                    );
+                }
+            }
+            (true, false) => {
+                let cause = super::bmp::DownCause {
+                    reason: peer
+                        .last_reset
+                        .map_or(super::peer::PeerDownReason::Unknown, |(reason, _)| reason),
+                    sent: peer.notification_sent.take(),
+                    received,
+                };
+                self.bmp.peer_down(ident, cause);
+            }
+            _ => {}
+        }
+    }
+
+    /// BMP: a neighbor is being removed from the configuration. If its
+    /// session was reported up, it is reported down: the connection is
+    /// about to be closed without a NOTIFICATION.
+    pub(crate) fn bmp_peer_removed(&mut self, ident: usize) {
+        if self.bmp.is_active() {
+            self.bmp
+                .peer_down(ident, super::bmp::DownCause::deconfigured());
         }
     }
 
@@ -2705,6 +2770,14 @@ impl Bgp {
                 // can detect the "session just ended" transition for
                 // dynamic-peer GC below.
                 let prev_state = self.peers.get_by_idx(ident).map(|p| p.state);
+                // BMP: should this event end the session, a Peer Down
+                // carries the NOTIFICATION it brought.
+                let bmp_notification = match &event {
+                    Event::NotifMsg(_, packet) if self.bmp.is_active() => {
+                        Some(super::bmp::event::notification_bytes(packet))
+                    }
+                    _ => None,
+                };
 
                 // The global v4vpn ingest path uses this dispatcher
                 // to fan accepted VPNv4 routes out to every VRF
@@ -2757,6 +2830,10 @@ impl Bgp {
                         to = peer.state.to_str(),
                         "FSM transition"
                     );
+                }
+
+                if self.bmp.is_active() {
+                    self.bmp_session_transition(ident, prev_state, bmp_notification);
                 }
 
                 // RFC 8214 §5: a Type-4 that arrived (or was withdrawn) in
@@ -3005,6 +3082,7 @@ impl Bgp {
                 }
                 self.mup_c_view.apply(ev);
             }
+            Message::Bmp(notice) => self.bmp.notice(notice, &self.tracing),
             Message::Relisten => {
                 // Intercepted in `event_loop` before this dispatcher
                 // (the rebind is async, this method is not). Nothing to
@@ -3775,6 +3853,7 @@ impl Bgp {
                 self.vrf_neighbor_group_commit_baseline.clear();
                 self.set_commit_open(false);
                 self.apply_mup_c_commit_diff();
+                self.apply_bmp_commit_diff();
                 // Peer-derived: whether any VPNv4 / Labeled-Unicast peer is
                 // sent routes with the next-hop rewritten to us (Option B /
                 // Option C transit). Re-derive after every commit; a flip

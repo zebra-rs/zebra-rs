@@ -2431,6 +2431,10 @@ impl BgpVrf {
                 // instance (it is handed the global `tx`); per-VRF tasks
                 // never see `MupC`.
             }
+            Message::Bmp(_) => {
+                // BMP targets are tasks of the global BGP instance and
+                // report to it; per-VRF tasks never see `Bmp`.
+            }
             Message::Relisten => {
                 // `router bgp port` is a global-instance knob; only the
                 // global event loop queues (and handles) Relisten.
