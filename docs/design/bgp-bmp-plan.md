@@ -10,10 +10,12 @@ and cannot change it. References consulted: RFC 7854 (BMP), RFC 8671
 
 Status: **design agreed (2026-12-06). Phase 1 — the codec,
 `crates/bmp-packet` — phase 2 — the sender skeleton: targets, the
-session to the station, Peer Up and Peer Down — and phase 3 — the
-Loc-RIB (RFC 9069) of IPv4 and IPv6 unicast — are in the tree; phases 4
-to 6 are not started.** The four decisions in §8 are locked. What a phase
-settled that this plan had left open is marked *(as built)*.
+session to the station, Peer Up and Peer Down — phase 3 — the Loc-RIB
+(RFC 9069) of IPv4 and IPv6 unicast — and phase 4a — the Adj-RIBs-In of
+IPv4 and IPv6 unicast, before and after inbound policy — are in the
+tree. Phase 4b — what was received of IPv4 at shards > 1 — and phases 5
+and 6 are not started.** The four decisions in §8 are locked. What a
+phase settled that this plan had left open is marked *(as built)*.
 
 ## 0. What is already in the tree
 
@@ -198,6 +200,9 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
   * `loc_rib.rs` — the Loc-RIB's emulated peer (its OPEN, Peer Up, Peer
     Down) and the initial-dump cursor driven by the owning BGP task
     (*as built*; the plan called it `dump.rs`).
+  * `adj_rib_in.rs` — the Adj-RIBs-In (phase 4): the log of what
+    changed in the tables of what was received (`ReceivedLog`), and the
+    work list of a session's initial dump (`AdjInDump`).
   * `update.rs` — the UPDATE of a Route Monitoring message, from a row
     (§3.7).
   * `show.rs` — `show bgp bmp`.
@@ -369,6 +374,33 @@ The RIB is owned by the BGP tasks, so they walk it; the target task cannot.
 * The End-of-RIB of a family is queued with the chunk that ends its
   table, also when that takes the queue one over half.
 
+*As built* (phase 4a, the Adj-RIBs-In):
+
+* **The work list is made when the session opens** (`AdjInDump`): the
+  neighbors the session was sent a Peer Up for, each with its epoch and
+  the families its session carries. It is walked in two parts. First
+  what was received: one table per neighbor and family
+  (`ShardAdjIn`), each closed by its End-of-RIB. Then what policy left:
+  **one walk of the candidate table per family**, whatever the number
+  of neighbors — a row is sent if its neighbor is on the list — and at
+  its end one End-of-RIB per neighbor. A table per neighbor would walk
+  the candidates once for each.
+* The End-of-RIBs of that second part are as many as there are
+  neighbors, so they are not put on top of a chunk that is full: when
+  the routes left no room they get a tick of their own.
+* **A neighbor on the list that went down, or came up again, is
+  skipped** (the epoch says which session the list meant): its Peer
+  Down took its tables, and its next session is told live.
+* **A neighbor that comes up after the session opened is not dumped**
+  and gets no End-of-RIB: its Adj-RIB-In is empty at its Peer Up and
+  every route it sends is a change. RFC 7854 says nothing of an
+  End-of-RIB there; forwarding the neighbor's own would be the way, if a
+  station turns out to want one.
+* The Adj-RIBs-In go first, then the Loc-RIB: one cursor at a time per
+  session, sharing the half of the queue the dump may take.
+* `Adj-RIB-In: initial dump running|complete, N routes` in
+  `show bgp bmp` counts both parts.
+
 ### 3.5 Backpressure
 
 Three layers, weakest first:
@@ -413,6 +445,19 @@ from that entry. Nothing in phase 3 can produce a stale route — the
 Loc-RIB's events all come from one task in order — so the drop is tested
 by feeding one; phase 4's pool results are what it is for.
 
+*As built* (phase 4a): **`route_clean` holds both taps of the
+Adj-RIBs-In suspended** (`BgpShard::bmp_adj_in_pause`) while it sweeps a
+session that ended — the sweep takes each route out through the same
+table calls a withdrawal does. At shards > 1 the workers sweep and
+answer later, after the pause: the mirror notes those paths, and
+`Bmp::adj_rib_in_upkeep` drops them because the neighbor is no longer
+one a Peer Up is out for. The epoch at the target task is the second
+line behind that. What is left: a neighbor whose next session is
+Established before the workers have answered for the last one — the
+station is then sent withdrawals of routes that session never
+announced. It ignores them; closing that would take the session epoch
+through the pool.
+
 ### 3.7 UPDATE synthesis
 
 Route Monitoring carries UPDATEs **generated from RIB rows**, for the dump and
@@ -444,6 +489,17 @@ whenever IPv4 is monitored so that a station can read it. An IPv6 route
 goes in MP_REACH_NLRI (`::` when originated here). The End-of-RIB is the
 empty UPDATE for IPv4 and the empty MP_UNREACH_NLRI for IPv6
 (RFC 4724 §2).
+
+*As built* (phase 4a): a neighbor's routes go under **the per-peer
+header of its Peer Up** — both RIBs, the L flag set on what policy left
+— and the same encoder. The path identifier is written **exactly when
+the session negotiated ADD-PATH receive for the family, a zero
+included** (`PeerFamilies::path_id`): the station decodes by the two
+OPENs of the Peer Up, and would misread either the presence or the
+absence of four octets. The families a session carries, and which of
+them have path identifiers, are recorded with the Peer Up
+(`PeerFamilies`), not read from the peer when a route is sent — the
+peer may have re-negotiated by then.
 
 ### 3.8 Where each view is tapped
 
@@ -526,6 +582,52 @@ alternative above, not the advertise fan-out:
   goes by the identifier the RIB picked — BDD caught that as a Peer Up
   for a router that never was.
 
+*As built* (phase 4a) — **both taps of the Adj-RIBs-In are table
+mutations too**, not the hand-over on the main task the table above
+names:
+
+* The first cut noted what was received where the main task hands an
+  UPDATE on (`route_ipv4_update_batch` and its siblings), as planned.
+  BDD showed that this reports the UPDATEs, not the table: a neighbor
+  that withdrew a route the router had refused on arrival (its own AS in
+  the path — never in the Adj-RIB-In) was reported as a withdrawal, and
+  every route refresh reported the whole table again. A station can live
+  with both; the definition at the head of this section cannot.
+* So **what was received is noted where a row enters or leaves the
+  unicast Adj-RIB-In**: `BgpShard::adj_in_add_v4` / `adj_in_remove_v4` /
+  `adj_in_add_v6` / `adj_in_remove_v6`, the only writers of those tables
+  on the receive path, write the `ReceivedLog` on the shard. A row put in
+  place of one that says the same (`route::same_candidate`: the source,
+  the path identifier, the attributes, the RFC 8950 next hop, and
+  whether it is a stale row) is not noted; a row taken out is noted only
+  if it was there. The log and the dump read the same rows.
+* **What policy left is noted by the candidate table**: a
+  `PathJournal` (`LocalRibTable.5`) names the `(prefix, source, path
+  identifier)` of a candidate that `LocalRibTable::update` put in or
+  changed, that `remove` took out, or that `mirror_v4` did either to on
+  the main task's replica at shards > 1. Policy that newly denies a
+  route removes its candidate, hence a withdrawal; a soft reset that
+  changes nothing replaces rows by their like, hence nothing.
+* Both are **off unless a target is shown the view** of the family, and
+  both are read **once per turn** of the BGP task's loop
+  (`Bmp::adj_rib_in_upkeep`): what was received in the order it
+  happened, then the candidate paths sorted, de-duplicated and reported
+  as they are then — so a route is told as received before it is told as
+  accepted, and a path that changed twice in a turn is one message.
+* **Shards > 1.** What policy left needs nothing new: the mirror is a
+  candidate table. What was received of IPv4 is with the workers — the
+  rows and, now, the tap. It is **withheld**: accepted in the
+  configuration, not sent, and said so (`Not sent:` in `show bgp bmp`, a
+  warning at commit). IPv6 unicast is not spread over the workers and is
+  sent. Phase 4b is therefore two things, not the one gather the plan
+  named: the dump (a chunked gather like `ShardMsg::DumpAdjInV4`), and
+  the changes — each worker's own `ReceivedLog`, returned with its
+  results.
+* Found on the way, outside BMP and not fixed here: a neighbor that is
+  sent path identifiers (`add-path send`) is not sent a `network` added
+  or deleted while its session is up, until a soft reset out; and
+  `soft in` replays IPv4 unicast and VPNv4 only.
+
 ### 3.9 VRF
 
 * A `BgpVrf` task holds clones of the target senders and taps its own peers
@@ -599,6 +701,11 @@ Behaviour:
   `afi-safi <name>` with `loc-rib`; `adj-rib-in-pre` / `adj-rib-in-post`
   come with phase 4, `stats-interval` with phase 5: a leaf is added with
   the code that reads it.
+* *As built* in phase 4a: `adj-rib-in-pre` and `adj-rib-in-post` beside
+  `loc-rib`, each a presence leaf of its own. Adding or removing any of
+  them restarts the session, as for `loc-rib`. A view that is configured
+  and cannot be sent — IPv4 `adj-rib-in-pre` at shards > 1 — is kept in
+  the configuration and in `Monitoring:`, and named under `Not sent:`.
 * *As built* in phase 3 the key of `afi-safi` is **an enumeration of its
   own, `ipv4` and `ipv6`**, not the shared `afi-safi` name enum: the
   shared one would offer `vpnv4`, `evpn` and the rest at the prompt and
@@ -629,7 +736,8 @@ Behaviour:
   and the dump progress; phase 3 adds them — `Monitoring:`, `Loc-RIB:
   initial dump running|complete, N routes`, `Queued: N, at most M of
   65536` (the peak of the session that is up) — and `route monitoring`
-  among the messages sent.
+  among the messages sent. Phase 4a adds `Adj-RIB-In: initial dump
+  running|complete, N routes` and `Not sent: <view> (<why>)`.
 * A `bmp` tracing category under `router bgp tracing` for session events.
   *As built*: instance-scoped only, like `sharding`; it gates the session
   up / down lines, and an overrun is a warning whether or not it is set.
@@ -650,12 +758,15 @@ earlier one is reviewed — its shape may change the next.
 | 1 | `bmp-packet` codec — **done** | common header, per-peer header (all flags and peer types), Initiation, Termination, Peer Up, Peer Down, Route Monitoring, Statistics Report; emit + parse; round-trip and truncation tests. **No daemon change** | nothing |
 | 2 | Sender skeleton — **done** | YANG + config + commit diff; target task with connect / backoff / Initiation / Termination; the bounded per-session queue and overrun → reset (§3.5 layers 2 and 3, brought forward from phase 3: Peer Up already needs a queue); keep both OPENs of the connection that wins (also after an RFC 4271 §6.8 collision); Peer Up / Peer Down for global-instance peers (`iter_all()`, so unnumbered peers are included); `show bgp bmp`; the `bmp` tracing category; BDD collector | 1 |
 | 3 | Loc-RIB (RFC 9069) — **done** | emulated peer, IPv4 + IPv6 unicast, the `afi-safi` leaves, paced dump, live deltas, session epoch | 2 |
-| 4 | Adj-RIB-In | post-policy and pre-policy, IPv4 + IPv6 unicast, at one shard; then the pool gather for the pre-policy dump at shards > 1 | 3 |
+| 4a | Adj-RIB-In — **done** | post-policy and pre-policy, IPv4 + IPv6 unicast: the two leaves, the dump at session open, the changes from the tables, path identifiers, the L flag. At shards > 1 everything but pre-policy IPv4, which is withheld and said so | 3 |
+| 4b | Adj-RIB-In, pre-policy IPv4 at shards > 1 | the pool gather for the dump, and the workers' own change log returned with their results (§3.8) | 4a |
 | 5 | Breadth | Statistics Reports with the new counters; VRF instances; labeled-unicast, VPN, EVPN and the other families | 4 |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
 
 Phase 4 may split in two (one shard, then the pool gather) if the gather
-turns out larger than expected.
+turns out larger than expected. *As built* it did: once the tap of what
+was received moved into the table (§3.8), the workers have to supply the
+changes as well as the dump.
 
 ## 7. Testing
 
@@ -688,7 +799,22 @@ turns out larger than expected.
   and last scenarios below, plus a neighbor lost and back, a family taken
   out of the configuration, and a new `router-id`. **Not in BDD**: a
   collector that stops reading (unit-tested: the overrun, and the dump
-  that parks at half the queue). Scenarios:
+  that parks at half the queue). *As built* in phase 4a the collector
+reads the ADD-PATH capabilities of the two OPENs of a Peer Up and
+decodes that neighbor's UPDATEs with path identifiers when the neighbor
+sends them and the router receives them; a message says `view=pre` or
+`view=post` (the L flag), and a neighbor has two tables,
+`<address>/pre` and `<address>/post`, a path identifier shown as
+`prefix#id`. `bgp_bmp_adj_rib_in.feature` covers the dump of both RIBs
+of two neighbors (one with path identifiers), a route announced and
+withdrawn, a route policy denies, a neighbor lost and back, a change of
+policy, a station that restarts, and a RIB taken out of the
+configuration; `bgp_bmp_adj_rib_in_shards.feature` runs the router with
+4 shards: what policy left from the mirror, what is not sent, and a
+session that ends while the workers still hold its routes. Its negative
+assertions are the two things the first cut got wrong (§3.8): no
+withdrawal of a route that was never kept, and a route sent again as it
+is told once. Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and

@@ -20,7 +20,7 @@ use std::sync::Arc;
 use bgp_packet::{Ipv4Nlri, Ipv6Nlri, RouteDistinguisher};
 use ipnet::Ipv4Net;
 
-use super::super::route::BgpRib;
+use super::super::route::{BgpRib, same_candidate};
 use super::BgpShard;
 use super::msg::{
     LuNlri, ShardMsg, ShardOut, ShardRouteBatchV4, ShardUpdateLu, ShardUpdateV4, ShardUpdateV6,
@@ -55,7 +55,7 @@ impl BgpShard {
                 // synchronous path's hook; the rows are then handed to
                 // `best_path_delta_v4` as the already-removed set.
                 if rib_in {
-                    self.adj_in_mut(ident).remove(rd, nlri.prefix, nlri.id);
+                    self.adj_in_remove_v4(ident, rd, nlri.prefix, nlri.id);
                 }
                 let removed = self.remove(rd, nlri.prefix, nlri.id, ident);
                 // Nothing of this peer's was in the Loc-RIB: the selection
@@ -301,6 +301,26 @@ impl BgpShard {
         if !replaced.is_empty() || added.is_some() {
             let cands = self.v4.0.entry(prefix).or_default();
             let counts = &mut self.v4.3;
+            // What follows the candidate paths ([`PathJournal`]) is told
+            // of every path that goes and of the one that comes, unless
+            // the one that comes says what the row in its place said.
+            let journal = &mut self.v4.5;
+            if journal.is_recording() {
+                let unchanged = added.filter(|a| cands.iter().any(|r| same_candidate(r, a)));
+                let same_path =
+                    |a: &BgpRib, b: &BgpRib| a.ident == b.ident && a.remote_id == b.remote_id;
+                for gone in replaced {
+                    if !unchanged.is_some_and(|a| same_path(a, gone)) {
+                        journal.record(prefix, gone.ident, gone.remote_id);
+                    }
+                }
+                if let Some(a) = added
+                    && unchanged.is_none()
+                    && !replaced.iter().any(|gone| same_path(a, gone))
+                {
+                    journal.record(prefix, a.ident, a.remote_id);
+                }
+            }
             let mut drop_rows = |gone: &dyn Fn(&BgpRib) -> bool| {
                 cands.retain(|r| {
                     let drop_row = gone(r);
@@ -456,7 +476,7 @@ impl BgpShard {
             rib.rpki = self.rpki.state(ipnet::IpNet::V4(nlri.prefix), &rib.attr);
         }
         // Adj-RIB-In keeps the pre-policy attribute (soft-reconfig replay).
-        self.adj_in_mut(ident).add(rd, nlri.prefix, rib.clone());
+        self.adj_in_add_v4(ident, rd, nlri.prefix, &rib);
 
         // RIB sharding Phase C: at N>1 the shard applies inbound policy
         // itself, off the main task — against the peer's replicated
@@ -806,11 +826,12 @@ impl BgpShard {
         rib.from_client = from_client;
         rib.rpki = rpki;
         match rd {
-            Some(rd) => self
-                .adj_in_mut(ident)
-                .add_v6vpn(rd, nlri.prefix, rib.clone()),
-            None => self.adj_in_mut(ident).add_v6(nlri.prefix, rib.clone()),
-        };
+            Some(rd) => {
+                self.adj_in_mut(ident)
+                    .add_v6vpn(rd, nlri.prefix, rib.clone());
+            }
+            None => self.adj_in_add_v6(ident, nlri.prefix, &rib),
+        }
 
         let Some(decision) = decision else {
             // Inbound policy denied: drop any Loc-RIB row from this peer.
@@ -1670,6 +1691,58 @@ mod tests {
         }
     }
 
+    /// The messages a shard handles write the Adj-RIB-In through the
+    /// calls that note its changes for BMP: a route that comes, the same
+    /// route again (nothing), a route policy denies (it was received all
+    /// the same), and a withdrawal — of a route that is there, and not of
+    /// one policy alone took out of the Loc-RIB (`rib_in` off).
+    #[test]
+    fn adj_in_notes_what_the_messages_change() {
+        let mut shard = BgpShard::default();
+        shard
+            .bmp_received
+            .set_enabled(crate::bgp::bmp::BmpFamily::Ipv4, true);
+        shard.handle(update_v4(1, "10.0.0.0/24", "192.0.2.1", true));
+        shard.handle(update_v4(1, "10.0.0.0/24", "192.0.2.1", true));
+        shard.handle(update_v4(1, "10.0.1.0/24", "192.0.2.1", false));
+        let said = |shard: &mut BgpShard| -> Vec<(String, bool)> {
+            shard
+                .bmp_received
+                .take()
+                .iter()
+                .map(|r| (r.prefix.to_string(), r.attr.is_some()))
+                .collect()
+        };
+        assert_eq!(
+            said(&mut shard),
+            [
+                ("10.0.0.0/24".to_string(), true),
+                ("10.0.1.0/24".to_string(), true),
+            ]
+        );
+
+        shard.handle(ShardMsg::WithdrawV4 {
+            ident: 1,
+            rd: None,
+            nlri: v4("10.0.0.0/24"),
+            rib_in: false,
+        });
+        assert!(shard.bmp_received.is_empty(), "the Adj-RIB-In keeps it");
+        shard.handle(ShardMsg::WithdrawV4 {
+            ident: 1,
+            rd: None,
+            nlri: v4("10.0.0.0/24"),
+            rib_in: true,
+        });
+        shard.handle(ShardMsg::WithdrawV4 {
+            ident: 1,
+            rd: None,
+            nlri: v4("10.0.0.0/24"),
+            rib_in: true,
+        });
+        assert_eq!(said(&mut shard), [("10.0.0.0/24".to_string(), false)]);
+    }
+
     #[test]
     fn withdraw_v4_removes_loc_rib_and_reports_replaced() {
         // The N>1 withdraw path: the `WithdrawV4` handler now removes the
@@ -1994,6 +2067,93 @@ mod tests {
             ),
             "the answer reports the shard's counts: {out:?}"
         );
+    }
+
+    /// What follows the candidate paths is told by the mirror what the
+    /// table of a single shard tells it: a path that came, changed or
+    /// went, and nothing of one that is replaced by its like.
+    #[test]
+    fn mirror_v4_notes_the_paths_that_change() {
+        let mut mirror = BgpShard::default();
+        let mut pool = BgpShard::default();
+        let prefix: Ipv4Net = "10.0.0.0/24".parse().unwrap();
+        pool.handle(update_v4(1, "10.0.0.0/24", "192.0.2.1", true));
+        let first = pool.v4.candidates(prefix)[0].clone();
+        pool.handle(update_v4(1, "10.0.0.0/24", "192.0.2.9", true));
+        let second = pool.v4.candidates(prefix)[0].clone();
+        pool.handle(update_v4(2, "10.0.0.0/24", "192.0.2.2", true));
+        let other = pool
+            .v4
+            .candidates(prefix)
+            .iter()
+            .find(|row| row.ident == 2)
+            .unwrap()
+            .clone();
+
+        // Nobody follows: nothing is kept.
+        mirror.mirror_v4(prefix, Some(&first), &[], Some(&first));
+        assert!(mirror.v4.5.take().is_empty());
+        mirror.mirror_v4(prefix, None, std::slice::from_ref(&first), None);
+
+        mirror.v4.5.set_enabled(true);
+        mirror.mirror_v4(prefix, Some(&first), &[], Some(&first));
+        assert_eq!(mirror.v4.5.take(), [(prefix, 1, 0)], "a path comes");
+
+        // Replaced by its like, as a soft reset that changes nothing
+        // reports it — with the row it replaces, or without.
+        mirror.mirror_v4(
+            prefix,
+            Some(&first),
+            std::slice::from_ref(&first),
+            Some(&first),
+        );
+        mirror.mirror_v4(prefix, Some(&first), &[], Some(&first));
+        assert!(mirror.v4.5.is_empty(), "the same path again");
+
+        // Replaced by other attributes: named once, not as gone and come.
+        mirror.mirror_v4(
+            prefix,
+            Some(&second),
+            std::slice::from_ref(&first),
+            Some(&second),
+        );
+        assert_eq!(mirror.v4.5.take(), [(prefix, 1, 0)], "a path changes");
+
+        // Kept past its session as stale, then sent again by the next:
+        // each is a change, though the row reads the same.
+        let mut kept = second.clone();
+        kept.stale = true;
+        mirror.mirror_v4(
+            prefix,
+            Some(&kept),
+            std::slice::from_ref(&second),
+            Some(&kept),
+        );
+        assert_eq!(mirror.v4.5.take(), [(prefix, 1, 0)], "kept as stale");
+        mirror.mirror_v4(
+            prefix,
+            Some(&second),
+            std::slice::from_ref(&kept),
+            Some(&second),
+        );
+        assert_eq!(mirror.v4.5.take(), [(prefix, 1, 0)], "sent again");
+
+        // A path of another neighbor comes beside it and is not selected.
+        mirror.mirror_v4(prefix, Some(&other), &[], Some(&second));
+        assert_eq!(mirror.v4.5.take(), [(prefix, 2, 0)], "another path");
+
+        // One goes; a selection that changes with no path coming or
+        // going is not a change of the candidates.
+        mirror.mirror_v4(prefix, None, std::slice::from_ref(&second), Some(&other));
+        assert_eq!(mirror.v4.5.take(), [(prefix, 1, 0)], "a path goes");
+        mirror.mirror_v4(prefix, None, &[], Some(&other));
+        assert!(mirror.v4.5.is_empty(), "only the selection");
+
+        // Paused, as for the sweep of a session that ended.
+        mirror.bmp_adj_in_pause(true);
+        mirror.mirror_v4(prefix, None, std::slice::from_ref(&other), None);
+        assert!(mirror.v4.5.is_empty(), "paused");
+        assert!(mirror.v4.candidates(prefix).is_empty());
     }
 
     /// The read replica refreshes a flipped candidate in place.

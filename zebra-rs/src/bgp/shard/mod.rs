@@ -17,11 +17,12 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use bgp_packet::RouteDistinguisher;
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 use bgp_packet::{Afi, BgpAttr, Safi};
 
 use super::adj_rib::ShardAdjIn;
+use super::bmp::adj_rib_in::ReceivedLog;
 use super::label_chunks::LabelChunks;
 use super::route::{BgpRib, LocalRibTable};
 use super::store::BgpAttrStore;
@@ -264,9 +265,28 @@ pub struct BgpShard {
     /// per-VRF shard, a pool worker before
     /// [`ShardMsg::RpkiAttach`] — every route is not-found.
     pub rpki: super::rpki::RpkiView,
+
+    /// What changed in the neighbors' unicast Adj-RIBs-In since it was
+    /// last read, for BMP's pre-policy view ([`ReceivedLog`]). Written
+    /// where the tables are ([`Self::adj_in_add_v4`] and its siblings);
+    /// turned on for the main task's own shard alone. A pool worker and
+    /// a VRF instance leave it off, and nothing reads theirs.
+    pub bmp_received: ReceivedLog,
 }
 
 impl BgpShard {
+    /// Suspend or resume what BMP follows of the Adj-RIBs-In — the log of
+    /// what the neighbors sent and the candidate paths of IPv4 and IPv6
+    /// unicast — and say whether it was suspended. `route_clean` holds it
+    /// suspended while it sweeps a session that ended: a station is told
+    /// of that with one Peer Down, which takes every route of the
+    /// neighbor with it.
+    pub fn bmp_adj_in_pause(&mut self, paused: bool) -> bool {
+        self.v4.5.pause(paused);
+        self.v6.5.pause(paused);
+        self.bmp_received.pause(paused)
+    }
+
     /// Install or clear a peer's replicated inbound policy snapshot
     /// ([`ShardMsg::PolicyReplace`]). `None` removes it (policy unset or
     /// peer gone) so the shard falls back to default-permit.
@@ -295,6 +315,56 @@ impl BgpShard {
     /// The peer's Adj-RIB-In slice, created on first use.
     pub fn adj_in_mut(&mut self, ident: usize) -> &mut ShardAdjIn {
         self.adj_in.entry(ident).or_default()
+    }
+
+    /// Put `rib` into the neighbor's IPv4 Adj-RIB-In — unicast, or VPNv4
+    /// under `rd` — in place of the path it replaces. What changes in
+    /// the unicast table is noted for BMP ([`ReceivedLog`]).
+    pub fn adj_in_add_v4(
+        &mut self,
+        ident: usize,
+        rd: Option<RouteDistinguisher>,
+        prefix: Ipv4Net,
+        rib: &BgpRib,
+    ) {
+        let old = self.adj_in_mut(ident).add(rd, prefix, rib.clone());
+        if rd.is_none() {
+            self.bmp_received
+                .added(ident, IpNet::V4(prefix), old.as_ref(), rib);
+        }
+    }
+
+    /// Take the path `id` of `prefix` out of the neighbor's IPv4
+    /// Adj-RIB-In, and say what it was. Noted for BMP like
+    /// [`Self::adj_in_add_v4`], when there was one to take.
+    pub fn adj_in_remove_v4(
+        &mut self,
+        ident: usize,
+        rd: Option<RouteDistinguisher>,
+        prefix: Ipv4Net,
+        id: u32,
+    ) -> Option<BgpRib> {
+        let old = self.adj_in_mut(ident).remove(rd, prefix, id);
+        if rd.is_none() && old.is_some() {
+            self.bmp_received.removed(ident, IpNet::V4(prefix), id);
+        }
+        old
+    }
+
+    /// [`Self::adj_in_add_v4`] for IPv6 unicast.
+    pub fn adj_in_add_v6(&mut self, ident: usize, prefix: Ipv6Net, rib: &BgpRib) {
+        let old = self.adj_in_mut(ident).add_v6(prefix, rib.clone());
+        self.bmp_received
+            .added(ident, IpNet::V6(prefix), old.as_ref(), rib);
+    }
+
+    /// [`Self::adj_in_remove_v4`] for IPv6 unicast.
+    pub fn adj_in_remove_v6(&mut self, ident: usize, prefix: Ipv6Net, id: u32) -> Option<BgpRib> {
+        let old = self.adj_in_mut(ident).remove_v6(prefix, id);
+        if old.is_some() {
+            self.bmp_received.removed(ident, IpNet::V6(prefix), id);
+        }
+        old
     }
 
     /// Drop the peer's entire Adj-RIB-In slice (peer-down sweep).
@@ -504,6 +574,82 @@ mod tests {
 
     fn v4(s: &str) -> Ipv4Net {
         s.parse().unwrap()
+    }
+
+    /// What BMP is told of the Adj-RIBs-In is what changes in the
+    /// unicast tables, where they are written: a path that comes, one
+    /// that goes if it was there, and nothing of a VPN route, which is
+    /// kept by the same calls under its route distinguisher.
+    #[test]
+    fn adj_in_notes_what_changes_of_unicast() {
+        use super::super::route::BgpRibType;
+        use std::net::Ipv4Addr;
+
+        let mut shard = BgpShard::default();
+        shard
+            .bmp_received
+            .set_enabled(crate::bgp::bmp::BmpFamily::Ipv4, true);
+        shard
+            .bmp_received
+            .set_enabled(crate::bgp::bmp::BmpFamily::Ipv6, true);
+        let rib = BgpRib::new(
+            1,
+            Ipv4Addr::new(10, 0, 0, 1),
+            BgpRibType::EBGP,
+            0,
+            0,
+            &BgpAttr::default(),
+            None,
+            None,
+            false,
+        );
+        let rd: RouteDistinguisher = "65000:1".parse().unwrap();
+        let v6: Ipv6Net = "2001:db8::/32".parse().unwrap();
+
+        // A VPNv4 route comes, comes again and goes: it is kept, and
+        // nothing is noted.
+        shard.adj_in_add_v4(1, Some(rd), v4("10.1.0.0/16"), &rib);
+        shard.adj_in_add_v4(1, Some(rd), v4("10.1.0.0/16"), &rib);
+        assert!(
+            shard
+                .adj_in_remove_v4(1, Some(rd), v4("10.1.0.0/16"), 0)
+                .is_some()
+        );
+        assert!(shard.bmp_received.is_empty(), "a VPN route");
+
+        // Unicast: noted when it comes, not when it comes again as it
+        // is, and when it goes — once, the second time it is not there.
+        shard.adj_in_add_v4(1, None, v4("10.1.0.0/16"), &rib);
+        shard.adj_in_add_v4(1, None, v4("10.1.0.0/16"), &rib);
+        shard.adj_in_add_v6(1, v6, &rib);
+        shard.adj_in_add_v6(1, v6, &rib);
+        assert!(
+            shard
+                .adj_in_remove_v4(1, None, v4("10.1.0.0/16"), 0)
+                .is_some()
+        );
+        assert!(
+            shard
+                .adj_in_remove_v4(1, None, v4("10.1.0.0/16"), 0)
+                .is_none()
+        );
+        assert!(shard.adj_in_remove_v6(1, v6, 0).is_some());
+        assert!(shard.adj_in_remove_v6(1, v6, 0).is_none());
+        let said: Vec<(String, bool)> = shard
+            .bmp_received
+            .take()
+            .iter()
+            .map(|r| (r.prefix.to_string(), r.attr.is_some()))
+            .collect();
+        assert_eq!(
+            said,
+            [
+                ("10.1.0.0/16".to_string(), true),
+                ("2001:db8::/32".to_string(), true),
+                ("10.1.0.0/16".to_string(), false),
+                ("2001:db8::/32".to_string(), false),
+            ]
+        );
     }
 
     /// A pool over a label space, as `Bgp::new` builds the global one.

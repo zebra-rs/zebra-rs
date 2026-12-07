@@ -11,6 +11,7 @@ use serde::Serialize;
 use crate::bgp::inst::Bgp;
 use crate::config::Args;
 
+use super::config::{BmpFamily, BmpView};
 use super::target::{TargetHandle, TargetState};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -28,15 +29,27 @@ struct SentJson {
 struct MonitorJson {
     afi_safi: &'static str,
     views: Vec<&'static str>,
+    /// The views among them that are configured and not sent.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    withheld: Vec<&'static str>,
 }
 
-/// The Loc-RIB on the session that is up.
+/// The initial dump of a RIB on the session that is up.
 #[derive(Debug, Serialize, PartialEq, Eq)]
-struct LocRibJson {
+struct DumpJson {
     /// `running` or `complete`.
     dump: &'static str,
     /// Routes the initial dump has sent.
     dumped: u64,
+}
+
+impl DumpJson {
+    fn new(running: bool, dumped: u64) -> Self {
+        DumpJson {
+            dump: if running { "running" } else { "complete" },
+            dumped,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -78,8 +91,11 @@ struct TargetJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     last_close: Option<LastCloseJson>,
     monitor: Vec<MonitorJson>,
+    /// The Adj-RIBs-In, before and after policy together.
     #[serde(skip_serializing_if = "Option::is_none")]
-    loc_rib: Option<LocRibJson>,
+    adj_rib_in: Option<DumpJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    loc_rib: Option<DumpJson>,
     sent: SentJson,
 }
 
@@ -90,7 +106,13 @@ struct BmpJson {
     targets: Vec<TargetJson>,
 }
 
-fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
+/// `received_v4_withheld`: `Bmp::received_v4_withheld`.
+fn target_json(
+    name: &str,
+    target: &TargetHandle,
+    now: Instant,
+    received_v4_withheld: bool,
+) -> TargetJson {
     let status = target.shared.status();
     let since = |at: Instant| now.saturating_duration_since(at).as_secs();
     TargetJson {
@@ -119,22 +141,28 @@ fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
         }),
         monitor: target
             .config
-            .afi_safi
-            .iter()
-            .filter(|(_, views)| views.loc_rib)
-            .map(|(family, _)| MonitorJson {
+            .monitored()
+            .into_iter()
+            .map(|(family, views)| MonitorJson {
                 afi_safi: family.as_str(),
-                views: vec!["loc-rib"],
+                views: views.iter().map(BmpView::as_str).collect(),
+                withheld: views
+                    .iter()
+                    .filter(|view| {
+                        received_v4_withheld
+                            && family == BmpFamily::Ipv4
+                            && *view == BmpView::PrePolicy
+                    })
+                    .map(BmpView::as_str)
+                    .collect(),
             })
             .collect(),
-        loc_rib: target.loc_rib().map(|loc_rib| LocRibJson {
-            dump: if loc_rib.dump.is_some() {
-                "running"
-            } else {
-                "complete"
-            },
-            dumped: loc_rib.dumped,
-        }),
+        adj_rib_in: target
+            .adj_in_dump()
+            .map(|(running, dumped)| DumpJson::new(running, dumped)),
+        loc_rib: target
+            .loc_rib()
+            .map(|loc_rib| DumpJson::new(loc_rib.dump.is_some(), loc_rib.dumped)),
         sent: SentJson {
             initiation: target.shared.sent(TYPE_INITIATION),
             termination: target.shared.sent(TYPE_TERMINATION),
@@ -228,6 +256,29 @@ fn render(view: &BmpJson) -> Result<String, std::fmt::Error> {
                 .collect();
             writeln!(buf, "  Monitoring: {}", monitored.join(", "))?;
         }
+        let withheld: Vec<String> = t
+            .monitor
+            .iter()
+            .flat_map(|m| {
+                m.withheld
+                    .iter()
+                    .map(move |view| format!("{} {view}", m.afi_safi))
+            })
+            .collect();
+        if !withheld.is_empty() {
+            writeln!(
+                buf,
+                "  Not sent: {} (router bgp shards is above 1)",
+                withheld.join(", ")
+            )?;
+        }
+        if let Some(adj_rib_in) = &t.adj_rib_in {
+            writeln!(
+                buf,
+                "  Adj-RIB-In: initial dump {}, {} routes",
+                adj_rib_in.dump, adj_rib_in.dumped
+            )?;
+        }
         if let Some(loc_rib) = &t.loc_rib {
             writeln!(
                 buf,
@@ -268,7 +319,7 @@ pub fn show_bgp_bmp(bgp: &Bgp, _args: Args, json: bool) -> Result<String, std::f
             .bmp
             .targets
             .iter()
-            .map(|(name, target)| target_json(name, target, now))
+            .map(|(name, target)| target_json(name, target, now, bgp.bmp.received_v4_withheld))
             .collect(),
     };
     if json {
@@ -305,6 +356,7 @@ mod tests {
                 reason: "the monitoring station closed the connection".to_string(),
             }),
             monitor: Vec::new(),
+            adj_rib_in: None,
             loc_rib: None,
             sent: SentJson {
                 initiation: 2,
@@ -348,17 +400,17 @@ mod tests {
             monitor: vec![
                 MonitorJson {
                     afi_safi: "ipv4",
-                    views: vec!["loc-rib"],
+                    views: vec!["adj-rib-in-pre", "adj-rib-in-post", "loc-rib"],
+                    withheld: Vec::new(),
                 },
                 MonitorJson {
                     afi_safi: "ipv6",
                     views: vec!["loc-rib"],
+                    withheld: Vec::new(),
                 },
             ],
-            loc_rib: Some(LocRibJson {
-                dump: "running",
-                dumped: 4000,
-            }),
+            adj_rib_in: Some(DumpJson::new(false, 1200)),
+            loc_rib: Some(DumpJson::new(true, 4000)),
             queued: 32_768,
             queue_peak: 32_768,
             queue_limit: 65_536,
@@ -370,7 +422,15 @@ mod tests {
         })
         .unwrap();
         assert!(
-            out.contains("  Monitoring: ipv4 loc-rib, ipv6 loc-rib\n"),
+            out.contains(
+                "  Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post, ipv4 loc-rib, \
+                 ipv6 loc-rib\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("Not sent"), "{out}");
+        assert!(
+            out.contains("  Adj-RIB-In: initial dump complete, 1200 routes\n"),
             "{out}"
         );
         assert!(
@@ -379,6 +439,32 @@ mod tests {
         );
         assert!(
             out.contains("  Queued: 32768, at most 32768 of 65536\n"),
+            "{out}"
+        );
+    }
+
+    /// A view that is configured and not sent is listed as configured,
+    /// and then as not sent.
+    #[test]
+    fn renders_a_view_that_is_withheld() {
+        let withheld = TargetJson {
+            monitor: vec![MonitorJson {
+                afi_safi: "ipv4",
+                views: vec!["adj-rib-in-pre", "adj-rib-in-post"],
+                withheld: vec!["adj-rib-in-pre"],
+            }],
+            ..target()
+        };
+        let out = render(&BmpJson {
+            peers_up: 2,
+            targets: vec![withheld],
+        })
+        .unwrap();
+        assert!(
+            out.contains(
+                "  Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post\n\
+                 \x20 Not sent: ipv4 adj-rib-in-pre (router bgp shards is above 1)\n"
+            ),
             "{out}"
         );
     }

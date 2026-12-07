@@ -12,9 +12,10 @@ use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use tokio::sync::mpsc;
 
-use bgp_packet::{BgpAttr, NotificationPacket};
+use bgp_packet::{Afi, BgpAttr, NotificationPacket, Safi};
 
 use crate::bgp::peer::{self, Peer};
+use crate::bgp::route::BgpRib;
 
 use super::config::BmpFamily;
 
@@ -40,6 +41,50 @@ pub struct BmpPeerUp {
     pub id: BmpPeerId,
     pub epoch: u32,
     pub up: bmp_packet::PeerUp,
+    /// What the session carries of the families a target can be shown.
+    /// Nothing for the Loc-RIB, which is no session.
+    pub families: PeerFamilies,
+}
+
+/// What a session negotiated for the families a target can be shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PeerFamilies {
+    v4: Option<bool>,
+    v6: Option<bool>,
+}
+
+impl PeerFamilies {
+    pub fn of(peer: &Peer) -> Self {
+        let family = |afi, safi| {
+            peer.is_afi_safi(afi, safi)
+                .then(|| peer.opt.is_add_path_recv(afi, safi))
+        };
+        PeerFamilies {
+            v4: family(Afi::Ip, Safi::Unicast),
+            v6: family(Afi::Ip6, Safi::Unicast),
+        }
+    }
+
+    /// `None`: the session does not carry `family`. Otherwise whether the
+    /// neighbor sends its routes with path identifiers (ADD-PATH, RFC
+    /// 7911), which a station then expects in every UPDATE reported for
+    /// the neighbor: it reads them as the two OPENs of the Peer Up say.
+    pub fn add_path(self, family: BmpFamily) -> Option<bool> {
+        match family {
+            BmpFamily::Ipv4 => self.v4,
+            BmpFamily::Ipv6 => self.v6,
+        }
+    }
+
+    /// The path identifier a route of `family` is reported with.
+    pub fn path_id(self, family: BmpFamily, id: u32) -> Option<u32> {
+        self.add_path(family).unwrap_or(false).then_some(id)
+    }
+
+    #[cfg(test)]
+    pub fn new(v4: Option<bool>, v6: Option<bool>) -> Self {
+        PeerFamilies { v4, v6 }
+    }
 }
 
 /// One route of a monitored RIB: what is to be said about `prefix`.
@@ -47,7 +92,13 @@ pub struct BmpPeerUp {
 pub struct BmpRoute {
     pub peer: BmpPeerId,
     pub epoch: u32,
+    /// Of a neighbor: the route is what inbound policy left of the one
+    /// received (the L flag, RFC 7854 §4.2), not the one received.
+    pub post_policy: bool,
     pub prefix: IpNet,
+    /// The path identifier, for a neighbor that sends them
+    /// ([`PeerFamilies::add_path`]). Zero is one.
+    pub path_id: Option<u32>,
     /// The attributes of the path, as the RIB holds them. `None`: the
     /// prefix is withdrawn.
     pub attr: Option<Arc<BgpAttr>>,
@@ -57,6 +108,118 @@ pub struct BmpRoute {
     /// When the route changed. `None` for a row of the initial dump: the
     /// RIB does not record when a path was selected.
     pub time: Option<SystemTime>,
+}
+
+impl BmpRoute {
+    /// What the Loc-RIB says about `prefix`: `row` is the path selected
+    /// for it, `None` when it has none left.
+    pub fn loc_rib(
+        epoch: u32,
+        prefix: IpNet,
+        row: Option<&BgpRib>,
+        time: Option<SystemTime>,
+    ) -> Self {
+        BmpRoute {
+            peer: BmpPeerId::LocRib,
+            epoch,
+            post_policy: false,
+            prefix,
+            path_id: None,
+            attr: row.map(|r| r.attr.clone()),
+            nexthop6: nexthop6(prefix, row),
+            time,
+        }
+    }
+}
+
+/// The IPv6 next hop of an IPv4 route that has one (RFC 8950). It is not
+/// in the attributes: the row keeps it apart.
+fn nexthop6(prefix: IpNet, row: Option<&BgpRib>) -> Option<Ipv6Addr> {
+    match prefix {
+        IpNet::V4(_) => row.and_then(|r| r.enhe_egress).map(|(nexthop, _)| nexthop),
+        IpNet::V6(_) => None,
+    }
+}
+
+/// One of the two RIBs of a neighbor, as a session is told of it: whose
+/// it is, under which announcement, and which of the two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NeighborRib {
+    /// The neighbor, by `Peer::ident`.
+    pub ident: usize,
+    /// The epoch of its Peer Up.
+    pub epoch: u32,
+    pub families: PeerFamilies,
+    /// The RIB after inbound policy; before it otherwise.
+    pub post_policy: bool,
+}
+
+impl NeighborRib {
+    /// The RIB of the neighbor `up` announced.
+    pub fn of(ident: usize, up: &BmpPeerUp, post_policy: bool) -> Self {
+        NeighborRib {
+            ident,
+            epoch: up.epoch,
+            families: up.families,
+            post_policy,
+        }
+    }
+
+    fn family(prefix: IpNet) -> BmpFamily {
+        match prefix {
+            IpNet::V4(_) => BmpFamily::Ipv4,
+            IpNet::V6(_) => BmpFamily::Ipv6,
+        }
+    }
+
+    /// What the RIB says about the path `id` of `prefix`: `row` is the
+    /// path, `None` when it is gone.
+    pub fn route(
+        self,
+        prefix: IpNet,
+        id: u32,
+        row: Option<&BgpRib>,
+        time: Option<SystemTime>,
+    ) -> BmpRoute {
+        self.route_with(
+            prefix,
+            id,
+            row.map(|r| r.attr.clone()),
+            nexthop6(prefix, row),
+            time,
+        )
+    }
+
+    /// [`Self::route`] from the attributes and the next hop themselves.
+    pub fn route_with(
+        self,
+        prefix: IpNet,
+        id: u32,
+        attr: Option<Arc<BgpAttr>>,
+        nexthop6: Option<Ipv6Addr>,
+        time: Option<SystemTime>,
+    ) -> BmpRoute {
+        BmpRoute {
+            peer: BmpPeerId::Neighbor(self.ident),
+            epoch: self.epoch,
+            post_policy: self.post_policy,
+            prefix,
+            path_id: self.families.path_id(Self::family(prefix), id),
+            attr,
+            nexthop6,
+            time,
+        }
+    }
+
+    /// The End-of-RIB that closes the dump of `family` of the RIB.
+    pub fn end_of_rib(self, family: BmpFamily) -> BmpEvent {
+        BmpEvent::EndOfRib {
+            peer: BmpPeerId::Neighbor(self.ident),
+            epoch: self.epoch,
+            post_policy: self.post_policy,
+            family,
+        }
+    }
 }
 
 /// One thing for a target to tell its monitoring station. The target task
@@ -75,6 +238,8 @@ pub enum BmpEvent {
     EndOfRib {
         peer: BmpPeerId,
         epoch: u32,
+        /// As [`BmpRoute::post_policy`]: which of a neighbor's two RIBs.
+        post_policy: bool,
         family: BmpFamily,
     },
 }

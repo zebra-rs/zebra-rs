@@ -21,8 +21,9 @@ use crate::context::ProtoContext;
 
 use super::event::{DownCause, notification_bytes};
 use super::target::{QUEUE_LEN, SysInfo, TargetHandle, TargetState};
-use super::{Bmp, BmpNotice, BmpTargetConfig, LocRibIdentity};
+use super::{Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity};
 
+mod adj_rib_in;
 mod loc_rib;
 
 /// Nothing here should take long; a test that waits this long has failed.
@@ -137,10 +138,14 @@ impl Router {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel(64);
         // The tables note what changes, as they do once a target is
-        // shown a Loc-RIB (`Bgp::apply_bmp_commit_diff`).
+        // shown every RIB of both families (`Bgp::apply_bmp_commit_diff`).
         let mut shard = BgpShard::default();
         shard.v4.4.set_enabled(true);
         shard.v6.4.set_enabled(true);
+        shard.v4.5.set_enabled(true);
+        shard.v6.5.set_enabled(true);
+        shard.bmp_received.set_enabled(BmpFamily::Ipv4, true);
+        shard.bmp_received.set_enabled(BmpFamily::Ipv6, true);
         Router {
             bmp: Bmp::default(),
             shard,
@@ -283,7 +288,7 @@ async fn sessions_are_reported_from_the_ones_already_up() {
     router.add("c1", config(station.port()));
     // Established before the station was reached.
     let first = peer_up(1);
-    router.bmp.peer_up(1, first.clone());
+    router.bmp.peer_up(1, first.clone(), Default::default());
 
     let mut conn = station.accept().await;
     assert_eq!(router.notice().await, "up");
@@ -291,7 +296,7 @@ async fn sessions_are_reported_from_the_ones_already_up() {
     assert_eq!(conn.expect().await, BmpMessage::PeerUp(first.clone()));
 
     let second = peer_up(2);
-    router.bmp.peer_up(2, second.clone());
+    router.bmp.peer_up(2, second.clone(), Default::default());
     assert_eq!(conn.expect().await, BmpMessage::PeerUp(second));
 
     router.bmp.peer_down(1, connection_failed());
@@ -311,7 +316,7 @@ async fn sessions_are_reported_from_the_ones_already_up() {
     // is the Peer Up that follows.
     router.bmp.peer_down(7, connection_failed());
     let third = peer_up(3);
-    router.bmp.peer_up(3, third.clone());
+    router.bmp.peer_up(3, third.clone(), Default::default());
     assert_eq!(conn.expect().await, BmpMessage::PeerUp(third));
 }
 
@@ -354,7 +359,7 @@ async fn a_moved_target_closes_and_starts_over_at_the_new_station() {
     let new = Station::new().await;
     let mut router = Router::new();
     router.add("c1", config(old.port()));
-    router.bmp.peer_up(1, peer_up(1));
+    router.bmp.peer_up(1, peer_up(1), Default::default());
     let mut conn = old.accept().await;
     assert_eq!(router.notice().await, "up");
     assert!(matches!(conn.expect().await, BmpMessage::Initiation(_)));
@@ -367,7 +372,7 @@ async fn a_moved_target_closes_and_starts_over_at_the_new_station() {
         "the old session is given up at once"
     );
     // Not for the session that is closing.
-    router.bmp.peer_up(2, peer_up(2));
+    router.bmp.peer_up(2, peer_up(2), Default::default());
 
     let rest = conn.rest().await;
     assert_eq!(rest.len(), 1, "{rest:?}");
@@ -410,7 +415,7 @@ async fn a_change_of_the_retry_leaves_leaves_the_session_alone() {
     assert!(router.target("c1").is_up());
     assert_eq!(router.target("c1").config, slower);
 
-    router.bmp.peer_up(1, peer_up(1));
+    router.bmp.peer_up(1, peer_up(1), Default::default());
     assert!(matches!(conn.expect().await, BmpMessage::PeerUp(_)));
 }
 
@@ -431,7 +436,7 @@ async fn a_new_host_name_is_told_in_a_second_initiation() {
     // Twice: the second time nothing changed, and nothing is sent.
     router.target("c1").set_sys_info(renamed.clone());
     router.target("c1").set_sys_info(renamed);
-    router.bmp.peer_up(1, peer_up(1));
+    router.bmp.peer_up(1, peer_up(1), Default::default());
 
     let BmpMessage::Initiation(initiation) = conn.expect().await else {
         panic!("an Initiation");
@@ -460,7 +465,7 @@ async fn a_station_that_does_not_keep_up_is_reset() {
     let big = peer_up_sized(1, 60_000);
     let mut fed = 0;
     while router.target("c1").is_up() {
-        router.bmp.peer_up(1, big.clone());
+        router.bmp.peer_up(1, big.clone(), Default::default());
         fed += 1;
         assert!(fed < 100_000, "the queue never filled");
         if fed % 16 == 0 {
@@ -500,7 +505,7 @@ async fn an_overrun_of_an_earlier_session_leaves_this_one_alone() {
     assert!(matches!(conn.expect().await, BmpMessage::Initiation(_)));
 
     router.target("c1").overrun_of(u64::MAX);
-    router.bmp.peer_up(1, peer_up(1));
+    router.bmp.peer_up(1, peer_up(1), Default::default());
     assert!(matches!(conn.expect().await, BmpMessage::PeerUp(_)));
     assert!(router.target("c1").is_up());
 }
@@ -702,7 +707,7 @@ mod instance {
     use crate::bgp::peer::{Event, State};
     use crate::config::{Args, ConfigOp};
 
-    const NEIGHBOR: &str = "127.0.0.1";
+    pub(super) const NEIGHBOR: &str = "127.0.0.1";
 
     pub(super) fn fresh_bgp() -> Bgp {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
@@ -803,15 +808,9 @@ mod instance {
 
     /// The neighbor's OPEN, with a capability zebra-rs has no name for: a
     /// Peer Up must carry it all the same.
-    fn neighbor_open() -> Vec<u8> {
+    fn neighbor_open(caps: BgpCap) -> Vec<u8> {
         let header = BgpHeader::new(BgpType::Open, BGP_HEADER_LEN + 10);
-        let open = OpenPacket::new(
-            header,
-            65002,
-            180,
-            &Ipv4Addr::new(2, 2, 2, 2),
-            BgpCap::default(),
-        );
+        let open = OpenPacket::new(header, 65002, 180, &Ipv4Addr::new(2, 2, 2, 2), caps);
         let mut bytes: BytesMut = open.into();
         // Optional parameter 2 (Capabilities): capability 239, 2 octets.
         let unknown = [2u8, 4, 239, 2, 0xbe, 0xef];
@@ -835,16 +834,29 @@ mod instance {
     /// connects, both OPENs and the KEEPALIVE cross a real connection.
     /// Returns the neighbor's end and the OPEN each side sent.
     pub(super) async fn session_comes_up(bgp: &mut Bgp) -> (Far, Vec<u8>, Vec<u8>) {
+        session_comes_up_with(bgp, BgpCap::default()).await
+    }
+
+    /// The neighbor, configured: AS 65002, and it is the one to connect.
+    pub(super) fn configure_neighbor(bgp: &mut Bgp) {
+        set(bgp, "/router/bgp/global/as", &["65001"]);
+        set(bgp, "/router/bgp/global/router-id", &["1.1.1.1"]);
+        set(bgp, "/router/bgp/neighbor", &[NEIGHBOR]);
+        set(bgp, "/router/bgp/neighbor/remote-as", &[NEIGHBOR, "65002"]);
+        set(
+            bgp,
+            "/router/bgp/neighbor/transport/passive-mode",
+            &[NEIGHBOR, "true"],
+        );
+    }
+
+    /// [`session_comes_up`] with a neighbor whose OPEN offers `caps`.
+    pub(super) async fn session_comes_up_with(
+        bgp: &mut Bgp,
+        caps: BgpCap,
+    ) -> (Far, Vec<u8>, Vec<u8>) {
         if bgp.peers.get(&NEIGHBOR.parse().unwrap()).is_none() {
-            set(bgp, "/router/bgp/global/as", &["65001"]);
-            set(bgp, "/router/bgp/global/router-id", &["1.1.1.1"]);
-            set(bgp, "/router/bgp/neighbor", &[NEIGHBOR]);
-            set(bgp, "/router/bgp/neighbor/remote-as", &[NEIGHBOR, "65002"]);
-            set(
-                bgp,
-                "/router/bgp/neighbor/transport/passive-mode",
-                &[NEIGHBOR, "true"],
-            );
+            configure_neighbor(bgp);
         }
         // Passive, and past the idle hold: listening for the neighbor.
         let ident = neighbor(bgp).ident;
@@ -864,7 +876,7 @@ mod instance {
         };
         let ours = far.message().await;
         assert_eq!(ours[18], 1, "the router's OPEN");
-        let theirs = neighbor_open();
+        let theirs = neighbor_open(caps);
         far.send(&theirs).await;
         far.send(&KEEPALIVE).await;
         run_until(bgp, |bgp| neighbor(bgp).state.is_established()).await;
@@ -872,7 +884,7 @@ mod instance {
     }
 
     /// We end the neighbor's session, and tell it why.
-    fn close_with_notification(bgp: &mut Bgp) {
+    pub(super) fn close_with_notification(bgp: &mut Bgp) {
         let ident = neighbor(bgp).ident;
         let error = Event::UpdateError(NotifyCode::UpdateMsgError, 2, vec![0x40, 0xff]);
         bgp.process_msg(Message::Event(ident, error));
