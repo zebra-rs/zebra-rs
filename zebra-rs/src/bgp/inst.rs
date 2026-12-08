@@ -594,6 +594,12 @@ pub struct RibKnownVrf {
     /// must be propagated only via that VRF's re-export, not transparently
     /// relayed. See [`super::route::BgpRib::vrf_transit_only`].
     pub inter_as_hybrid: bool,
+    /// The RIB has announced the VRF's deletion (`RibRx::VrfGoing`) and
+    /// the deletion itself (`RibRx::VrfDel`, which takes the row away)
+    /// has not followed yet. The row stays for what reads the route
+    /// targets, but the VRF is not there any more for a task to be
+    /// started in ([`Bgp::spawn_vrf_task`]).
+    pub going: bool,
 }
 
 /// Process-global shard count, frozen once at BGP instance spawn by
@@ -5655,6 +5661,7 @@ impl Bgp {
                         .get(&name)
                         .map(|c| c.inter_as_hybrid)
                         .unwrap_or(false),
+                    going: false,
                 };
                 self.rib_known_vrfs.insert(name.clone(), entry);
                 // If the operator already committed `router bgp vrf
@@ -5672,6 +5679,14 @@ impl Bgp {
                 // its sessions now, so that its neighbors see them
                 // closed (`BgpVrf::vrf_going`). With no instance for
                 // the VRF the hold is let go here.
+                //
+                // The task that is told is the one that runs now. One
+                // started from here on, before `VrfDel` (an `rd`
+                // changed in the commit that deletes the VRF), is
+                // started without the VRF: the row says so.
+                if let Some(known) = self.rib_known_vrfs.get_mut(&name) {
+                    known.going = true;
+                }
                 if let Some(handle) = self.vrf_registry.get(&name) {
                     let _ = handle
                         .inbox
@@ -6551,6 +6566,13 @@ impl Bgp {
     /// given of this instance. A VRF's task is started in four places —
     /// at a commit, and again for its kernel device, its label or its
     /// SID — and they differ in `label`, `kernel` and `srv6` alone.
+    ///
+    /// `kernel` is the VRF's kernel device, where there is one. A task
+    /// started without it is at rest: an instance without its VRF runs
+    /// no session ([`super::vrf::BgpVrf::no_vrf`]). A VRF whose
+    /// deletion is announced counts as gone here. The task that ran in
+    /// it has closed its sessions, and one started now would be bound
+    /// to a device on its way out.
     pub(super) fn spawn_vrf_task(
         &self,
         name: &str,
@@ -6559,6 +6581,7 @@ impl Bgp {
         kernel: Option<RibKnownVrf>,
         srv6: Option<super::vrf::Srv6VrfSid>,
     ) -> super::vrf::BgpVrfHandle {
+        let kernel = kernel.filter(|known| !known.going);
         let handle = super::vrf::spawn_bgp_vrf(
             name.to_string(),
             cfg,
@@ -9683,6 +9706,7 @@ mod tests {
                 mup_import_rts: BTreeSet::new(),
                 mup_export_rts: BTreeSet::new(),
                 inter_as_hybrid: false,
+                going: false,
             }
         }
 
@@ -9701,6 +9725,7 @@ mod tests {
                 mup_import_rts: BTreeSet::new(),
                 mup_export_rts: BTreeSet::new(),
                 inter_as_hybrid: false,
+                going: false,
             }
         }
 
@@ -9794,6 +9819,7 @@ mod tests {
                 mup_import_rts,
                 mup_export_rts: BTreeSet::new(),
                 inter_as_hybrid: false,
+                going: false,
             }
         }
 

@@ -1112,3 +1112,53 @@ async fn a_vrf_about_to_go_is_handed_to_its_instance_with_the_hold() {
     });
     assert!(released.is_released(), "no instance, no hold");
 }
+
+/// A VRF's task started while the VRF's deletion is announced
+/// (`RibRx::VrfGoing`) and not yet done (`RibRx::VrfDel`) is started
+/// without the VRF, as one started after the deletion is: the task that
+/// was told of it has closed its sessions, and an instance without its
+/// VRF runs no session. That is the task of an instance whose `rd`
+/// changes in the commit that deletes the VRF. When the VRF is there
+/// again, so is it for a task.
+///
+/// What tells here is the label's decapsulation into the VRF, which a
+/// task is given only with the VRF's device.
+#[tokio::test]
+async fn a_task_started_while_its_vrf_is_going_is_started_without_it() {
+    const IFINDEX: u32 = 7;
+    let mut bgp = fresh_bgp();
+    bgp.process_rib_msg(RibRx::VrfAdd {
+        name: "blue".to_string(),
+        table_id: 10,
+        ifindex: IFINDEX,
+    });
+    let cfg = crate::bgp::vrf_config::BgpVrfConfig {
+        rd: Some(rt("65000:1")),
+        ..Default::default()
+    };
+    let started = |bgp: &Bgp| {
+        let kernel = bgp.rib_known_vrfs.get("blue").cloned();
+        bgp.spawn_vrf_task("blue", &cfg, 100, kernel, None)
+            .ilm_decap_ifindex
+    };
+    assert_eq!(started(&bgp), Some(IFINDEX), "in the VRF");
+
+    let (hold, _released) = crate::rib::api::vrf_hold();
+    bgp.process_rib_msg(RibRx::VrfGoing {
+        name: "blue".to_string(),
+        hold,
+    });
+    assert_eq!(started(&bgp), None, "the VRF is going");
+
+    bgp.process_rib_msg(RibRx::VrfDel {
+        name: "blue".to_string(),
+    });
+    assert_eq!(started(&bgp), None, "the VRF is gone");
+
+    bgp.process_rib_msg(RibRx::VrfAdd {
+        name: "blue".to_string(),
+        table_id: 10,
+        ifindex: IFINDEX,
+    });
+    assert_eq!(started(&bgp), Some(IFINDEX), "and there again");
+}
