@@ -81,7 +81,8 @@ Peer Up of the peer empties. After every change it writes them all to
 `/pre` and with `/post`, and a Peer Up or Peer Down of it empties both. The
 neighbor of a VRF is its address, `@`, and the peer distinguisher in hex
 (`10.1.0.2@0000fde800000001/pre`): two VRFs may each have a neighbor at
-one address, and each has tables of its own. A
+one address, and each has tables of its own. So has the Loc-RIB of a VRF
+(`loc_rib@0000fde800000001`), next to the default instance's. A
 path with an identifier is a route of its own, written `prefix#id` in the
 summary. The tables of a connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
@@ -440,20 +441,27 @@ def stats_words(data):
 def peer_of(body):
     """Whose RIBs a per-peer header speaks of: `loc_rib`, or the address
     of the neighbor — with `@` and the distinguisher after it when the
-    header has one: the neighbor of a VRF, which may have the address of
-    another VRF's."""
-    if body[0] == 3:
-        return "loc_rib"
-    address = str(per_peer(body)[0][0]).split("=", 1)[1]
+    header has one: the Loc-RIB of a VRF, or the neighbor of one, which
+    may have the address of another VRF's."""
     distinguisher = body[2:10]
-    return f"{address}@{distinguisher.hex()}" if any(distinguisher) else address
+    instance = f"@{distinguisher.hex()}" if any(distinguisher) else ""
+    if body[0] == 3:
+        return f"loc_rib{instance}"
+    address = str(per_peer(body)[0][0]).split("=", 1)[1]
+    return f"{address}{instance}"
+
+
+def is_loc_rib(peer):
+    """Whether `peer`, as peer_of names it, is the Loc-RIB of an
+    instance: one table, where a neighbor has two."""
+    return peer.split("@", 1)[0] == "loc_rib"
 
 
 def table_of(body):
-    """The name of the table a Route Monitoring message speaks of: the
+    """The name of the table a Route Monitoring message speaks of: a
     Loc-RIB, or one of the two RIBs of a neighbor."""
     peer = peer_of(body)
-    if peer == "loc_rib":
+    if is_loc_rib(peer):
         return peer
     return f"{peer}/post" if body[1] & 0x40 else f"{peer}/pre"
 
@@ -647,7 +655,7 @@ class Station:
             self.add_path[(conn_id, peer)] = add_path
             if self.reports.pop((conn_id, peer), None) is not None:
                 self.write_reports()
-            names = [peer] if peer == "loc_rib" else [f"{peer}/pre", f"{peer}/post"]
+            names = [peer] if is_loc_rib(peer) else [f"{peer}/pre", f"{peer}/post"]
             dropped = [self.tables.pop((conn_id, name), None) for name in names]
             if all(table is None for table in dropped):
                 return

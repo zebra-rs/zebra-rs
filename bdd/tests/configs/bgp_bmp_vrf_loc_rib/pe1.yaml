@@ -1,0 +1,140 @@
+# pe1: four VRFs, and a BMP station on h1 that is shown the Loc-RIB of
+# IPv4 unicast and is sent Statistics Reports every second.
+#
+# Every VRF reports to the station, so the station is shown the Loc-RIB
+# of each next to the default instance's, each as a peer of type 3 of
+# its own:
+#
+#   vrf-a  rd 65000:1  a CE, a connected route, an inbound policy; it
+#                      exports what it has with route target 65000:100
+#   vrf-b  no rd       a CE at the same address: told apart by the
+#                      number of its kernel table
+#   vrf-c  rd 65000:3  no CE: everything in it is imported from vrf-a.
+#                      It has a router-id of its own, 10.0.0.3
+#   vrf-z  rd 0:0      a zero distinguisher says the default instance,
+#                      so this one's Loc-RIB is not sent
+#
+# Inbound policy on vrf-a's CE denies 10.11.2.0/24 and puts AS 65099 in
+# front of the path of 10.11.3.0/24. The default instance originates
+# 10.100.0.0/24, which is in no VRF.
+vrf:
+- name: vrf-a
+  ipv4:
+    route-target:
+      export:
+      - 65000:100
+- name: vrf-b
+- name: vrf-c
+  ipv4:
+    route-target:
+      import:
+      - 65000:100
+- name: vrf-z
+interface:
+- if-name: lo
+  ipv4:
+    address: 1.1.1.1/32
+- if-name: ce1
+  vrf: vrf-a
+  ipv4:
+    address: 10.1.0.1/30
+- if-name: ce2
+  vrf: vrf-b
+  ipv4:
+    address: 10.1.0.1/30
+- if-name: h1
+  ipv4:
+    address: 192.168.50.1/24
+prefix-set:
+- name: CE1-DENIED
+  prefixes:
+  - prefix: 10.11.2.0/24
+- name: CE1-PREPENDED
+  prefixes:
+  - prefix: 10.11.3.0/24
+policy:
+- name: FROM-CE1
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: CE1-DENIED
+  - number: 20
+    action: permit
+    match:
+      prefix-set: CE1-PREPENDED
+    set:
+      as-path-prepend:
+        asn: 65099
+  - number: 30
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 1.1.1.1
+    # The sysName of the Initiation.
+    hostname: pe1
+    tracing:
+      bmp: null
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.100.0.0/24
+    bmp:
+      target:
+      # The monitoring station on h1. One second between attempts: the
+      # station starts after the routers have converged, and is dialed
+      # again soon after it closes.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 1
+        afi-safi:
+        - name: ipv4
+          loc-rib: null
+    vrf:
+    - name: vrf-a
+      rd: 65000:1
+      bmp:
+        target:
+        - name: c1
+      afi-safi:
+        ipv4:
+          redistribute:
+            connected: {}
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv4
+          enabled: true
+          policy:
+            in: FROM-CE1
+    - name: vrf-b
+      bmp:
+        target:
+        - name: c1
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65002
+        afi-safi:
+        - name: ipv4
+          enabled: true
+    - name: vrf-c
+      rd: 65000:3
+      router-id: 10.0.0.3
+      bmp:
+        target:
+        - name: c1
+    - name: vrf-z
+      rd: 0:0
+      bmp:
+        target:
+        - name: c1
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.99.0.0/24
