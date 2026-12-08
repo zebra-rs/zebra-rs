@@ -1,0 +1,23 @@
+# q1 with its priority on the LAN raised above q2's 100, applied to the
+# running q1: q1 becomes the DIS, q2 stops being it and purges its
+# pseudonode LSP. Only the priority differs from q1.yaml.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.92.1/32
+- if-name: q1-q2
+  ipv4:
+    address: 192.168.92.1/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0001.00
+    hostname: q1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: q1-q2
+      priority: 200
+      ipv4:
+        enabled: true

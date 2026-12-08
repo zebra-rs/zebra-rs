@@ -1,0 +1,23 @@
+# q3 — the other end of the row; LSPs and purges are sent from its
+# namespace. It is the DIS of the LAN it shares with q2, so that q2 has
+# one pseudonode LSP and no other.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.92.3/32
+- if-name: q3-q2
+  ipv4:
+    address: 192.168.91.3/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0003.00
+    hostname: q3
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: q3-q2
+      priority: 100
+      ipv4:
+        enabled: true
