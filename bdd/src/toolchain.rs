@@ -152,6 +152,125 @@ pub fn cradle_bin() -> &'static Path {
     })
 }
 
+/// Where the fd.io packages install VPP; `vppctl` sits beside it.
+const PACKAGED_VPP: &str = "/usr/bin/vpp";
+
+/// The fd.io VPP a feature runs as the data plane of a router namespace
+/// (`bdd::vpp`).
+///
+/// VPP is no part of zebra-rs and is not staged. Like the cradle engine it
+/// is found through the invoking environment:
+///
+///   - `$ZEBRA_VPP_BIN`: the `vpp` binary, otherwise the packaged
+///     `/usr/bin/vpp`. `vppctl` is taken from the same directory, so that a
+///     build tree's CLI talks to that build tree's VPP.
+///   - `$ZEBRA_VPP_PLUGIN_PATH`: the plugin directory, for a VPP that is not
+///     installed where it was configured to look (a build tree again).
+///     Unset, VPP looks where it does by default.
+///
+/// Neither variable has to survive `sudo`, which resets the environment:
+/// the harness reads them itself, as the invoking user, and hands root an
+/// absolute path to run and a plugin path written into the startup
+/// configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Vpp {
+    pub bin: PathBuf,
+    pub ctl: PathBuf,
+    pub plugin_path: Option<PathBuf>,
+}
+
+impl Vpp {
+    /// From the two variables' values. A relative path is taken from the
+    /// directory the harness runs in: root is handed the absolute one.
+    fn from_env(bin: Option<&str>, plugin_path: Option<&str>) -> Self {
+        fn set(raw: Option<&str>) -> Option<&str> {
+            raw.map(str::trim).filter(|raw| !raw.is_empty())
+        }
+        let absolute = |raw: &str| {
+            let path = PathBuf::from(raw);
+            std::path::absolute(&path).unwrap_or(path)
+        };
+        let bin = absolute(set(bin).unwrap_or(PACKAGED_VPP));
+        let ctl = bin.with_file_name("vppctl");
+        Vpp {
+            bin,
+            ctl,
+            plugin_path: set(plugin_path).map(absolute),
+        }
+    }
+
+    /// What stands in the way of running this VPP, if anything does.
+    fn problem(&self) -> Option<String> {
+        for (path, what) in [(&self.bin, "vpp"), (&self.ctl, "vppctl")] {
+            if !path.is_file() {
+                return Some(format!("no {what} at {}", path.display()));
+            }
+        }
+        let dir = self.plugin_path.as_ref()?;
+        if !dir.is_dir() {
+            return Some(format!(
+                "ZEBRA_VPP_PLUGIN_PATH is {}, which is not a directory",
+                dir.display()
+            ));
+        }
+        // The startup configuration is a list of words.
+        if dir.to_string_lossy().contains(char::is_whitespace) {
+            return Some(format!(
+                "ZEBRA_VPP_PLUGIN_PATH is {:?}, and the startup configuration of VPP \
+                 cannot name a path with white space in it",
+                dir.display()
+            ));
+        }
+        None
+    }
+
+    /// Why this VPP cannot be run, in words that name the variables to set.
+    ///
+    /// Asked before anything is started: a `vpp` that is not there would
+    /// otherwise show as a CLI socket that never appears, which reads as a
+    /// VPP that is slow to start.
+    pub fn check(&self) -> Result<(), String> {
+        match self.problem() {
+            None => Ok(()),
+            Some(problem) => Err(format!(
+                "VPP is not available: {problem}. Install VPP with its linux-cp, linux-nl \
+                 and memif plugins, or set ZEBRA_VPP_BIN to the `vpp` binary of a build \
+                 (`vppctl` is taken from the same directory) and ZEBRA_VPP_PLUGIN_PATH to \
+                 its plugin directory"
+            )),
+        }
+    }
+
+    /// The run header's VPP line.
+    fn line(&self) -> String {
+        match self.problem() {
+            None => format!(
+                "vpp: {} (plugins: {})",
+                self.bin.display(),
+                match &self.plugin_path {
+                    Some(dir) => dir.display().to_string(),
+                    None => "the default path of VPP".to_string(),
+                }
+            ),
+            Some(problem) => format!(
+                "vpp: {problem} — the features tagged @vpp cannot run \
+                 (ZEBRA_VPP_BIN, ZEBRA_VPP_PLUGIN_PATH)"
+            ),
+        }
+    }
+}
+
+/// The VPP of this run. Resolved once per process.
+pub fn vpp() -> &'static Vpp {
+    static VPP: OnceLock<Vpp> = OnceLock::new();
+    VPP.get_or_init(|| {
+        Vpp::from_env(
+            std::env::var("ZEBRA_VPP_BIN").ok().as_deref(),
+            std::env::var("ZEBRA_VPP_PLUGIN_PATH").ok().as_deref(),
+        )
+    })
+}
+
 /// Description of the resolved toolchain, printed in the run header. A run
 /// that fails for a stale-binary reason should be able to prove it from its
 /// own log.
@@ -177,8 +296,9 @@ pub fn describe() -> String {
         .filter(|out| out.status.success())
         .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
     format!(
-        "{zebra}\n{}",
-        cradle_line(bin, version.as_deref(), CRADLE_PIN.trim())
+        "{zebra}\n{}\n{}",
+        cradle_line(bin, version.as_deref(), CRADLE_PIN.trim()),
+        vpp().line()
     )
 }
 
@@ -239,6 +359,83 @@ mod tests {
             !pin.is_empty() && pin.split('.').all(|n| n.parse::<u32>().is_ok()),
             "cradle-version should hold X.Y.Z, got {pin:?}"
         );
+    }
+
+    #[test]
+    fn vpp_defaults_to_the_packaged_binary_and_its_vppctl() {
+        for unset in [None, Some(""), Some("  ")] {
+            let vpp = Vpp::from_env(unset, unset);
+            assert_eq!(vpp.bin, PathBuf::from("/usr/bin/vpp"));
+            assert_eq!(vpp.ctl, PathBuf::from("/usr/bin/vppctl"));
+            assert_eq!(vpp.plugin_path, None);
+        }
+    }
+
+    #[test]
+    fn vppctl_is_taken_from_the_directory_of_vpp() {
+        let vpp = Vpp::from_env(Some("/b/vpp/bin/vpp"), Some("/b/vpp/lib/vpp_plugins"));
+        assert_eq!(vpp.bin, PathBuf::from("/b/vpp/bin/vpp"));
+        assert_eq!(vpp.ctl, PathBuf::from("/b/vpp/bin/vppctl"));
+        assert_eq!(
+            vpp.plugin_path,
+            Some(PathBuf::from("/b/vpp/lib/vpp_plugins"))
+        );
+    }
+
+    #[test]
+    fn a_relative_vpp_path_is_made_absolute() {
+        let vpp = Vpp::from_env(Some("build/bin/vpp"), Some("build/plugins"));
+        assert!(vpp.bin.is_absolute(), "{:?}", vpp.bin);
+        assert!(vpp.bin.ends_with("build/bin/vpp"), "{:?}", vpp.bin);
+        assert!(vpp.ctl.ends_with("build/bin/vppctl"), "{:?}", vpp.ctl);
+        assert!(vpp.plugin_path.unwrap().is_absolute());
+    }
+
+    #[test]
+    fn a_vpp_that_is_not_there_is_refused_by_the_name_of_its_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("vpp");
+        let raw = bin.to_str().unwrap();
+
+        // Neither binary.
+        let err = Vpp::from_env(Some(raw), None).check().unwrap_err();
+        assert!(err.contains("ZEBRA_VPP_BIN"), "{err}");
+        assert!(err.contains(&format!("no vpp at {raw}")), "{err}");
+        let line = Vpp::from_env(Some(raw), None).line();
+        assert!(
+            line.starts_with(&format!("vpp: no vpp at {raw} — ")),
+            "{line}"
+        );
+
+        // `vpp` without the `vppctl` that goes with it.
+        std::fs::write(&bin, "").unwrap();
+        let err = Vpp::from_env(Some(raw), None).check().unwrap_err();
+        assert!(err.contains("no vppctl at"), "{err}");
+
+        // Both, and a plugin directory that is one.
+        std::fs::write(dir.path().join("vppctl"), "").unwrap();
+        assert_eq!(Vpp::from_env(Some(raw), None).check(), Ok(()));
+        let plugins = dir.path().to_str().unwrap();
+        assert_eq!(Vpp::from_env(Some(raw), Some(plugins)).check(), Ok(()));
+        assert!(
+            Vpp::from_env(Some(raw), Some(plugins))
+                .line()
+                .contains(plugins)
+        );
+
+        // A plugin directory that is not there, or that the startup
+        // configuration cannot spell.
+        let missing = dir.path().join("plugins");
+        let err = Vpp::from_env(Some(raw), missing.to_str())
+            .check()
+            .unwrap_err();
+        assert!(err.contains("ZEBRA_VPP_PLUGIN_PATH"), "{err}");
+        let spaced = dir.path().join("vpp plugins");
+        std::fs::create_dir(&spaced).unwrap();
+        let err = Vpp::from_env(Some(raw), spaced.to_str())
+            .check()
+            .unwrap_err();
+        assert!(err.contains("white space"), "{err}");
     }
 
     #[test]

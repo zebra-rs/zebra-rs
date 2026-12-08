@@ -1,0 +1,163 @@
+# vpp-lab — zebra-rs as the control plane of stock VPP
+
+The manual lab of Phase 0 of `docs/design/vpp-zebra-rs-plan.md`: two VPP
+routers, each with an unmodified zebra-rs that installs its routes in the
+kernel, and a host behind each. Nothing of the cradle contract is involved.
+VPP's own plugins do the work:
+
+- **linux-cp** makes a Linux tap for a VPP interface and hands the tap what
+  VPP does not forward itself: packets to the router's own addresses, OSPF,
+  BGP, and IS-IS once OSI is enabled.
+- **linux-nl** listens to netlink in the namespace of the taps and mirrors
+  link state, addresses, neighbours and routes into VPP.
+
+The regression distilled from it is the `@vpp_baseline` BDD feature.
+
+```
+ vl-h1                  vl-r1                              vl-r2                  vl-h2
+ eth0 ───── tap ───── e1  [VPP]  e0 ───── memif ───── e0  [VPP]  e1 ───── tap ───── eth0
+ 10.0.1.2/24      10.0.1.1     10.0.12.1/30      10.0.12.2     10.0.2.1      10.0.2.2/24
+ 2001:db8:1::2    ::1          2001:db8:12::1    ::2           ::1           2001:db8:2::2
+                  loop0 192.168.1.1/32                loop0 192.168.1.2/32
+                        2001:db8::1/128                     2001:db8::2/128
+```
+
+A router is one network namespace that holds one VPP, the taps linux-cp
+creates for it (`e0`, `e1`, `loop0`) and one zebra-rs. zebra-rs sees only the
+taps: it assigns the addresses, linux-nl copies them to the VPP interfaces.
+
+| Protocol | Runs over | Carries |
+|---|---|---|
+| IS-IS (level 2, point-to-point) | `e0` | `loop0` of both families, the IPv6 subnet of the host |
+| OSPFv2 (point-to-point) | `e0` | `loop0` |
+| iBGP, AS 65000, between the `loop0` addresses | `e0` | the IPv4 subnet of the host |
+
+## Running it
+
+VPP needs these plugins: `linux_cp`, `linux_nl`, `memif`, `tap`, `ping`, and
+for IS-IS `osi` and `ppp`. `lcp osi-proto` needs VPP 26.06 or later.
+
+```
+sudo VPP_BIN=/path/to/vpp \
+     VPP_PLUGIN_PATH=/path/to/vpp_plugins \
+     ZEBRA_BIN=/path/to/zebra-rs \
+     ZEBRA_YANG=/path/to/zebra-rs/yang \
+     ./setup-topo.sh
+...
+sudo ./teardown-topo.sh
+```
+
+`VPP_PLUGIN_PATH` and `ZEBRA_YANG` are only needed for binaries that are not
+installed. `vppctl` is taken from the directory of `VPP_BIN`. Sockets, logs
+and pid files are under `/run/vpp-lab/<router>/`.
+
+```
+# zebra-rs
+sudo ip netns exec vl-r1 vtyctl show "show isis neighbor"
+sudo ip netns exec vl-r1 vtyctl show "show ospf neighbor"
+sudo ip netns exec vl-r1 vtyctl show "show bgp summary"
+
+# what the kernel got and what linux-nl made of it in VPP
+sudo ip -n vl-r1 route
+sudo vppctl -s /run/vpp-lab/r1/cli.sock show ip fib 10.0.2.0/24
+sudo vppctl -s /run/vpp-lab/r1/cli.sock show lcp
+sudo vppctl -s /run/vpp-lab/r1/cli.sock show interface address
+
+# through VPP
+sudo ip netns exec vl-h1 ping 10.0.2.2
+sudo ip netns exec vl-h1 ping 2001:db8:2::2
+sudo ip netns exec vl-h1 ping 192.168.1.2
+```
+
+## What the VPP configuration has to say
+
+`setup-topo.sh` writes it; these are the lines that are there for a reason.
+
+- `plugin ppp_plugin.so { enable }` next to `osi_plugin.so`: the osi plugin
+  does not start without ppp.
+- `lcp osi-proto enable 0x83`: without it VPP drops IS-IS frames and no hello
+  reaches the tap.
+- `buffers { ... page-size default }`: a VPP that runs as root otherwise
+  raises the hugepage count of the host for its buffers and leaves it raised
+  when it exits.
+- `unix { poll-sleep-usec 100 }`: a VPP polls, so without it each one keeps a
+  core at 100%.
+- `api-segment { prefix ... }`, `runtime-dir`, and the socket paths: unique
+  for each VPP. VPP releases that still keep their binary API in shared
+  memory name files in `/dev/shm` after the prefix, and `teardown-topo.sh`
+  removes those; VPP master, which this was run on, makes none.
+- `linux-cp { lcp-sync lcp-auto-subint }`: what is done to a VPP interface
+  (state, addresses, a sub-interface) is done to its tap as well.
+
+## Findings (2026-12-08, VPP master, debug build)
+
+What worked:
+
+- IS-IS, OSPFv2 and BGP come up over the taps, and zebra-rs needs no change
+  for it. (For iBGP between the `loop0` addresses it needed one to
+  forward: see below.)
+- The routes zebra-rs installs in the kernel are in VPP's FIB a moment
+  later, under the source `lcp-rt-dynamic`.
+- `h1 -> h2` forwards over IPv4 (the BGP route) and IPv6 (the IS-IS route),
+  and `h1` reaches the `loop0` addresses of `r2`. The first packet to a new
+  destination is lost while VPP resolves the neighbour.
+- Transit does not touch the kernel of a router: `e1` of `vl-r1` counted no
+  packet while 20 pings crossed, and an echo request traces in `r2` as
+  `memif-input -> ethernet-input -> ip4-input -> ip4-lookup -> ip4-rewrite
+  -> tap1-output -> tap1-tx`.
+
+What did not, and was fixed in zebra-rs:
+
+- **iBGP between the `loop0` addresses did not forward.** The next hop of
+  such a route is the far `loop0`, on no link of the router. zebra-rs
+  installed `10.0.2.0/24 via 192.168.1.2 dev e0 onlink`: the BGP next hop
+  itself, as if it were on the link, with only the interface taken from
+  the route that resolves it. Between two Linux routers one hop apart that
+  works, because Linux answers an ARP request for any address it has, on
+  any interface. VPP answers only for an address of the interface the
+  request came in on (`arp-reply: RX interface is unnumbered to different
+  subnet`), so the adjacency never resolved and the packets were dropped.
+  Past the first hop it did not forward between Linux routers either: the
+  far router never sees the request.
+
+  The RIB now installs a BGP route with the attached next hop its next hop
+  resolves to, `10.0.2.0/24 via 10.0.12.2 dev e0`, and the lab peers
+  between the `loop0` addresses. `show ip route` names both:
+
+  ```
+  B  *> 10.0.2.0/24 [200/0] via 192.168.1.2 (recursive), 00:00:12
+                            via 10.0.12.2, e0
+  ```
+
+  The `@bgp_recursive_nexthop` BDD feature has the kernel-only case with
+  the next hop two hops away, an IGP reroute and a link failure.
+
+How Linux and VPP stay in step, with linux-nl and without it. "Yes" means
+that the change reaches the other side:
+
+| Done in Linux, in the namespace of the taps | with linux-nl | without |
+|---|---|---|
+| `ip link set e1 up` / `down` | yes | no, VPP keeps its state |
+| `ip addr add` on a tap | yes | no, and VPP then does not accept IP on the interface |
+| `ip link set e1 mtu` | yes | not tried |
+| a VLAN device on a tap | yes: sub-interface, pair and address | no, tagged traffic is dropped |
+| `ip route add` | yes | no |
+
+| Done in VPP (`lcp-sync`, `lcp-auto-subint`) | with or without linux-nl |
+|---|---|
+| `set interface state` | yes |
+| `set interface ip address` | yes |
+| `create sub-interfaces` | yes: the VLAN device appears on the tap |
+
+linux-nl has no switch for one kind of object: it mirrors links, addresses,
+neighbours and routes, or it is not loaded.
+
+Seen and not looked into:
+
+- linux-nl prints `ip6_add_del_interface_address: failed to add X which
+  conflicts with X` when the addresses of zebra-rs are mirrored, and
+  `lcp_netlink_del_link: Unable to del link e0.100: -31` when a VLAN device
+  is deleted in Linux. Neither changes what is forwarded.
+- A VLAN device made in Linux takes about a second and a half to be up as a
+  VPP sub-interface.
+- `vppctl` exits 0 when VPP refuses a command; the refusal is in the text.
