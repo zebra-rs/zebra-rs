@@ -9,7 +9,8 @@ Feature: Deleting a VRF takes its routes out of the kernel
   the next VRF given that table id would inherit it. So zebra-rs
   withdraws what it installed in a VRF's table before the VRF goes:
   when the VRF is deleted, and when zebra-rs stops and takes the VRF
-  devices it created with it.
+  devices it created with it. It stops that way at SIGINT and at
+  SIGTERM, and at the two together, which is how systemd stops it.
 
   Table ids are handed out lowest first, so the VRF created after the
   only one is deleted gets the id that one had: 1.
@@ -70,8 +71,8 @@ Feature: Deleting a VRF takes its routes out of the kernel
 
   Scenario: Stopping zebra-rs takes the VRF it created, and its routes
     Given the test topology exists
-    # Stopped as systemd stops it (SIGINT), zebra-rs deletes the VRF
-    # devices it created. Nothing would take the discard routes over
+    # Stopped by SIGINT, zebra-rs deletes the VRF devices it
+    # created. Nothing would take the discard routes over
     # after a restart, when the table id may be another VRF's: they go
     # as well.
     When I execute "tests/scripts/sigint_pidfile.sh /tmp/vrf_delete_routes_r.pid" in namespace "r"
@@ -84,6 +85,27 @@ Feature: Deleting a VRF takes its routes out of the kernel
     Then command "ip -br link show" in namespace "r" should eventually contain "red"
     And command "ip route show table all" in namespace "r" should not contain "10.9.9.0/24"
     And command "ip -6 route show table all" in namespace "r" should not contain "2001:db8:dead::/48"
+
+  Scenario: Stopped by SIGTERM, zebra-rs takes its VRF as well
+    Given the test topology exists
+    # SIGTERM is what a plain `kill` sends, and a container runtime.
+    # VRF red is this daemon's own: it goes with it.
+    When I execute "tests/scripts/signal_pidfile.sh /tmp/vrf_delete_routes_r.pid TERM" in namespace "r"
+    Then command "ip -br link show" in namespace "r" should eventually not contain "red"
+
+  Scenario: zebra-rs runs again, with VRF red
+    Given the test topology exists
+    When I start zebra-rs in namespace "r"
+    And I apply config "r_red.yaml" to namespace "r"
+    Then command "ip -d link show red" in namespace "r" should eventually contain "vrf table 1 "
+
+  Scenario: Stopped by systemd, SIGINT with SIGTERM right behind it
+    Given the test topology exists
+    # `systemctl stop zebra-rs` runs the unit's `ExecStop=/bin/kill -INT`
+    # and sends its own SIGTERM as soon as that command has returned.
+    # The second signal does not cut short what the first one began.
+    When I execute "tests/scripts/signal_pidfile.sh /tmp/vrf_delete_routes_r.pid INT TERM" in namespace "r"
+    Then command "ip -br link show" in namespace "r" should eventually not contain "red"
 
   Scenario: Teardown topology
     Given the test topology exists
