@@ -119,6 +119,20 @@ The engine binary ships as the `cradle-rs` Debian package (a `recommends` of
 the zebra-rs package); zebra-rs finds it at `/usr/bin/cradle` and needs no
 further configuration.
 
+An **external** engine (`system cradle enabled` without `system ebpf`) is
+never started or stopped by zebra-rs. zebra-rs probes its endpoint every
+second instead. When the engine starts answering, its ports are attached and
+the programmed FIB state is replayed into it, as after a managed respawn;
+when it stops answering, zebra-rs keeps probing until it is back. An engine
+that reports an instance id (a `GetStats` entry named `engine_start_time`)
+is also caught restarting between two probes; one that does not is noticed
+only when a probe goes unanswered. `show ebpf` shows the state:
+
+```
+  Engine:          external (probed for liveness; never spawned), up 42s
+  Engine:          down (external engine not answering; probing, never spawned), for 12s
+```
+
 ## `show ebpf`
 
 The data-plane status — switches, engine state (pid, uptime, restart count),
