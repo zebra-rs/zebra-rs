@@ -21,6 +21,7 @@ VPPCTL=${VPPCTL:-$(dirname "$VPP_BIN")/vppctl}
 VPP_PLUGIN_PATH=${VPP_PLUGIN_PATH:-}      # empty: where VPP looks by default
 ZEBRA_BIN=${ZEBRA_BIN:-/usr/bin/zebra-rs}
 ZEBRA_YANG=${ZEBRA_YANG:-}                # empty: where zebra-rs looks by default
+VPP_EXTRA_CONF=${VPP_EXTRA_CONF:-}        # more startup.conf, e.g. 'linux-nl { no-route-sync }'
 RUN=${VPP_LAB_RUN:-/run/vpp-lab}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
@@ -59,6 +60,7 @@ plugins {
   plugin ping_plugin.so { enable }
 }
 linux-cp { lcp-sync lcp-auto-subint }
+$VPP_EXTRA_CONF
 CONF
     ip netns exec "vl-$name" "$VPP_BIN" -c "$dir/startup.conf" > "$dir/vpp.out" 2>&1 &
     echo $! > "$dir/vpp.pid"
