@@ -13,7 +13,7 @@
 //! address, under a TCP-AO key (RFC 5925), each if there is one.
 
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::time::Duration;
 
@@ -90,9 +90,11 @@ pub enum ConnEvent {
     /// ended.
     Lost(String),
     /// The connection could not be attempted, and nothing went to the
-    /// cache: the socket could not be made as the [`Dial`] says, or the
+    /// cache: the socket could not be made as the [`Dial`] says, the
     /// kernel refused the connect call itself, as it does with no route
-    /// to the cache or no address to send from. The task has ended.
+    /// to the cache or no address to send from, or the only address it
+    /// had to send from was a link-local one ([`link_local_alone`]).
+    /// The task has ended.
     Undialed(String),
 }
 
@@ -180,8 +182,67 @@ fn socket(ctx: &ProtoContext, dial: &Dial) -> Result<TcpSocket, String> {
     Ok(socket)
 }
 
+/// The link-local address a connection to `dial` would be made from,
+/// when `local`, the address the kernel chose for it, is one and the
+/// cache is not on the link-local scope itself.
+///
+/// The kernel takes a link-local address for such a cache when the
+/// interface has no other it can use, and that is so in the second or
+/// two after an address is configured, while it is still being checked
+/// for a duplicate: the route of its prefix is there, the address is
+/// not ready, and the link-local one, older, is. A router that
+/// configures an interface and a cache in one commit (at every start)
+/// dials inside that time.
+///
+/// Such a connection is not one to make. A cache beyond a gateway is
+/// never heard from, since nothing forwards a packet from a link-local
+/// address or routes an answer to one, and the attempt would cost the
+/// connect timeout and then the Retry interval, ten minutes at first. A
+/// cache on the link itself answers, and the session then stays on an
+/// address that is not the one the interface was given.
+///
+/// A `source-address` is the operator's choice and is left alone.
+fn link_local_alone(dial: &Dial, local: SocketAddr) -> Option<Ipv6Addr> {
+    let (SocketAddr::V6(remote), SocketAddr::V6(local)) = (dial.remote, local) else {
+        return None;
+    };
+    (dial.source.is_none()
+        && !remote.ip().is_unicast_link_local()
+        && local.ip().is_unicast_link_local())
+    .then_some(*local.ip())
+}
+
+/// The address the kernel would make a connection to `dial` from, found
+/// without sending anything: a UDP socket of the same VRF is connected
+/// to the cache, which is the route lookup and the choice of a source
+/// address a TCP connect starts with, and nothing on the wire.
+///
+/// Only where [`link_local_alone`] has something to say: `None` for a
+/// cache at an IPv4 address and with a `source-address`. `None` also
+/// when the kernel has no answer (no route, no address at all); the
+/// connect call that follows says so itself.
+fn source_toward(ctx: &ProtoContext, dial: &Dial) -> Option<SocketAddr> {
+    if dial.source.is_some() || dial.remote.is_ipv4() {
+        return None;
+    }
+    let probe = ctx.udp_socket_unbound(socket2::Domain::IPV6).ok()?;
+    probe.connect(&dial.remote.into()).ok()?;
+    probe.local_addr().ok()?.as_socket()
+}
+
+/// What a cache is told of when the only address to reach it from is a
+/// link-local one.
+fn link_local_only(local: Ipv6Addr) -> String {
+    format!("connect failed: no address to send from but the link-local {local}")
+}
+
 async fn connect(ctx: &ProtoContext, dial: &Dial) -> Result<TcpStream, Unopened> {
     let failed = |why: &dyn std::fmt::Display| format!("connect failed: {why}");
+    // Asked before a SYN is sent: is there an address to make the
+    // connection from?
+    if let Some(local) = source_toward(ctx, dial).and_then(|local| link_local_alone(dial, local)) {
+        return Err(Unopened::Undialed(link_local_only(local)));
+    }
     let socket = socket(ctx, dial).map_err(|why| Unopened::Undialed(failed(&why)))?;
     // The connect call itself, which on this non-blocking socket starts
     // the connection and returns. What the kernel refuses here it
@@ -192,6 +253,16 @@ async fn connect(ctx: &ProtoContext, dial: &Dial) -> Result<TcpStream, Unopened>
         Ok(()) => {}
         Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
         Err(e) => return Err(Unopened::Undialed(failed(&e))),
+    }
+    // The address the connection is made from is the socket's now. It
+    // is the one that was asked for above unless the interface lost its
+    // address in between, and then this connection is given up as well.
+    // Its SYN has gone out: a cache on the link may see a connection
+    // opened and closed with nothing in it.
+    if let Ok(local) = socket.local_addr()
+        && let Some(local) = link_local_alone(dial, local)
+    {
+        return Err(Unopened::Undialed(link_local_only(local)));
     }
     // From here on the attempt is made: what fails, fails on the way to
     // the cache or at it.
@@ -650,6 +721,73 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A link-local address is no address to make a connection from,
+    /// unless the cache is link-local too or the operator said so.
+    #[test]
+    fn a_link_local_address_is_not_one_to_reach_a_cache_from() {
+        let at = |a: &str| -> SocketAddr { a.parse().unwrap() };
+        let cache = to(at("[2001:db8:10::10]:323"));
+        let link_local: Ipv6Addr = "fe80::78fc:87ff:feae:7f02".parse().unwrap();
+        let chosen = at("[fe80::78fc:87ff:feae:7f02]:40000");
+
+        // The address of the interface is not ready, and the kernel
+        // took the link-local one.
+        assert_eq!(link_local_alone(&cache, chosen), Some(link_local));
+        // The interface's own address, and one that is not global.
+        assert_eq!(link_local_alone(&cache, at("[2001:db8:10::1]:40000")), None);
+        assert_eq!(link_local_alone(&cache, at("[fd00::1]:40000")), None);
+        // The whole of fe80::/10 is link-local, and nothing next to it.
+        assert!(link_local_alone(&cache, at("[febf::1]:40000")).is_some());
+        assert_eq!(link_local_alone(&cache, at("[fec0::1]:40000")), None);
+
+        // A cache that is link-local is reached from such an address.
+        let neighbour = to(at("[fe80::10]:323"));
+        assert_eq!(link_local_alone(&neighbour, chosen), None);
+        // An address the operator configured is the operator's.
+        let configured = Dial {
+            source: Some(IpAddr::V6(link_local)),
+            ..to(at("[2001:db8:10::10]:323"))
+        };
+        assert_eq!(link_local_alone(&configured, chosen), None);
+        // IPv4 has no such address of its own.
+        let v4 = to(at("192.0.2.1:323"));
+        assert_eq!(link_local_alone(&v4, at("169.254.1.1:40000")), None);
+    }
+
+    /// The address a connection would be made from is asked for where
+    /// a link-local one can be the answer, and asking sends nothing: no
+    /// socket is listening at the port asked about, and a connection is
+    /// made to that address all the same afterwards.
+    #[tokio::test]
+    async fn the_address_to_send_from_is_asked_for_without_sending() {
+        let ctx = ProtoContext::default_table(parked_rib());
+        let at = |a: &str| -> SocketAddr { a.parse().unwrap() };
+        // Not for IPv4, and not where the operator chose the address.
+        assert_eq!(source_toward(&ctx, &to(at("127.0.0.1:323"))), None);
+        let configured = Dial {
+            source: Some("::1".parse().unwrap()),
+            ..to(at("[::1]:323"))
+        };
+        assert_eq!(source_toward(&ctx, &configured), None);
+
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("no IPv6 on this host: not tested");
+            return;
+        };
+        let remote = listener.local_addr().unwrap();
+        let from = source_toward(&ctx, &to(remote)).expect("a way to ::1");
+        assert_eq!(from.ip(), "::1".parse::<IpAddr>().unwrap());
+        // The loopback address is not a link-local one.
+        assert_eq!(link_local_alone(&to(remote), from), None);
+
+        // Nothing has come to the listener, and the connection is made.
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let _tx = tcp(parked_rib())(7, to(remote), events);
+        let (_cache, from) = in_time(listener.accept()).await.unwrap();
+        assert_eq!(from.ip(), "::1".parse::<IpAddr>().unwrap());
+        assert!(matches!(next(&mut rx).await, (7, ConnEvent::Open)));
     }
 
     /// The socket is of the family of the cache's address.

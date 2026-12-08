@@ -27,6 +27,13 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
   here sets `retry-interval`, so the scenarios that follow such a refusal
   pass only by the five seconds.
 
+  Nor is a connection the kernel would make from a link-local address
+  to a cache that is not link-local. It does while the interface's own
+  address is still checked for a duplicate: the route is there, that
+  address is not ready, the link-local one is. The router's side of the
+  link checks for nine seconds here, so the second attempt falls inside
+  that time on every run.
+
   The caches are tests/scripts/rtr_cache.py on h1. rtr2 is started with a
   TCP-AO key: its kernel drops what comes from 10.0.10.0/24 without that
   key, and the cache logs nothing of it.
@@ -66,11 +73,10 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     When I create namespace "z1"
     And I create namespace "h1"
     And I connect namespace "z1" interface "h1" to namespace "h1" interface "z1"
-    # No duplicate address detection on the router's side: an address is
-    # one to send from as soon as it is configured. With it, a connection
-    # made in the second the detection takes is sent from the link-local
-    # address, the only one that is ready, and stays there.
-    And I execute "sysctl -q -w net.ipv6.conf.h1.accept_dad=0" in namespace "z1"
+    # Duplicate address detection on the router's side takes eight to
+    # nine seconds, not one to two: an attempt made five seconds after
+    # the address is configured finds it not ready.
+    And I execute "sysctl -q -w net.ipv6.conf.h1.dad_transmits=8" in namespace "z1"
     And I add address "10.0.10.10/24" to interface "z1" in namespace "h1"
     And I add address "2001:db8:10::10/64" to interface "z1" in namespace "h1"
     And I execute "cp tests/configs/bgp_rpki_rtr_vrf/c1-a.vrps /tmp/bgp_rpki_rtr_vrf.c1.vrps" in namespace "h1"
@@ -149,16 +155,30 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     And show command "show rpki table" in namespace "z1" should contain "10.1.1.0/24"
 
   # The IPv6 cache of the same VRF, from the address the VRF's
-  # interface was given.
+  # interface was given. That address was configured with the cache and
+  # is checked for a duplicate for eight seconds. The attempt of the
+  # fifth second has a route and the interface's link-local address to
+  # go from, and is not made; the next one goes from the address the
+  # interface was given. A connection from the link-local address would
+  # have been taken by this cache, which is on the link, and would be
+  # `conn=1` in its log.
   Scenario: A cache at an IPv6 address is reached through the VRF
     Given the test topology exists
-    Then show command "show rpki cache rtr3" in namespace "z1" should eventually contain "State: synced"
+    Then show command "show rpki cache rtr3" in namespace "z1" should eventually contain "connect failed: no address to send from but the link-local fe80::"
+    And show command "show rpki cache rtr3" in namespace "z1" should eventually contain "State: synced"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should not contain "from=fe80"
     And show command "show rpki cache rtr3" in namespace "z1" should contain "Address: 2001:db8:10::10, port 3325"
     And show command "show rpki cache rtr3" in namespace "z1" should contain "VRF: mgmt"
     And show command "show rpki cache rtr3" in namespace "z1" should contain "Session ID: 11, serial: 1"
     And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should eventually contain "conn=1 open from=2001:db8:10::1"
     And show command "show rpki table" in namespace "z1" should contain "2001:db8:3::/48"
     And show command "show rpki" in namespace "z1" should contain "VRPs: 3 (IPv4 2, IPv6 1)"
+
+  # The detection is as short as a host's from here on.
+  Scenario: Duplicate address detection takes its usual time again
+    Given the test topology exists
+    When I execute "sysctl -q -w net.ipv6.conf.h1.dad_transmits=1" in namespace "z1"
+    Then command "sysctl -n net.ipv6.conf.h1.dad_transmits" in namespace "z1" should eventually contain "1"
 
   # The same address without `vrf` is a cache of the global table, and
   # another cache: the session starts over there, where no route leads to

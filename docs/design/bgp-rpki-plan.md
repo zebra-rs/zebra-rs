@@ -972,8 +972,34 @@ bytes, enforce the fixed length of each type, and never panic on input.
   failure gives three seconds later.
   **This changes the default-VRF case of PR 5 too.** A router that
   starts before its routes or addresses are there (an interface not yet
-  in its VRF, IPv6 duplicate address detection) had its first sync ten
-  minutes later; it now has it within seconds of the route.
+  in its VRF) had its first sync ten minutes later; it now has it
+  within seconds of the route.
+* **A connection that would be made from a link-local address**
+  (`conn::link_local_alone`, added after PR 6). IPv6 duplicate address
+  detection is not covered by the rule above, because the connect call
+  does not fail: for the second or two after an address is configured
+  the route of its prefix is there, the address is not ready, and the
+  kernel takes the interface's link-local address, which is. A router
+  dials inside that time whenever a commit configures the interface
+  and the cache together, at every start for one. Found in
+  `bgp_rpki_rtr_vrf.feature`, whose cache logged
+  `open from=fe80::…`: a cache on the link answers, and the session
+  stays on that address; one beyond a gateway cannot answer, and the
+  attempt costs `CONNECT_TIMEOUT` and the Retry interval.
+  `conn::connect` now asks the kernel first which address it would
+  send from (`conn::source_toward`: a UDP socket of the same VRF,
+  connected to the cache, which sends nothing): a link-local one for a
+  cache that is not link-local, with no `source-address`, is an attempt
+  that could not be made, and the cache is tried again in 5 s. Reading
+  the TCP socket's address after its connect call is not enough: the
+  first build did that, and on a link as fast as the feature's the
+  handshake was over before the socket was closed, so the cache logged
+  a connection opened and closed. That second look is kept for an
+  address withdrawn between the two. Turning the detection off
+  (`accept_dad=0`) does not close the window: the address is still
+  tentative until a queued kernel task has run. The feature makes the
+  window nine seconds wide (`dad_transmits=8`) so that the second
+  attempt falls inside it on every run.
 * **A VRF's table with no route to the cache, and a main table with
   one.** Found here and mended after this PR, in the RIB. Measured on
   kernel 6.8 on 2026-12-07: the lookup of a socket bound to a VRF's
