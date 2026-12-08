@@ -1,7 +1,7 @@
 # zebra-rs on VPP — integration design (Plan A vs Plan B)
 
-Status: **Phases 0, 1 and 2 of §9 are built and were run (§9.1 – §9.3);
-everything after them is a proposal.**
+Status: **Phases 0, 1, 2 and 2b of §9 are built and were run (§9.1 –
+§9.4); everything after them is a proposal.**
 Written: 2026-12-07. Revised the same day: Plan B is now a grpc++ server
 inside VPP, not a separate daemon (D1); the plugin is carried privately (D7),
 targets VPP master (D8), and listens on a path socket (D9).
@@ -273,7 +273,12 @@ ordering.
   was withdrawn while it was away without interrupting traffic, the engine
   needs to know where the replay begins and ends, then sweep what was not
   re-sent. VPP has the primitive (`ip_table_replace_begin/end`,
-  `vpp/src/vnet/ip/ip.api:134-149`); the contract lacks the markers (§8.1).
+  `vpp/src/vnet/ip/ip.api:134-149`); the contract lacked the markers and
+  has them since Phase 2b (§8.1, §9.4). The plugin does not use VPP's
+  primitive (`fib_table_mark` and `fib_table_sweep` underneath): it walks
+  a whole table to mark it and again to sweep it, each in one piece on the
+  main thread, and knows nothing of the nexthops, groups and ports the
+  plugin holds beside the routes. The plugin counts epochs of its own.
 
 ### 2.4 New VPP data-plane code
 
@@ -465,19 +470,21 @@ moves.
   A restart can also fall between two probes, so the plugin reports a
   `GetStats` entry named `engine_start_time` (its start time in nanoseconds,
   compared and never interpreted) and zebra-rs replays when the value
-  changes. This is the Phase 1 form; `GetCapabilities` (§8.1) is the place
-  for it once that RPC exists.
+  changes. `GetCapabilities` (§8.1) reports the same value as `instance`
+  since Phase 2b; the probe still reads it from `GetStats`, the one call
+  every engine has.
 - **zebra-rs restarts while VPP keeps forwarding.** First implementation: a
   new client session flushes everything the plugin owns and takes a fresh
   replay, which is what happens today when zebra-rs respawns the eBPF
   engine. With the resync markers of §8.1 the flush becomes a sweep and
-  forwarding is not interrupted. *(Built in Phase 2.)* A unary gRPC call
-  has no session the server could see end, so the client names itself:
-  every call carries the metadata `cradle-client-instance`, a number that
-  differs for each start of zebra-rs, and the first call under another
-  number than the last one flushes. It is the counterpart of
-  `engine_start_time`, in the other direction, and like it belongs in
-  `GetCapabilities` once that exists.
+  forwarding is not interrupted. *(The flush was built in Phase 2, the
+  sweep in Phase 2b: §9.4.)* A unary gRPC call has no session the server
+  could see end, so the client names itself: every call carries the
+  metadata `cradle-client-instance`, a number that differs for each start
+  of zebra-rs. The first call under another number than the last one with
+  which the client changes anything decides: `ResyncBegin` keeps what is
+  there until `ResyncEnd`, any other call flushes first. It is the
+  counterpart of `engine_start_time`, in the other direction.
 - **Upgrading the plugin means restarting VPP.** VPP cannot reload a plugin.
 - **zebra-rs must never spawn an engine on a VPP host.** Its supervisor
   falls back to spawning the eBPF `cradle` binary when an adopted engine
@@ -755,16 +762,21 @@ What would reopen D1:
 
 | Addition | Why VPP needs it |
 |---|---|
-| `GetCapabilities`: engine kind, version, feature bits | zebra-rs must know before advertising, for example, EVPN multihoming on an engine that cannot filter non-DF traffic. Today there is no handshake at all. |
-| Resync markers: begin and end of a replay | Lets the engine sweep what a reconnecting client did not re-send, so a zebra-rs restart does not interrupt forwarding (§4.4). |
+| **Done (§9.4):** `GetCapabilities`: engine kind, version, instance, feature names | zebra-rs must know before advertising, for example, EVPN multihoming on an engine that cannot filter non-DF traffic. Before it there was no handshake at all. |
+| **Done (§9.4):** resync markers, `ResyncBegin` and `ResyncEnd` | Lets the engine sweep what a reconnecting client did not re-send, so a zebra-rs restart does not interrupt forwarding (§4.4). |
 | Real status codes: `UNIMPLEMENTED`, `FAILED_PRECONDITION`, `NOT_FOUND` | Everything is `INTERNAL` today and the client only logs it. |
 | Blackhole and unreachable routes | They are not teed today (`handle.rs:746`). On cradle a FIB miss falls through to the kernel; on VPP a miss is a drop, and a covering less-specific route would forward instead. |
-| Batch or streaming RPCs for IPv6 routes and deletes | `AddRoute4Batch` covers IPv4 adds only. |
+| Batch or streaming RPCs for IPv6 routes and deletes | `AddRoute4Batch` covers IPv4 adds only. zebra-rs makes up for part of it by sending a run of such calls at once: 45k routes a second against the 1M of the batch (§9.4). |
 | A delegated BFD session RPC (later) | The only BFD model VPP supports beyond punting. |
 | A stated rule for nexthop id lifetime, or `DelNexthop` (later) | Ids are never freed and ECMP groups get a fresh id per install. |
 
 The proto now has three copies to keep in step: cradle-rs (the original),
 zebra-rs (a subset), and the VPP plugin. Pin all three to `cradle-version`.
+**They are not in step:** the three RPCs of Phase 2b are in the copies of
+zebra-rs and of the plugin and not yet in cradle-rs. Nothing breaks on it,
+an engine without `GetCapabilities` answers `UNIMPLEMENTED` and is taken to
+have no feature, but the original has to get them before its next change
+to the file is copied over the other two.
 
 ### 8.2 zebra-rs changes
 
@@ -825,11 +837,21 @@ zebra-rs (a subset), and the VPP plugin. Pin all three to `cradle-version`.
   supervisor loop (`cradle/supervisor.rs`, `run_external`), one `GetStats`
   per second, with the instance id of §4.4. `system ebpf enabled` stays the
   managed eBPF engine and must not be set on a VPP host.
-- **Take the tee off the RIB loop.** Queue operations to a connection task,
-  as the FPM tee already does (`fib/fpm/client.rs`), and batch route
-  operations. The mirror is updated before the RPC today, so correctness does
-  not depend on the RPC being awaited inline.
-- **Gate features on capabilities** once the RPC exists.
+- **Done: the tee is off the RIB loop (§9.4).** Operations are queued to a
+  connection task, as the FPM tee already did (`fib/fpm/client.rs`), and
+  route operations are batched. The mirror is updated before the call is
+  queued, so correctness does not depend on the answer.
+- **Done: zebra-rs asks an engine what it is, and resyncs one that can
+  (§9.4).** `GetCapabilities` when the engine comes up, then
+  `ResyncBegin`, the ports, the replay, and `ResyncEnd` with the leftover
+  sweep.
+- **Gate features on capabilities.** The RPC exists and its answer is
+  kept; nothing reads it yet but the resync.
+- **Graceful restart towards the neighbours (§9.4).** The router that
+  restarts zebra-rs keeps forwarding; its neighbours take back the routes
+  through it when their sessions drop. What the engine now keeps is of
+  use only where BGP, OSPF and IS-IS restart gracefully, with the
+  neighbours as helpers.
 - **Tee blackhole routes.**
 - **Make the BFD helper endpoint follow `system cradle grpc-endpoint`.** It
   reads only an environment variable today and otherwise dials the abstract
@@ -862,13 +884,13 @@ All carried in the private branch (D7):
 | 0 — Baseline | Stock VPP with linux-cp and linux-nl; zebra-rs unmodified, installing in the kernel. A lab recipe and a BDD harness that runs one VPP per network namespace. | lab, bdd | OSPF, IS-IS and BGP sessions come up over the taps; pings forward through VPP. |
 | 1 — Plugin skeleton | Private branch off master; CMake with C++ and dependency detection; config stanza; grpc++ server on the path socket with mode and group applied; the queue, `eventfd` and process node of §4.2; `GetStats`; clean shutdown. zebra-rs external-engine mode. | vpp, zebra-rs | zebra-rs connects, probes and reconnects across VPP restarts; VPP runs under load with the server idle and busy with no forwarding impact; clean exit; the socket is not reachable by a user outside VPP's group. |
 | 2 — L3 spine | `SetPort`/`DelPort` with the LCP map and VRF binding around the addresses linux-nl mirrors (D4); nexthops, groups, IPv4/IPv6 routes, neighbours; `Dump`; own FIB source; new-session flush. VPP runs with `linux-nl { no-route-sync }`. | vpp | The L3 scenarios pass; time to load 1M routes and main-loop latency during the load are measured against targets. |
-| 2b — Tee throughput | §8.2 second item, `GetCapabilities`, resync markers. | zebra-rs, proto, vpp | The RIB loop no longer waits on the engine; a zebra-rs restart does not drop traffic. |
+| 2b — Tee throughput | The tee off the RIB loop (§8.2), `GetCapabilities`, resync markers. | zebra-rs, proto, vpp | The RIB loop no longer waits on the engine; a zebra-rs restart does not drop traffic. |
 | 3 — MPLS and SRv6 L3 | ILM, label imposition, TTL modes; local SIDs; SRv6 encap through policy and steering. | vpp | L3VPN over MPLS and over SRv6 scenarios pass. |
 | 4 — L2 and single-homed EVPN | Bridge domains, tunnel-per-remote lifecycle, FDB, `WatchFdb`, VNI and VTEP, symmetric IRB, VPWS. | vpp | EVPN-VXLAN, single-homed EVPN-MPLS and VPWS scenarios pass. |
 | 5 — Forwarding plugin | §5.3 items 1–4. | vpp | Multihoming, E-Tree and EVPN-SRv6 scenarios pass. |
 | 6 — Remainder | §5.3 items 5–7, the GTP model, delegated BFD. | vpp, proto | Per feature. |
 
-Done as of 2026-12-08: Phases 0, 1 and 2 (§9.1, §9.2, §9.3). Next is 2b.
+Done as of 2026-12-08: Phases 0, 1, 2 and 2b (§9.1 – §9.4). Next is 3.
 
 Phase 0 needs no product code and tells us early whether linux-cp behaves
 under zebra-rs's protocol load. Phase 1 carries no routing feature on
@@ -1153,6 +1175,185 @@ Not done, or known and left:
   being executed when VPP exits is answered `CANCELLED`, not
   `UNAVAILABLE`.
 
+### 9.4 What Phase 2b built and found
+
+Built on 2026-12-08: three RPCs in the contract, the resync in the plugin
+(`l3.c`, `cradle.rst`), and in zebra-rs the queue between the RIB and the
+engine (`fib/cradle/queue.rs`) and the resync when an engine comes up
+(`cradle/inst.rs`, `rib/inst.rs`).
+
+**The contract**
+
+- `GetCapabilities` returns the kind of engine, its version, its instance
+  and a list of feature names. Names and not bits: a name needs no
+  registry, and an engine from before the call answers `UNIMPLEMENTED`,
+  which a client takes for "no feature". There is one name so far,
+  `resync`.
+- `ResyncBegin` and `ResyncEnd`, the markers of §2.3. The end answers how
+  many routes, nexthops and ports it removed.
+- cradle-rs, the original of the file, does not have them yet (§8.1).
+
+**The plugin**
+
+- **A resync is an epoch.** Every route, nexthop, group and port of the
+  plugin carries the number of the epoch it was last set in. The begin
+  adds one to the epoch and touches nothing else; what has an older number
+  is stale. The end removes the stale routes, in slices as the flush does
+  and with the workers stopped for each slice, then the ports which were
+  not set again, the groups and nexthops which were not and which no route
+  uses, and the tables nothing is left in.
+- **The first call which changes something decides.** Phase 2 flushed on
+  any call under a new client name. Now a new client that begins with
+  `ResyncBegin` keeps what is there, one that begins with anything else
+  gets the flush of Phase 2, and a call which only reads decides nothing:
+  zebra-rs probes an engine and asks for its capabilities before it knows
+  which of the two it wants.
+- **A nexthop id means something else to the next client, and that does
+  no harm.** zebra-rs counts its ids from 1 after each start. A stale
+  route keeps forwarding by the paths it was added with (§9.3), whatever
+  its id is set to meanwhile, until it is sent again or swept.
+- `GetCapabilities` is answered by the gRPC side alone. What it says does
+  not change while VPP runs.
+
+**The queue in zebra-rs**
+
+- **The call sites did not change.** The tee has some sixty places which
+  call the generated gRPC client. They now get a queue with methods of
+  the same names, which take the request, answer `Ok` and return. One
+  task owns a connection and sends what is queued, in order. Eleven call
+  sites keep a connection of their own and wait as before, because their
+  caller acts on the answer: the ports, the two watch streams and BFD.
+- **What the task makes of a run of calls.** A run of IPv4 route installs
+  is one `AddRoute4Batch`, of 1024 routes at most. A run of route deletes,
+  or of IPv6 route installs none of which names a prefix twice, is sent
+  all at once, 256 calls at most, and waited for together: the contract
+  has no batch for them, and the engine may execute such a run in any
+  order with the same result. Everything else is one call at a time. A
+  step never reaches across a call of another kind.
+- **A call which fails is logged by the task, and three things follow.** A
+  nexthop the engine refused is forgotten, so the next route by it sets it
+  again and does not fail on a cached id. A batch which fails is sent
+  again route by route, which names the routes at fault. And when the
+  engine is gone, the rest of what was taken off the queue is dropped
+  with one line in the log: the mirror has it, and the replay sends it.
+- **A call has 60 s.** The task must not wait for ever for an engine which
+  has stopped answering.
+- **The queue is closed until the engine is up.** The tee of an engine
+  with a supervisor drops what it is given until the supervisor has
+  reported that engine up, and the replay which follows sends it. This is
+  what makes `ResyncBegin` the first change a new zebra-rs makes: its
+  protocols install routes before the supervisor has probed anything. The
+  report can reach the RIB before the tee is made, both come from the
+  same commit, so the RIB keeps the endpoint it was told and opens a tee
+  to it when one is made.
+- `show ebpf` has the engine's answer to `GetCapabilities` and the
+  counters of the queue: queued, sent, RPCs, routes in batches, dropped,
+  failed, pending.
+
+**When an engine comes up**
+
+In this order, the first three in the supervisor task: `GetCapabilities`;
+`ResyncBegin` if the engine has the feature; the ports; then the word to
+the RIB, which replays the mirror, walks its tables, and ends the resync.
+
+- **The end waits for the leftover sweep.** A zebra-rs which has just
+  started knows no routes. Until its protocols have learned them the
+  kernel forwards by the leftovers of the earlier run, which zebra-rs
+  removes `--leftover-sweep-time` after its start (120 s), and the engine
+  by what that run programmed. Both now go at the same moment: the RIB
+  sends `ResyncEnd` when it sweeps. A resync begun after that, for an
+  engine which came back, ends with the replay which answers it.
+- **The ports come before the word to the RIB,** so that no end can reach
+  the engine before them: it would take the interfaces of an engine which
+  kept them out of their tables, for the ports to put them back.
+- **A port waits for its master.** zebra-rs learns the links one at a
+  time, and a VRF device made after its members comes after them. The
+  supervisor took a member whose master it did not know yet for a port of
+  the default table and said so to the engine. An eBPF engine it had just
+  started did not care; a VPP which had kept the port in its VRF would
+  have moved the interface out and back. Such a port now has no binding
+  until the master is known.
+
+**Measured**
+
+Release build of the plugin and of zebra-rs, the host of §9.3, VPP with
+two workers. The tee was driven by a test of zebra-rs which is not run by
+default (`tee_rate` in `fib/cradle.rs`); "the caller" is what the RIB loop
+would be.
+
+| 1M routes through the tee | the caller is done after | VPP has them after |
+|---|---|---|
+| IPv4 installs, before Phase 2b | 102 s (§9.3: one call, one route) | 102 s |
+| IPv4 installs | 0.42 s | 1.0 s, 979 RPCs |
+| IPv4 deletes, one call at a time | 0.32 s | 140 s, 7k a second |
+| IPv4 deletes, 256 at once | 0.32 s | 23 s, 43k a second |
+| IPv6 installs, 256 at once | 0.52 s | 23 s, 44k a second |
+| IPv6 deletes, 256 at once | 0.39 s | 24 s, 42k a second |
+
+| Resync in the plugin, 1M routes held | |
+|---|---|
+| `ResyncBegin` | one call, nothing walked |
+| `ResyncEnd`, everything was sent again | 10 ms |
+| `ResyncEnd`, half was not: 500k routes removed | 0.42 – 0.47 s |
+| ping through the workers during three resyncs and their loads | none of 6,000 lost, 2.9 ms at most |
+| longest slice of the main thread, with a million IPv6 routes loaded as well | 65 ms |
+
+**With zebra-rs**
+
+- **Kill zebra-rs, start it again: no packet is lost.** In the lab of
+  Phase 0 with the plugin, pings between the hosts at 100 a second over
+  both families while zebra-rs of `r1` was killed, stayed down for 3 s and
+  came back with a sweep time of 20 s: 4,800 of 4,800 arrived on each.
+  The plugin counted two clients, no flush, and the routes never left its
+  FIB. A prefix `r2` withdrew while `r1` had no zebra-rs stayed in VPP
+  until the sweep and went with `ResyncEnd` (`the resync ended: 1 routes`).
+- **That is the router which restarts. Its neighbours are another
+  matter.** The same pings failed in the first run of the test, with VPP
+  of `r1` forwarding all along: `r2` had its routes back to `h1` from the
+  zebra-rs which was killed, and took them out when its sessions dropped,
+  BGP at once, IS-IS after its hold time. The numbers above are with
+  static routes for them on `r2`. What Phase 2b gives is of use where the
+  protocols restart gracefully (§8.2).
+- **A VPP restart under a running zebra-rs** goes through the same steps,
+  now seen to work: the supervisor notices the new instance, begins a
+  resync with it, the RIB replays and ends it. The replay names interfaces
+  which are gone and the new taps get no addresses, so nothing forwards,
+  as in §9.3 and for the same reason (§8.2, question 6).
+- BDD: `@vpp_cradle`, with its restart scenario turned around (no flush,
+  the stale route kept and then swept), `@vpp_vrf_cradle` with a restart
+  of its own (the interfaces stay in the table of the VRF: no move), and
+  `@vpp_baseline` pass with the debug build of the private VPP, 21
+  scenarios and 364 steps. Against the eBPF engine, which answers
+  `UNIMPLEMENTED` to `GetCapabilities` and is programmed from nothing as
+  before, `@cradle_spawn` and `@bgp_evpn_srv6_p2mp` pass with the queue
+  (11 scenarios, 87 steps); the other features of that engine were not
+  run.
+
+Not done, or known and left:
+
+- **Batch RPCs for IPv6 routes and for deletes** (§8.1). A table of IPv6
+  routes, or a peer which goes away with a full table, reaches VPP at 45k
+  routes a second where IPv4 installs go at 1M. The RIB is free either
+  way; it is VPP which forwards by the old routes for that long.
+- **ECMP does not batch.** A route with several next hops is a group and
+  a route, two calls of different kinds, and zebra-rs takes a new group id
+  for each install (§8.1), so there is never a run. Not measured.
+- **Protocols with a restart of their own.** OSPF keeps its leftovers
+  past the sweep while its graceful restart lasts, and sweeps them
+  itself. The engine loses them at the sweep of the RIB. Nothing was
+  tested with a graceful restart.
+- **What subscribers send again** when the RIB tells them the engine is
+  up (an Ethernet Segment, for one) comes after the replay and is not
+  between the markers. No engine with resyncs holds such state yet.
+- **A `ResyncEnd` which fails is not sent again.** The engine then keeps
+  its stale state until the next resync.
+- **The queue has no bound.** It holds what the RIB changes while the
+  engine is slow, and a mass withdrawal is the case above: a million
+  deletes are queued in 0.3 s and sent in 23.
+- **No feature is gated on a capability** (§8.2).
+- The plugin's test has twelve cases now and passes as in §9.3, against
+  a VPP started by hand.
+
 ---
 
 ## 10. Risks
@@ -1232,6 +1433,15 @@ Still open:
 6. **Is a VPP restart under a running zebra-rs a case to support?** It
    needs the addresses put back on the new taps (§8.2). The alternative
    is to restart zebra-rs with VPP, as one unit.
+7. **How much of a hitless restart is wanted?** The engine keeps
+   forwarding across a restart of zebra-rs (§9.4). End to end that needs
+   graceful restart in BGP, OSPF and IS-IS, with the neighbours helping,
+   and the end of the resync to wait for the protocol which takes
+   longest instead of for the leftover sweep.
+8. **When does cradle-rs take the three RPCs of Phase 2b?** Its copy of
+   the proto is the original (§8.1). The eBPF engine can answer
+   `GetCapabilities` without doing more; a resync there is its own piece
+   of work.
 
 ---
 

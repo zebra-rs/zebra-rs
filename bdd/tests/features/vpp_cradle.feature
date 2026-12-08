@@ -36,9 +36,15 @@ Feature: zebra-rs programs VPP's FIB through the cradle plugin of VPP
   - The plugin listens on `/run/zebra-rs-bdd/vpp/vpp_cradle_<router>/cradle.sock`,
     which the configuration of the router names.
   - zebra-rs names itself on every call (gRPC metadata
-    `cradle-client-instance`). The plugin keeps what one zebra-rs process
-    programmed until another one calls, and then removes it: VPP outlives
-    zebra-rs, and a zebra-rs that starts again starts from nothing.
+    `cradle-client-instance`). VPP outlives zebra-rs and keeps what one
+    zebra-rs process programmed. The next one asks the plugin what it can
+    do (`GetCapabilities`) and begins a resync (`ResyncBegin`) before it
+    changes anything: VPP forwards by what it holds while zebra-rs learns
+    its routes again and sends them. When zebra-rs sweeps the leftovers
+    of the earlier run from the kernel, it ends the resync (`ResyncEnd`),
+    and the plugin removes what it was not sent again.
+  - zebra-rs does not wait for the plugin: the calls go to a queue which
+    one task sends in order, a run of routes as one batch (Phase 2b).
   - zebra-rs is started with `--claim-main-bgp`: it is the only BGP
     speaker of the namespace. Without it a `proto bgp` route its last
     run left in the kernel comes back as a kernel route, which outranks
@@ -133,8 +139,10 @@ Feature: zebra-rs programs VPP's FIB through the cradle plugin of VPP
     # Nothing zebra-rs sent was refused, and zebra-rs logged no failure.
     And VPP command "show cradle" in namespace "r1" should contain ", 0 failed, 0 refused, 0 invalid"
     And VPP command "show cradle" in namespace "r2" should contain ", 0 failed, 0 refused, 0 invalid"
-    And the zebra-rs log in namespace "r1" should not contain "cradle route_install"
-    And the zebra-rs log in namespace "r2" should not contain "cradle route_install"
+    And the zebra-rs log in namespace "r1" should not contain "fib: cradle add_route"
+    And the zebra-rs log in namespace "r1" should not contain "fib: cradle set_nexthop"
+    And the zebra-rs log in namespace "r2" should not contain "fib: cradle add_route"
+    And the zebra-rs log in namespace "r2" should not contain "fib: cradle set_nexthop"
 
   Scenario: The hosts reach each other through both VPPs
     Given the test topology exists
@@ -175,7 +183,7 @@ Feature: zebra-rs programs VPP's FIB through the cradle plugin of VPP
     And VPP command "show ip fib 10.0.2.0/24" in namespace "r1" should contain "cradle refs"
     And ping from "h1" to "10.0.2.2" should eventually succeed
 
-  Scenario: VPP keeps forwarding without zebra-rs, and a new zebra-rs starts from nothing
+  Scenario: VPP keeps forwarding without zebra-rs, and a new zebra-rs takes over what is there
     Given the test topology exists
     And VPP is running in namespace "r1"
     And VPP is running in namespace "r2"
@@ -186,19 +194,41 @@ Feature: zebra-rs programs VPP's FIB through the cradle plugin of VPP
     # their own routes back once their timers run out; this is r1.)
     Then VPP command "show ip fib 192.168.1.2/32" in namespace "r1" should contain "cradle refs"
     And VPP command "show ip6 fib 2001:db8:2::/64" in namespace "r1" should contain "cradle refs"
+    And VPP command "show ip fib 10.0.2.0/24" in namespace "r1" should contain "via 10.0.12.2 memif1/0"
     And VPP command "show cradle" in namespace "r1" should contain ", 1 sessions"
-    When I start zebra-rs in namespace "r1" claiming the BGP routes of the main table
+    # While r1 has no control plane, r2 stops announcing the subnet of its
+    # host. Nobody tells r1.
+    When I apply config "r2-no-network.yaml" to namespace "r2"
+    And I start zebra-rs in namespace "r1" claiming the BGP routes of the main table and sweeping leftovers after 30 seconds
     And I apply config "r1.yaml" to namespace "r1"
-    # Another process, another name: the plugin removes what the first
-    # one left before it takes anything from the second.
+    # Another process, another name. Its first word is the begin of a
+    # resync: the plugin removes nothing.
     Then VPP command "show cradle" in namespace "r1" should eventually contain ", 2 sessions"
-    And VPP command "show cradle" in namespace "r1" should contain "flushes:       1,"
-    And VPP command "show logging" in namespace "r1" should contain "what the last one programmed is removed"
-    # And the second one programs it all again.
+    And VPP command "show logging" in namespace "r1" should contain "it keeps what the last one programmed until its resync ends"
+    And VPP command "show cradle" in namespace "r1" should contain "flushes:       0,"
+    # Not the routes zebra-rs will learn again, and not the one it will
+    # not: until the leftover sweep VPP forwards by all of them.
+    And VPP command "show ip fib 192.168.1.2/32" in namespace "r1" should contain "cradle refs"
+    And VPP command "show ip6 fib 2001:db8:2::/64" in namespace "r1" should contain "cradle refs"
+    And VPP command "show ip fib 10.0.2.0/24" in namespace "r1" should contain "via 10.0.12.2 memif1/0"
     And BGP session in "r1" to "192.168.1.2" should eventually be "Established"
-    And VPP command "show ip fib 10.0.2.0/24" in namespace "r1" should eventually contain "via 10.0.12.2 memif1/0"
-    And VPP command "show ip fib 10.0.2.0/24" in namespace "r1" should contain "cradle refs"
+    # The sweep: zebra-rs takes the leftovers of the earlier run out of
+    # the kernel and ends the resync, and the plugin removes the route it
+    # was not sent again.
+    And VPP command "show ip fib 10.0.2.0/24" in namespace "r1" should eventually not contain "memif1/0"
+    And kernel route "10.0.2.0/24" in namespace "r1" should eventually be gone
+    And VPP command "show cradle" in namespace "r1" should eventually not contain "one is open"
+    And VPP command "show cradle" in namespace "r1" should contain "resyncs:       2,"
+    And VPP command "show logging" in namespace "r1" should contain "the resync ended"
+    # The others are there, and nothing was ever removed for a new client.
+    And VPP command "show ip fib 192.168.1.2/32" in namespace "r1" should eventually contain "cradle refs"
     And VPP command "show ip6 fib 2001:db8:2::/64" in namespace "r1" should eventually contain "cradle refs"
+    And VPP command "show cradle" in namespace "r1" should contain "flushes:       0,"
+    And VPP command "show cradle" in namespace "r1" should contain ", 0 failed, 0 refused, 0 invalid"
+    # r2 announces the subnet again.
+    When I apply config "r2.yaml" to namespace "r2"
+    Then VPP command "show ip fib 10.0.2.0/24" in namespace "r1" should eventually contain "via 10.0.12.2 memif1/0"
+    And VPP command "show ip fib 10.0.2.0/24" in namespace "r1" should contain "cradle refs"
     And ping from "h1" to "10.0.2.2" should eventually succeed
     And ping from "h1" to "2001:db8:2::2" should eventually succeed
     And ping from "h2" to "10.0.1.2" should eventually succeed

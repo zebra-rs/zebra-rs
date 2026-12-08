@@ -703,6 +703,9 @@ pub struct FibHandle {
     /// from `Rib::cradle_grpc_config_exec`), with `CRADLE_GRPC` as an env
     /// fallback.
     pub cradle: Option<CradleFib>,
+    /// The endpoint of the engine its supervisor last reported up
+    /// ([`Self::cradle_engine_up`]), as a tee holds one.
+    cradle_engine: Option<String>,
     /// Optional tee of route installs into SONiC's FPM southbound
     /// (`fpmsyncd` -> APPL_DB -> orchagent -> SAI). Enabled by
     /// `SONIC_FPM=host:port` for now; a config leaf follows.
@@ -1027,18 +1030,67 @@ impl FibHandle {
             vni_bridge_map: BTreeMap::new(),
             vni_metadata_map: BTreeMap::new(),
             vrf_ifindex_map: BTreeMap::new(),
-            cradle: CradleFib::from_env(),
+            cradle: {
+                // No supervisor comes with `CRADLE_GRPC`: this tee sends
+                // from the start.
+                let cradle = CradleFib::from_env();
+                crate::fib::cradle::set_tee_stats(cradle.as_ref().map(CradleFib::tee_stats));
+                cradle
+            },
+            cradle_engine: None,
             fpm: FpmFib::from_env(rib_tx),
         })
     }
 
     /// Enable/re-point (`Some`) or disable (`None`) the cradle eBPF tee at
     /// runtime. Driven by the `system cradle grpc-endpoint` config leaf.
+    ///
+    /// The engine of a tee made here has a supervisor (`crate::cradle`), and
+    /// the tee sends nothing before that reported the engine up
+    /// ([`Self::cradle_engine_up`]): until then nobody answers, and the
+    /// first call which changes an engine has to be the supervisor's (see
+    /// `fib::cradle::resync_begin`). What the tee is given meanwhile is in
+    /// its mirror, and goes with the replay.
     pub fn set_cradle(&mut self, endpoint: Option<&str>) {
+        // What the tee before this one has not sent yet is not sent: the
+        // new one starts with a replay of everything.
+        if let Some(old) = &self.cradle {
+            old.set_open(false);
+        }
         self.cradle = endpoint.map(CradleFib::new);
         match &self.cradle {
-            Some(cradle) => tracing::info!("fib: cradle eBPF tee enabled -> {}", cradle.endpoint()),
+            Some(cradle) => {
+                cradle.set_open(self.cradle_engine.as_deref() == Some(cradle.endpoint()));
+                tracing::info!("fib: cradle eBPF tee enabled -> {}", cradle.endpoint());
+            }
             None => tracing::info!("fib: cradle eBPF tee disabled"),
+        }
+        crate::fib::cradle::set_tee_stats(self.cradle.as_ref().map(CradleFib::tee_stats));
+    }
+
+    /// The supervisor reported the engine at `endpoint` up: a tee to it
+    /// sends from now on. The report can come before the tee is made, both
+    /// follow from the same configuration, so it is kept for that one.
+    pub fn cradle_engine_up(&mut self, endpoint: &str) {
+        let endpoint = crate::fib::cradle::normalize_endpoint(endpoint);
+        if let Some(cradle) = &self.cradle
+            && cradle.endpoint() == endpoint
+        {
+            cradle.set_open(true);
+        }
+        self.cradle_engine = Some(endpoint);
+    }
+
+    /// Whether there is a tee and it sends.
+    pub fn cradle_open(&self) -> bool {
+        self.cradle.as_ref().is_some_and(CradleFib::is_open)
+    }
+
+    /// End the engine's resync (see `CradleFib::resync_end`), after
+    /// everything the tee was given so far.
+    pub async fn cradle_resync_end(&self) {
+        if let Some(cradle) = &self.cradle {
+            cradle.resync_end().await;
         }
     }
 

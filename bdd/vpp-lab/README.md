@@ -127,10 +127,22 @@ What it showed (2026-12-08, the same VPP master, debug build):
 - Everything of the baseline works: the three protocols, iBGP between the
   loopbacks, host to host over both families, with every route in VPP from
   zebra-rs and no call refused.
-- **Kill zebra-rs, VPP keeps forwarding** by what it has. A new zebra-rs is
-  a new client to the plugin, which removes what the last one programmed
-  before it executes the first call (`show cradle`: `flushes`), and the new
-  one programs its routes as the protocols come up.
+- **Kill zebra-rs, VPP keeps forwarding** by what it has, and goes on
+  when zebra-rs is started again. The new zebra-rs is a new client to the
+  plugin and begins a resync before it changes anything (`show cradle`:
+  `resyncs: 2, 0 routes removed, one is open`, `flushes: 0`), so the plugin
+  keeps what the last one programmed. zebra-rs sends its routes as the
+  protocols come up, and ends the resync when it sweeps the leftovers of
+  the earlier run from the kernel (`--leftover-sweep-time`, 120 s by
+  default): the plugin then removes what it was not sent again. Pings
+  between the hosts, 100 a second over both families, lost nothing while
+  zebra-rs of `r1` was killed, was down for 3 s and came back.
+
+  That is what `r1` does. The pings also need `r2` to keep its routes back
+  to `h1`, and it does not: it learned them from the zebra-rs which was
+  killed, and takes them out when its sessions go down, BGP at once and
+  IS-IS after its hold time. Graceful restart is what keeps them; for the
+  measurement `r2` had static routes for the subnets of `h1`.
 - **Without `--claim-main-bgp` the BGP route is missing in VPP after that
   restart.** The killed zebra-rs leaves its route in the kernel under
   `proto bgp`. The new one, not told that this protocol number is its own,

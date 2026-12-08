@@ -673,6 +673,47 @@ message DumpEntry {
   }
 }
 
+// What an engine is and which optional parts of this contract it has. An
+// engine from before this call answers UNIMPLEMENTED: it has none of them.
+message CapabilitiesRequest {}
+
+message Capabilities {
+  // The kind of engine: "cradle" (the eBPF data plane), "vpp".
+  string engine = 1;
+  // Its version, as the engine prints it.
+  string version = 2;
+  // A number which differs for each start of the engine. It is compared and
+  // never interpreted: a client which reads another value than before knows
+  // that the engine restarted and holds nothing.
+  uint64 instance = 3;
+  // The optional parts the engine implements, by name:
+  //   "resync"   ResyncBegin and ResyncEnd.
+  repeated string features = 4;
+}
+
+// A client which sends its whole state again, because it restarted or because
+// it lost the engine for a while, says where that begins and where it ends.
+// From ResyncBegin on, everything the engine was given before is stale: it
+// stays in the data plane and goes on forwarding. What the client sets after
+// that is fresh, whether it was there before or not. ResyncEnd removes what
+// is still stale. So a control plane restarts without an interruption of
+// forwarding, and what it no longer wants goes at the end.
+//
+// A client names itself with the metadata cradle-client-instance. One which
+// is not the client the engine served before either begins with ResyncBegin,
+// and keeps what is there in this way, or begins with any other call that
+// changes the engine, and then the engine removes everything first.
+message ResyncBeginRequest {}
+
+message ResyncEndRequest {}
+
+// What ResyncEnd removed.
+message ResyncEndReply {
+  uint64 routes = 1;
+  uint64 nexthops = 2;  // nexthops and nexthop groups
+  uint64 ports = 3;
+}
+
 service Cradle {
   rpc SetPort(Port) returns (Empty);
   // Inverse of SetPort: detach the datapath programs, drop the PORTS entry
@@ -738,6 +779,9 @@ service Cradle {
   rpc DelMirrorRoute(MirrorRouteDel) returns (Empty);
   rpc AddService(Service) returns (Empty);
   rpc GetStats(StatsRequest) returns (StatsReply);
+  rpc GetCapabilities(CapabilitiesRequest) returns (Capabilities);
+  rpc ResyncBegin(ResyncBeginRequest) returns (Empty);
+  rpc ResyncEnd(ResyncEndRequest) returns (ResyncEndReply);
   rpc Dump(DumpRequest) returns (stream DumpEntry);
   rpc AddL7Service(L7Service) returns (Empty);
 }
