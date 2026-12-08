@@ -15,6 +15,13 @@
 //! (default `unix:cradle/grpc`, a per-netns Linux abstract socket). The
 //! forward tee reconnects lazily and the `WatchFdb` subscriber retries with
 //! backoff, so a supervised restart heals without extra wiring here.
+//!
+//! `system cradle enabled` without `system ebpf` is the **external engine**
+//! mode: the engine at the endpoint is someone else's — an operator-run
+//! cradle, or VPP serving the same gRPC API from a plugin — so zebra-rs
+//! never spawns or kills anything there. It probes the endpoint, and every
+//! time the engine starts answering, or answers as a new instance, its
+//! ports are re-applied and the FIB tee replays into it.
 
 pub mod inst;
 mod show;

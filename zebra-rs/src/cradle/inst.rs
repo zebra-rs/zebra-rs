@@ -33,6 +33,10 @@ const RETRY_TICK: std::time::Duration = std::time::Duration::from_secs(3);
 /// A running supervisor loop for one desired endpoint.
 struct Engine {
     endpoint: String,
+    /// `true` for the managed engine (`system ebpf enabled`): adopt-or-spawn.
+    /// `false` for an external engine (`system cradle enabled` alone): the
+    /// loop only probes it, and never spawns or kills anything.
+    managed: bool,
     /// The `--ebpf-mode` this engine was spawned with; a change restarts it.
     mode: Option<String>,
     /// Flipping this to `true` asks the loop to stop: it SIGTERMs a child
@@ -99,6 +103,9 @@ struct EngineStatus {
     adopted: bool,
     /// When the current up-edge happened.
     since: Option<tokio::time::Instant>,
+    /// Since when an external engine has not been answering: the start of
+    /// its probe loop, or its last down-edge. `None` while it is up.
+    down_since: Option<tokio::time::Instant>,
     /// Up-edges seen; `ups - 1` = restarts/takeovers since the first start.
     ups: u32,
 }
@@ -115,8 +122,9 @@ pub struct Cradle {
     /// state into a fresh engine (`CradleFib::replay`).
     rib: RibClient,
     rib_rx: UnboundedReceiver<RibRx>,
-    /// Engine availability events from the supervisor loop(s); one
-    /// persistent channel shared by every engine generation.
+    /// Engine availability events from the supervisor loop(s). Shared by
+    /// successive managed loops; an external engine's probe loop gets a
+    /// channel of its own ([`Self::reconcile_engine`]).
     events_tx: UnboundedSender<EngineEvent>,
     events_rx: UnboundedReceiver<EngineEvent>,
     /// Staged `system ebpf enabled` (applied at `CommitEnd`).
@@ -126,7 +134,8 @@ pub struct Cradle {
     /// `None` = full pipeline. A change restarts the engine (applied at spawn).
     ebpf_mode: Option<String>,
     /// Staged `system cradle enabled` — in external mode (engine not
-    /// managed) an enabled tee marks the endpoint usable for port pushes.
+    /// managed) an enabled tee has the endpoint probed, and usable for
+    /// port pushes while the engine answers there.
     cradle_enabled: bool,
     /// Staged `system cradle grpc-endpoint` override.
     grpc_endpoint: Option<String>,
@@ -610,6 +619,7 @@ impl Cradle {
                 self.status.pid = pid;
                 self.status.adopted = adopted;
                 self.status.since = Some(tokio::time::Instant::now());
+                self.status.down_since = None;
                 self.status.ups = self.status.ups.saturating_add(1);
                 // Ports re-apply here (reconcile_ports); the FIB half —
                 // routes, ILM, SIDs, EVPN, GTP — is mirrored by the tee in
@@ -617,6 +627,10 @@ impl Cradle {
                 let _ = self.rib.send(crate::rib::Message::CradleEngineUp);
             }
             EngineEvent::Down => {
+                // `Down` is idempotent: only a real edge restarts the clock.
+                if self.status.up {
+                    self.status.down_since = Some(tokio::time::Instant::now());
+                }
                 self.status.up = false;
                 self.status.pid = None;
                 self.status.since = None;
@@ -655,16 +669,11 @@ impl Cradle {
     }
 
     /// Endpoint to push ports to, when one is expected to answer: the
-    /// managed engine once it is up, or — external mode — whatever the
-    /// enabled tee (`system cradle enabled`) dials. `None` = clear state.
+    /// engine — managed, or the external one the enabled tee (`system
+    /// cradle enabled`) dials — once its supervisor loop reports it up.
+    /// `None` = clear state.
     fn usable_endpoint(&self) -> Option<String> {
-        if self.ebpf_enabled {
-            self.status.up.then(|| self.endpoint())
-        } else if self.cradle_enabled {
-            Some(self.endpoint())
-        } else {
-            None
-        }
+        ((self.ebpf_enabled || self.cradle_enabled) && self.status.up).then(|| self.endpoint())
     }
 
     /// `show ebpf …` dispatch. The bare command renders supervisor/port
@@ -795,7 +804,13 @@ impl Cradle {
         use std::fmt::Write;
 
         let endpoint = self.endpoint();
-        let engine = if !self.ebpf_enabled {
+        // An external engine: the tee alone, probed and never spawned.
+        let external = self.cradle_enabled && !self.ebpf_enabled;
+        let engine = if external && self.status.up {
+            "external (probed for liveness; never spawned)".to_string()
+        } else if external {
+            "down (external engine not answering; probing, never spawned)".to_string()
+        } else if !self.ebpf_enabled {
             "off (system ebpf disabled)".to_string()
         } else if !self.status.up {
             "down (supervisor retrying)".to_string()
@@ -808,6 +823,11 @@ impl Cradle {
             }
         };
         let up_secs = self.status.since.map(|t| t.elapsed().as_secs());
+        let down_secs = self
+            .status
+            .down_since
+            .filter(|_| external)
+            .map(|t| t.elapsed().as_secs());
         let restarts = self.status.ups.saturating_sub(1);
         // The engine's own IPv4 FIB summary, when someone answers the
         // endpoint (managed-and-up, or an external instance).
@@ -851,6 +871,7 @@ impl Cradle {
                 "endpoint": endpoint,
                 "engine": engine,
                 "engineUpSeconds": up_secs,
+                "engineDownSeconds": down_secs,
                 "engineRestarts": restarts,
                 "ports": ports,
                 "etreeLeaves": self
@@ -901,9 +922,12 @@ impl Cradle {
         .unwrap();
         // The gRPC endpoint is plumbing, not operator surface — json keeps
         // the field for debugging; the text form omits it.
-        match up_secs {
-            Some(secs) => writeln!(out, "  Engine:          {engine}, up {secs}s").unwrap(),
-            None => writeln!(out, "  Engine:          {engine}").unwrap(),
+        match (up_secs, down_secs) {
+            (Some(secs), _) => writeln!(out, "  Engine:          {engine}, up {secs}s").unwrap(),
+            (None, Some(secs)) => {
+                writeln!(out, "  Engine:          {engine}, for {secs}s").unwrap()
+            }
+            (None, None) => writeln!(out, "  Engine:          {engine}").unwrap(),
         }
         writeln!(out, "  Engine restarts: {restarts}").unwrap();
         if let Some(f) = fib {
@@ -988,43 +1012,70 @@ impl Cradle {
 
     /// Converge the running supervisor loop on the committed state. An
     /// endpoint change restarts the loop (the engine must re-listen there);
-    /// disabling stops it gracefully.
+    /// disabling stops it gracefully. `system ebpf enabled` runs the
+    /// managed loop (adopt-or-spawn); the tee alone (`system cradle
+    /// enabled`) means an external engine, whose loop only probes.
     fn reconcile_engine(&mut self) {
-        let desired = self.ebpf_enabled.then(|| self.endpoint());
+        let managed = self.ebpf_enabled;
+        let desired = (managed || self.cradle_enabled).then(|| self.endpoint());
+        // `--ebpf-mode` only reaches an engine we spawn.
+        let mode = self.ebpf_mode.clone().filter(|_| managed);
         // Restart on endpoint OR mode change — the mode is applied to the child
         // only at spawn (`--ebpf-mode`), so a live change must respawn it.
         let unchanged = match (&self.engine, &desired) {
-            (Some(e), Some(ep)) => e.endpoint == *ep && e.mode == self.ebpf_mode,
+            (Some(e), Some(ep)) => e.endpoint == *ep && e.managed == managed && e.mode == mode,
             (None, None) => true,
             _ => false,
         };
         if unchanged {
             return;
         }
+        let external = desired.is_some() && !managed;
+        let mut fresh_events = external;
         if let Some(engine) = self.engine.take() {
             info!("cradle: stopping engine supervisor for {}", engine.endpoint);
             let _ = engine.shutdown.send(true);
             // Let the loop run its graceful SIGTERM path instead of
             // aborting it (Task aborts on drop).
             engine.task.detach();
+            fresh_events |= !engine.managed;
         }
+        if fresh_events {
+            // A probe loop reports `Up` once per engine instance, so an
+            // event from another loop must not undo it: a `Down` from the
+            // managed loop it replaces arrives late (a spawned child takes
+            // up to its grace period to stop) and would leave an answering
+            // engine down for good. Starting or stopping a probe loop
+            // therefore moves to a fresh channel — what the old loop still
+            // sends is dropped — and the status restarts from down here.
+            (self.events_tx, self.events_rx) = mpsc::unbounded_channel();
+            self.process_engine_event(EngineEvent::Down);
+        }
+        self.status.down_since = external.then(tokio::time::Instant::now);
         if let Some(endpoint) = desired {
-            let mode = self.ebpf_mode.clone();
-            info!(
-                "cradle: starting engine supervisor for {endpoint}{}",
-                mode.as_deref()
-                    .map(|m| format!(" (ebpf-mode {m})"))
-                    .unwrap_or_default()
-            );
             let (shutdown, shutdown_rx) = watch::channel(false);
             let ep = endpoint.clone();
-            let spawn_mode = mode.clone();
             let events = self.events_tx.clone();
-            let task = Task::spawn(async move {
-                supervisor::run(ep, spawn_mode, shutdown_rx, events).await;
-            });
+            let task = if managed {
+                info!(
+                    "cradle: starting engine supervisor for {endpoint}{}",
+                    mode.as_deref()
+                        .map(|m| format!(" (ebpf-mode {m})"))
+                        .unwrap_or_default()
+                );
+                let spawn_mode = mode.clone();
+                Task::spawn(async move {
+                    supervisor::run(ep, spawn_mode, shutdown_rx, events).await;
+                })
+            } else {
+                info!("cradle: probing external engine at {endpoint} (never spawned)");
+                Task::spawn(async move {
+                    supervisor::run_external(ep, shutdown_rx, events).await;
+                })
+            };
             self.engine = Some(Engine {
                 endpoint,
+                managed,
                 mode,
                 shutdown,
                 task,
@@ -1094,7 +1145,7 @@ impl Cradle {
 
     async fn reconcile_engine_ports(&mut self) {
         let Some(endpoint) = self.usable_endpoint() else {
-            // No engine to program (disabled, or managed engine not up):
+            // No engine to program (disabled, or the engine is not up):
             // its state is gone or not ours — just reset ours.
             self.applied.clear();
             self.applied_domains.clear();
@@ -1433,6 +1484,137 @@ mod tests {
         assert!(c.etree_held("ce1"));
         c.etree_leaves.remove("ce1");
         assert!(!c.etree_held("ce1"));
+    }
+
+    /// The `Up` an external engine's probe loop sends.
+    const EXTERNAL_UP: EngineEvent = EngineEvent::Up {
+        pid: None,
+        adopted: true,
+    };
+
+    /// A filesystem socket that is not there: a probe of it fails at once,
+    /// so a test's probe loop never reaches a real engine.
+    const NO_ENGINE: &str = "unix:/nonexistent/zebra-rs-test/cradle.sock";
+
+    /// How many `CradleEngineUp` (replay) requests the RIB got since the
+    /// last call.
+    fn replays(rx: &mut mpsc::UnboundedReceiver<crate::rib::client::RibInbound>) -> usize {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|inbound| matches!(inbound.msg, crate::rib::Message::CradleEngineUp))
+            .count()
+    }
+
+    /// External mode (`system cradle enabled` alone): ports go to the
+    /// endpoint only while the probe loop reports the engine up, and every
+    /// up-edge forgets the applied ports and asks the RIB for a replay, so
+    /// a restarted engine is programmed again.
+    #[test]
+    fn an_external_engine_takes_ports_only_while_it_is_up() {
+        let (mut c, mut rx) = guard_cradle();
+        c.cradle_enabled = true;
+        assert_eq!(c.usable_endpoint(), None, "not probed up yet");
+
+        c.process_engine_event(EXTERNAL_UP);
+        assert_eq!(c.usable_endpoint().as_deref(), Some(DEFAULT_ENDPOINT));
+        assert_eq!(replays(&mut rx), 1);
+
+        // A restart: what the old instance had is gone with it.
+        attach(&mut c, "ce1", 11);
+        c.process_engine_event(EngineEvent::Down);
+        assert_eq!(c.usable_endpoint(), None);
+        assert!(c.applied.is_empty() && c.applied_etree.is_empty());
+        assert_eq!(replays(&mut rx), 0);
+        c.process_engine_event(EXTERNAL_UP);
+        assert_eq!(c.usable_endpoint().as_deref(), Some(DEFAULT_ENDPOINT));
+        assert_eq!(replays(&mut rx), 1);
+
+        // Without the tee there is no engine to program, whatever answers.
+        c.cradle_enabled = false;
+        assert_eq!(c.usable_endpoint(), None);
+    }
+
+    /// `show ebpf` in external mode: probed, never spawned, up or down and
+    /// for how long.
+    #[tokio::test]
+    async fn show_ebpf_reports_an_external_engine() {
+        let mut c = test_cradle();
+        c.cradle_enabled = true;
+        c.grpc_endpoint = Some(NO_ENGINE.to_string());
+        c.reconcile_engine();
+        assert!(c.engine.as_ref().is_some_and(|e| !e.managed));
+        let down =
+            "  Engine:          down (external engine not answering; probing, never spawned), for ";
+        let text = c.render_show(false).await;
+        assert!(text.contains(down), "{text}");
+
+        c.process_engine_event(EXTERNAL_UP);
+        let up = "  Engine:          external (probed for liveness; never spawned), up ";
+        let text = c.render_show(false).await;
+        assert!(text.contains(up), "{text}");
+        assert!(text.contains("  FIB tee:         enabled (system cradle, external engine)\n"));
+
+        c.process_engine_event(EngineEvent::Down);
+        let text = c.render_show(false).await;
+        assert!(text.contains(down), "{text}");
+        let json: serde_json::Value = serde_json::from_str(&c.render_show(true).await).unwrap();
+        assert!(json["engineUpSeconds"].is_null(), "{json}");
+        assert!(json["engineDownSeconds"].is_u64(), "{json}");
+
+        // Neither switch: no probe loop, and no engine to speak of.
+        c.cradle_enabled = false;
+        c.reconcile_engine();
+        assert!(c.engine.is_none());
+        let text = c.render_show(false).await;
+        assert!(
+            text.contains("  Engine:          off (system ebpf disabled)\n"),
+            "{text}"
+        );
+    }
+
+    /// An external engine's status is only what its own probe loop says.
+    /// The managed loop it replaces reports `Down` late, once its child has
+    /// stopped, and the probe loop reports `Up` once per instance: that
+    /// late `Down` must not take the external engine down for good.
+    #[tokio::test]
+    async fn a_replaced_loop_cannot_take_an_external_engine_down() {
+        let mut c = test_cradle();
+        // A managed engine that is up, by hand (no child is spawned).
+        c.ebpf_enabled = true;
+        let (shutdown, _) = watch::channel(false);
+        c.engine = Some(Engine {
+            endpoint: c.endpoint(),
+            managed: true,
+            mode: None,
+            shutdown,
+            task: Task::spawn(async {}),
+        });
+        let managed_loop = c.events_tx.clone();
+        c.process_engine_event(EngineEvent::Up {
+            pid: Some(1),
+            adopted: false,
+        });
+
+        // Now an external engine at another endpoint, in one commit.
+        c.ebpf_enabled = false;
+        c.cradle_enabled = true;
+        c.grpc_endpoint = Some(NO_ENGINE.to_string());
+        c.reconcile_engine();
+        assert!(c.engine.as_ref().is_some_and(|e| !e.managed));
+        assert!(!c.status.up, "the status restarts with the new loop");
+
+        // The probe loop finds its engine; then the managed child is gone.
+        c.process_engine_event(EXTERNAL_UP);
+        let _ = managed_loop.send(EngineEvent::Down);
+        assert!(c.events_rx.try_recv().is_err(), "not the probe loop's");
+        assert!(c.status.up);
+
+        // Stopping the probe loop takes the status down with it.
+        let probe_loop = c.events_tx.clone();
+        c.cradle_enabled = false;
+        c.reconcile_engine();
+        assert!(c.engine.is_none() && !c.status.up);
+        let _ = probe_loop.send(EXTERNAL_UP);
+        assert!(c.events_rx.try_recv().is_err());
     }
 
     #[test]
