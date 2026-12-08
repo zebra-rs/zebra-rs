@@ -1102,6 +1102,28 @@ bytes, enforce the fixed length of each type, and never panic on input.
   `show-commands-json-output.md` catalogue. `CHANGELOG.yaml` at the
   release cut.
 
+**As built.**
+
+* The chapter is `book/src/ch-02-51-bgp-rpki.md` (50 went to BMP),
+  listed in `SUMMARY.md` after BMP. It is written for an operator:
+  what is validated, `match rpki`, what a change of VRPs does, caches
+  and their intervals, static VRPs, the session's rules, a cache in a
+  VRF and under TCP-AO, the show, clear and tracing commands, the
+  validators it was run against (the interop notes of PR 5), what is
+  not there yet, and a table for someone coming from FRR.
+* `ch-05-02-policy-match.md` has `match rpki`, with what is
+  `not-found` by construction and what OSPF's redistribution policy
+  does with the clause. `ch-02-48-bgp-show.md` has the column, the
+  detail line, the JSON key and `show bgp rpki`.
+  `appendix-b-supported-rfcs.md` has the five RFCs, and
+  `show-commands-json-output.md` the new command.
+* The FRR column was checked against FRR's documentation on
+  2026-12-07, not against a running FRR.
+* `CHANGELOG.yaml` is not touched: it is written at the release cut,
+  for PR 1 to 7 and the three fixes that followed PR 6 (the VRF's
+  `unreachable default`, the link-local source address, the announced
+  VRF deletion).
+
 ### PR 8 — optional follow-ups
 * RFC 8893: outbound `match rpki` on the effective origin AS, with a
   targeted soft-out when VRPs change.

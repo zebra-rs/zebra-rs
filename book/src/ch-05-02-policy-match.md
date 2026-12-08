@@ -14,7 +14,8 @@ This chapter covers all match clauses grouped by shape:
 3. **Numeric** — `med`, `as-path-len`, `as-path-len-uniq`,
    `local-preference`, `weight` — compare against a single
    `eq` / `le` / `ge` operator.
-4. **Enum** — `origin` — one of `igp` / `egp` / `incomplete`.
+4. **Enum** — `origin` — one of `igp` / `egp` / `incomplete`; `rpki` —
+   one of `valid` / `invalid` / `not-found`.
 
 ## Set references
 
@@ -378,6 +379,47 @@ policy IGP-ONLY {
     }
 }
 ```
+
+### `match rpki`
+
+Matches the route's RPKI origin validation state (RFC 6811): `valid`,
+`invalid` or `not-found`. The state comes from the VRPs the router has
+learned from its caches and from `rpki static`; see
+[RPKI Origin Validation](ch-02-51-bgp-rpki.md).
+
+```console
+policy RPKI-IN {
+    entry 10 {
+        action deny;
+        match {
+            rpki invalid;
+        }
+    }
+    entry 20 {
+        action permit;
+    }
+}
+```
+
+Only IPv4 and IPv6 unicast routes received from a BGP neighbor are
+validated. Every other route BGP has is `not-found`: a route of another
+address family, a route the router originates, and what a table-map or a
+policy on redistribution into BGP is given. `match rpki not-found`
+therefore holds for them and the other two never do. Without `rpki` in
+the configuration every route is `not-found`.
+
+A route OSPF redistributes has no validation state at all. In a policy
+OSPF applies to it, an entry with `match rpki` is passed over whatever
+state it names, as an entry with any other clause only a BGP route can
+meet.
+
+In an inbound policy the state is the one computed for the route as it
+was received, before the policy changes anything. In an outbound policy
+it is the state the route was given on receipt.
+
+When VRPs change, the routes they cover are run through the inbound
+policy again, so an entry with `match rpki` follows the state without a
+`clear` and without a Route Refresh.
 
 ## All clauses are AND'd
 

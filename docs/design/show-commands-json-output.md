@@ -115,6 +115,7 @@ its non-VRF sibling** in the tables below.
 | `show bgp neighbor <addr> advertised-routes [ipv6\|vpnv4\|evpn]` | Adj-RIB-Out | ✅ |
 | `show bgp neighbor <addr> received-routes [ipv6\|vpnv4\|evpn]` | Adj-RIB-In | ✅ |
 | `show bgp neighbor <addr> rtcv4` | IPv4 Route Target Constraints | ✅ |
+| `show bgp rpki <valid\|invalid\|not-found> [ipv4\|ipv6]` | Loc-RIB routes in one RPKI validation state | ✅ |
 | `show bgp neighbor-group [<name>]` | Neighbor-group inheritance state | ✅ |
 | `show bgp update-group [<id>]` | Update-groups (IOS-XR style) | ✅ |
 | `show bgp mup [summary]` | Mobile User Plane RIB (SAFI 85) | ✅ |
@@ -215,6 +216,31 @@ sr-policy, etc.). MUP `mup-c` status renders a structured object.
 | `show stamp session` | Per-session detail | ✅ |
 | `show stamp statistics` | Sender/reflector packet counters | ✅ |
 
+## RPKI (`zebra-rs/src/rpki/show.rs`)
+
+| Command | Description | JSON |
+|---|---|---|
+| `show rpki` | The validation database: VRP counts, per source, the caches' states, the last change | ✅ |
+| `show rpki cache [<name>]` | The caches and their RTR sessions | ✅ |
+| `show rpki table [ipv4\|ipv6]` | Every VRP | ✅ |
+| `show rpki prefix <prefix> [origin-as <as>]` | The VRPs covering a prefix; with `origin-as`, the state of that route | ✅ |
+| `show rpki as-number <as>` | The VRPs naming an AS | ✅ |
+
+`show rpki`: `{ vrps: { total, ipv4, ipv6 }, sources: [ { source, vrps,
+state? } ], last_change?: { seconds_ago, added, removed } }`. `show rpki
+cache`: an array of `{ name, address?, port, vrf?, source_address?,
+tcp_ao?: { key_chain, include_tcp_options, send_id?, recv_id? }, state,
+state_seconds, protocol_version, session_id?, serial?, vrps, refresh,
+retry, expire, last_end_of_data_seconds_ago?, connections,
+reset_queries, serial_queries, failures, flushes, last_error?: {
+seconds_ago, text } }`, each interval `{ configured?, received?, in_use,
+remaining? }`. A VRP is `{ prefix, max_length, origin_as, sources: [...]
+}`; `show rpki table` and `show rpki as-number` are arrays of them, and
+`show rpki prefix` is `{ prefix, origin_as?, validation_state?, vrps:
+[...] }`, each VRP there with `matches` and, when it does not match,
+`reason`. The BGP route views carry `rpki_validation_state` while `rpki`
+is configured.
+
 ## Policy / route-policy objects (`zebra-rs/src/policy/show.rs`)
 
 | Command | Description | JSON |
@@ -243,13 +269,14 @@ sr-policy, etc.). MUP `mup-c` status renders a structured object.
 | Module | Commands | JSON | Text only |
 |---|---:|---:|---:|
 | RIB / forwarding / config | 22 | 22 | 0 |
-| BGP | 25 | 25 | 0 |
+| BGP | 26 | 26 | 0 |
 | OSPFv2 | 13 | 13 | 0 |
 | OSPFv3 | 12 | 12 | 0 |
 | IS-IS | 21 | 21 | 0 |
 | IPv6 ND | 2 | 2 | 0 |
 | BFD | 3 | 3 | 0 |
 | STAMP | 3 | 3 | 0 |
+| RPKI | 5 | 5 | 0 |
 | Policy objects | 7 | 7 | 0 |
 
 (Counts exclude the `vrf <name>` redirect forms, which inherit their
