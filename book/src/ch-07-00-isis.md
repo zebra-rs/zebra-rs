@@ -252,10 +252,12 @@ System Id           Interface   L  State         Holdtime SNPA
 ```
 
 `d3` keeps its own session and goes on probing, as after any BFD
-failure (see
+failure, for the hold time `d1` last advertised; with no Hello from
+`d1` in that time it releases the session too (see
 [Hold-down while BFD is Down](ch-07-03-isis-bfd.md#hold-down-while-bfd-is-down)).
 When the address family is enabled on `d1` again the adjacency comes
-back as on a new interface, and on `d3` once the session is up.
+back as on a new interface, and on `d3` once the session is up if it
+still holds one.
 
 Making an interface [passive](ch-07-07-isis-passive.md) ends its
 adjacencies and releases their sessions in the same way; the

@@ -53,6 +53,11 @@ session fail and drops the adjacency within the detection time, where
 without BFD it would hold it until its hold timer ran out (see
 [Interfaces: where IS-IS runs](ch-07-00-isis.md#interfaces-where-is-is-runs)).
 
+A link that goes down, taken down by hand or its carrier lost, ends
+its adjacencies at once and releases their sessions with them. When the
+link is up again the adjacency forms as on a new link and asks for its
+session then.
+
 ## Hold-down while BFD is Down
 
 Tearing the adjacency down on a BFD `Down` is only half of RFC 5882;
@@ -73,9 +78,27 @@ level, and only while `bfd enabled` is in effect for the interface.
 > To make this work, the BFD session deliberately stays subscribed
 > across the teardown — it keeps probing while the adjacency is down,
 > precisely so it can observe the recovery and lift the pin. The
-> session is released only when the neighbour ages out for good, BFD
-> is unconfigured, or IS-IS leaves the interface (taken off it, or the
-> interface made passive).
+> session is released when the neighbour is gone, the link goes down,
+> BFD is unconfigured, or IS-IS leaves the interface (taken off it, or
+> the interface made passive).
+
+A neighbour is gone when no Hello has come from it for the hold time it
+last advertised: counted from its last Hello if it went on sending them
+after the failure, and from the failure if it sent none. Its session is
+released then and the pin goes with it. If it comes back later it is a
+new neighbour: the adjacency comes up on its Hellos and asks for a
+session of its own.
+
+Releases up to v26.12.2 released the session only at the hold timer of a
+neighbour that was Up. One that failed under BFD and stayed away, which
+is the failure BFD is there to notice, kept its session and its pin for
+as long as the daemon ran, and so did every neighbour on a link that
+went down.
+
+BDD coverage: `isis_bfd_session_release` — a link taken down and put
+back; a neighbour stopped under BFD and started again after its hold
+time; a neighbour whose session fails, whose Hellos go on for longer
+than the hold time and then stop.
 
 ## Echo
 
@@ -178,7 +201,9 @@ It covers the whole BFD-driven adjacency path:
 - every session **state change** reported back to IS-IS,
 - the RFC 5882 §5 adjacency **teardown** on a `Down` event,
 - the **hold-down recovery** when the session returns and the next IIH may
-  re-promote the neighbour.
+  re-promote the neighbour,
+- the **release** of the session kept for a neighbour held down, when no
+  Hello has come from it for its hold time.
 
 `bfd` is a presence flag — name it to enable, delete it to disable — and
 is part of the shared `router isis tracing` block (the same model as
