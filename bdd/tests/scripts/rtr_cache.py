@@ -3,9 +3,15 @@
 (RFC 8210, and RFC 6810 for version 0).
 
 usage: rtr_cache.py <listen-address> <port> <vrp-file> <log-file>
+                    [tcp-ao=<prefix>,<send-id>,<recv-id>,<key>]
 
 The cache serves the VRPs of <vrp-file>, which it reads again whenever the
 file changes. A feature steers the cache by copying another file over it.
+
+With `tcp-ao=` the cache hears the routers inside <prefix> under that
+TCP-AO key only (RFC 5925; HMAC-SHA-1-96, the MAC over the TCP options),
+and no router of <prefix> without it. <send-id> is the ID the cache
+sends, which is the router's recv-id, and <recv-id> the router's send-id.
 
   # a comment
   session 7                 the Session ID (default 1)
@@ -36,7 +42,7 @@ The cache exits when <vrp-file> is removed.
 <log-file> has a line per event, for `should eventually contain`:
 
   state session=7 serial=1 vrps=3
-  conn=1 open
+  conn=1 open from=192.168.0.2
   conn=1 recv v1 reset_query
   conn=1 send v1 cache_response session=7 announce=3 withdraw=0 serial=1
   conn=1 send v1 serial_notify session=7 serial=2
@@ -71,6 +77,36 @@ UNSUPPORTED_VERSION = 4
 UNSUPPORTED_PDU = 5
 
 POLL = 0.2
+
+# linux/tcp.h
+TCP_AO_ADD_KEY = 38
+
+
+def tcp_ao_add(spec):
+    """`struct tcp_ao_add` for `<prefix>,<send-id>,<recv-id>,<key>`."""
+    prefix, sndid, rcvid, key = spec.split(",", 3)
+    net = ipaddress.ip_network(prefix)
+    if net.version == 4:
+        addr = struct.pack("=H2x4s120x", socket.AF_INET, net.network_address.packed)
+    else:
+        addr = struct.pack("=H2x4x16s104x", socket.AF_INET6, net.network_address.packed)
+    key = key.encode()
+    # alg_name, ifindex, flags, reserved2, prefix, sndid, rcvid, maclen,
+    # keyflags, keylen, key.
+    return addr + struct.pack(
+        "=64siIHBBBBBB80s",
+        b"hmac(sha1)",
+        0,
+        0,
+        0,
+        net.prefixlen,
+        int(sndid),
+        int(rcvid),
+        12,
+        0,
+        len(key),
+        key,
+    )
 
 
 def header(version, kind, field, length):
@@ -160,10 +196,11 @@ class Conn:
 
 
 class Cache:
-    def __init__(self, address, port, log):
+    def __init__(self, address, port, log, tcp_ao=None):
         self.address = address
         self.port = port
         self.log_file = log
+        self.tcp_ao = tcp_ao
         self.config = None
         self.serial = 0
         # The VRPs as of each serial of this session.
@@ -214,6 +251,9 @@ class Cache:
         family = socket.AF_INET6 if ":" in self.address else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if self.tcp_ao is not None:
+            # Before the listen: no SYN of the prefix is taken without.
+            sock.setsockopt(socket.IPPROTO_TCP, TCP_AO_ADD_KEY, tcp_ao_add(self.tcp_ao))
         try:
             sock.bind((self.address, self.port))
         except OSError:
@@ -368,21 +408,26 @@ class Cache:
             readable, _, _ = select.select(socks, [], [], POLL)
             for sock in readable:
                 if sock is self.listener:
-                    accepted, _ = sock.accept()
+                    accepted, peer = sock.accept()
                     self.count += 1
                     conn = Conn(self.count, accepted)
                     self.conns[accepted] = conn
-                    self.log("conn=%d open" % conn.number)
+                    self.log("conn=%d open from=%s" % (conn.number, peer[0]))
                 elif sock in self.conns:
                     self.read(self.conns[sock])
 
 
 def main():
-    if len(sys.argv) != 5:
+    if len(sys.argv) not in (5, 6):
         sys.exit(__doc__)
     address, port, vrp_path, log_path = sys.argv[1:5]
+    tcp_ao = None
+    if len(sys.argv) == 6:
+        if not sys.argv[5].startswith("tcp-ao="):
+            sys.exit(__doc__)
+        tcp_ao = sys.argv[5][len("tcp-ao=") :]
     with open(log_path, "w") as log:
-        cache = Cache(address, int(port), log)
+        cache = Cache(address, int(port), log, tcp_ao)
         try:
             cache.run(vrp_path)
         finally:

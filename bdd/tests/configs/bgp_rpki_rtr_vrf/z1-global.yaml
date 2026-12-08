@@ -1,0 +1,25 @@
+# z1-vrf.yaml with no `vrf` on rtr1: the same address in the global
+# table, which has no route to it.
+vrf:
+- name: mgmt
+interface:
+- if-name: h1
+  vrf: mgmt
+  ipv4:
+    address:
+    - 10.0.10.1/24
+  ipv6:
+    address:
+    - 2001:db8:10::1/64
+rpki:
+  cache:
+  - name: rtr1
+    address: 10.0.10.10
+    port: 3323
+  - name: rtr3
+    address: 2001:db8:10::10
+    port: 3325
+    vrf: mgmt
+  tracing:
+    session: null
+    packet: null

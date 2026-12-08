@@ -1,0 +1,28 @@
+# z1-vrf.yaml with a second address on h1, which rtr1 is spoken to from.
+# Left to itself the kernel sends from the first, 10.0.10.1.
+vrf:
+- name: mgmt
+interface:
+- if-name: h1
+  vrf: mgmt
+  ipv4:
+    address:
+    - 10.0.10.1/24
+    - 10.0.10.9/24
+  ipv6:
+    address:
+    - 2001:db8:10::1/64
+rpki:
+  cache:
+  - name: rtr1
+    address: 10.0.10.10
+    port: 3323
+    vrf: mgmt
+    source-address: 10.0.10.9
+  - name: rtr3
+    address: 2001:db8:10::10
+    port: 3325
+    vrf: mgmt
+  tracing:
+    session: null
+    packet: null

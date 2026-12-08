@@ -237,7 +237,7 @@ rpki {
     refresh-interval 300;        // optional overrides of the values the
     retry-interval 60;           //   cache sends in End of Data
     expire-interval 7200;
-    tcp-ao { key-chain RTR; }    // PR 6
+    tcp-ao { key-chain RTR; }    // as on a BGP neighbor
   }
   cache rtr2 {
     address 2001:db8::10;
@@ -292,15 +292,20 @@ Schema notes:
   (`max-length` between the prefix length and 32 / 128, timer ranges of
   §1.1, `expire-interval` greater than `refresh-interval` and
   `retry-interval`) go in `config/check.rs` and the config callbacks.
-* Changing `address`, `port`, `vrf`, `source-address` or `tcp-ao` resets
-  that cache's session. A changed timer override is the interval in use
-  from the commit on, and is what each timer runs for the next time it
-  is started; a timer that is running is left alone. Deleting a cache
-  removes its contribution immediately.
+* Changing `address`, `port` or `vrf` makes the cache another cache: its
+  session starts over with a Reset Query. Changing `source-address` or
+  `tcp-ao` changes the way to the same cache: a new connection, which
+  asks with a Serial Query from the serial held (PR 6's notes in §6). A
+  changed timer override is the interval in use from the commit on, and
+  is what each timer runs for the next time it is started; a timer that
+  is running is left alone. Deleting a cache removes its contribution
+  immediately.
 * A cache may not be named `static` (the name the `Source` column gives
   the configuration), and there are at most 31 caches: a VRP's sources
   are one bit each in a 32-bit word. Both are commit checks
-  (`check::rpki_cache`), with the timer ordering above.
+  (`check::rpki_cache`), with the timer ordering above, and with what
+  PR 6 added: `source-address` is of the family of `address`, `vrf` is
+  not `default`, and `tcp-ao` names a key chain.
 
 No knob is added under `router bgp` or `router bgp vrf X` in the first cut.
 
@@ -440,9 +445,14 @@ Three separate things, all covered:
    `BgpVrfMsg::Tracing` mirror pattern). There is no unsubscribe at
    despawn: the task's channel closes and the actor forgets it (§5.3).
 2. **Reaching a cache through a VRF.** `rpki cache NAME vrf V` builds the
-   session socket with `ProtoContext::for_vrf_no_rib`. The actor learns VRF
-   ids the way protocols do — config intent plus `RibRx::VrfAdd` — and the
-   session waits in `Idle (vrf not ready)` until both are present.
+   session socket with `ProtoContext::for_vrf`, bound to the VRF's
+   device. The actor learns the VRFs the way protocols do — config intent
+   plus `RibRx::VrfAdd` — and the cache waits in `idle (vrf V not ready)`
+   until both are present. It is never dialed with a socket that is not
+   bound to that device, so a session is only ever made inside the VRF
+   (PR 6's notes in §6 have what the kernel does while the VRF's table
+   has no route to the cache). The VRPs the cache sends are the
+   daemon's, as any cache's.
 3. **Routes that cross between tables.** A route imported into a VRF from
    VPNv4/v6, or exported from one, is not a received unicast route there:
    it is not validated and shows `not-found`. Validation happens where the
@@ -596,7 +606,11 @@ of Data (§8.5).
 ### 5.5 RTR session FSM
 
 `Idle → Connecting → Syncing(reset) → Synced ⇄ Syncing(serial)`, with
-`Retry` wait on any failure. PDUs between Cache Response and End of Data
+`Retry` wait on any failure. A cache that cannot be dialed yet (no
+address, its VRF not in the kernel, no key of its key chain) is `Idle`
+with the reason; a connection the kernel refused to attempt waits five
+seconds in `Retry`, not the Retry interval (PR 6's notes in §6). PDUs
+between Cache Response and End of Data
 accumulate in a pending set; End of Data hands the actor one delta
 (serial query) or one complete set (reset query), which the actor diffs
 against that cache's current contribution before writing. Expire is
@@ -891,9 +905,129 @@ bytes, enforce the fixed length of each type, and never panic on input.
   BGP's `rpki` tracing category; a show that streams the table instead
   of rendering it whole.
 
-### PR 6 — cache in a VRF, source address, TCP-AO
-* `vrf`, `source-address`, `tcp-ao { key-chain }` on a cache; a key-chain
-  consumer must `Register` with the policy actor or nothing is installed.
+### PR 6 — cache in a VRF, source address, TCP-AO — built
+* `rpki cache NAME vrf V`, `source-address A` and
+  `tcp-ao { key-chain K; include-tcp-options BOOL; }` — the grouping a
+  BGP neighbor's `tcp-ao` is made of (`zba:bgp-tcp-ao-extension`).
+* **A cache has a session while a connection to it can be made**
+  (`Rpki::dial_of`): it has an address, its `source-address` is of that
+  address's family, its VRF is in the kernel, and its key chain has a
+  key TCP-AO can use. Until then it is idle, and `show rpki` and
+  `show rpki cache` say what it waits for: `idle (no address)`,
+  `idle (source-address is not of the family of address)`,
+  `idle (vrf mgmt not ready)`, `idle (tcp-ao has no key-chain)`,
+  `idle (key-chain RTR has no usable key)`. What the cache sent before
+  stays in use meanwhile and goes at Expire, whose clock does not stop.
+  **A cache with `tcp-ao` is never dialed without the key**, and a cache
+  with `vrf` never with a socket that is not bound to the VRF's device.
+* **Which cache, and the way to it.** `address`, `port` and `vrf` say
+  which cache it is — the same address in another VRF is another host.
+  A change of one starts the session over, as in PR 5: a Reset Query,
+  with what the old cache sent in use until the answer is complete.
+  `source-address`, the key (another chain, another key in the chain,
+  `include-tcp-options`) and the VRF's device are the way to the same
+  cache. A change of one closes the connection and opens another, which
+  asks with a Serial Query from the serial held. §3.1 first said every
+  one of these "resets the session"; there is no reason to throw away
+  the serial of a cache that is the same cache.
+* **VRFs.** The task subscribes to the RIB as a protocol does
+  (`config.subscribe_to_rib("rpki")` in `main.rs`) and keeps what
+  `RibRx::VrfAdd` and `VrfDel` say: the name, the table and the device.
+  Everything else the RIB tells a subscriber is passed over. A VRF that
+  comes back as another device has its connections made again. When a
+  VRF is deleted the router closes its connections in it; the cache
+  does not see that, since a socket bound to a device that is gone has
+  no way out, and learns of it by its own keepalive.
+* **The socket** (`conn::socket`) is made by
+  `ProtoContext::for_vrf(rib, table_id, name)` or `default_table(rib)`
+  with the task's own `RibClient`. Not `for_vrf_no_rib`, as §4.2 first
+  said: that makes a channel per call and leaks its receiver, and a
+  socket is made per attempt. Then the TCP-AO key
+  (`bgp::auth::set_tcp_ao_key`, for the cache's address) before the
+  connect, so that the SYN carries it, then the bind to the source
+  address.
+* **Key chains.** The task subscribes to the policy task as `rpki` and
+  `Register`s each chain a cache names (`KeyChainScope::RpkiCache`):
+  once per chain, however many caches name it, and `Unregister` when
+  the last one no longer does. The key is the one a BGP neighbor would
+  take (`AoConfig::resolve`): the key of the lowest key ID, if it has
+  an algorithm TCP-AO has, a send-id, a recv-id and a key string.
+  Lifetimes are not looked at, and a key is not rolled over inside a
+  connection: a changed key makes a new connection. What the policy
+  task says of a chain no cache names any more is dropped.
+* **A connection that could not be attempted** (`ConnEvent::Undialed`,
+  `Session::undialed`). The socket could not be made as configured (the
+  VRF's device, the key, the source address), or the kernel refused the
+  connect call itself: no route to the cache in the table, no address
+  to send from. No SYN was sent, so this is not the failed query
+  RFC 8210 §6 has the Retry interval for. It is tried again in 5 s
+  (`rtr::UNDIALED_RETRY`), or in the Retry interval when that is
+  shorter; it counts as a failure and is the `Last error` shown.
+  A connection that was attempted and refused, reset or not answered
+  waits the Retry interval, as before. The two are told apart by
+  whether the `connect(2)` call itself fails, which `conn::connect`
+  makes on the non-blocking socket before it waits for the outcome,
+  and not by the error's number: `EHOSTUNREACH` is what a VRF's
+  `unreachable default` route gives at once, and also what an ARP
+  failure gives three seconds later.
+  **This changes the default-VRF case of PR 5 too.** A router that
+  starts before its routes or addresses are there (an interface not yet
+  in its VRF, IPv6 duplicate address detection) had its first sync ten
+  minutes later; it now has it within seconds of the route.
+* **A VRF's table with no route to the cache, and a main table with
+  one.** Not this PR's to mend, and measured on kernel 6.8 on
+  2026-12-07: the lookup of a socket bound to a VRF's device goes on
+  from the VRF's table to the main table when the VRF's has no route,
+  unless the VRF's table ends in an `unreachable default`, and zebra-rs
+  puts none there. The connect call then does not fail: SYNs leave by
+  the main table's interface, from an address of the VRF if it has one
+  and from 0.0.0.0 if not. What the cache answers arrives outside the
+  VRF and does not reach the socket, so no session is made that way;
+  the attempt ends after `CONNECT_TIMEOUT` and the Retry interval
+  follows, ten minutes at first. So the quick retry above covers a
+  router whose global table has no route to the cache either, or whose
+  VRF table has the `unreachable default` an operator put there; it
+  does not cover one with a default route in the global table and a
+  VRF route that comes late. The same lookup serves a BGP neighbor in
+  a VRF and forwarded packets. The mend is the RIB's: an
+  `unreachable default` of the highest metric in every VRF's table
+  (the kernel's `vrf.rst` asks for it), after which the connect call
+  fails at once and the quick retry applies.
+* Commit checks (`check::rpki_cache`): `source-address` and `address`
+  of one family; `vrf default` (no VRF has that name); `tcp-ao`
+  without `key-chain` (the schema's `mandatory` says so when another
+  leaf of `tcp-ao` is set, the check when the container is bare). A
+  startup configuration is only warned about, which is why each has an
+  `idle (…)` state. A `vrf` that is not configured is not refused: the
+  cache waits for it.
+* `show rpki cache`: the lines `VRF:`, `Source address:` and
+  `TCP-AO: key-chain K, send-id N, recv-id M` when configured; JSON
+  `vrf`, `source_address`, `tcp_ao`. The key is not shown, logged or
+  traced.
+* Tests: `rpki/cache_tests.rs` (what a cache waits for and what ends
+  the wait, which changes ask for everything and which for what changed,
+  the `Register`s, the show output; the task with a real policy task
+  and a RIB channel beside it), `rpki/conn.rs` on loopback (the source
+  address, each way a socket cannot be made, a connect the kernel
+  refuses, and TCP-AO against a keyed listener: the key, its IDs, the
+  TCP-options flag, and a cache that hears no other key; skipped where
+  the kernel has no TCP-AO), `rpki/rtr_tests.rs` (`undialed`), the
+  grammar and the commit through the manager, `check::rpki_cache`.
+* BDD `bgp_rpki_rtr_vrf.feature`: a cache whose VRF does not exist is
+  not spoken to through the global table, where it answers; with the
+  VRF and no route the connection is not attempted, and it is there
+  within seconds of the address, with no `retry-interval` configured;
+  an IPv6 cache through the VRF; the same address without `vrf` is
+  looked for in the global table; the source address; a cache under
+  TCP-AO waits for the key chain, hears no other key, and is reached at
+  once when the key is changed; the key chain deleted and back; the VRF
+  deleted and back, with a delta fetched on return. The stub cache
+  takes `tcp-ao=PREFIX,SEND,RECV,KEY` and logs where a connection came
+  from.
+* Not here: a `source-interface`; TCP-MD5, SSH or TLS for a cache
+  (RFC 8210 §9 lists them); key lifetimes and rollover inside a
+  connection, which BGP's TCP-AO has not either; a log line when a
+  cache has waited long.
 
 ### PR 7 — documentation
 * Book: a new BGP chapter (next free number, `ch-02-50-bgp-rpki.md`

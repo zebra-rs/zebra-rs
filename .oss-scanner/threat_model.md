@@ -27,8 +27,19 @@ Untrusted:
 - **RPKI-to-Router (RTR, TCP, port 323 unless configured)** when
   `rpki cache` is configured. zebra-rs is the client: it connects out to
   each configured cache (`zebra-rs/src/rpki/conn.rs`) and listens for
-  nothing. The transport is plain TCP with no authentication, so the
-  cache and anything on the path to it are untrusted: the PDUs are
+  nothing. The socket is bound to the device of the cache's VRF when
+  it has one (`rpki cache NAME vrf V`), so a session is only made
+  inside that VRF; while the VRF's table has no route to the cache the
+  kernel's lookup goes on to the main table (zebra-rs puts no
+  `unreachable default` in a VRF's table) and a SYN can leave by it,
+  to which the answer does not reach the socket. The transport
+  is plain TCP with no authentication unless the cache has `tcp-ao`
+  (RFC 5925, the key from a `key-chains` chain, installed through
+  `zebra-rs/src/bgp/auth.rs` before the connect); such a cache is not
+  spoken to without the key, and the key is not shown, logged or
+  traced. TCP-AO authenticates the segments, not what the cache says,
+  so the cache is untrusted either way, and without `tcp-ao` so is
+  anything on the path to it: the PDUs are
   decoded by `rtr_packet::Packet::decode` and drive the session in
   `zebra-rs/src/rpki/rtr.rs`. What a cache says decides the validation
   state (valid / invalid / not-found) of every BGP route, in every VRF,

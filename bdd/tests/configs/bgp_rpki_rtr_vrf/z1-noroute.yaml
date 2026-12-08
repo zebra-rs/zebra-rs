@@ -1,0 +1,16 @@
+# VRF mgmt is there, with h1 in it, and h1 has no address: the VRF has no
+# route to the cache.
+vrf:
+- name: mgmt
+interface:
+- if-name: h1
+  vrf: mgmt
+rpki:
+  cache:
+  - name: rtr1
+    address: 10.0.10.10
+    port: 3323
+    vrf: mgmt
+  tracing:
+    session: null
+    packet: null

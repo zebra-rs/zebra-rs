@@ -1,0 +1,4 @@
+# rtr2, the cache that is heard under TCP-AO only: Session ID 9.
+session 9
+timers 1800 30 3600
+10.2.0.0/24 24 65002

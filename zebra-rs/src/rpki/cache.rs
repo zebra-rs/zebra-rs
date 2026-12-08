@@ -4,6 +4,9 @@
 //! set rpki cache rpki1 address 192.0.2.10
 //! set rpki cache rpki1 port 3323
 //! set rpki cache rpki1 retry-interval 30
+//! set rpki cache rpki1 vrf mgmt
+//! set rpki cache rpki1 source-address 192.0.2.1
+//! set rpki cache rpki1 tcp-ao key-chain RTR
 //! ```
 //!
 //! A cache is known by its name. Each has one RTR session
@@ -16,6 +19,12 @@
 //! the rest: it opens the connections the session asks for, hands it
 //! the PDUs that come, and writes what an End of Data brings into the
 //! database, in one step, before the subscribers are told.
+//!
+//! A cache has a session while there is a way to open a connection to it
+//! as configured ([`Dial`]): an address, its VRF in the kernel, a key of
+//! its key chain that can be used. Until then it waits ([`Waiting`]),
+//! and it starts the moment the last of them is there. A cache with
+//! `tcp-ao` is never spoken to without it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
@@ -27,14 +36,20 @@ use ipnet::IpNet;
 use rtr_packet::{Packet, RTR_PORT};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::bgp::auth::AoConfig;
 use crate::config::{Args, ConfigOp};
+use crate::policy::{self, KeyChainScope, PolicyRx, PolicyType};
+use crate::rib::api::RibRx;
 
-use super::conn::{ConnCmd, ConnEvent};
+use super::conn::{ConnCmd, ConnEvent, Dial, VrfDevice};
 use super::inst::{CHANGED_ALL_ABOVE, LastChange, Rpki, changed};
 use super::rtr::{Action, Overrides, Session, State, Update};
 use super::table::{MAX_CACHES, Sources, Vrp, VrpTable};
 
 const CACHE: &str = "/rpki/cache";
+
+/// The name the policy task knows this one by.
+pub(super) const PROTO: &str = "rpki";
 
 /// More changes than this in one End of Data are made to a copy of the
 /// table, which then takes the table's place: the routes being validated
@@ -52,8 +67,8 @@ struct Leaf<T> {
     value: T,
 }
 
-fn value<T: Copy>(leaf: &Option<Leaf<T>>) -> Option<T> {
-    leaf.as_ref().map(|leaf| leaf.value)
+fn value<T: Clone>(leaf: &Option<Leaf<T>>) -> Option<T> {
+    leaf.as_ref().map(|leaf| leaf.value.clone())
 }
 
 /// `Set` or `Delete` of one leaf.
@@ -71,17 +86,29 @@ fn edit<T: FromStr>(slot: &mut Option<Leaf<T>>, set: bool, word: String) -> Resu
 struct Leaves {
     address: Option<Leaf<IpAddr>>,
     port: Option<Leaf<u16>>,
+    vrf: Option<Leaf<String>>,
+    source: Option<Leaf<IpAddr>>,
+    /// `tcp-ao` itself, which is there with or without its leaves.
+    ao: bool,
+    ao_key_chain: Option<Leaf<String>>,
+    ao_tcp_options: Option<Leaf<bool>>,
     refresh: Option<Leaf<u32>>,
     retry: Option<Leaf<u32>>,
     expire: Option<Leaf<u32>>,
 }
 
 /// One cache as configured.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CacheEntry {
     /// Without one there is nothing to connect to: the cache stays idle.
     pub address: Option<IpAddr>,
     pub port: Option<u16>,
+    /// The VRF the cache is reached through, when not the global table.
+    pub vrf: Option<String>,
+    /// The local address of the connection, when not the kernel's choice.
+    pub source: Option<IpAddr>,
+    /// `tcp-ao`. Its key chain is empty when none is named.
+    pub ao: Option<AoConfig>,
     pub overrides: Overrides,
 }
 
@@ -91,6 +118,52 @@ impl CacheEntry {
     pub fn remote(&self) -> Option<SocketAddr> {
         self.address
             .map(|address| SocketAddr::new(address, self.port.unwrap_or(RTR_PORT)))
+    }
+
+    /// Which cache this is: where it listens, in which routing table.
+    /// The same address in another VRF is another host.
+    fn target(&self) -> (Option<SocketAddr>, Option<&str>) {
+        (self.remote(), self.vrf.as_deref())
+    }
+
+    /// The key chain a session to the cache needs a key of.
+    fn key_chain(&self) -> Option<&str> {
+        self.ao
+            .as_ref()
+            .map(|ao| ao.key_chain.as_str())
+            .filter(|name| !name.is_empty())
+    }
+}
+
+/// What a cache is waiting for before it has a session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Waiting {
+    /// `address`.
+    Address,
+    /// A `source-address` of the family of `address`. The commit check
+    /// refuses the pair; a startup configuration is only warned about.
+    SourceFamily,
+    /// The VRF: it is not in the kernel (yet).
+    Vrf(String),
+    /// `tcp-ao key-chain`.
+    KeyChain,
+    /// A key of the chain that TCP-AO can use: with an algorithm, a
+    /// send-id, a recv-id and a key string. The chain may not be there
+    /// at all.
+    Key(String),
+}
+
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Waiting::Address => write!(f, "no address"),
+            Waiting::SourceFamily => {
+                write!(f, "source-address is not of the family of address")
+            }
+            Waiting::Vrf(name) => write!(f, "vrf {name} not ready"),
+            Waiting::KeyChain => write!(f, "tcp-ao has no key-chain"),
+            Waiting::Key(name) => write!(f, "key-chain {name} has no usable key"),
+        }
     }
 }
 
@@ -130,17 +203,27 @@ impl CacheConfig {
             return Ok(());
         }
         let leaf = path.strip_prefix(CACHE).unwrap_or_default();
-        let word = args
-            .string()
-            .with_context(|| format!("rpki cache {name}: missing value"))?;
         if !set && !self.entries.contains_key(&name) {
             return Ok(());
         }
+        if leaf == "/tcp-ao" {
+            // The container, which a line of its own sets and deletes.
+            // Deleting it sends a line for each leaf under it as well.
+            self.entries.entry(name).or_default().ao = set;
+            return Ok(());
+        }
+        let word = args
+            .string()
+            .with_context(|| format!("rpki cache {name}: missing value"))?;
         let entry = self.entries.entry(name.clone()).or_default();
         let what = format!("rpki cache {name} {} {word}", leaf.trim_start_matches('/'));
         match leaf {
             "/address" => edit(&mut entry.address, set, word),
             "/port" => edit(&mut entry.port, set, word),
+            "/vrf" => edit(&mut entry.vrf, set, word),
+            "/source-address" => edit(&mut entry.source, set, word),
+            "/tcp-ao/key-chain" => edit(&mut entry.ao_key_chain, set, word),
+            "/tcp-ao/include-tcp-options" => edit(&mut entry.ao_tcp_options, set, word),
             "/refresh-interval" => edit(&mut entry.refresh, set, word),
             "/retry-interval" => edit(&mut entry.retry, set, word),
             "/expire-interval" => edit(&mut entry.expire, set, word),
@@ -154,9 +237,19 @@ impl CacheConfig {
         self.entries
             .iter()
             .map(|(name, leaves)| {
+                let key_chain = value(&leaves.ao_key_chain);
+                // A leaf of `tcp-ao` stands for the container: its own
+                // line may come after them.
+                let ao = leaves.ao || key_chain.is_some() || leaves.ao_tcp_options.is_some();
                 let entry = CacheEntry {
                     address: value(&leaves.address),
                     port: value(&leaves.port),
+                    vrf: value(&leaves.vrf),
+                    source: value(&leaves.source),
+                    ao: ao.then(|| AoConfig {
+                        key_chain: key_chain.unwrap_or_default(),
+                        include_tcp_options: value(&leaves.ao_tcp_options).unwrap_or(true),
+                    }),
                     overrides: Overrides {
                         refresh: value(&leaves.refresh),
                         retry: value(&leaves.retry),
@@ -182,12 +275,24 @@ pub struct Cache {
     pub source: Sources,
     pub entry: CacheEntry,
     pub session: Session,
+    /// What the session's connections are opened with. There is none
+    /// while the cache waits, and the session is then idle.
+    pub dial: Option<Dial>,
+    /// What the cache waits for, when it has no session for the want of
+    /// it.
+    pub waiting: Option<Waiting>,
+    /// Whether the session is to start over when it next starts: the
+    /// cache it had been speaking to was another one, or `clear rpki
+    /// cache` asked for it.
+    anew: bool,
     conn: Option<Conn>,
     /// VRPs the database holds from this cache.
     pub v4: usize,
     pub v6: usize,
-    /// The session's state as last looked at, and since when.
+    /// The session's state as last looked at, with what the cache was
+    /// waiting for, and since when.
     pub state: State,
+    seen_waiting: Option<Waiting>,
     pub since: Instant,
     /// The error last looked at, and the last one logged as a warning.
     seen_error: Option<(Instant, String)>,
@@ -203,7 +308,11 @@ impl Cache {
             source,
             entry,
             state: session.state(),
+            seen_waiting: None,
             session,
+            dial: None,
+            waiting: None,
+            anew: false,
             conn: None,
             v4: 0,
             v6: 0,
@@ -216,6 +325,19 @@ impl Cache {
 
     fn conn_is(&self, id: u64) -> bool {
         self.conn.as_ref().is_some_and(|conn| conn.id == id)
+    }
+
+    /// Where the session stands, as `show rpki` says it: with what the
+    /// cache waits for, when it has no session.
+    pub fn standing(&self) -> String {
+        standing(self.state, self.waiting.as_ref())
+    }
+}
+
+fn standing(state: State, waiting: Option<&Waiting>) -> String {
+    match waiting {
+        Some(waiting) => format!("{} ({waiting})", state.as_str()),
+        None => state.as_str().to_string(),
     }
 }
 
@@ -293,17 +415,190 @@ impl Rpki {
             .find(|source| used & source == 0)
     }
 
+    /// How a connection to the cache of `entry` is opened, or what there
+    /// is to wait for before one can be.
+    fn dial_of(&self, entry: &CacheEntry) -> Result<Dial, Waiting> {
+        let remote = entry.remote().ok_or(Waiting::Address)?;
+        if entry
+            .source
+            .is_some_and(|source| source.is_ipv4() != remote.is_ipv4())
+        {
+            return Err(Waiting::SourceFamily);
+        }
+        let vrf = match &entry.vrf {
+            Some(name) => Some(
+                self.vrfs
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| Waiting::Vrf(name.clone()))?,
+            ),
+            None => None,
+        };
+        let ao = match &entry.ao {
+            Some(ao) if ao.key_chain.is_empty() => return Err(Waiting::KeyChain),
+            Some(ao) => Some(
+                ao.resolve(&self.key_chains)
+                    .ok_or_else(|| Waiting::Key(ao.key_chain.clone()))?,
+            ),
+            None => None,
+        };
+        Ok(Dial {
+            remote,
+            vrf,
+            source: entry.source,
+            ao,
+        })
+    }
+
+    /// Bring the session of `cache` to what its configuration, the VRFs
+    /// and the key chains now make of it.
+    ///
+    /// With nothing to wait for it has a session. One that is to start
+    /// anew asks for everything; one whose way to the same cache changed
+    /// (the source address, the key, the VRF's device) opens a new
+    /// connection and asks for what changed since the serial it holds.
+    /// A cache that waits has none, and what it sent stays in use until
+    /// Expire.
+    fn settle(&mut self, cache: &mut Cache, now: Instant) {
+        let actions = match self.dial_of(&cache.entry) {
+            Err(waiting) => {
+                cache.waiting = Some(waiting);
+                cache.dial = None;
+                cache.session.stop()
+            }
+            Ok(dial) => {
+                cache.waiting = None;
+                let same = cache.dial.as_ref() == Some(&dial);
+                cache.dial = Some(dial);
+                if std::mem::take(&mut cache.anew) {
+                    cache.session.restart(now)
+                } else if same {
+                    Vec::new()
+                } else {
+                    let mut actions = cache.session.stop();
+                    actions.extend(cache.session.start(now));
+                    actions
+                }
+            }
+        };
+        self.act(cache, actions, now);
+    }
+
+    /// [`Self::settle`] for each cache `of` picks by its configuration.
+    fn settle_each(&mut self, now: Instant, of: impl Fn(&CacheEntry) -> bool) {
+        let names: Vec<String> = self
+            .caches
+            .values()
+            .filter(|cache| of(&cache.entry))
+            .map(|cache| cache.name.clone())
+            .collect();
+        for name in names {
+            self.with_cache(&name, now, |rpki, cache| rpki.settle(cache, now));
+        }
+    }
+
+    /// One message of the RIB, at `now`. Of all it tells a subscriber,
+    /// the VRFs are what this task is after: a cache in a VRF has its
+    /// session while the VRF is in the kernel. A VRF that comes back as
+    /// another device has the connections in it made again.
+    pub fn rib_msg(&mut self, now: Instant, msg: RibRx) {
+        let name = match msg {
+            RibRx::VrfAdd {
+                name,
+                table_id,
+                ifindex,
+            } => {
+                let device = VrfDevice {
+                    name: name.clone(),
+                    table_id,
+                    ifindex,
+                };
+                if self.vrfs.get(&name) == Some(&device) {
+                    return;
+                }
+                self.vrfs.insert(name.clone(), device);
+                name
+            }
+            RibRx::VrfDel { name } => {
+                if self.vrfs.remove(&name).is_none() {
+                    return;
+                }
+                name
+            }
+            _ => return,
+        };
+        self.settle_each(now, |entry| entry.vrf.as_deref() == Some(name.as_str()));
+    }
+
+    /// One message of the policy task, at `now`: a key chain a cache
+    /// names was made, changed or deleted. A session under a key that is
+    /// no longer the chain's is made again under the one that is.
+    pub fn policy_msg(&mut self, now: Instant, msg: PolicyRx) {
+        let PolicyRx::KeyChain {
+            name, key_chain, ..
+        } = msg
+        else {
+            return;
+        };
+        // What is said of a chain no cache names any more is old news.
+        if !self.key_chains_watched.contains(&name) {
+            return;
+        }
+        match key_chain {
+            Some(key_chain) => self.key_chains.insert(name.clone(), key_chain),
+            None => self.key_chains.remove(&name),
+        };
+        self.settle_each(now, |entry| entry.key_chain() == Some(name.as_str()));
+    }
+
+    /// Have the policy task tell of the key chains `wanted`, and of no
+    /// other. It answers a new one with the chain as it is, if it is
+    /// there; a chain that is not asked for any more is forgotten here.
+    fn watch_key_chains(&mut self, wanted: BTreeSet<String>) {
+        let policy_type = PolicyType::KeyChain(KeyChainScope::RpkiCache);
+        let send = |msg: policy::Message| {
+            if let Some(tx) = &self.policy_tx {
+                let _ = tx.send(msg);
+            }
+        };
+        for name in self.key_chains_watched.difference(&wanted) {
+            self.key_chains.remove(name);
+            send(policy::Message::Unregister {
+                proto: PROTO.to_string(),
+                name: name.clone(),
+                ident: 0,
+                policy_type,
+            });
+        }
+        for name in wanted.difference(&self.key_chains_watched) {
+            send(policy::Message::Register {
+                proto: PROTO.to_string(),
+                name: name.clone(),
+                ident: 0,
+                policy_type,
+            });
+        }
+        self.key_chains_watched = wanted;
+    }
+
     /// Bring the caches to what the configuration now stands for.
     ///
-    /// A cache that is gone takes its VRPs with it, at once. One whose
-    /// address or port changed starts over, as `clear rpki cache` does:
-    /// what was learned at the old address stays in use until the first
-    /// End of Data from the new one, or until Expire.
+    /// A cache that is gone takes its VRPs with it, at once. One that is
+    /// now another cache (its address, port or VRF changed) starts over,
+    /// as `clear rpki cache` does: what was learned from the old one
+    /// stays in use until the first End of Data from the new one, or
+    /// until Expire.
     pub(super) fn commit_caches(&mut self, now: Instant) {
         if !std::mem::take(&mut self.caches_dirty) {
             return;
         }
         let wanted = self.cache_config.caches();
+        self.watch_key_chains(
+            wanted
+                .values()
+                .filter_map(|entry| entry.key_chain().map(str::to_string))
+                .collect(),
+        );
         let gone: Vec<String> = self
             .caches
             .keys()
@@ -324,16 +619,9 @@ impl Rpki {
         for (name, entry) in wanted {
             let mut cache = match self.caches.remove(&name) {
                 Some(mut cache) => {
-                    let moved = cache.entry.remote() != entry.remote();
-                    cache.entry = entry;
+                    cache.anew |= cache.entry.target() != entry.target();
                     cache.session.set_overrides(entry.overrides);
-                    if moved {
-                        let actions = match entry.remote() {
-                            Some(_) => cache.session.restart(now),
-                            None => cache.session.stop(),
-                        };
-                        self.act(&mut cache, actions, now);
-                    }
+                    cache.entry = entry;
                     cache
                 }
                 None => {
@@ -343,17 +631,13 @@ impl Rpki {
                         );
                         continue;
                     };
-                    let mut cache = Cache::new(name.clone(), source, entry, now);
                     // From here on `rpki` is in use, whether or not the
                     // cache has sent anything yet.
                     self.db.set_source(source, true);
-                    if entry.remote().is_some() {
-                        let actions = cache.session.start(now);
-                        self.act(&mut cache, actions, now);
-                    }
-                    cache
+                    Cache::new(name.clone(), source, entry, now)
                 }
             };
+            self.settle(&mut cache, now);
             self.note(&mut cache, now);
             self.caches.insert(name, cache);
         }
@@ -376,10 +660,8 @@ impl Rpki {
         }
         for name in names {
             self.with_cache(&name, now, |rpki, cache| {
-                if cache.entry.remote().is_some() {
-                    let actions = cache.session.restart(now);
-                    rpki.act(cache, actions, now);
-                }
+                cache.anew = true;
+                rpki.settle(cache, now);
             });
         }
     }
@@ -454,6 +736,11 @@ impl Rpki {
                 let actions = cache.session.lost(now, &why);
                 rpki.act(cache, actions, now);
             }
+            ConnEvent::Undialed(why) => {
+                cache.conn = None;
+                let actions = cache.session.undialed(now, &why);
+                rpki.act(cache, actions, now);
+            }
         });
     }
 
@@ -462,12 +749,12 @@ impl Rpki {
         for action in actions {
             match action {
                 Action::Connect => {
-                    let Some(remote) = cache.entry.remote() else {
+                    let Some(dial) = cache.dial.clone() else {
                         continue;
                     };
                     let id = self.next_conn;
                     self.next_conn += 1;
-                    let tx = (self.connector)(id, remote, self.conn_tx.clone());
+                    let tx = (self.connector)(id, dial, self.conn_tx.clone());
                     cache.conn = Some(Conn { id, tx });
                 }
                 Action::Send(packet) => {
@@ -589,16 +876,17 @@ impl Rpki {
             }
         }
         let state = cache.session.state();
-        if state != cache.state {
+        if state != cache.state || cache.waiting != cache.seen_waiting {
             if self.tracing.session() {
                 tracing::info!(
                     "rpki cache {}: {} -> {}",
                     cache.name,
-                    cache.state.as_str(),
-                    state.as_str()
+                    standing(cache.state, cache.seen_waiting.as_ref()),
+                    standing(state, cache.waiting.as_ref())
                 );
             }
             cache.state = state;
+            cache.seen_waiting = cache.waiting.clone();
             cache.since = now;
         }
     }

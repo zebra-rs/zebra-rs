@@ -18,10 +18,13 @@ use rtr_packet::{EndOfData, Ipv4Prefix, Ipv6Prefix, Packet, Pdu, Timers, Version
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 
+use crate::bgp::auth::{AoConfig, ResolvedAoKey};
 use crate::config::{Args, ConfigOp};
+use crate::policy::{self, CryptoAlgorithm, Key, KeyChain, KeyChainScope, PolicyRx, PolicyType};
+use crate::rib::api::RibRx;
 
 use super::cache::{CacheConfig, CacheEntry};
-use super::conn::{ConnCmd, ConnEvent, Connector, Events};
+use super::conn::{self, ConnCmd, ConnEvent, Connector, Events, VrfDevice};
 use super::inst::{Message, Rpki, RpkiRx};
 use super::rtr::{Overrides, State};
 use super::show;
@@ -40,6 +43,8 @@ const T: Timers = Timers {
 pub(crate) struct Dial {
     pub id: u64,
     pub remote: SocketAddr,
+    /// All it was to be opened with, `remote` among it.
+    pub how: conn::Dial,
     /// Where the connection reports, for a test that runs the task's
     /// event loop.
     pub events: Events,
@@ -53,11 +58,12 @@ pub(crate) type Dials = Arc<Mutex<Vec<Dial>>>;
 pub(crate) fn recorder() -> (Connector, Dials) {
     let dials = Dials::default();
     let noted = dials.clone();
-    let connector: Connector = Box::new(move |id, remote, events| {
+    let connector: Connector = Box::new(move |id, how, events| {
         let (tx, rx) = mpsc::unbounded_channel();
         noted.lock().unwrap().push(Dial {
             id,
-            remote,
+            remote: how.remote,
+            how,
             events,
             rx,
         });
@@ -160,13 +166,49 @@ fn changed(v4: &[&str], v6: &[&str]) -> RpkiRx {
     }
 }
 
-/// The task, the clock it is told the time by, its connections, and a
-/// subscriber.
+/// A key chain of one key, `key_id`, that TCP-AO can use: HMAC-SHA-1,
+/// send-id 5, recv-id 6.
+fn chain(key_id: u64, secret: &str) -> KeyChain {
+    let key = Key {
+        algo: Some(CryptoAlgorithm::HmacSha1),
+        key_material: secret.as_bytes().to_vec(),
+        send_id: Some(5),
+        recv_id: Some(6),
+        ..Key::default()
+    };
+    KeyChain {
+        keys: [(key_id, key)].into(),
+        ..KeyChain::default()
+    }
+}
+
+/// The key of [`chain`] as a connection is opened under it.
+fn key(secret: &str) -> ResolvedAoKey {
+    ResolvedAoKey {
+        alg_name: "hmac(sha1)",
+        key_material: secret.as_bytes().to_vec(),
+        send_id: 5,
+        recv_id: 6,
+        include_tcp_options: true,
+    }
+}
+
+fn device(name: &str, table_id: u32, ifindex: u32) -> VrfDevice {
+    VrfDevice {
+        name: name.to_string(),
+        table_id,
+        ifindex,
+    }
+}
+
+/// The task, the clock it is told the time by, its connections, a
+/// subscriber, and what it asks the policy task.
 struct Lab {
     rpki: Rpki,
     dials: Dials,
     t0: Instant,
     told: UnboundedReceiver<RpkiRx>,
+    policy: UnboundedReceiver<policy::Message>,
 }
 
 impl Lab {
@@ -178,12 +220,79 @@ impl Lab {
             tx,
         });
         assert_eq!(told.try_recv(), Ok(RpkiRx::ChangedAll));
+        let (policy_tx, mut policy) = mpsc::unbounded_channel();
+        rpki.policy_attach(policy_tx);
+        // Where its answers are to go, before anything is asked.
+        match policy.try_recv() {
+            Ok(policy::Message::Subscribe { proto, .. }) => assert_eq!(proto, "rpki"),
+            _ => panic!("not subscribed to the policy task"),
+        }
         Self {
             rpki,
             dials,
             t0: Instant::now(),
             told,
+            policy,
         }
+    }
+
+    /// The key chains the task asked the policy task to tell of, and
+    /// those it asked it to tell of no more, since the last call.
+    fn asked(&mut self) -> Vec<String> {
+        let scope = PolicyType::KeyChain(KeyChainScope::RpkiCache);
+        let mut out = Vec::new();
+        while let Ok(msg) = self.policy.try_recv() {
+            let (what, proto, name, policy_type) = match msg {
+                policy::Message::Register {
+                    proto,
+                    name,
+                    policy_type,
+                    ..
+                } => ("register", proto, name, policy_type),
+                policy::Message::Unregister {
+                    proto,
+                    name,
+                    policy_type,
+                    ..
+                } => ("unregister", proto, name, policy_type),
+                _ => panic!("neither a register nor an unregister"),
+            };
+            assert_eq!((proto.as_str(), policy_type), ("rpki", scope));
+            out.push(format!("{what} {name}"));
+        }
+        out
+    }
+
+    /// The RIB tells of a VRF in the kernel.
+    fn vrf_add(&mut self, secs: u64, name: &str, table_id: u32, ifindex: u32) {
+        let msg = RibRx::VrfAdd {
+            name: name.to_string(),
+            table_id,
+            ifindex,
+        };
+        self.rpki.rib_msg(self.at(secs), msg);
+    }
+
+    fn vrf_del(&mut self, secs: u64, name: &str) {
+        let name = name.to_string();
+        self.rpki.rib_msg(self.at(secs), RibRx::VrfDel { name });
+    }
+
+    /// The policy task tells of the key chain `name`: what it is now, or
+    /// that it is gone.
+    fn key_chain(&mut self, secs: u64, name: &str, key_chain: Option<KeyChain>) {
+        let msg = PolicyRx::KeyChain {
+            name: name.to_string(),
+            ident: 0,
+            policy_type: PolicyType::KeyChain(KeyChainScope::RpkiCache),
+            key_chain,
+        };
+        self.rpki.policy_msg(self.at(secs), msg);
+    }
+
+    /// Where the session of `name` stands, as `show rpki` says it.
+    fn standing(&self, name: &str) -> String {
+        self.rpki.caches[name].standing()
     }
 
     fn at(&self, secs: u64) -> Instant {
@@ -236,6 +345,17 @@ impl Lab {
     fn lost(&mut self, secs: u64, dial: &Dial) {
         let why = "the cache closed the connection".to_string();
         self.event(secs, dial, ConnEvent::Lost(why));
+    }
+
+    /// The first answer of the cache on `dial`, at `secs`: `vrps` under
+    /// Session ID 7 and serial 1.
+    fn first_answer(&mut self, secs: u64, dial: &mut Dial, vrps: &[Vrp]) {
+        self.open(secs, dial);
+        assert_eq!(sent(dial), ["send v1 Reset Query"]);
+        let mut pdus = vec![response(7)];
+        pdus.extend(vrps.iter().copied().map(announce));
+        pdus.push(end(7, 1));
+        self.pdus(secs, dial, pdus);
     }
 
     /// Version 1 PDUs from the cache, in one event.
@@ -350,8 +470,7 @@ fn the_cache_list_is_read_a_line_at_a_time_in_any_order() {
         caches["c1"],
         CacheEntry {
             address: Some("192.0.2.1".parse().unwrap()),
-            port: None,
-            overrides: Overrides::default(),
+            ..CacheEntry::default()
         }
     );
     // The RTR port unless one is configured.
@@ -364,7 +483,7 @@ fn the_cache_list_is_read_a_line_at_a_time_in_any_order() {
     exec(&mut config, "c1 refresh-interval 120", Set).unwrap();
     exec(&mut config, "c1 retry-interval 5", Set).unwrap();
     exec(&mut config, "c1 expire-interval 700", Set).unwrap();
-    let entry = config.caches()["c1"];
+    let entry = config.caches()["c1"].clone();
     assert_eq!(entry.remote(), Some("192.0.2.1:3323".parse().unwrap()));
     assert_eq!(
         entry.overrides,
@@ -393,7 +512,7 @@ fn the_cache_list_is_read_a_line_at_a_time_in_any_order() {
     exec(&mut config, "c1 refresh-interval 120", Delete).unwrap();
     exec(&mut config, "c1 retry-interval 5", Delete).unwrap();
     exec(&mut config, "c1 expire-interval 700", Delete).unwrap();
-    let entry = config.caches()["c1"];
+    let entry = config.caches()["c1"].clone();
     assert_eq!(entry.port, None);
     assert_eq!(entry.overrides, Overrides::default());
 
@@ -427,6 +546,76 @@ fn the_cache_list_is_read_a_line_at_a_time_in_any_order() {
     );
     assert!(exec(&mut config, "c2", ConfigOp::CommitEnd).is_err());
     assert_eq!(config.caches()["c2"], CacheEntry::default());
+}
+
+/// How a cache is reached, as its lines say it: `vrf`, `source-address`
+/// and `tcp-ao`, which is there by its own line or by a leaf of it.
+#[test]
+fn how_a_cache_is_reached_is_read_from_its_lines() {
+    use ConfigOp::{Delete, Set};
+    let mut config = CacheConfig::default();
+    let entry = |config: &CacheConfig| config.caches()["c1"].clone();
+    let ao = |key_chain: &str, include_tcp_options: bool| {
+        Some(AoConfig {
+            key_chain: key_chain.to_string(),
+            include_tcp_options,
+        })
+    };
+
+    exec(&mut config, "c1 vrf mgmt", Set).unwrap();
+    exec(&mut config, "c1 source-address 2001:db8::9", Set).unwrap();
+    assert_eq!(
+        entry(&config),
+        CacheEntry {
+            vrf: Some("mgmt".to_string()),
+            source: Some("2001:db8::9".parse().unwrap()),
+            ..CacheEntry::default()
+        }
+    );
+    // A changed leaf: the new word, then the old one deleted.
+    exec(&mut config, "c1 vrf red", Set).unwrap();
+    exec(&mut config, "c1 vrf mgmt", Delete).unwrap();
+    exec(&mut config, "c1 source-address 192.0.2.9", Set).unwrap();
+    exec(&mut config, "c1 source-address 2001:db8::9", Delete).unwrap();
+    assert_eq!(entry(&config).vrf.as_deref(), Some("red"));
+    assert_eq!(entry(&config).source, Some("192.0.2.9".parse().unwrap()));
+    exec(&mut config, "c1 vrf red", Delete).unwrap();
+    exec(&mut config, "c1 source-address 192.0.2.9", Delete).unwrap();
+    assert_eq!(entry(&config), CacheEntry::default());
+    assert!(exec(&mut config, "c1 source-address eth0", Set).is_err());
+
+    // `tcp-ao` alone: there, with no key chain named.
+    exec(&mut config, "c1 tcp-ao", Set).unwrap();
+    assert_eq!(entry(&config).ao, ao("", true));
+    exec(&mut config, "c1 tcp-ao", Delete).unwrap();
+    assert_eq!(entry(&config).ao, None);
+    // Deleting it of a cache that is not there is nothing.
+    exec(&mut config, "c9 tcp-ao", Delete).unwrap();
+    assert!(!config.caches().contains_key("c9"));
+
+    // A leaf of it before its own line, or without.
+    exec(&mut config, "c1 tcp-ao/include-tcp-options false", Set).unwrap();
+    assert_eq!(entry(&config).ao, ao("", false));
+    exec(&mut config, "c1 tcp-ao/key-chain RTR", Set).unwrap();
+    assert_eq!(entry(&config).ao, ao("RTR", false));
+    exec(&mut config, "c1 tcp-ao/include-tcp-options false", Delete).unwrap();
+    assert_eq!(entry(&config).ao, ao("RTR", true));
+    exec(&mut config, "c1 tcp-ao/include-tcp-options true", Set).unwrap();
+    assert_eq!(entry(&config).ao, ao("RTR", true));
+    assert!(exec(&mut config, "c1 tcp-ao/include-tcp-options maybe", Set).is_err());
+    // Another chain: the new name, then the old one deleted.
+    exec(&mut config, "c1 tcp-ao/key-chain RTR2", Set).unwrap();
+    exec(&mut config, "c1 tcp-ao/key-chain RTR", Delete).unwrap();
+    assert_eq!(entry(&config).ao, ao("RTR2", true));
+
+    // Deleted as a whole: its own line and one for each leaf.
+    exec(&mut config, "c1 tcp-ao", Set).unwrap();
+    exec(&mut config, "c1 tcp-ao", Delete).unwrap();
+    exec(&mut config, "c1 tcp-ao/include-tcp-options true", Delete).unwrap();
+    assert_eq!(entry(&config).ao, ao("RTR2", true));
+    exec(&mut config, "c1 tcp-ao/key-chain RTR2", Delete).unwrap();
+    assert_eq!(entry(&config).ao, None);
+    assert!(exec(&mut config, "c1 tcp-ao/nonsense x", Set).is_err());
 }
 
 #[test]
@@ -1035,6 +1224,416 @@ fn each_cache_has_a_source_of_its_own() {
     assert_eq!(lab.rpki.caches["zz"].source, 1 << 5);
 }
 
+/// A cache in a VRF has its session while the VRF is in the kernel.
+#[test]
+fn a_cache_in_a_vrf_waits_for_the_vrf() {
+    let mut lab = Lab::new();
+    lab.set("c1 address 192.0.2.1");
+    lab.set("c1 vrf mgmt");
+    lab.commit(0);
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (vrf mgmt not ready)");
+    // It is configured, so `rpki` is in use.
+    assert!(lab.rpki.db.active());
+    // Nothing runs out while it waits.
+    assert_eq!(lab.rpki.deadline(), None);
+
+    // Another VRF is not it.
+    lab.vrf_add(1, "red", 101, 8);
+    assert!(lab.dials().is_empty());
+
+    lab.vrf_add(2, "mgmt", 100, 7);
+    let mut dial = lab.dial();
+    assert_eq!(dial.remote, "192.0.2.1:323".parse().unwrap());
+    assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 7)));
+    assert_eq!((dial.how.source, &dial.how.ao), (None, &None));
+    assert_eq!(lab.standing("c1"), "connecting");
+    lab.first_answer(2, &mut dial, &[a()]);
+    assert_eq!(lab.standing("c1"), "synced");
+
+    // Told of it again as it is: the session goes on.
+    lab.vrf_add(3, "mgmt", 100, 7);
+    assert!(lab.dials().is_empty());
+    assert_eq!(sent(&mut dial), NONE);
+    // Nor is the going of another VRF anything to it.
+    lab.vrf_del(3, "red");
+    assert_eq!(sent(&mut dial), NONE);
+
+    // The VRF goes: no session, and the data until Expire.
+    lab.vrf_del(4, "mgmt");
+    assert_eq!(sent(&mut dial), ["closed"]);
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (vrf mgmt not ready)");
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+    // Said twice, it is gone once.
+    lab.vrf_del(4, "mgmt");
+    assert!(lab.dials().is_empty());
+
+    // Back, as another device: the same cache, asked for what changed.
+    lab.vrf_add(5, "mgmt", 100, 9);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 9)));
+    lab.open(5, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    lab.pdus(5, &dial, vec![response(7), end(7, 1)]);
+    assert_eq!(lab.standing("c1"), "synced");
+
+    // Another device under the name, with no word of the old one going:
+    // the connection in the old one is not kept.
+    lab.vrf_add(6, "mgmt", 100, 11);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 11)));
+    lab.open(6, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    // And another table.
+    lab.vrf_add(7, "mgmt", 102, 11);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    assert_eq!(lab.dial().how.vrf, Some(device("mgmt", 102, 11)));
+
+    // What a cache sent is dropped at Expire, waiting or not: 900 s from
+    // the End of Data at 5.
+    lab.vrf_del(8, "mgmt");
+    lab.tick(904);
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+    lab.tick(905);
+    assert_eq!(lab.table(), NONE);
+}
+
+/// The same address in another VRF is another cache: it is asked for
+/// everything, and what the old one sent stays in use meanwhile.
+#[test]
+fn the_vrf_is_part_of_which_cache_it_is() {
+    let mut lab = Lab::new();
+    lab.vrf_add(0, "mgmt", 100, 7);
+    let mut dial = lab.synced("c1", "192.0.2.1", 0, &[a()]);
+    assert_eq!(dial.how.vrf, None);
+
+    lab.set("c1 vrf mgmt");
+    lab.commit(1);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 7)));
+    lab.open(1, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+    lab.pdus(1, &dial, vec![response(9), announce(b()), end(9, 4)]);
+    assert_eq!(lab.table(), [format!("{B} c1")]);
+
+    // To a VRF that is not there: it waits, and starts over when it is.
+    lab.delete("c1 vrf mgmt");
+    lab.set("c1 vrf red");
+    lab.commit(2);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (vrf red not ready)");
+    lab.vrf_add(3, "red", 101, 8);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.vrf, Some(device("red", 101, 8)));
+    lab.open(3, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    lab.pdus(3, &dial, vec![response(9), announce(b()), end(9, 4)]);
+
+    // Out of the VRF, into the global table.
+    lab.delete("c1 vrf red");
+    lab.commit(4);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.vrf, None);
+    lab.open(4, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+}
+
+/// `clear rpki cache` on a cache that waits is kept for when it starts.
+#[test]
+fn a_clear_of_a_cache_that_waits_is_not_lost() {
+    let mut lab = Lab::new();
+    lab.vrf_add(0, "mgmt", 100, 7);
+    lab.set("c1 vrf mgmt");
+    let mut dial = lab.synced("c1", "192.0.2.1", 0, &[a()]);
+    lab.vrf_del(1, "mgmt");
+    assert_eq!(sent(&mut dial), ["closed"]);
+
+    lab.rpki.clear_caches(Some("c1"), lab.at(2));
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (vrf mgmt not ready)");
+    // Nor by a commit that leaves it the cache it is.
+    lab.set("c1 retry-interval 30");
+    lab.commit(2);
+    assert!(lab.dials().is_empty());
+    lab.vrf_add(3, "mgmt", 100, 7);
+    let mut dial = lab.dial();
+    lab.open(3, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    // Once: the next time it is the cache it was.
+    lab.pdus(3, &dial, vec![response(7), announce(a()), end(7, 1)]);
+    lab.vrf_del(4, "mgmt");
+    lab.vrf_add(5, "mgmt", 100, 7);
+    let mut dial = lab.dial();
+    lab.open(5, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+}
+
+/// `source-address` is where the connection is made from. Another one
+/// is another way to the same cache.
+#[test]
+fn a_connection_is_made_from_the_source_address() {
+    let mut lab = Lab::new();
+    lab.set("c1 address 192.0.2.1");
+    lab.set("c1 source-address 192.0.2.9");
+    lab.commit(0);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.source, Some("192.0.2.9".parse().unwrap()));
+    lab.first_answer(0, &mut dial, &[a()]);
+
+    // Another: a new connection, and what changed since.
+    lab.delete("c1 source-address 192.0.2.9");
+    lab.set("c1 source-address 192.0.2.8");
+    lab.commit(1);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.source, Some("192.0.2.8".parse().unwrap()));
+    lab.open(1, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    lab.pdus(1, &dial, vec![response(7), end(7, 1)]);
+
+    // The same one set again is nothing.
+    lab.set("c1 source-address 192.0.2.8");
+    lab.commit(2);
+    assert!(lab.dials().is_empty());
+    assert_eq!(sent(&mut dial), NONE);
+
+    // None: the kernel's choice.
+    lab.delete("c1 source-address 192.0.2.8");
+    lab.commit(3);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.source, None);
+
+    // One of the other family: the commit check refuses it, a startup
+    // configuration can have it. Nothing is dialed with it.
+    lab.set("c1 source-address 2001:db8::9");
+    lab.commit(4);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    assert!(lab.dials().is_empty());
+    assert_eq!(
+        lab.standing("c1"),
+        "idle (source-address is not of the family of address)"
+    );
+    lab.delete("c1 address 192.0.2.1");
+    lab.set("c1 address 2001:db8::1");
+    lab.commit(5);
+    let dial = lab.dial();
+    assert_eq!(dial.remote, "[2001:db8::1]:323".parse().unwrap());
+    assert_eq!(dial.how.source, Some("2001:db8::9".parse().unwrap()));
+}
+
+/// A cache with `tcp-ao` has its session under a key of its key chain,
+/// and none while the chain has no key to use: it is never spoken to
+/// without.
+#[test]
+fn a_cache_with_tcp_ao_is_never_dialed_without_its_key() {
+    let mut lab = Lab::new();
+    lab.set("c1 address 192.0.2.1");
+    lab.set("c1 tcp-ao");
+    lab.set("c1 tcp-ao/key-chain RTR");
+    lab.commit(0);
+    assert_eq!(lab.asked(), ["register RTR"]);
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (key-chain RTR has no usable key)");
+
+    // The chain with a key that lacks its send-id: not one to use.
+    let mut lacking = chain(1, "secret");
+    lacking.keys.get_mut(&1).unwrap().send_id = None;
+    lab.key_chain(1, "RTR", Some(lacking));
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (key-chain RTR has no usable key)");
+
+    lab.key_chain(2, "RTR", Some(chain(1, "secret")));
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.ao, Some(key("secret")));
+    assert_eq!(lab.standing("c1"), "connecting");
+    lab.first_answer(2, &mut dial, &[a()]);
+
+    // Told of the chain again as it is: the session goes on.
+    lab.key_chain(3, "RTR", Some(chain(1, "secret")));
+    assert!(lab.dials().is_empty());
+    assert_eq!(sent(&mut dial), NONE);
+    // A chain it did not ask about is not looked at.
+    lab.key_chain(3, "OTHER", Some(chain(1, "other")));
+    assert!(lab.rpki.key_chains.keys().eq(["RTR"]));
+
+    // Another key string: a connection under it, to the same cache.
+    lab.key_chain(4, "RTR", Some(chain(1, "changed")));
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.ao, Some(key("changed")));
+    lab.open(4, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    lab.pdus(4, &dial, vec![response(7), end(7, 1)]);
+
+    // The chain is deleted: no session, and the data until Expire.
+    lab.key_chain(5, "RTR", None);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (key-chain RTR has no usable key)");
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+    lab.key_chain(6, "RTR", Some(chain(1, "changed")));
+    let mut dial = lab.dial();
+    lab.open(6, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    lab.pdus(6, &dial, vec![response(7), end(7, 1)]);
+
+    // Whether the MAC covers the TCP options is part of the key.
+    lab.set("c1 tcp-ao/include-tcp-options false");
+    lab.commit(7);
+    assert_eq!(lab.asked(), NONE);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    let without_options = ResolvedAoKey {
+        include_tcp_options: false,
+        ..key("changed")
+    };
+    assert_eq!(dial.how.ao, Some(without_options));
+    lab.delete("c1 tcp-ao/include-tcp-options false");
+    lab.commit(8);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.ao, Some(key("changed")));
+
+    // Another chain: the old one is asked about no more and forgotten,
+    // and nothing is dialed until the new one is told of.
+    lab.delete("c1 tcp-ao/key-chain RTR");
+    lab.set("c1 tcp-ao/key-chain RTR2");
+    lab.commit(9);
+    assert_eq!(lab.asked(), ["unregister RTR", "register RTR2"]);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    assert!(lab.dials().is_empty());
+    assert_eq!(
+        lab.standing("c1"),
+        "idle (key-chain RTR2 has no usable key)"
+    );
+    assert!(lab.rpki.key_chains.is_empty());
+    // What the policy task still had to say of the old one is old news.
+    lab.key_chain(9, "RTR", Some(chain(1, "changed")));
+    assert!(lab.dials().is_empty());
+    assert!(lab.rpki.key_chains.is_empty());
+    lab.key_chain(10, "RTR2", Some(chain(3, "second")));
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.ao, Some(key("second")));
+
+    // `tcp-ao` with no key chain: the commit check refuses it, a startup
+    // configuration can have it. It is not a cache without TCP-AO.
+    lab.delete("c1 tcp-ao/key-chain RTR2");
+    lab.commit(11);
+    assert_eq!(lab.asked(), ["unregister RTR2"]);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (tcp-ao has no key-chain)");
+
+    // No `tcp-ao` any more: a connection without.
+    lab.delete("c1 tcp-ao");
+    lab.commit(12);
+    assert_eq!(lab.asked(), NONE);
+    let mut dial = lab.dial();
+    assert_eq!(dial.how.ao, None);
+    lab.open(12, &dial);
+    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+}
+
+/// The key of a chain is its lowest key that TCP-AO can use... as a BGP
+/// neighbor's is: the lowest key ID, or none when that one is short of
+/// something.
+#[test]
+fn the_key_is_the_chain_s_first() {
+    let mut lab = Lab::new();
+    lab.set("c1 address 192.0.2.1");
+    lab.set("c1 tcp-ao/key-chain RTR");
+    lab.commit(0);
+    assert_eq!(lab.asked(), ["register RTR"]);
+
+    let mut two = chain(7, "seven");
+    two.keys.extend(chain(3, "three").keys);
+    lab.key_chain(1, "RTR", Some(two));
+    assert_eq!(lab.dial().how.ao, Some(key("three")));
+
+    // MD5 is no algorithm of TCP-AO.
+    let mut md5 = chain(1, "one");
+    md5.keys.get_mut(&1).unwrap().algo = Some(CryptoAlgorithm::Md5);
+    md5.keys.extend(chain(3, "three").keys);
+    lab.key_chain(2, "RTR", Some(md5));
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (key-chain RTR has no usable key)");
+}
+
+/// The policy task is asked about a chain once, however many caches name
+/// it, and until the last of them does not.
+#[test]
+fn a_key_chain_is_asked_about_while_a_cache_names_it() {
+    let mut lab = Lab::new();
+    lab.set("c1 address 192.0.2.1");
+    lab.set("c1 tcp-ao/key-chain RTR");
+    lab.set("c2 address 192.0.2.2");
+    lab.set("c2 tcp-ao/key-chain RTR");
+    lab.set("c3 address 192.0.2.3");
+    lab.set("c3 tcp-ao/key-chain OTHER");
+    lab.commit(0);
+    assert_eq!(lab.asked(), ["register OTHER", "register RTR"]);
+
+    // One answer starts both caches of the chain, and only them.
+    lab.key_chain(1, "RTR", Some(chain(1, "secret")));
+    let remotes: Vec<String> = lab.dials().iter().map(|d| d.remote.to_string()).collect();
+    assert_eq!(remotes, ["192.0.2.1:323", "192.0.2.2:323"]);
+
+    // A commit that changes no chain asks nothing.
+    lab.set("c1 retry-interval 30");
+    lab.commit(2);
+    assert_eq!(lab.asked(), NONE);
+
+    lab.delete("c1");
+    lab.commit(3);
+    assert_eq!(lab.asked(), NONE);
+    assert!(lab.rpki.key_chains.contains_key("RTR"));
+    lab.delete("c2");
+    lab.commit(4);
+    assert_eq!(lab.asked(), ["unregister RTR"]);
+    assert!(!lab.rpki.key_chains.contains_key("RTR"));
+}
+
+/// A connection that could not be attempted is not a query that failed:
+/// it is tried again in five seconds, not after the Retry interval.
+#[test]
+fn a_connection_that_could_not_be_attempted_is_tried_again_soon() {
+    let mut lab = Lab::new();
+    lab.set("c1 address 192.0.2.1");
+    lab.commit(0);
+    let dial = lab.dial();
+    let why = "connect failed: Network is unreachable (os error 101)";
+    lab.event(0, &dial, ConnEvent::Undialed(why.to_string()));
+    assert_eq!(lab.state("c1"), State::Retry);
+    assert_eq!(lab.rpki.deadline(), Some(lab.at(5)));
+    let stats = &lab.rpki.caches["c1"].session.stats;
+    assert_eq!(stats.failures, 1);
+    assert_eq!(stats.last_error, Some((lab.at(0), why.to_string())));
+    lab.tick(4);
+    assert!(lab.dials().is_empty());
+    lab.tick(5);
+    let dial = lab.dial();
+
+    // One the cache did not take waits the Retry interval out: 600 s
+    // until the cache has sent its own.
+    lab.event(5, &dial, ConnEvent::Lost("connect failed: refused".into()));
+    assert_eq!(lab.rpki.deadline(), Some(lab.at(605)));
+    lab.tick(605);
+    let dial = lab.dial();
+
+    // A Retry interval under five seconds is not made longer.
+    lab.set("c1 retry-interval 2");
+    lab.commit(605);
+    lab.event(606, &dial, ConnEvent::Undialed(why.to_string()));
+    assert_eq!(lab.rpki.deadline(), Some(lab.at(608)));
+}
+
 #[test]
 fn show_names_the_sources_and_the_caches() {
     let mut lab = Lab::new();
@@ -1211,6 +1810,131 @@ fn show_names_the_sources_and_the_caches() {
     );
 }
 
+/// How a cache is reached, in `show rpki cache`: the VRF, the source
+/// address, and of `tcp-ao` the chain and the IDs of its key. The key
+/// is not shown.
+#[test]
+fn show_says_how_a_cache_is_reached() {
+    let mut lab = Lab::new();
+    lab.set("rtr1 address 192.0.2.1");
+    lab.set("rtr1 vrf mgmt");
+    lab.set("rtr1 source-address 192.0.2.9");
+    lab.set("rtr1 tcp-ao/key-chain RTR");
+    lab.set("rtr1 tcp-ao/include-tcp-options false");
+    lab.commit(0);
+    let text = |lab: &Lab, secs: u64| {
+        let all = show::caches(&lab.rpki, Some("rtr1"), lab.at(secs), false).unwrap();
+        let upto = all
+            .find("  Protocol version")
+            .expect("the line after the state");
+        all[..upto].to_string()
+    };
+    let json = |lab: &Lab, secs: u64| -> serde_json::Value {
+        let all = show::caches(&lab.rpki, Some("rtr1"), lab.at(secs), true).unwrap();
+        serde_json::from_str(&all).unwrap()
+    };
+
+    // The VRF is not there, and the chain has no key.
+    assert_eq!(
+        text(&lab, 10),
+        "RPKI cache rtr1\n\
+         \x20 Address: 192.0.2.1, port 323\n\
+         \x20 VRF: mgmt\n\
+         \x20 Source address: 192.0.2.9\n\
+         \x20 TCP-AO: key-chain RTR, no usable key, TCP options not in the MAC\n\
+         \x20 State: idle (vrf mgmt not ready), for 00:00:10\n"
+    );
+    let got = json(&lab, 10);
+    assert_eq!(got[0]["vrf"], "mgmt");
+    assert_eq!(got[0]["source_address"], "192.0.2.9");
+    assert_eq!(
+        got[0]["tcp_ao"],
+        serde_json::json!({"key_chain": "RTR", "include_tcp_options": false})
+    );
+    assert_eq!(got[0]["state"], "idle (vrf mgmt not ready)");
+    assert_eq!(
+        show::summary(&lab.rpki, lab.at(10), false).unwrap(),
+        "RPKI validation database\n\
+         \x20 VRPs: 0 (IPv4 0, IPv6 0)\n\
+         \x20 Sources:\n\
+         \x20   rtr1: 0, idle (vrf mgmt not ready)\n\
+         \x20   static: 0\n\
+         \x20 Last change: never\n"
+    );
+
+    // The VRF is: what it waits for now is said, and since when.
+    lab.vrf_add(20, "mgmt", 100, 7);
+    assert_eq!(
+        text(&lab, 25),
+        "RPKI cache rtr1\n\
+         \x20 Address: 192.0.2.1, port 323\n\
+         \x20 VRF: mgmt\n\
+         \x20 Source address: 192.0.2.9\n\
+         \x20 TCP-AO: key-chain RTR, no usable key, TCP options not in the MAC\n\
+         \x20 State: idle (key-chain RTR has no usable key), for 00:00:05\n"
+    );
+
+    // The key: its IDs, and nothing of the key itself.
+    lab.key_chain(30, "RTR", Some(chain(1, "a-secret-not-to-be-shown")));
+    lab.delete("rtr1 tcp-ao/include-tcp-options false");
+    lab.commit(30);
+    assert_eq!(
+        text(&lab, 31),
+        "RPKI cache rtr1\n\
+         \x20 Address: 192.0.2.1, port 323\n\
+         \x20 VRF: mgmt\n\
+         \x20 Source address: 192.0.2.9\n\
+         \x20 TCP-AO: key-chain RTR, send-id 5, recv-id 6\n\
+         \x20 State: connecting, for 00:00:01\n"
+    );
+    let got = json(&lab, 31);
+    assert_eq!(
+        got[0]["tcp_ao"],
+        serde_json::json!({
+            "key_chain": "RTR",
+            "include_tcp_options": true,
+            "send_id": 5,
+            "recv_id": 6,
+        })
+    );
+    for all in [
+        show::caches(&lab.rpki, None, lab.at(31), false).unwrap(),
+        show::caches(&lab.rpki, None, lab.at(31), true).unwrap(),
+    ] {
+        assert!(!all.contains("a-secret"), "{all}");
+    }
+
+    // `tcp-ao` and no chain named.
+    lab.delete("rtr1 tcp-ao/key-chain RTR");
+    lab.set("rtr1 tcp-ao");
+    lab.commit(40);
+    assert_eq!(
+        text(&lab, 40),
+        "RPKI cache rtr1\n\
+         \x20 Address: 192.0.2.1, port 323\n\
+         \x20 VRF: mgmt\n\
+         \x20 Source address: 192.0.2.9\n\
+         \x20 TCP-AO: no key-chain, no usable key\n\
+         \x20 State: idle (tcp-ao has no key-chain), for 00:00:00\n"
+    );
+
+    // None of the three: none of the three lines.
+    lab.delete("rtr1 tcp-ao");
+    lab.delete("rtr1 vrf mgmt");
+    lab.delete("rtr1 source-address 192.0.2.9");
+    lab.commit(50);
+    assert_eq!(
+        text(&lab, 50),
+        "RPKI cache rtr1\n\
+         \x20 Address: 192.0.2.1, port 323\n\
+         \x20 State: connecting, for 00:00:00\n"
+    );
+    let got = json(&lab, 50);
+    for key in ["vrf", "source_address", "tcp_ao"] {
+        assert!(got[0].get(key).is_none(), "{key}");
+    }
+}
+
 #[test]
 fn show_with_no_cache() {
     let lab = Lab::new();
@@ -1238,7 +1962,7 @@ fn show_with_no_cache() {
 /// and is never taken — leaves a current-thread runtime no turn for the
 /// test, and a test that waits for what never comes has no end: either
 /// would hang where it should fail.
-fn on_a_runtime_of_its_own<F, Fut>(paused: bool, test: F)
+pub(crate) fn on_a_runtime_of_its_own<F, Fut>(paused: bool, test: F)
 where
     F: FnOnce() -> Fut + Send + 'static,
     Fut: Future<Output = ()>,
@@ -1392,6 +2116,212 @@ async fn by_the_clock() {
 
 /// The whole of it over TCP: the task, its connector, and a cache that
 /// is a listener on the loopback.
+/// The task with the RIB and the policy task beside it, as in the
+/// daemon: a cache in a VRF under TCP-AO has its session when the RIB
+/// has told of the VRF and the policy task of a key of the chain.
+#[test]
+fn the_task_hears_the_rib_and_the_policy_task() {
+    on_a_runtime_of_its_own(false, with_the_rib_and_the_policy_task);
+}
+
+async fn with_the_rib_and_the_policy_task() {
+    use crate::config::{CommandPath, ConfigRequest};
+
+    // A line of configuration as the manager sends it: `=` before a
+    // word that is the value of the key or the leaf before it.
+    fn line(words: &str) -> Vec<CommandPath> {
+        let (mut list, mut out) = (false, Vec::new());
+        for word in words.split_whitespace() {
+            let (name, ymatch) = match word.strip_prefix('=') {
+                Some(value) if list => (value, 3),
+                Some(value) => (value, 5),
+                None => {
+                    list = matches!(word, "cache" | "key-chain" | "key");
+                    let leaf = !list && !matches!(word, "rpki" | "key-chains" | "key-string");
+                    (
+                        word,
+                        if list {
+                            2
+                        } else if leaf {
+                            4
+                        } else {
+                            0
+                        },
+                    )
+                }
+            };
+            out.push(CommandPath {
+                name: name.to_string(),
+                ymatch,
+                ..Default::default()
+            });
+        }
+        out
+    }
+
+    fn commit(to: &mpsc::UnboundedSender<ConfigRequest>, op: ConfigOp, lines: &[&str]) {
+        for words in lines {
+            to.send(ConfigRequest::new(line(words), op)).unwrap();
+        }
+        to.send(ConfigRequest::new(Vec::new(), ConfigOp::CommitEnd))
+            .unwrap();
+    }
+
+    /// The connection the task asks for, or `None` when it asks for none
+    /// in a while.
+    async fn dialed(dials: &Dials) -> Option<Dial> {
+        for _ in 0..40 {
+            if let Some(dial) = dials.lock().unwrap().pop() {
+                return Some(dial);
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        None
+    }
+
+    let policy = policy::Policy::new();
+    let (policy_tx, policy_cm) = (policy.tx.clone(), policy.cm.tx.clone());
+    policy::serve(policy);
+
+    let (connector, dials) = recorder();
+    let mut rpki = Rpki::with_connector(connector);
+    let (rib_tx, rib_rx) = mpsc::unbounded_channel();
+    rpki.rib_attach(rib_rx);
+    rpki.policy_attach(policy_tx);
+    let cm = rpki.cm.tx.clone();
+    tokio::spawn(async move { rpki.event_loop().await });
+
+    commit(
+        &cm,
+        ConfigOp::Set,
+        &[
+            "rpki cache =c1 address =192.0.2.1",
+            "rpki cache =c1 vrf =mgmt",
+            "rpki cache =c1 tcp-ao key-chain =RTR",
+        ],
+    );
+    // No VRF, no chain.
+    assert!(dialed(&dials).await.is_none());
+
+    // What else the RIB tells its subscribers is not for this task.
+    rib_tx.send(RibRx::EoR).unwrap();
+    rib_tx
+        .send(RibRx::VrfAdd {
+            name: "mgmt".to_string(),
+            table_id: 100,
+            ifindex: 7,
+        })
+        .unwrap();
+    // No chain.
+    assert!(dialed(&dials).await.is_none());
+
+    // The chain is made after the cache that names it: the policy task
+    // tells of it, as the task asked it to.
+    let chain = [
+        "key-chains key-chain =RTR",
+        "key-chains key-chain =RTR key =1",
+        "key-chains key-chain =RTR key =1 crypto-algorithm =hmac-sha-1",
+        "key-chains key-chain =RTR key =1 key-string keystring =secret",
+        "key-chains key-chain =RTR key =1 send-id =5",
+        "key-chains key-chain =RTR key =1 recv-id =6",
+    ];
+    commit(&policy_cm, ConfigOp::Set, &chain);
+    let dial = dialed(&dials).await.expect("dialed");
+    assert_eq!(dial.remote, "192.0.2.1:323".parse().unwrap());
+    assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 7)));
+    assert_eq!(dial.how.ao, Some(key("secret")));
+
+    // Another key string: a connection under it.
+    commit(
+        &policy_cm,
+        ConfigOp::Set,
+        &["key-chains key-chain =RTR key =1 key-string keystring =changed"],
+    );
+    let mut dial = dialed(&dials).await.expect("dialed under the new key");
+    assert_eq!(dial.how.ao, Some(key("changed")));
+
+    // The chain is deleted: the connection is given up, and there is no
+    // session, whatever the VRF does. Back: one again.
+    commit(&policy_cm, ConfigOp::Delete, &["key-chains key-chain =RTR"]);
+    let given_up = tokio::time::timeout(Duration::from_secs(5), dial.rx.recv()).await;
+    assert!(matches!(given_up, Ok(None)), "{given_up:?}");
+    rib_tx
+        .send(RibRx::VrfAdd {
+            name: "mgmt".to_string(),
+            table_id: 100,
+            ifindex: 9,
+        })
+        .unwrap();
+    assert!(dialed(&dials).await.is_none());
+    commit(&policy_cm, ConfigOp::Set, &chain);
+    let dial = dialed(&dials).await.expect("dialed again");
+    assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 9)));
+    assert_eq!(dial.how.ao, Some(key("secret")));
+
+    // A second cache that names the chain: the task has it.
+    commit(
+        &cm,
+        ConfigOp::Set,
+        &[
+            "rpki cache =c2 address =192.0.2.2",
+            "rpki cache =c2 tcp-ao key-chain =RTR",
+        ],
+    );
+    let dial = dialed(&dials).await.expect("the second cache dialed");
+    assert_eq!(dial.remote, "192.0.2.2:323".parse().unwrap());
+    assert_eq!(dial.how.ao, Some(key("secret")));
+
+    // A chain that is there before a cache names it: the policy task
+    // tells of it when it is asked.
+    let other: Vec<String> = chain
+        .iter()
+        .map(|line| line.replace("=RTR", "=OTHER").replace("=secret", "=other"))
+        .collect();
+    let other: Vec<&str> = other.iter().map(String::as_str).collect();
+    commit(&policy_cm, ConfigOp::Set, &other);
+    commit(
+        &cm,
+        ConfigOp::Set,
+        &[
+            "rpki cache =c3 address =192.0.2.3",
+            "rpki cache =c3 tcp-ao key-chain =OTHER",
+        ],
+    );
+    let dial = dialed(&dials).await.expect("the third cache dialed");
+    assert_eq!(dial.remote, "192.0.2.3:323".parse().unwrap());
+    assert_eq!(dial.how.ao, Some(key("other")));
+
+    // The VRF goes: its cache has no session when it is cleared, the
+    // others have.
+    rib_tx
+        .send(RibRx::VrfDel {
+            name: "mgmt".to_string(),
+        })
+        .unwrap();
+    assert!(dialed(&dials).await.is_none());
+    let clear = vec![
+        CommandPath {
+            name: "clear".to_string(),
+            ..Default::default()
+        },
+        CommandPath {
+            name: "rpki".to_string(),
+            ..Default::default()
+        },
+        CommandPath {
+            name: "cache".to_string(),
+            ..Default::default()
+        },
+    ];
+    cm.send(ConfigRequest::new(clear, ConfigOp::Clear)).unwrap();
+    let mut remotes = Vec::new();
+    while let Some(dial) = dialed(&dials).await {
+        remotes.push(dial.remote.to_string());
+    }
+    remotes.sort();
+    assert_eq!(remotes, ["192.0.2.2:323", "192.0.2.3:323"]);
+}
+
 #[test]
 fn a_cache_over_tcp() {
     on_a_runtime_of_its_own(false, over_tcp);
@@ -1433,7 +2363,7 @@ async fn over_tcp() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
 
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let cm = rpki.cm.tx.clone();
     let db = rpki.db.clone();
     let (tx, mut told) = mpsc::unbounded_channel();

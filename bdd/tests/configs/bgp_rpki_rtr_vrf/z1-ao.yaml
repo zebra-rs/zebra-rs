@@ -1,0 +1,45 @@
+# z1-ao-nochain.yaml with the key chain, and in it the key the cache has.
+# The cache sends ID 6 and takes ID 5.
+key-chains:
+  key-chain:
+  - name: RTR
+    key:
+    - key-id: 1
+      crypto-algorithm: hmac-sha-1
+      send-id: 5
+      recv-id: 6
+      key-string:
+        keystring: "rtr-ao-secret"
+vrf:
+- name: mgmt
+interface:
+- if-name: h1
+  vrf: mgmt
+  ipv4:
+    address:
+    - 10.0.10.1/24
+    - 10.0.10.9/24
+  ipv6:
+    address:
+    - 2001:db8:10::1/64
+rpki:
+  cache:
+  - name: rtr1
+    address: 10.0.10.10
+    port: 3323
+    vrf: mgmt
+    source-address: 10.0.10.9
+  - name: rtr2
+    address: 10.0.10.10
+    port: 3324
+    vrf: mgmt
+    source-address: 10.0.10.9
+    tcp-ao:
+      key-chain: RTR
+  - name: rtr3
+    address: 2001:db8:10::10
+    port: 3325
+    vrf: mgmt
+  tracing:
+    session: null
+    packet: null

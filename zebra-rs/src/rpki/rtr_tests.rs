@@ -1594,6 +1594,95 @@ fn what_comes_without_a_connection_is_passed_over() {
     assert_eq!(peer.session.state(), State::Retry);
 }
 
+/// A connection that could not be attempted (`undialed`) is not a query
+/// the cache did not answer: it is tried again in five seconds, or in the
+/// Retry interval when that is shorter.
+#[test]
+fn a_connection_that_could_not_be_attempted_is_tried_again_soon() {
+    let mut peer = Peer::new();
+    assert_eq!(peer.start(0), ["connect"]);
+    let actions = peer
+        .session
+        .undialed(peer.at(1), "vrf mgmt: no such device");
+    assert_eq!(peer.done(actions), ["close"]);
+    assert_eq!(peer.session.state(), State::Retry);
+    assert_eq!(peer.session.stats.failures, 1);
+    assert_eq!(peer.last_error(), "vrf mgmt: no such device");
+    assert_eq!(peer.session.retry_at(), Some(peer.at(6)));
+    assert_eq!(peer.session.deadline(), Some(peer.at(6)));
+    assert_eq!(peer.tick(5), NONE);
+    assert_eq!(peer.tick(6), ["connect"]);
+    // Again, and again in five seconds: it is not counted against the
+    // cache.
+    let actions = peer.session.undialed(peer.at(6), "again");
+    assert_eq!(peer.done(actions), ["close"]);
+    assert_eq!(peer.session.stats.failures, 2);
+    assert_eq!(peer.tick(10), NONE);
+    assert_eq!(peer.tick(11), ["connect"]);
+    assert_eq!(peer.connected(11), ["send v1 Reset Query"]);
+
+    // A shorter Retry interval is the one: the configured one...
+    let mut peer = Peer::with(Overrides {
+        retry: Some(2),
+        ..Overrides::default()
+    });
+    peer.start(0);
+    let actions = peer.session.undialed(peer.at(0), "x");
+    assert_eq!(peer.done(actions), ["close"]);
+    assert_eq!(peer.session.retry_at(), Some(peer.at(2)));
+    // ...or the cache's.
+    let mut peer = asking();
+    let short = Timers { retry: 3, ..T };
+    peer.feed(0, v1(response(7)));
+    peer.feed(0, v1(end_with(7, 10, Some(short))));
+    assert_eq!(peer.lost(1, "gone"), ["close"]);
+    assert_eq!(peer.tick(4), ["connect"]);
+    let actions = peer.session.undialed(peer.at(4), "x");
+    assert_eq!(peer.done(actions), ["close"]);
+    assert_eq!(peer.session.retry_at(), Some(peer.at(7)));
+
+    // What is held is asked from when the connection is there: nothing
+    // was said to the cache, and it said nothing wrong.
+    let mut peer = synced(&[a()]);
+    assert_eq!(peer.lost(1, "gone"), ["close"]);
+    assert_eq!(peer.tick(61), ["connect"]);
+    let actions = peer.session.undialed(peer.at(61), "x");
+    assert_eq!(peer.done(actions), ["close"]);
+    assert_eq!(peer.held(), names(&[a()]));
+    assert_eq!(peer.tick(66), ["connect"]);
+    assert_eq!(
+        peer.connected(66),
+        ["send v1 Serial Query session 7 serial 10"]
+    );
+}
+
+/// `undialed` is of a connection that is being opened, and of no other.
+#[test]
+fn undialed_is_of_a_connection_that_is_being_opened() {
+    // No session.
+    let mut peer = Peer::new();
+    assert!(peer.session.undialed(peer.at(0), "x").is_empty());
+    assert_eq!(peer.session.state(), State::Idle);
+
+    // Waiting to retry: the wait is not cut short.
+    assert_eq!(peer.start(0), ["connect"]);
+    assert_eq!(peer.lost(0, "connect failed: refused"), ["close"]);
+    assert!(peer.session.undialed(peer.at(1), "x").is_empty());
+    assert_eq!(peer.session.retry_at(), Some(peer.at(600)));
+    assert_eq!(peer.session.stats.failures, 1);
+
+    // A query out.
+    let mut peer = asking();
+    assert!(peer.session.undialed(peer.at(1), "x").is_empty());
+    assert_eq!(peer.session.state(), State::Syncing(Query::Reset));
+
+    // Synced.
+    let mut peer = synced(&[a()]);
+    assert!(peer.session.undialed(peer.at(1), "x").is_empty());
+    assert_eq!(peer.session.state(), State::Synced);
+    assert_eq!(peer.session.stats.failures, 0);
+}
+
 #[test]
 fn the_states_have_names() {
     for (state, name) in [

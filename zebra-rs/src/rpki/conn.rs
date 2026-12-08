@@ -8,9 +8,13 @@
 //! The events of every connection share one bounded queue. A cache that
 //! sends faster than the RPKI task takes its PDUs in is left waiting in
 //! TCP, not buffered here.
+//!
+//! A connection is opened as its [`Dial`] says: in a VRF, from a source
+//! address, under a TCP-AO key (RFC 5925), each if there is one.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -19,6 +23,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+use crate::bgp::auth::{self, ResolvedAoKey};
+use crate::context::ProtoContext;
+use crate::rib::client::RibClient;
 
 /// How long a connection attempt may take. Left to itself, TCP gives up
 /// on a cache that does not answer only after minutes.
@@ -44,6 +52,30 @@ const READ_CHUNK: usize = 64 * 1024;
 /// Events of all connections the RPKI task has not taken yet.
 pub const EVENT_QUEUE: usize = 16;
 
+/// A VRF as the kernel has it: the device a socket is bound to, to be
+/// routed in the VRF's table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VrfDevice {
+    pub name: String,
+    pub table_id: u32,
+    pub ifindex: u32,
+}
+
+/// How a cache is reached: what a connection to it is opened with.
+///
+/// It holds the key of `tcp-ao`, and so has no `Debug`: it is not for a
+/// log line.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Dial {
+    pub remote: SocketAddr,
+    /// The VRF the connection is made in, when not in the global table.
+    pub vrf: Option<VrfDevice>,
+    /// The address it is made from, when not left to the kernel.
+    pub source: Option<IpAddr>,
+    /// The TCP-AO key it is made under.
+    pub ao: Option<ResolvedAoKey>,
+}
+
 /// From a connection to the RPKI task.
 #[derive(Debug)]
 pub enum ConnEvent {
@@ -57,6 +89,11 @@ pub enum ConnEvent {
     /// The connection could not be opened, or is gone. The task has
     /// ended.
     Lost(String),
+    /// The connection could not be attempted, and nothing went to the
+    /// cache: the socket could not be made as the [`Dial`] says, or the
+    /// kernel refused the connect call itself, as it does with no route
+    /// to the cache or no address to send from. The task has ended.
+    Undialed(String),
 }
 
 /// From the RPKI task to a connection. Dropping the sender closes the
@@ -73,33 +110,111 @@ pub type Events = mpsc::Sender<(u64, ConnEvent)>;
 
 /// Opens connection `id` to a cache and returns what to command it by.
 /// A test puts its own in the place of [`tcp`].
-pub type Connector =
-    Box<dyn FnMut(u64, SocketAddr, Events) -> UnboundedSender<ConnCmd> + Send + Sync>;
+pub type Connector = Box<dyn FnMut(u64, Dial, Events) -> UnboundedSender<ConnCmd> + Send + Sync>;
 
-/// The connector of the daemon: plain TCP (RFC 8210 §9), in the default
-/// VRF.
-pub fn tcp() -> Connector {
-    Box::new(|id, remote, events| {
+/// The connector of the daemon: TCP (RFC 8210 §9). `rib` is the RPKI
+/// task's own handle on the RIB, which the socket factory of a VRF is
+/// made with; nothing is sent through it here.
+pub fn tcp(rib: RibClient) -> Connector {
+    Box::new(move |id, dial, events| {
+        let ctx = match &dial.vrf {
+            Some(vrf) => ProtoContext::for_vrf(rib.clone(), vrf.table_id, vrf.name.clone()),
+            None => ProtoContext::default_table(rib.clone()),
+        };
         let (tx, rx) = mpsc::unbounded_channel();
-        tokio::spawn(run(id, remote, events, rx));
+        tokio::spawn(run(id, ctx, dial, events, rx));
         tx
     })
 }
 
-async fn connect(remote: SocketAddr) -> io::Result<TcpStream> {
-    let socket = match remote {
-        SocketAddr::V4(_) => TcpSocket::new_v4()?,
-        SocketAddr::V6(_) => TcpSocket::new_v6()?,
-    };
-    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(remote)).await {
-        Ok(connected) => connected?,
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "no answer from the cache",
-            ));
+/// For a test: a handle on a RIB that is not there.
+#[cfg(test)]
+pub fn parked_rib() -> RibClient {
+    let (tx, _) = mpsc::unbounded_channel();
+    RibClient::new(tx, crate::rib::client::ProtoId::from_raw(u32::MAX))
+}
+
+/// Why a connection was not opened.
+#[derive(Debug, PartialEq, Eq)]
+enum Unopened {
+    /// Nothing went to the cache.
+    Undialed(String),
+    /// The cache did not take the connection, or did not answer.
+    Refused(String),
+}
+
+/// A socket to dial with, as `dial` says: in its VRF, with its key, from
+/// its source address. The key goes in before the connect, so that the
+/// SYN already carries it.
+fn socket(ctx: &ProtoContext, dial: &Dial) -> Result<TcpSocket, String> {
+    if let Some(source) = dial.source
+        && source.is_ipv4() != dial.remote.is_ipv4()
+    {
+        return Err("source-address is not of the address family of address".to_string());
+    }
+    let socket = match dial.remote {
+        SocketAddr::V4(_) => ctx.tcp_socket_v4(),
+        SocketAddr::V6(_) => ctx.tcp_socket_v6(),
+    }
+    .map_err(|e| match &dial.vrf {
+        Some(vrf) => format!("vrf {}: {e}", vrf.name),
+        None => e.to_string(),
+    })?;
+    if let Some(key) = &dial.ao {
+        auth::set_tcp_ao_key(
+            socket.as_raw_fd(),
+            dial.remote.ip(),
+            key.alg_name,
+            &key.key_material,
+            key.send_id,
+            key.recv_id,
+            key.include_tcp_options,
+        )
+        .map_err(|e| format!("tcp-ao: {e}"))?;
+    }
+    if let Some(source) = dial.source {
+        socket
+            .bind(SocketAddr::new(source, 0))
+            .map_err(|e| format!("source-address {source}: {e}"))?;
+    }
+    Ok(socket)
+}
+
+async fn connect(ctx: &ProtoContext, dial: &Dial) -> Result<TcpStream, Unopened> {
+    let failed = |why: &dyn std::fmt::Display| format!("connect failed: {why}");
+    let socket = socket(ctx, dial).map_err(|why| Unopened::Undialed(failed(&why)))?;
+    // The connect call itself, which on this non-blocking socket starts
+    // the connection and returns. What the kernel refuses here it
+    // refuses before a SYN is sent: no route to the cache (in the VRF's
+    // table, when there is one), no address to send from, the device the
+    // socket is bound to gone.
+    match socket2::SockRef::from(&socket).connect(&dial.remote.into()) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(e) => return Err(Unopened::Undialed(failed(&e))),
+    }
+    // From here on the attempt is made: what fails, fails on the way to
+    // the cache or at it.
+    let refused = |why: &dyn std::fmt::Display| Unopened::Refused(failed(why));
+    // SAFETY: `into_raw_fd` gives up the socket, and with it the only
+    // handle there is on the descriptor.
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(socket.into_raw_fd()) };
+    let stream = TcpStream::from_std(stream).map_err(|e| refused(&e))?;
+    // The socket is writable when the connection is open or has failed,
+    // and its pending error says which.
+    let opened = tokio::time::timeout(CONNECT_TIMEOUT, async {
+        stream.writable().await?;
+        match stream.take_error()? {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
-    };
+    })
+    .await;
+    match opened {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(refused(&e)),
+        Err(_) => return Err(refused(&"no answer from the cache")),
+    }
     let keepalive = socket2::TcpKeepalive::new()
         .with_time(KEEPALIVE_IDLE)
         .with_interval(KEEPALIVE_INTERVAL);
@@ -144,20 +259,28 @@ fn front(buf: &BytesMut, error: &ParseError) -> Vec<u8> {
     buf[..claimed.min(buf.len())].to_vec()
 }
 
-async fn run(id: u64, remote: SocketAddr, events: Events, mut cmds: UnboundedReceiver<ConnCmd>) {
+async fn run(
+    id: u64,
+    ctx: ProtoContext,
+    dial: Dial,
+    events: Events,
+    mut cmds: UnboundedReceiver<ConnCmd>,
+) {
     let connected = tokio::select! {
         biased;
         // Given up before it opened. Nothing is sent to a connection
         // that has not reported itself open.
         _ = cmds.recv() => return,
-        connected = connect(remote) => connected,
+        connected = connect(&ctx, &dial) => connected,
     };
     let stream = match connected {
         Ok(stream) => stream,
-        Err(e) => {
-            let _ = events
-                .send((id, ConnEvent::Lost(format!("connect failed: {e}"))))
-                .await;
+        Err(unopened) => {
+            let event = match unopened {
+                Unopened::Undialed(why) => ConnEvent::Undialed(why),
+                Unopened::Refused(why) => ConnEvent::Lost(why),
+            };
+            let _ = events.send((id, event)).await;
             return;
         }
     };
@@ -239,6 +362,16 @@ mod tests {
         Packet::new(Version::V1, pdu)
     }
 
+    /// A connection to `remote` with nothing else said of it.
+    fn to(remote: SocketAddr) -> Dial {
+        Dial {
+            remote,
+            vrf: None,
+            source: None,
+            ao: None,
+        }
+    }
+
     /// What `f` comes to, which it has five seconds for: a test that
     /// waits for what never comes fails, it does not hang.
     async fn in_time<T>(f: impl Future<Output = T>) -> T {
@@ -259,7 +392,7 @@ mod tests {
     ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
-        let tx = tcp()(7, listener.local_addr().unwrap(), events);
+        let tx = tcp(parked_rib())(7, to(listener.local_addr().unwrap()), events);
         let (cache, _) = in_time(listener.accept()).await.unwrap();
         assert!(matches!(next(&mut rx).await, (7, ConnEvent::Open)));
         (cache, tx, rx)
@@ -366,7 +499,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
         // The task has not had a turn yet when its handle goes.
-        drop(tcp()(7, listener.local_addr().unwrap(), events));
+        drop(tcp(parked_rib())(
+            7,
+            to(listener.local_addr().unwrap()),
+            events,
+        ));
         let accepted = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
         assert!(accepted.is_err(), "connected all the same");
         assert!(in_time(rx.recv()).await.is_none());
@@ -374,17 +511,316 @@ mod tests {
 
     #[tokio::test]
     async fn a_refused_connection_is_lost() {
-        // A port nothing listens on: bind, note it, close.
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let remote = listener.local_addr().unwrap();
-        drop(listener);
-
         let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
-        let _tx = tcp()(3, remote, events);
+        let _tx = tcp(parked_rib())(3, to(closed_port().await), events);
         match next(&mut rx).await {
             (3, ConnEvent::Lost(why)) => assert!(why.starts_with("connect failed: "), "{why}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// What became of an attempt that is not to open.
+    async fn unopened(dial: Dial) -> ConnEvent {
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let _tx = tcp(parked_rib())(3, dial, events);
+        let (id, event) = next(&mut rx).await;
+        assert_eq!(id, 3);
+        // The task is over with it.
+        assert!(in_time(rx.recv()).await.is_none());
+        event
+    }
+
+    /// A port of 127.0.0.1 that nothing listens on: bind, note it,
+    /// close.
+    async fn closed_port() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap()
+    }
+
+    /// The connection comes from `source-address`.
+    #[tokio::test]
+    async fn a_connection_is_made_from_its_source_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        // Every address of 127.0.0.0/8 is the host's own.
+        let dial = Dial {
+            source: Some("127.0.0.9".parse().unwrap()),
+            ..to(listener.local_addr().unwrap())
+        };
+        let _tx = tcp(parked_rib())(7, dial, events);
+        let (_cache, from) = in_time(listener.accept()).await.unwrap();
+        assert_eq!(from.ip(), "127.0.0.9".parse::<IpAddr>().unwrap());
+        assert!(matches!(next(&mut rx).await, (7, ConnEvent::Open)));
+
+        // Left to the kernel without.
+        let (events, _rx) = mpsc::channel(EVENT_QUEUE);
+        let _tx = tcp(parked_rib())(8, to(listener.local_addr().unwrap()), events);
+        let (_cache, from) = in_time(listener.accept()).await.unwrap();
+        assert_eq!(from.ip(), "127.0.0.1".parse::<IpAddr>().unwrap());
+    }
+
+    /// A socket that cannot be made as the dial says is an attempt that
+    /// was not made: nothing went to the cache, and the reason names
+    /// what was in the way.
+    #[tokio::test]
+    async fn a_socket_that_cannot_be_made_is_not_an_attempt() {
+        let remote = closed_port().await;
+        let undialed = |event| match event {
+            ConnEvent::Undialed(why) => why,
+            other => panic!("{other:?}"),
+        };
+
+        // An address that is not the host's.
+        let dial = Dial {
+            source: Some("192.0.2.77".parse().unwrap()),
+            ..to(remote)
+        };
+        let why = undialed(unopened(dial).await);
+        assert!(
+            why.starts_with("connect failed: source-address 192.0.2.77: "),
+            "{why}"
+        );
+
+        // One of the other family, which no socket of this one takes.
+        let dial = Dial {
+            source: Some("::1".parse().unwrap()),
+            ..to(remote)
+        };
+        assert_eq!(
+            undialed(unopened(dial).await),
+            "connect failed: source-address is not of the address family of address"
+        );
+        let dial = Dial {
+            source: Some("127.0.0.1".parse().unwrap()),
+            ..to("[::1]:323".parse().unwrap())
+        };
+        assert_eq!(
+            undialed(unopened(dial).await),
+            "connect failed: source-address is not of the address family of address"
+        );
+
+        // A VRF device that is not there, in each family.
+        for remote in [remote, "[::1]:323".parse().unwrap()] {
+            let dial = Dial {
+                vrf: Some(VrfDevice {
+                    name: "rpki-novrf".to_string(),
+                    table_id: 4242,
+                    ifindex: 4242,
+                }),
+                ..to(remote)
+            };
+            let why = undialed(unopened(dial).await);
+            assert!(why.starts_with("connect failed: vrf rpki-novrf: "), "{why}");
+        }
+
+        // A key the kernel does not take.
+        let dial = Dial {
+            ao: Some(ResolvedAoKey {
+                alg_name: "hmac(sha1)",
+                key_material: vec![7; 81],
+                send_id: 1,
+                recv_id: 1,
+                include_tcp_options: true,
+            }),
+            ..to(remote)
+        };
+        let why = undialed(unopened(dial).await);
+        assert!(why.starts_with("connect failed: tcp-ao: "), "{why}");
+
+        // With none of that in the way the attempt is made, and refused.
+        match unopened(to(remote)).await {
+            ConnEvent::Lost(why) => assert!(why.starts_with("connect failed: "), "{why}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A connect call the kernel refuses is not an attempt either: no
+    /// SYN was sent. From a loopback address there is no way to an
+    /// address that is not the host's, whatever routes the host has.
+    #[tokio::test]
+    async fn a_connect_the_kernel_refuses_is_not_an_attempt() {
+        let dial = Dial {
+            source: Some("127.0.0.1".parse().unwrap()),
+            ..to("192.0.2.1:323".parse().unwrap())
+        };
+        match unopened(dial).await {
+            ConnEvent::Undialed(why) => {
+                assert!(why.starts_with("connect failed: "), "{why}");
+                assert!(!why.contains("source-address"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The socket is of the family of the cache's address.
+    #[tokio::test]
+    async fn a_cache_at_an_ipv6_address_is_dialed_over_ipv6() {
+        let Ok(listener) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("no IPv6 on this host: not tested");
+            return;
+        };
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let dial = Dial {
+            source: Some("::1".parse().unwrap()),
+            ..to(listener.local_addr().unwrap())
+        };
+        let _tx = tcp(parked_rib())(7, dial, events);
+        let (_cache, from) = in_time(listener.accept()).await.unwrap();
+        assert_eq!(from.ip(), "::1".parse::<IpAddr>().unwrap());
+        assert!(matches!(next(&mut rx).await, (7, ConnEvent::Open)));
+    }
+
+    /// A listener on 127.0.0.1 that takes connections from 127.0.0.1
+    /// only under the TCP-AO key `secret`, the IDs as the far end of
+    /// [`key`] has them. `None` where the kernel has no TCP-AO.
+    fn keyed_listener(secret: &str, include_tcp_options: bool) -> Option<TcpListener> {
+        let socket = TcpSocket::new_v4().unwrap();
+        let added = auth::set_tcp_ao_key(
+            socket.as_raw_fd(),
+            "127.0.0.1".parse().unwrap(),
+            "hmac(sha1)",
+            secret.as_bytes(),
+            6,
+            5,
+            include_tcp_options,
+        );
+        match added {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENOPROTOOPT) => {
+                eprintln!("no TCP-AO in this kernel: not tested");
+                return None;
+            }
+            Err(e) => panic!("{e}"),
+        }
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        Some(socket.listen(8).unwrap())
+    }
+
+    fn key(secret: &str) -> ResolvedAoKey {
+        ResolvedAoKey {
+            alg_name: "hmac(sha1)",
+            key_material: secret.as_bytes().to_vec(),
+            send_id: 5,
+            recv_id: 6,
+            include_tcp_options: true,
+        }
+    }
+
+    /// The connection is made under the key of the dial: a cache that
+    /// asks for TCP-AO takes it, and PDUs pass both ways.
+    #[tokio::test]
+    async fn a_connection_is_made_under_its_tcp_ao_key() {
+        let Some(listener) = keyed_listener("secret", true) else {
+            return;
+        };
+        let remote = listener.local_addr().unwrap();
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let dial = Dial {
+            ao: Some(key("secret")),
+            ..to(remote)
+        };
+        let tx = tcp(parked_rib())(7, dial, events);
+        let (mut cache, _) = in_time(listener.accept()).await.unwrap();
+        assert!(matches!(next(&mut rx).await, (7, ConnEvent::Open)));
+        tx.send(ConnCmd::Send(v1(Pdu::ResetQuery))).unwrap();
+        let mut query = [0u8; 8];
+        in_time(cache.read_exact(&mut query)).await.unwrap();
+        assert_eq!(&query[..], &bytes(&v1(Pdu::ResetQuery))[..]);
+        let reset = v1(Pdu::CacheReset);
+        cache.write_all(&bytes(&reset)).await.unwrap();
+        match next(&mut rx).await {
+            (7, ConnEvent::Pdus(pdus)) => assert_eq!(pdus, [reset]),
+            other => panic!("{other:?}"),
+        }
+
+        // The MAC over the TCP options or not, as the dial says: a cache
+        // that leaves them out takes the connection that does too.
+        let Some(listener) = keyed_listener("secret", false) else {
+            return;
+        };
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let dial = Dial {
+            ao: Some(ResolvedAoKey {
+                include_tcp_options: false,
+                ..key("secret")
+            }),
+            ..to(listener.local_addr().unwrap())
+        };
+        let _tx = tcp(parked_rib())(8, dial, events);
+        in_time(listener.accept()).await.unwrap();
+        assert!(matches!(next(&mut rx).await, (8, ConnEvent::Open)));
+    }
+
+    /// A cache that asks for TCP-AO does not hear a connection that has
+    /// none, another key, or the key over other octets: what the three
+    /// tests above pass on is the key.
+    #[tokio::test]
+    async fn a_cache_under_tcp_ao_does_not_hear_another_key() {
+        let Some(listener) = keyed_listener("secret", true) else {
+            return;
+        };
+        let remote = listener.local_addr().unwrap();
+        let other_ids = ResolvedAoKey {
+            send_id: 9,
+            ..key("secret")
+        };
+        let without_options = ResolvedAoKey {
+            include_tcp_options: false,
+            ..key("secret")
+        };
+        let dials = [
+            to(remote),
+            Dial {
+                ao: Some(key("another")),
+                ..to(remote)
+            },
+            Dial {
+                ao: Some(other_ids),
+                ..to(remote)
+            },
+            Dial {
+                ao: Some(without_options),
+                ..to(remote)
+            },
+        ];
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let mut connector = tcp(parked_rib());
+        let _txs: Vec<_> = dials
+            .into_iter()
+            .zip(0u64..)
+            .map(|(dial, id)| connector(id, dial, events.clone()))
+            .collect();
+        let heard = tokio::time::timeout(Duration::from_millis(1500), async {
+            tokio::select! {
+                accepted = listener.accept() => format!("{accepted:?}"),
+                event = rx.recv() => format!("{event:?}"),
+            }
+        })
+        .await;
+        assert!(heard.is_err(), "{heard:?}");
+    }
+
+    /// A cache that does not answer the SYN is given thirty seconds,
+    /// and the attempt was one: it is lost, not undialed. The cache
+    /// that does not answer is one under a TCP-AO key the dial has not;
+    /// the clock is the test's, which goes on when nothing else does.
+    #[tokio::test(start_paused = true)]
+    async fn a_cache_that_does_not_answer_is_given_up() {
+        let Some(listener) = keyed_listener("secret", true) else {
+            return;
+        };
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let started = tokio::time::Instant::now();
+        let _tx = tcp(parked_rib())(3, to(listener.local_addr().unwrap()), events);
+        match rx.recv().await {
+            Some((3, ConnEvent::Lost(why))) => {
+                assert_eq!(why, "connect failed: no answer from the cache")
+            }
+            other => panic!("{other:?}"),
+        }
+        // The thirty seconds are spelled out: the constant is what is
+        // waited, and this is what it is.
+        assert_eq!(started.elapsed(), Duration::from_secs(30));
     }
 
     #[test]

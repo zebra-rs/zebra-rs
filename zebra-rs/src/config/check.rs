@@ -9,6 +9,7 @@
 //! `fraction-digits` (libyang extracts neither).
 
 use std::collections::BTreeMap;
+use std::net::IpAddr;
 
 use crate::bgp::ethernet_segment::check_es_esi;
 use crate::bgp::max_prefix::SUPPORTED_FAMILY_NAMES;
@@ -580,9 +581,25 @@ const RPKI_MAX_CACHES: usize = 31;
 ///   interval, as RFC 8210 §6 requires of a cache. An interval that is
 ///   not configured counts with its default, which is what the session
 ///   runs with until the cache has sent its own.
+/// * `source-address` is of the family of `address`: a connection has
+///   one family.
+/// * `vrf` does not name `default`. No VRF has that name
+///   ([`reserved_vrf`]); the global routing table is what a cache is
+///   reached through when it has no `vrf`.
+/// * `tcp-ao` names a key chain. Without one the cache would wait for
+///   a key for ever: a cache with `tcp-ao` is not spoken to without it.
 pub fn rpki_cache(leaves: &[(String, Vec<String>)]) -> Vec<String> {
-    // refresh, retry, expire, as configured.
-    let mut caches: BTreeMap<&str, [Option<u32>; 3]> = BTreeMap::new();
+    #[derive(Default)]
+    struct Cache {
+        // refresh, retry, expire, as configured.
+        intervals: [Option<u32>; 3],
+        address: Option<IpAddr>,
+        source: Option<IpAddr>,
+        vrf_default: bool,
+        ao: bool,
+        ao_key_chain: bool,
+    }
+    let mut caches: BTreeMap<&str, Cache> = BTreeMap::new();
     for (path, args) in leaves {
         let Some(leaf) = path.strip_prefix("/rpki/cache") else {
             continue;
@@ -590,14 +607,34 @@ pub fn rpki_cache(leaves: &[(String, Vec<String>)]) -> Vec<String> {
         let Some(name) = args.first() else {
             continue;
         };
-        let intervals = caches.entry(name).or_default();
+        let cache = caches.entry(name).or_default();
+        let word = args.get(1).map(String::as_str);
         let at = match leaf {
             "/refresh-interval" => 0,
             "/retry-interval" => 1,
             "/expire-interval" => 2,
-            _ => continue,
+            "/address" => {
+                cache.address = word.and_then(|word| word.parse().ok());
+                continue;
+            }
+            "/source-address" => {
+                cache.source = word.and_then(|word| word.parse().ok());
+                continue;
+            }
+            "/vrf" => {
+                cache.vrf_default = word == Some("default");
+                continue;
+            }
+            "/tcp-ao/key-chain" => {
+                cache.ao_key_chain = true;
+                continue;
+            }
+            _ => {
+                cache.ao |= leaf == "/tcp-ao" || leaf.starts_with("/tcp-ao/");
+                continue;
+            }
         };
-        intervals[at] = args.get(1).and_then(|word| word.parse().ok());
+        cache.intervals[at] = word.and_then(|word| word.parse().ok());
     }
     let mut errors = Vec::new();
     if caches.contains_key("static") {
@@ -613,7 +650,25 @@ pub fn rpki_cache(leaves: &[(String, Vec<String>)]) -> Vec<String> {
             caches.len()
         ));
     }
-    for (name, [refresh, retry, expire]) in caches {
+    for (name, cache) in caches {
+        if let (Some(address), Some(source)) = (cache.address, cache.source)
+            && address.is_ipv4() != source.is_ipv4()
+        {
+            errors.push(format!(
+                "rpki cache {name}: source-address {source} is not of the address family \
+                 of address {address}"
+            ));
+        }
+        if cache.vrf_default {
+            errors.push(format!(
+                "rpki cache {name}: vrf default: no VRF has that name; \
+                 without `vrf` the cache is reached through the global routing table"
+            ));
+        }
+        if cache.ao && !cache.ao_key_chain {
+            errors.push(format!("rpki cache {name}: tcp-ao needs a key-chain"));
+        }
+        let [refresh, retry, expire] = cache.intervals;
         let said = |value: Option<u32>, default: u32| match value {
             Some(value) => value.to_string(),
             None => format!("{default} (the default)"),
@@ -646,6 +701,8 @@ mod rpki_cache_tests {
                 let words: Vec<&str> = line.split_whitespace().collect();
                 match words.as_slice() {
                     [name] => ("/rpki/cache".to_string(), vec![name.to_string()]),
+                    // A container under the cache, which has no value.
+                    [name, node] => (format!("/rpki/cache/{node}"), vec![name.to_string()]),
                     [name, leaf, value] => (
                         format!("/rpki/cache/{leaf}"),
                         vec![name.to_string(), value.to_string()],
@@ -742,6 +799,61 @@ mod rpki_cache_tests {
         let mut lines = names[..31].to_vec();
         lines.extend(["c00 port 3323", "c00 retry-interval 5"]);
         assert_eq!(rpki_cache(&leaves(&lines)), NONE);
+    }
+
+    #[test]
+    fn how_a_cache_is_reached() {
+        // Each of them, as it can be.
+        assert_eq!(
+            rpki_cache(&leaves(&[
+                "rtr1 address 192.0.2.1",
+                "rtr1 source-address 192.0.2.9",
+                "rtr1 vrf mgmt",
+                "rtr1 tcp-ao",
+                "rtr1 tcp-ao/key-chain RTR",
+                "rtr1 tcp-ao/include-tcp-options false",
+                "rtr2 address 2001:db8::1",
+                "rtr2 source-address 2001:db8::9",
+                // A leaf of `tcp-ao` without the line of `tcp-ao` itself.
+                "rtr2 tcp-ao/key-chain RTR",
+                // Nothing to be of the family of.
+                "rtr3 source-address 192.0.2.9",
+            ])),
+            NONE
+        );
+        // The source address, in each direction.
+        assert_eq!(
+            rpki_cache(&leaves(&[
+                "rtr1 source-address 2001:db8::9",
+                "rtr1 address 192.0.2.1",
+                "rtr2 address 2001:db8::1",
+                "rtr2 source-address 192.0.2.9",
+            ])),
+            [
+                "rpki cache rtr1: source-address 2001:db8::9 is not of the address family \
+                 of address 192.0.2.1",
+                "rpki cache rtr2: source-address 192.0.2.9 is not of the address family \
+                 of address 2001:db8::1",
+            ]
+        );
+        assert_eq!(
+            rpki_cache(&leaves(&["rtr1 vrf default", "rtr2 vrf defaults"])),
+            ["rpki cache rtr1: vrf default: no VRF has that name; \
+              without `vrf` the cache is reached through the global routing table"]
+        );
+        // `tcp-ao` with no key chain, with or without its other leaf.
+        assert_eq!(
+            rpki_cache(&leaves(&[
+                "rtr1 tcp-ao",
+                "rtr2 tcp-ao/include-tcp-options false",
+                "rtr3 tcp-ao",
+                "rtr3 tcp-ao/key-chain RTR",
+            ])),
+            [
+                "rpki cache rtr1: tcp-ao needs a key-chain",
+                "rpki cache rtr2: tcp-ao needs a key-chain",
+            ]
+        );
     }
 }
 

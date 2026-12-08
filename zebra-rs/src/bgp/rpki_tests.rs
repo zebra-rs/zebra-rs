@@ -91,7 +91,7 @@ impl Lab {
         }
         // As `spawn_bgp` does, and then the configuration: the AS number
         // reaches the instance after it is attached.
-        let rpki = Rpki::new();
+        let rpki = Rpki::for_test();
         bgp.rpki_attach(rpki.handle());
         bgp.asn = 65000;
         bgp.shard.rpki.set_local_as(65000);
@@ -832,9 +832,9 @@ async fn the_first_message_looks_at_every_route() {
 /// constructor has already taken off the channel.
 #[tokio::test]
 async fn attaching_subscribes_to_the_rpki_task() {
-    let rpki = Rpki::new();
+    let rpki = Rpki::for_test();
     let mut lab = Lab::new(1);
-    let mut second = Rpki::new();
+    let mut second = Rpki::for_test();
     lab.bgp.rpki_attach(second.handle());
     assert!(lab.bgp.rpki_rx.try_recv().is_err(), "not yet seen");
     second.pump_for_test();

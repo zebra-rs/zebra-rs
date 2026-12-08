@@ -185,16 +185,7 @@ struct SourceJson {
     vrps: usize,
     /// Of a cache: where its session stands.
     #[serde(skip_serializing_if = "Option::is_none")]
-    state: Option<&'static str>,
-}
-
-/// Where the session of `cache` stands.
-fn cache_state(cache: &Cache) -> &'static str {
-    if cache.entry.address.is_none() {
-        "idle (no address)"
-    } else {
-        cache.state.as_str()
-    }
+    state: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -235,7 +226,7 @@ pub(super) fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, E
             .map(|cache| SourceJson {
                 source: cache.name.clone(),
                 vrps: cache.v4 + cache.v6,
-                state: Some(cache_state(cache)),
+                state: Some(cache.standing()),
             })
             .chain([SourceJson {
                 source: "static".to_string(),
@@ -258,7 +249,7 @@ pub(super) fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, E
     )?;
     writeln!(buf, "  Sources:")?;
     for source in &summary.sources {
-        match source.state {
+        match &source.state {
             Some(state) => writeln!(buf, "    {}: {}, {state}", source.source, source.vrps)?,
             None => writeln!(buf, "    {}: {}", source.source, source.vrps)?,
         }
@@ -431,13 +422,32 @@ struct ErrorJson {
     text: String,
 }
 
+/// `tcp-ao` of a cache. The key itself is not shown.
+#[derive(Serialize)]
+struct TcpAoJson {
+    key_chain: String,
+    include_tcp_options: bool,
+    /// The key of the chain a connection is made under, by the IDs it
+    /// has on the wire. Not there while the chain has no key to use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_id: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recv_id: Option<u8>,
+}
+
 #[derive(Serialize)]
 struct CacheJson {
     name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     address: Option<String>,
     port: u16,
-    state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vrf: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_ao: Option<TcpAoJson>,
+    state: String,
     state_seconds: u64,
     protocol_version: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -459,8 +469,17 @@ struct CacheJson {
     last_error: Option<ErrorJson>,
 }
 
-fn cache_json(cache: &Cache, now: Instant) -> CacheJson {
+fn cache_json(rpki: &Rpki, cache: &Cache, now: Instant) -> CacheJson {
     let session = &cache.session;
+    let tcp_ao = cache.entry.ao.as_ref().map(|ao| {
+        let key = ao.resolve(&rpki.key_chains);
+        TcpAoJson {
+            key_chain: ao.key_chain.clone(),
+            include_tcp_options: ao.include_tcp_options,
+            send_id: key.as_ref().map(|key| key.send_id),
+            recv_id: key.as_ref().map(|key| key.recv_id),
+        }
+    });
     let (overrides, received, in_use) = (session.overrides(), session.received(), session.timers());
     let ago = |at: Instant| now.saturating_duration_since(at).as_secs();
     let left = |at: Option<Instant>| at.map(|at| at.saturating_duration_since(now).as_secs());
@@ -469,7 +488,10 @@ fn cache_json(cache: &Cache, now: Instant) -> CacheJson {
         name: cache.name.clone(),
         address: cache.entry.address.map(|address| address.to_string()),
         port: cache.entry.port.unwrap_or(rtr_packet::RTR_PORT),
-        state: cache_state(cache),
+        vrf: cache.entry.vrf.clone(),
+        source_address: cache.entry.source.map(|source| source.to_string()),
+        tcp_ao,
+        state: cache.standing(),
         state_seconds: ago(cache.since),
         protocol_version: session.version().as_u8(),
         session_id: held.map(|held| held.session_id),
@@ -537,6 +559,27 @@ fn write_cache(buf: &mut String, cache: &CacheJson) -> std::fmt::Result {
         Some(address) => writeln!(buf, "  Address: {address}, port {}", cache.port)?,
         None => writeln!(buf, "  Address: not configured")?,
     }
+    if let Some(vrf) = &cache.vrf {
+        writeln!(buf, "  VRF: {vrf}")?;
+    }
+    if let Some(source) = &cache.source_address {
+        writeln!(buf, "  Source address: {source}")?;
+    }
+    if let Some(ao) = &cache.tcp_ao {
+        let chain = match ao.key_chain.as_str() {
+            "" => "no key-chain".to_string(),
+            name => format!("key-chain {name}"),
+        };
+        let key = match (ao.send_id, ao.recv_id) {
+            (Some(send_id), Some(recv_id)) => format!("send-id {send_id}, recv-id {recv_id}"),
+            _ => "no usable key".to_string(),
+        };
+        let options = match ao.include_tcp_options {
+            true => "",
+            false => ", TCP options not in the MAC",
+        };
+        writeln!(buf, "  TCP-AO: {chain}, {key}{options}")?;
+    }
     writeln!(
         buf,
         "  State: {}, for {}",
@@ -603,7 +646,7 @@ pub(super) fn caches(
         .caches
         .values()
         .filter(|cache| only.is_none_or(|only| only == cache.name))
-        .map(|cache| cache_json(cache, now))
+        .map(|cache| cache_json(rpki, cache, now))
         .collect();
     if json {
         return Ok(serde_json::to_string_pretty(&caches)?);
@@ -645,7 +688,7 @@ mod tests {
 
     /// An actor whose database holds `vrps` from the static source.
     fn rpki(vrps: &[Vrp]) -> Rpki {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         for v in vrps {
             rpki.db.write().insert(*v, SOURCE_STATIC);
             rpki.static_vrps.insert(*v);
@@ -677,7 +720,7 @@ mod tests {
 
     #[test]
     fn every_show_path_has_a_handler() {
-        let rpki = Rpki::new();
+        let rpki = Rpki::for_test();
         let mut paths: Vec<&str> = rpki.show_cb.keys().map(String::as_str).collect();
         paths.sort_unstable();
         assert_eq!(
@@ -697,7 +740,7 @@ mod tests {
 
     #[test]
     fn summary_of_an_empty_database() {
-        let rpki = Rpki::new();
+        let rpki = Rpki::for_test();
         assert_eq!(
             summary(&rpki, Instant::now(), false).unwrap(),
             "RPKI validation database\n\
@@ -815,7 +858,7 @@ mod tests {
 
     #[test]
     fn an_empty_listing_says_so_and_is_an_empty_array_in_json() {
-        let rpki = Rpki::new();
+        let rpki = Rpki::for_test();
         assert_eq!(run(&rpki, "/show/rpki/table", &[], false), "No VRPs\n");
         assert_eq!(
             run(&rpki, "/show/rpki/table/ipv4", &[], false),
@@ -850,7 +893,7 @@ mod tests {
              2001:db8:aaaa:bbbb:cccc:dddd:eeee:ff00/120  128  65001       static\n"
         );
         // And is never narrower than its heading.
-        let narrow = Rpki::new();
+        let narrow = Rpki::for_test();
         narrow.db.write().insert(vrp("::/0", 0, 1), SOURCE_STATIC);
         assert_eq!(
             run(&narrow, "/show/rpki/table", &[], false),
@@ -863,7 +906,7 @@ mod tests {
     // `cache_tests.rs`, where there are caches to name.
     #[test]
     fn the_static_source_is_named() {
-        let rpki = Rpki::new();
+        let rpki = Rpki::for_test();
         assert_eq!(source_names(&rpki, SOURCE_STATIC), ["static"]);
         assert!(source_names(&rpki, 0).is_empty());
         // A bit no cache has names nothing.
