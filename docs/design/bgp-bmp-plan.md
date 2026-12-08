@@ -15,9 +15,9 @@ session to the station, Peer Up and Peer Down — phase 3 — the Loc-RIB
 IPv4 and IPv6 unicast, before and after inbound policy (4a), and what
 was received of IPv4 at shards > 1 (4b) — phase 5a — Statistics
 Reports — phase 5b-1 — the sessions of a VRF's neighbors — phase
-5b-2 — their Adj-RIBs-In, and Statistics Reports about them — and
-phase 5b-3 — the Loc-RIB of a VRF — are in the tree. Phases 5c and 6
-are not started.** The
+5b-2 — their Adj-RIBs-In, and Statistics Reports about them — phase
+5b-3 — the Loc-RIB of a VRF — and phase 5c-1 — labeled unicast in every
+view — are in the tree. Phases 5c-2 to 5c-4 and 6 are not started.** The
 four decisions in §8 are locked. What a phase settled that this plan had
 left open is marked *(as built)*.
 
@@ -210,6 +210,9 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
     work list of a session's initial dump (`AdjInDump`).
   * `update.rs` — the UPDATE of a Route Monitoring message, from a row
     (§3.7).
+  * `tables.rs` — where the routes of each family are kept (phase 5c-1):
+    a family is a table of IPv4 or of IPv6 prefixes (`ByAfi`), and what
+    reads one is written once for both kinds (`TableKey`).
   * `stats.rs` — the Statistics Reports (phase 5a, §3.10): what a report
     says of a neighbor and of the Loc-RIB, and the gather of a round from
     the shard workers (`StatsGather`).
@@ -555,6 +558,39 @@ absence of four octets. The families a session carries, and which of
 them have path identifiers, are recorded with the Peer Up
 (`PeerFamilies`), not read from the peer when a route is sent — the
 peer may have re-negotiated by then.
+
+*As built* (phase 5c-1): **a route says its family** (`BmpRoute::family`)
+— until then it was read off the prefix, which a labeled route shares
+with a unicast one — and a labeled one carries its label. Labeled
+unicast is sent as RFC 8277 has it: MP_REACH_NLRI of SAFI 4 for both
+address families, the label in front of the prefix, the next hop in the
+attribute and no NEXT_HOP beside it (RFC 4760 §3). An IPv4 labeled route
+has a 4-octet next hop, or 16 octets when it was learned with an IPv6
+one (RFC 8950; the Loc-RIB's OPEN has the Extended Next Hop capability
+for each IPv4 family monitored); an IPv6 one has 16 octets, an IPv4
+next hop written IPv4-mapped (RFC 4798). A withdrawal is MP_UNREACH_NLRI
+with the label field `0x800000` (RFC 8277 §2.4), the End-of-RIB the
+empty MP_UNREACH_NLRI of the family. Three decisions:
+
+* **The Loc-RIB reports the label the path was learned with**
+  (`BgpRib::label`), implicit null for a route originated here — the
+  label of the forwarding entry — and not the label the router binds
+  when it passes the route on (`local_label`): that one is what a
+  neighbor is sent, and belongs to the Adj-RIB-Out (phase 6).
+* **A label that changes is a change.** The journal of selected paths
+  compared attributes, next hop and origin; it compares the label too
+  (`same_selected`), and the log of what was received notes a route that
+  comes again with another label.
+* **A VRF has no labeled family** (`BmpInstance::holds`): its Loc-RIB is
+  announced with the unicast families of the target alone, and not at
+  all when there is none.
+
+The taps are the same two as for unicast (§3.8): the tables' journals,
+which `v4lu` and `v6lu` have like every `LocalRibTable`, and the log of
+what was received, written where the labeled Adj-RIBs-In are
+(`adj_in_add_v4lu` and its three siblings). Labeled routes are handled
+by the main task at every shard count, so nothing is gathered from the
+workers.
 
 ### 3.8 Where each view is tapped
 
@@ -927,7 +963,7 @@ next to the default instance's:
   `handle_import_v4`); the IPv6 ones have `::`, or none
   (`handle_import_v6`), which is `::` on the wire too (§3.7). The PE,
   the RD and the label of the VPN route an imported row came from are in
-  the VPN table, which is phase 5c.
+  the VPN table, which is phase 5c-2.
 * **How it ends.** The target task's record of what a session has
   announced now holds the Peer Up itself (`Announced`, an
   `Arc<BmpPeerUp>` in place of a copy of its header), so the Peer Down
@@ -1161,7 +1197,10 @@ earlier one is reviewed — its shape may change the next.
 | 5b-1 | VRF instances: sessions — **done** | the per-VRF opt-in `bmp target`; Peer Up and Peer Down for a VRF's neighbors with peer type 1 (the RD) or 2 (the kernel table); the session queue tagged by instance; a VRF's task ending, starting again or ceasing to report (§3.9) | 5a |
 | 5b-2 | VRF instances: what the neighbors sent — **done** | the Adj-RIBs-In of a VRF's neighbors, before and after inbound policy, from the VRF's own tables with the default instance's taps; a dump per instance, sharing half of the queue (`DumpClaim`); a round of Statistics Reports passed on to the VRFs (§3.9) | 5b-1 |
 | 5b-3 | VRF instances: the Loc-RIB — **done** | a VRF's Loc-RIB as an emulated peer of type 3 with the distinguisher of the VRF's neighbors, the VRF's name and its router-id; announced, dumped, kept up to date and counted by the VRF's own task with the default instance's code; taken back with reason 6 when the VRF stops reporting, ends or starts again (§3.9) | 5b-2 |
-| 5c | The other families | Route Monitoring for labeled-unicast, VPN, EVPN and the rest | 5b |
+| 5c-1 | Labeled unicast — **done** | `afi-safi label-v4` / `label-v6` in the three views, each route with its label; a route carries its family, the tables are reached by family (`tables.rs`), and the Statistics Reports count the Loc-RIB of each (§3.7) | 5b |
+| 5c-2 | VPN | Route Monitoring for VPNv4 and VPNv6: the per-RD tables, RD and label in the NLRI | 5c-1 |
+| 5c-3 | EVPN | Route Monitoring for EVPN | 5c-1 |
+| 5c-4 | The rest | Flowspec, MUP, BGP-LS, SR Policy, route target membership | 5c-1 |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
 
 Phase 4 may split in two (one shard, then the pool gather) if the gather
@@ -1177,6 +1216,14 @@ Phase 5b was split in three again. The sessions come first because they
 carry everything the other two stand on — the opt-in, the instance tag
 on the queue, how a VRF's task follows a target and what becomes of its
 peers when it ends — and need no tap in a VRF's tables.
+
+Phase 5c was split by table shape when it was reached. Labeled unicast
+went first because its tables are the unicast ones again — keyed by a
+prefix, one per address family — so it is the phase that takes "IPv4 or
+IPv6 unicast" out of the sender's code without a new kind of table. The
+VPN tables are per RD, EVPN and the rest are keyed by NLRIs of their
+own: each needs its own walk and its own encoding, and builds on the
+family a route now carries.
 
 ## 7. Testing
 
@@ -1279,7 +1326,31 @@ old distinguisher and starting under the new. That nothing of the VRF
 with `rd 0:0` reaches the station was run against a build without the
 check of the zero distinguisher: there the step failed, and so did the
 default instance's table, displaced by the VRF's. The collector names
-the Loc-RIB of a VRF `loc_rib@<distinguisher>`. Scenarios:
+the Loc-RIB of a VRF `loc_rib@<distinguisher>`. *As built* in phase 5c-1
+`bgp_bmp_labeled.feature` has a router with two sessions to one
+neighbor — IPv4 labeled unicast and IPv4 unicast between the IPv4
+addresses, IPv6 labeled unicast between the IPv6 ones — a third router
+behind the neighbor, so that one route comes with a label the neighbor
+bound itself (24000) and not implicit null, and a station shown every
+RIB of both labeled families. It covers the dump of each table with its
+End-of-RIB, a route policy denies and one it changes, the OPEN of the
+Loc-RIB naming the families; a labeled route announced and withdrawn in
+each family, told in three RIBs; a prefix that is a unicast and a
+labeled route, of which the unicast one is withdrawn; the IPv4 session
+ending — its tables forgotten, the Loc-RIB's routes withdrawn, the IPv6
+session untouched — and coming back; the station restarting; the
+reports counting each family; and `label-v4` taken out of the target.
+Two steps say that something is not there: that no withdrawal names a
+label, and that a route of the family taken out is not told. Both were
+run against a build with `0x000000` as the withdrawn label and with a
+target shown every family for a view it is shown of any; each failed
+there, and nothing else did. The collector reads SAFI 4, writes
+`family=` and `label=`, and keeps the labeled routes of a RIB in a
+table of their own, `<rib>/label`. An IPv6 labeled route learned over
+the IPv4 session — next hop `::ffff:192.168.50.2` — was in both
+Adj-RIBs-In and not in the Loc-RIB: its next hop does not resolve, so
+it is not selected, and the feature carries the family on an IPv6
+session to have a selected route. Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and
