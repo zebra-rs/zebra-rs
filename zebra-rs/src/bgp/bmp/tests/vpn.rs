@@ -877,6 +877,27 @@ mod instance {
         assert_eq!(noted(&bgp), [false; 6]);
     }
 
+    /// Next-hop tracking comes to a VPN table the way a route does: a
+    /// table it is the first to ask for notes what the family is watched
+    /// for, as the routes that come to it later are to be told.
+    #[tokio::test]
+    async fn a_vpn_table_that_next_hop_tracking_makes_notes_too() {
+        use crate::bgp::nht::NhtDep;
+
+        let mut bgp = fresh_bgp();
+        crate::bgp::bmp::tables::watch(&mut bgp.shard, VPN4, true, true);
+        crate::bgp::bmp::tables::watch(&mut bgp.shard, VPN6, true, true);
+        let nexthop = "192.0.2.9".parse().unwrap();
+        let prefix: Ipv4Net = "10.1.0.0/16".parse().unwrap();
+        let prefix6: Ipv6Net = "2001:db8:1::/48".parse().unwrap();
+
+        bgp.nht_reeval_dep(0, nexthop, true, NhtDep::V4vpn(rd(RED), prefix));
+        bgp.nht_reeval_dep(0, nexthop, true, NhtDep::V6vpn(rd(RED), prefix6));
+        let (table, table6) = (&bgp.shard.v4vpn[&rd(RED)], &bgp.shard.v6vpn[&rd(RED)]);
+        assert!(table.4.is_enabled() && table.5.is_recording());
+        assert!(table6.4.is_enabled() && table6.5.is_recording());
+    }
+
     /// The whole way: a VPN-IPv4 route off a real connection is reported
     /// as received and as accepted under the distinguisher, with the
     /// label and by way of the next hop the neighbor gave it, and so
