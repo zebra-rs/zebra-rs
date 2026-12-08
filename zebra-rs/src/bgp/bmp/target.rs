@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -176,6 +176,13 @@ pub struct TargetShared {
     overruns: AtomicU64,
     /// The last session that was.
     overrun: AtomicU64,
+    /// Rounds of Statistics Reports that were due and not sent: a
+    /// round of the default instance, or a VRF's part of one.
+    stats_skipped: AtomicU64,
+    /// Rows the initial dumps are queueing right now
+    /// ([`DumpClaim`]): every instance that feeds the session has a
+    /// dump of its own, and they share one half of one queue.
+    dump_claimed: AtomicUsize,
 }
 
 impl TargetShared {
@@ -225,6 +232,35 @@ impl TargetShared {
         if self.overrun.swap(session, Ordering::Relaxed) != session {
             self.overruns.fetch_add(1, Ordering::Relaxed);
         }
+    }
+}
+
+/// The part of a session's queue a dump may fill with the chunk it is
+/// about to queue, held until the chunk is queued.
+///
+/// The dumps together take no more than half of the queue. One instance
+/// alone sees that from the queue's depth. The task of a VRF dumps on
+/// the same queue at the same time, from another thread: each would
+/// find the same room and take all of it. So a dump says what it takes
+/// before it looks — what another has claimed and not yet queued is not
+/// in the depth, and is taken off the room — and takes its word back
+/// when its rows are in the queue, where the next look finds them.
+///
+/// One chunk is outside this: the one the default instance has asked a
+/// shard worker for. It is queued when the answer comes, after the
+/// tick that claimed its room, so with shard workers the dumps may be
+/// over the half by that chunk.
+#[derive(Debug)]
+pub struct DumpClaim {
+    shared: Arc<TargetShared>,
+    rows: usize,
+}
+
+impl Drop for DumpClaim {
+    fn drop(&mut self) {
+        self.shared
+            .dump_claimed
+            .fetch_sub(self.rows, Ordering::AcqRel);
     }
 }
 
@@ -322,8 +358,6 @@ pub struct TargetHandle {
     /// The configuration the task runs under.
     pub config: BmpTargetConfig,
     pub shared: Arc<TargetShared>,
-    /// Rounds of Statistics Reports that were due and not sent.
-    pub stats_skipped: u64,
     /// The instance that feeds through this handle.
     from: BmpInstance,
     ctl_tx: UnboundedSender<TargetCtl>,
@@ -375,7 +409,6 @@ impl TargetHandle {
             id,
             config,
             shared,
-            stats_skipped: 0,
             from: BmpInstance::DEFAULT,
             ctl_tx,
             task: Some(Task::spawn(task.run())),
@@ -406,7 +439,6 @@ impl TargetHandle {
             id: seed.id,
             config: seed.config,
             shared: seed.shared,
-            stats_skipped: 0,
             from,
             ctl_tx: seed.ctl_tx,
             task: None,
@@ -456,6 +488,17 @@ impl TargetHandle {
     /// Sessions ended because their queue was full.
     pub fn overruns(&self) -> u64 {
         self.shared.overruns.load(Ordering::Relaxed)
+    }
+
+    /// Rounds of Statistics Reports that were due and not sent, by
+    /// whichever instance: a VRF that skips its part counts as well.
+    pub fn stats_skipped(&self) -> u64 {
+        self.shared.stats_skipped.load(Ordering::Relaxed)
+    }
+
+    /// A round that was due is not sent.
+    pub fn stats_skip(&self) {
+        self.shared.stats_skipped.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn set_sys_info(&self, sys: SysInfo) {
@@ -551,22 +594,68 @@ impl TargetHandle {
             .map_or((0, 0), |f| (f.peak, f.tx.max_capacity()))
     }
 
-    /// How many rows the initial dump may queue now. The dump takes no
-    /// more than half of the queue: the other half is for what changes
-    /// meanwhile, which is not held back and cannot wait.
-    fn dump_room(&self) -> usize {
-        self.feed.as_ref().map_or(0, |f| {
-            let queued = f.tx.max_capacity() - f.tx.capacity();
-            (f.tx.max_capacity() / 2).saturating_sub(queued)
-        })
+    /// How many rows the initial dump may queue now, at most a chunk,
+    /// and the claim on them. The dumps take no more than half of the
+    /// queue: the other half is for what changes meanwhile, which is not
+    /// held back and cannot wait.
+    fn dump_room(&self) -> (usize, DumpClaim) {
+        let mut claim = DumpClaim {
+            shared: self.shared.clone(),
+            rows: 0,
+        };
+        let Some(feed) = &self.feed else {
+            return (0, claim);
+        };
+        // The claim first, then the look ([`DumpClaim`]): a whole chunk,
+        // cut down to what there is room for.
+        let chunk = loc_rib::DUMP_CHUNK;
+        let claimed = self.shared.dump_claimed.fetch_add(chunk, Ordering::AcqRel);
+        let queued = feed.tx.max_capacity() - feed.tx.capacity();
+        let room = (feed.tx.max_capacity() / 2)
+            .saturating_sub(queued)
+            .saturating_sub(claimed)
+            .min(chunk);
+        self.shared
+            .dump_claimed
+            .fetch_sub(chunk - room, Ordering::AcqRel);
+        claim.rows = room;
+        (room, claim)
     }
 
-    /// How many Statistics Reports a round may queue now: half of what
-    /// is free. A round is sent whole or not at all, and never fills the
-    /// queue: what changes in the RIBs cannot wait, and a report can — the
-    /// next round says as much.
-    pub fn stats_room(&self) -> usize {
-        self.feed.as_ref().map_or(0, |f| f.tx.capacity() / 2)
+    /// Queue a round of Statistics Reports — this instance's part of
+    /// one — whole or not at all. Says whether it is queued: not when
+    /// it would take more than half of what is free. A round never
+    /// fills the queue: what changes in the RIBs cannot wait, and a
+    /// report can — the next round says as much. Its room is taken in
+    /// one step, so that the instances whose parts come due together
+    /// cannot take more between them than there is: no session ends
+    /// for its reports.
+    pub fn stats_feed(&mut self, round: Vec<BmpEvent>) -> bool {
+        if round.is_empty() {
+            return true;
+        }
+        let Some(feed) = &mut self.feed else {
+            return false;
+        };
+        if round.len() > feed.tx.capacity() / 2 {
+            return false;
+        }
+        let from = self.from;
+        match feed.tx.try_reserve_many(round.len()) {
+            Ok(room) => {
+                for (slot, event) in room.zip(round) {
+                    slot.send(Fed { from, event });
+                }
+            }
+            // Another instance took the room since the look.
+            Err(TrySendError::Full(())) => return false,
+            // The task closed the session; its notice is on its way,
+            // and nothing was skipped for want of room.
+            Err(TrySendError::Closed(())) => return true,
+        }
+        let queued = feed.tx.max_capacity() - feed.tx.capacity();
+        feed.peak = feed.peak.max(queued);
+        true
     }
 
     /// A round of Statistics Reports on `session` is to wait for the
@@ -580,7 +669,7 @@ impl TargetHandle {
                 true
             }
             Some(_) => {
-                self.stats_skipped += 1;
+                self.stats_skip();
                 false
             }
             None => false,
@@ -748,9 +837,13 @@ impl TargetHandle {
     /// What the dump reads next, and how many rows it may queue now.
     /// `None` when there is no dump; zero rows when the queue is half
     /// full, and the dump is then parked until a later tick. The
-    /// Adj-RIBs-In go first, then the Loc-RIB.
-    pub fn dump_job(&mut self) -> Option<(DumpJob, usize)> {
-        let room = self.dump_room().min(loc_rib::DUMP_CHUNK);
+    /// Adj-RIBs-In go first, then the Loc-RIB. The claim is to be held
+    /// until the rows are queued.
+    pub fn dump_job(&mut self) -> Option<(DumpJob, usize, DumpClaim)> {
+        if !self.dump_running() {
+            return None;
+        }
+        let (room, claim) = self.dump_room();
         let feed = self.feed.as_mut()?;
         if let Some(dump) = &mut feed.adj_in
             && let Some((step, after)) = dump.position()
@@ -768,12 +861,12 @@ impl TargetHandle {
                 },
                 DumpStep::Accepted { family } => DumpJob::Accepted { family, after },
             };
-            return Some((job, room));
+            return Some((job, room, claim));
         }
         let cursor = feed.loc_rib.as_mut()?.dump.as_mut()?;
         let (family, after) = cursor.position()?;
         cursor.parked = room == 0;
-        Some((DumpJob::LocRib { family, after }, room))
+        Some((DumpJob::LocRib { family, after }, room, claim))
     }
 
     /// `count` routes of the table the Adj-RIBs-In dump is walking were

@@ -5,13 +5,21 @@ use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
 use bmp_packet::Stat;
+use ipnet::{IpNet, Ipv4Net};
 
 use crate::bgp::peer_map::PeerMap;
+use crate::bgp::route::ORIGINATED_PEER;
 
 use super::super::config::BmpView;
 use super::super::event::{BmpEvent, BmpPeerId, BmpScope, PeerFamilies};
 use super::super::target::TargetSeed;
+use super::adj_rib_in::{attr, row, showing};
 use super::*;
+
+const V4: BmpFamily = BmpFamily::Ipv4;
+const V6: BmpFamily = BmpFamily::Ipv6;
+const PRE: BmpView = BmpView::PrePolicy;
+const POST: BmpView = BmpView::PostPolicy;
 
 /// The route distinguisher 65000:`n`, as a VPN route carries it.
 fn rd(n: u8) -> [u8; 8] {
@@ -61,6 +69,13 @@ fn said(message: &BmpMessage) -> String {
             format!("down {} {why}", who(&down.peer))
         }
         BmpMessage::StatisticsReport(report) => format!("stats {}", who(&report.peer)),
+        // Whose neighbor, then what of its RIBs: `rd1 192.0.2.1
+        // 65001/pre +10.1.0.0/16 path=65001`.
+        BmpMessage::RouteMonitoring(monitoring) => format!(
+            "{} {}",
+            who(&monitoring.peer),
+            super::adj_rib_in::said(message)
+        ),
         BmpMessage::Initiation(_) => "initiation".to_string(),
         BmpMessage::Termination(_) => "termination".to_string(),
         other => format!("{other:?}"),
@@ -92,17 +107,102 @@ impl Router {
             BmpNotice::Down { .. } => "down",
             BmpNotice::StatsDue { .. } => "stats",
         };
-        if kind != "stats" {
-            for vrf in vrfs.iter_mut() {
-                let due = vrf.notice(notice.clone(), &Default::default(), None);
-                assert!(due.is_none());
-            }
+        for vrf in vrfs.iter_mut() {
+            let due = vrf.notice(notice.clone(), &Default::default(), None);
+            assert_eq!(due.is_some(), kind == "stats");
         }
         self.due = self
             .bmp
             .notice(notice, &Default::default(), Some(self.identity));
         kind
     }
+}
+
+/// The task of a VRF without the task: its BMP side, and its tables.
+struct Vrf {
+    /// The VRF's route distinguisher is 65000:`n`.
+    n: u8,
+    bmp: Bmp,
+    shard: BgpShard,
+}
+
+impl Vrf {
+    fn new(n: u8) -> Self {
+        Vrf {
+            n,
+            bmp: vrf(n),
+            shard: BgpShard::default(),
+        }
+    }
+
+    /// The default instance tells the VRF the targets it reports to, as
+    /// the task takes that (`BgpVrf::process_global_msg`).
+    fn follow(&mut self, seeds: Vec<TargetSeed>) {
+        self.bmp.follow(seeds, &PeerMap::new());
+        self.bmp.watch_adj_ribs_in(&mut self.shard);
+    }
+
+    /// The session of the VRF's neighbor `ident` is Established and
+    /// carries IPv4 unicast: AS 65000 + `ident`, at 192.0.2.`ident`.
+    fn neighbor(&mut self, ident: usize) {
+        let up = vrf_peer_up(self.n, ident as u8);
+        self.bmp
+            .peer_up(ident, up, PeerFamilies::new(Some(false), None));
+    }
+
+    /// The neighbor sends `prefix` with AS path `path`: into its
+    /// Adj-RIB-In, as the receive path puts it there.
+    fn receive(&mut self, ident: usize, prefix: &str, path: &str) {
+        let prefix: Ipv4Net = prefix.parse().unwrap();
+        let attr = attr(ident, IpNet::V4(prefix), path);
+        self.shard
+            .adj_in_add_v4(ident, None, prefix, &row(ident, 0, &attr));
+    }
+
+    /// Inbound policy accepts the route, leaving it the AS path `path`:
+    /// it is a candidate. So is, under [`ORIGINATED_PEER`], a route the
+    /// VRF imports or originates.
+    fn accept(&mut self, ident: usize, prefix: &str, path: &str) {
+        let prefix: Ipv4Net = prefix.parse().unwrap();
+        let attr = attr(ident.min(250), IpNet::V4(prefix), path);
+        self.shard.v4.update(prefix, row(ident, 0, &attr));
+    }
+
+    /// The neighbor withdraws the route.
+    fn withdraw(&mut self, ident: usize, prefix: &str) {
+        let prefix: Ipv4Net = prefix.parse().unwrap();
+        self.shard.adj_in_remove_v4(ident, None, prefix, 0);
+        self.shard.v4.remove(prefix, 0, ident);
+        self.shard.v4.select_best_path(prefix);
+    }
+
+    /// What the VRF's task does at the end of each turn of its loop.
+    fn upkeep(&mut self) {
+        self.bmp.adj_rib_in_upkeep(&mut self.shard);
+    }
+
+    /// Take the wake-ups of the initial dump on `target` until it is
+    /// complete, as the loop's `tick_rx` arm does.
+    async fn dump(&mut self, target: &str) {
+        let started = std::time::Instant::now();
+        while self.bmp.targets[target].dump_running() {
+            assert!(started.elapsed() < PATIENCE, "the dump does not end");
+            timeout(PATIENCE, self.bmp.tick_rx.recv())
+                .await
+                .expect("the dump wakes the VRF's task")
+                .unwrap();
+            self.bmp.dump_tick(&self.shard, None);
+        }
+    }
+}
+
+/// The next `count` messages, each in a line.
+async fn read(conn: &mut Conn, count: usize) -> Vec<String> {
+    let mut all = Vec::new();
+    for _ in 0..count {
+        all.push(said(&conn.expect().await));
+    }
+    all
 }
 
 /// A report about the neighbor `ident` of `bmp`, under the Peer Up that
@@ -549,56 +649,362 @@ async fn a_target_configured_again_under_its_name_is_another_target() {
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.1");
 }
 
-/// So far a VRF reports its sessions and not its RIBs: on a target that
-/// is shown the Adj-RIBs-In and the Loc-RIB, the VRF starts no dump and
-/// announces no Loc-RIB of its own.
+/// A VRF reports its neighbors' Adj-RIBs-In and not its own Loc-RIB:
+/// on a target that is shown both, a session starts with a dump of what
+/// the VRF's neighbors sent, and no Loc-RIB of the VRF is announced.
 #[tokio::test]
-async fn a_vrf_reports_its_sessions_and_not_its_ribs() {
+async fn a_vrf_shows_its_adj_ribs_in_and_not_its_loc_rib() {
     let station = Station::new().await;
     let mut router = Router::new();
-    let mut shown = config(station.port());
-    let views = shown.afi_safi.entry(BmpFamily::Ipv4).or_default();
-    views.set(BmpView::PrePolicy, true);
-    views.set(BmpView::LocRib, true);
+    let mut shown = showing(station.port(), &[(V4, PRE)]);
+    shown
+        .afi_safi
+        .entry(V4)
+        .or_default()
+        .set(BmpView::LocRib, true);
     router.add("c1", shown);
-    let v4 = PeerFamilies::new(Some(false), None);
-    router.bmp.peer_up(1, peer_up(1), v4);
     let mut conn = station.accept().await;
 
-    let mut red = vrf(1);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
-    red.peer_up(1, vrf_peer_up(1, 1), v4);
-    assert_eq!(router.notice_with(&mut [&mut red]).await, "up");
-    // The default instance has a dump to run and a Loc-RIB to show.
-    assert!(router.target("c1").dump_running());
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    red.neighbor(1);
+    red.receive(1, "10.1.0.0/16", "65001");
+    // A session that has not opened is told nothing.
+    red.upkeep();
+    assert_eq!(router.notice_with(&mut [&mut red.bmp]).await, "up");
+    // The default instance has a Loc-RIB to show, and no neighbor.
     assert!(router.target("c1").loc_rib().is_some());
-    // The VRF has neither.
-    assert!(red.targets["c1"].is_up());
-    assert!(!red.targets["c1"].dump_running());
-    assert!(red.targets["c1"].loc_rib().is_none());
+    // The VRF has a dump of its neighbor's routes to run, and no
+    // Loc-RIB.
+    assert!(red.bmp.targets["c1"].dump_running());
+    assert!(red.bmp.targets["c1"].loc_rib().is_none());
+    red.dump("c1").await;
+    assert!(red.bmp.targets["c1"].loc_rib().is_none());
+    assert_eq!(red.bmp.targets["c1"].adj_in_dump(), Some((false, 1)));
 
-    // The same for a VRF that joins the session when it is open.
-    let mut blue = vrf(2);
-    blue.record_peer(1, vrf_peer_up(2, 1), v4);
-    blue.follow(router.seeds(&["c1"]), &PeerMap::new());
-    assert!(blue.targets["c1"].is_up());
-    assert!(!blue.targets["c1"].dump_running());
-    assert!(blue.targets["c1"].loc_rib().is_none());
-
-    // On the wire: the Peer Ups, and no route of either VRF.
-    let mut ups = Vec::new();
-    while ups.len() < 4 {
+    // On the wire the two instances are mixed; each says its own.
+    let mut mine = Vec::new();
+    let mut loc_rib = 0;
+    while mine.len() < 3 {
         match conn.expect().await {
-            BmpMessage::PeerUp(up) => ups.push(who(&up.peer)),
             BmpMessage::Initiation(_) => {}
-            other => panic!("not a Peer Up: {other:?}"),
+            BmpMessage::PeerUp(up) if up.peer.peer_type == PeerType::LocRibInstance => {
+                assert_eq!(up.peer.distinguisher, [0; 8], "the default instance's");
+                loc_rib += 1;
+            }
+            BmpMessage::RouteMonitoring(monitoring)
+                if monitoring.peer.peer_type == PeerType::LocRibInstance => {}
+            other => mine.push(said(&other)),
         }
     }
-    ups.sort();
+    assert_eq!(loc_rib, 1);
     assert_eq!(
-        ups[1..],
-        ["global 192.0.2.1", "rd1 192.0.2.1", "rd2 192.0.2.1"]
+        mine,
+        [
+            "up rd1 192.0.2.1",
+            "rd1 192.0.2.1 65001/pre +10.1.0.0/16 path=65001",
+            "rd1 192.0.2.1 65001/pre eor ipv4",
+        ]
     );
+}
+
+/// What a neighbor of a VRF sends, and what policy leaves of it, is told
+/// as it changes, under the neighbor's Peer Up of the VRF. The default
+/// instance has a neighbor of the same ident, at the same address, with
+/// a Peer Up of the same epoch: each one's routes go under its own.
+#[tokio::test]
+async fn a_vrf_reports_what_its_neighbors_send_as_it_changes() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, PRE), (V4, POST)]));
+    let mut conn = station.accept().await;
+    assert_eq!(router.notice().await, "up");
+    assert_eq!(said(&conn.expect().await), "initiation");
+
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    router
+        .bmp
+        .peer_up(1, peer_up(1), PeerFamilies::new(Some(false), None));
+    red.neighbor(1);
+    assert_eq!(red.bmp.peers[&1].epoch, router.bmp.peers[&1].epoch);
+    assert_eq!(
+        read(&mut conn, 2).await,
+        ["up global 192.0.2.1", "up rd1 192.0.2.1"]
+    );
+
+    // The VRF's neighbor sends a route that policy changes, and one it
+    // denies. A route the VRF imports is a candidate and nobody's.
+    red.receive(1, "10.1.0.0/16", "65001");
+    red.accept(1, "10.1.0.0/16", "65001 65001");
+    red.receive(1, "10.2.0.0/16", "65001 65009");
+    red.accept(ORIGINATED_PEER, "10.9.0.0/16", "");
+    red.upkeep();
+    assert_eq!(
+        read(&mut conn, 3).await,
+        [
+            "rd1 192.0.2.1 65001/pre +10.1.0.0/16 path=65001",
+            "rd1 192.0.2.1 65001/pre +10.2.0.0/16 path=65001 65009",
+            "rd1 192.0.2.1 65001/post +10.1.0.0/16 path=65001 65001",
+        ]
+    );
+
+    // The default instance's neighbor sends the same prefix.
+    let prefix: Ipv4Net = "10.1.0.0/16".parse().unwrap();
+    let sent = attr(1, IpNet::V4(prefix), "65001 64999");
+    router
+        .shard
+        .adj_in_add_v4(1, None, prefix, &row(1, 0, &sent));
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 1).await,
+        ["global 192.0.2.1 65001/pre +10.1.0.0/16 path=65001 64999"]
+    );
+
+    // A withdrawal in the VRF is the VRF's.
+    red.withdraw(1, "10.1.0.0/16");
+    red.upkeep();
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "rd1 192.0.2.1 65001/pre -10.1.0.0/16",
+            "rd1 192.0.2.1 65001/post -10.1.0.0/16",
+        ]
+    );
+
+    // After the Peer Down of the VRF's neighbor its routes are nothing
+    // to report, and the default instance's neighbor goes on.
+    red.bmp.peer_down(1, connection_failed());
+    red.receive(1, "10.3.0.0/16", "65001");
+    red.upkeep();
+    router.shard.adj_in_remove_v4(1, None, prefix, 0);
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "down rd1 192.0.2.1 remote",
+            "global 192.0.2.1 65001/pre -10.1.0.0/16",
+        ]
+    );
+}
+
+/// RFC 7854 §3.3 for a VRF: a session that opens is sent the routes of
+/// every neighbor of the VRF that is Established, and so is the session
+/// a VRF joins while it is open — what each sent and its End-of-RIB,
+/// then what policy left of it.
+#[tokio::test]
+async fn a_session_starts_with_the_adj_ribs_in_of_a_vrfs_neighbors() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, PRE), (V4, POST)]));
+    let mut conn = station.accept().await;
+
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    red.neighbor(1);
+    red.neighbor(2);
+    red.receive(1, "10.1.0.0/16", "65001");
+    red.accept(1, "10.1.0.0/16", "65001");
+    red.receive(2, "10.1.0.0/16", "65002");
+    red.receive(2, "10.2.0.0/16", "65002");
+    red.accept(2, "10.2.0.0/16", "65002");
+    red.accept(ORIGINATED_PEER, "10.9.0.0/16", "");
+    red.upkeep();
+
+    assert_eq!(router.notice_with(&mut [&mut red.bmp]).await, "up");
+    assert_eq!(said(&conn.expect().await), "initiation");
+    red.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 11).await,
+        [
+            "up rd1 192.0.2.1",
+            "up rd1 192.0.2.2",
+            "rd1 192.0.2.1 65001/pre +10.1.0.0/16 path=65001",
+            "rd1 192.0.2.1 65001/pre eor ipv4",
+            "rd1 192.0.2.2 65002/pre +10.1.0.0/16 path=65002",
+            "rd1 192.0.2.2 65002/pre +10.2.0.0/16 path=65002",
+            "rd1 192.0.2.2 65002/pre eor ipv4",
+            "rd1 192.0.2.1 65001/post +10.1.0.0/16 path=65001",
+            "rd1 192.0.2.2 65002/post +10.2.0.0/16 path=65002",
+            "rd1 192.0.2.1 65001/post eor ipv4",
+            "rd1 192.0.2.2 65002/post eor ipv4",
+        ]
+    );
+    assert_eq!(red.bmp.targets["c1"].adj_in_dump(), Some((false, 5)));
+
+    // A VRF that starts to report while the session is open: its
+    // tables note nothing until then, and the dump reads them.
+    let mut blue = Vrf::new(2);
+    blue.bmp
+        .record_peer(1, vrf_peer_up(2, 1), PeerFamilies::new(Some(false), None));
+    blue.receive(1, "10.7.0.0/16", "65001");
+    blue.accept(1, "10.7.0.0/16", "65001");
+    assert!(blue.shard.bmp_received.is_empty(), "nobody to tell yet");
+    blue.follow(router.seeds(&["c1"]));
+    blue.dump("c1").await;
+    // What changes from here on is noted, and told after the dump.
+    blue.receive(1, "10.8.0.0/16", "65001");
+    blue.upkeep();
+    assert_eq!(
+        read(&mut conn, 6).await,
+        [
+            "up rd2 192.0.2.1",
+            "rd2 192.0.2.1 65001/pre +10.7.0.0/16 path=65001",
+            "rd2 192.0.2.1 65001/pre eor ipv4",
+            "rd2 192.0.2.1 65001/post +10.7.0.0/16 path=65001",
+            "rd2 192.0.2.1 65001/post eor ipv4",
+            "rd2 192.0.2.1 65001/pre +10.8.0.0/16 path=65001",
+        ]
+    );
+}
+
+/// The tables of a VRF note what changes in the Adj-RIBs-In exactly
+/// while a target the VRF reports to is shown it: by family and by RIB,
+/// whatever the default instance's other targets are shown.
+#[tokio::test]
+async fn the_tables_of_a_vrf_note_what_its_targets_are_shown() {
+    let mut router = Router::new();
+    router.add("pre4", showing(1, &[(V4, PRE)]));
+    router.add("post6", showing(1, &[(V6, POST)]));
+    router.add("loc", {
+        let mut config = config(1);
+        config
+            .afi_safi
+            .entry(V4)
+            .or_default()
+            .set(BmpView::LocRib, true);
+        config
+    });
+    let noting = |vrf: &Vrf| {
+        (
+            vrf.shard.bmp_received.is_enabled(V4),
+            vrf.shard.bmp_received.is_enabled(V6),
+            vrf.shard.v4.5.is_recording(),
+            vrf.shard.v6.5.is_recording(),
+        )
+    };
+    let mut red = Vrf::new(1);
+    assert_eq!(noting(&red), (false, false, false, false));
+    red.follow(router.seeds(&["pre4"]));
+    assert_eq!(noting(&red), (true, false, false, false));
+    red.follow(router.seeds(&["pre4", "post6"]));
+    assert_eq!(noting(&red), (true, false, false, true));
+    red.follow(router.seeds(&["post6"]));
+    assert_eq!(noting(&red), (false, false, false, true));
+    // A target that is shown the Loc-RIB only: nothing of a VRF's.
+    red.follow(router.seeds(&["loc"]));
+    assert_eq!(noting(&red), (false, false, false, false));
+    assert!(
+        !red.shard.v4.4.is_enabled(),
+        "the VRF's Loc-RIB is not told"
+    );
+    // What a target is shown changed: the VRF is told the target again.
+    let shown = showing(1, &[(V4, PRE), (V4, POST)]);
+    router.bmp.targets.get_mut("loc").unwrap().reconfig(&shown);
+    red.follow(router.seeds(&["loc"]));
+    assert_eq!(noting(&red), (true, false, true, false));
+    red.follow(Vec::new());
+    assert_eq!(noting(&red), (false, false, false, false));
+}
+
+/// A round of Statistics Reports that is due on a session is due for
+/// the VRFs that report on it too: each makes the reports about its own
+/// neighbors, under their Peer Ups of the VRF. A VRF whose part does
+/// not fit skips it whole, and the target counts that.
+#[tokio::test]
+async fn a_vrf_reports_the_statistics_of_its_neighbors() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add_with_queue("c1", config(station.port()), 4);
+    let mut conn = station.accept().await;
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    red.neighbor(1);
+    red.neighbor(2);
+    assert_eq!(router.notice_with(&mut [&mut red.bmp]).await, "up");
+    assert_eq!(
+        read(&mut conn, 3).await,
+        ["initiation", "up rd1 192.0.2.1", "up rd1 192.0.2.2"]
+    );
+
+    let due = |router: &Router| BmpNotice::StatsDue {
+        target: "c1".to_string(),
+        id: router.target("c1").id,
+        session: router.target("c1").session().unwrap(),
+    };
+    let of_its_own = |ident: usize, _| Some(vec![Stat::AdjRibIn(ident as u64)]);
+    // Two reports into a queue of four that is empty: half of it.
+    let round = red
+        .bmp
+        .notice(due(&router), &Default::default(), None)
+        .expect("a round for the VRF to make");
+    red.bmp.stats_report(round, &red.shard, of_its_own);
+    for ident in [1, 2] {
+        let BmpMessage::StatisticsReport(report) = conn.expect().await else {
+            panic!("a Statistics Report");
+        };
+        assert_eq!(who(&report.peer), format!("rd1 192.0.2.{ident}"));
+        assert_eq!(report.stats, [Stat::AdjRibIn(ident)]);
+    }
+    assert_eq!(router.target("c1").stats_skipped(), 0);
+
+    // A round of a target that was configured again under the name is
+    // not this VRF's to make.
+    let stale = BmpNotice::StatsDue {
+        target: "c1".to_string(),
+        id: router.target("c1").id + 1,
+        session: router.target("c1").session().unwrap(),
+    };
+    assert!(red.bmp.notice(stale, &Default::default(), None).is_none());
+
+    // With a third neighbor the VRF's part is three, and does not fit.
+    // It is skipped whole, and the target says so, whoever asks.
+    red.neighbor(3);
+    assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.3");
+    red.bmp.stats_report(round, &red.shard, of_its_own);
+    assert_eq!(router.target("c1").stats_skipped(), 1);
+    assert_eq!(red.bmp.targets["c1"].stats_skipped(), 1);
+    assert!(red.bmp.targets["c1"].is_up(), "skipped, not overrun");
+    red.bmp.peer_down(3, connection_failed());
+    assert_eq!(said(&conn.expect().await), "down rd1 192.0.2.3 remote");
+}
+
+/// The initial dumps of several instances run on one queue at the same
+/// time, and together take no more than half of it: what one is about
+/// to queue is taken off what the next finds free.
+#[tokio::test]
+async fn the_dumps_of_two_instances_share_half_of_the_queue() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add_with_queue("c1", showing(station.port(), &[(V4, PRE)]), 8);
+    let _conn = station.accept().await;
+    router
+        .bmp
+        .peer_up(1, peer_up(1), PeerFamilies::new(Some(false), None));
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    red.neighbor(1);
+    assert_eq!(router.notice_with(&mut [&mut red.bmp]).await, "up");
+    // The target task takes the two Peer Ups off the queue.
+    let started = std::time::Instant::now();
+    while router.target("c1").queued() > 0 {
+        assert!(started.elapsed() < PATIENCE);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // Half of 8 is free for the dumps. The default instance claims it.
+    let main = router.bmp.targets.get_mut("c1").unwrap();
+    let (_, room, claim) = main.dump_job().expect("a dump to run");
+    assert_eq!(room, 4);
+    // The VRF's dump finds none while that chunk is on its way…
+    let vrf = red.bmp.targets.get_mut("c1").unwrap();
+    let (_, room, parked) = vrf.dump_job().expect("a dump to run");
+    assert_eq!(room, 0);
+    drop(parked);
+    // …and all of it once the chunk is queued — here: not queued at all.
+    drop(claim);
+    let (_, room, _claim) = vrf.dump_job().expect("a dump to run");
+    assert_eq!(room, 4);
 }
 
 /// A VRF that finds the queue of a session full ends the session, as the
@@ -838,6 +1244,28 @@ mod default_instance {
                 assert_eq!(id, bgp.bmp.targets["c1"].id);
             }
             other => panic!("not the session: {other:?}"),
+        }
+        assert!(blue.try_recv().is_err(), "blue does not report to c1");
+        assert!(green.try_recv().is_err());
+
+        // A round of Statistics Reports comes due on it: the VRF that
+        // reports to the target is told, and makes its own part.
+        let (id, session) = (
+            bgp.bmp.targets["c1"].id,
+            bgp.bmp.targets["c1"].session().unwrap(),
+        );
+        bgp.process_msg(crate::bgp::inst::Message::Bmp(BmpNotice::StatsDue {
+            target: "c1".to_string(),
+            id,
+            session,
+        }));
+        match red.try_recv().expect("red is told of the round") {
+            BgpVrfMsg::Bmp(BmpVrfMsg::Notice(BmpNotice::StatsDue {
+                target,
+                id: of,
+                session: on,
+            })) => assert_eq!((target.as_str(), of, on), ("c1", id, session)),
+            other => panic!("not the round: {other:?}"),
         }
         assert!(blue.try_recv().is_err(), "blue does not report to c1");
         assert!(green.try_recv().is_err());

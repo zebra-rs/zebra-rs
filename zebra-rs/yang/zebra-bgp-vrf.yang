@@ -1039,12 +1039,16 @@ module zebra-bgp-vrf {
           description
             "A target of `router bgp bmp target` that is told of this
              VRF. Without it nothing of the VRF reaches the station. With
-             it, the station is sent a Peer Up and a Peer Down for the
-             sessions of the VRF's neighbors: peer type 1 with the VRF's
+             it, the station is told of the VRF's neighbors as it is told
+             of the default instance's: a Peer Up and a Peer Down for
+             their sessions, the Adj-RIBs-In the target is shown
+             (`afi-safi <family> adj-rib-in-pre`, `adj-rib-in-post`), and
+             a Statistics Report about each when the target has a
+             `stats-interval`. Each goes with peer type 1 and the VRF's
              route distinguisher, or, for a VRF that has none, peer type 2
-             with the number of its kernel routing table. A name no target
-             has is accepted and takes effect when a target of that name
-             is configured.";
+             and the number of its kernel routing table. The VRF's own
+             Loc-RIB is not sent. A name no target has is accepted and
+             takes effect when a target of that name is configured.";
           leaf name {
             ext:help "Target name";
             type string;

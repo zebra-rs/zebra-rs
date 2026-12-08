@@ -6606,16 +6606,15 @@ impl Bgp {
         }
     }
 
-    /// BMP: pass what a target's task said about a session on to the
-    /// VRFs that report to the target. A round of Statistics Reports is
-    /// the default instance's alone: a VRF reports its sessions, and not
-    /// yet the numbers a report is made of.
+    /// BMP: pass what a target's task said on to the VRFs that report
+    /// to the target: a session that opened or closed, and a round of
+    /// Statistics Reports that is due, of which each VRF makes the part
+    /// about its own neighbors.
     fn bmp_relay(&self, notice: &super::bmp::BmpNotice) {
         use super::bmp::BmpNotice;
-        let target = match notice {
-            BmpNotice::Up { target, .. } | BmpNotice::Down { target, .. } => target,
-            BmpNotice::StatsDue { .. } => return,
-        };
+        let (BmpNotice::Up { target, .. }
+        | BmpNotice::Down { target, .. }
+        | BmpNotice::StatsDue { target, .. }) = notice;
         for (name, handle) in &self.vrf_registry {
             let reports = self
                 .vrfs

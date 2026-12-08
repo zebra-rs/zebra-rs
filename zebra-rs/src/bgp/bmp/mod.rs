@@ -30,8 +30,11 @@
 //! <target>`) holds a [`Bmp`] of its own, whose handles follow those
 //! targets ([`Bmp::follow`]): it is told of them, and of their sessions,
 //! by the default instance ([`BmpVrfMsg`]), and feeds the same queues
-//! under its own [`BmpInstance`]. So far it reports its sessions — a
-//! Peer Up and a Peer Down for each neighbor — and not its RIBs.
+//! under its own [`BmpInstance`]. It reports its neighbors as the
+//! default instance reports its own — their sessions, their Adj-RIBs-In
+//! and Statistics Reports about them — out of its own tables, with the
+//! same taps, and each instance has an initial dump of its own
+//! ([`target::DumpClaim`]). It does not report its Loc-RIB yet.
 
 pub mod adj_rib_in;
 pub mod config;
@@ -85,7 +88,9 @@ pub enum BmpVrfMsg {
     /// The targets the VRF reports to, as they are now: all of them,
     /// each with the session it has open.
     Targets(Vec<TargetSeed>),
-    /// What the task of one of them said about a session.
+    /// What the task of one of them said: a session opened or ended,
+    /// or a round of Statistics Reports is due on it, of which the VRF
+    /// sends its part.
     Notice(BmpNotice),
 }
 
@@ -383,8 +388,9 @@ impl Bmp {
 
     /// A session of `target` is fed from here on: it has just opened, or
     /// this instance has just joined it. RFC 7854 §3.3: a Peer Up for
-    /// every monitored peer that is Established; then, from the default
-    /// instance, the RIBs the target is shown. `identity` is as for
+    /// every monitored peer that is Established; then the RIBs the
+    /// target is shown — the Adj-RIBs-In of those peers, and from the
+    /// default instance the Loc-RIB. `identity` is as for
     /// [`Self::notice`].
     pub fn session_opened(&mut self, target: &str, identity: Option<LocRibIdentity>) {
         let Some(handle) = self.targets.get_mut(target) else {
@@ -392,10 +398,6 @@ impl Bmp {
         };
         for up in self.peers.values() {
             handle.feed(target, BmpEvent::PeerUp(up.clone()));
-        }
-        // The task of a VRF reports its sessions, and not its RIBs.
-        if !self.from.is_default() {
-            return;
         }
         // What each of them sent, and what policy left of it: every
         // route, and an End-of-RIB per neighbor.
@@ -409,8 +411,28 @@ impl Bmp {
         if handle.adj_in_start(peers) {
             self.arm_tick(None);
         }
-        // Then the Loc-RIB, and every route in it.
+        // Then the Loc-RIB, and every route in it. The task of a VRF
+        // has no identity to give: it reports its neighbors, and not yet
+        // its own Loc-RIB.
         self.loc_rib_sync(identity);
+    }
+
+    /// Have the tables of `shard` note what changes in the Adj-RIBs-In
+    /// exactly while a target this instance reports to is shown it: the
+    /// candidate paths for what policy left, and what the neighbors
+    /// send for what was received. Run whenever the targets, or what
+    /// they are shown, may have changed.
+    pub fn watch_adj_ribs_in(&self, shard: &mut BgpShard) {
+        let shown = |family, view| self.targets.values().any(|t| t.config.shows(family, view));
+        let (v4, v6) = (BmpFamily::Ipv4, BmpFamily::Ipv6);
+        shard.v4.5.set_enabled(shown(v4, BmpView::PostPolicy));
+        shard.v6.5.set_enabled(shown(v6, BmpView::PostPolicy));
+        shard
+            .bmp_received
+            .set_enabled(v4, shown(v4, BmpView::PrePolicy));
+        shard
+            .bmp_received
+            .set_enabled(v6, shown(v6, BmpView::PrePolicy));
     }
 
     /// A target task reports. A notice from a task that is no longer the
@@ -541,7 +563,7 @@ impl Bmp {
     /// round. `shard` holds the Loc-RIB's tables.
     ///
     /// The round is sent whole or not at all: when the session's queue
-    /// has no room for it ([`TargetHandle::stats_room`]) it is counted
+    /// has no room for it ([`TargetHandle::stats_feed`]) it is counted
     /// as skipped, and the station hears the same from the next.
     pub fn stats_report(
         &mut self,
@@ -550,10 +572,10 @@ impl Bmp {
         mut neighbor: impl FnMut(usize, u32) -> Option<Vec<bmp_packet::Stat>>,
     ) {
         let peers = &self.peers;
-        let Some((name, target)) = self
+        let Some(target) = self
             .targets
-            .iter_mut()
-            .find(|(_, target)| target.id == due.id && target.session() == Some(due.session))
+            .values_mut()
+            .find(|target| target.id == due.id && target.session() == Some(due.session))
         else {
             return;
         };
@@ -578,12 +600,8 @@ impl Bmp {
                 stats: stats::loc_rib(shard, &loc_rib.families),
             });
         }
-        if round.len() > target.stats_room() {
-            target.stats_skipped += 1;
-            return;
-        }
-        for event in round {
-            target.feed(name, event);
+        if !target.stats_feed(round) {
+            target.stats_skip();
         }
     }
 
@@ -787,7 +805,9 @@ impl Bmp {
         let peers = &self.peers;
         let epoch_of = |ident: usize| peers.get(&ident).map(|up| up.epoch);
         for (name, target) in self.targets.iter_mut() {
-            let Some((job, room)) = target.dump_job() else {
+            // The claim on the rows is held until they are queued, or
+            // until this target is found to queue none now.
+            let Some((job, room, _claim)) = target.dump_job() else {
                 continue;
             };
             // A shard worker was asked for the next chunk: its answer
