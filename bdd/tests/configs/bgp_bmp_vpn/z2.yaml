@@ -1,0 +1,75 @@
+# z2 is the other PE. Its vrf-red exports three IPv4 networks and an IPv6
+# one, its vrf-blue 10.2.1.0/24 again: the same prefix under two route
+# distinguishers, which is two VPN routes. 10.2.1.0/24 goes to z1 a third
+# time as a plain unicast route. VPN-IPv4 goes over a session between the
+# IPv4 addresses, VPN-IPv6 over one between the IPv6 addresses, so the
+# next hop of each route is an address z1 reaches.
+vrf:
+- name: vrf-red
+  ipv4:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+  ipv6:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+- name: vrf-blue
+  ipv4:
+    route-target:
+      import:
+      - 65001:200
+      export:
+      - 65001:200
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.50.2
+    # Routes go out a second after they change, not five.
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.50.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: vpnv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:50::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: vpnv6
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.2.1.0/24
+    vrf:
+    - name: vrf-red
+      rd: 65001:21
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.2.1.0/24
+          - prefix: 10.2.2.0/24
+          - prefix: 10.2.3.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:2::/48
+    - name: vrf-blue
+      rd: 65001:22
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.2.1.0/24
