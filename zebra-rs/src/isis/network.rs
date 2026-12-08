@@ -74,6 +74,42 @@ fn pdu(frame: &[u8]) -> &[u8] {
     }
 }
 
+/// Whether a PDU that has parsed passes the check of the LSP checksum.
+/// `input` is the PDU as it was received.
+///
+/// Only an LSP has that checksum, and only an LSP with Remaining
+/// Lifetime left is checked. A purge is the header of the LSP it purges,
+/// with no lifetime. In ISO 10589 it keeps the checksum of that LSP,
+/// which was computed over the whole of it and does not check over the
+/// header alone, and the standard has the check succeed for it
+/// (7.3.16.4). A purge may also arrive with a zero checksum, or with one
+/// computed over the header, which is what FRR and zebra-rs send. All
+/// three are purges, and the lifetime that makes them one is outside
+/// the checksum in any case.
+///
+/// Every LSP used to be checked. A purge was taken only with a checksum
+/// computed over what was left of it, and dropped otherwise, without a
+/// word: the LSP it purged stayed until its own lifetime ran out.
+///
+/// An LSP with lifetime left must check, and zero is not a checksum: the
+/// arithmetic never yields one. ISO 10589 7.3.14.2 i has such an LSP
+/// read as a purge; RFC 3719 7 found that disruptive and has it
+/// discarded as a checksum error, which is what is done here. The test
+/// is spelled out because octets of zero and of 255 count the same in
+/// the sum: an LSP whose checksum would be FFFF checks with 0000 in
+/// its place.
+fn lsp_checksum_passes(packet: &isis_packet::IsisPacket, input: &[u8]) -> bool {
+    use isis_packet::IsisPdu;
+
+    let (IsisPdu::L1Lsp(lsp) | IsisPdu::L2Lsp(lsp)) = &packet.pdu else {
+        return true;
+    };
+    if lsp.hold_time == 0 {
+        return true;
+    }
+    lsp.checksum != 0 && isis_packet::is_valid_checksum(input)
+}
+
 pub async fn read_packet(sock: Arc<AsyncFd<Socket>>, tx: UnboundedSender<Message>) {
     let mut buf = [0u8; 1024 * 16];
     let mut iov = [IoSliceMut::new(&mut buf)];
@@ -106,7 +142,7 @@ pub async fn read_packet(sock: Arc<AsyncFd<Socket>>, tx: UnboundedSender<Message
                     return Err(ErrorKind::UnexpectedEof.into());
                 };
 
-                if packet.1.pdu_type.is_lsp() && !isis_packet::is_valid_checksum(input) {
+                if !lsp_checksum_passes(&packet.1, input) {
                     return Err(ErrorKind::UnexpectedEof.into());
                 }
                 // Always preserve the raw PDU bytes — the auth-verify
@@ -447,5 +483,141 @@ mod tests {
         // And it is itself above the 802.3 length range, so no plain
         // frame can ever collide with it.
         assert!(ETH_P_JUMBO_LLC as usize > ETHER_MAX_LEN);
+    }
+
+    // -- The checksum of an LSP that arrives.
+
+    const L1_LSP: u8 = 18;
+    const L2_LSP: u8 = 20;
+    /// Where an LSP has its checksum.
+    const CHECKSUM: std::ops::Range<usize> = 24..26;
+    /// An Area Addresses TLV with the area 49.0001, and a Dynamic
+    /// Hostname TLV.
+    const TLVS: [u8; 10] = [1, 4, 3, 0x49, 0x00, 0x01, 137, 2, b'r', b'9'];
+
+    /// An LSP of the given type and lifetime, with the checksum its
+    /// source computes. With no lifetime it is a purge, and with no
+    /// TLVs a header and nothing else.
+    fn lsp(pdu_type: u8, lifetime: u16, tlvs: &[u8]) -> Vec<u8> {
+        let mut pdu = vec![0x83, 27, 1, 0, pdu_type, 1, 0, 0];
+        pdu.extend((27 + tlvs.len() as u16).to_be_bytes());
+        pdu.extend(lifetime.to_be_bytes());
+        pdu.extend([0, 0, 0, 0, 0, 9, 0, 0]);
+        pdu.extend(5u32.to_be_bytes());
+        pdu.extend([0, 0]);
+        pdu.push(0x03);
+        pdu.extend(tlvs);
+        let checksum = isis_packet::checksum_calc(&pdu[12..]);
+        pdu[CHECKSUM].copy_from_slice(&checksum);
+        pdu
+    }
+
+    fn with_checksum(mut pdu: Vec<u8>, checksum: [u8; 2]) -> Vec<u8> {
+        pdu[CHECKSUM].copy_from_slice(&checksum);
+        pdu
+    }
+
+    /// What the read task decides for a PDU.
+    fn passes(pdu: &[u8]) -> bool {
+        let (_, packet) = isis_packet::parse(pdu).expect("the PDU parses");
+        lsp_checksum_passes(&packet, pdu)
+    }
+
+    /// The checksum of an LSP with lifetime left is checked: the one
+    /// its source computed passes, and another one, or a changed octet
+    /// in what it covers, does not.
+    #[test]
+    fn an_lsp_with_a_lifetime_passes_with_its_checksum_and_no_other() {
+        for pdu_type in [L1_LSP, L2_LSP] {
+            let pdu = lsp(pdu_type, 1200, &TLVS);
+            assert!(passes(&pdu), "type {pdu_type}");
+
+            let mut other = pdu.clone();
+            other[CHECKSUM.start] ^= 0x01;
+            assert!(!passes(&other), "type {pdu_type}, another checksum");
+
+            let mut changed = pdu.clone();
+            *changed.last_mut().unwrap() ^= 0x01;
+            assert!(!passes(&changed), "type {pdu_type}, a changed octet");
+        }
+    }
+
+    /// A purge passes whatever its checksum is: the one computed over
+    /// its header, zero, or the checksum of the LSP it purges, which
+    /// does not check over the header alone. It was dropped unless it
+    /// had the first.
+    #[test]
+    fn a_purge_passes_whatever_its_checksum() {
+        for pdu_type in [L1_LSP, L2_LSP] {
+            let computed = lsp(pdu_type, 0, &[]);
+            assert!(passes(&computed), "type {pdu_type}, computed");
+
+            let zero = with_checksum(computed.clone(), [0, 0]);
+            assert!(!isis_packet::is_valid_checksum(&zero));
+            assert!(passes(&zero), "type {pdu_type}, zero");
+
+            let purged = lsp(pdu_type, 1200, &TLVS);
+            let kept = with_checksum(computed, [purged[24], purged[25]]);
+            assert!(!isis_packet::is_valid_checksum(&kept));
+            assert!(passes(&kept), "type {pdu_type}, that of the LSP it purges");
+        }
+    }
+
+    /// A purge may carry TLVs, the system that purges for one. It is
+    /// the lifetime that makes it a purge.
+    #[test]
+    fn a_purge_with_tlvs_passes_whatever_its_checksum() {
+        let purge = with_checksum(lsp(L2_LSP, 0, &TLVS), [0, 0]);
+        assert!(!isis_packet::is_valid_checksum(&purge));
+        assert!(passes(&purge));
+    }
+
+    /// An LSP with lifetime left and a zero checksum is dropped, as a
+    /// checksum error (RFC 3719 7). It is not read as a purge.
+    #[test]
+    fn an_lsp_with_a_lifetime_and_a_zero_checksum_is_dropped() {
+        for pdu_type in [L1_LSP, L2_LSP] {
+            let pdu = with_checksum(lsp(pdu_type, 1200, &TLVS), [0, 0]);
+            assert!(!passes(&pdu), "type {pdu_type}");
+            // One second of lifetime is lifetime.
+            let pdu = with_checksum(lsp(pdu_type, 1, &TLVS), [0, 0]);
+            assert!(!passes(&pdu), "type {pdu_type}, one second left");
+        }
+    }
+
+    /// Zero is not a checksum even where it checks. Octets of zero and
+    /// of 255 count the same in the sum, so an LSP whose checksum is
+    /// FFFF checks with 0000 in its place. Such an LSP is found here by
+    /// trying every value of two octets of its area address.
+    #[test]
+    fn a_zero_checksum_that_checks_is_still_dropped() {
+        let area = 4..6;
+        let mut found = None;
+        'search: for first in 0..=255u8 {
+            for second in 0..=255u8 {
+                let mut tlvs = TLVS;
+                tlvs[area.clone()].copy_from_slice(&[first, second]);
+                let pdu = with_checksum(lsp(L2_LSP, 1200, &tlvs), [0, 0]);
+                if isis_packet::is_valid_checksum(&pdu) {
+                    found = Some(pdu);
+                    break 'search;
+                }
+            }
+        }
+        let pdu = found.expect("two octets can make any LSP check with a zero checksum");
+        assert!(!passes(&pdu));
+        // With the checksum its source computes it is an LSP like any.
+        assert!(passes(&with_checksum(pdu, [0xFF, 0xFF])));
+    }
+
+    /// A PDU that is not an LSP has no such checksum, and passes.
+    #[test]
+    fn a_pdu_that_is_not_an_lsp_passes() {
+        // A level-2 CSNP for every LSP ID, with no entry.
+        let mut csnp = vec![0x83, 33, 1, 0, 25, 1, 0, 0, 0, 33];
+        csnp.extend([0, 0, 0, 0, 0, 2, 0]);
+        csnp.extend([0; 8]);
+        csnp.extend([0xFF; 8]);
+        assert!(passes(&csnp));
     }
 }

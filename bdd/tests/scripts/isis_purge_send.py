@@ -2,8 +2,8 @@
 """Send a LAN neighbour an LSP, or the purge of one, with a sequence
 number of the sender's choosing.
 
-    isis_purge_send.py IFACE lsp LSP-ID SEQ NAME
-    isis_purge_send.py IFACE purge LSP-ID SEQ
+    isis_purge_send.py IFACE lsp LSP-ID SEQ NAME [zero]
+    isis_purge_send.py IFACE purge LSP-ID SEQ [zero | kept NAME]
     isis_purge_send.py IFACE purge-held SYSTEM-ID LSP-ID WAIT-MS
 
 A purge is an LSP with no Remaining Lifetime and nothing but its header.
@@ -15,6 +15,12 @@ a new one, and there are routers that purge their own LSPs the same way.
 0000.0000.0099.00-00) out IFACE, with a lifetime of 1200 seconds and
 NAME as its host name. `purge` sends the purge of that version. The
 purge names the source of the LSP as the system that purges it.
+
+Both have the checksum computed over what is sent, unless the last
+argument says otherwise: `zero` sends a checksum of zero, and `kept
+NAME` sends the purge with the checksum the LSP it purges had when its
+host name was NAME, which is what a purge has in ISO 10589 and which
+does not check over the purge.
 
 `purge-held` purges an LSP its receiver holds, with the sequence number
 the LSP has there. It learns that number first: it sends a CSNP that
@@ -88,14 +94,19 @@ def checks(data):
     return c0 == 0 and c1 == 0
 
 
-def lsp(ident, seq, lifetime, tlvs):
+def lsp(ident, seq, lifetime, tlvs, checksum=None):
     """A level-2 LSP. Its checksum is over what follows the Remaining
-    Lifetime, so a purge has the same kind of checksum as any LSP."""
+    Lifetime, so a purge has the same kind of checksum as any LSP.
+    `checksum` is sent in place of the one computed."""
     length = LSP_FIXED + len(tlvs)
     body = ident + struct.pack("!I", seq) + bytes(2) + bytes([0x03]) + tlvs
     body = body[:12] + fletcher(body, 12) + body[14:]
     if not checks(body):
         sys.exit("the checksum computed does not check")
+    if checksum is not None:
+        body = body[:12] + checksum + body[14:]
+        if checks(body):
+            sys.exit(f"the checksum {checksum.hex()} checks: nothing to tell it by")
     return (
         bytes([0x83, LSP_FIXED, 1, 0, L2_LSP, 1, 0, 0])
         + struct.pack("!HH", length, lifetime)
@@ -103,8 +114,20 @@ def lsp(ident, seq, lifetime, tlvs):
     )
 
 
-def purge_of(ident, seq):
-    return lsp(ident, seq, 0, tlv(TLV_PURGE_ORIGINATOR, bytes([1]) + ident[:6]))
+def named(ident, seq, name, checksum=None):
+    """Version `seq` of the LSP `ident`, with a lifetime and `name` as
+    its host name."""
+    tlvs = tlv(TLV_AREA_ADDRESSES, bytes([len(AREA)]) + AREA) + tlv(TLV_HOSTNAME, name)
+    return lsp(ident, seq, LIFETIME, tlvs, checksum)
+
+
+def purge_of(ident, seq, checksum=None):
+    poi = tlv(TLV_PURGE_ORIGINATOR, bytes([1]) + ident[:6])
+    return lsp(ident, seq, 0, poi, checksum)
+
+
+def checksum_of(pdu):
+    return pdu[24:26]
 
 
 def csnp(source):
@@ -168,15 +191,23 @@ def main():
 
     with socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(ETH_P_ALL)) as sock:
         sock.bind((iface, ETH_P_ALL))
-        if what == "lsp" and len(args) == 3:
+        if what == "lsp" and (len(args) == 3 or args[3:] == ["zero"]):
             ident, seq, name = lsp_id(args[0]), int(args[1]), args[2].encode()
-            tlvs = tlv(TLV_AREA_ADDRESSES, bytes([len(AREA)]) + AREA) + tlv(TLV_HOSTNAME, name)
-            sock.send(frame_of(mac, lsp(ident, seq, LIFETIME, tlvs)))
-            print(f"LSP {args[0]} sequence number {seq} out {iface}")
-        elif what == "purge" and len(args) == 2:
+            pdu = named(ident, seq, name, bytes(2) if args[3:] else None)
+            sock.send(frame_of(mac, pdu))
+            print(f"LSP {args[0]} sequence number {seq} checksum {checksum_of(pdu).hex()} out {iface}")
+        elif what == "purge" and (len(args) == 2 or args[2:] == ["zero"] or args[2:3] == ["kept"]):
             ident, seq = lsp_id(args[0]), int(args[1])
-            sock.send(frame_of(mac, purge_of(ident, seq)))
-            print(f"purge of {args[0]} sequence number {seq} out {iface}")
+            checksum = None
+            if args[2:] == ["zero"]:
+                checksum = bytes(2)
+            elif len(args) == 4:
+                checksum = checksum_of(named(ident, seq, args[3].encode()))
+            elif args[2:]:
+                sys.exit(__doc__)
+            pdu = purge_of(ident, seq, checksum)
+            sock.send(frame_of(mac, pdu))
+            print(f"purge of {args[0]} sequence number {seq} checksum {checksum_of(pdu).hex()} out {iface}")
         elif what == "purge-held" and len(args) == 3:
             source, ident, wait_ms = system_id(args[0]), lsp_id(args[1]), int(args[2])
             sock.send(frame_of(mac, csnp(source)))
