@@ -69,6 +69,26 @@ sudo ip netns exec vl-h1 ping 2001:db8:2::2
 sudo ip netns exec vl-h1 ping 192.168.1.2
 ```
 
+## Without route mirroring
+
+`VPP_EXTRA_CONF` is appended to the `startup.conf` of both VPPs. With the
+VPP of the private branch, which has the option:
+
+```
+sudo VPP_BIN=... VPP_EXTRA_CONF='linux-nl { no-route-sync }' ./setup-topo.sh
+```
+
+linux-nl then mirrors everything but routes: the addresses, the neighbours
+and the VLAN devices are in VPP as before, IS-IS and OSPF come up, zebra-rs
+installs its routes in the kernel, and VPP's FIB has none of them
+(`vppctl show ip fib 192.168.1.2/32` gives the default route). Until
+something else writes routes into VPP, which is Phase 2 of the plan, only
+what is on a link works: the BGP session between the loopbacks stays in
+`Connect`, because VPP drops a packet for one of its own addresses when it
+has no route to the source (`show errors`: "ip4 source lookup miss"), and
+the hosts do not reach each other. Stock VPP does not know the option and
+does not start with it.
+
 ## What the VPP configuration has to say
 
 `setup-topo.sh` writes it; these are the lines that are there for a reason.
