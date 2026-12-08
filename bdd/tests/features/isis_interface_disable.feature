@@ -57,7 +57,9 @@ Feature: IS-IS leaves an interface it is taken off, and stays off one it was nev
   nothing behind that keeps it from coming back. On the link with BFD
   d3 holds d1 down from the moment the session failed until it is up
   again, so the adjacency returns only if d1 asks for its session
-  again.
+  again. (Past d1's hold time, thirty seconds here, d3 has given the
+  session up for want of a Hello and takes d1 back as a new neighbour;
+  the scenario passes either way.)
 
   Deleting the whole interface entry deletes its leaves one by one,
   the Hello multiplier among them. While IS-IS is still on the

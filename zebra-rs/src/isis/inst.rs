@@ -39,7 +39,7 @@ use super::lsp::{
     TlvKey, dis_generate, lsp_emit, lsp_generate, resolve_dis_ifindex, target_block_name,
     target_locator_name,
 };
-use super::nfsm::nbr_hold_timer_expire;
+use super::nfsm::{bfd_held_timer, nbr_hold_timer_expire};
 use super::rib::{
     RetainEntry, SpfIlm, SpfRoute, V4, V6, apply_spf_result, build_spf_input, compute_spf,
     egress_retention_expire, update_self_sid_ilm,
@@ -2340,6 +2340,9 @@ impl Isis {
             Message::BfdUnsubscribe(key) => {
                 self.process_bfd_unsubscribe(key);
             }
+            Message::BfdHeldExpire(key) => {
+                self.process_bfd_held_expire(&key);
+            }
             Message::StampReconcile(ifindex) => {
                 self.stamp_reconcile_link(ifindex);
             }
@@ -3304,11 +3307,15 @@ impl Isis {
         };
         let ifindex = key.ifindex;
         let mut failed_nhops = BTreeSet::from([key.remote]);
+        // What the neighbour asked to be held for, read before the teardown
+        // drops its entry: `bfd_held_timer`.
+        let mut hold_time = 0;
         if let Some(link) = self.links.get(&ifindex)
             && let Some(nbr) = link.state.nbrs.get(&level).get(&sys_id)
         {
             failed_nhops.extend(nbr.addr4.keys().copied().map(std::net::IpAddr::V4));
             failed_nhops.extend(nbr.addr6l.iter().copied().map(std::net::IpAddr::V6));
+            hold_time = nbr.hold_time;
         }
         self.microloop_failure_begin(
             level,
@@ -3341,6 +3348,53 @@ impl Isis {
         // if the neighbour entry is absent from `nbrs` at that point (race:
         // BFD Up fires before the next IIH re-creates the entry).
         link.state.bfd_holddown_nbr.insert(*key, (level, sys_id));
+        // The entry is gone and its hold timer with it. A Hello makes a new
+        // one of each; until one comes this stands in.
+        link.timer
+            .bfd_held
+            .insert(*key, bfd_held_timer(link.tx, *key, hold_time));
+    }
+
+    /// The hold time of a neighbour held down after a BFD failure has
+    /// passed since its adjacency was taken down
+    /// ([`Self::process_bfd_down`]).
+    ///
+    /// The session is kept through the failure to see the neighbour come
+    /// back, and the pin keeps the adjacency from coming up on Hellos
+    /// alone meanwhile. Both are for a neighbour that is still there. One
+    /// that has sent a Hello since has an entry again, and a hold timer
+    /// that says when its Hellos stop (`nbr_hold_timer_expire`): nothing
+    /// to do here. One that has not is gone by the rule IS-IS has for
+    /// that, a hold time without a Hello, and the session and the pin go
+    /// with it. Before this a neighbour that went away under BFD, which
+    /// is what BFD is there to notice, left its session probing and
+    /// itself pinned for as long as the daemon ran.
+    ///
+    /// If it does come back later it is a new neighbour: its adjacency
+    /// forms from its Hellos and asks for a session then.
+    fn process_bfd_held_expire(&mut self, key: &crate::bfd::session::SessionKey) {
+        let trace_bfd = self.tracing.should_trace_bfd();
+        let Some(link) = self.links.get_mut(&key.ifindex) else {
+            return;
+        };
+        link.timer.bfd_held.remove(key);
+        let Some(&(level, sys_id)) = link.state.bfd_holddown_nbr.get(key) else {
+            return;
+        };
+        if link.state.nbrs.get(&level).contains_key(&sys_id) {
+            return;
+        }
+        link.state.bfd_holddown_nbr.remove(key);
+        link.state.bfd_holddown.get_mut(&level).remove(&sys_id);
+        if trace_bfd {
+            tracing::info!(
+                peer = %key.remote,
+                ifindex = key.ifindex,
+                ?level,
+                "isis: the neighbour held down on bfd-down is gone; releasing its session",
+            );
+        }
+        let _ = self.tx.send(Message::BfdUnsubscribe(*key));
     }
 
     /// BFD session came Up: lift any hold-down pin for the neighbour so the
@@ -3348,6 +3402,11 @@ impl Isis {
     /// neighbour was not held (e.g. the normal first-Up after adjacency form).
     fn process_bfd_up(&mut self, key: &crate::bfd::session::SessionKey) {
         self.microloop_abort_ifindex(key.ifindex);
+        // The session is back, so its neighbour is: `process_bfd_held_expire`
+        // has nothing left to ask.
+        if let Some(link) = self.links.get_mut(&key.ifindex) {
+            link.timer.bfd_held.remove(key);
+        }
         // Undo the switchover's ECMP leg eviction FIRST, before any of the
         // early returns below. Each of those is a legitimate "no adjacency
         // bookkeeping to do" case — the neighbour re-formed from an IIH
@@ -4367,6 +4426,10 @@ pub enum Message {
     /// the interface had `bfd { enabled }` removed; release the BFD
     /// session by sending `ClientReq::Unsubscribe`.
     BfdUnsubscribe(crate::bfd::session::SessionKey),
+    /// A neighbour held down after its BFD session failed has had the
+    /// hold time it asked for since its adjacency was taken down: see
+    /// [`Isis::process_bfd_held_expire`].
+    BfdHeldExpire(crate::bfd::session::SessionKey),
     /// Something that can flip this interface's STAMP measurement
     /// session changed at runtime (an IIH from an Up adjacency, which
     /// may carry the peer's address for the first time; an NFSM
@@ -4439,6 +4502,9 @@ impl Display for Message {
             }
             Message::BfdUnsubscribe(key) => {
                 write!(f, "[Message::BfdUnsubscribe({:?})]", key.remote)
+            }
+            Message::BfdHeldExpire(key) => {
+                write!(f, "[Message::BfdHeldExpire({:?})]", key.remote)
             }
             Message::StampReconcile(ifindex) => {
                 write!(f, "[Message::StampReconcile({})]", ifindex)
@@ -6172,13 +6238,58 @@ mod interface_leave_tests {
     }
 
     /// A second neighbour, held down since its BFD session failed: its
-    /// entry is gone and the session is kept, to see it come back.
+    /// entry is gone and the session is kept, to see it come back, with
+    /// the timer that says when it has been silent for a hold time.
     fn neighbour_held_down(isis: &mut Isis) {
+        let timer = bfd_held_timer(&isis.tx, key(HELD), 30);
         let link = isis.links.get_mut(&IFINDEX).unwrap();
         link.state.bfd_holddown.get_mut(&Level::L2).insert(sys(8));
         link.state
             .bfd_holddown_nbr
             .insert(key(HELD), (Level::L2, sys(8)));
+        link.timer.bfd_held.insert(key(HELD), timer);
+    }
+
+    /// The session to `remote` goes from one state to another.
+    fn bfd_session(
+        isis: &mut Isis,
+        remote: Ipv4Addr,
+        from: bfd_packet::State,
+        to: bfd_packet::State,
+    ) {
+        isis.process_bfd_event(crate::bfd::inst::BfdEvent::StateChange {
+            key: key(remote),
+            change: crate::bfd::session::StateChange {
+                from,
+                to,
+                diag: bfd_packet::Diag::None,
+            },
+        });
+    }
+
+    /// The session of the Up neighbour at `PEER` fails. What the
+    /// teardown queues besides is not looked at.
+    fn bfd_fails(isis: &mut Isis) {
+        bfd_session(isis, PEER, bfd_packet::State::Up, bfd_packet::State::Down);
+    }
+
+    /// A Hello from the neighbour whose session failed: it has an entry
+    /// again, held at Init for as long as the session is down.
+    fn held_neighbour_is_heard(isis: &mut Isis) {
+        let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, NetworkType::P2p, sys(9), None);
+        nbr.state = NfsmState::Init;
+        nbr.addr4.insert(PEER, NeighborAddr4::new(PEER, None));
+        let link = isis.links.get_mut(&IFINDEX).unwrap();
+        link.state.nbrs.get_mut(&Level::L2).insert(sys(9), nbr);
+    }
+
+    fn held(isis: &Isis) -> (usize, usize, usize) {
+        let link = isis.links.get(&IFINDEX).unwrap();
+        (
+            link.state.bfd_holddown.l2.len(),
+            link.state.bfd_holddown_nbr.len(),
+            link.timer.bfd_held.len(),
+        )
     }
 
     fn queued(isis: &mut Isis) -> Vec<Message> {
@@ -6343,9 +6454,7 @@ mod interface_leave_tests {
                 .iter()
                 .any(|msg| matches!(msg, Message::StampReconcile(IFINDEX)))
         );
-        let link = isis.links.get(&IFINDEX).unwrap();
-        assert!(link.state.bfd_holddown.l2.is_empty());
-        assert!(link.state.bfd_holddown_nbr.is_empty());
+        assert_eq!(held(&isis), (0, 0, 0));
     }
 
     /// The key a session is given up under is the key it was asked for
@@ -6532,34 +6641,288 @@ mod interface_leave_tests {
             link.state.nbrs.l2.is_empty(),
             "the bounce drops the neighbour"
         );
-        assert_eq!(link.state.bfd_holddown_nbr.len(), 1);
         assert!(link.state.bfd_holddown.l2.contains(&sys(8)));
+        assert_eq!(held(&isis), (1, 1, 1));
     }
 
-    /// A link the kernel reports down is another matter, and is as it
-    /// was: the adjacencies go, and the sessions stay, the held-down one
-    /// to see the neighbour come back.
-    #[tokio::test]
-    async fn a_link_that_goes_down_keeps_what_bfd_holds_for_it() {
+    /// A bounce drops the entry a neighbour held down has had since its
+    /// Hellos went on, and the entry's hold timer. The neighbour stays
+    /// held and its session kept, and the timer that stands in for a
+    /// hold timer is set again, for the hold time the neighbour asked
+    /// for: if it is not heard from after the bounce, that gives the
+    /// session back.
+    #[tokio::test(start_paused = true)]
+    async fn a_bounce_leaves_a_neighbour_held_down_a_timer() {
+        use std::time::Duration;
+
         let (mut isis, _prx) = router();
         bfd_on(&mut isis);
         neighbour_up(&mut isis);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard(&mut isis);
+        // The first stand-in found the neighbour heard from, and is done.
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+        assert_eq!(held(&isis), (1, 1, 0));
+        isis.links
+            .get_mut(&IFINDEX)
+            .unwrap()
+            .state
+            .nbrs
+            .l2
+            .get_mut(&sys(9))
+            .unwrap()
+            .hold_time = 12;
+        let _ = queued(&mut isis);
+
+        let args = Args(VecDeque::from([NAME.to_string(), "lan".to_string()]));
+        link::config_network_type(&mut isis, args, ConfigOp::Set).unwrap();
+
+        assert!(isis.links.get(&IFINDEX).unwrap().state.nbrs.l2.is_empty());
+        assert_eq!(held(&isis), (1, 1, 1));
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        // Let the timer task start: its countdown begins when it first runs.
+        tokio::task::yield_now().await;
+        let expired = |pending: &[Message]| {
+            pending
+                .iter()
+                .any(|msg| matches!(msg, Message::BfdHeldExpire(k) if *k == key(PEER)))
+        };
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(!expired(&queued(&mut isis)), "not due yet");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(expired(&queued(&mut isis)));
+    }
+
+    /// A link the kernel reports down takes its adjacencies with it and
+    /// what was asked for them: no hold timer is left to release it
+    /// later, and the neighbour may not be there when the link is back.
+    /// The sessions stayed, for as long as the daemon ran.
+    #[tokio::test]
+    async fn a_link_that_goes_down_releases_what_bfd_holds_for_it() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        neighbour_not_up(&mut isis);
         neighbour_held_down(&mut isis);
 
         isis.link_state_down(IFINDEX);
 
         let pending = queued(&mut isis);
-        assert_eq!(released(&pending), vec![]);
+        assert_eq!(released(&pending), vec![key(PEER), key(HELD)]);
         assert!(
-            !pending
+            pending
                 .iter()
-                .any(|msg| matches!(msg, Message::StampReconcile(_)))
+                .any(|msg| matches!(msg, Message::StampReconcile(IFINDEX)))
         );
         let link = isis.links.get(&IFINDEX).unwrap();
         assert!(link.state.nbrs.l2.is_empty());
         assert!(!link.flags.contains(LinkFlags::Up));
-        assert_eq!(link.state.bfd_holddown_nbr.len(), 1);
-        assert!(link.state.bfd_holddown.l2.contains(&sys(8)));
+        assert_eq!(held(&isis), (0, 0, 0));
+    }
+
+    /// An interface the kernel deletes is one that went down and is then
+    /// forgotten: what its adjacencies held is released on the way.
+    #[tokio::test]
+    async fn an_interface_that_is_deleted_releases_what_bfd_holds_for_it() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        neighbour_held_down(&mut isis);
+
+        isis.link_del(IFINDEX);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER), key(HELD)]);
+        assert!(isis.links.get(&IFINDEX).is_none());
+    }
+
+    /// A session is given back under the key it was asked for under,
+    /// which the neighbour's entry keeps. The addresses that key was made
+    /// from need not be there any more: here the interface has lost its
+    /// own, as one taken down loses its IPv6 link-local address, and no
+    /// key can be made from what is left.
+    #[tokio::test]
+    async fn a_session_is_given_back_under_the_key_it_was_asked_for_under() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        {
+            let link = isis.links.get_mut(&IFINDEX).unwrap();
+            link.state.nbrs.l2.get_mut(&sys(9)).unwrap().bfd_key = Some(key(PEER));
+            link.state.v4addr.clear();
+        }
+
+        isis.link_state_down(IFINDEX);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+    }
+
+    /// The control for the tests that follow, and what RFC 5882 asks
+    /// for: a BFD failure takes the adjacency down and keeps the session,
+    /// which is how the neighbour is seen to come back. The neighbour is
+    /// held down, and a timer stands in for the hold timer its entry took
+    /// with it.
+    #[tokio::test]
+    async fn a_bfd_failure_keeps_the_session_and_holds_the_neighbour_down() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+
+        bfd_fails(&mut isis);
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.state.nbrs.l2.is_empty());
+        assert!(link.state.bfd_holddown.l2.contains(&sys(9)));
+        assert_eq!(
+            link.state.bfd_holddown_nbr.get(&key(PEER)),
+            Some(&(Level::L2, sys(9)))
+        );
+        assert!(link.timer.bfd_held.contains_key(&key(PEER)));
+    }
+
+    /// A neighbour that sends no Hello for a hold time after the failure
+    /// is gone, and its session and its pin with it. Nothing ended them:
+    /// a router that went away under BFD was probed, and held down, for
+    /// as long as the daemon ran.
+    #[tokio::test]
+    async fn a_neighbour_held_down_that_stays_silent_gives_its_session_back() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        bfd_fails(&mut isis);
+        let _ = queued(&mut isis);
+
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+        assert_eq!(held(&isis), (0, 0, 0));
+    }
+
+    /// One that has sent a Hello since is still there: it stays held
+    /// down and its session stays, which is the hold-down. Its entry has
+    /// a hold timer again, and the stand-in is done.
+    #[tokio::test]
+    async fn a_neighbour_held_down_that_is_heard_from_keeps_its_session() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard(&mut isis);
+        let _ = queued(&mut isis);
+
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert_eq!(held(&isis), (1, 1, 0));
+    }
+
+    /// When that neighbour's Hellos stop, its hold timer runs out as any
+    /// neighbour's does, and the session kept for it is given back with
+    /// the pin. The pin went and the session stayed.
+    #[tokio::test]
+    async fn a_neighbour_held_down_whose_hellos_stop_gives_its_session_back() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard(&mut isis);
+        let _ = queued(&mut isis);
+
+        isis.process_msg(Message::Nfsm(
+            NfsmEvent::HoldTimerExpire,
+            Level::L2,
+            IFINDEX,
+            sys(9),
+        ));
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+        assert!(isis.links.get(&IFINDEX).unwrap().state.nbrs.l2.is_empty());
+        assert_eq!(held(&isis), (0, 0, 0));
+    }
+
+    /// A session can fail again before it is up: the neighbour answers
+    /// and is lost once more. The neighbour is still held down and the
+    /// session still kept; the failure does not give it back.
+    #[tokio::test]
+    async fn a_second_failure_of_a_neighbour_held_down_keeps_its_session() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard(&mut isis);
+        let _ = queued(&mut isis);
+
+        bfd_session(
+            &mut isis,
+            PEER,
+            bfd_packet::State::Init,
+            bfd_packet::State::Down,
+        );
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert!(isis.links.get(&IFINDEX).unwrap().state.nbrs.l2.is_empty());
+        assert_eq!(held(&isis), (1, 1, 1));
+    }
+
+    /// A session that comes back lifts the pin and is kept: it is the
+    /// adjacency's again. The timer goes with the pin, and one that had
+    /// already fired finds nothing to release.
+    #[tokio::test]
+    async fn a_session_that_recovers_is_kept() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        bfd_fails(&mut isis);
+        let _ = queued(&mut isis);
+
+        bfd_session(
+            &mut isis,
+            PEER,
+            bfd_packet::State::Down,
+            bfd_packet::State::Up,
+        );
+        assert_eq!(held(&isis), (0, 0, 0));
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+    }
+
+    /// The stand-in runs for the hold time the neighbour asked for in
+    /// its last Hello, which is when its hold timer would have run out.
+    #[tokio::test(start_paused = true)]
+    async fn a_neighbour_held_down_is_given_the_hold_time_it_asked_for() {
+        use std::time::Duration;
+
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        isis.links
+            .get_mut(&IFINDEX)
+            .unwrap()
+            .state
+            .nbrs
+            .l2
+            .get_mut(&sys(9))
+            .unwrap()
+            .hold_time = 12;
+        bfd_fails(&mut isis);
+        let _ = queued(&mut isis);
+        // Let the timer task start: its countdown begins when it first runs.
+        tokio::task::yield_now().await;
+        let expired = |pending: &[Message]| {
+            pending
+                .iter()
+                .any(|msg| matches!(msg, Message::BfdHeldExpire(k) if *k == key(PEER)))
+        };
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(!expired(&queued(&mut isis)), "not due yet");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(expired(&queued(&mut isis)));
     }
 }
 
