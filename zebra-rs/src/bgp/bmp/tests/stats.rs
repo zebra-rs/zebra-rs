@@ -228,7 +228,7 @@ async fn a_round_is_a_report_for_each_neighbor_and_one_for_the_loc_rib() {
     assert!(times[0] + Duration::from_micros(1) > before, "{times:?}");
     assert!(times[0] <= SystemTime::now());
 
-    assert_eq!(router.target("c1").stats_skipped, 0);
+    assert_eq!(router.target("c1").stats_skipped(), 0);
     assert_eq!(router.target("c1").shared.sent(TYPE_STATISTICS_REPORT), 3);
 }
 
@@ -251,12 +251,12 @@ async fn a_round_that_does_not_fit_is_skipped_whole() {
     for ident in [2, 3] {
         assert_eq!(report(&mut conn).await.stats, [Stat::AdjRibIn(ident)]);
     }
-    assert_eq!(router.target("c1").stats_skipped, 0);
+    assert_eq!(router.target("c1").stats_skipped(), 0);
 
     // With a third neighbor the round is three, and does not fit.
     router.neighbor_up(4, &mut conn).await;
     router.bmp.stats_report(due, &router.shard, of_its_own);
-    assert_eq!(router.target("c1").stats_skipped, 1);
+    assert_eq!(router.target("c1").stats_skipped(), 1);
     assert!(router.target("c1").is_up(), "skipped, not overrun");
 
     // Nothing of it was sent: what the station reads next is the Peer
@@ -268,7 +268,7 @@ async fn a_round_that_does_not_fit_is_skipped_whole() {
     for ident in [2, 3] {
         assert_eq!(report(&mut conn).await.stats, [Stat::AdjRibIn(ident)]);
     }
-    assert_eq!(router.target("c1").stats_skipped, 1);
+    assert_eq!(router.target("c1").stats_skipped(), 1);
 }
 
 /// A round asked for by a session that is over, or by a task that is no
@@ -306,7 +306,7 @@ async fn a_round_of_a_session_that_is_over_is_not_made() {
         router.bmp.stats_report(stale, &router.shard, of_its_own);
         assert_eq!(router.bmp.stats_gather(stale, 2), None);
     }
-    assert_eq!(router.target("c1").stats_skipped, 0);
+    assert_eq!(router.target("c1").stats_skipped(), 0);
 
     // Nothing of them was sent: what the station reads next is the Peer
     // Up that follows, and then the round that is the session's.
@@ -348,7 +348,7 @@ async fn a_round_waits_for_every_shard_worker() {
 
     let round = router.bmp.stats_gather(due, 2).expect("the workers");
     assert_eq!(router.bmp.stats_gather(due, 2), None, "one at a time");
-    assert_eq!(router.target("c1").stats_skipped, 1);
+    assert_eq!(router.target("c1").stats_skipped(), 1);
 
     let other = router.bmp.stats_answer(round + 1, vec![(2, epoch, 9)]);
     assert!(other.is_none(), "not the round that waits");
@@ -366,7 +366,7 @@ async fn a_round_waits_for_every_shard_worker() {
     assert!(router.bmp.stats_answer(round, Vec::new()).is_none());
     let next = router.bmp.stats_gather(due, 2).expect("the workers");
     assert_ne!(next, round);
-    assert_eq!(router.target("c1").stats_skipped, 1);
+    assert_eq!(router.target("c1").stats_skipped(), 1);
 }
 
 /// An answer goes to the session whose round it is: two targets each wait
@@ -423,7 +423,7 @@ async fn a_round_whose_session_ended_while_it_waited_is_dropped() {
     let _conn = opened(&mut router, &station).await;
     let due = router.round();
     assert!(router.bmp.stats_gather(due, 1).is_some());
-    assert_eq!(router.target("c1").stats_skipped, 0);
+    assert_eq!(router.target("c1").stats_skipped(), 0);
 }
 
 /// A report is of one Peer Up. One made for a Peer Up that is no longer
@@ -694,7 +694,7 @@ mod instance {
             assert_eq!(report.stats, says(1, 2), "made before the withdrawal");
             assert!(started.elapsed() < PATIENCE, "the report does not follow");
         }
-        assert_eq!(bgp.bmp.targets["c1"].stats_skipped, 0);
+        assert_eq!(bgp.bmp.targets["c1"].stats_skipped(), 0);
     }
 
     /// The counters are a session's: they start again when the neighbor
@@ -764,7 +764,7 @@ mod instance {
         stats_every(&mut bgp, "1");
         let report = next_report(&mut bgp, &mut conn).await;
         assert_eq!(report.stats, says(1, 3));
-        assert_eq!(bgp.bmp.targets["c1"].stats_skipped, 0);
+        assert_eq!(bgp.bmp.targets["c1"].stats_skipped(), 0);
     }
 
     /// With shard workers, of a neighbor that sends path identifiers
@@ -852,7 +852,7 @@ mod instance {
             panic!("a Statistics Report");
         };
         assert_eq!(report.stats, says(0, 7));
-        assert_eq!(bgp.bmp.targets["c1"].stats_skipped, 0);
+        assert_eq!(bgp.bmp.targets["c1"].stats_skipped(), 0);
 
         // A round that comes due while the workers are asked is skipped,
         // and `show bgp bmp` counts it.

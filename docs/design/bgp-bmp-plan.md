@@ -14,8 +14,9 @@ session to the station, Peer Up and Peer Down — phase 3 — the Loc-RIB
 (RFC 9069) of IPv4 and IPv6 unicast — phase 4 — the Adj-RIBs-In of
 IPv4 and IPv6 unicast, before and after inbound policy (4a), and what
 was received of IPv4 at shards > 1 (4b) — phase 5a — Statistics
-Reports — and phase 5b-1 — the sessions of a VRF's neighbors — are in
-the tree. Phases 5b-2, 5b-3, 5c and 6 are not started.** The
+Reports — phase 5b-1 — the sessions of a VRF's neighbors — and phase
+5b-2 — their Adj-RIBs-In, and Statistics Reports about them — are in
+the tree. Phases 5b-3, 5c and 6 are not started.** The
 four decisions in §8 are locked. What a phase settled that this plan had
 left open is marked *(as built)*.
 
@@ -213,7 +214,9 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
   * `show.rs` — `show bgp bmp`.
   * *As built* in phase 5b-1 a `Bmp` is also what the task of a VRF holds
     (`BgpVrf::bmp`): the same type, made with `Bmp::of_a_vrf`, whose
-    handles follow the default instance's targets (§3.9).
+    handles follow the default instance's targets (§3.9). Since phase
+    5b-2 it runs the same upkeep, dump and Statistics Reports over the
+    VRF's own tables.
 * **`zebra-rs/yang/zebra-bgp-bmp.yang`** — the config augment (§4). The
   per-VRF opt-in is in `zebra-bgp-vrf.yang`, with everything else of a
   VRF.
@@ -455,6 +458,10 @@ make layer 3 rarer; it is deferred until a real collector shows the need (§9).
 *As built* in phase 5a a round of Statistics Reports is outside all three
 layers: it is a sample, not a change, so it is **skipped, never queued
 late and never an overrun** (§3.10).
+
+*As built* in phase 5b-2 layer 1 is shared: every instance that feeds a
+session has a dump of its own, and **the dumps together stay within
+half of the queue** (`DumpClaim`, §3.9).
 
 ### 3.6 Ordering and stale events
 
@@ -703,7 +710,7 @@ names:
 
 *As built* in phase 5b-1 — the opt-in, and a Peer Up and a Peer Down for
 the neighbors of a VRF. The Adj-RIBs-In and Statistics Reports of those
-neighbors are 5b-2 and the VRF's Loc-RIB is 5b-3:
+neighbors are 5b-2, further down, and the VRF's Loc-RIB is 5b-3:
 
 * **The opt-in is `router bgp vrf <name> bmp target <target>`**, a list
   of target names under the VRF (`BgpVrfConfig::bmp_targets`). A name
@@ -767,10 +774,10 @@ neighbors are 5b-2 and the VRF's Loc-RIB is 5b-3:
     never an up followed by the old task's down.
 * **Overruns are counted on the target** (`TargetShared`, once per
   session), since any instance that feeds a queue can find it full.
-* **Sessions only**: a VRF's handle starts no dump and announces no
-  Loc-RIB (`Bmp::session_opened` stops after the Peer Ups), and a round
-  of Statistics Reports is not passed on. `afi-safi` and `stats-interval`
-  of a target apply to the default instance.
+* **Sessions only** (until phase 5b-2, below): a VRF's handle started no
+  dump and announced no Loc-RIB, and a round of Statistics Reports was
+  not passed on. `afi-safi` and `stats-interval` of a target applied to
+  the default instance.
 * **Two VRFs with one RD** are not told apart, by a station or here:
   nothing stops the configuration, and a neighbor at the same address in
   both is one peer to the station. The second Peer Up ends the first
@@ -781,6 +788,88 @@ neighbors are 5b-2 and the VRF's Loc-RIB is 5b-3:
   targets (FRR's `bmp targets` under a VRF instance) — one session
   carries the default instance and the VRFs, which is what the peer
   types are for.
+
+*As built* in phase 5b-2 — what the neighbors of a VRF sent, what
+inbound policy left of it, and Statistics Reports about them. Nothing
+was added to the receive path, and the configuration did not change: a
+target's `afi-safi … adj-rib-in-pre` / `adj-rib-in-post` and its
+`stats-interval` now hold for every instance that reports to it.
+
+* **The same tables, the same taps.** The task of a VRF has a
+  `BgpShard` of its own and runs the receive path the default instance
+  runs (`route_from_peer`, `LocalRibTable::update`, `route_clean`),
+  without a pool. What phase 4a reads is therefore already there: the
+  `ReceivedLog` of what was received (`shard.bmp_received`) and the
+  `PathJournal` of what policy left (`shard.v4.5`, `shard.v6.5`), with
+  `route_clean` holding both while a session's routes go (§3.6). A row
+  the VRF imports, redistributes or originates carries no neighbor's
+  ident and is no neighbor's route: it is in neither RIB of any.
+* **What the tables note** is set in one place for both kinds of task,
+  `Bmp::watch_adj_ribs_in`: per family, each of the two exactly while
+  some target this instance reports to is shown it. The default instance
+  runs it at the end of a commit that changed a target
+  (`bmp_apply_targets`), a VRF whenever it is told its targets
+  (`BmpVrfMsg::Targets`) — after it has joined their sessions, so a dump
+  starts from the tables as they are and what changes from then on is
+  noted. A VRF that reports to no target notes nothing. Its `BestJournal`
+  stays off: the Loc-RIB is 5b-3.
+* **Once per turn of the VRF's loop** (`BgpVrf::bmp_upkeep`, after the
+  drain of the priority lane and before the `select!`) the changes are
+  read and told with `Bmp::adj_rib_in_upkeep`, the default instance's.
+* **Every instance has a dump of its own.** `Bmp::session_opened` — a
+  session opened, or this instance joined one that is open — queues the
+  Peer Ups and starts the Adj-RIBs-In dump of that instance's neighbors
+  (`AdjInDump`), whichever instance it is; the Loc-RIB follows only where
+  there is an identity for it, which a VRF does not have yet. The
+  wake-ups are the VRF's own (`Bmp::tick_rx`, an arm of its loop), and it
+  walks its own tables, with no shard workers to ask. A VRF that starts
+  to report on an open session is therefore dumped by itself, and
+  nothing of the other instances is sent again.
+* **The dumps share half of the queue: `DumpClaim`.** The runtime is
+  multi-threaded and the tasks dump side by side onto one queue. "Look
+  at the depth, then queue up to a chunk" (§3.4) is safe for one dump
+  and not for several: two that look at the same moment each see the
+  same room. A dump therefore claims a chunk on the target
+  (`TargetShared::dump_claimed`) *before* it looks, takes what the depth
+  and the other claims leave, gives the rest back at once and the claim
+  itself when its rows are queued (a guard `dump_tick` holds for the
+  iteration). Rows that are claimed and already queued are counted
+  twice until the guard drops, which errs on the side of waiting. One
+  chunk is not covered: at shards > 1 the default instance asks a worker
+  for a chunk and queues it when the answer comes (§3.4, phase 4b),
+  after the tick that claimed its room. The dumps can then be over the
+  half by that chunk, a thousand rows; the claim is not carried across
+  the answer.
+* **A round of Statistics Reports is passed on** like a session's Up and
+  Down (`Bgp::bmp_relay`, `BmpNotice::StatsDue`), and each VRF sends its
+  part: a report per neighbor it has announced on that session, from the
+  counters on the peer and its own tables (`BgpVrf::bmp_stats_report`,
+  `stats::neighbor`). No gather: there is no pool. The rule of §3.10 —
+  whole or not at all, at most half of what is free — holds per part,
+  and the count of skipped rounds moved to the target (`TargetShared`),
+  so `show bgp bmp` counts a VRF's skipped part too.
+* **The room of a round is reserved, not measured**
+  (`TargetHandle::stats_feed`). Each instance looks at the queue by
+  itself, and parts that come due together each see the same free
+  room: three of them could ask for more than there is, and a report
+  would end the session as an overrun — which §3.5 says it never does.
+  So a part first passes the half-of-what-is-free rule and then takes
+  all its places in one step (`try_reserve_many`): it has them all or
+  none, and a part that finds them gone is skipped and counted like one
+  that did not fit.
+* **A change of what a target is shown** ends its session (§4). The
+  default instance's handle lets go of the session in that commit
+  (`TargetHandle::reconfig`), so the seed a VRF is sent at the commit's
+  end names none: the VRF stops feeding the old session before its
+  tables note anything for the new views, and joins the next one when
+  its `Up` is passed on.
+* **`show bgp bmp` is as it was.** `Adj-RIB-In: initial dump …, N
+  routes` is the default instance's dump; a VRF's dump is not in it, and
+  nothing says whether one is running. The routes a VRF sends are in
+  `route monitoring` among the messages sent, and in `Queued`.
+* **Not built**: the VRF's Loc-RIB (5b-3); a count or a state of a
+  VRF's dump in `show`; an End-of-RIB for a neighbor that comes up after
+  the session opened, as in the default instance (§3.4).
 
 ### 3.10 Statistics
 
@@ -839,7 +928,10 @@ Sent every `stats-interval` per monitored peer, only the types zebra-rs has.
   of what is free in the session's queue (`TargetHandle::stats_room`),
   else skipped and counted (`stats_skipped`, `rounds skipped` in the show).
   The check and the feed are one synchronous step on the BGP task, so a
-  round can never overrun the session.
+  round can never overrun the session. *(Since phase 5b-2 several tasks
+  feed one queue, and one task's step no longer says that:
+  `TargetHandle::stats_feed` takes the room of a round in one
+  reservation, §3.9.)*
 * **At shards > 1** the IPv4 unicast Adj-RIBs-In are the workers'. A round
   is then a gather (`StatsGather` on the session's `Feed`):
   `ShardMsg::BmpStatsV4 { round, add_path }` is broadcast, each worker
@@ -951,7 +1043,9 @@ Behaviour:
   running|complete, N routes` and `Not sent: <view> (<why>)`; phase 4b
   takes the second out again. Phase 5a adds `Statistics: every N seconds,
   M rounds skipped` (only with `stats-interval` set) and `statistics
-  report` among the messages sent. Phase 5b-1 adds a line per VRF that
+  report` among the messages sent. Phase 5b-2 changes nothing here
+  (§3.9): `rounds skipped` counts a VRF's part of a round as well, and
+  `Adj-RIB-In:` stays the default instance's dump. Phase 5b-1 adds a line per VRF that
   has `bmp target`, under `Peers reported up` (which stays the default
   instance's): the VRF's sessions reported up — read from a counter its
   task keeps (`BgpVrfHandle::bmp_peers_up`) — the targets, the peer type
@@ -981,7 +1075,7 @@ earlier one is reviewed — its shape may change the next.
 | 4b | Adj-RIB-In, pre-policy IPv4 at shards > 1 — **done** | the dump asks the workers for their parts of a neighbor's table, a chunk at a time; each worker's own change log comes back with its results, marked with the session's epoch (§3.4, §3.6, §3.8) | 4a |
 | 5a | Statistics Reports — **done** | `stats-interval`; per neighbor the loop and treat-as-withdraw counters (new, on the peer) and the Adj-RIB-In sizes per family; the Loc-RIB's sizes; the gather from the workers at shards > 1 (§3.10). Stat 0 is not counted | 4 |
 | 5b-1 | VRF instances: sessions — **done** | the per-VRF opt-in `bmp target`; Peer Up and Peer Down for a VRF's neighbors with peer type 1 (the RD) or 2 (the kernel table); the session queue tagged by instance; a VRF's task ending, starting again or ceasing to report (§3.9) | 5a |
-| 5b-2 | VRF instances: what the neighbors sent | the Adj-RIBs-In of a VRF's neighbors, and Statistics Reports about them | 5b-1 |
+| 5b-2 | VRF instances: what the neighbors sent — **done** | the Adj-RIBs-In of a VRF's neighbors, before and after inbound policy, from the VRF's own tables with the default instance's taps; a dump per instance, sharing half of the queue (`DumpClaim`); a round of Statistics Reports passed on to the VRFs (§3.9) | 5b-1 |
 | 5b-3 | VRF instances: the Loc-RIB | a VRF's Loc-RIB as an emulated peer of type 3 with the RD and the VRF's name | 5b-2 |
 | 5c | The other families | Route Monitoring for labeled-unicast, VPN, EVPN and the rest | 5b |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
@@ -1069,7 +1163,22 @@ is up; a session ending, the station coming back, the VRF opting out
 RD, up under the new, with nothing of BMP configured in between) and its
 BGP deleted (reason 2). The `not contain` of the VRF that has not opted
 in and the Peer Up after the `rd` change were each run against a build
-broken for it. Scenarios:
+broken for it. *As built* in phase 5b-2
+`bgp_bmp_vrf_adj_rib_in.feature` has the same PE with both VRFs
+reporting, a station shown both Adj-RIBs-In of IPv4 and sent reports
+every second: the CEs at one address announce one prefix in common, and
+the PE denies one of the first CE's routes and prepends to another. It
+covers the dump under each VRF's header, with End-of-RIBs, and the
+connected route of a VRF in no neighbor's RIB; a route announced and
+withdrawn, in one VRF and not the other; the reports of each neighbor;
+a session of a CE ending and coming back; the station restarting; and a
+VRF opting out and in again on the open session, which is dumped by
+itself — a route sent meanwhile is told once, in the dump, a step that
+was run against a build whose tables kept noting while the VRF did not
+report, and failed there. The collector keeps the tables and the last
+report of a VRF's neighbor under `<address>@<distinguisher>`, and
+writes nothing once its log is removed (a report on its way brought a
+file back after a Teardown). Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and

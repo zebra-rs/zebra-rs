@@ -29,7 +29,7 @@ const PRE: BmpView = BmpView::PrePolicy;
 const POST: BmpView = BmpView::PostPolicy;
 
 /// A target that is shown `views`.
-fn showing(port: u16, views: &[(BmpFamily, BmpView)]) -> BmpTargetConfig {
+pub(super) fn showing(port: u16, views: &[(BmpFamily, BmpView)]) -> BmpTargetConfig {
     let mut config = config(port);
     for (family, view) in views {
         config.afi_safi.entry(*family).or_default().set(*view, true);
@@ -49,7 +49,7 @@ fn both() -> PeerFamilies {
 
 /// The attributes of a route of `prefix` from the neighbor `ident` with
 /// AS path `path`: its next hop is the neighbor.
-fn attr(ident: usize, prefix: IpNet, path: &str) -> BgpAttr {
+pub(super) fn attr(ident: usize, prefix: IpNet, path: &str) -> BgpAttr {
     let nexthop = match prefix {
         IpNet::V4(_) => BgpNexthop::Ipv4(Ipv4Addr::new(192, 0, 2, ident as u8)),
         IpNet::V6(_) => BgpNexthop::Ipv6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, ident as u16)),
@@ -63,7 +63,7 @@ fn attr(ident: usize, prefix: IpNet, path: &str) -> BgpAttr {
 }
 
 /// A path the neighbor `ident` sent under the path identifier `id`.
-fn row(ident: usize, id: u32, attr: &BgpAttr) -> BgpRib {
+pub(super) fn row(ident: usize, id: u32, attr: &BgpAttr) -> BgpRib {
     BgpRib::new(
         ident,
         Ipv4Addr::new(10, 0, 0, ident as u8),
@@ -238,7 +238,7 @@ fn said_as(message: &BmpMessage, add_path: bool) -> String {
     format!("{whose} {what}")
 }
 
-fn said(message: &BmpMessage) -> String {
+pub(super) fn said(message: &BmpMessage) -> String {
     said_as(message, false)
 }
 

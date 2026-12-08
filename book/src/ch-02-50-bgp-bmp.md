@@ -38,9 +38,10 @@ router bgp {
 > policy — and the Loc-RIB, and counters and table sizes at an
 > interval: Initiation, Termination, Peer Up, Peer Down, Route
 > Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
-> the neighbors' sessions are sent. What is sent to each neighbor
+> the same is sent about its neighbors: their sessions, their
+> Adj-RIBs-In and Statistics Reports. What is sent to each neighbor
 > (Adj-RIB-Out), the routes of the other address families and the
-> routes of a VRF are not sent yet.
+> Loc-RIB of a VRF are not sent yet.
 >
 > All of it is sent at every `router bgp shards` count. Above 1 the
 > shard workers hold the IPv4 routes as received, and a station is sent
@@ -242,8 +243,9 @@ has no BGP identifier yet announces no Loc-RIB until it has one.
 `stats-interval <seconds>` sends the station numbers, every interval: a
 **Statistics Report** (RFC 7854 section 4.8) for each peer of the
 session. That is one for every neighbor that is Established, under the
-header of its Peer Up, and one for the Loc-RIB when the station is shown
-it (RFC 9069 section 5.5). Each carries the time it was made.
+header of its Peer Up — the neighbors of each [VRF](#vrfs) that reports
+to the target among them — and one for the Loc-RIB when the station is
+shown it (RFC 9069 section 5.5). Each carries the time it was made.
 
 A neighbor has a report whichever of its RIBs the station is shown,
 and when it is shown none. The Loc-RIB has one only on a session with
@@ -308,7 +310,9 @@ reports.
 never take more than half of the room left in the session's queue. A
 round that would is skipped and counted — `rounds skipped` in `show bgp
 bmp` — and the next one says as much: nothing is lost but one sample. A
-station is never reset for its Statistics Reports.
+station is never reset for its Statistics Reports. The default instance
+and each VRF send their own part of a round, each whole or not at all,
+and a part that is skipped counts as one.
 
 With `router bgp shards` above 1 each shard worker is asked how many
 IPv4 routes of each neighbor it holds, and the round goes out when the
@@ -344,10 +348,22 @@ VRF can name several, and each target is told of the VRFs that name it
 and of no other. A name no target has is accepted and means nothing
 until a target of that name is configured; `show bgp bmp` says so.
 
-The station is then sent a **Peer Up** and a **Peer Down** for the
-sessions of the VRF's neighbors, on the same session as everything else
-it is told. The neighbors of two VRFs may have the same address, so each
-is named with its VRF as well (RFC 7854 section 4.2):
+The station is then told of the VRF's neighbors what it is told of the
+default instance's, on the same session:
+
+- a **Peer Up** and a **Peer Down** for their sessions;
+- their **Adj-RIBs-In**, when the target is shown them (`afi-safi
+  <family> adj-rib-in-pre`, `adj-rib-in-post`);
+- a **Statistics Report** about each, when the target has a
+  `stats-interval`.
+
+What a station is shown is the target's to say, once, for every
+instance that reports to it. A VRF says only that it is one of them.
+
+The neighbors of two VRFs may have the same address, so each is named
+with its VRF as well (RFC 7854 section 4.2), in the per-peer header of
+everything that is sent about it — its Peer Up, its routes, its
+reports:
 
 | The VRF | Peer type | Peer distinguisher |
 | --- | --- | --- |
@@ -379,10 +395,41 @@ BGP again, as it does without BMP. The station reads the end of each
 session under the old name and, once the neighbor is back, a Peer Up
 under the new one.
 
-> **Sessions only.** The routes of a VRF — what its neighbors sent and
-> its own Loc-RIB — and Statistics Reports about its neighbors are not
-> sent yet, whatever the target's `afi-safi` and `stats-interval` say.
-> They apply to the default instance.
+**The routes of a VRF's neighbors.** What [The
+Adj-RIBs-In](#the-adj-ribs-in) says of a neighbor holds for a neighbor
+of a VRF: the two RIBs and the L flag, the UPDATE the router writes,
+each change sent when it happens with the time, and a session's end as
+one Peer Down. The first of the two is the one place these routes are
+seen as received: the router has no `received-routes` command for a
+VRF.
+
+Only what a neighbor sent is a neighbor's. A route the VRF imports —
+from another VRF or from a VPN route — redistributes or originates is in
+the VRF's table, and in neither RIB of any neighbor.
+
+**The first pass.** When a session to the station opens, each VRF that
+reports sends the RIBs of its own neighbors, as the default instance
+sends those of its own: after the Peer Ups, without timestamps, each RIB
+of each neighbor closed by an End-of-RIB per family. The instances do
+this side by side, so a station reads the routes of one neighbor between
+those of another instance's; the header says whose each is.
+
+A VRF that starts to report while the session is open — `bmp target`
+committed under it — is sent the same way, by itself and on that
+session: the Peer Ups of its neighbors, their routes from the tables,
+the End-of-RIBs. Nothing of the other instances is sent again. What a
+neighbor sent while its VRF did not report is in that pass, once. A VRF
+that stops reporting takes its neighbors' routes away with their Peer
+Downs.
+
+**Statistics Reports.** Each neighbor of the VRF that is Established
+has a report in the VRF's part of a round, with the statistics [of a
+neighbor](#statistics-reports), read in the VRF's tables. A VRF that
+starts to report is in the next round that comes due.
+
+> **Not the VRF's own table.** The Loc-RIB of a VRF — the paths it
+> selected, those it imported among them — is not sent yet, whatever the
+> target's `loc-rib` says. That applies to the default instance.
 
 ## When the session fails
 
@@ -416,6 +463,8 @@ The first pass over the tables — the Adj-RIBs-In and the Loc-RIB —
 cannot fill the queue. It takes at most half of it, a thousand routes at
 a time between BGP's other work, and waits while the station catches up;
 a full table from every neighbor is simply sent at the station's pace.
+The default instance and the VRFs that report share that half between
+them.
 Changes are different: they are queued as they happen, so a station too
 slow for the rate at which the tables change is reset and starts over.
 
@@ -464,13 +513,16 @@ BMP target collector1
   target with no `afi-safi` says `sessions only`.
 - **Adj-RIB-In** is there while the session is up and shown an
   Adj-RIB-In: whether the first pass over the neighbors' tables is
-  `running` or `complete`, and how many routes that pass has sent.
+  `running` or `complete`, and how many routes that pass has sent. It
+  speaks of the default instance's neighbors; the first pass of a VRF is
+  not in it.
 - **Loc-RIB** is there while the Loc-RIB is announced on the session:
   whether its first pass is `running` or `complete`, and how many routes
   that pass has sent.
 - **Statistics** is there when `stats-interval` is set: the interval,
   and how many rounds of Statistics Reports were due and not sent since
-  the target was configured.
+  the target was configured — the default instance's part of a round,
+  or a VRF's.
 - **Queued** is what the current session has not been sent yet, then the
   most it has held at once and the size at which the session is reset.
   It is 0 on a station that keeps up. The first pass over a large table

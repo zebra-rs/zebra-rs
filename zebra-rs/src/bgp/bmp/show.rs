@@ -244,7 +244,7 @@ fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
             .map(|loc_rib| DumpJson::new(loc_rib.dump.is_some(), loc_rib.dumped)),
         statistics: (target.config.stats_interval > 0).then_some(StatsJson {
             interval: target.config.stats_interval,
-            skipped: target.stats_skipped,
+            skipped: target.stats_skipped(),
         }),
         sent: SentJson {
             initiation: target.shared.sent(TYPE_INITIATION),

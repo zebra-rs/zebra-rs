@@ -474,18 +474,9 @@ impl Bgp {
             monitored(v4, BmpView::LocRib),
             monitored(v6, BmpView::LocRib),
         );
-        let post = (
-            monitored(v4, BmpView::PostPolicy),
-            monitored(v6, BmpView::PostPolicy),
-        );
-        let pre = (
-            monitored(v4, BmpView::PrePolicy),
-            monitored(v6, BmpView::PrePolicy),
-        );
+        let pre_v4 = monitored(v4, BmpView::PrePolicy);
         self.shard.v4.4.set_enabled(loc_rib.0);
         self.shard.v6.4.set_enabled(loc_rib.1);
-        self.shard.v4.5.set_enabled(post.0);
-        self.shard.v6.5.set_enabled(post.1);
 
         // With shard workers the IPv4 Adj-RIBs-In are theirs, and so is
         // the noting of what changes in them: each hands what it noted
@@ -493,13 +484,14 @@ impl Bgp {
         // are told when that begins — a run of its own each time — and
         // when it ends.
         if let Some(pool) = &self.shards
-            && self.shard.bmp_received.is_enabled(v4) != pre.0
+            && self.shard.bmp_received.is_enabled(v4) != pre_v4
         {
-            let run = pre.0.then(|| self.bmp.received_run_starts());
+            let run = pre_v4.then(|| self.bmp.received_run_starts());
             pool.broadcast(|| ShardMsg::BmpReceivedV4 { run });
         }
-        self.shard.bmp_received.set_enabled(v4, pre.0);
-        self.shard.bmp_received.set_enabled(v6, pre.1);
+        // The Adj-RIBs-In, both of them, as the task of a VRF does for
+        // its own tables.
+        self.bmp.watch_adj_ribs_in(&mut self.shard);
     }
 
     /// Record the Peer Up of every session that is Established now.
