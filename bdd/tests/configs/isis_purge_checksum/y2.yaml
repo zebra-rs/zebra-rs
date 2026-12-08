@@ -1,0 +1,20 @@
+# y2 — y1's neighbor on the LAN; the purges are sent from its namespace.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.95.2/32
+- if-name: y2-y1
+  ipv4:
+    address: 192.168.95.2/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0002.00
+    hostname: y2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: y2-y1
+      ipv4:
+        enabled: true
