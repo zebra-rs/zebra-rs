@@ -287,6 +287,11 @@ service Apply {
 }
 
 // Clear service.
+//
+// Acts on a clear given as the paths its line parsed to. A client that
+// has the line sends the line instead: DoExec in configure mode acts on a
+// clear as it takes the line, and that is what the vty and `vtyctl clear`
+// send. One clear is one of the two, never both: each acts on it.
 message ClearRequest {
   string line = 1;
   repeated CommandPath paths = 2;
