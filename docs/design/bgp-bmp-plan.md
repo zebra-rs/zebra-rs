@@ -14,9 +14,10 @@ session to the station, Peer Up and Peer Down — phase 3 — the Loc-RIB
 (RFC 9069) of IPv4 and IPv6 unicast — phase 4 — the Adj-RIBs-In of
 IPv4 and IPv6 unicast, before and after inbound policy (4a), and what
 was received of IPv4 at shards > 1 (4b) — phase 5a — Statistics
-Reports — phase 5b-1 — the sessions of a VRF's neighbors — and phase
-5b-2 — their Adj-RIBs-In, and Statistics Reports about them — are in
-the tree. Phases 5b-3, 5c and 6 are not started.** The
+Reports — phase 5b-1 — the sessions of a VRF's neighbors — phase
+5b-2 — their Adj-RIBs-In, and Statistics Reports about them — and
+phase 5b-3 — the Loc-RIB of a VRF — are in the tree. Phases 5c and 6
+are not started.** The
 four decisions in §8 are locked. What a phase settled that this plan had
 left open is marked *(as built)*.
 
@@ -140,7 +141,8 @@ Two rules shape the design:
 
 * Peer type 3; peer address zero-filled; peer AS = the router's AS; peer BGP
   ID = the instance's router-id; distinguisher zero for the global instance,
-  the RD for a VRF.
+  the RD for a VRF (*as built*, phase 5b-3: the distinguisher of the VRF's
+  neighbors, which is the kernel table for a VRF without an RD, §3.9).
 * The Loc-RIB is announced by an emulated peer: a **Peer Up** with local
   address and both ports zero, a **fabricated OPEN** (4-octet AS capability
   and the multiprotocol capabilities of the families monitored; ADD-PATH only
@@ -710,7 +712,8 @@ names:
 
 *As built* in phase 5b-1 — the opt-in, and a Peer Up and a Peer Down for
 the neighbors of a VRF. The Adj-RIBs-In and Statistics Reports of those
-neighbors are 5b-2, further down, and the VRF's Loc-RIB is 5b-3:
+neighbors are 5b-2, further down, and the VRF's Loc-RIB is 5b-3,
+after that:
 
 * **The opt-in is `router bgp vrf <name> bmp target <target>`**, a list
   of target names under the VRF (`BgpVrfConfig::bmp_targets`). A name
@@ -805,14 +808,15 @@ target's `afi-safi … adj-rib-in-pre` / `adj-rib-in-post` and its
   the VRF imports, redistributes or originates carries no neighbor's
   ident and is no neighbor's route: it is in neither RIB of any.
 * **What the tables note** is set in one place for both kinds of task,
-  `Bmp::watch_adj_ribs_in`: per family, each of the two exactly while
+  `Bmp::watch_adj_ribs_in` (`Bmp::watch_ribs` since 5b-3, which made it
+  set the Loc-RIB's tap too): per family, each of the two exactly while
   some target this instance reports to is shown it. The default instance
   runs it at the end of a commit that changed a target
   (`bmp_apply_targets`), a VRF whenever it is told its targets
   (`BmpVrfMsg::Targets`) — after it has joined their sessions, so a dump
   starts from the tables as they are and what changes from then on is
-  noted. A VRF that reports to no target notes nothing. Its `BestJournal`
-  stays off: the Loc-RIB is 5b-3.
+  noted. A VRF that reports to no target notes nothing. In this phase
+  its `BestJournal` stayed off: the Loc-RIB is 5b-3.
 * **Once per turn of the VRF's loop** (`BgpVrf::bmp_upkeep`, after the
   drain of the priority lane and before the `select!`) the changes are
   read and told with `Bmp::adj_rib_in_upkeep`, the default instance's.
@@ -820,7 +824,7 @@ target's `afi-safi … adj-rib-in-pre` / `adj-rib-in-post` and its
   session opened, or this instance joined one that is open — queues the
   Peer Ups and starts the Adj-RIBs-In dump of that instance's neighbors
   (`AdjInDump`), whichever instance it is; the Loc-RIB follows only where
-  there is an identity for it, which a VRF does not have yet. The
+  there is an identity for it, which a VRF did not have before 5b-3. The
   wake-ups are the VRF's own (`Bmp::tick_rx`, an arm of its loop), and it
   walks its own tables, with no shard workers to ask. A VRF that starts
   to report on an open session is therefore dumped by itself, and
@@ -870,6 +874,86 @@ target's `afi-safi … adj-rib-in-pre` / `adj-rib-in-post` and its
 * **Not built**: the VRF's Loc-RIB (5b-3); a count or a state of a
   VRF's dump in `show`; an End-of-RIB for a neighbor that comes up after
   the session opened, as in the default instance (§3.4).
+
+*As built* in phase 5b-3 — the Loc-RIB of a VRF, as a peer of its own
+next to the default instance's:
+
+* **Who the peer is has two parts.** What can change under a running
+  task is `LocRibIdentity`, as in phase 3: the AS and the BGP
+  Identifier. What cannot is new, `LocRibOwner`: the table's name and
+  the peer distinguisher. The default instance's is `global` and zero.
+  A VRF's is the VRF's name and the distinguisher of its neighbors
+  (`BmpScope::distinguisher`: the RD, or the kernel table), made once
+  when the task is spawned (`Bmp::of_a_vrf`, `Bmp::loc_rib_owner`).
+* **A VRF can always say who it is** (`BgpVrf::bmp_identity`): the
+  router's AS and the VRF's router-id, both handed to the task at spawn,
+  and a change of either starts another task (`compute_vrf_respawn`,
+  `respawn_vrfs_on_router_id`). So there is no "not in the middle of a
+  commit" as in the default instance; a VRF that was spawned without a
+  router-id announces no Loc-RIB (`LocRibIdentity::is_known`) until the
+  task that has one replaces it.
+* **A zero distinguisher is the default instance's.** `rd 0:0` is a
+  route distinguisher zebra-rs accepts, and its eight octets are zero. A
+  Loc-RIB announced under it would be the default instance's to a
+  station — and to the target task, whose `Announced::displaced` would
+  end the router's own Loc-RIB for it and then drop its routes. Such a
+  VRF has no owner (`LocRibOwner::of_a_vrf` is `None`), announces no
+  Loc-RIB and notes nothing for one. Its neighbors are reported: their
+  peer type, 1, tells them from the default instance's.
+* **A name that RFC 9069 has no room for is left out.** §5.2.1 allows 1
+  to 255 octets and the VRF's name is a plain string. A longer one is
+  not cut — the name it would then be is not the VRF's — and the Peer
+  Up, and the Peer Down with it, carries no table name; the
+  distinguisher tells the table.
+* **The rest is the default instance's code, run by the VRF's task.**
+  `Bmp::session_opened` announces the Loc-RIB after the Peer Ups of the
+  neighbors and starts its dump; `Bmp::follow` and `Bmp::notice` are
+  handed the identity for that. The dump is `DumpJob::LocRib`, after
+  the instance's Adj-RIBs-In, under the same `DumpClaim`.
+  `BgpVrf::bmp_upkeep` runs `Bmp::upkeep`, the Adj-RIBs-In and the
+  Loc-RIB, once per turn. `Bmp::stats_report` adds the Loc-RIB's report
+  to the VRF's part of a round wherever the handle has one announced,
+  counted in the VRF's tables (`stats::loc_rib`).
+* **The tap** is the table's `BestJournal`, as in phase 3.
+  `Bmp::watch_ribs` sets it with the two Adj-RIB-In taps, for both
+  kinds of task — the default instance no longer sets it by itself in
+  `bmp_apply_targets` — and only for an instance that has an owner.
+* **What is in it** is every row the VRF has selected
+  (`shard.v4.1`, `shard.v6.1`), whoever it is from: a neighbor's, one
+  the VRF redistributes or originates, and one it imports. Each is
+  reported as the table has it, and a row that is no neighbor's has the
+  VRF's router-id as its IPv4 next hop where the default instance has
+  `0.0.0.0` (`originate_self_network_v4`, `redist_inject_v4`,
+  `handle_import_v4`); the IPv6 ones have `::`, or none
+  (`handle_import_v6`), which is `::` on the wire too (§3.7). The PE,
+  the RD and the label of the VPN route an imported row came from are in
+  the VPN table, which is phase 5c.
+* **How it ends.** The target task's record of what a session has
+  announced now holds the Peer Up itself (`Announced`, an
+  `Arc<BmpPeerUp>` in place of a copy of its header), so the Peer Down
+  of an announcement whose instance is over can be made from it:
+  `event::peer_down_with_instance` is reason 2 for a neighbor, as
+  before, and for a Loc-RIB reason 6 with the name the Peer Up told
+  (`loc_rib::peer_down`, which reads the name there and no longer
+  assumes `global`). Three ways lead to it:
+  * the VRF stops reporting to the target: `Bmp::leave` feeds the
+    reason-5 Peer Downs of the neighbors and drops the handle, whose
+    `InstanceGone` ends the Loc-RIB after them;
+  * the VRF's task ends: `InstanceGone` ends the neighbors, by ident,
+    and then the Loc-RIB — the order of `BmpPeerId`;
+  * the VRF's task is started again: the new instance's Peer Up of the
+    Loc-RIB displaces the old one (`Announced::displaced`: the same peer
+    type, distinguisher and zero address), so a station reads down, then
+    up, and what the old task still feeds finds no announcement.
+* **Two VRFs with one RD are one Loc-RIB to a station**, the one
+  announced last: the other's routes are dropped by the target task
+  from then on, as the neighbors of two such VRFs at one address are.
+  Nothing checks that RDs differ.
+* **`show bgp bmp` is as it was.** `Loc-RIB: initial dump …` is the
+  default instance's; a VRF's is not in it.
+* **Not built**: a state of a VRF's Loc-RIB or of its dump in `show`; a
+  per-VRF say in what is shown — the target's `afi-safi` leaves hold
+  for every instance that reports to it; the F flag, as in phase 3.
 
 ### 3.10 Statistics
 
@@ -1076,7 +1160,7 @@ earlier one is reviewed — its shape may change the next.
 | 5a | Statistics Reports — **done** | `stats-interval`; per neighbor the loop and treat-as-withdraw counters (new, on the peer) and the Adj-RIB-In sizes per family; the Loc-RIB's sizes; the gather from the workers at shards > 1 (§3.10). Stat 0 is not counted | 4 |
 | 5b-1 | VRF instances: sessions — **done** | the per-VRF opt-in `bmp target`; Peer Up and Peer Down for a VRF's neighbors with peer type 1 (the RD) or 2 (the kernel table); the session queue tagged by instance; a VRF's task ending, starting again or ceasing to report (§3.9) | 5a |
 | 5b-2 | VRF instances: what the neighbors sent — **done** | the Adj-RIBs-In of a VRF's neighbors, before and after inbound policy, from the VRF's own tables with the default instance's taps; a dump per instance, sharing half of the queue (`DumpClaim`); a round of Statistics Reports passed on to the VRFs (§3.9) | 5b-1 |
-| 5b-3 | VRF instances: the Loc-RIB | a VRF's Loc-RIB as an emulated peer of type 3 with the RD and the VRF's name | 5b-2 |
+| 5b-3 | VRF instances: the Loc-RIB — **done** | a VRF's Loc-RIB as an emulated peer of type 3 with the distinguisher of the VRF's neighbors, the VRF's name and its router-id; announced, dumped, kept up to date and counted by the VRF's own task with the default instance's code; taken back with reason 6 when the VRF stops reporting, ends or starts again (§3.9) | 5b-2 |
 | 5c | The other families | Route Monitoring for labeled-unicast, VPN, EVPN and the rest | 5b |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
 
@@ -1178,7 +1262,24 @@ was run against a build whose tables kept noting while the VRF did not
 report, and failed there. The collector keeps the tables and the last
 report of a VRF's neighbor under `<address>@<distinguisher>`, and
 writes nothing once its log is removed (a report on its way brought a
-file back after a Teardown). Scenarios:
+file back after a Teardown). *As built* in phase 5b-3
+`bgp_bmp_vrf_loc_rib.feature` has that PE with four VRFs that report and
+a station shown the Loc-RIB of IPv4: one VRF with an RD, a CE and a
+connected route; one without an RD; one with a router-id of its own
+that imports everything it has from the first; and one with `rd 0:0`.
+It covers the Peer Up of each table — the distinguisher, the VRF's
+router-id, the name — next to the default instance's; the dump of each
+with its End-of-RIB, an imported route with the importing VRF's
+router-id as its next hop; a route learned and withdrawn, told in the
+VRF that has it and in the one that imports it; the report of each
+table; the station restarting; a VRF opting out — its Loc-RIB taken
+back with reason 6 after its neighbor's reason 5 — and in again, which
+is dumped by itself; and an `rd` changed, the table ending under the
+old distinguisher and starting under the new. That nothing of the VRF
+with `rd 0:0` reaches the station was run against a build without the
+check of the zero distinguisher: there the step failed, and so did the
+default instance's table, displaced by the VRF's. The collector names
+the Loc-RIB of a VRF `loc_rib@<distinguisher>`. Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and
