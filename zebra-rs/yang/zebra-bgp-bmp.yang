@@ -47,6 +47,7 @@ module zebra-bgp-bmp {
              source-address 192.0.2.1;
              min-retry 30;
              max-retry 720;
+             stats-interval 60;
              afi-safi ipv4 {
                adj-rib-in-pre;
                adj-rib-in-post;
@@ -63,11 +64,11 @@ module zebra-bgp-bmp {
      target closes it for good (Termination, reason 4).
 
      Sent today: Initiation, Termination, Peer Up / Peer Down for the
-     neighbors of the default instance, and Route Monitoring for the
+     neighbors of the default instance, Route Monitoring for the
      Adj-RIBs-In (before and after inbound policy) and the Loc-RIB of
-     the families named under `afi-safi`. The Adj-RIBs-Out and
-     Statistics Reports are not sent yet; their leaves arrive with
-     them.";
+     the families named under `afi-safi`, and Statistics Reports every
+     `stats-interval`. The Adj-RIBs-Out are not sent yet; their leaves
+     arrive with them.";
 
   reference
     "RFC 7854: BGP Monitoring Protocol (BMP)
@@ -78,7 +79,7 @@ module zebra-bgp-bmp {
     description
       "`afi-safi <family>`: Route Monitoring for the Loc-RIB
        (`loc-rib`) and for the Adj-RIBs-In (`adj-rib-in-pre`,
-       `adj-rib-in-post`).";
+       `adj-rib-in-post`). `stats-interval`: Statistics Reports.";
   }
 
   revision 2026-12-06 {
@@ -162,6 +163,33 @@ module zebra-bgp-bmp {
             "Upper bound of the wait between connection attempts. A
              value below `min-retry` is read as `min-retry`.";
           reference "RFC 7854 §3.2";
+        }
+
+        leaf stats-interval {
+          ext:help "Seconds between Statistics Reports (default 0: none)";
+          type uint32 {
+            range "0..86400";
+          }
+          units "seconds";
+          default 0;
+          description
+            "How often the monitoring station is sent a Statistics
+             Report for every peer the session reports: each neighbor
+             that is Established, and the Loc-RIB when the target is
+             shown one. 0 sends none. The first reports follow one
+             interval after the session opens. A change takes effect on
+             the session that is up, which is not closed for it.
+
+             Of a neighbor a report says how many of its UPDATEs were
+             refused for a loop (AS_PATH, ORIGINATOR_ID, CLUSTER_LIST)
+             or had their routes treated as withdrawn, counted since
+             its BGP session came up, and how many routes its
+             Adj-RIBs-In hold, in all and per address family. Of the
+             Loc-RIB it says how many routes it holds, in all and per
+             family monitored.";
+          reference
+            "RFC 7854 §4.8: Stats Reports
+             RFC 9069 §5.5: Statistics Report";
         }
 
         list afi-safi {

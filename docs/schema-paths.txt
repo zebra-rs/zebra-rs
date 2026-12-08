@@ -94,6 +94,7 @@
 /router/bgp/bmp/target/min-retry	leaf
 /router/bgp/bmp/target/port	leaf
 /router/bgp/bmp/target/source-address	leaf
+/router/bgp/bmp/target/stats-interval	leaf
 /router/bgp/color-policy	p-container
 /router/bgp/color-policy/color	list keys=value
 /router/bgp/color-policy/color/flex-algorithm	leaf

@@ -85,6 +85,7 @@
 /router/bgp/bmp/target/min-retry
 /router/bgp/bmp/target/port
 /router/bgp/bmp/target/source-address
+/router/bgp/bmp/target/stats-interval
 /router/bgp/color-policy/color
 /router/bgp/color-policy/color/flex-algorithm
 /router/bgp/dynamic-neighbors/listen-limit

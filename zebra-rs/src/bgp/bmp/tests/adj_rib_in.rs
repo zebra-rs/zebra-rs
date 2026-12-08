@@ -876,6 +876,7 @@ fn event_said(event: &BmpEvent) -> String {
         BmpEvent::EndOfRib { post_policy, .. } => format!("{} eor", view(*post_policy)),
         BmpEvent::PeerUp(_) => "up".to_string(),
         BmpEvent::PeerDown { .. } => "down".to_string(),
+        BmpEvent::Stats { .. } => "stats".to_string(),
     }
 }
 

@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use bmp_packet::{BgpPdu, PeerDown, PeerDownReason, PeerType, PerPeerHeader};
+use bmp_packet::{BgpPdu, PeerDown, PeerDownReason, PeerType, PerPeerHeader, Stat};
 use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use tokio::sync::mpsc;
@@ -242,6 +242,14 @@ pub enum BmpEvent {
         post_policy: bool,
         family: BmpFamily,
     },
+    /// A Statistics Report (RFC 7854 §4.8) about what was announced with
+    /// [`BmpEvent::PeerUp`] under `peer`: `stats`, as they were at `time`.
+    Stats {
+        peer: BmpPeerId,
+        epoch: u32,
+        time: SystemTime,
+        stats: Vec<Stat>,
+    },
 }
 
 /// A target task reporting to the BGP task.
@@ -266,6 +274,21 @@ pub enum BmpNotice {
         session: u64,
         reason: String,
     },
+    /// `stats-interval` has passed on the session: BGP answers with a
+    /// Statistics Report for every peer the session was told of.
+    StatsDue {
+        target: String,
+        id: u64,
+        session: u64,
+    },
+}
+
+/// A round of Statistics Reports that is due: the target, by
+/// `TargetHandle::id`, and its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatsDue {
+    pub id: u64,
+    pub session: u64,
 }
 
 /// The Peer Up of an Established global-instance session, or `None` when

@@ -123,6 +123,9 @@ pub struct BmpTargetConfig {
     pub min_retry: u32,
     /// Seconds.
     pub max_retry: u32,
+    /// Seconds between two rounds of Statistics Reports; 0: none are
+    /// sent.
+    pub stats_interval: u32,
     /// `afi-safi <name> { … }`.
     pub afi_safi: BTreeMap<BmpFamily, BmpViews>,
 }
@@ -135,6 +138,7 @@ impl Default for BmpTargetConfig {
             source_address: None,
             min_retry: DEFAULT_MIN_RETRY,
             max_retry: DEFAULT_MAX_RETRY,
+            stats_interval: 0,
             afi_safi: BTreeMap::new(),
         }
     }
@@ -196,6 +200,12 @@ impl BmpTargetConfig {
     /// a change to what is monitored starts the session over.
     pub fn session_changed(&self, new: &Self) -> bool {
         self.endpoint_changed(new) || self.monitored() != new.monitored()
+    }
+
+    /// The time between two rounds of Statistics Reports, if any are
+    /// sent.
+    pub fn stats_interval(&self) -> Option<Duration> {
+        (self.stats_interval > 0).then(|| Duration::from_secs(u64::from(self.stats_interval)))
     }
 
     pub fn min_retry(&self) -> Duration {
@@ -298,6 +308,13 @@ fn config_target_max_retry(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Optio
     stage(bgp, name, op, |t| t.max_retry = value)
 }
 
+/// `… bmp target <name> stats-interval <seconds>`
+fn config_target_stats_interval(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+    let name = args.string()?;
+    let value = if op.is_set() { args.u32()? } else { 0 };
+    stage(bgp, name, op, |t| t.stats_interval = value)
+}
+
 /// The target and the family a callback under `afi-safi <name>` is for.
 /// The schema lists the families that can be monitored, so another one
 /// does not get this far.
@@ -373,6 +390,10 @@ impl Bgp {
         );
         self.callback_add("/router/bgp/bmp/target/min-retry", config_target_min_retry);
         self.callback_add("/router/bgp/bmp/target/max-retry", config_target_max_retry);
+        self.callback_add(
+            "/router/bgp/bmp/target/stats-interval",
+            config_target_stats_interval,
+        );
     }
 
     /// What every Initiation says about this router.

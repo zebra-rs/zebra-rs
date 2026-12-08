@@ -176,6 +176,19 @@ impl BgpShard {
                     done,
                 }]
             }
+            ShardMsg::BmpStatsV4 { round, add_path } => {
+                let counts = self
+                    .bmp_epochs
+                    .iter()
+                    .map(|(ident, epoch)| {
+                        let routes = self.adj_in(*ident).map_or(0, |a| {
+                            crate::bgp::bmp::stats::rows(&a.v4.0, add_path.contains(ident))
+                        });
+                        (*ident, *epoch, routes)
+                    })
+                    .collect();
+                vec![ShardOut::BmpStatsV4 { round, counts }]
+            }
             ShardMsg::CountAdjInV4All { reply } => {
                 // Count-only twin of `DumpAdjInV4`: reply with this shard's
                 // per-peer IPv4-unicast Adj-RIB-In prefix counts (the prefixes
@@ -1949,6 +1962,54 @@ mod tests {
         assert_eq!(ask(&mut shard, 2, None, 8), chunk(&["10.9.0.0/24"], true));
         // A neighbor that sent this worker nothing.
         assert_eq!(ask(&mut shard, 3, None, 8), chunk(&[], true));
+    }
+
+    /// A pool worker answers a round of BMP's Statistics Reports once,
+    /// with what it holds of the IPv4 Adj-RIB-In of every neighbor it
+    /// knows by a Peer Up: nothing of the others, zero of one that sent
+    /// it nothing, and the paths of one whose routes come with path
+    /// identifiers. A route inbound policy denied is in the table.
+    #[test]
+    fn a_worker_counts_its_part_of_each_neighbors_table_for_a_round() {
+        let mut shard = BgpShard::default();
+        let ask = |shard: &mut BgpShard, add_path: &[usize]| {
+            let out = shard.handle(ShardMsg::BmpStatsV4 {
+                round: 11,
+                add_path: add_path.to_vec(),
+            });
+            match &out[..] {
+                [ShardOut::BmpStatsV4 { round: 11, counts }] => counts.clone(),
+                other => panic!("not the answer: {other:?}"),
+            }
+        };
+        // A worker that knows no neighbor answers all the same.
+        assert_eq!(ask(&mut shard, &[]), []);
+
+        shard.handle(ShardMsg::BmpPeer { ident: 1, epoch: 7 });
+        shard.handle(ShardMsg::BmpPeer { ident: 2, epoch: 8 });
+        shard.handle(ShardMsg::BmpPeer { ident: 3, epoch: 9 });
+        shard.handle(update_v4(1, "10.0.0.0/24", "192.0.2.1", true));
+        shard.handle(update_v4(1, "10.0.1.0/24", "192.0.2.1", false));
+        // Two paths for one prefix, as a neighbor that sends path
+        // identifiers has them.
+        for id in [1, 2] {
+            let ShardMsg::UpdateV4(mut update) = update_v4(2, "10.9.0.0/24", "192.0.2.2", true)
+            else {
+                unreachable!()
+            };
+            update.nlri.id = id;
+            shard.handle(ShardMsg::UpdateV4(update));
+        }
+        shard.handle(update_v4(2, "10.9.1.0/24", "192.0.2.2", true));
+        // A neighbor BMP was told nothing of.
+        shard.handle(update_v4(4, "10.4.0.0/24", "192.0.2.4", true));
+
+        assert_eq!(ask(&mut shard, &[]), [(1, 7, 2), (2, 8, 2), (3, 9, 0)]);
+        assert_eq!(ask(&mut shard, &[2]), [(1, 7, 2), (2, 8, 3), (3, 9, 0)]);
+
+        // A session that ended is no longer one to answer for.
+        shard.handle(ShardMsg::PeerDown { ident: 1 });
+        assert_eq!(ask(&mut shard, &[2]), [(2, 8, 3), (3, 9, 0)]);
     }
 
     #[test]

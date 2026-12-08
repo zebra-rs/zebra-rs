@@ -140,6 +140,25 @@ impl MpReachAttr {
         }
     }
 
+    /// How many NLRI the attribute announces.
+    pub fn nlri_count(&self) -> usize {
+        match self {
+            Self::Ipv4 { updates, .. } => updates.len(),
+            Self::Ipv6 { updates, .. } => updates.len(),
+            Self::Vpnv4(reach) => reach.updates.len(),
+            Self::Vpnv6(reach) => reach.updates.len(),
+            Self::Evpn { updates, .. } => updates.len(),
+            Self::Rtcv4(reach) => reach.updates.len(),
+            Self::Rtcv6(reach) => reach.updates.len(),
+            Self::Mup { updates, .. } => updates.len(),
+            Self::Flowspec { updates, .. } => updates.len(),
+            Self::Labelv4 { updates, .. } => updates.len(),
+            Self::Labelv6 { updates, .. } => updates.len(),
+            Self::SrPolicy { updates, .. } => updates.len(),
+            Self::LinkState { updates, .. } => updates.len(),
+        }
+    }
+
     pub fn attr_emit(&self, buf: &mut BytesMut) {
         match self {
             MpReachAttr::Vpnv4(nlri) => {

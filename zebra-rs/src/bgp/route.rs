@@ -102,24 +102,47 @@ fn aspath_own_as_loop(peer: &Peer, aspath: &As4Path) -> bool {
     aspath_local_as_loop(aspath, substitute, allow)
 }
 
+/// Which of the inbound loop checks a received route failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboundLoop {
+    /// Our AS in the AS_PATH.
+    AsPath,
+    /// ORIGINATOR_ID equal to our router-id (RFC 4456 §8).
+    OriginatorId,
+    /// Our router-id in CLUSTER_LIST (RFC 4456 §8).
+    ClusterList,
+}
+
 /// The inbound loop checks every family applies to a received route: our
 /// AS in the AS_PATH ([`aspath_own_as_loop`], run on the path after the
 /// `local-as` ingress prepend it budgets for), ORIGINATOR_ID equal to our
 /// router-id, or our router-id in CLUSTER_LIST (RFC 4456 §8). Run once
 /// per UPDATE by [`route_from_peer`]; a hit withdraws the neighbor's
-/// earlier path for each NLRI.
-fn inbound_loop_reject(peer: &Peer, attr: &BgpAttr, router_id: &Ipv4Addr) -> bool {
-    attr.aspath
+/// earlier path for each NLRI. Says which check failed, the first of
+/// them in that order.
+fn inbound_loop(peer: &Peer, attr: &BgpAttr, router_id: &Ipv4Addr) -> Option<InboundLoop> {
+    if attr
+        .aspath
         .as_ref()
         .is_some_and(|aspath| aspath_own_as_loop(peer, aspath))
-        || attr
-            .originator_id
-            .as_ref()
-            .is_some_and(|originator_id| originator_id.id == *router_id)
-        || attr
-            .cluster_list
-            .as_ref()
-            .is_some_and(|cluster_list| cluster_list.list.contains(router_id))
+    {
+        return Some(InboundLoop::AsPath);
+    }
+    if attr
+        .originator_id
+        .as_ref()
+        .is_some_and(|originator_id| originator_id.id == *router_id)
+    {
+        return Some(InboundLoop::OriginatorId);
+    }
+    if attr
+        .cluster_list
+        .as_ref()
+        .is_some_and(|cluster_list| cluster_list.list.contains(router_id))
+    {
+        return Some(InboundLoop::ClusterList);
+    }
+    None
 }
 
 /// True when every occurrence of `local_as` is the trailing originating
@@ -14799,11 +14822,12 @@ pub fn route_from_peer(
     // its own route re-routed through us. Checked once per UPDATE — every
     // family shares `packet.bgp_attr` — so the per-family ingest no longer
     // repeats it.
-    let loop_reject = packet.bgp_attr.as_ref().is_some_and(|attr| {
+    let looped = packet.bgp_attr.as_ref().and_then(|attr| {
         peers
             .get_by_idx(peer_id)
-            .is_some_and(|peer| inbound_loop_reject(peer, attr, bgp.router_id))
+            .and_then(|peer| inbound_loop(peer, attr, bgp.router_id))
     });
+    let loop_reject = looped.is_some();
     // Convert UpdatePacket to BgpAttr.
     // let attr = BgpAttr::from(&packet.attrs);
 
@@ -14826,6 +14850,28 @@ pub fn route_from_peer(
     );
     let v4_withdraw = treat_as_withdraw || loop_reject;
     let mp_withdraw = treat_as_withdraw || (loop_reject && !rtc);
+
+    // Count the UPDATE under what its routes were refused for: a BMP
+    // Statistics Report says so (RFC 7854 §4.8). Treat-as-withdraw comes
+    // first, as it does in FRR, where such an UPDATE never reaches the
+    // loop checks; an UPDATE that announced nothing had nothing refused.
+    let in_mp = packet.mp_update.as_ref().map_or(0, |mp| mp.nlri_count());
+    let (refused, by_loop) = if treat_as_withdraw {
+        (packet.ipv4_update.len() + in_mp, None)
+    } else if loop_reject {
+        let refused = packet.ipv4_update.len() + if rtc { 0 } else { in_mp };
+        (refused, looped)
+    } else {
+        (0, None)
+    };
+    if refused > 0
+        && let Some(peer) = peers.get_mut_by_idx(peer_id)
+    {
+        match by_loop {
+            Some(which) => peer.update_faults.looped(which),
+            None => peer.update_faults.treated_as_withdraw(refused),
+        }
+    }
 
     if v4_withdraw {
         for update in packet.ipv4_update.iter() {
@@ -32483,6 +32529,195 @@ mod inbound_drop_withdraw_tests {
             rows[0].attr.aspath.as_ref().map(|p| p.to_string()),
             Some("65001 65010".to_string())
         );
+    }
+
+    // ---- What a refused UPDATE is counted under (`Peer::update_faults`,
+    // read by BMP's Statistics Reports).
+
+    use crate::bgp::peer::UpdateFaults;
+
+    fn faults(peers: &PeerMap, id: usize) -> UpdateFaults {
+        peers.get_by_idx(id).unwrap().update_faults
+    }
+
+    /// An UPDATE of `v4` IPv4 routes and, in MP_REACH, `v6` IPv6 ones.
+    fn update_of(v4: u8, v6: u8, attr: BgpAttr) -> UpdatePacket {
+        let mut packet = UpdatePacket::new();
+        packet.bgp_attr = Some(attr);
+        for n in 0..v4 {
+            packet.ipv4_update.push(Ipv4Nlri {
+                id: 0,
+                prefix: format!("10.14.{n}.0/24").parse().unwrap(),
+            });
+        }
+        if v6 > 0 {
+            packet.mp_update = Some(MpReachAttr::Ipv6 {
+                snpa: 0,
+                nhop: IpAddr::V6("2001:db8::2".parse().unwrap()),
+                updates: (0..v6)
+                    .map(|n| Ipv6Nlri {
+                        id: 0,
+                        prefix: format!("2001:db8:14:{n}::/64").parse().unwrap(),
+                    })
+                    .collect(),
+            });
+        }
+        packet
+    }
+
+    #[tokio::test]
+    async fn an_update_that_is_taken_counts_nothing() {
+        let mut fx = Fx::new();
+        let (mut peers, id) = peers_with(ebgp_peer());
+        let mut top = fx.top();
+        let packet = update_of(2, 2, attr("65001 65009"));
+        route_from_peer(id, packet, &mut top, &mut peers, None);
+        assert_eq!(v4_rows(&top, "10.14.0.0/24"), 1);
+        assert_eq!(faults(&peers, id), UpdateFaults::default());
+    }
+
+    /// One UPDATE is one loop, however many routes it announced.
+    #[tokio::test]
+    async fn a_looped_update_is_counted_once_under_its_loop() {
+        let mut fx = Fx::new();
+        let (mut peers, id) = peers_with(ibgp_peer());
+        let mut top = fx.top();
+
+        let as_path = attr("65009 65100 65010");
+        route_from_peer(id, update_of(3, 0, as_path), &mut top, &mut peers, None);
+        assert_eq!(
+            faults(&peers, id),
+            UpdateFaults {
+                as_path_loops: 1,
+                ..Default::default()
+            }
+        );
+
+        let originator = BgpAttr {
+            originator_id: Some(OriginatorId::new(OUR_RID)),
+            ..attr("65009")
+        };
+        route_from_peer(id, update_of(0, 2, originator), &mut top, &mut peers, None);
+        let cluster = BgpAttr {
+            cluster_list: Some(ClusterList {
+                list: vec![Ipv4Addr::new(10, 255, 0, 9), OUR_RID],
+            }),
+            ..attr("65009")
+        };
+        for _ in 0..2 {
+            let packet = update_of(1, 1, cluster.clone());
+            route_from_peer(id, packet, &mut top, &mut peers, None);
+        }
+        assert_eq!(
+            faults(&peers, id),
+            UpdateFaults {
+                as_path_loops: 1,
+                originator_id_loops: 1,
+                cluster_list_loops: 2,
+                ..Default::default()
+            }
+        );
+    }
+
+    /// The checks run in one order, and the first that fails names the
+    /// UPDATE: our AS in the path before ORIGINATOR_ID, that before
+    /// CLUSTER_LIST.
+    #[tokio::test]
+    async fn an_update_with_two_loops_is_counted_under_the_first() {
+        let mut fx = Fx::new();
+        let (mut peers, id) = peers_with(ibgp_peer());
+        let mut top = fx.top();
+        let cluster = Some(ClusterList {
+            list: vec![OUR_RID],
+        });
+        let all = BgpAttr {
+            originator_id: Some(OriginatorId::new(OUR_RID)),
+            cluster_list: cluster.clone(),
+            ..attr("65100")
+        };
+        route_from_peer(id, update_of(1, 0, all), &mut top, &mut peers, None);
+        let two = BgpAttr {
+            originator_id: Some(OriginatorId::new(OUR_RID)),
+            cluster_list: cluster,
+            ..attr("65009")
+        };
+        route_from_peer(id, update_of(1, 0, two), &mut top, &mut peers, None);
+        assert_eq!(
+            faults(&peers, id),
+            UpdateFaults {
+                as_path_loops: 1,
+                originator_id_loops: 1,
+                ..Default::default()
+            }
+        );
+    }
+
+    /// Treat-as-withdraw counts the UPDATE and every route it announced,
+    /// in both places a route can be announced in; and it is what the
+    /// UPDATE is counted under, whatever its AS_PATH holds.
+    #[tokio::test]
+    async fn a_treat_as_withdraw_update_is_counted_with_its_routes() {
+        let mut fx = Fx::new();
+        let (mut peers, id) = peers_with(ebgp_peer());
+        let mut top = fx.top();
+        let mut packet = update_of(2, 3, attr("65001 65009"));
+        packet.treat_as_withdraw = true;
+        route_from_peer(id, packet, &mut top, &mut peers, None);
+        let mut looped = update_of(1, 0, attr("65001 65100"));
+        looped.treat_as_withdraw = true;
+        route_from_peer(id, looped, &mut top, &mut peers, None);
+        assert_eq!(
+            faults(&peers, id),
+            UpdateFaults {
+                treat_as_withdraw_updates: 2,
+                treat_as_withdraw_prefixes: 6,
+                ..Default::default()
+            }
+        );
+    }
+
+    /// An UPDATE that announces nothing has nothing refused: its
+    /// attributes are not looked at for a route.
+    #[tokio::test]
+    async fn an_update_that_announces_nothing_counts_nothing() {
+        let mut fx = Fx::new();
+        let (mut peers, id) = peers_with(ebgp_peer());
+        let mut top = fx.top();
+        route_from_peer(
+            id,
+            update_of(0, 0, attr("65001 65100")),
+            &mut top,
+            &mut peers,
+            None,
+        );
+        let mut packet = update_of(0, 0, attr("65001 65009"));
+        packet.treat_as_withdraw = true;
+        route_from_peer(id, packet, &mut top, &mut peers, None);
+        assert_eq!(faults(&peers, id), UpdateFaults::default());
+    }
+
+    /// Route target membership carries no loop check: a membership that
+    /// came through us is taken, and counts nothing.
+    #[tokio::test]
+    async fn a_looped_membership_update_is_taken_and_counts_nothing() {
+        let mut fx = Fx::new();
+        let peer = with_family(ebgp_peer(), Afi::Ip, Safi::Rtc);
+        let (mut peers, id) = peers_with(peer);
+        let mut top = fx.top();
+        let mut packet = UpdatePacket::new();
+        packet.bgp_attr = Some(attr("65001 65100"));
+        packet.mp_update = Some(MpReachAttr::Rtcv4(bgp_packet::Rtcv4Reach {
+            snpa: 0,
+            nhop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+            updates: vec![bgp_packet::Rtcv4 {
+                id: 0,
+                plen: 0,
+                asn: 0,
+                rt: Default::default(),
+            }],
+        }));
+        route_from_peer(id, packet, &mut top, &mut peers, None);
+        assert_eq!(faults(&peers, id), UpdateFaults::default());
     }
 }
 

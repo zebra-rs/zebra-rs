@@ -4,7 +4,8 @@ use std::fmt::Write;
 use std::time::{Duration, Instant};
 
 use bmp_packet::{
-    TYPE_INITIATION, TYPE_PEER_DOWN, TYPE_PEER_UP, TYPE_ROUTE_MONITORING, TYPE_TERMINATION,
+    TYPE_INITIATION, TYPE_PEER_DOWN, TYPE_PEER_UP, TYPE_ROUTE_MONITORING, TYPE_STATISTICS_REPORT,
+    TYPE_TERMINATION,
 };
 use serde::Serialize;
 
@@ -21,7 +22,17 @@ struct SentJson {
     peer_up: u64,
     peer_down: u64,
     route_monitoring: u64,
+    statistics_report: u64,
     octets: u64,
+}
+
+/// The Statistics Reports of a target that is sent them.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct StatsJson {
+    /// Seconds between two rounds.
+    interval: u32,
+    /// Rounds that were due and not sent.
+    skipped: u64,
 }
 
 /// What of one family the target is shown.
@@ -93,6 +104,8 @@ struct TargetJson {
     adj_rib_in: Option<DumpJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     loc_rib: Option<DumpJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    statistics: Option<StatsJson>,
     sent: SentJson,
 }
 
@@ -145,12 +158,17 @@ fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
         loc_rib: target
             .loc_rib()
             .map(|loc_rib| DumpJson::new(loc_rib.dump.is_some(), loc_rib.dumped)),
+        statistics: (target.config.stats_interval > 0).then_some(StatsJson {
+            interval: target.config.stats_interval,
+            skipped: target.stats_skipped,
+        }),
         sent: SentJson {
             initiation: target.shared.sent(TYPE_INITIATION),
             termination: target.shared.sent(TYPE_TERMINATION),
             peer_up: target.shared.sent(TYPE_PEER_UP),
             peer_down: target.shared.sent(TYPE_PEER_DOWN),
             route_monitoring: target.shared.sent(TYPE_ROUTE_MONITORING),
+            statistics_report: target.shared.sent(TYPE_STATISTICS_REPORT),
             octets: target
                 .shared
                 .octets
@@ -252,14 +270,22 @@ fn render(view: &BmpJson) -> Result<String, std::fmt::Error> {
                 loc_rib.dump, loc_rib.dumped
             )?;
         }
+        if let Some(statistics) = &t.statistics {
+            writeln!(
+                buf,
+                "  Statistics: every {} seconds, {} rounds skipped",
+                statistics.interval, statistics.skipped
+            )?;
+        }
         writeln!(
             buf,
             "  Sent: {} initiation, {} peer up, {} peer down, {} route monitoring, \
-             {} termination, {} octets",
+             {} statistics report, {} termination, {} octets",
             t.sent.initiation,
             t.sent.peer_up,
             t.sent.peer_down,
             t.sent.route_monitoring,
+            t.sent.statistics_report,
             t.sent.termination,
             t.sent.octets
         )?;
@@ -324,12 +350,14 @@ mod tests {
             monitor: Vec::new(),
             adj_rib_in: None,
             loc_rib: None,
+            statistics: None,
             sent: SentJson {
                 initiation: 2,
                 termination: 0,
                 peer_up: 3,
                 peer_down: 1,
                 route_monitoring: 0,
+                statistics_report: 0,
                 octets: 512,
             },
         }
@@ -355,7 +383,7 @@ mod tests {
              \x20 Last close: 1d01h01m ago, the monitoring station closed the connection\n\
              \x20 Monitoring: sessions only\n\
              \x20 Sent: 2 initiation, 3 peer up, 1 peer down, 0 route monitoring, \
-             0 termination, 512 octets\n\
+             0 statistics report, 0 termination, 512 octets\n\
              \x20 Queued: 0\n"
         );
     }
@@ -404,6 +432,41 @@ mod tests {
             out.contains("  Queued: 32768, at most 32768 of 65536\n"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn renders_the_statistics_reports_of_a_target_that_is_sent_them() {
+        let reporting = TargetJson {
+            statistics: Some(StatsJson {
+                interval: 60,
+                skipped: 2,
+            }),
+            sent: SentJson {
+                statistics_report: 14,
+                ..target().sent
+            },
+            ..target()
+        };
+        let out = render(&BmpJson {
+            peers_up: 2,
+            targets: vec![reporting],
+        })
+        .unwrap();
+        assert!(
+            out.contains("  Statistics: every 60 seconds, 2 rounds skipped\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("0 route monitoring, 14 statistics report, 0 termination"),
+            "{out}"
+        );
+        // A target that is sent none has no such line.
+        let silent = render(&BmpJson {
+            peers_up: 2,
+            targets: vec![target()],
+        })
+        .unwrap();
+        assert!(!silent.contains("Statistics:"), "{silent}");
     }
 
     #[test]

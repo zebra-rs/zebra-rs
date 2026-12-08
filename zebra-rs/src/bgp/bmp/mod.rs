@@ -2,7 +2,7 @@
 //!
 //! A *target* is a monitoring station the router connects to and then tells,
 //! one way, about its BGP. `docs/design/bgp-bmp-plan.md` has the whole
-//! design; what is here so far is its first four steps:
+//! design; what is here so far is its first five steps:
 //!
 //! * [`config`] — `router bgp bmp target <name> { … }`, staged by the
 //!   callbacks and applied at `CommitEnd`.
@@ -16,9 +16,11 @@
 //!   the cursor of its initial dump.
 //! * [`update`] — the UPDATE of a Route Monitoring message, made from a row
 //!   of the RIB.
+//! * [`stats`] — the Statistics Reports (RFC 7854 §4.8), sent every
+//!   `stats-interval`.
 //! * [`show`] — `show bgp bmp`.
 //!
-//! The Adj-RIBs-Out and Statistics Reports are not sent yet.
+//! The Adj-RIBs-Out are not sent yet.
 //!
 //! [`Bmp`] is what the BGP task itself holds. With no target configured it
 //! is empty and every tap is one `is_active()` that says no.
@@ -29,6 +31,7 @@ pub mod event;
 pub mod loc_rib;
 pub mod open_log;
 pub mod show;
+pub mod stats;
 pub mod target;
 pub mod update;
 
@@ -51,8 +54,9 @@ use crate::bgp_bmp_trace;
 use adj_rib_in::{DumpPeer, Received, ReceivedLog};
 pub use config::{BmpFamily, BmpTargetConfig, BmpView};
 use event::NeighborRib;
-pub use event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, DownCause, PeerFamilies};
+pub use event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, DownCause, PeerFamilies, StatsDue};
 pub use loc_rib::LocRibIdentity;
+use stats::{StatsGather, WorkerCount};
 use target::{DumpJob, TargetHandle};
 
 /// How long a dump that found every queue half full waits before it looks
@@ -79,6 +83,9 @@ pub struct Bmp {
     /// is in, one for each time a target is first shown what was
     /// received of IPv4 ([`Self::received_run_starts`]).
     received_run: u32,
+    /// The name of the last round of Statistics Reports the shard
+    /// workers were asked for ([`Self::stats_gather`]).
+    stats_round: u64,
     /// Wakes the BGP task for the next chunk of an initial dump
     /// ([`Self::dump_tick`]). The task polls [`Self::tick_rx`].
     tick_tx: UnboundedSender<()>,
@@ -98,6 +105,7 @@ impl Default for Bmp {
             peers: BTreeMap::new(),
             epoch: 0,
             received_run: 0,
+            stats_round: 0,
             tick_tx,
             tick_rx,
             tick_armed: false,
@@ -166,12 +174,16 @@ impl Bmp {
     /// is who the Loc-RIB's peer is to say it is, if the session that
     /// opened is shown a Loc-RIB; `None` leaves that to the next
     /// [`Self::loc_rib_upkeep`] that is told.
+    ///
+    /// Returns the round of Statistics Reports the notice asks for, if
+    /// it asks for one: the numbers are the caller's to read
+    /// ([`Self::stats_report`]).
     pub fn notice(
         &mut self,
         notice: BmpNotice,
         tracing: &BgpTracing,
         identity: Option<LocRibIdentity>,
-    ) {
+    ) -> Option<StatsDue> {
         match notice {
             BmpNotice::Up {
                 target,
@@ -179,9 +191,7 @@ impl Bmp {
                 session,
                 tx,
             } => {
-                let Some(handle) = self.targets.get_mut(&target).filter(|t| t.id == id) else {
-                    return;
-                };
+                let handle = self.targets.get_mut(&target).filter(|t| t.id == id)?;
                 bgp_bmp_trace!(
                     tracing,
                     bmp_target = %target,
@@ -214,9 +224,7 @@ impl Bmp {
                 session,
                 reason,
             } => {
-                let Some(handle) = self.targets.get_mut(&target).filter(|t| t.id == id) else {
-                    return;
-                };
+                let handle = self.targets.get_mut(&target).filter(|t| t.id == id)?;
                 bgp_bmp_trace!(
                     tracing,
                     bmp_target = %target,
@@ -225,6 +233,125 @@ impl Bmp {
                 );
                 handle.detach(session);
             }
+            BmpNotice::StatsDue {
+                target,
+                id,
+                session,
+            } => {
+                return self
+                    .targets
+                    .get(&target)
+                    .is_some_and(|t| t.id == id)
+                    .then_some(StatsDue { id, session });
+            }
+        }
+        None
+    }
+
+    fn target_by_id(&mut self, id: u64) -> Option<(&String, &mut TargetHandle)> {
+        self.targets.iter_mut().find(|(_, target)| target.id == id)
+    }
+
+    /// The neighbors whose IPv4 unicast routes come with path
+    /// identifiers: a shard worker counts their paths, not their
+    /// prefixes ([`stats::rows`]).
+    pub fn add_path_v4(&self) -> Vec<usize> {
+        self.peers
+            .iter()
+            .filter(|(_, up)| up.families.add_path(BmpFamily::Ipv4) == Some(true))
+            .map(|(ident, _)| *ident)
+            .collect()
+    }
+
+    /// The round `due` is to wait for `workers` shard workers, which
+    /// hold the IPv4 unicast Adj-RIBs-In. Returns the name to ask them
+    /// under; `None` when the round is not to be made: the session is
+    /// over, or still waits for the round before.
+    pub fn stats_gather(&mut self, due: StatsDue, workers: usize) -> Option<u64> {
+        let round = self.stats_round.wrapping_add(1);
+        let (_, target) = self.target_by_id(due.id)?;
+        if !target.stats_begin(due.session, round, workers) {
+            return None;
+        }
+        self.stats_round = round;
+        Some(round)
+    }
+
+    /// A shard worker answers for the round `round`. When it is the last
+    /// of a round a session still waits for: that round, and what the
+    /// workers counted.
+    pub fn stats_answer(
+        &mut self,
+        round: u64,
+        counts: Vec<WorkerCount>,
+    ) -> Option<(StatsDue, StatsGather)> {
+        // One answer is for one round, and a round is one session's; the
+        // other targets pass it on.
+        let mut counts = Some(counts);
+        self.targets.values_mut().find_map(|target| {
+            if !target.stats_waits_for(round) {
+                return None;
+            }
+            let (session, gather) = target.stats_answer(round, counts.take()?)?;
+            let due = StatsDue {
+                id: target.id,
+                session,
+            };
+            Some((due, gather))
+        })
+    }
+
+    /// Queue the round `due`: a Statistics Report for every neighbor the
+    /// session was told of, then one for the Loc-RIB if it is shown one.
+    ///
+    /// `neighbor` gives what is said of a neighbor, by its ident and the
+    /// epoch of its Peer Up; `None` leaves that neighbor out of this
+    /// round. `shard` holds the Loc-RIB's tables.
+    ///
+    /// The round is sent whole or not at all: when the session's queue
+    /// has no room for it ([`TargetHandle::stats_room`]) it is counted
+    /// as skipped, and the station hears the same from the next.
+    pub fn stats_report(
+        &mut self,
+        due: StatsDue,
+        shard: &BgpShard,
+        mut neighbor: impl FnMut(usize, u32) -> Option<Vec<bmp_packet::Stat>>,
+    ) {
+        let peers = &self.peers;
+        let Some((name, target)) = self
+            .targets
+            .iter_mut()
+            .find(|(_, target)| target.id == due.id && target.session() == Some(due.session))
+        else {
+            return;
+        };
+        let time = SystemTime::now();
+        let mut round: Vec<BmpEvent> = peers
+            .iter()
+            .filter_map(|(ident, up)| {
+                let stats = neighbor(*ident, up.epoch)?;
+                Some(BmpEvent::Stats {
+                    peer: up.id,
+                    epoch: up.epoch,
+                    time,
+                    stats,
+                })
+            })
+            .collect();
+        if let Some(loc_rib) = target.loc_rib() {
+            round.push(BmpEvent::Stats {
+                peer: BmpPeerId::LocRib,
+                epoch: loc_rib.up.epoch,
+                time,
+                stats: stats::loc_rib(shard, &loc_rib.families),
+            });
+        }
+        if round.len() > target.stats_room() {
+            target.stats_skipped += 1;
+            return;
+        }
+        for event in round {
+            target.feed(name, event);
         }
     }
 

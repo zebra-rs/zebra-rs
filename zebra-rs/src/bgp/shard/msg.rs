@@ -309,6 +309,14 @@ pub enum ShardMsg {
         max: usize,
     },
 
+    /// BMP: a round of Statistics Reports asks how many routes this
+    /// shard holds of each neighbor's IPv4 unicast Adj-RIB-In. `add_path`
+    /// are the neighbors that send path identifiers, whose paths are
+    /// counted and not their prefixes. Answered with
+    /// [`ShardOut::BmpStatsV4`] among the shard's results, once by every
+    /// shard: the round waits for all of them.
+    BmpStatsV4 { round: u64, add_path: Vec<usize> },
+
     /// Tear the shard task down; its event loop exits on the next
     /// iteration. Used at daemon shutdown.
     Shutdown,
@@ -605,6 +613,15 @@ pub enum ShardOut {
         ident: usize,
         rows: Vec<(ipnet::Ipv4Net, Vec<BgpRib>)>,
         done: bool,
+    },
+
+    /// Answer to a [`ShardMsg::BmpStatsV4`]: for every neighbor the
+    /// shard was told a Peer Up of ([`ShardMsg::BmpPeer`]), that Peer
+    /// Up and the routes of the neighbor's IPv4 unicast Adj-RIB-In the
+    /// shard holds — zero of a neighbor that has sent it none.
+    BmpStatsV4 {
+        round: u64,
+        counts: Vec<crate::bgp::bmp::stats::WorkerCount>,
     },
 }
 

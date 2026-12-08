@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use bmp_packet::{
-    BmpMessage, Initiation, InitiationTlv, PeerFlags, PerPeerHeader, RouteMonitoring, Termination,
-    TerminationReason, TerminationTlv,
+    BmpMessage, Initiation, InitiationTlv, PeerFlags, PerPeerHeader, RouteMonitoring,
+    StatisticsReport, Termination, TerminationReason, TerminationTlv,
 };
 use bytes::BytesMut;
 use ipnet::{IpNet, Ipv4Net};
@@ -41,6 +41,7 @@ use super::adj_rib_in::{AdjInDump, DumpPeer, DumpStep};
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
 use super::event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute, NeighborRib};
 use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity};
+use super::stats::{StatsGather, WorkerCount};
 use super::update;
 
 /// Events a session's queue holds before the station counts as not keeping
@@ -219,6 +220,8 @@ struct Feed {
     adj_in: Option<AdjInDump>,
     /// Routes that dump sent, kept for `show` after it is complete.
     adj_in_dumped: u64,
+    /// A round of Statistics Reports that waits for the shard workers.
+    stats: Option<StatsGather>,
     /// The most events the queue has held at once.
     peak: usize,
 }
@@ -263,6 +266,8 @@ pub struct TargetHandle {
     pub shared: Arc<TargetShared>,
     /// Sessions ended because their queue was full.
     pub overruns: u64,
+    /// Rounds of Statistics Reports that were due and not sent.
+    pub stats_skipped: u64,
     ctl_tx: UnboundedSender<TargetCtl>,
     /// `None` only after [`Self::stop`]. Dropping it aborts the task.
     task: Option<Task<()>>,
@@ -312,6 +317,7 @@ impl TargetHandle {
             config,
             shared,
             overruns: 0,
+            stats_skipped: 0,
             ctl_tx,
             task: Some(Task::spawn(task.run())),
             feed: None,
@@ -355,6 +361,7 @@ impl TargetHandle {
             loc_rib: None,
             adj_in: None,
             adj_in_dumped: 0,
+            stats: None,
             peak: 0,
         });
     }
@@ -428,6 +435,58 @@ impl TargetHandle {
             let queued = f.tx.max_capacity() - f.tx.capacity();
             (f.tx.max_capacity() / 2).saturating_sub(queued)
         })
+    }
+
+    /// How many Statistics Reports a round may queue now: half of what
+    /// is free. A round is sent whole or not at all, and never fills the
+    /// queue: what changes in the RIBs cannot wait, and a report can — the
+    /// next round says as much.
+    pub fn stats_room(&self) -> usize {
+        self.feed.as_ref().map_or(0, |f| f.tx.capacity() / 2)
+    }
+
+    /// A round of Statistics Reports on `session` is to wait for the
+    /// answers of `workers` shard workers, under the name `round`. Not
+    /// if that session is not the one being fed, or if a round of it
+    /// still waits: says whether the workers are to be asked.
+    pub fn stats_begin(&mut self, session: u64, round: u64, workers: usize) -> bool {
+        match self.feed.as_mut().filter(|feed| feed.session == session) {
+            Some(feed) if feed.stats.is_none() => {
+                feed.stats = Some(StatsGather::new(round, workers));
+                true
+            }
+            Some(_) => {
+                self.stats_skipped += 1;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Whether the session waits for the shard workers' answers to the
+    /// round `round`.
+    pub fn stats_waits_for(&self, round: u64) -> bool {
+        self.feed
+            .as_ref()
+            .and_then(|feed| feed.stats.as_ref())
+            .is_some_and(|gather| gather.round == round)
+    }
+
+    /// A shard worker answers for the round `round`. When it is the
+    /// round this session waits for and the worker is the last to
+    /// answer: the session, and what was gathered.
+    pub fn stats_answer(
+        &mut self,
+        round: u64,
+        counts: Vec<WorkerCount>,
+    ) -> Option<(u64, StatsGather)> {
+        let feed = self.feed.as_mut()?;
+        let gather = feed.stats.as_mut().filter(|gather| gather.round == round)?;
+        if !gather.answer(counts) {
+            return None;
+        }
+        let session = feed.session;
+        feed.stats.take().map(|gather| (session, gather))
     }
 
     /// The Loc-RIB as the session is fed it, if it is.
@@ -1112,6 +1171,10 @@ impl TargetTask {
         // that arrives there is only nothing more to take.
         let mut fed = true;
         let mut announced = Announced::default();
+        // When the next round of Statistics Reports is due: one
+        // `stats-interval` after the session opened, after the last
+        // round, or after the interval was changed.
+        let mut stats_at = self.stats_at();
         let end = loop {
             tokio::select! {
                 biased;
@@ -1119,9 +1182,13 @@ impl TargetTask {
                     None | Some(TargetCtl::Stop) => break SessionEnd::Stopped,
                     Some(TargetCtl::Reconfig(config)) => {
                         let restart = self.config.session_changed(&config);
+                        let retimed = self.config.stats_interval != config.stats_interval;
                         self.config = config;
                         if restart {
                             break SessionEnd::Reconfigured;
+                        }
+                        if retimed {
+                            stats_at = self.stats_at();
                         }
                     }
                     Some(TargetCtl::SysInfo(sys)) => {
@@ -1143,6 +1210,19 @@ impl TargetTask {
                     Ok(_) => {}
                     Err(e) => break SessionEnd::Io(e),
                 },
+                () = due(stats_at), if stats_at.is_some() => {
+                    stats_at = self.stats_at();
+                    // The BGP task holds the numbers. If it is too busy
+                    // to be asked, this round is not made: the session
+                    // is not held up for it, and the next round is as
+                    // good.
+                    let ask = BmpNotice::StatsDue {
+                        target: self.name.clone(),
+                        id: self.id,
+                        session,
+                    };
+                    let _ = self.bgp_tx.try_send(Message::Bmp(ask));
+                }
                 event = rx.recv(), if fed && out.len() < OUT_HIGH => match event {
                     Some(event) => self.encode(event, &mut announced, &mut out),
                     None => fed = false,
@@ -1197,6 +1277,14 @@ impl TargetTask {
         self.shared.count(message);
     }
 
+    /// When the next round of Statistics Reports is due, counted from
+    /// now. `None`: none are sent.
+    fn stats_at(&self) -> Option<tokio::time::Instant> {
+        self.config
+            .stats_interval()
+            .map(|every| tokio::time::Instant::now() + every)
+    }
+
     fn encode(&self, event: BmpEvent, announced: &mut Announced, out: &mut BytesMut) {
         let message = match event {
             BmpEvent::PeerUp(up) => {
@@ -1237,8 +1325,28 @@ impl TargetTask {
                 };
                 BmpMessage::RouteMonitoring(RouteMonitoring { peer, update })
             }
+            BmpEvent::Stats {
+                peer,
+                epoch,
+                time,
+                stats,
+            } => {
+                let Some(peer) = announced.header(peer, epoch, false, Some(time)) else {
+                    return;
+                };
+                BmpMessage::StatisticsReport(StatisticsReport { peer, stats })
+            }
         };
         self.emit(&message, out);
+    }
+}
+
+/// Wait until `at`. With no time to wait for, forever: the caller does
+/// not wait then.
+async fn due(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
