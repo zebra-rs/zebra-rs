@@ -34,7 +34,8 @@ router bgp {
 ```
 
 > **What is sent today.** The session itself, the neighbors' sessions,
-> of IPv4 and IPv6 unicast and [labeled unicast](#labeled-unicast) the
+> of IPv4 and IPv6 unicast, [labeled unicast](#labeled-unicast) and
+> [VPN](#vpn-ipv4-and-vpn-ipv6) the
 > Adj-RIBs-In — before and after inbound policy — and the Loc-RIB, and
 > counters and table sizes at an interval: Initiation, Termination, Peer
 > Up, Peer Down, Route Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
@@ -61,7 +62,7 @@ that is slow or down does not hold up another.
 | `min-retry <1-3600>` | 30 | Seconds before the first new attempt after a failure. |
 | `max-retry <1-86400>` | 720 | The longest wait between attempts, in seconds. |
 | `stats-interval <0-86400>` | 0 | Seconds between [Statistics Reports](#statistics-reports). 0 sends none. |
-| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
+| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6\|vpnv4\|vpnv6>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
 | `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
 | `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
 | `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
@@ -303,6 +304,106 @@ monitored, in the OPEN nobody sent.
 Labeled routes are held by BGP's main task at every `router bgp shards`
 count, and are sent from there. A [VRF](#vrfs) has no labeled unicast.
 
+## VPN-IPv4 and VPN-IPv6
+
+`afi-safi vpnv4` and `afi-safi vpnv6` show a station the VPN routes
+(SAFI 128, RFC 4364 and RFC 4659) of the RIBs named under them: what
+`show bgp vpnv4` and `show bgp vpnv6` list.
+
+```
+router bgp {
+  bmp {
+    target collector1 {
+      address 192.0.2.10;
+      port 5000;
+      afi-safi vpnv4 {
+        adj-rib-in-pre;
+        adj-rib-in-post;
+        loc-rib;
+      }
+      afi-safi vpnv6 {
+        loc-rib;
+      }
+    }
+  }
+}
+```
+
+A VPN route is **a prefix under a route distinguisher**. The same prefix
+under two distinguishers is two routes, and neither is the unicast route
+of that prefix. The routes of every distinguisher are one family to a
+station: it is sent them one distinguisher after another, and the family
+is closed by one End-of-RIB.
+
+**How a route is sent.** As a neighbor would send it: the prefix is in
+MP_REACH_NLRI of SAFI 128 with its label and its route distinguisher in
+front of it (RFC 4364 section 4.3.4), and the next hop is in the same
+attribute, behind a distinguisher of zero. The route targets are among
+the route's extended communities. A route with a path identifier
+(ADD-PATH) has it there too, as the OPENs of the neighbor's Peer Up say.
+
+The distinguisher of a VPN route is in the route. The one in the
+per-peer header names the instance the RIB belongs to — zero, for the
+default instance — and says nothing of the routes.
+
+**Which routes.**
+
+- In the **Adj-RIBs-In**, what a neighbor sent of the family, and what
+  inbound policy left of that.
+- In the **Loc-RIB**, the path selected for each prefix of each
+  distinguisher, as `show bgp vpnv4` marks it with `>`: a route learned
+  from another PE, and a route **a VRF of the router exports**, under
+  the VRF's `rd`. An exported route is no neighbor's, so the Loc-RIB is
+  the one place a station sees it.
+
+**Which label.**
+
+- In the **Adj-RIBs-In**, the label the neighbor sent. Policy does not
+  change it.
+- In the **Loc-RIB**, the label of the selected path. For a route
+  learned from another PE that is the label the PE bound: the one the
+  router puts on a packet it sends there. For a route a VRF exports it
+  is the VRF's label: the one a neighbor is sent.
+- A route exported by a VRF with `encapsulation srv6` has no label. Its
+  label field is 0, as in the UPDATE the router sends its neighbors, and
+  the SID is in the route's Prefix-SID attribute.
+- The label the router binds itself when it passes a VPN route on with
+  itself as next hop (Inter-AS option B) is not in either RIB. It
+  belongs to what the router sends its neighbors.
+
+A route whose label or next hop changes and nothing else is sent again,
+as an announcement.
+
+**A withdrawal** names the distinguisher and the prefix, and no label:
+the label field is `0x800000`, as RFC 8277 section 2.4 has it.
+
+**The next hop** is the one the route came with. A VPN-IPv4 route that
+came with an IPv6 next hop keeps it (RFC 8950), and a VPN-IPv6 route
+learned with an IPv4 next hop has it IPv4-mapped (`::ffff:192.0.2.1`).
+A route a VRF exports has the next hop the router holds for it: the
+router's identifier for VPN-IPv4 and `::` for VPN-IPv6 — the address a
+neighbor is told is written when the route is sent to it — or the
+address of the locator, where the VRF has `encapsulation srv6`.
+
+**The Loc-RIB's Peer Up** lists the VPN families among the ones
+monitored, in the OPEN nobody sent, and with `vpnv4` that a VPN-IPv4
+route may have an IPv6 next hop.
+
+**VRFs.** A [VRF](#vrfs) has no VPN family: the VPN table is the default
+instance's. What a VRF exports is there, under the VRF's distinguisher,
+whether or not the VRF itself reports to the target. What a VRF imports
+from a VPN route is in [the VRF's own Loc-RIB](#the-loc-rib-of-a-vrf),
+as a unicast route. A target shown both — `afi-safi vpnv4 { loc-rib; }`
+and `afi-safi ipv4 { loc-rib; }`, with the VRF naming the target — is
+sent the two ends of an import: the VPN route with its distinguisher,
+label and PE, and the route the VRF made of it.
+
+**Statistics Reports** count a VPN family as any other: a route is a
+prefix under a distinguisher.
+
+VPN routes are held by BGP's main task at every `router bgp shards`
+count, and are sent from there.
+
 ## Statistics Reports
 
 `stats-interval <seconds>` sends the station numbers, every interval: a
@@ -507,9 +608,10 @@ ipv4` and `ipv6` show, the path marked `>` for each prefix: what its
 neighbors sent and policy accepted, what it imports — from a VPN route
 or from another VRF — and what it redistributes or originates.
 
-A VRF has no [labeled unicast](#labeled-unicast). Where the target is
-shown the Loc-RIB of `label-v4` or `label-v6`, a VRF's Loc-RIB is
-announced with the unicast families alone, and a target that is shown
+A VRF has no [labeled unicast](#labeled-unicast) and no
+[VPN family](#vpn-ipv4-and-vpn-ipv6). Where the target is shown the
+Loc-RIB of `label-v4`, `label-v6`, `vpnv4` or `vpnv6`, a VRF's Loc-RIB
+is announced with the unicast families alone, and a target that is shown
 no unicast Loc-RIB is not sent a VRF's at all.
 
 Each is a peer of its own, of **peer type 3** like the default
@@ -532,7 +634,8 @@ the VRF's own:
   table with that next hop (`::` for IPv6), as `show bgp vrf` has it,
   where the default instance says `0.0.0.0`. Of an imported route, the
   PE it came from, the route distinguisher and the label are in the VPN
-  table, which is not sent.
+  table, which a target is sent [when it is shown
+  that](#vpn-ipv4-and-vpn-ipv6).
 - **A name of more than 255 octets is not sent.** RFC 9069 has no room
   for it. The Peer Up then has no table name, and the distinguisher
   alone says whose table it is.
@@ -685,6 +788,7 @@ or not tracing is on. See [Conditional Tracing](ch-02-10-bgp-tracing.md).
 | `bmp monitor ipv4 unicast post-policy` | `afi-safi ipv4 { adj-rib-in-post; }` |
 | `bmp monitor ipv4 unicast loc-rib` | `afi-safi ipv4 { loc-rib; }` |
 | `bmp monitor ipv6 unicast …` | the same under `afi-safi ipv6` |
+| `bmp monitor ipv4 vpn …`, `bmp monitor ipv6 vpn …` | the same under `afi-safi vpnv4`, `afi-safi vpnv6` |
 | `bmp stats interval MS` | `stats-interval <seconds>` |
 | `bmp targets` under `router bgp AS vrf NAME`, `bmp import-vrf-view NAME` | `bmp target NAME` under `router bgp vrf NAME`, naming a target of the default instance: one session carries the default instance and the VRFs |
 | `bmp mirror`, `bmp listener` | not yet |
