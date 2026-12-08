@@ -278,9 +278,27 @@ role and will fail with `PermissionDenied` otherwise:
 | Action | Path |
 |---|---|
 | `vtyctl apply` (push config) | Apply RPC |
-| `vtyctl clear` (operational reset) | Clear RPC |
+| `vtyctl clear` (operational reset) | DoExec RPC (mode=configure, line=the clear command) |
 | Entering `configure` mode | DoExec RPC (mode=exec, line=`configure`) |
 | Any command inside configure mode | DoExec RPC (mode=configure) |
+| A clear given as parsed paths | Clear RPC |
+
+`vtyctl clear '<command>'` sends the command as one request, the line
+in configure mode, which is where the `clear` commands are and what the
+vty sends when the line is typed there. The daemon acts on it once. A
+line the daemon does not have clears nothing: `vtyctl clear` says
+`command rejected` and ends with status 1.
+
+```
+$ vtyctl clear 'clear ospf neighbor 10.0.0.2'
+$ vtyctl clear 'clear ospf neighbor 10.0.0.300'
+vtyctl clear: command rejected: NoMatch
+```
+
+Up to v26.12.2 `vtyctl clear` sent a Clear RPC behind the line, so
+that every clear reached the daemon twice. A line the daemon refused
+went on as the part of it that had parsed, with status 0: the second
+command above reset every OSPF adjacency. The vty was not affected.
 
 Three ways to acquire Admin:
 

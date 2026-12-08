@@ -1326,6 +1326,46 @@ async fn run_exec_command(world: &mut World, command: String, namespace: String)
     println!("✓ Ran '{}' in namespace {}", command, scoped);
 }
 
+/// `vtyctl clear` must refuse a line the daemon does not have: it ends
+/// with a non-zero status and says `reason`. Such a line clears nothing,
+/// which this step does not show: assert it on what the line would have
+/// cleared, after something that takes longer than the clear would.
+#[then(expr = "running {string} in namespace {string} should be rejected with {string}")]
+async fn run_exec_command_rejected(
+    world: &mut World,
+    command: String,
+    namespace: String,
+    reason: String,
+) {
+    let scoped = world.ns(&namespace);
+    match netns::exec_in_netns(&scoped, "vtyctl", &["clear", &command]).await {
+        Ok(stdout) => panic!(
+            "vtyctl clear should have refused '{}' in namespace {} with '{}', and took it: {}",
+            command,
+            scoped,
+            reason,
+            stdout.trim()
+        ),
+        Err(e) => {
+            let said = e.to_string();
+            assert!(
+                said.contains(&reason),
+                "vtyctl clear should have refused '{}' in namespace {} with '{}', got: {}",
+                command,
+                scoped,
+                reason,
+                said.trim()
+            );
+            println!(
+                "✓ Refused '{}' in namespace {} ({})",
+                command,
+                scoped,
+                said.trim()
+            );
+        }
+    }
+}
+
 /// Run an arbitrary shell command (split on whitespace into argv) inside
 /// a namespace via `sudo ip netns exec`. Unlike `I run …` (which targets
 /// the vtyctl `clear` surface), this reaches the real `ip`/`bridge`
