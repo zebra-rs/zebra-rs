@@ -497,15 +497,47 @@ pub(crate) async fn fib_summary(endpoint: &str) -> Option<pb::FibSummary> {
 /// `GetStats`, 2 s budget). Used by the engine supervisor (`crate::cradle`)
 /// for the adopt-if-running check and adopted-instance liveness.
 pub(crate) async fn probe_endpoint(endpoint: &str) -> bool {
+    probe_engine(endpoint).await.is_some()
+}
+
+/// The `GetStats` entry an engine reports its instance id in: its start
+/// time in nanoseconds since the Unix epoch, carried in `packets`. The VPP
+/// plugin reports it; the eBPF cradle daemon does not.
+const ENGINE_START_TIME: &str = "engine_start_time";
+
+/// An engine that answered a probe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EngineProbe {
+    /// Its instance id, when it reports one. Opaque — only compared: a
+    /// different value on the next probe is another instance, so the engine
+    /// restarted in between.
+    pub(crate) instance: Option<u64>,
+}
+
+impl EngineProbe {
+    fn from_stats(entries: &[pb::StatEntry]) -> Self {
+        Self {
+            instance: entries
+                .iter()
+                .find(|e| e.name == ENGINE_START_TIME)
+                .map(|e| e.packets),
+        }
+    }
+}
+
+/// [`probe_endpoint`], also reading the engine's instance id — `None` when
+/// nothing answers. Used by the external-engine probe loop
+/// (`crate::cradle::supervisor`) to notice a restart between two probes.
+pub(crate) async fn probe_engine(endpoint: &str) -> Option<EngineProbe> {
     let attempt = async {
         let mut client = connect_cradle(endpoint).await?;
-        client.get_stats(pb::StatsRequest::default()).await?;
-        anyhow::Ok(())
+        let stats = client.get_stats(pb::StatsRequest::default()).await?;
+        anyhow::Ok(EngineProbe::from_stats(&stats.into_inner().entries))
     };
-    matches!(
-        tokio::time::timeout(std::time::Duration::from_secs(2), attempt).await,
-        Ok(Ok(()))
-    )
+    tokio::time::timeout(std::time::Duration::from_secs(2), attempt)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
 }
 
 impl CradleFib {
@@ -3152,5 +3184,30 @@ mod slot_replay_tests {
             slot_replay(&m, SlotFamily::Srv6),
             vec![SlotOp::EtreeRootOnly(sid), SlotOp::Srv6Slot(300, sid)]
         );
+    }
+}
+
+#[cfg(test)]
+mod engine_probe_tests {
+    use super::*;
+
+    fn stat(name: &str, packets: u64) -> pb::StatEntry {
+        pb::StatEntry {
+            name: name.to_string(),
+            packets,
+        }
+    }
+
+    /// The instance id is the `engine_start_time` entry's value; an engine
+    /// that reports only packet counters (the eBPF cradle daemon) has none.
+    #[test]
+    fn the_instance_id_is_the_engine_start_time_entry() {
+        let vpp = [stat("rx", 7), stat("engine_start_time", 1_765_000_000_000)];
+        assert_eq!(
+            EngineProbe::from_stats(&vpp).instance,
+            Some(1_765_000_000_000)
+        );
+        assert_eq!(EngineProbe::from_stats(&[stat("rx", 7)]).instance, None);
+        assert_eq!(EngineProbe::from_stats(&[]).instance, None);
     }
 }

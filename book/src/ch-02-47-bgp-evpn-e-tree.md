@@ -103,9 +103,11 @@ MAC move, so the MAC Mobility sequence number stays the same.
 cradle never switches a leaf as a root. The cradle supervisor sends a port's
 role to the engine before it attaches the port, and leaves a leaf unattached
 until the engine has acknowledged the role. A managed engine that restarts
-gets every role back before its ports. zebra-rs does not see an external
-engine (`system cradle enabled`) restart, and a port that an external engine
-attaches itself gets its role when zebra-rs sends it.
+gets every role back before its ports. So does an external engine (`system
+cradle enabled`) once zebra-rs sees that it restarted: it probes the engine
+every second, and misses a quicker restart unless the engine reports an
+instance id (see [Lifecycle](ch-16-00-ebpf.md#lifecycle)). A port that an
+external engine attaches itself gets its role when zebra-rs sends it.
 
 A port cradle has not attached is switched by the Linux bridge, which knows
 no roles. That covers a leaf whose role the engine has not acknowledged
