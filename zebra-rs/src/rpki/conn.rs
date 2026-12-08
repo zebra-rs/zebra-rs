@@ -26,6 +26,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::bgp::auth::{self, ResolvedAoKey};
 use crate::context::ProtoContext;
+use crate::rib::api::VrfHold;
 use crate::rib::client::RibClient;
 
 /// How long a connection attempt may take. Left to itself, TCP gives up
@@ -105,6 +106,11 @@ pub enum ConnCmd {
     Send(Packet),
     /// Send this, then close.
     Close(Packet),
+    /// Keep this until the socket is closed, and drop it then. The
+    /// connection's VRF is about to be deleted, and its device stays
+    /// while this is held: the close that follows still reaches the
+    /// cache.
+    Hold(VrfHold),
 }
 
 /// Where a connection's events go, each under the connection's number.
@@ -337,12 +343,39 @@ async fn run(
     events: Events,
     mut cmds: UnboundedReceiver<ConnCmd>,
 ) {
-    let connected = tokio::select! {
-        biased;
-        // Given up before it opened. Nothing is sent to a connection
-        // that has not reported itself open.
-        _ = cmds.recv() => return,
-        connected = connect(&ctx, &dial) => connected,
+    // What was given to keep until the socket is closed. `serve` owns
+    // the socket: when it has returned the socket is closed, and only
+    // then is this let go.
+    let mut held = Vec::new();
+    serve(id, ctx, dial, events, &mut cmds, &mut held).await;
+    drop(held);
+}
+
+/// The connection, from its opening to its end. It is over, and its
+/// socket closed, when this returns.
+async fn serve(
+    id: u64,
+    ctx: ProtoContext,
+    dial: Dial,
+    events: Events,
+    cmds: &mut UnboundedReceiver<ConnCmd>,
+    held: &mut Vec<VrfHold>,
+) {
+    let connected = {
+        let connecting = connect(&ctx, &dial);
+        tokio::pin!(connecting);
+        loop {
+            tokio::select! {
+                biased;
+                cmd = cmds.recv() => match cmd {
+                    Some(ConnCmd::Hold(hold)) => held.push(hold),
+                    // Given up before it opened. Nothing is sent to a
+                    // connection that has not reported itself open.
+                    _ => return,
+                },
+                connected = &mut connecting => break connected,
+            }
+        }
     };
     let stream = match connected {
         Ok(stream) => stream,
@@ -371,6 +404,7 @@ async fn run(
                         break format!("write failed: {e}");
                     }
                 }
+                Some(ConnCmd::Hold(hold)) => held.push(hold),
                 Some(ConnCmd::Close(packet)) => {
                     // Best effort: the session is over either way. The
                     // read side is drained for a moment, so that the
@@ -552,6 +586,56 @@ mod tests {
         // Nothing was read after the bad PDU, and the task says nothing
         // of a close it was told to make.
         assert!(in_time(rx.recv()).await.is_none());
+    }
+
+    /// A hold on the connection's VRF is kept for as long as the socket
+    /// is open, and let go when it is closed: the cache has been told
+    /// by the time the VRF's device may go.
+    #[tokio::test]
+    async fn a_hold_is_kept_until_the_socket_is_closed() {
+        let (mut cache, tx, mut rx) = pair().await;
+        let (hold, mut released) = crate::rib::api::vrf_hold();
+        tx.send(ConnCmd::Hold(hold)).unwrap();
+        // The connection goes on under it. What is sent after the hold
+        // has arrived: the hold was taken before.
+        let query = v1(Pdu::ResetQuery);
+        tx.send(ConnCmd::Send(query.clone())).unwrap();
+        let mut got = vec![0u8; bytes(&query).len()];
+        in_time(cache.read_exact(&mut got)).await.unwrap();
+        assert_eq!(got, bytes(&query));
+        assert!(!released.is_released());
+
+        drop(tx);
+        assert!(in_time(released.wait(Duration::from_secs(5))).await);
+        let mut rest = Vec::new();
+        in_time(cache.read_to_end(&mut rest)).await.unwrap();
+        assert!(rest.is_empty());
+        assert!(in_time(rx.recv()).await.is_none());
+    }
+
+    /// A hold given to a connection that is not open yet is kept as
+    /// well, and is not what gives the attempt up: it ends as it would
+    /// have, and the hold is let go then. The cache that does not
+    /// answer is one under a TCP-AO key the dial has not.
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_does_not_give_up_an_attempt() {
+        let Some(listener) = keyed_listener("secret", true) else {
+            return;
+        };
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let tx = tcp(parked_rib())(3, to(listener.local_addr().unwrap()), events);
+        let (hold, mut released) = crate::rib::api::vrf_hold();
+        tx.send(ConnCmd::Hold(hold)).unwrap();
+        // A second into the attempt the hold is the connection's.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(!released.is_released());
+        match rx.recv().await {
+            Some((3, ConnEvent::Lost(why))) => {
+                assert_eq!(why, "connect failed: no answer from the cache")
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(released.wait(Duration::from_secs(5)).await);
     }
 
     #[tokio::test]

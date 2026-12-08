@@ -935,9 +935,37 @@ bytes, enforce the fixed length of each type, and never panic on input.
   `RibRx::VrfAdd` and `VrfDel` say: the name, the table and the device.
   Everything else the RIB tells a subscriber is passed over. A VRF that
   comes back as another device has its connections made again. When a
-  VRF is deleted the router closes its connections in it; the cache
-  does not see that, since a socket bound to a device that is gone has
-  no way out, and learns of it by its own keepalive.
+  VRF is deleted the router closes its connections in it, and the cache
+  sees them closed. As PR 6 was merged it did not: the RIB told its
+  subscribers with `VrfDel`, after the device was gone, and a socket
+  bound to a device that is gone has no way out, so the cache held the
+  connection until its own keepalive found out. Mended after PR 6, in
+  the RIB and here: before it deletes a VRF the RIB sends
+  `RibRx::VrfGoing { name, hold }` to those `VrfDel` goes to, and
+  waits, for `VRF_RELEASE_WAIT` (200 ms) at most, until every `hold`
+  (`rib::api::VrfHold`) is dropped. A subscriber with nothing in the
+  VRF drops it with the message. The RPKI task takes the VRF as gone
+  from `VrfGoing` on, hands a clone of the hold to each connection in
+  it (`ConnCmd::Hold`) and closes them; a connection lets its hold go
+  when its socket is closed (`conn::run` around `conn::serve`). The
+  `VrfDel` that follows finds nothing left to do.
+  The announcement alone did not do it, as
+  `bgp_rpki_rtr_vrf.feature` showed: a commit that deletes a VRF
+  usually deletes its interfaces' bindings too, and the RIB took the
+  interface out of the VRF at the binding's line and looked at the
+  VRF's deletion when the commit ended. By then the VRF had no route
+  left for the close to take. The bindings of a commit are now kept
+  (`Rib::vrf_binds_staged`) and sent when the commit ends, after its
+  `VrfAdd` and `VrfDel`: the VRF is announced, and deleted, with its
+  interfaces in it, and the kernel releases them with the device.
+  **That moves every VRF binding to the end of its commit**, a bind to
+  a VRF that already exists included; a bind to a VRF of the same
+  commit was applied there before as well (it waited for the `VrfAdd`).
+  Not mended: a BGP instance in a VRF does not close its sessions when
+  the VRF is deleted, with or without the announcement; at daemon exit
+  the VRFs are deleted without it; and an interface taken out of a VRF
+  that stays strands the connections that went through it, as any lost
+  route does.
 * **The socket** (`conn::socket`) is made by
   `ProtoContext::for_vrf(rib, table_id, name)` or `default_table(rib)`
   with the task's own `RibClient`. Not `for_vrf_no_rib`, as §4.2 first

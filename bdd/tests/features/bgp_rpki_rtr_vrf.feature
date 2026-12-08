@@ -270,17 +270,27 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
 
   # The VRF is deleted, and h1 is in the global table again, through
   # which the caches answer. The caches are still configured in the VRF:
-  # they wait for it, and what they sent stays in use. The router closes
-  # its connections; the caches do not see it, since a connection made in
-  # a VRF has no way out once the VRF's device is gone.
+  # they wait for it, and what they sent stays in use.
+  #
+  # The router closes its connections in the VRF before the VRF's device
+  # goes, and each cache sees its connection closed. A connection closed
+  # after the device is gone has no way out to say so, and the cache
+  # would hold it until its own keepalive found out.
   Scenario: When the VRF is deleted its caches wait and their VRPs stay
     Given the test topology exists
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 recv v1 serial_query"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should not contain "conn=3 closed"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should not contain "conn=2 closed"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should not contain "conn=1 closed"
     When I apply config "z1-novrf.yaml" to namespace "z1"
     Then show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: idle (vrf mgmt not ready)"
     And show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: idle (vrf mgmt not ready)"
     And show command "show rpki cache rtr3" in namespace "z1" should eventually contain "State: idle (vrf mgmt not ready)"
     And show command "show rpki cache rtr1" in namespace "z1" should contain "Session ID: 7, serial: 1"
     And show command "show rpki" in namespace "z1" should contain "VRPs: 4 (IPv4 3, IPv6 1)"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 closed"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=2 closed"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should eventually contain "conn=1 closed"
     And command "ping -c 1 -W 2 10.0.10.10" in namespace "z1" should eventually contain "1 received"
     And I wait 3 seconds
     And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should not contain "conn=4"

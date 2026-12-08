@@ -1377,6 +1377,15 @@ pub struct Rib {
     /// when a missing interface or VRF master appears later, and clears
     /// the entry once the netlink call succeeds.
     pub pending_vrf_bind: BTreeMap<String, Option<String>>,
+    /// The VRF bindings of the commit that is being applied
+    /// (`set` / `delete interface X vrf`), in the order they came.
+    /// They are sent as `Message::LinkVrfBind` when the commit ends,
+    /// after its `VrfAdd` and `VrfDel`: a VRF deleted together with its
+    /// bindings still has its interfaces when it is announced as going
+    /// (`RibRx::VrfGoing`), so what a subscriber closes then can still
+    /// leave by them. Sent as they came, an interface would be out of
+    /// the VRF before the VRF's deletion was looked at.
+    pub vrf_binds_staged: Vec<(String, Option<String>)>,
     /// Operator intent for per-interface bridge binding, keyed by
     /// ifname. `Some(bridge)` = enslave; `None` = detach. Mirrors
     /// `pending_vrf_bind`: retried when either the interface or the
@@ -1693,6 +1702,7 @@ impl Rib {
             vrf_tables: BTreeMap::new(),
             vrf_id_alloc: VrfIdAllocator::new(),
             pending_vrf_bind: BTreeMap::new(),
+            vrf_binds_staged: Vec::new(),
             pending_bridge_bind: BTreeMap::new(),
             mtu_config: BTreeMap::new(),
             table: PrefixMap::new(),
@@ -4341,6 +4351,21 @@ impl Rib {
                     }
                     self.notify_locator_watchers(&lname);
                 }
+                // The subscribers are told while the VRF is whole: what
+                // they close now, their peers see closed. Once its routes
+                // and its device are gone a socket bound to it has no way
+                // out, and a neighbor or a cache is left to find out by
+                // its own timers. Nothing else of the RIB is done in the
+                // meantime; the wait is bounded.
+                if self.vrfs.contains_key(&name) {
+                    let released = self.api_vrf_going(&name);
+                    if !released.wait(crate::rib::api::VRF_RELEASE_WAIT).await {
+                        tracing::info!(
+                            "vrf_del: {name}: a subscriber still holds it after {:?}, going on",
+                            crate::rib::api::VRF_RELEASE_WAIT
+                        );
+                    }
+                }
                 let Some(vrf) = self.vrfs.remove(&name) else {
                     // Either never created, or a previous VrfAdd failed
                     // partway through. Nothing to undo locally; defer to
@@ -6265,6 +6290,10 @@ impl Rib {
                 self.vlan_config.commit(self.tx.clone());
                 self.vxlan_config.commit(self.tx.clone());
                 self.vrf_config.commit(self.tx.clone());
+                // After the VRFs: see `vrf_binds_staged`.
+                for (ifname, vrf) in self.vrf_binds_staged.drain(..) {
+                    let _ = self.tx.send(Message::LinkVrfBind { ifname, vrf });
+                }
                 self.link_config.commit(self.tx.clone());
                 self.static_v4.commit(self.tx.clone());
                 self.static_v6.commit(self.tx.clone());
@@ -10629,5 +10658,169 @@ mod sid_device_tests {
         rib.sid_interface_commit().await;
         assert_eq!(told(&mut early), ["sr0"]);
         assert_eq!(told(&mut late), ["rif0", "sr0"]);
+    }
+}
+
+#[cfg(test)]
+mod vrf_going_tests {
+    //! A VRF's deletion is announced before it is carried out
+    //! (`RibRx::VrfGoing`), and the RIB waits for its subscribers.
+    use super::*;
+    use crate::rib::api::RibRx;
+    use crate::rib::client::ProtoId;
+    use std::time::Duration;
+    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::time::Instant;
+
+    /// A VRF that is not in the kernel: nothing of the host is touched
+    /// when it goes.
+    const NAME: &str = "zz-ut-vrf-gone";
+
+    /// A VRF record as `Message::VrfAdd` leaves it.
+    fn vrf_record() -> crate::rib::vrf::Vrf {
+        crate::rib::vrf::Vrf {
+            name: NAME.to_string(),
+            table_id: 4_000_001,
+            ifindex: 0,
+            router_id: Ipv4Addr::UNSPECIFIED,
+            router_id_config: None,
+            mpls_ttl_propagate: None,
+            owned: false,
+            ipv4_import_rts: Default::default(),
+            ipv4_export_rts: Default::default(),
+            ipv6_import_rts: Default::default(),
+            ipv6_export_rts: Default::default(),
+            mup_import_rts: Default::default(),
+            mup_export_rts: Default::default(),
+        }
+    }
+
+    fn vrf_del() -> Message {
+        Message::VrfDel { name: NAME.into() }
+    }
+
+    /// The RIB says a VRF is going before it takes it apart, and waits
+    /// for its subscribers: `VrfDel` is sent after the last hold is
+    /// dropped, not before, and after 200 ms whatever is held.
+    #[tokio::test(start_paused = true)]
+    async fn a_vrf_is_announced_and_waited_for_before_it_is_deleted() {
+        let mut rib = Rib::new(false).expect("rib");
+        let (tx, mut rx) = unbounded_channel();
+        rib.client_registry
+            .register_with_id(ProtoId::from_raw(0), "rpki", tx, 0, false);
+
+        // A VRF that is not known is not announced, and not waited for.
+        let started = Instant::now();
+        rib.process_msg(vrf_del(), RT_TABLE_MAIN).await;
+        assert!(rx.try_recv().is_err());
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        // The subscriber keeps its hold for 50 ms. Until it lets go the
+        // RIB has sent nothing else.
+        rib.vrfs.insert(NAME.to_string(), vrf_record());
+        let subscriber = tokio::spawn(async move {
+            let going = rx.recv().await.expect("told");
+            assert!(matches!(&going, RibRx::VrfGoing { name, .. } if name == NAME));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(rx.try_recv().is_err(), "deleted under a hold");
+            drop(going);
+            let gone = rx.recv().await.expect("told");
+            assert_eq!(gone, RibRx::VrfDel { name: NAME.into() });
+            rx
+        });
+        let started = Instant::now();
+        rib.process_msg(vrf_del(), RT_TABLE_MAIN).await;
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+        assert!(!rib.vrfs.contains_key(NAME));
+        let mut rx = subscriber.await.unwrap();
+
+        // A subscriber that does not let go is waited for 200 ms, and
+        // the VRF goes all the same.
+        rib.vrfs.insert(NAME.to_string(), vrf_record());
+        let started = Instant::now();
+        rib.process_msg(vrf_del(), RT_TABLE_MAIN).await;
+        assert_eq!(started.elapsed(), Duration::from_millis(200));
+        assert!(!rib.vrfs.contains_key(NAME));
+        let going = rx.try_recv().expect("told");
+        assert!(matches!(&going, RibRx::VrfGoing { name, .. } if name == NAME));
+        assert_eq!(rx.try_recv(), Ok(RibRx::VrfDel { name: NAME.into() }));
+    }
+
+    /// The VRF bindings of a commit are looked at after its VRFs. A VRF
+    /// deleted together with its bindings is announced, and deleted,
+    /// while its interfaces are still in it; sent as the lines came,
+    /// the interface would be out of the VRF first, and what a
+    /// subscriber closes at the announcement would have no way out.
+    #[tokio::test]
+    async fn the_vrf_bindings_of_a_commit_follow_its_vrfs() {
+        use crate::config::{Args, ConfigOp, ConfigRequest};
+        use std::collections::VecDeque;
+        const IFNAME: &str = "zz-ut-if";
+        let args = |a: &[&str]| Args(a.iter().map(|s| s.to_string()).collect::<VecDeque<_>>());
+        let commit_end = || ConfigRequest::new(Vec::new(), ConfigOp::CommitEnd);
+        let sent = |rib: &mut Rib| -> Vec<Message> {
+            std::iter::from_fn(|| rib.rx.try_recv().ok()).collect()
+        };
+
+        // A commit that binds, with the VRF it binds to: the line sends
+        // nothing, and the binding follows the VRF when the commit ends.
+        let mut rib = Rib::new(false).expect("rib");
+        link_config_exec(
+            &mut rib,
+            "/interface/vrf".into(),
+            args(&[IFNAME, NAME]),
+            ConfigOp::Set,
+        )
+        .await
+        .unwrap();
+        assert!(sent(&mut rib).is_empty(), "at the line");
+        rib.vrf_config
+            .exec("/vrf".into(), args(&[NAME]), ConfigOp::Set)
+            .unwrap();
+        rib.process_cm_msg(commit_end()).await;
+        let got = sent(&mut rib);
+        assert!(
+            matches!(got.first(), Some(Message::VrfAdd { name }) if name == NAME),
+            "of {} sent",
+            got.len()
+        );
+        assert!(
+            matches!(
+                got.last(),
+                Some(Message::LinkVrfBind { ifname, vrf: Some(vrf) })
+                    if ifname == IFNAME && vrf == NAME
+            ),
+            "of {} sent",
+            got.len()
+        );
+
+        // A commit that deletes both, the binding's line first.
+        link_config_exec(
+            &mut rib,
+            "/interface/vrf".into(),
+            args(&[IFNAME, NAME]),
+            ConfigOp::Delete,
+        )
+        .await
+        .unwrap();
+        assert!(sent(&mut rib).is_empty(), "at the line");
+        rib.vrf_config
+            .exec("/vrf".into(), args(&[NAME]), ConfigOp::Delete)
+            .unwrap();
+        rib.process_cm_msg(commit_end()).await;
+        let got = sent(&mut rib);
+        assert!(
+            matches!(
+                got.as_slice(),
+                [Message::VrfDel { name }, Message::LinkVrfBind { ifname, vrf: None }]
+                    if name == NAME && ifname == IFNAME
+            ),
+            "of {} sent",
+            got.len()
+        );
+
+        // A commit that ends with no binding in it sends none again.
+        rib.process_cm_msg(commit_end()).await;
+        assert!(sent(&mut rib).is_empty());
     }
 }

@@ -106,6 +106,13 @@ interface, the enslavement fires when the bridge appears; if the bridge
 is later deleted, the kernel releases the port and zebra-rs re-applies
 the bind automatically when the bridge is re-created.
 
+A `vrf` binding takes effect when its commit ends, after the VRFs that
+commit creates and deletes. A VRF deleted together with its interfaces'
+bindings is therefore still whole when its deletion begins: zebra-rs
+first closes what it holds open in the VRF (the session to an RPKI
+cache there), so that the other end sees it closed, then deletes the
+VRF, and the kernel releases its interfaces.
+
 Remove the binding with the master name as the argument:
 
 ```
