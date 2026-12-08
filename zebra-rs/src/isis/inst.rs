@@ -6206,7 +6206,7 @@ mod interface_leave_tests {
     use crate::config::{Args, ConfigOp};
     use crate::isis::NeighborAddr4;
     use crate::isis::link::{
-        self, IsisLink, LinkConfig, LinkState, LinkTimer, LinkV4Addr, NetworkType,
+        self, DisStatus, IsisLink, LinkConfig, LinkState, LinkTimer, LinkV4Addr, NetworkType,
     };
     use crate::isis::lsp::PacketMessage;
     use crate::isis::neigh::Neighbor;
@@ -7597,6 +7597,484 @@ mod interface_leave_tests {
             Some(NfsmState::Up)
         );
         assert_eq!(held(&isis), (0, 0, 0));
+    }
+
+    /// `circuit-type` of the interface is set to `value`.
+    fn circuit_type(isis: &mut Isis, value: &str) {
+        let args = Args(VecDeque::from([NAME.to_string(), value.to_string()]));
+        link::config_circuit_type(isis, args, ConfigOp::Set).unwrap();
+    }
+
+    /// The circuit runs `level`, and its Hellos have started. What that
+    /// sent and queued is not looked at.
+    fn started_at(
+        isis: &mut Isis,
+        prx: &mut mpsc::UnboundedReceiver<PacketMessage>,
+        level: IsLevel,
+    ) {
+        let link = isis.links.get_mut(&IFINDEX).unwrap();
+        link.config.circuit_type = Some(level);
+        link.state.set_level(level);
+        isis.process_ifsm(IfsmEvent::Start, IFINDEX, None);
+        let _ = sent(prx);
+        let _ = queued(isis);
+    }
+
+    /// The circuit type of each point-to-point Hello given to the
+    /// interface to send.
+    fn hellos(prx: &mut mpsc::UnboundedReceiver<PacketMessage>) -> Vec<IsLevel> {
+        let mut types = Vec::new();
+        while let Ok(PacketMessage::Send(packet, ..)) = prx.try_recv() {
+            if let crate::isis::lsp::Packet::Packet(packet) = packet
+                && let IsisPdu::P2pHello(hello) = packet.pdu
+            {
+                types.push(hello.circuit_type);
+            }
+        }
+        types
+    }
+
+    /// The levels a new LSP was asked for at, as (level 1, level 2).
+    fn lsp_asked(queued: &[Message]) -> (bool, bool) {
+        let at = |level: Level| {
+            queued
+                .iter()
+                .any(|msg| matches!(msg, Message::LspOriginate(l, None) if *l == level))
+        };
+        (at(Level::L1), at(Level::L2))
+    }
+
+    /// The Hello timer of each level, as (level 1, level 2).
+    fn hello_timers(isis: &Isis) -> (bool, bool) {
+        let link = isis.links.get(&IFINDEX).unwrap();
+        (link.timer.hello.l1.is_some(), link.timer.hello.l2.is_some())
+    }
+
+    /// A level taken off a circuit ends its adjacency there: the entry,
+    /// what the LSP is built from, and where the level's LSPs are
+    /// flooded. The adjacency of the level that stays is not touched.
+    /// The level alone was set: the adjacency stayed until its hold time
+    /// had run out, in the LSP and with routes over it.
+    #[tokio::test]
+    async fn a_level_taken_off_a_circuit_ends_its_adjacency_there() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_up_at_both_levels(&mut isis);
+        for level in [Level::L1, Level::L2] {
+            isis.lsdb.get_mut(&level).adj_set(IFINDEX);
+        }
+
+        circuit_type(&mut isis, "level-2-only");
+
+        assert_eq!(at_levels(&isis).0, (false, true));
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.state.adj.l1.is_none());
+        assert!(link.state.adj.l2.is_some());
+        assert!(!isis.lsdb.get(&Level::L1).adj.contains_key(&IFINDEX));
+        assert!(isis.lsdb.get(&Level::L2).adj.contains_key(&IFINDEX));
+        assert_eq!(lsp_asked(&queued(&mut isis)), (true, false));
+    }
+
+    /// The Hello of the level stops, and on a point-to-point link one
+    /// goes out at once for the level that stays: it says which levels
+    /// the circuit runs, and that is how the neighbour hears of it.
+    #[tokio::test]
+    async fn a_level_taken_off_stops_its_hello_and_the_other_says_so_at_once() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        assert_eq!(hello_timers(&isis), (true, true));
+        assert!(isis.links.get(&IFINDEX).unwrap().state.hello.l1.is_some());
+
+        circuit_type(&mut isis, "level-2-only");
+
+        assert_eq!(hello_timers(&isis), (false, true));
+        // The Hello last sent is what says a level is active.
+        assert!(isis.links.get(&IFINDEX).unwrap().state.hello.l1.is_none());
+        assert_eq!(hellos(&mut prx), vec![IsLevel::L2]);
+        // With no neighbour either: the circuit's prefixes leave the LSP.
+        assert_eq!(lsp_asked(&queued(&mut isis)), (true, false));
+    }
+
+    /// On a LAN the Hello of a level says nothing of the other: none is
+    /// sent for the level that stays.
+    #[tokio::test]
+    async fn a_level_taken_off_a_lan_circuit_sends_no_hello() {
+        let (mut isis, mut prx) = router();
+        isis.links.get_mut(&IFINDEX).unwrap().config.network_type = Some(NetworkType::Lan);
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+
+        circuit_type(&mut isis, "level-2-only");
+
+        assert_eq!(hello_timers(&isis), (false, true));
+        assert_eq!(sent(&mut prx), 0);
+    }
+
+    /// A level put on a circuit starts its Hello, once, and asks for the
+    /// LSP of that level. Its timer is armed where the circuit runs the
+    /// level, so nothing else sent the first one: two routers that both
+    /// took the level up each waited to hear the other.
+    #[tokio::test]
+    async fn a_level_put_on_a_circuit_starts_its_hello() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L2);
+        assert_eq!(hello_timers(&isis), (false, true));
+
+        circuit_type(&mut isis, "level-1-2");
+
+        assert_eq!(hello_timers(&isis), (true, true));
+        assert_eq!(hellos(&mut prx), vec![IsLevel::L1L2]);
+        assert_eq!(lsp_asked(&queued(&mut isis)), (true, false));
+    }
+
+    /// One level for the other: the Hello of the new one is the one that
+    /// says so, and both LSPs are asked for.
+    #[tokio::test]
+    async fn one_level_changed_for_the_other_ends_one_and_starts_the_other() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_up_at_both_levels(&mut isis);
+        circuit_type(&mut isis, "level-1");
+        assert_eq!(at_levels(&isis).0, (true, false));
+        let _ = hellos(&mut prx);
+        let _ = queued(&mut isis);
+
+        circuit_type(&mut isis, "level-2-only");
+
+        assert_eq!(at_levels(&isis).0, (false, false));
+        assert_eq!(hello_timers(&isis), (false, true));
+        assert_eq!(hellos(&mut prx), vec![IsLevel::L2]);
+        assert_eq!(lsp_asked(&queued(&mut isis)), (true, true));
+    }
+
+    /// A `circuit-type` that leaves the levels as they are changes
+    /// nothing: no adjacency ends, nothing is sent or asked for.
+    #[tokio::test]
+    async fn a_circuit_type_that_changes_no_level_changes_nothing() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_up_at_both_levels(&mut isis);
+
+        circuit_type(&mut isis, "level-1-2");
+
+        assert_eq!(at_levels(&isis).0, (true, true));
+        assert_eq!(hello_timers(&isis), (true, true));
+        assert_eq!(sent(&mut prx), 0);
+        assert!(queued(&mut isis).is_empty());
+    }
+
+    /// The session is the one of both adjacencies: it stays for the one
+    /// at the level the circuit keeps.
+    #[tokio::test]
+    async fn a_level_taken_off_leaves_the_session_to_the_other_adjacency() {
+        let (mut isis, mut prx) = router();
+        bfd_on(&mut isis);
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_up_at_both_levels(&mut isis);
+
+        circuit_type(&mut isis, "level-2-only");
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+    }
+
+    /// With no adjacency at the other level the session has no use left
+    /// and is given back.
+    #[tokio::test]
+    async fn a_level_taken_off_gives_back_a_session_nothing_else_uses() {
+        let (mut isis, mut prx) = router();
+        bfd_on(&mut isis);
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_at(&mut isis, Level::L1, NfsmState::Up);
+
+        circuit_type(&mut isis, "level-2-only");
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+    }
+
+    /// A neighbour held down at both levels after a BFD failure is held
+    /// at the level the circuit keeps, on the session kept for it. At
+    /// the level taken off there is no adjacency for it to come back to.
+    #[tokio::test]
+    async fn a_level_taken_off_holds_a_neighbour_down_at_the_other_only() {
+        for heard in [false, true] {
+            let (mut isis, mut prx) = router();
+            bfd_on(&mut isis);
+            started_at(&mut isis, &mut prx, IsLevel::L1L2);
+            neighbour_up_at_both_levels(&mut isis);
+            bfd_fails(&mut isis);
+            if heard {
+                held_neighbour_is_heard_at(&mut isis, Level::L1);
+            }
+            let _ = queued(&mut isis);
+
+            circuit_type(&mut isis, "level-2-only");
+
+            assert_eq!(at_levels(&isis), ((false, false), (false, true)), "{heard}");
+            assert_eq!(held_on_session(&isis), vec![(Level::L2, sys(9))]);
+            assert!(standin_runs(&isis));
+            assert_eq!(released(&queued(&mut isis)), vec![]);
+        }
+    }
+
+    /// Held down at the level taken off and at no other: the session
+    /// kept to see the neighbour come back is given back, with the timer
+    /// that stood in for the neighbour's hold timer.
+    #[tokio::test]
+    async fn a_level_taken_off_gives_back_the_session_of_a_neighbour_held_down() {
+        for heard in [false, true] {
+            let (mut isis, mut prx) = router();
+            bfd_on(&mut isis);
+            started_at(&mut isis, &mut prx, IsLevel::L1L2);
+            neighbour_at(&mut isis, Level::L1, NfsmState::Up);
+            bfd_fails(&mut isis);
+            if heard {
+                held_neighbour_is_heard_at(&mut isis, Level::L1);
+            }
+            let _ = queued(&mut isis);
+
+            circuit_type(&mut isis, "level-2-only");
+
+            assert_eq!(
+                at_levels(&isis),
+                ((false, false), (false, false)),
+                "{heard}"
+            );
+            assert_eq!(held_on_session(&isis), vec![]);
+            assert!(!standin_runs(&isis));
+            assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+        }
+    }
+
+    /// The circuit on a LAN, as the Designated IS of level 1 or as a
+    /// member that points at another's pseudonode.
+    fn lan_member(isis: &mut Isis, status: DisStatus, lan_id: IsisNeighborId) {
+        isis.lsdb.get_mut(&Level::L1).adj_set(IFINDEX);
+        let mut top = isis.link_top(IFINDEX).unwrap();
+        *top.state.dis_status.get_mut(&Level::L1) = status;
+        *top.state.adj.get_mut(&Level::L1) = Some((lan_id, None));
+        // An election is due, and the Designated IS sends CSNPs.
+        ifsm::dis_schedule(&mut top, Level::L1);
+        if status == DisStatus::Myself {
+            *top.timer.csnp.get_mut(&Level::L1) = Some(csnp_timer(&top, Level::L1));
+        }
+    }
+
+    /// What is left of the circuit's membership of the level-1 LAN:
+    /// whether it points at a pseudonode, floods there, sends CSNPs, and
+    /// has an election due.
+    fn lan_left(isis: &Isis) -> (bool, bool, bool, bool) {
+        let link = isis.links.get(&IFINDEX).unwrap();
+        (
+            link.state.adj.l1.is_some(),
+            isis.lsdb.get(&Level::L1).adj.contains_key(&IFINDEX),
+            link.timer.csnp.l1.is_some(),
+            link.timer.dis.l1.is_some(),
+        )
+    }
+
+    fn purged(queued: &[Message]) -> Vec<IsisLspId> {
+        queued
+            .iter()
+            .filter_map(|msg| match msg {
+                Message::LspPurge(Level::L1, id) => Some(*id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The Designated IS of a level's LAN that leaves the level purges
+    /// its pseudonode LSP and is the Designated IS no longer.
+    #[tokio::test]
+    async fn the_designated_is_of_a_level_taken_off_purges_its_pseudonode() {
+        let (mut isis, mut prx) = router();
+        isis.links.get_mut(&IFINDEX).unwrap().config.network_type = Some(NetworkType::Lan);
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        let own = IsisLspId::new(isis.config.net.sys_id(), 1, 0);
+        lan_member(&mut isis, DisStatus::Myself, own.neighbor_id());
+        assert_eq!(lan_left(&isis), (true, true, true, true));
+
+        circuit_type(&mut isis, "level-2-only");
+
+        assert_eq!(purged(&queued(&mut isis)), vec![own]);
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert_eq!(link.state.dis_status.l1, DisStatus::NotSelected);
+        assert_eq!(lan_left(&isis), (false, false, false, false));
+    }
+
+    /// A member of the LAN points at another router's pseudonode: that
+    /// LSP is not this router's to purge.
+    #[tokio::test]
+    async fn a_member_of_a_level_taken_off_purges_no_pseudonode() {
+        let (mut isis, mut prx) = router();
+        isis.links.get_mut(&IFINDEX).unwrap().config.network_type = Some(NetworkType::Lan);
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        let other = IsisLspId::new(sys(9), 4, 0);
+        lan_member(&mut isis, DisStatus::Other, other.neighbor_id());
+
+        circuit_type(&mut isis, "level-2-only");
+
+        assert_eq!(purged(&queued(&mut isis)), vec![]);
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert_eq!(link.state.dis_status.l1, DisStatus::NotSelected);
+        assert_eq!(lan_left(&isis), (false, false, false, false));
+    }
+
+    /// A point-to-point Hello of the neighbour at `PEER` that lists this
+    /// router, for a circuit that runs `circuit_type`.
+    fn hello_from_peer(isis: &mut Isis, circuit_type: IsLevel) {
+        let pdu = IsisP2pHello {
+            circuit_type,
+            source_id: sys(9),
+            hold_time: 30,
+            pdu_len: 0,
+            circuit_id: 1,
+            tlvs: vec![
+                IsisTlvAreaAddr {
+                    area_addrs: vec![isis.config.net.area_id()],
+                }
+                .into(),
+                IsisTlvP2p3Way {
+                    state: NfsmState::Up.into(),
+                    circuit_id: Some(1),
+                    neighbor_id: Some(isis.config.net.sys_id()),
+                    neighbor_circuit_id: Some(1),
+                }
+                .into(),
+            ],
+        };
+        let mut top = isis.link_top(IFINDEX).unwrap();
+        crate::isis::packet::hello_p2p_recv(&mut top, pdu, None);
+    }
+
+    /// The neighbour's Hello says its circuit runs level 2 only: the
+    /// level-1 adjacency with it ends on that Hello, and the level-2 one
+    /// is refreshed by it. The level was skipped, and the adjacency went
+    /// when its hold time had run out.
+    #[tokio::test]
+    async fn a_hello_without_a_level_ends_the_adjacency_of_that_level() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_up_at_both_levels(&mut isis);
+
+        hello_from_peer(&mut isis, IsLevel::L2);
+
+        assert_eq!(at_levels(&isis).0, (false, true));
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.state.adj.l1.is_none());
+        assert_eq!(
+            link.state.nbrs.l2.get(&sys(9)).map(|nbr| nbr.state),
+            Some(NfsmState::Up)
+        );
+        assert_eq!(lsp_asked(&queued(&mut isis)), (true, false));
+    }
+
+    /// The control: a Hello for both levels ends neither.
+    #[tokio::test]
+    async fn a_hello_with_both_levels_ends_no_adjacency() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_up_at_both_levels(&mut isis);
+
+        hello_from_peer(&mut isis, IsLevel::L1L2);
+
+        assert_eq!(at_levels(&isis).0, (true, true));
+    }
+
+    /// The session of the adjacency a Hello ends stays with the one at
+    /// the other level, and is given back where there is none.
+    #[tokio::test]
+    async fn a_hello_without_a_level_gives_back_a_session_nothing_else_uses() {
+        let (mut isis, mut prx) = router();
+        bfd_on(&mut isis);
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_up_at_both_levels(&mut isis);
+        hello_from_peer(&mut isis, IsLevel::L2);
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+
+        let (mut isis, mut prx) = router();
+        bfd_on(&mut isis);
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_at(&mut isis, Level::L1, NfsmState::Up);
+        hello_from_peer(&mut isis, IsLevel::L2);
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+    }
+
+    /// What ends an adjacency is the neighbour leaving the level. Where
+    /// this router has left it and the neighbour has not, the entry is
+    /// not the Hello's to end: after an `is-type` it is kept on purpose,
+    /// for the purge of this router's LSPs of that level to be flooded
+    /// over, and it goes with its hold time.
+    #[tokio::test]
+    async fn a_hello_with_a_level_this_circuit_left_ends_nothing() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L2);
+        neighbour_at(&mut isis, Level::L1, NfsmState::Up);
+        isis.links
+            .get_mut(&IFINDEX)
+            .unwrap()
+            .state
+            .set_level(IsLevel::L2);
+
+        hello_from_peer(&mut isis, IsLevel::L1L2);
+
+        // Level 2 is run by both: the Hello makes an entry there.
+        assert_eq!(at_levels(&isis).0, (true, true));
+    }
+
+    /// A point-to-point Hello on a LAN circuit is not read, and ends no
+    /// adjacency of the LAN.
+    #[tokio::test]
+    async fn a_point_to_point_hello_on_a_lan_circuit_ends_nothing() {
+        let (mut isis, mut prx) = router();
+        isis.links.get_mut(&IFINDEX).unwrap().config.network_type = Some(NetworkType::Lan);
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        neighbour_up_at_both_levels(&mut isis);
+
+        hello_from_peer(&mut isis, IsLevel::L2);
+
+        assert_eq!(at_levels(&isis).0, (true, true));
+    }
+
+    /// `circuit-type` deleted is both levels again.
+    #[tokio::test]
+    async fn a_circuit_type_deleted_puts_both_levels_back() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L2);
+
+        let args = Args(VecDeque::from([
+            NAME.to_string(),
+            "level-2-only".to_string(),
+        ]));
+        link::config_circuit_type(&mut isis, args, ConfigOp::Delete).unwrap();
+
+        assert_eq!(hello_timers(&isis), (true, true));
+        assert_eq!(hellos(&mut prx), vec![IsLevel::L1L2]);
+    }
+
+    /// The instance has a record of every interface of the system. On
+    /// one IS-IS is not enabled on, a `circuit-type` is kept for when it
+    /// is: nothing is sent, and no LSP is asked for.
+    #[tokio::test]
+    async fn a_circuit_type_where_isis_is_not_enabled_sends_and_asks_for_nothing() {
+        let (mut isis, mut prx) = router();
+        started_at(&mut isis, &mut prx, IsLevel::L1L2);
+        take_isis_off(&mut isis);
+        let pending = queued(&mut isis);
+        run_ifsm(&mut isis, pending);
+        let _ = sent(&mut prx);
+        assert_eq!(hello_timers(&isis), (false, false));
+
+        circuit_type(&mut isis, "level-2-only");
+        assert_eq!(isis.links.get(&IFINDEX).unwrap().state.level(), IsLevel::L2);
+        assert_eq!(lsp_asked(&queued(&mut isis)), (false, false));
+
+        circuit_type(&mut isis, "level-1-2");
+        assert_eq!(
+            isis.links.get(&IFINDEX).unwrap().state.level(),
+            IsLevel::L1L2
+        );
+        assert_eq!(lsp_asked(&queued(&mut isis)), (false, false));
+        assert_eq!(hello_timers(&isis), (false, false));
+        assert_eq!(sent(&mut prx), 0);
     }
 }
 
