@@ -1,4 +1,5 @@
-//! `show bgp bmp` — the targets and their sessions.
+//! `show bgp bmp` — the targets and their sessions, and the VRFs that
+//! report to them.
 
 use std::fmt::Write;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use crate::bgp::inst::Bgp;
 use crate::config::Args;
 
 use super::config::BmpView;
+use super::event::BmpScope;
 use super::target::{TargetHandle, TargetState};
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -109,11 +111,93 @@ struct TargetJson {
     sent: SentJson,
 }
 
+/// A VRF that is configured to report to a target.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct VrfJson {
+    name: String,
+    /// The peer type its neighbors are reported with (RFC 7854 §4.2):
+    /// 1 with the VRF's route distinguisher, 2 with its kernel table.
+    /// Absent when the VRF has neither, and is not reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peer_type: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    distinguisher: Option<String>,
+    /// Established sessions of the VRF reported with a Peer Up.
+    peers_up: usize,
+    /// The targets it reports to.
+    targets: Vec<String>,
+    /// The names it is configured with that no target has.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    no_such_target: Vec<String>,
+}
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 struct BmpJson {
-    /// Established sessions reported, or to be reported, with a Peer Up.
+    /// Established sessions of the default instance reported, or to be
+    /// reported, with a Peer Up.
     peers_up: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    vrfs: Vec<VrfJson>,
     targets: Vec<TargetJson>,
+}
+
+/// The VRFs that are configured to report to a target, each as its task
+/// reports: a VRF with `bmp target` and no task yet is not among them.
+fn vrfs_json(bgp: &Bgp) -> Vec<VrfJson> {
+    bgp.vrf_registry
+        .iter()
+        .filter_map(|(name, handle)| {
+            let cfg = bgp.vrfs.get(name).filter(|c| !c.bmp_targets.is_empty())?;
+            let (targets, no_such_target) = cfg
+                .bmp_targets
+                .iter()
+                .cloned()
+                .partition(|target| bgp.bmp.targets.contains_key(target));
+            // A VRF that cannot be reported is listed all the same: the
+            // line says why nothing of it reaches the station.
+            let distinguisher = handle.bmp_scope.and_then(|scope| match scope {
+                BmpScope::Global => None,
+                BmpScope::Rd(_) => handle.rd.map(|rd| rd.to_string()),
+                BmpScope::Local(table) => Some(table.to_string()),
+            });
+            Some(VrfJson {
+                name: name.clone(),
+                peer_type: handle.bmp_scope.map(|scope| u8::from(scope.peer_type())),
+                distinguisher,
+                peers_up: handle
+                    .bmp_peers_up
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                targets,
+                no_such_target,
+            })
+        })
+        .collect()
+}
+
+fn render_vrf(buf: &mut String, vrf: &VrfJson) -> std::fmt::Result {
+    write!(buf, "VRF {}: ", vrf.name)?;
+    match (vrf.peer_type, &vrf.distinguisher) {
+        (Some(peer_type), Some(distinguisher)) => {
+            write!(buf, "{} peers reported up", vrf.peers_up)?;
+            if vrf.targets.is_empty() {
+                write!(buf, ", to no target")?;
+            } else {
+                write!(buf, " to {}", vrf.targets.join(", "))?;
+            }
+            write!(
+                buf,
+                ", as peer type {peer_type} with distinguisher {distinguisher}"
+            )?;
+        }
+        _ => write!(
+            buf,
+            "not reported, it has no route distinguisher and no kernel device"
+        )?,
+    }
+    if !vrf.no_such_target.is_empty() {
+        write!(buf, "; no target named {}", vrf.no_such_target.join(", "))?;
+    }
+    writeln!(buf)
 }
 
 fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
@@ -135,7 +219,7 @@ fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
             .map(|at| at.saturating_duration_since(now).as_secs()),
         sessions: status.sessions,
         failed_connects: status.failures,
-        overruns: target.overruns,
+        overruns: target.overruns(),
         queued: target.queued(),
         queue_peak: target.queue_peak().0,
         queue_limit: target.queue_peak().1,
@@ -196,6 +280,9 @@ fn render(view: &BmpJson) -> Result<String, std::fmt::Error> {
         return Ok(buf);
     }
     writeln!(buf, "Peers reported up: {}", view.peers_up)?;
+    for vrf in &view.vrfs {
+        render_vrf(&mut buf, vrf)?;
+    }
     for t in &view.targets {
         writeln!(buf)?;
         writeln!(buf, "BMP target {}", t.name)?;
@@ -307,6 +394,7 @@ pub fn show_bgp_bmp(bgp: &Bgp, _args: Args, json: bool) -> Result<String, std::f
     let now = Instant::now();
     let view = BmpJson {
         peers_up: bgp.bmp.peers.len(),
+        vrfs: vrfs_json(bgp),
         targets: bgp
             .bmp
             .targets
@@ -367,6 +455,7 @@ mod tests {
     fn renders_a_session_that_is_up() {
         let out = render(&BmpJson {
             peers_up: 2,
+            vrfs: Vec::new(),
             targets: vec![target()],
         })
         .unwrap();
@@ -410,6 +499,7 @@ mod tests {
         };
         let out = render(&BmpJson {
             peers_up: 2,
+            vrfs: Vec::new(),
             targets: vec![running],
         })
         .unwrap();
@@ -449,6 +539,7 @@ mod tests {
         };
         let out = render(&BmpJson {
             peers_up: 2,
+            vrfs: Vec::new(),
             targets: vec![reporting],
         })
         .unwrap();
@@ -463,6 +554,7 @@ mod tests {
         // A target that is sent none has no such line.
         let silent = render(&BmpJson {
             peers_up: 2,
+            vrfs: Vec::new(),
             targets: vec![target()],
         })
         .unwrap();
@@ -491,6 +583,7 @@ mod tests {
         };
         let out = render(&BmpJson {
             peers_up: 0,
+            vrfs: Vec::new(),
             targets: vec![waiting, idle],
         })
         .unwrap();
@@ -508,9 +601,66 @@ mod tests {
     fn says_so_when_there_is_no_target() {
         let out = render(&BmpJson {
             peers_up: 0,
+            vrfs: Vec::new(),
             targets: Vec::new(),
         })
         .unwrap();
         assert_eq!(out, "No BMP target is configured\n");
+    }
+
+    fn vrf(name: &str) -> VrfJson {
+        VrfJson {
+            name: name.to_string(),
+            peer_type: Some(1),
+            distinguisher: Some("65000:1".to_string()),
+            peers_up: 1,
+            targets: vec!["c1".to_string()],
+            no_such_target: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn renders_the_vrfs_that_report_to_a_target() {
+        let by_table = VrfJson {
+            peer_type: Some(2),
+            distinguisher: Some("1002".to_string()),
+            peers_up: 0,
+            targets: vec!["c1".to_string(), "c2".to_string()],
+            ..vrf("blue")
+        };
+        let unnamed = VrfJson {
+            peer_type: None,
+            distinguisher: None,
+            peers_up: 0,
+            ..vrf("green")
+        };
+        let astray = VrfJson {
+            targets: Vec::new(),
+            no_such_target: vec!["c8".to_string(), "c9".to_string()],
+            peers_up: 0,
+            ..vrf("red")
+        };
+        let out = render(&BmpJson {
+            peers_up: 2,
+            vrfs: vec![vrf("amber"), by_table, unnamed, astray],
+            targets: vec![target()],
+        })
+        .unwrap();
+        assert!(
+            out.starts_with(
+                "Peers reported up: 2\n\
+                 VRF amber: 1 peers reported up to c1, as peer type 1 with distinguisher \
+                 65000:1\n\
+                 VRF blue: 0 peers reported up to c1, c2, as peer type 2 with distinguisher \
+                 1002\n\
+                 VRF green: not reported, it has no route distinguisher and no kernel \
+                 device\n\
+                 VRF red: 0 peers reported up, to no target, as peer type 1 with \
+                 distinguisher 65000:1; no target named c8, c9\n\
+                 \n\
+                 BMP target c1\n"
+            ),
+            "{out}"
+        );
     }
 }

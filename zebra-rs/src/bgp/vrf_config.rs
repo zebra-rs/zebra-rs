@@ -400,6 +400,14 @@ pub struct BgpVrfConfig {
     /// its own PEs over a single MP-eBGP VPNv4 session while still
     /// forwarding per-VRF. Default `false` (ordinary L3VPN VRF).
     pub inter_as_hybrid: bool,
+    /// `bmp target <name>`: the BMP targets, of those configured under
+    /// `router bgp bmp`, that are told of this VRF's BGP. A name no
+    /// target has is kept and means nothing until one does. The task is
+    /// told what follows from it while it runs ([`BgpVrfMsg::Bmp`]): a
+    /// change here does not start the task again.
+    ///
+    /// [`BgpVrfMsg::Bmp`]: super::vrf::msg::BgpVrfMsg::Bmp
+    pub bmp_targets: BTreeSet<String>,
     /// Per-VRF BGP MUP (draft-ietf-bess-mup-safi) service config. Mirrors the
     /// `mup` container in zebra-bgp-vrf.yang.
     pub mobile_uplane: BgpVrfMobileUplane,
@@ -524,6 +532,27 @@ pub fn config_vrf_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> 
         ConfigOp::Delete => cfg.encapsulation = BgpVrfEncapsulation::default(),
         _ => {}
     }
+    Some(())
+}
+
+/// `set router bgp vrf <NAME> bmp target <TARGET>` — report this VRF's
+/// BGP to the BMP target `<TARGET>` (see [`BgpVrfConfig::bmp_targets`]).
+/// Applied at `CommitEnd`, with the targets themselves
+/// (`Bgp::apply_bmp_commit_diff`).
+pub fn config_vrf_bmp_target(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+    let name = args.string()?;
+    let target = args.string()?;
+    let cfg = vrf_entry(bgp, name, op)?;
+    match op {
+        ConfigOp::Set => {
+            cfg.bmp_targets.insert(target);
+        }
+        ConfigOp::Delete => {
+            cfg.bmp_targets.remove(&target);
+        }
+        _ => return None,
+    }
+    bgp.bmp.vrfs_dirty = true;
     Some(())
 }
 

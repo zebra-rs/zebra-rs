@@ -1,0 +1,64 @@
+# pe1: two VRFs, a CE at 10.1.0.2 in each, and a BMP station on h1 that
+# is reached in the default table.
+#
+# vrf-a has a route distinguisher: a station is told its neighbors with
+# peer type 1 and that RD. vrf-b has none: its neighbors go with peer
+# type 2 and the number of the VRF's kernel table. The two CEs have the
+# same address, which is what the distinguisher is there for.
+vrf:
+- name: vrf-a
+- name: vrf-b
+interface:
+- if-name: lo
+  ipv4:
+    address: 1.1.1.1/32
+- if-name: ce1
+  vrf: vrf-a
+  ipv4:
+    address: 10.1.0.1/30
+- if-name: ce2
+  vrf: vrf-b
+  ipv4:
+    address: 10.1.0.1/30
+- if-name: h1
+  ipv4:
+    address: 192.168.50.1/24
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 1.1.1.1
+    # The sysName of the Initiation.
+    hostname: pe1
+    tracing:
+      bmp: null
+    bmp:
+      target:
+      # The monitoring station on h1. One second between attempts, so that
+      # a session the station closes is back before a step gives up.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+    vrf:
+    - name: vrf-a
+      rd: 65000:1
+      # The station is told of this VRF.
+      bmp:
+        target:
+        - name: c1
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv4
+          enabled: true
+    # Not of this one, until a scenario says so.
+    - name: vrf-b
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65002
+        afi-safi:
+        - name: ipv4
+          enabled: true

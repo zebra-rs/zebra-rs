@@ -13,6 +13,12 @@
 //! session and start again from nothing ([`TargetCtl::Overrun`]), never to
 //! wait or to grow. A queue per session also means nothing queued for one
 //! session can be written into the next.
+//!
+//! **A VRF's task feeds the same queue.** The default instance owns the
+//! target: it starts the task, configures it and stops it. The task of a
+//! VRF that reports to the target holds a handle that only *follows* it
+//! ([`TargetHandle::follow`]) — the same queue, under the VRF's own
+//! [`BmpInstance`], and no say over the task.
 
 use std::collections::HashMap;
 use std::io;
@@ -39,7 +45,9 @@ use crate::bgp::route::BgpRib;
 
 use super::adj_rib_in::{AdjInDump, DumpPeer, DumpStep};
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
-use super::event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute, NeighborRib};
+use super::event::{
+    self, BmpEvent, BmpInstance, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute, Fed, NeighborRib,
+};
 use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity};
 use super::stats::{StatsGather, WorkerCount};
 use super::update;
@@ -164,6 +172,10 @@ pub struct TargetShared {
     pub sent: [AtomicU64; 7],
     /// Octets written to the socket.
     pub octets: AtomicU64,
+    /// Sessions ended because their queue was full.
+    overruns: AtomicU64,
+    /// The last session that was.
+    overrun: AtomicU64,
 }
 
 impl TargetShared {
@@ -206,6 +218,14 @@ impl TargetShared {
             .get(usize::from(typ))
             .map_or(0, |n| n.load(Ordering::Relaxed))
     }
+
+    /// The queue of `session` was found full. Every instance that feeds
+    /// it may find it so; the session is counted once.
+    fn overrun(&self, session: u64) {
+        if self.overrun.swap(session, Ordering::Relaxed) != session {
+            self.overruns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 /// The queue of one session, as the BGP task holds it, and what is fed
@@ -213,7 +233,7 @@ impl TargetShared {
 #[derive(Debug)]
 struct Feed {
     session: u64,
-    tx: mpsc::Sender<BmpEvent>,
+    tx: mpsc::Sender<Fed>,
     /// The Loc-RIB, once it has been announced on this session.
     loc_rib: Option<LocRibFeed>,
     /// The initial dump of the Adj-RIBs-In, until it is complete.
@@ -256,7 +276,45 @@ pub enum DumpJob {
     },
 }
 
-/// The BGP task's end of a target.
+/// What the task of a VRF is given to report to a target: the target as
+/// the default instance runs it, and the session that is open, if one is.
+#[derive(Debug, Clone)]
+pub struct TargetSeed {
+    pub name: String,
+    /// The incarnation of the target ([`TargetHandle::id`]).
+    pub id: u64,
+    pub config: BmpTargetConfig,
+    shared: Arc<TargetShared>,
+    ctl_tx: UnboundedSender<TargetCtl>,
+    session: Option<(u64, mpsc::Sender<Fed>)>,
+}
+
+#[cfg(test)]
+impl TargetSeed {
+    /// A target that has no task, for a test that reads what an instance
+    /// puts on a session's queue: `session` is the session that is open
+    /// and the queue's sending end. Returns the seed, and the end of the
+    /// control channel a task would read.
+    pub fn without_task(
+        name: &str,
+        id: u64,
+        session: Option<(u64, mpsc::Sender<Fed>)>,
+    ) -> (Self, UnboundedReceiver<TargetCtl>) {
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let seed = TargetSeed {
+            name: name.to_string(),
+            id,
+            config: BmpTargetConfig::default(),
+            shared: Arc::default(),
+            ctl_tx,
+            session,
+        };
+        (seed, ctl_rx)
+    }
+}
+
+/// A BGP task's end of a target: the default instance's, which runs the
+/// target's task, or a VRF's, which follows it.
 #[derive(Debug)]
 pub struct TargetHandle {
     /// This incarnation of the target ([`BmpNotice::Up::id`]).
@@ -264,12 +322,13 @@ pub struct TargetHandle {
     /// The configuration the task runs under.
     pub config: BmpTargetConfig,
     pub shared: Arc<TargetShared>,
-    /// Sessions ended because their queue was full.
-    pub overruns: u64,
     /// Rounds of Statistics Reports that were due and not sent.
     pub stats_skipped: u64,
+    /// The instance that feeds through this handle.
+    from: BmpInstance,
     ctl_tx: UnboundedSender<TargetCtl>,
-    /// `None` only after [`Self::stop`]. Dropping it aborts the task.
+    /// The task, in the default instance's handle; `None` there only
+    /// after [`Self::stop`]. Dropping it aborts the task.
     task: Option<Task<()>>,
     /// The session being fed. `None` while there is none, and from the
     /// moment this side gives a session up until the task opens the next.
@@ -316,12 +375,47 @@ impl TargetHandle {
             id,
             config,
             shared,
-            overruns: 0,
             stats_skipped: 0,
+            from: BmpInstance::DEFAULT,
             ctl_tx,
             task: Some(Task::spawn(task.run())),
             feed: None,
         }
+    }
+
+    /// What a VRF's task needs to follow this target.
+    pub fn seed(&self, name: &str) -> TargetSeed {
+        TargetSeed {
+            name: name.to_string(),
+            id: self.id,
+            config: self.config.clone(),
+            shared: self.shared.clone(),
+            ctl_tx: self.ctl_tx.clone(),
+            session: self
+                .feed
+                .as_ref()
+                .map(|feed| (feed.session, feed.tx.clone())),
+        }
+    }
+
+    /// The handle the instance `from` — a VRF's task — reports to the
+    /// target `seed` is of with. It feeds the session that is open, if
+    /// one is; it neither configures the target's task nor stops it.
+    pub fn follow(seed: TargetSeed, from: BmpInstance) -> Self {
+        let mut handle = TargetHandle {
+            id: seed.id,
+            config: seed.config,
+            shared: seed.shared,
+            stats_skipped: 0,
+            from,
+            ctl_tx: seed.ctl_tx,
+            task: None,
+            feed: None,
+        };
+        if let Some((session, tx)) = seed.session {
+            handle.attach(session, tx);
+        }
+        handle
     }
 
     /// The configuration changed. A session that cannot go on under the
@@ -336,6 +430,32 @@ impl TargetHandle {
         }
         self.config = config.clone();
         let _ = self.ctl_tx.send(TargetCtl::Reconfig(config.clone()));
+    }
+
+    /// The target as it is now, for a handle that follows it: `seed` is
+    /// what the default instance holds, and it says which session is
+    /// fed. A session this handle fed and the default instance no longer
+    /// does is over or about to be, and is let go of. Says whether the
+    /// handle now feeds a session it did not feed before.
+    pub fn refollow(&mut self, seed: TargetSeed) -> bool {
+        let fed = self.session();
+        self.config = seed.config;
+        match seed.session {
+            Some((session, _)) if fed == Some(session) => false,
+            Some((session, tx)) => {
+                self.attach(session, tx);
+                true
+            }
+            None => {
+                self.feed = None;
+                false
+            }
+        }
+    }
+
+    /// Sessions ended because their queue was full.
+    pub fn overruns(&self) -> u64 {
+        self.shared.overruns.load(Ordering::Relaxed)
     }
 
     pub fn set_sys_info(&self, sys: SysInfo) {
@@ -354,7 +474,7 @@ impl TargetHandle {
     }
 
     /// [`BmpNotice::Up`]: the task opened a session.
-    pub fn attach(&mut self, session: u64, tx: mpsc::Sender<BmpEvent>) {
+    pub fn attach(&mut self, session: u64, tx: mpsc::Sender<Fed>) {
         self.feed = Some(Feed {
             session,
             tx,
@@ -386,7 +506,11 @@ impl TargetHandle {
         let Some(feed) = &mut self.feed else {
             return;
         };
-        match feed.tx.try_send(event) {
+        let fed = Fed {
+            from: self.from,
+            event,
+        };
+        match feed.tx.try_send(fed) {
             Ok(()) => {
                 let queued = feed.tx.max_capacity() - feed.tx.capacity();
                 feed.peak = feed.peak.max(queued);
@@ -396,7 +520,7 @@ impl TargetHandle {
                     bmp_target = %name,
                     "bmp: the monitoring station does not keep up; resetting the session",
                 );
-                self.overruns += 1;
+                self.shared.overrun(feed.session);
                 let _ = self.ctl_tx.send(TargetCtl::Overrun(feed.session));
                 self.feed = None;
             }
@@ -902,25 +1026,80 @@ impl TargetHandle {
     }
 }
 
-/// The peers a session has announced and not taken back: the per-peer
-/// header of each, and the epoch its routes go under.
+impl Drop for TargetHandle {
+    /// A VRF's handle goes when the VRF stops reporting to the target,
+    /// and when its task ends — which a task that is aborted cannot say
+    /// itself. Whatever it had announced on the session that is open and
+    /// has not taken back is over ([`BmpEvent::InstanceGone`]). A queue
+    /// with no room for that ends the session: the next one starts
+    /// without the VRF.
+    fn drop(&mut self) {
+        if self.from.is_default() {
+            return;
+        }
+        let Some(feed) = &self.feed else {
+            return;
+        };
+        let gone = Fed {
+            from: self.from,
+            event: BmpEvent::InstanceGone,
+        };
+        if let Err(TrySendError::Full(_)) = feed.tx.try_send(gone) {
+            self.shared.overrun(feed.session);
+            let _ = self.ctl_tx.send(TargetCtl::Overrun(feed.session));
+        }
+    }
+}
+
+/// The peers a session has announced and not taken back, each under the
+/// instance that announced it: the per-peer header, and the epoch its
+/// routes go under.
 #[derive(Debug, Default)]
-struct Announced(HashMap<BmpPeerId, (u32, PerPeerHeader)>);
+struct Announced(HashMap<(BmpInstance, BmpPeerId), (u32, PerPeerHeader)>);
 
 impl Announced {
-    /// The header for a route of `peer` reported under `epoch`, stamped
-    /// with `time`; `post_policy` says which of a neighbor's two RIBs the
-    /// route is of (the L flag, RFC 7854 §4.2). `None` when that is not
-    /// the announcement in force: the route is of a peer that is gone, or
-    /// of an earlier life of it.
+    /// Take out what an instance other than `from` announced that a
+    /// station cannot tell from the peer `header` names — the same peer
+    /// type, distinguisher and address — and return the header of each.
+    ///
+    /// The task of a VRF that is started again is another instance, and
+    /// the one before says that it is gone only when it is dropped: a
+    /// neighbor of the new one may be up before that. Then the old
+    /// announcement ends here, ahead of the new Peer Up, and not after
+    /// it, where a station would read it as the end of the new session.
+    fn displaced(&mut self, from: BmpInstance, header: &PerPeerHeader) -> Vec<PerPeerHeader> {
+        let mut keys: Vec<(BmpInstance, BmpPeerId)> = self
+            .0
+            .iter()
+            .filter(|((instance, _), (_, other))| {
+                *instance != from
+                    && other.peer_type == header.peer_type
+                    && other.distinguisher == header.distinguisher
+                    && other.address == header.address
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        keys.sort_unstable();
+        keys.into_iter()
+            .filter_map(|key| self.0.remove(&key))
+            .map(|(_, header)| header)
+            .collect()
+    }
+
+    /// The header for a route of `peer`, which `from` reports under
+    /// `epoch`, stamped with `time`; `post_policy` says which of a
+    /// neighbor's two RIBs the route is of (the L flag, RFC 7854 §4.2).
+    /// `None` when that is not the announcement in force: the route is of
+    /// a peer that is gone, or of an earlier life of it.
     fn header(
         &self,
+        from: BmpInstance,
         peer: BmpPeerId,
         epoch: u32,
         post_policy: bool,
         time: Option<SystemTime>,
     ) -> Option<PerPeerHeader> {
-        let (current, header) = self.0.get(&peer)?;
+        let (current, header) = self.0.get(&(from, peer))?;
         if *current != epoch {
             return None;
         }
@@ -1166,9 +1345,10 @@ impl TargetTask {
         // What the station sends is read to be thrown away, and to see the
         // connection close.
         let mut scratch = [0u8; 512];
-        // The BGP task let go of the queue. It does that when it gives the
-        // session up, and then it says why on the control channel; until
-        // that arrives there is only nothing more to take.
+        // Every task that fed the queue let go of it. The default
+        // instance does that when it gives the session up, and then it
+        // says why on the control channel; until that arrives there is
+        // only nothing more to take.
         let mut fed = true;
         let mut announced = Announced::default();
         // When the next round of Statistics Reports is due: one
@@ -1285,19 +1465,56 @@ impl TargetTask {
             .map(|every| tokio::time::Instant::now() + every)
     }
 
-    fn encode(&self, event: BmpEvent, announced: &mut Announced, out: &mut BytesMut) {
+    fn encode(&self, fed: Fed, announced: &mut Announced, out: &mut BytesMut) {
+        let Fed { from, event } = fed;
         let message = match event {
             BmpEvent::PeerUp(up) => {
-                announced.0.insert(up.id, (up.epoch, up.up.peer.clone()));
+                for header in announced.displaced(from, &up.up.peer) {
+                    let down = event::peer_down_with_instance(&header);
+                    self.emit(&BmpMessage::PeerDown(down), out);
+                }
+                announced
+                    .0
+                    .insert((from, up.id), (up.epoch, up.up.peer.clone()));
                 BmpMessage::PeerUp(up.up.clone())
             }
             BmpEvent::PeerDown { id, down } => {
-                announced.0.remove(&id);
+                // A peer that is not announced has been taken back
+                // already ([`Announced::displaced`]): a second Peer Down
+                // would be read as the end of whoever has its place.
+                if announced.0.remove(&(from, id)).is_none() {
+                    return;
+                }
                 BmpMessage::PeerDown((*down).clone())
+            }
+            BmpEvent::InstanceGone => {
+                // In the order of the peers' idents: a station is told
+                // the same whatever order the map holds them in.
+                let mut ended: Vec<BmpPeerId> = announced
+                    .0
+                    .keys()
+                    .filter(|(instance, _)| *instance == from)
+                    .map(|(_, id)| *id)
+                    .collect();
+                ended.sort_unstable();
+                for id in ended {
+                    let Some((_, header)) = announced.0.remove(&(from, id)) else {
+                        continue;
+                    };
+                    match id {
+                        BmpPeerId::Neighbor(_) => {
+                            let down = event::peer_down_with_instance(&header);
+                            self.emit(&BmpMessage::PeerDown(down), out);
+                        }
+                        // The task of a VRF announces no Loc-RIB.
+                        BmpPeerId::LocRib => {}
+                    }
+                }
+                return;
             }
             BmpEvent::Route(route) => {
                 let Some(peer) =
-                    announced.header(route.peer, route.epoch, route.post_policy, route.time)
+                    announced.header(from, route.peer, route.epoch, route.post_policy, route.time)
                 else {
                     return;
                 };
@@ -1317,7 +1534,7 @@ impl TargetTask {
                 post_policy,
                 family,
             } => {
-                let Some(peer) = announced.header(peer, epoch, post_policy, None) else {
+                let Some(peer) = announced.header(from, peer, epoch, post_policy, None) else {
                     return;
                 };
                 let Some(update) = update::end_of_rib(family) else {
@@ -1331,7 +1548,7 @@ impl TargetTask {
                 time,
                 stats,
             } => {
-                let Some(peer) = announced.header(peer, epoch, false, Some(time)) else {
+                let Some(peer) = announced.header(from, peer, epoch, false, Some(time)) else {
                     return;
                 };
                 BmpMessage::StatisticsReport(StatisticsReport { peer, stats })

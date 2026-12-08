@@ -16,7 +16,6 @@ use crate::bgp::inst::Bgp;
 use crate::bgp::shard::ShardMsg;
 use crate::config::{Args, ConfigOp};
 
-use super::event::PeerFamilies;
 use super::target::{SysInfo, TargetHandle};
 
 /// RFC 7854 §3.2 suggests these two.
@@ -406,11 +405,20 @@ impl Bgp {
 
     /// Bring the running targets in step with the staged configuration, at
     /// every `CommitEnd`: stop the ones deleted, start the new ones, tell
-    /// the others what changed.
+    /// the others what changed. Then the VRFs, when the targets changed
+    /// or what a VRF reports to did: each task is told the targets it
+    /// follows.
     pub(crate) fn apply_bmp_commit_diff(&mut self) {
-        if !std::mem::take(&mut self.bmp.dirty) {
-            return;
+        if std::mem::take(&mut self.bmp.dirty) {
+            self.bmp_apply_targets();
+            self.bmp.vrfs_dirty = true;
         }
+        if std::mem::take(&mut self.bmp.vrfs_dirty) {
+            self.bmp_tell_vrfs();
+        }
+    }
+
+    fn bmp_apply_targets(&mut self) {
         let was_active = self.bmp.is_active();
 
         let deleted: Vec<String> = self
@@ -447,7 +455,7 @@ impl Bgp {
         // only while there is somebody to send it to.
         match (was_active, self.bmp.is_active()) {
             (false, true) => self.bmp_collect_peers(),
-            (true, false) => self.bmp.peers.clear(),
+            (true, false) => self.bmp.forget_peers(),
             _ => {}
         }
 
@@ -494,24 +502,13 @@ impl Bgp {
         self.shard.bmp_received.set_enabled(v6, pre.1);
     }
 
-    /// Record the Peer Up of every session that is Established now. A
-    /// neighbor on an interface has no address to be listed under, hence
-    /// `iter_all`.
+    /// Record the Peer Up of every session that is Established now.
     fn bmp_collect_peers(&mut self) {
-        for (_, peer) in self.peers.iter_all() {
-            if peer.state.is_established()
-                && let Some(up) = super::event::peer_up(peer)
-            {
-                let ident = peer.ident;
-                let epoch = self
-                    .bmp
-                    .record_peer(ident, up, PeerFamilies::of(peer))
-                    .epoch;
-                // The shard workers mark what they say of the neighbor
-                // with it.
-                if let Some(pool) = &self.shards {
-                    pool.broadcast(|| ShardMsg::BmpPeer { ident, epoch });
-                }
+        for (ident, epoch) in self.bmp.collect_peers(&self.peers) {
+            // The shard workers mark what they say of the neighbor with
+            // it.
+            if let Some(pool) = &self.shards {
+                pool.broadcast(|| ShardMsg::BmpPeer { ident, epoch });
             }
         }
     }

@@ -85,6 +85,13 @@ pub struct BgpVrfHandle {
     /// have.
     pub evpn_advertise_v4: bool,
     pub evpn_advertise_v6: bool,
+    /// BMP: how the task's neighbors are named to a monitoring station,
+    /// or `None` when the task can report to none (no RD and no kernel
+    /// table: `BmpScope::of_vrf`). The default instance tells a task the
+    /// targets to follow only when this is set.
+    pub bmp_scope: Option<crate::bgp::bmp::BmpScope>,
+    /// BMP: the sessions the task has reported up, for `show bgp bmp`.
+    pub bmp_peers_up: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Kept so `despawn_bgp_vrf` can address the BFD unsubscribes
     /// (`ClientReq::UnsubscribeClient`, client-scoped so runtime-added
     /// sessions are cleared too).
@@ -356,6 +363,14 @@ pub fn spawn_bgp_vrf(
     // Inter-AS Option AB: re-export imported VPNv4 routes (see the field
     // doc on `BgpVrf`). Carried from the staged VRF config.
     vrf.inter_as_hybrid = cfg.inter_as_hybrid;
+    // BMP: how a per-peer header names this VRF's neighbors — by its RD,
+    // or by its kernel table when it has none. With neither (no RD, and a
+    // placeholder context) the VRF reports to no target. Both are fixed
+    // for the life of the task: an `rd` edit or the kernel device showing
+    // up starts another one.
+    let bmp_scope = crate::bgp::bmp::BmpScope::of_vrf(cfg.rd, kernel_table_id);
+    vrf.bmp = crate::bgp::bmp::Bmp::of_a_vrf(bmp_scope);
+    let bmp_peers_up = vrf.bmp.peers_up();
     // The VRF's RD scopes its per-VRF MUP RIB to its own RD (imported MUP
     // routes are re-keyed under it, not their origin RD). Captured at spawn
     // like router-id; an `rd` edit on a live VRF doesn't re-key the running
@@ -508,6 +523,8 @@ pub fn spawn_bgp_vrf(
         rd: cfg.rd,
         evpn_advertise_v4: cfg.evpn_advertise_v4,
         evpn_advertise_v6: cfg.evpn_advertise_v6,
+        bmp_scope,
+        bmp_peers_up,
     }
 }
 
@@ -1030,11 +1047,16 @@ mod tests {
     use super::*;
 
     fn handle(name: &str) -> BgpVrfHandle {
-        let (global_tx, _global_rx) = unbounded_channel::<BgpGlobalMsg>();
-        let cfg = BgpVrfConfig::default();
         // Pass `None` for the kernel info — the diff tests don't
         // need the per-VRF `SO_BINDTODEVICE` binding; the
         // placeholder context is enough for lifecycle testing.
+        handle_of(name, &BgpVrfConfig::default(), None)
+    }
+
+    /// The handle of a task started for a VRF configured as `cfg`,
+    /// whose kernel device is `kernel` if it has one yet.
+    fn handle_of(name: &str, cfg: &BgpVrfConfig, kernel: Option<RibKnownVrf>) -> BgpVrfHandle {
+        let (global_tx, _global_rx) = unbounded_channel::<BgpGlobalMsg>();
         let subscriber = test_rib_subscriber();
         let groups = BTreeMap::new();
         // The policy actor isn't running in these lifecycle tests; the
@@ -1042,12 +1064,12 @@ mod tests {
         let (policy_tx, _policy_rx) = unbounded_channel();
         spawn_bgp_vrf(
             name.to_string(),
-            &cfg,
+            cfg,
             &groups,
             Ipv4Addr::UNSPECIFIED,
             65000,
             /* label */ 16,
-            None,
+            kernel,
             &subscriber,
             /* srv6 */ None,
             /* tracing */ Default::default(),
@@ -1056,6 +1078,36 @@ mod tests {
             /* bfd */ None,
             /* rpki */ None,
         )
+    }
+
+    /// BMP: how a station is told whose a neighbor of the VRF is, is
+    /// settled where the task is started — by the VRF's route
+    /// distinguisher, else by its kernel table, and not at all for a VRF
+    /// that has neither yet.
+    #[tokio::test]
+    async fn a_vrf_is_named_to_a_bmp_station_by_its_rd_or_its_table() {
+        use crate::bgp::bmp::BmpScope;
+        use std::str::FromStr;
+        let with_rd = BgpVrfConfig {
+            rd: Some(bgp_packet::RouteDistinguisher::from_str("65000:1").unwrap()),
+            ..Default::default()
+        };
+        let without = BgpVrfConfig::default();
+        let kernel = || {
+            Some(RibKnownVrf {
+                table_id: 1002,
+                ifindex: 9,
+                ..Default::default()
+            })
+        };
+        let by_rd = Some(BmpScope::Rd([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]));
+        assert_eq!(handle_of("a", &with_rd, None).bmp_scope, by_rd);
+        assert_eq!(handle_of("b", &with_rd, kernel()).bmp_scope, by_rd);
+        assert_eq!(
+            handle_of("c", &without, kernel()).bmp_scope,
+            Some(BmpScope::Local(1002))
+        );
+        assert_eq!(handle_of("d", &without, None).bmp_scope, None);
     }
 
     fn test_rib_subscriber() -> RibSubscriber {

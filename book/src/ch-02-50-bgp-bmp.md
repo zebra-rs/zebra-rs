@@ -37,9 +37,10 @@ router bgp {
 > of IPv4 and IPv6 unicast the Adj-RIBs-In — before and after inbound
 > policy — and the Loc-RIB, and counters and table sizes at an
 > interval: Initiation, Termination, Peer Up, Peer Down, Route
-> Monitoring and Statistics Reports. What is sent to each neighbor
+> Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
+> the neighbors' sessions are sent. What is sent to each neighbor
 > (Adj-RIB-Out), the routes of the other address families and the
-> neighbors and tables of a VRF are not sent yet.
+> routes of a VRF are not sent yet.
 >
 > All of it is sent at every `router bgp shards` count. Above 1 the
 > shard workers hold the IPv4 routes as received, and a station is sent
@@ -94,8 +95,9 @@ carries:
   When two connections to a neighbor collide (RFC 4271 section 6.8), the
   OPENs are those of the connection the session runs on.
 
-**Peer Down**, when a session reported up ends, with why (reason 6 is
-the Loc-RIB's, [below](#the-loc-rib)):
+**Peer Down**, when a session reported up ends, with why (reason 5 is
+for a [VRF](#vrfs) that stops reporting, reason 6 is the Loc-RIB's,
+[below](#the-loc-rib)):
 
 | Reason | Meaning | When |
 | --- | --- | --- |
@@ -314,11 +316,80 @@ last has answered. A round that comes due before that is skipped. A
 neighbor whose session came up while the workers were being asked is
 left out of that one round.
 
+## VRFs
+
+The stations are configured once, under `router bgp bmp`, and are told
+of the default instance. A VRF is reported to a station when the VRF
+says so:
+
+```
+router bgp {
+  bmp {
+    target collector1 {
+      address 192.0.2.10;
+      port 5000;
+    }
+  }
+  vrf red {
+    rd 65000:1;
+    bmp {
+      target collector1;
+    }
+  }
+}
+```
+
+`bmp target <name>` under a VRF names a target of `router bgp bmp`. A
+VRF can name several, and each target is told of the VRFs that name it
+and of no other. A name no target has is accepted and means nothing
+until a target of that name is configured; `show bgp bmp` says so.
+
+The station is then sent a **Peer Up** and a **Peer Down** for the
+sessions of the VRF's neighbors, on the same session as everything else
+it is told. The neighbors of two VRFs may have the same address, so each
+is named with its VRF as well (RFC 7854 section 4.2):
+
+| The VRF | Peer type | Peer distinguisher |
+| --- | --- | --- |
+| has `rd` | 1, RD instance | The route distinguisher, in the eight octets a VPN route carries it in. |
+| has no `rd` | 2, local instance | The number of the VRF's kernel routing table. |
+
+A VRF with neither — no `rd`, and no VRF device in the kernel yet — is
+not reported: nothing would tell its neighbors from another VRF's.
+`show bgp bmp` says that too.
+
+Give each VRF that reports its own `rd`. Two VRFs with the same one are
+one VRF to a station, and of two neighbors at the same address in them
+it is told only the one whose session came up last.
+
+A Peer Up is sent for every session of the VRF that is Established when
+the VRF starts to report, and when a station's session opens. No session
+of the VRF is restarted for it.
+
+How a session of a VRF is reported down:
+
+| What happened | Peer Down |
+| --- | --- |
+| The session ended | Reasons 1 to 4, as for a neighbor of the default instance. |
+| `bmp target` was deleted under the VRF | Reason 5: the session goes on and the station is no longer told of it. |
+| The VRF's BGP was deleted, or started again | Reason 2, event 2, for every session in it. They ended with it. |
+
+Changing a VRF's `rd`, router-id, label mode or encapsulation starts its
+BGP again, as it does without BMP. The station reads the end of each
+session under the old name and, once the neighbor is back, a Peer Up
+under the new one.
+
+> **Sessions only.** The routes of a VRF — what its neighbors sent and
+> its own Loc-RIB — and Statistics Reports about its neighbors are not
+> sent yet, whatever the target's `afi-safi` and `stats-interval` say.
+> They apply to the default instance.
+
 ## When the session fails
 
 BMP has no way to resume. A new session starts from nothing: the
-Initiation, a Peer Up for every session that is up, and every RIB the
-station is shown from its first route — the Adj-RIBs-In, then the
+Initiation, a Peer Up for every session that is up — those of the VRFs
+that report among them — and every RIB the station is shown from its
+first route — the Adj-RIBs-In, then the
 Loc-RIB. The Statistics Reports begin again one interval later.
 
 The first attempt after a failure waits `min-retry`. Each one after that
@@ -385,8 +456,8 @@ BMP target collector1
 
 - **State** is `idle` (no `address` or no `port`), `connecting`,
   `waiting` (with the seconds until the next attempt) or `up`.
-- **Peers reported up** is the number of Established sessions a station
-  is told of.
+- **Peers reported up** is the number of Established sessions of the
+  default instance a station is told of.
 - **Sessions**, **Sent** and **Last close** count from when the target
   was configured, across its sessions.
 - **Monitoring** is what the station is shown besides sessions; a
@@ -405,8 +476,23 @@ BMP target collector1
   It is 0 on a station that keeps up. The first pass over a large table
   takes it to half and no further.
 
-With `-j` / `--json` the same is an object with `peers_up` and a
-`targets` array, the times in whole seconds.
+A VRF with `bmp target` has a line of its own under the first, with
+the number of its sessions reported up, the targets they are reported
+to, and the peer type and distinguisher its neighbors are named with:
+
+```
+Peers reported up: 2
+VRF blue: 1 peers reported up to collector1, as peer type 2 with distinguisher 1002
+VRF green: not reported, it has no route distinguisher and no kernel device
+VRF red: 3 peers reported up to collector1, as peer type 1 with distinguisher 65000:1; no target named collector9
+```
+
+`no target named` lists the names under the VRF's `bmp target` that no
+target of `router bgp bmp` has.
+
+With `-j` / `--json` the same is an object with `peers_up`, a `vrfs`
+array when a VRF reports, and a `targets` array, the times in whole
+seconds.
 
 ## Tracing
 
@@ -426,6 +512,7 @@ or not tracing is on. See [Conditional Tracing](ch-02-10-bgp-tracing.md).
 | `bmp monitor ipv4 unicast loc-rib` | `afi-safi ipv4 { loc-rib; }` |
 | `bmp monitor ipv6 unicast …` | the same under `afi-safi ipv6` |
 | `bmp stats interval MS` | `stats-interval <seconds>` |
+| `bmp targets` under `router bgp AS vrf NAME`, `bmp import-vrf-view NAME` | `bmp target NAME` under `router bgp vrf NAME`, naming a target of the default instance: one session carries the default instance and the VRFs |
 | `bmp mirror`, `bmp listener` | not yet |
 
 FRR takes `min-retry`, `max-retry` and the statistics interval in
