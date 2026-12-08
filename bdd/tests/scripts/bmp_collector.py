@@ -78,7 +78,10 @@ Peer Up of the peer empties. After every change it writes them all to
       next_hop=192.168.50.4
 
 `table` is `loc_rib` for peer type 3; a neighbor has two, its address with
-`/pre` and with `/post`, and a Peer Up or Peer Down of it empties both. A
+`/pre` and with `/post`, and a Peer Up or Peer Down of it empties both. The
+neighbor of a VRF is its address, `@`, and the peer distinguisher in hex
+(`10.1.0.2@0000fde800000001/pre`): two VRFs may each have a neighbor at
+one address, and each has tables of its own. A
 path with an identifier is a route of its own, written `prefix#id` in the
 summary. The tables of a connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
@@ -99,7 +102,8 @@ line per peer, sorted:
       tw_prefixes=0 reports=4
   conn=1 report=loc_rib loc_rib=3 loc_rib_1/1=3 reports=4
 
-`reports` counts the reports of that peer since its Peer Up. A Peer Up or
+`report` names the peer as `table` does, without the RIB. `reports` counts
+the reports of that peer since its Peer Up. A Peer Up or
 a Peer Down of the peer takes its line away: what the file says of a peer
 is of the session that is up. A report is a state, not a change, so the
 log holds every value a counter went through and this file only the last:
@@ -435,8 +439,14 @@ def stats_words(data):
 
 def peer_of(body):
     """Whose RIBs a per-peer header speaks of: `loc_rib`, or the address
-    of the neighbor."""
-    return "loc_rib" if body[0] == 3 else str(per_peer(body)[0][0]).split("=", 1)[1]
+    of the neighbor — with `@` and the distinguisher after it when the
+    header has one: the neighbor of a VRF, which may have the address of
+    another VRF's."""
+    if body[0] == 3:
+        return "loc_rib"
+    address = str(per_peer(body)[0][0]).split("=", 1)[1]
+    distinguisher = body[2:10]
+    return f"{address}@{distinguisher.hex()}" if any(distinguisher) else address
 
 
 def table_of(body):
@@ -602,10 +612,13 @@ class Station:
             add_path = {peer: fams for (conn, peer), fams in self.add_path.items() if conn == conn_id}
         return describe(typ, body, lambda peer: add_path.get(peer, frozenset()))
 
-    @staticmethod
-    def replace(path, lines):
+    def replace(self, path, lines):
         """Write a file whole or not at all: a step reads it while it
-        changes."""
+        changes. Not at all once the log is gone: a Teardown has removed
+        the station's files, and a message that was on its way must not
+        bring one back."""
+        if not self.log_is_ours():
+            return
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
             f.write("".join(line + "\n" for line in lines))

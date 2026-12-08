@@ -1,0 +1,32 @@
+# ce1: the CE of vrf-a. It announces three prefixes: pe1 takes the first
+# as it is, denies the second, and prepends to the third.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.1.1/32
+- if-name: pe1
+  ipv4:
+    address: 10.1.0.2/30
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.1.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.1.0.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.11.1.0/24
+      - prefix: 10.11.2.0/24
+      - prefix: 10.11.3.0/24

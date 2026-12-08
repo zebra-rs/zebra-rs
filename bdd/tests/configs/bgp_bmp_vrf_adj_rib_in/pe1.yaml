@@ -1,0 +1,107 @@
+# pe1: two VRFs, a CE at 10.1.0.2 in each, and a BMP station on h1 that
+# is shown what the neighbors sent of IPv4 unicast and what inbound
+# policy left of it, and is sent Statistics Reports every second.
+#
+# Both VRFs report to the station. vrf-a has a route distinguisher: its
+# neighbor goes with peer type 1 and that RD. vrf-b has none: peer type
+# 2 and the number of the VRF's kernel table. The two CEs have the same
+# address and announce one prefix in common, which is what the
+# distinguisher is there for.
+#
+# Inbound policy on vrf-a's CE denies 10.11.2.0/24 and puts AS 65099 in
+# front of the path of 10.11.3.0/24. vrf-a also has a route that is no
+# neighbor's — its connected 10.1.0.0/30 — which a station is not to be
+# told as one.
+vrf:
+- name: vrf-a
+- name: vrf-b
+interface:
+- if-name: lo
+  ipv4:
+    address: 1.1.1.1/32
+- if-name: ce1
+  vrf: vrf-a
+  ipv4:
+    address: 10.1.0.1/30
+- if-name: ce2
+  vrf: vrf-b
+  ipv4:
+    address: 10.1.0.1/30
+- if-name: h1
+  ipv4:
+    address: 192.168.50.1/24
+prefix-set:
+- name: CE1-DENIED
+  prefixes:
+  - prefix: 10.11.2.0/24
+- name: CE1-PREPENDED
+  prefixes:
+  - prefix: 10.11.3.0/24
+policy:
+- name: FROM-CE1
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: CE1-DENIED
+  - number: 20
+    action: permit
+    match:
+      prefix-set: CE1-PREPENDED
+    set:
+      as-path-prepend:
+        asn: 65099
+  - number: 30
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 1.1.1.1
+    # The sysName of the Initiation.
+    hostname: pe1
+    tracing:
+      bmp: null
+    bmp:
+      target:
+      # The monitoring station on h1. One second between attempts: the
+      # station starts after the routers have converged, and is dialed
+      # again soon after it closes.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 1
+        afi-safi:
+        - name: ipv4
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+    vrf:
+    - name: vrf-a
+      rd: 65000:1
+      bmp:
+        target:
+        - name: c1
+      afi-safi:
+        ipv4:
+          redistribute:
+            connected: {}
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv4
+          enabled: true
+          policy:
+            in: FROM-CE1
+    - name: vrf-b
+      bmp:
+        target:
+        - name: c1
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65002
+        afi-safi:
+        - name: ipv4
+          enabled: true
