@@ -21,7 +21,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use crate::bgp::auth::{AoConfig, ResolvedAoKey};
 use crate::config::{Args, ConfigOp};
 use crate::policy::{self, CryptoAlgorithm, Key, KeyChain, KeyChainScope, PolicyRx, PolicyType};
-use crate::rib::api::RibRx;
+use crate::rib::api::{RibRx, VrfReleased, vrf_hold};
 
 use super::cache::{CacheConfig, CacheEntry};
 use super::conn::{self, ConnCmd, ConnEvent, Connector, Events, VrfDevice};
@@ -150,6 +150,9 @@ fn sent(dial: &mut Dial) -> Vec<String> {
         match dial.rx.try_recv() {
             Ok(ConnCmd::Send(packet)) => out.push(format!("send {packet}")),
             Ok(ConnCmd::Close(packet)) => out.push(format!("close {packet}")),
+            // The hold is the connection's from here, and is dropped
+            // with this: what the task itself kept is still held.
+            Ok(ConnCmd::Hold(_)) => out.push("hold".to_string()),
             Err(TryRecvError::Empty) => return out,
             Err(TryRecvError::Disconnected) => {
                 out.push("closed".to_string());
@@ -276,6 +279,16 @@ impl Lab {
     fn vrf_del(&mut self, secs: u64, name: &str) {
         let name = name.to_string();
         self.rpki.rib_msg(self.at(secs), RibRx::VrfDel { name });
+    }
+
+    /// The RIB says the VRF `name` is about to be deleted. What is
+    /// returned tells whether anything still holds it.
+    fn vrf_going(&mut self, secs: u64, name: &str) -> VrfReleased {
+        let (hold, released) = vrf_hold();
+        let name = name.to_string();
+        self.rpki
+            .rib_msg(self.at(secs), RibRx::VrfGoing { name, hold });
+        released
     }
 
     /// The policy task tells of the key chain `name`: what it is now, or
@@ -1222,6 +1235,103 @@ fn each_cache_has_a_source_of_its_own() {
     lab.commit(2);
     assert_eq!(lab.rpki.caches.len(), 31);
     assert_eq!(lab.rpki.caches["zz"].source, 1 << 5);
+}
+
+/// A VRF that is about to be deleted is still there, and so is the way
+/// to the caches in it. Their connections are closed now, when the
+/// cache at the other end still sees it, each with a hold on the VRF
+/// that is the connection's to let go.
+#[test]
+fn a_vrf_about_to_go_has_its_connections_closed_under_a_hold() {
+    let mut lab = Lab::new();
+    lab.set("c1 address 192.0.2.1");
+    lab.set("c1 vrf mgmt");
+    lab.set("c2 address 192.0.2.2");
+    lab.set("c2 vrf mgmt");
+    lab.set("c3 address 192.0.2.3");
+    lab.set("c3 vrf red");
+    lab.set("c4 address 192.0.2.4");
+    lab.commit(0);
+    let mut d4 = lab.dial();
+    lab.vrf_add(1, "red", 101, 8);
+    let mut d3 = lab.dial();
+    lab.vrf_add(1, "mgmt", 100, 7);
+    let mut dials = lab.dials();
+    assert_eq!(dials.len(), 2);
+    let mut d2 = dials.pop().unwrap();
+    let mut d1 = dials.pop().unwrap();
+    assert_eq!(
+        (d1.remote, d2.remote),
+        (
+            "192.0.2.1:323".parse().unwrap(),
+            "192.0.2.2:323".parse().unwrap()
+        )
+    );
+    // One of the VRF's connections is open and has data, the other is
+    // still being opened.
+    lab.first_answer(1, &mut d1, &[a()]);
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+
+    // A VRF nobody has heard of: nothing to hold, nothing to close.
+    assert!(lab.vrf_going(2, "blue").is_released());
+    for dial in [&mut d1, &mut d2, &mut d3, &mut d4] {
+        assert_eq!(sent(dial), NONE);
+    }
+
+    let mut released = lab.vrf_going(2, "mgmt");
+    // The caches of the VRF are without it from now on, and keep what
+    // they have until Expire.
+    assert_eq!(lab.standing("c1"), "idle (vrf mgmt not ready)");
+    assert_eq!(lab.standing("c2"), "idle (vrf mgmt not ready)");
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+    assert!(lab.dials().is_empty());
+    // A cache of another VRF, and one of none, are not concerned.
+    assert_eq!(sent(&mut d3), NONE);
+    assert_eq!(sent(&mut d4), NONE);
+    assert_eq!(lab.standing("c3"), "connecting");
+    // Each connection in the VRF was given a hold and then closed,
+    // open or not. The task has kept none: the VRF is held by the
+    // connections alone, and released with the last of them.
+    assert!(!released.is_released());
+    assert_eq!(sent(&mut d1), ["hold", "closed"]);
+    assert!(!released.is_released());
+    assert_eq!(sent(&mut d2), ["hold", "closed"]);
+    assert!(released.is_released());
+
+    // The device is gone: that was done already.
+    lab.vrf_del(3, "mgmt");
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.standing("c1"), "idle (vrf mgmt not ready)");
+    // Said again of a VRF it has no connection in: nothing is held.
+    assert!(lab.vrf_going(3, "mgmt").is_released());
+
+    // The VRF is back: the same cache, asked for what changed.
+    lab.vrf_add(4, "mgmt", 100, 9);
+    let mut dials = lab.dials();
+    assert_eq!(dials.len(), 2);
+    let mut d1 = dials.remove(0);
+    assert_eq!(d1.how.vrf, Some(device("mgmt", 100, 9)));
+    lab.open(4, &d1);
+    assert_eq!(sent(&mut d1), ["send v1 Serial Query session 7 serial 1"]);
+
+    // A cache of the VRF with no connection, between two attempts: it
+    // waits for the VRF as the others do, and holds nothing.
+    let d2 = dials.remove(0);
+    lab.event(
+        4,
+        &d2,
+        ConnEvent::Lost("connect failed: refused".to_string()),
+    );
+    assert!(
+        lab.standing("c2").starts_with("retry"),
+        "{}",
+        lab.standing("c2")
+    );
+    let mut released = lab.vrf_going(5, "mgmt");
+    assert_eq!(lab.standing("c2"), "idle (vrf mgmt not ready)");
+    assert!(!released.is_released());
+    assert_eq!(sent(&mut d1), ["hold", "closed"]);
+    assert!(released.is_released());
 }
 
 /// A cache in a VRF has its session while the VRF is in the kernel.

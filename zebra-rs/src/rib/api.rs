@@ -93,6 +93,58 @@ impl RibRxChannel {
     }
 }
 
+/// How long the RIB waits, when a VRF is to be deleted, for its
+/// subscribers to let go of it ([`RibRx::VrfGoing`]). A subscriber that
+/// has nothing in the VRF lets go as it takes the message, and one that
+/// closes sockets does so in well under a millisecond; this is the limit
+/// for one that is busy or stuck, and the deletion goes on without it.
+pub const VRF_RELEASE_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// A subscriber's hold on a VRF that is about to be deleted
+/// ([`RibRx::VrfGoing`]). The VRF's device and routes stay until every
+/// hold is dropped, or [`VRF_RELEASE_WAIT`] is over. A subscriber gives
+/// a clone to whatever of it still has a socket in the VRF, to be
+/// dropped once the socket is closed; one that has nothing there drops
+/// it with the message.
+#[derive(Debug, Clone)]
+pub struct VrfHold(#[allow(dead_code)] mpsc::Sender<()>);
+
+/// A hold says nothing that could differ from another's: two messages
+/// about the same VRF are the same message.
+impl PartialEq for VrfHold {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The RIB's end of the holds on a VRF: resolves when the last of them
+/// is dropped.
+pub struct VrfReleased(mpsc::Receiver<()>);
+
+/// A hold to hand out clones of, and what tells when the last is gone.
+pub fn vrf_hold() -> (VrfHold, VrfReleased) {
+    let (tx, rx) = mpsc::channel(1);
+    (VrfHold(tx), VrfReleased(rx))
+}
+
+impl VrfReleased {
+    /// Wait until every hold is dropped, for `limit` at most. False if
+    /// one was still held then.
+    pub async fn wait(mut self, limit: std::time::Duration) -> bool {
+        // Nothing is ever sent: the channel ends when its senders do.
+        tokio::time::timeout(limit, self.0.recv()).await.is_ok()
+    }
+
+    /// For a test: whether every hold is dropped by now.
+    #[cfg(test)]
+    pub fn is_released(&mut self) -> bool {
+        matches!(
+            self.0.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        )
+    }
+}
+
 // Message from rib to protocol module.
 #[derive(Debug, PartialEq)]
 pub enum RibRx {
@@ -238,6 +290,17 @@ pub enum RibRx {
         name: String,
         table_id: u32,
         ifindex: u32,
+    },
+    /// The VRF master is about to be torn down, and is still there:
+    /// its device, its routes, and so the way out for what a subscriber
+    /// has in it. A connection closed now is closed for its peer too;
+    /// one closed at [`Self::VrfDel`] is not, since a socket bound to a
+    /// device that is gone has no way to say so. The RIB waits for
+    /// `hold` to be dropped by every subscriber before it goes on
+    /// ([`VrfHold`]), and sends `VrfDel` after the device is gone.
+    VrfGoing {
+        name: String,
+        hold: VrfHold,
     },
     /// Inverse of [`Self::VrfAdd`] — the VRF master has been torn
     /// down.
@@ -683,6 +746,22 @@ impl Rib {
         }
     }
 
+    /// Tell the subscribers that the VRF `name` is about to be deleted,
+    /// each with a hold on it. What is returned resolves when the last
+    /// hold is dropped: at once if nobody subscribes.
+    pub fn api_vrf_going(&self, name: &str) -> VrfReleased {
+        let (hold, released) = vrf_hold();
+        for (_, sub) in self.client_registry.iter_vrf(0) {
+            // A subscriber that is gone gives the message back, and its
+            // hold with it.
+            let _ = sub.rib_rx_tx.send(RibRx::VrfGoing {
+                name: name.to_string(),
+                hold: hold.clone(),
+            });
+        }
+        released
+    }
+
     pub fn api_vrf_del(&self, name: &str) {
         for (_, sub) in self.client_registry.iter_vrf(0) {
             let _ = sub.rib_rx_tx.send(RibRx::VrfDel {
@@ -809,5 +888,82 @@ mod tests {
         rib.api_addr_replay_vrf(&addr, 10);
         assert!(drain(&mut rx_nd).is_empty());
         assert_eq!(drain(&mut rx_vrf).len(), 2);
+    }
+
+    /// A VRF is held until the last hold on it is dropped, and the RIB
+    /// waits for that no longer than it is told to.
+    #[tokio::test(start_paused = true)]
+    async fn a_vrf_is_held_until_its_last_hold_is_dropped() {
+        use std::time::Duration;
+        use tokio::time::Instant;
+        let limit = Duration::from_millis(200);
+
+        // Nobody holds it: there is nothing to wait for.
+        let (hold, released) = vrf_hold();
+        drop(hold);
+        let started = Instant::now();
+        assert!(released.wait(limit).await);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+
+        // Two do, and the second lets go after 50 ms: that long.
+        let (hold, mut released) = vrf_hold();
+        let second = hold.clone();
+        drop(hold);
+        assert!(!released.is_released());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(second);
+        });
+        let started = Instant::now();
+        assert!(released.wait(limit).await);
+        assert_eq!(started.elapsed(), Duration::from_millis(50));
+
+        // One that is never dropped: the limit, and not released.
+        let (hold, released) = vrf_hold();
+        let started = Instant::now();
+        assert!(!released.wait(limit).await);
+        assert_eq!(started.elapsed(), limit);
+        drop(hold);
+
+        // The limit the RIB gives a VRF's deletion, spelled out.
+        assert_eq!(VRF_RELEASE_WAIT, Duration::from_millis(200));
+    }
+
+    /// A VRF about to be deleted is announced to those `VrfAdd` and
+    /// `VrfDel` go to, each with a hold of its own. The VRF is released
+    /// when each has dropped its message, and the RIB keeps no hold
+    /// itself. A subscriber that is gone holds nothing.
+    #[tokio::test]
+    async fn a_vrf_about_to_go_is_announced_with_a_hold_each() {
+        let mut rib = Rib::new(false).expect("rib");
+        // Nobody subscribes: released as it is announced.
+        assert!(rib.api_vrf_going("blue").is_released());
+
+        let (tx_rpki, mut rx_rpki) = unbounded_channel();
+        let (tx_bgp, mut rx_bgp) = unbounded_channel();
+        let (tx_gone, rx_gone) = unbounded_channel();
+        let (tx_vrf, mut rx_vrf) = unbounded_channel();
+        drop(rx_gone);
+        let reg = &mut rib.client_registry;
+        reg.register_with_id(ProtoId::from_raw(0), "rpki", tx_rpki, 0, false);
+        reg.register_with_id(ProtoId::from_raw(1), "bgp", tx_bgp, 0, false);
+        reg.register_with_id(ProtoId::from_raw(2), "ospf", tx_gone, 0, false);
+        reg.register_with_id(ProtoId::from_raw(3), "bgp:vrf:blue", tx_vrf, 10, false);
+
+        let mut released = rib.api_vrf_going("blue");
+        // An instance inside a VRF is not told of VRFs.
+        assert!(drain(&mut rx_vrf).is_empty());
+        let (rpki, bgp) = (drain(&mut rx_rpki), drain(&mut rx_bgp));
+        for got in [&rpki, &bgp] {
+            assert!(matches!(
+                got.as_slice(),
+                [RibRx::VrfGoing { name, .. }] if name == "blue"
+            ));
+        }
+        assert!(!released.is_released());
+        drop(rpki);
+        assert!(!released.is_released());
+        drop(bgp);
+        assert!(released.is_released());
     }
 }

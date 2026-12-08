@@ -519,6 +519,25 @@ impl Rpki {
                 self.vrfs.insert(name.clone(), device);
                 name
             }
+            // The VRF is about to be deleted, and is still there. Its
+            // caches are without it from now on, as after `VrfDel`,
+            // which then finds nothing to do. Each connection in it
+            // takes a hold on it along, to let go when its socket is
+            // closed: the cache at the other end sees the connection
+            // closed, which it could not once the device is gone.
+            RibRx::VrfGoing { name, hold } => {
+                if self.vrfs.remove(&name).is_none() {
+                    return;
+                }
+                for cache in self.caches.values() {
+                    if cache.entry.vrf.as_deref() == Some(name.as_str())
+                        && let Some(conn) = &cache.conn
+                    {
+                        let _ = conn.tx.send(ConnCmd::Hold(hold.clone()));
+                    }
+                }
+                name
+            }
             RibRx::VrfDel { name } => {
                 if self.vrfs.remove(&name).is_none() {
                     return;

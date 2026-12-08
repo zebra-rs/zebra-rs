@@ -2457,7 +2457,9 @@ pub async fn link_config_exec(
             let _ = args.string();
             None
         };
-        let _ = rib.tx.send(Message::LinkVrfBind { ifname, vrf });
+        // Applied when the commit ends, after its VRFs
+        // (`Rib::vrf_binds_staged`).
+        rib.vrf_binds_staged.push((ifname, vrf));
     } else if path == "/interface/bridge" {
         // `set interface X bridge BR`   → enslave X to bridge master BR.
         // `delete interface X bridge [BR]` → detach X from its bridge.
