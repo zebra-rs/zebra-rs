@@ -688,24 +688,40 @@ async fn start_zebra_rs_leftover_sweep(world: &mut World, namespace: String, sec
 /// sent to the engine.
 #[when(expr = "I start zebra-rs in namespace {string} claiming the BGP routes of the main table")]
 async fn start_zebra_rs_claim_main_bgp(world: &mut World, namespace: String) {
-    let scoped = world.ns(&namespace);
+    start_zebra_rs_claiming(world, &namespace, None).await;
+}
+
+/// The same, with `--leftover-sweep-time`: how long after its start
+/// zebra-rs removes what an earlier run left and no protocol has installed
+/// again. That is also when it ends the resync of an engine which kept the
+/// state of that run, and 120 s, the default, is long for a scenario which
+/// waits for it.
+#[when(
+    expr = "I start zebra-rs in namespace {string} claiming the BGP routes of the main table and sweeping leftovers after {int} seconds"
+)]
+async fn start_zebra_rs_claim_main_bgp_sweep(world: &mut World, namespace: String, seconds: u64) {
+    start_zebra_rs_claiming(world, &namespace, Some(seconds)).await;
+}
+
+async fn start_zebra_rs_claiming(world: &mut World, namespace: &str, sweep: Option<u64>) {
+    let scoped = world.ns(namespace);
     let log_file = format!("logs/{}.log", scoped);
     world.mark_log_start(&scoped);
-    let pid_file = world.pid_file(&namespace);
-    let _child = netns::spawn_in_netns_env(
-        &scoped,
-        &[],
-        "zebra-rs",
-        &[
-            "--daemon",
-            "--log-output=file",
-            &format!("--log-file={}", log_file),
-            &format!("--pid-file={}", pid_file),
-            "--claim-main-bgp",
-        ],
-    )
-    .await
-    .expect("Failed to start zebra-rs");
+    let pid_file = world.pid_file(namespace);
+    let mut args = vec![
+        "--daemon".to_string(),
+        "--log-output=file".to_string(),
+        format!("--log-file={}", log_file),
+        format!("--pid-file={}", pid_file),
+        "--claim-main-bgp".to_string(),
+    ];
+    if let Some(seconds) = sweep {
+        args.push(format!("--leftover-sweep-time={seconds}"));
+    }
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _child = netns::spawn_in_netns_env(&scoped, &[], "zebra-rs", &args)
+        .await
+        .expect("Failed to start zebra-rs");
     zebra_rs_ready(world, &scoped, &pid_file).await;
     println!(
         "✓ zebra-rs started in namespace {} claiming main-table BGP routes (pid file {})",

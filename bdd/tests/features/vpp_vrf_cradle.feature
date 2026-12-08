@@ -89,6 +89,33 @@ Feature: An interface zebra-rs puts in a VRF is in that VRF's table in VPP
     And VPP command "show trace max 100" in namespace "r1" should contain "ipv4 via 10.1.2.2 tap2"
     And command "nstat -asz --json IpForwDatagrams" in namespace "r1" should eventually contain '"IpForwDatagrams":0}'
 
+  Scenario: A zebra-rs that starts again leaves the interfaces in their table
+    Given the test topology exists
+    And VPP is running in namespace "r1"
+    # What VPP was told of ports so far: two, each moved into the table
+    # once for IPv4 and once for IPv6.
+    Then VPP command "show cradle" in namespace "r1" should contain "ports:         2, 2 tables, 4 moves of an interface"
+    When I stop zebra-rs in namespace "r1"
+    And I start zebra-rs in namespace "r1"
+    And I apply config "r1.yaml" to namespace "r1"
+    # The new zebra-rs begins a resync and names its ports again. It knows
+    # each of them before it knows the VRF device, which Linux made after
+    # them: it waits for that, and does not say "no VRF" meanwhile.
+    Then VPP command "show cradle" in namespace "r1" should eventually contain ", 2 sessions"
+    And show command "show ebpf" in namespace "r1" should eventually contain "features: resync"
+    And show command "show ebpf" in namespace "r1" should eventually contain "2 attached"
+    And the zebra-rs log in namespace "r1" should contain "attached port e1 (ifindex"
+    And the zebra-rs log in namespace "r1" should not contain "vrf 0)"
+    # Nothing moved, and nothing was removed.
+    And VPP command "show cradle" in namespace "r1" should contain "ports:         2, 2 tables, 4 moves of an interface"
+    And VPP command "show cradle" in namespace "r1" should contain "flushes:       0,"
+    And VPP command "show interface address tap1" in namespace "r1" should contain "L3 10.1.1.1/24 ip4 table-id"
+    And VPP command "show interface address tap2" in namespace "r1" should contain "L3 2001:db8:2::1/64 ip6 table-id"
+    And VPP command "show cradle" in namespace "r1" should eventually contain "routes:        1 ip4, 1 ip6"
+    And ping from "h1" to "10.99.0.1" should succeed
+    And ping from "h1" to "2001:db8:99::1" should succeed
+    And VPP command "show cradle" in namespace "r1" should contain ", 0 failed, 0 refused, 0 invalid"
+
   Scenario: An interface that leaves the VRF goes back to the default table
     Given the test topology exists
     And VPP is running in namespace "r1"
