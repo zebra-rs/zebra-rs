@@ -22,8 +22,16 @@
 //!
 //! The Adj-RIBs-Out are not sent yet.
 //!
-//! [`Bmp`] is what the BGP task itself holds. With no target configured it
+//! [`Bmp`] is what a BGP task itself holds. With no target configured it
 //! is empty and every tap is one `is_active()` that says no.
+//!
+//! **VRFs.** The targets belong to the default instance. The task of a
+//! VRF that reports to some of them (`router bgp vrf <name> bmp target
+//! <target>`) holds a [`Bmp`] of its own, whose handles follow those
+//! targets ([`Bmp::follow`]): it is told of them, and of their sessions,
+//! by the default instance ([`BmpVrfMsg`]), and feeds the same queues
+//! under its own [`BmpInstance`]. So far it reports its sessions — a
+//! Peer Up and a Peer Down for each neighbor — and not its RIBs.
 
 pub mod adj_rib_in;
 pub mod config;
@@ -40,11 +48,14 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+use crate::bgp::peer::{self, State};
+use crate::bgp::peer_map::PeerMap;
 use crate::bgp::route::{BgpRib, PathKey};
 use crate::bgp::shard::pool::ShardPool;
 use crate::bgp::shard::{BgpShard, ShardMsg};
@@ -54,29 +65,57 @@ use crate::bgp_bmp_trace;
 use adj_rib_in::{DumpPeer, Received, ReceivedLog};
 pub use config::{BmpFamily, BmpTargetConfig, BmpView};
 use event::NeighborRib;
-pub use event::{BmpEvent, BmpNotice, BmpPeerId, BmpPeerUp, DownCause, PeerFamilies, StatsDue};
+pub use event::{
+    BmpEvent, BmpInstance, BmpNotice, BmpPeerId, BmpPeerUp, BmpScope, DownCause, PeerFamilies,
+    StatsDue,
+};
 pub use loc_rib::LocRibIdentity;
 use stats::{StatsGather, WorkerCount};
+pub use target::TargetSeed;
 use target::{DumpJob, TargetHandle};
 
 /// How long a dump that found every queue half full waits before it looks
 /// again.
 const DUMP_PARK: Duration = Duration::from_millis(20);
 
-/// The BGP task's side of BMP.
+/// What the default instance tells the task of a VRF about the targets
+/// the VRF reports to.
+#[derive(Debug)]
+pub enum BmpVrfMsg {
+    /// The targets the VRF reports to, as they are now: all of them,
+    /// each with the session it has open.
+    Targets(Vec<TargetSeed>),
+    /// What the task of one of them said about a session.
+    Notice(BmpNotice),
+}
+
+/// A BGP task's side of BMP: the default instance's, or a VRF's.
 #[derive(Debug)]
 pub struct Bmp {
-    /// The targets as configured, staged by the config callbacks.
+    /// The targets as configured, staged by the config callbacks. In the
+    /// default instance only: a VRF configures none.
     pub config: BTreeMap<String, BmpTargetConfig>,
     /// A callback touched [`Self::config`] in this commit.
     pub dirty: bool,
-    /// The running targets, as of the last commit.
+    /// The VRFs are to be told the targets they report to again: the
+    /// targets changed in this commit, or what a VRF reports to did.
+    pub vrfs_dirty: bool,
+    /// The instance this is the BMP side of.
+    from: BmpInstance,
+    /// How the per-peer header of its neighbors names it. `None` for a
+    /// VRF that nothing names ([`BmpScope::of_vrf`]): it reports to no
+    /// target, whatever it is told to follow.
+    pub scope: Option<BmpScope>,
+    /// The running targets, as of the last commit. In a VRF: the ones
+    /// it reports to, followed ([`Self::follow`]).
     pub targets: BTreeMap<String, TargetHandle>,
     /// The Peer Up of every Established session, by peer ident: what a
     /// target that connects later is told, and what a Peer Down takes its
     /// per-peer header from, so that the two always name the same peer.
     /// Empty while there is no target.
     pub peers: BTreeMap<usize, Arc<BmpPeerUp>>,
+    /// How many those are ([`Self::peers_up`]).
+    peers_up: Arc<AtomicUsize>,
     /// The epoch of the last Peer Up made ([`BmpPeerUp::epoch`]).
     epoch: u32,
     /// With shard workers: the run their noting of the IPv4 Adj-RIBs-In
@@ -101,8 +140,12 @@ impl Default for Bmp {
         Bmp {
             config: BTreeMap::new(),
             dirty: false,
+            vrfs_dirty: false,
+            from: BmpInstance::DEFAULT,
+            scope: Some(BmpScope::Global),
             targets: BTreeMap::new(),
             peers: BTreeMap::new(),
+            peers_up: Arc::default(),
             epoch: 0,
             received_run: 0,
             stats_round: 0,
@@ -114,6 +157,17 @@ impl Default for Bmp {
 }
 
 impl Bmp {
+    /// The BMP side of the task of a VRF, whose neighbors are reported
+    /// as `scope` says. It reports to nobody until it is told the
+    /// targets to follow ([`Self::follow`]), and never without a scope.
+    pub fn of_a_vrf(scope: Option<BmpScope>) -> Self {
+        Bmp {
+            from: BmpInstance::of_a_vrf(),
+            scope,
+            ..Default::default()
+        }
+    }
+
     /// Whether there is anybody to report to. Every tap asks this first.
     pub fn is_active(&self) -> bool {
         !self.targets.is_empty()
@@ -146,6 +200,7 @@ impl Bmp {
             families,
         });
         self.peers.insert(ident, up.clone());
+        self.count_peers();
         up
     }
 
@@ -165,8 +220,197 @@ impl Bmp {
         let Some(up) = self.peers.remove(&ident) else {
             return;
         };
+        self.count_peers();
         let down = Arc::new(event::peer_down(&up.up, cause));
         self.feed(BmpEvent::PeerDown { id: up.id, down });
+    }
+
+    /// A session of the instance began or ended in the FSM step that
+    /// just ran on `ident`. `prev` is the state before it; `received` is
+    /// the NOTIFICATION the step's event carried, if it was one. Returns
+    /// the epoch of the Peer Up, when the step made one.
+    pub fn session_transition(
+        &mut self,
+        peers: &mut PeerMap,
+        ident: usize,
+        prev: Option<State>,
+        received: Option<bytes::Bytes>,
+    ) -> Option<u32> {
+        let scope = self.scope?;
+        let was = prev.is_some_and(|s| s.is_established());
+        let peer = peers.get_mut_by_idx(ident)?;
+        match (was, peer.state.is_established()) {
+            (false, true) => match event::peer_up(peer, scope) {
+                Some(up) => Some(self.peer_up(ident, up, PeerFamilies::of(peer))),
+                None => {
+                    tracing::debug!(
+                        peer = %peer.address,
+                        "bmp: no OPEN on record for the session; not reported",
+                    );
+                    None
+                }
+            },
+            (true, false) => {
+                let cause = DownCause {
+                    reason: peer
+                        .last_reset
+                        .map_or(peer::PeerDownReason::Unknown, |(reason, _)| reason),
+                    sent: peer.notification_sent.take(),
+                    received,
+                };
+                self.peer_down(ident, cause);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Record the Peer Up of every session of `peers` that is
+    /// Established now: there is somebody to report to from here on. A
+    /// neighbor on an interface has no address to be listed under, hence
+    /// `iter_all`. Returns each neighbor recorded, with the epoch of its
+    /// Peer Up.
+    pub fn collect_peers(&mut self, peers: &PeerMap) -> Vec<(usize, u32)> {
+        let mut recorded = Vec::new();
+        let Some(scope) = self.scope else {
+            return recorded;
+        };
+        for (_, peer) in peers.iter_all() {
+            if peer.state.is_established()
+                && let Some(up) = event::peer_up(peer, scope)
+            {
+                let up = self.record_peer(peer.ident, up, PeerFamilies::of(peer));
+                recorded.push((peer.ident, up.epoch));
+            }
+        }
+        recorded
+    }
+
+    /// The targets a VRF reports to, as they are now; `peers` are the
+    /// VRF's neighbors. With the first target the Peer Up of every
+    /// Established session is put on record, and with the last it is
+    /// dropped: it is kept only while there is somebody to send it to. A
+    /// target whose session is fed from here on, and was not before, is
+    /// told of every one of them there.
+    pub fn follow(&mut self, seeds: Vec<TargetSeed>, peers: &PeerMap) {
+        // A VRF that nothing names has no way to say whose a neighbor
+        // is. The default instance does not tell it of a target.
+        if self.scope.is_none() {
+            return;
+        }
+        let was_active = self.is_active();
+        let joined = self.follow_targets(seeds);
+        match (was_active, self.is_active()) {
+            (false, true) => {
+                self.collect_peers(peers);
+            }
+            (true, false) => self.forget_peers(),
+            _ => {}
+        }
+        for target in joined {
+            self.session_opened(&target, None);
+        }
+    }
+
+    /// Bring the handles in step with `seeds`. A target that is no
+    /// longer among them is left ([`Self::leave`]) — so is one whose
+    /// name is now another target's, deleted and configured again. A new
+    /// one is followed, and the others keep their handle, with the
+    /// configuration and the session the target has now. Returns the
+    /// targets whose session is fed from here on and was not before.
+    fn follow_targets(&mut self, seeds: Vec<TargetSeed>) -> Vec<String> {
+        let left: Vec<String> = self
+            .targets
+            .iter()
+            .filter(|(name, target)| {
+                !seeds
+                    .iter()
+                    .any(|seed| seed.name == **name && seed.id == target.id)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in left {
+            self.leave(&name);
+        }
+        let mut joined = Vec::new();
+        for seed in seeds {
+            let name = seed.name.clone();
+            let fed = match self.targets.get_mut(&name) {
+                Some(target) => target.refollow(seed),
+                None => {
+                    let target = TargetHandle::follow(seed, self.from);
+                    let fed = target.is_up();
+                    self.targets.insert(name.clone(), target);
+                    fed
+                }
+            };
+            if fed {
+                joined.push(name);
+            }
+        }
+        joined
+    }
+
+    /// Drop the record of the Established sessions: there is nobody
+    /// left to report them to.
+    pub fn forget_peers(&mut self) {
+        self.peers.clear();
+        self.count_peers();
+    }
+
+    /// The number of sessions reported up, where `show bgp bmp` reads
+    /// it: for a VRF that is another task.
+    pub fn peers_up(&self) -> Arc<AtomicUsize> {
+        self.peers_up.clone()
+    }
+
+    fn count_peers(&self) {
+        self.peers_up.store(self.peers.len(), Ordering::Relaxed);
+    }
+
+    /// Stop reporting to the target `name`. The sessions of the
+    /// neighbors it was told of go on, so each is taken back with a Peer
+    /// Down that says so (RFC 7854 §4.9, reason 5).
+    fn leave(&mut self, name: &str) {
+        let Some(mut target) = self.targets.remove(name) else {
+            return;
+        };
+        for up in self.peers.values() {
+            let down = Arc::new(event::peer_unmonitored(&up.up));
+            target.feed(name, BmpEvent::PeerDown { id: up.id, down });
+        }
+    }
+
+    /// A session of `target` is fed from here on: it has just opened, or
+    /// this instance has just joined it. RFC 7854 §3.3: a Peer Up for
+    /// every monitored peer that is Established; then, from the default
+    /// instance, the RIBs the target is shown. `identity` is as for
+    /// [`Self::notice`].
+    pub fn session_opened(&mut self, target: &str, identity: Option<LocRibIdentity>) {
+        let Some(handle) = self.targets.get_mut(target) else {
+            return;
+        };
+        for up in self.peers.values() {
+            handle.feed(target, BmpEvent::PeerUp(up.clone()));
+        }
+        // The task of a VRF reports its sessions, and not its RIBs.
+        if !self.from.is_default() {
+            return;
+        }
+        // What each of them sent, and what policy left of it: every
+        // route, and an End-of-RIB per neighbor.
+        let peers = self.peers.iter().map(|(ident, up)| {
+            let peer = DumpPeer {
+                epoch: up.epoch,
+                families: up.families,
+            };
+            (*ident, peer)
+        });
+        if handle.adj_in_start(peers) {
+            self.arm_tick(None);
+        }
+        // Then the Loc-RIB, and every route in it.
+        self.loc_rib_sync(identity);
     }
 
     /// A target task reports. A notice from a task that is no longer the
@@ -192,31 +436,17 @@ impl Bmp {
                 tx,
             } => {
                 let handle = self.targets.get_mut(&target).filter(|t| t.id == id)?;
-                bgp_bmp_trace!(
-                    tracing,
-                    bmp_target = %target,
-                    "session to the monitoring station is up",
-                );
+                // The default instance says it for the router: a VRF
+                // that follows the target would say it again.
+                if self.from.is_default() {
+                    bgp_bmp_trace!(
+                        tracing,
+                        bmp_target = %target,
+                        "session to the monitoring station is up",
+                    );
+                }
                 handle.attach(session, tx);
-                // RFC 7854 §3.3: after the Initiation, a Peer Up for every
-                // monitored peer that is Established.
-                for up in self.peers.values() {
-                    handle.feed(&target, BmpEvent::PeerUp(up.clone()));
-                }
-                // Then what each of them sent, and what policy left of
-                // it: every route, and an End-of-RIB per neighbor.
-                let peers = self.peers.iter().map(|(ident, up)| {
-                    let peer = DumpPeer {
-                        epoch: up.epoch,
-                        families: up.families,
-                    };
-                    (*ident, peer)
-                });
-                if handle.adj_in_start(peers) {
-                    self.arm_tick(None);
-                }
-                // Then the Loc-RIB, and every route in it.
-                self.loc_rib_sync(identity);
+                self.session_opened(&target, identity);
             }
             BmpNotice::Down {
                 target,
@@ -225,12 +455,14 @@ impl Bmp {
                 reason,
             } => {
                 let handle = self.targets.get_mut(&target).filter(|t| t.id == id)?;
-                bgp_bmp_trace!(
-                    tracing,
-                    bmp_target = %target,
-                    reason = %reason,
-                    "session to the monitoring station is down",
-                );
+                if self.from.is_default() {
+                    bgp_bmp_trace!(
+                        tracing,
+                        bmp_target = %target,
+                        reason = %reason,
+                        "session to the monitoring station is down",
+                    );
+                }
                 handle.detach(session);
             }
             BmpNotice::StatsDue {

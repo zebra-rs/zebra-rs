@@ -19,7 +19,7 @@ use crate::bgp::shard::{ShardMsg, ShardOut};
 use super::super::Gathered;
 use super::super::adj_rib_in::{DumpPeer, Received, ReceivedLog};
 use super::super::config::BmpView;
-use super::super::event::{BmpEvent, BmpPeerId, PeerFamilies};
+use super::super::event::{BmpEvent, BmpPeerId, Fed, PeerFamilies};
 use super::super::update::tests::{decode, decode_add_path};
 use super::*;
 
@@ -856,9 +856,9 @@ async fn what_the_pool_accepts_is_reported_from_the_mirror() {
 }
 
 /// The events a queue holds, taken off it.
-fn drain(rx: &mut mpsc::Receiver<BmpEvent>, into: &mut Vec<BmpEvent>) {
-    while let Ok(event) = rx.try_recv() {
-        into.push(event);
+fn drain(rx: &mut mpsc::Receiver<Fed>, into: &mut Vec<BmpEvent>) {
+    while let Ok(fed) = rx.try_recv() {
+        into.push(fed.event);
     }
 }
 
@@ -877,6 +877,7 @@ fn event_said(event: &BmpEvent) -> String {
         BmpEvent::PeerUp(_) => "up".to_string(),
         BmpEvent::PeerDown { .. } => "down".to_string(),
         BmpEvent::Stats { .. } => "stats".to_string(),
+        BmpEvent::InstanceGone => "gone".to_string(),
     }
 }
 
@@ -918,7 +919,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     // Two are written: there is room for two more.
     let mut read = Vec::new();
     for _ in 0..2 {
-        read.push(rx.recv().await.unwrap());
+        read.push(rx.recv().await.unwrap().event);
     }
     router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 4);
@@ -938,7 +939,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
         expected.push(format!("{view} eor"));
     }
     assert_eq!(said, expected, "every route once, in the table's order");
-    assert_eq!(router.target("c1").overruns, 0);
+    assert_eq!(router.target("c1").overruns(), 0);
     assert_eq!(router.target("c1").adj_in_dump(), Some((false, 20)));
     // Half the queue, and the End-of-RIB that closes a table.
     assert!(router.target("c1").queue_peak().0 <= 5);
@@ -989,7 +990,7 @@ async fn a_walk_shared_by_many_neighbors_stays_within_the_queue() {
         assert!(router.target("c1").is_up(), "the queue was overrun");
     }
     drain(&mut rx, &mut read);
-    assert_eq!(router.target("c1").overruns, 0);
+    assert_eq!(router.target("c1").overruns(), 0);
 
     let routes: Vec<(String, usize)> = read
         .iter()
@@ -1081,8 +1082,8 @@ async fn a_change_during_the_dump_is_reported_at_once() {
     let mut ends = 0;
     let mut turns = 0;
     loop {
-        while let Ok(event) = rx.try_recv() {
-            match event {
+        while let Ok(fed) = rx.try_recv() {
+            match fed.event {
                 BmpEvent::Route(route) => {
                     let key = (route.post_policy, route.prefix.to_string());
                     match route.attr {
@@ -1281,7 +1282,7 @@ async fn the_dump_asks_each_shard_worker_for_its_part_a_chunk_at_a_time() {
     expected.extend((20..22).map(|second| format!("pre +10.{second}.0.0/16")));
     expected.push("pre eor".to_string());
     assert_eq!(said, expected, "every route once, each table closed once");
-    assert_eq!(router.target("c1").overruns, 0);
+    assert_eq!(router.target("c1").overruns(), 0);
     assert_eq!(router.target("c1").adj_in_dump(), Some((false, 11)));
     assert!(router.target("c1").queue_peak().0 <= 5);
 

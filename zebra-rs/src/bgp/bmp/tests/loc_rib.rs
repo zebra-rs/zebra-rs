@@ -414,7 +414,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     // Two are written: there is room for two more.
     let mut read = Vec::new();
     for _ in 0..2 {
-        read.push(rx.recv().await.unwrap());
+        read.push(rx.recv().await.unwrap().event);
     }
     router.bmp.dump_tick(&router.shard, None);
     assert_eq!(router.target("c1").queued(), 4);
@@ -422,14 +422,14 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
 
     // Read on until the dump is through.
     while router.target("c1").dump_running() {
-        while let Ok(event) = rx.try_recv() {
-            read.push(event);
+        while let Ok(fed) = rx.try_recv() {
+            read.push(fed.event);
         }
         assert!(read.len() <= 100, "the dump goes round in circles");
         router.bmp.dump_tick(&router.shard, None);
     }
-    while let Ok(event) = rx.try_recv() {
-        read.push(event);
+    while let Ok(fed) = rx.try_recv() {
+        read.push(fed.event);
     }
     let prefixes: Vec<String> = read
         .iter()
@@ -448,7 +448,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
             ..
         })
     ));
-    assert_eq!(router.target("c1").overruns, 0);
+    assert_eq!(router.target("c1").overruns(), 0);
     assert_eq!(router.target("c1").loc_rib().unwrap().dumped, 10);
     // Never more than half the queue.
     assert_eq!(router.target("c1").queue_peak(), (4, 8));
@@ -481,8 +481,8 @@ async fn a_change_during_the_dump_is_reported_at_once() {
     let mut table: std::collections::BTreeMap<String, String> = Default::default();
     let mut turns = 0;
     loop {
-        while let Ok(event) = rx.try_recv() {
-            if let BmpEvent::Route(route) = event {
+        while let Ok(fed) = rx.try_recv() {
+            if let BmpEvent::Route(route) = fed.event {
                 match route.attr {
                     Some(attr) => {
                         let path = attr.aspath.as_ref().unwrap().to_string();

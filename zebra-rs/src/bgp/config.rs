@@ -5819,6 +5819,10 @@ impl Bgp {
             super::vrf_config::config_vrf_inter_as_hybrid,
         );
         self.callback_add(
+            "/router/bgp/vrf/bmp/target",
+            super::vrf_config::config_vrf_bmp_target,
+        );
+        self.callback_add(
             "/router/bgp/vrf/neighbor",
             super::vrf_config::config_vrf_neighbor,
         );

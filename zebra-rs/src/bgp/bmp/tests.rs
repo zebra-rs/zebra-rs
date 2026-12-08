@@ -26,6 +26,7 @@ use super::{Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity, StatsDue
 mod adj_rib_in;
 mod loc_rib;
 mod stats;
+mod vrf;
 
 /// Nothing here should take long; a test that waits this long has failed.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -479,7 +480,7 @@ async fn a_station_that_does_not_keep_up_is_reset() {
             tokio::task::yield_now().await;
         }
     }
-    assert_eq!(router.target("c1").overruns, 1);
+    assert_eq!(router.target("c1").overruns(), 1);
 
     // Now it reads: whole messages, the last of them the Termination.
     let rest = conn.rest().await;

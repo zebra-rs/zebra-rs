@@ -277,6 +277,7 @@
 /router/bgp/vrf/afi-safi/mup/segment/lookup-network-instance
 /router/bgp/vrf/afi-safi/mup/segment/mup-ext-comm
 /router/bgp/vrf/afi-safi/mup/segment/prefix
+/router/bgp/vrf/bmp/target
 /router/bgp/vrf/encapsulation
 /router/bgp/vrf/evpn/advertise-ipv4
 /router/bgp/vrf/evpn/advertise-ipv6

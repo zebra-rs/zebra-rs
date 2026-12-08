@@ -1027,6 +1027,32 @@ module zebra-bgp-vrf {
            the import fan-out and by eBGP AS-path. Default false leaves an
            ordinary intra-AS L3VPN VRF unchanged.";
       }
+      container bmp {
+        ext:help "BGP Monitoring Protocol (BMP, RFC 7854) for this VRF";
+        description
+          "What of this VRF's BGP the monitoring stations are told. The
+           stations themselves are configured once, under `router bgp
+           bmp`.";
+        list target {
+          ext:help "Monitoring station to report this VRF to";
+          key "name";
+          description
+            "A target of `router bgp bmp target` that is told of this
+             VRF. Without it nothing of the VRF reaches the station. With
+             it, the station is sent a Peer Up and a Peer Down for the
+             sessions of the VRF's neighbors: peer type 1 with the VRF's
+             route distinguisher, or, for a VRF that has none, peer type 2
+             with the number of its kernel routing table. A name no target
+             has is accepted and takes effect when a target of that name
+             is configured.";
+          leaf name {
+            ext:help "Target name";
+            type string;
+            description
+              "Name of a target under `router bgp bmp target`.";
+          }
+        }
+      }
       container evpn {
         ext:help "EVPN Type-5 (IP Prefix) service for this VRF";
         description

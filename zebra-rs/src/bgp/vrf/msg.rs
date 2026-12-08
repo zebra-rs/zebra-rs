@@ -308,6 +308,15 @@ pub enum BgpVrfMsg {
     /// match context and the decap target.
     MupSegmentCatalog(crate::bgp::vrf_config::MupSegmentCatalog),
 
+    /// BMP: the targets this VRF reports to (`router bgp vrf <name> bmp
+    /// target <target>`), or what the task of one of them said about a
+    /// session. The targets and their tasks belong to the default
+    /// instance, which is the only one a target's task speaks to; it
+    /// passes on here what a VRF that reports to the target has to know.
+    /// As with [`Self::Tracing`], the configuration of a target is
+    /// instance-wide and never reaches this task by config dispatch.
+    Bmp(crate::bgp::bmp::BmpVrfMsg),
+
     /// Tear the VRF task down cleanly. The event loop exits on the
     /// next select iteration after receiving this. Used by
     /// `despawn_bgp_vrf` and during daemon shutdown.
