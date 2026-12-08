@@ -1,0 +1,896 @@
+# zebra-rs on VPP — integration design (Plan A vs Plan B)
+
+Status: **proposal — nothing is implemented, nothing was built or run.**
+Written: 2026-12-07. Revised the same day: Plan B is now a grpc++ server
+inside VPP, not a separate daemon (D1); the plugin is carried privately (D7),
+targets VPP master (D8), and listens on a path socket (D9).
+Scope: how zebra-rs (control plane) and the cradle data-plane contract
+(`cradle.proto`) should drive fd.io VPP. Compares the two candidate plans,
+maps the contract onto VPP feature by feature, and recommends one.
+Checked against: vpp `bb31c2618` (v27.02-rc0-1301), zebra-rs `aa4ff91b`,
+cradle-rs `5cdc41d` (both at cradle version 1.1.10).
+
+Path convention: `vpp/…`, `zebra-rs/…` and `cradle-rs/…` are the three
+checkouts. Short zebra-rs paths such as `fib/cradle.rs` are under
+`zebra-rs/zebra-rs/src/`; short cradle paths such as `control.rs` are under
+`cradle-rs/crates/cradle/src/`. VPP behaviour described here was read from
+source, not tested; anything I could only infer is marked *(inferred)*.
+
+The two plans:
+
+- **Plan A** — zebra-rs calls VPP directly through "VPP's Rust API".
+- **Plan B** — VPP itself serves `cradle.proto`: a VPP plugin embeds a grpc++
+  server and converts Cradle calls into VPP calls. zebra-rs is the
+  `CradleClient` today, so VPP is the `Cradle` *server*. No new daemon.
+
+---
+
+## 0. Verdict
+
+**Build Plan B: a VPP plugin (working name `cradle`) that embeds grpc++,
+serves the existing `cradle.v1.Cradle` service on a path Unix socket, and
+programs VPP from inside the process.** zebra-rs stays a `CradleClient`.
+Forwarding features VPP lacks are added as C plugin code later. The plugin is
+carried in a private branch of VPP master, not offered upstream.
+
+Why, in order of weight:
+
+1. **zebra-rs already speaks the contract.** It calls 52 of the 55 RPCs in its
+   copy of `cradle.proto`, with a desired-state mirror and replay already in
+   place (§1.1). Plan B reuses that. Plan A has to thread a third backend
+   through a `FibHandle` that has no backend abstraction.
+2. **Plan A's premise does not hold, and only Plan A depends on it.** There is
+   no usable "VPP Rust API" (§1.3). Plan A must write a Rust client for the
+   VPP binary API first. Plan B needs no client library at all: the plugin
+   calls VPP's C functions directly, the way VPP's own linux-nl plugin does.
+3. **Nothing new to deploy.** One process (VPP), one hop from zebra-rs, no
+   binary-API serialisation between the translation and the FIB.
+4. **Each future control-plane feature is implemented once in zebra-rs**
+   instead of once per data plane.
+
+What Plan B costs, and where this document deals with it:
+
+- **gRPC runs inside the forwarding process.** A crash in grpc++, protobuf or
+  the translation code stops forwarding, and RPC handlers share VPP's main
+  thread. §4.2 sets the threading rules that contain this.
+- **VPP is a C project.** This would be its first C++ plugin, with grpc++ and
+  protobuf as new build and runtime dependencies. The plugin follows VPP
+  master, so it is rebased and rebuilt as master moves, and upgrading it
+  means restarting VPP (§4.4).
+- **zebra-rs's tee awaits one RPC at a time inside the RIB loop**, so engine
+  latency is RIB latency until that changes (§8.2).
+- **The contract carries eBPF and Linux assumptions** that the plugin must
+  emulate or that small additive proto changes must define away (§8.1).
+
+What neither plan changes: **VPP itself cannot do part of the contract today**
+— EVPN multihoming, E-Tree, EVPN over SRv6, and several SRv6 behaviours need
+new VPP data-plane code (§5). That work is identical under A and B.
+
+---
+
+## 1. What exists today
+
+### 1.1 zebra-rs
+
+- **The FIB boundary is a concrete struct, not a trait.** `FibHandle`
+  (`zebra-rs/zebra-rs/src/fib/netlink/handle.rs:589`, 8,155 lines) is the
+  netlink writer, selected by `cfg(target_os)`. There is no trait in `fib/`.
+- **Other data planes are "tees" bolted onto it.** `cradle: Option<CradleFib>`
+  and `fpm: Option<FpmFib>` are fields of `FibHandle`. The cradle tee is
+  hand-inlined: 65 references to `self.cradle` in `handle.rs`, 41 cradle
+  wrapper methods on `FibHandle`, about 30 cradle-specific `rib::Message`
+  variants, and dozens of call sites in `rib/` and `bgp/`.
+- **The tee is substantial.** `fib/cradle.rs` is 3,156 lines: about 70 public
+  methods, a `CradleMirror` of every teed object class, and an ordered
+  `replay()` into a fresh engine.
+- **The kernel stays primary for IP routes.** `route_ipv4_add` tees to cradle,
+  then FPM, then installs in the kernel (`handle.rs:1730`). There is no mode
+  that skips the kernel. For features the kernel cannot do (EVPN over
+  SRv6/MPLS, ES, E-Tree, GTP, VPWS, replication slots) cradle is the only
+  data plane.
+- **Each tee call awaits its RPC inline** in the RIB task, with no timeout and
+  no batching (`fib/cradle.rs:1116-1172`; `AddRoute4Batch` is never called).
+  A gRPC error is logged and dropped; the mirror heals it at the next replay.
+- **Engine supervision assumes a cradle binary.** With `system ebpf enabled`,
+  the supervisor adopts an engine already answering `GetStats` at the
+  endpoint, or spawns `$ZEBRA_CRADLE_BIN serve --grpc <endpoint>`
+  (`cradle/supervisor.rs:117`, `:187`). An engine-up edge triggers a full
+  replay. If an adopted engine stops answering, the supervisor falls back to
+  spawning the binary.
+- **Interfaces are Linux names and Linux ifindexes.** Names in `Port`,
+  `L2Domain`, ES ports, `Xconnect`; ifindexes in `Nexthop.oif_index`,
+  `Neighbor*.oif_index`, `LocalSid.oif`, and `FdbEvent.port` coming back.
+- **All protocol I/O is kernel sockets** bound to Linux interfaces: TCP for
+  BGP, raw IP for OSPF, `AF_PACKET` for IS-IS, UDP for BFD. Any VPP deployment
+  therefore needs a Linux netdev per VPP interface that carries control
+  traffic.
+- **Earlier design notes already name this option.** For example
+  `docs/design/bgp-evpn-ar-replicator-dataplane-plan.md` lists "Option B —
+  VPP … via its binary API / a vpp-agent".
+
+### 1.2 cradle-rs and the contract
+
+- `cradle-rs/proto/cradle.proto` defines 69 RPCs: 53 routing/forwarding RPCs
+  and 16 for Kubernetes (CNI, services, policy, L7, masquerade). zebra-rs's
+  copy is a wire-compatible subset of 55.
+- **The daemon has no backend abstraction either.** The tonic service
+  (`cradle-rs/crates/cradle/src/control.rs:3585`) calls a `Control` layer
+  that writes aya maps through a concrete `Dataplane` struct of about 120
+  methods (`dataplane.rs`, 2,802 lines). None of that code carries over to
+  VPP.
+- **Reusable as-is:** the proto, and `cradle ctl` with its JSON config, which
+  is a pure client of any `cradle.v1` server.
+- **The contract assumes Linux owns the ports.** On an L3 `SetPort` the engine
+  reads the kernel's addresses and derives connected and local routes itself
+  (`kernel.rs:48-107`). Neighbours arrive only through `SetNeighbor4/6`. FIB
+  misses, local traffic and ARP fall through to the kernel stack.
+- **There is no version or capability handshake**, and every engine error is
+  returned as `Status::internal`.
+- **Why VPP is attractive at all:** most cradle eBPF tables — per-VRF FIBs,
+  IPv6, nexthops, neighbours, MPLS, local SIDs — are capped at 4,096 entries
+  (`cradle-rs/crates/cradle-ebpf/src/main.rs:94-199`); only the global IPv4
+  table scales.
+- **The gRPC hop is cheap when batched:** cradle measured 1M routes in 2.0 s
+  end to end through `AddRoute4Batch` (`docs/design/large-fib.md:16`).
+
+### 1.3 VPP
+
+**"VPP's Rust API" could mean three things; none is ready to depend on.**
+
+| Candidate | What it is | State |
+|---|---|---|
+| In-tree `vpp/docs/interfacing/rust/index.rst` | A two-line docs stub. No Rust code, no Cargo hook, no Rust generator anywhere in the tree. | "alpha stage", links a 2021 blog post |
+| `ayourtch/vpp-api` crates (`vpp-api-transport`, `vpp-api-gen`, …) | External API client. The transport is built against `libvppapiclient.so`; the visible API is blocking. | Last transport release 0.1.5 (2021-11-26); README says tested with VPP 21.01 and "work-in-progress" |
+| `rshearman/vpp-plugin-rs` | Framework for writing **in-process** VPP plugins in Rust (graph nodes, process nodes, CLI, a `.api` generator). Not an external client. | 0.3.0 (2026-10-24); supports VPP 26.06 (26.10 on main) only; binds no FIB or interface C functions |
+
+**Facts that decide how gRPC can live inside VPP** (all verified in the
+tree):
+
+- **VPP is a C project.** `project(vpp C)` (`vpp/src/CMakeLists.txt:46`), and
+  there is no C++ source under `src/plugins`. The only C++ in `src` is a VAPI
+  test, which calls `enable_language(CXX)` in its own CMake file
+  (`vpp/src/vpp-api/vapi/CMakeLists.txt:100`). That is the build precedent.
+- **A plugin wrapping an external library exists.** The `ssh` plugin finds
+  libssh with `vpp_find_path` / `vpp_plugin_find_library` and disables itself
+  with a warning when it is missing (`vpp/src/plugins/ssh/CMakeLists.txt`).
+  It drives libssh entirely from VPP's file poller on the main thread.
+  grpc++ cannot be driven that way; it brings its own threads.
+- **VPP's own HTTP/2 cannot serve gRPC.** It cannot send trailers
+  (`vpp/src/plugins/http/http_plugin.rst:181`), and gRPC returns its status in
+  trailers. Hence grpc++ on a Linux socket, not VPP's host stack.
+- **Threads VPP did not create look like the main thread.** The thread index
+  is thread-local and defaults to 0 (`vpp/src/vppinfra/unix-misc.c:35`). From
+  such a thread, `vlib_rpc_call_main_thread` runs the callback inline
+  (`vpp/src/vlib/threads.c:1925`), and `vlib_process_signal_event_mt` takes
+  its "already on main" branch (`vpp/src/vlib/node_funcs.h:1193`). Neither is
+  safe to call from a gRPC thread.
+- **The established way to wake the main loop from elsewhere is an `eventfd`
+  registered with `clib_file_add`**; the snort plugin
+  (`vpp/src/plugins/snort/main.c:246-267`), memif and the session layer do
+  this.
+- **Library allocations land on VPP's heap.** `malloc`, `free` and C++
+  `operator new`/`delete` are intercepted (`vpp/src/vppinfra/mem_intercept.c`)
+  and routed to the main heap by default (`vpp/src/vpp/vnet/main.c:98`). The
+  main heap is created locked, so this is thread-safe, but gRPC threads then
+  contend with the main thread for that lock. A command-line switch turns the
+  interception off (`main.c:160`).
+- **`libvnet` hides its symbols from 27.02 on.** Only declarations marked
+  `__clib_export` are callable from a plugin
+  (`vpp/docs/aboutvpp/releasenotes/v26.10.rst:8-28`). The `fib_table_entry_*`
+  functions are marked; every other function the plugin needs must be checked
+  with `vpp/src/scripts/vpp-check-libvnet-exports.sh` and marked if missing.
+- **Other plugins' functions are not linkable.** VXLAN, linux-cp, GTP-U and
+  BFD are plugins in this tree. Another plugin reaches them through
+  `vlib_get_plugin_symbol("x_plugin.so", "fn")`, as the ACL plugin's public
+  header does, or through the binary API.
+- **linux-nl is the model for direct programming.** It calls
+  `fib_table_entry_*` on the main thread, with route add/delete marked
+  MP-safe so the workers are not stopped
+  (`vpp/src/plugins/linux-cp/lcp_router.c:1808-1825`).
+- **grpc++ is available from the distribution.** On this host (Ubuntu 24.04,
+  aarch64) `libgrpc++-dev` is 1.51.1 and protobuf is 3.21.12. The distro gRPC
+  links the system OpenSSL, the same one VPP uses, so there is no
+  BoringSSL/OpenSSL clash. grpc++ is not installed here, so nothing about it
+  was compiled or run.
+
+**The binary API** (relevant to Plan A, and to tests and tooling):
+
+- The only external entry point is the API Unix socket: `/run/vpp/api.sock`
+  with the legacy config; with the YAML config, none unless `api.socket.name`
+  is set (`vpp/src/vlib/api/config.c:62-85`).
+- The wire protocol is small (16-byte frame header, a connect handshake that
+  returns the `name_crc → message id` table, big-endian packed structs), and
+  schemas are published as `*.api.json`. Python's `vpp_papi` and GoVPP are
+  native clients built this way.
+- Several messages relevant here are marked `in_progress` and may change
+  between releases: `ip_route_add_del_v2`, `lcp_itf_pair_add_del_v2/_v3`,
+  `sr_localsid_add_del_v2`.
+
+**linux-cp and linux-nl** (`vpp/src/plugins/linux-cp/`, state:
+`experimental`):
+
+- `linux_cp` creates a Linux tap for a VPP interface (an "LCP pair"), punts
+  control traffic to it, and syncs VPP-side state to Linux. Each pair records
+  the VPP `sw_if_index`, the Linux interface name and the tap's Linux ifindex.
+- `linux_nl` listens to kernel netlink and mirrors into VPP: addresses,
+  neighbours, IPv4/IPv6 routes with multipath, MPLS label routes, and VLAN
+  sub-interfaces. It does **not** mirror interface-to-VRF binding, SRv6
+  (`seg6`/`seg6local`), bridge FDB, or VXLAN devices.
+- Its routes use FIB sources `lcp-rt` (priority 0x10) and `lcp-rt-dynamic`
+  (0x11), which **outrank** routes added through the plain API source (0x80)
+  (`vpp/src/vnet/fib/fib_source.h:245-275`, `lcp_router.c:1924-1928`).
+- With the YAML config, the `linux-cp {}` and `linux-nl {}` startup sections
+  cannot be used; pairs must be created through the API or CLI.
+
+**VPP has no EVPN construct of any kind** — no Ethernet Segment, DF, ESI or
+E-Tree. The only two files in `src/` that mention EVPN are SR documentation.
+
+---
+
+## 2. What both plans must build
+
+These are the bulk of the work and are the same under A and B. Plan A
+additionally needs a Rust client for the VPP binary API (§3.1); Plan B
+additionally needs the gRPC front inside VPP (§4.2).
+
+### 2.1 Interface identity and the slow path
+
+zebra-rs needs Linux netdevs for its protocol sockets and names every port by
+Linux name or ifindex. VPP owns the NICs and names them by `sw_if_index`. So:
+
+- **linux-cp is mandatory.** Every VPP interface that zebra-rs configures or
+  runs a protocol on gets an LCP pair.
+- The translation layer keeps a map from Linux name and ifindex to
+  `sw_if_index`, taken from linux-cp's pair table and kept current.
+  `FdbEvent.port` is translated back the other way.
+- This recreates cradle's deployment shape: the kernel keeps the control
+  plane and the slow path, the engine does the forwarding. zebra-rs keeps
+  installing IP routes in the kernel, which the host stack needs anyway to
+  reach BGP peers through the taps.
+
+### 2.2 Translating the object model
+
+The contract and VPP disagree on what an object is. The translation layer
+owns the difference, with its own object graph, reference counts and
+ordering.
+
+| Contract | VPP | What the translation layer does |
+|---|---|---|
+| `Nexthop{id}` and `NexthopGroup{id}`, referenced by routes | No shared-nexthop object; every route carries its full path set | Keeps the id tables and inlines paths into each route. zebra-rs's ids are content-addressed and never change meaning (`fib/cradle.rs:883-928`), so no route needs re-issuing when a nexthop is "updated". Ids are never freed by zebra-rs, so the layer needs its own cleanup rule. |
+| MAC → remote endpoint (VTEP, PE+label, SID, ES group) | An L2 FIB entry points at exactly one interface (`vpp/src/vnet/l2/l2_fib.h:150`) | Creates one tunnel interface per (remote, bridge domain) on first use, puts it in the bridge domain, points MACs at it, and deletes it when the last user goes. |
+| BUM replication slot per (bridge domain, remote) | Flood-list membership of the bridge domain | The same tunnel interface, joined with a split-horizon group. The contract's veth plumbing has no VPP equivalent and is not emulated. |
+| SRv6 segment list on a nexthop | An SR policy (with a binding SID) plus one steering entry per prefix | One policy per distinct segment list, one steering entry per route. |
+| L3 `SetPort` derives connected routes from kernel addresses | VPP derives them from addresses configured on its own interface | Reads the tap's kernel addresses and sets them on the VPP interface, after binding the VRF table — VPP refuses a table change on an interface that has addresses. |
+| Replace-style lists (`L2Domain.members`, ES ports, `EsNhg`) | Incremental add/remove calls | Diffs against what it last programmed. |
+| VRF = Linux table id; bridge domain = small integer | Table id is any u32 but must be created first, per address family; bridge-domain id is 1 … 2²⁴−1 | Uses the same numbers and creates tables on demand. |
+
+### 2.3 Restart and resync
+
+- Routes go in under the layer's own FIB source, so "everything this
+  controller owns" is identifiable and kept apart from linux-nl's routes.
+- A client that reconnects replays its whole desired state. To remove what
+  was withdrawn while it was away without interrupting traffic, the engine
+  needs to know where the replay begins and ends, then sweep what was not
+  re-sent. VPP has the primitive (`ip_table_replace_begin/end`,
+  `vpp/src/vnet/ip/ip.api:134-149`); the contract lacks the markers (§8.1).
+
+### 2.4 New VPP data-plane code
+
+See §5.3. C plugin code with its own `.api` file. Same work under both plans.
+
+---
+
+## 3. Plan A — zebra-rs calls VPP directly
+
+```
+zebra-rs RIB task
+ ├─ netlink FibHandle ─────────────► Linux kernel (taps from linux-cp)
+ ├─ cradle tee (gRPC) ─────────────► cradle eBPF            [existing]
+ ├─ fpm tee ───────────────────────► SONiC fpmsyncd         [existing]
+ └─ vpp tee (NEW) ─ Rust API client ─► /run/vpp/api.sock ─► VPP
+```
+
+### 3.1 The Rust API client Plan A needs first
+
+A pure-Rust, async, socket-only client generated from `*.api.json`:
+
+- Transport: tokio `UnixStream`, the 16-byte framing, the connect handshake,
+  per-connect message-id resolution, `context` correlation, and a reader task
+  that always drains the socket — VPP applies no backpressure and buffers
+  without bound toward a slow reader
+  (`vpp/src/vlib/api/socket_api.c:139-154`).
+- Codegen: scalars, sized enums and flags, aliases, discriminated unions,
+  fixed and length-prefixed arrays and strings, and the two byte-order
+  exceptions (`f64` is host order, `client_index` is opaque).
+- Patterns: request/reply, `_dump`/`_details` terminated by `control_ping`,
+  cursor streams that return `EAGAIN`, and `want_*` event subscriptions.
+- A CRC check at connect against what the running VPP offers.
+
+Adopting the 2021 crates or linking `libvppapiclient`/VAPI would not shorten
+this meaningfully.
+
+### 3.2 What has to be written in zebra-rs
+
+- `fib/vpp.rs`: the translation layer of §2.2 and the resync logic of §2.3,
+  including a mirror like `CradleMirror`. `fib/cradle.rs` at 3,156 lines is
+  the lower bound for its size; the VPP object graph makes it larger.
+- Wiring: either a third hand-inlined tee at every place the cradle tee is
+  called today, or first a refactor that introduces a data-plane trait across
+  `handle.rs`, the RIB messages and the BGP producers.
+- A VPP counterpart of `cradle/inst.rs` (ports, bridge domains), new config
+  under `system`, and `show` commands.
+
+**Pros**
+
+- Everything is Rust, in one repository, with no C or C++ to write for the
+  control path.
+- VPP stays untouched and stock for everything in §5.1; a translation bug
+  cannot crash the data plane.
+- Full RIB context at the point of translation: route protocol and distance,
+  blackhole routes, recursive nexthops. Nothing has to be squeezed through a
+  proto first.
+- VPP-native features are reachable without touching the contract: delegated
+  BFD sessions, recursive paths, per-route counters.
+- No eBPF-shaped concepts to emulate (veth slots, the BUM sentinel, map
+  flag bits).
+
+**Cons**
+
+- **A Rust client for the VPP API has to be written and maintained first**,
+  tracking API CRCs, several of them `in_progress`.
+- **No seam to plug into.** The cradle tee touches about 15 generic
+  `FibHandle` methods, 41 wrappers and about 30 RIB message variants. A third
+  backend triples that, or forces the trait refactor before any VPP work
+  starts.
+- **Every future data-plane feature is implemented three times in zebra-rs**
+  (netlink, cradle tee, VPP tee).
+- **VPP release coupling and VPP object lifecycles move into the routing
+  daemon** — tunnel interfaces, SR policies, bridge-domain membership, their
+  reference counts and ordering.
+- **A translation bug or a VPP main-thread stall hits the RIB** and the
+  routing protocols with it.
+- Every operation is serialised through the binary API.
+- None of the existing cradle tooling carries over: `cradle ctl`, the config
+  schema, the zebra-driven BDD scenarios.
+
+---
+
+## 4. Plan B — grpc++ inside VPP
+
+```
+zebra-rs (fib/cradle.rs, cradle/inst.rs — reused)
+ │ netlink (primary)                  │ gRPC cradle.v1 over a Unix socket
+ ▼                                    ▼
+Linux kernel ◄─ taps (linux-cp) ─┐  ┌───────────── VPP process ──────────────┐
+ slow path, protocol sockets     │  │ cradle plugin (NEW)                    │
+                                 │  │  gRPC threads: grpc++ server, stubs    │
+                                 │  │      │ request queue + eventfd         │
+                                 │  │      ▼                                 │
+                                 │  │  main thread: process node             │
+                                 │  │      translation (§2.2, §2.3)          │
+                                 │  │      │ direct C calls                  │
+                                 │  │      ▼                                 │
+                                 └──┤  FIB, L2, MPLS, SR, linux-cp, vxlan …  │
+                                    │  forwarding plugin (NEW, C, later §5.3)│
+                                    └────────────────────────────────────────┘
+```
+
+### 4.1 What has to be written
+
+- **The plugin**, in a private branch of the VPP tree as
+  `src/plugins/cradle/` (D7, D8):
+  - a vendored copy of `cradle.proto`, compiled at build time by `protoc` and
+    `grpc_cpp_plugin` into C++ stubs;
+  - the service implementation in C++;
+  - the translation layer in C;
+  - a plain-C bridge header between the two.
+- **Build glue:** `enable_language(CXX)` in the plugin's CMake file, and
+  dependency detection that disables the plugin with a warning when grpc++ or
+  protobuf is absent, following the `ssh` plugin.
+- **Configuration:** a startup stanza for the listen path, registered for
+  both the legacy config and the YAML config. The default is
+  `<runtime-dir>/cradle.sock`, beside VPP's own `api.sock` (D9).
+- **Small proto and zebra-rs changes** (§8).
+
+Nothing is written for a client library, a supervisor, or a second replay
+mirror.
+
+### 4.2 Threading — the rules that make it safe
+
+grpc++ owns its own threads, and VPP's data structures belong to the main
+thread. The design keeps them apart:
+
+1. **gRPC threads never call a VPP function.** They parse the request, copy
+   it into a plain-C request record, push the record onto a queue the plugin
+   owns, and write to an `eventfd`. They use gRPC's callback API, so the RPC
+   stays open after the handler returns.
+2. **The main thread does all the work.** The `eventfd` is registered with
+   `clib_file_add`; its read handler signals the plugin's process node. The
+   node drains the queue, runs the translation, calls VPP's C functions, and
+   completes each RPC with its status.
+3. **The process node works in slices.** After a bounded amount of work it
+   suspends, so a replay or a million-route load does not starve the main
+   loop (CLI, API, timers, punted control traffic).
+4. **Streams go the other way through the same kind of queue.** For
+   `WatchFdb`, `WatchBfd` and `Dump`, the main thread enqueues events and a
+   gRPC thread writes them. The queue is bounded; on overflow the stream is
+   closed and the client re-subscribes, which the contract already defines
+   as "replay the full set".
+5. **gRPC threads stay off the worker cores.** They are pinned to the main
+   core or a configured control core.
+6. **No C++ exception crosses into C**, and the server is shut down from a
+   main-loop exit hook, before static destructors run.
+
+The translation follows linux-nl's practice: route add and delete run
+without stopping the workers; everything else takes the worker barrier.
+
+**Alternative considered for step 2 — the in-process binary API.** A gRPC
+thread could call `vapi_connect_from_vpp` and send ordinary API messages
+through VAPI's C++ bindings. That avoids touching VPP internals from the
+plugin, reaches other plugins uniformly, needs no export markers, and the
+same code could run outside VPP unchanged. Against it: every call is
+marshalled, and the only in-tree user of that entry point is a unit test
+(`vpp/src/plugins/unittest/api_test.c:37`). Direct calls are the reason to be
+in-process, so they are the primary design; this stays the fallback for a
+feature whose C functions are awkward to reach.
+
+### 4.3 The C / C++ boundary
+
+- The C++ side includes gRPC and protobuf headers and the bridge header, and
+  no VPP header. There is no precedent in the tree for including `vnet`
+  headers from C++.
+- The bridge header declares one plain-C request record per RPC and nothing
+  VPP-specific.
+- The C side includes VPP headers and never sees protobuf.
+- Core `vnet` functions are called directly. Each must be exported from
+  `libvnet`; the plugin's change adds `__clib_export` where it is missing.
+- Functions of other plugins (VXLAN, linux-cp, GTP-U, BFD) are resolved with
+  `vlib_get_plugin_symbol` at init. A missing plugin disables the features
+  that need it and is reported through the capability RPC (§8.1).
+
+Because the bridge is plain C, the same translation could later be fronted by
+a `.api` file as well as, or instead of, gRPC. That is the way out if grpc++
+in-process proves untenable: the translation stays in VPP and only the front
+moves.
+
+### 4.4 Lifecycle
+
+- **VPP restarts ⇒ the engine restarts empty.** zebra-rs sees `GetStats` stop
+  and resume, and replays. The plugin keeps no mirror of its own for this.
+- **zebra-rs restarts while VPP keeps forwarding.** First implementation: a
+  new client session flushes everything the plugin owns and takes a fresh
+  replay, which is what happens today when zebra-rs respawns the eBPF
+  engine. With the resync markers of §8.1 the flush becomes a sweep and
+  forwarding is not interrupted.
+- **Upgrading the plugin means restarting VPP.** VPP cannot reload a plugin.
+- **zebra-rs must never spawn an engine on a VPP host.** Its supervisor
+  falls back to spawning the eBPF `cradle` binary when an adopted engine
+  stops answering. An explicit external-engine mode is required before first
+  use, not a later refinement (§8.2).
+
+### 4.5 Variants considered
+
+| Variant | Verdict |
+|---|---|
+| **grpc++ in a VPP plugin** | **Chosen** (D1). |
+| Sidecar agent in Rust: a separate daemon serving `cradle.v1` and driving VPP over the API socket | Not chosen: a new daemon, and it needs the Rust API client of §3.1. It isolates failures better and can be upgraded without restarting VPP. |
+| Sidecar agent in Go using GoVPP (the shape of Ligato's vpp-agent) | Not chosen: a new daemon and a third language. |
+| gRPC on VPP's own HTTP/2 host stack | Not possible: no trailers. |
+| A Rust plugin via `vpp-plugin-rs` | Not viable now: supports VPP 26.06/26.10 only and binds no FIB functions. |
+
+### 4.6 Pros and cons
+
+**Pros**
+
+- **No new daemon and no client library.** One process to deploy, package,
+  supervise and version.
+- **One hop.** zebra-rs → VPP, and the translation calls the FIB directly
+  with no binary-API serialisation.
+- **No new backend in zebra-rs.** The tee, mirror, replay and `show`
+  plumbing are reused. One contract serves two engines.
+- **Each future feature is implemented once in zebra-rs.** The VPP engine
+  picks it up when VPP can forward it.
+- **No API CRC tracking.** The plugin is compiled against the VPP it ships
+  with.
+- **Everything VPP can do is within reach**, including other plugins and new
+  forwarding code, without waiting for a binary API.
+- **Testable without zebra-rs.** `cradle ctl apply` drives it as it drives
+  cradle, and VPP's own Python test framework can speak gRPC to it.
+
+**Cons**
+
+- **Failure coupling with forwarding.** A crash in grpc++, protobuf, abseil
+  or the translation takes the data plane down. Request parsing happens in
+  the forwarding process.
+- **Main-thread contention.** All programming runs on VPP's main thread and
+  must be sliced; gRPC threads contend for the main heap lock.
+- **First C++ in VPP, with heavy dependencies.** grpc++, protobuf, abseil,
+  c-ares and re2 become build and runtime dependencies of a VPP package.
+- **Tied to VPP internals, on a moving target.** There is no stable plugin
+  ABI, and the plugin follows master: every rebase can change an internal
+  function it calls, and the export markers are a carried patch.
+- **No independent upgrade.** A fix to the translation needs a VPP restart.
+- **The contract is cradle-shaped.** It exposes eBPF ABI numbers
+  (`FIB_F_ECMP`, `SRV6_BH_*`, `MPLS_OP_*`), eBPF counter names in `GetStats`,
+  dir24 fields in `GetFibSummary`, and Linux ifindexes. The plugin translates
+  or stubs each one.
+- **Information the proto does not carry** has to be added before VPP can use
+  it: blackhole routes, a capability handshake, resync markers, usable error
+  codes (§8.1).
+- **zebra-rs's tee is synchronous**: every operation is a gRPC round trip
+  inside the RIB loop until §8.2 lands.
+- **A private branch to maintain.** The plugin, its export markers and later
+  the forwarding plugin are a diff against VPP master that has to be rebased
+  for as long as the integration lives.
+
+---
+
+## 5. What VPP can and cannot do for this contract
+
+This section is independent of the plan. "Stock" means this tree with no new
+forwarding code. Appendix A has the RPC-by-RPC table.
+
+### 5.1 Works on stock VPP
+
+- IPv4/IPv6 routing with VRFs, ECMP and weights; neighbours (VPP also resolves
+  ARP and ND itself).
+- MPLS: swap, penultimate-hop pop, pop-and-lookup in a VRF, label imposition
+  with up to 12 labels, pipe and uniform TTL at both ends. The proto's
+  defaults and VPP's differ, so the layer sets the mode explicitly.
+- SRv6 local SIDs: End, End.X, End.T, End.DT4, End.DT6, End.DX2/DX4/DX6, uN
+  and uA (NEXT-C-SID), with locator-prefix SIDs.
+- SRv6 encapsulation via SR policy plus steering, for H.Encaps and H.Insert.
+- Bridge domains, access ports, VLAN sub-interfaces, static and learned MACs,
+  MAC flush, and integrated routing through a BVI.
+- EVPN over VXLAN, single-homed: one VXLAN tunnel per (remote VTEP, VNI) in
+  the bridge domain, over IPv4 or IPv6. Symmetric IRB composes from an L3VNI
+  bridge domain, a BVI carrying the router MAC, and static neighbours.
+- EVPN over MPLS, single-homed, when a PE's unicast and BUM labels are equal:
+  an L2-only MPLS tunnel per (PE, label). The pattern is covered by VPP's own
+  VPLS test (`vpp/test/test_mpls.py:2810`).
+- VPWS over VXLAN, MPLS and SRv6 (End.DX2), one VLAN per service.
+
+### 5.2 Works with caveats
+
+- **Fast reroute.** VPP has no primary/backup path pair; its own header says
+  "failover time is thus route number dependent"
+  (`vpp/src/vnet/fib/fib.h:205-210`). A backup can be expressed with path
+  preference. Making it independent of prefix count needs routes to recurse
+  through a synthetic per-nexthop prefix *(inferred from the code, untested)*.
+  An SRv6 repair path cannot be expressed as a backup at all.
+- **SRv6 encap.** Costs one policy per segment list and one steering entry per
+  prefix. The encap cannot be pinned to a chosen adjacency, and more than one
+  SID always gets a full SRH. Steered entries use the SR source at priority
+  0x10, the same as `lcp-rt`.
+- **GTP-U.** One tunnel interface per (peer, TEID); decap is keyed on the
+  peer's address, not on the local destination as `GtpPdr` specifies.
+- **MAC learning events.** VPP's event channel allows a single subscriber,
+  flushes every learned MAC when the subscription starts
+  (`vpp/src/vnet/l2/l2_api.c:234`), can drop events under load, carries no
+  bridge-domain id, and ages in whole minutes. The layer must keep its own
+  learned-MAC table, serve `WatchFdb` from it, and reconcile against the L2
+  FIB. In-process, the plugin may be able to read the L2 FIB directly instead
+  of using the event channel, which would remove most of these limits; that
+  depends on which L2 functions `libvnet` exports and is not yet checked.
+- **Interface scale.** Tunnel interfaces number remotes × bridge domains.
+- **Split horizon.** One group id per interface, tested for equality
+  (`vpp/src/vnet/l2/l2_output.c:113-121`). It can isolate the core, or local
+  E-Tree leaves, but not several independent rules at once.
+
+### 5.3 Needs new VPP data-plane code
+
+Ordered by how much of the contract each one unblocks.
+
+| # | New code | Unblocks |
+|---|---|---|
+| 1 | An L2 output feature that filters on (ingress interface, egress interface, BUM or unicast) | DF/non-DF filter, local bias, ESI-label split horizon, E-Tree toward remote leaves, per-ingress slot selection |
+| 2 | A way to make a bridge member non-flooding (the internal `VNET_FLOOD_CLASS_NO_FLOOD`) | Unicast label ≠ BUM label, aliasing-group members, DT2U next to DT2M |
+| 3 | SRv6 L2 endpoints: End.DT2U and End.DT2M (with Arg.FE2) and a bridgeable SRv6 L2 interface | All of EVPN over SRv6 |
+| 4 | An L2 multipath member (one bridged interface hashing onto several tunnels) | `SetEsNhg` aliasing and mass withdraw for VXLAN and SRv6 |
+| 5 | End.DT46 / uDT46, and one MPLS label serving both IPv4 and IPv6 | Per-VRF SIDs and labels shared by both families |
+| 6 | End.Replicate (RFC 9524), End.DX2V, End.M, REPLACE-C-SID, USP/USD | `SetReplSeg`, VLAN-demuxed E-Line, egress protection, RFC 9800 |
+| 7 | A primary/backup switch in the FIB, and SRv6 segments as a FIB path | Prefix-independent fast reroute, TI-LFA repairs |
+
+BFD is a mismatch rather than a gap. The contract offloads only Echo and a
+detection watchdog while zebra-rs keeps the state machine. VPP offers whole
+sessions, and once VPP has one session it takes over UDP 3784/3785 for the
+whole instance. The choices are: run zebra-rs's BFD over the taps with slow
+timers, or add a delegated-session RPC. Partial offload on VPP is not worth
+building.
+
+The Kubernetes surface (16 RPCs) is out of scope; the plugin answers
+`UNIMPLEMENTED`.
+
+---
+
+## 6. Side by side
+
+| | Plan A — in zebra-rs | Plan B — grpc++ in VPP |
+|---|---|---|
+| New processes | None | None |
+| Client library for VPP | A Rust binary-API client must be written | None needed |
+| Translation layer | Rust, inside zebra-rs | C, inside a VPP plugin |
+| New forwarding code for §5.3 | Same | Same |
+| Change to zebra-rs | Large: third tee across ~15 methods, 41 wrappers, ~30 messages, or a trait refactor first | Small: §8.2 |
+| Reuse of existing code | None of the cradle path | Tee, mirror, replay, `cradle ctl` |
+| Cost of each future feature | Three implementations in zebra-rs | One in zebra-rs, one in the plugin |
+| Path to the FIB | Socket, binary-API serialisation | gRPC, then direct C calls |
+| What a translation bug can take down | The routing protocols | Forwarding |
+| Coupling to VPP | API messages and CRCs, in the routing daemon | Internal C functions, in the plugin; rebuilt per VPP build |
+| New languages and dependencies | None beyond Rust crates | C++, grpc++, protobuf, abseil in VPP |
+| Independent upgrade of the translation | With zebra-rs | No; needs a VPP restart |
+| VPP-native features | Reachable through the API | Reachable directly, but need a proto addition to be driven |
+| Contract mismatch | None to emulate | eBPF/Linux-shaped fields to translate or stub |
+| Testing without zebra-rs | No | Yes, with `cradle ctl` or VPP's test framework |
+
+---
+
+## 7. Decisions
+
+**D1 — Plan B, as a grpc++ server inside a VPP plugin. No new daemon.**
+Decided 2026-12-07.
+
+**D2 — gRPC threads never touch VPP.** Handlers hand requests to the main
+thread through a plugin-owned queue and an `eventfd`; a process node does the
+work in slices with direct C calls (§4.2). The in-process binary API is the
+fallback per feature, not the default.
+
+**D3 — C++ stops at the bridge.** Generated stubs and the service are C++;
+the translation is C behind a plain-C bridge header (§4.3). This keeps VPP
+headers out of C++ and leaves room to front the same translation with a
+`.api` file.
+
+**D4 — linux-cp always; the plugin becomes the only writer of VPP L3 state.**
+Start with stock linux-cp plus linux-nl as a zero-code baseline (Phase 0).
+From Phase 1 the plugin programs addresses, VRF binding, routes and
+neighbours itself, which is what cradle does on `SetPort`. It allocates its
+own FIB source ranked above `lcp-rt` and below interface routes. Two reasons
+not to leave linux-nl in charge of routes:
+
+- Its sources outrank the plain API source, and it understands no encap other
+  than MPLS. The kernel copy of an SRv6 or VXLAN route would be mirrored
+  without its encap *(inferred)* and would win.
+- It mirrors addresses as soon as they appear, while VPP refuses to move an
+  interface into a VRF once it has addresses.
+
+Reading kernel addresses from inside VPP has to happen in the taps' network
+namespace, as linux-nl does. Whether linux-nl is unloaded entirely or kept
+for VLAN sub-interfaces and link state is open (§11).
+
+**D5 — New forwarding features go into a separate C plugin** with its own
+`.api`, not into the gRPC plugin. They can then be tested with VPP's own
+tools, without gRPC; the gRPC plugin reaches them like any other plugin.
+
+**D6 — The Kubernetes surface is a non-goal.**
+
+**D7 — The plugin is carried privately, not offered upstream.** Decided
+2026-12-07.
+
+- It lives in a private branch of VPP at `src/plugins/cradle/`, built
+  in-tree with the rest of VPP.
+- Upstream review constraints do not apply: the C++ and dependency choices
+  only have to satisfy this project.
+- The `__clib_export` markers are part of the carried diff. As a stopgap,
+  the build option `-DVPP_LIBVNET_HIDDEN_VISIBILITY=OFF` exports everything,
+  but VPP's release notes call it temporary, so markers are the durable
+  answer. The markers are small and VPP invites such additions upstream;
+  sending those alone would shrink the diff without exposing the plugin.
+
+**D8 — Target VPP master.** Decided 2026-12-07.
+
+- Each plugin release records the master commit it was built and tested
+  against, as this document does in its header.
+- Rebase on a schedule, not only when something breaks, and build the plugin
+  against current master in CI so a changed internal function shows up as a
+  compile error within days.
+- Master has the YAML config and hidden `libvnet` symbols; the plugin is
+  written for both from the start.
+
+**D9 — Listen on a path socket, not an abstract one.** Decided 2026-12-07.
+
+- Default `<runtime-dir>/cradle.sock`, which is `/run/vpp/cradle.sock` when
+  VPP runs as root (`vpp/src/vlib/unix/main.c:813-819`).
+- Mode 0660. The file's group is VPP's effective group, set by
+  `unix { gid … }`, which is how VPP's own sockets are controlled
+  (`vpp/src/vppinfra/socket.c:659-664`). zebra-rs must run as root or in
+  that group.
+- grpc++ creates the socket file, so the plugin controls the mode: it starts
+  the server under a restrictive umask, so the file is never briefly open to
+  others. That grpc++ binds inside the start call, on the calling thread, is
+  *(inferred)*; Phase 1 checks it.
+- zebra-rs needs no code change to dial it: `system cradle grpc-endpoint
+  unix:/run/vpp/cradle.sock` is already supported, because a leading `/`
+  selects a filesystem socket (`fib/cradle.rs:396-408`).
+- A path socket is not tied to a network namespace, so zebra-rs and VPP may
+  sit in different ones. Each VPP instance needs its own path; the BDD
+  harness gives each one its own runtime directory.
+
+What would reopen D1:
+
+- grpc++ proves unstable in-process: exit-time crashes, heap-lock contention
+  that shows in forwarding, or dependency conflicts in packaging. The exit is
+  §4.3's: keep the translation in VPP, move the front out.
+- Independent upgrade of the translation becomes a requirement.
+- cradle's eBPF engine is retired and zebra-rs gains a data-plane trait for
+  its own reasons, which removes Plan A's largest costs.
+
+---
+
+## 8. Changes outside the plugin
+
+### 8.1 Proto additions (all additive and wire-compatible)
+
+| Addition | Why VPP needs it |
+|---|---|
+| `GetCapabilities`: engine kind, version, feature bits | zebra-rs must know before advertising, for example, EVPN multihoming on an engine that cannot filter non-DF traffic. Today there is no handshake at all. |
+| Resync markers: begin and end of a replay | Lets the engine sweep what a reconnecting client did not re-send, so a zebra-rs restart does not interrupt forwarding (§4.4). |
+| Real status codes: `UNIMPLEMENTED`, `FAILED_PRECONDITION`, `NOT_FOUND` | Everything is `INTERNAL` today and the client only logs it. |
+| Blackhole and unreachable routes | They are not teed today (`handle.rs:746`). On cradle a FIB miss falls through to the kernel; on VPP a miss is a drop, and a covering less-specific route would forward instead. |
+| Batch or streaming RPCs for IPv6 routes and deletes | `AddRoute4Batch` covers IPv4 adds only. |
+| A delegated BFD session RPC (later) | The only BFD model VPP supports beyond punting. |
+| A stated rule for nexthop id lifetime, or `DelNexthop` (later) | Ids are never freed and ECMP groups get a fresh id per install. |
+
+The proto now has three copies to keep in step: cradle-rs (the original),
+zebra-rs (a subset), and the VPP plugin. Pin all three to `cradle-version`.
+
+### 8.2 zebra-rs changes
+
+- **An explicit external-engine mode — required before first use.** Never
+  spawn; probe and reconnect; replay on every reconnect. Without it zebra-rs
+  will try to spawn the eBPF `cradle` binary on a VPP host when VPP restarts.
+- **Take the tee off the RIB loop.** Queue operations to a connection task,
+  as the FPM tee already does (`fib/fpm/client.rs`), and batch route
+  operations. The mirror is updated before the RPC today, so correctness does
+  not depend on the RPC being awaited inline.
+- **Gate features on capabilities** once the RPC exists.
+- **Tee blackhole routes.**
+- **Make the BFD helper endpoint follow `system cradle grpc-endpoint`.** It
+  reads only an environment variable today and otherwise dials the abstract
+  default (`bfd/reflector.rs:53`, `:363-366`). With the path socket of D9 the
+  endpoint is never the default, so until this is fixed
+  `ZEBRA_CRADLE_BFD_ENDPOINT` has to be set alongside the config leaf.
+- Cosmetic: engine-neutral names beside `system ebpf` and `show ebpf`.
+
+### 8.3 VPP changes
+
+All carried in the private branch (D7):
+
+- The `cradle` plugin (§4).
+- `__clib_export` markers on the `libvnet` functions it calls.
+- The forwarding plugin of §5.3.
+
+---
+
+## 9. Phases
+
+| Phase | Deliverable | Where | Gate |
+|---|---|---|---|
+| 0 — Baseline | Stock VPP with linux-cp and linux-nl; zebra-rs unmodified, installing in the kernel. A lab recipe and a BDD harness that runs one VPP per network namespace. | lab, bdd | OSPF, IS-IS and BGP sessions come up over the taps; pings forward through VPP. |
+| 1 — Plugin skeleton | Private branch off master; CMake with C++ and dependency detection; config stanza; grpc++ server on the path socket with mode and group applied; the queue, `eventfd` and process node of §4.2; `GetStats`; clean shutdown. zebra-rs external-engine mode. | vpp, zebra-rs | zebra-rs connects, probes and reconnects across VPP restarts; VPP runs under load with the server idle and busy with no forwarding impact; clean exit; the socket is not reachable by a user outside VPP's group. |
+| 2 — L3 spine | `SetPort`/`DelPort` with the LCP map, VRF binding and address derivation; nexthops, groups, IPv4/IPv6 routes, neighbours; `Dump`; own FIB source; new-session flush. | vpp | The L3 scenarios pass; time to load 1M routes and main-loop latency during the load are measured against targets. |
+| 2b — Tee throughput | §8.2 second item, `GetCapabilities`, resync markers. | zebra-rs, proto, vpp | The RIB loop no longer waits on the engine; a zebra-rs restart does not drop traffic. |
+| 3 — MPLS and SRv6 L3 | ILM, label imposition, TTL modes; local SIDs; SRv6 encap through policy and steering. | vpp | L3VPN over MPLS and over SRv6 scenarios pass. |
+| 4 — L2 and single-homed EVPN | Bridge domains, tunnel-per-remote lifecycle, FDB, `WatchFdb`, VNI and VTEP, symmetric IRB, VPWS. | vpp | EVPN-VXLAN, single-homed EVPN-MPLS and VPWS scenarios pass. |
+| 5 — Forwarding plugin | §5.3 items 1–4. | vpp | Multihoming, E-Tree and EVPN-SRv6 scenarios pass. |
+| 6 — Remainder | §5.3 items 5–7, the GTP model, delegated BFD. | vpp, proto | Per feature. |
+
+Phase 0 needs no product code and tells us early whether linux-cp behaves
+under zebra-rs's protocol load. Phase 1 carries no routing feature on
+purpose: it proves that grpc++ can live inside VPP before anything is built
+on it, and it is where D1 would be reopened if it cannot.
+
+---
+
+## 10. Risks
+
+- **grpc++ inside the forwarding process.** Crashes, exit-time destructor
+  races and thread interactions are the main unknown. Mitigation: the rules
+  of §4.2, Phase 1 as a dedicated gate, and the exit described in §4.3.
+- **Heap contention.** gRPC and protobuf allocate from VPP's locked main heap
+  by default. Mitigation: measure in Phase 1; the interception can be turned
+  off.
+- **Main-thread time.** A long replay must not delay punted control traffic
+  or timers. Mitigation: slicing, measured in Phase 2.
+- **Internal API churn on master.** The plugin calls internal functions with
+  no stability promise, and master changes them without notice. Mitigation:
+  D8 — pin a commit per release, rebase on a schedule, build against master
+  in CI — and keep the list of functions called small and explicit.
+- **Dependencies and packaging.** grpc++ 1.51 from the distro today; other
+  distributions differ, and the private VPP packages gain these runtime
+  dependencies. A vendored gRPC built against BoringSSL would clash with
+  VPP's OpenSSL.
+- **Socket permissions.** The socket programs the FIB. D9 puts it on a path
+  with mode 0660 and VPP's group, but grpc++ creates the file, so the mode
+  depends on the plugin getting the umask step right. Phase 1 tests it.
+- **linux-cp is marked experimental** and its startup options do not work
+  with the YAML config. Mitigation: create pairs from the plugin; Phase 0
+  exists to find problems early.
+- **FIB source priorities.** SR steering and `lcp-rt` share priority 0x10;
+  which wins on the same prefix is untested. Mitigation: D4, and a Phase 3
+  test.
+- **The synchronous tee** makes full-table convergence slow until Phase 2b.
+- **Tunnel-interface scale** for large EVPN fabrics is unmeasured.
+- **Licensing.** Carried privately (D7), so upstream licensing does not
+  arise. VPP is Apache-2.0 and `cradle.proto` comes from an
+  AGPL-3.0-or-later repository; if VPP binaries that include the plugin are
+  ever distributed to others, the licence of the plugin and its vendored
+  proto governs that distribution. A point to confirm at that time, not
+  legal advice.
+- **BDD weight.** One VPP process per namespace is far heavier than attaching
+  eBPF to a veth, and most existing features assert on eBPF counter names.
+  Only the ping-based, zebra-driven subset ports directly.
+
+---
+
+## 11. Open questions
+
+Settled on 2026-12-07 and recorded in §7: carried privately (D7), target
+master (D8), path socket (D9).
+
+Still open:
+
+1. **Which feature comes first** — a full Internet table, L3VPN, or EVPN?
+   EVPN multihoming puts the forwarding plugin on the critical path; the
+   others do not.
+2. **Is VPP meant to sit beside the eBPF engine or replace it?** Beside it,
+   the shared contract is the strongest argument for Plan B. If it replaces
+   it, the contract can shed its eBPF-shaped parts.
+3. **Is punt-based BFD with slow timers acceptable at first**, leaving
+   delegated sessions for Phase 6?
+4. **linux-nl end state:** unloaded, or kept for VLAN sub-interfaces and link
+   state with route mirroring disabled? Needs a Phase 0 experiment: how do
+   Linux-created VLAN devices on a tap and admin-state changes reach VPP
+   without it?
+
+---
+
+## Appendix A — RPC mapping
+
+Verdicts for stock VPP: **direct** (one call, same meaning), **compose**
+(several calls or state held by the translation layer), **gap** (needs §5.3).
+
+The middle column names binary-API messages because they are VPP's
+documented vocabulary. Under Plan B the plugin calls the C functions behind
+them.
+
+| RPCs | VPP mapping | Stock VPP |
+|---|---|---|
+| `SetPort` (L3), `DelPort` | LCP pair lookup; `sw_interface_set_flags`, `sw_interface_set_table`, `sw_interface_add_del_address` | compose |
+| `SetPort` (L2), `SetL2Domain` | `bridge_domain_add_del_v2`, `sw_interface_set_l2_bridge`; VLAN sub-interface plus tag rewrite; member list diffed | compose |
+| `SetNexthop`, `SetNexthopGroup` | No VPP object; held by the layer and inlined as path sets | compose |
+| `AddRoute4/6`, `DelRoute4/6`, `AddRoute4Batch` | `ip_route_add_del_v2` under the layer's own FIB source | direct |
+| `SetNeighbor4/6` | `ip_neighbor_add_del` | direct |
+| `AddIlm`/`DelIlm`: swap, pop-to-IP, pop | `mpls_route_add_del` (EOS and non-EOS entries), `sw_interface_set_mpls_enable` | direct; one label for both families is a gap |
+| `AddIlm`: pop-to-L2 | `INTERFACE_RX` path into an L2-only MPLS tunnel in the bridge domain | compose |
+| `Nexthop.labels`, `mpls_pipe_ttl`, `Ilm.ttl_uniform` | `fib_path.label_stack` with `is_uniform` | direct |
+| `Nexthop.segs`, `encap_mode` | `sr_policy_add_v2` plus `sr_steering_add_del` per prefix | compose |
+| `Nexthop.backup_id` | Path preference; recursion through a synthetic nexthop prefix | compose, untested; SRv6 repair is a gap |
+| `Nexthop.gtp_*`, `AddGtpPdr`/`DelGtpPdr` | `gtpu_add_del_tunnel_v2` per (peer, TEID) | compose, decap key differs |
+| `Nexthop.vxlan_*`, `SetVni` (L3) | L3VNI bridge domain, BVI, tunnel, `l2fib_add_del`, static neighbour | compose |
+| `AddLocalSid`: End, End.X, End.T, DT4, DT6, DX2/4/6, uN, uA | `sr_localsid_add_del_v2` | direct |
+| `AddLocalSid`: DT46, DT2U, DT2M, DX2V, End.Replicate, End.M, REPLACE-C-SID; USP/USD | — | gap |
+| `SetSrv6EncapSource` | `sr_set_encap_source`; existing policies keep the old source | direct with caveat |
+| `SetVni`, `SetVtepSource`, `AddFdbRemote` (VTEP), `AddReplSlot` (VTEP) | `vxlan_add_del_tunnel_v3` per (VTEP, VNI), bridged with a split-horizon group; `l2fib_add_del` | compose |
+| `AddFdbRemote`, `AddReplSlot` (PE + label) | `mpls_tunnel_add_del` (L2-only) per (PE, label), bridged | compose; differing unicast and BUM labels need §5.3 item 2 |
+| `AddFdbRemote`, `AddReplSlot` (SID) | — | gap |
+| `AddFdbLocal`, `DelFdbRemote`, `FlushFdb` | `l2fib_add_del`, `l2fib_flush_int`, `l2fib_flush_bd` | direct |
+| `WatchFdb` | `want_l2_macs_events2` plus `l2_fib_table_dump`, or direct L2 FIB access in-process; served from the layer's own table | compose with caveats |
+| `SetEthernetSegment`, `SetEsRole`, `SetEsPeers`, ESI label | — | gap (a single-active standby port alone can be composed) |
+| `SetEsNhg` | MPLS: one L2 tunnel with several paths. VXLAN and SRv6: — | partial / gap |
+| `SetEtreeRole` | Split-horizon group shared by local leaves | compose |
+| `SetEtreeLeafLabel`, `SetEtreeLeafArg`, `SetEtreeRemote`, `SetEtreeRootOnly`, `FdbRemote.etree_leaf` | — | gap |
+| `AddXconnect`, `DelXconnect` | `sw_interface_set_l2_xconnect` with a VXLAN or MPLS tunnel, or End.DX2 plus L2 steering | compose; `dx2v_table` is a gap |
+| `SetReplSeg`, `DelReplSeg` | — (the "spray" policy replicates at the head end only) | gap |
+| `AddMirrorRoute`, `DelMirrorRoute` | — | gap |
+| `ArmBfdEcho`, `ArmBfdDetect`, `WatchBfd` | — as specified; whole sessions via `bfd_udp_add` and `want_bfd_events` need a new RPC | mismatch |
+| `GetStats`, `Dump`, `GetFibSummary` | Stats segment; `ip_route_v2_dump`, `mpls_route_dump`, `l2_fib_table_dump`, `sr_localsids_dump`; nexthops from the layer's own state | compose |
+| Services, CNI, policy, L7, masquerade (16 RPCs) | Out of scope | `UNIMPLEMENTED` |
+
+## Appendix B — external sources
+
+- vpp-api-transport on docs.rs: https://docs.rs/crate/vpp-api-transport/latest
+- ayourtch/vpp-api: https://github.com/ayourtch/vpp-api
+- rshearman/vpp-plugin-rs: https://github.com/rshearman/vpp-plugin-rs
+- vpp-plugin on docs.rs: https://docs.rs/crate/vpp-plugin/latest
+- Rust VPP API bindings (LFX mentorship write-up): https://dev.to/felixfaisal/rust-vpp-api-bindings-lfx-mentorship-project-2g8p
+- ligato/vpp-agent: https://github.com/ligato/vpp-agent
