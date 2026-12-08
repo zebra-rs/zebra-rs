@@ -261,6 +261,65 @@ fn set_route_table(msg: &mut RouteMessage, table_id: u32) {
     }
 }
 
+/// The metric of the route a VRF's IPv4 table ends in
+/// ([`vrf_unreachable_default`]). The number is the one the kernel's
+/// `vrf.rst` gives; read as a routing daemon reads a kernel metric it is
+/// distance 255 and metric 8192, below anything that is installed as a
+/// route to somewhere.
+pub const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272;
+
+/// The route a VRF's IPv4 table ends in: `unreachable default` at
+/// [`VRF_UNREACHABLE_METRIC`].
+///
+/// The kernel looks a VRF's packet up by its rules, of which the VRF's
+/// table is one and the main table a later one. A destination the VRF's
+/// table has no route for is therefore looked up in the main table next,
+/// and forwarded by it: a packet of the VRF leaves by the global table,
+/// and a socket bound to the VRF's device connects through it. With this
+/// route the lookup ends in the VRF's table, and the sender is told the
+/// destination is unreachable.
+///
+/// **IPv4 alone.** A VRF's IPv6 table is left open, because SRv6 needs
+/// it open as its routes are installed today. A packet of the VRF that
+/// a route encapsulates (`encap seg6`, for an IPv4 or an IPv6 packet
+/// inside) is looked up a second time, by its outer IPv6 destination,
+/// the remote SID, and that lookup is the VRF's as well: the packet came
+/// in on the VRF's device. The SID's route is in the main table, where
+/// the lookup arrives because the VRF's table has nothing for it. An
+/// IPv6 `unreachable default` ends it there, and every SRv6 L3VPN, EVPN
+/// and MUP route of the VRF stops forwarding (seen in BDD: twelve
+/// features, 2026-12-07). The kernel's own SRv6 selftests, which have
+/// the route, put a route to each remote SID into the VRF's table;
+/// closing the IPv6 table here needs that, or a rule that lets the
+/// encapsulated packet through, first.
+///
+/// `add` makes the message one to install with, under `RTPROT_BOOT` as
+/// `ip route add` would: the route is then the same one an operator's
+/// script puts there, and [`discard_kind`] keeps it out of the RIB. The
+/// message to delete with names no protocol, so it takes the route
+/// whoever installed it.
+fn vrf_unreachable_default(table_id: u32, add: bool) -> RouteMessage {
+    let mut msg = RouteMessage::default();
+    msg.header.address_family = AddressFamily::Inet;
+    msg.header.destination_prefix_length = 0;
+    set_route_table(&mut msg, table_id);
+    msg.header.protocol = if add {
+        RouteProtocol::Boot
+    } else {
+        RouteProtocol::Unspec
+    };
+    msg.header.scope = RouteScope::Universe;
+    // IPv4 deletes a route only under its own type.
+    msg.header.kind = RouteType::Unreachable;
+    msg.attributes
+        .push(RouteAttribute::Destination(RouteAddress::Inet(
+            Ipv4Addr::UNSPECIFIED,
+        )));
+    msg.attributes
+        .push(RouteAttribute::Priority(VRF_UNREACHABLE_METRIC));
+    msg
+}
+
 /// The `rtm_protocol` a SID host route carries — the SID's owning
 /// protocol. Shared by install and uninstall: the kernel matches
 /// RTM_DELROUTE on the protocol when it is set, so a delete built with
@@ -4128,6 +4187,47 @@ impl FibHandle {
         }
     }
 
+    /// Put the route a VRF's IPv4 table ends in
+    /// ([`vrf_unreachable_default`]) into `table_id`, or take it out.
+    /// `name` is the VRF's, for the log.
+    ///
+    /// Installing replaces a route of the same metric that is already
+    /// there, such as an earlier run's or an operator's own. Taking out
+    /// a route that is not there is not an error.
+    pub async fn vrf_unreachable_default_set(&self, name: &str, table_id: u32, add: bool) {
+        let msg = vrf_unreachable_default(table_id, add);
+        let mut req = NetlinkMessage::from(if add {
+            RouteNetlinkMessage::NewRoute(msg)
+        } else {
+            RouteNetlinkMessage::DelRoute(msg)
+        });
+        req.header.flags = if add {
+            NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE
+        } else {
+            NLM_F_REQUEST | NLM_F_ACK
+        };
+        let mut response = match self.handle.clone().request(req) {
+            Ok(response) => response,
+            Err(e) => {
+                tracing::warn!("vrf {name}: unreachable default (table {table_id}): {e}");
+                return;
+            }
+        };
+        while let Some(msg) = response.next().await {
+            let NetlinkPayload::Error(e) = msg.payload else {
+                continue;
+            };
+            let errno = e.to_io().raw_os_error();
+            let gone_already = !add && matches!(errno, Some(libc::ESRCH) | Some(libc::ENOENT));
+            if e.code.is_some() && !gone_already {
+                tracing::warn!(
+                    "vrf {name}: unreachable default (table {table_id}) not {}: {e}",
+                    if add { "installed" } else { "removed" },
+                );
+            }
+        }
+    }
+
     /// Set or clear the IFLA_MASTER (renamed to `Controller` in
     /// netlink-packet-route) of `ifindex`. Pass `master == 0` to detach
     /// (equivalent to `ip link set <link> nomaster`); a non-zero value
@@ -7843,6 +7943,72 @@ mod tests {
         assert_eq!(&n[4..8], &[192, 0, 2, 1], "value");
         // IPv6 value: 4 + 16 = 20, aligned.
         assert_eq!(mdb_nla_bytes(MDBE_ATTR_SOURCE, &[0u8; 16]).len(), 20);
+    }
+
+    /// The route a VRF's IPv4 table ends in is the one the kernel's
+    /// `vrf.rst` asks for: `unreachable default metric 4278198272`, in
+    /// the VRF's table.
+    #[test]
+    fn a_vrf_table_ends_in_the_unreachable_default_the_kernel_asks_for() {
+        // Distance 255, metric 8192, as a routing daemon reads it.
+        assert_eq!(VRF_UNREACHABLE_METRIC, 4_278_198_272);
+        assert_eq!(VRF_UNREACHABLE_METRIC >> 24, 255);
+        assert_eq!(VRF_UNREACHABLE_METRIC & 0x00ff_ffff, 8192);
+
+        let add = vrf_unreachable_default(1001, true);
+        // IPv4, and IPv4 alone: an IPv6 one would end the second lookup
+        // of a packet the VRF encapsulates for SRv6.
+        assert_eq!(add.header.address_family, AddressFamily::Inet);
+        assert_eq!(add.header.destination_prefix_length, 0);
+        assert_eq!(add.header.kind, RouteType::Unreachable);
+        assert_eq!(add.header.scope, RouteScope::Universe);
+        // As `ip route add` installs it.
+        assert_eq!(add.header.protocol, RouteProtocol::Boot);
+        // A VRF's table id does not fit the header's octet.
+        assert_eq!(add.header.table, RouteHeader::RT_TABLE_UNSPEC);
+        assert_eq!(
+            add.attributes,
+            vec![
+                RouteAttribute::Table(1001),
+                RouteAttribute::Destination(RouteAddress::Inet(Ipv4Addr::UNSPECIFIED)),
+                RouteAttribute::Priority(4_278_198_272),
+            ]
+        );
+
+        // It is taken out whoever put it there: the delete names no
+        // protocol, and is the same route otherwise. Its type is named,
+        // without which IPv4 does not find it.
+        let del = vrf_unreachable_default(1001, false);
+        assert_eq!(del.header.protocol, RouteProtocol::Unspec);
+        assert_eq!(del.header.kind, RouteType::Unreachable);
+        let mut del_as_add = del.clone();
+        del_as_add.header.protocol = RouteProtocol::Boot;
+        assert_eq!(del_as_add, add);
+
+        // A table id of one octet is in the header.
+        let low = vrf_unreachable_default(100, true);
+        assert_eq!(low.header.table, 100);
+        assert!(
+            !low.attributes
+                .iter()
+                .any(|a| matches!(a, RouteAttribute::Table(_)))
+        );
+    }
+
+    /// The RIB is not told of the route a VRF's table ends in, when the
+    /// kernel is read at startup or when it reports a change: it would be
+    /// a kernel default route in the VRF, at a distance that outranks
+    /// the VRF's own.
+    #[test]
+    fn the_unreachable_default_of_a_vrf_table_stays_out_of_the_rib() {
+        let nexthops = BTreeMap::new();
+        for dump in [true, false] {
+            let msg = vrf_unreachable_default(1001, true);
+            assert!(
+                route_from_msg_with(msg, &nexthops, dump).is_none(),
+                "dump={dump}"
+            );
+        }
     }
 
     #[test]

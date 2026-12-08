@@ -1,0 +1,22 @@
+# Two VRFs and an interface in each table: v1 in VRF blue, g1 in the
+# global table. VRF red has no interface: its device was made by hand
+# before the daemon started, and the daemon takes it as it is.
+vrf:
+- name: blue
+- name: red
+interface:
+- if-name: v1
+  vrf: blue
+  ipv4:
+    address:
+    - 10.0.30.1/24
+  ipv6:
+    address:
+    - 2001:db8:30::1/64
+- if-name: g1
+  ipv4:
+    address:
+    - 10.0.20.1/24
+  ipv6:
+    address:
+    - 2001:db8:20::1/64

@@ -1,0 +1,29 @@
+# z1.yaml with a default route of its own in VRF blue.
+vrf:
+- name: blue
+- name: red
+interface:
+- if-name: v1
+  vrf: blue
+  ipv4:
+    address:
+    - 10.0.30.1/24
+  ipv6:
+    address:
+    - 2001:db8:30::1/64
+- if-name: g1
+  ipv4:
+    address:
+    - 10.0.20.1/24
+  ipv6:
+    address:
+    - 2001:db8:20::1/64
+router:
+  static:
+    vrf:
+    - name: blue
+      ipv4:
+        route:
+        - prefix: 0.0.0.0/0
+          nexthop:
+          - address: 10.0.30.10
