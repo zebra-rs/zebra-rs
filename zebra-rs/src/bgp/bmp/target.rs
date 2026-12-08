@@ -32,7 +32,7 @@ use bmp_packet::{
     StatisticsReport, Termination, TerminationReason, TerminationTlv,
 };
 use bytes::BytesMut;
-use ipnet::{IpNet, Ipv4Net};
+use ipnet::Ipv4Net;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc::error::TrySendError;
@@ -50,6 +50,7 @@ use super::event::{
 };
 use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity, LocRibOwner};
 use super::stats::{StatsGather, WorkerCount};
+use super::tables::RouteKey;
 use super::update;
 
 /// Events a session's queue holds before the station counts as not keeping
@@ -283,7 +284,7 @@ struct Feed {
 }
 
 /// The next chunk of a session's initial dump: the table to read, and
-/// the prefix to go on after.
+/// the route to go on after.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DumpJob {
     /// The Adj-RIB-In of the neighbor `ident`, which the session was told
@@ -292,7 +293,7 @@ pub enum DumpJob {
         ident: usize,
         peer: DumpPeer,
         family: BmpFamily,
-        after: Option<IpNet>,
+        after: Option<RouteKey>,
         /// Where shard workers hold the table: the worker whose part is
         /// being walked, and whether it was asked for the chunk and has
         /// not answered.
@@ -303,12 +304,12 @@ pub enum DumpJob {
     /// routes.
     Accepted {
         family: BmpFamily,
-        after: Option<IpNet>,
+        after: Option<RouteKey>,
     },
     /// The selected paths: the Loc-RIB.
     LocRib {
         family: BmpFamily,
-        after: Option<IpNet>,
+        after: Option<RouteKey>,
     },
 }
 
@@ -798,20 +799,20 @@ impl TargetHandle {
         true
     }
 
-    /// The selected path of `prefix` changed: `row` is the new one, or
-    /// `None` when the prefix has none left.
+    /// The selected path of the route `key` changed: `row` is the new
+    /// one, or `None` when the route has none left.
     pub fn loc_rib_route(
         &mut self,
         name: &str,
         family: BmpFamily,
-        prefix: IpNet,
+        key: RouteKey,
         row: Option<&BgpRib>,
         time: Option<SystemTime>,
     ) {
         let Some(loc_rib) = self.loc_rib().filter(|l| l.families.contains(&family)) else {
             return;
         };
-        let route = BmpRoute::loc_rib(loc_rib.up.epoch, family, prefix, row, time);
+        let route = BmpRoute::loc_rib(loc_rib.up.epoch, family, key, row, time);
         self.feed(name, BmpEvent::Route(route));
     }
 
@@ -890,9 +891,9 @@ impl TargetHandle {
     }
 
     /// `count` routes of the table the Adj-RIBs-In dump is walking were
-    /// queued, `last` being the last prefix walked; `done` when the
+    /// queued, `last` being the last route walked; `done` when the
     /// table ends there.
-    fn adj_in_advance(&mut self, count: usize, last: Option<IpNet>, done: bool) {
+    fn adj_in_advance(&mut self, count: usize, last: Option<RouteKey>, done: bool) {
         // The session may be gone by now: the queue was full after all.
         let Some(feed) = &mut self.feed else {
             return;
@@ -969,7 +970,7 @@ impl TargetHandle {
     ) {
         let rows = rows
             .iter()
-            .map(|(prefix, paths)| (IpNet::V4(*prefix), paths.as_slice()));
+            .map(|(prefix, paths)| (RouteKey::from(*prefix), paths.as_slice()));
         if !done || last_worker {
             self.dump_received(name, rib, BmpFamily::Ipv4, rows, done);
             return;
@@ -986,25 +987,25 @@ impl TargetHandle {
         }
     }
 
-    /// Queue `rows` of a neighbor's Adj-RIB-In of `family`, each prefix
+    /// Queue `rows` of a neighbor's Adj-RIB-In of `family`, each route
     /// with the paths the neighbor sent for it. Says how many routes
-    /// that was and which prefix was the last.
+    /// that was and which was the last.
     fn received_rows<'a>(
         &mut self,
         name: &str,
         rib: &NeighborRib,
         family: BmpFamily,
-        rows: impl Iterator<Item = (IpNet, &'a [BgpRib])>,
-    ) -> (usize, Option<IpNet>) {
+        rows: impl Iterator<Item = (RouteKey, &'a [BgpRib])>,
+    ) -> (usize, Option<RouteKey>) {
         let mut count = 0;
         let mut last = None;
-        for (prefix, paths) in rows {
+        for (key, paths) in rows {
             for path in paths {
-                let route = rib.route(family, prefix, path.remote_id, Some(path), None);
+                let route = rib.route(family, key, path.remote_id, Some(path), None);
                 self.feed(name, BmpEvent::Route(route));
                 count += 1;
             }
-            last = Some(prefix);
+            last = Some(key);
         }
         (count, last)
     }
@@ -1017,7 +1018,7 @@ impl TargetHandle {
         name: &str,
         rib: NeighborRib,
         family: BmpFamily,
-        rows: impl Iterator<Item = (IpNet, &'a [BgpRib])>,
+        rows: impl Iterator<Item = (RouteKey, &'a [BgpRib])>,
         done: bool,
     ) {
         let (count, last) = self.received_rows(name, &rib, family, rows);
@@ -1041,7 +1042,7 @@ impl TargetHandle {
         &mut self,
         name: &str,
         family: BmpFamily,
-        rows: impl Iterator<Item = (IpNet, &'a Vec<BgpRib>)>,
+        rows: impl Iterator<Item = (RouteKey, &'a Vec<BgpRib>)>,
         done: bool,
         room: usize,
         current: impl Fn(usize) -> Option<u32>,
@@ -1067,19 +1068,19 @@ impl TargetHandle {
         let mut count = 0;
         let mut last = None;
         let mut walked_all = true;
-        for (prefix, paths) in rows {
+        for (key, paths) in rows {
             if count >= room {
                 walked_all = false;
                 break;
             }
             for path in paths {
                 if let Some(rib) = ribs.get(&path.ident) {
-                    let route = rib.route(family, prefix, path.remote_id, Some(path), None);
+                    let route = rib.route(family, key, path.remote_id, Some(path), None);
                     self.feed(name, BmpEvent::Route(route));
                     count += 1;
                 }
             }
-            last = Some(prefix);
+            last = Some(key);
         }
         let done = done && walked_all && (count == 0 || count + ribs.len() <= room);
         if done {
@@ -1098,7 +1099,7 @@ impl TargetHandle {
         &mut self,
         name: &str,
         family: BmpFamily,
-        rows: impl Iterator<Item = (IpNet, &'a BgpRib)>,
+        rows: impl Iterator<Item = (RouteKey, &'a BgpRib)>,
         done: bool,
     ) {
         let Some(epoch) = self.loc_rib().map(|l| l.up.epoch) else {
@@ -1106,11 +1107,11 @@ impl TargetHandle {
         };
         let mut count = 0;
         let mut last = None;
-        for (prefix, row) in rows {
-            let route = BmpRoute::loc_rib(epoch, family, prefix, Some(row), None);
+        for (key, row) in rows {
+            let route = BmpRoute::loc_rib(epoch, family, key, Some(row), None);
             self.feed(name, BmpEvent::Route(route));
             count += 1;
-            last = Some(prefix);
+            last = Some(key);
         }
         if done {
             self.feed(

@@ -34,14 +34,20 @@ pub enum BmpFamily {
     LabelV4,
     /// IPv6 labeled unicast.
     LabelV6,
+    /// VPN-IPv4 (RFC 4364).
+    VpnV4,
+    /// VPN-IPv6 (RFC 4659).
+    VpnV6,
 }
 
 impl BmpFamily {
-    pub const ALL: [BmpFamily; 4] = [
+    pub const ALL: [BmpFamily; 6] = [
         BmpFamily::Ipv4,
         BmpFamily::Ipv6,
         BmpFamily::LabelV4,
         BmpFamily::LabelV6,
+        BmpFamily::VpnV4,
+        BmpFamily::VpnV6,
     ];
 
     pub fn from_afi_safi(afi_safi: AfiSafi) -> Option<Self> {
@@ -56,6 +62,8 @@ impl BmpFamily {
             BmpFamily::Ipv6 => AfiSafi::new(Afi::Ip6, Safi::Unicast),
             BmpFamily::LabelV4 => AfiSafi::new(Afi::Ip, Safi::MplsLabel),
             BmpFamily::LabelV6 => AfiSafi::new(Afi::Ip6, Safi::MplsLabel),
+            BmpFamily::VpnV4 => AfiSafi::new(Afi::Ip, Safi::MplsVpn),
+            BmpFamily::VpnV6 => AfiSafi::new(Afi::Ip6, Safi::MplsVpn),
         }
     }
 
@@ -66,12 +74,21 @@ impl BmpFamily {
             BmpFamily::Ipv6 => "ipv6",
             BmpFamily::LabelV4 => "label-v4",
             BmpFamily::LabelV6 => "label-v6",
+            BmpFamily::VpnV4 => "vpnv4",
+            BmpFamily::VpnV6 => "vpnv6",
         }
     }
 
-    /// Whether a route of the family has a label in its NLRI (RFC 8277).
+    /// Whether a route of the family has a label in its NLRI (RFC 8277):
+    /// labeled unicast, and VPN.
     pub fn is_labeled(self) -> bool {
-        matches!(self, BmpFamily::LabelV4 | BmpFamily::LabelV6)
+        !matches!(self, BmpFamily::Ipv4 | BmpFamily::Ipv6)
+    }
+
+    /// Whether a route of the family has a route distinguisher in front
+    /// of its prefix (RFC 4364), and a table per distinguisher.
+    pub fn is_vpn(self) -> bool {
+        matches!(self, BmpFamily::VpnV4 | BmpFamily::VpnV6)
     }
 
     /// The place of the family in [`Self::ALL`].
@@ -531,13 +548,13 @@ mod tests {
             let mut args = Args(std::collections::VecDeque::from([name.to_string()]));
             args.afi_safi().and_then(BmpFamily::from_afi_safi)
         };
-        let names = ["ipv4", "ipv6", "label-v4", "label-v6"];
+        let names = ["ipv4", "ipv6", "label-v4", "label-v6", "vpnv4", "vpnv6"];
         for (name, family) in names.into_iter().zip(BmpFamily::ALL) {
             assert_eq!(named(name), Some(family));
             assert_eq!(family.as_str(), name);
             assert_eq!(BmpFamily::ALL[family.index()], family);
         }
-        assert_eq!(named("vpnv4"), None);
+        assert_eq!(named("evpn"), None);
     }
 
     #[test]

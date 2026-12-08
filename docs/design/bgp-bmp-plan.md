@@ -16,8 +16,9 @@ IPv4 and IPv6 unicast, before and after inbound policy (4a), and what
 was received of IPv4 at shards > 1 (4b) — phase 5a — Statistics
 Reports — phase 5b-1 — the sessions of a VRF's neighbors — phase
 5b-2 — their Adj-RIBs-In, and Statistics Reports about them — phase
-5b-3 — the Loc-RIB of a VRF — and phase 5c-1 — labeled unicast in every
-view — are in the tree. Phases 5c-2 to 5c-4 and 6 are not started.** The
+5b-3 — the Loc-RIB of a VRF — phase 5c-1 — labeled unicast in every
+view — and phase 5c-2 — VPN-IPv4 and VPN-IPv6 in every view — are in
+the tree. Phases 5c-3, 5c-4 and 6 are not started.** The
 four decisions in §8 are locked. What a phase settled that this plan had
 left open is marked *(as built)*.
 
@@ -212,7 +213,10 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
     (§3.7).
   * `tables.rs` — where the routes of each family are kept (phase 5c-1):
     a family is a table of IPv4 or of IPv6 prefixes (`ByAfi`), and what
-    reads one is written once for both kinds (`TableKey`).
+    reads one is written once for both kinds (`TableKey`). Since phase
+    5c-2 a family is one table or one per route distinguisher
+    (`TableSet`), a route is named by both (`RouteKey`), and the shard
+    notes which of the per-distinguisher tables changed (`VpnWatch`).
   * `stats.rs` — the Statistics Reports (phase 5a, §3.10): what a report
     says of a neighbor and of the Loc-RIB, and the gather of a round from
     the shard workers (`StatsGather`).
@@ -592,6 +596,63 @@ what was received, written where the labeled Adj-RIBs-In are
 by the main task at every shard count, so nothing is gathered from the
 workers.
 
+*As built* (phase 5c-2): **a route is a prefix under a route
+distinguisher** (`RouteKey { rd, prefix }`, `rd` being `None` outside
+the VPN families): `BmpRoute`, the log of what was received and the
+position of every dump name a route that way. VPN is sent as RFC 4364
+§4.3.4 has it: MP_REACH_NLRI of SAFI 128 for both address families, the
+length counting the label and the distinguisher (24 + 64 bits), then
+label, distinguisher, prefix. The next hop has a distinguisher of zero
+in front (RFC 4364 §4.3.2): 12 octets for an IPv4 one, 24 for an IPv6
+one — which a VPN-IPv4 route may have (RFC 8950) and a VPN-IPv6 route
+always has, an IPv4 next hop written IPv4-mapped (RFC 4659 §3.2.1). A
+withdrawal is MP_UNREACH_NLRI with the label field `0x800000`, the
+End-of-RIB the empty MP_UNREACH_NLRI of the family. The decisions:
+
+* **The tables of a VPN family are one per distinguisher**
+  (`BgpShard::v4vpn`, `ShardAdjIn::v4vpn` and the IPv6 two), and BMP
+  reads them as one (`TableSet::PerRd`, `tables::walk`): distinguisher
+  after distinguisher, the prefixes of each in order. Where a dump
+  stands is a `RouteKey`, not a place in a table, so a table that comes
+  or goes between two chunks is no matter: the walk goes on behind the
+  key.
+* **The journals stay with each table, and the shard notes which tables
+  changed** (`VpnWatch`): a turn's upkeep reads the tables touched in
+  that turn and no other, so a router with ten thousand distinguishers
+  does not look at ten thousand journals each time one route changes. A
+  table made while the family is watched is watched from its first
+  route, and one made while the Adj-RIBs-In are swept (`pause`) is
+  silent like the rest. Every place that makes a VPN table goes through
+  `BgpShard::vpn4` / `vpn6` — next-hop tracking did not, and would have
+  made a table nobody watched.
+* **The Loc-RIB reports the label of the row** (`BgpRib::label`), as for
+  labeled unicast: the label the PE bound for a route learned from it,
+  the VRF's label for a route a VRF exports, and not the transit label
+  of Inter-AS option B (`local_label`), which is the Adj-RIB-Out's. **A
+  row without a label is written with label 0**: that is what the
+  router's own sender writes for a route exported over SRv6
+  (`vpnv4_service_label`), and a station should read in the Loc-RIB
+  what a neighbor reads. RFC 9252 §5.1 has implicit null there when the
+  SID is not transposed; if the sender changes, this follows.
+* **The next hop is the row's** (`BgpRib::nexthop`), else the
+  attributes'. For a route a VRF exports that is the router-id
+  (VPN-IPv4) or `::` (VPN-IPv6), or the locator's address over SRv6:
+  the address a neighbor is told is written per neighbor, when the
+  route is sent. **A next hop that changes is a change**: the journal
+  of selected paths compares it too (`same_selected`), since for a VPN
+  row it is not in the attributes.
+* **A VRF has no VPN family** (`BmpInstance::holds`, as for labeled
+  unicast): the VPN table is the default instance's. What a VRF exports
+  is in it under the VRF's distinguisher whether or not the VRF reports
+  to the target, and the peer distinguisher of the header stays zero —
+  the distinguisher of a VPN route is in its NLRI.
+
+The taps are the two of §3.8 again: the journals of the per-distinguisher
+tables, and the log of what was received, written where the VPN
+Adj-RIBs-In are (`adj_in_add_v4` / `adj_in_remove_v4` with a
+distinguisher, `adj_in_add_v6vpn` / `adj_in_remove_v6vpn`). VPN routes
+are handled by the main task at every shard count.
+
 ### 3.8 Where each view is tapped
 
 Definitions first, so each view is testable against a `show` command:
@@ -963,7 +1024,7 @@ next to the default instance's:
   `handle_import_v4`); the IPv6 ones have `::`, or none
   (`handle_import_v6`), which is `::` on the wire too (§3.7). The PE,
   the RD and the label of the VPN route an imported row came from are in
-  the VPN table, which is phase 5c-2.
+  the VPN table, which a target is sent since phase 5c-2 (§3.7).
 * **How it ends.** The target task's record of what a session has
   announced now holds the Peer Up itself (`Announced`, an
   `Arc<BmpPeerUp>` in place of a copy of its header), so the Peer Down
@@ -1198,7 +1259,7 @@ earlier one is reviewed — its shape may change the next.
 | 5b-2 | VRF instances: what the neighbors sent — **done** | the Adj-RIBs-In of a VRF's neighbors, before and after inbound policy, from the VRF's own tables with the default instance's taps; a dump per instance, sharing half of the queue (`DumpClaim`); a round of Statistics Reports passed on to the VRFs (§3.9) | 5b-1 |
 | 5b-3 | VRF instances: the Loc-RIB — **done** | a VRF's Loc-RIB as an emulated peer of type 3 with the distinguisher of the VRF's neighbors, the VRF's name and its router-id; announced, dumped, kept up to date and counted by the VRF's own task with the default instance's code; taken back with reason 6 when the VRF stops reporting, ends or starts again (§3.9) | 5b-2 |
 | 5c-1 | Labeled unicast — **done** | `afi-safi label-v4` / `label-v6` in the three views, each route with its label; a route carries its family, the tables are reached by family (`tables.rs`), and the Statistics Reports count the Loc-RIB of each (§3.7) | 5b |
-| 5c-2 | VPN | Route Monitoring for VPNv4 and VPNv6: the per-RD tables, RD and label in the NLRI | 5c-1 |
+| 5c-2 | VPN — **done** | `afi-safi vpnv4` / `vpnv6` in the three views: the per-RD tables read as one, a route named by distinguisher and prefix (`RouteKey`), RD and label in the NLRI, the route a VRF exports in the default instance's Loc-RIB (§3.7) | 5c-1 |
 | 5c-3 | EVPN | Route Monitoring for EVPN | 5c-1 |
 | 5c-4 | The rest | Flowspec, MUP, BGP-LS, SR Policy, route target membership | 5c-1 |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
@@ -1350,7 +1411,38 @@ table of their own, `<rib>/label`. An IPv6 labeled route learned over
 the IPv4 session — next hop `::ffff:192.168.50.2` — was in both
 Adj-RIBs-In and not in the Loc-RIB: its next hop does not resolve, so
 it is not selected, and the feature carries the family on an IPv6
-session to have a selected route. Scenarios:
+session to have a selected route. *As built* in phase 5c-2
+`bgp_bmp_vpn.feature` has two PEs in one AS — VPN-IPv4 and IPv4 unicast
+between the IPv4 addresses, VPN-IPv6 between the IPv6 ones — each with
+VRFs that export: the neighbor's two VRFs export the same prefix, which
+is two routes under two distinguishers and a third as unicast, and the
+router under test has one VRF more than its neighbor, so that the label
+of its own VRF (24002) is not the label its neighbor gave the VRF of the
+same name (24001). It covers the dump of each table with its End-of-RIB,
+a route policy denies and one it changes, the OPEN of the Loc-RIB naming
+the families, the routes of three distinguishers in one Loc-RIB with the
+exported ones among them; a VPN route announced and withdrawn in each
+family, told in three RIBs; a network a VRF starts to export, told in
+the Loc-RIB alone; one of the two routes of a prefix withdrawn and
+announced again, the other and the unicast route untouched; the IPv4
+session ending — its tables forgotten, the Loc-RIB's routes withdrawn
+under their distinguishers, the exports and the IPv6 session untouched —
+and coming back; the station restarting; the reports counting each
+family; and `vpnv4` taken out of the target. Two steps say that
+something is not there: that no withdrawal names a label, and that a
+route of the family taken out is not told. Both were run against a
+build with `0x000000` as the withdrawn label and with a target shown
+every family for a view it is shown of any; each failed there, and
+nothing else did. What a whole table holds is matched as one line, so
+the feature has no step that says a route is absent from a table. The
+collector reads SAFI 128, writes a VPN prefix behind its distinguisher
+(`[65001:21]10.2.1.0/24`), refuses a next hop whose distinguisher is not
+zero, and keeps the VPN routes of a RIB in a table of their own,
+`<rib>/vpn`, sorted by distinguisher. Not run live: a VPN-IPv4 route
+with an IPv6 next hop, a VPN-IPv6 route with an IPv4-mapped one, a
+route exported over SRv6 (label 0) and a neighbor that sends path
+identifiers for a VPN family; the unit tests of the UPDATE and of the
+dump have each. Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and

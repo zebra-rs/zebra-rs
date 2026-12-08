@@ -30,13 +30,13 @@ use bgp_packet::caps::{CapAs4, CapExtendedNextHop, CapMultiProtocol, ExtendedNex
 use bgp_packet::{AS_TRANS, Afi, BGP_HEADER_LEN, BgpCap, BgpHeader, BgpType, OpenPacket};
 use bmp_packet::{BgpPdu, PeerDown, PeerDownReason, PeerDownTlv, PeerUpTlv, PerPeerHeader};
 use bytes::BytesMut;
-use ipnet::IpNet;
 use prefix_trie::{Prefix, PrefixMap};
 
 use crate::bgp::route::{BgpRib, LocalRibTable};
 
 use super::config::BmpFamily;
 use super::event::{BmpPeerUp, BmpScope};
+use super::tables::RouteKey;
 
 /// RFC 9069 §5.2.1: the name of the default instance's Loc-RIB.
 pub const TABLE_NAME: &str = "global";
@@ -114,10 +114,10 @@ impl LocRibIdentity {
 
 /// The OPEN of a session that does not exist (RFC 9069 §5.2). A station
 /// reads from it how the Loc-RIB's UPDATEs are encoded: 4-octet AS
-/// numbers, the families monitored, and that an IPv4 route — unicast or
-/// labeled — may have an IPv6 next hop (RFC 8950), as routes learned
-/// from neighbors on an interface do. No ADD-PATH: one path per prefix
-/// is reported.
+/// numbers, the families monitored, and that an IPv4 route — unicast,
+/// labeled or VPN — may have an IPv6 next hop (RFC 8950), as routes
+/// learned from neighbors on an interface do, and VPN routes that come
+/// over SRv6. No ADD-PATH: one path per prefix is reported.
 fn fabricated_open(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<BgpPdu> {
     let mut cap = BgpCap {
         as4: Some(CapAs4::new(identity.asn)),
@@ -190,8 +190,8 @@ pub struct DumpCursor {
     /// The families not yet walked to their end. The first is the one
     /// being walked.
     families: VecDeque<BmpFamily>,
-    /// The last prefix sent of that family; `None` before its first.
-    after: Option<IpNet>,
+    /// The last route sent of that family; `None` before its first.
+    after: Option<RouteKey>,
     /// Rows sent so far.
     pub rows: u64,
     /// The last tick found no room in the queue.
@@ -208,13 +208,13 @@ impl DumpCursor {
         }
     }
 
-    /// The family being walked, and the prefix to go on after.
-    pub fn position(&self) -> Option<(BmpFamily, Option<IpNet>)> {
+    /// The family being walked, and the route to go on after.
+    pub fn position(&self) -> Option<(BmpFamily, Option<RouteKey>)> {
         self.families.front().map(|family| (*family, self.after))
     }
 
     /// `rows` rows were sent, the last being `last`.
-    pub fn advance(&mut self, rows: usize, last: Option<IpNet>) {
+    pub fn advance(&mut self, rows: usize, last: Option<RouteKey>) {
         self.rows += rows as u64;
         if last.is_some() {
             self.after = last;
@@ -560,7 +560,8 @@ mod tests {
     fn the_cursor_walks_the_families_in_turn() {
         let mut cursor = DumpCursor::new(&[BmpFamily::Ipv4, BmpFamily::Ipv6]);
         assert_eq!(cursor.position(), Some((BmpFamily::Ipv4, None)));
-        let last: IpNet = "10.0.0.0/8".parse().unwrap();
+        let last: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
+        let last = RouteKey::from(last);
         cursor.advance(2, Some(last));
         assert_eq!(cursor.position(), Some((BmpFamily::Ipv4, Some(last))));
         // A chunk that held nothing leaves the position where it was.

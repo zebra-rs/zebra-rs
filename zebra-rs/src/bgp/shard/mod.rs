@@ -24,6 +24,7 @@ use bgp_packet::{Afi, BgpAttr, Safi};
 use super::adj_rib::ShardAdjIn;
 use super::bmp::BmpFamily;
 use super::bmp::adj_rib_in::ReceivedLog;
+use super::bmp::tables::{RouteKey, VpnWatch};
 use super::label_chunks::LabelChunks;
 use super::route::{BgpRib, LocalRibTable};
 use super::store::BgpAttrStore;
@@ -267,13 +268,20 @@ pub struct BgpShard {
     /// [`ShardMsg::RpkiAttach`] — every route is not-found.
     pub rpki: super::rpki::RpkiView,
 
-    /// What changed in the neighbors' unicast Adj-RIBs-In since it was
-    /// last read, for BMP's pre-policy view ([`ReceivedLog`]). Written
-    /// where the tables are ([`Self::adj_in_add_v4`] and its siblings).
-    /// The main task reads its own shard's once per turn; a pool worker
-    /// hands its over with each answer ([`Self::bmp_flush`]). A VRF
-    /// instance leaves it off.
+    /// What changed in the neighbors' Adj-RIBs-In since it was last
+    /// read, for BMP's pre-policy view ([`ReceivedLog`]). Written where
+    /// the tables are ([`Self::adj_in_add_v4`] and its siblings). The
+    /// task that holds the shard reads it once per turn; a pool worker
+    /// hands its over with each answer ([`Self::bmp_flush`]).
     pub bmp_received: ReceivedLog,
+
+    /// What BMP follows of the VPNv4 tables ([`Self::v4vpn`]), and which
+    /// of them were written since it last looked ([`VpnWatch`]). Every
+    /// write of one goes through [`Self::vpn4`].
+    pub bmp_vpn4: VpnWatch,
+
+    /// [`Self::bmp_vpn4`] for VPNv6, and [`Self::vpn6`].
+    pub bmp_vpn6: VpnWatch,
 
     /// On a pool worker: the epoch of the Peer Up that is out for each
     /// neighbor ([`ShardMsg::BmpPeer`]), until its session ends
@@ -284,6 +292,15 @@ pub struct BgpShard {
     /// On a pool worker: the run its noting of the Adj-RIBs-In for BMP
     /// is in ([`ShardMsg::BmpReceivedV4`]).
     pub bmp_run: u32,
+}
+
+/// The family of an IPv4 route as BMP has it: VPNv4 under a route
+/// distinguisher, unicast without one.
+fn v4_family(rd: Option<RouteDistinguisher>) -> BmpFamily {
+    match rd {
+        Some(_) => BmpFamily::VpnV4,
+        None => BmpFamily::Ipv4,
+    }
 }
 
 impl BgpShard {
@@ -298,7 +315,22 @@ impl BgpShard {
         self.v6.5.pause(paused);
         self.v4lu.5.pause(paused);
         self.v6lu.5.pause(paused);
+        self.bmp_vpn4.pause(&mut self.v4vpn, paused);
+        self.bmp_vpn6.pause(&mut self.v6vpn, paused);
         self.bmp_received.pause(paused)
+    }
+
+    /// The VPNv4 table of `rd`, to write it: made when the first route
+    /// under `rd` comes. BMP is told the table was written
+    /// ([`VpnWatch::table`]), so nothing writes one, or makes one,
+    /// another way.
+    pub fn vpn4(&mut self, rd: RouteDistinguisher) -> &mut LocalRibTable<Ipv4Net> {
+        self.bmp_vpn4.table(&mut self.v4vpn, rd)
+    }
+
+    /// [`Self::vpn4`] for VPNv6.
+    pub fn vpn6(&mut self, rd: RouteDistinguisher) -> &mut LocalRibTable<Ipv6Net> {
+        self.bmp_vpn6.table(&mut self.v6vpn, rd)
     }
 
     /// A pool worker has handled a message: what that changed in its
@@ -355,7 +387,7 @@ impl BgpShard {
 
     /// Put `rib` into the neighbor's IPv4 Adj-RIB-In — unicast, or VPNv4
     /// under `rd` — in place of the path it replaces. What changes in
-    /// the unicast table is noted for BMP ([`ReceivedLog`]).
+    /// the table is noted for BMP ([`ReceivedLog`]).
     pub fn adj_in_add_v4(
         &mut self,
         ident: usize,
@@ -364,10 +396,13 @@ impl BgpShard {
         rib: &BgpRib,
     ) {
         let old = self.adj_in_mut(ident).add(rd, prefix, rib.clone());
-        if rd.is_none() {
-            self.bmp_received
-                .added(ident, BmpFamily::Ipv4, prefix, old.as_ref(), rib);
-        }
+        self.bmp_received.added(
+            ident,
+            v4_family(rd),
+            RouteKey::new(rd, prefix),
+            old.as_ref(),
+            rib,
+        );
     }
 
     /// Take the path `id` of `prefix` out of the neighbor's IPv4
@@ -381,9 +416,43 @@ impl BgpShard {
         id: u32,
     ) -> Option<BgpRib> {
         let old = self.adj_in_mut(ident).remove(rd, prefix, id);
-        if rd.is_none() && old.is_some() {
+        if old.is_some() {
             self.bmp_received
-                .removed(ident, BmpFamily::Ipv4, prefix, id);
+                .removed(ident, v4_family(rd), RouteKey::new(rd, prefix), id);
+        }
+        old
+    }
+
+    /// [`Self::adj_in_add_v4`] for VPNv6.
+    pub fn adj_in_add_v6vpn(
+        &mut self,
+        ident: usize,
+        rd: RouteDistinguisher,
+        prefix: Ipv6Net,
+        rib: &BgpRib,
+    ) {
+        let old = self.adj_in_mut(ident).add_v6vpn(rd, prefix, rib.clone());
+        self.bmp_received.added(
+            ident,
+            BmpFamily::VpnV6,
+            RouteKey::new(Some(rd), prefix),
+            old.as_ref(),
+            rib,
+        );
+    }
+
+    /// [`Self::adj_in_remove_v4`] for VPNv6.
+    pub fn adj_in_remove_v6vpn(
+        &mut self,
+        ident: usize,
+        rd: RouteDistinguisher,
+        prefix: Ipv6Net,
+        id: u32,
+    ) -> Option<BgpRib> {
+        let old = self.adj_in_mut(ident).remove_v6vpn(rd, prefix, id);
+        if old.is_some() {
+            self.bmp_received
+                .removed(ident, BmpFamily::VpnV6, RouteKey::new(Some(rd), prefix), id);
         }
         old
     }
@@ -473,7 +542,7 @@ impl BgpShard {
         rib: BgpRib,
     ) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
         match rd {
-            Some(rd) => self.v4vpn.entry(rd).or_default().update(prefix, rib),
+            Some(rd) => self.vpn4(rd).update(prefix, rib),
             None => self.v4.update(prefix, rib),
         }
     }
@@ -486,7 +555,7 @@ impl BgpShard {
         ident: usize,
     ) -> Vec<BgpRib> {
         match rd {
-            Some(rd) => self.v4vpn.entry(rd).or_default().remove(prefix, id, ident),
+            Some(rd) => self.vpn4(rd).remove(prefix, id, ident),
             None => self.v4.remove(prefix, id, ident),
         }
     }
@@ -502,7 +571,7 @@ impl BgpShard {
         rd: &RouteDistinguisher,
         prefix: Ipv4Net,
     ) -> Vec<BgpRib> {
-        self.v4vpn.entry(*rd).or_default().select_best_path(prefix)
+        self.vpn4(*rd).select_best_path(prefix)
     }
 
     // IPv6 unicast accessors. VPNv6 (`v6vpn`) lands with layer 2c, so
@@ -553,7 +622,7 @@ impl BgpShard {
         prefix: Ipv6Net,
         rib: BgpRib,
     ) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
-        self.v6vpn.entry(rd).or_default().update(prefix, rib)
+        self.vpn6(rd).update(prefix, rib)
     }
 
     pub fn remove_v6vpn(
@@ -563,7 +632,7 @@ impl BgpShard {
         id: u32,
         ident: usize,
     ) -> Vec<BgpRib> {
-        self.v6vpn.entry(rd).or_default().remove(prefix, id, ident)
+        self.vpn6(rd).remove(prefix, id, ident)
     }
 
     pub fn select_best_path_vpn_v6(
@@ -571,7 +640,7 @@ impl BgpShard {
         rd: &RouteDistinguisher,
         prefix: Ipv6Net,
     ) -> Vec<BgpRib> {
-        self.v6vpn.entry(*rd).or_default().select_best_path(prefix)
+        self.vpn6(*rd).select_best_path(prefix)
     }
 
     /// Distinct BGP next-hops still in use by surviving candidates for a
@@ -699,7 +768,12 @@ mod tests {
             .into_iter()
             .map(|change| {
                 let label = change.label.map(|label| label.label);
-                (change.family, change.prefix, change.attr.is_some(), label)
+                (
+                    change.family,
+                    change.key.prefix,
+                    change.attr.is_some(),
+                    label,
+                )
             })
             .collect();
         let v4_prefix = IpNet::V4(v4("10.1.0.0/16"));
@@ -738,8 +812,9 @@ mod tests {
 
     /// What BMP is told of the Adj-RIBs-In is what changes in the
     /// unicast tables, where they are written: a path that comes, one
-    /// that goes if it was there, and nothing of a VPN route, which is
-    /// kept by the same calls under its route distinguisher.
+    /// that goes if it was there. A VPN route, which is kept by the same
+    /// calls under its route distinguisher, is of another family, which
+    /// nobody follows here.
     #[test]
     fn adj_in_notes_what_changes_of_unicast() {
         use super::super::route::BgpRibType;
@@ -799,7 +874,7 @@ mod tests {
             .bmp_received
             .take()
             .iter()
-            .map(|r| (r.prefix.to_string(), r.attr.is_some()))
+            .map(|r| (r.key.prefix.to_string(), r.attr.is_some()))
             .collect();
         assert_eq!(
             said,
@@ -810,6 +885,129 @@ mod tests {
                 ("2001:db8::/32".to_string(), false),
             ]
         );
+    }
+
+    /// The Adj-RIBs-In of the VPN families are followed as those of
+    /// unicast are, each route under its route distinguisher: the same
+    /// prefix under two is two routes, and it is another as a unicast
+    /// route. A label that changes is a change, and so is a next hop,
+    /// which a VPN route keeps beside its attributes. While a session
+    /// that ended is swept nothing is noted, of what the neighbor sent
+    /// nor of its candidate paths, and no table is marked for them.
+    #[test]
+    fn adj_in_notes_what_changes_of_vpn() {
+        use super::super::route::{BgpRibType, VpnNexthop};
+        use bgp_packet::{Label, Vpnv4Nexthop, Vpnv6Nexthop};
+        use ipnet::IpNet;
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+        let via = |last: u8| {
+            VpnNexthop::V4(Vpnv4Nexthop {
+                rd: RouteDistinguisher::default(),
+                nhop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)),
+            })
+        };
+        let via6 = VpnNexthop::V6(Vpnv6Nexthop {
+            rd: RouteDistinguisher::default(),
+            nhop: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+        });
+        let row = |label: u32, nexthop: VpnNexthop| {
+            BgpRib::new(
+                1,
+                Ipv4Addr::new(10, 0, 0, 1),
+                BgpRibType::EBGP,
+                0,
+                0,
+                &BgpAttr::default(),
+                Some(Label::new(label, 0, true)),
+                Some(nexthop),
+                false,
+            )
+        };
+        let mut shard = BgpShard::default();
+        shard.bmp_received.set_enabled(BmpFamily::VpnV4, true);
+        shard.bmp_received.set_enabled(BmpFamily::VpnV6, true);
+        crate::bgp::bmp::tables::watch(&mut shard, BmpFamily::VpnV4, false, true);
+        crate::bgp::bmp::tables::watch(&mut shard, BmpFamily::VpnV6, false, true);
+        let red: RouteDistinguisher = "65000:1".parse().unwrap();
+        let blue: RouteDistinguisher = "65000:2".parse().unwrap();
+        let prefix = v4("10.1.0.0/16");
+        let v6: Ipv6Net = "2001:db8::/32".parse().unwrap();
+
+        // A unicast route is of a family that is not followed here.
+        shard.adj_in_add_v4(1, None, prefix, &row(100, via(1)));
+        assert!(shard.bmp_received.is_empty(), "a unicast route");
+
+        shard.adj_in_add_v4(1, Some(red), prefix, &row(100, via(1)));
+        shard.adj_in_add_v4(1, Some(red), prefix, &row(100, via(1)));
+        shard.adj_in_add_v4(1, Some(blue), prefix, &row(200, via(1)));
+        shard.adj_in_add_v4(1, Some(red), prefix, &row(101, via(1)));
+        shard.adj_in_add_v4(1, Some(red), prefix, &row(101, via(2)));
+        shard.adj_in_add_v6vpn(1, red, v6, &row(300, via6.clone()));
+        shard.adj_in_add_v6vpn(1, red, v6, &row(300, via6.clone()));
+        assert!(shard.adj_in_remove_v4(1, Some(red), prefix, 0).is_some());
+        assert!(shard.adj_in_remove_v4(1, Some(red), prefix, 0).is_none());
+        assert!(shard.adj_in_remove_v6vpn(1, red, v6, 0).is_some());
+        assert!(shard.adj_in_remove_v6vpn(1, red, v6, 0).is_none());
+        // The route under the other distinguisher is where it was.
+        assert_eq!(shard.adj_in(1).unwrap().v4vpn[&blue].0.len(), 1);
+        let noted: Vec<_> = shard
+            .bmp_received
+            .take()
+            .into_iter()
+            .map(|change| {
+                let label = change.label.map(|label| label.label);
+                let key = (change.key.rd, change.key.prefix);
+                (change.family, key, label, change.nexthop)
+            })
+            .collect();
+        let nexthop = |last: u8| Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)));
+        let nexthop6 = Some("2001:db8::1".parse::<IpAddr>().unwrap());
+        let (vpn4, vpn6) = (BmpFamily::VpnV4, BmpFamily::VpnV6);
+        let in_red = (Some(red), IpNet::V4(prefix));
+        let in_blue = (Some(blue), IpNet::V4(prefix));
+        let in_red6 = (Some(red), IpNet::V6(v6));
+        assert_eq!(
+            noted,
+            [
+                (vpn4, in_red, Some(100), nexthop(1)),
+                (vpn4, in_blue, Some(200), nexthop(1)),
+                (vpn4, in_red, Some(101), nexthop(1)),
+                (vpn4, in_red, Some(101), nexthop(2)),
+                (vpn6, in_red6, Some(300), nexthop6),
+                (vpn4, in_red, None, None),
+                (vpn6, in_red6, None, None),
+            ]
+        );
+
+        // The sweep of a session that ended: nothing of it is noted.
+        shard.adj_in_add_v4(1, Some(red), prefix, &row(100, via(1)));
+        shard.update(Some(red), prefix, row(100, via(1)));
+        shard.adj_in_add_v6vpn(1, red, v6, &row(300, via6.clone()));
+        shard.update_v6vpn(red, v6, row(300, via6.clone()));
+        shard.bmp_received.take();
+        assert_eq!(shard.bmp_vpn4.touched_candidates.len(), 1);
+        assert_eq!(shard.bmp_vpn6.touched_candidates.len(), 1);
+        shard.bmp_vpn4.touched_candidates.clear();
+        shard.bmp_vpn6.touched_candidates.clear();
+        shard.v4vpn.get_mut(&red).unwrap().5.take();
+        shard.v6vpn.get_mut(&red).unwrap().5.take();
+        assert!(!shard.bmp_adj_in_pause(true));
+        shard.adj_in_remove_v4(1, Some(red), prefix, 0);
+        shard.remove(Some(red), prefix, 0, 1);
+        shard.adj_in_remove_v6vpn(1, red, v6, 0);
+        shard.remove_v6vpn(red, v6, 0, 1);
+        assert!(shard.bmp_adj_in_pause(false));
+        assert!(shard.bmp_received.is_empty());
+        assert!(shard.v4vpn[&red].5.is_empty() && shard.v6vpn[&red].5.is_empty());
+        assert!(shard.bmp_vpn4.touched_candidates.is_empty());
+        assert!(shard.bmp_vpn6.touched_candidates.is_empty());
+        // And afterwards it is again.
+        shard.update(Some(red), prefix, row(100, via(1)));
+        shard.update_v6vpn(red, v6, row(300, via6));
+        assert!(!shard.v4vpn[&red].5.is_empty() && !shard.v6vpn[&red].5.is_empty());
+        assert_eq!(shard.bmp_vpn4.touched_candidates.len(), 1);
+        assert_eq!(shard.bmp_vpn6.touched_candidates.len(), 1);
     }
 
     /// A pool over a label space, as `Bgp::new` builds the global one.

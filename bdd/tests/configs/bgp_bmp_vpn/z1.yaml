@@ -1,0 +1,136 @@
+# z1 is a PE: three VRFs, each with its route distinguisher, and z2 as its
+# VPN neighbor. What z2 sends as VPN-IPv4 is not what z1 keeps: one prefix
+# is denied, one has an AS put in front of its path, the rest pass as they
+# are. The two VPN RIBs a station is shown of z2 differ in exactly that.
+#
+# vrf-green is a VRF z2 does not have. A router labels its VRFs in the
+# order of their names, from 24000: vrf-red is 24002 here and 24001 on z2,
+# which tells the label of a route z1 exports from the label of one it
+# learned.
+prefix-set:
+- name: Z2-DENIED
+  prefixes:
+  - prefix: 10.2.2.0/24
+- name: Z2-PREPENDED
+  prefixes:
+  - prefix: 10.2.3.0/24
+policy:
+- name: FROM-Z2
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: Z2-DENIED
+  - number: 20
+    action: permit
+    match:
+      prefix-set: Z2-PREPENDED
+    set:
+      as-path-prepend:
+        asn: 65099
+  - number: 30
+    action: permit
+vrf:
+- name: vrf-red
+  ipv4:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+  ipv6:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+- name: vrf-blue
+  ipv4:
+    route-target:
+      import:
+      - 65001:200
+      export:
+      - 65001:200
+- name: vrf-green
+  ipv4:
+    route-target:
+      import:
+      - 65001:300
+      export:
+      - 65001:300
+router:
+  bgp:
+    global:
+      as: 65001
+      # The address z2 reaches z1 at: a route a VRF exports has the
+      # router as its next hop.
+      router-id: 192.168.50.1
+    hostname: z1
+    tracing:
+      bmp: null
+    # Routes go out a second after they change, not five.
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: vpnv4
+        enabled: true
+        policy:
+          in: FROM-Z2
+      enabled: true
+      remote-as: 65001
+    # z2 again, between the IPv6 addresses: the session VPN-IPv6 is
+    # carried on. To the station it is a neighbor of its own.
+    - remote-address: 2001:db8:50::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: vpnv6
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    # What a VRF of z1 exports is in z1's VPN Loc-RIB under the VRF's
+    # distinguisher, with the VRF's label.
+    vrf:
+    - name: vrf-red
+      rd: 65001:11
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.1.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:1::/48
+    - name: vrf-blue
+      rd: 65001:12
+    - name: vrf-green
+      rd: 65001:13
+    bmp:
+      target:
+      # The monitoring station on h1, shown every RIB of the two VPN
+      # families, and of IPv4 unicast what z2 sent: the unicast and the
+      # VPN routes of a RIB are two tables. One second between attempts:
+      # the station starts after the routers have converged, and is
+      # dialed again soon after it closes. A Statistics Report every two
+      # seconds counts each family of a RIB.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 2
+        afi-safi:
+        - name: ipv4
+          adj-rib-in-pre: null
+        - name: vpnv4
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+          loc-rib: null
+        - name: vpnv6
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+          loc-rib: null

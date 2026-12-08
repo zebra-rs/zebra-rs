@@ -78,7 +78,8 @@ module zebra-bgp-bmp {
   revision 2026-12-08 {
     description
       "`afi-safi label-v4` and `afi-safi label-v6`: Route Monitoring
-       for the labeled-unicast families.";
+       for the labeled-unicast families. `afi-safi vpnv4` and
+       `afi-safi vpnv6`: Route Monitoring for the VPN families.";
   }
 
   revision 2026-12-07 {
@@ -227,6 +228,16 @@ module zebra-bgp-bmp {
                   "IPv6 labeled unicast (SAFI 4). Each route is sent
                    with its label.";
               }
+              enum vpnv4 {
+                description
+                  "VPN-IPv4 (SAFI 128). Each route is sent with its
+                   route distinguisher and its label.";
+              }
+              enum vpnv6 {
+                description
+                  "VPN-IPv6 (SAFI 128). Each route is sent with its
+                   route distinguisher and its label.";
+              }
             }
             description
               "The address family, by the name it has under `router
@@ -234,10 +245,25 @@ module zebra-bgp-bmp {
                next to the unicast one of the same prefixes: a route
                is sent with the label it was learned with, a route
                the router originates with implicit null, and a route
-               whose label changes is sent again. The Loc-RIB of a
-               VRF has no labeled family.";
-            reference "RFC 8277: Using BGP to Bind MPLS Labels to
-                       Address Prefixes";
+               whose label changes is sent again.
+
+               A VPN family holds the routes of every route
+               distinguisher: the same prefix under two distinguishers
+               is two routes. A route is sent with the label and the
+               next hop it was learned with, and again when either
+               changes. A route a VRF of the router exports is in the
+               Loc-RIB of the VPN family under the VRF's
+               distinguisher, with the VRF's label — label 0 where the
+               VRF is reached over SRv6, the label the router sends
+               such a route with.
+
+               The Loc-RIB of a VRF has no labeled and no VPN family.";
+            reference
+              "RFC 8277: Using BGP to Bind MPLS Labels to Address
+               Prefixes
+               RFC 4364: BGP/MPLS IP Virtual Private Networks (VPNs)
+               RFC 4659: BGP-MPLS IP Virtual Private Network (VPN)
+               Extension for IPv6 VPN";
           }
 
           leaf adj-rib-in-pre {

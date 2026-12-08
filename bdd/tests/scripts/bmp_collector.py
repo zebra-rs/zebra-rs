@@ -72,6 +72,23 @@ The label field of a withdrawn route names no label: it is 0x800000 (RFC
 8277 §2.4) and is not written. Another value is, as `withdraw_label=<hex>`.
 An UPDATE with routes of two families is one the station does not read.
 
+VPN (SAFI 128, RFC 4364, RFC 4659): a message about a VPN route has
+`family=vpnv4` or `family=vpnv6`, and each prefix is written behind its
+route distinguisher, `[<rd>]<prefix>`, with its `label` as a labeled route
+has it:
+
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=zero view=pre
+      family=vpnv4 announce=[65001:21]10.2.1.0/24 label=16 as_path=empty
+      next_hop=192.168.50.2
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=set view=pre
+      family=vpnv4 withdraw=[65001:21]10.2.1.0/24
+
+A distinguisher is written as the router shows it: `<as>:<number>` (type
+0), `<address>:<number>` (type 1), `<high>.<low>:<number>` (type 2). The
+next hop of a VPN route has a distinguisher of its own in front, which is
+zero (RFC 4364 §4.3.2): the station writes the address, and does not read
+a message in which that distinguisher is anything else.
+
 Path identifiers: the UPDATEs of a neighbor are read as that session's
 OPENs say, the two the Peer Up carried. A family has path identifiers
 (RFC 7911) when the neighbor's OPEN offers to send them and the router's
@@ -102,8 +119,11 @@ path with an identifier is a route of its own, written `prefix#id` in the
 summary. The labeled routes of a RIB are a table of their own, the name
 of the RIB with `/label` after it (`192.168.50.2/pre/label`,
 `loc_rib/label`), in which each route has its `label`: the same prefix
-may be a unicast and a labeled route, and they are two. The tables of a
-connection that closed stay in the file.
+may be a unicast and a labeled route, and they are two. So are its VPN
+routes, in the table with `/vpn` after the name of the RIB
+(`192.168.50.2/pre/vpn`, `loc_rib/vpn`), sorted by distinguisher and then
+by prefix: the same prefix under two distinguishers is two routes. The
+tables of a connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
 says what the table holds, no more and no less.
 
@@ -309,13 +329,52 @@ def open_fields(pdu, prefix):
     return fields, add_path
 
 
-def nlri(data, version, what, add_path=False, labeled=False):
+def rd_text(rd):
+    """A route distinguisher (RFC 4364 §4.2) as the router shows it."""
+    (kind,) = struct.unpack("!H", rd[:2])
+    if kind == 0:
+        asn, number = struct.unpack("!HI", rd[2:])
+        return f"{asn}:{number}"
+    if kind == 1:
+        (number,) = struct.unpack("!H", rd[6:])
+        return f"{ipaddress.IPv4Address(rd[2:6])}:{number}"
+    if kind == 2:
+        high, low, number = struct.unpack("!HHH", rd[2:])
+        return f"{high}.{low}:{number}"
+    return rd.hex()
+
+
+class VpnPrefix:
+    """A prefix under a route distinguisher: what tells a VPN route from
+    the others of its family (RFC 4364 §4.3.4). Written `[<rd>]<prefix>`;
+    it stands where the prefix of a route of another family does."""
+
+    def __init__(self, rd, network):
+        self.rd, self.network = bytes(rd), network
+
+    def __eq__(self, other):
+        return isinstance(other, VpnPrefix) and (self.rd, self.network) == (
+            other.rd,
+            other.network,
+        )
+
+    def __hash__(self):
+        return hash((self.rd, self.network))
+
+    def __str__(self):
+        return f"[{rd_text(self.rd)}]{self.network}"
+
+
+def nlri(data, version, what, add_path=False, labeled=False, vpn=False):
     """The routes of an NLRI field, each (prefix, path identifier), and
     the three octets of the label field of each when the routes are
     `labeled` (RFC 8277 §2.2): length in bits, which counts the label,
     then the label and the octets of the prefix; with `add_path` four
     octets of path identifier come first (RFC 7911 §3), without it the
-    identifier is None."""
+    identifier is None. The routes of a `vpn` family are labeled, and
+    have eight octets of route distinguisher between the label and the
+    prefix, which the length counts too (RFC 4364 §4.3.4): the prefix
+    of each is a VpnPrefix."""
     size = 4 if version == 4 else 16
     out, labels = [], []
     while data:
@@ -326,25 +385,43 @@ def nlri(data, version, what, add_path=False, labeled=False):
             data = data[4:]
         need(data, 1, what)
         bits, data = data[0], data[1:]
-        if labeled:
+        if labeled or vpn:
             if bits < 24:
                 raise Malformed(f"labeled_length_of_{what}")
             need(data, 3, what)
             labels.append(data[:3])
             bits, data = bits - 24, data[3:]
+        rd = None
+        if vpn:
+            if bits < 64:
+                raise Malformed(f"vpn_length_of_{what}")
+            need(data, 8, what)
+            rd, bits, data = data[:8], bits - 64, data[8:]
         octets = (bits + 7) // 8
         if bits > size * 8:
             raise Malformed(f"prefix_length_of_{what}")
         need(data, octets, what)
         raw = data[:octets] + bytes(size - octets)
-        out.append((ipaddress.ip_network((raw, bits), strict=False), path_id))
+        prefix = ipaddress.ip_network((raw, bits), strict=False)
+        out.append((VpnPrefix(rd, prefix) if vpn else prefix, path_id))
         data = data[octets:]
     return out, labels
 
 
 # The families the station reads, by AFI and SAFI: the name an End-of-RIB
 # goes by, which is the family's name in the router's configuration.
-FAMILIES = {(1, 1): "ipv4", (2, 1): "ipv6", (1, 4): "label-v4", (2, 4): "label-v6"}
+FAMILIES = {
+    (1, 1): "ipv4",
+    (2, 1): "ipv6",
+    (1, 4): "label-v4",
+    (2, 4): "label-v6",
+    (1, 128): "vpnv4",
+    (2, 128): "vpnv6",
+}
+# The SAFIs whose routes have a label (RFC 8277), and the one whose routes
+# have a route distinguisher too.
+LABELED_SAFIS = (4, 128)
+VPN_SAFI = 128
 # What the label field of a withdrawn labeled route says (RFC 8277 §2.4).
 WITHDRAWN_LABEL = bytes([0x80, 0x00, 0x00])
 
@@ -414,15 +491,34 @@ def update_fields(pdu, add_path=frozenset()):
             nh = value[4 : 4 + nh_len]
             if (afi, safi) not in FAMILIES:
                 raise Malformed(f"mp_reach_of_{afi}/{safi}")
-            if nh_len in (16, 32):
+            if safi == VPN_SAFI:
+                # A VPN address: a distinguisher, which is zero, and the
+                # address (RFC 4364 §4.3.2, RFC 4659 §3.2.1, RFC 8950 §3).
+                if nh_len not in (12, 24, 48):
+                    raise Malformed(f"vpn_next_hop_of_{nh_len}_octets")
+                if any(nh[:8]):
+                    raise Malformed(f"vpn_next_hop_distinguisher_{nh[:8].hex()}")
+                nh, nh_plain = nh[8:], nh_len - 8
+                if nh_plain == 40:
+                    nh, nh_plain = nh[:16], 16
+            else:
+                nh_plain = nh_len
+            if nh_plain in (16, 32):
                 next_hop = next_hop_text(ipaddress.IPv6Address(nh[:16]))
-            elif nh_len == 4:
+            elif nh_plain == 4:
                 next_hop = ipaddress.IPv4Address(nh)
             else:
                 raise Malformed(f"mp_reach_next_hop_of_{nh_len}_octets")
             ids = (afi, safi) in add_path
             version = 4 if afi == 1 else 6
-            routes, bound = nlri(value[4 + nh_len + 1 :], version, "mp_reach", ids, safi == 4)
+            routes, bound = nlri(
+                value[4 + nh_len + 1 :],
+                version,
+                "mp_reach",
+                ids,
+                safi in LABELED_SAFIS,
+                safi == VPN_SAFI,
+            )
             announced += routes
             labels += [(raw[0] << 12) | (raw[1] << 4) | (raw[2] >> 4) for raw in bound]
             families.add((afi, safi))
@@ -432,7 +528,14 @@ def update_fields(pdu, add_path=frozenset()):
             if (afi, safi) not in FAMILIES:
                 raise Malformed(f"mp_unreach_of_{afi}/{safi}")
             ids = (afi, safi) in add_path
-            gone, unbound = nlri(value[3:], 4 if afi == 1 else 6, "mp_unreach", ids, safi == 4)
+            gone, unbound = nlri(
+                value[3:],
+                4 if afi == 1 else 6,
+                "mp_unreach",
+                ids,
+                safi in LABELED_SAFIS,
+                safi == VPN_SAFI,
+            )
             odd_labels += [raw.hex() for raw in unbound if raw != WITHDRAWN_LABEL]
             if gone:
                 withdrawn += gone
@@ -454,8 +557,11 @@ def update_fields(pdu, add_path=frozenset()):
 
 
 def route_key(route):
+    """Where a route stands in its table: by distinguisher when it has
+    one, then by prefix, then by path identifier."""
     prefix, path_id = route
-    return (prefix.version, int(prefix.network_address), prefix.prefixlen, path_id or 0)
+    rd, network = (prefix.rd, prefix.network) if isinstance(prefix, VpnPrefix) else (b"", prefix)
+    return (rd, network.version, int(network.network_address), network.prefixlen, path_id or 0)
 
 
 def route_text(route):
@@ -531,15 +637,20 @@ def table_of(body):
 
 
 # What follows the name of a RIB in the name of the table of its labeled
-# routes.
+# routes, and in that of its VPN routes.
 LABELED = "/label"
+VPN = "/vpn"
+# The table a family's routes are in, by SAFI: unicast in the RIB's own.
+TABLE_OF_SAFI = {4: LABELED, 128: VPN}
+TABLE_OF_EOR = {"label-v4": LABELED, "label-v6": LABELED, "vpnv4": VPN, "vpnv6": VPN}
 
 
 def tables_of(peer):
     """The names of every table the station may hold of `peer`: its
-    Loc-RIB or its two RIBs, each with the table of its labeled routes."""
+    Loc-RIB or its two RIBs, each with the table of its labeled routes
+    and that of its VPN routes."""
     ribs = [peer] if is_loc_rib(peer) else [f"{peer}/pre", f"{peer}/post"]
-    return ribs + [rib + LABELED for rib in ribs]
+    return ribs + [rib + LABELED for rib in ribs] + [rib + VPN for rib in ribs]
 
 
 def negotiated_add_path(sent, received):
@@ -625,8 +736,9 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
         update = update_fields(pdu, add_path)
         announced, withdrawn, eor = update["announced"], update["withdrawn"], update["eor"]
         as_path, next_hop = update["as_path"], update["next_hop"]
-        # A labeled family: named, and a table of its own.
-        labeled = update["family"] is not None and update["family"][1] == 4
+        # A labeled family, or a VPN one: named, and a table of its own.
+        safi = update["family"][1] if update["family"] is not None else None
+        labeled = safi in LABELED_SAFIS
         if labeled:
             fields.append(f"family={FAMILIES[update['family']]}")
         if announced:
@@ -643,9 +755,7 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
             fields.append(f"eor={eor}")
         if not (announced or withdrawn or eor):
             raise Malformed("update_that_says_nothing")
-        table = table_of(body)
-        if labeled or eor in ("label-v4", "label-v6"):
-            table += LABELED
+        table = table_of(body) + TABLE_OF_SAFI.get(safi, "") + TABLE_OF_EOR.get(eor, "")
         labels = update["labels"] if labeled else None
         action = ("update", table, announced, withdrawn, as_path, next_hop, eor, labels)
     elif typ == 1:  # Statistics Report

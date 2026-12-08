@@ -2385,12 +2385,14 @@ impl<P> PathJournal<P> {
 
 /// Whether two rows of one path say the same to somebody who follows the
 /// table: the same path, with the same attributes, the same next hop
-/// and, in a labeled family, the same label. For the selected path of a
+/// — a VPN route keeps its own outside its attributes — and, in a
+/// family that has one, the same label. For the selected path of a
 /// prefix, and for a candidate and the row that replaces it.
 pub(crate) fn same_selected(a: &BgpRib, b: &BgpRib) -> bool {
     a.ident == b.ident
         && a.remote_id == b.remote_id
         && a.enhe_egress == b.enhe_egress
+        && a.nexthop == b.nexthop
         && a.label == b.label
         && (Arc::ptr_eq(&a.attr, &b.attr) || a.attr == b.attr)
 }
@@ -9661,8 +9663,7 @@ pub fn route_ipv6_withdraw(
         match rd {
             Some(rd) => bgp
                 .shard
-                .adj_in_mut(peer.ident)
-                .remove_v6vpn(rd, nlri.prefix, nlri.id),
+                .adj_in_remove_v6vpn(peer.ident, rd, nlri.prefix, nlri.id),
             None => bgp.shard.adj_in_remove_v6(peer.ident, nlri.prefix, nlri.id),
         };
     }

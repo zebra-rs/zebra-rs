@@ -802,11 +802,27 @@ async fn a_vrf_announces_its_loc_rib_next_to_the_default_instances() {
 /// Loc-RIB has them.
 #[tokio::test]
 async fn a_vrf_announces_no_labeled_family() {
-    const LU4: BmpFamily = BmpFamily::LabelV4;
+    a_vrf_announces_nothing_of(BmpFamily::LabelV4, |shard| shard.v4lu.4.is_enabled()).await;
+}
+
+/// Nor does a VRF hold VPN routes: what it exports is a route of the
+/// router's VPN tables, under the VRF's distinguisher, and is reported
+/// there.
+#[tokio::test]
+async fn a_vrf_announces_no_vpn_family() {
+    a_vrf_announces_nothing_of(BmpFamily::VpnV4, |shard| shard.bmp_vpn4.watching().0).await;
+    a_vrf_announces_nothing_of(BmpFamily::VpnV6, |shard| shard.bmp_vpn6.watching().0).await;
+}
+
+/// `family` is one a VRF has no table of; `noting` says whether a
+/// shard's tables of it note the selected paths that change.
+async fn a_vrf_announces_nothing_of(family: BmpFamily, noting: fn(&BgpShard) -> bool) {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.add("c1", showing(station.port(), &[(V4, LOC), (LU4, LOC)]));
-    router.add("c2", showing(station.port(), &[(LU4, LOC)]));
+    router.add("c1", showing(station.port(), &[(V4, LOC), (family, LOC)]));
+    router.add("c2", showing(station.port(), &[(family, LOC)]));
+    router.bmp.watch_ribs(&mut router.shard);
+    assert!(noting(&router.shard), "the router has the family");
     let mut conn = station.accept().await;
     let mut other = station.accept().await;
 
@@ -814,7 +830,7 @@ async fn a_vrf_announces_no_labeled_family() {
     red.accept(ORIGINATED_PEER, "10.9.0.0/16", "65100");
     red.follow(router.seeds(&["c1", "c2"]));
     assert!(red.shard.v4.4.is_enabled());
-    assert!(!red.shard.v4lu.4.is_enabled(), "nothing to note there");
+    assert!(!noting(&red.shard), "nothing to note there");
     for _ in 0..2 {
         assert_eq!(router.notice_vrfs(&mut [&mut red]).await, "up");
     }
@@ -841,24 +857,22 @@ async fn a_vrf_announces_no_labeled_family() {
         let (_, open) = OpenPacket::parse_packet(up.sent_open.as_bytes()).unwrap();
         open.bgp_cap.mp.len()
     };
-    assert_eq!(families(&global), 2, "unicast and labeled unicast");
+    assert_eq!(families(&global), 2, "unicast and the other family");
 
     red.dump("c1").await;
     router.dump("c1").await;
     router.dump("c2").await;
+    let closed = format!("loc-rib global loc eor {}", family.as_str());
     assert_eq!(
         read(&mut conn, 4).await,
         [
             "loc-rib rd1 loc +10.9.0.0/16 path=65100",
             "loc-rib rd1 loc eor ipv4",
             "loc-rib global loc eor ipv4",
-            "loc-rib global loc eor label-v4",
+            closed.as_str(),
         ]
     );
-    assert_eq!(
-        read(&mut other, 1).await,
-        ["loc-rib global loc eor label-v4"]
-    );
+    assert_eq!(read(&mut other, 1).await, [closed]);
 }
 
 /// What a VRF selects is told as it changes, under the VRF's Loc-RIB.

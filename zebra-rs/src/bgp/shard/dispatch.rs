@@ -875,10 +875,7 @@ impl BgpShard {
         rib.from_client = from_client;
         rib.rpki = rpki;
         match rd {
-            Some(rd) => {
-                self.adj_in_mut(ident)
-                    .add_v6vpn(rd, nlri.prefix, rib.clone());
-            }
+            Some(rd) => self.adj_in_add_v6vpn(ident, rd, nlri.prefix, &rib),
             None => self.adj_in_add_v6(ident, nlri.prefix, &rib),
         }
 
@@ -1763,7 +1760,7 @@ mod tests {
                 .bmp_received
                 .take()
                 .iter()
-                .map(|r| (r.prefix.to_string(), r.attr.is_some()))
+                .map(|r| (r.key.prefix.to_string(), r.attr.is_some()))
                 .collect()
         };
         assert_eq!(
@@ -1820,7 +1817,7 @@ mod tests {
                     run,
                     changes
                         .iter()
-                        .map(|r| (r.ident, r.prefix.to_string(), r.epoch, r.attr.is_some()))
+                        .map(|r| (r.ident, r.key.prefix.to_string(), r.epoch, r.attr.is_some()))
                         .collect(),
                 )),
                 _ => None,

@@ -533,11 +533,12 @@ async fn a_route_of_an_announcement_that_is_over_is_not_sent() {
             epoch,
             post_policy: false,
             family: BmpFamily::Ipv4,
+            rd: None,
             prefix: prefix.parse().unwrap(),
             label: None,
             path_id: None,
             attr: Some(std::sync::Arc::new(attr("65002", nexthop.clone()))),
-            nexthop6: None,
+            nexthop: None,
             time: None,
         })
     };
@@ -843,7 +844,7 @@ mod instance {
         // A family the Loc-RIB of which cannot be monitored is refused.
         let callback = bgp.callbacks["/router/bgp/bmp/target/afi-safi/loc-rib"];
         let args = crate::config::Args(
-            ["c1", "vpnv4"]
+            ["c1", "evpn"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect::<std::collections::VecDeque<_>>(),

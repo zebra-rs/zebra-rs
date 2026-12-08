@@ -27,6 +27,7 @@ mod adj_rib_in;
 mod labeled;
 mod loc_rib;
 mod stats;
+mod vpn;
 mod vrf;
 
 /// Nothing here should take long; a test that waits this long has failed.

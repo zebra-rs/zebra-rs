@@ -37,18 +37,18 @@
 //!   a worker noted of a session that has ended since is not passed on.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::Ipv6Addr;
+use std::net::IpAddr;
 use std::ops::Bound;
 use std::sync::Arc;
 
 use bgp_packet::{BgpAttr, Label};
-use ipnet::IpNet;
 
 use crate::bgp::adj_rib::{AdjRibTable, In};
 use crate::bgp::route::{BgpRib, same_candidate};
 
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
-use super::event::PeerFamilies;
+use super::event::{self, PeerFamilies};
+use super::tables::RouteKey;
 
 /// One change to a neighbor's Adj-RIB-In.
 #[derive(Debug, Clone)]
@@ -56,16 +56,18 @@ pub struct Received {
     /// The neighbor, by `Peer::ident`.
     pub ident: usize,
     pub family: BmpFamily,
-    pub prefix: IpNet,
+    /// The route: its prefix, under its route distinguisher in a VPN
+    /// family.
+    pub key: RouteKey,
     /// The path identifier the neighbor gave, zero when it gives none.
     pub path_id: u32,
     /// The attributes, as the Adj-RIB-In keeps them. `None`: withdrawn.
     pub attr: Option<Arc<BgpAttr>>,
-    /// The label the neighbor gave a route of a labeled family.
+    /// The label the neighbor gave a route of a family that has one.
     pub label: Option<Label>,
-    /// The next hop of an IPv4 unicast route that has an IPv6 one (RFC
-    /// 8950).
-    pub nexthop6: Option<Ipv6Addr>,
+    /// The next hop the row keeps apart from its attributes
+    /// ([`BmpRoute::nexthop`](super::event::BmpRoute::nexthop)).
+    pub nexthop: Option<IpAddr>,
     /// From a shard worker: the epoch of the Peer Up the worker knew the
     /// neighbor by when the table changed. `None` from the BGP task's
     /// own shard, whose tables change in step with its sessions.
@@ -123,13 +125,14 @@ impl ReceivedLog {
         self.log.is_empty()
     }
 
-    /// `new` is in the neighbor's Adj-RIB-In of `family` now, in place
-    /// of `old`. Noted unless it says what `old` said.
+    /// `new` is in the neighbor's Adj-RIB-In of `family` now, as the
+    /// route `key`, in place of `old`. Noted unless it says what `old`
+    /// said.
     pub fn added(
         &mut self,
         ident: usize,
         family: BmpFamily,
-        prefix: impl Into<IpNet>,
+        key: impl Into<RouteKey>,
         old: Option<&BgpRib>,
         new: &BgpRib,
     ) {
@@ -139,25 +142,22 @@ impl ReceivedLog {
         self.log.push(Received {
             ident,
             family,
-            prefix: prefix.into(),
+            key: key.into(),
             path_id: new.remote_id,
             attr: Some(new.attr.clone()),
             label: new.label.filter(|_| family.is_labeled()),
-            nexthop6: new
-                .enhe_egress
-                .filter(|_| family == BmpFamily::Ipv4)
-                .map(|(nexthop, _)| nexthop),
+            nexthop: event::nexthop(family, Some(new)),
             epoch: None,
         });
     }
 
-    /// The path `path_id` of `prefix` left the neighbor's Adj-RIB-In of
-    /// `family`.
+    /// The path `path_id` of the route `key` left the neighbor's
+    /// Adj-RIB-In of `family`.
     pub fn removed(
         &mut self,
         ident: usize,
         family: BmpFamily,
-        prefix: impl Into<IpNet>,
+        key: impl Into<RouteKey>,
         path_id: u32,
     ) {
         if !self.wants(family) {
@@ -166,11 +166,11 @@ impl ReceivedLog {
         self.log.push(Received {
             ident,
             family,
-            prefix: prefix.into(),
+            key: key.into(),
             path_id,
             attr: None,
             label: None,
-            nexthop6: None,
+            nexthop: None,
             epoch: None,
         });
     }
@@ -231,8 +231,8 @@ pub struct AdjInDump {
     /// The tables not yet walked to their end. The first is the one being
     /// walked.
     steps: VecDeque<DumpStep>,
-    /// The last prefix sent of that table; `None` before its first.
-    after: Option<IpNet>,
+    /// The last route sent of that table; `None` before its first.
+    after: Option<RouteKey>,
     /// When shard workers hold the table: the worker whose part of it is
     /// being walked. `after` is a position in that part.
     worker: usize,
@@ -287,8 +287,8 @@ impl AdjInDump {
         })
     }
 
-    /// The table being walked, and the prefix to go on after.
-    pub fn position(&self) -> Option<(DumpStep, Option<IpNet>)> {
+    /// The table being walked, and the route to go on after.
+    pub fn position(&self) -> Option<(DumpStep, Option<RouteKey>)> {
         self.steps.front().map(|step| (*step, self.after))
     }
 
@@ -313,8 +313,8 @@ impl AdjInDump {
         self.asked = true;
     }
 
-    /// `rows` routes were sent, the last prefix walked being `last`.
-    pub fn advance(&mut self, rows: usize, last: Option<IpNet>) {
+    /// `rows` routes were sent, the last route walked being `last`.
+    pub fn advance(&mut self, rows: usize, last: Option<RouteKey>) {
         self.rows += rows as u64;
         self.asked = false;
         if last.is_some() {
@@ -372,9 +372,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
-    use ipnet::Ipv4Net;
+    use ipnet::{IpNet, Ipv4Net};
 
     use crate::bgp::route::BgpRibType;
 
@@ -472,7 +472,15 @@ mod tests {
         assert!(log.is_empty());
         let said: Vec<(usize, String, u32, bool)> = taken
             .iter()
-            .map(|r| (r.ident, r.prefix.to_string(), r.path_id, r.attr.is_some()))
+            .map(|r| {
+                assert_eq!(r.key.rd, None);
+                (
+                    r.ident,
+                    r.key.prefix.to_string(),
+                    r.path_id,
+                    r.attr.is_some(),
+                )
+            })
             .collect();
         assert_eq!(
             said,
@@ -485,8 +493,8 @@ mod tests {
             ]
         );
         assert!(Arc::ptr_eq(taken[0].attr.as_ref().unwrap(), &first.attr));
-        assert_eq!(taken[0].nexthop6, Some(nexthop6));
-        assert_eq!(taken[1].nexthop6, None);
+        assert_eq!(taken[0].nexthop, Some(IpAddr::V6(nexthop6)));
+        assert_eq!(taken[1].nexthop, None);
     }
 
     /// A path put in place of one that said the same is no change: a
@@ -652,6 +660,7 @@ mod tests {
         dump.asked();
         assert_eq!(dump.worker(), (0, true));
         let last: IpNet = "10.0.0.0/8".parse().unwrap();
+        let last = RouteKey::from(last);
         dump.advance(3, Some(last));
         assert_eq!(dump.worker(), (0, false), "answered");
         assert_eq!(dump.position().unwrap().1, Some(last));
@@ -705,6 +714,7 @@ mod tests {
         let peers = [(1, peer(10, Some(false), None))];
         let mut dump = AdjInDump::new(&config, peers.into_iter()).unwrap();
         let last: IpNet = "10.0.0.0/8".parse().unwrap();
+        let last = RouteKey::from(last);
         dump.advance(3, Some(last));
         assert_eq!(dump.position().unwrap().1, Some(last));
         // A chunk that held nothing leaves the position where it was.
