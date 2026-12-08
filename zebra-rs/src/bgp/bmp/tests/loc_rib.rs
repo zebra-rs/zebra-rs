@@ -532,7 +532,9 @@ async fn a_route_of_an_announcement_that_is_over_is_not_sent() {
             peer,
             epoch,
             post_policy: false,
+            family: BmpFamily::Ipv4,
             prefix: prefix.parse().unwrap(),
+            label: None,
             path_id: None,
             attr: Some(std::sync::Arc::new(attr("65002", nexthop.clone()))),
             nexthop6: None,
@@ -836,7 +838,7 @@ mod instance {
         assert!(!bgp.shard.v4.4.is_enabled() && !bgp.shard.v6.4.is_enabled());
         let staged = &bgp.bmp.targets["c1"].config;
         assert!(!staged.afi_safi.contains_key(&BmpFamily::Ipv6));
-        assert!(!staged.has_loc_rib());
+        assert!(staged.loc_rib_families().is_empty());
 
         // A family the Loc-RIB of which cannot be monitored is refused.
         let callback = bgp.callbacks["/router/bgp/bmp/target/afi-safi/loc-rib"];

@@ -17,11 +17,12 @@ use std::net::IpAddr;
 use std::sync::Arc;
 
 use bgp_packet::RouteDistinguisher;
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::{Ipv4Net, Ipv6Net};
 
 use bgp_packet::{Afi, BgpAttr, Safi};
 
 use super::adj_rib::ShardAdjIn;
+use super::bmp::BmpFamily;
 use super::bmp::adj_rib_in::ReceivedLog;
 use super::label_chunks::LabelChunks;
 use super::route::{BgpRib, LocalRibTable};
@@ -287,14 +288,16 @@ pub struct BgpShard {
 
 impl BgpShard {
     /// Suspend or resume what BMP follows of the Adj-RIBs-In — the log of
-    /// what the neighbors sent and the candidate paths of IPv4 and IPv6
-    /// unicast — and say whether it was suspended. `route_clean` holds it
+    /// what the neighbors sent and the candidate paths of the families
+    /// it reports — and say whether it was suspended. `route_clean` holds it
     /// suspended while it sweeps a session that ended: a station is told
     /// of that with one Peer Down, which takes every route of the
     /// neighbor with it.
     pub fn bmp_adj_in_pause(&mut self, paused: bool) -> bool {
         self.v4.5.pause(paused);
         self.v6.5.pause(paused);
+        self.v4lu.5.pause(paused);
+        self.v6lu.5.pause(paused);
         self.bmp_received.pause(paused)
     }
 
@@ -363,7 +366,7 @@ impl BgpShard {
         let old = self.adj_in_mut(ident).add(rd, prefix, rib.clone());
         if rd.is_none() {
             self.bmp_received
-                .added(ident, IpNet::V4(prefix), old.as_ref(), rib);
+                .added(ident, BmpFamily::Ipv4, prefix, old.as_ref(), rib);
         }
     }
 
@@ -379,7 +382,8 @@ impl BgpShard {
     ) -> Option<BgpRib> {
         let old = self.adj_in_mut(ident).remove(rd, prefix, id);
         if rd.is_none() && old.is_some() {
-            self.bmp_received.removed(ident, IpNet::V4(prefix), id);
+            self.bmp_received
+                .removed(ident, BmpFamily::Ipv4, prefix, id);
         }
         old
     }
@@ -388,14 +392,49 @@ impl BgpShard {
     pub fn adj_in_add_v6(&mut self, ident: usize, prefix: Ipv6Net, rib: &BgpRib) {
         let old = self.adj_in_mut(ident).add_v6(prefix, rib.clone());
         self.bmp_received
-            .added(ident, IpNet::V6(prefix), old.as_ref(), rib);
+            .added(ident, BmpFamily::Ipv6, prefix, old.as_ref(), rib);
     }
 
     /// [`Self::adj_in_remove_v4`] for IPv6 unicast.
     pub fn adj_in_remove_v6(&mut self, ident: usize, prefix: Ipv6Net, id: u32) -> Option<BgpRib> {
         let old = self.adj_in_mut(ident).remove_v6(prefix, id);
         if old.is_some() {
-            self.bmp_received.removed(ident, IpNet::V6(prefix), id);
+            self.bmp_received
+                .removed(ident, BmpFamily::Ipv6, prefix, id);
+        }
+        old
+    }
+
+    /// [`Self::adj_in_add_v4`] for IPv4 labeled unicast.
+    pub fn adj_in_add_v4lu(&mut self, ident: usize, prefix: Ipv4Net, rib: &BgpRib) {
+        let old = self.adj_in_mut(ident).add_v4lu(prefix, rib.clone());
+        self.bmp_received
+            .added(ident, BmpFamily::LabelV4, prefix, old.as_ref(), rib);
+    }
+
+    /// [`Self::adj_in_remove_v4`] for IPv4 labeled unicast.
+    pub fn adj_in_remove_v4lu(&mut self, ident: usize, prefix: Ipv4Net, id: u32) -> Option<BgpRib> {
+        let old = self.adj_in_mut(ident).remove_v4lu(prefix, id);
+        if old.is_some() {
+            self.bmp_received
+                .removed(ident, BmpFamily::LabelV4, prefix, id);
+        }
+        old
+    }
+
+    /// [`Self::adj_in_add_v4`] for IPv6 labeled unicast.
+    pub fn adj_in_add_v6lu(&mut self, ident: usize, prefix: Ipv6Net, rib: &BgpRib) {
+        let old = self.adj_in_mut(ident).add_v6lu(prefix, rib.clone());
+        self.bmp_received
+            .added(ident, BmpFamily::LabelV6, prefix, old.as_ref(), rib);
+    }
+
+    /// [`Self::adj_in_remove_v4`] for IPv6 labeled unicast.
+    pub fn adj_in_remove_v6lu(&mut self, ident: usize, prefix: Ipv6Net, id: u32) -> Option<BgpRib> {
+        let old = self.adj_in_mut(ident).remove_v6lu(prefix, id);
+        if old.is_some() {
+            self.bmp_received
+                .removed(ident, BmpFamily::LabelV6, prefix, id);
         }
         old
     }
@@ -607,6 +646,94 @@ mod tests {
 
     fn v4(s: &str) -> Ipv4Net {
         s.parse().unwrap()
+    }
+
+    /// The Adj-RIBs-In of labeled unicast are followed as those of
+    /// unicast are, under a family of their own and with the label each
+    /// path came with: a label that changes is a change. While a session
+    /// that ended is swept nothing is noted, of what the neighbor sent
+    /// nor of its candidate paths.
+    #[test]
+    fn adj_in_notes_what_changes_of_labeled_unicast() {
+        use super::super::route::BgpRibType;
+        use bgp_packet::Label;
+        use ipnet::IpNet;
+        use std::net::Ipv4Addr;
+
+        let labeled = |label: u32| {
+            BgpRib::new(
+                1,
+                Ipv4Addr::new(10, 0, 0, 1),
+                BgpRibType::EBGP,
+                0,
+                0,
+                &BgpAttr::default(),
+                Some(Label::new(label, 0, true)),
+                None,
+                false,
+            )
+        };
+        let mut shard = BgpShard::default();
+        shard.bmp_received.set_enabled(BmpFamily::LabelV4, true);
+        shard.bmp_received.set_enabled(BmpFamily::LabelV6, true);
+        shard.v4lu.5.set_enabled(true);
+        shard.v6lu.5.set_enabled(true);
+        let v6: Ipv6Net = "2001:db8::/32".parse().unwrap();
+
+        // A unicast route is of a family that is not followed here.
+        shard.adj_in_add_v4(1, None, v4("10.1.0.0/16"), &labeled(100));
+        assert!(shard.bmp_received.is_empty(), "a unicast route");
+
+        shard.adj_in_add_v4lu(1, v4("10.1.0.0/16"), &labeled(100));
+        shard.adj_in_add_v4lu(1, v4("10.1.0.0/16"), &labeled(100));
+        shard.adj_in_add_v4lu(1, v4("10.1.0.0/16"), &labeled(101));
+        shard.adj_in_add_v6lu(1, v6, &labeled(200));
+        shard.adj_in_add_v6lu(1, v6, &labeled(200));
+        assert!(shard.adj_in_remove_v4lu(1, v4("10.1.0.0/16"), 0).is_some());
+        assert!(shard.adj_in_remove_v4lu(1, v4("10.1.0.0/16"), 0).is_none());
+        assert!(shard.adj_in_remove_v6lu(1, v6, 0).is_some());
+        assert!(shard.adj_in_remove_v6lu(1, v6, 0).is_none());
+        let noted: Vec<_> = shard
+            .bmp_received
+            .take()
+            .into_iter()
+            .map(|change| {
+                let label = change.label.map(|label| label.label);
+                (change.family, change.prefix, change.attr.is_some(), label)
+            })
+            .collect();
+        let v4_prefix = IpNet::V4(v4("10.1.0.0/16"));
+        assert_eq!(
+            noted,
+            [
+                (BmpFamily::LabelV4, v4_prefix, true, Some(100)),
+                (BmpFamily::LabelV4, v4_prefix, true, Some(101)),
+                (BmpFamily::LabelV6, IpNet::V6(v6), true, Some(200)),
+                (BmpFamily::LabelV4, v4_prefix, false, None),
+                (BmpFamily::LabelV6, IpNet::V6(v6), false, None),
+            ]
+        );
+
+        // The sweep of a session that ended: nothing of it is noted.
+        shard.adj_in_add_v4lu(1, v4("10.1.0.0/16"), &labeled(100));
+        shard.update_v4lu(v4("10.1.0.0/16"), labeled(100));
+        shard.adj_in_add_v6lu(1, v6, &labeled(200));
+        shard.update_v6lu(v6, labeled(200));
+        shard.bmp_received.take();
+        shard.v4lu.5.take();
+        shard.v6lu.5.take();
+        assert!(!shard.bmp_adj_in_pause(true));
+        shard.adj_in_remove_v4lu(1, v4("10.1.0.0/16"), 0);
+        shard.remove_v4lu(v4("10.1.0.0/16"), 0, 1);
+        shard.adj_in_remove_v6lu(1, v6, 0);
+        shard.remove_v6lu(v6, 0, 1);
+        assert!(shard.bmp_adj_in_pause(false));
+        assert!(shard.bmp_received.is_empty());
+        assert!(shard.v4lu.5.is_empty() && shard.v6lu.5.is_empty());
+        // And afterwards it is again.
+        shard.update_v4lu(v4("10.1.0.0/16"), labeled(100));
+        shard.update_v6lu(v6, labeled(200));
+        assert!(!shard.v4lu.5.is_empty() && !shard.v6lu.5.is_empty());
     }
 
     /// What BMP is told of the Adj-RIBs-In is what changes in the

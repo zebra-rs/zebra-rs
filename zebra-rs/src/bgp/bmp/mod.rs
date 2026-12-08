@@ -16,6 +16,8 @@
 //!   the cursor of its initial dump.
 //! * [`update`] — the UPDATE of a Route Monitoring message, made from a row
 //!   of the RIB.
+//! * [`tables`] — where the routes of each family are kept: unicast and
+//!   labeled unicast, of IPv4 and of IPv6 ([`BmpFamily`]).
 //! * [`stats`] — the Statistics Reports (RFC 7854 §4.8), sent every
 //!   `stats-interval`.
 //! * [`show`] — `show bgp bmp`.
@@ -45,6 +47,7 @@ pub mod loc_rib;
 pub mod open_log;
 pub mod show;
 pub mod stats;
+pub mod tables;
 pub mod target;
 pub mod update;
 
@@ -56,12 +59,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+use crate::bgp::adj_rib::{AdjRibTable, In};
 use crate::bgp::peer::{self, State};
 use crate::bgp::peer_map::PeerMap;
-use crate::bgp::route::{BgpRib, PathKey};
+use crate::bgp::route::{BgpRib, LocalRibTable, PathKey};
 use crate::bgp::shard::pool::ShardPool;
 use crate::bgp::shard::{BgpShard, ShardMsg};
 use crate::bgp::tracing::BgpTracing;
@@ -69,13 +73,14 @@ use crate::bgp_bmp_trace;
 
 use adj_rib_in::{DumpPeer, Received, ReceivedLog};
 pub use config::{BmpFamily, BmpTargetConfig, BmpView};
-use event::NeighborRib;
 pub use event::{
     BmpEvent, BmpInstance, BmpNotice, BmpPeerId, BmpPeerUp, BmpScope, DownCause, PeerFamilies,
     StatsDue,
 };
+use event::{NeighborRib, RoutePath};
 pub use loc_rib::{LocRibIdentity, LocRibOwner};
 use stats::{StatsGather, WorkerCount};
+use tables::{ByAfi, TableKey};
 pub use target::TargetSeed;
 use target::{DumpJob, TargetHandle};
 
@@ -439,24 +444,15 @@ impl Bmp {
     /// targets, or what they are shown, may have changed.
     pub fn watch_ribs(&self, shard: &mut BgpShard) {
         let shown = |family, view| self.targets.values().any(|t| t.config.shows(family, view));
-        let (v4, v6) = (BmpFamily::Ipv4, BmpFamily::Ipv6);
-        let loc_rib = self.loc_rib_owner.is_some();
-        shard
-            .v4
-            .4
-            .set_enabled(loc_rib && shown(v4, BmpView::LocRib));
-        shard
-            .v6
-            .4
-            .set_enabled(loc_rib && shown(v6, BmpView::LocRib));
-        shard.v4.5.set_enabled(shown(v4, BmpView::PostPolicy));
-        shard.v6.5.set_enabled(shown(v6, BmpView::PostPolicy));
-        shard
-            .bmp_received
-            .set_enabled(v4, shown(v4, BmpView::PrePolicy));
-        shard
-            .bmp_received
-            .set_enabled(v6, shown(v6, BmpView::PrePolicy));
+        for family in BmpFamily::ALL {
+            let loc_rib = self.loc_rib_owner.is_some()
+                && self.from.holds(family)
+                && shown(family, BmpView::LocRib);
+            tables::watch(shard, family, loc_rib, shown(family, BmpView::PostPolicy));
+            shard
+                .bmp_received
+                .set_enabled(family, shown(family, BmpView::PrePolicy));
+        }
     }
 
     /// A target task reports. A notice from a task that is no longer the
@@ -673,53 +669,69 @@ impl Bmp {
     /// worker marked it with the Peer Up it knew, which is not the one
     /// that is out now.
     pub fn adj_rib_in_upkeep(&mut self, shard: &mut BgpShard) {
-        if shard.bmp_received.is_empty() && shard.v4.5.is_empty() && shard.v6.5.is_empty() {
+        if shard.bmp_received.is_empty() && tables::no_candidate_changed(shard) {
             return;
         }
         let received = shard.bmp_received.take();
-        let mut accepted_v4 = shard.v4.5.take();
-        let mut accepted_v6 = shard.v6.5.take();
         // No session right now: what changed is in the tables, where the
         // dump of the next session finds it.
-        if !self.targets.values().any(|t| t.is_up()) {
-            return;
-        }
+        let fed = self.targets.values().any(|t| t.is_up());
         let now = Some(SystemTime::now());
 
         for change in received {
+            if !fed {
+                break;
+            }
             let Some(up) = self.peers.get(&change.ident) else {
                 continue;
             };
             if change.epoch.is_some_and(|epoch| epoch != up.epoch) {
                 continue;
             }
-            let family = match change.prefix {
-                IpNet::V4(_) => BmpFamily::Ipv4,
-                IpNet::V6(_) => BmpFamily::Ipv6,
+            let path = RoutePath {
+                attr: change.attr,
+                label: change.label,
+                nexthop6: change.nexthop6,
             };
             let route = NeighborRib::of(change.ident, up, false).route_with(
+                change.family,
                 change.prefix,
                 change.path_id,
-                change.attr,
-                change.nexthop6,
+                path,
                 now,
             );
             for (name, target) in self.targets.iter_mut() {
-                target.adj_in_route(name, family, BmpView::PrePolicy, &route);
+                target.adj_in_route(name, change.family, BmpView::PrePolicy, &route);
             }
         }
 
-        accepted_v4.sort_unstable();
-        accepted_v4.dedup();
-        for key in accepted_v4 {
-            let row = path_of(shard.v4.0.get(&key.0), key);
-            self.accepted(BmpFamily::Ipv4, IpNet::V4(key.0), key, row, now);
+        for family in BmpFamily::ALL {
+            match tables::rib_mut(shard, family) {
+                ByAfi::V4(table) => self.accepted_changes(family, table, fed, now),
+                ByAfi::V6(table) => self.accepted_changes(family, table, fed, now),
+            }
         }
-        accepted_v6.sort_unstable();
-        accepted_v6.dedup();
-        for key in accepted_v6 {
-            let row = path_of(shard.v6.0.get(&key.0), key);
-            self.accepted(BmpFamily::Ipv6, IpNet::V6(key.0), key, row, now);
+    }
+
+    /// Take the candidate paths of `family` that `table` noted as
+    /// changed, and tell the targets of each as it is now — if a session
+    /// is `fed`.
+    fn accepted_changes<P: TableKey>(
+        &mut self,
+        family: BmpFamily,
+        table: &mut LocalRibTable<P>,
+        fed: bool,
+        now: Option<SystemTime>,
+    ) {
+        let mut changed = table.5.take();
+        if !fed {
+            return;
+        }
+        changed.sort_unstable();
+        changed.dedup();
+        for key in changed {
+            let row = path_of(table.0.get(&key.0), key);
+            self.accepted(family, key.0.into(), key, row, now);
         }
     }
 
@@ -738,7 +750,7 @@ impl Bmp {
         let Some(up) = self.peers.get(&ident) else {
             return;
         };
-        let route = NeighborRib::of(ident, up, true).route(prefix, id, row, time);
+        let route = NeighborRib::of(ident, up, true).route(family, prefix, id, row, time);
         for (name, target) in self.targets.iter_mut() {
             target.adj_in_route(name, family, BmpView::PostPolicy, &route);
         }
@@ -753,33 +765,41 @@ impl Bmp {
         // route does under the new name.
         self.loc_rib_sync(identity);
 
-        if shard.v4.4.is_empty() && shard.v6.4.is_empty() {
+        if tables::no_selected_changed(shard) {
             return;
         }
         // No session shows a Loc-RIB right now: what changed is in the
         // table, where the dump of the next session finds it.
-        if !self.targets.values().any(|t| t.loc_rib().is_some()) {
-            shard.v4.4.take();
-            shard.v6.4.take();
-            return;
-        }
+        let shown = self.targets.values().any(|t| t.loc_rib().is_some());
         let now = Some(SystemTime::now());
-        let mut changed = shard.v4.4.take();
-        changed.sort_unstable();
-        changed.dedup();
-        for prefix in changed {
-            let row = shard.v4.1.get(&prefix);
-            for (name, target) in self.targets.iter_mut() {
-                target.loc_rib_route(name, BmpFamily::Ipv4, IpNet::V4(prefix), row, now);
+        for family in BmpFamily::ALL {
+            match tables::rib_mut(shard, family) {
+                ByAfi::V4(table) => self.selected_changes(family, table, shown, now),
+                ByAfi::V6(table) => self.selected_changes(family, table, shown, now),
             }
         }
-        let mut changed = shard.v6.4.take();
+    }
+
+    /// Take the prefixes of `family` whose selected path `table` noted
+    /// as changed, and tell the targets what each has now — if a session
+    /// is `shown` a Loc-RIB.
+    fn selected_changes<P: TableKey>(
+        &mut self,
+        family: BmpFamily,
+        table: &mut LocalRibTable<P>,
+        shown: bool,
+        now: Option<SystemTime>,
+    ) {
+        let mut changed = table.4.take();
+        if !shown {
+            return;
+        }
         changed.sort_unstable();
         changed.dedup();
         for prefix in changed {
-            let row = shard.v6.1.get(&prefix);
+            let row = table.1.get(&prefix);
             for (name, target) in self.targets.iter_mut() {
-                target.loc_rib_route(name, BmpFamily::Ipv6, IpNet::V6(prefix), row, now);
+                target.loc_rib_route(name, family, prefix.into(), row, now);
             }
         }
     }
@@ -860,9 +880,10 @@ impl Bmp {
                             running |= target.dump_running();
                             continue;
                         }
-                        // With shard workers the IPv4 table is theirs,
-                        // each a part of it: ask the one whose part the
-                        // dump is at, for as much as there is room for.
+                        // With shard workers the IPv4 unicast table is
+                        // theirs, each a part of it: ask the one whose
+                        // part the dump is at, for as much as there is
+                        // room for.
                         if let Some(pool) = pool
                             && family == BmpFamily::Ipv4
                             && let Some(session) = target.session()
@@ -873,7 +894,7 @@ impl Bmp {
                                     target: target.id,
                                     session,
                                     ident,
-                                    after: v4(after),
+                                    after: Ipv4Net::position(after),
                                     max: room,
                                 },
                             );
@@ -886,53 +907,47 @@ impl Bmp {
                             families: peer.families,
                             post_policy: false,
                         };
+                        let at = Walk {
+                            name,
+                            family,
+                            after,
+                            room,
+                        };
                         // A neighbor that has sent nothing yet has no
                         // table: its Adj-RIB-In is empty, and ends at
                         // once with its End-of-RIB.
-                        let table = shard.adj_in(ident);
-                        match family {
-                            BmpFamily::Ipv4 => {
-                                let (rows, done) = table.map_or((Vec::new(), true), |t| {
-                                    adj_rib_in::received_after(&t.v4, v4(after), room)
-                                });
-                                let rows = rows.into_iter().map(|(p, paths)| (IpNet::V4(p), paths));
-                                target.dump_received(name, rib, family, rows, done);
-                            }
-                            BmpFamily::Ipv6 => {
-                                let (rows, done) = table.map_or((Vec::new(), true), |t| {
-                                    adj_rib_in::received_after(&t.v6, v6(after), room)
-                                });
-                                let rows = rows.into_iter().map(|(p, paths)| (IpNet::V6(p), paths));
-                                target.dump_received(name, rib, family, rows, done);
+                        match shard.adj_in(ident).map(|held| tables::adj_in(held, family)) {
+                            Some(ByAfi::V4(table)) => received_chunk(target, at, rib, table),
+                            Some(ByAfi::V6(table)) => received_chunk(target, at, rib, table),
+                            None => {
+                                target.dump_received(name, rib, family, std::iter::empty(), true)
                             }
                         }
                     }
-                    DumpJob::Accepted { family, after } => match family {
-                        BmpFamily::Ipv4 => {
-                            let (rows, done) =
-                                loc_rib::candidates_after(&shard.v4, v4(after), room);
-                            let rows = rows.into_iter().map(|(p, paths)| (IpNet::V4(p), paths));
-                            target.dump_accepted(name, family, rows, done, room, epoch_of);
+                    DumpJob::Accepted { family, after } => {
+                        let at = Walk {
+                            name,
+                            family,
+                            after,
+                            room,
+                        };
+                        match tables::rib(shard, family) {
+                            ByAfi::V4(table) => accepted_chunk(target, at, table, epoch_of),
+                            ByAfi::V6(table) => accepted_chunk(target, at, table, epoch_of),
                         }
-                        BmpFamily::Ipv6 => {
-                            let (rows, done) =
-                                loc_rib::candidates_after(&shard.v6, v6(after), room);
-                            let rows = rows.into_iter().map(|(p, paths)| (IpNet::V6(p), paths));
-                            target.dump_accepted(name, family, rows, done, room, epoch_of);
+                    }
+                    DumpJob::LocRib { family, after } => {
+                        let at = Walk {
+                            name,
+                            family,
+                            after,
+                            room,
+                        };
+                        match tables::rib(shard, family) {
+                            ByAfi::V4(table) => selected_chunk(target, at, table),
+                            ByAfi::V6(table) => selected_chunk(target, at, table),
                         }
-                    },
-                    DumpJob::LocRib { family, after } => match family {
-                        BmpFamily::Ipv4 => {
-                            let (rows, done) = loc_rib::rows_after(&shard.v4, v4(after), room);
-                            let rows = rows.into_iter().map(|(p, row)| (IpNet::V4(p), row));
-                            target.dump_rows(name, family, rows, done);
-                        }
-                        BmpFamily::Ipv6 => {
-                            let (rows, done) = loc_rib::rows_after(&shard.v6, v6(after), room);
-                            let rows = rows.into_iter().map(|(p, row)| (IpNet::V6(p), row));
-                            target.dump_rows(name, family, rows, done);
-                        }
-                    },
+                    }
                 }
             }
             running |= target.dump_running();
@@ -1002,18 +1017,48 @@ fn path_of<P>(rows: Option<&Vec<BgpRib>>, key: PathKey<P>) -> Option<&BgpRib> {
         .find(|row| row.ident == ident && row.remote_id == id)
 }
 
-/// The position of a dump in an IPv4 table.
-fn v4(after: Option<IpNet>) -> Option<Ipv4Net> {
-    match after? {
-        IpNet::V4(prefix) => Some(prefix),
-        IpNet::V6(_) => None,
-    }
+/// Where a dump is in a table of `family` on the session of the target
+/// `name`: the prefix to go on after, and the routes there is room for.
+struct Walk<'a> {
+    name: &'a str,
+    family: BmpFamily,
+    after: Option<IpNet>,
+    room: usize,
 }
 
-/// The position of a dump in an IPv6 table.
-fn v6(after: Option<IpNet>) -> Option<Ipv6Net> {
-    match after? {
-        IpNet::V6(prefix) => Some(prefix),
-        IpNet::V4(_) => None,
-    }
+/// Queue the next chunk of a neighbor's Adj-RIB-In: of `table`, as `rib`.
+fn received_chunk<P: TableKey>(
+    target: &mut TargetHandle,
+    at: Walk,
+    rib: NeighborRib,
+    table: &AdjRibTable<In, P>,
+) {
+    let (rows, done) = adj_rib_in::received_after(table, P::position(at.after), at.room);
+    let rows = rows
+        .into_iter()
+        .map(|(prefix, paths)| (prefix.into(), paths));
+    target.dump_received(at.name, rib, at.family, rows, done);
+}
+
+/// Queue the next chunk of what policy left of the neighbors' routes:
+/// the candidate paths of `table`. `current` gives the epoch a neighbor
+/// has now.
+fn accepted_chunk<P: TableKey>(
+    target: &mut TargetHandle,
+    at: Walk,
+    table: &LocalRibTable<P>,
+    current: impl Fn(usize) -> Option<u32>,
+) {
+    let (rows, done) = loc_rib::candidates_after(table, P::position(at.after), at.room);
+    let rows = rows
+        .into_iter()
+        .map(|(prefix, paths)| (prefix.into(), paths));
+    target.dump_accepted(at.name, at.family, rows, done, at.room, current);
+}
+
+/// Queue the next chunk of the Loc-RIB: the selected paths of `table`.
+fn selected_chunk<P: TableKey>(target: &mut TargetHandle, at: Walk, table: &LocalRibTable<P>) {
+    let (rows, done) = loc_rib::rows_after(table, P::position(at.after), at.room);
+    let rows = rows.into_iter().map(|(prefix, row)| (prefix.into(), row));
+    target.dump_rows(at.name, at.family, rows, done);
 }

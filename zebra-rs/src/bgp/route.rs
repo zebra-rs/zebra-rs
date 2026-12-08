@@ -2384,13 +2384,14 @@ impl<P> PathJournal<P> {
 }
 
 /// Whether two rows of one path say the same to somebody who follows the
-/// table: the same path, with the same attributes and the same next hop.
-/// For the selected path of a prefix, and for a candidate and the row
-/// that replaces it.
+/// table: the same path, with the same attributes, the same next hop
+/// and, in a labeled family, the same label. For the selected path of a
+/// prefix, and for a candidate and the row that replaces it.
 pub(crate) fn same_selected(a: &BgpRib, b: &BgpRib) -> bool {
     a.ident == b.ident
         && a.remote_id == b.remote_id
         && a.enhe_egress == b.enhe_egress
+        && a.label == b.label
         && (Arc::ptr_eq(&a.attr, &b.attr) || a.attr == b.attr)
 }
 
@@ -9864,9 +9865,7 @@ pub fn route_labelv4_update(
         stale,
     );
     rib.from_client = from_client;
-    bgp.shard
-        .adj_in_mut(peer_ident)
-        .add_v4lu(lu.nlri.prefix, rib.clone());
+    bgp.shard.adj_in_add_v4lu(peer_ident, lu.nlri.prefix, &rib);
 
     // Next-Hop Tracking gate / per-prefix local label resolve only on the
     // permit path; a denied route removes this peer's row and re-selects.
@@ -9990,9 +9989,7 @@ pub fn route_labelv6_update(
         stale,
     );
     rib.from_client = from_client;
-    bgp.shard
-        .adj_in_mut(peer_ident)
-        .add_v6lu(lu.nlri.prefix, rib.clone());
+    bgp.shard.adj_in_add_v6lu(peer_ident, lu.nlri.prefix, &rib);
 
     let dep = super::nht::NhtDep::V6lu(lu.nlri.prefix);
     let (replaced, selected) = match decision {
@@ -10051,8 +10048,7 @@ pub fn route_labelv4_withdraw(
     if rib_in {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
         bgp.shard
-            .adj_in_mut(peer.ident)
-            .remove_v4lu(nlri.prefix, nlri.id);
+            .adj_in_remove_v4lu(peer.ident, nlri.prefix, nlri.id);
     }
     let removed = bgp.shard.remove_v4lu(nlri.prefix, nlri.id, ident);
     // Nothing of this peer's was in the Loc-RIB (looped UPDATE, or a
@@ -10104,8 +10100,7 @@ pub fn route_labelv6_withdraw(
     if rib_in {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
         bgp.shard
-            .adj_in_mut(peer.ident)
-            .remove_v6lu(nlri.prefix, nlri.id);
+            .adj_in_remove_v6lu(peer.ident, nlri.prefix, nlri.id);
     }
     let removed = bgp.shard.remove_v6lu(nlri.prefix, nlri.id, ident);
     // Nothing removed: see `route_labelv4_withdraw`.

@@ -24,6 +24,7 @@ use super::target::{QUEUE_LEN, SysInfo, TargetHandle, TargetState};
 use super::{Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity, LocRibOwner, StatsDue};
 
 mod adj_rib_in;
+mod labeled;
 mod loc_rib;
 mod stats;
 mod vrf;

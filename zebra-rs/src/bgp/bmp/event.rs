@@ -19,7 +19,7 @@ use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use tokio::sync::mpsc;
 
-use bgp_packet::{Afi, BgpAttr, NotificationPacket, RouteDistinguisher, Safi};
+use bgp_packet::{AfiSafi, BgpAttr, Label, NotificationPacket, RouteDistinguisher};
 
 use crate::bgp::peer::{self, Peer};
 use crate::bgp::route::BgpRib;
@@ -46,6 +46,13 @@ impl BmpInstance {
 
     pub fn is_default(self) -> bool {
         self == Self::DEFAULT
+    }
+
+    /// Whether the instance has a Loc-RIB of `family`. A VRF has none
+    /// of the labeled families: its neighbors do not carry them, and
+    /// nothing puts a route in.
+    pub fn holds(self, family: BmpFamily) -> bool {
+        self.is_default() || !family.is_labeled()
     }
 }
 
@@ -135,23 +142,19 @@ pub struct BmpPeerUp {
     pub families: PeerFamilies,
 }
 
-/// What a session negotiated for the families a target can be shown.
+/// What a session negotiated for the families a target can be shown:
+/// for each, by its place in [`BmpFamily::ALL`], what
+/// [`Self::add_path`] says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PeerFamilies {
-    v4: Option<bool>,
-    v6: Option<bool>,
-}
+pub struct PeerFamilies([Option<bool>; BmpFamily::ALL.len()]);
 
 impl PeerFamilies {
     pub fn of(peer: &Peer) -> Self {
-        let family = |afi, safi| {
+        PeerFamilies(BmpFamily::ALL.map(|family| {
+            let AfiSafi { afi, safi } = family.afi_safi();
             peer.is_afi_safi(afi, safi)
                 .then(|| peer.opt.is_add_path_recv(afi, safi))
-        };
-        PeerFamilies {
-            v4: family(Afi::Ip, Safi::Unicast),
-            v6: family(Afi::Ip6, Safi::Unicast),
-        }
+        }))
     }
 
     /// `None`: the session does not carry `family`. Otherwise whether the
@@ -159,10 +162,7 @@ impl PeerFamilies {
     /// 7911), which a station then expects in every UPDATE reported for
     /// the neighbor: it reads them as the two OPENs of the Peer Up say.
     pub fn add_path(self, family: BmpFamily) -> Option<bool> {
-        match family {
-            BmpFamily::Ipv4 => self.v4,
-            BmpFamily::Ipv6 => self.v6,
-        }
+        self.0[family.index()]
     }
 
     /// The path identifier a route of `family` is reported with.
@@ -170,13 +170,24 @@ impl PeerFamilies {
         self.add_path(family).unwrap_or(false).then_some(id)
     }
 
+    /// A session that carries the two unicast families as said.
     #[cfg(test)]
     pub fn new(v4: Option<bool>, v6: Option<bool>) -> Self {
-        PeerFamilies { v4, v6 }
+        PeerFamilies::default()
+            .with(BmpFamily::Ipv4, v4)
+            .with(BmpFamily::Ipv6, v6)
+    }
+
+    /// The same, with `family` carried as `add_path` says.
+    #[cfg(test)]
+    pub fn with(mut self, family: BmpFamily, add_path: Option<bool>) -> Self {
+        self.0[family.index()] = add_path;
+        self
     }
 }
 
-/// One route of a monitored RIB: what is to be said about `prefix`.
+/// One route of a monitored RIB: what is to be said about `prefix` of
+/// `family`.
 #[derive(Debug, Clone)]
 pub struct BmpRoute {
     pub peer: BmpPeerId,
@@ -184,7 +195,13 @@ pub struct BmpRoute {
     /// Of a neighbor: the route is what inbound policy left of the one
     /// received (the L flag, RFC 7854 §4.2), not the one received.
     pub post_policy: bool,
+    pub family: BmpFamily,
     pub prefix: IpNet,
+    /// Of a labeled family: the label the path has in the RIB, which is
+    /// the one it was learned with. `None` for a path that has none on
+    /// record, for a prefix that is withdrawn, and in the other
+    /// families.
+    pub label: Option<Label>,
     /// The path identifier, for a neighbor that sends them
     /// ([`PeerFamilies::add_path`]). Zero is one.
     pub path_id: Option<u32>,
@@ -200,10 +217,11 @@ pub struct BmpRoute {
 }
 
 impl BmpRoute {
-    /// What the Loc-RIB says about `prefix`: `row` is the path selected
-    /// for it, `None` when it has none left.
+    /// What the Loc-RIB says about `prefix` of `family`: `row` is the
+    /// path selected for it, `None` when it has none left.
     pub fn loc_rib(
         epoch: u32,
+        family: BmpFamily,
         prefix: IpNet,
         row: Option<&BgpRib>,
         time: Option<SystemTime>,
@@ -212,22 +230,39 @@ impl BmpRoute {
             peer: BmpPeerId::LocRib,
             epoch,
             post_policy: false,
+            family,
             prefix,
+            label: label(family, row),
             path_id: None,
             attr: row.map(|r| r.attr.clone()),
-            nexthop6: nexthop6(prefix, row),
+            nexthop6: nexthop6(family, row),
             time,
         }
     }
 }
 
-/// The IPv6 next hop of an IPv4 route that has one (RFC 8950). It is not
-/// in the attributes: the row keeps it apart.
-fn nexthop6(prefix: IpNet, row: Option<&BgpRib>) -> Option<Ipv6Addr> {
-    match prefix {
-        IpNet::V4(_) => row.and_then(|r| r.enhe_egress).map(|(nexthop, _)| nexthop),
-        IpNet::V6(_) => None,
+/// The IPv6 next hop of an IPv4 unicast route that has one (RFC 8950).
+/// It is not in the attributes: the row keeps it apart. A route of
+/// another family has its next hop there, whatever its family.
+fn nexthop6(family: BmpFamily, row: Option<&BgpRib>) -> Option<Ipv6Addr> {
+    match family {
+        BmpFamily::Ipv4 => row.and_then(|r| r.enhe_egress).map(|(nexthop, _)| nexthop),
+        _ => None,
     }
+}
+
+/// The label of a path of a labeled family.
+fn label(family: BmpFamily, row: Option<&BgpRib>) -> Option<Label> {
+    row.filter(|_| family.is_labeled()).and_then(|r| r.label)
+}
+
+/// What a path of a RIB says, apart from whose it is: as
+/// [`BmpRoute::attr`], [`BmpRoute::label`] and [`BmpRoute::nexthop6`].
+#[derive(Debug, Clone, Default)]
+pub struct RoutePath {
+    pub attr: Option<Arc<BgpAttr>>,
+    pub label: Option<Label>,
+    pub nexthop6: Option<Ipv6Addr>,
 }
 
 /// One of the two RIBs of a neighbor, as a session is told of it: whose
@@ -254,48 +289,43 @@ impl NeighborRib {
         }
     }
 
-    fn family(prefix: IpNet) -> BmpFamily {
-        match prefix {
-            IpNet::V4(_) => BmpFamily::Ipv4,
-            IpNet::V6(_) => BmpFamily::Ipv6,
-        }
-    }
-
-    /// What the RIB says about the path `id` of `prefix`: `row` is the
-    /// path, `None` when it is gone.
+    /// What the RIB says about the path `id` of `prefix` of `family`:
+    /// `row` is the path, `None` when it is gone.
     pub fn route(
         self,
+        family: BmpFamily,
         prefix: IpNet,
         id: u32,
         row: Option<&BgpRib>,
         time: Option<SystemTime>,
     ) -> BmpRoute {
-        self.route_with(
-            prefix,
-            id,
-            row.map(|r| r.attr.clone()),
-            nexthop6(prefix, row),
-            time,
-        )
+        let path = RoutePath {
+            attr: row.map(|r| r.attr.clone()),
+            label: label(family, row),
+            nexthop6: nexthop6(family, row),
+        };
+        self.route_with(family, prefix, id, path, time)
     }
 
-    /// [`Self::route`] from the attributes and the next hop themselves.
+    /// [`Self::route`] from what the path says itself.
     pub fn route_with(
         self,
+        family: BmpFamily,
         prefix: IpNet,
         id: u32,
-        attr: Option<Arc<BgpAttr>>,
-        nexthop6: Option<Ipv6Addr>,
+        path: RoutePath,
         time: Option<SystemTime>,
     ) -> BmpRoute {
         BmpRoute {
             peer: BmpPeerId::Neighbor(self.ident),
             epoch: self.epoch,
             post_policy: self.post_policy,
+            family,
             prefix,
-            path_id: self.families.path_id(Self::family(prefix), id),
-            attr,
-            nexthop6,
+            label: path.label,
+            path_id: self.families.path_id(family, id),
+            attr: path.attr,
+            nexthop6: path.nexthop6,
             time,
         }
     }

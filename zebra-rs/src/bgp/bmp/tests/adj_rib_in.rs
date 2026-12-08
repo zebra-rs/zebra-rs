@@ -80,7 +80,7 @@ pub(super) fn row(ident: usize, id: u32, attr: &BgpAttr) -> BgpRib {
 impl Router {
     /// The session of the neighbor `ident` is Established and carries
     /// `families`: AS 65000 + `ident`, at 192.0.2.`ident`.
-    fn neighbor(&mut self, ident: usize, families: PeerFamilies) {
+    pub(super) fn neighbor(&mut self, ident: usize, families: PeerFamilies) {
         self.bmp.peer_up(ident, peer_up(ident as u8), families);
     }
 
@@ -180,10 +180,12 @@ impl Router {
 /// What a message says, in a line. A Route Monitoring message: whose RIB
 /// — `65002/pre` and `65002/post` for the two of the neighbor in AS
 /// 65002, `loc` for the Loc-RIB — then `+prefix path=…` for a route,
-/// `-prefix` for a withdraw, `eor <family>`. With `add_path` the UPDATE
-/// is read as a station reads that of a neighbor that sends path
-/// identifiers, and each prefix is followed by `#<identifier>`.
-fn said_as(message: &BmpMessage, add_path: bool) -> String {
+/// `-prefix` for a withdraw, `eor <family>`. A labeled route is `+prefix
+/// label=<label> via <next hop> path=…`, and its withdrawal `-prefix
+/// label`. With `add_path` the UPDATE is read as a station reads that of
+/// a neighbor that sends path identifiers, and each prefix is followed
+/// by `#<identifier>`.
+pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
     let monitoring = match message {
         BmpMessage::RouteMonitoring(monitoring) => monitoring,
         BmpMessage::PeerUp(up) => return format!("up {}", up.peer.asn),
@@ -232,6 +234,26 @@ fn said_as(message: &BmpMessage, add_path: bool) -> String {
                 "+{} via {nhop} path={path}",
                 named(updates[0].prefix.to_string(), updates[0].id)
             ),
+            (Some(MpUnreachAttr::Labelv4(withdrawn)), _) => {
+                let nlri = &withdrawn[0].nlri;
+                format!("-{} label", named(nlri.prefix.to_string(), nlri.id))
+            }
+            (Some(MpUnreachAttr::Labelv6(withdrawn)), _) => {
+                let nlri = &withdrawn[0].nlri;
+                format!("-{} label", named(nlri.prefix.to_string(), nlri.id))
+            }
+            (Some(MpUnreachAttr::Labelv4Eor), _) => "eor label-v4".to_string(),
+            (Some(MpUnreachAttr::Labelv6Eor), _) => "eor label-v6".to_string(),
+            (_, Some(MpReachAttr::Labelv4 { nhop, updates, .. })) => format!(
+                "+{} label={} via {nhop} path={path}",
+                named(updates[0].nlri.prefix.to_string(), updates[0].nlri.id),
+                updates[0].label.label
+            ),
+            (_, Some(MpReachAttr::Labelv6 { nhop, updates, .. })) => format!(
+                "+{} label={} via {nhop} path={path}",
+                named(updates[0].nlri.prefix.to_string(), updates[0].nlri.id),
+                updates[0].label.label
+            ),
             _ => "eor ipv4".to_string(),
         }
     };
@@ -243,7 +265,7 @@ pub(super) fn said(message: &BmpMessage) -> String {
 }
 
 /// The next `count` messages, each in a line.
-async fn read(conn: &mut Conn, count: usize) -> Vec<String> {
+pub(super) async fn read(conn: &mut Conn, count: usize) -> Vec<String> {
     let mut all = Vec::new();
     for _ in 0..count {
         all.push(said(&conn.expect().await));
@@ -251,7 +273,7 @@ async fn read(conn: &mut Conn, count: usize) -> Vec<String> {
     all
 }
 
-async fn read_add_path(conn: &mut Conn, count: usize) -> Vec<String> {
+pub(super) async fn read_add_path(conn: &mut Conn, count: usize) -> Vec<String> {
     let mut all = Vec::new();
     for _ in 0..count {
         all.push(said_as(&conn.expect().await, true));
@@ -273,7 +295,7 @@ async fn monitorings(conn: &mut Conn, count: usize) -> Vec<RouteMonitoring> {
 
 /// The session to `station` opens: the Initiation is read, and the Peer
 /// Up of each neighbor in `neighbors`, named by AS. The dump is not yet.
-async fn opened(router: &mut Router, station: &Station, neighbors: &[u32]) -> Conn {
+pub(super) async fn opened(router: &mut Router, station: &Station, neighbors: &[u32]) -> Conn {
     let mut conn = station.accept().await;
     assert_eq!(router.notice().await, "up");
     assert!(matches!(conn.expect().await, BmpMessage::Initiation(_)));
@@ -1449,7 +1471,7 @@ fn worker_noted(prefix: &str, epoch: u32) -> Vec<Received> {
     let attr = attr(2, prefix, "65002");
     let mut log = ReceivedLog::default();
     log.set_enabled(V4, true);
-    log.added(2, prefix, None, &row(2, 0, &attr));
+    log.added(2, V4, prefix, None, &row(2, 0, &attr));
     log.take_stamped(|_| Some(epoch))
 }
 
