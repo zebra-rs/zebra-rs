@@ -11,7 +11,7 @@ Feature: BGP Monitoring Protocol — Statistics Reports (RFC 7854 §4.8)
   `router bgp bmp target <name> stats-interval <seconds>` sends a Statistics
   Report for every peer of the session, each interval: one per neighbor that
   is Established, under the neighbor's own per-peer header, and one for the
-  Loc-RIB when the station is shown it (RFC 9069 §5.5). A neighbor's report
+  Loc-RIB when the station is shown it (RFC 9069 §5.6). A neighbor's report
   says how many of its UPDATEs were refused for a loop — AS_PATH,
   ORIGINATOR_ID, CLUSTER_LIST — or had their routes treated as withdrawn,
   counted since its session came up, and how many routes its Adj-RIBs-In

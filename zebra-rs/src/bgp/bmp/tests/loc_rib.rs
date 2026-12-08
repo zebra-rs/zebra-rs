@@ -57,7 +57,7 @@ fn row(ident: usize, attr: &BgpAttr) -> BgpRib {
 impl Router {
     /// The neighbor `ident` announces `prefix` with AS path `path`. The
     /// table notes the change; [`Self::upkeep`] is the end of the turn.
-    fn learn(&mut self, ident: usize, prefix: &str, path: &str) {
+    pub(super) fn learn(&mut self, ident: usize, prefix: &str, path: &str) {
         let nexthop = BgpNexthop::Ipv4(Ipv4Addr::new(192, 0, 2, ident as u8));
         let prefix: Ipv4Net = prefix.parse().unwrap();
         self.shard
@@ -74,7 +74,7 @@ impl Router {
     }
 
     /// The neighbor `ident` withdraws `prefix`.
-    fn forget(&mut self, ident: usize, prefix: &str) {
+    pub(super) fn forget(&mut self, ident: usize, prefix: &str) {
         let prefix: Ipv4Net = prefix.parse().unwrap();
         self.shard.v4.remove(prefix, 0, ident);
         self.shard.v4.select_best_path(prefix);
@@ -396,7 +396,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     let (tx, mut rx) = mpsc::channel(8);
     let handle = router.bmp.targets.get_mut("c1").unwrap();
     handle.attach(u64::MAX, tx);
-    assert!(handle.loc_rib_sync("c1", identity(), 77));
+    assert!(handle.loc_rib_sync("c1", &LocRibOwner::global(), identity(), 77));
     assert_eq!(router.target("c1").queued(), 1, "the Peer Up");
 
     // Half of eight is four: three rows beside the Peer Up.
@@ -470,7 +470,7 @@ async fn a_change_during_the_dump_is_reported_at_once() {
     let (tx, mut rx) = mpsc::channel(8);
     let handle = router.bmp.targets.get_mut("c1").unwrap();
     handle.attach(u64::MAX, tx);
-    assert!(handle.loc_rib_sync("c1", identity(), 77));
+    assert!(handle.loc_rib_sync("c1", &LocRibOwner::global(), identity(), 77));
     router.bmp.dump_tick(&router.shard, None);
 
     // The dump stands after 10.2.0.0/16. One prefix behind it is

@@ -1,10 +1,13 @@
-//! The Loc-RIB of the default instance as a monitoring station sees it
-//! (RFC 9069): the path selected for each prefix, reported as if a peer
-//! had sent it.
+//! The Loc-RIB of an instance — the default one, or a VRF — as a
+//! monitoring station sees it (RFC 9069): the path selected for each
+//! prefix, reported as if a peer had sent it.
 //!
 //! * **The peer.** There is none, so one is made up: a Peer Up with a zero
-//!   address and zero ports, the router's own AS and BGP Identifier, an
-//!   OPEN nobody sent standing in both places, and the table's name.
+//!   address and zero ports, the instance's own AS and BGP Identifier, an
+//!   OPEN nobody sent standing in both places, and the table's name. The
+//!   Loc-RIB of a VRF goes under the VRF's name and the distinguisher of
+//!   the VRF's neighbors ([`LocRibOwner`]); the default instance's is
+//!   `global`, with none.
 //! * **The changes.** The Loc-RIB tables note the prefixes whose selected
 //!   path changed ([`BestJournal`](crate::bgp::route::BestJournal)); once
 //!   per turn of the BGP task's loop each is looked up and reported as it
@@ -33,17 +36,66 @@ use prefix_trie::{Prefix, PrefixMap};
 use crate::bgp::route::{BgpRib, LocalRibTable};
 
 use super::config::BmpFamily;
-use super::event::BmpPeerUp;
+use super::event::{BmpPeerUp, BmpScope};
 
 /// RFC 9069 §5.2.1: the name of the default instance's Loc-RIB.
 pub const TABLE_NAME: &str = "global";
+
+/// RFC 9069 §5.2.1: the longest name a table is announced with, in
+/// octets.
+pub const TABLE_NAME_MAX: usize = 255;
+
+/// Whose Loc-RIB an instance reports, as a station is told (RFC 9069
+/// §5.1, §5.2.1): the name of the table, and the distinguisher that
+/// tells it from the Loc-RIB of every other instance. Neither changes
+/// while the instance's task runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocRibOwner {
+    /// `global`, or the name of the VRF.
+    pub table: String,
+    /// Zero for the default instance. A VRF's is the one its neighbors
+    /// are reported with ([`BmpScope::distinguisher`]).
+    pub distinguisher: [u8; 8],
+}
+
+impl LocRibOwner {
+    /// The default instance.
+    pub fn global() -> Self {
+        LocRibOwner {
+            table: TABLE_NAME.to_string(),
+            distinguisher: [0; 8],
+        }
+    }
+
+    /// The VRF `name`, whose neighbors are reported as `scope` says.
+    /// `None` when its distinguisher is zero — a route distinguisher of
+    /// `0:0`: a zero distinguisher says the default instance (RFC 9069
+    /// §5.1), and a station would take the two tables for one.
+    pub fn of_a_vrf(name: &str, scope: BmpScope) -> Option<Self> {
+        let distinguisher = scope.distinguisher();
+        (distinguisher != [0; 8]).then(|| LocRibOwner {
+            table: name.to_string(),
+            distinguisher,
+        })
+    }
+
+    /// The name, as a Peer Up carries it. A name that is not of 1 to
+    /// 255 octets cannot be told (RFC 9069 §5.2.1) and is left out: the
+    /// distinguisher still says whose table it is.
+    fn name_tlv(&self) -> Option<PeerUpTlv> {
+        (1..=TABLE_NAME_MAX)
+            .contains(&self.table.len())
+            .then(|| PeerUpTlv::VrfTableName(self.table.clone()))
+    }
+}
 
 /// Rows of the initial dump walked in one go, before other work gets its
 /// turn.
 pub const DUMP_CHUNK: usize = 1000;
 
-/// Who the Loc-RIB's peer says it is: the router's AS and BGP Identifier.
-/// When either changes, the peer is announced again.
+/// Who the Loc-RIB's peer says it is: the AS and the BGP Identifier of
+/// the instance — the router's, or those of a VRF. When either changes,
+/// the peer is announced again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LocRibIdentity {
     pub asn: u32,
@@ -92,10 +144,16 @@ fn fabricated_open(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<B
     BgpPdu::new(bytes.freeze()).ok()
 }
 
-/// The Peer Up that announces the Loc-RIB with `families` monitored.
-pub fn peer_up(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<bmp_packet::PeerUp> {
+/// The Peer Up that announces the Loc-RIB of `owner` with `families`
+/// monitored.
+pub fn peer_up(
+    owner: &LocRibOwner,
+    identity: LocRibIdentity,
+    families: &[BmpFamily],
+) -> Option<bmp_packet::PeerUp> {
     let open = fabricated_open(identity, families)?;
     let mut header = PerPeerHeader::loc_rib(identity.asn, identity.router_id);
+    header.distinguisher = owner.distinguisher;
     header.set_time(SystemTime::now());
     Some(bmp_packet::PeerUp {
         peer: header,
@@ -104,20 +162,22 @@ pub fn peer_up(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<bmp_p
         remote_port: 0,
         sent_open: open.clone(),
         received_open: open,
-        tlvs: vec![PeerUpTlv::VrfTableName(TABLE_NAME.to_string())],
+        tlvs: owner.name_tlv().into_iter().collect(),
     })
 }
 
 /// The Peer Down that takes back the Loc-RIB `up` announced (RFC 9069
-/// §5.3): reason 6, with the table's name.
+/// §5.3): reason 6, with the table's name if `up` told it.
 pub fn peer_down(up: &bmp_packet::PeerUp) -> PeerDown {
     let mut peer = up.peer.clone();
     peer.set_time(SystemTime::now());
+    let name = up.tlvs.iter().find_map(|tlv| match tlv {
+        PeerUpTlv::VrfTableName(name) => Some(PeerDownTlv::VrfTableName(name.clone())),
+        _ => None,
+    });
     PeerDown {
         peer,
-        reason: PeerDownReason::LocalSystemClosed(vec![PeerDownTlv::VrfTableName(
-            TABLE_NAME.to_string(),
-        )]),
+        reason: PeerDownReason::LocalSystemClosed(name.into_iter().collect()),
     }
 }
 
@@ -253,7 +313,12 @@ mod tests {
     /// and identifier, the same OPEN twice, the table's name.
     #[test]
     fn the_peer_up_is_that_of_a_peer_that_does_not_exist() {
-        let up = peer_up(identity(), &[BmpFamily::Ipv4, BmpFamily::Ipv6]).unwrap();
+        let up = peer_up(
+            &LocRibOwner::global(),
+            identity(),
+            &[BmpFamily::Ipv4, BmpFamily::Ipv6],
+        )
+        .unwrap();
         assert_eq!(up.peer.peer_type, bmp_packet::PeerType::LocRibInstance);
         assert_eq!(up.peer.address, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert_eq!(up.peer.distinguisher, [0; 8]);
@@ -271,7 +336,12 @@ mod tests {
         let v4 = AfiSafi::new(Afi::Ip, Safi::Unicast);
         let v6 = AfiSafi::new(Afi::Ip6, Safi::Unicast);
 
-        let both = peer_up(identity(), &[BmpFamily::Ipv4, BmpFamily::Ipv6]).unwrap();
+        let both = peer_up(
+            &LocRibOwner::global(),
+            identity(),
+            &[BmpFamily::Ipv4, BmpFamily::Ipv6],
+        )
+        .unwrap();
         let open = parse_open(&both.sent_open);
         assert_eq!(open.asn, 65001);
         assert_eq!(open.bgp_id, [1, 1, 1, 1]);
@@ -280,7 +350,7 @@ mod tests {
         assert!(open.bgp_cap.extended_nexthop.is_some());
         assert!(open.bgp_cap.addpath.is_empty());
 
-        let only_v6 = peer_up(identity(), &[BmpFamily::Ipv6]).unwrap();
+        let only_v6 = peer_up(&LocRibOwner::global(), identity(), &[BmpFamily::Ipv6]).unwrap();
         let open = parse_open(&only_v6.sent_open);
         assert!(!open.bgp_cap.mp.contains_key(&v4) && open.bgp_cap.mp.contains_key(&v6));
         assert!(open.bgp_cap.extended_nexthop.is_none());
@@ -294,7 +364,7 @@ mod tests {
             asn: 4_200_000_001,
             router_id: Ipv4Addr::new(1, 1, 1, 1),
         };
-        let up = peer_up(identity, &[BmpFamily::Ipv4]).unwrap();
+        let up = peer_up(&LocRibOwner::global(), identity, &[BmpFamily::Ipv4]).unwrap();
         assert_eq!(up.peer.asn, 4_200_000_001);
         let open = parse_open(&up.sent_open);
         assert_eq!(open.asn, AS_TRANS);
@@ -317,7 +387,7 @@ mod tests {
 
     #[test]
     fn the_peer_down_is_reason_6_with_the_table_name() {
-        let up = peer_up(identity(), &[BmpFamily::Ipv4]).unwrap();
+        let up = peer_up(&LocRibOwner::global(), identity(), &[BmpFamily::Ipv4]).unwrap();
         let down = peer_down(&up);
         assert_eq!(down.peer.peer_type, bmp_packet::PeerType::LocRibInstance);
         assert_eq!(down.peer.bgp_id, up.peer.bgp_id);
@@ -327,6 +397,78 @@ mod tests {
                 "global".to_string()
             )])
         );
+    }
+
+    /// The VRF `vrf-a`, whose route distinguisher is 65000:7.
+    fn vrf_a() -> LocRibOwner {
+        let scope = BmpScope::Rd([0, 0, 0xfd, 0xe8, 0, 0, 0, 7]);
+        LocRibOwner::of_a_vrf("vrf-a", scope).unwrap()
+    }
+
+    /// RFC 9069 §5.1, §5.2.1: the Loc-RIB of a VRF is the same made-up
+    /// peer under the distinguisher of the VRF's neighbors, and it goes
+    /// by the VRF's name; so does the Peer Down that takes it back.
+    #[test]
+    fn the_loc_rib_of_a_vrf_goes_under_its_distinguisher_and_its_name() {
+        let up = peer_up(&vrf_a(), identity(), &[BmpFamily::Ipv4]).unwrap();
+        assert_eq!(up.peer.peer_type, bmp_packet::PeerType::LocRibInstance);
+        assert_eq!(up.peer.distinguisher, [0, 0, 0xfd, 0xe8, 0, 0, 0, 7]);
+        assert_eq!(up.peer.address, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(up.peer.asn, 65001);
+        assert_eq!(up.peer.bgp_id, Ipv4Addr::new(1, 1, 1, 1));
+        assert_eq!(up.tlvs, [PeerUpTlv::VrfTableName("vrf-a".to_string())]);
+
+        let down = peer_down(&up);
+        assert_eq!(down.peer.distinguisher, up.peer.distinguisher);
+        assert_eq!(
+            down.reason,
+            PeerDownReason::LocalSystemClosed(vec![PeerDownTlv::VrfTableName("vrf-a".to_string())])
+        );
+    }
+
+    /// A VRF without a route distinguisher is told apart by its table in
+    /// the kernel, as its neighbors are.
+    #[test]
+    fn a_vrf_without_an_rd_goes_under_its_kernel_table() {
+        let owner = LocRibOwner::of_a_vrf("vrf-b", BmpScope::Local(1002)).unwrap();
+        assert_eq!(owner.distinguisher, [0, 0, 0, 0, 0, 0, 0x03, 0xea]);
+        let up = peer_up(&owner, identity(), &[BmpFamily::Ipv6]).unwrap();
+        assert_eq!(up.peer.distinguisher, owner.distinguisher);
+    }
+
+    /// A zero distinguisher says the default instance: a VRF whose route
+    /// distinguisher is `0:0` has no Loc-RIB a station could tell from
+    /// the router's.
+    #[test]
+    fn a_vrf_with_a_zero_distinguisher_has_no_loc_rib_to_tell() {
+        assert_eq!(LocRibOwner::of_a_vrf("zero", BmpScope::Rd([0; 8])), None);
+        assert_eq!(LocRibOwner::of_a_vrf("zero", BmpScope::Local(0)), None);
+        assert_eq!(LocRibOwner::global().distinguisher, [0; 8]);
+    }
+
+    /// RFC 9069 §5.2.1: a name is of 1 to 255 octets. One that is not
+    /// is left out of the Peer Up, and of the Peer Down with it.
+    #[test]
+    fn a_name_that_does_not_fit_is_left_out() {
+        let scope = BmpScope::Local(1002);
+        let named = |name: &str| {
+            let owner = LocRibOwner::of_a_vrf(name, scope).unwrap();
+            peer_up(&owner, identity(), &[BmpFamily::Ipv4]).unwrap()
+        };
+        let longest = "v".repeat(TABLE_NAME_MAX);
+        assert_eq!(
+            named(&longest).tlvs,
+            [PeerUpTlv::VrfTableName(longest.clone())]
+        );
+        // Octets, not characters: 128 two-octet letters are 256.
+        for name in [format!("{longest}v"), "é".repeat(128), String::new()] {
+            let up = named(&name);
+            assert_eq!(up.tlvs, [], "{} octets", name.len());
+            assert_eq!(
+                peer_down(&up).reason,
+                PeerDownReason::LocalSystemClosed(Vec::new())
+            );
+        }
     }
 
     fn table(prefixes: &[&str]) -> LocalRibTable<Ipv4Net> {
