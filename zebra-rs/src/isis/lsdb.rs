@@ -53,6 +53,51 @@ fn hold_timer_secs(hold_time: u16) -> u16 {
     }
 }
 
+/// How recent a version of an LSP is: what tells which of two versions
+/// of one LSP is the newer.
+///
+/// That is the sequence number, and of two versions with the same
+/// sequence number the one that has no Remaining Lifetime left, a purge
+/// (ISO 10589 7.3.16.3, 7.3.16.4). A router that purges an LSP it is not
+/// the source of, because the lifetime of its copy has run out, cannot
+/// give it a new sequence number, and there are routers that purge their
+/// own LSPs the same way: the purge has the sequence number of the LSP
+/// it purges, and is the newer of the two.
+///
+/// The sequence number alone used to be compared. A purge with the
+/// sequence number of the LSP held was read as that LSP arriving again:
+/// it was acknowledged, not stored and not sent on, and the LSP stayed
+/// until its own lifetime ran out, up to twenty minutes later. A purge
+/// of one of this router's own LSPs was read the same way, and the LSP
+/// was not originated again before its next refresh.
+///
+/// The fields are in the order they are compared in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Recency {
+    pub seq_number: u32,
+    purge: bool,
+}
+
+impl Recency {
+    /// Of an LSP, as it is received or as the database holds it. An LSP
+    /// leaves the database when its lifetime runs out, so one that is
+    /// held with a lifetime has some of it left.
+    pub fn of(lsp: &IsisLsp) -> Self {
+        Self {
+            seq_number: lsp.seq_number,
+            purge: lsp.hold_time == 0,
+        }
+    }
+
+    /// Of an LSP as a sequence numbers PDU lists it.
+    pub fn of_entry(entry: &IsisLspEntry) -> Self {
+        Self {
+            seq_number: entry.seq_number,
+            purge: entry.hold_time == 0,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum LsdbEvent {
     RefreshTimerExpire,
@@ -542,19 +587,21 @@ pub fn insert_lsp(top: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>)
         return None;
     }
 
-    // Sequence-number and min-lsp-arrival-time gating against the
-    // existing entry. The second is off unless `min-lsp-arrival-time`
+    // Recency and min-lsp-arrival-time gating against the existing
+    // entry: only a version newer than the one held is stored, which a
+    // purge with the same sequence number is (see `Recency`). The second
+    // gate is off unless `min-lsp-arrival-time`
     // is configured: it then ignores a new version that arrives within
     // that window after the last accepted version of the same LSP, the
     // way OSPF's MinLSArrival does (RFC 2328 13, step 5a). ISO 10589
     // has no such rule.
     let tlvs_changed = if let Some(lsa) = top.lsdb.get(&level).get(&lsp.lsp_id) {
-        if lsp.seq_number <= lsa.lsp.seq_number {
+        if Recency::of(&lsp) <= Recency::of(&lsa.lsp) {
             isis_database_trace!(
                 top.tracing,
                 Lsdb,
                 &level,
-                "Same or smaller seq_number, no need of updating LSDB"
+                "Not newer than the LSP held, no need of updating LSDB"
             );
             return None;
         }
@@ -1808,6 +1855,114 @@ mod min_lsp_arrival_time_tests {
             receive(&mut isis, 0, 2);
             receive(&mut isis, 0, 1);
             assert_eq!(held(&isis, 0), Some(2), "limit {limit:?}");
+        }
+    }
+
+    /// The purge of fragment `fragment` at version `seq` arrives on the
+    /// circuit.
+    fn receive_purge(isis: &mut Isis, fragment: u8, seq: u32) {
+        let lsp = IsisLsp {
+            lsp_id: lsp_id(fragment),
+            hold_time: 0,
+            seq_number: seq,
+            ..Default::default()
+        };
+        let mut top = isis.link_top(IFINDEX).unwrap();
+        insert_lsp(&mut top, Level::L2, lsp, Vec::new());
+    }
+
+    /// Whether what the database holds of fragment `fragment` is a purge.
+    fn purged(isis: &Isis, fragment: u8) -> Option<bool> {
+        isis.lsdb
+            .get(&Level::L2)
+            .get(&lsp_id(fragment))
+            .map(|lsa| lsa.lsp.hold_time == 0)
+    }
+
+    /// A purge has the sequence number of the LSP it purges, and it is
+    /// stored over that LSP.
+    #[tokio::test]
+    async fn a_purge_with_the_sequence_number_held_is_stored() {
+        let mut isis = isis_with_limit(None);
+        receive(&mut isis, 0, 5);
+        assert_eq!(purged(&isis, 0), Some(false));
+        receive_purge(&mut isis, 0, 5);
+        assert_eq!(held(&isis, 0), Some(5));
+        assert_eq!(purged(&isis, 0), Some(true));
+    }
+
+    /// The LSP a purge has purged does not come back over it.
+    #[tokio::test]
+    async fn the_lsp_a_purge_held_has_purged_is_not_stored() {
+        let mut isis = isis_with_limit(None);
+        receive_purge(&mut isis, 0, 5);
+        receive(&mut isis, 0, 5);
+        assert_eq!(purged(&isis, 0), Some(true));
+    }
+
+    /// A purge of an older version than the one held is older, and a
+    /// newer version than the purge held is newer: the sequence number
+    /// comes first.
+    #[tokio::test]
+    async fn a_sequence_number_comes_before_a_purge() {
+        let mut isis = isis_with_limit(None);
+        receive(&mut isis, 0, 5);
+        receive_purge(&mut isis, 0, 4);
+        assert_eq!((held(&isis, 0), purged(&isis, 0)), (Some(5), Some(false)));
+
+        receive_purge(&mut isis, 1, 5);
+        receive(&mut isis, 1, 6);
+        assert_eq!((held(&isis, 1), purged(&isis, 1)), (Some(6), Some(false)));
+    }
+}
+
+#[cfg(test)]
+mod recency_tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    fn lsp(seq_number: u32, hold_time: u16) -> IsisLsp {
+        IsisLsp {
+            seq_number,
+            hold_time,
+            ..Default::default()
+        }
+    }
+
+    fn entry(seq_number: u32, hold_time: u16) -> IsisLspEntry {
+        IsisLspEntry {
+            seq_number,
+            hold_time,
+            ..Default::default()
+        }
+    }
+
+    /// (sequence number, lifetime) of one version and of another, and
+    /// what the first is to the second.
+    const CASES: [((u32, u16), (u32, u16), Ordering); 9] = [
+        // The larger sequence number is the newer.
+        ((6, 1200), (5, 1200), Ordering::Greater),
+        ((5, 1200), (6, 1200), Ordering::Less),
+        // With the same sequence number, the purge is.
+        ((5, 0), (5, 1200), Ordering::Greater),
+        ((5, 1200), (5, 0), Ordering::Less),
+        // Two with a lifetime, or two purges, are the same; how much
+        // lifetime is left does not count.
+        ((5, 1200), (5, 1), Ordering::Equal),
+        ((5, 0), (5, 0), Ordering::Equal),
+        // The sequence number comes first.
+        ((6, 1200), (5, 0), Ordering::Greater),
+        ((4, 0), (5, 1200), Ordering::Less),
+        ((6, 0), (5, 0), Ordering::Greater),
+    ];
+
+    #[test]
+    fn the_larger_sequence_number_is_the_newer_and_then_the_purge() {
+        for (a, b, expected) in CASES {
+            let of_lsps = Recency::of(&lsp(a.0, a.1)).cmp(&Recency::of(&lsp(b.0, b.1)));
+            assert_eq!(of_lsps, expected, "LSP {a:?} to LSP {b:?}");
+            let of_entry = Recency::of_entry(&entry(a.0, a.1)).cmp(&Recency::of(&lsp(b.0, b.1)));
+            assert_eq!(of_entry, expected, "entry {a:?} to LSP {b:?}");
         }
     }
 }
