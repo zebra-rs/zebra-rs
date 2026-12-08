@@ -50,9 +50,8 @@ Feature: A deleted VRF closes the sessions of its BGP instance
     # it from pe1 closing the connections.
     Then show command "show bgp neighbor 10.1.0.1" in namespace "ce1" should contain "due to TCP connection failed" within 5 seconds
     And show command "show bgp neighbor 2001:db8:1::1" in namespace "ce1" should contain "due to TCP connection failed" within 5 seconds
-    # pe1 says why, and holds the neighbors down.
-    And show command "show bgp vrf cust neighbor" in namespace "pe1" should contain "due to VRF deleted"
-    And show command "show bgp vrf cust summary" in namespace "pe1" should contain "Idle (NoVrf)"
+    # pe1 holds the neighbors down, and says why.
+    And show command "show bgp vrf cust summary" in namespace "pe1" should eventually contain "Idle (NoVrf)"
     And command "ip -br link show" in namespace "pe1" should eventually not contain "cust"
 
   Scenario: While the VRF is away its neighbors are not taken back

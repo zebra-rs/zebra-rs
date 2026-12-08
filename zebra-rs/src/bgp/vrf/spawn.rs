@@ -60,6 +60,8 @@ pub struct BgpVrfHandle {
     /// respawn-with-kernel-ctx — a respawn must keep the same
     /// label, otherwise a brief outage would invalidate PE-side
     /// FIB entries that already point at this VRF's old label.
+    /// 0, no label, for an instance without its VRF
+    /// (`Bgp::vrf_there`), and with the dynamic range full.
     pub label: u32,
     /// VRF master ifindex used in the AF_MPLS DecapVrf ILM, when
     /// the spawn site successfully installed one. `None` when the
@@ -71,8 +73,10 @@ pub struct BgpVrfHandle {
     /// for an `encapsulation srv6` VRF. The function is preserved
     /// across kernel-ctx / relabel respawns and freed back to
     /// `Bgp::srv6_sid_pool` at despawn; the addr drives the
-    /// `Message::SidDel` withdrawal. `None` for MPLS-mode VRFs and for
-    /// srv6 VRFs spawned before their locator resolved.
+    /// `Message::SidDel` withdrawal. `None` for MPLS-mode VRFs, for
+    /// srv6 VRFs spawned before their locator resolved, and for an
+    /// instance without its VRF, which holds nothing
+    /// (`Bgp::vrf_there`).
     pub srv6_sid: Option<(Ipv6Addr, u16)>,
     /// Snapshot of the VRF's RD at spawn. The despawn-time export
     /// purge needs it, and by then the cfg (`Bgp::vrfs[name]`) is
@@ -458,9 +462,9 @@ pub fn spawn_bgp_vrf(
     // SRv6 egress decap: program the per-VRF End.DT46 service SID into
     // the VRF's kernel table via a seg6local `End.DT46 vrftable`. Like
     // the MPLS ILM this is gated on kernel info (the decap needs the
-    // VRF table id); a placeholder-ctx spawn defers to
-    // `maybe_respawn_vrf_with_kernel_ctx`, which re-runs with the
-    // preserved SID once the kernel VRF appears. The 16-byte SID is the
+    // VRF table id); a spawn without the VRF is given no SID, and
+    // `maybe_respawn_vrf_with_kernel_ctx` allocates one once the
+    // kernel VRF appears. The 16-byte SID is the
     // full address (no transposition); `ifindex: 0` lets the RIB
     // resolve a loopback oif, the same as IS-IS End / uN.
     if let (Some(s), Some(table_id)) = (srv6.as_ref(), kernel_table_id) {
@@ -1608,7 +1612,14 @@ mod tests {
         use crate::context::ProtoContext;
 
         let (global_tx, _global_rx) = unbounded_channel::<BgpGlobalMsg>();
-        let ctx = ProtoContext::default_table_no_rib();
+        // In its VRF: a task without the VRF asks for no BFD session.
+        let (inbound_tx, inbound_rx) = unbounded_channel();
+        Box::leak(Box::new(inbound_rx));
+        let rib = crate::rib::client::RibClient::new(
+            inbound_tx,
+            crate::rib::client::ProtoId::from_raw(0),
+        );
+        let ctx = ProtoContext::for_vrf(rib, 9, "v1".to_string());
         let (_rib_tx, rib_rx) = unbounded_channel();
         let (mut vrf, _inbox) = BgpVrf::new(
             "v1".to_string(),

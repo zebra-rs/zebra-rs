@@ -43,6 +43,16 @@ const VPNV6: AfiSafi = AfiSafi {
 };
 
 fn fresh_bgp() -> Bgp {
+    let (bgp, rib) = fresh_bgp_and_rib();
+    Box::leak(Box::new(rib));
+    bgp
+}
+
+/// What a BGP instance asks of the RIB.
+type RibAsked = mpsc::UnboundedReceiver<crate::rib::Message>;
+
+/// A BGP instance, and what it asks of the RIB.
+fn fresh_bgp_and_rib() -> (Bgp, RibAsked) {
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
     let (_rib_rx_tx, rib_rx) = mpsc::unbounded_channel();
     let client =
@@ -51,7 +61,6 @@ fn fresh_bgp() -> Bgp {
     let ctx = crate::context::ProtoContext::default_table(client);
     let (rib_tx, rib_out_rx) = mpsc::unbounded_channel();
     let (rib_inbound_tx, sub_inbound_rx) = mpsc::unbounded_channel();
-    Box::leak(Box::new(rib_out_rx));
     Box::leak(Box::new(sub_inbound_rx));
     let subscriber = crate::config::RibSubscriber::for_test(
         rib_tx,
@@ -70,7 +79,7 @@ fn fresh_bgp() -> Bgp {
         mpsc::channel(1).0,
     );
     bgp.router_id = ROUTER_ID;
-    bgp
+    (bgp, rib_out_rx)
 }
 
 fn rt(s: &str) -> RouteDistinguisher {
@@ -1161,4 +1170,360 @@ async fn a_task_started_while_its_vrf_is_going_is_started_without_it() {
         ifindex: IFINDEX,
     });
     assert_eq!(started(&bgp), Some(IFINDEX), "and there again");
+}
+
+// -------------------------------------------------------------------------
+// An instance without its VRF holds nothing
+// -------------------------------------------------------------------------
+
+/// What the instance of a VRF holds for it: its label, the device the
+/// label is decapsulated into, and its SID.
+type Held = (u32, Option<u32>, Option<std::net::Ipv6Addr>);
+
+const NOTHING: Held = (0, None, None);
+
+fn held(bgp: &Bgp, name: &str) -> Held {
+    let handle = &bgp.vrf_registry[name];
+    (
+        handle.label,
+        handle.ilm_decap_ifindex,
+        handle.srv6_sid.map(|(addr, _)| addr),
+    )
+}
+
+/// What BGP asked of the RIB since the last look, of labels and SIDs: a
+/// label's decapsulation installed (`ilm+`) or deleted (`ilm-`), a SID
+/// installed (`sid+`) or withdrawn (`sid-`).
+fn asked(rib: &mut RibAsked) -> Vec<String> {
+    let mut asked = Vec::new();
+    while let Ok(msg) = rib.try_recv() {
+        match msg {
+            crate::rib::Message::IlmAdd { label, .. } => asked.push(format!("ilm+{label}")),
+            crate::rib::Message::IlmDel { label, .. } => asked.push(format!("ilm-{label}")),
+            crate::rib::Message::SidAdd { sid } => asked.push(format!("sid+{}", sid.addr)),
+            crate::rib::Message::SidDel { addr } => asked.push(format!("sid-{addr}")),
+            _ => {}
+        }
+    }
+    asked
+}
+
+/// The locator the SRv6 VRFs take their SIDs from, as the RIB resolves
+/// it to `prefix`.
+fn locator(bgp: &mut Bgp, prefix: &str) {
+    bgp.srv6_locator_name = Some("LOC1".to_string());
+    bgp.process_sr_rx(crate::rib::RibSrRx::Locator {
+        name: "LOC1".to_string(),
+        locator: Some(crate::rib::Locator {
+            prefix: Some(prefix.parse().unwrap()),
+            behavior: Some(crate::rib::LocatorBehavior::Usid),
+            ..Default::default()
+        }),
+    });
+}
+
+/// `router bgp vrf <name>` with `rd`, in MPLS mode or in SRv6 mode,
+/// committed.
+fn instance(bgp: &mut Bgp, name: &str, rd: &str, srv6: bool) {
+    let cfg = BgpVrfConfig {
+        rd: Some(rt(rd)),
+        encapsulation: if srv6 {
+            crate::bgp::vrf_config::BgpVrfEncapsulation::Srv6
+        } else {
+            Default::default()
+        },
+        ..Default::default()
+    };
+    bgp.vrfs.insert(name.to_string(), cfg);
+    bgp.apply_vrf_commit_diff();
+}
+
+/// The kernel VRF `name` is created.
+fn vrf_created(bgp: &mut Bgp, name: &str, table_id: u32, ifindex: u32) {
+    bgp.process_rib_msg(RibRx::VrfAdd {
+        name: name.to_string(),
+        table_id,
+        ifindex,
+    });
+}
+
+/// The deletion of the kernel VRF `name` is announced.
+fn vrf_going(bgp: &mut Bgp, name: &str) {
+    let (hold, _released) = crate::rib::api::vrf_hold();
+    bgp.process_rib_msg(RibRx::VrfGoing {
+        name: name.to_string(),
+        hold,
+    });
+}
+
+/// The kernel VRF `name` is deleted.
+fn vrf_deleted(bgp: &mut Bgp, name: &str) {
+    vrf_going(bgp, name);
+    bgp.process_rib_msg(RibRx::VrfDel {
+        name: name.to_string(),
+    });
+}
+
+/// The instance of VRF `vrf` exports `prefix`, with the label it holds.
+fn export(bgp: &mut Bgp, vrf: &str, prefix: &str) {
+    let label = bgp.vrf_registry[vrf].label;
+    let vrf = vrf.to_string();
+    let attr = BgpAttr::default();
+    let msg = match prefix.parse().unwrap() {
+        ipnet::IpNet::V4(prefix) => crate::bgp::vrf::BgpGlobalMsg::Export {
+            vrf,
+            prefix,
+            attr,
+            label,
+        },
+        ipnet::IpNet::V6(prefix) => crate::bgp::vrf::BgpGlobalMsg::ExportV6 {
+            vrf,
+            prefix,
+            attr,
+            label,
+        },
+    };
+    bgp.process_vrf_global_msg(msg);
+}
+
+/// The prefixes in the VPNv4 and VPNv6 tables under `rd`.
+fn exported(bgp: &Bgp, rd: &str) -> Vec<String> {
+    let rd = rt(rd);
+    let v4 = bgp.shard.v4vpn.get(&rd);
+    let v6 = bgp.shard.v6vpn.get(&rd);
+    let v4 = v4
+        .iter()
+        .flat_map(|t| t.0.iter().map(|(p, _)| p.to_string()));
+    let v6 = v6
+        .iter()
+        .flat_map(|t| t.0.iter().map(|(p, _)| p.to_string()));
+    v4.chain(v6).collect()
+}
+
+/// An instance whose VRF does not exist is given no label and no SID,
+/// when it is configured and when its task is started anew, and asks
+/// nothing of the RIB. It is given them when the VRF is created: a
+/// label, with its decapsulation into the VRF's device, in MPLS mode,
+/// and a SID of the locator in SRv6 mode.
+#[tokio::test]
+async fn an_instance_without_its_vrf_is_given_no_label_and_no_sid() {
+    let (mut bgp, mut rib) = fresh_bgp_and_rib();
+    locator(&mut bgp, "fd00:1::/48");
+    instance(&mut bgp, "blue", "65000:1", false);
+    instance(&mut bgp, "red", "65000:2", true);
+    assert_eq!(held(&bgp, "blue"), NOTHING);
+    assert_eq!(held(&bgp, "red"), NOTHING);
+
+    bgp.replace_vrf_tasks(vec!["blue".to_string()], vec!["blue".to_string()]);
+    assert_eq!(held(&bgp, "blue"), NOTHING, "started anew");
+    assert_eq!(asked(&mut rib), Vec::<String>::new());
+
+    vrf_created(&mut bgp, "blue", 10, 7);
+    let (label, device, sid) = held(&bgp, "blue");
+    assert_ne!(label, 0, "a label, in the VRF");
+    assert_eq!((device, sid), (Some(7), None));
+    assert_eq!(asked(&mut rib), [format!("ilm+{label}")]);
+
+    vrf_created(&mut bgp, "red", 11, 8);
+    let (red_label, device, sid) = held(&bgp, "red");
+    assert_ne!(red_label, 0);
+    assert_ne!(red_label, label);
+    let sid = sid.expect("a SID, in the VRF");
+    assert!(
+        "fd00:1::/48".parse::<Ipv6Net>().unwrap().contains(&sid),
+        "of the locator: {sid}"
+    );
+    assert_eq!(device, None, "no label is decapsulated in SRv6 mode");
+    assert_eq!(asked(&mut rib), [format!("sid+{sid}")]);
+}
+
+/// When the VRF is deleted the instance gives back what it held for it:
+/// the routes it exported leave the VPN tables, the label's
+/// decapsulation is deleted and the label is free for another, the SID
+/// is withdrawn and its function free. The instance stays, with
+/// nothing, and is given all of it anew when the VRF is created again.
+/// The deletion of a VRF BGP has no instance in changes nothing.
+#[tokio::test]
+async fn the_instance_of_a_deleted_vrf_gives_back_what_it_held() {
+    let (mut bgp, mut rib) = fresh_bgp_and_rib();
+    locator(&mut bgp, "fd00:1::/48");
+    vrf_created(&mut bgp, "blue", 10, 7);
+    vrf_created(&mut bgp, "red", 11, 8);
+    instance(&mut bgp, "blue", "65000:1", false);
+    instance(&mut bgp, "red", "65000:2", true);
+    let (label, device, _) = held(&bgp, "blue");
+    let (red_label, _, sid) = held(&bgp, "red");
+    assert_ne!(label, 0);
+    assert_eq!(device, Some(7));
+    let sid = sid.expect("the SID of the SRv6 VRF");
+    let function = bgp.vrf_registry["red"].srv6_sid.unwrap().1;
+    assert_eq!(
+        asked(&mut rib),
+        [format!("ilm+{label}"), format!("sid+{sid}")]
+    );
+    export(&mut bgp, "blue", "10.1.0.0/24");
+    export(&mut bgp, "blue", "2001:db8:1::/64");
+    export(&mut bgp, "red", "10.2.0.0/24");
+    assert_eq!(
+        exported(&bgp, "65000:1"),
+        ["10.1.0.0/24", "2001:db8:1::/64"]
+    );
+    assert_eq!(exported(&bgp, "65000:2"), ["10.2.0.0/24"]);
+
+    vrf_deleted(&mut bgp, "green");
+    assert_eq!(bgp.vrf_registry.len(), 2, "no instance in that VRF");
+    assert_eq!(asked(&mut rib), Vec::<String>::new());
+    assert_eq!(exported(&bgp, "65000:1").len(), 2);
+
+    vrf_deleted(&mut bgp, "blue");
+    assert_eq!(held(&bgp, "blue"), NOTHING, "the instance stays");
+    assert_eq!(exported(&bgp, "65000:1"), Vec::<String>::new());
+    assert_eq!(asked(&mut rib), [format!("ilm-{label}")]);
+    assert_eq!(exported(&bgp, "65000:2"), ["10.2.0.0/24"], "the other's");
+
+    vrf_deleted(&mut bgp, "red");
+    assert_eq!(held(&bgp, "red"), NOTHING);
+    assert_eq!(exported(&bgp, "65000:2"), Vec::<String>::new());
+    assert_eq!(asked(&mut rib), [format!("sid-{sid}")]);
+    assert!(!bgp.srv6_sid_pool.is_used(function), "the function is free");
+
+    // Both labels are free: the next two handed out are those.
+    let mut free = [bgp.alloc_vrf_label(), bgp.alloc_vrf_label()];
+    free.sort_unstable();
+    let mut were = [label, red_label];
+    were.sort_unstable();
+    assert_eq!(free, were);
+    bgp.free_service_labels(free.to_vec());
+
+    vrf_created(&mut bgp, "blue", 12, 9);
+    let (label, device, _) = held(&bgp, "blue");
+    assert_ne!(label, 0, "held anew");
+    assert_eq!(device, Some(9));
+    assert_eq!(asked(&mut rib), [format!("ilm+{label}")]);
+    export(&mut bgp, "blue", "10.1.0.0/24");
+    assert_eq!(exported(&bgp, "65000:1"), ["10.1.0.0/24"]);
+}
+
+/// What an instance without its VRF exports is not taken into the VPN
+/// tables, IPv4 or IPv6: not before the VRF is created, and not once
+/// its deletion is announced. A withdrawal is taken at any time.
+#[tokio::test]
+async fn what_an_instance_without_its_vrf_exports_is_not_taken() {
+    let mut bgp = fresh_bgp();
+    instance(&mut bgp, "blue", "65000:1", false);
+    export(&mut bgp, "blue", "10.1.0.0/24");
+    export(&mut bgp, "blue", "2001:db8:1::/64");
+    assert_eq!(exported(&bgp, "65000:1"), Vec::<String>::new());
+
+    vrf_created(&mut bgp, "blue", 10, 7);
+    export(&mut bgp, "blue", "10.1.0.0/24");
+    export(&mut bgp, "blue", "2001:db8:1::/64");
+    assert_eq!(
+        exported(&bgp, "65000:1"),
+        ["10.1.0.0/24", "2001:db8:1::/64"]
+    );
+
+    vrf_going(&mut bgp, "blue");
+    export(&mut bgp, "blue", "10.3.0.0/24");
+    export(&mut bgp, "blue", "2001:db8:3::/64");
+    assert_eq!(
+        exported(&bgp, "65000:1"),
+        ["10.1.0.0/24", "2001:db8:1::/64"],
+        "the VRF is going"
+    );
+    bgp.process_vrf_global_msg(crate::bgp::vrf::BgpGlobalMsg::WithdrawExport {
+        vrf: "blue".to_string(),
+        prefix: "10.1.0.0/24".parse().unwrap(),
+    });
+    bgp.process_vrf_global_msg(crate::bgp::vrf::BgpGlobalMsg::WithdrawExportV6 {
+        vrf: "blue".to_string(),
+        prefix: "2001:db8:1::/64".parse().unwrap(),
+    });
+    assert_eq!(exported(&bgp, "65000:1"), Vec::<String>::new());
+}
+
+/// Room for a label, after the dynamic range was full, labels the
+/// instance that went without one in its VRF, and not the instance
+/// whose VRF does not exist: that one is label-less by rule.
+#[tokio::test]
+async fn room_for_a_label_gives_none_to_an_instance_without_its_vrf() {
+    let (mut bgp, mut rib) = fresh_bgp_and_rib();
+    instance(&mut bgp, "blue", "65000:1", false);
+    // An instance in its VRF that found the range full.
+    vrf_created(&mut bgp, "gold", 11, 8);
+    let cfg = BgpVrfConfig {
+        rd: Some(rt("65000:3")),
+        ..Default::default()
+    };
+    bgp.vrfs.insert("gold".to_string(), cfg.clone());
+    let kernel = bgp.vrf_there("gold");
+    let handle = bgp.spawn_vrf_task("gold", &cfg, 0, kernel, None);
+    bgp.vrf_registry.insert("gold".to_string(), handle);
+    assert_eq!(held(&bgp, "gold"), NOTHING);
+
+    bgp.service_labels_reconcile();
+    assert_eq!(held(&bgp, "blue"), NOTHING);
+    let (label, device, _) = held(&bgp, "gold");
+    assert_ne!(label, 0);
+    assert_eq!(device, Some(8));
+    assert_eq!(asked(&mut rib), [format!("ilm+{label}")]);
+}
+
+/// A locator that moves gives every SRv6 instance in its VRF a SID of
+/// the new prefix, and none to the instance whose VRF does not exist.
+/// The instance whose VRF is being deleted loses the SID it had, which
+/// was of the old prefix, and gets none; the deletion that follows does
+/// not free its function a second time, which another instance holds by
+/// then.
+#[tokio::test]
+async fn a_locator_that_moves_gives_no_sid_to_an_instance_without_its_vrf() {
+    let (mut bgp, mut rib) = fresh_bgp_and_rib();
+    locator(&mut bgp, "fd00:1::/48");
+    instance(&mut bgp, "red", "65000:2", true);
+    locator(&mut bgp, "fd00:2::/48");
+    assert_eq!(held(&bgp, "red"), NOTHING, "no VRF, no SID");
+    assert_eq!(asked(&mut rib), Vec::<String>::new());
+
+    // red is the first to take a function, gold the second.
+    vrf_created(&mut bgp, "red", 10, 7);
+    let (red_sid, red_function) = bgp.vrf_registry["red"].srv6_sid.expect("in the VRF");
+    vrf_created(&mut bgp, "gold", 11, 8);
+    instance(&mut bgp, "gold", "65000:3", true);
+    assert!(bgp.vrf_registry["gold"].srv6_sid.is_some());
+    asked(&mut rib);
+
+    vrf_going(&mut bgp, "red");
+    locator(&mut bgp, "fd00:3::/48");
+    assert_eq!(held(&bgp, "red").2, None, "going: the old SID, and no new");
+    let (gold_sid, gold_function) = bgp.vrf_registry["gold"].srv6_sid.unwrap();
+    assert!(
+        "fd00:3::/48"
+            .parse::<Ipv6Net>()
+            .unwrap()
+            .contains(&gold_sid)
+    );
+    assert_eq!(gold_function, red_function, "the pool starts over");
+    let asked_now = asked(&mut rib);
+    assert!(
+        asked_now.contains(&format!("sid-{red_sid}")),
+        "{asked_now:?}"
+    );
+    assert!(
+        asked_now.contains(&format!("sid+{gold_sid}")),
+        "{asked_now:?}"
+    );
+
+    bgp.process_rib_msg(RibRx::VrfDel {
+        name: "red".to_string(),
+    });
+    assert_eq!(held(&bgp, "red"), NOTHING);
+    assert!(
+        bgp.srv6_sid_pool.is_used(gold_function),
+        "the function is the other instance's"
+    );
+    let asked_now = asked(&mut rib);
+    assert!(
+        !asked_now.iter().any(|a| a.starts_with("sid-")),
+        "{asked_now:?}"
+    );
 }

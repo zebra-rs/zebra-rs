@@ -92,8 +92,21 @@ column. Such a neighbor is not dialed, and a connection it opens is
 dropped. That holds even where a link in the default table reaches the
 CE, as the link of a deleted VRF does once it is released with it.
 
+Without the VRF the instance holds nothing for it either. What it
+holds in the VRF is the VRF's label with the label's decapsulation into
+the VRF's table, or the End.DT46 SID of an `encapsulation srv6` VRF,
+and the routes it exports to the other PEs with that label or SID.
+Without the VRF no label is bound, no SID is installed, and no route of
+the instance is exported, a `network` of its configuration included:
+`show bgp vpnv4` and `show bgp vpnv6` have nothing under its route
+distinguisher, and no other PE sends what would have no table to go to.
+A neighbor with `bfd enabled true` has no BFD session either
+(`show bfd peers`): BFD sends from a socket that is in no VRF, and the
+session would run over the default table.
+
 When the VRF is created the instance runs in it, and the sessions come
-up as at a first start.
+up as at a first start, the BFD sessions with them. It is given a label
+or a SID then, and exports its routes.
 
 ### When the VRF is deleted
 
@@ -101,10 +114,12 @@ When the VRF is deleted (`delete vrf vrf-cust`) and
 `router bgp vrf vrf-cust` stays in the configuration, zebra-rs closes
 the instance's sessions first, while the VRF is still whole. A CE sees
 its connection closed at once. The sessions are closed as `clear bgp`
-closes one, with no NOTIFICATION. From then on the instance is
-[without its VRF](#without-the-vrf), and
-`show bgp vrf vrf-cust neighbor` gives the reason of the reset:
-`Last reset …, due to VRF deleted`.
+closes one, with no NOTIFICATION. What the instance held for the VRF
+goes with the VRF: the routes it exported are withdrawn from the other
+PEs, the label's decapsulation is deleted and the label is free for
+another VRF, the SID is withdrawn, and the BFD sessions with its
+neighbors end. From then on the instance is
+[without its VRF](#without-the-vrf).
 
 In releases up to v26.12.2 the instance of a VRF that did not exist
 ran its sessions over the default table, and installed none of the
@@ -114,7 +129,12 @@ until the VRF is created. Those releases also left a deleted VRF's
 sessions as they were. The PE's sockets had no way out through a
 device that was gone: the PE went on showing the sessions as
 Established, and a CE held its own end until its next keepalive was
-answered with a reset, a minute at the default timers.
+answered with a reset, a minute at the default timers. And the
+instance of a VRF that did not exist exported the `network` routes of
+its configuration, and that of a deleted VRF kept its exports, its
+label and its SID: the other PEs went on sending to a VRF that was not
+there. A neighbor's BFD session ran over the default table meanwhile,
+where a link reached the neighbor.
 
 BDD coverage: `bgp_vrf_absent` — a PE started with the BGP instance of
 a VRF that does not exist takes no session for 20 s from a CE that
@@ -125,6 +145,15 @@ distinguisher leaves it without them again. `bgp_vrf_delete` — a CE
 over IPv4 and over IPv6 sees both sessions closed within 5 s of the
 VRF's deletion, is not taken back for 20 s while it dials over the
 same link, and has both sessions again when the VRF is back.
+`bgp_vrf_gone_cleanup` — a PE with an MPLS-mode and an SRv6-mode VRF
+instance, each with a `network`, and a remote PE: without the VRFs
+neither PE has a VPNv4 route of the instances, and the PE has no
+decapsulation entry and no End.DT46 SID; with the VRFs created it has
+all of them; with the VRFs deleted the routes are withdrawn from both
+PEs, the decapsulation entry and the SID are gone, from the kernel
+too; and with the VRFs back all of it is there again. A CE with BFD,
+on a link that reaches the PE in the default table too, has its BFD
+session with the PE only while the VRF exists.
 
 ## IGP PE-CE — two deployment variants
 

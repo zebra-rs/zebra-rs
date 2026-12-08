@@ -977,6 +977,23 @@ bytes, enforce the fixed length of each type, and never panic on input.
   started without the VRF as well: `Bgp` marks the VRF it knows as
   going (`RibKnownVrf::going`), and `Bgp::spawn_vrf_task` gives such a
   task no device.
+  Such an instance holds nothing either (decided 2026-12-08: the BGP
+  resources of a VRF go with it). `Bgp::vrf_there` is the test, a VRF
+  the RIB announced and whose deletion it did not. Where it fails a
+  task is started with no label and no SID (`replace_vrf_tasks`,
+  `relabel_vrf`, `resid_vrf`), and what it exports is not taken
+  (`process_vrf_global_msg`). At `VrfDel` the task that ran in the VRF
+  is replaced through `replace_vrf_tasks`, the path of a commit: its
+  exports leave the VPN tables, its label's decapsulation is deleted
+  and the label freed, its SID withdrawn, its subscription to the
+  VRF's table dropped. `VrfAdd` gives the task that follows a label and
+  a SID (`maybe_respawn_vrf_with_kernel_ctx`). The peers of the task
+  started at `VrfDel` are new, so the `Last reset`, `due to VRF
+  deleted`, of the ones before is not shown once the VRF is gone.
+  No BFD session either: `BgpVrf::bfd_reconcile` asks for none while
+  `no_vrf` is set, and `vrf_going` gives back the ones the task has.
+  BFD's socket is in no VRF, and a session asked for without the VRF's
+  interface ran over the default table.
   Left as they are: at daemon exit the VRFs are deleted without the
   announcement (decided 2026-12-08: the exit stays as it is); and an
   interface taken out of a VRF that stays strands the connections that

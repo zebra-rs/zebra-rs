@@ -1,0 +1,48 @@
+# As z1-novrf.yaml, with other route distinguishers for both instances:
+# the change starts their tasks anew, still without a VRF to run in.
+interface:
+- if-name: ce1
+  ipv4:
+    address: 10.9.0.1/30
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    vrf:
+    - name: vrf-blue
+      rd: 65001:200
+      neighbor:
+      - remote-address: 10.9.0.2
+        remote-as: 65009
+        afi-safi:
+        - name: ipv4
+          enabled: true
+        bfd:
+          enabled: true
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.0.0/24
+    - name: vrf-red
+      rd: 65001:201
+      encapsulation: srv6
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.2.0.0/24
