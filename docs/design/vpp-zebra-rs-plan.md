@@ -457,6 +457,11 @@ moves.
 
 - **VPP restarts ⇒ the engine restarts empty.** zebra-rs sees `GetStats` stop
   and resume, and replays. The plugin keeps no mirror of its own for this.
+  A restart can also fall between two probes, so the plugin reports a
+  `GetStats` entry named `engine_start_time` (its start time in nanoseconds,
+  compared and never interpreted) and zebra-rs replays when the value
+  changes. This is the Phase 1 form; `GetCapabilities` (§8.1) is the place
+  for it once that RPC exists.
 - **zebra-rs restarts while VPP keeps forwarding.** First implementation: a
   new client session flushes everything the plugin owns and takes a fresh
   replay, which is what happens today when zebra-rs respawns the eBPF
@@ -694,10 +699,16 @@ tools, without gRPC; the gRPC plugin reaches them like any other plugin.
   `unix { gid … }`, which is how VPP's own sockets are controlled
   (`vpp/src/vppinfra/socket.c:659-664`). zebra-rs must run as root or in
   that group.
-- grpc++ creates the socket file, so the plugin controls the mode: it starts
-  the server under a restrictive umask, so the file is never briefly open to
-  others. That grpc++ binds inside the start call, on the calling thread, is
-  *(inferred)*; Phase 1 checks it.
+- grpc++ creates the socket file, so the plugin controls the mode: the
+  server binds inside a directory of mode 0700 which the plugin creates next
+  to the final path, the plugin sets the mode of the socket file, and then
+  renames it to the final path and removes the directory. The file is never
+  reachable with another mode, a stale socket of an earlier run is replaced
+  atomically, and the umask of the process is not touched, which matters
+  because the umask is process-wide and grpc++ binds on a thread other than
+  VPP's main one. Before that the plugin tries to connect to the path and
+  does not start if a live server answers. *(Implemented in Phase 1; the
+  first draft of this decision said "a restrictive umask".)*
 - zebra-rs needs no code change to dial it: `system cradle grpc-endpoint
   unix:/run/vpp/cradle.sock` is already supported, because a leading `/`
   selects a filesystem socket (`fib/cradle.rs:396-408`).
@@ -738,6 +749,10 @@ zebra-rs (a subset), and the VPP plugin. Pin all three to `cradle-version`.
 - **An explicit external-engine mode — required before first use.** Never
   spawn; probe and reconnect; replay on every reconnect. Without it zebra-rs
   will try to spawn the eBPF `cradle` binary on a VPP host when VPP restarts.
+  This is `system cradle enabled` without `system ebpf`: a probe-only
+  supervisor loop (`cradle/supervisor.rs`, `run_external`), one `GetStats`
+  per second, with the instance id of §4.4. `system ebpf enabled` stays the
+  managed eBPF engine and must not be set on a VPP host.
 - **Take the tee off the RIB loop.** Queue operations to a connection task,
   as the FPM tee already does (`fib/fpm/client.rs`), and batch route
   operations. The mirror is updated before the RPC today, so correctness does
@@ -801,7 +816,7 @@ on it, and it is where D1 would be reopened if it cannot.
   VPP's OpenSSL.
 - **Socket permissions.** The socket programs the FIB. D9 puts it on a path
   with mode 0660 and VPP's group, but grpc++ creates the file, so the mode
-  depends on the plugin getting the umask step right. Phase 1 tests it.
+  depends on the plugin's create-then-rename step (D9). Phase 1 tests it.
 - **linux-cp is marked experimental** and its startup options do not work
   with the YAML config. Mitigation: create pairs from the plugin; Phase 0
   exists to find problems early.
