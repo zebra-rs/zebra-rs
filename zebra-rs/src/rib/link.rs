@@ -147,6 +147,34 @@ impl Link {
     pub fn is_loopback_like(&self) -> bool {
         self.flags.is_loopback_like() || (self.bridge && !self.has_port)
     }
+
+    /// What the kernel's refusal to bring this link up says of it when
+    /// the refusal is one to expect, and `None` when it is one to
+    /// report. Every link that is announced down is asked up, so the
+    /// answer of a link that cannot come up arrives at every start.
+    ///
+    /// - `ENODEV`: the link is gone, deleted or moved to another network
+    ///   namespace right after the kernel announced it. A harness that
+    ///   makes veth pairs here and moves them out gets this for each.
+    /// - `EADDRNOTAVAIL` for a link whose hardware address is all
+    ///   zeros: an Ethernet device is not opened without a valid address
+    ///   (`eth_validate_addr`). `gretap0` and `erspan0` are such
+    ///   devices. The `ip_gre` module makes them in every network
+    ///   namespace once it is loaded, with no address, for a tunnel
+    ///   nobody has configured.
+    ///
+    /// The same answer for a link that has an address is not this: a
+    /// GRE tunnel to a multicast group gives it when there is no route
+    /// to the group, and that is worth a line.
+    pub fn expected_up_failure(&self, err: &std::io::Error) -> Option<&'static str> {
+        match err.raw_os_error() {
+            Some(libc::ENODEV) => Some("is gone"),
+            Some(libc::EADDRNOTAVAIL) if self.mac.is_some_and(|mac| mac.octets() == [0; 6]) => {
+                Some("has no hardware address")
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Kernel address scope (`ifa_scope`), the `RT_SCOPE_*` value from the
@@ -2700,6 +2728,68 @@ mod tests {
             vlan_id: None,
             mtu_error: None,
         }
+    }
+
+    /// Two refusals to bring a link up are to be expected. `gretap0`
+    /// and `erspan0`, which the `ip_gre` module makes in every network
+    /// namespace, have a hardware address of all zeros, and the kernel
+    /// opens no Ethernet device without a valid one: `EADDRNOTAVAIL`,
+    /// which was an info line with no name at every start. And a link
+    /// can be gone by the time it is asked up: `ENODEV`.
+    #[test]
+    fn a_link_with_no_hardware_address_is_expected_not_to_come_up() {
+        let err = std::io::Error::from_raw_os_error;
+        let gretap0 = Link {
+            name: "gretap0".to_string(),
+            mac: Some(MacAddr::new([0; 6])),
+            ..test_link()
+        };
+        assert_eq!(
+            gretap0.expected_up_failure(&err(libc::EADDRNOTAVAIL)),
+            Some("has no hardware address")
+        );
+        assert_eq!(
+            gretap0.expected_up_failure(&err(libc::ENODEV)),
+            Some("is gone")
+        );
+        // Whatever else the kernel says of it is to report.
+        for errno in [libc::EPERM, libc::EBUSY, libc::EINVAL, libc::ENETDOWN] {
+            assert_eq!(gretap0.expected_up_failure(&err(errno)), None, "{errno}");
+        }
+        assert_eq!(
+            gretap0.expected_up_failure(&std::io::Error::other("no errno")),
+            None
+        );
+    }
+
+    /// `EADDRNOTAVAIL` is expected of a link without an address only. A
+    /// link that has one and gives that answer has another reason for
+    /// it, a GRE tunnel to a group there is no route to for one, and a
+    /// link whose address is not six octets long (`mac` is `None`: a
+    /// tunnel's is an IP address) is not refused for an Ethernet address.
+    #[test]
+    fn a_link_with_a_hardware_address_that_does_not_come_up_is_reported() {
+        let err = std::io::Error::from_raw_os_error(libc::EADDRNOTAVAIL);
+        let with_address = Link {
+            mac: Some(MacAddr::new([0x02, 0, 0, 0, 0, 0x01])),
+            ..test_link()
+        };
+        assert_eq!(with_address.expected_up_failure(&err), None);
+        // One octet that is not zero is an address.
+        let nearly = Link {
+            mac: Some(MacAddr::new([0, 0, 0, 0, 0, 1])),
+            ..test_link()
+        };
+        assert_eq!(nearly.expected_up_failure(&err), None);
+        let tunnel = Link {
+            mac: None,
+            ..test_link()
+        };
+        assert_eq!(tunnel.expected_up_failure(&err), None);
+        // Gone is gone, with an address or without.
+        let gone = std::io::Error::from_raw_os_error(libc::ENODEV);
+        assert_eq!(with_address.expected_up_failure(&gone), Some("is gone"));
+        assert_eq!(tunnel.expected_up_failure(&gone), Some("is gone"));
     }
 
     fn test_addr_v4(addr: Ipv4Addr, prefix_len: u8, config: bool, fib: bool) -> LinkAddr {

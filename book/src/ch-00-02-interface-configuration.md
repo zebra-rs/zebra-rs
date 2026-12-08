@@ -34,6 +34,42 @@ lists ([`bridge`](ch-00-04-bridge-configuration.md),
 [`vxlan`](ch-00-03-vxlan-configuration.md),
 [`vlan`](ch-00-08-vlan-configuration.md), `vrf`).
 
+## Interfaces are brought up
+
+zebra-rs brings up every interface the kernel announces down: those
+that are there when it starts, and each one that appears later. An
+interface the kernel refuses to bring up is left as it is, and the
+kernel's answer decides what is logged.
+
+A refusal that says something about the interface is a warning that
+names it:
+
+```
+WARN zebra-rs/src/rib/route.rs: rib: failed to bring gm up: Cannot assign requested address (os error 99)
+```
+
+`gm` here is a GRE tunnel to a multicast group. The kernel does not open
+one while there is no route to the group.
+
+Two refusals are expected, and are debug lines:
+
+- **The interface has no hardware address.** `gretap0` and `erspan0` are
+  the usual ones. The `ip_gre` kernel module creates them in every
+  network namespace once it is loaded, with an address of all zeros, and
+  the kernel opens no Ethernet device without a valid address.
+- **The interface is gone**: deleted, or moved to another network
+  namespace, right after the kernel announced it.
+
+```
+DEBUG zebra-rs/src/rib/route.rs: rib: gretap0 has no hardware address, not brought up
+```
+
+Releases up to v26.12.2 logged every refusal as one line at info,
+without the name of the interface:
+`link_set_up error: Cannot assign requested address (os error 99)`. On a
+host with the `ip_gre` module loaded that line was written twice at every
+start.
+
 ## Addresses from DHCP and Router Advertisements
 
 An interface can take its addresses from the network instead of from
