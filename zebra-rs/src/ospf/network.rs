@@ -3,7 +3,6 @@ use std::net::Ipv4Addr;
 use std::os::fd::AsRawFd;
 use std::str::FromStr;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use nix::sys::socket::{self, ControlMessageOwned, SockaddrIn};
@@ -12,6 +11,7 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
+use crate::log_limit::{LOG_INTERVAL, LogLimit, ifname};
 use crate::ospf::Message;
 
 /// Size of the receive buffer of both readers, OSPFv2 and OSPFv3.
@@ -24,57 +24,6 @@ use crate::ospf::Message;
 /// 16 KB, and a longer packet was dropped without a word: two routers
 /// stopped synchronizing at 454 AS-external LSAs.
 pub(super) const RECV_BUF_LEN: usize = 65536;
-
-/// Shortest time between two log lines of one kind from one reader or
-/// writer task.
-pub(super) const LOG_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Rate limit for a log line that a neighbor, or a failure that persists,
-/// can raise once per packet: one line per interval, carrying the number of
-/// events that were not logged in between.
-pub(super) struct LogLimit {
-    interval: Duration,
-    last: Option<Instant>,
-    held: u64,
-}
-
-impl LogLimit {
-    pub(super) fn new(interval: Duration) -> Self {
-        Self {
-            interval,
-            last: None,
-            held: 0,
-        }
-    }
-
-    /// `Some(n)` when the event should be logged now, `n` being the number
-    /// of events held back since the last line; `None` to hold this one
-    /// back too.
-    pub(super) fn pass(&mut self) -> Option<u64> {
-        self.pass_at(Instant::now())
-    }
-
-    fn pass_at(&mut self, now: Instant) -> Option<u64> {
-        if self
-            .last
-            .is_some_and(|last| now.duration_since(last) < self.interval)
-        {
-            self.held += 1;
-            return None;
-        }
-        self.last = Some(now);
-        Some(std::mem::take(&mut self.held))
-    }
-}
-
-/// An interface's name for a log line, or its index when it has none
-/// (the interface is gone).
-pub(super) fn ifname(ifindex: u32) -> String {
-    nix::net::if_::if_indextoname(ifindex)
-        .ok()
-        .and_then(|name| name.into_string().ok())
-        .unwrap_or_else(|| format!("ifindex {ifindex}"))
-}
 
 pub async fn read_packet(sock: Arc<AsyncFd<Socket>>, tx: UnboundedSender<Message>) {
     read_packet_into(sock, tx, RECV_BUF_LEN).await
@@ -279,6 +228,7 @@ pub async fn write_packet(sock: Arc<AsyncFd<Socket>>, mut rx: UnboundedReceiver<
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddrV4;
+    use std::time::Duration;
 
     use ospf_packet::{OspfLsRequest, OspfLsRequestEntry, OspfLsType, Ospfv2Packet, Ospfv2Payload};
     use socket2::{Domain, Type};
@@ -346,21 +296,6 @@ mod tests {
             .enable_all()
             .build()
             .unwrap()
-    }
-
-    #[test]
-    fn log_limit_passes_one_line_per_interval_and_counts_the_rest() {
-        let start = Instant::now();
-        let at = |secs| start + Duration::from_secs(secs);
-        let mut limit = LogLimit::new(Duration::from_secs(10));
-
-        assert_eq!(limit.pass_at(at(0)), Some(0));
-        assert_eq!(limit.pass_at(at(1)), None);
-        assert_eq!(limit.pass_at(at(9)), None);
-        assert_eq!(limit.pass_at(at(10)), Some(2));
-        assert_eq!(limit.pass_at(at(19)), None);
-        assert_eq!(limit.pass_at(at(30)), Some(1));
-        assert_eq!(limit.pass_at(at(40)), Some(0));
     }
 
     /// 60,024 bytes of OSPF, as a neighbor that does not size its packets

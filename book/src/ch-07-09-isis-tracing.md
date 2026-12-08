@@ -71,6 +71,48 @@ summary of the PDU.
   only; operator-facing warnings and errors are always emitted
   (tagged `proto="isis"`) regardless of the tracing config.
 
+## A PDU that is not sent
+
+IS-IS hands each PDU to the kernel as one frame. When the kernel refuses
+the frame the PDU is lost, and a warning says so whatever the tracing
+configuration:
+
+```
+WARN zebra-rs/src/isis/network.rs: isis: failed to send a PDU proto="isis" interface=i1 pdu=L2 LSP bytes=79 error=No buffer space available (os error 105) suppressed=0
+```
+
+| Field | Meaning |
+|---|---|
+| `interface` | The interface the PDU was to leave on. |
+| `pdu` | The type of the PDU. |
+| `bytes` | The length of the frame handed to the kernel: the PDU, and the three bytes of the LLC header in front of it on an Ethernet-like link (a GRE tunnel has none). This is the length the interface's MTU limits. |
+| `error` | The kernel's error. |
+| `suppressed` | The failed sends on this interface that were not logged since its last line. |
+
+An interface logs at most one such line in ten seconds. A failure that
+persists, the Hello of every second for one, is a line every ten seconds
+with the count of what it held back.
+
+What the errors say:
+
+- `Message too long`: the frame is longer than the interface's MTU.
+- `No buffer space available`: the interface's queue dropped the frame.
+  A queueing discipline that polices does that, and so does a veth
+  device whose peer does not take the frame, because the peer is down or
+  its MTU is smaller.
+
+Two refusals are not warnings, because the state of the interface is no
+news: the interface is down, and the interface is gone. IS-IS hears of
+either a moment after the kernel has it so, and what it sends in between
+is a debug line:
+
+```
+DEBUG zebra-rs/src/isis/network.rs: isis: a PDU was not sent, the interface is down proto="isis" interface=i1 pdu=P2P LAN Hello error=Network is down (os error 100) suppressed=0
+```
+
+Releases up to v26.12.2 dropped the result of the send. A link no PDU
+left on looked like one whose neighbour did not answer.
+
 ## Structured fields
 
 Every gated line is stamped `proto="isis"` plus a `category` and the

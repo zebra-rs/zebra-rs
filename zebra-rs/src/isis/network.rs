@@ -11,11 +11,14 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 use netlink_packet_route::link::LinkFlags;
 
+use isis_packet::IsisType;
+
 use crate::isis_info;
+use crate::log_limit::{LOG_INTERVAL, LogLimit, ifname};
 use crate::rib::MacAddr;
 
 use super::lsp::{Packet, PacketMessage};
-use super::socket::send_frame;
+use super::socket::{link_is_gone, send_frame};
 use super::{Level, Message};
 
 fn hexdump(data: &[u8]) {
@@ -280,11 +283,95 @@ impl Framing {
     }
 }
 
+/// What a failed send says of the link when the failure is one to
+/// expect, and `None` when it is one to report.
+///
+/// The kernel looks the device up by the index in the address a frame
+/// is sent to, and refuses the frame before it looks at it (`packet_snd`)
+/// when
+///
+/// - the device is not up: `ENETDOWN`. IS-IS hears of a link that went
+///   down a moment after the kernel has it down, and what it sends in
+///   between is refused;
+/// - no device has that index in this network namespace any more:
+///   `ENXIO`. The link was deleted, or moved to another namespace, and
+///   its record here goes when the kernel's word of that arrives.
+///
+/// Neither is news: the state of the link is in `show interface`.
+fn expected_send_failure(err: &std::io::Error) -> Option<&'static str> {
+    match err.raw_os_error() {
+        Some(libc::ENETDOWN) => Some("is down"),
+        Some(libc::ENXIO) => Some("is gone"),
+        _ if link_is_gone(err) => Some("is gone"),
+        _ => None,
+    }
+}
+
+/// The type of an emitted PDU, for a log line: the fifth octet of the
+/// header, as the parser reads it.
+fn pdu_type(pdu: &[u8]) -> IsisType {
+    pdu.get(4)
+        .copied()
+        .map_or(IsisType::Unknown(0), IsisType::from)
+}
+
+/// The log lines of a writer task for the sends that fail, each kind at
+/// most once per [`LOG_INTERVAL`]: a link sends a Hello every few
+/// seconds at the least, and a failure that persists would be a line
+/// for each.
+struct SendFailures {
+    /// Failures to report, as warnings.
+    reported: LogLimit,
+    /// Failures to expect ([`expected_send_failure`]), at debug. Apart,
+    /// so that a link that is down for a while holds back no warning.
+    expected: LogLimit,
+}
+
+impl SendFailures {
+    fn new() -> Self {
+        Self {
+            reported: LogLimit::new(LOG_INTERVAL),
+            expected: LogLimit::new(LOG_INTERVAL),
+        }
+    }
+
+    /// Log the failed send of `pdu` out of `ifindex`. `bytes` is the
+    /// length of what was handed to the kernel, the LLC header with the
+    /// PDU where the link has one: the length the link's MTU is a limit
+    /// on.
+    fn log(&mut self, err: &std::io::Error, ifindex: u32, bytes: usize, pdu: &[u8]) {
+        if let Some(why) = expected_send_failure(err) {
+            if let Some(held) = self.expected.pass() {
+                tracing::debug!(
+                    proto = "isis",
+                    interface = %ifname(ifindex),
+                    pdu = %pdu_type(pdu),
+                    error = %err,
+                    suppressed = held,
+                    "isis: a PDU was not sent, the interface {why}"
+                );
+            }
+        } else if let Some(held) = self.reported.pass() {
+            tracing::warn!(
+                proto = "isis",
+                interface = %ifname(ifindex),
+                pdu = %pdu_type(pdu),
+                bytes,
+                error = %err,
+                suppressed = held,
+                "isis: failed to send a PDU"
+            );
+        }
+    }
+}
+
 pub async fn write_packet(
     sock: Arc<AsyncFd<Socket>>,
     mut rx: UnboundedReceiver<PacketMessage>,
     framing: Framing,
 ) {
+    let mut failures = SendFailures::new();
+
     // Exits the loop when the event loop drops the sender on
     // instance teardown — same pattern as `ospf::network` and
     // `ospf::network_v6`.
@@ -304,11 +391,18 @@ pub async fn write_packet(
         let protocol = framing.protocol(buf.len());
         let dest = framing.dest(level, dest);
 
-        let _res = sock
+        let sent = sock
             .async_io(Interest::WRITABLE, |sock| {
                 send_frame(sock.as_raw_fd(), &iov, protocol, ifindex, dest)
             })
             .await;
+        // The PDU is lost and nothing above this task learns of it: the
+        // Hello, the LSP or the sequence numbers PDU counts as sent.
+        // The result was dropped here, so that a link no PDU left on
+        // looked like one whose neighbour did not answer.
+        if let Err(err) = sent {
+            failures.log(&err, ifindex, framing.header().len() + buf.len(), &buf);
+        }
     }
 }
 
@@ -619,5 +713,163 @@ mod tests {
         csnp.extend([0; 8]);
         csnp.extend([0xFF; 8]);
         assert!(passes(&csnp));
+    }
+
+    /// A socket no frame can be sent on. The packet socket takes
+    /// `CAP_NET_RAW`; a UDP socket takes none, and answers the
+    /// `sockaddr_ll` a frame is addressed with by `EAFNOSUPPORT`.
+    fn udp() -> Arc<AsyncFd<Socket>> {
+        let sock = Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+        sock.set_nonblocking(true).unwrap();
+        Arc::new(crate::async_fd::register(sock).unwrap())
+    }
+
+    /// One thread, so that what the writer task logs is logged on the
+    /// thread that captures it.
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// A send that fails is a warning that names the interface, the PDU
+    /// and the error, once per interval, and the writer goes on to the
+    /// next PDU. The result of the send was dropped: no PDU leaving a
+    /// link left no line anywhere.
+    #[test]
+    fn the_writer_reports_a_send_that_fails() {
+        let logged = crate::test_log::warnings(|| {
+            runtime().block_on(async {
+                let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+                let writer = tokio::spawn(write_packet(udp(), prx, Framing::Llc));
+
+                let lo = nix::net::if_::if_nametoindex("lo").unwrap();
+                for _ in 0..3 {
+                    let pdu = Packet::Bytes(BytesMut::from(&HELLO[..]));
+                    assert!(
+                        ptx.send(PacketMessage::Send(pdu, lo, Level::L2, None))
+                            .is_ok()
+                    );
+                }
+                drop(ptx);
+
+                tokio::time::timeout(std::time::Duration::from_secs(5), writer)
+                    .await
+                    .expect("the writer drains its queue and ends")
+                    .unwrap();
+            })
+        });
+
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(
+            logged.contains("isis: failed to send a PDU")
+                && logged.contains("interface=lo")
+                && logged.contains("pdu=P2P LAN Hello")
+                // The LLC header and the five octets of the PDU.
+                && logged.contains("bytes=8")
+                && logged.contains("error=")
+                && logged.contains("suppressed=0"),
+            "{logged}"
+        );
+    }
+
+    /// On a link that frames no LLC header the length reported is the
+    /// PDU's: it is what was handed to the kernel that the MTU limits.
+    #[test]
+    fn the_length_reported_is_that_of_the_frame() {
+        let logged = crate::test_log::warnings(|| {
+            runtime().block_on(async {
+                let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+                let writer = tokio::spawn(write_packet(udp(), prx, Framing::Bare));
+                let pdu = Packet::Bytes(BytesMut::from(&HELLO[..]));
+                assert!(
+                    ptx.send(PacketMessage::Send(pdu, 1, Level::L2, None))
+                        .is_ok()
+                );
+                drop(ptx);
+                writer.await.unwrap();
+            })
+        });
+        assert!(logged.contains("bytes=5"), "{logged}");
+    }
+
+    /// The kernel refuses a frame for a device that is down, and for an
+    /// index no device has any more. IS-IS learns of either a moment
+    /// after the kernel, and what it sends in between is no failure to
+    /// report: the state of the link is no news.
+    #[test]
+    fn the_send_failures_to_expect_are_a_link_down_and_a_link_gone() {
+        let err = std::io::Error::from_raw_os_error;
+        assert_eq!(expected_send_failure(&err(libc::ENETDOWN)), Some("is down"));
+        assert_eq!(expected_send_failure(&err(libc::ENXIO)), Some("is gone"));
+        assert_eq!(expected_send_failure(&err(libc::ENODEV)), Some("is gone"));
+        // A PDU longer than the MTU, a queue that is full, an address
+        // the device does not take, a capability that is missing.
+        for errno in [
+            libc::EMSGSIZE,
+            libc::ENOBUFS,
+            libc::EINVAL,
+            libc::EPERM,
+            libc::EAFNOSUPPORT,
+            libc::ENOMEM,
+        ] {
+            assert_eq!(expected_send_failure(&err(errno)), None, "errno {errno}");
+        }
+        let other = std::io::Error::other("no errno");
+        assert_eq!(expected_send_failure(&other), None);
+    }
+
+    /// A failure to expect is a debug line, once per interval, and no
+    /// warning.
+    #[test]
+    fn a_send_refused_because_the_link_is_down_is_no_warning() {
+        let err = std::io::Error::from_raw_os_error;
+        let logged = crate::test_log::logs(|| {
+            let mut failures = SendFailures::new();
+            for _ in 0..3 {
+                failures.log(&err(libc::ENETDOWN), 1, 8, &HELLO);
+            }
+        });
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(
+            logged.starts_with("DEBUG isis: a PDU was not sent, the interface is down")
+                && logged.contains("pdu=P2P LAN Hello"),
+            "{logged}"
+        );
+    }
+
+    /// The two kinds have a limit each: a link that has been down, and
+    /// said so, holds back no warning of a failure that follows.
+    #[test]
+    fn a_failure_to_expect_holds_back_no_warning() {
+        let err = std::io::Error::from_raw_os_error;
+        let logged = crate::test_log::logs(|| {
+            let mut failures = SendFailures::new();
+            failures.log(&err(libc::ENETDOWN), 1, 8, &HELLO);
+            failures.log(&err(libc::EMSGSIZE), 1, 1503, &HELLO);
+            failures.log(&err(libc::ENXIO), 1, 8, &HELLO);
+            failures.log(&err(libc::ENOBUFS), 1, 8, &HELLO);
+        });
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "{logged}");
+        assert!(lines[0].starts_with("DEBUG "), "{logged}");
+        assert!(
+            lines[1].starts_with("WARN isis: failed to send a PDU")
+                && lines[1].contains("bytes=1503")
+                && lines[1].contains("Message too long"),
+            "{logged}"
+        );
+    }
+
+    /// The PDU type of a log line is the fifth octet of what was
+    /// emitted, and a buffer shorter than that has none.
+    #[test]
+    fn the_pdu_type_is_read_from_the_emitted_header() {
+        assert_eq!(pdu_type(&HELLO), IsisType::P2pHello);
+        assert_eq!(pdu_type(&[0x83, 27, 1, 0, 20]), IsisType::L2Lsp);
+        assert_eq!(pdu_type(&[0x83, 33, 1, 0, 24]), IsisType::L1Csnp);
+        assert_eq!(pdu_type(&HELLO[..4]), IsisType::Unknown(0));
+        assert_eq!(pdu_type(&[]), IsisType::Unknown(0));
     }
 }
