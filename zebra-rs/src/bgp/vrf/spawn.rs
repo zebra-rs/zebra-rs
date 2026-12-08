@@ -364,12 +364,13 @@ pub fn spawn_bgp_vrf(
     // doc on `BgpVrf`). Carried from the staged VRF config.
     vrf.inter_as_hybrid = cfg.inter_as_hybrid;
     // BMP: how a per-peer header names this VRF's neighbors — by its RD,
-    // or by its kernel table when it has none. With neither (no RD, and a
+    // or by its kernel table when it has none — and its Loc-RIB, which
+    // goes under the VRF's name besides. With neither (no RD, and a
     // placeholder context) the VRF reports to no target. Both are fixed
     // for the life of the task: an `rd` edit or the kernel device showing
     // up starts another one.
     let bmp_scope = crate::bgp::bmp::BmpScope::of_vrf(cfg.rd, kernel_table_id);
-    vrf.bmp = crate::bgp::bmp::Bmp::of_a_vrf(bmp_scope);
+    vrf.bmp = crate::bgp::bmp::Bmp::of_a_vrf(&vrf.name, bmp_scope);
     let bmp_peers_up = vrf.bmp.peers_up();
     // The VRF's RD scopes its per-VRF MUP RIB to its own RD (imported MUP
     // routes are re-keyed under it, not their origin RD). Captured at spawn

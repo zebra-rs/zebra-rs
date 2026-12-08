@@ -48,7 +48,7 @@ use super::config::{BmpFamily, BmpTargetConfig, BmpView};
 use super::event::{
     self, BmpEvent, BmpInstance, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute, Fed, NeighborRib,
 };
-use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity};
+use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity, LocRibOwner};
 use super::stats::{StatsGather, WorkerCount};
 use super::update;
 
@@ -707,9 +707,9 @@ impl TargetHandle {
         self.feed.as_ref()?.loc_rib.as_ref()
     }
 
-    /// Who the Loc-RIB is to be announced as on the session, the router
-    /// being `identity`: nobody without a session, without a Loc-RIB to
-    /// show, or while the router does not know who it is.
+    /// Who the Loc-RIB is to be announced as on the session, the
+    /// instance being `identity`: nobody without a session, without a
+    /// Loc-RIB to show, or while the instance does not know who it is.
     fn loc_rib_wanted(&self, identity: LocRibIdentity) -> Option<LocRibIdentity> {
         (self.feed.is_some() && self.config.has_loc_rib() && identity.is_known())
             .then_some(identity)
@@ -720,13 +720,19 @@ impl TargetHandle {
         self.loc_rib().map(|l| l.identity) == self.loc_rib_wanted(identity)
     }
 
-    /// Bring the Loc-RIB on the session in step with who the router is:
-    /// announce it when it is not announced, and when the AS or the BGP
-    /// Identifier it was announced with is no longer the router's, take
-    /// it back first (RFC 9069 §5.3). A Peer Down drops every route a
-    /// station holds for the peer, so the dump starts over. Says whether
-    /// a dump was started.
-    pub fn loc_rib_sync(&mut self, name: &str, identity: LocRibIdentity, epoch: u32) -> bool {
+    /// Bring the Loc-RIB of `owner` on the session in step with who the
+    /// instance is: announce it when it is not announced, and when the
+    /// AS or the BGP Identifier it was announced with is no longer the
+    /// instance's, take it back first (RFC 9069 §5.3). A Peer Down drops
+    /// every route a station holds for the peer, so the dump starts
+    /// over. Says whether a dump was started.
+    pub fn loc_rib_sync(
+        &mut self,
+        name: &str,
+        owner: &LocRibOwner,
+        identity: LocRibIdentity,
+        epoch: u32,
+    ) -> bool {
         if self.loc_rib_in_step(identity) {
             return false;
         }
@@ -744,18 +750,24 @@ impl TargetHandle {
             }
         }
         match self.loc_rib_wanted(identity) {
-            Some(identity) => self.loc_rib_start(name, identity, epoch),
+            Some(identity) => self.loc_rib_start(name, owner, identity, epoch),
             None => false,
         }
     }
 
     /// Announce the Loc-RIB on the session and start its dump.
-    fn loc_rib_start(&mut self, name: &str, identity: LocRibIdentity, epoch: u32) -> bool {
+    fn loc_rib_start(
+        &mut self,
+        name: &str,
+        owner: &LocRibOwner,
+        identity: LocRibIdentity,
+        epoch: u32,
+    ) -> bool {
         let families = self.config.loc_rib_families();
         if families.is_empty() || self.feed.is_none() {
             return false;
         }
-        let Some(up) = loc_rib::peer_up(identity, &families) else {
+        let Some(up) = loc_rib::peer_up(owner, identity, &families) else {
             return false;
         };
         let up = Arc::new(BmpPeerUp {
@@ -1145,26 +1157,28 @@ impl Drop for TargetHandle {
 }
 
 /// The peers a session has announced and not taken back, each under the
-/// instance that announced it: the per-peer header, and the epoch its
-/// routes go under.
+/// instance that announced it: the Peer Up, which has the per-peer
+/// header and the epoch its routes go under.
 #[derive(Debug, Default)]
-struct Announced(HashMap<(BmpInstance, BmpPeerId), (u32, PerPeerHeader)>);
+struct Announced(HashMap<(BmpInstance, BmpPeerId), Arc<BmpPeerUp>>);
 
 impl Announced {
     /// Take out what an instance other than `from` announced that a
     /// station cannot tell from the peer `header` names — the same peer
-    /// type, distinguisher and address — and return the header of each.
+    /// type, distinguisher and address — and return the Peer Up of each.
     ///
     /// The task of a VRF that is started again is another instance, and
     /// the one before says that it is gone only when it is dropped: a
-    /// neighbor of the new one may be up before that. Then the old
-    /// announcement ends here, ahead of the new Peer Up, and not after
-    /// it, where a station would read it as the end of the new session.
-    fn displaced(&mut self, from: BmpInstance, header: &PerPeerHeader) -> Vec<PerPeerHeader> {
+    /// neighbor of the new one may be up before that, and its Loc-RIB
+    /// announced. Then the old announcement ends here, ahead of the new
+    /// Peer Up, and not after it, where a station would read it as the
+    /// end of the new one.
+    fn displaced(&mut self, from: BmpInstance, header: &PerPeerHeader) -> Vec<Arc<BmpPeerUp>> {
         let mut keys: Vec<(BmpInstance, BmpPeerId)> = self
             .0
             .iter()
-            .filter(|((instance, _), (_, other))| {
+            .filter(|((instance, _), other)| {
+                let other = &other.up.peer;
                 *instance != from
                     && other.peer_type == header.peer_type
                     && other.distinguisher == header.distinguisher
@@ -1175,7 +1189,6 @@ impl Announced {
         keys.sort_unstable();
         keys.into_iter()
             .filter_map(|key| self.0.remove(&key))
-            .map(|(_, header)| header)
             .collect()
     }
 
@@ -1192,11 +1205,11 @@ impl Announced {
         post_policy: bool,
         time: Option<SystemTime>,
     ) -> Option<PerPeerHeader> {
-        let (current, header) = self.0.get(&(from, peer))?;
-        if *current != epoch {
+        let up = self.0.get(&(from, peer))?;
+        if up.epoch != epoch {
             return None;
         }
-        let mut header = header.clone();
+        let mut header = up.up.peer.clone();
         if post_policy {
             header.flags = header.flags.with(PeerFlags::L, true);
         }
@@ -1562,13 +1575,11 @@ impl TargetTask {
         let Fed { from, event } = fed;
         let message = match event {
             BmpEvent::PeerUp(up) => {
-                for header in announced.displaced(from, &up.up.peer) {
-                    let down = event::peer_down_with_instance(&header);
+                for old in announced.displaced(from, &up.up.peer) {
+                    let down = event::peer_down_with_instance(&old);
                     self.emit(&BmpMessage::PeerDown(down), out);
                 }
-                announced
-                    .0
-                    .insert((from, up.id), (up.epoch, up.up.peer.clone()));
+                announced.0.insert((from, up.id), up.clone());
                 BmpMessage::PeerUp(up.up.clone())
             }
             BmpEvent::PeerDown { id, down } => {
@@ -1581,8 +1592,9 @@ impl TargetTask {
                 BmpMessage::PeerDown((*down).clone())
             }
             BmpEvent::InstanceGone => {
-                // In the order of the peers' idents: a station is told
-                // the same whatever order the map holds them in.
+                // In the order of the peers' idents, and the Loc-RIB
+                // after the neighbors: a station is told the same
+                // whatever order the map holds them in.
                 let mut ended: Vec<BmpPeerId> = announced
                     .0
                     .keys()
@@ -1591,17 +1603,11 @@ impl TargetTask {
                     .collect();
                 ended.sort_unstable();
                 for id in ended {
-                    let Some((_, header)) = announced.0.remove(&(from, id)) else {
+                    let Some(up) = announced.0.remove(&(from, id)) else {
                         continue;
                     };
-                    match id {
-                        BmpPeerId::Neighbor(_) => {
-                            let down = event::peer_down_with_instance(&header);
-                            self.emit(&BmpMessage::PeerDown(down), out);
-                        }
-                        // The task of a VRF announces no Loc-RIB.
-                        BmpPeerId::LocRib => {}
-                    }
+                    let down = event::peer_down_with_instance(&up);
+                    self.emit(&BmpMessage::PeerDown(down), out);
                 }
                 return;
             }

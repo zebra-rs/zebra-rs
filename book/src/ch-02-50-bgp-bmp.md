@@ -38,10 +38,10 @@ router bgp {
 > policy — and the Loc-RIB, and counters and table sizes at an
 > interval: Initiation, Termination, Peer Up, Peer Down, Route
 > Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
-> the same is sent about its neighbors: their sessions, their
-> Adj-RIBs-In and Statistics Reports. What is sent to each neighbor
-> (Adj-RIB-Out), the routes of the other address families and the
-> Loc-RIB of a VRF are not sent yet.
+> the same is sent: the sessions of its neighbors, their Adj-RIBs-In,
+> the VRF's own Loc-RIB and Statistics Reports. What is sent to each
+> neighbor (Adj-RIB-Out) and the routes of the other address families
+> are not sent yet.
 >
 > All of it is sent at every `router bgp shards` count. Above 1 the
 > shard workers hold the IPv4 routes as received, and a station is sent
@@ -97,7 +97,7 @@ carries:
   OPENs are those of the connection the session runs on.
 
 **Peer Down**, when a session reported up ends, with why (reason 5 is
-for a [VRF](#vrfs) that stops reporting, reason 6 is the Loc-RIB's,
+for a [VRF](#vrfs) that stops reporting, reason 6 is a Loc-RIB's,
 [below](#the-loc-rib)):
 
 | Reason | Meaning | When |
@@ -187,7 +187,9 @@ arrive. It gets no End-of-RIB: there was no table to go through.
 `afi-safi <family> loc-rib` sends the station the routes BGP selected:
 for each prefix of the family the one best path, as `show bgp ipv4` and
 `show bgp ipv6` mark it with `>`. A route the router originates itself
-(`network`, redistribution) is among them.
+(`network`, redistribution) is among them. This section is about the
+default instance's table; a [VRF](#vrfs) that reports to the target
+sends its own the same way, as another peer.
 
 **How it is announced.** There is no neighbor behind a Loc-RIB, and BMP
 reports routes per neighbor, so the router announces one that does not
@@ -244,11 +246,12 @@ has no BGP identifier yet announces no Loc-RIB until it has one.
 **Statistics Report** (RFC 7854 section 4.8) for each peer of the
 session. That is one for every neighbor that is Established, under the
 header of its Peer Up — the neighbors of each [VRF](#vrfs) that reports
-to the target among them — and one for the Loc-RIB when the station is
-shown it (RFC 9069 section 5.5). Each carries the time it was made.
+to the target among them — and one for each Loc-RIB the station is
+shown: the default instance's, and that of each such VRF (RFC 9069
+section 5.6). Each carries the time it was made.
 
 A neighbor has a report whichever of its RIBs the station is shown,
-and when it is shown none. The Loc-RIB has one only on a session with
+and when it is shown none. A Loc-RIB has one only on a session with
 `loc-rib` for some family.
 
 **Of a neighbor:**
@@ -348,13 +351,15 @@ VRF can name several, and each target is told of the VRFs that name it
 and of no other. A name no target has is accepted and means nothing
 until a target of that name is configured; `show bgp bmp` says so.
 
-The station is then told of the VRF's neighbors what it is told of the
-default instance's, on the same session:
+The station is then told of the VRF what it is told of the default
+instance, on the same session:
 
-- a **Peer Up** and a **Peer Down** for their sessions;
+- a **Peer Up** and a **Peer Down** for the sessions of its neighbors;
 - their **Adj-RIBs-In**, when the target is shown them (`afi-safi
   <family> adj-rib-in-pre`, `adj-rib-in-post`);
-- a **Statistics Report** about each, when the target has a
+- the VRF's own **Loc-RIB**, when the target is shown that (`afi-safi
+  <family> loc-rib`), [as a peer of its own](#the-loc-rib-of-a-vrf);
+- a **Statistics Report** about each of them, when the target has a
   `stats-interval`.
 
 What a station is shown is the target's to say, once, for every
@@ -375,8 +380,9 @@ not reported: nothing would tell its neighbors from another VRF's.
 `show bgp bmp` says that too.
 
 Give each VRF that reports its own `rd`. Two VRFs with the same one are
-one VRF to a station, and of two neighbors at the same address in them
-it is told only the one whose session came up last.
+one VRF to a station: of two neighbors at the same address in them it is
+told only the one whose session came up last, and of their two Loc-RIBs
+only the one announced last.
 
 A Peer Up is sent for every session of the VRF that is Established when
 the VRF starts to report, and when a station's session opens. No session
@@ -424,12 +430,59 @@ Downs.
 
 **Statistics Reports.** Each neighbor of the VRF that is Established
 has a report in the VRF's part of a round, with the statistics [of a
-neighbor](#statistics-reports), read in the VRF's tables. A VRF that
+neighbor](#statistics-reports), read in the VRF's tables. The VRF's
+Loc-RIB has one after them where the session is shown it, with the
+statistics of a Loc-RIB: the routes the VRF has selected. A VRF that
 starts to report is in the next round that comes due.
 
-> **Not the VRF's own table.** The Loc-RIB of a VRF — the paths it
-> selected, those it imported among them — is not sent yet, whatever the
-> target's `loc-rib` says. That applies to the default instance.
+### The Loc-RIB of a VRF
+
+A target with `afi-safi <family> loc-rib` is sent the Loc-RIB of every
+instance that reports to it: the default instance's, and that of each
+VRF that names the target. A VRF's is the table `show bgp vrf <name>
+ipv4` and `ipv6` show, the path marked `>` for each prefix: what its
+neighbors sent and policy accepted, what it imports — from a VPN route
+or from another VRF — and what it redistributes or originates.
+
+Each is a peer of its own, of **peer type 3** like the default
+instance's (RFC 9069 section 5.1), announced after the Peer Ups of the
+VRF's neighbors:
+
+| | The default instance | A VRF |
+| --- | --- | --- |
+| Peer distinguisher | Zero. | The one of the VRF's neighbors: its `rd`, or the number of its kernel routing table. |
+| Table name | `global` | The VRF's name. |
+| AS number and BGP identifier | The router's. | The router's AS, and the VRF's `router-id` — the router's when the VRF has none of its own. |
+| The OPEN nobody sent | With the router's identifier. | With the VRF's. |
+
+The routes, the first pass, the changes and the End-of-RIB are as [The
+Loc-RIB](#the-loc-rib) says, read in the VRF's table. Two things are
+the VRF's own:
+
+- **A route that is no neighbor's has the VRF's router-id as its next
+  hop.** What the VRF originates, redistributes or imports is in its
+  table with that next hop (`::` for IPv6), as `show bgp vrf` has it,
+  where the default instance says `0.0.0.0`. Of an imported route, the
+  PE it came from, the route distinguisher and the label are in the VPN
+  table, which is not sent.
+- **A name of more than 255 octets is not sent.** RFC 9069 has no room
+  for it. The Peer Up then has no table name, and the distinguisher
+  alone says whose table it is.
+
+How the Loc-RIB of a VRF goes, each time as a **Peer Down** with reason
+6 and the table's name:
+
+| What happened | |
+| --- | --- |
+| `bmp target` was deleted under the VRF | After the Peer Downs of its neighbors (reason 5). |
+| The VRF's BGP was deleted | After the Peer Downs of its neighbors (reason 2). |
+| The VRF's BGP started again — its `rd`, router-id, label mode or encapsulation changed, or the router's AS or router-id | The Peer Down of the table as it was announced, after those of its neighbors (reason 2), then a Peer Up as it now is and every route again. |
+
+> **A VRF with `rd 0:0` sends no Loc-RIB.** A distinguisher of zero
+> says the default instance, and a station would take the two tables
+> for one. The VRF's neighbors are reported all the same, as peer type
+> 1. A VRF whose router-id is not known — it has none, and neither has
+> the router yet — sends none either, until it has one.
 
 ## When the session fails
 
@@ -516,9 +569,10 @@ BMP target collector1
   `running` or `complete`, and how many routes that pass has sent. It
   speaks of the default instance's neighbors; the first pass of a VRF is
   not in it.
-- **Loc-RIB** is there while the Loc-RIB is announced on the session:
-  whether its first pass is `running` or `complete`, and how many routes
-  that pass has sent.
+- **Loc-RIB** is there while the default instance's Loc-RIB is
+  announced on the session: whether its first pass is `running` or
+  `complete`, and how many routes that pass has sent. The Loc-RIB of a
+  VRF is not in it.
 - **Statistics** is there when `stats-interval` is set: the interval,
   and how many rounds of Statistics Reports were due and not sent since
   the target was configured — the default instance's part of a round,

@@ -21,7 +21,7 @@ use crate::context::ProtoContext;
 
 use super::event::{DownCause, notification_bytes};
 use super::target::{QUEUE_LEN, SysInfo, TargetHandle, TargetState};
-use super::{Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity, StatsDue};
+use super::{Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity, LocRibOwner, StatsDue};
 
 mod adj_rib_in;
 mod loc_rib;

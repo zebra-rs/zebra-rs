@@ -189,7 +189,7 @@ module zebra-bgp-bmp {
              family monitored.";
           reference
             "RFC 7854 §4.8: Stats Reports
-             RFC 9069 §5.5: Statistics Report";
+             RFC 9069 §5.6: Statistics Report";
         }
 
         list afi-safi {

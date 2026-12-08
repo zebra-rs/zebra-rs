@@ -136,7 +136,7 @@ async fn a_changed_stats_interval_counts_from_the_change() {
 
 /// A round is a Statistics Report for every neighbor the session was told
 /// of, under that neighbor's own header and stamped with the time of the
-/// round, then one for the Loc-RIB the session is shown (RFC 9069 §5.5).
+/// round, then one for the Loc-RIB the session is shown (RFC 9069 §5.6).
 /// A neighbor nothing can be said of gets none.
 #[tokio::test]
 async fn a_round_is_a_report_for_each_neighbor_and_one_for_the_loc_rib() {

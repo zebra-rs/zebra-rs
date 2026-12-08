@@ -25,6 +25,7 @@ use crate::bgp::peer::{self, Peer};
 use crate::bgp::route::BgpRib;
 
 use super::config::BmpFamily;
+use super::loc_rib;
 
 /// One of the router's BGP instances, as a session's queue tells them
 /// apart: the default instance, or one run of the task of a VRF. A VRF's
@@ -113,7 +114,7 @@ impl BmpScope {
 pub enum BmpPeerId {
     /// A neighbor of the instance, by `Peer::ident`.
     Neighbor(usize),
-    /// The Loc-RIB of the default instance (RFC 9069).
+    /// The Loc-RIB of the instance (RFC 9069).
     LocRib,
 }
 
@@ -338,9 +339,10 @@ pub enum BmpEvent {
         time: SystemTime,
         stats: Vec<Stat>,
     },
-    /// The instance that says so is over: the task of a VRF has ended.
-    /// Whatever it announced with [`BmpEvent::PeerUp`] on the session and
-    /// did not take back ended with it.
+    /// The instance that says so is over: the task of a VRF has ended,
+    /// or the VRF no longer reports to the target. Whatever it announced
+    /// with [`BmpEvent::PeerUp`] on the session and did not take back
+    /// ended with it — its Loc-RIB among it.
     InstanceGone,
 }
 
@@ -511,14 +513,20 @@ pub fn peer_unmonitored(up: &bmp_packet::PeerUp) -> PeerDown {
     down_now(&up.peer, PeerDownReason::PeerDeconfigured)
 }
 
-/// The Peer Down for the peer `header` names, of an instance that is
-/// over ([`BmpEvent::InstanceGone`]): the task of its VRF ended and the
-/// connection closed with it, without a NOTIFICATION.
-pub fn peer_down_with_instance(header: &PerPeerHeader) -> PeerDown {
-    let reason = PeerDownReason::LocalNoNotification {
-        fsm_event: FSM_EVENT_MANUAL_STOP,
-    };
-    down_now(header, reason)
+/// The Peer Down for the peer `up` announced, of an instance that is
+/// over ([`BmpEvent::InstanceGone`]). A neighbor: the task of its VRF
+/// ended and the connection closed with it, without a NOTIFICATION. The
+/// VRF's Loc-RIB: taken back as any Loc-RIB is (RFC 9069 §5.3).
+pub fn peer_down_with_instance(up: &BmpPeerUp) -> PeerDown {
+    match up.id {
+        BmpPeerId::Neighbor(_) => {
+            let reason = PeerDownReason::LocalNoNotification {
+                fsm_event: FSM_EVENT_MANUAL_STOP,
+            };
+            down_now(&up.up.peer, reason)
+        }
+        BmpPeerId::LocRib => loc_rib::peer_down(&up.up),
+    }
 }
 
 fn down_now(header: &PerPeerHeader, reason: PeerDownReason) -> PeerDown {
