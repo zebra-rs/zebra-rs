@@ -3,6 +3,10 @@
 //! availability transitions are reported to the [`super::inst`] task as
 //! [`EngineEvent`]s, which drive the port reconcile (a fresh engine has
 //! empty maps, so every port must be re-applied).
+//!
+//! An external engine (`system cradle enabled` alone) gets [`run_external`]
+//! instead: the same events from probing only — it is never spawned and
+//! never killed.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -15,21 +19,24 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 use tracing::{info, warn};
 
+use crate::fib::cradle::EngineProbe;
+
 /// Engine availability, as observed by the supervisor loop. Consumers must
 /// treat both as idempotent (`Down` may arrive for an engine that never
 /// went `Up`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EngineEvent {
-    /// The engine answers its gRPC API (spawned child became ready, or a
-    /// running instance was adopted).
+    /// The engine answers its gRPC API (spawned child became ready, a
+    /// running instance was adopted, or an external engine started
+    /// answering or restarted).
     Up {
         /// The child's pid when we spawned it; `None` for an adopted
-        /// instance (not ours — we only probe it).
+        /// instance or an external engine (not ours — we only probe it).
         pid: Option<u32>,
         adopted: bool,
     },
-    /// The engine is gone (child exited, adopted instance stopped
-    /// answering, or the supervisor is stopping).
+    /// The engine is gone (child exited, adopted instance or external
+    /// engine stopped answering, or the supervisor is stopping).
     Down,
 }
 
@@ -37,6 +44,10 @@ pub enum EngineEvent {
 const BIN_ENV: &str = "ZEBRA_CRADLE_BIN";
 /// Liveness-probe cadence for an adopted (externally-started) engine.
 const PROBE_INTERVAL: Duration = Duration::from_secs(5);
+/// Probe cadence for an external engine, while waiting for it and while it
+/// is up alike: one cheap unary call, and the only thing that notices the
+/// engine starting or restarting.
+const EXTERNAL_PROBE_INTERVAL: Duration = Duration::from_secs(1);
 /// Readiness-probe cadence for a just-spawned child (it loads the eBPF
 /// object before serving gRPC).
 const READY_INTERVAL: Duration = Duration::from_millis(500);
@@ -265,9 +276,227 @@ pub(crate) async fn run(
     }
 }
 
+/// The supervisor loop for an external engine at one endpoint — one that is
+/// not ours to start or stop, such as VPP serving the cradle API from a
+/// plugin. Probe only: it never spawns a process and never kills one. See
+/// [`watch_external`] for the events.
+pub(crate) async fn run_external(
+    endpoint: String,
+    shutdown: watch::Receiver<bool>,
+    events: UnboundedSender<EngineEvent>,
+) {
+    let probe = || crate::fib::cradle::probe_engine(&endpoint);
+    watch_external(&endpoint, probe, shutdown, events).await;
+}
+
+/// [`run_external`] over any `probe`. Sends [`EngineEvent::Up`] when the
+/// engine starts answering and [`EngineEvent::Down`] when it stops; an
+/// engine that answers as another instance than on the previous probe
+/// restarted in between, which is a `Down` then an `Up`, so it too gets its
+/// ports and the FIB mirror replayed. An engine that reports no instance id
+/// is only ever answering or not. Probes every [`EXTERNAL_PROBE_INTERVAL`]
+/// until `shutdown` flips, then reports a still-up engine `Down`.
+async fn watch_external<P, F>(
+    endpoint: &str,
+    mut probe: P,
+    mut shutdown: watch::Receiver<bool>,
+    events: UnboundedSender<EngineEvent>,
+) where
+    P: FnMut() -> F,
+    F: Future<Output = Option<EngineProbe>>,
+{
+    const UP: EngineEvent = EngineEvent::Up {
+        pid: None,
+        adopted: true,
+    };
+    // The instance last reported `Up`; `None` while the engine is down.
+    let mut up: Option<EngineProbe> = None;
+    while !*shutdown.borrow() {
+        // A stop does not wait out a probe of an engine that hangs.
+        let seen = tokio::select! {
+            _ = shutdown.changed() => break,
+            seen = probe() => seen,
+        };
+        match (up, seen) {
+            (None, Some(_)) => {
+                info!("cradle: external engine at {endpoint} is answering");
+                let _ = events.send(UP);
+            }
+            (Some(_), None) => {
+                warn!("cradle: external engine at {endpoint} stopped answering");
+                let _ = events.send(EngineEvent::Down);
+            }
+            (Some(was), Some(now)) if was != now => {
+                warn!("cradle: external engine at {endpoint} restarted");
+                let _ = events.send(EngineEvent::Down);
+                let _ = events.send(UP);
+            }
+            _ => {}
+        }
+        up = seen;
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep(EXTERNAL_PROBE_INTERVAL) => {}
+        }
+    }
+    if up.is_some() {
+        let _ = events.send(EngineEvent::Down);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::strip_ansi;
+    use std::sync::{Arc, Mutex};
+
+    use tokio::sync::mpsc::{self, UnboundedReceiver};
+    use tokio::task::JoinHandle;
+
+    use super::*;
+
+    const UP: EngineEvent = EngineEvent::Up {
+        pid: None,
+        adopted: true,
+    };
+    const DOWN: EngineEvent = EngineEvent::Down;
+
+    /// An engine that answers, reporting `instance` as its id if it has one.
+    fn answering(instance: Option<u64>) -> Option<EngineProbe> {
+        Some(EngineProbe { instance })
+    }
+
+    /// [`watch_external`] running over a scripted engine, under a paused
+    /// clock.
+    struct Watched {
+        /// What the next probe sees; `None` = nothing answers.
+        engine: Arc<Mutex<Option<EngineProbe>>>,
+        events: UnboundedReceiver<EngineEvent>,
+        shutdown: watch::Sender<bool>,
+        task: JoinHandle<()>,
+    }
+
+    impl Watched {
+        /// Start the loop against an engine that is not there. It probes at
+        /// once and then every interval; returning half an interval later
+        /// puts each [`Self::probe`] between two of the loop's probes.
+        async fn start() -> Self {
+            let engine = Arc::new(Mutex::new(None));
+            let (events_tx, events) = mpsc::unbounded_channel();
+            let (shutdown, shutdown_rx) = watch::channel(false);
+            let probed = engine.clone();
+            let task = tokio::spawn(async move {
+                let probe = || std::future::ready(*probed.lock().unwrap());
+                watch_external("test", probe, shutdown_rx, events_tx).await;
+            });
+            tokio::time::sleep(EXTERNAL_PROBE_INTERVAL / 2).await;
+            let mut watched = Self {
+                engine,
+                events,
+                shutdown,
+                task,
+            };
+            assert_eq!(watched.sent(), vec![], "no engine yet: nothing to report");
+            watched
+        }
+
+        /// The events sent since the last call.
+        fn sent(&mut self) -> Vec<EngineEvent> {
+            std::iter::from_fn(|| self.events.try_recv().ok()).collect()
+        }
+
+        /// Let exactly one probe see the engine as `engine`; the events it
+        /// sent.
+        async fn probe(&mut self, engine: Option<EngineProbe>) -> Vec<EngineEvent> {
+            *self.engine.lock().unwrap() = engine;
+            tokio::time::sleep(EXTERNAL_PROBE_INTERVAL).await;
+            self.sent()
+        }
+
+        /// Stop the loop; the events it sent on the way out.
+        async fn stop(mut self) -> Vec<EngineEvent> {
+            self.shutdown.send(true).unwrap();
+            (&mut self.task).await.unwrap();
+            self.sent()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_external_engine_is_up_once_it_answers() {
+        let mut w = Watched::start().await;
+        assert_eq!(w.probe(None).await, vec![], "still waiting");
+        assert_eq!(w.probe(answering(Some(1))).await, vec![UP]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_external_engine_is_down_when_it_stops_answering() {
+        let mut w = Watched::start().await;
+        assert_eq!(w.probe(answering(Some(1))).await, vec![UP]);
+        assert_eq!(w.probe(None).await, vec![DOWN]);
+        assert_eq!(w.probe(None).await, vec![], "down is reported once");
+        // The loop never gives up on the endpoint: the engine comes back.
+        assert_eq!(w.probe(answering(Some(2))).await, vec![UP]);
+    }
+
+    /// A restart that fits between two probes never shows as an unanswered
+    /// probe; the new instance id gives it away.
+    #[tokio::test(start_paused = true)]
+    async fn another_instance_id_is_a_restart() {
+        let mut w = Watched::start().await;
+        assert_eq!(w.probe(answering(Some(1))).await, vec![UP]);
+        assert_eq!(w.probe(answering(Some(2))).await, vec![DOWN, UP]);
+        assert_eq!(w.probe(answering(Some(2))).await, vec![]);
+        // An engine that starts or stops reporting an id is another one too.
+        assert_eq!(w.probe(answering(None)).await, vec![DOWN, UP]);
+        assert_eq!(w.probe(answering(Some(3))).await, vec![DOWN, UP]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_same_instance_id_is_no_event() {
+        let mut w = Watched::start().await;
+        assert_eq!(w.probe(answering(Some(1))).await, vec![UP]);
+        for _ in 0..5 {
+            assert_eq!(w.probe(answering(Some(1))).await, vec![]);
+        }
+    }
+
+    /// The eBPF cradle daemon reports no instance id: it is only ever
+    /// answering or not, as an adopted engine is.
+    #[tokio::test(start_paused = true)]
+    async fn an_engine_without_an_instance_id_is_only_up_or_down() {
+        let mut w = Watched::start().await;
+        assert_eq!(w.probe(answering(None)).await, vec![UP]);
+        for _ in 0..5 {
+            assert_eq!(w.probe(answering(None)).await, vec![]);
+        }
+        assert_eq!(w.probe(None).await, vec![DOWN]);
+        assert_eq!(w.probe(answering(None)).await, vec![UP]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_the_loop_reports_an_up_engine_down() {
+        let mut w = Watched::start().await;
+        assert_eq!(w.probe(answering(Some(1))).await, vec![UP]);
+        assert_eq!(w.stop().await, vec![DOWN]);
+
+        let w = Watched::start().await;
+        assert_eq!(w.stop().await, vec![], "it never went up");
+    }
+
+    /// A probe of an engine that hangs takes its whole budget; a stop does
+    /// not wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn stopping_the_loop_does_not_wait_for_a_probe() {
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let hung = std::future::pending::<Option<EngineProbe>>;
+        let task = tokio::spawn(watch_external("test", hung, shutdown_rx, events_tx));
+        tokio::time::sleep(EXTERNAL_PROBE_INTERVAL / 2).await;
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(EXTERNAL_PROBE_INTERVAL, task)
+            .await
+            .expect("the loop stops while its probe is in flight")
+            .unwrap();
+        assert!(events.try_recv().is_err());
+    }
 
     #[test]
     fn strip_ansi_plain_line_is_borrowed() {

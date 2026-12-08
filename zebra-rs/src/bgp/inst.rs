@@ -1837,40 +1837,16 @@ impl Bgp {
         prev: Option<super::peer::State>,
         received: Option<bytes::Bytes>,
     ) {
-        let was = prev.is_some_and(|s| s.is_established());
-        let Some(peer) = self.peers.get_mut_by_idx(ident) else {
-            return;
-        };
-        match (was, peer.state.is_established()) {
-            (false, true) => {
-                if let Some(up) = super::bmp::event::peer_up(peer) {
-                    let families = super::bmp::PeerFamilies::of(peer);
-                    let epoch = self.bmp.peer_up(ident, up, families);
-                    // The shard workers are told before anything the
-                    // session sends is handed to them: what they say of
-                    // the neighbor's Adj-RIB-In from here on is of this
-                    // session, and is marked so.
-                    if let Some(pool) = &self.shards {
-                        pool.broadcast(|| super::shard::ShardMsg::BmpPeer { ident, epoch });
-                    }
-                } else {
-                    tracing::debug!(
-                        peer = %peer.address,
-                        "bmp: no OPEN on record for the session; not reported",
-                    );
-                }
-            }
-            (true, false) => {
-                let cause = super::bmp::DownCause {
-                    reason: peer
-                        .last_reset
-                        .map_or(super::peer::PeerDownReason::Unknown, |(reason, _)| reason),
-                    sent: peer.notification_sent.take(),
-                    received,
-                };
-                self.bmp.peer_down(ident, cause);
-            }
-            _ => {}
+        let up = self
+            .bmp
+            .session_transition(&mut self.peers, ident, prev, received);
+        // The shard workers are told before anything the session sends
+        // is handed to them: what they say of the neighbor's Adj-RIB-In
+        // from here on is of this session, and is marked so.
+        if let Some(epoch) = up
+            && let Some(pool) = &self.shards
+        {
+            pool.broadcast(|| super::shard::ShardMsg::BmpPeer { ident, epoch });
         }
     }
 
@@ -3159,6 +3135,7 @@ impl Bgp {
             }
             Message::Bmp(notice) => {
                 let identity = self.bmp_identity();
+                self.bmp_relay(&notice);
                 if let Some(due) = self.bmp.notice(notice, &self.tracing, identity) {
                     self.bmp_stats_due(due);
                 }
@@ -6568,7 +6545,7 @@ impl Bgp {
         kernel: Option<RibKnownVrf>,
         srv6: Option<super::vrf::Srv6VrfSid>,
     ) -> super::vrf::BgpVrfHandle {
-        super::vrf::spawn_bgp_vrf(
+        let handle = super::vrf::spawn_bgp_vrf(
             name.to_string(),
             cfg,
             &self.neighbor_groups,
@@ -6583,7 +6560,73 @@ impl Bgp {
             self.policy_tx.clone(),
             self.bfd_client_tx.clone(),
             self.rpki_handle.clone(),
-        )
+        );
+        // BMP: the targets the VRF reports to, before the task runs its
+        // first event. A target of the commit that started the task is
+        // not running yet, and follows at the end of that commit
+        // (`apply_bmp_commit_diff`).
+        self.bmp_tell_vrf(&handle, cfg);
+        handle
+    }
+
+    /// BMP: the targets VRF `cfg` reports to, of those that run, each as
+    /// a task of the VRF would follow it.
+    fn bmp_vrf_seeds(&self, cfg: &super::vrf_config::BgpVrfConfig) -> Vec<super::bmp::TargetSeed> {
+        cfg.bmp_targets
+            .iter()
+            .filter_map(|name| Some(self.bmp.targets.get(name)?.seed(name)))
+            .collect()
+    }
+
+    /// BMP: tell the task behind `handle` the targets its VRF reports
+    /// to, as they are now. A task that can report to none
+    /// (`BgpVrfHandle::bmp_scope`) is told nothing.
+    fn bmp_tell_vrf(
+        &self,
+        handle: &super::vrf::BgpVrfHandle,
+        cfg: &super::vrf_config::BgpVrfConfig,
+    ) {
+        if handle.bmp_scope.is_none() {
+            return;
+        }
+        let seeds = self.bmp_vrf_seeds(cfg);
+        let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::Bmp(
+            super::bmp::BmpVrfMsg::Targets(seeds),
+        ));
+    }
+
+    /// BMP: tell every VRF's task the targets it reports to. Run at the
+    /// end of a commit that changed the targets, or what a VRF reports
+    /// to.
+    pub(crate) fn bmp_tell_vrfs(&self) {
+        for (name, handle) in &self.vrf_registry {
+            if let Some(cfg) = self.vrfs.get(name) {
+                self.bmp_tell_vrf(handle, cfg);
+            }
+        }
+    }
+
+    /// BMP: pass what a target's task said about a session on to the
+    /// VRFs that report to the target. A round of Statistics Reports is
+    /// the default instance's alone: a VRF reports its sessions, and not
+    /// yet the numbers a report is made of.
+    fn bmp_relay(&self, notice: &super::bmp::BmpNotice) {
+        use super::bmp::BmpNotice;
+        let target = match notice {
+            BmpNotice::Up { target, .. } | BmpNotice::Down { target, .. } => target,
+            BmpNotice::StatsDue { .. } => return,
+        };
+        for (name, handle) in &self.vrf_registry {
+            let reports = self
+                .vrfs
+                .get(name)
+                .is_some_and(|cfg| cfg.bmp_targets.contains(target));
+            if reports && handle.bmp_scope.is_some() {
+                let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::Bmp(
+                    super::bmp::BmpVrfMsg::Notice(notice.clone()),
+                ));
+            }
+        }
     }
 
     /// A per-VRF label from the service labels, or 0 with the dynamic

@@ -5899,7 +5899,8 @@ mod fsm_idle_hold_tests {
         assert_eq!(peer.state, State::OpenConfirm);
         assert_eq!(peer.primary_conn_id, Some(parked_id));
 
-        let up = super::super::bmp::event::peer_up(peer).expect("both OPENs are on record");
+        let up = super::super::bmp::event::peer_up(peer, Default::default())
+            .expect("both OPENs are on record");
         assert_eq!(up.sent_open.as_bytes(), &on_the_parked[..]);
         assert_eq!(up.received_open.as_bytes(), &octets[..]);
     }

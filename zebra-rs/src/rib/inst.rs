@@ -654,12 +654,12 @@ pub enum Message {
         vni: u32,
         mac: MacAddr,
     },
-    /// The managed cradle engine (re)became ready — sent by the
-    /// `system ebpf` supervisor task on every `EngineEvent::Up` (respawn
-    /// after a crash, or takeover of a dead adopted instance). A fresh
-    /// engine has empty maps, so the tee replays its entire mirrored
-    /// state (`CradleFib::replay`); without this the datapath would stay
-    /// empty until natural route churn.
+    /// The cradle engine (re)became ready — sent by the `system ebpf`
+    /// supervisor task on every `EngineEvent::Up` (respawn after a crash,
+    /// takeover of a dead adopted instance, or an external engine that
+    /// started or restarted). A fresh engine has empty maps, so the tee
+    /// replays its entire mirrored state (`CradleFib::replay`); without
+    /// this the datapath would stay empty until natural route churn.
     CradleEngineUp,
     /// Re-tee every installed route to a freshly-(re)pointed FPM tee.
     /// A new tee starts with an empty mirror, so routes installed before
@@ -6087,8 +6087,8 @@ impl Rib {
         // Enable-after-routes: a freshly-created tee has an empty mirror,
         // so routes installed BEFORE this enable would never reach the
         // engine until they churn. Queue a resync (mirror replay + RIB
-        // walk). For an external engine this fires immediately; for a
-        // managed one the RPCs warn-and-drop until it starts, and the
+        // walk). This fires immediately; while the engine — managed or
+        // external — is not up yet the RPCs warn-and-drop, and the
         // supervisor re-fires `CradleEngineUp` on the real up-edge.
         let _ = self.tx.send(Message::CradleEngineUp);
         // The reverse channel: subscribe to cradle's datapath MAC learning

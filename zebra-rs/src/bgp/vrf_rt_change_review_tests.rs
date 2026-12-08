@@ -114,6 +114,8 @@ fn add_vrf(bgp: &mut Bgp, name: &str, rd: &str, rts_: Rts) -> VrfRx {
             rd: Some(rt(rd)),
             evpn_advertise_v4: false,
             evpn_advertise_v6: false,
+            bmp_scope: None,
+            bmp_peers_up: Default::default(),
         },
     );
     bgp.rib_known_vrfs.insert(

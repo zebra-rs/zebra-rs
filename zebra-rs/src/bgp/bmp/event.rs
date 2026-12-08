@@ -2,9 +2,16 @@
 //!
 //! BGP hands a target [`BmpEvent`]s, on a queue that belongs to one BMP
 //! session; a target hands BGP [`BmpNotice`]s, on BGP's own message channel.
+//!
+//! The queue of a session is fed by more than one task: the default
+//! instance, and the task of every VRF that reports to the target. What
+//! each puts on it goes under its own [`BmpInstance`] ([`Fed`]), so that
+//! the neighbors of two instances, which each count from the same idents,
+//! stay two sets of peers.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
 
 use bmp_packet::{BgpPdu, PeerDown, PeerDownReason, PeerType, PerPeerHeader, Stat};
@@ -12,18 +19,99 @@ use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use tokio::sync::mpsc;
 
-use bgp_packet::{Afi, BgpAttr, NotificationPacket, Safi};
+use bgp_packet::{Afi, BgpAttr, NotificationPacket, RouteDistinguisher, Safi};
 
 use crate::bgp::peer::{self, Peer};
 use crate::bgp::route::BgpRib;
 
 use super::config::BmpFamily;
 
-/// Who a BMP message is about, on one session: a neighbor, or a RIB of
-/// the router's own that BMP reports as if a peer had sent it.
+/// One of the router's BGP instances, as a session's queue tells them
+/// apart: the default instance, or one run of the task of a VRF. A VRF's
+/// task that is started again is another instance — whatever the one
+/// before had announced went with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct BmpInstance(u32);
+
+impl BmpInstance {
+    /// The default instance.
+    pub const DEFAULT: BmpInstance = BmpInstance(0);
+
+    /// The instance a VRF's task is, from when it starts to when it ends.
+    pub fn of_a_vrf() -> Self {
+        static NEXT: AtomicU32 = AtomicU32::new(1);
+        BmpInstance(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn is_default(self) -> bool {
+        self == Self::DEFAULT
+    }
+}
+
+/// What a session's queue holds: an event, and the instance that says it.
+#[derive(Debug)]
+pub struct Fed {
+    pub from: BmpInstance,
+    pub event: BmpEvent,
+}
+
+/// Whose sessions an instance reports, as the per-peer header of each
+/// says it (RFC 7854 §4.2): the peer type, and the distinguisher that
+/// keeps the neighbors of two VRFs apart when their addresses are the
+/// same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BmpScope {
+    /// The default instance: peer type 0, and no distinguisher.
+    #[default]
+    Global,
+    /// A VRF that has a Route Distinguisher: peer type 1, and the RD as
+    /// a VPN route carries it.
+    Rd([u8; 8]),
+    /// A VRF that has none: peer type 2, and a value of the router's
+    /// own, which is the table the VRF has in the kernel.
+    Local(u32),
+}
+
+impl BmpScope {
+    /// The scope of a VRF with `rd`, in the kernel table `table` if it
+    /// has one yet. `None` when it has neither: nothing tells its
+    /// neighbors from those of another VRF, and they are not reported.
+    pub fn of_vrf(rd: Option<RouteDistinguisher>, table: Option<u32>) -> Option<Self> {
+        match (rd, table) {
+            (Some(rd), _) => {
+                let mut octets = [0u8; 8];
+                octets[..2].copy_from_slice(&(rd.typ as u16).to_be_bytes());
+                octets[2..].copy_from_slice(&rd.val);
+                Some(BmpScope::Rd(octets))
+            }
+            (None, Some(table)) => Some(BmpScope::Local(table)),
+            (None, None) => None,
+        }
+    }
+
+    pub fn peer_type(self) -> PeerType {
+        match self {
+            BmpScope::Global => PeerType::GlobalInstance,
+            BmpScope::Rd(_) => PeerType::RdInstance,
+            BmpScope::Local(_) => PeerType::LocalInstance,
+        }
+    }
+
+    pub fn distinguisher(self) -> [u8; 8] {
+        match self {
+            BmpScope::Global => [0; 8],
+            BmpScope::Rd(octets) => octets,
+            BmpScope::Local(table) => u64::from(table).to_be_bytes(),
+        }
+    }
+}
+
+/// Who a BMP message is about, among what one instance reports on a
+/// session: a neighbor, or a RIB of the router's own that BMP reports as
+/// if a peer had sent it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum BmpPeerId {
-    /// A neighbor of the default instance, by `Peer::ident`.
+    /// A neighbor of the instance, by `Peer::ident`.
     Neighbor(usize),
     /// The Loc-RIB of the default instance (RFC 9069).
     LocRib,
@@ -250,10 +338,15 @@ pub enum BmpEvent {
         time: SystemTime,
         stats: Vec<Stat>,
     },
+    /// The instance that says so is over: the task of a VRF has ended.
+    /// Whatever it announced with [`BmpEvent::PeerUp`] on the session and
+    /// did not take back ended with it.
+    InstanceGone,
 }
 
-/// A target task reporting to the BGP task.
-#[derive(Debug)]
+/// A target task reporting to the BGP task. The default instance passes
+/// the notices about a session on to the VRFs that report to the target.
+#[derive(Debug, Clone)]
 pub enum BmpNotice {
     /// The session to the monitoring station is open and its Initiation is
     /// on its way. `tx` is the queue of this session, and of no other: BGP
@@ -265,7 +358,7 @@ pub enum BmpNotice {
         /// another task, and the old one may still be speaking.
         id: u64,
         session: u64,
-        tx: mpsc::Sender<BmpEvent>,
+        tx: mpsc::Sender<Fed>,
     },
     /// The session is over; its queue is gone.
     Down {
@@ -291,11 +384,11 @@ pub struct StatsDue {
     pub session: u64,
 }
 
-/// The Peer Up of an Established global-instance session, or `None` when
-/// the peer has no record of the two OPENs of the connection the session
-/// runs on. A Peer Up without them cannot be sent, and a session never
-/// reported up is never reported down.
-pub fn peer_up(peer: &Peer) -> Option<bmp_packet::PeerUp> {
+/// The Peer Up of an Established session of the instance `scope` is of,
+/// or `None` when the peer has no record of the two OPENs of the
+/// connection the session runs on. A Peer Up without them cannot be sent,
+/// and a session never reported up is never reported down.
+pub fn peer_up(peer: &Peer, scope: BmpScope) -> Option<bmp_packet::PeerUp> {
     let conn = peer.primary_conn_id?;
     let sent_open = BgpPdu::new(peer.open_log.sent(conn)?).ok()?;
     let received_open = BgpPdu::new(peer.open_log.received(conn)?).ok()?;
@@ -307,12 +400,8 @@ pub fn peer_up(peer: &Peer) -> Option<bmp_packet::PeerUp> {
     let local = peer.param.local_addr;
     let address = remote.map_or(peer.address, |a| a.ip()).to_canonical();
 
-    let mut header = PerPeerHeader::new(
-        PeerType::GlobalInstance,
-        address,
-        peer.remote_as,
-        peer.remote_id,
-    );
+    let mut header = PerPeerHeader::new(scope.peer_type(), address, peer.remote_as, peer.remote_id);
+    header.distinguisher = scope.distinguisher();
     // When the session came up, which is now unless this Peer Up is built
     // for a target configured later.
     let since = peer
@@ -411,10 +500,28 @@ pub fn notification_bytes(packet: &NotificationPacket) -> Bytes {
 
 /// The Peer Down that ends the session `up` announced.
 pub fn peer_down(up: &bmp_packet::PeerUp, cause: DownCause) -> PeerDown {
-    let mut peer = up.peer.clone();
+    down_now(&up.peer, cause.into_reason())
+}
+
+/// The Peer Down for a session that goes on and is no longer reported:
+/// the instance it is of stopped reporting to the target (RFC 7854 §4.9,
+/// reason 5).
+pub fn peer_unmonitored(up: &bmp_packet::PeerUp) -> PeerDown {
+    down_now(&up.peer, PeerDownReason::PeerDeconfigured)
+}
+
+/// The Peer Down for the peer `header` names, of an instance that is
+/// over ([`BmpEvent::InstanceGone`]): the task of its VRF ended and the
+/// connection closed with it, without a NOTIFICATION.
+pub fn peer_down_with_instance(header: &PerPeerHeader) -> PeerDown {
+    let reason = PeerDownReason::LocalNoNotification {
+        fsm_event: FSM_EVENT_MANUAL_STOP,
+    };
+    down_now(header, reason)
+}
+
+fn down_now(header: &PerPeerHeader, reason: PeerDownReason) -> PeerDown {
+    let mut peer = header.clone();
     peer.set_time(SystemTime::now());
-    PeerDown {
-        peer,
-        reason: cause.into_reason(),
-    }
+    PeerDown { peer, reason }
 }

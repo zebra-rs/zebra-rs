@@ -112,6 +112,14 @@ pub struct BgpVrf {
     /// was full; the event loop runs them before its next message. The
     /// per-VRF mirror of the global `Bgp::pending_stops`.
     pub pending_stops: std::collections::BTreeSet<usize>,
+    /// BMP: this VRF's side of the targets it reports to (`bmp target
+    /// <target>` under the VRF). The targets are the default instance's;
+    /// the handles here follow them, told what to follow over
+    /// [`BgpVrfMsg::Bmp`]. Empty, and every tap a no, for a VRF that
+    /// reports to none. How the neighbors are named to a station is
+    /// set where the task is started (`spawn_bgp_vrf`); until then
+    /// nothing names them and nothing is followed.
+    pub bmp: crate::bgp::bmp::Bmp,
     /// Priority lane for session-liveness events (keepalive / hold
     /// timer fires), the per-VRF mirror of the global `Bgp::ptx`.
     /// A CE-side ingest burst backs `rx` up with queued UPDATEs;
@@ -935,6 +943,7 @@ impl BgpVrf {
             tx,
             rx,
             pending_stops: std::collections::BTreeSet::new(),
+            bmp: crate::bgp::bmp::Bmp::of_a_vrf(None),
             ptx,
             prx,
             asn,
@@ -2380,10 +2389,16 @@ impl BgpVrf {
         use super::super::peer::{BgpTop, fsm};
         match msg {
             Message::Event(ident, event) => {
-                let was_established = self
-                    .peers
-                    .get_by_idx(ident)
-                    .is_some_and(|peer| peer.state.is_established());
+                let prev_state = self.peers.get_by_idx(ident).map(|peer| peer.state);
+                let was_established = prev_state.is_some_and(|state| state.is_established());
+                // BMP: should this event end the session, a Peer Down
+                // carries the NOTIFICATION it brought.
+                let bmp_notification = match &event {
+                    super::super::peer::Event::NotifMsg(_, packet) if self.bmp.is_active() => {
+                        Some(crate::bgp::bmp::event::notification_bytes(packet))
+                    }
+                    _ => None,
+                };
                 // Build a fresh `VrfExporter` per call so the
                 // shared `route_update_ipv4` path emits Export to
                 // the global Bgp instance when this VRF's
@@ -2426,6 +2441,16 @@ impl BgpVrf {
                 fsm(&mut top, &mut self.peers, ident, event, None);
                 if !was_established {
                     self.session_established(ident);
+                }
+                // BMP: into Established is a Peer Up, out of it a Peer
+                // Down, as for the default instance.
+                if self.bmp.is_active() {
+                    self.bmp.session_transition(
+                        &mut self.peers,
+                        ident,
+                        prev_state,
+                        bmp_notification,
+                    );
                 }
             }
             Message::Accept(_, _) => {
@@ -3785,6 +3810,12 @@ impl BgpVrf {
         };
         // Capture the peer's policy watches before it leaves the map.
         let watches = self.peer_policy_watches(&addr);
+        // BMP: if its session was reported up, it is reported down. The
+        // connection is about to be closed without a NOTIFICATION.
+        if self.bmp.is_active() {
+            self.bmp
+                .peer_down(peer_idx, crate::bgp::bmp::DownCause::deconfigured());
+        }
         // Withdraw exports (`vrf_export: Some`), NOT `None` as the global
         // `remove_peer_full` uses. The global instance has no VPNv4 export
         // concept, but a per-VRF CE peer's learned routes WERE exported to
@@ -4154,6 +4185,16 @@ impl BgpVrf {
                 // Instance-wide tracing config changed. Purely a
                 // logging switch — nothing to re-run.
                 self.tracing = tracing;
+            }
+            BgpVrfMsg::Bmp(crate::bgp::bmp::BmpVrfMsg::Targets(seeds)) => {
+                // The targets this VRF reports to, as they are now.
+                self.bmp.follow(seeds, &self.peers);
+            }
+            BgpVrfMsg::Bmp(crate::bgp::bmp::BmpVrfMsg::Notice(notice)) => {
+                // A session opened or closed. This VRF has no Loc-RIB
+                // to announce on it, and asks for no round of
+                // Statistics Reports.
+                let _ = self.bmp.notice(notice, &self.tracing, None);
             }
             BgpVrfMsg::MupSegmentCatalog(catalog) => {
                 // The interwork/direct segment associations moved (or this
@@ -8143,5 +8184,257 @@ mod tests {
             bfd_rx.try_recv().is_err(),
             "and no wildcard session in its place"
         );
+    }
+
+    // ---- BMP: the sessions of the VRF's neighbors --------------------------
+
+    /// The route distinguisher 65000:7, as a VPN route carries it.
+    const BMP_RD: [u8; 8] = [0, 0, 0xfd, 0xe8, 0, 0, 0, 7];
+
+    type BmpQueue = mpsc::Receiver<crate::bgp::bmp::event::Fed>;
+
+    /// The address a station is told the CE by: the far end of the
+    /// connection the session runs on. Here that is a listener on the
+    /// loopback, which stands for the CE.
+    fn bmp_ce_end() -> std::net::IpAddr {
+        "127.0.0.1".parse().unwrap()
+    }
+
+    /// A VRF whose neighbors a station is told with the route
+    /// distinguisher 65000:7, and the CE neighbor 10.255.0.2 in it.
+    fn vrf_for_bmp(table_id: u32, name: &str) -> (BgpVrf, std::net::IpAddr) {
+        use crate::bgp::bmp::{Bmp, BmpScope};
+        let (mut vrf, bfd_rx) = vrf_for_bfd(table_id, name);
+        Box::leak(Box::new(bfd_rx));
+        vrf.bmp = Bmp::of_a_vrf(Some(BmpScope::Rd(BMP_RD)));
+        let ce = add_bfd_ce(&mut vrf, "10.255.0.2");
+        (vrf, ce)
+    }
+
+    /// The default instance tells the VRF that it reports to the target
+    /// `c1`, whose session `session` is open. Returns the queue of that
+    /// session.
+    fn vrf_bmp_follows(vrf: &mut BgpVrf, session: u64) -> BmpQueue {
+        use crate::bgp::bmp::{BmpVrfMsg, TargetSeed};
+        let (tx, rx) = mpsc::channel(16);
+        let (seed, ctl_rx) = TargetSeed::without_task("c1", 1, Some((session, tx)));
+        Box::leak(Box::new(ctl_rx));
+        vrf.process_global_msg(BgpVrfMsg::Bmp(BmpVrfMsg::Targets(vec![seed])));
+        rx
+    }
+
+    /// The CE's OPEN and KEEPALIVE arrive as the reader of a connection
+    /// hands them on — the octets of the OPEN first, which is what a
+    /// Peer Up carries — and the session establishes. Returns the
+    /// neighbor's ident, its connection and the octets of its OPEN.
+    fn vrf_ce_establishes(
+        vrf: &mut BgpVrf,
+        ce: std::net::IpAddr,
+    ) -> (usize, crate::bgp::peer::ConnId, bytes::Bytes) {
+        use crate::bgp::peer::{Event, State};
+        use bgp_packet::{BGP_HEADER_LEN, BgpCap, BgpHeader, BgpType, OpenPacket};
+        let peer = vrf.peers.get(&ce).unwrap();
+        let (ident, conn) = (peer.ident, peer.primary_conn_id.unwrap());
+        let open = || {
+            OpenPacket::new(
+                BgpHeader::new(BgpType::Open, BGP_HEADER_LEN + 10),
+                65001,
+                180,
+                &Ipv4Addr::new(2, 2, 2, 2),
+                BgpCap::default(),
+            )
+        };
+        let octets = bytes::BytesMut::from(open()).freeze();
+        vrf.process_msg(Message::Event(
+            ident,
+            Event::BGPOpenRaw(conn, octets.clone()),
+        ));
+        vrf.process_msg(Message::Event(ident, Event::BGPOpen(conn, open())));
+        vrf.process_msg(Message::Event(ident, Event::KeepAliveMsg(conn)));
+        assert_eq!(vrf.peers.get(&ce).unwrap().state, State::Established);
+        (ident, conn, octets)
+    }
+
+    /// The one thing the VRF has put on the queue.
+    fn bmp_fed(rx: &mut BmpQueue) -> crate::bgp::bmp::BmpEvent {
+        let fed = rx.try_recv().expect("the VRF reports");
+        assert!(rx.try_recv().is_err(), "and one thing only");
+        fed.event
+    }
+
+    /// A session of a neighbor of the VRF that reaches Established is a
+    /// Peer Up on the targets the VRF reports to: peer type 1, the VRF's
+    /// route distinguisher, and the two OPENs of the session. One that
+    /// ends is a Peer Down, with the NOTIFICATION the neighbor sent.
+    #[tokio::test]
+    async fn vrf_bmp_reports_a_session_that_begins_and_ends() {
+        use crate::bgp::bmp::{BmpEvent, BmpPeerId};
+        use crate::bgp::peer::Event;
+        use bgp_packet::{NotificationPacket, NotifyCode};
+        use std::sync::atomic::Ordering;
+        let (mut vrf, ce) = vrf_for_bmp(41, "vrf-bmp-a");
+        let mut rx = vrf_bmp_follows(&mut vrf, 1);
+        assert!(vrf.bmp.is_active());
+        assert!(rx.try_recv().is_err(), "no session of a neighbor yet");
+
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.1").await;
+        assert!(rx.try_recv().is_err(), "not established yet");
+        let (ident, conn, theirs) = vrf_ce_establishes(&mut vrf, ce);
+
+        let BmpEvent::PeerUp(up) = bmp_fed(&mut rx) else {
+            panic!("a Peer Up");
+        };
+        assert_eq!(up.id, BmpPeerId::Neighbor(ident));
+        let header = &up.up.peer;
+        assert_eq!(header.peer_type, bmp_packet::PeerType::RdInstance);
+        assert_eq!(header.distinguisher, BMP_RD);
+        assert_eq!(header.address, bmp_ce_end());
+        assert_eq!(header.asn, 65001);
+        assert_eq!(header.bgp_id, Ipv4Addr::new(2, 2, 2, 2));
+        assert_eq!(up.up.received_open.as_bytes(), &theirs[..]);
+        assert_eq!(up.up.sent_open.as_bytes()[18], 1, "the VRF's own OPEN");
+        assert_eq!(vrf.bmp.peers_up().load(Ordering::Relaxed), 1);
+
+        // A KEEPALIVE is nothing to report.
+        vrf.process_msg(Message::Event(ident, Event::KeepAliveMsg(conn)));
+        assert!(rx.try_recv().is_err());
+
+        let cease = NotificationPacket::new(NotifyCode::Cease, 2, vec![1, 2, 3]);
+        vrf.process_msg(Message::Event(ident, Event::NotifMsg(conn, cease)));
+        let BmpEvent::PeerDown { id, down } = bmp_fed(&mut rx) else {
+            panic!("a Peer Down");
+        };
+        assert_eq!(id, BmpPeerId::Neighbor(ident));
+        assert_eq!(down.peer.peer_type, bmp_packet::PeerType::RdInstance);
+        assert_eq!(down.peer.distinguisher, BMP_RD);
+        assert_eq!(down.peer.address, bmp_ce_end());
+        let bmp_packet::PeerDownReason::RemoteNotification(pdu) = &down.reason else {
+            panic!("the neighbor's NOTIFICATION: {:?}", down.reason);
+        };
+        // Length 24, type 3 (NOTIFICATION), Cease, subcode 2, the data.
+        assert_eq!(&pdu.as_bytes()[16..], &[0, 24, 3, 6, 2, 1, 2, 3]);
+        assert_eq!(vrf.bmp.peers_up().load(Ordering::Relaxed), 0);
+    }
+
+    /// A VRF that is told to report while its sessions are up reports
+    /// every one of them; told to stop, it takes each back as no longer
+    /// monitored (reason 5) and keeps no record of them. While it
+    /// reports to nobody, a session is nothing to it.
+    #[tokio::test]
+    async fn vrf_bmp_reports_the_sessions_that_are_up_when_it_is_told_to() {
+        use crate::bgp::bmp::{BmpEvent, BmpVrfMsg};
+        let (mut vrf, ce) = vrf_for_bmp(42, "vrf-bmp-b");
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.1").await;
+        let (ident, _, _) = vrf_ce_establishes(&mut vrf, ce);
+        assert!(!vrf.bmp.is_active());
+        assert!(vrf.bmp.peers.is_empty(), "nobody to report it to");
+
+        let mut rx = vrf_bmp_follows(&mut vrf, 1);
+        let BmpEvent::PeerUp(up) = bmp_fed(&mut rx) else {
+            panic!("a Peer Up");
+        };
+        assert_eq!(up.up.peer.address, bmp_ce_end());
+        assert_eq!(up.up.peer.distinguisher, BMP_RD);
+        assert!(vrf.bmp.peers.contains_key(&ident));
+
+        vrf.process_global_msg(BgpVrfMsg::Bmp(BmpVrfMsg::Targets(Vec::new())));
+        let BmpEvent::PeerDown { down, .. } = rx.try_recv().expect("a Peer Down").event else {
+            panic!("a Peer Down");
+        };
+        assert_eq!(down.reason, bmp_packet::PeerDownReason::PeerDeconfigured);
+        assert_eq!(down.peer.address, bmp_ce_end());
+        // Then the VRF is gone from the session, with nothing left of it
+        // for that to end.
+        assert!(matches!(bmp_fed(&mut rx), BmpEvent::InstanceGone));
+        assert!(!vrf.bmp.is_active());
+        assert!(vrf.bmp.peers.is_empty());
+
+        // Told again: the same session, announced again.
+        let mut rx = vrf_bmp_follows(&mut vrf, 1);
+        assert!(matches!(bmp_fed(&mut rx), BmpEvent::PeerUp(_)));
+    }
+
+    /// A neighbor taken out of the VRF's configuration while its session
+    /// is up is reported down: the router closed the session, without a
+    /// NOTIFICATION.
+    #[tokio::test]
+    async fn vrf_bmp_reports_a_removed_neighbor_down() {
+        use crate::bgp::bmp::BmpEvent;
+        let (mut vrf, ce) = vrf_for_bmp(43, "vrf-bmp-c");
+        let mut rx = vrf_bmp_follows(&mut vrf, 1);
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.1").await;
+        vrf_ce_establishes(&mut vrf, ce);
+        assert!(matches!(bmp_fed(&mut rx), BmpEvent::PeerUp(_)));
+
+        vrf.process_global_msg(BgpVrfMsg::RemovePeer { addr: ce });
+        assert!(vrf.peers.get(&ce).is_none());
+        let BmpEvent::PeerDown { down, .. } = bmp_fed(&mut rx) else {
+            panic!("a Peer Down");
+        };
+        assert_eq!(down.peer.address, bmp_ce_end());
+        assert_eq!(
+            down.reason,
+            bmp_packet::PeerDownReason::LocalNoNotification { fsm_event: 2 }
+        );
+        assert!(vrf.bmp.peers.is_empty());
+    }
+
+    /// What a target's task says about its session reaches the VRF
+    /// through the default instance: a session that closed is no longer
+    /// fed, and one that opens is told every session of the VRF.
+    #[tokio::test]
+    async fn vrf_bmp_is_told_of_the_sessions_of_a_target() {
+        use crate::bgp::bmp::{BmpEvent, BmpNotice, BmpVrfMsg};
+        let (mut vrf, ce) = vrf_for_bmp(44, "vrf-bmp-d");
+        let mut rx = vrf_bmp_follows(&mut vrf, 1);
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.1").await;
+        vrf_ce_establishes(&mut vrf, ce);
+        assert!(matches!(bmp_fed(&mut rx), BmpEvent::PeerUp(_)));
+
+        let down = BmpNotice::Down {
+            target: "c1".to_string(),
+            id: 1,
+            session: 1,
+            reason: "the monitoring station closed the connection".to_string(),
+        };
+        vrf.process_global_msg(BgpVrfMsg::Bmp(BmpVrfMsg::Notice(down)));
+        assert!(!vrf.bmp.targets["c1"].is_up());
+        assert_eq!(vrf.bmp.peers.len(), 1, "the VRF's own session goes on");
+
+        let (tx, mut next) = mpsc::channel(16);
+        let up = BmpNotice::Up {
+            target: "c1".to_string(),
+            id: 1,
+            session: 2,
+            tx,
+        };
+        vrf.process_global_msg(BgpVrfMsg::Bmp(BmpVrfMsg::Notice(up)));
+        assert_eq!(vrf.bmp.targets["c1"].session(), Some(2));
+        let BmpEvent::PeerUp(up) = bmp_fed(&mut next) else {
+            panic!("a Peer Up");
+        };
+        assert_eq!(up.up.peer.address, bmp_ce_end());
+        assert!(rx.try_recv().is_err(), "nothing on the session that closed");
+    }
+
+    /// A VRF with no route distinguisher and no kernel table has nothing
+    /// to tell its neighbors from another VRF's by. It reports to no
+    /// target, even told to.
+    #[tokio::test]
+    async fn vrf_bmp_reports_nothing_of_a_vrf_nothing_names() {
+        let (mut vrf, bfd_rx) = vrf_for_bfd(45, "vrf-bmp-e");
+        Box::leak(Box::new(bfd_rx));
+        assert_eq!(vrf.bmp.scope, None, "until the task is started");
+        let ce = add_bfd_ce(&mut vrf, "10.255.0.2");
+        let mut rx = vrf_bmp_follows(&mut vrf, 1);
+        assert!(!vrf.bmp.is_active());
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.1").await;
+        vrf_ce_establishes(&mut vrf, ce);
+        assert!(rx.try_recv().is_err());
+        assert!(vrf.bmp.peers.is_empty());
+        // Nor is the session put on record, whoever asks for that: there
+        // is no name to make its Peer Up with.
+        assert!(vrf.bmp.collect_peers(&vrf.peers).is_empty());
+        assert!(vrf.bmp.peers.is_empty());
     }
 }
