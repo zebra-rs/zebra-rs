@@ -40,7 +40,7 @@ use prefix_trie::PrefixMap;
 use super::Nexthop;
 use super::RibEntries;
 use super::nexthop::{Label, NexthopUni};
-use super::resolve::entry_resolvable;
+use super::resolve::{ResolveOpt, entry_resolvable, rib_resolve, rib_resolve_v6};
 use super::types::RibType;
 
 /// Cap on recursive resolution depth — also the loop backstop until a
@@ -166,6 +166,30 @@ pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> N
     }
 }
 
+/// The attached next hop `gateway` is reached through, and its
+/// interface, by the `resolution` of `gateway`: what a route whose
+/// gateway is not on a link has to be installed with. A kernel that
+/// gets the far gateway with the resolved interface asks for it on that
+/// link, and only a neighbour that answers for an address it has
+/// elsewhere (Linux does, by default) makes that forward — and none
+/// does past the first hop.
+///
+/// `None` leaves the gateway as it is: it is on a link itself, or it
+/// does not resolve, or only through SRv6 transport, which a plain next
+/// hop cannot carry. Of equal-cost egresses this is the first: one path,
+/// as the interface-only resolution of a nexthop group picks one.
+pub fn attached(gateway: IpAddr, resolution: &NexthopResolution) -> Option<(IpAddr, u32)> {
+    let egress = resolution.nexthops.first()?;
+    // An unspecified address is an interface route (an OSPF stub
+    // network that lost to nothing connected): the gateway is on that
+    // link, as under a connected route.
+    let on_link = egress.addr == gateway || egress.addr.is_unspecified();
+    if on_link || egress.ifindex == 0 || !egress.segs.is_empty() {
+        return None;
+    }
+    Some((egress.addr, egress.ifindex))
+}
+
 /// Append the resolved egress(es) for `target` into `out`. Returns the
 /// metric of the covering route at this level (the IGP cost to reach
 /// the nexthop), or `None` if nothing resolved.
@@ -186,7 +210,10 @@ fn resolve_v4_inner(
         return None;
     }
 
-    let entry = nht_best_entry(entries)?;
+    let entry = nht_best_entry(entries, |gateway| match gateway {
+        IpAddr::V4(g) => rib_resolve(table, g, &ResolveOpt::default()).is_valid() != 0,
+        IpAddr::V6(_) => false,
+    })?;
     // Connected: `target` is directly on-link via this entry.
     if entry.is_connected() {
         if entry.ifindex != 0 {
@@ -227,7 +254,10 @@ fn resolve_v6_inner(
         return None;
     }
 
-    let entry = nht_best_entry(entries)?;
+    let entry = nht_best_entry(entries, |gateway| match gateway {
+        IpAddr::V6(g) => rib_resolve_v6(table, g, &ResolveOpt::default()).is_valid() != 0,
+        IpAddr::V4(_) => false,
+    })?;
     if entry.is_connected() {
         if entry.ifindex != 0 {
             out.extend(accum.egress(IpAddr::V6(target), entry.ifindex));
@@ -252,7 +282,14 @@ fn resolve_v6_inner(
 /// shadows of zebra-installed routes must not hide protocol transport
 /// metadata. Prefer a protocol route, but accept a kernel-only underlay
 /// route (for example an operator-installed VTEP route).
-fn nht_best_entry(entries: &RibEntries) -> Option<&crate::rib::entry::RibEntry> {
+///
+/// `underlay` says whether a gateway still resolves without a plain BGP
+/// route, which is what a nexthop group asks of the gateway it was given
+/// ([`rib_resolve`]).
+fn nht_best_entry(
+    entries: &RibEntries,
+    underlay: impl Fn(IpAddr) -> bool,
+) -> Option<&crate::rib::entry::RibEntry> {
     entries
         .iter()
         .filter(|e| {
@@ -260,9 +297,20 @@ fn nht_best_entry(entries: &RibEntries) -> Option<&crate::rib::entry::RibEntry> 
                 // A plain (eBGP) IP underlay route is usable once its next
                 // hops are resolved onto interfaces. Never recurse through an
                 // unresolved BGP route, which could itself depend on this NHT.
+                //
+                // A next hop the RIB attached (`NexthopUni::attach`) keeps
+                // the interface it was given then, whatever became of the
+                // route it resolved through, so for it the question is
+                // asked of the gateway BGP named. Without that, a BGP
+                // route that covers its own next hop would hold itself
+                // up once the IGP route to that next hop is gone.
                 || (e.is_valid() && e.rtype == RibType::Bgp && {
                     let paths = entry_unis(&e.nexthop);
-                    !paths.is_empty() && paths.iter().all(|u| u.ifindex().is_some_and(|i| i != 0))
+                    !paths.is_empty()
+                        && paths.iter().all(|u| {
+                            u.ifindex().is_some_and(|i| i != 0)
+                                && u.addr_origin.is_none_or(&underlay)
+                        })
                 })
                 || (e.is_valid()
                     && matches!(e.rtype, RibType::Kernel | RibType::Dhcp)
@@ -354,6 +402,18 @@ impl NhtRegistry {
     /// Tracked (vrf, nexthop) pairs (for re-resolution on a RIB change).
     pub fn tracked(&self) -> Vec<(u32, IpAddr)> {
         self.entries.keys().copied().collect()
+    }
+
+    /// [`attached`] for a gateway that is tracked in `vrf_id`, by the
+    /// resolution its watchers were last told. `None` for a gateway
+    /// nobody tracks, whatever it resolves to: a route installed
+    /// through the attached next hop stays there until its owner sends
+    /// it again, and only a watcher hears that the resolution moved or
+    /// is gone. Using what the watchers were told, and not a fresh
+    /// lookup, is what makes every later change of it one they hear of.
+    pub fn attached(&self, vrf_id: u32, gateway: IpAddr) -> Option<(IpAddr, u32)> {
+        let entry = self.entries.get(&(vrf_id, gateway))?;
+        attached(gateway, &entry.resolution)
     }
 }
 
@@ -775,6 +835,180 @@ mod tests {
         assert!(r.reachable);
         assert_eq!(r.nexthops[0].segs, vec![sid.parse::<Ipv6Addr>().unwrap()]);
         assert_eq!(r.nexthops[0].seg_encap, Some(EncapType::HEncap));
+    }
+
+    fn isis_via(addr: &str, ifindex: u32) -> RibEntry {
+        let mut e = RibEntry::new(RibType::Isis);
+        e.valid = true;
+        e.distance = 115;
+        let mut uni = NexthopUni::new(addr.parse().unwrap(), 10, vec![]);
+        uni.ifindex_origin = Some(ifindex);
+        e.nexthop = Nexthop::Uni(uni);
+        e
+    }
+
+    /// A BGP route as the RIB keeps it once its next hop `gateway` was
+    /// attached to `addr` on `ifindex`.
+    fn bgp_attached(gateway: &str, addr: &str, ifindex: u32) -> RibEntry {
+        let mut e = RibEntry::new(RibType::Bgp);
+        e.valid = true;
+        e.distance = 200;
+        let mut uni = NexthopUni::new(gateway.parse().unwrap(), 0, vec![]);
+        uni.attach(addr.parse().unwrap(), ifindex);
+        e.nexthop = Nexthop::Uni(uni);
+        e
+    }
+
+    /// [`attached`] by a fresh resolution of `gateway` in `t`.
+    fn attached_in(t: &PrefixMap<Ipv4Net, RibEntries>, gateway: &str) -> Option<(IpAddr, u32)> {
+        let gateway: Ipv4Addr = gateway.parse().unwrap();
+        attached(IpAddr::V4(gateway), &resolve_v4(t, gateway))
+    }
+
+    #[test]
+    fn attached_is_the_next_hop_of_the_covering_route() {
+        // The loopback of a router two hops away, as an IGP has it.
+        let t = table_rows(vec![
+            ("192.168.3.3/32", isis_via("10.0.12.2", 7)),
+            ("10.0.12.0/30", connected(7)),
+        ]);
+        assert_eq!(
+            attached_in(&t, "192.168.3.3"),
+            Some(("10.0.12.2".parse().unwrap(), 7))
+        );
+    }
+
+    #[test]
+    fn attached_follows_a_chain_to_the_link() {
+        // 1.1.1.1/32 -> 10.0.0.8 -> 172.16.0.2 (connected eth7).
+        let t = table_rows(vec![
+            (
+                "1.1.1.1/32",
+                static_via("10.0.0.8".parse().unwrap(), vec![]),
+            ),
+            (
+                "10.0.0.0/24",
+                static_via("172.16.0.2".parse().unwrap(), vec![]),
+            ),
+            ("172.16.0.0/24", connected(7)),
+        ]);
+        assert_eq!(
+            attached_in(&t, "1.1.1.1"),
+            Some(("172.16.0.2".parse().unwrap(), 7))
+        );
+    }
+
+    #[test]
+    fn attached_leaves_a_gateway_on_a_link_alone() {
+        let t = table_rows(vec![("10.0.12.0/30", connected(7))]);
+        assert_eq!(attached_in(&t, "10.0.12.2"), None);
+        // An interface route of a protocol says the same of its prefix.
+        let t = table_rows(vec![("10.0.12.0/30", isis_via("0.0.0.0", 7))]);
+        assert_eq!(attached_in(&t, "10.0.12.2"), None);
+    }
+
+    #[test]
+    fn attached_leaves_what_does_not_resolve_alone() {
+        let t = table_rows(vec![("10.0.12.0/30", connected(7))]);
+        assert_eq!(attached_in(&t, "192.168.3.3"), None);
+    }
+
+    #[test]
+    fn attached_ignores_the_labels_of_the_covering_route() {
+        // The gateway moves to the attached next hop; the label that
+        // reaches it over MPLS is not this next hop's to push.
+        let t = table_rows(vec![(
+            "192.168.3.3/32",
+            isis_mpls_via("10.0.12.2".parse().unwrap(), 16003, 7),
+        )]);
+        assert_eq!(
+            attached_in(&t, "192.168.3.3"),
+            Some(("10.0.12.2".parse().unwrap(), 7))
+        );
+    }
+
+    #[test]
+    fn attached_refuses_srv6_transport() {
+        // Covered by a BGP-over-SRv6 route: reached through the
+        // encapsulation, which a plain next hop does not carry.
+        let sid = "fcbb:bbbb:3:40::";
+        let t = table6(vec![("2001:db8:200::/64", bgp_srv6_via(sid, Some(2)))]);
+        let gateway: Ipv6Addr = "2001:db8:200::1".parse().unwrap();
+        let resolution = resolve_v6(&t, gateway);
+        assert!(resolution.reachable);
+        assert_eq!(attached(IpAddr::V6(gateway), &resolution), None);
+    }
+
+    #[test]
+    fn attached_v6_is_the_link_local_of_the_covering_route() {
+        let mut e = RibEntry::new(RibType::Isis);
+        e.valid = true;
+        let mut uni = NexthopUni::new("fe80::2".parse().unwrap(), 10, vec![]);
+        uni.ifindex_origin = Some(7);
+        e.nexthop = Nexthop::Uni(uni);
+        let t = table6(vec![("2001:db8::3/128", e)]);
+        let gateway: Ipv6Addr = "2001:db8::3".parse().unwrap();
+        assert_eq!(
+            attached(IpAddr::V6(gateway), &resolve_v6(&t, gateway)),
+            Some(("fe80::2".parse().unwrap(), 7))
+        );
+    }
+
+    #[test]
+    fn an_attached_bgp_route_resolves_while_its_gateway_does() {
+        // 172.20.0.0/16 is a BGP route through 192.168.3.3, which IS-IS
+        // reaches: another next hop under it resolves through it, to
+        // the attached next hop it forwards to.
+        let t = table_rows(vec![
+            ("172.20.0.0/16", bgp_attached("192.168.3.3", "10.0.12.2", 7)),
+            ("192.168.3.3/32", isis_via("10.0.12.2", 7)),
+        ]);
+        let r = resolve_v4(&t, "172.20.0.1".parse().unwrap());
+        assert!(r.reachable);
+        assert_eq!(r.nexthops[0].addr, "10.0.12.2".parse::<IpAddr>().unwrap());
+        assert_eq!(r.nexthops[0].ifindex, 7);
+    }
+
+    #[test]
+    fn an_attached_bgp_route_does_not_hold_itself_up() {
+        // The BGP route covers its own next hop. With the IS-IS host
+        // route there, the next hop resolves through that.
+        let mut t = table_rows(vec![
+            (
+                "192.168.3.0/24",
+                bgp_attached("192.168.3.3", "10.0.12.2", 7),
+            ),
+            ("192.168.3.3/32", isis_via("10.0.12.2", 7)),
+        ]);
+        assert!(resolve_v4(&t, "192.168.3.3".parse().unwrap()).reachable);
+        // Without it the longest match is the BGP route itself, which
+        // still has the interface it was attached to. That is no
+        // resolution: BGP has to hear that the next hop is gone.
+        t.remove(&"192.168.3.3/32".parse().unwrap());
+        assert!(!resolve_v4(&t, "192.168.3.3".parse().unwrap()).reachable);
+        assert_eq!(attached_in(&t, "192.168.3.3"), None);
+    }
+
+    #[test]
+    fn the_registry_attaches_only_what_is_tracked_by_what_was_told() {
+        let t = table_rows(vec![("192.168.3.3/32", isis_via("10.0.12.2", 7))]);
+        let gateway: IpAddr = "192.168.3.3".parse().unwrap();
+        let mut reg = NhtRegistry::default();
+        // Nobody tracks it: left alone, though it resolves.
+        assert_eq!(reg.attached(0, gateway), None);
+
+        // Tracked, and its watcher not told anything yet.
+        reg.register("bgp".into(), 0, gateway);
+        assert_eq!(reg.attached(0, gateway), None);
+
+        // Told: that resolution is the one used, in its table only.
+        reg.entries.get_mut(&(0, gateway)).unwrap().resolution =
+            resolve_v4(&t, "192.168.3.3".parse().unwrap());
+        assert_eq!(
+            reg.attached(0, gateway),
+            Some(("10.0.12.2".parse().unwrap(), 7))
+        );
+        assert_eq!(reg.attached(7, gateway), None);
     }
 
     #[test]

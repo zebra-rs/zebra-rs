@@ -1,0 +1,69 @@
+# r1: the router under test. Its only way to 10.99.3.0/24 and
+# 2001:db8:99::/64 is the iBGP route of r3, whose next hop is the loopback
+# of r3, two hops away. IS-IS reaches that loopback through r2 (metric 10)
+# and, when that path is made worse or goes down, through r4 (metric 100).
+interface:
+- if-name: lo
+  ipv4:
+    address: 192.168.3.1/32
+  ipv6:
+    address: 2001:db8:3::1/128
+- if-name: to-r2
+  ipv4:
+    address: 10.0.12.1/30
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: to-r4
+  ipv4:
+    address: 10.0.14.1/30
+  ipv6:
+    address: 2001:db8:14::1/64
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: to-r2
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+      metric: 10
+    - if-name: to-r4
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+      metric: 100
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.3.1
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.3.3
+      remote-as: 65000
+      update-source: 192.168.3.1
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    - remote-address: 2001:db8:3::3
+      remote-as: 65000
+      update-source: 2001:db8:3::1
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true

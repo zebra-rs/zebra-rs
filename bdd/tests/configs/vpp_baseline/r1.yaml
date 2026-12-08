@@ -1,0 +1,71 @@
+# r1: the three protocols over the linux-cp taps of its VPP. The same as
+# bdd/vpp-lab/r1.yaml, the lab this feature was distilled from.
+#
+# - IS-IS and OSPFv2 on e0, both carrying loop0.
+# - iBGP between the loop0 addresses, carrying the IPv4 subnet of the host.
+#   Its routes install through the neighbour on e0 that reaches the far
+#   loop0: see "Findings" in bdd/vpp-lab/README.md.
+# - IS-IS carries the IPv6 subnet of the host.
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.1/32
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: e0
+  ipv4:
+    address: 10.0.12.1/30
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: e1
+  ipv4:
+    address: 10.0.1.1/24
+  ipv6:
+    address: 2001:db8:1::1/64
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: e1
+      ipv6:
+        enabled: true
+  ospf:
+    router-id: 192.168.1.1
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: loop0
+        enabled: true
+      - if-name: e0
+        enabled: true
+        network-type: point-to-point
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.1
+    neighbor:
+    - remote-address: 192.168.1.2
+      remote-as: 65000
+      update-source: 192.168.1.1
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.0.1.0/24

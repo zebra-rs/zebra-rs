@@ -1,0 +1,56 @@
+# r4: the long way from r1 to r3. As r2: no BGP, static routes to the
+# destination.
+interface:
+- if-name: lo
+  ipv4:
+    address: 192.168.3.4/32
+  ipv6:
+    address: 2001:db8:3::4/128
+- if-name: to-r1
+  ipv4:
+    address: 10.0.14.2/30
+  ipv6:
+    address: 2001:db8:14::2/64
+- if-name: to-r3
+  ipv4:
+    address: 10.0.34.2/30
+  ipv6:
+    address: 2001:db8:34::2/64
+router:
+  isis:
+    net: 49.0000.0000.0000.0004.00
+    hostname: r4
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: to-r1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+      metric: 100
+    - if-name: to-r3
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+      metric: 100
+  static:
+    ipv4:
+      route:
+      - prefix: 10.99.3.0/24
+        nexthop:
+        - address: 10.0.34.1
+    ipv6:
+      route:
+      - prefix: 2001:db8:99::/64
+        nexthop:
+        - address: 2001:db8:34::1

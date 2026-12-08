@@ -30,9 +30,12 @@ pub struct NexthopUni {
     /// `None` means "not resolved yet" or "no covering route found."
     pub ifindex_resolved: Option<u32>,
 
-    /// Configured gateway for static routes that recurse through the
-    /// RIB (NHT). `addr` carries the resolved forwarding target after
-    /// lookup; show output prefers this field when set.
+    /// The gateway the source named, when the RIB resolved it to
+    /// another forwarding target: the configured gateway of a static
+    /// route that recurses through the RIB (NHT), or the next hop of a
+    /// BGP path that is not on a link ([`Self::attach`]). `addr` carries
+    /// the resolved forwarding target after lookup; show output prefers
+    /// this field when set.
     pub addr_origin: Option<IpAddr>,
 
     pub valid: bool,
@@ -84,6 +87,31 @@ impl NexthopUni {
     /// otherwise the forwarding address used for FIB install.
     pub fn display_addr(&self) -> IpAddr {
         self.addr_origin.unwrap_or(self.addr)
+    }
+
+    /// Whether the RIB may point this next hop at the attached next hop
+    /// its gateway resolves to. Not when the source named the interface
+    /// or the gateway was resolved already, and not when the gateway is
+    /// the end of a tunnel (SRv6, VXLAN) and not a neighbour to resolve.
+    pub fn attachable(&self) -> bool {
+        self.ifindex_origin.is_none()
+            && self.addr_origin.is_none()
+            && self.segs.is_empty()
+            && self.seg6local_action.is_none()
+            && self.vxlan.is_none()
+            && !self.addr.is_unspecified()
+    }
+
+    /// Forward through the attached next hop `addr` on `ifindex`, and
+    /// keep the gateway the source named for show output. Labels stay
+    /// as the source gave them: the transport that reaches the gateway
+    /// is not inherited here, as it is for a static route
+    /// (`rib::static::resolve`).
+    pub fn attach(&mut self, addr: IpAddr, ifindex: u32) {
+        self.addr_origin = Some(self.addr);
+        self.addr = addr;
+        self.ifindex_origin = Some(ifindex);
+        self.ifindex_resolved = None;
     }
 }
 

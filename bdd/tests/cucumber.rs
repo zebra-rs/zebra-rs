@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use bdd::{feature_tag, netns};
+use bdd::{feature_tag, netns, toolchain, vpp};
 use cucumber::tag::Ext as _;
 use cucumber::writer::Stats as _;
 use cucumber::{World as CucumberWorld, WriterExt, cli, given, then, when, writer};
@@ -149,6 +149,19 @@ async fn clean_test_environment(world: &mut World) {
         .lock()
         .unwrap()
         .insert(world.feature_tag.clone());
+    // The same for a VPP of this feature (`bdd::vpp`), which has no pid
+    // file in /tmp: it is known by its command line, which names its
+    // runtime directory, which is named after its namespace.
+    let vpp_running: Vec<(u32, String)> = vpp::processes(&ns_prefix)
+        .into_iter()
+        .filter(|(_, ns)| !owned_by_sibling(ns, &siblings))
+        .collect();
+    if first_clean_in_process && let Some((pid, ns)) = vpp_running.first() {
+        panic!(
+            "another run of feature {} is in progress (VPP pid {} is running in namespace {}); refusing to clobber its resources",
+            world.feature_tag, pid, ns
+        );
+    }
     if let Ok(pidfiles) = netns::list_pidfiles(Path::new("/tmp"), &pid_prefix).await {
         let pidfiles: Vec<PathBuf> = pidfiles
             .into_iter()
@@ -169,6 +182,30 @@ async fn clean_test_environment(world: &mut World) {
         // remove. kill_pidfile tolerates missing process / file.
         for path in pidfiles {
             let _ = netns::kill_pidfile(&path).await;
+        }
+    }
+
+    // 1b. Stop this feature's VPPs and remove what each kept outside its
+    // namespace: the runtime directory under /run and the shared-memory
+    // files in /dev/shm. Before the namespaces go: a namespace deleted
+    // under a running VPP lives on, unnamed, for as long as the VPP does.
+    // A directory can be there without a process (a VPP that crashed) and
+    // a process without a directory (one removed by hand), hence both.
+    let mut vpp_stale: Vec<String> = vpp::instances(&ns_prefix);
+    vpp_stale.extend(vpp_running.into_iter().map(|(_, ns)| ns));
+    vpp_stale.sort();
+    vpp_stale.dedup();
+    for ns in vpp_stale {
+        if owned_by_sibling(&ns, &siblings) {
+            continue;
+        }
+        if let Err(e) = vpp::stop(&ns).await {
+            println!("  stale VPP of namespace {ns}: {e:#}");
+        }
+    }
+    for shm in vpp::shm_files(&ns_prefix) {
+        if !owned_by_sibling(&shm, &siblings) {
+            let _ = vpp::remove_shm_file(&shm).await;
         }
     }
 
@@ -4518,6 +4555,238 @@ async fn kernel_route_eventually_gone(world: &mut World, prefix: String, namespa
     );
 }
 
+// ── fd.io VPP as the data plane of a router namespace (`bdd::vpp`) ──────
+//
+// A router is a namespace with one VPP, the linux-cp taps of its
+// interfaces and one zebra-rs. The steps below make the VPP and its
+// interfaces; every step that names an interface of the router names the
+// TAP, which is what zebra-rs's config and the other steps (`I make
+// namespace … interface … down`, `ping from …`) see. The VPP-side names
+// are fixed by the order of creation, per router: the first memif link is
+// `memif1/0`, the first tap to a host `tap1`, the first loopback `loop0`.
+
+/// Where the standard output and error of the VPP of `scoped` are kept:
+/// beside the daemon log of its namespace, and like it after the run.
+fn vpp_output(scoped: &str) -> PathBuf {
+    PathBuf::from(format!("logs/{scoped}.vpp.log"))
+}
+
+/// Start one VPP inside an existing namespace and wait until it answers on
+/// its CLI socket. Create the namespaces it will be linked to first: a tap
+/// to a host needs the host's namespace.
+///
+/// Fails at once, naming `ZEBRA_VPP_BIN`, when there is no VPP to start.
+#[when(expr = "I start VPP in namespace {string}")]
+async fn start_vpp(world: &mut World, namespace: String) {
+    let scoped = world.ns(&namespace);
+    let output = vpp_output(&scoped);
+    let pid = vpp::start(&scoped, &output)
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    println!(
+        "✓ VPP started in namespace {} (pid {}, runtime directory {}, output in {})",
+        scoped,
+        pid,
+        vpp::runtime_dir(&scoped),
+        output.display()
+    );
+}
+
+/// Stop the VPP of a namespace and remove its runtime directory and
+/// shared-memory files. Before `I delete namespace`: deleting a namespace
+/// does not end the VPP in it. A namespace without a VPP is not an error,
+/// so that a teardown runs through after a setup that failed half-way.
+#[when(expr = "I stop VPP in namespace {string}")]
+async fn stop_vpp(world: &mut World, namespace: String) {
+    let scoped = world.ns(&namespace);
+    if keep_topology() {
+        println!("⏭  BDD_KEEP set — leaving VPP running in namespace {scoped}");
+        return;
+    }
+    vpp::stop(&scoped)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to stop VPP in namespace {scoped}: {e:#}"));
+    println!("✓ VPP stopped in namespace {scoped}");
+}
+
+/// Assert the VPP of a namespace is running. The opening step of a
+/// scenario that needs it: a debug VPP that hit an assertion is gone, and
+/// without this the scenario finds out from a ping that times out. It is
+/// also what ends every scenario at once, with the reason, when there was
+/// no VPP to start in the first place. Stacked on all three keywords, as
+/// the other utility steps are.
+#[given(expr = "VPP is running in namespace {string}")]
+#[when(expr = "VPP is running in namespace {string}")]
+#[then(expr = "VPP is running in namespace {string}")]
+async fn vpp_is_running(world: &mut World, namespace: String) {
+    let scoped = world.ns(&namespace);
+    if let Err(why) = toolchain::vpp().check() {
+        panic!("{why}");
+    }
+    match vpp::pids(&scoped).first() {
+        Some(pid) => println!("✓ VPP is running in namespace {scoped} (pid {pid})"),
+        None => panic!(
+            "no VPP is running in namespace {scoped}; {}",
+            vpp::tail(&vpp_output(&scoped), 20)
+        ),
+    }
+}
+
+/// Connect two VPP routers with a memif link. Each interface name is the
+/// linux-cp tap the router's end gets, in the router's namespace; both taps
+/// are brought up. The first namespace's VPP is the memif master.
+#[when(
+    expr = "I connect VPP in namespace {string} interface {string} to VPP in namespace {string} interface {string} with memif"
+)]
+async fn connect_vpp_memif(
+    world: &mut World,
+    ns_a: String,
+    iface_a: String,
+    ns_b: String,
+    iface_b: String,
+) {
+    let a = world.ns(&ns_a);
+    let b = world.ns(&ns_b);
+    let (phy_a, phy_b) = vpp::connect_memif(&a, &iface_a, &b, &iface_b)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to connect {a} and {b} with memif: {e:#}"));
+    println!("✓ Linked {a}:{iface_a} ({phy_a}) <-> {b}:{iface_b} ({phy_b}) with memif");
+}
+
+/// Connect a VPP router to a plain namespace with a tap: the first
+/// interface is the linux-cp tap in the router's namespace, the second the
+/// tap's kernel end in the host's namespace. Both are brought up; the
+/// host's addresses and routes are for `I add address …` / `I add route …`.
+#[when(
+    expr = "I connect VPP in namespace {string} interface {string} to namespace {string} interface {string} with a tap"
+)]
+async fn connect_vpp_host(
+    world: &mut World,
+    namespace: String,
+    iface: String,
+    host_namespace: String,
+    host_iface: String,
+) {
+    let scoped = world.ns(&namespace);
+    let host = world.ns(&host_namespace);
+    let phy = vpp::connect_host(&scoped, &iface, &host, &host_iface)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to connect {scoped} to {host} with a tap: {e:#}"));
+    println!("✓ Linked {scoped}:{iface} ({phy}) <-> {host}:{host_iface} with a tap");
+}
+
+/// Create a loopback in the VPP of a namespace. The name is its linux-cp
+/// tap, which is brought up.
+#[when(expr = "I create VPP loopback {string} in namespace {string}")]
+async fn create_vpp_loopback(world: &mut World, iface: String, namespace: String) {
+    let scoped = world.ns(&namespace);
+    let phy = vpp::create_loopback(&scoped, &iface)
+        .await
+        .unwrap_or_else(|e| panic!("Failed to create a VPP loopback in {scoped}: {e:#}"));
+    println!("✓ Created VPP loopback {phy} with tap {iface} in namespace {scoped}");
+}
+
+/// Run a VPP CLI command for its effect (`lcp osi-proto enable 0x83`,
+/// `trace add memif-input 50`). `vppctl` exits 0 whatever VPP made of the
+/// command, so a refusal is read from the text (`vpp::refusal`): type the
+/// command in full.
+#[given(expr = "I run VPP command {string} in namespace {string}")]
+#[when(expr = "I run VPP command {string} in namespace {string}")]
+async fn run_vpp_command(world: &mut World, command: String, namespace: String) {
+    let scoped = world.ns(&namespace);
+    let output = vpp::ctl(&scoped, &command)
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    if let Some(said) = vpp::refusal(&command, &output) {
+        panic!("VPP in namespace {scoped} refused '{command}': {said}");
+    }
+    println!("✓ Ran VPP command '{command}' in namespace {scoped}");
+}
+
+/// VPP sibling of `show command … should contain`: run a CLI command on
+/// the VPP of a namespace, once, and assert on what it printed.
+#[then(expr = "VPP command {string} in namespace {string} should contain {string}")]
+async fn vpp_command_contains(
+    world: &mut World,
+    command: String,
+    namespace: String,
+    needle: String,
+) {
+    let scoped = world.ns(&namespace);
+    let output = vpp::ctl(&scoped, &command)
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert!(
+        output.contains(&needle),
+        "VPP '{}' in namespace {} did not contain '{}'\nfull output:\n{}",
+        command,
+        scoped,
+        needle,
+        output,
+    );
+    println!("✓ VPP '{command}' in namespace {scoped} contains '{needle}'");
+}
+
+/// Poll a VPP CLI command until what it prints contains the needle
+/// (`want = true`) or no longer does. Returns whether it came to, and the
+/// last output. 60 attempts a second apart, the budget of the `show
+/// command … should eventually` steps: what is waited for is mostly
+/// zebra-rs converging, with linux-nl's mirroring after it.
+async fn poll_vpp_command(scoped: &str, command: &str, needle: &str, want: bool) -> (bool, String) {
+    const ATTEMPTS: u32 = 60;
+    let mut last_output = String::new();
+    for i in 0..ATTEMPTS {
+        last_output = vpp::ctl(scoped, command)
+            .await
+            .unwrap_or_else(|e| panic!("{e:#}"));
+        if last_output.contains(needle) == want {
+            return (true, last_output);
+        }
+        if i + 1 < ATTEMPTS {
+            tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+        }
+    }
+    (false, last_output)
+}
+
+/// Polling sibling of `VPP command … should contain`, for what reaches VPP
+/// through linux-nl after the kernel has it: an address, a route, link
+/// state.
+#[then(expr = "VPP command {string} in namespace {string} should eventually contain {string}")]
+async fn vpp_command_eventually_contains(
+    world: &mut World,
+    command: String,
+    namespace: String,
+    needle: String,
+) {
+    let scoped = world.ns(&namespace);
+    let (found, last_output) = poll_vpp_command(&scoped, &command, &needle, true).await;
+    assert!(
+        found,
+        "VPP '{}' in namespace {} did not come to contain '{}'\nlast output:\n{}",
+        command, scoped, needle, last_output
+    );
+    println!("✓ VPP '{command}' in namespace {scoped} eventually contains '{needle}'");
+}
+
+/// Negative polling sibling: until the needle is gone from the output.
+#[then(expr = "VPP command {string} in namespace {string} should eventually not contain {string}")]
+async fn vpp_command_eventually_not_contains(
+    world: &mut World,
+    command: String,
+    namespace: String,
+    needle: String,
+) {
+    let scoped = world.ns(&namespace);
+    let (gone, last_output) = poll_vpp_command(&scoped, &command, &needle, false).await;
+    assert!(
+        gone,
+        "VPP '{}' in namespace {} still contained '{}'\nlast output:\n{}",
+        command, scoped, needle, last_output
+    );
+    println!("✓ VPP '{command}' in namespace {scoped} no longer contains '{needle}'");
+}
+
 #[then("the test environment should be clean")]
 async fn verify_clean_environment(world: &mut World) {
     if keep_topology() {
@@ -4566,6 +4835,39 @@ async fn verify_clean_environment(world: &mut World) {
         leftover_pid.is_empty(),
         "PID files still exist: {:?}",
         leftover_pid
+    );
+
+    // What a VPP of this feature has outside its namespace (`bdd::vpp`):
+    // the process itself, which deleting its namespace does not end, its
+    // runtime directory, and its shared-memory files.
+    let leftover_vpp: Vec<(u32, String)> = vpp::processes(&ns_prefix)
+        .into_iter()
+        .filter(|(_, ns)| !owned_by_sibling(ns, &siblings))
+        .collect();
+    assert!(
+        leftover_vpp.is_empty(),
+        "VPP processes still running (pid, namespace): {:?}",
+        leftover_vpp
+    );
+    let leftover_vpp_dirs: Vec<String> = vpp::instances(&ns_prefix)
+        .into_iter()
+        .filter(|ns| !owned_by_sibling(ns, &siblings))
+        .map(|ns| vpp::runtime_dir(&ns))
+        .collect();
+    assert!(
+        leftover_vpp_dirs.is_empty(),
+        "VPP runtime directories still exist: {:?}",
+        leftover_vpp_dirs
+    );
+    let leftover_vpp_shm: Vec<String> = vpp::shm_files(&ns_prefix)
+        .into_iter()
+        .filter(|shm| !owned_by_sibling(shm, &siblings))
+        .map(|shm| format!("/dev/shm/{}{}", vpp::SHM_PREFIX, shm))
+        .collect();
+    assert!(
+        leftover_vpp_shm.is_empty(),
+        "VPP shared-memory files still exist: {:?}",
+        leftover_vpp_shm
     );
 
     println!("✓ Test environment is clean");

@@ -119,6 +119,40 @@ When an interface moves into or out of the VRF, the choice is made
 again. A name a neighbor inherits from a neighbor-group is read the same
 way, by each member in its own VRF.
 
+## Routes of a session between loopbacks
+
+The next hop of a route learned over such a session is the neighbor's
+loopback, which is on no link of this router. zebra-rs installs the
+route through the attached next hop that reaches the loopback, and
+installs it again when the IGP moves to another one. `show ip route`
+names both, the way it does for a
+[recursive static route](ch-01-02-recursive-static-route.md):
+
+```
+B  *> 10.99.3.0/24 [200/0] via 192.168.3.3 (recursive), 00:00:12
+                           via 10.0.12.2, a1
+```
+
+The kernel gets the second line:
+
+```
+$ ip route show 10.99.3.0/24
+10.99.3.0/24 nhid 4 via 10.0.12.2 dev a1 proto bgp onlink
+```
+
+`show bgp` goes on showing the next hop the neighbor sent. A next hop
+that is on a link, as on a single-hop eBGP session, is installed as it
+is.
+
+Two things are not done for these routes:
+
+- In a VRF, and for a next hop set by a `table-map`, a route whose next
+  hop is not on a link is installed with that next hop and the interface
+  it resolves to, which forwards only when the neighbor on that
+  interface answers for the address.
+- The MPLS labels of the IGP route to the loopback are not pushed. A
+  recursive static route does inherit them.
+
 ## Limits
 
 - An interface name is not applied to a neighbor reached over an IPv6
