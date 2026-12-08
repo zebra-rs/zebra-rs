@@ -843,4 +843,57 @@ mod tests {
         assert!(no_selected_changed(&shard) && no_candidate_changed(&shard));
         assert!(shard.v4vpn[&red].4.is_empty() && shard.v4vpn[&red].5.is_empty());
     }
+
+    /// Each way the shard has into a VPN table says by itself that the
+    /// table was written: a path taken out and a selection run again
+    /// are not always behind a path put in. And each makes the table
+    /// that is not there yet one that notes.
+    #[test]
+    fn every_way_into_a_vpn_table_says_it_was_written() {
+        let mut shard = BgpShard::default();
+        watch(&mut shard, BmpFamily::VpnV4, true, true);
+        watch(&mut shard, BmpFamily::VpnV6, true, true);
+        let (red, blue, green) = (rd("65000:1"), rd("65000:2"), rd("65000:3"));
+        let prefix = net("10.0.0.0/24");
+        let prefix6: Ipv6Net = "2001:db8::/48".parse().unwrap();
+        // What was noted is taken, and told to nobody.
+        let forget = |shard: &mut BgpShard| {
+            for family in [BmpFamily::VpnV4, BmpFamily::VpnV6] {
+                selected_changes(shard, family, false, |_, _| {});
+                candidate_changes(shard, family, false, |_, _, _, _| {});
+            }
+            assert!(no_selected_changed(shard) && no_candidate_changed(shard));
+        };
+
+        shard.update(Some(red), prefix, path(0));
+        shard.update_v6vpn(red, prefix6, path(0));
+        forget(&mut shard);
+
+        // A path is taken out, and nothing else is done.
+        shard.remove(Some(red), prefix, 0, 1);
+        assert_eq!(shard.bmp_vpn4.touched_candidates, BTreeSet::from([red]));
+        assert!(shard.bmp_vpn6.touched_candidates.is_empty());
+        shard.remove_v6vpn(red, prefix6, 0, 1);
+        assert_eq!(shard.bmp_vpn6.touched_candidates, BTreeSet::from([red]));
+        forget(&mut shard);
+
+        // The selection is run again, and nothing else is done.
+        shard.select_best_path_vpn(&red, prefix);
+        assert_eq!(shard.bmp_vpn4.touched_selected, BTreeSet::from([red]));
+        assert!(shard.bmp_vpn6.touched_selected.is_empty());
+        shard.select_best_path_vpn_v6(&red, prefix6);
+        assert_eq!(shard.bmp_vpn6.touched_selected, BTreeSet::from([red]));
+        forget(&mut shard);
+
+        // A table that either is the first to ask for.
+        shard.remove(Some(blue), prefix, 0, 1);
+        shard.select_best_path_vpn(&green, prefix);
+        shard.remove_v6vpn(blue, prefix6, 0, 1);
+        shard.select_best_path_vpn_v6(&green, prefix6);
+        for made in [blue, green] {
+            let (table, table6) = (&shard.v4vpn[&made], &shard.v6vpn[&made]);
+            assert!(table.4.is_enabled() && table.5.is_recording(), "{made}");
+            assert!(table6.4.is_enabled() && table6.5.is_recording(), "{made}");
+        }
+    }
 }
