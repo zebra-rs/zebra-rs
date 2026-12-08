@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ipnet::Ipv4Net;
 use isis_packet::*;
 
-use crate::isis_database_trace;
+use crate::{isis_database_trace, isis_event_trace};
 
 use crate::context::Timer;
 use crate::isis::{
@@ -806,28 +806,117 @@ pub(super) fn rebuild_reach_v4(top: &mut IsisTop, level: Level) {
     }
 }
 
+/// The purge of an LSP whose lifetime ran out here: its header, with no
+/// lifetime left and the sequence number it had, and this router named
+/// as the one that purges it (RFC 6232).
+fn purge_of_expired(lsp: &IsisLsp, own_sys_id: IsisSysId) -> IsisLsp {
+    IsisLsp {
+        lsp_id: lsp.lsp_id,
+        seq_number: lsp.seq_number,
+        hold_time: 0,
+        types: lsp.types,
+        tlvs: vec![IsisTlv::PurgeOrigId(IsisTlvPurgeOrigId {
+            originator: own_sys_id,
+            received_from: None,
+        })],
+        ..Default::default()
+    }
+}
+
+/// The timer of an entry ran out (ISO 10589 7.3.16.4).
+///
+/// For a purge, that is the end of the minute it is kept, and the entry
+/// goes.
+///
+/// For any other LSP it is the end of its lifetime: its source sent no
+/// newer version in time, and what the LSP says holds no longer. The LSP
+/// becomes its purge, the header with no lifetime left. The purge is
+/// sent on every circuit and kept for `ZERO_AGE_LIFETIME`, at the end
+/// of which the entry comes here again and goes. Nothing is routed by
+/// the LSP from now on: the route computation is scheduled.
+///
+/// The LSP used to be dropped here with nothing else done. No neighbour
+/// heard of it, and no route was computed again: the routes the LSP had
+/// given stayed, to a router no database held an LSP of, until
+/// something else caused a computation.
+pub fn expire_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
+    let Some(lsa) = top.lsdb.get(&level).get(&key) else {
+        return;
+    };
+    // The timer of a version replaced while its message was on its way.
+    // The version held now has a timer of its own, with time left on it.
+    if lsa
+        .hold_timer
+        .as_ref()
+        .is_some_and(|timer| !timer.remaining().is_zero())
+    {
+        return;
+    }
+    if lsa.lsp.hold_time == 0 {
+        remove_lsp(top, level, key);
+        return;
+    }
+    isis_event_trace!(
+        top.tracing,
+        LspPurge,
+        &level,
+        "The lifetime of LSP {} ran out, purging it",
+        key
+    );
+
+    let mut purge = purge_of_expired(&lsa.lsp, top.config.net.sys_id());
+    let auth_cfg = crate::isis::lsp::level_auth_cfg(top.config, level).clone();
+    let resolved = crate::isis::auth::resolve_send(&auth_cfg, top.key_chains, chrono::Utc::now());
+    let bytes = lsp_emit(&mut purge, level, resolved.as_ref()).to_vec();
+    let timer = hold_timer(top.tx, level, key, ZERO_AGE_LIFETIME);
+    if let Some(lsa) = top.lsdb.get_mut(&level).map.get_mut(&key) {
+        lsa.lsp = purge;
+        lsa.bytes = bytes;
+        lsa.hold_timer = Some(timer);
+    }
+    lsp_flood(top, level, &key);
+
+    // A pseudonode LSP is read by the route computation alone.
+    if !key.is_pseudo() {
+        reread_sys_state(top, level, &key.sys_id());
+    }
+    spf_schedule_top(top, level);
+}
+
+/// An entry goes: a purge, at the end of the minute it is kept.
+///
+/// The routes are computed again. A purge that this router made of an
+/// LSP is its header alone, and nothing was routed by it. One that a
+/// neighbour sent may still have the TLVs of the LSP it purges, and
+/// what they say is read for as long as the purge is kept: the routes
+/// they gave stayed when the purge went, until something else caused a
+/// computation.
 pub fn remove_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
     if top.lsdb.get_mut(&level).remove(&key).is_none() {
         return;
     }
-
-    // Pseudonode LSP removals don't touch the per-sys-id maps; they
-    // disappear from the SPF graph naturally on the next graph build.
-    if key.is_pseudo() {
-        return;
+    // A pseudonode LSP is read by the route computation alone.
+    if !key.is_pseudo() {
+        reread_sys_state(top, level, &key.sys_id());
     }
+    spf_schedule_top(top, level);
+}
 
-    // Refresh the per-sys-id maps from whatever fragments remain.
-    // When the removed entry was fragment 0 this clears scalar
-    // attributes (hostname, SR cap, MT capability); when it was a
-    // higher fragment the union'd reach maps shrink accordingly.
+/// Read what a router's LSPs say about it again, one of them having
+/// gone or become a purge. When the Flexible Algorithm Definitions it
+/// advertises change with that, our own LSP is originated again (see
+/// `fad_change`).
+///
+/// When the LSP was fragment 0 this clears scalar attributes (hostname,
+/// SR cap, MT capability); when it was a higher fragment the union'd
+/// reach maps shrink accordingly.
+fn reread_sys_state(top: &mut IsisTop, level: Level, sys_id: &IsisSysId) {
     let self_sys_id = top.config.net.sys_id();
-    let sys_id = key.sys_id();
-    let fads_before = top.peer_fad.get(&level).get(&sys_id).cloned();
+    let fads_before = top.peer_fad.get(&level).get(sys_id).cloned();
     rebuild_sys_state(
         top.lsdb.get(&level),
         &self_sys_id,
-        &sys_id,
+        sys_id,
         SysStateRefs {
             hostname: top.hostname.get_mut(&level),
             label_map: top.label_map.get_mut(&level),
@@ -843,17 +932,12 @@ pub fn remove_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
             peer_algo_srv6: top.peer_algo_srv6.get_mut(&level),
         },
     );
-    // Expiry is the one LSDB change that does not schedule SPF. When the
-    // expired router's definitions go with it, the winning definition may
-    // change: every algorithm must be recomputed with the new winner.
-    if fad_change(
+    fad_change(
         top.tx,
         level,
         fads_before,
-        top.peer_fad.get(&level).get(&sys_id),
-    ) {
-        spf_schedule_top(top, level);
-    }
+        top.peer_fad.get(&level).get(sys_id),
+    );
 }
 
 fn lsp_clone_with_seqno_inc(lsp: &IsisLsp) -> IsisLsp {
@@ -1990,5 +2074,416 @@ mod recency_tests {
             let of_entry = Recency::of_entry(&entry(a.0, a.1)).cmp(&Recency::of(&lsp(b.0, b.1)));
             assert_eq!(of_entry, expected, "entry {a:?} to LSP {b:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lsp_expiry_tests {
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::isis::config::{IsisAuthConfig, IsisAuthType};
+    use crate::isis::flood::srm_advertise;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer};
+    use crate::isis::{Isis, Packet, PacketMessage};
+
+    const IFINDEX: u32 = 7;
+    const OTHER_IFINDEX: u32 = 8;
+
+    /// This router.
+    fn own() -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, 1],
+        }
+    }
+
+    /// The router whose LSPs run out.
+    fn far() -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, 9],
+        }
+    }
+
+    /// An instance, system 0000.0000.0001, with circuits 7 and 8 at
+    /// Level 2, and what it hands to the wire.
+    fn isis_with_two_circuits() -> (Isis, UnboundedReceiver<PacketMessage>) {
+        let mut isis = fresh_isis();
+        isis.config.net = "49.0097.0000.0000.0001.00".parse().unwrap();
+        // The prefixes below are in the old-style TLV 128.
+        isis.config.metric_style = Some(MetricStyle::Narrow);
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            isis.links.insert(
+                ifindex,
+                IsisLink {
+                    ifindex,
+                    ptx: ptx.clone(),
+                    read_task: tokio::spawn(async {}),
+                    flags: netlink_packet_route::link::LinkFlags::empty(),
+                    circuit_id: 0,
+                    config: LinkConfig::default(),
+                    state: LinkState::default(),
+                    timer: LinkTimer::default(),
+                },
+            );
+            // An LSP is not sent on a circuit it does not fit.
+            isis.links.get_mut(&ifindex).unwrap().state.mtu = 1500;
+            isis.lsdb.get_mut(&Level::L2).adj_set(ifindex);
+        }
+        (isis, prx)
+    }
+
+    /// The flags of the far router's LSPs: a Level 2 router that is
+    /// overloaded.
+    const FLAGS: u8 = 0x07;
+
+    /// Version 7 of fragment `fragment` of the far router's LSP, with
+    /// this lifetime: a prefix of its own, and in fragment 0 the name
+    /// of the router.
+    fn fragment(fragment: u8, lifetime: u16) -> IsisLsp {
+        let mut tlvs = vec![IsisTlv::IpIntReach(IsisTlvIpIntReach {
+            entries: vec![IsisTlvIpReachEntry::new(
+                format!("192.0.{fragment}.0/24").parse().unwrap(),
+                20,
+            )],
+        })];
+        if fragment == 0 {
+            tlvs.push(IsisTlv::Hostname(IsisTlvHostname {
+                hostname: "far".to_string(),
+            }));
+        }
+        IsisLsp {
+            lsp_id: IsisLspId::new(far(), 0, fragment),
+            seq_number: 7,
+            hold_time: lifetime,
+            types: IsisLspTypes::from_bits(FLAGS),
+            tlvs,
+            ..Default::default()
+        }
+    }
+
+    fn id(fragment: u8) -> IsisLspId {
+        IsisLspId::new(far(), 0, fragment)
+    }
+
+    /// The purge of version 7 of fragment `fragment`, as a neighbour
+    /// sends it: the header alone.
+    fn purge(fragment: u8) -> IsisLsp {
+        IsisLsp {
+            lsp_id: id(fragment),
+            seq_number: 7,
+            types: IsisLspTypes::from_bits(FLAGS),
+            ..Default::default()
+        }
+    }
+
+    /// The LSP arrives on circuit 7, in the bytes it has on the wire.
+    fn receive(isis: &mut Isis, mut lsp: IsisLsp) {
+        let bytes = lsp_emit(&mut lsp, Level::L2, None).to_vec();
+        let mut top = isis.link_top(IFINDEX).unwrap();
+        insert_lsp(&mut top, Level::L2, lsp, bytes);
+    }
+
+    /// The timer of the entry runs out: it has nothing left on it.
+    fn run_out(isis: &mut Isis, key: IsisLspId) {
+        let lsa = isis.lsdb.get_mut(&Level::L2).map.get_mut(&key);
+        lsa.expect("held").hold_timer = Some(Timer::once_ms(1, || async {}));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    /// What the timer of an entry sends when it runs out is taken.
+    fn timer_message(isis: &mut Isis, key: IsisLspId) {
+        isis.process_msg(Message::Lsdb(LsdbEvent::HoldTimerExpire, Level::L2, key));
+    }
+
+    /// The lifetime of the LSP runs out.
+    fn expire(isis: &mut Isis, key: IsisLspId) {
+        run_out(isis, key);
+        timer_message(isis, key);
+    }
+
+    fn held(isis: &Isis, key: IsisLspId) -> Option<&Lsa> {
+        isis.lsdb.get(&Level::L2).get(&key)
+    }
+
+    /// The seconds left on the timer of the entry.
+    fn timer_of(isis: &Isis, key: IsisLspId) -> u64 {
+        let lsa = held(isis, key).expect("held");
+        lsa.hold_timer.as_ref().expect("a timer").rem_sec()
+    }
+
+    fn is_marked(isis: &Isis, ifindex: u32, key: IsisLspId) -> bool {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&ifindex).unwrap();
+        flood.srm.0.contains_key(&key)
+    }
+
+    /// The purge this router makes of version 7 of an LSP.
+    fn purge_originator() -> Vec<IsisTlv> {
+        vec![IsisTlv::PurgeOrigId(IsisTlvPurgeOrigId {
+            originator: own(),
+            received_from: None,
+        })]
+    }
+
+    /// What a pass over the circuit sends: each LSP, read off the wire.
+    fn pass(
+        isis: &mut Isis,
+        prx: &mut UnboundedReceiver<PacketMessage>,
+        ifindex: u32,
+    ) -> Vec<IsisLsp> {
+        let mut top = isis.link_top(ifindex).unwrap();
+        srm_advertise(&mut top, Level::L2, ifindex);
+        let mut out = Vec::new();
+        while let Ok(PacketMessage::Send(packet, on, _, _)) = prx.try_recv() {
+            assert_eq!(on, ifindex, "sent on the circuit of the pass");
+            let Packet::Bytes(bytes) = packet else {
+                panic!("an LSP is sent as the bytes kept of it");
+            };
+            assert!(is_valid_checksum(&bytes), "what is sent checks");
+            let (_, packet) = parse(&bytes).expect("what is sent is read");
+            let IsisPdu::L2Lsp(lsp) = packet.pdu else {
+                panic!("a Level 2 LSP is sent");
+            };
+            out.push(lsp);
+        }
+        out
+    }
+
+    /// The far router's IPv4 prefixes, as the route computation has them.
+    fn prefixes(isis: &Isis) -> Vec<String> {
+        isis.reach_map
+            .get(&Level::L2)
+            .get(&Afi::Ip)
+            .get(&far())
+            .map(|entries| entries.iter().map(|e| e.prefix.to_string()).collect())
+            .unwrap_or_default()
+    }
+
+    fn name(isis: &Isis) -> Option<String> {
+        let name = isis.hostname.get(&Level::L2).get(&far());
+        name.map(|(name, _)| name.clone())
+    }
+
+    /// An LSP with a second to live is its purge a second later: its
+    /// header, with the sequence number and the flags it had and no
+    /// lifetime, and this router named as the one that purges it. The
+    /// purge is kept for a minute. This is the timer the LSP was stored
+    /// with that runs out, and its message that is taken.
+    #[tokio::test]
+    async fn an_lsp_whose_lifetime_runs_out_becomes_its_purge() {
+        let (mut isis, _prx) = isis_with_two_circuits();
+        receive(&mut isis, fragment(0, 1));
+
+        let mut expired = false;
+        for _ in 0..64 {
+            let wait = Duration::from_secs(3);
+            let Ok(Some(msg)) = tokio::time::timeout(wait, isis.rx.recv()).await else {
+                break;
+            };
+            expired = matches!(msg, Message::Lsdb(LsdbEvent::HoldTimerExpire, Level::L2, key) if key == id(0));
+            isis.process_msg(msg);
+            if expired {
+                break;
+            }
+        }
+        assert!(expired, "the timer of the LSP runs out");
+
+        let lsa = held(&isis, id(0)).expect("the header is kept");
+        assert_eq!(lsa.lsp.lsp_id, id(0));
+        assert_eq!(lsa.lsp.seq_number, 7);
+        assert_eq!(lsa.lsp.hold_time, 0);
+        assert_eq!(lsa.lsp.types.into_bits(), FLAGS);
+        assert_eq!(lsa.lsp.tlvs, purge_originator());
+        assert!((58..=60).contains(&timer_of(&isis, id(0))));
+    }
+
+    /// The purge is sent on every circuit, the one the LSP came in on
+    /// as well: its lifetime ran out here, no neighbour sent the purge.
+    #[tokio::test]
+    async fn the_purge_goes_out_on_every_circuit() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        receive(&mut isis, fragment(0, 1200));
+        assert!(!is_marked(&isis, IFINDEX, id(0)));
+        assert!(!is_marked(&isis, OTHER_IFINDEX, id(0)));
+
+        expire(&mut isis, id(0));
+
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            assert!(is_marked(&isis, ifindex, id(0)), "circuit {ifindex}");
+            let sent = pass(&mut isis, &mut prx, ifindex);
+            let [purge] = &sent[..] else {
+                panic!("the purge goes out on circuit {ifindex}: {sent:?}");
+            };
+            assert_eq!(purge.lsp_id, id(0));
+            assert_eq!(purge.seq_number, 7);
+            assert_eq!(purge.hold_time, 0);
+            assert_eq!(purge.types.into_bits(), FLAGS);
+            assert_eq!(purge.tlvs, purge_originator());
+        }
+    }
+
+    /// Nothing is routed by an LSP that ran out: what it said of its
+    /// router is forgotten, and the routes are computed again.
+    #[tokio::test]
+    async fn nothing_is_routed_by_an_lsp_that_ran_out() {
+        let (mut isis, _prx) = isis_with_two_circuits();
+        receive(&mut isis, fragment(0, 1200));
+        assert_eq!(prefixes(&isis), ["192.0.0.0/24"]);
+        assert_eq!(name(&isis).as_deref(), Some("far"));
+        // The computation the arrival of the LSP asked for has run.
+        *isis.spf_timer.get_mut(&Level::L2) = None;
+
+        expire(&mut isis, id(0));
+
+        assert!(prefixes(&isis).is_empty());
+        assert_eq!(name(&isis), None);
+        assert!(isis.spf_timer.get(&Level::L2).is_some());
+    }
+
+    /// The fragments of a router have each their lifetime. One that runs
+    /// out is purged alone: the other is held and routed by as before.
+    #[tokio::test]
+    async fn only_the_fragment_that_ran_out_is_purged() {
+        let (mut isis, _prx) = isis_with_two_circuits();
+        receive(&mut isis, fragment(0, 1200));
+        receive(&mut isis, fragment(1, 1200));
+        assert_eq!(prefixes(&isis), ["192.0.0.0/24", "192.0.1.0/24"]);
+        *isis.spf_timer.get_mut(&Level::L2) = None;
+
+        expire(&mut isis, id(1));
+
+        assert_eq!(held(&isis, id(1)).expect("kept").lsp.hold_time, 0);
+        assert_eq!(held(&isis, id(0)).expect("held").lsp.hold_time, 1200);
+        assert!(!is_marked(&isis, IFINDEX, id(0)));
+        assert!(!is_marked(&isis, OTHER_IFINDEX, id(0)));
+        assert_eq!(prefixes(&isis), ["192.0.0.0/24"]);
+        assert_eq!(name(&isis).as_deref(), Some("far"));
+        assert!(isis.spf_timer.get(&Level::L2).is_some());
+    }
+
+    /// The LSP of a LAN runs out as any other does.
+    #[tokio::test]
+    async fn the_lsp_of_a_lan_that_runs_out_is_purged_too() {
+        let (mut isis, _prx) = isis_with_two_circuits();
+        let lan = IsisLspId::new(far(), 2, 0);
+        let lsp = IsisLsp {
+            lsp_id: lan,
+            ..fragment(0, 1200)
+        };
+        receive(&mut isis, lsp);
+        *isis.spf_timer.get_mut(&Level::L2) = None;
+
+        expire(&mut isis, lan);
+
+        let lsa = held(&isis, lan).expect("the header is kept");
+        assert_eq!((lsa.lsp.seq_number, lsa.lsp.hold_time), (7, 0));
+        assert_eq!(lsa.lsp.tlvs, purge_originator());
+        assert!(is_marked(&isis, IFINDEX, lan));
+        assert!(is_marked(&isis, OTHER_IFINDEX, lan));
+        assert!(isis.spf_timer.get(&Level::L2).is_some());
+    }
+
+    /// A purge is kept for a minute and goes at the end of it, the one
+    /// made here and the one a neighbour sent alike. It is not purged
+    /// once more, and nothing more is sent of it.
+    #[tokio::test]
+    async fn a_purge_goes_at_the_end_of_the_minute_it_is_kept() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        // Fragment 0 runs out here. The purge of fragment 1 arrives.
+        receive(&mut isis, fragment(0, 1200));
+        expire(&mut isis, id(0));
+        receive(&mut isis, purge(1));
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            pass(&mut isis, &mut prx, ifindex);
+        }
+
+        for n in [0, 1] {
+            assert!((58..=60).contains(&timer_of(&isis, id(n))), "{n}");
+            expire(&mut isis, id(n));
+            assert!(held(&isis, id(n)).is_none(), "fragment {n} is forgotten");
+        }
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            assert!(pass(&mut isis, &mut prx, ifindex).is_empty());
+        }
+    }
+
+    /// A purge that a neighbour sent may still have the TLVs of the LSP
+    /// it purges: a router that does not strip an LSP whose lifetime
+    /// runs out sends it so. When such a purge goes, what its TLVs said
+    /// goes with it and the routes are computed again. They were not,
+    /// and the routes those TLVs gave stayed. The same for the LSP of a
+    /// LAN, which the route computation alone reads.
+    #[tokio::test]
+    async fn the_routes_are_computed_again_when_a_purge_goes() {
+        let (mut isis, _prx) = isis_with_two_circuits();
+        let lan = IsisLspId::new(far(), 2, 0);
+        receive(&mut isis, fragment(0, 1200));
+        receive(&mut isis, fragment(1, 0));
+        let lsp = IsisLsp {
+            lsp_id: lan,
+            ..fragment(0, 0)
+        };
+        receive(&mut isis, lsp);
+
+        for key in [id(1), lan] {
+            *isis.spf_timer.get_mut(&Level::L2) = None;
+            expire(&mut isis, key);
+            assert!(held(&isis, key).is_none(), "{key} is forgotten");
+            assert!(isis.spf_timer.get(&Level::L2).is_some(), "{key}");
+        }
+        assert_eq!(prefixes(&isis), ["192.0.0.0/24"]);
+        assert_eq!(name(&isis).as_deref(), Some("far"));
+    }
+
+    /// The message of a timer waits its turn. When a newer version of
+    /// the LSP is taken in the meantime, the message finds that version,
+    /// whose timer has only started: nothing has run out, and nothing
+    /// is done. The same for a purge with some of its minute left.
+    #[tokio::test]
+    async fn the_timer_of_a_version_since_replaced_does_nothing() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        receive(&mut isis, fragment(0, 1200));
+        receive(&mut isis, purge(1));
+        *isis.spf_timer.get_mut(&Level::L2) = None;
+
+        for n in [0, 1] {
+            timer_message(&mut isis, id(n));
+        }
+
+        let lsa = held(&isis, id(0)).expect("held");
+        assert_eq!(lsa.lsp.hold_time, 1200);
+        assert_eq!(lsa.lsp.tlvs, fragment(0, 1200).tlvs);
+        assert!(held(&isis, id(1)).is_some(), "the purge is kept");
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            assert!(pass(&mut isis, &mut prx, ifindex).is_empty());
+        }
+        assert_eq!(prefixes(&isis), ["192.0.0.0/24"]);
+        assert!(isis.spf_timer.get(&Level::L2).is_none());
+    }
+
+    /// The purge is authenticated as the LSPs this router originates
+    /// are: a neighbour that checks its LSPs takes no purge without.
+    #[tokio::test]
+    async fn the_purge_is_authenticated_as_the_routers_own_lsps_are() {
+        let (mut isis, _prx) = isis_with_two_circuits();
+        isis.config.domain_password = IsisAuthConfig {
+            password: Some("secret".to_string()),
+            auth_type: IsisAuthType::Text,
+            ..Default::default()
+        };
+        receive(&mut isis, fragment(0, 1200));
+
+        expire(&mut isis, id(0));
+
+        let lsa = held(&isis, id(0)).expect("the header is kept");
+        let [IsisTlv::PurgeOrigId(_), IsisTlv::Auth(_)] = &lsa.lsp.tlvs[..] else {
+            panic!("who purges it, and the password: {:?}", lsa.lsp.tlvs);
+        };
+        let (_, packet) = parse(&lsa.bytes).expect("the bytes kept are read");
+        let IsisPdu::L2Lsp(kept) = packet.pdu else {
+            panic!("a Level 2 LSP is kept");
+        };
+        assert_eq!(kept.tlvs, lsa.lsp.tlvs);
     }
 }

@@ -1,0 +1,27 @@
+# e3 — the router that goes silent. Its LSPs live 20 seconds, and it
+# sends a new one every second. Its Hellos promise 300 seconds (3 x 100),
+# so that e2 keeps it as a neighbor long after its LSP has run out: the
+# LSP running out is then the only thing that says e3 is gone.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.90.3/32
+- if-name: e3-e2
+  ipv4:
+    address: 192.168.89.3/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0003.00
+    hostname: e3
+    is-type: level-2-only
+    timers:
+      hold-time: 20
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: e3-e2
+      hello:
+        multiplier: 100
+      ipv4:
+        enabled: true
