@@ -78,10 +78,13 @@ pub(super) fn bfd_session_key(
 /// and the subsequent Down event is silently dropped — no hold-down
 /// pin is set and the adjacency re-forms while BFD is still Down.
 ///
-/// Unsubscription is handled solely by
-/// `nfsm::nbr_hold_timer_expire(release_bfd=true)`, which fires only
-/// when the hold timer expires for a neighbour that *was* Up, and by
-/// `bfd_reconcile_all` on a config-change disable.
+/// A session is given back where its neighbour is given up, and not
+/// here: by `nfsm::nbr_hold_timer_expire(release_bfd=true)` when a hold
+/// timer runs out, for a neighbour that was Up and for one held down
+/// since its session failed; by `Isis::process_bfd_held_expire` for a
+/// neighbour held down that never sent a Hello again; by
+/// `Isis::link_release` when the link goes down or IS-IS leaves it; and
+/// by `bfd_reconcile_all` on a config-change disable.
 /// **Why a diff and not the Up edge?** `bfd_session_key` needs a usable
 /// address *pair* — our own interface address (learned from netlink
 /// `AddrAdd`) and the peer's (learned from its IIH) — and either can

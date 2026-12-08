@@ -220,10 +220,31 @@ fn raise_fd_limit() -> std::io::Result<(libc::rlim_t, libc::rlim_t)> {
     Ok((rlim.rlim_cur, rlim.rlim_max))
 }
 
+/// Say why the start failed: in the log, and on standard error.
+///
+/// After `--daemon` standard error is `/dev/null`, and whoever started the
+/// daemon was told that all went well the moment it went to the
+/// background. The log is then the one place left where the reason can be
+/// read, which is why `main` sets the log up before anything else that can
+/// fail in the background. A daemon that found its vty address taken used
+/// to exit without a line anywhere.
+fn report_start_failure(e: &anyhow::Error) {
+    tracing::error!("zebra-rs failed to start: {e:#}");
+    eprintln!("zebra-rs: {e:#}");
+}
+
+/// [`report_start_failure`], and exit.
+fn start_failed(e: &anyhow::Error) -> ! {
+    report_start_failure(e);
+    std::process::exit(1);
+}
+
 fn main() {
     let arg = Arg::parse();
 
-    // Daemonize before building the tokio runtime.
+    // Daemonize before building the tokio runtime. A failure of it is
+    // still said on the terminal: what can fail in there comes before the
+    // standard streams are redirected.
     if arg.daemon {
         daemonize().unwrap_or_else(|e| {
             eprintln!("zebra-rs: {e:#}");
@@ -231,37 +252,36 @@ fn main() {
         });
     }
 
+    // The log first: every failure from here on goes through
+    // `start_failed`. After the fork, so that a syslog record carries the
+    // daemon's process ID and not that of the process that started it.
+    let log_config = logging_config(&arg.log_output, &arg.log_file, &arg.log_format);
+    tracing_set(arg.daemon, Some(log_config));
+
     if let Some(ref path) = arg.pid_file {
-        write_pid_file(path).unwrap_or_else(|e| {
-            eprintln!("zebra-rs: {e:#}");
-            std::process::exit(1);
-        });
+        write_pid_file(path).unwrap_or_else(|e| start_failed(&e));
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .unwrap_or_else(|e| {
-            eprintln!("zebra-rs: {e:#}");
-            std::process::exit(1);
-        });
+        .unwrap_or_else(|e| start_failed(&e.into()));
 
+    // `run` returns an error only from the start: once the daemon is up it
+    // stays in the configuration manager's event loop. The exit is taken
+    // in here, with the runtime still up, so that it does not wait for
+    // whatever the start had already set going.
     rt.block_on(async {
         if let Err(e) = run(arg).await {
-            eprintln!("zebra-rs: {e:#}");
-            std::process::exit(1);
+            start_failed(&e);
         }
     });
 }
 
 async fn run(arg: Arg) -> anyhow::Result<()> {
     let Some(yang_path) = yang_path(&arg) else {
-        eprintln!("zebra-rs: Can't find YANG load path");
-        std::process::exit(1);
+        anyhow::bail!("Can't find YANG load path");
     };
-
-    let log_config = logging_config(&arg.log_output, &arg.log_file, &arg.log_format);
-    tracing_set(arg.daemon, Some(log_config));
 
     if let Err(e) = raise_fd_limit() {
         tracing::warn!("failed to raise file descriptor limit: {}", e);
@@ -339,4 +359,32 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
     config::event_loop(config).await;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_start_failure_is_an_error_in_the_log() {
+        let e = anyhow::anyhow!("abstract VTY socket '@zebra-rs/vty' is already in use.");
+        let logged = test_log::logs(|| report_start_failure(&e));
+        assert_eq!(
+            logged,
+            "ERROR zebra-rs failed to start: abstract VTY socket '@zebra-rs/vty' is already in use.\n"
+        );
+    }
+
+    /// With every cause of the error, on the one line (`{:#}`): the
+    /// outermost message says what failed, the ones under it why.
+    #[test]
+    fn a_start_failure_is_logged_with_its_cause() {
+        let e = anyhow::anyhow!("Permission denied (os error 13)")
+            .context("Failed to write PID to /run/zebra-rs.pid");
+        let logged = test_log::logs(|| report_start_failure(&e));
+        assert_eq!(
+            logged,
+            "ERROR zebra-rs failed to start: Failed to write PID to /run/zebra-rs.pid: Permission denied (os error 13)\n"
+        );
+    }
 }

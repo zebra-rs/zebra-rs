@@ -29,7 +29,7 @@ use super::ifsm::{self, has_level};
 use super::lsp::PacketMessage;
 use super::neigh::Neighbor;
 use super::network::{Framing, P2P_ISS, read_packet, write_packet};
-use super::nfsm::NfsmState;
+use super::nfsm::{NfsmState, bfd_held_timer};
 use super::socket::isis_socket;
 use super::srmpls::IsisLabelMap;
 use super::tracing::IsisTracing;
@@ -45,6 +45,14 @@ pub struct LinkTimer {
     /// change) that arrive close together into a single run against the
     /// settled neighbour state — see `ifsm::dis_schedule`.
     pub dis: Levels<Option<Timer>>,
+    /// One for each neighbour held down after a BFD failure, under the
+    /// key of the session kept for it (`LinkState::bfd_holddown_nbr`).
+    /// The teardown that follows the failure drops the neighbour's entry
+    /// and its hold timer with it, so nothing is left to notice that the
+    /// neighbour has stopped sending Hellos as well. This runs in the
+    /// hold timer's place, for the hold time the neighbour last asked
+    /// for, and `Isis::process_bfd_held_expire` looks at what it finds.
+    pub bfd_held: HashMap<SessionKey, Timer>,
 }
 
 #[derive(Default, Debug)]
@@ -967,7 +975,10 @@ pub struct LinkState {
     // NFSM refuses to (re-)promote its adjacency to Up even though IIHs keep
     // arriving, and the BFD session is kept subscribed so it can detect the
     // peer coming back. The entry is cleared when BFD reports the session Up
-    // again, or when the neighbour is torn down for real (hold-timer expiry).
+    // again, or when the neighbour is gone: its Hellos have stopped for a
+    // hold time (`nbr_hold_timer_expire`, or `process_bfd_held_expire`
+    // when none came after the failure), or the link went down. The session
+    // is given back with it then.
     pub bfd_holddown: Levels<BTreeSet<IsisSysId>>,
 
     // Reverse map from BFD SessionKey → (Level, IsisSysId). Populated by
@@ -1261,15 +1272,25 @@ impl Isis {
     /// re-originate the self LSP without the dropped peers and
     /// schedule SPF for both levels so the route table reflects the
     /// new topology.
+    ///
+    /// What was asked of BFD and of STAMP for those adjacencies goes
+    /// with them (`link_release`). A session left behind had nothing to
+    /// end it: a neighbour that did not come back when the link did, or
+    /// came back under another address, was probed for as long as the
+    /// daemon ran. When the link is up again the adjacency forms from
+    /// nothing and asks for its session again. A neighbour held down
+    /// after a BFD failure is no longer held: the link that failed is
+    /// not the link that comes up, and which of the two the kernel and
+    /// BFD report first is not this router's to choose.
     pub fn link_state_down(&mut self, ifindex: u32) {
-        self.link_state_down_inner(ifindex, true);
+        self.link_release(ifindex, true);
     }
 
     /// Protocol-only teardown used by configuration changes: the bounce
-    /// of a change of network type or of passive mode, and the first half
-    /// of `link_leave`. The kernel link is still forwarding, so this must
-    /// not claim kernel-autonomous TI-LFA activation or arm MLA, and the
-    /// link's flags stay what the kernel says.
+    /// of a change of network type or of passive mode. The kernel link is
+    /// still forwarding, so this must not claim kernel-autonomous TI-LFA
+    /// activation or arm MLA, and the link's flags stay what the kernel
+    /// says. Nothing is released: see `link_leave`.
     fn link_state_down_admin(&mut self, ifindex: u32) {
         self.link_state_down_inner(ifindex, false);
     }
@@ -1293,18 +1314,29 @@ impl Isis {
     /// is expected back and takes its session up again, and a neighbour
     /// held down stays held.
     pub(super) fn link_leave(&mut self, ifindex: u32) {
+        self.link_release(ifindex, false);
+    }
+
+    /// End every adjacency on the link, and give back what was asked of
+    /// BFD and of STAMP on their behalf: the session of each Up
+    /// neighbour, and the session kept for each neighbour held down,
+    /// with its pin and the timer that stands in for its hold timer.
+    /// `local_failure` is `link_state_down_inner`'s: the kernel took the
+    /// link down, as against IS-IS leaving a link that is up.
+    fn link_release(&mut self, ifindex: u32, local_failure: bool) {
         let mut released: Vec<SessionKey> = Vec::new();
         if let Some(link) = self.links.get_mut(&ifindex) {
             if link.config.bfd.resolve(&self.config.bfd).enable {
-                released = Self::link_bfd_keys(ifindex, link);
+                released = Self::link_bfd_sessions(ifindex, link);
             }
             released.extend(link.state.bfd_holddown_nbr.drain().map(|(key, _)| key));
             for level in [Level::L1, Level::L2] {
                 link.state.bfd_holddown.get_mut(&level).clear();
             }
+            link.timer.bfd_held.clear();
         }
 
-        self.link_state_down_admin(ifindex);
+        self.link_state_down_inner(ifindex, local_failure);
 
         for key in released {
             let _ = self.tx.send(Message::BfdUnsubscribe(key));
@@ -1317,12 +1349,37 @@ impl Isis {
     /// `packet::bfd_session_key`, v4 preferred and v6 link-local as the
     /// fallback, so that a key built here is the one subscribed.
     pub(super) fn link_bfd_keys(ifindex: u32, link: &IsisLink) -> Vec<SessionKey> {
+        Self::link_bfd_keys_or(ifindex, link, |_| None)
+    }
+
+    /// The BFD sessions held for a link's Up adjacencies, to give back:
+    /// each under the key it was asked for under (`Neighbor::bfd_key`)
+    /// where one is stored, since that is the session there is. The key
+    /// the link's addresses give is the same one until an address
+    /// changes, and the kernel takes an interface's IPv6 link-local
+    /// address away as the interface goes down, within a tenth of a
+    /// millisecond of saying so. A session `bfd_reconcile_all` asked for
+    /// has no key stored until the next Hello, and is found the way it
+    /// was asked for, from the addresses.
+    fn link_bfd_sessions(ifindex: u32, link: &IsisLink) -> Vec<SessionKey> {
+        Self::link_bfd_keys_or(ifindex, link, |nbr| nbr.bfd_key)
+    }
+
+    fn link_bfd_keys_or(
+        ifindex: u32,
+        link: &IsisLink,
+        stored: impl Fn(&Neighbor) -> Option<SessionKey>,
+    ) -> Vec<SessionKey> {
         let local_v4 = v4_primary(&link.state.v4addr).map(|e| e.prefix.addr());
         let local_v6ll = v6ll_pick(&link.state.v6laddr);
         let mut keys = Vec::new();
         for level in [Level::L1, Level::L2] {
             for nbr in link.state.nbrs.get(&level).values() {
                 if nbr.state != NfsmState::Up {
+                    continue;
+                }
+                if let Some(key) = stored(nbr) {
+                    keys.push(key);
                     continue;
                 }
                 let remote_v4 = nbr_v4_pick(&link.state.v4addr, &nbr.addr4);
@@ -1378,6 +1435,28 @@ impl Isis {
             link.flags &= !LinkFlags::LowerUp;
         }
         let was_enabled = link.config.enabled();
+
+        // A neighbour held down after a BFD failure stays held through
+        // this teardown, with its session, unless the caller has released
+        // them (`link_release`). The entry it has had since its Hellos
+        // went on is dropped below, and the hold timer with it, so the
+        // timer that stands in for one is set again: every neighbour held
+        // down has an entry or a timer, and one of the two gives its
+        // session back if it is not heard from.
+        let held: Vec<(SessionKey, u16)> = link
+            .state
+            .bfd_holddown_nbr
+            .iter()
+            .filter_map(|(key, (level, sys_id))| {
+                let nbr = link.state.nbrs.get(level).get(sys_id)?;
+                Some((*key, nbr.hold_time))
+            })
+            .collect();
+        for (key, hold_time) in held {
+            link.timer
+                .bfd_held
+                .insert(key, bfd_held_timer(&self.tx, key, hold_time));
+        }
 
         // Tear down per-level adjacency state. Each neighbor returns
         // its SR-MPLS label / End.X SID to the pool the same way

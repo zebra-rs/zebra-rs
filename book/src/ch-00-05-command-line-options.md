@@ -200,6 +200,42 @@ paths passed to `--yang-path`, `--config-file`, or `--pid-file` resolve
 the same way they would in the foreground. In daemon mode the process ID
 is written to `/var/run/zebra-rs.pid` unless `--pid-file` overrides it.
 
+The command returns as soon as the daemon is in the background, with
+exit status 0, and the daemon's standard output and standard error are
+`/dev/null` from then on. What goes wrong after that is not seen by
+whoever started it: the YANG schema is not found, the pid file cannot be
+written, the VTY address is taken by a daemon that is already running.
+Such a start ends with an error in the log, and the daemon exits. A
+second daemon in a network namespace that has one:
+
+```
+2026-12-08T00:28:47.007158Z ERROR zebra-rs/src/main.rs:232: zebra-rs failed to start: abstract VTY socket '@zebra-rs/vty' is already in use.
+Another zebra-rs daemon is likely running in this network namespace.
+```
+
+One given a pid file in a directory that does not exist:
+
+```
+2026-12-08T00:28:47.482845Z ERROR zebra-rs/src/main.rs:232: zebra-rs failed to start: Failed to write PID to /nonexistent/zebra-rs.pid: No such file or directory (os error 2)
+```
+
+So a daemon needs a log to write to. With `--log-output=stdout`, the
+default, it has none, its standard output being `/dev/null`: start a
+daemon with `--log-output=syslog` or `--log-output=file`. When the
+daemon is not there after a start, look for `failed to start` in the
+log.
+
+In the foreground the same failure is in the log and on standard error
+both, and the exit status is 1.
+
+Releases up to v26.12.2 wrote a failed start to standard error only, and
+set the log up after the pid file was written: a daemon that did not
+start left no line anywhere.
+
+BDD coverage: `daemon_start_failure` — a second daemon in a namespace
+that has one, and a daemon whose pid file cannot be written, each read
+from the log file.
+
 ## `--pid-file PATH`
 
 Writes the process ID to `PATH` on startup. This is useful for service

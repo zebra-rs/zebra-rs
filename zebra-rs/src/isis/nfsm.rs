@@ -2,6 +2,9 @@ use isis_packet::*;
 use num_enum::IntoPrimitive;
 use strum_macros::{Display, EnumString};
 
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::bfd::session::SessionKey;
 use crate::context::Timer;
 use crate::isis::rib::spf_schedule;
 
@@ -48,6 +51,20 @@ pub fn nfsm_hold_timer(nbr: &Neighbor, level: Level) -> Timer {
     })
 }
 
+/// The timer that stands in for the hold timer of a neighbour held down
+/// after a BFD failure, whose entry the teardown dropped. `hold_time` is
+/// what the neighbour's last Hello asked for, so it runs out when the
+/// hold timer would have, had no Hello come since.
+pub fn bfd_held_timer(tx: &UnboundedSender<Message>, key: SessionKey, hold_time: u16) -> Timer {
+    let tx = tx.clone();
+    Timer::once(hold_time as u64, move || {
+        let tx = tx.clone();
+        async move {
+            let _ = tx.send(Message::BfdHeldExpire(key));
+        }
+    })
+}
+
 pub fn nbr_hold_timer_expire(
     link: &mut LinkTop,
     level: Level,
@@ -58,10 +75,37 @@ pub fn nbr_hold_timer_expire(
 
     // RFC 5882 §3.2: this adjacency is being torn down for real, so drop any
     // BFD hold-down pin for it (a no-op when none is set).
+    //
+    // A neighbour that was held down is not Up, so the release further down,
+    // which is for an adjacency that was, does not see it. Its session was
+    // kept to see the neighbour come back, and with `release_bfd` the
+    // neighbour is gone: its Hellos have stopped for the hold time. The
+    // session is given back here, with the pin. It was kept for as long as
+    // the daemon ran. Without `release_bfd` the caller is the BFD failure
+    // itself, which sets the pin again and keeps the session.
     link.state.bfd_holddown.get_mut(&level).remove(&sys_id);
-    link.state
-        .bfd_holddown_nbr
-        .retain(|_, (l, s)| *l != level || *s != sys_id);
+    let mut held = Vec::new();
+    link.state.bfd_holddown_nbr.retain(|key, (l, s)| {
+        let other = *l != level || *s != sys_id;
+        if !other {
+            held.push(*key);
+        }
+        other
+    });
+    for key in held {
+        link.timer.bfd_held.remove(&key);
+        if release_bfd {
+            if link.tracing.should_trace_bfd() {
+                tracing::info!(
+                    peer = %key.remote,
+                    ifindex = key.ifindex,
+                    ?level,
+                    "isis: the neighbour held down on bfd-down is gone; releasing its session",
+                );
+            }
+            let _ = link.tx.send(Message::BfdUnsubscribe(key));
+        }
+    }
 
     let is_p2p = link.is_p2p();
 
