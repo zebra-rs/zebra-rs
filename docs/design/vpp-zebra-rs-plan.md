@@ -746,6 +746,39 @@ zebra-rs (a subset), and the VPP plugin. Pin all three to `cradle-version`.
 
 ### 8.2 zebra-rs changes
 
+- **Done: a BGP route is installed with the attached next hop its next
+  hop resolves to (§9.1).** The kernel, FPM and the tee all read the next
+  hop of the RIB entry, so the RIB rewrites it there when the route is
+  added: the gateway becomes the attached next hop, with its interface,
+  and the next hop of the BGP path is kept for `show ip route`, which
+  prints it as `(recursive)` — what a static route with a recursive
+  gateway already did. BGP tracks its next hops and sends a route again
+  when what its next hop resolves to changes, which is when the RIB
+  attaches it anew; the RIB uses the resolution BGP was last told, so
+  every later change of it is one BGP hears of. Left as they were:
+
+  - *Next hops nobody tracks:* every next hop of a route in a VRF, whose
+    BGP task tracks none, and a next hop set by a `table-map`. Nothing
+    would bring such a route back after a reroute, or withdraw it when
+    the next hop is gone. One gap *(inferred from the code, not
+    tested)*: a `table-map` next hop that another path's next hop
+    happens to equal is tracked for that other path, so the route
+    attaches and then does not follow a reroute — no worse than the
+    kernel nexthop it had before, which did not follow either.
+  - *Labels.* A static route inherits the MPLS labels of the route that
+    covers its gateway; a BGP route does not, as before. iBGP over an
+    MPLS core that carries no BGP needs them.
+  - *ECMP of the IGP.* One attached next hop is used, the first, where
+    the IGP has several equal ones.
+  - *Fast reroute.* The route points at the plain next hop of the IGP's
+    primary path, not at the group that switches to the repair path
+    *(inferred from the code, not tested)*.
+
+  The alternative for the end state is to say in the contract that a next
+  hop is recursive and let VPP's FIB resolve it, which VPP does natively
+  and which follows the IGP without zebra-rs touching the route. It is the
+  larger change, in the proto and in what the kernel is given, and it
+  would take care of the last two points for VPP.
 - **An explicit external-engine mode — required before first use.** Never
   spawn; probe and reconnect; replay on every reconnect. Without it zebra-rs
   will try to spawn the eBPF `cradle` binary on a VPP host when VPP restarts.
@@ -793,6 +826,79 @@ Phase 0 needs no product code and tells us early whether linux-cp behaves
 under zebra-rs's protocol load. Phase 1 carries no routing feature on
 purpose: it proves that grpc++ can live inside VPP before anything is built
 on it, and it is where D1 would be reopened if it cannot.
+
+### 9.1 What Phase 0 found
+
+Run on 2026-12-08 against VPP master. The lab is `bdd/vpp-lab/`, whose
+README has the commands and the observations in full; the regression is the
+`@vpp_baseline` BDD feature.
+
+- **The gate holds.** IS-IS, OSPFv2 and BGP come up over the linux-cp taps
+  with zebra-rs unchanged; the routes it installs in the kernel are in VPP's
+  FIB through linux-nl; hosts ping each other through two VPPs over IPv4 and
+  IPv6, and the kernel of a router sees none of the transit packets. IS-IS
+  needs `lcp osi-proto enable 0x83` and the `osi` and `ppp` plugins, and so
+  VPP 26.06 or later.
+- **A BGP route with a recursive next hop did not forward. Fixed in
+  zebra-rs.** zebra-rs had the resolver: next-hop tracking (`rib/nht.rs`)
+  follows the covering routes down to the attached next hop and its
+  interface, and static routes and the VPN and SRv6 installs of BGP used
+  that address. The plain unicast install did not: BGP gave the RIB the
+  next hop of the path, and the RIB added only the interface it resolves
+  to (`rib/nexthop/group.rs`, `resolve`). The kernel got the far next hop
+  as if it were on the link: `10.0.2.0/24 via 192.168.1.2 dev e0 onlink`
+  for an iBGP route whose next hop is the peer's loopback. Linux routers
+  answer ARP for any address they have, on any interface, so this worked
+  between two of them one hop apart. VPP answers only for an address of
+  the receiving interface, the adjacency never resolved, and the route
+  dropped packets; past the first hop it did not forward between Linux
+  routers either. The cradle `Nexthop` has the same two fields, `gateway`
+  and `oif`, so the tee handed an engine the same thing.
+
+  The RIB now installs a BGP route of the main table with the attached
+  next hop its next hop resolves to (`attach_nexthops` in
+  `rib/route.rs`): `10.0.2.0/24 via 10.0.12.2 dev e0`. The lab and the
+  `@vpp_baseline` feature peer between the loopbacks and forward through
+  VPP; `@bgp_recursive_nexthop` is the kernel-only case, two hops away,
+  with a reroute. What it leaves open is in §8.2.
+- **Without linux-nl nothing done in Linux reaches VPP.** Link state,
+  addresses, VLAN devices on a tap and routes all stay in the kernel; VPP
+  does not even accept IP on an interface whose address was set only on the
+  tap. The other direction does not need linux-nl: what is done to a VPP
+  interface reaches its tap through `lcp-sync` and `lcp-auto-subint`. This
+  answers the experiment of §11, question 4.
+- **linux-nl is all or nothing.** It has no switch for one kind of object:
+  links, addresses, neighbours and routes are mirrored together.
+- **A VPP that runs as root raises the hugepage count of the host** for its
+  buffers and leaves it raised. `buffers { page-size default }` avoids it,
+  and a lab or a BDD run needs it.
+
+Not done in Phase 0: no load was put on linux-nl (a full table through the
+kernel), and its speed was not measured.
+
+The part of the Phase 1 gate that was left open, forwarding with the server
+idle and busy, was measured the same day with VPP's packet generator: one
+worker forwarding 64-byte packets through `ip4-lookup` and `ip4-rewrite`,
+the gRPC threads on the main core, a debug build. Five alternating readings
+of 4 s each:
+
+| | median | range |
+|---|---|---|
+| plugin not loaded | 1.78 Mpps | 1.77 – 1.79 |
+| server idle | 1.65 Mpps | 1.08 – 1.79 |
+| server busy, 16 client threads, 13k – 38k calls/s | 1.68 Mpps | 1.01 – 1.72 |
+
+Idle and busy do not differ by more than the readings scatter. The scatter
+is the host's: it was running another test suite (load average 9 on 12
+cores), the two low readings fall where the call rate dropped as well, and
+the reference without the plugin was taken last, in a quieter minute. So:
+no sign that a busy server costs the worker anything, and no number good to
+a few percent. It wants repeating on a quiet host and a release build. One
+thing the busy run did show: the longest slice of the main thread was 3.5 ms
+of wall time against a budget of 0.5 ms, because the main thread shares its
+core with the threads of grpc++ and is descheduled between two calls. That
+is D2 working as designed, and it is the main thread's latency, not the
+workers'; if it matters, the gRPC threads get a core of their own.
 
 ---
 
@@ -853,9 +959,22 @@ Still open:
 3. **Is punt-based BFD with slow timers acceptable at first**, leaving
    delegated sessions for Phase 6?
 4. **linux-nl end state:** unloaded, or kept for VLAN sub-interfaces and link
-   state with route mirroring disabled? Needs a Phase 0 experiment: how do
-   Linux-created VLAN devices on a tap and admin-state changes reach VPP
-   without it?
+   state with route mirroring disabled? The Phase 0 experiment (§9.1): without
+   it, Linux-created VLAN devices, admin state and addresses do not reach VPP
+   at all, and it cannot be told to leave routes alone. So the choice is
+   between three things:
+   - *Unload it*, and have the plugin do on `SetPort` everything zebra-rs
+     does to an interface today through netlink: state, addresses, MTU, VLAN
+     sub-interfaces. zebra-rs must then stop configuring the tap itself, or
+     the plugin must read the tap as linux-nl does.
+   - *Keep it as it is*, and let the plugin's FIB source outrank `lcp-rt`
+     (D4). Every route is then programmed twice, once from the kernel and
+     once from the tee.
+   - *Keep it with a switch that turns its route mirroring off*, a small
+     change to linux-nl carried with the plugin. Links, addresses, VLAN
+     devices and neighbours keep coming from the kernel, routes come from
+     the tee only. This is the least work and the recommendation; it is not
+     decided.
 
 ---
 
