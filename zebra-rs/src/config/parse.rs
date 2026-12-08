@@ -1239,9 +1239,9 @@ mod tests {
     /// lets the peer address (or `all`) be typed straight after the AFI
     /// — FRR's `clear bgp ipv4 <peer> [soft [in|out]]` spelling — and
     /// resolves to the same path + args as the explicit `neighbor`
-    /// keyword form. Pinned with parse() tests because the vtyctl clear
-    /// surface is garbage-tolerant: an unwired grammar silently no-ops
-    /// instead of erroring.
+    /// keyword form. Pinned with parse() tests: a spelling the grammar
+    /// loses is refused, by the vty and by `vtyctl clear` alike, and
+    /// every BDD step that clears with it fails.
     #[test]
     fn clear_bgp_grammar() {
         use crate::config::path_from_command;

@@ -11442,3 +11442,7 @@ mod configdb_tests;
 #[cfg(test)]
 #[path = "rpki_tests.rs"]
 mod rpki_tests;
+
+#[cfg(test)]
+#[path = "clear_tests.rs"]
+mod clear_tests;
