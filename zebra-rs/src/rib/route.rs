@@ -1164,6 +1164,7 @@ impl Rib {
         self.record_route(table_id, (*prefix).into(), &entry);
         if entry.is_protocol() {
             let replace = rib_replace(&mut self.table, prefix, entry.rtype);
+            attach_nexthops(&mut entry, &self.nht);
             rib_resolve_nexthop(&mut entry, &self.table, &mut self.nmap, table_id);
             rib_add(&mut self.table, prefix, entry);
             self.rib_selection(prefix, replace, table_id).await;
@@ -1413,6 +1414,7 @@ impl Rib {
         self.record_route(table_id, (*prefix).into(), &entry);
         if entry.is_protocol() {
             let replace = rib_replace_v6(&mut self.table_v6, prefix, entry.rtype);
+            attach_nexthops(&mut entry, &self.nht);
             rib_resolve_nexthop_v6(&mut entry, &self.table_v6, &mut self.nmap, table_id);
             if rib_route() {
                 println!(
@@ -2500,6 +2502,73 @@ fn resolve_nexthop_uni(
         uni.valid = false;
         return false;
     }
+    fetch_nexthop_uni(uni, nmap, table, table_id)
+}
+
+/// Install a BGP route of the main table through the attached next hop
+/// its next hop resolves to.
+///
+/// BGP names the next hop of the path, which for iBGP between loopbacks
+/// is on no link of this router. Each next hop of `entry` that is not on
+/// a link is pointed at the attached next hop that reaches it
+/// ([`NexthopUni::attach`]) before `rib_resolve_nexthop` gives it a
+/// nexthop group, so the kernel, FPM and the cradle engine all get a
+/// next hop they can resolve on the link.
+///
+/// Only a next hop BGP tracks (`rib::nht`) is touched, and by the
+/// resolution BGP was last told: when that changes BGP sends the route
+/// again (`nht_reinstall_transport`), which is when it is attached
+/// anew, and when it is gone BGP withdraws the route. A next hop nobody
+/// tracks — one a `table-map` set, any next hop of a VRF's BGP task —
+/// goes on as it came: with the nexthop group that resolves its
+/// interface and is looked at again on every sync.
+///
+/// BGP gives a route one next hop or an ECMP set of them, so these two
+/// are the shapes that attach.
+fn attach_nexthops(entry: &mut RibEntry, nht: &super::nht::NhtRegistry) {
+    if entry.rtype != RibType::Bgp {
+        return;
+    }
+    let attach = |uni: &mut NexthopUni| {
+        // A link-local address is on the link by definition.
+        let link_local = matches!(uni.addr, IpAddr::V6(a) if a.is_unicast_link_local());
+        if uni.attachable()
+            && !link_local
+            && let Some((addr, ifindex)) = nht.attached(0, uni.addr)
+        {
+            uni.attach(addr, ifindex);
+        }
+    };
+    match &mut entry.nexthop {
+        Nexthop::Uni(uni) => attach(uni),
+        Nexthop::Multi(multi) => multi.nexthops.iter_mut().for_each(attach),
+        _ => {}
+    }
+}
+
+/// The per-next-hop step of `rib_resolve_nexthop` for `entry`. A BGP
+/// route skips the resolution of a static gateway in
+/// [`resolve_nexthop_uni`]: what its next hop has in `addr_origin` was
+/// put there by [`attach_nexthops`], with the labels BGP gave and none
+/// of the transport a static route inherits.
+fn uni_resolver(
+    entry: &RibEntry,
+) -> fn(&mut NexthopUni, &mut NexthopMap, &PrefixMap<Ipv4Net, RibEntries>, u32) -> bool {
+    if entry.rtype == RibType::Bgp {
+        fetch_nexthop_uni
+    } else {
+        resolve_nexthop_uni
+    }
+}
+
+/// Take the next hop's place in its nexthop group, which resolves the
+/// interface of a gateway that came without one.
+fn fetch_nexthop_uni(
+    uni: &mut NexthopUni,
+    nmap: &mut NexthopMap,
+    table: &PrefixMap<Ipv4Net, RibEntries>,
+    table_id: u32,
+) -> bool {
     let Some(Group::Uni(group)) = nmap.fetch(uni, table_id) else {
         uni.valid = false;
         return false;
@@ -2559,13 +2628,14 @@ fn rib_resolve_nexthop(
     if !entry.is_protocol() {
         return;
     }
+    let resolve = uni_resolver(entry);
     if let Nexthop::Uni(uni) = &mut entry.nexthop {
-        let _ = resolve_nexthop_uni(uni, nmap, table, table_id);
+        let _ = resolve(uni, nmap, table, table_id);
     }
     if let Nexthop::Multi(multi) = &mut entry.nexthop {
         let mut set = BTreeSet::<(usize, u8)>::new();
         for uni in multi.nexthops.iter_mut() {
-            let valid = resolve_nexthop_uni(uni, nmap, table, table_id);
+            let valid = resolve(uni, nmap, table, table_id);
             if valid {
                 set.insert((uni.gid, uni.weight));
             }
@@ -3496,13 +3566,14 @@ fn rib_resolve_nexthop_v6(
     if !entry.is_protocol() {
         return;
     }
+    let resolve = uni_resolver_v6(entry);
     if let Nexthop::Uni(uni) = &mut entry.nexthop {
-        let _ = resolve_nexthop_uni_v6(uni, nmap, table, table_id);
+        let _ = resolve(uni, nmap, table, table_id);
     }
     if let Nexthop::Multi(multi) = &mut entry.nexthop {
         let mut set = BTreeSet::<(usize, u8)>::new();
         for uni in multi.nexthops.iter_mut() {
-            let valid = resolve_nexthop_uni_v6(uni, nmap, table, table_id);
+            let valid = resolve(uni, nmap, table, table_id);
             if valid {
                 set.insert((uni.gid, uni.weight));
             }
@@ -3567,6 +3638,27 @@ fn resolve_nexthop_uni_v6(
         uni.valid = false;
         return false;
     }
+    fetch_nexthop_uni_v6(uni, nmap, table, table_id)
+}
+
+/// IPv6 sibling of [`uni_resolver`].
+fn uni_resolver_v6(
+    entry: &RibEntry,
+) -> fn(&mut NexthopUni, &mut NexthopMap, &PrefixMap<Ipv6Net, RibEntries>, u32) -> bool {
+    if entry.rtype == RibType::Bgp {
+        fetch_nexthop_uni_v6
+    } else {
+        resolve_nexthop_uni_v6
+    }
+}
+
+/// IPv6 sibling of [`fetch_nexthop_uni`].
+fn fetch_nexthop_uni_v6(
+    uni: &mut NexthopUni,
+    nmap: &mut NexthopMap,
+    table: &PrefixMap<Ipv6Net, RibEntries>,
+    table_id: u32,
+) -> bool {
     if rib_nexthop() {
         println!(
             "[resolve_nexthop_uni_v6] addr={} gid_before={}",
@@ -5388,5 +5480,290 @@ mod tests {
         );
         // A table the RIB does not have is nothing to withdraw.
         rib.vrf_table_withdraw(TABLE).await;
+    }
+
+    /// The tests below: a BGP route whose next hop is the loopback of a
+    /// router two hops away, which IS-IS reaches through `10.0.12.2` on
+    /// interface 7, and which BGP tracks.
+    mod attach {
+        use super::super::super::entry::RibEntry;
+        use super::super::super::inst::RT_TABLE_MAIN;
+        use super::super::super::nexthop::{Group, Label, NexthopMulti, NexthopUni};
+        use super::super::super::nht::{self, NhtRegistry};
+        use super::super::super::{Nexthop, NexthopMap, RibEntries, RibType};
+        use super::super::{attach_nexthops, rib_resolve_nexthop, rib_resolve_nexthop_v6};
+        use crate::rib::nexthop::group::GroupTrait;
+        use ipnet::{Ipv4Net, Ipv6Net};
+        use prefix_trie::PrefixMap;
+        use std::net::IpAddr;
+
+        const GATEWAY: &str = "192.168.3.3";
+        const ATTACHED: &str = "10.0.12.2";
+        const IFINDEX: u32 = 7;
+
+        fn ip(addr: &str) -> IpAddr {
+            addr.parse().unwrap()
+        }
+
+        fn connected(ifindex: u32) -> RibEntry {
+            let mut e = RibEntry::new(RibType::Connected);
+            e.ifindex = ifindex;
+            e.valid = true;
+            e
+        }
+
+        fn isis(addr: &str, ifindex: u32) -> RibEntry {
+            let mut e = RibEntry::new(RibType::Isis);
+            e.valid = true;
+            e.distance = 115;
+            let mut uni = NexthopUni::new(ip(addr), 10, vec![]);
+            uni.ifindex_origin = Some(ifindex);
+            e.nexthop = Nexthop::Uni(uni);
+            e
+        }
+
+        fn bgp(nexthop: Nexthop) -> RibEntry {
+            let mut e = RibEntry::new(RibType::Bgp);
+            e.distance = 200;
+            e.valid = true;
+            e.nexthop = nexthop;
+            e
+        }
+
+        fn via(addr: &str) -> NexthopUni {
+            NexthopUni {
+                addr: ip(addr),
+                valid: true,
+                ..Default::default()
+            }
+        }
+
+        fn table() -> PrefixMap<Ipv4Net, RibEntries> {
+            let mut t: PrefixMap<Ipv4Net, RibEntries> = PrefixMap::new();
+            t.insert(
+                "192.168.3.3/32".parse().unwrap(),
+                vec![isis(ATTACHED, IFINDEX)],
+            );
+            t.insert("10.0.12.0/30".parse().unwrap(), vec![connected(IFINDEX)]);
+            t
+        }
+
+        /// The registry once BGP tracks each of `gateways` in the main
+        /// table and was told what it resolves to in `table`.
+        fn tracking(table: &PrefixMap<Ipv4Net, RibEntries>, gateways: &[&str]) -> NhtRegistry {
+            let mut reg = NhtRegistry::default();
+            for gateway in gateways {
+                reg.register("bgp".into(), 0, ip(gateway));
+                reg.entries.get_mut(&(0, ip(gateway))).unwrap().resolution =
+                    nht::resolve_v4(table, gateway.parse().unwrap());
+            }
+            reg
+        }
+
+        /// What the RIB does with a BGP route added to the main table.
+        fn add(
+            entry: &mut RibEntry,
+            table: &PrefixMap<Ipv4Net, RibEntries>,
+            nht: &NhtRegistry,
+            nmap: &mut NexthopMap,
+        ) {
+            attach_nexthops(entry, nht);
+            rib_resolve_nexthop(entry, table, nmap, RT_TABLE_MAIN);
+        }
+
+        fn uni(entry: &RibEntry) -> &NexthopUni {
+            match &entry.nexthop {
+                Nexthop::Uni(uni) => uni,
+                other => panic!("not a single next hop: {other:?}"),
+            }
+        }
+
+        #[test]
+        fn a_bgp_next_hop_off_the_link_installs_through_the_attached_one() {
+            let mut nmap = NexthopMap::default();
+            let table = table();
+            let mut entry = bgp(Nexthop::Uni(via(GATEWAY)));
+            add(&mut entry, &table, &tracking(&table, &[GATEWAY]), &mut nmap);
+
+            let uni = uni(&entry);
+            assert_eq!(uni.addr, ip(ATTACHED), "what the FIB gets");
+            assert_eq!(uni.ifindex(), Some(IFINDEX));
+            assert_eq!(uni.display_addr(), ip(GATEWAY), "what show names");
+            assert!(entry.is_valid());
+            // The nexthop group is the attached next hop's, valid by its
+            // interface with no lookup of its own.
+            let Some(Group::Uni(group)) = nmap.get(uni.gid) else {
+                panic!("no group for the next hop");
+            };
+            assert_eq!(group.addr, ip(ATTACHED));
+            assert_eq!(group.ifindex_origin, Some(IFINDEX));
+            assert!(group.is_valid());
+        }
+
+        #[test]
+        fn it_shares_the_group_of_the_route_it_resolves_through() {
+            let mut nmap = NexthopMap::default();
+            let table = table();
+            let mut igp = isis(ATTACHED, IFINDEX);
+            rib_resolve_nexthop(&mut igp, &table, &mut nmap, RT_TABLE_MAIN);
+            let mut entry = bgp(Nexthop::Uni(via(GATEWAY)));
+            add(&mut entry, &table, &tracking(&table, &[GATEWAY]), &mut nmap);
+            assert_eq!(uni(&entry).gid, uni(&igp).gid);
+        }
+
+        #[test]
+        fn a_next_hop_nobody_tracks_goes_on_as_it_came() {
+            // It resolves, and off the link. But nobody would hear of it
+            // when that changes, so it stays with the nexthop group that
+            // resolves its interface and is looked at again on every
+            // sync — what a `table-map` next hop and every next hop of a
+            // VRF's BGP task get.
+            let mut nmap = NexthopMap::default();
+            let table = table();
+            let mut entry = bgp(Nexthop::Uni(via(GATEWAY)));
+            add(&mut entry, &table, &NhtRegistry::default(), &mut nmap);
+
+            let uni = uni(&entry);
+            assert_eq!(uni.addr, ip(GATEWAY));
+            assert_eq!(uni.addr_origin, None);
+            assert_eq!(uni.ifindex_origin, None);
+            assert_eq!(uni.ifindex_resolved, Some(IFINDEX));
+            assert!(entry.is_valid());
+        }
+
+        #[test]
+        fn a_next_hop_on_the_link_goes_on_as_it_came() {
+            let mut nmap = NexthopMap::default();
+            let table = table();
+            let mut entry = bgp(Nexthop::Uni(via(ATTACHED)));
+            add(
+                &mut entry,
+                &table,
+                &tracking(&table, &[ATTACHED]),
+                &mut nmap,
+            );
+
+            let uni = uni(&entry);
+            assert_eq!(uni.addr, ip(ATTACHED));
+            assert_eq!(uni.addr_origin, None);
+            assert_eq!(uni.ifindex_origin, None);
+            assert_eq!(uni.ifindex_resolved, Some(IFINDEX));
+            assert!(entry.is_valid());
+        }
+
+        #[test]
+        fn a_next_hop_that_does_not_resolve_goes_on_as_it_came() {
+            let mut nmap = NexthopMap::default();
+            let table = table();
+            let mut entry = bgp(Nexthop::Uni(via("203.0.113.1")));
+            let reg = tracking(&table, &["203.0.113.1"]);
+            add(&mut entry, &table, &reg, &mut nmap);
+
+            let uni = uni(&entry);
+            assert_eq!(uni.addr, ip("203.0.113.1"));
+            assert_eq!(uni.addr_origin, None);
+            assert_eq!(uni.ifindex(), None);
+            assert!(!entry.is_valid());
+        }
+
+        #[test]
+        fn a_next_hop_bgp_pinned_to_an_interface_goes_on_as_it_came() {
+            let mut nmap = NexthopMap::default();
+            let table = table();
+            let mut pinned = via(GATEWAY);
+            pinned.ifindex_origin = Some(9);
+            let mut entry = bgp(Nexthop::Uni(pinned));
+            add(&mut entry, &table, &tracking(&table, &[GATEWAY]), &mut nmap);
+
+            let uni = uni(&entry);
+            assert_eq!(uni.addr, ip(GATEWAY));
+            assert_eq!(uni.addr_origin, None);
+            assert_eq!(uni.ifindex(), Some(9));
+        }
+
+        #[test]
+        fn the_labels_bgp_gave_stay_and_none_are_added() {
+            let mut nmap = NexthopMap::default();
+            // IS-IS reaches the gateway with a label of its own.
+            let mut covering = isis(ATTACHED, IFINDEX);
+            if let Nexthop::Uni(uni) = &mut covering.nexthop {
+                uni.mpls = vec![Label::Explicit(16003)];
+                uni.mpls_label = vec![16003];
+            }
+            let mut table = table();
+            table.insert("192.168.3.3/32".parse().unwrap(), vec![covering]);
+
+            let mut steered = via(GATEWAY);
+            steered.mpls = vec![Label::Explicit(100)];
+            steered.mpls_label = vec![100];
+            let mut entry = bgp(Nexthop::Uni(steered));
+            add(&mut entry, &table, &tracking(&table, &[GATEWAY]), &mut nmap);
+
+            let uni = uni(&entry);
+            assert_eq!(uni.addr, ip(ATTACHED));
+            assert_eq!(uni.mpls_label, vec![100]);
+            assert!(entry.is_valid());
+        }
+
+        #[test]
+        fn each_leg_of_an_ecmp_route_attaches_on_its_own() {
+            let mut nmap = NexthopMap::default();
+            let table = table();
+            let mut entry = bgp(Nexthop::Multi(NexthopMulti {
+                nexthops: vec![via(GATEWAY), via("10.0.12.1")],
+                ..Default::default()
+            }));
+            let reg = tracking(&table, &[GATEWAY, "10.0.12.1"]);
+            add(&mut entry, &table, &reg, &mut nmap);
+
+            let Nexthop::Multi(multi) = &entry.nexthop else {
+                panic!("not an ECMP next hop");
+            };
+            assert_eq!(multi.nexthops[0].addr, ip(ATTACHED));
+            assert_eq!(multi.nexthops[0].addr_origin, Some(ip(GATEWAY)));
+            assert_eq!(multi.nexthops[1].addr, ip("10.0.12.1"));
+            assert_eq!(multi.nexthops[1].addr_origin, None);
+            assert!(multi.nexthops.iter().all(|uni| uni.valid));
+            assert_ne!(multi.gid, 0);
+            assert!(entry.is_valid());
+        }
+
+        #[test]
+        fn a_route_of_another_protocol_goes_on_as_it_came() {
+            let mut nmap = NexthopMap::default();
+            let table = table();
+            let mut entry = bgp(Nexthop::Uni(via(GATEWAY)));
+            entry.rtype = RibType::Ospf;
+            add(&mut entry, &table, &tracking(&table, &[GATEWAY]), &mut nmap);
+
+            let uni = uni(&entry);
+            assert_eq!(uni.addr, ip(GATEWAY));
+            assert_eq!(uni.addr_origin, None);
+        }
+
+        #[test]
+        fn an_ipv6_next_hop_attaches_to_the_link_local_that_reaches_it() {
+            let mut nmap = NexthopMap::default();
+            let mut table: PrefixMap<Ipv6Net, RibEntries> = PrefixMap::new();
+            table.insert(
+                "2001:db8::3/128".parse().unwrap(),
+                vec![isis("fe80::2", IFINDEX)],
+            );
+            let gateway = "2001:db8::3";
+            let mut reg = NhtRegistry::default();
+            reg.register("bgp".into(), 0, ip(gateway));
+            reg.entries.get_mut(&(0, ip(gateway))).unwrap().resolution =
+                nht::resolve_v6(&table, gateway.parse().unwrap());
+
+            let mut entry = bgp(Nexthop::Uni(via(gateway)));
+            attach_nexthops(&mut entry, &reg);
+            rib_resolve_nexthop_v6(&mut entry, &table, &mut nmap, RT_TABLE_MAIN);
+
+            let uni = uni(&entry);
+            assert_eq!(uni.addr, ip("fe80::2"));
+            assert_eq!(uni.ifindex(), Some(IFINDEX));
+            assert_eq!(uni.display_addr(), ip(gateway));
+            assert!(entry.is_valid());
+        }
     }
 }

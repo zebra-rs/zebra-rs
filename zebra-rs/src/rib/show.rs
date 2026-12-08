@@ -89,13 +89,13 @@ fn via_addr(uni: &NexthopUni) -> String {
     }
 }
 
-// A recursively-resolved nexthop: NHT rewrote the configured gateway
-// (`addr_origin`, e.g. a static route's `via 10.0.0.8`) to an on-link
-// egress that differs from it. Only static routes populate
-// `addr_origin`, so this is exactly the recursive-static case. A
-// non-empty `segs` on such a nexthop is SRv6 transport *inherited*
-// from the covering route (explicit `segments` routes never set
-// `addr_origin`, so they keep the single-line seg6 rendering).
+// A recursively-resolved nexthop: the RIB rewrote the gateway the
+// source named (`addr_origin`: a static route's `via 10.0.0.8`, or the
+// next hop of a BGP path that is not on a link) to an on-link egress
+// that differs from it. A non-empty `segs` on such a nexthop is SRv6
+// transport *inherited* from the covering route, which only a static
+// route does (explicit `segments` routes never set `addr_origin`, so
+// they keep the single-line seg6 rendering).
 fn uni_is_recursive(uni: &NexthopUni) -> bool {
     uni.addr_origin.is_some_and(|origin| origin != uni.addr)
 }
@@ -107,6 +107,8 @@ fn uni_is_recursive(uni: &NexthopUni) -> bool {
 //
 //   S  *> 172.168.1.0/24 [1/0] via 10.0.0.8 (recursive), 00:00:12
 //                        via 192.168.10.2, s-n1, label 16800
+//   B  *> 10.99.3.0/24 [200/0] via 192.168.3.3 (recursive), 00:00:12
+//                      via 10.0.12.2, a1
 //   S  *> 3001:db8::1/128 [1/0] via 2001:db8:200::1 (recursive), 00:00:12
 //                         via seg6 [fcbb:bbbb:3:40::], z1-z2
 fn write_uni_recursive(

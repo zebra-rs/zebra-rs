@@ -1,0 +1,80 @@
+# r3: announces 10.99.3.0/24 and 2001:db8:99::/64, the subnets of its
+# dummy interface lan0, to r1 over iBGP between the loopbacks. lan0 is not
+# in IS-IS.
+interface:
+- if-name: lo
+  ipv4:
+    address: 192.168.3.3/32
+  ipv6:
+    address: 2001:db8:3::3/128
+- if-name: to-r2
+  ipv4:
+    address: 10.0.23.2/30
+  ipv6:
+    address: 2001:db8:23::2/64
+- if-name: to-r4
+  ipv4:
+    address: 10.0.34.1/30
+  ipv6:
+    address: 2001:db8:34::1/64
+- if-name: lan0
+  ipv4:
+    address: 10.99.3.1/24
+  ipv6:
+    address: 2001:db8:99::1/64
+router:
+  isis:
+    net: 49.0000.0000.0000.0003.00
+    hostname: r3
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: to-r2
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+      metric: 10
+    - if-name: to-r4
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+      metric: 100
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.3.3
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.3.1
+      remote-as: 65000
+      update-source: 192.168.3.3
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    - remote-address: 2001:db8:3::1
+      remote-as: 65000
+      update-source: 2001:db8:3::3
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.99.3.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:99::/64
