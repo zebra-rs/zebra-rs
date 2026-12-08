@@ -1953,7 +1953,11 @@ impl BgpVrf {
         // address: the wildcard local below would send the control
         // packets from whatever the kernel picks. As for the default
         // instance (`config::bfd_apply_ident`).
-        let enable = eff.enable && !peer.update_source_pending();
+        //
+        // None either without the VRF ([`Self::no_vrf`]): the instance
+        // runs no session then and holds nothing, and BFD, whose socket
+        // is in no VRF, would run this one over the default table.
+        let enable = eff.enable && !peer.update_source_pending() && !self.no_vrf;
         let local = peer.config.transport.update_source.unwrap_or(match addr {
             std::net::IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
             std::net::IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
@@ -2367,7 +2371,8 @@ impl BgpVrf {
     /// neighbor opens is dropped: the global listener takes it once the
     /// link is in the default table, and hands it to this task. The
     /// listeners are closed as well, and the raw fds the MD5 and TCP-AO
-    /// keys are set on are forgotten with them.
+    /// keys are set on are forgotten with them. The neighbors' BFD
+    /// sessions are given back ([`Self::bfd_reconcile`]).
     ///
     /// The task itself stays, as the VRF's BGP configuration does. When
     /// the VRF is back (`RibRx::VrfAdd`) it is spawned again on the new
@@ -2400,6 +2405,9 @@ impl BgpVrf {
         );
         for ident in idents {
             self.process_msg(Message::Event(ident, Event::Stop));
+            // The neighbor's BFD session goes as well: there is none
+            // without the VRF.
+            self.bfd_reconcile(ident);
         }
     }
 
@@ -4917,6 +4925,35 @@ mod tests {
         });
     }
 
+    /// Configure neighbor `addr` with `bfd enabled true` on the task,
+    /// and return what the task asks of BFD from then on.
+    fn add_bfd_neighbor(
+        vrf: &mut BgpVrf,
+        addr: std::net::IpAddr,
+    ) -> mpsc::UnboundedReceiver<crate::bfd::inst::ClientReq> {
+        let (bfd_tx, bfd_rx) = mpsc::unbounded_channel();
+        vrf.set_bfd_client(Some(bfd_tx));
+        let mut neighbor = crate::bgp::vrf_config::BgpVrfNeighborConfig {
+            remote_as: Some(65001),
+            ..Default::default()
+        };
+        neighbor.config.bfd.enable = Some(true);
+        let (remote_as, config, knobs) = super::super::spawn::resolve_vrf_peer_config(
+            &addr,
+            &neighbor,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("neighbor with remote-as resolves");
+        vrf.process_global_msg(BgpVrfMsg::AddPeer {
+            addr,
+            remote_as,
+            config: Box::new(config),
+            knobs: Box::new(knobs),
+            policy_refs: std::collections::BTreeMap::new(),
+        });
+        bfd_rx
+    }
+
     /// A connection from neighbor `addr`, handed to the task as its
     /// listener hands one over. Returns the neighbor's end as a plain
     /// socket: what it reads is what the kernel has for it, whatever the
@@ -5134,6 +5171,40 @@ mod tests {
         assert!(!peer.no_vrf);
         assert!(peer.is_dialable());
         assert!(peer.active, "started");
+    }
+
+    /// An instance without its VRF has no BFD session for a neighbor
+    /// either. BFD sends from a socket that is in no VRF: a session a
+    /// task without its VRF asked for would run over the default table,
+    /// to a neighbor the instance runs no BGP session with. A task
+    /// started without the VRF asks for none, at any reconcile, and a
+    /// task whose VRF is about to go gives back the one it has.
+    #[tokio::test]
+    async fn an_instance_without_its_vrf_has_no_bfd_session() {
+        use crate::bfd::inst::ClientReq;
+
+        let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+
+        let (mut vrf, _inbox) = vrf_without_its_vrf("vrf-absent");
+        let mut asked = add_bfd_neighbor(&mut vrf, a);
+        let ident = vrf.peers.get(&a).expect("the neighbor is configured").ident;
+        vrf.bfd_reconcile(ident);
+        assert!(asked.try_recv().is_err(), "no session is asked for");
+        assert!(vrf.peers.get(&a).unwrap().bfd_session_key.is_none());
+
+        let (mut vrf, _inbox) = vrf_for_going("vrf-there");
+        let mut asked = add_bfd_neighbor(&mut vrf, a);
+        let subscribed = std::iter::from_fn(|| asked.try_recv().ok())
+            .any(|r| matches!(r, ClientReq::Subscribe { key, .. } if key.remote == a));
+        assert!(subscribed, "in the VRF the neighbor has its session");
+        assert!(vrf.peers.get(&a).unwrap().bfd_session_key.is_some());
+
+        let (hold, _released) = crate::rib::api::vrf_hold();
+        vrf.vrf_going(hold).await;
+        let given_back = std::iter::from_fn(|| asked.try_recv().ok())
+            .any(|r| matches!(r, ClientReq::Unsubscribe { key, .. } if key.remote == a));
+        assert!(given_back, "and gives it back when the VRF is about to go");
+        assert!(vrf.peers.get(&a).unwrap().bfd_session_key.is_none());
     }
 
     /// The event loop takes the message, and goes on to the next.

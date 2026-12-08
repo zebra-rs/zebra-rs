@@ -2473,6 +2473,19 @@ impl Bgp {
         let Some(cfg) = self.vrfs.get(name).cloned() else {
             return;
         };
+        // An instance without its VRF holds no SID, and is given none.
+        // One whose VRF is being deleted still has the SID of the pool
+        // that was reset: that goes now, with nothing in its place, and
+        // the function is not released a second time when the VRF is
+        // gone.
+        if self.vrf_there(name).is_none() {
+            if let Some(handle) = self.vrf_registry.get_mut(name)
+                && let Some((addr, _function)) = handle.srv6_sid.take()
+            {
+                self.rib_subscriber.send_sid_del(addr);
+            }
+            return;
+        }
         let preserved_label = if let Some(handle) = self.vrf_registry.remove(name) {
             super::vrf::despawn_bgp_vrf(name, &handle, &self.rib_subscriber, &self.policy_tx);
             self.unregister_vrf_show(name);
@@ -2485,7 +2498,7 @@ impl Bgp {
         } else {
             return;
         };
-        let kernel = self.rib_known_vrfs.get(name).cloned();
+        let kernel = self.vrf_there(name);
         let srv6 = self.alloc_vrf_sid(&cfg);
         let new_handle = self.spawn_vrf_task(name, &cfg, preserved_label, kernel, srv6);
         self.seed_mup_segment_catalog(&new_handle);
@@ -3359,19 +3372,26 @@ impl Bgp {
             let Some(cfg) = self.vrfs.get(&name).cloned() else {
                 continue;
             };
-            let kernel = self.rib_known_vrfs.get(&name).cloned();
-            // Allocate a fresh MPLS label for this VRF — used in
-            // every `BgpGlobalMsg::Export` it emits and bound to an
-            // AF_MPLS ILM for PE-side decap. The 20-bit label space
-            // is large enough that the `.unwrap_or(0)` fallback
-            // effectively never fires; 0 would mean "no label"
-            // downstream, which the Export handler already treats
-            // as "skip label install" — a safe degradation.
-            let label = self.alloc_vrf_label();
-            // Allocate the per-VRF End.DT46 service SID for srv6-mode
-            // VRFs (None for MPLS-mode, or srv6 before the locator
-            // resolves — reconciled on the next locator update).
-            let srv6 = self.alloc_vrf_sid(&cfg);
+            let kernel = self.vrf_there(&name);
+            // An instance without its VRF holds nothing: its task is
+            // started with no label and no SID, and gets them when the
+            // VRF is there (`maybe_respawn_vrf_with_kernel_ctx`).
+            let (label, srv6) = if kernel.is_some() {
+                // Allocate a fresh MPLS label for this VRF — used in
+                // every `BgpGlobalMsg::Export` it emits and bound to an
+                // AF_MPLS ILM for PE-side decap. The 20-bit label space
+                // is large enough that the `.unwrap_or(0)` fallback
+                // effectively never fires; 0 would mean "no label"
+                // downstream, which the Export handler already treats
+                // as "skip label install" — a safe degradation.
+                let label = self.alloc_vrf_label();
+                // Allocate the per-VRF End.DT46 service SID for srv6-mode
+                // VRFs (None for MPLS-mode, or srv6 before the locator
+                // resolves — reconciled on the next locator update).
+                (label, self.alloc_vrf_sid(&cfg))
+            } else {
+                (0, None)
+            };
             let handle = self.spawn_vrf_task(&name, &cfg, label, kernel, srv6);
             self.seed_mup_segment_catalog(&handle);
             self.register_vrf_show(&name, &handle);
@@ -3823,9 +3843,19 @@ impl Bgp {
         // Preserve the same End.DT46 SID across the respawn so a PE that
         // already learned it stays valid; this respawn is what actually
         // installs the decap, now that the kernel table id is known.
-        let srv6 = self.preserved_srv6(preserved_sid);
+        //
+        // The task this one replaces ran without the VRF, as a rule, and
+        // held neither label nor SID: both are allocated here.
+        let label = match preserved_label {
+            0 => self.alloc_vrf_label(),
+            label => label,
+        };
+        let srv6 = match self.preserved_srv6(preserved_sid) {
+            Some(srv6) => Some(srv6),
+            None => self.alloc_vrf_sid(&cfg),
+        };
         let table_id = kernel.table_id;
-        let new_handle = self.spawn_vrf_task(name, &cfg, preserved_label, Some(kernel), srv6);
+        let new_handle = self.spawn_vrf_task(name, &cfg, label, Some(kernel), srv6);
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
@@ -5697,15 +5727,26 @@ impl Bgp {
                 let membership = self.local_rtc_membership();
                 self.rib_known_vrfs.remove(&name);
                 self.rtc_membership_changed(membership);
-                // No despawn here — the VRF could come back, and the
-                // per-VRF task carries the YANG intent. Its sessions
-                // were closed at `VrfGoing` and its peers rest until
-                // `VrfAdd` spawns it again. If the
-                // operator subsequently deletes the BGP VRF block,
-                // `apply_vrf_commit_diff` handles teardown.
+                // What the instance held in the VRF goes with it: the
+                // routes it exported, its label and the label's
+                // decapsulation, its SID, its subscription to the VRF's
+                // table. Its sessions were closed at `VrfGoing`. The
+                // task that ran in the VRF is torn down as a commit
+                // that deletes the instance tears it down, and one
+                // that holds nothing is started in its place: the BGP
+                // configuration stays, `show bgp vrf` answers, and the
+                // neighbors rest until `VrfAdd` starts the instance in
+                // the VRF again.
+                //
                 // The kernel VRF (and its End.DT46 decap) is gone, so
-                // withdraw any DSD segment route that depended on it.
-                self.reconcile_mup_segment();
+                // any DSD segment route that depended on it is
+                // withdrawn as well (`reconcile_mup_segment`, which
+                // the replacement of a task ends with).
+                if self.vrf_registry.contains_key(&name) {
+                    self.replace_vrf_tasks(vec![name.clone()], vec![name]);
+                } else {
+                    self.reconcile_mup_segment();
+                }
             }
             RibRx::VrfRouteTargets {
                 name,
@@ -6134,9 +6175,10 @@ impl Bgp {
     /// Room returned after a service label could not be had, the dynamic
     /// range full: give what went without its label. A VRF that spawned
     /// with label 0 gets one and respawns, so it stamps exports and
-    /// installs its decap ILM; EVIs, Ethernet Segments and VPWS services
-    /// reconcile theirs. What still finds no label waits for the next
-    /// room.
+    /// installs its decap ILM (not the instance without its VRF, which
+    /// has no label by rule: `Self::vrf_there`); EVIs, Ethernet Segments
+    /// and VPWS services reconcile theirs. What still finds no label
+    /// waits for the next room.
     pub(super) fn service_labels_reconcile(&mut self) {
         let unlabelled: Vec<String> = self
             .vrf_registry
@@ -6562,6 +6604,21 @@ impl Bgp {
         self.rib_subscriber.send_ilm_del(label, entry);
     }
 
+    /// The kernel VRF `name`, if it is there for a BGP instance to run
+    /// in: the RIB has announced it (`RibRx::VrfAdd`) and not its
+    /// deletion (`RibRx::VrfGoing`).
+    ///
+    /// An instance without its VRF runs no session and holds nothing:
+    /// no label, no SID, no route exported. Its task is started without
+    /// them, and what it exports is not taken
+    /// (`process_vrf_global_msg`).
+    pub(super) fn vrf_there(&self, name: &str) -> Option<RibKnownVrf> {
+        self.rib_known_vrfs
+            .get(name)
+            .filter(|known| !known.going)
+            .cloned()
+    }
+
     /// Start the task of VRF `name`, with what every VRF's task is
     /// given of this instance. A VRF's task is started in four places —
     /// at a commit, and again for its kernel device, its label or its
@@ -6680,10 +6737,14 @@ impl Bgp {
         let Some(cfg) = self.vrfs.get(name).cloned() else {
             return;
         };
+        // An instance without its VRF is label-less by rule.
+        let kernel = self.vrf_there(name);
+        if kernel.is_none() {
+            return;
+        }
         let Some(label) = self.service_labels.alloc() else {
             return;
         };
-        let kernel = self.rib_known_vrfs.get(name).cloned();
         let preserved_sid = if let Some(handle) = self.vrf_registry.remove(name) {
             super::vrf::despawn_bgp_vrf(name, &handle, &self.rib_subscriber, &self.policy_tx);
             self.unregister_vrf_show(name);
@@ -8737,6 +8798,11 @@ impl Bgp {
                     );
                     return;
                 };
+                // An instance without its VRF exports nothing: there is
+                // no table for what a remote PE would send to it.
+                if self.vrf_there(&vrf).is_none() {
+                    return;
+                }
                 let export_rts = self
                     .rib_known_vrfs
                     .get(&vrf)
@@ -8967,6 +9033,10 @@ impl Bgp {
                     );
                     return;
                 };
+                // As for IPv4: nothing is exported without the VRF.
+                if self.vrf_there(&vrf).is_none() {
+                    return;
+                }
                 let export_rts = self
                     .rib_known_vrfs
                     .get(&vrf)
