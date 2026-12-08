@@ -4,7 +4,8 @@
 use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 
-use bmp_packet::Stat;
+use bgp_packet::OpenPacket;
+use bmp_packet::{PeerDownTlv, PeerUpTlv, Stat};
 use ipnet::{IpNet, Ipv4Net};
 
 use crate::bgp::peer_map::PeerMap;
@@ -20,6 +21,7 @@ const V4: BmpFamily = BmpFamily::Ipv4;
 const V6: BmpFamily = BmpFamily::Ipv6;
 const PRE: BmpView = BmpView::PrePolicy;
 const POST: BmpView = BmpView::PostPolicy;
+const LOC: BmpView = BmpView::LocRib;
 
 /// The route distinguisher 65000:`n`, as a VPN route carries it.
 fn rd(n: u8) -> [u8; 8] {
@@ -29,7 +31,16 @@ fn rd(n: u8) -> [u8; 8] {
 /// The BMP side of the task of a VRF whose route distinguisher is
 /// 65000:`n`.
 fn vrf(n: u8) -> Bmp {
-    Bmp::of_a_vrf(Some(BmpScope::Rd(rd(n))))
+    Bmp::of_a_vrf(&format!("vrf-{n}"), Some(BmpScope::Rd(rd(n))))
+}
+
+/// Who the Loc-RIB of that VRF says it is: the router's AS, and a BGP
+/// Identifier of the VRF's own.
+fn vrf_identity(n: u8) -> LocRibIdentity {
+    LocRibIdentity {
+        asn: 65001,
+        router_id: Ipv4Addr::new(10, 255, 0, n),
+    }
 }
 
 /// The Peer Up of the neighbor 192.0.2.`last_octet` of that VRF.
@@ -40,8 +51,17 @@ fn vrf_peer_up(n: u8, last_octet: u8) -> bmp_packet::PeerUp {
     up
 }
 
-/// Who a per-peer header names: `global 192.0.2.1`, `rd1 192.0.2.1`.
+/// Who a per-peer header names: `global 192.0.2.1`, `rd1 192.0.2.1`,
+/// and for the Loc-RIB of an instance `loc-rib global`, `loc-rib rd1`.
 fn who(peer: &PerPeerHeader) -> String {
+    if peer.peer_type == PeerType::LocRibInstance {
+        assert_eq!(peer.address, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        if peer.distinguisher == [0; 8] {
+            return "loc-rib global".to_string();
+        }
+        assert_eq!(peer.distinguisher[..7], rd(0)[..7]);
+        return format!("loc-rib rd{}", peer.distinguisher[7]);
+    }
     let instance = match peer.peer_type {
         PeerType::GlobalInstance => "global".to_string(),
         PeerType::RdInstance if peer.distinguisher == [0; 8] => "rd-zero".to_string(),
@@ -55,12 +75,33 @@ fn who(peer: &PerPeerHeader) -> String {
 }
 
 /// A message in a line: `up rd1 192.0.2.1`, `down rd1 192.0.2.1
-/// deconfigured`.
+/// deconfigured`. A Loc-RIB comes and goes with the name of its table:
+/// `up loc-rib rd1 vrf-1`, `down loc-rib rd1 closed vrf-1`.
 fn said(message: &BmpMessage) -> String {
     match message {
-        BmpMessage::PeerUp(up) => format!("up {}", who(&up.peer)),
+        BmpMessage::PeerUp(up) => {
+            let name: String = up
+                .tlvs
+                .iter()
+                .filter_map(|tlv| match tlv {
+                    PeerUpTlv::VrfTableName(name) => Some(format!(" {name}")),
+                    _ => None,
+                })
+                .collect();
+            format!("up {}{name}", who(&up.peer))
+        }
         BmpMessage::PeerDown(down) => {
             let why = match &down.reason {
+                PeerDownReason::LocalSystemClosed(tlvs) => {
+                    let names: Vec<&str> = tlvs
+                        .iter()
+                        .filter_map(|tlv| match tlv {
+                            PeerDownTlv::VrfTableName(name) => Some(name.as_str()),
+                            _ => None,
+                        })
+                        .collect();
+                    format!("closed {}", names.join(","))
+                }
                 PeerDownReason::PeerDeconfigured => "deconfigured".to_string(),
                 PeerDownReason::RemoteNoNotification => "remote".to_string(),
                 PeerDownReason::LocalNoNotification { fsm_event } => format!("local/{fsm_event}"),
@@ -94,7 +135,28 @@ impl Router {
 
     /// Take the next notice of a target task, pass it on to `vrfs` as
     /// the default instance does, and act on it. Says which it was.
+    /// None of the VRFs says who its Loc-RIB is: they report their
+    /// neighbors.
     async fn notice_with(&mut self, vrfs: &mut [&mut Bmp]) -> &'static str {
+        let mut vrfs: Vec<(&mut Bmp, Option<LocRibIdentity>)> =
+            vrfs.iter_mut().map(|bmp| (&mut **bmp, None)).collect();
+        self.notice_to(&mut vrfs).await
+    }
+
+    /// [`Self::notice_with`] as the task of each of `vrfs` takes the
+    /// notice: saying who the VRF's Loc-RIB is.
+    async fn notice_vrfs(&mut self, vrfs: &mut [&mut Vrf]) -> &'static str {
+        let mut vrfs: Vec<(&mut Bmp, Option<LocRibIdentity>)> = vrfs
+            .iter_mut()
+            .map(|vrf| {
+                let identity = vrf.identity();
+                (&mut vrf.bmp, Some(identity))
+            })
+            .collect();
+        self.notice_to(&mut vrfs).await
+    }
+
+    async fn notice_to(&mut self, vrfs: &mut [(&mut Bmp, Option<LocRibIdentity>)]) -> &'static str {
         let message = timeout(PATIENCE, self.rx.recv())
             .await
             .expect("a notice")
@@ -107,8 +169,8 @@ impl Router {
             BmpNotice::Down { .. } => "down",
             BmpNotice::StatsDue { .. } => "stats",
         };
-        for vrf in vrfs.iter_mut() {
-            let due = vrf.notice(notice.clone(), &Default::default(), None);
+        for (vrf, identity) in vrfs.iter_mut() {
+            let due = vrf.notice(notice.clone(), &Default::default(), *identity);
             assert_eq!(due.is_some(), kind == "stats");
         }
         self.due = self
@@ -135,11 +197,17 @@ impl Vrf {
         }
     }
 
+    /// Who the VRF's Loc-RIB says it is (`BgpVrf::bmp_identity`).
+    fn identity(&self) -> LocRibIdentity {
+        vrf_identity(self.n)
+    }
+
     /// The default instance tells the VRF the targets it reports to, as
     /// the task takes that (`BgpVrf::process_global_msg`).
     fn follow(&mut self, seeds: Vec<TargetSeed>) {
-        self.bmp.follow(seeds, &PeerMap::new());
-        self.bmp.watch_adj_ribs_in(&mut self.shard);
+        let identity = self.identity();
+        self.bmp.follow(seeds, &PeerMap::new(), Some(identity));
+        self.bmp.watch_ribs(&mut self.shard);
     }
 
     /// The session of the VRF's neighbor `ident` is Established and
@@ -176,9 +244,11 @@ impl Vrf {
         self.shard.v4.select_best_path(prefix);
     }
 
-    /// What the VRF's task does at the end of each turn of its loop.
+    /// What the VRF's task does at the end of each turn of its loop
+    /// (`BgpVrf::bmp_upkeep`).
     fn upkeep(&mut self) {
-        self.bmp.adj_rib_in_upkeep(&mut self.shard);
+        let identity = self.identity();
+        self.bmp.upkeep(&mut self.shard, Some(identity));
     }
 
     /// Take the wake-ups of the initial dump on `target` until it is
@@ -238,7 +308,7 @@ async fn a_vrf_joins_the_session_that_is_open() {
     let up = vrf_peer_up(1, 1);
     red.record_peer(1, up.clone(), Default::default());
     assert_eq!(red.peers[&1].epoch, router.bmp.peers[&1].epoch);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert!(red.is_active());
     assert!(red.targets["c1"].is_up());
     assert_eq!(red.targets["c1"].id, router.target("c1").id);
@@ -276,7 +346,7 @@ async fn a_session_that_opens_is_told_the_neighbors_of_a_vrf() {
     // No station yet: the target waits.
     router.add("c1", BmpTargetConfig::default());
     let mut red = vrf(1);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert!(red.is_active());
     assert!(!red.targets["c1"].is_up());
     red.peer_up(1, vrf_peer_up(1, 1), Default::default());
@@ -286,7 +356,7 @@ async fn a_session_that_opens_is_told_the_neighbors_of_a_vrf() {
     // VRF is told the target again, as after every commit.
     let located = config(station.port());
     router.bmp.targets.get_mut("c1").unwrap().reconfig(&located);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert_eq!(red.targets["c1"].config, located);
     assert!(!red.targets["c1"].is_up());
 
@@ -299,7 +369,7 @@ async fn a_session_that_opens_is_told_the_neighbors_of_a_vrf() {
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.2");
 
     // Told again with nothing changed: nothing is said twice.
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     router.bmp.peer_up(9, peer_up(9), Default::default());
     assert_eq!(said(&conn.expect().await), "up global 192.0.2.9");
 
@@ -349,14 +419,14 @@ async fn a_vrf_that_stops_reporting_takes_its_neighbors_back() {
     let mut red = vrf(1);
     red.record_peer(1, vrf_peer_up(1, 1), Default::default());
     red.record_peer(2, vrf_peer_up(1, 2), Default::default());
-    red.follow(router.seeds(&["c1", "c2"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1", "c2"]), &PeerMap::new(), None);
     for conn in [&mut c1, &mut c2] {
         assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.1");
         assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.2");
     }
 
     // No longer to c1.
-    red.follow(router.seeds(&["c2"]), &PeerMap::new());
+    red.follow(router.seeds(&["c2"]), &PeerMap::new(), None);
     assert!(!red.targets.contains_key("c1"));
     assert_eq!(said(&c1.expect().await), "down rd1 192.0.2.1 deconfigured");
     assert_eq!(said(&c1.expect().await), "down rd1 192.0.2.2 deconfigured");
@@ -364,11 +434,11 @@ async fn a_vrf_that_stops_reporting_takes_its_neighbors_back() {
     assert_eq!(red.peers_up().load(Ordering::Relaxed), 2);
 
     // A name no target has is none to report to.
-    red.follow(router.seeds(&["c2", "c9"]), &PeerMap::new());
+    red.follow(router.seeds(&["c2", "c9"]), &PeerMap::new(), None);
     assert_eq!(red.targets.len(), 1);
 
     // No longer to any.
-    red.follow(Vec::new(), &PeerMap::new());
+    red.follow(Vec::new(), &PeerMap::new(), None);
     assert!(!red.is_active());
     assert_eq!(said(&c2.expect().await), "down rd1 192.0.2.1 deconfigured");
     assert_eq!(said(&c2.expect().await), "down rd1 192.0.2.2 deconfigured");
@@ -401,10 +471,10 @@ async fn a_vrf_whose_task_ends_has_its_neighbors_reported_down() {
     let mut red = vrf(1);
     red.record_peer(1, vrf_peer_up(1, 1), Default::default());
     red.record_peer(2, vrf_peer_up(1, 2), Default::default());
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     let mut blue = vrf(2);
     blue.record_peer(1, vrf_peer_up(2, 1), Default::default());
-    blue.follow(router.seeds(&["c1"]), &PeerMap::new());
+    blue.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     for up in ["up rd1 192.0.2.1", "up rd1 192.0.2.2", "up rd2 192.0.2.1"] {
         assert_eq!(said(&conn.expect().await), up);
     }
@@ -458,13 +528,13 @@ async fn a_vrf_started_again_takes_the_place_of_the_task_before() {
     let mut old = vrf(1);
     old.record_peer(1, vrf_peer_up(1, 1), Default::default());
     old.record_peer(2, vrf_peer_up(1, 2), Default::default());
-    old.follow(router.seeds(&["c1"]), &PeerMap::new());
+    old.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.1");
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.2");
 
     // The new task, and its neighbor 192.0.2.1 under another ident.
     let mut new = vrf(1);
-    new.follow(router.seeds(&["c1"]), &PeerMap::new());
+    new.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     new.peer_up(7, vrf_peer_up(1, 1), Default::default());
     assert_eq!(said(&conn.expect().await), "down rd1 192.0.2.1 local/2");
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.1");
@@ -482,15 +552,15 @@ async fn a_vrf_started_again_takes_the_place_of_the_task_before() {
     // A neighbor of another VRF, or of the default instance, at the
     // same address is another peer and takes nobody's place.
     let mut blue = vrf(2);
-    blue.follow(router.seeds(&["c1"]), &PeerMap::new());
+    blue.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     blue.peer_up(1, vrf_peer_up(2, 1), Default::default());
     assert_eq!(said(&conn.expect().await), "up rd2 192.0.2.1");
     router.bmp.peer_up(1, peer_up(1), Default::default());
     assert_eq!(said(&conn.expect().await), "up global 192.0.2.1");
     // The peer type is part of who a peer is: a VRF whose route
     // distinguisher is all zeros is not the default instance.
-    let mut zero = Bmp::of_a_vrf(Some(BmpScope::Rd([0; 8])));
-    zero.follow(router.seeds(&["c1"]), &PeerMap::new());
+    let mut zero = Bmp::of_a_vrf("zero", Some(BmpScope::Rd([0; 8])));
+    zero.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     let mut up = peer_up(1);
     up.peer.peer_type = PeerType::RdInstance;
     zero.peer_up(1, up, Default::default());
@@ -522,7 +592,7 @@ async fn a_vrf_that_was_not_told_of_a_session_joins_it_when_told_the_targets() {
     // No station yet: the target waits, and the VRF follows it so.
     router.add("c1", BmpTargetConfig::default());
     let mut red = vrf(1);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     red.peer_up(1, vrf_peer_up(1, 1), Default::default());
     let located = config(station.port());
     router.bmp.targets.get_mut("c1").unwrap().reconfig(&located);
@@ -533,7 +603,7 @@ async fn a_vrf_that_was_not_told_of_a_session_joins_it_when_told_the_targets() {
     assert_eq!(said(&conn.expect().await), "initiation");
     assert!(!red.targets["c1"].is_up());
 
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert_eq!(red.targets["c1"].session(), router.target("c1").session());
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.1");
 }
@@ -551,7 +621,7 @@ async fn a_vrf_follows_a_target_through_a_change_of_its_configuration() {
     assert_eq!(router.notice().await, "up");
     let mut red = vrf(1);
     red.record_peer(1, vrf_peer_up(1, 1), Default::default());
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert_eq!(said(&conn.expect().await), "initiation");
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.1");
     let session = red.targets["c1"].session();
@@ -567,7 +637,7 @@ async fn a_vrf_follows_a_target_through_a_change_of_its_configuration() {
         .get_mut("c1")
         .unwrap()
         .reconfig(&reporting);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert_eq!(red.targets["c1"].config, reporting);
     assert_eq!(red.targets["c1"].session(), session);
     router.bmp.peer_up(9, peer_up(9), Default::default());
@@ -585,7 +655,7 @@ async fn a_vrf_follows_a_target_through_a_change_of_its_configuration() {
         .unwrap()
         .reconfig(&elsewhere);
     assert!(!router.target("c1").is_up());
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert!(!red.targets["c1"].is_up());
     assert_eq!(red.targets["c1"].config, elsewhere);
     // Nothing of the VRF is taken back on the session that ends: the
@@ -614,14 +684,14 @@ async fn a_target_configured_again_under_its_name_is_another_target() {
     assert_eq!(router.notice().await, "up");
     let mut red = vrf(1);
     red.record_peer(1, vrf_peer_up(1, 1), Default::default());
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert_eq!(said(&conn.expect().await), "initiation");
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.1");
     let (first, session) = (red.targets["c1"].id, red.targets["c1"].session().unwrap());
 
     router.bmp.targets.remove("c1").unwrap().stop();
     router.add("c1", BmpTargetConfig::default());
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     assert_ne!(red.targets["c1"].id, first);
     assert_eq!(red.targets["c1"].id, router.target("c1").id);
     assert!(!red.targets["c1"].is_up());
@@ -640,7 +710,7 @@ async fn a_target_configured_again_under_its_name_is_another_target() {
 
     let located = config(again.port());
     router.bmp.targets.get_mut("c1").unwrap().reconfig(&located);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     let mut conn = again.accept().await;
     // The first task's Down, if it got to send one, then the second's Up.
     while router.notice_with(&mut [&mut red]).await != "up" {}
@@ -649,61 +719,467 @@ async fn a_target_configured_again_under_its_name_is_another_target() {
     assert_eq!(said(&conn.expect().await), "up rd1 192.0.2.1");
 }
 
-/// A VRF reports its neighbors' Adj-RIBs-In and not its own Loc-RIB:
-/// on a target that is shown both, a session starts with a dump of what
-/// the VRF's neighbors sent, and no Loc-RIB of the VRF is announced.
+/// A VRF reports its own Loc-RIB next to the default instance's, on a
+/// target that is shown it: an emulated peer under the VRF's name, the
+/// distinguisher of the VRF's neighbors, and the VRF's AS and BGP
+/// Identifier (RFC 9069 §5.1, §5.2.1). A session starts with every route
+/// the VRF has selected — a neighbor's, or one it imports or originates —
+/// after the Adj-RIBs-In of its neighbors.
 #[tokio::test]
-async fn a_vrf_shows_its_adj_ribs_in_and_not_its_loc_rib() {
+async fn a_vrf_announces_its_loc_rib_next_to_the_default_instances() {
     let station = Station::new().await;
     let mut router = Router::new();
-    let mut shown = showing(station.port(), &[(V4, PRE)]);
-    shown
-        .afi_safi
-        .entry(V4)
-        .or_default()
-        .set(BmpView::LocRib, true);
-    router.add("c1", shown);
+    router.add("c1", showing(station.port(), &[(V4, PRE), (V4, LOC)]));
     let mut conn = station.accept().await;
+    // The router's own table has the prefix too, with another path.
+    router.learn(9, "10.1.0.0/16", "65009");
+    router.upkeep();
 
     let mut red = Vrf::new(1);
     red.follow(router.seeds(&["c1"]));
     red.neighbor(1);
+    // What the VRF has selected: a route of its neighbor, as policy left
+    // it, and one it imported.
     red.receive(1, "10.1.0.0/16", "65001");
+    red.accept(1, "10.1.0.0/16", "65001 65001");
+    red.accept(ORIGINATED_PEER, "10.9.0.0/16", "65100");
     // A session that has not opened is told nothing.
     red.upkeep();
-    assert_eq!(router.notice_with(&mut [&mut red.bmp]).await, "up");
-    // The default instance has a Loc-RIB to show, and no neighbor.
-    assert!(router.target("c1").loc_rib().is_some());
-    // The VRF has a dump of its neighbor's routes to run, and no
-    // Loc-RIB.
-    assert!(red.bmp.targets["c1"].dump_running());
     assert!(red.bmp.targets["c1"].loc_rib().is_none());
-    red.dump("c1").await;
-    assert!(red.bmp.targets["c1"].loc_rib().is_none());
-    assert_eq!(red.bmp.targets["c1"].adj_in_dump(), Some((false, 1)));
+    assert_eq!(router.notice_vrfs(&mut [&mut red]).await, "up");
 
-    // On the wire the two instances are mixed; each says its own.
-    let mut mine = Vec::new();
-    let mut loc_rib = 0;
-    while mine.len() < 3 {
-        match conn.expect().await {
-            BmpMessage::Initiation(_) => {}
-            BmpMessage::PeerUp(up) if up.peer.peer_type == PeerType::LocRibInstance => {
-                assert_eq!(up.peer.distinguisher, [0; 8], "the default instance's");
-                loc_rib += 1;
-            }
-            BmpMessage::RouteMonitoring(monitoring)
-                if monitoring.peer.peer_type == PeerType::LocRibInstance => {}
-            other => mine.push(said(&other)),
-        }
-    }
-    assert_eq!(loc_rib, 1);
+    assert_eq!(read(&mut conn, 2).await, ["initiation", "up rd1 192.0.2.1"]);
+    let BmpMessage::PeerUp(up) = conn.expect().await else {
+        panic!("the Peer Up of the VRF's Loc-RIB");
+    };
+    assert_eq!(up.peer.peer_type, PeerType::LocRibInstance);
+    assert_eq!(up.peer.distinguisher, rd(1));
+    assert_eq!(up.peer.address, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    assert_eq!(up.peer.asn, 65001);
+    assert_eq!(up.peer.bgp_id, Ipv4Addr::new(10, 255, 0, 1));
+    assert_eq!(up.tlvs, [PeerUpTlv::VrfTableName("vrf-1".to_string())]);
+    // The OPEN nobody sent is the VRF's, not the router's.
+    assert_eq!(up.sent_open, up.received_open);
+    let (_, open) = OpenPacket::parse_packet(up.sent_open.as_bytes()).unwrap();
+    assert_eq!(open.bgp_id, [10, 255, 0, 1]);
+    // The router's own is as it ever was.
+    let BmpMessage::PeerUp(global) = conn.expect().await else {
+        panic!("the Peer Up of the router's Loc-RIB");
+    };
+    assert_eq!(global.peer.peer_type, PeerType::LocRibInstance);
+    assert_eq!(global.peer.distinguisher, [0; 8]);
+    assert_eq!(global.peer.bgp_id, Ipv4Addr::new(1, 1, 1, 1));
+    assert_eq!(global.tlvs, [PeerUpTlv::VrfTableName("global".to_string())]);
+
+    // Each instance dumps its own: the VRF its neighbor's routes, then
+    // its Loc-RIB.
+    red.dump("c1").await;
+    router.dump("c1").await;
     assert_eq!(
-        mine,
+        read(&mut conn, 7).await,
         [
-            "up rd1 192.0.2.1",
             "rd1 192.0.2.1 65001/pre +10.1.0.0/16 path=65001",
             "rd1 192.0.2.1 65001/pre eor ipv4",
+            "loc-rib rd1 loc +10.1.0.0/16 path=65001 65001",
+            "loc-rib rd1 loc +10.9.0.0/16 path=65100",
+            "loc-rib rd1 loc eor ipv4",
+            "loc-rib global loc +10.1.0.0/16 path=65009",
+            "loc-rib global loc eor ipv4",
+        ]
+    );
+    assert_eq!(red.bmp.targets["c1"].loc_rib().unwrap().dumped, 2);
+    assert_eq!(router.target("c1").loc_rib().unwrap().dumped, 1);
+    // And nothing else was said.
+    report(&mut red.bmp, 1);
+    assert_eq!(said(&conn.expect().await), "stats rd1 192.0.2.1");
+}
+
+/// What a VRF selects is told as it changes, under the VRF's Loc-RIB.
+/// The default instance has the same prefix with another path, under a
+/// Peer Up of the same epoch: each one's routes go under its own.
+#[tokio::test]
+async fn a_vrf_reports_its_loc_rib_as_it_changes() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, LOC)]));
+    let mut conn = station.accept().await;
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    assert_eq!(router.notice_vrfs(&mut [&mut red]).await, "up");
+    red.dump("c1").await;
+    router.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 5).await,
+        [
+            "initiation",
+            "up loc-rib rd1 vrf-1",
+            "up loc-rib global global",
+            "loc-rib rd1 loc eor ipv4",
+            "loc-rib global loc eor ipv4",
+        ]
+    );
+    assert_eq!(
+        red.bmp.targets["c1"].loc_rib().unwrap().up.epoch,
+        router.target("c1").loc_rib().unwrap().up.epoch,
+        "two instances number their Peer Ups alike"
+    );
+
+    red.accept(1, "10.1.0.0/16", "65001 65001");
+    red.accept(ORIGINATED_PEER, "10.9.0.0/16", "65100");
+    router.learn(1, "10.1.0.0/16", "65009");
+    red.upkeep();
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 3).await,
+        [
+            "loc-rib rd1 loc +10.1.0.0/16 path=65001 65001",
+            "loc-rib rd1 loc +10.9.0.0/16 path=65100",
+            "loc-rib global loc +10.1.0.0/16 path=65009",
+        ]
+    );
+
+    // A better path takes the prefix, and gives it back; with the last
+    // path the prefix goes. Once each: a turn that changed nothing says
+    // nothing.
+    red.accept(2, "10.1.0.0/16", "65002");
+    red.upkeep();
+    red.upkeep();
+    red.withdraw(2, "10.1.0.0/16");
+    red.upkeep();
+    red.withdraw(1, "10.1.0.0/16");
+    red.upkeep();
+    // The router's own route of that prefix stays, and then goes too.
+    router.upkeep();
+    router.forget(1, "10.1.0.0/16");
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 4).await,
+        [
+            "loc-rib rd1 loc +10.1.0.0/16 path=65002",
+            "loc-rib rd1 loc +10.1.0.0/16 path=65001 65001",
+            "loc-rib rd1 loc -10.1.0.0/16",
+            "loc-rib global loc -10.1.0.0/16",
+        ]
+    );
+}
+
+/// A VRF that stops reporting to a target takes its Loc-RIB back there:
+/// after the Peer Downs of its neighbors, one with reason 6 and the
+/// table's name (RFC 9069 §5.3). The router's own Loc-RIB is as it was.
+/// When the VRF reports again its Loc-RIB is announced again, and
+/// dumped from the start.
+#[tokio::test]
+async fn a_vrf_that_stops_reporting_takes_its_loc_rib_back() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, LOC)]));
+    let mut conn = station.accept().await;
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    red.neighbor(1);
+    red.accept(1, "10.1.0.0/16", "65001");
+    red.upkeep();
+    assert_eq!(router.notice_vrfs(&mut [&mut red]).await, "up");
+    red.dump("c1").await;
+    router.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 7).await,
+        [
+            "initiation",
+            "up rd1 192.0.2.1",
+            "up loc-rib rd1 vrf-1",
+            "up loc-rib global global",
+            "loc-rib rd1 loc +10.1.0.0/16 path=65001",
+            "loc-rib rd1 loc eor ipv4",
+            "loc-rib global loc eor ipv4",
+        ]
+    );
+
+    red.follow(Vec::new());
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "down rd1 192.0.2.1 deconfigured",
+            "down loc-rib rd1 closed vrf-1",
+        ]
+    );
+    assert!(!red.shard.v4.4.is_enabled(), "nobody to note it for");
+    // What the VRF selects meanwhile is nobody's business.
+    red.accept(1, "10.2.0.0/16", "65001");
+    red.upkeep();
+    router.learn(1, "10.3.0.0/16", "65009");
+    router.upkeep();
+    assert_eq!(
+        said(&conn.expect().await),
+        "loc-rib global loc +10.3.0.0/16 path=65009"
+    );
+
+    // The neighbor is not told again here: the VRF's record of it went
+    // with the last target, and this test has no peer table to read.
+    red.follow(router.seeds(&["c1"]));
+    red.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 4).await,
+        [
+            "up loc-rib rd1 vrf-1",
+            "loc-rib rd1 loc +10.1.0.0/16 path=65001",
+            "loc-rib rd1 loc +10.2.0.0/16 path=65001",
+            "loc-rib rd1 loc eor ipv4",
+        ]
+    );
+}
+
+/// The task of a VRF that ends takes the VRF's Loc-RIB with it: after
+/// the Peer Downs of its neighbors, the Loc-RIB's — reason 6 and the
+/// table's name, as when a router takes a Loc-RIB back, under the header
+/// it was announced with. The Loc-RIBs of the default instance and of
+/// another VRF are not touched.
+#[tokio::test]
+async fn a_vrf_whose_task_ends_has_its_loc_rib_taken_back() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, LOC)]));
+    let mut conn = station.accept().await;
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    red.neighbor(1);
+    let mut blue = Vrf::new(2);
+    blue.follow(router.seeds(&["c1"]));
+    assert_eq!(router.notice_vrfs(&mut [&mut red, &mut blue]).await, "up");
+    red.dump("c1").await;
+    blue.dump("c1").await;
+    router.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 8).await,
+        [
+            "initiation",
+            "up rd1 192.0.2.1",
+            "up loc-rib rd1 vrf-1",
+            "up loc-rib rd2 vrf-2",
+            "up loc-rib global global",
+            "loc-rib rd1 loc eor ipv4",
+            "loc-rib rd2 loc eor ipv4",
+            "loc-rib global loc eor ipv4",
+        ]
+    );
+
+    let before = SystemTime::now();
+    drop(red);
+    assert_eq!(said(&conn.expect().await), "down rd1 192.0.2.1 local/2");
+    let BmpMessage::PeerDown(down) = conn.expect().await else {
+        panic!("the Peer Down of the VRF's Loc-RIB");
+    };
+    assert_eq!(down.peer.peer_type, PeerType::LocRibInstance);
+    assert_eq!(down.peer.distinguisher, rd(1));
+    assert_eq!(down.peer.asn, 65001);
+    assert_eq!(down.peer.bgp_id, Ipv4Addr::new(10, 255, 0, 1));
+    assert!(down.peer.time() >= Some(before - Duration::from_secs(1)));
+    assert_eq!(
+        down.reason,
+        PeerDownReason::LocalSystemClosed(vec![PeerDownTlv::VrfTableName("vrf-1".to_string())])
+    );
+
+    // The others are as they were.
+    blue.accept(ORIGINATED_PEER, "10.2.0.0/16", "65100");
+    blue.upkeep();
+    router.learn(1, "10.3.0.0/16", "65009");
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "loc-rib rd2 loc +10.2.0.0/16 path=65100",
+            "loc-rib global loc +10.3.0.0/16 path=65009",
+        ]
+    );
+}
+
+/// The task of a VRF that is started again is another instance, and the
+/// one before says that it is gone only when it is dropped. The Loc-RIB
+/// the new one announces takes the place of the old announcement: the
+/// station reads down, then up, and what the old task still says of its
+/// table is not sent — nor is the new Loc-RIB ended when the old task
+/// goes.
+#[tokio::test]
+async fn a_vrf_started_again_announces_its_loc_rib_in_place_of_the_one_before() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, LOC)]));
+    let mut conn = station.accept().await;
+    let mut old = Vrf::new(1);
+    old.accept(ORIGINATED_PEER, "10.1.0.0/16", "65100");
+    old.follow(router.seeds(&["c1"]));
+    assert_eq!(router.notice_vrfs(&mut [&mut old]).await, "up");
+    old.dump("c1").await;
+    router.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 6).await,
+        [
+            "initiation",
+            "up loc-rib rd1 vrf-1",
+            "up loc-rib global global",
+            "loc-rib rd1 loc +10.1.0.0/16 path=65100",
+            "loc-rib rd1 loc eor ipv4",
+            "loc-rib global loc eor ipv4",
+        ]
+    );
+
+    // The new task: its table is built anew.
+    let mut new = Vrf::new(1);
+    new.accept(ORIGINATED_PEER, "10.2.0.0/16", "65100");
+    new.follow(router.seeds(&["c1"]));
+    new.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 4).await,
+        [
+            "down loc-rib rd1 closed vrf-1",
+            "up loc-rib rd1 vrf-1",
+            "loc-rib rd1 loc +10.2.0.0/16 path=65100",
+            "loc-rib rd1 loc eor ipv4",
+        ]
+    );
+
+    // Whatever the old task still says of its table is not sent, and
+    // when it goes the Loc-RIB is not ended a second time.
+    old.accept(ORIGINATED_PEER, "10.3.0.0/16", "65100");
+    old.upkeep();
+    drop(old);
+    new.accept(ORIGINATED_PEER, "10.4.0.0/16", "65100");
+    new.upkeep();
+    assert_eq!(
+        said(&conn.expect().await),
+        "loc-rib rd1 loc +10.4.0.0/16 path=65100"
+    );
+
+    // The Loc-RIB of another VRF takes nobody's place, and the router's
+    // own was never in question.
+    let mut blue = Vrf::new(2);
+    blue.follow(router.seeds(&["c1"]));
+    router.learn(1, "10.5.0.0/16", "65009");
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "up loc-rib rd2 vrf-2",
+            "loc-rib global loc +10.5.0.0/16 path=65009",
+        ]
+    );
+}
+
+/// A VRF whose route distinguisher is all zeros has no Loc-RIB a station
+/// could tell from the router's own: a zero distinguisher says the
+/// default instance. Its neighbors are reported; its Loc-RIB is not, its
+/// table notes nothing for it, and the router's own Loc-RIB is not taken
+/// for it. Neither does a VRF that has no BGP Identifier announce one.
+#[tokio::test]
+async fn a_vrf_with_a_zero_distinguisher_reports_no_loc_rib() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, LOC)]));
+    let mut conn = station.accept().await;
+    let mut zero = Vrf {
+        n: 0,
+        bmp: Bmp::of_a_vrf("zero", Some(BmpScope::Rd([0; 8]))),
+        shard: BgpShard::default(),
+    };
+    assert_eq!(zero.bmp.loc_rib_owner, None);
+    zero.accept(ORIGINATED_PEER, "10.1.0.0/16", "65100");
+    zero.follow(router.seeds(&["c1"]));
+    assert!(!zero.shard.v4.4.is_enabled());
+    let mut up = peer_up(1);
+    up.peer.peer_type = PeerType::RdInstance;
+    zero.bmp
+        .peer_up(1, up, PeerFamilies::new(Some(false), None));
+    // A VRF that is named, and does not know who it is.
+    let mut anon = Vrf::new(3);
+    let nobody = LocRibIdentity {
+        router_id: Ipv4Addr::UNSPECIFIED,
+        ..anon.identity()
+    };
+    anon.bmp
+        .follow(router.seeds(&["c1"]), &PeerMap::new(), Some(nobody));
+
+    assert_eq!(router.notice_vrfs(&mut [&mut zero]).await, "up");
+    zero.upkeep();
+    anon.bmp.upkeep(&mut anon.shard, Some(nobody));
+    assert!(zero.bmp.targets["c1"].loc_rib().is_none());
+    assert!(!zero.bmp.targets["c1"].dump_running());
+    assert!(anon.bmp.targets["c1"].loc_rib().is_none());
+    router.dump("c1").await;
+    router.learn(1, "10.2.0.0/16", "65009");
+    router.upkeep();
+    assert_eq!(
+        read(&mut conn, 5).await,
+        [
+            "initiation",
+            "up rd-zero 192.0.2.1",
+            "up loc-rib global global",
+            "loc-rib global loc eor ipv4",
+            "loc-rib global loc +10.2.0.0/16 path=65009",
+        ]
+    );
+}
+
+/// A round of Statistics Reports has one about the VRF's Loc-RIB where
+/// the session is shown it, after those about the VRF's neighbors: the
+/// routes the VRF has selected, counted in the VRF's tables and not in
+/// the router's.
+#[tokio::test]
+async fn a_vrf_reports_the_statistics_of_its_loc_rib() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, LOC)]));
+    let mut conn = station.accept().await;
+    for prefix in ["10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"] {
+        router.learn(1, prefix, "65009");
+    }
+    router.upkeep();
+    let mut red = Vrf::new(1);
+    red.follow(router.seeds(&["c1"]));
+    red.neighbor(1);
+    red.accept(1, "10.1.0.0/16", "65001");
+    red.accept(ORIGINATED_PEER, "10.9.0.0/16", "65100");
+    red.upkeep();
+    assert_eq!(router.notice_vrfs(&mut [&mut red]).await, "up");
+    red.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 7).await,
+        [
+            "initiation",
+            "up rd1 192.0.2.1",
+            "up loc-rib rd1 vrf-1",
+            "up loc-rib global global",
+            "loc-rib rd1 loc +10.1.0.0/16 path=65001",
+            "loc-rib rd1 loc +10.9.0.0/16 path=65100",
+            "loc-rib rd1 loc eor ipv4",
+        ]
+    );
+
+    let due = BmpNotice::StatsDue {
+        target: "c1".to_string(),
+        id: router.target("c1").id,
+        session: router.target("c1").session().unwrap(),
+    };
+    let round = red
+        .bmp
+        .notice(due, &Default::default(), Some(red.identity()))
+        .expect("a round for the VRF to make");
+    red.bmp.stats_report(round, &red.shard, |ident, _| {
+        Some(vec![Stat::AdjRibIn(ident as u64)])
+    });
+    assert_eq!(said(&conn.expect().await), "stats rd1 192.0.2.1");
+    let BmpMessage::StatisticsReport(report) = conn.expect().await else {
+        panic!("a Statistics Report");
+    };
+    assert_eq!(who(&report.peer), "loc-rib rd1");
+    assert_eq!(
+        report.stats,
+        [
+            Stat::LocRib(2),
+            Stat::LocRibFamily {
+                afi: 1,
+                safi: 1,
+                routes: 2
+            }
         ]
     );
 }
@@ -858,9 +1334,10 @@ async fn a_session_starts_with_the_adj_ribs_in_of_a_vrfs_neighbors() {
     );
 }
 
-/// The tables of a VRF note what changes in the Adj-RIBs-In exactly
-/// while a target the VRF reports to is shown it: by family and by RIB,
-/// whatever the default instance's other targets are shown.
+/// The tables of a VRF note what changes in a RIB exactly while a
+/// target the VRF reports to is shown it: by family and by RIB — the two
+/// Adj-RIBs-In and the Loc-RIB — whatever the default instance's other
+/// targets are shown.
 #[tokio::test]
 async fn the_tables_of_a_vrf_note_what_its_targets_are_shown() {
     let mut router = Router::new();
@@ -891,20 +1368,26 @@ async fn the_tables_of_a_vrf_note_what_its_targets_are_shown() {
     assert_eq!(noting(&red), (true, false, false, true));
     red.follow(router.seeds(&["post6"]));
     assert_eq!(noting(&red), (false, false, false, true));
-    // A target that is shown the Loc-RIB only: nothing of a VRF's.
+    let loc_rib = |vrf: &Vrf| (vrf.shard.v4.4.is_enabled(), vrf.shard.v6.4.is_enabled());
+    assert_eq!(loc_rib(&red), (false, false));
+    // A target that is shown the Loc-RIB of IPv4 only: the selected
+    // paths of that family, and nothing of the Adj-RIBs-In.
     red.follow(router.seeds(&["loc"]));
     assert_eq!(noting(&red), (false, false, false, false));
-    assert!(
-        !red.shard.v4.4.is_enabled(),
-        "the VRF's Loc-RIB is not told"
-    );
+    assert_eq!(loc_rib(&red), (true, false));
+    red.follow(router.seeds(&["loc", "post6"]));
+    assert_eq!(noting(&red), (false, false, false, true));
+    assert_eq!(loc_rib(&red), (true, false));
+    red.follow(router.seeds(&["loc"]));
     // What a target is shown changed: the VRF is told the target again.
-    let shown = showing(1, &[(V4, PRE), (V4, POST)]);
+    let shown = showing(1, &[(V4, PRE), (V4, POST), (V6, LOC)]);
     router.bmp.targets.get_mut("loc").unwrap().reconfig(&shown);
     red.follow(router.seeds(&["loc"]));
     assert_eq!(noting(&red), (true, false, true, false));
+    assert_eq!(loc_rib(&red), (false, true));
     red.follow(Vec::new());
     assert_eq!(noting(&red), (false, false, false, false));
+    assert_eq!(loc_rib(&red), (false, false));
 }
 
 /// A round of Statistics Reports that is due on a session is due for
@@ -1018,7 +1501,7 @@ async fn a_vrf_that_finds_the_queue_full_resets_the_session() {
     let mut conn = station.accept().await;
     assert_eq!(router.notice().await, "up");
     let mut red = vrf(1);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
 
     // Big messages, which the station does not read.
     let big = {
@@ -1075,7 +1558,7 @@ async fn a_vrf_that_ends_on_a_full_queue_resets_the_session() {
     let mut conn = station.accept().await;
     assert_eq!(router.notice().await, "up");
     let mut red = vrf(1);
-    red.follow(router.seeds(&["c1"]), &PeerMap::new());
+    red.follow(router.seeds(&["c1"]), &PeerMap::new(), None);
     // Four in a queue of four, with nothing read in between: the task
     // of the target does not run until this test waits.
     for ident in 1..=4 {
@@ -1280,8 +1763,8 @@ mod default_instance {
         bgp.apply_bmp_commit_diff();
         let seeds = told(&mut red).expect("red is told");
         assert_eq!(seeds[0].config.stats_interval, 60);
-        let mut task = Bmp::of_a_vrf(Some(BmpScope::Rd(rd(1))));
-        task.follow(seeds, &PeerMap::new());
+        let mut task = Bmp::of_a_vrf("vrf-1", Some(BmpScope::Rd(rd(1))));
+        task.follow(seeds, &PeerMap::new(), None);
         assert_eq!(
             task.targets["c1"].session(),
             bgp.bmp.targets["c1"].session()

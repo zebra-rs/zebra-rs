@@ -6,7 +6,7 @@
 //!   session reached Established), and how many routes its Adj-RIBs-In
 //!   hold, in all and per family (gauges, read from the tables when the
 //!   report is made).
-//! * Of the **Loc-RIB** (RFC 9069 §5.5): how many routes it holds, in all
+//! * Of the **Loc-RIB** (RFC 9069 §5.6): how many routes it holds, in all
 //!   and per family monitored.
 //!
 //! A statistic the router does not keep is not sent; RFC 7854 leaves each
@@ -165,7 +165,7 @@ pub fn neighbor(peer: &Peer, held: Option<&ShardAdjIn>, pooled_v4: Option<u64>) 
     stats
 }
 
-/// What a Statistics Report says of the Loc-RIB (RFC 9069 §5.5): the
+/// What a Statistics Report says of the Loc-RIB (RFC 9069 §5.6): the
 /// routes selected, in all and for each of `families`, the ones the
 /// session is shown. `shard` holds the tables — with shard workers
 /// main's mirror of theirs.

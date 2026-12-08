@@ -460,23 +460,15 @@ impl Bgp {
         }
 
         // The tables note what changes in them only while a target is
-        // shown it: the selected paths for the Loc-RIB, the candidate
-        // paths for the Adj-RIBs-In after policy, and what the neighbors
-        // send for the Adj-RIBs-In before it.
+        // shown it ([`Bmp::watch_ribs`], further down).
         let monitored = |family, view| {
             self.bmp
                 .targets
                 .values()
                 .any(|t| t.config.shows(family, view))
         };
-        let (v4, v6) = (BmpFamily::Ipv4, BmpFamily::Ipv6);
-        let loc_rib = (
-            monitored(v4, BmpView::LocRib),
-            monitored(v6, BmpView::LocRib),
-        );
+        let v4 = BmpFamily::Ipv4;
         let pre_v4 = monitored(v4, BmpView::PrePolicy);
-        self.shard.v4.4.set_enabled(loc_rib.0);
-        self.shard.v6.4.set_enabled(loc_rib.1);
 
         // With shard workers the IPv4 Adj-RIBs-In are theirs, and so is
         // the noting of what changes in them: each hands what it noted
@@ -489,9 +481,9 @@ impl Bgp {
             let run = pre_v4.then(|| self.bmp.received_run_starts());
             pool.broadcast(|| ShardMsg::BmpReceivedV4 { run });
         }
-        // The Adj-RIBs-In, both of them, as the task of a VRF does for
-        // its own tables.
-        self.bmp.watch_adj_ribs_in(&mut self.shard);
+        // The tables that are here — the Loc-RIB and the Adj-RIBs-In —
+        // as the task of a VRF does for its own.
+        self.bmp.watch_ribs(&mut self.shard);
     }
 
     /// Record the Peer Up of every session that is Established now.

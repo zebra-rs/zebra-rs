@@ -30,11 +30,13 @@
 //! <target>`) holds a [`Bmp`] of its own, whose handles follow those
 //! targets ([`Bmp::follow`]): it is told of them, and of their sessions,
 //! by the default instance ([`BmpVrfMsg`]), and feeds the same queues
-//! under its own [`BmpInstance`]. It reports its neighbors as the
-//! default instance reports its own — their sessions, their Adj-RIBs-In
-//! and Statistics Reports about them — out of its own tables, with the
-//! same taps, and each instance has an initial dump of its own
-//! ([`target::DumpClaim`]). It does not report its Loc-RIB yet.
+//! under its own [`BmpInstance`]. It reports what the default instance
+//! reports of itself — the sessions of its neighbors, their
+//! Adj-RIBs-In, its Loc-RIB, and Statistics Reports about each — out of
+//! its own tables, with the same taps, and each instance has an initial
+//! dump of its own ([`target::DumpClaim`]). Its Loc-RIB is a peer of
+//! its own next to the default instance's: the VRF's name, and the
+//! distinguisher of its neighbors ([`LocRibOwner`]).
 
 pub mod adj_rib_in;
 pub mod config;
@@ -72,7 +74,7 @@ pub use event::{
     BmpEvent, BmpInstance, BmpNotice, BmpPeerId, BmpPeerUp, BmpScope, DownCause, PeerFamilies,
     StatsDue,
 };
-pub use loc_rib::LocRibIdentity;
+pub use loc_rib::{LocRibIdentity, LocRibOwner};
 use stats::{StatsGather, WorkerCount};
 pub use target::TargetSeed;
 use target::{DumpJob, TargetHandle};
@@ -111,6 +113,10 @@ pub struct Bmp {
     /// VRF that nothing names ([`BmpScope::of_vrf`]): it reports to no
     /// target, whatever it is told to follow.
     pub scope: Option<BmpScope>,
+    /// Whose Loc-RIB it reports: the table's name and its distinguisher.
+    /// `None` for a VRF that has none a station could tell from another
+    /// ([`LocRibOwner::of_a_vrf`]): its Loc-RIB is not reported.
+    pub loc_rib_owner: Option<LocRibOwner>,
     /// The running targets, as of the last commit. In a VRF: the ones
     /// it reports to, followed ([`Self::follow`]).
     pub targets: BTreeMap<String, TargetHandle>,
@@ -148,6 +154,7 @@ impl Default for Bmp {
             vrfs_dirty: false,
             from: BmpInstance::DEFAULT,
             scope: Some(BmpScope::Global),
+            loc_rib_owner: Some(LocRibOwner::global()),
             targets: BTreeMap::new(),
             peers: BTreeMap::new(),
             peers_up: Arc::default(),
@@ -162,13 +169,15 @@ impl Default for Bmp {
 }
 
 impl Bmp {
-    /// The BMP side of the task of a VRF, whose neighbors are reported
-    /// as `scope` says. It reports to nobody until it is told the
-    /// targets to follow ([`Self::follow`]), and never without a scope.
-    pub fn of_a_vrf(scope: Option<BmpScope>) -> Self {
+    /// The BMP side of the task of the VRF `name`, whose neighbors are
+    /// reported as `scope` says, and its Loc-RIB under that name. It
+    /// reports to nobody until it is told the targets to follow
+    /// ([`Self::follow`]), and never without a scope.
+    pub fn of_a_vrf(name: &str, scope: Option<BmpScope>) -> Self {
         Bmp {
             from: BmpInstance::of_a_vrf(),
             scope,
+            loc_rib_owner: scope.and_then(|scope| LocRibOwner::of_a_vrf(name, scope)),
             ..Default::default()
         }
     }
@@ -296,8 +305,14 @@ impl Bmp {
     /// Established session is put on record, and with the last it is
     /// dropped: it is kept only while there is somebody to send it to. A
     /// target whose session is fed from here on, and was not before, is
-    /// told of every one of them there.
-    pub fn follow(&mut self, seeds: Vec<TargetSeed>, peers: &PeerMap) {
+    /// told of every one of them there, and of the VRF's Loc-RIB:
+    /// `identity` is as for [`Self::notice`].
+    pub fn follow(
+        &mut self,
+        seeds: Vec<TargetSeed>,
+        peers: &PeerMap,
+        identity: Option<LocRibIdentity>,
+    ) {
         // A VRF that nothing names has no way to say whose a neighbor
         // is. The default instance does not tell it of a target.
         if self.scope.is_none() {
@@ -313,7 +328,7 @@ impl Bmp {
             _ => {}
         }
         for target in joined {
-            self.session_opened(&target, None);
+            self.session_opened(&target, identity);
         }
     }
 
@@ -375,7 +390,9 @@ impl Bmp {
 
     /// Stop reporting to the target `name`. The sessions of the
     /// neighbors it was told of go on, so each is taken back with a Peer
-    /// Down that says so (RFC 7854 §4.9, reason 5).
+    /// Down that says so (RFC 7854 §4.9, reason 5). The Loc-RIB, if the
+    /// session was shown it, ends as the handle is dropped
+    /// ([`BmpEvent::InstanceGone`]).
     fn leave(&mut self, name: &str) {
         let Some(mut target) = self.targets.remove(name) else {
             return;
@@ -389,9 +406,8 @@ impl Bmp {
     /// A session of `target` is fed from here on: it has just opened, or
     /// this instance has just joined it. RFC 7854 §3.3: a Peer Up for
     /// every monitored peer that is Established; then the RIBs the
-    /// target is shown — the Adj-RIBs-In of those peers, and from the
-    /// default instance the Loc-RIB. `identity` is as for
-    /// [`Self::notice`].
+    /// target is shown — the Adj-RIBs-In of those peers, and the
+    /// instance's Loc-RIB. `identity` is as for [`Self::notice`].
     pub fn session_opened(&mut self, target: &str, identity: Option<LocRibIdentity>) {
         let Some(handle) = self.targets.get_mut(target) else {
             return;
@@ -411,20 +427,28 @@ impl Bmp {
         if handle.adj_in_start(peers) {
             self.arm_tick(None);
         }
-        // Then the Loc-RIB, and every route in it. The task of a VRF
-        // has no identity to give: it reports its neighbors, and not yet
-        // its own Loc-RIB.
+        // Then the Loc-RIB, and every route in it.
         self.loc_rib_sync(identity);
     }
 
-    /// Have the tables of `shard` note what changes in the Adj-RIBs-In
-    /// exactly while a target this instance reports to is shown it: the
-    /// candidate paths for what policy left, and what the neighbors
-    /// send for what was received. Run whenever the targets, or what
-    /// they are shown, may have changed.
-    pub fn watch_adj_ribs_in(&self, shard: &mut BgpShard) {
+    /// Have the tables of `shard` note what changes in a RIB exactly
+    /// while a target this instance reports to is shown it: the selected
+    /// paths for the Loc-RIB — if the instance has one to report — the
+    /// candidate paths for what policy left of the Adj-RIBs-In, and what
+    /// the neighbors send for what was received. Run whenever the
+    /// targets, or what they are shown, may have changed.
+    pub fn watch_ribs(&self, shard: &mut BgpShard) {
         let shown = |family, view| self.targets.values().any(|t| t.config.shows(family, view));
         let (v4, v6) = (BmpFamily::Ipv4, BmpFamily::Ipv6);
+        let loc_rib = self.loc_rib_owner.is_some();
+        shard
+            .v4
+            .4
+            .set_enabled(loc_rib && shown(v4, BmpView::LocRib));
+        shard
+            .v6
+            .4
+            .set_enabled(loc_rib && shown(v6, BmpView::LocRib));
         shard.v4.5.set_enabled(shown(v4, BmpView::PostPolicy));
         shard.v6.5.set_enabled(shown(v6, BmpView::PostPolicy));
         shard
@@ -437,9 +461,10 @@ impl Bmp {
 
     /// A target task reports. A notice from a task that is no longer the
     /// one running under that name is about nothing we hold. `identity`
-    /// is who the Loc-RIB's peer is to say it is, if the session that
-    /// opened is shown a Loc-RIB; `None` leaves that to the next
-    /// [`Self::loc_rib_upkeep`] that is told.
+    /// is who the Loc-RIB's peer is to say it is — the instance's AS and
+    /// BGP Identifier — if the session that opened is shown a Loc-RIB;
+    /// `None` leaves that to the next [`Self::loc_rib_upkeep`] that is
+    /// told.
     ///
     /// Returns the round of Statistics Reports the notice asks for, if
     /// it asks for one: the numbers are the caller's to read
@@ -606,19 +631,20 @@ impl Bmp {
     }
 
     /// Announce the Loc-RIB on every session that is to show it and
-    /// does not, the router being `identity`, and announce it again where
-    /// it was announced as somebody else. `None`: who the router is
-    /// cannot be said right now (a commit is being applied), and
-    /// everything stays as it is.
+    /// does not, the instance being `identity`, and announce it again
+    /// where it was announced as somebody else. `None`: who the instance
+    /// is cannot be said right now (a commit is being applied), and
+    /// everything stays as it is. Nothing is announced of an instance
+    /// that has no Loc-RIB to report ([`Self::loc_rib_owner`]).
     fn loc_rib_sync(&mut self, identity: Option<LocRibIdentity>) {
-        let Some(identity) = identity else {
+        let (Some(identity), Some(owner)) = (identity, &self.loc_rib_owner) else {
             return;
         };
         let mut dumping = false;
         for (name, target) in self.targets.iter_mut() {
             if !target.loc_rib_in_step(identity) {
                 self.epoch = self.epoch.wrapping_add(1);
-                dumping |= target.loc_rib_sync(name, identity, self.epoch);
+                dumping |= target.loc_rib_sync(name, owner, identity, self.epoch);
             }
         }
         if dumping {
