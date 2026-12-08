@@ -1,6 +1,7 @@
 # zebra-rs on VPP — integration design (Plan A vs Plan B)
 
-Status: **proposal — nothing is implemented, nothing was built or run.**
+Status: **Phases 0, 1 and 2 of §9 are built and were run (§9.1 – §9.3);
+everything after them is a proposal.**
 Written: 2026-12-07. Revised the same day: Plan B is now a grpc++ server
 inside VPP, not a separate daemon (D1); the plugin is carried privately (D7),
 targets VPP master (D8), and listens on a path socket (D9).
@@ -416,13 +417,17 @@ thread. The design keeps them apart:
    gRPC thread writes them. The queue is bounded; on overflow the stream is
    closed and the client re-subscribes, which the contract already defines
    as "replay the full set".
-5. **gRPC threads stay off the worker cores.** They are pinned to the main
-   core or a configured control core.
+5. **gRPC threads stay off the cores VPP pins its own threads to**, the
+   main core included: they run on the other CPUs VPP was started on.
+   *(As first written they shared the main core. Phase 2 measured what that
+   costs and moved them, §9.3.)*
 6. **No C++ exception crosses into C**, and the server is shut down from a
    main-loop exit hook, before static destructors run.
 
 The translation follows linux-nl's practice: route add and delete run
 without stopping the workers; everything else takes the worker barrier.
+One exception came out of Phase 2: removing everything a client left stops
+the workers a slice at a time (§9.3).
 
 **Alternative considered for step 2 — the in-process binary API.** A gRPC
 thread could call `vapi_connect_from_vpp` and send ordinary API messages
@@ -466,7 +471,13 @@ moves.
   new client session flushes everything the plugin owns and takes a fresh
   replay, which is what happens today when zebra-rs respawns the eBPF
   engine. With the resync markers of §8.1 the flush becomes a sweep and
-  forwarding is not interrupted.
+  forwarding is not interrupted. *(Built in Phase 2.)* A unary gRPC call
+  has no session the server could see end, so the client names itself:
+  every call carries the metadata `cradle-client-instance`, a number that
+  differs for each start of zebra-rs, and the first call under another
+  number than the last one flushes. It is the counterpart of
+  `engine_start_time`, in the other direction, and like it belongs in
+  `GetCapabilities` once that exists.
 - **Upgrading the plugin means restarting VPP.** VPP cannot reload a plugin.
 - **zebra-rs must never spawn an engine on a VPP host.** Its supervisor
   falls back to spawning the eBPF `cradle` binary when an adopted engine
@@ -790,6 +801,23 @@ zebra-rs (a subset), and the VPP plugin. Pin all three to `cradle-version`.
   and which follows the IGP without zebra-rs touching the route. It is the
   larger change, in the proto and in what the kernel is given, and it
   would take care of the last two points for VPP.
+- **Done: zebra-rs names itself to the engine (§4.4, §9.3).** A tonic
+  interceptor puts `cradle-client-instance`, the time the process started
+  in nanoseconds, on every call of the client in `fib/cradle.rs`. The eBPF
+  engine does not read it.
+- **Put the configured addresses back on a link that comes back under its
+  old name (§9.3).** When VPP restarts, linux-cp makes its taps anew.
+  zebra-rs sees the engine restart and replays, but the addresses of its
+  interface configuration are not applied to the new links, so nothing
+  comes up until zebra-rs restarts as well. IS-IS already replays its
+  deferred configuration for such a link; the RIB's interface
+  configuration does not. Needed before a VPP restart under a running
+  zebra-rs is of any use, with or without the plugin.
+- **Decide what a zebra-rs with an external engine does with the routes
+  its predecessor left in the kernel (§9.3).** Today it has to be started
+  with `--claim-main-bgp`, or a BGP route that survived in the kernel
+  comes back as a kernel route, wins over the BGP route and never reaches
+  VPP.
 - **An explicit external-engine mode — required before first use.** Never
   spawn; probe and reconnect; replay on every reconnect. Without it zebra-rs
   will try to spawn the eBPF `cradle` binary on a VPP host when VPP restarts.
@@ -815,7 +843,10 @@ zebra-rs (a subset), and the VPP plugin. Pin all three to `cradle-version`.
 All carried in the private branch (D7):
 
 - The `cradle` plugin (§4).
-- `__clib_export` markers on the `libvnet` functions it calls.
+- `__clib_export` markers on the `libvnet` functions it calls. One so far:
+  `ip6_mfib_interface_enable_disable` (§9.3). The functions of linux-cp it
+  needs are looked up by name when VPP starts, so the plugin loads without
+  linux-cp too.
 - `linux-nl { no-route-sync }` (D4), in `lcp_nl.c` alone: linux-nl does not
   join the route groups of its notification socket, does not dump routes
   when it resynchronizes, and hands no route to its clients. Everything
@@ -836,6 +867,8 @@ All carried in the private branch (D7):
 | 4 — L2 and single-homed EVPN | Bridge domains, tunnel-per-remote lifecycle, FDB, `WatchFdb`, VNI and VTEP, symmetric IRB, VPWS. | vpp | EVPN-VXLAN, single-homed EVPN-MPLS and VPWS scenarios pass. |
 | 5 — Forwarding plugin | §5.3 items 1–4. | vpp | Multihoming, E-Tree and EVPN-SRv6 scenarios pass. |
 | 6 — Remainder | §5.3 items 5–7, the GTP model, delegated BFD. | vpp, proto | Per feature. |
+
+Done as of 2026-12-08: Phases 0, 1 and 2 (§9.1, §9.2, §9.3). Next is 2b.
 
 Phase 0 needs no product code and tells us early whether linux-cp behaves
 under zebra-rs's protocol load. Phase 1 carries no routing feature on
@@ -952,6 +985,174 @@ VPP test environment), and no BDD feature starts VPP with it yet; that
 comes with Phase 2, whose features need the private VPP anyway. No full
 table was put in the kernel to measure what the option saves.
 
+### 9.3 What Phase 2 built and found
+
+Built on 2026-12-08: in VPP the L3 half of the plugin (`l3.c`, with
+`cradle.rst` beside it as its reference), in zebra-rs the client instance
+of §8.2 and the lab and BDD support below. What follows is what the plan
+did not say and the code had to decide, what was found on the way, and
+the numbers.
+
+**How the contract maps, as built**
+
+- **Nexthops and groups are state of the plugin; routes are not.** A
+  nexthop or a group is kept by its id until a route names it, and the
+  route goes into VPP's FIB with the paths written out, under the source
+  `cradle`. The plugin keeps no copy of a route: it remembers the id a
+  route was added with, in pages indexed by the FIB entry, which is what
+  `Dump` and the flush walk.
+- **A nexthop lives until its client goes, a group until its last route.**
+  The contract has no `DelNexthop`, zebra-rs never frees a nexthop id and
+  takes a new group id for every install (§8.1, last row). Setting an id
+  again changes what later routes get and leaves installed routes alone.
+- **Three kinds of nexthop.** Gateway and interface: a path to that
+  neighbour. Interface alone: the prefix is on the link. Gateway alone:
+  a path the FIB resolves in the table of the route, which is the
+  alternative §8.2 describes for BGP and costs nothing here. Labels,
+  segments and tunnels are kept and answer `UNIMPLEMENTED` when a route
+  uses them; `backup_id` is kept and not used.
+- **The source ranks above linux-nl's and below the interfaces'.** A
+  connected prefix stays what the address made it, whatever zebra-rs
+  sends for it.
+- **Deleting what is not there is not an error**, for a route and for a
+  port: zebra-rs deletes without knowing what the engine has. Routes to
+  multicast prefixes and to `fe80::/10` are answered `OK` and left to VPP,
+  as linux-nl leaves them.
+- **A table has the id of the Linux table**, 0 being the main table. It is
+  made when a route or a port first names it and deleted by the flush.
+- **`Dump` is not a snapshot.** It is read back from the FIB in parts of
+  256 entries with the main loop running in between.
+- **`AddRoute4Batch` answers with the first route that failed** and the
+  number of those that did; the others are added.
+
+**The VRF of a port**
+
+`ip_table_bind` moves an interface only while it has no address, and
+linux-nl owns the addresses. `SetPort` takes them off, binds both
+families and puts them back, with linux-cp's copying to Linux switched
+off for the duration. Two things turned out to be tied to the table an
+interface is in and are not moved by the bind:
+
+- the interface's entry in the multicast routes linux-nl accepts packets
+  by, which the plugin moves;
+- when IPv6 is enabled on the interface, its entry in the routes of the
+  link's groups (`ff02::1`, `ff02::2`, `ff02::16`, solicited-node).
+  Left behind, neighbour discovery stops in the new table, and VPP
+  **aborts** when the old table is deleted with them still in it
+  (`ip6_mfib_table_destroy`). The plugin takes them out and puts them
+  back around the bind, which needs the one export of §8.3.
+
+Linux drops the global IPv6 addresses of an interface that is enslaved to
+a VRF. zebra-rs puts them back, linux-nl mirrors them again, and by then
+the interface is in the right table. zebra-rs sends `SetPort` only for an
+interface marked `ebpf enabled` (or one BFD uses), first with VRF 0 and
+then again once the interface is enslaved; on VPP every routed interface
+of a VRF needs that mark.
+
+**Threads**
+
+- **The gRPC threads must not share the main core.** Phase 1 left them
+  there (§4.2 rule 5 as first written). A VPP main loop that polls never
+  gives the core up, so a gRPC thread waits for the scheduler: one call at
+  a time ran at 2,981 calls/s with a p99 of 3.7 ms. On the other CPUs VPP
+  was started on: 10,827 calls/s, p99 159 µs. This also retires the
+  explanation of the long slices under §9.1.
+- **A polling main loop looks at its file descriptors once in 1024
+  turns**, so the `eventfd` of §4.2 is slow to be noticed there. A
+  pre-input node now looks at the queue in every turn (p50 of a call
+  105 → 89 µs). It does not keep the main thread from sleeping.
+- **A main loop that sleeps does not know of a process that yielded.**
+  With the interfaces on workers no input node polls on the main thread,
+  and every time the process stepped aside in the middle of a batch the
+  loop slept until its next timer: a million routes took 4.3 s instead
+  of 1.2 s. The process now tells the loop not to sleep, and to look at
+  its file descriptors in that turn.
+- **VPP's FIB waits for every worker to go round its loop once for each
+  route it removes**, unless the workers are stopped. Removing a million
+  routes of the last client took 12 s with two idle workers, and a busy
+  worker takes longer to come round. The flush therefore stops the
+  workers for each slice of 0.5 ms and VPP keeps them running 1 ms after
+  each stop: 0.8 s, and pings through the workers lost nothing. A batched
+  delete, when the contract gets one (§8.1), has to do the same.
+- **The long slices are VPP's pools growing.** Slices stay within their
+  0.5 ms except when a pool of the FIB is reallocated, which VPP does
+  with the workers stopped: up to 28 ms while the first million routes go
+  in. Not something the plugin can slice.
+- **The statistics segment has to be sized for the table.** VPP keeps
+  counters per route there and aborts when it is full: the default 32 MB
+  ran out at about 580,000 routes. `statseg { size 1G }` for a full
+  table.
+
+**Numbers**
+
+Release build of VPP master with the plugin, aarch64, 12 cores, tap
+interfaces, 4 GB heap, a test client on the socket. The host was shared
+and never quiet (load 4 – 8), so these are orders of magnitude, not
+benchmarks.
+
+| | main thread only | two workers |
+|---|---|---|
+| 1M IPv4 routes, `AddRoute4Batch` of 1,000, new VPP | 0.95 – 1.0 s | 1.2 – 1.4 s |
+| the same again, replacing in place | 0.73 – 0.83 s | 0.93 s |
+| 1M `AddRoute4`, one call at a time | 102 s (9.8k/s) | |
+| 1M `DelRoute4`, one call at a time | 96 s (10.5k/s) | |
+| a new client takes over 1M routes | 0.4 s | 0.8 s |
+| `Dump` of 1M routes | 4.7 – 7.4 s | |
+| `GetStats`, one at a time | 10.8k/s, p50 85 µs, p99 159 µs | 7.9k/s, p50 112 µs, p99 247 µs |
+| `GetStats`, 16 threads | 25.8k/s | |
+| an unrelated call during the first load: p50 / p99 / max | 0.3 / 13 – 16 / 17 – 21 ms | 0.4 / 15 – 20 / 25 – 28 ms |
+| the same once the pools have grown | | 0.3 – 0.4 / 1 / 1 ms |
+| longest slice of the main thread | 21 – 28 ms | 28 ms |
+| ping through VPP during the first load | | none of 3,000 lost, 27.7 ms at most |
+| ping during two takeovers and a load | | none of 5,000 lost, 1.9 ms at most |
+| moving a port to a new table | | one slice of 7 ms |
+| memory for 1M routes | 336 MB of heap, 38 MB of statistics | |
+
+Against what the plan had to compare with: cradle's eBPF engine loads 1M
+routes in 2.0 s through the same batch RPC (§1.2); the plugin does it in
+about 1 s. The slice budget of 0.5 ms holds for calls and does not hold
+while a pool grows. And zebra-rs does not batch: one route per call it
+would be the 102 s line, which is what Phase 2b is for.
+
+**With zebra-rs**
+
+The lab of Phase 0 with `VPP_CRADLE=1` (`bdd/vpp-lab/README.md`) and two
+BDD features, `@vpp_cradle` and `@vpp_vrf_cradle`, which pass with the
+debug build of the private VPP (11 scenarios, 188 steps), as does
+`@vpp_baseline` with the changed harness.
+
+- Everything the baseline does works with every route in VPP from
+  zebra-rs and none from linux-nl: the three protocols, iBGP between the
+  loopbacks, host to host over both families. No call was refused.
+- **Kill zebra-rs and VPP forwards on**; the next zebra-rs flushes and
+  programs anew. Until its protocols are up again VPP has no routes: the
+  interruption §4.4 leaves to the resync markers.
+- **That restart needs `--claim-main-bgp`.** The killed zebra-rs leaves
+  its BGP route in the kernel. The new one, not told the protocol number
+  is its own, reads it back as a kernel route, which outranks the BGP
+  route it learns later and is not sent to the engine: the kernel has the
+  route and VPP does not (§8.2).
+- **A VPP restart under a running zebra-rs does not recover.** zebra-rs
+  notices and replays, but the taps are new and do not get their
+  addresses back (§8.2). The same with stock VPP.
+- A port follows its VRF: enslaved, it is in the table of the VRF in VPP
+  with its addresses, the static routes of the VRF forward, and taken out
+  it is back in the default table.
+
+Not done, or known and left:
+
+- VPP's own test for the plugin (`test/asf/test_cradle.py`, ten tests)
+  passes against a VPP started by hand with a stand-in for the framework;
+  this host has no environment for `make test`.
+- The forwarding rate with a full table, and everything above on a quiet
+  host and a NIC, were not measured. The workers here were idle or
+  carrying pings.
+- ECMP and routes that name a table were tested with the test client
+  only; no feature drives them from zebra-rs.
+- The first call of a new client waits for the flush, and a call that is
+  being executed when VPP exits is answered `CANCELLED`, not
+  `UNAVAILABLE`.
+
 ---
 
 ## 10. Risks
@@ -963,7 +1164,13 @@ table was put in the kernel to measure what the option saves.
   by default. Mitigation: measure in Phase 1; the interception can be turned
   off.
 - **Main-thread time.** A long replay must not delay punted control traffic
-  or timers. Mitigation: slicing, measured in Phase 2.
+  or timers. Mitigation: slicing, measured in Phase 2 (§9.3): it holds,
+  except while VPP grows a pool of the FIB, which stops the main thread
+  and the workers for up to 28 ms during the first load of a full table.
+- **Memory that runs out aborts VPP.** The statistics segment did at
+  580,000 routes with its default size (§9.3); the main heap would too.
+  Both have to be sized for the table in `startup.conf`, and nothing warns
+  beforehand.
 - **Internal API churn on master.** The plugin calls internal functions with
   no stability promise, and master changes them without notice. Mitigation:
   D8 — pin a commit per release, rebase on a schedule, build against master
@@ -1018,6 +1225,13 @@ Still open:
    delegated sessions for Phase 6?
 4. **linux-nl end state:** settled, D4. Kept, with a switch that turns its
    route mirroring off (§8.3, §9.2).
+5. **Should an external engine imply `--claim-main-bgp`?** Without it a
+   restarted zebra-rs leaves VPP without its BGP routes (§9.3). The flag
+   says that zebra-rs is the only BGP speaker of the host, which may or
+   may not be true where VPP runs.
+6. **Is a VPP restart under a running zebra-rs a case to support?** It
+   needs the addresses put back on the new taps (§8.2). The alternative
+   is to restart zebra-rs with VPP, as one unit.
 
 ---
 
