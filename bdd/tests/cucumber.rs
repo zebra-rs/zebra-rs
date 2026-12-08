@@ -1115,6 +1115,35 @@ async fn log_should_contain(world: &mut World, namespace: String, needle: String
     println!("✓ log {} contains {:?}", log_file, needle);
 }
 
+/// Negative sibling of [`log_should_contain`]: what the daemon has logged
+/// since its start in this scenario does not have `needle`. One read,
+/// with no polling, so it goes after a step that waits for something the
+/// daemon does later than it would have written the line. A log file that
+/// is missing is a failure, not a log with nothing in it.
+#[then(expr = "the zebra-rs log in namespace {string} should not contain {string}")]
+async fn log_should_not_contain(world: &mut World, namespace: String, needle: String) {
+    let scoped = world.ns(&namespace);
+    let log_file = format!("logs/{}.log", scoped);
+    if !Path::new(&log_file).exists() {
+        panic!("failed to read zebra-rs log {log_file}: no such file");
+    }
+    let contents = world.daemon_log_since(&scoped);
+    let found: Vec<&str> = contents
+        .lines()
+        .filter(|line| line.contains(&needle))
+        .take(5)
+        .collect();
+    assert!(
+        found.is_empty(),
+        "zebra-rs log {} for namespace {} contains {:?}:\n{}",
+        log_file,
+        scoped,
+        needle,
+        found.join("\n")
+    );
+    println!("✓ log {} does not contain {:?}", log_file, needle);
+}
+
 #[when(expr = "I apply config {string} to namespace {string}")]
 async fn apply_config(world: &mut World, config_file: String, namespace: String) {
     let config_path = format!("tests/configs/{}/{}", world.feature_tag, config_file);

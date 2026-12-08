@@ -2244,7 +2244,9 @@ impl Rib {
             tracing::warn!("sr0 dummy create failed — End SID installs will fall back to lo");
             return;
         };
-        self.fib_handle.link_set_up(ifindex).await;
+        if let Err(err) = self.fib_handle.link_set_up(ifindex).await {
+            tracing::warn!("rib: failed to bring {SR0_DUMMY_NAME} up: {err}");
+        }
         self.sr0_owned = true;
         // tracing::info!("sr0 dummy created (ifindex={})", ifindex);
     }

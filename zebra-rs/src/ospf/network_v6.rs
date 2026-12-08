@@ -25,8 +25,9 @@ use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-use super::network::{LOG_INTERVAL, LogLimit, RECV_BUF_LEN, ifname};
+use super::network::RECV_BUF_LEN;
 use super::{OspfVersion, Ospfv3};
+use crate::log_limit::{LOG_INTERVAL, LogLimit, ifname};
 use ospf_packet::{Ospfv3Packet, ospfv3_verify_checksum, parse_v3};
 
 /// One v3 packet pending transmission.

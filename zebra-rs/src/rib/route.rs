@@ -1369,9 +1369,22 @@ impl Rib {
         }
     }
 
+    /// Bring up a link the kernel has announced down, as every new link
+    /// is. A refusal to expect is said at debug
+    /// ([`Link::expected_up_failure`]); any other is a warning that names
+    /// the link. It was one line for both, at info and with no name:
+    /// `link_set_up error: Cannot assign requested address (os error
+    /// 99)`, twice at every start on a host with the `ip_gre` module.
     pub async fn make_link_up(&mut self, ifindex: u32) {
-        if let Some(_link) = self.links.get(&ifindex) {
-            self.fib_handle.link_set_up(ifindex).await;
+        let Some(link) = self.links.get(&ifindex) else {
+            return;
+        };
+        let Err(err) = self.fib_handle.link_set_up(ifindex).await else {
+            return;
+        };
+        match link.expected_up_failure(&err) {
+            Some(why) => tracing::debug!("rib: {} {}, not brought up", link.name, why),
+            None => tracing::warn!("rib: failed to bring {} up: {}", link.name, err),
         }
     }
 

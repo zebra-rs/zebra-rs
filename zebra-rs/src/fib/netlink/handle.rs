@@ -4000,7 +4000,10 @@ impl FibHandle {
         }
     }
 
-    pub async fn link_set_up(&self, ifindex: u32) {
+    /// Bring a link up. The kernel's refusal is the caller's to report:
+    /// it has the link's name, and knows which refusals are to be
+    /// expected of the link.
+    pub async fn link_set_up(&self, ifindex: u32) -> std::io::Result<()> {
         let mut msg = LinkMessage::default();
         msg.header.index = ifindex;
         msg.header.flags = LinkFlags::Up;
@@ -4009,21 +4012,16 @@ impl FibHandle {
         let mut req = NetlinkMessage::from(RouteNetlinkMessage::NewLink(msg));
         req.header.flags = NLM_F_REQUEST | NLM_F_ACK;
 
+        let mut result = Ok(());
         let mut response = self.handle.clone().request(req).unwrap();
         while let Some(msg) = response.next().await {
-            if let NetlinkPayload::Error(e) = msg.payload {
-                // Gone already: a link deleted or moved to another
-                // network namespace right after the kernel announced
-                // it. Every new link is brought up, so a harness that
-                // makes veth pairs here and moves them out gets this
-                // answer for each.
-                if e.to_io().raw_os_error() == Some(libc::ENODEV) {
-                    tracing::debug!("link_set_up: ifindex {} is gone", ifindex);
-                } else {
-                    tracing::info!("link_set_up error: {}", e);
-                }
+            if let NetlinkPayload::Error(e) = msg.payload
+                && e.code.is_some()
+            {
+                result = Err(e.to_io());
             }
         }
+        result
     }
 
     /// Look up a link's ifindex by name via RTM_GETLINK. Returns None on
