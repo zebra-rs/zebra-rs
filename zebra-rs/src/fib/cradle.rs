@@ -15,6 +15,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use tokio::sync::Mutex;
+use tonic::metadata::MetadataValue;
+use tonic::service::interceptor::InterceptedService;
 use tonic::transport::Channel;
 
 pub mod pb {
@@ -360,7 +362,7 @@ fn cradle_vrf(table_id: u32) -> u32 {
 #[derive(Clone)]
 pub struct CradleFib {
     endpoint: String,
-    client: Arc<Mutex<Option<CradleClient<Channel>>>>,
+    client: Arc<Mutex<Option<CradleClient<CradleChannel>>>>,
     /// Dedup `(gateway, oif, out-label stack, backup id, pipe) -> nexthop id`
     /// so we `SetNexthop` once per distinct nexthop. `pipe` (the RFC 3443 TTL
     /// model) is in the key so two VRFs with different models never alias the
@@ -393,24 +395,68 @@ pub struct CradleFib {
     mirror: Arc<Mutex<CradleMirror>>,
 }
 
+/// The gRPC metadata every call to the engine carries: which zebra-rs
+/// process is calling. An engine that outlives zebra-rs (VPP) holds what the
+/// last process programmed; a call under another value tells it that process
+/// is gone, so it drops that state and takes a fresh one. The mirror image of
+/// [`ENGINE_START_TIME`], by which zebra-rs notices a restarted engine. The
+/// eBPF cradle daemon ignores it.
+const CLIENT_INSTANCE: &str = "cradle-client-instance";
+
+/// This process's instance id: when it first asked, in nanoseconds since the
+/// Unix epoch. Opaque to the engine — only compared — and never zero, which
+/// the engine reads as "not given".
+fn client_instance() -> u64 {
+    static INSTANCE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *INSTANCE.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+            .max(1)
+    })
+}
+
+type Intercept = fn(tonic::Request<()>) -> Result<tonic::Request<()>, tonic::Status>;
+
+/// The channel every cradle client calls through: tonic's, with
+/// [`CLIENT_INSTANCE`] added to each request.
+type CradleChannel = InterceptedService<Channel, Intercept>;
+
+fn with_client_instance(
+    mut request: tonic::Request<()>,
+) -> Result<tonic::Request<()>, tonic::Status> {
+    request
+        .metadata_mut()
+        .insert(CLIENT_INSTANCE, MetadataValue::from(client_instance()));
+    Ok(request)
+}
+
+fn cradle_client(channel: Channel) -> CradleClient<CradleChannel> {
+    CradleClient::with_interceptor(channel, with_client_instance as Intercept)
+}
+
 /// Connect a cradle gRPC client. `unix:/path` (filesystem UDS) and
 /// `http://…` dial through tonic's built-in support; `unix:NAME` (no leading
 /// `/`) is a Linux abstract socket — the default `unix:cradle/grpc` — which
 /// tonic can't dial natively, so it gets a custom connector.
-async fn connect_cradle(endpoint: &str) -> anyhow::Result<CradleClient<Channel>> {
+async fn connect_cradle(endpoint: &str) -> anyhow::Result<CradleClient<CradleChannel>> {
     if let Some(name) = endpoint
         .strip_prefix("unix:")
         .filter(|name| !name.starts_with('/'))
     {
         return connect_abstract_cradle(name.trim_start_matches('@')).await;
     }
-    Ok(CradleClient::connect(endpoint.to_string()).await?)
+    let channel = tonic::transport::Endpoint::new(endpoint.to_string())?
+        .connect()
+        .await?;
+    Ok(cradle_client(channel))
 }
 
 /// Dial a cradle server on a Linux abstract Unix socket by name. tonic's UDS
 /// connector calls `UnixStream::connect(path)` (filesystem only), so we hand
 /// it a connector that dials the abstract address. Mirrors `vtyhelper`.
-async fn connect_abstract_cradle(name: &str) -> anyhow::Result<CradleClient<Channel>> {
+async fn connect_abstract_cradle(name: &str) -> anyhow::Result<CradleClient<CradleChannel>> {
     use hyper_util::rt::TokioIo;
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::net::{SocketAddr as StdSockAddr, UnixStream as StdUnixStream};
@@ -434,7 +480,7 @@ async fn connect_abstract_cradle(name: &str) -> anyhow::Result<CradleClient<Chan
             }
         }))
         .await?;
-    Ok(CradleClient::new(channel))
+    Ok(cradle_client(channel))
 }
 
 /// Stream one forwarding-table dump (`Dump`, resolve on) from `endpoint`,
@@ -899,7 +945,7 @@ impl CradleFib {
     }
 
     /// Lazily connect (and cache) the gRPC client.
-    async fn client(&self) -> anyhow::Result<CradleClient<Channel>> {
+    async fn client(&self) -> anyhow::Result<CradleClient<CradleChannel>> {
         let mut guard = self.client.lock().await;
         if guard.is_none() {
             *guard = Some(connect_cradle(&self.endpoint).await?);
@@ -3200,6 +3246,18 @@ mod engine_probe_tests {
 
     /// The instance id is the `engine_start_time` entry's value; an engine
     /// that reports only packet counters (the eBPF cradle daemon) has none.
+    /// Every call names this process, with one value for as long as it runs.
+    #[test]
+    fn every_call_carries_the_client_instance() {
+        let id = client_instance();
+        assert_ne!(id, 0, "zero reads as not given");
+        assert_eq!(id, client_instance());
+
+        let request = with_client_instance(tonic::Request::new(())).unwrap();
+        let sent = request.metadata().get(CLIENT_INSTANCE).unwrap();
+        assert_eq!(sent.to_str().unwrap(), id.to_string());
+    }
+
     #[test]
     fn the_instance_id_is_the_engine_start_time_entry() {
         let vpp = [stat("rx", 7), stat("engine_start_time", 1_765_000_000_000)];
