@@ -15,7 +15,7 @@ use crate::config::{
     ConfigChannel, ConfigOp, ConfigRequest, DisplayRequest, ShowChannel, path_from_command,
 };
 use crate::context::Task;
-use crate::fib::cradle::CradleFib;
+use crate::fib::cradle::{CradleFib, EngineCapabilities};
 use crate::rib::api::RibRx;
 use crate::rib::client::RibClient;
 
@@ -108,6 +108,11 @@ struct EngineStatus {
     down_since: Option<tokio::time::Instant>,
     /// Up-edges seen; `ups - 1` = restarts/takeovers since the first start.
     ups: u32,
+    /// What the engine said it is when it came up; `None` while it is down
+    /// or when it did not answer the question.
+    capabilities: Option<EngineCapabilities>,
+    /// Up-edges at which the engine kept what it held ([`Cradle::resync_begin`]).
+    resyncs: u32,
 }
 
 /// Top-level supervisor instance, registered like the other modules
@@ -267,8 +272,7 @@ impl Cradle {
                     self.reconcile_ports().await;
                 }
                 Some(ev) = self.events_rx.recv() => {
-                    self.process_engine_event(ev);
-                    self.reconcile_ports().await;
+                    self.handle_engine_event(ev).await;
                 }
                 Some(dmsg) = self.show.rx.recv() => {
                     self.process_show_msg(dmsg).await;
@@ -608,9 +612,77 @@ impl Cradle {
         }
     }
 
-    fn process_engine_event(&mut self, ev: EngineEvent) {
+    /// An engine came up or went away. On the way up, in this order:
+    ///
+    /// 1. ask what it is, and begin a resync if it knows of them
+    ///    ([`Self::resync_begin`]) — before anything of this process
+    ///    changes it,
+    /// 2. apply the ports,
+    /// 3. have the RIB send everything else, and end the resync when it
+    ///    has. The ports are there by then: an end which came before them
+    ///    would take the interfaces of an engine that kept them out of
+    ///    their tables, for the ports to put them back.
+    async fn handle_engine_event(&mut self, ev: EngineEvent) {
+        if !self.process_engine_event(ev) {
+            self.reconcile_ports().await;
+            return;
+        }
+        let resync = self.resync_begin().await;
+        self.reconcile_ports().await;
+        self.engine_up_to_rib(resync);
+    }
+
+    /// What the engine is, and the begin of a resync when it has the
+    /// feature: an engine which outlived the zebra-rs that programmed it
+    /// (VPP) then keeps forwarding by what it holds, until the RIB of this
+    /// one has sent what it wants and ends the resync. `false` for an
+    /// engine which is programmed from nothing, as one without the feature
+    /// is, and one whose begin failed: that one removes what it holds at
+    /// the first change.
+    async fn resync_begin(&mut self) -> bool {
+        use crate::fib::cradle::{FEATURE_RESYNC, engine_capabilities, resync_begin};
+
+        let endpoint = self.endpoint();
+        self.status.capabilities = engine_capabilities(&endpoint).await;
+        let Some(caps) = &self.status.capabilities else {
+            warn!("cradle: the engine at {endpoint} does not say what it is");
+            return false;
+        };
+        if !caps.has(FEATURE_RESYNC) {
+            return false;
+        }
+        match resync_begin(&endpoint).await {
+            Ok(()) => {
+                self.status.resyncs = self.status.resyncs.saturating_add(1);
+                info!(
+                    "cradle: resync with the {} engine begun, it keeps what it holds meanwhile",
+                    caps.engine
+                );
+                true
+            }
+            Err(e) => {
+                warn!("cradle: no resync with the engine, it starts from nothing: {e}");
+                false
+            }
+        }
+    }
+
+    /// Ports re-apply in this task (`reconcile_ports`); the FIB half —
+    /// routes, ILM, SIDs, EVPN, GTP — is mirrored by the tee in the RIB
+    /// task, so ask it to replay into the engine.
+    fn engine_up_to_rib(&self, resync: bool) {
+        let _ = self.rib.send(crate::rib::Message::CradleEngineUp {
+            endpoint: self.endpoint(),
+            resync,
+        });
+    }
+
+    /// Track the engine's availability. `true` on an up-edge, which the
+    /// caller follows up ([`Self::handle_engine_event`]).
+    fn process_engine_event(&mut self, ev: EngineEvent) -> bool {
         // Both edges reset the applied set: a fresh (or vanished) engine
         // has no ports, so everything must be re-applied on the next Up.
+        // One which kept its ports takes them again without moving them.
         self.applied.clear();
         self.applied_etree.clear();
         match ev {
@@ -621,10 +693,7 @@ impl Cradle {
                 self.status.since = Some(tokio::time::Instant::now());
                 self.status.down_since = None;
                 self.status.ups = self.status.ups.saturating_add(1);
-                // Ports re-apply here (reconcile_ports); the FIB half —
-                // routes, ILM, SIDs, EVPN, GTP — is mirrored by the tee in
-                // the RIB task, so ask it to replay into the fresh engine.
-                let _ = self.rib.send(crate::rib::Message::CradleEngineUp);
+                true
             }
             EngineEvent::Down => {
                 // `Down` is idempotent: only a real edge restarts the clock.
@@ -634,6 +703,8 @@ impl Cradle {
                 self.status.up = false;
                 self.status.pid = None;
                 self.status.since = None;
+                self.status.capabilities = None;
+                false
             }
         }
     }
@@ -648,14 +719,20 @@ impl Cradle {
     /// - no master           ⇒ `L3` in the global table.
     fn port_binding(&self, name: &str) -> Option<(u32, PortRole)> {
         let (ifindex, link) = self.links.iter().find(|(_, l)| l.name.as_str() == name)?;
-        let role = match link.master.and_then(|m| self.links.get(&m).map(|l| (m, l))) {
-            Some((m, master)) if master.bridge => PortRole::L2 {
-                bd: *self.bd_by_ifindex.get(&m)?,
-            },
-            Some((_, master)) => PortRole::L3 {
-                vrf: master.vrf_table.unwrap_or(0),
-            },
+        let role = match link.master {
             None => PortRole::L3 { vrf: 0 },
+            // A master which is not known yet: the links come one by one,
+            // and a VRF made after its members comes after them. No binding
+            // until it has: the global table would be a guess, and an engine
+            // which kept the port in its VRF would move it out and back.
+            Some(m) => match self.links.get(&m)? {
+                master if master.bridge => PortRole::L2 {
+                    bd: *self.bd_by_ifindex.get(&m)?,
+                },
+                master => PortRole::L3 {
+                    vrf: master.vrf_table.unwrap_or(0),
+                },
+            },
         };
         Some((*ifindex, role))
     }
@@ -837,6 +914,16 @@ impl Cradle {
             None
         };
 
+        // What the engine said it is; an engine from before it could be
+        // asked says nothing.
+        let caps = self
+            .status
+            .capabilities
+            .as_ref()
+            .filter(|c| !c.engine.is_empty());
+        // The queue between the RIB and the engine.
+        let tee = crate::fib::cradle::tee_stats();
+
         if json {
             let ports: Vec<serde_json::Value> = self
                 .wanted_port_names()
@@ -873,6 +960,24 @@ impl Cradle {
                 "engineUpSeconds": up_secs,
                 "engineDownSeconds": down_secs,
                 "engineRestarts": restarts,
+                "engineKind": caps.map(|c| c.engine.clone()),
+                "engineVersion": caps.map(|c| c.version.clone()),
+                "engineFeatures": caps.map(|c| c.features.clone()),
+                "engineResyncs": self.status.resyncs,
+                "tee": tee.as_ref().map(|t| {
+                    let get = |c: &std::sync::atomic::AtomicU64| {
+                        c.load(std::sync::atomic::Ordering::Relaxed)
+                    };
+                    serde_json::json!({
+                        "queued": get(&t.queued),
+                        "sent": get(&t.sent),
+                        "batched": get(&t.batched),
+                        "rpcs": get(&t.rpcs),
+                        "dropped": get(&t.dropped),
+                        "failed": get(&t.failed),
+                        "pending": t.pending(),
+                    })
+                }),
                 "ports": ports,
                 "etreeLeaves": self
                     .etree_leaves
@@ -930,6 +1035,39 @@ impl Cradle {
             (None, None) => writeln!(out, "  Engine:          {engine}").unwrap(),
         }
         writeln!(out, "  Engine restarts: {restarts}").unwrap();
+        if let Some(caps) = caps {
+            let features = if caps.features.is_empty() {
+                "none".to_string()
+            } else {
+                caps.features.join(", ")
+            };
+            writeln!(
+                out,
+                "  Engine kind:     {} {}, features: {features}",
+                caps.engine, caps.version
+            )
+            .unwrap();
+            if self.status.resyncs > 0 {
+                writeln!(out, "  Engine resyncs:  {}", self.status.resyncs).unwrap();
+            }
+        }
+        if let Some(t) = &tee {
+            let get =
+                |c: &std::sync::atomic::AtomicU64| c.load(std::sync::atomic::Ordering::Relaxed);
+            writeln!(
+                out,
+                "  Tee queue:       {} calls, {} sent in {} RPCs ({} routes in batches), {} dropped, \
+                 {} failed, {} pending",
+                get(&t.queued),
+                get(&t.sent),
+                get(&t.rpcs),
+                get(&t.batched),
+                get(&t.dropped),
+                get(&t.failed),
+                t.pending()
+            )
+            .unwrap();
+        }
         if let Some(f) = fib {
             // `routes4` is the dir24 engine's shadow count; the lpm engine
             // does not track one (always 0) — show it only when meaningful.
@@ -1496,12 +1634,36 @@ mod tests {
     /// so a test's probe loop never reaches a real engine.
     const NO_ENGINE: &str = "unix:/nonexistent/zebra-rs-test/cradle.sock";
 
-    /// How many `CradleEngineUp` (replay) requests the RIB got since the
-    /// last call.
-    fn replays(rx: &mut mpsc::UnboundedReceiver<crate::rib::client::RibInbound>) -> usize {
+    /// The `CradleEngineUp` (replay) requests the RIB got since the last
+    /// call: whether each said that a resync was begun.
+    fn replays(rx: &mut mpsc::UnboundedReceiver<crate::rib::client::RibInbound>) -> Vec<bool> {
         std::iter::from_fn(|| rx.try_recv().ok())
-            .filter(|inbound| matches!(inbound.msg, crate::rib::Message::CradleEngineUp))
-            .count()
+            .filter_map(|inbound| match inbound.msg {
+                crate::rib::Message::CradleEngineUp { endpoint, resync } => {
+                    assert_eq!(endpoint, DEFAULT_ENDPOINT);
+                    Some(resync)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The links come one at a time, and a VRF device which was made after
+    /// its members comes after them. Until it has, a member is not a port
+    /// of the global table: an engine which kept it in its VRF across a
+    /// restart of zebra-rs would move the interface out and back.
+    #[test]
+    fn a_port_waits_for_a_master_which_is_not_known_yet() {
+        let mut c = test_cradle();
+        add_link(&mut c, 7, "e1");
+        assert_eq!(c.port_binding("e1"), Some((7, PortRole::L3 { vrf: 0 })));
+
+        c.links.get_mut(&7).unwrap().master = Some(9);
+        assert_eq!(c.port_binding("e1"), None, "blue (9) is not known yet");
+
+        add_link(&mut c, 9, "blue");
+        c.links.get_mut(&9).unwrap().vrf_table = Some(1000);
+        assert_eq!(c.port_binding("e1"), Some((7, PortRole::L3 { vrf: 1000 })));
     }
 
     /// External mode (`system cradle enabled` alone): ports go to the
@@ -1514,19 +1676,24 @@ mod tests {
         c.cradle_enabled = true;
         assert_eq!(c.usable_endpoint(), None, "not probed up yet");
 
-        c.process_engine_event(EXTERNAL_UP);
+        // An up-edge is followed up (`handle_engine_event`): the ports,
+        // and the word to the RIB.
+        assert!(c.process_engine_event(EXTERNAL_UP));
         assert_eq!(c.usable_endpoint().as_deref(), Some(DEFAULT_ENDPOINT));
-        assert_eq!(replays(&mut rx), 1);
+        c.engine_up_to_rib(false);
+        assert_eq!(replays(&mut rx), [false]);
 
         // A restart: what the old instance had is gone with it.
         attach(&mut c, "ce1", 11);
-        c.process_engine_event(EngineEvent::Down);
+        assert!(!c.process_engine_event(EngineEvent::Down));
         assert_eq!(c.usable_endpoint(), None);
         assert!(c.applied.is_empty() && c.applied_etree.is_empty());
-        assert_eq!(replays(&mut rx), 0);
-        c.process_engine_event(EXTERNAL_UP);
+        assert_eq!(replays(&mut rx), [] as [bool; 0]);
+        assert!(c.process_engine_event(EXTERNAL_UP));
         assert_eq!(c.usable_endpoint().as_deref(), Some(DEFAULT_ENDPOINT));
-        assert_eq!(replays(&mut rx), 1);
+        // ... or kept, by an engine which was told of a resync.
+        c.engine_up_to_rib(true);
+        assert_eq!(replays(&mut rx), [true]);
 
         // Without the tee there is no engine to program, whatever answers.
         c.cradle_enabled = false;

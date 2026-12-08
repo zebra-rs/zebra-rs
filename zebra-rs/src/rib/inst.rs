@@ -661,7 +661,20 @@ pub enum Message {
     /// started or restarted). A fresh engine has empty maps, so the tee
     /// replays its entire mirrored state (`CradleFib::replay`); without
     /// this the datapath would stay empty until natural route churn.
-    CradleEngineUp,
+    ///
+    /// `endpoint` is the engine which came up: a tee to it sends from now
+    /// on. `resync` says that the supervisor began a resync with it
+    /// (`fib::cradle::resync_begin`): the engine kept what an earlier
+    /// zebra-rs programmed, and the RIB ends the resync when it has sent
+    /// what it wants there ([`Rib::cradle_resync_end`]).
+    CradleEngineUp {
+        endpoint: String,
+        resync: bool,
+    },
+    /// The tee was made anew by configuration and holds nothing: send it
+    /// what the RIB has. The same replay as for [`Self::CradleEngineUp`],
+    /// which says nothing of the engine.
+    CradleTeeReplay,
     /// Re-tee every installed route to a freshly-(re)pointed FPM tee.
     /// A new tee starts with an empty mirror, so routes installed before
     /// `system fpm enabled` would otherwise never reach fpmsyncd until
@@ -1280,6 +1293,12 @@ pub struct Rib {
     /// EVPN Type-2 origination); aborted and respawned when the
     /// `system cradle grpc-endpoint` endpoint changes.
     pub cradle_fdb_watch: Option<tokio::task::JoinHandle<()>>,
+    /// The engine holds state of an earlier zebra-rs which it removes when
+    /// the resync ends ([`Self::cradle_resync_end`]).
+    pub cradle_resync_open: bool,
+    /// The leftovers of an earlier run were swept (`sweep_leftovers`): what
+    /// the RIB holds from here on is what it wants forwarded.
+    pub leftovers_swept: bool,
     /// `system cradle enabled` — the eBPF tee's standalone switch, for an
     /// externally-run engine.
     pub cradle_enabled: bool,
@@ -1675,6 +1694,8 @@ impl Rib {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         let mut rib = Rib {
             cradle_fdb_watch: None,
+            cradle_resync_open: false,
+            leftovers_swept: false,
             cradle_enabled: false,
             fpm_enabled: false,
             fpm_address: None,
@@ -4795,6 +4816,8 @@ impl Rib {
             }
             Message::SweepLeftovers => {
                 self.sweep_leftovers().await;
+                self.leftovers_swept = true;
+                self.cradle_resync_end().await;
             }
             Message::KernelRouteExchange(enabled) => {
                 self.kernel_route_exchange_set(enabled).await;
@@ -4837,17 +4860,13 @@ impl Rib {
             Message::CradleFdbAge { vni, mac } => {
                 self.cradle_fdb_age(vni, mac);
             }
-            Message::CradleEngineUp => {
-                // Mirror replay first (everything the tee has seen —
-                // routes, ILM, SIDs, EVPN, GTP, neighbors), then the RIB
-                // walk to seed routes that predate the tee itself
-                // (enable-after-routes). Both are idempotent overwrites.
-                self.fib_handle.cradle_replay().await;
-                self.cradle_rib_walk().await;
-                // ... and what subscribers teed before the tee existed
-                // (an Ethernet Segment configured before `system cradle`
-                // took effect): they re-send from their own state.
-                self.api_cradle_up();
+            Message::CradleEngineUp { endpoint, resync } => {
+                self.fib_handle.cradle_engine_up(&endpoint);
+                self.cradle_resync_open |= resync;
+                self.cradle_replay().await;
+            }
+            Message::CradleTeeReplay => {
+                self.cradle_replay().await;
             }
             Message::FpmResync => {
                 self.fpm_rib_walk().await;
@@ -6066,6 +6085,43 @@ impl Rib {
         });
     }
 
+    /// Send the engine everything the RIB wants it to hold.
+    async fn cradle_replay(&mut self) {
+        // Mirror replay first (everything the tee has seen — routes, ILM,
+        // SIDs, EVPN, GTP, neighbors), then the RIB walk to seed routes
+        // that predate the tee itself (enable-after-routes). Both are
+        // idempotent overwrites.
+        self.fib_handle.cradle_replay().await;
+        self.cradle_rib_walk().await;
+        // ... and what subscribers teed before the tee existed (an
+        // Ethernet Segment configured before `system cradle` took effect):
+        // they re-send from their own state.
+        self.api_cradle_up();
+        self.cradle_resync_end().await;
+    }
+
+    /// End the resync of the engine, if one is open and the RIB has what it
+    /// wants forwarded.
+    ///
+    /// A zebra-rs which has just started has not: its protocols are still
+    /// learning their routes. Until they have, the kernel forwards by the
+    /// leftovers of the earlier run and the engine by what that run
+    /// programmed, and both lose them at the same moment, the leftover
+    /// sweep. After that a resync, of an engine which came back, ends with
+    /// the replay which answers it.
+    ///
+    /// The end is queued behind what the tee was given, and that is what
+    /// the engine keeps: the replay and the walk above. What a subscriber
+    /// sends in answer to `api_cradle_up` comes later; no engine which
+    /// knows of resyncs holds any of that yet.
+    async fn cradle_resync_end(&mut self) {
+        if !self.cradle_resync_open || !self.leftovers_swept || !self.fib_handle.cradle_open() {
+            return;
+        }
+        self.cradle_resync_open = false;
+        self.fib_handle.cradle_resync_end().await;
+    }
+
     fn cradle_apply(&mut self) {
         // Tear down any previous watcher before re-pointing/disabling.
         if let Some(watch) = self.cradle_fdb_watch.take() {
@@ -6093,7 +6149,7 @@ impl Rib {
         // walk). This fires immediately; while the engine — managed or
         // external — is not up yet the RPCs warn-and-drop, and the
         // supervisor re-fires `CradleEngineUp` on the real up-edge.
-        let _ = self.tx.send(Message::CradleEngineUp);
+        let _ = self.tx.send(Message::CradleTeeReplay);
         // The reverse channel: subscribe to cradle's datapath MAC learning
         // and feed each entry back into this RIB as a `CradleFdbLearn`, which
         // re-emits it to EVPN subscribers. Reconnects with backoff for the
@@ -9619,6 +9675,64 @@ mod ilm_leftover_tests {
         let mut pool = rib.label_space.pool(16000, 16999);
         assert_eq!(pool.allocate(), Some(16000));
         assert_eq!(pool.allocate(), Some(16001), "swept: free again");
+    }
+
+    /// The resync of an engine which kept the state of an earlier zebra-rs
+    /// ends when the RIB holds what it wants forwarded: with the leftover
+    /// sweep for a zebra-rs which has just started, and with the replay
+    /// once that is past.
+    #[tokio::test]
+    async fn the_resync_of_the_engine_ends_with_the_leftover_sweep() {
+        const ENGINE: &str = "unix:/nonexistent/zebra-rs-test/cradle.sock";
+        let up = |resync| Message::CradleEngineUp {
+            endpoint: ENGINE.to_string(),
+            resync,
+        };
+        let mut rib = Rib::new(false).expect("rib");
+        rib.fib_handle.set_cradle(Some(ENGINE));
+        let stats = rib.fib_handle.cradle.as_ref().unwrap().tee_stats();
+        let queued = || stats.queued.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(!rib.fib_handle.cradle_open(), "no word of the engine yet");
+
+        // The engine is up and a resync is begun: the tee sends, and the
+        // end waits for the sweep.
+        rib.process_msg(up(true), RT_TABLE_MAIN).await;
+        assert!(rib.fib_handle.cradle_open());
+        assert!(rib.cradle_resync_open);
+        let before = queued();
+        rib.process_msg(Message::SweepLeftovers, RT_TABLE_MAIN)
+            .await;
+        assert!(!rib.cradle_resync_open);
+        assert_eq!(queued(), before + 1, "ResyncEnd");
+
+        // An engine which comes back later: the end follows the replay.
+        rib.process_msg(up(true), RT_TABLE_MAIN).await;
+        assert!(!rib.cradle_resync_open);
+        assert_eq!(queued(), before + 2);
+
+        // One which began no resync is not told that one ends.
+        rib.process_msg(up(false), RT_TABLE_MAIN).await;
+        assert_eq!(queued(), before + 2);
+    }
+
+    /// The word that the engine is up and the tee to it follow from the
+    /// same configuration, in either order.
+    #[tokio::test]
+    async fn a_tee_made_after_the_engine_came_up_sends() {
+        const ENGINE: &str = "unix:/nonexistent/zebra-rs-test/cradle.sock";
+        let mut rib = Rib::new(false).expect("rib");
+        let up = Message::CradleEngineUp {
+            endpoint: ENGINE.to_string(),
+            resync: true,
+        };
+        rib.process_msg(up, RT_TABLE_MAIN).await;
+        assert!(rib.cradle_resync_open, "nothing to end it through yet");
+        rib.fib_handle.set_cradle(Some(ENGINE));
+        assert!(rib.fib_handle.cradle_open());
+        // To another engine it does not, until that one is up.
+        rib.fib_handle
+            .set_cradle(Some("unix:/nonexistent/other.sock"));
+        assert!(!rib.fib_handle.cradle_open());
     }
 
     /// A VRF's sweep (its table) leaves the global MPLS table alone.

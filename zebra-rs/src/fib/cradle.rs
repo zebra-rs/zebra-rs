@@ -24,6 +24,9 @@ pub mod pb {
 }
 use pb::cradle_client::CradleClient;
 
+mod queue;
+pub(crate) use queue::TeeStats;
+
 /// Mirrors `cradle_common::FIB_F_ECMP` (data-plane ABI; kept local so this file
 /// has no dependency on the cradle crates).
 const FIB_F_ECMP: u32 = 1 << 3;
@@ -362,7 +365,11 @@ fn cradle_vrf(table_id: u32) -> u32 {
 #[derive(Clone)]
 pub struct CradleFib {
     endpoint: String,
+    /// The connection of the calls whose caller waits for the answer
+    /// ([`Self::direct`]).
     client: Arc<Mutex<Option<CradleClient<CradleChannel>>>>,
+    /// Where every other call goes ([`Self::client`]).
+    queue: queue::Queue,
     /// Dedup `(gateway, oif, out-label stack, backup id, pipe) -> nexthop id`
     /// so we `SetNexthop` once per distinct nexthop. `pipe` (the RFC 3443 TTL
     /// model) is in the key so two VRFs with different models never alias the
@@ -586,18 +593,107 @@ pub(crate) async fn probe_engine(endpoint: &str) -> Option<EngineProbe> {
         .and_then(|r| r.ok())
 }
 
+/// The feature name ([`pb::Capabilities::features`]) of an engine which
+/// keeps what it holds across a restart of zebra-rs: `ResyncBegin` and
+/// `ResyncEnd`.
+pub(crate) const FEATURE_RESYNC: &str = "resync";
+
+/// What an engine says it is and can do (`GetCapabilities`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct EngineCapabilities {
+    /// The kind of engine, `vpp` for one. Empty for an engine which does
+    /// not have the call: that is one from before there were capabilities,
+    /// and it has none of the features.
+    pub(crate) engine: String,
+    pub(crate) version: String,
+    pub(crate) features: Vec<String>,
+}
+
+impl EngineCapabilities {
+    pub(crate) fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
+    /// The answer of an engine, an error included: `UNIMPLEMENTED` is the
+    /// answer of an engine without the call, and no other error says
+    /// anything about the engine.
+    fn from_reply(reply: Result<pb::Capabilities, tonic::Status>) -> anyhow::Result<Self> {
+        match reply {
+            Ok(caps) => Ok(Self {
+                engine: caps.engine,
+                version: caps.version,
+                features: caps.features,
+            }),
+            Err(status) if status.code() == tonic::Code::Unimplemented => Ok(Self::default()),
+            Err(status) => Err(status.into()),
+        }
+    }
+}
+
+/// Ask the engine at `endpoint` what it is (`GetCapabilities`, 2 s budget):
+/// `None` when it does not answer. Used by the supervisor when the engine
+/// comes up.
+pub(crate) async fn engine_capabilities(endpoint: &str) -> Option<EngineCapabilities> {
+    let attempt = async {
+        let mut client = connect_cradle(endpoint).await?;
+        let reply = client.get_capabilities(pb::CapabilitiesRequest {}).await;
+        EngineCapabilities::from_reply(reply.map(tonic::Response::into_inner))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), attempt)
+        .await
+        .ok()
+        .and_then(|r| r.ok())
+}
+
+/// Tell the engine at `endpoint` that everything it holds is from before
+/// (`ResyncBegin`, 5 s budget): it keeps forwarding by it, and removes what
+/// is not sent again when the resync ends ([`CradleFib::resync_end`]).
+///
+/// It has to be the first call of this process which changes the engine.
+/// An engine which holds the state of an earlier zebra-rs takes any other
+/// change from a new one as the word of a client which does not know of
+/// resyncs, and removes everything first.
+pub(crate) async fn resync_begin(endpoint: &str) -> anyhow::Result<()> {
+    let attempt = async {
+        let mut client = connect_cradle(endpoint).await?;
+        client.resync_begin(pb::ResyncBeginRequest {}).await?;
+        anyhow::Ok(())
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), attempt).await?
+}
+
+/// The counters of the tee the RIB programs the engine through, for `show
+/// ebpf`: the tee is the RIB task's, the command is the supervisor's.
+static TEE_STATS: std::sync::Mutex<Option<Arc<TeeStats>>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_tee_stats(stats: Option<Arc<TeeStats>>) {
+    *TEE_STATS.lock().unwrap() = stats;
+}
+
+pub(crate) fn tee_stats() -> Option<Arc<TeeStats>> {
+    TEE_STATS.lock().unwrap().clone()
+}
+
+/// `ep` as a tee holds it: `unix:/path` (filesystem UDS), `unix:NAME`
+/// (Linux abstract socket) and `http://...` as they are, a bare `host:port`
+/// as TCP.
+pub(crate) fn normalize_endpoint(ep: &str) -> String {
+    if ep.starts_with("unix:") || ep.starts_with("http") {
+        ep.to_string()
+    } else {
+        format!("http://{ep}")
+    }
+}
+
 impl CradleFib {
     /// Build a tee to the cradle gRPC endpoint `ep`. `unix:/path` (filesystem
     /// UDS), `unix:NAME` (Linux abstract socket, e.g. the default
     /// `unix:cradle/grpc`), and `http://...` pass through; a bare `host:port`
     /// is treated as TCP.
     pub fn new(ep: &str) -> Self {
-        let endpoint = if ep.starts_with("unix:") || ep.starts_with("http") {
-            ep.to_string()
-        } else {
-            format!("http://{ep}")
-        };
+        let endpoint = normalize_endpoint(ep);
         Self {
+            queue: queue::Queue::new(&endpoint),
             endpoint,
             client: Arc::new(Mutex::new(None)),
             nh_ids: Arc::new(Mutex::new(HashMap::new())),
@@ -684,7 +780,7 @@ impl CradleFib {
         vlan: u16,
         vrf_id: u32,
     ) -> anyhow::Result<()> {
-        self.client()
+        self.direct()
             .await?
             .set_port(pb::Port {
                 name: name.to_string(),
@@ -700,7 +796,7 @@ impl CradleFib {
     /// Replace bridge domain `vlan`'s flood-member list (the ports BUM /
     /// unknown-unicast frames replicate to, minus the ingress).
     pub async fn set_l2_domain(&self, vlan: u16, members: Vec<String>) -> anyhow::Result<()> {
-        self.client()
+        self.direct()
             .await?
             .set_l2_domain(pb::L2Domain {
                 vlan: vlan as u32,
@@ -715,7 +811,7 @@ impl CradleFib {
     /// age events). Used when a port leaves a bridge domain but stays
     /// attached — a detach (`DelPort`) flushes on the engine side already.
     pub async fn flush_fdb_port(&self, port: &str) -> anyhow::Result<()> {
-        self.client()
+        self.direct()
             .await?
             .flush_fdb(pb::FdbFlush {
                 port: port.to_string(),
@@ -731,7 +827,7 @@ impl CradleFib {
     /// attach-time name, so this also cleans up after the device itself
     /// is gone. Idempotent (an unknown port is a no-op).
     pub async fn del_port(&self, name: &str) -> anyhow::Result<()> {
-        self.client()
+        self.direct()
             .await?
             .del_port(pb::PortDel {
                 name: name.to_string(),
@@ -746,7 +842,7 @@ impl CradleFib {
     /// mirrored here: the supervisor re-sends every role before re-attaching
     /// the ports of a fresh engine.
     pub async fn set_etree_role(&self, name: &str, leaf: bool) -> anyhow::Result<()> {
-        self.client()
+        self.direct()
             .await?
             .set_etree_role(pb::EtreeRole {
                 port: name.to_string(),
@@ -944,13 +1040,80 @@ impl CradleFib {
         );
     }
 
-    /// Lazily connect (and cache) the gRPC client.
-    async fn client(&self) -> anyhow::Result<CradleClient<CradleChannel>> {
+    /// Lazily connect (and cache) the gRPC client, for a call whose caller
+    /// acts on the answer: the ports, the watches, BFD. Such a call is made
+    /// here and now, and is not ordered against the queued ones.
+    async fn direct(&self) -> anyhow::Result<CradleClient<CradleChannel>> {
         let mut guard = self.client.lock().await;
         if guard.is_none() {
             *guard = Some(connect_cradle(&self.endpoint).await?);
         }
         Ok(guard.as_ref().unwrap().clone())
+    }
+
+    /// Where the tee makes its calls: the queue to the engine (`queue`).
+    /// It has the methods of the gRPC client, which answer `Ok` at once: the
+    /// call is made later, in its turn, by the task which owns the
+    /// connection, and that logs it if it fails. Nothing here waits for the
+    /// engine, so neither does the RIB loop which calls the tee.
+    ///
+    /// This never fails; it is a `Result` because the call sites were
+    /// written for a connection which could.
+    async fn client(&self) -> anyhow::Result<queue::Queue> {
+        Ok(self.queue.clone())
+    }
+
+    /// Whether the queued calls are sent (`queue::Queue::set_open`). The
+    /// tee of a supervised engine is closed until the supervisor reports
+    /// that engine up.
+    pub fn set_open(&self, open: bool) {
+        self.queue.set_open(open);
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.queue.is_open()
+    }
+
+    /// The counters of the queued calls.
+    pub(crate) fn tee_stats(&self) -> Arc<TeeStats> {
+        self.queue.stats()
+    }
+
+    /// End the resync the supervisor began for this engine
+    /// ([`resync_begin`]): the engine removes what it held before and was
+    /// not sent again. Queued, so it comes after everything the tee was
+    /// asked to send before.
+    pub async fn resync_end(&self) {
+        let _ = self.queue.clone().resync_end(pb::ResyncEndRequest {}).await;
+    }
+
+    /// The engine refused a nexthop: forget its id, so that the next route
+    /// by that nexthop sets it again instead of failing on it too.
+    async fn forget_refused_nexthops(&self) {
+        let refused = self.queue.take_refused_nexthops();
+        if refused.is_empty() {
+            return;
+        }
+        self.nh_ids
+            .lock()
+            .await
+            .retain(|_, id| !refused.contains(id));
+        self.nh_ids6
+            .lock()
+            .await
+            .retain(|_, id| !refused.contains(id));
+        self.nh_ids_srv6
+            .lock()
+            .await
+            .retain(|_, id| !refused.contains(id));
+        self.nh_ids_gtp
+            .lock()
+            .await
+            .retain(|_, id| !refused.contains(id));
+        self.nh_ids_vxlan
+            .lock()
+            .await
+            .retain(|_, id| !refused.contains(id));
     }
 
     /// Resolve (creating if needed) the cradle nexthop id for
@@ -966,6 +1129,7 @@ impl CradleFib {
         backup_id: u32,
         pipe: bool,
     ) -> anyhow::Result<u32> {
+        self.forget_refused_nexthops().await;
         let key = (
             gw.map(u32::from).unwrap_or(0),
             oif,
@@ -1014,6 +1178,7 @@ impl CradleFib {
         segs: &[Ipv6Addr],
         encap_mode: u32,
     ) -> anyhow::Result<u32> {
+        self.forget_refused_nexthops().await;
         let key = (
             gw6.map(|a| a.octets()).unwrap_or([0; 16]),
             oif,
@@ -1062,6 +1227,7 @@ impl CradleFib {
         l3vni: u32,
         rmac: [u8; 6],
     ) -> anyhow::Result<u32> {
+        self.forget_refused_nexthops().await;
         let key = (
             gw.map(|a| a.octets()).unwrap_or([0; 4]),
             oif,
@@ -1281,6 +1447,7 @@ impl CradleFib {
         backup_id: u32,
         pipe: bool,
     ) -> anyhow::Result<u32> {
+        self.forget_refused_nexthops().await;
         let key = (
             gw.map(|a| a.octets()).unwrap_or([0; 16]),
             oif,
@@ -1709,6 +1876,7 @@ impl CradleFib {
         gw: Option<IpAddr>,
         oif: u32,
     ) -> anyhow::Result<u32> {
+        self.forget_refused_nexthops().await;
         let key = (gtp_src, gtp_dst, teid, gw, oif);
         {
             let ids = self.nh_ids_gtp.lock().await;
@@ -1990,7 +2158,7 @@ impl CradleFib {
     /// replays the full current set first; learns only (no aging yet).
     pub async fn watch_fdb(&self) -> anyhow::Result<tonic::Streaming<pb::FdbEvent>> {
         let resp = self
-            .client()
+            .direct()
             .await?
             .watch_fdb(pb::WatchFdbRequest {})
             .await?;
@@ -2012,7 +2180,7 @@ impl CradleFib {
         mult: u32,
     ) {
         let result = async {
-            self.client()
+            self.direct()
                 .await?
                 .arm_bfd_echo(pb::BfdEcho {
                     discr,
@@ -2034,7 +2202,7 @@ impl CradleFib {
     /// Stop originating/detecting Echo for `discr`.
     pub async fn bfd_echo_disarm(&self, discr: u32) {
         let result = async {
-            self.client()
+            self.direct()
                 .await?
                 .disarm_bfd_echo(pb::BfdKey { discr })
                 .await?;
@@ -2051,7 +2219,7 @@ impl CradleFib {
     /// detect-down if control stops for `detect_us`.
     pub async fn bfd_detect_arm(&self, discr: u32, detect_us: u32) {
         let result = async {
-            self.client()
+            self.direct()
                 .await?
                 .arm_bfd_detect(pb::BfdDetect { discr, detect_us })
                 .await?;
@@ -2066,7 +2234,7 @@ impl CradleFib {
     /// Disarm the control-packet watchdog for `discr`.
     pub async fn bfd_detect_disarm(&self, discr: u32) {
         let result = async {
-            self.client()
+            self.direct()
                 .await?
                 .disarm_bfd_detect(pb::BfdKey { discr })
                 .await?;
@@ -2082,7 +2250,7 @@ impl CradleFib {
     /// stream template mirrors [`Self::watch_fdb`].
     pub async fn watch_bfd(&self) -> anyhow::Result<tonic::Streaming<pb::BfdEvent>> {
         let resp = self
-            .client()
+            .direct()
             .await?
             .watch_bfd(pb::WatchBfdRequest {})
             .await?;
@@ -3182,6 +3350,130 @@ impl CradleFib {
         if let Err(e) = result {
             tracing::warn!("fib: cradle neighbor_add {ip} failed: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tee_rate {
+    use super::*;
+
+    /// Not a test: the rate of the tee against an engine which is running.
+    /// How fast the caller, the RIB loop, gets rid of its routes, and how
+    /// fast the engine has them.
+    ///
+    /// ```text
+    /// CRADLE_BENCH_ENDPOINT=unix:/run/vpp/cradle.sock CRADLE_BENCH_OIF=<kernel ifindex> \
+    ///   CRADLE_BENCH_GATEWAY=<address> [CRADLE_BENCH_GATEWAY6=<address>] \
+    ///   [CRADLE_BENCH_ROUTES=<n>] \
+    ///   cargo test -p zebra-rs --release tee_rate -- --ignored --nocapture
+    /// ```
+    ///
+    /// The routes are prefixes of 24 bits from 1.0.0.0 on, by one nexthop,
+    /// and are deleted again. With a gateway of IPv6 the same follows with
+    /// prefixes of 64 bits from 2001:db9:: on.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a running engine, named by CRADLE_BENCH_ENDPOINT"]
+    async fn against_a_live_engine() {
+        let var = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name} is not set"));
+        let endpoint = var("CRADLE_BENCH_ENDPOINT");
+        let oif: u32 = var("CRADLE_BENCH_OIF").parse().unwrap();
+        let gateway: IpAddr = var("CRADLE_BENCH_GATEWAY").parse().unwrap();
+        let n: u32 = std::env::var("CRADLE_BENCH_ROUTES")
+            .map(|n| n.parse().unwrap())
+            .unwrap_or(100_000);
+
+        let cradle = CradleFib::new(&endpoint);
+        let stats = cradle.tee_stats();
+        let member: Member = (Some(gateway), oif, vec![], vec![], 0, None, None);
+        let prefix = |i: u32| Ipv4Net::new(Ipv4Addr::from((1u32 << 24) + (i << 8)), 24).unwrap();
+        let drained = || async {
+            while stats.pending() > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        };
+        let get = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed);
+
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            cradle
+                .route_install(prefix(i), 0, vec![member.clone()])
+                .await;
+        }
+        let queued = start.elapsed();
+        drained().await;
+        let done = start.elapsed();
+        println!(
+            "{n} routes: the caller was done after {:.3} s ({:.0} routes/s), the engine after \
+             {:.3} s ({:.0} routes/s); {} RPCs, {} routes in batches, {} failed, {} dropped",
+            queued.as_secs_f64(),
+            n as f64 / queued.as_secs_f64(),
+            done.as_secs_f64(),
+            n as f64 / done.as_secs_f64(),
+            get(&stats.rpcs),
+            get(&stats.batched),
+            get(&stats.failed),
+            get(&stats.dropped),
+        );
+        assert_eq!(get(&stats.failed) + get(&stats.dropped), 0);
+
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            cradle.route_del(prefix(i), 0).await;
+        }
+        let queued = start.elapsed();
+        drained().await;
+        let done = start.elapsed();
+        println!(
+            "{n} deletes: the caller was done after {:.3} s, the engine after {:.3} s \
+             ({:.0} routes/s)",
+            queued.as_secs_f64(),
+            done.as_secs_f64(),
+            n as f64 / done.as_secs_f64(),
+        );
+        assert_eq!(get(&stats.failed) + get(&stats.dropped), 0);
+
+        let Ok(gateway6) = std::env::var("CRADLE_BENCH_GATEWAY6") else {
+            return;
+        };
+        let gateway6: IpAddr = gateway6.parse().unwrap();
+        let member6: Member = (Some(gateway6), oif, vec![], vec![], 0, None, None);
+        let prefix6 = |i: u32| {
+            let base = u128::from("2001:db9::".parse::<Ipv6Addr>().unwrap());
+            Ipv6Net::new(Ipv6Addr::from(base + ((i as u128) << 64)), 64).unwrap()
+        };
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            cradle
+                .route_install6(prefix6(i), 0, vec![member6.clone()])
+                .await;
+        }
+        let queued = start.elapsed();
+        drained().await;
+        let done = start.elapsed();
+        println!(
+            "{n} IPv6 routes: the caller was done after {:.3} s, the engine after {:.3} s \
+             ({:.0} routes/s)",
+            queued.as_secs_f64(),
+            done.as_secs_f64(),
+            n as f64 / done.as_secs_f64(),
+        );
+        assert_eq!(get(&stats.failed) + get(&stats.dropped), 0);
+
+        let start = std::time::Instant::now();
+        for i in 0..n {
+            cradle.route_del6(prefix6(i), 0).await;
+        }
+        let queued = start.elapsed();
+        drained().await;
+        let done = start.elapsed();
+        println!(
+            "{n} IPv6 deletes: the caller was done after {:.3} s, the engine after {:.3} s \
+             ({:.0} routes/s)",
+            queued.as_secs_f64(),
+            done.as_secs_f64(),
+            n as f64 / done.as_secs_f64(),
+        );
+        assert_eq!(get(&stats.failed) + get(&stats.dropped), 0);
     }
 }
 
