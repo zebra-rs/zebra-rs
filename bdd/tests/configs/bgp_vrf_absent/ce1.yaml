@@ -1,0 +1,44 @@
+# CE1 (AS 65001): two sessions to PE1, one over IPv4 and one over IPv6,
+# and its loopback addresses advertised over them. It dials again 3 s
+# after a failed connection.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.1.1/32
+  ipv6:
+    address: 2001:db8:a::1/128
+- if-name: pe1
+  ipv4:
+    address: 10.1.0.2/30
+  ipv6:
+    address: 2001:db8:1::2/64
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.1.1
+    timer:
+      adv-interval:
+        ebgp: 3
+    neighbor:
+    - remote-address: 10.1.0.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    - remote-address: 2001:db8:1::1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        connected: {}
+    - name: ipv6
+      redistribute:
+        connected: {}
