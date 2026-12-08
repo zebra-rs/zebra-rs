@@ -247,6 +247,9 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
   # the seventh the first cache sees, and a Reset Query on it, where a
   # Serial Query from serial 2 would have been enough. The other cache is
   # left alone: its third connection stays its last.
+  #
+  # One clear is one new connection. `vtyctl clear` sent each clear to the
+  # daemon twice, and the cache saw an eighth connection behind the seventh.
   Scenario: clear rpki cache asks the cache for everything again
     Given the test topology exists
     Then command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should not contain "conn=7"
@@ -258,6 +261,18 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show rpki cache rtr1" in namespace "z2" should contain "flushes: 2"
     And show command "show rpki cache rtr2" in namespace "z2" should contain "Protocol version: 0"
     And show command "show bgp ipv6" in namespace "z2" should contain "V *>  2001:db8:1::/48"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should not contain "conn=8"
+
+  # A clear the daemon does not have is refused, and clears nothing.
+  # `vtyctl clear` sent on the part of such a line that had parsed, here
+  # `clear rpki cache rtr1`, and said nothing: the cache saw one more
+  # connection. Two seconds on there is none.
+  Scenario: A clear that is refused clears nothing
+    Given the test topology exists
+    Then running "clear rpki cache rtr1 again" in namespace "z2" should be rejected with "command rejected"
+    When I wait 2 seconds
+    Then command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should not contain "conn=8"
+    And show command "show rpki cache rtr1" in namespace "z2" should contain "State: synced"
 
   # What the schema cannot say is refused by the commit.
   Scenario: A cache the configuration cannot take is refused
