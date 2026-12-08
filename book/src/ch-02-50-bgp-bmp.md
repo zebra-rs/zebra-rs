@@ -6,8 +6,9 @@ and reports, as it happens, which neighbors are up, what each side said
 in its OPEN, how each session ended, and — when asked to — the routes:
 what each neighbor sent (its Adj-RIB-In), what the router's inbound
 policy made of that, and what the router selected (its Loc-RIB, RFC
-9069). A station such as OpenBMP, goBMP or pmacct turns that into a
-history of the network's BGP.
+9069). At an interval it can also say how large those tables are and how
+many UPDATEs of each neighbor it refused. A station such as OpenBMP,
+goBMP or pmacct turns that into a history of the network's BGP.
 
 The session is one way. The router sends; whatever the station sends is
 read and thrown away. A station cannot change anything on the router.
@@ -18,6 +19,7 @@ router bgp {
     target collector1 {
       address 192.0.2.10;
       port 5000;
+      stats-interval 60;
       afi-safi ipv4 {
         adj-rib-in-pre;
         adj-rib-in-post;
@@ -32,11 +34,12 @@ router bgp {
 ```
 
 > **What is sent today.** The session itself, the neighbors' sessions,
-> and of IPv4 and IPv6 unicast the Adj-RIBs-In — before and after
-> inbound policy — and the Loc-RIB: Initiation, Termination, Peer Up,
-> Peer Down and Route Monitoring. What is sent to each neighbor
-> (Adj-RIB-Out), counters (Statistics Reports), the other address
-> families and the neighbors and tables of a VRF are not sent yet.
+> of IPv4 and IPv6 unicast the Adj-RIBs-In — before and after inbound
+> policy — and the Loc-RIB, and counters and table sizes at an
+> interval: Initiation, Termination, Peer Up, Peer Down, Route
+> Monitoring and Statistics Reports. What is sent to each neighbor
+> (Adj-RIB-Out), the routes of the other address families and the
+> neighbors and tables of a VRF are not sent yet.
 >
 > All of it is sent at every `router bgp shards` count. Above 1 the
 > shard workers hold the IPv4 routes as received, and a station is sent
@@ -55,6 +58,7 @@ that is slow or down does not hold up another.
 | `source-address <ip>` | chosen by the kernel | The address the session is opened from. It must be of the family of `address`. |
 | `min-retry <1-3600>` | 30 | Seconds before the first new attempt after a failure. |
 | `max-retry <1-86400>` | 720 | The longest wait between attempts, in seconds. |
+| `stats-interval <0-86400>` | 0 | Seconds between [Statistics Reports](#statistics-reports). 0 sends none. |
 | `afi-safi <ipv4\|ipv6>` | none | An address family whose routes the station is sent. What of it is said inside. |
 | `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
 | `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
@@ -231,12 +235,91 @@ gets a **Peer Down** for the old one — reason 6, with the table's name —
 then a Peer Up under the new one and every route again. A router that
 has no BGP identifier yet announces no Loc-RIB until it has one.
 
+## Statistics Reports
+
+`stats-interval <seconds>` sends the station numbers, every interval: a
+**Statistics Report** (RFC 7854 section 4.8) for each peer of the
+session. That is one for every neighbor that is Established, under the
+header of its Peer Up, and one for the Loc-RIB when the station is shown
+it (RFC 9069 section 5.5). Each carries the time it was made.
+
+A neighbor has a report whichever of its RIBs the station is shown,
+and when it is shown none. The Loc-RIB has one only on a session with
+`loc-rib` for some family.
+
+**Of a neighbor:**
+
+| Statistic | Kind | |
+| --- | --- | --- |
+| 3 | counter | UPDATEs refused because the router's identifier was in their CLUSTER_LIST. |
+| 4 | counter | UPDATEs refused because the router's AS was in their AS_PATH. |
+| 5 | counter | UPDATEs refused because their ORIGINATOR_ID was the router's own. |
+| 7 | gauge | Routes in the neighbor's Adj-RIBs-In. |
+| 9 | gauge | The same for one address family; once for each family the session carries. |
+| 11 | counter | UPDATEs whose routes were treated as withdrawn (RFC 7606). |
+| 12 | counter | The prefixes those UPDATEs announced. |
+
+**Of the Loc-RIB:**
+
+| Statistic | Kind | |
+| --- | --- | --- |
+| 8 | gauge | Routes in the Loc-RIB of the families with `loc-rib`: the prefixes with a selected path. |
+| 10 | gauge | The same for one address family; once for each of those families. |
+
+The **counters** are a session's. They start at zero when the
+neighbor's BGP session comes up, and count whether or not a station is
+listening, so a station that connects later reads what has happened
+since then.
+
+- A refused UPDATE counts once, however many routes it announced. An
+  UPDATE that only withdraws has nothing to refuse and is not counted.
+- An UPDATE that fails more than one check counts under the first of
+  AS_PATH, ORIGINATOR_ID, CLUSTER_LIST. One that is treated as withdrawn
+  counts as that, whatever its path holds.
+- `allowas-in` is honoured: a path it lets in is no loop.
+
+The **gauges** are read from the tables when the report is made.
+
+- A neighbor's Adj-RIB-In is what `show bgp neighbor <n>
+  received-routes` lists: a route inbound policy denies is in it, a
+  route refused on arrival is not.
+- A route is a prefix. Where the neighbor sends path identifiers
+  (ADD-PATH), each path is a route, as it is for the station.
+- Counted per family: IPv4 and IPv6 unicast, labeled unicast and VPN,
+  EVPN, MUP, Flowspec and BGP-LS. Every one of them the session carries
+  is listed, an empty one with zero, and statistic 7 is their sum. Route
+  target membership and SR Policy routes are not counted.
+
+The other statistics of RFC 7854 are not sent: prefixes rejected by
+inbound policy (0), duplicate advertisements, withdraws and updates (1,
+2, 13) and loops in a confederation (6, zebra-rs has no confederations).
+The router does not keep those counts, and leaves a statistic it does
+not keep out of the report, as the RFC allows, rather than send it as
+zero.
+
+**When.** The first reports go out one interval after the session
+opens, then every interval. Changing `stats-interval` does not touch
+the session: the wait starts again from the change, and 0 stops the
+reports.
+
+**A round is sent whole or not at all.** The reports of one interval
+never take more than half of the room left in the session's queue. A
+round that would is skipped and counted — `rounds skipped` in `show bgp
+bmp` — and the next one says as much: nothing is lost but one sample. A
+station is never reset for its Statistics Reports.
+
+With `router bgp shards` above 1 each shard worker is asked how many
+IPv4 routes of each neighbor it holds, and the round goes out when the
+last has answered. A round that comes due before that is skipped. A
+neighbor whose session came up while the workers were being asked is
+left out of that one round.
+
 ## When the session fails
 
 BMP has no way to resume. A new session starts from nothing: the
 Initiation, a Peer Up for every session that is up, and every RIB the
 station is shown from its first route — the Adj-RIBs-In, then the
-Loc-RIB.
+Loc-RIB. The Statistics Reports begin again one interval later.
 
 The first attempt after a failure waits `min-retry`. Each one after that
 waits twice as long, up to `max-retry`. A session that lasted a minute
@@ -267,7 +350,8 @@ slow for the rate at which the tables change is reset and starts over.
 
 ## Changing a target
 
-- `min-retry` and `max-retry` take effect without touching the session.
+- `min-retry`, `max-retry` and `stats-interval` take effect without
+  touching the session.
 - `address`, `port` or `source-address` closes the session with a
   Termination and opens one to the new station at once.
 - Adding or removing something under `afi-safi` — a family, or one of
@@ -294,7 +378,8 @@ BMP target collector1
   Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post, ipv4 loc-rib, ipv6 loc-rib
   Adj-RIB-In: initial dump complete, 1840922 routes
   Loc-RIB: initial dump complete, 920417 routes
-  Sent: 2 initiation, 4 peer up, 1 peer down, 2762011 route monitoring, 0 termination, 213614973 octets
+  Statistics: every 60 seconds, 0 rounds skipped
+  Sent: 2 initiation, 4 peer up, 1 peer down, 2762011 route monitoring, 183 statistics report, 0 termination, 213614973 octets
   Queued: 0, at most 32768 of 65536
 ```
 
@@ -312,6 +397,9 @@ BMP target collector1
 - **Loc-RIB** is there while the Loc-RIB is announced on the session:
   whether its first pass is `running` or `complete`, and how many routes
   that pass has sent.
+- **Statistics** is there when `stats-interval` is set: the interval,
+  and how many rounds of Statistics Reports were due and not sent since
+  the target was configured.
 - **Queued** is what the current session has not been sent yet, then the
   most it has held at once and the size at which the session is reset.
   It is 0 on a station that keeps up. The first pass over a large table
@@ -337,7 +425,8 @@ or not tracing is on. See [Conditional Tracing](ch-02-10-bgp-tracing.md).
 | `bmp monitor ipv4 unicast post-policy` | `afi-safi ipv4 { adj-rib-in-post; }` |
 | `bmp monitor ipv4 unicast loc-rib` | `afi-safi ipv4 { loc-rib; }` |
 | `bmp monitor ipv6 unicast …` | the same under `afi-safi ipv6` |
-| `bmp stats interval`, `bmp mirror`, `bmp listener` | not yet |
+| `bmp stats interval MS` | `stats-interval <seconds>` |
+| `bmp mirror`, `bmp listener` | not yet |
 
-FRR takes `min-retry` and `max-retry` in milliseconds. zebra-rs takes
-seconds.
+FRR takes `min-retry`, `max-retry` and the statistics interval in
+milliseconds. zebra-rs takes seconds.
