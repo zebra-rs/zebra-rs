@@ -1,0 +1,46 @@
+# PE1, the router under test (AS 65000). VRF cust holds the link to CE1
+# and a BGP instance with CE1 as its neighbor, once over IPv4 and once
+# over IPv6.
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+  ipv6:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+interface:
+- if-name: lo
+  ipv4:
+    address: 1.1.1.1/32
+- if-name: ce1
+  vrf: cust
+  ipv4:
+    address: 10.1.0.1/30
+  ipv6:
+    address: 2001:db8:1::1/64
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 1.1.1.1
+    vrf:
+    - name: cust
+      rd: 65000:1
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv4
+          enabled: true
+      - remote-address: 2001:db8:1::2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv6
+          enabled: true
