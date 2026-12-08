@@ -961,11 +961,16 @@ bytes, enforce the fixed length of each type, and never panic on input.
   **That moves every VRF binding to the end of its commit**, a bind to
   a VRF that already exists included; a bind to a VRF of the same
   commit was applied there before as well (it waited for the `VrfAdd`).
-  Not mended: a BGP instance in a VRF does not close its sessions when
-  the VRF is deleted, with or without the announcement; at daemon exit
-  the VRFs are deleted without it; and an interface taken out of a VRF
-  that stays strands the connections that went through it, as any lost
-  route does.
+  BGP uses the same hold since: the instance of a VRF is handed it
+  (`BgpVrfMsg::VrfGoing`), closes its sessions and its listeners under
+  it (`BgpVrf::vrf_going`), and its peers rest in Idle
+  (`Peer::vrf_gone`, shown as `Idle (NoVrf)`) until `VrfAdd` spawns the
+  instance again. The sockets are closed first and the hold let go with
+  them; what a session's end costs besides comes after.
+  Left as they are: at daemon exit the VRFs are deleted without the
+  announcement (decided 2026-12-08: the exit stays as it is); and an
+  interface taken out of a VRF that stays strands the connections that
+  went through it, as any lost route does.
 * **The socket** (`conn::socket`) is made by
   `ProtoContext::for_vrf(rib, table_id, name)` or `default_table(rib)`
   with the task's own `RibClient`. Not `for_vrf_no_rib`, as §4.2 first

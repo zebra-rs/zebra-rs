@@ -32,6 +32,18 @@ impl<T> Task<T> {
     pub fn detach(mut self) {
         let _ = self.join_handle.take();
     }
+
+    /// Abort the task and wait until it is gone: its future dropped,
+    /// and with it whatever it owned, a socket for one. Dropping the
+    /// handle aborts as well, but the future is only dropped when the
+    /// runtime next comes to the task. Used where something else must
+    /// not go on before the socket is closed.
+    pub async fn stopped(mut self) {
+        if let Some(join_handle) = self.join_handle.take() {
+            join_handle.abort();
+            let _ = join_handle.await;
+        }
+    }
 }
 
 impl<T> Drop for Task<T> {
@@ -183,5 +195,38 @@ impl Timer {
     /// Get the timer's full duration in seconds (the value it was set to)
     pub fn duration_sec(&self) -> u64 {
         self.duration.as_secs()
+    }
+}
+
+#[cfg(test)]
+mod stopped_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct Owned(Arc<AtomicBool>);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `stopped` returns when what the task owned is dropped, not when
+    /// the abort is asked for.
+    #[tokio::test]
+    async fn a_stopped_task_has_let_go_of_what_it_owned() {
+        let gone = Arc::new(AtomicBool::new(false));
+        let owned = Owned(gone.clone());
+        let task = Task::spawn(async move {
+            let _owned = owned;
+            std::future::pending::<()>().await
+        });
+        // The task runs, and waits for ever.
+        tokio::task::yield_now().await;
+        assert!(!gone.load(Ordering::SeqCst));
+
+        task.stopped().await;
+        assert!(gone.load(Ordering::SeqCst));
     }
 }

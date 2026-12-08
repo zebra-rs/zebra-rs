@@ -317,6 +317,14 @@ pub enum BgpVrfMsg {
     /// instance-wide and never reaches this task by config dispatch.
     Bmp(crate::bgp::bmp::BmpVrfMsg),
 
+    /// The kernel VRF this task runs in is about to be deleted
+    /// (`RibRx::VrfGoing`). The task closes every session it has, while
+    /// the VRF is still whole and the close reaches the neighbor, and
+    /// lets `hold` go when the sockets are closed. It stays, with its
+    /// peers at rest, until the VRF is back and the task is spawned
+    /// again.
+    VrfGoing { hold: crate::rib::api::VrfHold },
+
     /// Tear the VRF task down cleanly. The event loop exits on the
     /// next select iteration after receiving this. Used by
     /// `despawn_bgp_vrf` and during daemon shutdown.

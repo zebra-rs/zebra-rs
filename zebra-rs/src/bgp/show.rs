@@ -256,6 +256,9 @@ fn summary_state(peer: &Peer) -> &'static str {
     } else if peer.config.shutdown {
         // FRR's word for `neighbor X shutdown`; also 12 characters.
         "Idle (Admin)"
+    } else if peer.vrf_gone {
+        // The neighbor's VRF was deleted; 12 characters as well.
+        "Idle (NoVrf)"
     } else {
         peer.state.to_str()
     }
@@ -7370,6 +7373,43 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
         assert_eq!(held["maximum_prefix_overflow"]["limit"], 10);
         let idle = peers.iter().find(|p| p["neighbor"] == "10.0.0.2").unwrap();
         assert!(idle.get("maximum_prefix_overflow").is_none());
+    }
+
+    /// A peer whose VRF was deleted reads `Idle (NoVrf)` in the text
+    /// summary, without moving the columns after it, and in the JSON's
+    /// `session_state`.
+    #[test]
+    fn summary_shows_a_peer_whose_vrf_is_gone() {
+        let mut peers = PeerMap::new();
+        let mut gone = make_peer("10.0.0.1".parse().unwrap());
+        gone.vrf_gone = true;
+        peers.insert("10.0.0.1".parse().unwrap(), gone);
+        let idle: IpAddr = "10.0.0.2".parse().unwrap();
+        peers.insert(idle, make_peer(idle));
+        let view = TestView {
+            rib: LocalRib::default(),
+            shard: super::super::shard::BgpShard::default(),
+            peers,
+        };
+
+        let out = show_bgp_summary(&view, Args(VecDeque::new()), false).unwrap();
+        let row = |addr: &str| {
+            out.lines()
+                .find(|l| l.starts_with(addr))
+                .unwrap_or_else(|| panic!("{addr} listed:\n{out}"))
+                .to_string()
+        };
+        assert!(row("10.0.0.1 ").contains("Idle (NoVrf)"), "{out}");
+        assert!(!row("10.0.0.2 ").contains("NoVrf"), "{out}");
+        assert_eq!(row("10.0.0.1 ").len(), row("10.0.0.2 ").len(), "{out}");
+
+        let out = show_bgp_summary(&view, Args(VecDeque::new()), true).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let peers = v["afi_safis"][0]["peers"].as_array().unwrap();
+        let gone = peers.iter().find(|p| p["neighbor"] == "10.0.0.1").unwrap();
+        assert_eq!(gone["session_state"], "Idle (NoVrf)", "{out}");
+        let idle = peers.iter().find(|p| p["neighbor"] == "10.0.0.2").unwrap();
+        assert_eq!(idle["session_state"], "Idle", "{out}");
     }
 
     /// JSON summary: the unnumbered row is identified by the interface

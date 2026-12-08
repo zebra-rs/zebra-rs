@@ -479,7 +479,8 @@ impl DownCause {
             | Why::BfdDown
             | Why::AdminReset
             | Why::ConfigChange
-            | Why::RouterIdChange => PeerDownReason::LocalNoNotification {
+            | Why::RouterIdChange
+            | Why::VrfDeleted => PeerDownReason::LocalNoNotification {
                 fsm_event: FSM_EVENT_MANUAL_STOP,
             },
             // Both send a NOTIFICATION; without one on record no event of

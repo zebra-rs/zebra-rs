@@ -1075,3 +1075,40 @@ async fn vpnv6_export_rt_change_re_tags_the_route_toward_addpath_neighbors() {
         "the AddPath neighbor holds the re-tagged route"
     );
 }
+
+/// A VRF about to be deleted (`RibRx::VrfGoing`) is handed to the BGP
+/// instance that runs in it, with the hold the RIB waits for: the
+/// instance closes its sessions under it. Where BGP has no instance in
+/// the VRF nothing holds it.
+#[tokio::test]
+async fn a_vrf_about_to_go_is_handed_to_its_instance_with_the_hold() {
+    let mut bgp = fresh_bgp();
+    let mut blue = add_vrf(&mut bgp, "blue", "65000:1", Rts::default());
+    let mut gold = add_vrf(&mut bgp, "gold", "65000:2", Rts::default());
+    while blue.try_recv().is_ok() {}
+    while gold.try_recv().is_ok() {}
+
+    let (hold, mut released) = crate::rib::api::vrf_hold();
+    bgp.process_rib_msg(RibRx::VrfGoing {
+        name: "blue".to_string(),
+        hold,
+    });
+    let mut held = None;
+    while let Ok(msg) = blue.try_recv() {
+        if let BgpVrfMsg::VrfGoing { hold } = msg {
+            held = Some(hold);
+        }
+    }
+    let held = held.expect("the instance of the VRF is told");
+    assert!(gold.try_recv().is_err(), "and no other instance");
+    assert!(!released.is_released(), "the instance holds the VRF");
+    drop(held);
+    assert!(released.is_released());
+
+    let (hold, mut released) = crate::rib::api::vrf_hold();
+    bgp.process_rib_msg(RibRx::VrfGoing {
+        name: "green".to_string(),
+        hold,
+    });
+    assert!(released.is_released(), "no instance, no hold");
+}

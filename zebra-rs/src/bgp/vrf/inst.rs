@@ -112,6 +112,11 @@ pub struct BgpVrf {
     /// was full; the event loop runs them before its next message. The
     /// per-VRF mirror of the global `Bgp::pending_stops`.
     pub pending_stops: std::collections::BTreeSet<usize>,
+    /// The kernel VRF this task runs in is being deleted, or is gone
+    /// ([`Self::vrf_going`]). Its peers rest in Idle, a peer added from
+    /// here on as well, and it has no listener. The task is spawned
+    /// again when the VRF is back.
+    pub vrf_gone: bool,
     /// BMP: this VRF's side of the targets it reports to (`bmp target
     /// <target>` under the VRF). The targets are the default instance's;
     /// the handles here follow them, told what to follow over
@@ -943,6 +948,7 @@ impl BgpVrf {
             tx,
             rx,
             pending_stops: std::collections::BTreeSet::new(),
+            vrf_gone: false,
             // A placeholder: `spawn_bgp_vrf` says how the VRF is named.
             bmp: crate::bgp::bmp::Bmp::of_a_vrf("", None),
             ptx,
@@ -2326,6 +2332,59 @@ impl BgpVrf {
         });
     }
 
+    /// The kernel VRF this task runs in is about to be deleted
+    /// ([`BgpVrfMsg::VrfGoing`]). Every session is closed now, while
+    /// the close still has a way to the neighbor, and `hold` is kept
+    /// until the sockets are closed: the RIB waits for it before it
+    /// takes the VRF apart.
+    ///
+    /// The sessions are closed as `clear bgp` and `enabled false` close
+    /// one, with no NOTIFICATION. The sockets go first and the hold with
+    /// them; what a session's end costs besides (its routes withdrawn,
+    /// its exports with them) comes after, so that a large table does
+    /// not keep the RIB waiting.
+    ///
+    /// From here on the peers rest in Idle ([`Peer::vrf_gone`]). Nothing
+    /// dials through a device that is gone, and a connection the
+    /// neighbor opens is dropped: the global listener takes it once the
+    /// link is in the default table, and hands it to this task. The
+    /// listeners are closed as well, and the raw fds the MD5 and TCP-AO
+    /// keys are set on are forgotten with them.
+    ///
+    /// The task itself stays, as the VRF's BGP configuration does. When
+    /// the VRF is back (`RibRx::VrfAdd`) it is spawned again on the new
+    /// device, with new peers.
+    ///
+    /// [`Peer::vrf_gone`]: super::super::peer::Peer::vrf_gone
+    pub(crate) async fn vrf_going(&mut self, hold: crate::rib::api::VrfHold) {
+        use super::super::peer::{Event, PeerDownReason};
+
+        self.vrf_gone = true;
+        let mut closing = std::mem::take(&mut self.listen_tasks);
+        self.listen_fd_v4 = None;
+        self.listen_fd_v6 = None;
+        let idents = self.peers.idents();
+        for &ident in &idents {
+            if let Some(peer) = self.peers.get_mut_by_idx(ident) {
+                peer.vrf_gone = true;
+                peer.down_reason = Some(PeerDownReason::VrfDeleted);
+                closing.extend(peer.take_conn_tasks());
+            }
+        }
+        for task in closing {
+            task.stopped().await;
+        }
+        drop(hold);
+        tracing::info!(
+            vrf = %self.name,
+            peers = idents.len(),
+            "bgp vrf: the VRF is being deleted, its sessions are closed",
+        );
+        for ident in idents {
+            self.process_msg(Message::Event(ident, Event::Stop));
+        }
+    }
+
     /// Run the resets [`Self::stop_peer`] could not queue.
     fn drain_pending_stops(&mut self) {
         for ident in std::mem::take(&mut self.pending_stops) {
@@ -2362,6 +2421,9 @@ impl BgpVrf {
                             bgp_vrf_trace!(&self.tracing, vrf = %self.name, "bgp vrf: shutdown");
                             break;
                         }
+                        // Here and not in `process_global_msg`: it waits
+                        // for the sockets to be closed.
+                        Some(BgpVrfMsg::VrfGoing { hold }) => self.vrf_going(hold).await,
                         Some(other) => self.process_global_msg(other),
                         None => {
                             // All senders dropped — the global task
@@ -4519,7 +4581,9 @@ impl BgpVrf {
                     });
                 }
             }
-            BgpVrfMsg::Shutdown => unreachable!("handled in event_loop"),
+            BgpVrfMsg::VrfGoing { .. } | BgpVrfMsg::Shutdown => {
+                unreachable!("handled in event_loop")
+            }
         }
     }
 }
@@ -4796,6 +4860,218 @@ mod tests {
             vrf.peers.get(&a).is_none(),
             "peer removed from the map at runtime"
         );
+    }
+
+    /// A task for the tests of a VRF about to be deleted.
+    fn vrf_for_going(name: &str) -> (BgpVrf, BgpVrfInbox) {
+        let (global_tx, global_rx) = unbounded_channel::<BgpGlobalMsg>();
+        Box::leak(Box::new(global_rx));
+        let ctx = test_ctx_for_vrf(9, name);
+        let (_rib_tx, rib_rx) = mpsc::unbounded_channel();
+        BgpVrf::new(
+            name.to_string(),
+            ctx,
+            Ipv4Addr::UNSPECIFIED,
+            65000,
+            /* label */ 16,
+            global_tx,
+            rib_rx,
+        )
+    }
+
+    /// Configure neighbor `addr` on the task, as the global side does.
+    fn add_neighbor(vrf: &mut BgpVrf, addr: std::net::IpAddr) {
+        let (remote_as, config, knobs) = super::super::spawn::resolve_vrf_peer_config(
+            &addr,
+            &crate::bgp::vrf_config::BgpVrfNeighborConfig {
+                remote_as: Some(65001),
+                ..Default::default()
+            },
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("neighbor with remote-as resolves");
+        vrf.process_global_msg(BgpVrfMsg::AddPeer {
+            addr,
+            remote_as,
+            config: Box::new(config),
+            knobs: Box::new(knobs),
+            policy_refs: std::collections::BTreeMap::new(),
+        });
+    }
+
+    /// A connection from neighbor `addr`, handed to the task as its
+    /// listener hands one over. Returns the neighbor's end as a plain
+    /// socket: what it reads is what the kernel has for it, whatever the
+    /// runtime has come to.
+    async fn connection_from(vrf: &mut BgpVrf, addr: std::net::IpAddr) -> std::net::TcpStream {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let theirs = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (ours, _) = listener.accept().await.unwrap();
+        vrf.handle_accept(ours, std::net::SocketAddr::new(addr, 179));
+        theirs.into_std().unwrap()
+    }
+
+    /// Whether the neighbor's end of a connection has been closed on it.
+    ///
+    /// It waits on the thread, not on the runtime, for up to 200 ms: on a
+    /// test's single-threaded runtime nothing else runs meanwhile. So a
+    /// connection whose tasks were told to stop and have not stopped yet
+    /// reads as open, however long this waits, and one that is closed is
+    /// given the time the kernel may take to say so.
+    fn closed(theirs: &mut std::net::TcpStream) -> bool {
+        use std::io::Read;
+        let mut buf = [0u8; 4096];
+        for _ in 0..200 {
+            match theirs.read(&mut buf) {
+                Ok(0) => return true,
+                // The OPEN.
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Reset.
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    /// Something a task owns, to tell when the task is gone.
+    struct Owned(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// The VRF is about to be deleted. The task closes the session it
+    /// has and its listener, and the hold is let go only when both are
+    /// closed: at that moment the neighbor has the end of the connection
+    /// and the listener's task is gone. The peer is left in Idle with
+    /// nothing that would dial it again, and the reason is recorded.
+    #[tokio::test]
+    async fn a_vrf_about_to_go_has_its_sessions_closed_under_the_hold() {
+        use crate::bgp::peer::{PeerDownReason, State};
+        use std::sync::atomic::Ordering;
+
+        let (mut vrf, _inbox) = vrf_for_going("vrf-going");
+        let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        add_neighbor(&mut vrf, a);
+        vrf.peers.get_mut(&a).unwrap().state = State::Active;
+        let mut theirs = connection_from(&mut vrf, a).await;
+        assert_eq!(vrf.peers.get(&a).unwrap().state, State::OpenSent);
+        assert!(!closed(&mut theirs), "the session is open");
+
+        // A listener stands in for the real ones, which need the device.
+        let listener_gone = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let owned = Owned(listener_gone.clone());
+        vrf.listen_tasks
+            .push(crate::context::Task::spawn(async move {
+                let _owned = owned;
+                std::future::pending::<()>().await
+            }));
+        vrf.listen_fd_v4 = Some(0);
+        vrf.listen_fd_v6 = Some(0);
+        tokio::task::yield_now().await;
+
+        let (hold, mut released) = crate::rib::api::vrf_hold();
+        let (session_closed, listener_closed) = {
+            let going = vrf.vrf_going(hold);
+            tokio::pin!(going);
+            // One step of it at a time. What counts is what there is
+            // when the step that lets the hold go returns, before the
+            // runtime has run anything else: a socket that is closed a
+            // moment later was not closed under the hold.
+            loop {
+                let ended = futures::poll!(&mut going).is_ready();
+                if released.is_released() {
+                    let seen = (closed(&mut theirs), listener_gone.load(Ordering::SeqCst));
+                    if !ended {
+                        going.await;
+                    }
+                    break seen;
+                }
+                assert!(!ended, "it ended and still holds the VRF");
+                tokio::task::yield_now().await;
+            }
+        };
+        assert!(
+            session_closed,
+            "the hold was let go with the connection still open"
+        );
+        assert!(
+            listener_closed,
+            "the hold was let go with the listener still open"
+        );
+
+        assert!(vrf.vrf_gone);
+        assert!(vrf.listen_tasks.is_empty());
+        assert_eq!((vrf.listen_fd_v4, vrf.listen_fd_v6), (None, None));
+        let peer = vrf.peers.get(&a).unwrap();
+        assert_eq!(peer.state, State::Idle);
+        assert!(peer.vrf_gone);
+        assert!(!peer.is_dialable());
+        assert!(
+            peer.timer.idle_hold_timer.is_none(),
+            "nothing dials it again"
+        );
+        assert!(peer.task.reader.is_none() && peer.task.writer.is_none());
+        assert!(peer.packet_tx.is_none());
+        assert_eq!(peer.down_reason, Some(PeerDownReason::VrfDeleted));
+    }
+
+    /// While the VRF is away its neighbors are neither dialed nor taken
+    /// back. A start event that was already queued leaves the peer in
+    /// Idle with no dial, and a connection the neighbor opens (the
+    /// global listener hands it over once the link is in the default
+    /// table) is dropped. A neighbor configured meanwhile waits as the
+    /// others do.
+    #[tokio::test]
+    async fn the_neighbors_of_a_vrf_that_is_gone_are_left_alone() {
+        use crate::bgp::peer::{Event, State};
+
+        let (mut vrf, _inbox) = vrf_for_going("vrf-gone");
+        let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        add_neighbor(&mut vrf, a);
+        let ident = vrf.peers.get(&a).unwrap().ident;
+        assert!(vrf.peers.get(&a).unwrap().is_dialable());
+
+        let (hold, mut released) = crate::rib::api::vrf_hold();
+        vrf.vrf_going(hold).await;
+        assert!(released.is_released(), "nothing was open: no wait");
+
+        vrf.process_msg(Message::Event(ident, Event::Start));
+        let peer = vrf.peers.get(&a).unwrap();
+        assert_eq!(peer.state, State::Idle);
+        assert!(peer.task.connect.is_none(), "no dial");
+
+        let mut theirs = connection_from(&mut vrf, a).await;
+        assert!(closed(&mut theirs), "the neighbor's connection is dropped");
+        assert_eq!(vrf.peers.get(&a).unwrap().state, State::Idle);
+
+        let b: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        add_neighbor(&mut vrf, b);
+        let peer = vrf.peers.get(&b).expect("peer added while the VRF is away");
+        assert!(peer.vrf_gone);
+        assert!(!peer.active, "not started");
+        assert!(peer.timer.idle_hold_timer.is_none());
+    }
+
+    /// The event loop takes the message, and goes on to the next.
+    #[tokio::test]
+    async fn the_event_loop_closes_for_a_vrf_about_to_go() {
+        let (mut vrf, inbox) = vrf_for_going("vrf-loop");
+        let (hold, mut released) = crate::rib::api::vrf_hold();
+        inbox.send(BgpVrfMsg::VrfGoing { hold }).unwrap();
+        inbox.send(BgpVrfMsg::Shutdown).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), vrf.event_loop())
+            .await
+            .expect("event_loop returns after Shutdown");
+        assert!(vrf.vrf_gone);
+        assert!(released.is_released());
     }
 
     /// A runtime `ReconfigurePeer` swaps the resolved config on the running

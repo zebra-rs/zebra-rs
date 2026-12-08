@@ -103,7 +103,7 @@ for a [VRF](#vrfs) that stops reporting, reason 6 is a Loc-RIB's,
 | Reason | Meaning | When |
 | --- | --- | --- |
 | 1 | The router closed the session and sent a NOTIFICATION. The NOTIFICATION follows. | Hold timer expired, a malformed UPDATE, `maximum-prefix` exceeded. |
-| 2 | The router closed the session and sent no NOTIFICATION. The FSM event (RFC 4271 section 8.1) follows. | `clear bgp`, `enabled false`, a deleted neighbor, a configuration change that resets the session, BFD or the interface going down: event 2, ManualStop. |
+| 2 | The router closed the session and sent no NOTIFICATION. The FSM event (RFC 4271 section 8.1) follows. | `clear bgp`, `enabled false`, a deleted neighbor, a configuration change that resets the session, BFD or the interface going down, the neighbor's VRF deleted: event 2, ManualStop. |
 | 3 | The neighbor closed the session with a NOTIFICATION. The NOTIFICATION follows. | |
 | 4 | The neighbor closed the session and sent no NOTIFICATION. | The connection was closed or lost. |
 
