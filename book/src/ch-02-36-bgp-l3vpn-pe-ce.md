@@ -80,6 +80,42 @@ router bgp {
 A v6 PE-CE neighbor activates `afi-safi ipv6` on the per-VRF neighbor;
 a v4 neighbor activates `afi-safi ipv4`.
 
+### When the VRF is deleted
+
+The BGP instance of a VRF reaches its neighbors through the VRF's
+device. When the VRF is deleted (`delete vrf vrf-cust`) and
+`router bgp vrf vrf-cust` stays in the configuration, zebra-rs closes
+the instance's sessions first, while the VRF is still whole. A CE sees
+its connection closed at once. The sessions are closed as `clear bgp`
+closes one, with no NOTIFICATION.
+
+While the VRF is away the instance stays, with its neighbors at rest:
+`show bgp vrf vrf-cust summary` has `Idle (NoVrf)` in their State
+column. Such a neighbor is not dialed, and a connection it opens is
+dropped. That holds even where the link, released to the default table
+with the VRF, still reaches the CE. `show bgp vrf vrf-cust neighbor`
+gives the reason of the reset: `Last reset …, due to VRF deleted`.
+
+When the VRF is created again the instance runs in it again, and the
+sessions come up as at a first start.
+
+The rest belongs to the instance that saw the deletion. An instance
+that starts while its VRF does not exist, as at a daemon start with
+`router bgp vrf vrf-cust` and no `vrf vrf-cust`, is not at rest: it
+runs its sessions over the default table until the VRF appears, as in
+earlier releases, and installs no route.
+
+Releases up to v26.12.2 left the sessions as they were. The PE's
+sockets had no way out through a device that was gone: the PE went on
+showing the sessions as Established, and a CE held its own end until
+its next keepalive was answered with a reset, a minute at the default
+timers.
+
+BDD coverage: `bgp_vrf_delete` — a CE over IPv4 and over IPv6 sees both
+sessions closed within 5 s of the VRF's deletion, is not taken back for
+20 s while it dials over the same link, and has both sessions again
+when the VRF is back.
+
 ## IGP PE-CE — two deployment variants
 
 When the customer runs an IGP, there are two ways to wire it, and
