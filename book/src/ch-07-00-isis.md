@@ -284,3 +284,128 @@ point-to-point interface is changed; IS-IS is taken off a plain link
 and a link with BFD, put back, and the whole entry deleted; what is
 sent on an interface it left, and on one it was never on, is read from
 a capture.
+
+## Levels: which a circuit runs
+
+A router runs level 1, level 2, or both, which is the default:
+
+```
+set router isis is-type level-1-2
+```
+
+On a router that runs both, `circuit-type` says which of the two a
+circuit runs, both unless configured:
+
+```
+set router isis interface i1 circuit-type level-2-only
+```
+
+A router that runs one level runs it on every circuit, whatever the
+circuit's `circuit-type`.
+
+`r1` and `r2` run both levels on a point-to-point link, `i1`, and on a
+LAN, `i2`, and have an adjacency at each level on each:
+
+```
+r1> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+r2                  i1          1  Up            59       8a40.6fdb.6b29
+r2                  i1          2  Up            59       8a40.6fdb.6b29
+r2                  i2          1  Up            59       82c1.fd37.ba1d
+r2                  i2          2  Up            59       82c1.fd37.ba1d
+```
+
+Taking a level off a circuit ends the adjacencies of that level there,
+with the change. Level 1 is taken off `i1` on `r1`:
+
+```
+set router isis interface i1 circuit-type level-2-only
+```
+
+```
+r1> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+r2                  i1          2  Up            59       8a40.6fdb.6b29
+r2                  i2          1  Up            59       82c1.fd37.ba1d
+r2                  i2          2  Up            59       82c1.fd37.ba1d
+```
+
+The level-1 LSP `r1` originates next lists neither `r2` over `i1` nor
+the prefix of `i1`, and its level-1 routes no longer cross the circuit.
+The level-1 route to `r2`'s loopback was over `i1`, the shorter way,
+and is over the LAN now:
+
+```
+L1 *> 10.255.0.2/32 [115/20] via 10.0.1.2, i1, 00:00:19
+```
+
+```
+L1 *> 10.255.0.2/32 [115/40] via 10.0.2.2, i2, 00:00:00
+```
+
+The new route follows the new LSP, and an LSP that was built a moment
+ago is built again after the wait of
+[`lsp-gen-interval`](ch-07-01-isis-timers.md), five seconds by default.
+
+On a point-to-point link the Hello says which levels the circuit runs.
+`r1` sends one with the change, and `r2` ends its level-1 adjacency
+there when it reads it:
+
+```
+r2> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+r1                  i1          2  Up            59       1e60.c7e1.805c
+r1                  i2          1  Up            59       a66b.c82a.6e6b
+r1                  i2          2  Up            59       a66b.c82a.6e6b
+```
+
+On a LAN each level has a Hello of its own, and the Hello of one says
+nothing of the other. When level 1 is taken off `i2` as well, `r1`
+stops sending the level-1 Hello there, and `r2` holds the adjacency for
+what is left of the hold time, as it does for a router that is gone.
+Three seconds after the change:
+
+```
+r1> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+r2                  i1          2  Up            59       8a40.6fdb.6b29
+r2                  i2          2  Up            59       82c1.fd37.ba1d
+
+r2> show isis neighbor
+System Id           Interface   L  State         Holdtime SNPA
+r1                  i1          2  Up            59       1e60.c7e1.805c
+r1                  i2          1  Up            56       a66b.c82a.6e6b
+r1                  i2          2  Up            59       a66b.c82a.6e6b
+```
+
+Nothing is routed over an adjacency held this way: `r1` does not list
+the LAN at level 1 any more, and a link is
+[used only when both ends report it](#links-used-when-both-ends-report-them).
+A circuit that was the Designated IS of the level's LAN purges its
+pseudonode LSP as it leaves.
+
+A [BFD](ch-07-03-isis-bfd.md) session is the one of both adjacencies of
+a neighbour. It stays with the adjacency of the level the circuit
+keeps, and is released when no adjacency is left that uses it.
+
+Putting a level back on a circuit starts its Hello with the change, and
+the adjacency forms as on a new circuit.
+
+A change of `is-type` that takes a level off the router is different in
+one respect. The router purges its own LSPs of that level, and keeps
+its adjacencies of that level until their hold times run out, so that
+the purge is flooded over them. It computes no routes at that level
+meanwhile. Its neighbours on point-to-point links end their side on the
+next Hello all the same.
+
+Releases up to v26.12.2 changed what a circuit sent when a level was
+taken off it, and nothing else. The adjacency stayed until the hold
+time of the neighbour's last Hello had run out, on both routers, with
+the neighbour in the LSP and routes over the circuit for as long. Two
+routers that both put a level back on a LAN circuit they had started
+without it sent no Hello of that level, and each waited for the other.
+
+BDD coverage: `isis_circuit_level_leave` — level 1 is taken off a
+point-to-point circuit and off a LAN circuit and put back, by one
+router and by both, with a hold time of 60 seconds; a neighbour on a
+point-to-point link hears of an `is-type`.

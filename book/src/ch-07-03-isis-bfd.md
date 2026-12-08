@@ -124,7 +124,8 @@ What the session says about the path is true of both adjacencies:
   until it is up again.
 - It stays for as long as either adjacency has a use for it. A
   neighbour that leaves one level, by a change of `is-type` or
-  `circuit-type`, loses that adjacency when its hold time has passed;
+  `circuit-type`, loses that adjacency (see
+  [Levels: which a circuit runs](ch-07-00-isis.md#levels-which-a-circuit-runs));
   the session stays with the other, and is released when that one
   ends too.
 - A neighbour held down at both levels and heard from at one only is
