@@ -975,24 +975,35 @@ bytes, enforce the fixed length of each type, and never panic on input.
   in its VRF, IPv6 duplicate address detection) had its first sync ten
   minutes later; it now has it within seconds of the route.
 * **A VRF's table with no route to the cache, and a main table with
-  one.** Not this PR's to mend, and measured on kernel 6.8 on
-  2026-12-07: the lookup of a socket bound to a VRF's device goes on
-  from the VRF's table to the main table when the VRF's has no route,
-  unless the VRF's table ends in an `unreachable default`, and zebra-rs
-  puts none there. The connect call then does not fail: SYNs leave by
-  the main table's interface, from an address of the VRF if it has one
-  and from 0.0.0.0 if not. What the cache answers arrives outside the
-  VRF and does not reach the socket, so no session is made that way;
-  the attempt ends after `CONNECT_TIMEOUT` and the Retry interval
-  follows, ten minutes at first. So the quick retry above covers a
-  router whose global table has no route to the cache either, or whose
-  VRF table has the `unreachable default` an operator put there; it
-  does not cover one with a default route in the global table and a
-  VRF route that comes late. The same lookup serves a BGP neighbor in
-  a VRF and forwarded packets. The mend is the RIB's: an
-  `unreachable default` of the highest metric in every VRF's table
-  (the kernel's `vrf.rst` asks for it), after which the connect call
-  fails at once and the quick retry applies.
+  one.** Found here and mended after this PR, in the RIB. Measured on
+  kernel 6.8 on 2026-12-07: the lookup of a socket bound to a VRF's
+  device goes on from the VRF's table to the main table when the VRF's
+  has no route, unless the VRF's table ends in an
+  `unreachable default`. Without one the connect call does not fail:
+  SYNs leave by the main table's interface, from an address of the VRF
+  if it has one and from 0.0.0.0 if not; what the cache answers arrives
+  outside the VRF and does not reach the socket, so no session is made
+  that way, and the attempt ends after `CONNECT_TIMEOUT` with the Retry
+  interval to follow. The same lookup serves a BGP neighbor in a VRF
+  and forwarded packets. For IPv4 the RIB now puts
+  `unreachable default metric 4278198272` into the table of every VRF
+  it has (`FibHandle::vrf_unreachable_default_set`, the route the
+  kernel's `vrf.rst` asks for), and takes it out with the VRF. The
+  connect call then fails at once (`No route to host`), which is an
+  attempt that could not be made: the quick retry above covers a VRF
+  route that comes late whatever the global table holds. BDD
+  `vrf_unreachable_default.feature`, and the no-route scenario of
+  `bgp_rpki_rtr_vrf.feature` with a route to the cache in the global
+  table. **For IPv6 nothing has changed**, and a cache at an IPv6
+  address in a VRF with no route to it is still attempted through the
+  main table. The IPv6 route was built and taken out again: a packet a
+  VRF encapsulates for SRv6 is looked up a second time, by its outer
+  destination, as a packet of the VRF, and finds the remote SID in the
+  main table only because the VRF's table lets the lookup go on. With
+  the route in, twelve BDD features of SRv6 L3VPN, EVPN and MUP
+  stopped forwarding. The kernel's SRv6 selftests, which have the
+  route, put a route to each remote SID into the VRF's table; that, or
+  a rule that passes the encapsulated packet on, has to come first.
 * Commit checks (`check::rpki_cache`): `source-address` and `address`
   of one family; `vrf default` (no VRF has that name); `tcp-ao`
   without `key-chain` (the schema's `mandatory` says so when another

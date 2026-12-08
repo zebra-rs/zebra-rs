@@ -29,10 +29,13 @@ Untrusted:
   each configured cache (`zebra-rs/src/rpki/conn.rs`) and listens for
   nothing. The socket is bound to the device of the cache's VRF when
   it has one (`rpki cache NAME vrf V`), so a session is only made
-  inside that VRF; while the VRF's table has no route to the cache the
-  kernel's lookup goes on to the main table (zebra-rs puts no
-  `unreachable default` in a VRF's table) and a SYN can leave by it,
-  to which the answer does not reach the socket. The transport
+  inside that VRF. For a cache at an IPv4 address the VRF's table ends
+  in an `unreachable default` (which the RIB puts into every VRF's
+  IPv4 table), so the lookup for a cache the VRF has no route to does
+  not go on to the main table. A VRF's IPv6 table has none (SRv6
+  encapsulation needs the lookup to go on): while the VRF has no route
+  to a cache at an IPv6 address a SYN can leave by the main table, to
+  which the answer does not reach the socket. The transport
   is plain TCP with no authentication unless the cache has `tcp-ao`
   (RFC 5925, the key from a `key-chains` chain, installed through
   `zebra-rs/src/bgp/auth.rs` before the connect); such a cache is not

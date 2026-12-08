@@ -112,6 +112,35 @@ Remove the binding with the master name as the argument:
 no interface enp0s6 bridge br0
 ```
 
+### What a VRF's table ends in
+
+A VRF is its own routing table, and zebra-rs closes the IPv4 one at the
+bottom: the IPv4 table of every VRF ends in
+
+```
+unreachable default metric 4278198272
+```
+
+(`ip route show vrf CUST-A`). Without it the kernel, which finds a
+VRF's table by a routing rule, goes on to the next rule when the table
+has no route for a destination, and that is the main table: a packet of
+the VRF would be forwarded by the global table, and a BGP or RTR session
+bound to the VRF would be attempted through it. With it the sender is
+told the destination is unreachable. The metric is the highest a route
+is given, so every route of the VRF is taken first, a default route of
+its own included. The route is the kernel's only: `show ip route vrf`
+does not list it. zebra-rs removes it when it deletes the VRF.
+
+> **IPv6 is not closed.** An IPv6 destination a VRF has no route for is
+> still looked up in the main table. SRv6 depends on that today: a
+> packet a VRF's route encapsulates is looked up again by its outer
+> destination, the remote SID, as a packet of the same VRF, and the
+> SID's route is in the main table. An IPv6 `unreachable default` in the
+> VRF's table would end that lookup and stop every SRv6 L3VPN, EVPN and
+> MUP route of the VRF. Until zebra-rs installs the way to the SIDs
+> into the VRF, keep what must not leak out of an IPv6 VRF out of the
+> global table, or filter it at the VRF's interfaces.
+
 ## MTU
 
 The `mtu` leaf sets the interface MTU on the kernel. zebra-rs issues a

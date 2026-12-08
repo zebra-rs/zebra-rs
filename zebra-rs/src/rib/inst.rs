@@ -4164,6 +4164,14 @@ impl Rib {
                     };
                     (ifindex, table_id, true)
                 };
+                // The VRF's IPv4 table ends in an unreachable default, so
+                // that a destination it has no route for is not looked up
+                // in the main table next. An adopted VRF gets it too: it
+                // is isolated like one made here. The IPv6 table is left
+                // open (`vrf_unreachable_default` has why).
+                self.fib_handle
+                    .vrf_unreachable_default_set(&name, table_id, true)
+                    .await;
                 // Mirror the table -> ifindex mapping into the FIB layer,
                 // which needs the ifindex to tee this VRF's routes to FPM.
                 self.fib_handle.register_vrf_ifindex(table_id, ifindex);
@@ -4346,6 +4354,11 @@ impl Rib {
                 // with the device only the routes through the VRF's own
                 // interfaces, and the table id is handed out again.
                 self.vrf_table_withdraw(vrf.table_id).await;
+                // So does the unreachable default its IPv4 table ends in:
+                // it goes through no interface of the VRF.
+                self.fib_handle
+                    .vrf_unreachable_default_set(&name, vrf.table_id, false)
+                    .await;
                 self.fib_handle.unregister_vrf_ifindex(vrf.table_id);
                 // The FPM mirror would keep the VRF's routes — and every
                 // later reconnect would replay the dead VRF's routes back
@@ -4668,13 +4681,18 @@ impl Rib {
                 // (adopted ones are left for their owner). Enslaved
                 // interfaces are released back to the default VRF by the
                 // kernel automatically when the master goes.
-                let owned_vrfs: Vec<String> = self
+                // An adopted VRF keeps the unreachable default its table
+                // ends in, as it keeps its device.
+                let owned_vrfs: Vec<(String, u32)> = self
                     .vrfs
                     .values()
                     .filter(|v| v.owned)
-                    .map(|v| v.name.clone())
+                    .map(|v| (v.name.clone(), v.table_id))
                     .collect();
-                for name in owned_vrfs {
+                for (name, table_id) in owned_vrfs {
+                    self.fib_handle
+                        .vrf_unreachable_default_set(&name, table_id, false)
+                        .await;
                     self.fib_handle.vrf_del(&name).await;
                 }
                 self.cleanup_sr0_dummy().await;
