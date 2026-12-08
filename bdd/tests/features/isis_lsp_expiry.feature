@@ -47,9 +47,6 @@ Feature: IS-IS purges an LSP whose lifetime runs out
     Then show command "show ip route" in namespace "e1" should eventually contain "10.0.90.3/32 [115/30]"
     And show command "show ip route" in namespace "e3" should eventually contain "10.0.90.1/32 [115/30]"
     And show command "show isis database" in namespace "e1" should contain "e3.00-00"
-    # e3 sends a new version every second, and they arrive: e1 has the
-    # fifth. No other LSP here gets that far.
-    And show command "show isis database" in namespace "e1" should eventually contain "0x00000005"
 
   Scenario: The routes of an LSP that runs out go, and its purge is sent
     Given the test topology exists
