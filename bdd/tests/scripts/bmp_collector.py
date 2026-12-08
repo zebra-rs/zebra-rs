@@ -31,6 +31,12 @@ Connections are numbered from 1 in the order they were accepted.
       withdraw=10.2.1.0/24
   conn=1 type=route_monitoring peer=192.168.50.4 ... time=zero view=pre
       announce=10.3.1.0/24 path_id=1 as_path=65003 next_hop=192.168.50.4
+  conn=1 type=statistics_report peer=192.168.50.2 peer_type=0 as=65002
+      bgp_id=2.2.2.2 time=set stats=7 cluster_list_loops=0 as_path_loops=1
+      originator_id_loops=0 adj_rib_in=2 adj_rib_in_1/1=2 tw_updates=0
+      tw_prefixes=0
+  conn=1 type=statistics_report peer=0.0.0.0 peer_type=3 ... stats=2
+      loc_rib=3 loc_rib_1/1=3
   conn=1 type=peer_down peer=0.0.0.0 peer_type=3 ... reason=6 tlv_3=global
   conn=1 type=termination reason=4
   conn=1 type=closed
@@ -78,6 +84,27 @@ summary. The tables of a connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
 says what the table holds, no more and no less.
 
+Statistics Reports (RFC 7854 §4.8): `stats` is how many statistics the
+report carries, and each follows in the order it was sent, by the name in
+STATS below. A statistic kept per address family has the family after its
+name: `adj_rib_in_1/1` is the IPv4 unicast Adj-RIB-In. One the station has
+no name for is `stat_<type>=<hex>`; one whose length is not its type's
+ends the connection as a message that cannot be read.
+
+The last report of each peer, per connection, is in <log-file>.stats, a
+line per peer, sorted:
+
+  conn=1 report=192.168.50.2 cluster_list_loops=0 as_path_loops=1
+      originator_id_loops=0 adj_rib_in=2 adj_rib_in_1/1=2 tw_updates=0
+      tw_prefixes=0 reports=4
+  conn=1 report=loc_rib loc_rib=3 loc_rib_1/1=3 reports=4
+
+`reports` counts the reports of that peer since its Peer Up. A Peer Up or
+a Peer Down of the peer takes its line away: what the file says of a peer
+is of the session that is up. A report is a state, not a change, so the
+log holds every value a counter went through and this file only the last:
+match it to say what a report says now.
+
 A message the station cannot read ends the connection with
 `conn=N type=error what=...`.
 
@@ -114,6 +141,33 @@ TYPES = {
     5: "termination",
     6: "route_mirroring",
 }
+
+
+# Statistics by type: the name, and whether it is kept per address family
+# (RFC 7854 §4.8; 14 to 17 are RFC 8671's, of the Adj-RIBs-Out).
+STATS = {
+    0: ("rejected", False),
+    1: ("dup_prefixes", False),
+    2: ("dup_withdraws", False),
+    3: ("cluster_list_loops", False),
+    4: ("as_path_loops", False),
+    5: ("originator_id_loops", False),
+    6: ("confed_loops", False),
+    7: ("adj_rib_in", False),
+    8: ("loc_rib", False),
+    9: ("adj_rib_in", True),
+    10: ("loc_rib", True),
+    11: ("tw_updates", False),
+    12: ("tw_prefixes", False),
+    13: ("dup_updates", False),
+    14: ("adj_rib_out_pre", False),
+    15: ("adj_rib_out_post", False),
+    16: ("adj_rib_out_pre", True),
+    17: ("adj_rib_out_post", True),
+}
+# The length of a statistic's value: a 32-bit counter, a 64-bit gauge, or
+# a gauge behind an AFI and a SAFI.
+STAT_GAUGES = {7, 8, 14, 15}
 
 
 class Malformed(Exception):
@@ -348,6 +402,37 @@ def route_words(key, routes):
     return words
 
 
+def stats_words(data):
+    """The words of the statistics of a Statistics Report: how many, then
+    each as `name=value`."""
+    need(data, 4, "stats_count")
+    (count,) = struct.unpack("!I", data[:4])
+    stats = tlvs(data[4:], "stat")
+    if len(stats) != count:
+        raise Malformed(f"stats_count_{count}_for_{len(stats)}")
+    words = [f"stats={count}"]
+    for typ, value in stats:
+        name, per_family = STATS.get(typ, (None, False))
+        if name is None:
+            words.append(f"stat_{typ}={value.hex() or 'empty'}")
+            continue
+        if per_family:
+            want, fmt = 11, "!HBQ"
+        elif typ in STAT_GAUGES:
+            want, fmt = 8, "!Q"
+        else:
+            want, fmt = 4, "!I"
+        if len(value) != want:
+            raise Malformed(f"stat_{typ}_of_{len(value)}_octets")
+        fields = struct.unpack(fmt, value)
+        if per_family:
+            afi, safi, routes = fields
+            words.append(f"{name}_{afi}/{safi}={routes}")
+        else:
+            words.append(f"{name}={fields[0]}")
+    return words
+
+
 def peer_of(body):
     """Whose RIBs a per-peer header speaks of: `loc_rib`, or the address
     of the neighbor."""
@@ -373,10 +458,11 @@ def negotiated_add_path(sent, received):
 
 
 def describe(typ, body, add_path_of=lambda peer: frozenset()):
-    """The words of one message, and what it does to the station's tables:
-    None, ("reset", peer, add_path), or ("update", table, announced,
-    withdrawn, as_path, next_hop, eor). `add_path_of` says which families
-    of a peer's UPDATEs carry path identifiers."""
+    """The words of one message, and what it does to what the station
+    keeps: None, ("reset", peer, add_path), ("update", table, announced,
+    withdrawn, as_path, next_hop, eor) or ("stats", peer, words).
+    `add_path_of` says which families of a peer's UPDATEs carry path
+    identifiers."""
     name = TYPES.get(typ, f"unknown_{typ}")
     fields = [f"type={name}"]
     action = None
@@ -457,7 +543,9 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
     elif typ == 1:  # Statistics Report
         peer, _flags, rest = per_peer(body)
         fields += peer
-        fields.append(f"len={len(rest)}")
+        words = stats_words(rest)
+        fields += words
+        action = ("stats", peer_of(body), words[1:])
     else:
         fields.append(f"len={len(body)}")
     return fields, action
@@ -481,14 +569,18 @@ class Station:
         self.tables = {}
         # (conn, peer) -> the families its UPDATEs carry path identifiers in
         self.add_path = {}
+        # (conn, peer) -> (reports since its Peer Up, the words of the last)
+        self.reports = {}
         self.rib_path = log_path + ".rib"
-        # There from the start, and empty: a step may read it before the
-        # first route arrives.
-        try:
-            os.unlink(self.rib_path)
-        except FileNotFoundError:
-            pass
-        open(self.rib_path, "x").close()
+        self.stats_path = log_path + ".stats"
+        # There from the start, and empty: a step may read them before
+        # the first route or report arrives.
+        for path in (self.rib_path, self.stats_path):
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+            open(path, "x").close()
 
     def log_is_ours(self):
         try:
@@ -510,11 +602,38 @@ class Station:
             add_path = {peer: fams for (conn, peer), fams in self.add_path.items() if conn == conn_id}
         return describe(typ, body, lambda peer: add_path.get(peer, frozenset()))
 
+    @staticmethod
+    def replace(path, lines):
+        """Write a file whole or not at all: a step reads it while it
+        changes."""
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("".join(line + "\n" for line in lines))
+        os.replace(tmp, path)
+
+    def write_reports(self):
+        self.replace(
+            self.stats_path,
+            [
+                f"conn={conn} report={peer} {' '.join(words)} reports={seen}"
+                for (conn, peer), (seen, words) in sorted(self.reports.items())
+            ],
+        )
+
     def apply(self, conn_id, action):
-        """Do to the tables what a message says, and write them out."""
+        """Do to the tables and the reports what a message says, and write
+        them out."""
+        if action[0] == "stats":
+            _, peer, words = action
+            seen, _ = self.reports.get((conn_id, peer), (0, None))
+            self.reports[(conn_id, peer)] = (seen + 1, words)
+            self.write_reports()
+            return
         if action[0] == "reset":
             _, peer, add_path = action
             self.add_path[(conn_id, peer)] = add_path
+            if self.reports.pop((conn_id, peer), None) is not None:
+                self.write_reports()
             names = [peer] if peer == "loc_rib" else [f"{peer}/pre", f"{peer}/post"]
             dropped = [self.tables.pop((conn_id, name), None) for name in names]
             if all(table is None for table in dropped):
@@ -541,11 +660,7 @@ class Station:
                 prefix, path_id = route
                 ident = "" if path_id is None else f" path_id={path_id}"
                 lines.append(f"{head} route={prefix}{ident} as_path={as_path} next_hop={next_hop}")
-        # Whole or not at all: a step reads it while it changes.
-        tmp = self.rib_path + ".tmp"
-        with open(tmp, "w") as f:
-            f.write("".join(line + "\n" for line in lines))
-        os.replace(tmp, self.rib_path)
+        self.replace(self.rib_path, lines)
 
     def serve(self, conn_id, sock):
         buf = b""

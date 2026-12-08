@@ -14,6 +14,11 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard work
   for its part of a neighbor's table, and each says what changes in its
   part as it happens. IPv6 is not spread over the workers.
 
+  The Statistics Reports (`stats-interval`, as in @bgp_bmp_stats) count
+  the IPv4 routes of a neighbor's Adj-RIB-In the same way: each worker is
+  asked how many it holds, and a report says their sum. The station keeps
+  the last report of each peer in /tmp/bgp_bmp_adj_rib_in_shards.log.stats.
+
   The station and its files are those of @bgp_bmp_adj_rib_in. z2 announces
   10.2.1.0/24, 10.2.2.0/24, 10.2.3.0/24 and 2001:db8:2::/48; z1's inbound
   policy denies 10.2.2.0/24 and puts AS 65099 in front of the path of
@@ -65,6 +70,10 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard work
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=zero view=pre announce=10.2.2.0/24 as_path=65002 next_hop=192.168.50.2"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post, ipv6 adj-rib-in-pre, ipv6 adj-rib-in-post"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 7 routes"
+    # The neighbor's report: the three IPv4 routes it sent, counted over
+    # the workers that hold them, and the IPv6 route.
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.stats" in namespace "h1" should eventually contain "conn=1 report=192.168.50.2 cluster_list_loops=0 as_path_loops=0 originator_id_loops=0 adj_rib_in=4 adj_rib_in_1/1=3 adj_rib_in_2/1=1 tw_updates=0 tw_prefixes=0"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Statistics: every 2 seconds, 0 rounds skipped"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "type=error"
 
   # A worker takes a route into its part of the neighbor's Adj-RIB-In and
@@ -95,6 +104,9 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard work
     When I apply command "set router bgp afi-safi ipv6 network 2001:db8:3::/48" in namespace "z2"
     Then command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=pre announce=2001:db8:3::/48 as_path=65002 next_hop=2001:db8:50::2"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=post announce=2001:db8:3::/48 as_path=65002 next_hop=2001:db8:50::2"
+    # The reports follow: one IPv4 route more than at first, the one
+    # policy denies, and the second IPv6 route.
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.stats" in namespace "h1" should eventually contain "conn=1 report=192.168.50.2 cluster_list_loops=0 as_path_loops=0 originator_id_loops=0 adj_rib_in=6 adj_rib_in_1/1=4 adj_rib_in_2/1=2 tw_updates=0 tw_prefixes=0"
 
   # BMP has no resume: a station that comes back is told everything again.
   # The workers are asked for their parts of the neighbor's table as it is
@@ -108,6 +120,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard work
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/pre routes=6 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.2.0/24,10.2.3.0/24,10.2.5.0/24,2001:db8:2::/48,2001:db8:3::/48"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/post routes=4 eor=ipv4,ipv6 prefixes=10.2.1.0/24,10.2.3.0/24,2001:db8:2::/48,2001:db8:3::/48"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 10 routes"
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.stats" in namespace "h1" should eventually contain "conn=2 report=192.168.50.2 cluster_list_loops=0 as_path_loops=0 originator_id_loops=0 adj_rib_in=6 adj_rib_in_1/1=4 adj_rib_in_2/1=2 tw_updates=0 tw_prefixes=0"
 
   # The session ends: one Peer Down. The workers sweep the neighbor's
   # routes and report each as gone a moment later; none of that is sent,
@@ -130,13 +143,17 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard work
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=set view=pre announce=10.2.2.0/24 as_path=65002 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "withdraw=10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "withdraw=10.2.3.0/24"
+    # The station dropped the neighbor's last report with its Peer Down:
+    # this one is of the new session, which the workers count under the
+    # Peer Up they were told of it.
+    And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log.stats" in namespace "h1" should eventually contain "conn=2 report=192.168.50.2 cluster_list_loops=0 as_path_loops=0 originator_id_loops=0 adj_rib_in=6 adj_rib_in_1/1=4 adj_rib_in_2/1=2 tw_updates=0 tw_prefixes=0"
     And command "cat /tmp/bgp_bmp_adj_rib_in_shards.log" in namespace "h1" should not contain "type=error"
     And show command "show bgp bmp" in namespace "z1" should contain ", 0 overruns"
 
   # Removing its log is what stops the station.
   Scenario: Teardown
     Given the test topology exists
-    When I execute "rm -f /tmp/bgp_bmp_adj_rib_in_shards.log /tmp/bgp_bmp_adj_rib_in_shards.log.close /tmp/bgp_bmp_adj_rib_in_shards.log.rib" in namespace "h1"
+    When I execute "rm -f /tmp/bgp_bmp_adj_rib_in_shards.log /tmp/bgp_bmp_adj_rib_in_shards.log.close /tmp/bgp_bmp_adj_rib_in_shards.log.rib /tmp/bgp_bmp_adj_rib_in_shards.log.stats" in namespace "h1"
     And I stop zebra-rs in namespace "z1"
     And I stop zebra-rs in namespace "z2"
     And I delete namespace "z1"

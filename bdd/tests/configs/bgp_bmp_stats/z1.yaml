@@ -1,0 +1,43 @@
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    hostname: z1
+    tracing:
+      bmp: null
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    # z1's own route is in its Loc-RIB too, and is counted there.
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.1.0/24
+    bmp:
+      target:
+      # The monitoring station on h1 is sent Statistics Reports every two
+      # seconds. It is shown the Loc-RIB of both families, so the Loc-RIB
+      # is a peer of the session and has a report of its own; a neighbor
+      # has one whichever of its RIBs the station is shown, here none.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 2
+        afi-safi:
+        - name: ipv4
+          loc-rib: null
+        - name: ipv6
+          loc-rib: null

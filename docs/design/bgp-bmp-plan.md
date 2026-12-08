@@ -11,11 +11,12 @@ and cannot change it. References consulted: RFC 7854 (BMP), RFC 8671
 Status: **design agreed (2026-12-06). Phase 1 — the codec,
 `crates/bmp-packet` — phase 2 — the sender skeleton: targets, the
 session to the station, Peer Up and Peer Down — phase 3 — the Loc-RIB
-(RFC 9069) of IPv4 and IPv6 unicast — and phase 4 — the Adj-RIBs-In of
+(RFC 9069) of IPv4 and IPv6 unicast — phase 4 — the Adj-RIBs-In of
 IPv4 and IPv6 unicast, before and after inbound policy (4a), and what
-was received of IPv4 at shards > 1 (4b) — are in the tree. Phases 5 and
-6 are not started.** The four decisions in §8 are locked. What a
-phase settled that this plan had left open is marked *(as built)*.
+was received of IPv4 at shards > 1 (4b) — and phase 5a — Statistics
+Reports — are in the tree. Phases 5b, 5c and 6 are not started.** The
+four decisions in §8 are locked. What a phase settled that this plan had
+left open is marked *(as built)*.
 
 ## 0. What is already in the tree
 
@@ -67,7 +68,7 @@ Common header: version (1 byte, **3**), message length (4), message type (1).
 | Type | Message | Per-peer header | Plan |
 |---|---|---|---|
 | 0 | Route Monitoring | yes | phases 3–6 |
-| 1 | Statistics Report | yes | phase 5 |
+| 1 | Statistics Report | yes | phase 5a |
 | 2 | Peer Down Notification | yes | phase 2 |
 | 3 | Peer Up Notification | yes | phase 2 |
 | 4 | Initiation | no | phase 2 |
@@ -205,6 +206,9 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
     work list of a session's initial dump (`AdjInDump`).
   * `update.rs` — the UPDATE of a Route Monitoring message, from a row
     (§3.7).
+  * `stats.rs` — the Statistics Reports (phase 5a, §3.10): what a report
+    says of a neighbor and of the Loc-RIB, and the gather of a round from
+    the shard workers (`StatsGather`).
   * `show.rs` — `show bgp bmp`.
 * **`zebra-rs/yang/zebra-bgp-bmp.yang`** — the config augment (§4).
 
@@ -441,6 +445,10 @@ than a minute, does not reset the backoff to `min-retry`.
 
 State compression (a coalescing queue keyed by `(peer, view, prefix)`) would
 make layer 3 rarer; it is deferred until a real collector shows the need (§9).
+
+*As built* in phase 5a a round of Statistics Reports is outside all three
+layers: it is a sample, not a change, so it is **skipped, never queued
+late and never an overrun** (§3.10).
 
 ### 3.6 Ordering and stale events
 
@@ -689,17 +697,77 @@ names:
 
 ### 3.10 Statistics
 
-Sent every `stats-interval` per monitored peer, only the types zebra-rs has:
+Sent every `stats-interval` per monitored peer, only the types zebra-rs has.
+*As built* in phase 5a:
 
-| Stat | Source today |
+| Stat | Source |
 |---|---|
-| 7, 9 — routes in Adj-RIB-In (total, per AFI/SAFI) | `ShardAdjIn::count` + `MainAdjIn`; `ShardMsg::CountAdjInV4All` at shards > 1 |
-| 8, 10 — routes in Loc-RIB (total, per AFI/SAFI) | table sizes, on the Loc-RIB emulated peer |
-| 0 — prefixes rejected by inbound policy | **not counted** — needs a per-peer counter (a cumulative counter, so "received − accepted" is not it) |
-| 3, 4, 5 — CLUSTER_LIST / AS_PATH / ORIGINATOR_ID loops | **not counted** — add where the checks sit |
-| 11, 12 — treat-as-withdraw updates / prefixes | **not counted** |
+| 3, 4, 5 — CLUSTER_LIST / AS_PATH / ORIGINATOR_ID loops | `Peer::update_faults`, counted in `route_from_peer` |
+| 11, 12 — treat-as-withdraw updates / prefixes | the same |
+| 7, 9 — routes in Adj-RIB-In (total, per AFI/SAFI) | the tables' sizes: `ShardAdjIn` and `MainAdjIn`; at shards > 1 the IPv4 unicast part from the workers (`ShardMsg::BmpStatsV4`) |
+| 8, 10 — routes in Loc-RIB (total, per AFI/SAFI) | the selected tables' sizes, on the Loc-RIB emulated peer, for the families the session is shown |
+| 0 — prefixes rejected by inbound policy | **not counted** (below) |
 | 1, 2, 13 — duplicate advertisements / withdraws / updates | not counted; low value, skip unless asked |
+| 6 — loops in a confederation | not counted: confederations are not implemented |
 | 14–17 — Adj-RIB-Out | with phase 6 |
+
+* **The counters are on the peer, not in BMP** (`Peer::update_faults`,
+  `UpdateFaults`): per session — zeroed where the FSM enters Established —
+  and counted whether or not a target exists, so a target configured later
+  reads what the session has seen. All five are counted at one place,
+  `route_from_peer`, which every UPDATE of every family passes on the BGP
+  task at every shard count, and which already decides `loop_reject` and
+  `treat_as_withdraw`. `inbound_loop_reject` became `inbound_loop`, which
+  says *which* check failed: the first of AS_PATH, ORIGINATOR_ID,
+  CLUSTER_LIST. One UPDATE is one count, whatever it announced;
+  treat-as-withdraw comes before a loop; an UPDATE that announces nothing
+  counts nothing; route target membership, which is not loop-checked, is
+  not counted as a loop.
+* **Stat 0 is left out.** Inbound policy is applied in about a dozen
+  places, per family, and for IPv4 unicast inside the shard at every shard
+  count, so a counter needs a hook at each and a way back from the workers.
+  It is also a counter of *events* (a prefix rejected again after a route
+  refresh counts again), so it cannot be derived from the tables as
+  "received − accepted". Its own piece of work if a station needs it.
+* **The gauges are read when the report is made**, from table lengths that
+  are O(1): no counter to keep in step. A route is a prefix, and a path
+  where the session negotiated ADD-PATH receive for the family (then the
+  rows are summed). Every family the session carries that has an Adj-RIB-In
+  table is listed, zero included, and stat 7 is their sum: IPv4 / IPv6
+  unicast, labeled unicast, VPN, EVPN, MUP (split by the address family of
+  the route's key — the two share a table), Flowspec, BGP-LS. RTC and SR
+  Policy are kept elsewhere and are not counted. Stat 8 is the sum over
+  the families the session is shown the Loc-RIB of, not the whole Loc-RIB.
+* **The target task keeps the time, the BGP task the numbers.** The timer
+  is an arm of the session's `select!`: first due one interval after the
+  session opened, re-armed when it fires and when `stats-interval` changes
+  (which does not restart the session). On expiry the task sends
+  `BmpNotice::StatsDue { target, id, session }` with `try_send`: if the BGP
+  task's channel is full the round is dropped there. The BGP task builds
+  the round (`Bmp::stats_report`) and feeds one `BmpEvent::Stats` per
+  peer, each under the epoch of that peer's Peer Up, so the task's
+  `Announced` map gives the header and drops a report of a Peer Up that is
+  over, as it does a route (§3.6). All reports of a round carry one time.
+* **A round is whole or not at all**: it is queued only if it fits in half
+  of what is free in the session's queue (`TargetHandle::stats_room`),
+  else skipped and counted (`stats_skipped`, `rounds skipped` in the show).
+  The check and the feed are one synchronous step on the BGP task, so a
+  round can never overrun the session.
+* **At shards > 1** the IPv4 unicast Adj-RIBs-In are the workers'. A round
+  is then a gather (`StatsGather` on the session's `Feed`):
+  `ShardMsg::BmpStatsV4 { round, add_path }` is broadcast, each worker
+  answers once among its results with `(ident, epoch, routes)` for every
+  neighbor it knows a Peer Up of (§3.6, `bmp_epochs`), and the round is
+  built on the last answer. One gather per session at a time: a round that
+  comes due while one waits is skipped. A neighbor that carries IPv4
+  unicast and for whose current Peer Up not every worker answered — its
+  session began, or ended and began again, while they were asked — is left
+  out of that round; everything else in the round is sent. A session that
+  ends drops its gather with its feed, and late answers match no round.
+  (`CountAdjInV4All`, which `show bgp summary` uses, does not serve: it
+  answers on a oneshot, outside the order of the worker's results, names
+  no Peer Up, and counts prefixes where the paths of an ADD-PATH neighbor
+  are wanted.)
 
 ## 4. Configuration
 
@@ -736,7 +804,7 @@ router bgp {
 | `address`, `port` | ip-address, port; both required | a target without them stays idle |
 | `source-address` | ip-address, optional | bound before connect |
 | `min-retry`, `max-retry` | seconds, 30 / 720 | RFC 7854 §3.2 suggested values |
-| `stats-interval` | seconds, 0 = off (default) | phase 5 |
+| `stats-interval` | seconds, 0 = off (default), up to 86400 | phase 5a; a change does not restart the session |
 | `afi-safi <name>` | the shared `afi-safi` name enum | families to monitor |
 | `adj-rib-in-pre`, `adj-rib-in-post`, `loc-rib` | presence flags (`type empty`) | name it to enable, as in `tracing`; `adj-rib-out-*` join in phase 6 |
 
@@ -749,6 +817,9 @@ Behaviour:
   `afi-safi <name>` with `loc-rib`; `adj-rib-in-pre` / `adj-rib-in-post`
   come with phase 4, `stats-interval` with phase 5: a leaf is added with
   the code that reads it.
+* *As built* in phase 5a: `stats-interval`, the one leaf besides the
+  retry pair that is not part of what a session promised the station
+  (`BmpTargetConfig::session_changed` does not look at it).
 * *As built* in phase 4a: `adj-rib-in-pre` and `adj-rib-in-post` beside
   `loc-rib`, each a presence leaf of its own. Adding or removing any of
   them restarts the session, as for `loc-rib`. A view that is configured
@@ -787,7 +858,9 @@ Behaviour:
   65536` (the peak of the session that is up) — and `route monitoring`
   among the messages sent. Phase 4a adds `Adj-RIB-In: initial dump
   running|complete, N routes` and `Not sent: <view> (<why>)`; phase 4b
-  takes the second out again.
+  takes the second out again. Phase 5a adds `Statistics: every N seconds,
+  M rounds skipped` (only with `stats-interval` set) and `statistics
+  report` among the messages sent.
 * A `bmp` tracing category under `router bgp tracing` for session events.
   *As built*: instance-scoped only, like `sharding`; it gates the session
   up / down lines, and an overrun is a warning whether or not it is set.
@@ -810,13 +883,19 @@ earlier one is reviewed — its shape may change the next.
 | 3 | Loc-RIB (RFC 9069) — **done** | emulated peer, IPv4 + IPv6 unicast, the `afi-safi` leaves, paced dump, live deltas, session epoch | 2 |
 | 4a | Adj-RIB-In — **done** | post-policy and pre-policy, IPv4 + IPv6 unicast: the two leaves, the dump at session open, the changes from the tables, path identifiers, the L flag. At shards > 1 everything but pre-policy IPv4, which is withheld and said so | 3 |
 | 4b | Adj-RIB-In, pre-policy IPv4 at shards > 1 — **done** | the dump asks the workers for their parts of a neighbor's table, a chunk at a time; each worker's own change log comes back with its results, marked with the session's epoch (§3.4, §3.6, §3.8) | 4a |
-| 5 | Breadth | Statistics Reports with the new counters; VRF instances; labeled-unicast, VPN, EVPN and the other families | 4 |
+| 5a | Statistics Reports — **done** | `stats-interval`; per neighbor the loop and treat-as-withdraw counters (new, on the peer) and the Adj-RIB-In sizes per family; the Loc-RIB's sizes; the gather from the workers at shards > 1 (§3.10). Stat 0 is not counted | 4 |
+| 5b | VRF instances | the neighbors and tables of a VRF (§3.9): peer types 1 / 2, the per-VRF opt-in | 5a |
+| 5c | The other families | Route Monitoring for labeled-unicast, VPN, EVPN and the rest | 5b |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
 
 Phase 4 may split in two (one shard, then the pool gather) if the gather
 turns out larger than expected. *As built* it did: once the tap of what
 was received moved into the table (§3.8), the workers have to supply the
 changes as well as the dump.
+
+Phase 5 was split in three when it was reached: its three parts share
+nothing but the phase number, and Statistics Reports — the smallest, and
+the one a station charts from the first day — went first.
 
 ## 7. Testing
 
@@ -866,7 +945,20 @@ it), a station that restarts, and a session that ends while the workers
 still hold its routes. Its negative
 assertions are the two things the first cut got wrong (§3.8): no
 withdrawal of a route that was never kept, and a route sent again as it
-is told once. Scenarios:
+is told once. *As built* in phase 5a the collector decodes Statistics
+Reports (`name=value` per statistic, `adj_rib_in_1/1` for a per-family
+one) and keeps **the last report of each peer** in `<log>.stats`, a line
+per peer, dropped at that peer's Peer Up or Peer Down: a report is a
+state, so the log holds every value a number went through and only this
+file can show one that went *down*, or that is of the session that is
+up. `bgp_bmp_stats.feature` covers the two kinds of report, the tables
+growing and shrinking, an UPDATE refused for z1's AS in its path (made
+by an outbound policy on the neighbor: a zebra-rs does not offer a route
+back to the neighbor it has it from), the counters starting again with
+the session, and `stats-interval` changed and taken away under one
+session; `bgp_bmp_adj_rib_in_shards.feature` asserts the neighbor's
+report at 4 shards, across a station restart and a new session of the
+neighbor. Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and

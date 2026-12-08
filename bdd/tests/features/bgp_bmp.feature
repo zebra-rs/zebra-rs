@@ -136,7 +136,7 @@ Feature: BGP Monitoring Protocol — the session to a monitoring station
   # Removing its log is what stops the station.
   Scenario: Teardown
     Given the test topology exists
-    When I execute "rm -f /tmp/bgp_bmp.log /tmp/bgp_bmp.log.close /tmp/bgp_bmp.log.rib" in namespace "h1"
+    When I execute "rm -f /tmp/bgp_bmp.log /tmp/bgp_bmp.log.close /tmp/bgp_bmp.log.rib /tmp/bgp_bmp.log.stats" in namespace "h1"
     And I stop zebra-rs in namespace "z1"
     And I stop zebra-rs in namespace "z2"
     And I delete namespace "z1"

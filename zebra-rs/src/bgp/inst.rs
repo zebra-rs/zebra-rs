@@ -1895,6 +1895,54 @@ impl Bgp {
         }
     }
 
+    /// BMP: a round of Statistics Reports is due on a session. With
+    /// shard workers the IPv4 unicast Adj-RIBs-In are theirs: each is
+    /// asked for its part, and the round goes out with the last answer
+    /// ([`Self::process_shard_result`]). Without, the numbers are all
+    /// here.
+    fn bmp_stats_due(&mut self, due: super::bmp::StatsDue) {
+        match &self.shards {
+            None => self.bmp_stats_report(due, None),
+            Some(pool) => {
+                if let Some(round) = self.bmp.stats_gather(due, pool.n()) {
+                    let add_path = self.bmp.add_path_v4();
+                    pool.broadcast(|| super::shard::ShardMsg::BmpStatsV4 {
+                        round,
+                        add_path: add_path.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    /// BMP: queue the round `due`. `gathered` is what the shard workers
+    /// counted, when there are any: a neighbor that carries IPv4 unicast
+    /// and whose session is not the one they counted is left out of the
+    /// round.
+    fn bmp_stats_report(
+        &mut self,
+        due: super::bmp::StatsDue,
+        gathered: Option<&super::bmp::stats::StatsGather>,
+    ) {
+        let (peers, shard) = (&self.peers, &self.shard);
+        self.bmp.stats_report(due, shard, |ident, epoch| {
+            let peer = peers.get_by_idx(ident)?;
+            let pooled_v4 = match gathered {
+                Some(gathered)
+                    if peer.is_afi_safi(bgp_packet::Afi::Ip, bgp_packet::Safi::Unicast) =>
+                {
+                    Some(gathered.v4_unicast(ident, epoch)?)
+                }
+                _ => None,
+            };
+            Some(super::bmp::stats::neighbor(
+                peer,
+                shard.adj_in(ident),
+                pooled_v4,
+            ))
+        });
+    }
+
     /// BMP: a neighbor is being removed from the configuration. If its
     /// session was reported up, it is reported down: the connection is
     /// about to be closed without a NOTIFICATION.
@@ -3111,7 +3159,9 @@ impl Bgp {
             }
             Message::Bmp(notice) => {
                 let identity = self.bmp_identity();
-                self.bmp.notice(notice, &self.tracing, identity);
+                if let Some(due) = self.bmp.notice(notice, &self.tracing, identity) {
+                    self.bmp_stats_due(due);
+                }
             }
             Message::Relisten => {
                 // Intercepted in `event_loop` before this dispatcher
@@ -8264,6 +8314,13 @@ impl Bgp {
                         rows,
                         done,
                     });
+                }
+                // BMP: a worker's part of a round of Statistics Reports;
+                // the last worker's sends the round.
+                super::shard::ShardOut::BmpStatsV4 { round, counts } => {
+                    if let Some((due, gathered)) = self.bmp.stats_answer(round, counts) {
+                        self.bmp_stats_report(due, Some(&gathered));
+                    }
                 }
                 super::shard::ShardOut::RpkiReplayV4 { .. }
                 | super::shard::ShardOut::RpkiStateV4 { .. } => rpki.push(out),

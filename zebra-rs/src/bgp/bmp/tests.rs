@@ -21,10 +21,11 @@ use crate::context::ProtoContext;
 
 use super::event::{DownCause, notification_bytes};
 use super::target::{QUEUE_LEN, SysInfo, TargetHandle, TargetState};
-use super::{Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity};
+use super::{Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity, StatsDue};
 
 mod adj_rib_in;
 mod loc_rib;
+mod stats;
 
 /// Nothing here should take long; a test that waits this long has failed.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -130,6 +131,9 @@ struct Router {
     bmp: Bmp,
     shard: BgpShard,
     identity: LocRibIdentity,
+    /// The round of Statistics Reports the last notice asked for, if it
+    /// asked for one the BGP task would make.
+    due: Option<StatsDue>,
     tx: mpsc::Sender<Message>,
     rx: mpsc::Receiver<Message>,
 }
@@ -150,6 +154,7 @@ impl Router {
             bmp: Bmp::default(),
             shard,
             identity: identity(),
+            due: None,
             tx,
             rx,
         }
@@ -184,8 +189,10 @@ impl Router {
         let kind = match &notice {
             BmpNotice::Up { .. } => "up",
             BmpNotice::Down { .. } => "down",
+            BmpNotice::StatsDue { .. } => "stats",
         };
-        self.bmp
+        self.due = self
+            .bmp
             .notice(notice, &Default::default(), Some(self.identity));
         kind
     }

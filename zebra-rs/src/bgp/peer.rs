@@ -306,6 +306,46 @@ pub struct PeerCounter {
     pub rcvd: u64,
 }
 
+/// The UPDATEs of a session whose routes were not taken, by what was
+/// wrong with them, counted from the moment the session reached
+/// Established. The counters wrap. A BMP Statistics Report carries them
+/// (RFC 7854 §4.8).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UpdateFaults {
+    /// UPDATEs refused for the router's own AS in the AS_PATH.
+    pub as_path_loops: u32,
+    /// UPDATEs refused for an ORIGINATOR_ID that is the router's own
+    /// (RFC 4456 §8).
+    pub originator_id_loops: u32,
+    /// UPDATEs refused for the router's own id in the CLUSTER_LIST.
+    pub cluster_list_loops: u32,
+    /// UPDATEs whose routes were taken as withdrawn (RFC 7606 §2).
+    pub treat_as_withdraw_updates: u32,
+    /// The routes those UPDATEs announced.
+    pub treat_as_withdraw_prefixes: u32,
+}
+
+impl UpdateFaults {
+    /// An UPDATE was refused for a loop.
+    pub fn looped(&mut self, which: super::route::InboundLoop) {
+        use super::route::InboundLoop;
+        let counter = match which {
+            InboundLoop::AsPath => &mut self.as_path_loops,
+            InboundLoop::OriginatorId => &mut self.originator_id_loops,
+            InboundLoop::ClusterList => &mut self.cluster_list_loops,
+        };
+        *counter = counter.wrapping_add(1);
+    }
+
+    /// The `prefixes` routes an UPDATE announced were taken as withdrawn.
+    pub fn treated_as_withdraw(&mut self, prefixes: usize) {
+        self.treat_as_withdraw_updates = self.treat_as_withdraw_updates.wrapping_add(1);
+        self.treat_as_withdraw_prefixes = self
+            .treat_as_withdraw_prefixes
+            .wrapping_add(prefixes as u32);
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PasswordEncoding {
     #[default]
@@ -1287,6 +1327,8 @@ pub struct Peer {
     pub task: PeerTask,
     pub timer: PeerTimer,
     pub counter: [PeerCounter; BgpType::Max as usize],
+    /// What was wrong with the UPDATEs of the session that is up.
+    pub update_faults: UpdateFaults,
     pub as4: bool,
     pub param: PeerParam,
     pub param_tx: PeerParam,
@@ -1601,6 +1643,7 @@ impl Peer {
             conn_id_next: 0,
             collision: None,
             open_log: Default::default(),
+            update_faults: UpdateFaults::default(),
             notification_sent: None,
             held_keepalive: None,
             held_open_since: None,
@@ -2619,6 +2662,8 @@ pub fn fsm(
             // Nor may a NOTIFICATION of an attempt before this session be
             // taken for the one that ends it.
             peer.notification_sent = None;
+            // The UPDATEs counted are this session's.
+            peer.update_faults = UpdateFaults::default();
             // The extended next-hop the egress engines and the session-up
             // dump below use (review finding #29).
             peer.refresh_enhe_next_hop(bgp_ref.interface_addrs);
