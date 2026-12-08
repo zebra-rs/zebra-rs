@@ -12,31 +12,42 @@
 //! those encoders write one when it is not zero, which is right for the
 //! identifiers the router hands out itself and wrong for a neighbor's.
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::borrow::Cow;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use bgp_packet::{
-    AfiSafi, AttrFlags, AttrType, BGP_HEADER_LEN, BgpAttr, BgpNexthop, BgpType, Label, nlri_psize,
+    AfiSafi, AttrFlags, AttrType, BGP_HEADER_LEN, BgpAttr, BgpNexthop, BgpType, Label,
+    RouteDistinguisher, nlri_psize,
 };
 use bmp_packet::BgpPdu;
 use bytes::{BufMut, BytesMut};
 use ipnet::IpNet;
 
 use super::config::BmpFamily;
-use super::event::BmpRoute;
+use super::event::{BmpRoute, rd_octets};
 
-/// What the label field of a labeled route that is withdrawn says: it
-/// names no label (RFC 8277 §2.4).
+/// What the label field of a route that is withdrawn says: it names no
+/// label (RFC 8277 §2.4).
 const WITHDRAWN_LABEL: [u8; 3] = [0x80, 0x00, 0x00];
 
-/// The label a labeled route goes under when its path has none on
-/// record: implicit null, as the router sends such a path itself.
+/// The label a labeled-unicast route goes under when its path has none
+/// on record: implicit null, as the router sends such a path itself.
 const IMPLICIT_NULL: Label = Label {
     label: 3,
     exp: 0,
     bos: true,
 };
 
-/// What stands in the label field of a labeled route.
+/// The same for a VPN route: label zero, which is what the router sends
+/// for a path that has none — one that goes over SRv6 says where to in
+/// an attribute, not in a label.
+const NO_LABEL: Label = Label {
+    label: 0,
+    exp: 0,
+    bos: true,
+};
+
+/// What stands in the label field of a route of a family that has one.
 #[derive(Clone, Copy)]
 enum LabelField {
     /// The family has none.
@@ -49,9 +60,13 @@ enum LabelField {
 
 impl LabelField {
     fn of(route: &BmpRoute) -> Self {
+        let unlabeled = match route.family.is_vpn() {
+            true => NO_LABEL,
+            false => IMPLICIT_NULL,
+        };
         match (route.family.is_labeled(), &route.attr) {
             (false, _) => LabelField::None,
-            (true, Some(_)) => LabelField::Bound(route.label.unwrap_or(IMPLICIT_NULL)),
+            (true, Some(_)) => LabelField::Bound(route.label.unwrap_or(unlabeled)),
             (true, None) => LabelField::Withdrawn,
         }
     }
@@ -66,17 +81,27 @@ impl LabelField {
 }
 
 /// One NLRI: the path identifier of a neighbor that sends them, the
-/// length, the label of a labeled route — which the length counts (RFC
-/// 8277 §2.2) — and the octets of the prefix its length covers.
-fn put_nlri(buf: &mut BytesMut, path_id: Option<u32>, label: LabelField, prefix: IpNet) {
+/// length, the label of a route that has one (RFC 8277 §2.2), the route
+/// distinguisher of a VPN route (RFC 4364 §4.3.4) — the length counts
+/// both — and the octets of the prefix its length covers.
+fn put_nlri(
+    buf: &mut BytesMut,
+    path_id: Option<u32>,
+    label: LabelField,
+    rd: Option<RouteDistinguisher>,
+    prefix: IpNet,
+) {
     if let Some(id) = path_id {
         buf.put_u32(id);
     }
     let len = prefix.prefix_len();
     let label = label.octets();
-    buf.put_u8(len + label.map_or(0, |_| 24));
+    buf.put_u8(len + label.map_or(0, |_| 24) + rd.map_or(0, |_| 64));
     if let Some(label) = label {
         buf.put_slice(&label);
+    }
+    if let Some(rd) = rd {
+        buf.put_slice(&rd_octets(rd));
     }
     let octets = nlri_psize(len);
     match prefix {
@@ -110,17 +135,24 @@ enum Nexthop {
 }
 
 /// The value of an MP_REACH_NLRI of `family`: the next hop, no SNPA, one
-/// NLRI.
+/// NLRI. The next hop of a VPN route is a VPN address too: it has a
+/// route distinguisher in front, which is zero (RFC 4364 §4.3.2).
 fn mp_reach(family: BmpFamily, nexthop: Nexthop, nlri: &[u8]) -> BytesMut {
     let mut value = BytesMut::new();
     put_family(&mut value, family);
+    let rd: &[u8] = match family.is_vpn() {
+        true => &[0; 8],
+        false => &[],
+    };
     match nexthop {
         Nexthop::V4(nexthop) => {
-            value.put_u8(4);
+            value.put_u8(rd.len() as u8 + 4);
+            value.put_slice(rd);
             value.put_slice(&nexthop.octets());
         }
         Nexthop::V6(nexthop) => {
-            value.put_u8(16);
+            value.put_u8(rd.len() as u8 + 16);
+            value.put_slice(rd);
             value.put_slice(&nexthop.octets());
         }
     }
@@ -158,6 +190,32 @@ fn reach(family: BmpFamily, attr: &BgpAttr, nexthop: Nexthop, nlri: &[u8]) -> Op
     message(&[], &attrs, &[])
 }
 
+/// `attr`, to go beside an MP_REACH_NLRI: without a NEXT_HOP of its own
+/// (RFC 4760 §3), which is what an IPv4 next hop in the attributes
+/// would be written as.
+fn beside_mp_reach(attr: &BgpAttr) -> Cow<'_, BgpAttr> {
+    match attr.nexthop {
+        Some(BgpNexthop::Ipv4(_)) => {
+            let mut attr = attr.clone();
+            attr.nexthop = None;
+            Cow::Owned(attr)
+        }
+        _ => Cow::Borrowed(attr),
+    }
+}
+
+/// The next hop of a VPN route: the one its row keeps, or — a row may
+/// have it there instead — the one in its attributes.
+fn vpn_nexthop(route: &BmpRoute, attr: &BgpAttr) -> Option<IpAddr> {
+    route.nexthop.or(match &attr.nexthop {
+        Some(BgpNexthop::Vpnv4(nexthop)) => Some(nexthop.nhop),
+        Some(BgpNexthop::Vpnv6(nexthop)) => Some(IpAddr::V6(nexthop.nhop)),
+        Some(BgpNexthop::Ipv4(nexthop)) => Some(IpAddr::V4(*nexthop)),
+        Some(BgpNexthop::Ipv6(nexthop)) => Some(IpAddr::V6(*nexthop)),
+        _ => None,
+    })
+}
+
 /// The UPDATE that announces or withdraws the prefix of `route`. `None`
 /// when it has no encoding: attributes too long for any BGP message.
 pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
@@ -167,6 +225,7 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
         &mut nlri,
         route.path_id,
         LabelField::of(route),
+        route.rd.filter(|_| family.is_vpn()),
         route.prefix,
     );
     let Some(attr) = &route.attr else {
@@ -182,13 +241,13 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
         return message(&[], &attrs, &[]);
     };
     match family {
-        BmpFamily::Ipv4 => match route.nexthop6 {
+        BmpFamily::Ipv4 => match route.nexthop {
             // RFC 8950: the prefix and its IPv6 next hop travel in
             // MP_REACH_NLRI, as they did when the route was learned. The
             // NEXT_HOP beside it, if the row has one, is what the
             // neighbor sent and a receiver ignores.
-            Some(nexthop) => reach(family, attr, Nexthop::V6(nexthop), &nlri),
-            None => {
+            Some(IpAddr::V6(nexthop)) => reach(family, attr, Nexthop::V6(nexthop), &nlri),
+            _ => {
                 // NEXT_HOP is mandatory beside an IPv4 prefix. A route
                 // the router originates has none: it says 0.0.0.0, as
                 // the route does in `show bgp`.
@@ -237,6 +296,28 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
             }
             _ => reach(family, attr, Nexthop::V6(Ipv6Addr::UNSPECIFIED), &nlri),
         },
+        // A VPN-IPv4 route has an IPv4 next hop (RFC 4364), or an IPv6
+        // one (RFC 8950) — the address of a PE that is reached over
+        // IPv6, as with SRv6. One the row has no next hop for says the
+        // unspecified address.
+        BmpFamily::VpnV4 => {
+            let nexthop = match vpn_nexthop(route, attr) {
+                Some(IpAddr::V4(nexthop)) => Nexthop::V4(nexthop),
+                Some(IpAddr::V6(nexthop)) => Nexthop::V6(nexthop),
+                None => Nexthop::V4(Ipv4Addr::UNSPECIFIED),
+            };
+            reach(family, &beside_mp_reach(attr), nexthop, &nlri)
+        }
+        // A VPN-IPv6 route has an IPv6 one, and that of a PE reached
+        // over IPv4 is written IPv4-mapped (RFC 4659 §3.2.1.2).
+        BmpFamily::VpnV6 => {
+            let nexthop = match vpn_nexthop(route, attr) {
+                Some(IpAddr::V6(nexthop)) => nexthop,
+                Some(IpAddr::V4(nexthop)) => nexthop.to_ipv6_mapped(),
+                None => Ipv6Addr::UNSPECIFIED,
+            };
+            reach(family, &beside_mp_reach(attr), Nexthop::V6(nexthop), &nlri)
+        }
     }
 }
 
@@ -277,11 +358,12 @@ pub(super) mod tests {
                 IpNet::V4(_) => BmpFamily::Ipv4,
                 IpNet::V6(_) => BmpFamily::Ipv6,
             },
+            rd: None,
             prefix,
             label: None,
             path_id: None,
             attr: attr.map(Arc::new),
-            nexthop6: nexthop6.map(|a| a.parse().unwrap()),
+            nexthop: nexthop6.map(|a| IpAddr::V6(a.parse().unwrap())),
             time: None,
         }
     }
@@ -295,6 +377,34 @@ pub(super) mod tests {
         };
         route.label = label.map(|label| Label::new(label, 0, true));
         route
+    }
+
+    /// The distinguisher the VPN routes here are under, 65000:1, as it
+    /// is on the wire: type 0, a 2-octet AS, a 4-octet number.
+    const RD: [u8; 8] = [0, 0, 0xfd, 0xe8, 0, 0, 0, 1];
+
+    /// A route of the VPN family of `prefix` under 65000:1, with
+    /// `label` and by way of `nexthop`, each as its row has it.
+    fn vpn(
+        prefix: &str,
+        attr: Option<BgpAttr>,
+        label: Option<u32>,
+        nexthop: Option<&str>,
+    ) -> BmpRoute {
+        let mut route = bmp_route(prefix, attr, None);
+        route.family = match route.prefix {
+            IpNet::V4(_) => BmpFamily::VpnV4,
+            IpNet::V6(_) => BmpFamily::VpnV6,
+        };
+        route.rd = Some("65000:1".parse().unwrap());
+        route.label = label.map(|label| Label::new(label, 0, true));
+        route.nexthop = nexthop.map(|nexthop| nexthop.parse().unwrap());
+        route
+    }
+
+    /// `parts` one after the other.
+    fn octets(parts: &[&[u8]]) -> Vec<u8> {
+        parts.concat()
     }
 
     /// The path attributes of an UPDATE, each its type and its value.
@@ -550,6 +660,19 @@ pub(super) mod tests {
             label_v6.mp_withdraw,
             Some(MpUnreachAttr::Labelv6Eor)
         ));
+        // And a VPN family.
+        let vpnv4 = end_of_rib(BmpFamily::VpnV4).unwrap();
+        assert_eq!(attributes(&vpnv4), [(15, vec![0, 1, 128])]);
+        assert!(matches!(
+            decode(&vpnv4).mp_withdraw,
+            Some(MpUnreachAttr::Vpnv4Eor)
+        ));
+        let vpnv6 = end_of_rib(BmpFamily::VpnV6).unwrap();
+        assert_eq!(attributes(&vpnv6), [(15, vec![0, 2, 128])]);
+        assert!(matches!(
+            decode(&vpnv6).mp_withdraw,
+            Some(MpUnreachAttr::Vpnv6Eor)
+        ));
     }
 
     /// RFC 8277 §2.2: the label stands between the length, which counts
@@ -736,6 +859,405 @@ pub(super) mod tests {
             let update = decode(&super::route(&labeled(prefix, None, None)).unwrap());
             let Some(MpUnreachAttr::Labelv6(withdrawn)) = update.mp_withdraw else {
                 panic!("MP_UNREACH_NLRI for IPv6 labeled unicast");
+            };
+            assert_eq!(withdrawn[0].nlri.prefix.to_string(), prefix);
+        }
+    }
+
+    /// RFC 4364 §4.3.4: a VPN-IPv4 route is its label, its route
+    /// distinguisher and its prefix, behind a length that counts all
+    /// three, in an MP_REACH_NLRI of SAFI 128. The next hop is a
+    /// VPN-IPv4 address too, with a distinguisher of zero (§4.3.2), and
+    /// it is the one the row keeps: the attributes of a VPN route have
+    /// none.
+    #[test]
+    fn a_vpn_route_carries_its_label_and_its_distinguisher_before_the_prefix() {
+        let route = vpn(
+            "10.1.0.0/16",
+            Some(attr("65001", None)),
+            Some(100),
+            Some("192.0.2.1"),
+        );
+        let pdu = super::route(&route).unwrap();
+
+        // AFI 1, SAFI 128; a next hop of 8 + 4 octets; no SNPA; 24 + 64 +
+        // 16 bits: label 100 with the bottom-of-stack bit, 65000:1, 10.1.
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[
+                &[0, 1, 128, 12],
+                &[0; 8],
+                &[192, 0, 2, 1, 0, 104, 0x00, 0x06, 0x41],
+                &RD,
+                &[10, 1],
+            ])
+        );
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14], "ORIGIN, AS_PATH, MP_REACH_NLRI");
+
+        let update = decode(&pdu);
+        assert!(update.ipv4_update.is_empty(), "not in the IPv4 NLRI field");
+        let Some(MpReachAttr::Vpnv4(reach)) = update.mp_update else {
+            panic!("MP_REACH_NLRI for VPN-IPv4");
+        };
+        assert_eq!(reach.nhop.rd, RouteDistinguisher::default());
+        assert_eq!(reach.nhop.nhop, "192.0.2.1".parse::<IpAddr>().unwrap());
+        assert_eq!(reach.updates.len(), 1);
+        assert_eq!(reach.updates[0].rd.to_string(), "65000:1");
+        assert_eq!(reach.updates[0].nlri.prefix.to_string(), "10.1.0.0/16");
+        assert_eq!(reach.updates[0].label, Label::new(100, 0, true));
+        assert_eq!(
+            update.bgp_attr.unwrap().aspath.unwrap(),
+            As4Path::from_str("65001").unwrap()
+        );
+    }
+
+    /// A row that has its next hop in its attributes and none beside
+    /// them is reported with that one — in the MP_REACH_NLRI, and not
+    /// in a NEXT_HOP beside it (RFC 4760 §3). The one beside the
+    /// attributes is the route's when there are both.
+    #[test]
+    fn a_vpn_route_takes_the_next_hop_its_row_has() {
+        let in_attr = BgpNexthop::Ipv4("192.0.2.9".parse().unwrap());
+        let route = vpn(
+            "10.1.0.0/16",
+            Some(attr("65001", Some(in_attr.clone()))),
+            Some(100),
+            None,
+        );
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14], "no NEXT_HOP beside the MP_REACH_NLRI");
+        let Some(MpReachAttr::Vpnv4(reach)) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for VPN-IPv4");
+        };
+        assert_eq!(reach.nhop.nhop, "192.0.2.9".parse::<IpAddr>().unwrap());
+
+        let route = vpn(
+            "10.1.0.0/16",
+            Some(attr("65001", Some(in_attr))),
+            Some(100),
+            Some("192.0.2.1"),
+        );
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14]);
+        let Some(MpReachAttr::Vpnv4(reach)) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for VPN-IPv4");
+        };
+        assert_eq!(reach.nhop.nhop, "192.0.2.1".parse::<IpAddr>().unwrap());
+
+        // An IPv6 one in the attributes, as a VPN-IPv6 row has a copy
+        // of its own there.
+        let in_attr = BgpNexthop::Ipv6("2001:db8::9".parse().unwrap());
+        let route = vpn(
+            "2001:db8:1::/48",
+            Some(attr("65001", Some(in_attr))),
+            Some(300),
+            None,
+        );
+        let Some(MpReachAttr::Vpnv6(reach)) = decode(&super::route(&route).unwrap()).mp_update
+        else {
+            panic!("MP_REACH_NLRI for VPN-IPv6");
+        };
+        assert_eq!(reach.nhop.nhop, "2001:db8::9".parse::<Ipv6Addr>().unwrap());
+    }
+
+    /// RFC 8950 §3: a VPN-IPv4 route may have an IPv6 next hop — that of
+    /// a PE reached over IPv6, as with SRv6 — and then the next hop is
+    /// 8 + 16 octets.
+    #[test]
+    fn a_vpn_ipv4_route_with_an_ipv6_next_hop_keeps_it() {
+        let route = vpn(
+            "10.1.0.0/16",
+            Some(attr("65001", None)),
+            Some(100),
+            Some("2001:db8::1"),
+        );
+        let pdu = super::route(&route).unwrap();
+        let nexthop: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[
+                &[0, 1, 128, 24],
+                &[0; 8],
+                &nexthop.octets(),
+                &[0, 104, 0x00, 0x06, 0x41],
+                &RD,
+                &[10, 1],
+            ])
+        );
+        let Some(MpReachAttr::Vpnv4(reach)) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for VPN-IPv4");
+        };
+        assert_eq!(reach.nhop.nhop, IpAddr::V6(nexthop));
+        assert_eq!(reach.updates[0].nlri.prefix.to_string(), "10.1.0.0/16");
+    }
+
+    /// RFC 4659 §3.2.1: a VPN-IPv6 route has a next hop of 8 + 16
+    /// octets, and that of a PE reached over IPv4 is the IPv4-mapped
+    /// address. The copy of the next hop a VPN-IPv6 row has in its
+    /// attributes is not written as an attribute.
+    /// A row may keep the next hop of a VPN route in its attributes
+    /// alone, as the VPN address it is on the wire: it is read there.
+    /// An IPv4 one among the attributes of a VPN-IPv6 route goes in
+    /// the MP_REACH_NLRI, IPv4-mapped, and not in a NEXT_HOP beside it.
+    #[test]
+    fn a_vpn_route_without_a_next_hop_of_its_own_takes_the_one_in_its_attributes() {
+        let in_attr = BgpNexthop::Vpnv4(bgp_packet::Vpnv4Nexthop {
+            rd: RouteDistinguisher::default(),
+            nhop: "192.0.2.9".parse().unwrap(),
+        });
+        let route = vpn(
+            "10.1.0.0/16",
+            Some(attr("65001", Some(in_attr))),
+            Some(100),
+            None,
+        );
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14]);
+        let Some(MpReachAttr::Vpnv4(reach)) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for VPN-IPv4");
+        };
+        assert_eq!(reach.nhop.nhop, "192.0.2.9".parse::<IpAddr>().unwrap());
+
+        let in_attr = BgpNexthop::Vpnv6(bgp_packet::Vpnv6Nexthop {
+            rd: RouteDistinguisher::default(),
+            nhop: "2001:db8::9".parse().unwrap(),
+        });
+        let route = vpn(
+            "2001:db8:1::/48",
+            Some(attr("65001", Some(in_attr))),
+            Some(300),
+            None,
+        );
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14]);
+        let Some(MpReachAttr::Vpnv6(reach)) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for VPN-IPv6");
+        };
+        assert_eq!(reach.nhop.nhop, "2001:db8::9".parse::<Ipv6Addr>().unwrap());
+
+        let in_attr = BgpNexthop::Ipv4("192.0.2.9".parse().unwrap());
+        let route = vpn(
+            "2001:db8:1::/48",
+            Some(attr("65001", Some(in_attr))),
+            Some(300),
+            None,
+        );
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14], "no NEXT_HOP beside the MP_REACH_NLRI");
+        let Some(MpReachAttr::Vpnv6(reach)) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for VPN-IPv6");
+        };
+        assert_eq!(
+            reach.nhop.nhop,
+            "::ffff:192.0.2.9".parse::<Ipv6Addr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn a_vpn_ipv6_route_has_an_ipv6_next_hop() {
+        let nexthop: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let copy = BgpNexthop::Vpnv6(bgp_packet::Vpnv6Nexthop {
+            rd: RouteDistinguisher::default(),
+            nhop: nexthop,
+        });
+        let route = vpn(
+            "2001:db8:1::/48",
+            Some(attr("65001", Some(copy))),
+            Some(300),
+            Some("2001:db8::1"),
+        );
+        let pdu = super::route(&route).unwrap();
+        // AFI 2, SAFI 128; 24 + 64 + 48 bits: label 300, 65000:1, the
+        // six octets the length covers.
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[
+                &[0, 2, 128, 24],
+                &[0; 8],
+                &nexthop.octets(),
+                &[0, 136, 0x00, 0x12, 0xc1],
+                &RD,
+                &[0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01],
+            ])
+        );
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14]);
+        let Some(MpReachAttr::Vpnv6(reach)) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for VPN-IPv6");
+        };
+        assert_eq!(reach.nhop.rd, RouteDistinguisher::default());
+        assert_eq!(reach.nhop.nhop, nexthop);
+        assert_eq!(reach.updates[0].rd.to_string(), "65000:1");
+        assert_eq!(reach.updates[0].nlri.prefix.to_string(), "2001:db8:1::/48");
+        assert_eq!(reach.updates[0].label, Label::new(300, 0, true));
+
+        let route = vpn(
+            "2001:db8:1::/48",
+            Some(attr("65001", None)),
+            Some(300),
+            Some("192.0.2.1"),
+        );
+        let Some(MpReachAttr::Vpnv6(reach)) = decode(&super::route(&route).unwrap()).mp_update
+        else {
+            panic!("MP_REACH_NLRI for VPN-IPv6");
+        };
+        assert_eq!(
+            reach.nhop.nhop,
+            "::ffff:192.0.2.1".parse::<Ipv6Addr>().unwrap()
+        );
+    }
+
+    /// A VPN route whose path has no label on record — one a VRF that
+    /// is reached over SRv6 exports — goes under label zero, which is
+    /// what the router sends for it, and one that has no next hop
+    /// anywhere says the unspecified address of its family.
+    #[test]
+    fn a_vpn_route_without_a_label_or_a_next_hop_says_zero() {
+        let route = vpn("10.1.0.0/16", Some(attr("", None)), None, None);
+        let Some(MpReachAttr::Vpnv4(reach)) = decode(&super::route(&route).unwrap()).mp_update
+        else {
+            panic!("MP_REACH_NLRI for VPN-IPv4");
+        };
+        assert_eq!(reach.nhop.nhop, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(reach.updates[0].label, Label::new(0, 0, true));
+
+        let route = vpn("2001:db8:1::/48", Some(attr("", None)), None, None);
+        let Some(MpReachAttr::Vpnv6(reach)) = decode(&super::route(&route).unwrap()).mp_update
+        else {
+            panic!("MP_REACH_NLRI for VPN-IPv6");
+        };
+        assert_eq!(reach.nhop.nhop, Ipv6Addr::UNSPECIFIED);
+        assert_eq!(reach.updates[0].label, Label::new(0, 0, true));
+    }
+
+    /// A route distinguisher is of a VPN route: one that a route of
+    /// another family should come with is not written.
+    #[test]
+    fn a_distinguisher_is_written_for_a_vpn_route_alone() {
+        let nexthop = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
+        let mut route = labeled("10.1.0.0/16", Some(attr("65001", Some(nexthop))), Some(100));
+        route.rd = Some("65000:1".parse().unwrap());
+        assert_eq!(
+            attribute(&super::route(&route).unwrap(), 14),
+            [0, 1, 4, 4, 192, 0, 2, 1, 0, 40, 0x00, 0x06, 0x41, 10, 1]
+        );
+    }
+
+    /// RFC 8277 §2.4 for SAFI 128: a VPN route is withdrawn in
+    /// MP_UNREACH_NLRI with 0x800000 where its label was, whatever the
+    /// label was, and with its distinguisher, which is what says which
+    /// route goes.
+    #[test]
+    fn a_vpn_withdraw_names_no_label_and_keeps_its_distinguisher() {
+        let pdu = super::route(&vpn("10.1.0.0/16", None, Some(100), None)).unwrap();
+        assert_eq!(
+            attributes(&pdu),
+            [(
+                15,
+                octets(&[&[0, 1, 128, 104, 0x80, 0x00, 0x00], &RD, &[10, 1]])
+            )]
+        );
+        let update = decode(&pdu);
+        assert!(update.ipv4_withdraw.is_empty());
+        let Some(MpUnreachAttr::Vpnv4(withdrawn)) = update.mp_withdraw else {
+            panic!("MP_UNREACH_NLRI for VPN-IPv4");
+        };
+        assert_eq!(withdrawn.len(), 1);
+        assert_eq!(withdrawn[0].rd.to_string(), "65000:1");
+        assert_eq!(withdrawn[0].nlri.prefix.to_string(), "10.1.0.0/16");
+
+        let pdu = super::route(&vpn("2001:db8:1::/48", None, None, None)).unwrap();
+        assert_eq!(
+            attributes(&pdu),
+            [(
+                15,
+                octets(&[
+                    &[0, 2, 128, 136, 0x80, 0x00, 0x00],
+                    &RD,
+                    &[0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01],
+                ])
+            )]
+        );
+        let Some(MpUnreachAttr::Vpnv6(withdrawn)) = decode(&pdu).mp_withdraw else {
+            panic!("MP_UNREACH_NLRI for VPN-IPv6");
+        };
+        assert_eq!(withdrawn[0].rd.to_string(), "65000:1");
+        assert_eq!(withdrawn[0].nlri.prefix.to_string(), "2001:db8:1::/48");
+    }
+
+    /// The distinguisher is written as it is, whatever its type: the
+    /// type first, then its six octets (RFC 4364 §4.2).
+    #[test]
+    fn a_distinguisher_of_any_type_is_written_whole() {
+        for (text, wire) in [
+            ("65000:1", [0, 0, 0xfd, 0xe8, 0, 0, 0, 1]),
+            ("192.0.2.1:7", [0, 1, 192, 0, 2, 1, 0, 7]),
+            ("1.0:7", [0, 2, 0, 1, 0, 0, 0, 7]),
+        ] {
+            let mut route = vpn("10.1.0.0/16", None, None, None);
+            let rd: RouteDistinguisher = text.parse().unwrap();
+            route.rd = Some(rd);
+            let pdu = super::route(&route).unwrap();
+            assert_eq!(attribute(&pdu, 15)[7..15], wire, "{text}");
+            let Some(MpUnreachAttr::Vpnv4(withdrawn)) = decode(&pdu).mp_withdraw else {
+                panic!("MP_UNREACH_NLRI for VPN-IPv4");
+            };
+            assert_eq!(withdrawn[0].rd, rd);
+        }
+    }
+
+    /// The path identifier of a VPN route comes first, before the
+    /// length (RFC 7911 §3), announced or withdrawn.
+    #[test]
+    fn a_vpn_route_of_a_neighbor_that_sends_path_identifiers_has_one() {
+        for id in [0, 7, u32::MAX] {
+            let route = vpn(
+                "10.1.0.0/16",
+                Some(attr("65001", None)),
+                Some(100),
+                Some("192.0.2.1"),
+            );
+            let update = decode_add_path(&super::route(&with_path_id(route, id)).unwrap());
+            let Some(MpReachAttr::Vpnv4(reach)) = update.mp_update else {
+                panic!("MP_REACH_NLRI for VPN-IPv4");
+            };
+            assert_eq!((reach.updates.len(), reach.updates[0].nlri.id), (1, id));
+            assert_eq!(reach.updates[0].rd.to_string(), "65000:1");
+            assert_eq!(reach.updates[0].nlri.prefix.to_string(), "10.1.0.0/16");
+            assert_eq!(reach.updates[0].label, Label::new(100, 0, true));
+
+            let route = with_path_id(vpn("2001:db8:1::/48", None, None, None), id);
+            let update = decode_add_path(&super::route(&route).unwrap());
+            let Some(MpUnreachAttr::Vpnv6(withdrawn)) = update.mp_withdraw else {
+                panic!("MP_UNREACH_NLRI for VPN-IPv6");
+            };
+            assert_eq!((withdrawn.len(), withdrawn[0].nlri.id), (1, id));
+            assert_eq!(withdrawn[0].rd.to_string(), "65000:1");
+            assert_eq!(withdrawn[0].nlri.prefix.to_string(), "2001:db8:1::/48");
+        }
+    }
+
+    /// A prefix of any length follows its label and its distinguisher
+    /// whole.
+    #[test]
+    fn a_vpn_prefix_is_as_many_octets_as_its_length_covers() {
+        for prefix in ["0.0.0.0/0", "10.128.0.0/9", "192.0.2.1/32"] {
+            let update = decode(&super::route(&vpn(prefix, None, None, None)).unwrap());
+            let Some(MpUnreachAttr::Vpnv4(withdrawn)) = update.mp_withdraw else {
+                panic!("MP_UNREACH_NLRI for VPN-IPv4");
+            };
+            assert_eq!(withdrawn[0].nlri.prefix.to_string(), prefix);
+        }
+        for prefix in ["::/0", "2001:db8::/33", "2001:db8::1/128"] {
+            let update = decode(&super::route(&vpn(prefix, None, None, None)).unwrap());
+            let Some(MpUnreachAttr::Vpnv6(withdrawn)) = update.mp_withdraw else {
+                panic!("MP_UNREACH_NLRI for VPN-IPv6");
             };
             assert_eq!(withdrawn[0].nlri.prefix.to_string(), prefix);
         }

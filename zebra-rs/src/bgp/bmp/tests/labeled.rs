@@ -49,7 +49,7 @@ fn row(ident: usize, prefix: IpNet, path: &str, label: Option<u32>) -> BgpRib {
 impl Router {
     /// The target `c1`, shown `views`, and the tables noting what that
     /// takes, as a commit leaves them (`Bgp::apply_bmp_commit_diff`).
-    fn shown(&mut self, station: &Station, views: &[(BmpFamily, BmpView)]) {
+    pub(super) fn shown(&mut self, station: &Station, views: &[(BmpFamily, BmpView)]) {
         self.add("c1", showing(station.port(), views));
         self.bmp.watch_ribs(&mut self.shard);
     }

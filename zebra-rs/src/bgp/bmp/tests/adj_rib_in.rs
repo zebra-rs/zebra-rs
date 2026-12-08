@@ -7,6 +7,7 @@ use std::str::FromStr;
 
 use bgp_packet::{
     As4Path, BgpAttr, BgpNexthop, Ipv4Nlri, Ipv6Nlri, MpReachAttr, MpUnreachAttr, Origin,
+    RouteDistinguisher,
 };
 use bmp_packet::RouteMonitoring;
 use ipnet::{IpNet, Ipv4Net};
@@ -182,7 +183,8 @@ impl Router {
 /// 65002, `loc` for the Loc-RIB — then `+prefix path=…` for a route,
 /// `-prefix` for a withdraw, `eor <family>`. A labeled route is `+prefix
 /// label=<label> via <next hop> path=…`, and its withdrawal `-prefix
-/// label`. With `add_path` the UPDATE is read as a station reads that of
+/// label`; a VPN route as a labeled one, its prefix behind its route
+/// distinguisher: `[<rd>]prefix`. With `add_path` the UPDATE is read as a station reads that of
 /// a neighbor that sends path identifiers, and each prefix is followed
 /// by `#<identifier>`.
 pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
@@ -254,6 +256,37 @@ pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
                 named(updates[0].nlri.prefix.to_string(), updates[0].nlri.id),
                 updates[0].label.label
             ),
+            (Some(MpUnreachAttr::Vpnv4(withdrawn)), _) => {
+                let route = &withdrawn[0];
+                let prefix = named(route.nlri.prefix.to_string(), route.nlri.id);
+                format!("-[{}]{prefix} label", route.rd)
+            }
+            (Some(MpUnreachAttr::Vpnv6(withdrawn)), _) => {
+                let route = &withdrawn[0];
+                let prefix = named(route.nlri.prefix.to_string(), route.nlri.id);
+                format!("-[{}]{prefix} label", route.rd)
+            }
+            (Some(MpUnreachAttr::Vpnv4Eor), _) => "eor vpnv4".to_string(),
+            (Some(MpUnreachAttr::Vpnv6Eor), _) => "eor vpnv6".to_string(),
+            (_, Some(MpReachAttr::Vpnv4(reach))) => {
+                // RFC 4364 §4.3.2: the next hop's own distinguisher.
+                assert_eq!(reach.nhop.rd, RouteDistinguisher::default());
+                let route = &reach.updates[0];
+                let prefix = named(route.nlri.prefix.to_string(), route.nlri.id);
+                format!(
+                    "+[{}]{prefix} label={} via {} path={path}",
+                    route.rd, route.label.label, reach.nhop.nhop
+                )
+            }
+            (_, Some(MpReachAttr::Vpnv6(reach))) => {
+                assert_eq!(reach.nhop.rd, RouteDistinguisher::default());
+                let route = &reach.updates[0];
+                let prefix = named(route.nlri.prefix.to_string(), route.nlri.id);
+                format!(
+                    "+[{}]{prefix} label={} via {} path={path}",
+                    route.rd, route.label.label, reach.nhop.nhop
+                )
+            }
             _ => "eor ipv4".to_string(),
         }
     };

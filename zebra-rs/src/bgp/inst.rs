@@ -7327,18 +7327,14 @@ impl Bgp {
             NhtDep::V4vpn(rd, p) => {
                 flipped = self
                     .shard
-                    .v4vpn
-                    .entry(*rd)
-                    .or_default()
+                    .vpn4(*rd)
                     .set_nexthop_reachable(*p, nh, reachable);
                 self.shard.select_best_path_vpn(rd, *p)
             }
             NhtDep::V6vpn(rd, p) => {
                 flipped = self
                     .shard
-                    .v6vpn
-                    .entry(*rd)
-                    .or_default()
+                    .vpn6(*rd)
                     .set_nexthop_reachable(*p, nh, reachable);
                 self.shard.select_best_path_vpn_v6(rd, *p)
             }
