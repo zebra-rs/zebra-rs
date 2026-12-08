@@ -1,0 +1,24 @@
+# z3 (AS 65003) is behind z2: it originates 10.3.1.0/24 into IPv4 labeled
+# unicast. z1 learns the route from z2, which is in its forwarding path
+# and so sends it with a label of its own.
+router:
+  bgp:
+    global:
+      as: 65003
+      router-id: 3.3.3.3
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: label-v4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: label-v4
+      network:
+      - prefix: 10.3.1.0/24

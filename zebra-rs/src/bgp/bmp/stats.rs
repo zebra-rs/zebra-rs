@@ -34,6 +34,7 @@ use crate::bgp::route::BgpRib;
 use crate::bgp::shard::BgpShard;
 
 use super::config::BmpFamily;
+use super::tables;
 
 /// The families a neighbor's Adj-RIB-In has a table for, in the order a
 /// report lists them.
@@ -173,15 +174,11 @@ pub fn loc_rib(shard: &BgpShard, families: &[BmpFamily]) -> Vec<Stat> {
     let per_family: Vec<Stat> = families
         .iter()
         .map(|family| {
-            let routes = match family {
-                BmpFamily::Ipv4 => shard.v4.1.len(),
-                BmpFamily::Ipv6 => shard.v6.1.len(),
-            };
             let afi_safi = family.afi_safi();
             Stat::LocRibFamily {
                 afi: afi_safi.afi.into(),
                 safi: afi_safi.safi.into(),
-                routes: routes as u64,
+                routes: tables::selected(shard, *family) as u64,
             }
         })
         .collect();

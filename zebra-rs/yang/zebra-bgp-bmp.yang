@@ -75,6 +75,12 @@ module zebra-bgp-bmp {
      RFC 9069: Support for Local RIB in the BGP Monitoring Protocol
      (BMP)";
 
+  revision 2026-12-08 {
+    description
+      "`afi-safi label-v4` and `afi-safi label-v6`: Route Monitoring
+       for the labeled-unicast families.";
+  }
+
   revision 2026-12-07 {
     description
       "`afi-safi <family>`: Route Monitoring for the Loc-RIB
@@ -211,10 +217,27 @@ module zebra-bgp-bmp {
               enum ipv6 {
                 description "IPv6 unicast.";
               }
+              enum label-v4 {
+                description
+                  "IPv4 labeled unicast (SAFI 4). Each route is sent
+                   with its label.";
+              }
+              enum label-v6 {
+                description
+                  "IPv6 labeled unicast (SAFI 4). Each route is sent
+                   with its label.";
+              }
             }
             description
               "The address family, by the name it has under `router
-               bgp afi-safi`.";
+               bgp afi-safi`. A labeled family is a RIB of its own
+               next to the unicast one of the same prefixes: a route
+               is sent with the label it was learned with, a route
+               the router originates with implicit null, and a route
+               whose label changes is sent again. The Loc-RIB of a
+               VRF has no labeled family.";
+            reference "RFC 8277: Using BGP to Bind MPLS Labels to
+                       Address Prefixes";
           }
 
           leaf adj-rib-in-pre {

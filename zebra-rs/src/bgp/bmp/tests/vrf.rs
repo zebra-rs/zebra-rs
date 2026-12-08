@@ -794,6 +794,73 @@ async fn a_vrf_announces_its_loc_rib_next_to_the_default_instances() {
     assert_eq!(said(&conn.expect().await), "stats rd1 192.0.2.1");
 }
 
+/// A VRF holds no labeled routes. Where a target is shown the Loc-RIB of
+/// a labeled family, the VRF's Loc-RIB is announced with the unicast
+/// families alone — its OPEN names no family the VRF has nothing of, and
+/// no End-of-RIB closes a table that is not there — and a VRF is not
+/// announced at all for the labeled families alone. The router's own
+/// Loc-RIB has them.
+#[tokio::test]
+async fn a_vrf_announces_no_labeled_family() {
+    const LU4: BmpFamily = BmpFamily::LabelV4;
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add("c1", showing(station.port(), &[(V4, LOC), (LU4, LOC)]));
+    router.add("c2", showing(station.port(), &[(LU4, LOC)]));
+    let mut conn = station.accept().await;
+    let mut other = station.accept().await;
+
+    let mut red = Vrf::new(1);
+    red.accept(ORIGINATED_PEER, "10.9.0.0/16", "65100");
+    red.follow(router.seeds(&["c1", "c2"]));
+    assert!(red.shard.v4.4.is_enabled());
+    assert!(!red.shard.v4lu.4.is_enabled(), "nothing to note there");
+    for _ in 0..2 {
+        assert_eq!(router.notice_vrfs(&mut [&mut red]).await, "up");
+    }
+    assert!(red.bmp.targets["c1"].loc_rib().is_some());
+    assert!(red.bmp.targets["c2"].loc_rib().is_none());
+
+    // Which of the two connections is which target's is as they were
+    // accepted: the one that is sent the VRF's Loc-RIB is `c1`.
+    let mut first = read(&mut conn, 2).await;
+    if first[1] != "up loc-rib rd1 vrf-1" {
+        std::mem::swap(&mut conn, &mut other);
+        first = read(&mut conn, 2).await;
+    } else {
+        assert_eq!(
+            read(&mut other, 2).await,
+            ["initiation", "up loc-rib global global"]
+        );
+    }
+    assert_eq!(first, ["initiation", "up loc-rib rd1 vrf-1"]);
+    let BmpMessage::PeerUp(global) = conn.expect().await else {
+        panic!("the Peer Up of the router's Loc-RIB");
+    };
+    let families = |up: &bmp_packet::PeerUp| {
+        let (_, open) = OpenPacket::parse_packet(up.sent_open.as_bytes()).unwrap();
+        open.bgp_cap.mp.len()
+    };
+    assert_eq!(families(&global), 2, "unicast and labeled unicast");
+
+    red.dump("c1").await;
+    router.dump("c1").await;
+    router.dump("c2").await;
+    assert_eq!(
+        read(&mut conn, 4).await,
+        [
+            "loc-rib rd1 loc +10.9.0.0/16 path=65100",
+            "loc-rib rd1 loc eor ipv4",
+            "loc-rib global loc eor ipv4",
+            "loc-rib global loc eor label-v4",
+        ]
+    );
+    assert_eq!(
+        read(&mut other, 1).await,
+        ["loc-rib global loc eor label-v4"]
+    );
+}
+
 /// What a VRF selects is told as it changes, under the VRF's Loc-RIB.
 /// The default instance has the same prefix with another path, under a
 /// Peer Up of the same epoch: each one's routes go under its own.

@@ -34,10 +34,10 @@ router bgp {
 ```
 
 > **What is sent today.** The session itself, the neighbors' sessions,
-> of IPv4 and IPv6 unicast the Adj-RIBs-In — before and after inbound
-> policy — and the Loc-RIB, and counters and table sizes at an
-> interval: Initiation, Termination, Peer Up, Peer Down, Route
-> Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
+> of IPv4 and IPv6 unicast and [labeled unicast](#labeled-unicast) the
+> Adj-RIBs-In — before and after inbound policy — and the Loc-RIB, and
+> counters and table sizes at an interval: Initiation, Termination, Peer
+> Up, Peer Down, Route Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
 > the same is sent: the sessions of its neighbors, their Adj-RIBs-In,
 > the VRF's own Loc-RIB and Statistics Reports. What is sent to each
 > neighbor (Adj-RIB-Out) and the routes of the other address families
@@ -61,7 +61,7 @@ that is slow or down does not hold up another.
 | `min-retry <1-3600>` | 30 | Seconds before the first new attempt after a failure. |
 | `max-retry <1-86400>` | 720 | The longest wait between attempts, in seconds. |
 | `stats-interval <0-86400>` | 0 | Seconds between [Statistics Reports](#statistics-reports). 0 sends none. |
-| `afi-safi <ipv4\|ipv6>` | none | An address family whose routes the station is sent. What of it is said inside. |
+| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
 | `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
 | `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
 | `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
@@ -239,6 +239,69 @@ the router's AS number and BGP identifier. If either changes, the station
 gets a **Peer Down** for the old one — reason 6, with the table's name —
 then a Peer Up under the new one and every route again. A router that
 has no BGP identifier yet announces no Loc-RIB until it has one.
+
+## Labeled unicast
+
+`afi-safi label-v4` and `afi-safi label-v6` show a station the labeled
+routes (SAFI 4, RFC 8277) of the RIBs named under them, as `afi-safi
+ipv4` and `ipv6` show the unicast ones:
+
+```
+router bgp {
+  bmp {
+    target collector1 {
+      address 192.0.2.10;
+      port 5000;
+      afi-safi label-v4 {
+        adj-rib-in-pre;
+        adj-rib-in-post;
+        loc-rib;
+      }
+    }
+  }
+}
+```
+
+The unicast and the labeled routes of a RIB are **two tables**. A prefix
+may be in both, each family is asked for by itself, and each is closed
+by its own End-of-RIB. What `show bgp labeled-unicast` lists is what the
+labeled families are about.
+
+**How a route is sent.** As a neighbor would send it: the prefix is in
+MP_REACH_NLRI of SAFI 4 with its label in front of it, and the next hop
+is in the same attribute. A route with a path identifier (ADD-PATH) has
+it there too, as the OPENs of the neighbor's Peer Up say.
+
+**Which label.**
+
+- In the **Adj-RIBs-In**, the label the neighbor sent. Policy does not
+  change it: the route has the same label before and after.
+- In the **Loc-RIB**, the label of the selected path: the one the
+  neighbor it was learned from bound to the prefix — the label the
+  router puts on a packet it forwards that way. A route the router
+  originates itself has **implicit null** (3), which is what it stands
+  for.
+- The label the router binds itself when it passes a route on with
+  itself as next hop is not in either RIB. It belongs to what the router
+  sends its neighbors.
+
+A route whose label changes and nothing else is sent again, as an
+announcement: to a station it is a changed route.
+
+**A withdrawal** names the prefix and no label: the label field is
+`0x800000`, as RFC 8277 section 2.4 has it.
+
+**The next hop** is the one the route came with. An IPv6 labeled route
+learned over an IPv4 session has an IPv4-mapped next hop
+(`::ffff:192.0.2.1`), an IPv4 one learned from a neighbor with an IPv6
+next hop keeps that (RFC 8950), and a route the router originates has
+`0.0.0.0` or `::`.
+
+**The Loc-RIB's Peer Up** lists the labeled families among the ones
+monitored, in the OPEN nobody sent.
+
+Labeled routes are held by BGP's main task at every `router bgp shards`
+count, and are sent from there. A [VRF](#vrfs) has no labeled unicast.
 
 ## Statistics Reports
 
@@ -443,6 +506,11 @@ VRF that names the target. A VRF's is the table `show bgp vrf <name>
 ipv4` and `ipv6` show, the path marked `>` for each prefix: what its
 neighbors sent and policy accepted, what it imports — from a VPN route
 or from another VRF — and what it redistributes or originates.
+
+A VRF has no [labeled unicast](#labeled-unicast). Where the target is
+shown the Loc-RIB of `label-v4` or `label-v6`, a VRF's Loc-RIB is
+announced with the unicast families alone, and a target that is shown
+no unicast Loc-RIB is not sent a VRF's at all.
 
 Each is a peer of its own, of **peer type 3** like the default
 instance's (RFC 9069 section 5.1), announced after the Peer Ups of the

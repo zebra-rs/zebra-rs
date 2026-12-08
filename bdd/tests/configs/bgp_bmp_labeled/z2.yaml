@@ -1,0 +1,51 @@
+# z2 (AS 65002) sends z1 labeled routes of both families, its own and the
+# one it learned from z3, and 10.2.1.0/24 a second time as a plain unicast
+# route: the same prefix in two RIBs. IPv4 goes over a session between the
+# IPv4 addresses, IPv6 over one between the IPv6 addresses, so the next
+# hop of each route is an address z1 reaches.
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 2.2.2.2
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: label-v4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:50::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: label-v6
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 192.168.50.4
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: label-v4
+        enabled: true
+      enabled: true
+      remote-as: 65003
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.2.1.0/24
+    - name: label-v4
+      network:
+      - prefix: 10.2.1.0/24
+      - prefix: 10.2.2.0/24
+      - prefix: 10.2.3.0/24
+    - name: label-v6
+      network:
+      - prefix: 2001:db8:2::/48

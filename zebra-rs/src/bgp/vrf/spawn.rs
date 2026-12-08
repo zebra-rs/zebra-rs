@@ -1061,6 +1061,16 @@ mod tests {
     /// The handle of a task started for a VRF configured as `cfg`,
     /// whose kernel device is `kernel` if it has one yet.
     fn handle_of(name: &str, cfg: &BgpVrfConfig, kernel: Option<RibKnownVrf>) -> BgpVrfHandle {
+        handle_with(name, cfg, kernel, Ipv4Addr::UNSPECIFIED)
+    }
+
+    /// The same, on a router whose router-id is `router_id`.
+    fn handle_with(
+        name: &str,
+        cfg: &BgpVrfConfig,
+        kernel: Option<RibKnownVrf>,
+        router_id: Ipv4Addr,
+    ) -> BgpVrfHandle {
         let (global_tx, _global_rx) = unbounded_channel::<BgpGlobalMsg>();
         let subscriber = test_rib_subscriber();
         let groups = BTreeMap::new();
@@ -1071,7 +1081,7 @@ mod tests {
             name.to_string(),
             cfg,
             &groups,
-            Ipv4Addr::UNSPECIFIED,
+            router_id,
             65000,
             /* label */ 16,
             kernel,
@@ -1113,6 +1123,49 @@ mod tests {
             Some(BmpScope::Local(1002))
         );
         assert_eq!(handle_of("d", &without, None).bmp_scope, None);
+    }
+
+    /// BMP: the task is started with the VRF's name, which is what a
+    /// station is told its Loc-RIB by (RFC 9069 §5.2.1), next to the
+    /// distinguisher of its neighbors and its BGP Identifier.
+    #[tokio::test]
+    async fn a_vrf_task_announces_its_loc_rib_under_the_name_of_the_vrf() {
+        use crate::bgp::bmp::{BmpEvent, BmpFamily, BmpPeerId, BmpView, BmpVrfMsg, TargetSeed};
+        use std::str::FromStr;
+        use std::time::Duration;
+        let cfg = BgpVrfConfig {
+            rd: Some(bgp_packet::RouteDistinguisher::from_str("65000:1").unwrap()),
+            ..Default::default()
+        };
+        let handle = handle_with("vrf-a", &cfg, None, Ipv4Addr::new(10, 0, 0, 7));
+        // A target whose session is open, and is shown the Loc-RIB.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let (mut seed, ctl_rx) = TargetSeed::without_task("c1", 1, Some((1, tx)));
+        Box::leak(Box::new(ctl_rx));
+        seed.config
+            .afi_safi
+            .entry(BmpFamily::Ipv4)
+            .or_default()
+            .set(BmpView::LocRib, true);
+        handle
+            .inbox
+            .send(BgpVrfMsg::Bmp(BmpVrfMsg::Targets(vec![seed])))
+            .unwrap();
+
+        let fed = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("the task announces its Loc-RIB")
+            .expect("on the session that is open");
+        let BmpEvent::PeerUp(up) = fed.event else {
+            panic!("a Peer Up");
+        };
+        assert_eq!(up.id, BmpPeerId::LocRib);
+        assert_eq!(up.up.peer.distinguisher, [0, 0, 0xfd, 0xe8, 0, 0, 0, 1]);
+        assert_eq!(up.up.peer.bgp_id, Ipv4Addr::new(10, 0, 0, 7));
+        assert_eq!(
+            up.up.tlvs,
+            [bmp_packet::PeerUpTlv::VrfTableName("vrf-a".to_string())]
+        );
     }
 
     fn test_rib_subscriber() -> RibSubscriber {

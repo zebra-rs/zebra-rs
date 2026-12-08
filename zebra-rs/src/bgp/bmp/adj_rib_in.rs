@@ -41,7 +41,7 @@ use std::net::Ipv6Addr;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use bgp_packet::BgpAttr;
+use bgp_packet::{BgpAttr, Label};
 use ipnet::IpNet;
 
 use crate::bgp::adj_rib::{AdjRibTable, In};
@@ -55,12 +55,16 @@ use super::event::PeerFamilies;
 pub struct Received {
     /// The neighbor, by `Peer::ident`.
     pub ident: usize,
+    pub family: BmpFamily,
     pub prefix: IpNet,
     /// The path identifier the neighbor gave, zero when it gives none.
     pub path_id: u32,
     /// The attributes, as the Adj-RIB-In keeps them. `None`: withdrawn.
     pub attr: Option<Arc<BgpAttr>>,
-    /// The next hop of an IPv4 route that has an IPv6 one (RFC 8950).
+    /// The label the neighbor gave a route of a labeled family.
+    pub label: Option<Label>,
+    /// The next hop of an IPv4 unicast route that has an IPv6 one (RFC
+    /// 8950).
     pub nexthop6: Option<Ipv6Addr>,
     /// From a shard worker: the epoch of the Peer Up the worker knew the
     /// neighbor by when the table changed. `None` from the BGP task's
@@ -68,45 +72,41 @@ pub struct Received {
     pub epoch: Option<u32>,
 }
 
-/// The changes to the neighbors' Adj-RIBs-In of IPv4 and IPv6 unicast
-/// since the log was last taken, in the order they happened.
+/// The changes to the neighbors' Adj-RIBs-In of the families a target
+/// can be shown since the log was last taken, in the order they
+/// happened.
 ///
 /// It is written by the shard that holds the tables, where a path is put
 /// in or taken out ([`BgpShard::adj_in_add_v4`] and its siblings), so it
 /// says what the tables say: the dump of a session and the changes after
 /// it are read from the same rows. It is off unless a target is shown
-/// the view, per family. A shard worker keeps one for the IPv4 tables it
-/// holds, hands it over with each answer ([`Self::take_stamped`]), and
-/// the BGP task puts that at the end of its own ([`Self::extend`]).
+/// the view, per family. A shard worker keeps one for the IPv4 unicast
+/// tables it holds, hands it over with each answer
+/// ([`Self::take_stamped`]), and the BGP task puts that at the end of
+/// its own ([`Self::extend`]).
 ///
 /// [`BgpShard::adj_in_add_v4`]: crate::bgp::shard::BgpShard::adj_in_add_v4
 #[derive(Debug, Default)]
 pub struct ReceivedLog {
-    v4: bool,
-    v6: bool,
+    /// The families recorded, by their place in [`BmpFamily::ALL`].
+    enabled: [bool; BmpFamily::ALL.len()],
     /// Recording is suspended ([`Self::pause`]).
     paused: bool,
     log: Vec<Received>,
 }
 
 impl ReceivedLog {
-    /// Start or stop recording `family`. With neither family recorded,
-    /// what was recorded is forgotten.
+    /// Start or stop recording `family`. With no family recorded, what
+    /// was recorded is forgotten.
     pub fn set_enabled(&mut self, family: BmpFamily, on: bool) {
-        match family {
-            BmpFamily::Ipv4 => self.v4 = on,
-            BmpFamily::Ipv6 => self.v6 = on,
-        }
-        if !self.v4 && !self.v6 {
+        self.enabled[family.index()] = on;
+        if !self.enabled.contains(&true) {
             self.log = Vec::new();
         }
     }
 
     pub fn is_enabled(&self, family: BmpFamily) -> bool {
-        match family {
-            BmpFamily::Ipv4 => self.v4,
-            BmpFamily::Ipv6 => self.v6,
-        }
+        self.enabled[family.index()]
     }
 
     /// Whether what a neighbor says of `family` is noted right now.
@@ -123,32 +123,53 @@ impl ReceivedLog {
         self.log.is_empty()
     }
 
-    /// `new` is in the neighbor's Adj-RIB-In now, in place of `old`.
-    /// Noted unless it says what `old` said.
-    pub fn added(&mut self, ident: usize, prefix: IpNet, old: Option<&BgpRib>, new: &BgpRib) {
-        if !self.wants(family_of(prefix)) || old.is_some_and(|old| same_candidate(old, new)) {
+    /// `new` is in the neighbor's Adj-RIB-In of `family` now, in place
+    /// of `old`. Noted unless it says what `old` said.
+    pub fn added(
+        &mut self,
+        ident: usize,
+        family: BmpFamily,
+        prefix: impl Into<IpNet>,
+        old: Option<&BgpRib>,
+        new: &BgpRib,
+    ) {
+        if !self.wants(family) || old.is_some_and(|old| same_candidate(old, new)) {
             return;
         }
         self.log.push(Received {
             ident,
-            prefix,
+            family,
+            prefix: prefix.into(),
             path_id: new.remote_id,
             attr: Some(new.attr.clone()),
-            nexthop6: new.enhe_egress.map(|(nexthop, _)| nexthop),
+            label: new.label.filter(|_| family.is_labeled()),
+            nexthop6: new
+                .enhe_egress
+                .filter(|_| family == BmpFamily::Ipv4)
+                .map(|(nexthop, _)| nexthop),
             epoch: None,
         });
     }
 
-    /// The path `path_id` of `prefix` left the neighbor's Adj-RIB-In.
-    pub fn removed(&mut self, ident: usize, prefix: IpNet, path_id: u32) {
-        if !self.wants(family_of(prefix)) {
+    /// The path `path_id` of `prefix` left the neighbor's Adj-RIB-In of
+    /// `family`.
+    pub fn removed(
+        &mut self,
+        ident: usize,
+        family: BmpFamily,
+        prefix: impl Into<IpNet>,
+        path_id: u32,
+    ) {
+        if !self.wants(family) {
             return;
         }
         self.log.push(Received {
             ident,
-            prefix,
+            family,
+            prefix: prefix.into(),
             path_id,
             attr: None,
+            label: None,
             nexthop6: None,
             epoch: None,
         });
@@ -170,7 +191,7 @@ impl ReceivedLog {
     /// family is still followed.
     pub fn extend(&mut self, changes: Vec<Received>) {
         for change in changes {
-            if self.is_enabled(family_of(change.prefix)) {
+            if self.is_enabled(change.family) {
                 self.log.push(change);
             }
         }
@@ -179,13 +200,6 @@ impl ReceivedLog {
     /// What was recorded since the last call, in the order it happened.
     pub fn take(&mut self) -> Vec<Received> {
         std::mem::take(&mut self.log)
-    }
-}
-
-fn family_of(prefix: IpNet) -> BmpFamily {
-    match prefix {
-        IpNet::V4(_) => BmpFamily::Ipv4,
-        IpNet::V6(_) => BmpFamily::Ipv6,
     }
 }
 
@@ -399,10 +413,10 @@ mod tests {
     #[test]
     fn a_log_that_is_off_records_nothing() {
         let mut log = ReceivedLog::default();
-        log.added(1, net("10.1.0.0/16"), None, &path(0, 1));
-        log.added(1, net("2001:db8::/32"), None, &path(0, 1));
-        log.removed(1, net("10.1.0.0/16"), 0);
-        log.removed(1, net("2001:db8::/32"), 0);
+        log.added(1, BmpFamily::Ipv4, net("10.1.0.0/16"), None, &path(0, 1));
+        log.added(1, BmpFamily::Ipv6, net("2001:db8::/32"), None, &path(0, 1));
+        log.removed(1, BmpFamily::Ipv4, net("10.1.0.0/16"), 0);
+        log.removed(1, BmpFamily::Ipv6, net("2001:db8::/32"), 0);
         assert!(log.is_empty());
     }
 
@@ -411,27 +425,27 @@ mod tests {
     fn a_family_is_recorded_only_while_it_is_enabled() {
         let mut log = ReceivedLog::default();
         log.set_enabled(BmpFamily::Ipv6, true);
-        log.added(1, net("10.1.0.0/16"), None, &path(0, 1));
-        log.removed(1, net("10.1.0.0/16"), 0);
+        log.added(1, BmpFamily::Ipv4, net("10.1.0.0/16"), None, &path(0, 1));
+        log.removed(1, BmpFamily::Ipv4, net("10.1.0.0/16"), 0);
         assert!(log.is_empty(), "IPv4 is not asked for");
-        log.added(1, net("2001:db8::/32"), None, &path(0, 1));
-        log.removed(1, net("2001:db8::/32"), 0);
+        log.added(1, BmpFamily::Ipv6, net("2001:db8::/32"), None, &path(0, 1));
+        log.removed(1, BmpFamily::Ipv6, net("2001:db8::/32"), 0);
         assert_eq!(log.take().len(), 2);
 
         let mut log = ReceivedLog::default();
         log.set_enabled(BmpFamily::Ipv4, true);
-        log.added(1, net("2001:db8::/32"), None, &path(0, 1));
-        log.removed(1, net("2001:db8::/32"), 0);
+        log.added(1, BmpFamily::Ipv6, net("2001:db8::/32"), None, &path(0, 1));
+        log.removed(1, BmpFamily::Ipv6, net("2001:db8::/32"), 0);
         assert!(log.is_empty(), "IPv6 is not asked for");
-        log.added(1, net("10.1.0.0/16"), None, &path(0, 1));
-        log.removed(1, net("10.1.0.0/16"), 0);
+        log.added(1, BmpFamily::Ipv4, net("10.1.0.0/16"), None, &path(0, 1));
+        log.removed(1, BmpFamily::Ipv4, net("10.1.0.0/16"), 0);
         assert_eq!(log.take().len(), 2);
     }
 
     #[test]
     fn what_was_recorded_is_forgotten_when_nobody_reads_it() {
         let mut log = both();
-        log.added(1, net("10.1.0.0/16"), None, &path(0, 1));
+        log.added(1, BmpFamily::Ipv4, net("10.1.0.0/16"), None, &path(0, 1));
         log.set_enabled(BmpFamily::Ipv4, false);
         assert!(!log.is_empty(), "IPv6 is still read");
         log.set_enabled(BmpFamily::Ipv6, false);
@@ -448,11 +462,11 @@ mod tests {
         let mut first = path(5, 7);
         first.enhe_egress = Some((nexthop6, 3));
         let second = path(6, 7);
-        log.added(3, net("10.1.0.0/16"), None, &first);
-        log.added(3, net("10.2.0.0/16"), None, &second);
-        log.removed(3, net("10.1.0.0/16"), 5);
-        log.added(4, net("2001:db8::/32"), None, &second);
-        log.removed(4, net("2001:db8::/32"), 6);
+        log.added(3, BmpFamily::Ipv4, net("10.1.0.0/16"), None, &first);
+        log.added(3, BmpFamily::Ipv4, net("10.2.0.0/16"), None, &second);
+        log.removed(3, BmpFamily::Ipv4, net("10.1.0.0/16"), 5);
+        log.added(4, BmpFamily::Ipv6, net("2001:db8::/32"), None, &second);
+        log.removed(4, BmpFamily::Ipv6, net("2001:db8::/32"), 6);
 
         let taken = log.take();
         assert!(log.is_empty());
@@ -485,23 +499,23 @@ mod tests {
         let mut log = both();
         let prefix = net("10.1.0.0/16");
         let first = path(0, 7);
-        log.added(3, prefix, None, &first);
+        log.added(3, BmpFamily::Ipv4, prefix, None, &first);
         assert_eq!(log.take().len(), 1, "a first path");
 
-        log.added(3, prefix, Some(&first), &path(0, 7));
+        log.added(3, BmpFamily::Ipv4, prefix, Some(&first), &path(0, 7));
         assert!(log.is_empty(), "the same again");
 
-        log.added(3, prefix, Some(&first), &path(0, 8));
+        log.added(3, BmpFamily::Ipv4, prefix, Some(&first), &path(0, 8));
         assert_eq!(log.take().len(), 1, "other attributes");
 
         let mut via = path(0, 7);
         via.enhe_egress = Some(("fe80::1".parse().unwrap(), 3));
-        log.added(3, prefix, Some(&first), &via);
+        log.added(3, BmpFamily::Ipv4, prefix, Some(&first), &via);
         assert_eq!(log.take().len(), 1, "another next hop");
 
         let mut stale = path(0, 7);
         stale.stale = true;
-        log.added(3, prefix, Some(&stale), &first);
+        log.added(3, BmpFamily::Ipv4, prefix, Some(&stale), &first);
         assert_eq!(log.take().len(), 1, "sent again by a new session");
     }
 
@@ -509,13 +523,13 @@ mod tests {
     fn a_paused_log_records_nothing_and_goes_on_after() {
         let mut log = both();
         assert!(!log.pause(true));
-        log.added(1, net("10.1.0.0/16"), None, &path(0, 1));
-        log.removed(1, net("10.1.0.0/16"), 0);
-        log.added(1, net("2001:db8::/32"), None, &path(0, 1));
-        log.removed(1, net("2001:db8::/32"), 0);
+        log.added(1, BmpFamily::Ipv4, net("10.1.0.0/16"), None, &path(0, 1));
+        log.removed(1, BmpFamily::Ipv4, net("10.1.0.0/16"), 0);
+        log.added(1, BmpFamily::Ipv6, net("2001:db8::/32"), None, &path(0, 1));
+        log.removed(1, BmpFamily::Ipv6, net("2001:db8::/32"), 0);
         assert!(log.is_empty());
         assert!(log.pause(false), "it says it was paused");
-        log.removed(1, net("10.1.0.0/16"), 0);
+        log.removed(1, BmpFamily::Ipv4, net("10.1.0.0/16"), 0);
         assert_eq!(log.take().len(), 1);
     }
 
@@ -659,9 +673,9 @@ mod tests {
     #[test]
     fn a_workers_log_is_handed_over_marked_with_the_session() {
         let mut worker = both();
-        worker.added(3, net("10.1.0.0/16"), None, &path(0, 1));
-        worker.added(4, net("10.2.0.0/16"), None, &path(0, 1));
-        worker.removed(3, net("10.1.0.0/16"), 0);
+        worker.added(3, BmpFamily::Ipv4, net("10.1.0.0/16"), None, &path(0, 1));
+        worker.added(4, BmpFamily::Ipv4, net("10.2.0.0/16"), None, &path(0, 1));
+        worker.removed(3, BmpFamily::Ipv4, net("10.1.0.0/16"), 0);
         let handed = worker.take_stamped(|ident| (ident == 3).then_some(77));
         assert!(worker.is_empty());
         let said: Vec<(usize, Option<u32>, bool)> = handed
@@ -672,7 +686,7 @@ mod tests {
 
         let mut main = ReceivedLog::default();
         main.set_enabled(BmpFamily::Ipv4, true);
-        main.added(9, net("10.9.0.0/16"), None, &path(0, 1));
+        main.added(9, BmpFamily::Ipv4, net("10.9.0.0/16"), None, &path(0, 1));
         main.extend(handed.clone());
         let order: Vec<(usize, Option<u32>)> =
             main.take().iter().map(|r| (r.ident, r.epoch)).collect();

@@ -22,28 +22,40 @@ use super::target::{SysInfo, TargetHandle};
 pub const DEFAULT_MIN_RETRY: u32 = 30;
 pub const DEFAULT_MAX_RETRY: u32 = 720;
 
-/// A family whose routes a target can be shown: `afi-safi <name>`.
+/// A family whose routes a target can be shown: `afi-safi <name>`. In
+/// the order a session is sent them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BmpFamily {
     /// IPv4 unicast.
     Ipv4,
     /// IPv6 unicast.
     Ipv6,
+    /// IPv4 labeled unicast (RFC 8277).
+    LabelV4,
+    /// IPv6 labeled unicast.
+    LabelV6,
 }
 
 impl BmpFamily {
+    pub const ALL: [BmpFamily; 4] = [
+        BmpFamily::Ipv4,
+        BmpFamily::Ipv6,
+        BmpFamily::LabelV4,
+        BmpFamily::LabelV6,
+    ];
+
     pub fn from_afi_safi(afi_safi: AfiSafi) -> Option<Self> {
-        match (afi_safi.afi, afi_safi.safi) {
-            (Afi::Ip, Safi::Unicast) => Some(BmpFamily::Ipv4),
-            (Afi::Ip6, Safi::Unicast) => Some(BmpFamily::Ipv6),
-            _ => None,
-        }
+        Self::ALL
+            .into_iter()
+            .find(|family| family.afi_safi() == afi_safi)
     }
 
     pub fn afi_safi(self) -> AfiSafi {
         match self {
             BmpFamily::Ipv4 => AfiSafi::new(Afi::Ip, Safi::Unicast),
             BmpFamily::Ipv6 => AfiSafi::new(Afi::Ip6, Safi::Unicast),
+            BmpFamily::LabelV4 => AfiSafi::new(Afi::Ip, Safi::MplsLabel),
+            BmpFamily::LabelV6 => AfiSafi::new(Afi::Ip6, Safi::MplsLabel),
         }
     }
 
@@ -52,7 +64,19 @@ impl BmpFamily {
         match self {
             BmpFamily::Ipv4 => "ipv4",
             BmpFamily::Ipv6 => "ipv6",
+            BmpFamily::LabelV4 => "label-v4",
+            BmpFamily::LabelV6 => "label-v6",
         }
+    }
+
+    /// Whether a route of the family has a label in its NLRI (RFC 8277).
+    pub fn is_labeled(self) -> bool {
+        matches!(self, BmpFamily::LabelV4 | BmpFamily::LabelV6)
+    }
+
+    /// The place of the family in [`Self::ALL`].
+    pub fn index(self) -> usize {
+        self as usize
     }
 }
 
@@ -176,11 +200,6 @@ impl BmpTargetConfig {
     /// The families whose Loc-RIB the target is shown, IPv4 first.
     pub fn loc_rib_families(&self) -> Vec<BmpFamily> {
         self.families(BmpView::LocRib)
-    }
-
-    /// Whether the target is shown a Loc-RIB at all.
-    pub fn has_loc_rib(&self) -> bool {
-        self.afi_safi.values().any(|views| views.loc_rib)
     }
 
     /// What the target is shown: the families that have a view set, each
@@ -501,6 +520,25 @@ impl Bgp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A family has one name: the one it is configured under is the one
+    /// `show bgp bmp` says it by, for every family a target can be
+    /// shown. A name the configuration has for another family is none
+    /// of them.
+    #[test]
+    fn a_family_is_shown_by_the_name_it_is_configured_under() {
+        let named = |name: &str| {
+            let mut args = Args(std::collections::VecDeque::from([name.to_string()]));
+            args.afi_safi().and_then(BmpFamily::from_afi_safi)
+        };
+        let names = ["ipv4", "ipv6", "label-v4", "label-v6"];
+        for (name, family) in names.into_iter().zip(BmpFamily::ALL) {
+            assert_eq!(named(name), Some(family));
+            assert_eq!(family.as_str(), name);
+            assert_eq!(BmpFamily::ALL[family.index()], family);
+        }
+        assert_eq!(named("vpnv4"), None);
+    }
 
     #[test]
     fn remote_needs_address_and_port() {

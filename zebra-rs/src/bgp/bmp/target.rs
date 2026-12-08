@@ -711,8 +711,16 @@ impl TargetHandle {
     /// instance being `identity`: nobody without a session, without a
     /// Loc-RIB to show, or while the instance does not know who it is.
     fn loc_rib_wanted(&self, identity: LocRibIdentity) -> Option<LocRibIdentity> {
-        (self.feed.is_some() && self.config.has_loc_rib() && identity.is_known())
+        (self.feed.is_some() && !self.loc_rib_families().is_empty() && identity.is_known())
             .then_some(identity)
+    }
+
+    /// The families whose Loc-RIB the session is shown, of the ones the
+    /// instance that feeds it has one of ([`BmpInstance::holds`]).
+    fn loc_rib_families(&self) -> Vec<BmpFamily> {
+        let mut families = self.config.loc_rib_families();
+        families.retain(|family| self.from.holds(*family));
+        families
     }
 
     /// Whether the Loc-RIB is announced on the session as it should be.
@@ -763,7 +771,7 @@ impl TargetHandle {
         identity: LocRibIdentity,
         epoch: u32,
     ) -> bool {
-        let families = self.config.loc_rib_families();
+        let families = self.loc_rib_families();
         if families.is_empty() || self.feed.is_none() {
             return false;
         }
@@ -803,8 +811,8 @@ impl TargetHandle {
         let Some(loc_rib) = self.loc_rib().filter(|l| l.families.contains(&family)) else {
             return;
         };
-        let event = BmpEvent::Route(BmpRoute::loc_rib(loc_rib.up.epoch, prefix, row, time));
-        self.feed(name, event);
+        let route = BmpRoute::loc_rib(loc_rib.up.epoch, family, prefix, row, time);
+        self.feed(name, BmpEvent::Route(route));
     }
 
     /// Start the initial dump of the Adj-RIBs-In on the session that
@@ -967,7 +975,7 @@ impl TargetHandle {
             return;
         }
         // This worker's part ends here; the table does not.
-        let (count, _) = self.received_rows(name, &rib, rows);
+        let (count, _) = self.received_rows(name, &rib, BmpFamily::Ipv4, rows);
         // The session may be gone by now: the queue was full after all.
         if let Some(feed) = &mut self.feed
             && let Some(dump) = &mut feed.adj_in
@@ -978,20 +986,21 @@ impl TargetHandle {
         }
     }
 
-    /// Queue `rows` of a neighbor's Adj-RIB-In, each prefix with the
-    /// paths the neighbor sent for it. Says how many routes that was and
-    /// which prefix was the last.
+    /// Queue `rows` of a neighbor's Adj-RIB-In of `family`, each prefix
+    /// with the paths the neighbor sent for it. Says how many routes
+    /// that was and which prefix was the last.
     fn received_rows<'a>(
         &mut self,
         name: &str,
         rib: &NeighborRib,
+        family: BmpFamily,
         rows: impl Iterator<Item = (IpNet, &'a [BgpRib])>,
     ) -> (usize, Option<IpNet>) {
         let mut count = 0;
         let mut last = None;
         for (prefix, paths) in rows {
             for path in paths {
-                let route = rib.route(prefix, path.remote_id, Some(path), None);
+                let route = rib.route(family, prefix, path.remote_id, Some(path), None);
                 self.feed(name, BmpEvent::Route(route));
                 count += 1;
             }
@@ -1011,7 +1020,7 @@ impl TargetHandle {
         rows: impl Iterator<Item = (IpNet, &'a [BgpRib])>,
         done: bool,
     ) {
-        let (count, last) = self.received_rows(name, &rib, rows);
+        let (count, last) = self.received_rows(name, &rib, family, rows);
         if done {
             self.feed(name, rib.end_of_rib(family));
         }
@@ -1065,7 +1074,7 @@ impl TargetHandle {
             }
             for path in paths {
                 if let Some(rib) = ribs.get(&path.ident) {
-                    let route = rib.route(prefix, path.remote_id, Some(path), None);
+                    let route = rib.route(family, prefix, path.remote_id, Some(path), None);
                     self.feed(name, BmpEvent::Route(route));
                     count += 1;
                 }
@@ -1098,10 +1107,8 @@ impl TargetHandle {
         let mut count = 0;
         let mut last = None;
         for (prefix, row) in rows {
-            self.feed(
-                name,
-                BmpEvent::Route(BmpRoute::loc_rib(epoch, prefix, Some(row), None)),
-            );
+            let route = BmpRoute::loc_rib(epoch, family, prefix, Some(row), None);
+            self.feed(name, BmpEvent::Route(route));
             count += 1;
             last = Some(prefix);
         }

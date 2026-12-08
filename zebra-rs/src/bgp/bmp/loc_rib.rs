@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use bgp_packet::caps::{CapAs4, CapExtendedNextHop, CapMultiProtocol, ExtendedNextHopValue};
-use bgp_packet::{AS_TRANS, Afi, BGP_HEADER_LEN, BgpCap, BgpHeader, BgpType, OpenPacket, Safi};
+use bgp_packet::{AS_TRANS, Afi, BGP_HEADER_LEN, BgpCap, BgpHeader, BgpType, OpenPacket};
 use bmp_packet::{BgpPdu, PeerDown, PeerDownReason, PeerDownTlv, PeerUpTlv, PerPeerHeader};
 use bytes::BytesMut;
 use ipnet::IpNet;
@@ -114,9 +114,10 @@ impl LocRibIdentity {
 
 /// The OPEN of a session that does not exist (RFC 9069 §5.2). A station
 /// reads from it how the Loc-RIB's UPDATEs are encoded: 4-octet AS
-/// numbers, the families monitored, and that an IPv4 route may have an
-/// IPv6 next hop (RFC 8950), as routes learned from neighbors on an
-/// interface do. No ADD-PATH: one path per prefix is reported.
+/// numbers, the families monitored, and that an IPv4 route — unicast or
+/// labeled — may have an IPv6 next hop (RFC 8950), as routes learned
+/// from neighbors on an interface do. No ADD-PATH: one path per prefix
+/// is reported.
 fn fabricated_open(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<BgpPdu> {
     let mut cap = BgpCap {
         as4: Some(CapAs4::new(identity.asn)),
@@ -129,12 +130,14 @@ fn fabricated_open(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<B
             CapMultiProtocol::new(&afi_safi.afi, &afi_safi.safi),
         );
     }
-    if families.contains(&BmpFamily::Ipv4) {
-        cap.extended_nexthop = Some(CapExtendedNextHop::new(vec![ExtendedNextHopValue::new(
-            Afi::Ip,
-            Safi::Unicast,
-            Afi::Ip6,
-        )]));
+    let over_ipv6: Vec<ExtendedNextHopValue> = families
+        .iter()
+        .map(|family| family.afi_safi())
+        .filter(|afi_safi| afi_safi.afi == Afi::Ip)
+        .map(|afi_safi| ExtendedNextHopValue::new(Afi::Ip, afi_safi.safi, Afi::Ip6))
+        .collect();
+    if !over_ipv6.is_empty() {
+        cap.extended_nexthop = Some(CapExtendedNextHop::new(over_ipv6));
     }
     let header = BgpHeader::new(BgpType::Open, BGP_HEADER_LEN + 10);
     let my_as = u16::try_from(identity.asn).unwrap_or(AS_TRANS);
@@ -289,7 +292,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use bgp_packet::{AfiSafi, BgpAttr};
+    use bgp_packet::{AfiSafi, BgpAttr, Safi};
     use ipnet::Ipv4Net;
 
     use crate::bgp::route::BgpRibType;

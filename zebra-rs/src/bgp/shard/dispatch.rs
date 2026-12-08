@@ -1002,8 +1002,8 @@ impl BgpShard {
         );
         rib.from_client = from_client;
         match &nlri {
-            LuNlri::V4(n) => self.adj_in_mut(ident).add_v4lu(n.prefix, rib.clone()),
-            LuNlri::V6(n) => self.adj_in_mut(ident).add_v6lu(n.prefix, rib.clone()),
+            LuNlri::V4(n) => self.adj_in_add_v4lu(ident, n.prefix, &rib),
+            LuNlri::V6(n) => self.adj_in_add_v6lu(ident, n.prefix, &rib),
         };
         rib.nexthop_reachable = nexthop_reachable;
         let (replaced, selected, survivor_nexthops) = match &nlri {
