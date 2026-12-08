@@ -57,6 +57,21 @@ flag of the per-peer header); a Loc-RIB (peer type 3, RFC 9069) has none.
 the path with `_` between the AS numbers, or `empty`; `eor` names the
 family an End-of-RIB closes.
 
+Labeled unicast (SAFI 4, RFC 8277): a message about a labeled route has
+`family=label-v4` or `family=label-v6` before its `announce` / `withdraw`,
+and `label` after an `announce` lists the label of each prefix:
+
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=zero view=pre
+      family=label-v4 announce=10.2.1.0/24 label=3 as_path=65002
+      next_hop=192.168.50.2
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=set view=pre
+      family=label-v4 withdraw=10.2.1.0/24
+  conn=1 type=route_monitoring peer=192.168.50.2 ... view=pre eor=label-v4
+
+The label field of a withdrawn route names no label: it is 0x800000 (RFC
+8277 §2.4) and is not written. Another value is, as `withdraw_label=<hex>`.
+An UPDATE with routes of two families is one the station does not read.
+
 Path identifiers: the UPDATEs of a neighbor are read as that session's
 OPENs say, the two the Peer Up carried. A family has path identifiers
 (RFC 7911) when the neighbor's OPEN offers to send them and the router's
@@ -84,7 +99,11 @@ neighbor of a VRF is its address, `@`, and the peer distinguisher in hex
 one address, and each has tables of its own. So has the Loc-RIB of a VRF
 (`loc_rib@0000fde800000001`), next to the default instance's. A
 path with an identifier is a route of its own, written `prefix#id` in the
-summary. The tables of a connection that closed stay in the file.
+summary. The labeled routes of a RIB are a table of their own, the name
+of the RIB with `/label` after it (`192.168.50.2/pre/label`,
+`loc_rib/label`), in which each route has its `label`: the same prefix
+may be a unicast and a labeled route, and they are two. The tables of a
+connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
 says what the table holds, no more and no less.
 
@@ -290,13 +309,15 @@ def open_fields(pdu, prefix):
     return fields, add_path
 
 
-def nlri(data, version, what, add_path=False):
-    """The routes of an NLRI field, each (prefix, path identifier): length
-    in bits, then the octets; with `add_path` four octets of path
-    identifier come first (RFC 7911 §3), without it the identifier is
-    None."""
+def nlri(data, version, what, add_path=False, labeled=False):
+    """The routes of an NLRI field, each (prefix, path identifier), and
+    the three octets of the label field of each when the routes are
+    `labeled` (RFC 8277 §2.2): length in bits, which counts the label,
+    then the label and the octets of the prefix; with `add_path` four
+    octets of path identifier come first (RFC 7911 §3), without it the
+    identifier is None."""
     size = 4 if version == 4 else 16
-    out = []
+    out, labels = [], []
     while data:
         path_id = None
         if add_path:
@@ -304,21 +325,44 @@ def nlri(data, version, what, add_path=False):
             (path_id,) = struct.unpack("!I", data[:4])
             data = data[4:]
         need(data, 1, what)
-        bits = data[0]
+        bits, data = data[0], data[1:]
+        if labeled:
+            if bits < 24:
+                raise Malformed(f"labeled_length_of_{what}")
+            need(data, 3, what)
+            labels.append(data[:3])
+            bits, data = bits - 24, data[3:]
         octets = (bits + 7) // 8
         if bits > size * 8:
             raise Malformed(f"prefix_length_of_{what}")
-        need(data, 1 + octets, what)
-        raw = data[1 : 1 + octets] + bytes(size - octets)
+        need(data, octets, what)
+        raw = data[:octets] + bytes(size - octets)
         out.append((ipaddress.ip_network((raw, bits), strict=False), path_id))
-        data = data[1 + octets :]
-    return out
+        data = data[octets:]
+    return out, labels
+
+
+# The families the station reads, by AFI and SAFI: the name an End-of-RIB
+# goes by, which is the family's name in the router's configuration.
+FAMILIES = {(1, 1): "ipv4", (2, 1): "ipv6", (1, 4): "label-v4", (2, 4): "label-v6"}
+# What the label field of a withdrawn labeled route says (RFC 8277 §2.4).
+WITHDRAWN_LABEL = bytes([0x80, 0x00, 0x00])
+
+
+def next_hop_text(address):
+    """An address as a feature writes it: an IPv4-mapped one (RFC 4798)
+    with its IPv4 part dotted, whatever the Python."""
+    mapped = getattr(address, "ipv4_mapped", None)
+    return f"::ffff:{mapped}" if mapped is not None else str(address)
 
 
 def update_fields(pdu, add_path=frozenset()):
     """What an UPDATE says, read with 4-octet AS numbers and with path
-    identifiers in the families of `add_path`: (announced, withdrawn,
-    as_path, next_hop, eor)."""
+    identifiers in the families of `add_path`: a dict of `announced`,
+    `withdrawn`, `as_path`, `next_hop`, `eor`, the `family` of its routes
+    (None for an End-of-RIB), the `labels` of the announced routes of a
+    labeled family, and the label fields of the withdrawn ones that are
+    not what RFC 8277 has there (`odd_labels`)."""
     if pdu[18] != 2:
         raise Malformed(f"route_monitoring_pdu_is_type_{pdu[18]}")
     body = pdu[BGP_HEADER:]
@@ -326,12 +370,15 @@ def update_fields(pdu, add_path=frozenset()):
     (wlen,) = struct.unpack("!H", body[:2])
     need(body, 2 + wlen + 2, "update")
     v4_ids = (1, 1) in add_path
-    withdrawn = nlri(body[2 : 2 + wlen], 4, "withdrawn_routes", v4_ids)
+    withdrawn, _ = nlri(body[2 : 2 + wlen], 4, "withdrawn_routes", v4_ids)
     (alen,) = struct.unpack("!H", body[2 + wlen : 4 + wlen])
     need(body, 4 + wlen + alen, "update")
     attrs = body[4 + wlen : 4 + wlen + alen]
-    announced = nlri(body[4 + wlen + alen :], 4, "nlri", v4_ids)
+    announced, _ = nlri(body[4 + wlen + alen :], 4, "nlri", v4_ids)
     as_path, next_hop, eor = None, None, None
+    labels, odd_labels = [], []
+    # The families the UPDATE has routes of.
+    families = {(1, 1)} if withdrawn or announced else set()
     if wlen == 0 and alen == 0 and not announced:
         eor = "ipv4"
     while attrs:
@@ -365,28 +412,45 @@ def update_fields(pdu, add_path=frozenset()):
             afi, safi, nh_len = struct.unpack("!HBB", value[:4])
             need(value, 4 + nh_len + 1, "mp_reach")
             nh = value[4 : 4 + nh_len]
-            if safi != 1 or afi not in (1, 2):
+            if (afi, safi) not in FAMILIES:
                 raise Malformed(f"mp_reach_of_{afi}/{safi}")
             if nh_len in (16, 32):
-                next_hop = ipaddress.IPv6Address(nh[:16])
+                next_hop = next_hop_text(ipaddress.IPv6Address(nh[:16]))
             elif nh_len == 4:
                 next_hop = ipaddress.IPv4Address(nh)
             else:
                 raise Malformed(f"mp_reach_next_hop_of_{nh_len}_octets")
             ids = (afi, safi) in add_path
-            announced += nlri(value[4 + nh_len + 1 :], 4 if afi == 1 else 6, "mp_reach", ids)
+            version = 4 if afi == 1 else 6
+            routes, bound = nlri(value[4 + nh_len + 1 :], version, "mp_reach", ids, safi == 4)
+            announced += routes
+            labels += [(raw[0] << 12) | (raw[1] << 4) | (raw[2] >> 4) for raw in bound]
+            families.add((afi, safi))
         elif code == 15:  # MP_UNREACH_NLRI
             need(value, 3, "mp_unreach")
             afi, safi = struct.unpack("!HB", value[:3])
-            if safi != 1 or afi not in (1, 2):
+            if (afi, safi) not in FAMILIES:
                 raise Malformed(f"mp_unreach_of_{afi}/{safi}")
             ids = (afi, safi) in add_path
-            gone = nlri(value[3:], 4 if afi == 1 else 6, "mp_unreach", ids)
+            gone, unbound = nlri(value[3:], 4 if afi == 1 else 6, "mp_unreach", ids, safi == 4)
+            odd_labels += [raw.hex() for raw in unbound if raw != WITHDRAWN_LABEL]
             if gone:
                 withdrawn += gone
+                families.add((afi, safi))
             elif alen == head + length and not announced:
-                eor = "ipv4" if afi == 1 else "ipv6"
-    return announced, withdrawn, as_path, next_hop, eor
+                eor = FAMILIES[(afi, safi)]
+    if len(families) > 1:
+        raise Malformed("update_of_" + "_and_".join(FAMILIES[f] for f in sorted(families)))
+    return {
+        "announced": announced,
+        "withdrawn": withdrawn,
+        "as_path": as_path,
+        "next_hop": next_hop,
+        "eor": eor,
+        "family": families.pop() if families else None,
+        "labels": labels,
+        "odd_labels": odd_labels,
+    }
 
 
 def route_key(route):
@@ -466,6 +530,18 @@ def table_of(body):
     return f"{peer}/post" if body[1] & 0x40 else f"{peer}/pre"
 
 
+# What follows the name of a RIB in the name of the table of its labeled
+# routes.
+LABELED = "/label"
+
+
+def tables_of(peer):
+    """The names of every table the station may hold of `peer`: its
+    Loc-RIB or its two RIBs, each with the table of its labeled routes."""
+    ribs = [peer] if is_loc_rib(peer) else [f"{peer}/pre", f"{peer}/post"]
+    return ribs + [rib + LABELED for rib in ribs]
+
+
 def negotiated_add_path(sent, received):
     """The families the neighbor's UPDATEs carry path identifiers in: the
     neighbor (whose OPEN was `received`) offers to send them, and the
@@ -478,7 +554,7 @@ def negotiated_add_path(sent, received):
 def describe(typ, body, add_path_of=lambda peer: frozenset()):
     """The words of one message, and what it does to what the station
     keeps: None, ("reset", peer, add_path), ("update", table, announced,
-    withdrawn, as_path, next_hop, eor) or ("stats", peer, words).
+    withdrawn, as_path, next_hop, eor, labels) or ("stats", peer, words).
     `add_path_of` says which families of a peer's UPDATEs carry path
     identifiers."""
     name = TYPES.get(typ, f"unknown_{typ}")
@@ -546,18 +622,32 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
         if extra:
             raise Malformed("octets_after_the_update")
         add_path = add_path_of(peer_of(body))
-        announced, withdrawn, as_path, next_hop, eor = update_fields(pdu, add_path)
+        update = update_fields(pdu, add_path)
+        announced, withdrawn, eor = update["announced"], update["withdrawn"], update["eor"]
+        as_path, next_hop = update["as_path"], update["next_hop"]
+        # A labeled family: named, and a table of its own.
+        labeled = update["family"] is not None and update["family"][1] == 4
+        if labeled:
+            fields.append(f"family={FAMILIES[update['family']]}")
         if announced:
             fields += route_words("announce", announced)
+            if labeled:
+                fields.append("label=" + ",".join(str(label) for label in update["labels"]))
             fields.append(f"as_path={as_path if as_path is not None else 'none'}")
             fields.append(f"next_hop={next_hop if next_hop is not None else 'none'}")
         if withdrawn:
             fields += route_words("withdraw", withdrawn)
+        if update["odd_labels"]:
+            fields.append("withdraw_label=" + ",".join(update["odd_labels"]))
         if eor:
             fields.append(f"eor={eor}")
         if not (announced or withdrawn or eor):
             raise Malformed("update_that_says_nothing")
-        action = ("update", table_of(body), announced, withdrawn, as_path, next_hop, eor)
+        table = table_of(body)
+        if labeled or eor in ("label-v4", "label-v6"):
+            table += LABELED
+        labels = update["labels"] if labeled else None
+        action = ("update", table, announced, withdrawn, as_path, next_hop, eor, labels)
     elif typ == 1:  # Statistics Report
         peer, _flags, rest = per_peer(body)
         fields += peer
@@ -582,7 +672,7 @@ class Station:
         self.log_id = (stat.st_dev, stat.st_ino)
         self.lock = threading.Lock()
         self.conns = {}
-        # (conn, table) -> ({(prefix, path id): (as_path, next_hop)},
+        # (conn, table) -> ({(prefix, path id): (as_path, next_hop, label)},
         #                    {family of an EoR})
         self.tables = {}
         # (conn, peer) -> the families its UPDATEs carry path identifiers in
@@ -655,17 +745,16 @@ class Station:
             self.add_path[(conn_id, peer)] = add_path
             if self.reports.pop((conn_id, peer), None) is not None:
                 self.write_reports()
-            names = [peer] if is_loc_rib(peer) else [f"{peer}/pre", f"{peer}/post"]
-            dropped = [self.tables.pop((conn_id, name), None) for name in names]
+            dropped = [self.tables.pop((conn_id, name), None) for name in tables_of(peer)]
             if all(table is None for table in dropped):
                 return
         else:
-            _, table, announced, withdrawn, as_path, next_hop, eor = action
+            _, table, announced, withdrawn, as_path, next_hop, eor, labels = action
             routes, eors = self.tables.setdefault((conn_id, table), ({}, set()))
             for route in withdrawn:
                 routes.pop(route, None)
-            for route in announced:
-                routes[route] = (as_path, next_hop)
+            for at, route in enumerate(announced):
+                routes[route] = (as_path, next_hop, labels[at] if labels else None)
             if eor:
                 eors.add(eor)
         lines = []
@@ -677,9 +766,11 @@ class Station:
                 f"prefixes={','.join(route_text(r) for r in held) or 'none'}"
             )
             for route in held:
-                as_path, next_hop = routes[route]
+                as_path, next_hop, label = routes[route]
                 prefix, path_id = route
                 ident = "" if path_id is None else f" path_id={path_id}"
+                if label is not None:
+                    ident += f" label={label}"
                 lines.append(f"{head} route={prefix}{ident} as_path={as_path} next_hop={next_hop}")
         self.replace(self.rib_path, lines)
 
