@@ -1,0 +1,273 @@
+@serial
+@bgp_rpki_rtr_vrf
+Feature: An RPKI cache reached through a VRF, from a source address, under TCP-AO
+  As a network operator
+  I want to say how the router reaches an RPKI cache: in which VRF, from
+  which of its addresses, and under which TCP-AO key
+  So that a cache on the management network is spoken to there and
+  nowhere else, and a cache that asks for TCP-AO is spoken to under its
+  key or not at all.
+
+  `rpki cache NAME vrf V` makes the connection in the routing table of
+  VRF V. The VRPs it brings are the daemon's: every VRF validates with
+  them, as with those of any other cache. `source-address A` is the
+  address the connection is made from, and `tcp-ao key-chain K` the key
+  chain whose key it is made under (RFC 5925), as on a BGP neighbor.
+
+  A cache has its session while there is a way to make one: its VRF is
+  in the kernel, and its key chain has a key to use. Until then it waits,
+  and `show rpki cache` says for what. What it sent before stays in use
+  meanwhile, until the Expire interval. A cache with `tcp-ao` is never
+  spoken to without the key.
+
+  A connection the kernel refuses to attempt (no route to the cache, no
+  address to send from) is not a query that failed: nothing went to the
+  cache. It is tried again in five seconds, not after the Retry interval,
+  which is ten minutes until the cache has sent its own. No config file
+  here sets `retry-interval`, so the scenarios that follow such a refusal
+  pass only by the five seconds.
+
+  The caches are tests/scripts/rtr_cache.py on h1. rtr2 is started with a
+  TCP-AO key: its kernel drops what comes from 10.0.10.0/24 without that
+  key, and the cache logs nothing of it.
+
+  Test Topology:
+  ```
+  ┌────────────────────────┐            ┌───────────────────────────────┐
+  │           z1           │            │              h1               │
+  │                        │            │                               │
+  │  VRF mgmt              │            │  rtr1  10.0.10.10:3323        │
+  │   h1  10.0.10.1/24 ────┼────────────┼─ rtr2  10.0.10.10:3324 TCP-AO │
+  │       10.0.10.9/24     │            │  rtr3  [2001:db8:10::10]:3325 │
+  │       2001:db8:10::1/64│            │                               │
+  │                        │            │                               │
+  │  global table: empty   │            │                               │
+  └────────────────────────┘            └───────────────────────────────┘
+  ```
+
+  Config files:
+  - z1-wait.yaml: rtr1 in VRF mgmt, and no VRF mgmt; h1 in the global
+    table.
+  - z1-noroute.yaml: VRF mgmt with h1 in it, h1 without an address.
+  - z1-vrf.yaml: h1 in VRF mgmt with its addresses; rtr1 and rtr3 in the
+    VRF.
+  - z1-global.yaml: z1-vrf.yaml with no `vrf` on rtr1.
+  - z1-source.yaml: z1-vrf.yaml with 10.0.10.9 on h1 and
+    `source-address 10.0.10.9` on rtr1.
+  - z1-ao-nochain.yaml: z1-source.yaml with rtr2 under
+    `tcp-ao key-chain RTR`, and no key chain.
+  - z1-ao-wrong.yaml: the key chain, with a key that is not the cache's.
+  - z1-ao.yaml: the key chain, with the cache's key.
+  - z1-novrf.yaml: z1-ao.yaml with no VRF mgmt.
+  - c1-*.vrps, c2-a.vrps, c3-a.vrps: what the caches serve.
+
+  Scenario: Setup topology and start the caches
+    Given a clean test environment
+    When I create namespace "z1"
+    And I create namespace "h1"
+    And I connect namespace "z1" interface "h1" to namespace "h1" interface "z1"
+    And I add address "10.0.10.10/24" to interface "z1" in namespace "h1"
+    And I add address "2001:db8:10::10/64" to interface "z1" in namespace "h1"
+    And I execute "cp tests/configs/bgp_rpki_rtr_vrf/c1-a.vrps /tmp/bgp_rpki_rtr_vrf.c1.vrps" in namespace "h1"
+    And I execute "cp tests/configs/bgp_rpki_rtr_vrf/c2-a.vrps /tmp/bgp_rpki_rtr_vrf.c2.vrps" in namespace "h1"
+    And I execute "cp tests/configs/bgp_rpki_rtr_vrf/c3-a.vrps /tmp/bgp_rpki_rtr_vrf.c3.vrps" in namespace "h1"
+    And I spawn "timeout 900 python3 tests/scripts/rtr_cache.py 10.0.10.10 3323 /tmp/bgp_rpki_rtr_vrf.c1.vrps /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1"
+    And I spawn "timeout 900 python3 tests/scripts/rtr_cache.py 10.0.10.10 3324 /tmp/bgp_rpki_rtr_vrf.c2.vrps /tmp/bgp_rpki_rtr_vrf.c2.log tcp-ao=10.0.10.0/24,6,5,rtr-ao-secret" in namespace "h1"
+    And I spawn "timeout 900 python3 tests/scripts/rtr_cache.py 2001:db8:10::10 3325 /tmp/bgp_rpki_rtr_vrf.c3.vrps /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1"
+    And I start zebra-rs in namespace "z1"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "state session=7 serial=1 vrps=2"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "state session=9 serial=1 vrps=1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should eventually contain "state session=11 serial=1 vrps=1"
+
+  # The cache answers through the global table, where h1 is. The router
+  # is told to reach it in VRF mgmt, which does not exist: it waits for
+  # the VRF, and does not take the way there is.
+  Scenario: A cache in a VRF that is not there is not spoken to
+    Given the test topology exists
+    When I apply config "z1-wait.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: idle (vrf mgmt not ready)"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "VRF: mgmt"
+    And show command "show rpki" in namespace "z1" should contain "rtr1: 0, idle (vrf mgmt not ready)"
+    And command "ping -c 1 -W 2 10.0.10.10" in namespace "z1" should eventually contain "1 received"
+    And I wait 3 seconds
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should not contain "open"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "Connections: 0, Reset Queries: 0, Serial Queries: 0"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "Failures: 0, flushes: 0"
+
+  # The VRF is made, and h1 put in it without an address: the session
+  # starts, and the kernel has no route to the cache. Nothing is sent, so
+  # this is not counted against the cache's Retry interval.
+  Scenario: With no route to the cache in its VRF the connection is not attempted
+    Given the test topology exists
+    When I apply config "z1-noroute.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr1" in namespace "z1" should eventually contain "connect failed: Network is unreachable"
+    And show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: retry"
+    And command "ip -d link show mgmt" in namespace "z1" should eventually contain "vrf table"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should not contain "open"
+
+  # The address is configured. Nothing tells the RPKI task of it: the
+  # connection is there because it is tried again every five seconds. The
+  # global table has no route to the cache now, so the VRF's is the one
+  # the connection takes.
+  Scenario: The cache is reached through its VRF as soon as there is a route
+    Given the test topology exists
+    When I apply config "z1-vrf.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: synced"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "Address: 10.0.10.10, port 3323"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "VRF: mgmt"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "Session ID: 7, serial: 1"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "VRPs: 2 (IPv4 2, IPv6 0)"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "Connections: 1, Reset Queries: 1, Serial Queries: 0"
+    And show command "show rpki cache rtr1" in namespace "z1" should not contain "Source address"
+    And show command "show rpki cache rtr1" in namespace "z1" should not contain "TCP-AO"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=1 open from=10.0.10.1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=1 recv v1 reset_query"
+    And command "ip route show vrf mgmt" in namespace "z1" should eventually contain "10.0.10.0/24 dev h1"
+    And command "ip route show" in namespace "z1" should not contain "10.0.10."
+    And show command "show rpki table" in namespace "z1" should contain "10.1.0.0/24"
+    And show command "show rpki table" in namespace "z1" should contain "10.1.1.0/24"
+
+  # The IPv6 cache of the same VRF. Its first attempt can fall into
+  # duplicate address detection, which leaves the kernel no address to
+  # send from: that, too, is tried again in five seconds.
+  Scenario: A cache at an IPv6 address is reached through the VRF
+    Given the test topology exists
+    Then show command "show rpki cache rtr3" in namespace "z1" should eventually contain "State: synced"
+    And show command "show rpki cache rtr3" in namespace "z1" should contain "Address: 2001:db8:10::10, port 3325"
+    And show command "show rpki cache rtr3" in namespace "z1" should contain "VRF: mgmt"
+    And show command "show rpki cache rtr3" in namespace "z1" should contain "Session ID: 11, serial: 1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should eventually contain "conn=1 open from=2001:db8:10::1"
+    And show command "show rpki table" in namespace "z1" should contain "2001:db8:3::/48"
+    And show command "show rpki" in namespace "z1" should contain "VRPs: 3 (IPv4 2, IPv6 1)"
+
+  # The same address without `vrf` is a cache of the global table, and
+  # another cache: the session starts over there, where no route leads to
+  # it. What the cache of the VRF sent stays in use meanwhile. Back in the
+  # VRF the cache is asked for everything.
+  Scenario: Without vrf the cache is looked for in the global table
+    Given the test topology exists
+    When I apply config "z1-global.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr1" in namespace "z1" should eventually contain "connect failed: Network is unreachable"
+    And show command "show rpki cache rtr1" in namespace "z1" should not contain "VRF:"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=1 closed"
+    And show command "show rpki table" in namespace "z1" should contain "10.1.0.0/24"
+    And show command "show rpki cache rtr3" in namespace "z1" should contain "State: synced"
+    When I apply config "z1-vrf.yaml" to namespace "z1"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=2 open from=10.0.10.1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=2 recv v1 reset_query"
+    And show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: synced"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should not contain "conn=2"
+
+  # Another source address is another way to the same cache: a new
+  # connection, from that address, which asks for what changed since the
+  # serial the router holds.
+  Scenario: The connection is made from the source address
+    Given the test topology exists
+    When I apply config "z1-source.yaml" to namespace "z1"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 open from=10.0.10.9"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 recv v1 serial_query session=7 serial=1"
+    And show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: synced"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "Source address: 10.0.10.9"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "Reset Queries: 2, Serial Queries: 1"
+    And show command "show rpki table" in namespace "z1" should contain "10.1.0.0/24"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should not contain "conn=2"
+
+  # rtr2 is configured under a key chain that does not exist. The router
+  # has no key, and the cache is not spoken to.
+  Scenario: A cache under TCP-AO waits for a key of its key chain
+    Given the test topology exists
+    When I apply config "z1-ao-nochain.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: idle (key-chain RTR has no usable key)"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "TCP-AO: key-chain RTR, no usable key"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "Connections: 0, Reset Queries: 0, Serial Queries: 0"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "State: synced"
+
+  # The chain is made with a key that is not the cache's: the connection
+  # is attempted under it, and the cache's kernel drops it. The cache
+  # hears nothing.
+  Scenario: A cache under TCP-AO does not hear another key
+    Given the test topology exists
+    When I apply config "z1-ao-wrong.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: connecting"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "TCP-AO: key-chain RTR, send-id 5, recv-id 6"
+    And show command "show rpki cache rtr2" in namespace "z1" should not contain "not-the-secret"
+    And I wait 5 seconds
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "State: connecting"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should not contain "open"
+
+  # The key of the chain is changed to the cache's. The attempt under the
+  # old key is given up and one is made under the new key at once: left
+  # alone it would end after thirty seconds, and the next would come
+  # after the Retry interval.
+  Scenario: A changed key makes the connection again at once
+    Given the test topology exists
+    When I apply config "z1-ao.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: synced"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "VRF: mgmt"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "Source address: 10.0.10.9"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "TCP-AO: key-chain RTR, send-id 5, recv-id 6"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "Session ID: 9, serial: 1"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "Failures: 0, flushes: 0"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=1 open from=10.0.10.9"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=1 recv v1 reset_query"
+    And show command "show rpki table" in namespace "z1" should contain "10.2.0.0/24"
+    And show command "show rpki" in namespace "z1" should contain "VRPs: 4 (IPv4 3, IPv6 1)"
+    And show command "show running-config" in namespace "z1" should contain "key-chain RTR;"
+
+  # The chain is deleted: the session ends, and the cache is not spoken
+  # to without the key. Its VRPs stay. With the chain back the router
+  # asks for what changed since.
+  Scenario: Without its key chain a cache keeps its VRPs and has no session
+    Given the test topology exists
+    When I apply config "z1-ao-nochain.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: idle (key-chain RTR has no usable key)"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=1 closed"
+    And show command "show rpki table" in namespace "z1" should contain "10.2.0.0/24"
+    And show command "show rpki cache rtr2" in namespace "z1" should contain "Session ID: 9, serial: 1"
+    When I apply config "z1-ao.yaml" to namespace "z1"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=2 recv v1 serial_query session=9 serial=1"
+    And show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: synced"
+
+  # The VRF is deleted, and h1 is in the global table again, through
+  # which the caches answer. The caches are still configured in the VRF:
+  # they wait for it, and what they sent stays in use. The router closes
+  # its connections; the caches do not see it, since a connection made in
+  # a VRF has no way out once the VRF's device is gone.
+  Scenario: When the VRF is deleted its caches wait and their VRPs stay
+    Given the test topology exists
+    When I apply config "z1-novrf.yaml" to namespace "z1"
+    Then show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: idle (vrf mgmt not ready)"
+    And show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: idle (vrf mgmt not ready)"
+    And show command "show rpki cache rtr3" in namespace "z1" should eventually contain "State: idle (vrf mgmt not ready)"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "Session ID: 7, serial: 1"
+    And show command "show rpki" in namespace "z1" should contain "VRPs: 4 (IPv4 3, IPv6 1)"
+    And command "ping -c 1 -W 2 10.0.10.10" in namespace "z1" should eventually contain "1 received"
+    And I wait 3 seconds
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should not contain "conn=4"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should not contain "conn=2"
+
+  # rtr1 has a new VRP while the router is away. With the VRF back each
+  # cache is asked for what changed since the serial the router holds,
+  # and rtr1 answers with the one VRP.
+  Scenario: When the VRF is back its caches are asked for what changed
+    Given the test topology exists
+    When I execute "cp tests/configs/bgp_rpki_rtr_vrf/c1-b.vrps /tmp/bgp_rpki_rtr_vrf.c1.vrps" in namespace "h1"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "state session=7 serial=2 vrps=3"
+    When I apply config "z1-ao.yaml" to namespace "z1"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=4 recv v1 serial_query session=7 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=4 send v1 cache_response session=7 announce=1 withdraw=0 serial=2"
+    And show command "show rpki cache rtr1" in namespace "z1" should eventually contain "Session ID: 7, serial: 2"
+    And show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: synced"
+    And show command "show rpki cache rtr3" in namespace "z1" should eventually contain "State: synced"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=3 recv v1 serial_query session=9 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should eventually contain "conn=2 recv v1 serial_query session=11 serial=1"
+    And show command "show rpki table" in namespace "z1" should contain "10.1.2.0/24"
+    And show command "show rpki" in namespace "z1" should contain "VRPs: 5 (IPv4 4, IPv6 1)"
+
+  Scenario: Teardown topology
+    Given the test topology exists
+    When I execute "rm -f /tmp/bgp_rpki_rtr_vrf.c1.vrps /tmp/bgp_rpki_rtr_vrf.c2.vrps /tmp/bgp_rpki_rtr_vrf.c3.vrps" in namespace "h1"
+    And I stop zebra-rs in namespace "z1"
+    And I delete namespace "z1"
+    And I delete namespace "h1"
+    Then the test environment should be clean

@@ -1,0 +1,5 @@
+# rtr1: two VRPs, under Session ID 7.
+session 7
+timers 1800 30 3600
+10.1.0.0/24 24 65001
+10.1.1.0/24 24 65001

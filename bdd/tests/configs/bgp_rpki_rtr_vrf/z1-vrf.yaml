@@ -1,0 +1,26 @@
+# h1 is in VRF mgmt with its addresses. Two caches are reached through
+# the VRF: rtr1 at an IPv4 address and rtr3 at an IPv6 one.
+vrf:
+- name: mgmt
+interface:
+- if-name: h1
+  vrf: mgmt
+  ipv4:
+    address:
+    - 10.0.10.1/24
+  ipv6:
+    address:
+    - 2001:db8:10::1/64
+rpki:
+  cache:
+  - name: rtr1
+    address: 10.0.10.10
+    port: 3323
+    vrf: mgmt
+  - name: rtr3
+    address: 2001:db8:10::10
+    port: 3325
+    vrf: mgmt
+  tracing:
+    session: null
+    packet: null

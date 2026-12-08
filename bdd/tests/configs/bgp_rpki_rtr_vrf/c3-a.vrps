@@ -1,0 +1,4 @@
+# rtr3, the cache at an IPv6 address: Session ID 11.
+session 11
+timers 1800 30 3600
+2001:db8:3::/48 48 65003

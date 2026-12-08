@@ -1,0 +1,24 @@
+# The cache is in VRF mgmt, and there is no VRF mgmt: h1 is an interface
+# of the global table, through which the cache answers a ping. The
+# router is not to speak to it there.
+#
+# No `retry-interval` in any of these files: until a cache has sent its
+# own, the Retry interval is the ten minutes of RFC 8210, and no scenario
+# waits for it.
+interface:
+- if-name: h1
+  ipv4:
+    address:
+    - 10.0.10.1/24
+  ipv6:
+    address:
+    - 2001:db8:10::1/64
+rpki:
+  cache:
+  - name: rtr1
+    address: 10.0.10.10
+    port: 3323
+    vrf: mgmt
+  tracing:
+    session: null
+    packet: null
