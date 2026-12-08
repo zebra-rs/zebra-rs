@@ -260,7 +260,7 @@ ordering.
 | MAC → remote endpoint (VTEP, PE+label, SID, ES group) | An L2 FIB entry points at exactly one interface (`vpp/src/vnet/l2/l2_fib.h:150`) | Creates one tunnel interface per (remote, bridge domain) on first use, puts it in the bridge domain, points MACs at it, and deletes it when the last user goes. |
 | BUM replication slot per (bridge domain, remote) | Flood-list membership of the bridge domain | The same tunnel interface, joined with a split-horizon group. The contract's veth plumbing has no VPP equivalent and is not emulated. |
 | SRv6 segment list on a nexthop | An SR policy (with a binding SID) plus one steering entry per prefix | One policy per distinct segment list, one steering entry per route. |
-| L3 `SetPort` derives connected routes from kernel addresses | VPP derives them from addresses configured on its own interface | Reads the tap's kernel addresses and sets them on the VPP interface, after binding the VRF table — VPP refuses a table change on an interface that has addresses. |
+| L3 `SetPort` derives connected routes from kernel addresses | VPP derives them from addresses configured on its own interface | linux-nl has copied the tap's addresses to the VPP interface already (D4). The layer binds the VRF table. VPP refuses a table change on an interface that has addresses, so it takes them off, binds, and puts them back. |
 | Replace-style lists (`L2Domain.members`, ES ports, `EsNhg`) | Incremental add/remove calls | Diffs against what it last programmed. |
 | VRF = Linux table id; bridge domain = small integer | Table id is any u32 but must be created first, per address family; bridge-domain id is 1 … 2²⁴−1 | Uses the same numbers and creates tables on demand. |
 
@@ -645,22 +645,33 @@ the translation is C behind a plain-C bridge header (§4.3). This keeps VPP
 headers out of C++ and leaves room to front the same translation with a
 `.api` file.
 
-**D4 — linux-cp always; the plugin becomes the only writer of VPP L3 state.**
-Start with stock linux-cp plus linux-nl as a zero-code baseline (Phase 0).
-From Phase 1 the plugin programs addresses, VRF binding, routes and
-neighbours itself, which is what cradle does on `SetPort`. It allocates its
-own FIB source ranked above `lcp-rt` and below interface routes. Two reasons
-not to leave linux-nl in charge of routes:
+**D4 — linux-cp always; linux-nl stays, without its routes; the plugin is
+the only writer of routes.** Start with stock linux-cp plus linux-nl as a
+zero-code baseline (Phase 0). From Phase 2 VPP runs with
+`linux-nl { no-route-sync }`, a switch added to linux-nl in the private
+branch (§8.3). Decided 2026-12-08, after the Phase 0 experiment (§9.1):
 
-- Its sources outrank the plain API source, and it understands no encap other
-  than MPLS. The kernel copy of an SRv6 or VXLAN route would be mirrored
-  without its encap *(inferred)* and would win.
-- It mirrors addresses as soon as they appear, while VPP refuses to move an
-  interface into a VRF once it has addresses.
+- **linux-nl** goes on mirroring from the kernel what zebra-rs does to a
+  tap: link state, MTU, addresses, neighbours, VLAN sub-interfaces. Without
+  it none of that reaches VPP, and the plugin would have to redo it.
+- **The plugin** programs VRF binding, nexthops, routes and the neighbours
+  zebra-rs sends. Its routes go in under its own FIB source, and no other
+  route comes from the control plane.
 
-Reading kernel addresses from inside VPP has to happen in the taps' network
-namespace, as linux-nl does. Whether linux-nl is unloaded entirely or kept
-for VLAN sub-interfaces and link state is open (§11).
+Why linux-nl is not left in charge of routes: its sources outrank the plain
+API source, and it understands no encap other than MPLS. The kernel copy of
+an SRv6 or VXLAN route would be mirrored without its encap *(inferred)* and
+would win. Every route would also be programmed twice, once from the kernel
+and once from the tee.
+
+What keeping it costs: linux-nl mirrors addresses as soon as they appear,
+while VPP refuses to move an interface into a VRF once it has addresses. So
+when a port goes into a VRF the plugin has to take the addresses off the VPP
+interface, bind the table and put them back *(not built yet; Phase 2)*.
+
+Considered and not taken: unloading linux-nl, with the plugin doing on
+`SetPort` everything zebra-rs does to an interface through netlink; and
+keeping it unchanged, with the plugin's FIB source outranking `lcp-rt`.
 
 **D5 — New forwarding features go into a separate C plugin** with its own
 `.api`, not into the gRPC plugin. They can then be tested with VPP's own
@@ -805,6 +816,10 @@ All carried in the private branch (D7):
 
 - The `cradle` plugin (§4).
 - `__clib_export` markers on the `libvnet` functions it calls.
+- `linux-nl { no-route-sync }` (D4), in `lcp_nl.c` alone: linux-nl does not
+  join the route groups of its notification socket, does not dump routes
+  when it resynchronizes, and hands no route to its clients. Everything
+  else is mirrored as before. It is a startup option only.
 - The forwarding plugin of §5.3.
 
 ---
@@ -815,7 +830,7 @@ All carried in the private branch (D7):
 |---|---|---|---|
 | 0 — Baseline | Stock VPP with linux-cp and linux-nl; zebra-rs unmodified, installing in the kernel. A lab recipe and a BDD harness that runs one VPP per network namespace. | lab, bdd | OSPF, IS-IS and BGP sessions come up over the taps; pings forward through VPP. |
 | 1 — Plugin skeleton | Private branch off master; CMake with C++ and dependency detection; config stanza; grpc++ server on the path socket with mode and group applied; the queue, `eventfd` and process node of §4.2; `GetStats`; clean shutdown. zebra-rs external-engine mode. | vpp, zebra-rs | zebra-rs connects, probes and reconnects across VPP restarts; VPP runs under load with the server idle and busy with no forwarding impact; clean exit; the socket is not reachable by a user outside VPP's group. |
-| 2 — L3 spine | `SetPort`/`DelPort` with the LCP map, VRF binding and address derivation; nexthops, groups, IPv4/IPv6 routes, neighbours; `Dump`; own FIB source; new-session flush. | vpp | The L3 scenarios pass; time to load 1M routes and main-loop latency during the load are measured against targets. |
+| 2 — L3 spine | `SetPort`/`DelPort` with the LCP map and VRF binding around the addresses linux-nl mirrors (D4); nexthops, groups, IPv4/IPv6 routes, neighbours; `Dump`; own FIB source; new-session flush. VPP runs with `linux-nl { no-route-sync }`. | vpp | The L3 scenarios pass; time to load 1M routes and main-loop latency during the load are measured against targets. |
 | 2b — Tee throughput | §8.2 second item, `GetCapabilities`, resync markers. | zebra-rs, proto, vpp | The RIB loop no longer waits on the engine; a zebra-rs restart does not drop traffic. |
 | 3 — MPLS and SRv6 L3 | ILM, label imposition, TTL modes; local SIDs; SRv6 encap through policy and steering. | vpp | L3VPN over MPLS and over SRv6 scenarios pass. |
 | 4 — L2 and single-homed EVPN | Bridge domains, tunnel-per-remote lifecycle, FDB, `WatchFdb`, VNI and VTEP, symmetric IRB, VPWS. | vpp | EVPN-VXLAN, single-homed EVPN-MPLS and VPWS scenarios pass. |
@@ -868,7 +883,8 @@ README has the commands and the observations in full; the regression is the
   interface reaches its tap through `lcp-sync` and `lcp-auto-subint`. This
   answers the experiment of §11, question 4.
 - **linux-nl is all or nothing.** It has no switch for one kind of object:
-  links, addresses, neighbours and routes are mirrored together.
+  links, addresses, neighbours and routes are mirrored together. (It has
+  one for routes now, in the private branch: §9.2.)
 - **A VPP that runs as root raises the hugepage count of the host** for its
   buffers and leaves it raised. `buffers { page-size default }` avoids it,
   and a lab or a BDD run needs it.
@@ -900,6 +916,42 @@ core with the threads of grpc++ and is descheduled between two calls. That
 is D2 working as designed, and it is the main thread's latency, not the
 workers'; if it matters, the gRPC threads get a core of their own.
 
+### 9.2 linux-nl without its routes
+
+Run on 2026-12-08 in the lab of Phase 0 (`bdd/vpp-lab/`, whose README has
+the commands), VPP master with the `no-route-sync` change of §8.3, a debug
+build. Router r1, with and without the option:
+
+| | default | `linux-nl { no-route-sync }` |
+|---|---|---|
+| Addresses of the taps on the VPP interfaces | yes | yes |
+| Neighbour `10.0.12.2` in VPP | yes | yes |
+| A VLAN device made in Linux becomes a sub-interface | yes | yes |
+| IS-IS and OSPF adjacencies | up | up |
+| Kernel routes of zebra-rs | installed | installed |
+| The same routes in VPP's FIB | `lcp-rt-dynamic` | none |
+| iBGP between the loopbacks | Established | Connect |
+| Host to host through both VPPs | forwards | does not |
+
+- **The switch does what D4 asks of it**, and nothing else changes: what
+  zebra-rs does to a tap still reaches VPP.
+- **With the routes gone and nobody else writing them, only what is on a
+  link works.** VPP drops a packet for one of its own addresses when it has
+  no route to the source (`ip4-local`, "ip4 source lookup miss"), so the
+  BGP session between the loopbacks does not come up although the kernels
+  of both routers have the IGP route. This is where Phase 2 starts: the IGP
+  routes have to arrive through the tee before anything beyond a link
+  works.
+- **A resynchronization leaves routes out too.** Forced by overflowing a
+  64 KB notification socket with 6,000 neighbours: by default linux-nl
+  dumps links, addresses, neighbours and routes; with the option the first
+  three, and all 6,000 neighbours are in VPP afterwards.
+
+Not done: VPP's own test suite has no test for the option (the host has no
+VPP test environment), and no BDD feature starts VPP with it yet; that
+comes with Phase 2, whose features need the private VPP anyway. No full
+table was put in the kernel to measure what the option saves.
+
 ---
 
 ## 10. Risks
@@ -925,10 +977,15 @@ workers'; if it matters, the gRPC threads get a core of their own.
   depends on the plugin's create-then-rename step (D9). Phase 1 tests it.
 - **linux-cp is marked experimental** and its startup options do not work
   with the YAML config. Mitigation: create pairs from the plugin; Phase 0
-  exists to find problems early.
+  exists to find problems early. `no-route-sync` (D4) is such a startup
+  option, as the plugin's own stanza is: VPP has to be started from a
+  `startup.conf`.
+- **The private change to linux-nl** has to follow VPP master. It is in one
+  file and leaves the body of the synchronization macro alone, to keep
+  that cheap.
 - **FIB source priorities.** SR steering and `lcp-rt` share priority 0x10;
-  which wins on the same prefix is untested. Mitigation: D4, and a Phase 3
-  test.
+  which wins on the same prefix is untested. Mitigation: D4 — with
+  `no-route-sync` linux-nl installs no route — and a Phase 3 test.
 - **The synchronous tee** makes full-table convergence slow until Phase 2b.
 - **Tunnel-interface scale** for large EVPN fabrics is unmeasured.
 - **Licensing.** Carried privately (D7), so upstream licensing does not
@@ -946,7 +1003,8 @@ workers'; if it matters, the gRPC threads get a core of their own.
 ## 11. Open questions
 
 Settled on 2026-12-07 and recorded in §7: carried privately (D7), target
-master (D8), path socket (D9).
+master (D8), path socket (D9). Settled on 2026-12-08: linux-nl stays, with
+its route mirroring off (D4, question 4 below).
 
 Still open:
 
@@ -958,23 +1016,8 @@ Still open:
    it, the contract can shed its eBPF-shaped parts.
 3. **Is punt-based BFD with slow timers acceptable at first**, leaving
    delegated sessions for Phase 6?
-4. **linux-nl end state:** unloaded, or kept for VLAN sub-interfaces and link
-   state with route mirroring disabled? The Phase 0 experiment (§9.1): without
-   it, Linux-created VLAN devices, admin state and addresses do not reach VPP
-   at all, and it cannot be told to leave routes alone. So the choice is
-   between three things:
-   - *Unload it*, and have the plugin do on `SetPort` everything zebra-rs
-     does to an interface today through netlink: state, addresses, MTU, VLAN
-     sub-interfaces. zebra-rs must then stop configuring the tap itself, or
-     the plugin must read the tap as linux-nl does.
-   - *Keep it as it is*, and let the plugin's FIB source outrank `lcp-rt`
-     (D4). Every route is then programmed twice, once from the kernel and
-     once from the tee.
-   - *Keep it with a switch that turns its route mirroring off*, a small
-     change to linux-nl carried with the plugin. Links, addresses, VLAN
-     devices and neighbours keep coming from the kernel, routes come from
-     the tee only. This is the least work and the recommendation; it is not
-     decided.
+4. **linux-nl end state:** settled, D4. Kept, with a switch that turns its
+   route mirroring off (§8.3, §9.2).
 
 ---
 
