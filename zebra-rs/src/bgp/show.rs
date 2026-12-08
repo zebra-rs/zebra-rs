@@ -256,8 +256,9 @@ fn summary_state(peer: &Peer) -> &'static str {
     } else if peer.config.shutdown {
         // FRR's word for `neighbor X shutdown`; also 12 characters.
         "Idle (Admin)"
-    } else if peer.vrf_gone {
-        // The neighbor's VRF was deleted; 12 characters as well.
+    } else if peer.no_vrf {
+        // The VRF of the neighbor's instance is not there: deleted, or
+        // not created yet. 12 characters as well.
         "Idle (NoVrf)"
     } else {
         peer.state.to_str()
@@ -7375,14 +7376,14 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
         assert!(idle.get("maximum_prefix_overflow").is_none());
     }
 
-    /// A peer whose VRF was deleted reads `Idle (NoVrf)` in the text
+    /// A peer whose VRF is not there reads `Idle (NoVrf)` in the text
     /// summary, without moving the columns after it, and in the JSON's
     /// `session_state`.
     #[test]
     fn summary_shows_a_peer_whose_vrf_is_gone() {
         let mut peers = PeerMap::new();
         let mut gone = make_peer("10.0.0.1".parse().unwrap());
-        gone.vrf_gone = true;
+        gone.no_vrf = true;
         peers.insert("10.0.0.1".parse().unwrap(), gone);
         let idle: IpAddr = "10.0.0.2".parse().unwrap();
         peers.insert(idle, make_peer(idle));

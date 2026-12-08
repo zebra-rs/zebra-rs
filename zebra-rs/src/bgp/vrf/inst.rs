@@ -112,11 +112,18 @@ pub struct BgpVrf {
     /// was full; the event loop runs them before its next message. The
     /// per-VRF mirror of the global `Bgp::pending_stops`.
     pub pending_stops: std::collections::BTreeSet<usize>,
-    /// The kernel VRF this task runs in is being deleted, or is gone
-    /// ([`Self::vrf_going`]). Its peers rest in Idle, a peer added from
-    /// here on as well, and it has no listener. The task is spawned
-    /// again when the VRF is back.
-    pub vrf_gone: bool,
+    /// The kernel VRF this task is configured for is not there. It was
+    /// not created yet (the task was spawned with a context that is not
+    /// bound to a VRF device), it is being deleted, or it is gone
+    /// ([`Self::vrf_going`]).
+    ///
+    /// An instance without its VRF runs no session. Its peers rest in
+    /// Idle, a peer added later as well, and it has no listener: it
+    /// would otherwise dial its neighbors through the default table,
+    /// and take the connections the global listener hands it. The task
+    /// is spawned again, on the VRF's device, when the VRF is there
+    /// (`RibRx::VrfAdd`).
+    pub no_vrf: bool,
     /// BMP: this VRF's side of the targets it reports to (`bmp target
     /// <target>` under the VRF). The targets are the default instance's;
     /// the handles here follow them, told what to follow over
@@ -926,6 +933,9 @@ impl BgpVrf {
         let policy_chan = crate::policy::PolicyRxChannel::new();
         let (bfd_notifier, bfd_event_rx) = mpsc::unbounded_channel();
         let (accept_tx, accept_rx) = mpsc::unbounded_channel();
+        // A context that is not bound to a VRF device is the one a task
+        // is given while its kernel VRF does not exist.
+        let no_vrf = !ctx.is_vrf_bound();
         let vrf = Self {
             name,
             ctx,
@@ -948,7 +958,7 @@ impl BgpVrf {
             tx,
             rx,
             pending_stops: std::collections::BTreeSet::new(),
-            vrf_gone: false,
+            no_vrf,
             // A placeholder: `spawn_bgp_vrf` says how the VRF is named.
             bmp: crate::bgp::bmp::Bmp::of_a_vrf("", None),
             ptx,
@@ -2352,7 +2362,7 @@ impl BgpVrf {
     /// its exports with them) comes after, so that a large table does
     /// not keep the RIB waiting.
     ///
-    /// From here on the peers rest in Idle ([`Peer::vrf_gone`]). Nothing
+    /// From here on the peers rest in Idle ([`Peer::no_vrf`]). Nothing
     /// dials through a device that is gone, and a connection the
     /// neighbor opens is dropped: the global listener takes it once the
     /// link is in the default table, and hands it to this task. The
@@ -2363,18 +2373,18 @@ impl BgpVrf {
     /// the VRF is back (`RibRx::VrfAdd`) it is spawned again on the new
     /// device, with new peers.
     ///
-    /// [`Peer::vrf_gone`]: super::super::peer::Peer::vrf_gone
+    /// [`Peer::no_vrf`]: super::super::peer::Peer::no_vrf
     pub(crate) async fn vrf_going(&mut self, hold: crate::rib::api::VrfHold) {
         use super::super::peer::{Event, PeerDownReason};
 
-        self.vrf_gone = true;
+        self.no_vrf = true;
         let mut closing = std::mem::take(&mut self.listen_tasks);
         self.listen_fd_v4 = None;
         self.listen_fd_v6 = None;
         let idents = self.peers.idents();
         for &ident in &idents {
             if let Some(peer) = self.peers.get_mut_by_idx(ident) {
-                peer.vrf_gone = true;
+                peer.no_vrf = true;
                 peer.down_reason = Some(PeerDownReason::VrfDeleted);
                 closing.extend(peer.take_conn_tasks());
             }
@@ -5015,12 +5025,12 @@ mod tests {
             "the hold was let go with the listener still open"
         );
 
-        assert!(vrf.vrf_gone);
+        assert!(vrf.no_vrf);
         assert!(vrf.listen_tasks.is_empty());
         assert_eq!((vrf.listen_fd_v4, vrf.listen_fd_v6), (None, None));
         let peer = vrf.peers.get(&a).unwrap();
         assert_eq!(peer.state, State::Idle);
-        assert!(peer.vrf_gone);
+        assert!(peer.no_vrf);
         assert!(!peer.is_dialable());
         assert!(
             peer.timer.idle_hold_timer.is_none(),
@@ -5063,9 +5073,67 @@ mod tests {
         let b: std::net::IpAddr = "192.0.2.2".parse().unwrap();
         add_neighbor(&mut vrf, b);
         let peer = vrf.peers.get(&b).expect("peer added while the VRF is away");
-        assert!(peer.vrf_gone);
+        assert!(peer.no_vrf);
         assert!(!peer.active, "not started");
         assert!(peer.timer.idle_hold_timer.is_none());
+    }
+
+    /// A task for the tests of an instance whose VRF does not exist: it
+    /// is given the context a VRF's task is started with then, which is
+    /// bound to no device.
+    fn vrf_without_its_vrf(name: &str) -> (BgpVrf, BgpVrfInbox) {
+        let (global_tx, global_rx) = unbounded_channel::<BgpGlobalMsg>();
+        Box::leak(Box::new(global_rx));
+        let (_rib_tx, rib_rx) = mpsc::unbounded_channel();
+        BgpVrf::new(
+            name.to_string(),
+            ProtoContext::default_table_no_rib(),
+            Ipv4Addr::UNSPECIFIED,
+            65000,
+            /* label */ 16,
+            global_tx,
+            rib_rx,
+        )
+    }
+
+    /// An instance without its VRF runs no session. A task started
+    /// while the VRF does not exist is at rest from the start: its
+    /// neighbors are not dialed, and a connection one of them opens
+    /// (the link is in the default table, and the global listener hands
+    /// it over) is dropped. A task started in the VRF runs its
+    /// neighbors.
+    #[tokio::test]
+    async fn an_instance_without_its_vrf_runs_no_session() {
+        use crate::bgp::peer::{Event, State};
+
+        let a: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+
+        let (mut vrf, _inbox) = vrf_without_its_vrf("vrf-absent");
+        assert!(vrf.no_vrf);
+        add_neighbor(&mut vrf, a);
+        let peer = vrf.peers.get(&a).expect("the neighbor is configured");
+        let ident = peer.ident;
+        assert!(peer.no_vrf);
+        assert!(!peer.is_dialable());
+        assert!(!peer.active, "not started");
+        assert!(peer.timer.idle_hold_timer.is_none());
+
+        vrf.process_msg(Message::Event(ident, Event::Start));
+        let peer = vrf.peers.get(&a).unwrap();
+        assert_eq!(peer.state, State::Idle);
+        assert!(peer.task.connect.is_none(), "no dial");
+
+        let mut theirs = connection_from(&mut vrf, a).await;
+        assert!(closed(&mut theirs), "the neighbor's connection is dropped");
+        assert_eq!(vrf.peers.get(&a).unwrap().state, State::Idle);
+
+        let (mut vrf, _inbox) = vrf_for_going("vrf-there");
+        assert!(!vrf.no_vrf);
+        add_neighbor(&mut vrf, a);
+        let peer = vrf.peers.get(&a).unwrap();
+        assert!(!peer.no_vrf);
+        assert!(peer.is_dialable());
+        assert!(peer.active, "started");
     }
 
     /// The event loop takes the message, and goes on to the next.
@@ -5078,7 +5146,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), vrf.event_loop())
             .await
             .expect("event_loop returns after Shutdown");
-        assert!(vrf.vrf_gone);
+        assert!(vrf.no_vrf);
         assert!(released.is_released());
     }
 

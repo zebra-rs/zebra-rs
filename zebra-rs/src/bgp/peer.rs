@@ -1258,14 +1258,15 @@ pub struct Peer {
     /// do today).
     pub ctx: crate::context::ProtoContext,
     pub active: bool,
-    /// The VRF this peer's instance runs in is being deleted, or is
-    /// gone ([`crate::rib::api::RibRx::VrfGoing`]). `ctx` names a device
-    /// that is no longer there, and the neighbor's address, if it is
-    /// reached at all now, is reached through another table. The peer
-    /// rests in Idle like one with `enabled false` (see
-    /// [`Self::is_dialable`]) until the VRF is back and the instance is
-    /// spawned again, with new peers.
-    pub vrf_gone: bool,
+    /// The VRF this peer's instance is configured for is not there: it
+    /// was not created yet, it is being deleted
+    /// ([`crate::rib::api::RibRx::VrfGoing`]), or it is gone. The
+    /// neighbor's address, if it is reached at all, is reached through
+    /// another table than the VRF's. An instance without its VRF runs
+    /// no session: the peer rests in Idle like one with `enabled false`
+    /// (see [`Self::is_dialable`]) until the VRF is there and the
+    /// instance is spawned again, with new peers.
+    pub no_vrf: bool,
     /// Cached "the neighbor's address is on one of our directly-connected
     /// subnets" (FRR `shared_network`). Maintained by the owning instance
     /// from interface-address events (`Bgp::refresh_connected`) rather
@@ -1621,7 +1622,7 @@ impl Peer {
             scope_id: None,
             ifname: None,
             active: false,
-            vrf_gone: false,
+            no_vrf: false,
             // Fail open until the instance computes connectedness from
             // interface-address events (see `shared_network`).
             shared_network: true,
@@ -1830,15 +1831,15 @@ impl Peer {
     /// An administratively shut down peer (`enabled false`) is not
     /// dialable either. It then rests in Idle, where an inbound connection
     /// is dropped (`handle_peer_connection`), so the remote cannot bring
-    /// the session up from its side. The same holds for a peer of a VRF
-    /// that is gone ([`Self::vrf_gone`]).
+    /// the session up from its side. The same holds for a peer of an
+    /// instance whose VRF is not there ([`Self::no_vrf`]).
     ///
     /// [`timer::update_timers`] arms no idle-hold timer for a peer that
     /// is not dialable, and `fsm_start` does not dial one: a timer armed
     /// while it still was may fire after.
     pub fn is_dialable(&self) -> bool {
         !self.config.shutdown
-            && !self.vrf_gone
+            && !self.no_vrf
             && (self.remote_as != 0 || self.config.remote_as_external)
             && !self.address.is_unspecified()
     }
@@ -7675,7 +7676,7 @@ mod as4_negotiation_tests {
         let mut peer = opensent_peer(65002);
         assert!(peer.is_dialable());
 
-        peer.vrf_gone = true;
+        peer.no_vrf = true;
         assert!(!peer.is_dialable());
         peer.state = State::Idle;
         peer.active = false;
