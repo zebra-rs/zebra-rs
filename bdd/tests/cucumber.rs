@@ -680,6 +680,39 @@ async fn start_zebra_rs_leftover_sweep(world: &mut World, namespace: String, sec
     );
 }
 
+/// Start zebra-rs with `--claim-main-bgp`: it is the only BGP speaker of
+/// the namespace, so a `proto bgp` route an earlier run left in the main
+/// table is a leftover to sweep, not a kernel route to keep. A router whose
+/// data plane is an engine zebra-rs programs needs it: the kernel route
+/// would outrank the BGP route learned afresh, and a kernel route is not
+/// sent to the engine.
+#[when(expr = "I start zebra-rs in namespace {string} claiming the BGP routes of the main table")]
+async fn start_zebra_rs_claim_main_bgp(world: &mut World, namespace: String) {
+    let scoped = world.ns(&namespace);
+    let log_file = format!("logs/{}.log", scoped);
+    world.mark_log_start(&scoped);
+    let pid_file = world.pid_file(&namespace);
+    let _child = netns::spawn_in_netns_env(
+        &scoped,
+        &[],
+        "zebra-rs",
+        &[
+            "--daemon",
+            "--log-output=file",
+            &format!("--log-file={}", log_file),
+            &format!("--pid-file={}", pid_file),
+            "--claim-main-bgp",
+        ],
+    )
+    .await
+    .expect("Failed to start zebra-rs");
+    zebra_rs_ready(world, &scoped, &pid_file).await;
+    println!(
+        "✓ zebra-rs started in namespace {} claiming main-table BGP routes (pid file {})",
+        scoped, pid_file
+    );
+}
+
 /// Start zebra-rs with `--feature <name>`: the schema nodes gated on that
 /// optional feature (`zebra-features.yang`) exist only for this daemon.
 #[when(expr = "I start zebra-rs in namespace {string} with feature {string}")]
@@ -4609,7 +4642,7 @@ fn vpp_output(scoped: &str) -> PathBuf {
 async fn start_vpp(world: &mut World, namespace: String) {
     let scoped = world.ns(&namespace);
     let output = vpp_output(&scoped);
-    let pid = vpp::start(&scoped, &output)
+    let pid = vpp::start(&scoped, &output, vpp::Fib::Mirror)
         .await
         .unwrap_or_else(|e| panic!("{e:#}"));
     println!(
@@ -4617,6 +4650,29 @@ async fn start_vpp(world: &mut World, namespace: String) {
         scoped,
         pid,
         vpp::runtime_dir(&scoped),
+        output.display()
+    );
+}
+
+/// Start one VPP with the cradle plugin: zebra-rs programs its FIB through
+/// the plugin's gRPC socket, `unix:/run/zebra-rs-bdd/vpp/<tag>_<namespace>/
+/// cradle.sock` (`vpp::cradle_socket`), which the zebra-rs configuration
+/// names as `system cradle grpc-endpoint`; linux-nl leaves the routes of the
+/// kernel alone.
+///
+/// Fails at once on a VPP that has no such plugin, as fd.io's has none.
+#[when(expr = "I start VPP with the cradle plugin in namespace {string}")]
+async fn start_vpp_cradle(world: &mut World, namespace: String) {
+    let scoped = world.ns(&namespace);
+    let output = vpp_output(&scoped);
+    let pid = vpp::start(&scoped, &output, vpp::Fib::Cradle)
+        .await
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    println!(
+        "✓ VPP with the cradle plugin started in namespace {} (pid {}, gRPC socket {}, output in {})",
+        scoped,
+        pid,
+        vpp::cradle_socket(&scoped),
         output.display()
     );
 }

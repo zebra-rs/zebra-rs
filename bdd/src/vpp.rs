@@ -34,6 +34,12 @@
 //! space, and the host may run other VPPs.
 //!
 //! Which `vpp` runs is `toolchain::vpp()`.
+//!
+//! A VPP can also be started with the **cradle plugin** ([`Fib::Cradle`]):
+//! then zebra-rs programs VPP's FIB itself, over the plugin's gRPC socket
+//! ([`cradle_socket`]), and linux-nl keeps links, addresses and neighbours
+//! and leaves the routes alone. The plugin is no part of fd.io VPP: such a
+//! VPP is a build of the tree that has it.
 
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -92,6 +98,23 @@ fn cli_sock(netns: &str) -> String {
     format!("{}/cli.sock", runtime_dir(netns))
 }
 
+/// Where the cradle plugin of the VPP of `netns` serves `cradle.v1`: what a
+/// zebra-rs configuration names as `system cradle grpc-endpoint`, after
+/// `unix:`.
+pub fn cradle_socket(netns: &str) -> String {
+    format!("{}/cradle.sock", runtime_dir(netns))
+}
+
+/// Who fills the FIB of a VPP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fib {
+    /// linux-nl, from the routes zebra-rs installs in the kernel. Stock VPP.
+    Mirror,
+    /// zebra-rs, through the cradle plugin. linux-nl runs with
+    /// `no-route-sync`.
+    Cradle,
+}
+
 /// The pid file VPP writes itself. For a person looking at a topology that
 /// was left up: the harness goes by the command line ([`pids`]), which
 /// a recycled pid cannot match.
@@ -139,11 +162,24 @@ fn check_name(netns: &str) -> Result<()> {
 ///   - `linux-cp`: `lcp-sync` copies VPP-side changes to the taps,
 ///     `lcp-auto-subint` makes a pair for a sub-interface made in VPP. The
 ///     other direction, Linux to VPP, is linux-nl and needs no option.
-pub fn startup_conf(netns: &str, plugin_path: Option<&Path>) -> String {
+///   - [`Fib::Cradle`]: the plugin, its socket in the runtime directory
+///     like the others, and `linux-nl { no-route-sync }`, without which
+///     every route would be in the FIB twice, once from each source.
+pub fn startup_conf(netns: &str, plugin_path: Option<&Path>, fib: Fib) -> String {
     let dir = runtime_dir(netns);
     let plugin_path = match plugin_path {
         Some(path) => format!("  path {}\n", path.display()),
         None => String::new(),
+    };
+    let (cradle_plugin, cradle) = match fib {
+        Fib::Mirror => ("", String::new()),
+        Fib::Cradle => (
+            "  plugin cradle_plugin.so { enable }\n",
+            format!(
+                "cradle {{ socket-name {} }}\nlinux-nl {{ no-route-sync }}\n",
+                cradle_socket(netns)
+            ),
+        ),
     };
     format!(
         "unix {{
@@ -168,9 +204,9 @@ plugins {{
   plugin ppp_plugin.so {{ enable }}
   plugin osi_plugin.so {{ enable }}
   plugin ping_plugin.so {{ enable }}
-}}
+{cradle_plugin}}}
 linux-cp {{ lcp-sync lcp-auto-subint }}
-",
+{cradle}",
         shm = shm_prefix(netns),
     )
 }
@@ -319,7 +355,7 @@ pub fn tail(path: &Path, lines: usize) -> String {
 /// own: it must outlive the harness when `BDD_KEEP` leaves a topology up,
 /// as a zebra-rs started with `--daemon` does, and with `nosyslog` VPP does
 /// not detach itself.
-pub async fn start(netns: &str, output: &Path) -> Result<u32> {
+pub async fn start(netns: &str, output: &Path, fib: Fib) -> Result<u32> {
     check_name(netns)?;
     let vpp = toolchain::vpp();
     vpp.check().map_err(anyhow::Error::msg)?;
@@ -333,7 +369,7 @@ pub async fn start(netns: &str, output: &Path) -> Result<u32> {
     sudo(&["rm", "-rf", "--", &dir]).await?;
     sudo(&["mkdir", "-p", "--", &dir]).await?;
     let conf = startup_conf_path(netns);
-    write_as_root(&conf, &startup_conf(netns, vpp.plugin_path.as_deref())).await?;
+    write_as_root(&conf, &startup_conf(netns, vpp.plugin_path.as_deref(), fib)).await?;
     forget_ids(netns);
 
     let out = std::fs::File::create(output)
@@ -392,6 +428,20 @@ pub async fn start(netns: &str, output: &Path) -> Result<u32> {
         // Nothing of a VPP that did not come up is left behind.
         let _ = stop(netns).await;
         bail!("{failure}; {}", tail(output, 20));
+    }
+    // A VPP without the plugin starts all the same: it skips the plugin it
+    // does not find. Its CLI then has no `show cradle`.
+    if fib == Fib::Cradle {
+        let command = "show cradle";
+        let said = ctl(netns, command).await?;
+        if let Some(refused) = refusal(command, &said) {
+            let _ = stop(netns).await;
+            bail!(
+                "the VPP of this run has no cradle plugin (`{command}`: {refused}). It is \
+                 no part of fd.io VPP: set ZEBRA_VPP_BIN and ZEBRA_VPP_PLUGIN_PATH to a build \
+                 of the VPP tree that has src/plugins/cradle"
+            );
+        }
     }
     pids(netns)
         .first()
@@ -713,7 +763,7 @@ mod tests {
 
     #[test]
     fn the_startup_configuration_keeps_a_vpp_to_itself() {
-        let conf = startup_conf("vpp_baseline_r1", None);
+        let conf = startup_conf("vpp_baseline_r1", None, Fib::Mirror);
         let dir = "/run/zebra-rs-bdd/vpp/vpp_baseline_r1";
         for line in [
             format!("  runtime-dir {dir}"),
@@ -734,13 +784,45 @@ mod tests {
         }
         // VPP's own plugin path unless one is given.
         assert!(!conf.contains("  path "), "{conf}");
-        let conf = startup_conf("vpp_baseline_r1", Some(Path::new("/b/vpp_plugins")));
+        let conf = startup_conf(
+            "vpp_baseline_r1",
+            Some(Path::new("/b/vpp_plugins")),
+            Fib::Mirror,
+        );
         assert!(
             conf.contains("plugins {\n  path /b/vpp_plugins\n  plugin default { disable }\n"),
             "{conf}"
         );
         // Braces balance: `format!` doubles them, and one missed is a
         // configuration VPP does not start with.
+        assert_eq!(conf.matches('{').count(), conf.matches('}').count());
+        // Stock VPP is asked for nothing it does not have.
+        assert!(!conf.contains("cradle"), "{conf}");
+        assert!(!conf.contains("no-route-sync"), "{conf}");
+    }
+
+    #[test]
+    fn a_vpp_with_the_cradle_plugin_leaves_the_routes_to_zebra_rs() {
+        let conf = startup_conf("vpp_cradle_r1", None, Fib::Cradle);
+        let dir = "/run/zebra-rs-bdd/vpp/vpp_cradle_r1";
+        assert_eq!(cradle_socket("vpp_cradle_r1"), format!("{dir}/cradle.sock"));
+        for line in [
+            "  plugin cradle_plugin.so { enable }".to_string(),
+            format!("cradle {{ socket-name {dir}/cradle.sock }}"),
+            "linux-nl { no-route-sync }".to_string(),
+            // linux-nl still mirrors the rest.
+            "  plugin linux_nl_plugin.so { enable }".to_string(),
+        ] {
+            assert!(
+                conf.lines().any(|l| l == line),
+                "no line {line:?} in:\n{conf}"
+            );
+        }
+        // The plugin is enabled inside `plugins { }`.
+        assert!(
+            conf.contains("  plugin cradle_plugin.so { enable }\n}\nlinux-cp"),
+            "{conf}"
+        );
         assert_eq!(conf.matches('{').count(), conf.matches('}').count());
     }
 

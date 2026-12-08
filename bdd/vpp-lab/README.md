@@ -13,6 +13,10 @@ VPP's own plugins do the work:
 
 The regression distilled from it is the `@vpp_baseline` BDD feature.
 
+With `VPP_CRADLE=1` the same lab is that of Phase 2: zebra-rs programs
+VPP's FIB itself, through the cradle plugin of VPP, see
+[With the cradle plugin](#with-the-cradle-plugin).
+
 ```
  vl-h1                  vl-r1                              vl-r2                  vl-h2
  eth0 ───── tap ───── e1  [VPP]  e0 ───── memif ───── e0  [VPP]  e1 ───── tap ───── eth0
@@ -88,6 +92,62 @@ what is on a link works: the BGP session between the loopbacks stays in
 has no route to the source (`show errors`: "ip4 source lookup miss"), and
 the hosts do not reach each other. Stock VPP does not know the option and
 does not start with it.
+
+## With the cradle plugin
+
+With a VPP built from the private branch, which has the plugin
+(`src/plugins/cradle`, whose `cradle.rst` says what it does):
+
+```
+sudo VPP_BIN=... VPP_PLUGIN_PATH=... VPP_CRADLE=1 ./setup-topo.sh
+```
+
+Each VPP then loads `cradle_plugin.so`, which serves the cradle contract on
+`/run/vpp-lab/<router>/cradle.sock`, and runs with
+`linux-nl { no-route-sync }`. Each zebra-rs gets `system cradle enabled`
+with that socket as its `grpc-endpoint`, which makes VPP an engine it does
+not manage, and is started with `--claim-main-bgp`. The routes of the
+protocols go to the kernel and to VPP: links, addresses and neighbours
+reach VPP through linux-nl as before, routes through the plugin only.
+
+```
+# the plugin: its server, its client, what it was given
+sudo vppctl -s /run/vpp-lab/r1/cli.sock show cradle
+sudo vppctl -s /run/vpp-lab/r1/cli.sock show cradle nexthops
+
+# a route of zebra-rs: source "cradle", and none from linux-nl ("lcp-rt")
+sudo vppctl -s /run/vpp-lab/r1/cli.sock show ip fib 10.0.2.0/24
+
+# what zebra-rs sees of the engine
+sudo ip netns exec vl-r1 vtyctl show "show ebpf"
+```
+
+What it showed (2026-12-08, the same VPP master, debug build):
+
+- Everything of the baseline works: the three protocols, iBGP between the
+  loopbacks, host to host over both families, with every route in VPP from
+  zebra-rs and no call refused.
+- **Kill zebra-rs, VPP keeps forwarding** by what it has. A new zebra-rs is
+  a new client to the plugin, which removes what the last one programmed
+  before it executes the first call (`show cradle`: `flushes`), and the new
+  one programs its routes as the protocols come up.
+- **Without `--claim-main-bgp` the BGP route is missing in VPP after that
+  restart.** The killed zebra-rs leaves its route in the kernel under
+  `proto bgp`. The new one, not told that this protocol number is its own,
+  takes it for a route of somebody else: a kernel route, which outranks
+  the BGP route it learns a moment later and is not sent to the engine.
+  The kernel forwards, VPP has no route.
+- **Restart a VPP under a running zebra-rs:** zebra-rs notices
+  (`engine_start_time`) and sends everything again, but the taps were made
+  anew under their old names and zebra-rs does not put the configured
+  addresses on them again (`addr_reinstall: … No such device`), so nothing
+  comes up until zebra-rs is restarted too. The same happens with stock
+  VPP: it is zebra-rs and the taps, not the plugin.
+
+The regressions distilled from it are the `@vpp_cradle` and
+`@vpp_vrf_cradle` BDD features, which need the private VPP
+(`ZEBRA_VPP_BIN`, `ZEBRA_VPP_PLUGIN_PATH`) and are left out of `make all`
+where the plugin is not found.
 
 ## What the VPP configuration has to say
 

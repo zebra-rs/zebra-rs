@@ -22,6 +22,10 @@ VPP_PLUGIN_PATH=${VPP_PLUGIN_PATH:-}      # empty: where VPP looks by default
 ZEBRA_BIN=${ZEBRA_BIN:-/usr/bin/zebra-rs}
 ZEBRA_YANG=${ZEBRA_YANG:-}                # empty: where zebra-rs looks by default
 VPP_EXTRA_CONF=${VPP_EXTRA_CONF:-}        # more startup.conf, e.g. 'linux-nl { no-route-sync }'
+# 1: zebra-rs programs VPP's FIB itself, through the cradle plugin of VPP
+# (Phase 2 of the plan). Needs a VPP which has the plugin; linux-nl then keeps
+# links, addresses and neighbours and leaves the routes alone.
+VPP_CRADLE=${VPP_CRADLE:-0}
 RUN=${VPP_LAB_RUN:-/run/vpp-lab}
 HERE=$(cd "$(dirname "$0")" && pwd)
 
@@ -58,8 +62,11 @@ plugins {
   plugin ppp_plugin.so { enable }
   plugin osi_plugin.so { enable }
   plugin ping_plugin.so { enable }
+$( [ "$VPP_CRADLE" = 1 ] && echo "  plugin cradle_plugin.so { enable }" )
 }
 linux-cp { lcp-sync lcp-auto-subint }
+$( [ "$VPP_CRADLE" = 1 ] && echo "cradle { socket-name $dir/cradle.sock }
+linux-nl { no-route-sync }" )
 $VPP_EXTRA_CONF
 CONF
     ip netns exec "vl-$name" "$VPP_BIN" -c "$dir/startup.conf" > "$dir/vpp.out" 2>&1 &
@@ -72,8 +79,24 @@ CONF
 # One zebra-rs inside namespace vl-$1, configured from $1.yaml.
 start_zebra() {
     local name=$1 dir=$RUN/$1
-    ip netns exec "vl-$name" "$ZEBRA_BIN" -c "$HERE/$name.yaml" \
+    cp "$HERE/$name.yaml" "$dir/zebra.yaml"
+    if [ "$VPP_CRADLE" = 1 ]; then
+        # An engine zebra-rs does not manage, at the socket of the plugin.
+        cat >> "$dir/zebra.yaml" <<YAML
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:$dir/cradle.sock
+YAML
+    fi
+    # --claim-main-bgp: zebra-rs is the only BGP speaker of the namespace. A
+    # route an earlier run left in the kernel under `proto bgp` is then
+    # swept at start. Unclaimed it comes back as a kernel route, which
+    # outranks the BGP route and is not sent to the engine: after a restart
+    # of zebra-rs VPP would have no route for the prefix.
+    ip netns exec "vl-$name" "$ZEBRA_BIN" -c "$dir/zebra.yaml" \
         ${ZEBRA_YANG:+--yang-path "$ZEBRA_YANG"} \
+        $( [ "$VPP_CRADLE" = 1 ] && echo --claim-main-bgp ) \
         --pid-file "$dir/zebra.pid" > "$dir/zebra.log" 2>&1 &
 }
 

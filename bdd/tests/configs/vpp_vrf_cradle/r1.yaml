@@ -1,0 +1,50 @@
+# r1: one VPP router between two hosts, both of its interfaces in VRF blue.
+#
+# - `system cradle`: zebra-rs programs VPP's FIB through the cradle plugin of
+#   the VPP in this namespace, by the socket the harness gives it.
+# - `ebpf enabled` on an interface makes it a port of the engine: zebra-rs
+#   tells the engine which VRF it is in (`SetPort`), and the plugin puts the
+#   VPP interface in the table of that VRF. The leaf is named after the
+#   engine zebra-rs was written for.
+# - Two static routes in the VRF, to what is behind h2.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_vrf_cradle_r1/cradle.sock
+vrf:
+- name: blue
+interface:
+- if-name: e1
+  vrf: blue
+  ebpf:
+    enabled: true
+  ipv4:
+    address:
+    - 10.1.1.1/24
+  ipv6:
+    address:
+    - 2001:db8:1::1/64
+- if-name: e2
+  vrf: blue
+  ebpf:
+    enabled: true
+  ipv4:
+    address:
+    - 10.1.2.1/24
+  ipv6:
+    address:
+    - 2001:db8:2::1/64
+router:
+  static:
+    vrf:
+    - name: blue
+      ipv4:
+        route:
+        - prefix: 10.99.0.0/24
+          nexthop:
+          - address: 10.1.2.2
+      ipv6:
+        route:
+        - prefix: 2001:db8:99::/64
+          nexthop:
+          - address: 2001:db8:2::2
