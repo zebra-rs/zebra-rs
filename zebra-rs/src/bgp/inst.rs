@@ -5666,12 +5666,26 @@ impl Bgp {
                 // that VRF.
                 self.maybe_respawn_vrf_with_kernel_ctx(&name);
             }
+            RibRx::VrfGoing { name, hold } => {
+                // The VRF is still whole, and the RIB waits for `hold`
+                // before it takes it apart: the VRF's instance closes
+                // its sessions now, so that its neighbors see them
+                // closed (`BgpVrf::vrf_going`). With no instance for
+                // the VRF the hold is let go here.
+                if let Some(handle) = self.vrf_registry.get(&name) {
+                    let _ = handle
+                        .inbox
+                        .send(super::vrf::msg::BgpVrfMsg::VrfGoing { hold });
+                }
+            }
             RibRx::VrfDel { name } => {
                 let membership = self.local_rtc_membership();
                 self.rib_known_vrfs.remove(&name);
                 self.rtc_membership_changed(membership);
                 // No despawn here — the VRF could come back, and the
-                // per-VRF task carries the YANG intent. If the
+                // per-VRF task carries the YANG intent. Its sessions
+                // were closed at `VrfGoing` and its peers rest until
+                // `VrfAdd` spawns it again. If the
                 // operator subsequently deletes the BGP VRF block,
                 // `apply_vrf_commit_diff` handles teardown.
                 // The kernel VRF (and its End.DT46 decap) is gone, so

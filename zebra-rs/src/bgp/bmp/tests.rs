@@ -678,6 +678,11 @@ mod down_reason {
             cause(Why::ConfigChange, false, false).into_reason(),
             PeerDownReason::LocalNoNotification { fsm_event: 2 },
         );
+        // A session closed because its VRF was deleted is one of those.
+        assert_eq!(
+            cause(Why::VrfDeleted, false, false).into_reason(),
+            PeerDownReason::LocalNoNotification { fsm_event: 2 },
+        );
         assert_eq!(
             cause(Why::HoldTimerExpired, false, false).into_reason(),
             PeerDownReason::LocalNoNotification { fsm_event: 10 },

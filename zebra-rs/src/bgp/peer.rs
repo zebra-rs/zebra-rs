@@ -224,6 +224,8 @@ pub enum PeerDownReason {
     /// Our BGP router-id changed: the session is reset so the neighbor
     /// learns the new identifier from our next OPEN.
     RouterIdChange,
+    /// The VRF the session ran in was deleted.
+    VrfDeleted,
     /// The neighbor exceeded `maximum-prefix` (NOTIFICATION sent).
     MaximumPrefix,
     /// The FSM left Established on an event with no self-evident cause.
@@ -242,6 +244,7 @@ impl PeerDownReason {
             Self::AdminReset => "Admin. reset",
             Self::ConfigChange => "Config change",
             Self::RouterIdChange => "Router ID changed",
+            Self::VrfDeleted => "VRF deleted",
             Self::MaximumPrefix => "Maximum prefix exceeded",
             Self::Unknown => "Unknown",
         }
@@ -1255,6 +1258,14 @@ pub struct Peer {
     /// do today).
     pub ctx: crate::context::ProtoContext,
     pub active: bool,
+    /// The VRF this peer's instance runs in is being deleted, or is
+    /// gone ([`crate::rib::api::RibRx::VrfGoing`]). `ctx` names a device
+    /// that is no longer there, and the neighbor's address, if it is
+    /// reached at all now, is reached through another table. The peer
+    /// rests in Idle like one with `enabled false` (see
+    /// [`Self::is_dialable`]) until the VRF is back and the instance is
+    /// spawned again, with new peers.
+    pub vrf_gone: bool,
     /// Cached "the neighbor's address is on one of our directly-connected
     /// subnets" (FRR `shared_network`). Maintained by the owning instance
     /// from interface-address events (`Bgp::refresh_connected`) rather
@@ -1610,6 +1621,7 @@ impl Peer {
             scope_id: None,
             ifname: None,
             active: false,
+            vrf_gone: false,
             // Fail open until the instance computes connectedness from
             // interface-address events (see `shared_network`).
             shared_network: true,
@@ -1818,15 +1830,38 @@ impl Peer {
     /// An administratively shut down peer (`enabled false`) is not
     /// dialable either. It then rests in Idle, where an inbound connection
     /// is dropped (`handle_peer_connection`), so the remote cannot bring
-    /// the session up from its side.
+    /// the session up from its side. The same holds for a peer of a VRF
+    /// that is gone ([`Self::vrf_gone`]).
     ///
     /// [`timer::update_timers`] arms no idle-hold timer for a peer that
     /// is not dialable, and `fsm_start` does not dial one: a timer armed
     /// while it still was may fire after.
     pub fn is_dialable(&self) -> bool {
         !self.config.shutdown
+            && !self.vrf_gone
             && (self.remote_as != 0 || self.config.remote_as_external)
             && !self.address.is_unspecified()
+    }
+
+    /// Take the tasks that hold a socket of this peer out of it: the
+    /// dial in flight, the session's reader and writer, those of a
+    /// parked collision connection. For a caller that must know when the
+    /// sockets are closed ([`Task::stopped`]); the reset that follows
+    /// finds none of them and cleans up the rest.
+    pub fn take_conn_tasks(&mut self) -> Vec<Task<()>> {
+        let mut tasks: Vec<Task<()>> = [
+            self.task.connect.take(),
+            self.task.reader.take(),
+            self.task.writer.take(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if let Some(CollisionConn { reader, writer, .. }) = self.collision.take() {
+            tasks.push(reader);
+            tasks.push(writer);
+        }
+        tasks
     }
 
     pub fn start(&mut self) {
@@ -7630,6 +7665,44 @@ mod as4_negotiation_tests {
         peer.start();
         assert!(peer.active);
         assert!(peer.timer.idle_hold_timer.is_some());
+    }
+
+    /// A peer whose VRF is gone rests as a shut down one does: not
+    /// dialed, not armed by `start`, and left in Idle by a start event
+    /// that was already queued.
+    #[tokio::test]
+    async fn a_peer_of_a_vrf_that_is_gone_is_not_dialed() {
+        let mut peer = opensent_peer(65002);
+        assert!(peer.is_dialable());
+
+        peer.vrf_gone = true;
+        assert!(!peer.is_dialable());
+        peer.state = State::Idle;
+        peer.active = false;
+        peer.timer.idle_hold_timer = None;
+        peer.start();
+        assert!(!peer.active, "start must not arm it");
+        assert!(peer.timer.idle_hold_timer.is_none());
+        assert_eq!(fsm_start(&mut peer), State::Idle);
+        assert!(peer.task.connect.is_none(), "no dial");
+    }
+
+    /// The tasks that hold a socket are handed over, all of them, and
+    /// the peer keeps none: the dial, the session's reader and writer,
+    /// the parked collision connection's.
+    #[tokio::test]
+    async fn the_tasks_that_hold_a_socket_are_taken_out_of_a_peer() {
+        let mut peer = opensent_peer(65002);
+        assert!(peer.take_conn_tasks().is_empty(), "it has none yet");
+
+        peer.task.connect = Some(Task::spawn(async {}));
+        peer.task.reader = Some(Task::spawn(async {}));
+        peer.task.writer = Some(Task::spawn(async {}));
+        assert_eq!(peer.take_conn_tasks().len(), 3);
+        assert!(peer.task.connect.is_none());
+        assert!(peer.task.reader.is_none());
+        assert!(peer.task.writer.is_none());
+        assert!(peer.take_conn_tasks().is_empty());
     }
 
     /// The OPEN we send for a >65535 local AS: AS_TRANS in My-AS (the
