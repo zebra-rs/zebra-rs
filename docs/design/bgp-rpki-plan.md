@@ -964,9 +964,19 @@ bytes, enforce the fixed length of each type, and never panic on input.
   BGP uses the same hold since: the instance of a VRF is handed it
   (`BgpVrfMsg::VrfGoing`), closes its sessions and its listeners under
   it (`BgpVrf::vrf_going`), and its peers rest in Idle
-  (`Peer::vrf_gone`, shown as `Idle (NoVrf)`) until `VrfAdd` spawns the
+  (`Peer::no_vrf`, shown as `Idle (NoVrf)`) until `VrfAdd` spawns the
   instance again. The sockets are closed first and the hold let go with
   them; what a session's end costs besides comes after.
+  The rest is the rule for every instance whose VRF is not there
+  (decided 2026-12-08: an instance without its VRF runs no session): a
+  task given a context that is bound to no VRF device starts with
+  `BgpVrf::no_vrf` set, whichever way it was started (a commit, an `rd`
+  or route-target change, a label or a SID), where it ran its sessions
+  over the default table before. A task started between `VrfGoing` and
+  `VrfDel` (an `rd` changed in the commit that deletes the VRF) is
+  started without the VRF as well: `Bgp` marks the VRF it knows as
+  going (`RibKnownVrf::going`), and `Bgp::spawn_vrf_task` gives such a
+  task no device.
   Left as they are: at daemon exit the VRFs are deleted without the
   announcement (decided 2026-12-08: the exit stays as it is); and an
   interface taken out of a VRF that stays strands the connections that
