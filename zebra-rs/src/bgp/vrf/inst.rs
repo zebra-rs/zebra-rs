@@ -2206,7 +2206,15 @@ impl BgpVrf {
                 .md5_password
                 .clone()
                 .unwrap_or_default();
-            if let Err(e) = super::super::auth::set_tcp_md5_key(fd, addr, key.as_bytes()) {
+            if let Err(e) = super::super::auth::set_tcp_md5_key(fd, addr, key.as_bytes())
+                // A neighbor without a password has no key here to
+                // remove, and this runs for every neighbor each time
+                // the listener is opened or a neighbor changes: the
+                // kernel's "no such key" is not worth a line then, as
+                // on the default instance's listener
+                // (`md5_set_on_listener`).
+                && !super::super::auth::md5_nothing_to_remove(key.as_bytes(), &e)
+            {
                 tracing::warn!(vrf = %self.name, peer = %addr, error = %e, "bgp vrf: listener MD5 set failed");
             }
         }
@@ -5072,6 +5080,65 @@ mod tests {
             .expect("event_loop returns after Shutdown");
         assert!(vrf.vrf_gone);
         assert!(released.is_released());
+    }
+
+    /// The VRF's listener is swept for every neighbor each time it is
+    /// opened or a neighbor changes. A neighbor without a password has
+    /// no key there to remove: nothing is logged about it. A configured
+    /// key is installed, a key no longer configured is removed, and a
+    /// failure that is one is still reported.
+    #[tokio::test]
+    async fn the_listener_sweep_says_nothing_of_a_neighbor_without_a_password() {
+        use crate::bgp::auth::set_tcp_md5_key;
+        use std::os::fd::AsRawFd;
+
+        let (mut vrf, _inbox) = vrf_for_going("vrf-md5");
+        let plain: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        let keyed: std::net::IpAddr = "192.0.2.2".parse().unwrap();
+        add_neighbor(&mut vrf, plain);
+        add_neighbor(&mut vrf, keyed);
+        vrf.peers
+            .get_mut(&keyed)
+            .unwrap()
+            .config
+            .transport
+            .md5_password = Some("s3cret".to_string());
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = listener.as_raw_fd();
+        vrf.listen_fd_v4 = Some(fd);
+
+        let logged = crate::test_log::warnings(|| vrf.refresh_listener_md5());
+        assert_eq!(logged, "", "nothing to say of either neighbor");
+        // The configured key is on the socket: it is there to remove,
+        // once. The other neighbor never had one.
+        set_tcp_md5_key(fd, keyed, b"").expect("the key was installed");
+        let none = set_tcp_md5_key(fd, plain, b"").expect_err("no key was installed");
+        assert_eq!(none.kind(), std::io::ErrorKind::NotFound);
+
+        // The same sweep once more puts the key back (the check above
+        // took it out). Then the password is taken away: the sweep
+        // removes the key, and has nothing to say of that either.
+        vrf.refresh_listener_md5();
+        vrf.peers
+            .get_mut(&keyed)
+            .unwrap()
+            .config
+            .transport
+            .md5_password = None;
+        let logged = crate::test_log::warnings(|| vrf.refresh_listener_md5());
+        assert_eq!(logged, "");
+        let none = set_tcp_md5_key(fd, keyed, b"").expect_err("the sweep removed the key");
+        assert_eq!(none.kind(), std::io::ErrorKind::NotFound);
+
+        // A descriptor that is no socket: that is a failure, for the
+        // neighbor without a password as for any other.
+        vrf.listen_fd_v4 = Some(-1);
+        let logged = crate::test_log::warnings(|| vrf.refresh_listener_md5());
+        assert!(
+            logged.contains("listener MD5 set failed") && logged.contains("192.0.2.1"),
+            "{logged}"
+        );
     }
 
     /// A runtime `ReconfigurePeer` swaps the resolved config on the running
