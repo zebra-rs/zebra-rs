@@ -10,6 +10,11 @@ Sends log messages to standard output. This is the default destination.
 zebra-rs --log-output=stdout
 ```
 
+Not for a daemon started with `--daemon`: its standard output is
+`/dev/null`, so nothing it logs is kept, a
+[start that failed](ch-00-05-command-line-options.md#-d---daemon)
+included. Give it `--log-output=syslog` or `--log-output=file`.
+
 **Best for:**
 - Development and debugging
 - Container deployments with log collection
