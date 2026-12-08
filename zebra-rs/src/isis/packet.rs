@@ -157,7 +157,7 @@ use super::Level;
 use super::flood;
 use super::ifsm::{dis_schedule, has_level};
 use super::link::{LinkTop, NetworkType};
-use super::lsdb;
+use super::lsdb::{self, Recency};
 use super::lsp::{Packet, PacketMessage};
 use crate::rib::label_space::LocalLabelPool;
 
@@ -940,18 +940,19 @@ pub fn csnp_recv(link: &mut LinkTop, level: Level, pdu: IsisCsnp) {
         return;
     }
 
-    let mut lsdb: BTreeMap<IsisLspId, u32> = BTreeMap::new();
+    let mut lsdb: BTreeMap<IsisLspId, Recency> = BTreeMap::new();
     for (_, lsa) in link.lsdb.get(&level).iter() {
-        lsdb.insert(lsa.lsp.lsp_id, lsa.lsp.seq_number);
+        lsdb.insert(lsa.lsp.lsp_id, Recency::of(&lsa.lsp));
     }
 
-    // 7.3.15.2 b
+    // 7.3.15.2 b. Newer and older are as for an LSP that is received: a
+    // purge is newer than the LSP it has the sequence number of.
     for entry in pdu.tlvs.iter() {
         if let IsisTlv::LspEntries(tlv) = entry {
             for lsp in &tlv.entries {
                 match lsdb
                     .get(&lsp.lsp_id)
-                    .map(|seq_number| lsp.seq_number.cmp(seq_number))
+                    .map(|held| Recency::of_entry(lsp).cmp(held))
                 {
                     Some(Ordering::Greater) => {
                         // 7.3.15.2 b.4
@@ -1023,8 +1024,8 @@ pub fn csnp_recv(link: &mut LinkTop, level: Level, pdu: IsisCsnp) {
     // outside a CSNP's range is one that another CSNP of the set lists,
     // not one the neighbour lacks. Both bounds are in the range, and a
     // range that ends before it starts has nothing in it.
-    for (lsp_id, seq_number) in lsdb.iter() {
-        if *seq_number != 0 && pdu.start <= *lsp_id && *lsp_id <= pdu.end {
+    for (lsp_id, held) in lsdb.iter() {
+        if held.seq_number != 0 && pdu.start <= *lsp_id && *lsp_id <= pdu.end {
             flood::srm_set(link, level, lsp_id);
         }
     }
@@ -1107,7 +1108,9 @@ pub fn psnp_recv(link: &mut LinkTop, level: Level, pdu: IsisPsnp) {
         return;
     }
 
-    // 7.3.15.2 Action on receipt of a PSNP.
+    // 7.3.15.2 Action on receipt of a PSNP. Newer and older are as for
+    // an LSP that is received: a purge is newer than the LSP it has the
+    // sequence number of.
     for entry in pdu.tlvs.iter() {
         if let IsisTlv::LspEntries(tlv) = entry {
             for lsp in tlv.entries.iter() {
@@ -1115,7 +1118,7 @@ pub fn psnp_recv(link: &mut LinkTop, level: Level, pdu: IsisPsnp) {
                     .lsdb
                     .get(&level)
                     .get(&lsp.lsp_id)
-                    .map(|lsa| lsp.seq_number.cmp(&lsa.lsp.seq_number))
+                    .map(|lsa| Recency::of_entry(lsp).cmp(&Recency::of(&lsa.lsp)))
                 {
                     Some(Ordering::Greater) => {
                         // 7.3.15.2 b.4
@@ -1258,17 +1261,21 @@ pub fn lsp_recv(link: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>) 
     }
 
     // Purges (`hold_time == 0`) flow through the same §7.3.15.1
-    // decision tree as a normal LSP: seq comparison decides whether
-    // we install + re-flood (Greater/None), ack (Equal), or
-    // counter-flood our own newer copy (Less). The LSDB hold-timer
+    // decision tree as a normal LSP: which of the two is the newer
+    // decides whether we install + re-flood (Greater/None), ack
+    // (Equal), or counter-flood our own newer copy (Less). A purge is
+    // newer than the LSP it has the sequence number of (§7.3.16.3,
+    // §7.3.16.4; see `Recency`), so it is installed over that LSP and
+    // sent on, and it is what goes back to a neighbour that sends the
+    // LSP it purges. The LSDB hold-timer
     // for hold_time == 0 is mapped to ZeroAgeLifetime by
     // `lsdb::hold_timer_secs` so the SRM flood has time to read
     // bytes before eviction.
     //
     // is_self semantics (§7.3.16.4) carry over verbatim — a peer
-    // purging our LSP at higher seq triggers a re-originate at
-    // recv_seq+1 just like any other "peer holds our LSP at higher
-    // seq" case, which is the right outcome.
+    // purging our LSP, at a higher seq or at the one it has here,
+    // triggers a re-originate at recv_seq+1 just like any other "peer
+    // holds a newer copy of our LSP" case, which is the right outcome.
 
     // Detect self-originated LSPs (regular self LSP at pseudo_id 0,
     // or any pseudonode LSP we originated as DIS — both share our
@@ -1287,7 +1294,7 @@ pub fn lsp_recv(link: &mut LinkTop, level: Level, lsp: IsisLsp, bytes: Vec<u8>) 
         .lsdb
         .get(&level)
         .get(&lsp.lsp_id)
-        .map(|lsa| lsp.seq_number.cmp(&lsa.lsp.seq_number))
+        .map(|lsa| Recency::of(&lsp).cmp(&Recency::of(&lsa.lsp)))
     {
         None | Some(Ordering::Greater) => {
             if is_self {
@@ -2406,6 +2413,145 @@ mod snp_recv_tests {
         assert_eq!(report(&isis), [(3, 5, 0x1111)]);
     }
 
+    // -- A purge has the sequence number of the LSP it purges.
+
+    /// The database holds the purge of version `seq_number` of the LSP
+    /// of router `n`.
+    fn hold_purge(isis: &mut Isis, n: u8, seq_number: u32) {
+        hold(isis, n, seq_number);
+        let lsdb = isis.lsdb.get_mut(&Level::L2);
+        lsdb.map.get_mut(&id(n)).unwrap().lsp.hold_time = 0;
+    }
+
+    /// An entry of a sequence numbers PDU for the purge of version
+    /// `seq_number` of the LSP of router `n`.
+    fn purge(n: u8, seq_number: u32) -> Vec<IsisTlv> {
+        let entries = vec![IsisLspEntry {
+            lsp_id: id(n),
+            hold_time: 0,
+            seq_number,
+            checksum: 0x1111,
+        }];
+        vec![IsisTlvLspEntries { entries }.into()]
+    }
+
+    /// A CSNP of router 2 for the whole range that lists `tlvs`.
+    fn csnp_listing(tlvs: Vec<IsisTlv>) -> IsisCsnp {
+        let mut pdu = csnp(2, &[]);
+        pdu.tlvs = tlvs;
+        pdu
+    }
+
+    /// A PSNP of router 2 that lists `tlvs`.
+    fn psnp_listing(tlvs: Vec<IsisTlv>) -> IsisPsnp {
+        let mut pdu = psnp(2, &[]);
+        pdu.tlvs = tlvs;
+        pdu
+    }
+
+    /// The LSP of router 3 is marked to be sent on the circuit.
+    fn mark_to_send(isis: &mut Isis) {
+        flood::srm_set(&mut isis.link_top(IFINDEX).unwrap(), Level::L2, &id(3));
+    }
+
+    /// A neighbour lists the purge of the LSP this router holds, with
+    /// the sequence number the LSP has here. The purge is the newer of
+    /// the two, and it is asked for: the PSNP that answers lists the LSP
+    /// as this router holds it. It used to read as the same LSP, and a
+    /// purge that was lost on a LAN was never fetched.
+    #[tokio::test]
+    async fn a_purge_a_neighbor_lists_is_asked_for_by_the_router_that_holds_the_lsp() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            hold(&mut isis, 3, 5);
+            recv_csnp(&mut isis, Level::L2, csnp_listing(purge(3, 5)));
+            assert_eq!(report(&isis), [(3, 5, 0x1111)], "CSNP, {network_type:?}");
+            assert_eq!(to_send(&isis), NONE, "CSNP, {network_type:?}");
+
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            hold(&mut isis, 3, 5);
+            recv_psnp(&mut isis, Level::L2, psnp_listing(purge(3, 5)));
+            assert_eq!(report(&isis), [(3, 5, 0x1111)], "PSNP, {network_type:?}");
+            assert_eq!(to_send(&isis), NONE, "PSNP, {network_type:?}");
+        }
+    }
+
+    /// On a point-to-point circuit the neighbour that lists the purge is
+    /// not sent the LSP it has purged.
+    #[tokio::test]
+    async fn a_neighbor_that_lists_the_purge_is_not_sent_the_lsp() {
+        let mut isis = isis_with_neighbor(NetworkType::P2p, NfsmState::Up);
+        hold(&mut isis, 3, 5);
+        mark_to_send(&mut isis);
+        recv_csnp(&mut isis, Level::L2, csnp_listing(purge(3, 5)));
+        assert_eq!(to_send(&isis), NONE, "CSNP");
+
+        let mut isis = isis_with_neighbor(NetworkType::P2p, NfsmState::Up);
+        hold(&mut isis, 3, 5);
+        mark_to_send(&mut isis);
+        recv_psnp(&mut isis, Level::L2, psnp_listing(purge(3, 5)));
+        assert_eq!(to_send(&isis), NONE, "PSNP");
+    }
+
+    /// The other way round: this router holds the purge and a neighbour
+    /// lists the LSP it purges. The neighbour has the older of the two
+    /// and is sent the purge. That is how the request above is answered,
+    /// and it used to read as the same LSP too.
+    #[tokio::test]
+    async fn a_neighbor_that_lists_the_lsp_a_purge_held_has_purged_is_sent_the_purge() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            hold_purge(&mut isis, 3, 5);
+            recv_csnp(&mut isis, Level::L2, csnp(2, &[(3, 5)]));
+            assert_eq!(to_send(&isis), [3], "CSNP, {network_type:?}");
+            assert_eq!(to_report(&isis), NONE, "CSNP, {network_type:?}");
+
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            hold_purge(&mut isis, 3, 5);
+            recv_psnp(&mut isis, Level::L2, psnp(2, &[(3, 5)]));
+            assert_eq!(to_send(&isis), [3], "PSNP, {network_type:?}");
+            assert_eq!(to_report(&isis), NONE, "PSNP, {network_type:?}");
+        }
+    }
+
+    /// A purge both hold is the same on both sides: nothing is asked for
+    /// and nothing sent, and on a point-to-point circuit it is the
+    /// acknowledgement of the purge.
+    #[tokio::test]
+    async fn a_purge_both_hold_is_the_same() {
+        for network_type in [NetworkType::Lan, NetworkType::P2p] {
+            let mut isis = isis_with_neighbor(network_type, NfsmState::Up);
+            hold_purge(&mut isis, 3, 5);
+            recv_csnp(&mut isis, Level::L2, csnp_listing(purge(3, 5)));
+            assert_eq!(to_send(&isis), NONE, "CSNP, {network_type:?}");
+            assert_eq!(to_report(&isis), NONE, "CSNP, {network_type:?}");
+        }
+
+        let mut isis = isis_with_neighbor(NetworkType::P2p, NfsmState::Up);
+        hold_purge(&mut isis, 3, 5);
+        mark_to_send(&mut isis);
+        recv_psnp(&mut isis, Level::L2, psnp_listing(purge(3, 5)));
+        assert_eq!(to_send(&isis), NONE, "acknowledged");
+        assert_eq!(to_report(&isis), NONE);
+    }
+
+    /// The sequence number comes first: the purge of an older version
+    /// than the one held is older, and its sender is sent the LSP.
+    #[tokio::test]
+    async fn a_purge_of_an_older_version_a_neighbor_lists_is_older() {
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        hold(&mut isis, 3, 5);
+        recv_csnp(&mut isis, Level::L2, csnp_listing(purge(3, 4)));
+        assert_eq!(to_send(&isis), [3], "CSNP");
+        assert_eq!(to_report(&isis), NONE, "CSNP");
+
+        let mut isis = isis_with_neighbor(NetworkType::Lan, NfsmState::Up);
+        hold(&mut isis, 3, 5);
+        recv_psnp(&mut isis, Level::L2, psnp_listing(purge(3, 4)));
+        assert_eq!(to_send(&isis), [3], "PSNP");
+        assert_eq!(to_report(&isis), NONE, "PSNP");
+    }
+
     /// What a CSNP is for: the neighbour lists what it holds, and what
     /// it does not list, or lists as older, it is sent.
     #[tokio::test]
@@ -2857,5 +3003,242 @@ mod lsp_recv_arrival_limit_tests {
         settle(&mut isis);
         receive(&mut isis, 1);
         assert_eq!(acknowledged(&isis), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod lsp_recv_purge_tests {
+    use super::*;
+    use crate::isis::Isis;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer, NetworkType};
+    use crate::isis::lsdb::Lsa;
+
+    /// The circuit the LSP arrives on, and another one it is sent on.
+    const IFINDEX: u32 = 7;
+    const OTHER_IFINDEX: u32 = 8;
+    const BOTH: [NetworkType; 2] = [NetworkType::Lan, NetworkType::P2p];
+
+    fn sys(n: u8) -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        }
+    }
+
+    /// The LSP of a third router, as the neighbour floods it.
+    fn id() -> IsisLspId {
+        IsisLspId::new(sys(9), 0, 0)
+    }
+
+    /// An instance with two circuits of the given type. Router 2 is the
+    /// neighbour on the first; both have their flooding state.
+    fn isis_with_two_circuits(network_type: NetworkType) -> Isis {
+        let mut isis = fresh_isis();
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            let mut link = IsisLink {
+                ifindex,
+                ptx: ptx.clone(),
+                read_task: tokio::spawn(async {}),
+                flags: netlink_packet_route::link::LinkFlags::empty(),
+                circuit_id: 0,
+                config: LinkConfig {
+                    network_type: Some(network_type),
+                    ..Default::default()
+                },
+                state: LinkState::default(),
+                timer: LinkTimer::default(),
+            };
+            if ifindex == IFINDEX {
+                let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, network_type, sys(2), None);
+                nbr.state = NfsmState::Up;
+                link.state.nbrs.get_mut(&Level::L2).insert(sys(2), nbr);
+                *link.state.adj.get_mut(&Level::L2) =
+                    Some((IsisNeighborId::from_sys_id(&sys(2), 0), None));
+            }
+            isis.links.insert(ifindex, link);
+            isis.lsdb.get_mut(&Level::L2).adj_set(ifindex);
+        }
+        isis
+    }
+
+    /// Version `seq_number` of LSP `lsp_id` arrives from the neighbour
+    /// with the given lifetime: none is its purge.
+    fn receive_as(isis: &mut Isis, lsp_id: IsisLspId, seq_number: u32, hold_time: u16) {
+        let lsp = IsisLsp {
+            lsp_id,
+            hold_time,
+            seq_number,
+            ..Default::default()
+        };
+        lsp_recv(
+            &mut isis.link_top(IFINDEX).unwrap(),
+            Level::L2,
+            lsp,
+            Vec::new(),
+        );
+    }
+
+    /// Version `seq_number` of the third router's LSP arrives.
+    fn receive(isis: &mut Isis, seq_number: u32) {
+        receive_as(isis, id(), seq_number, 1200);
+    }
+
+    /// The purge of version `seq_number` of it arrives.
+    fn receive_purge(isis: &mut Isis, seq_number: u32) {
+        receive_as(isis, id(), seq_number, 0);
+    }
+
+    const LSP: bool = false;
+    const PURGE: bool = true;
+
+    /// What the database holds of the LSP: the version, and whether it
+    /// is the purge of it.
+    fn held(isis: &Isis) -> Option<(u32, bool)> {
+        let lsdb = isis.lsdb.get(&Level::L2);
+        lsdb.get(&id())
+            .map(|lsa| (lsa.lsp.seq_number, lsa.lsp.hold_time == 0))
+    }
+
+    /// What the next PSNP to the neighbour acknowledges, the same way.
+    fn acknowledged(isis: &Isis) -> Option<(u32, bool)> {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&IFINDEX).unwrap();
+        let entry = flood.ssn.0.get(&id())?;
+        Some((entry.seq_number, entry.hold_time == 0))
+    }
+
+    /// Whether the LSP is to be sent on the given circuit.
+    fn to_send_on(isis: &Isis, ifindex: u32) -> bool {
+        let flood = isis.lsdb.get(&Level::L2).adj.get(&ifindex).unwrap();
+        flood.srm.0.contains_key(&id())
+    }
+
+    /// The PSNP has gone and the LSP has been sent on: nothing is
+    /// pending for it on either circuit.
+    fn settle(isis: &mut Isis) {
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            let flood = isis.lsdb.get_mut(&Level::L2).adj.get_mut(&ifindex).unwrap();
+            flood.ssn.0.clear();
+            flood.srm.0.clear();
+        }
+    }
+
+    /// A purge arrives with the sequence number of the LSP this router
+    /// holds. It is the newer of the two: stored over the LSP, sent on,
+    /// and on a point-to-point circuit acknowledged as the purge. It
+    /// used to read as the LSP arriving again, and the LSP stayed until
+    /// its lifetime ran out.
+    #[tokio::test]
+    async fn a_purge_with_the_sequence_number_held_is_taken_and_sent_on() {
+        for network_type in BOTH {
+            let mut isis = isis_with_two_circuits(network_type);
+            receive(&mut isis, 5);
+            assert_eq!(held(&isis), Some((5, LSP)));
+            settle(&mut isis);
+
+            receive_purge(&mut isis, 5);
+            assert_eq!(held(&isis), Some((5, PURGE)), "{network_type:?}");
+            assert!(to_send_on(&isis, OTHER_IFINDEX), "{network_type:?}");
+            assert!(!to_send_on(&isis, IFINDEX), "{network_type:?}");
+            let acknowledgement = (network_type == NetworkType::P2p).then_some((5, PURGE));
+            assert_eq!(acknowledged(&isis), acknowledgement, "{network_type:?}");
+        }
+    }
+
+    /// The other way round: the LSP arrives and this router holds the
+    /// purge of it. The purge stays, and it goes back to the neighbour,
+    /// which has the older of the two. Nothing is acknowledged and
+    /// nothing sent on.
+    #[tokio::test]
+    async fn the_lsp_a_purge_held_has_purged_is_answered_with_the_purge() {
+        for network_type in BOTH {
+            let mut isis = isis_with_two_circuits(network_type);
+            receive_purge(&mut isis, 5);
+            assert_eq!(held(&isis), Some((5, PURGE)));
+            settle(&mut isis);
+
+            receive(&mut isis, 5);
+            assert_eq!(held(&isis), Some((5, PURGE)), "{network_type:?}");
+            assert!(to_send_on(&isis, IFINDEX), "{network_type:?}");
+            assert_eq!(acknowledged(&isis), None, "{network_type:?}");
+            assert!(!to_send_on(&isis, OTHER_IFINDEX), "{network_type:?}");
+        }
+    }
+
+    /// The purge this router holds, arriving again, is the same: on a
+    /// point-to-point circuit it is acknowledged, and nothing is sent.
+    #[tokio::test]
+    async fn the_purge_held_is_acknowledged_when_it_arrives_again() {
+        for network_type in BOTH {
+            let mut isis = isis_with_two_circuits(network_type);
+            receive_purge(&mut isis, 5);
+            settle(&mut isis);
+
+            receive_purge(&mut isis, 5);
+            assert_eq!(held(&isis), Some((5, PURGE)), "{network_type:?}");
+            let acknowledgement = (network_type == NetworkType::P2p).then_some((5, PURGE));
+            assert_eq!(acknowledged(&isis), acknowledgement, "{network_type:?}");
+            assert!(!to_send_on(&isis, IFINDEX), "{network_type:?}");
+            assert!(!to_send_on(&isis, OTHER_IFINDEX), "{network_type:?}");
+        }
+    }
+
+    /// The sequence number comes first. The purge of an older version
+    /// than the one held is older, and the neighbour is sent the LSP; a
+    /// newer version than the purge held is newer, and is taken.
+    #[tokio::test]
+    async fn a_sequence_number_comes_before_a_purge() {
+        let mut isis = isis_with_two_circuits(NetworkType::P2p);
+        receive(&mut isis, 5);
+        settle(&mut isis);
+        receive_purge(&mut isis, 4);
+        assert_eq!(held(&isis), Some((5, LSP)));
+        assert!(to_send_on(&isis, IFINDEX));
+        assert_eq!(acknowledged(&isis), None);
+
+        let mut isis = isis_with_two_circuits(NetworkType::P2p);
+        receive_purge(&mut isis, 5);
+        settle(&mut isis);
+        receive(&mut isis, 6);
+        assert_eq!(held(&isis), Some((6, LSP)));
+        assert_eq!(acknowledged(&isis), Some((6, LSP)));
+        assert!(to_send_on(&isis, OTHER_IFINDEX));
+    }
+
+    /// A neighbour purges one of this router's own LSPs, with the
+    /// sequence number the LSP has here. The LSP is originated again
+    /// with the next one, which is how the purge is undone everywhere;
+    /// this router's copy stays as it is. Read as the LSP arriving
+    /// again, the purge left the other routers without the LSP until
+    /// its next refresh.
+    #[tokio::test]
+    async fn a_purge_of_this_routers_own_lsp_has_it_originated_again() {
+        for network_type in BOTH {
+            let mut isis = isis_with_two_circuits(network_type);
+            let own = IsisLspId::new(isis.config.net.sys_id(), 0, 0);
+            let mut lsa = Lsa::new(IsisLsp {
+                lsp_id: own,
+                hold_time: 1200,
+                seq_number: 5,
+                ..Default::default()
+            });
+            lsa.originated = true;
+            isis.lsdb.get_mut(&Level::L2).map.insert(own, lsa);
+
+            receive_as(&mut isis, own, 5, 1200);
+            let asked = std::iter::from_fn(|| isis.rx.try_recv().ok())
+                .take(64)
+                .any(|msg| matches!(msg, Message::LspOriginate(..)));
+            assert!(!asked, "its own LSP coming back, {network_type:?}");
+
+            receive_as(&mut isis, own, 5, 0);
+            let asked = std::iter::from_fn(|| isis.rx.try_recv().ok())
+                .take(64)
+                .any(|msg| matches!(msg, Message::LspOriginate(Level::L2, Some(5))));
+            assert!(asked, "{network_type:?}");
+            let lsa = isis.lsdb.get(&Level::L2).get(&own).unwrap();
+            assert_eq!((lsa.lsp.seq_number, lsa.lsp.hold_time), (5, 1200));
+        }
     }
 }
