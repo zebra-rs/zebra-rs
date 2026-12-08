@@ -1,0 +1,29 @@
+# g2 — the router in the middle, and the DIS of both LANs (priority 100
+# against the default 64).
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.88.2/32
+- if-name: g2-g1
+  ipv4:
+    address: 192.168.88.2/24
+- if-name: g2-g3
+  ipv4:
+    address: 192.168.87.2/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0002.00
+    hostname: g2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: g2-g1
+      priority: 100
+      ipv4:
+        enabled: true
+    - if-name: g2-g3
+      priority: 100
+      ipv4:
+        enabled: true

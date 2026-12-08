@@ -174,6 +174,34 @@ impl Lsdb {
     pub fn iter(&self) -> Iter<'_, IsisLspId, Lsa> {
         self.map.iter()
     }
+
+    /// The LSPs that have lifetime left: what the routes are computed
+    /// from, and everything else that is read out of what an LSP says
+    /// (ISO 10589 7.2.5).
+    ///
+    /// An LSP with no Remaining Lifetime is a purge. It is kept for a
+    /// minute so that it reaches every neighbour, and it says one thing:
+    /// that the LSP is gone. The purge this router makes is a header and
+    /// nothing else (`expire_lsp`). One that a neighbour sends may still
+    /// have every TLV of the LSP it purges: FRR sends an LSP whose
+    /// lifetime runs out there as it held it.
+    ///
+    /// Those TLVs were read for as long as the purge was kept. The
+    /// neighbours, the prefixes and the name of a router that was gone
+    /// stayed for a minute after the purge said so, and the routes
+    /// through it with them.
+    ///
+    /// `iter` and `get` are for what handles the LSPs themselves:
+    /// flooding, the sequence numbers PDUs, the timers, and the commands
+    /// that list the database.
+    pub fn live(&self) -> impl Iterator<Item = (&IsisLspId, &Lsa)> {
+        self.map.iter().filter(|(_, lsa)| lsa.lsp.hold_time != 0)
+    }
+
+    /// The LSP `key`, when it has lifetime left.
+    pub fn live_get(&self, key: &IsisLspId) -> Option<&Lsa> {
+        self.map.get(key).filter(|lsa| lsa.lsp.hold_time != 0)
+    }
 }
 
 fn lsdb_timer(tx: &MsgSender, level: Level, key: IsisLspId, tick: u16, ev: LsdbEvent) -> Timer {
@@ -330,7 +358,7 @@ pub(super) fn rebuild_sys_state(
     // fragment number so the "first SRv6 End SID wins" rule has
     // deterministic ordering.
     let mut frags: Vec<&IsisLsp> = lsdb_level
-        .iter()
+        .live()
         .filter(|(id, _)| id.sys_id() == *sys_id && !id.is_pseudo())
         .map(|(_, lsa)| &lsa.lsp)
         .collect();
@@ -424,10 +452,8 @@ pub(super) fn rebuild_sys_state(
     // constraint in the lowest-numbered LSP used.
     //
     // A purged fragment (lifetime 0) withdraws its definitions, whatever
-    // it still carries: it lingers in the LSDB for ZeroAgeLifetime so the
-    // purge can flood, and must not keep a withdrawn definition winning
-    // meanwhile.
-    let fads = frags.iter().filter(|f| f.hold_time != 0).flat_map(|f| {
+    // it still carries: it is not among `frags`.
+    let fads = frags.iter().flat_map(|f| {
         f.tlvs.iter().flat_map(|t| match t {
             IsisTlv::RouterCap(cap) => lsp_cap_view(cap).fads,
             _ => Vec::new(),
@@ -789,7 +815,7 @@ pub(super) fn rebuild_reach_v4(top: &mut IsisTop, level: Level) {
     let style = top.config.metric_style();
     let self_sys_id = top.config.net.sys_id();
     let mut routers: BTreeMap<IsisSysId, Vec<&IsisLsp>> = BTreeMap::new();
-    for (id, lsa) in top.lsdb.get(&level).iter() {
+    for (id, lsa) in top.lsdb.get(&level).live() {
         if !id.is_pseudo() && id.sys_id() != self_sys_id {
             routers.entry(id.sys_id()).or_default().push(&lsa.lsp);
         }
@@ -885,12 +911,11 @@ pub fn expire_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
 
 /// An entry goes: a purge, at the end of the minute it is kept.
 ///
-/// The routes are computed again. A purge that this router made of an
-/// LSP is its header alone, and nothing was routed by it. One that a
-/// neighbour sent may still have the TLVs of the LSP it purges, and
-/// what they say is read for as long as the purge is kept: the routes
-/// they gave stayed when the purge went, until something else caused a
-/// computation.
+/// A purge is not among the LSPs that are read (`Lsdb::live`), whatever
+/// TLVs it has, and what is read is the same without it. Its router is
+/// read again and the routes are computed again all the same: that is
+/// one computation for a purge, and it does not rest on every reader of
+/// the database leaving a purge alone.
 pub fn remove_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
     if top.lsdb.get_mut(&level).remove(&key).is_none() {
         return;
@@ -2408,12 +2433,10 @@ mod lsp_expiry_tests {
         }
     }
 
-    /// A purge that a neighbour sent may still have the TLVs of the LSP
-    /// it purges: a router that does not strip an LSP whose lifetime
-    /// runs out sends it so. When such a purge goes, what its TLVs said
-    /// goes with it and the routes are computed again. They were not,
-    /// and the routes those TLVs gave stayed. The same for the LSP of a
-    /// LAN, which the route computation alone reads.
+    /// When a purge goes the routes are computed again, with whatever
+    /// TLVs it had: a router that does not strip an LSP whose lifetime
+    /// runs out sends the purge so. They were not computed. The same for
+    /// the LSP of a LAN, which the route computation alone reads.
     #[tokio::test]
     async fn the_routes_are_computed_again_when_a_purge_goes() {
         let (mut isis, _prx) = isis_with_two_circuits();
@@ -2434,6 +2457,52 @@ mod lsp_expiry_tests {
         }
         assert_eq!(prefixes(&isis), ["192.0.0.0/24"]);
         assert_eq!(name(&isis).as_deref(), Some("far"));
+    }
+
+    /// A neighbour where an LSP runs out may send the whole LSP with no
+    /// lifetime, and not its header alone (FRR does). It is a purge all
+    /// the same. It is kept for its minute as it arrived, and nothing
+    /// of it is read: the prefixes of the fragment go, the routes are
+    /// computed again, and with LSP number zero the name of the router
+    /// goes too.
+    ///
+    /// The TLVs were read for that minute, and the routes to a router
+    /// that was gone stayed as long.
+    #[tokio::test]
+    async fn nothing_is_read_from_an_lsp_that_arrives_with_no_lifetime() {
+        let (mut isis, _prx) = isis_with_two_circuits();
+        receive(&mut isis, fragment(0, 1200));
+        receive(&mut isis, fragment(1, 1200));
+        assert_eq!(prefixes(&isis), ["192.0.0.0/24", "192.0.1.0/24"]);
+        *isis.spf_timer.get_mut(&Level::L2) = None;
+
+        receive(&mut isis, fragment(1, 0));
+
+        let lsa = held(&isis, id(1)).expect("the purge is kept");
+        assert_eq!(lsa.lsp.hold_time, 0);
+        assert_eq!(lsa.lsp.tlvs, fragment(1, 0).tlvs, "as it arrived");
+        assert!((58..=60).contains(&timer_of(&isis, id(1))));
+        assert_eq!(prefixes(&isis), ["192.0.0.0/24"]);
+        assert_eq!(name(&isis).as_deref(), Some("far"));
+        assert!(isis.spf_timer.get(&Level::L2).is_some());
+
+        receive(&mut isis, fragment(0, 0));
+
+        assert!(prefixes(&isis).is_empty());
+        assert_eq!(name(&isis), None);
+    }
+
+    /// A change of metric style reads the prefixes of every router
+    /// again, out of the LSPs that have lifetime left.
+    #[tokio::test]
+    async fn a_change_of_metric_style_reads_no_lsp_without_lifetime() {
+        let (mut isis, _prx) = isis_with_two_circuits();
+        receive(&mut isis, fragment(0, 1200));
+        receive(&mut isis, fragment(1, 0));
+
+        rebuild_reach_v4(&mut isis.top(), Level::L2);
+
+        assert_eq!(prefixes(&isis), ["192.0.0.0/24"]);
     }
 
     /// The message of a timer waits its turn. When a newer version of

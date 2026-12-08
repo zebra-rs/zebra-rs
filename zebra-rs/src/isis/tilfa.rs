@@ -298,7 +298,7 @@ fn srv6_endx_sid_for_link(
     // this level — with send-side LSP fragmentation the IS-reach
     // entry carrying the End.X can live in any fragment (same rule
     // as adj_sid_label_for_link).
-    for (lsp_id, lsa) in top.lsdb.get(&level).iter() {
+    for (lsp_id, lsa) in top.lsdb.get(&level).live() {
         if lsp_id.sys_id() != from_sys || lsp_id.is_pseudo() {
             continue;
         }
@@ -471,7 +471,7 @@ fn adj_sid_label_for_link(
     // adjacency carrying the adj-SID can live in any of them. Frag-0-
     // only would miss SIDs for any adjacency whose IS-reach entry the
     // packer placed in a higher fragment.
-    for (lsp_id, lsa) in top.lsdb.get(&level).iter() {
+    for (lsp_id, lsa) in top.lsdb.get(&level).live() {
         if lsp_id.sys_id() != from_sys || lsp_id.is_pseudo() {
             continue;
         }
@@ -866,5 +866,77 @@ mod carrier_tests {
             structure: Some(st(40, 8, 16)),
         };
         assert_eq!(csid_bits_endx(&endx, 1), None);
+    }
+}
+
+#[cfg(test)]
+mod link_sid_tests {
+    use isis_packet::neigh::{AdjSidFlags, IsisSubAdjSid, IsisSubSrv6EndXSid};
+    use isis_packet::{
+        Behavior, IsisLsp, IsisLspId, IsisTlv, IsisTlvExtIsReach, IsisTlvExtIsReachEntry,
+    };
+
+    use super::*;
+    use crate::isis::inst::Isis;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::lsdb::Lsa;
+
+    /// The adjacency SID and the End.X SID of a link are read out of the
+    /// LSPs of the router that has the link, of any fragment that has
+    /// lifetime left. A fragment may arrive with none and its links
+    /// still in it, from a neighbour where it ran out: the SIDs in it
+    /// are of a link that is gone, and no repair path is built of them.
+    #[tokio::test]
+    async fn the_sids_of_a_link_are_read_from_a_fragment_with_lifetime_left() {
+        let sys = |n: u8| IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        };
+        let end_x: Ipv6Addr = "2001:db8:9::8".parse().unwrap();
+        let link = IsisTlvExtIsReachEntry {
+            neighbor_id: IsisNeighborId::from_sys_id(&sys(8), 0),
+            metric: 10,
+            subs: vec![
+                neigh::IsisSubTlv::AdjSid(IsisSubAdjSid {
+                    flags: AdjSidFlags::new().with_v_flag(true).with_l_flag(true),
+                    weight: 0,
+                    sid: SidLabelValue::Label(24008),
+                }),
+                neigh::IsisSubTlv::Srv6EndXSid(IsisSubSrv6EndXSid {
+                    flags: 0,
+                    algo: Algo::Spf,
+                    weight: 0,
+                    behavior: Behavior::EndX,
+                    sid: end_x,
+                    sub2s: vec![],
+                }),
+            ],
+        };
+        let key = IsisLspId::new(sys(9), 0, 1);
+        let lsp = IsisLsp {
+            lsp_id: key,
+            hold_time: 1200,
+            tlvs: vec![IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+                entries: vec![link],
+            })],
+            ..Default::default()
+        };
+        let mut isis = fresh_isis();
+        isis.lsdb.get_mut(&Level::L2).map.insert(key, Lsa::new(lsp));
+        let from = isis.lsp_map.get_mut(&Level::L2).get_sys(&sys(9));
+        let to = isis.lsp_map.get_mut(&Level::L2).get_sys(&sys(8));
+
+        // The adjacency SID and the End.X SID of the link from 9 to 8.
+        let sids = |isis: &mut Isis| {
+            let top = isis.top();
+            let adj = adj_sid_label_for_link(&top, Level::L2, from, to, None);
+            let end_x = srv6_endx_sid_for_link(&top, Level::L2, from, to, None, None);
+            (adj, end_x.map(|info| info.sid))
+        };
+        assert_eq!(sids(&mut isis), (Some(24008), Some(end_x)));
+
+        let lsa = isis.lsdb.get_mut(&Level::L2).map.get_mut(&key);
+        lsa.expect("held").lsp.hold_time = 0;
+
+        assert_eq!(sids(&mut isis), (None, None));
     }
 }

@@ -424,7 +424,7 @@ fn other_style_routers(isis: &Isis, level: Level) -> Vec<IsisSysId> {
     let style = isis.config.metric_style();
     // Per router: (lists something in wide TLVs, in old-style TLVs).
     let mut sends: BTreeMap<IsisSysId, (bool, bool)> = BTreeMap::new();
-    for (id, lsa) in isis.lsdb.get(&level).iter() {
+    for (id, lsa) in isis.lsdb.get(&level).live() {
         if id.is_pseudo() || lsa.originated {
             continue;
         }
@@ -1006,7 +1006,7 @@ struct LinkTeIndex<'a> {
 impl<'a> LinkTeIndex<'a> {
     fn new(isis: &'a Isis, level: Level) -> Self {
         let mut links: BTreeMap<_, Vec<_>> = BTreeMap::new();
-        for (_, lsa) in isis.lsdb.get(&level).iter() {
+        for (_, lsa) in isis.lsdb.get(&level).live() {
             let from = lsa.lsp.lsp_id.neighbor_id();
             for entry in ReachTopology::Base.entries(&lsa.lsp) {
                 if let Some(te) = LinkTeJson::from_entry(entry) {
@@ -5259,6 +5259,67 @@ fn write_flex_algo_routes(
 mod tests {
     use super::*;
     use crate::rib::{Locator, LocatorBehavior};
+
+    /// What `show isis summary` warns of and what `show isis graph`
+    /// says of a link are read out of the LSPs that have lifetime left.
+    /// One that arrives with none and all it listed, from a neighbour
+    /// where it ran out, is of a router that is gone: it is not a router
+    /// on the other metric style, and its link has no TE metric to show.
+    #[tokio::test]
+    async fn an_lsp_with_no_lifetime_left_is_not_shown_as_what_its_router_says() {
+        use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+        use crate::isis::lsdb::Lsa;
+        use isis_packet::{
+            IsisLsp, IsisLspId, IsisSubLinkLoss, IsisTlvExtIsReach, IsisTlvIsReach,
+            IsisTlvIsReachEntry,
+        };
+
+        let sys = |n: u8| IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        };
+        let to = IsisNeighborId::from_sys_id(&sys(8), 0);
+        // Router 3 lists its neighbour on narrow metrics alone, which
+        // this router, on wide ones, does not read.
+        let narrow: IsisTlv = IsisTlvIsReach {
+            virtual_flag: 0,
+            entries: vec![IsisTlvIsReachEntry::new(to, 10)],
+        }
+        .into();
+        // Router 4 lists a link that loses packets.
+        let lossy: IsisTlv = IsisTlvExtIsReach {
+            entries: vec![IsisTlvExtIsReachEntry {
+                neighbor_id: to,
+                metric: 10,
+                subs: vec![NeighSubTlv::LinkLoss(IsisSubLinkLoss {
+                    anomalous: false,
+                    loss: 100,
+                })],
+            }],
+        }
+        .into();
+        let mut isis = fresh_isis();
+        for (n, tlv) in [(3, narrow), (4, lossy)] {
+            let lsp = IsisLsp {
+                lsp_id: IsisLspId::new(sys(n), 0, 0),
+                hold_time: 1200,
+                tlvs: vec![tlv],
+                ..Default::default()
+            };
+            isis.lsdb
+                .get_mut(&Level::L2)
+                .map
+                .insert(lsp.lsp_id, Lsa::new(lsp));
+        }
+        assert_eq!(other_style_routers(&isis, Level::L2), vec![sys(3)]);
+        assert_eq!(LinkTeIndex::new(&isis, Level::L2).links.len(), 1);
+
+        for lsa in isis.lsdb.get_mut(&Level::L2).map.values_mut() {
+            lsa.lsp.hold_time = 0;
+        }
+
+        assert_eq!(other_style_routers(&isis, Level::L2), vec![]);
+        assert_eq!(LinkTeIndex::new(&isis, Level::L2).links.len(), 0);
+    }
 
     /// `show isis summary` says the metric style, and the two things
     /// that go wrong with one silently: what is configured and has no

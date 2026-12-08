@@ -401,7 +401,7 @@ pub fn produce(
 
     let mut current: BTreeMap<BgpLsNlri, BgpLsAttr> = BTreeMap::new();
     for level in [super::level::Level::L1, super::level::Level::L2] {
-        for lsa in lsdb.get(&level).values() {
+        for (_, lsa) in lsdb.get(&level).live() {
             for (nlri, attr) in lsp_to_objects(level, &lsa.lsp) {
                 // A node spans multiple LSP fragments; the same NLRI key may
                 // recur. Keep the first non-empty attr (fragment 0 carries
@@ -535,6 +535,43 @@ mod tests {
         }
     }
 
+    /// A router and its link are withdrawn when its LSP arrives with no
+    /// lifetime, whatever the LSP still has in it: a neighbour where it
+    /// ran out may send the whole LSP so. It is kept for a minute, and
+    /// was advertised for that minute.
+    #[test]
+    fn produce_withdraws_an_lsp_that_has_no_lifetime_left() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let mut advertised: std::collections::BTreeMap<BgpLsNlri, BgpLsAttr> =
+            std::collections::BTreeMap::new();
+        let link = IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+            entries: vec![IsisTlvExtIsReachEntry {
+                neighbor_id: IsisNeighborId::from_sys_id(&sysid(2), 0),
+                metric: 10,
+                subs: vec![],
+            }],
+        });
+        let held = lsp(sysid(1), 0, 0, vec![link]);
+        produce(&levels_with_l2(held.clone()), &mut advertised, Some(&tx));
+        assert_eq!(advertised.len(), 2, "the router and its link");
+        let _ = rx.try_recv().expect("both are advertised");
+
+        let run_out = IsisLsp {
+            hold_time: 0,
+            ..held
+        };
+        produce(&levels_with_l2(run_out), &mut advertised, Some(&tx));
+
+        assert!(advertised.is_empty());
+        match rx.try_recv() {
+            Ok(crate::bgp::inst::Message::BgpLs { add, withdraw }) => {
+                assert!(add.is_empty());
+                assert_eq!(withdraw.len(), 2);
+            }
+            other => panic!("expected BgpLs withdraw, got {other:?}"),
+        }
+    }
+
     /// `produce` is a no-op when BGP isn't wired (`bgp_tx` is `None`).
     #[test]
     fn produce_noop_without_bgp() {
@@ -557,6 +594,8 @@ mod tests {
     fn lsp(sys: IsisSysId, pseudo: u8, frag: u8, tlvs: Vec<IsisTlv>) -> IsisLsp {
         IsisLsp {
             lsp_id: IsisLspId::new(sys, pseudo, frag),
+            // An LSP with lifetime left: one without is a purge.
+            hold_time: 1200,
             tlvs,
             ..Default::default()
         }

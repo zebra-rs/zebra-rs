@@ -184,7 +184,7 @@ fn mirror_sids_from_tlvs(protector: IsisSysId, tlvs: &[IsisTlv]) -> Vec<Received
 /// Pseudonode LSPs never carry them and are skipped.
 pub fn collect_received_mirror_sids(lsdb: &Lsdb) -> Vec<ReceivedMirrorSid> {
     let mut out = Vec::new();
-    for (id, lsa) in lsdb.iter() {
+    for (id, lsa) in lsdb.live() {
         if id.is_pseudo() {
             continue;
         }
@@ -240,7 +240,7 @@ fn mpls_bindings_from_tlvs(protector: IsisSysId, tlvs: &[IsisTlv]) -> Vec<Receiv
 /// Pseudonode LSPs never carry them and are skipped.
 pub fn collect_received_mpls_bindings(lsdb: &Lsdb) -> Vec<ReceivedMplsBinding> {
     let mut out = Vec::new();
-    for (id, lsa) in lsdb.iter() {
+    for (id, lsa) in lsdb.live() {
         if id.is_pseudo() {
             continue;
         }
@@ -255,7 +255,7 @@ pub fn collect_received_mpls_bindings(lsdb: &Lsdb) -> Vec<ReceivedMplsBinding> {
 /// it at, so the protected egress can build the redirect's transport
 /// label stack.
 pub fn node_te_router_id(lsdb: &Lsdb, sys_id: IsisSysId) -> Option<std::net::Ipv4Addr> {
-    for (id, lsa) in lsdb.iter() {
+    for (id, lsa) in lsdb.live() {
         if id.is_pseudo() || id.sys_id() != sys_id {
             continue;
         }
@@ -583,5 +583,80 @@ mod tests {
                 protected_fec: "2001:db8::3/128".parse().unwrap(),
             }]
         );
+    }
+
+    /// A protector's Mirror SID, its context label and its router ID are
+    /// read out of its LSP while that has lifetime left. The LSP may
+    /// arrive with none and every TLV still in it, from a neighbour
+    /// where it ran out: the protector says nothing then, and what it
+    /// protected is protected no more.
+    #[test]
+    fn nothing_is_collected_from_an_lsp_with_no_lifetime_left() {
+        use crate::isis::lsdb::Lsa;
+        use isis_packet::{
+            Algo, Behavior, BindingFlags, BindingPrefix, IsisBindingSubTlv, IsisLsp, IsisLspId,
+            IsisSub2ProtectedLocators, IsisSubSrv6MirrorSid, IsisTlvSidLabelBinding, IsisTlvSrv6,
+            IsisTlvTeRouterId, SidLabelValue, Srv6Locator,
+        };
+
+        let protector = IsisSysId {
+            id: [0, 0, 0, 0, 0, 4],
+        };
+        let mirror = IsisSubSrv6MirrorSid {
+            flags: 0,
+            behavior: Behavior::EndM,
+            sid: "2001:db8:a4:1::3".parse().unwrap(),
+            sub2s: vec![IsisMirrorSub2Tlv::ProtectedLocators(
+                IsisSub2ProtectedLocators {
+                    locator: "2001:db8:a3:1::/64".parse().unwrap(),
+                },
+            )],
+        };
+        let tlvs = vec![
+            IsisTlv::Srv6(IsisTlvSrv6 {
+                flags: 0u16.into(),
+                locators: vec![Srv6Locator {
+                    metric: 0,
+                    flags: 0,
+                    algo: Algo::Spf,
+                    locator: "2001:db8:a4:1::/64".parse().unwrap(),
+                    subs: vec![prefix::IsisSubTlv::Srv6MirrorSid(mirror)],
+                }],
+            }),
+            IsisTlv::SidLabelBinding(IsisTlvSidLabelBinding {
+                flags: BindingFlags::new().with_m_flag(true).with_f_flag(true),
+                weight: 0,
+                range: 1,
+                prefix: BindingPrefix::V6("2001:db8::3/128".parse().unwrap()),
+                subs: vec![IsisBindingSubTlv::SidLabel(SidLabelValue::Label(16003))],
+            }),
+            IsisTlv::TeRouterId(IsisTlvTeRouterId {
+                router_id: "10.0.0.4".parse().unwrap(),
+            }),
+        ];
+        let database = |lifetime: u16| {
+            let lsp = IsisLsp {
+                lsp_id: IsisLspId::new(protector, 0, 0),
+                hold_time: lifetime,
+                tlvs: tlvs.clone(),
+                ..Default::default()
+            };
+            let mut lsdb = Lsdb::default();
+            lsdb.map.insert(lsp.lsp_id, Lsa::new(lsp));
+            lsdb
+        };
+
+        let held = database(1200);
+        assert_eq!(collect_received_mirror_sids(&held).len(), 1);
+        assert_eq!(collect_received_mpls_bindings(&held).len(), 1);
+        assert_eq!(
+            node_te_router_id(&held, protector),
+            Some("10.0.0.4".parse().unwrap())
+        );
+
+        let run_out = database(0);
+        assert_eq!(collect_received_mirror_sids(&run_out), vec![]);
+        assert_eq!(collect_received_mpls_bindings(&run_out), vec![]);
+        assert_eq!(node_te_router_id(&run_out, protector), None);
     }
 }

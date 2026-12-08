@@ -5,6 +5,7 @@ number of the sender's choosing.
     isis_purge_send.py IFACE lsp LSP-ID SEQ NAME [zero]
     isis_purge_send.py IFACE purge LSP-ID SEQ [zero | kept NAME]
     isis_purge_send.py IFACE purge-held SYSTEM-ID LSP-ID WAIT-MS
+    isis_purge_send.py IFACE expire SYSTEM-ID LSP-ID
 
 A purge is an LSP with no Remaining Lifetime and nothing but its header.
 It has the sequence number of the LSP it purges: the router that purges
@@ -29,6 +30,13 @@ in), and reads LSP-ID among the LSPs that come back. Then it sends the
 purge, and waits for a version of LSP-ID with a larger sequence number.
 It fails unless one arrives within WAIT-MS: the source of an LSP that
 is purged under it originates it again.
+
+`expire` sends an LSP its receiver holds back to it with no Remaining
+Lifetime and everything else as it is held: its TLVs, and its checksum,
+which is not over the Remaining Lifetime and checks as before. That is
+what a router sends that keeps the whole LSP when its lifetime runs
+out, and not the header alone (FRR does). It learns the LSP as
+`purge-held` does.
 
 Every frame goes out with IFACE's own MAC address.
 """
@@ -149,7 +157,7 @@ def frame_of(mac, pdu):
 
 
 def l2_lsp_in(frame):
-    """(LSP ID, sequence number, lifetime) of the level-2 LSP in
+    """(LSP ID, sequence number, lifetime, PDU) of the level-2 LSP in
     `frame`, or None."""
     if len(frame) < 14 + len(LLC) + LSP_FIXED:
         return None
@@ -158,13 +166,15 @@ def l2_lsp_in(frame):
     pdu = frame[17:]
     if pdu[0] != 0x83 or pdu[4] & 0x1F != L2_LSP:
         return None
+    length = int.from_bytes(pdu[8:10], "big")
     lifetime = int.from_bytes(pdu[10:12], "big")
-    return pdu[12:20], int.from_bytes(pdu[20:24], "big"), lifetime
+    return pdu[12:20], int.from_bytes(pdu[20:24], "big"), lifetime, pdu[:length]
 
 
 def await_lsp(sock, ident, wait_ms, wanted):
-    """The first version of `ident` that arrives within `wait_ms` and
-    that `wanted` (sequence number, lifetime) holds for, or None."""
+    """(sequence number, PDU) of the first version of `ident` that
+    arrives within `wait_ms` and that `wanted` (sequence number,
+    lifetime) holds for, or None."""
     deadline = time.monotonic() + wait_ms / 1000
     while True:
         left = deadline - time.monotonic()
@@ -179,7 +189,13 @@ def await_lsp(sock, ident, wait_ms, wanted):
             continue
         seen = l2_lsp_in(received)
         if seen and seen[0] == ident and wanted(seen[1], seen[2]):
-            return seen[1]
+            return seen[1], seen[3]
+
+
+def expired(pdu):
+    """`pdu`, an LSP, with no Remaining Lifetime and nothing else
+    changed."""
+    return pdu[:10] + bytes(2) + pdu[12:]
 
 
 def main():
@@ -211,9 +227,10 @@ def main():
         elif what == "purge-held" and len(args) == 3:
             source, ident, wait_ms = system_id(args[0]), lsp_id(args[1]), int(args[2])
             sock.send(frame_of(mac, csnp(source)))
-            held = await_lsp(sock, ident, 3000, lambda seq, lifetime: lifetime != 0)
-            if held is None:
+            learned = await_lsp(sock, ident, 3000, lambda seq, lifetime: lifetime != 0)
+            if learned is None:
                 sys.exit(f"{args[1]} did not come back for a CSNP that lists nothing")
+            held = learned[0]
             sock.send(frame_of(mac, purge_of(ident, held)))
             again = await_lsp(sock, ident, wait_ms, lambda seq, lifetime: seq > held and lifetime != 0)
             if again is None:
@@ -221,7 +238,21 @@ def main():
                     f"{args[1]} purged with its sequence number {held}: "
                     f"not originated again within {wait_ms} ms"
                 )
-            print(f"{args[1]} purged with its sequence number {held}, originated again with {again}")
+            print(f"{args[1]} purged with its sequence number {held}, originated again with {again[0]}")
+        elif what == "expire" and len(args) == 2:
+            source, ident = system_id(args[0]), lsp_id(args[1])
+            sock.send(frame_of(mac, csnp(source)))
+            learned = await_lsp(sock, ident, 3000, lambda seq, lifetime: lifetime != 0)
+            if learned is None:
+                sys.exit(f"{args[1]} did not come back for a CSNP that lists nothing")
+            held, pdu = learned
+            if len(pdu) <= LSP_FIXED:
+                sys.exit(f"{args[1]} came back with no TLV: nothing to keep")
+            sock.send(frame_of(mac, expired(pdu)))
+            print(
+                f"{args[1]} sent back with no lifetime: sequence number {held}, "
+                f"{len(pdu)} octets, {len(pdu) - LSP_FIXED} of them TLVs"
+            )
         else:
             sys.exit(__doc__)
 
