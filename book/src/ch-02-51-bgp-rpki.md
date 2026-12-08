@@ -1,0 +1,545 @@
+# RPKI Origin Validation
+
+The RPKI tells a router which AS may originate a prefix. A network signs
+a ROA for its address space; a validator (Routinator, StayRTR,
+rpki-client, …) checks the signatures and hands the router the result as
+a list of **VRPs**, Validated ROA Payloads: a prefix, the longest length
+it may be announced at, and the AS that may announce it. The router
+compares every route it receives with that list (RFC 6811) and gives it
+one of three states:
+
+| State | |
+| --- | --- |
+| `valid` | A VRP covers the prefix, names the route's origin AS, and allows the route's length. |
+| `invalid` | VRPs cover the prefix, and none of them does that: another AS announces it, or it is announced more specifically than its owner allows. |
+| `not-found` | No VRP covers the prefix. Most of the Internet's address space that is not signed. |
+
+zebra-rs learns VRPs from validators over the RPKI-to-Router protocol
+(RTR, RFC 8210) and from its own configuration. The state is a mark on
+the route and nothing else: **no route is dropped, and none is
+preferred, until a policy says so** (RFC 8481). The usual policy drops
+`invalid` and leaves the rest alone.
+
+```
+rpki {
+  cache rtr1 {
+    address 192.0.2.10;
+    port 3323;
+  }
+  cache rtr2 {
+    address 2001:db8::10;
+    port 8282;
+  }
+  static 203.0.113.0/24 {
+    origin-as 65001;
+  }
+}
+
+policy RPKI-IN {
+  entry 10 {
+    action deny;
+    match {
+      rpki invalid;
+    }
+  }
+  entry 20 {
+    action permit;
+  }
+}
+
+router bgp {
+  neighbor 198.51.100.1 {
+    afi-safi ipv4 {
+      policy {
+        in RPKI-IN;
+      }
+    }
+  }
+}
+```
+
+There is nothing to turn on under `router bgp`. As soon as `rpki` has a
+cache or a static entry, every route of the families below is given its
+state, in the default instance and in every VRF.
+
+## What is validated
+
+- **IPv4 unicast and IPv6 unicast routes received from a neighbor**, eBGP
+  and iBGP alike, of the default instance and of every `router bgp vrf`.
+  All of them are validated against the one list of VRPs the router has.
+- A route of any other address family (VPN, EVPN, labeled-unicast,
+  flowspec, …) is `not-found`.
+- A route the router originates itself (`network`, redistribution) is
+  `not-found`.
+- A route imported into a VRF from VPNv4 or VPNv6 was not received from
+  a neighbor there, and is `not-found` in that VRF. Validation happens
+  where the route was learned.
+
+The **origin AS** of a route is the last AS of its AS_PATH. For a route
+with an empty AS_PATH, or one that ends in a confederation segment, it
+is the router's own AS. A route whose AS_PATH ends in an AS_SET has no
+origin AS: it is `invalid` if a VRP covers its prefix and `not-found` if
+none does.
+
+A VRP for **AS 0** matches no route (RFC 7607). It is how the holder of
+address space says that nobody may announce it: every route in it is
+`invalid`, unless another VRP makes it `valid`.
+
+## Acting on the state
+
+`match rpki` is a policy match like any other (see
+[Match](ch-05-02-policy-match.md#match-rpki)):
+
+```
+policy RPKI-IN {
+  entry 10 {
+    action deny;
+    match {
+      rpki invalid;
+    }
+  }
+  entry 20 {
+    action permit;
+    match {
+      rpki valid;
+    }
+    set {
+      local-preference {
+        set 200;
+      }
+    }
+  }
+  entry 30 {
+    action permit;
+  }
+}
+```
+
+The state takes no part in best-path selection by itself. A route that
+is `invalid` and that no policy drops is used and advertised like any
+other; `show bgp` marks it with `I`.
+
+In an inbound policy the state is the one just computed for the route.
+In an outbound policy it is the state the route was given when it was
+received. On a neighbor inside a VRF the same policy works the same way.
+
+## When the VRPs change
+
+A cache sends changes as they happen, and a route that was `not-found`
+this morning can be `invalid` this afternoon. When VRPs come or go,
+zebra-rs runs the routes they cover through inbound policy again, from
+what each neighbor sent: a route the policy dropped as `invalid` comes
+back when it no longer is, and one that has become `invalid` is taken
+out.
+
+Nothing is asked of the neighbors for this. zebra-rs keeps what every
+neighbor sent, whatever `soft-reconfiguration inbound` says, so **no
+Route Refresh is sent when VRPs change** (RFC 9324). Only the prefixes a
+changed VRP covers are looked at again.
+
+## Caches
+
+A `cache` is one validator, under a name of your choosing. The name is
+what `show` and the log call it.
+
+| Statement | Default | |
+| --- | --- | --- |
+| `address <ip>` | none | The cache, IPv4 or IPv6. Without one the cache is `idle (no address)`. |
+| `port <1-65535>` | 323 | The TCP port. 323 is the port RTR was given; validators listen elsewhere by default (Routinator on 3323, StayRTR on 8282). |
+| `vrf <name>` | the global table | The VRF the cache is reached through. See [below](#a-cache-in-a-vrf). |
+| `source-address <ip>` | chosen by the kernel | The local address of the connection. It must be of the family of `address`. |
+| `tcp-ao key-chain <name>` | none | Protect the connection with TCP-AO (RFC 5925), with a key of that key chain. See [below](#tcp-ao). |
+| `tcp-ao include-tcp-options <bool>` | `true` | Whether the TCP-AO MAC covers the TCP options. |
+| `refresh-interval <1-86400>` | the cache's, else 3600 | Seconds between two polls of the cache. |
+| `retry-interval <1-7200>` | the cache's, else 600 | Seconds before a failed query is tried again. |
+| `expire-interval <600-172800>` | the cache's, else 7200 | Seconds the cache's VRPs stay in use without a successful query. |
+
+A cache may not be named `static`, and there are at most 31 caches.
+
+### Several caches
+
+The router holds a session to every configured cache, and uses the
+**union** of what they say: a VRP is in effect while at least one cache,
+or the static configuration, has it. A new VRP counts as soon as the
+first cache sends it, and an old one goes when the last cache withdraws
+it. There is no order of preference between caches. With two caches, one
+can be restarted, or fall behind, without the router losing any VRP the
+other still has.
+
+### The three intervals
+
+A cache sends its own Refresh, Retry and Expire intervals with every
+answer, and zebra-rs uses them. A value configured here is used in the
+cache's place. Until a cache has answered, and with a cache that speaks
+the older version of the protocol (below), the defaults of RFC 8210
+apply: 3600, 600 and 7200 seconds.
+
+The Expire interval must be greater than the other two, as RFC 8210
+asks of a cache, and the commit checks it with the default in the place
+of an interval that is not configured: `refresh-interval 7200` alone is
+refused, since Expire would be 7200 too. A changed interval is in use
+from the commit on, and is what each timer runs for the next time it is
+started; a timer that is already running is not restarted.
+
+## Static VRPs
+
+```
+rpki {
+  static 192.0.2.0/24 {
+    origin-as 65001 {
+      max-length 26;
+    }
+    origin-as 65002;
+  }
+  static 2001:db8:100::/40 {
+    origin-as 0;
+  }
+}
+```
+
+A `static` entry is a VRP of your own. It counts exactly as one from a
+cache does, so it can make a route `valid` that the caches leave
+`not-found` or `invalid`, and — with another origin AS, or AS 0 — it can
+make routes `invalid`. It is the tool for the day a validator is wrong
+about one of your prefixes, and for a lab without a validator.
+
+| Statement | Default | |
+| --- | --- | --- |
+| `static <prefix>` | | The prefix the VRP covers. Host bits are refused: `192.0.2.1/24` fails the commit. |
+| `origin-as <as>` | | An AS that may originate it. Several may be listed. `0` authorizes nobody. |
+| `origin-as <as> max-length <n>` | the prefix's length | The longest prefix the AS may announce inside it. It cannot be shorter than the prefix, nor longer than 32 for IPv4 or 128 for IPv6. |
+
+Static VRPs cannot remove a VRP a cache sends. There is no local
+exception list (SLURM, RFC 8416): that belongs in the validator.
+
+## The session to a cache
+
+zebra-rs connects to the cache; it never listens for one. On the first
+connection it asks for everything (a *Reset Query*). After that it asks
+for what changed since the serial number it holds (a *Serial Query*),
+when the cache says there is something new (a *Serial Notify*) and
+every Refresh interval.
+
+- **An answer counts when it is complete.** The VRPs of an answer are
+  put into the table in one step when its End of Data arrives. A
+  connection that breaks in the middle of an answer changes nothing.
+- **A lost connection does not take the VRPs away.** What a cache sent
+  stays in use while the cache is unreachable, and goes when its Expire
+  interval has passed since its last complete answer. Routes it alone
+  covered are `not-found` from then on.
+- **A failed query is tried again after the Retry interval.** That is
+  600 seconds unless the cache or the configuration says otherwise. A
+  connection that could not even be attempted — no route to the cache
+  yet, a source address not yet on an interface — is tried again after
+  5 seconds instead, since nothing was asked of the cache.
+- **A cache is not dialed from a link-local address.** For a second or
+  two after an IPv6 address is configured the kernel checks it for a
+  duplicate, and would make a connection from the interface's
+  link-local address meanwhile. zebra-rs does not make that connection
+  (`no address to send from but the link-local fe80::…`) and tries
+  again after 5 seconds. A configured `source-address` is used as it
+  is, and so is a cache at a link-local address.
+- A connection attempt is given up after 30 seconds, and a query that
+  is not answered to its End of Data within 60 seconds fails the
+  session.
+- **A cache that comes back as another instance is not trusted with its
+  old data.** Every cache has a Session ID. When a cache answers under a
+  new one it has restarted with another database, and zebra-rs drops
+  the VRPs it learned from that cache at once, as RFC 8210 requires,
+  and asks for everything again.
+- Any other protocol error — a PDU that cannot be read or is out of
+  place, a withdrawal of a VRP that was never announced, an Error
+  Report from the cache — closes the connection. The VRPs stay, and
+  everything is asked for again after the Retry interval.
+- An answer of more than 4,000,000 VRPs is refused. The public VRP set
+  was a little over one million when this was written.
+
+**Protocol version.** zebra-rs speaks RTR version 1 (RFC 8210) and falls
+back to version 0 (RFC 6810) with a cache that knows only that. The
+version a cache answered in is kept for later connections to it;
+`clear rpki cache` starts at version 1 again. A version 0 cache sends no
+intervals, so the defaults or the configured ones are used. Router keys
+(BGPsec) that a version 1 cache sends are read and passed over.
+
+### Changing a cache
+
+| Change | What happens |
+| --- | --- |
+| `address`, `port` or `vrf` | It is another cache now. The session starts over and asks for everything. The VRPs the old one sent stay in use until the new answer is complete. |
+| `source-address`, `tcp-ao`, a key in the key chain | Another way to the same cache. The connection is closed and made again, and asks only for what changed. |
+| an interval | In use from the commit on (above). The session is not touched. |
+| the cache is deleted | Its VRPs go at once, except those another cache or the static configuration also has. |
+
+### A cache in a VRF
+
+Validators often sit on a management network. `vrf <name>` makes the
+connection in that VRF's routing table:
+
+```
+rpki {
+  cache rtr1 {
+    address 10.0.10.10;
+    port 3323;
+    vrf mgmt;
+    source-address 10.0.10.9;
+  }
+}
+```
+
+The VRF is only the way to the cache. The VRPs it sends are the
+router's, and every BGP instance validates with them, in whatever VRF it
+is.
+
+The cache has a session while the VRF exists. Until it does the cache is
+`idle (vrf mgmt not ready)`, and it is dialed the moment the VRF is
+there. A session is only ever made inside the VRF: the connection's
+socket is bound to the VRF's device. While the VRF has no route to a
+cache at an IPv4 address, the attempt fails at once and is made again
+every 5 seconds, because zebra-rs ends every VRF's IPv4 table in an
+[unreachable default](ch-00-02-interface-configuration.md#what-a-vrfs-table-ends-in).
+A VRF's IPv6 table is not closed that way: for a cache at an IPv6
+address the kernel then goes on to the global table, and if that has a
+route the attempt is sent there, gets no answer the VRF's socket can
+take, and is given up after 30 seconds, with the Retry interval to
+follow.
+
+When the VRF is deleted its connections are closed, and the cache sees
+them closed; what it sent stays in use until Expire, or until the VRF is
+back and the session with it.
+
+`vrf default` is not accepted: leave `vrf` out for the global table.
+
+### TCP-AO
+
+```
+key-chains {
+  key-chain RTR {
+    key 1 {
+      crypto-algorithm hmac-sha-1;
+      send-id 5;
+      recv-id 6;
+      key-string {
+        keystring "…";
+      }
+    }
+  }
+}
+rpki {
+  cache rtr1 {
+    address 192.0.2.10;
+    tcp-ao {
+      key-chain RTR;
+    }
+  }
+}
+```
+
+`tcp-ao` is what a BGP neighbor's `tcp-ao` is (see
+[TCP Authentication](ch-02-02-tcp-authentication.md)): a key of a key
+chain, which the cache must have too. **A cache with `tcp-ao` is never
+spoken to without the key.** While its key chain does not exist or has
+no key TCP-AO can use, the cache is
+`idle (key-chain RTR has no usable key)`, and it is dialed as soon as
+there is one. The key in use is the usable key with the lowest ID, as
+for a BGP neighbor. A changed key closes the connection and makes it
+again under the new one; keys are not rolled over inside a connection.
+
+`show rpki cache` names the key chain and the key's two IDs. The key
+itself is not shown, logged or traced.
+
+TCP-MD5, SSH and TLS transports are not offered.
+
+## Show
+
+| Command | |
+| --- | --- |
+| `show rpki` | The database: how many VRPs, how many of them each source has, where each cache's session stands, and the last change. |
+| `show rpki cache [<name>]` | Each cache, or one, in full. |
+| `show rpki table [ipv4\|ipv6]` | Every VRP. |
+| `show rpki prefix <prefix> [origin-as <as>]` | The VRPs that cover a prefix; with `origin-as`, the state a route from that AS would get and why. |
+| `show rpki as-number <as>` | The VRPs that name an AS. |
+| `show bgp rpki <valid\|invalid\|not-found> [ipv4\|ipv6]` | The routes in one state. IPv4 unicast when no family is named. |
+| `show bgp vrf <name> rpki <state> [ipv4\|ipv6]` | The same inside a VRF. |
+
+The `show rpki` commands take no `vrf`: there is one database. All of
+them render JSON under `-j`.
+
+```
+> show rpki
+RPKI validation database
+  VRPs: 2 (IPv4 1, IPv6 1)
+  Sources:
+    rtr1: 2, synced
+    rtr2: 0, idle (no address)
+    rtr3: 0, retry
+    static: 1
+  Last change: 00:01:40 ago, 2 added, 0 removed
+```
+
+A source's number is how many VRPs it has; a VRP two sources have is
+counted once in the total. The states of a cache:
+
+| State | |
+| --- | --- |
+| `idle (…)` | No session, and why: `no address`, `vrf X not ready`, `key-chain K has no usable key`. |
+| `connecting` | The connection is being made. |
+| `syncing (reset)`, `syncing (serial)` | A query is out — for everything, or for what changed — and its answer is not complete. |
+| `synced` | The last query was answered; the next is due at Refresh or at the cache's notice. |
+| `retry` | The last attempt failed; the next is due when the Retry interval is over. |
+
+```
+> show rpki cache rtr1
+RPKI cache rtr1
+  Address: 10.0.10.10, port 3323
+  VRF: mgmt
+  Source address: 10.0.10.9
+  TCP-AO: key-chain RTR, send-id 5, recv-id 6
+  State: synced, for 00:01:40
+  Protocol version: 1
+  Session ID: 7, serial: 1
+  VRPs: 2 (IPv4 1, IPv6 1)
+  Intervals in seconds:
+              Configured  Received  In use  Remaining
+    Refresh            -       300     300   00:03:20
+    Retry              -        60      60          -
+    Expire             -       900     900   00:13:20
+  Last End of Data: 00:01:40 ago
+  Connections: 1, Reset Queries: 1, Serial Queries: 0
+  Failures: 0, flushes: 0
+  Last error: none
+```
+
+The `VRF`, `Source address` and `TCP-AO` lines are there when they are
+configured. `Remaining` is the time until the Refresh poll, until the
+next attempt (Retry), and until the cache's VRPs are dropped (Expire).
+`flushes` counts the times the cache's VRPs were dropped because it
+came back under another Session ID. `Last error` keeps the reason of
+the last failure, in the cache's own words when it sent an Error
+Report.
+
+```
+> show rpki table
+Prefix         Max  Origin AS   Source
+192.0.2.0/24    24  65001       rtr1,static
+2001:db8::/32   48  65003       rtr1
+
+> show rpki prefix 192.0.2.0/25 origin-as 65001
+Route 192.0.2.0/25 from AS 65001: invalid
+Prefix        Max  Origin AS   Source  Result
+192.0.2.0/24   24  65001       static  longer than max-length
+192.0.2.0/24   24  65002       static  origin AS differs
+```
+
+`show rpki prefix … origin-as` answers the question an operator has
+when a route is marked `I`: each covering VRP with the reason it does
+not match (`origin AS differs`, `longer than max-length`,
+`AS 0 matches no route`) or `match`.
+
+> With a public cache `show rpki table` is more than a million lines.
+> Ask for `show rpki prefix` or `show rpki as-number` instead.
+
+### In `show bgp`
+
+While `rpki` is configured the route tables — `show bgp`,
+`show bgp ipv4`, `show bgp ipv6`, `longer-prefix`, a neighbor's
+`received-routes` — have the state in front of each route:
+
+```
+RPKI validation codes: V valid, I invalid, N Not found
+
+     Network            Next Hop            Metric LocPrf Weight Path
+V *>  10.1.0.0/24        192.168.0.1                            0 65001 i
+I *>  10.2.0.0/24        192.168.0.1                            0 65001 i
+N *>  10.3.0.0/24        192.168.0.1                            0 65001 i
+```
+
+A route's detail has the line `RPKI validation state: invalid`, and the
+JSON of these commands the key `rpki_validation_state`. Without `rpki`
+in the configuration the output is what it was: no column and no key.
+
+A route an inbound policy dropped is not in `show bgp`. Its state is in
+`show bgp neighbor <addr> received-routes`, which lists what the
+neighbor sent. (There is no `received-routes` inside a VRF yet.)
+
+## Clear
+
+```
+clear rpki cache [<name>]
+```
+
+Drops the session of one cache, or of all, and starts over: a new
+connection, version 1, and a query for everything. What the cache sent
+stays in use until the new answer is complete.
+
+## Tracing
+
+```
+rpki {
+  tracing {
+    session;
+    packet;
+    table;
+  }
+}
+```
+
+| Category | |
+| --- | --- |
+| `session` | Each cache's session: connections, state changes, queries answered, every error. |
+| `packet` | One line per PDU sent and received. A cache's whole database is one PDU per VRP: with a public cache, a million lines for every Reset Query. |
+| `table` | What each answer changed in the database. |
+| `all` | All three. |
+
+A tracing line is in force when it is entered. Without any of them the
+router still logs, as warnings, what must be known without asking: a
+cache that fails — once, and again only after it has answered a query
+in between — and VRPs that are dropped.
+
+## Validators tested
+
+zebra-rs was run against these, each in a container, on 2026-12-07:
+
+| | StayRTR 0.6.4 | RTRTR 0.3.3 | Routinator 0.16.2 |
+| --- | --- | --- | --- |
+| First synchronisation, version 1 | yes | yes | yes |
+| Serial Notify, then the change alone | yes | yes | yes |
+| A query under the Session ID of before the cache's restart | Error Report, closes | Cache Reset | Cache Reset |
+| What the router does then | drops the cache's VRPs, new connection, asks for everything | asks for everything on the same connection | the same |
+
+The public VRP set through StayRTR — 1,044,049 VRPs — was in the table
+1.1 seconds after the connection was made, in 170 MB of memory for the
+whole daemon.
+
+## Not yet
+
+- ASPA (AS_PATH verification) and RTR version 2.
+- The origin validation state extended community (RFC 8097), to carry
+  the state to iBGP neighbors.
+- RFC 8893's rule for outbound policy: the state of the route as it
+  will be sent, after `local-as`, `as-override` and the like have
+  changed its origin.
+- Validation of the routes the router originates.
+- Validation as a step of best-path selection. A policy that lowers
+  `local-preference` for `not-found`, or raises it for `valid`, does
+  the same in the open.
+- A database, or a set of caches, per VRF.
+
+## Coming from FRR
+
+| FRR | zebra-rs |
+| --- | --- |
+| `-M rpki` in `bgpd_options`, then `rpki` | `rpki { … }`: always there |
+| `rpki cache tcp HOST PORT preference N` | `rpki cache NAME { address HOST; port PORT; }`: a name of its own, and no preference — the caches' VRPs are united |
+| `rpki cache tcp HOST PORT source A.B.C.D …` | `source-address A.B.C.D` |
+| `rpki cache ssh …` | not offered; `tcp-ao` protects the session |
+| `rpki polling_period`, `rpki retry_interval`, `rpki expire_interval` | per cache: `refresh-interval`, `retry-interval`, `expire-interval`; unset, the cache's own values are used |
+| `rpki` inside `vrf NAME`, with caches of its own | one database for all VRFs; `rpki cache NAME vrf V` is the way to a cache |
+| `match rpki notfound` | `match rpki not-found` |
+| `show rpki prefix-table` | `show rpki table` |
+| `show rpki cache-server`, `show rpki cache-connection` | `show rpki cache`, `show rpki` |
+| `show rpki prefix P [ASN]` | `show rpki prefix P [origin-as ASN]` |
+| `show bgp [afi] [safi] rpki notfound` | `show bgp rpki not-found [ipv4\|ipv6]` |
+
+FRR applies a change of VRPs to the routes already received only where
+`soft-reconfiguration inbound` is configured. zebra-rs needs no setting
+for it.

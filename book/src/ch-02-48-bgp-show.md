@@ -26,6 +26,22 @@ RPKI validation codes: V valid, I invalid, N Not found
 `*>` marks a valid best path (`*=` a multipath), `i` after it marks an
 iBGP-learned route, and a leading `S` a stale one.
 
+While [`rpki`](ch-02-51-bgp-rpki.md) is configured, the IPv4 and IPv6
+unicast views have one more column in front: the route's RPKI origin
+validation state, `V`, `I` or `N`.
+
+```
+     Network            Next Hop            Metric LocPrf Weight Path
+V *>  10.1.0.0/24        192.168.0.1                            0 65001 i
+I *>  10.2.0.0/24        192.168.0.1                            0 65001 i
+N *>  10.3.0.0/24        192.168.0.1                            0 65001 i
+```
+
+The detail of a route (`show bgp <prefix>`) has the line
+`RPKI validation state: valid`, and the JSON of these views the key
+`rpki_validation_state` (`valid`, `invalid`, `not-found`). Without
+`rpki` there is no column, no line and no key.
+
 ## Per-family Loc-RIB
 
 ### `show bgp [<addr>|<prefix>]` (IPv4 unicast)
@@ -54,6 +70,14 @@ JSON (all unicast forms): an array of route objects with `prefix`,
 `valid`, `best`, `internal`, `route_type` (`iBGP`/`eBGP`), `next_hop`,
 `metric`, `local_pref`, `weight`, `as_path`, and `origin`. The `summary`
 forms instead return the summary object documented below.
+
+### `show bgp rpki <valid|invalid|not-found> [ipv4|ipv6]`
+
+The routes of the Loc-RIB in one RPKI validation state, in the layout
+of `show bgp`. IPv4 unicast when no family is named. The family comes
+after the state. See
+[RPKI Origin Validation](ch-02-51-bgp-rpki.md#show) for the `show rpki`
+commands, which list the VRPs and the caches.
 
 ### `show bgp vpnv4 [<addr>|<prefix>|summary]` / `show bgp vpnv6 …`
 
@@ -338,7 +362,10 @@ JSON: a single neighbor object, or an array of them.
 - `show bgp neighbor <addr> advertised-routes [ipv6|vpnv4|evpn]` — the
   Adj-RIB-Out (what this peer is being sent, after outbound policy).
 - `show bgp neighbor <addr> received-routes [ipv6|vpnv4|evpn]` — the
-  Adj-RIB-In (what this peer sent, before inbound policy).
+  Adj-RIB-In (what this peer sent, before inbound policy). With `rpki`
+  configured the IPv4 and IPv6 unicast views have the validation state
+  in front, as `show bgp` has: this is where the state of a route that
+  inbound policy dropped can be read.
 - `show bgp neighbor <addr> rtcv4` — the IPv4/IPv6 Route Target
   Constraints (RFC 4684) exchanged with the peer. See
   [Route Target Constraint](ch-02-07-bgp-rtc.md).
