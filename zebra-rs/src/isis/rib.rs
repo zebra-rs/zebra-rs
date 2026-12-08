@@ -1182,7 +1182,7 @@ fn build_rib_from_spf<F: IsisRibFamily>(
 pub(super) fn ipv6_capable_set(lsdb: &Lsdb) -> BTreeSet<IsisSysId> {
     let ipv6_proto: u8 = IsisProto::Ipv6.into();
     let mut set = BTreeSet::new();
-    for (lsp_id, lsa) in lsdb.iter() {
+    for (lsp_id, lsa) in lsdb.live() {
         for tlv in &lsa.lsp.tlvs {
             if let IsisTlv::ProtoSupported(ps) = tlv
                 && ps.nlpids.contains(&ipv6_proto)
@@ -2756,6 +2756,32 @@ pub fn mpls_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which routers do IPv6 is read out of the LSPs that have lifetime
+    /// left: one that arrives with none and the TLV still in it says
+    /// nothing of its router.
+    #[test]
+    fn the_ipv6_routers_are_those_whose_lsp_has_lifetime_left() {
+        use crate::isis::lsdb::Lsa;
+
+        let sys = |n: u8| IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        };
+        let mut lsdb = Lsdb::default();
+        for (n, lifetime) in [(4, 1200), (5, 0)] {
+            let lsp = IsisLsp {
+                lsp_id: IsisLspId::new(sys(n), 0, 0),
+                hold_time: lifetime,
+                tlvs: vec![IsisTlv::ProtoSupported(IsisTlvProtoSupported {
+                    nlpids: vec![IsisProto::Ipv6.into()],
+                })],
+                ..Default::default()
+            };
+            lsdb.map.insert(lsp.lsp_id, Lsa::new(lsp));
+        }
+
+        assert_eq!(ipv6_capable_set(&lsdb), BTreeSet::from([sys(4)]));
+    }
 
     #[test]
     fn authoritative_protections_withdraws_only_when_protector_present() {

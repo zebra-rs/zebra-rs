@@ -1,0 +1,25 @@
+# g3 — the router whose LSP is sent back with no lifetime. Its Hellos
+# promise 300 seconds (3 x 100), so that g2 keeps it as a neighbor while
+# it is silent: the LSP with no lifetime is then the only thing that
+# says g3 is gone. Its LSP has the default twenty minutes to live.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.88.3/32
+- if-name: g3-g2
+  ipv4:
+    address: 192.168.87.3/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0003.00
+    hostname: g3
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: g3-g2
+      hello:
+        multiplier: 100
+      ipv4:
+        enabled: true

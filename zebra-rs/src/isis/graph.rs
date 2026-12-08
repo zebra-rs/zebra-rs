@@ -288,7 +288,7 @@ pub fn graph(
     // TI-LFA can surface LAN identity. Fragments collapse into one
     // entry because LspMap keys by IsisNeighborId (no fragment byte).
     let mut nodes_to_process = Vec::new();
-    for (_, lsa) in top.lsdb.get(&level).iter() {
+    for (_, lsa) in top.lsdb.get(&level).live() {
         // RFC 9666 §6.1: Inside Routers MUST ignore the Proxy LSP in
         // their own SPF — they see the area's real topology, and
         // consuming the abstraction alongside it could loop. (The
@@ -431,7 +431,7 @@ pub fn graph(
                 };
             }
 
-            if top.lsdb.get(&level).get(&neighbor_lsp_id).is_none() {
+            if top.lsdb.get(&level).live_get(&neighbor_lsp_id).is_none() {
                 continue;
             }
             let to_id = top
@@ -552,7 +552,7 @@ pub fn graph_mt2(
     let adjacency_sids = BTreeMap::new(); // SR-MPLS adj SIDs are MT 0 only
 
     let mut nodes_to_process = Vec::new();
-    for (_, lsa) in top.lsdb.get(&level).iter() {
+    for (_, lsa) in top.lsdb.get(&level).live() {
         // Same RFC 9666 §6.1 Proxy-LSP exclusion as `graph()`.
         if top.config.area_proxy && top.area_proxy.proxy_sys_id == Some(lsa.lsp.lsp_id.sys_id()) {
             continue;
@@ -765,7 +765,7 @@ fn process_neighbor_link_mt2(
 ) {
     let neighbor_lsp_id: IsisLspId = entry.neighbor_id.into();
 
-    if top.lsdb.get(&level).get(&neighbor_lsp_id).is_none() {
+    if top.lsdb.get(&level).live_get(&neighbor_lsp_id).is_none() {
         return;
     }
 
@@ -843,7 +843,7 @@ pub fn graph_flex_algo(
     // participation is already gated by this filter.
     let peer_algos_at_level = top.peer_algos.get(&level);
     let mut nodes_to_process = Vec::new();
-    for (_, lsa) in top.lsdb.get(&level).iter() {
+    for (_, lsa) in top.lsdb.get(&level).live() {
         if !flex_algo_node_included(lsa, peer_algos_at_level, algo) {
             continue;
         }
@@ -899,7 +899,7 @@ pub fn graph_flex_algo(
             };
             let neighbor_lsp_id: IsisLspId = entry_reach.neighbor_id.into();
 
-            if top.lsdb.get(&level).get(&neighbor_lsp_id).is_none() {
+            if top.lsdb.get(&level).live_get(&neighbor_lsp_id).is_none() {
                 continue;
             }
 
@@ -1265,13 +1265,13 @@ pub(super) fn flex_algo_pruned_edges(
     constraints: &FadConstraints,
 ) -> Vec<PrunedEdge> {
     let mut out = Vec::new();
-    for (_, lsa) in lsdb.iter() {
+    for (_, lsa) in lsdb.live() {
         if !flex_algo_node_included(lsa, peer_algos, algo) {
             continue;
         }
         let from = lsa.lsp.lsp_id.neighbor_id();
         for entry in ReachTopology::Base.entries(&lsa.lsp) {
-            if lsdb.get(&entry.neighbor_id.into()).is_none() {
+            if lsdb.live_get(&entry.neighbor_id.into()).is_none() {
                 continue;
             }
             if let Some(why) = link_prune_reason(&advertised_link_attrs(entry), constraints) {
@@ -1376,6 +1376,38 @@ mod tests {
                 "own: {own}"
             );
         }
+    }
+
+    /// What an algorithm leaves out is told of the LSPs that have lifetime
+    /// left, as its graph is built of them: an LSP without is not read,
+    /// and a link to a router whose LSP is without is no link.
+    #[test]
+    fn an_lsp_with_no_lifetime_left_has_no_pruned_link() {
+        let max = 1_666_667; // 5 %
+        let constraints = FadConstraints {
+            max_link_loss: Some(max),
+            ..Default::default()
+        };
+        let peer_algos = BTreeMap::from([
+            (sys(1), BTreeSet::from([128])),
+            (sys(2), BTreeSet::from([128])),
+        ]);
+        let database = |run_out: u8| {
+            let mut lsdb = Lsdb::default();
+            let (id, a) = lsa(1, false, vec![lossy_edge(2, 3_333_333)]); // 10 %
+            lsdb.map.insert(id, a);
+            let (id, b) = lsa(2, false, vec![lossy_edge(1, 0)]);
+            lsdb.map.insert(id, b);
+            if let Some(lsa) = lsdb.map.get_mut(&IsisLspId::new(sys(run_out), 0, 0)) {
+                lsa.lsp.hold_time = 0;
+            }
+            lsdb
+        };
+        let pruned = |lsdb: &Lsdb| flex_algo_pruned_edges(lsdb, &peer_algos, 128, &constraints);
+
+        assert_eq!(pruned(&database(0)).len(), 1, "both have lifetime left");
+        assert_eq!(pruned(&database(1)), vec![], "the LSP that lists the link");
+        assert_eq!(pruned(&database(2)), vec![], "the LSP of its far end");
     }
 
     /// The one reader of an LSP's wide neighbour entries. The base
@@ -1747,7 +1779,7 @@ mod two_way_tests {
     use crate::isis::inst::Isis;
     use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
 
-    const STYLES: [MetricStyle; 5] = [
+    pub(super) const STYLES: [MetricStyle; 5] = [
         MetricStyle::Wide,
         MetricStyle::Narrow,
         MetricStyle::Transition,
@@ -1757,16 +1789,16 @@ mod two_way_tests {
 
     /// A system in these tests: the last octet of its system ID and its
     /// pseudonode ID. `(0, 0)` is this router, `(9, 1)` a LAN of router 9.
-    type Node = (u8, u8);
+    pub(super) type Node = (u8, u8);
 
-    fn id(node: Node) -> IsisNeighborId {
+    pub(super) fn id(node: Node) -> IsisNeighborId {
         let sys = IsisSysId {
             id: [0, 0, 0, 0, 0, node.0],
         };
         IsisNeighborId::from_sys_id(&sys, node.1)
     }
 
-    fn wide(to: &[Node]) -> IsisTlv {
+    pub(super) fn wide(to: &[Node]) -> IsisTlv {
         IsisTlv::ExtIsReach(IsisTlvExtIsReach {
             entries: to.iter().map(|to| wide_entry(*to, Vec::new())).collect(),
         })
@@ -1791,7 +1823,7 @@ mod two_way_tests {
     }
 
     /// The neighbours `to` as a router on `style` lists them.
-    fn listed(style: MetricStyle, to: &[Node]) -> Vec<IsisTlv> {
+    pub(super) fn listed(style: MetricStyle, to: &[Node]) -> Vec<IsisTlv> {
         let mut tlvs = Vec::new();
         if style.sends_wide() {
             tlvs.push(wide(to));
@@ -1802,7 +1834,7 @@ mod two_way_tests {
         tlvs
     }
 
-    fn mt2(to: &[Node]) -> IsisTlv {
+    pub(super) fn mt2(to: &[Node]) -> IsisTlv {
         IsisTlv::MtIsReach(IsisTlvMtIsReach {
             mt: MultiTopologyId::from(MtId::Ipv6Unicast.wire_id()),
             entries: to.iter().map(|to| wide_entry(*to, Vec::new())).collect(),
@@ -1830,7 +1862,11 @@ mod two_way_tests {
     /// IPv6 topology and in algorithm 128, but for those of `outside`.
     /// This router is in neither map, as in the daemon: what it is in is
     /// its configuration, and its own LSP is not read back into them.
-    fn isis(style: MetricStyle, lsps: Vec<(Node, u8, Vec<IsisTlv>)>, outside: &[u8]) -> Isis {
+    pub(super) fn isis(
+        style: MetricStyle,
+        lsps: Vec<(Node, u8, Vec<IsisTlv>)>,
+        outside: &[u8],
+    ) -> Isis {
         let mut isis = fresh_isis();
         isis.config.metric_style = Some(style);
         assert_eq!(
@@ -1864,7 +1900,7 @@ mod two_way_tests {
     }
 
     /// The graph's links, each from the system that reports it.
-    fn links(isis: &Isis, graph: &spf::Graph) -> BTreeSet<(Node, Node)> {
+    pub(super) fn links(isis: &Isis, graph: &spf::Graph) -> BTreeSet<(Node, Node)> {
         let map = isis.lsp_map.get(&Level::L2);
         let node = |vertex: usize| {
             let id = map.resolve_neighbor(vertex).expect("a vertex of the map");
@@ -1892,7 +1928,7 @@ mod two_way_tests {
         assert_eq!(pairs(true), pairs(false));
     }
 
-    const US: Node = (0, 0);
+    pub(super) const US: Node = (0, 0);
 
     /// Router 9 and this router report each other: the link is in the
     /// graph, both ways. Router 8 this router reports, and it reports
@@ -2121,5 +2157,143 @@ mod two_way_tests {
             BTreeSet::from([(US, (9, 0)), ((9, 0), US)])
         );
         incoming_mirror_outgoing(&graph);
+    }
+}
+
+#[cfg(test)]
+mod lifetime_tests {
+    //! The three graphs are built of the LSPs that have lifetime left
+    //! (ISO 10589 7.2.5). An LSP with none is a purge, whatever TLVs it
+    //! still has: a neighbour whose copy of an LSP runs out may send the
+    //! whole LSP with no lifetime, and it is kept so for a minute.
+    use super::two_way_tests::{Node, STYLES, US, id, isis, links, listed, mt2, wide};
+    use super::*;
+    use crate::isis::inst::Isis;
+
+    /// The fragment arrives from a neighbour where its lifetime has run
+    /// out: no lifetime, and everything it listed.
+    fn run_out(isis: &mut Isis, node: Node, fragment: u8) {
+        let key = IsisLspId::from_neighbor_id(id(node), fragment);
+        let lsa = isis.lsdb.get_mut(&Level::L2).map.get_mut(&key);
+        lsa.expect("an LSP of the database").lsp.hold_time = 0;
+    }
+
+    /// The links of the base topology, of the IPv6 topology and of
+    /// algorithm 128, in that order.
+    fn links_of_each_graph(isis: &mut Isis) -> [BTreeSet<(Node, Node)>; 3] {
+        let (base, _, _) = graph(&mut isis.top(), Level::L2);
+        let base = links(isis, &base);
+        let (ipv6, _, _) = graph_mt2(&mut isis.top(), Level::L2);
+        let ipv6 = links(isis, &ipv6);
+        let constraints = FadConstraints::default();
+        let (algo, _, _) = graph_flex_algo(&mut isis.top(), Level::L2, 128, &constraints);
+        let algo = links(isis, &algo);
+        [base, ipv6, algo]
+    }
+
+    /// The neighbours `to`, in the base topology and in the IPv6 one.
+    fn both(to: &[Node]) -> Vec<IsisTlv> {
+        vec![wide(to), mt2(to)]
+    }
+
+    fn two_way(pairs: &[(Node, Node)]) -> BTreeSet<(Node, Node)> {
+        pairs
+            .iter()
+            .flat_map(|(a, b)| [(*a, *b), (*b, *a)])
+            .collect()
+    }
+
+    /// The same links in each of the three graphs.
+    fn in_each(links: BTreeSet<(Node, Node)>) -> [BTreeSet<(Node, Node)>; 3] {
+        [links.clone(), links.clone(), links]
+    }
+
+    /// Router 8 is behind router 9, and router 9 lists it in its second
+    /// fragment. That fragment arrives with no lifetime and router 8
+    /// still in it: router 9 has no link to router 8, and nothing is
+    /// routed through one.
+    ///
+    /// The fragment was read like any other, for the minute it is kept.
+    #[tokio::test]
+    async fn a_fragment_with_no_lifetime_left_lists_no_neighbour() {
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, both(&[(9, 0)])),
+                ((9, 0), 0, both(&[US])),
+                ((9, 0), 1, both(&[(8, 0)])),
+                ((8, 0), 0, both(&[(9, 0)])),
+            ],
+            &[],
+        );
+        let whole = two_way(&[(US, (9, 0)), ((9, 0), (8, 0))]);
+        assert_eq!(links_of_each_graph(&mut isis), in_each(whole));
+
+        run_out(&mut isis, (9, 0), 1);
+
+        let left = two_way(&[(US, (9, 0))]);
+        assert_eq!(links_of_each_graph(&mut isis), in_each(left));
+    }
+
+    /// "If the LSP with LSP Number zero and remaining lifetime > 0, is
+    /// not present for a particular system then the Decision Process
+    /// shall not process any LSPs with non-zero LSP Number which may be
+    /// stored for that system" (ISO 10589 7.2.5). Router 9's LSP number
+    /// zero has no lifetime left, and its second fragment has, and lists
+    /// this router and router 8: there is no link to router 9, and so
+    /// none from it.
+    ///
+    /// A link to a router was a link when any LSP number zero of it was
+    /// held, a purge too.
+    #[tokio::test]
+    async fn a_router_whose_lsp_number_zero_has_no_lifetime_left_has_no_link() {
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, both(&[(9, 0)])),
+                ((9, 0), 0, both(&[US])),
+                ((9, 0), 1, both(&[US, (8, 0)])),
+                ((8, 0), 0, both(&[(9, 0)])),
+            ],
+            &[],
+        );
+        let whole = two_way(&[(US, (9, 0)), ((9, 0), (8, 0))]);
+        assert_eq!(links_of_each_graph(&mut isis), in_each(whole));
+
+        run_out(&mut isis, (9, 0), 0);
+
+        assert_eq!(links_of_each_graph(&mut isis), in_each(BTreeSet::new()));
+    }
+
+    /// What FRR sends when an LSP runs out there: the only LSP of router
+    /// 8, and that of the LAN of router 9, each with no lifetime and all
+    /// it listed. In every metric style, nothing is left of either.
+    #[tokio::test]
+    async fn a_router_and_a_lan_whose_lsps_have_no_lifetime_left_are_in_no_graph() {
+        let lan: Node = (9, 1);
+        for style in STYLES {
+            let mut isis = isis(
+                style,
+                vec![
+                    (US, 0, listed(style, &[lan, (8, 0)])),
+                    ((9, 0), 0, listed(style, &[lan])),
+                    (lan, 0, listed(style, &[US, (9, 0)])),
+                    ((8, 0), 0, listed(style, &[US])),
+                ],
+                &[],
+            );
+            let (whole, _, _) = graph(&mut isis.top(), Level::L2);
+            assert_eq!(
+                links(&isis, &whole),
+                two_way(&[(US, lan), ((9, 0), lan), (US, (8, 0))]),
+                "{style}"
+            );
+
+            run_out(&mut isis, lan, 0);
+            run_out(&mut isis, (8, 0), 0);
+
+            let (left, _, _) = graph(&mut isis.top(), Level::L2);
+            assert_eq!(links(&isis, &left), BTreeSet::new(), "{style}");
+        }
     }
 }
