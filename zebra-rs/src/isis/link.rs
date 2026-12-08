@@ -981,13 +981,20 @@ pub struct LinkState {
     // is given back with it then.
     pub bfd_holddown: Levels<BTreeSet<IsisSysId>>,
 
-    // Reverse map from BFD SessionKey → (Level, IsisSysId). Populated by
+    // Reverse map from BFD SessionKey → the adjacencies held down on that
+    // session. More than one where a neighbour is adjacent at level 1 and
+    // at level 2 on the circuit: the two adjacencies are over one path,
+    // between the same two addresses, and have one session. Populated by
     // process_bfd_down alongside bfd_holddown so that process_bfd_up can
-    // clear the hold-down pin even when the neighbour entry was already
+    // clear the hold-down pins even when the neighbour entries were already
     // removed from `nbrs` by nbr_hold_timer_expire (race: BFD recovers
-    // before the next IIH re-creates the entry). Cleaned up by
+    // before the next IIH re-creates them). Cleaned up by
     // nbr_hold_timer_expire and process_bfd_up on use.
-    pub bfd_holddown_nbr: HashMap<SessionKey, (Level, IsisSysId)>,
+    //
+    // A key is here for as long as an adjacency is held down on it, and
+    // that is one of the two things that keep the session
+    // (`bfd_session_in_use`).
+    pub bfd_holddown_nbr: HashMap<SessionKey, Vec<(Level, IsisSysId)>>,
 
     // DIS status.
     pub dis_status: Levels<DisStatus>,
@@ -1049,6 +1056,58 @@ impl LinkState {
         if self.level != level {
             self.level = level;
         }
+    }
+
+    /// The key of the single-hop BFD session to `nbr` over this link,
+    /// from the addresses of the two: the selection of
+    /// `packet::bfd_session_key`, v4 preferred and v6 link-local as the
+    /// fallback, so that a key built here is the one subscribed.
+    fn bfd_key_from_addrs(&self, ifindex: u32, nbr: &Neighbor) -> Option<SessionKey> {
+        let local_v4 = v4_primary(&self.v4addr).map(|e| e.prefix.addr());
+        let local_v6ll = v6ll_pick(&self.v6laddr);
+        let remote_v4 = nbr_v4_pick(&self.v4addr, &nbr.addr4);
+        let remote_v6ll = nbr_v6ll_pick(&nbr.addr6l);
+        let (local, remote) =
+            super::packet::bfd_session_addrs(local_v4, remote_v4, local_v6ll, remote_v6ll)?;
+        Some(SessionKey {
+            local,
+            remote,
+            ifindex,
+            multihop: false,
+        })
+    }
+
+    /// The key of the BFD session of the adjacency with `nbr`: the one it
+    /// was asked for under (`Neighbor::bfd_key`) where one is stored,
+    /// since that is the session there is, and otherwise the one the
+    /// addresses give, which is how `bfd_reconcile_all` asks for the
+    /// session of an adjacency that was up before BFD was configured.
+    pub(super) fn bfd_key_of(&self, ifindex: u32, nbr: &Neighbor) -> Option<SessionKey> {
+        nbr.bfd_key
+            .or_else(|| self.bfd_key_from_addrs(ifindex, nbr))
+    }
+
+    /// Whether anything on the link has a use for the BFD session at
+    /// `key`: an adjacency that is Up and whose session it is, or one
+    /// held down on it since it failed.
+    ///
+    /// A session is between two addresses on an interface, and a
+    /// neighbour that is adjacent at level 1 and at level 2 has the same
+    /// two for both. BFD keeps one session for one client and one key,
+    /// however often it is asked for, and drops it the first time it is
+    /// given back. An adjacency that ends therefore asks here before it
+    /// gives its session back. Before it did, the session went with the
+    /// first of the two adjacencies to end: the other stayed up with BFD
+    /// configured and no session, and nothing asked for one again, its
+    /// entry having the key it wants already.
+    pub(super) fn bfd_session_in_use(&self, ifindex: u32, key: &SessionKey) -> bool {
+        self.bfd_holddown_nbr.contains_key(key)
+            || [Level::L1, Level::L2].iter().any(|level| {
+                self.nbrs.get(level).values().any(|nbr| {
+                    nbr.state == NfsmState::Up
+                        && self.bfd_key_of(ifindex, nbr).as_ref() == Some(key)
+                })
+            })
     }
 }
 
@@ -1370,29 +1429,16 @@ impl Isis {
         link: &IsisLink,
         stored: impl Fn(&Neighbor) -> Option<SessionKey>,
     ) -> Vec<SessionKey> {
-        let local_v4 = v4_primary(&link.state.v4addr).map(|e| e.prefix.addr());
-        let local_v6ll = v6ll_pick(&link.state.v6laddr);
         let mut keys = Vec::new();
         for level in [Level::L1, Level::L2] {
             for nbr in link.state.nbrs.get(&level).values() {
                 if nbr.state != NfsmState::Up {
                     continue;
                 }
-                if let Some(key) = stored(nbr) {
-                    keys.push(key);
-                    continue;
-                }
-                let remote_v4 = nbr_v4_pick(&link.state.v4addr, &nbr.addr4);
-                let remote_v6ll = nbr_v6ll_pick(&nbr.addr6l);
-                if let Some((local, remote)) =
-                    super::packet::bfd_session_addrs(local_v4, remote_v4, local_v6ll, remote_v6ll)
+                if let Some(key) =
+                    stored(nbr).or_else(|| link.state.bfd_key_from_addrs(ifindex, nbr))
                 {
-                    keys.push(SessionKey {
-                        local,
-                        remote,
-                        ifindex,
-                        multihop: false,
-                    });
+                    keys.push(key);
                 }
             }
         }
@@ -1442,14 +1488,20 @@ impl Isis {
         // went on is dropped below, and the hold timer with it, so the
         // timer that stands in for one is set again: every neighbour held
         // down has an entry or a timer, and one of the two gives its
-        // session back if it is not heard from.
+        // session back if it is not heard from. One session can have a
+        // neighbour held down at both levels: the timer is for the longer
+        // of the hold times asked for, as in `process_bfd_down`.
         let held: Vec<(SessionKey, u16)> = link
             .state
             .bfd_holddown_nbr
             .iter()
-            .filter_map(|(key, (level, sys_id))| {
-                let nbr = link.state.nbrs.get(level).get(sys_id)?;
-                Some((*key, nbr.hold_time))
+            .filter_map(|(key, pins)| {
+                let hold_time = pins
+                    .iter()
+                    .filter_map(|(level, sys_id)| link.state.nbrs.get(level).get(sys_id))
+                    .map(|nbr| nbr.hold_time)
+                    .max()?;
+                Some((*key, hold_time))
             })
             .collect();
         for (key, hold_time) in held {

@@ -22,6 +22,11 @@ Feature: IS-IS gives a BFD session back when its neighbour is gone
   neighbour held down is given the hold time it last asked for: without
   a Hello in that time its session is given back.
 
+  Taking BFD off the link (`bfd enabled` deleted) gave back the sessions
+  of the neighbours that were Up, and left the one kept for a neighbour
+  held down, which is not. It is given back with them now and the
+  hold-down lifted: without BFD the adjacency is the Hellos' alone.
+
   r1 and r2 are on one point-to-point link, with BFD and a hold time of
   10 seconds (Hello every 2 seconds, multiplier 5). The link is a veth
   pair, so taking one end down takes the carrier from the other: both
@@ -87,6 +92,30 @@ Feature: IS-IS gives a BFD session back when its neighbour is gone
     And isis neighbor in namespace "r2" at level 2 on interface "i1" should be up
     And bfd session in namespace "r1" on interface "i1" should be up
     And bfd session in namespace "r2" on interface "i1" should be up
+
+  Scenario: BFD is taken off the link while its neighbour is held down
+    Given the test topology exists
+    When I drop bfd control packets in namespace "r2"
+    Then bfd session in namespace "r1" on interface "i1" should be down
+    And isis neighbor in namespace "r1" at level 2 on interface "i1" should not be up
+    And isis neighbor in namespace "r2" at level 2 on interface "i1" should not be up
+    When I apply command "delete router isis interface i1 bfd enabled" in namespace "r1"
+    And I apply command "delete router isis interface i1 bfd enabled" in namespace "r2"
+    Then show command "show bfd peers" in namespace "r1" should contain "No BFD sessions" within 8 seconds
+    And show command "show bfd peers" in namespace "r2" should contain "No BFD sessions" within 8 seconds
+    # Nothing holds the adjacency down now: it is back on Hellos alone.
+    And isis neighbor in namespace "r1" at level 2 on interface "i1" should be up
+    And isis neighbor in namespace "r2" at level 2 on interface "i1" should be up
+
+  Scenario: BFD is put back on the link
+    Given the test topology exists
+    When I restore bfd control packets in namespace "r2"
+    And I apply command "set router isis interface i1 bfd enabled true" in namespace "r1"
+    And I apply command "set router isis interface i1 bfd enabled true" in namespace "r2"
+    Then bfd session in namespace "r1" on interface "i1" should be up
+    And bfd session in namespace "r2" on interface "i1" should be up
+    And isis neighbor in namespace "r1" at level 2 on interface "i1" should be up
+    And isis neighbor in namespace "r2" at level 2 on interface "i1" should be up
 
   Scenario: A neighbour held down whose Hellos then stop is given up
     Given the test topology exists

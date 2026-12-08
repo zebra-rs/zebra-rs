@@ -279,7 +279,7 @@ pub fn srm_advertise(top: &mut LinkTop, level: Level, ifindex: u32) {
                 continue;
             }
 
-            let hold_time = lsa.hold_timer.as_ref().map_or(0, |timer| timer.rem_sec()) as u16;
+            let hold_time = lsa.remaining_lifetime();
 
             if !lsa.bytes.is_empty() {
                 let mut buf = BytesMut::from(&lsa.bytes[..]);
@@ -742,6 +742,137 @@ mod tests {
             out.push((ifindex, bytes[62], bytes[63]));
         }
         out
+    }
+
+    // -- The Remaining Lifetime an LSP is sent with.
+
+    /// The bytes of version `seq_number` of LSP `n`. The Remaining
+    /// Lifetime in them is FFFF, which nothing sends: what goes out is
+    /// written when the LSP is sent.
+    fn bytes_of(n: u8, seq_number: u32) -> Vec<u8> {
+        let mut bytes = vec![0; 64];
+        bytes[10..12].copy_from_slice(&[0xFF, 0xFF]);
+        bytes[62] = n;
+        bytes[63] = seq_number as u8;
+        bytes
+    }
+
+    fn version(n: u8, seq_number: u32, lifetime: u16) -> IsisLsp {
+        IsisLsp {
+            lsp_id: lsp_id(n),
+            seq_number,
+            checksum: 0x1111,
+            hold_time: lifetime,
+            ..Default::default()
+        }
+    }
+
+    /// Version `seq_number` of LSP `n` arrives on circuit 7 with this
+    /// Remaining Lifetime, none for a purge. The database takes it as
+    /// it takes any LSP off the wire, its timer started.
+    fn receive(isis: &mut Isis, n: u8, seq_number: u32, lifetime: u16) {
+        let mut top = isis.link_top(IFINDEX).unwrap();
+        let lsp = version(n, seq_number, lifetime);
+        crate::isis::lsdb::insert_lsp(&mut top, Level::L2, lsp, bytes_of(n, seq_number));
+        let held = isis.lsdb.get(&Level::L2).get(&lsp_id(n)).expect("held");
+        assert_eq!(
+            (held.lsp.seq_number, held.lsp.hold_time),
+            (seq_number, lifetime),
+            "the database takes the version"
+        );
+    }
+
+    /// This router purges its own LSP `n`: the purge is stored as its
+    /// own LSPs are.
+    fn originate_purge(isis: &mut Isis, n: u8, seq_number: u32) {
+        let mut top = isis.top();
+        crate::isis::lsdb::insert_self_originate(
+            &mut top,
+            Level::L2,
+            version(n, seq_number, 0),
+            Some(bytes_of(n, seq_number)),
+        );
+    }
+
+    /// The seconds left on the timer of LSP `n` in the database.
+    fn timer_of(isis: &Isis, n: u8) -> u64 {
+        let lsa = isis.lsdb.get(&Level::L2).get(&lsp_id(n)).expect("held");
+        lsa.hold_timer.as_ref().expect("a timer").rem_sec()
+    }
+
+    /// What went to the wire since the last call: (LSP, the Remaining
+    /// Lifetime it went with).
+    fn sent_lifetimes(prx: &mut UnboundedReceiver<PacketMessage>) -> Vec<(u8, u16)> {
+        let mut out = Vec::new();
+        while let Ok(PacketMessage::Send(packet, _, _, _)) = prx.try_recv() {
+            let Packet::Bytes(bytes) = packet else {
+                panic!("an LSP is sent as the bytes it was received in");
+            };
+            out.push((bytes[62], u16::from_be_bytes([bytes[10], bytes[11]])));
+        }
+        out
+    }
+
+    /// A purge that is passed on has no Remaining Lifetime. It is kept
+    /// for a minute and its timer counts that minute down, which is not
+    /// its lifetime: 59 went out, and the next router was sent an LSP.
+    #[tokio::test(start_paused = true)]
+    async fn a_purge_that_is_passed_on_has_no_lifetime_left() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        receive(&mut isis, 1, 5, 1200);
+        // Its purge, with the same sequence number.
+        receive(&mut isis, 1, 5, 0);
+        assert!(timer_of(&isis, 1) > 0, "the purge is kept for a while");
+
+        mark(&mut isis, OTHER_IFINDEX, 1);
+        pass(&mut isis, OTHER_IFINDEX);
+
+        assert_eq!(sent_lifetimes(&mut prx), [(1, 0)]);
+    }
+
+    /// The same for a purge this router originates, of its pseudonode
+    /// LSP when it stops being the DIS, say.
+    #[tokio::test(start_paused = true)]
+    async fn a_purge_this_router_originates_has_no_lifetime_left() {
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        originate_purge(&mut isis, 2, 6);
+        assert!(timer_of(&isis, 2) > 0, "the purge is kept for a while");
+
+        for ifindex in [IFINDEX, OTHER_IFINDEX] {
+            mark(&mut isis, ifindex, 2);
+            pass(&mut isis, ifindex);
+        }
+
+        assert_eq!(sent_lifetimes(&mut prx), [(2, 0), (2, 0)]);
+    }
+
+    /// An LSP that is not a purge goes out with what is left of its
+    /// lifetime, read off its timer when it is sent: not the lifetime
+    /// it arrived with, and not the one in the bytes kept of it.
+    #[tokio::test(start_paused = true)]
+    async fn an_lsp_is_sent_with_the_lifetime_it_has_left() {
+        use crate::context::Timer;
+
+        let (mut isis, mut prx) = isis_with_two_circuits();
+        receive(&mut isis, 3, 1, 1200);
+        // Five hundred seconds later its timer has 700 left.
+        let lsa = isis.lsdb.get_mut(&Level::L2).map.get_mut(&lsp_id(3));
+        lsa.unwrap().hold_timer = Some(Timer::once(700, || async {}));
+        // Two seconds of lifetime are lifetime still.
+        receive(&mut isis, 4, 1, 2);
+
+        for n in [3, 4] {
+            mark(&mut isis, OTHER_IFINDEX, n);
+        }
+        pass(&mut isis, OTHER_IFINDEX);
+
+        let sent = sent_lifetimes(&mut prx);
+        let [(3, long), (4, short)] = sent[..] else {
+            panic!("both LSPs go out, in the order of their IDs: {sent:?}");
+        };
+        // A timer has run for a moment by the time it is read.
+        assert!((698..=700).contains(&long), "{long}");
+        assert!((1..=2).contains(&short), "{short}");
     }
 
     // -- A point-to-point circuit: sent until acknowledged.

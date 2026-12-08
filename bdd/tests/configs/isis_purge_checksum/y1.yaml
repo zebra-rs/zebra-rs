@@ -1,0 +1,20 @@
+# y1 — the router that is sent the purges.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.95.1/32
+- if-name: y1-y2
+  ipv4:
+    address: 192.168.95.1/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0001.00
+    hostname: y1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: y1-y2
+      ipv4:
+        enabled: true

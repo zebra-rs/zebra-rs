@@ -1,0 +1,28 @@
+# q2 — the router in the middle: it passes purges on, and it is the DIS
+# of the LAN it shares with q1 (priority 100 against q1's default 64).
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.92.2/32
+- if-name: q2-q1
+  ipv4:
+    address: 192.168.92.2/24
+- if-name: q2-q3
+  ipv4:
+    address: 192.168.91.2/24
+router:
+  isis:
+    net: 49.0097.0000.0000.0002.00
+    hostname: q2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: q2-q1
+      priority: 100
+      ipv4:
+        enabled: true
+    - if-name: q2-q3
+      ipv4:
+        enabled: true

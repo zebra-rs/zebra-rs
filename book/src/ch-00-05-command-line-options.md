@@ -242,6 +242,32 @@ Writes the process ID to `PATH` on startup. This is useful for service
 managers and for the test harness to locate and stop the daemon. In
 `--daemon` mode it replaces the default `/var/run/zebra-rs.pid`.
 
+## Stopping zebra-rs
+
+SIGINT and SIGTERM both stop zebra-rs in order. Before it exits, with
+status 0, it takes back what nothing would find again after it:
+
+- the VRF devices it created, and the routes it installed in their
+  tables (a VRF it found and adopted stays, with its routes);
+- the bridge and VXLAN devices it set up;
+- its MPLS label routes, and the EVPN entries it put in the bridge
+  forwarding tables.
+
+SIGKILL ends it at once, and all of that stays in the kernel.
+
+`systemctl stop zebra-rs` sends both signals: the unit's
+`ExecStop=/bin/kill -INT`, and systemd's own SIGTERM as soon as that
+command has returned. The second signal does not cut short what the
+first began, and neither does a third: once it is stopping, zebra-rs
+ignores them.
+
+Releases up to v26.12.2 stopped in order at SIGINT only, and SIGTERM
+ended the process at once, behind a SIGINT as well. A plain `kill` and a
+`systemctl stop` both left the VRF devices behind.
+
+BDD coverage: `vrf_delete_routes` — a daemon stopped by SIGINT, by
+SIGTERM, and by the two together takes the VRF it created with it.
+
 ## `--vty-socket ADDRESS`
 
 Sets the address the management interface (the VTY gRPC server that

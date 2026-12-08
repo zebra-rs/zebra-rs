@@ -3185,6 +3185,79 @@ async fn isis_no_frame_sent(world: &mut World, interface: String, namespace: Str
     println!("✓ No IS-IS frame sent on {} in {}", interface, scoped);
 }
 
+/// Assert that the capture started by
+/// `I start capturing IS-IS frames sent on interface ...` comes to hold
+/// the purge of `lsp_id` (written `0000.0000.0099.00-00`): an LSP of
+/// either level with that ID and a Remaining Lifetime of zero. Waits up
+/// to 30 s for it.
+///
+/// The lifetime is read off the wire because a database cannot show it:
+/// a router that is sent the purge with seconds of lifetime left stores
+/// an LSP, with the same sequence number, the same TLVs and a hold time
+/// that counts down from the same minute. A failure lists every version
+/// of the LSP that did leave, with the lifetime it left with.
+#[then(
+    expr = "the LSP {string} should be sent on interface {string} in namespace {string} with no remaining lifetime"
+)]
+async fn isis_lsp_sent_with_no_lifetime(
+    world: &mut World,
+    lsp_id: String,
+    interface: String,
+    namespace: String,
+) {
+    // In a frame: 14 octets of Ethernet header and 3 of LLC, then the
+    // PDU, which has its Remaining Lifetime at 10, its LSP ID at 12 and
+    // its sequence number at 20.
+    const PDU: usize = 17;
+    let digits: String = lsp_id.chars().filter(char::is_ascii_hexdigit).collect();
+    let wanted: Vec<u8> = (0..digits.len() / 2)
+        .map(|i| u8::from_str_radix(&digits[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    assert!(
+        wanted.len() == 8 && digits.len() == 16,
+        "'{}' is not an LSP ID: eight octets, as in 0000.0000.0099.00-00",
+        lsp_id
+    );
+    let scoped = world.ns(&namespace);
+    let pcap = isis_out_capture_path(&scoped, &interface);
+    let mut sent: Vec<(u32, u16)> = Vec::new();
+    for _ in 0..30 {
+        // The dump file is root-owned; make it readable for the harness user.
+        let _ = netns::exec_in_netns(&scoped, "chmod", &["644", &pcap]).await;
+        let bytes = fs::read(&pcap).unwrap_or_else(|e| {
+            panic!("no capture file {} ({}): was the capture started?", pcap, e)
+        });
+        sent = pcap_isis_frames(&bytes)
+            .into_iter()
+            .map(|(_, frame)| frame)
+            .filter(|frame| {
+                matches!(isis_pdu_type(frame), 18 | 20)
+                    && frame.len() >= PDU + 24
+                    && frame[PDU + 12..PDU + 20] == wanted[..]
+            })
+            .map(|frame| {
+                (
+                    u32::from_be_bytes(frame[PDU + 20..PDU + 24].try_into().unwrap()),
+                    u16::from_be_bytes(frame[PDU + 10..PDU + 12].try_into().unwrap()),
+                )
+            })
+            .collect();
+        if sent.iter().any(|(_, lifetime)| *lifetime == 0) {
+            println!(
+                "✓ The purge of {} left {} in {}; (sequence number, remaining lifetime) of what was sent: {:?}",
+                lsp_id, interface, scoped, sent
+            );
+            return;
+        }
+        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+    }
+    panic!(
+        "no LSP {} with a Remaining Lifetime of zero left {} in {} within 30 seconds; \
+         (sequence number, remaining lifetime) of what was sent: {:?}",
+        lsp_id, interface, scoped, sent
+    );
+}
+
 /// Model a peer that only accepts IS-IS frames sent to a group MAC — how
 /// a hardware NOS behaves when its IS-IS CPU trap matches the AllISs /
 /// AllL1ISs / AllL2ISs DMACs and a unicast IS-IS frame, not being IP,
