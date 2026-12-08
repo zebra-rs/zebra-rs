@@ -130,6 +130,32 @@ impl Lsa {
             last_received: None,
         }
     }
+
+    /// The Remaining Lifetime this LSP has now: what it is sent with.
+    ///
+    /// A purge has none. Its timer runs all the same, for the minute a
+    /// purge is kept so that it reaches every neighbour
+    /// (`ZERO_AGE_LIFETIME`): that is how long the purge is held here,
+    /// not how long the LSP has to live.
+    ///
+    /// The seconds left on that timer used to go out as the lifetime of
+    /// the purge: 59, 58, 50. The router it was sent to was given an LSP
+    /// with a minute to live, not a purge. Where the purge had a
+    /// sequence number of its own, that LSP still took the place of the
+    /// one purged. Where it had the sequence number of the LSP it
+    /// purges, the next router held that sequence number already and
+    /// kept its LSP: the purge went one router far. And it was sent
+    /// again at every CSNP, for as long as it was kept, the two routers
+    /// never agreeing on what they held.
+    ///
+    /// Any other LSP has what is left on its timer, which was started
+    /// with the lifetime the LSP arrived or was originated with.
+    pub fn remaining_lifetime(&self) -> u16 {
+        if self.lsp.hold_time == 0 {
+            return 0;
+        }
+        self.hold_timer.as_ref().map_or(0, |timer| timer.rem_sec()) as u16
+    }
 }
 
 impl Lsdb {
