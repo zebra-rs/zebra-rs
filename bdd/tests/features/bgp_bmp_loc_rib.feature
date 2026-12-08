@@ -167,7 +167,7 @@ Feature: BGP Monitoring Protocol — the Loc-RIB (RFC 9069)
   # Removing its log is what stops the station.
   Scenario: Teardown
     Given the test topology exists
-    When I execute "rm -f /tmp/bgp_bmp_loc_rib.log /tmp/bgp_bmp_loc_rib.log.close /tmp/bgp_bmp_loc_rib.log.rib" in namespace "h1"
+    When I execute "rm -f /tmp/bgp_bmp_loc_rib.log /tmp/bgp_bmp_loc_rib.log.close /tmp/bgp_bmp_loc_rib.log.rib /tmp/bgp_bmp_loc_rib.log.stats" in namespace "h1"
     And I stop zebra-rs in namespace "z1"
     And I stop zebra-rs in namespace "z2"
     And I delete namespace "z1"

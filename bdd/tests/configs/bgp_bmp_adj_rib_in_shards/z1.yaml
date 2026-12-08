@@ -51,12 +51,14 @@ router:
     bmp:
       target:
       # The station is shown both RIBs of both families. With shard
-      # workers, what was received of IPv4 comes from them.
+      # workers, what was received of IPv4 comes from them, and so does
+      # the count of it in the Statistics Reports.
       - name: c1
         address: 192.168.50.3
         port: 5000
         min-retry: 1
         max-retry: 2
+        stats-interval: 2
         afi-safi:
         - name: ipv4
           adj-rib-in-pre: null
