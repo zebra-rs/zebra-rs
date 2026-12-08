@@ -44,6 +44,19 @@ pub fn set_tcp_md5_key(fd: RawFd, peer_ip: IpAddr, key: &[u8]) -> io::Result<()>
     set_md5(fd, peer_ip, None, key)
 }
 
+/// Whether `err` is the kernel's answer to the removal of a key the
+/// socket does not have: an empty `key` asks for the removal, and
+/// ENOENT says there was nothing to remove.
+///
+/// That is the state asked for, not a failure. It is also the common
+/// case: a listener is swept for every neighbor each time it is bound
+/// or a neighbor's configuration changes, and a neighbor without a
+/// password has no key there. A failed install, and a removal that
+/// fails any other way, stay errors.
+pub fn md5_nothing_to_remove(key: &[u8], err: &io::Error) -> bool {
+    key.is_empty() && err.kind() == io::ErrorKind::NotFound
+}
+
 /// Prefix-scoped variant: one key authenticates every source inside
 /// `prefix`. This is what makes TCP MD5 usable with
 /// `dynamic-neighbors` — the listener must validate the MD5 option on
@@ -516,5 +529,46 @@ impl AoConfig {
             recv_id,
             include_tcp_options: self.include_tcp_options,
         })
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod md5_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    fn peer() -> IpAddr {
+        "192.0.2.1".parse().unwrap()
+    }
+
+    /// What the rule rests on: the kernel answers ENOENT to the removal
+    /// of a key the socket does not have, before one was installed and
+    /// after it was removed.
+    #[test]
+    fn the_removal_of_a_key_that_is_not_there_is_nothing_to_remove() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let fd = listener.as_raw_fd();
+
+        let err = set_tcp_md5_key(fd, peer(), b"").expect_err("no key to remove");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        assert!(md5_nothing_to_remove(b"", &err));
+
+        set_tcp_md5_key(fd, peer(), b"s3cret").expect("a key is installed");
+        set_tcp_md5_key(fd, peer(), b"").expect("a key that is there is removed");
+        let err = set_tcp_md5_key(fd, peer(), b"").expect_err("removed already");
+        assert!(md5_nothing_to_remove(b"", &err));
+    }
+
+    /// A failed install is a failure whatever the kernel answers, and so
+    /// is a removal that fails any other way.
+    #[test]
+    fn any_other_failure_stays_one() {
+        let not_found = io::Error::from(io::ErrorKind::NotFound);
+        assert!(!md5_nothing_to_remove(b"s3cret", &not_found));
+
+        // No socket at all behind the descriptor.
+        let err = set_tcp_md5_key(-1, peer(), b"").expect_err("not a descriptor");
+        assert_ne!(err.kind(), io::ErrorKind::NotFound, "{err}");
+        assert!(!md5_nothing_to_remove(b"", &err));
     }
 }

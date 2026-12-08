@@ -5214,7 +5214,7 @@ fn md5_set_on_listener(bgp: &Bgp, addr: IpAddr, password_bytes: &[u8]) {
             // (`listen()` / `relisten()`) reconciles a fresh listener,
             // so only a failed install — or a failed removal of a key
             // that could really be present — deserves the warning.
-            if password_bytes.is_empty() && e.kind() == std::io::ErrorKind::NotFound {
+            if super::auth::md5_nothing_to_remove(password_bytes, &e) {
                 return;
             }
             tracing::warn!(

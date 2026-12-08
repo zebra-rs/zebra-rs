@@ -271,7 +271,7 @@ fn md5_prefix_apply(bgp: &Bgp, prefix: &IpNet, key: &[u8]) -> bool {
             // Removing a key the kernel does not have is a no-op, not a
             // failure — it answers ENOENT. Treat it as success so the
             // shadow state still clears.
-            if key.is_empty() && e.kind() == std::io::ErrorKind::NotFound {
+            if super::auth::md5_nothing_to_remove(key, &e) {
                 return true;
             }
             tracing::warn!(
