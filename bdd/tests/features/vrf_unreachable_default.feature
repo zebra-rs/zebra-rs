@@ -1,0 +1,143 @@
+@serial
+@vrf_unreachable_default
+Feature: A VRF's IPv4 table ends in an unreachable default
+  As a network operator
+  I want a destination a VRF has no route for to be unreachable in that VRF
+  So that a packet of the VRF is not forwarded by the global table, and
+  a session bound to the VRF is not made through it.
+
+  The kernel looks a VRF's packet up by its rules: the VRF's table is
+  one, the main table a later one. A destination the VRF's table has no
+  route for is looked up in the main table next. zebra-rs therefore puts
+  `unreachable default metric 4278198272` at the bottom of every VRF's
+  IPv4 table: the lookup ends there, and the sender is told. The metric
+  is the highest a route is given, so any route of the VRF is taken
+  before it, a default route of its own included.
+
+  A VRF's IPv6 table is left open. A packet the VRF encapsulates for
+  SRv6 is looked up a second time by its outer destination, the remote
+  SID, whose route is in the main table: an IPv6 unreachable default in
+  the VRF's table ends that lookup, and SRv6 VPN routes stop forwarding.
+
+  Topology: hv is a host of VRF blue, hg a host of the global table. z1
+  forwards for both.
+
+      hv eth0 ---- v1 [VRF blue] z1 g1 ---- eth0 hg
+      10.0.30.10        10.0.30.1  10.0.20.1        10.0.20.10
+
+  The global table of z1 is given a route back to hv's network by hand,
+  through v1. With it a packet from hv to hg that the global table
+  forwarded would be answered, and the ping would succeed: what stops it
+  is the VRF's table alone.
+
+  VRF red is made by hand, with table 1500, before the daemon starts.
+  The daemon takes it as it is, and leaves it when it stops.
+
+  Config files:
+  - z1.yaml: VRF blue with v1, VRF red, g1 in the global table.
+  - z1-default.yaml: the same, with a default route of its own in VRF blue.
+  - z1-novrf.yaml: no VRF blue; v1 is in the global table.
+
+  Scenario: Setup a router with a host in a VRF and a host in the global table
+    Given a clean test environment
+    When I create namespace "z1"
+    And I create namespace "hv"
+    And I create namespace "hg"
+    And I connect namespace "z1" interface "v1" to namespace "hv" interface "eth0"
+    And I connect namespace "z1" interface "g1" to namespace "hg" interface "eth0"
+    And I execute "ip addr add 10.0.30.10/24 dev eth0" in namespace "hv"
+    And I execute "ip route add default via 10.0.30.1" in namespace "hv"
+    And I execute "ip addr add 10.0.20.10/24 dev eth0" in namespace "hg"
+    And I execute "ip route add default via 10.0.20.1" in namespace "hg"
+    And I execute "ip link add red type vrf table 1500" in namespace "z1"
+    And I execute "ip link set red up" in namespace "z1"
+    And I start zebra-rs in namespace "z1"
+    And I apply config "z1.yaml" to namespace "z1"
+    Then ping from "hv" to "10.0.30.1" should eventually succeed
+    And ping from "hg" to "10.0.20.1" should eventually succeed
+    And command "ip route show vrf blue" in namespace "z1" should eventually contain "10.0.30.0/24 dev v1"
+    # The way back to hv from the global table.
+    When I execute "ip route add 10.0.30.0/24 dev v1" in namespace "z1"
+    Then ping from "z1" to "10.0.20.10" should eventually succeed
+
+  Scenario: The IPv4 table of a VRF ends in an unreachable default
+    Given the test topology exists
+    Then command "ip route show vrf blue" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+    # A VRF the daemon found in the kernel has it as one it made.
+    And command "ip route show table 1500" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+    # It is the kernel's route, not one of the RIB: the VRF's routes are
+    # shown, and no default route among them.
+    And show command "show ip route vrf blue" in namespace "z1" should eventually contain "10.0.30.0/24"
+    And show command "show ip route vrf blue" in namespace "z1" should not contain "0.0.0.0/0"
+
+  # The IPv6 table has its connected route and no unreachable default:
+  # with one, a packet the VRF encapsulates for SRv6 would not find its
+  # SID in the main table.
+  Scenario: The IPv6 table of a VRF is left open
+    Given the test topology exists
+    Then command "ip -6 route show vrf blue" in namespace "z1" should eventually contain "2001:db8:30::/64 dev v1"
+    And command "ip -6 route show vrf blue" in namespace "z1" should not contain "unreachable default"
+    And command "ip -6 route show table 1500" in namespace "z1" should not contain "unreachable default"
+
+  # hg is a destination of the global table only. Without the
+  # unreachable default hv's packet is forwarded there and answered.
+  Scenario: A packet of the VRF for a destination it has no route for is not forwarded
+    Given the test topology exists
+    Then command "tests/scripts/ping_once.sh 10.0.20.10" in namespace "hv" should eventually contain "From 10.0.30.1 icmp_seq=1 Destination Host Unreachable"
+    And command "tests/scripts/ping_once.sh 10.0.20.10" in namespace "hv" should not contain "1 received"
+
+  # A default route of the VRF has the same prefix and a lower metric:
+  # the kernel holds both and takes the VRF's own. Taking the VRF's own
+  # away leaves the unreachable default where it was.
+  Scenario: A default route of the VRF is taken before the unreachable default
+    Given the test topology exists
+    When I apply config "z1-default.yaml" to namespace "z1"
+    Then command "ip route show vrf blue" in namespace "z1" should eventually contain "via 10.0.30.10 dev v1 proto zebra"
+    And command "ip route get 192.0.2.1 vrf blue" in namespace "z1" should eventually contain "via 10.0.30.10"
+    And command "ip route show vrf blue" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+    And show command "show ip route vrf blue" in namespace "z1" should eventually contain "0.0.0.0/0"
+    When I apply config "z1.yaml" to namespace "z1"
+    Then command "ip route show vrf blue" in namespace "z1" should eventually not contain "proto zebra"
+    And command "ip route show vrf blue" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+    And command "tests/scripts/ping_once.sh 10.0.20.10" in namespace "hv" should eventually contain "From 10.0.30.1 icmp_seq=1 Destination Host Unreachable"
+
+  # The kernel does not take the route out with the VRF's device: it goes
+  # through none of the VRF's interfaces. The table id is handed out
+  # again, so the daemon takes it out. VRF blue was the first the daemon
+  # made, in table 1. With v1 in the global table, hv reaches hg.
+  Scenario: A deleted VRF leaves no unreachable default behind
+    Given the test topology exists
+    Then command "ip route show table all" in namespace "z1" should eventually contain "unreachable default table 1 metric 4278198272"
+    When I apply config "z1-novrf.yaml" to namespace "z1"
+    Then command "ip -d link show type vrf" in namespace "z1" should eventually not contain "blue"
+    And command "ip route show table all" in namespace "z1" should eventually not contain "unreachable default table 1 metric 4278198272"
+    # VRF red is still there, and so is its route.
+    And command "ip route show table 1500" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+    And ping from "hv" to "10.0.20.10" should eventually succeed
+
+  Scenario: A VRF made again has its unreachable default again
+    Given the test topology exists
+    When I apply config "z1.yaml" to namespace "z1"
+    Then command "ip route show vrf blue" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+    And command "ip route show vrf blue" in namespace "z1" should eventually contain "10.0.30.0/24 dev v1"
+    And command "tests/scripts/ping_once.sh 10.0.20.10" in namespace "hv" should eventually contain "From 10.0.30.1 icmp_seq=1 Destination Host Unreachable"
+
+  # The daemon is asked to stop, as its service does it (SIGINT). A VRF
+  # it made goes with it, and its route too. One it found in the kernel
+  # stays as it is, a table that still ends in the unreachable default.
+  Scenario: A stopped daemon takes its own VRF's route with it and leaves an adopted VRF's
+    Given the test topology exists
+    Then command "ip -d link show type vrf" in namespace "z1" should eventually contain "blue"
+    When I execute "tests/scripts/interrupt_daemon.sh" in namespace "z1"
+    Then command "ip -d link show type vrf" in namespace "z1" should eventually not contain "blue"
+    And command "ip route show table all" in namespace "z1" should eventually not contain "unreachable default table 1 metric 4278198272"
+    And command "ip -d link show type vrf" in namespace "z1" should eventually contain "red"
+    And command "ip route show table 1500" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+
+  Scenario: Teardown topology
+    Given the test topology exists
+    When I stop zebra-rs in namespace "z1"
+    And I delete namespace "z1"
+    And I delete namespace "hv"
+    And I delete namespace "hg"
+    Then the test environment should be clean

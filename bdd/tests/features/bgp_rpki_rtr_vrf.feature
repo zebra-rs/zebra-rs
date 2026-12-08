@@ -66,6 +66,11 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     When I create namespace "z1"
     And I create namespace "h1"
     And I connect namespace "z1" interface "h1" to namespace "h1" interface "z1"
+    # No duplicate address detection on the router's side: an address is
+    # one to send from as soon as it is configured. With it, a connection
+    # made in the second the detection takes is sent from the link-local
+    # address, the only one that is ready, and stays there.
+    And I execute "sysctl -q -w net.ipv6.conf.h1.accept_dad=0" in namespace "z1"
     And I add address "10.0.10.10/24" to interface "z1" in namespace "h1"
     And I add address "2001:db8:10::10/64" to interface "z1" in namespace "h1"
     And I execute "cp tests/configs/bgp_rpki_rtr_vrf/c1-a.vrps /tmp/bgp_rpki_rtr_vrf.c1.vrps" in namespace "h1"
@@ -95,15 +100,31 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     And show command "show rpki cache rtr1" in namespace "z1" should contain "Failures: 0, flushes: 0"
 
   # The VRF is made, and h1 put in it without an address: the session
-  # starts, and the kernel has no route to the cache. Nothing is sent, so
-  # this is not counted against the cache's Retry interval.
+  # starts, and the VRF's table has no route to the cache. It ends in an
+  # unreachable default, so the kernel refuses the connect at once.
+  # Nothing is sent, and this is not counted against the cache's Retry
+  # interval.
+  #
+  # Then the global table is given a route to the cache's network. A
+  # lookup that went on from the VRF's table to the main table would
+  # take it: the connect would not fail, a SYN would leave by the global
+  # table, and thirty seconds without an answer and the Retry interval
+  # would follow. The lookup ends in the VRF's table, and the attempts
+  # go on failing at once, every five seconds.
   Scenario: With no route to the cache in its VRF the connection is not attempted
     Given the test topology exists
     When I apply config "z1-noroute.yaml" to namespace "z1"
-    Then show command "show rpki cache rtr1" in namespace "z1" should eventually contain "connect failed: Network is unreachable"
+    Then show command "show rpki cache rtr1" in namespace "z1" should eventually contain "connect failed: No route to host"
     And show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: retry"
     And command "ip -d link show mgmt" in namespace "z1" should eventually contain "vrf table"
+    And command "ip route show vrf mgmt" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+    When I execute "ip route add 10.0.10.0/24 dev lo" in namespace "z1"
+    And I wait 8 seconds
+    Then show command "show rpki cache rtr1" in namespace "z1" should contain "connect failed: No route to host"
+    And show command "show rpki cache rtr1" in namespace "z1" should contain "State: retry"
     And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should not contain "open"
+    When I execute "ip route del 10.0.10.0/24 dev lo" in namespace "z1"
+    Then command "ip route show" in namespace "z1" should eventually not contain "10.0.10."
 
   # The address is configured. Nothing tells the RPKI task of it: the
   # connection is there because it is tried again every five seconds. The
@@ -127,9 +148,8 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     And show command "show rpki table" in namespace "z1" should contain "10.1.0.0/24"
     And show command "show rpki table" in namespace "z1" should contain "10.1.1.0/24"
 
-  # The IPv6 cache of the same VRF. Its first attempt can fall into
-  # duplicate address detection, which leaves the kernel no address to
-  # send from: that, too, is tried again in five seconds.
+  # The IPv6 cache of the same VRF, from the address the VRF's
+  # interface was given.
   Scenario: A cache at an IPv6 address is reached through the VRF
     Given the test topology exists
     Then show command "show rpki cache rtr3" in namespace "z1" should eventually contain "State: synced"
