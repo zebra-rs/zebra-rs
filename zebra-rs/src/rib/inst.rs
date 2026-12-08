@@ -27,6 +27,7 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use prefix_trie::PrefixMap;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
 
@@ -7238,15 +7239,45 @@ fn cradle_effective_endpoint(enabled: bool, grpc: Option<&str>) -> Option<String
     }
 }
 
+/// The signals zebra-rs stops in order at: it takes back what it would
+/// not find again (the VRF devices it made, their routes, …) and exits.
+///
+/// SIGTERM is among them because it is what stops a process unless
+/// something else is asked for — `kill`, a container runtime, and
+/// systemd, which sends it right behind the unit's
+/// `ExecStop=kill -INT`: left to its default it ended the process
+/// before the SIGINT ahead of it was acted on.
+const STOP_SIGNALS: [SignalKind; 2] = [SignalKind::interrupt(), SignalKind::terminate()];
+
+/// Listen for `kinds` from now on, and resolve at the first of them.
+///
+/// The listening starts here and not at the first poll, and it never
+/// ends: tokio keeps a signal it was once asked for away from its
+/// default action for the life of the process. So a second stop signal
+/// (systemd's SIGTERM behind the SIGINT) does not cut the first one's
+/// shutdown short.
+fn stop_signal(kinds: [SignalKind; 2]) -> std::io::Result<impl Future<Output = ()>> {
+    let [first, second] = kinds;
+    let (mut first, mut second) = (signal(first)?, signal(second)?);
+    Ok(async move {
+        tokio::select! {
+            _ = first.recv() => {}
+            _ = second.recv() => {}
+        }
+    })
+}
+
 pub fn serve(mut rib: Rib) {
     let rib_tx = rib.tx.clone();
     tokio::spawn(async move {
         rib.event_loop().await;
     });
+    let stop = stop_signal(STOP_SIGNALS);
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_err() {
+        let Ok(stop) = stop else {
             return;
-        }
+        };
+        stop.await;
         let (tx, rx) = oneshot::channel::<()>();
         let _ = rib_tx.send(Message::Shutdown { tx });
         // If the event loop is already gone (e.g. panicked earlier),
@@ -7255,6 +7286,52 @@ pub fn serve(mut rib: Rib) {
         let _ = rx.await;
         std::process::exit(0);
     });
+}
+
+#[cfg(test)]
+mod stop_signal_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// SIGINT and SIGTERM both: the second is what `kill`, a container
+    /// runtime and systemd send.
+    #[test]
+    fn the_daemon_stops_in_order_at_sigint_and_at_sigterm() {
+        assert_eq!(
+            STOP_SIGNALS,
+            [SignalKind::interrupt(), SignalKind::terminate()]
+        );
+    }
+
+    /// Either of the two signals ends the wait, the second one named as
+    /// well as the first.
+    ///
+    /// SIGUSR1 and SIGUSR2 stand in for the real pair: a test that
+    /// listened for SIGINT would leave the test binary deaf to Ctrl-C.
+    /// The test listens for both itself first, so that a `stop_signal`
+    /// that left one out fails the test and does not end the process.
+    /// For the same reason it cannot show that the listening starts in
+    /// `stop_signal` and not at the first poll: with the test's own
+    /// listeners in place nothing tells the two apart.
+    #[tokio::test]
+    async fn the_first_of_the_stop_signals_ends_the_wait() {
+        let pair = [SignalKind::user_defined1(), SignalKind::user_defined2()];
+        let _held = (signal(pair[0]).unwrap(), signal(pair[1]).unwrap());
+        for raised in [libc::SIGUSR1, libc::SIGUSR2] {
+            let stop = stop_signal(pair).unwrap();
+            assert_eq!(unsafe { libc::raise(raised) }, 0);
+            tokio::time::timeout(Duration::from_secs(5), stop)
+                .await
+                .unwrap_or_else(|_| panic!("signal {raised} did not end the wait"));
+        }
+        // And without a signal the wait goes on.
+        let stop = stop_signal(pair).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stop)
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[cfg(test)]
