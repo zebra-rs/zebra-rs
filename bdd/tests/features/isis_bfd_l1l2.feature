@@ -88,9 +88,8 @@ Feature: One BFD session protects both adjacencies of a level-1-2 circuit
   Scenario: The neighbour leaves level 1, and the session stays with the level-2 adjacency
     Given the test topology exists
     When I apply command "set router isis interface i1 circuit-type level-2-only" in namespace "r2"
-    # The level-1 adjacency ends when its hold time has passed without a
-    # Hello for that level, on both routers.
-    And I wait 5 seconds
+    # The level-1 adjacency ends with the change on r2, and on r1 when it
+    # reads the Hello that says level 2 only.
     Then isis neighbor in namespace "r1" at level 1 on interface "i1" should not be up
     And isis neighbor in namespace "r2" at level 1 on interface "i1" should not be up
     # Long enough for a session that was given back to be seen gone.
