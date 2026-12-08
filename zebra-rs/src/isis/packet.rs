@@ -162,6 +162,7 @@ use super::ifsm::{dis_schedule, has_level};
 use super::link::{LinkTop, NetworkType};
 use super::lsdb::{self, Recency};
 use super::lsp::{Packet, PacketMessage};
+use super::nfsm::nbr_hold_timer_expire;
 use crate::rib::label_space::LocalLabelPool;
 
 /// RFC 5306 §3.2(b) helper-election predicate. P2P circuits always
@@ -732,6 +733,26 @@ pub fn hello_p2p_recv(link: &mut LinkTop, pdu: IsisP2pHello, mac: Option<MacAddr
                     &level,
                     "[Hello P2P:Recv] Link level {link_level} and PDU level {pdu_level} mismatch",
                 );
+            }
+            // The neighbour has taken the level off the circuit: its Hello
+            // says which levels the circuit runs, and this one is no longer
+            // among them. The adjacency of that level ends now, as it does
+            // when its hold time runs out. It waited for that, and nothing
+            // refreshed it meanwhile: the Hello that says so was skipped
+            // here.
+            if link.is_p2p()
+                && !has_level(pdu_level, level)
+                && link.state.nbrs.get(&level).contains_key(&pdu.source_id)
+            {
+                if link.tracing.should_trace_fsm() {
+                    tracing::info!(
+                        "[NBR] {} {} adjacency ends: its circuit type is now {}",
+                        pdu.source_id,
+                        level,
+                        pdu_level
+                    );
+                }
+                nbr_hold_timer_expire(link, level, pdu.source_id, true);
             }
             continue;
         }

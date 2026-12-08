@@ -14,6 +14,7 @@ use super::config::IsisAuthType;
 use super::link::{Afis, HelloPaddingPolicy, LinkTop};
 use super::lsp::{Packet, PacketMessage};
 use super::neigh::Neighbor;
+use super::nfsm::nbr_hold_timer_expire;
 use super::{Level, Message, NfsmState};
 use bytes::BytesMut;
 
@@ -506,6 +507,103 @@ pub fn stop(link: &mut LinkTop) {
     for level in [Level::L1, Level::L2] {
         *link.state.hello.get_mut(&level) = None;
         *link.timer.hello.get_mut(&level) = None;
+    }
+}
+
+/// The levels the circuit runs become `new_level`: the interface's
+/// `circuit-type` was set or deleted.
+///
+/// A level the circuit no longer runs ends there (`level_leave`). A level
+/// it takes up starts its Hello: the timer of a level is armed where the
+/// circuit runs the level, so nothing else would send the first one, and
+/// two routers that both take the level up would each wait to hear the
+/// other. Either way the LSP of the level is built again, with or without
+/// the circuit's prefixes.
+///
+/// On a point-to-point link the Hello says which levels the circuit runs,
+/// and the neighbour ends or starts its side on it (`hello_p2p_recv`). A
+/// level the circuit keeps therefore sends one now when no level taken up
+/// has, rather than when its timer next fires.
+pub fn circuit_level_set(link: &mut LinkTop, new_level: IsLevel) {
+    let old_level = link.state.level();
+    if old_level == new_level {
+        return;
+    }
+    link.state.set_level(new_level);
+
+    for level in [Level::L1, Level::L2] {
+        if has_level(old_level, level) && !has_level(new_level, level) {
+            level_leave(link, level);
+        }
+    }
+
+    // The instance holds a link record for every interface of the system:
+    // on one IS-IS is not enabled on there is nothing to start.
+    if !link.config.enabled() {
+        return;
+    }
+    let mut told = false;
+    for level in [Level::L1, Level::L2] {
+        if has_level(new_level, level) && !has_level(old_level, level) {
+            hello_originate(link, level);
+            let _ = link.tx.send(Message::LspOriginate(level, None));
+            told = true;
+        }
+    }
+    if !told
+        && link.is_p2p()
+        && let Some(level) = [Level::L1, Level::L2]
+            .into_iter()
+            .find(|level| has_level(new_level, *level))
+    {
+        hello_originate(link, level);
+    }
+}
+
+/// The circuit stops running `level`. Its Hello stops, and each adjacency
+/// it has at the level ends now, the way one ends whose hold time has run
+/// out (`nbr_hold_timer_expire`): the neighbour leaves the LSP, its
+/// labels and SIDs go back, and its BFD session is given back unless the
+/// adjacency of the other level uses it. A neighbour held down at the
+/// level after a BFD failure is no longer held: there is no adjacency
+/// for it to come back to.
+///
+/// The adjacency stayed until the hold time of the neighbour's last Hello
+/// had run out, since Hellos of the level were no longer read: in the LSP
+/// and with routes over it, at a level the circuit was not in.
+///
+/// On a LAN the circuit is no member of the level's LAN any more: it is
+/// not its Designated IS, whose pseudonode LSP is purged, and it points
+/// at no pseudonode.
+fn level_leave(link: &mut LinkTop, level: Level) {
+    *link.timer.hello.get_mut(&level) = None;
+    *link.state.hello.get_mut(&level) = None;
+
+    // A neighbour held down has an entry only if it was heard from since
+    // its session failed.
+    let mut sys_ids: Vec<IsisSysId> = link.state.nbrs.get(&level).keys().copied().collect();
+    for sys_id in link.state.bfd_holddown.get(&level) {
+        if !sys_ids.contains(sys_id) {
+            sys_ids.push(*sys_id);
+        }
+    }
+    for sys_id in sys_ids {
+        nbr_hold_timer_expire(link, level, sys_id, true);
+    }
+
+    if *link.state.dis_status.get(&level) == DisStatus::Myself {
+        dis_dropping(link, level);
+    }
+    *link.state.dis_status.get_mut(&level) = DisStatus::NotSelected;
+    *link.state.adj.get_mut(&level) = None;
+    link.lsdb.get_mut(&level).adj_clear(link.ifindex);
+    *link.timer.csnp.get_mut(&level) = None;
+    *link.timer.dis.get_mut(&level) = None;
+
+    // The circuit's prefixes leave the LSP of the level with its
+    // neighbours; the new LSP is what schedules the SPF.
+    if link.config.enabled() {
+        let _ = link.tx.send(Message::LspOriginate(level, None));
     }
 }
 

@@ -2408,9 +2408,14 @@ pub fn config_circuit_type(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Opt
     } else {
         link.config.circuit_type = None;
     }
+    let ifindex = link.ifindex;
 
+    // The level alone was set here. An adjacency at a level taken off
+    // the circuit stayed until its hold time had run out, and a level
+    // put on it sent no Hello until something else asked for one.
     let is_level = config_level_common(isis.config.is_type(), link.config.circuit_type());
-    link.state.level = is_level;
+    let mut top = isis.link_top(ifindex)?;
+    ifsm::circuit_level_set(&mut top, is_level);
 
     Some(())
 }
