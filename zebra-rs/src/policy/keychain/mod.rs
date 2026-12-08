@@ -4,8 +4,9 @@
 //! parses the YANG subtree once on commit and pushes per-name
 //! snapshots to subscribed protocols via `PolicyRx::KeyChain`. OSPF
 //! (per-interface `key-chain`), BGP (per-neighbor `tcp-ao/key-chain`),
-//! and IS-IS (per-scope `area-password` / `domain-password` /
-//! per-link `hello-authentication`) all consume from this registry.
+//! IS-IS (per-scope `area-password` / `domain-password` /
+//! per-link `hello-authentication`) and the RPKI task (per-cache
+//! `tcp-ao/key-chain`) all consume from this registry.
 //! Each protocol carries its own selection helpers (lowest active by
 //! lifetime, key-id-matched receive, …) and projects the shared
 //! `CryptoAlgorithm` enum down to its own supported subset.
@@ -41,4 +42,7 @@ pub enum KeyChainScope {
     IsisAreaPw,
     /// IS-IS `/router/isis/domain-password/key-chain <name>`.
     IsisDomainPw,
+    /// `rpki cache <c> tcp-ao key-chain <name>`: the RPKI task, which
+    /// keeps the chains its caches name by name.
+    RpkiCache,
 }

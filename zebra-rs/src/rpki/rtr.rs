@@ -44,6 +44,15 @@ pub const MAX_VRPS: usize = 4_000_000;
 /// connection open and says nothing.
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// How long until a connection that could not be attempted is tried
+/// again, when the Retry interval is not shorter. Nothing went to the
+/// cache: there was no route to it yet, no such source address yet, the
+/// interface was not in its VRF yet. That is the first try of a router
+/// that has just started, and the Retry interval, ten minutes until the
+/// cache has sent its own, is the cache's say over the load put on it,
+/// not over what the router does before it has sent anything.
+pub const UNDIALED_RETRY: Duration = Duration::from_secs(5);
+
 /// The intervals the configuration sets in the place of the cache's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Overrides {
@@ -434,6 +443,18 @@ impl Session {
             }
             _ => self.fail(now, why.to_string(), None),
         }
+    }
+
+    /// The connection could not be attempted: nothing went to the cache.
+    /// It is not a failed query (RFC 8210 §6), so it is tried again in
+    /// [`UNDIALED_RETRY`] and not after the whole Retry interval.
+    pub fn undialed(&mut self, now: Instant, why: &str) -> Vec<Action> {
+        if !matches!(self.phase, Phase::Connecting) {
+            return Vec::new();
+        }
+        let actions = self.fail(now, why.to_string(), None);
+        self.retry_at = Some(now + UNDIALED_RETRY.min(secs(self.timers.retry)));
+        actions
     }
 
     /// What came from the cache cannot be read as a PDU. `front` is the

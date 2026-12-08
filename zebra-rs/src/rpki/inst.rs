@@ -12,10 +12,13 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::config::{
     Args, ConfigChannel, ConfigOp, ConfigRequest, DisplayRequest, ShowChannel, path_from_command,
 };
+use crate::policy::{self, KeyChain, PolicyRx};
+use crate::rib::api::RibRx;
+use crate::rib::client::RibClient;
 
-use super::cache::{Cache, CacheConfig};
+use super::cache::{Cache, CacheConfig, PROTO};
 use super::config::StaticConfig;
-use super::conn::{self, ConnEvent, Connector};
+use super::conn::{self, ConnEvent, Connector, VrfDevice};
 use super::table::{RpkiDb, SOURCE_STATIC, Vrp};
 use super::tracing::Tracing;
 
@@ -144,6 +147,20 @@ pub struct Rpki {
     /// Where every connection reports, and where this task reads them.
     pub(super) conn_tx: mpsc::Sender<(u64, ConnEvent)>,
     conn_rx: mpsc::Receiver<(u64, ConnEvent)>,
+    /// The VRFs the kernel has, as the RIB tells of them: a cache in a
+    /// VRF is reached through the VRF's device.
+    pub(super) vrfs: BTreeMap<String, VrfDevice>,
+    /// What the RIB tells this task. `None` in a task no RIB was given
+    /// to.
+    rib_rx: Option<UnboundedReceiver<RibRx>>,
+    /// The key chains the caches name, those the policy task has told
+    /// of, and the names it was asked to tell of.
+    pub(super) key_chains: BTreeMap<String, KeyChain>,
+    pub(super) key_chains_watched: BTreeSet<String>,
+    /// Where the policy task is asked, and where it answers.
+    pub(super) policy_tx: Option<UnboundedSender<policy::Message>>,
+    policy_rx_tx: UnboundedSender<PolicyRx>,
+    policy_rx: UnboundedReceiver<PolicyRx>,
     /// `rpki tracing`.
     pub(super) tracing: Tracing,
 }
@@ -161,15 +178,59 @@ async fn until(deadline: Option<Instant>) {
     }
 }
 
+/// The next message of `rx`, or none ever when there is no `rx`.
+async fn next<T>(rx: &mut Option<UnboundedReceiver<T>>) -> Option<T> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Rpki {
-    pub fn new() -> Self {
-        Self::with_connector(conn::tcp())
+    /// The task of the daemon. `rib` is its handle on the RIB and
+    /// `rib_rx` what the RIB tells it, of which it takes the VRFs;
+    /// `policy_tx` is where it asks the policy task for the key chains
+    /// its caches name.
+    pub fn new(
+        rib: RibClient,
+        rib_rx: UnboundedReceiver<RibRx>,
+        policy_tx: UnboundedSender<policy::Message>,
+    ) -> Self {
+        let mut rpki = Self::with_connector(conn::tcp(rib));
+        rpki.rib_attach(rib_rx);
+        rpki.policy_attach(policy_tx);
+        rpki
     }
 
-    /// A task that reaches its caches through `connector`.
+    /// Take what the RIB tells from `rib_rx` from now on.
+    pub(super) fn rib_attach(&mut self, rib_rx: UnboundedReceiver<RibRx>) {
+        self.rib_rx = Some(rib_rx);
+    }
+
+    /// For a test: a task with no RIB and no policy task behind it. It
+    /// is told of a VRF or of a key chain by the test, and its
+    /// connections are TCP in the global table.
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        Self::with_connector(conn::tcp(conn::parked_rib()))
+    }
+
+    /// Ask `policy_tx` for key chains from now on: it is told where the
+    /// answers go.
+    pub(super) fn policy_attach(&mut self, policy_tx: UnboundedSender<policy::Message>) {
+        let _ = policy_tx.send(policy::Message::Subscribe {
+            proto: PROTO.to_string(),
+            tx: self.policy_rx_tx.clone(),
+        });
+        self.policy_tx = Some(policy_tx);
+    }
+
+    /// A task that reaches its caches through `connector`, and is told
+    /// of no VRF and of no key chain but by its own functions.
     pub(super) fn with_connector(connector: Connector) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         let (conn_tx, conn_rx) = mpsc::channel(conn::EVENT_QUEUE);
+        let (policy_rx_tx, policy_rx) = mpsc::unbounded_channel();
         let mut rpki = Self {
             cm: ConfigChannel::new(),
             show: ShowChannel::new(),
@@ -189,6 +250,13 @@ impl Rpki {
             next_conn: 1,
             conn_tx,
             conn_rx,
+            vrfs: BTreeMap::new(),
+            rib_rx: None,
+            key_chains: BTreeMap::new(),
+            key_chains_watched: BTreeSet::new(),
+            policy_tx: None,
+            policy_rx_tx,
+            policy_rx,
             tracing: Tracing::default(),
         };
         rpki.show_build();
@@ -371,6 +439,12 @@ impl Rpki {
                 Some((id, event)) = self.conn_rx.recv() => {
                     self.conn_event(now(), id, event);
                 }
+                Some(msg) = next(&mut self.rib_rx) => {
+                    self.rib_msg(now(), msg);
+                }
+                Some(msg) = self.policy_rx.recv() => {
+                    self.policy_msg(now(), msg);
+                }
                 () = until(deadline) => {
                     self.tick(now());
                 }
@@ -391,6 +465,50 @@ mod tests {
     use crate::config::CommandPath;
     use crate::rpki::table::RpkiState;
     use bgp_packet::OriginAs;
+
+    /// The task as the daemon makes it listens to the RIB it is given,
+    /// and has told the policy task where its answers go.
+    #[tokio::test]
+    async fn the_daemon_s_task_is_wired_to_the_rib_and_the_policy_task() {
+        let (rib_tx, rib_rx) = mpsc::unbounded_channel();
+        let (policy_tx, mut policy_rx) = mpsc::unbounded_channel();
+        let mut rpki = Rpki::new(conn::parked_rib(), rib_rx, policy_tx);
+        let answers = match policy_rx.try_recv() {
+            Ok(policy::Message::Subscribe { proto, tx }) => {
+                assert_eq!(proto, "rpki");
+                tx
+            }
+            _ => panic!("not subscribed"),
+        };
+        assert!(policy_rx.try_recv().is_err());
+
+        // What the RIB says comes out of the task's end of it.
+        rib_tx.send(RibRx::EoR).unwrap();
+        assert!(matches!(next(&mut rpki.rib_rx).await, Some(RibRx::EoR)));
+        // And what the policy task answers, out of the task's.
+        let said = PolicyRx::KeyChain {
+            name: "RTR".to_string(),
+            ident: 0,
+            policy_type: policy::PolicyType::KeyChain(policy::KeyChainScope::RpkiCache),
+            key_chain: None,
+        };
+        answers.send(said).unwrap();
+        assert!(matches!(
+            rpki.policy_rx.recv().await,
+            Some(PolicyRx::KeyChain { name, .. }) if name == "RTR"
+        ));
+        // A key chain is asked for where the daemon's policy task is.
+        rpki.cache_line(
+            "/rpki/cache/tcp-ao/key-chain",
+            Args(["c1".to_string(), "RTR".to_string()].into()),
+            ConfigOp::Set,
+        );
+        rpki.commit(Instant::now());
+        assert!(matches!(
+            policy_rx.try_recv(),
+            Ok(policy::Message::Register { name, .. }) if name == "RTR"
+        ));
+    }
 
     // `YangMatch` values of the vty protocol, as `path_from_command`
     // reads them: a node name, and the value of a key or a leaf.
@@ -457,7 +575,7 @@ mod tests {
     /// of it is there after.
     #[test]
     fn the_database_follows_at_the_end_of_the_commit() {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         send(&mut rpki, line("192.0.2.0/24", None, None), ConfigOp::Set);
         send(
             &mut rpki,
@@ -486,7 +604,7 @@ mod tests {
     /// the record of the last change alone.
     #[test]
     fn a_later_commit_changes_only_what_differs() {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         send(
             &mut rpki,
             line("192.0.2.0/24", Some("65001"), None),
@@ -562,7 +680,7 @@ mod tests {
     /// installed, and the rest of the commit is.
     #[test]
     fn an_entry_that_stands_for_no_vrp_is_left_out() {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         send(
             &mut rpki,
             line("192.0.2.0/24", Some("65001"), Some("16")),
@@ -583,7 +701,7 @@ mod tests {
     /// passed over.
     #[test]
     fn other_lines_are_not_this_tasks() {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         send(
             &mut rpki,
             vec![cp("router", DIR), cp("static", DIR)],
@@ -634,7 +752,7 @@ mod tests {
     /// everything, once.
     #[test]
     fn a_subscriber_is_first_told_that_anything_may_have_changed() {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         let mut rx = subscribe(&mut rpki, "bgp");
         assert_eq!(told(&mut rx), [RpkiRx::ChangedAll]);
         commit_end(&mut rpki);
@@ -646,7 +764,7 @@ mod tests {
     /// one of the list. The database holds the change by then.
     #[test]
     fn a_commit_tells_the_subscribers_which_prefixes_changed() {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         let mut rx = subscribe(&mut rpki, "bgp");
         let mut other = subscribe(&mut rpki, "bgp-vrf:red");
         told(&mut rx);
@@ -704,7 +822,7 @@ mod tests {
     /// and again after the last one goes.
     #[test]
     fn the_database_is_in_use_while_a_static_vrp_is_configured() {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         let mut rx = subscribe(&mut rpki, "bgp");
         told(&mut rx);
         let origin = OriginAs::As(65009);
@@ -742,7 +860,7 @@ mod tests {
     /// one that subscribes again under its name takes its own place.
     #[test]
     fn a_subscriber_that_is_gone_is_forgotten() {
-        let mut rpki = Rpki::new();
+        let mut rpki = Rpki::for_test();
         let gone = subscribe(&mut rpki, "bgp");
         let mut stays = subscribe(&mut rpki, "bgp-vrf:red");
         assert_eq!(rpki.subscribers.len(), 2);

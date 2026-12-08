@@ -18,7 +18,7 @@ fn manager(name: &str) -> ConfigManager {
 
 /// An RPKI task subscribed to `cm` as `main` subscribes it.
 fn subscribed(cm: &ConfigManager) -> Rpki {
-    let rpki = Rpki::new();
+    let rpki = Rpki::for_test();
     cm.subscribe("rpki", rpki.cm.tx.clone());
     rpki
 }
@@ -214,7 +214,7 @@ fn show_rpki_grammar_routes_to_the_rpki_task() {
     }
     seen.sort();
     seen.dedup();
-    assert_eq!(seen, Rpki::new().show_paths());
+    assert_eq!(seen, Rpki::for_test().show_paths());
 
     let refused = [
         ("show rpki prefix", ExecCode::Incomplete),
@@ -776,12 +776,13 @@ fn the_saved_config_loads_into_the_database_at_startup() {
 }
 
 /// The config grammar of a cache: a name, and under it the address, the
-/// port and the three intervals, each inside the range RFC 8210 §6 gives
-/// it. `rpki tracing` beside it.
+/// port, how it is reached (the VRF, the source address, TCP-AO) and the
+/// three intervals, each inside the range RFC 8210 §6 gives it. `rpki
+/// tracing` beside it.
 #[test]
 fn rpki_cache_grammar() {
     let cm = manager("cache-grammar");
-    let cases: [(&str, &str, &[&str]); 14] = [
+    let cases: [(&str, &str, &[&str]); 20] = [
         ("rpki cache rtr1", "/rpki/cache", &["rtr1"]),
         (
             "rpki cache rtr1 address 192.0.2.10",
@@ -828,6 +829,32 @@ fn rpki_cache_grammar() {
             "/rpki/cache/expire-interval",
             &["rtr1", "172800"],
         ),
+        (
+            "rpki cache rtr1 vrf mgmt",
+            "/rpki/cache/vrf",
+            &["rtr1", "mgmt"],
+        ),
+        (
+            "rpki cache rtr1 source-address 192.0.2.1",
+            "/rpki/cache/source-address",
+            &["rtr1", "192.0.2.1"],
+        ),
+        (
+            "rpki cache rtr1 source-address 2001:db8::1",
+            "/rpki/cache/source-address",
+            &["rtr1", "2001:db8::1"],
+        ),
+        ("rpki cache rtr1 tcp-ao", "/rpki/cache/tcp-ao", &["rtr1"]),
+        (
+            "rpki cache rtr1 tcp-ao key-chain RTR",
+            "/rpki/cache/tcp-ao/key-chain",
+            &["rtr1", "RTR"],
+        ),
+        (
+            "rpki cache rtr1 tcp-ao include-tcp-options false",
+            "/rpki/cache/tcp-ao/include-tcp-options",
+            &["rtr1", "false"],
+        ),
         ("rpki tracing all", "/rpki/tracing/all", &[]),
         ("rpki tracing session", "/rpki/tracing/session", &[]),
         ("rpki tracing packet", "/rpki/tracing/packet", &[]),
@@ -870,13 +897,20 @@ fn rpki_cache_grammar() {
             "set rpki cache rtr1 expire-interval 172801",
             ExecCode::Nomatch,
         ),
-        // Not yet: the session is made in the default VRF, from the
-        // address the kernel picks, without TCP-AO.
-        ("set rpki cache rtr1 vrf mgmt", ExecCode::Nomatch),
+        ("set rpki cache rtr1 vrf", ExecCode::Incomplete),
+        // An address, as `address` is.
         (
-            "set rpki cache rtr1 source-address 192.0.2.1",
+            "set rpki cache rtr1 source-address 192.0.2.0/24",
             ExecCode::Nomatch,
         ),
+        ("set rpki cache rtr1 source-address eth0", ExecCode::Nomatch),
+        ("set rpki cache rtr1 tcp-ao key-chain", ExecCode::Incomplete),
+        (
+            "set rpki cache rtr1 tcp-ao include-tcp-options maybe",
+            ExecCode::Nomatch,
+        ),
+        // A BGP neighbor has it; RTR is not spoken over TCP MD5 here.
+        ("set rpki cache rtr1 tcp-md5 password x", ExecCode::Nomatch),
         ("set rpki tracing bogus", ExecCode::Nomatch),
     ];
     for (line, code) in refused {
@@ -986,6 +1020,79 @@ fn a_commit_starts_changes_and_removes_a_cache() {
     assert_eq!(running(&cm), "rpki tracing packet\nrpki tracing session\n");
 }
 
+/// How a cache is reached, through the manager: the lines of `vrf`,
+/// `source-address` and `tcp-ao` as the task takes them, and what it
+/// then dials with.
+#[test]
+fn a_commit_says_how_a_cache_is_reached() {
+    let cm = manager("cache-reach");
+    let (mut rpki, dials) = subscribed_offline(&cm);
+
+    commit(
+        &cm,
+        &[
+            "set rpki cache rtr1 address 192.0.2.10",
+            "set rpki cache rtr1 source-address 192.0.2.1",
+        ],
+    );
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Set /rpki/cache rtr1",
+            "Set /rpki/cache/address rtr1 192.0.2.10",
+            "Set /rpki/cache/source-address rtr1 192.0.2.1",
+        ]
+    );
+    let dial = dials.lock().unwrap().pop().expect("dialed");
+    assert_eq!(dial.how.source, Some("192.0.2.1".parse().unwrap()));
+    assert_eq!((&dial.how.vrf, &dial.how.ao), (&None, &None));
+
+    // In a VRF, under TCP-AO: no connection before the one is in the
+    // kernel and the other has a key.
+    commit(
+        &cm,
+        &[
+            "set rpki cache rtr1 vrf mgmt",
+            "set rpki cache rtr1 tcp-ao key-chain RTR",
+            "set rpki cache rtr1 tcp-ao include-tcp-options false",
+        ],
+    );
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Set /rpki/cache/tcp-ao rtr1",
+            "Set /rpki/cache/tcp-ao/include-tcp-options rtr1 false",
+            "Set /rpki/cache/tcp-ao/key-chain rtr1 RTR",
+            "Set /rpki/cache/vrf rtr1 mgmt",
+        ]
+    );
+    assert_eq!(dialed(&dials), NONE);
+    assert_eq!(
+        running(&cm),
+        "rpki cache rtr1\n\
+         rpki cache rtr1 address 192.0.2.10\n\
+         rpki cache rtr1 source-address 192.0.2.1\n\
+         rpki cache rtr1 tcp-ao\n\
+         rpki cache rtr1 tcp-ao include-tcp-options false\n\
+         rpki cache rtr1 tcp-ao key-chain RTR\n\
+         rpki cache rtr1 vrf mgmt\n"
+    );
+
+    // `tcp-ao` deleted as a whole: a line for each node under it.
+    commit(&cm, &["delete rpki cache rtr1 tcp-ao"]);
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Delete /rpki/cache/tcp-ao rtr1",
+            "Delete /rpki/cache/tcp-ao/include-tcp-options rtr1 false",
+            "Delete /rpki/cache/tcp-ao/key-chain rtr1 RTR",
+        ]
+    );
+    commit(&cm, &["delete rpki cache rtr1 vrf"]);
+    assert_eq!(deliver(&mut rpki), ["Delete /rpki/cache/vrf rtr1 mgmt"]);
+    assert_eq!(dialed(&dials), ["192.0.2.10:323"]);
+}
+
 /// What the schema cannot say about the cache list fails the commit
 /// (`check::rpki_cache`).
 #[test]
@@ -997,7 +1104,7 @@ fn a_cache_list_the_schema_cannot_refuse_fails_the_commit() {
     dialed(&dials);
     let before = running(&cm);
 
-    let refused: [(&[&str], &str); 6] = [
+    let refused: [(&[&str], &str); 10] = [
         (
             &["set rpki cache static address 192.0.2.11"],
             "rpki cache static: `static` names the local configuration (rpki static); \
@@ -1039,6 +1146,28 @@ fn a_cache_list_the_schema_cannot_refuse_fails_the_commit() {
             "rpki cache rtr1: expire-interval 7200 (the default) must be greater than \
              refresh-interval 7200",
         ),
+        // How the cache is reached. The address is the one in the
+        // running configuration.
+        (
+            &["set rpki cache rtr1 source-address 2001:db8::1"],
+            "rpki cache rtr1: source-address 2001:db8::1 is not of the address family \
+             of address 192.0.2.10",
+        ),
+        (
+            &["set rpki cache rtr1 vrf default"],
+            "rpki cache rtr1: vrf default: no VRF has that name; \
+             without `vrf` the cache is reached through the global routing table",
+        ),
+        (
+            &["set rpki cache rtr1 tcp-ao"],
+            "rpki cache rtr1: tcp-ao needs a key-chain",
+        ),
+        // With a leaf under it the schema says so first: `key-chain` is
+        // mandatory in the grouping a BGP neighbor's `tcp-ao` is made of.
+        (
+            &["set rpki cache rtr1 tcp-ao include-tcp-options false"],
+            "'rpki cache rtr1 tcp-ao' missing mandatory node 'key-chain'",
+        ),
     ];
     for (lines, error) in refused {
         for line in lines {
@@ -1064,6 +1193,11 @@ fn a_cache_list_the_schema_cannot_refuse_fails_the_commit() {
             "set rpki cache rtr1 retry-interval 600",
             "set rpki cache rtr2 refresh-interval 7199",
             "set rpki cache rtr3 expire-interval 3601",
+            "set rpki cache rtr1 source-address 192.0.2.1",
+            "set rpki cache rtr1 vrf mgmt",
+            "set rpki cache rtr1 tcp-ao key-chain RTR",
+            // A source address with no address to be of the family of.
+            "set rpki cache rtr2 source-address 2001:db8::1",
         ],
     );
 

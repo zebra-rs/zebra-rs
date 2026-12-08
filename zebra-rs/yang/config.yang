@@ -5856,6 +5856,28 @@ module config {
             range "1..65535";
           }
         }
+        // How the cache is reached. The VRPs it sends are for every
+        // instance all the same: the VRF is only the routing table the
+        // TCP connection is made in. Until the VRF exists there is no
+        // session.
+        leaf vrf {
+          ext:help "VRF the cache is reached through (default: the global routing table)";
+          ext:dynamic "rib:vrf";
+          type leafref {
+            path "/vrf/name";
+          }
+        }
+        leaf source-address {
+          ext:help "Local address the session is sourced from";
+          // Of the family of `address` (`check::rpki_cache`). Unset
+          // leaves the choice to the kernel.
+          type inet:ip-address;
+        }
+        // TCP-AO (RFC 5925), as on a BGP neighbor: a key chain under
+        // `key-chains`, and whether the MAC covers the TCP options.
+        // While the chain has no key that can be used there is no
+        // session: a cache with `tcp-ao` is never spoken to without it.
+        uses zba:bgp-tcp-ao-extension;
         // The three intervals of RFC 8210 section 6, with its ranges. A
         // version 1 cache sends its own in every End of Data; one set
         // here is used in its place. The commit check holds the Expire

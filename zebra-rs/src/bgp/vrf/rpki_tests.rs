@@ -336,7 +336,7 @@ fn bind(peer: &mut Peer, fam: AfiSafi, dir: InOut, list: PolicyList) {
 /// other.
 #[tokio::test]
 async fn a_route_received_in_a_vrf_is_given_its_state() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let mut red = Vrf::new("red", &mut rpki);
     let ce = red.peer(NH4, 65002, |_| {});
     vrps(
@@ -371,7 +371,7 @@ async fn a_route_received_in_a_vrf_is_given_its_state() {
 /// is not-found although the daemon has VRPs.
 #[tokio::test]
 async fn a_vrf_that_is_not_attached_finds_nothing() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let mut red = Vrf::unattached("red");
     let ce = red.peer(NH4, 65002, |_| {});
     vrps(&mut rpki, &[("192.0.2.0/24", 24, 65009)], &mut [&mut red]);
@@ -385,7 +385,7 @@ async fn a_vrf_that_is_not_attached_finds_nothing() {
 /// VRF's own AS originated — is the AS the VRF's task was started with.
 #[tokio::test]
 async fn an_empty_path_in_a_vrf_is_validated_against_the_vrfs_as() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let mut red = Vrf::new("red", &mut rpki);
     let ibgp = red.peer("10.0.0.3", 65000, |_| {});
     vrps(
@@ -406,7 +406,7 @@ async fn an_empty_path_in_a_vrf_is_validated_against_the_vrfs_as() {
 /// Adj-RIB-In, with no Route Refresh to the neighbor.
 #[tokio::test]
 async fn a_change_of_vrps_runs_a_vrf_neighbors_policy_again() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let mut red = Vrf::new("red", &mut rpki);
     let ce = red.peer(NH4, 65002, |peer| {
         bind(peer, V4U, InOut::Input, deny(Invalid));
@@ -467,7 +467,7 @@ async fn a_change_of_vrps_runs_a_vrf_neighbors_policy_again() {
 /// again, exported again or advertised again.
 #[tokio::test]
 async fn a_state_no_policy_of_the_vrf_looks_at_is_updated_in_place() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let mut red = Vrf::new("red", &mut rpki);
     let ce = red.peer(NH4, 65002, |_| {});
     let other = red.peer("10.0.0.4", 65004, |_| {});
@@ -506,7 +506,7 @@ async fn a_state_no_policy_of_the_vrf_looks_at_is_updated_in_place() {
 /// the policy keeps the route another VRF's policy drops.
 #[tokio::test]
 async fn each_vrf_is_told_and_acts_by_its_own_policy() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     // The default instance's subscription, as `Bgp::rpki_attach` makes it.
     let (tx, mut default_rx) = mpsc::unbounded_channel();
     rpki.tx
@@ -552,7 +552,7 @@ async fn each_vrf_is_told_and_acts_by_its_own_policy() {
 /// place of the one that ended: it is told, once.
 #[tokio::test]
 async fn a_vrf_started_again_takes_the_place_of_the_old_task() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let old = Vrf::new("red", &mut rpki);
     drop(old);
     let mut red = Vrf::new("red", &mut rpki);
@@ -566,7 +566,7 @@ async fn a_vrf_started_again_takes_the_place_of_the_old_task() {
 /// that neighbor or withdrawn from it as the state changes.
 #[tokio::test]
 async fn a_vrf_neighbors_outbound_policy_follows_a_change_of_state() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let mut red = Vrf::new("red", &mut rpki);
     let ce = red.peer(NH4, 65002, |_| {});
     let strict = red.peer("10.0.0.4", 65004, |peer| {
@@ -606,7 +606,7 @@ async fn a_vrf_neighbors_outbound_policy_follows_a_change_of_state() {
 /// is learned from a neighbor.
 #[tokio::test]
 async fn a_route_imported_into_a_vrf_is_not_validated() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let mut red = Vrf::new("red", &mut rpki);
     vrps(&mut rpki, &[("192.0.2.0/24", 24, 65009)], &mut [&mut red]);
 
@@ -682,7 +682,7 @@ const RPKI: (&str, i32) = ("rpki", 2);
 /// `show bgp vrf X ipv4` has while `rpki` is in use.
 #[tokio::test]
 async fn a_running_vrf_task_follows_the_vrps_and_shows_the_states() {
-    let mut rpki = Rpki::new();
+    let mut rpki = Rpki::for_test();
     let mut red = Vrf::new("red", &mut rpki);
     let ce = red.peer(NH4, 65002, |_| {});
     red.announce(ce, P4, "65002 65001", NH4);

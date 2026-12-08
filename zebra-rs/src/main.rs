@@ -284,7 +284,6 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
     rib.sdplane = config::feature_enabled(&arg.feature, "zebra-features", "sdplane");
 
     let policy = Policy::new();
-    let rpki = rpki::Rpki::new();
 
     let config = ConfigManager::new(
         yang_path,
@@ -296,6 +295,11 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
         rib.label_space.clone(),
     )?;
 
+    // The RPKI task takes the VRFs from the RIB (a cache can be reached
+    // through one) and the key chains of its caches from the policy
+    // task.
+    let (rpki_rib, rpki_rib_rx) = config.subscribe_to_rib("rpki");
+    let rpki = rpki::Rpki::new(rpki_rib, rpki_rib_rx, policy.tx.clone());
     *config.rpki.borrow_mut() = Some(rpki.handle());
     config.subscribe("rib", rib.cm.tx.clone());
     config.subscribe("policy", policy.cm.tx.clone());
