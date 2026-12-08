@@ -2450,16 +2450,37 @@ impl Isis {
     /// a re-Subscribe also applies Echo-param changes to the live session
     /// (`Bfd::update_echo_params`), so flipping `echo-mode` at runtime takes
     /// effect on commit.
-    pub(crate) fn bfd_reconcile_all(&self) {
+    ///
+    /// Where BFD is now off, the session kept for a neighbour held down
+    /// since it failed is given back too, with the pin and the timer that
+    /// stands in for the neighbour's hold timer. The neighbour is not Up,
+    /// so its session was not among those above, and it stayed: BFD went on
+    /// probing a path the configuration had taken it off, for as long as
+    /// the neighbour's Hellos came, and a later failure of that session
+    /// took down an adjacency BFD was no longer configured for. The pin
+    /// stayed with it, to hold the neighbour down again the moment BFD was
+    /// configured back. With BFD off the adjacency is the Hellos' alone:
+    /// nothing holds it down, and it is up on the next one.
+    pub(crate) fn bfd_reconcile_all(&mut self) {
         if self.bfd_client_tx.is_none() {
             return;
         }
         let mut actions: Vec<(crate::bfd::session::SessionKey, bool)> = Vec::new();
-        for (ifindex, link) in self.links.iter() {
+        for (ifindex, link) in self.links.map.iter_mut() {
             let enable = link.config.bfd.resolve(&self.config.bfd).enable;
             for key in Self::link_bfd_keys(*ifindex, link) {
                 actions.push((key, enable));
             }
+            if enable {
+                continue;
+            }
+            for (key, _) in link.state.bfd_holddown_nbr.drain() {
+                actions.push((key, false));
+            }
+            for level in [Level::L1, Level::L2] {
+                link.state.bfd_holddown.get_mut(&level).clear();
+            }
+            link.timer.bfd_held.clear();
         }
         for (key, enable) in actions {
             if enable {
@@ -3223,33 +3244,41 @@ impl Isis {
         }
     }
 
-    /// Resolve the `(level, sys_id)` of the neighbour a BFD session belongs to
-    /// by matching `key.remote` against the neighbour's addresses on the
-    /// session's interface — `addr4` for an IPv4 session, the link-local
-    /// `addr6l` (or global `addr6`) for an IPv6 session. `require_up` restricts
-    /// the match to Up adjacencies (the Down path only tears an Up neighbour);
-    /// the Up path passes `false` because a held neighbour sits at Init.
-    fn bfd_resolve_neighbor(
+    /// Resolve the `(level, sys_id)` of every adjacency a BFD session is for:
+    /// the neighbour entries on the session's interface that have
+    /// `key.remote` among their addresses — `addr4` for an IPv4 session, the
+    /// link-local `addr6l` (or global `addr6`) for an IPv6 session.
+    ///
+    /// A neighbour that is adjacent at level 1 and at level 2 on the circuit
+    /// has an entry at each, with the same addresses, and one session for
+    /// the two: what the session says about the path is true of both. The
+    /// first entry found was taken for the session's only one, level 1
+    /// before level 2, and a failure left the level-2 adjacency up.
+    ///
+    /// No restriction to Up adjacencies: the P2P 3-way rule may step an
+    /// adjacency from Up to Init (the peer stops reporting our sys-id) before
+    /// the session's Down event is processed, and a neighbour held down sits
+    /// at Init when its session comes back.
+    fn bfd_resolve_neighbors(
         &self,
         key: &crate::bfd::session::SessionKey,
-        require_up: bool,
-    ) -> Option<(Level, IsisSysId)> {
-        let link = self.links.get(&key.ifindex)?;
+    ) -> Vec<(Level, IsisSysId)> {
+        let Some(link) = self.links.get(&key.ifindex) else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
         for level in [Level::L1, Level::L2] {
-            let found = link.state.nbrs.get(&level).iter().find(|(_, nbr)| {
-                if require_up && nbr.state != NfsmState::Up {
-                    return false;
-                }
-                match key.remote {
+            for (sys_id, nbr) in link.state.nbrs.get(&level).iter() {
+                let named = match key.remote {
                     std::net::IpAddr::V4(r) => nbr.addr4.contains_key(&r),
                     std::net::IpAddr::V6(r) => nbr.addr6l.contains(&r) || nbr.addr6.contains(&r),
+                };
+                if named {
+                    found.push((level, *sys_id));
                 }
-            });
-            if let Some((sys_id, _)) = found {
-                return Some((level, *sys_id));
             }
         }
-        None
+        found
     }
 
     /// Handle a [`crate::bfd::inst::BfdEvent`] forwarded by the BFD instance.
@@ -3289,67 +3318,87 @@ impl Isis {
     /// detect the peer returning, at which point [`Self::process_bfd_up`]
     /// lifts the pin.
     ///
-    /// `require_up = false`: the P2P 3-way rule may step the adjacency from
-    /// Up → Init (peer stops reporting our sys-id) before this BFD Down event
-    /// is processed. Using `require_up = true` would miss that neighbor, leave
-    /// the hold-down pin unset, and allow the adjacency to recover while BFD
-    /// is still Down.
+    /// Every adjacency the session is for goes: a neighbour adjacent at
+    /// level 1 and at level 2 on the circuit has one session for the two
+    /// ([`Self::bfd_resolve_neighbors`]).
+    ///
+    /// Where BFD is not on for the interface the event is not acted on. No
+    /// session is asked for there, and one that was has been given back
+    /// ([`Self::bfd_reconcile_all`]): what arrives is an event that was
+    /// already on its way, about a path BFD no longer speaks for.
     fn process_bfd_down(
         &mut self,
         key: &crate::bfd::session::SessionKey,
         change: &crate::bfd::session::StateChange,
     ) {
-        let Some((level, sys_id)) = self.bfd_resolve_neighbor(key, false) else {
-            if self.tracing.should_trace_bfd() {
+        let ifindex = key.ifindex;
+        let trace_bfd = self.tracing.should_trace_bfd();
+        if let Some(link) = self.links.get(&ifindex)
+            && !link.config.bfd.resolve(&self.config.bfd).enable
+        {
+            if trace_bfd {
+                tracing::debug!(?key, "isis: bfd-down where bfd is not enabled; ignoring");
+            }
+            return;
+        }
+        let failed = self.bfd_resolve_neighbors(key);
+        if failed.is_empty() {
+            if trace_bfd {
                 tracing::debug!(?key, "isis: bfd-down for unknown neighbor; ignoring");
             }
             return;
-        };
-        let ifindex = key.ifindex;
-        let mut failed_nhops = BTreeSet::from([key.remote]);
-        // What the neighbour asked to be held for, read before the teardown
-        // drops its entry: `bfd_held_timer`.
-        let mut hold_time = 0;
-        if let Some(link) = self.links.get(&ifindex)
-            && let Some(nbr) = link.state.nbrs.get(&level).get(&sys_id)
-        {
-            failed_nhops.extend(nbr.addr4.keys().copied().map(std::net::IpAddr::V4));
-            failed_nhops.extend(nbr.addr6l.iter().copied().map(std::net::IpAddr::V6));
-            hold_time = nbr.hold_time;
         }
-        self.microloop_failure_begin(
-            level,
-            super::microloop::FailureCause::BfdDown,
-            ifindex,
-            BTreeSet::from([sys_id]),
-            failed_nhops,
-            false,
-        );
-        // Capture the toggle before borrowing the link — `link_top` takes
-        // `&mut self`, so `self.tracing` is unreachable while `link` is held.
-        let trace_bfd = self.tracing.should_trace_bfd();
+        // What the neighbour asked to be held for, read before the teardown
+        // drops its entries: `bfd_held_timer`. The longer, where its two
+        // adjacencies were asked to be held for different times.
+        let mut hold_time = 0;
+        for (level, sys_id) in &failed {
+            let mut failed_nhops = BTreeSet::from([key.remote]);
+            if let Some(link) = self.links.get(&ifindex)
+                && let Some(nbr) = link.state.nbrs.get(level).get(sys_id)
+            {
+                failed_nhops.extend(nbr.addr4.keys().copied().map(std::net::IpAddr::V4));
+                failed_nhops.extend(nbr.addr6l.iter().copied().map(std::net::IpAddr::V6));
+                hold_time = hold_time.max(nbr.hold_time);
+            }
+            self.microloop_failure_begin(
+                *level,
+                super::microloop::FailureCause::BfdDown,
+                ifindex,
+                BTreeSet::from([*sys_id]),
+                failed_nhops,
+                false,
+            );
+        }
         let Some(mut link) = self.link_top(ifindex) else {
             return;
         };
-        if trace_bfd {
-            tracing::warn!(
-                peer = %key.remote,
-                ifindex,
-                ?level,
-                diag = %change.diag,
-                "isis: tearing down adjacency on bfd-down (RFC 5882 §5)",
-            );
+        for (level, sys_id) in failed {
+            if trace_bfd {
+                tracing::warn!(
+                    peer = %key.remote,
+                    ifindex,
+                    ?level,
+                    diag = %change.diag,
+                    "isis: tearing down adjacency on bfd-down (RFC 5882 §5)",
+                );
+            }
+            // Tear the adjacency but keep the BFD session probing. This clears
+            // any prior hold-down pin, here and in the reverse map, so set
+            // the pin afterwards.
+            nbr_hold_timer_expire(&mut link, level, sys_id, false);
+            link.state.bfd_holddown.get_mut(&level).insert(sys_id);
+            // Record the reverse mapping so process_bfd_up can clear the pin
+            // even if the neighbour entry is absent from `nbrs` at that point
+            // (race: BFD Up fires before the next IIH re-creates the entry).
+            link.state
+                .bfd_holddown_nbr
+                .entry(*key)
+                .or_default()
+                .push((level, sys_id));
         }
-        // Tear the adjacency but keep the BFD session probing. This clears any
-        // prior hold-down pin, so set the pin afterwards.
-        nbr_hold_timer_expire(&mut link, level, sys_id, false);
-        link.state.bfd_holddown.get_mut(&level).insert(sys_id);
-        // Record the reverse mapping so process_bfd_up can clear the pin even
-        // if the neighbour entry is absent from `nbrs` at that point (race:
-        // BFD Up fires before the next IIH re-creates the entry).
-        link.state.bfd_holddown_nbr.insert(*key, (level, sys_id));
-        // The entry is gone and its hold timer with it. A Hello makes a new
-        // one of each; until one comes this stands in.
+        // The entries are gone and their hold timers with them. A Hello makes
+        // a new one of each; until one comes this stands in.
         link.timer
             .bfd_held
             .insert(*key, bfd_held_timer(link.tx, *key, hold_time));
@@ -3372,25 +3421,45 @@ impl Isis {
     ///
     /// If it does come back later it is a new neighbour: its adjacency
     /// forms from its Hellos and asks for a session then.
+    ///
+    /// A neighbour held down at both levels is asked about at each. The
+    /// pin goes where it has not been heard from, and the session when
+    /// neither is left: heard from at one level, it is still there, and
+    /// the session with it.
     fn process_bfd_held_expire(&mut self, key: &crate::bfd::session::SessionKey) {
         let trace_bfd = self.tracing.should_trace_bfd();
         let Some(link) = self.links.get_mut(&key.ifindex) else {
             return;
         };
         link.timer.bfd_held.remove(key);
-        let Some(&(level, sys_id)) = link.state.bfd_holddown_nbr.get(key) else {
+        let Some(pins) = link.state.bfd_holddown_nbr.get_mut(key) else {
             return;
         };
-        if link.state.nbrs.get(&level).contains_key(&sys_id) {
+        let mut silent = Vec::new();
+        pins.retain(|(level, sys_id)| {
+            let heard = link.state.nbrs.get(level).contains_key(sys_id);
+            if !heard {
+                silent.push((*level, *sys_id));
+            }
+            heard
+        });
+        let heard = !pins.is_empty();
+        for (level, sys_id) in silent {
+            link.state.bfd_holddown.get_mut(&level).remove(&sys_id);
+        }
+        if heard {
             return;
         }
         link.state.bfd_holddown_nbr.remove(key);
-        link.state.bfd_holddown.get_mut(&level).remove(&sys_id);
+        // An adjacency that came up since, at a level the neighbour was not
+        // held down at, has the session now.
+        if link.state.bfd_session_in_use(key.ifindex, key) {
+            return;
+        }
         if trace_bfd {
             tracing::info!(
                 peer = %key.remote,
                 ifindex = key.ifindex,
-                ?level,
                 "isis: the neighbour held down on bfd-down is gone; releasing its session",
             );
         }
@@ -3417,51 +3486,21 @@ impl Isis {
         // used, and the RIB no-ops when nothing was evicted.
         let _ = self.ctx.rib.protect_restore(key.remote);
 
-        // Primary path: resolve via the live neighbour entry in `nbrs`.
-        let resolved = self.bfd_resolve_neighbor(key, false);
-
-        // Fallback: if the neighbour entry was removed from `nbrs` by
-        // nbr_hold_timer_expire (BFD Down → teardown) but BFD came back Up
-        // before the next IIH re-created the entry, use the reverse map that
-        // process_bfd_down recorded.
-        let (level, sys_id) = match resolved {
-            Some(pair) => pair,
-            None => {
-                let Some(link) = self.links.get_mut(&key.ifindex) else {
-                    return;
-                };
-                match link.state.bfd_holddown_nbr.remove(key) {
-                    Some(pair) => {
-                        if self.tracing.should_trace_bfd() {
-                            tracing::info!(
-                                peer = %key.remote,
-                                ifindex = key.ifindex,
-                                "isis: bfd recovered via fallback map (nbr not yet re-created)",
-                            );
-                        }
-                        pair
-                    }
-                    None => return,
-                }
-            }
-        };
-
+        // Every adjacency the session is for: the live neighbour entries in
+        // `nbrs` it names, at either level, and the adjacencies held down on
+        // it, from the reverse map that process_bfd_down recorded. The map
+        // has those whose entry was removed from `nbrs` by
+        // nbr_hold_timer_expire (BFD Down → teardown) when BFD came back Up
+        // before the next IIH re-created it.
+        let mut recovering = self.bfd_resolve_neighbors(key);
+        let trace_bfd = self.tracing.should_trace_bfd();
         let Some(link) = self.links.get_mut(&key.ifindex) else {
             return;
         };
-        // Also clean up the fallback map entry for this key (may already be
-        // gone if the fallback path above consumed it).
-        link.state.bfd_holddown_nbr.remove(key);
-        // Lift the hold-down pin (the `remove` side-effect always runs); the
-        // next received IIH re-promotes the held (Init) neighbour.
-        let lifted = link.state.bfd_holddown.get_mut(&level).remove(&sys_id);
-        if lifted && self.tracing.should_trace_bfd() {
-            tracing::info!(
-                peer = %key.remote,
-                ifindex = key.ifindex,
-                ?level,
-                "isis: bfd recovered; lifting adjacency hold-down",
-            );
+        for pin in link.state.bfd_holddown_nbr.remove(key).unwrap_or_default() {
+            if !recovering.contains(&pin) {
+                recovering.push(pin);
+            }
         }
 
         // `key.remote` was already restored at entry; cover the rest of the
@@ -3471,9 +3510,22 @@ impl Isis {
         // BFD session names only one of them. Collect before dropping the
         // link borrow.
         let mut recovered: Vec<std::net::IpAddr> = Vec::new();
-        if let Some(nbr) = link.state.nbrs.get(&level).get(&sys_id) {
-            recovered.extend(nbr.addr4.keys().copied().map(std::net::IpAddr::V4));
-            recovered.extend(nbr.addr6l.iter().copied().map(std::net::IpAddr::V6));
+        for (level, sys_id) in recovering {
+            // Lift the hold-down pin; the next received IIH re-promotes the
+            // held (Init) neighbour.
+            let lifted = link.state.bfd_holddown.get_mut(&level).remove(&sys_id);
+            if lifted && trace_bfd {
+                tracing::info!(
+                    peer = %key.remote,
+                    ifindex = key.ifindex,
+                    ?level,
+                    "isis: bfd recovered; lifting adjacency hold-down",
+                );
+            }
+            if let Some(nbr) = link.state.nbrs.get(&level).get(&sys_id) {
+                recovered.extend(nbr.addr4.keys().copied().map(std::net::IpAddr::V4));
+                recovered.extend(nbr.addr6l.iter().copied().map(std::net::IpAddr::V6));
+            }
         }
         recovered.retain(|a| *a != key.remote);
         recovered.sort();
@@ -6246,7 +6298,7 @@ mod interface_leave_tests {
         link.state.bfd_holddown.get_mut(&Level::L2).insert(sys(8));
         link.state
             .bfd_holddown_nbr
-            .insert(key(HELD), (Level::L2, sys(8)));
+            .insert(key(HELD), vec![(Level::L2, sys(8))]);
         link.timer.bfd_held.insert(key(HELD), timer);
     }
 
@@ -6777,7 +6829,7 @@ mod interface_leave_tests {
         assert!(link.state.bfd_holddown.l2.contains(&sys(9)));
         assert_eq!(
             link.state.bfd_holddown_nbr.get(&key(PEER)),
-            Some(&(Level::L2, sys(9)))
+            Some(&vec![(Level::L2, sys(9))])
         );
         assert!(link.timer.bfd_held.contains_key(&key(PEER)));
     }
@@ -6923,6 +6975,628 @@ mod interface_leave_tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         assert!(expired(&queued(&mut isis)));
+    }
+
+    /// The neighbour at `PEER` at one level of a circuit that runs both:
+    /// an entry in `state`, with the session it asked for if it is Up.
+    fn neighbour_at(isis: &mut Isis, level: Level, state: NfsmState) {
+        let mut nbr = Neighbor::new(isis.tx.clone(), IFINDEX, NetworkType::P2p, sys(9), None);
+        nbr.state = state;
+        nbr.addr4.insert(PEER, NeighborAddr4::new(PEER, None));
+        if state == NfsmState::Up {
+            nbr.bfd_key = Some(key(PEER));
+        }
+        let link = isis.links.get_mut(&IFINDEX).unwrap();
+        link.state.set_level(IsLevel::L1L2);
+        link.state.nbrs.get_mut(&level).insert(sys(9), nbr);
+        if state == NfsmState::Up {
+            *link.state.adj.get_mut(&level) = Some((IsisNeighborId::from_sys_id(&sys(9), 0), None));
+        }
+    }
+
+    /// The neighbour at `PEER`, adjacent at level 1 and at level 2: two
+    /// adjacencies over one path, and one session for the two.
+    fn neighbour_up_at_both_levels(isis: &mut Isis) {
+        neighbour_at(isis, Level::L1, NfsmState::Up);
+        neighbour_at(isis, Level::L2, NfsmState::Up);
+    }
+
+    /// A Hello from the neighbour whose session failed, at `level`.
+    fn held_neighbour_is_heard_at(isis: &mut Isis, level: Level) {
+        neighbour_at(isis, level, NfsmState::Init);
+    }
+
+    fn hold_timer_runs_out(isis: &mut Isis, level: Level) {
+        isis.process_msg(Message::Nfsm(
+            NfsmEvent::HoldTimerExpire,
+            level,
+            IFINDEX,
+            sys(9),
+        ));
+    }
+
+    /// The entries of the neighbour at `PEER`, and where it is held down:
+    /// each as (level 1, level 2).
+    fn at_levels(isis: &Isis) -> ((bool, bool), (bool, bool)) {
+        let link = isis.links.get(&IFINDEX).unwrap();
+        (
+            (
+                link.state.nbrs.l1.contains_key(&sys(9)),
+                link.state.nbrs.l2.contains_key(&sys(9)),
+            ),
+            (
+                link.state.bfd_holddown.l1.contains(&sys(9)),
+                link.state.bfd_holddown.l2.contains(&sys(9)),
+            ),
+        )
+    }
+
+    /// The adjacencies held down on the session to `PEER`.
+    fn held_on_session(isis: &Isis) -> Vec<(Level, IsisSysId)> {
+        let link = isis.links.get(&IFINDEX).unwrap();
+        link.state
+            .bfd_holddown_nbr
+            .get(&key(PEER))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn standin_runs(isis: &Isis) -> bool {
+        let link = isis.links.get(&IFINDEX).unwrap();
+        link.timer.bfd_held.contains_key(&key(PEER))
+    }
+
+    /// A neighbour adjacent at level 1 and at level 2 has one session,
+    /// and its failure is the failure of the path both adjacencies are
+    /// over: both go, and both are held down on it. The first one found
+    /// went, level 1, and the level-2 adjacency stayed up over a path
+    /// BFD had reported gone.
+    #[tokio::test]
+    async fn a_bfd_failure_takes_down_both_adjacencies_of_a_neighbour() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up_at_both_levels(&mut isis);
+
+        bfd_fails(&mut isis);
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert_eq!(at_levels(&isis), ((false, false), (true, true)));
+        assert_eq!(
+            held_on_session(&isis),
+            vec![(Level::L1, sys(9)), (Level::L2, sys(9))]
+        );
+        assert!(standin_runs(&isis));
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert!(link.state.adj.l1.is_none() && link.state.adj.l2.is_none());
+    }
+
+    /// The session comes back and both adjacencies may: the hold-down is
+    /// lifted at both levels, whether the neighbour has been heard from
+    /// since the failure or not.
+    #[tokio::test]
+    async fn a_session_that_recovers_lifts_the_hold_down_at_both_levels() {
+        for heard in [false, true] {
+            let (mut isis, _prx) = router();
+            bfd_on(&mut isis);
+            neighbour_up_at_both_levels(&mut isis);
+            bfd_fails(&mut isis);
+            if heard {
+                held_neighbour_is_heard_at(&mut isis, Level::L1);
+                held_neighbour_is_heard_at(&mut isis, Level::L2);
+            }
+            let _ = queued(&mut isis);
+
+            bfd_session(
+                &mut isis,
+                PEER,
+                bfd_packet::State::Down,
+                bfd_packet::State::Up,
+            );
+
+            assert_eq!(at_levels(&isis).1, (false, false), "heard: {heard}");
+            assert_eq!(held_on_session(&isis), vec![], "heard: {heard}");
+            assert!(!standin_runs(&isis));
+            assert_eq!(released(&queued(&mut isis)), vec![]);
+        }
+    }
+
+    /// A second failure before the session is up finds the neighbour
+    /// held down at both levels already, with an entry at one: it is
+    /// held down at both still, once each.
+    #[tokio::test]
+    async fn a_second_failure_holds_a_neighbour_down_once_at_each_level() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up_at_both_levels(&mut isis);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard_at(&mut isis, Level::L2);
+        let _ = queued(&mut isis);
+
+        bfd_session(
+            &mut isis,
+            PEER,
+            bfd_packet::State::Init,
+            bfd_packet::State::Down,
+        );
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert_eq!(at_levels(&isis), ((false, false), (true, true)));
+        let mut held = held_on_session(&isis);
+        held.sort_by_key(|(level, _)| level.digit());
+        assert_eq!(held, vec![(Level::L1, sys(9)), (Level::L2, sys(9))]);
+        assert!(standin_runs(&isis));
+    }
+
+    /// Silent at both levels for the hold time: the neighbour is gone,
+    /// and the session goes with the two pins.
+    #[tokio::test]
+    async fn a_neighbour_held_down_at_both_levels_that_stays_silent_gives_its_session_back() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up_at_both_levels(&mut isis);
+        bfd_fails(&mut isis);
+        let _ = queued(&mut isis);
+
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+        assert_eq!(at_levels(&isis).1, (false, false));
+        assert_eq!(held_on_session(&isis), vec![]);
+    }
+
+    /// Heard from at one level only, the neighbour is still there, and
+    /// held down there with its session. Where it was not heard from the
+    /// pin goes: no entry and no timer is left that would lift it. When
+    /// the Hellos stop at the level that is left, the session goes.
+    #[tokio::test]
+    async fn a_neighbour_heard_from_at_one_level_keeps_its_session() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up_at_both_levels(&mut isis);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard_at(&mut isis, Level::L2);
+        let _ = queued(&mut isis);
+
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert_eq!(at_levels(&isis).1, (false, true));
+        assert_eq!(held_on_session(&isis), vec![(Level::L2, sys(9))]);
+        assert!(!standin_runs(&isis));
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+        assert_eq!(at_levels(&isis), ((false, false), (false, false)));
+        assert_eq!(held_on_session(&isis), vec![]);
+    }
+
+    /// Heard from at both levels, and then no more at one: that hold
+    /// timer lifts its own pin and leaves the session, which the
+    /// neighbour is still held down on at the other level. The session
+    /// went with the first pin, and the other level stayed held down on
+    /// a session that was no longer there to come up.
+    #[tokio::test]
+    async fn a_hold_timer_leaves_the_session_the_other_level_is_held_down_on() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up_at_both_levels(&mut isis);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard_at(&mut isis, Level::L1);
+        held_neighbour_is_heard_at(&mut isis, Level::L2);
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+        let _ = queued(&mut isis);
+
+        hold_timer_runs_out(&mut isis, Level::L1);
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert_eq!(at_levels(&isis), ((false, true), (false, true)));
+        assert_eq!(held_on_session(&isis), vec![(Level::L2, sys(9))]);
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+        assert_eq!(held_on_session(&isis), vec![]);
+    }
+
+    /// The stand-in runs for the longer of the hold times the two
+    /// adjacencies were asked to be held for: the neighbour is given up
+    /// when the last of its hold timers would have run out.
+    #[tokio::test(start_paused = true)]
+    async fn a_neighbour_held_down_at_both_levels_is_given_the_longer_hold_time() {
+        use std::time::Duration;
+
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up_at_both_levels(&mut isis);
+        {
+            let link = isis.links.get_mut(&IFINDEX).unwrap();
+            link.state.nbrs.l1.get_mut(&sys(9)).unwrap().hold_time = 12;
+            link.state.nbrs.l2.get_mut(&sys(9)).unwrap().hold_time = 9;
+        }
+        bfd_fails(&mut isis);
+        let _ = queued(&mut isis);
+        // Let the timer task start: its countdown begins when it first runs.
+        tokio::task::yield_now().await;
+        let expired = |pending: &[Message]| {
+            pending
+                .iter()
+                .any(|msg| matches!(msg, Message::BfdHeldExpire(k) if *k == key(PEER)))
+        };
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(!expired(&queued(&mut isis)), "not due yet");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(expired(&queued(&mut isis)));
+    }
+
+    /// The same after a bounce, which drops the entries a neighbour held
+    /// down at both levels has had since its Hellos went on.
+    #[tokio::test(start_paused = true)]
+    async fn a_bounce_leaves_a_neighbour_held_down_at_both_levels_the_longer_hold_time() {
+        use std::time::Duration;
+
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up_at_both_levels(&mut isis);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard_at(&mut isis, Level::L1);
+        held_neighbour_is_heard_at(&mut isis, Level::L2);
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+        assert!(!standin_runs(&isis));
+        {
+            let link = isis.links.get_mut(&IFINDEX).unwrap();
+            link.state.nbrs.l1.get_mut(&sys(9)).unwrap().hold_time = 12;
+            link.state.nbrs.l2.get_mut(&sys(9)).unwrap().hold_time = 5;
+        }
+        let _ = queued(&mut isis);
+
+        let args = Args(VecDeque::from([NAME.to_string(), "lan".to_string()]));
+        link::config_network_type(&mut isis, args, ConfigOp::Set).unwrap();
+
+        assert_eq!(at_levels(&isis), ((false, false), (true, true)));
+        assert!(standin_runs(&isis));
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        tokio::task::yield_now().await;
+        let expired = |pending: &[Message]| {
+            pending
+                .iter()
+                .any(|msg| matches!(msg, Message::BfdHeldExpire(k) if *k == key(PEER)))
+        };
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(!expired(&queued(&mut isis)), "not due yet");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(expired(&queued(&mut isis)));
+    }
+
+    /// The control for the tests that follow: a neighbour whose hold
+    /// timer runs out is gone, and the session of its adjacency with it.
+    #[tokio::test]
+    async fn a_neighbour_whose_hold_timer_runs_out_gives_its_session_back() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+        assert!(isis.links.get(&IFINDEX).unwrap().state.nbrs.l2.is_empty());
+    }
+
+    /// A neighbour that was never Up was never asked a session for: its
+    /// hold timer has none to give back.
+    #[tokio::test]
+    async fn a_neighbour_that_was_never_up_has_no_session_to_give_back() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_not_up(&mut isis);
+
+        isis.process_msg(Message::Nfsm(
+            NfsmEvent::HoldTimerExpire,
+            Level::L2,
+            IFINDEX,
+            sys(7),
+        ));
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert!(isis.links.get(&IFINDEX).unwrap().state.nbrs.l2.is_empty());
+    }
+
+    /// A hold timer that ran out as the session failed is acted on after
+    /// the failure has dropped the entry. The neighbour is gone all the
+    /// same: its pin goes, and the session with it.
+    #[tokio::test]
+    async fn a_hold_timer_that_ran_out_as_the_session_failed_gives_it_back() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        bfd_fails(&mut isis);
+        let _ = queued(&mut isis);
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+        assert_eq!(held(&isis), (0, 0, 0));
+    }
+
+    /// And where BFD is not on for the interface there is none to give.
+    #[tokio::test]
+    async fn a_hold_timer_gives_no_session_back_where_bfd_is_off() {
+        let (mut isis, _prx) = router();
+        neighbour_up(&mut isis);
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+    }
+
+    /// The neighbour leaves one level and stays adjacent at the other:
+    /// the hold timer of the adjacency that ends leaves the session,
+    /// which is the other's too. It was given back, BFD having one
+    /// session however often it is asked for it, and the adjacency that
+    /// was left stayed up without one. The last adjacency to end gives
+    /// it back. Whether an entry has the key it asked under or was asked
+    /// for from its addresses, it is the same session.
+    #[tokio::test]
+    async fn an_adjacency_that_ends_leaves_the_session_to_the_other_level() {
+        for (first, last) in [(Level::L1, Level::L2), (Level::L2, Level::L1)] {
+            for stored in [true, false] {
+                let (mut isis, _prx) = router();
+                bfd_on(&mut isis);
+                neighbour_up_at_both_levels(&mut isis);
+                if !stored {
+                    let link = isis.links.get_mut(&IFINDEX).unwrap();
+                    link.state.nbrs.l1.get_mut(&sys(9)).unwrap().bfd_key = None;
+                    link.state.nbrs.l2.get_mut(&sys(9)).unwrap().bfd_key = None;
+                }
+
+                hold_timer_runs_out(&mut isis, first);
+
+                let at = format!("{first:?} first, stored: {stored}");
+                assert_eq!(released(&queued(&mut isis)), vec![], "{at}");
+                let link = isis.links.get(&IFINDEX).unwrap();
+                assert!(link.state.nbrs.get(&first).is_empty(), "{at}");
+                assert!(link.state.nbrs.get(&last).contains_key(&sys(9)), "{at}");
+
+                hold_timer_runs_out(&mut isis, last);
+
+                assert_eq!(released(&queued(&mut isis)), vec![key(PEER)], "{at}");
+            }
+        }
+    }
+
+    /// An adjacency that is not Up has no session to keep: one at Init
+    /// at the other level does not stand in the way.
+    #[tokio::test]
+    async fn an_adjacency_that_is_not_up_keeps_no_session() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_at(&mut isis, Level::L1, NfsmState::Init);
+        neighbour_at(&mut isis, Level::L2, NfsmState::Up);
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+    }
+
+    /// Nor does another neighbour's adjacency, which has a session of
+    /// its own.
+    #[tokio::test]
+    async fn another_neighbours_adjacency_keeps_no_session_but_its_own() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        let mut other = Neighbor::new(isis.tx.clone(), IFINDEX, NetworkType::P2p, sys(8), None);
+        other.state = NfsmState::Up;
+        other.addr4.insert(HELD, NeighborAddr4::new(HELD, None));
+        other.bfd_key = Some(key(HELD));
+        let link = isis.links.get_mut(&IFINDEX).unwrap();
+        link.state.nbrs.get_mut(&Level::L2).insert(sys(8), other);
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+    }
+
+    /// An adjacency that came up while the neighbour was held down at
+    /// the other level, on the same session: each keeps it for the
+    /// other. The Up one ends and the session stays, the neighbour being
+    /// held down on it; the held one is given up and the session stays,
+    /// an adjacency being up on it.
+    #[tokio::test]
+    async fn a_session_stays_for_whichever_adjacency_is_left_to_use_it() {
+        // Held down at level 1, Up at level 2: the Up adjacency ends.
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_at(&mut isis, Level::L1, NfsmState::Up);
+        bfd_fails(&mut isis);
+        neighbour_at(&mut isis, Level::L2, NfsmState::Up);
+        let _ = queued(&mut isis);
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert_eq!(held_on_session(&isis), vec![(Level::L1, sys(9))]);
+        assert!(
+            standin_runs(&isis),
+            "the neighbour held down keeps its timer"
+        );
+
+        // The same, and the neighbour held down is given up: silent for
+        // its hold time.
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_at(&mut isis, Level::L1, NfsmState::Up);
+        bfd_fails(&mut isis);
+        neighbour_at(&mut isis, Level::L2, NfsmState::Up);
+        let _ = queued(&mut isis);
+
+        isis.process_msg(Message::BfdHeldExpire(key(PEER)));
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert_eq!(held_on_session(&isis), vec![]);
+        assert_eq!(at_levels(&isis).1, (false, false));
+
+        // And its Hellos went on and then stop: its hold timer.
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_at(&mut isis, Level::L1, NfsmState::Up);
+        bfd_fails(&mut isis);
+        held_neighbour_is_heard_at(&mut isis, Level::L1);
+        neighbour_at(&mut isis, Level::L2, NfsmState::Up);
+        let _ = queued(&mut isis);
+
+        hold_timer_runs_out(&mut isis, Level::L1);
+
+        assert_eq!(released(&queued(&mut isis)), vec![]);
+        assert_eq!(held_on_session(&isis), vec![]);
+        assert!(!standin_runs(&isis), "no one is left to stand in for");
+    }
+
+    /// A session is given back under the key it was asked for under by a
+    /// hold timer too. The interface has lost the address that key was
+    /// made from, and no key can be made from what is left.
+    #[tokio::test]
+    async fn a_hold_timer_gives_a_session_back_under_the_key_it_was_asked_for_under() {
+        let (mut isis, _prx) = router();
+        bfd_on(&mut isis);
+        neighbour_at(&mut isis, Level::L2, NfsmState::Up);
+        isis.links.get_mut(&IFINDEX).unwrap().state.v4addr.clear();
+
+        hold_timer_runs_out(&mut isis, Level::L2);
+
+        assert_eq!(released(&queued(&mut isis)), vec![key(PEER)]);
+    }
+
+    /// What BFD is asked on the instance's behalf, by key: sessions asked
+    /// for, and sessions given back.
+    fn asked_of_bfd(
+        rx: &mut mpsc::UnboundedReceiver<crate::bfd::inst::ClientReq>,
+    ) -> (Vec<SessionKey>, Vec<SessionKey>) {
+        use crate::bfd::inst::ClientReq;
+
+        let (mut asked, mut given_back) = (Vec::new(), Vec::new());
+        while let Ok(req) = rx.try_recv() {
+            match req {
+                ClientReq::Subscribe { key, .. } => asked.push(key),
+                ClientReq::Unsubscribe { key, .. } => given_back.push(key),
+                _ => {}
+            }
+        }
+        asked.sort();
+        given_back.sort();
+        (asked, given_back)
+    }
+
+    /// BFD is taken off an interface, by its own leaf or by the
+    /// instance's. The session of the Up neighbour is given back, and so
+    /// is the one kept for a neighbour held down since its session
+    /// failed, with the pin and the timer. That one stayed: the
+    /// neighbour is not Up, and the reconcile looked at Up neighbours.
+    #[tokio::test]
+    async fn taking_bfd_off_gives_back_the_session_of_a_neighbour_held_down() {
+        for instance in [false, true] {
+            let (mut isis, _prx) = router();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            isis.bfd_client_tx = Some(tx);
+            if instance {
+                isis.config.bfd.enable = Some(true);
+            } else {
+                bfd_on(&mut isis);
+            }
+            neighbour_up(&mut isis);
+            neighbour_held_down(&mut isis);
+
+            if instance {
+                let args = Args(VecDeque::from(["true".to_string()]));
+                link::config_isis_bfd_enable(&mut isis, args, ConfigOp::Delete).unwrap();
+            } else {
+                let args = Args(VecDeque::from([NAME.to_string(), "true".to_string()]));
+                link::config_bfd_enable(&mut isis, args, ConfigOp::Delete).unwrap();
+            }
+
+            assert_eq!(
+                asked_of_bfd(&mut rx),
+                (vec![], vec![key(PEER), key(HELD)]),
+                "instance: {instance}"
+            );
+            assert_eq!(held(&isis), (0, 0, 0), "instance: {instance}");
+        }
+    }
+
+    /// The control: a change of `bfd {}` that leaves BFD on leaves a
+    /// neighbour held down as it is, and its session.
+    #[tokio::test]
+    async fn a_bfd_change_that_leaves_bfd_on_leaves_a_neighbour_held_down() {
+        let (mut isis, _prx) = router();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.bfd_client_tx = Some(tx);
+        bfd_on(&mut isis);
+        neighbour_up(&mut isis);
+        neighbour_held_down(&mut isis);
+
+        let args = Args(VecDeque::from([NAME.to_string(), "true".to_string()]));
+        link::config_bfd_detect_offload(&mut isis, args, ConfigOp::Set).unwrap();
+
+        assert_eq!(asked_of_bfd(&mut rx), (vec![key(PEER)], vec![]));
+        assert_eq!(held(&isis), (1, 1, 1));
+    }
+
+    /// BFD off on one interface says nothing about another: a neighbour
+    /// held down there stays held, with its session.
+    #[tokio::test]
+    async fn taking_bfd_off_one_interface_leaves_another_alone() {
+        const OTHER: u32 = 8;
+
+        let (mut isis, _prx) = router();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.bfd_client_tx = Some(tx);
+        bfd_on(&mut isis);
+        neighbour_held_down(&mut isis);
+        let (ptx, _other_prx) = mpsc::unbounded_channel();
+        let mut other = IsisLink {
+            ifindex: OTHER,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: LinkFlags::Up | LinkFlags::LowerUp,
+            circuit_id: 2,
+            config: LinkConfig::default(),
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        };
+        other.state.name = "eth8".to_string();
+        other.config.bfd.enable = Some(true);
+        isis.links.insert(OTHER, other);
+        let _ = queued(&mut isis);
+
+        let args = Args(VecDeque::from(["eth8".to_string(), "true".to_string()]));
+        link::config_bfd_enable(&mut isis, args, ConfigOp::Delete).unwrap();
+
+        assert_eq!(asked_of_bfd(&mut rx), (vec![], vec![]));
+        assert_eq!(held(&isis), (1, 1, 1));
+    }
+
+    /// A session failure that arrives where BFD is not on is not acted
+    /// on: no session is asked for there, and the event is one that was
+    /// on its way when the last was given back. It took the adjacency
+    /// down and held it down, on an interface without BFD.
+    #[tokio::test]
+    async fn a_bfd_failure_is_not_acted_on_where_bfd_is_off() {
+        let (mut isis, _prx) = router();
+        neighbour_up(&mut isis);
+
+        bfd_fails(&mut isis);
+
+        let link = isis.links.get(&IFINDEX).unwrap();
+        assert_eq!(
+            link.state.nbrs.l2.get(&sys(9)).map(|nbr| nbr.state),
+            Some(NfsmState::Up)
+        );
+        assert_eq!(held(&isis), (0, 0, 0));
     }
 }
 
