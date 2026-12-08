@@ -3124,12 +3124,12 @@ impl Isis {
                 lsdb::refresh_lsp(&mut top, level, key);
             }
             HoldTimerExpire => {
-                lsdb::remove_lsp(&mut top, level, key);
+                lsdb::expire_lsp(&mut top, level, key);
             }
         }
-        // LSP expiry is the one LSDB mutation that doesn't schedule SPF
-        // unconditionally — recompute the Area Proxy election here so a
-        // dead leader's aged-out LSP triggers re-election.
+        // Recompute the Area Proxy election here so a dead leader's
+        // aged-out LSP triggers re-election at once, ahead of the SPF
+        // run the expiry schedules.
         super::area_proxy::refresh(self);
     }
 

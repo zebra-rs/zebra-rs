@@ -167,6 +167,16 @@ running too late.
 - Lowering refresh / lifetime accelerates LSDB cleanup at the cost
   of more flooding traffic.
 
+**When an LSP runs out.** A router that holds an LSP whose lifetime
+reaches zero no longer routes by it. It replaces the LSP with its
+purge: the header alone, with no lifetime left and the sequence number
+the LSP had, and a Purge Originator Identification TLV (RFC 6232) that
+names the router that purges it. The purge is sent on every circuit
+and kept for the zero-age lifetime (60 s); then the LSP is forgotten
+(ISO 10589 7.3.16.4). While the purge is kept, `show isis database`
+lists it under the system ID of its router, whose name went with the
+LSP, and the Holdtime column counts those 60 seconds down.
+
 ## min-lsp-arrival-time — storm protection on the receive side
 
 When a peer's LSP arrives with a higher sequence number than the
