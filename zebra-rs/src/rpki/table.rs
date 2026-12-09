@@ -9,6 +9,8 @@ use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use prefix_trie::PrefixMap;
 use smallvec::SmallVec;
 
+use super::aspa::AspaTable;
+
 /// The validation state of a route (RFC 6811 §2). The discriminants are
 /// the values of the origin validation state extended community
 /// (RFC 8097 §2).
@@ -369,17 +371,19 @@ fn vrp_of(prefix: IpNet, entry: &Entry) -> (Vrp, Sources) {
     )
 }
 
-/// The validation database of the daemon: one table, written by the RPKI
-/// task alone and read by whoever validates routes.
+/// The validation database of the daemon: the VRP table and the ASPA
+/// table, written by the RPKI task alone and read by whoever validates
+/// routes.
 ///
-/// A reader holds the lock for a batch of lookups, not across an await.
-/// A writer that panicked leaves the table whole (each change is one
+/// A reader holds a lock for a batch of lookups, not across an await.
+/// A writer that panicked leaves a table whole (each change is one
 /// entry), so a poisoned lock is read through rather than passed on.
 #[derive(Default)]
 pub struct RpkiDb {
     vrp: RwLock<VrpTable>,
-    /// The sources configured to feed the table, one bit each.
+    /// The sources configured to feed the VRP table, one bit each.
     sources: AtomicU32,
+    aspa: RwLock<AspaTable>,
 }
 
 impl RpkiDb {
@@ -399,8 +403,18 @@ impl RpkiDb {
         drop(old);
     }
 
-    /// Whether anything is configured to feed the table, that is,
-    /// whether `rpki` is in use. While it is not, every route is
+    /// The ASPA table, to read.
+    pub fn aspa(&self) -> RwLockReadGuard<'_, AspaTable> {
+        self.aspa.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The ASPA table, to change.
+    pub fn aspa_write(&self) -> RwLockWriteGuard<'_, AspaTable> {
+        self.aspa.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether anything is configured to feed the VRP table, that is,
+    /// whether origin validation is in use. While it is not, every route is
     /// NotFound without a lookup, and nothing shows a validation state.
     pub fn active(&self) -> bool {
         self.sources.load(Ordering::Relaxed) != 0
@@ -432,6 +446,7 @@ impl fmt::Debug for RpkiDb {
             .field("ipv4", &table.v4_len())
             .field("ipv6", &table.v6_len())
             .field("sources", &self.sources.load(Ordering::Relaxed))
+            .field("aspa", &self.aspa().customers())
             .finish()
     }
 }

@@ -1,4 +1,5 @@
-//! `rpki cache …`: the caches VRPs are learned from over RTR.
+//! `rpki cache …`: the caches VRPs and ASPA records are learned from
+//! over RTR.
 //!
 //! ```text
 //! set rpki cache rpki1 address 192.0.2.10
@@ -13,7 +14,8 @@
 //! ([`super::rtr::Session`]) and one bit of a VRP's sources, so that the
 //! database holds the union of what the caches and the static
 //! configuration say: a VRP two caches have stays in effect until the
-//! second of them takes it back.
+//! second of them takes it back. The same bit marks the cache's ASPA
+//! records, which a version 2 session brings.
 //!
 //! This is the part of the RPKI task that sits between the session and
 //! the rest: it opens the connections the session asks for, hands it
@@ -33,7 +35,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
-use rtr_packet::{Packet, RTR_PORT};
+use rtr_packet::{Packet, RTR_PORT, Version};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::bgp::auth::AoConfig;
@@ -41,10 +43,11 @@ use crate::config::{Args, ConfigOp};
 use crate::policy::{self, KeyChainScope, PolicyRx, PolicyType};
 use crate::rib::api::RibRx;
 
+use super::aspa::AspaTable;
 use super::conn::{ConnCmd, ConnEvent, Dial, VrfDevice};
 use super::inst::{CHANGED_ALL_ABOVE, LastChange, Rpki, changed};
-use super::rtr::{Action, Overrides, Session, State, Update};
-use super::table::{MAX_CACHES, Sources, Vrp, VrpTable};
+use super::rtr::{Action, Holdings, OPEN_VERSION, Overrides, Session, State, Totals, Update};
+use super::table::{MAX_CACHES, RpkiDb, Sources, Vrp, VrpTable};
 
 const CACHE: &str = "/rpki/cache";
 
@@ -289,6 +292,10 @@ pub struct Cache {
     /// VRPs the database holds from this cache.
     pub v4: usize,
     pub v6: usize,
+    /// ASPA records the database holds from this cache, and the
+    /// provider ASes they name.
+    pub aspas: usize,
+    pub providers: usize,
     /// The session's state as last looked at, with what the cache was
     /// waiting for, and since when.
     pub state: State,
@@ -298,6 +305,8 @@ pub struct Cache {
     seen_error: Option<(Instant, String)>,
     warned: Option<String>,
     seen_syncs: u64,
+    /// The version of the session at its last End of Data.
+    synced_version: Option<Version>,
 }
 
 impl Cache {
@@ -316,10 +325,22 @@ impl Cache {
             conn: None,
             v4: 0,
             v6: 0,
+            aspas: 0,
+            providers: 0,
             since: now,
             seen_error: None,
             warned: None,
             seen_syncs: 0,
+            synced_version: None,
+        }
+    }
+
+    /// How much the database holds from this cache.
+    fn totals(&self) -> Totals {
+        Totals {
+            vrps: self.v4 + self.v6,
+            aspas: self.aspas,
+            providers: self.providers,
         }
     }
 
@@ -395,6 +416,73 @@ fn apply(table: &mut VrpTable, source: Sources, announce: &[Vrp], withdraw: &[Vr
         }
     }
     applied
+}
+
+/// What a change to the ASPA table came to.
+#[derive(Default)]
+pub(super) struct AspaApplied {
+    /// The customer ASes whose providers in effect are no longer the
+    /// same.
+    pub customers: BTreeSet<u32>,
+    /// By how much what the source holds grew: records, and the
+    /// provider ASes in them.
+    pub records: isize,
+    pub providers: isize,
+}
+
+/// `source` no longer has a record for the customer ASes `remove`, and
+/// has the records `set`, each in the place of the one it had for that
+/// customer AS.
+pub(super) fn apply_aspas(
+    table: &mut AspaTable,
+    source: Sources,
+    set: &[(u32, Vec<u32>)],
+    remove: &[u32],
+) -> AspaApplied {
+    let mut applied = AspaApplied::default();
+    let none: &[u32] = &[];
+    let removes = remove.iter().map(|customer| (*customer, none));
+    let sets = set
+        .iter()
+        .map(|(customer, providers)| (*customer, providers.as_slice()));
+    for (customer, providers) in removes.chain(sets) {
+        let held = |table: &AspaTable| table.given(customer, source).map(<[u32]>::len);
+        let before = held(table);
+        // With no provider this takes the record away.
+        if table.set(customer, source, providers) {
+            applied.customers.insert(customer);
+        }
+        let after = held(table);
+        applied.records += isize::from(after.is_some()) - isize::from(before.is_some());
+        applied.providers += after.unwrap_or(0) as isize - before.unwrap_or(0) as isize;
+    }
+    applied
+}
+
+/// What the database holds from one cache, as its session asks.
+struct Held<'a> {
+    db: &'a RpkiDb,
+    source: Sources,
+    totals: Totals,
+}
+
+// One lookup under the read lock, taken for that lookup: an End of Data
+// among the PDUs of one read writes the tables.
+impl Holdings for Held<'_> {
+    fn vrp(&self, vrp: &Vrp) -> bool {
+        self.db.read().holds(vrp, self.source)
+    }
+
+    fn aspa(&self, customer: u32) -> Option<usize> {
+        self.db
+            .aspa()
+            .given(customer, self.source)
+            .map(<[u32]>::len)
+    }
+
+    fn totals(&self) -> Totals {
+        self.totals
+    }
 }
 
 impl Rpki {
@@ -602,8 +690,8 @@ impl Rpki {
 
     /// Bring the caches to what the configuration now stands for.
     ///
-    /// A cache that is gone takes its VRPs with it, at once. One that is
-    /// now another cache (its address, port or VRF changed) starts over,
+    /// A cache that is gone takes its VRPs and its ASPA records with it,
+    /// at once. One that is now another cache (its address, port or VRF changed) starts over,
     /// as `clear rpki cache` does: what was learned from the old one
     /// stays in use until the first End of Data from the new one, or
     /// until Expire.
@@ -631,7 +719,7 @@ impl Rpki {
             if self.tracing.session() {
                 tracing::info!("rpki cache {name}: removed");
             }
-            self.install_cache(&mut cache, Update::Full(BTreeSet::new()), now);
+            self.install_cache(&mut cache, Update::nothing(), now);
             self.db.set_source(cache.source, false);
             // The connection closes as `cache` is dropped.
         }
@@ -732,17 +820,19 @@ impl Rpki {
                 rpki.act(cache, actions, now);
             }
             ConnEvent::Pdus(pdus) => {
-                let (db, source) = (rpki.db.clone(), cache.source);
-                // One lookup under the read lock, taken for that lookup:
-                // an End of Data among these PDUs writes the table.
-                let holds = |vrp: &Vrp| db.read().holds(vrp, source);
+                let db = rpki.db.clone();
                 for packet in &pdus {
                     // An earlier PDU of these ended the session.
                     if !cache.conn_is(id) {
                         break;
                     }
                     rpki.trace_packet(cache, "recv", packet);
-                    let actions = cache.session.packet(now, packet, &holds);
+                    let held = Held {
+                        db: &db,
+                        source: cache.source,
+                        totals: cache.totals(),
+                    };
+                    let actions = cache.session.packet(now, packet, &held);
                     rpki.act(cache, actions, now);
                 }
             }
@@ -791,33 +881,94 @@ impl Rpki {
                     }
                 }
                 Action::Install(update) => self.install_cache(cache, update, now),
-                Action::Flush => self.install_cache(cache, Update::Full(BTreeSet::new()), now),
+                Action::Flush => self.install_cache(cache, Update::nothing(), now),
             }
         }
     }
 
-    /// Bring what the database holds from `cache` to `update`, in one
-    /// step: a route is validated against the VRPs of before or against
-    /// those of after, never against a mix. The subscribers are told
-    /// which prefixes' VRPs are no longer the same once the database
-    /// holds the change.
+    /// Bring what the database holds from `cache` to `update`: its
+    /// VRPs, then its ASPA records, each table in one step.
     fn install_cache(&mut self, cache: &mut Cache, update: Update, now: Instant) {
         let source = cache.source;
-        let (announce, withdraw): (Vec<Vrp>, Vec<Vrp>) = match update {
-            Update::Full(vrps) => {
-                let table = self.db.read();
-                let withdraw = table
-                    .held_by(source)
-                    .filter(|vrp| !vrps.contains(vrp))
-                    .collect();
-                let announce = vrps
-                    .into_iter()
-                    .filter(|vrp| !table.holds(vrp, source))
-                    .collect();
-                (announce, withdraw)
+        match update {
+            Update::Full { vrps, aspas } => {
+                let (announce, withdraw) = {
+                    let table = self.db.read();
+                    let withdraw = table
+                        .held_by(source)
+                        .filter(|vrp| !vrps.contains(vrp))
+                        .collect();
+                    let announce = vrps
+                        .into_iter()
+                        .filter(|vrp| !table.holds(vrp, source))
+                        .collect();
+                    (announce, withdraw)
+                };
+                let (set, remove) = {
+                    let table = self.db.aspa();
+                    let remove = table
+                        .held_by(source)
+                        .filter(|customer| !aspas.contains_key(customer))
+                        .collect();
+                    let set = aspas
+                        .into_iter()
+                        .filter(|(customer, providers)| {
+                            table.given(*customer, source) != Some(providers.as_slice())
+                        })
+                        .collect();
+                    (set, remove)
+                };
+                self.install_vrps(cache, announce, withdraw, now);
+                self.install_aspas(cache, set, remove);
             }
-            Update::Delta { announce, withdraw } => (announce, withdraw),
-        };
+            Update::Delta {
+                announce,
+                withdraw,
+                aspa_announce,
+                aspa_withdraw,
+            } => {
+                self.install_vrps(cache, announce, withdraw, now);
+                self.install_aspas(cache, aspa_announce, aspa_withdraw);
+            }
+        }
+    }
+
+    /// `cache` no longer holds the ASPA records of the customer ASes
+    /// `remove`, and holds the records `set`. PR 9c has the subscribers
+    /// told of the customer ASes whose providers are no longer the
+    /// same; nothing reads the table for a route yet.
+    fn install_aspas(&mut self, cache: &mut Cache, set: Vec<(u32, Vec<u32>)>, remove: Vec<u32>) {
+        if set.is_empty() && remove.is_empty() {
+            return;
+        }
+        let applied = apply_aspas(&mut self.db.aspa_write(), cache.source, &set, &remove);
+        cache.aspas = cache.aspas.saturating_add_signed(applied.records);
+        cache.providers = cache.providers.saturating_add_signed(applied.providers);
+        if self.tracing.table() {
+            tracing::info!(
+                "rpki cache {}: {} ASPA records announced, {} withdrawn; \
+                 the providers of {} customer ASes changed",
+                cache.name,
+                set.len(),
+                remove.len(),
+                applied.customers.len()
+            );
+        }
+    }
+
+    /// `cache` no longer holds `withdraw` and now holds `announce`, in
+    /// one step: a route is validated against the VRPs of before or
+    /// against those of after, never against a mix. The subscribers are
+    /// told which prefixes' VRPs are no longer the same once the
+    /// database holds the change.
+    fn install_vrps(
+        &mut self,
+        cache: &mut Cache,
+        announce: Vec<Vrp>,
+        withdraw: Vec<Vrp>,
+        now: Instant,
+    ) {
+        let source = cache.source;
         if announce.is_empty() && withdraw.is_empty() {
             return;
         }
@@ -875,12 +1026,33 @@ impl Rpki {
                 && let Some(held) = cache.session.held()
             {
                 tracing::info!(
-                    "rpki cache {}: End of Data, session {} serial {}, {} VRPs",
+                    "rpki cache {}: End of Data, session {} serial {}, {} VRPs, {} ASPA records",
                     cache.name,
                     held.session_id,
                     held.serial,
-                    cache.v4 + cache.v6
+                    cache.v4 + cache.v6,
+                    cache.aspas
                 );
+            }
+            // "Routers and caches SHOULD log … version changes enacted
+            // in accordance with this section" (8210bis §7): a cache
+            // that turns out to speak a lower version than it is asked
+            // in, once, and any version it speaks from then on that is
+            // not the one before.
+            let version = cache.session.version();
+            if cache.synced_version != Some(version) {
+                if version < OPEN_VERSION || cache.synced_version.is_some() {
+                    match &stats.lowered {
+                        Some(why) => {
+                            tracing::info!(
+                                "rpki cache {}: RTR version {version}: {why}",
+                                cache.name
+                            )
+                        }
+                        None => tracing::info!("rpki cache {}: RTR version {version}", cache.name),
+                    }
+                }
+                cache.synced_version = Some(version);
             }
         }
         if stats.last_error != cache.seen_error {

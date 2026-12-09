@@ -20,6 +20,11 @@ the route and nothing else: **no route is dropped, and none is
 preferred, until a policy says so** (RFC 8481). The usual policy drops
 `invalid` and leaves the rest alone.
 
+A validator that speaks version 2 of RTR sends **ASPA records** as
+well: which ASes a customer AS names as its providers. zebra-rs learns
+and shows them ([below](#aspa-records)); it does not check a route's
+AS_PATH against them yet.
+
 ```
 rpki {
   cache rtr1 {
@@ -171,8 +176,8 @@ other still has.
 A cache sends its own Refresh, Retry and Expire intervals with every
 answer, and zebra-rs uses them. A value configured here is used in the
 cache's place. Until a cache has answered, and with a cache that speaks
-the older version of the protocol (below), the defaults of RFC 8210
-apply: 3600, 600 and 7200 seconds.
+version 0 of the protocol only (below), the defaults of RFC 8210 apply:
+3600, 600 and 7200 seconds.
 
 The Expire interval must be greater than the other two, as RFC 8210
 asks of a cache, and the commit checks it with the default in the place
@@ -212,6 +217,81 @@ about one of your prefixes, and for a lab without a validator.
 Static VRPs cannot remove a VRP a cache sends. There is no local
 exception list (SLURM, RFC 8416): that belongs in the validator.
 
+## ASPA records
+
+An ASPA (Autonomous System Provider Authorization,
+draft-ietf-sidrops-aspa-profile) is the other object a network signs in
+the RPKI: in it a **customer AS** lists the ASes that are its
+**providers**, the ASes it may send its routes up to. With the ASPAs of
+the ASes on an AS_PATH a router can tell a route that went up, across
+and down, as routes do, from one that was leaked or made up
+(draft-ietf-sidrops-aspa-verification).
+
+zebra-rs **learns the records and shows them, and does nothing else
+with them yet**: no route is checked against them, no route gets a
+state from them, and nothing about a route changes when they do.
+
+A cache sends its ASPA records with its VRPs when the session is in
+version 2 of RTR (below): one record for a customer AS. There is
+nothing to configure for it. A cache spoken to in version 1 or 0 sends
+none.
+
+```
+rpki {
+  aspa {
+    customer 64496 {
+      provider 64497;
+      provider 64498;
+    }
+    customer 64499 {
+      provider 0;
+    }
+  }
+}
+```
+
+`rpki aspa customer` is a record of your own, as `rpki static` is a VRP
+of your own.
+
+| Statement | |
+| --- | --- |
+| `customer <as>` | The customer AS. Not AS 0. |
+| `provider <as>` | An AS the customer AS names as its provider. Several may be listed, and one at least must be. The customer AS itself cannot be one. |
+| `provider 0` | The customer AS says that it has **no** provider. It cannot be listed with another provider. |
+
+What the commit refuses is what an ASPA may not be: a customer AS
+without a provider is refused too, since `provider 0` is how to say
+that it has none.
+
+**The providers in effect** for a customer AS are those any source
+names: the union of what each cache and the configuration say, as for
+VRPs. AS 0 from one source gives way to a provider from another, so
+`provider 0` is in effect only while no source names a provider for
+that AS. A record of the configuration can add a provider to what the
+caches say; it cannot take one away.
+
+```
+> show rpki aspa
+Customer AS  Providers          Source
+64496        64497 64498 64500  rtr1,static
+64499        none (AS 0)        rtr1
+64501        64497              rtr2
+
+> show rpki aspa customer 64496
+ASPA record of AS 64496
+  Providers in effect: 64497 64498 64500
+  From rtr1: 64497 64498
+  From static: 64500
+```
+
+The listing has the first eight providers of a long record and says how
+many there are; `show rpki aspa customer` and the JSON have each. An AS
+that is not listed has no record: nothing is known about its providers.
+
+From one cache at most 1,000,000 records and 4,000,000 provider ASes in
+them are kept; a cache that sends more is treated as one that sends too
+many VRPs (below).
+
 ## The session to a cache
 
 zebra-rs connects to the cache; it never listens for one. On the first
@@ -248,18 +328,48 @@ every Refresh interval.
   the VRPs it learned from that cache at once, as RFC 8210 requires,
   and asks for everything again.
 - Any other protocol error — a PDU that cannot be read or is out of
-  place, a withdrawal of a VRP that was never announced, an Error
-  Report from the cache — closes the connection. The VRPs stay, and
-  everything is asked for again after the Retry interval.
-- An answer of more than 4,000,000 VRPs is refused. The public VRP set
-  was a little over one million when this was written.
+  place, a withdrawal of a VRP or of an ASPA record that was never
+  announced, an Error Report from the cache — closes the connection,
+  and everything is asked for again after the Retry interval. **What
+  happens to the cache's data meanwhile depends on the version of the
+  session.** In version 2 the data goes at once, VRPs and ASPA records:
+  that version requires it of a router after a fatal error. In version
+  1 and 0 it stays in use until Expire, as before. Three reports of a
+  cache are not fatal in version 2 and leave its data in use: that it
+  has no data yet, that it does not speak the version, and that it is
+  restarting (*Cache Restart*). A cache that says it is being shut down
+  (*Cache Shutdown*) asks the router to drop its data, and the router
+  does.
+- More than 4,000,000 VRPs from one cache are refused, in one answer or
+  as what a series of changes adds up to; the same holds for the ASPA
+  records ([above](#aspa-records)). The public VRP set was a little
+  over one million when this was written.
 
-**Protocol version.** zebra-rs speaks RTR version 1 (RFC 8210) and falls
-back to version 0 (RFC 6810) with a cache that knows only that. The
-version a cache answered in is kept for later connections to it;
-`clear rpki cache` starts at version 1 again. A version 0 cache sends no
-intervals, so the defaults or the configured ones are used. Router keys
-(BGPsec) that a version 1 cache sends are read and passed over.
+**Protocol version.** zebra-rs speaks RTR version 2
+(draft-ietf-sidrops-8210bis), version 1 (RFC 8210) and version 0
+(RFC 6810). It asks in version 2. A cache that does not speak it says
+so, or answers in the version it speaks, and is asked again at once in
+that version, on a new connection: with such a cache every
+(re)connection is two connections. The step down is not counted as a
+failure. `show rpki cache` has the version of the session and why it is
+not 2, and the log has a line the first time and whenever the version
+is another one than before.
+
+The version is not remembered from one connection to the next. Each
+time the cache is dialed after a wait — a lost connection, a failed
+query, `clear rpki cache` — it is asked in version 2 again, so a cache
+that is upgraded is spoken to in version 2, and sends its ASPA records,
+from its next connection on. The serial number of a session is not
+carried into another version: there everything is asked for.
+
+With one cache only, and that cache in version 2, a protocol error
+leaves the router without VRPs until the cache has answered again: its
+routes are `not-found` for the Retry interval. Two caches, or a
+configured `retry-interval`, bound that.
+
+A version 0 cache sends no intervals, so the defaults or the configured
+ones are used. Router keys (BGPsec) that a cache sends are read and
+passed over.
 
 ### Changing a cache
 
@@ -353,9 +463,11 @@ TCP-MD5, SSH and TLS transports are not offered.
 
 | Command | |
 | --- | --- |
-| `show rpki` | The database: how many VRPs, how many of them each source has, where each cache's session stands, and the last change. |
+| `show rpki` | The database: how many VRPs, how many of them each source has, how many ASPA records, where each cache's session stands, and the last change. |
 | `show rpki cache [<name>]` | Each cache, or one, in full. |
 | `show rpki table [ipv4\|ipv6]` | Every VRP. |
+| `show rpki aspa` | Every ASPA record: the customer AS, its providers in effect, the sources. |
+| `show rpki aspa customer <as>` | The record of one customer AS, and what each source says. |
 | `show rpki prefix <prefix> [origin-as <as>]` | The VRPs that cover a prefix; with `origin-as`, the state a route from that AS would get and why. |
 | `show rpki as-number <as>` | The VRPs that name an AS. |
 | `show bgp rpki <valid\|invalid\|not-found> [ipv4\|ipv6]` | The routes in one state. IPv4 unicast when no family is named. |
@@ -368,6 +480,7 @@ them render JSON under `-j`.
 > show rpki
 RPKI validation database
   VRPs: 2 (IPv4 1, IPv6 1)
+  ASPA records: 3
   Sources:
     rtr1: 2, synced
     rtr2: 0, idle (no address)
@@ -377,7 +490,9 @@ RPKI validation database
 ```
 
 A source's number is how many VRPs it has; a VRP two sources have is
-counted once in the total. The states of a cache:
+counted once in the total. `ASPA records` is the number of customer ASes
+with a record; the JSON has it for each source as well. `Last change` is
+the last change of the VRPs. The states of a cache:
 
 | State | |
 | --- | --- |
@@ -395,9 +510,10 @@ RPKI cache rtr1
   Source address: 10.0.10.9
   TCP-AO: key-chain RTR, send-id 5, recv-id 6
   State: synced, for 00:01:40
-  Protocol version: 1
+  Protocol version: 2
   Session ID: 7, serial: 1
   VRPs: 2 (IPv4 1, IPv6 1)
+  ASPA records: 3 (provider ASes 4)
   Intervals in seconds:
               Configured  Received  In use  Remaining
     Refresh            -       300     300   00:03:20
@@ -410,12 +526,20 @@ RPKI cache rtr1
 ```
 
 The `VRF`, `Source address` and `TCP-AO` lines are there when they are
-configured. `Remaining` is the time until the Refresh poll, until the
-next attempt (Retry), and until the cache's VRPs are dropped (Expire).
-`flushes` counts the times the cache's VRPs were dropped because it
-came back under another Session ID. `Last error` keeps the reason of
-the last failure, in the cache's own words when it sent an Error
-Report.
+configured. With a cache that does not speak version 2 the version line
+says so:
+
+```
+  Protocol version: 1 (the cache speaks version 1, not 2: Unsupported Protocol Version (4): Bad protocol version)
+```
+
+`ASPA records` counts the cache's own records and the provider ASes in
+them. `Remaining` is the time until the Refresh poll, until the next
+attempt (Retry), and until the cache's data is dropped (Expire).
+`flushes` counts the times the cache's data was dropped: at Expire,
+because it came back under another Session ID, and on a fatal error of
+a version 2 session. `Last error` keeps the reason of the last failure,
+in the cache's own words when it sent an Error Report.
 
 ```
 > show rpki table
@@ -468,7 +592,7 @@ clear rpki cache [<name>]
 ```
 
 Drops the session of one cache, or of all, and starts over: a new
-connection, version 1, and a query for everything. What the cache sent
+connection, version 2, and a query for everything. What the cache sent
 stays in use until the new answer is complete.
 
 ## Tracing
@@ -487,22 +611,27 @@ rpki {
 | --- | --- |
 | `session` | Each cache's session: connections, state changes, queries answered, every error. |
 | `packet` | One line per PDU sent and received. A cache's whole database is one PDU per VRP: with a public cache, a million lines for every Reset Query. |
-| `table` | What each answer changed in the database. |
+| `table` | What each answer, and each commit of `rpki aspa`, changed in the database. |
 | `all` | All three. |
 
 A tracing line is in force when it is entered. Without any of them the
-router still logs, as warnings, what must be known without asking: a
+router still logs what must be known without asking: as warnings, a
 cache that fails — once, and again only after it has answered a query
-in between — and VRPs that are dropped.
+in between — and VRPs that are dropped; and the version of a cache's
+session when it is not 2, or not what it was.
 
 ## Validators tested
 
-zebra-rs was run against these, each in a container, on 2026-12-07:
+zebra-rs was run against these, each in a container, on 2026-12-07
+and, for version 2 and the ASPA records, on 2026-12-08:
 
 | | StayRTR 0.6.4 | RTRTR 0.3.3 | Routinator 0.16.2 |
 | --- | --- | --- | --- |
-| First synchronisation, version 1 | yes | yes | yes |
+| Version of the session | 1: it answers the version 2 query with an Error Report in version 1, and the version 1 query on the second connection | 2 | 2 |
+| First synchronisation | yes | yes | yes |
+| ASPA records | none: not sent in version 1 | yes | yes |
 | Serial Notify, then the change alone | yes | yes | yes |
+| A changed ASPA record, a withdrawn one | — | yes; the withdrawal carries the providers, which are passed over | yes |
 | A query under the Session ID of before the cache's restart | Error Report, closes | Cache Reset | Cache Reset |
 | What the router does then | drops the cache's VRPs, new connection, asks for everything | asks for everything on the same connection | the same |
 
@@ -512,7 +641,9 @@ whole daemon.
 
 ## Not yet
 
-- ASPA (AS_PATH verification) and RTR version 2.
+- AS_PATH verification with the ASPA records
+  (draft-ietf-sidrops-aspa-verification): the records are learned and
+  shown, and no route is checked against them.
 - The origin validation state extended community (RFC 8097), to carry
   the state to iBGP neighbors.
 - RFC 8893's rule for outbound policy: the state of the route as it

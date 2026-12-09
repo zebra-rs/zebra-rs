@@ -1,0 +1,24 @@
+# z1.yaml with three ASPA records of the configuration: a provider
+# beside the one rtr1 names for AS 64496, AS 0 for an AS rtr1 names a
+# provider for, and a customer AS rtr1 does not know.
+rpki:
+  cache:
+  - name: rtr1
+    address: 192.168.0.10
+    port: 3323
+    retry-interval: 2
+  aspa:
+    customer:
+    - as: 64496
+      provider:
+      - as: 64500
+    - as: 64501
+      provider:
+      - as: 0
+    - as: 64510
+      provider:
+      - as: 64511
+  tracing:
+    session: null
+    packet: null
+    table: null

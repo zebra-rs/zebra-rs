@@ -1,0 +1,17 @@
+# z1 learns ASPA records from one cache, rtr1, which is
+# tests/scripts/rtr_cache.py on h1.
+#
+# The cache sends its own intervals with every End of Data. Until the
+# first one the defaults of RFC 8210 are in use, and their Retry interval
+# is ten minutes: `retry-interval` is set here so that a connection that
+# fails is tried again within the scenario.
+rpki:
+  cache:
+  - name: rtr1
+    address: 192.168.0.10
+    port: 3323
+    retry-interval: 2
+  tracing:
+    session: null
+    packet: null
+    table: null

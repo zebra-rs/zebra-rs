@@ -1,0 +1,6 @@
+# rtr2 speaks version 1 and version 0 (RFC 8210). It has an ASPA record,
+# and no way to send it in those versions.
+session 21
+version 1
+10.2.0.0/24 24 65002
+aspa 64530 64531

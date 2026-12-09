@@ -48,13 +48,24 @@ Untrusted:
   and 2; version 2 (draft-ietf-sidrops-8210bis) adds the ASPA PDU, a
   Customer AS and up to 16,380 Provider ASes in a PDU of at most 65,535
   octets, whose list the parser checks. The session is opened in
-  version 1 and held in no higher one (`OPEN_VERSION`): a version 2 PDU
-  ends it, and no ASPA data is held. What a cache says decides the validation
+  version 2 (`OPEN_VERSION`) and comes down to the version the cache
+  answers in, so the cache chooses the version: one that answers in
+  version 1 or 0 keeps the session out of what version 2 adds, the
+  ASPA records and the rule that a fatal error drops the cache's data
+  at once. In a version 2 session a cache, or anything on the path to
+  one without `tcp-ao`, can make the daemon drop that cache's VRPs and
+  ASPA records with one bad PDU or one Error Report, where a version 1
+  session keeps them until Expire; another configured cache, and the
+  static configuration, still hold theirs. What a cache says decides the validation
   state (valid / invalid / not-found) of every BGP route, in every VRF,
   and so what `match rpki` in a policy accepts or drops; each cache
-  can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`) and
-  walk its BGP tables again at each change. The text of an Error Report
-  reaches the log and `show rpki cache` only through
+  can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`),
+  1,000,000 ASPA records and 4,000,000 Provider ASes in them
+  (`MAX_ASPAS`, `MAX_PROVIDER_ASES`), over one answer or a series of
+  them, and walk its BGP tables again at each change of the VRPs. The
+  ASPA records are held and shown (`zebra-rs/src/rpki/aspa.rs`, `show
+  rpki aspa`) and no route is checked against them. The text of an
+  Error Report reaches the log and `show rpki cache` only through
   `ErrorReport::printable_text`.
 - **Data-plane-derived state:** MACs learned from frames (bridge FDB) and
   IGMP/MLD snooping (MDB) reach EVPN route origination through netlink and

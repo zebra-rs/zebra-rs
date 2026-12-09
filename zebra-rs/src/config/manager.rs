@@ -1307,6 +1307,20 @@ impl ConfigManager {
             }
         }
 
+        // ASPA records: a customer AS that is AS 0, has no provider, is
+        // its own provider, or has provider 0 beside another. A startup
+        // config is only warned about, as above: the task leaves such a
+        // record out.
+        let aspas = check::rpki_aspa(&self.checked_lines(&candidate, check::rpki_aspa_line));
+        if !aspas.is_empty() {
+            if !startup {
+                return Err(anyhow::anyhow!(aspas.join("\n")));
+            }
+            for error in &aspas {
+                tracing::warn!("startup config: {error}");
+            }
+        }
+
         // A static route is a blackhole or an unreachable route, not
         // both. A startup config is only warned about, as above; the
         // route is then the one that says nothing. Only a config with

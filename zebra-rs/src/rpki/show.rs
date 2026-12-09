@@ -11,6 +11,7 @@ use serde::Serialize;
 
 use crate::config::{Args, Builder};
 
+use super::aspa::Entry;
 use super::cache::Cache;
 use super::inst::{Rpki, ShowCallback};
 use super::table::{RpkiState, SOURCE_STATIC, Sources, Vrp, VrpTable};
@@ -34,6 +35,10 @@ impl Rpki {
             .set(show_as_number)
             .path("/show/rpki/cache")
             .set(show_cache)
+            .path("/show/rpki/aspa")
+            .set(show_aspa)
+            .path("/show/rpki/aspa/customer")
+            .set(show_aspa_customer)
             .map();
     }
 }
@@ -183,6 +188,8 @@ struct CountsJson {
 struct SourceJson {
     source: String,
     vrps: usize,
+    /// The ASPA records the source has: one for a customer AS.
+    aspas: usize,
     /// Of a cache: where its session stands.
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<String>,
@@ -198,6 +205,8 @@ struct LastChangeJson {
 #[derive(Serialize)]
 struct SummaryJson {
     vrps: CountsJson,
+    /// The customer ASes an ASPA record is in effect for.
+    aspas: usize,
     sources: Vec<SourceJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
     last_change: Option<LastChangeJson>,
@@ -208,6 +217,10 @@ pub(super) fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, E
     let (ipv4, ipv6) = {
         let table = rpki.db.read();
         (table.v4_len(), table.v6_len())
+    };
+    let (aspas, static_aspas) = {
+        let table = rpki.db.aspa();
+        (table.customers(), table.held_by(SOURCE_STATIC).count())
     };
     let last = rpki.last_change.as_ref().map(|c| LastChangeJson {
         seconds_ago: now.saturating_duration_since(c.at).as_secs(),
@@ -220,17 +233,20 @@ pub(super) fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, E
             ipv4,
             ipv6,
         },
+        aspas,
         sources: rpki
             .caches
             .values()
             .map(|cache| SourceJson {
                 source: cache.name.clone(),
                 vrps: cache.v4 + cache.v6,
+                aspas: cache.aspas,
                 state: Some(cache.standing()),
             })
             .chain([SourceJson {
                 source: "static".to_string(),
                 vrps: rpki.static_vrps.len(),
+                aspas: static_aspas,
                 state: None,
             }])
             .collect(),
@@ -247,6 +263,7 @@ pub(super) fn summary(rpki: &Rpki, now: Instant, json: bool) -> Result<String, E
         "  VRPs: {} (IPv4 {}, IPv6 {})",
         summary.vrps.total, summary.vrps.ipv4, summary.vrps.ipv6
     )?;
+    writeln!(buf, "  ASPA records: {}", summary.aspas)?;
     writeln!(buf, "  Sources:")?;
     for source in &summary.sources {
         match &source.state {
@@ -402,6 +419,128 @@ fn show_as_number(rpki: &Rpki, mut args: Args, json: bool) -> Result<String, Err
     render_rows(rpki, &rows, &format!("No VRP names AS {asn}"), json)
 }
 
+/// Past this many, a line of `show rpki aspa` has the first providers
+/// of a record and how many there are in all: one ASPA PDU has room for
+/// 16,380 of them. `show rpki aspa customer` and the JSON have each.
+const LISTED_PROVIDERS: usize = 8;
+
+/// A set of providers as words: the first `most` ASes, or what AS 0
+/// alone says.
+fn providers_text(providers: &[u32], most: usize) -> String {
+    if providers == [0] {
+        return "none (AS 0)".to_string();
+    }
+    let listed: Vec<String> = providers.iter().take(most).map(u32::to_string).collect();
+    let mut text = listed.join(" ");
+    if providers.len() > most {
+        let _ = write!(text, " … ({} in all)", providers.len());
+    }
+    text
+}
+
+/// What one source gave for a customer AS.
+#[derive(Serialize)]
+struct AspaSourceJson {
+    source: String,
+    providers: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct AspaJson {
+    customer_as: u32,
+    /// The providers in effect: every AS a source names, and AS 0 only
+    /// when no source names another.
+    providers: Vec<u32>,
+    sources: Vec<AspaSourceJson>,
+}
+
+fn aspa_json(rpki: &Rpki, entry: &Entry<'_>) -> AspaJson {
+    AspaJson {
+        customer_as: entry.customer,
+        providers: entry.providers.to_vec(),
+        sources: entry
+            .given()
+            .map(|(source, providers)| AspaSourceJson {
+                source: source_names(rpki, source).join(","),
+                providers: providers.to_vec(),
+            })
+            .collect(),
+    }
+}
+
+/// `show rpki aspa`: every record in effect, by customer AS.
+fn show_aspa(rpki: &Rpki, _args: Args, json: bool) -> Result<String, Error> {
+    let table = rpki.db.aspa();
+    if json {
+        let records: Vec<AspaJson> = table.iter().map(|entry| aspa_json(rpki, &entry)).collect();
+        return Ok(serde_json::to_string_pretty(&records)?);
+    }
+    let rows: Vec<(String, String, String)> = table
+        .iter()
+        .map(|entry| {
+            (
+                entry.customer.to_string(),
+                providers_text(entry.providers, LISTED_PROVIDERS),
+                source_names(rpki, entry.sources()).join(","),
+            )
+        })
+        .collect();
+    let mut buf = String::new();
+    if rows.is_empty() {
+        writeln!(buf, "No ASPA records")?;
+        return Ok(buf);
+    }
+    // The longest list is as wide as its column; "…" is one column.
+    let width = rows
+        .iter()
+        .map(|(_, providers, _)| providers.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max(9);
+    writeln!(
+        buf,
+        "{:<11}  {:<width$}  Source",
+        "Customer AS", "Providers"
+    )?;
+    for (customer, providers, sources) in &rows {
+        let pad = width - providers.chars().count();
+        writeln!(buf, "{customer:<11}  {providers}{:pad$}  {sources}", "")?;
+    }
+    Ok(buf)
+}
+
+/// `show rpki aspa customer N`: the record in effect for one customer
+/// AS, and what each source gave for it.
+fn show_aspa_customer(rpki: &Rpki, mut args: Args, json: bool) -> Result<String, Error> {
+    let customer = args.u32().context("missing customer AS")?;
+    let table = rpki.db.aspa();
+    let entry = table.get(customer);
+    if json {
+        let records: Vec<AspaJson> = entry.iter().map(|entry| aspa_json(rpki, entry)).collect();
+        return Ok(serde_json::to_string_pretty(&records)?);
+    }
+    let mut buf = String::new();
+    let Some(entry) = entry else {
+        writeln!(buf, "No ASPA record for AS {customer}")?;
+        return Ok(buf);
+    };
+    writeln!(buf, "ASPA record of AS {customer}")?;
+    writeln!(
+        buf,
+        "  Providers in effect: {}",
+        providers_text(entry.providers, usize::MAX)
+    )?;
+    for (source, providers) in entry.given() {
+        writeln!(
+            buf,
+            "  From {}: {}",
+            source_names(rpki, source).join(","),
+            providers_text(providers, usize::MAX)
+        )?;
+    }
+    Ok(buf)
+}
+
 /// One of a cache's three intervals.
 #[derive(Serialize)]
 struct IntervalJson {
@@ -435,6 +574,14 @@ struct TcpAoJson {
     recv_id: Option<u8>,
 }
 
+/// The ASPA records the database holds from a cache.
+#[derive(Serialize)]
+struct AspaCountsJson {
+    records: usize,
+    /// The provider ASes the records name, counted in each.
+    provider_ases: usize,
+}
+
 #[derive(Serialize)]
 struct CacheJson {
     name: String,
@@ -450,11 +597,15 @@ struct CacheJson {
     state: String,
     state_seconds: u64,
     protocol_version: u8,
+    /// Why the session is in a version below the one it was opened in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_version_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     serial: Option<u32>,
     vrps: CountsJson,
+    aspas: AspaCountsJson,
     refresh: IntervalJson,
     retry: IntervalJson,
     expire: IntervalJson,
@@ -494,12 +645,17 @@ fn cache_json(rpki: &Rpki, cache: &Cache, now: Instant) -> CacheJson {
         state: cache.standing(),
         state_seconds: ago(cache.since),
         protocol_version: session.version().as_u8(),
+        protocol_version_reason: session.stats.lowered.clone(),
         session_id: held.map(|held| held.session_id),
         serial: held.map(|held| held.serial),
         vrps: CountsJson {
             total: cache.v4 + cache.v6,
             ipv4: cache.v4,
             ipv6: cache.v6,
+        },
+        aspas: AspaCountsJson {
+            records: cache.aspas,
+            provider_ases: cache.providers,
         },
         refresh: IntervalJson {
             configured: overrides.refresh,
@@ -586,7 +742,14 @@ fn write_cache(buf: &mut String, cache: &CacheJson) -> std::fmt::Result {
         cache.state,
         format_elapsed(Duration::from_secs(cache.state_seconds))
     )?;
-    writeln!(buf, "  Protocol version: {}", cache.protocol_version)?;
+    match &cache.protocol_version_reason {
+        Some(why) => writeln!(
+            buf,
+            "  Protocol version: {} ({why})",
+            cache.protocol_version
+        )?,
+        None => writeln!(buf, "  Protocol version: {}", cache.protocol_version)?,
+    }
     match (cache.session_id, cache.serial) {
         (Some(session_id), Some(serial)) => {
             writeln!(buf, "  Session ID: {session_id}, serial: {serial}")?
@@ -597,6 +760,11 @@ fn write_cache(buf: &mut String, cache: &CacheJson) -> std::fmt::Result {
         buf,
         "  VRPs: {} (IPv4 {}, IPv6 {})",
         cache.vrps.total, cache.vrps.ipv4, cache.vrps.ipv6
+    )?;
+    writeln!(
+        buf,
+        "  ASPA records: {} (provider ASes {})",
+        cache.aspas.records, cache.aspas.provider_ases
     )?;
     writeln!(
         buf,
@@ -718,6 +886,138 @@ mod tests {
         serde_json::from_str(&run(rpki, path, words, true)).unwrap()
     }
 
+    /// An actor whose database holds these ASPA records from the static
+    /// source: a customer AS and its providers.
+    fn with_aspas(records: &[(u32, &[u32])]) -> Rpki {
+        let rpki = Rpki::for_test();
+        for (customer, providers) in records {
+            rpki.db
+                .aspa_write()
+                .set(*customer, SOURCE_STATIC, providers);
+        }
+        rpki
+    }
+
+    #[test]
+    fn aspa_records_are_listed_by_customer_as() {
+        let rpki = Rpki::for_test();
+        assert_eq!(
+            run(&rpki, "/show/rpki/aspa", &[], false),
+            "No ASPA records\n"
+        );
+        assert_eq!(json(&rpki, "/show/rpki/aspa", &[]), serde_json::json!([]));
+
+        let rpki = with_aspas(&[
+            (64500, &[64497]),
+            (64496, &[64497, 64498]),
+            // AS 0 alone: the customer states that it has no provider.
+            (4200000000, &[0]),
+        ]);
+        assert_eq!(
+            run(&rpki, "/show/rpki/aspa", &[], false),
+            "Customer AS  Providers    Source\n\
+             64496        64497 64498  static\n\
+             64500        64497        static\n\
+             4200000000   none (AS 0)  static\n"
+        );
+        assert_eq!(
+            json(&rpki, "/show/rpki/aspa", &[]),
+            serde_json::json!([
+                {
+                    "customer_as": 64496,
+                    "providers": [64497, 64498],
+                    "sources": [ { "source": "static", "providers": [64497, 64498] } ],
+                },
+                {
+                    "customer_as": 64500,
+                    "providers": [64497],
+                    "sources": [ { "source": "static", "providers": [64497] } ],
+                },
+                {
+                    "customer_as": 4200000000u32,
+                    "providers": [0],
+                    "sources": [ { "source": "static", "providers": [0] } ],
+                },
+            ])
+        );
+        // The summary counts customer ASes.
+        assert!(
+            summary(&rpki, Instant::now(), false)
+                .unwrap()
+                .contains("\n  ASPA records: 3\n")
+        );
+        let value = json(&rpki, "/show/rpki", &[]);
+        assert_eq!(value["aspas"], 3);
+        assert_eq!(
+            value["sources"],
+            serde_json::json!([ { "source": "static", "vrps": 0, "aspas": 3 } ])
+        );
+    }
+
+    /// One ASPA PDU has room for 16,380 providers: the listing has the
+    /// first of a long record and says how many there are; the record
+    /// asked for by its customer AS, and the JSON, have each.
+    #[test]
+    fn a_long_aspa_record_is_cut_short_in_the_listing_only() {
+        let eight: Vec<u32> = (65001..=65008).collect();
+        let nine: Vec<u32> = (65001..=65009).collect();
+        let rpki = with_aspas(&[(64496, &eight), (64500, &nine)]);
+        assert_eq!(
+            run(&rpki, "/show/rpki/aspa", &[], false),
+            "Customer AS  Providers                                                     Source\n\
+             64496        65001 65002 65003 65004 65005 65006 65007 65008               static\n\
+             64500        65001 65002 65003 65004 65005 65006 65007 65008 … (9 in all)  static\n"
+        );
+        assert_eq!(
+            run(&rpki, "/show/rpki/aspa/customer", &["64500"], false),
+            "ASPA record of AS 64500\n\
+             \x20 Providers in effect: 65001 65002 65003 65004 65005 65006 65007 65008 65009\n\
+             \x20 From static: 65001 65002 65003 65004 65005 65006 65007 65008 65009\n"
+        );
+        let value = json(&rpki, "/show/rpki/aspa", &[]);
+        assert_eq!(value[1]["providers"].as_array().unwrap().len(), 9);
+    }
+
+    #[test]
+    fn the_aspa_record_of_one_customer_as() {
+        let rpki = with_aspas(&[(64496, &[64497, 64498]), (64499, &[0])]);
+        assert_eq!(
+            run(&rpki, "/show/rpki/aspa/customer", &["64496"], false),
+            "ASPA record of AS 64496\n\
+             \x20 Providers in effect: 64497 64498\n\
+             \x20 From static: 64497 64498\n"
+        );
+        assert_eq!(
+            run(&rpki, "/show/rpki/aspa/customer", &["64499"], false),
+            "ASPA record of AS 64499\n\
+             \x20 Providers in effect: none (AS 0)\n\
+             \x20 From static: none (AS 0)\n"
+        );
+        assert_eq!(
+            json(&rpki, "/show/rpki/aspa/customer", &["64496"]),
+            serde_json::json!([{
+                "customer_as": 64496,
+                "providers": [64497, 64498],
+                "sources": [ { "source": "static", "providers": [64497, 64498] } ],
+            }])
+        );
+        // A provider of others that names none itself has no record.
+        assert_eq!(
+            run(&rpki, "/show/rpki/aspa/customer", &["64497"], false),
+            "No ASPA record for AS 64497\n"
+        );
+        assert_eq!(
+            json(&rpki, "/show/rpki/aspa/customer", &["64497"]),
+            serde_json::json!([])
+        );
+        // The schema has an AS number there; without one it is said.
+        let f = rpki.show_cb.get("/show/rpki/aspa/customer").unwrap();
+        assert_eq!(
+            f(&rpki, args(&[]), false).unwrap_err().to_string(),
+            "missing customer AS"
+        );
+    }
+
     #[test]
     fn every_show_path_has_a_handler() {
         let rpki = Rpki::for_test();
@@ -728,6 +1028,8 @@ mod tests {
             [
                 "/show/rpki",
                 "/show/rpki/as-number",
+                "/show/rpki/aspa",
+                "/show/rpki/aspa/customer",
                 "/show/rpki/cache",
                 "/show/rpki/prefix",
                 "/show/rpki/prefix/origin-as",
@@ -745,6 +1047,7 @@ mod tests {
             summary(&rpki, Instant::now(), false).unwrap(),
             "RPKI validation database\n\
              \x20 VRPs: 0 (IPv4 0, IPv6 0)\n\
+             \x20 ASPA records: 0\n\
              \x20 Sources:\n\
              \x20   static: 0\n\
              \x20 Last change: never\n"
@@ -753,7 +1056,8 @@ mod tests {
             json(&rpki, "/show/rpki", &[]),
             serde_json::json!({
                 "vrps": { "total": 0, "ipv4": 0, "ipv6": 0 },
-                "sources": [ { "source": "static", "vrps": 0 } ],
+                "aspas": 0,
+                "sources": [ { "source": "static", "vrps": 0, "aspas": 0 } ],
             })
         );
     }
@@ -772,6 +1076,7 @@ mod tests {
             summary(&rpki, now, false).unwrap(),
             "RPKI validation database\n\
              \x20 VRPs: 5 (IPv4 4, IPv6 1)\n\
+             \x20 ASPA records: 0\n\
              \x20 Sources:\n\
              \x20   static: 5\n\
              \x20 Last change: 01:02:03 ago, 5 added, 2 removed\n"
@@ -782,7 +1087,8 @@ mod tests {
             value,
             serde_json::json!({
                 "vrps": { "total": 5, "ipv4": 4, "ipv6": 1 },
-                "sources": [ { "source": "static", "vrps": 5 } ],
+                "aspas": 0,
+                "sources": [ { "source": "static", "vrps": 5, "aspas": 0 } ],
                 "last_change": { "seconds_ago": 3723, "added": 5, "removed": 2 },
             })
         );

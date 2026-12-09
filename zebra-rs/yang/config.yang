@@ -5930,6 +5930,33 @@ module config {
           }
         }
       }
+      // Locally configured ASPA records
+      // (draft-ietf-sidrops-aspa-profile): a customer AS and the ASes
+      // it names as its providers. The record here and those the caches
+      // have for the customer AS are one: its providers are the ASes
+      // any of them names.
+      container aspa {
+        ext:help "Autonomous System Provider Authorization (ASPA)";
+        list customer {
+          ext:help "Locally configured ASPA record of a customer AS";
+          key "as";
+          leaf as {
+            ext:help "AS number of the customer";
+            // AS 0, a customer AS without a provider, one that is its
+            // own provider and provider 0 beside another are refused at
+            // commit (`check::rpki_aspa`).
+            type inet:as-number;
+          }
+          list provider {
+            ext:help "AS the customer AS names as its provider (0: it has none)";
+            key "as";
+            leaf as {
+              ext:help "AS number";
+              type inet:as-number;
+            }
+          }
+        }
+      }
     }
     // VyOS-compatible firewall (see firewall.yang). Part of the
     // insomnia-only config surface: the whole subtree is feature-gated, so

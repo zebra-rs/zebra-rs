@@ -1,0 +1,27 @@
+# z1-static.yaml with a second cache, rtr2: the other rtr_cache.py on
+# h1, which speaks no version above 1.
+rpki:
+  cache:
+  - name: rtr1
+    address: 192.168.0.10
+    port: 3323
+    retry-interval: 2
+  - name: rtr2
+    address: 192.168.0.10
+    port: 3324
+    retry-interval: 2
+  aspa:
+    customer:
+    - as: 64496
+      provider:
+      - as: 64500
+    - as: 64501
+      provider:
+      - as: 0
+    - as: 64510
+      provider:
+      - as: 64511
+  tracing:
+    session: null
+    packet: null
+    table: null
