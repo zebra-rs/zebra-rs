@@ -1,0 +1,33 @@
+# r1: IS-IS over IPv4 on e0 with BFD, Echo both ways and the detection of
+# missing control packets offloaded. zebra-rs asks the cradle plugin of
+# its VPP for both (ArmBfdEcho, ArmBfdDetect), and watches what goes down
+# there (WatchBfd).
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_bfd_r1/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 10.255.0.1/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.1/24
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      bfd:
+        enabled: true
+        echo-mode: both
+        detect-offload: true
