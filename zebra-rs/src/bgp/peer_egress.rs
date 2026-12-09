@@ -480,7 +480,7 @@ mod tests {
         };
         let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
         let mut invalid = rib(5, "192.0.2.1");
-        invalid.rpki = crate::rpki::RpkiState::Invalid;
+        invalid.rpki.origin = crate::rpki::RpkiState::Invalid;
 
         engine.advertise(prefix, invalid.clone());
         assert!(rx.try_recv().is_err(), "an invalid route is not advertised");

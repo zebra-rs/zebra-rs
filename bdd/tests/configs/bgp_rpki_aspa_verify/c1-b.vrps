@@ -1,0 +1,6 @@
+# AS 65009 names AS 65002 as a provider too, and there is a VRP for the
+# prefix whose path goes through it.
+session 7
+timers 1800 30 3600
+10.9.0.0/24 24 65001
+aspa 65009 65002 65099

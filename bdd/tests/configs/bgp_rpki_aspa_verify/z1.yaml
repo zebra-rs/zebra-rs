@@ -1,0 +1,74 @@
+# z1 originates in AS 65001. Two of its prefixes, one in each family,
+# leave with AS 65009 in front of its own: an outbound `as-path-prepend`
+# lands left of the AS the router adds itself, so z2 receives "65009
+# 65001" for them, as if AS 65009 had passed them on, and z3 "65002
+# 65009 65001".
+prefix-set:
+- name: VIA-65009-V4
+  prefixes:
+  - prefix: 10.9.0.0/24
+- name: VIA-65009-V6
+  prefixes:
+  - prefix: 2001:db8:9::/48
+policy:
+- name: VIA-65009-V4
+  entry:
+  - number: 10
+    action: permit
+    match:
+      prefix-set: VIA-65009-V4
+    set:
+      as-path-prepend:
+        asn: 65009
+  - number: 20
+    action: permit
+- name: VIA-65009-V6
+  entry:
+  - number: 10
+    action: permit
+    match:
+      prefix-set: VIA-65009-V6
+    set:
+      as-path-prepend:
+        asn: 65009
+  - number: 20
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    # IPv4 unicast is on for every neighbor unless it is turned off: on
+    # the IPv6 sessions it is, so that each family has one session.
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          out: VIA-65009-V4
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+        policy:
+          out: VIA-65009-V6
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.0.0/24
+      - prefix: 10.9.0.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:1::/48
+      - prefix: 2001:db8:9::/48

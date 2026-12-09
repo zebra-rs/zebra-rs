@@ -223,6 +223,11 @@ impl BgpShard {
             ShardMsg::RpkiRevalidateV4 { within, replay_all } => {
                 self.rpki_revalidate_v4(within.as_deref(), replay_all)
             }
+            ShardMsg::AspaReverifyV4 {
+                neighbors,
+                customers,
+                replay_all,
+            } => self.aspa_reverify_v4(&neighbors, customers.as_deref(), replay_all),
             ShardMsg::RpkiReplayV4 { expect, update } => self.rpki_replay_v4(&expect, update),
             ShardMsg::Show(_) | ShardMsg::Shutdown => Vec::new(),
         }
@@ -467,6 +472,7 @@ impl BgpShard {
                 stale: b.stale,
                 nexthop_reachable: b.nexthop_reachable,
                 vrf_transit_only: false,
+                aspa: b.aspa,
                 decision: None,
                 compute_policy: b.compute_policy,
                 // The batch path is v4-unicast only (`rd: None`), so it
@@ -499,6 +505,7 @@ impl BgpShard {
             vrf_transit_only,
             decision,
             compute_policy,
+            aspa,
         } = u;
 
         // The message owns the pre-policy attr; move it straight into
@@ -520,9 +527,13 @@ impl BgpShard {
         // Origin validation (RFC 6811) of an IPv4 unicast route, before
         // inbound policy, which may match on the state. On the pre-policy
         // AS_PATH: a policy that prepends does not change who originated
-        // the route. VPNv4 is not validated and stays not-found.
+        // the route. VPNv4 is not validated and stays not-found. The
+        // outcome of the AS_PATH verification comes with the message.
         if rd.is_none() {
-            rib.rpki = self.rpki.state(ipnet::IpNet::V4(nlri.prefix), &rib.attr);
+            rib.rpki = crate::rpki::Validity {
+                origin: self.rpki.state(ipnet::IpNet::V4(nlri.prefix), &rib.attr),
+                aspa,
+            };
         }
         // Adj-RIB-In keeps the pre-policy attribute (soft-reconfig replay).
         self.adj_in_add_v4(ident, rd, nlri.prefix, &rib);
@@ -1336,6 +1347,7 @@ mod tests {
                 tag: 0,
             }),
             compute_policy: false,
+            aspa: crate::rpki::AspaState::Unverified,
         })
     }
 
@@ -1361,6 +1373,7 @@ mod tests {
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
+            aspa: crate::rpki::AspaState::Unverified,
         })
     }
 
@@ -1395,7 +1408,7 @@ mod tests {
                 weight: 100,
                 tag: 0,
             }),
-            rpki: crate::rpki::RpkiState::NotFound,
+            rpki: crate::rpki::Validity::default(),
         })
     }
 
@@ -1443,6 +1456,7 @@ mod tests {
                 tag: 202,
             }),
             compute_policy: false,
+            aspa: crate::rpki::AspaState::Unverified,
         }));
         let [ShardOut::BestPathV4 { selected, .. }] = &out[..] else {
             panic!("expected one BestPathV4");
@@ -1477,7 +1491,7 @@ mod tests {
                 weight: 100,
                 tag: 202,
             }),
-            rpki: crate::rpki::RpkiState::NotFound,
+            rpki: crate::rpki::Validity::default(),
         }));
         let [ShardOut::BestPathV6 { selected, .. }] = &out[..] else {
             panic!("expected one BestPathV6");
@@ -1563,6 +1577,7 @@ mod tests {
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
+            aspa: crate::rpki::AspaState::Unverified,
         }));
         let row = shard
             .v4vpn
@@ -1602,6 +1617,7 @@ mod tests {
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
+            aspa: crate::rpki::AspaState::Unverified,
         }));
         let row = shard
             .v4vpn
@@ -1683,7 +1699,7 @@ mod tests {
                 weight: 0,
                 tag: 0,
             }),
-            rpki: crate::rpki::RpkiState::NotFound,
+            rpki: crate::rpki::Validity::default(),
         })
     }
 

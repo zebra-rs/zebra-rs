@@ -1,0 +1,74 @@
+# z3-policy.yaml with the policy bound to what z2 sends, in both
+# families.
+rpki:
+  aspa:
+    customer:
+    # z1's AS names z2's and AS 65009 as its providers.
+    - as: 65001
+      provider:
+      - as: 65002
+      - as: 65009
+    # AS 65009 names another AS, and not z2's.
+    - as: 65009
+      provider:
+      - as: 65099
+policy:
+- name: DROP-ASPA-INVALID
+  entry:
+  - number: 10
+    action: deny
+    match:
+      aspa: invalid
+  - number: 20
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65003
+      router-id: 192.168.0.3
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          in: DROP-ASPA-INVALID
+      enabled: true
+      remote-as: 65002
+      timers:
+        connect-retry-time: 3
+      otc-local-role:
+      - role: provider
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+        policy:
+          in: DROP-ASPA-INVALID
+      enabled: true
+      remote-as: 65002
+      timers:
+        connect-retry-time: 3
+      otc-local-role:
+      - role: provider
+    # No `otc-local-role` toward z4: nothing says whether its routes
+    # come from a customer, a peer or a provider.
+    - remote-address: 192.168.0.4
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65004
+    - remote-address: 2001:db8:60::4
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65004

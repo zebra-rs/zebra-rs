@@ -15,7 +15,8 @@ This chapter covers all match clauses grouped by shape:
    `local-preference`, `weight` — compare against a single
    `eq` / `le` / `ge` operator.
 4. **Enum** — `origin` — one of `igp` / `egp` / `incomplete`; `rpki` —
-   one of `valid` / `invalid` / `not-found`.
+   one of `valid` / `invalid` / `not-found`; `aspa` — one of `valid` /
+   `invalid` / `unknown`.
 
 ## Set references
 
@@ -420,6 +421,53 @@ it is the state the route was given on receipt.
 When VRPs change, the routes they cover are run through the inbound
 policy again, so an entry with `match rpki` follows the state without a
 `clear` and without a Route Refresh.
+
+### `match aspa`
+
+Matches what the verification of the route's AS_PATH against the ASPA
+records came to (draft-ietf-sidrops-aspa-verification): `valid`,
+`invalid` or `unknown`. The records come from the router's caches and
+from `rpki aspa`; see
+[Verifying the AS_PATH](ch-02-51-bgp-rpki.md#verifying-the-as_path).
+
+```console
+policy ASPA-IN {
+    entry 10 {
+        action deny;
+        match {
+            aspa invalid;
+        }
+    }
+    entry 20 {
+        action permit;
+    }
+}
+```
+
+Only an IPv4 or IPv6 unicast route received from an eBGP neighbor that
+has an `otc-local-role` is verified, and only while a cache or a record
+under `rpki aspa` is configured. Every other route BGP has is
+**unverified**, which is none of the three: an entry with `match aspa`
+does not match it, whatever outcome it names. That goes for a route of
+another address family, a route of a neighbor without a role or of an
+iBGP neighbor, a route the router originates, and what a table-map or a
+policy on redistribution into BGP is given. So `aspa invalid` with
+`action deny` never drops a route that was not verified, and a `permit`
+entry with `aspa valid` never lets one in: give such a policy a last
+entry for the rest.
+
+In a policy OSPF applies to a route it redistributes, an entry with
+`match aspa` is passed over, as one with `match rpki` is.
+
+`match aspa` and `match rpki` in one entry both have to hold. In an
+inbound policy the outcome is the one found for the route as it was
+received; in an outbound policy it is the one the route was given on
+receipt.
+
+When an ASPA record changes, the routes with its customer AS on their
+AS_PATH are verified again, and those whose outcome changed are run
+through the inbound policy again: an entry with `match aspa` follows
+the records without a `clear` and without a Route Refresh.
 
 ## All clauses are AND'd
 

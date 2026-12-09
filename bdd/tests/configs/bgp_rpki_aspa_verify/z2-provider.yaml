@@ -1,0 +1,50 @@
+# z2.yaml with z2 as the provider of z3, on both sessions.
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.0.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:60::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65003
+      timers:
+        connect-retry-time: 3
+      otc-local-role:
+      - role: provider
+    - remote-address: 2001:db8:60::3
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65003
+      timers:
+        connect-retry-time: 3
+      otc-local-role:
+      - role: provider
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.2.0.0/24

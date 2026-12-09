@@ -45,7 +45,7 @@ use crate::rib::api::RibRx;
 
 use super::aspa::AspaTable;
 use super::conn::{ConnCmd, ConnEvent, Dial, VrfDevice};
-use super::inst::{CHANGED_ALL_ABOVE, LastChange, Rpki, changed};
+use super::inst::{CHANGED_ALL_ABOVE, LastChange, Rpki, aspa_changed, changed};
 use super::rtr::{Action, Holdings, OPEN_VERSION, Overrides, Session, State, Totals, Update};
 use super::table::{MAX_CACHES, RpkiDb, Sources, Vrp, VrpTable};
 
@@ -934,9 +934,9 @@ impl Rpki {
     }
 
     /// `cache` no longer holds the ASPA records of the customer ASes
-    /// `remove`, and holds the records `set`. PR 9c has the subscribers
-    /// told of the customer ASes whose providers are no longer the
-    /// same; nothing reads the table for a route yet.
+    /// `remove`, and holds the records `set`, in one step. The
+    /// subscribers are told of the customer ASes whose providers in
+    /// effect are no longer the same once the table holds the change.
     fn install_aspas(&mut self, cache: &mut Cache, set: Vec<(u32, Vec<u32>)>, remove: Vec<u32>) {
         if set.is_empty() && remove.is_empty() {
             return;
@@ -953,6 +953,9 @@ impl Rpki {
                 remove.len(),
                 applied.customers.len()
             );
+        }
+        if let Some(msg) = aspa_changed(&applied.customers) {
+            self.notify(msg);
         }
     }
 

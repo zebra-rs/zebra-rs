@@ -1,4 +1,6 @@
-//! Origin validation in BGP (RFC 6811, RFC 8481).
+//! Origin validation (RFC 6811, RFC 8481) and the verification of
+//! AS_PATHs against the ASPA records (draft-ietf-sidrops-aspa-verification)
+//! in BGP.
 //!
 //! A received IPv4 or IPv6 unicast route is given one of three states
 //! against the VRPs of `rpki` — valid, invalid, not-found — just before
@@ -7,6 +9,15 @@
 //! in a policy is the only thing that acts on it: it is not an input to
 //! best-path selection, and nothing is dropped by default (RFC 8481
 //! section 5).
+//!
+//! The same route, when it came from an eBGP neighbor whose
+//! `otc-local-role` says who that neighbor is ([`aspa_neighbor`]), has
+//! its AS_PATH verified against the ASPA records at the same point:
+//! valid, unknown or invalid, kept beside the origin state and acted on
+//! by `match aspa` alone. A route of any other neighbor is unverified.
+//! When the records of a customer AS change, the rows whose path has
+//! that AS are verified again ([`reverify`]) and taken the way a row
+//! whose origin state changed is.
 //!
 //! When the VRPs change, the RPKI task says which prefixes' VRPs did
 //! ([`RpkiRx`](crate::rpki::RpkiRx)). Only a route to a prefix inside one
@@ -31,9 +42,10 @@ use bgp_packet::{BgpAttr, Ipv4Nlri, OriginAs};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use prefix_trie::Prefix;
 
-use crate::rpki::{RpkiDb, RpkiState};
+use crate::rpki::{AspaNeighbor, AspaState, RpkiDb, RpkiState, Validity};
 
 use super::adj_rib::{AdjRibTable, In};
+use super::peer::Peer;
 use super::route::{BgpRib, LocalRibTable};
 use super::shard::msg::ShardUpdateV4;
 use super::shard::{BgpShard, ShardMsg, ShardOut};
@@ -83,6 +95,47 @@ impl RpkiView {
             .map_or(OriginAs::As(local_as), |path| path.origin_as(local_as));
         db.validate(prefix, origin)
     }
+
+    /// Whether the verification of AS_PATHs is in use: something is
+    /// configured to feed the ASPA table. While it is not, every route
+    /// is unverified and no ASPA state is shown.
+    pub fn aspa_active(&self) -> bool {
+        self.db.as_ref().is_some_and(|db| db.aspa_active())
+    }
+
+    /// What the verification of the AS_PATH of `attr` comes to for a
+    /// route received from `neighbor`: unverified for a neighbor whose
+    /// routes are not verified (`None`).
+    pub fn aspa(&self, neighbor: Option<AspaNeighbor>, attr: &BgpAttr) -> AspaState {
+        match &self.db {
+            Some(db) => db.verify(neighbor, attr.aspath.as_ref()),
+            None => AspaState::Unverified,
+        }
+    }
+}
+
+/// `peer` as the verification of its routes' AS_PATHs sees it, or
+/// `None` for a neighbor whose routes are not verified: an iBGP one
+/// (aspa-verification §6.2), and an eBGP one with no `otc-local-role`,
+/// since nothing then says whether its routes come from a customer, a
+/// peer or a provider (§6.3).
+///
+/// A change of the role bounces the session, so every row of a
+/// neighbor's Adj-RIB-In was received under the role it has now.
+///
+/// With `local-as` the substitute AS is put in front of the AS_PATH of
+/// what the neighbor sends before the route is stored (the ingress
+/// prepend of `route_from_peer`), and it is that path the verification
+/// is given, on receipt and from the stored row: the neighbor is known
+/// with the substitute, to have it taken off. `no-prepend` can change
+/// without a bounce, so a neighbor's rows may be of both kinds; a path
+/// that does not start with the substitute is read as it is.
+pub fn aspa_neighbor(peer: &Peer) -> Option<AspaNeighbor> {
+    if !peer.is_ebgp() {
+        return None;
+    }
+    let local = peer.config.otc_local_role?;
+    Some(AspaNeighbor::new(peer.remote_as, local.role).prepending(peer.change_local_as()))
 }
 
 impl fmt::Debug for RpkiView {
@@ -152,8 +205,8 @@ pub fn revalidate<P: Covering>(
     let mut look = |prefix: &P, rows: &mut Vec<BgpRib>| {
         for row in rows.iter_mut() {
             let state = view.state(prefix.net(), &row.attr);
-            if state != row.rpki {
-                row.rpki = state;
+            if state != row.rpki.origin {
+                row.rpki.origin = state;
                 changed.push((*prefix, row.clone()));
             }
         }
@@ -179,16 +232,58 @@ pub fn revalidate<P: Covering>(
     changed
 }
 
-/// Set the state of the Loc-RIB rows of `prefix` that came from neighbor
-/// `ident` under path-id `id`: the candidate, and the selected row when
-/// it is that path. Nothing else of the rows changes, so the selection
-/// stands. Returns whether a row was there.
+/// Whether the AS_PATH of `attr` has one of `customers`, which are in
+/// increasing order.
+fn path_has(attr: &BgpAttr, customers: &[u32]) -> bool {
+    attr.aspath.as_ref().is_some_and(|path| {
+        path.segs
+            .iter()
+            .flat_map(|segment| segment.asn.iter())
+            .any(|asn| customers.binary_search(asn).is_ok())
+    })
+}
+
+/// Bring the ASPA state of the rows of the Adj-RIB-In of `neighbor` up
+/// to date: those whose AS_PATH has one of `customers` (in increasing
+/// order), or all of them for `None`. Returns each row whose state
+/// changed, as it is now.
+///
+/// "An affected route is any route (Valid, Invalid, or Unknown) whose
+/// AS_PATH contains that CAS" (aspa-verification §5.8): a path without
+/// any of the changed customer ASes reads no record that changed, and
+/// comes out as it did.
+pub fn reverify<P: Copy + Ord>(
+    view: &RpkiView,
+    neighbor: AspaNeighbor,
+    table: &mut AdjRibTable<In, P>,
+    customers: Option<&[u32]>,
+) -> Vec<(P, BgpRib)> {
+    let mut changed = Vec::new();
+    for (prefix, rows) in table.0.iter_mut() {
+        for row in rows.iter_mut() {
+            if customers.is_some_and(|customers| !path_has(&row.attr, customers)) {
+                continue;
+            }
+            let state = view.aspa(Some(neighbor), &row.attr);
+            if state != row.rpki.aspa {
+                row.rpki.aspa = state;
+                changed.push((*prefix, row.clone()));
+            }
+        }
+    }
+    changed
+}
+
+/// Set the states of the Loc-RIB rows of `prefix` that came from
+/// neighbor `ident` under path-id `id`: the candidate, and the selected
+/// row when it is that path. Nothing else of the rows changes, so the
+/// selection stands. Returns whether a row was there.
 fn set_state<P: Prefix>(
     table: &mut LocalRibTable<P>,
     prefix: &P,
     ident: usize,
     id: u32,
-    state: RpkiState,
+    state: Validity,
 ) -> bool {
     let mut found = false;
     if let Some(cands) = table.0.get_mut(prefix) {
@@ -218,19 +313,92 @@ impl super::shard::InPolicy {
             .as_ref()
             .is_some_and(|list| list.uses_rpki())
     }
+
+    /// Whether the neighbor's inbound policy can tell one outcome of
+    /// the AS_PATH verification from another.
+    pub fn uses_aspa(&self) -> bool {
+        self.policy_list
+            .policy_list
+            .as_ref()
+            .is_some_and(|list| list.uses_aspa())
+    }
 }
 
 impl BgpShard {
-    /// The validation state of an IPv4 unicast Loc-RIB row, in place.
-    /// The owning shard calls it for a state no policy looks at; main
-    /// calls it at N>1 to keep its read replica of the table in step.
-    pub fn set_rpki_v4(&mut self, prefix: Ipv4Net, ident: usize, id: u32, state: RpkiState) {
+    /// The states of an IPv4 unicast Loc-RIB row, in place. The owning
+    /// shard calls it for a state no policy looks at; main calls it at
+    /// N>1 to keep its read replica of the table in step.
+    pub fn set_rpki_v4(&mut self, prefix: Ipv4Net, ident: usize, id: u32, state: Validity) {
         set_state(&mut self.v4, &prefix, ident, id, state);
     }
 
     /// [`Self::set_rpki_v4`] for IPv6 unicast.
-    pub fn set_rpki_v6(&mut self, prefix: Ipv6Net, ident: usize, id: u32, state: RpkiState) {
+    pub fn set_rpki_v6(&mut self, prefix: Ipv6Net, ident: usize, id: u32, state: Validity) {
         set_state(&mut self.v6, &prefix, ident, id, state);
+    }
+
+    /// What follows from the rows of neighbor `ident` whose state
+    /// changed: each is handed to main to be received again
+    /// ([`ShardOut::RpkiReplayV4`]) when a policy can tell (`replay`),
+    /// and has its states set on the Loc-RIB row here otherwise, of
+    /// which main is told for its replica ([`ShardOut::RpkiStateV4`]).
+    fn restated_v4(
+        &mut self,
+        ident: usize,
+        changed: Vec<(Ipv4Net, BgpRib)>,
+        replay: bool,
+        outs: &mut Vec<ShardOut>,
+    ) {
+        for (prefix, row) in changed {
+            if replay {
+                outs.push(ShardOut::RpkiReplayV4 {
+                    ident,
+                    nlri: Ipv4Nlri {
+                        id: row.remote_id,
+                        prefix,
+                    },
+                    row,
+                });
+            } else if set_state(&mut self.v4, &prefix, ident, row.remote_id, row.rpki) {
+                outs.push(ShardOut::RpkiStateV4 {
+                    prefix,
+                    ident,
+                    id: row.remote_id,
+                    state: row.rpki,
+                });
+            }
+        }
+    }
+
+    /// [`ShardMsg::AspaReverifyV4`]: verify again the AS_PATH of this
+    /// shard's IPv4 unicast Adj-RIB-In rows of `neighbors`, those with
+    /// one of `customers` on it (all of them for `None`). A row that
+    /// came out otherwise goes the way [`Self::rpki_revalidate_v4`]
+    /// sends one whose origin state changed, with `match aspa` as the
+    /// clause a policy tells by.
+    pub(super) fn aspa_reverify_v4(
+        &mut self,
+        neighbors: &[(usize, AspaNeighbor)],
+        customers: Option<&[u32]>,
+        replay_all: bool,
+    ) -> Vec<ShardOut> {
+        let mut outs = Vec::new();
+        for (ident, neighbor) in neighbors {
+            let Some(adj_in) = self.adj_in.get_mut(ident) else {
+                continue;
+            };
+            let changed = reverify(&self.rpki, *neighbor, &mut adj_in.v4, customers);
+            if changed.is_empty() {
+                continue;
+            }
+            let replay = replay_all
+                || self
+                    .in_policy
+                    .get(ident)
+                    .is_some_and(|policy| policy.uses_aspa());
+            self.restated_v4(*ident, changed, replay, &mut outs);
+        }
+        outs
     }
 
     /// [`ShardMsg::RpkiRevalidateV4`]: look again at this shard's IPv4
@@ -266,25 +434,7 @@ impl BgpShard {
                     .in_policy
                     .get(&ident)
                     .is_some_and(|policy| policy.uses_rpki());
-            for (prefix, row) in changed {
-                if replay {
-                    outs.push(ShardOut::RpkiReplayV4 {
-                        ident,
-                        nlri: Ipv4Nlri {
-                            id: row.remote_id,
-                            prefix,
-                        },
-                        row,
-                    });
-                } else if set_state(&mut self.v4, &prefix, ident, row.remote_id, row.rpki) {
-                    outs.push(ShardOut::RpkiStateV4 {
-                        prefix,
-                        ident,
-                        id: row.remote_id,
-                        state: row.rpki,
-                    });
-                }
-            }
+            self.restated_v4(ident, changed, replay, &mut outs);
         }
         outs
     }
@@ -527,7 +677,10 @@ mod tests {
             table
                 .0
                 .iter()
-                .flat_map(|(p, rows)| rows.iter().map(|r| (p.to_string(), r.remote_id, r.rpki)))
+                .flat_map(|(p, rows)| {
+                    rows.iter()
+                        .map(|r| (p.to_string(), r.remote_id, r.rpki.origin))
+                })
                 .collect()
         };
 
@@ -535,12 +688,14 @@ mod tests {
         // of 198.51.100.0/24 is given a state it does not have, to show
         // that the walk does not reach it.
         set(&db, &[("192.0.2.0/24", 24, 65001)]);
-        table.0.get_mut(&v4("198.51.100.0/24")).unwrap()[0].rpki = RpkiState::Valid;
+        table.0.get_mut(&v4("198.51.100.0/24")).unwrap()[0]
+            .rpki
+            .origin = RpkiState::Valid;
         let changed = revalidate(&view, &mut table, Some(&[v4("192.0.2.0/24")]));
         assert_eq!(
             changed
                 .iter()
-                .map(|(p, r)| (p.to_string(), r.remote_id, r.rpki))
+                .map(|(p, r)| (p.to_string(), r.remote_id, r.rpki.origin))
                 .collect::<Vec<_>>(),
             [
                 ("192.0.2.0/24".to_string(), 1, RpkiState::Valid),
@@ -565,7 +720,7 @@ mod tests {
         let changed = revalidate(&view, &mut table, None);
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].0, v4("198.51.100.0/24"));
-        assert_eq!(changed[0].1.rpki, RpkiState::NotFound);
+        assert_eq!(changed[0].1.rpki.origin, RpkiState::NotFound);
 
         // The VRP goes: its rows are not-found again.
         set(&db, &[]);
@@ -605,7 +760,7 @@ mod tests {
         assert_eq!(
             changed
                 .iter()
-                .map(|(p, r)| (p.to_string(), r.rpki))
+                .map(|(p, r)| (p.to_string(), r.rpki.origin))
                 .collect::<Vec<_>>(),
             [
                 ("10.0.0.1/24".to_string(), RpkiState::Valid),
@@ -614,5 +769,279 @@ mod tests {
                 ("10.0.255.255/32".to_string(), RpkiState::Invalid),
             ]
         );
+    }
+
+    /// Make `records` (customer AS, its provider ASes) the configured
+    /// ASPA records of `db`, as the RPKI task does at the end of a
+    /// commit.
+    fn set_aspas(db: &RpkiDb, records: &[(u32, &[u32])]) {
+        let mut table = db.aspa_write();
+        let old: Vec<u32> = table.held_by(SOURCE_STATIC).collect();
+        for customer in old {
+            table.remove(customer, SOURCE_STATIC);
+        }
+        for (customer, providers) in records {
+            table.set(*customer, SOURCE_STATIC, providers);
+        }
+        drop(table);
+        db.set_aspa_static(!records.is_empty());
+    }
+
+    /// The neighbor 65002 as a customer of this router: its routes are
+    /// read by the upstream procedure.
+    fn customer() -> AspaNeighbor {
+        AspaNeighbor::new(65002, bgp_packet::BgpRole::Provider)
+    }
+
+    /// The ASPA outcome of every row, by prefix and path-id.
+    fn outcomes(table: &AdjRibTable<In>) -> Vec<(String, u32, AspaState)> {
+        table
+            .0
+            .iter()
+            .flat_map(|(p, rows)| {
+                rows.iter()
+                    .map(|r| (p.to_string(), r.remote_id, r.rpki.aspa))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_view_without_a_database_verifies_nothing() {
+        let view = RpkiView::default();
+        assert!(!view.aspa_active());
+        assert_eq!(
+            view.aspa(Some(customer()), &attr("65002 65001")),
+            AspaState::Unverified
+        );
+    }
+
+    /// The outcome is what the records make of the path for that
+    /// neighbor — and unverified while nothing feeds the ASPA table, or
+    /// when there is no neighbor to verify for. The VRPs are another
+    /// table.
+    #[test]
+    fn the_outcome_follows_the_records_and_the_neighbor() {
+        let (db, view) = view(&[("192.0.2.0/24", 24, 65001)]);
+        assert!(view.active());
+        assert!(!view.aspa_active());
+        let path = attr("65002 65001");
+        assert_eq!(view.aspa(Some(customer()), &path), AspaState::Unverified);
+
+        set_aspas(&db, &[(65001, &[65002])]);
+        assert!(view.aspa_active());
+        assert_eq!(view.aspa(Some(customer()), &path), AspaState::Valid);
+        assert_eq!(
+            view.aspa(Some(customer()), &attr("65002 65003 65001")),
+            AspaState::Invalid
+        );
+        assert_eq!(
+            view.aspa(Some(customer()), &attr("65002 65009")),
+            AspaState::Unknown
+        );
+        // A route of an eBGP neighbor has an AS_PATH.
+        assert_eq!(
+            view.aspa(Some(customer()), &BgpAttr::default()),
+            AspaState::Invalid
+        );
+        assert_eq!(view.aspa(None, &path), AspaState::Unverified);
+        // The same path from a provider is read the other way: 65002
+        // above 65003 is a hop down, which nothing forbids.
+        let provider = AspaNeighbor::new(65002, bgp_packet::BgpRole::Customer);
+        assert_eq!(
+            view.aspa(Some(provider), &attr("65002 65003 65001")),
+            AspaState::Unknown
+        );
+
+        // A clone reads the same database.
+        let clone = view.clone();
+        set_aspas(&db, &[(65001, &[65003])]);
+        assert_eq!(clone.aspa(Some(customer()), &path), AspaState::Invalid);
+
+        set_aspas(&db, &[]);
+        assert!(!view.aspa_active());
+        assert_eq!(view.aspa(Some(customer()), &path), AspaState::Unverified);
+    }
+
+    fn peer(remote_as: u32, role: Option<bgp_packet::BgpRole>) -> Peer {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let mut peer = Peer::new(
+            0,
+            65000,
+            Ipv4Addr::new(10, 0, 0, 9),
+            remote_as,
+            "10.0.0.2".parse().unwrap(),
+            None,
+            tx,
+            crate::context::ProtoContext::default_table_no_rib(),
+        );
+        peer.peer_type = if remote_as == 65000 {
+            super::super::peer::PeerType::IBGP
+        } else {
+            super::super::peer::PeerType::EBGP
+        };
+        peer.config.otc_local_role = role.map(|role| super::super::peer::OtcLocalRole {
+            role,
+            strict: false,
+        });
+        peer
+    }
+
+    /// A neighbor's routes are verified when it is an eBGP neighbor and
+    /// `otc-local-role` says what this router is to it; it is then
+    /// known by its AS and that role.
+    #[tokio::test]
+    async fn only_an_ebgp_neighbor_with_a_role_is_verified_for() {
+        use bgp_packet::BgpRole;
+        assert_eq!(aspa_neighbor(&peer(65002, None)), None);
+        for role in [
+            BgpRole::Provider,
+            BgpRole::Peer,
+            BgpRole::RouteServer,
+            BgpRole::RouteServerClient,
+            BgpRole::Customer,
+        ] {
+            assert_eq!(
+                aspa_neighbor(&peer(65002, Some(role))),
+                Some(AspaNeighbor::new(65002, role)),
+                "{role:?}"
+            );
+            assert_eq!(aspa_neighbor(&peer(65000, Some(role))), None, "iBGP");
+        }
+        // `local-as`: the neighbor is known with the AS this router
+        // puts in front of its paths, while that AS is the one the
+        // session presents.
+        let mut migrating = peer(65002, Some(BgpRole::Provider));
+        migrating.config.local_as = Some(super::super::peer::LocalAs {
+            as_number: 64510,
+            no_prepend: false,
+            replace_as: false,
+            dual_as: true,
+        });
+        assert_eq!(
+            aspa_neighbor(&migrating),
+            Some(AspaNeighbor::new(65002, BgpRole::Provider).prepending(Some(64510)))
+        );
+        migrating.local_as_dual_fallback = true;
+        assert_eq!(
+            aspa_neighbor(&migrating),
+            Some(AspaNeighbor::new(65002, BgpRole::Provider))
+        );
+        // Two roles that are read the same way are not two neighbors
+        // that are read the same way when their ASes differ.
+        assert_ne!(
+            aspa_neighbor(&peer(65002, Some(BgpRole::Peer))),
+            aspa_neighbor(&peer(65003, Some(BgpRole::Peer)))
+        );
+        assert_ne!(
+            aspa_neighbor(&peer(65002, Some(BgpRole::Provider))),
+            aspa_neighbor(&peer(65002, Some(BgpRole::Customer)))
+        );
+    }
+
+    #[test]
+    fn a_changed_customer_is_looked_for_in_every_segment_of_the_path() {
+        assert!(path_has(&attr("65002 65001"), &[65001]));
+        assert!(path_has(&attr("65002 65001"), &[65002]));
+        assert!(path_has(&attr("65002 65003 65001"), &[65003]));
+        assert!(path_has(&attr("65002 65001"), &[1, 65002, 70000]));
+        assert!(!path_has(&attr("65002 65001"), &[65000, 65003]));
+        assert!(path_has(&attr("65002 {65005 65006}"), &[65006]));
+        assert!(!path_has(&attr("65002 65001"), &[]));
+        assert!(!path_has(&attr(""), &[65001]));
+        assert!(!path_has(&BgpAttr::default(), &[65001]));
+    }
+
+    /// Only the rows with a changed customer AS on their path are
+    /// verified again, each path of a prefix by itself, and only a row
+    /// whose outcome changed is returned. The origin validation state
+    /// beside it is left alone.
+    #[test]
+    fn reverify_changes_the_rows_with_a_changed_customer_on_their_path() {
+        use AspaState::{Invalid, Unknown, Unverified, Valid};
+        let (db, view) = view(&[]);
+        set_aspas(&db, &[(65099, &[65098])]);
+        let mut table: AdjRibTable<In> = AdjRibTable::new();
+        table.add(v4("192.0.2.0/24"), row(1, 1, "65002 65001"));
+        table.add(v4("192.0.2.0/24"), row(1, 2, "65002 65011"));
+        table.add(v4("198.51.100.0/24"), row(1, 0, "65002 65003 65001"));
+        table.add(v4("203.0.113.0/24"), row(1, 0, "65002 65021"));
+        for rows in table.0.values_mut() {
+            for row in rows {
+                assert_eq!(row.rpki.aspa, Unverified);
+                row.rpki.origin = RpkiState::Invalid;
+            }
+        }
+
+        // Every row, for `None`: nothing attests or denies a hop.
+        let changed = reverify(&view, customer(), &mut table, None);
+        assert_eq!(changed.len(), 4);
+        assert!(changed.iter().all(|(_, row)| row.rpki.aspa == Unknown));
+        assert!(outcomes(&table).iter().all(|o| o.2 == Unknown));
+
+        // 65001 and 65011 each name 65002. The walk is told of 65001.
+        set_aspas(
+            &db,
+            &[(65001, &[65002]), (65011, &[65002]), (65099, &[65098])],
+        );
+        let changed = reverify(&view, customer(), &mut table, Some(&[65001]));
+        assert_eq!(
+            changed
+                .iter()
+                .map(|(p, r)| (p.to_string(), r.remote_id, r.rpki.aspa))
+                .collect::<Vec<_>>(),
+            [
+                ("192.0.2.0/24".to_string(), 1, Valid),
+                // 65001 names 65002, and the path went to 65003.
+                ("198.51.100.0/24".to_string(), 0, Invalid),
+            ]
+        );
+        assert_eq!(
+            outcomes(&table),
+            [
+                ("192.0.2.0/24".to_string(), 1, Valid),
+                // Not on the list: as it was, though no longer right.
+                ("192.0.2.0/24".to_string(), 2, Unknown),
+                ("198.51.100.0/24".to_string(), 0, Invalid),
+                ("203.0.113.0/24".to_string(), 0, Unknown),
+            ]
+        );
+
+        // A list of several, in order. 65021 is on a path, and the row
+        // comes out as it did: looked at, not returned.
+        let changed = reverify(&view, customer(), &mut table, Some(&[65011, 65021]));
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, v4("192.0.2.0/24"));
+        assert_eq!(changed[0].1.remote_id, 2);
+        assert_eq!(changed[0].1.rpki.aspa, Valid);
+
+        // Nothing changed since: nothing is returned.
+        assert!(reverify(&view, customer(), &mut table, None).is_empty());
+
+        // The neighbor is part of the question: as a provider's, the
+        // path through 65003 is no leak.
+        let provider = AspaNeighbor::new(65002, bgp_packet::BgpRole::Customer);
+        let changed = reverify(&view, provider, &mut table, None);
+        assert_eq!(
+            changed
+                .iter()
+                .map(|(p, r)| (p.to_string(), r.rpki.aspa))
+                .collect::<Vec<_>>(),
+            [
+                ("198.51.100.0/24".to_string(), Unknown),
+                // Two ASes make no valley, whatever is attested.
+                ("203.0.113.0/24".to_string(), Valid),
+            ]
+        );
+
+        // The verification goes out of use: every row is unverified.
+        set_aspas(&db, &[]);
+        let changed = reverify(&view, customer(), &mut table, None);
+        assert_eq!(changed.len(), 4);
+        assert!(outcomes(&table).iter().all(|o| o.2 == Unverified));
+        for rows in table.0.values() {
+            for row in rows {
+                assert_eq!(row.rpki.origin, RpkiState::Invalid);
+            }
+        }
     }
 }

@@ -8888,7 +8888,7 @@ impl Bgp {
 
                 let rib = super::route::BgpRib {
                     // An exported route is not validated.
-                    rpki: crate::rpki::RpkiState::NotFound,
+                    rpki: crate::rpki::Validity::default(),
                     evpn_label2: None,
                     evpn_gw_ip: None,
                     remote_id: 0,
@@ -9105,7 +9105,7 @@ impl Bgp {
 
                 let rib = super::route::BgpRib {
                     // An exported route is not validated.
-                    rpki: crate::rpki::RpkiState::NotFound,
+                    rpki: crate::rpki::Validity::default(),
                     evpn_label2: None,
                     evpn_gw_ip: None,
                     remote_id: 0,

@@ -497,6 +497,216 @@ fn show_bgp_vrf_rpki_grammar_routes_to_the_vrf() {
     }
 }
 
+/// `policy P entry N match aspa <state>`: the three outcomes parse to
+/// the path the policy task dispatches on, anything else is refused —
+/// `unverified` among it, which is not an outcome a clause can name —
+/// and a commit keeps the line, beside a `match rpki` of the entry.
+#[test]
+fn match_aspa_grammar() {
+    let cm = manager("match-aspa");
+    for state in ["valid", "unknown", "invalid"] {
+        let line = format!("policy P entry 10 match aspa {state}");
+        let paths = cm
+            .paths(line.clone())
+            .unwrap_or_else(|| panic!("`{line}` parses"));
+        let (path, args) = path_from_command(&paths);
+        assert_eq!(path, "/policy/entry/match/aspa", "`{line}`");
+        assert_eq!(args.0, ["P", "10", state], "`{line}`");
+    }
+
+    let configure = cm.modes.get("configure").expect("configure mode");
+    let refused = [
+        ("set policy P entry 10 match aspa", ExecCode::Incomplete),
+        (
+            "set policy P entry 10 match aspa unverified",
+            ExecCode::Nomatch,
+        ),
+        (
+            "set policy P entry 10 match aspa not-found",
+            ExecCode::Nomatch,
+        ),
+        ("set policy P entry 10 match aspa 1", ExecCode::Nomatch),
+        // One outcome to an entry: it is a leaf.
+        (
+            "set policy P entry 10 match aspa valid invalid",
+            ExecCode::Nomatch,
+        ),
+    ];
+    for (line, code) in refused {
+        assert_eq!(cm.execute(configure, line).0, code, "`{line}`");
+    }
+    assert_eq!(test_support::candidate(&cm), "");
+
+    commit(
+        &cm,
+        &[
+            "set policy P entry 10 match aspa invalid",
+            "set policy P entry 10 match rpki invalid",
+            "set policy P entry 10 action deny",
+        ],
+    );
+    let config = running(&cm);
+    assert!(
+        config.contains("policy P entry 10 match aspa invalid"),
+        "{config}"
+    );
+    assert!(
+        config.contains("policy P entry 10 match rpki invalid"),
+        "{config}"
+    );
+    // The leaf takes the last outcome set, and goes with a delete that
+    // leaves the other clause.
+    commit(&cm, &["set policy P entry 10 match aspa unknown"]);
+    let config = running(&cm);
+    assert!(
+        config.contains("policy P entry 10 match aspa unknown"),
+        "{config}"
+    );
+    assert!(!config.contains("match aspa invalid"), "{config}");
+    commit(&cm, &["delete policy P entry 10 match aspa"]);
+    let config = running(&cm);
+    assert!(!config.contains("aspa"), "{config}");
+    assert!(
+        config.contains("policy P entry 10 match rpki invalid"),
+        "{config}"
+    );
+}
+
+/// `show bgp aspa <state> [ipv4|ipv6]`: a BGP command, as `show bgp
+/// rpki` is. `show rpki aspa` is another one: the records, which the
+/// RPKI task shows.
+#[test]
+fn show_bgp_aspa_grammar_routes_to_bgp() {
+    let cm = manager("show-bgp-aspa");
+    let exec = cm.modes.get("exec").expect("exec mode");
+    let cases: [(&str, &str, &[&str]); 6] = [
+        ("show bgp aspa valid", "/show/bgp/aspa", &["valid"]),
+        ("show bgp aspa unknown", "/show/bgp/aspa", &["unknown"]),
+        ("show bgp aspa invalid", "/show/bgp/aspa", &["invalid"]),
+        (
+            "show bgp aspa invalid ipv4",
+            "/show/bgp/aspa/ipv4",
+            &["invalid"],
+        ),
+        (
+            "show bgp aspa unknown ipv6",
+            "/show/bgp/aspa/ipv6",
+            &["unknown"],
+        ),
+        (
+            "show bgp aspa valid ipv6",
+            "/show/bgp/aspa/ipv6",
+            &["valid"],
+        ),
+    ];
+    for (cmd, path, args) in cases {
+        let (code, _, state) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(code, ExecCode::Success, "parse `{cmd}`");
+        let (got, got_args) = path_from_command(&state.paths);
+        assert_eq!(got, path, "`{cmd}`");
+        assert_eq!(got_args.0, args, "`{cmd}`");
+        assert_eq!(show_proto(&state.paths), "bgp", "routing for `{cmd}`");
+    }
+
+    let refused = [
+        ("show bgp aspa", ExecCode::Incomplete),
+        ("show bgp aspa unverified", ExecCode::Nomatch),
+        ("show bgp aspa not-found", ExecCode::Nomatch),
+        ("show bgp aspa invalid ipv5", ExecCode::Nomatch),
+        ("show bgp aspa invalid vpnv4", ExecCode::Nomatch),
+    ];
+    for (cmd, code) in refused {
+        let (got, _, _) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(got, code, "`{cmd}`");
+    }
+
+    // The records are the RPKI task's to show, as they were.
+    let (code, _, state) = parse("show rpki aspa", exec.entry.clone(), None, State::new());
+    assert_eq!(code, ExecCode::Success);
+    assert_eq!(show_proto(&state.paths), "rpki");
+    // And `show bgp rpki` parses as it did.
+    let (code, _, state) = parse(
+        "show bgp rpki invalid",
+        exec.entry.clone(),
+        None,
+        State::new(),
+    );
+    assert_eq!(code, ExecCode::Success);
+    assert_eq!(path_from_command(&state.paths).0, "/show/bgp/rpki");
+}
+
+/// `show bgp vrf X aspa <state> [ipv4|ipv6]`: the same selector inside
+/// a VRF. The manager takes `vrf X` out and hands the VRF's task the
+/// command the default instance would get; while no task runs for the
+/// VRF the default instance answers under the path with `vrf` in it.
+#[test]
+fn show_bgp_vrf_aspa_grammar_routes_to_the_vrf() {
+    let cm = manager("show-bgp-vrf-aspa");
+    let exec = cm.modes.get("exec").expect("exec mode");
+    let cases: [(&str, &str, &str, &[&str]); 5] = [
+        (
+            "show bgp vrf red aspa valid",
+            "/show/bgp/vrf/aspa",
+            "/show/bgp/aspa",
+            &["valid"],
+        ),
+        (
+            "show bgp vrf red aspa unknown",
+            "/show/bgp/vrf/aspa",
+            "/show/bgp/aspa",
+            &["unknown"],
+        ),
+        (
+            "show bgp vrf red aspa invalid",
+            "/show/bgp/vrf/aspa",
+            "/show/bgp/aspa",
+            &["invalid"],
+        ),
+        (
+            "show bgp vrf red aspa invalid ipv4",
+            "/show/bgp/vrf/aspa/ipv4",
+            "/show/bgp/aspa/ipv4",
+            &["invalid"],
+        ),
+        (
+            "show bgp vrf red aspa invalid ipv6",
+            "/show/bgp/vrf/aspa/ipv6",
+            "/show/bgp/aspa/ipv6",
+            &["invalid"],
+        ),
+    ];
+    for (cmd, path, in_vrf, args) in cases {
+        let (code, _, state) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(code, ExecCode::Success, "parse `{cmd}`");
+        assert_eq!(show_proto(&state.paths), "bgp", "routing for `{cmd}`");
+        // As the default instance gets it, with the VRF's name first.
+        let (got, got_args) = path_from_command(&state.paths);
+        assert_eq!(got, path, "`{cmd}`");
+        assert_eq!(got_args.0[0], "red", "`{cmd}`");
+        assert_eq!(
+            got_args.0.iter().skip(1).collect::<Vec<_>>(),
+            args,
+            "`{cmd}`"
+        );
+        // As the VRF's task gets it.
+        let (name, rewritten) = vrf_redirect_split(&state.paths).expect("a VRF command");
+        assert_eq!(name, "red", "`{cmd}`");
+        let (got, got_args) = path_from_command(&rewritten);
+        assert_eq!(got, in_vrf, "`{cmd}`");
+        assert_eq!(got_args.0, args, "`{cmd}`");
+    }
+
+    let refused = [
+        ("show bgp vrf red aspa", ExecCode::Incomplete),
+        ("show bgp vrf red aspa unverified", ExecCode::Nomatch),
+        ("show bgp vrf red aspa invalid vpnv4", ExecCode::Nomatch),
+    ];
+    for (cmd, code) in refused {
+        let (got, _, _) = parse(cmd, exec.entry.clone(), None, State::new());
+        assert_eq!(got, code, "`{cmd}`");
+    }
+}
+
 /// A commit reaches the task as one line per node that differs, and the
 /// database follows each commit: an entry added, its max-length changed
 /// and removed, an origin AS added and removed, a prefix removed, the

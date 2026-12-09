@@ -1,25 +1,28 @@
 //! The VRP table and origin validation (RFC 6811 §2).
 
 use std::fmt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
-use bgp_packet::OriginAs;
+use bgp_packet::{As4Path, OriginAs};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use prefix_trie::PrefixMap;
 use smallvec::SmallVec;
 
 use super::aspa::AspaTable;
+use super::verify::{AspaNeighbor, AspaState, verify};
 
 /// The validation state of a route (RFC 6811 §2). The discriminants are
 /// the values of the origin validation state extended community
 /// (RFC 8097 §2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum RpkiState {
     /// At least one VRP matches the route.
     Valid = 0,
-    /// No VRP covers the route's prefix.
+    /// No VRP covers the route's prefix. Also the state of a route
+    /// nothing was looked up for.
+    #[default]
     NotFound = 1,
     /// At least one VRP covers the route's prefix, and none matches.
     Invalid = 2,
@@ -384,6 +387,8 @@ pub struct RpkiDb {
     /// The sources configured to feed the VRP table, one bit each.
     sources: AtomicU32,
     aspa: RwLock<AspaTable>,
+    /// Whether the configuration has ASPA records (`rpki aspa`).
+    aspa_static: AtomicBool,
 }
 
 impl RpkiDb {
@@ -426,6 +431,37 @@ impl RpkiDb {
             self.sources.fetch_or(source, Ordering::Relaxed);
         } else {
             self.sources.fetch_and(!source, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether anything is configured to feed the ASPA table — a cache,
+    /// which may send records, or records of the configuration — that
+    /// is, whether the verification of AS_PATHs is in use. While it is
+    /// not, every route is Unverified without a lookup, and nothing
+    /// shows an ASPA state.
+    ///
+    /// By what is configured and not by what the table holds: a cache
+    /// that has lost its records leaves the routes Unknown, as the
+    /// procedure has them without a record, and not as they are on a
+    /// router that does not verify.
+    pub fn aspa_active(&self) -> bool {
+        self.aspa_static.load(Ordering::Relaxed)
+            || self.sources.load(Ordering::Relaxed) & !SOURCE_STATIC != 0
+    }
+
+    /// The configuration has, or no longer has, ASPA records.
+    pub fn set_aspa_static(&self, configured: bool) {
+        self.aspa_static.store(configured, Ordering::Relaxed);
+    }
+
+    /// The outcome of the verification of `path`, the AS_PATH of a
+    /// route received from `neighbor`: under the read lock, or
+    /// Unverified without it for a neighbor whose routes are not
+    /// verified (`None`) and while nothing feeds the table.
+    pub fn verify(&self, neighbor: Option<AspaNeighbor>, path: Option<&As4Path>) -> AspaState {
+        match neighbor {
+            Some(neighbor) if self.aspa_active() => verify(&self.aspa(), neighbor, path),
+            _ => AspaState::Unverified,
         }
     }
 

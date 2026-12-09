@@ -101,13 +101,22 @@ impl Lab {
             rib: inbound_rx,
             fib: BTreeMap::new(),
         };
-        // The task answers a subscription with `ChangedAll`: take it in
-        // here, so that a scenario sees only what its own changes send.
+        // The task answers a subscription with `ChangedAll` and
+        // `AspaChangedAll`: take them in here, so that a scenario sees
+        // only what its own changes send.
         lab.rpki.pump_for_test();
+        let mut first = Vec::new();
         while let Ok(msg) = lab.bgp.rpki_rx.try_recv() {
-            assert_eq!(msg, crate::rpki::RpkiRx::ChangedAll);
+            first.push(msg.clone());
             lab.bgp.process_rpki_msg(msg);
         }
+        assert_eq!(
+            first,
+            [
+                crate::rpki::RpkiRx::ChangedAll,
+                crate::rpki::RpkiRx::AspaChangedAll
+            ]
+        );
         lab
     }
 
@@ -329,14 +338,14 @@ impl Lab {
     /// The state on the Loc-RIB row of `prefix` from `from`; `None`
     /// when inbound policy kept the route out.
     fn state(&self, prefix: &str, from: usize) -> Option<RpkiState> {
-        self.row(prefix, from).map(|row| row.rpki)
+        self.row(prefix, from).map(|row| row.rpki.origin)
     }
 
     /// The state on the selected row of `prefix`.
     fn best_state(&self, prefix: &str) -> Option<RpkiState> {
         match prefix.parse::<IpNet>().unwrap() {
-            IpNet::V4(p) => self.bgp.shard.v4.1.get(&p).map(|row| row.rpki),
-            IpNet::V6(p) => self.bgp.shard.v6.1.get(&p).map(|row| row.rpki),
+            IpNet::V4(p) => self.bgp.shard.v4.1.get(&p).map(|row| row.rpki.origin),
+            IpNet::V6(p) => self.bgp.shard.v6.1.get(&p).map(|row| row.rpki.origin),
         }
     }
 
@@ -489,7 +498,7 @@ async fn a_received_route_is_given_its_state_and_nothing_else_changes() {
             assert_eq!(lab.state(prefix, a), Some(want), "{prefix} at N={n}");
             assert_eq!(lab.best_state(prefix), Some(want), "{prefix} at N={n}");
             assert_eq!(
-                lab.received(prefix, a).await.map(|row| row.rpki),
+                lab.received(prefix, a).await.map(|row| row.rpki.origin),
                 Some(want),
                 "Adj-RIB-In row of {prefix} at N={n}"
             );
@@ -614,7 +623,7 @@ async fn inbound_policy_drops_what_it_matches() {
             assert_eq!(lab.state(prefix, a), None, "{prefix} is kept out at N={n}");
             assert!(!lab.installed(prefix), "{prefix} at N={n}");
             assert_eq!(
-                lab.received(prefix, a).await.map(|row| row.rpki),
+                lab.received(prefix, a).await.map(|row| row.rpki.origin),
                 Some(Invalid),
                 "the Adj-RIB-In keeps {prefix} at N={n}"
             );
@@ -702,10 +711,10 @@ async fn a_state_no_policy_looks_at_is_updated_in_place() {
             .await;
         for (prefix, old) in [P4, P6].iter().zip(&before) {
             let row = lab.row(prefix, a).unwrap();
-            assert_eq!(row.rpki, Invalid, "{prefix} at N={n}");
+            assert_eq!(row.rpki.origin, Invalid, "{prefix} at N={n}");
             assert_eq!(lab.best_state(prefix), Some(Invalid), "{prefix} at N={n}");
             assert_eq!(
-                lab.received(prefix, a).await.map(|row| row.rpki),
+                lab.received(prefix, a).await.map(|row| row.rpki.origin),
                 Some(Invalid),
                 "{prefix} at N={n}"
             );
@@ -828,8 +837,9 @@ async fn the_first_message_looks_at_every_route() {
     }
 }
 
-/// A new subscription is answered with `ChangedAll`, which the lab's
-/// constructor has already taken off the channel.
+/// A new subscription is answered with `ChangedAll` and
+/// `AspaChangedAll`, which the lab's constructor has already taken off
+/// the channel.
 #[tokio::test]
 async fn attaching_subscribes_to_the_rpki_task() {
     let rpki = Rpki::for_test();
@@ -841,6 +851,10 @@ async fn attaching_subscribes_to_the_rpki_task() {
     assert_eq!(
         lab.bgp.rpki_rx.try_recv().ok(),
         Some(crate::rpki::RpkiRx::ChangedAll)
+    );
+    assert_eq!(
+        lab.bgp.rpki_rx.try_recv().ok(),
+        Some(crate::rpki::RpkiRx::AspaChangedAll)
     );
     // The task it was attached to before no longer reaches it.
     lab.rpki
@@ -1228,7 +1242,10 @@ async fn an_ipv6_row_of_a_neighbor_that_is_down_is_only_given_its_state() {
     lab.bgp.peers.get_mut_by_idx(a).unwrap().state = State::Active;
     lab.vrps(&[("2001:db8:1::/48", 48, 65009)]).await;
     assert_eq!(lab.state(P6, a), Some(Invalid));
-    assert_eq!(lab.received(P6, a).await.map(|row| row.rpki), Some(Invalid));
+    assert_eq!(
+        lab.received(P6, a).await.map(|row| row.rpki.origin),
+        Some(Invalid)
+    );
 
     // Back up, and the route sent again: the policy sees it.
     lab.bgp.peers.get_mut_by_idx(a).unwrap().state = State::Established;
@@ -1351,3 +1368,8 @@ fn the_scenarios_use_both_shards_of_a_pool() {
     .collect();
     assert_eq!(shards.len(), 2);
 }
+
+// The verification of AS_PATHs against the ASPA records, in the same
+// lab.
+#[path = "aspa_tests.rs"]
+mod aspa;

@@ -42,6 +42,19 @@ impl PolicyList {
                     .is_some_and(|callee| callee.uses_rpki())
         })
     }
+
+    /// [`Self::uses_rpki`] for the outcome of the verification of a
+    /// route's AS_PATH: an entry of this policy, or of one it calls,
+    /// has a `match aspa`.
+    pub fn uses_aspa(&self) -> bool {
+        self.entry.values().any(|entry| {
+            entry.match_aspa.is_some()
+                || entry
+                    .call_policy
+                    .as_ref()
+                    .is_some_and(|callee| callee.uses_aspa())
+        })
+    }
 }
 
 /// Per-entry terminal action. `permit` accepts the route and stops
@@ -317,6 +330,16 @@ pub struct PolicyEntry {
     /// redistributed one — is `not-found`, as RFC 6811 has it for a
     /// route nothing was looked up for.
     pub match_rpki: Option<crate::rpki::RpkiState>,
+    /// `match aspa valid | unknown | invalid` — the verification of the
+    /// route's AS_PATH against the ASPA records
+    /// (draft-ietf-sidrops-aspa-verification) came to this.
+    ///
+    /// A received IPv4 or IPv6 unicast route is verified by the BGP
+    /// instance that receives it, before its inbound policy runs, when
+    /// it came from an eBGP neighbor with an `otc-local-role`. Every
+    /// other route is unverified, which is none of the three: no
+    /// `match aspa` clause holds for it.
+    pub match_aspa: Option<crate::rpki::AspaState>,
     // Set.
     pub local_pref: Option<NumericSet>,
     pub med: Option<NumericSet>,
@@ -796,6 +819,21 @@ impl ConfigBuilder {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
                 entry.match_rpki = None;
+                Ok(())
+            })
+            .path("/entry/match/aspa")
+            .set(|policy, cache, name, seq, args| {
+                let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
+                let entry = list.entry(seq);
+                let state = args.string().context(ARG_ERR)?;
+                entry.match_aspa =
+                    Some(crate::rpki::AspaState::from_keyword(&state).context(ARG_ERR)?);
+                Ok(())
+            })
+            .del(|policy, cache, name, seq, _args| {
+                let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
+                let entry = list.lookup(&seq).context(ARG_ERR)?;
+                entry.match_aspa = None;
                 Ok(())
             })
             .path("/entry/set/tag")
@@ -1816,6 +1854,9 @@ fn entry_to_json(seq: u32, entry: &PolicyEntry) -> serde_json::Value {
     if let Some(x) = &entry.match_rpki {
         m.insert("rpki".into(), json!(x.as_str()));
     }
+    if let Some(x) = &entry.match_aspa {
+        m.insert("aspa".into(), json!(x.as_str()));
+    }
 
     let mut s = Map::new();
     if let Some(x) = &entry.local_pref {
@@ -2001,6 +2042,9 @@ fn write_entry(buf: &mut String, seq: u32, entry: &PolicyEntry) {
     }
     if let Some(state) = &entry.match_rpki {
         let _ = writeln!(buf, "  match: rpki {}", state);
+    }
+    if let Some(state) = &entry.match_aspa {
+        let _ = writeln!(buf, "  match: aspa {}", state);
     }
     if let Some(s) = &entry.local_pref {
         let _ = writeln!(buf, "  set: local-preference {} {}", s.op_str(), s.value());
@@ -2261,6 +2305,140 @@ mod tests {
         let mut dangling = PolicyList::default();
         dangling.entry(10).call_name = Some("MISSING".to_string());
         assert!(!dangling.uses_rpki());
+    }
+
+    /// `policy P entry 10 match aspa <state>` and its `delete`, through
+    /// the handlers the configuration manager's lines reach. The clause
+    /// is beside `match rpki`, not in its place.
+    #[test]
+    fn match_aspa_is_set_and_deleted() {
+        use crate::rpki::{AspaState, RpkiState};
+        let path = || "/policy/entry/match/aspa".to_string();
+        let mut policy = PolicyConfig::new();
+        policy
+            .exec(
+                "/policy/entry/match/rpki".to_string(),
+                args(&["P", "10", "invalid"]),
+                ConfigOp::Set,
+            )
+            .unwrap();
+        for (keyword, state) in [
+            ("valid", AspaState::Valid),
+            ("invalid", AspaState::Invalid),
+            ("unknown", AspaState::Unknown),
+        ] {
+            policy
+                .exec(path(), args(&["P", "10", keyword]), ConfigOp::Set)
+                .unwrap();
+            assert_eq!(policy.cache["P"].entry[&10].match_aspa, Some(state));
+        }
+        // What the schema would not let through is refused here too,
+        // and leaves the entry as it was. A route that was not verified
+        // is not something the clause can ask for.
+        for keyword in ["unverified", "not-found", "Valid", ""] {
+            assert!(
+                policy
+                    .exec(path(), args(&["P", "10", keyword]), ConfigOp::Set)
+                    .is_err(),
+                "{keyword:?}"
+            );
+        }
+        assert!(
+            policy
+                .exec(path(), args(&["P", "10"]), ConfigOp::Set)
+                .is_err()
+        );
+        let entry = &policy.cache["P"].entry[&10];
+        assert_eq!(entry.match_aspa, Some(AspaState::Unknown));
+        assert_eq!(entry.match_rpki, Some(RpkiState::Invalid));
+
+        policy
+            .exec(path(), args(&["P", "10", "unknown"]), ConfigOp::Delete)
+            .unwrap();
+        let entry = &policy.cache["P"].entry[&10];
+        assert_eq!(entry.match_aspa, None);
+        assert_eq!(entry.match_rpki, Some(RpkiState::Invalid));
+        assert!(
+            policy
+                .exec(path(), args(&["Q", "10", "valid"]), ConfigOp::Delete)
+                .is_err(),
+            "no such policy"
+        );
+    }
+
+    /// `show policy` spells the clause as the configuration does, in
+    /// text and in JSON, after `match rpki` when the entry has both.
+    #[test]
+    fn show_entry_names_the_aspa_state() {
+        use crate::rpki::{AspaState, RpkiState};
+        for (state, keyword) in [
+            (AspaState::Valid, "valid"),
+            (AspaState::Invalid, "invalid"),
+            (AspaState::Unknown, "unknown"),
+        ] {
+            let entry = PolicyEntry {
+                action: PolicyAction::Deny,
+                match_aspa: Some(state),
+                ..Default::default()
+            };
+            let mut buf = String::new();
+            write_entry(&mut buf, 10, &entry);
+            assert_eq!(buf, format!(" entry: 10 deny\n  match: aspa {keyword}\n"));
+            let json = entry_to_json(10, &entry);
+            assert_eq!(json["match"]["aspa"], keyword, "{json}");
+            assert!(json["match"].get("rpki").is_none(), "{json}");
+        }
+        let both = PolicyEntry {
+            action: PolicyAction::Deny,
+            match_rpki: Some(RpkiState::Invalid),
+            match_aspa: Some(AspaState::Invalid),
+            ..Default::default()
+        };
+        let mut buf = String::new();
+        write_entry(&mut buf, 10, &both);
+        assert_eq!(
+            buf,
+            " entry: 10 deny\n  match: rpki invalid\n  match: aspa invalid\n"
+        );
+        let plain = PolicyEntry::default();
+        let mut buf = String::new();
+        write_entry(&mut buf, 10, &plain);
+        assert!(!buf.contains("aspa"), "{buf}");
+        assert!(!entry_to_json(10, &plain).to_string().contains("aspa"));
+    }
+
+    /// A policy looks at the outcome of the AS_PATH verification when
+    /// one of its entries does, or one of an entry's callees — however
+    /// deep. `match rpki` is another clause: it does not count, and
+    /// `match aspa` does not count for it.
+    #[test]
+    fn uses_aspa_follows_the_calls() {
+        use crate::rpki::{AspaState, RpkiState};
+        let mut plain = PolicyList::default();
+        plain.entry(10).match_rpki = Some(RpkiState::Invalid);
+        assert!(!plain.uses_aspa());
+        assert!(!PolicyList::default().uses_aspa());
+
+        let mut direct = PolicyList::default();
+        direct.entry(10).action = PolicyAction::Permit;
+        direct.entry(20).match_aspa = Some(AspaState::Invalid);
+        assert!(direct.uses_aspa());
+        assert!(!direct.uses_rpki());
+
+        let calling = |callee: &PolicyList| {
+            let mut list = PolicyList::default();
+            list.entry(10).call_name = Some("X".to_string());
+            list.entry(10).call_policy = Some(std::sync::Arc::new(callee.clone()));
+            list
+        };
+        assert!(calling(&direct).uses_aspa());
+        assert!(calling(&calling(&direct)).uses_aspa());
+        assert!(!calling(&calling(&plain)).uses_aspa());
+
+        // A callee that is not resolved decides nothing about it.
+        let mut dangling = PolicyList::default();
+        dangling.entry(10).call_name = Some("MISSING".to_string());
+        assert!(!dangling.uses_aspa());
     }
 }
 

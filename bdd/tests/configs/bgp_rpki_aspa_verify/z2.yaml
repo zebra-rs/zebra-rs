@@ -1,0 +1,52 @@
+# z2, AS 65002, passes z1's routes on to z3 and originates one of its
+# own. Toward z3 it is the customer (RFC 9234), on both sessions; it has
+# no `rpki`.
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.0.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:60::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65003
+      timers:
+        connect-retry-time: 3
+      otc-local-role:
+      - role: customer
+    - remote-address: 2001:db8:60::3
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65003
+      timers:
+        connect-retry-time: 3
+      otc-local-role:
+      - role: customer
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.2.0.0/24

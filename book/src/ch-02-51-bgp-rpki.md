@@ -21,9 +21,12 @@ preferred, until a policy says so** (RFC 8481). The usual policy drops
 `invalid` and leaves the rest alone.
 
 A validator that speaks version 2 of RTR sends **ASPA records** as
-well: which ASes a customer AS names as its providers. zebra-rs learns
-and shows them ([below](#aspa-records)); it does not check a route's
-AS_PATH against them yet.
+well: which ASes a customer AS names as its providers
+([below](#aspa-records)). With them zebra-rs verifies the AS_PATH of
+the routes of the neighbors it has been told its relationship to, and
+marks each with what that came to
+([Verifying the AS_PATH](#verifying-the-as_path)). That mark is for a
+policy to act on too.
 
 ```
 rpki {
@@ -227,10 +230,6 @@ the ASes on an AS_PATH a router can tell a route that went up, across
 and down, as routes do, from one that was leaked or made up
 (draft-ietf-sidrops-aspa-verification).
 
-zebra-rs **learns the records and shows them, and does nothing else
-with them yet**: no route is checked against them, no route gets a
-state from them, and nothing about a route changes when they do.
-
 A cache sends its ASPA records with its VRPs when the session is in
 version 2 of RTR (below): one record for a customer AS. There is
 nothing to configure for it. A cache spoken to in version 1 or 0 sends
@@ -291,6 +290,164 @@ that is not listed has no record: nothing is known about its providers.
 From one cache at most 1,000,000 records and 4,000,000 provider ASes in
 them are kept; a cache that sends more is treated as one that sends too
 many VRPs (below).
+
+## Verifying the AS_PATH
+
+A route goes up from its origin, from each AS to one of its providers,
+may cross between two peers once, and comes down from each AS to one of
+its customers. A route that a network learned from one provider or peer
+and passed on to another has gone down and up again: a **route leak**.
+With the ASPA records a router can tell (draft-ietf-sidrops-aspa-verification):
+each hop of the AS_PATH that has to be one from a customer to its
+provider is looked up in the customer's record.
+
+zebra-rs gives each route it verifies one of three outcomes:
+
+| Outcome | |
+| --- | --- |
+| `valid` | Every hop the path needs is from an AS to a provider its record names. |
+| `invalid` | The records rule the path out: a hop it needs is from an AS that has a record to an AS the record does not name. Also a path no eBGP neighbor sends: none or an empty one, one with an AS_SET, one whose first AS is not the neighbor's. |
+| `unknown` | Nothing rules the path out, and an AS on it has no record. That is most paths while few networks have signed an ASPA. |
+
+As with the origin validation state, the outcome is a mark on the route
+and nothing else: **no route is dropped, and none is preferred, until a
+policy says so.**
+
+### Which routes are verified
+
+A route is verified when all of this holds:
+
+- it is an IPv4 unicast or an IPv6 unicast route, in the default
+  instance or in a VRF;
+- it was received on an eBGP session;
+- the neighbor has an
+  [`otc-local-role`](ch-02-42-bgp-otc-local-role.md);
+- a cache is configured, or a record under `rpki aspa`.
+
+Every other route is **unverified**. That is none of the three
+outcomes, and no `match aspa` clause holds for it.
+
+The role is what tells zebra-rs who the neighbor is, and with that how
+a path from it may look:
+
+| `otc-local-role` | The neighbor is | A path from it |
+| --- | --- | --- |
+| `provider` | a customer | may only have gone up: every hop from the origin to the neighbor is one to a provider |
+| `peer` | a peer | the same |
+| `route-server` | a client of this route server | the same |
+| `route-server-client` | a route server | the same; its first AS need not be the route server's, which does not put its own on the path |
+| `customer` | a provider | may have gone up and then down |
+| none | not known | is not verified |
+
+```
+router bgp {
+  neighbor 192.0.2.1 {
+    remote-as 64496;
+    otc-local-role provider;   // 64496 is a customer
+  }
+  neighbor 192.0.2.9 {
+    remote-as 64511;
+    otc-local-role customer;   // 64511 is a provider
+  }
+}
+```
+
+It is the role configured here that decides, whether the neighbor sent
+its own in the OPEN or not. A change of the role starts the session
+over, so every route of a neighbor was received under the role it has
+now. There is no setting for a neighbor that is a provider for some
+prefixes and a customer for others: the role decides for all its
+routes.
+
+A path that can be valid from a provider can be invalid from a
+customer. `64496 64510 64500`, received from AS 64496, with a record of
+AS 64500 that names AS 64510 and a record of AS 64510 that does not
+name AS 64496: from a provider it went up to AS 64510 and came down
+from there, which is what routes do; from a customer it would have had
+to go up from AS 64510 to AS 64496, and AS 64510 says that AS 64496 is
+no provider of its.
+
+[`enforce-first-as`](ch-02-15-bgp-enforce-first-as.md) does its work
+before the verification: what it turns away never gets there. Without
+it a path it would have stopped, one whose first AS is not the
+neighbor's, is `invalid`.
+
+With [`local-as`](ch-02-30-bgp-local-as.md) on the neighbor, zebra-rs puts the AS it presents to that
+neighbor in front of the path of every route the neighbor sends (unless
+`no-prepend` is set). That AS is zebra-rs's own addition: the path is
+verified as the neighbor sent it, without it.
+
+### Acting on the outcome
+
+`match aspa` is a policy match like any other (see
+[Match](ch-05-02-policy-match.md#match-aspa)):
+
+```
+policy ASPA-IN {
+  entry 10 {
+    action deny;
+    match {
+      aspa invalid;
+    }
+  }
+  entry 20 {
+    action permit;
+  }
+}
+```
+
+The draft recommends that an invalid route not be used, and that an
+unknown one be treated as a valid one (§5.7). The policy above is that
+recommendation; zebra-rs does not apply it by itself. A route that is
+`invalid` and that no policy drops is used and advertised like any
+other.
+
+An unverified route passes entry 10 and is let in by entry 20: a
+neighbor without a role is not protected by this policy, and
+`show bgp <prefix>` says `unverified` for its routes so that the gap
+shows.
+
+`match rpki` and `match aspa` can stand in one policy, in one entry or
+in two. The two say different things about a route: who may originate
+the prefix, and which way the route went.
+
+### When the records change
+
+When a record comes, goes or changes, zebra-rs verifies again every
+route with that customer AS on its AS_PATH (§5.8), from what each
+neighbor sent, and runs those whose outcome changed through inbound
+policy again: a route the policy dropped as `invalid` comes back when
+it no longer is, and one that has become `invalid` is taken out. As for
+the VRPs, **no Route Refresh is sent**.
+
+When the first cache or record is configured, and when the last one
+goes, the outcome of every verified route changes, and they are all
+looked at. So they are when more than 10,000 customer ASes change at
+once.
+
+### Showing the outcome
+
+While a cache or a record under `rpki aspa` is configured, a route's
+detail has the outcome, below the origin validation state:
+
+```
+> show bgp ipv4 10.9.0.0/24
+…
+    RPKI validation state: valid
+    ASPA verification state: invalid
+```
+
+A route that was not verified has `ASPA verification state:
+unverified`. The JSON of the route tables has the key
+`aspa_verification_state` on the routes that were verified and not on
+the others. There is no column for it in `show bgp`;
+`show bgp aspa <valid|invalid|unknown> [ipv4|ipv6]` lists the routes
+with one outcome, as `show bgp` would, and
+`show bgp vrf <name> aspa …` those of a VRF.
+
+A route an inbound policy dropped is not in these listings, as it is
+not in `show bgp`. It is in
+`show bgp neighbor <addr> received-routes`.
 
 ## The session to a cache
 
@@ -470,6 +627,8 @@ TCP-MD5, SSH and TLS transports are not offered.
 | `show rpki aspa customer <as>` | The record of one customer AS, and what each source says. |
 | `show rpki prefix <prefix> [origin-as <as>]` | The VRPs that cover a prefix; with `origin-as`, the state a route from that AS would get and why. |
 | `show rpki as-number <as>` | The VRPs that name an AS. |
+| `show bgp rpki <valid\|invalid\|not-found> [ipv4\|ipv6]` | The routes in one origin validation state ([below](#in-show-bgp)). |
+| `show bgp aspa <valid\|invalid\|unknown> [ipv4\|ipv6]` | The routes whose AS_PATH was verified with one outcome ([above](#showing-the-outcome)). |
 | `show bgp rpki <valid\|invalid\|not-found> [ipv4\|ipv6]` | The routes in one state. IPv4 unicast when no family is named. |
 | `show bgp vrf <name> rpki <state> [ipv4\|ipv6]` | The same inside a VRF. |
 
@@ -641,9 +800,11 @@ whole daemon.
 
 ## Not yet
 
-- AS_PATH verification with the ASPA records
-  (draft-ietf-sidrops-aspa-verification): the records are learned and
-  shown, and no route is checked against them.
+- An invalid AS_PATH that makes a route ineligible without a policy,
+  as the verification draft recommends. `match aspa invalid` with
+  `action deny` does it in the open.
+- AS_PATH verification of a neighbor without an `otc-local-role`, and a
+  setting for a neighbor whose relationship differs by prefix.
 - The origin validation state extended community (RFC 8097), to carry
   the state to iBGP neighbors.
 - RFC 8893's rule for outbound policy: the state of the route as it

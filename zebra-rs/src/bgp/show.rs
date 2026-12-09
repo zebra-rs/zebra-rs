@@ -90,6 +90,10 @@ pub async fn process_vrf_show(vrf: &BgpVrf, msg: DisplayRequest) {
         // routes in one RPKI origin validation state.
         "/show/bgp/rpki" | "/show/bgp/rpki/ipv4" => show_bgp_rpki_ipv4(vrf, args, msg.json),
         "/show/bgp/rpki/ipv6" => show_bgp_rpki_ipv6(vrf, args, msg.json),
+        // `show bgp vrf <name> aspa <state> [ipv4|ipv6]`: this VRF's
+        // routes by the outcome of the ASPA verification.
+        "/show/bgp/aspa" | "/show/bgp/aspa/ipv4" => show_bgp_aspa_ipv4(vrf, args, msg.json),
+        "/show/bgp/aspa/ipv6" => show_bgp_aspa_ipv6(vrf, args, msg.json),
         // `show bgp vrf <name> mup` — the manager strips `vrf <name>`, so
         // the per-VRF task sees `/show/bgp/mup` and renders the MUP routes
         // the global instance mirrored to it (by matching RD).
@@ -661,6 +665,16 @@ struct BgpRouteJson {
     /// on an advertised route.
     #[serde(skip_serializing_if = "Option::is_none")]
     rpki_validation_state: Option<&'static str>,
+    /// What the verification of the route's AS_PATH against the ASPA
+    /// records came to (draft-ietf-sidrops-aspa-verification): `valid`,
+    /// `unknown` or `invalid`. Absent on a route that was not verified.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    aspa_verification_state: Option<&'static str>,
+}
+
+/// The value of [`BgpRouteJson::aspa_verification_state`] for `rib`.
+fn aspa_json(rib: &BgpRib) -> Option<&'static str> {
+    (rib.rpki.aspa != crate::rpki::AspaState::Unverified).then(|| rib.rpki.aspa.as_str())
 }
 
 /// Render the standard / extended / large COMMUNITIES attributes of a
@@ -753,7 +767,8 @@ fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool) -> BgpRouteJson {
         large_community,
         unknown_attributes: show_unknown_attrs(&rib.attr),
         otc_as: rib.attr.otc.map(|o| o.asn),
-        rpki_validation_state: rpki.then(|| rib.rpki.as_str()),
+        rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
+        aspa_verification_state: aspa_json(rib),
     }
 }
 
@@ -1037,7 +1052,7 @@ fn write_bgp_route_line(
     rpki: bool,
 ) -> std::result::Result<(), std::fmt::Error> {
     if rpki {
-        buf.push(rib.rpki.code());
+        buf.push(rib.rpki.origin.code());
     }
     let stale = if rib.stale { "S" } else { " " };
     let valid = "*";
@@ -1110,7 +1125,8 @@ where
                     large_community,
                     unknown_attributes: show_unknown_attrs(&rib.attr),
                     otc_as: rib.attr.otc.map(|o| o.asn),
-                    rpki_validation_state: rpki.then(|| rib.rpki.as_str()),
+                    rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
+                    aspa_verification_state: aspa_json(rib),
                 });
             }
         }
@@ -1970,7 +1986,14 @@ fn write_bgp_entry_detail<V: BgpShowView>(
 
         // RPKI origin validation state (RFC 6811), while `rpki` is in use.
         if bgp.shard().rpki.active() {
-            writeln!(out, "    RPKI validation state: {}", rib.rpki)?;
+            writeln!(out, "    RPKI validation state: {}", rib.rpki.origin)?;
+        }
+        // What the verification of the AS_PATH against the ASPA records
+        // came to, while something feeds the ASPA table. A route that
+        // was not verified says so: a neighbor without `otc-local-role`
+        // is a gap an operator wants to see.
+        if bgp.shard().rpki.aspa_active() {
+            writeln!(out, "    ASPA verification state: {}", rib.rpki.aspa)?;
         }
 
         // Communities (RFC 1997), extended communities (RFC 4360), and
@@ -2250,11 +2273,11 @@ fn show_bgp_ipv6_longer<V: BgpShowView>(
     Ok(out)
 }
 
-/// The Loc-RIB rows of `table` in validation state `state`, in table
+/// The Loc-RIB rows of `table` whose states `keep` picks, in table
 /// format or as a JSON array.
 fn render_rpki_state<P>(
     table: &PrefixMap<P, Vec<BgpRib>>,
-    state: crate::rpki::RpkiState,
+    keep: impl Fn(crate::rpki::Validity) -> bool + Copy,
     json: bool,
     rpki: bool,
 ) -> std::result::Result<String, std::fmt::Error>
@@ -2264,7 +2287,7 @@ where
     let rows = table.iter().flat_map(|(prefix, ribs)| {
         let prefix = prefix.to_string();
         ribs.iter()
-            .filter(move |rib| rib.rpki == state)
+            .filter(move |rib| keep(rib.rpki))
             .map(move |rib| (prefix.clone(), rib))
     });
     if json {
@@ -2302,7 +2325,12 @@ fn show_bgp_rpki_ipv4<V: BgpShowView>(
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     match rpki_state_arg(&mut args) {
-        Ok(state) => render_rpki_state(&bgp.shard().v4.0, state, json, bgp.shard().rpki.active()),
+        Ok(state) => render_rpki_state(
+            &bgp.shard().v4.0,
+            |rpki| rpki.origin == state,
+            json,
+            bgp.shard().rpki.active(),
+        ),
         Err(e) => Ok(e),
     }
 }
@@ -2315,7 +2343,61 @@ fn show_bgp_rpki_ipv6<V: BgpShowView>(
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     match rpki_state_arg(&mut args) {
-        Ok(state) => render_rpki_state(&bgp.shard().v6.0, state, json, bgp.shard().rpki.active()),
+        Ok(state) => render_rpki_state(
+            &bgp.shard().v6.0,
+            |rpki| rpki.origin == state,
+            json,
+            bgp.shard().rpki.active(),
+        ),
+        Err(e) => Ok(e),
+    }
+}
+
+/// The outcome `show bgp aspa <state>` names.
+fn aspa_state_arg(args: &mut Args) -> std::result::Result<crate::rpki::AspaState, String> {
+    let Some(tok) = args.string() else {
+        return Err(String::from(
+            "% Specify an ASPA verification state: valid, unknown or invalid\n",
+        ));
+    };
+    crate::rpki::AspaState::from_keyword(&tok)
+        .ok_or_else(|| format!("% Unknown ASPA verification state: {tok}\n"))
+}
+
+/// `show bgp aspa <valid|unknown|invalid> [ipv4]` — the IPv4 unicast
+/// routes whose AS_PATH the ASPA verification found so
+/// (draft-ietf-sidrops-aspa-verification). A route that was not
+/// verified is in none of the three.
+fn show_bgp_aspa_ipv4<V: BgpShowView>(
+    bgp: &V,
+    mut args: Args,
+    json: bool,
+) -> std::result::Result<String, std::fmt::Error> {
+    match aspa_state_arg(&mut args) {
+        Ok(state) => render_rpki_state(
+            &bgp.shard().v4.0,
+            |rpki| rpki.aspa == state,
+            json,
+            bgp.shard().rpki.active(),
+        ),
+        Err(e) => Ok(e),
+    }
+}
+
+/// `show bgp aspa <valid|unknown|invalid> ipv6` — the IPv6 unicast twin
+/// of [`show_bgp_aspa_ipv4`].
+fn show_bgp_aspa_ipv6<V: BgpShowView>(
+    bgp: &V,
+    mut args: Args,
+    json: bool,
+) -> std::result::Result<String, std::fmt::Error> {
+    match aspa_state_arg(&mut args) {
+        Ok(state) => render_rpki_state(
+            &bgp.shard().v6.0,
+            |rpki| rpki.aspa == state,
+            json,
+            bgp.shard().rpki.active(),
+        ),
         Err(e) => Ok(e),
     }
 }
@@ -2367,7 +2449,8 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
                     large_community,
                     unknown_attributes: show_unknown_attrs(&rib.attr),
                     otc_as: rib.attr.otc.map(|o| o.asn),
-                    rpki_validation_state: rpki.then(|| rib.rpki.as_str()),
+                    rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
+                    aspa_verification_state: aspa_json(rib),
                 });
             }
         }
@@ -2407,7 +2490,7 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
     for (key, value) in routes.iter() {
         for rib in value.iter() {
             if rpki {
-                buf.push(rib.rpki.code());
+                buf.push(rib.rpki.origin.code());
             }
             let stale = if rib.stale { "S" } else { " " };
             let valid = "*";
@@ -7803,7 +7886,7 @@ mod rpki_show_tests {
             None,
             false,
         );
-        rib.rpki = state;
+        rib.rpki.origin = state;
         rib.best_path = true;
         rib
     }
@@ -8015,7 +8098,7 @@ mod rpki_show_tests {
         // computes: there, a row is not-found.
         let mut v = view(false);
         for rows in v.shard.v4.0.values_mut() {
-            rows[0].rpki = RpkiState::NotFound;
+            rows[0].rpki.origin = RpkiState::NotFound;
         }
         for state in ["valid", "invalid"] {
             let out = show_bgp_rpki_ipv4(&v, args(&[state]), false).unwrap();
@@ -9992,6 +10075,12 @@ impl Bgp {
             .set(show_bgp_rpki_ipv4::<Bgp>)
             .path("/show/bgp/rpki/ipv6")
             .set(show_bgp_rpki_ipv6::<Bgp>)
+            .path("/show/bgp/aspa")
+            .set(show_bgp_aspa_ipv4::<Bgp>)
+            .path("/show/bgp/aspa/ipv4")
+            .set(show_bgp_aspa_ipv4::<Bgp>)
+            .path("/show/bgp/aspa/ipv6")
+            .set(show_bgp_aspa_ipv6::<Bgp>)
             .path("/show/bgp/vpnv4")
             .set(show_bgp_vpnv4)
             .path("/show/bgp/vpnv6")
@@ -10041,6 +10130,12 @@ impl Bgp {
             .path("/show/bgp/vrf/rpki/ipv4")
             .set(show_bgp_vrf_not_running)
             .path("/show/bgp/vrf/rpki/ipv6")
+            .set(show_bgp_vrf_not_running)
+            .path("/show/bgp/vrf/aspa")
+            .set(show_bgp_vrf_not_running)
+            .path("/show/bgp/vrf/aspa/ipv4")
+            .set(show_bgp_vrf_not_running)
+            .path("/show/bgp/vrf/aspa/ipv6")
             .set(show_bgp_vrf_not_running)
             .path("/show/bgp/vrf/mup")
             .set(show_bgp_vrf_not_running)
