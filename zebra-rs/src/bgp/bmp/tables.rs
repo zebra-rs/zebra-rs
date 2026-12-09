@@ -8,11 +8,13 @@
 //! and for one table or many ([`walk`]). A route is told from the others
 //! of its family by its [`RouteKey`].
 //!
-//! EVPN and MUP are no families of prefixes, and the shard does not
-//! hold them: their tables and what reads them are in
-//! [`held`](super::held), [`evpn`](super::evpn) and [`mup`](super::mup).
-//! What the two kinds of family share is here: what names a route says
-//! its NLRI ([`RouteName`]), and a walk is at one ([`Position`]).
+//! EVPN, MUP, Flow Specification and BGP Link-State are no families of
+//! prefixes, and the shard does not hold them: their tables and what
+//! reads them are in [`held`](super::held), [`evpn`](super::evpn),
+//! [`mup`](super::mup), [`flowspec`](super::flowspec) and
+//! [`link_state`](super::link_state). What the two kinds of family
+//! share is here: what names a route says its NLRI ([`RouteName`]), and
+//! a walk is at one ([`Position`]).
 //!
 //! The tables note what changes in them themselves
 //! ([`BestJournal`](crate::bgp::route::BestJournal),
@@ -24,7 +26,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
-use bgp_packet::RouteDistinguisher;
+use bgp_packet::{BgpLsNlri, FlowspecNlri, RouteDistinguisher};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use prefix_trie::Prefix;
 
@@ -38,7 +40,8 @@ use super::evpn::EvpnKey;
 use super::mup::MupKey;
 
 /// What tells a route from the others of its family, whatever the
-/// family is: a [`RouteKey`], an [`EvpnKey`] or a [`MupKey`].
+/// family is: a [`RouteKey`], an [`EvpnKey`], a [`MupKey`], or — a Flow
+/// Specification, a Link-State object — the NLRI itself.
 pub trait RouteName: Clone + Into<Position> {
     /// The NLRI the route of `family` is reported with: as `row` has
     /// it, or — `None` — as a route that is withdrawn.
@@ -54,6 +57,10 @@ pub enum Position {
     Evpn(EvpnKey),
     /// In MUP, of either family.
     Mup(MupKey),
+    /// In Flow Specification, of either family.
+    Flowspec(FlowspecNlri),
+    /// In BGP Link-State.
+    LinkState(BgpLsNlri),
 }
 
 impl Position {
@@ -61,7 +68,7 @@ impl Position {
     pub fn prefix(&self) -> Option<RouteKey> {
         match self {
             Position::Prefix(key) => Some(*key),
-            Position::Evpn(_) | Position::Mup(_) => None,
+            _ => None,
         }
     }
 
@@ -69,7 +76,7 @@ impl Position {
     pub fn evpn(&self) -> Option<&EvpnKey> {
         match self {
             Position::Evpn(key) => Some(key),
-            Position::Prefix(_) | Position::Mup(_) => None,
+            _ => None,
         }
     }
 
@@ -77,7 +84,23 @@ impl Position {
     pub fn mup(&self) -> Option<&MupKey> {
         match self {
             Position::Mup(key) => Some(key),
-            Position::Prefix(_) | Position::Evpn(_) => None,
+            _ => None,
+        }
+    }
+
+    /// The place in Flow Specification.
+    pub fn flowspec(&self) -> Option<&FlowspecNlri> {
+        match self {
+            Position::Flowspec(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    /// The place in BGP Link-State.
+    pub fn link_state(&self) -> Option<&BgpLsNlri> {
+        match self {
+            Position::LinkState(key) => Some(key),
+            _ => None,
         }
     }
 }
@@ -97,6 +120,18 @@ impl From<EvpnKey> for Position {
 impl From<MupKey> for Position {
     fn from(key: MupKey) -> Self {
         Position::Mup(key)
+    }
+}
+
+impl From<FlowspecNlri> for Position {
+    fn from(key: FlowspecNlri) -> Self {
+        Position::Flowspec(key)
+    }
+}
+
+impl From<BgpLsNlri> for Position {
+    fn from(key: BgpLsNlri) -> Self {
+        Position::LinkState(key)
     }
 }
 
@@ -234,8 +269,8 @@ impl TableKey for Ipv6Net {
     }
 }
 
-/// The Loc-RIB's tables of `family` in `shard`. `None` for EVPN, which
-/// the shard does not hold.
+/// The Loc-RIB's tables of `family` in `shard`. `None` for a family the
+/// shard does not hold.
 pub fn ribs(shard: &BgpShard, family: BmpFamily) -> Option<Ribs<'_>> {
     Some(match family {
         BmpFamily::Ipv4 => ByAfi::V4(TableSet::One(&shard.v4)),
@@ -244,12 +279,17 @@ pub fn ribs(shard: &BgpShard, family: BmpFamily) -> Option<Ribs<'_>> {
         BmpFamily::LabelV6 => ByAfi::V6(TableSet::One(&shard.v6lu)),
         BmpFamily::VpnV4 => ByAfi::V4(TableSet::PerRd(&shard.v4vpn)),
         BmpFamily::VpnV6 => ByAfi::V6(TableSet::PerRd(&shard.v6vpn)),
-        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => return None,
+        BmpFamily::Evpn
+        | BmpFamily::MupV4
+        | BmpFamily::MupV6
+        | BmpFamily::FlowspecV4
+        | BmpFamily::FlowspecV6
+        | BmpFamily::LinkState => return None,
     })
 }
 
 /// The tables of `family` in `held`, what the shard keeps of a
-/// neighbor's Adj-RIB-In. `None` for EVPN, which is kept on the peer.
+/// neighbor's Adj-RIB-In. `None` for a family that is kept on the peer.
 pub fn adj_in(held: &ShardAdjIn, family: BmpFamily) -> Option<AdjIns<'_>> {
     Some(match family {
         BmpFamily::Ipv4 => ByAfi::V4(TableSet::One(&held.v4)),
@@ -258,7 +298,12 @@ pub fn adj_in(held: &ShardAdjIn, family: BmpFamily) -> Option<AdjIns<'_>> {
         BmpFamily::LabelV6 => ByAfi::V6(TableSet::One(&held.v6lu)),
         BmpFamily::VpnV4 => ByAfi::V4(TableSet::PerRd(&held.v4vpn)),
         BmpFamily::VpnV6 => ByAfi::V6(TableSet::PerRd(&held.v6vpn)),
-        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => return None,
+        BmpFamily::Evpn
+        | BmpFamily::MupV4
+        | BmpFamily::MupV6
+        | BmpFamily::FlowspecV4
+        | BmpFamily::FlowspecV6
+        | BmpFamily::LinkState => return None,
     })
 }
 
@@ -379,7 +424,12 @@ pub fn selected_changes(
             }
         }
         // Not the shard's ([`held`](super::held)).
-        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => {}
+        BmpFamily::Evpn
+        | BmpFamily::MupV4
+        | BmpFamily::MupV6
+        | BmpFamily::FlowspecV4
+        | BmpFamily::FlowspecV6
+        | BmpFamily::LinkState => {}
     }
 }
 
@@ -433,7 +483,12 @@ pub fn candidate_changes(
                 }
             }
         }
-        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => {}
+        BmpFamily::Evpn
+        | BmpFamily::MupV4
+        | BmpFamily::MupV6
+        | BmpFamily::FlowspecV4
+        | BmpFamily::FlowspecV6
+        | BmpFamily::LinkState => {}
     }
 }
 
@@ -451,7 +506,12 @@ pub fn watch(shard: &mut BgpShard, family: BmpFamily, selected: bool, candidates
         BmpFamily::LabelV6 => set(&mut shard.v6lu, selected, candidates),
         BmpFamily::VpnV4 => shard.bmp_vpn4.set(&mut shard.v4vpn, selected, candidates),
         BmpFamily::VpnV6 => shard.bmp_vpn6.set(&mut shard.v6vpn, selected, candidates),
-        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => {}
+        BmpFamily::Evpn
+        | BmpFamily::MupV4
+        | BmpFamily::MupV6
+        | BmpFamily::FlowspecV4
+        | BmpFamily::FlowspecV6
+        | BmpFamily::LinkState => {}
     }
 }
 

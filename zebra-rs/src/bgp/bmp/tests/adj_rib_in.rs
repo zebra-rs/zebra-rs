@@ -188,7 +188,14 @@ impl Router {
 /// key as `show bgp evpn` writes it, then what else its NLRI says
 /// ([`evpn_said`]), then `via <next hop> path=…`. A MUP route is as `show
 /// bgp mup` writes it ([`mup_said`]), then `afi=` and the address family
-/// its UPDATE is of — 1 or 2 — and its End-of-RIB `eor mup afi=…`. With `add_path` the
+/// its UPDATE is of — 1 or 2 — and its End-of-RIB `eor mup afi=…`. A
+/// flow specification is its components as `show bgp flowspec` writes
+/// them, then `afi=`, and no next hop: `+dst 10.9.0.0/24,dport =80 afi=1
+/// path=…`, its End-of-RIB `eor flowspec afi=…`. A Link-State object is
+/// as `show bgp link-state` writes it, then `via <next hop> path=…` and,
+/// when the path has a BGP-LS Attribute, ` ls=` with each of its TLVs as
+/// `<type>:<value in hex>`; its End-of-RIB is `eor link-state`. With
+/// `add_path` the
 /// UPDATE is read as a station reads that of a neighbor that sends path
 /// identifiers, and each prefix is followed by `#<identifier>`.
 pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
@@ -301,6 +308,52 @@ pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
                     mup_said(&updates[0], add_path),
                     u16::from(*afi)
                 )
+            }
+            (Some(MpUnreachAttr::Flowspec { afi, withdraws }), _) => match &withdraws[..] {
+                [] => format!("eor flowspec afi={}", u16::from(*afi)),
+                [flow] => format!(
+                    "-{} afi={}",
+                    named(flow.to_string(), flow.id),
+                    u16::from(*afi)
+                ),
+                _ => panic!("one route in an UPDATE"),
+            },
+            (_, Some(MpReachAttr::Flowspec { afi, updates })) => {
+                assert_eq!(updates.len(), 1, "one route in an UPDATE");
+                let flow = &updates[0];
+                format!(
+                    "+{} afi={} path={path}",
+                    named(flow.to_string(), flow.id),
+                    u16::from(*afi)
+                )
+            }
+            (Some(MpUnreachAttr::LinkState { withdraws }), _) => match &withdraws[..] {
+                [] => "eor link-state".to_string(),
+                [object] => format!("-{object}"),
+                _ => panic!("one route in an UPDATE"),
+            },
+            (_, Some(MpReachAttr::LinkState { nhop, updates })) => {
+                assert_eq!(updates.len(), 1, "one route in an UPDATE");
+                let said: Vec<String> = update
+                    .bgp_attr
+                    .as_ref()
+                    .and_then(|attr| attr.bgp_ls.as_ref())
+                    .map(|attr| {
+                        attr.tlvs
+                            .iter()
+                            .map(|tlv| {
+                                let value: String =
+                                    tlv.value.iter().map(|b| format!("{b:02x}")).collect();
+                                format!("{}:{value}", tlv.typ)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let ls = match said.is_empty() {
+                    true => String::new(),
+                    false => format!(" ls={}", said.join(",")),
+                };
+                format!("+{} via {nhop} path={path}{ls}", updates[0])
             }
             (_, Some(MpReachAttr::Vpnv4(reach))) => {
                 // RFC 4364 §4.3.2: the next hop's own distinguisher.

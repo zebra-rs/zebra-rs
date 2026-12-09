@@ -1,22 +1,27 @@
 //! The tables the BGP task holds itself, beside the shard.
 //!
 //! The shard holds the tables of the families of prefixes, and notes
-//! what changes in them. Those of EVPN and of MUP are the BGP task's
-//! own: the Loc-RIB's in `LocalRib`, a neighbor's Adj-RIB-In on the
-//! peer. Each family has one table per route distinguisher, keyed by
+//! what changes in them. Those of EVPN, of MUP, of Flow Specification
+//! and of BGP Link-State are the BGP task's own: the Loc-RIB's in
+//! `LocalRib`, a neighbor's Adj-RIB-In on the peer. They are keyed by
 //! what the family tells a route by — which is no prefix — and none
-//! notes what changes in it. What the two families share of how they
-//! are reported is here:
+//! notes what changes in it. EVPN and MUP have one table per route
+//! distinguisher; a Flow Specification and a Link-State object have no
+//! distinguisher, and each of those families is one table. What the
+//! families share of how they are reported is here:
 //!
-//! * the name of a route, [`RdKey`]: its distinguisher and its key;
+//! * the name of a route under a distinguisher, [`RdKey`];
 //! * [`Journal`], which `LocalRib` keeps and writes where it writes the
 //!   tables, for there is nowhere else the change is noted;
 //! * [`Held`], the tables as a dump and a Statistics Report are handed
 //!   them;
-//! * [`walk`], the dump's way through the tables of a family.
+//! * [`walk`], the dump's way through the tables of a family that has
+//!   one per distinguisher, and [`walk_one`], through the one table of
+//!   a family that has none.
 //!
 //! What a route of each family says, and how its NLRI is put together,
-//! is in [`evpn`](super::evpn) and [`mup`](super::mup).
+//! is in [`evpn`](super::evpn), [`mup`](super::mup),
+//! [`flowspec`](super::flowspec) and [`link_state`](super::link_state).
 
 use std::collections::BTreeMap;
 use std::ops::Bound;
@@ -25,7 +30,9 @@ use bgp_packet::RouteDistinguisher;
 
 use crate::bgp::adj_rib::MainAdjIn;
 use crate::bgp::peer_map::PeerMap;
-use crate::bgp::route::{BestJournal, LocalRib, PathJournal};
+use crate::bgp::route::{
+    BestJournal, BgpRib, LocalRib, PathJournal, same_candidate, same_selected,
+};
 
 /// What tells a route of such a family from the others: its route
 /// distinguisher, and the key the family has for it. Also a place in a
@@ -85,6 +92,64 @@ impl<K> Journal<K> {
     /// Whether there is nothing to tell.
     pub fn is_empty(&self) -> bool {
         self.selected.is_empty() && self.candidates.is_empty()
+    }
+}
+
+/// How a table whose rows say nothing of a route beside their
+/// attributes — a Flow Specification's, a Link-State object's — is
+/// noted where it is written. An EVPN row and a MUP row say more, and
+/// `LocalRib` compares those itself.
+impl<K: Ord + Clone> Journal<K> {
+    /// Before a write that may change the selected path of `key`: that
+    /// path as `selected` has it, if the selected paths are followed —
+    /// `None` when they are not.
+    pub fn selected_before(
+        &self,
+        selected: &BTreeMap<K, BgpRib>,
+        key: &K,
+    ) -> Option<Option<BgpRib>> {
+        self.selected
+            .is_enabled()
+            .then(|| selected.get(key).cloned())
+    }
+
+    /// The write is done: note `key` unless its selected path says what
+    /// `was` said ([`Self::selected_before`]).
+    pub fn selected_now(
+        &mut self,
+        selected: &BTreeMap<K, BgpRib>,
+        key: &K,
+        was: Option<Option<BgpRib>>,
+    ) {
+        let Some(was) = was else {
+            return;
+        };
+        let same = match (&was, selected.get(key)) {
+            (None, None) => true,
+            (Some(was), Some(now)) => same_selected(was, now),
+            _ => false,
+        };
+        if !same {
+            self.selected.record(key.clone());
+        }
+    }
+
+    /// The candidate path `new` was put in for `key`, in place of
+    /// `replaced`. Noted unless it says what the one it replaced said.
+    pub fn candidate_put(&mut self, key: &K, replaced: &[BgpRib], new: &BgpRib) {
+        if !matches!(replaced, [old] if same_candidate(old, new)) {
+            self.candidates
+                .record(key.clone(), new.ident, new.remote_id);
+        }
+    }
+
+    /// The candidate path of `key` that the neighbor `ident` sent as
+    /// `id` was taken out, if `removed` is not empty: a path that was
+    /// not there is not noted as gone.
+    pub fn candidate_gone(&mut self, key: &K, removed: &[BgpRib], ident: usize, id: u32) {
+        if !removed.is_empty() {
+            self.candidates.record(key.clone(), ident, id);
+        }
     }
 }
 
@@ -150,6 +215,28 @@ pub fn walk<'a, P: Ord + Clone + 'a, T, R>(
         }
     }
     (rows, true)
+}
+
+/// [`walk`] for a family that has one table and no distinguisher: up to
+/// `max` routes of `table` that follow `after`, each under its key with
+/// what the table keeps for it, and whether the table ends with them.
+pub fn walk_one<'a, K: Ord + Clone, R>(
+    table: &'a BTreeMap<K, R>,
+    after: Option<&K>,
+    max: usize,
+) -> (Vec<(K, &'a R)>, bool) {
+    let start = match after {
+        Some(key) => Bound::Excluded(key),
+        None => Bound::Unbounded,
+    };
+    let mut left = table.range::<K, _>((start, Bound::Unbounded));
+    let rows: Vec<(K, &R)> = left
+        .by_ref()
+        .take(max)
+        .map(|(key, row)| (key.clone(), row))
+        .collect();
+    let done = left.next().is_none();
+    (rows, done)
 }
 
 #[cfg(test)]

@@ -49,7 +49,9 @@ pub mod adj_rib_in;
 pub mod config;
 pub mod event;
 pub mod evpn;
+pub mod flowspec;
 pub mod held;
+pub mod link_state;
 pub mod loc_rib;
 pub mod mup;
 pub mod open_log;
@@ -67,6 +69,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+use bgp_packet::{BgpLsNlri, FlowspecNlri};
 use ipnet::Ipv4Net;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -101,9 +104,9 @@ use target::{DumpJob, TargetHandle};
 const DUMP_PARK: Duration = Duration::from_millis(20);
 
 /// The tables of an instance a dump walks and a Statistics Report
-/// counts: the ones its shard holds, and the EVPN and MUP ones, which
-/// the BGP task holds beside it. A shard alone stands for an instance
-/// without those.
+/// counts: the ones its shard holds, and those of EVPN, MUP, Flow
+/// Specification and BGP Link-State, which the BGP task holds beside
+/// it. A shard alone stands for an instance without those.
 #[derive(Clone, Copy)]
 pub struct Ribs<'a> {
     pub shard: &'a BgpShard,
@@ -482,7 +485,7 @@ impl Bmp {
     ///
     /// `shard` holds the tables of the families of prefixes, and the log
     /// of what the neighbors send, of every family; `local_rib` the
-    /// EVPN and the MUP tables.
+    /// tables of the other families.
     pub fn watch_ribs(&self, shard: &mut BgpShard, local_rib: &mut LocalRib) {
         let shown = |family, view| self.targets.values().any(|t| t.config.shows(family, view));
         for family in BmpFamily::ALL {
@@ -495,7 +498,16 @@ impl Bmp {
                 BmpFamily::MupV4 | BmpFamily::MupV6 => {
                     local_rib.bmp_mup.of(family).watch(loc_rib, candidates)
                 }
-                _ => tables::watch(shard, family, loc_rib, candidates),
+                BmpFamily::FlowspecV4 | BmpFamily::FlowspecV6 => {
+                    local_rib.bmp_flowspec.of(family).watch(loc_rib, candidates)
+                }
+                BmpFamily::LinkState => local_rib.bmp_link_state.watch(loc_rib, candidates),
+                BmpFamily::Ipv4
+                | BmpFamily::Ipv6
+                | BmpFamily::LabelV4
+                | BmpFamily::LabelV6
+                | BmpFamily::VpnV4
+                | BmpFamily::VpnV6 => tables::watch(shard, family, loc_rib, candidates),
             }
             shard
                 .bmp_received
@@ -700,15 +712,16 @@ impl Bmp {
     /// Once per turn of the BGP task's loop: tell the targets what the
     /// turn changed in the RIBs they are shown. `shard` holds the tables
     /// — at N>1 main's mirror of the pool's IPv4 table, which is as good
-    /// — but for the EVPN and the MUP ones, which
+    /// — but for the ones the BGP task holds itself, which
     /// [`Self::held_upkeep`] is given after this.
     pub fn upkeep(&mut self, shard: &mut BgpShard, identity: Option<LocRibIdentity>) {
         self.adj_rib_in_upkeep(shard);
         self.loc_rib_upkeep(shard, identity);
     }
 
-    /// [`Self::upkeep`] for the EVPN and the MUP tables, which
-    /// `local_rib` holds: for each family, what the turn changed in
+    /// [`Self::upkeep`] for the tables `local_rib` holds — of EVPN, of
+    /// MUP, of Flow Specification and of BGP Link-State: for each
+    /// family, what the turn changed in
     /// what policy left of the neighbors' routes, then in the Loc-RIB.
     /// What the neighbors sent is in the log the families share, and
     /// [`Self::upkeep`] has told it. Run after that: it is what
@@ -720,7 +733,11 @@ impl Bmp {
     /// what changed is in the tables, where the dump of the next
     /// session finds it.
     pub fn held_upkeep(&mut self, local_rib: &mut LocalRib) {
-        if local_rib.bmp_evpn.is_empty() && local_rib.bmp_mup.is_empty() {
+        if local_rib.bmp_evpn.is_empty()
+            && local_rib.bmp_mup.is_empty()
+            && local_rib.bmp_flowspec.is_empty()
+            && local_rib.bmp_link_state.is_empty()
+        {
             return;
         }
         let evpn = (
@@ -731,6 +748,14 @@ impl Bmp {
             let journal = local_rib.bmp_mup.of(family);
             (family, journal.candidates.take(), journal.selected.take())
         });
+        let flows = [BmpFamily::FlowspecV4, BmpFamily::FlowspecV6].map(|family| {
+            let journal = local_rib.bmp_flowspec.of(family);
+            (family, journal.candidates.take(), journal.selected.take())
+        });
+        let objects = (
+            local_rib.bmp_link_state.candidates.take(),
+            local_rib.bmp_link_state.selected.take(),
+        );
         let local_rib = &*local_rib;
 
         self.held_changes(
@@ -747,6 +772,22 @@ impl Bmp {
                 |key| local_rib.mup.get(&key.rd)?.selected.get(&key.prefix),
             );
         }
+        for (family, paths, routes) in flows {
+            let table = flowspec::table(local_rib, family);
+            self.held_changes(
+                family,
+                (paths, routes),
+                |key: &FlowspecNlri| Some(&table.cands.get(key)?[..]),
+                |key| flowspec::selected(table, key),
+            );
+        }
+        let table = &local_rib.bgp_ls;
+        self.held_changes(
+            BmpFamily::LinkState,
+            objects,
+            |key: &BgpLsNlri| Some(&table.cands.get(key)?[..]),
+            |key| table.selected.get(key),
+        );
     }
 
     /// Tell the targets the candidate paths and the routes of `family`
@@ -1022,6 +1063,20 @@ impl Bmp {
                                     rows.into_iter().map(|(key, rows)| (key, rows.as_slice()));
                                 target.dump_received(name, rib, family, rows, done);
                             }
+                            (BmpFamily::FlowspecV4 | BmpFamily::FlowspecV6, Some(adj_in)) => {
+                                let table = flowspec::received(adj_in, family);
+                                let (rows, done) = held::walk_one(table, at.flowspec, room);
+                                let rows =
+                                    rows.into_iter().map(|(key, rows)| (key, rows.as_slice()));
+                                target.dump_received(name, rib, family, rows, done);
+                            }
+                            (BmpFamily::LinkState, Some(adj_in)) => {
+                                let (rows, done) =
+                                    held::walk_one(&adj_in.bgp_ls.0, at.link_state, room);
+                                let rows =
+                                    rows.into_iter().map(|(key, rows)| (key, rows.as_slice()));
+                                target.dump_received(name, rib, family, rows, done);
+                            }
                             _ => match shard
                                 .adj_in(ident)
                                 .and_then(|in_shard| tables::adj_in(in_shard, family))
@@ -1043,6 +1098,20 @@ impl Bmp {
                                     let tables = &held.local_rib.mup;
                                     let (rows, done) =
                                         mup::candidates_after(tables, family, at.mup, room);
+                                    let rows = rows.into_iter();
+                                    target.dump_accepted(name, family, rows, done, room, epoch_of);
+                                }
+                                (BmpFamily::FlowspecV4 | BmpFamily::FlowspecV6, Some(held)) => {
+                                    let table = flowspec::table(held.local_rib, family);
+                                    let (rows, done) =
+                                        held::walk_one(&table.cands, at.flowspec, room);
+                                    let rows = rows.into_iter();
+                                    target.dump_accepted(name, family, rows, done, room, epoch_of);
+                                }
+                                (BmpFamily::LinkState, Some(held)) => {
+                                    let table = &held.local_rib.bgp_ls;
+                                    let (rows, done) =
+                                        held::walk_one(&table.cands, at.link_state, room);
                                     let rows = rows.into_iter();
                                     target.dump_accepted(name, family, rows, done, room, epoch_of);
                                 }
@@ -1071,6 +1140,18 @@ impl Bmp {
                                     let tables = &held.local_rib.mup;
                                     let (rows, done) =
                                         mup::selected_after(tables, family, at.mup, room);
+                                    target.dump_rows(name, family, rows.into_iter(), done);
+                                }
+                                (BmpFamily::FlowspecV4 | BmpFamily::FlowspecV6, Some(held)) => {
+                                    let table = flowspec::table(held.local_rib, family);
+                                    let (rows, done) =
+                                        flowspec::selected_after(table, at.flowspec, room);
+                                    target.dump_rows(name, family, rows.into_iter(), done);
+                                }
+                                (BmpFamily::LinkState, Some(held)) => {
+                                    let table = &held.local_rib.bgp_ls;
+                                    let (rows, done) =
+                                        held::walk_one(&table.selected, at.link_state, room);
                                     target.dump_rows(name, family, rows.into_iter(), done);
                                 }
                                 (_, Some(held)) => {
@@ -1148,13 +1229,16 @@ pub struct Gathered {
 
 /// Where a dump is in the tables of `family` on the session of the
 /// target `name`: the route to go on after — in a family of prefixes, in
-/// EVPN or in MUP — and the routes there is room for.
+/// EVPN, in MUP, in Flow Specification or in BGP Link-State — and the
+/// routes there is room for.
 struct Walk<'a> {
     name: &'a str,
     family: BmpFamily,
     after: Option<RouteKey>,
     evpn: Option<&'a EvpnKey>,
     mup: Option<&'a MupKey>,
+    flowspec: Option<&'a FlowspecNlri>,
+    link_state: Option<&'a BgpLsNlri>,
     room: usize,
 }
 
@@ -1166,6 +1250,8 @@ impl<'a> Walk<'a> {
             after: after.as_ref().and_then(Position::prefix),
             evpn: after.as_ref().and_then(Position::evpn),
             mup: after.as_ref().and_then(Position::mup),
+            flowspec: after.as_ref().and_then(Position::flowspec),
+            link_state: after.as_ref().and_then(Position::link_state),
             room,
         }
     }

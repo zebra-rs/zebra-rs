@@ -843,9 +843,34 @@ async fn a_vrf_announces_no_mup() {
     .await;
 }
 
+/// Nor flow specifications: a VRF's neighbors do not carry the family,
+/// and its task holds no table of them.
+#[tokio::test]
+async fn a_vrf_announces_no_flow_specification() {
+    a_vrf_announces_nothing_of(BmpFamily::FlowspecV4, |_, local_rib| {
+        local_rib.bmp_flowspec.v4.selected.is_enabled()
+    })
+    .await;
+    a_vrf_announces_nothing_of(BmpFamily::FlowspecV6, |_, local_rib| {
+        local_rib.bmp_flowspec.v6.selected.is_enabled()
+    })
+    .await;
+}
+
+/// Nor Link-State objects: the topology IS-IS hands over is the
+/// router's, and so is the table it is kept in.
+#[tokio::test]
+async fn a_vrf_announces_no_link_state() {
+    a_vrf_announces_nothing_of(BmpFamily::LinkState, |_, local_rib| {
+        local_rib.bmp_link_state.selected.is_enabled()
+    })
+    .await;
+}
+
 /// `family` is one a VRF has no table of; `noting` says whether an
-/// instance's tables of it — in its shard, or beside it for EVPN and
-/// MUP — note the selected paths that change.
+/// instance's tables of it — in its shard, or beside it for the
+/// families the BGP task holds itself — note the selected paths that
+/// change.
 async fn a_vrf_announces_nothing_of(family: BmpFamily, noting: fn(&BgpShard, &LocalRib) -> bool) {
     let station = Station::new().await;
     let mut router = Router::new();
@@ -900,6 +925,8 @@ async fn a_vrf_announces_nothing_of(family: BmpFamily, noting: fn(&BgpShard, &Lo
     let closed = match family {
         BmpFamily::MupV4 => "loc-rib global loc eor mup afi=1".to_string(),
         BmpFamily::MupV6 => "loc-rib global loc eor mup afi=2".to_string(),
+        BmpFamily::FlowspecV4 => "loc-rib global loc eor flowspec afi=1".to_string(),
+        BmpFamily::FlowspecV6 => "loc-rib global loc eor flowspec afi=2".to_string(),
         _ => format!("loc-rib global loc eor {}", family.as_str()),
     };
     assert_eq!(

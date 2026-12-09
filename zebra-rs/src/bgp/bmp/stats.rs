@@ -32,7 +32,7 @@ use crate::bgp::route::BgpRib;
 
 use super::Ribs;
 use super::config::BmpFamily;
-use super::{evpn, mup, tables};
+use super::{evpn, flowspec, mup, tables};
 
 /// The families a neighbor's Adj-RIB-In has a table for, in the order a
 /// report lists them.
@@ -168,7 +168,16 @@ pub fn loc_rib<'a>(ribs: impl Into<Ribs<'a>>, families: &[BmpFamily]) -> Vec<Sta
                 BmpFamily::MupV4 | BmpFamily::MupV6 => {
                     held.map_or(0, |held| mup::selected(held.local_rib, *family))
                 }
-                _ => tables::selected(shard, *family),
+                BmpFamily::FlowspecV4 | BmpFamily::FlowspecV6 => held.map_or(0, |held| {
+                    flowspec::selected_count(flowspec::table(held.local_rib, *family))
+                }),
+                BmpFamily::LinkState => held.map_or(0, |held| held.local_rib.bgp_ls.selected.len()),
+                BmpFamily::Ipv4
+                | BmpFamily::Ipv6
+                | BmpFamily::LabelV4
+                | BmpFamily::LabelV6
+                | BmpFamily::VpnV4
+                | BmpFamily::VpnV6 => tables::selected(shard, *family),
             };
             Stat::LocRibFamily {
                 afi: afi_safi.afi.into(),

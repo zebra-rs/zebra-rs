@@ -20,8 +20,8 @@ use ipnet::IpNet;
 use tokio::sync::mpsc;
 
 use bgp_packet::{
-    AfiSafi, BgpAttr, EvpnPrefix, EvpnRoute, Label, MupPrefix, MupRoute, NotificationPacket,
-    RouteDistinguisher,
+    AfiSafi, BgpAttr, BgpLsNlri, EvpnPrefix, EvpnRoute, FlowspecNlri, Label, MupPrefix, MupRoute,
+    NotificationPacket, RouteDistinguisher,
 };
 
 use crate::bgp::peer::{self, Peer};
@@ -58,7 +58,8 @@ impl BmpInstance {
     /// ones, nor of the VPN ones, nor of EVPN: its neighbors do not
     /// carry them, and nothing puts a route in. Nor of MUP: what the
     /// task of a VRF holds of it is a copy of the routes the VRF
-    /// imports, which are the default instance's.
+    /// imports, which are the default instance's. Nor of Flow
+    /// Specification or Link-State, which a VRF has nothing of.
     pub fn holds(self, family: BmpFamily) -> bool {
         self.is_default() || matches!(family, BmpFamily::Ipv4 | BmpFamily::Ipv6)
     }
@@ -225,6 +226,14 @@ pub enum BmpNlri {
     /// route that is withdrawn, what is no part of its key is zero
     /// ([`mup::withdrawn`](super::mup::withdrawn)).
     Mup(MupRoute),
+    /// A flow specification (RFC 8955 §4), of either family: its
+    /// components, which are all it says, announced or withdrawn.
+    /// Without a path identifier, as the others
+    /// ([`flowspec::named`](super::flowspec::named)).
+    Flowspec(FlowspecNlri),
+    /// A Link-State object (RFC 9552 §5.2): the node, link or prefix
+    /// its NLRI describes, which is all the NLRI says.
+    LinkState(BgpLsNlri),
 }
 
 impl std::fmt::Display for BmpNlri {
@@ -249,6 +258,8 @@ impl std::fmt::Display for BmpNlri {
                 let said = route.st1_fields();
                 f.write_str(&mup_prefix_display(&rd, &prefix, said.as_ref()))
             }
+            BmpNlri::Flowspec(flow) => write!(f, "{flow}"),
+            BmpNlri::LinkState(object) => write!(f, "{object}"),
         }
     }
 }
@@ -261,6 +272,8 @@ impl BmpNlri {
             BmpNlri::Prefix { rd, prefix, label } => (*rd, *prefix, *label),
             BmpNlri::Evpn(_) => panic!("an EVPN route has no prefix"),
             BmpNlri::Mup(_) => panic!("a MUP route is no prefix"),
+            BmpNlri::Flowspec(_) => panic!("a flow specification is no prefix"),
+            BmpNlri::LinkState(_) => panic!("a Link-State object is no prefix"),
         }
     }
 

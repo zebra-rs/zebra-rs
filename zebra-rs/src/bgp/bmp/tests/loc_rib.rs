@@ -848,7 +848,7 @@ mod instance {
         // A family the Loc-RIB of which cannot be monitored is refused.
         let callback = bgp.callbacks["/router/bgp/bmp/target/afi-safi/loc-rib"];
         let args = crate::config::Args(
-            ["c1", "flowspec-ipv4"]
+            ["c1", "rtcv4"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect::<std::collections::VecDeque<_>>(),

@@ -45,10 +45,16 @@ pub enum BmpFamily {
     /// IPv6 MUP. The two are configured under one name, `mup`, as they
     /// are for a neighbor ([`Self::named_with`]).
     MupV6,
+    /// IPv4 Flow Specification (RFC 8955).
+    FlowspecV4,
+    /// IPv6 Flow Specification (RFC 8956).
+    FlowspecV6,
+    /// BGP Link-State (RFC 9552).
+    LinkState,
 }
 
 impl BmpFamily {
-    pub const ALL: [BmpFamily; 9] = [
+    pub const ALL: [BmpFamily; 12] = [
         BmpFamily::Ipv4,
         BmpFamily::Ipv6,
         BmpFamily::LabelV4,
@@ -58,6 +64,9 @@ impl BmpFamily {
         BmpFamily::Evpn,
         BmpFamily::MupV4,
         BmpFamily::MupV6,
+        BmpFamily::FlowspecV4,
+        BmpFamily::FlowspecV6,
+        BmpFamily::LinkState,
     ];
 
     pub fn from_afi_safi(afi_safi: AfiSafi) -> Option<Self> {
@@ -77,6 +86,9 @@ impl BmpFamily {
             BmpFamily::Evpn => AfiSafi::new(Afi::L2vpn, Safi::Evpn),
             BmpFamily::MupV4 => AfiSafi::new(Afi::Ip, Safi::Mup),
             BmpFamily::MupV6 => AfiSafi::new(Afi::Ip6, Safi::Mup),
+            BmpFamily::FlowspecV4 => AfiSafi::new(Afi::Ip, Safi::Flowspec),
+            BmpFamily::FlowspecV6 => AfiSafi::new(Afi::Ip6, Safi::Flowspec),
+            BmpFamily::LinkState => AfiSafi::new(Afi::LinkState, Safi::LinkState),
         }
     }
 
@@ -93,6 +105,9 @@ impl BmpFamily {
             BmpFamily::VpnV6 => &[BmpFamily::VpnV6],
             BmpFamily::Evpn => &[BmpFamily::Evpn],
             BmpFamily::MupV4 | BmpFamily::MupV6 => &[BmpFamily::MupV4, BmpFamily::MupV6],
+            BmpFamily::FlowspecV4 => &[BmpFamily::FlowspecV4],
+            BmpFamily::FlowspecV6 => &[BmpFamily::FlowspecV6],
+            BmpFamily::LinkState => &[BmpFamily::LinkState],
         }
     }
 
@@ -107,13 +122,16 @@ impl BmpFamily {
             BmpFamily::VpnV6 => "vpnv6",
             BmpFamily::Evpn => "evpn",
             BmpFamily::MupV4 | BmpFamily::MupV6 => "mup",
+            BmpFamily::FlowspecV4 => "flowspec-ipv4",
+            BmpFamily::FlowspecV6 => "flowspec-ipv6",
+            BmpFamily::LinkState => "link-state",
         }
     }
 
     /// Whether a route of the family has a label in front of its prefix
     /// (RFC 8277): labeled unicast, and VPN. Not EVPN: where a route of
     /// it has labels they are fields of its own NLRI (RFC 7432 §7). Not
-    /// MUP, which has none.
+    /// MUP, Flow Specification or Link-State, which have none.
     pub fn is_labeled(self) -> bool {
         matches!(
             self,
@@ -606,7 +624,18 @@ mod tests {
             target_family(&mut args).map(|(_, families)| families)
         };
         let names = [
-            "ipv4", "ipv6", "label-v4", "label-v6", "vpnv4", "vpnv6", "evpn", "mup", "mup",
+            "ipv4",
+            "ipv6",
+            "label-v4",
+            "label-v6",
+            "vpnv4",
+            "vpnv6",
+            "evpn",
+            "mup",
+            "mup",
+            "flowspec-ipv4",
+            "flowspec-ipv6",
+            "link-state",
         ];
         assert_eq!(names.len(), BmpFamily::ALL.len());
         for (name, family) in names.into_iter().zip(BmpFamily::ALL) {
@@ -629,7 +658,11 @@ mod tests {
             named("mup"),
             Some(&[BmpFamily::MupV4, BmpFamily::MupV6][..])
         );
-        assert_eq!(named("flowspec-ipv4"), None);
+        // Route target membership and SR Policy are not reported: what
+        // the router keeps of them is no table of routes.
+        for name in ["rtcv4", "rtcv6", "sr-policy-v4", "sr-policy-v6"] {
+            assert_eq!(named(name), None, "{name}");
+        }
     }
 
     #[test]

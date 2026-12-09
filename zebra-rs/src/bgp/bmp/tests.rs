@@ -29,7 +29,9 @@ use super::{
 
 mod adj_rib_in;
 mod evpn;
+mod flowspec;
 mod labeled;
+mod link_state;
 mod loc_rib;
 mod mup;
 mod stats;
@@ -139,7 +141,8 @@ fn identity() -> LocRibIdentity {
 struct Router {
     bmp: Bmp,
     shard: BgpShard,
-    /// The tables the BGP task holds beside its shard: the EVPN ones.
+    /// The tables the BGP task holds beside its shard: those of EVPN,
+    /// MUP, Flow Specification and BGP Link-State.
     local_rib: LocalRib,
     /// The neighbors, each with the Adj-RIB-In the shard does not hold.
     /// None here: a neighbor is what `Bmp::peer_up` was told.

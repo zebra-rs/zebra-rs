@@ -81,7 +81,10 @@ module zebra-bgp-bmp {
        for the labeled-unicast families. `afi-safi vpnv4` and
        `afi-safi vpnv6`: Route Monitoring for the VPN families.
        `afi-safi evpn`: Route Monitoring for EVPN. `afi-safi mup`:
-       Route Monitoring for IPv4 MUP and IPv6 MUP.";
+       Route Monitoring for IPv4 MUP and IPv6 MUP. `afi-safi
+       flowspec-ipv4` and `afi-safi flowspec-ipv6`: Route Monitoring
+       for Flow Specification. `afi-safi link-state`: Route
+       Monitoring for BGP Link-State.";
   }
 
   revision 2026-12-07 {
@@ -253,6 +256,20 @@ module zebra-bgp-bmp {
                    sent with its route distinguisher and the NLRI of
                    its route type.";
               }
+              enum flowspec-ipv4 {
+                description
+                  "IPv4 Flow Specification (SAFI 133). Each route is
+                   its components, and has no next hop.";
+              }
+              enum flowspec-ipv6 {
+                description
+                  "IPv6 Flow Specification (SAFI 133).";
+              }
+              enum link-state {
+                description
+                  "BGP Link-State (AFI 16388, SAFI 71). Each object is
+                   sent with the BGP-LS Attribute of its path.";
+              }
             }
             description
               "The address family, by the name it has under `router
@@ -311,8 +328,41 @@ module zebra-bgp-bmp {
                — a Type 2 route without a TEID is one — is in no RIB
                and is not sent.
 
-               The Loc-RIB of a VRF has no labeled, no VPN, no EVPN and
-               no MUP family.";
+               `flowspec-ipv4` and `flowspec-ipv6` hold the flow
+               specifications of their address family: what `show bgp
+               flowspec` lists. A route is its components, in the
+               order of their types, and has no next hop: it is sent
+               in an MP_REACH_NLRI whose next hop has no length, and
+               what is done with the traffic is in the extended
+               communities among its attributes. A flow specification
+               that is not valid is in the RIBs as a valid one is:
+               validity decides whether the router acts on it and
+               sends it on, not whether it holds it. The router has no
+               inbound policy for Flow Specification, so
+               `adj-rib-in-post` says what `adj-rib-in-pre` does. The
+               router keeps the paths of a neighbor that sends path
+               identifiers apart in the Loc-RIB too; `loc-rib` says
+               each flow specification once, with the path of the
+               lowest identifier.
+
+               `link-state` holds the objects of the topologies the
+               router knows — nodes, links, prefixes: what `show bgp
+               link-state` lists. What is known of an object is in the
+               BGP-LS Attribute of its path, which is sent with it,
+               and an object is sent again when that changes. The
+               objects the router originates — from IS-IS — are in
+               the Loc-RIB, with the next hop 0.0.0.0, and in no
+               neighbor's RIB. The router has no inbound policy for
+               Link-State either.
+
+               Route target membership (`rtcv4`, `rtcv6`) and SR
+               Policy (`sr-policy-v4`, `sr-policy-v6`) are not
+               monitored, and are not names of this list: what the
+               router keeps of them is no table of routes a station
+               could be shown.
+
+               The Loc-RIB of a VRF has the two unicast families and
+               no other.";
             reference
               "RFC 8277: Using BGP to Bind MPLS Labels to Address
                Prefixes
@@ -321,7 +371,12 @@ module zebra-bgp-bmp {
                Extension for IPv6 VPN
                RFC 7432: BGP MPLS-Based Ethernet VPN
                draft-ietf-bess-mup-safi: BGP Extensions for the Mobile
-               User Plane (MUP) SAFI";
+               User Plane (MUP) SAFI
+               RFC 8955: Dissemination of Flow Specification Rules
+               RFC 8956: Dissemination of Flow Specification Rules for
+               IPv6
+               RFC 9552: Distribution of Link-State and Traffic
+               Engineering Information Using BGP";
           }
 
           leaf adj-rib-in-pre {

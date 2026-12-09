@@ -11,18 +11,20 @@
 //! path identifiers (ADD-PATH, RFC 7911) has one, whatever its value;
 //! those encoders write one when it is not zero, which is right for the
 //! identifiers the router hands out itself and wrong for a neighbor's.
-//! An EVPN route and a MUP route are the NLRI the codec does write
+//! An EVPN route, a MUP route, a flow specification and a Link-State
+//! object are the NLRI the codec does write
 //! ([`EvpnRoute::nlri_emit`](bgp_packet::EvpnRoute::nlri_emit),
-//! [`MupRoute::nlri_emit`](bgp_packet::MupRoute::nlri_emit)): each comes
-//! here without an identifier, and the identifier is put in front of it
-//! as for every other family.
+//! [`MupRoute::nlri_emit`](bgp_packet::MupRoute::nlri_emit),
+//! [`FlowspecNlri::nlri_emit`](bgp_packet::FlowspecNlri::nlri_emit),
+//! [`bgpls_nlri_emit`]): each comes here without an identifier, and the
+//! identifier is put in front of it as for every other family.
 
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use bgp_packet::{
-    AfiSafi, AttrFlags, AttrType, BGP_HEADER_LEN, BgpAttr, BgpNexthop, BgpType, Label,
-    RouteDistinguisher, nlri_psize,
+    AfiSafi, AttrFlags, AttrType, BGP_HEADER_LEN, BgpAttr, BgpNexthop, BgpType, FlowspecNlri,
+    Label, RouteDistinguisher, bgpls_nlri_emit, nlri_psize,
 };
 use bmp_packet::BgpPdu;
 use bytes::{BufMut, BytesMut};
@@ -139,6 +141,9 @@ fn put_family(value: &mut BytesMut, family: BmpFamily) {
 enum Nexthop {
     V4(Ipv4Addr),
     V6(Ipv6Addr),
+    /// Of a family whose routes have none: a length of zero, and
+    /// nothing after it (RFC 8955 §4).
+    None,
 }
 
 /// The value of an MP_REACH_NLRI of `family`: the next hop, no SNPA, one
@@ -162,6 +167,7 @@ fn mp_reach(family: BmpFamily, nexthop: Nexthop, nlri: &[u8]) -> BytesMut {
             value.put_slice(rd);
             value.put_slice(&nexthop.octets());
         }
+        Nexthop::None => value.put_u8(0),
     }
     value.put_u8(0);
     value.put_slice(nlri);
@@ -253,6 +259,31 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
                 nlri.put_u32(id);
             }
             mup.nlri_emit(&mut nlri);
+        }
+        // A flow specification (RFC 8955 §4.1: length, and the
+        // components). The codec writes an identifier that is not zero
+        // in front of one itself, so it is given none: the one a
+        // neighbor sent is `path_id`, and is written above.
+        BmpNlri::Flowspec(flow) => {
+            if let Some(id) = route.path_id {
+                nlri.put_u32(id);
+            }
+            match flow.id {
+                0 => flow.nlri_emit(&mut nlri),
+                _ => FlowspecNlri {
+                    id: 0,
+                    ..flow.clone()
+                }
+                .nlri_emit(&mut nlri),
+            }
+        }
+        // A Link-State object (RFC 9552 §5.2: NLRI type, length, and
+        // what describes the object).
+        BmpNlri::LinkState(object) => {
+            if let Some(id) = route.path_id {
+                nlri.put_u32(id);
+            }
+            bgpls_nlri_emit(&mut nlri, object);
         }
     }
     let Some(attr) = &route.attr else {
@@ -371,6 +402,23 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
             };
             reach(family, &beside_mp_reach(attr), nexthop, &nlri)
         }
+        // A flow specification has no next hop (RFC 8955 §4): what is
+        // done with the traffic is in the extended communities, which
+        // are among the attributes.
+        BmpFamily::FlowspecV4 | BmpFamily::FlowspecV6 => {
+            reach(family, &beside_mp_reach(attr), Nexthop::None, &nlri)
+        }
+        // A Link-State route keeps the next hop it was learned with in
+        // its attributes, IPv4 or IPv6 (RFC 9552 §5.5). An object the
+        // router originates has none, and says 0.0.0.0.
+        BmpFamily::LinkState => {
+            let nexthop = match attr.nexthop {
+                Some(BgpNexthop::Ipv4(nexthop)) => Nexthop::V4(nexthop),
+                Some(BgpNexthop::Ipv6(nexthop)) => Nexthop::V6(nexthop),
+                _ => Nexthop::V4(Ipv4Addr::UNSPECIFIED),
+            };
+            reach(family, &beside_mp_reach(attr), nexthop, &nlri)
+        }
     }
 }
 
@@ -395,8 +443,10 @@ pub(super) mod tests {
     use std::net::IpAddr;
 
     use bgp_packet::{
-        Afi, As4Path, BgpPacket, Direct, EvpnMac, EvpnRoute, MpReachAttr, MpUnreachAttr, MupPrefix,
-        MupSt1Fields, Origin, ParseOption, UpdatePacket,
+        Afi, As4Path, BgpLsAttr, BgpLsNlri, BgpPacket, Direct, EvpnMac, EvpnRoute,
+        FlowspecComponent, FlowspecOp, FlowspecPrefix, LsNodeDescSub, LsNodeDescriptor, LsNodeNlri,
+        LsProtocolId, MpReachAttr, MpUnreachAttr, MupPrefix, MupSt1Fields, Origin, ParseOption,
+        UpdatePacket,
     };
 
     use super::super::event::BmpPeerId;
@@ -1708,5 +1758,323 @@ pub(super) mod tests {
             assert_eq!(said, afi);
             assert!(withdraws.is_empty());
         }
+    }
+
+    /// The flow specification of the packets to 10.9.0.0/24, port 80,
+    /// with `attr`, and how it is on the wire (RFC 8955 §4.1, §4.2): a
+    /// length, the destination prefix — type 1, its length in bits, its
+    /// octets — and the destination port: type 5, one operator that is
+    /// the last, equal, a value of one octet.
+    fn flow(attr: Option<BgpAttr>) -> (BmpRoute, Vec<u8>) {
+        let components = vec![
+            FlowspecComponent::DestinationPrefix(FlowspecPrefix::V4(
+                "10.9.0.0/24".parse().unwrap(),
+            )),
+            FlowspecComponent::DestinationPort(vec![FlowspecOp::numeric(
+                false, false, false, true, 80,
+            )]),
+        ];
+        let mut route = bmp_route("10.1.0.0/16", attr, None);
+        route.family = BmpFamily::FlowspecV4;
+        route.nlri = BmpNlri::Flowspec(FlowspecNlri::new(Afi::Ip, components));
+        (route, vec![8, 1, 24, 10, 9, 0, 5, 0x81, 80])
+    }
+
+    /// The IPv6 one of the packets to 2001:db8:9::/64, port 443 (RFC
+    /// 8956 §3.1): the prefix has an offset behind its length, and the
+    /// port is two octets.
+    fn flow6(attr: Option<BgpAttr>) -> (BmpRoute, Vec<u8>) {
+        let components = vec![
+            FlowspecComponent::DestinationPrefix(FlowspecPrefix::V6 {
+                length: 64,
+                offset: 0,
+                pattern: vec![0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 0],
+            }),
+            FlowspecComponent::DestinationPort(vec![FlowspecOp::numeric(
+                false, false, false, true, 443,
+            )]),
+        ];
+        let mut route = bmp_route("10.1.0.0/16", attr, None);
+        route.family = BmpFamily::FlowspecV6;
+        route.nlri = BmpNlri::Flowspec(FlowspecNlri::new(Afi::Ip6, components));
+        let nlri = octets(&[
+            &[15, 1, 64, 0],
+            &[0x20, 0x01, 0x0d, 0xb8, 0, 9, 0, 0],
+            &[5, 0x91, 0x01, 0xbb],
+        ]);
+        (route, nlri)
+    }
+
+    /// RFC 8955 §4: a flow specification goes in an MP_REACH_NLRI of
+    /// SAFI 133 and of its address family whose next hop has no length,
+    /// and there is no NEXT_HOP beside it — not when the row has one in
+    /// its attributes either.
+    #[test]
+    fn a_flow_specification_goes_in_an_mp_reach_without_a_next_hop() {
+        let (route, nlri) = flow(Some(attr("65001", None)));
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14]);
+        assert_eq!(attribute(&pdu, 14), octets(&[&[0, 1, 133, 0, 0], &nlri]));
+        let Some(MpReachAttr::Flowspec { afi, updates }) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for Flow Specification");
+        };
+        let BmpNlri::Flowspec(sent) = &route.nlri else {
+            panic!("a flow specification");
+        };
+        assert_eq!((afi, &updates[..]), (Afi::Ip, std::slice::from_ref(sent)));
+
+        let (route, nlri) = flow6(Some(attr("65001", None)));
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(attribute(&pdu, 14), octets(&[&[0, 2, 133, 0, 0], &nlri]));
+        let Some(MpReachAttr::Flowspec { afi, updates }) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for Flow Specification");
+        };
+        assert_eq!((afi, updates.len()), (Afi::Ip6, 1));
+
+        // A next hop in the attributes is none a flow specification
+        // has: of neither kind is one written.
+        for nexthop in [
+            BgpNexthop::Ipv4("192.0.2.1".parse().unwrap()),
+            BgpNexthop::Ipv6("2001:db8::1".parse().unwrap()),
+        ] {
+            let (route, nlri) = flow(Some(attr("65001", Some(nexthop))));
+            let pdu = super::route(&route).unwrap();
+            let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+            assert_eq!(types, [1, 2, 14]);
+            assert_eq!(attribute(&pdu, 14), octets(&[&[0, 1, 133, 0, 0], &nlri]));
+        }
+    }
+
+    /// RFC 7911 §3: where the neighbor sends path identifiers, the one
+    /// it gave the path goes in front of the flow specification — zero
+    /// too — in an announcement and in a withdrawal, and once: the
+    /// codec writes the identifier a flow specification has itself, and
+    /// is given none to write.
+    #[test]
+    fn a_flow_specification_of_a_neighbor_that_sends_path_identifiers_has_one_in_front() {
+        for id in [0u8, 7] {
+            let (route, nlri) = flow(Some(attr("65001", None)));
+            let pdu = super::route(&with_path_id(route, u32::from(id))).unwrap();
+            assert_eq!(
+                attribute(&pdu, 14),
+                octets(&[&[0, 1, 133, 0, 0], &[0, 0, 0, id], &nlri])
+            );
+            let Some(MpReachAttr::Flowspec { updates, .. }) = decode_add_path(&pdu).mp_update
+            else {
+                panic!("MP_REACH_NLRI for Flow Specification");
+            };
+            assert_eq!(updates[0].id, u32::from(id));
+
+            let (route, nlri) = flow(None);
+            let pdu = super::route(&with_path_id(route, u32::from(id))).unwrap();
+            assert_eq!(
+                attribute(&pdu, 15),
+                octets(&[&[0, 1, 133], &[0, 0, 0, id], &nlri])
+            );
+        }
+
+        // A flow specification that comes with the identifier of its
+        // table row still on it: the one that is written is the
+        // route's, and where the neighbor sends none, none is.
+        let keyed = |attr: Option<BgpAttr>| {
+            let (mut route, nlri) = flow(attr);
+            let BmpNlri::Flowspec(flow) = &mut route.nlri else {
+                panic!("a flow specification");
+            };
+            flow.id = 9;
+            (route, nlri)
+        };
+        let (route, nlri) = keyed(Some(attr("65001", None)));
+        let pdu = super::route(&with_path_id(route, 7)).unwrap();
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 1, 133, 0, 0], &[0, 0, 0, 7], &nlri])
+        );
+        let (route, nlri) = keyed(Some(attr("65001", None)));
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(attribute(&pdu, 14), octets(&[&[0, 1, 133, 0, 0], &nlri]));
+        let (route, nlri) = keyed(None);
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(attribute(&pdu, 15), octets(&[&[0, 1, 133], &nlri]));
+    }
+
+    /// A withdrawn flow specification is named in an MP_UNREACH_NLRI of
+    /// its address family, which is all the UPDATE has. The End-of-RIB
+    /// of each of the two families is the same attribute, empty.
+    #[test]
+    fn a_withdrawn_flow_specification_is_named_in_an_mp_unreach_of_its_family() {
+        let (route, nlri) = flow(None);
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [15]);
+        assert_eq!(attribute(&pdu, 15), octets(&[&[0, 1, 133], &nlri]));
+        let Some(MpUnreachAttr::Flowspec { afi, withdraws }) = decode(&pdu).mp_withdraw else {
+            panic!("MP_UNREACH_NLRI for Flow Specification");
+        };
+        assert_eq!((afi, withdraws.len()), (Afi::Ip, 1));
+
+        let (route, nlri) = flow6(None);
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(attribute(&pdu, 15), octets(&[&[0, 2, 133], &nlri]));
+
+        for (family, afi, in_wire) in [
+            (BmpFamily::FlowspecV4, Afi::Ip, 1),
+            (BmpFamily::FlowspecV6, Afi::Ip6, 2),
+        ] {
+            let pdu = end_of_rib(family).unwrap();
+            assert_eq!(attributes(&pdu), [(15, vec![0, in_wire, 133])]);
+            let Some(MpUnreachAttr::Flowspec {
+                afi: said,
+                withdraws,
+            }) = decode(&pdu).mp_withdraw
+            else {
+                panic!("the End-of-RIB of Flow Specification");
+            };
+            assert_eq!(said, afi);
+            assert!(withdraws.is_empty());
+        }
+    }
+
+    /// The node 0000.0000.0001 of the IS-IS level-2 topology with
+    /// `attr`, and how it is on the wire (RFC 9552 §5.2): NLRI type 1
+    /// and its length; the protocol, the identifier of the topology,
+    /// and the Local Node Descriptors — TLV 256 — with the IGP
+    /// Router-ID, TLV 515, in them.
+    fn node(attr: Option<BgpAttr>) -> (BmpRoute, Vec<u8>) {
+        let object = BgpLsNlri::Node(LsNodeNlri {
+            protocol_id: LsProtocolId::IsisL2,
+            identifier: 0,
+            local_node: LsNodeDescriptor {
+                subs: vec![LsNodeDescSub::IgpRouterId(vec![0, 0, 0, 0, 0, 1])],
+            },
+        });
+        let mut route = bmp_route("10.1.0.0/16", attr, None);
+        route.family = BmpFamily::LinkState;
+        route.nlri = BmpNlri::LinkState(object);
+        let nlri = octets(&[
+            &[0, 1, 0, 23],
+            &[2],
+            &[0; 8],
+            &[1, 0, 0, 10],
+            &[2, 3, 0, 6],
+            &[0, 0, 0, 0, 0, 1],
+        ]);
+        (route, nlri)
+    }
+
+    /// RFC 9552 §5.5: a Link-State object goes in an MP_REACH_NLRI of
+    /// AFI 16388, SAFI 71, with the next hop its attributes have — four
+    /// octets or sixteen — and no NEXT_HOP beside it. What is known of
+    /// the object is the BGP-LS Attribute of its path (§5.3, type 29),
+    /// which is among the attributes.
+    #[test]
+    fn a_link_state_object_carries_the_next_hop_and_the_bgp_ls_attribute_of_its_path() {
+        let nexthop = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
+        let mut said = attr("65001", Some(nexthop));
+        let mut ls = BgpLsAttr::new();
+        ls.push(1026, b"r1".to_vec());
+        said.bgp_ls = Some(ls);
+        let (route, nlri) = node(Some(said));
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(
+            types,
+            [1, 2, 29, 14],
+            "no NEXT_HOP beside the MP_REACH_NLRI"
+        );
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0x40, 0x04, 71, 4, 192, 0, 2, 1, 0], &nlri])
+        );
+        assert_eq!(attribute(&pdu, 29), [0x04, 0x02, 0, 2, b'r', b'1']);
+        let update = decode(&pdu);
+        let Some(MpReachAttr::LinkState { nhop, updates }) = update.mp_update else {
+            panic!("MP_REACH_NLRI for Link-State");
+        };
+        assert_eq!(nhop, "192.0.2.1".parse::<IpAddr>().unwrap());
+        let BmpNlri::LinkState(sent) = &route.nlri else {
+            panic!("a Link-State object");
+        };
+        assert_eq!(updates, std::slice::from_ref(sent));
+        let read = update.bgp_attr.unwrap().bgp_ls.unwrap();
+        assert_eq!(read.get(1026), Some(&b"r1"[..]));
+
+        // By way of an IPv6 next hop, and with nothing said of it.
+        let nexthop: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let (route, nlri) = node(Some(attr("65001", Some(BgpNexthop::Ipv6(nexthop)))));
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14]);
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0x40, 0x04, 71, 16], &nexthop.octets(), &[0], &nlri])
+        );
+    }
+
+    /// An object the router has of its own has no next hop in its row,
+    /// and is reported with 0.0.0.0: the attribute has to say one. So
+    /// is one whose row has a next hop of another kind.
+    #[test]
+    fn a_link_state_object_without_a_next_hop_says_the_unspecified_address() {
+        let (route, nlri) = node(Some(attr("", None)));
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0x40, 0x04, 71, 4, 0, 0, 0, 0, 0], &nlri])
+        );
+        let other = BgpNexthop::Evpn("192.0.2.1".parse().unwrap());
+        let (route, _) = node(Some(attr("65001", Some(other))));
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(attribute(&pdu, 14)[..9], [0x40, 0x04, 71, 4, 0, 0, 0, 0, 0]);
+    }
+
+    /// RFC 7911 §3: where the neighbor sends path identifiers, the one
+    /// of the path goes in front of the object, in an announcement and
+    /// in a withdrawal — as for every family: the OPENs of the Peer Up
+    /// say so, and a station reads the NLRI by them.
+    #[test]
+    fn a_link_state_object_of_a_neighbor_that_sends_path_identifiers_has_one_in_front() {
+        let nexthop = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
+        for id in [0u8, 7] {
+            let (route, nlri) = node(Some(attr("65001", Some(nexthop.clone()))));
+            let pdu = super::route(&with_path_id(route, u32::from(id))).unwrap();
+            assert_eq!(
+                attribute(&pdu, 14),
+                octets(&[&[0x40, 0x04, 71, 4, 192, 0, 2, 1, 0], &[0, 0, 0, id], &nlri])
+            );
+            let (route, nlri) = node(None);
+            let pdu = super::route(&with_path_id(route, u32::from(id))).unwrap();
+            assert_eq!(
+                attribute(&pdu, 15),
+                octets(&[&[0x40, 0x04, 71], &[0, 0, 0, id], &nlri])
+            );
+        }
+    }
+
+    /// A withdrawn object is named in an MP_UNREACH_NLRI of the family,
+    /// which is all the UPDATE has. The End-of-RIB is the same
+    /// attribute, empty.
+    #[test]
+    fn a_withdrawn_link_state_object_is_named_in_an_mp_unreach() {
+        let (route, nlri) = node(None);
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [15]);
+        assert_eq!(attribute(&pdu, 15), octets(&[&[0x40, 0x04, 71], &nlri]));
+        let Some(MpUnreachAttr::LinkState { withdraws }) = decode(&pdu).mp_withdraw else {
+            panic!("MP_UNREACH_NLRI for Link-State");
+        };
+        let BmpNlri::LinkState(sent) = &route.nlri else {
+            panic!("a Link-State object");
+        };
+        assert_eq!(withdraws, std::slice::from_ref(sent));
+
+        let pdu = end_of_rib(BmpFamily::LinkState).unwrap();
+        assert_eq!(attributes(&pdu), [(15, vec![0x40, 0x04, 71])]);
+        let Some(MpUnreachAttr::LinkState { withdraws }) = decode(&pdu).mp_withdraw else {
+            panic!("the End-of-RIB of Link-State");
+        };
+        assert!(withdraws.is_empty());
     }
 }

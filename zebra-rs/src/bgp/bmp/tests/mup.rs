@@ -120,10 +120,10 @@ fn with_tunnel(mut row: BgpRib, teid: u32) -> BgpRib {
 
 impl Router {
     /// The session of the neighbor `ident` is Established and carries
-    /// the MUP families `families`, each with path identifiers or
-    /// without. The neighbor is one the BGP task has: its Adj-RIB-In is
-    /// on it.
-    fn mup_neighbor(&mut self, ident: usize, families: &[(BmpFamily, bool)]) {
+    /// `families` — MUP's, or those of another family whose tables the
+    /// BGP task holds — each with path identifiers or without. The
+    /// neighbor is one the BGP task has: its Adj-RIB-In is on it.
+    pub(super) fn held_neighbor(&mut self, ident: usize, families: &[(BmpFamily, bool)]) {
         // The peers are numbered as they come.
         while self.peers.len() <= ident {
             let n = self.peers.len();
@@ -212,9 +212,9 @@ impl Router {
 async fn a_session_opens_with_the_mup_routes_of_the_neighbors_that_are_up() {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.mup_neighbor(2, &[(MUP4, false), (MUP6, false)]);
+    router.held_neighbor(2, &[(MUP4, false), (MUP6, false)]);
     // IPv4 MUP alone: nothing of IPv6 MUP is said of this neighbor.
-    router.mup_neighbor(3, &[(MUP4, false)]);
+    router.held_neighbor(3, &[(MUP4, false)]);
     // Unicast alone: nothing of this neighbor is in the dump.
     router.neighbor(4, PeerFamilies::new(Some(false), None));
     router.shown(
@@ -308,7 +308,7 @@ async fn a_session_opens_with_the_mup_routes_of_the_neighbors_that_are_up() {
 async fn what_a_neighbor_sends_of_mup_is_reported_as_it_changes() {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.mup_neighbor(2, &[(MUP4, false), (MUP6, false)]);
+    router.held_neighbor(2, &[(MUP4, false), (MUP6, false)]);
     router.shown(
         &station,
         &[(MUP4, PRE), (MUP4, POST), (MUP6, PRE), (MUP6, POST)],
@@ -431,7 +431,7 @@ async fn what_a_neighbor_sends_of_mup_is_reported_as_it_changes() {
 async fn the_mup_paths_of_a_neighbor_that_sends_path_identifiers_are_told_apart() {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.mup_neighbor(2, &[(MUP4, true), (MUP6, false)]);
+    router.held_neighbor(2, &[(MUP4, true), (MUP6, false)]);
     router.shown(&station, &[(MUP4, PRE), (MUP4, POST), (MUP6, PRE)]);
     let segment = isd("10.0.1.0/24");
     router.mup_learn(RED, &segment, row(2, 0, "65002"));
@@ -488,8 +488,8 @@ async fn the_mup_paths_of_a_neighbor_that_sends_path_identifiers_are_told_apart(
 async fn a_mup_path_that_changes_is_reported_as_its_neighbors() {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.mup_neighbor(2, &[(MUP4, false)]);
-    router.mup_neighbor(3, &[(MUP4, false)]);
+    router.held_neighbor(2, &[(MUP4, false)]);
+    router.held_neighbor(3, &[(MUP4, false)]);
     router.shown(&station, &[(MUP4, POST)]);
     let segment = isd("10.0.1.0/24");
     router.mup_learn(RED, &segment, row(2, 0, "65002"));
@@ -686,7 +686,7 @@ async fn the_loc_rib_of_mup_is_announced_dumped_and_followed() {
 async fn a_mup_family_that_is_not_shown_is_not_sent() {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.mup_neighbor(2, &[(MUP4, false), (MUP6, false)]);
+    router.held_neighbor(2, &[(MUP4, false), (MUP6, false)]);
     router.shown(&station, &[(MUP4, PRE), (MUP4, POST), (MUP4, LOC)]);
     assert_eq!(router.mup_noted(MUP4), [true; 3]);
     assert_eq!(router.mup_noted(MUP6), [false; 3]);
@@ -740,7 +740,7 @@ async fn a_mup_family_that_is_not_shown_is_not_sent() {
 async fn the_dump_of_mup_goes_on_through_the_tables_the_families_share() {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.mup_neighbor(2, &[(MUP4, false), (MUP6, false)]);
+    router.held_neighbor(2, &[(MUP4, false), (MUP6, false)]);
     router.shown(
         &station,
         &[
@@ -817,7 +817,7 @@ async fn the_dump_of_mup_goes_on_through_the_tables_the_families_share() {
 async fn what_changes_in_mup_with_no_session_is_in_the_dump_and_not_told_twice() {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.mup_neighbor(2, &[(MUP4, false), (MUP6, false)]);
+    router.held_neighbor(2, &[(MUP4, false), (MUP6, false)]);
     router.shown(
         &station,
         &[(MUP4, PRE), (MUP4, POST), (MUP4, LOC), (MUP6, LOC)],
@@ -868,7 +868,7 @@ async fn what_changes_in_mup_with_no_session_is_in_the_dump_and_not_told_twice()
 async fn an_originated_mup_route_is_in_no_neighbors_rib() {
     let station = Station::new().await;
     let mut router = Router::new();
-    router.mup_neighbor(2, &[(MUP4, false)]);
+    router.held_neighbor(2, &[(MUP4, false)]);
     router.shown(&station, &[(MUP4, POST), (MUP4, LOC)]);
     let mut own = row_via(ORIGINATED_PEER, 0, "", "1.1.1.1");
     own.typ = BgpRibType::Originated;

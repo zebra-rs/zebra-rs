@@ -90,9 +90,11 @@ pub struct Received {
 /// in or taken out ([`BgpShard::adj_in_add_v4`] and its siblings), so it
 /// says what the tables say: the dump of a session and the changes after
 /// it are read from the same rows. The EVPN and the MUP tables are on
-/// the peer, not in the shard; the receive path that writes them tells
+/// the peer, not in the shard, and so are those of Flow Specification
+/// and of BGP Link-State; the receive path that writes them tells
 /// the log there ([`Self::added_evpn`], [`Self::removed_evpn`],
-/// [`Self::added_mup`], [`Self::removed_mup`]). It is off unless a
+/// [`Self::added_mup`], [`Self::removed_mup`], [`Self::added_named`],
+/// [`Self::removed_named`]). It is off unless a
 /// target is shown the view, per family. A shard worker keeps one for the IPv4 unicast
 /// tables it holds, hands it over with each answer
 /// ([`Self::take_stamped`]), and the BGP task puts that at the end of
@@ -157,6 +159,53 @@ impl ReceivedLog {
             path_id: new.remote_id,
             attr: Some(new.attr.clone()),
             nexthop: event::nexthop(family, Some(new)),
+            epoch: None,
+        });
+    }
+
+    /// [`Self::added`] for a flow specification or a Link-State object,
+    /// which is its own key: `key` is the route as the table has it.
+    pub fn added_named(
+        &mut self,
+        ident: usize,
+        family: BmpFamily,
+        key: &impl RouteName,
+        old: Option<&BgpRib>,
+        new: &BgpRib,
+    ) {
+        if !self.wants(family) || old.is_some_and(|old| same_candidate(old, new)) {
+            return;
+        }
+        self.log.push(Received {
+            ident,
+            family,
+            nlri: key.nlri(family, Some(new)),
+            path_id: new.remote_id,
+            attr: Some(new.attr.clone()),
+            nexthop: None,
+            epoch: None,
+        });
+    }
+
+    /// [`Self::removed`] for a flow specification or a Link-State
+    /// object.
+    pub fn removed_named(
+        &mut self,
+        ident: usize,
+        family: BmpFamily,
+        key: &impl RouteName,
+        path_id: u32,
+    ) {
+        if !self.wants(family) {
+            return;
+        }
+        self.log.push(Received {
+            ident,
+            family,
+            nlri: key.nlri(family, None),
+            path_id,
+            attr: None,
+            nexthop: None,
             epoch: None,
         });
     }
