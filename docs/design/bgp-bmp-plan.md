@@ -1387,6 +1387,45 @@ next to the default instance's:
   per-VRF say in what is shown — the target's `afi-safi` leaves hold
   for every instance that reports to it; the F flag, as in phase 3.
 
+*As built* (phase 6d) — **a VRF reports what its own neighbors are
+sent**, with the code of phase 6a (§3.8) and nothing of its own:
+
+* A VRF's task holds the Adj-RIBs-Out of its neighbors (`Peer::adj_out`
+  in its own `PeerMap`) and writes them with the shared advertise code,
+  so the journal in the table is written there already. What 6a kept
+  to the default instance were three checks of `Bmp::from`, and they
+  are gone: `Bmp::sent_shown` (which tables note), `session_opened`
+  (the dump, `DumpStep::Sent`, which a VRF's `dump_tick` could run
+  already: it passes its peers in `Ribs`), and the statistics.
+* The VRF's task calls what the BGP task calls: `Bmp::watch_sent` in
+  the `Targets` handler, behind `follow` and `watch_ribs` — a session
+  joined there starts its dump from the tables as they are, and what
+  changes after is noted; `Bmp::adj_rib_out_upkeep` in
+  `BgpVrf::bmp_upkeep`; `stats::sent` in `BgpVrf::bmp_stats_report`.
+  The session's start is `Bmp::session_transition`, shared.
+* A VRF's neighbors carry the unicast families alone, so their report
+  has statistic 15 beside 17 whenever both of a session's families are
+  counted: always, but for IPv4 under an egress task.
+* A VRF that starts to report on an open session dumps the tables of
+  its neighbors there, what they were sent while it did not report
+  included; one that stops takes them away with the reason-5 Peer
+  Downs, and its tables stop noting (`watch_sent` with no target).
+* **The egress tasks.** `adj_rib_out::held_here` is the same check for
+  a VRF: the shared advertise code gives IPv4 unicast to the per-peer
+  or per-group task on the process-wide switch, whichever task calls
+  it. Not run in a VRF.
+* **RFC 8950 in a VRF.** The next hop is read from
+  `Peer::enhe_next_hop`, as the encoder reads it. A VRF's task has no
+  catch-up of its own when that changes (`enhe_catch_up_v4` is the BGP
+  task's): whatever a VRF's neighbor on an interface is then sent, the
+  station is told the same. Not run.
+* **`show bgp bmp`**: the `Adj-RIB-Out:` line is the default
+  instance's first pass, as the `Adj-RIB-In:` one is. A router whose
+  neighbors are all in VRFs reads `complete, 0 routes` there.
+* A VRF has no `advertised-routes` command, and no `clear … soft out`:
+  the Adj-RIB-Out a station is shown is the one place on the router
+  where what a VRF's neighbor is sent can be read.
+
 ### 3.10 Statistics
 
 Sent every `stats-interval` per monitored peer, only the types zebra-rs has.
@@ -1401,7 +1440,7 @@ Sent every `stats-interval` per monitored peer, only the types zebra-rs has.
 | 0 — prefixes rejected by inbound policy | **not counted** (below) |
 | 1, 2, 13 — duplicate advertisements / withdraws / updates | not counted; low value, skip unless asked |
 | 6 — loops in a confederation | not counted: confederations are not implemented |
-| 15, 17 — routes in Adj-RIB-Out post-policy (total, per AFI/SAFI) | *phase 6a*: the size of `peer.adj_out.v4` / `.v6`, for a neighbor of the default instance (`stats::sent`). 17 for each of the two the session carries and the BGP task holds; 15 only when the session carries no family that is not counted — a sum of a part is not sent as the total |
+| 15, 17 — routes in Adj-RIB-Out post-policy (total, per AFI/SAFI) | *phase 6a*: the size of `peer.adj_out.v4` / `.v6` (`stats::sent`); since *6d* for a VRF's neighbors too. 17 for each of the two the session carries and the BGP task holds; 15 only when the session carries no family that is not counted — a sum of a part is not sent as the total |
 | 14, 16 — Adj-RIB-Out pre-policy | not kept (§9) |
 
 * **The counters are on the peer, not in BMP** (`Peer::update_faults`,
@@ -1605,7 +1644,7 @@ earlier one is reviewed — its shape may change the next.
 | 6a | Adj-RIB-Out (RFC 8671), post-policy, IPv4 + IPv6 unicast — **done** | the `adj-rib-out-post` leaf; the O flag; the journal in the table, the dump behind the Adj-RIBs-In, the changes once per turn; path identifiers by the send direction; the RFC 8950 next hop of the session; statistics 15 and 17; default instance and default egress model, the IPv4 view withheld and said so under the two task models (§3.8, §3.10) | 5 |
 | 6b | Adj-RIB-Out, the other families | labeled unicast and VPN need the label that goes out, which the row does not hold; EVPN, MUP, Flow Specification and BGP-LS have their own keys. Statistic 15 becomes the total for every session | 6a |
 | 6c | Adj-RIB-Out, the two egress task models | the per-peer task's table and the per-group engine's, where split horizon is applied at fan time | 6a |
-| 6d | Adj-RIB-Out, VRF instances | a VRF's neighbors, from the VRF's task | 6a |
+| 6d | Adj-RIB-Out, VRF instances — **done** | a VRF's neighbors, from the VRF's task: the three checks that kept 6a to the default instance lifted, and the VRF's task calling `watch_sent`, `adj_rib_out_upkeep` and `stats::sent` (§3.9) | 6a |
 
 Phase 4 may split in two (one shard, then the pool gather) if the gather
 turns out larger than expected. *As built* it did: once the tap of what
@@ -1920,6 +1959,13 @@ name for the O flag with the L flag) is what the neighbor's own
 changes of policy and a soft reset that tell what they change and
 nothing else, a neighbor that goes and comes back, the station
 restarted, a view taken out, and the two statistics in each report.
+*As built* in phase 6d `bgp_bmp_vrf_adj_rib_out.feature` has two VRFs
+originate routes toward a CE each, at one address, one through an
+outbound policy: the tables `<address>@<distinguisher>/out` against
+each CE's `received-routes` through the dump, a route sent and taken
+back, a change of policy told in one VRF and not in the other, a
+session that ends and comes back, the station restarted, and a VRF
+that stops reporting and starts again on the open session.
 `bgp_bmp_adj_rib_out_peer_task.feature` has the router with `sharding
 peer-sharding`: IPv6 is reported, IPv4 is not and is said so, and the
 report has statistic 17 for IPv6 and no statistic 15. Not run live:

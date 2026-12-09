@@ -1042,7 +1042,8 @@ module zebra-bgp-vrf {
              it, the station is told of the VRF as it is told of the
              default instance. Of its neighbors: a Peer Up and a Peer
              Down for their sessions, the Adj-RIBs-In the target is shown
-             (`afi-safi <family> adj-rib-in-pre`, `adj-rib-in-post`), and
+             (`afi-safi <family> adj-rib-in-pre`, `adj-rib-in-post`), the
+             Adj-RIBs-Out it is shown (`adj-rib-out-post`, RFC 8671), and
              a Statistics Report about each when the target has a
              `stats-interval`. Each goes with peer type 1 and the VRF's
              route distinguisher, or, for a VRF that has none, peer type 2

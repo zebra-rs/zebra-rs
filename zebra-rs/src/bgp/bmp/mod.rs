@@ -478,7 +478,8 @@ impl Bmp {
             };
             (*ident, peer)
         });
-        let sent = self.from.is_default() && handle.adj_out_start(peers.clone());
+        // And what each of them is sent.
+        let sent = handle.adj_out_start(peers.clone());
         if handle.adj_in_start(peers) || sent {
             self.arm_tick(None);
         }
@@ -527,10 +528,10 @@ impl Bmp {
 
     /// Whether a target this instance reports to is shown what the
     /// neighbors are sent of `family`, and the tables are here to be
-    /// read. The neighbors of a VRF are not reported that way yet.
+    /// read. A VRF's task holds the Adj-RIBs-Out of its own neighbors,
+    /// as the BGP task holds those of the default instance's.
     fn sent_shown(&self, family: BmpFamily) -> bool {
-        self.from.is_default()
-            && adj_rib_out::held_here(family)
+        adj_rib_out::held_here(family)
             && self
                 .targets
                 .values()

@@ -1,0 +1,29 @@
+# ce2: the CE of vrf-b, at the address ce1 has in vrf-a.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.2.1/32
+- if-name: pe1
+  ipv4:
+    address: 10.1.0.2/30
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 10.0.2.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.1.0.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.12.1.0/24

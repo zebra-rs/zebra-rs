@@ -45,10 +45,10 @@ router bgp {
 > Up, Peer Down, Route Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
 > the same is sent: the sessions of its neighbors, their Adj-RIBs-In,
 > the VRF's own Loc-RIB and Statistics Reports. What each neighbor
-> of the default instance is sent — its
+> is sent — its
 > [Adj-RIB-Out](#the-adj-ribs-out), after outbound policy — is reported
-> for IPv4 and IPv6 unicast; for the other families, and for the
-> neighbors of a VRF, not yet.
+> for IPv4 and IPv6 unicast, of the default instance and of a VRF; for
+> the other families, not yet.
 > [Route target membership and SR Policy](#route-target-membership-and-sr-policy)
 > are not reported.
 >
@@ -253,8 +253,9 @@ has no BGP identifier yet announces no Loc-RIB until it has one.
 ## The Adj-RIBs-Out
 
 `afi-safi ipv4 adj-rib-out-post` and `afi-safi ipv6 adj-rib-out-post`
-show a station what the router **sends** each neighbor of the default
-instance (RFC 8671): the neighbor's routes of the family with the
+show a station what the router **sends** each neighbor (RFC 8671) — of
+the default instance, and of each [VRF](#vrfs) that reports to the
+target: the neighbor's routes of the family with the
 attributes outbound policy left them, which is what
 `show bgp neighbor <address> advertised-routes` lists. A route outbound
 policy denies is not in it; a route policy changes is in it as it goes
@@ -334,7 +335,6 @@ What is not reported:
 - **The other families.** `adj-rib-out-post` is for `ipv4` and `ipv6`.
   Under another family it is accepted and does nothing, with a warning
   in the log; `show bgp bmp` does not list it.
-- **The neighbors of a VRF.**
 - **Before outbound policy** (the O flag without the L flag): the
   router keeps no such table.
 - **IPv4 with `router bgp sharding peer-sharding`.** The IPv4 routes of
@@ -945,8 +945,7 @@ The **gauges** are read from the tables when the report is made.
   or not the station is shown those routes. Statistic 15, the total, is
   sent only when the two are all the session carries: with another
   family negotiated their sum would not be the total, and is not sent
-  as one. A neighbor of a VRF has neither, and with `sharding
-  peer-sharding` IPv4 has none.
+  as one. With `sharding peer-sharding` IPv4 is not counted.
 
 The other statistics of RFC 7854 are not sent: prefixes rejected by
 inbound policy (0), duplicate advertisements, withdraws and updates (1,
@@ -1009,6 +1008,8 @@ instance, on the same session:
 - a **Peer Up** and a **Peer Down** for the sessions of its neighbors;
 - their **Adj-RIBs-In**, when the target is shown them (`afi-safi
   <family> adj-rib-in-pre`, `adj-rib-in-post`);
+- their **Adj-RIBs-Out**, when the target is shown them (`afi-safi
+  <ipv4|ipv6> adj-rib-out-post`);
 - the VRF's own **Loc-RIB**, when the target is shown that (`afi-safi
   <family> loc-rib`), [as a peer of its own](#the-loc-rib-of-a-vrf);
 - a **Statistics Report** about each of them, when the target has a
@@ -1065,10 +1066,20 @@ Only what a neighbor sent is a neighbor's. A route the VRF imports —
 from another VRF or from a VPN route — redistributes or originates is in
 the VRF's table, and in neither RIB of any neighbor.
 
+**What a VRF's neighbors are sent.** What [The
+Adj-RIBs-Out](#the-adj-ribs-out) says of a neighbor holds for a
+neighbor of a VRF too: the O flag, a route reported when it is put in
+the neighbor's table with the attributes outbound policy left it, a
+withdraw when it is taken out, and nothing for a route sent again as it
+was. What the VRF imports, redistributes or originates is in it, as it
+is sent. It is the one place on the router these routes are seen: there
+is no `advertised-routes` command for a VRF.
+
 **The first pass.** When a session to the station opens, each VRF that
 reports sends the RIBs of its own neighbors, as the default instance
 sends those of its own: after the Peer Ups, without timestamps, each RIB
-of each neighbor closed by an End-of-RIB per family. The instances do
+of each neighbor closed by an End-of-RIB per family — what they sent,
+then what they are sent. The instances do
 this side by side, so a station reads the routes of one neighbor between
 those of another instance's; the header says whose each is.
 
@@ -1076,7 +1087,8 @@ A VRF that starts to report while the session is open — `bmp target`
 committed under it — is sent the same way, by itself and on that
 session: the Peer Ups of its neighbors, their routes from the tables,
 the End-of-RIBs. Nothing of the other instances is sent again. What a
-neighbor sent while its VRF did not report is in that pass, once. A VRF
+neighbor sent, or was sent, while its VRF did not report is in that pass,
+once. A VRF
 that stops reporting takes its neighbors' routes away with their Peer
 Downs.
 
@@ -1233,8 +1245,9 @@ BMP target collector1
   `running` or `complete`, and how many routes that pass has sent. It
   speaks of the default instance's neighbors; the first pass of a VRF is
   not in it.
-- **Adj-RIB-Out** is the same for what the neighbors are sent, while
-  the session is shown an Adj-RIB-Out. A second line, `Adj-RIB-Out:
+- **Adj-RIB-Out** is the same for what the default instance's
+  neighbors are sent, while the session is shown an Adj-RIB-Out; the
+  first pass of a VRF is not in it. A second line, `Adj-RIB-Out:
   ipv4 not sent, an egress task holds it`, is there when the target
   asks for the IPv4 one and the router runs with `sharding
   peer-sharding`.

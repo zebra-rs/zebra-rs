@@ -7,8 +7,7 @@
 //!   hold, in all and per family (gauges, read from the tables when the
 //!   report is made); and how many routes it is sent, as outbound policy
 //!   left them, of IPv4 and IPv6 unicast (RFC 8671 §6.2) — in all when
-//!   the session carries no other family. Of a neighbor of the default
-//!   instance: the Adj-RIBs-Out of a VRF's are not reported yet.
+//!   the session carries no other family.
 //! * Of the **Loc-RIB** (RFC 9069 §5.6): how many routes it holds, in all
 //!   and per family monitored.
 //!
@@ -157,8 +156,8 @@ pub fn neighbor(peer: &Peer, held: Option<&ShardAdjIn>, pooled_v4: Option<u64>) 
 }
 
 /// What a Statistics Report says, behind [`neighbor`], of the routes a
-/// neighbor of the default instance is sent, as outbound policy left
-/// them (RFC 8671 §6.2): for each family whose
+/// neighbor is sent, as outbound policy left them (RFC 8671 §6.2): for
+/// each family whose
 /// Adj-RIB-Out is reported, that the session carries and whose table the
 /// BGP task holds, how many it holds (type 17). Before them their sum
 /// (type 15), when that is all the neighbor is sent: when the session
