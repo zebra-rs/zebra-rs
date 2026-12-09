@@ -1,0 +1,101 @@
+# z1.yaml with the policy that drops invalid routes bound to what z1
+# sends to z2, in both families. z3 is sent everything, as before.
+rpki:
+  static:
+  # Names z1's own AS: 10.1.0.0/24 is valid.
+  - prefix: 10.1.0.0/24
+    origin-as:
+    - as: 65001
+  # Names another AS: 10.2.0.0/24 is invalid.
+  - prefix: 10.2.0.0/24
+    origin-as:
+    - as: 65009
+  # Names z1's AS, to /24 and no longer: 10.4.0.128/25 is invalid.
+  - prefix: 10.4.0.0/24
+    origin-as:
+    - as: 65001
+  # Names another AS: the redistributed 10.5.0.0/24 is invalid.
+  - prefix: 10.5.0.0/24
+    origin-as:
+    - as: 65009
+  # No VRP covers 10.3.0.0/24 or 2001:db8:3::/48: not-found.
+  - prefix: 2001:db8:1::/48
+    origin-as:
+    - as: 65001
+  - prefix: 2001:db8:2::/48
+    origin-as:
+    - as: 65009
+policy:
+- name: DROP-INVALID
+  entry:
+  - number: 10
+    action: deny
+    match:
+      rpki: invalid
+  - number: 20
+    action: permit
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.5.0.0/24
+        nexthop:
+        - address: 192.168.0.254
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    # IPv4 unicast is on for every neighbor unless it is turned off: on
+    # the IPv6 sessions it is, so that each family has one session and
+    # one outbound policy.
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          out: DROP-INVALID
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+        policy:
+          out: DROP-INVALID
+      enabled: true
+      remote-as: 65002
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65003
+    - remote-address: 2001:db8:60::3
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65003
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.0.0/24
+      - prefix: 10.2.0.0/24
+      - prefix: 10.3.0.0/24
+      - prefix: 10.4.0.128/25
+      redistribute:
+        static: {}
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:1::/48
+      - prefix: 2001:db8:2::/48
+      - prefix: 2001:db8:3::/48
