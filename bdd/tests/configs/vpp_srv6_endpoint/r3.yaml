@@ -1,0 +1,46 @@
+# r3: a locator of micro-SIDs, whose uN has the flavors PSP and USD. The
+# feature binds the locator to a VRF at its end, with `set` commands.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_srv6_endpoint_r3/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::3/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:23::2/64
+- if-name: e1
+  ipv6:
+    address: 2001:db8:34::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:3::/48
+    behavior: usid
+    flavor:
+    - psp
+    - usd
+router:
+  isis:
+    net: 49.0000.0000.0000.0003.00
+    hostname: r3
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+    - if-name: e1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true

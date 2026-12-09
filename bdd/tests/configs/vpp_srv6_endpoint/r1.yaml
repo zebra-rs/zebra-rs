@@ -1,0 +1,48 @@
+# r1: the first router of the line, with the host h1 behind e2. Its
+# locator is one of REPLACE-C-SID (RFC 9800): a block of 48 bits, then a
+# C-SID of 32, the node and the function. The End SID has the flavors PSP
+# and USD, the End.X SIDs PSP alone.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_srv6_endpoint_r1/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: e2
+  ipv6:
+    address: 2001:db8:1::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1:1::/64
+    behavior: replace
+    flavor:
+    - psp
+    - usd
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      passive: true
+      ipv6:
+        enabled: true
