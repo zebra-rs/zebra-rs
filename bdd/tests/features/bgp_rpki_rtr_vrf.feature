@@ -148,7 +148,7 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     And show command "show rpki cache rtr1" in namespace "z1" should not contain "Source address"
     And show command "show rpki cache rtr1" in namespace "z1" should not contain "TCP-AO"
     And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=1 open from=10.0.10.1"
-    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=1 recv v1 reset_query"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=1 recv v2 reset_query"
     And command "ip route show vrf mgmt" in namespace "z1" should eventually contain "10.0.10.0/24 dev h1"
     And command "ip route show" in namespace "z1" should not contain "10.0.10."
     And show command "show rpki table" in namespace "z1" should contain "10.1.0.0/24"
@@ -194,7 +194,7 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     And show command "show rpki cache rtr3" in namespace "z1" should contain "State: synced"
     When I apply config "z1-vrf.yaml" to namespace "z1"
     Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=2 open from=10.0.10.1"
-    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=2 recv v1 reset_query"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=2 recv v2 reset_query"
     And show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: synced"
     And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should not contain "conn=2"
 
@@ -205,7 +205,7 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     Given the test topology exists
     When I apply config "z1-source.yaml" to namespace "z1"
     Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 open from=10.0.10.9"
-    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 recv v1 serial_query session=7 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 recv v2 serial_query session=7 serial=1"
     And show command "show rpki cache rtr1" in namespace "z1" should eventually contain "State: synced"
     And show command "show rpki cache rtr1" in namespace "z1" should contain "Source address: 10.0.10.9"
     And show command "show rpki cache rtr1" in namespace "z1" should contain "Reset Queries: 2, Serial Queries: 1"
@@ -249,7 +249,7 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     And show command "show rpki cache rtr2" in namespace "z1" should contain "Session ID: 9, serial: 1"
     And show command "show rpki cache rtr2" in namespace "z1" should contain "Failures: 0, flushes: 0"
     And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=1 open from=10.0.10.9"
-    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=1 recv v1 reset_query"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=1 recv v2 reset_query"
     And show command "show rpki table" in namespace "z1" should contain "10.2.0.0/24"
     And show command "show rpki" in namespace "z1" should contain "VRPs: 4 (IPv4 3, IPv6 1)"
     And show command "show running-config" in namespace "z1" should contain "key-chain RTR;"
@@ -265,7 +265,7 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     And show command "show rpki table" in namespace "z1" should contain "10.2.0.0/24"
     And show command "show rpki cache rtr2" in namespace "z1" should contain "Session ID: 9, serial: 1"
     When I apply config "z1-ao.yaml" to namespace "z1"
-    Then command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=2 recv v1 serial_query session=9 serial=1"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=2 recv v2 serial_query session=9 serial=1"
     And show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: synced"
 
   # The VRF is deleted, and h1 is in the global table again, through
@@ -278,7 +278,7 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
   # would hold it until its own keepalive found out.
   Scenario: When the VRF is deleted its caches wait and their VRPs stay
     Given the test topology exists
-    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 recv v1 serial_query"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=3 recv v2 serial_query"
     And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should not contain "conn=3 closed"
     And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should not contain "conn=2 closed"
     And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should not contain "conn=1 closed"
@@ -304,13 +304,13 @@ Feature: An RPKI cache reached through a VRF, from a source address, under TCP-A
     When I execute "cp tests/configs/bgp_rpki_rtr_vrf/c1-b.vrps /tmp/bgp_rpki_rtr_vrf.c1.vrps" in namespace "h1"
     Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "state session=7 serial=2 vrps=3"
     When I apply config "z1-ao.yaml" to namespace "z1"
-    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=4 recv v1 serial_query session=7 serial=1"
-    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=4 send v1 cache_response session=7 announce=1 withdraw=0 serial=2"
+    Then command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=4 recv v2 serial_query session=7 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c1.log" in namespace "h1" should eventually contain "conn=4 send v2 cache_response session=7 announce=1 withdraw=0 serial=2"
     And show command "show rpki cache rtr1" in namespace "z1" should eventually contain "Session ID: 7, serial: 2"
     And show command "show rpki cache rtr2" in namespace "z1" should eventually contain "State: synced"
     And show command "show rpki cache rtr3" in namespace "z1" should eventually contain "State: synced"
-    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=3 recv v1 serial_query session=9 serial=1"
-    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should eventually contain "conn=2 recv v1 serial_query session=11 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c2.log" in namespace "h1" should eventually contain "conn=3 recv v2 serial_query session=9 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr_vrf.c3.log" in namespace "h1" should eventually contain "conn=2 recv v2 serial_query session=11 serial=1"
     And show command "show rpki table" in namespace "z1" should contain "10.1.2.0/24"
     And show command "show rpki" in namespace "z1" should contain "VRPs: 5 (IPv4 4, IPv6 1)"
 

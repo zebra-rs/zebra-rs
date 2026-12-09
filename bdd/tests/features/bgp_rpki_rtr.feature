@@ -1,6 +1,6 @@
 @serial
 @bgp_rpki_rtr
-Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
+Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810, 8210bis)
   As a network operator
   I want the router to learn its VRPs from RPKI caches, follow each
   change a cache announces, and keep validating with what it has when a
@@ -9,8 +9,9 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
   VRPs being configured by hand.
 
   `rpki cache NAME address A [port P]` names a cache. The router opens a
-  TCP connection to it and speaks RTR: a Reset Query for everything the
-  cache has, then, at each Serial Notify and at the Refresh interval, a
+  TCP connection to it and speaks RTR, in version 2
+  (draft-ietf-sidrops-8210bis) with a cache that speaks it: a Reset Query
+  for everything the cache has, then, at each Serial Notify and at the Refresh interval, a
   Serial Query for what changed. What a cache sends between Cache
   Response and End of Data is installed in one step at End of Data, and
   the routes the changed VRPs cover are looked at again where they are
@@ -19,11 +20,12 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
 
   The data of a cache outlives its connection. It goes when the cache is
   removed from the configuration, when the Session ID turns out not to
-  be the one the data came under (RFC 8210 section 5.1), and when the
-  Expire interval passes with no End of Data. The Expire interval cannot
-  be under 600 seconds, by RFC 8210 and by the configuration's range, so
-  this feature does not wait for it: the unit tests do, on a clock of
-  their own.
+  be the one the data came under (RFC 8210 section 5.1), on a fatal
+  error of a version 2 session (bgp_rpki_aspa.feature has that), and
+  when the Expire interval passes with no End of Data. The Expire
+  interval cannot be under 600 seconds, by RFC 8210 and by the
+  configuration's range, so this feature does not wait for it: the unit
+  tests do, on a clock of their own.
 
   The caches are tests/scripts/rtr_cache.py on h1. Each serves the VRPs
   of a file under /tmp and is steered by copying another file over it:
@@ -80,7 +82,7 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     Given the test topology exists
     Then show command "show rpki cache rtr1" in namespace "z2" should eventually contain "State: synced"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "Address: 192.168.0.10, port 3323"
-    And show command "show rpki cache rtr1" in namespace "z2" should contain "Protocol version: 1"
+    And show command "show rpki cache rtr1" in namespace "z2" should contain "Protocol version: 2"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "Session ID: 7, serial: 1"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "VRPs: 3 (IPv4 2, IPv6 1)"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "Refresh            -      1800    1800"
@@ -91,8 +93,8 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show rpki" in namespace "z2" should contain "VRPs: 3 (IPv4 2, IPv6 1)"
     And show command "show rpki" in namespace "z2" should contain "rtr1: 3, synced"
     And show command "show rpki prefix 10.1.0.0/24" in namespace "z2" should contain "rtr1"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 recv v1 reset_query"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v1 cache_response session=7 announce=3 withdraw=0 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 recv v2 reset_query"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v2 cache_response session=7 announce=3 withdraw=0 serial=1"
     And show command "show bgp" in namespace "z2" should eventually contain "V *>  10.1.0.0/24"
     And show command "show bgp" in namespace "z2" should eventually contain "I *>  10.2.0.0/24"
     And show command "show bgp" in namespace "z2" should eventually contain "N *>  10.3.0.0/24"
@@ -109,9 +111,9 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show rpki cache rtr1" in namespace "z2" should eventually contain "Session ID: 7, serial: 2"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "Connections: 1, Reset Queries: 1, Serial Queries: 1"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "VRPs: 3 (IPv4 2, IPv6 1)"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v1 serial_notify session=7 serial=2"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 recv v1 serial_query session=7 serial=1"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v1 cache_response session=7 announce=1 withdraw=1 serial=2"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v2 serial_notify session=7 serial=2"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 recv v2 serial_query session=7 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v2 cache_response session=7 announce=1 withdraw=1 serial=2"
     And show command "show rpki" in namespace "z2" should contain "1 added, 1 removed"
 
   # RFC 8210 section 8.3: the cache cannot say what changed since the
@@ -125,9 +127,9 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show rpki cache rtr1" in namespace "z2" should contain "Connections: 1, Reset Queries: 2, Serial Queries: 2"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "VRPs: 4 (IPv4 3, IPv6 1)"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "Failures: 0, flushes: 0"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 recv v1 serial_query session=7 serial=2"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v1 cache_reset"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v1 cache_response session=7 announce=4 withdraw=0 serial=3"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 recv v2 serial_query session=7 serial=2"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v2 cache_reset"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=1 send v2 cache_response session=7 announce=4 withdraw=0 serial=3"
     And show command "show bgp" in namespace "z2" should contain "V *>  10.3.0.0/24"
 
   # The cache restarts under Session ID 8 and closes its connections. The
@@ -142,8 +144,8 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show rpki cache rtr1" in namespace "z2" should eventually contain "State: synced"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "flushes: 1"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "Session ID 8, not 7: the cache's data is dropped"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "recv v1 serial_query session=7 serial=3"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "recv v1 error code=0 text=Session_ID_8,_not_7"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "recv v2 serial_query session=7 serial=3"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "recv v2 error code=0 text=Session_ID_8,_not_7"
     And show command "show bgp" in namespace "z2" should eventually contain "N *>  10.2.0.0/24"
     And show command "show bgp" in namespace "z2" should eventually contain "I *>  10.3.0.0/24"
     And show command "show bgp" in namespace "z2" should contain "V *>  10.1.0.0/24"
@@ -159,8 +161,8 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show rpki cache rtr1" in namespace "z2" should eventually contain "State: synced"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "flushes: 2"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "the cache reported Corrupt Data (0)"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "recv v1 serial_query session=8 serial=1"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "send v1 error code=0"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "recv v2 serial_query session=8 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "send v2 error code=0"
     And show command "show bgp" in namespace "z2" should eventually contain "N *>  10.3.0.0/24"
     And show command "show bgp" in namespace "z2" should contain "V *>  10.1.0.0/24"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "VRPs: 2 (IPv4 1, IPv6 1)"
@@ -183,8 +185,8 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show bgp ipv6" in namespace "z2" should contain "V *>  2001:db8:1::/48"
     When I execute "cp tests/configs/bgp_rpki_rtr/c1-e.vrps /tmp/bgp_rpki_rtr.c1.vrps" in namespace "h1"
     Then show command "show rpki cache rtr1" in namespace "z2" should eventually contain "State: synced"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "recv v1 serial_query session=9 serial=1"
-    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "send v1 cache_response session=9 announce=0 withdraw=0 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "recv v2 serial_query session=9 serial=1"
+    And command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "send v2 cache_response session=9 announce=0 withdraw=0 serial=1"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "flushes: 2"
     And show command "show bgp" in namespace "z2" should contain "V *>  10.1.0.0/24"
 
@@ -223,16 +225,18 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show bgp" in namespace "z2" should contain "V *>  10.2.0.0/24"
 
   # The second cache is replaced by one that speaks version 0 only. It
-  # answers the router's version 1 query with Error Report 4 in version
+  # answers the router's version 2 query with Error Report 4 in version
   # 0; the router comes back in version 0, at once, and asks for
-  # everything: a serial of the version 1 session means nothing in
-  # version 0. A version 0 End of Data carries no intervals.
+  # everything: a serial of the version 2 session means nothing in
+  # version 0. A version 0 End of Data carries no intervals. The step
+  # down is no failure of the session, and `show rpki cache` says why
+  # the session is in the version it is in.
   Scenario: The router falls back to version 0 for a cache that speaks no other
     Given the test topology exists
     When I execute "cp tests/configs/bgp_rpki_rtr/c2-v0.vrps /tmp/bgp_rpki_rtr.c2.vrps" in namespace "h1"
-    Then show command "show rpki cache rtr2" in namespace "z2" should eventually contain "Protocol version: 0"
+    Then show command "show rpki cache rtr2" in namespace "z2" should eventually contain "Protocol version: 0 (the cache speaks version 0, not 2: Unsupported Protocol Version (4): no version above 0)"
     And show command "show rpki cache rtr2" in namespace "z2" should eventually contain "State: synced"
-    And command "cat /tmp/bgp_rpki_rtr.c2.log" in namespace "h1" should eventually contain "recv v1 serial_query session=21 serial=2"
+    And command "cat /tmp/bgp_rpki_rtr.c2.log" in namespace "h1" should eventually contain "recv v2 serial_query session=21 serial=2"
     And command "cat /tmp/bgp_rpki_rtr.c2.log" in namespace "h1" should eventually contain "send v0 error code=4"
     And command "cat /tmp/bgp_rpki_rtr.c2.log" in namespace "h1" should eventually contain "recv v0 reset_query"
     And show command "show rpki cache rtr2" in namespace "z2" should contain "Refresh            -         -    3600"
@@ -240,8 +244,8 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     And show command "show rpki cache rtr2" in namespace "z2" should contain "VRPs: 1 (IPv4 1, IPv6 0)"
     And show command "show bgp" in namespace "z2" should eventually contain "V *>  10.1.0.0/24"
     And show command "show bgp" in namespace "z2" should eventually contain "N *>  10.2.0.0/24"
-    # The first cache is still in version 1.
-    And show command "show rpki cache rtr1" in namespace "z2" should contain "Protocol version: 1"
+    # The first cache is still in version 2.
+    And show command "show rpki cache rtr1" in namespace "z2" should contain "Protocol version: 2"
 
   # `clear rpki cache NAME` starts over with that cache: a new connection,
   # the seventh the first cache sees, and a Reset Query on it, where a
@@ -254,7 +258,7 @@ Feature: VRPs learned from RPKI caches over RTR (RFC 8210, RFC 6810)
     Given the test topology exists
     Then command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should not contain "conn=7"
     When I run "clear rpki cache rtr1" in namespace "z2"
-    Then command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=7 recv v1 reset_query"
+    Then command "cat /tmp/bgp_rpki_rtr.c1.log" in namespace "h1" should eventually contain "conn=7 recv v2 reset_query"
     And show command "show rpki cache rtr1" in namespace "z2" should eventually contain "State: synced"
     And command "cat /tmp/bgp_rpki_rtr.c2.log" in namespace "h1" should not contain "conn=4"
     And show command "show rpki cache rtr1" in namespace "z2" should contain "Session ID: 9, serial: 2"

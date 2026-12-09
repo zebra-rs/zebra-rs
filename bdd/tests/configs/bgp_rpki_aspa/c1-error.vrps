@@ -1,0 +1,9 @@
+# c1-b.vrps, and every query answered with Error Report 1 (Internal
+# Error).
+session 7
+timers 1800 30 3600
+error 1
+10.1.0.0/24 24 65001
+aspa 64496 64497
+aspa 64501 64497
+aspa 64502 64503 64504 64505

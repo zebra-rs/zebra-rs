@@ -1,0 +1,8 @@
+# rtr1 as it starts: one VRP and three ASPA records. AS 64499 says that
+# it has no provider.
+session 7
+timers 1800 30 3600
+10.1.0.0/24 24 65001
+aspa 64496 64497 64498
+aspa 64499 0
+aspa 64501 64497

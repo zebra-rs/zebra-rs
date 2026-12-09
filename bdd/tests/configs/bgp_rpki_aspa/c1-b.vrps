@@ -1,0 +1,8 @@
+# AS 64496 names one provider, not two; the record of AS 64499 is gone;
+# AS 64502 has one. The VRP is as it was.
+session 7
+timers 1800 30 3600
+10.1.0.0/24 24 65001
+aspa 64496 64497
+aspa 64501 64497
+aspa 64502 64503 64504 64505

@@ -1,0 +1,7 @@
+# c2-v1.vrps, and every query answered with Error Report 1 (Internal
+# Error).
+session 21
+version 1
+error 1
+10.2.0.0/24 24 65002
+aspa 64530 64531
