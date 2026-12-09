@@ -1,0 +1,40 @@
+interface:
+- if-name: lo
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: pe1-pea
+  ipv6:
+    address: 2001:db8:0:13::1/64
+- if-name: pe1-peb
+  ipv6:
+    address: 2001:db8:0:14::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: pe1
+    is-type: level-1-2
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: lo
+      ipv6:
+        enabled: true
+    - if-name: pe1-pea
+      network-type: point-to-point
+      metric: 1
+      hello:
+        interval: 1
+        multiplier: 3
+      ipv6:
+        enabled: true
+    - if-name: pe1-peb
+      network-type: point-to-point
+      metric: 1
+      ipv6:
+        enabled: true
