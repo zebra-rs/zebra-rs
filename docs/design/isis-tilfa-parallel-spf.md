@@ -152,6 +152,10 @@ the equivalence-test oracle and by OSPF until its conversion (§13).
 All modes return the same `BTreeMap<usize, Vec<RepairPath>>`
 (equivalence guaranteed — §9).
 
+One timeline chart per mode (draw.io; time across, CPU core down, one
+example of 8 destinations behind 3 protected nodes on 4 cores):
+`docs/design/images/tilfa-compute-mode-{serial,conservative,aggressive,sharding}.drawio`.
+
 ### 6.0 Serial (default) — sequential, no fan-out
 
 The per-target computation run as a plain loop on the `compute_spf`
@@ -176,8 +180,8 @@ The serial loop's body executed with `par_iter` — same closure, no
 shared SPF work between tasks:
 
 ```text
-precompute  p_sets[x]                                    (as in serial)
-par over targets t:  same body as serial                 (2 SPFs per task; PC recomputed per target — the simplicity tradeoff)
+par over distinct x:  p_sets[x] = P(x)                   (filters, on the pool)
+par over targets t:   same body as serial                (2 SPFs per task; PC recomputed per target — the simplicity tradeoff)
 ```
 
 `2·N` SPFs; concurrency `min(N, pool)`; tasks share only read-only
@@ -189,16 +193,26 @@ Two phases; the reduce is fused into the Q job so no global barrier
 holds `N` intermediate results:
 
 ```text
-phase A  par over distinct x:  pc_trees[x] = PC(x)      (|X| SPFs)
-         p_sets[x] precomputed as in conservative
+phase A  par over distinct x:  p_sets[x]   = P(x)       (filter, same job)
+                               pc_trees[x] = PC(x)      (|X| SPFs)
 phase B  par over targets t:
-             q = Q(t.d)                                  (N SPFs)
-             emit (t.d, repair_from_parts(…, pc_trees[t.x].get(t.d)))
+             pc = pc_trees[t.x].get(t.d)                 (none: no repair, no Q SPF)
+             q  = Q(t.d)                                 (≤ N SPFs)
+             emit (t.d, repair_from_parts(…, q, pc))
 ```
 
-`N + |X|` SPFs — full dedup; concurrency `min(N, pool)`; fastest
-wall-clock and lowest total CPU. Peak memory: `|X|` PC trees live for
-the whole run + `width` transient Q sets.
+At most `N + |X|` SPFs — full dedup; concurrency `min(N, pool)`;
+fastest wall-clock and lowest total CPU. Peak memory: `|X|` PC trees
+live for the whole run + `width` transient Q sets.
+
+Phase B reads the PC tree before it runs the Q SPF (2026-12-08). Q and
+PC do not read each other, and a target the PC tree does not reach has
+an empty repair list whatever its Q-space holds, so its Q SPF is not
+run. Two kinds of target are not reached: `d == x` (every directly
+connected neighbour that is a target) and a `d` reachable only through
+`x`. `q_spf` counts the SPFs run, so `targets − q_spf` is the number
+skipped. Serial, conservative and sharding still run the Q SPF for
+every target.
 
 ### 6.3 Sharding(K) — operator-bounded static task count
 
@@ -208,16 +222,16 @@ LPT-bin-packed by target count into ≤ `K` shards:
 ```text
 par over shards (≤ K concurrent):
     for (x, targets_of_x) in shard:        # groups processed contiguously
-        p  = p_sets[x];  pc = PC(x)        # once per group
+        p  = P(x);  pc = PC(x)             # once per group, inside the shard
         for t in targets_of_x:  q = Q(t.d); emit reduce(t)
-        # pc dropped at group end → ≤1 live PC tree per shard
+        # p and pc dropped at group end → ≤1 live P set + PC tree per shard
 ```
 
 Same `N + |X|` SPF count as aggressive (each `x`-group lands wholly in
 one shard), but at most `K` SPFs run concurrently — the operator's hard
 upper bound on TI-LFA parallelism, e.g. to reserve cores for BGP/BFD on
 a shared box. `K = 1` ≈ serial-with-dedup (useful baseline). Memory:
-`≤ K × (1 PC tree + 1 Q set)`.
+`≤ K × (1 PC tree + 1 P set + 1 Q set)`.
 
 ### 6.4 Summary
 
@@ -225,13 +239,27 @@ a shared box. `K = 1` ≈ serial-with-dedup (useful baseline). Memory:
 |---|---|---|---|---|
 | serial (default) | `2N` | 1 | read-only P-sets | 1 tree + 1 set (transient) |
 | conservative | `2N` | `min(N, pool)` | read-only P-sets | `W·(tree+set)` |
-| aggressive | `N+|X|` | `min(N, pool)` | P-sets + `|X|` PC trees | `|X|` trees + `W` sets |
-| sharding(K) | `N+|X|` | `min(K, pool)` | per-shard PC memo | `K·(tree+set)` |
+| aggressive | `≤ N+|X|` | `min(N, pool)` | P-sets + `|X|` PC trees | `|X|` trees + `W` sets |
+| sharding(K) | `N+|X|` | `min(K, pool)` | per-shard P set + PC memo | `K·(tree+2 sets)` |
 
 `sharding(1)` is the lowest-CPU single-threaded configuration
 (`N+|X|` SPFs, full dedup, no concurrency).
 
 `pool` = rayon global pool width (≈ cores), `W = min(N, pool)`.
+
+### 6.5 Where the P-space filters run (2026-12-08)
+
+`P(x)` is a filter, not an SPF, and there is one per distinct `x`. It
+runs where the mode's other work runs:
+
+- **serial** — on the `compute_spf` thread, before the loop. Rayon is
+  still never touched on a default config.
+- **conservative** — a `par_iter` over the distinct `x` before the
+  per-target tasks, which then share the sets read-only.
+- **aggressive** — in phase A, in the same job as `PC(x)`.
+- **sharding** — inside the shard, at the start of each `x`-group, so
+  the filters stay under the `K` bound and a shard holds one P set at a
+  time.
 
 ## 7. Code layout
 
@@ -384,8 +412,11 @@ Extend the `show isis spf` SPF-stats block (show.rs:2876):
 ```
 SPF stats:
   L1: last 12s ago, took 41ms, inflight=false, pending=false
-      ti-lfa: targets=998 mode=aggressive workers=16 spf{q=998 pc=8 dedup-saved=990} took 38ms
+      ti-lfa: targets=998 mode=aggressive workers=16 spf{q=990 pc=8 dedup-saved=990} took 38ms
 ```
+
+(`q` is below `targets` in aggressive mode by the targets whose Q SPF
+was skipped, §6.2 — here the 8 neighbours themselves.)
 
 plus a `tracing::debug!` line per run with the same fields. Stats ride
 `SpfOutput` (legacy + MT2 summed).
