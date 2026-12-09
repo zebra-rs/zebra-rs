@@ -1,0 +1,74 @@
+# pe2: a provider edge of an EVPN VPWS over MPLS (RFC 8214) whose
+# forwarding plane is VPP. zebra-rs programs VPP through the cradle plugin
+# (`system cradle`).
+#
+# - e1, the link to the customer, is the attachment circuit of two
+#   services. Nothing is configured on it: a `vpws` service names it, and
+#   zebra-rs tells the engine to cross-connect it once BGP has the route
+#   of the other end.
+# - eline1 is all of the port, eline2 is VLAN 30 of the same port.
+# - `encapsulation mpls`: zebra-rs takes a label for each service, which
+#   it advertises and under which the frames come back. The other PE is
+#   reached at its loop0 under its label, by the label IS-IS has to that
+#   address (segment routing): the router p is in between.
+# - iBGP EVPN to the other PE, between the loop0 addresses.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_vpws_mpls_pe2/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.2/32
+- if-name: e0
+  ipv4:
+    address: 10.0.23.2/30
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: pe2
+    is-type: level-2-only
+    segment-routing: mpls
+    te-router-id: 192.168.1.2
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 2
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.2
+    timer:
+      adv-interval:
+        ibgp: 1
+    afi-safi:
+    - name: evpn
+      encapsulation: mpls
+      vpws:
+      - name: eline1
+        evi: 100
+        local-service-id: 102
+        remote-service-id: 101
+        interface: e1
+      - name: eline2
+        evi: 200
+        local-service-id: 202
+        remote-service-id: 201
+        interface: e1
+        vlan: 30
+    neighbor:
+    - remote-address: 192.168.1.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 192.168.1.2
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true

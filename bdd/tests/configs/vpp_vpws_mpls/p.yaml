@@ -1,0 +1,42 @@
+# p: the router between the two PEs, with VPP as its forwarding plane. It
+# has no BGP and knows of no service: IS-IS with segment routing gives it
+# the label of each PE's loop0, which it takes off before the PE, as the
+# router before the last one does. What gets to the PE has the label of
+# the service alone.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_vpws_mpls_p/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.3/32
+- if-name: e0
+  ipv4:
+    address: 10.0.13.2/30
+- if-name: e2
+  ipv4:
+    address: 10.0.23.1/30
+router:
+  isis:
+    net: 49.0000.0000.0000.0003.00
+    hostname: p
+    is-type: level-2-only
+    segment-routing: mpls
+    te-router-id: 192.168.1.3
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 3
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
