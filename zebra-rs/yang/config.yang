@@ -683,6 +683,19 @@ module config {
           ext:help "cradle eBPF data-plane gRPC endpoint";
           type string;
         }
+        leaf probe {
+          ext:help "Probe an externally-run engine for liveness";
+          type boolean;
+          description
+            "Probe the engine of `system cradle enabled` (one zebra-rs does
+             not run itself) every second: a fresh connection and a
+             `GetStats`. An engine that stops answering is taken down and
+             one that answers again, or restarted in between, has its
+             ports and the FIB mirror replayed. Off by default: the engine
+             is then taken to be there from the start, programmed once,
+             and never declared down. An engine `system ebpf enabled`
+             manages is supervised regardless of this leaf.";
+        }
       }
       // SONiC's Forwarding Plane Manager southbound. When enabled, FIB
       // route installs are teed to `fpmsyncd` over TCP in addition to the

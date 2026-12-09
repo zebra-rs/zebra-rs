@@ -35,8 +35,11 @@ struct Engine {
     endpoint: String,
     /// `true` for the managed engine (`system ebpf enabled`): adopt-or-spawn.
     /// `false` for an external engine (`system cradle enabled` alone): the
-    /// loop only probes it, and never spawns or kills anything.
+    /// loop never spawns or kills anything.
     managed: bool,
+    /// Whether the loop of an external engine probes it (`system cradle
+    /// probe`); always `false` for a managed one. A change restarts it.
+    probe: bool,
     /// The `--ebpf-mode` this engine was spawned with; a change restarts it.
     mode: Option<String>,
     /// Flipping this to `true` asks the loop to stop: it SIGTERMs a child
@@ -144,6 +147,9 @@ pub struct Cradle {
     cradle_enabled: bool,
     /// Staged `system cradle grpc-endpoint` override.
     grpc_endpoint: Option<String>,
+    /// Staged `system cradle probe`: probe an external engine for liveness.
+    /// Off, the engine is taken to be up for as long as the tee is enabled.
+    cradle_probe: bool,
     /// Staged `interface <name> ebpf enabled` leaves, keyed by if-name.
     if_ebpf: BTreeMap<String, bool>,
     /// Ifindexes another subsystem (BFD) has asked to attach automatically —
@@ -224,6 +230,7 @@ impl Cradle {
             ebpf_mode: None,
             cradle_enabled: false,
             grpc_endpoint: None,
+            cradle_probe: false,
             if_ebpf: BTreeMap::new(),
             bfd_ports: std::collections::HashSet::new(),
             port_rx,
@@ -298,6 +305,9 @@ impl Cradle {
                     }
                     "/system/cradle/grpc-endpoint" => {
                         self.grpc_endpoint = if msg.op.is_set() { args.string() } else { None };
+                    }
+                    "/system/cradle/probe" => {
+                        self.cradle_probe = msg.op.is_set() && args.boolean().unwrap_or(false);
                     }
                     "/interface/ebpf/enabled" => {
                         let Some(if_name) = args.string() else { return };
@@ -895,9 +905,14 @@ impl Cradle {
         use std::fmt::Write;
 
         let endpoint = self.endpoint();
-        // An external engine: the tee alone, probed and never spawned.
+        // An external engine: the tee alone, never spawned, and probed
+        // only with `system cradle probe`.
         let external = self.cradle_enabled && !self.ebpf_enabled;
-        let engine = if external && self.status.up {
+        let engine = if external && !self.cradle_probe && self.status.up {
+            "external (not probed, taken to be up; never spawned)".to_string()
+        } else if external && !self.cradle_probe {
+            "down (external engine; not probed, never spawned)".to_string()
+        } else if external && self.status.up {
             "external (probed for liveness; never spawned)".to_string()
         } else if external {
             "down (external engine not answering; probing, never spawned)".to_string()
@@ -1172,10 +1187,15 @@ impl Cradle {
         let desired = (managed || self.cradle_enabled).then(|| self.endpoint());
         // `--ebpf-mode` only reaches an engine we spawn.
         let mode = self.ebpf_mode.clone().filter(|_| managed);
+        // `system cradle probe` only concerns an engine we do not run.
+        let probe = self.cradle_probe && !managed;
         // Restart on endpoint OR mode change — the mode is applied to the child
         // only at spawn (`--ebpf-mode`), so a live change must respawn it.
+        // Turning the probe of an external engine on or off restarts its loop.
         let unchanged = match (&self.engine, &desired) {
-            (Some(e), Some(ep)) => e.endpoint == *ep && e.managed == managed && e.mode == mode,
+            (Some(e), Some(ep)) => {
+                e.endpoint == *ep && e.managed == managed && e.mode == mode && e.probe == probe
+            }
             (None, None) => true,
             _ => false,
         };
@@ -1220,14 +1240,22 @@ impl Cradle {
                     supervisor::run(ep, spawn_mode, shutdown_rx, events).await;
                 })
             } else {
-                info!("cradle: probing external engine at {endpoint} (never spawned)");
+                if probe {
+                    info!("cradle: probing external engine at {endpoint} (never spawned)");
+                } else {
+                    info!(
+                        "cradle: external engine at {endpoint} taken to be up \
+                         (not probed, never spawned; see `system cradle probe`)"
+                    );
+                }
                 Task::spawn(async move {
-                    supervisor::run_external(ep, shutdown_rx, events).await;
+                    supervisor::run_external(ep, probe, shutdown_rx, events).await;
                 })
             };
             self.engine = Some(Engine {
                 endpoint,
                 managed,
+                probe,
                 mode,
                 shutdown,
                 task,
@@ -1773,9 +1801,10 @@ mod tests {
     async fn show_ebpf_reports_an_external_engine() {
         let mut c = test_cradle();
         c.cradle_enabled = true;
+        c.cradle_probe = true;
         c.grpc_endpoint = Some(NO_ENGINE.to_string());
         c.reconcile_engine();
-        assert!(c.engine.as_ref().is_some_and(|e| !e.managed));
+        assert!(c.engine.as_ref().is_some_and(|e| !e.managed && e.probe));
         let down =
             "  Engine:          down (external engine not answering; probing, never spawned), for ";
         let text = c.render_show(false).await;
@@ -1805,6 +1834,38 @@ mod tests {
         );
     }
 
+    /// Without `system cradle probe` an external engine is not dialed: its
+    /// loop reports it up at once, whatever is at the endpoint, and `show
+    /// ebpf` says so. Setting the leaf restarts the loop as a probe loop.
+    #[tokio::test]
+    async fn an_external_engine_is_not_probed_unless_asked() {
+        let mut c = test_cradle();
+        c.cradle_enabled = true;
+        c.grpc_endpoint = Some(NO_ENGINE.to_string());
+        c.reconcile_engine();
+        assert!(c.engine.as_ref().is_some_and(|e| !e.managed && !e.probe));
+        let ev = c.events_rx.recv().await.expect("the loop reports up");
+        assert_eq!(ev, EXTERNAL_UP, "nothing answers at the endpoint");
+        c.process_engine_event(ev);
+        let text = c.render_show(false).await;
+        let up = "  Engine:          external (not probed, taken to be up; never spawned), up ";
+        assert!(text.contains(up), "{text}");
+
+        c.cradle_probe = true;
+        c.reconcile_engine();
+        assert!(c.engine.as_ref().is_some_and(|e| e.probe));
+        assert!(!c.status.up, "the status restarts with the probe loop");
+
+        // The leaf means nothing for an engine zebra-rs runs itself.
+        c.cradle_enabled = false;
+        c.reconcile_engine();
+        c.ebpf_enabled = true;
+        c.reconcile_engine();
+        assert!(c.engine.as_ref().is_some_and(|e| e.managed && !e.probe));
+        c.ebpf_enabled = false;
+        c.reconcile_engine();
+    }
+
     /// An external engine's status is only what its own probe loop says.
     /// The managed loop it replaces reports `Down` late, once its child has
     /// stopped, and the probe loop reports `Up` once per instance: that
@@ -1818,6 +1879,7 @@ mod tests {
         c.engine = Some(Engine {
             endpoint: c.endpoint(),
             managed: true,
+            probe: false,
             mode: None,
             shutdown,
             task: Task::spawn(async {}),

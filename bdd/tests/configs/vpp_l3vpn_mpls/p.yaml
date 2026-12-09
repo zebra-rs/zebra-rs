@@ -5,6 +5,7 @@ system:
   cradle:
     enabled: true
     grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_l3vpn_mpls_p/cradle.sock
+    probe: true
 interface:
 - if-name: loop0
   ipv4:
