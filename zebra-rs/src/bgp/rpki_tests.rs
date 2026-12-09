@@ -270,14 +270,22 @@ impl Lab {
         self.settle().await;
     }
 
-    /// [`Self::announce`] without waiting for the pool.
-    fn announce_only(&mut self, from: usize, prefix: &str, path: &str, nh: &str) {
+    /// [`Self::announce_only`] with the attribute changed by `edit` first.
+    fn announce_with(
+        &mut self,
+        from: usize,
+        prefix: &str,
+        path: &str,
+        nh: &str,
+        edit: impl FnOnce(&mut BgpAttr),
+    ) {
         let mut packet = UpdatePacket::new();
         let mut attr = BgpAttr {
             origin: Some(Origin::Igp),
             aspath: Some(As4Path::from_str(path).unwrap()),
             ..Default::default()
         };
+        edit(&mut attr);
         match prefix.parse::<IpNet>().unwrap() {
             IpNet::V4(prefix) => {
                 attr.nexthop = Some(BgpNexthop::Ipv4(nh.parse().unwrap()));
@@ -293,6 +301,11 @@ impl Lab {
         }
         packet.bgp_attr = Some(attr);
         self.receive(from, packet);
+    }
+
+    /// [`Self::announce`] without waiting for the pool.
+    fn announce_only(&mut self, from: usize, prefix: &str, path: &str, nh: &str) {
+        self.announce_with(from, prefix, path, nh, |_| {});
     }
 
     /// A RIB next hop reply: `nh` resolves, or stops resolving.
@@ -1379,3 +1392,6 @@ mod originated;
 
 #[path = "rpki_egress_tests.rs"]
 mod egress;
+
+#[path = "rpki_state_community_tests.rs"]
+mod state_community;

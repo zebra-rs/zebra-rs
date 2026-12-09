@@ -1204,7 +1204,13 @@ smallest first and one at a time, is my decision; it was not asked.
   per-neighbor send knob for iBGP (must join `UpdateGroupSig`); an
   option to take the state from an iBGP peer's community. Low priority:
   NLNOG advises against signalling the state over iBGP because every
-  state change becomes an iBGP update.
+  state change becomes an iBGP update. The user moved it before 8d
+  ("Go on to PR 8c.", 2026-12-09) and chose the knobs: two leaves per
+  neighbor, `rpki { send-state-community; accept-state-community; }`,
+  both off by default, allowed on an eBGP neighbor too. Splitting it in
+  three is mine: **8c-1** the codec, the show and the RFC's default
+  rules, with no knob — built, below; **8c-2** `accept-state-community`;
+  **8c-3** `send-state-community`.
 
 **PR 8a as built.**
 
@@ -1425,6 +1431,48 @@ smallest first and one at a time, is my decision; it was not asked.
 * **Not done.** RFC 8893 §4's SHOULDs: a validating policy run after
   the other outbound ones, and a list of the announcements not sent
   because invalid. Labeled unicast (8d).
+
+**PR 8c-1 as built.**
+
+* **Codec** (`crates/bgp-packet`, `attrs/ext_com.rs`):
+  `ExtCommunityType::NonTransOpaque = 0x43`,
+  `ORIGIN_VALIDATION_STATE_SUBTYPE = 0x00`,
+  `ExtCommunityValue::{is_origin_validation_state,
+  as_origin_validation_state, origin_validation_state}`. The reserved
+  octets are ignored on receipt and zero when built. Shown as
+  `rpki-state:valid|not-found|invalid`, `rpki-state:<n>` above 2.
+* **On receipt** (`origin_validation_state_ingress`, called once per
+  UPDATE in `route_from_peer` next to the `local-as` prepend, so every
+  family, the default instance and every VRF): from an eBGP neighbor
+  every instance is removed without being read (§2 MUST); from an iBGP
+  neighbor the values above 2 are discarded and logged (warn, with the
+  neighbor and the values) and the greatest of the rest is kept, as one
+  instance with zero reserved octets. Discarding the out-of-range
+  values before taking the greatest is my reading of the two rules
+  together: read literally, {0, 5} keeps 5 and then discards it,
+  leaving nothing; this keeps the 0. The state the community carries
+  is not read: that is 8c-2.
+* **Toward an eBGP neighbor** the community is removed in
+  `strip_ibgp_only_attrs`, which every egress builder calls for an eBGP
+  neighbor: unicast and VPN (`route_update_ipv4` / `_ipv6`), labeled,
+  EVPN, MUP and flowspec; and in the Link-State builder
+  (`bgpls_out_attr`), which clears LOCAL_PREF on its own.
+* **Tests.** In `crates/bgp-packet`: the layout, the display, the
+  reserved octets ignored, other types and sub-types not taken.
+  `bgp/rpki_state_community_tests.rs` (the lab, N=1 and with a pool,
+  both families): dropped from an eBGP neighbor with the other extended
+  communities kept; from an iBGP one the greatest defined state kept;
+  an attribute left with nothing removed; a route from an iBGP neighbor
+  sent to an eBGP one without it; the rule's return value and the
+  reserved octets; an invalid kept over valid and not-found; the
+  Link-State builder's eBGP test also checks the community is gone.
+  **Mutants:** 19 (the call and its neighbor type, the eBGP and iBGP
+  branches, which value is kept, the returned values, the removal, the
+  two egress strips, the codec's type, sub-type, octet and names), all
+  caught; "2 counts as out of range" survived the first run, until the
+  test kept an invalid.
+* **BDD.** None in 8c-1: nothing in the tree sends the community before
+  8c-3, whose BDD feature covers the receive rules too.
 
 ### PR 9 — ASPA (§7), in four PRs
 

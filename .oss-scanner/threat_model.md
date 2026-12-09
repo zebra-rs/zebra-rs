@@ -69,7 +69,12 @@ Untrusted:
   `match rpki` reads the state of that origin (RFC 8893,
   `egress_validity`), and each change of the VRPs sends that neighbor
   again the routes inside the changed prefixes — its whole IPv4 unicast
-  table with an egress task (`route_rpki_egress_soft_out`); each cache
+  table with an egress task (`route_rpki_egress_soft_out`). The RFC 8097
+  origin validation state community is dropped from an eBGP neighbor's
+  UPDATE and not sent to an eBGP neighbor; from an iBGP neighbor one
+  instance is kept and shown, and does not change the route's state
+  (`origin_validation_state_ingress` in `zebra-rs/src/bgp/route.rs`);
+  each cache
   can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`),
   1,000,000 ASPA records and 4,000,000 Provider ASes in them
   (`MAX_ASPAS`, `MAX_PROVIDER_ASES`), over one answer or a series of
