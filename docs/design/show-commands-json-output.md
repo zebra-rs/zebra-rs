@@ -116,6 +116,7 @@ its non-VRF sibling** in the tables below.
 | `show bgp neighbor <addr> received-routes [ipv6\|vpnv4\|evpn]` | Adj-RIB-In | ✅ |
 | `show bgp neighbor <addr> rtcv4` | IPv4 Route Target Constraints | ✅ |
 | `show bgp rpki <valid\|invalid\|not-found> [ipv4\|ipv6]` | Loc-RIB routes in one RPKI validation state | ✅ |
+| `show bgp aspa <valid\|invalid\|unknown> [ipv4\|ipv6]` | Loc-RIB routes whose AS_PATH the ASPA verification found so | ✅ |
 | `show bgp neighbor-group [<name>]` | Neighbor-group inheritance state | ✅ |
 | `show bgp update-group [<id>]` | Update-groups (IOS-XR style) | ✅ |
 | `show bgp mup [summary]` | Mobile User Plane RIB (SAFI 85) | ✅ |
@@ -247,7 +248,9 @@ customer` an array of one, or of none. A VRP is `{ prefix, max_length, origin_as
 `show rpki prefix` is `{ prefix, origin_as?, validation_state?, vrps:
 [...] }`, each VRP there with `matches` and, when it does not match,
 `reason`. The BGP route views carry `rpki_validation_state` while `rpki`
-is configured.
+is configured, and `aspa_verification_state` (`valid`, `unknown` or
+`invalid`) on each route whose AS_PATH was verified against the ASPA
+records: the key is absent from a route that was not.
 
 ## Policy / route-policy objects (`zebra-rs/src/policy/show.rs`)
 

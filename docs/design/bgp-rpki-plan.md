@@ -483,11 +483,15 @@ zebra-rs/src/rpki/
   table.rs    RpkiState, Vrp, VrpTable + validate(), RpkiDb
   aspa.rs     AspaTable: per customer AS, each source's providers and
               the effective set (§7.3)
+  verify.rs   AspaState, Validity (the two states of a route), the
+              verification of an AS_PATH against the AspaTable (§7.4)
   config.rs   /rpki/... callbacks
   show.rs     show rpki ...
 zebra-rs/src/bgp/rpki.rs      RpkiView (the database as one instance reads
-                              it), the Adj-RIB-In walk, the shard's side
-                              of a re-evaluation
+                              it), the Adj-RIB-In walks (by prefix for
+                              the VRPs, by customer AS for the ASPA
+                              records), the shard's side of a
+                              re-evaluation
 crates/bgp-packet/            OriginAs, As4Path::origin_as
 ```
 
@@ -523,6 +527,8 @@ enum Message { Subscribe { who: String, tx } }
 enum RpkiRx {
     Changed { v4: Arc<[Ipv4Net]>, v6: Arc<[Ipv6Net]> },  // prefixes of the VRPs that changed
     ChangedAll,                                           // initial sync, or a very large delta
+    AspaChanged { customers: Arc<[u32]> },                // PR 9c: customer ASes whose providers changed
+    AspaChangedAll,                                       // PR 9c: as ChangedAll, for the ASPA records
 }
 ```
 
@@ -1182,11 +1188,12 @@ bytes, enforce the fixed length of each type, and never panic on input.
 * **PR 9a — codec: RTR version 2 and the ASPA PDU — built.** §7.1.
 * **PR 9b — the client in version 2, the ASPA table, `show rpki aspa`
   — built.** No effect on routing. §7.2, §7.3.
-* **PR 9c — verification, `match aspa`, the show line, re-evaluation.**
-  §7.4.
-* **PR 9d — documentation.** The book's RPKI chapter, the policy and
-  show chapters, the supported-RFC appendix; `CHANGELOG.yaml` at the
-  release cut.
+* **PR 9c — verification, `match aspa`, the show line, re-evaluation
+  — built.** §7.4.
+* **PR 9d — documentation.** `CHANGELOG.yaml` at the release cut. PR
+  9c wrote the book's part with the code (the RPKI chapter, `match
+  aspa`, the supported-RFC appendix), as PR 9b did for the records, so
+  that the book never says of a build what that build does not do.
 
 **PR 9a as built.**
 
@@ -1343,6 +1350,153 @@ their own.
   the step down needs an answer. None of the three caches does that.
   `Last change` in `show rpki` is the last change of the VRPs; a change
   of the ASPA records is in the trace only.
+
+**PR 9c as built.** Questions 10 to 13 of §7.6 were not answered; each
+is built as proposed there, and marked so.
+
+* **The verification** (`rpki/verify.rs`). `verify(table, neighbor,
+  path)` is §5.5 and §5.6 over the path with consecutive duplicates
+  removed: one function finds the bounds of a ramp (§5.4) from either
+  end, and the two procedures differ in whether there is a down-ramp
+  and in the first-AS step. `AspaNeighbor` is what the procedures need
+  of a neighbor: its AS, the procedure its role calls for, and the AS
+  this router puts in front of its paths, if any (below). Invalid
+  without a look at the table: no AS_PATH or an empty one, a first AS
+  that is not the neighbor's (not for a route server), a segment that
+  is not an AS_SEQUENCE — an AS_SET as the draft has it, and the two
+  confederation segments, which an eBGP neighbor does not send. AS 0 on
+  a path is nobody's provider: in a record it says "no provider". There
+  are no confederation sessions in zebra-rs to leave out (§6.2).
+* **Two states, one value.** A row has `rpki: Validity { origin, aspa
+  }`, and every policy function takes that value. `AspaState` is
+  `Valid`, `Unknown`, `Invalid` and `Unverified` (question 10, as
+  proposed): the default, and what a route has that was not received
+  from a verified neighbor — VPN, EVPN, BGP-LS, originated,
+  redistributed, imported — or was received while nothing feeds the
+  table.
+* **Who is verified.** An eBGP neighbor with a configured
+  `otc-local-role`. It is the configured role, as the OTC rules read
+  it, whether the neighbor sent its own or not; a change of it bounces
+  the session, so every stored row was received under the role the
+  neighbor has now. No knob for a "Complex" neighbor (question 12, as
+  proposed).
+* **`local-as`.** The ingress prepend puts the substitute AS in front of
+  the AS_PATH before the route is stored, and `enforce-first-as` is
+  judged before it for that reason. The verification is given the
+  stored path, on receipt and at every re-evaluation, so it takes a
+  leading substitute AS off first. Found while the book was written,
+  before the PR was opened: without it every route of such a neighbor
+  was invalid by the first-AS step. `no-prepend` can change without a
+  bounce, so the rows of one neighbor can be of both kinds; a path that
+  does not start with the substitute is read as it is.
+* **In use by configuration.** `RpkiDb::aspa_active()`: a cache is
+  configured, or `rpki aspa` has a record. A static VRP alone does not
+  bring the verification in. While it is not in use every route is
+  unverified, no ASPA line is shown, and `match aspa` matches nothing.
+  Had it been "the table has a record", the routes of a router whose
+  one cache is still connecting would be unverified and let in by a
+  policy that drops invalid ones, and all be looked at again a second
+  later; as built they are unknown for that second, which is what the
+  records say.
+* **Where the outcome is found.** On main, once for an UPDATE: the
+  outcome is the path's and the neighbor's, the same for every prefix,
+  and main is where the neighbor is known. The shard is handed it
+  (`ShardUpdateV4.aspa`, `ShardRouteBatchV4.aspa`) and stores it beside
+  the origin state it finds itself for each prefix. IPv6 unicast is
+  main's at every shard count.
+* **Messages.** `RpkiRx::AspaChanged { customers }` after a change of
+  the providers in effect of those customer ASes, `AspaChangedAll`
+  above 10,000 of them, at a subscription, and when `aspa_active()`
+  flips at a commit. Always after the table write.
+* **Re-evaluation (§5.8).** `ShardMsg::AspaReverifyV4 { neighbors,
+  customers, replay_all }`: main names the verified neighbors, each
+  with its `AspaNeighbor`, since a shard does not know them. A shard
+  walks their Adj-RIB-In rows, passes over a path with none of the
+  customer ASes on it, verifies the others again, and answers for the
+  rows whose outcome changed with the messages of PR 3: a row to
+  receive again (`RpkiReplayV4`) when the neighbor's inbound policy, or
+  an outbound policy of the family, has a `match aspa`
+  (`PolicyList::uses_aspa`, which follows `call`), and the state set in
+  place otherwise (`RpkiStateV4`). IPv6 unicast is walked on main
+  (`route_restate_v6`, shared with the VRP walk). A VRF's instance does
+  the same without a pool.
+* **A race, found by reading the replay path and closed.** With a pool,
+  a row handed to main for a replay carries the states it had when the
+  shard looked. One End of Data changes both tables, so main gets
+  `Changed` and `AspaChanged` back to back and broadcasts two walks;
+  the replay the first one asks for reaches main after the shard has
+  run the second, with the older ASPA outcome on it. Where no policy
+  has a `match aspa` the second walk sets the new outcome in place, and
+  the replay then wrote the old one over it, to stay. Main now verifies
+  the AS_PATH afresh when it builds a replay, as it does for an UPDATE:
+  whatever changes later is followed by a walk that is sent to the
+  shard after that replay. The origin state never had the problem: the
+  shard finds it when it stores the row.
+* **No index from AS to paths** (the measurement §7.4 asks for). A
+  model of the walk — the daemon's `verify`, its AS_PATH type behind an
+  `Arc` for each row, rows in a `BTreeMap`, paths of four to seven ASes
+  out of 80,000, release build, one core of the development host —
+  over 1,000,000 rows: 0.10 to 0.15 s when every row is verified (5,000
+  and 80,000 records), 0.02 s when one customer AS changed (the pass
+  reads each path and verifies about fifty rows), 0.05 s for a thousand
+  customer ASes. An index would save the read of the paths, 20 ns a
+  row, and cost a map entry for each (AS, path) pair, kept in step at
+  every UPDATE. Not worth it at these numbers. A path that many rows
+  share is verified once for each of them: the rows of the Adj-RIB-In
+  hold the attributes as they came, each its own copy, and the interned
+  ones are the Loc-RIB's.
+* **Policy.** `match aspa {valid|invalid|unknown}`, a leaf beside `match
+  rpki`; both in one entry both have to hold. An entry with `match
+  aspa` does not match an unverified route, and so no EVPN or BGP-LS
+  route; OSPF passes such an entry over in a redistribution policy, as
+  it does one with `match rpki`. Invalid is policy's alone (question
+  11, as proposed).
+* **Show.** `ASPA verification state: …` in `show bgp <prefix>` while
+  the verification is in use, `unverified` included, so that a neighbor
+  without a role shows; the JSON key `aspa_verification_state` on
+  verified routes only. `show bgp aspa {valid|unknown|invalid}
+  [ipv4|ipv6]`, in the default instance and under `show bgp vrf`. No
+  column (question 13, as proposed).
+* **Tests.** The procedures by themselves in `rpki/verify.rs`: one test
+  goes through every path of up to five ASes out of four, from each
+  kind of neighbor, against a sample of the tables in which each of the
+  four has no record, a record of AS 0 or a record of some of the other
+  three, and holds the outcome against §5.5 and §5.6 written out a
+  second time with the draft's own indices. In a BGP instance with the
+  real RPKI task, at one shard and with a pool of two
+  (`bgp/aspa_tests.rs`, on the lab of `bgp/rpki_tests.rs`), and in a VRF
+  (`bgp/vrf/aspa_tests.rs`). The grammar in `config/rpki_tests.rs`.
+  Mutants: 61 of `verify.rs`, each caught by a test; 57 of the BGP side,
+  one for each place the outcome is found, handed on, walked for or read
+  by a policy or a show. Four of the 57 were caught by nothing at first
+  — a VPNv4 and a VPNv6 route given the states of a unicast one, the
+  outbound policies of the other address family asked whether a row is
+  to be received again, `show bgp aspa … ipv6` listing every route — and
+  have a test each now. The race above is caught by the scenario with a
+  pool and by no other.
+* **BDD.** `bgp_rpki_aspa_verify.feature`, 14 scenarios: a customer's
+  routes with a path that is valid and one that is unknown, a neighbor
+  without a role, an invalid path with no policy and with `match aspa
+  invalid` as a deny, a provider put into a record and taken out of it
+  by the configuration and by a cache's delta (with a VRP in the same
+  delta), the same path under the other role, and `rpki` deleted. The
+  Route Refresh counters of both ends stand still through every change
+  of the records. On the build of main before this PR the first and the
+  last scenario pass (the topology and its teardown) and the twelve
+  between them fail.
+* **Found and not changed.**
+  * A commit that defines a policy and binds it to a neighbor's inbound
+    side sends that neighbor two Route Refreshes; binding a policy that
+    exists sends one. Seen in the BDD run, which now defines the policy
+    one commit before it binds it; not traced further. That an inbound
+    policy change sends a Route Refresh at all, with the Adj-RIB-In
+    always stored, is the finding of PR 3.
+  * `no-prepend` under `local-as` takes effect without a bounce, so a
+    neighbor's stored routes can be of both kinds: with the substitute
+    AS in front and without. The verification reads either; what else
+    reads the stored path was not looked at.
+  * A VRF's Adj-RIB-In cannot be shown (the finding of PR 4), so the
+    outcome of a route a VRF neighbor's policy dropped cannot be read.
 
 ## 7. ASPA
 
@@ -1528,7 +1682,10 @@ not remembered (§6, PR 9b as built).
   many routes share it (attributes are interned), and a row is replayed
   through the soft-in path of §5.4 only when its state changed. The
   first sync is a pass over everything. Whether an index from AS to
-  paths is worth its memory is measured in PR 9c, not assumed.
+  paths is worth its memory is measured in PR 9c, not assumed. (As
+  built, §6 "PR 9c as built": measured, no index; and the rows of the
+  Adj-RIB-In do not share their attributes, so a path is verified for
+  each row that has it.)
 * **CLI.** `match aspa {valid|invalid|unknown}` in `ch-05-02`'s terms; a
   detail line and a JSON key in `show bgp <prefix>`; `show bgp aspa
   {valid|invalid|unknown}` beside `show bgp rpki`.
@@ -1564,17 +1721,22 @@ Each has a proposal. None blocks PR 9a.
     by no `match aspa` clause, or `unknown`? *Proposal: a fourth state.
     `unknown` says the ASPA data did not settle it; a neighbor without a
     role is a gap in the configuration, and the two should not look
-    alike.*
+    alike.* **Built in PR 9c as proposed (`unverified`); the question
+    was not answered.**
 11. **Invalid: policy only, or ineligible without a policy?** The draft
     recommends ineligible. *Proposal: policy only, as question 6 was
     closed for origin validation; the book gives the two-line policy.*
+    **Built in PR 9c as proposed; the question was not answered.** The
+    book's "Not yet" list says that this is short of the draft's SHOULD.
 12. **A neighbor whose relationship differs by prefix** (§6.4,
     "Complex"). The draft lets an operator apply the downstream
     procedure to such a session. *Proposal: no knob in the first cut;
-    the role decides.*
+    the role decides.* **Built in PR 9c as proposed; the question was
+    not answered.**
 13. **A column in `show bgp`.** The origin-validation column already
     shifts every route line. *Proposal: no second column; the detail
-    line, the JSON key and `show bgp aspa`.*
+    line, the JSON key and `show bgp aspa`.* **Built in PR 9c as
+    proposed; the question was not answered.**
 14. **A fatal error in a version 2 session flushes at once** (§7.1),
     where a version 1 session keeps the data until Expire. It follows
     the draft and makes a cache's behaviour depend on the version it

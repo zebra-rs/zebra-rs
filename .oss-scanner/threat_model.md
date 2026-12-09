@@ -62,9 +62,22 @@ Untrusted:
   can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`),
   1,000,000 ASPA records and 4,000,000 Provider ASes in them
   (`MAX_ASPAS`, `MAX_PROVIDER_ASES`), over one answer or a series of
-  them, and walk its BGP tables again at each change of the VRPs. The
-  ASPA records are held and shown (`zebra-rs/src/rpki/aspa.rs`, `show
-  rpki aspa`) and no route is checked against them. The text of an
+  them, and walk its BGP tables again at each change of the VRPs. What
+  a cache says in its ASPA records (`zebra-rs/src/rpki/aspa.rs`)
+  decides as well what the verification of the AS_PATH comes to (valid
+  / invalid / unknown, `zebra-rs/src/rpki/verify.rs`) for every IPv4
+  and IPv6 unicast route of an eBGP neighbor that has an
+  `otc-local-role`, in every VRF, and so what `match aspa` in a policy
+  accepts or drops: a cache can make a route invalid, or a leaked one
+  valid, by the providers it names for an AS on the path. Each change
+  of the records makes the daemon walk the Adj-RIB-In of those
+  neighbors again: the path of every row is read, and verified again
+  when it has a customer AS whose record changed (every row, when more
+  than 10,000 changed at once). The AS_PATH that is verified is the neighbor's to
+  choose: the work for one UPDATE is one lookup in the ASPA table for
+  each AS of the path, twice for a route from a provider, with no
+  allocation up to 16 ASes, and a path with an AS_SET or without the
+  neighbor's AS in front is invalid without a lookup. The text of an
   Error Report reaches the log and `show rpki cache` only through
   `ErrorReport::printable_text`.
 - **Data-plane-derived state:** MACs learned from frames (bridge FDB) and
