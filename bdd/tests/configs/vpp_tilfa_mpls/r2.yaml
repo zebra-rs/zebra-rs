@@ -1,0 +1,40 @@
+# r2: the router between r1 and r4 on the short way, which the feature
+# stops. loop0 has the node SID, index 2.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_tilfa_mpls_r2/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.2/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.2/30
+- if-name: e1
+  ipv4:
+    address: 10.0.24.2/30
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: r2
+    is-type: level-2-only
+    segment-routing: mpls
+    fast-reroute: ti-lfa
+    te-router-id: 192.168.1.2
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 2
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+    - if-name: e1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true

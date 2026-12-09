@@ -4685,6 +4685,23 @@ mod sid_move_hold_tests {
         withdrawn.sort();
         assert_eq!(withdrawn, vec![(false, 16001), (false, 17001)]);
     }
+
+    /// A host prefix on an interface which is no loopback of Linux has its
+    /// label too: the loopback of an external engine is a tap. A prefix
+    /// which is not a host prefix is a link, and has none.
+    #[tokio::test(start_paused = true)]
+    async fn a_host_prefix_on_another_interface_has_its_label() {
+        let (mut isis, mut rx) = with_loopback();
+        srgb(&mut isis, 16000);
+        isis.links.get_mut(&1).unwrap().flags = LinkFlags::empty();
+        update_self_sid_ilm(&mut isis);
+        assert_eq!(sent(&mut rx), vec![(true, 16001)]);
+
+        isis.links.get_mut(&1).unwrap().state.v4addr[0].prefix = "10.0.0.1/24".parse().unwrap();
+        update_self_sid_ilm(&mut isis);
+        isis.rearm_ilm_hold();
+        assert!(!isis.self_sid_ilm.contains_key(&16001));
+    }
 }
 
 #[cfg(test)]

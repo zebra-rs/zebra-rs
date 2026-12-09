@@ -1,0 +1,53 @@
+# r4: the other end of the ring, with the host h2 behind e2. Its link to r3
+# has metric 100. loop0 has the node SID, index 4. A long hold time, as r1.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_tilfa_mpls_r4/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.4/32
+- if-name: e0
+  ipv4:
+    address: 10.0.34.2/30
+- if-name: e1
+  ipv4:
+    address: 10.0.24.1/30
+- if-name: e2
+  ipv4:
+    address: 10.1.4.1/24
+router:
+  isis:
+    net: 49.0000.0000.0000.0004.00
+    hostname: r4
+    is-type: level-2-only
+    segment-routing: mpls
+    fast-reroute: ti-lfa
+    te-router-id: 192.168.1.4
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 4
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      hello:
+        multiplier: 30
+      metric: 100
+      ipv4:
+        enabled: true
+    - if-name: e1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      hello:
+        multiplier: 30
+      ipv4:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      passive: true
+      ipv4:
+        enabled: true

@@ -1,0 +1,54 @@
+# r1: one end of the ring, with the host h1 behind e2. IS-IS level 2 with
+# SR-MPLS and TI-LFA; loop0 has the node SID, index 1. The hellos say a
+# long hold time: the feature kills this zebra-rs and wants r3 to keep the
+# adjacency meanwhile.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_tilfa_mpls_r1/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.1/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.1/30
+- if-name: e1
+  ipv4:
+    address: 10.0.13.1/30
+- if-name: e2
+  ipv4:
+    address: 10.1.1.1/24
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    segment-routing: mpls
+    fast-reroute: ti-lfa
+    te-router-id: 192.168.1.1
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 1
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      hello:
+        multiplier: 30
+      ipv4:
+        enabled: true
+    - if-name: e1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      hello:
+        multiplier: 30
+      ipv4:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      passive: true
+      ipv4:
+        enabled: true

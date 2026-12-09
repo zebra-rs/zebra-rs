@@ -1,0 +1,55 @@
+# r1: the router of the replication segment TREE1 (RFC 9524), with the
+# host h1 behind e2. A packet to fcbb:bbbb:1:b::5, its End.Replicate SID,
+# is copied to the End SIDs of r2 and r3; the copies are looked up in
+# the routing table of either.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_srv6_replicate_r1/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: e2
+  ipv6:
+    address: 2001:db8:1::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    flavor:
+    - psp
+    - usp
+    - usd
+  replication-segment:
+  - name: TREE1
+    sid: "fcbb:bbbb:1:b::5"
+    hop-limit-threshold: 0
+    branch:
+    - sid: "fcbb:bbbb:2::"
+    - sid: "fcbb:bbbb:3::"
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      passive: true
+      ipv6:
+        enabled: true

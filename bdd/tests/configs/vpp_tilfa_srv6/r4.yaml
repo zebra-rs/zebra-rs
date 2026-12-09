@@ -1,0 +1,58 @@
+# r4: the other end of the ring, with the host h2 behind e2. Its link to r3
+# has metric 100. A long hold time, as r1.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_tilfa_srv6_r4/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::4/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:34::2/64
+- if-name: e1
+  ipv6:
+    address: 2001:db8:24::1/64
+- if-name: e2
+  ipv6:
+    address: 2001:db8:4::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:4::/48
+    behavior: usid
+router:
+  isis:
+    net: 49.0000.0000.0000.0004.00
+    hostname: r4
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    fast-reroute:
+      ti-lfa: {}
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      hello:
+        multiplier: 30
+      metric: 100
+      ipv6:
+        enabled: true
+    - if-name: e1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      hello:
+        multiplier: 30
+      ipv6:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      passive: true
+      ipv6:
+        enabled: true

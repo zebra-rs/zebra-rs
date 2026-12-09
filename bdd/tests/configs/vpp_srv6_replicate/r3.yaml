@@ -1,0 +1,46 @@
+# r3: the last router, with the host h2 behind e2, a leaf of TREE1 as
+# r2 is.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_srv6_replicate_r3/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::3/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:23::2/64
+- if-name: e2
+  ipv6:
+    address: 2001:db8:3::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:3::/48
+    flavor:
+    - psp
+    - usp
+    - usd
+router:
+  isis:
+    net: 49.0000.0000.0000.0003.00
+    hostname: r3
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      passive: true
+      ipv6:
+        enabled: true

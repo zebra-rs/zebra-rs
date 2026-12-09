@@ -1,0 +1,55 @@
+# r2: the protector (draft-ietf-rtgwg-srv6-egress-protection) of the PE
+# whose locator is fcbb:bbbb:9::/48, a PE which is not in the lab: its
+# Mirror SID is fcbb:bbbb:2:4d::, an End.M SID, and the SIDs of the
+# locator it protects are those of an End.DT46 into VRF cust, which has
+# the host h3 behind e2.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_srv6_mirror_r2/cradle.sock
+vrf:
+- name: cust
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::2/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:12::2/64
+- if-name: e2
+  vrf: cust
+  ebpf:
+    enabled: true
+  ipv6:
+    address: 2001:db8:33::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:2::/48
+    flavor:
+    - psp
+    - usp
+    - usd
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: r2
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    egress-protection:
+      protect:
+      - protected-locator: fcbb:bbbb:9::/48
+        mirror-sid: "fcbb:bbbb:2:4d::"
+        via-vrf: cust
+        dataplane: srv6
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true

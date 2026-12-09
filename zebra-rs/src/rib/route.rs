@@ -1241,10 +1241,20 @@ impl Rib {
         // Stamp the local-delivery pops (see `IlmEntry::local_pop`): a
         // nexthop egressing a loopback means the label's owner is this
         // node — every producer's self prefix-SID entry has this shape.
+        // So does a nexthop which is an address of the interface it
+        // names: a loopback of an external engine is no loopback of
+        // Linux (VPP's `loop0` is a tap), and its node SID is installed
+        // through its own address all the same.
         ilm.local_pop = match &ilm.nexthop {
-            Nexthop::Uni(u) => u
-                .ifindex()
-                .is_some_and(|i| self.links.get(&i).is_some_and(|l| l.flags.is_loopback())),
+            Nexthop::Uni(u) => u.ifindex().is_some_and(|i| {
+                self.links.get(&i).is_some_and(|l| {
+                    l.flags.is_loopback()
+                        || l.addr4
+                            .iter()
+                            .chain(l.addr6.iter())
+                            .any(|a| a.addr.addr() == u.addr)
+                })
+            }),
             _ => false,
         };
         let prev = self.ilm_installed(label);
