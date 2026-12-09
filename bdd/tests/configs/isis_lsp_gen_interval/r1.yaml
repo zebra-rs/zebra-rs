@@ -1,0 +1,23 @@
+# r1 — the router whose link metric changes, twice in a row. No
+# `lsp-gen-interval`: the defaults are what is tested.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.1/32
+- if-name: i1
+  ipv4:
+    address: 10.0.1.1/24
+router:
+  isis:
+    net: 49.0001.0000.0000.0001.00
+    is-type: level-2-only
+    hostname: r1
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: i1
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true

@@ -14,18 +14,19 @@ Feature: IS-IS does not acknowledge an LSP that min-lsp-arrival-time has it igno
     v1 ------ v2
        p2p
 
-  v2 has `min-lsp-arrival-time 8000`. Both routers send a CSNP when the
+  v2 has `min-lsp-arrival-time 4000`. Both routers send a CSNP when the
   adjacency starts and, with `csnp-interval 600`, none in the ten
   minutes after it.
 
-  v1's metric for the link is set to 77, and to 78. v1 generates a new
-  LSP for the first at once and for the second five seconds later
-  (`lsp-gen-interval`), within v2's eight: v2 takes 77 and ignores 78.
-  v1 sends 78 again five seconds after that, and v2 takes it.
+  v1's metric for the link is set to 77, and to 78 once v2 has 77. v1
+  generates a new LSP for the first at once and for the second 200 ms
+  after the change (`lsp-gen-interval`), about a second after the
+  first, within v2's four: v2 takes 77 and ignores 78. v1 sends 78
+  again five seconds after that, and v2 takes it.
 
-  Config files: v1.yaml  v2.yaml (`min-lsp-arrival-time 8000`)
+  Config files: v1.yaml  v2.yaml (`min-lsp-arrival-time 4000`)
 
-  Scenario: Two routers on a point-to-point link, one with a limit of eight seconds
+  Scenario: Two routers on a point-to-point link, one with a limit of four seconds
     Given a clean test environment
     When I create namespace "v1"
     And I create namespace "v2"
@@ -46,8 +47,8 @@ Feature: IS-IS does not acknowledge an LSP that min-lsp-arrival-time has it igno
     And I apply command "set router isis interface v1-v2 metric 77" in namespace "v1"
     Then show command "show isis database detail" in namespace "v2" should contain "Metric: 77" within 3 seconds
     When I apply command "set router isis interface v1-v2 metric 78" in namespace "v1"
-    # v1 generates it five seconds after the one before.
-    Then show command "show isis database detail" in namespace "v1" should contain "Metric: 78" within 7 seconds
+    # v1 generates it 200 ms after the change.
+    Then show command "show isis database detail" in namespace "v1" should contain "Metric: 78" within 3 seconds
     # v2 has been sent it and has ignored it.
     When I wait 1 seconds
     Then show command "show isis database detail" in namespace "v2" should not contain "Metric: 78"

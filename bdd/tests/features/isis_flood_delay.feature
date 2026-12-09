@@ -22,8 +22,9 @@ Feature: IS-IS sends an LSP on within milliseconds, at every hop
 
   The routers are left alone for twelve seconds first. The LSP
   generation throttle answers a change in 50 ms when the router has
-  originated nothing for ten seconds, and in five seconds when it has:
-  the two seconds measure the flooding, not the throttle.
+  originated nothing for ten seconds, and in 200 ms or more, up to five
+  seconds, when it has: the two seconds measure the flooding, not the
+  throttle.
 
   Config files: f1.yaml  f2.yaml  f3.yaml  f4.yaml  f5.yaml
 

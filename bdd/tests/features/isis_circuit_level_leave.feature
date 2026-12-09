@@ -60,8 +60,9 @@ Feature: A level taken off a circuit ends its adjacencies there
     Then isis neighbor in namespace "r1" at level 1 on interface "i1" should not be up
     And isis neighbor in namespace "r2" at level 1 on interface "i1" should not be up
     # Level 1 reaches r2 over the LAN now. The route follows the new
-    # LSP, which waits for `lsp-gen-interval` (5 seconds) this soon
-    # after the last one.
+    # LSP, which waits for `lsp-gen-interval` this soon after the last
+    # one: 200 ms, twice as long for each further LSP of the burst the
+    # adjacencies coming up started, up to 5 seconds.
     And show command "show ip route" in namespace "r1" should contain "10.255.0.2/32 [115/40] via 10.0.2.2, i2" within 20 seconds
     And isis neighbor in namespace "r1" at level 2 on interface "i1" should be up
     And isis neighbor in namespace "r2" at level 2 on interface "i1" should be up

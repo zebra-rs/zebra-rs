@@ -169,7 +169,7 @@ Feature: IS-IS TI-LFA fast-reroute over SR-MPLS
     # Re-apply s with `no-php` under the loopback's prefix-sid.
     When I apply config "s-nophp.yaml" to namespace "s"
     # 10s, not the usual 5s: the LSP-generation throttle (IOS-XR-style
-    # backoff, 5000ms secondary/maximum) can delay s's re-origination by
+    # backoff, up to its 5000ms maximum) can delay s's re-origination by
     # up to ~5s, then the change still has to flood to n1 and drive n1's
     # SPF + ILM rebuild. 5s lands right on that edge and flakes.
     And I wait 10 seconds

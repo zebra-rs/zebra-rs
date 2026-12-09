@@ -302,7 +302,7 @@ the whole domain, so STAMP holds back. At the end of each damping period it
 hands IS-IS a new value only if some field moved by more than 10 % (or 50 µs,
 whichever is larger) since the last one it handed over. IS-IS then coalesces
 changes under its own `lsp-gen-interval` throttle (50 ms for the first
-change, 5 s for the ones that follow).
+change, then 200 ms, doubling up to 5 s while changes keep coming).
 
 The jitter field is the restless one: on a netem'd veth it moves by more
 than 50 µs from window to window often enough that each router refreshes its
