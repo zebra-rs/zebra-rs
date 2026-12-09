@@ -1,0 +1,87 @@
+# pe1: a PE of EVPN over SRv6 with VPP as its forwarding plane (`system
+# cradle`), which the device ce is not attached to.
+#
+# - As a PE of the vpp_evpn_srv6 configs, with two neighbors: pe2 and pe3,
+#   which reach each other through it.
+# - An address behind the segment of pe2 and pe3 is behind both for pe1:
+#   zebra-rs names the End.DT2U SIDs of the two (`SetEsNhg`).
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_evpn_mh_srv6_pe1/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: e2
+  ipv6:
+    address: 2001:db8:13::1/64
+- if-name: e1
+  ebpf:
+    enabled: true
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+vxlan:
+- name: vxlan100
+  vni: 100
+  local-address: 2001:db8::1
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: pe1
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.1
+    timer:
+      adv-interval:
+        ibgp: 1
+    segment-routing:
+      srv6:
+        locator: LOC1
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      encapsulation: srv6
+      vtep-source: 2001:db8::1
+    neighbor:
+    - remote-address: 2001:db8::2
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 2001:db8::1
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true
+    - remote-address: 2001:db8::3
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 2001:db8::1
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true

@@ -1,0 +1,75 @@
+# pe2: a PE of EVPN over SRv6, with VPP as its forwarding plane
+# (`system cradle`).
+#
+# - IS-IS with SRv6 on the link to pe1 carries the locators; EVPN runs
+#   over iBGP between the loopbacks, with SRv6 as the encapsulation.
+# - e1, the link to c2, is a port of the engine. The bridge br100 with e1
+#   and the VXLAN device of VNI 100, which the feature makes, says which
+#   bridge domain e1 is of and that there is a VNI 100: nothing is sent
+#   with VXLAN.
+# - zebra-rs takes two SIDs of the locator for the VNI: an End.DT2U SID,
+#   which it advertises with the addresses, and an End.DT2M SID, which it
+#   advertises for the frames which are flooded.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_evpn_srv6_pe2/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::2/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:12::2/64
+- if-name: e1
+  ebpf:
+    enabled: true
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:2::/48
+    behavior: usid
+vxlan:
+- name: vxlan100
+  vni: 100
+  local-address: 2001:db8::2
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: pe2
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.2
+    timer:
+      adv-interval:
+        ibgp: 1
+    segment-routing:
+      srv6:
+        locator: LOC1
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      encapsulation: srv6
+    neighbor:
+    - remote-address: 2001:db8::1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 2001:db8::2
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true
