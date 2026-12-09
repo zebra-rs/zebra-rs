@@ -1,0 +1,98 @@
+# pe1: a provider edge whose forwarding plane is VPP. zebra-rs programs
+# VPP through the cradle plugin (`system cradle`), SIDs included.
+#
+# - The core is IPv6 alone. IS-IS level 2 with SRv6 on e0, the link to the
+#   P router, and a locator of micro-SIDs, fcbb:bbbb:1::/48.
+# - VRF cust, with e1, the link to the customer's host, as a port of the
+#   engine (`ebpf enabled`, the leaf is named after the engine zebra-rs was
+#   written for).
+# - iBGP to the other PE between the loop0 addresses, VPNv4 and VPNv6. The
+#   VRF is exported with a SID of the locator (`encapsulation srv6`), one
+#   End.DT46 for both families.
+# - The VRF exports what is connected in it, of both families.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_l3vpn_srv6_pe1/cradle.sock
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+  ipv6:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: e1
+  vrf: cust
+  ebpf:
+    enabled: true
+  ipv4:
+    address:
+    - 10.1.1.1/24
+  ipv6:
+    address:
+    - 2001:db8:1::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: pe1
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.1
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 2001:db8::3
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 2001:db8::1
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: cust
+      rd: 65000:1
+      encapsulation: srv6
+      afi-safi:
+        ipv4:
+          redistribute:
+            connected: {}
+        ipv6:
+          redistribute:
+            connected: {}
