@@ -1,0 +1,10 @@
+# No VRF: v1 is in the global table with g1.
+interface:
+- if-name: v1
+  ipv4:
+    address:
+    - 10.0.30.1/24
+- if-name: g1
+  ipv4:
+    address:
+    - 10.0.20.1/24

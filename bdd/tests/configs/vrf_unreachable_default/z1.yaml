@@ -1,6 +1,7 @@
 # Two VRFs and an interface in each table: v1 in VRF blue, g1 in the
 # global table. VRF red has no interface: its device was made by hand
-# before the daemon started, and the daemon takes it as it is.
+# before the daemon started, and the daemon takes it as it is, with its
+# table.
 vrf:
 - name: blue
 - name: red

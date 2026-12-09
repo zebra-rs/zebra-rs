@@ -11,6 +11,11 @@ use crate::rib::RibEntries;
 /// `ifindex` is the kernel-assigned ifindex of the VRF master device;
 /// callers enslave member interfaces to it via `IFLA_MASTER`.
 ///
+/// A device of the name that is in the kernel already is used as it is,
+/// with its table. There is no record of which it was: every VRF device
+/// of the host is zebra-rs's own, so both go when the VRF is deleted and
+/// when the daemon is asked to stop.
+///
 /// Route-target sets attached via
 /// `set vrf X {ipv4,ipv6} route-target {import,export} …` flow in
 /// through [`Message::VrfRouteTargets`] and live on this struct so
@@ -37,11 +42,6 @@ pub struct Vrf {
     /// `mpls ttl propagate`. Teed to cradle so this VRF's LSP imposition and
     /// pop-to-IP disposition use it.
     pub mpls_ttl_propagate: Option<crate::rib::inst::TtlModel>,
-    /// `true` when this process created the kernel VRF master device,
-    /// `false` when it adopted a pre-existing one (operator-created, or
-    /// a leftover from a prior run). The shutdown path only deletes the
-    /// devices it created — same ownership rule as the sr0 dummy.
-    pub owned: bool,
     pub ipv4_import_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
     pub ipv4_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
     pub ipv6_import_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,

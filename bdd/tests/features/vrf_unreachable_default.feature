@@ -31,7 +31,8 @@ Feature: A VRF's IPv4 table ends in an unreachable default
   is the VRF's table alone.
 
   VRF red is made by hand, with table 1500, before the daemon starts.
-  The daemon takes it as it is, and leaves it when it stops.
+  The daemon takes it as it is, with its table, and takes it away when
+  it stops, like the VRF it made itself: every VRF device is its own.
 
   Config files:
   - z1.yaml: VRF blue with v1, VRF red, g1 in the global table.
@@ -122,17 +123,19 @@ Feature: A VRF's IPv4 table ends in an unreachable default
     And command "ip route show vrf blue" in namespace "z1" should eventually contain "10.0.30.0/24 dev v1"
     And command "tests/scripts/ping_once.sh 10.0.20.10" in namespace "hv" should eventually contain "From 10.0.30.1 icmp_seq=1 Destination Host Unreachable"
 
-  # The daemon is asked to stop, as its service does it (SIGINT). A VRF
-  # it made goes with it, and its route too. One it found in the kernel
-  # stays as it is, a table that still ends in the unreachable default.
-  Scenario: A stopped daemon takes its own VRF's route with it and leaves an adopted VRF's
+  # The daemon is asked to stop, as its service does it (SIGINT). Its
+  # VRFs go with it, and their routes too: the one it made and the one
+  # it found in the kernel alike.
+  Scenario: A stopped daemon takes its VRFs' routes with it, the one it found in the kernel too
     Given the test topology exists
     Then command "ip -d link show type vrf" in namespace "z1" should eventually contain "blue"
+    And command "ip -d link show type vrf" in namespace "z1" should eventually contain "red"
+    And command "ip route show table all" in namespace "z1" should eventually contain "unreachable default table 1500 metric 4278198272"
     When I execute "tests/scripts/interrupt_daemon.sh" in namespace "z1"
     Then command "ip -d link show type vrf" in namespace "z1" should eventually not contain "blue"
     And command "ip route show table all" in namespace "z1" should eventually not contain "unreachable default table 1 metric 4278198272"
-    And command "ip -d link show type vrf" in namespace "z1" should eventually contain "red"
-    And command "ip route show table 1500" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+    And command "ip -d link show type vrf" in namespace "z1" should eventually not contain "red"
+    And command "ip route show table all" in namespace "z1" should eventually not contain "unreachable default table 1500 metric 4278198272"
 
   Scenario: Teardown topology
     Given the test topology exists
