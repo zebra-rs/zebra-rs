@@ -152,6 +152,10 @@ the equivalence-test oracle and by OSPF until its conversion (§13).
 All modes return the same `BTreeMap<usize, Vec<RepairPath>>`
 (equivalence guaranteed — §9).
 
+One timeline chart per mode (draw.io; time across, CPU core down, one
+example of 8 destinations behind 3 protected nodes on 4 cores):
+`docs/design/images/tilfa-compute-mode-{serial,conservative,aggressive,sharding}.drawio`.
+
 ### 6.0 Serial (default) — sequential, no fan-out
 
 The per-target computation run as a plain loop on the `compute_spf`
