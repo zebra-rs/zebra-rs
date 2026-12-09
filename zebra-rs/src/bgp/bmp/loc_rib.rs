@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use bgp_packet::caps::{CapAs4, CapExtendedNextHop, CapMultiProtocol, ExtendedNextHopValue};
-use bgp_packet::{AS_TRANS, Afi, BGP_HEADER_LEN, BgpCap, BgpHeader, BgpType, OpenPacket};
+use bgp_packet::{AS_TRANS, Afi, BGP_HEADER_LEN, BgpCap, BgpHeader, BgpType, OpenPacket, Safi};
 use bmp_packet::{BgpPdu, PeerDown, PeerDownReason, PeerDownTlv, PeerUpTlv, PerPeerHeader};
 use bytes::BytesMut;
 use prefix_trie::{Prefix, PrefixMap};
@@ -115,9 +115,10 @@ impl LocRibIdentity {
 /// The OPEN of a session that does not exist (RFC 9069 §5.2). A station
 /// reads from it how the Loc-RIB's UPDATEs are encoded: 4-octet AS
 /// numbers, the families monitored, and that an IPv4 route — unicast,
-/// labeled or VPN — may have an IPv6 next hop (RFC 8950), as routes
-/// learned from neighbors on an interface do, and VPN routes that come
-/// over SRv6. No ADD-PATH: one path per prefix is reported.
+/// labeled, VPN or MUP — may have an IPv6 next hop (RFC 8950), as routes
+/// learned from neighbors on an interface do, and VPN and MUP routes
+/// that come over SRv6. Not an IPv4 flow specification, which has no
+/// next hop. No ADD-PATH: one path per prefix is reported.
 fn fabricated_open(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<BgpPdu> {
     let mut cap = BgpCap {
         as4: Some(CapAs4::new(identity.asn)),
@@ -133,7 +134,7 @@ fn fabricated_open(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<B
     let over_ipv6: Vec<ExtendedNextHopValue> = families
         .iter()
         .map(|family| family.afi_safi())
-        .filter(|afi_safi| afi_safi.afi == Afi::Ip)
+        .filter(|afi_safi| afi_safi.afi == Afi::Ip && afi_safi.safi != Safi::Flowspec)
         .map(|afi_safi| ExtendedNextHopValue::new(Afi::Ip, afi_safi.safi, Afi::Ip6))
         .collect();
     if !over_ipv6.is_empty() {

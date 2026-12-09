@@ -1,7 +1,6 @@
 //! EVPN (RFC 7432) as a monitoring station is shown it.
 //!
-//! The family differs from the others a target can be shown in two ways,
-//! and what follows from them is here.
+//! The family differs from the families of prefixes in two ways.
 //!
 //! * **Its routes are no prefixes.** A route is told from the others by
 //!   its route distinguisher and the key of its route type
@@ -20,41 +19,32 @@
 //!   [`EvpnJournal`]; the Adj-RIB-In is written in two places of the
 //!   receive path, which tell the log the other families share
 //!   ([`ReceivedLog`](super::adj_rib_in::ReceivedLog)). The dump walks
-//!   the tables themselves ([`walk`]), handed to it as [`EvpnTables`].
+//!   the tables themselves. MUP is held the same way, and what the two
+//!   share of it is in [`held`](super::held).
 //!
 //! Apart from that it is reported as the other families are: three
 //! views, a dump closed by an End-of-RIB, then the changes.
 
 use std::collections::BTreeMap;
-use std::ops::Bound;
 
 use bgp_packet::{EvpnPrefix, EvpnRoute, RouteDistinguisher};
 
 use crate::bgp::adj_rib::{AdjRibEvpnTable, In};
-use crate::bgp::peer_map::PeerMap;
 use crate::bgp::route::{
-    BestJournal, BgpRib, LocalRib, LocalRibEvpnTable, PathJournal, evpn_route_from_prefix,
-    evpn_route_from_row,
+    BgpRib, LocalRib, LocalRibEvpnTable, evpn_route_from_prefix, evpn_route_from_row,
 };
 
 use super::config::BmpFamily;
 use super::event::BmpNlri;
+use super::held::{self, Journal, RdKey};
 use super::tables::RouteName;
 
 /// What tells an EVPN route from the others: its route distinguisher,
-/// and the key of its route type. Also a place in a walk of the tables,
-/// which goes by distinguisher and then by key.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-pub struct EvpnKey {
-    pub rd: RouteDistinguisher,
-    pub prefix: EvpnPrefix,
-}
+/// and the key of its route type.
+pub type EvpnKey = RdKey<EvpnPrefix>;
 
-impl EvpnKey {
-    pub fn new(rd: RouteDistinguisher, prefix: EvpnPrefix) -> Self {
-        EvpnKey { rd, prefix }
-    }
-}
+/// What the EVPN tables of the Loc-RIB changed.
+pub type EvpnJournal = Journal<EvpnKey>;
 
 impl RouteName for EvpnKey {
     fn nlri(&self, _family: BmpFamily, row: Option<&BgpRib>) -> BmpNlri {
@@ -88,67 +78,6 @@ pub fn withdrawn(rd: &RouteDistinguisher, prefix: &EvpnPrefix) -> EvpnRoute {
     route
 }
 
-/// What the EVPN tables of the Loc-RIB changed since it was last taken:
-/// the routes whose selected path is another, for what follows the
-/// Loc-RIB, and the candidate paths that came, went or changed, for
-/// what follows the Adj-RIBs-In after policy.
-///
-/// `LocalRib` keeps it and writes it; each half is off unless a target
-/// is shown the view. As the journals of the other families' tables,
-/// both name what changed, not how: the reader looks each up and
-/// reports it as it is now.
-#[derive(Default)]
-pub struct EvpnJournal {
-    pub selected: BestJournal<EvpnKey>,
-    pub candidates: PathJournal<EvpnKey>,
-}
-
-impl std::fmt::Debug for EvpnJournal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EvpnJournal")
-            .field("selected", &self.selected.is_enabled())
-            .field("candidates", &self.candidates.is_recording())
-            .finish()
-    }
-}
-
-impl EvpnJournal {
-    /// Note the selected paths that change when `selected`, and the
-    /// candidate paths that do when `candidates`.
-    pub fn watch(&mut self, selected: bool, candidates: bool) {
-        self.selected.set_enabled(selected);
-        self.candidates.set_enabled(candidates);
-    }
-
-    /// Whether there is nothing to tell.
-    pub fn is_empty(&self) -> bool {
-        self.selected.is_empty() && self.candidates.is_empty()
-    }
-}
-
-/// The EVPN tables of an instance, for the dump of a session: the
-/// Loc-RIB's, and the neighbors with their Adj-RIBs-In.
-#[derive(Clone, Copy)]
-pub struct EvpnTables<'a> {
-    pub local_rib: &'a LocalRib,
-    pub peers: &'a PeerMap,
-}
-
-impl<'a> EvpnTables<'a> {
-    /// The Adj-RIB-In of the neighbor `ident`.
-    pub fn adj_in(
-        self,
-        ident: usize,
-    ) -> Option<&'a BTreeMap<RouteDistinguisher, AdjRibEvpnTable<In>>> {
-        self.peers.get_by_idx(ident).map(|peer| &peer.adj_in.evpn)
-    }
-
-    /// The Loc-RIB's tables.
-    pub fn ribs(self) -> &'a BTreeMap<RouteDistinguisher, LocalRibEvpnTable> {
-        &self.local_rib.evpn
-    }
-}
-
 /// How many EVPN routes have a selected path.
 pub fn selected(local_rib: &LocalRib) -> usize {
     local_rib
@@ -158,75 +87,33 @@ pub fn selected(local_rib: &LocalRib) -> usize {
         .sum()
 }
 
-/// Up to `max` routes of `tables` that follow `after`, each under its
-/// key with what `rows_of` keeps for it, and whether the tables end with
-/// them. `rows_of` gives the rows of one table: the paths a neighbor
-/// sent, the candidate paths, or the selected ones.
-///
-/// As in a family of prefixes ([`tables::walk`](super::tables::walk)),
-/// the position is a key, not an iterator: the tables change between two
-/// calls. A route put in behind the position was reported as a change;
-/// one that is gone, `after` itself included, is simply not there, and
-/// neither is a table.
-pub fn walk<'a, T, R>(
-    tables: &'a BTreeMap<RouteDistinguisher, T>,
-    after: Option<&EvpnKey>,
-    max: usize,
-    rows_of: impl Fn(&'a T) -> &'a BTreeMap<EvpnPrefix, R>,
-) -> (Vec<(EvpnKey, &'a R)>, bool) {
-    let from = match after {
-        Some(key) => Bound::Included(key.rd),
-        None => Bound::Unbounded,
-    };
-    let mut rows = Vec::new();
-    for (rd, table) in tables.range((from, Bound::Unbounded)) {
-        // The place in the table `after` is in; another starts at its
-        // first route.
-        let start = match after {
-            Some(key) if key.rd == *rd => Bound::Excluded(&key.prefix),
-            _ => Bound::Unbounded,
-        };
-        let mut left = rows_of(table).range::<EvpnPrefix, _>((start, Bound::Unbounded));
-        while rows.len() < max {
-            let Some((prefix, row)) = left.next() else {
-                break;
-            };
-            rows.push((EvpnKey::new(*rd, prefix.clone()), row));
-        }
-        if left.next().is_some() {
-            return (rows, false);
-        }
-    }
-    (rows, true)
-}
-
-/// [`walk`] of a neighbor's Adj-RIB-In: each route with the paths the
-/// neighbor sent for it.
+/// [`held::walk`] of a neighbor's Adj-RIB-In: each route with the paths
+/// the neighbor sent for it.
 pub fn received_after<'a>(
     tables: &'a BTreeMap<RouteDistinguisher, AdjRibEvpnTable<In>>,
     after: Option<&EvpnKey>,
     max: usize,
 ) -> (Vec<(EvpnKey, &'a Vec<BgpRib>)>, bool) {
-    walk(tables, after, max, |table| &table.0)
+    held::walk(tables, after, max, |table| &table.0, |_| true)
 }
 
-/// [`walk`] of the candidate paths: each route with every path it has,
+/// [`held::walk`] of the candidate paths: each route with every path it has,
 /// whoever each is from.
 pub fn candidates_after<'a>(
     tables: &'a BTreeMap<RouteDistinguisher, LocalRibEvpnTable>,
     after: Option<&EvpnKey>,
     max: usize,
 ) -> (Vec<(EvpnKey, &'a Vec<BgpRib>)>, bool) {
-    walk(tables, after, max, |table| &table.cands)
+    held::walk(tables, after, max, |table| &table.cands, |_| true)
 }
 
-/// [`walk`] of the selected paths: the Loc-RIB.
+/// [`held::walk`] of the selected paths: the Loc-RIB.
 pub fn selected_after<'a>(
     tables: &'a BTreeMap<RouteDistinguisher, LocalRibEvpnTable>,
     after: Option<&EvpnKey>,
     max: usize,
 ) -> (Vec<(EvpnKey, &'a BgpRib)>, bool) {
-    walk(tables, after, max, |table| &table.selected)
+    held::walk(tables, after, max, |table| &table.selected, |_| true)
 }
 
 #[cfg(test)]
@@ -257,132 +144,6 @@ mod tests {
             eth_tag: 0,
             orig: "192.0.2.2".parse().unwrap(),
         }
-    }
-
-    /// Tables that hold, under each distinguisher, a number for each of
-    /// `routes`.
-    fn tables(all: &[(&str, &[u8])]) -> BTreeMap<RouteDistinguisher, BTreeMap<EvpnPrefix, u8>> {
-        let mut tables = BTreeMap::new();
-        for (in_rd, routes) in all {
-            let table: BTreeMap<EvpnPrefix, u8> = routes.iter().map(|n| (mac(*n), *n)).collect();
-            tables.insert(rd(in_rd), table);
-        }
-        tables
-    }
-
-    /// What a walk gave: each route as `<last octet of the
-    /// distinguisher>.<number>`, and whether the tables end there.
-    fn walked(
-        tables: &BTreeMap<RouteDistinguisher, BTreeMap<EvpnPrefix, u8>>,
-        after: Option<(&str, u8)>,
-        max: usize,
-    ) -> (Vec<String>, bool) {
-        let after = after.map(|(in_rd, n)| EvpnKey::new(rd(in_rd), mac(n)));
-        let (rows, done) = walk(tables, after.as_ref(), max, |table| table);
-        let rows = rows
-            .into_iter()
-            .map(|(key, row)| {
-                assert_eq!(key.prefix, mac(*row));
-                format!("{}.{row}", key.rd.val[5])
-            })
-            .collect();
-        (rows, done)
-    }
-
-    /// A walk goes by distinguisher and then by key, takes as many
-    /// routes as it is given room for, and says whether that was all.
-    #[test]
-    fn a_walk_goes_through_the_tables_in_order_and_says_when_it_is_over() {
-        let tables = tables(&[
-            ("65000:1", &[1, 2, 3]),
-            ("65000:2", &[1]),
-            ("65000:3", &[5, 4]),
-        ]);
-        assert_eq!(
-            walked(&tables, None, 10),
-            (
-                vec!["1.1", "1.2", "1.3", "2.1", "3.4", "3.5"]
-                    .into_iter()
-                    .map(String::from)
-                    .collect(),
-                true
-            )
-        );
-        let said = |rows: &[&str], done| (rows.iter().map(|s| s.to_string()).collect(), done);
-
-        // A chunk ends inside a table: the walk goes on behind it.
-        assert_eq!(walked(&tables, None, 2), said(&["1.1", "1.2"], false));
-        assert_eq!(
-            walked(&tables, Some(("65000:1", 2)), 2),
-            said(&["1.3", "2.1"], false)
-        );
-        // At the end of one: there is more in the next.
-        assert_eq!(
-            walked(&tables, None, 3),
-            said(&["1.1", "1.2", "1.3"], false)
-        );
-        assert_eq!(
-            walked(&tables, Some(("65000:1", 3)), 1),
-            said(&["2.1"], false)
-        );
-        // At the end of the last: that was all, and there is nothing
-        // behind it.
-        assert_eq!(
-            walked(&tables, Some(("65000:2", 1)), 2),
-            said(&["3.4", "3.5"], true)
-        );
-        assert_eq!(walked(&tables, Some(("65000:3", 5)), 2), said(&[], true));
-        // No room: nothing, and the walk is not over while a route is
-        // left.
-        assert_eq!(walked(&tables, None, 0), said(&[], false));
-        assert_eq!(walked(&tables, Some(("65000:3", 5)), 0), said(&[], true));
-    }
-
-    /// The tables change between two chunks. The route the walk stopped
-    /// at may be gone, and so may its table: the walk goes on with what
-    /// follows where it was. An empty table, which a withdrawal leaves
-    /// behind, is none.
-    #[test]
-    fn a_walk_goes_on_from_a_route_that_is_no_longer_there() {
-        let all = tables(&[("65000:1", &[1, 3]), ("65000:3", &[1])]);
-        let said = |rows: &[&str], done| (rows.iter().map(|s| s.to_string()).collect(), done);
-        // The route is gone from its table.
-        assert_eq!(
-            walked(&all, Some(("65000:1", 2)), 10),
-            said(&["1.3", "3.1"], true)
-        );
-        // Its table is gone.
-        assert_eq!(walked(&all, Some(("65000:2", 9)), 10), said(&["3.1"], true));
-        // It was the last of all.
-        assert_eq!(walked(&all, Some(("65000:9", 1)), 10), said(&[], true));
-
-        // The tables end with one that is empty: the walk is over at the
-        // last route.
-        let mut all = all;
-        all.insert(rd("65000:4"), BTreeMap::new());
-        assert_eq!(walked(&all, Some(("65000:1", 3)), 1), said(&["3.1"], true));
-        all.insert(rd("65000:2"), BTreeMap::new());
-        assert_eq!(
-            walked(&all, Some(("65000:1", 1)), 2),
-            said(&["1.3", "3.1"], true)
-        );
-    }
-
-    /// A route is named by its distinguisher first: that is the order
-    /// of a walk, and of what a turn changed.
-    #[test]
-    fn keys_are_in_the_order_of_the_tables() {
-        let mut keys = [
-            EvpnKey::new(rd("65000:2"), mac(1)),
-            EvpnKey::new(rd("65000:1"), imet()),
-            EvpnKey::new(rd("65000:1"), mac(2)),
-        ];
-        keys.sort();
-        let named: Vec<String> = keys
-            .iter()
-            .map(|key| format!("{}{}", key.rd.val[5], &key.prefix.to_string()[..3]))
-            .collect();
-        assert_eq!(named, ["1[2]", "1[3]", "2[2]"]);
     }
 
     fn row(label: Option<u32>) -> BgpRib {
@@ -472,7 +233,7 @@ mod tests {
         assert_eq!(journal.candidates.take(), [(key(), 2, 0)]);
         assert_eq!(
             format!("{journal:?}"),
-            "EvpnJournal { selected: false, candidates: true }"
+            "Journal { selected: false, candidates: true }"
         );
     }
 

@@ -83,7 +83,7 @@ impl Router {
     /// What the BGP task does at the end of each turn of its loop.
     pub(super) fn upkeep(&mut self) {
         self.bmp.upkeep(&mut self.shard, Some(self.identity));
-        self.bmp.evpn_upkeep(&mut self.local_rib);
+        self.bmp.held_upkeep(&mut self.local_rib);
     }
 
     /// The same in the middle of a commit, where who the router is
@@ -848,7 +848,7 @@ mod instance {
         // A family the Loc-RIB of which cannot be monitored is refused.
         let callback = bgp.callbacks["/router/bgp/bmp/target/afi-safi/loc-rib"];
         let args = crate::config::Args(
-            ["c1", "flowspec-ipv4"]
+            ["c1", "rtcv4"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect::<std::collections::VecDeque<_>>(),

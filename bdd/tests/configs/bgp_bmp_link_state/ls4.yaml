@@ -1,0 +1,15 @@
+# ls4 is ls3's IS-IS neighbor, and runs no BGP.
+interface:
+- if-name: ls4-ls3
+  ipv4:
+    address: 192.168.72.2/30
+router:
+  isis:
+    net: 49.0072.0000.0000.0004.00
+    hostname: ls4
+    is-type: level-2-only
+    interface:
+    - if-name: ls4-ls3
+      network-type: point-to-point
+      ipv4:
+        enabled: true

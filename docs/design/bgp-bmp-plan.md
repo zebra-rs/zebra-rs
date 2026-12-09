@@ -18,8 +18,10 @@ Reports — phase 5b-1 — the sessions of a VRF's neighbors — phase
 5b-2 — their Adj-RIBs-In, and Statistics Reports about them — phase
 5b-3 — the Loc-RIB of a VRF — phase 5c-1 — labeled unicast in every
 view — phase 5c-2 — VPN-IPv4 and VPN-IPv6 in every view — and phase
-5c-3 — EVPN in every view — are in the tree. Phases 5c-4 and 6 are not
-started.** The
+5c-3 — EVPN in every view — and phase 5c-4 — MUP (5c-4a), Flow
+Specification and BGP Link-State (5c-4b) in every view — are in the
+tree. Phase 6 is not started. SR Policy and route target membership
+are left out of BMP (§3.7).** The
 four decisions in §8 are locked. What a phase settled that this plan had
 left open is marked *(as built)*.
 
@@ -223,7 +225,23 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
   * `evpn.rs` — EVPN (phase 5c-3, §3.7): the key of a route
     (`EvpnKey`), its NLRI from a row and for a withdrawal, the journal
     the Loc-RIB's EVPN tables keep (`EvpnJournal`), and the walk of the
-    tables the dump is handed (`EvpnTables`).
+    tables the dump is handed.
+  * `held.rs` — what the families the BGP task holds itself have in
+    common (phase 5c-4a): a key under a distinguisher (`RdKey`), the
+    journal such tables keep (`Journal`), the tables a dump is handed
+    (`Held`) and the walk of them (`walk`). EVPN and MUP are written
+    over it.
+  * `mup.rs` — MUP (phase 5c-4a, §3.7): the key of a route (`MupKey`),
+    the family a route is of, its NLRI from a row and for a withdrawal,
+    the two journals the Loc-RIB's MUP tables keep (`MupJournal`), and
+    the walk of one family through the tables the two share.
+  * `flowspec.rs` — Flow Specification (phase 5c-4b, §3.7): the family
+    of a table, a flow specification as it is reported (`named`), the
+    two journals (`FlowspecJournal`), and the Loc-RIB read as one route
+    per flow specification (`selected`, `selected_after`,
+    `selected_count`).
+  * `link_state.rs` — BGP Link-State (phase 5c-4b, §3.7): the NLRI of
+    an object, which is its key. The rest is `held.rs`.
   * `stats.rs` — the Statistics Reports (phase 5a, §3.10): what a report
     says of a neighbor and of the Loc-RIB, and the gather of a round from
     the shard workers (`StatsGather`).
@@ -734,6 +752,154 @@ One defect of the receive path came out of it and is fixed with the
 phase: the Flags octet of a received Selective Multicast Ethernet Tag
 route (type 6) was not kept on the row — the two Synch types' was — so a
 reflected SMET route, and BMP, said flags 0.
+
+*As built* (phase 5c-4a): **MUP is two families in one set of tables.**
+`LocalRib::mup` and a neighbor's `adj_in.mup` are a table per route
+distinguisher keyed by `MupPrefix`, which holds IPv4 MUP and IPv6 MUP
+routes together; a station is promised each family by itself (its own
+MP capability in the Loc-RIB's OPEN, its own End-of-RIB, its own
+statistic). So there are two `BmpFamily` values, `MupV4` and `MupV6`,
+and one key type, `MupKey` (`RdKey<MupPrefix>`, the third `RouteName`
+and the third `Position`). What EVPN had of its own and MUP needs too
+moved to `held.rs`. The decisions:
+
+* **One name in the configuration, `mup`, for both** — the name
+  `router bgp afi-safi` has, where it is both too
+  (`BmpFamily::named_with`). A target is shown the two or neither, a
+  view at a time, and `show bgp bmp` lists the name once
+  (`BmpTargetConfig::monitored_names`). Underneath, everything a
+  station is told of stays per address family.
+* **A route is of the family of the address its key has**
+  (`mup::family`, which is `MupPrefix::afi`): the prefix of an ISD or
+  an ST1, the address of a DSD, the endpoint of an ST2. One of a route
+  type the router does not know has no address the router reads, and is
+  IPv4 MUP — as the router's own sender writes it — whichever family it
+  came in. The dump of a family walks the shared tables and passes the
+  routes of the other by (`held::walk` with a filter); the journal is
+  two (`MupJournal { v4, v6 }`), so that a family nobody is shown
+  notes nothing.
+* **The NLRI is put together from the row** (`mup::announced`, which is
+  `MupPrefix::to_route_with`, the function the router's own sender
+  uses): the key and, for a Type 1 Session Transformed route, the
+  tunnel the row keeps beside it (`BgpRib::mup_st1`: TEID, QFI,
+  endpoint, source). **A change of the tunnel is a change**
+  (`same_mup_selected`, `same_mup_candidate`): it is in no attribute.
+  What the router does not keep is not said as it came: the
+  architecture type is always 3GPP-5G, and the endpoint length of an
+  ST2 is the whole one (64 or 160 bits).
+* **A withdrawal has zero where the tunnel was said**
+  (`mup::withdrawn`, which is `MupPrefix::to_route`).
+* **The next hop is the one in the row's attributes** (`BgpNexthop::
+  Ipv4` or `Ipv6`), of either kind whatever the family: an IPv4 MUP
+  route over SRv6 has an IPv6 one, and the Loc-RIB's OPEN says that it
+  may (RFC 8950; `fabricated_open` does so for every IPv4 family). **A
+  row without one says the unspecified address of the route's family.**
+* **The tables keep a journal as the EVPN ones do**
+  (`LocalRib::bmp_mup`): every write of `LocalRib::mup` goes through
+  `update_mup`, `remove_mup` and `select_best_path_mup`, which note the
+  change for the family of the route; `Bmp::held_upkeep` — which was
+  `evpn_upkeep` — reads the journals of both kinds of table each turn.
+  A neighbor's Adj-RIB-In is written in `route_mup_update` and
+  `route_mup_withdraw`, which tell the log (`ReceivedLog::added_mup` /
+  `removed_mup`); the sweep of a session that ends pauses the log and
+  the journals of candidate paths.
+* **MUP has no inbound policy**, so the post-policy view says what the
+  pre-policy one does; and **what the router does not take is in no
+  table** — a Type 2 route without a TEID, which the receive path
+  treats as withdrawn before it stores anything — so nothing is said of
+  it. This is where MUP differs from EVPN, whose refused routes pass
+  through the Adj-RIB-In.
+* **A VRF has no MUP family** (`BmpInstance::holds`). The task of a VRF
+  does hold a `LocalRib::mup` — the copy of the routes the VRF imports,
+  written beside the three functions and so with no journal — and none
+  of it is the VRF's own: each is a route of the default instance's
+  tables and is reported there.
+
+*As built* (phase 5c-4b): **Flow Specification and BGP Link-State are
+tables without a distinguisher.** `LocalRib::flowspec_v4` /
+`flowspec_v6` and `LocalRib::bgp_ls` are tables of candidates and
+selected rows keyed by the NLRI itself (`FlowspecNlri`, `BgpLsNlri`:
+the fourth and fifth `RouteName` and `Position`), written through
+wrapper functions — the shape of EVPN and MUP with one table where
+those have one per distinguisher, so `held.rs` has what both need and
+a walk of one table (`walk_one`). There are three `BmpFamily` values,
+`FlowspecV4`, `FlowspecV6` and `LinkState`, under the names a neighbor's
+`afi-safi` has: `flowspec-ipv4`, `flowspec-ipv6`, `link-state`. The
+decisions:
+
+* **A flow specification is reported without the path identifier of
+  its key** (`flowspec::named`). `FlowspecNlri` carries the identifier
+  the route was received with (`id`), and the tables are keyed by it:
+  the two paths of a neighbor that sends identifiers are two rows. To a
+  station the route is the components, and the identifier of a
+  neighbor's path goes in front of the NLRI as for every family —
+  written once, by `update.rs`, never by the NLRI's own emitter.
+* **The Loc-RIB has a flow specification once.** The key of the Loc-RIB
+  table has the identifier too, so the same flow specification held
+  under two identifiers is two rows there, each with a selected path —
+  and a Loc-RIB has no identifier to tell them apart with. A station is
+  sent the flow specification with the path of the lowest identifier
+  (`flowspec::selected`, which the changes are read through), the dump
+  passes the other rows by (`selected_after`), and the statistic counts
+  it once (`selected_count`). Withdrawing one of the rows therefore
+  withdraws nothing while another is left: the station is sent the
+  path that now is the lowest. A change to a row that is not the
+  lowest may say the unchanged route again; it never says a wrong one.
+  That the Loc-RIB selects under each identifier is the router's
+  behaviour, which BMP reads and does not change.
+* **It has no next hop** (`Nexthop::None`): MP_REACH_NLRI with a next
+  hop of length zero, and no NEXT_HOP attribute beside it whatever the
+  path's attributes hold. The Loc-RIB's OPEN does not say an IPv4 flow
+  specification may have an IPv6 next hop (`fabricated_open` leaves
+  SAFI 133 out of the extended next hop capability).
+* **Validity is not membership.** A flow specification that does not
+  pass validation (RFC 9117) is in the Adj-RIB-In and may be the
+  selected path; it is reported in both. `flowspec_revalidate` moves no
+  row, so it tells BMP nothing.
+* **A Link-State object is its NLRI, whole** (`BmpNlri::LinkState`),
+  announced and withdrawn alike; what it is like is in the BGP-LS
+  Attribute (`attr.bgp_ls`, type 29), which goes out with the path's
+  attributes. **A change of the Attribute alone is a change**: it is
+  part of the attributes the comparison of two rows reads.
+* **The next hop of a Link-State route is the one in the row's
+  attributes**, IPv4 or IPv6. An object the router originates
+  (`route_bgpls_originate`, from the IS-IS producer by way of
+  `Message::BgpLs`) has none and says `0.0.0.0`; it is under
+  `ORIGINATED_PEER`, so in no neighbor's RIB. Found with this phase
+  and fixed in it, outside BMP: the row of an originated object had an
+  AS path of one AS_SEQUENCE with no AS in it (`As4Path::from(vec![])`),
+  which an internal neighbor — and a station — was sent as a zero Path
+  Segment Length, a malformed AS_PATH (RFC 7606 §7.2). It has a path
+  of no segment now (`As4Path::new()`), as the egress already gave a
+  row without one.
+* **The path identifier rule is the general one.** A neighbor whose
+  session negotiated ADD-PATH receive for the family has an identifier
+  in front of each NLRI, as its OPENs say. For Link-State that is
+  always zero: the router reads no identifier in that family.
+* **Neither family has an inbound policy**, so the post-policy view
+  says what the pre-policy one does.
+* **The tables keep a journal as the EVPN and MUP ones do**
+  (`LocalRib::bmp_flowspec`, `bmp_link_state`): `update_flowspec`,
+  `remove_flowspec`, `select_best_path_flowspec` and the three of
+  BGP-LS note the change. A neighbor's Adj-RIB-In is written in the
+  receive path of each family, which tells the log by the route's name
+  (`ReceivedLog::added_named` / `removed_named`, over `RouteName`);
+  the sweep of a session that ends pauses the log and the journals of
+  candidate paths.
+* **A VRF has neither family** (`BmpInstance::holds`).
+
+**SR Policy and route target membership are left out** (decided
+2026-12-08). **SR Policy** is kept as decoded candidate paths
+(`SrPolicyDb`), without the attributes, the next hop or the path
+identifier it came with, and with no table per neighbor; **route
+target membership** is a set of route targets per neighbor, with no
+rows. Neither can be sent as the UPDATE it was without keeping more
+than is kept today, and a route put together from what is left would
+tell a station something no neighbor said. So neither is a name of
+`afi-safi` under a target, a session that carries them is reported
+with its OPENs as any other, and the Statistics Reports do not count
+them. Reporting them is its own piece of work — keeping the rows —
+if a station needs it.
 
 ### 3.8 Where each view is tapped
 
@@ -1343,7 +1509,9 @@ earlier one is reviewed — its shape may change the next.
 | 5c-1 | Labeled unicast — **done** | `afi-safi label-v4` / `label-v6` in the three views, each route with its label; a route carries its family, the tables are reached by family (`tables.rs`), and the Statistics Reports count the Loc-RIB of each (§3.7) | 5b |
 | 5c-2 | VPN — **done** | `afi-safi vpnv4` / `vpnv6` in the three views: the per-RD tables read as one, a route named by distinguisher and prefix (`RouteKey`), RD and label in the NLRI, the route a VRF exports in the default instance's Loc-RIB (§3.7) | 5c-1 |
 | 5c-3 | EVPN — **done** | `afi-safi evpn` in the three views: a route named by distinguisher and the key of its route type (`EvpnKey`), its NLRI put together from the row, the main task's EVPN tables with a journal of their own and walked by the dump, the routes the router originates in the Loc-RIB (§3.7) | 5c-1 |
-| 5c-4 | The rest | Flowspec, MUP, BGP-LS, SR Policy, route target membership | 5c-1 |
+| 5c-4a | MUP — **done** | `afi-safi mup` in the three views, IPv4 MUP and IPv6 MUP under the one name: a route named by distinguisher and the key of its route type (`MupKey`), in the RIB of the address family of its key, its NLRI put together from the row with the tunnel of a session; the main task's MUP tables with a journal per family; what EVPN and MUP share in `held.rs` (§3.7) | 5c-3 |
+| 5c-4b | Flow Specification and BGP Link-State — **done** | `afi-safi flowspec-ipv4` / `flowspec-ipv6` / `link-state` in the three views: a route named by its NLRI (`FlowspecNlri` without its path identifier, `BgpLsNlri`), one table per family and no distinguisher; a flow specification with no next hop, valid or not, once in the Loc-RIB whatever the identifiers it is held under; a Link-State object with its BGP-LS Attribute, the ones IS-IS gives the router in the Loc-RIB (§3.7) | 5c-4a |
+| — | SR Policy, route target membership — **left out** | Not held as routes; not reported (§3.7) | — |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
 
 Phase 4 may split in two (one shard, then the pool gather) if the gather
@@ -1562,7 +1730,89 @@ of their own, `<rib>/evpn`, sorted by distinguisher and route type. Not
 run live: route types 1, 4, 6, 7 and 8, an IPv6 next hop, a second
 label, a neighbor that sends path identifiers for EVPN, and a route the
 router turns down; the unit tests of the UPDATE, of the dump and of the
-receive path have each. Scenarios:
+receive path have each. *As built* in phase 5c-4a `bgp_bmp_mup.feature`
+has a MUP PE that is also a MUP controller as the neighbor: two VRFs
+with a segment each (an ISD and a DSD of IPv4 MUP), one whose sessions
+`pfcp-inject` establishes (an ST1 each, of the family of the UE's
+address) and one that is given an Interwork segment with an IPv6
+prefix later; the router itself has a Direct segment, by way of its
+controller address — an IPv6 next hop on an IPv4 MUP route. It covers
+the dump of each table with an End-of-RIB for each of the two families,
+routes of four distinguishers in one Loc-RIB, the OPEN of the Loc-RIB
+naming both families and the extended next hop capability, and the
+one name in `show bgp bmp`; a session announced with its tunnel, told
+again when the UE is given another, and withdrawn with the session; a
+segment of IPv6 MUP announced and withdrawn; a segment the router
+originates, told in the Loc-RIB alone; the session ending and coming
+back; the station restarting; the reports counting each family; and
+`mup` taken out of the target. Two things are said not to be there and
+were run against a build that has them: that no withdrawal says a
+tunnel — a build whose withdrawals write a TEID, where the two steps
+that say so failed and nothing else did — and that a route of the
+family taken out is not told — the build of phase 5c-3's control, which
+notes what is received of every family and queues a change whatever
+the target is shown, where that step failed and nothing else did. That
+an originated route is not told under the neighbor waits for its
+withdrawal from the Loc-RIB and was not run against a broken build. A
+third control showed a step that cannot fail, which was taken out: that
+the sweep of a session that ends is not told route by route holds with
+the pause of the journals removed too, since a change of a neighbor
+that is no longer up is dropped later; the unit test of the receive
+path pins the pause. The collector reads SAFI 85 of AFI 1 and 2 as
+`ipv4-mup` and `ipv6-mup`, writes a route as `show bgp mup` writes its
+key (`[ST1][65001:100][ue=192.0.2.5/32]`), the tunnel of an announced
+session as `teid`, `qfi`, `endpoint` and `source`, `withdraw_tunnel=`
+for a withdrawn one that is not zero, and keeps the MUP routes of a
+RIB, of both families, in one table, `<rib>/mup`. Not run live: a Type
+2 Session Transformed route, a route type the router does not know, a
+neighbor that sends path identifiers for MUP, a route without a next
+hop, and a neighbor whose session carries one of the two families; the
+unit tests of the UPDATE, of the dump and of the receive path have
+each. *As built* in phase 5c-4b `bgp_bmp_flowspec.feature` has two
+scripted speakers as the neighbors — the router originates no flow
+specification — an internal one that sends three IPv4 flow
+specifications and an external one that sends three IPv6 ones, which
+the router holds as invalid (it has no unicast route to what they
+match) and reports all the same. It covers the dump of each table with
+an End-of-RIB for the family its session carries, a route with no next
+hop (the collector takes an MP_REACH_NLRI of SAFI 133 whose next hop
+has a length for a message it cannot read), the two families in one
+Loc-RIB and in its OPEN, which has no extended next hop capability; a
+flow specification sent again with another community, told again; one
+withdrawn; the session ending and coming back; the station restarting;
+the reports counting each family; and one of the two families taken
+out of the target. `bgp_bmp_link_state.feature` has two IS-IS
+topologies of two routers each: the router's own, whose six objects it
+originates, and that of a BGP neighbor in another AS, which sends its
+six. It covers the dump of each table, the neighbor's with its objects
+alone and the Loc-RIB with the twelve — the originated ones with the
+next hop `0.0.0.0` and an AS path with nothing in it; the BGP-LS
+Attribute of a link and of a prefix; an originated object whose metric
+changes, told again in the Loc-RIB alone; a neighbor's object whose
+metric changes, told again in every RIB; an object announced later and
+withdrawn; the session ending and coming back; the station restarting;
+the reports counting the objects; and `link-state` taken out of the
+target, after which the session is shown no RIB. The steps that say
+something is not there — a family taken out is not told, nothing of
+the router's own is said of a neighbor, a neighbor's table is gone with
+its Peer Down — each wait for something that is told after it would
+have been, and were not run against a broken build: the gate of the
+first (`BmpTargetConfig::shows`) is the one phase 5c-4a's control
+broke. One was, without being meant to: the feature was first run on a
+build whose originated objects had an AS_SEQUENCE with no AS in it,
+where the collector wrote `as_path=` for what is now `as_path=empty`.
+The collector reads SAFI 133 of AFI 1 and 2 as `flowspec-ipv4` and
+`flowspec-ipv6` and AFI 16388 / SAFI 71 as `link-state`, writes a flow
+specification as its components (`[dst:10.27.1.0/24][dport:=80]`) and
+an object as its kind, protocol and descriptors
+(`[link][isis-l2][0000.0000.0001][0000.0000.0002]`), the BGP-LS
+Attribute as `ls_attr=` with each TLV as type and value, and keeps the
+routes in tables of their own, `<rib>/flowspec` and `<rib>/link-state`.
+Not run live: a flow specification of more than a destination prefix,
+a neighbor that sends path identifiers for Flow Specification — so
+that a flow specification is in the Loc-RIB once —, an IPv6 next hop
+on a Link-State route, an IPv6 prefix object; the unit tests of the
+UPDATE, of the dump and of the receive path have each. Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and

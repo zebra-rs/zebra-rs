@@ -22,11 +22,9 @@
 //! [`BmpNotice::StatsDue`]: super::BmpNotice::StatsDue
 
 use std::collections::BTreeMap;
-use std::net::IpAddr;
 
-use bgp_packet::{Afi, MupPrefix, RouteDistinguisher, Safi};
+use bgp_packet::{Afi, RouteDistinguisher, Safi};
 use bmp_packet::Stat;
-use ipnet::IpNet;
 
 use crate::bgp::adj_rib::{AdjRibMupTable, In, ShardAdjIn};
 use crate::bgp::peer::Peer;
@@ -34,7 +32,7 @@ use crate::bgp::route::BgpRib;
 
 use super::Ribs;
 use super::config::BmpFamily;
-use super::{evpn, tables};
+use super::{evpn, flowspec, mup, tables};
 
 /// The families a neighbor's Adj-RIB-In has a table for, in the order a
 /// report lists them.
@@ -65,25 +63,14 @@ pub fn rows<K>(table: &BTreeMap<K, Vec<BgpRib>>, paths: bool) -> u64 {
     }
 }
 
-/// Whether a MUP route is of the IPv6 family: the family of the address
-/// its key is made of. A route of a type the router does not know has
-/// none, and is counted with IPv4.
-fn mup_is_v6(prefix: &MupPrefix) -> bool {
-    match prefix {
-        MupPrefix::Dsd { address } => matches!(address, IpAddr::V6(_)),
-        MupPrefix::Isd { prefix } | MupPrefix::T1st { prefix } => matches!(prefix, IpNet::V6(_)),
-        MupPrefix::T2st { endpoint, .. } => matches!(endpoint, IpAddr::V6(_)),
-        MupPrefix::Unknown { .. } => false,
-    }
-}
-
-/// The MUP routes of one family. Both families share the tables, so each
-/// route is looked at.
-fn mup_rows(tables: &BTreeMap<RouteDistinguisher, AdjRibMupTable<In>>, v6: bool) -> u64 {
+/// The MUP routes of one family, which is that of the address a
+/// route's key is made of ([`mup::family`]). Both families share the
+/// tables, so each route is looked at.
+fn mup_rows(tables: &BTreeMap<RouteDistinguisher, AdjRibMupTable<In>>, of: BmpFamily) -> u64 {
     tables
         .values()
         .flat_map(|table| table.0.iter())
-        .filter(|(prefix, _)| mup_is_v6(prefix) == v6)
+        .filter(|(prefix, _)| mup::family(prefix) == of)
         .map(|(_, rows)| rows.len() as u64)
         .sum()
 }
@@ -105,8 +92,8 @@ fn family_rows(peer: &Peer, held: Option<&ShardAdjIn>, afi: Afi, safi: Safi) -> 
             shard(|a, paths| a.v6vpn.values().map(|t| rows(&t.0, paths)).sum())
         }
         (Afi::L2vpn, Safi::Evpn) => peer.adj_in.evpn.values().map(|t| rows(&t.0, paths)).sum(),
-        (Afi::Ip, Safi::Mup) => mup_rows(&peer.adj_in.mup, false),
-        (Afi::Ip6, Safi::Mup) => mup_rows(&peer.adj_in.mup, true),
+        (Afi::Ip, Safi::Mup) => mup_rows(&peer.adj_in.mup, BmpFamily::MupV4),
+        (Afi::Ip6, Safi::Mup) => mup_rows(&peer.adj_in.mup, BmpFamily::MupV6),
         (Afi::Ip, Safi::Flowspec) => rows(&peer.adj_in.flowspec_v4.0, paths),
         (Afi::Ip6, Safi::Flowspec) => rows(&peer.adj_in.flowspec_v6.0, paths),
         (Afi::LinkState, Safi::LinkState) => rows(&peer.adj_in.bgp_ls.0, paths),
@@ -171,14 +158,26 @@ pub fn neighbor(peer: &Peer, held: Option<&ShardAdjIn>, pooled_v4: Option<u64>) 
 /// session is shown. `ribs` holds the tables — with shard workers
 /// main's mirror of theirs.
 pub fn loc_rib<'a>(ribs: impl Into<Ribs<'a>>, families: &[BmpFamily]) -> Vec<Stat> {
-    let Ribs { shard, evpn } = ribs.into();
+    let Ribs { shard, held } = ribs.into();
     let per_family: Vec<Stat> = families
         .iter()
         .map(|family| {
             let afi_safi = family.afi_safi();
             let routes = match family {
-                BmpFamily::Evpn => evpn.map_or(0, |tables| evpn::selected(tables.local_rib)),
-                _ => tables::selected(shard, *family),
+                BmpFamily::Evpn => held.map_or(0, |held| evpn::selected(held.local_rib)),
+                BmpFamily::MupV4 | BmpFamily::MupV6 => {
+                    held.map_or(0, |held| mup::selected(held.local_rib, *family))
+                }
+                BmpFamily::FlowspecV4 | BmpFamily::FlowspecV6 => held.map_or(0, |held| {
+                    flowspec::selected_count(flowspec::table(held.local_rib, *family))
+                }),
+                BmpFamily::LinkState => held.map_or(0, |held| held.local_rib.bgp_ls.selected.len()),
+                BmpFamily::Ipv4
+                | BmpFamily::Ipv6
+                | BmpFamily::LabelV4
+                | BmpFamily::LabelV6
+                | BmpFamily::VpnV4
+                | BmpFamily::VpnV6 => tables::selected(shard, *family),
             };
             Stat::LocRibFamily {
                 afi: afi_safi.afi.into(),
@@ -252,6 +251,10 @@ impl StatsGather {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
+    use bgp_packet::MupPrefix;
+
     use crate::bgp::shard::BgpShard;
 
     use super::*;
@@ -276,45 +279,6 @@ mod tests {
         table.insert(2, vec![row(), row(), row()]);
         assert_eq!(rows(&table, false), 2);
         assert_eq!(rows(&table, true), 4);
-    }
-
-    #[test]
-    fn a_mup_route_is_of_the_family_of_its_address() {
-        let v4: IpAddr = "192.0.2.1".parse().unwrap();
-        let v6: IpAddr = "2001:db8::1".parse().unwrap();
-        let net4: IpNet = "10.0.0.0/8".parse().unwrap();
-        let net6: IpNet = "2001:db8::/32".parse().unwrap();
-        for (prefix, is_v6) in [
-            (MupPrefix::Dsd { address: v4 }, false),
-            (MupPrefix::Dsd { address: v6 }, true),
-            (MupPrefix::Isd { prefix: net4 }, false),
-            (MupPrefix::Isd { prefix: net6 }, true),
-            (MupPrefix::T1st { prefix: net4 }, false),
-            (MupPrefix::T1st { prefix: net6 }, true),
-            (
-                MupPrefix::T2st {
-                    endpoint: v4,
-                    teid: 1,
-                },
-                false,
-            ),
-            (
-                MupPrefix::T2st {
-                    endpoint: v6,
-                    teid: 1,
-                },
-                true,
-            ),
-            (
-                MupPrefix::Unknown {
-                    route_type: 9,
-                    body: vec![1],
-                },
-                false,
-            ),
-        ] {
-            assert_eq!(mup_is_v6(&prefix), is_v6, "{prefix:?}");
-        }
     }
 
     #[test]

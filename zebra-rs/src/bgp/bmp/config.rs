@@ -40,10 +40,21 @@ pub enum BmpFamily {
     VpnV6,
     /// EVPN (RFC 7432).
     Evpn,
+    /// IPv4 MUP (draft-ietf-bess-mup-safi).
+    MupV4,
+    /// IPv6 MUP. The two are configured under one name, `mup`, as they
+    /// are for a neighbor ([`Self::named_with`]).
+    MupV6,
+    /// IPv4 Flow Specification (RFC 8955).
+    FlowspecV4,
+    /// IPv6 Flow Specification (RFC 8956).
+    FlowspecV6,
+    /// BGP Link-State (RFC 9552).
+    LinkState,
 }
 
 impl BmpFamily {
-    pub const ALL: [BmpFamily; 7] = [
+    pub const ALL: [BmpFamily; 12] = [
         BmpFamily::Ipv4,
         BmpFamily::Ipv6,
         BmpFamily::LabelV4,
@@ -51,6 +62,11 @@ impl BmpFamily {
         BmpFamily::VpnV4,
         BmpFamily::VpnV6,
         BmpFamily::Evpn,
+        BmpFamily::MupV4,
+        BmpFamily::MupV6,
+        BmpFamily::FlowspecV4,
+        BmpFamily::FlowspecV6,
+        BmpFamily::LinkState,
     ];
 
     pub fn from_afi_safi(afi_safi: AfiSafi) -> Option<Self> {
@@ -68,6 +84,30 @@ impl BmpFamily {
             BmpFamily::VpnV4 => AfiSafi::new(Afi::Ip, Safi::MplsVpn),
             BmpFamily::VpnV6 => AfiSafi::new(Afi::Ip6, Safi::MplsVpn),
             BmpFamily::Evpn => AfiSafi::new(Afi::L2vpn, Safi::Evpn),
+            BmpFamily::MupV4 => AfiSafi::new(Afi::Ip, Safi::Mup),
+            BmpFamily::MupV6 => AfiSafi::new(Afi::Ip6, Safi::Mup),
+            BmpFamily::FlowspecV4 => AfiSafi::new(Afi::Ip, Safi::Flowspec),
+            BmpFamily::FlowspecV6 => AfiSafi::new(Afi::Ip6, Safi::Flowspec),
+            BmpFamily::LinkState => AfiSafi::new(Afi::LinkState, Safi::LinkState),
+        }
+    }
+
+    /// The families that are configured under the name of this one:
+    /// itself, and for MUP the two address families `mup` stands for
+    /// wherever it is a name — a target is shown both or neither.
+    pub fn named_with(self) -> &'static [BmpFamily] {
+        match self {
+            BmpFamily::Ipv4 => &[BmpFamily::Ipv4],
+            BmpFamily::Ipv6 => &[BmpFamily::Ipv6],
+            BmpFamily::LabelV4 => &[BmpFamily::LabelV4],
+            BmpFamily::LabelV6 => &[BmpFamily::LabelV6],
+            BmpFamily::VpnV4 => &[BmpFamily::VpnV4],
+            BmpFamily::VpnV6 => &[BmpFamily::VpnV6],
+            BmpFamily::Evpn => &[BmpFamily::Evpn],
+            BmpFamily::MupV4 | BmpFamily::MupV6 => &[BmpFamily::MupV4, BmpFamily::MupV6],
+            BmpFamily::FlowspecV4 => &[BmpFamily::FlowspecV4],
+            BmpFamily::FlowspecV6 => &[BmpFamily::FlowspecV6],
+            BmpFamily::LinkState => &[BmpFamily::LinkState],
         }
     }
 
@@ -81,12 +121,17 @@ impl BmpFamily {
             BmpFamily::VpnV4 => "vpnv4",
             BmpFamily::VpnV6 => "vpnv6",
             BmpFamily::Evpn => "evpn",
+            BmpFamily::MupV4 | BmpFamily::MupV6 => "mup",
+            BmpFamily::FlowspecV4 => "flowspec-ipv4",
+            BmpFamily::FlowspecV6 => "flowspec-ipv6",
+            BmpFamily::LinkState => "link-state",
         }
     }
 
     /// Whether a route of the family has a label in front of its prefix
     /// (RFC 8277): labeled unicast, and VPN. Not EVPN: where a route of
-    /// it has labels they are fields of its own NLRI (RFC 7432 §7).
+    /// it has labels they are fields of its own NLRI (RFC 7432 §7). Not
+    /// MUP, Flow Specification or Link-State, which have none.
     pub fn is_labeled(self) -> bool {
         matches!(
             self,
@@ -238,6 +283,18 @@ impl BmpTargetConfig {
             .collect()
     }
 
+    /// [`Self::monitored`] as it is configured: by name, each name once
+    /// — the two MUP families are one.
+    pub fn monitored_names(&self) -> Vec<(&'static str, BmpViews)> {
+        let mut named: Vec<(&'static str, BmpViews)> = Vec::new();
+        for (family, views) in self.monitored() {
+            if named.last().map(|(name, _)| *name) != Some(family.as_str()) {
+                named.push((family.as_str(), views));
+            }
+        }
+        named
+    }
+
     /// Whether a session opened under `self` cannot go on under `new`:
     /// it would run to another station, or show it other RIBs. A station
     /// cannot be told that a RIB it was promised is no longer coming, so
@@ -359,38 +416,43 @@ fn config_target_stats_interval(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> 
     stage(bgp, name, op, |t| t.stats_interval = value)
 }
 
-/// The target and the family a callback under `afi-safi <name>` is for.
-/// The schema lists the families that can be monitored, so another one
-/// does not get this far.
-fn target_family(args: &mut Args) -> Option<(String, BmpFamily)> {
+/// The target and the families a callback under `afi-safi <name>` is
+/// for: one, or the two that `mup` names. The schema lists the families
+/// that can be monitored, so another one does not get this far.
+fn target_family(args: &mut Args) -> Option<(String, &'static [BmpFamily])> {
     let name = args.string()?;
     let family = BmpFamily::from_afi_safi(args.afi_safi()?)?;
-    Some((name, family))
+    Some((name, family.named_with()))
 }
 
 /// `… bmp target <name> afi-safi <family>` — the list entry itself.
 fn config_target_afi_safi(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
-    let (name, family) = target_family(&mut args)?;
+    let (name, families) = target_family(&mut args)?;
     let set = op.is_set();
     stage(bgp, name, op, |t| {
-        if set {
-            t.afi_safi.entry(family).or_default();
-        } else {
-            t.afi_safi.remove(&family);
+        for family in families {
+            if set {
+                t.afi_safi.entry(*family).or_default();
+            } else {
+                t.afi_safi.remove(family);
+            }
         }
     })
 }
 
 /// One of the flags under `afi-safi <family>`.
 fn stage_view(bgp: &mut Bgp, mut args: Args, op: ConfigOp, view: BmpView) -> Option<()> {
-    let (name, family) = target_family(&mut args)?;
+    let (name, families) = target_family(&mut args)?;
     let set = op.is_set();
     stage(bgp, name, op, |t| {
-        if set {
-            t.afi_safi.entry(family).or_default().set(view, true);
-        } else if let Some(views) = t.afi_safi.get_mut(&family) {
-            // The family's own entry may already be gone, deleted whole.
-            views.set(view, false);
+        for family in families {
+            if set {
+                t.afi_safi.entry(*family).or_default().set(view, true);
+            } else if let Some(views) = t.afi_safi.get_mut(family) {
+                // The family's own entry may already be gone, deleted
+                // whole.
+                views.set(view, false);
+            }
         }
     })
 }
@@ -549,24 +611,58 @@ mod tests {
 
     /// A family has one name: the one it is configured under is the one
     /// `show bgp bmp` says it by, for every family a target can be
-    /// shown. A name the configuration has for another family is none
-    /// of them.
+    /// shown. A name stands for one family, but for `mup`, which is the
+    /// two MUP families wherever it is a name. A name the configuration
+    /// has for another family is none of them.
     #[test]
     fn a_family_is_shown_by_the_name_it_is_configured_under() {
         let named = |name: &str| {
-            let mut args = Args(std::collections::VecDeque::from([name.to_string()]));
-            args.afi_safi().and_then(BmpFamily::from_afi_safi)
+            let mut args = Args(std::collections::VecDeque::from([
+                "c1".to_string(),
+                name.to_string(),
+            ]));
+            target_family(&mut args).map(|(_, families)| families)
         };
         let names = [
-            "ipv4", "ipv6", "label-v4", "label-v6", "vpnv4", "vpnv6", "evpn",
+            "ipv4",
+            "ipv6",
+            "label-v4",
+            "label-v6",
+            "vpnv4",
+            "vpnv6",
+            "evpn",
+            "mup",
+            "mup",
+            "flowspec-ipv4",
+            "flowspec-ipv6",
+            "link-state",
         ];
         assert_eq!(names.len(), BmpFamily::ALL.len());
         for (name, family) in names.into_iter().zip(BmpFamily::ALL) {
-            assert_eq!(named(name), Some(family));
+            let families = named(name).unwrap();
+            assert!(families.contains(&family), "{name}");
+            assert_eq!(families, family.named_with());
+            for other in families {
+                assert_eq!(other.as_str(), name);
+            }
             assert_eq!(family.as_str(), name);
             assert_eq!(BmpFamily::ALL[family.index()], family);
+            assert_eq!(BmpFamily::from_afi_safi(family.afi_safi()), Some(family));
         }
-        assert_eq!(named("flowspec-ipv4"), None);
+        // One family each, but for the two of `mup`.
+        for family in BmpFamily::ALL {
+            let twins = matches!(family, BmpFamily::MupV4 | BmpFamily::MupV6);
+            assert_eq!(family.named_with().len(), if twins { 2 } else { 1 });
+        }
+        assert_eq!(
+            named("mup"),
+            Some(&[BmpFamily::MupV4, BmpFamily::MupV6][..])
+        );
+        // Route target membership and SR Policy are not reported: what
+        // the router keeps of them is no table of routes.
+        for name in ["rtcv4", "rtcv6", "sr-policy-v4", "sr-policy-v6"] {
+            assert_eq!(named(name), None, "{name}");
+        }
     }
 
     #[test]

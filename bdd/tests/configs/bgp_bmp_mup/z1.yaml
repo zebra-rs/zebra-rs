@@ -1,0 +1,70 @@
+# z1 is the router a monitoring station is shown the MUP routes of. It
+# has z2 as its neighbor, with both address families of MUP, and two
+# segments of its own: the Direct segment of its VRF N6, which it
+# originates from the start, and an Interwork segment of N3 the feature
+# configures later. Neither has an SRv6 locator behind it (`dataplane
+# gtp`): the controller address is the next hop of what z1 originates.
+vrf:
+- name: N3
+- name: N6
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.50.1
+    hostname: z1
+    tracing:
+      bmp: null
+    # Routes go out a second after they change, not five.
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: mup
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    vrf:
+    - name: N3
+      rd: "65001:11"
+      afi-safi:
+        mup:
+          dataplane: gtp
+    - name: N6
+      rd: "65001:21"
+      afi-safi:
+        mup:
+          dataplane: gtp
+          segment:
+          - type: direct
+            mup-ext-comm: "1:7"
+    mup-c:
+      enabled: true
+      controller-address: 2001:db8::1
+      pfcp:
+        listen-address: 127.0.0.1
+    bmp:
+      target:
+      # The monitoring station on h1, shown every RIB of MUP — the one
+      # name is IPv4 MUP and IPv6 MUP — and of IPv4 unicast what z2
+      # sent. One second between attempts: the station starts after the
+      # routers have converged, and is dialed again soon after it
+      # closes. A Statistics Report every two seconds counts each
+      # family of a RIB.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 2
+        afi-safi:
+        - name: ipv4
+          adj-rib-in-pre: null
+        - name: mup
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+          loc-rib: null

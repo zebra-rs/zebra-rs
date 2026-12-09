@@ -1874,7 +1874,7 @@ impl Bgp {
         if self.bmp.is_active() {
             let identity = self.bmp_identity();
             self.bmp.upkeep(&mut self.shard, identity);
-            self.bmp.evpn_upkeep(&mut self.local_rib);
+            self.bmp.held_upkeep(&mut self.local_rib);
         }
     }
 

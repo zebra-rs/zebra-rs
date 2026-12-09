@@ -2426,6 +2426,20 @@ pub(crate) fn same_evpn_candidate(old: &BgpRib, new: &BgpRib) -> bool {
     same_evpn_selected(old, new) && old.stale == new.stale
 }
 
+/// [`same_selected`] for a row of a MUP table. A Type 1 Session
+/// Transformed route says its TEID, its QFI, its endpoint and its
+/// source in its NLRI and none of them in its key
+/// (draft-ietf-bess-mup-safi §3.2.1); the row keeps them beside its
+/// attributes.
+pub(crate) fn same_mup_selected(a: &BgpRib, b: &BgpRib) -> bool {
+    same_selected(a, b) && a.mup_st1 == b.mup_st1
+}
+
+/// [`same_candidate`] for a row of a MUP table.
+pub(crate) fn same_mup_candidate(old: &BgpRib, new: &BgpRib) -> bool {
+    same_mup_selected(old, new) && old.stale == new.stale
+}
+
 /// Instance-level MED knobs (zebra-bgp-bestpath.yang): `router bgp
 /// bestpath always-compare-med` and `... bestpath med missing-as-worst`.
 ///
@@ -4202,6 +4216,18 @@ pub struct LocalRib {
     /// ([`Self::update_evpn`], [`Self::remove_evpn`],
     /// [`Self::select_best_path_evpn`]) while a target is shown them.
     pub bmp_evpn: super::bmp::evpn::EvpnJournal,
+    /// BMP: the same for the MUP tables, for each of the two families
+    /// that share them ([`Self::update_mup`], [`Self::remove_mup`],
+    /// [`Self::select_best_path_mup`]).
+    pub bmp_mup: super::bmp::mup::MupJournal,
+    /// BMP: the same for the Flow Specification tables, each of the two
+    /// families for itself ([`Self::update_flowspec`],
+    /// [`Self::remove_flowspec`], [`Self::select_best_path_flowspec`]).
+    pub bmp_flowspec: super::bmp::flowspec::FlowspecJournal,
+    /// BMP: the same for the BGP Link-State table
+    /// ([`Self::update_bgpls`], [`Self::remove_bgpls`],
+    /// [`Self::select_best_path_bgpls`]).
+    pub bmp_link_state: super::bmp::held::Journal<BgpLsNlri>,
 }
 
 impl LocalRib {
@@ -4332,13 +4358,81 @@ impl LocalRib {
 
     // MUP dispatch -----------------------------------------------------------
 
+    // As for EVPN, every write of a MUP table of the instance goes
+    // through the three functions below, and each notes for BMP what it
+    // changed ([`MupJournal`](super::bmp::mup::MupJournal)), in the
+    // journal of the family the route is of. The table of a VRF, which
+    // mirrors the routes the VRF imports, is written beside them and
+    // noted nowhere: a VRF has no MUP family to report.
+
     pub fn update_mup(
         &mut self,
         rd: RouteDistinguisher,
         prefix: MupPrefix,
         rib: BgpRib,
     ) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
-        self.mup.entry(rd).or_default().update(prefix, rib)
+        let was = self.bmp_mup_selected(&rd, &prefix);
+        let journal = self.bmp_mup.of_route(&prefix);
+        let new = journal.candidates.is_recording().then(|| rib.clone());
+        let out = self.mup.entry(rd).or_default().update(prefix.clone(), rib);
+        // A path replaced by one that says the same is not noted.
+        if let Some(new) = new
+            && !matches!(&out.0[..], [old] if same_mup_candidate(old, &new))
+        {
+            let key = super::bmp::mup::MupKey::new(rd, prefix.clone());
+            self.bmp_mup
+                .of_route(&prefix)
+                .candidates
+                .record(key, new.ident, new.remote_id);
+        }
+        self.bmp_mup_selected_now(&rd, &prefix, was);
+        out
+    }
+
+    /// The selected path of `(rd, prefix)` before a write that may
+    /// change it, if BMP follows the selected paths of its family:
+    /// `None` when it does not.
+    fn bmp_mup_selected(
+        &mut self,
+        rd: &RouteDistinguisher,
+        prefix: &MupPrefix,
+    ) -> Option<Option<BgpRib>> {
+        self.bmp_mup
+            .of_route(prefix)
+            .selected
+            .is_enabled()
+            .then(|| {
+                self.mup
+                    .get(rd)
+                    .and_then(|table| table.selected.get(prefix))
+                    .cloned()
+            })
+    }
+
+    /// The write is done: note `(rd, prefix)` unless its selected path
+    /// says what `was` said.
+    fn bmp_mup_selected_now(
+        &mut self,
+        rd: &RouteDistinguisher,
+        prefix: &MupPrefix,
+        was: Option<Option<BgpRib>>,
+    ) {
+        let Some(was) = was else {
+            return;
+        };
+        let now = self
+            .mup
+            .get(rd)
+            .and_then(|table| table.selected.get(prefix));
+        let same = match (&was, now) {
+            (None, None) => true,
+            (Some(was), Some(now)) => same_mup_selected(was, now),
+            _ => false,
+        };
+        if !same {
+            let key = super::bmp::mup::MupKey::new(*rd, prefix.clone());
+            self.bmp_mup.of_route(prefix).selected.record(key);
+        }
     }
 
     pub fn remove_mup(
@@ -4348,7 +4442,15 @@ impl LocalRib {
         id: u32,
         ident: usize,
     ) -> Vec<BgpRib> {
-        self.mup.entry(rd).or_default().remove(prefix, id, ident)
+        let removed = self.mup.entry(rd).or_default().remove(prefix, id, ident);
+        if !removed.is_empty() {
+            let key = super::bmp::mup::MupKey::new(rd, prefix.clone());
+            self.bmp_mup
+                .of_route(prefix)
+                .candidates
+                .record(key, ident, id);
+        }
+        removed
     }
 
     pub fn select_best_path_mup(
@@ -4356,15 +4458,39 @@ impl LocalRib {
         rd: &RouteDistinguisher,
         prefix: &MupPrefix,
     ) -> Vec<BgpRib> {
-        self.mup.entry(*rd).or_default().select_best_path(prefix)
+        let was = self.bmp_mup_selected(rd, prefix);
+        let selected = self.mup.entry(*rd).or_default().select_best_path(prefix);
+        self.bmp_mup_selected_now(rd, prefix, was);
+        selected
     }
 
     // Flow Specification dispatch --------------------------------------------
+
+    // Every write of the candidate paths and the selected paths of a
+    // Flow Specification table goes through the three functions below,
+    // and each notes for BMP what it changed
+    // ([`FlowspecJournal`](super::bmp::flowspec::FlowspecJournal)), as
+    // the EVPN ones do. [`Self::flowspec_table_mut`] is for what the
+    // table keeps beside them.
 
     pub(super) fn flowspec_table_mut(&mut self, afi: Afi) -> &mut LocalRibFlowspecTable {
         match afi {
             Afi::Ip6 => &mut self.flowspec_v6,
             _ => &mut self.flowspec_v4,
+        }
+    }
+
+    /// The table of `afi`, and the journal BMP keeps of it.
+    fn flowspec_noted(
+        &mut self,
+        afi: Afi,
+    ) -> (
+        &mut LocalRibFlowspecTable,
+        &mut super::bmp::held::Journal<FlowspecNlri>,
+    ) {
+        match afi {
+            Afi::Ip6 => (&mut self.flowspec_v6, &mut self.bmp_flowspec.v6),
+            _ => (&mut self.flowspec_v4, &mut self.bmp_flowspec.v4),
         }
     }
 
@@ -4374,7 +4500,15 @@ impl LocalRib {
         nlri: FlowspecNlri,
         rib: BgpRib,
     ) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
-        self.flowspec_table_mut(afi).update(nlri, rib)
+        let (table, journal) = self.flowspec_noted(afi);
+        let was = journal.selected_before(&table.selected, &nlri);
+        let new = journal.candidates.is_recording().then(|| rib.clone());
+        let out = table.update(nlri.clone(), rib);
+        if let Some(new) = new {
+            journal.candidate_put(&nlri, &out.0, &new);
+        }
+        journal.selected_now(&table.selected, &nlri, was);
+        out
     }
 
     pub fn remove_flowspec(
@@ -4384,29 +4518,54 @@ impl LocalRib {
         id: u32,
         ident: usize,
     ) -> Vec<BgpRib> {
-        self.flowspec_table_mut(afi).remove(nlri, id, ident)
+        let (table, journal) = self.flowspec_noted(afi);
+        let removed = table.remove(nlri, id, ident);
+        journal.candidate_gone(nlri, &removed, ident, id);
+        removed
     }
 
     pub fn select_best_path_flowspec(&mut self, afi: Afi, nlri: &FlowspecNlri) -> Vec<BgpRib> {
-        self.flowspec_table_mut(afi).select_best_path(nlri)
+        let (table, journal) = self.flowspec_noted(afi);
+        let was = journal.selected_before(&table.selected, nlri);
+        let selected = table.select_best_path(nlri);
+        journal.selected_now(&table.selected, nlri, was);
+        selected
     }
 
     // BGP Link-State dispatch ------------------------------------------------
+
+    // The same for the Link-State table: its three writers, each
+    // noting for BMP what it changed (`LocalRib::bmp_link_state`).
 
     pub fn update_bgpls(
         &mut self,
         nlri: BgpLsNlri,
         rib: BgpRib,
     ) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
-        self.bgp_ls.update(nlri, rib)
+        let journal = &mut self.bmp_link_state;
+        let was = journal.selected_before(&self.bgp_ls.selected, &nlri);
+        let new = journal.candidates.is_recording().then(|| rib.clone());
+        let out = self.bgp_ls.update(nlri.clone(), rib);
+        if let Some(new) = new {
+            journal.candidate_put(&nlri, &out.0, &new);
+        }
+        journal.selected_now(&self.bgp_ls.selected, &nlri, was);
+        out
     }
 
     pub fn remove_bgpls(&mut self, nlri: &BgpLsNlri, id: u32, ident: usize) -> Vec<BgpRib> {
-        self.bgp_ls.remove(nlri, id, ident)
+        let removed = self.bgp_ls.remove(nlri, id, ident);
+        self.bmp_link_state
+            .candidate_gone(nlri, &removed, ident, id);
+        removed
     }
 
     pub fn select_best_path_bgpls(&mut self, nlri: &BgpLsNlri) -> Vec<BgpRib> {
-        self.bgp_ls.select_best_path(nlri)
+        let journal = &mut self.bmp_link_state;
+        let was = journal.selected_before(&self.bgp_ls.selected, nlri);
+        let selected = self.bgp_ls.select_best_path(nlri);
+        journal.selected_now(&self.bgp_ls.selected, nlri, was);
+        selected
     }
 }
 
@@ -7607,7 +7766,7 @@ mod evpn_nexthop_wiring_tests {
         let mut peer = ebgp_peer(false);
         let mut base = BgpAttr::new();
         base.origin = Some(Origin::Igp);
-        base.aspath = Some(As4Path::from(Vec::<u32>::new()));
+        base.aspath = Some(As4Path::new());
         // Stand in for a policy's `set local-preference`, which lands on
         // the attribute after the egress transform has run.
         base.local_pref = Some(LocalPref::new(300));
@@ -7631,7 +7790,7 @@ mod evpn_nexthop_wiring_tests {
         peer.peer_type = PeerType::IBGP;
         let mut base = BgpAttr::new();
         base.origin = Some(Origin::Igp);
-        base.aspath = Some(As4Path::from(Vec::<u32>::new()));
+        base.aspath = Some(As4Path::new());
 
         let out = bgpls_out_attr(&mut peer, &base, 0).expect("permitted");
         assert!(
@@ -12501,7 +12660,13 @@ pub fn route_mup_update(
 
     {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        peer.adj_in.add_mup(rd, prefix.clone(), rib.clone());
+        // The Adj-RIB-In is written here, and BMP is told here: of the
+        // row as the table has it, unless it says what the one it
+        // replaces said.
+        let old = peer.adj_in.add_mup(rd, prefix.clone(), rib.clone());
+        bgp.shard
+            .bmp_received
+            .added_mup(peer_ident, &rd, &prefix, old.as_ref(), &rib);
     }
 
     rib.attr = bgp.attr_store.intern(attr.clone());
@@ -12543,7 +12708,12 @@ pub fn route_mup_withdraw(ident: usize, route: &MupRoute, bgp: &mut BgpTop, peer
     let id = route.add_path_id();
     {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        peer.adj_in.remove_mup(rd, &prefix, id);
+        // BMP is told when there was a path to take out.
+        if peer.adj_in.remove_mup(rd, &prefix, id).is_some() {
+            bgp.shard
+                .bmp_received
+                .removed_mup(peer.ident, &rd, &prefix, id);
+        }
     }
     route_mup_locrib_withdraw(ident, rd, prefix, id, bgp, peers);
 }
@@ -13168,7 +13338,14 @@ pub fn route_flowspec_update(
 
     {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        peer.adj_in.add_flowspec(afi, nlri.clone(), rib.clone());
+        // The Adj-RIB-In is written here, and BMP is told here: of the
+        // row as the table has it, unless it says what the one it
+        // replaces said.
+        let old = peer.adj_in.add_flowspec(afi, nlri.clone(), rib.clone());
+        let family = super::bmp::flowspec::family(afi);
+        bgp.shard
+            .bmp_received
+            .added_named(peer_ident, family, nlri, old.as_ref(), &rib);
     }
 
     // Run best-path selection into the Loc-RIB. Validity
@@ -13194,7 +13371,13 @@ pub fn route_flowspec_withdraw(
 ) {
     {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        peer.adj_in.remove_flowspec(afi, nlri, nlri.id);
+        // BMP is told when there was a path to take out.
+        if peer.adj_in.remove_flowspec(afi, nlri, nlri.id).is_some() {
+            let family = super::bmp::flowspec::family(afi);
+            bgp.shard
+                .bmp_received
+                .removed_named(peer.ident, family, nlri, nlri.id);
+        }
     }
     bgp.local_rib.remove_flowspec(afi, nlri, nlri.id, ident);
     let selected = bgp.local_rib.select_best_path_flowspec(afi, nlri);
@@ -13489,7 +13672,16 @@ pub fn route_bgpls_update(
 
     {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        peer.adj_in.add_bgpls(nlri.clone(), rib.clone());
+        // The Adj-RIB-In is written here, and BMP is told here, as it
+        // is of a flow specification.
+        let old = peer.adj_in.add_bgpls(nlri.clone(), rib.clone());
+        bgp.shard.bmp_received.added_named(
+            peer_ident,
+            super::bmp::BmpFamily::LinkState,
+            nlri,
+            old.as_ref(),
+            &rib,
+        );
     }
 
     // Select the single best path into the Loc-RIB. Reflection / install are
@@ -13503,7 +13695,14 @@ pub fn route_bgpls_update(
 pub fn route_bgpls_withdraw(ident: usize, nlri: &BgpLsNlri, bgp: &mut BgpTop, peers: &mut PeerMap) {
     {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        peer.adj_in.remove_bgpls(nlri, 0);
+        if peer.adj_in.remove_bgpls(nlri, 0).is_some() {
+            bgp.shard.bmp_received.removed_named(
+                peer.ident,
+                super::bmp::BmpFamily::LinkState,
+                nlri,
+                0,
+            );
+        }
     }
     bgp.local_rib.remove_bgpls(nlri, 0, ident);
     let _ = bgp.local_rib.select_best_path_bgpls(nlri);
@@ -13533,11 +13732,15 @@ pub fn route_bgpls_originate(
     }
     // ORIGIN and AS_PATH are well-known mandatory on any UPDATE that
     // carries reachability (RFC 4271 §4.3), and MP_REACH does not
-    // exempt them (RFC 4760 §3). An originated row starts with an empty
-    // AS_SEQUENCE so the eBGP egress prepend has something to prepend
-    // to — `ebgp_egress_aspath` no-ops on `None`.
+    // exempt them (RFC 4760 §3). An originated row starts with an
+    // AS_PATH of no segment, so the eBGP egress prepend has something
+    // to prepend to — `ebgp_egress_aspath` no-ops on `None`. Not
+    // `As4Path::from(vec![])`: that holds one AS_SEQUENCE with no ASNs,
+    // which an internal neighbor — whose path nothing is prepended to —
+    // and a monitoring station were sent as a zero Path Segment Length:
+    // a malformed AS_PATH (RFC 7606 §7.2).
     attr.origin = Some(Origin::Igp);
-    attr.aspath = Some(As4Path::from(Vec::<u32>::new()));
+    attr.aspath = Some(As4Path::new());
     let mut rib = BgpRib::new(
         ORIGINATED_PEER,
         Ipv4Addr::UNSPECIFIED,
@@ -15371,9 +15574,20 @@ pub fn route_clean(
     // Adj-RIBs-In looks away while it runs.
     let was_paused = bgp.shard.bmp_adj_in_pause(true);
     let evpn_was_paused = bgp.local_rib.bmp_evpn.candidates.pause(true);
+    let mup_was_paused = bgp.local_rib.bmp_mup.pause_candidates((true, true));
+    let flowspec_was_paused = bgp.local_rib.bmp_flowspec.pause_candidates((true, true));
+    let link_state_was_paused = bgp.local_rib.bmp_link_state.candidates.pause(true);
     route_clean_sweep(peer_id, bgp, peers, shards);
     bgp.shard.bmp_adj_in_pause(was_paused);
     bgp.local_rib.bmp_evpn.candidates.pause(evpn_was_paused);
+    bgp.local_rib.bmp_mup.pause_candidates(mup_was_paused);
+    bgp.local_rib
+        .bmp_flowspec
+        .pause_candidates(flowspec_was_paused);
+    bgp.local_rib
+        .bmp_link_state
+        .candidates
+        .pause(link_state_was_paused);
 }
 
 fn route_clean_sweep(

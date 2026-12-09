@@ -229,10 +229,10 @@ fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
         }),
         monitor: target
             .config
-            .monitored()
+            .monitored_names()
             .into_iter()
-            .map(|(family, views)| MonitorJson {
-                afi_safi: family.as_str(),
+            .map(|(afi_safi, views)| MonitorJson {
+                afi_safi,
                 views: views.iter().map(BmpView::as_str).collect(),
             })
             .collect(),
