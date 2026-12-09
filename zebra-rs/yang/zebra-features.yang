@@ -100,6 +100,12 @@ module zebra-features {
          - the service a writer of CONFIG_DB calls is served.
        Without the feature each of these is as it was.
 
+       The VRF devices of the network namespace are SONiC's with the
+       feature (vrfmgrd's, and the management VRF): zebra-rs uses the
+       one a `vrf NAME` names and waits for it when it is not there,
+       and makes, removes and sweeps none. Without the feature every
+       VRF device is zebra-rs's own.
+
        Without SONiC's models under the YANG path the feature is
        reported at startup and there is no `sonic` subtree.";
   }

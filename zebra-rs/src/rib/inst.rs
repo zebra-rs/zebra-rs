@@ -1399,6 +1399,27 @@ pub struct Rib {
     /// leftover sweep is removed there (`vrf_leftovers_remove`). Its table
     /// is reserved in `vrf_id_alloc` for as long as it is listed.
     pub vrf_leftovers: BTreeMap<String, u32>,
+    /// The VRF devices of this network namespace are another program's:
+    /// zebra-rs makes none, removes none and changes nothing of their
+    /// tables but the routes it installs. Set with `--feature sonic`,
+    /// where the `bgp` container is in the host's namespace and the VRF
+    /// devices there are SONiC's: `vrfmgrd` makes one for each row of
+    /// CONFIG_DB's VRF and VNET tables and numbers its table, and the
+    /// host's network configuration makes the management VRF. Taken as
+    /// zebra-rs's own they would be leftovers, no configuration here
+    /// naming them, and be removed at the sweep after every start.
+    ///
+    /// A VRF of the configuration then is its device when there is one,
+    /// and waits for it when there is not ([`Self::vrf_awaited`]).
+    pub vrf_devices_foreign: bool,
+    /// With [`Self::vrf_devices_foreign`]: the VRFs the configuration
+    /// names that have no device yet. Whoever owns the devices makes it
+    /// in its own time, and the VRF is added when the kernel reports it.
+    pub vrf_awaited: BTreeSet<String>,
+    /// With [`Self::vrf_devices_foreign`]: the VRFs whose device its
+    /// owner has just removed. Each is taken out as a deleted VRF is and
+    /// then awaited again: the configuration still names it.
+    vrf_withdrawn: BTreeSet<String>,
     /// Operator intent for per-interface VRF binding, keyed by ifname.
     /// `Some(vrf)` = enslave; `None` = unbind. The handler retries this
     /// when a missing interface or VRF master appears later, and clears
@@ -1731,6 +1752,9 @@ impl Rib {
             vrf_tables: BTreeMap::new(),
             vrf_id_alloc: VrfIdAllocator::new(),
             vrf_leftovers: BTreeMap::new(),
+            vrf_devices_foreign: false,
+            vrf_awaited: BTreeSet::new(),
+            vrf_withdrawn: BTreeSet::new(),
             pending_vrf_bind: BTreeMap::new(),
             vrf_binds_staged: Vec::new(),
             pending_bridge_bind: BTreeMap::new(),
@@ -2264,7 +2288,14 @@ impl Rib {
     /// the lowest free table is then one no VRF device has. A second VRF
     /// on a table is refused by a kernel with `net.vrf.strict_mode`, and
     /// made without a word by one that has no such knob.
+    ///
+    /// Where the VRF devices are another program's
+    /// ([`Self::vrf_devices_foreign`]) none of them is a leftover, and no
+    /// table is reserved: zebra-rs gives none out there.
     pub fn vrf_leftovers_note(&mut self) {
+        if self.vrf_devices_foreign {
+            return;
+        }
         let found: Vec<(String, u32)> = self
             .links
             .values()
@@ -2290,6 +2321,43 @@ impl Rib {
         }
         if let Some(table_id) = found {
             self.vrf_id_alloc.reserve(table_id);
+        }
+    }
+
+    /// A link the kernel reports, where the VRF devices are another
+    /// program's: the device of a VRF the configuration names and that
+    /// waited for it. The VRF is added now, as its `vrf NAME` was when
+    /// it was configured.
+    pub(super) fn vrf_device_appeared(&mut self, link: &crate::fib::FibLink) {
+        if !self.vrf_devices_foreign || link.vrf_table.is_none() {
+            return;
+        }
+        if self.vrf_awaited.remove(&link.name) {
+            tracing::info!("vrf {}: its device is there now", link.name);
+            let _ = self.tx.send(Message::VrfAdd {
+                name: link.name.clone(),
+            });
+        }
+    }
+
+    /// A link the kernel reports gone, where the VRF devices are another
+    /// program's: the device of a VRF of the configuration, removed by
+    /// its owner. What zebra-rs holds for the VRF goes as with a deleted
+    /// VRF, and the VRF waits for its device again.
+    pub(super) fn vrf_device_gone(&mut self, link: &crate::fib::FibLink) {
+        if !self.vrf_devices_foreign {
+            return;
+        }
+        let is_its_device = self
+            .vrfs
+            .get(&link.name)
+            .is_some_and(|vrf| vrf.ifindex == link.index);
+        if is_its_device {
+            tracing::info!("vrf {}: its device was removed", link.name);
+            self.vrf_withdrawn.insert(link.name.clone());
+            let _ = self.tx.send(Message::VrfDel {
+                name: link.name.clone(),
+            });
         }
     }
 
@@ -4317,7 +4385,18 @@ impl Rib {
                 // Making a second one of the name is refused (EEXIST), and
                 // would leave the VRF and its interface bindings stuck.
                 let found = self.fib_handle.vrf_index_table_by_name(&name).await;
-                self.vrf_named(&name, found.map(|(_, table_id)| table_id));
+                if self.vrf_devices_foreign {
+                    // The devices are another program's here. One that is
+                    // there is used; one that is not is waited for, and
+                    // not made: its owner makes it, on a table it chooses.
+                    if found.is_none() {
+                        tracing::info!("vrf_add: {name} has no device yet, waiting for it");
+                        self.vrf_awaited.insert(name);
+                        return;
+                    }
+                } else {
+                    self.vrf_named(&name, found.map(|(_, table_id)| table_id));
+                }
                 let (ifindex, table_id) = if let Some((ifindex, table_id)) = found {
                     tracing::info!(
                         "vrf_add: adopting existing kernel VRF {} ifindex={} table_id={}",
@@ -4337,9 +4416,14 @@ impl Rib {
                 // in the main table next. A VRF whose device was found in
                 // the kernel gets it like one made here. The IPv6 table is
                 // left open (`vrf_unreachable_default` has why).
-                self.fib_handle
-                    .vrf_unreachable_default_set(&name, table_id, true)
-                    .await;
+                //
+                // Not where the device is another program's: how its
+                // table ends is its owner's to say.
+                if !self.vrf_devices_foreign {
+                    self.fib_handle
+                        .vrf_unreachable_default_set(&name, table_id, true)
+                        .await;
+                }
                 // Mirror the table -> ifindex mapping into the FIB layer,
                 // which needs the ifindex to tee this VRF's routes to FPM.
                 self.fib_handle.register_vrf_ifindex(table_id, ifindex);
@@ -4523,12 +4607,25 @@ impl Rib {
                         );
                     }
                 }
+                // Where the devices are another program's: a VRF whose
+                // device its owner removed is taken out here and waits
+                // for the device again; one the configuration deletes
+                // waits for nothing any more.
+                let withdrawn = self.vrf_withdrawn.remove(&name);
+                if withdrawn {
+                    self.vrf_awaited.insert(name.clone());
+                } else {
+                    self.vrf_awaited.remove(&name);
+                }
                 let Some(vrf) = self.vrfs.remove(&name) else {
                     // Either never created, or a previous VrfAdd failed
                     // partway through. Nothing to undo locally; defer to
                     // netlink to clean up if the kernel happens to have
-                    // an interface by that name.
-                    self.fib_handle.vrf_del(&name).await;
+                    // an interface by that name. A device that is
+                    // another program's is not zebra-rs's to clean up.
+                    if !self.vrf_devices_foreign {
+                        self.fib_handle.vrf_del(&name).await;
+                    }
                     return;
                 };
                 // The VRF's tables go from the RIB, and what zebra-rs
@@ -4538,9 +4635,11 @@ impl Rib {
                 self.vrf_table_withdraw(vrf.table_id).await;
                 // So does the unreachable default its IPv4 table ends in:
                 // it goes through no interface of the VRF.
-                self.fib_handle
-                    .vrf_unreachable_default_set(&name, vrf.table_id, false)
-                    .await;
+                if !self.vrf_devices_foreign {
+                    self.fib_handle
+                        .vrf_unreachable_default_set(&name, vrf.table_id, false)
+                        .await;
+                }
                 self.fib_handle.unregister_vrf_ifindex(vrf.table_id);
                 // The FPM mirror would keep the VRF's routes — and every
                 // later reconnect would replay the dead VRF's routes back
@@ -4549,8 +4648,13 @@ impl Rib {
                 // Nexthops tracked in the dropped table no longer
                 // resolve — push the unreachable flip to their watchers.
                 self.nht_recompute_and_notify();
-                self.fib_handle.vrf_del(&name).await;
-                self.vrf_id_alloc.release(vrf.table_id);
+                // The device goes with a VRF zebra-rs made it for. One
+                // that is another program's stays, and so does its
+                // table, which zebra-rs never gave out.
+                if !self.vrf_devices_foreign {
+                    self.fib_handle.vrf_del(&name).await;
+                    self.vrf_id_alloc.release(vrf.table_id);
+                }
                 tracing::info!("vrf_del: {} (table_id={})", name, vrf.table_id);
                 self.api_vrf_del(&name);
             }
@@ -4868,7 +4972,13 @@ impl Rib {
                     .values()
                     .map(|v| (v.name.clone(), v.table_id))
                     .collect();
+                //
+                // Not where they are another program's
+                // (`vrf_devices_foreign`): those stay as they were found.
                 for (name, table_id) in vrfs {
+                    if self.vrf_devices_foreign {
+                        break;
+                    }
                     self.fib_handle
                         .vrf_unreachable_default_set(&name, table_id, false)
                         .await;
@@ -5520,9 +5630,11 @@ impl Rib {
         // println!("{:?}", msg);
         match msg {
             FibMessage::NewLink(link) => {
+                self.vrf_device_appeared(&link);
                 self.link_add(link).await;
             }
             FibMessage::DelLink(link) => {
+                self.vrf_device_gone(&link);
                 self.link_delete(link).await;
             }
             FibMessage::NewAddr(addr) => {
@@ -11262,3 +11374,7 @@ mod vrf_going_tests {
 #[cfg(test)]
 #[path = "vrf_leftover_tests.rs"]
 mod vrf_leftover_tests;
+
+#[cfg(test)]
+#[path = "vrf_foreign_tests.rs"]
+mod vrf_foreign_tests;

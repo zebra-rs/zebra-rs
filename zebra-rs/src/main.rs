@@ -292,6 +292,11 @@ async fn run(arg: Arg) -> anyhow::Result<()> {
     fib::netlink::handle::set_claim_main_bgp(arg.claim_main_bgp);
     let mut rib = Rib::new(arg.no_nhid)?;
     rib.leftover_sweep_time = std::time::Duration::from_secs(arg.leftover_sweep_time);
+    // `--feature sonic`: the VRF devices of the namespace are SONiC's
+    // (vrfmgrd's, and the management VRF of the host's network
+    // configuration). zebra-rs uses them and makes, removes and sweeps
+    // none.
+    rib.vrf_devices_foreign = config::feature_enabled(&arg.feature, "zebra-features", "sonic");
     // With `--feature insomnia` zebra-rs is the configuration owner of the
     // whole box, and `system hostname` names the system itself rather than
     // only the daemon (docs/design/system-hostname.md).

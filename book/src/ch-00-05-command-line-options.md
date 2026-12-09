@@ -132,6 +132,10 @@ connected the commit is refused. `save` leaves the subtree out, and
 directory named `sonic` under the YANG path; without them the flag is
 reported at startup and there is no `sonic` subtree.
 
+With the flag the VRF devices of the namespace are SONiC's, and
+zebra-rs makes, removes and sweeps none of them: see
+[VRF devices found at startup](#vrf-devices-found-at-startup).
+
 The flag also changes how the whole configuration is read and written,
 because SONiC's models need it: a list is addressed by all its keys, a
 `pattern` is matched against the whole of a value, the block format
@@ -306,6 +310,25 @@ So zebra-rs is not to be run in a network namespace where another
 program keeps VRF devices of its own, such as a management VRF the
 system's network configuration sets up: zebra-rs removes a VRF device
 its configuration does not name.
+
+`--feature sonic` is the exception. On a SONiC device the `bgp`
+container is in the host's network namespace, and every VRF device
+there is SONiC's: `vrfmgrd` makes one for each row of CONFIG_DB's `VRF`
+and `VNET` tables and numbers its table, and the host's network
+configuration makes the management VRF. With the flag zebra-rs takes
+the VRF devices as another program's:
+
+- **None is a leftover.** Nothing is listed at startup and nothing is
+  removed at the sweep.
+- **None is made.** A `vrf NAME` of the configuration is the device of
+  that name when there is one. When there is none the VRF waits, and is
+  added when the kernel reports the device.
+- **None is removed**, when the VRF is deleted or when zebra-rs stops.
+  What zebra-rs installed in the VRF's table is withdrawn, as always.
+- **Its table is left as it is**: no unreachable default is put at its
+  end, and zebra-rs gives out no table numbers.
+- **A device its owner removes** takes the VRF out here as a deleted VRF
+  goes, and the VRF waits for the device again.
 
 A device made by hand while zebra-rs runs can hold the table zebra-rs
 would give out next. The kernel refuses a second VRF on a table
