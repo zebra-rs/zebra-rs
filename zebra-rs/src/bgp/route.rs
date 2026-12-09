@@ -6744,7 +6744,10 @@ impl BatchAfi for V4Batch {
         if let Some(best) = new_best {
             let mut rib = best.clone();
             rib.attr = attr.clone();
-            peer.adj_out.add(rd, prefix, rib);
+            // The one path this neighbor holds for the prefix: it takes
+            // the place of whichever candidate was sent before.
+            let add_path = peer.opt.is_add_path_send(afi, safi);
+            peer.adj_out.record_out(rd, prefix, rib, add_path);
         }
         if let Some(rd) = rd {
             let vpnv4_nlri = Vpnv4Nlri {
@@ -6835,7 +6838,7 @@ impl BatchAfi for V4Batch {
         let attr = bgp.attr_store.intern(attr);
         let mut rib_clone = rib.clone();
         rib_clone.attr = attr.clone();
-        peer.adj_out.add(rd, prefix, rib_clone);
+        peer.adj_out.record_out(rd, prefix, rib_clone, true);
         if let Some(rd) = rd {
             let vpnv4_nlri = Vpnv4Nlri {
                 label: vpnv4_service_label(peer, rib),
@@ -6971,7 +6974,12 @@ impl BatchAfi for V6Batch {
             if let Some(best) = new_best {
                 let mut rib = best.clone();
                 rib.attr = attr.clone();
-                peer.adj_out.v6vpn.entry(rd).or_default().add(prefix, rib);
+                let add_path = peer.opt.is_add_path_send(afi, safi);
+                peer.adj_out
+                    .v6vpn
+                    .entry(rd)
+                    .or_default()
+                    .record_out(prefix, rib, add_path);
             }
             let vpnv6_nlri = Vpnv6Nlri {
                 // Our transit label behind our next-hop, the received label
@@ -6988,7 +6996,10 @@ impl BatchAfi for V6Batch {
             if let Some(best) = new_best {
                 let mut rib = best.clone();
                 rib.attr = attr.clone();
-                peer.adj_out.v6.add(prefix, rib);
+                // The one path this neighbor holds for the prefix: it
+                // takes the place of whichever candidate was sent before.
+                let add_path = peer.opt.is_add_path_send(afi, safi);
+                peer.adj_out.v6.record_out(prefix, rib, add_path);
             }
             let source_ident = new_best.map(|b| b.ident).unwrap_or(peer.ident);
             let group_id = peer.update_group_id.get(&afi_safi).cloned();
@@ -7106,8 +7117,14 @@ impl BatchAfi for V6Batch {
                 && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                 && let Some(group) = af.group_by_id_mut(&gid)
             {
-                super::update_group::send_ipv6(group, nlri, attr, rib.ident, bgp.tx, true);
-                peer.adj_out.v6.add(prefix, rib.clone());
+                super::update_group::send_ipv6(group, nlri, attr.clone(), rib.ident, bgp.tx, true);
+                // Record the advertised (post-policy) form, as the VPNv6
+                // arm above and the candidate loop of
+                // `route_advertise_to_peers_v6` do — not the Loc-RIB's
+                // row, whose attributes are the ones the path came with.
+                let mut adj = rib.clone();
+                adj.attr = attr;
+                peer.adj_out.v6.record_out(prefix, adj, true);
                 true
             } else {
                 tracing::warn!(
@@ -8307,10 +8324,12 @@ fn evpn_advertise_one(
     let attr = bgp.attr_store.intern(decision.attr);
     // Record what we advertised so a later policy change can diff the
     // Adj-RIB-Out against the Loc-RIB and withdraw what the new policy
-    // now denies. Keyed by path-id, so AddPath candidates coexist.
+    // now denies. Keyed by path-id under AddPath, so the candidates
+    // coexist; a plain member holds the one path it was sent last.
     let mut adj = rib.clone();
     adj.attr = attr.clone();
-    peer.adj_out.add_evpn(*rd, prefix.clone(), adj);
+    peer.adj_out
+        .record_out_evpn(*rd, prefix.clone(), adj, add_path);
     peer.send_evpn(route, attr, true);
     true
 }
@@ -8761,7 +8780,7 @@ fn route_soft_out_peer_table(
         let attr = bgp.attr_store.intern(attr);
         let mut adj = rib.clone();
         adj.attr = attr.clone();
-        peer.adj_out.add(rd, nlri.prefix, adj);
+        peer.adj_out.record_out(rd, nlri.prefix, adj, add_path);
         // `nlri.id` is the row's local id under AddPath, 0 otherwise.
         newly_advertised.insert((*prefix, nlri.id));
 
@@ -17341,7 +17360,7 @@ pub(super) fn route_advertise_to_peers_v6(
             // AddPath path does.
             let mut sent = cand.clone();
             sent.attr = attr;
-            peer.adj_out.v6.add(prefix, sent);
+            peer.adj_out.v6.record_out(prefix, sent, true);
             newly.insert(cand.local_id);
         }
         for id in was {
@@ -19140,9 +19159,10 @@ pub(super) fn route_sync_v4_chunk(peer: &mut Peer, bgp: &mut BgpTop, chunk: usiz
             record_sync_row_in_engine(peer, bgp.update_groups, nlri.prefix, &rib);
             // Register in adj_out and dedup: if the concurrent
             // event-driven path already advertised this exact interned
-            // attr, `add` returns it and we skip the resend. Interning
-            // makes equal attrs pointer-equal, so `ptr_eq` is the test.
-            let prev = peer.adj_out.add(None, nlri.prefix, rib);
+            // attr, `record_out` returns it and we skip the resend.
+            // Interning makes equal attrs pointer-equal, so `ptr_eq` is
+            // the test.
+            let prev = peer.adj_out.record_out(None, nlri.prefix, rib, add_path);
             let already_sent = prev.is_some_and(|p| Arc::ptr_eq(&p.attr, &arc_attr));
             if !already_sent {
                 entries.push((arc_attr, nlri));
@@ -19287,7 +19307,7 @@ pub fn route_sync_ipv4(peer: &mut Peer, bgp: &mut BgpTop) {
         rib.attr = bgp.attr_store.intern(decision.attr);
         let arc_attr = rib.attr.clone();
         record_sync_row_in_engine(peer, bgp.update_groups, nlri.prefix, &rib);
-        peer.adj_out.add(None, nlri.prefix, rib);
+        peer.adj_out.record_out(None, nlri.prefix, rib, add_path);
 
         entries.push((arc_attr, nlri));
     }
@@ -19375,7 +19395,7 @@ pub fn route_sync_ipv6(peer: &mut Peer, bgp: &mut BgpTop) {
         };
         rib.attr = bgp.attr_store.intern(decision.attr);
         let arc_attr = rib.attr.clone();
-        peer.adj_out.v6.add(prefix, rib);
+        peer.adj_out.v6.record_out(prefix, rib, add_path);
         entries.push((arc_attr, nlri));
     }
     super::update_group::send_ipv6_direct(peer, entries);
@@ -19487,7 +19507,8 @@ fn vpnv4_dump(peer: &mut Peer, bgp: &mut BgpTop, missing_only: bool) {
             rib.attr = bgp.attr_store.intern(attr);
             let arc_attr = rib.attr.clone();
             let label = vpnv4_service_label(peer, &rib);
-            peer.adj_out.add(Some(rd), nlri.prefix, rib);
+            peer.adj_out
+                .record_out(Some(rd), nlri.prefix, rib, add_path);
 
             let vpnv4_nlri = Vpnv4Nlri { label, rd, nlri };
 
@@ -19577,7 +19598,11 @@ fn vpnv6_dump(peer: &mut Peer, bgp: &mut BgpTop, missing_only: bool) {
             let label = vpnv6_service_label(&rib, &attr);
             rib.attr = bgp.attr_store.intern(attr);
             let arc_attr = rib.attr.clone();
-            peer.adj_out.v6vpn.entry(rd).or_default().add(prefix, rib);
+            peer.adj_out
+                .v6vpn
+                .entry(rd)
+                .or_default()
+                .record_out(prefix, rib, add_path);
             let vpnv6_nlri = Vpnv6Nlri { label, rd, nlri };
             peer.send_vpnv6(vpnv6_nlri, arc_attr, false);
         }
@@ -19863,7 +19888,7 @@ pub fn route_sync_evpn(peer: &mut Peer, bgp: &mut BgpTop) {
         // new policy.
         let mut adj = rib.clone();
         adj.attr = attr.clone();
-        peer.adj_out.add_evpn(rd, prefix, adj);
+        peer.adj_out.record_out_evpn(rd, prefix, adj, add_path);
         // `false`: don't arm the per-peer advertise timer — we flush
         // synchronously at end-of-sync so the new peer sees one
         // batched MP_REACH (or several, one per attribute group)
@@ -26394,6 +26419,67 @@ mod evpn_addpath_fanout_tests {
             adj_out_ids(&peers, c, &prefix),
             BTreeSet::from([2]),
             "the Adj-RIB-Out holds only the survivor"
+        );
+    }
+
+    /// A member that is not sent path identifiers holds one path for a
+    /// key. When the best VTEP's path leaves and the other's takes its
+    /// place — another candidate, under another identifier of the
+    /// Loc-RIB — the Adj-RIB-Out has the new path where the old one was,
+    /// not beside it.
+    #[tokio::test]
+    async fn a_plain_member_holds_the_path_it_was_sent_last() {
+        let router_id = RR;
+        let ctx = crate::context::ProtoContext::default_table_no_rib();
+        let mut local_rib = LocalRib::default();
+        let mut shard = crate::bgp::shard::BgpShard::default();
+        let mut attr_store = crate::bgp::BgpAttrStore::default();
+        let mut update_groups = crate::bgp::update_group::empty_map();
+        let interface_addrs = crate::bgp::interface_addrs::InterfaceAddrs::default();
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        Box::leak(Box::new(rx));
+
+        let mut peers = PeerMap::new();
+        let (a, _a_rx) = client(&mut peers, "10.0.0.1", VTEP_A, false);
+        let (b, _b_rx) = client(&mut peers, "10.0.0.4", VTEP_B, false);
+        let (c, _c_rx) = client(&mut peers, "10.0.0.3", LEAF, false);
+        let mut top = empty_top(
+            &router_id,
+            &mut local_rib,
+            &mut shard,
+            &mut attr_store,
+            &mut update_groups,
+            &interface_addrs,
+            &ctx.rib,
+            &tx,
+        );
+        let (_, prefix) = EvpnPrefix::from_route(&mac_route(0));
+        let sent_from = |peers: &PeerMap| -> Vec<usize> {
+            let rows = peers.get_by_idx(c).unwrap().adj_out.evpn.get(&rd());
+            rows.and_then(|t| t.0.get(&prefix))
+                .map(|rows| rows.iter().map(|r| r.ident).collect())
+                .unwrap_or_default()
+        };
+
+        for (from, vtep) in [(a, VTEP_A), (b, VTEP_B)] {
+            route_evpn_update(
+                from,
+                &mac_route(0),
+                IpAddr::V4(vtep),
+                &vtep_attr(vtep),
+                &mut top,
+                &mut peers,
+                false,
+            );
+        }
+        assert_eq!(sent_from(&peers), vec![a], "A's path is the best one");
+
+        route_evpn_withdraw(a, &mac_route(0), &mut top, &mut peers);
+        assert_eq!(top.local_rib.evpn[&rd()].selected[&prefix].ident, b);
+        assert_eq!(
+            sent_from(&peers),
+            vec![b],
+            "B's path takes the place of A's"
         );
     }
 
@@ -36111,11 +36197,12 @@ mod addpath_exact_id_tests {
                 .entry(rd)
                 .or_default()
                 .update(prefix, rib.clone());
-            peers
-                .get_mut_by_idx(c)
-                .unwrap()
-                .adj_out
-                .add(Some(rd), prefix, rib.clone());
+            peers.get_mut_by_idx(c).unwrap().adj_out.record_out(
+                Some(rd),
+                prefix,
+                rib.clone(),
+                true,
+            );
             sent.push(rib.local_id);
         }
         let mut top = fx.top();

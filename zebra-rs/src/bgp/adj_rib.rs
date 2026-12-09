@@ -170,6 +170,27 @@ impl<D: RibDirection> AdjRibEvpnTable<D> {
     }
 }
 
+impl AdjRibEvpnTable<Out> {
+    /// Record the path a neighbor is sent for `prefix`, returning the one
+    /// it replaces: [`AdjRibTable::record_out`] for an EVPN route. A
+    /// neighbor without Add-Path holds one path for a route, so the entry
+    /// is replaced whole.
+    pub fn record_out(
+        &mut self,
+        prefix: EvpnPrefix,
+        route: BgpRib,
+        add_path: bool,
+    ) -> Option<BgpRib> {
+        if add_path {
+            self.add(prefix, route)
+        } else {
+            let previous = self.0.get(&prefix).and_then(|rows| rows.first()).cloned();
+            self.0.insert(prefix, vec![route]);
+            previous
+        }
+    }
+}
+
 impl<D: RibDirection> Default for AdjRibEvpnTable<D> {
     fn default() -> Self {
         Self::new()
@@ -607,16 +628,25 @@ impl MainAdjIn {
 }
 
 impl AdjRib<Out> {
-    // Add a route to Adj-RIB-Out
-    pub fn add(
+    /// Record the path the neighbor is sent for an IPv4 unicast prefix, or
+    /// for a VPN-IPv4 one under `rd`, returning the one it replaces.
+    /// `add_path`: the neighbor is sent the family with path identifiers,
+    /// and holds every path under its own. Without them it holds one path
+    /// for a prefix, whichever candidate that is ([`AdjRibTable::record_out`]).
+    pub fn record_out(
         &mut self,
         rd: Option<RouteDistinguisher>,
         prefix: Ipv4Net,
         route: BgpRib,
+        add_path: bool,
     ) -> Option<BgpRib> {
         match rd {
-            Some(rd) => self.v4vpn.entry(rd).or_default().add(prefix, route),
-            None => self.v4.add(prefix, route),
+            Some(rd) => self
+                .v4vpn
+                .entry(rd)
+                .or_default()
+                .record_out(prefix, route, add_path),
+            None => self.v4.record_out(prefix, route, add_path),
         }
     }
 
@@ -659,13 +689,19 @@ impl AdjRib<Out> {
         }
     }
 
-    pub fn add_evpn(
+    /// Record the path the neighbor is sent for an EVPN route: see
+    /// [`Self::record_out`].
+    pub fn record_out_evpn(
         &mut self,
         rd: RouteDistinguisher,
         prefix: EvpnPrefix,
         route: BgpRib,
+        add_path: bool,
     ) -> Option<BgpRib> {
-        self.evpn.entry(rd).or_default().add(prefix, route)
+        self.evpn
+            .entry(rd)
+            .or_default()
+            .record_out(prefix, route, add_path)
     }
 
     pub fn remove_evpn(
