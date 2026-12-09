@@ -4113,6 +4113,24 @@ impl FibHandle {
         }
     }
 
+    /// A link as the kernel has it now, by name, via RTM_GETLINK: what a
+    /// notification of the kernel would say of it. `None` if the kernel
+    /// has no such link.
+    pub async fn link_by_name(&self, name: &str) -> Option<FibLink> {
+        use futures::TryStreamExt;
+        let mut stream = self
+            .handle
+            .clone()
+            .link()
+            .get()
+            .match_name(name.to_string())
+            .execute();
+        match stream.try_next().await {
+            Ok(Some(msg)) => Some(link_from_msg(msg)),
+            _ => None,
+        }
+    }
+
     /// Create a dummy link with the given name. Returns the ifindex the
     /// kernel assigned, or None if creation failed (already exists with a
     /// conflicting type, etc.). Mirrors `ip link add <name> type dummy`.

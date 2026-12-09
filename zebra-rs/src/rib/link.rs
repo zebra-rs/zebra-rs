@@ -1328,8 +1328,8 @@ impl Rib {
                 // pick, which excludes VRF members) may now derive a
                 // different Router-ID.
                 self.router_id_update();
-            } else if prev_master != now_master
-                && let Some(link) = self.links.get(&ifindex).cloned()
+            } else if let Some(link) = self.links.get(&ifindex).cloned()
+                && (prev_master != now_master || prev_vni != link.vni)
             {
                 // A master change that stays within one VRF id — bridge
                 // enslave/release, or a move between bridges — migrates
@@ -1337,6 +1337,11 @@ impl Rib {
                 // load-bearing for `global_links` consumers (the cradle
                 // port reconcile classifies a port L2/L3 from it).
                 // Re-announce the updated link as an upsert.
+                //
+                // So is its VNI, which names the bridge domain of the
+                // ports of its bridge: a VXLAN device of an earlier run
+                // is first read without one, and gets it when the
+                // configuration is read (`Rib::vxlan_link_reread`).
                 self.api_link_add_vrf(&link, now_vrf_id);
             }
         }
@@ -3779,6 +3784,50 @@ mod bridge_port_tests {
             }
         }
         assert_eq!(bridges, [(BR, true), (BR2, false)]);
+    }
+
+    /// A zebra-rs that starts again finds the VXLAN device of the earlier
+    /// run before it has read its configuration: the kernel has no VNI
+    /// for a device of ours and says 0. When the configuration has it, the
+    /// link read again is announced again, with the VNI.
+    #[tokio::test]
+    async fn a_vxlan_device_which_gets_its_vni_is_announced_again() {
+        const VX: u32 = 0x7fff_0040;
+        let vxlan = || FibLink {
+            vni: Some(0),
+            ..fib(VX, "zzvx100", None)
+        };
+        let vnis = |rx: &mut UnboundedReceiver<RibRx>| {
+            let mut vnis = Vec::new();
+            while let Ok(msg) = rx.try_recv() {
+                if let RibRx::LinkAdd(link) = msg
+                    && link.index == VX
+                {
+                    vnis.push(link.vni);
+                }
+            }
+            vnis
+        };
+        let mut rib = Rib::new(false).expect("rib");
+        let mut rx = subscribe(&mut rib, 0, 0);
+        rib.link_add(vxlan()).await;
+        assert_eq!(vnis(&mut rx), [Some(0)], "as the kernel says it");
+
+        // Read again and nothing changed: nothing to say.
+        rib.link_add(vxlan()).await;
+        assert_eq!(vnis(&mut rx), [] as [Option<u32>; 0]);
+
+        rib.vxlan.insert(
+            "zzvx100".to_string(),
+            crate::rib::Vxlan {
+                name: "zzvx100".to_string(),
+                vni: Some(100),
+                ..Default::default()
+            },
+        );
+        rib.link_add(vxlan()).await;
+        assert_eq!(vnis(&mut rx), [Some(100)], "the VNI of the configuration");
+        assert_eq!(rib.links[&VX].vni, Some(100));
     }
 
     /// At startup the kernel lists links by ifindex, and a port may be

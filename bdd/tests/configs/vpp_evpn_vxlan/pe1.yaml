@@ -1,0 +1,58 @@
+# pe1: a provider edge of an EVPN over VXLAN whose forwarding plane is VPP.
+# zebra-rs programs VPP through the cradle plugin (`system cradle`).
+#
+# - e1, the link to the customer's host, is a port of the engine (`ebpf
+#   enabled`, the leaf is named after the engine zebra-rs was written
+#   for). The feature makes it a member of the Linux bridge br100, which is
+#   how zebra-rs knows it is bridged, and in which bridge domain.
+# - vxlan100 is the VNI: zebra-rs makes the device in Linux, the feature
+#   puts it in br100, and from the two zebra-rs tells the engine that
+#   bridge domain 100 has VNI 100 and that loop0 is this VTEP. Linux
+#   forwards nothing through either device.
+# - iBGP EVPN to the other PE, between the loop0 addresses, which a static
+#   route leads to. An address is advertised a second after VPP learned
+#   it (`adv-interval`) and not five, which is all the feature waits for.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_evpn_vxlan_pe1/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.1/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.1/30
+- if-name: e1
+  ebpf:
+    enabled: true
+vxlan:
+- name: vxlan100
+  vni: 100
+  local-address: 192.168.1.1
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 192.168.1.2/32
+        nexthop:
+        - address: 10.0.12.2
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.1
+    timer:
+      adv-interval:
+        ibgp: 1
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+    neighbor:
+    - remote-address: 192.168.1.2
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 192.168.1.1
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true

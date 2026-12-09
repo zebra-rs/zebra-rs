@@ -1,0 +1,82 @@
+# pe2: a provider edge of an EVPN with symmetric IRB over VXLAN whose
+# forwarding plane is VPP. zebra-rs programs VPP through the cradle plugin
+# (`system cradle`).
+#
+# - e1, the link to the customer, is in the VRF cust and a port of the
+#   engine (`ebpf enabled`, the leaf is named after the engine zebra-rs was
+#   written for).
+# - vxlan5000 is the L3 VNI of the VRF: the device is in the VRF in Linux
+#   (`vrf`), and has the address of this router as the other PE is to
+#   address it (`router-mac`). zebra-rs tells the engine that VNI 5000
+#   belongs to the table of the VRF, with that address, and that loop0 is
+#   this VTEP. Linux forwards nothing through the device.
+# - The subnet of the customer is an IP prefix route of EVPN (type 5), with
+#   the VNI and the address of the router, over iBGP between the loop0
+#   addresses, which a static route leads to.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_evpn_vxlan_irb_pe2/cradle.sock
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.2/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.2/30
+- if-name: e1
+  vrf: cust
+  ebpf:
+    enabled: true
+  ipv4:
+    address:
+    - 10.2.2.1/24
+vxlan:
+- name: vxlan5000
+  vni: 5000
+  local-address: 192.168.1.2
+  vrf: cust
+  router-mac: 02:00:00:00:02:ff
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 192.168.1.1/32
+        nexthop:
+        - address: 10.0.12.1
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.2
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.1.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 192.168.1.2
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true
+    vrf:
+    - name: cust
+      rd: 65000:102
+      encapsulation: vxlan
+      evpn:
+        advertise-ipv4: true
+        l3vni: 5000
+        router-mac: 02:00:00:00:02:ff
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.2.2.0/24

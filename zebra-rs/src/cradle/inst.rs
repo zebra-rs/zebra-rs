@@ -567,12 +567,22 @@ impl Cradle {
     /// (smallest unused, per bridge name, skipping ids claimed by any known
     /// VNI). The first two exist for the same reason: the ports must land in
     /// the same bd the EVPN FDB tee programs.
+    ///
+    /// A VXLAN slave whose VNI is 0 has none yet: that is what the kernel
+    /// says of a device of ours (`external vnifilter`), whose VNI is in our
+    /// configuration, until the RIB has read it. It is not the domain 0,
+    /// and not a bridge without a VNI either: such a bridge has no domain
+    /// until the VNI is known, so its ports are not bound
+    /// ([`Self::port_binding`]). An engine which kept them over our restart
+    /// keeps them where they are, instead of moving them to a domain we
+    /// made up and back.
     fn recompute_bds(&mut self) {
         self.bd_by_ifindex.clear();
         let vni_claimed: std::collections::HashSet<u16> = self
             .links
             .values()
             .filter_map(|l| l.vni)
+            .filter(|v| *v != 0)
             .filter_map(|v| u16::try_from(v).ok())
             .collect();
         let bridges: Vec<(u32, String)> = self
@@ -582,13 +592,17 @@ impl Cradle {
             .map(|(ifindex, l)| (*ifindex, l.name.clone()))
             .collect();
         for (ifindex, name) in bridges {
-            let vni_bd = self
+            let vni = self
                 .links
                 .values()
                 .find(|l| l.master == Some(ifindex) && l.vni.is_some())
-                .and_then(|l| l.vni)
-                .and_then(|v| u16::try_from(v).ok());
-            let bd = match self.evi_by_bridge.get(&name).copied().or(vni_bd) {
+                .and_then(|l| l.vni);
+            let evi = self.evi_by_bridge.get(&name).copied();
+            if evi.is_none() && vni == Some(0) {
+                continue;
+            }
+            let vni_bd = vni.filter(|v| *v != 0).and_then(|v| u16::try_from(v).ok());
+            let bd = match evi.or(vni_bd) {
                 Some(bd) => bd,
                 None => match self.bd_alloc.get(&name) {
                     Some(bd) => *bd,
@@ -1434,6 +1448,59 @@ mod tests {
                 vni: None,
             },
         );
+    }
+
+    /// br100 (10) with the port e1 (11) and the VXLAN device vxlan100 (12).
+    fn bridged_cradle(vni: Option<u32>) -> Cradle {
+        let mut c = test_cradle();
+        add_link(&mut c, 10, "br100");
+        c.links.get_mut(&10).unwrap().bridge = true;
+        add_link(&mut c, 11, "e1");
+        c.links.get_mut(&11).unwrap().master = Some(10);
+        add_link(&mut c, 12, "vxlan100");
+        c.links.get_mut(&12).unwrap().master = Some(10);
+        c.links.get_mut(&12).unwrap().vni = vni;
+        c.recompute_bds();
+        c
+    }
+
+    #[test]
+    fn a_bridge_has_the_domain_of_the_vni_of_its_vxlan_device() {
+        let c = bridged_cradle(Some(100));
+        assert_eq!(c.port_binding("e1"), Some((11, PortRole::L2 { bd: 100 })));
+    }
+
+    /// The kernel knows no VNI of a device of ours: it says 0 until the
+    /// configuration, which has it, is read. A zebra-rs which starts again
+    /// sees the device of the earlier run like that.
+    #[test]
+    fn a_bridge_whose_vni_is_not_known_yet_has_no_domain() {
+        let mut c = bridged_cradle(Some(0));
+        // Not the domain 0, and not one made up: no binding, so the engine
+        // is told nothing and the port stays where it is.
+        assert_eq!(c.port_binding("e1"), None);
+        assert!(c.bd_alloc.is_empty());
+
+        // The VNI comes with the configuration.
+        c.links.get_mut(&12).unwrap().vni = Some(100);
+        c.recompute_bds();
+        assert_eq!(c.port_binding("e1"), Some((11, PortRole::L2 { bd: 100 })));
+
+        // A configured EVI names the domain whatever the device says.
+        let mut c = bridged_cradle(Some(0));
+        c.evi_by_bridge.insert("br100".to_string(), 7);
+        c.recompute_bds();
+        assert_eq!(c.port_binding("e1"), Some((11, PortRole::L2 { bd: 7 })));
+    }
+
+    /// A bridge without a VXLAN device is one without a VNI, and gets an id
+    /// of its own.
+    #[test]
+    fn a_bridge_without_a_vxlan_device_gets_an_id_of_its_own() {
+        let mut c = bridged_cradle(None);
+        c.links.remove(&12);
+        c.recompute_bds();
+        assert_eq!(c.port_binding("e1"), Some((11, PortRole::L2 { bd: 1 })));
     }
 
     #[test]

@@ -4351,6 +4351,7 @@ impl Rib {
                 };
                 self.vxlan.insert(name.clone(), vxlan.clone());
                 self.fib_handle.vxlan_add(&vxlan).await;
+                self.vxlan_link_reread(&name).await;
             }
             Message::VxlanDel { name } => {
                 // Deleting the VXLAN device removes its kernel master
@@ -6343,6 +6344,30 @@ impl Rib {
             }
             tracing::info!("rib: reseeded {count} routes into the FPM tee");
         });
+    }
+
+    /// The device of a VXLAN which is configured now was there before: an
+    /// earlier run made it, and the kernel dump of this one found it
+    /// before the configuration was read. The kernel knows no VNI of such
+    /// a device (`external vnifilter`), [`Self::link_add`] takes it from
+    /// the configuration, and there was none: the link has no VNI, so
+    /// nothing was told of it, neither to BGP nor to the engine. The
+    /// kernel says nothing more of a device which does not change, so the
+    /// link is read again here, now that its VNI is known.
+    ///
+    /// A device made just now needs none of this: its notification comes,
+    /// and finds the configuration.
+    async fn vxlan_link_reread(&mut self, name: &str) {
+        let known = self
+            .links
+            .values()
+            .any(|l| l.name == name && !l.vni.is_some_and(|vni| vni != 0));
+        if !known {
+            return;
+        }
+        if let Some(link) = self.fib_handle.link_by_name(name).await {
+            self.link_add(link).await;
+        }
     }
 
     /// Send the engine everything the RIB wants it to hold.

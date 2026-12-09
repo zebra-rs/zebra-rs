@@ -164,7 +164,9 @@ fn check_name(netns: &str) -> Result<()> {
 ///     other direction, Linux to VPP, is linux-nl and needs no option.
 ///   - [`Fib::Cradle`]: the plugin, its socket in the runtime directory
 ///     like the others, and `linux-nl { no-route-sync }`, without which
-///     every route would be in the FIB twice, once from each source.
+///     every route would be in the FIB twice, once from each source. And
+///     the vxlan plugin: the tunnels of EVPN over VXLAN are its, made by
+///     the cradle plugin, which refuses a VNI without it.
 pub fn startup_conf(netns: &str, plugin_path: Option<&Path>, fib: Fib) -> String {
     let dir = runtime_dir(netns);
     let plugin_path = match plugin_path {
@@ -174,7 +176,7 @@ pub fn startup_conf(netns: &str, plugin_path: Option<&Path>, fib: Fib) -> String
     let (cradle_plugin, cradle) = match fib {
         Fib::Mirror => ("", String::new()),
         Fib::Cradle => (
-            "  plugin cradle_plugin.so { enable }\n",
+            "  plugin vxlan_plugin.so { enable }\n  plugin cradle_plugin.so { enable }\n",
             format!(
                 "cradle {{ socket-name {} }}\nlinux-nl {{ no-route-sync }}\n",
                 cradle_socket(netns)
@@ -443,6 +445,26 @@ pub async fn start(netns: &str, output: &Path, fib: Fib) -> Result<u32> {
             );
         }
     }
+    // An ARP request of Linux leaves through a tap and is answered by the
+    // VPP of the neighbour, not by its Linux, and VPP answers only a sender
+    // whose address is in the subnet of the link. Linux by default asks
+    // with the source address of the packet it wants to send, which for a
+    // session between two loopbacks is the loopback: then nothing answers
+    // and the session never comes up. With arp_announce 2 it asks with its
+    // address on the link. A router with linux-cp needs this, whoever
+    // programs its routes; of both `all` and `default`, as the taps are
+    // made later.
+    netns::exec_in_netns(
+        netns,
+        "sysctl",
+        &[
+            "-qw",
+            "net.ipv4.conf.all.arp_announce=2",
+            "net.ipv4.conf.default.arp_announce=2",
+        ],
+    )
+    .await
+    .with_context(|| format!("Failed to set arp_announce in namespace {netns}"))?;
     pids(netns)
         .first()
         .copied()
@@ -808,6 +830,8 @@ mod tests {
         assert_eq!(cradle_socket("vpp_cradle_r1"), format!("{dir}/cradle.sock"));
         for line in [
             "  plugin cradle_plugin.so { enable }".to_string(),
+            // What the plugin makes the tunnels of EVPN over VXLAN with.
+            "  plugin vxlan_plugin.so { enable }".to_string(),
             format!("cradle {{ socket-name {dir}/cradle.sock }}"),
             "linux-nl { no-route-sync }".to_string(),
             // linux-nl still mirrors the rest.
