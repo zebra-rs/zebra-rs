@@ -530,3 +530,30 @@ Prefix-SID leaves by the link of the level-1 route on both routers, by
 the level-2 link when `is-type` takes level 1 away, and by the level-1
 link again when level 1 is back. Read in `show mpls ilm` and in the
 kernel's MPLS table.
+
+## Routes in the routing table: `distribute rib`
+
+`distribute rib false` keeps what IS-IS computes out of the routing
+table: the router forms adjacencies, floods and computes as before, and
+`show isis route` lists the routes, but nothing is installed. `true` is
+the default.
+
+```
+set router isis distribute rib false
+```
+
+The routing table follows the setting when it changes. Turned off,
+every IS-IS route, Prefix-SID label, Flexible Algorithm route and
+retained Mirror SID backup is withdrawn; turned on, all of them are
+installed as they are computed then. A node's own Prefix-SID labels are
+not IS-IS routes and stay.
+
+Releases up to v26.12.2 read the setting only when a route changed.
+Turned off, every route that was installed stayed, at the value it had
+then; turned on, a route was not installed until it changed again.
+
+BDD coverage: `isis_distribute_rib` — two routers at both levels with
+Segment Routing over MPLS: distribution is turned off on one and its
+route and label to the other's loopback leave the routing table and the
+kernel; a metric changed while it is off leaves them out; turned on,
+they are installed at the metric computed now.
