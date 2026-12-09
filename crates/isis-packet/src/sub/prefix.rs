@@ -1916,4 +1916,75 @@ mod tests {
         assert!(rest.is_empty());
         assert_eq!(parsed.flags.mtid(), 2);
     }
+
+    /// A prefix whose up/down bit is set says so, at the end of its
+    /// metric, as a narrow entry does: it came down from level 2. One
+    /// whose bit is clear prints as before.
+    #[test]
+    fn a_prefix_with_the_up_down_bit_is_shown_down() {
+        #[rustfmt::skip]
+        let raw = [
+            // metric 20, control 0x98 = up/down bit, /24, 10.1.1/24.
+            0u8, 0, 0, 20, 0x98, 10, 1, 1,
+            // metric 30, control 0x18 = /24, 10.1.2/24.
+            0, 0, 0, 30, 0x18, 10, 1, 2,
+        ];
+        let (rest, tlv) = IsisTlvExtIpReach::parse_be(&raw).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(
+            tlv.to_string(),
+            "  Extended IP Reachability: 10.1.1.0/24 (Metric: 20, Down)\n  \
+             Extended IP Reachability: 10.1.2.0/24 (Metric: 30)"
+        );
+
+        #[rustfmt::skip]
+        let raw = [
+            // metric 20, flags 0x80 = up/down bit, /64, 2001:db8::.
+            0u8, 0, 0, 20, 0x80, 64, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+            // metric 30, flags 0x40 = external, /64, 2001:db8:1::.
+            0, 0, 0, 30, 0x40, 64, 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0,
+        ];
+        let (rest, tlv) = IsisTlvIpv6Reach::parse_be(&raw).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(
+            tlv.to_string(),
+            "  IPv6 Reachability: 2001:db8::/64 (Metric: 20, Down)\n  \
+             IPv6 Reachability: 2001:db8:1::/64 (Metric: 30)"
+        );
+    }
+
+    /// The same in the multi-topology TLVs, before the topology's name.
+    #[test]
+    fn a_multi_topology_prefix_with_the_up_down_bit_is_shown_down() {
+        #[rustfmt::skip]
+        let raw = [
+            // MT ID 0, then metric 20, control 0x98, 10.1.1/24.
+            0u8, 0, 0, 0, 0, 20, 0x98, 10, 1, 1,
+        ];
+        let (rest, tlv) = IsisTlvMtIpReach::parse_be(&raw).expect("parse");
+        assert!(rest.is_empty());
+        assert_eq!(
+            tlv.to_string(),
+            "  MT IP Reachability: 10.1.1.0/24 (Metric: 20, Down) ipv4-unicast"
+        );
+
+        #[rustfmt::skip]
+        let raw = [
+            // MT ID 2, then metric 20, flags 0x80, 2001:db8::/64; then
+            // metric 30, flags 0, 2001:db8:1::/64.
+            0u8, 2,
+            0, 0, 0, 20, 0x80, 64, 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0,
+            0, 0, 0, 30, 0x00, 64, 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0,
+        ];
+        let (rest, tlv) = IsisTlvMtIpv6Reach::parse_be(&raw).expect("parse");
+        assert!(rest.is_empty());
+        let topology = crate::sub::prefix_disp::mt_topology_name(2);
+        assert_eq!(
+            tlv.to_string(),
+            format!(
+                "  MT IPv6 Reachability: 2001:db8::/64 (Metric: 20, Down) {topology}\n  \
+                 MT IPv6 Reachability: 2001:db8:1::/64 (Metric: 30) {topology}"
+            )
+        );
+    }
 }

@@ -308,7 +308,17 @@ in the old-style TLVs: IS Reachability (2), IP Internal Reachability
 
 `External Metric` is the I/E bit: the metric is of the external type,
 which does not compare with an internal one. `Down` is the up/down bit
-of RFC 5302: the prefix was passed from level 2 into level 1. Whether
+of RFC 5302: the prefix was passed from level 2 into level 1. The wide
+TLVs show it the same way, for IPv4 (135, 235) and IPv6 (236, 237):
+
+```
+  Extended IP Reachability: 10.9.9.9/32 (Metric: 20, Down)
+  IPv6 Reachability: 2001:db8:9::9/128 (Metric: 20, Down)
+```
+
+The database shows the bit as the LSP carries it, also where zebra-rs
+does not read it: in a level-2 LSP, of an IPv4 prefix. Releases up to
+v26.12.2 showed it in the old-style TLVs only. Whether
 zebra-rs sends these TLVs and computes routes from them is the router's
 [`metric-style`](ch-07-14-isis-metric-style.md). By default it is
 `wide`: the router sends TLVs 22 and 135 and computes routes from
@@ -387,6 +397,25 @@ IS-IS L2 IPv6 routing table:
  -----------------------------------------------------------------------------
 ```
 
+A route to a prefix that came down from level 2 has `down` after its
+metric (`detail`: `[metric 30, down]`). The up/down bit puts it behind
+a route to a prefix that did not, whatever the metrics (see
+[Routes](ch-07-00-isis.md#routes-one-for-a-prefix-both-levels-reach)),
+so a level-1 route at a lower cost than the level-2 one can be the one
+not in use:
+
+```
+IS-IS L1 IPv4 routing table:
+
+ Prefix             Metric  Interface  Nexthop          Label(s)
+ ---------------------------------------------------------------
+ 10.9.9.9/32        30 down i1         10.0.1.9         -
+```
+
+A route is down where zebra-rs reads the bit: an IPv4 prefix in a
+level-2 LSP is not. Releases up to v26.12.2 did not show it. The SPF
+tree does not mark it, as FRR's does not.
+
 The `Type` column follows the router's
 [`metric-style`](ch-07-14-isis-metric-style.md). Under `narrow` the tree
 is one of old-style TLVs alone, and a router, a pseudonode and a prefix
@@ -432,9 +461,9 @@ destination's Prefix-SID prints `(trivial repair, no SR segments)` in
 place of the `P node:` line. `show isis repair-list` shows the same
 repairs as a table.
 
-JSON: `{ level_1, level_2 }`, arrays of `{ prefix, metric, nexthops }`
-with `nexthops` of `{ address, interface, label, implicit_null }`
-(`label` and `implicit_null` only when set). It covers IPv4 routes only,
+JSON: `{ level_1, level_2 }`, arrays of `{ prefix, metric, down,
+nexthops }` with `nexthops` of `{ address, interface, label,
+implicit_null }` (`down`, `label` and `implicit_null` only when set). It covers IPv4 routes only,
 and `detail` returns the same JSON.
 
 ### `show isis topology`
