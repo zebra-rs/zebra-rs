@@ -165,6 +165,14 @@ peer. Pre-policy (L=0) is the set of routes eligible for that peer before
 export policy; attributes that only exist at transmission (next hop) may be
 zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
 
+Read again for phase 6 (RFC 8671 is not in `rfc/bgp/`; neither are RFC
+7854 and RFC 9069): Peer Up, Peer Down and Statistics Reports keep the O
+flag clear (§6.2, §6.3) — one Peer Up announces a neighbor for its
+Adj-RIB-In and its Adj-RIB-Out alike; the timestamp of a route is when it
+was advertised, or zero (§4); a change of what is monitored MUST bounce
+the BMP session (§7.2), which the sender does already. The RFC says
+nothing of an End-of-RIB or of an initial dump for an Adj-RIB-Out.
+
 ## 3. Architecture
 
 ```
@@ -946,6 +954,85 @@ Notes:
 * **Adj-RIB-Out is last** because of its three owners, and because the group
   engine applies split horizon at fan time rather than storing it per member.
 
+*As built* (phase 6a) — **the Adj-RIB-Out tap is the table too**, for the
+one owner that is the BGP task:
+
+* **Where the tables are.** `Peer::adj_out` on the BGP task holds every
+  family. The two opt-in egress models move the **IPv4 unicast** table
+  alone: the per-peer egress task (`router bgp sharding peer-sharding`,
+  `ZEBRA_BGP_PEER_TASK`) keeps one per neighbor, the per-group task
+  (`ZEBRA_BGP_EGRESS_GROUP_TASK`, no configuration leaf) one per update
+  group with split horizon applied at fan time. Under either, the BGP
+  task's `adj_out.v4` is a shadow that is not kept. Shard workers hold no
+  Adj-RIB-Out at any shard count; a VRF's task holds those of its own
+  neighbors.
+* **A row is the Loc-RIB's path with the attributes that go out**: the
+  ones the per-peer transform and outbound policy left, next hop
+  included. Not in the row: the IPv6 next hop of RFC 8950 toward a
+  neighbor on an interface (`Peer::enhe_next_hop`, added when the
+  UPDATE is encoded), the label a VPN route goes out with (computed at
+  the send), and the path identifier on the wire, which is the row's
+  `local_id` when the session sends them.
+* **A defect found on the way, and fixed first** (a commit of its own):
+  the rows are keyed by the Loc-RIB's `local_id`, and the writers used
+  `add`, so for a neighbor without ADD-PATH a best path that moved to
+  another candidate was put *beside* the one it replaced.
+  `advertised-routes` listed both, and whatever sends the table again
+  sent both. Every writer now records with the neighbor's ADD-PATH
+  state (`AdjRib<Out>::record_out`): one row for a prefix without it.
+  The two egress engines had the same fix in July; their
+  `record_adj_out` still uses `add` and was left alone.
+* **The tap** is a journal in `AdjRibTable<Out, P>` (`SentJournal`): the
+  `(prefix, local_id)` of every row `add`, `record_out` or `remove`
+  puts in, replaces with one that says something else, or takes out —
+  the wildcard `remove(prefix, 0)` included. It exists only while a
+  target is shown the family's view (`Bmp::watch_sent`, at each commit
+  and at each session's start), and raises one flag shared by all
+  tables, so a turn in which no Adj-RIB-Out changed costs one load.
+  `Bmp::adj_rib_out_upkeep` reads the journals once per turn and
+  reports each path as it is then (`adj_rib_out::changes`): for a
+  neighbor that is sent path identifiers every `(prefix, local_id)` by
+  itself, otherwise the prefix once.
+* **What "the same" is** for a row that replaces another: the same
+  attributes (which hold the next hop) and the same label. Which
+  candidate of the Loc-RIB the path is does not show on the wire.
+* **The session's start and end.** `route_clean_sweep` empties the
+  tables through `AdjRibTable::clear`, which empties the journal: the
+  Peer Down says it all. At the step that takes a session to
+  Established the journal starts from nothing and everything the table
+  holds already is noted (`Bmp::sent_session_starts`): the session-up
+  sync may have written before the hook runs, and a neighbor that comes
+  up has no dump.
+* **The dump** is one more `AdjInDump`, with `DumpStep::Sent` steps,
+  behind that of the Adj-RIBs-In (`Feed::adj_out`): a neighbor and a
+  family at a time, by prefix, read from `Held::peers`, closed by an
+  End-of-RIB. It shares `DumpClaim` with the others.
+* **RFC 8950.** `adj_rib_out::path` gives a route of an
+  `interface-neighbor` the next hop the session has now: the link-local
+  address (16 octets), or the global and the link-local one (32 —
+  `update.rs` writes both). `EnheNextHop::Missing` reports nothing: the
+  router holds such routes back. `Bgp::enhe_catch_up_v4` sends the
+  neighbor its table again when the next hop comes or changes, and
+  notes the whole table for the station (`AdjRibTable::note_all`).
+* **Withheld**: the IPv4 unicast view under either opt-in egress model
+  (`adj_rib_out::held_here`): no route, no End-of-RIB, and a line in
+  `show bgp bmp`. The flag under a family other than IPv4 and IPv6
+  unicast is not staged, and logged (the schema's `when` is not
+  enforced, so it cannot be refused).
+* **Not as the RFC has it, and known**: a row is written when the route
+  is *queued* for the neighbor, up to the MRAI before its UPDATE leaves
+  (and the IPv4 dump of a new session at shards > 1 writes its rows
+  after the bytes); AS numbers are written with four octets whatever
+  the session negotiated, as in the other views; the End-of-RIB the
+  router sends the neighbor is not passed on; a route put in and taken
+  out again within one turn is reported as a withdraw alone; a dump
+  taken while an `interface-neighbor` has no next hop reports nothing
+  of IPv4, though the neighbor may still hold what it was sent before.
+* **A burst.** A neighbor that comes up with a full table, or whose RFC
+  8950 next hop changes, has its whole Adj-RIB-Out noted at once. Past
+  the queue's bound that is an overrun and a resync (§3.5), as a full
+  table withdrawn from the Loc-RIB in one turn is.
+
 *As built* (phase 3) — **the Loc-RIB tap is the table mutation**, the
 alternative above, not the advertise fan-out:
 
@@ -1314,7 +1401,8 @@ Sent every `stats-interval` per monitored peer, only the types zebra-rs has.
 | 0 — prefixes rejected by inbound policy | **not counted** (below) |
 | 1, 2, 13 — duplicate advertisements / withdraws / updates | not counted; low value, skip unless asked |
 | 6 — loops in a confederation | not counted: confederations are not implemented |
-| 14–17 — Adj-RIB-Out | with phase 6 |
+| 15, 17 — routes in Adj-RIB-Out post-policy (total, per AFI/SAFI) | *phase 6a*: the size of `peer.adj_out.v4` / `.v6`, for a neighbor of the default instance (`stats::sent`). 17 for each of the two the session carries and the BGP task holds; 15 only when the session carries no family that is not counted — a sum of a part is not sent as the total |
+| 14, 16 — Adj-RIB-Out pre-policy | not kept (§9) |
 
 * **The counters are on the peer, not in BMP** (`Peer::update_faults`,
   `UpdateFaults`): per session — zeroed where the FSM enters Established —
@@ -1414,7 +1502,8 @@ router bgp {
 | `min-retry`, `max-retry` | seconds, 30 / 720 | RFC 7854 §3.2 suggested values |
 | `stats-interval` | seconds, 0 = off (default), up to 86400 | phase 5a; a change does not restart the session |
 | `afi-safi <name>` | the shared `afi-safi` name enum | families to monitor |
-| `adj-rib-in-pre`, `adj-rib-in-post`, `loc-rib` | presence flags (`type empty`) | name it to enable, as in `tracing`; `adj-rib-out-*` join in phase 6 |
+| `adj-rib-in-pre`, `adj-rib-in-post`, `loc-rib` | presence flags (`type empty`) | name it to enable, as in `tracing` |
+| `adj-rib-out-post` | presence flag | *phase 6a*: for `ipv4` and `ipv6`; under another family it is accepted, logged and not staged. `adj-rib-out-pre` does not exist (§9) |
 
 Behaviour:
 
@@ -1512,12 +1601,21 @@ earlier one is reviewed — its shape may change the next.
 | 5c-4a | MUP — **done** | `afi-safi mup` in the three views, IPv4 MUP and IPv6 MUP under the one name: a route named by distinguisher and the key of its route type (`MupKey`), in the RIB of the address family of its key, its NLRI put together from the row with the tunnel of a session; the main task's MUP tables with a journal per family; what EVPN and MUP share in `held.rs` (§3.7) | 5c-3 |
 | 5c-4b | Flow Specification and BGP Link-State — **done** | `afi-safi flowspec-ipv4` / `flowspec-ipv6` / `link-state` in the three views: a route named by its NLRI (`FlowspecNlri` without its path identifier, `BgpLsNlri`), one table per family and no distinguisher; a flow specification with no next hop, valid or not, once in the Loc-RIB whatever the identifiers it is held under; a Link-State object with its BGP-LS Attribute, the ones IS-IS gives the router in the Loc-RIB (§3.7) | 5c-4a |
 | — | SR Policy, route target membership — **left out** | Not held as routes; not reported (§3.7) | — |
-| 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
+| — | A neighbor's Adj-RIB-Out holds one path for a prefix — **done** | the fix phase 6 stands on: without ADD-PATH a best path that moved to another candidate left a second row (§3.8) | — |
+| 6a | Adj-RIB-Out (RFC 8671), post-policy, IPv4 + IPv6 unicast — **done** | the `adj-rib-out-post` leaf; the O flag; the journal in the table, the dump behind the Adj-RIBs-In, the changes once per turn; path identifiers by the send direction; the RFC 8950 next hop of the session; statistics 15 and 17; default instance and default egress model, the IPv4 view withheld and said so under the two task models (§3.8, §3.10) | 5 |
+| 6b | Adj-RIB-Out, the other families | labeled unicast and VPN need the label that goes out, which the row does not hold; EVPN, MUP, Flow Specification and BGP-LS have their own keys. Statistic 15 becomes the total for every session | 6a |
+| 6c | Adj-RIB-Out, the two egress task models | the per-peer task's table and the per-group engine's, where split horizon is applied at fan time | 6a |
+| 6d | Adj-RIB-Out, VRF instances | a VRF's neighbors, from the VRF's task | 6a |
 
 Phase 4 may split in two (one shard, then the pool gather) if the gather
 turns out larger than expected. *As built* it did: once the tap of what
 was received moved into the table (§3.8), the workers have to supply the
 changes as well as the dump.
+
+Phase 6 was split when it was reached: the three owners and the families
+whose row does not hold all that is sent are each a piece of their own,
+and the part every one of them stands on — the flag, the journal, the
+dump step, the statistics — is 6a.
 
 Phase 5 was split in three when it was reached: its three parts share
 nothing but the phase number, and Statistics Reports — the smallest, and
@@ -1812,7 +1910,24 @@ Not run live: a flow specification of more than a destination prefix,
 a neighbor that sends path identifiers for Flow Specification — so
 that a flow specification is in the Loc-RIB once —, an IPv6 next hop
 on a Link-State route, an IPv6 prefix object; the unit tests of the
-UPDATE, of the dump and of the receive path have each. Scenarios:
+UPDATE, of the dump and of the receive path have each. *As built* in
+phase 6a `bgp_bmp_adj_rib_out.feature` has z1 send two neighbors what
+it holds — one through an outbound policy that denies a prefix and
+prepends to another, one with path identifiers — and at every step
+the station's table of a neighbor (`<address>/out`, the collector's
+name for the O flag with the L flag) is what the neighbor's own
+`received-routes` lists: the dump, a route sent and taken back, three
+changes of policy and a soft reset that tell what they change and
+nothing else, a neighbor that goes and comes back, the station
+restarted, a view taken out, and the two statistics in each report.
+`bgp_bmp_adj_rib_out_peer_task.feature` has the router with `sharding
+peer-sharding`: IPv6 is reported, IPv4 is not and is said so, and the
+report has statistic 17 for IPv6 and no statistic 15. Not run live:
+an `interface-neighbor` (the RFC 8950 next hop and the table sent
+again when it changes), which the unit tests have, and the per-group
+egress task. The path identifiers a neighbor is sent are read by the
+collector in the other direction than those it sends (`<address>/out`
+has its own reader). Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and
@@ -1850,8 +1965,9 @@ UPDATE, of the dump and of the receive path have each. Scenarios:
 * **Route Mirroring** (type 6) — needs the raw received PDUs (§8, decision 3).
 * **Passive listener** — §8, decision 4.
 * **Coalescing queue** (state compression) — §3.5.
-* **Adj-RIB-Out pre-policy** — derivable from the Loc-RIB; build only on
-  request.
+* **Adj-RIB-Out pre-policy** (and statistics 14, 16) — derivable from the
+  Loc-RIB; build only on request.
+* **Admin Label TLV** (RFC 8671 §6.3.1) — optional; not sent.
 * **Per-neighbor monitoring filter** and **Loc-RIB filtering** (F flag).
 * **Multipath / backup paths in the Loc-RIB view** — waits for a path-status
   encoding.

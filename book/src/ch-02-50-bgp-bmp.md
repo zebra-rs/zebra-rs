@@ -5,8 +5,9 @@ without logging in to ask. The router opens a TCP session to the station
 and reports, as it happens, which neighbors are up, what each side said
 in its OPEN, how each session ended, and — when asked to — the routes:
 what each neighbor sent (its Adj-RIB-In), what the router's inbound
-policy made of that, and what the router selected (its Loc-RIB, RFC
-9069). At an interval it can also say how large those tables are and how
+policy made of that, what the router selected (its Loc-RIB, RFC
+9069), and what it sends each neighbor in turn (the neighbor's
+Adj-RIB-Out, RFC 8671). At an interval it can also say how large those tables are and how
 many UPDATEs of each neighbor it refused. A station such as OpenBMP,
 goBMP or pmacct turns that into a history of the network's BGP.
 
@@ -24,6 +25,7 @@ router bgp {
         adj-rib-in-pre;
         adj-rib-in-post;
         loc-rib;
+        adj-rib-out-post;
       }
       afi-safi ipv6 {
         loc-rib;
@@ -42,8 +44,11 @@ router bgp {
 > counters and table sizes at an interval: Initiation, Termination, Peer
 > Up, Peer Down, Route Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
 > the same is sent: the sessions of its neighbors, their Adj-RIBs-In,
-> the VRF's own Loc-RIB and Statistics Reports. What is sent to each
-> neighbor (Adj-RIB-Out) is not sent yet.
+> the VRF's own Loc-RIB and Statistics Reports. What each neighbor
+> of the default instance is sent — its
+> [Adj-RIB-Out](#the-adj-ribs-out), after outbound policy — is reported
+> for IPv4 and IPv6 unicast; for the other families, and for the
+> neighbors of a VRF, not yet.
 > [Route target membership and SR Policy](#route-target-membership-and-sr-policy)
 > are not reported.
 >
@@ -69,6 +74,7 @@ that is slow or down does not hold up another.
 | `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
 | `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
 | `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
+| `afi-safi <ipv4\|ipv6> adj-rib-out-post` | off | Send what each neighbor is sent of the family, after outbound policy. |
 
 A target is dialed once it has both `address` and `port`; until then it
 is `idle`. The router always connects to the station. It does not listen
@@ -243,6 +249,99 @@ the router's AS number and BGP identifier. If either changes, the station
 gets a **Peer Down** for the old one — reason 6, with the table's name —
 then a Peer Up under the new one and every route again. A router that
 has no BGP identifier yet announces no Loc-RIB until it has one.
+
+## The Adj-RIBs-Out
+
+`afi-safi ipv4 adj-rib-out-post` and `afi-safi ipv6 adj-rib-out-post`
+show a station what the router **sends** each neighbor of the default
+instance (RFC 8671): the neighbor's routes of the family with the
+attributes outbound policy left them, which is what
+`show bgp neighbor <address> advertised-routes` lists. A route outbound
+policy denies is not in it; a route policy changes is in it as it goes
+out, with the
+router's AS in front of the path toward an eBGP neighbor and the next
+hop the neighbor is given.
+
+It is one more RIB of the neighbor: its routes go under the per-peer
+header of the neighbor's Peer Up, with the **O flag** set, and the L
+flag beside it for "after policy". The one Peer Up announces the
+neighbor for all of its RIBs, and its Peer Down takes them all.
+
+```
+router bgp {
+  bmp {
+    target collector1 {
+      address 192.0.2.10;
+      port 5000;
+      afi-safi ipv4 {
+        adj-rib-out-post;
+      }
+    }
+  }
+}
+```
+
+**The routes** are written as those of the Adj-RIBs-In are, one path to
+a Route Monitoring message, with four-octet AS numbers:
+
+- A **path identifier** is written exactly when the session negotiated
+  *sending* them for the family (`add-path send` here, receive there),
+  which is the other direction than for the Adj-RIBs-In. Such a
+  neighbor is reported every path it is sent, each under its
+  identifier. Any other neighbor holds one path for a prefix.
+- An IPv4 route sent to a neighbor on an interface
+  (`interface-neighbor`) goes out with the router's IPv6 addresses on
+  that interface as its next hop (RFC 8950), and is reported with them:
+  the link-local address, or the global and the link-local one.
+
+**When a session to the station opens**, behind the Adj-RIBs-In: every
+route each Established neighbor is sent, a neighbor and a family at a
+time, each closed by an End-of-RIB. These routes have no timestamp.
+
+**After that** each change of a neighbor's table is sent, with the time
+it was read:
+
+- a route that is new to the neighbor, or goes out with other
+  attributes, as an announcement;
+- a route taken back as a withdraw;
+- a change of outbound policy (`clear bgp ... soft out`, or a commit
+  that changes the policy) as what it changes: the routes that go out
+  now, the ones that go out differently, a withdraw for the ones that
+  no longer do;
+- a route sent again as it was — after a route refresh from the
+  neighbor, say — not at all.
+
+A route that changes several times within one turn of BGP's work is
+sent once, as it is at the end. A neighbor whose session comes up while
+the station is connected is announced with its Peer Up, and its routes
+are sent as they are put in its table; it gets no End-of-RIB.
+
+What "sent" means here:
+
+- **A route is reported when it is put in the neighbor's table**, which
+  is when the router decides to send it. The UPDATE itself leaves with
+  the neighbor's next advertisement round, up to `timer adv-interval`
+  later. The station is ahead of the neighbor by that much, never
+  behind.
+- The router's own End-of-RIB to the neighbor is not reported.
+- A neighbor on an interface whose IPv6 address the router does not
+  know yet is not sent IPv4 routes until it does, and none is reported
+  meanwhile. When the address comes, or changes, the neighbor is sent
+  all of them again, and so is the station.
+
+What is not reported:
+
+- **The other families.** `adj-rib-out-post` is for `ipv4` and `ipv6`.
+  Under another family it is accepted and does nothing, with a warning
+  in the log; `show bgp bmp` does not list it.
+- **The neighbors of a VRF.**
+- **Before outbound policy** (the O flag without the L flag): the
+  router keeps no such table.
+- **IPv4 with `router bgp sharding peer-sharding`.** The IPv4 routes of
+  a neighbor are then kept by a task of its own, where they are not
+  read from: `ipv4 adj-rib-out-post` sends nothing, and `show bgp bmp`
+  says `Adj-RIB-Out: ipv4 not sent, an egress task holds it`. IPv6 is
+  reported as ever.
 
 ## Labeled unicast
 
@@ -806,6 +905,8 @@ and when it is shown none. A Loc-RIB has one only on a session with
 | 9 | gauge | The same for one address family; once for each family the session carries. |
 | 11 | counter | UPDATEs whose routes were treated as withdrawn (RFC 7606). |
 | 12 | counter | The prefixes those UPDATEs announced. |
+| 15 | gauge | Routes the neighbor is sent, after outbound policy (RFC 8671). Only when its session carries IPv4 and IPv6 unicast and nothing else. |
+| 17 | gauge | The same for one address family: IPv4 unicast, IPv6 unicast. |
 
 **Of the Loc-RIB:**
 
@@ -838,9 +939,19 @@ The **gauges** are read from the tables when the report is made.
   is listed, an empty one with zero, and statistic 7 is their sum. Route
   target membership and SR Policy routes are not counted.
 
+- What a neighbor is sent is its
+  [Adj-RIB-Out](#the-adj-ribs-out): what `show bgp neighbor <n>
+  advertised-routes` lists, counted for IPv4 and IPv6 unicast, whether
+  or not the station is shown those routes. Statistic 15, the total, is
+  sent only when the two are all the session carries: with another
+  family negotiated their sum would not be the total, and is not sent
+  as one. A neighbor of a VRF has neither, and with `sharding
+  peer-sharding` IPv4 has none.
+
 The other statistics of RFC 7854 are not sent: prefixes rejected by
 inbound policy (0), duplicate advertisements, withdraws and updates (1,
-2, 13) and loops in a confederation (6, zebra-rs has no confederations).
+2, 13) and loops in a confederation (6, zebra-rs has no confederations);
+nor are those of the Adj-RIB-Out before policy (14, 16).
 The router does not keep those counts, and leaves a statistic it does
 not keep out of the report, as the RFC allows, rather than send it as
 zero.
@@ -1100,8 +1211,9 @@ BMP target collector1
   Retry: 30 to 720 seconds
   Sessions: 2 opened, 1 failed connects, 0 overruns
   Last close: 1d01h01m ago, the monitoring station closed the connection
-  Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post, ipv4 loc-rib, ipv6 loc-rib
+  Monitoring: ipv4 adj-rib-in-pre, ipv4 adj-rib-in-post, ipv4 loc-rib, ipv4 adj-rib-out-post, ipv6 loc-rib
   Adj-RIB-In: initial dump complete, 1840922 routes
+  Adj-RIB-Out: initial dump complete, 920417 routes
   Loc-RIB: initial dump complete, 920417 routes
   Statistics: every 60 seconds, 0 rounds skipped
   Sent: 2 initiation, 4 peer up, 1 peer down, 2762011 route monitoring, 183 statistics report, 0 termination, 213614973 octets
@@ -1121,6 +1233,11 @@ BMP target collector1
   `running` or `complete`, and how many routes that pass has sent. It
   speaks of the default instance's neighbors; the first pass of a VRF is
   not in it.
+- **Adj-RIB-Out** is the same for what the neighbors are sent, while
+  the session is shown an Adj-RIB-Out. A second line, `Adj-RIB-Out:
+  ipv4 not sent, an egress task holds it`, is there when the target
+  asks for the IPv4 one and the router runs with `sharding
+  peer-sharding`.
 - **Loc-RIB** is there while the default instance's Loc-RIB is
   announced on the session: whether its first pass is `running` or
   `complete`, and how many routes that pass has sent. The Loc-RIB of a
