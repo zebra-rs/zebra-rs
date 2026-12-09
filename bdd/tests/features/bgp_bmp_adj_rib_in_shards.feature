@@ -7,8 +7,9 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of a router with shard work
   spread them does,
   so that how many shards a router runs is nothing the station sees.
 
-  With `router bgp shards` above 1 the IPv4 routes of the neighbors are
-  held by the workers; the main task keeps a mirror of what they accept.
+  With `router bgp sharding rib-sharding` above 1 the IPv4 routes of the
+  neighbors are held by the workers; the main task keeps a mirror of
+  what they accept.
   `adj-rib-in-post` is sent from that mirror, like at one shard.
   `adj-rib-in-pre` of IPv4 is sent from the workers: the dump asks each
   for its part of a neighbor's table, and each says what changes in its
