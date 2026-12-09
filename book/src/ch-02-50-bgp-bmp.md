@@ -51,9 +51,13 @@ router bgp {
 > [Route target membership and SR Policy](#route-target-membership-and-sr-policy)
 > are not reported.
 >
-> All of it is sent at every `router bgp shards` count. Above 1 the
-> shard workers hold the IPv4 routes as received, and a station is sent
-> them from there: the first pass and the changes alike.
+> All of it is sent at every `router bgp sharding rib-sharding` count,
+> and with either egress task model. Above 1 shard the shard workers
+> hold the IPv4 routes as received, and a station is sent them from
+> there: the first pass and the changes alike. With `router bgp
+> sharding peer-sharding true`, or the per-update-group egress task,
+> what each neighbor is sent of IPv4 unicast is held by an egress task,
+> and that task reports it ([With an egress task](#with-an-egress-task)).
 
 ## Targets
 
@@ -365,14 +369,30 @@ What is not reported:
 - **Before outbound policy** (the O flag without the L flag): the
   router keeps no such table.
 
-**With an egress task.** With `router bgp sharding peer-sharding` what
-a neighbor is sent of IPv4 unicast is kept by a task of its own, and
-with the per-update-group egress task by one task for each update
-group, whose one table every member is sent but for its own routes.
-That task reports it: each neighbor is reported what it is sent — the
-dump, every change, statistics 15 and 17 — as it is without the task.
-What it says reaches the station when the router's BGP work has room
-for it, which can be a little after the UPDATE left.
+### With an egress task
+
+The IPv4 unicast routes a neighbor is sent can be held by an egress task
+instead of BGP's main task:
+
+- with `router bgp sharding peer-sharding true`, by a task of the
+  neighbor's own;
+- with the per-update-group egress task (`ZEBRA_BGP_EGRESS_GROUP_TASK=1`
+  in the daemon's environment), by one task for each update group,
+  whose one table every member is sent but for the routes it sent
+  itself.
+
+That task reports them: each neighbor is reported what it is sent — the
+first pass, every change, statistics 15 and 17 — as it is without the
+task, and a neighbor that joins an update group is reported the group's
+whole table. Where it differs:
+
+- What the task says reaches the station when BGP's main task has room
+  for it, which can be a little after the UPDATE left.
+- A Statistics Report made before the task has counted its table leaves
+  IPv4 unicast and the total out.
+- A neighbor that moves to another update group is reported the new
+  group's table, but a route only the old group sent it is not
+  withdrawn at the station.
 
 ## Labeled unicast
 
@@ -434,8 +454,9 @@ next hop keeps that (RFC 8950), and a route the router originates has
 **The Loc-RIB's Peer Up** lists the labeled families among the ones
 monitored, in the OPEN nobody sent.
 
-Labeled routes are held by BGP's main task at every `router bgp shards`
-count, and are sent from there. A [VRF](#vrfs) has no labeled unicast.
+Labeled routes are held by BGP's main task at every `router bgp sharding
+rib-sharding` count, and are sent from there. A [VRF](#vrfs) has no
+labeled unicast.
 
 ## VPN-IPv4 and VPN-IPv6
 
@@ -534,8 +555,8 @@ label and PE, and the route the VRF made of it.
 **Statistics Reports** count a VPN family as any other: a route is a
 prefix under a distinguisher.
 
-VPN routes are held by BGP's main task at every `router bgp shards`
-count, and are sent from there.
+VPN routes are held by BGP's main task at every `router bgp sharding
+rib-sharding` count, and are sent from there.
 
 ## EVPN
 
@@ -635,8 +656,8 @@ what a VRF imports from an IP Prefix route is in
 **Statistics Reports** count EVPN as any other family: a route is a
 route type and its key under a distinguisher.
 
-EVPN routes are held by BGP's main task at every `router bgp shards`
-count, and are sent from there.
+EVPN routes are held by BGP's main task at every `router bgp sharding
+rib-sharding` count, and are sent from there.
 
 ## MUP
 
@@ -736,8 +757,8 @@ routes it imports, which are reported once, where they are.
 **Statistics Reports** count each of the two families by itself: a
 route is a route type and its key under a distinguisher.
 
-MUP routes are held by BGP's main task at every `router bgp shards`
-count, and are sent from there.
+MUP routes are held by BGP's main task at every `router bgp sharding
+rib-sharding` count, and are sent from there.
 
 ## Flow Specification
 
@@ -820,7 +841,7 @@ are the default instance's.
 **Statistics Reports** count each of the two families by itself.
 
 Flow specifications are held by BGP's main task at every `router bgp
-shards` count, and are sent from there.
+sharding rib-sharding` count, and are sent from there.
 
 ## BGP Link-State
 
@@ -889,7 +910,7 @@ default instance's.
 a route.
 
 Link-State objects are held by BGP's main task at every `router bgp
-shards` count, and are sent from there.
+sharding rib-sharding` count, and are sent from there.
 
 ## Route target membership and SR Policy
 
@@ -1001,7 +1022,8 @@ station is never reset for its Statistics Reports. The default instance
 and each VRF send their own part of a round, each whole or not at all,
 and a part that is skipped counts as one.
 
-With `router bgp shards` above 1 each shard worker is asked how many
+With `router bgp sharding rib-sharding` above 1 each shard worker is
+asked how many
 IPv4 routes of each neighbor it holds, and the round goes out when the
 last has answered. A round that comes due before that is skipped. A
 neighbor whose session came up while the workers were being asked is

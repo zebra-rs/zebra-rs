@@ -10,12 +10,14 @@
 //!   * **(b.1)** the originator of the flow spec matches the originator
 //!     of the best-match unicast route for the destination prefix.
 //!
-//! This computes the verdict on demand for `show bgp flowspec`;
-//! nothing yet *gates* behaviour on it. Stored verdicts, event-driven
-//! re-validation when the unicast RIB changes, the more-specific-route
-//! check (RFC 8955 rule c), and the per-neighbor disable knob land with
-//! the enforcement path (where validity gates re-advertise and,
-//! later, install).
+//! The verdict is computed when a flow specification is received or
+//! withdrawn, where it gates re-advertisement
+//! (`route_flowspec_propagate`), and on demand for `show bgp flowspec`.
+//! The per-neighbor `flowspec validation false` turns it off
+//! (`ValidDisabled`). Not done (`docs/design/bgp-flowspec-plan.md`,
+//! "Leftover work"): stored verdicts, re-validation when the unicast RIB
+//! changes, the more-specific-route check (RFC 8955 rule c), and install
+//! in a dataplane.
 
 use std::fmt;
 use std::net::Ipv6Addr;

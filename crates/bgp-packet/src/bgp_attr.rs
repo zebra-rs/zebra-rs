@@ -163,7 +163,7 @@ impl BgpAttr {
         if let Some(v) = &self.tunnel_encap {
             v.attr_emit(buf);
         }
-        // BGP-LS Attribute (RFC 9552 §5, type 29). Its `AttrEmitter`
+        // BGP-LS Attribute (RFC 9552 §5.3, type 29). Its `AttrEmitter`
         // has existed since the codec phase but had no caller: the
         // producer stored it in the Loc-RIB and nothing advertised
         // Link-State to a peer, so an UPDATE carried the NLRIs with no

@@ -6306,11 +6306,10 @@ fn show_flowspec_actions(attr: &BgpAttr) -> String {
     }
 }
 
-/// `show bgp flowspec [ipv6]` — list the Flow Specification rules in
-/// Adj-RIB-In across all peers for the given AFI, each with its decoded
-/// traffic-filtering actions and the advertising neighbor. It is
-/// receive-only: there is no Loc-RIB / best-path for flow specs yet, so
-/// this is the raw received view.
+/// `show bgp flowspec [ipv6]` — list the Flow Specification Loc-RIB for
+/// the given AFI: the selected path of each rule, in RFC 8955 §5.1
+/// order, with its decoded traffic-filtering actions, the neighbor it
+/// came from, and its RFC 9117 validity (`*` when valid).
 fn show_bgp_flowspec(
     bgp: &Bgp,
     afi: Afi,
@@ -6701,7 +6700,7 @@ fn show_bgp_ls_path_attr(attr: &BgpAttr) -> String {
     if let Some(v) = &attr.com {
         parts.push(format!("community {v}"));
     }
-    // The MP_REACH next hop of a received object (RFC 9552 §5.1). A
+    // The MP_REACH next hop of a received object (RFC 9552 §5.5). A
     // locally originated row has none until an outbound policy sets
     // one, so this line is the receiving side of `set next-hop`.
     match &attr.nexthop {
@@ -6713,7 +6712,7 @@ fn show_bgp_ls_path_attr(attr: &BgpAttr) -> String {
 }
 
 /// Compact one-line summary of the high-value BGP-LS Attribute TLVs (RFC
-/// 9552 §4, RFC 8571) the IS-IS producer emits: IGP metric (1095,
+/// 9552 §5.3, RFC 8571) the IS-IS producer emits: IGP metric (1095,
 /// 3-octet), prefix metric (1155, 4-octet), admin-group (1088, 4-octet
 /// hex), TE default metric (1092, 4-octet), and the measured delay set
 /// (1114/1115/1117) with its Anomalous flag. Unknown/other TLVs are

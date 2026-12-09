@@ -24,8 +24,8 @@
 //! * **A session that ends.** A Peer Down takes every route of the
 //!   neighbor with it, so the sweep of its tables is not reported
 //!   ([`BgpShard::bmp_adj_in_pause`](crate::bgp::shard::BgpShard::bmp_adj_in_pause)).
-//! * **Shard workers.** With `router bgp shards` above 1 the IPv4
-//!   Adj-RIBs-In are held by the workers, each a part of every
+//! * **Shard workers.** With `router bgp sharding rib-sharding` above 1
+//!   the IPv4 Adj-RIBs-In are held by the workers, each a part of every
 //!   neighbor's. A worker keeps the same log of its part and sends it
 //!   with its answers, and the dump asks the workers for a neighbor's
 //!   table one after the other, a chunk at a time. Both come back on the

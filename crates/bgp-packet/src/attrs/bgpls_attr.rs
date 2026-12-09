@@ -8,21 +8,22 @@ use serde::Serialize;
 
 use crate::{AttrEmitter, AttrFlags, AttrType, ParseBe};
 
-// BGP-LS Attribute (BGP path attribute type 29, RFC 9552 Section 4).
+// BGP-LS Attribute (BGP path attribute type 29, RFC 9552 Section 5.3).
 //
 // Optional, non-transitive. Its value is a flat sequence of TLVs (Type: 2
 // octets, Length: 2 octets, Value) that carry the Node, Link, and Prefix
 // attributes for the Link-State NLRI(s) advertised in the companion
 // MP_REACH_NLRI. TLVs are modeled as a preserved list: unknown and
 // not-yet-typed codepoints round-trip and are reflected unchanged, which
-// RFC 9552 Section 5.1 requires ("a BGP-LS Propagator ... MUST preserve and
-// propagate unrecognized TLVs").
+// RFC 9552 Section 5.1 requires ("Unknown and unsupported types MUST be
+// preserved and propagated within both the NLRI and the BGP-LS
+// Attribute").
 //
 // Typed construction/decoding of individual TLVs (Node Name, IGP Metric,
 // Adjacency SID, SR Capabilities, ...) is layered on top of this list by the
 // IS-IS producer and the show path in later phases.
 
-// ===== Node Attribute TLVs (RFC 9552 Section 4.1, RFC 9085) =====
+// ===== Node Attribute TLVs (RFC 9552 Section 5.3.1, RFC 9085) =====
 /// Multi-Topology Identifier (also a descriptor codepoint; here it lists every
 /// reachable topology for the node).
 pub const BGPLS_ATTR_MULTI_TOPOLOGY_ID: u16 = 263;
@@ -37,7 +38,7 @@ pub const BGPLS_ATTR_SR_ALGORITHM: u16 = 1035;
 pub const BGPLS_ATTR_SR_LOCAL_BLOCK: u16 = 1036;
 pub const BGPLS_ATTR_SRV6_CAPABILITIES: u16 = 1038;
 
-// ===== Link Attribute TLVs (RFC 9552 Section 4.2, RFC 9085) =====
+// ===== Link Attribute TLVs (RFC 9552 Section 5.3.2, RFC 9085) =====
 pub const BGPLS_ATTR_IPV4_ROUTER_ID_REMOTE: u16 = 1030;
 pub const BGPLS_ATTR_IPV6_ROUTER_ID_REMOTE: u16 = 1031;
 pub const BGPLS_ATTR_ADMIN_GROUP: u16 = 1088;
@@ -146,7 +147,7 @@ pub fn bgpls_asla_value(sabm: &[u8], udabm: &[u8], subs: &[BgpLsAttrTlv]) -> Vec
     out
 }
 
-// ===== Prefix Attribute TLVs (RFC 9552 Section 4.3, RFC 9085) =====
+// ===== Prefix Attribute TLVs (RFC 9552 Section 5.3.3, RFC 9085) =====
 pub const BGPLS_ATTR_IGP_FLAGS: u16 = 1152;
 pub const BGPLS_ATTR_IGP_ROUTE_TAG: u16 = 1153;
 pub const BGPLS_ATTR_IGP_EXTENDED_ROUTE_TAG: u16 = 1154;
@@ -224,7 +225,7 @@ impl ParseBe<BgpLsAttr> for BgpLsAttr {
 
 impl AttrEmitter for BgpLsAttr {
     fn attr_flags(&self) -> AttrFlags {
-        // Optional, non-transitive (RFC 9552 Section 4). The extended-length
+        // Optional, non-transitive (RFC 9552 Section 5.3). The extended-length
         // bit is managed by `attr_emit` from the computed length.
         AttrFlags::new().with_optional(true)
     }

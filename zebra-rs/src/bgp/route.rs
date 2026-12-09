@@ -13316,14 +13316,14 @@ pub fn route_sync_mup(peer: &mut Peer, bgp: &mut BgpTop) {
     }
 }
 
-/// Store one received Flow Specification NLRI in the peer's Adj-RIB-In.
+/// Store one received Flow Specification NLRI in the peer's Adj-RIB-In,
+/// select the best path into the flow specification Loc-RIB, and
+/// propagate the result to the flowspec peers, gated on its RFC 9117
+/// validity.
 ///
-/// Receive/reflect is control-plane only: the flow spec is
-/// kept in Adj-RIB-In so it can be shown, but it is not validated
-/// (RFC 9117), not selected into a Loc-RIB or re-advertised, and
-/// not installed. Loop detection mirrors
-/// `route_evpn_update` so a route carrying our own AS / ORIGINATOR_ID /
-/// CLUSTER_LIST is dropped silently.
+/// Control plane only: a flow specification is not installed in a
+/// dataplane. Loop detection (our own AS / ORIGINATOR_ID / CLUSTER_LIST)
+/// ran once per UPDATE in `route_from_peer`.
 pub fn route_flowspec_update(
     ident: usize,
     nlri: &FlowspecNlri,
@@ -13678,7 +13678,7 @@ pub fn route_bgpls_update(
     };
 
     let stale = stale || attr_has_llgr_stale(attr);
-    // RFC 9552 §5.1 makes the BGP-LS next hop informational — nothing is
+    // RFC 9552 §5.5 makes the BGP-LS next hop informational — nothing is
     // forwarded toward it — but it is still the sender's chosen identity
     // for this object, and the one field of the advertisement an
     // operator cannot otherwise see. Keeping it on the attribute is how
@@ -13951,7 +13951,7 @@ fn policy_list_apply_bgpls_inner(
                     // `bgpls_out_attr`'s caller already hands on.
                     //
                     // A v6 address is kept too: MP_REACH's next hop is
-                    // an address of either family (RFC 9552 §5.1), and
+                    // an address of either family (RFC 9552 §5.5), and
                     // dropping it silently turned `set next-hop
                     // 2001:db8::1` into "advertise the router-id".
                     match nh {
@@ -14216,7 +14216,7 @@ fn originated_egress_attr(peer: &Peer, base: &BgpAttr) -> BgpAttr {
 /// controller therefore sees this router's own IGP view, which is the
 /// topology-export case, and not a second-hand copy of its neighbours'.
 ///
-/// The next hop is our router-id. RFC 9552 §5.1 makes the BGP-LS next
+/// The next hop is our router-id. RFC 9552 §5.5 makes the BGP-LS next
 /// hop informational — nothing is forwarded toward it — but the field
 /// is mandatory in MP_REACH, and the router-id is the value a consumer
 /// can correlate with the Node NLRI we also advertise.
@@ -14230,7 +14230,7 @@ fn originated_egress_attr(peer: &Peer, base: &BgpAttr) -> BgpAttr {
 /// every future attempt to replace it is the same illegal message
 /// (RFC 9552 §5.3).
 fn bgpls_send_reach(peer: &mut Peer, nhop: IpAddr, nlri: &BgpLsNlri, mut attr: BgpAttr) {
-    // A BGP-LS next hop lives in MP_REACH (RFC 9552 §5.1), so an
+    // A BGP-LS next hop lives in MP_REACH (RFC 9552 §5.5), so an
     // outbound `set next-hop` — which the evaluator can only park on
     // the attribute — has to be lifted into the header here. Left in
     // place it would do nothing at all and still emit a stray
@@ -14305,7 +14305,7 @@ fn bgpls_send_withdraw(peer: &mut Peer, nlri: &BgpLsNlri) {
 /// reflection, which BGP-LS gets no exemption from and which is not
 /// implemented — `route_bgpls_update` still stops at the Loc-RIB.
 ///
-/// The next hop is our router-id. RFC 9552 §5.1 makes it informational
+/// The next hop is our router-id. RFC 9552 §5.5 makes it informational
 /// — nothing is forwarded toward it — but the field is mandatory in
 /// MP_REACH, and the router-id is what a consumer can correlate with
 /// the Node NLRI we also advertise.
@@ -15559,8 +15559,9 @@ pub fn route_from_peer(
                     route_flowspec_withdraw(peer_id, nlri, afi, bgp, peers);
                 }
                 // An empty `withdraws` is End-of-RIB. Graceful-restart
-                // stale handling for flow specs is deferred (no Loc-RIB
-                // yet), so there is nothing to flush.
+                // stale handling for flow specs is not implemented
+                // (`eor_stale_expire` has no arm for them), so there is
+                // nothing to flush.
             }
             MpUnreachAttr::SrPolicy { withdraws, .. } => {
                 for nlri in withdraws.iter() {
