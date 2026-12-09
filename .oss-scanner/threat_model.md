@@ -79,7 +79,11 @@ Untrusted:
   neighbor's routes — what `match rpki` acts on — and is kept from it
   even over eBGP (`signalled`, `received_origin` in
   `zebra-rs/src/bgp/rpki.rs`); a change of the setting sends that
-  neighbor a Route Refresh per family;
+  neighbor a Route Refresh per family. With `rpki send-state-community`
+  (off by default) the routes sent to a neighbor carry this router's
+  state, and each change of the VRPs sends that neighbor every route
+  inside the prefixes it changed again (`sent_state`,
+  `attach_state_community`, `route_rpki_egress_soft_out`);
   each cache
   can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`),
   1,000,000 ASPA records and 4,000,000 Provider ASes in them
