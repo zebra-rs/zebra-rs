@@ -10,7 +10,8 @@ a disjoint slice of the prefix space (chosen by a hash of the prefix), so
 ingest, best-path, and egress for different prefixes run in parallel.
 
 It is **off by default** (one shard, the original synchronous path) and
-enabled with a single global knob, `router bgp shards <1-64>`.
+enabled with a single global knob, `router bgp sharding rib-sharding
+<1-64>`.
 
 ## When you need it
 
@@ -30,7 +31,7 @@ measurement shows BGP pinning one core.
 
 ## What gets sharded
 
-Only **plain IPv4-unicast** is pooled. At `shards > 1` the speaker spawns N
+Only **plain IPv4-unicast** is pooled. At `rib-sharding > 1` the speaker spawns N
 dedicated worker threads and hashes each IPv4-unicast prefix to one of them;
 that worker owns the prefix's Adj-RIB-In and Loc-RIB entry and does its
 best-path and egress work. That includes the IPv4 routes an unnumbered
@@ -44,21 +45,24 @@ ipv4`, session-up sync, and `show bgp neighbor <peer> received-routes` all
 read the same routes whether you run 1 shard or 16.
 
 The same goes for a [BMP](ch-02-50-bgp-bmp.md) station: every RIB it can
-be shown is sent at every shard count. Above one shard the IPv4 routes of
-the neighbors as they were received (`afi-safi ipv4 adj-rib-in-pre`) are
-read from the workers that hold them.
+be shown is sent at every shard count and under either egress model.
+Above one shard the IPv4 routes of the neighbors as they were received
+(`afi-safi ipv4 adj-rib-in-pre`) are read from the workers that hold
+them. With the per-peer egress task below, or the per-update-group one,
+what each neighbor is sent of IPv4 unicast (`afi-safi ipv4
+adj-rib-out-post`) is reported by the task that holds it.
 
 A note on core budget: the worker shards and the outbound-policy worker pool
 share the machine's cores (the daemon splits them roughly
-`max(1, cores − shards)`). More shards is therefore **not** monotonically
+`max(1, cores − rib-sharding)`). More shards is therefore **not** monotonically
 better — past a handful, shards start competing with the egress workers for
 the same CPUs. **Start at 4** and measure; raising it to the core count is
 usually counter-productive.
 
 ## Configuration
 
-`shards` is a single global leaf under `router bgp`, valid range `1..64`,
-default `1`:
+`rib-sharding` is a leaf of the `sharding` container under `router bgp`,
+valid range `1..64`, default `1`:
 
 ```yaml
 router:
@@ -66,7 +70,8 @@ router:
     global:
       as: 65001
       router-id: 10.0.0.1
-    shards: 4
+    sharding:
+      rib-sharding: 4
     neighbor:
     - remote-address: 10.0.0.2
       remote-as: 65002
@@ -79,7 +84,7 @@ router:
 The equivalent CLI form is:
 
 ```
-set router bgp shards 4
+set router bgp sharding rib-sharding 4
 ```
 
 ### Startup-only
@@ -87,23 +92,24 @@ set router bgp shards 4
 The shard count is **fixed when the BGP instance starts** (the worker pool
 is created before any route state exists). It cannot be changed on a running
 instance: resizing the pool would mean re-hashing and migrating the entire
-RIB across threads, which is out of scope. If you change `shards` on a live
+RIB across threads, which is out of scope. If you change `rib-sharding` on a live
 instance the new value is **ignored with a warning** —
 
 ```
-router bgp shards 8 ignored: the shard count is fixed at 4 for the BGP
-instance lifetime — clear `router bgp` or restart the daemon to re-shard
+router bgp sharding rib-sharding 8 ignored: the shard count is fixed at 4
+for the BGP instance lifetime — clear `router bgp` or restart the daemon to
+re-shard
 ```
 
 — so to actually re-shard you must remove `router bgp` (which tears the
-instance down) and re-add it, or restart the daemon. Set `shards` in the
+instance down) and re-add it, or restart the daemon. Set `rib-sharding` in the
 same commit that first brings up `router bgp`, or in the startup config, and
 it takes effect immediately.
 
 ### Environment-variable fallback
 
 The pre-config form, the `ZEBRA_BGP_SHARDS` environment variable, still
-works and is the **fallback** when the `shards` leaf is unset. Precedence is
+works and is the **fallback** when the `rib-sharding` leaf is unset. Precedence is
 **config leaf → `ZEBRA_BGP_SHARDS` → `1`**; the chosen value is clamped to
 `1..64`. The config knob is the supported shipping form; the environment
 variable remains for test harnesses and scripted runs.
@@ -126,13 +132,14 @@ BGP RIB sharding: 1 shard, synchronous (from default)
 
 This line is the authoritative confirmation that the knob took effect —
 because sharding is behavior-transparent, the routing tables themselves look
-identical at any shard count, so the log is how you tell `shards: 4`
+identical at any shard count, so the log is how you tell `rib-sharding: 4`
 actually spawned four workers rather than silently falling back to one.
 
 ## Egress model: per-peer task (experimental)
 
-Where `shards` parallelises the **ingress** side (which thread elects the
-best path), a second, independent knob — `peer-task` — chooses how the
+Where `rib-sharding` parallelises the **ingress** side (which thread elects
+the best path), a second, independent knob — `peer-sharding` — chooses how
+the
 **egress** side is structured.
 
 By default zebra-rs coalesces outbound work into **update groups**: peers
@@ -143,7 +150,7 @@ the FRR model and is the right default — especially for a **route
 reflector**, where hundreds of clients often share one policy and would
 otherwise each repeat the same encode.
 
-`router bgp peer-task true` switches plain IPv4-unicast egress to a
+`router bgp sharding peer-sharding true` switches plain IPv4-unicast egress to a
 **per-peer egress task** instead: one task per established peer builds and
 encodes that peer's stream independently (the GoBGP per-peer model). This
 trades coalescing away for per-peer parallelism — it can help when peers
@@ -159,18 +166,26 @@ router:
     global:
       as: 65001
       router-id: 10.0.0.1
-    shards: 4
-    peer-task: true
+    sharding:
+      rib-sharding: 4
+      peer-sharding: true
 ```
 
 ```
-set router bgp peer-task true
+set router bgp sharding peer-sharding true
 ```
 
-Like `shards`, `peer-task` is **startup-only** — the two egress models are
+Like `rib-sharding`, `peer-sharding` is **startup-only** — the two egress models are
 alternatives that are never interleaved, so the choice is frozen when the
-instance starts. Changing it on a live instance is ignored with a warning;
-clear `router bgp` or restart to switch. It supersedes the
+instance starts. Changing it on a live instance is ignored with a warning —
+
+```
+router bgp sharding peer-sharding false ignored: the egress model is fixed
+for the BGP instance lifetime — clear `router bgp` or restart the daemon to
+switch
+```
+
+— clear `router bgp` or restart to switch. It supersedes the
 `ZEBRA_BGP_PEER_TASK` environment variable (the fallback when the leaf is
 unset), and the resolved model is logged at startup:
 
