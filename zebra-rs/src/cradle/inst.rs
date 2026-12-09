@@ -23,7 +23,7 @@ use super::supervisor::{self, EngineEvent};
 
 /// The tee's default endpoint (`fib/cradle.rs` / `rib`), which is also
 /// cradle's own `--grpc` default: a Linux abstract socket, per-netns.
-const DEFAULT_ENDPOINT: &str = "unix:cradle/grpc";
+pub const DEFAULT_ENDPOINT: &str = "unix:cradle/grpc";
 
 /// Retry cadence for ports that could not be applied yet (engine still
 /// coming up, transient RPC failure, …). The reconcile is diff-based, so a
@@ -206,6 +206,11 @@ pub struct Cradle {
     /// Port-programming client for [`Self::client_endpoint`].
     ports_client: Option<CradleFib>,
     client_endpoint: Option<String>,
+    /// Where the configured endpoint ([`Self::endpoint`]) is published at
+    /// the end of each commit, for the BFD offload driver, which dials the
+    /// engine on a connection of its own. `None` when nothing is wired
+    /// (a direct test construction).
+    endpoint_tx: Option<watch::Sender<String>>,
 }
 
 impl Cradle {
@@ -247,6 +252,29 @@ impl Cradle {
             applied_domains: HashMap::new(),
             ports_client: None,
             client_endpoint: None,
+            endpoint_tx: None,
+        }
+    }
+
+    /// Wire the channel the configured endpoint is published on (from
+    /// `ConfigManager`, which hands its receiver to BFD). The current value
+    /// is published at once.
+    pub fn set_endpoint_tx(&mut self, tx: watch::Sender<String>) {
+        tx.send_replace(self.endpoint());
+        self.endpoint_tx = Some(tx);
+    }
+
+    /// Publish the configured endpoint, if it changed.
+    fn publish_endpoint(&self) {
+        if let Some(tx) = &self.endpoint_tx {
+            let endpoint = self.endpoint();
+            tx.send_if_modified(|current| {
+                if *current == endpoint {
+                    return false;
+                }
+                *current = endpoint;
+                true
+            });
         }
     }
 
@@ -370,6 +398,7 @@ impl Cradle {
                 }
             }
             ConfigOp::CommitEnd => {
+                self.publish_endpoint();
                 self.reconcile_engine();
                 self.reconcile_ports().await;
             }
@@ -1793,6 +1822,30 @@ mod tests {
         // Without the tee there is no engine to program, whatever answers.
         c.cradle_enabled = false;
         assert_eq!(c.usable_endpoint(), None);
+    }
+
+    /// The configured endpoint is published for BFD when the channel is
+    /// wired and at the end of each commit, and only when it changed.
+    #[test]
+    fn the_endpoint_is_published_for_bfd() {
+        let mut c = test_cradle();
+        let (tx, mut rx) = watch::channel(String::new());
+        c.set_endpoint_tx(tx);
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), DEFAULT_ENDPOINT);
+
+        c.publish_endpoint();
+        assert!(!rx.has_changed().unwrap(), "unchanged is not published");
+
+        c.grpc_endpoint = Some("unix:/run/vpp/cradle.sock".to_string());
+        c.publish_endpoint();
+        assert!(rx.has_changed().unwrap());
+        assert_eq!(*rx.borrow_and_update(), "unix:/run/vpp/cradle.sock");
+
+        // Deleting the leaf goes back to the default.
+        c.grpc_endpoint = None;
+        c.publish_endpoint();
+        assert_eq!(*rx.borrow_and_update(), DEFAULT_ENDPOINT);
     }
 
     /// `show ebpf` in external mode: probed, never spawned, up or down and

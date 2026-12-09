@@ -30,6 +30,8 @@ pub fn spawn_bfd(config: &ConfigManager) {
             // `ConfigManager::new`, so it is valid whether or not cradle has
             // spawned yet.
             bfd.set_cradle_port_tx(config.cradle_port_tx.clone());
+            // Dial the engine where `system cradle grpc-endpoint` says.
+            bfd.set_cradle_endpoint_rx(config.cradle_endpoint_rx.clone());
             config.subscribe("bfd", bfd.cm.tx.clone());
             config.subscribe_show("bfd", bfd.show.tx.clone());
             // Publish the inbound client-request handle on the

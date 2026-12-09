@@ -11,7 +11,7 @@
    pointing at the socket:
 
    ```shell
-   ZEBRA_CRADLE_BFD_ENDPOINT=unix:/run/vpp/cradle.sock zebra-rs --claim-main-bgp
+   zebra-rs --claim-main-bgp
    ```
 
    The configuration is read from `/etc/zebra-rs/zebra-rs.conf` as usual
@@ -210,7 +210,7 @@ stop zebra-rs, restart VPP and recreate the taps, then start zebra-rs.
 | IS-IS stays down, OSPF and BGP are up | `lcp osi-proto enable 0x83` missing |
 | BGP between loopbacks stays in `Connect` | `arp_announce` not set to 2 in the namespace of the taps |
 | A BGP route is in the kernel but not in VPP after a restart of zebra-rs | `--claim-main-bgp` missing |
-| `show bfd peers` says `Detection runs in: userspace` with `detect-offload` set | `ZEBRA_CRADLE_BFD_ENDPOINT` not set to the plugin's socket |
+| `show bfd peers` says `Detection runs in: userspace` with `detect-offload` set | `system cradle grpc-endpoint` not the plugin's socket, or `ZEBRA_CRADLE_BFD_ENDPOINT` set to another one |
 | Packets to the router are dropped with `ip4 source lookup miss` | No route to the source in VPP: routes are not reaching VPP (`no-route-sync` without the plugin, or the tee disabled) |
 
 ## The BDD features

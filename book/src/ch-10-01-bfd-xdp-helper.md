@@ -57,9 +57,11 @@ are handy to know when debugging.
   package (a `recommends` of the zebra-rs package). No separate BFD
   helper is installed — the reflector, originator, and watchdogs all
   live inside the engine.
-- **Control endpoint**: the driver dials `$ZEBRA_CRADLE_BFD_ENDPOINT`,
-  defaulting to `unix:cradle/grpc` — the same per-netns abstract socket
-  the rest of zebra-rs uses to reach the engine.
+- **Control endpoint**: the driver dials the engine where `system cradle
+  grpc-endpoint` says, by default `unix:cradle/grpc` — the same per-netns
+  abstract socket the rest of zebra-rs uses to reach the engine — and
+  reconnects when that leaf changes. `$ZEBRA_CRADLE_BFD_ENDPOINT`, when
+  set, overrides it for BFD alone.
 
 > **Virtual NICs and veth need generic (SKB) mode.** In native/driver
 > mode, an `XDP_TX` reflection is only delivered to a peer that also has

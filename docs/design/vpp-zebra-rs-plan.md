@@ -910,11 +910,11 @@ to the file is copied over the other two.
   use only where BGP, OSPF and IS-IS restart gracefully, with the
   neighbours as helpers.
 - **Tee blackhole routes.**
-- **Make the BFD helper endpoint follow `system cradle grpc-endpoint`.** It
-  reads only an environment variable today and otherwise dials the abstract
-  default (`bfd/reflector.rs:53`, `:363-366`). With the path socket of D9 the
-  endpoint is never the default, so until this is fixed
-  `ZEBRA_CRADLE_BFD_ENDPOINT` has to be set alongside the config leaf.
+- **Make the BFD helper endpoint follow `system cradle grpc-endpoint`.**
+  Done: the cradle task publishes the endpoint at the end of each commit
+  (`ConfigManager::cradle_endpoint_rx`), and the BFD driver dials it and
+  reconnects when it changes. `ZEBRA_CRADLE_BFD_ENDPOINT` still overrides
+  it for BFD alone.
 - Cosmetic: engine-neutral names beside `system ebpf` and `show ebpf`.
 
 ### 8.3 VPP changes
@@ -2524,9 +2524,11 @@ it is up.
 **What it found**
 
 - **zebra-rs did not arm anything at first**, for three reasons:
-  - Its BFD driver dials `$ZEBRA_CRADLE_BFD_ENDPOINT`, or
+  - Its BFD driver dialled `$ZEBRA_CRADLE_BFD_ENDPOINT`, or
     `unix:cradle/grpc`, and not `system cradle grpc-endpoint`. The
-    feature starts zebra-rs with the variable, by a new step.
+    feature started zebra-rs with the variable, by a step of its own;
+    the driver follows the leaf now (question 15), and the feature
+    starts zebra-rs as any other.
   - It takes the engine to be there when `WatchBfd` returns, that is
     when the headers of the reply come. The plugin sent none until the
     first event; it sends them at once now, for `WatchFdb` as well.
@@ -2676,10 +2678,11 @@ Still open:
     then does not fit a link on the way is dropped by VPP as any IPv6
     packet which is too long is, and no host is told.
 15. **Should the BFD driver of zebra-rs read `system cradle
-    grpc-endpoint`?** It dials `$ZEBRA_CRADLE_BFD_ENDPOINT`, or
-    `unix:cradle/grpc`, which is a follow-up noted in zebra-rs. The
-    feature sets the variable (§9.9); a router configured with the socket
-    of VPP and without it has no BFD in VPP.
+    grpc-endpoint`?** Settled: it does. The cradle task publishes the
+    endpoint at the end of each commit, and the driver dials it on a
+    connection of its own and reconnects when it changes.
+    `$ZEBRA_CRADLE_BFD_ENDPOINT`, when set, overrides it for BFD alone.
+    `vpp_bfd` starts zebra-rs without the variable.
 16. **Must the address of a PDR be one of VPP?** The plugin sees a G-PDU
     only when it is to an address of an interface of VPP, as VPP gives
     UDP nothing else (§9.9). A UPF whose N3 address is on a loopback of

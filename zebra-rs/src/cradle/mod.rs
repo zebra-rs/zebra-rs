@@ -29,4 +29,4 @@ pub mod inst;
 mod show;
 pub mod supervisor;
 
-pub use inst::{Cradle, PortRequest, serve};
+pub use inst::{Cradle, DEFAULT_ENDPOINT, PortRequest, serve};

@@ -85,9 +85,6 @@ forwarding meanwhile, and zebra-rs removes what it does not send again (see
 - **A restart of VPP under a running zebra-rs is not supported.** linux-cp
   makes the taps anew, and zebra-rs does not put the configured addresses
   back on them. Restart zebra-rs together with VPP.
-- **BFD offload needs an environment variable.** zebra-rs's BFD driver
-  dials `$ZEBRA_CRADLE_BFD_ENDPOINT`, not `system cradle grpc-endpoint`
-  ([Configuration](ch-19-02-vpp-configuration.md#bfd-offload)).
 - **A GTP-U PDR address must be an address of a VPP interface.** VPP hands
   UDP only packets that are addressed to it.
 - **Not implemented:** End.B6.Encaps, and USP/USD on a SID with an
