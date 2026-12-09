@@ -1,0 +1,46 @@
+# r3: the first router of the long way, the one a repair is sent to.
+# Its link to r4 has metric 100, so nothing takes it while r2 is there.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_tilfa_srv6_r3/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::3/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:13::2/64
+- if-name: e1
+  ipv6:
+    address: 2001:db8:34::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:3::/48
+    behavior: usid
+router:
+  isis:
+    net: 49.0000.0000.0000.0003.00
+    hostname: r3
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    fast-reroute:
+      ti-lfa: {}
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+    - if-name: e1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      metric: 100
+      ipv6:
+        enabled: true
