@@ -141,15 +141,22 @@ These are behaviour changes of the speaker; each needs a go-ahead.
 - **IS-IS seen in a BMP feature:** a router whose only IS-IS interface is
   `lo` has an empty database after 60 s. *Seen; not investigated.*
 
-## 3. Documentation
+## 3. Documentation — fixed 2026-12-09
 
-- The doc comment of `show_bgp_flowspec` says there is no Loc-RIB for
-  flow specifications.
-- Stale Flowspec comments in `route.rs`.
-- RFC 9552 cited with wrong sections: `route.rs` "§5.1" → §5.5;
-  `mp_reach.rs` "§3.4"; `bgp_attr.rs` "§5" / `bgpls_attr.rs` "Section 4"
-  → §5.3.
-- Appendix B has no row for RFC 8955 / 8956 / 9117.
+- The doc comments of `show_bgp_flowspec` (`show.rs`) and
+  `route_flowspec_update` (`route.rs`), and the module doc of
+  `bgp/flowspec.rs`, said there is no flow specification Loc-RIB and
+  nothing is validated or re-advertised; they now say what is done and
+  what is not (install, re-validation, rule c). The End-of-RIB comment
+  in `route.rs` gave a stale reason for the missing graceful-restart
+  sweep; it now names the missing `eor_stale_expire` arm.
+- RFC 9552 citations corrected against the RFC text: the next hop
+  (`route.rs`, `show.rs`) is §5.5, not §5.1; the BGP-LS Attribute
+  (`bgpls_attr.rs`, `bgp_attr.rs`, `show.rs`) is §5.3, its Node / Link /
+  Prefix TLVs §5.3.1–5.3.3 (`bgpls_attr.rs`, `isis/bgp_ls.rs`), the IGP
+  Metric TLV §5.3.2.4; the MP_REACH format (`mp_reach.rs`) is §5.2. The
+  quote of §5.1 in `bgpls_attr.rs` is now the RFC's own words.
+- Appendix B has rows for RFC 8955, 8956 and 9117.
 
 ## 4. Not run
 

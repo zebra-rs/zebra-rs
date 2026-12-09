@@ -52,6 +52,9 @@ implementation; the corresponding features track the referenced draft revision.
 | RFC 6996 | Autonomous System (AS) Reservation for Private Use (remove-private-as range). |
 | RFC 8950 | Advertising IPv4 NLRI with an IPv6 Next Hop (updates RFC 5549) — used for IPv6 unnumbered peering. |
 | RFC 9830 | Advertising Segment Routing Policies in BGP (SR Policy, SAFI 73). |
+| RFC 8955 | Dissemination of Flow Specification Rules — IPv4 (`afi-safi flowspec-ipv4`, SAFI 133): received, selected into a Loc-RIB, re-advertised and shown (`show bgp flowspec`). Not installed in a dataplane, and no local rules are originated. |
+| RFC 8956 | Dissemination of Flow Specification Rules for IPv6 — `afi-safi flowspec-ipv6` (`show bgp flowspec ipv6`), as for IPv4. |
+| RFC 9117 | Revised Validation Procedure for BGP Flow Specifications — a flow specification is re-advertised only when valid: it has a destination prefix and was originated within the AS, or by the originator of the best unicast route to that destination. `neighbor … flowspec validation false` turns the check off for a neighbor. Validity is not computed again when the unicast routes change, and the more-specific-route check is not made. |
 | RFC 9552 | Distribution of Link-State and Traffic Engineering Information Using BGP (BGP-LS) — the IS-IS topology, exported to BGP-LS peers. Reported to a BMP monitoring station under `bmp target … afi-safi link-state` (RFC 7854, RFC 9069). |
 | RFC 8571 | BGP-LS Advertisement of IGP Traffic Engineering Performance Metric Extensions — the delay and loss TLVs (1114–1120), Anomalous bit included. |
 | RFC 9294 | BGP-LS Advertisement of Application-Specific Link Attributes (TLV 1122). |
