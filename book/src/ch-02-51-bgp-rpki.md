@@ -75,13 +75,16 @@ state, in the default instance and in every VRF.
 - **IPv4 unicast and IPv6 unicast routes received from a neighbor**, eBGP
   and iBGP alike, of the default instance and of every `router bgp vrf`.
   All of them are validated against the one list of VRPs the router has.
+- **IPv4 unicast and IPv6 unicast routes the router originates itself**
+  — a `network`, a redistributed route — of the default instance and of
+  every `router bgp vrf` (RFC 8481 section 4). Such a route has no
+  AS_PATH: its origin AS is the router's own. See
+  [The routes the router originates](#the-routes-the-router-originates).
 - A route of any other address family (VPN, EVPN, labeled-unicast,
   flowspec, …) is `not-found`.
-- A route the router originates itself (`network`, redistribution) is
-  `not-found`.
-- A route imported into a VRF from VPNv4 or VPNv6 was not received from
-  a neighbor there, and is `not-found` in that VRF. Validation happens
-  where the route was learned.
+- A route imported into a VRF from VPNv4 or VPNv6 was neither received
+  from a neighbor there nor originated there, and is `not-found` in that
+  VRF. Validation happens where the route was learned.
 
 The **origin AS** of a route is the last AS of its AS_PATH. For a route
 with an empty AS_PATH, or one that ends in a confederation segment, it
@@ -128,8 +131,10 @@ is `invalid` and that no policy drops is used and advertised like any
 other; `show bgp` marks it with `I`.
 
 In an inbound policy the state is the one just computed for the route.
-In an outbound policy it is the state the route was given when it was
-received. On a neighbor inside a VRF the same policy works the same way.
+In an outbound policy it is the state the route has in the BGP table:
+the one it was given when it was received, or, for a route the router
+originates, when it was originated. On a neighbor inside a VRF the same
+policy works the same way.
 
 ## When the VRPs change
 
@@ -144,6 +149,62 @@ Nothing is asked of the neighbors for this. zebra-rs keeps what every
 neighbor sent, whatever `soft-reconfiguration inbound` says, so **no
 Route Refresh is sent when VRPs change** (RFC 9324). Only the prefixes a
 changed VRP covers are looked at again.
+
+## The routes the router originates
+
+A `network` and a redistributed route have no AS_PATH while they are in
+the router's own table, so their origin AS is the AS of `router bgp` —
+in a VRF, the AS of that VRF's instance. With a VRP for
+`192.0.2.0/24` that names AS 65001:
+
+| The router | Its `network 192.0.2.0/24` is |
+|---|---|
+| in AS 65001 | `valid` |
+| in AS 65002 | `invalid` |
+| in AS 65001, and the network is `192.0.2.128/25` | `invalid`, unless the VRP's `max-length` is 25 or more |
+
+`show bgp` on the router that announces a prefix therefore says whether
+the ROAs let it. An `I` in front of one of the router's own networks
+means that neighbors which drop invalid routes will drop this one: a
+ROA is missing, names another AS, or has too short a max-length.
+
+No inbound policy sees an originated route. The policy that can act on
+its state is a neighbor's **outbound** one:
+
+```
+policy NO-INVALID-OUT {
+  entry 10 {
+    action deny;
+    match {
+      rpki invalid;
+    }
+  }
+  entry 20 {
+    action permit;
+  }
+}
+```
+
+Bound as the outbound policy of a neighbor's address family
+(`afi-safi ipv4 { policy { out NO-INVALID-OUT; } }`), it keeps from that
+neighbor every route that is `invalid` in the BGP table, the router's
+own included. Without such a policy an invalid network is announced
+like any other. A `policy` under `redistribute` is run before the route
+is in BGP's table: it sees `not-found`.
+
+When VRPs change, the originated routes they cover get their new state
+where they are. If an outbound policy of the address family has a
+`match rpki`, each route whose state changed is also run through every
+neighbor's outbound policy again: withdrawn from the neighbor whose
+policy now turns it away, sent to the one whose policy now lets it out
+(a neighbor whose policy lets it out either way may be sent it again,
+unchanged). Without such a policy nothing is sent; the routes whose
+state did not change are not looked at.
+
+The state is the one of the route as it is in the table. What a
+neighbor's settings do to the AS_PATH on the way out — `local-as`,
+`remove-private-as` and the like — is not taken into account (see
+[Not yet](#not-yet)).
 
 ## Caches
 
@@ -809,8 +870,10 @@ whole daemon.
   the state to iBGP neighbors.
 - RFC 8893's rule for outbound policy: the state of the route as it
   will be sent, after `local-as`, `as-override` and the like have
-  changed its origin.
-- Validation of the routes the router originates.
+  changed its origin. An outbound `match rpki` reads the state the
+  route has in the table.
+- Validation of labeled-unicast routes (`afi-safi label-v4`,
+  `label-v6`), received or originated.
 - Validation as a step of best-path selection. A policy that lowers
   `local-preference` for `not-found`, or raises it for `valid`, does
   the same in the open.

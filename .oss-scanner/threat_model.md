@@ -58,7 +58,12 @@ Untrusted:
   session keeps them until Expire; another configured cache, and the
   static configuration, still hold theirs. What a cache says decides the validation
   state (valid / invalid / not-found) of every BGP route, in every VRF,
-  and so what `match rpki` in a policy accepts or drops; each cache
+  and so what `match rpki` in a policy accepts or drops — the routes the
+  router originates itself (`network`, redistribution) included, whose
+  origin is the router's own AS: with an outbound `match rpki invalid`
+  deny, a VRP from a cache that names another AS withdraws the router's
+  own prefix from that neighbor, and taking the VRP away announces it
+  again (`zebra-rs/src/bgp/rpki.rs`, `originated_restated`); each cache
   can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`),
   1,000,000 ASPA records and 4,000,000 Provider ASes in them
   (`MAX_ASPAS`, `MAX_PROVIDER_ASES`), over one answer or a series of

@@ -35,8 +35,8 @@ all three in IESG evaluation. Vendor behaviour was looked up on
 > RFC 6810, 6811 and 8210 are in `rfc/bgp/`, and every PDU length, type
 > code, error code and timer range below is pinned by a test in
 > `crates/rtr-packet`. RFC 8481 and 9324 were added and re-read for PR 3
-> (§1.2, §1.3). RFC 8893 and 8097 are still summarised from memory; add
-> their text and re-read it in the PR that implements them. §7 was
+> (§1.2, §1.3). RFC 8893 and 8097 were added to `rfc/bgp/` and §1.4
+> was corrected against their text in PR 8a (2026-12-09). §7 was
 > written from the three drafts as read on 2026-12-08; their text is in
 > `rfc/bgp/` under the draft's name and revision.
 
@@ -145,8 +145,9 @@ RFC 8481: set the state on **every** route — eBGP, iBGP, locally
 originated (section 4, with the router's own AS as the origin of a route
 that has no AS_PATH) — and **apply no policy by default** (section 5).
 The operator's policy is the only thing that acts on the state. PR 3
-sets it on every received IPv4 / IPv6 unicast route; a locally
-originated route stays `not-found` until PR 8.
+sets it on every received IPv4 / IPv6 unicast route; PR 8a on every
+IPv4 / IPv6 unicast route the router originates (`network`,
+redistribution), with the router's own AS as the origin.
 
 ### 1.3 Change without Route Refresh (RFC 9324)
 
@@ -162,11 +163,26 @@ computed again from the Adj-RIB-In row, which is that route.
 
 ### 1.4 Later pieces
 
-* RFC 8893: an outbound `match` on the state uses the *effective* origin AS
-  as the route will be sent (after `local-as`, `as-override`,
-  `remove-private-as`, prepends).
-* RFC 8097: non-transitive opaque extended community `0x4300`, last octet
-  0 valid / 1 not-found / 2 invalid; iBGP only.
+* RFC 8893 (updates RFC 6811). The *effective origin AS* is the origin
+  AS of the UPDATE as it will be (or would be) sent to the neighbor,
+  after egress configuration and policy: removal of private ASes,
+  confederation handling, migration (RFC 7705: `local-as`), AS_PATH
+  manipulation. Egress policy MUST determine the state from it (§3).
+  The same policy primitives MUST be available "in ingress,
+  redistribution, and egress policies" (§3). SHOULD: a validating
+  policy that can be applied after the non-validating outbound ones
+  (§4); a way to list the announcements not sent to a neighbor because
+  they were invalid, while they are in memory (§4).
+* RFC 8097. Non-transitive opaque extended community, type `0x43`,
+  sub-type `0x00`, five reserved octets (MUST be 0, ignored on receipt),
+  last octet 0 valid / 1 not-found / 2 invalid. When configured, SHOULD
+  be attached to UPDATEs to iBGP neighbors; a receiver without a state
+  of its own SHOULD derive one from it. SHOULD NOT send more than one;
+  of several received, MUST keep the numerically greatest; a value above
+  2 MUST be discarded with a log (as RFC 7606's attribute discard). By
+  default MUST be dropped from an eBGP neighbor without processing and
+  SHOULD NOT be sent to one; it SHOULD be possible to configure either
+  (two ASes under one administration).
 
 ## 2. Decisions (confirmed 2026-12-06)
 
@@ -1172,16 +1188,141 @@ bytes, enforce the fixed length of each type, and never panic on input.
   `unreachable default`, the link-local source address, the announced
   VRF deletion).
 
-### PR 8 — optional follow-ups
-* RFC 8893: outbound `match rpki` on the effective origin AS, with a
-  targeted soft-out when VRPs change.
-* RFC 8097: decode and display the community (`ovs:valid` …); a
-  per-neighbor send knob for iBGP (must join `UpdateGroupSig`); an option
-  to take the state from an iBGP peer's community. Low priority: NLNOG
-  advises against signalling the state over iBGP because every state
-  change becomes an iBGP update.
-* Validation of locally originated routes for display.
-* Labeled-unicast.
+### PR 8 — optional follow-ups, in four PRs
+
+The go-ahead for PR 8 was given on 2026-12-09. Splitting it in four,
+smallest first and one at a time, is my decision; it was not asked.
+
+* **PR 8a — validation of the routes the router originates — built.**
+  RFC 8481 §4. Below.
+* **PR 8b — RFC 8893.** Outbound `match rpki` on the effective origin
+  AS, with a targeted soft-out when VRPs change. Builds on 8a, whose
+  originated routes are the ones whose origin a `local-as` or
+  `remove-private-as` changes most often.
+* **PR 8d — labeled-unicast.** The received and originated routes of
+  `label-v4` / `label-v6`.
+* **PR 8c — RFC 8097.** Decode and display the community; a
+  per-neighbor send knob for iBGP (must join `UpdateGroupSig`); an
+  option to take the state from an iBGP peer's community. Low priority:
+  NLNOG advises against signalling the state over iBGP because every
+  state change becomes an iBGP update.
+
+**PR 8a as built.**
+
+* **Where the state is set.** A route the router originates has no
+  AS_PATH in its row, and `RpkiView::state` already takes the instance's
+  AS as the origin of an empty one (RFC 6811 §2, RFC 8481 §4). The state
+  is set where the row is built, in every place an IPv4 or IPv6 unicast
+  row of `BgpRibType::Originated` is made: `Bgp::route_add`,
+  `route_add_v6`, `route_redist_inject`, `route_redist_inject_v6`
+  (`bgp/route.rs`), the shard's `handle_originate_v4` for the IPv4 ones
+  at N>1 (`bgp/shard/dispatch.rs`), and in a VRF
+  `self_originated_rib` / `redist_originated_rib` (`bgp/vrf/inst.rs`),
+  against the VRF's AS. The ASPA outcome stays `Unverified`: there is
+  no path to verify.
+* **What is not validated.** A route a VRF imports from VPNv4 / VPNv6
+  has the type `Originated` too, with `vrf_imported`; it is another
+  router's route and stays `not-found`, as before
+  (`rpki::originated_here`). The labeled-unicast originations
+  (`route_add_label_v4` …) are PR 8d. A route a policy under
+  `redistribute` sees is not in BGP yet: that policy is run by the RIB
+  and sees `not-found` (see "Found and not changed").
+* **When the VRPs change.** `rpki::originated_restated(view, table,
+  within)` walks the originated rows of a Loc-RIB — the whole table,
+  or the rows inside the changed prefixes — and returns each whose
+  state is no longer what the VRPs say, with the new state on a copy;
+  the table is left as it is. The only reader of the state of such a
+  row is outbound policy (no inbound policy sees it), so what is done
+  with a changed row depends on whether an outbound policy of the
+  family reads `match rpki` (`rpki_out_policy_in_use`, as for received
+  rows):
+  * none does: the state is set in place (`set_state`, and
+    `RpkiStateV4` so that main's replica follows at N>1;
+    `set_rpki_v6` for IPv6). Same attribute, same `local_id`, nothing
+    to the RIB or to a VRF's export, nothing advertised.
+  * one does: the row is put into the Loc-RIB again with its new state
+    (`LocalRibTable::update` replaces the row of the same `(ident,
+    remote_id)` and keeps its `local_id`) and advertised to, or
+    withdrawn from, each neighbor by its policy. For IPv4 the shard
+    answers with the same best-path delta an origination gives
+    (`BgpShard::originated_delta_v4`, split out of
+    `handle_originate_v4`), which goes with the other deltas through
+    `process_shard_result` at N>1 and through `route_rpki_apply_v4` at
+    N=1 and in a VRF; for IPv6 `route_rpki_originated_v6` updates the
+    table and calls `route_advertise_to_peers_v6`. Nothing the FIB or
+    a VRF's export reads has changed, and neither is sent anything
+    new by the IPv6 path; the IPv4 delta takes the path an
+    origination takes.
+* **Tests.** `bgp/rpki_originated_tests.rs` (on the lab of
+  `bgp/rpki_tests.rs`, at one shard and with a pool): the three states
+  for a `network` and a redistributed route in both families, against
+  the configured AS; nothing without `rpki`; a change of VRPs followed
+  in place (same attribute `Arc`, same `local_id`, nothing to the RIB,
+  nothing queued in the update groups — with a route originated after
+  it as the anchor that the queue is read);
+  an outbound `match rpki invalid` deny on one family withdraws the
+  route of that family and leaves the other advertised, and the route
+  comes back under its `local_id`; a route invalid when originated is
+  not sent to such a neighbor, nor to one whose session comes up
+  later; a `network` and a redistributed route to one prefix both
+  follow; only the rows inside a changed prefix are looked at, and
+  `ChangedAll` looks at all; a received route to the same prefix keeps
+  its own state; a `network` taken out does not come back; `show bgp
+  rpki` and the column list an originated route. In `bgp/rpki.rs` a
+  unit test of the walk (an imported row and a received row with an
+  empty AS_PATH are passed over, `within` restricts, nothing is
+  written, a row already right is not returned). In the VRF lab: a
+  VRF's own `network` and redistributed routes are validated against
+  the VRF's AS and followed in place (nothing exported again), and a
+  CE neighbor's outbound policy follows their state.
+* **Mutants.** 25, one per new line or branch: the state at each place
+  a row is built (seven), the walk (seven: the kind of row, the change
+  test, the state written, `within` and `None`), the choice between in
+  place and again in the shard and for IPv6 (the family asked, always,
+  never, not advertised, not set), main's replica not told, the N=1
+  delta dropped. All 25 are caught; "always put in again" for IPv6
+  survived the first run, until the in-place test read the update
+  groups' queue.
+* **BDD.** `bgp_rpki_originated.feature`: z1 originates seven networks
+  and one redistributed static route and validates them against its
+  own static VRPs; z2 and z3 have no `rpki`. The states in `show bgp`,
+  the detail, the JSON and `show bgp rpki`; without a policy every
+  route goes out; with `match rpki invalid` deny as the outbound
+  policy to z2 the invalid ones are kept from z2 and still sent to z3;
+  a VRP removed sends the route to z2, a VRP for another AS withdraws
+  it, a VRP for z1's own AS (and a longer max-length) makes it valid;
+  the Route Refresh counters of z2 and z3 stay at 0; `delete rpki`
+  makes every route `not-found` and sends it. Ten scenarios, all pass,
+  with the six other RPKI features (86 scenarios). On the build of main
+  before this PR the five that read the state of an originated route
+  fail; the topology, its teardown, the advertising without a policy,
+  the Route Refresh counters and `delete rpki` pass.
+* **Found and not changed.**
+  * A `policy` under `redistribute` is run by the RIB before the route
+    reaches BGP, so `match rpki` there always sees `not-found`. RFC 8893
+    §3 asks for the same primitives in redistribution policy as in
+    ingress and egress; for a redistributed route the state is known
+    only once it is in BGP. Left for PR 8b, where the order of policy
+    and validation is looked at anyway.
+  * A change of the router's AS (`router bgp` AS) does not re-evaluate
+    the originated rows, as it does not re-evaluate the received ones.
+  * A route redistributed into a VRF is not sent to a VRF neighbor
+    whose session is already up: `redist_inject_v4` / `_v6` export it
+    but do not call `advertise_network_to_ce_*` as a `network` does,
+    and the withdraw does not either. With or without `rpki`; seen
+    while writing the VRF test, not traced further. With PR 8a, where
+    an outbound policy reads `match rpki` and a VRP change puts such a
+    route in again, it takes the path of a best-path delta and is then
+    sent to the neighbors whose policy lets it out.
+  * In a VRF the IPv4 route put in again goes through the reduction a
+    received route's delta goes through (`reduce_bestpath_v4_nht_fib`):
+    it is exported to the VPN table again with the same content, and
+    the RIB is sent the FIB step again (for an originated row, the
+    removal of a BGP route to the prefix, which `route_add` sends too).
+    A probe saw two exports and two RIB messages for two such routes. A
+    received route whose state changes under such a policy has been
+    treated the same way since PR 3. Only where an outbound policy of
+    the family has `match rpki`.
 
 ### PR 9 — ASPA (§7), in four PRs
 
