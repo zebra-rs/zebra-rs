@@ -9,7 +9,7 @@
 //! the MCP 2026-07-28 stateless revision over the child's stdio: one
 //! `tools/call` line out, one response line back, no handshake.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -95,7 +95,7 @@ impl Fleet {
     /// go through `sudo -n` — non-interactive, so a misconfigured sudo
     /// fails fast instead of hanging the call on a password prompt.
     fn command(&self, netns: &str) -> Result<Command> {
-        let exe = std::env::current_exe().context("cannot resolve own executable path")?;
+        let exe = own_path(std::env::current_exe().context("cannot resolve own executable path")?);
 
         let mut argv: Vec<std::ffi::OsString> = Vec::new();
         if !is_root() {
@@ -210,6 +210,17 @@ fn extract_tool_text(response: &Value, router: &str) -> Result<String> {
     Ok(text.to_string())
 }
 
+/// The path to start this program again from. The server outlives
+/// rebuilds and package upgrades; once its binary is replaced on disk,
+/// /proc names the running one "PATH (deleted)", a path that does not
+/// exist. The program now at PATH is what a new child runs.
+fn own_path(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(path) => PathBuf::from(path),
+        None => exe,
+    }
+}
+
 fn is_root() -> bool {
     // SAFETY: geteuid is always safe to call.
     unsafe { libc_geteuid() == 0 }
@@ -227,6 +238,18 @@ unsafe fn libc_geteuid() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_path_drops_the_deleted_mark() {
+        assert_eq!(
+            own_path(PathBuf::from("/repo/target/debug/vtyctl (deleted)")),
+            PathBuf::from("/repo/target/debug/vtyctl")
+        );
+        assert_eq!(
+            own_path(PathBuf::from("/usr/bin/vtyctl")),
+            PathBuf::from("/usr/bin/vtyctl")
+        );
+    }
 
     #[test]
     fn roster_parses_names_in_order() {
