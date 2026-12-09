@@ -226,7 +226,8 @@ same burst. Configure it only against a neighbour known to
 re-originate faster than this router should follow, and keep it
 short: any window longer than the neighbours' `initial-wait` can
 drop the version a neighbour builds right after an adjacency comes
-up.
+up, and one longer than their `secondary-wait` (200 ms by default)
+the version that follows it in a burst.
 
 ## LSP generation throttle — lsp-gen-interval
 
@@ -247,16 +248,27 @@ during the burst.
 | YANG leaf | Default | Range | Units |
 |---|---|---|---|
 | `/router/isis/lsp-gen-interval/initial-wait` | 50 | 1..120000 | milliseconds |
-| `/router/isis/lsp-gen-interval/secondary-wait` | 5000 | 1..120000 | milliseconds |
+| `/router/isis/lsp-gen-interval/secondary-wait` | 200 | 1..120000 | milliseconds |
 | `/router/isis/lsp-gen-interval/maximum-wait` | 5000 | 1..120000 | milliseconds |
 
-The IOS-XR-matching default (50 / 5000 / 5000) collapses the
-geometric ramp — secondary and maximum are equal, so after the
-initial 50 ms response the throttle jumps straight to 5 s spacing
-and stays there for the duration of the burst. This reflects the
-operational reality that self-LSP origination is expensive (every
-regen causes a network-wide reflood and peer-side SPF) and operators
-generally prefer conservative spacing once a burst is in progress.
+The defaults are IOS XR's, and the same as those of `spf-interval`.
+The first change after a quiet spell is in an LSP 50 ms later. A
+change that comes after that LSP, while the burst lasts, waits
+200 ms, the next one 400 ms, and so on up to five seconds. A burst
+ends when no LSP was built for twice the maximum wait, ten seconds.
+Everything that waits on the router's own LSP follows these waits:
+its neighbours' routes through it, and its own routes after an
+adjacency is lost, since the router's SPF reads its own LSP too.
+
+Releases up to v26.12.2 had a secondary wait of 5000 ms, the default
+of classic IOS: every LSP of a burst after the first waited five
+seconds. A router that is to keep that spacing is configured with it:
+
+```
+router isis
+  lsp-gen-interval
+    secondary-wait 5000
+```
 
 The internal machinery follows the same shape as the SPF throttle:
 `Isis::lsp_gen_timer: Levels<Option<Timer>>`,
@@ -409,7 +421,7 @@ qualifiers can be added later if a deployment needs them.
 | spf-interval secondary-wait | 200 ms | instance |
 | spf-interval maximum-wait | 5000 ms | instance |
 | lsp-gen-interval initial-wait | 50 ms | instance |
-| lsp-gen-interval secondary-wait | 5000 ms | instance |
+| lsp-gen-interval secondary-wait | 200 ms | instance |
 | lsp-gen-interval maximum-wait | 5000 ms | instance |
 | LSP flooding delay | 33 ms | fixed |
 | LSP re-send interval, LAN | 1 s | fixed |

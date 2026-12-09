@@ -345,7 +345,8 @@ L1 *> 10.255.0.2/32 [115/40] via 10.0.2.2, i2, 00:00:00
 
 The new route follows the new LSP, and an LSP that was built a moment
 ago is built again after the wait of
-[`lsp-gen-interval`](ch-07-01-isis-timers.md), five seconds by default.
+[`lsp-gen-interval`](ch-07-01-isis-timers.md): 200 ms by default, and
+twice as long for each further LSP of a burst, up to five seconds.
 
 On a point-to-point link the Hello says which levels the circuit runs.
 `r1` sends one with the change, and `r2` ends its level-1 adjacency
