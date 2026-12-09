@@ -69,7 +69,7 @@ fn ip_reach(net: IpNet) -> LsPrefixDescriptor {
 /// Empty when the source TLV had no translatable attributes.
 type Object = (BgpLsNlri, BgpLsAttr);
 
-/// Build the Link Attribute TLVs (RFC 9552 §4.2, RFC 8571) for one IS-IS
+/// Build the Link Attribute TLVs (RFC 9552 §5.3.2, RFC 8571) for one IS-IS
 /// adjacency: IGP metric (1095, the base TLV-22 metric), and — when the entry
 /// carries the corresponding sub-TLVs — admin-group (1088), extended
 /// admin-group (1173), TE default metric (1092), and the RFC 8571 performance
@@ -84,7 +84,7 @@ type Object = (BgpLsNlri, BgpLsAttr);
 /// IGP advertised, anomalies and all.
 fn link_attr(e: &IsisTlvExtIsReachEntry) -> BgpLsAttr {
     let mut attr = BgpLsAttr::new();
-    // IGP metric is a 3-octet value in BGP-LS (RFC 9552 §4.2; 1, 2, or 3
+    // IGP metric is a 3-octet value in BGP-LS (RFC 9552 §5.3.2.4; 1, 2, or 3
     // octets are allowed — IS-IS wide metrics use 3).
     attr.push(BGPLS_ATTR_IGP_METRIC, e.metric.to_be_bytes()[1..].to_vec());
     if let Some(ag) = e.admin_group() {
@@ -251,7 +251,7 @@ fn push_te_performance(attr: &mut BgpLsAttr, e: &IsisTlvExtIsReachEntry) {
     }
 }
 
-/// Build the Prefix Attribute TLVs (RFC 9552 §4.3): the Prefix Metric
+/// Build the Prefix Attribute TLVs (RFC 9552 §5.3.3): the Prefix Metric
 /// (1155), a 4-octet value carrying the IS-IS reachability metric.
 fn prefix_attr(metric: u32) -> BgpLsAttr {
     let mut attr = BgpLsAttr::new();

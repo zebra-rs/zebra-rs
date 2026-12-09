@@ -1250,8 +1250,8 @@ pub(crate) fn srpolicy_attr_emit(
 }
 
 /// Serialize an `MpReachAttr::LinkState { nhop, updates }` as a complete
-/// `MP_REACH_NLRI` path attribute (RFC 9552 §3.4): AFI 16388, SAFI 71, the
-/// next-hop (4 or 16 octets), a zero SNPA count, then the Link-State NLRIs.
+/// `MP_REACH_NLRI` path attribute (RFC 9552 §5.2): AFI 16388, SAFI 71, the
+/// next-hop (4 or 16 octets, §5.5), a zero SNPA count, then the Link-State NLRIs.
 pub(crate) fn linkstate_attr_emit(nhop: &IpAddr, updates: &[BgpLsNlri], buf: &mut BytesMut) {
     let mut value = BytesMut::new();
     value.put_u16(u16::from(Afi::LinkState));
