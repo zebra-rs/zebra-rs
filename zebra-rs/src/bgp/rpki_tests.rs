@@ -1395,3 +1395,6 @@ mod egress;
 
 #[path = "rpki_state_community_tests.rs"]
 mod state_community;
+
+#[path = "rpki_labeled_tests.rs"]
+mod labeled;

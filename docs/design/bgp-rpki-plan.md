@@ -1198,8 +1198,8 @@ smallest first and one at a time, is my decision; it was not asked.
   RFC 8481 §4. Below.
 * **PR 8b — RFC 8893 — built.** Outbound `match rpki` on the effective
   origin AS, with a targeted soft-out when VRPs change. Below.
-* **PR 8d — labeled-unicast.** The received and originated routes of
-  `label-v4` / `label-v6`.
+* **PR 8d — labeled-unicast — built.** The received and originated
+  routes of `label-v4` / `label-v6`. Below.
 * **PR 8c — RFC 8097.** Decode and display the community; a
   per-neighbor send knob for iBGP (must join `UpdateGroupSig`); an
   option to take the state from an iBGP peer's community. Low priority:
@@ -1585,6 +1585,63 @@ smallest first and one at a time, is my decision; it was not asked.
   its config (7 steps). Two BDD mutants, each staged and run: z3 keeping
   an eBGP neighbor's community fails the z3 negative step; z1 sending
   to every neighbor fails the z4 negative and the "stops sending" step.
+
+**PR 8d as built.**
+
+* **Received routes.** `route_labelv4_update` / `route_labelv6_update`
+  give the route its state before inbound policy
+  (`route::labeled_validity`: `rpki::received_origin`, with the
+  community's state when the neighbor has `rpki
+  accept-state-community`), pass it to the family's inbound policy, and
+  write it on the Adj-RIB-In and the Loc-RIB rows. The family is main's
+  at every shard count, so there is no shard half.
+* **Not verified against ASPA records.** aspa-verification §5: "The
+  procedures MUST NOT be applied to other address families by default"
+  than IPv4 and IPv6 unicast. The outcome stays `Unverified`.
+* **Originated routes.** `Bgp::route_add_label_v4` / `_v6` and
+  `route_redist_inject_labelv4` / `_v6` set the state where the row is
+  built, against the router's AS (RFC 8481 §4), as 8a does for unicast.
+* **Outbound policy.** `LabeledAfi::apply_policy_out` takes the row's
+  state; the best-path and the AddPath branches of
+  `route_advertise_labeled` pass it (the session-up dumps already did).
+* **A change of VRPs.** `route_rpki_changed` calls
+  `route_rpki_restate_labeled::<LabeledV4>` / `<LabeledV6>` with the
+  changed prefixes of the family, at every shard count and in a VRF
+  (whose labeled tables are empty). It is the IPv6 unicast walk over the
+  labeled tables, generic through three new `LabeledAfi` hooks
+  (`adj_in`, `loc_rib`, `receive_again`): `rpki::revalidate` on each
+  neighbor's Adj-RIB-In rows; a row whose state changed is received
+  again through `route_labelv*_update` where a policy of the family can
+  tell (the neighbor's inbound one, or any outbound one) and the session
+  is up, and has its state set in place (`rpki::set_state`, now
+  `pub(super)`) otherwise; `rpki::originated_restated` on the Loc-RIB,
+  put in again and advertised where an outbound policy of the family
+  reads the state, set in place otherwise.
+* **Show.** `show bgp labeled-unicast` has the code column, the moved
+  title and `rpki_validation_state` in JSON under `rpki_shown`.
+* **Not done** (my decision, stated in the PR): RFC 8893's effective
+  origin and `send-state-community` stay with IPv4 and IPv6 unicast;
+  `show bgp rpki <state>` lists unicast routes only. A labeled family has
+  no update group, so either would be a change of the labeled advertise
+  path of its own.
+* **Tests.** `bgp/rpki_labeled_tests.rs` on the lab of
+  `bgp/rpki_tests.rs` (N=1 and a pool, both families): the three states
+  on receipt, on the Adj-RIB-In and the Loc-RIB rows, advertised without
+  a policy and not verified against ASPA records; a change of VRPs runs
+  the labeled inbound policy again (in, out, in), not the unicast one,
+  with no Route Refresh; set in place where no policy of the family
+  reads it (the Adj-RIB-Out row not sent again); the labeled outbound
+  policy follows a change, and the session-up dump reads the state; an
+  AddPath neighbor; originated routes (`network` and redistributed) on
+  creation and after a change, again and in place; a row of a neighbor
+  that is down only restated; the community's state with `rpki
+  accept-state-community`; `show bgp labeled-unicast`, text and JSON.
+  **Mutants:** 32, all caught.
+* **BDD** `bgp_rpki_labeled.feature`: z1 originates three prefixes of
+  each labeled family; z2 validates them against static VRPs, with
+  DROP-INVALID in from z1 and out to z3, and originates one of each
+  family itself; the VRPs turn every state over, and both policies
+  follow, with no Route Refresh. 6/6 on this build. The control on the 8c-3 build fails 3 scenarios (no code in the labeled table, the invalid originated route sent to z3, the VRP change not followed). A BDD mutant whose labeled inbound policy is not given the state fails the z2 "kept out" step and the "taken out after the change" step.
 
 ### PR 9 — ASPA (§7), in four PRs
 

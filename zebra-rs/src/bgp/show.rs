@@ -893,6 +893,9 @@ struct LabeledRouteJson {
     label: Option<u32>,
     #[serde(flatten)]
     attrs: CommonRouteAttrs,
+    /// As [`BgpRouteJson::rpki_validation_state`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpki_validation_state: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -1159,13 +1162,15 @@ where
 
 /// `show bgp labeled-unicast` — render the IPv4 and IPv6
 /// Labeled-Unicast (SAFI 4) Loc-RIBs. Same columns as `show bgp`
-/// plus a Label column carrying the per-prefix MPLS label. JSON output
-/// is not yet defined (mirrors `show_bgp_evpn`); returns an empty array.
+/// plus a Label column carrying the per-prefix MPLS label, and the
+/// origin validation code in front while `rpki` is in use
+/// ([`BgpShowView::rpki_shown`]).
 fn show_bgp_labeled(
     bgp: &Bgp,
     _args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
+    let rpki = bgp.rpki_shown();
     if json {
         let mut routes: Vec<LabeledRouteJson> = Vec::new();
         for (key, value) in bgp.shard.v4lu.0.iter() {
@@ -1175,6 +1180,7 @@ fn show_bgp_labeled(
                     prefix: key.to_string(),
                     label: rib.label.as_ref().map(|l| l.label),
                     attrs: common_route_attrs(rib),
+                    rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
                 });
             }
         }
@@ -1185,6 +1191,7 @@ fn show_bgp_labeled(
                     prefix: key.to_string(),
                     label: rib.label.as_ref().map(|l| l.label),
                     attrs: common_route_attrs(rib),
+                    rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
                 });
             }
         }
@@ -1193,30 +1200,35 @@ fn show_bgp_labeled(
     }
 
     let mut buf = String::new();
-    buf.push_str(SHOW_BGP_HEADER);
+    push_bgp_header(&mut buf, rpki);
 
     writeln!(buf, "IPv4 Labeled Unicast:")?;
     for (key, value) in bgp.shard.v4lu.0.iter() {
         for rib in value.iter() {
-            show_labeled_row(&mut buf, &key.to_string(), rib)?;
+            show_labeled_row(&mut buf, &key.to_string(), rib, rpki)?;
         }
     }
     writeln!(buf, "IPv6 Labeled Unicast:")?;
     for (key, value) in bgp.shard.v6lu.0.iter() {
         for rib in value.iter() {
-            show_labeled_row(&mut buf, &key.to_string(), rib)?;
+            show_labeled_row(&mut buf, &key.to_string(), rib, rpki)?;
         }
     }
     Ok(buf)
 }
 
 /// One labeled-unicast row: the unicast columns from `show bgp` plus
-/// the per-prefix label (or `-` when absent).
+/// the per-prefix label (or `-` when absent), after the validation code
+/// with `rpki`, as [`write_bgp_route_line`].
 fn show_labeled_row(
     buf: &mut String,
     prefix: &str,
     rib: &BgpRib,
+    rpki: bool,
 ) -> std::result::Result<(), std::fmt::Error> {
+    if rpki {
+        buf.push(rib.rpki.origin.code());
+    }
     let stale = if rib.stale { "S" } else { " " };
     let valid = "*";
     let best = path_marker(rib);

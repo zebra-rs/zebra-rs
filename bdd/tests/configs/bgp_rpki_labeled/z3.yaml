@@ -1,0 +1,23 @@
+# z3 has no `rpki` and no policy: it shows what z2 sends it.
+router:
+  bgp:
+    global:
+      as: 65003
+      router-id: 192.168.0.3
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: label-v4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: label-v6
+        enabled: true
+      enabled: true
+      remote-as: 65002

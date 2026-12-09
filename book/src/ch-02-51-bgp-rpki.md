@@ -80,8 +80,15 @@ state, in the default instance and in every VRF.
   every `router bgp vrf` (RFC 8481 section 4). Such a route has no
   AS_PATH: its origin AS is the router's own. See
   [The routes the router originates](#the-routes-the-router-originates).
-- A route of any other address family (VPN, EVPN, labeled-unicast,
-  flowspec, …) is `not-found`.
+- **Labeled-unicast routes** (`afi-safi label-v4`, `label-v6`), received
+  from a neighbor or originated (a `network` under the family, a
+  redistributed route), in the default instance. The policy that reads
+  their state is the `policy in` or `out` of that family, and a change
+  of VRPs is followed as for unicast. Their AS_PATH is not verified
+  against ASPA records (see [Which routes are
+  verified](#which-routes-are-verified)).
+- A route of any other address family (VPN, EVPN, flowspec, …) is
+  `not-found`.
 - A route imported into a VRF from VPNv4 or VPNv6 was neither received
   from a neighbor there nor originated there, and is `not-found` in that
   VRF. Validation happens where the route was learned.
@@ -931,7 +938,8 @@ not match (`origin AS differs`, `longer than max-length`,
 
 While `rpki` is configured the route tables — `show bgp`,
 `show bgp ipv4`, `show bgp ipv6`, `longer-prefix`, a neighbor's
-`received-routes` — have the state in front of each route:
+`received-routes`, `show bgp labeled-unicast` — have the state in front
+of each route:
 
 ```
 RPKI validation codes: V valid, I invalid, N Not found
@@ -1011,8 +1019,10 @@ whole daemon.
   `action deny` does it in the open.
 - AS_PATH verification of a neighbor without an `otc-local-role`, and a
   setting for a neighbor whose relationship differs by prefix.
-- Validation of labeled-unicast routes (`afi-safi label-v4`,
-  `label-v6`), received or originated.
+- For labeled-unicast routes: the state as the neighbor gets it
+  ([RFC 8893](#the-state-as-the-neighbor-gets-it)), the community
+  `send-state-community` sends, and `show bgp rpki <state>`, which
+  lists unicast routes.
 - Validation as a step of best-path selection. A policy that lowers
   `local-preference` for `not-found`, or raises it for `valid`, does
   the same in the open.

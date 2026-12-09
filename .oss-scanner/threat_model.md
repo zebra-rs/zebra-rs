@@ -63,7 +63,11 @@ Untrusted:
   origin is the router's own AS: with an outbound `match rpki invalid`
   deny, a VRP from a cache that names another AS withdraws the router's
   own prefix from that neighbor, and taking the VRP away announces it
-  again (`zebra-rs/src/bgp/rpki.rs`, `originated_restated`). Toward a
+  again (`zebra-rs/src/bgp/rpki.rs`, `originated_restated`). The
+  labeled-unicast routes, received and originated, are validated the
+  same way, and a change of the VRPs runs them through the policies of
+  their family again from the Adj-RIB-In (`labeled_validity`,
+  `route_rpki_restate_labeled` in `zebra-rs/src/bgp/route.rs`). Toward a
   neighbor whose `local-as … replace-as`, `remove-private-as` or
   `as-override` sends a route with another origin AS, the outbound
   `match rpki` reads the state of that origin (RFC 8893,

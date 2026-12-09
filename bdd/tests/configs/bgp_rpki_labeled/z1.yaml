@@ -1,0 +1,40 @@
+# z1 originates three labeled-unicast prefixes of each family in AS
+# 65001, and has no `rpki`: z2 validates them. Each session carries one
+# family: IPv4 unicast is turned off on both.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: label-v4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: label-v6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: label-v4
+      network:
+      - prefix: 10.1.0.0/24
+      - prefix: 10.2.0.0/24
+      - prefix: 10.3.0.0/24
+    - name: label-v6
+      network:
+      - prefix: 2001:db8:1::/48
+      - prefix: 2001:db8:2::/48
+      - prefix: 2001:db8:3::/48

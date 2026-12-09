@@ -402,9 +402,10 @@ policy RPKI-IN {
 }
 ```
 
-IPv4 and IPv6 unicast routes are validated: those received from a BGP
-neighbor, and those the router originates itself (`network`,
-redistribution), whose origin is the router's own AS. Every other route
+IPv4 and IPv6 unicast routes, and labeled-unicast routes (`label-v4`,
+`label-v6`), are validated: those received from a BGP neighbor, and
+those the router originates itself (`network`, redistribution), whose
+origin is the router's own AS. Every other route
 BGP has is `not-found`: a route of another address family, a route a VRF
 imports, and what a table-map is given. `match rpki not-found` therefore holds for them and the other two never do. Without `rpki` in
 the configuration every route is `not-found`.
