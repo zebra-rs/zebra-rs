@@ -2184,6 +2184,9 @@ impl Isis {
                 *top.spf_timer.get_mut(&level) = None;
                 top.spf_throttle.get_mut(&level).mark_run();
                 let Some(input) = build_spf_input(&mut top, level) else {
+                    // No LSP of our own at this level: the level reaches
+                    // nothing, and what its last run left is given up.
+                    super::rib::apply_spf_without_root(&mut top, level);
                     return;
                 };
                 *top.spf_inflight.get_mut(&level) = true;

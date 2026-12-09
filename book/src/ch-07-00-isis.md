@@ -409,3 +409,88 @@ BDD coverage: `isis_circuit_level_leave` — level 1 is taken off a
 point-to-point circuit and off a LAN circuit and put back, by one
 router and by both, with a hold time of 60 seconds; a neighbour on a
 point-to-point link hears of an `is-type`.
+
+## Routes: one for a prefix both levels reach
+
+A router that runs both levels computes its routes twice, once from
+the LSPs of each level, and `show isis route` lists the two results. A
+prefix can be in both: every prefix of a neighbour at both levels is.
+
+One of the two routes is used, and it is not the cheaper one. `r1` and
+`r2` have two point-to-point links: `i1` runs level 2 only at metric
+10, `i2` both levels at metric 30. Level 1 reaches `r2`'s loopback over
+`i2` at 40, level 2 over `i1` at 20:
+
+```
+r1> show isis route
+...
+IS-IS L1 IPv4 routing table:
+
+ Prefix             Metric  Interface  Nexthop          Label(s)
+ ---------------------------------------------------------------
+ 10.0.2.0/24        60      i2         10.0.2.2         -
+ 10.255.0.2/32      40      i2         10.0.2.2         -
+...
+IS-IS L2 IPv4 routing table:
+
+ Prefix             Metric  Interface  Nexthop          Label(s)
+ ---------------------------------------------------------------
+ 10.0.1.0/24        20      i1         10.0.1.2         -
+ 10.0.2.0/24        40      i1         10.0.1.2         -
+ 10.255.0.2/32      20      i1         10.0.1.2         -
+```
+
+The level-1 route is the one in use:
+
+```
+r1> show ip route
+...
+L1 *> 10.255.0.2/32 [115/40] via 10.0.2.2, i2, 00:00:01
+```
+
+Cost is the last thing compared. The order, best first:
+
+1. A route of the internal metric type, then one of the external type.
+   Only an old-style prefix can be of the external type, see
+   [Metric Style](ch-07-14-isis-metric-style.md).
+2. A level-1 route, then a level-2 route, then a level-2 route to a
+   prefix that came down, then a level-1 route to a prefix that came
+   down from level 2.
+3. The lower cost. Routes equal in all three are used together.
+
+A prefix came down when a router that runs both levels took it from
+level 2 into its level-1 LSP, where it carries the up/down bit.
+zebra-rs sets the bit on no prefix: it reads the one other routers set,
+for IPv4 in level-1 LSPs and for IPv6 at both levels. The order is the
+one of RFC 5302 section 3.2 and RFC 5308 section 5, and it decides
+between two routers of one level that advertise a prefix as it does
+between the levels.
+
+A level-2 route that changes under a level-1 route changes nothing in
+the routing table. When level 1 loses the prefix the level-2 route is
+used, and the level-1 route again when level 1 has one again. `r1`
+leaves level 1:
+
+```
+set router isis is-type level-2-only
+```
+
+```
+L2 *> 10.255.0.2/32 [115/20] via 10.0.1.2, i1, 00:00:08
+```
+
+A router that leaves a level has no route of that level from then on,
+and `show isis route` lists the other level alone.
+
+Releases up to v26.12.2 sent the routing table each level's routes as
+the level computed them. The route in use was the one of the level that
+had changed last, and a level that lost a prefix took the route away
+although the other level still had one: there was no route until that
+other level's route changed. A router that left a level kept that
+level's routes.
+
+BDD coverage: `isis_level_preference` — two routers at both levels
+with a level-1 route at twice the cost of the level-2 route: the
+level-1 route is in use, stays in use when the level-2 route changes,
+gives way to the level-2 route when `is-type` takes level 1 away, and
+is back with level 1. IPv4 and IPv6.

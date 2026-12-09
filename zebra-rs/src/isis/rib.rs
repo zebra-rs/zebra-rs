@@ -84,6 +84,12 @@ pub trait IsisRibFamily: Sized + 'static {
         false
     }
 
+    /// Whether a reach entry read from an LSP of `level` says the prefix
+    /// came down from level 2 into level 1 (the up/down bit). A route to
+    /// such a prefix is no loop-free way back up, and it loses to every
+    /// route that did not come down.
+    fn entry_down(level: Level, e: &Self::Entry) -> bool;
+
     /// Whether the family's prefixes are old-style ones under
     /// `metric-style narrow`. Such a prefix's own metric counts toward
     /// MaxPathMetric as a link's does. IPv6 has no old-style TLV: its
@@ -181,6 +187,13 @@ impl IsisRibFamily for V4 {
 
     fn entry_external(e: &ReachV4) -> bool {
         e.external
+    }
+
+    /// RFC 5302: the bit is set on a prefix a level-1-2 router took from
+    /// level 2 into its level-1 LSP (section 2), is never set in a level-2
+    /// LSP (section 3.1), and is ignored there on receipt (section 3.3).
+    fn entry_down(level: Level, e: &ReachV4) -> bool {
+        level == Level::L1 && e.flags.distribution()
     }
 
     fn resolve_sid(
@@ -289,6 +302,12 @@ impl IsisRibFamily for V6 {
         e.metric
     }
 
+    /// RFC 5308 section 5 has a place for a prefix that came down at
+    /// either level, so the bit is read at both.
+    fn entry_down(_level: Level, e: &IsisTlvIpv6ReachEntry) -> bool {
+        e.flags.dist_up()
+    }
+
     fn resolve_sid(
         _top: &IsisTop,
         _level: &Level,
@@ -370,6 +389,11 @@ pub struct SpfRoute<F: IsisRibFamily> {
     /// section 3.2), so this is the first thing two routes to a prefix
     /// are compared on.
     pub external: bool,
+    /// The prefix came down from level 2 into level 1: the up/down bit of
+    /// the entry it was taken from, as [`IsisRibFamily::entry_down`] reads
+    /// it. Such a route is the last one taken among routes of its metric
+    /// type, see [`SpfRoute::preference`].
+    pub down: bool,
     pub nhops: BTreeMap<F::Addr, SpfNexthop<F>>,
     pub sid: Option<u32>,
     pub prefix_sid: Option<(SidLabelValue, LabelConfig)>,
@@ -401,6 +425,7 @@ impl<F: IsisRibFamily> Clone for SpfRoute<F> {
         Self {
             metric: self.metric,
             external: self.external,
+            down: self.down,
             nhops: self.nhops.clone(),
             sid: self.sid,
             prefix_sid: self.prefix_sid.clone(),
@@ -416,6 +441,7 @@ impl<F: IsisRibFamily> std::fmt::Debug for SpfRoute<F> {
         f.debug_struct("SpfRoute")
             .field("metric", &self.metric)
             .field("external", &self.external)
+            .field("down", &self.down)
             .field("nhops", &self.nhops)
             .field("sid", &self.sid)
             .field("prefix_sid", &self.prefix_sid)
@@ -430,12 +456,36 @@ impl<F: IsisRibFamily> PartialEq for SpfRoute<F> {
     fn eq(&self, other: &Self) -> bool {
         self.metric == other.metric
             && self.external == other.external
+            && self.down == other.down
             && self.nhops == other.nhops
             && self.sid == other.sid
             && self.prefix_sid == other.prefix_sid
             && self.no_php == other.no_php
             && self.dest_vertex == other.dest_vertex
             && self.backup_as_primary == other.backup_as_primary
+    }
+}
+
+impl<F: IsisRibFamily> SpfRoute<F> {
+    /// Where this route of `level` stands among the routes to its prefix.
+    /// The lower value is the route to use; two routes of one value are
+    /// used together.
+    ///
+    /// Cost is compared last. A route of the internal metric type comes
+    /// before one of the external type, and then it is where the prefix
+    /// was learned that counts: at level 1, at level 2, at level 2 after
+    /// it came down there, at level 1 after it came down from level 2.
+    /// That is the list of RFC 5302 section 3.2 for IPv4, where a level-2
+    /// route never counts as one that came down, and the list of RFC 5308
+    /// section 5 for IPv6, where no route is of the external type.
+    pub(super) fn preference(&self, level: Level) -> (bool, u8, u32) {
+        let class = match (level, self.down) {
+            (Level::L1, false) => 0,
+            (Level::L2, false) => 1,
+            (Level::L2, true) => 2,
+            (Level::L1, true) => 3,
+        };
+        (self.external, class, self.metric)
     }
 }
 
@@ -738,6 +788,67 @@ pub fn diff_apply_flex_algo(
                 rib_client.send(msg).unwrap();
             }
         }
+    }
+}
+
+/// The route in use for a prefix, of the routes the two levels have to
+/// it: the one [`SpfRoute::preference`] puts first. A route with no
+/// nexthop is no route. The two levels never tie, since the class of a
+/// route names its level, so the route in use is one level's route as it
+/// is and never one made of both.
+fn route_in_use<'a, F: IsisRibFamily>(
+    l1: Option<&'a SpfRoute<F>>,
+    l2: Option<&'a SpfRoute<F>>,
+) -> Option<(Level, &'a SpfRoute<F>)> {
+    let l1 = l1.filter(|route| !route.nhops.is_empty());
+    let l2 = l2.filter(|route| !route.nhops.is_empty());
+    match (l1, l2) {
+        (Some(l1), Some(l2)) if l2.preference(Level::L2) < l1.preference(Level::L1) => {
+            Some((Level::L2, l2))
+        }
+        (Some(l1), _) => Some((Level::L1, l1)),
+        (None, l2) => l2.map(|l2| (Level::L2, l2)),
+    }
+}
+
+/// Tell the RIB what a new table of `level` changes in the routes in use.
+///
+/// The RIB holds one IS-IS route for a prefix, and both levels can have a
+/// route to it. The one the RIB is given is the one [`route_in_use`]
+/// names, so a change in a level's table is sent only where it changes
+/// that route. A level-2 route that changes under a level-1 route sends
+/// nothing. A level that loses a prefix the other level still reaches
+/// sends the other level's route, where it used to send a withdrawal
+/// that took the only route away.
+///
+/// `tables` is what the two levels had before and `next` what `level`
+/// has now: the other level's table is the same before and after.
+fn publish_routes<F: IsisRibFamily>(
+    rib_client: &crate::rib::client::RibClient,
+    tables: &Levels<PrefixMap<F::Prefix, SpfRoute<F>>>,
+    level: Level,
+    next: &PrefixMap<F::Prefix, SpfRoute<F>>,
+) {
+    let diff = spf::table_diff(tables.get(&level).iter(), next.iter());
+    let changed = (diff.only_curr.iter().map(|(prefix, _)| *prefix))
+        .chain(diff.different.iter().map(|(prefix, _, _)| *prefix))
+        .chain(diff.only_next.iter().map(|(prefix, _)| *prefix));
+    for prefix in changed {
+        let (l1, l2) = (tables.l1.get(&prefix), tables.l2.get(&prefix));
+        let was = route_in_use(l1, l2);
+        let now = match level {
+            Level::L1 => route_in_use(next.get(&prefix), l2),
+            Level::L2 => route_in_use(l1, next.get(&prefix)),
+        };
+        if was == now {
+            continue;
+        }
+        let msg = match (was, now) {
+            (_, Some((of, route))) => F::rib_add(prefix, make_rib_entry::<F>(route, of)),
+            (Some((of, route)), None) => F::rib_del(prefix, make_rib_entry::<F>(route, of)),
+            (None, None) => continue,
+        };
+        rib_client.send(msg).unwrap();
     }
 }
 
@@ -1088,6 +1199,7 @@ fn build_rib_from_spf<F: IsisRibFamily>(
                 let route = SpfRoute::<F> {
                     metric: vertex_metric + F::entry_metric(entry),
                     external: F::entry_external(entry),
+                    down: F::entry_down(level, entry),
                     nhops: spf_nhops.clone(),
                     sid,
                     prefix_sid,
@@ -1101,11 +1213,10 @@ fn build_rib_from_spf<F: IsisRibFamily>(
 
                 let tprefix = F::trunc_prefix(prefix);
                 if let Some(curr) = rib.get_mut(&tprefix) {
-                    // A route of the internal metric type is the better
-                    // one whatever the two cost; between two of a type,
-                    // the cheaper.
-                    let (curr_rank, rank) =
-                        ((curr.external, curr.metric), (route.external, route.metric));
+                    // Two routers of this level advertise the prefix: the
+                    // route to use is the one `preference` puts first,
+                    // and cost decides only between two of a kind.
+                    let (curr_rank, rank) = (curr.preference(level), route.preference(level));
                     if curr_rank > rank {
                         *curr = route;
                     } else if curr_rank == rank {
@@ -1240,17 +1351,16 @@ fn publish_native_routes(
     // stays the delete baseline so withdrawn prefixes still get
     // `only_curr` deletes.
 
-    // Update IPv4 RIB
+    // Update IPv4 RIB. `top.rib` stays each level's own table, and the
+    // RIB is given the one route the two tables come to for a prefix.
     if top.config.distribute.rib {
-        let diff = spf::table_diff(top.rib.get(&level).iter(), rib.iter());
-        diff_apply(top.rib_client, &diff, level);
+        publish_routes::<V4>(top.rib_client, top.rib, level, &rib);
     }
     *top.rib.get_mut(&level) = rib;
 
     // Update IPv6 RIB
     if top.config.distribute.rib {
-        let diff = spf::table_diff(top.rib_v6.get(&level).iter(), rib_v6.iter());
-        diff_apply::<V6>(top.rib_client, &diff, level);
+        publish_routes::<V6>(top.rib_client, top.rib_v6, level, &rib_v6);
         // Mirror SID node protection: pre-install a high-distance seg6
         // H.Encaps floating backup to the Mirror SID for each protected
         // locator, so best-path promotes it when the failed egress's
@@ -1954,6 +2064,51 @@ fn register_mpls_protections(top: &IsisTop) {
         .send(crate::rib::Message::EgressMplsProtectSet { protections });
 }
 
+/// What an SPF run of `level` comes to when the level has no root: this
+/// router has no LSP of its own there, as after `is-type` took the level
+/// away. Nothing is reachable at that level, so all that its last run
+/// left (routes, labels, the routes of each algorithm) is given up, the
+/// way a run that reaches nothing gives it up.
+///
+/// The results stayed before. With one route chosen from the two levels
+/// that is no longer a matter of a stale table in `show isis route`: a
+/// level-1 route left behind would be the route in use for good, in
+/// place of the level-2 route the router has now.
+///
+/// A level with no result has nothing to give up, and nothing is done:
+/// that is every run of a level the router was never in. No SPF was
+/// computed either way, so what `show isis spf` says of the level's last
+/// run stays.
+pub(super) fn apply_spf_without_root(top: &mut IsisTop, level: Level) {
+    if top.spf_result.get(&level).is_none() {
+        return;
+    }
+    let ran = (*top.spf_duration.get(&level), *top.spf_last.get(&level));
+    let output = SpfOutput {
+        level,
+        microloop_revision: top.microloop.revision(level),
+        self_lsp_generation: top.microloop.self_lsp_generation(level),
+        source: 0,
+        adjacency_sids: BTreeMap::new(),
+        spf_result: BTreeMap::new(),
+        tilfa_result: BTreeMap::new(),
+        tilfa_stats: None,
+        mt2: None,
+        flex_algos: Vec::new(),
+        duration: Duration::ZERO,
+        last: Instant::now(),
+    };
+    apply_spf_result(top, output);
+    (
+        *top.spf_duration.get_mut(&level),
+        *top.spf_last.get_mut(&level),
+    ) = ran;
+    *top.spf_result.get_mut(&level) = None;
+    *top.tilfa_result.get_mut(&level) = None;
+    *top.mt2_graph.get_mut(&level) = None;
+    *top.mt2_spf_result.get_mut(&level) = None;
+}
+
 pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
     let SpfOutput {
         level,
@@ -2287,6 +2442,7 @@ fn build_rib6_from_flex_algo(
             no_php: false,
             dest_vertex: Some(*node),
             external: false,
+            down: false,
             backup_as_primary: top.config.fast_reroute_backup_as_primary,
         };
 
@@ -2516,6 +2672,7 @@ fn build_rib_from_flex_algo(
                 no_php: false,
                 dest_vertex: Some(*node),
                 external: false,
+                down: false,
                 backup_as_primary: top.config.fast_reroute_backup_as_primary,
             };
 
@@ -2875,6 +3032,7 @@ mod tests {
             no_php: false,
             dest_vertex: None,
             external: false,
+            down: false,
             backup_as_primary: false,
         }
     }
@@ -3126,6 +3284,7 @@ mod tests {
             no_php: false,
             dest_vertex: None,
             external: false,
+            down: false,
             backup_as_primary: false,
         };
         let entry = make_rib_entry(&route, Level::L2);
@@ -3291,6 +3450,7 @@ mod tests {
             no_php: false,
             dest_vertex: None,
             external: false,
+            down: false,
             backup_as_primary: false,
         };
         let entry = make_rib_entry(&route, Level::L2);
@@ -3343,6 +3503,7 @@ mod tests {
             no_php: false,
             dest_vertex: None,
             external: false,
+            down: false,
             backup_as_primary: true,
         };
         let entry = make_rib_entry(&route, Level::L2);
@@ -3435,6 +3596,7 @@ mod tests {
             no_php: false,
             dest_vertex: None,
             external: false,
+            down: false,
             backup_as_primary: false,
         };
         let entry = make_rib_entry::<V6>(&route, Level::L1);
@@ -3475,6 +3637,7 @@ mod tests {
                 no_php: false,
                 dest_vertex: None,
                 external: false,
+                down: false,
                 backup_as_primary: false,
             }
         }
@@ -3555,6 +3718,7 @@ mod tests {
             no_php: false,
             dest_vertex: None,
             external: false,
+            down: false,
             backup_as_primary: false,
         };
         assert_eq!(
@@ -4109,5 +4273,707 @@ mod two_way_tests {
             let mut isis = domain(ours, &links, theirs);
             assert_eq!(routes_v6(&mut isis, &v6, false), expected, "{ours}");
         }
+    }
+}
+
+#[cfg(test)]
+mod level_preference_tests {
+    //! One route for a prefix both levels reach: the order of RFC 5302
+    //! section 3.2 and RFC 5308 section 5, what the RIB is sent when one
+    //! level's table changes, and a level that has no root.
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use isis_packet::prefix::{Ipv4ControlInfo, Ipv6ControlInfo};
+    use tokio::sync::mpsc;
+
+    use super::metric_style_tests::{domain, neighbours, wide_neighbours};
+    use super::*;
+    use crate::isis::config::MetricStyle;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::lsdb::rebuild_reach_v4;
+    use crate::rib::client::{ProtoId, RibClient, RibInbound};
+    use crate::spf::SpfOpt;
+
+    const P: &str = "10.255.0.2/32";
+    const P6: &str = "2001:db8::2/128";
+
+    fn sys(n: u8) -> IsisSysId {
+        IsisSysId {
+            id: [0, 0, 0, 0, 0, n],
+        }
+    }
+
+    /// A route at `metric` out of interface `ifindex`.
+    fn route(metric: u32, ifindex: u32) -> SpfRoute<V4> {
+        let nhop = SpfNexthop::<V4> {
+            ifindex,
+            adjacency: true,
+            sys_id: None,
+            backup: None,
+        };
+        SpfRoute::<V4> {
+            metric,
+            external: false,
+            down: false,
+            nhops: BTreeMap::from([(format!("10.0.{ifindex}.2").parse().unwrap(), nhop)]),
+            sid: None,
+            prefix_sid: None,
+            no_php: false,
+            dest_vertex: None,
+            backup_as_primary: false,
+        }
+    }
+
+    fn route6(metric: u32, ifindex: u32) -> SpfRoute<V6> {
+        let nhop = SpfNexthop::<V6> {
+            ifindex,
+            adjacency: true,
+            sys_id: None,
+            backup: None,
+        };
+        SpfRoute::<V6> {
+            metric,
+            external: false,
+            down: false,
+            nhops: BTreeMap::from([(format!("fe80::{ifindex}").parse().unwrap(), nhop)]),
+            sid: None,
+            prefix_sid: None,
+            no_php: false,
+            dest_vertex: None,
+            backup_as_primary: false,
+        }
+    }
+
+    fn table(routes: &[(&str, SpfRoute<V4>)]) -> PrefixMap<Ipv4Net, SpfRoute<V4>> {
+        let mut table = PrefixMap::new();
+        for (prefix, route) in routes {
+            table.insert(prefix.parse().unwrap(), route.clone());
+        }
+        table
+    }
+
+    /// One route update as the RIB is sent it: installed or withdrawn,
+    /// the prefix, the level the route is of, its metric.
+    type Sent = (bool, String, RibSubType, u32);
+
+    fn add(prefix: &str, level: Level, metric: u32) -> Sent {
+        (true, prefix.to_string(), level_subtype(level), metric)
+    }
+
+    fn del(prefix: &str, level: Level, metric: u32) -> Sent {
+        (false, prefix.to_string(), level_subtype(level), metric)
+    }
+
+    fn sent(rx: &mut mpsc::UnboundedReceiver<RibInbound>) -> Vec<Sent> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|envelope| match envelope.msg {
+                rib::Message::Ipv4Add { prefix, rib } => {
+                    Some((true, prefix.to_string(), rib.rsubtype, rib.metric))
+                }
+                rib::Message::Ipv4Del { prefix, rib } => {
+                    Some((false, prefix.to_string(), rib.rsubtype, rib.metric))
+                }
+                rib::Message::Ipv6Add { prefix, rib } => {
+                    Some((true, prefix.to_string(), rib.rsubtype, rib.metric))
+                }
+                rib::Message::Ipv6Del { prefix, rib } => {
+                    Some((false, prefix.to_string(), rib.rsubtype, rib.metric))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the RIB is sent when `level`'s table becomes `next`, the two
+    /// levels having had `l1` and `l2`.
+    fn published(
+        l1: &[(&str, SpfRoute<V4>)],
+        l2: &[(&str, SpfRoute<V4>)],
+        level: Level,
+        next: &[(&str, SpfRoute<V4>)],
+    ) -> Vec<Sent> {
+        let tables = Levels {
+            l1: table(l1),
+            l2: table(l2),
+        };
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = RibClient::new(tx, ProtoId::from_raw(1));
+        publish_routes::<V4>(&client, &tables, level, &table(next));
+        sent(&mut rx)
+    }
+
+    /// The classes of RFC 5302 section 3.2, best first, each at a lower
+    /// cost than the one before it: the cost changes nothing. The two
+    /// level-2 classes that came down are RFC 5308's.
+    #[test]
+    fn where_a_prefix_was_learned_counts_before_what_it_costs() {
+        let class = |level, external, down, metric| {
+            let mut route = route(metric, 1);
+            route.external = external;
+            route.down = down;
+            route.preference(level)
+        };
+        let best_first = [
+            class(Level::L1, false, false, 800),
+            class(Level::L2, false, false, 700),
+            class(Level::L2, false, true, 600),
+            class(Level::L1, false, true, 500),
+            class(Level::L1, true, false, 400),
+            class(Level::L2, true, false, 300),
+            class(Level::L2, true, true, 200),
+            class(Level::L1, true, true, 100),
+        ];
+        for pair in best_first.windows(2) {
+            assert!(pair[0] < pair[1], "{:?} before {:?}", pair[0], pair[1]);
+        }
+        // Between two of a class, the cheaper.
+        assert!(class(Level::L2, false, false, 10) < class(Level::L2, false, false, 11));
+        assert_eq!(
+            class(Level::L1, true, true, 10),
+            class(Level::L1, true, true, 10)
+        );
+    }
+
+    #[test]
+    fn the_level_1_route_is_the_one_in_use_at_any_cost() {
+        let (l1, l2) = (route(40, 2), route(20, 1));
+        assert_eq!(route_in_use(Some(&l1), Some(&l2)), Some((Level::L1, &l1)));
+        assert_eq!(route_in_use(Some(&l1), None), Some((Level::L1, &l1)));
+        assert_eq!(route_in_use(None, Some(&l2)), Some((Level::L2, &l2)));
+        assert_eq!(route_in_use::<V4>(None, None), None);
+    }
+
+    /// A prefix another router took from level 2 into level 1 is no way
+    /// back up: the level-2 route is used while there is one.
+    #[test]
+    fn a_level_1_route_that_came_down_loses_to_the_level_2_route() {
+        let mut l1 = route(10, 2);
+        l1.down = true;
+        let l2 = route(200, 1);
+        assert_eq!(route_in_use(Some(&l1), Some(&l2)), Some((Level::L2, &l2)));
+        assert_eq!(route_in_use(Some(&l1), None), Some((Level::L1, &l1)));
+    }
+
+    #[test]
+    fn an_external_metric_loses_to_the_other_levels_internal_one() {
+        let mut l1 = route(70, 2);
+        l1.external = true;
+        let l2 = route(200, 1);
+        assert_eq!(route_in_use(Some(&l1), Some(&l2)), Some((Level::L2, &l2)));
+        // Both external: level 1 again.
+        let mut l2 = l2;
+        l2.external = true;
+        assert_eq!(route_in_use(Some(&l1), Some(&l2)), Some((Level::L1, &l1)));
+    }
+
+    #[test]
+    fn a_route_with_no_nexthop_is_no_route() {
+        let mut l1 = route(40, 2);
+        l1.nhops.clear();
+        let l2 = route(20, 1);
+        assert_eq!(route_in_use(Some(&l1), Some(&l2)), Some((Level::L2, &l2)));
+        assert_eq!(route_in_use(Some(&l1), None), None);
+        let mut l2 = l2;
+        l2.nhops.clear();
+        assert_eq!(route_in_use(Some(&l1), Some(&l2)), None);
+    }
+
+    /// The defect: each level sent its own changes, and the RIB keeps one
+    /// IS-IS route for a prefix. A level-2 route that changed replaced the
+    /// level-1 route, and a level-2 route that went took it away.
+    #[test]
+    fn level_2_changes_nothing_under_a_level_1_route() {
+        let l1 = [(P, route(40, 2))];
+        let l2 = [(P, route(20, 1))];
+        // Its route changes.
+        assert_eq!(published(&l1, &l2, Level::L2, &[(P, route(25, 1))]), vec![]);
+        // Its route goes.
+        assert_eq!(published(&l1, &l2, Level::L2, &[]), vec![]);
+        // Its route comes.
+        assert_eq!(published(&l1, &[], Level::L2, &l2), vec![]);
+    }
+
+    /// The other half: level 1 loses the prefix, and its withdrawal took
+    /// away the route level 2 still had. The level-2 route is sent in its
+    /// place.
+    #[test]
+    fn a_level_that_loses_a_prefix_hands_the_route_to_the_other() {
+        let l1 = [(P, route(40, 2))];
+        let l2 = [(P, route(20, 1))];
+        assert_eq!(
+            published(&l1, &l2, Level::L1, &[]),
+            vec![add(P, Level::L2, 20)]
+        );
+        // The same for a route left with no nexthop.
+        let mut unusable = route(40, 2);
+        unusable.nhops.clear();
+        assert_eq!(
+            published(&l1, &l2, Level::L1, &[(P, unusable)]),
+            vec![add(P, Level::L2, 20)]
+        );
+    }
+
+    /// The bit is all that changes in the level-1 route: it is the route
+    /// in use no longer.
+    #[test]
+    fn a_level_1_route_found_to_have_come_down_hands_over() {
+        let l1 = [(P, route(40, 2))];
+        let l2 = [(P, route(20, 1))];
+        let mut came_down = route(40, 2);
+        came_down.down = true;
+        assert_eq!(
+            published(&l1, &l2, Level::L1, &[(P, came_down.clone())]),
+            vec![add(P, Level::L2, 20)]
+        );
+        // And back.
+        assert_eq!(
+            published(&[(P, came_down)], &l2, Level::L1, &l1),
+            vec![add(P, Level::L1, 40)]
+        );
+    }
+
+    #[test]
+    fn the_route_is_withdrawn_when_neither_level_has_one() {
+        let l1 = [(P, route(40, 2))];
+        assert_eq!(
+            published(&l1, &[], Level::L1, &[]),
+            vec![del(P, Level::L1, 40)]
+        );
+        let l2 = [(P, route(20, 1))];
+        assert_eq!(
+            published(&[], &l2, Level::L2, &[]),
+            vec![del(P, Level::L2, 20)]
+        );
+        // A route that never had a nexthop was never sent.
+        let mut unusable = route(40, 2);
+        unusable.nhops.clear();
+        assert_eq!(published(&[(P, unusable)], &[], Level::L1, &[]), vec![]);
+    }
+
+    #[test]
+    fn a_level_1_route_takes_over_from_the_level_2_route() {
+        let l1 = [(P, route(40, 2))];
+        let l2 = [(P, route(20, 1))];
+        assert_eq!(
+            published(&[], &l2, Level::L1, &l1),
+            vec![add(P, Level::L1, 40)]
+        );
+    }
+
+    #[test]
+    fn the_route_in_use_is_sent_again_when_it_changes() {
+        let l1 = [(P, route(40, 2))];
+        let l2 = [(P, route(20, 1))];
+        assert_eq!(
+            published(&l1, &l2, Level::L1, &[(P, route(50, 2))]),
+            vec![add(P, Level::L1, 50)]
+        );
+        assert_eq!(
+            published(&[], &l2, Level::L2, &[(P, route(25, 1))]),
+            vec![add(P, Level::L2, 25)]
+        );
+        // And not when it is the same.
+        assert_eq!(published(&l1, &l2, Level::L1, &l1), vec![]);
+    }
+
+    #[test]
+    fn a_prefix_one_level_reaches_is_sent_as_before() {
+        let other = "10.255.0.3/32";
+        assert_eq!(
+            published(&[], &[], Level::L2, &[(P, route(20, 1))]),
+            vec![add(P, Level::L2, 20)]
+        );
+        assert_eq!(
+            published(
+                &[(P, route(40, 2)), (other, route(30, 2))],
+                &[],
+                Level::L1,
+                &[(other, route(35, 2))]
+            ),
+            vec![del(P, Level::L1, 40), add(other, Level::L1, 35)]
+        );
+    }
+
+    #[test]
+    fn ipv6_routes_are_chosen_the_same_way() {
+        let prefix: Ipv6Net = P6.parse().unwrap();
+        let mut tables = Levels {
+            l1: PrefixMap::new(),
+            l2: PrefixMap::new(),
+        };
+        tables.l1.insert(prefix, route6(40, 2));
+        tables.l2.insert(prefix, route6(20, 1));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = RibClient::new(tx, ProtoId::from_raw(1));
+
+        let mut changed = PrefixMap::new();
+        changed.insert(prefix, route6(25, 1));
+        publish_routes::<V6>(&client, &tables, Level::L2, &changed);
+        assert_eq!(sent(&mut rx), vec![]);
+
+        publish_routes::<V6>(&client, &tables, Level::L1, &PrefixMap::new());
+        assert_eq!(sent(&mut rx), vec![add(P6, Level::L2, 20)]);
+    }
+
+    /// The up/down bit as each family reads it: IPv4 at level 1 alone
+    /// (RFC 5302 section 3.3 has it ignored in a level-2 LSP), IPv6 at
+    /// both levels (RFC 5308 section 5 ranks a level-2 prefix that came
+    /// down).
+    #[test]
+    fn the_bit_is_read_where_the_family_has_a_place_for_it() {
+        let v4 = |down| {
+            ReachV4::from(IsisTlvExtIpReachEntry {
+                metric: 10,
+                flags: Ipv4ControlInfo::new().with_distribution(down),
+                prefix: "192.0.2.0/24".parse().unwrap(),
+                subs: Vec::new(),
+            })
+        };
+        assert!(V4::entry_down(Level::L1, &v4(true)));
+        assert!(!V4::entry_down(Level::L1, &v4(false)));
+        assert!(!V4::entry_down(Level::L2, &v4(true)));
+
+        let v6 = |down| IsisTlvIpv6ReachEntry {
+            metric: 10,
+            flags: Ipv6ControlInfo::new().with_dist_up(down),
+            prefix: "2001:db8::/64".parse().unwrap(),
+            subs: Vec::new(),
+        };
+        assert!(V6::entry_down(Level::L1, &v6(true)));
+        assert!(V6::entry_down(Level::L2, &v6(true)));
+        assert!(!V6::entry_down(Level::L1, &v6(false)));
+        assert!(!V6::entry_down(Level::L2, &v6(false)));
+    }
+
+    /// A TLV 135 entry, with the up/down bit as `down`.
+    fn wide_prefix(prefix: &str, metric: u32, down: bool) -> IsisTlv {
+        IsisTlv::ExtIpReach(IsisTlvExtIpReach {
+            entries: vec![IsisTlvExtIpReachEntry {
+                metric,
+                flags: Ipv4ControlInfo::new().with_distribution(down),
+                prefix: prefix.parse().unwrap(),
+                subs: Vec::new(),
+            }],
+        })
+    }
+
+    /// The domain `domain` builds is one of level 2. This is the same one
+    /// at level 1.
+    fn at_level_1(mut isis: Isis) -> Isis {
+        let lsdb = &mut isis.lsdb;
+        std::mem::swap(&mut lsdb.l1, &mut lsdb.l2);
+        for link in isis.links.map.values_mut() {
+            let adj = &mut link.state.adj;
+            std::mem::swap(&mut adj.l1, &mut adj.l2);
+            let nbrs = &mut link.state.nbrs;
+            std::mem::swap(&mut nbrs.l1, &mut nbrs.l2);
+        }
+        rebuild_reach_v4(&mut isis.top(), Level::L1);
+        rebuild_reach_v4(&mut isis.top(), Level::L2);
+        isis
+    }
+
+    /// The IPv4 routes of `level`: prefix to (metric, came down, the
+    /// interfaces it leaves through).
+    fn routes(isis: &mut Isis, level: Level) -> BTreeMap<String, (u32, bool, Vec<u32>)> {
+        let mut top = isis.top();
+        let (graph, source, _) = graph(&mut top, level);
+        let source = source.expect("our router");
+        let tree = crate::spf::spf(&graph, source, &SpfOpt::full_path());
+        let rib = build_rib_from_spf::<V4>(
+            &mut top,
+            level,
+            source,
+            &tree,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        rib.iter()
+            .map(|(prefix, route)| {
+                let ifindexes = route.nhops.values().map(|nhop| nhop.ifindex).collect();
+                (prefix.to_string(), (route.metric, route.down, ifindexes))
+            })
+            .collect()
+    }
+
+    /// Router 8 (interface 7) has the prefix at 100, router 9 (interface
+    /// 6) at 1 with the up/down bit: it took the prefix from level 2.
+    fn two_origins(came_down_alone: bool) -> Vec<(u8, Vec<IsisTlv>)> {
+        let mut eight = vec![wide_neighbours(&[(0, 10)])];
+        if !came_down_alone {
+            eight.push(wide_prefix("192.0.2.0/24", 100, false));
+        }
+        let nine = vec![
+            wide_neighbours(&[(0, 10)]),
+            wide_prefix("192.0.2.0/24", 1, true),
+        ];
+        vec![(8, eight), (9, nine)]
+    }
+
+    const LINKS: [(u32, u8, u8); 2] = [(7, 8, 10), (6, 9, 10)];
+
+    /// Inside level 1 as between the levels: the route to a prefix that
+    /// came down is used only when there is no other.
+    #[tokio::test]
+    async fn at_level_1_a_prefix_that_came_down_loses_at_any_cost() {
+        let mut isis = at_level_1(domain(MetricStyle::Wide, &LINKS, two_origins(false)));
+        assert_eq!(
+            routes(&mut isis, Level::L1),
+            BTreeMap::from([("192.0.2.0/24".to_string(), (110, false, vec![7]))])
+        );
+
+        let mut isis = at_level_1(domain(MetricStyle::Wide, &LINKS, two_origins(true)));
+        assert_eq!(
+            routes(&mut isis, Level::L1),
+            BTreeMap::from([("192.0.2.0/24".to_string(), (11, true, vec![6]))])
+        );
+    }
+
+    /// The old-style TLVs carry the bit too.
+    #[tokio::test]
+    async fn at_level_1_an_old_style_prefix_that_came_down_loses_as_well() {
+        let old_style = |prefix: &str, metric: u8, down: bool| {
+            let mut entry = IsisTlvIpReachEntry::new(prefix.parse().unwrap(), metric);
+            entry.down = down;
+            IsisTlv::IpIntReach(IsisTlvIpIntReach {
+                entries: vec![entry],
+            })
+        };
+        let lsps = vec![
+            (
+                8,
+                vec![neighbours(&[(0, 10)]), old_style("192.0.2.0/24", 50, false)],
+            ),
+            (
+                9,
+                vec![neighbours(&[(0, 10)]), old_style("192.0.2.0/24", 1, true)],
+            ),
+        ];
+        let mut isis = at_level_1(domain(MetricStyle::Narrow, &LINKS, lsps));
+        assert_eq!(
+            routes(&mut isis, Level::L1),
+            BTreeMap::from([("192.0.2.0/24".to_string(), (60, false, vec![7]))])
+        );
+    }
+
+    /// RFC 5302 section 3.3: the bit says nothing in a level-2 LSP. The
+    /// cheaper route is used, and it is no route that came down.
+    #[tokio::test]
+    async fn at_level_2_the_bit_of_an_ipv4_prefix_is_ignored() {
+        let mut isis = domain(MetricStyle::Wide, &LINKS, two_origins(false));
+        assert_eq!(
+            routes(&mut isis, Level::L2),
+            BTreeMap::from([("192.0.2.0/24".to_string(), (11, false, vec![6]))])
+        );
+    }
+
+    /// RFC 5308 section 5: a level-2 prefix that came down is behind one
+    /// that did not.
+    #[tokio::test]
+    async fn at_level_2_an_ipv6_prefix_that_came_down_loses_at_any_cost() {
+        let mut isis = domain(
+            MetricStyle::Wide,
+            &LINKS,
+            vec![
+                (8, vec![wide_neighbours(&[(0, 10)])]),
+                (9, vec![wide_neighbours(&[(0, 10)])]),
+            ],
+        );
+        let entry = |metric, down| IsisTlvIpv6ReachEntry {
+            metric,
+            flags: Ipv6ControlInfo::new().with_dist_up(down),
+            prefix: "2001:db8::/64".parse().unwrap(),
+            subs: Vec::new(),
+        };
+        let reach = isis.reach_map_v6.get_mut(&Level::L2);
+        reach.insert(sys(8), vec![entry(100, false)]);
+        reach.insert(sys(9), vec![entry(1, true)]);
+        for (ifindex, link) in isis.links.map.iter_mut() {
+            for nbr in link.state.nbrs.get_mut(&Level::L2).values_mut() {
+                nbr.addr6l.push(format!("fe80::{ifindex}").parse().unwrap());
+            }
+        }
+        let mut top = isis.top();
+        let (graph, source, _) = graph(&mut top, Level::L2);
+        let source = source.expect("our router");
+        let tree = crate::spf::spf(&graph, source, &SpfOpt::full_path());
+        let rib = build_rib_from_spf::<V6>(
+            &mut top,
+            Level::L2,
+            source,
+            &tree,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            false,
+        );
+        let routes: Vec<_> = rib
+            .iter()
+            .map(|(prefix, route)| {
+                let ifindexes: Vec<u32> = route.nhops.values().map(|nhop| nhop.ifindex).collect();
+                (prefix.to_string(), route.metric, route.down, ifindexes)
+            })
+            .collect();
+        assert_eq!(
+            routes,
+            vec![("2001:db8::/64".to_string(), 110, false, vec![7])]
+        );
+    }
+
+    /// The tree of a run that reached one router.
+    fn a_tree() -> BTreeMap<usize, spf::Path> {
+        BTreeMap::from([(1, spf::Path::new(1))])
+    }
+
+    /// An instance with no LSP of its own, the RIB messages it sends, and
+    /// what an earlier run left: `P` at both levels, `10.255.0.3/32` at
+    /// level 1 alone, and `P6` at both.
+    fn left_by_an_earlier_run() -> (Isis, mpsc::UnboundedReceiver<RibInbound>) {
+        let mut isis = fresh_isis();
+        let (tx, rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.rib.l1 = table(&[(P, route(40, 2)), ("10.255.0.3/32", route(30, 2))]);
+        isis.rib.l2 = table(&[(P, route(20, 1))]);
+        isis.rib_v6.l1.insert(P6.parse().unwrap(), route6(40, 2));
+        isis.rib_v6.l2.insert(P6.parse().unwrap(), route6(20, 1));
+        isis.spf_result.l1 = Some(a_tree());
+        isis.spf_result.l2 = Some(a_tree());
+        (isis, rx)
+    }
+
+    /// `is-type level-2-only` purges the router's level-1 LSP, and the
+    /// level-1 SPF that follows has no root. It returned at that point:
+    /// the level-1 table stayed, and with level 1 first its routes would
+    /// be the ones in use for good.
+    #[tokio::test]
+    async fn an_spf_with_no_root_gives_up_what_the_level_had() {
+        let (mut isis, mut rx) = left_by_an_earlier_run();
+        // The trees it left as well, and when it ran: `show isis route`
+        // lists a level that has a tree, `show isis spf` its last run.
+        isis.tilfa_result.l1 = Some(BTreeMap::new());
+        isis.mt2_spf_result.l1 = Some(a_tree());
+        isis.mt2_graph.l1 = Some(spf::Graph::new());
+        let ran = Instant::now();
+        isis.spf_last.l1 = Some(ran);
+        isis.spf_duration.l1 = Some(Duration::from_micros(250));
+        isis.process_msg(Message::SpfCalc(Level::L1));
+
+        assert!(isis.rib.l1.iter().next().is_none());
+        assert!(isis.rib_v6.l1.iter().next().is_none());
+        assert_eq!(isis.rib.l2.iter().count(), 1);
+        assert_eq!(isis.rib_v6.l2.iter().count(), 1);
+        assert!(isis.spf_result.l1.is_none());
+        assert!(isis.tilfa_result.l1.is_none());
+        assert!(isis.mt2_spf_result.l1.is_none());
+        assert!(isis.mt2_graph.l1.is_none());
+        assert_eq!(isis.spf_last.l1, Some(ran));
+        assert_eq!(isis.spf_duration.l1, Some(Duration::from_micros(250)));
+        assert_eq!(
+            sent(&mut rx),
+            vec![
+                add(P, Level::L2, 20),
+                del("10.255.0.3/32", Level::L1, 30),
+                add(P6, Level::L2, 20),
+            ]
+        );
+
+        // Level 2 goes as well: nothing is left.
+        isis.process_msg(Message::SpfCalc(Level::L2));
+        assert!(isis.rib.l2.iter().next().is_none());
+        assert_eq!(
+            sent(&mut rx),
+            vec![del(P, Level::L2, 20), del(P6, Level::L2, 20)]
+        );
+    }
+
+    /// A level-2 router is asked for a level-1 SPF by more than one
+    /// configuration change. It has no root there and never had a result:
+    /// nothing is sent, and `show isis spf` goes on saying the level never
+    /// ran.
+    #[tokio::test]
+    async fn a_level_that_never_ran_has_nothing_to_give_up() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.process_msg(Message::SpfCalc(Level::L1));
+        assert!(rx.try_recv().is_err());
+        assert!(isis.spf_last.l1.is_none());
+        assert!(isis.spf_duration.l1.is_none());
+
+        // And a level that gave its results up is not asked twice.
+        isis.spf_result.l1 = Some(a_tree());
+        isis.process_msg(Message::SpfCalc(Level::L1));
+        assert!(rx.try_recv().is_ok());
+        let _ = sent(&mut rx);
+        isis.process_msg(Message::SpfCalc(Level::L1));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The labels and the routes of an algorithm go with the level's
+    /// routes.
+    #[tokio::test]
+    async fn an_spf_with_no_root_gives_up_labels_and_algorithm_routes() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.config.sr_mpls_enabled = true;
+        let via = route(40, 2);
+        isis.ilm.l1.insert(
+            15000,
+            SpfIlm {
+                nhops: via.nhops.clone(),
+                ilm_type: IlmType::Adjacency(0),
+                no_php: false,
+                fec: None,
+            },
+        );
+        let mut labelled = via.clone();
+        labelled.sid = Some(16128);
+        isis.rib_flex_algo.l1.insert(128, table(&[(P, labelled)]));
+        isis.spf_result.l1 = Some(a_tree());
+
+        isis.process_msg(Message::SpfCalc(Level::L1));
+
+        assert!(isis.ilm.l1.is_empty());
+        assert!(isis.rib_flex_algo.l1.is_empty());
+        let mut gone = Vec::new();
+        while let Ok(envelope) = rx.try_recv() {
+            match envelope.msg {
+                rib::Message::IlmDel { label, .. } => gone.push(format!("label {label}")),
+                rib::Message::FlexAlgoRouteDel { algo, prefix } => {
+                    gone.push(format!("algorithm {algo} {prefix}"))
+                }
+                rib::Message::IlmAdd { .. } | rib::Message::FlexAlgoRouteAdd { .. } => {
+                    panic!("nothing is installed")
+                }
+                _ => {}
+            }
+        }
+        gone.sort();
+        assert_eq!(
+            gone,
+            vec![format!("algorithm 128 {P}"), "label 15000".to_string()]
+        );
+    }
+
+    /// What the RIB is sent comes from both tables, each level's own table
+    /// stays what that level computed: `show isis route` lists both.
+    #[tokio::test]
+    async fn each_level_keeps_its_own_table() {
+        let (mut isis, mut rx) = left_by_an_earlier_run();
+        let p6: Ipv6Net = P6.parse().unwrap();
+        let mut next6 = PrefixMap::new();
+        next6.insert(p6, route6(25, 1));
+        publish_native_routes(
+            &mut isis.top(),
+            Level::L2,
+            table(&[(P, route(25, 1))]),
+            next6,
+        );
+        assert_eq!(sent(&mut rx), vec![]);
+        assert_eq!(isis.rib.l2.get(&P.parse().unwrap()).unwrap().metric, 25);
+        assert_eq!(isis.rib.l1.get(&P.parse().unwrap()).unwrap().metric, 40);
+        assert_eq!(isis.rib_v6.l2.get(&p6).unwrap().metric, 25);
+        assert_eq!(isis.rib_v6.l1.get(&p6).unwrap().metric, 40);
     }
 }
