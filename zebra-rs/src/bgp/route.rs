@@ -12122,11 +12122,13 @@ pub fn route_evpn_update(
             bos: true,
         });
     }
-    // RFC 9251 Type-7/8 Synch: the Flags (and the Type-8 Maximum Response
-    // Time) ride off the route key, so capture them onto the BgpRib path so a
-    // reflected route re-emits them faithfully. The ESI is part of the key,
-    // so it travels in the `EvpnPrefix` rather than here.
+    // RFC 9251 Type-6 SMET and Type-7/8 Synch: the Flags (and the Type-8
+    // Maximum Response Time) ride off the route key, so capture them onto
+    // the BgpRib path so a reflected route re-emits them faithfully. The ESI
+    // of a Synch route is part of the key, so it travels in the `EvpnPrefix`
+    // rather than here.
     match route {
+        EvpnRoute::Smet(s) => rib.smet_flags = s.flags,
         EvpnRoute::IgmpJoinSync(j) => rib.smet_flags = j.flags,
         EvpnRoute::IgmpLeaveSync(l) => {
             rib.smet_flags = l.flags;
