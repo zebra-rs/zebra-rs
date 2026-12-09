@@ -128,8 +128,8 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In of the neighbors of a VRF
   # its Adj-RIB-In are what it sent, whatever policy made of them.
   Scenario: A Statistics Report says how many routes each neighbor of a VRF has sent
     Given the test topology exists
-    Then command "cat /tmp/bgp_bmp_vrf_adj_rib_in.log" in namespace "h1" should eventually contain "conn=1 type=statistics_report peer=10.1.0.2 peer_type=1 as=65001 bgp_id=10.0.1.1 time=set rd=0000fde800000001 stats=7"
-    And command "cat /tmp/bgp_bmp_vrf_adj_rib_in.log" in namespace "h1" should eventually contain "conn=1 type=statistics_report peer=10.1.0.2 peer_type=2 as=65002 bgp_id=10.0.2.1 time=set rd=0000000000000002 stats=7"
+    Then command "cat /tmp/bgp_bmp_vrf_adj_rib_in.log" in namespace "h1" should eventually contain "conn=1 type=statistics_report peer=10.1.0.2 peer_type=1 as=65001 bgp_id=10.0.1.1 time=set rd=0000fde800000001 stats=9"
+    And command "cat /tmp/bgp_bmp_vrf_adj_rib_in.log" in namespace "h1" should eventually contain "conn=1 type=statistics_report peer=10.1.0.2 peer_type=2 as=65002 bgp_id=10.0.2.1 time=set rd=0000000000000002 stats=9"
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_in.log.stats" in namespace "h1" should eventually contain "conn=1 report=10.1.0.2@0000fde800000001 cluster_list_loops=0 as_path_loops=0 originator_id_loops=0 adj_rib_in=3 adj_rib_in_1/1=3 tw_updates=0 tw_prefixes=0"
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_in.log.stats" in namespace "h1" should eventually contain "conn=1 report=10.1.0.2@0000000000000002 cluster_list_loops=0 as_path_loops=0 originator_id_loops=0 adj_rib_in=2 adj_rib_in_1/1=2 tw_updates=0 tw_prefixes=0"
     When I apply command "set router bgp afi-safi ipv4 network 10.12.2.0/24" in namespace "ce2"
