@@ -304,6 +304,16 @@ impl CradleMirror {
     }
 }
 
+/// Whether a local SID's address can stand in as the outer source of our
+/// SRv6 encapsulation: one inside the node's locator, which the IGP
+/// advertises, so that what a router on the way sends back to it (an ICMP
+/// error, "packet too big") arrives. The LIB twin of a uA is not: it is
+/// `block:function` with no node in it, the same on every node
+/// (`SidBehavior::UALib`).
+fn is_encap_source_candidate(sid: &crate::rib::Sid) -> bool {
+    sid.behavior != crate::rib::SidBehavior::UALib
+}
+
 /// Map zebra's `SidBehavior` to cradle's `SRV6_BH_*` (data-plane ABI). The
 /// cradle datapath executes every behavior below; End.B6.Encaps additionally
 /// carries its bound policy as a synthesized SRv6 nexthop (see
@@ -1763,7 +1773,7 @@ impl CradleFib {
         // SID is in the node's locator, so its address is a routable node
         // source; forwarding does not depend on it. Only until an IPv6 EVPN
         // source arrives (`set_vtep_source`), which then takes over.
-        if self.encap_src_set.swap(true, Ordering::Relaxed) {
+        if !is_encap_source_candidate(sid) || self.encap_src_set.swap(true, Ordering::Relaxed) {
             return;
         }
         self.set_srv6_encap_source(IpAddr::V6(sid.addr)).await;
@@ -3474,6 +3484,53 @@ mod tee_rate {
             n as f64 / done.as_secs_f64(),
         );
         assert_eq!(get(&stats.failed) + get(&stats.dropped), 0);
+    }
+}
+
+#[cfg(test)]
+mod encap_source_tests {
+    use super::*;
+    use crate::rib::{Sid, SidAllocationType, SidBehavior, SidContext, SidOwner};
+
+    fn sid(addr: &str, behavior: SidBehavior) -> Sid {
+        Sid {
+            addr: addr.parse().unwrap(),
+            behavior,
+            context: SidContext::None,
+            owner: SidOwner::new("isis", 0),
+            locator: "LOC1".to_string(),
+            allocation_type: SidAllocationType::Dynamic,
+            ifindex: 0,
+            nh6: None,
+            structure: None,
+            table_id: 0,
+            segs: Vec::new(),
+            flavors: 0,
+        }
+    }
+
+    /// The first local SID lends its address as the source of what we
+    /// encapsulate. Whichever is first: IS-IS installs the LIB twin of an
+    /// adjacency SID along with the rest, and that one is no address of
+    /// this node.
+    #[test]
+    fn the_lib_twin_of_an_adjacency_sid_is_no_source() {
+        assert!(is_encap_source_candidate(&sid(
+            "fcbb:bbbb:1::",
+            SidBehavior::UN
+        )));
+        assert!(is_encap_source_candidate(&sid(
+            "fcbb:bbbb:1:e000::",
+            SidBehavior::UA
+        )));
+        assert!(is_encap_source_candidate(&sid(
+            "fcbb:bbbb:1:40::",
+            SidBehavior::EndDT46
+        )));
+        assert!(!is_encap_source_candidate(&sid(
+            "fcbb:bbbb:e000::",
+            SidBehavior::UALib
+        )));
     }
 }
 
