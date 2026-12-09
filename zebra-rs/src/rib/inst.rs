@@ -6033,7 +6033,14 @@ impl Rib {
             }
         }
         for (prefix, entries) in self.table_v6.iter() {
-            if let Some(entry) = entries.iter().find(|e| e.is_fib())
+            // Not a local SID, which is in this table for the show command
+            // (`sid_rib_insert`): the tee sends those as SIDs, from its own
+            // record of them (`CradleFib::replay`). As a route one would
+            // lead out of the seg6 device, which an engine has no port for,
+            // or out of the link of an adjacency SID, in the SID's place.
+            if let Some(entry) = entries
+                .iter()
+                .find(|e| e.is_fib() && !is_seg6local_entry(e))
                 && self
                     .fib_handle
                     .cradle_route_resync_v6(&prefix, entry, 0)
@@ -11032,6 +11039,60 @@ mod sid_device_tests {
         rib.sid_interface_commit().await;
         assert_eq!(told(&mut early), ["sr0"]);
         assert_eq!(told(&mut late), ["rif0", "sr0"]);
+    }
+
+    /// A local SID is in the IPv6 table for `show ipv6 route` to list, and
+    /// it reaches an engine as a SID, from the tee's own record of them
+    /// (`CradleFib::replay`). The walk for an engine which came up passes
+    /// it by: sent as a route it would be one out of the seg6 device, which
+    /// an engine has no port for, or out of the link of an adjacency SID,
+    /// which would take the place of the SID.
+    #[tokio::test]
+    async fn the_walk_for_the_engine_passes_a_local_sid_by() {
+        const ENGINE: &str = "unix:/nonexistent/zebra-rs-test/cradle.sock";
+        let up = || Message::CradleEngineUp {
+            endpoint: ENGINE.to_string(),
+            resync: true,
+        };
+        let mut rib = rib(true);
+        rib.fib_handle.set_cradle(Some(ENGINE));
+        let stats = rib.fib_handle.cradle.as_ref().unwrap().tee_stats();
+        let queued = || stats.queued.load(std::sync::atomic::Ordering::Relaxed);
+
+        // What an engine which comes up is sent when there is no SID.
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        let without = queued() - before;
+
+        let mut decap = sid("fcbb:bbbb:1:40::", SidBehavior::EndDT46);
+        decap.ifindex = SR0;
+        let mut adj = sid("fcbb:bbbb:1:e000::", SidBehavior::UA);
+        adj.ifindex = RIF0;
+        adj.nh6 = Some("2001:db8:12::2".parse().unwrap());
+        rib.sid_rib_insert(&decap);
+        rib.sid_rib_insert(&adj);
+        assert_eq!(rib.table_v6.iter().count(), 2);
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        assert_eq!(queued() - before, without, "nothing for the SIDs");
+
+        // A route to the same prefix is sent, whichever comes first.
+        let prefix: Ipv6Net = "fcbb:bbbb:1:40::/128".parse().unwrap();
+        let mut route = RibEntry::new(RibType::Isis);
+        route.set_valid(true);
+        route.set_selected(true);
+        route.set_fib(true);
+        route.nexthop = Nexthop::Uni(NexthopUni {
+            addr: "fe80::2".parse().unwrap(),
+            ifindex_origin: Some(RIF0),
+            valid: true,
+            ..Default::default()
+        });
+        rib.table_v6.entry(prefix).or_default().push(route);
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        assert!(queued() - before > without, "the route is sent");
     }
 }
 
