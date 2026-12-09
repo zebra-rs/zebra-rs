@@ -2444,17 +2444,19 @@ fn config_te_router_id(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<
     Some(())
 }
 
-fn config_distribute_rib(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
+pub(super) fn config_distribute_rib(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
     let enable = args.boolean()?;
 
     // A distribution-policy change invalidates the publication contract of
     // an active hold. Release under the old policy before flipping it.
     isis.microloop_abort_all();
 
-    if op.is_set() {
-        isis.config.distribute.rib = enable;
-    } else {
-        isis.config.distribute.rib = true;
+    // Not set is the default: distributed.
+    let on = !op.is_set() || enable;
+    if isis.config.distribute.rib != on {
+        isis.config.distribute.rib = on;
+        // The RIB follows at once, not at the next route that changes.
+        super::rib::distribute_rib_changed(&mut isis.top(), on);
     }
 
     Some(())
