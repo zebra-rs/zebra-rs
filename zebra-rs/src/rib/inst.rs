@@ -6068,9 +6068,17 @@ impl Rib {
         // service label is programmed once, at config load, which is exactly
         // when the tee is still connecting — so without this walk the label
         // FIB stays permanently empty for anything installed in that window.
+        //
+        // Not an earlier run's leftover (`ilm_leftover`): that entry holds
+        // the label in the kernel's name and knows of its next hop the
+        // gateway alone, no interface and no outgoing label. An engine
+        // given that would pop where the kernel swaps. One which kept its
+        // state over our restart has what the earlier run sent, whole, and
+        // loses it with the kernel at the leftover sweep; one which starts
+        // empty leaves the label to the kernel.
         let mut ilms = 0usize;
         for (label, entries) in self.ilm.iter() {
-            if let Some(entry) = entries.iter().find(|e| e.selected)
+            if let Some(entry) = entries.iter().find(|e| e.selected && !e.stale)
                 && self.fib_handle.cradle_ilm_resync(*label, entry).await
             {
                 ilms += 1;
@@ -9849,6 +9857,43 @@ mod ilm_leftover_tests {
         // One which began no resync is not told that one ends.
         rib.process_msg(up(false), RT_TABLE_MAIN).await;
         assert_eq!(queued(), before + 2);
+    }
+
+    /// The engine is not told of a leftover: the RIB knows its label and
+    /// its gateway and no more, and an engine which was given that would
+    /// pop where the kernel swaps. The walk for an engine which came up
+    /// passes it by, and names an ILM which is live.
+    #[tokio::test]
+    async fn the_walk_for_the_engine_passes_a_leftover_by() {
+        const ENGINE: &str = "unix:/nonexistent/zebra-rs-test/cradle.sock";
+        let up = || Message::CradleEngineUp {
+            endpoint: ENGINE.to_string(),
+            resync: true,
+        };
+        let mut rib = Rib::new(false).expect("rib");
+        rib.fib_handle.set_cradle(Some(ENGINE));
+        let stats = rib.fib_handle.cradle.as_ref().unwrap().tee_stats();
+        let queued = || stats.queued.load(std::sync::atomic::Ordering::Relaxed);
+
+        // What an engine which comes up is sent when there is no label.
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        let without = queued() - before;
+
+        rib.ilm_leftover(16003, RibType::Isis, Some("10.0.0.2".parse().unwrap()));
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        assert_eq!(queued() - before, without, "nothing for the leftover");
+
+        // One the tee has not seen, as one installed before the tee was
+        // there: that is what the walk is for.
+        let mut entry = live(RibType::Isis, "10.0.0.3");
+        entry.selected = true;
+        rib.ilm.insert(16004, vec![entry]);
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        assert!(queued() - before > without, "the live one is sent");
     }
 
     /// The word that the engine is up and the tee to it follow from the
