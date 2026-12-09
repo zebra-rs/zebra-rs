@@ -19,6 +19,12 @@ Feature: BGP Monitoring Protocol — labeled unicast (RFC 7854, RFC 8277)
   prefix may be in both, and what happens to one says nothing of the
   other.
 
+  `adj-rib-out-post` under a labeled family shows a station what each
+  neighbor is sent of it (RFC 8671), as it does for the unicast families
+  (the feature bgp_bmp_adj_rib_out): the routes with the label and the
+  next hop they go out with, under the neighbor's per-peer header with
+  the O flag. The station keeps them in a table `<neighbor>/out/label`.
+
   The station is tests/scripts/bmp_collector.py on h1, as in @bgp_bmp. It
   writes a line per message to /tmp/bgp_bmp_labeled.log, where a message
   about a labeled route has `family=label-v4` or `family=label-v6` and an
@@ -133,13 +139,31 @@ Feature: BGP Monitoring Protocol — labeled unicast (RFC 7854, RFC 8277)
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/label route=10.3.1.0/24 label=24000 as_path=65002_65003 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/label route=2001:db8:2::/48 label=3 as_path=65002 next_hop=2001:db8:50::2"
     And command "cat /tmp/bgp_bmp_labeled.log" in namespace "h1" should not contain "type=error"
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "label-v4 adj-rib-in-pre, label-v4 adj-rib-in-post, label-v4 loc-rib, label-v6 adj-rib-in-pre, label-v6 adj-rib-in-post, label-v6 loc-rib"
+    # What z2 is sent (RFC 8671): the routes z1 originates, with implicit
+    # null, z1's AS in the path and z1's address as the next hop — what
+    # the Loc-RIB, where the route has no path and no neighbor, does not
+    # say. Nothing z2 sent goes back to it. z2 holds what the station is
+    # told.
+    And show command "show bgp labeled-unicast" in namespace "z2" should eventually contain "10.1.1.0/24        192.168.50.1"
+    And show command "show bgp labeled-unicast" in namespace "z2" should eventually contain "2001:db8:1::/48    2001:db8:50::1"
+    And command "cat /tmp/bgp_bmp_labeled.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=zero view=out family=label-v4 announce=10.1.1.0/24 label=3 as_path=65001 next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_labeled.log" in namespace "h1" should eventually contain "peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=zero view=out eor=label-v4"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/label routes=1 eor=label-v4 prefixes=10.1.1.0/24"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/label route=10.1.1.0/24 label=3 as_path=65001 next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=2001:db8:50::2/out/label routes=1 eor=label-v6 prefixes=2001:db8:1::/48"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=2001:db8:50::2/out/label route=2001:db8:1::/48 label=3 as_path=65001 next_hop=2001:db8:50::1"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "label-v4 adj-rib-in-pre, label-v4 adj-rib-in-post, label-v4 loc-rib, label-v4 adj-rib-out-post, label-v6 adj-rib-in-pre, label-v6 adj-rib-in-post, label-v6 loc-rib, label-v6 adj-rib-out-post"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 10 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 2 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 7 routes"
     # The Statistics Reports count each family of a RIB by itself.
     And command "cat /tmp/bgp_bmp_labeled.log.stats" in namespace "h1" should eventually contain "conn=1 report=loc_rib loc_rib=7 loc_rib_1/1=1 loc_rib_1/4=4 loc_rib_2/4=2"
     And command "cat /tmp/bgp_bmp_labeled.log.stats" in namespace "h1" should eventually contain "adj_rib_in=5 adj_rib_in_1/1=1 adj_rib_in_1/4=4"
     And command "cat /tmp/bgp_bmp_labeled.log.stats" in namespace "h1" should eventually contain "adj_rib_in=1 adj_rib_in_2/4=1"
+    # And what each neighbor is sent (RFC 8671 §6.2): per family (17),
+    # and in all (15).
+    And command "cat /tmp/bgp_bmp_labeled.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=1 adj_rib_out_post_1/1=0 adj_rib_out_post_1/4=1"
+    And command "cat /tmp/bgp_bmp_labeled.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=1 adj_rib_out_post_2/4=1"
 
   # A new labeled route passes policy as it is: told in both RIBs of z2
   # and in the Loc-RIB, with its label. Its withdrawal takes it out of the
@@ -196,6 +220,21 @@ Feature: BGP Monitoring Protocol — labeled unicast (RFC 7854, RFC 8277)
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib routes=1 eor=ipv4 prefixes=10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/label routes=6 eor=label-v4,label-v6 prefixes=10.1.1.0/24,10.2.1.0/24,10.2.3.0/24,10.3.1.0/24,2001:db8:1::/48,2001:db8:2::/48"
 
+  # A labeled route z1 starts to originate is sent to z2: it is told in
+  # what z2 is sent, and its withdrawal takes it out.
+  Scenario: A labeled route the router originates is told in what the neighbor is sent
+    Given the test topology exists
+    When I apply command "set router bgp afi-safi label-v4 network 10.1.2.0/24" in namespace "z1"
+    Then show command "show bgp labeled-unicast" in namespace "z2" should eventually contain "10.1.2.0/24        192.168.50.1"
+    And command "cat /tmp/bgp_bmp_labeled.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=out family=label-v4 announce=10.1.2.0/24 label=3 as_path=65001 next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/label routes=2 eor=label-v4 prefixes=10.1.1.0/24,10.1.2.0/24"
+    When I apply command "delete router bgp afi-safi label-v4 network 10.1.2.0/24" in namespace "z1"
+    Then command "cat /tmp/bgp_bmp_labeled.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=out family=label-v4 withdraw=10.1.2.0/24"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/label routes=1 eor=label-v4 prefixes=10.1.1.0/24"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/label routes=6 eor=label-v4,label-v6 prefixes=10.1.1.0/24,10.2.1.0/24,10.2.3.0/24,10.3.1.0/24,2001:db8:1::/48,2001:db8:2::/48"
+    And show command "show bgp labeled-unicast" in namespace "z2" should eventually not contain "10.1.2.0/24"
+    And command "cat /tmp/bgp_bmp_labeled.log" in namespace "h1" should not contain "type=error"
+
   # z2 closes its IPv4 session. A Peer Down ends both RIBs of the
   # neighbor, the labeled routes with the unicast ones: the station
   # forgets them without a withdrawal. The Loc-RIB is another matter —
@@ -217,6 +256,8 @@ Feature: BGP Monitoring Protocol — labeled unicast (RFC 7854, RFC 8277)
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/label routes=4 eor=none prefixes=10.2.1.0/24,10.2.2.0/24,10.2.3.0/24,10.3.1.0/24"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/label routes=3 eor=none prefixes=10.2.1.0/24,10.2.3.0/24,10.3.1.0/24"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=1 eor=none prefixes=10.2.1.0/24"
+    # What z2 is sent anew is told as changes too.
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/label routes=1 eor=none prefixes=10.1.1.0/24"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/label routes=6 eor=label-v4,label-v6 prefixes=10.1.1.0/24,10.2.1.0/24,10.2.3.0/24,10.3.1.0/24,2001:db8:1::/48,2001:db8:2::/48"
     # z2 never lost z3's route: it comes back with the label it had.
     And command "cat /tmp/bgp_bmp_labeled.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=pre family=label-v4 announce=10.3.1.0/24 label=24000 as_path=65002_65003 next_hop=192.168.50.2"
@@ -234,8 +275,11 @@ Feature: BGP Monitoring Protocol — labeled unicast (RFC 7854, RFC 8277)
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/pre/label routes=4 eor=label-v4 prefixes=10.2.1.0/24,10.2.2.0/24,10.2.3.0/24,10.3.1.0/24"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/post/label routes=3 eor=label-v4 prefixes=10.2.1.0/24,10.2.3.0/24,10.3.1.0/24"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=2 table=2001:db8:50::2/pre/label routes=1 eor=label-v6 prefixes=2001:db8:2::/48"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/out/label routes=1 eor=label-v4 prefixes=10.1.1.0/24"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=2 table=2001:db8:50::2/out/label routes=1 eor=label-v6 prefixes=2001:db8:1::/48"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=2 table=loc_rib/label routes=6 eor=label-v4,label-v6 prefixes=10.1.1.0/24,10.2.1.0/24,10.2.3.0/24,10.3.1.0/24,2001:db8:1::/48,2001:db8:2::/48"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 10 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 2 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 7 routes"
 
   # A station cannot be told that a RIB it was promised is no longer
@@ -248,11 +292,16 @@ Feature: BGP Monitoring Protocol — labeled unicast (RFC 7854, RFC 8277)
     Given the test topology exists
     When I apply command "delete router bgp bmp target c1 afi-safi label-v4" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_labeled.log" in namespace "h1" should eventually contain "type=termination reason=0"
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, ipv4 loc-rib, label-v6 adj-rib-in-pre, label-v6 adj-rib-in-post, label-v6 loc-rib"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, ipv4 loc-rib, label-v6 adj-rib-in-pre, label-v6 adj-rib-in-post, label-v6 loc-rib, label-v6 adj-rib-out-post"
     And command "grep conn=3.type=peer_up.peer=0.0.0.0 /tmp/bgp_bmp_labeled.log" in namespace "h1" should eventually contain "sent_caps=1,5,65 sent_mp=1/1,2/4"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=3 table=loc_rib/label routes=2 eor=label-v6 prefixes=2001:db8:1::/48,2001:db8:2::/48"
     And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=3 table=192.168.50.2/pre routes=1 eor=ipv4 prefixes=10.2.1.0/24"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 3 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 1 routes"
+    # What z2 is sent of IPv6 labeled unicast is told still; of IPv4, no
+    # more: the session of the IPv6 addresses is dumped behind the other.
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should eventually contain "conn=3 table=2001:db8:50::2/out/label routes=1 eor=label-v6 prefixes=2001:db8:1::/48"
+    And command "cat /tmp/bgp_bmp_labeled.log.rib" in namespace "h1" should not contain "conn=3 table=192.168.50.2/out"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 3 routes"
     When I apply command "set router bgp afi-safi label-v4 network 10.2.5.0/24" in namespace "z2"
     Then show command "show bgp labeled-unicast" in namespace "z1" should eventually contain "10.2.5.0/24"

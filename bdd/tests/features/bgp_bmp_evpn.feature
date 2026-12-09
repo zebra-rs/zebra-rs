@@ -20,6 +20,12 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
   distinguisher. A withdrawal names the route, and has zero where the
   path that is gone had a label.
 
+  `adj-rib-out-post` under `evpn` shows a station what each neighbor is
+  sent of EVPN (RFC 8671), as it does for the unicast families (the
+  feature bgp_bmp_adj_rib_out): the routes as they go out, under the
+  neighbor's per-peer header with the O flag. The station keeps them in
+  a table `<neighbor>/out/evpn`.
+
   The station is tests/scripts/bmp_collector.py on h1, as in @bgp_bmp. It
   writes a line per message to /tmp/bgp_bmp_evpn.log, where a message
   about an EVPN route has `family=evpn`, each route behind its
@@ -143,12 +149,27 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/evpn routes=5 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/evpn route=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01] label=10 as_path=empty next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should not contain "type=error"
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, evpn adj-rib-in-pre, evpn adj-rib-in-post, evpn loc-rib"
+    # What z2 is sent (RFC 8671): the two routes z1 originates, by way of
+    # z1's VTEP, the MAC/IP route with the VNI. Nothing z2 sent goes back
+    # to it. z2 holds what the station is told.
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "Route Distinguisher: 192.168.50.1:10"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "[2]:[0]:[48]:[aa:bb:cc:dd:ee:01]"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "[3]:[0]:[32]:[192.168.50.1]"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=out family=evpn announce=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01] label=10 as_path=empty next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=out eor=evpn"
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/evpn routes=2 eor=evpn prefixes=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1]"
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/evpn route=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01] label=10 as_path=empty next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/evpn route=[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1] as_path=empty next_hop=192.168.50.1"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, evpn adj-rib-in-pre, evpn adj-rib-in-post, evpn loc-rib, evpn adj-rib-out-post"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 7 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 2 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 5 routes"
     # The Statistics Reports count each family of a RIB by itself.
     And command "cat /tmp/bgp_bmp_evpn.log.stats" in namespace "h1" should eventually contain "conn=1 report=loc_rib loc_rib=5 loc_rib_25/70=5"
     And command "cat /tmp/bgp_bmp_evpn.log.stats" in namespace "h1" should eventually contain "adj_rib_in=4 adj_rib_in_1/1=1 adj_rib_in_25/70=3"
+    # And what z2 is sent (RFC 8671 §6.2): per family (17), and in all
+    # (15).
+    And command "cat /tmp/bgp_bmp_evpn.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=2 adj_rib_out_post_1/1=0 adj_rib_out_post_25/70=2"
 
   # A station that appears behind z2 is a MAC/IP route z2 announces: told
   # in both RIBs of z2 and in the Loc-RIB. When it goes the route is
@@ -175,17 +196,24 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should not contain "type=error"
 
   # A station behind z1 itself is a route of z1's own: no neighbor sent it,
-  # so it is told in the Loc-RIB alone, under z1's distinguisher and by way
-  # of z1's VTEP, and what the station holds of z2 is as it was.
-  Scenario: A route the router originates is told in the Loc-RIB
+  # so it is told in the Loc-RIB, under z1's distinguisher and by way of
+  # z1's VTEP, and what z2 sent is as it was. z1 sends it to z2, so it is
+  # told in what z2 is sent too, and taken out of it when the station is
+  # gone.
+  Scenario: A route the router originates is told in the Loc-RIB, and in what the neighbor is sent
     Given the test topology exists
     When I execute "bridge fdb add aa:bb:cc:dd:ee:04 dev host0 master static" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=0.0.0.0 peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=evpn announce=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:04] label=10 as_path=empty next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/evpn routes=6 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:04],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/evpn routes=3 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/evpn routes=3 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "[2]:[0]:[48]:[aa:bb:cc:dd:ee:04]"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=out family=evpn announce=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:04] label=10 as_path=empty next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/evpn routes=3 eor=evpn prefixes=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:04],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1]"
     When I execute "bridge fdb del aa:bb:cc:dd:ee:04 dev host0 master" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=evpn withdraw=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:04]"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=out family=evpn withdraw=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:04]"
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/evpn routes=2 eor=evpn prefixes=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/evpn routes=5 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should not contain "withdraw_label="
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should not contain "type=error"
@@ -236,6 +264,8 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/evpn routes=3 eor=none prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/evpn routes=3 eor=none prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=1 eor=none prefixes=10.2.1.0/24"
+    # What z2 is sent anew is told as changes too.
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/evpn routes=2 eor=none prefixes=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/evpn routes=5 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=post family=evpn announce=[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02] label=10 as_path=65099 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should not contain "type=error"
@@ -250,8 +280,10 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=pre family=evpn announce=[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02] label=10 as_path=empty next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/pre/evpn routes=3 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/post/evpn routes=3 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/out/evpn routes=2 eor=evpn prefixes=[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=loc_rib/evpn routes=5 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 7 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 2 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 5 routes"
 
   # A station cannot be told that a RIB it was promised is no longer
@@ -271,6 +303,8 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
     Then show command "show bgp evpn" in namespace "z1" should eventually contain "aa:bb:cc:dd:ee:05"
     When I apply command "set router bgp afi-safi ipv4 network 10.2.9.0/24" in namespace "z2"
     Then command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=3 table=192.168.50.2/pre routes=2 eor=ipv4 prefixes=10.2.1.0/24,10.2.9.0/24"
+    # Nor is what z2 is sent of EVPN.
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should not contain "conn=3 table=192.168.50.2/out"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should not contain "aa:bb:cc:dd:ee:05"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should not contain "type=error"
     And show command "show bgp bmp" in namespace "z1" should contain ", 0 overruns"

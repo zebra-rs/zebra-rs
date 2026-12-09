@@ -44,6 +44,17 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
   after it — which z1 holds as invalid: it has no unicast route to what
   they match.
 
+  `adj-rib-out-post` under a Flow Specification family shows a station
+  what each neighbor is sent of it (RFC 8671), as it does for the
+  unicast families (the feature bgp_bmp_adj_rib_out), under the
+  neighbor's per-peer header with the O flag. The station keeps it in a
+  table `<neighbor>/out/flowspec`. z2, a router in AS 65002 that sends
+  nothing, is the neighbor z1 sends flow specifications on to — and what
+  it is sent is less than what z1 holds: s4's second one has NO_EXPORT
+  and its third NO_ADVERTISE (RFC 1997), and s6's are invalid, which
+  are not sent on. What goes to z2 has z1's AS in its path. The table
+  of a scripted speaker, which is sent nothing, is empty and closed.
+
   Test Topology:
   ```
   ┌───────────────────────────────────────────────────────────────────────┐
@@ -54,8 +65,14 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
     │ AS 65001 │─iBGP─▶│  (DUT)   │◀─eBGP─│ AS 65006 │       │ station │
     │ .50.2/24 │ v4    │ AS 65001 │    v6 │ .50.4/24 │       │ BMP     │
     │ scripted │ flow  │ .50.1/24 │  flow │ scripted │       │ .50.3/24│
-    └──────────┘       └────┬─────┘       └──────────┘       └────▲────┘
-                            └────────── BMP, TCP 5000 ────────────┘
+    └──────────┘       └──┬────┬──┘       └──────────┘       └────▲────┘
+                          │    └────────── BMP, TCP 5000 ─────────┘
+                     eBGP │ v4 and v6 flow
+                    ┌─────▼────┐
+                    │    z2    │
+                    │ AS 65002 │
+                    │ .50.5/24 │
+                    └──────────┘
   ```
 
   # The station starts after the sessions are up and the rules are held,
@@ -67,12 +84,16 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
     And I create namespace "s4" with IP "192.168.50.2/24" on bridge "br0"
     And I create namespace "s6" with IP "192.168.50.4/24" on bridge "br0"
     And I create namespace "h1" with IP "192.168.50.3/24" on bridge "br0"
+    And I create namespace "z2" with IP "192.168.50.5/24" on bridge "br0"
     And I start zebra-rs in namespace "z1"
+    And I start zebra-rs in namespace "z2"
     And I apply config "z1.yaml" to namespace "z1"
+    And I apply config "z2.yaml" to namespace "z2"
     And I spawn "timeout 600 python3 tests/scripts/bgp_flowspec_send.py 192.168.50.1 65001 192.168.50.2 4 /tmp/bgp_bmp_flowspec_s4 ibgp" in namespace "s4"
     And I spawn "timeout 600 python3 tests/scripts/bgp_flowspec_send.py 192.168.50.1 65006 192.168.50.4 6 /tmp/bgp_bmp_flowspec_s6" in namespace "s6"
     Then BGP session in "z1" to "192.168.50.2" should eventually be "Established"
     And BGP session in "z1" to "192.168.50.4" should eventually be "Established"
+    And BGP session in "z1" to "192.168.50.5" should eventually be "Established"
     # What z1 holds, as its own command says it. Rule 1 is sent last.
     And show command "show bgp flowspec" in namespace "z1" should eventually contain "dst 10.27.1.0/24"
     And show command "show bgp flowspec" in namespace "z1" should eventually contain "[valid (as-path local)]"
@@ -118,13 +139,33 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/flowspec routes=6 eor=flowspec-ipv4,flowspec-ipv6 prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24],[dst:2001:db8:27:1::/64],[dst:2001:db8:27:2::/64],[dst:2001:db8:27:3::/64]"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/flowspec route=[dst:2001:db8:27:1::/64] as_path=65006 next_hop=none"
     And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should not contain "type=error"
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: flowspec-ipv4 adj-rib-in-pre, flowspec-ipv4 adj-rib-in-post, flowspec-ipv4 loc-rib, flowspec-ipv6 adj-rib-in-pre, flowspec-ipv6 adj-rib-in-post, flowspec-ipv6 loc-rib"
+    # What z2 is sent (RFC 8671): of the six flow specifications z1
+    # holds, the one that may leave the AS and is valid, by way of z1's
+    # AS. Its table is closed for both families the session carries; a
+    # speaker that is sent nothing has an empty table, closed too. z2
+    # holds what the station is told, and no other.
+    And show command "show bgp flowspec" in namespace "z2" should eventually contain "dst 10.27.1.0/24"
+    And show command "show bgp flowspec" in namespace "z2" should not contain "dst 10.27.2.0/24"
+    And show command "show bgp flowspec ipv6" in namespace "z2" should eventually contain "(no flow specifications)"
+    And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.5 peer_type=0 as=65002 bgp_id=192.168.50.5 time=zero view=out family=flowspec-ipv4 announce=[dst:10.27.1.0/24] as_path=65001 next_hop=none"
+    And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "peer=192.168.50.5 peer_type=0 as=65002 bgp_id=192.168.50.5 time=zero view=out eor=flowspec-ipv4"
+    And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "peer=192.168.50.5 peer_type=0 as=65002 bgp_id=192.168.50.5 time=zero view=out eor=flowspec-ipv6"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.5/out/flowspec routes=1 eor=flowspec-ipv4,flowspec-ipv6 prefixes=[dst:10.27.1.0/24]"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.5/out/flowspec route=[dst:10.27.1.0/24] as_path=65001 next_hop=none"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/flowspec routes=0 eor=flowspec-ipv4 prefixes=none"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out/flowspec routes=0 eor=flowspec-ipv6 prefixes=none"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: flowspec-ipv4 adj-rib-in-pre, flowspec-ipv4 adj-rib-in-post, flowspec-ipv4 loc-rib, flowspec-ipv4 adj-rib-out-post, flowspec-ipv6 adj-rib-in-pre, flowspec-ipv6 adj-rib-in-post, flowspec-ipv6 loc-rib, flowspec-ipv6 adj-rib-out-post"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 12 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 1 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 6 routes"
     # The Statistics Reports count each family by itself.
     And command "cat /tmp/bgp_bmp_flowspec.log.stats" in namespace "h1" should eventually contain "conn=1 report=loc_rib loc_rib=6 loc_rib_1/133=3 loc_rib_2/133=3"
     And command "cat /tmp/bgp_bmp_flowspec.log.stats" in namespace "h1" should eventually contain "adj_rib_in=3 adj_rib_in_1/133=3"
     And command "cat /tmp/bgp_bmp_flowspec.log.stats" in namespace "h1" should eventually contain "adj_rib_in=3 adj_rib_in_2/133=3"
+    # And what each neighbor is sent (RFC 8671 §6.2): per family (17),
+    # and in all (15).
+    And command "cat /tmp/bgp_bmp_flowspec.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=1 adj_rib_out_post_1/1=0 adj_rib_out_post_1/133=1 adj_rib_out_post_2/133=0"
+    And command "cat /tmp/bgp_bmp_flowspec.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=0 adj_rib_out_post_1/133=0"
 
   # s4 sends its first flow specification again with another community.
   # The flow specification is the same route, and its attributes are
@@ -135,6 +176,11 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
     Then command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=set view=pre family=flowspec-ipv4 announce=[dst:10.27.1.0/24] as_path=empty next_hop=none"
     And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=post family=flowspec-ipv4 announce=[dst:10.27.1.0/24] as_path=empty next_hop=none"
     And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=flowspec-ipv4 announce=[dst:10.27.1.0/24] as_path=empty next_hop=none"
+    # With NO_ADVERTISE it goes to no neighbor: z1 withdraws it from z2,
+    # and the station is told that z2 is sent nothing now.
+    And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.5 time=set view=out family=flowspec-ipv4 withdraw=[dst:10.27.1.0/24]"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.5/out/flowspec routes=0 eor=flowspec-ipv4,flowspec-ipv6 prefixes=none"
+    And show command "show bgp flowspec" in namespace "z2" should eventually contain "(no flow specifications)"
     # The same route, not a fourth one.
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/flowspec routes=3 eor=flowspec-ipv4 prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24]"
     And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should not contain "type=error"
@@ -183,6 +229,11 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
     Then BGP session in "z1" to "192.168.50.2" should eventually be "Established"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/flowspec routes=3 eor=none prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24]"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/flowspec routes=3 eor=none prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24]"
+    # The new speaker's first flow specification has no community: z2 is
+    # sent it again, which is told as a change to a table that stayed.
+    And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.5 time=set view=out family=flowspec-ipv4 announce=[dst:10.27.1.0/24] as_path=65001 next_hop=none"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.5/out/flowspec routes=1 eor=flowspec-ipv4,flowspec-ipv6 prefixes=[dst:10.27.1.0/24]"
+    And show command "show bgp flowspec" in namespace "z2" should eventually contain "dst 10.27.1.0/24"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/flowspec routes=5 eor=flowspec-ipv4,flowspec-ipv6 prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24],[dst:2001:db8:27:2::/64],[dst:2001:db8:27:3::/64]"
     And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should not contain "type=error"
 
@@ -196,8 +247,11 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
     And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=pre family=flowspec-ipv4 announce=[dst:10.27.1.0/24] as_path=empty next_hop=none"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/pre/flowspec routes=3 eor=flowspec-ipv4 prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24]"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.4/post/flowspec routes=2 eor=flowspec-ipv6 prefixes=[dst:2001:db8:27:2::/64],[dst:2001:db8:27:3::/64]"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.5/out/flowspec routes=1 eor=flowspec-ipv4,flowspec-ipv6 prefixes=[dst:10.27.1.0/24]"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/out/flowspec routes=0 eor=flowspec-ipv4 prefixes=none"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=2 table=loc_rib/flowspec routes=5 eor=flowspec-ipv4,flowspec-ipv6 prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24],[dst:2001:db8:27:2::/64],[dst:2001:db8:27:3::/64]"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 10 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 1 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 5 routes"
 
   # A station cannot be told that a RIB it was promised is no longer
@@ -214,11 +268,16 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=3 table=loc_rib/flowspec routes=3 eor=flowspec-ipv4 prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24]"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=3 table=192.168.50.2/pre/flowspec routes=3 eor=flowspec-ipv4 prefixes=[dst:10.27.1.0/24],[dst:10.27.2.0/24],[dst:10.27.3.0/24]"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 6 routes"
+    # What z2 is sent of the IPv4 family is told still, closed for that
+    # family alone.
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=3 table=192.168.50.5/out/flowspec routes=1 eor=flowspec-ipv4 prefixes=[dst:10.27.1.0/24]"
     When I execute "touch /tmp/bgp_bmp_flowspec_s6.noadv1" in namespace "s6"
     Then show command "show bgp flowspec ipv6" in namespace "z1" should eventually contain "dst 2001:db8:27:1::/64"
     When I execute "touch /tmp/bgp_bmp_flowspec_s4.noadv1" in namespace "s4"
     Then command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "conn=3 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=set view=pre family=flowspec-ipv4 announce=[dst:10.27.1.0/24] as_path=empty next_hop=none"
     And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "conn=3 type=route_monitoring peer=0.0.0.0 peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=flowspec-ipv4 announce=[dst:10.27.1.0/24] as_path=empty next_hop=none"
+    And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should eventually contain "conn=3 type=route_monitoring peer=192.168.50.5 peer_type=0 as=65002 bgp_id=192.168.50.5 time=set view=out family=flowspec-ipv4 withdraw=[dst:10.27.1.0/24]"
+    And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should eventually contain "conn=3 table=192.168.50.5/out/flowspec routes=0 eor=flowspec-ipv4 prefixes=none"
     And command "grep conn=3 /tmp/bgp_bmp_flowspec.log" in namespace "h1" should not contain "flowspec-ipv6"
     And command "cat /tmp/bgp_bmp_flowspec.log.rib" in namespace "h1" should not contain "conn=3 table=192.168.50.4"
     And command "cat /tmp/bgp_bmp_flowspec.log" in namespace "h1" should not contain "type=error"
@@ -230,8 +289,10 @@ Feature: BGP Monitoring Protocol — Flow Specification (RFC 7854, RFC 8955, RFC
   Scenario: Teardown
     Given the test topology exists
     When I stop zebra-rs in namespace "z1"
+    And I stop zebra-rs in namespace "z2"
     And I execute "rm -f /tmp/bgp_bmp_flowspec.log /tmp/bgp_bmp_flowspec.log.close /tmp/bgp_bmp_flowspec.log.rib /tmp/bgp_bmp_flowspec.log.stats" in namespace "h1"
     And I delete namespace "z1"
+    And I delete namespace "z2"
     And I delete namespace "s4"
     And I delete namespace "s6"
     And I delete namespace "h1"

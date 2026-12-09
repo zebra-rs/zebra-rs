@@ -82,7 +82,3 @@ router:
           adj-rib-out-post: null
         - name: ipv6
           adj-rib-out-post: null
-        # What a neighbor is sent of the other families is not reported
-        # yet: the statement is taken, said in the log, and does nothing.
-        - name: vpnv4
-          adj-rib-out-post: null

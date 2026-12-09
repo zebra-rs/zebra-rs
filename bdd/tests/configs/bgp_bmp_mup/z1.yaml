@@ -68,3 +68,4 @@ router:
           adj-rib-in-pre: null
           adj-rib-in-post: null
           loc-rib: null
+          adj-rib-out-post: null

@@ -13,7 +13,10 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
   the neighbor: the routes go under the neighbor's own per-peer header,
   with the O flag set and the L flag beside it. A session opens with
   every route of it, a neighbor at a time, each family closed by an
-  End-of-RIB; after that each change is sent when it happens.
+  End-of-RIB; after that each change is sent when it happens. The
+  statement is taken under every family: what a neighbor is sent of the
+  others is in the feature of each (bgp_bmp_labeled, bgp_bmp_vpn,
+  bgp_bmp_evpn, bgp_bmp_mup, bgp_bmp_flowspec, bgp_bmp_link_state).
 
   The station is tests/scripts/bmp_collector.py on h1, as in @bgp_bmp. It
   writes a line per message to /tmp/bgp_bmp_adj_rib_out.log, where
@@ -78,9 +81,6 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
     And show command "show bgp neighbor 192.168.50.1 received-routes" in namespace "z2" should not contain "10.1.2.0/24"
     And show command "show bgp neighbor 192.168.50.2 advertised-routes" in namespace "z1" should eventually contain "Total number of prefixes 3"
     And show command "show bgp neighbor 192.168.50.4 advertised-routes" in namespace "z1" should eventually contain "Total number of prefixes 4"
-    # `adj-rib-out-post` under a family that is not reported is taken and
-    # does nothing but say so.
-    And daemon log in namespace "z1" should eventually contain "adj-rib-out-post is not supported for the family; ignored"
     When I spawn "timeout 600 python3 tests/scripts/bmp_collector.py 192.168.50.3 5000 /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1"
     Then command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "conn=1 type=initiation"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "conn=1 type=peer_up peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2"
@@ -116,7 +116,6 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should not contain "view=post"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should not contain "type=error"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-out-post, ipv6 adj-rib-out-post"
-    And show command "show bgp bmp" in namespace "z1" should not contain "vpnv4"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 8 routes"
     # The Statistics Report of each neighbor counts what it is sent (RFC
     # 8671): per family (17), and in all (15).

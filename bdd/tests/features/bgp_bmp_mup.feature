@@ -23,6 +23,14 @@ Feature: BGP Monitoring Protocol — MUP (RFC 7854, draft-ietf-bess-mup-safi)
   withdrawal names the route, and has zero where a session said its
   tunnel.
 
+  `adj-rib-out-post` under `mup` shows a station what each neighbor is
+  sent of both MUP families (RFC 8671), as it does for the unicast
+  families (the feature bgp_bmp_adj_rib_out): the routes as they go
+  out, under the neighbor's per-peer header with the O flag. The next
+  hop is the one the neighbor is told — which is not the one the route
+  has in the Loc-RIB. The station keeps them in a table
+  `<neighbor>/out/mup`.
+
   The station is tests/scripts/bmp_collector.py on h1, as in @bgp_bmp. It
   writes a line per message to /tmp/bgp_bmp_mup.log, where a message
   about a MUP route has `family=ipv4-mup` or `family=ipv6-mup` — the
@@ -135,12 +143,28 @@ Feature: BGP Monitoring Protocol — MUP (RFC 7854, draft-ietf-bess-mup-safi)
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/mup route=[DSD][65001:21][192.168.50.1] as_path=empty next_hop=2001:db8::1"
     And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should not contain "type=error"
     # The router says the one name once.
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, mup adj-rib-in-pre, mup adj-rib-in-post, mup loc-rib"
+    # What z2 is sent (RFC 8671): z1's Direct segment, by way of the
+    # address z1 has on the session — where the Loc-RIB has z1's
+    # controller address for the same route. Nothing z2 sent goes back to
+    # it, and the table is closed for both families. z2 holds what the
+    # station is told.
+    And show command "show bgp mup" in namespace "z2" should eventually contain "[DSD][65001:21][192.168.50.1]"
+    And show command "show bgp mup" in namespace "z2" should eventually contain "next-hop 192.168.50.1  weight 0"
+    And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=out family=ipv4-mup announce=[DSD][65001:21][192.168.50.1] as_path=empty next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=out eor=ipv4-mup"
+    And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=out eor=ipv6-mup"
+    And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/mup routes=1 eor=ipv4-mup,ipv6-mup prefixes=[DSD][65001:21][192.168.50.1]"
+    And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/mup route=[DSD][65001:21][192.168.50.1] as_path=empty next_hop=192.168.50.1"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, mup adj-rib-in-pre, mup adj-rib-in-post, mup loc-rib, mup adj-rib-out-post"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 7 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 1 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 4 routes"
     # The Statistics Reports count each address family by itself.
     And command "cat /tmp/bgp_bmp_mup.log.stats" in namespace "h1" should eventually contain "conn=1 report=loc_rib loc_rib=4 loc_rib_1/85=3 loc_rib_2/85=1"
     And command "cat /tmp/bgp_bmp_mup.log.stats" in namespace "h1" should eventually contain "adj_rib_in=4 adj_rib_in_1/1=1 adj_rib_in_1/85=2 adj_rib_in_2/85=1"
+    # And what z2 is sent (RFC 8671 §6.2): per family (17), and in all
+    # (15).
+    And command "cat /tmp/bgp_bmp_mup.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=1 adj_rib_out_post_1/1=0 adj_rib_out_post_1/85=1 adj_rib_out_post_2/85=0"
 
   # A session of a UE with an IPv4 address is a Type 1 Session Transformed
   # route of IPv4 MUP, told in both RIBs of z2 and in the Loc-RIB with its
@@ -209,19 +233,27 @@ Feature: BGP Monitoring Protocol — MUP (RFC 7854, draft-ietf-bess-mup-safi)
     And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should not contain "type=error"
 
   # A segment of z1 itself is a route of z1's own: no neighbor sent it, so
-  # it is told in the Loc-RIB alone, under the distinguisher of z1's VRF
-  # and by way of z1's controller address, and the station is told nothing
-  # of z2 for it.
-  Scenario: A route the router originates is told in the Loc-RIB
+  # it is told in the Loc-RIB, under the distinguisher of z1's VRF and by
+  # way of z1's controller address, and nothing is said of it in what z2
+  # sent. z1 sends it to z2 — by way of its address on the session — so
+  # it is told in what z2 is sent too, and taken out of it with the
+  # segment.
+  Scenario: A route the router originates is told in the Loc-RIB, and in what the neighbor is sent
     Given the test topology exists
     When I apply command "set router bgp vrf N3 afi-safi mup segment interwork prefix 10.0.9.0/24" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=0.0.0.0 peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=ipv4-mup announce=[ISD][65001:11][10.0.9.0/24] as_path=empty next_hop=2001:db8::1"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/mup routes=5 eor=ipv4-mup,ipv6-mup prefixes=[ISD][65001:10][10.0.1.0/24],[ISD][65001:11][10.0.9.0/24],[DSD][65001:20][192.168.50.2],[DSD][65001:21][192.168.50.1],[ST1][65001:100][ue=2001:db8:5::/64]"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/mup routes=3 eor=ipv4-mup,ipv6-mup prefixes=[ISD][65001:10][10.0.1.0/24],[DSD][65001:20][192.168.50.2],[ST1][65001:100][ue=2001:db8:5::/64]"
+    And show command "show bgp mup" in namespace "z2" should eventually contain "[ISD][65001:11][10.0.9.0/24]"
+    And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=out family=ipv4-mup announce=[ISD][65001:11][10.0.9.0/24] as_path=empty next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/mup routes=2 eor=ipv4-mup,ipv6-mup prefixes=[ISD][65001:11][10.0.9.0/24],[DSD][65001:21][192.168.50.1]"
     When I apply command "delete router bgp vrf N3 afi-safi mup segment interwork" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=ipv4-mup withdraw=[ISD][65001:11][10.0.9.0/24]"
+    And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=out family=ipv4-mup withdraw=[ISD][65001:11][10.0.9.0/24]"
+    And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/mup routes=1 eor=ipv4-mup,ipv6-mup prefixes=[DSD][65001:21][192.168.50.1]"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/mup routes=4 eor=ipv4-mup,ipv6-mup prefixes=[ISD][65001:10][10.0.1.0/24],[DSD][65001:20][192.168.50.2],[DSD][65001:21][192.168.50.1],[ST1][65001:100][ue=2001:db8:5::/64]"
-    # Nothing was said of it under z2, before the withdrawal or after.
+    # Nothing was said of it in what z2 sent, before the withdrawal or
+    # after.
     And command "grep view=p /tmp/bgp_bmp_mup.log" in namespace "h1" should not contain "65001:11"
     And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should not contain "type=error"
 
@@ -252,6 +284,8 @@ Feature: BGP Monitoring Protocol — MUP (RFC 7854, draft-ietf-bess-mup-safi)
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/mup routes=3 eor=none prefixes=[ISD][65001:10][10.0.1.0/24],[DSD][65001:20][192.168.50.2],[ST1][65001:100][ue=2001:db8:5::/64]"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/mup routes=3 eor=none prefixes=[ISD][65001:10][10.0.1.0/24],[DSD][65001:20][192.168.50.2],[ST1][65001:100][ue=2001:db8:5::/64]"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=1 eor=none prefixes=10.2.1.0/24"
+    # What z2 is sent anew is told as changes too.
+    And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/mup routes=1 eor=none prefixes=[DSD][65001:21][192.168.50.1]"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/mup routes=4 eor=ipv4-mup,ipv6-mup prefixes=[ISD][65001:10][10.0.1.0/24],[DSD][65001:20][192.168.50.2],[DSD][65001:21][192.168.50.1],[ST1][65001:100][ue=2001:db8:5::/64]"
     And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=post family=ipv6-mup announce=[ST1][65001:100][ue=2001:db8:5::/64] teid=256 qfi=0 endpoint=10.0.0.1 source=192.168.50.2 as_path=empty next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should not contain "type=error"
@@ -266,8 +300,10 @@ Feature: BGP Monitoring Protocol — MUP (RFC 7854, draft-ietf-bess-mup-safi)
     And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=pre family=ipv6-mup announce=[ST1][65001:100][ue=2001:db8:5::/64] teid=256 qfi=0 endpoint=10.0.0.1 source=192.168.50.2 as_path=empty next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/pre/mup routes=3 eor=ipv4-mup,ipv6-mup prefixes=[ISD][65001:10][10.0.1.0/24],[DSD][65001:20][192.168.50.2],[ST1][65001:100][ue=2001:db8:5::/64]"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/post/mup routes=3 eor=ipv4-mup,ipv6-mup prefixes=[ISD][65001:10][10.0.1.0/24],[DSD][65001:20][192.168.50.2],[ST1][65001:100][ue=2001:db8:5::/64]"
+    And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/out/mup routes=1 eor=ipv4-mup,ipv6-mup prefixes=[DSD][65001:21][192.168.50.1]"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=2 table=loc_rib/mup routes=4 eor=ipv4-mup,ipv6-mup prefixes=[ISD][65001:10][10.0.1.0/24],[DSD][65001:20][192.168.50.2],[DSD][65001:21][192.168.50.1],[ST1][65001:100][ue=2001:db8:5::/64]"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 7 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 1 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 4 routes"
 
   # A station cannot be told that a RIB it was promised is no longer
@@ -288,6 +324,8 @@ Feature: BGP Monitoring Protocol — MUP (RFC 7854, draft-ietf-bess-mup-safi)
     Then show command "show bgp mup" in namespace "z1" should eventually contain "[ISD][65001:30][2001:db8:b::/48]"
     When I apply command "set router bgp afi-safi ipv4 network 10.2.9.0/24" in namespace "z2"
     Then command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should eventually contain "conn=3 table=192.168.50.2/pre routes=2 eor=ipv4 prefixes=10.2.1.0/24,10.2.9.0/24"
+    # Nor is what z2 is sent of MUP.
+    And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should not contain "conn=3 table=192.168.50.2/out"
     And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should not contain "2001:db8:b::/48"
     And command "cat /tmp/bgp_bmp_mup.log.rib" in namespace "h1" should not contain "conn=3 table=loc_rib"
     And command "cat /tmp/bgp_bmp_mup.log" in namespace "h1" should not contain "type=error"

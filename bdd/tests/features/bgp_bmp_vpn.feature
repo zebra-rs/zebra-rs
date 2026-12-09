@@ -20,6 +20,12 @@ Feature: BGP Monitoring Protocol — VPN-IPv4 and VPN-IPv6 (RFC 7854, RFC 4364, 
   two distinguishers is two routes, and neither is the unicast route of
   that prefix.
 
+  `adj-rib-out-post` under a VPN family shows a station what each
+  neighbor is sent of it (RFC 8671), as it does for the unicast families
+  (the feature bgp_bmp_adj_rib_out): the routes with the label and the
+  next hop they go out with, under the neighbor's per-peer header with
+  the O flag. The station keeps them in a table `<neighbor>/out/vpn`.
+
   The station is tests/scripts/bmp_collector.py on h1, as in @bgp_bmp. It
   writes a line per message to /tmp/bgp_bmp_vpn.log, where a message about
   a VPN route has `family=vpnv4` or `family=vpnv6`, each prefix behind its
@@ -140,13 +146,33 @@ Feature: BGP Monitoring Protocol — VPN-IPv4 and VPN-IPv6 (RFC 7854, RFC 4364, 
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/vpn route=[65001:11]10.1.1.0/24 label=24002 as_path=empty next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/vpn route=[65001:21]2001:db8:2::/48 label=24001 as_path=empty next_hop=2001:db8:50::2"
     And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should not contain "type=error"
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, vpnv4 adj-rib-in-pre, vpnv4 adj-rib-in-post, vpnv4 loc-rib, vpnv6 adj-rib-in-pre, vpnv6 adj-rib-in-post, vpnv6 loc-rib"
+    # What z2 is sent (RFC 8671): the route z1's vrf-red exports, with
+    # the label of the VRF and z1's address as its next hop — the address
+    # that is written when the route is sent, which the Loc-RIB does not
+    # have for VPN-IPv6. Nothing z2 sent goes back to it. z2 holds what
+    # the station is told: the route under z1's distinguisher, with z1's
+    # label.
+    And show command "show bgp vpnv4" in namespace "z2" should eventually contain "Route Distinguisher: 65001:11"
+    And show command "show bgp vpnv4" in namespace "z2" should eventually contain "label=24002"
+    And show command "show bgp vpnv6" in namespace "z2" should eventually contain "2001:db8:50::1"
+    And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=out family=vpnv4 announce=[65001:11]10.1.1.0/24 label=24002 as_path=empty next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=out eor=vpnv4"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/vpn routes=1 eor=vpnv4 prefixes=[65001:11]10.1.1.0/24"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/vpn route=[65001:11]10.1.1.0/24 label=24002 as_path=empty next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=2001:db8:50::2/out/vpn routes=1 eor=vpnv6 prefixes=[65001:11]2001:db8:1::/48"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=2001:db8:50::2/out/vpn route=[65001:11]2001:db8:1::/48 label=24002 as_path=empty next_hop=2001:db8:50::1"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, vpnv4 adj-rib-in-pre, vpnv4 adj-rib-in-post, vpnv4 loc-rib, vpnv4 adj-rib-out-post, vpnv6 adj-rib-in-pre, vpnv6 adj-rib-in-post, vpnv6 loc-rib, vpnv6 adj-rib-out-post"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 10 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 2 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 6 routes"
     # The Statistics Reports count each family of a RIB by itself.
     And command "cat /tmp/bgp_bmp_vpn.log.stats" in namespace "h1" should eventually contain "conn=1 report=loc_rib loc_rib=6 loc_rib_1/128=4 loc_rib_2/128=2"
     And command "cat /tmp/bgp_bmp_vpn.log.stats" in namespace "h1" should eventually contain "adj_rib_in=5 adj_rib_in_1/1=1 adj_rib_in_1/128=4"
     And command "cat /tmp/bgp_bmp_vpn.log.stats" in namespace "h1" should eventually contain "adj_rib_in=1 adj_rib_in_2/128=1"
+    # And what each neighbor is sent (RFC 8671 §6.2): per family (17),
+    # and in all (15).
+    And command "cat /tmp/bgp_bmp_vpn.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=1 adj_rib_out_post_1/1=0 adj_rib_out_post_1/128=1"
+    And command "cat /tmp/bgp_bmp_vpn.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=1 adj_rib_out_post_2/128=1"
 
   # A new VPN route passes policy as it is: told in both RIBs of z2 and in
   # the Loc-RIB, under its distinguisher and with its label. Its withdrawal
@@ -185,17 +211,23 @@ Feature: BGP Monitoring Protocol — VPN-IPv4 and VPN-IPv6 (RFC 7854, RFC 4364, 
     And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should not contain "type=error"
 
   # A network a VRF of z1 starts to export is a route of z1's own: no
-  # neighbor sent it, so it is told in the Loc-RIB alone, under the VRF's
-  # distinguisher and with the VRF's label, and what the station holds of
-  # z2 is as it was.
-  Scenario: A route a VRF exports is told in the Loc-RIB
+  # neighbor sent it, so it is told in the Loc-RIB, under the VRF's
+  # distinguisher and with the VRF's label, and what z2 sent is as it
+  # was. z1 sends it to z2, so it is told in what z2 is sent too, and
+  # taken out of it when z1 withdraws it.
+  Scenario: A route a VRF exports is told in the Loc-RIB, and in what the neighbor is sent
     Given the test topology exists
     When I apply command "set router bgp vrf vrf-red afi-safi ipv4 network 10.1.2.0/24" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=0.0.0.0 peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=vpnv4 announce=[65001:11]10.1.2.0/24 label=24002 as_path=empty next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/vpn routes=7 eor=vpnv4,vpnv6 prefixes=[65001:11]10.1.1.0/24,[65001:11]10.1.2.0/24,[65001:11]2001:db8:1::/48,[65001:21]10.2.1.0/24,[65001:21]10.2.3.0/24,[65001:21]2001:db8:2::/48,[65001:22]10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/vpn routes=4 eor=vpnv4 prefixes=[65001:21]10.2.1.0/24,[65001:21]10.2.2.0/24,[65001:21]10.2.3.0/24,[65001:22]10.2.1.0/24"
+    And show command "show bgp vpnv4" in namespace "z2" should eventually contain "10.1.2.0/24"
+    And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=out family=vpnv4 announce=[65001:11]10.1.2.0/24 label=24002 as_path=empty next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/vpn routes=2 eor=vpnv4 prefixes=[65001:11]10.1.1.0/24,[65001:11]10.1.2.0/24"
     When I apply command "delete router bgp vrf vrf-red afi-safi ipv4 network 10.1.2.0/24" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=vpnv4 withdraw=[65001:11]10.1.2.0/24"
+    And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=out family=vpnv4 withdraw=[65001:11]10.1.2.0/24"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/vpn routes=1 eor=vpnv4 prefixes=[65001:11]10.1.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/vpn routes=6 eor=vpnv4,vpnv6 prefixes=[65001:11]10.1.1.0/24,[65001:11]2001:db8:1::/48,[65001:21]10.2.1.0/24,[65001:21]10.2.3.0/24,[65001:21]2001:db8:2::/48,[65001:22]10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should not contain "type=error"
 
@@ -250,6 +282,8 @@ Feature: BGP Monitoring Protocol — VPN-IPv4 and VPN-IPv6 (RFC 7854, RFC 4364, 
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/vpn routes=4 eor=none prefixes=[65001:21]10.2.1.0/24,[65001:21]10.2.2.0/24,[65001:21]10.2.3.0/24,[65001:22]10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/vpn routes=3 eor=none prefixes=[65001:21]10.2.1.0/24,[65001:21]10.2.3.0/24,[65001:22]10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=1 eor=none prefixes=10.2.1.0/24"
+    # What z2 is sent anew is told as changes too.
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out/vpn routes=1 eor=none prefixes=[65001:11]10.1.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/vpn routes=6 eor=vpnv4,vpnv6 prefixes=[65001:11]10.1.1.0/24,[65001:11]2001:db8:1::/48,[65001:21]10.2.1.0/24,[65001:21]10.2.3.0/24,[65001:21]2001:db8:2::/48,[65001:22]10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=post family=vpnv4 announce=[65001:21]10.2.3.0/24 label=24001 as_path=65099 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should not contain "type=error"
@@ -265,8 +299,11 @@ Feature: BGP Monitoring Protocol — VPN-IPv4 and VPN-IPv6 (RFC 7854, RFC 4364, 
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/pre/vpn routes=4 eor=vpnv4 prefixes=[65001:21]10.2.1.0/24,[65001:21]10.2.2.0/24,[65001:21]10.2.3.0/24,[65001:22]10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/post/vpn routes=3 eor=vpnv4 prefixes=[65001:21]10.2.1.0/24,[65001:21]10.2.3.0/24,[65001:22]10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=2001:db8:50::2/pre/vpn routes=1 eor=vpnv6 prefixes=[65001:21]2001:db8:2::/48"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/out/vpn routes=1 eor=vpnv4 prefixes=[65001:11]10.1.1.0/24"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=2001:db8:50::2/out/vpn routes=1 eor=vpnv6 prefixes=[65001:11]2001:db8:1::/48"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=2 table=loc_rib/vpn routes=6 eor=vpnv4,vpnv6 prefixes=[65001:11]10.1.1.0/24,[65001:11]2001:db8:1::/48,[65001:21]10.2.1.0/24,[65001:21]10.2.3.0/24,[65001:21]2001:db8:2::/48,[65001:22]10.2.1.0/24"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 10 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 2 routes"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 6 routes"
 
   # A station cannot be told that a RIB it was promised is no longer
@@ -279,11 +316,16 @@ Feature: BGP Monitoring Protocol — VPN-IPv4 and VPN-IPv6 (RFC 7854, RFC 4364, 
     Given the test topology exists
     When I apply command "delete router bgp bmp target c1 afi-safi vpnv4" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "type=termination reason=0"
-    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, vpnv6 adj-rib-in-pre, vpnv6 adj-rib-in-post, vpnv6 loc-rib"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Monitoring: ipv4 adj-rib-in-pre, vpnv6 adj-rib-in-pre, vpnv6 adj-rib-in-post, vpnv6 loc-rib, vpnv6 adj-rib-out-post"
     And command "grep conn=3.type=peer_up.peer=0.0.0.0 /tmp/bgp_bmp_vpn.log" in namespace "h1" should eventually contain "sent_caps=1,65 sent_mp=2/128"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=3 table=loc_rib/vpn routes=2 eor=vpnv6 prefixes=[65001:11]2001:db8:1::/48,[65001:21]2001:db8:2::/48"
     And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=3 table=192.168.50.2/pre routes=1 eor=ipv4 prefixes=10.2.1.0/24"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-In: initial dump complete, 3 routes"
+    And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 1 routes"
+    # What z2 is sent of VPN-IPv6 is told still; of VPN-IPv4, no more: the
+    # session of the IPv6 addresses is dumped behind the other one.
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should eventually contain "conn=3 table=2001:db8:50::2/out/vpn routes=1 eor=vpnv6 prefixes=[65001:11]2001:db8:1::/48"
+    And command "cat /tmp/bgp_bmp_vpn.log.rib" in namespace "h1" should not contain "conn=3 table=192.168.50.2/out"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Loc-RIB: initial dump complete, 2 routes"
     When I apply command "set router bgp vrf vrf-red afi-safi ipv4 network 10.2.5.0/24" in namespace "z2"
     Then show command "show bgp vpnv4" in namespace "z1" should eventually contain "10.2.5.0/24"
