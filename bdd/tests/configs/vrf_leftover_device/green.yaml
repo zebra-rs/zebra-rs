@@ -1,0 +1,13 @@
+# VRF blue is not named: v1 is in VRF green. g1 in the global table.
+vrf:
+- name: green
+interface:
+- if-name: v1
+  vrf: green
+  ipv4:
+    address:
+    - 10.0.30.1/24
+- if-name: g1
+  ipv4:
+    address:
+    - 10.0.20.1/24

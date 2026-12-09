@@ -1,0 +1,14 @@
+# green.yaml and one more VRF, teal, with no interface.
+vrf:
+- name: green
+- name: teal
+interface:
+- if-name: v1
+  vrf: green
+  ipv4:
+    address:
+    - 10.0.30.1/24
+- if-name: g1
+  ipv4:
+    address:
+    - 10.0.20.1/24
