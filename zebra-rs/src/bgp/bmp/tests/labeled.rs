@@ -21,6 +21,7 @@ const LU6: BmpFamily = BmpFamily::LabelV6;
 const PRE: BmpView = BmpView::PrePolicy;
 const POST: BmpView = BmpView::PostPolicy;
 const LOC: BmpView = BmpView::LocRib;
+const OUT: BmpView = BmpView::OutPost;
 
 /// A session that carries IPv4 unicast and both labeled families,
 /// without path identifiers.
@@ -504,6 +505,70 @@ fn the_loc_rib_is_counted_per_family() {
                 safi: 4,
                 routes: 3
             },
+        ]
+    );
+}
+
+/// RFC 8671: what a neighbor is sent of the labeled families. The row
+/// of its Adj-RIB-Out is the path as it goes out (`advertised_form`):
+/// the label the router sends, and the next hop among the attributes.
+#[tokio::test]
+async fn what_a_neighbor_is_sent_of_labeled_unicast_is_dumped_and_followed() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.shown(&station, &[(LU4, OUT), (LU6, OUT)]);
+    router.sent_neighbor(2, labeled());
+    let sent = |prefix: &str, id: u32, path: &str, label: u32| {
+        let mut sent = row(9, prefix.parse().unwrap(), path, Some(label));
+        sent.local_id = id;
+        sent
+    };
+    let p4 = "10.1.0.0/16".parse().unwrap();
+    let p6 = "2001:db8:1::/48".parse().unwrap();
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out
+        .v4lu
+        .record_out(p4, sent("10.1.0.0/16", 1, "65001 65009", 24_100), false);
+    adj_out
+        .v6lu
+        .record_out(p6, sent("2001:db8:1::/48", 2, "65001", 24_200), false);
+    router.sent_upkeep();
+
+    let mut conn = opened(&mut router, &station, &[65002]).await;
+    router.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 4).await,
+        [
+            "65002/out +10.1.0.0/16 label=24100 via 192.0.2.9 path=65001 65009",
+            "65002/out eor label-v4",
+            "65002/out +2001:db8:1::/48 label=24200 via 2001:db8::9 path=65001",
+            "65002/out eor label-v6",
+        ]
+    );
+
+    // Another label for the same path is a change; the same row is
+    // none; a withdrawal takes the route out.
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out
+        .v4lu
+        .record_out(p4, sent("10.1.0.0/16", 1, "65001 65009", 24_101), false);
+    adj_out
+        .v6lu
+        .record_out(p6, sent("2001:db8:1::/48", 2, "65001", 24_200), false);
+    router.sent_upkeep();
+    assert_eq!(
+        read(&mut conn, 1).await,
+        ["65002/out +10.1.0.0/16 label=24101 via 192.0.2.9 path=65001 65009"]
+    );
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out.v4lu.remove(p4, 0);
+    adj_out.v6lu.remove(p6, 0);
+    router.sent_upkeep();
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "65002/out -10.1.0.0/16 label",
+            "65002/out -2001:db8:1::/48 label",
         ]
     );
 }

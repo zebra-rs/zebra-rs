@@ -1,3 +1,4 @@
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -55,7 +56,7 @@ impl RibDirection for Out {
 
 /// What changed in an Adj-RIB-Out since it was last read: the paths
 /// that were put in, replaced by one that says something else, or taken
-/// out, each by its prefix and the identifier its row has. Kept only
+/// out, each by its key and the identifier its row has. Kept only
 /// while somebody reads it (BMP, RFC 8671): see
 /// [`AdjRibTable::watch`].
 #[derive(Debug)]
@@ -74,19 +75,29 @@ impl<P: Ord> SentJournal<P> {
 }
 
 /// Whether a neighbor that was sent `old` is told nothing new by `new`:
-/// the same attributes — the ones policy left, with the next hop — and,
-/// in a family that has one, the same label. Which candidate of the
-/// Loc-RIB the path is does not show on the wire.
+/// the same attributes — the ones policy left, with the next hop — and
+/// the same of what the row keeps beside them for the NLRI: the label
+/// of a labeled or VPN route, and the fields of an EVPN or MUP route
+/// that are no part of its key. Which candidate of the Loc-RIB the path
+/// is does not show on the wire.
 fn same_sent(old: &BgpRib, new: &BgpRib) -> bool {
     old.nexthop == new.nexthop
         && old.label == new.label
+        && old.local_label == new.local_label
+        && old.esi == new.esi
+        && old.evpn_label2 == new.evpn_label2
+        && old.evpn_gw_ip == new.evpn_gw_ip
+        && old.smet_flags == new.smet_flags
+        && old.igmp_max_resp_time == new.igmp_max_resp_time
+        && old.mup_st1 == new.mup_st1
         && (Arc::ptr_eq(&old.attr, &new.attr) || old.attr == new.attr)
 }
 
-/// Per-AFI Adj-RIB table, generic over the prefix type `P` (defaults
-/// to `Ipv4Net` so existing `AdjRibTable<D>` uses are unchanged). The
-/// direction marker `D` selects which path-id field disambiguates
-/// AddPath candidates; both are independent of `P`.
+/// An Adj-RIB table of one family, generic over what its routes are
+/// keyed by: a prefix (`Ipv4Net`, the default, or `Ipv6Net`), or the
+/// key of an EVPN route, a MUP route, a flow specification or a
+/// Link-State object. The direction marker `D` selects which path-id
+/// field disambiguates AddPath candidates; it is independent of `P`.
 ///
 /// The third field is the journal of an Adj-RIB-Out that is followed
 /// ([`Self::watch`]); `None` for a table nobody follows, and for every
@@ -98,39 +109,63 @@ pub struct AdjRibTable<D: RibDirection, P = Ipv4Net>(
     Option<SentJournal<P>>,
 );
 
-impl<D: RibDirection, P: Ord + Copy> AdjRibTable<D, P> {
+/// Per-RD Adj-RIB table for EVPN routes, keyed on `EvpnPrefix`.
+pub type AdjRibEvpnTable<D> = AdjRibTable<D, EvpnPrefix>;
+
+/// Per-RD Adj-RIB table for MUP (SAFI 85) routes, keyed on the RD-free
+/// `MupPrefix`.
+pub type AdjRibMupTable<D> = AdjRibTable<D, MupPrefix>;
+
+/// Adj-RIB table for Flow Specification routes (RFC 8955/8956), keyed on
+/// the whole `FlowspecNlri` (exact match — Flowspec is not a prefix
+/// trie).
+pub type AdjRibFlowspecTable<D> = AdjRibTable<D, FlowspecNlri>;
+
+/// Adj-RIB table for BGP Link-State routes (RFC 9552, AFI 16388 / SAFI
+/// 71), keyed on `BgpLsNlri` (exact match — every Node/Link/Prefix
+/// object is a distinct key). BGP-LS has no AddPath, so the path-id is
+/// always 0 and there is one candidate per NLRI per peer.
+pub type AdjRibBgpLsTable<D> = AdjRibTable<D, BgpLsNlri>;
+
+impl<D: RibDirection, P: Ord + Clone> AdjRibTable<D, P> {
     pub fn new() -> Self {
         Self(BTreeMap::new(), PhantomData, None)
     }
 
     // Add a route using the direction-specific ID field
     pub fn add(&mut self, prefix: P, route: BgpRib) -> Option<BgpRib> {
+        // A table that is followed names the route in its journal; the
+        // entry below takes the key.
+        let noted = self.2.is_some().then(|| prefix.clone());
         let candidates = self.0.entry(prefix).or_default();
 
         let route_id = D::get_id(&route);
         // Find existing route with same ID (for AddPath support)
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == route_id) {
-            // Replace existing route with same ID and return the old one
-            let old_route = std::mem::replace(&mut candidates[pos], route);
-            if let Some(journal) = &mut self.2
-                && !same_sent(&old_route, &candidates[pos])
-            {
-                journal.note(prefix, route_id);
-            }
-            Some(old_route)
-        } else {
-            // No existing route with this ID, insert new route
-            candidates.push(route);
-            if let Some(journal) = &mut self.2 {
-                journal.note(prefix, route_id);
-            }
-            None
+        let (old_route, changed) =
+            if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == route_id) {
+                // Replace existing route with same ID and return the old one
+                let old_route = std::mem::replace(&mut candidates[pos], route);
+                let changed = noted.is_some() && !same_sent(&old_route, &candidates[pos]);
+                (Some(old_route), changed)
+            } else {
+                // No existing route with this ID, insert new route
+                candidates.push(route);
+                (None, true)
+            };
+        if changed
+            && let Some(journal) = &mut self.2
+            && let Some(prefix) = noted
+        {
+            journal.note(prefix, route_id);
         }
+        old_route
     }
 
-    // Remove a route using the direction-specific ID field
-    pub fn remove(&mut self, prefix: P, id: u32) -> Option<BgpRib> {
-        let candidates = self.0.get_mut(&prefix)?;
+    // Remove a route using the direction-specific ID field. The key is
+    // taken by value or by reference, whichever the caller has.
+    pub fn remove(&mut self, prefix: impl Borrow<P>, id: u32) -> Option<BgpRib> {
+        let prefix = prefix.borrow();
+        let candidates = self.0.get_mut(prefix)?;
 
         // Find and remove route with matching ID
         if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == id) {
@@ -138,18 +173,18 @@ impl<D: RibDirection, P: Ord + Copy> AdjRibTable<D, P> {
 
             // Clean up empty vector
             if candidates.is_empty() {
-                self.0.remove(&prefix);
+                self.0.remove(prefix);
             }
             if let Some(journal) = &mut self.2 {
-                journal.note(prefix, id);
+                journal.note(prefix.clone(), id);
             }
 
             Some(removed_route)
         } else if id == 0 && D::ZERO_ID_WILDCARD {
-            let gone = self.0.remove(&prefix);
+            let gone = self.0.remove(prefix);
             if let Some(journal) = &mut self.2 {
                 for row in gone.iter().flatten() {
-                    journal.note(prefix, D::get_id(row));
+                    journal.note(prefix.clone(), D::get_id(row));
                 }
             }
             None
@@ -159,7 +194,7 @@ impl<D: RibDirection, P: Ord + Copy> AdjRibTable<D, P> {
     }
 }
 
-impl<P: Ord + Copy> AdjRibTable<Out, P> {
+impl<P: Ord + Clone> AdjRibTable<Out, P> {
     /// Record an outbound best path, returning the prior best (for the
     /// caller's re-send dedup). In non-AddPath mode a prefix carries exactly
     /// one advertised path, so replace the whole entry: `add` keys Out rows by
@@ -171,19 +206,21 @@ impl<P: Ord + Copy> AdjRibTable<Out, P> {
         if add_path {
             self.add(prefix, route)
         } else {
-            let was = self.0.insert(prefix, vec![route]).unwrap_or_default();
-            if let Some(journal) = &mut self.2 {
-                // The one path the neighbor holds for the prefix: noted
-                // when it says something else than the one before, under
-                // the identifier of each row that is involved.
-                let now = &self.0[&prefix][0];
-                if !(was.len() == 1 && same_sent(&was[0], now)) {
-                    journal.note(prefix, now.local_id);
-                    for row in &was {
-                        journal.note(prefix, row.local_id);
-                    }
+            let Some(journal) = &mut self.2 else {
+                let was = self.0.insert(prefix, vec![route]).unwrap_or_default();
+                return was.into_iter().next();
+            };
+            // The one path the neighbor holds for the prefix: noted
+            // when it says something else than the one before, under
+            // the identifier of each row that is involved.
+            let was = self.0.get(&prefix).map(Vec::as_slice).unwrap_or_default();
+            if !(was.len() == 1 && same_sent(&was[0], &route)) {
+                journal.note(prefix.clone(), route.local_id);
+                for row in was {
+                    journal.note(prefix.clone(), row.local_id);
                 }
             }
+            let was = self.0.insert(prefix, vec![route]).unwrap_or_default();
             was.into_iter().next()
         }
     }
@@ -220,7 +257,7 @@ impl<P: Ord + Copy> AdjRibTable<Out, P> {
         };
         for (prefix, rows) in &self.0 {
             for row in rows {
-                journal.note(*prefix, row.local_id);
+                journal.note(prefix.clone(), row.local_id);
             }
         }
     }
@@ -234,8 +271,8 @@ impl<P: Ord + Copy> AdjRibTable<Out, P> {
         }
     }
 
-    /// What was noted since the last call: each path once, by prefix and
-    /// by the identifier of its row, in the order of the prefixes.
+    /// What was noted since the last call: each path once, by key and
+    /// by the identifier of its row, in the order of the keys.
     pub fn take_noted(&mut self) -> BTreeSet<(P, u32)> {
         match &mut self.2 {
             Some(journal) => std::mem::take(&mut journal.changed),
@@ -244,238 +281,111 @@ impl<P: Ord + Copy> AdjRibTable<Out, P> {
     }
 }
 
-/// Per-RD Adj-RIB-In/Out table for EVPN routes.
+/// The Adj-RIB-Out tables of a family that has one for each route
+/// distinguisher — VPN, EVPN, MUP — read as the map they are kept in.
 ///
-/// Mirrors `AdjRibTable<D>` but keyed on `EvpnPrefix` (exact match) instead
-/// of `Ipv4Net`. The `D` type parameter selects which path-id field to use
-/// for AddPath disambiguation, exactly as for the IPv4 table.
+/// A table is made the first time a route is recorded under its
+/// distinguisher, long after the family was first followed
+/// ([`Self::watch`]), so the map hands the tables out for writing
+/// itself: a new one is followed from its first row, and which tables
+/// were written is kept ([`Self::take_noted`] looks at those alone —
+/// there may be thousands).
 #[derive(Debug)]
-pub struct AdjRibEvpnTable<D: RibDirection>(pub BTreeMap<EvpnPrefix, Vec<BgpRib>>, PhantomData<D>);
-
-impl<D: RibDirection> AdjRibEvpnTable<D> {
-    pub fn new() -> Self {
-        Self(BTreeMap::new(), PhantomData)
-    }
-
-    pub fn add(&mut self, prefix: EvpnPrefix, route: BgpRib) -> Option<BgpRib> {
-        let candidates = self.0.entry(prefix).or_default();
-
-        let route_id = D::get_id(&route);
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == route_id) {
-            let old_route = candidates[pos].clone();
-            candidates[pos] = route;
-            Some(old_route)
-        } else {
-            candidates.push(route);
-            None
-        }
-    }
-
-    pub fn remove(&mut self, prefix: &EvpnPrefix, id: u32) -> Option<BgpRib> {
-        let candidates = self.0.get_mut(prefix)?;
-
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == id) {
-            let removed_route = candidates.remove(pos);
-
-            if candidates.is_empty() {
-                self.0.remove(prefix);
-            }
-
-            Some(removed_route)
-        } else if id == 0 && D::ZERO_ID_WILDCARD {
-            self.0.remove(prefix);
-            None
-        } else {
-            None
-        }
-    }
+pub struct SentByRd<P> {
+    tables: BTreeMap<RouteDistinguisher, AdjRibTable<Out, P>>,
+    /// The flag the tables raise, while the family is followed.
+    noted: Option<Arc<AtomicBool>>,
+    /// The tables handed out for writing since they were last read.
+    written: BTreeSet<RouteDistinguisher>,
 }
 
-impl AdjRibEvpnTable<Out> {
-    /// Record the path a neighbor is sent for `prefix`, returning the one
-    /// it replaces: [`AdjRibTable::record_out`] for an EVPN route. A
-    /// neighbor without Add-Path holds one path for a route, so the entry
-    /// is replaced whole.
-    pub fn record_out(
-        &mut self,
-        prefix: EvpnPrefix,
-        route: BgpRib,
-        add_path: bool,
-    ) -> Option<BgpRib> {
-        if add_path {
-            self.add(prefix, route)
-        } else {
-            let previous = self.0.get(&prefix).and_then(|rows| rows.first()).cloned();
-            self.0.insert(prefix, vec![route]);
-            previous
-        }
-    }
-}
-
-impl<D: RibDirection> Default for AdjRibEvpnTable<D> {
+impl<P> Default for SentByRd<P> {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Per-RD Adj-RIB table for MUP (SAFI 85) routes, keyed on the RD-free
-/// `MupPrefix` (exact match). The RD is the outer
-/// `BTreeMap<RouteDistinguisher, AdjRibMupTable<D>>` key, mirroring
-/// `AdjRibEvpnTable<D>`; the `D` marker selects the path-id field for
-/// AddPath disambiguation.
-#[derive(Debug)]
-pub struct AdjRibMupTable<D: RibDirection>(pub BTreeMap<MupPrefix, Vec<BgpRib>>, PhantomData<D>);
-
-impl<D: RibDirection> AdjRibMupTable<D> {
-    pub fn new() -> Self {
-        Self(BTreeMap::new(), PhantomData)
-    }
-
-    pub fn add(&mut self, prefix: MupPrefix, route: BgpRib) -> Option<BgpRib> {
-        let candidates = self.0.entry(prefix).or_default();
-
-        let route_id = D::get_id(&route);
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == route_id) {
-            let old_route = candidates[pos].clone();
-            candidates[pos] = route;
-            Some(old_route)
-        } else {
-            candidates.push(route);
-            None
-        }
-    }
-
-    pub fn remove(&mut self, prefix: &MupPrefix, id: u32) -> Option<BgpRib> {
-        let candidates = self.0.get_mut(prefix)?;
-
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == id) {
-            let removed_route = candidates.remove(pos);
-
-            if candidates.is_empty() {
-                self.0.remove(prefix);
-            }
-
-            Some(removed_route)
-        } else if id == 0 && D::ZERO_ID_WILDCARD {
-            self.0.remove(prefix);
-            None
-        } else {
-            None
+        SentByRd {
+            tables: BTreeMap::new(),
+            noted: None,
+            written: BTreeSet::new(),
         }
     }
 }
 
-impl<D: RibDirection> Default for AdjRibMupTable<D> {
-    fn default() -> Self {
-        Self::new()
+impl<P> std::ops::Deref for SentByRd<P> {
+    type Target = BTreeMap<RouteDistinguisher, AdjRibTable<Out, P>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.tables
     }
 }
 
-/// Adj-RIB-In/Out table for Flow Specification routes, keyed on
-/// `FlowspecNlri` (exact match — overlapping flow specs coexist, so no
-/// prefix trie). Mirrors `AdjRibEvpnTable<D>`; the `D` marker selects
-/// the path-id field for AddPath disambiguation.
-#[derive(Debug)]
-pub struct AdjRibFlowspecTable<D: RibDirection>(
-    pub BTreeMap<FlowspecNlri, Vec<BgpRib>>,
-    PhantomData<D>,
-);
-
-impl<D: RibDirection> AdjRibFlowspecTable<D> {
-    pub fn new() -> Self {
-        Self(BTreeMap::new(), PhantomData)
+impl<P: Ord + Clone> SentByRd<P> {
+    /// The table of `rd`, to write to; made if there is none.
+    pub fn table(&mut self, rd: RouteDistinguisher) -> &mut AdjRibTable<Out, P> {
+        let noted = self.noted.as_ref();
+        if noted.is_some() {
+            self.written.insert(rd);
+        }
+        self.tables.entry(rd).or_insert_with(|| {
+            let mut table = AdjRibTable::new();
+            table.watch(noted);
+            table
+        })
     }
 
-    pub fn add(&mut self, nlri: FlowspecNlri, route: BgpRib) -> Option<BgpRib> {
-        let candidates = self.0.entry(nlri).or_default();
+    /// The table of `rd`, to write to, if there is one.
+    pub fn get_mut(&mut self, rd: &RouteDistinguisher) -> Option<&mut AdjRibTable<Out, P>> {
+        let table = self.tables.get_mut(rd)?;
+        if self.noted.is_some() {
+            self.written.insert(*rd);
+        }
+        Some(table)
+    }
 
-        let route_id = D::get_id(&route);
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == route_id) {
-            let old_route = candidates[pos].clone();
-            candidates[pos] = route;
-            Some(old_route)
-        } else {
-            candidates.push(route);
-            None
+    /// [`AdjRibTable::watch`] for every table there is, and for every
+    /// one that is made from here on.
+    pub fn watch(&mut self, noted: Option<&Arc<AtomicBool>>) {
+        self.noted = noted.cloned();
+        if noted.is_none() {
+            self.written.clear();
+        }
+        for table in self.tables.values_mut() {
+            table.watch(noted);
         }
     }
 
-    pub fn remove(&mut self, nlri: &FlowspecNlri, id: u32) -> Option<BgpRib> {
-        let candidates = self.0.get_mut(nlri)?;
+    /// Whether the tables are followed ([`Self::watch`]).
+    #[cfg(test)]
+    pub fn is_watched(&self) -> bool {
+        self.noted.is_some()
+    }
 
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == id) {
-            let removed_route = candidates.remove(pos);
-
-            if candidates.is_empty() {
-                self.0.remove(nlri);
-            }
-
-            Some(removed_route)
-        } else if id == 0 && D::ZERO_ID_WILDCARD {
-            self.0.remove(nlri);
-            None
-        } else {
-            None
+    /// [`AdjRibTable::note_all`] for every table.
+    pub fn note_all(&mut self) {
+        if self.noted.is_none() {
+            return;
         }
-    }
-}
-
-impl<D: RibDirection> Default for AdjRibFlowspecTable<D> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Adj-RIB-In/Out table for BGP Link-State routes (RFC 9552, AFI 16388 /
-/// SAFI 71), keyed on `BgpLsNlri` (exact match — every Node/Link/Prefix
-/// object is a distinct key). Mirrors `AdjRibFlowspecTable<D>`. BGP-LS has
-/// no AddPath, so the path-id is always 0 and there is one candidate per
-/// NLRI per peer.
-#[derive(Debug)]
-pub struct AdjRibBgpLsTable<D: RibDirection>(pub BTreeMap<BgpLsNlri, Vec<BgpRib>>, PhantomData<D>);
-
-impl<D: RibDirection> AdjRibBgpLsTable<D> {
-    pub fn new() -> Self {
-        Self(BTreeMap::new(), PhantomData)
-    }
-
-    pub fn add(&mut self, nlri: BgpLsNlri, route: BgpRib) -> Option<BgpRib> {
-        let candidates = self.0.entry(nlri).or_default();
-
-        let route_id = D::get_id(&route);
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == route_id) {
-            let old_route = candidates[pos].clone();
-            candidates[pos] = route;
-            Some(old_route)
-        } else {
-            candidates.push(route);
-            None
+        for (rd, table) in &mut self.tables {
+            table.note_all();
+            self.written.insert(*rd);
         }
     }
 
-    pub fn remove(&mut self, nlri: &BgpLsNlri, id: u32) -> Option<BgpRib> {
-        let candidates = self.0.get_mut(nlri)?;
-
-        if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == id) {
-            let removed_route = candidates.remove(pos);
-
-            if candidates.is_empty() {
-                self.0.remove(nlri);
-            }
-
-            Some(removed_route)
-        } else if id == 0 && D::ZERO_ID_WILDCARD {
-            self.0.remove(nlri);
-            None
-        } else {
-            None
-        }
+    /// Drop every table: the session ended, and its end says of every
+    /// route that it is gone. The family stays followed.
+    pub fn clear(&mut self) {
+        self.tables.clear();
+        self.written.clear();
     }
-}
 
-impl<D: RibDirection> Default for AdjRibBgpLsTable<D> {
-    fn default() -> Self {
-        Self::new()
+    /// What the tables noted since the last call
+    /// ([`AdjRibTable::take_noted`]), under the distinguisher of each.
+    pub fn take_noted(&mut self) -> Vec<(RouteDistinguisher, BTreeSet<(P, u32)>)> {
+        std::mem::take(&mut self.written)
+            .into_iter()
+            .filter_map(|rd| {
+                let noted = self.tables.get_mut(&rd)?.take_noted();
+                (!noted.is_empty()).then_some((rd, noted))
+            })
+            .collect()
     }
 }
 
@@ -490,14 +400,14 @@ pub struct AdjRib<D: RibDirection> {
     pub v4lu: AdjRibTable<D>,
     // IPv6 Labeled-Unicast (SAFI 4)
     pub v6lu: AdjRibTable<D, Ipv6Net>,
-    // IPv4 VPN
-    pub v4vpn: BTreeMap<RouteDistinguisher, AdjRibTable<D>>,
-    // IPv6 VPN
-    pub v6vpn: BTreeMap<RouteDistinguisher, AdjRibTable<D, Ipv6Net>>,
+    // IPv4 VPN, per Route Distinguisher
+    pub v4vpn: SentByRd<Ipv4Net>,
+    // IPv6 VPN, per Route Distinguisher
+    pub v6vpn: SentByRd<Ipv6Net>,
     // EVPN, per Route Distinguisher
-    pub evpn: BTreeMap<RouteDistinguisher, AdjRibEvpnTable<D>>,
+    pub evpn: SentByRd<EvpnPrefix>,
     // MUP (SAFI 85), per Route Distinguisher
-    pub mup: BTreeMap<RouteDistinguisher, AdjRibMupTable<D>>,
+    pub mup: SentByRd<MupPrefix>,
     // IPv4 Flow Specification (AFI 1, SAFI 133)
     pub flowspec_v4: AdjRibFlowspecTable<D>,
     // IPv6 Flow Specification (AFI 2, SAFI 133)
@@ -513,10 +423,10 @@ impl<D: RibDirection> AdjRib<D> {
             v6: AdjRibTable::new(),
             v4lu: AdjRibTable::new(),
             v6lu: AdjRibTable::new(),
-            v4vpn: BTreeMap::new(),
-            v6vpn: BTreeMap::new(),
-            evpn: BTreeMap::new(),
-            mup: BTreeMap::new(),
+            v4vpn: SentByRd::default(),
+            v6vpn: SentByRd::default(),
+            evpn: SentByRd::default(),
+            mup: SentByRd::default(),
             flowspec_v4: AdjRibFlowspecTable::new(),
             flowspec_v6: AdjRibFlowspecTable::new(),
             bgp_ls: AdjRibBgpLsTable::new(),
@@ -525,7 +435,7 @@ impl<D: RibDirection> AdjRib<D> {
 }
 
 // Default implementation for AdjRibTable<D, P> - needed for or_default()
-impl<D: RibDirection, P: Ord + Copy> Default for AdjRibTable<D, P> {
+impl<D: RibDirection, P: Ord + Clone> Default for AdjRibTable<D, P> {
     fn default() -> Self {
         Self::new()
     }
@@ -762,11 +672,7 @@ impl AdjRib<Out> {
         add_path: bool,
     ) -> Option<BgpRib> {
         match rd {
-            Some(rd) => self
-                .v4vpn
-                .entry(rd)
-                .or_default()
-                .record_out(prefix, route, add_path),
+            Some(rd) => self.v4vpn.table(rd).record_out(prefix, route, add_path),
             None => self.v4.record_out(prefix, route, add_path),
         }
     }
@@ -779,7 +685,7 @@ impl AdjRib<Out> {
         id: u32,
     ) -> Option<BgpRib> {
         match rd {
-            Some(rd) => self.v4vpn.entry(rd).or_default().remove(prefix, id),
+            Some(rd) => self.v4vpn.get_mut(&rd)?.remove(prefix, id),
             None => self.v4.remove(prefix, id),
         }
     }
@@ -803,9 +709,12 @@ impl AdjRib<Out> {
     }
 
     // Check table has prefix.
-    pub fn contains_key(&mut self, rd: Option<RouteDistinguisher>, prefix: &Ipv4Net) -> bool {
+    pub fn contains_key(&self, rd: Option<RouteDistinguisher>, prefix: &Ipv4Net) -> bool {
         match rd {
-            Some(rd) => self.v4vpn.entry(rd).or_default().0.contains_key(prefix),
+            Some(rd) => self
+                .v4vpn
+                .get(&rd)
+                .is_some_and(|table| table.0.contains_key(prefix)),
             None => self.v4.0.contains_key(prefix),
         }
     }
@@ -819,10 +728,7 @@ impl AdjRib<Out> {
         route: BgpRib,
         add_path: bool,
     ) -> Option<BgpRib> {
-        self.evpn
-            .entry(rd)
-            .or_default()
-            .record_out(prefix, route, add_path)
+        self.evpn.table(rd).record_out(prefix, route, add_path)
     }
 
     pub fn remove_evpn(
@@ -831,7 +737,7 @@ impl AdjRib<Out> {
         prefix: &EvpnPrefix,
         id: u32,
     ) -> Option<BgpRib> {
-        self.evpn.entry(rd).or_default().remove(prefix, id)
+        self.evpn.get_mut(&rd)?.remove(prefix, id)
     }
 
     pub fn add_mup(
@@ -840,7 +746,7 @@ impl AdjRib<Out> {
         prefix: MupPrefix,
         route: BgpRib,
     ) -> Option<BgpRib> {
-        self.mup.entry(rd).or_default().add(prefix, route)
+        self.mup.table(rd).add(prefix, route)
     }
 
     pub fn remove_mup(
@@ -849,7 +755,7 @@ impl AdjRib<Out> {
         prefix: &MupPrefix,
         id: u32,
     ) -> Option<BgpRib> {
-        self.mup.entry(rd).or_default().remove(prefix, id)
+        self.mup.get_mut(&rd)?.remove(prefix, id)
     }
 
     pub fn add_flowspec(&mut self, afi: Afi, nlri: FlowspecNlri, route: BgpRib) -> Option<BgpRib> {
@@ -958,5 +864,103 @@ mod tests {
         t.add(prefix(), out_rib(5));
         assert!(t.remove(prefix(), 0).is_none(), "no exact id-0 match…");
         assert!(!t.0.contains_key(&prefix()), "…but the wildcard cleared it");
+    }
+
+    fn rd(text: &str) -> RouteDistinguisher {
+        text.parse().unwrap()
+    }
+
+    /// A table keyed by something that is no prefix — here a flow
+    /// specification — is the same table: the key is taken by value or
+    /// by reference, and a table that is followed notes it.
+    #[test]
+    fn a_table_of_another_key_adds_removes_and_notes() {
+        let flow = |id| FlowspecNlri {
+            id,
+            afi: Afi::Ip,
+            components: Vec::new(),
+        };
+        let noted = Arc::new(AtomicBool::new(false));
+        let mut t: AdjRibFlowspecTable<Out> = AdjRibTable::new();
+        t.add(flow(0), out_rib(5));
+        assert!(t.take_noted().is_empty(), "nobody follows it yet");
+
+        t.watch(Some(&noted));
+        assert!(t.add(flow(0), out_rib(5)).is_some());
+        assert!(t.take_noted().is_empty(), "the same row says nothing");
+        t.add(flow(7), out_rib(7));
+        assert!(noted.swap(false, Ordering::Relaxed));
+        assert_eq!(Vec::from_iter(t.take_noted()), [(flow(7), 7)]);
+
+        // By reference, and with the wildcard of the Out direction.
+        let seven = flow(7);
+        assert!(t.remove(&seven, 7).is_some());
+        assert!(t.remove(flow(0), 0).is_none());
+        assert!(t.0.is_empty());
+        assert_eq!(Vec::from_iter(t.take_noted()), [(flow(0), 5), (flow(7), 7)]);
+    }
+
+    /// The tables of a family that has one for each distinguisher: one
+    /// that is made after the family began to be followed is followed
+    /// from its first row, and only the tables that were written are
+    /// read.
+    #[test]
+    fn a_table_made_under_a_new_distinguisher_is_followed_from_its_first_row() {
+        let noted = Arc::new(AtomicBool::new(false));
+        let mut tables: SentByRd<Ipv4Net> = SentByRd::default();
+        tables
+            .table(rd("65000:1"))
+            .record_out(prefix(), out_rib(1), false);
+        assert!(tables.take_noted().is_empty(), "nobody follows them yet");
+
+        tables.watch(Some(&noted));
+        assert!(tables.is_watched());
+        assert!(
+            tables.take_noted().is_empty(),
+            "what was there is not noted"
+        );
+        tables
+            .table(rd("65000:2"))
+            .record_out(prefix(), out_rib(2), false);
+        assert!(noted.swap(false, Ordering::Relaxed));
+        let said = tables.take_noted();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, rd("65000:2"));
+        assert_eq!(Vec::from_iter(said[0].1.clone()), [(prefix(), 2)]);
+        assert!(tables.take_noted().is_empty(), "read once");
+
+        // A table that is there is written through `get_mut`; one that
+        // is not is not made by asking for it.
+        assert!(tables.get_mut(&rd("65000:9")).is_none());
+        assert_eq!(tables.len(), 2);
+        tables.get_mut(&rd("65000:1")).unwrap().remove(prefix(), 0);
+        let said = tables.take_noted();
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, rd("65000:1"));
+
+        // Everything again, for a reader that is to be told all.
+        tables.note_all();
+        assert_eq!(tables.take_noted().len(), 1, "one table has a row left");
+
+        // The end of the session: nothing is left, nothing is said, and
+        // the next table is followed still.
+        tables
+            .table(rd("65000:3"))
+            .record_out(prefix(), out_rib(3), false);
+        tables.clear();
+        assert!(tables.is_empty());
+        assert!(tables.take_noted().is_empty());
+        tables
+            .table(rd("65000:3"))
+            .record_out(prefix(), out_rib(3), false);
+        assert_eq!(tables.take_noted().len(), 1);
+
+        // Nobody follows any more: the tables stop noting.
+        tables.watch(None);
+        tables
+            .table(rd("65000:4"))
+            .record_out(prefix(), out_rib(4), false);
+        tables.table(rd("65000:3")).remove(prefix(), 0);
+        assert!(tables.take_noted().is_empty());
     }
 }

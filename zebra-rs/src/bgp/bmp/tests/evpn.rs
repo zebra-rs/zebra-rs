@@ -26,6 +26,7 @@ const EVPN: BmpFamily = BmpFamily::Evpn;
 const PRE: BmpView = BmpView::PrePolicy;
 const POST: BmpView = BmpView::PostPolicy;
 const LOC: BmpView = BmpView::LocRib;
+const OUT: BmpView = BmpView::OutPost;
 
 /// The two distinguishers most routes here are under.
 const RED: &str = "65000:1";
@@ -908,6 +909,84 @@ fn the_loc_rib_counts_evpn_over_its_distinguishers() {
             },
         ]
     );
+}
+
+/// RFC 8671: what a neighbor is sent of EVPN — a table for each
+/// distinguisher, the NLRI put together from the row as it is for the
+/// other views, each path under its own identifier for a neighbor that
+/// is sent them.
+#[tokio::test]
+async fn what_a_neighbor_is_sent_of_evpn_is_dumped_and_followed() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.shown(&station, &[(EVPN, OUT)]);
+    router.sent_neighbor(2, PeerFamilies::default().with(EVPN, Some(false)));
+    router.sent_neighbor(
+        3,
+        PeerFamilies::default()
+            .with(EVPN, Some(false))
+            .with_sent(EVPN),
+    );
+    // The Loc-RIB's candidate `id` from neighbor 9, as it goes out.
+    let sent = |id: u32, path: &str, label: u32| {
+        let mut sent = with_label(row(9, 0, path), label);
+        sent.local_id = id;
+        sent
+    };
+    for (ident, add_path) in [(2, false), (3, true)] {
+        let adj_out = &mut router.sent_to(ident).adj_out;
+        adj_out.record_out_evpn(rd(RED), mac(1), sent(1, "65001 65009", 100), add_path);
+        adj_out.record_out_evpn(rd(RED), mac(1), sent(2, "65001 65008", 100), add_path);
+        adj_out.record_out_evpn(rd(BLUE), imet("192.0.2.9"), sent(3, "65001", 0), add_path);
+    }
+    router.sent_upkeep();
+
+    let mut conn = opened(&mut router, &station, &[65002, 65003]).await;
+    router.dump("c1").await;
+    // The one path the plain neighbor holds for the route: the last.
+    let host = "[65000:1][2]:[0]:[48]:[02:00:00:00:00:01]";
+    let flood = "[65000:2][3]:[0]:[32]:[192.0.2.9]";
+    assert_eq!(
+        read(&mut conn, 3).await,
+        [
+            format!("65002/out +{host} label=100 via 192.0.2.9 path=65001 65008"),
+            format!("65002/out +{flood} via 192.0.2.9 path=65001"),
+            "65002/out eor evpn".to_string(),
+        ]
+    );
+    assert_eq!(
+        read_add_path(&mut conn, 4).await,
+        [
+            format!("65003/out +{host}#1 label=100 via 192.0.2.9 path=65001 65009"),
+            format!("65003/out +{host}#2 label=100 via 192.0.2.9 path=65001 65008"),
+            format!("65003/out +{flood}#3 via 192.0.2.9 path=65001"),
+            "65003/out eor evpn".to_string(),
+        ]
+    );
+
+    // One path of two is withdrawn from the neighbor with identifiers;
+    // the route from the one without, and a route under a new
+    // distinguisher is sent it.
+    router.sent_to(3).adj_out.remove_evpn(rd(RED), &mac(1), 1);
+    router.sent_upkeep();
+    assert_eq!(
+        read_add_path(&mut conn, 1).await,
+        [format!("65003/out -{host}#1 label=0")]
+    );
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out.remove_evpn(rd(RED), &mac(1), 0);
+    adj_out.record_out_evpn(rd("65000:3"), mac(2), sent(4, "65001", 200), false);
+    router.sent_upkeep();
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            format!("65002/out -{host} label=0"),
+            "65002/out +[65000:3][2]:[0]:[48]:[02:00:00:00:00:02] label=200 via 192.0.2.9 path=65001"
+                .to_string(),
+        ]
+    );
+    let peer = router.peers.get_by_idx(3).unwrap();
+    assert_eq!(super::super::adj_rib_out::routes(peer, EVPN, true), 2);
 }
 
 mod instance {

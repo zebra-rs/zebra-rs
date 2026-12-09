@@ -29,6 +29,7 @@ const MUP6: BmpFamily = BmpFamily::MupV6;
 const PRE: BmpView = BmpView::PrePolicy;
 const POST: BmpView = BmpView::PostPolicy;
 const LOC: BmpView = BmpView::LocRib;
+const OUT: BmpView = BmpView::OutPost;
 
 /// The two distinguishers most routes here are under.
 const RED: &str = "65000:1";
@@ -961,6 +962,108 @@ fn the_loc_rib_counts_each_mup_family() {
             },
         ]
     );
+}
+
+/// RFC 8671: what a neighbor is sent of MUP. The two families share
+/// the neighbor's tables, a route being of the family its key says, and
+/// the row keeps the next hop the route goes out with among its
+/// attributes (`mup_adj_out_attr`), under the identifier zero.
+#[tokio::test]
+async fn what_a_neighbor_is_sent_of_mup_is_dumped_and_followed() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add(
+        "c1",
+        super::adj_rib_in::showing(station.port(), &[(MUP4, OUT), (MUP6, OUT)]),
+    );
+    // A second target is shown the IPv4 family alone.
+    let other = Station::new().await;
+    router.add(
+        "c2",
+        super::adj_rib_in::showing(other.port(), &[(MUP4, OUT)]),
+    );
+    router.sent_neighbor(
+        2,
+        PeerFamilies::default()
+            .with(MUP4, Some(false))
+            .with(MUP6, Some(false)),
+    );
+    let sent = |path: &str, via: &str| {
+        let mut sent = row_via(9, 0, path, via);
+        sent.local_id = 0;
+        sent
+    };
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out.add_mup(
+        rd(RED),
+        isd("10.0.1.0/24"),
+        sent("65001 65009", "192.0.2.1"),
+    );
+    adj_out.add_mup(
+        rd(RED),
+        isd("2001:db8:1::/64"),
+        sent("65001", "2001:db8::1"),
+    );
+    adj_out.add_mup(
+        rd(BLUE),
+        st1("10.9.0.1/32"),
+        with_tunnel(sent("65001", "192.0.2.1"), 77),
+    );
+    router.sent_upkeep();
+
+    let mut conn = station.accept().await;
+    let mut conn2 = other.accept().await;
+    for _ in 0..2 {
+        assert_eq!(router.notice().await, "up");
+    }
+    for conn in [&mut conn, &mut conn2] {
+        assert!(matches!(conn.expect().await, BmpMessage::Initiation(_)));
+        assert_eq!(said(&conn.expect().await), "up 65002");
+    }
+    router.dump("c1").await;
+    router.dump("c2").await;
+    let v4 = [
+        "65002/out +[ISD][65000:1][10.0.1.0/24] afi=1 via 192.0.2.1 path=65001 65009",
+        "65002/out +[ST1][65000:2][ue=10.9.0.1/32][teid=77][qfi=9][ep=192.0.2.9] afi=1 via 192.0.2.1 path=65001",
+        "65002/out eor mup afi=1",
+    ];
+    assert_eq!(read(&mut conn, 3).await, v4);
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "65002/out +[ISD][65000:1][2001:db8:1::/64] afi=2 via 2001:db8::1 path=65001",
+            "65002/out eor mup afi=2",
+        ]
+    );
+    assert_eq!(read(&mut conn2, 3).await, v4);
+    let peer = router.peers.get_by_idx(2).unwrap();
+    assert_eq!(super::super::adj_rib_out::routes(peer, MUP4, false), 2);
+    assert_eq!(super::super::adj_rib_out::routes(peer, MUP6, false), 1);
+
+    // A session's tunnel changes, an IPv6 route goes and an IPv4 one:
+    // each target is told what is of a family it is shown.
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out.add_mup(
+        rd(BLUE),
+        st1("10.9.0.1/32"),
+        with_tunnel(sent("65001", "192.0.2.1"), 78),
+    );
+    adj_out.remove_mup(rd(RED), &isd("2001:db8:1::/64"), 0);
+    adj_out.remove_mup(rd(RED), &isd("10.0.1.0/24"), 0);
+    router.sent_upkeep();
+    let v4 = [
+        "65002/out -[ISD][65000:1][10.0.1.0/24] afi=1",
+        "65002/out +[ST1][65000:2][ue=10.9.0.1/32][teid=78][qfi=9][ep=192.0.2.9] afi=1 via 192.0.2.1 path=65001",
+    ];
+    assert_eq!(
+        read(&mut conn, 3).await,
+        [
+            v4[0],
+            "65002/out -[ISD][65000:1][2001:db8:1::/64] afi=2",
+            v4[1],
+        ]
+    );
+    assert_eq!(read(&mut conn2, 2).await, v4);
 }
 
 mod instance {

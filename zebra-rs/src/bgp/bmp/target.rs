@@ -44,11 +44,10 @@ use crate::context::{ProtoContext, Task};
 use crate::bgp::route::BgpRib;
 
 use super::adj_rib_in::{AdjInDump, DumpPeer, DumpStep};
-use super::adj_rib_out;
+use super::adj_rib_out::{self, SentAs};
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
 use super::event::{
     self, BmpEvent, BmpInstance, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute, Fed, NeighborRib,
-    RoutePath,
 };
 use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity, LocRibOwner};
 use super::stats::{StatsGather, WorkerCount};
@@ -995,16 +994,15 @@ impl TargetHandle {
 
     /// Queue one chunk of a neighbor's Adj-RIB-Out: `rows` of `family`,
     /// each route with the rows the table has for it, which end the
-    /// table when `done`. `add_path`: the neighbor is sent path
-    /// identifiers. `path_of` says what the neighbor is sent of a row; a
-    /// route it is not sent yet is passed by.
-    pub fn dump_sent<'a>(
+    /// tables when `done`. `sent` says what the neighbor is sent of a
+    /// row; a route it is not sent yet is passed by.
+    pub fn dump_sent<K: RouteName>(
         &mut self,
         name: &str,
         rib: NeighborRib,
         family: BmpFamily,
-        rows: impl Iterator<Item = (RouteKey, &'a [BgpRib])>,
-        path_of: impl Fn(&BgpRib) -> Option<RoutePath>,
+        rows: Vec<(K, &Vec<BgpRib>)>,
+        sent: SentAs,
         done: bool,
     ) {
         let add_path = rib.families.add_path_sent(family);
@@ -1012,8 +1010,8 @@ impl TargetHandle {
         let mut last = None;
         for (key, rows) in rows {
             for row in adj_rib_out::paths(rows, add_path) {
-                if let Some(path) = path_of(row) {
-                    let nlri = key.nlri(family, Some(row));
+                if let Some(path) = sent.path(family, row) {
+                    let nlri = sent.nlri(family, &key, row);
                     let route = rib.route_with(family, nlri, row.local_id, path, None);
                     self.feed(name, BmpEvent::Route(route));
                     count += 1;

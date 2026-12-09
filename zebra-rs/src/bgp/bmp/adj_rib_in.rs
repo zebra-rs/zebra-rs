@@ -458,7 +458,7 @@ impl AdjInDump {
         let shown: Vec<BmpFamily> = config
             .families(BmpView::OutPost)
             .into_iter()
-            .filter(|family| adj_rib_out::reported(*family) && adj_rib_out::held_here(*family))
+            .filter(|family| adj_rib_out::held_here(*family))
             .collect();
         let mut steps = VecDeque::new();
         for (ident, peer) in &peers {

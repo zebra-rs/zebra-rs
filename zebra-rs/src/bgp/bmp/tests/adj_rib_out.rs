@@ -45,7 +45,7 @@ impl Router {
     /// The session of the neighbor `ident` is Established and carries
     /// `families`. The neighbor is one the BGP task has: its Adj-RIB-Out
     /// is on it, and is followed if a target is shown it.
-    fn sent_neighbor(&mut self, ident: usize, families: PeerFamilies) {
+    pub(super) fn sent_neighbor(&mut self, ident: usize, families: PeerFamilies) {
         // The peers are numbered as they come.
         while self.peers.len() <= ident {
             let n = self.peers.len();
@@ -68,13 +68,13 @@ impl Router {
         self.bmp.sent_session_starts(peer);
     }
 
-    fn sent_to(&mut self, ident: usize) -> &mut Peer {
+    pub(super) fn sent_to(&mut self, ident: usize) -> &mut Peer {
         self.peers.get_mut_by_idx(ident).unwrap()
     }
 
     /// Whether the neighbor is sent the routes of `family` with path
     /// identifiers, as its session says.
-    fn add_path_to(&self, ident: usize, family: BmpFamily) -> bool {
+    pub(super) fn add_path_to(&self, ident: usize, family: BmpFamily) -> bool {
         let up = self.bmp.peers.get(&ident);
         up.is_some_and(|up| up.families.add_path_sent(family))
     }
@@ -113,7 +113,7 @@ impl Router {
 
     /// What the BGP task does for the Adj-RIBs-Out at the end of each
     /// turn of its loop.
-    fn sent_upkeep(&mut self) {
+    pub(super) fn sent_upkeep(&mut self) {
         self.bmp.adj_rib_out_upkeep(&mut self.peers);
     }
 }
@@ -507,10 +507,15 @@ async fn a_report_counts_the_routes_a_neighbor_is_sent() {
     all.extend(per_family.clone());
     assert_eq!(sent(&router), all);
 
-    // With a family whose routes are not counted, the sum of the two is
-    // not all the neighbor is sent, and is not said to be.
+    // Another family the session carries is counted too, with nothing
+    // in its table yet, and the total is of all of them.
     carry(router.sent_to(2), Afi::L2vpn, Safi::Evpn);
-    assert_eq!(sent(&router), per_family);
+    all.push(Stat::AdjRibOutPostFamily {
+        afi: 25,
+        safi: 70,
+        routes: 0,
+    });
+    assert_eq!(sent(&router), all);
 }
 
 mod instance {
@@ -545,18 +550,17 @@ mod instance {
         }
     }
 
-    /// The flag is taken for the two families whose Adj-RIB-Out is
-    /// reported, and for no other: there it is said and left out.
+    /// The flag is taken under every family a target can be shown.
     #[tokio::test]
-    async fn the_flag_is_taken_for_the_families_that_are_reported() {
+    async fn the_flag_is_taken_for_every_family() {
         let station = Station::new().await;
         let mut bgp = fresh_bgp();
         target_to(&mut bgp, &station);
-        for family in ["ipv4", "ipv6", "evpn", "vpnv4", "label-v4"] {
-            view(&mut bgp, family, "adj-rib-out-post");
+        for family in BmpFamily::ALL {
+            view(&mut bgp, family.as_str(), "adj-rib-out-post");
         }
         bgp.apply_bmp_commit_diff();
-        assert_eq!(bgp.bmp.targets["c1"].config.families(OUT), [V4, V6]);
+        assert_eq!(bgp.bmp.targets["c1"].config.families(OUT), BmpFamily::ALL);
     }
 
     /// The whole way: a route the router originates is put in the

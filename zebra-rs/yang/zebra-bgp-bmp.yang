@@ -68,9 +68,9 @@ module zebra-bgp-bmp {
      neighbors of the default instance, Route Monitoring for the
      Adj-RIBs-In (before and after inbound policy) and the Loc-RIB of
      the families named under `afi-safi`, for the Adj-RIBs-Out (after
-     outbound policy) of IPv4 and IPv6 unicast, and Statistics Reports
-     every `stats-interval`. The Adj-RIBs-Out of the other families,
-     and those before outbound policy, are not sent.";
+     outbound policy) of the same families, and Statistics Reports
+     every `stats-interval`. The Adj-RIBs-Out before outbound policy
+     are not sent.";
 
   reference
     "RFC 7854: BGP Monitoring Protocol (BMP)
@@ -89,8 +89,7 @@ module zebra-bgp-bmp {
        flowspec-ipv4` and `afi-safi flowspec-ipv6`: Route Monitoring
        for Flow Specification. `afi-safi link-state`: Route
        Monitoring for BGP Link-State. `adj-rib-out-post`: Route
-       Monitoring for the Adj-RIBs-Out of IPv4 and IPv6 unicast,
-       after outbound policy.";
+       Monitoring for the Adj-RIBs-Out, after outbound policy.";
   }
 
   revision 2026-12-07 {
@@ -446,12 +445,15 @@ module zebra-bgp-bmp {
                is sent path identifiers has each path reported under
                its own.
 
-               For `ipv4` and `ipv6` only. Under another family the
-               flag is accepted, logged and has no effect. With the
+               Under every family. A route is reported as the
+               neighbor is sent it: with the label it goes out under,
+               for a labeled or a VPN route, and with the next hop the
+               neighbor is told, which for a route the router
+               originates is not the one its Loc-RIB has. With the
                per-peer egress task (`router bgp sharding
-               peer-sharding`) the IPv4 Adj-RIBs-Out are not held
-               where they are read: `ipv4 adj-rib-out-post` then sends
-               nothing, and `show bgp bmp` says so.";
+               peer-sharding`) the IPv4 unicast Adj-RIBs-Out are not
+               held where they are read: `ipv4 adj-rib-out-post` then
+               sends nothing, and `show bgp bmp` says so.";
             reference
               "RFC 8671 §5.1: Post-policy Adj-RIB-Out";
           }

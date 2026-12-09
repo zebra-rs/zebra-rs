@@ -30,6 +30,7 @@ const FS6: BmpFamily = BmpFamily::FlowspecV6;
 const PRE: BmpView = BmpView::PrePolicy;
 const POST: BmpView = BmpView::PostPolicy;
 const LOC: BmpView = BmpView::LocRib;
+const OUT: BmpView = BmpView::OutPost;
 
 /// The flow specification of the packets to `dst`, port `port` — of
 /// IPv4 or of IPv6, as `dst` is — as a neighbor that sends no path
@@ -869,6 +870,65 @@ fn the_loc_rib_counts_each_flowspec_family() {
             },
         ]
     );
+}
+
+/// RFC 8671: what a neighbor is sent of the Flow Specification
+/// families, each in a table of its own, keyed by the flow
+/// specification itself.
+#[tokio::test]
+async fn what_a_neighbor_is_sent_of_flowspec_is_dumped_and_followed() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add(
+        "c1",
+        super::adj_rib_in::showing(station.port(), &[(FS4, OUT), (FS6, OUT)]),
+    );
+    router.sent_neighbor(
+        2,
+        PeerFamilies::default()
+            .with(FS4, Some(false))
+            .with(FS6, Some(false)),
+    );
+    let sent = |id: u32, path: &str| {
+        let mut sent = row(9, 0, path);
+        sent.local_id = id;
+        sent
+    };
+    let web = flow("10.9.0.0/24", 80);
+    let web6 = flow("2001:db8:9::/64", 80);
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out.add_flowspec(Afi::Ip, web.clone(), sent(1, "65001 65009"));
+    adj_out.add_flowspec(Afi::Ip6, web6.clone(), sent(2, "65001"));
+    router.sent_upkeep();
+
+    let mut conn = opened(&mut router, &station, &[65002]).await;
+    router.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 4).await,
+        [
+            "65002/out +dst 10.9.0.0/24,dport =80 afi=1 path=65001 65009",
+            "65002/out eor flowspec afi=1",
+            "65002/out +dst 2001:db8:9::/64,dport =80 afi=2 path=65001",
+            "65002/out eor flowspec afi=2",
+        ]
+    );
+
+    // Other attributes for the same flow specification, and the IPv6
+    // one withdrawn.
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out.add_flowspec(Afi::Ip, web.clone(), sent(1, "65001 65008"));
+    adj_out.remove_flowspec(Afi::Ip6, &web6, 0);
+    router.sent_upkeep();
+    assert_eq!(
+        read(&mut conn, 2).await,
+        [
+            "65002/out +dst 10.9.0.0/24,dport =80 afi=1 path=65001 65008",
+            "65002/out -dst 2001:db8:9::/64,dport =80 afi=2",
+        ]
+    );
+    let peer = router.peers.get_by_idx(2).unwrap();
+    assert_eq!(super::super::adj_rib_out::routes(peer, FS4, false), 1);
+    assert_eq!(super::super::adj_rib_out::routes(peer, FS6, false), 0);
 }
 
 mod instance {

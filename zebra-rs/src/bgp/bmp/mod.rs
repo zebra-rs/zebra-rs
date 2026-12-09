@@ -13,8 +13,8 @@
 //! * [`adj_rib_in`] — the Adj-RIBs-In (RFC 7854 §5), before and after
 //!   inbound policy: what notes their changes, and their initial dump.
 //! * [`adj_rib_out`] — the Adj-RIBs-Out (RFC 8671), after outbound
-//!   policy, of IPv4 and IPv6 unicast: how their changes are read, and
-//!   their initial dump.
+//!   policy, of every family: how their changes are read, and their
+//!   initial dump.
 //! * [`loc_rib`] — the Loc-RIB (RFC 9069): the peer it is reported as, and
 //!   the cursor of its initial dump.
 //! * [`update`] — the UPDATE of a Route Monitoring message, made from a row
@@ -541,10 +541,7 @@ impl Bmp {
     /// Have the Adj-RIB-Out of `peer` note what changes in it exactly
     /// while a target is shown it, family by family.
     fn watch_sent_of(&self, peer: &mut peer::Peer) {
-        for family in adj_rib_out::FAMILIES {
-            let noted = self.sent_shown(family).then_some(&self.sent_noted);
-            adj_rib_out::watch(peer, family, noted);
-        }
+        adj_rib_out::watch(peer, &self.sent_noted, |family| self.sent_shown(family));
     }
 
     /// A session of `peer` begins. Its Adj-RIB-Out is followed, if a
@@ -553,13 +550,9 @@ impl Bmp {
     /// is in its table and in no dump, and is all noted: it is said as a
     /// change.
     pub fn sent_session_starts(&self, peer: &mut peer::Peer) {
-        for family in adj_rib_out::FAMILIES {
-            adj_rib_out::watch(peer, family, None);
-        }
+        adj_rib_out::watch(peer, &self.sent_noted, |_| false);
         self.watch_sent_of(peer);
-        for family in adj_rib_out::FAMILIES {
-            adj_rib_out::note_all(peer, family);
-        }
+        adj_rib_out::note_all(peer);
     }
 
     /// [`Self::watch_sent_of`] for every neighbor: run whenever the
@@ -589,20 +582,19 @@ impl Bmp {
         let now = Some(SystemTime::now());
         for (_, peer) in peers.iter_mut_all() {
             let up = self.peers.get(&peer.ident);
-            for family in adj_rib_out::FAMILIES {
-                let add_path = up.is_some_and(|up| up.families.add_path_sent(family));
-                // Read in any case: what is noted is not kept for later.
-                let changes = adj_rib_out::changes(peer, family, add_path);
-                let Some(up) = up.filter(|_| fed) else {
-                    continue;
-                };
-                let rib = NeighborRib::sent(peer.ident, up);
-                for (key, id, path) in changes {
-                    let nlri = key.nlri(family, None);
-                    let route = rib.route_with(family, nlri, id, path.unwrap_or_default(), now);
-                    for (name, target) in self.targets.iter_mut() {
-                        target.adj_in_route(name, family, BmpView::OutPost, &route);
-                    }
+            let add_path = |family| up.is_some_and(|up| up.families.add_path_sent(family));
+            // Read in any case: what is noted is not kept for later.
+            let changes = adj_rib_out::changes(peer, add_path);
+            let Some(up) = up.filter(|_| fed) else {
+                continue;
+            };
+            let rib = NeighborRib::sent(peer.ident, up);
+            for change in changes {
+                let family = change.family;
+                let path = change.path.unwrap_or_default();
+                let route = rib.route_with(family, change.nlri, change.id, path, now);
+                for (name, target) in self.targets.iter_mut() {
+                    target.adj_in_route(name, family, BmpView::OutPost, &route);
                 }
             }
         }
@@ -612,7 +604,7 @@ impl Bmp {
     /// with another next hop (RFC 8950): the station is told all of them
     /// again too.
     pub fn sent_again_v4(&self, peer: &mut peer::Peer) {
-        adj_rib_out::note_all(peer, BmpFamily::Ipv4);
+        adj_rib_out::note_all_v4(peer);
     }
 
     /// A target task reports. A notice from a task that is no longer the
@@ -1255,11 +1247,8 @@ impl Bmp {
                             post_policy: true,
                             out: true,
                         };
-                        let after = after.as_ref().and_then(Position::prefix);
-                        let (rows, done) = adj_rib_out::dump_after(sent_to, family, after, room);
-                        let enhe = sent_to.enhe_next_hop;
-                        let path_of = |row: &BgpRib| adj_rib_out::path(family, enhe, row);
-                        target.dump_sent(name, rib, family, rows.into_iter(), path_of, done);
+                        let after = after.as_ref();
+                        adj_rib_out::dump(target, name, rib, sent_to, family, after, room);
                     }
                     DumpJob::LocRib { family, after } => {
                         let at = Walk::new(name, family, &after, room);

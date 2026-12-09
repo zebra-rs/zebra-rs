@@ -6,8 +6,7 @@
 //!   session reached Established), and how many routes its Adj-RIBs-In
 //!   hold, in all and per family (gauges, read from the tables when the
 //!   report is made); and how many routes it is sent, as outbound policy
-//!   left them, of IPv4 and IPv6 unicast (RFC 8671 §6.2) — in all when
-//!   the session carries no other family.
+//!   left them, per family and in all (RFC 8671 §6.2).
 //! * Of the **Loc-RIB** (RFC 9069 §5.6): how many routes it holds, in all
 //!   and per family monitored.
 //!
@@ -157,15 +156,13 @@ pub fn neighbor(peer: &Peer, held: Option<&ShardAdjIn>, pooled_v4: Option<u64>) 
 
 /// What a Statistics Report says, behind [`neighbor`], of the routes a
 /// neighbor is sent, as outbound policy left them (RFC 8671 §6.2): for
-/// each family whose
-/// Adj-RIB-Out is reported, that the session carries and whose table the
-/// BGP task holds, how many it holds (type 17). Before them their sum
-/// (type 15), when that is all the neighbor is sent: when the session
-/// carries no family that is not counted. A sum of a part is not sent
-/// as the total.
+/// each family the session carries and whose table the task holds, how
+/// many it holds (type 17). Before them their sum (type 15), when that
+/// is all the neighbor is sent: when the session carries no family that
+/// is not counted — IPv4 unicast, where an egress task holds its table.
+/// A sum of a part is not sent as the total.
 pub fn sent(peer: &Peer) -> Vec<Stat> {
-    let counted =
-        |family: BmpFamily| adj_rib_out::reported(family) && adj_rib_out::held_here(family);
+    let counted = adj_rib_out::held_here;
     let carried = |family: BmpFamily| {
         let afi_safi = family.afi_safi();
         peer.is_afi_safi(afi_safi.afi, afi_safi.safi)
@@ -453,9 +450,17 @@ mod tests {
                 Stat::TreatAsWithdrawPrefixes(5),
             ]
         );
-        // What it is sent, of the families that is counted for (RFC
-        // 8671 §6.2) — and no total: EVPN is not one.
-        assert_eq!(sent(&peer), [sent_family(V4U, 0), sent_family(V6U, 0)]);
+        // What it is sent, of every family the session carries (RFC
+        // 8671 §6.2), behind their total.
+        assert_eq!(
+            sent(&peer),
+            [
+                Stat::AdjRibOutPost(0),
+                sent_family(V4U, 0),
+                sent_family(V6U, 0),
+                sent_family(EVPN, 0),
+            ]
+        );
         // The wire's numbers for the families.
         assert_eq!(
             family(EVPN, 0),

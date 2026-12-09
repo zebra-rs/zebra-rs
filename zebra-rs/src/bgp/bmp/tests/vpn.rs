@@ -29,6 +29,7 @@ const VPN6: BmpFamily = BmpFamily::VpnV6;
 const PRE: BmpView = BmpView::PrePolicy;
 const POST: BmpView = BmpView::PostPolicy;
 const LOC: BmpView = BmpView::LocRib;
+const OUT: BmpView = BmpView::OutPost;
 
 /// The two distinguishers most routes here are under.
 const RED: &str = "65000:1";
@@ -677,6 +678,181 @@ fn the_loc_rib_counts_a_vpn_family_over_its_distinguishers() {
             },
         ]
     );
+}
+
+/// `row` as a neighbor is sent it: the Loc-RIB's candidate `id`, with
+/// the attributes that go out, whose next hop is `via` — where the
+/// fan-out's builders put it (`route_update_ipv4`, `route_update_ipv6`).
+/// The row keeps the next hop and the label the route was learned with.
+fn sent_via(mut row: BgpRib, prefix: IpNet, id: u32, via: &str) -> BgpRib {
+    let none = RouteDistinguisher::default();
+    let mut attr = BgpAttr::clone(&row.attr);
+    attr.nexthop = Some(match (prefix, via.parse().unwrap()) {
+        (IpNet::V4(_), nhop) => BgpNexthop::Vpnv4(Vpnv4Nexthop { rd: none, nhop }),
+        (IpNet::V6(_), IpAddr::V6(nhop)) => BgpNexthop::Vpnv6(Vpnv6Nexthop { rd: none, nhop }),
+        (IpNet::V6(_), IpAddr::V4(nhop)) => BgpNexthop::Vpnv6(Vpnv6Nexthop {
+            rd: none,
+            nhop: nhop.to_ipv6_mapped(),
+        }),
+    });
+    row.attr = std::sync::Arc::new(attr);
+    row.local_id = id;
+    row
+}
+
+impl Router {
+    /// The neighbor is sent `row` for the VPN route `prefix` under
+    /// `in_rd`: into its Adj-RIB-Out, as the fan-out puts it there.
+    fn vpn_send(&mut self, ident: usize, in_rd: &str, prefix: &str, row: BgpRib) {
+        let rd = rd(in_rd);
+        match prefix.parse().unwrap() {
+            IpNet::V4(prefix) => {
+                let add_path = self.add_path_to(ident, VPN4);
+                let adj_out = &mut self.sent_to(ident).adj_out;
+                adj_out.record_out(Some(rd), prefix, row, add_path);
+            }
+            IpNet::V6(prefix) => {
+                let add_path = self.add_path_to(ident, VPN6);
+                let adj_out = &mut self.sent_to(ident).adj_out;
+                adj_out.v6vpn.table(rd).record_out(prefix, row, add_path);
+            }
+        }
+    }
+
+    /// The neighbor is sent the withdrawal of the route.
+    fn vpn_unsend(&mut self, ident: usize, in_rd: &str, prefix: &str) {
+        let rd = rd(in_rd);
+        let adj_out = &mut self.sent_to(ident).adj_out;
+        match prefix.parse().unwrap() {
+            IpNet::V4(prefix) => {
+                adj_out.remove(Some(rd), prefix, 0);
+            }
+            IpNet::V6(prefix) => {
+                if let Some(table) = adj_out.v6vpn.get_mut(&rd) {
+                    table.remove(prefix, 0);
+                }
+            }
+        }
+    }
+}
+
+/// RFC 8671: what a neighbor is sent of the VPN families is its
+/// Adj-RIB-Out too — a table for each distinguisher, dumped when a
+/// session opens and followed after. The label is the one the router
+/// sends that neighbor: its own, where it puts itself in the next hop
+/// of a route it learned and has bound one (RFC 4364 §10 b), and the
+/// one the row has otherwise.
+#[tokio::test]
+async fn what_a_neighbor_is_sent_of_vpn_is_dumped_and_followed() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.shown(&station, &[(VPN4, OUT), (VPN6, OUT)]);
+    router.sent_neighbor(2, vpn());
+    router.sent_neighbor(3, vpn());
+    // Neighbor 2 is external, neighbor 3 internal.
+    router.sent_to(2).peer_type = crate::bgp::peer::PeerType::EBGP;
+
+    // Learned from neighbor 9 under label 100, bound 24100 here, and
+    // sent on with the router as its next hop: the neighbor is external.
+    let p4: IpNet = "10.1.0.0/16".parse().unwrap();
+    let mut learned = row(9, p4, "65001 65009", 100);
+    learned.local_label = Some(24_100);
+    router.vpn_send(2, RED, "10.1.0.0/16", sent_via(learned, p4, 1, "192.0.2.1"));
+    // A path the router has bound no label to — as one it exports from
+    // a VRF — goes out under the label it has.
+    router.vpn_send(
+        2,
+        BLUE,
+        "10.1.0.0/16",
+        sent_via(row(9, p4, "65001", 200), p4, 2, "192.0.2.1"),
+    );
+    // VPN-IPv6: the router's label behind its own address, the label
+    // the route came with behind the next hop it came with.
+    let p6: IpNet = "2001:db8:1::/48".parse().unwrap();
+    let mut learned = row(9, p6, "65001 65009", 300);
+    learned.local_label = Some(24_300);
+    router.vpn_send(
+        2,
+        RED,
+        "2001:db8:1::/48",
+        sent_via(learned.clone(), p6, 3, "2001:db8::1"),
+    );
+    learned.label = Some(Label::new(301, 0, true));
+    router.vpn_send(
+        2,
+        RED,
+        "2001:db8:2::/48",
+        sent_via(learned, p6, 4, "2001:db8::9"),
+    );
+    // The internal neighbor is sent the first route as it came: the
+    // next hop it was learned with, and so the label it was learned
+    // with, whatever the router has bound.
+    let mut learned = row(9, p4, "65001 65009", 100);
+    learned.local_label = Some(24_100);
+    router.vpn_send(3, RED, "10.1.0.0/16", sent_via(learned, p4, 1, "192.0.2.9"));
+    router.sent_upkeep();
+
+    let mut conn = opened(&mut router, &station, &[65002, 65003]).await;
+    router.dump("c1").await;
+    assert_eq!(
+        read(&mut conn, 9).await,
+        [
+            "65002/out +[65000:1]10.1.0.0/16 label=24100 via 192.0.2.1 path=65001 65009",
+            "65002/out +[65000:2]10.1.0.0/16 label=200 via 192.0.2.1 path=65001",
+            "65002/out eor vpnv4",
+            "65002/out +[65000:1]2001:db8:1::/48 label=24300 via 2001:db8::1 path=65001 65009",
+            "65002/out +[65000:1]2001:db8:2::/48 label=301 via 2001:db8::9 path=65001 65009",
+            "65002/out eor vpnv6",
+            "65003/out +[65000:1]10.1.0.0/16 label=100 via 192.0.2.9 path=65001 65009",
+            "65003/out eor vpnv4",
+            "65003/out eor vpnv6",
+        ]
+    );
+    assert_eq!(router.target("c1").adj_out_dump(), Some((false, 5)));
+
+    // A route under a distinguisher the neighbor had no table for: the
+    // table is made now, and is followed from its first row.
+    let p: IpNet = "10.3.0.0/16".parse().unwrap();
+    router.vpn_send(
+        2,
+        "65000:3",
+        "10.3.0.0/16",
+        sent_via(row(9, p, "65001", 500), p, 5, "192.0.2.1"),
+    );
+    // The same path again says nothing; a withdrawal does.
+    router.vpn_send(
+        2,
+        BLUE,
+        "10.1.0.0/16",
+        sent_via(row(9, p4, "65001", 200), p4, 2, "192.0.2.1"),
+    );
+    router.vpn_unsend(2, RED, "10.1.0.0/16");
+    router.vpn_unsend(2, RED, "2001:db8:1::/48");
+    router.sent_upkeep();
+    assert_eq!(
+        read(&mut conn, 3).await,
+        [
+            "65002/out -[65000:1]10.1.0.0/16 label",
+            "65002/out +[65000:3]10.3.0.0/16 label=500 via 192.0.2.1 path=65001",
+            "65002/out -[65000:1]2001:db8:1::/48 label",
+        ]
+    );
+
+    // The label alone: the router binds one of its own to a path it
+    // sent on with the one it had, and sends it again.
+    let mut bound = row(9, p4, "65001", 200);
+    bound.local_label = Some(24_200);
+    router.vpn_send(2, BLUE, "10.1.0.0/16", sent_via(bound, p4, 2, "192.0.2.1"));
+    router.sent_upkeep();
+    assert_eq!(
+        read(&mut conn, 1).await,
+        ["65002/out +[65000:2]10.1.0.0/16 label=24200 via 192.0.2.1 path=65001"]
+    );
+
+    // What the report counts: the routes of every table.
+    let peer = router.peers.get_by_idx(2).unwrap();
+    assert_eq!(super::super::adj_rib_out::routes(peer, VPN4, false), 2);
+    assert_eq!(super::super::adj_rib_out::routes(peer, VPN6, false), 1);
 }
 
 mod instance {
