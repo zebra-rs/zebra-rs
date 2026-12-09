@@ -199,8 +199,8 @@ impl<'a> Entry<'a> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::table::SOURCE_STATIC;
     use super::*;
-    use crate::rpki::table::SOURCE_STATIC;
 
     const A: Sources = 1;
     const B: Sources = 2;
@@ -283,9 +283,26 @@ mod tests {
             ]
         );
 
+        // Lowest source bit first, in whatever order they came.
+        let mut other = AspaTable::default();
+        assert!(other.set(64496, SOURCE_STATIC, &[64497]));
+        assert!(other.set(64496, B, &[64498, 64499]));
+        // A names nothing the two before it did not.
+        assert!(!other.set(64496, A, &[64497, 64498]));
+        let order: Vec<Sources> = other
+            .get(64496)
+            .unwrap()
+            .given()
+            .map(|(source, _)| source)
+            .collect();
+        assert_eq!(order, [A, B, SOURCE_STATIC]);
+
         // A source that goes takes what only it named: 64499 was B's
         // alone, 64498 was A's too.
         assert!(table.remove(64496, B));
+        // Gone once: again, it has no record to take.
+        assert!(!table.remove(64496, B));
+        assert_eq!(providers(&table, 64496), Some(vec![64497, 64498]));
         assert_eq!(providers(&table, 64496), Some(vec![64497, 64498]));
         // The static record named nothing A does not.
         assert!(!table.remove(64496, SOURCE_STATIC));

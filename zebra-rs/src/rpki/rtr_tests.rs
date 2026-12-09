@@ -1565,6 +1565,36 @@ fn an_answer_above_the_query_is_refused() {
          Unsupported Protocol Version (4): v1 it is"
     );
     assert_eq!(peer.session.state(), State::Retry);
+
+    // A cache that answers a Serial Query so is not asked from that
+    // serial again: everything is asked for, in whatever version it
+    // then speaks. The data stays.
+    let mut peer = synced_in(Version::V1, &[a()]);
+    peer.lost(10, "gone");
+    assert_eq!(peer.tick(70), ["connect"]);
+    assert_eq!(peer.connected(70), ["send v2 Reset Query"]);
+    assert_eq!(
+        peer.feed(70, v1(error(ErrorCode::UnsupportedVersion, ""))),
+        ["close", "connect"]
+    );
+    assert_eq!(
+        peer.connected(70),
+        ["send v1 Serial Query session 7 serial 10"]
+    );
+    assert_eq!(
+        peer.feed(70, v2(response(7))),
+        ["close v1 Error Report 4 (Unsupported Protocol Version): \
+          the cache answers a version 1 query in version 2"]
+    );
+    assert_eq!(peer.session.held(), None);
+    assert_eq!(peer.held(), "[a]");
+    assert_eq!(peer.tick(130), ["connect"]);
+    assert_eq!(peer.connected(130), ["send v2 Reset Query"]);
+    assert_eq!(
+        peer.feed(130, v1(error(ErrorCode::UnsupportedVersion, ""))),
+        ["close", "connect"]
+    );
+    assert_eq!(peer.connected(130), ["send v1 Reset Query"]);
 }
 
 /// 8210bis §7: "If either party receives a PDU for a different Protocol
@@ -1685,6 +1715,24 @@ fn aspa_records_come_with_the_answer_to_a_reset_query() {
     assert_eq!(peer.feed(0, v2(aspa(64496, &[64497]))), NONE);
     assert_eq!(peer.feed(0, v2(aspa(64499, &[64497]))), NONE);
     assert_eq!(peer.feed(0, v2(no_aspa(64496))), NONE);
+    assert_eq!(
+        peer.feed(1, v2(end(7, 10))),
+        ["install all [] aspa [64499: 64497]"]
+    );
+    let mut peer = asking();
+    peer.feed(0, v2(response(7)));
+    assert_eq!(peer.feed(0, v2(aspa(64496, &[64497]))), NONE);
+    assert_eq!(peer.feed(0, v2(aspa(64499, &[64497]))), NONE);
+    assert_eq!(peer.feed(0, v2(no_aspa(64496))), NONE);
+    // Gone from the answer: a second withdrawal finds nothing.
+    assert_eq!(
+        peer.feed(0, v2(no_aspa(64496))),
+        ["close v2 Error Report 6 (Withdrawal of Unknown Record): \
+          Withdrawal of Unknown Record: ASPA of AS 64496"]
+    );
+    let mut peer = asking();
+    peer.feed(0, v2(response(7)));
+    assert_eq!(peer.feed(0, v2(aspa(64496, &[64497]))), NONE);
     assert_eq!(
         peer.feed(0, v2(no_aspa(64500))),
         ["close v2 Error Report 6 (Withdrawal of Unknown Record): \
@@ -2555,13 +2603,19 @@ fn a_restart_asks_for_everything_in_the_version_a_session_is_opened_in() {
     peer.feed(5, v2(announce(b())));
     assert_eq!(peer.feed(6, v2(end(8, 1))), ["install all [b]"]);
 
-    // A session that had come down to version 0.
+    // A session that had come down to version 0: the version it is
+    // opened in again, and no word left of why it was lower.
     let mut peer = asking();
     peer.feed(0, v0(response(5)));
     peer.feed(0, v0(end_with(5, 1, None)));
     assert_eq!(peer.session.version(), Version::V0);
+    assert_eq!(
+        peer.session.stats.lowered.as_deref(),
+        Some("the cache speaks version 0, not 2")
+    );
     assert_eq!(peer.restart(5), ["close", "connect"]);
     assert_eq!(peer.session.version(), Version::V2);
+    assert_eq!(peer.session.stats.lowered, None);
     assert_eq!(peer.connected(5), ["send v2 Reset Query"]);
 
     // One that waits to retry has no connection to close.

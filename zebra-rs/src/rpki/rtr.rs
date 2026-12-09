@@ -577,14 +577,11 @@ impl Session {
         };
         // RFC 8210 §5.11: no Error Report about an Error Report.
         let report = error.reportable().then(|| self.error(code, front, &text));
-        let why = format!("unreadable PDU: {text}");
-        if code == ErrorCode::UnsupportedVersion {
-            // A version this router does not read: "data previously
-            // learned need not be flushed" (8210bis §12).
-            self.held = None;
-            return self.fail(now, why, report);
-        }
-        self.fatal(now, why, report)
+        // A first answer in a version this router does not read comes
+        // here too, as Unsupported Protocol Version: "data previously
+        // learned need not be flushed" (8210bis §12), and it is not,
+        // since no version is settled on this connection.
+        self.fatal(now, format!("unreadable PDU: {text}"), report)
     }
 
     /// Time has passed.
