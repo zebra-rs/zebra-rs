@@ -398,6 +398,16 @@ the purge is flooded over them. It computes no routes at that level
 meanwhile. Its neighbours on point-to-point links end their side on the
 next Hello all the same.
 
+When `is-type` gives the level back before those hold times have run
+out, the adjacencies on a LAN are up still and no election is run. The
+router originates its own LSP of the level again, and with it the
+pseudonode LSP of every LAN it is the Designated IS of still, which it
+purged when it lost the level.
+
+Releases up to v26.12.2 originated the router's own LSP alone in that
+case. The level had no path across the LAN until something made the LAN
+elect again.
+
 Releases up to v26.12.2 changed what a circuit sent when a level was
 taken off it, and nothing else. The adjacency stayed until the hold
 time of the neighbour's last Hello had run out, on both routers, with
@@ -408,7 +418,9 @@ without it sent no Hello of that level, and each waited for the other.
 BDD coverage: `isis_circuit_level_leave` — level 1 is taken off a
 point-to-point circuit and off a LAN circuit and put back, by one
 router and by both, with a hold time of 60 seconds; a neighbour on a
-point-to-point link hears of an `is-type`.
+point-to-point link hears of an `is-type`. `isis_dis_level_return` —
+the Designated IS of a LAN leaves level 1 by `is-type` and is back
+within the hold time, and level 1 crosses the LAN again.
 
 ## Routes: one for a prefix both levels reach
 
