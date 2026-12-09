@@ -44,7 +44,12 @@ Untrusted:
   so the cache is untrusted either way, and without `tcp-ao` so is
   anything on the path to it: the PDUs are
   decoded by `rtr_packet::Packet::decode` and drive the session in
-  `zebra-rs/src/rpki/rtr.rs`. What a cache says decides the validation
+  `zebra-rs/src/rpki/rtr.rs`. The codec reads protocol versions 0, 1
+  and 2; version 2 (draft-ietf-sidrops-8210bis) adds the ASPA PDU, a
+  Customer AS and up to 16,380 Provider ASes in a PDU of at most 65,535
+  octets, whose list the parser checks. The session is opened in
+  version 1 and held in no higher one (`OPEN_VERSION`): a version 2 PDU
+  ends it, and no ASPA data is held. What a cache says decides the validation
   state (valid / invalid / not-found) of every BGP route, in every VRF,
   and so what `match rpki` in a policy accepts or drops; each cache
   can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`) and
@@ -109,7 +114,8 @@ environment.
   (`crates/stamp-packet/tests/roundtrip.rs`),
   `rtr_packet::Packet::parse` / `Packet::decode`
   (`crates/rtr-packet/tests/roundtrip.rs`, and octets recorded from
-  StayRTR, RTRTR and Routinator in `tests/real_caches.rs`; the daemon's
+  StayRTR, RTRTR and Routinator in `tests/real_caches.rs`, version 2
+  answers with ASPA PDUs among them; the daemon's
   RTR client reads a cache's stream through `Packet::decode`, and
   `zebra-rs/src/rpki/rtr_tests.rs` drives the session with scripted
   PDUs and no socket),

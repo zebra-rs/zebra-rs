@@ -1,4 +1,5 @@
-//! RTR PDUs (RFC 6810 §5 for version 0, RFC 8210 §5 for version 1).
+//! RTR PDUs (RFC 6810 §5 for version 0, RFC 8210 §5 for version 1,
+//! draft-ietf-sidrops-8210bis-31 §5 for version 2).
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -6,7 +7,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use bytes::{Buf, BufMut, BytesMut};
 use ipnet::{Ipv4Net, Ipv6Net};
 
-use crate::error::{ErrorCode, ParseError};
+use crate::error::{AspaError, ErrorCode, ParseError};
 
 /// IANA port `rpki-rtr` for RTR over plain TCP (RFC 6810 §12). Caches
 /// commonly listen elsewhere, so a session's port is configuration.
@@ -22,8 +23,15 @@ pub const HEADER_LEN: usize = 8;
 /// Largest PDU this codec accepts. The Length field is 32 bits wide, but
 /// every PDU of versions 0 and 1 is at most 32 octets except Router Key
 /// and Error Report; the cap keeps a peer from making the receiver buffer
-/// gigabytes on the strength of one header.
+/// gigabytes on the strength of one header. Version 2 makes it the
+/// protocol's own rule: "This length MUST NOT exceed 65,535 octets"
+/// (8210bis §5.1).
 pub const MAX_PDU_LEN: usize = 65_535;
+
+/// The most Provider ASes one ASPA PDU has room for under
+/// [`MAX_PDU_LEN`]: 16,380, the figure the ASPA profile gives
+/// (draft-ietf-sidrops-aspa-profile-32 §5.5).
+pub const MAX_ASPA_PROVIDERS: usize = (MAX_PDU_LEN - ASPA_MIN_LEN) / 4;
 
 /// Longest diagnostic text [`ErrorReport::new`] keeps.
 pub const MAX_ERROR_TEXT_LEN: usize = 1024;
@@ -39,6 +47,9 @@ const END_OF_DATA_V0_LEN: usize = HEADER_LEN + 4;
 const END_OF_DATA_V1_LEN: usize = HEADER_LEN + 16;
 const ROUTER_KEY_MIN_LEN: usize = HEADER_LEN + SKI_LEN + 4;
 const ERROR_REPORT_MIN_LEN: usize = HEADER_LEN + 4 + 4;
+/// An ASPA PDU with no Provider AS: the header and the Customer AS. A
+/// withdrawal is to be exactly this long.
+const ASPA_MIN_LEN: usize = HEADER_LEN + 4;
 
 /// Announce / withdraw bit of the Flags field (RFC 8210 §5.1).
 const FLAG_ANNOUNCE: u8 = 0x01;
@@ -55,12 +66,17 @@ pub enum Version {
     V0 = 0,
     /// RFC 8210: timers in End of Data, the Router Key PDU, error code 8.
     V1 = 1,
+    /// draft-ietf-sidrops-8210bis: the ASPA PDU, error codes 9 to 13, a
+    /// mandatory order of the payload PDUs. Every PDU of version 1 has
+    /// the same form in version 2.
+    V2 = 2,
 }
 
 impl Version {
-    /// The highest version this codec implements — the one a router
-    /// opens a session with (RFC 8210 §7).
-    pub const LATEST: Version = Version::V1;
+    /// The highest version this codec implements. A router opens a
+    /// session with the highest version it implements itself (8210bis
+    /// §7), which is this one only once it takes every PDU of it.
+    pub const LATEST: Version = Version::V2;
 
     /// The version for a wire value, or `None` if this codec does not
     /// implement it.
@@ -68,6 +84,7 @@ impl Version {
         match version {
             0 => Some(Self::V0),
             1 => Some(Self::V1),
+            2 => Some(Self::V2),
             _ => None,
         }
     }
@@ -83,6 +100,7 @@ impl Version {
         match self {
             Self::V0 => None,
             Self::V1 => Some(Self::V0),
+            Self::V2 => Some(Self::V1),
         }
     }
 }
@@ -93,7 +111,7 @@ impl fmt::Display for Version {
     }
 }
 
-/// PDU type (IANA `rpki-rtr-pdu` registry, RFC 8210 §14).
+/// PDU type (IANA `rpki-rtr-pdu` registry, RFC 8210 §14, 8210bis §15).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum PduType {
@@ -105,9 +123,11 @@ pub enum PduType {
     Ipv6Prefix = 6,
     EndOfData = 7,
     CacheReset = 8,
-    /// Version 1 only; the value is reserved in version 0.
+    /// Versions 1 and 2; the value is reserved in version 0.
     RouterKey = 9,
     ErrorReport = 10,
+    /// Version 2 only.
+    Aspa = 11,
 }
 
 impl PduType {
@@ -124,6 +144,7 @@ impl PduType {
             8 => Self::CacheReset,
             9 => Self::RouterKey,
             10 => Self::ErrorReport,
+            11 => Self::Aspa,
             _ => return None,
         })
     }
@@ -135,7 +156,11 @@ impl PduType {
 
     /// Whether the type exists in `version`.
     pub fn in_version(self, version: Version) -> bool {
-        self != Self::RouterKey || version >= Version::V1
+        match self {
+            Self::RouterKey => version >= Version::V1,
+            Self::Aspa => version >= Version::V2,
+            _ => true,
+        }
     }
 
     /// The name the RFCs give the PDU.
@@ -151,6 +176,7 @@ impl PduType {
             Self::CacheReset => "Cache Reset",
             Self::RouterKey => "Router Key",
             Self::ErrorReport => "Error Report",
+            Self::Aspa => "ASPA",
         }
     }
 
@@ -165,10 +191,11 @@ impl PduType {
             Self::Ipv6Prefix => fixed(IPV6_PREFIX_LEN),
             Self::EndOfData => match version {
                 Version::V0 => fixed(END_OF_DATA_V0_LEN),
-                Version::V1 => fixed(END_OF_DATA_V1_LEN),
+                Version::V1 | Version::V2 => fixed(END_OF_DATA_V1_LEN),
             },
             Self::RouterKey => (ROUTER_KEY_MIN_LEN, MAX_PDU_LEN),
             Self::ErrorReport => (ERROR_REPORT_MIN_LEN, MAX_PDU_LEN),
+            Self::Aspa => (ASPA_MIN_LEN, MAX_PDU_LEN),
         }
     }
 }
@@ -197,7 +224,7 @@ pub struct Header {
     pub pdu_type: u8,
     /// The third and fourth octets: the Session ID (Serial Notify, Serial
     /// Query, Cache Response, End of Data), the Error Code (Error
-    /// Report), Flags and a zero octet (Router Key), or zero.
+    /// Report), Flags and a zero octet (Router Key, ASPA), or zero.
     pub session: u16,
     /// Octets in the whole PDU, header included.
     pub length: u32,
@@ -251,8 +278,8 @@ impl fmt::Display for Header {
     }
 }
 
-/// The three intervals a version 1 cache sends in End of Data
-/// (RFC 8210 §6), in seconds.
+/// The three intervals a cache of version 1 or 2 sends in End of Data
+/// (RFC 8210 §6, 8210bis §6: the same ranges and defaults), in seconds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Timers {
     /// How long to wait between polls of the cache.
@@ -393,14 +420,14 @@ impl Ipv6Prefix {
 pub struct EndOfData {
     pub session_id: u16,
     pub serial: u32,
-    /// The cache's timing parameters. Version 1 always carries them
-    /// (Length 24); version 0 never does (Length 12), so a parsed
-    /// version 0 PDU has `None`. Emitting version 1 with `None` writes
-    /// [`Timers::DEFAULT`]; emitting version 0 ignores the field.
+    /// The cache's timing parameters. Versions 1 and 2 always carry
+    /// them (Length 24); version 0 never does (Length 12), so a parsed
+    /// version 0 PDU has `None`. Emitting version 1 or 2 with `None`
+    /// writes [`Timers::DEFAULT`]; emitting version 0 ignores the field.
     pub timers: Option<Timers>,
 }
 
-/// Router Key PDU (RFC 8210 §5.10, version 1 only): a BGPsec router key.
+/// Router Key PDU (RFC 8210 §5.10, not in version 0): a BGPsec router key.
 /// Decoded structurally; the key itself is opaque here.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RouterKey {
@@ -412,6 +439,103 @@ pub struct RouterKey {
     pub asn: u32,
     /// DER-encoded subjectPublicKeyInfo.
     pub spki: Vec<u8>,
+}
+
+/// ASPA PDU (8210bis §5.12, version 2 only): the Provider ASes one
+/// Customer AS has authorised, as one cache has them, or the removal of
+/// that record.
+///
+/// ```text
+/// 0          8          16         24        31
+/// .-------------------------------------------.
+/// | Protocol |   PDU    |          |          |
+/// | Version  |   Type   |   Flags  |   zero   |
+/// |    2     |    11    |          |          |
+/// +-------------------------------------------+
+/// |                  Length                   |
+/// +-------------------------------------------+
+/// |     Customer Autonomous System Number     |
+/// +-------------------------------------------+
+/// ~     Provider Autonomous System Numbers    ~
+/// `-------------------------------------------'
+/// ```
+///
+/// A cache has one record for a Customer AS. An announcement carries all
+/// of it and replaces the one the router has from that cache; it is not
+/// added to it. A withdrawal names the Customer AS, and the router
+/// removes "the entire ASPA record from that cache for that Customer
+/// AS".
+///
+/// What [`Packet::parse`] enforces of an announcement's list is in
+/// [`AspaError`]. A Customer AS that is also among its own providers,
+/// which the ASPA profile forbids in the signed object, is not a rule of
+/// the PDU and is passed on as sent.
+///
+/// A withdrawal is to carry no list: "there MUST be no provider list,
+/// and the PDU Length MUST be 12". One that carries a list is read all
+/// the same, and the list is kept as it was sent and means nothing: the
+/// draft names no error for it, the record goes whole either way, and
+/// RTRTR 0.3.3 sends the withdrawn record's providers (recorded
+/// 2026-12-08, `tests/real_caches.rs`). To drop the session on it would
+/// be to drop it at every ASPA that leaves that cache.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Aspa {
+    /// Flags bit 0: `true` announces the record or its replacement,
+    /// `false` withdraws it.
+    pub announce: bool,
+    /// The Customer AS: the one that authorises.
+    pub customer: u32,
+    /// The Provider ASes. In an announcement: in increasing order and
+    /// each once; AS 0 by itself says the customer has no provider at
+    /// all. In a withdrawal: empty, or what the cache sent there against
+    /// the rule, which is not looked at.
+    pub providers: Vec<u32>,
+}
+
+impl Aspa {
+    /// What is wrong with the provider list of an ASPA PDU, if anything
+    /// (8210bis §5.12). An announcement has at least one Provider AS, in
+    /// increasing order, none twice, and AS 0 only by itself. The list
+    /// of a withdrawal is held to no rule: it is not used.
+    pub fn list_error(announce: bool, providers: &[u32]) -> Option<AspaError> {
+        if !announce {
+            return None;
+        }
+        if providers.is_empty() {
+            return Some(AspaError::NoProvider);
+        }
+        for pair in providers.windows(2) {
+            if pair[0] == pair[1] {
+                return Some(AspaError::Duplicate { asn: pair[1] });
+            }
+            if pair[0] > pair[1] {
+                return Some(AspaError::Unordered { asn: pair[1] });
+            }
+        }
+        // In increasing order AS 0 can only be the first.
+        (providers[0] == 0 && providers.len() > 1).then_some(AspaError::AsZeroAmongOthers)
+    }
+
+    /// `b` is the whole PDU; its length is already known to be within
+    /// the ASPA bounds.
+    fn parse(header: Header, b: &[u8]) -> Result<Self, ParseError> {
+        let bad = |error| ParseError::BadAspa { header, error };
+        let (list, rest) = b[ASPA_MIN_LEN..].as_chunks::<4>();
+        if !rest.is_empty() {
+            return Err(bad(AspaError::RaggedLength));
+        }
+        // Flags is the header's third octet, as in a Router Key.
+        let announce = b[2] & FLAG_ANNOUNCE != 0;
+        let providers: Vec<u32> = list.iter().map(|asn| u32::from_be_bytes(*asn)).collect();
+        if let Some(error) = Self::list_error(announce, &providers) {
+            return Err(bad(error));
+        }
+        Ok(Self {
+            announce,
+            customer: be32(b, HEADER_LEN),
+            providers,
+        })
+    }
 }
 
 /// Error Report PDU (RFC 8210 §5.11).
@@ -529,6 +653,7 @@ pub enum Pdu {
     CacheReset,
     RouterKey(RouterKey),
     ErrorReport(ErrorReport),
+    Aspa(Aspa),
 }
 
 impl Pdu {
@@ -545,6 +670,7 @@ impl Pdu {
             Self::CacheReset => PduType::CacheReset,
             Self::RouterKey(_) => PduType::RouterKey,
             Self::ErrorReport(_) => PduType::ErrorReport,
+            Self::Aspa(_) => PduType::Aspa,
         }
     }
 
@@ -556,6 +682,7 @@ impl Pdu {
             | Self::CacheResponse { session_id } => *session_id,
             Self::EndOfData(eod) => eod.session_id,
             Self::RouterKey(key) => u16::from(flags(key.announce)) << 8,
+            Self::Aspa(aspa) => u16::from(flags(aspa.announce)) << 8,
             Self::ErrorReport(report) => report.code,
             Self::ResetQuery | Self::Ipv4Prefix(_) | Self::Ipv6Prefix(_) | Self::CacheReset => 0,
         }
@@ -627,9 +754,27 @@ impl fmt::Display for Pdu {
                 }
                 Ok(())
             }
+            Self::Aspa(aspa) => {
+                write!(f, "{name} {} AS{}", verb(aspa.announce), aspa.customer)?;
+                if aspa.providers.is_empty() {
+                    return Ok(());
+                }
+                // One line of a log, whatever the list holds.
+                f.write_str(" providers")?;
+                for asn in aspa.providers.iter().take(ASPA_SHOWN) {
+                    write!(f, " {asn}")?;
+                }
+                if aspa.providers.len() > ASPA_SHOWN {
+                    write!(f, " … ({} in all)", aspa.providers.len())?;
+                }
+                Ok(())
+            }
         }
     }
 }
+
+/// How many Provider ASes of an ASPA PDU its one-line form names.
+const ASPA_SHOWN: usize = 8;
 
 /// One PDU with the protocol version it is sent in.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -733,7 +878,7 @@ impl Packet {
                 serial: be32(b, HEADER_LEN),
                 timers: match version {
                     Version::V0 => None,
-                    Version::V1 => Some(Timers {
+                    Version::V1 | Version::V2 => Some(Timers {
                         refresh: be32(b, 12),
                         retry: be32(b, 16),
                         expire: be32(b, 20),
@@ -753,6 +898,7 @@ impl Packet {
                 })
             }
             PduType::ErrorReport => Pdu::ErrorReport(ErrorReport::parse(header, b)?),
+            PduType::Aspa => Pdu::Aspa(Aspa::parse(header, b)?),
         };
         Ok(Self { version, pdu })
     }
@@ -766,9 +912,10 @@ impl Packet {
             Pdu::Ipv6Prefix(_) => IPV6_PREFIX_LEN,
             Pdu::EndOfData(_) => match self.version {
                 Version::V0 => END_OF_DATA_V0_LEN,
-                Version::V1 => END_OF_DATA_V1_LEN,
+                Version::V1 | Version::V2 => END_OF_DATA_V1_LEN,
             },
             Pdu::RouterKey(key) => ROUTER_KEY_MIN_LEN + key.spki.len(),
+            Pdu::Aspa(aspa) => ASPA_MIN_LEN + 4 * aspa.providers.len(),
             Pdu::ErrorReport(report) => ERROR_REPORT_MIN_LEN + report.pdu.len() + report.text.len(),
         }
     }
@@ -776,10 +923,10 @@ impl Packet {
     /// Append the packet's wire form to `buf`.
     ///
     /// Emitting does not validate: it writes a Router Key in version 0, a
-    /// prefix whose max length is below its prefix length, or a PDU
-    /// longer than [`MAX_PDU_LEN`] as told, which is what a test needs to
-    /// send a receiver something wrong. [`Self::parse`] is where the
-    /// rules are enforced.
+    /// prefix whose max length is below its prefix length, an ASPA whose
+    /// providers are out of order, or a PDU longer than [`MAX_PDU_LEN`]
+    /// as told, which is what a test needs to send a receiver something
+    /// wrong. [`Self::parse`] is where the rules are enforced.
     pub fn emit(&self, buf: &mut BytesMut) {
         let len = self.wire_len();
         buf.reserve(len);
@@ -821,6 +968,12 @@ impl Packet {
                 buf.put_slice(&report.pdu);
                 buf.put_u32(report.text.len() as u32);
                 buf.put_slice(report.text.as_bytes());
+            }
+            Pdu::Aspa(aspa) => {
+                buf.put_u32(aspa.customer);
+                for asn in &aspa.providers {
+                    buf.put_u32(*asn);
+                }
             }
         }
     }

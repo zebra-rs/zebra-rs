@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
-description = "Codec for the RPKI-to-Router protocol (RFC 6810 version 0, RFC 8210 version 1)"
+description = "Codec for the RPKI-to-Router protocol (RFC 6810 version 0, RFC 8210 version 1, draft-ietf-sidrops-8210bis version 2)"
 
 [dependencies]
 bytes = "1.9"

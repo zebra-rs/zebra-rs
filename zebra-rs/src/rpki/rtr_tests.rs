@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use ipnet::IpNet;
 use rtr_packet::{
-    EndOfData, ErrorCode, ErrorReport, Ipv4Prefix, Ipv6Prefix, Packet, Pdu, RouterKey, Timers,
-    Version,
+    Aspa, EndOfData, ErrorCode, ErrorReport, Ipv4Prefix, Ipv6Prefix, Packet, Pdu, RouterKey,
+    Timers, Version,
 };
 
-use super::rtr::{Action, Held, Overrides, Query, Session, State, Update};
+use super::rtr::{Action, Held, OPEN_VERSION, Overrides, Query, Session, State, Update};
 use super::table::Vrp;
 
 const NONE: [&str; 0] = [];
@@ -60,6 +60,21 @@ fn v1(pdu: Pdu) -> Packet {
 
 fn v0(pdu: Pdu) -> Packet {
     Packet::new(Version::V0, pdu)
+}
+
+/// Version 2 (draft-ietf-sidrops-8210bis): read by the codec, and not a
+/// version a session is held in.
+fn v2(pdu: Pdu) -> Packet {
+    Packet::new(Version::V2, pdu)
+}
+
+/// AS 64496 names AS 64497 and AS 64498 as its providers.
+fn aspa() -> Pdu {
+    Pdu::Aspa(Aspa {
+        announce: true,
+        customer: 64496,
+        providers: vec![64497, 64498],
+    })
 }
 
 fn bytes(packet: &Packet) -> Vec<u8> {
@@ -292,7 +307,8 @@ fn a_new_session_asks_for_everything_and_installs_it_at_end_of_data() {
     assert_eq!(peer.start(0), NONE);
     assert_eq!(peer.session.deadline(), None);
 
-    // RFC 8210 §7: the router speaks first, in the latest version.
+    // RFC 8210 §7: the router speaks first, in the highest version it
+    // holds a session in.
     assert_eq!(peer.connected(1), ["send v1 Reset Query"]);
     assert_eq!(peer.session.state(), State::Syncing(Query::Reset));
     assert_eq!(peer.connected(1), NONE);
@@ -445,6 +461,14 @@ fn a_serial_notify_before_the_first_answer_is_ignored() {
     // The version 0 answer that follows is still the first one.
     assert_eq!(peer.feed(0, v0(response(3))), NONE);
     assert_eq!(peer.session.version(), Version::V0);
+
+    // One in a version above the router's own is ignored like the rest.
+    let mut peer = asking();
+    assert_eq!(peer.feed(0, v2(notify(3, 99))), NONE);
+    assert_eq!(peer.session.version(), Version::V1);
+    assert_eq!(peer.session.state(), State::Syncing(Query::Reset));
+    assert_eq!(peer.feed(0, v1(response(3))), NONE);
+    assert_eq!(peer.feed(0, v1(end(3, 1))), ["install all []"]);
 }
 
 /// RFC 8210 §8.3.
@@ -1069,6 +1093,116 @@ fn another_version_inside_a_session_ends_it() {
     assert_eq!(peer.session.state(), State::Retry);
 }
 
+/// A session is opened in version 1 and held in no version above it: the
+/// codec reads version 2, and the ASPA PDUs of a version 2 cache have no
+/// table here yet.
+#[test]
+fn a_session_is_opened_in_version_1() {
+    assert_eq!(OPEN_VERSION, Version::V1);
+    assert!(OPEN_VERSION < Version::LATEST);
+    assert_eq!(Session::new(Overrides::default()).version(), Version::V1);
+}
+
+/// 8210bis §7: a cache that supports no version as low as the query's
+/// "MUST send an Error Report PDU with Protocol Version C and Error Code
+/// 4 and disconnect the transport, as negotiation is hopeless". C is
+/// above what the router speaks, so there is nothing to fall back to:
+/// the same query again, after the Retry interval.
+#[test]
+fn a_cache_that_speaks_only_a_higher_version_is_tried_again_later() {
+    let mut peer = asking();
+    assert_eq!(
+        peer.feed(
+            0,
+            v2(error(ErrorCode::UnsupportedVersion, "version 2 only"))
+        ),
+        ["close"]
+    );
+    assert_eq!(peer.session.version(), Version::V1);
+    assert_eq!(peer.session.state(), State::Retry);
+    assert_eq!(peer.session.retry_at(), Some(peer.at(600)));
+    assert_eq!(
+        peer.last_error(),
+        "the cache speaks version 2, which this router does not: \
+         Unsupported Protocol Version (4): version 2 only"
+    );
+    assert_eq!(peer.tick(599), NONE);
+    assert_eq!(peer.tick(600), ["connect"]);
+    assert_eq!(peer.connected(600), ["send v1 Reset Query"]);
+
+    // What was held is not asked from any more, and stays in use until
+    // Expire.
+    let mut peer = synced(&[a()]);
+    peer.lost(10, "gone");
+    assert_eq!(peer.tick(70), ["connect"]);
+    assert_eq!(
+        peer.connected(70),
+        ["send v1 Serial Query session 7 serial 10"]
+    );
+    assert_eq!(
+        peer.feed(70, v2(error(ErrorCode::UnsupportedVersion, ""))),
+        ["close"]
+    );
+    assert_eq!(peer.held(), "[a]");
+    assert_eq!(peer.session.held(), None);
+}
+
+/// A cache that answers a version 1 query in version 2 breaks 8210bis
+/// §7 ("the cache MUST establish the session at protocol version Q").
+/// Its answer is not taken for the version of the session, as a version
+/// 0 answer is: it is refused, and the session stays where it was.
+#[test]
+fn an_answer_in_a_higher_version_is_refused() {
+    let mut peer = asking();
+    assert_eq!(
+        peer.feed(0, v2(response(7))),
+        ["close v1 Error Report 4 (Unsupported Protocol Version): \
+          the cache speaks version 2, which this router does not"]
+    );
+    assert_eq!(peer.report().pdu, bytes(&v2(response(7))));
+    assert_eq!(peer.session.version(), Version::V1);
+    assert_eq!(peer.session.state(), State::Retry);
+    assert_eq!(peer.session.retry_at(), Some(peer.at(600)));
+
+    // The first PDU of a version 2 answer may be an ASPA PDU for all the
+    // session knows: it is refused the same way.
+    let mut peer = asking();
+    assert!(
+        peer.feed(0, v2(aspa()))[0]
+            .starts_with("close v1 Error Report 4 (Unsupported Protocol Version): "),
+        "{:?}",
+        peer.last
+    );
+    assert_eq!(peer.session.version(), Version::V1);
+}
+
+/// Once the cache has answered in version 1, a version 2 PDU is one of
+/// another version like any other (RFC 8210 §7, Error Code 8). No ASPA
+/// PDU reaches the answer that is being received.
+#[test]
+fn a_version_2_pdu_inside_a_version_1_session_ends_it() {
+    let mut peer = asking();
+    assert_eq!(peer.feed(0, v1(response(7))), NONE);
+    assert_eq!(peer.feed(0, v1(announce(a()))), NONE);
+    assert_eq!(
+        peer.feed(0, v2(aspa())),
+        ["close v1 Error Report 8 (Unexpected Protocol Version): \
+          a version 2 PDU in a version 1 session"]
+    );
+    assert_eq!(peer.report().pdu, bytes(&v2(aspa())));
+    assert_eq!(peer.session.state(), State::Retry);
+    assert_eq!(peer.held(), "[]");
+
+    // The codec gives no ASPA PDU in version 1 (it is not a type of that
+    // version). One made by hand has no place in an answer.
+    let mut peer = asking();
+    assert_eq!(peer.feed(0, v1(response(7))), NONE);
+    assert_eq!(
+        peer.feed(0, v1(aspa())),
+        ["close v1 Error Report 0 (Corrupt Data): ASPA while syncing (reset)"]
+    );
+}
+
 #[test]
 fn a_pdu_out_of_place_is_corrupt_data() {
     // The query is out and the Cache Response has not come.
@@ -1181,6 +1315,29 @@ fn what_cannot_be_read_is_reported_with_its_octets() {
         "{:?}",
         peer.last
     );
+
+    // A version the codec reads and no session is held in, in a PDU
+    // that is wrong in itself: an ASPA PDU that lists a provider twice,
+    // and an End of Data of the wrong length. Its version is what is
+    // reported; ASPA Provider List Error is no code of version 1.
+    for bad in [
+        &[
+            2u8, 11, 1, 0, 0, 0, 0, 20, 0, 0, 0xfb, 0xf0, 0, 0, 0xfb, 0xf1, 0, 0, 0xfb, 0xf1,
+        ][..],
+        &[2u8, 7, 0, 7, 0, 0, 0, 12, 0, 0, 0, 10][..],
+    ] {
+        let mut peer = synced(&[a()]);
+        let why = Packet::parse(bad).unwrap_err().to_string();
+        assert_eq!(
+            peer.garbled(20, bad),
+            [format!(
+                "close v1 Error Report 4 (Unsupported Protocol Version): {why}"
+            )]
+        );
+        assert_eq!(peer.report().pdu, bad);
+        assert_eq!(peer.session.state(), State::Retry);
+        assert_eq!(peer.session.version(), Version::V1);
+    }
 
     // RFC 8210 §5.11: "An Error Report PDU MUST NOT be sent for an Error
     // Report PDU." This one's two lengths do not add up to its Length.
@@ -1499,7 +1656,7 @@ fn an_answer_with_too_many_vrps_is_refused() {
 }
 
 #[test]
-fn a_restart_asks_for_everything_in_the_latest_version() {
+fn a_restart_asks_for_everything_in_the_version_a_session_is_opened_in() {
     let mut peer = synced(&[a()]);
     assert_eq!(peer.restart(5), ["close", "connect"]);
     assert_eq!(peer.session.state(), State::Connecting);
