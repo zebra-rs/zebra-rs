@@ -1,0 +1,26 @@
+# z2 is in z1's AS and has no `rpki`: with `accept-state-community` the
+# state of each route z1 sends is the one its community says.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.2
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      rpki:
+        accept-state-community: null
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:60::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      rpki:
+        accept-state-community: null
+      enabled: true
+      remote-as: 65001

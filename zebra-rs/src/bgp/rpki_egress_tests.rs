@@ -250,13 +250,16 @@ async fn local_as_without_replace_as_keeps_the_routers_as_the_origin() {
 /// What `to` is sent from now on, straight to its socket: the neighbor's
 /// channel, taken over. A soft-out writes there; a route that waits in
 /// the update group's queue does not, in the lab.
-fn tap(lab: &mut Lab, to: usize) -> tokio::sync::mpsc::UnboundedReceiver<bytes::BytesMut> {
+pub(super) fn tap(
+    lab: &mut Lab,
+    to: usize,
+) -> tokio::sync::mpsc::UnboundedReceiver<bytes::BytesMut> {
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     lab.bgp.peers.get_mut_by_idx(to).unwrap().packet_tx = Some(tx);
     rx
 }
 
-fn count(rx: &mut tokio::sync::mpsc::UnboundedReceiver<bytes::BytesMut>) -> usize {
+pub(super) fn count(rx: &mut tokio::sync::mpsc::UnboundedReceiver<bytes::BytesMut>) -> usize {
     let mut n = 0;
     while rx.try_recv().is_ok() {
         n += 1;

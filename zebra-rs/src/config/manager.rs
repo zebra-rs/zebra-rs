@@ -5667,14 +5667,14 @@ mod yang_load_tests {
         }
     }
 
-    /// RFC 8097 `rpki accept-state-community`
+    /// RFC 8097 `rpki accept-state-community` and `send-state-community`
     /// (zebra-bgp-rpki-state-community.yang) must parse as a settable
     /// path on the global neighbor, the neighbor-group and
     /// the VRF neighbor. Pinned because the module only reaches the
     /// schema through config.yang's import list and the group / VRF
     /// imports.
     #[test]
-    fn bgp_neighbor_rpki_accept_state_community_paths_parse() {
+    fn bgp_neighbor_rpki_state_community_paths_parse() {
         use crate::config::ExecCode;
         use crate::config::parse::{State, parse};
         use libyang::to_entry;
@@ -5691,6 +5691,9 @@ mod yang_load_tests {
             "set router bgp neighbor 192.168.1.3 rpki accept-state-community",
             "set router bgp neighbor-group G rpki accept-state-community",
             "set router bgp vrf RED neighbor 192.168.1.3 rpki accept-state-community",
+            "set router bgp neighbor 192.168.1.3 rpki send-state-community",
+            "set router bgp neighbor-group G rpki send-state-community",
+            "set router bgp vrf RED neighbor 192.168.1.3 rpki send-state-community",
         ] {
             let (code, _comps, _state) = parse(cmd, entry.clone(), None, State::new());
             assert_eq!(code, ExecCode::Success, "should parse: {cmd}");

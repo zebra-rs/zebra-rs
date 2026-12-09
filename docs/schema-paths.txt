@@ -176,6 +176,7 @@
 /router/bgp/neighbor-group/route-server-client	p-container
 /router/bgp/neighbor-group/rpki	container
 /router/bgp/neighbor-group/rpki/accept-state-community	leaf
+/router/bgp/neighbor-group/rpki/send-state-community	leaf
 /router/bgp/neighbor-group/tcp-ao	p-container
 /router/bgp/neighbor-group/tcp-ao/include-tcp-options	leaf
 /router/bgp/neighbor-group/tcp-ao/key-chain	leaf
@@ -248,6 +249,7 @@
 /router/bgp/neighbor/route-server-client	p-container
 /router/bgp/neighbor/rpki	container
 /router/bgp/neighbor/rpki/accept-state-community	leaf
+/router/bgp/neighbor/rpki/send-state-community	leaf
 /router/bgp/neighbor/tcp-ao	p-container
 /router/bgp/neighbor/tcp-ao/include-tcp-options	leaf
 /router/bgp/neighbor/tcp-ao/key-chain	leaf
@@ -437,6 +439,7 @@
 /router/bgp/vrf/neighbor/route-server-client	p-container
 /router/bgp/vrf/neighbor/rpki	container
 /router/bgp/vrf/neighbor/rpki/accept-state-community	leaf
+/router/bgp/vrf/neighbor/rpki/send-state-community	leaf
 /router/bgp/vrf/neighbor/tcp-ao	p-container
 /router/bgp/vrf/neighbor/tcp-ao/include-tcp-options	leaf
 /router/bgp/vrf/neighbor/tcp-ao/key-chain	leaf

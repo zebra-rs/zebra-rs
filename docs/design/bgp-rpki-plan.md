@@ -1210,7 +1210,7 @@ smallest first and one at a time, is my decision; it was not asked.
   both off by default, allowed on an eBGP neighbor too. Splitting it in
   three is mine: **8c-1** the codec, the show and the RFC's default
   rules, with no knob — built, below; **8c-2** `accept-state-community`
-  — built, below; **8c-3** `send-state-community`.
+  — built, below; **8c-3** `send-state-community` — built, below.
 
 **PR 8a as built.**
 
@@ -1530,6 +1530,61 @@ smallest first and one at a time, is my decision; it was not asked.
   replay and an explicit delete under a group survived the first run
   until a test covered each.
 * **BDD.** None, as in 8c-1: nothing sends the community before 8c-3.
+
+**PR 8c-3 as built.**
+
+* **Configuration.** `leaf send-state-community` joins the grouping of
+  8c-2 (neighbor, neighbor-group, VRF neighbor);
+  `InheritableKnobs::rpki_send_state_community`,
+  `config::apply_rpki_send_state_community` (stores
+  `PeerConfig::rpki_send_state_community`, never a bounce).
+* **Grouping.** `UpdateGroupSig::rpki_send_state_community`, stamped for
+  the IPv4 and IPv6 unicast groups only; `SIGNATURE_VERSION` 10 → 11. A
+  change on an established session is picked up by the commit-end sweep
+  (`finish_commit_regroup`): the neighbor moves group and is sent its
+  routes again; the VRF reconfigure path regroups likewise. `SyncCtx`
+  carries the flag for the IPv4 egress, which can run in a shard worker
+  or an egress task.
+* **Where.** In `route_apply_policy_out` (IPv4 unicast; VPNv4 goes
+  through `route_apply_policy_out_at`) and `route_apply_policy_out_v6`
+  (IPv6 unicast only), after the outbound policy, so every advertise,
+  dump, soft-out and egress-task path is covered, and the Adj-RIB-Out
+  (and BMP post-policy) holds the community as sent.
+  `rpki::attach_state_community` removes any instance and adds one.
+* **Which state** (`rpki::sent_state`, my decision). With VRPs: looked
+  up at egress from the prefix and the AS_PATH as built for the
+  neighbor — the state as the neighbor gets it (RFC 8893, the same
+  lookup as `egress_validity`; equal to the stored state unless the
+  session changes the origin). Not read from the row: with a pool, the
+  re-send after a change of VRPs runs on main before the shards have
+  restated their IPv4 rows, and the first build, which read the row,
+  sent the old state at N=2 (the lab caught it). Without VRPs: the
+  state taken from the route's community (8c-2), else nothing is
+  attached — "the computed validation state" (§2) does not exist.
+* **A change of VRPs** re-sends to every sender the routes inside the
+  changed prefixes: `route_rpki_egress_soft_out` selects a neighbor
+  with the setting as well as one whose `match rpki` reads the state as
+  sent. When the last VRP goes (`ChangedAll`), the whole table, without
+  the community.
+* **Tests.** Lab (N=1 and a pool, both families): each state to an iBGP
+  and an eBGP sender, none to a neighbor without the setting; the
+  received community replaced by one instance with this router's state
+  (and kept toward a reflector client without the setting); without
+  VRPs only a state taken from the community is sent; a change of VRPs
+  re-sent to the sender alone, for the changed prefixes, with the new
+  state, and the community gone with the last VRP; originated routes;
+  a VPNv6 route sent without it. VRF sender. Config: commit-end regroup
+  and re-sync, the signature per family, group / explicit / binding, a
+  VRF neighbor; the show line; the YANG paths. **Mutants:** 20, all caught; "without VRPs, the taken state ignored" survived the first run (toward an iBGP neighbor the received community goes out as it came) until an eBGP sender, which strips it, was added to the test.
+* **BDD** `bgp_rpki_state_community.feature` (four routers): z1 with
+  VRPs sends to z2 (iBGP, accepts, no VRPs: the three states in both
+  families, and a change of VRPs), to z3 (eBGP, no setting: dropped on
+  receipt, then kept once z3 accepts) and not to z4 (eBGP, accepts:
+  nothing until z1 sends); z1 stops sending to z2 and z2's routes are
+  not-found. 8/8 on this build. The control on the 8b stage fails at
+  its config (7 steps). Two BDD mutants, each staged and run: z3 keeping
+  an eBGP neighbor's community fails the z3 negative step; z1 sending
+  to every neighbor fails the z4 negative and the "stops sending" step.
 
 ### PR 9 — ASPA (§7), in four PRs
 

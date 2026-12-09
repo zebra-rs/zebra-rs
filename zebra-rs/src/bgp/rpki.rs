@@ -262,6 +262,43 @@ pub fn signalled_state(attr: &BgpAttr) -> Option<RpkiState> {
         })
 }
 
+/// RFC 8097 §2, `rpki send-state-community`: the state to send a
+/// neighbor `prefix` with, `attr` being the route as built for it (before
+/// outbound policy). While this router has VRPs, the state of the route
+/// as the neighbor gets it — looked up now, from the AS_PATH it is sent
+/// (RFC 8893, as [`egress_validity`]), not read from the row: after a
+/// change of VRPs the routes are sent again before the shards have
+/// restated their IPv4 rows. Without VRPs, the state taken from the
+/// route's own community (`rpki accept-state-community`), if any. `None`:
+/// this router has no state of the route to say.
+pub fn sent_state(
+    view: &RpkiView,
+    prefix: IpNet,
+    attr: &BgpAttr,
+    stored: Validity,
+) -> Option<RpkiState> {
+    if view.active() {
+        Some(view.state(prefix, attr))
+    } else {
+        stored.signalled
+    }
+}
+
+/// Give `attr`, as it is sent, one origin validation state community
+/// saying `state`, in place of any it carried (RFC 8097 §2: "SHOULD NOT
+/// send more than one instance").
+pub fn attach_state_community(state: RpkiState, attr: &mut BgpAttr) {
+    let value = match state {
+        RpkiState::Valid => 0,
+        RpkiState::NotFound => 1,
+        RpkiState::Invalid => 2,
+    };
+    super::route::remove_origin_validation_state(attr);
+    attr.ecom.get_or_insert_with(Default::default).0.insert(
+        bgp_packet::ExtCommunityValue::origin_validation_state(value),
+    );
+}
+
 /// What a route `peer` sent said of its state, to keep on its row: the
 /// state of its RFC 8097 community when the neighbor has `rpki
 /// accept-state-community`, nothing otherwise.

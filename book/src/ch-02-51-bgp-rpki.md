@@ -258,10 +258,55 @@ Without any setting zebra-rs keeps to the RFC's defaults:
   greatest stays — `invalid` over `not-found` over `valid`.
 - It is not sent to an eBGP neighbor: a route that carries it goes out
   to one without it.
+- Toward an iBGP neighbor a route goes out with the community it came
+  with, if any; this router does not put its own state in it.
 
 Without a setting the community does not change the route's state: the
-state is the one this router computes from its own VRPs. Sending it is
-not offered yet (see [Not yet](#not-yet)).
+state is the one this router computes from its own VRPs.
+
+### Sending the state
+
+`send-state-community` on a neighbor puts this router's state of each
+IPv4 and IPv6 unicast route it sends that neighbor in the community, as
+RFC 8097 has a router do toward its iBGP neighbors:
+
+```
+router bgp {
+  neighbor 192.0.2.2 {
+    remote-as 65000;
+    rpki {
+      send-state-community;
+    }
+  }
+}
+```
+
+- The route goes out with one community, saying the state — in place
+  of any it came with, and after the neighbor's outbound policy.
+- The state is that of the route as the neighbor gets it: the state of
+  its prefix and of the last AS of the AS_PATH it is sent. That is the
+  state in `show bgp` unless the session changes the origin AS
+  (`local-as … replace-as`, `remove-private-as`, `as-override`; see
+  [The state as the neighbor gets it](#the-state-as-the-neighbor-gets-it)).
+- A route this router has no state for goes out as it is: while it has
+  no VRPs, only a route whose state it took from its own community
+  (`accept-state-community`) is sent with one.
+- A change of the VRPs sends the neighbor the routes inside the
+  prefixes it changed again, with their new state; when the last VRP
+  goes, the routes go out again without the community.
+- The setting is allowed toward an eBGP neighbor too, for an AS under
+  the same administration (RFC 8097 §2). That neighbor drops the
+  community unless it accepts it.
+- A change of the setting on an established session sends the
+  neighbor its routes again, with or without the community; the
+  session is not reset.
+
+Neighbors with and without the setting are in update groups of their
+own (`show bgp update-group`).
+
+A router that sends the state signals every change of it to its iBGP
+neighbors: each change of a VRP is an UPDATE for each prefix it
+covers.
 
 ### Taking the state from the community
 
@@ -302,8 +347,9 @@ its routes. Set it only toward a router of your own that validates,
 such as a route reflector with a cache.
 
 `neighbor-group` and `vrf … neighbor` take `rpki
-accept-state-community` too; a neighbor without the statement takes
-its group's. `show bgp neighbor` says `RPKI state community: accepted`.
+accept-state-community` and `send-state-community` too; a neighbor
+without the statement takes its group's. `show bgp neighbor` says
+`RPKI state community: accepted` and `RPKI state community: sent`.
 
 ## Caches
 
@@ -965,9 +1011,6 @@ whole daemon.
   `action deny` does it in the open.
 - AS_PATH verification of a neighbor without an `otc-local-role`, and a
   setting for a neighbor whose relationship differs by prefix.
-- Sending the validation state community (RFC 8097) to a neighbor. It
-  is kept to the RFC's defaults toward eBGP neighbors (see [The
-  validation state community](#the-validation-state-community)).
 - Validation of labeled-unicast routes (`afi-safi label-v4`,
   `label-v6`), received or originated.
 - Validation as a step of best-path selection. A policy that lowers

@@ -1,0 +1,95 @@
+# z1 originates three prefixes a family in AS 65001 and validates them
+# against its static VRPs: one valid, one invalid, one not-found. It
+# sends the state in the RFC 8097 community to z2 (iBGP) and to z3
+# (eBGP), and to z4 (eBGP) nothing: the RFC's default toward an eBGP
+# neighbor.
+rpki:
+  static:
+  # Valid: z1's own AS.
+  - prefix: 10.1.0.0/24
+    origin-as:
+    - as: 65001
+  # Invalid: another AS.
+  - prefix: 10.2.0.0/24
+    origin-as:
+    - as: 65999
+  - prefix: 2001:db8:1::/48
+    origin-as:
+    - as: 65001
+  - prefix: 2001:db8:2::/48
+    origin-as:
+    - as: 65999
+  # 10.3.0.0/24 and 2001:db8:3::/48: no VRP, not-found.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    timer:
+      adv-interval:
+        ibgp: 1
+        ebgp: 1
+    # One session a family to each neighbor (IPv4 unicast is turned off
+    # on the IPv6 ones).
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      rpki:
+        send-state-community: null
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      rpki:
+        send-state-community: null
+      enabled: true
+      remote-as: 65001
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      rpki:
+        send-state-community: null
+      enabled: true
+      remote-as: 65003
+    - remote-address: 2001:db8:60::3
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      rpki:
+        send-state-community: null
+      enabled: true
+      remote-as: 65003
+    - remote-address: 192.168.0.4
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65004
+    - remote-address: 2001:db8:60::4
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65004
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.0.0/24
+      - prefix: 10.2.0.0/24
+      - prefix: 10.3.0.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:1::/48
+      - prefix: 2001:db8:2::/48
+      - prefix: 2001:db8:3::/48

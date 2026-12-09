@@ -1168,6 +1168,35 @@ pub(super) fn apply_rpki_accept_state_community(peer: &mut Peer, want: bool) -> 
     false
 }
 
+/// `set router bgp neighbor X rpki send-state-community` (RFC 8097 §2,
+/// zebra-bgp-rpki-state-community.yang): send this neighbor the state of
+/// each IPv4 and IPv6 unicast route in the origin validation state
+/// community. Resolved through the neighbor-group precedence like the
+/// other inheritable knobs.
+fn config_rpki_send_state_community(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+    let addr = args.addr()?;
+    let peer = bgp.peers.get_mut(&addr)?;
+    peer.config.knobs_explicit.rpki_send_state_community = op.is_set().then_some(true);
+    let want = super::neighbor_group::resolve_knob(&bgp.neighbor_groups, &peer.config, |k| {
+        k.rpki_send_state_community
+    })
+    .unwrap_or(false);
+    apply_rpki_send_state_community(peer, want);
+    Some(())
+}
+
+/// Write a resolved `rpki send-state-community` onto the peer. Never a
+/// bounce: the setting is in the update-group signature, so on an
+/// established session the commit-end sweep (`finish_commit_regroup`)
+/// moves the neighbor to the group that matches it and sends it its
+/// routes again, with or without the community. Shared by the
+/// per-neighbor callback, the neighbor-group sweep and VRF
+/// materialization.
+pub(super) fn apply_rpki_send_state_community(peer: &mut Peer, want: bool) -> bool {
+    peer.config.rpki_send_state_community = want;
+    false
+}
+
 /// `set router bgp neighbor X remove-private-as` — the presence
 /// container (zebra-bgp-remove-private-as.yang). Enables egress
 /// private-AS stripping toward this neighbor with both modifiers off
@@ -5731,6 +5760,10 @@ impl Bgp {
             super::neighbor_group::config_neighbor_group_rpki_accept_state_community,
         );
         self.callback_add(
+            "/router/bgp/neighbor-group/rpki/send-state-community",
+            super::neighbor_group::config_neighbor_group_rpki_send_state_community,
+        );
+        self.callback_add(
             "/router/bgp/neighbor-group/otc-local-role/strict",
             super::neighbor_group::config_neighbor_group_otc_local_role_strict,
         );
@@ -5950,6 +5983,10 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/vrf/neighbor/rpki/accept-state-community",
             super::vrf_config::config_vrf_neighbor_rpki_accept_state_community,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/neighbor/rpki/send-state-community",
+            super::vrf_config::config_vrf_neighbor_rpki_send_state_community,
         );
         self.callback_add(
             "/router/bgp/vrf/neighbor/otc-local-role/strict",
@@ -6739,6 +6776,10 @@ impl Bgp {
         self.callback_peer(
             "/rpki/accept-state-community",
             config_rpki_accept_state_community,
+        );
+        self.callback_peer(
+            "/rpki/send-state-community",
+            config_rpki_send_state_community,
         );
         self.callback_peer("/otc-local-role/strict", config_otc_local_role_strict);
         self.callback_peer("/pic-retention", config_pic_retention);
@@ -10069,6 +10110,68 @@ mod neighbor_group_wiring_tests {
         );
     }
 
+    /// `rpki send-state-community` is a signature field of the IPv4 and
+    /// IPv6 unicast groups only: set on an Established peer it moves that
+    /// peer out of the group it shared at the commit-end sweep, which
+    /// queues it for the outbound re-sync; deleted, the peers share one
+    /// group again. It never splits another family's group.
+    #[tokio::test]
+    async fn send_state_community_regroups_a_live_peer_at_commit_end() {
+        use super::super::update_group::signature_of;
+        let mut bgp = fresh_bgp();
+        let [a, _b] = two_attached_peers(&mut bgp, ["10.0.0.4", "10.0.0.5"], false);
+        assert_eq!(v4_group_of(&bgp, "10.0.0.4"), v4_group_of(&bgp, "10.0.0.5"));
+
+        config_rpki_send_state_community(&mut bgp, arg_words(&["10.0.0.4"]), ConfigOp::Set)
+            .unwrap();
+        assert_eq!(
+            regroup_stale_peers(&mut bgp),
+            vec![a],
+            "only the sender moves"
+        );
+        assert_ne!(v4_group_of(&bgp, "10.0.0.4"), v4_group_of(&bgp, "10.0.0.5"));
+        assert!(v4_sig_of(&bgp, &v4_group_of(&bgp, "10.0.0.4")).rpki_send_state_community);
+        assert!(bgp.regroup_resync.contains(&a), "queued for the re-sync");
+        finish_commit_regroup(&mut bgp);
+        assert!(bgp.regroup_resync.is_empty(), "drained");
+
+        let peer = bgp
+            .peers
+            .get_mut(&"10.0.0.4".parse::<IpAddr>().unwrap())
+            .unwrap();
+        for (afi, safi) in [
+            (Afi::Ip6, Safi::Unicast),
+            (Afi::Ip, Safi::MplsVpn),
+            (Afi::L2vpn, Safi::Evpn),
+        ] {
+            let entry = peer
+                .cap_map
+                .entries
+                .entry(bgp_packet::CapMultiProtocol::new(&afi, &safi))
+                .or_default();
+            entry.send = true;
+            entry.recv = true;
+        }
+        let peer = &*peer;
+        for (afi, safi, want) in [
+            (Afi::Ip, Safi::Unicast, true),
+            (Afi::Ip6, Safi::Unicast, true),
+            (Afi::Ip, Safi::MplsVpn, false),
+            (Afi::L2vpn, Safi::Evpn, false),
+        ] {
+            assert_eq!(
+                signature_of(peer, afi, safi).map(|sig| sig.rpki_send_state_community),
+                Some(want),
+                "{afi:?} {safi:?}"
+            );
+        }
+
+        config_rpki_send_state_community(&mut bgp, arg_words(&["10.0.0.4"]), ConfigOp::Delete)
+            .unwrap();
+        assert_eq!(regroup_stale_peers(&mut bgp), vec![a]);
+        assert_eq!(v4_group_of(&bgp, "10.0.0.4"), v4_group_of(&bgp, "10.0.0.5"));
+    }
+
     /// An explicit per-peer `afi-safi <name> enabled` statement wins
     /// over the group's opinion — in either order of arrival.
     #[tokio::test]
@@ -12897,6 +13000,7 @@ mod neighbor_group_wiring_tests {
         config_neighbor_group_remove_private_as_replace_as,
         config_neighbor_group_route_reflector_client, config_neighbor_group_route_server_client,
         config_neighbor_group_rpki_accept_state_community,
+        config_neighbor_group_rpki_send_state_community,
     };
 
     /// Attach `10.0.0.1` to group `G` (which has a remote-as so the
@@ -13206,6 +13310,60 @@ mod neighbor_group_wiring_tests {
         assert!(
             drain_stop_events(&mut bgp).is_empty(),
             "rpki accept-state-community never bounces the session",
+        );
+    }
+
+    /// Group `rpki send-state-community` propagates with explicit-wins /
+    /// fallback and never bounces; a neighbor bound to the group takes it.
+    #[tokio::test]
+    async fn group_rpki_send_state_community_propagates() {
+        let mut bgp = bgp_with_member();
+        config_neighbor_group_rpki_send_state_community(&mut bgp, arg_words(&["G"]), ConfigOp::Set)
+            .unwrap();
+        assert!(
+            member(&bgp).config.rpki_send_state_community,
+            "group opinion applies"
+        );
+        config_rpki_send_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Set)
+            .unwrap();
+        config_rpki_send_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Delete)
+            .unwrap();
+        assert!(
+            member(&bgp).config.rpki_send_state_community,
+            "its own statement deleted: the group's again",
+        );
+        config_rpki_send_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Set)
+            .unwrap();
+        config_neighbor_group_rpki_send_state_community(
+            &mut bgp,
+            arg_words(&["G"]),
+            ConfigOp::Delete,
+        )
+        .unwrap();
+        assert!(
+            member(&bgp).config.rpki_send_state_community,
+            "explicit survives"
+        );
+        config_rpki_send_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Delete)
+            .unwrap();
+        assert!(
+            !member(&bgp).config.rpki_send_state_community,
+            "dropping both clears it"
+        );
+        assert!(drain_stop_events(&mut bgp).is_empty(), "never bounces");
+
+        config_neighbor_group_rpki_send_state_community(&mut bgp, arg_words(&["G"]), ConfigOp::Set)
+            .unwrap();
+        config_peer_neighbor_group(&mut bgp, arg_words(&["10.0.0.1", "G"]), ConfigOp::Delete)
+            .unwrap();
+        assert!(
+            !member(&bgp).config.rpki_send_state_community,
+            "unbound: none"
+        );
+        config_peer_neighbor_group(&mut bgp, arg_words(&["10.0.0.1", "G"]), ConfigOp::Set).unwrap();
+        assert!(
+            member(&bgp).config.rpki_send_state_community,
+            "bound: the group's"
         );
     }
 

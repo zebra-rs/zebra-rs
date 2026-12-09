@@ -301,3 +301,272 @@ async fn a_route_sent_again_after_the_setting_changes_follows_it() {
         }
     }
 }
+
+/// `rpki send-state-community` on a neighbor.
+fn send(peer: &mut Peer) {
+    peer.config.rpki_send_state_community = true;
+}
+
+/// The origin validation state communities `to` was sent `prefix` with,
+/// as its Adj-RIB-Out holds the route after outbound policy.
+fn sent_states(lab: &Lab, prefix: &str, to: usize) -> Vec<String> {
+    let peer = lab.bgp.peers.get_by_idx(to).unwrap();
+    let rows = match prefix.parse::<IpNet>().unwrap() {
+        IpNet::V4(p) => peer.adj_out.v4.0.get(&p),
+        IpNet::V6(p) => peer.adj_out.v6.0.get(&p),
+    };
+    let row = &rows.unwrap_or_else(|| panic!("{prefix} sent"))[0];
+    row.attr
+        .ecom
+        .as_ref()
+        .map(|ecom| {
+            ecom.0
+                .iter()
+                .filter(|v| v.is_origin_validation_state())
+                .map(|v| v.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The VRPs of these scenarios: 192.0.2.0/24 and 2001:db8:1::/48 are
+/// 65001's, 198.51.100.0/24 and 2001:db8:2::/48 another AS's.
+const VRPS: &[(&str, u8, u32)] = &[
+    ("192.0.2.0/24", 24, 65001),
+    ("198.51.100.0/24", 24, 65009),
+    ("2001:db8:1::/48", 48, 65001),
+    ("2001:db8:2::/48", 48, 65009),
+];
+
+/// Received from an eBGP neighbor, each route goes to a neighbor with
+/// `send-state-community` with its state in one community — iBGP or
+/// eBGP — and to a neighbor without the setting without it.
+#[tokio::test]
+async fn a_sender_is_sent_the_state_of_each_route() {
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        lab.vrps(VRPS).await;
+        let a = lab.peer(NH4, 65002, |_| {});
+        let s = lab.peer("10.0.0.4", 65000, send);
+        let t = lab.peer("10.0.0.5", 65000, |_| {});
+        let e = lab.peer("10.0.0.6", 65006, send);
+        for (prefix, nh, want) in [
+            (P4, NH4, "rpki-state:valid"),
+            ("198.51.100.0/24", NH4, "rpki-state:invalid"),
+            ("203.0.113.0/24", NH4, "rpki-state:not-found"),
+            (P6, NH6, "rpki-state:valid"),
+            ("2001:db8:2::/48", NH6, "rpki-state:invalid"),
+            ("2001:db8:3::/48", NH6, "rpki-state:not-found"),
+        ] {
+            lab.announce(a, prefix, "65002 65001", nh).await;
+            lab.resolve(nh, true).await;
+            assert_eq!(
+                sent_states(&lab, prefix, s),
+                [want],
+                "{prefix} to iBGP at N={n}"
+            );
+            assert_eq!(
+                sent_states(&lab, prefix, e),
+                [want],
+                "{prefix} to eBGP at N={n}"
+            );
+            assert!(sent_states(&lab, prefix, t).is_empty(), "{prefix} at N={n}");
+        }
+    }
+}
+
+/// The community a route came with is replaced by this router's state:
+/// one instance is sent. Toward a neighbor without the setting the
+/// received one stays.
+#[tokio::test]
+async fn the_routers_state_replaces_the_one_received() {
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        lab.vrps(VRPS).await;
+        let a = lab.peer(NH4, 65000, |_| {});
+        let e = lab.peer("10.0.0.6", 65006, send);
+        let c = lab.peer("10.0.0.7", 65000, |peer| peer.reflector_client = true);
+        let c_send = lab.peer("10.0.0.8", 65000, |peer| {
+            peer.reflector_client = true;
+            send(peer);
+        });
+        for (prefix, nh) in [("198.51.100.0/24", NH4), ("2001:db8:2::/48", NH6)] {
+            lab.announce_with(a, prefix, "65001", nh, with(&[ovs(0), rt()]));
+            lab.settle().await;
+            lab.resolve(nh, true).await;
+            assert_eq!(
+                sent_states(&lab, prefix, e),
+                ["rpki-state:invalid"],
+                "{prefix} at N={n}"
+            );
+            assert_eq!(
+                sent_states(&lab, prefix, c_send),
+                ["rpki-state:invalid"],
+                "{prefix} at N={n}"
+            );
+            assert_eq!(
+                sent_states(&lab, prefix, c),
+                ["rpki-state:valid"],
+                "{prefix} at N={n}"
+            );
+        }
+    }
+}
+
+/// Without VRPs this router has no state of its own to send: a route is
+/// sent as it is — unless its state was taken from its community (`rpki
+/// accept-state-community`), which is then the one sent.
+#[tokio::test]
+async fn without_vrps_only_a_state_taken_from_the_community_is_sent() {
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        let a = lab.peer(NH4, 65002, |_| {});
+        let b = lab.peer("10.0.0.3", 65003, accept);
+        let s = lab.peer("10.0.0.4", 65000, send);
+        // Toward an eBGP neighbor the received community is stripped:
+        // only this router's state can be what it gets.
+        let e = lab.peer("10.0.0.6", 65006, send);
+        for (prefix, nh, nh_b) in [(P4, NH4, "10.0.0.3"), (P6, NH6, "2001:db8:ffff::3")] {
+            lab.announce(a, prefix, "65002 65001", nh).await;
+            lab.resolve(nh, true).await;
+            assert!(sent_states(&lab, prefix, s).is_empty(), "{prefix} at N={n}");
+            let other = if prefix == P4 {
+                "192.0.2.128/25"
+            } else {
+                "2001:db8:1:8000::/49"
+            };
+            lab.announce_with(b, other, "65003 65001", nh_b, with(&[ovs(2)]));
+            lab.settle().await;
+            lab.resolve(nh_b, true).await;
+            assert_eq!(
+                sent_states(&lab, other, s),
+                ["rpki-state:invalid"],
+                "{other} at N={n}"
+            );
+            assert_eq!(
+                sent_states(&lab, other, e),
+                ["rpki-state:invalid"],
+                "{other} at N={n}"
+            );
+            assert!(sent_states(&lab, prefix, e).is_empty(), "{prefix} at N={n}");
+        }
+    }
+}
+
+/// A change of the VRPs is sent again to a neighbor with the setting,
+/// with the new state, for the prefixes it changed and no other; not to
+/// a neighbor without it. When the last VRP goes, the routes are sent
+/// again without the community.
+#[tokio::test]
+async fn a_change_of_vrps_is_sent_again_to_a_sender() {
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        lab.vrps(VRPS).await;
+        let a = lab.peer(NH4, 65002, |_| {});
+        let s = lab.peer("10.0.0.4", 65000, send);
+        let t = lab.peer("10.0.0.5", 65000, |_| {});
+        for (prefix, nh) in [
+            (P4, NH4),
+            ("198.51.100.0/24", NH4),
+            (P6, NH6),
+            ("2001:db8:2::/48", NH6),
+        ] {
+            lab.announce(a, prefix, "65002 65001", nh).await;
+            lab.resolve(nh, true).await;
+        }
+        let mut to_s = super::egress::tap(&mut lab, s);
+        let mut to_t = super::egress::tap(&mut lab, t);
+
+        // 198.51.100.0/24 and 2001:db8:2::/48 become 65001's too.
+        let mut more = VRPS.to_vec();
+        more.extend([
+            ("198.51.100.0/24", 24, 65001),
+            ("2001:db8:2::/48", 48, 65001),
+        ]);
+        lab.vrps(&more).await;
+        lab.settle().await;
+        for prefix in ["198.51.100.0/24", "2001:db8:2::/48"] {
+            assert_eq!(
+                sent_states(&lab, prefix, s),
+                ["rpki-state:valid"],
+                "{prefix} at N={n}"
+            );
+        }
+        for prefix in [P4, P6] {
+            assert_eq!(
+                sent_states(&lab, prefix, s),
+                ["rpki-state:valid"],
+                "{prefix} at N={n}"
+            );
+        }
+        assert_eq!(
+            super::egress::count(&mut to_s),
+            2,
+            "the two changed, at N={n}"
+        );
+        assert_eq!(super::egress::count(&mut to_t), 0, "T at N={n}");
+
+        lab.vrps(&[]).await;
+        lab.settle().await;
+        for prefix in [P4, "198.51.100.0/24", P6, "2001:db8:2::/48"] {
+            assert!(sent_states(&lab, prefix, s).is_empty(), "{prefix} at N={n}");
+        }
+        assert!(super::egress::count(&mut to_s) > 0, "N={n}");
+        assert_eq!(super::egress::count(&mut to_t), 0, "T at N={n}");
+    }
+}
+
+/// A route this router originates goes to a neighbor with the setting
+/// with its state.
+#[tokio::test]
+async fn an_originated_route_is_sent_with_its_state() {
+    for n in SHARDS {
+        let mut lab = Lab::with_addresses(n);
+        lab.vrps(&[("192.0.2.0/24", 24, 65000), ("2001:db8:1::/48", 48, 65009)])
+            .await;
+        let s = lab.peer("10.0.0.4", 65000, send);
+        lab.network(P4).await;
+        lab.network(P6).await;
+        assert_eq!(sent_states(&lab, P4, s), ["rpki-state:valid"], "N={n}");
+        assert_eq!(sent_states(&lab, P6, s), ["rpki-state:invalid"], "N={n}");
+    }
+}
+
+/// Only IPv4 and IPv6 unicast routes have a state: a VPNv6 route goes to
+/// a neighbor with the setting without the community, where an IPv6
+/// unicast route to the same prefix gets it.
+#[tokio::test]
+async fn a_vpn_route_is_sent_without_the_community() {
+    use crate::bgp::route::route_apply_policy_out_v6;
+    let mut lab = Lab::new(1);
+    lab.vrps(VRPS).await;
+    let s = lab.peer("10.0.0.4", 65000, send);
+    let peer = lab.bgp.peers.get_by_idx(s).unwrap();
+    let nlri = bgp_packet::Ipv6Nlri {
+        id: 0,
+        prefix: P6.parse().unwrap(),
+    };
+    let attr = BgpAttr {
+        aspath: Some(As4Path::from_str("65001").unwrap()),
+        ..Default::default()
+    };
+    let states = |afi_safi: AfiSafi| -> Vec<String> {
+        let decision = route_apply_policy_out_v6(
+            peer,
+            afi_safi,
+            &nlri,
+            attr.clone(),
+            0,
+            0,
+            crate::rpki::Validity::default(),
+        )
+        .expect("permitted");
+        decision
+            .attr
+            .ecom
+            .map(|ecom| ecom.0.iter().map(|v| v.to_string()).collect())
+            .unwrap_or_default()
+    };
+    assert_eq!(states(V6U), ["rpki-state:valid"]);
+    assert!(states(AfiSafi::new(Afi::Ip6, Safi::MplsVpn)).is_empty());
+}

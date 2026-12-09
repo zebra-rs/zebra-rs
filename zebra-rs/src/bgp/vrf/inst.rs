@@ -4910,8 +4910,9 @@ mod tests {
         );
     }
 
-    /// A VRF neighbor's `rpki accept-state-community`, and its group's,
-    /// reach the peer the task makes.
+    /// A VRF neighbor's `rpki accept-state-community` and
+    /// `send-state-community`, and its group's, reach the peer the task
+    /// makes.
     #[tokio::test]
     async fn a_vrf_neighbor_gets_rpki_accept_state_community() {
         let (mut vrf, _inbox) = vrf_for_going("vrf-rsc");
@@ -4919,6 +4920,7 @@ mod tests {
             let mut groups = std::collections::BTreeMap::new();
             let mut group = crate::bgp::neighbor_group::NeighborGroup::default();
             group.knobs.rpki_accept_state_community = Some(true);
+            group.knobs.rpki_send_state_community = Some(true);
             groups.insert("G".to_string(), group);
             groups
         };
@@ -4934,6 +4936,7 @@ mod tests {
                 ..Default::default()
             };
             neighbor.config.knobs_explicit.rpki_accept_state_community = own;
+            neighbor.config.knobs_explicit.rpki_send_state_community = own;
             neighbor.config.neighbor_group = group.map(str::to_string);
             let (remote_as, config, knobs) =
                 super::super::spawn::resolve_vrf_peer_config(&addr, &neighbor, &groups)
@@ -4947,6 +4950,7 @@ mod tests {
             });
             let peer = vrf.peers.get(&addr).expect("peer added");
             assert_eq!(peer.config.rpki_accept_state_community, want, "{addr}");
+            assert_eq!(peer.config.rpki_send_state_community, want, "{addr}");
         }
     }
 
