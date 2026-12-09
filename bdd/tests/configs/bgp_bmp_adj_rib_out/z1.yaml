@@ -1,0 +1,88 @@
+# What z1 holds is not what it sends z2: one prefix is denied, one has an
+# AS put in front of its path, the rest go as they are. The Adj-RIB-Out a
+# station is shown of z2 is what is left.
+prefix-set:
+- name: Z2-DENIED
+  prefixes:
+  - prefix: 10.1.2.0/24
+- name: Z2-PREPENDED
+  prefixes:
+  - prefix: 10.1.3.0/24
+policy:
+- name: TO-Z2
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: Z2-DENIED
+  - number: 20
+    action: permit
+    match:
+      prefix-set: Z2-PREPENDED
+    set:
+      as-path-prepend:
+        asn: 65099
+  - number: 30
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    hostname: z1
+    tracing:
+      bmp: null
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          out: TO-Z2
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    # z3 is sent path identifiers (RFC 7911): what it is sent is reported
+    # with them, as a station that read the OPENs of its Peer Up expects.
+    - remote-address: 192.168.50.4
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        add-path: send
+      enabled: true
+      remote-as: 65003
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.1.0/24
+      - prefix: 10.1.2.0/24
+      - prefix: 10.1.3.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:1::/48
+    bmp:
+      target:
+      # The monitoring station on h1, shown what every neighbor is sent
+      # of both families, and a Statistics Report every two seconds. One
+      # second between attempts: the station starts after the routers
+      # have converged, and is dialed again soon after it closes.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 2
+        afi-safi:
+        - name: ipv4
+          adj-rib-out-post: null
+        - name: ipv6
+          adj-rib-out-post: null
+        # What a neighbor is sent of the other families is not reported
+        # yet: the statement is taken, said in the log, and does nothing.
+        - name: vpnv4
+          adj-rib-out-post: null

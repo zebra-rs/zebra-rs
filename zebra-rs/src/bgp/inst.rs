@@ -1875,6 +1875,7 @@ impl Bgp {
             let identity = self.bmp_identity();
             self.bmp.upkeep(&mut self.shard, identity);
             self.bmp.held_upkeep(&mut self.local_rib);
+            self.bmp.adj_rib_out_upkeep(&mut self.peers);
         }
     }
 
@@ -1927,11 +1928,9 @@ impl Bgp {
                 }
                 _ => None,
             };
-            Some(super::bmp::stats::neighbor(
-                peer,
-                shard.adj_in(ident),
-                pooled_v4,
-            ))
+            let mut stats = super::bmp::stats::neighbor(peer, shard.adj_in(ident), pooled_v4);
+            stats.extend(super::bmp::stats::sent(peer));
+            Some(stats)
         });
     }
 
@@ -4761,6 +4760,11 @@ impl Bgp {
     /// on the peer's group, built with the old next-hop.
     fn enhe_catch_up_v4(&mut self, ident: usize) {
         let v4 = bgp_packet::AfiSafi::new(bgp_packet::Afi::Ip, bgp_packet::Safi::Unicast);
+        // BMP: a station that is shown what the peer is sent is told the
+        // same again.
+        if let Some(peer) = self.peers.get_mut_by_idx(ident) {
+            self.bmp.sent_again_v4(peer);
+        }
         let Some(peer) = self.peers.get_by_idx(ident) else {
             return;
         };
@@ -8542,8 +8546,9 @@ impl Bgp {
                             );
                         }
                     } else if let Some(peer) = self.peers.get_mut_by_idx(ident) {
+                        let add_path = peer.opt.is_add_path_send(v4.afi, v4.safi);
                         for (nlri, rib) in advertised {
-                            peer.adj_out.add(None, nlri.prefix, rib);
+                            peer.adj_out.record_out(None, nlri.prefix, rib, add_path);
                         }
                     }
                     if let Some(done) = self.pending_dumps_v4.ack(req_id, sent) {
@@ -10223,6 +10228,10 @@ mod fib_pending_dump_review_tests;
 #[cfg(test)]
 #[path = "local_withdraw_noop_tests.rs"]
 mod local_withdraw_noop_tests;
+
+#[cfg(test)]
+#[path = "adj_out_one_path_tests.rs"]
+mod adj_out_one_path_tests;
 
 #[cfg(test)]
 #[path = "redist_pool_tests.rs"]

@@ -68,14 +68,15 @@ Feature: BGP Monitoring Protocol — Statistics Reports (RFC 7854 §4.8)
     When I spawn "timeout 600 python3 tests/scripts/bmp_collector.py 192.168.50.3 5000 /tmp/bgp_bmp_stats.log" in namespace "h1"
     Then command "cat /tmp/bgp_bmp_stats.log" in namespace "h1" should eventually contain "conn=1 type=peer_up peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2"
     # The neighbor's report, under the header of its Peer Up and with the
-    # time it was made: one UPDATE refused for z1's AS in its path, and
-    # the three routes of z2 that z1 holds, by family.
-    And command "cat /tmp/bgp_bmp_stats.log" in namespace "h1" should eventually contain "conn=1 type=statistics_report peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=set stats=8 cluster_list_loops=0 as_path_loops=1 originator_id_loops=0 adj_rib_in=3 adj_rib_in_1/1=2 adj_rib_in_2/1=1 tw_updates=0 tw_prefixes=0"
+    # time it was made: one UPDATE refused for z1's AS in its path, the
+    # three routes of z2 that z1 holds, by family, and the one route z1
+    # sends z2 — its own; z2's are not sent back to it (RFC 8671).
+    And command "cat /tmp/bgp_bmp_stats.log" in namespace "h1" should eventually contain "conn=1 type=statistics_report peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=set stats=11 cluster_list_loops=0 as_path_loops=1 originator_id_loops=0 adj_rib_in=3 adj_rib_in_1/1=2 adj_rib_in_2/1=1 tw_updates=0 tw_prefixes=0 adj_rib_out_post=1 adj_rib_out_post_1/1=1 adj_rib_out_post_2/1=0"
     # The Loc-RIB's: z1's own route and z2's three.
     And command "cat /tmp/bgp_bmp_stats.log" in namespace "h1" should eventually contain "conn=1 type=statistics_report peer=0.0.0.0 peer_type=3 as=65001 bgp_id=1.1.1.1 time=set stats=3 loc_rib=4 loc_rib_1/1=3 loc_rib_2/1=1"
     # And again, an interval later: the same, for the second time.
     And command "cat /tmp/bgp_bmp_stats.log.stats" in namespace "h1" should eventually contain "conn=1 report=loc_rib loc_rib=4 loc_rib_1/1=3 loc_rib_2/1=1 reports=2"
-    And command "cat /tmp/bgp_bmp_stats.log.stats" in namespace "h1" should eventually contain "conn=1 report=192.168.50.2 cluster_list_loops=0 as_path_loops=1 originator_id_loops=0 adj_rib_in=3 adj_rib_in_1/1=2 adj_rib_in_2/1=1 tw_updates=0 tw_prefixes=0 reports="
+    And command "cat /tmp/bgp_bmp_stats.log.stats" in namespace "h1" should eventually contain "conn=1 report=192.168.50.2 cluster_list_loops=0 as_path_loops=1 originator_id_loops=0 adj_rib_in=3 adj_rib_in_1/1=2 adj_rib_in_2/1=1 tw_updates=0 tw_prefixes=0 adj_rib_out_post=1 adj_rib_out_post_1/1=1 adj_rib_out_post_2/1=0 reports="
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Statistics: every 2 seconds, 0 rounds skipped"
     And command "cat /tmp/bgp_bmp_stats.log" in namespace "h1" should not contain "type=error"
 

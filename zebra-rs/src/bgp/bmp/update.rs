@@ -141,6 +141,9 @@ fn put_family(value: &mut BytesMut, family: BmpFamily) {
 enum Nexthop {
     V4(Ipv4Addr),
     V6(Ipv6Addr),
+    /// A global IPv6 address and the link-local one of the same
+    /// interface behind it: 32 octets (RFC 8950 §3).
+    V6Both(Ipv6Addr, Ipv6Addr),
     /// Of a family whose routes have none: a length of zero, and
     /// nothing after it (RFC 8955 §4).
     None,
@@ -166,6 +169,11 @@ fn mp_reach(family: BmpFamily, nexthop: Nexthop, nlri: &[u8]) -> BytesMut {
             value.put_u8(rd.len() as u8 + 16);
             value.put_slice(rd);
             value.put_slice(&nexthop.octets());
+        }
+        Nexthop::V6Both(global, link_local) => {
+            value.put_u8(32);
+            value.put_slice(&global.octets());
+            value.put_slice(&link_local.octets());
         }
         Nexthop::None => value.put_u8(0),
     }
@@ -301,10 +309,18 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
     match family {
         BmpFamily::Ipv4 => match route.nexthop {
             // RFC 8950: the prefix and its IPv6 next hop travel in
-            // MP_REACH_NLRI, as they did when the route was learned. The
-            // NEXT_HOP beside it, if the row has one, is what the
-            // neighbor sent and a receiver ignores.
-            Some(IpAddr::V6(nexthop)) => reach(family, attr, Nexthop::V6(nexthop), &nlri),
+            // MP_REACH_NLRI, as they did when the route was learned —
+            // or as they do when it is sent, which may be with the
+            // link-local address too. The NEXT_HOP beside it, if the row
+            // has one, is what the neighbor sent, or what the router
+            // sends beside it, and a receiver ignores it.
+            Some(IpAddr::V6(nexthop)) => {
+                let nexthop = match route.link_local {
+                    Some(link_local) => Nexthop::V6Both(nexthop, link_local),
+                    None => Nexthop::V6(nexthop),
+                };
+                reach(family, attr, nexthop, &nlri)
+            }
             _ => {
                 // NEXT_HOP is mandatory beside an IPv4 prefix. A route
                 // the router originates has none: it says 0.0.0.0, as
@@ -458,6 +474,7 @@ pub(super) mod tests {
             peer: BmpPeerId::LocRib,
             epoch: 1,
             post_policy: false,
+            out: false,
             family: match prefix {
                 IpNet::V4(_) => BmpFamily::Ipv4,
                 IpNet::V6(_) => BmpFamily::Ipv6,
@@ -470,6 +487,7 @@ pub(super) mod tests {
             path_id: None,
             attr: attr.map(Arc::new),
             nexthop: nexthop6.map(|a| IpAddr::V6(a.parse().unwrap())),
+            link_local: None,
             time: None,
         }
     }

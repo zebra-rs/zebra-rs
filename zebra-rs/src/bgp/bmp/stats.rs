@@ -5,7 +5,10 @@
 //!   taken as withdrawn (counters, kept on the peer from the moment its
 //!   session reached Established), and how many routes its Adj-RIBs-In
 //!   hold, in all and per family (gauges, read from the tables when the
-//!   report is made).
+//!   report is made); and how many routes it is sent, as outbound policy
+//!   left them, of IPv4 and IPv6 unicast (RFC 8671 §6.2) — in all when
+//!   the session carries no other family. Of a neighbor of the default
+//!   instance: the Adj-RIBs-Out of a VRF's are not reported yet.
 //! * Of the **Loc-RIB** (RFC 9069 §5.6): how many routes it holds, in all
 //!   and per family monitored.
 //!
@@ -32,7 +35,7 @@ use crate::bgp::route::BgpRib;
 
 use super::Ribs;
 use super::config::BmpFamily;
-use super::{evpn, flowspec, mup, tables};
+use super::{adj_rib_out, evpn, flowspec, mup, tables};
 
 /// The families a neighbor's Adj-RIB-In has a table for, in the order a
 /// report lists them.
@@ -150,6 +153,53 @@ pub fn neighbor(peer: &Peer, held: Option<&ShardAdjIn>, pooled_v4: Option<u64>) 
     stats.push(Stat::TreatAsWithdrawPrefixes(
         faults.treat_as_withdraw_prefixes,
     ));
+    stats
+}
+
+/// What a Statistics Report says, behind [`neighbor`], of the routes a
+/// neighbor of the default instance is sent, as outbound policy left
+/// them (RFC 8671 §6.2): for each family whose
+/// Adj-RIB-Out is reported, that the session carries and whose table the
+/// BGP task holds, how many it holds (type 17). Before them their sum
+/// (type 15), when that is all the neighbor is sent: when the session
+/// carries no family that is not counted. A sum of a part is not sent
+/// as the total.
+pub fn sent(peer: &Peer) -> Vec<Stat> {
+    let counted =
+        |family: BmpFamily| adj_rib_out::reported(family) && adj_rib_out::held_here(family);
+    let carried = |family: BmpFamily| {
+        let afi_safi = family.afi_safi();
+        peer.is_afi_safi(afi_safi.afi, afi_safi.safi)
+    };
+    let families: Vec<Stat> = BmpFamily::ALL
+        .into_iter()
+        .filter(|family| counted(*family) && carried(*family))
+        .map(|family| {
+            let afi_safi = family.afi_safi();
+            let add_path = peer.opt.is_add_path_send(afi_safi.afi, afi_safi.safi);
+            Stat::AdjRibOutPostFamily {
+                afi: afi_safi.afi.into(),
+                safi: afi_safi.safi.into(),
+                routes: adj_rib_out::routes(peer, family, add_path),
+            }
+        })
+        .collect();
+    let all = ADJ_IN_FAMILIES.into_iter().all(|(afi, safi)| {
+        !peer.is_afi_safi(afi, safi)
+            || BmpFamily::from_afi_safi(bgp_packet::AfiSafi::new(afi, safi)).is_some_and(counted)
+    });
+    let mut stats = Vec::with_capacity(families.len() + 1);
+    if all && !families.is_empty() {
+        let total = families
+            .iter()
+            .map(|stat| match stat {
+                Stat::AdjRibOutPostFamily { routes, .. } => *routes,
+                _ => 0,
+            })
+            .sum();
+        stats.push(Stat::AdjRibOutPost(total));
+    }
+    stats.extend(families);
     stats
 }
 
@@ -368,6 +418,14 @@ mod tests {
         }
     }
 
+    fn sent_family((afi, safi): (Afi, Safi), routes: u64) -> Stat {
+        Stat::AdjRibOutPostFamily {
+            afi: afi.into(),
+            safi: safi.into(),
+            routes,
+        }
+    }
+
     /// Each counter under the statistic that is its own, every family of
     /// the session with its table's routes, an empty one with zero, and
     /// their sum as the total.
@@ -396,6 +454,9 @@ mod tests {
                 Stat::TreatAsWithdrawPrefixes(5),
             ]
         );
+        // What it is sent, of the families that is counted for (RFC
+        // 8671 §6.2) — and no total: EVPN is not one.
+        assert_eq!(sent(&peer), [sent_family(V4U, 0), sent_family(V6U, 0)]);
         // The wire's numbers for the families.
         assert_eq!(
             family(EVPN, 0),
@@ -415,6 +476,11 @@ mod tests {
         let only_v6 = neighbor(&peer(&[V6U]), shard.adj_in(1), None);
         assert_eq!(only_v6[3..5], [Stat::AdjRibIn(1), family(V6U, 1)]);
         assert_eq!(only_v6.len(), 7);
+        assert_eq!(
+            sent(&peer(&[V6U])),
+            [Stat::AdjRibOutPost(0), sent_family(V6U, 0)],
+            "all it is sent is counted, and has its total"
+        );
 
         let nothing_held = neighbor(&peer(&[V4U, V6U]), None, None);
         assert_eq!(

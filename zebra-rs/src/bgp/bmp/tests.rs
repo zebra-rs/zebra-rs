@@ -28,6 +28,7 @@ use super::{
 };
 
 mod adj_rib_in;
+mod adj_rib_out;
 mod evpn;
 mod flowspec;
 mod labeled;

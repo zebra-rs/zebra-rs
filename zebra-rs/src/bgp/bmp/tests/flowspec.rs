@@ -1019,6 +1019,7 @@ mod instance {
             adj_rib_in_pre: true,
             adj_rib_in_post: true,
             loc_rib: true,
+            ..Default::default()
         };
         let loc = BmpViews {
             loc_rib: true,

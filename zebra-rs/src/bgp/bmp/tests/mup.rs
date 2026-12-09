@@ -1110,6 +1110,7 @@ mod instance {
             adj_rib_in_pre: true,
             adj_rib_in_post: true,
             loc_rib: true,
+            ..Default::default()
         };
         assert_eq!(staged.monitored(), [(MUP4, all), (MUP6, all)]);
         assert_eq!(staged.monitored_names(), [("mup", all)]);

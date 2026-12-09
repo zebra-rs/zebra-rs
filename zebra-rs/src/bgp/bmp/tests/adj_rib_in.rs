@@ -180,7 +180,8 @@ impl Router {
 
 /// What a message says, in a line. A Route Monitoring message: whose RIB
 /// — `65002/pre` and `65002/post` for the two of the neighbor in AS
-/// 65002, `loc` for the Loc-RIB — then `+prefix path=…` for a route,
+/// 65002, `65002/out` for what it is sent, `loc` for the Loc-RIB — then
+/// `+prefix path=…` for a route,
 /// `-prefix` for a withdraw, `eor <family>`. A labeled route is `+prefix
 /// label=<label> via <next hop> path=…`, and its withdrawal `-prefix
 /// label`; a VPN route as a labeled one, its prefix behind its route
@@ -207,6 +208,12 @@ pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
     };
     let whose = match monitoring.peer.peer_type {
         PeerType::LocRibInstance => "loc".to_string(),
+        // What the neighbor is sent, as outbound policy left it (RFC
+        // 8671 §4): the O flag, and the L flag with it.
+        _ if monitoring.peer.flags.adj_rib_out() => {
+            assert!(monitoring.peer.flags.post_policy(), "no pre-policy view");
+            format!("{}/out", monitoring.peer.asn)
+        }
         _ if monitoring.peer.flags.post_policy() => format!("{}/post", monitoring.peer.asn),
         _ => format!("{}/pre", monitoring.peer.asn),
     };
@@ -466,7 +473,7 @@ pub(super) async fn read_add_path(conn: &mut Conn, count: usize) -> Vec<String> 
     all
 }
 
-async fn monitorings(conn: &mut Conn, count: usize) -> Vec<RouteMonitoring> {
+pub(super) async fn monitorings(conn: &mut Conn, count: usize) -> Vec<RouteMonitoring> {
     let mut all = Vec::new();
     for _ in 0..count {
         let message = conn.expect().await;

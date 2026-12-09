@@ -52,7 +52,12 @@ it has one. `time=zero` says the per-peer header carries no timestamp.
 Route Monitoring (RFC 7854 §4.6): the UPDATE is read with 4-octet AS
 numbers. `view` names the RIB of a neighbor the route is of: `pre` for its
 Adj-RIB-In as received, `post` for what inbound policy left of it (the L
-flag of the per-peer header); a Loc-RIB (peer type 3, RFC 9069) has none.
+flag of the per-peer header), `out` for its Adj-RIB-Out as outbound policy
+left it (the O flag with the L flag, RFC 8671 §4) and `out-pre` for the
+Adj-RIB-Out before policy (the O flag alone); a Loc-RIB (peer type 3, RFC
+9069) has none. The UPDATEs of `out` are read with path identifiers where
+the router offered to send them and the neighbor to receive them: the
+other direction of the capability than for `pre` and `post`.
 `announce` / `withdraw` list the prefixes, comma-separated; `as_path` is
 the path with `_` between the AS numbers, or `empty`; `eor` names the
 family an End-of-RIB closes.
@@ -353,9 +358,17 @@ def tlvs(data, what):
     return out
 
 
+def view_of(flags):
+    """The RIB of a neighbor the flags of a per-peer header name: the L
+    flag (0x40) and the O flag (0x10, RFC 8671 §4)."""
+    if flags & 0x10:
+        return "out" if flags & 0x40 else "out-pre"
+    return "post" if flags & 0x40 else "pre"
+
+
 def per_peer(data, view=False):
     """The words of a per-peer header: (fields, flags, rest). With `view`
-    the L flag of a neighbor is told as `view=pre` / `view=post`."""
+    the L and the O flag of a neighbor are told as `view=…` (view_of)."""
     need(data, PER_PEER_HEADER, "per_peer_header")
     peer_type, flags = data[0], data[1]
     distinguisher = data[2:10]
@@ -375,8 +388,8 @@ def per_peer(data, view=False):
         fields.append(f"rd={distinguisher.hex()}")
     shown = 0x7F
     if view and peer_type != 3:
-        shown = 0x3F
-        fields.append("view=post" if flags & 0x40 else "view=pre")
+        shown = 0x2F
+        fields.append(f"view={view_of(flags)}")
     if flags & shown:
         fields.append(f"flags=0x{flags & shown:02x}")
     return fields, flags, data[PER_PEER_HEADER:]
@@ -1373,11 +1386,11 @@ def is_loc_rib(peer):
 
 def table_of(body):
     """The name of the table a Route Monitoring message speaks of: a
-    Loc-RIB, or one of the two RIBs of a neighbor."""
+    Loc-RIB, or one of the RIBs of a neighbor."""
     peer = peer_of(body)
     if is_loc_rib(peer):
         return peer
-    return f"{peer}/post" if body[1] & 0x40 else f"{peer}/pre"
+    return f"{peer}/{view_of(body[1])}"
 
 
 # What follows the name of a RIB in the name of the table of its labeled
@@ -1406,11 +1419,12 @@ TABLE_OF_EOR = {
 
 def tables_of(peer):
     """The names of every table the station may hold of `peer`: its
-    Loc-RIB or its two RIBs, each with the table of its labeled routes,
+    Loc-RIB or its RIBs, each with the table of its labeled routes,
     that of its VPN routes, that of its EVPN routes, that of its MUP
     routes, that of its flow specifications and that of its Link-State
     objects."""
-    ribs = [peer] if is_loc_rib(peer) else [f"{peer}/pre", f"{peer}/post"]
+    views = ("pre", "post", "out", "out-pre")
+    ribs = [peer] if is_loc_rib(peer) else [f"{peer}/{view}" for view in views]
     others = (LABELED, VPN, EVPN, MUP, FLOWSPEC, LINK_STATE)
     return ribs + [rib + other for other in others for rib in ribs]
 
@@ -1424,14 +1438,30 @@ def negotiated_add_path(sent, received):
     )
 
 
+def negotiated_add_path_out(sent, received):
+    """The families the UPDATEs the neighbor is sent carry path
+    identifiers in: the router offers to send them, and the neighbor to
+    receive them."""
+    return frozenset(
+        family for family, mode in sent.items() if mode & 2 and received.get(family, 0) & 1
+    )
+
+
+def reader_of(body):
+    """Whose way of reading UPDATEs a Route Monitoring message is read
+    by: the peer's, or — for its Adj-RIB-Out — the peer's with `/out`."""
+    peer = peer_of(body)
+    return f"{peer}/out" if body[0] != 3 and body[1] & 0x10 else peer
+
+
 def describe(typ, body, add_path_of=lambda peer: frozenset()):
     """The words of one message, and what it does to what the station
-    keeps: None, ("reset", peer, add_path), ("update", table, announced,
+    keeps: None, ("reset", peer, (add_path, add_path_out)), ("update", table, announced,
     withdrawn, as_path, next_hop, eor, said) or ("stats", peer, words);
     `said` has, for each announced route of a family whose routes say
     more than a prefix, the words of it, and is None in another.
     `add_path_of` says which families of a peer's UPDATEs carry path
-    identifiers."""
+    identifiers, for a name reader_of gives."""
     name = TYPES.get(typ, f"unknown_{typ}")
     fields = [f"type={name}"]
     action = None
@@ -1469,7 +1499,11 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
         fields += sent_fields + rcvd_fields
         for t, value in tlvs(rest, "peer_up_tlv"):
             fields.append(f"tlv_{t}={word(value.decode('utf-8', 'replace'))}")
-        action = ("reset", peer_of(body), negotiated_add_path(sent_add_path, rcvd_add_path))
+        add_paths = (
+            negotiated_add_path(sent_add_path, rcvd_add_path),
+            negotiated_add_path_out(sent_add_path, rcvd_add_path),
+        )
+        action = ("reset", peer_of(body), add_paths)
     elif typ == 2:  # Peer Down
         peer, _flags, rest = per_peer(body)
         fields += peer
@@ -1489,14 +1523,14 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
         elif reason == 6:  # RFC 9069 §5.3: the Loc-RIB, with its TLVs
             for t, value in tlvs(data, "peer_down_tlv"):
                 fields.append(f"tlv_{t}={word(value.decode('utf-8', 'replace'))}")
-        action = ("reset", peer_of(body), frozenset())
+        action = ("reset", peer_of(body), (frozenset(), frozenset()))
     elif typ == 0:  # Route Monitoring
         peer, _flags, rest = per_peer(body, view=True)
         fields += peer
         pdu, extra = bgp_pdu(rest, "update")
         if extra:
             raise Malformed("octets_after_the_update")
-        add_path = add_path_of(peer_of(body))
+        add_path = add_path_of(reader_of(body))
         update = update_fields(pdu, add_path)
         announced, withdrawn, eor = update["announced"], update["withdrawn"], update["eor"]
         as_path, next_hop = update["as_path"], update["next_hop"]
@@ -1635,8 +1669,9 @@ class Station:
             self.write_reports()
             return
         if action[0] == "reset":
-            _, peer, add_path = action
+            _, peer, (add_path, add_path_out) = action
             self.add_path[(conn_id, peer)] = add_path
+            self.add_path[(conn_id, f"{peer}/out")] = add_path_out
             if self.reports.pop((conn_id, peer), None) is not None:
                 self.write_reports()
             dropped = [self.tables.pop((conn_id, name), None) for name in tables_of(peer)]

@@ -1,0 +1,47 @@
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    hostname: z1
+    tracing:
+      bmp: null
+    # What a neighbor is sent of IPv4 unicast is kept by a task of its
+    # own, one per neighbor. The other families stay with the BGP task.
+    sharding:
+      peer-sharding: true
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.1.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:1::/48
+    bmp:
+      target:
+      # The monitoring station on h1 asks for what every neighbor is
+      # sent of both families, and a Statistics Report every two seconds.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 2
+        afi-safi:
+        - name: ipv4
+          adj-rib-out-post: null
+        - name: ipv6
+          adj-rib-out-post: null

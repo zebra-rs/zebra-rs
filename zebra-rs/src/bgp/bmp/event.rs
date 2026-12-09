@@ -9,7 +9,7 @@
 //! the neighbors of two instances, which each count from the same idents,
 //! stay two sets of peers.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::SystemTime;
@@ -157,17 +157,27 @@ pub struct BmpPeerUp {
 
 /// What a session negotiated for the families a target can be shown:
 /// for each, by its place in [`BmpFamily::ALL`], what
-/// [`Self::add_path`] says.
+/// [`Self::add_path`] says, and then what [`Self::add_path_sent`] does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PeerFamilies([Option<bool>; BmpFamily::ALL.len()]);
+pub struct PeerFamilies(
+    [Option<bool>; BmpFamily::ALL.len()],
+    [bool; BmpFamily::ALL.len()],
+);
 
 impl PeerFamilies {
     pub fn of(peer: &Peer) -> Self {
-        PeerFamilies(BmpFamily::ALL.map(|family| {
+        let carried = |family: BmpFamily| {
             let AfiSafi { afi, safi } = family.afi_safi();
-            peer.is_afi_safi(afi, safi)
-                .then(|| peer.opt.is_add_path_recv(afi, safi))
-        }))
+            peer.is_afi_safi(afi, safi).then_some((afi, safi))
+        };
+        PeerFamilies(
+            BmpFamily::ALL.map(|family| {
+                carried(family).map(|(afi, safi)| peer.opt.is_add_path_recv(afi, safi))
+            }),
+            BmpFamily::ALL.map(|family| {
+                carried(family).is_some_and(|(afi, safi)| peer.opt.is_add_path_send(afi, safi))
+            }),
+        )
     }
 
     /// `None`: the session does not carry `family`. Otherwise whether the
@@ -181,6 +191,26 @@ impl PeerFamilies {
     /// The path identifier a route of `family` is reported with.
     pub fn path_id(self, family: BmpFamily, id: u32) -> Option<u32> {
         self.add_path(family).unwrap_or(false).then_some(id)
+    }
+
+    /// Whether the neighbor is sent the routes of `family` with path
+    /// identifiers: the other direction of the capability, and what a
+    /// station reads the neighbor's Adj-RIB-Out by.
+    pub fn add_path_sent(self, family: BmpFamily) -> bool {
+        self.1[family.index()]
+    }
+
+    /// The path identifier a route of `family` the neighbor is sent is
+    /// reported with.
+    pub fn path_id_sent(self, family: BmpFamily, id: u32) -> Option<u32> {
+        self.add_path_sent(family).then_some(id)
+    }
+
+    /// The same, with `family` sent with path identifiers.
+    #[cfg(test)]
+    pub fn with_sent(mut self, family: BmpFamily) -> Self {
+        self.1[family.index()] = true;
+        self
     }
 
     /// A session that carries the two unicast families as said.
@@ -311,6 +341,10 @@ pub struct BmpRoute {
     /// Of a neighbor: the route is what inbound policy left of the one
     /// received (the L flag, RFC 7854 §4.2), not the one received.
     pub post_policy: bool,
+    /// Of a neighbor: the route is one the neighbor is sent, not one it
+    /// sent (the O flag, RFC 8671 §4). With [`Self::post_policy`]: as
+    /// outbound policy left it.
+    pub out: bool,
     pub family: BmpFamily,
     pub nlri: BmpNlri,
     /// The path identifier, for a neighbor that sends them
@@ -324,6 +358,10 @@ pub struct BmpRoute {
     /// and the one of a VPN route. `None` for a row whose next hop is in
     /// its attributes — as that of an EVPN route is — or that has none.
     pub nexthop: Option<IpAddr>,
+    /// The link-local address that follows [`Self::nexthop`] in the next
+    /// hop of an IPv4 unicast route a neighbor is sent with both (RFC
+    /// 8950 §3: 32 octets).
+    pub link_local: Option<Ipv6Addr>,
     /// When the route changed. `None` for a row of the initial dump: the
     /// RIB does not record when a path was selected.
     pub time: Option<SystemTime>,
@@ -343,11 +381,13 @@ impl BmpRoute {
             peer: BmpPeerId::LocRib,
             epoch,
             post_policy: false,
+            out: false,
             family,
             nlri: key.nlri(family, row),
             path_id: None,
             attr: row.map(|r| r.attr.clone()),
             nexthop: nexthop(family, row),
+            link_local: None,
             time,
         }
     }
@@ -374,10 +414,12 @@ pub fn nexthop(family: BmpFamily, row: Option<&BgpRib>) -> Option<IpAddr> {
 pub struct RoutePath {
     pub attr: Option<Arc<BgpAttr>>,
     pub nexthop: Option<IpAddr>,
+    /// As [`BmpRoute::link_local`].
+    pub link_local: Option<Ipv6Addr>,
 }
 
-/// One of the two RIBs of a neighbor, as a session is told of it: whose
-/// it is, under which announcement, and which of the two.
+/// One of the RIBs of a neighbor, as a session is told of it: whose it
+/// is, under which announcement, and which of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NeighborRib {
     /// The neighbor, by `Peer::ident`.
@@ -385,8 +427,10 @@ pub struct NeighborRib {
     /// The epoch of its Peer Up.
     pub epoch: u32,
     pub families: PeerFamilies,
-    /// The RIB after inbound policy; before it otherwise.
+    /// The RIB after policy; before it otherwise.
     pub post_policy: bool,
+    /// The neighbor's Adj-RIB-Out; its Adj-RIB-In otherwise.
+    pub out: bool,
 }
 
 impl NeighborRib {
@@ -397,6 +441,19 @@ impl NeighborRib {
             epoch: up.epoch,
             families: up.families,
             post_policy,
+            out: false,
+        }
+    }
+
+    /// What the neighbor `up` announced is sent, as outbound policy
+    /// leaves it: its Adj-RIB-Out (RFC 8671 §5.1).
+    pub fn sent(ident: usize, up: &BmpPeerUp) -> Self {
+        NeighborRib {
+            ident,
+            epoch: up.epoch,
+            families: up.families,
+            post_policy: true,
+            out: true,
         }
     }
 
@@ -413,6 +470,7 @@ impl NeighborRib {
         let path = RoutePath {
             attr: row.map(|r| r.attr.clone()),
             nexthop: nexthop(family, row),
+            link_local: None,
         };
         self.route_with(family, key.nlri(family, row), id, path, time)
     }
@@ -430,11 +488,17 @@ impl NeighborRib {
             peer: BmpPeerId::Neighbor(self.ident),
             epoch: self.epoch,
             post_policy: self.post_policy,
+            out: self.out,
             family,
             nlri,
-            path_id: self.families.path_id(family, id),
+            path_id: if self.out {
+                self.families.path_id_sent(family, id)
+            } else {
+                self.families.path_id(family, id)
+            },
             attr: path.attr,
             nexthop: path.nexthop,
+            link_local: path.link_local,
             time,
         }
     }
@@ -445,6 +509,7 @@ impl NeighborRib {
             peer: BmpPeerId::Neighbor(self.ident),
             epoch: self.epoch,
             post_policy: self.post_policy,
+            out: self.out,
             family,
         }
     }
@@ -466,8 +531,10 @@ pub enum BmpEvent {
     EndOfRib {
         peer: BmpPeerId,
         epoch: u32,
-        /// As [`BmpRoute::post_policy`]: which of a neighbor's two RIBs.
+        /// As [`BmpRoute::post_policy`] and [`BmpRoute::out`]: which of
+        /// a neighbor's RIBs.
         post_policy: bool,
+        out: bool,
         family: BmpFamily,
     },
     /// A Statistics Report (RFC 7854 §4.8) about what was announced with
