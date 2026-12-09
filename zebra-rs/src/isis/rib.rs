@@ -2724,7 +2724,8 @@ fn resolve_self_sid(
 /// is derived from interface config + the global SR block, so it lives
 /// in a single map (`Isis::self_sid_ilm`), not `Levels<_>`.
 ///
-/// For every loopback interface (`flags.is_loopback()`) that has IPv4
+/// For every loopback interface (`flags.is_loopback()`), and every other
+/// interface whose address is a host prefix, that has IPv4
 /// enabled, a configured Prefix-SID, and a routable (non-127.0.0.0/8)
 /// address, install a **pop** entry (`adjacency: true`) so traffic that
 /// arrives carrying this node's own node-SID label is delivered locally
@@ -2741,7 +2742,7 @@ pub(super) fn update_self_sid_ilm(isis: &mut Isis) {
     if isis.config.sr_mpls_enabled && !isis.config.sr_no_local_prefix_sid {
         let srgb = isis.sr_block.as_ref().and_then(|b| b.global.as_ref());
         for (&ifindex, link) in isis.links.iter() {
-            if !link.flags.is_loopback() || !link.config.enable.v4 {
+            if !link.config.enable.v4 {
                 continue;
             }
             let Some(sid) = link.config.prefix_sid.as_ref() else {
@@ -2758,6 +2759,15 @@ pub(super) fn update_self_sid_ilm(isis: &mut Isis) {
             else {
                 continue;
             };
+            // A loopback of Linux, or a host prefix on any other
+            // interface: the Prefix-SID of a /32 is advertised as a
+            // Node-SID whatever it is on (`lsp.rs` sets the N flag by
+            // the length alone), and a labelled packet for it has to be
+            // taken here. An external engine has loopbacks Linux knows
+            // as taps: VPP's `loop0` behind linux-cp is one.
+            if !link.flags.is_loopback() && local.prefix.prefix_len() != 32 {
+                continue;
+            }
             let mut nhops = BTreeMap::new();
             nhops.insert(
                 local.prefix.addr(),
