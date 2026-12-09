@@ -479,13 +479,19 @@ impl<F: IsisRibFamily> SpfRoute<F> {
     /// route never counts as one that came down, and the list of RFC 5308
     /// section 5 for IPv6, where no route is of the external type.
     pub(super) fn preference(&self, level: Level) -> (bool, u8, u32) {
-        let class = match (level, self.down) {
-            (Level::L1, false) => 0,
-            (Level::L2, false) => 1,
-            (Level::L2, true) => 2,
-            (Level::L1, true) => 3,
-        };
-        (self.external, class, self.metric)
+        (self.external, learned_class(level, self.down), self.metric)
+    }
+}
+
+/// Where a prefix was learned, as [`SpfRoute::preference`] orders it:
+/// at level 1, at level 2, at level 2 after it came down there, at
+/// level 1 after it came down from level 2.
+fn learned_class(level: Level, down: bool) -> u8 {
+    match (level, down) {
+        (Level::L1, false) => 0,
+        (Level::L2, false) => 1,
+        (Level::L2, true) => 2,
+        (Level::L1, true) => 3,
     }
 }
 
@@ -931,6 +937,73 @@ fn make_ilm_entry(label: u32, ilm: &SpfIlm) -> IlmEntry {
     }
 }
 
+/// The entry in use for a label, of the entries the two levels have for
+/// it. A Prefix-SID's label is the same at both levels, and each level
+/// forwards it along its own route to the prefix: the entry in use is the
+/// one of the level whose route is in use ([`route_in_use`]), so that a
+/// labelled packet and a plain one to the prefix leave the same way. An
+/// entry with no nexthop is no entry.
+fn ilm_in_use<'a>(l1: Option<&'a SpfIlm>, l2: Option<&'a SpfIlm>) -> Option<&'a SpfIlm> {
+    let l1 = l1.filter(|ilm| !ilm.nhops.is_empty());
+    let l2 = l2.filter(|ilm| !ilm.nhops.is_empty());
+    match (l1, l2) {
+        (Some(l1), Some(l2)) if l2.preference(Level::L2) < l1.preference(Level::L1) => Some(l2),
+        (Some(l1), _) => Some(l1),
+        (None, l2) => l2,
+    }
+}
+
+/// Send the RIB what `next`, the label table `level` has computed, changes
+/// in the entries in use. `tables` are the two levels' tables as they
+/// stand, the one of `level` not yet replaced.
+///
+/// The RIB keeps one IS-IS entry for a label and does not know of levels.
+/// Each level sent its own changes before: the entry was the one of the
+/// level that had changed last, and a level that lost the label withdrew
+/// the entry although the other level still had one.
+fn publish_ilm(
+    rib_client: &crate::rib::client::RibClient,
+    tables: &Levels<BTreeMap<u32, SpfIlm>>,
+    level: Level,
+    next: &BTreeMap<u32, SpfIlm>,
+) {
+    // What the RIB is sent of an entry: a change in anything else changes
+    // nothing there.
+    fn sent(ilm: &SpfIlm) -> (&BTreeMap<Ipv4Addr, SpfNexthop<V4>>, &IlmType, bool) {
+        (&ilm.nhops, &ilm.ilm_type, ilm.no_php)
+    }
+    let diff = spf::table_diff(
+        tables.get(&level).iter().map(|(&k, v)| (k, v)),
+        next.iter().map(|(&k, v)| (k, v)),
+    );
+    let changed = (diff.only_curr.iter().map(|(label, _)| *label))
+        .chain(diff.different.iter().map(|(label, _, _)| *label))
+        .chain(diff.only_next.iter().map(|(label, _)| *label));
+    for label in changed {
+        let (l1, l2) = (tables.l1.get(&label), tables.l2.get(&label));
+        let was = ilm_in_use(l1, l2);
+        let now = match level {
+            Level::L1 => ilm_in_use(next.get(&label), l2),
+            Level::L2 => ilm_in_use(l1, next.get(&label)),
+        };
+        if was.map(sent) == now.map(sent) {
+            continue;
+        }
+        let msg = match (was, now) {
+            (_, Some(ilm)) => rib::Message::IlmAdd {
+                label,
+                ilm: make_ilm_entry(label, ilm),
+            },
+            (Some(ilm), None) => rib::Message::IlmDel {
+                label,
+                ilm: make_ilm_entry(label, ilm),
+            },
+            (None, None) => continue,
+        };
+        rib_client.send(msg).unwrap();
+    }
+}
+
 pub fn diff_ilm_apply(rib_client: &crate::rib::client::RibClient, diff: &DiffIlmResult) {
     // Always withdraw a label that left the table: the RIB removes this
     // instance's entry by label, rtype and owner, so the IlmDel is a no-op
@@ -990,6 +1063,22 @@ pub struct SpfIlm {
     /// label is recognised and the old one held (`spf::ilm_hold`).
     /// `None` for an Adjacency-SID.
     pub fec: Option<SidFec>,
+    /// The metric type of the route this entry follows, and whether the
+    /// route's prefix came down: what decides between the entries the
+    /// two levels have for one label ([`ilm_in_use`]), as it decides
+    /// between their routes. Both false for an Adjacency-SID, whose label
+    /// one level allocates.
+    pub external: bool,
+    pub down: bool,
+}
+
+impl SpfIlm {
+    /// The order between the two levels' entries for a label: that of
+    /// [`SpfRoute::preference`] without the cost, which the two levels'
+    /// routes never come to (the class of a route names its level).
+    fn preference(&self, level: Level) -> (bool, u8) {
+        (self.external, learned_class(level, self.down))
+    }
 }
 
 impl SidIlm for SpfIlm {
@@ -1044,6 +1133,8 @@ fn build_adjacency_ilm(
             // Adjacency-SID semantics are unaffected by the prefix no-PHP flag.
             no_php: false,
             fec: None,
+            external: false,
+            down: false,
         };
         ilm.insert(label, spf_ilm);
     }
@@ -1318,13 +1409,10 @@ fn apply_routing_updates(
     top.ilm_hold
         .get_mut(&level)
         .apply(top.ilm.get(&level), &mut ilm, tokio::time::Instant::now());
-    // Update MPLS ILM
+    // Update MPLS ILM. `top.ilm` stays each level's own table, and the
+    // RIB is given the one entry the two tables come to for a label.
     if top.config.distribute.rib {
-        let diff = spf::table_diff(
-            top.ilm.get(&level).iter().map(|(&k, v)| (k, v)),
-            ilm.iter().map(|(&k, v)| (k, v)),
-        );
-        diff_ilm_apply(top.rib_client, &diff);
+        publish_ilm(top.rib_client, top.ilm, level, &ilm);
     }
     *top.ilm.get_mut(&level) = ilm;
 
@@ -2780,6 +2868,8 @@ pub(super) fn update_self_sid_ilm(isis: &mut Isis) {
                         algo: 0,
                         prefix: IpNet::V4(local.prefix.trunc()),
                     }),
+                    external: false,
+                    down: false,
                 },
             );
         }
@@ -2828,6 +2918,8 @@ pub(super) fn update_self_sid_ilm(isis: &mut Isis) {
                         algo: 0,
                         prefix: IpNet::V4(prefix),
                     }),
+                    external: false,
+                    down: false,
                 },
             );
         }
@@ -2859,11 +2951,7 @@ pub(super) fn ilm_hold_expire(isis: &mut Isis) {
             .get_mut(&level)
             .refresh(isis.ilm.get(&level), now);
         if isis.config.distribute.rib {
-            let diff = spf::table_diff(
-                isis.ilm.get(&level).iter().map(|(&k, v)| (k, v)),
-                next.iter().map(|(&k, v)| (k, v)),
-            );
-            diff_ilm_apply(&isis.ctx.rib, &diff);
+            publish_ilm(&isis.ctx.rib, &isis.ilm, level, &next);
         }
         *isis.ilm.get_mut(&level) = next;
     }
@@ -2904,6 +2992,8 @@ pub fn mpls_route(
                     algo,
                     prefix: IpNet::V4(prefix),
                 }),
+                external: route.external,
+                down: route.down,
             };
             ilm.insert(sid, spf_ilm);
         }
@@ -3362,6 +3452,8 @@ mod tests {
             ilm_type: IlmType::Adjacency(0),
             no_php: false,
             fec: None,
+            external: false,
+            down: false,
         }
     }
 
@@ -3747,6 +3839,8 @@ mod tests {
             ilm_type: IlmType::Node(7),
             no_php,
             fec: None,
+            external: false,
+            down: false,
         };
         let entry = make_ilm_entry(label, &ilm);
         let rib::Nexthop::Uni(uni) = &entry.nexthop else {
@@ -4925,6 +5019,8 @@ mod level_preference_tests {
                 ilm_type: IlmType::Adjacency(0),
                 no_php: false,
                 fec: None,
+                external: false,
+                down: false,
             },
         );
         let mut labelled = via.clone();
@@ -4975,5 +5071,344 @@ mod level_preference_tests {
         assert_eq!(isis.rib.l1.get(&P.parse().unwrap()).unwrap().metric, 40);
         assert_eq!(isis.rib_v6.l2.get(&p6).unwrap().metric, 25);
         assert_eq!(isis.rib_v6.l1.get(&p6).unwrap().metric, 40);
+    }
+}
+
+#[cfg(test)]
+mod level_label_tests {
+    //! One entry for a label both levels have: which of the two it is,
+    //! and what the RIB is sent when one level's label table changes.
+    use std::collections::BTreeMap;
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::rib::client::{ProtoId, RibClient, RibInbound};
+
+    /// The label of the Prefix-SID of `10.255.0.2/32`.
+    const SID: u32 = 16002;
+
+    fn nexthops(ifindex: u32) -> BTreeMap<Ipv4Addr, SpfNexthop<V4>> {
+        BTreeMap::from([(
+            Ipv4Addr::new(10, 0, ifindex as u8, 2),
+            SpfNexthop::<V4> {
+                ifindex,
+                adjacency: true,
+                sys_id: None,
+                backup: None,
+            },
+        )])
+    }
+
+    /// The entry of a Prefix-SID whose route leaves by `ifindex`.
+    fn entry(ifindex: u32) -> SpfIlm {
+        SpfIlm {
+            nhops: nexthops(ifindex),
+            ilm_type: IlmType::Node(2),
+            no_php: false,
+            fec: Some(SidFec {
+                algo: 0,
+                prefix: "10.255.0.2/32".parse().unwrap(),
+            }),
+            external: false,
+            down: false,
+        }
+    }
+
+    fn table(entries: &[(u32, SpfIlm)]) -> BTreeMap<u32, SpfIlm> {
+        entries.iter().cloned().collect()
+    }
+
+    /// (installed or withdrawn, label, the interface it leaves by).
+    type Sent = (bool, u32, Option<u32>);
+
+    fn add(label: u32, ifindex: u32) -> Sent {
+        (true, label, Some(ifindex))
+    }
+
+    fn del(label: u32, ifindex: u32) -> Sent {
+        (false, label, Some(ifindex))
+    }
+
+    fn sent(rx: &mut mpsc::UnboundedReceiver<RibInbound>) -> Vec<Sent> {
+        let mut out = Vec::new();
+        while let Ok(envelope) = rx.try_recv() {
+            let (installed, label, ilm) = match envelope.msg {
+                rib::Message::IlmAdd { label, ilm } => (true, label, ilm),
+                rib::Message::IlmDel { label, ilm } => (false, label, ilm),
+                _ => continue,
+            };
+            let ifindex = match &ilm.nexthop {
+                rib::Nexthop::Uni(uni) => uni.ifindex_origin,
+                _ => None,
+            };
+            out.push((installed, label, ifindex));
+        }
+        out
+    }
+
+    /// What the RIB is sent when `level`, with the two tables at `l1` and
+    /// `l2`, computes `next`.
+    fn published(
+        l1: &[(u32, SpfIlm)],
+        l2: &[(u32, SpfIlm)],
+        level: Level,
+        next: &[(u32, SpfIlm)],
+    ) -> Vec<Sent> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = RibClient::new(tx, ProtoId::from_raw(1));
+        let tables = Levels {
+            l1: table(l1),
+            l2: table(l2),
+        };
+        publish_ilm(&client, &tables, level, &table(next));
+        sent(&mut rx)
+    }
+
+    fn in_use(l1: Option<&SpfIlm>, l2: Option<&SpfIlm>) -> Option<u32> {
+        ilm_in_use(l1, l2).and_then(|ilm| ilm.nhops.values().next().map(|nhop| nhop.ifindex))
+    }
+
+    /// Level 1's entry is the one in use, as level 1's route is.
+    #[test]
+    fn the_level_1_entry_is_the_one_in_use() {
+        let (l1, l2) = (entry(2), entry(1));
+        assert_eq!(in_use(Some(&l1), Some(&l2)), Some(2));
+        assert_eq!(in_use(Some(&l1), None), Some(2));
+        assert_eq!(in_use(None, Some(&l2)), Some(1));
+        assert_eq!(in_use(None, None), None);
+    }
+
+    /// The label follows the route. A level-1 route to a prefix that came
+    /// down from level 2 loses to the level-2 route, and so does its
+    /// label; a route of the external metric type loses to one of the
+    /// internal type at the other level, and so does its label.
+    #[test]
+    fn the_entry_in_use_is_the_one_of_the_route_in_use() {
+        let l2 = entry(1);
+        let mut came_down = entry(2);
+        came_down.down = true;
+        assert_eq!(in_use(Some(&came_down), Some(&l2)), Some(1));
+
+        let mut external = entry(2);
+        external.external = true;
+        assert_eq!(in_use(Some(&external), Some(&l2)), Some(1));
+        let mut l2_external = entry(1);
+        l2_external.external = true;
+        assert_eq!(in_use(Some(&external), Some(&l2_external)), Some(2));
+        assert_eq!(in_use(Some(&entry(2)), Some(&l2_external)), Some(2));
+
+        // At level 2 a prefix that came down is behind level 1's alone.
+        let mut l2_down = entry(1);
+        l2_down.down = true;
+        assert_eq!(in_use(Some(&entry(2)), Some(&l2_down)), Some(2));
+        assert_eq!(in_use(Some(&came_down), Some(&l2_down)), Some(1));
+    }
+
+    #[test]
+    fn an_entry_with_no_nexthop_is_no_entry() {
+        let mut empty = entry(2);
+        empty.nhops.clear();
+        assert_eq!(in_use(Some(&empty), Some(&entry(1))), Some(1));
+        assert_eq!(in_use(Some(&entry(2)), Some(&empty)), Some(2));
+        assert!(ilm_in_use(Some(&empty), None).is_none());
+        assert!(ilm_in_use(None, Some(&empty)).is_none());
+        assert!(ilm_in_use(Some(&empty), Some(&empty)).is_none());
+        // Not even to an entry that would lose to it with a nexthop.
+        let mut came_down = entry(2);
+        came_down.down = true;
+        assert_eq!(in_use(Some(&came_down), Some(&empty)), Some(2));
+        // And the RIB is sent none.
+        let emptied = [(SID, empty)];
+        assert_eq!(published(&[], &[], Level::L1, &emptied), vec![]);
+        assert_eq!(published(&[], &[], Level::L2, &emptied), vec![]);
+    }
+
+    /// A label's entry is built from the route it follows, and takes what
+    /// decides between the levels from it.
+    #[test]
+    fn an_entry_has_what_decides_of_its_route() {
+        let mut ilm = BTreeMap::new();
+        let mut rib = PrefixMap::<Ipv4Net, SpfRoute<V4>>::new();
+        for (prefix, sid, external, down) in [
+            ("10.255.0.2/32", 16002, false, false),
+            ("10.255.0.3/32", 16003, true, false),
+            ("10.255.0.4/32", 16004, false, true),
+        ] {
+            rib.insert(
+                prefix.parse().unwrap(),
+                SpfRoute::<V4> {
+                    metric: 40,
+                    nhops: nexthops(2),
+                    sid: Some(sid),
+                    prefix_sid: None,
+                    no_php: false,
+                    dest_vertex: None,
+                    backup_as_primary: false,
+                    external,
+                    down,
+                },
+            );
+        }
+        mpls_route(&rib, 0, &mut ilm, None);
+        let decides = |label: u32| {
+            ilm.get(&label)
+                .map(|entry: &SpfIlm| (entry.external, entry.down))
+        };
+        assert_eq!(decides(16002), Some((false, false)));
+        assert_eq!(decides(16003), Some((true, false)));
+        assert_eq!(decides(16004), Some((false, true)));
+    }
+
+    /// The defect: each level sent its own changes. Level 2's entry
+    /// replaced level 1's when level 2 changed last.
+    #[test]
+    fn level_2_changes_nothing_under_a_level_1_entry() {
+        let l1 = [(SID, entry(2))];
+        assert_eq!(published(&l1, &[], Level::L2, &[(SID, entry(1))]), vec![]);
+        assert_eq!(
+            published(&l1, &[(SID, entry(1))], Level::L2, &[(SID, entry(3))]),
+            vec![]
+        );
+        assert_eq!(published(&l1, &[(SID, entry(1))], Level::L2, &[]), vec![]);
+    }
+
+    /// The other half: a level that lost the label withdrew the entry,
+    /// and the other level, whose table had not changed, did not send
+    /// its own.
+    #[test]
+    fn a_level_that_loses_a_label_hands_the_entry_to_the_other() {
+        let (l1, l2) = ([(SID, entry(2))], [(SID, entry(1))]);
+        assert_eq!(published(&l1, &l2, Level::L1, &[]), vec![add(SID, 1)]);
+
+        let mut empty = entry(2);
+        empty.nhops.clear();
+        assert_eq!(
+            published(&l1, &l2, Level::L1, &[(SID, empty)]),
+            vec![add(SID, 1)]
+        );
+    }
+
+    /// Both levels leave by the same link: the entry does not change
+    /// with the level it is from, and nothing is sent.
+    #[test]
+    fn the_same_entry_at_both_levels_is_sent_once() {
+        let both = [(SID, entry(2))];
+        assert_eq!(published(&both, &both, Level::L1, &[]), vec![]);
+        assert_eq!(published(&[], &both, Level::L1, &both), vec![]);
+        // And what decides between the levels is not what the RIB has.
+        let mut came_down = entry(2);
+        came_down.down = true;
+        assert_eq!(
+            published(&both, &both, Level::L1, &[(SID, came_down.clone())]),
+            vec![]
+        );
+        assert_eq!(
+            published(&both, &[], Level::L1, &[(SID, came_down)]),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn the_entry_is_withdrawn_when_neither_level_has_one() {
+        let l1 = [(SID, entry(2))];
+        assert_eq!(published(&l1, &[], Level::L1, &[]), vec![del(SID, 2)]);
+        assert_eq!(published(&[], &l1, Level::L2, &[]), vec![del(SID, 2)]);
+
+        // A label whose last nexthop went first, then the entry.
+        let mut empty = entry(2);
+        empty.nhops.clear();
+        let emptied = [(SID, empty)];
+        assert_eq!(published(&l1, &[], Level::L1, &emptied), vec![del(SID, 2)]);
+        assert_eq!(published(&emptied, &[], Level::L1, &[]), vec![]);
+    }
+
+    #[test]
+    fn a_level_1_entry_takes_over_from_the_level_2_entry() {
+        let l2 = [(SID, entry(1))];
+        assert_eq!(
+            published(&[], &l2, Level::L1, &[(SID, entry(2))]),
+            vec![add(SID, 2)]
+        );
+    }
+
+    #[test]
+    fn the_entry_in_use_is_sent_again_when_it_changes() {
+        let l2 = [(SID, entry(1))];
+        assert_eq!(
+            published(&[(SID, entry(2))], &l2, Level::L1, &[(SID, entry(3))]),
+            vec![add(SID, 3)]
+        );
+        assert_eq!(
+            published(&[], &l2, Level::L2, &[(SID, entry(3))]),
+            vec![add(SID, 3)]
+        );
+        // The route it follows is found to have come down: level 2's.
+        let mut came_down = entry(2);
+        came_down.down = true;
+        assert_eq!(
+            published(&[(SID, entry(2))], &l2, Level::L1, &[(SID, came_down)]),
+            vec![add(SID, 1)]
+        );
+    }
+
+    /// Each level's table stays what that level computed, and the label
+    /// of an adjacency, which one level has, goes when that level does.
+    /// `is-type level-2-only` on a router with Segment Routing: the
+    /// level-1 SPF has no root and gives up level 1's labels, and the
+    /// Prefix-SID label level 2 has as well stays in the RIB, with level
+    /// 2's nexthop.
+    #[tokio::test]
+    async fn a_level_that_goes_leaves_the_other_levels_labels() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.config.sr_mpls_enabled = true;
+        let adjacency = SpfIlm {
+            ilm_type: IlmType::Adjacency(1),
+            fec: None,
+            ..entry(2)
+        };
+        isis.ilm.l1 = table(&[(SID, entry(2)), (15001, adjacency)]);
+        isis.ilm.l2 = table(&[(SID, entry(1))]);
+        isis.spf_result.l1 = Some(BTreeMap::from([(1, spf::Path::new(1))]));
+
+        isis.process_msg(crate::isis::Message::SpfCalc(Level::L1));
+
+        assert!(isis.ilm.l1.is_empty());
+        assert_eq!(isis.ilm.l2, table(&[(SID, entry(1))]));
+        let mut gone = sent(&mut rx);
+        gone.sort();
+        assert_eq!(gone, vec![del(15001, 2), add(SID, 1)]);
+    }
+
+    /// A Prefix-SID that moved keeps its old label for a minute, in the
+    /// table of the level that saw it move. When that minute is up the
+    /// level gives the old label up, and the RIB keeps the entry the other
+    /// level still has for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_label_that_runs_out_leaves_the_other_levels_entry() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        let moved = 18002;
+        // Level 1 saw the Prefix-SID move to another label and holds the
+        // old one; level 2 has the old one still.
+        let mut next = table(&[(moved, entry(2))]);
+        isis.ilm_hold.l1.apply(
+            &table(&[(SID, entry(2))]),
+            &mut next,
+            tokio::time::Instant::now(),
+        );
+        assert!(next.contains_key(&SID));
+        isis.ilm.l1 = next;
+        isis.ilm.l2 = table(&[(SID, entry(1))]);
+
+        tokio::time::advance(crate::spf::ilm_hold::SID_MOVE_HOLD + Duration::from_secs(1)).await;
+        ilm_hold_expire(&mut isis);
+
+        assert_eq!(isis.ilm.l1, table(&[(moved, entry(2))]));
+        assert_eq!(sent(&mut rx), vec![add(SID, 1)]);
     }
 }
