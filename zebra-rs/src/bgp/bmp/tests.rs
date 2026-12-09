@@ -31,6 +31,7 @@ mod adj_rib_in;
 mod evpn;
 mod labeled;
 mod loc_rib;
+mod mup;
 mod stats;
 mod vpn;
 mod vrf;

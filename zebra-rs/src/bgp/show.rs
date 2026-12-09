@@ -5754,7 +5754,7 @@ fn show_mup_ecom(attr: &BgpAttr) -> String {
 /// Render a `MupPrefix` (plus its outer-map RD) as the bracketed
 /// `[TYPE][rd][fields]` form used by `show bgp mup`, following the MUP NLRI
 /// layout (draft-ietf-bess-mup-safi).
-fn mup_prefix_display(
+pub(crate) fn mup_prefix_display(
     rd: &RouteDistinguisher,
     prefix: &MupPrefix,
     st1: Option<&MupSt1Fields>,

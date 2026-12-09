@@ -83,7 +83,7 @@ impl Router {
     /// What the BGP task does at the end of each turn of its loop.
     pub(super) fn upkeep(&mut self) {
         self.bmp.upkeep(&mut self.shard, Some(self.identity));
-        self.bmp.evpn_upkeep(&mut self.local_rib);
+        self.bmp.held_upkeep(&mut self.local_rib);
     }
 
     /// The same in the middle of a commit, where who the router is

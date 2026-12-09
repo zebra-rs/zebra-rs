@@ -48,14 +48,15 @@ use std::net::IpAddr;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use bgp_packet::{BgpAttr, EvpnPrefix, RouteDistinguisher};
+use bgp_packet::{BgpAttr, EvpnPrefix, MupPrefix, RouteDistinguisher};
 
 use crate::bgp::adj_rib::{AdjRibTable, In};
-use crate::bgp::route::{BgpRib, same_candidate, same_evpn_candidate};
+use crate::bgp::route::{BgpRib, same_candidate, same_evpn_candidate, same_mup_candidate};
 
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
 use super::event::{self, BmpNlri, PeerFamilies};
 use super::evpn;
+use super::mup;
 use super::tables::{Position, RouteKey, RouteName};
 
 /// One change to a neighbor's Adj-RIB-In.
@@ -88,9 +89,10 @@ pub struct Received {
 /// It is written by the shard that holds the tables, where a path is put
 /// in or taken out ([`BgpShard::adj_in_add_v4`] and its siblings), so it
 /// says what the tables say: the dump of a session and the changes after
-/// it are read from the same rows. The EVPN tables are on the peer, not
-/// in the shard; the receive path that writes them tells the log there
-/// ([`Self::added_evpn`], [`Self::removed_evpn`]). It is off unless a
+/// it are read from the same rows. The EVPN and the MUP tables are on
+/// the peer, not in the shard; the receive path that writes them tells
+/// the log there ([`Self::added_evpn`], [`Self::removed_evpn`],
+/// [`Self::added_mup`], [`Self::removed_mup`]). It is off unless a
 /// target is shown the view, per family. A shard worker keeps one for the IPv4 unicast
 /// tables it holds, hands it over with each answer
 /// ([`Self::take_stamped`]), and the BGP task puts that at the end of
@@ -199,6 +201,54 @@ impl ReceivedLog {
             ident,
             family,
             nlri: BmpNlri::Evpn(evpn::withdrawn(rd, prefix)),
+            path_id,
+            attr: None,
+            nexthop: None,
+            epoch: None,
+        });
+    }
+
+    /// [`Self::added`] for the MUP route `(rd, prefix)`, of the family
+    /// its key says.
+    pub fn added_mup(
+        &mut self,
+        ident: usize,
+        rd: &RouteDistinguisher,
+        prefix: &MupPrefix,
+        old: Option<&BgpRib>,
+        new: &BgpRib,
+    ) {
+        let family = mup::family(prefix);
+        if !self.wants(family) || old.is_some_and(|old| same_mup_candidate(old, new)) {
+            return;
+        }
+        self.log.push(Received {
+            ident,
+            family,
+            nlri: BmpNlri::Mup(mup::announced(rd, prefix, new)),
+            path_id: new.remote_id,
+            attr: Some(new.attr.clone()),
+            nexthop: None,
+            epoch: None,
+        });
+    }
+
+    /// [`Self::removed`] for the MUP route `(rd, prefix)`.
+    pub fn removed_mup(
+        &mut self,
+        ident: usize,
+        rd: &RouteDistinguisher,
+        prefix: &MupPrefix,
+        path_id: u32,
+    ) {
+        let family = mup::family(prefix);
+        if !self.wants(family) {
+            return;
+        }
+        self.log.push(Received {
+            ident,
+            family,
+            nlri: BmpNlri::Mup(mup::withdrawn(rd, prefix)),
             path_id,
             attr: None,
             nexthop: None,

@@ -827,9 +827,25 @@ async fn a_vrf_announces_no_evpn() {
     .await;
 }
 
+/// Nor MUP routes, of either address family. The task of a VRF does
+/// have a table of them — the copy of the routes the VRF imports, which
+/// `show bgp vrf <name> mup` lists — and nothing of it is the VRF's own:
+/// they are routes of the router's MUP tables, and are reported there.
+#[tokio::test]
+async fn a_vrf_announces_no_mup() {
+    a_vrf_announces_nothing_of(BmpFamily::MupV4, |_, local_rib| {
+        local_rib.bmp_mup.v4.selected.is_enabled()
+    })
+    .await;
+    a_vrf_announces_nothing_of(BmpFamily::MupV6, |_, local_rib| {
+        local_rib.bmp_mup.v6.selected.is_enabled()
+    })
+    .await;
+}
+
 /// `family` is one a VRF has no table of; `noting` says whether an
-/// instance's tables of it — in its shard, or beside it for EVPN — note
-/// the selected paths that change.
+/// instance's tables of it — in its shard, or beside it for EVPN and
+/// MUP — note the selected paths that change.
 async fn a_vrf_announces_nothing_of(family: BmpFamily, noting: fn(&BgpShard, &LocalRib) -> bool) {
     let station = Station::new().await;
     let mut router = Router::new();
@@ -881,7 +897,11 @@ async fn a_vrf_announces_nothing_of(family: BmpFamily, noting: fn(&BgpShard, &Lo
     red.dump("c1").await;
     router.dump("c1").await;
     router.dump("c2").await;
-    let closed = format!("loc-rib global loc eor {}", family.as_str());
+    let closed = match family {
+        BmpFamily::MupV4 => "loc-rib global loc eor mup afi=1".to_string(),
+        BmpFamily::MupV6 => "loc-rib global loc eor mup afi=2".to_string(),
+        _ => format!("loc-rib global loc eor {}", family.as_str()),
+    };
     assert_eq!(
         read(&mut conn, 4).await,
         [

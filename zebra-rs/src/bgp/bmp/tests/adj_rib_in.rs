@@ -7,7 +7,7 @@ use std::str::FromStr;
 
 use bgp_packet::{
     As4Path, BgpAttr, BgpNexthop, EvpnPrefix, EvpnRoute, Ipv4Nlri, Ipv6Nlri, MpReachAttr,
-    MpUnreachAttr, Origin, RouteDistinguisher,
+    MpUnreachAttr, MupPrefix, MupRoute, Origin, RouteDistinguisher,
 };
 use bmp_packet::RouteMonitoring;
 use ipnet::{IpNet, Ipv4Net};
@@ -186,7 +186,9 @@ impl Router {
 /// label`; a VPN route as a labeled one, its prefix behind its route
 /// distinguisher: `[<rd>]prefix`. An EVPN route is `+[<rd>]<key>`, the
 /// key as `show bgp evpn` writes it, then what else its NLRI says
-/// ([`evpn_said`]), then `via <next hop> path=…`. With `add_path` the
+/// ([`evpn_said`]), then `via <next hop> path=…`. A MUP route is as `show
+/// bgp mup` writes it ([`mup_said`]), then `afi=` and the address family
+/// its UPDATE is of — 1 or 2 — and its End-of-RIB `eor mup afi=…`. With `add_path` the
 /// UPDATE is read as a station reads that of a neighbor that sends path
 /// identifiers, and each prefix is followed by `#<identifier>`.
 pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
@@ -282,6 +284,24 @@ pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
                     evpn_said(&updates[0], add_path)
                 )
             }
+            (Some(MpUnreachAttr::Mup { afi, withdraws }), _) => match &withdraws[..] {
+                [] => format!("eor mup afi={}", u16::from(*afi)),
+                [route] => format!("-{} afi={}", mup_said(route, add_path), u16::from(*afi)),
+                _ => panic!("one route in an UPDATE"),
+            },
+            (
+                _,
+                Some(MpReachAttr::Mup {
+                    afi, nhop, updates, ..
+                }),
+            ) => {
+                assert_eq!(updates.len(), 1, "one route in an UPDATE");
+                format!(
+                    "+{} afi={} via {nhop} path={path}",
+                    mup_said(&updates[0], add_path),
+                    u16::from(*afi)
+                )
+            }
             (_, Some(MpReachAttr::Vpnv4(reach))) => {
                 // RFC 4364 §4.3.2: the next hop's own distinguisher.
                 assert_eq!(reach.nhop.rd, RouteDistinguisher::default());
@@ -353,6 +373,21 @@ pub(super) fn evpn_said(route: &EvpnRoute, add_path: bool) -> String {
             }
         }
         _ => {}
+    }
+    said
+}
+
+/// A MUP route as its NLRI says it, in the words of `show bgp mup`:
+/// `[<type>][<rd>]` and its key, with the tunnel of a session behind
+/// it; then the path identifier where the neighbor sends them.
+pub(super) fn mup_said(route: &MupRoute, add_path: bool) -> String {
+    let (rd, prefix) = MupPrefix::from_route(route);
+    let tunnel = route.st1_fields();
+    let mut said = crate::bgp::show::mup_prefix_display(&rd, &prefix, tunnel.as_ref());
+    if add_path {
+        said.push_str(&format!("#{}", route.add_path_id()));
+    } else {
+        assert_eq!(route.add_path_id(), 0, "no identifier was read");
     }
     said
 }

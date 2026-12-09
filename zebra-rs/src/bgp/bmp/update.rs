@@ -11,8 +11,9 @@
 //! path identifiers (ADD-PATH, RFC 7911) has one, whatever its value;
 //! those encoders write one when it is not zero, which is right for the
 //! identifiers the router hands out itself and wrong for a neighbor's.
-//! An EVPN route is the one NLRI the codec does write
-//! ([`EvpnRoute::nlri_emit`](bgp_packet::EvpnRoute::nlri_emit)): it comes
+//! An EVPN route and a MUP route are the NLRI the codec does write
+//! ([`EvpnRoute::nlri_emit`](bgp_packet::EvpnRoute::nlri_emit),
+//! [`MupRoute::nlri_emit`](bgp_packet::MupRoute::nlri_emit)): each comes
 //! here without an identifier, and the identifier is put in front of it
 //! as for every other family.
 
@@ -244,6 +245,15 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
             }
             evpn.nlri_emit(&mut nlri);
         }
+        // The same for a MUP route (draft-ietf-bess-mup-safi §3.1:
+        // architecture type, route type, length, and what the type
+        // says).
+        BmpNlri::Mup(mup) => {
+            if let Some(id) = route.path_id {
+                nlri.put_u32(id);
+            }
+            mup.nlri_emit(&mut nlri);
+        }
     }
     let Some(attr) = &route.attr else {
         // The withdrawn routes field is IPv4 unicast's alone.
@@ -346,6 +356,21 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
             };
             reach(family, &beside_mp_reach(attr), nexthop, &nlri)
         }
+        // A MUP route keeps its next hop in its attributes too, as an
+        // IPv4 or an IPv6 address with nothing in front of it, and of
+        // either family whichever the route is of: an IPv4 MUP route
+        // that goes over SRv6 has an IPv6 one. One the row has none for
+        // — a route the router originates may be such — says the
+        // unspecified address of the route's family.
+        BmpFamily::MupV4 | BmpFamily::MupV6 => {
+            let nexthop = match attr.nexthop {
+                Some(BgpNexthop::Ipv4(nexthop)) => Nexthop::V4(nexthop),
+                Some(BgpNexthop::Ipv6(nexthop)) => Nexthop::V6(nexthop),
+                _ if family == BmpFamily::MupV6 => Nexthop::V6(Ipv6Addr::UNSPECIFIED),
+                _ => Nexthop::V4(Ipv4Addr::UNSPECIFIED),
+            };
+            reach(family, &beside_mp_reach(attr), nexthop, &nlri)
+        }
     }
 }
 
@@ -370,8 +395,8 @@ pub(super) mod tests {
     use std::net::IpAddr;
 
     use bgp_packet::{
-        As4Path, BgpPacket, Direct, EvpnMac, EvpnRoute, MpReachAttr, MpUnreachAttr, Origin,
-        ParseOption, UpdatePacket,
+        Afi, As4Path, BgpPacket, Direct, EvpnMac, EvpnRoute, MpReachAttr, MpUnreachAttr, MupPrefix,
+        MupSt1Fields, Origin, ParseOption, UpdatePacket,
     };
 
     use super::super::event::BmpPeerId;
@@ -1451,5 +1476,237 @@ pub(super) mod tests {
             decode(&pdu).mp_withdraw,
             Some(MpUnreachAttr::EvpnEor)
         ));
+    }
+    /// The MUP route `prefix` under 65000:1 with `attr`, in the RIB of
+    /// the family its key's address is of; a session's with the tunnel
+    /// 1000 to the gNB at 192.0.2.9 and the QFI 9.
+    fn mup(prefix: MupPrefix, attr: Option<BgpAttr>) -> BmpRoute {
+        let tunnel = MupSt1Fields {
+            teid: 1000,
+            qfi: 9,
+            endpoint: "192.0.2.9".parse().unwrap(),
+            source: None,
+        };
+        let mut route = bmp_route("10.1.0.0/16", attr, None);
+        route.family = super::super::mup::family(&prefix);
+        let rd = "65000:1".parse().unwrap();
+        route.nlri = BmpNlri::Mup(match route.attr {
+            Some(_) => prefix.to_route_with(rd, Some(&tunnel)),
+            None => prefix.to_route(rd),
+        });
+        route
+    }
+
+    /// The Interwork Segment Discovery route of 10.0.1.0/24.
+    fn segment() -> MupPrefix {
+        MupPrefix::Isd {
+            prefix: "10.0.1.0/24".parse().unwrap(),
+        }
+    }
+
+    /// [`segment`] under 65000:1 on the wire: the 3GPP-5G architecture,
+    /// route type 1, twelve octets — the distinguisher, and a prefix of
+    /// 24 bits.
+    fn segment_nlri() -> Vec<u8> {
+        octets(&[&[1, 0, 1, 12], &RD, &[24, 10, 0, 1]])
+    }
+
+    /// The Direct Segment Discovery route of the segment at 2001:db8::7,
+    /// and how it is on the wire: route type 2, the distinguisher and
+    /// the address.
+    fn direct6() -> (MupPrefix, Vec<u8>) {
+        let address: Ipv6Addr = "2001:db8::7".parse().unwrap();
+        let prefix = MupPrefix::Dsd {
+            address: IpAddr::V6(address),
+        };
+        (prefix, octets(&[&[1, 0, 2, 24], &RD, &address.octets()]))
+    }
+
+    /// draft-ietf-bess-mup-safi §3.1 and §3.3: a MUP route goes in an
+    /// MP_REACH_NLRI of SAFI 85 and of the address family its key is of,
+    /// with the next hop its attributes have — four octets or sixteen,
+    /// whichever the route is of — and no NEXT_HOP beside it. The NLRI
+    /// is the route type's: the architecture, the type, its length, its
+    /// fields.
+    #[test]
+    fn a_mup_route_carries_its_nlri_and_the_next_hop_of_its_attributes() {
+        let nexthop = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
+        let route = mup(segment(), Some(attr("65001", Some(nexthop))));
+        assert_eq!(route.family, BmpFamily::MupV4);
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14], "no NEXT_HOP beside the MP_REACH_NLRI");
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 1, 85, 4, 192, 0, 2, 1, 0], &segment_nlri()])
+        );
+        let Some(MpReachAttr::Mup {
+            afi, nhop, updates, ..
+        }) = decode(&pdu).mp_update
+        else {
+            panic!("MP_REACH_NLRI for MUP");
+        };
+        assert_eq!((afi, nhop), (Afi::Ip, "192.0.2.1".parse().unwrap()));
+        let BmpNlri::Mup(sent) = &route.nlri else {
+            panic!("a MUP route");
+        };
+        assert_eq!(updates, std::slice::from_ref(sent));
+
+        // IPv6 MUP, by way of an IPv6 next hop.
+        let nexthop: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let (prefix, nlri) = direct6();
+        let in_attr = BgpNexthop::Ipv6(nexthop);
+        let route = mup(prefix, Some(attr("65001", Some(in_attr.clone()))));
+        assert_eq!(route.family, BmpFamily::MupV6);
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 2, 85, 16], &nexthop.octets(), &[0], &nlri])
+        );
+        let Some(MpReachAttr::Mup { afi, nhop, .. }) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for MUP");
+        };
+        assert_eq!((afi, nhop), (Afi::Ip6, IpAddr::V6(nexthop)));
+
+        // An IPv4 MUP route that goes over SRv6: the address family is
+        // the route's, the next hop the one the row has.
+        let route = mup(segment(), Some(attr("65001", Some(in_attr))));
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 1, 85, 16], &nexthop.octets(), &[0], &segment_nlri()])
+        );
+    }
+
+    /// draft-ietf-bess-mup-safi §3.1.3: a Type 1 Session Transformed
+    /// route says the tunnel of the session behind its key — TEID, QFI,
+    /// the endpoint and, with a length of its own, the source address or
+    /// none. The row holds them beside the key, and the route that is
+    /// reported has them.
+    #[test]
+    fn a_session_transformed_route_says_its_tunnel() {
+        let ue = MupPrefix::T1st {
+            prefix: "10.9.0.1/32".parse().unwrap(),
+        };
+        let nexthop = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
+        let pdu = super::route(&mup(ue.clone(), Some(attr("65001", Some(nexthop))))).unwrap();
+        let said = octets(&[
+            &[1, 0, 3, 24],
+            &RD,
+            &[32, 10, 9, 0, 1],
+            &[0, 0, 0x03, 0xe8],
+            &[9],
+            &[32, 192, 0, 2, 9],
+            &[0],
+        ]);
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 1, 85, 4, 192, 0, 2, 1, 0], &said])
+        );
+
+        // Withdrawn, it is named by its key: where the tunnel was said
+        // there is zero.
+        let pdu = super::route(&mup(ue, None)).unwrap();
+        let named = octets(&[
+            &[1, 0, 3, 24],
+            &RD,
+            &[32, 10, 9, 0, 1],
+            &[0; 4],
+            &[0],
+            &[32, 0, 0, 0, 0],
+            &[0],
+        ]);
+        assert_eq!(attribute(&pdu, 15), octets(&[&[0, 1, 85], &named]));
+    }
+
+    /// A row of the MUP tables has its next hop in its attributes. One
+    /// that has none there is reported with the unspecified address of
+    /// the route's family: the route is in the table, and the attribute
+    /// has to say one.
+    #[test]
+    fn a_mup_route_without_a_next_hop_says_the_unspecified_address_of_its_family() {
+        let pdu = super::route(&mup(segment(), Some(attr("65001", None)))).unwrap();
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 1, 85, 4, 0, 0, 0, 0, 0], &segment_nlri()])
+        );
+        let (prefix, nlri) = direct6();
+        let pdu = super::route(&mup(prefix, Some(attr("65001", None)))).unwrap();
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 2, 85, 16], &[0; 16], &[0], &nlri])
+        );
+        // A next hop of another kind is none a MUP route has.
+        let other = BgpNexthop::Evpn("192.0.2.1".parse().unwrap());
+        let pdu = super::route(&mup(segment(), Some(attr("65001", Some(other))))).unwrap();
+        assert_eq!(attribute(&pdu, 14)[..9], [0, 1, 85, 4, 0, 0, 0, 0, 0]);
+    }
+
+    /// RFC 7911 §3: where the neighbor sends path identifiers, the one
+    /// it gave the path goes in front of the route — zero too, which
+    /// the codec leaves out of a route it writes for the router itself
+    /// — in an announcement and in a withdrawal.
+    #[test]
+    fn a_mup_route_of_a_neighbor_that_sends_path_identifiers_has_one_in_front() {
+        let nexthop = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
+        for id in [0u8, 7] {
+            let route = mup(segment(), Some(attr("65001", Some(nexthop.clone()))));
+            let pdu = super::route(&with_path_id(route, u32::from(id))).unwrap();
+            assert_eq!(
+                attribute(&pdu, 14),
+                octets(&[
+                    &[0, 1, 85, 4, 192, 0, 2, 1, 0],
+                    &[0, 0, 0, id],
+                    &segment_nlri()
+                ])
+            );
+            let Some(MpReachAttr::Mup { updates, .. }) = decode_add_path(&pdu).mp_update else {
+                panic!("MP_REACH_NLRI for MUP");
+            };
+            assert_eq!(updates[0].add_path_id(), u32::from(id));
+
+            let pdu = super::route(&with_path_id(mup(segment(), None), u32::from(id))).unwrap();
+            assert_eq!(
+                attribute(&pdu, 15),
+                octets(&[&[0, 1, 85], &[0, 0, 0, id], &segment_nlri()])
+            );
+        }
+    }
+
+    /// A withdrawn MUP route is named in an MP_UNREACH_NLRI of its
+    /// address family, which is all the UPDATE has, with no path
+    /// identifier where the neighbor sends none. The End-of-RIB of each
+    /// of the two families is the same attribute, empty.
+    #[test]
+    fn a_withdrawn_mup_route_is_named_in_an_mp_unreach_of_its_family() {
+        let pdu = super::route(&mup(segment(), None)).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [15]);
+        assert_eq!(attribute(&pdu, 15), octets(&[&[0, 1, 85], &segment_nlri()]));
+        let Some(MpUnreachAttr::Mup { afi, withdraws }) = decode(&pdu).mp_withdraw else {
+            panic!("MP_UNREACH_NLRI for MUP");
+        };
+        assert_eq!((afi, withdraws.len()), (Afi::Ip, 1));
+
+        let (prefix, nlri) = direct6();
+        let pdu = super::route(&mup(prefix, None)).unwrap();
+        assert_eq!(attribute(&pdu, 15), octets(&[&[0, 2, 85], &nlri]));
+
+        for (family, afi, in_wire) in [
+            (BmpFamily::MupV4, Afi::Ip, 1),
+            (BmpFamily::MupV6, Afi::Ip6, 2),
+        ] {
+            let pdu = end_of_rib(family).unwrap();
+            assert_eq!(attribute(&pdu, 15), [0, in_wire, 85]);
+            let Some(MpUnreachAttr::Mup {
+                afi: said,
+                withdraws,
+            }) = decode(&pdu).mp_withdraw
+            else {
+                panic!("the End-of-RIB of MUP");
+            };
+            assert_eq!(said, afi);
+            assert!(withdraws.is_empty());
+        }
     }
 }

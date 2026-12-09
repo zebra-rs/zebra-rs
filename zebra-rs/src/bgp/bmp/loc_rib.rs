@@ -115,9 +115,9 @@ impl LocRibIdentity {
 /// The OPEN of a session that does not exist (RFC 9069 §5.2). A station
 /// reads from it how the Loc-RIB's UPDATEs are encoded: 4-octet AS
 /// numbers, the families monitored, and that an IPv4 route — unicast,
-/// labeled or VPN — may have an IPv6 next hop (RFC 8950), as routes
-/// learned from neighbors on an interface do, and VPN routes that come
-/// over SRv6. No ADD-PATH: one path per prefix is reported.
+/// labeled, VPN or MUP — may have an IPv6 next hop (RFC 8950), as routes
+/// learned from neighbors on an interface do, and VPN and MUP routes
+/// that come over SRv6. No ADD-PATH: one path per prefix is reported.
 fn fabricated_open(identity: LocRibIdentity, families: &[BmpFamily]) -> Option<BgpPdu> {
     let mut cap = BgpCap {
         as4: Some(CapAs4::new(identity.asn)),

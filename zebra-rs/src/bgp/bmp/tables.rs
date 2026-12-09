@@ -8,10 +8,11 @@
 //! and for one table or many ([`walk`]). A route is told from the others
 //! of its family by its [`RouteKey`].
 //!
-//! EVPN is no family of prefixes, and the shard does not hold it: its
-//! tables and what reads them are in [`evpn`](super::evpn). What the two
-//! kinds of family share is here: what names a route says its NLRI
-//! ([`RouteName`]), and a walk is at one ([`Position`]).
+//! EVPN and MUP are no families of prefixes, and the shard does not
+//! hold them: their tables and what reads them are in
+//! [`held`](super::held), [`evpn`](super::evpn) and [`mup`](super::mup).
+//! What the two kinds of family share is here: what names a route says
+//! its NLRI ([`RouteName`]), and a walk is at one ([`Position`]).
 //!
 //! The tables note what changes in them themselves
 //! ([`BestJournal`](crate::bgp::route::BestJournal),
@@ -34,9 +35,10 @@ use crate::bgp::shard::BgpShard;
 use super::config::BmpFamily;
 use super::event::BmpNlri;
 use super::evpn::EvpnKey;
+use super::mup::MupKey;
 
 /// What tells a route from the others of its family, whatever the
-/// family is: a [`RouteKey`], or an [`EvpnKey`].
+/// family is: a [`RouteKey`], an [`EvpnKey`] or a [`MupKey`].
 pub trait RouteName: Clone + Into<Position> {
     /// The NLRI the route of `family` is reported with: as `row` has
     /// it, or — `None` — as a route that is withdrawn.
@@ -50,6 +52,8 @@ pub enum Position {
     Prefix(RouteKey),
     /// In EVPN.
     Evpn(EvpnKey),
+    /// In MUP, of either family.
+    Mup(MupKey),
 }
 
 impl Position {
@@ -57,7 +61,7 @@ impl Position {
     pub fn prefix(&self) -> Option<RouteKey> {
         match self {
             Position::Prefix(key) => Some(*key),
-            Position::Evpn(_) => None,
+            Position::Evpn(_) | Position::Mup(_) => None,
         }
     }
 
@@ -65,7 +69,15 @@ impl Position {
     pub fn evpn(&self) -> Option<&EvpnKey> {
         match self {
             Position::Evpn(key) => Some(key),
-            Position::Prefix(_) => None,
+            Position::Prefix(_) | Position::Mup(_) => None,
+        }
+    }
+
+    /// The place in MUP.
+    pub fn mup(&self) -> Option<&MupKey> {
+        match self {
+            Position::Mup(key) => Some(key),
+            Position::Prefix(_) | Position::Evpn(_) => None,
         }
     }
 }
@@ -79,6 +91,12 @@ impl From<RouteKey> for Position {
 impl From<EvpnKey> for Position {
     fn from(key: EvpnKey) -> Self {
         Position::Evpn(key)
+    }
+}
+
+impl From<MupKey> for Position {
+    fn from(key: MupKey) -> Self {
+        Position::Mup(key)
     }
 }
 
@@ -226,7 +244,7 @@ pub fn ribs(shard: &BgpShard, family: BmpFamily) -> Option<Ribs<'_>> {
         BmpFamily::LabelV6 => ByAfi::V6(TableSet::One(&shard.v6lu)),
         BmpFamily::VpnV4 => ByAfi::V4(TableSet::PerRd(&shard.v4vpn)),
         BmpFamily::VpnV6 => ByAfi::V6(TableSet::PerRd(&shard.v6vpn)),
-        BmpFamily::Evpn => return None,
+        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => return None,
     })
 }
 
@@ -240,7 +258,7 @@ pub fn adj_in(held: &ShardAdjIn, family: BmpFamily) -> Option<AdjIns<'_>> {
         BmpFamily::LabelV6 => ByAfi::V6(TableSet::One(&held.v6lu)),
         BmpFamily::VpnV4 => ByAfi::V4(TableSet::PerRd(&held.v4vpn)),
         BmpFamily::VpnV6 => ByAfi::V6(TableSet::PerRd(&held.v6vpn)),
-        BmpFamily::Evpn => return None,
+        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => return None,
     })
 }
 
@@ -360,8 +378,8 @@ pub fn selected_changes(
                 }
             }
         }
-        // Not the shard's ([`evpn`](super::evpn)).
-        BmpFamily::Evpn => {}
+        // Not the shard's ([`held`](super::held)).
+        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => {}
     }
 }
 
@@ -415,7 +433,7 @@ pub fn candidate_changes(
                 }
             }
         }
-        BmpFamily::Evpn => {}
+        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => {}
     }
 }
 
@@ -433,7 +451,7 @@ pub fn watch(shard: &mut BgpShard, family: BmpFamily, selected: bool, candidates
         BmpFamily::LabelV6 => set(&mut shard.v6lu, selected, candidates),
         BmpFamily::VpnV4 => shard.bmp_vpn4.set(&mut shard.v4vpn, selected, candidates),
         BmpFamily::VpnV6 => shard.bmp_vpn6.set(&mut shard.v6vpn, selected, candidates),
-        BmpFamily::Evpn => {}
+        BmpFamily::Evpn | BmpFamily::MupV4 | BmpFamily::MupV6 => {}
     }
 }
 
