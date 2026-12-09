@@ -452,7 +452,7 @@ pub fn reverify<P: Copy + Ord>(
 /// neighbor `ident` under path-id `id`: the candidate, and the selected
 /// row when it is that path. Nothing else of the rows changes, so the
 /// selection stands. Returns whether a row was there.
-fn set_state<P: Prefix>(
+pub(super) fn set_state<P: Prefix>(
     table: &mut LocalRibTable<P>,
     prefix: &P,
     ident: usize,

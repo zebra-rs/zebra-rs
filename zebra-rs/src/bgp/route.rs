@@ -9621,6 +9621,14 @@ pub(super) fn route_rpki_changed(
         route_rpki_originated_v6(bgp, peers, v6.as_deref());
     }
 
+    // Labeled unicast: main's, at every shard count.
+    if v4_within.as_ref().is_none_or(|within| !within.is_empty()) {
+        route_rpki_restate_labeled::<LabeledV4>(bgp, peers, v4_within.as_deref());
+    }
+    if v6_within.as_ref().is_none_or(|within| !within.is_empty()) {
+        route_rpki_restate_labeled::<LabeledV6>(bgp, peers, v6_within.as_deref());
+    }
+
     route_rpki_egress_soft_out(bgp, peers, v4_within.as_deref(), v6_within.as_deref());
 }
 
@@ -9709,6 +9717,84 @@ fn route_rpki_originated_v6(bgp: &mut BgpTop, peers: &mut PeerMap, within: Optio
         } else {
             bgp.shard
                 .set_rpki_v6(prefix, row.ident, row.remote_id, row.rpki);
+        }
+    }
+}
+
+/// Labeled unicast (SAFI 4) after a change of VRPs: the received and the
+/// originated routes of the family to a prefix inside one of `within`
+/// (all for `None`), as [`route_restate_v6`] and
+/// [`route_rpki_originated_v6`] do for IPv6 unicast. The family is
+/// main's at every shard count.
+///
+/// A received row whose state changed is received again where a policy
+/// can tell — the neighbor's inbound policy of the family has a `match
+/// rpki`, or an outbound one of the family has — and has its state set
+/// on the Loc-RIB row otherwise; so does one of a neighbor whose session
+/// is down. An originated row is put into the Loc-RIB again and
+/// advertised where an outbound policy of the family has a `match rpki`,
+/// and has its state set in place otherwise.
+fn route_rpki_restate_labeled<A: LabeledAfi>(
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    within: Option<&[A::Prefix]>,
+) {
+    let afi_safi = AfiSafi::new(A::AFI, Safi::MplsLabel);
+    let replay_all = rpki_out_policy_in_use(peers, afi_safi, Restated::Origin);
+    let view = bgp.shard.rpki.clone();
+
+    let idents: Vec<usize> = bgp.shard.adj_in.keys().copied().collect();
+    let mut replays: Vec<(usize, A::Prefix, BgpRib)> = Vec::new();
+    for ident in idents {
+        let Some(adj_in) = bgp.shard.adj_in.get_mut(&ident) else {
+            continue;
+        };
+        let changed = super::rpki::revalidate(&view, A::adj_in(adj_in), within);
+        if changed.is_empty() {
+            continue;
+        }
+        let replay = peers.get_by_idx(ident).is_some_and(|peer| {
+            peer.state.is_established()
+                && (replay_all
+                    || peer
+                        .policy_list_at(afi_safi, InOut::Input)
+                        .policy_list
+                        .as_ref()
+                        .is_some_and(|list| list.uses_rpki()))
+        });
+        for (prefix, row) in changed {
+            if replay {
+                replays.push((ident, prefix, row));
+            } else {
+                super::rpki::set_state(
+                    A::loc_rib(bgp.shard),
+                    &prefix,
+                    ident,
+                    row.remote_id,
+                    row.rpki,
+                );
+            }
+        }
+    }
+    for (ident, prefix, row) in replays {
+        A::receive_again(ident, prefix, &row, bgp, peers);
+    }
+
+    let changed = super::rpki::originated_restated(&view, A::loc_rib(bgp.shard), within);
+    for (prefix, row) in changed {
+        if replay_all {
+            let (_replaced, selected, _id) = A::loc_rib(bgp.shard).update(prefix, row);
+            if !selected.is_empty() {
+                route_advertise_labeled::<A>(prefix, &selected, bgp, peers);
+            }
+        } else {
+            super::rpki::set_state(
+                A::loc_rib(bgp.shard),
+                &prefix,
+                row.ident,
+                row.remote_id,
+                row.rpki,
+            );
         }
     }
 }
@@ -10629,6 +10715,29 @@ pub fn route_ipv6_withdraw(
     }
 }
 
+/// The origin validation state of a received labeled-unicast route
+/// (RFC 6811): as for unicast, from this router's VRPs, or else from the
+/// route's RFC 8097 community when the neighbor has `rpki
+/// accept-state-community`. The AS_PATH is not verified against the ASPA
+/// records: aspa-verification §5 applies to IPv4 and IPv6 unicast only
+/// ("MUST NOT be applied to other address families by default").
+fn labeled_validity(
+    bgp: &BgpTop,
+    peers: &PeerMap,
+    ident: usize,
+    prefix: IpNet,
+    attr: &BgpAttr,
+) -> Validity {
+    let signalled = peers
+        .get_by_idx(ident)
+        .and_then(|peer| super::rpki::signalled(peer, attr));
+    Validity {
+        origin: super::rpki::received_origin(&bgp.shard.rpki, prefix, attr, signalled),
+        signalled,
+        ..Validity::default()
+    }
+}
+
 /// Ingest a received IPv4 Labeled-Unicast (SAFI 4) route into the
 /// `v4lu` Loc-RIB. Control-plane only: the per-prefix label is stored on
 /// the `BgpRib`, the MP_REACH next-hop is stamped into the attr so
@@ -10673,6 +10782,9 @@ pub fn route_labelv4_update(
 
     let stale = stale || attr_has_llgr_stale(&attr);
 
+    // Origin validation (RFC 6811), before the inbound policy that may
+    // match on the state ([`labeled_validity`]).
+    let rpki = labeled_validity(bgp, peers, ident, IpNet::V4(lu.nlri.prefix), &attr);
     // Inbound policy: per-peer route-map / prefix-list. The decision
     // carries the post-policy attr; `None` drops the route (any prior
     // Loc-RIB row from this peer is withdrawn). Reaches parity with the
@@ -10685,7 +10797,7 @@ pub fn route_labelv4_update(
             &lu.nlri,
             attr.clone(),
             0,
-            Validity::default(),
+            rpki,
         )
     };
 
@@ -10702,6 +10814,7 @@ pub fn route_labelv4_update(
         stale,
     );
     rib.from_client = from_client;
+    rib.rpki = rpki;
     bgp.shard.adj_in_add_v4lu(peer_ident, lu.nlri.prefix, &rib);
 
     // Next-Hop Tracking gate / per-prefix local label resolve only on the
@@ -10798,6 +10911,7 @@ pub fn route_labelv6_update(
 
     let stale = stale || attr_has_llgr_stale(&attr);
 
+    let rpki = labeled_validity(bgp, peers, ident, IpNet::V6(lu.nlri.prefix), &attr);
     // Inbound policy: per-peer route-map / prefix-list (see
     // `route_labelv4_update`). `None` drops the route.
     let decision = {
@@ -10809,7 +10923,7 @@ pub fn route_labelv6_update(
             attr.clone(),
             0,
             0,
-            Validity::default(),
+            rpki,
         )
     };
 
@@ -10826,6 +10940,7 @@ pub fn route_labelv6_update(
         stale,
     );
     rib.from_client = from_client;
+    rib.rpki = rpki;
     bgp.shard.adj_in_add_v6lu(peer_ident, lu.nlri.prefix, &rib);
 
     let dep = super::nht::NhtDep::V6lu(lu.nlri.prefix);
@@ -18386,9 +18501,25 @@ fn route_update_labelv6(
 /// type, which `adj_out` table records reach, their update builder and
 /// out-policy, and which `Mp{Reach,Unreach}Attr` variant they encode.
 trait LabeledAfi {
-    type Prefix: Copy + Ord;
+    type Prefix: Copy + Ord + Prefix + super::rpki::Covering;
     type Nlri;
     const AFI: Afi;
+
+    /// The family's rows of one neighbor's Adj-RIB-In.
+    fn adj_in(
+        adj_in: &mut super::adj_rib::ShardAdjIn,
+    ) -> &mut AdjRibTable<super::adj_rib::In, Self::Prefix>;
+    /// The family's Loc-RIB.
+    fn loc_rib(shard: &mut super::shard::BgpShard) -> &mut LocalRibTable<Self::Prefix>;
+    /// Receive `row` of neighbor `ident`'s Adj-RIB-In again, as the
+    /// UPDATE it came in did.
+    fn receive_again(
+        ident: usize,
+        prefix: Self::Prefix,
+        row: &BgpRib,
+        bgp: &mut BgpTop,
+        peers: &mut PeerMap,
+    );
 
     /// Record `rib` as the outbound path for `prefix` and return the path
     /// it replaced (non-AddPath), so the caller can skip re-sending an
@@ -18421,6 +18552,7 @@ trait LabeledAfi {
         nlri: &Self::Nlri,
         attr: BgpAttr,
         weight: u32,
+        rpki: Validity,
     ) -> Option<PolicyDecision>;
     fn reach(nhop: IpAddr, label: Label, nlri: Self::Nlri) -> MpReachAttr;
     fn unreach(prefix: Self::Prefix, id: u32) -> MpUnreachAttr;
@@ -18431,6 +18563,35 @@ impl LabeledAfi for LabeledV4 {
     type Prefix = Ipv4Net;
     type Nlri = Ipv4Nlri;
     const AFI: Afi = Afi::Ip;
+
+    fn adj_in(
+        adj_in: &mut super::adj_rib::ShardAdjIn,
+    ) -> &mut AdjRibTable<super::adj_rib::In, Ipv4Net> {
+        &mut adj_in.v4lu
+    }
+    fn loc_rib(shard: &mut super::shard::BgpShard) -> &mut LocalRibTable<Ipv4Net> {
+        &mut shard.v4lu
+    }
+    fn receive_again(
+        ident: usize,
+        prefix: Ipv4Net,
+        row: &BgpRib,
+        bgp: &mut BgpTop,
+        peers: &mut PeerMap,
+    ) {
+        // The row holds the MP_REACH next hop, stamped on receipt.
+        let Some(nhop) = row.attr.nexthop.as_ref().and_then(bgp_nexthop_to_ipaddr) else {
+            return;
+        };
+        let lu = Labelv4Nlri {
+            label: row.label.unwrap_or_default(),
+            nlri: Ipv4Nlri {
+                id: row.remote_id,
+                prefix,
+            },
+        };
+        route_labelv4_update(ident, &lu, nhop, &row.attr, bgp, peers, row.stale);
+    }
 
     fn adj_out_record(
         peer: &mut Peer,
@@ -18471,6 +18632,7 @@ impl LabeledAfi for LabeledV4 {
         nlri: &Ipv4Nlri,
         attr: BgpAttr,
         weight: u32,
+        rpki: Validity,
     ) -> Option<PolicyDecision> {
         route_apply_policy_out_at(
             peer,
@@ -18479,7 +18641,7 @@ impl LabeledAfi for LabeledV4 {
             attr,
             weight,
             0,
-            Validity::default(),
+            rpki,
         )
     }
     fn reach(nhop: IpAddr, label: Label, nlri: Ipv4Nlri) -> MpReachAttr {
@@ -18502,6 +18664,35 @@ impl LabeledAfi for LabeledV6 {
     type Prefix = Ipv6Net;
     type Nlri = Ipv6Nlri;
     const AFI: Afi = Afi::Ip6;
+
+    fn adj_in(
+        adj_in: &mut super::adj_rib::ShardAdjIn,
+    ) -> &mut AdjRibTable<super::adj_rib::In, Ipv6Net> {
+        &mut adj_in.v6lu
+    }
+    fn loc_rib(shard: &mut super::shard::BgpShard) -> &mut LocalRibTable<Ipv6Net> {
+        &mut shard.v6lu
+    }
+    fn receive_again(
+        ident: usize,
+        prefix: Ipv6Net,
+        row: &BgpRib,
+        bgp: &mut BgpTop,
+        peers: &mut PeerMap,
+    ) {
+        // The row holds the MP_REACH next hop, stamped on receipt.
+        let Some(nhop) = row.attr.nexthop.as_ref().and_then(bgp_nexthop_to_ipaddr) else {
+            return;
+        };
+        let lu = Labelv6Nlri {
+            label: row.label.unwrap_or_default(),
+            nlri: Ipv6Nlri {
+                id: row.remote_id,
+                prefix,
+            },
+        };
+        route_labelv6_update(ident, &lu, nhop, &row.attr, bgp, peers, row.stale);
+    }
 
     fn adj_out_record(
         peer: &mut Peer,
@@ -18542,6 +18733,7 @@ impl LabeledAfi for LabeledV6 {
         nlri: &Ipv6Nlri,
         attr: BgpAttr,
         weight: u32,
+        rpki: Validity,
     ) -> Option<PolicyDecision> {
         route_apply_policy_out_v6(
             peer,
@@ -18550,7 +18742,7 @@ impl LabeledAfi for LabeledV6 {
             attr,
             weight,
             0,
-            Validity::default(),
+            rpki,
         )
     }
     fn reach(nhop: IpAddr, label: Label, nlri: Ipv6Nlri) -> MpReachAttr {
@@ -18651,7 +18843,7 @@ fn route_advertise_labeled<A: LabeledAfi>(
             {
                 match A::update(peer, &prefix, best, bgp, false) {
                     Some((nlri, attr, nhop, label)) => {
-                        A::apply_policy_out(peer, &nlri, attr, best.weight)
+                        A::apply_policy_out(peer, &nlri, attr, best.weight, best.rpki)
                             .map(|d| (nlri, d.attr, nhop, label, best.clone()))
                     }
                     None => None,
@@ -18731,7 +18923,8 @@ fn route_advertise_labeled<A: LabeledAfi>(
             // Per-AFI Output policy, mirroring the best-path branch so an
             // AddPath candidate is filtered/rewritten the same way (this was
             // previously skipped on the labeled AddPath path).
-            let Some(decision) = A::apply_policy_out(peer, &nlri, attr, cand.weight) else {
+            let Some(decision) = A::apply_policy_out(peer, &nlri, attr, cand.weight, cand.rpki)
+            else {
                 continue;
             };
             // Record first: under AddPath `adj_out_record` hands back the row
@@ -21559,6 +21752,9 @@ impl Bgp {
             None,
             false,
         );
+        // The origin of a route without an AS_PATH is this router's own
+        // AS (RFC 8481 section 4).
+        rib.rpki.origin = self.shard.rpki.state(IpNet::V4(prefix), &attr);
         let (_replaced, selected, next_id) = self.shard.update_v4lu(prefix, rib.clone());
         rib.local_id = next_id;
 
@@ -21656,6 +21852,9 @@ impl Bgp {
             None,
             false,
         );
+        // The origin of a route without an AS_PATH is this router's own
+        // AS (RFC 8481 section 4).
+        rib.rpki.origin = self.shard.rpki.state(IpNet::V6(prefix), &attr);
         let (_replaced, selected, next_id) = self.shard.update_v6lu(prefix, rib.clone());
         rib.local_id = next_id;
 
@@ -22041,6 +22240,9 @@ impl Bgp {
             None,
             false,
         );
+        // The origin of a route without an AS_PATH is this router's own
+        // AS (RFC 8481 section 4).
+        rib.rpki.origin = self.shard.rpki.state(IpNet::V4(prefix), &attr);
         let (_replaced, selected, next_id) = self.shard.update_v4lu(prefix, rib.clone());
         rib.local_id = next_id;
 
@@ -22143,6 +22345,9 @@ impl Bgp {
             None,
             false,
         );
+        // The origin of a route without an AS_PATH is this router's own
+        // AS (RFC 8481 section 4).
+        rib.rpki.origin = self.shard.rpki.state(IpNet::V6(prefix), &attr);
         let (_replaced, selected, next_id) = self.shard.update_v6lu(prefix, rib.clone());
         rib.local_id = next_id;
 
@@ -39922,7 +40127,8 @@ mod labeled_community_suppress_tests {
                 peers.get_by_idx(ap).unwrap(),
                 &lu.nlri,
                 changed.clone(),
-                0
+                0,
+                Validity::default(),
             )
             .unwrap()
             .attr
