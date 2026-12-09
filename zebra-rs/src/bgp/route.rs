@@ -5345,6 +5345,11 @@ pub fn route_ipv4_update_batch(
         let neighbor = peers.get_by_idx(ident).and_then(super::rpki::aspa_neighbor);
         bgp.shard.rpki.aspa(neighbor, attr)
     };
+    // RFC 8097: what the neighbor's community says, kept on the row when
+    // the neighbor has `rpki accept-state-community`.
+    let signalled = peers
+        .get_by_idx(ident)
+        .and_then(|peer| super::rpki::signalled(peer, attr));
     // RFC 8950 §4: the receiver ignores an ENHE route's v4 NEXT_HOP, so
     // NHT never tracks it (on an unnumbered link it is the sender's
     // router-id, unreachable) — the same rule as `route_ipv4_update_decided`.
@@ -5385,6 +5390,7 @@ pub fn route_ipv4_update_batch(
                     nexthop_reachable: reachable,
                     compute_policy: true,
                     aspa,
+                    signalled,
                 }),
             );
         }
@@ -5419,6 +5425,7 @@ pub fn route_ipv4_update_batch(
             decision: None,
             compute_policy: true,
             aspa,
+            signalled,
         });
         let deltas = bgp.shard.handle(msg);
         for delta in deltas {
@@ -5649,6 +5656,7 @@ fn route_ipv4_update_decided(
             compute_policy: true,
             // This entry is VPNv4's (`route_ipv4_update`).
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         });
         pool.dispatch(pool.shard_of(std::net::IpAddr::V4(nlri.prefix.addr())), msg);
         return Vec::new();
@@ -5690,6 +5698,7 @@ fn route_ipv4_update_decided(
         decision,
         compute_policy: false,
         aspa: crate::rpki::AspaState::Unverified,
+        signalled: None,
     });
     let deltas = bgp.shard.handle(msg);
 
@@ -9797,6 +9806,9 @@ pub(super) fn route_rpki_apply_v4(
                     .shard
                     .rpki
                     .aspa(super::rpki::aspa_neighbor(peer), &row.attr);
+                // What the row was given on receipt stays: the community
+                // and the setting it was read under are not this walk's.
+                let signalled = row.rpki.signalled;
                 let nexthop_reachable = row.enhe_egress.is_some()
                     || nht_track_received_attr(bgp, &row.attr, super::nht::NhtDep::V4(nlri.prefix));
                 let msg = ShardMsg::RpkiReplayV4 {
@@ -9818,6 +9830,7 @@ pub(super) fn route_rpki_apply_v4(
                         decision: None,
                         compute_policy: true,
                         aspa,
+                        signalled,
                     },
                 };
                 match shards {
@@ -10245,9 +10258,18 @@ pub fn route_ipv6_update(
     // records, when the neighbor is one whose routes are verified.
     let rpki = if rd.is_none() {
         let neighbor = peers.get_by_idx(ident).and_then(super::rpki::aspa_neighbor);
+        let signalled = peers
+            .get_by_idx(ident)
+            .and_then(|peer| super::rpki::signalled(peer, attr));
         Validity {
-            origin: bgp.shard.rpki.state(IpNet::V6(nlri.prefix), attr),
+            origin: super::rpki::received_origin(
+                &bgp.shard.rpki,
+                IpNet::V6(nlri.prefix),
+                attr,
+                signalled,
+            ),
             aspa: bgp.shard.rpki.aspa(neighbor, attr),
+            signalled,
         }
     } else {
         Validity::default()
@@ -15686,7 +15708,9 @@ pub fn route_from_peer(
     if let Some(peer) = peers.get_by_idx(peer_id)
         && let Some(attr) = packet.bgp_attr.as_mut()
     {
-        let discarded = origin_validation_state_ingress(peer.is_ebgp(), attr);
+        // `rpki accept-state-community` takes it from an eBGP neighbor too.
+        let drop = peer.is_ebgp() && !peer.config.rpki_accept_state_community;
+        let discarded = origin_validation_state_ingress(drop, attr);
         if !discarded.is_empty() {
             tracing::warn!(
                 peer = %peer.display_name(),
@@ -29250,7 +29274,11 @@ mod policy_apply_tests {
                 BgpAttr::new(),
                 0,
                 0,
-                Validity { origin, aspa },
+                Validity {
+                    origin,
+                    aspa,
+                    signalled: None,
+                },
                 std::net::Ipv4Addr::UNSPECIFIED,
             )
             .is_some()

@@ -157,3 +157,147 @@ fn the_receive_rule() {
     assert!(origin_validation_state_ingress(true, &mut attr).is_empty());
     assert_eq!(attr.ecom, Some(ExtCommunity::from([rt()])));
 }
+
+/// `rpki accept-state-community` on a neighbor.
+fn accept(peer: &mut Peer) {
+    peer.config.rpki_accept_state_community = true;
+}
+
+/// On a router without VRPs, a route from a neighbor with `rpki
+/// accept-state-community` has the state its community says, and
+/// not-found without one; a route from another neighbor is not-found
+/// whatever its community says. An inbound `match rpki` reads it, and
+/// the state is shown.
+#[tokio::test]
+async fn an_accepting_neighbors_route_has_the_state_its_community_says() {
+    use crate::bgp::show::BgpShowView;
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        let b = lab.peer("10.0.0.3", 65000, |_| {});
+        assert!(!lab.bgp.rpki_shown(), "N={n}");
+        let a = lab.peer(NH4, 65000, accept);
+        assert!(lab.bgp.rpki_shown(), "N={n}");
+        for (prefix, nh, nh_b) in [(P4, NH4, "10.0.0.3"), (P6, NH6, "2001:db8:ffff::3")] {
+            lab.announce_with(a, prefix, "", nh, with(&[ovs(2)]));
+            lab.announce_with(b, prefix, "", nh_b, with(&[ovs(2)]));
+            lab.settle().await;
+            assert_eq!(lab.state(prefix, a), Some(Invalid), "{prefix} at N={n}");
+            assert_eq!(lab.state(prefix, b), Some(NotFound), "{prefix} at N={n}");
+        }
+        lab.announce_with(a, "192.0.2.128/25", "", NH4, with(&[ovs(0)]));
+        lab.announce_with(a, "198.51.100.0/24", "", NH4, |_| {});
+        lab.settle().await;
+        assert_eq!(lab.state("192.0.2.128/25", a), Some(Valid), "N={n}");
+        assert_eq!(lab.state("198.51.100.0/24", a), Some(NotFound), "N={n}");
+    }
+}
+
+/// An inbound `match rpki invalid` deny turns away the route its
+/// community says is invalid.
+#[tokio::test]
+async fn an_inbound_policy_reads_the_state_the_community_says() {
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        let a = lab.peer(NH4, 65000, |peer| {
+            accept(peer);
+            bind(peer, V4U, InOut::Input, deny(Invalid));
+            bind(peer, V6U, InOut::Input, deny(Invalid));
+        });
+        for (prefix, nh) in [(P4, NH4), (P6, NH6)] {
+            lab.announce_with(a, prefix, "", nh, with(&[ovs(2)]));
+            lab.settle().await;
+            lab.resolve(nh, true).await;
+            assert_eq!(lab.best_state(prefix), None, "{prefix} at N={n}");
+        }
+        lab.announce_with(a, "192.0.2.128/25", "", NH4, with(&[ovs(1)]));
+        lab.settle().await;
+        assert_eq!(lab.best_state("192.0.2.128/25"), Some(NotFound), "N={n}");
+    }
+}
+
+/// A router with VRPs validates the route itself: the community is not
+/// read. When the VRPs go, the community's state is the route's again.
+#[tokio::test]
+async fn the_routers_own_vrps_win_over_the_community() {
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        let a = lab.peer(NH4, 65000, accept);
+        for (prefix, nh) in [(P4, NH4), (P6, NH6)] {
+            lab.announce_with(a, prefix, "", nh, with(&[ovs(2)]));
+            lab.settle().await;
+        }
+        // The origin of an iBGP route with an empty path is this AS.
+        lab.vrps(&[("192.0.2.0/24", 24, 65000), ("2001:db8:1::/48", 48, 65000)])
+            .await;
+        for prefix in [P4, P6] {
+            assert_eq!(lab.state(prefix, a), Some(Valid), "{prefix} at N={n}");
+        }
+        lab.vrps(&[]).await;
+        for prefix in [P4, P6] {
+            assert_eq!(lab.state(prefix, a), Some(Invalid), "{prefix} at N={n}");
+        }
+    }
+}
+
+/// From an eBGP neighbor with the setting the community is kept, and its
+/// state is the route's.
+#[tokio::test]
+async fn an_accepting_ebgp_neighbors_community_is_kept_and_read() {
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        let a = lab.peer(NH4, 65002, accept);
+        for (prefix, nh) in [(P4, NH4), (P6, NH6)] {
+            lab.announce_with(a, prefix, "65002", nh, with(&[ovs(0), ovs(2), rt()]));
+            lab.settle().await;
+            assert_eq!(
+                stored(&lab, prefix, a).await,
+                ["rt:65000:1", "rpki-state:invalid"],
+                "{prefix} at N={n}"
+            );
+            assert_eq!(lab.state(prefix, a), Some(Invalid), "{prefix} at N={n}");
+        }
+    }
+}
+
+/// The setting is read as a route is received: a route the neighbor
+/// sends again after it changed — as a Route Refresh asks it to — takes
+/// the state under the new setting.
+#[tokio::test]
+async fn a_route_sent_again_after_the_setting_changes_follows_it() {
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        let a = lab.peer(NH4, 65000, |_| {});
+        let send = |lab: &mut Lab| {
+            for (prefix, nh) in [(P4, NH4), (P6, NH6)] {
+                lab.announce_with(a, prefix, "", nh, with(&[ovs(2)]));
+            }
+        };
+        send(&mut lab);
+        lab.settle().await;
+        for prefix in [P4, P6] {
+            assert_eq!(lab.state(prefix, a), Some(NotFound), "{prefix} at N={n}");
+        }
+        lab.bgp
+            .peers
+            .get_mut_by_idx(a)
+            .unwrap()
+            .config
+            .rpki_accept_state_community = true;
+        send(&mut lab);
+        lab.settle().await;
+        for prefix in [P4, P6] {
+            assert_eq!(lab.state(prefix, a), Some(Invalid), "{prefix} at N={n}");
+        }
+        lab.bgp
+            .peers
+            .get_mut_by_idx(a)
+            .unwrap()
+            .config
+            .rpki_accept_state_community = false;
+        send(&mut lab);
+        lab.settle().await;
+        for prefix in [P4, P6] {
+            assert_eq!(lab.state(prefix, a), Some(NotFound), "{prefix} at N={n}");
+        }
+    }
+}

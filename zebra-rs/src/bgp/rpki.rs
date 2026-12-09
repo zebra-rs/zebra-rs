@@ -212,7 +212,7 @@ pub fn revalidate<P: Covering>(
     let mut changed = Vec::new();
     let mut look = |prefix: &P, rows: &mut Vec<BgpRib>| {
         for row in rows.iter_mut() {
-            let state = view.state(prefix.net(), &row.attr);
+            let state = received_origin(view, prefix.net(), &row.attr, row.rpki.signalled);
             if state != row.rpki.origin {
                 row.rpki.origin = state;
                 changed.push((*prefix, row.clone()));
@@ -238,6 +238,56 @@ pub fn revalidate<P: Covering>(
         }
     }
     changed
+}
+
+/// RFC 8097 §2: the state the origin validation state community of
+/// `attr` says — the one instance the receive rule left
+/// (`route::origin_validation_state_ingress`).
+pub fn signalled_state(attr: &BgpAttr) -> Option<RpkiState> {
+    attr.ecom
+        .as_ref()?
+        .0
+        .iter()
+        .filter_map(|v| v.as_origin_validation_state())
+        .filter_map(|state| match state {
+            0 => Some(RpkiState::Valid),
+            1 => Some(RpkiState::NotFound),
+            2 => Some(RpkiState::Invalid),
+            _ => None,
+        })
+        .max_by_key(|state| match state {
+            RpkiState::Valid => 0,
+            RpkiState::NotFound => 1,
+            RpkiState::Invalid => 2,
+        })
+}
+
+/// What a route `peer` sent said of its state, to keep on its row: the
+/// state of its RFC 8097 community when the neighbor has `rpki
+/// accept-state-community`, nothing otherwise.
+pub fn signalled(peer: &Peer, attr: &BgpAttr) -> Option<RpkiState> {
+    if peer.config.rpki_accept_state_community {
+        signalled_state(attr)
+    } else {
+        None
+    }
+}
+
+/// The origin validation state of a received route: from this router's
+/// VRPs while it has any (RFC 6811); otherwise the state its neighbor
+/// said (`signalled`, RFC 8097 §2: "in the absence of validation state
+/// set based on local data"), or not-found.
+pub fn received_origin(
+    view: &RpkiView,
+    prefix: IpNet,
+    attr: &BgpAttr,
+    signalled: Option<RpkiState>,
+) -> RpkiState {
+    if view.active() {
+        view.state(prefix, attr)
+    } else {
+        signalled.unwrap_or(RpkiState::NotFound)
+    }
 }
 
 /// Whether this router originated `row` itself: a `network` or a
@@ -1061,6 +1111,7 @@ mod tests {
         let stored = Validity {
             origin: RpkiState::Invalid,
             aspa: AspaState::Invalid,
+            signalled: None,
         };
         let changing = super::super::route::EgressAs {
             is_ebgp: true,
@@ -1298,5 +1349,31 @@ mod tests {
                 assert_eq!(row.rpki.origin, RpkiState::Invalid);
             }
         }
+    }
+
+    /// RFC 8097 §2: the community's state, the greatest of several; a
+    /// value the RFC does not define is not a state, and nothing is
+    /// said without the community.
+    #[test]
+    fn signalled_state_reads_the_community() {
+        use bgp_packet::ExtCommunityValue;
+        let attr = |values: &[u8]| BgpAttr {
+            ecom: Some(
+                values
+                    .iter()
+                    .map(|v| ExtCommunityValue::origin_validation_state(*v))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        assert_eq!(signalled_state(&BgpAttr::default()), None);
+        assert_eq!(signalled_state(&attr(&[])), None);
+        assert_eq!(signalled_state(&attr(&[0])), Some(RpkiState::Valid));
+        assert_eq!(signalled_state(&attr(&[1])), Some(RpkiState::NotFound));
+        assert_eq!(signalled_state(&attr(&[2])), Some(RpkiState::Invalid));
+        assert_eq!(signalled_state(&attr(&[2, 0, 1])), Some(RpkiState::Invalid));
+        assert_eq!(signalled_state(&attr(&[0, 1])), Some(RpkiState::NotFound));
+        assert_eq!(signalled_state(&attr(&[7])), None);
+        assert_eq!(signalled_state(&attr(&[2, 7])), Some(RpkiState::Invalid));
     }
 }

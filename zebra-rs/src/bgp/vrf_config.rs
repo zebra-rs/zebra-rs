@@ -1134,6 +1134,22 @@ pub fn config_vrf_neighbor_route_server_client(
     Some(())
 }
 
+/// `set router bgp vrf <NAME> neighbor <addr> rpki
+/// accept-state-community` (RFC 8097 §2). Staged verbatim; resolved and
+/// applied at materialization like the other inheritable knobs.
+pub fn config_vrf_neighbor_rpki_accept_state_community(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    let vrf = args.string()?;
+    let addr = args.addr()?;
+    let cfg = vrf_entry(bgp, vrf, op)?;
+    let nbr = neighbor_entry(cfg, addr, op)?;
+    nbr.config.knobs_explicit.rpki_accept_state_community = op.is_set().then_some(true);
+    Some(())
+}
+
 /// `set router bgp vrf <NAME> neighbor <addr> otc-local-role <role>` —
 /// RFC 9234 list node (zebra-bgp-vrf.yang mirrors zebra-bgp-otc.yang).
 /// Staged verbatim; resolved and applied at materialization like the

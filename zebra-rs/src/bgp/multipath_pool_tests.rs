@@ -167,6 +167,7 @@ fn announce(bgp: &Bgp, source: usize, typ: BgpRibType, as_path: &str, prefixes: 
                 decision: None,
                 compute_policy: true,
                 aspa: crate::rpki::AspaState::Unverified,
+                signalled: None,
             }),
         );
     }

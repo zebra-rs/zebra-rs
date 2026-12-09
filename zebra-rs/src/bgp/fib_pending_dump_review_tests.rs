@@ -256,6 +256,7 @@ fn learn_in_pool(bgp: &Bgp) {
             decision: None,
             compute_policy: true,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         }),
     );
 }

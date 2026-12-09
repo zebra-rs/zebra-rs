@@ -395,6 +395,10 @@ pub struct ShardUpdateV4 {
     /// neighbor is; the shard stores it on the row beside the origin
     /// validation state it finds itself. Unverified for VPNv4.
     pub aspa: crate::rpki::AspaState,
+    /// What the neighbor's RFC 8097 community said, when it has `rpki
+    /// accept-state-community` (`bgp::rpki::signalled`). Main's to give
+    /// for the same reason.
+    pub signalled: Option<crate::rpki::RpkiState>,
 }
 
 /// Payload of [`ShardMsg::RouteBatchV4`]: the IPv4-unicast NLRIs from one
@@ -416,6 +420,8 @@ pub struct ShardRouteBatchV4 {
     pub compute_policy: bool,
     /// See [`ShardUpdateV4::aspa`]: one outcome for the UPDATE.
     pub aspa: crate::rpki::AspaState,
+    /// See [`ShardUpdateV4::signalled`].
+    pub signalled: Option<crate::rpki::RpkiState>,
 }
 
 /// Payload of [`ShardMsg::UpdateV6`]. Mirrors [`ShardUpdateV4`]: `attr`
@@ -683,6 +689,7 @@ mod tests {
             }),
             compute_policy: false,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         });
         match msg {
             ShardMsg::UpdateV4(u) => {

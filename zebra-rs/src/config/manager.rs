@@ -5667,6 +5667,43 @@ mod yang_load_tests {
         }
     }
 
+    /// RFC 8097 `rpki accept-state-community`
+    /// (zebra-bgp-rpki-state-community.yang) must parse as a settable
+    /// path on the global neighbor, the neighbor-group and
+    /// the VRF neighbor. Pinned because the module only reaches the
+    /// schema through config.yang's import list and the group / VRF
+    /// imports.
+    #[test]
+    fn bgp_neighbor_rpki_accept_state_community_paths_parse() {
+        use crate::config::ExecCode;
+        use crate::config::parse::{State, parse};
+        use libyang::to_entry;
+
+        let mut yang = YangStore::new();
+        yang.add_path(concat!(env!("CARGO_MANIFEST_DIR"), "/yang"));
+        yang.read_with_resolve("configure")
+            .unwrap_or_else(|e| panic!("configure failed to load: {e:#}"));
+        yang.identity_resolve();
+        let module = yang.find_module("configure").unwrap();
+        let entry = to_entry(&yang, module);
+
+        for cmd in [
+            "set router bgp neighbor 192.168.1.3 rpki accept-state-community",
+            "set router bgp neighbor-group G rpki accept-state-community",
+            "set router bgp vrf RED neighbor 192.168.1.3 rpki accept-state-community",
+        ] {
+            let (code, _comps, _state) = parse(cmd, entry.clone(), None, State::new());
+            assert_eq!(code, ExecCode::Success, "should parse: {cmd}");
+        }
+        let (code, _comps, _state) = parse(
+            "set router bgp neighbor 192.168.1.3 rpki refuse-state-community",
+            entry.clone(),
+            None,
+            State::new(),
+        );
+        assert_ne!(code, ExecCode::Success, "an unknown leaf must not parse");
+    }
+
     /// RFC 9234 `otc-local-role` (zebra-bgp-otc.yang): the list keyed by
     /// an enumeration and its `strict` empty leaf must parse as settable
     /// paths on the global neighbor, the neighbor-group and the VRF

@@ -36,6 +36,10 @@ module zebra-bgp-neighbor-group {
     prefix zbao;
   }
 
+  import zebra-bgp-rpki-state-community {
+    prefix zbrsc;
+  }
+
   import zebra-bgp-remove-private-as {
     prefix zbrpa;
   }
@@ -171,6 +175,7 @@ module zebra-bgp-neighbor-group {
       uses zbef:bgp-neighbor-enforce-first-as-extension;
       uses zbotc:bgp-neighbor-otc-local-role-extension;
       uses zbrs:bgp-neighbor-route-server-client-extension;
+      uses zbrsc:bgp-neighbor-rpki-state-community-extension;
       /* TCP-AO for members, and — via a listen-range binding — for
          the whole range: a dynamic peer is materialized only after
          its SYN is accepted, so the MKT must already be on the

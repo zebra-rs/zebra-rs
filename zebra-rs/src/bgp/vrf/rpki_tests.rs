@@ -169,12 +169,25 @@ impl Vrf {
     /// UPDATE through `route_from_peer()`, as the neighbor's FSM runs it
     /// in a VRF's task.
     fn announce(&mut self, from: usize, prefix: &str, path: &str, nh: &str) {
+        self.announce_with(from, prefix, path, nh, |_| {});
+    }
+
+    /// [`Self::announce`], with `edit` applied to the attributes first.
+    fn announce_with(
+        &mut self,
+        from: usize,
+        prefix: &str,
+        path: &str,
+        nh: &str,
+        edit: impl FnOnce(&mut BgpAttr),
+    ) {
         let mut packet = UpdatePacket::new();
         let mut attr = BgpAttr {
             origin: Some(Origin::Igp),
             aspath: Some(As4Path::from_str(path).unwrap()),
             ..Default::default()
         };
+        edit(&mut attr);
         match prefix.parse::<IpNet>().unwrap() {
             IpNet::V4(prefix) => {
                 attr.nexthop = Some(BgpNexthop::Ipv4(nh.parse().unwrap()));
@@ -904,3 +917,42 @@ async fn a_running_vrf_task_follows_the_vrps_and_shows_the_states() {
 // lab.
 #[path = "aspa_tests.rs"]
 mod aspa;
+
+/// A VRF neighbor with `rpki accept-state-community`: in a VRF without
+/// VRPs its routes have the state their community says; in a VRF with
+/// VRPs the VRF validates them itself.
+#[tokio::test]
+async fn a_vrf_neighbor_accepting_the_state_community() {
+    let invalid = |attr: &mut BgpAttr| {
+        attr.ecom = Some(
+            [bgp_packet::ExtCommunityValue::origin_validation_state(2)]
+                .into_iter()
+                .collect(),
+        );
+    };
+    let accept = |peer: &mut Peer| peer.config.rpki_accept_state_community = true;
+
+    let mut blue = Vrf::unattached("blue");
+    let ce = blue.peer(NH4, 65002, accept);
+    let other = blue.peer("10.0.0.3", 65003, |_| {});
+    for (prefix, nh) in [(P4, NH4), (P6, NH6)] {
+        blue.announce_with(ce, prefix, "65002 65001", nh, invalid);
+        assert_eq!(blue.state(prefix, ce), Some(Invalid), "{prefix}");
+        assert_eq!(blue.received(prefix, ce), Some(Invalid), "{prefix}");
+    }
+    blue.announce_with(other, "198.51.100.0/24", "65003 65001", "10.0.0.3", invalid);
+    assert_eq!(blue.state("198.51.100.0/24", other), Some(NotFound));
+
+    let mut rpki = Rpki::for_test();
+    let mut red = Vrf::new("red", &mut rpki);
+    let ce = red.peer(NH4, 65002, accept);
+    vrps(
+        &mut rpki,
+        &[("192.0.2.0/24", 24, 65001), ("2001:db8:1::/48", 48, 65001)],
+        &mut [&mut red],
+    );
+    for (prefix, nh) in [(P4, NH4), (P6, NH6)] {
+        red.announce_with(ce, prefix, "65002 65001", nh, invalid);
+        assert_eq!(red.state(prefix, ce), Some(Valid), "{prefix}");
+    }
+}

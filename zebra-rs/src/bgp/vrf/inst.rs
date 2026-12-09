@@ -4910,6 +4910,46 @@ mod tests {
         );
     }
 
+    /// A VRF neighbor's `rpki accept-state-community`, and its group's,
+    /// reach the peer the task makes.
+    #[tokio::test]
+    async fn a_vrf_neighbor_gets_rpki_accept_state_community() {
+        let (mut vrf, _inbox) = vrf_for_going("vrf-rsc");
+        let groups = {
+            let mut groups = std::collections::BTreeMap::new();
+            let mut group = crate::bgp::neighbor_group::NeighborGroup::default();
+            group.knobs.rpki_accept_state_community = Some(true);
+            groups.insert("G".to_string(), group);
+            groups
+        };
+        let cases = [
+            ("192.0.2.1", Some(true), None, true),
+            ("192.0.2.2", None, None, false),
+            ("192.0.2.3", None, Some("G"), true),
+        ];
+        for (addr, own, group, want) in cases {
+            let addr: std::net::IpAddr = addr.parse().unwrap();
+            let mut neighbor = crate::bgp::vrf_config::BgpVrfNeighborConfig {
+                remote_as: Some(65001),
+                ..Default::default()
+            };
+            neighbor.config.knobs_explicit.rpki_accept_state_community = own;
+            neighbor.config.neighbor_group = group.map(str::to_string);
+            let (remote_as, config, knobs) =
+                super::super::spawn::resolve_vrf_peer_config(&addr, &neighbor, &groups)
+                    .expect("neighbor with remote-as resolves");
+            vrf.process_global_msg(BgpVrfMsg::AddPeer {
+                addr,
+                remote_as,
+                config: Box::new(config),
+                knobs: Box::new(knobs),
+                policy_refs: std::collections::BTreeMap::new(),
+            });
+            let peer = vrf.peers.get(&addr).expect("peer added");
+            assert_eq!(peer.config.rpki_accept_state_community, want, "{addr}");
+        }
+    }
+
     /// A task for the tests of a VRF about to be deleted.
     fn vrf_for_going(name: &str) -> (BgpVrf, BgpVrfInbox) {
         let (global_tx, global_rx) = unbounded_channel::<BgpGlobalMsg>();
@@ -7218,6 +7258,7 @@ mod tests {
             decision: None,
             compute_policy: false,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         }));
         assert_eq!(
             vrf.shard.adj_in(peer_idx).unwrap().v4.0.len(),
@@ -7343,6 +7384,7 @@ mod tests {
             decision: None,
             compute_policy: false,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         }));
 
         // Resolve the inbound set to PERMIT so the route lands in Loc-RIB

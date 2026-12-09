@@ -4142,8 +4142,13 @@ impl Bgp {
             return format!("% No such neighbor: {}", addr);
         };
         let table = self.gather_adj_in_v4(ident).await;
-        super::show::show_adj_rib_routes(&table, self.router_id, json, self.shard.rpki.active())
-            .unwrap_or_else(|e| format!("Error formatting output: {}", e))
+        super::show::show_adj_rib_routes(
+            &table,
+            self.router_id,
+            json,
+            super::show::BgpShowView::rpki_shown(self),
+        )
+        .unwrap_or_else(|e| format!("Error formatting output: {}", e))
     }
 
     /// Scatter a `DumpAdjInV4` to every pool shard and merge the per-shard

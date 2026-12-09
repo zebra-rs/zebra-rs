@@ -713,6 +713,11 @@ pub struct PeerConfig {
     /// that have transited its own AS. Ignored for iBGP peers (which do
     /// not prepend). Default `false`.
     pub as_override: bool,
+    /// `rpki accept-state-community`: take the state of a route this
+    /// neighbor sends from its RFC 8097 community while this router has
+    /// no VRPs of its own, and keep the community from an eBGP neighbor
+    /// rather than drop it. Default `false`.
+    pub rpki_accept_state_community: bool,
     /// Per-neighbor `remove-private-as` (zebra-bgp-remove-private-as.yang).
     /// `None` leaves the AS_PATH untouched; `Some` strips (or, with
     /// `replace_as`, rewrites) private ASNs from every outbound eBGP
@@ -946,6 +951,7 @@ impl Default for PeerConfig {
             max_prefix: BTreeMap::new(),
             max_prefix_explicit: BTreeMap::new(),
             as_override: false,
+            rpki_accept_state_community: false,
             remove_private_as: None,
             enforce_first_as: false,
             otc_local_role: None,
