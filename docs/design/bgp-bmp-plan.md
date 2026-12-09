@@ -1014,11 +1014,11 @@ one owner that is the BGP task:
   router holds such routes back. `Bgp::enhe_catch_up_v4` sends the
   neighbor its table again when the next hop comes or changes, and
   notes the whole table for the station (`AdjRibTable::note_all`).
-* **Withheld**: the IPv4 unicast view under either opt-in egress model
-  (`adj_rib_out::held_here`): no route, no End-of-RIB, and a line in
-  `show bgp bmp`. In 6a the flag under a family other than IPv4 and
-  IPv6 unicast was not staged, and logged; since 6b it is taken under
-  every family.
+* **Withheld** in 6a: the IPv4 unicast view under either opt-in egress
+  model (`adj_rib_out::held_here`): no route, no End-of-RIB, and a line
+  in `show bgp bmp`. Reported since 6c, by the egress task. In 6a the
+  flag under a family other than IPv4 and IPv6 unicast was not staged,
+  and logged; since 6b it is taken under every family.
 * **Not as the RFC has it, and known**: a row is written when the route
   is *queued* for the neighbor, up to the MRAI before its UPDATE leaves
   (and the IPv4 dump of a new session at shards > 1 writes its rows
@@ -1081,6 +1081,64 @@ read the way 6a reads the two unicast ones.
   policy that rewrites route targets could make the VNI reported
   differ from the one sent; route target membership and SR Policy are
   not reported (§9).
+
+*As built* (phase 6c) — **an egress task reports the table it holds**
+(`bmp/egress.rs`), in the shape of phase 4b: the owner says what
+changed, and the BGP task (or a VRF's) does the reporting.
+
+* **Who is followed.** `Peer::bmp_sent` (`SentFollow`: the epoch of
+  the Peer Up and whether a target is shown IPv4 `adj-rib-out-post`)
+  is set by `Bmp::follow_sent` at the session's Peer Up, after a
+  change of targets (`watch_sent`) and dropped at Peer Down. It rides
+  in every `SyncCtx` (`bmp_sent: Option<SentTap>`, with the instance's
+  queue), so the `AddMember` / `Refresh` deltas carry it, and goes on
+  its own as `BmpTap { all }`. The per-group engine keeps one per
+  member in the member's ctx.
+* **The changes.** Each write of the task's table is bracketed by
+  `SentLog::before` / `after`, which compare what the prefix says (id,
+  source member, interned attr) and note the paths that differ, with
+  the member the path came from *before*. `SentLog::report` resolves
+  the notes against the table as it is then, per member that is
+  shown: told a path it holds now when it changed or the member did
+  not hold it before (it was that member's own), told the withdrawal
+  of one it held and no longer does. Split horizon is the filter
+  `row.ident != member`, the engine's own fan-time rule. A member that
+  joins a group, a session that begins (`BmpTap { all: true }`), and
+  `enhe_catch_up_v4` (`sent_again_v4`) walk the whole table for that
+  member, a report at a time (`REPORT_MAX` = 256 paths).
+* **Back-pressure.** The task sends on the instance's bounded queue
+  with `reserve_owned`, polled in its `select!` *after* the deltas
+  (`biased`): it never blocks its egress on BMP, and what it says is
+  read from the table when it is sent, so a late report is current.
+* **The dump.** `DumpJob::Sent` for IPv4 when `egress::holder` finds
+  the neighbor's group task or PET: `BmpDump { after, max = room }`;
+  the job is `asked` until `SentNote::Chunk` comes back
+  (`Bmp::sent_chunk` → `dump_sent`). The question is queued with the
+  changes and answered first, so no change read earlier arrives after
+  a chunk read later. A question dropped unanswered (`SentAnswer`'s
+  `Drop`: the task went away) answers `None`; the dump un-asks and the
+  next tick asks whoever holds the table then, or reads it empty.
+* **The counts.** `SentCount` (a mutex the task writes, the BGP task
+  reads): the paths of the table and, per source member, its own;
+  a member is sent `total − own`. Counted while any member has a tap,
+  rebuilt from the table when counting starts. `stats::sent(peer,
+  egress::count(..))`: `Some(None)` — a task holds it and has not
+  counted yet — leaves IPv4 and the total out of that report.
+* **Stale notes.** Every `SentV4` carries the epoch it was made under;
+  `Bmp::sent_changes` drops one whose epoch is not the neighbor's Peer
+  Up now.
+* **`held_here` stays** for one thing: the BGP task's own `adj_out.v4`
+  is a stale shadow under those models and is never watched. The
+  dump, the counts and the tap key on `egress::holder`, not on the
+  process-wide switch, so the unit tests reach the code.
+* **Known, and left**: a neighbor that moves to another update group
+  is told the new group's table (`AddMember` of a new member walks it),
+  but a route the old group sent it and the new one does not hold is
+  not withdrawn at the station — what the regroup itself sends the
+  neighbor was not checked; the per-peer engine is fanned only the
+  plain (non-ADD-PATH) peers, so a PET of an ADD-PATH neighbor holds
+  and reports what it is given; reports can trail the UPDATE by the
+  time the instance's queue is full.
 
 *As built* (phase 3) — **the Loc-RIB tap is the table mutation**, the
 alternative above, not the advertise fan-out:
@@ -1459,10 +1517,10 @@ sent**, with the code of phase 6a (§3.8) and nothing of its own:
   its neighbors there, what they were sent while it did not report
   included; one that stops takes them away with the reason-5 Peer
   Downs, and its tables stop noting (`watch_sent` with no target).
-* **The egress tasks.** `adj_rib_out::held_here` is the same check for
-  a VRF: the shared advertise code gives IPv4 unicast to the per-peer
-  or per-group task on the process-wide switch, whichever task calls
-  it. Not run in a VRF.
+* **The egress tasks.** The shared advertise code gives IPv4 unicast to
+  the per-peer or per-group task on the process-wide switch, whichever
+  task calls it; since 6c the task reports to the instance whose queue
+  is in its tap, a VRF's as well. Not run in a VRF.
 * **RFC 8950 in a VRF.** The next hop is read from
   `Peer::enhe_next_hop`, as the encoder reads it. A VRF's task has no
   catch-up of its own when that changes (`enhe_catch_up_v4` is the BGP
@@ -1489,7 +1547,7 @@ Sent every `stats-interval` per monitored peer, only the types zebra-rs has.
 | 0 — prefixes rejected by inbound policy | **not counted** (below) |
 | 1, 2, 13 — duplicate advertisements / withdraws / updates | not counted; low value, skip unless asked |
 | 6 — loops in a confederation | not counted: confederations are not implemented |
-| 15, 17 — routes in Adj-RIB-Out post-policy (total, per AFI/SAFI) | *phase 6a*: the size of `peer.adj_out.v4` / `.v6` (`stats::sent`); since *6d* for a VRF's neighbors too; since *6b* of every family's table. 17 for each family the session carries and the BGP task holds; 15 only when the session carries no family that is not counted — which since 6b is IPv4 unicast under an egress task alone: a sum of a part is not sent as the total |
+| 15, 17 — routes in Adj-RIB-Out post-policy (total, per AFI/SAFI) | *phase 6a*: the size of `peer.adj_out.v4` / `.v6` (`stats::sent`); since *6d* for a VRF's neighbors too; since *6b* of every family's table. 17 for each family the session carries and the BGP task holds; 15 only when the session carries no family that is not counted — which since 6b is IPv4 unicast under an egress task alone: a sum of a part is not sent as the total. Since *6c* the egress task counts IPv4 unicast (`egress::SentCount`); only a report made before it has counted leaves IPv4 and 15 out |
 | 14, 16 — Adj-RIB-Out pre-policy | not kept (§9) |
 
 * **The counters are on the peer, not in BMP** (`Peer::update_faults`,
@@ -1692,7 +1750,7 @@ earlier one is reviewed — its shape may change the next.
 | — | A neighbor's Adj-RIB-Out holds one path for a prefix — **done** | the fix phase 6 stands on: without ADD-PATH a best path that moved to another candidate left a second row (§3.8) | — |
 | 6a | Adj-RIB-Out (RFC 8671), post-policy, IPv4 + IPv6 unicast — **done** | the `adj-rib-out-post` leaf; the O flag; the journal in the table, the dump behind the Adj-RIBs-In, the changes once per turn; path identifiers by the send direction; the RFC 8950 next hop of the session; statistics 15 and 17; default instance and default egress model, the IPv4 view withheld and said so under the two task models (§3.8, §3.10) | 5 |
 | 6b | Adj-RIB-Out, the other families — **done** | labeled unicast, VPN, EVPN, MUP, Flow Specification and BGP-LS: one generic table with 6a's journal, `SentByRd` for the tables that are one per distinguisher, the VPN label from the sender's own rule (the row does not hold it), the next hop kept on MUP and Link-State rows. Statistic 15 is the total for every session (§3.8) | 6a |
-| 6c | Adj-RIB-Out, the two egress task models | the per-peer task's table and the per-group engine's, where split horizon is applied at fan time | 6a |
+| 6c | Adj-RIB-Out, the two egress task models — **done** | the per-peer task's table and the per-group engine's, where split horizon is applied at fan time: the task notes, resolves per member and sends on the instance's queue (`bmp/egress.rs`), answers the dump and counts | 6a |
 | 6d | Adj-RIB-Out, VRF instances — **done** | a VRF's neighbors, from the VRF's task: the three checks that kept 6a to the default instance lifted, and the VRF's task calling `watch_sent`, `adj_rib_out_upkeep` and `stats::sent` (§3.9) | 6a |
 
 Phase 4 may split in two (one shard, then the pool gather) if the gather
@@ -2031,11 +2089,19 @@ ASes (the router's own label behind its own address), a neighbor that
 is sent path identifiers in one of these families, and an outbound
 policy on them — the unit tests have the first two.
 `bgp_bmp_adj_rib_out_peer_task.feature` has the router with `sharding
-peer-sharding`: IPv6 is reported, IPv4 is not and is said so, and the
-report has statistic 17 for IPv6 and no statistic 15. Not run live:
-an `interface-neighbor` (the RFC 8950 next hop and the table sent
-again when it changes), which the unit tests have, and the per-group
-egress task. The path identifiers a neighbor is sent are read by the
+peer-sharding`: since 6c both families are reported — the IPv4 dump
+asked of the neighbor's task, a route given to it and one it withdraws,
+the session that comes back (the new task's table told as it fills,
+no End-of-RIB), a station that restarts — with statistics 15 and 17.
+`bgp_bmp_adj_rib_out_group_task.feature` starts the router with the
+per-group egress task and two neighbors in one update group: each is
+reported its own Adj-RIB-Out without its own route, a withdrawal
+reaches the member that held the route only, a route both originate
+moves to the other member's table when the first withdraws it, and
+each report counts that member. Not run live: an `interface-neighbor`
+(the RFC 8950 next hop and the table sent again when it changes),
+which the unit tests have; an ADD-PATH neighbor under either task; a
+regroup; either task in a VRF. The path identifiers a neighbor is sent are read by the
 collector in the other direction than those it sends (`<address>/out`
 has its own reader). Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both

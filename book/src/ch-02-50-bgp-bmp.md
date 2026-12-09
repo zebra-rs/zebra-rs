@@ -364,11 +364,15 @@ What is not reported:
   shown of.
 - **Before outbound policy** (the O flag without the L flag): the
   router keeps no such table.
-- **IPv4 unicast with `router bgp sharding peer-sharding`.** The IPv4
-  unicast routes of a neighbor are then kept by a task of its own,
-  where they are not read from: `ipv4 adj-rib-out-post` sends nothing,
-  and `show bgp bmp` says `Adj-RIB-Out: ipv4 not sent, an egress task
-  holds it`. Every other family is reported as ever.
+
+**With an egress task.** With `router bgp sharding peer-sharding` what
+a neighbor is sent of IPv4 unicast is kept by a task of its own, and
+with the per-update-group egress task by one task for each update
+group, whose one table every member is sent but for its own routes.
+That task reports it: each neighbor is reported what it is sent — the
+dump, every change, statistics 15 and 17 — as it is without the task.
+What it says reaches the station when the router's BGP work has room
+for it, which can be a little after the UPDATE left.
 
 ## Labeled unicast
 
@@ -971,8 +975,9 @@ The **gauges** are read from the tables when the report is made.
   advertised-routes` lists, counted per family as the Adj-RIBs-In are
   — every family the session carries is listed, an empty one with zero
   — whether or not the station is shown those routes. Statistic 15,
-  the total, is their sum. With `sharding peer-sharding` IPv4 unicast
-  is not counted, and the total is then not sent: the sum of a part
+  the total, is their sum. With an egress task IPv4 unicast is
+  counted by that task; in a report made before it has counted, that
+  family is not listed and the total is not sent: the sum of a part
   would not be one.
 
 The other statistics of RFC 7854 are not sent: prefixes rejected by
@@ -1275,10 +1280,7 @@ BMP target collector1
   not in it.
 - **Adj-RIB-Out** is the same for what the default instance's
   neighbors are sent, while the session is shown an Adj-RIB-Out; the
-  first pass of a VRF is not in it. A second line, `Adj-RIB-Out:
-  ipv4 not sent, an egress task holds it`, is there when the target
-  asks for the IPv4 one and the router runs with `sharding
-  peer-sharding`.
+  first pass of a VRF is not in it.
 - **Loc-RIB** is there while the default instance's Loc-RIB is
   announced on the session: whether its first pass is `running` or
   `complete`, and how many routes that pass has sent. The Loc-RIB of a
