@@ -358,7 +358,7 @@ fn ip(args: &[&str]) -> String {
 /// its FIB handle being refused: the installs fail and only the RIB
 /// changes. As root on the host they would succeed, in the host's own
 /// tables. Such a test asks this first and does nothing then.
-fn fib_writes_would_reach_the_host() -> bool {
+pub(super) fn fib_writes_would_reach_the_host() -> bool {
     let host = nix::unistd::geteuid().is_root() && ip(&["netns", "identify"]).trim().is_empty();
     if host {
         eprintln!("skipped: as root outside a network namespace this would change host routes");
@@ -1739,7 +1739,6 @@ async fn a_withdrawn_vrf_binding_is_not_replayed() {
             router_id: std::net::Ipv4Addr::UNSPECIFIED,
             router_id_config: None,
             mpls_ttl_propagate: None,
-            owned: false,
             ipv4_import_rts: Default::default(),
             ipv4_export_rts: Default::default(),
             ipv6_import_rts: Default::default(),

@@ -22,6 +22,11 @@ const MIN_TABLE_ID: u32 = 1;
 /// That's acceptable for the first iteration — when per-VRF route
 /// installation lands the user will need to be aware that re-creating a
 /// deleted VRF can pick up the same table ID.
+///
+/// "In use" is every table a VRF device of the kernel has, not only the
+/// ones handed out here: the tables of the devices an earlier run left
+/// are reserved at startup (`Rib::vrf_leftovers_note`), before the first
+/// VRF of the configuration is made.
 #[derive(Debug, Default)]
 pub struct VrfIdAllocator {
     in_use: BTreeSet<u32>,
@@ -36,15 +41,29 @@ impl VrfIdAllocator {
     /// `None` only if the entire 32-bit space is exhausted (practically
     /// impossible — kept as `Option` so callers don't have to assume a
     /// max-VRF count).
-    pub fn allocate(&mut self) -> Option<u32> {
+    ///
+    /// The ids in `refused` are passed over too: tables the kernel has
+    /// just refused for the VRF being made, because a device this
+    /// allocator does not know of has them. They are not recorded as in
+    /// use: when that device goes, nothing here would hear of it.
+    pub fn allocate_skipping(&mut self, refused: &BTreeSet<u32>) -> Option<u32> {
         let mut candidate = MIN_TABLE_ID;
         loop {
-            if !RESERVED_TABLE_IDS.contains(&candidate) && !self.in_use.contains(&candidate) {
+            if !RESERVED_TABLE_IDS.contains(&candidate)
+                && !self.in_use.contains(&candidate)
+                && !refused.contains(&candidate)
+            {
                 self.in_use.insert(candidate);
                 return Some(candidate);
             }
             candidate = candidate.checked_add(1)?;
         }
+    }
+
+    /// [`allocate_skipping`](Self::allocate_skipping) with nothing refused.
+    #[cfg(test)]
+    pub fn allocate(&mut self) -> Option<u32> {
+        self.allocate_skipping(&BTreeSet::new())
     }
 
     /// Return an ID to the pool. No-op if the ID isn't in use.
@@ -58,6 +77,12 @@ impl VrfIdAllocator {
     /// one this allocator chose.
     pub fn reserve(&mut self, id: u32) {
         self.in_use.insert(id);
+    }
+
+    /// Whether `id` is given out or reserved.
+    #[cfg(test)]
+    pub fn in_use(&self, id: u32) -> bool {
+        self.in_use.contains(&id)
     }
 }
 
@@ -113,6 +138,31 @@ mod tests {
         a.reserve(1);
         // The next freshly-allocated id must skip the reserved one.
         assert_eq!(a.allocate(), Some(2));
+    }
+
+    /// A table the kernel refused is passed over for the VRF being made,
+    /// and is not kept: the next VRF is offered it again.
+    #[test]
+    fn a_refused_id_is_passed_over_and_not_kept() {
+        let mut a = VrfIdAllocator::new();
+        a.reserve(2);
+        let refused = BTreeSet::from([1, 3]);
+        assert_eq!(a.allocate_skipping(&refused), Some(4));
+        // 2 is reserved and 4 was just given out; 1 was only refused.
+        assert_eq!(a.allocate(), Some(1));
+        assert_eq!(a.allocate(), Some(3));
+        assert_eq!(a.allocate(), Some(5));
+    }
+
+    /// The reserved ids are passed over with the refused ones.
+    #[test]
+    fn a_refused_id_next_to_the_reserved_ones() {
+        let mut a = VrfIdAllocator::new();
+        for expected in 1..=251 {
+            assert_eq!(a.allocate(), Some(expected));
+        }
+        // 252 is refused, 253 to 255 are the kernel's own tables.
+        assert_eq!(a.allocate_skipping(&BTreeSet::from([252])), Some(256));
     }
 
     #[test]

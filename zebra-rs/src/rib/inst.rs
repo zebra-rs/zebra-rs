@@ -1392,6 +1392,13 @@ pub struct Rib {
     /// installs a route.
     pub vrf_tables: BTreeMap<u32, VrfRibTables>,
     pub vrf_id_alloc: VrfIdAllocator,
+    /// The VRF devices the startup dump found, by name, each with its
+    /// table: what an earlier run left. Every VRF device of the host is
+    /// zebra-rs's own. One the configuration names is used as it is and
+    /// leaves this map (`vrf_named`); one nothing has named by the
+    /// leftover sweep is removed there (`vrf_leftovers_remove`). Its table
+    /// is reserved in `vrf_id_alloc` for as long as it is listed.
+    pub vrf_leftovers: BTreeMap<String, u32>,
     /// Operator intent for per-interface VRF binding, keyed by ifname.
     /// `Some(vrf)` = enslave; `None` = unbind. The handler retries this
     /// when a missing interface or VRF master appears later, and clears
@@ -1723,6 +1730,7 @@ impl Rib {
             vrfs: BTreeMap::new(),
             vrf_tables: BTreeMap::new(),
             vrf_id_alloc: VrfIdAllocator::new(),
+            vrf_leftovers: BTreeMap::new(),
             pending_vrf_bind: BTreeMap::new(),
             vrf_binds_staged: Vec::new(),
             pending_bridge_bind: BTreeMap::new(),
@@ -2248,6 +2256,140 @@ impl Rib {
             .find(|link| link.name == SR0_DUMMY_NAME)
             .map(|link| link.index)
             .or_else(|| self.resolve_lo_ifindex())
+    }
+
+    /// Take the VRF devices the startup dump found as what an earlier run
+    /// left ([`Self::vrf_leftovers`]), and reserve their tables. Called
+    /// once, after the dump and before any message of the configuration:
+    /// the lowest free table is then one no VRF device has. A second VRF
+    /// on a table is refused by a kernel with `net.vrf.strict_mode`, and
+    /// made without a word by one that has no such knob.
+    pub fn vrf_leftovers_note(&mut self) {
+        let found: Vec<(String, u32)> = self
+            .links
+            .values()
+            .filter_map(|link| Some((link.name.clone(), link.vrf_table?)))
+            .collect();
+        for (name, table_id) in found {
+            self.vrf_id_alloc.reserve(table_id);
+            self.vrf_leftovers.insert(name, table_id);
+        }
+    }
+
+    /// The configuration names VRF `name`, and `found` is the table of the
+    /// VRF device the kernel has under that name, if it has one.
+    ///
+    /// The device the startup dump found under the name is no leftover
+    /// from here on, whatever became of it: its table is given back. The
+    /// table of the device that is there now is in use. That is the same
+    /// table, unless the device was made again by hand; and a device made
+    /// by hand since the dump was never listed.
+    fn vrf_named(&mut self, name: &str, found: Option<u32>) {
+        if let Some(table_id) = self.vrf_leftovers.remove(name) {
+            self.vrf_table_release_unused(table_id);
+        }
+        if let Some(table_id) = found {
+            self.vrf_id_alloc.reserve(table_id);
+        }
+    }
+
+    /// Give a leftover's table back, unless a VRF of the configuration is
+    /// on it by now: a device taken away by hand, and its table given, by
+    /// hand again, to a device the configuration names.
+    fn vrf_table_release_unused(&mut self, table_id: u32) -> bool {
+        let unused = !self.vrfs.values().any(|vrf| vrf.table_id == table_id);
+        if unused {
+            self.vrf_id_alloc.release(table_id);
+        }
+        unused
+    }
+
+    /// Make the device of VRF `name` on the lowest free table, and return
+    /// its ifindex and table.
+    ///
+    /// A table the kernel refuses because another VRF device has it is
+    /// passed over and the next one tried: a device made by hand since
+    /// the startup dump is not known here. It is not reserved either, so
+    /// the table is offered again once that device is gone.
+    async fn vrf_make(&mut self, name: &str) -> Option<(u32, u32)> {
+        /// Far more devices than could be made behind the daemon's back
+        /// between two of its own; a bound all the same.
+        const TRIES: usize = 64;
+        let mut refused = BTreeSet::new();
+        for _ in 0..TRIES {
+            let Some(table_id) = self.vrf_id_alloc.allocate_skipping(&refused) else {
+                tracing::warn!("vrf_add({}) failed — id space exhausted", name);
+                return None;
+            };
+            match self.fib_handle.vrf_add(name, table_id).await {
+                Ok(ifindex) => return Some((ifindex, table_id)),
+                Err(error) => {
+                    // The id goes back either way: nothing was made on it.
+                    self.vrf_id_alloc.release(table_id);
+                    if error != crate::fib::VrfAddError::TableBusy {
+                        return None;
+                    }
+                    tracing::info!(
+                        "vrf_add({name}): table {table_id} is another VRF device's, trying the next"
+                    );
+                    refused.insert(table_id);
+                }
+            }
+        }
+        tracing::warn!("vrf_add({name}) failed: the kernel refused {TRIES} tables");
+        None
+    }
+
+    /// Empty the list of the devices an earlier run left, and return the
+    /// ones to remove: each with its table, or `None` when the table is
+    /// not its own any more ([`Self::vrf_table_release_unused`]) and
+    /// stays as it is. The tables that go are free from here on.
+    ///
+    /// A VRF of the configuration is never among them. `vrf_named` takes
+    /// a name off the list before the VRF is made; this is the second
+    /// lock on that door, since what is returned here is deleted.
+    fn vrf_leftovers_take(&mut self) -> Vec<(String, Option<u32>)> {
+        let mut gone = Vec::new();
+        for (name, table_id) in std::mem::take(&mut self.vrf_leftovers) {
+            if self.vrfs.contains_key(&name) {
+                continue;
+            }
+            let unused = self.vrf_table_release_unused(table_id);
+            gone.push((name, unused.then_some(table_id)));
+        }
+        gone
+    }
+
+    /// Remove the VRF devices an earlier run left that no configuration
+    /// has named: at the leftover sweep, and when the daemon is asked to
+    /// stop before it.
+    ///
+    /// Each goes as a deleted VRF does. What zebra-rs holds in its table
+    /// is withdrawn and the unreachable default the table ends in taken
+    /// out, since neither goes through an interface of the VRF and the
+    /// kernel keeps both; then the device, whose interfaces the kernel
+    /// puts back in the global table. A device that is gone already, or
+    /// is no VRF device any more, is left alone.
+    pub(super) async fn vrf_leftovers_remove(&mut self) {
+        for (name, table_id) in self.vrf_leftovers_take() {
+            if let Some(table_id) = table_id {
+                self.vrf_table_withdraw(table_id).await;
+                self.fib_handle
+                    .vrf_unreachable_default_set(&name, table_id, false)
+                    .await;
+            }
+            if self
+                .fib_handle
+                .vrf_index_table_by_name(&name)
+                .await
+                .is_some()
+            {
+                self.fib_handle.vrf_del(&name).await;
+                tracing::info!(
+                    "vrf {name}: left by an earlier run and named by no configuration, removed"
+                );
+            }
+        }
     }
 
     /// Make sure the sr0 dummy interface exists and is up. Called once
@@ -4167,42 +4309,34 @@ impl Rib {
                     return;
                 }
                 // A VRF master of this name may already exist in the
-                // kernel — left over from a previous run that didn't
-                // clean up, or pre-created by the operator. Adopt it
-                // (taking the kernel's table id as authoritative) rather
-                // than trying to create a duplicate, which the kernel
-                // rejects with EEXIST and which would leave the VRF
-                // unusable and any pending interface binding stuck.
-                let (ifindex, table_id, owned) = if let Some((ifindex, existing_table)) =
-                    self.fib_handle.vrf_index_table_by_name(&name).await
-                {
-                    self.vrf_id_alloc.reserve(existing_table);
+                // kernel: left by an earlier run that was killed, or made
+                // by hand. Every VRF device is zebra-rs's own, so it is
+                // used as it is, with the table the kernel has for it, and
+                // from here on it is a VRF like one made below: it goes
+                // when it is deleted and when the daemon is asked to stop.
+                // Making a second one of the name is refused (EEXIST), and
+                // would leave the VRF and its interface bindings stuck.
+                let found = self.fib_handle.vrf_index_table_by_name(&name).await;
+                self.vrf_named(&name, found.map(|(_, table_id)| table_id));
+                let (ifindex, table_id) = if let Some((ifindex, table_id)) = found {
                     tracing::info!(
                         "vrf_add: adopting existing kernel VRF {} ifindex={} table_id={}",
                         name,
                         ifindex,
-                        existing_table
+                        table_id
                     );
-                    // Adopted, not created — leave it in place on exit.
-                    (ifindex, existing_table, false)
+                    (ifindex, table_id)
                 } else {
-                    let Some(table_id) = self.vrf_id_alloc.allocate() else {
-                        tracing::warn!("vrf_add({}) failed — id space exhausted", name);
+                    let Some(made) = self.vrf_make(&name).await else {
                         return;
                     };
-                    let Some(ifindex) = self.fib_handle.vrf_add(&name, table_id).await else {
-                        // Netlink rejected the create — release the id so
-                        // the next attempt isn't penalised by a leak.
-                        self.vrf_id_alloc.release(table_id);
-                        return;
-                    };
-                    (ifindex, table_id, true)
+                    made
                 };
                 // The VRF's IPv4 table ends in an unreachable default, so
                 // that a destination it has no route for is not looked up
-                // in the main table next. An adopted VRF gets it too: it
-                // is isolated like one made here. The IPv6 table is left
-                // open (`vrf_unreachable_default` has why).
+                // in the main table next. A VRF whose device was found in
+                // the kernel gets it like one made here. The IPv6 table is
+                // left open (`vrf_unreachable_default` has why).
                 self.fib_handle
                     .vrf_unreachable_default_set(&name, table_id, true)
                     .await;
@@ -4224,7 +4358,6 @@ impl Rib {
                         // Per-VRF MPLS TTL model arrives separately via
                         // `Message::VrfMplsTtl`; `None` inherits the global.
                         mpls_ttl_propagate: None,
-                        owned,
                         // RT sets arrive separately via
                         // `Message::VrfRouteTargets` once the VRF
                         // config builder has finished parsing
@@ -4659,20 +4792,18 @@ impl Rib {
                 self.reconcile_egress_mpls_redirects().await;
             }
             Message::Shutdown { tx } => {
-                // The VRF devices this process created go below, and
+                // The VRF devices an earlier run left that this one
+                // came neither to name nor to sweep go first, as they
+                // would have gone at the sweep.
+                self.vrf_leftovers_remove().await;
+                // The VRF devices of the configuration go below, and
                 // nothing takes their tables' routes over after a
                 // restart, when the table id may be another VRF's: what
                 // was installed in them is withdrawn, as when a VRF is
                 // deleted. First, while the next-hop objects are there
-                // to be let go by the routes that hold them. An adopted
-                // VRF stays, and its routes with it, as the main table's.
-                let owned: Vec<u32> = self
-                    .vrfs
-                    .values()
-                    .filter(|vrf| vrf.owned)
-                    .map(|vrf| vrf.table_id)
-                    .collect();
-                for table_id in owned {
+                // to be let go by the routes that hold them.
+                let tables: Vec<u32> = self.vrfs.values().map(|vrf| vrf.table_id).collect();
+                for table_id in tables {
                     self.vrf_table_withdraw(table_id).await;
                 }
                 self.nmap.shutdown(&self.fib_handle).await;
@@ -4726,19 +4857,18 @@ impl Rib {
                 for vxlan in self.vxlan.values() {
                     self.fib_handle.vxlan_del(vxlan).await;
                 }
-                // Tear down the VRF master devices this process created
-                // (adopted ones are left for their owner). Enslaved
-                // interfaces are released back to the default VRF by the
-                // kernel automatically when the master goes.
-                // An adopted VRF keeps the unreachable default its table
-                // ends in, as it keeps its device.
-                let owned_vrfs: Vec<(String, u32)> = self
+                // Tear down the VRF master devices: the ones made in
+                // this run and the ones found in the kernel alike, since
+                // every VRF device is zebra-rs's own. Enslaved interfaces
+                // are released back to the default VRF by the kernel
+                // automatically when the master goes. The unreachable
+                // default a table ends in goes with its device.
+                let vrfs: Vec<(String, u32)> = self
                     .vrfs
                     .values()
-                    .filter(|v| v.owned)
                     .map(|v| (v.name.clone(), v.table_id))
                     .collect();
-                for (name, table_id) in owned_vrfs {
+                for (name, table_id) in vrfs {
                     self.fib_handle
                         .vrf_unreachable_default_set(&name, table_id, false)
                         .await;
@@ -4816,6 +4946,9 @@ impl Rib {
             }
             Message::SweepLeftovers => {
                 self.sweep_leftovers().await;
+                // After the routes: a device goes with its table empty of
+                // what the earlier run installed.
+                self.vrf_leftovers_remove().await;
                 self.leftovers_swept = true;
                 self.cradle_resync_end().await;
             }
@@ -6797,6 +6930,9 @@ impl Rib {
         // The fib_dump above populated `self.links`; we can now decide
         // whether sr0 already exists or needs to be created.
         self.ensure_sr0_dummy().await;
+        // And it found the VRF devices an earlier run left, before the
+        // configuration's first VRF is made.
+        self.vrf_leftovers_note();
 
         loop {
             tokio::select! {
@@ -10878,7 +11014,6 @@ mod vrf_going_tests {
             router_id: Ipv4Addr::UNSPECIFIED,
             router_id_config: None,
             mpls_ttl_propagate: None,
-            owned: false,
             ipv4_import_rts: Default::default(),
             ipv4_export_rts: Default::default(),
             ipv6_import_rts: Default::default(),
@@ -11017,3 +11152,7 @@ mod vrf_going_tests {
         assert!(sent(&mut rib).is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "vrf_leftover_tests.rs"]
+mod vrf_leftover_tests;

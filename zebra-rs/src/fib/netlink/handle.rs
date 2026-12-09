@@ -320,6 +320,26 @@ fn vrf_unreachable_default(table_id: u32, add: bool) -> RouteMessage {
     msg
 }
 
+/// Why a VRF device was not made ([`FibHandle::vrf_add`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VrfAddError {
+    /// Another VRF device has the table. The kernel puts one VRF on a
+    /// table when `net.vrf.strict_mode` is on, which zebra-rs turns on.
+    TableBusy,
+    /// Any other refusal.
+    Failed,
+}
+
+/// The kernel's answer to a VRF device on a table another VRF has:
+/// `EBUSY`, "Table is used by another VRF".
+fn vrf_table_busy(error: &rtnetlink::Error) -> bool {
+    matches!(
+        error,
+        rtnetlink::Error::NetlinkError(message)
+            if message.to_io().raw_os_error() == Some(libc::EBUSY)
+    )
+}
+
 /// The `rtm_protocol` a SID host route carries — the SID's owning
 /// protocol. Shared by install and uninstall: the kernel matches
 /// RTM_DELROUTE on the protocol when it is set, so a delete built with
@@ -4203,12 +4223,14 @@ impl FibHandle {
     }
 
     /// Create a Linux VRF master interface bound to `table_id`. Returns
-    /// the ifindex the kernel assigned, or None if creation failed
-    /// (table-id collision with another VRF master, name collision with
-    /// an existing interface, etc.). Mirrors
+    /// the ifindex the kernel assigned. Mirrors
     /// `ip link add <name> type vrf table <table_id>` followed by
     /// `ip link set <name> up`.
-    pub async fn vrf_add(&self, name: &str, table_id: u32) -> Option<u32> {
+    ///
+    /// A table another VRF device has is [`VrfAddError::TableBusy`], for
+    /// the caller to try the next one. Any other refusal (a name an
+    /// interface already has, for one) is logged here.
+    pub async fn vrf_add(&self, name: &str, table_id: u32) -> Result<u32, VrfAddError> {
         let result = self
             .handle
             .clone()
@@ -4217,10 +4239,15 @@ impl FibHandle {
             .execute()
             .await;
         if let Err(e) = result {
+            if vrf_table_busy(&e) {
+                return Err(VrfAddError::TableBusy);
+            }
             tracing::warn!("vrf_add({}, table={}) error: {}", name, table_id, e);
-            return None;
+            return Err(VrfAddError::Failed);
         }
-        self.link_index_by_name(name).await
+        self.link_index_by_name(name)
+            .await
+            .ok_or(VrfAddError::Failed)
     }
 
     /// Delete a VRF master interface by name. Idempotent — missing names

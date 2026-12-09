@@ -3618,7 +3618,6 @@ mod tests {
                     router_id: Ipv4Addr::UNSPECIFIED,
                     router_id_config: None,
                     mpls_ttl_propagate: None,
-                    owned: false,
                     ipv4_import_rts: Default::default(),
                     ipv4_export_rts: Default::default(),
                     ipv6_import_rts: Default::default(),
