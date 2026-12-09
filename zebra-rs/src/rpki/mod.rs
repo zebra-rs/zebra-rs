@@ -8,16 +8,23 @@
 //!
 //! The table is the union of its sources: the configuration
 //! (`rpki static`) and each cache the task has an RTR session with
-//! (`rpki cache`, RFC 8210 and RFC 6810). A VRP is in effect while one
-//! source has it. A task that validates routes holds a [`Handle`]: it
-//! reads the database through it, and subscribes to be told ([`RpkiRx`])
-//! which prefixes' VRPs changed, so that it can look at its routes to
-//! them again. BGP is that task (`bgp/rpki.rs`): it marks each received
+//! (`rpki cache`: draft-ietf-sidrops-8210bis, RFC 8210 and RFC 6810). A
+//! VRP is in effect while one source has it. A task that validates
+//! routes holds a [`Handle`]: it reads the database through it, and
+//! subscribes to be told ([`RpkiRx`]) which prefixes' VRPs changed, so
+//! that it can look at its routes to them again. BGP is that task (`bgp/rpki.rs`): it marks each received
 //! route Valid / Invalid / NotFound for policy to match and does nothing
 //! else with the state. `docs/design/bgp-rpki-plan.md` has the whole
 //! design.
 //!
+//! A cache that speaks version 2 of the protocol sends ASPA records as
+//! well: a customer AS and the ASes it names as its providers. They are
+//! kept in a second table, by source as the VRPs are, and shown
+//! (`show rpki aspa`). Nothing reads that table for a route yet: AS_PATH
+//! verification (draft-ietf-sidrops-aspa-verification) is not built.
+//!
 //! * [`table`] — the VRP table and the validation of a route against it.
+//! * [`aspa`] — the ASPA table: the providers each customer AS names.
 //! * [`config`] — the `rpki static` list.
 //! * [`rtr`] — one RTR session as a state machine: events and the time
 //!   in, what to send and what to install out. No socket, no clock.
@@ -29,6 +36,7 @@
 //!   database and changes out.
 //! * [`show`] — `show rpki …`.
 
+mod aspa;
 mod cache;
 mod config;
 mod conn;

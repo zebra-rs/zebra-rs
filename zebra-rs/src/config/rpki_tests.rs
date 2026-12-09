@@ -158,8 +158,19 @@ fn rpki_static_grammar() {
 fn show_rpki_grammar_routes_to_the_rpki_task() {
     let cm = manager("show");
     let exec = cm.modes.get("exec").expect("exec mode");
-    let cases: [(&str, &str, &[&str]); 13] = [
+    let cases: [(&str, &str, &[&str]); 16] = [
         ("show rpki", "/show/rpki", &[]),
+        ("show rpki aspa", "/show/rpki/aspa", &[]),
+        (
+            "show rpki aspa customer 64496",
+            "/show/rpki/aspa/customer",
+            &["64496"],
+        ),
+        (
+            "show rpki aspa customer 4200000000",
+            "/show/rpki/aspa/customer",
+            &["4200000000"],
+        ),
         ("show rpki cache", "/show/rpki/cache", &[]),
         ("show rpki cache rtr1", "/show/rpki/cache", &["rtr1"]),
         ("show rpki table", "/show/rpki/table", &[]),

@@ -1,6 +1,6 @@
-//! One RTR session with a cache (RFC 8210, and RFC 6810 for version 0):
-//! what to ask the cache, what each of its answers means, and when to
-//! ask again.
+//! One RTR session with a cache (draft-ietf-sidrops-8210bis for version
+//! 2, RFC 8210 for version 1, RFC 6810 for version 0): what to ask the
+//! cache, what each of its answers means, and when to ask again.
 //!
 //! [`Session`] reads no socket and no clock. It is told what happened and
 //! when (the connection opened, a PDU came, time passed) and answers
@@ -20,32 +20,48 @@
 //! back here and handed over in one piece at End of Data
 //! ([`Action::Install`]): the database never holds half an answer.
 //!
-//! The data of a cache outlives its connection. Only three things take
-//! it away: the Expire interval running out with no End of Data
-//! (RFC 8210 §6), a Session ID that is not the one the data came under
-//! (§5.1), and the removal of the cache from the configuration.
+//! The data of a cache outlives its connection. These take it away: the
+//! Expire interval running out with no End of Data (RFC 8210 §6), a
+//! Session ID that is not the one the data came under (§5.1), the
+//! removal of the cache from the configuration, and, in a version 2
+//! session, an error that version calls fatal (8210bis §12).
+//!
+//! The version is settled anew each time the cache is dialed after a
+//! wait: the first query is in [`OPEN_VERSION`], and a cache that does
+//! not speak it is asked again at once in the version it does (8210bis
+//! §7). So a cache that learns a higher version is spoken to in it from
+//! its next connection on.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use ipnet::IpNet;
-use rtr_packet::{EndOfData, ErrorCode, ErrorReport, Packet, ParseError, Pdu, Timers, Version};
+use rtr_packet::{
+    Aspa, EndOfData, ErrorCode, ErrorReport, Packet, ParseError, Pdu, Timers, Version,
+};
 
 use super::table::Vrp;
 
-/// The version a session is opened in, and the highest one it is held
-/// in: the highest of which this client takes every PDU (RFC 8210 §7).
-///
-/// The codec reads version 2 (draft-ietf-sidrops-8210bis). A version 2
-/// cache sends ASPA PDUs among the prefixes, and there is no table for
-/// them here yet, so a cache is asked in version 1 and answers in it.
-pub const OPEN_VERSION: Version = Version::V1;
+/// The version a session is opened in: "the highest version of this
+/// protocol the router implements" (8210bis §7). It is the highest the
+/// codec reads, and the one that has the ASPA PDU.
+pub const OPEN_VERSION: Version = Version::V2;
 
 /// The most VRPs one cache may hold here. The global RPKI holds well
 /// under a million; a cache that sends more than this is broken or
 /// hostile, and its answer is refused rather than kept in memory.
 pub const MAX_VRPS: usize = 4_000_000;
+
+/// The most ASPA records one cache may hold here: one for each customer
+/// AS it knows of. Fewer than a hundred thousand ASes are in the global
+/// routing table.
+pub const MAX_ASPAS: usize = 1_000_000;
+
+/// The most provider ASes the ASPA records of one cache may name in
+/// all. The bound on the records is not one on this: a single ASPA PDU
+/// has room for 16,380 providers.
+pub const MAX_PROVIDER_ASES: usize = 4_000_000;
 
 /// How long a query may go without a PDU of its answer. RFC 8210 has no
 /// such limit, and TCP keepalive does not see a cache that holds the
@@ -141,17 +157,59 @@ pub struct Held {
     pub serial: u32,
 }
 
-/// What an End of Data brings.
+/// How much the database holds from one cache.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Totals {
+    pub vrps: usize,
+    /// ASPA records: customer ASes.
+    pub aspas: usize,
+    /// The provider ASes those records name, counted in each.
+    pub providers: usize,
+}
+
+/// What the database holds from the session's cache. The answer to a
+/// Serial Query is a list of changes to it, and is checked against it.
+pub trait Holdings {
+    /// Whether it holds `vrp`.
+    fn vrp(&self, vrp: &Vrp) -> bool;
+    /// How many providers its ASPA record for `customer` names, if it
+    /// has one.
+    fn aspa(&self, customer: u32) -> Option<usize>;
+    /// How much it holds in all.
+    fn totals(&self) -> Totals;
+}
+
+/// What an End of Data brings. An ASPA record is a customer AS and the
+/// providers it names; only a version 2 answer has any.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
-    /// The answer to a Reset Query: every VRP the cache has.
-    Full(BTreeSet<Vrp>),
+    /// The answer to a Reset Query: every VRP and every ASPA record the
+    /// cache has.
+    Full {
+        vrps: BTreeSet<Vrp>,
+        aspas: BTreeMap<u32, Vec<u32>>,
+    },
     /// The answer to a Serial Query: the VRPs the cache has that it had
-    /// not, and those it had and has no more.
+    /// not, and those it had and has no more; the ASPA records it has
+    /// from now on, each in the place of the one it had for that
+    /// customer AS if it had one, and the customer ASes it has a record
+    /// for no more.
     Delta {
         announce: Vec<Vrp>,
         withdraw: Vec<Vrp>,
+        aspa_announce: Vec<(u32, Vec<u32>)>,
+        aspa_withdraw: Vec<u32>,
     },
+}
+
+impl Update {
+    /// The cache has nothing: what a flush comes to.
+    pub fn nothing() -> Self {
+        Update::Full {
+            vrps: BTreeSet::new(),
+            aspas: BTreeMap::new(),
+        }
+    }
 }
 
 /// What the RPKI task is to do for a session.
@@ -183,34 +241,45 @@ pub struct Stats {
     pub last_sync: Option<Instant>,
     /// Sessions and connection attempts that ended in an error.
     pub failures: u64,
-    /// Times the cache's data was dropped: Expire, or a Session ID that
-    /// did not match.
+    /// Times the cache's data was dropped: Expire, a Session ID that
+    /// did not match, a fatal error in a version 2 session.
     pub flushes: u64,
     /// The last error, and when.
     pub last_error: Option<(Instant, String)>,
+    /// Why the session is in a version below [`OPEN_VERSION`], while it
+    /// is: what the cache answered the query in that version with. It
+    /// is not an error: a cache speaks the versions it speaks.
+    pub lowered: Option<String>,
 }
 
 /// The payload PDUs of an answer that has not reached End of Data.
 enum Pending {
-    /// Of a Reset Query: the cache's VRPs.
-    Full(BTreeSet<Vrp>),
+    /// Of a Reset Query: the cache's VRPs and ASPA records.
+    Full {
+        vrps: BTreeSet<Vrp>,
+        aspas: BTreeMap<u32, Vec<u32>>,
+    },
     /// Of a Serial Query: the VRPs that change, `true` for one the cache
-    /// has from now on.
-    Delta(BTreeMap<Vrp, bool>),
+    /// has from now on, and the customer ASes whose ASPA record changes,
+    /// with the record the cache has from now on or `None` for none.
+    Delta {
+        vrps: BTreeMap<Vrp, bool>,
+        aspas: BTreeMap<u32, Option<Vec<u32>>>,
+    },
 }
 
 impl Pending {
-    fn len(&self) -> usize {
+    fn vrps(&self) -> usize {
         match self {
-            Pending::Full(vrps) => vrps.len(),
-            Pending::Delta(changes) => changes.len(),
+            Pending::Full { vrps, .. } => vrps.len(),
+            Pending::Delta { vrps, .. } => vrps.len(),
         }
     }
 
     fn query(&self) -> Query {
         match self {
-            Pending::Full(_) => Query::Reset,
-            Pending::Delta(_) => Query::Serial,
+            Pending::Full { .. } => Query::Reset,
+            Pending::Delta { .. } => Query::Serial,
         }
     }
 }
@@ -226,14 +295,18 @@ enum Phase {
     Receiving {
         session_id: u16,
         pending: Pending,
+        /// The ASPA PDUs of the answer so far, and the provider ASes in
+        /// those that announce.
+        aspa_pdus: usize,
+        provider_ases: usize,
     },
     Synced,
 }
 
 pub struct Session {
-    /// The version the next query is sent in. It starts at
-    /// [`OPEN_VERSION`] and follows what the cache turns out to speak
-    /// (RFC 8210 §7); it is kept from one connection to the next.
+    /// The version the next query is sent in. It is [`OPEN_VERSION`]
+    /// each time the cache is dialed after a wait, and follows what the
+    /// cache turns out to speak from there (8210bis §7).
     version: Version,
     /// Whether the cache has answered on this connection: from then on
     /// every PDU has to be in `version`.
@@ -259,6 +332,8 @@ pub struct Session {
     /// The serial of a Serial Notify that came inside an answer.
     notified: Option<u32>,
     max_vrps: usize,
+    max_aspas: usize,
+    max_provider_ases: usize,
     pub stats: Stats,
 }
 
@@ -270,11 +345,12 @@ fn due(at: Option<Instant>, now: Instant) -> bool {
     at.is_some_and(|at| at <= now)
 }
 
-/// An Error Report as a line of text. The report's own text is the
-/// cache's: it goes to the log and to `show rpki cache` with its control
-/// characters replaced.
-fn describe(report: &ErrorReport) -> String {
-    let code = match report.error_code() {
+/// An Error Report of a `version` session as a line of text. A code
+/// that version does not have goes by its number alone. The report's
+/// own text is the cache's: it goes to the log and to `show rpki cache`
+/// with its control characters replaced.
+fn describe(report: &ErrorReport, version: Version) -> String {
+    let code = match report.error_code().filter(|code| code.in_version(version)) {
         Some(code) => format!("{code} ({})", report.code),
         None => format!("error {}", report.code),
     };
@@ -304,6 +380,8 @@ impl Session {
             answer_by: None,
             notified: None,
             max_vrps: MAX_VRPS,
+            max_aspas: MAX_ASPAS,
+            max_provider_ases: MAX_PROVIDER_ASES,
             stats: Stats::default(),
         }
     }
@@ -371,6 +449,13 @@ impl Session {
         self.max_vrps = max;
     }
 
+    /// The most ASPA records, and the most provider ASes in them.
+    #[cfg(test)]
+    pub fn set_max_aspas(&mut self, records: usize, provider_ases: usize) {
+        self.max_aspas = records;
+        self.max_provider_ases = provider_ases;
+    }
+
     /// When [`Self::tick`] has something to do, if nothing happens
     /// before.
     pub fn deadline(&self) -> Option<Instant> {
@@ -391,12 +476,17 @@ impl Session {
         )
     }
 
-    /// There is a cache to connect to.
+    /// There is a cache to connect to. It is asked in the highest
+    /// version again, whatever version it spoke before: a session is
+    /// opened "with the highest version of this protocol the router
+    /// implements" (8210bis §7).
     pub fn start(&mut self, _now: Instant) -> Vec<Action> {
         match self.phase {
             Phase::Idle | Phase::Retry => {
                 self.phase = Phase::Connecting;
                 self.retry_at = None;
+                self.version = OPEN_VERSION;
+                self.stats.lowered = None;
                 vec![Action::Connect]
             }
             _ => Vec::new(),
@@ -422,6 +512,7 @@ impl Session {
     pub fn restart(&mut self, _now: Instant) -> Vec<Action> {
         let mut actions = self.stop();
         self.version = OPEN_VERSION;
+        self.stats.lowered = None;
         self.held = None;
         self.hurried = false;
         self.phase = Phase::Connecting;
@@ -472,29 +563,28 @@ impl Session {
             return Vec::new();
         }
         let text = error.to_string();
-        // What is wrong with a PDU of a version no session is held in is
-        // its version, whatever else the codec finds in it. The code
-        // for the rest may be one the session's version does not have,
-        // and a party sends "only … error codes that were defined by the
-        // specification that corresponds to the version of the relevant
-        // session" (8210bis §12).
-        let above = error
-            .header()
-            .is_some_and(|header| header.version > OPEN_VERSION.as_u8());
-        let code = if above {
-            ErrorCode::UnsupportedVersion
+        // Once the version is settled, what is wrong with a PDU of
+        // another one is its version, whatever else the codec finds in
+        // it (8210bis §7).
+        let other = self.negotiated
+            && error
+                .header()
+                .is_some_and(|header| header.version != self.version.as_u8());
+        let code = if other {
+            ErrorCode::UnexpectedVersion
         } else {
             error.error_code()
         };
         // RFC 8210 §5.11: no Error Report about an Error Report.
-        let report = error.reportable().then(|| {
-            Packet::new(
-                self.version,
-                Pdu::ErrorReport(ErrorReport::new(code, front, &text)),
-            )
-        });
-        self.held = None;
-        self.fail(now, format!("unreadable PDU: {text}"), report)
+        let report = error.reportable().then(|| self.error(code, front, &text));
+        let why = format!("unreadable PDU: {text}");
+        if code == ErrorCode::UnsupportedVersion {
+            // A version this router does not read: "data previously
+            // learned need not be flushed" (8210bis §12).
+            self.held = None;
+            return self.fail(now, why, report);
+        }
+        self.fatal(now, why, report)
     }
 
     /// Time has passed.
@@ -514,7 +604,7 @@ impl Session {
                 // was just dropped.
                 Phase::Query(Query::Serial)
                 | Phase::Receiving {
-                    pending: Pending::Delta(_),
+                    pending: Pending::Delta { .. },
                     ..
                 } => actions.extend(self.hurry(now, why.to_string(), None)),
                 _ => self.stats.last_error = Some((now, why.to_string())),
@@ -532,15 +622,10 @@ impl Session {
         actions
     }
 
-    /// A PDU came from the cache. `holds` says whether the database
-    /// holds a VRP from this cache: an answer to a Serial Query is
-    /// checked against it.
-    pub fn packet(
-        &mut self,
-        now: Instant,
-        packet: &Packet,
-        holds: &dyn Fn(&Vrp) -> bool,
-    ) -> Vec<Action> {
+    /// A PDU came from the cache. `holds` is what the database holds
+    /// from this cache: an answer to a Serial Query is checked against
+    /// it.
+    pub fn packet(&mut self, now: Instant, packet: &Packet, holds: &dyn Holdings) -> Vec<Action> {
         if !self.open() {
             return Vec::new();
         }
@@ -565,73 +650,77 @@ impl Session {
             );
             let report = (!matches!(packet.pdu, Pdu::ErrorReport(_)))
                 .then(|| self.report(ErrorCode::UnexpectedVersion, packet, &why));
-            self.held = None;
-            return self.fail(now, why, report);
+            return self.fatal(now, why, report);
         }
         self.dispatch(now, packet, holds, first)
     }
 
     /// The cache's first answer on this connection is in a version other
-    /// than the query's: that is the version it speaks.
+    /// than the query's.
     fn other_version(
         &mut self,
         now: Instant,
         packet: &Packet,
-        holds: &dyn Fn(&Vrp) -> bool,
+        holds: &dyn Holdings,
     ) -> Vec<Action> {
-        let was = self.version;
-        if packet.version > OPEN_VERSION {
-            // A version above the query's is not one to fall back to. A
-            // cache that speaks nothing as low as the query says so with
-            // an Error Report in its own version, and "the router MUST
-            // abort the transport connection, as negotiation is
-            // hopeless" (8210bis §7); one that answers the query in a
-            // higher version breaks that section. Either way the next
-            // attempt asks as this one did, after the Retry interval.
-            let why = match &packet.pdu {
-                Pdu::ErrorReport(report) => format!(
-                    "the cache speaks version {}, which this router does not: {}",
-                    packet.version,
-                    describe(report)
-                ),
-                _ => format!(
-                    "the cache speaks version {}, which this router does not",
-                    packet.version
-                ),
-            };
+        let asked = self.version;
+        let said = match &packet.pdu {
+            Pdu::ErrorReport(report) => format!(": {}", describe(report, packet.version)),
+            _ => String::new(),
+        };
+        if packet.version > asked {
+            // The query was in a lower version than the first of this
+            // attempt because the cache did not speak that one. A cache
+            // that now answers above the query makes no sense: no
+            // version is taken from it, and the next attempt starts
+            // from the top.
+            let why = format!(
+                "the cache answers a version {asked} query in version {}{said}",
+                packet.version
+            );
             let report = (!matches!(packet.pdu, Pdu::ErrorReport(_)))
                 .then(|| self.report(ErrorCode::UnsupportedVersion, packet, &why));
             self.held = None;
             return self.fail(now, why, report);
         }
-        self.version = packet.version;
+        // A lower one is the version the cache speaks (8210bis §7).
+        let why = format!(
+            "the cache speaks version {}, not {asked}{said}",
+            packet.version
+        );
         // The answer to a Reset Query is as good in the cache's version.
         // That to a Serial Query is not: the serial asked from is one of
         // the other version's.
         if matches!(self.phase, Phase::Query(Query::Reset))
             && matches!(packet.pdu, Pdu::CacheResponse { .. })
         {
+            self.version = packet.version;
+            self.stats.lowered = Some(why);
             self.negotiated = true;
             return self.dispatch(now, packet, holds, true);
         }
-        let why = match &packet.pdu {
-            Pdu::ErrorReport(report) => format!(
-                "the cache speaks version {}, not {was}: {}",
-                packet.version,
-                describe(report)
-            ),
-            _ => format!("the cache speaks version {}, not {was}", packet.version),
-        };
-        // RFC 8210 §6: the first query in the other version need not
-        // wait out the Retry interval.
-        self.hurry(now, why, None)
+        self.lower(packet.version, why)
+    }
+
+    /// The cache does not speak the version of the query: ask it in
+    /// `version`, which is lower, on a new connection and at once
+    /// (8210bis §6: the first query after a downgrade need not wait out
+    /// the Retry interval). A cache speaks the versions it speaks, so
+    /// this is no failure of the session. Each step is to a lower
+    /// version: there are two of them at most before a wait.
+    fn lower(&mut self, version: Version, why: String) -> Vec<Action> {
+        self.version = version;
+        self.stats.lowered = Some(why);
+        self.disarm();
+        self.phase = Phase::Connecting;
+        vec![Action::Close(None), Action::Connect]
     }
 
     fn dispatch(
         &mut self,
         now: Instant,
         packet: &Packet,
-        holds: &dyn Fn(&Vrp) -> bool,
+        holds: &dyn Holdings,
         first: bool,
     ) -> Vec<Action> {
         if matches!(self.phase, Phase::Query(_) | Phase::Receiving { .. }) {
@@ -653,11 +742,10 @@ impl Session {
             }
             Pdu::EndOfData(end) => self.end_of_data(now, packet, end, holds),
             Pdu::CacheReset => self.cache_reset(now, packet),
+            Pdu::Aspa(aspa) => self.aspa(now, packet, aspa, holds),
             // BGPsec router keys: nothing here uses them.
             Pdu::RouterKey(_) if matches!(self.phase, Phase::Receiving { .. }) => Vec::new(),
-            // An ASPA PDU is one of version 2, and no session is held in
-            // a version above `OPEN_VERSION`: it does not come this far.
-            Pdu::RouterKey(_) | Pdu::SerialQuery { .. } | Pdu::ResetQuery | Pdu::Aspa(_) => {
+            Pdu::RouterKey(_) | Pdu::SerialQuery { .. } | Pdu::ResetQuery => {
                 self.unexpected(now, packet)
             }
         }
@@ -666,20 +754,22 @@ impl Session {
     /// The cache reports an error. RFC 8210 §5.11: never answered with
     /// an Error Report.
     fn error_report(&mut self, now: Instant, report: &ErrorReport, first: bool) -> Vec<Action> {
-        let why = format!("the cache reported {}", describe(report));
-        match report.error_code() {
+        let why = format!("the cache reported {}", describe(report, self.version));
+        // A code the session's version does not have is no code of
+        // this session: "an Error Report PDU with an error code that is
+        // invalid" ends it as a fatal error does (8210bis §12).
+        let code = report
+            .error_code()
+            .filter(|code| code.in_version(self.version));
+        match code {
             // The cache does not speak the version of the query, and
             // says so in that version.
             Some(ErrorCode::UnsupportedVersion) if first => match self.version.lower() {
-                Some(lower) => {
-                    self.version = lower;
-                    self.hurry(now, why, None)
-                }
-                None => {
-                    // Nothing lower to try: from the top again, later.
-                    self.version = OPEN_VERSION;
-                    self.fail(now, why, None)
-                }
+                Some(lower) => self.lower(lower, why),
+                // "If the router requests Q == 0 and it still fails …
+                // negotiation is hopeless" (8210bis §7). From the top
+                // again, after the wait.
+                None => self.fail(now, why, None),
             },
             // RFC 8210 §5.1: a cache that finds the Session ID of a
             // Serial Query is not its own ends the session with Corrupt
@@ -691,13 +781,28 @@ impl Session {
                 actions.push(Action::Flush);
                 actions
             }
-            // No Data Available (§8.4: Reset Queries until the cache has
-            // data again; what is held stays in use), and every fatal
-            // error: the same query would meet the same answer.
-            _ => {
+            // Not fatal in this version. No Data Available (8210bis
+            // §8.4: Reset Queries until the cache has data again),
+            // Unsupported Protocol Version past the first answer ("data
+            // previously learned need not be flushed", §12), Cache
+            // Restart (§8.7: the Retry interval, and the Expire
+            // interval is what takes the data if the cache stays
+            // away). What is held stays in use, and the next query asks
+            // for everything: the same one would meet the same answer.
+            Some(code) if !code.is_fatal(self.version) => {
                 self.held = None;
                 self.fail(now, why, None)
             }
+            // 8210bis §8.8: the operator of the cache "wishes all client
+            // routers to flush all data learned from the cache", and the
+            // router retries "using the default Retry Interval". The
+            // cache's own intervals go with its data.
+            Some(ErrorCode::CacheShutdown) => {
+                self.received = None;
+                self.timers = self.overrides.over(Timers::DEFAULT);
+                self.fatal(now, why, None)
+            }
+            _ => self.fatal(now, why, None),
         }
     }
 
@@ -739,14 +844,22 @@ impl Session {
                 if session_id != held.session_id {
                     return self.mismatch(now, packet, session_id, held.session_id);
                 }
-                Pending::Delta(BTreeMap::new())
+                Pending::Delta {
+                    vrps: BTreeMap::new(),
+                    aspas: BTreeMap::new(),
+                }
             }
-            (Phase::Query(Query::Reset), _) => Pending::Full(BTreeSet::new()),
+            (Phase::Query(Query::Reset), _) => Pending::Full {
+                vrps: BTreeSet::new(),
+                aspas: BTreeMap::new(),
+            },
             _ => return self.unexpected(now, packet),
         };
         self.phase = Phase::Receiving {
             session_id,
             pending,
+            aspa_pdus: 0,
+            provider_ases: 0,
         };
         Vec::new()
     }
@@ -760,28 +873,28 @@ impl Session {
         packet: &Packet,
         announce: bool,
         vrp: Option<Vrp>,
-        holds: &dyn Fn(&Vrp) -> bool,
+        holds: &dyn Holdings,
     ) -> Vec<Action> {
         let (Phase::Receiving { pending, .. }, Some(vrp)) = (&mut self.phase, vrp) else {
             return self.unexpected(now, packet);
         };
         let changed = match pending {
-            Pending::Full(vrps) => {
+            Pending::Full { vrps, .. } => {
                 if announce {
                     vrps.insert(vrp)
                 } else {
                     vrps.remove(&vrp)
                 }
             }
-            Pending::Delta(changes) => {
-                let had = changes.get(&vrp).copied().unwrap_or_else(|| holds(&vrp));
+            Pending::Delta { vrps, .. } => {
+                let had = vrps.get(&vrp).copied().unwrap_or_else(|| holds.vrp(&vrp));
                 if had != announce {
-                    changes.insert(vrp, announce);
+                    vrps.insert(vrp, announce);
                 }
                 had != announce
             }
         };
-        let len = pending.len();
+        let len = pending.vrps();
         if !changed {
             let code = if announce {
                 ErrorCode::DuplicateAnnouncement
@@ -793,21 +906,101 @@ impl Session {
                 vrp.prefix, vrp.max_len, vrp.asn
             );
             let report = self.report(code, packet, &why);
-            self.held = None;
-            return self.fail(now, why, Some(report));
+            return self.fatal(now, why, Some(report));
         }
         if len > self.max_vrps {
-            let why = format!("more than {} VRPs in one answer", self.max_vrps);
-            // RFC 8210 §5.11: an error that is not about one PDU carries
-            // none.
-            let report = Packet::new(
-                self.version,
-                Pdu::ErrorReport(ErrorReport::new(ErrorCode::InternalError, &[], &why)),
+            return self.too_much(
+                now,
+                format!("more than {} VRPs in one answer", self.max_vrps),
             );
-            self.held = None;
-            return self.fail(now, why, Some(report));
         }
         Vec::new()
+    }
+
+    /// An ASPA PDU: the record of a customer AS, announced or withdrawn
+    /// (8210bis §5.12). A cache has one record for a customer AS. An
+    /// announcement "replaces the previous one", so one for a customer
+    /// AS the cache has a record of is no error, as it is for a prefix.
+    /// A withdrawal of a record the cache does not have is one (§12,
+    /// code 6).
+    ///
+    /// The list of an announcement is in order, without an AS twice and
+    /// with AS 0 only alone: the codec does not read one that is not.
+    /// What a withdrawal carries after the customer AS is not looked
+    /// at.
+    fn aspa(
+        &mut self,
+        now: Instant,
+        packet: &Packet,
+        aspa: &Aspa,
+        holds: &dyn Holdings,
+    ) -> Vec<Action> {
+        let Phase::Receiving {
+            pending,
+            aspa_pdus,
+            provider_ases,
+            ..
+        } = &mut self.phase
+        else {
+            return self.unexpected(now, packet);
+        };
+        let customer = aspa.customer;
+        let known = match pending {
+            Pending::Full { aspas, .. } => {
+                if aspa.announce {
+                    aspas.insert(customer, aspa.providers.clone());
+                    true
+                } else {
+                    aspas.remove(&customer).is_some()
+                }
+            }
+            Pending::Delta { aspas, .. } => {
+                let had = match aspas.get(&customer) {
+                    Some(change) => change.is_some(),
+                    None => holds.aspa(customer).is_some(),
+                };
+                if aspa.announce {
+                    aspas.insert(customer, Some(aspa.providers.clone()));
+                } else if had {
+                    aspas.insert(customer, None);
+                }
+                aspa.announce || had
+            }
+        };
+        // Counted as they come, whatever they come to: a customer AS
+        // announced a thousand times is a thousand PDUs to keep.
+        *aspa_pdus += 1;
+        if aspa.announce {
+            *provider_ases += aspa.providers.len();
+        }
+        let (pdus, ases) = (*aspa_pdus, *provider_ases);
+        if !known {
+            let code = ErrorCode::WithdrawalOfUnknownRecord;
+            let why = format!("{code}: ASPA of AS {customer}");
+            let report = self.report(code, packet, &why);
+            return self.fatal(now, why, Some(report));
+        }
+        if pdus > self.max_aspas {
+            let why = format!("more than {} ASPA PDUs in one answer", self.max_aspas);
+            return self.too_much(now, why);
+        }
+        if ases > self.max_provider_ases {
+            let why = format!(
+                "more than {} provider ASes in the ASPA PDUs of one answer",
+                self.max_provider_ases
+            );
+            return self.too_much(now, why);
+        }
+        Vec::new()
+    }
+
+    /// The cache sends more than is kept from one cache: the session
+    /// ends with Internal Error.
+    fn too_much(&mut self, now: Instant, why: String) -> Vec<Action> {
+        // RFC 8210 §5.11: an error that is not about one PDU carries
+        // none.
+        let report = self.error(ErrorCode::InternalError, &[], &why);
+        self.fatal(now, why, Some(report))
     }
 
     fn end_of_data(
@@ -815,12 +1008,13 @@ impl Session {
         now: Instant,
         packet: &Packet,
         end: &EndOfData,
-        holds: &dyn Fn(&Vrp) -> bool,
+        holds: &dyn Holdings,
     ) -> Vec<Action> {
         let (session_id, pending) = match std::mem::replace(&mut self.phase, Phase::Synced) {
             Phase::Receiving {
                 session_id,
                 pending,
+                ..
             } => (session_id, pending),
             other => {
                 self.phase = other;
@@ -832,22 +1026,54 @@ impl Session {
             return self.mismatch(now, packet, end.session_id, session_id);
         }
         let update = match pending {
-            Pending::Full(vrps) => Update::Full(vrps),
-            Pending::Delta(changes) => {
+            Pending::Full { vrps, aspas } => Update::Full { vrps, aspas },
+            Pending::Delta { vrps, aspas } => {
+                // What the cache holds here once the changes are made.
+                let mut after = holds.totals();
                 let (mut announce, mut withdraw) = (Vec::new(), Vec::new());
-                for (vrp, has) in changes {
+                for (vrp, has) in vrps {
                     // Announced and withdrawn again in one answer comes
                     // to no change.
-                    if has == holds(&vrp) {
+                    if has == holds.vrp(&vrp) {
                         continue;
                     }
                     if has {
+                        after.vrps += 1;
                         announce.push(vrp);
                     } else {
+                        after.vrps = after.vrps.saturating_sub(1);
                         withdraw.push(vrp);
                     }
                 }
-                Update::Delta { announce, withdraw }
+                let (mut aspa_announce, mut aspa_withdraw) = (Vec::new(), Vec::new());
+                for (customer, record) in aspas {
+                    let had = holds.aspa(customer);
+                    if let Some(had) = had {
+                        after.aspas = after.aspas.saturating_sub(1);
+                        after.providers = after.providers.saturating_sub(had);
+                    }
+                    match record {
+                        Some(providers) => {
+                            after.aspas += 1;
+                            after.providers += providers.len();
+                            aspa_announce.push((customer, providers));
+                        }
+                        None if had.is_some() => aspa_withdraw.push(customer),
+                        // Announced and withdrawn again in one answer.
+                        None => {}
+                    }
+                }
+                // An answer is held to the bounds as it comes. A series
+                // of them, each within the bounds, is held to them here.
+                if let Some(why) = self.beyond(after) {
+                    return self.too_much(now, why);
+                }
+                Update::Delta {
+                    announce,
+                    withdraw,
+                    aspa_announce,
+                    aspa_withdraw,
+                }
             }
         };
         self.held = Some(Held {
@@ -875,6 +1101,25 @@ impl Session {
             actions.push(self.query(now));
         }
         actions
+    }
+
+    /// The first bound `totals` is beyond, as a line of text.
+    fn beyond(&self, totals: Totals) -> Option<String> {
+        if totals.vrps > self.max_vrps {
+            Some(format!("more than {} VRPs from the cache", self.max_vrps))
+        } else if totals.aspas > self.max_aspas {
+            Some(format!(
+                "more than {} ASPA records from the cache",
+                self.max_aspas
+            ))
+        } else if totals.providers > self.max_provider_ases {
+            Some(format!(
+                "more than {} provider ASes in the ASPA records of the cache",
+                self.max_provider_ases
+            ))
+        } else {
+            None
+        }
     }
 
     /// RFC 8210 §8.3: the cache cannot say what changed since the serial
@@ -914,9 +1159,29 @@ impl Session {
     fn report(&self, code: ErrorCode, about: &Packet, text: &str) -> Packet {
         let mut pdu = BytesMut::new();
         about.emit(&mut pdu);
+        self.error(code, &pdu, text)
+    }
+
+    /// An Error Report of this session, about the octets `pdu` or, with
+    /// none, about no PDU. Every one the session sends is made here.
+    ///
+    /// "Implementations MUST send errors only with error codes that were
+    /// defined by the specification that corresponds to the version of
+    /// the relevant session" (8210bis §12). RFC 6810 has no Unexpected
+    /// Protocol Version: a PDU of another version inside a version 0
+    /// session is reported with the code it has for that: "The Protocol
+    /// Version is not known by the receiver of the PDU". Nothing else
+    /// the session finds wrong has a code of a higher version than its
+    /// own; if it did, Corrupt Data is in every version.
+    fn error(&self, code: ErrorCode, pdu: &[u8], text: &str) -> Packet {
+        let code = match code {
+            code if code.in_version(self.version) => code,
+            ErrorCode::UnexpectedVersion => ErrorCode::UnsupportedVersion,
+            _ => ErrorCode::CorruptData,
+        };
         Packet::new(
             self.version,
-            Pdu::ErrorReport(ErrorReport::new(code, &pdu, text)),
+            Pdu::ErrorReport(ErrorReport::new(code, pdu, text)),
         )
     }
 
@@ -928,8 +1193,7 @@ impl Session {
             self.state().as_str()
         );
         let report = self.report(ErrorCode::CorruptData, packet, &why);
-        self.held = None;
-        self.fail(now, why, Some(report))
+        self.fatal(now, why, Some(report))
     }
 
     /// RFC 8210 §5.1: the Session ID is not the one the data came under.
@@ -972,6 +1236,27 @@ impl Session {
         self.phase = Phase::Retry;
         self.retry_at = Some(now + secs(self.timers.retry));
         vec![Action::Close(report)]
+    }
+
+    /// The session ends on an error its version calls fatal. In version
+    /// 2 "the router MUST flush all data learned from that cache"
+    /// (8210bis §12); RFC 8210 and RFC 6810 have no such rule, and the
+    /// data of a session in their versions stays in use until Expire.
+    /// A session is one of version 2 once the cache has answered in it
+    /// on this connection. Either way the next query asks for
+    /// everything.
+    fn fatal(&mut self, now: Instant, why: String, report: Option<Packet>) -> Vec<Action> {
+        // The Expire interval runs while there is data to drop.
+        let flush = self.negotiated && self.version >= Version::V2 && self.expire_at.is_some();
+        self.held = None;
+        if !flush {
+            return self.fail(now, why, report);
+        }
+        self.forget();
+        let why = format!("{why}: the cache's data is dropped");
+        let mut actions = self.fail(now, why, report);
+        actions.push(Action::Flush);
+        actions
     }
 
     /// As [`Self::fail`], but connect again at once, unless that was

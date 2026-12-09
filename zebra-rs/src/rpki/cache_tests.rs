@@ -364,18 +364,18 @@ impl Lab {
     /// Session ID 7 and serial 1.
     fn first_answer(&mut self, secs: u64, dial: &mut Dial, vrps: &[Vrp]) {
         self.open(secs, dial);
-        assert_eq!(sent(dial), ["send v1 Reset Query"]);
+        assert_eq!(sent(dial), ["send v2 Reset Query"]);
         let mut pdus = vec![response(7)];
         pdus.extend(vrps.iter().copied().map(announce));
         pdus.push(end(7, 1));
         self.pdus(secs, dial, pdus);
     }
 
-    /// Version 1 PDUs from the cache, in one event.
+    /// Version 2 PDUs from the cache, in one event.
     fn pdus(&mut self, secs: u64, dial: &Dial, pdus: Vec<Pdu>) {
         let pdus = pdus
             .into_iter()
-            .map(|pdu| Packet::new(Version::V1, pdu))
+            .map(|pdu| Packet::new(Version::V2, pdu))
             .collect();
         self.event(secs, dial, ConnEvent::Pdus(pdus));
     }
@@ -391,7 +391,7 @@ impl Lab {
         self.commit(secs);
         let mut dial = self.dial();
         self.open(secs, &dial);
-        assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+        assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
         let mut pdus = vec![response(7)];
         pdus.extend(vrps.iter().copied().map(announce));
         pdus.push(end(7, 1));
@@ -406,7 +406,7 @@ impl Lab {
         self.pdus(secs, dial, vec![notify(7, from + 1)]);
         assert_eq!(
             sent(dial),
-            [format!("send v1 Serial Query session 7 serial {from}")]
+            [format!("send v2 Serial Query session 7 serial {from}")]
         );
         let mut pdus = vec![response(7)];
         pdus.extend(changes);
@@ -648,7 +648,7 @@ fn a_cache_is_dialed_asked_and_its_answer_installed_in_one_step() {
     assert_eq!(sent(&mut dial), NONE);
 
     lab.open(0, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
 
     lab.pdus(0, &dial, vec![response(7), announce(a()), announce(c())]);
     assert_eq!(lab.table(), NONE);
@@ -688,7 +688,7 @@ fn an_answer_and_what_follows_it_in_one_read_are_taken_in_order() {
         vec![response(7), announce(a()), end(7, 1), notify(7, 2)],
     );
     assert_eq!(lab.table(), [format!("{A} c1")]);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
 
     // The answer to that is checked against what the first one left:
     // the withdrawal is of a VRP that is held.
@@ -724,7 +724,7 @@ fn what_follows_the_pdu_that_ended_the_session_is_not_looked_at() {
     let said = sent(&mut dial);
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(
-        said[0].starts_with("close v1 Error Report 7 (Duplicate Announcement Received)"),
+        said[0].starts_with("close v2 Error Report 7 (Duplicate Announcement Received)"),
         "{said:?}"
     );
     assert_eq!(said[1], "closed");
@@ -819,9 +819,9 @@ fn a_vrp_is_told_from_the_others_of_its_prefix() {
 
     // The cache is asked for everything again, and has two of the four.
     lab.pdus(2, &dial, vec![notify(7, 3)]);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 2"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 2"]);
     lab.pdus(2, &dial, vec![Pdu::CacheReset]);
-    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
     let all = vec![response(7), announce(longer), announce(other), end(7, 3)];
     lab.pdus(2, &dial, all);
     assert_eq!(
@@ -856,7 +856,7 @@ fn a_large_answer_is_installed_whole() {
     assert_eq!(sent(&mut dial), ["closed"]);
     let mut dial = lab.dial();
     lab.open(5, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
     // The old answer is in use until the new one is complete.
     lab.pdus(5, &dial, vec![response(8), announce(many[0])]);
     assert_eq!(lab.rpki.db.read().v4_len(), 10_003);
@@ -907,7 +907,7 @@ fn the_data_of_a_cache_that_is_gone_stays_until_expire() {
     // When it does come back it is asked for everything.
     lab.open(1000, &retry);
     let mut retry = retry;
-    assert_eq!(sent(&mut retry), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut retry), ["send v2 Reset Query"]);
 }
 
 /// RFC 8210 §5.1: a Session ID that does not match takes the data at
@@ -922,8 +922,8 @@ fn another_session_id_takes_the_data_at_once() {
     assert_eq!(
         sent(&mut dial),
         [
-            "send v1 Serial Query session 7 serial 1",
-            "close v1 Error Report 0 (Corrupt Data): \
+            "send v2 Serial Query session 7 serial 1",
+            "close v2 Error Report 0 (Corrupt Data): \
              Session ID 8, not 7: the cache's data is dropped",
             "closed"
         ]
@@ -944,7 +944,7 @@ fn another_session_id_takes_the_data_at_once() {
     assert_eq!(lab.table(), NONE);
 
     lab.open(5, &again);
-    assert_eq!(sent(&mut again), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut again), ["send v2 Reset Query"]);
     lab.pdus(5, &again, vec![response(8), announce(a()), end(8, 2)]);
     assert_eq!(lab.table(), [format!("{A} c1")]);
 }
@@ -953,19 +953,23 @@ fn another_session_id_takes_the_data_at_once() {
 fn what_cannot_be_read_is_answered_and_the_session_ends() {
     let mut lab = Lab::new();
     let mut dial = lab.synced("c1", "192.0.2.1", 0, &[a()]);
-    let bad = vec![1u8, 99, 0, 0, 0, 0, 0, 8];
+    lab.told();
+    let bad = vec![2u8, 99, 0, 0, 0, 0, 0, 8];
     let error = Packet::parse(&bad).unwrap_err();
     lab.event(5, &dial, ConnEvent::Garbled { error, front: bad });
     let said = sent(&mut dial);
     assert_eq!(said.len(), 2, "{said:?}");
     assert!(
-        said[0].starts_with("close v1 Error Report 5 (Unsupported PDU Type)"),
+        said[0].starts_with("close v2 Error Report 5 (Unsupported PDU Type)"),
         "{said:?}"
     );
     assert_eq!(said[1], "closed");
     assert_eq!(lab.state("c1"), State::Retry);
-    // The data stays.
-    assert_eq!(lab.table(), [format!("{A} c1")]);
+    // The error is fatal, and the session one of version 2: the data
+    // goes with it (8210bis §12), and the subscriber is told.
+    assert_eq!(lab.table(), NONE);
+    assert_eq!(lab.told(), [changed(&["192.0.2.0/24"], &[])]);
+    assert_eq!(lab.rpki.caches["c1"].session.stats.flushes, 1);
 }
 
 #[test]
@@ -989,7 +993,7 @@ fn clear_starts_a_cache_over_and_keeps_its_data_meanwhile() {
     assert_eq!(lab.told(), []);
 
     lab.open(5, &d1);
-    assert_eq!(sent(&mut d1), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut d1), ["send v2 Reset Query"]);
     lab.pdus(5, &d1, vec![response(9), announce(b()), end(9, 1)]);
     assert_eq!(lab.table(), [format!("{B} c1"), format!("{C} c2")]);
     assert_eq!(lab.told(), [changed(&["192.0.2.0/24"], &[])]);
@@ -1031,7 +1035,7 @@ fn a_changed_address_or_port_starts_the_cache_over() {
     // What was learned at the old one stays in use meanwhile.
     assert_eq!(lab.table(), [format!("{A} c1")]);
     lab.open(6, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
 
     // The address.
     lab.delete("c1 address 192.0.2.1");
@@ -1312,7 +1316,7 @@ fn a_vrf_about_to_go_has_its_connections_closed_under_a_hold() {
     let mut d1 = dials.remove(0);
     assert_eq!(d1.how.vrf, Some(device("mgmt", 100, 9)));
     lab.open(4, &d1);
-    assert_eq!(sent(&mut d1), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut d1), ["send v2 Serial Query session 7 serial 1"]);
 
     // A cache of the VRF with no connection, between two attempts: it
     // waits for the VRF as the others do, and holds nothing.
@@ -1384,7 +1388,7 @@ fn a_cache_in_a_vrf_waits_for_the_vrf() {
     let mut dial = lab.dial();
     assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 9)));
     lab.open(5, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
     lab.pdus(5, &dial, vec![response(7), end(7, 1)]);
     assert_eq!(lab.standing("c1"), "synced");
 
@@ -1395,7 +1399,7 @@ fn a_cache_in_a_vrf_waits_for_the_vrf() {
     let mut dial = lab.dial();
     assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 11)));
     lab.open(6, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
     // And another table.
     lab.vrf_add(7, "mgmt", 102, 11);
     assert_eq!(sent(&mut dial), ["closed"]);
@@ -1425,7 +1429,7 @@ fn the_vrf_is_part_of_which_cache_it_is() {
     let mut dial = lab.dial();
     assert_eq!(dial.how.vrf, Some(device("mgmt", 100, 7)));
     lab.open(1, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
     assert_eq!(lab.table(), [format!("{A} c1")]);
     lab.pdus(1, &dial, vec![response(9), announce(b()), end(9, 4)]);
     assert_eq!(lab.table(), [format!("{B} c1")]);
@@ -1441,7 +1445,7 @@ fn the_vrf_is_part_of_which_cache_it_is() {
     let mut dial = lab.dial();
     assert_eq!(dial.how.vrf, Some(device("red", 101, 8)));
     lab.open(3, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
     lab.pdus(3, &dial, vec![response(9), announce(b()), end(9, 4)]);
 
     // Out of the VRF, into the global table.
@@ -1451,7 +1455,7 @@ fn the_vrf_is_part_of_which_cache_it_is() {
     let mut dial = lab.dial();
     assert_eq!(dial.how.vrf, None);
     lab.open(4, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
 }
 
 /// `clear rpki cache` on a cache that waits is kept for when it starts.
@@ -1474,14 +1478,14 @@ fn a_clear_of_a_cache_that_waits_is_not_lost() {
     lab.vrf_add(3, "mgmt", 100, 7);
     let mut dial = lab.dial();
     lab.open(3, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Reset Query"]);
+    assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
     // Once: the next time it is the cache it was.
     lab.pdus(3, &dial, vec![response(7), announce(a()), end(7, 1)]);
     lab.vrf_del(4, "mgmt");
     lab.vrf_add(5, "mgmt", 100, 7);
     let mut dial = lab.dial();
     lab.open(5, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
 }
 
 /// `source-address` is where the connection is made from. Another one
@@ -1504,7 +1508,7 @@ fn a_connection_is_made_from_the_source_address() {
     let mut dial = lab.dial();
     assert_eq!(dial.how.source, Some("192.0.2.8".parse().unwrap()));
     lab.open(1, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
     lab.pdus(1, &dial, vec![response(7), end(7, 1)]);
 
     // The same one set again is nothing.
@@ -1579,7 +1583,7 @@ fn a_cache_with_tcp_ao_is_never_dialed_without_its_key() {
     let mut dial = lab.dial();
     assert_eq!(dial.how.ao, Some(key("changed")));
     lab.open(4, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
     lab.pdus(4, &dial, vec![response(7), end(7, 1)]);
 
     // The chain is deleted: no session, and the data until Expire.
@@ -1591,7 +1595,7 @@ fn a_cache_with_tcp_ao_is_never_dialed_without_its_key() {
     lab.key_chain(6, "RTR", Some(chain(1, "changed")));
     let mut dial = lab.dial();
     lab.open(6, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
     lab.pdus(6, &dial, vec![response(7), end(7, 1)]);
 
     // Whether the MAC covers the TCP options is part of the key.
@@ -1648,7 +1652,7 @@ fn a_cache_with_tcp_ao_is_never_dialed_without_its_key() {
     let mut dial = lab.dial();
     assert_eq!(dial.how.ao, None);
     lab.open(12, &dial);
-    assert_eq!(sent(&mut dial), ["send v1 Serial Query session 7 serial 1"]);
+    assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
 }
 
 /// The key of a chain is its lowest key that TCP-AO can use... as a BGP
@@ -1784,6 +1788,7 @@ fn show_names_the_sources_and_the_caches() {
         show::summary(&lab.rpki, lab.at(100), false).unwrap(),
         "RPKI validation database\n\
          \x20 VRPs: 2 (IPv4 1, IPv6 1)\n\
+         \x20 ASPA records: 0\n\
          \x20 Sources:\n\
          \x20   rtr1: 2, synced\n\
          \x20   rtr2: 0, idle (no address)\n\
@@ -1796,10 +1801,10 @@ fn show_names_the_sources_and_the_caches() {
     assert_eq!(
         json["sources"],
         serde_json::json!([
-            {"source": "rtr1", "vrps": 2, "state": "synced"},
-            {"source": "rtr2", "vrps": 0, "state": "idle (no address)"},
-            {"source": "rtr3", "vrps": 0, "state": "retry"},
-            {"source": "static", "vrps": 1},
+            {"source": "rtr1", "vrps": 2, "aspas": 0, "state": "synced"},
+            {"source": "rtr2", "vrps": 0, "aspas": 0, "state": "idle (no address)"},
+            {"source": "rtr3", "vrps": 0, "aspas": 0, "state": "retry"},
+            {"source": "static", "vrps": 1, "aspas": 0},
         ])
     );
 
@@ -1808,9 +1813,10 @@ fn show_names_the_sources_and_the_caches() {
         "RPKI cache rtr1\n\
          \x20 Address: 192.0.2.1, port 323\n\
          \x20 State: synced, for 00:01:40\n\
-         \x20 Protocol version: 1\n\
+         \x20 Protocol version: 2\n\
          \x20 Session ID: 7, serial: 1\n\
          \x20 VRPs: 2 (IPv4 1, IPv6 1)\n\
+         \x20 ASPA records: 0 (provider ASes 0)\n\
          \x20 Intervals in seconds:\n\
          \x20             Configured  Received  In use  Remaining\n\
          \x20   Refresh            -       300     300   00:03:20\n\
@@ -1824,9 +1830,10 @@ fn show_names_the_sources_and_the_caches() {
          RPKI cache rtr2\n\
          \x20 Address: not configured\n\
          \x20 State: idle (no address), for 00:01:40\n\
-         \x20 Protocol version: 1\n\
+         \x20 Protocol version: 2\n\
          \x20 Session ID: none\n\
          \x20 VRPs: 0 (IPv4 0, IPv6 0)\n\
+         \x20 ASPA records: 0 (provider ASes 0)\n\
          \x20 Intervals in seconds:\n\
          \x20             Configured  Received  In use  Remaining\n\
          \x20   Refresh            -         -    3600          -\n\
@@ -1840,9 +1847,10 @@ fn show_names_the_sources_and_the_caches() {
          RPKI cache rtr3\n\
          \x20 Address: 2001:db8::3, port 8282\n\
          \x20 State: retry, for 00:00:10\n\
-         \x20 Protocol version: 1\n\
+         \x20 Protocol version: 2\n\
          \x20 Session ID: none\n\
          \x20 VRPs: 0 (IPv4 0, IPv6 0)\n\
+         \x20 ASPA records: 0 (provider ASes 0)\n\
          \x20 Intervals in seconds:\n\
          \x20             Configured  Received  In use  Remaining\n\
          \x20   Refresh            -         -    3600          -\n\
@@ -1879,8 +1887,9 @@ fn show_names_the_sources_and_the_caches() {
             "port": 8282,
             "state": "retry",
             "state_seconds": 10,
-            "protocol_version": 1,
+            "protocol_version": 2,
             "vrps": {"total": 0, "ipv4": 0, "ipv6": 0},
+            "aspas": {"records": 0, "provider_ases": 0},
             "refresh": {"in_use": 3600},
             "retry": {"configured": 30, "in_use": 30, "remaining": 20},
             "expire": {"in_use": 7200},
@@ -1903,10 +1912,11 @@ fn show_names_the_sources_and_the_caches() {
             "port": 323,
             "state": "synced",
             "state_seconds": 100,
-            "protocol_version": 1,
+            "protocol_version": 2,
             "session_id": 7,
             "serial": 1,
             "vrps": {"total": 2, "ipv4": 1, "ipv6": 1},
+            "aspas": {"records": 0, "provider_ases": 0},
             "refresh": {"received": 300, "in_use": 300, "remaining": 200},
             "retry": {"received": 60, "in_use": 60},
             "expire": {"received": 900, "in_use": 900, "remaining": 800},
@@ -1966,6 +1976,7 @@ fn show_says_how_a_cache_is_reached() {
         show::summary(&lab.rpki, lab.at(10), false).unwrap(),
         "RPKI validation database\n\
          \x20 VRPs: 0 (IPv4 0, IPv6 0)\n\
+         \x20 ASPA records: 0\n\
          \x20 Sources:\n\
          \x20   rtr1: 0, idle (vrf mgmt not ready)\n\
          \x20   static: 0\n\
@@ -2162,13 +2173,13 @@ async fn by_the_clock() {
     assert_eq!(dial.remote, "192.0.2.1:323".parse().unwrap());
 
     // The connection's events come in through the queue.
-    let v1 = |pdu| Packet::new(Version::V1, pdu);
+    let v2 = |pdu| Packet::new(Version::V2, pdu);
     dial.events.send((dial.id, ConnEvent::Open)).await.unwrap();
     assert!(matches!(
         dial.rx.recv().await,
-        Some(ConnCmd::Send(packet)) if packet == v1(Pdu::ResetQuery)
+        Some(ConnCmd::Send(packet)) if packet == v2(Pdu::ResetQuery)
     ));
-    let pdus = vec![v1(response(7)), v1(announce(a())), v1(end(7, 1))];
+    let pdus = vec![v2(response(7)), v2(announce(a())), v2(end(7, 1))];
     dial.events
         .send((dial.id, ConnEvent::Pdus(pdus)))
         .await
@@ -2187,7 +2198,7 @@ async fn by_the_clock() {
     assert_eq!(synced.elapsed(), Duration::from_secs(300));
     assert!(matches!(
         query,
-        Some(ConnCmd::Send(packet)) if packet == v1(Pdu::SerialQuery { session_id: 7, serial: 1 })
+        Some(ConnCmd::Send(packet)) if packet == v2(Pdu::SerialQuery { session_id: 7, serial: 1 })
     ));
 
     // No answer: a minute later the connection is closed.
@@ -2465,7 +2476,7 @@ async fn over_tcp() {
     fn wire(pdus: &[Pdu]) -> BytesMut {
         let mut out = BytesMut::new();
         for pdu in pdus {
-            Packet::new(Version::V1, pdu.clone()).emit(&mut out);
+            Packet::new(Version::V2, pdu.clone()).emit(&mut out);
         }
         out
     }
@@ -2545,20 +2556,324 @@ async fn over_tcp() {
 
     // A PDU of no known type: the Error Report, and the connection
     // closed behind it.
-    cache.write_all(&[1u8, 99, 0, 0, 0, 0, 0, 8]).await.unwrap();
+    cache.write_all(&[2u8, 99, 0, 0, 0, 0, 0, 8]).await.unwrap();
     let mut rest = Vec::new();
     cache.read_to_end(&mut rest).await.unwrap();
     let report = Packet::parse(&rest).unwrap();
+    assert_eq!(report.version, Version::V2);
     match report.pdu {
         Pdu::ErrorReport(report) => {
             assert_eq!(report.code, 5);
-            assert_eq!(report.pdu, [1u8, 99, 0, 0, 0, 0, 0, 8]);
+            assert_eq!(report.pdu, [2u8, 99, 0, 0, 0, 0, 0, 8]);
         }
         other => panic!("{other:?}"),
     }
-    // The data stays.
+    // A fatal error in a version 2 session: the data goes with it.
+    assert_eq!(told.recv().await, Some(changed(&[], &["2001:db8::/32"])));
     assert_eq!(
         db.validate("2001:db8::/32".parse().unwrap(), OriginAs::As(65003)),
-        RpkiState::Valid
+        RpkiState::NotFound
     );
+}
+
+/// AS `customer` names `providers`: an ASPA PDU, as a version 2 cache
+/// sends it.
+fn aspa(customer: u32, providers: &[u32]) -> Pdu {
+    Pdu::Aspa(rtr_packet::Aspa {
+        announce: true,
+        customer,
+        providers: providers.to_vec(),
+    })
+}
+
+/// The cache has no record for `customer` any more.
+fn no_aspa(customer: u32) -> Pdu {
+    Pdu::Aspa(rtr_packet::Aspa {
+        announce: false,
+        customer,
+        providers: Vec::new(),
+    })
+}
+
+impl Lab {
+    /// The ASPA records in effect: `customer: providers (sources)`.
+    fn aspas(&self) -> Vec<String> {
+        let table = self.rpki.db.aspa();
+        table
+            .iter()
+            .map(|entry| {
+                let providers: Vec<String> = entry.providers.iter().map(u32::to_string).collect();
+                let sources: Vec<&str> = self
+                    .rpki
+                    .caches
+                    .values()
+                    .filter(|cache| entry.sources() & cache.source != 0)
+                    .map(|cache| cache.name.as_str())
+                    .collect();
+                format!(
+                    "{}: {} ({})",
+                    entry.customer,
+                    providers.join(" "),
+                    sources.join(",")
+                )
+            })
+            .collect()
+    }
+
+    /// The ASPA records and the provider ASes the task counts for the
+    /// cache `name`.
+    fn aspa_counts(&self, name: &str) -> (usize, usize) {
+        let cache = &self.rpki.caches[name];
+        (cache.aspas, cache.providers)
+    }
+
+    /// A cache `name` at `address`, configured and synced at `secs` with
+    /// the ASPA records `aspas`, under Session ID 7 and serial 1.
+    fn synced_with_aspas(
+        &mut self,
+        name: &str,
+        address: &str,
+        secs: u64,
+        aspas: &[(u32, &[u32])],
+    ) -> Dial {
+        self.set(&format!("{name} address {address}"));
+        self.commit(secs);
+        let mut dial = self.dial();
+        self.open(secs, &dial);
+        assert_eq!(sent(&mut dial), ["send v2 Reset Query"]);
+        let mut pdus = vec![response(7)];
+        pdus.extend(
+            aspas
+                .iter()
+                .map(|(customer, providers)| aspa(*customer, providers)),
+        );
+        pdus.push(end(7, 1));
+        self.pdus(secs, &dial, pdus);
+        assert_eq!(self.state(name), State::Synced);
+        dial
+    }
+}
+
+/// 8210bis §5.12 and §10: the ASPA records of a version 2 cache are in
+/// the table from its End of Data on, each under the cache's name, and
+/// what is in effect for a customer AS is what any cache names for it.
+#[test]
+fn the_aspa_records_of_the_caches_are_in_the_table() {
+    let mut lab = Lab::new();
+    let mut d1 = lab.synced_with_aspas(
+        "c1",
+        "192.0.2.1",
+        0,
+        &[(64496, &[64497, 64498]), (64499, &[0])],
+    );
+    assert_eq!(lab.aspas(), ["64496: 64497 64498 (c1)", "64499: 0 (c1)"]);
+    assert_eq!(lab.aspa_counts("c1"), (2, 3));
+    // An ASPA record is no VRP: origin validation has nothing new.
+    assert_eq!(lab.table(), NONE);
+    assert_eq!(lab.told(), []);
+
+    // A second cache: a provider the first does not name, a provider
+    // for the AS the first has AS 0 for, and a customer AS of its own.
+    let d2 = lab.synced_with_aspas(
+        "c2",
+        "192.0.2.2",
+        1,
+        &[
+            (64496, &[64498, 64500]),
+            (64499, &[64497]),
+            (64501, &[64497]),
+        ],
+    );
+    assert_eq!(
+        lab.aspas(),
+        [
+            "64496: 64497 64498 64500 (c1,c2)",
+            "64499: 64497 (c1,c2)",
+            "64501: 64497 (c2)",
+        ]
+    );
+    assert_eq!(lab.aspa_counts("c1"), (2, 3));
+    assert_eq!(lab.aspa_counts("c2"), (3, 4));
+
+    // A delta: one record in the place of another, one gone, one new.
+    lab.changes(
+        2,
+        &mut d1,
+        1,
+        vec![
+            aspa(64496, &[64497]),
+            no_aspa(64499),
+            aspa(64502, &[64503, 64504]),
+        ],
+    );
+    assert_eq!(
+        lab.aspas(),
+        [
+            "64496: 64497 64498 64500 (c1,c2)",
+            "64499: 64497 (c2)",
+            "64501: 64497 (c2)",
+            "64502: 64503 64504 (c1)",
+        ]
+    );
+    assert_eq!(lab.aspa_counts("c1"), (2, 3));
+    assert_eq!(lab.state("c1"), State::Synced);
+
+    // What `show rpki aspa` makes of it.
+    assert_eq!(
+        lab.show("/show/rpki/aspa", &[], false),
+        "Customer AS  Providers          Source\n\
+         64496        64497 64498 64500  c1,c2\n\
+         64499        64497              c2\n\
+         64501        64497              c2\n\
+         64502        64503 64504        c1\n"
+    );
+    assert_eq!(
+        lab.show("/show/rpki/aspa/customer", &["64496"], false),
+        "ASPA record of AS 64496\n\
+         \x20 Providers in effect: 64497 64498 64500\n\
+         \x20 From c1: 64497\n\
+         \x20 From c2: 64498 64500\n"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&lab.show("/show/rpki/aspa/customer", &["64496"], true)).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!([{
+            "customer_as": 64496,
+            "providers": [64497, 64498, 64500],
+            "sources": [
+                { "source": "c1", "providers": [64497] },
+                { "source": "c2", "providers": [64498, 64500] },
+            ],
+        }])
+    );
+    let summary = show::summary(&lab.rpki, lab.at(3), false).unwrap();
+    assert!(summary.contains("\n  ASPA records: 4\n"), "{summary}");
+    let json: serde_json::Value =
+        serde_json::from_str(&show::summary(&lab.rpki, lab.at(3), true).unwrap()).unwrap();
+    assert_eq!(json["aspas"], 4);
+    assert_eq!(json["sources"][0]["aspas"], 2);
+    assert_eq!(json["sources"][1]["aspas"], 3);
+    let cache = show::caches(&lab.rpki, Some("c2"), lab.at(3), false).unwrap();
+    assert!(
+        cache.contains("\n  ASPA records: 3 (provider ASes 4)\n"),
+        "{cache}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&show::caches(&lab.rpki, Some("c2"), lab.at(3), true).unwrap())
+            .unwrap();
+    assert_eq!(
+        json[0]["aspas"],
+        serde_json::json!({"records": 3, "provider_ases": 4})
+    );
+
+    // A cache taken out of the configuration takes its records along.
+    lab.delete("c2");
+    lab.commit(4);
+    assert_eq!(
+        lab.aspas(),
+        ["64496: 64497 (c1)", "64502: 64503 64504 (c1)"]
+    );
+    drop(d2);
+
+    // A full answer is all the cache has: what it does not name is gone.
+    lab.pdus(5, &d1, vec![notify(7, 3)]);
+    assert_eq!(sent(&mut d1), ["send v2 Serial Query session 7 serial 2"]);
+    lab.pdus(5, &d1, vec![Pdu::CacheReset]);
+    assert_eq!(sent(&mut d1), ["send v2 Reset Query"]);
+    lab.pdus(
+        5,
+        &d1,
+        vec![
+            response(7),
+            aspa(64502, &[64503]),
+            aspa(64505, &[64497]),
+            end(7, 3),
+        ],
+    );
+    assert_eq!(lab.aspas(), ["64502: 64503 (c1)", "64505: 64497 (c1)"]);
+    assert_eq!(lab.aspa_counts("c1"), (2, 2));
+}
+
+/// What takes a cache's VRPs takes its ASPA records: a fatal error in
+/// its version 2 session, and the Expire interval.
+#[test]
+fn a_flush_takes_the_aspa_records_of_a_cache() {
+    let mut lab = Lab::new();
+    let mut dial = lab.synced_with_aspas("c1", "192.0.2.1", 0, &[(64496, &[64497])]);
+    lab.changes(1, &mut dial, 1, vec![announce(a())]);
+    assert_eq!(lab.aspas(), ["64496: 64497 (c1)"]);
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+    lab.told();
+
+    // A withdrawal of a record the cache does not have (8210bis §12,
+    // code 6).
+    lab.pdus(2, &dial, vec![notify(7, 3)]);
+    sent(&mut dial);
+    lab.pdus(2, &dial, vec![response(7), no_aspa(64499)]);
+    let said = sent(&mut dial);
+    assert!(
+        said[0].starts_with("close v2 Error Report 6 (Withdrawal of Unknown Record)"),
+        "{said:?}"
+    );
+    assert_eq!(lab.state("c1"), State::Retry);
+    assert_eq!(lab.aspas(), NONE);
+    assert_eq!(lab.aspa_counts("c1"), (0, 0));
+    assert_eq!(lab.table(), NONE);
+    assert_eq!(lab.told(), [changed(&["192.0.2.0/24"], &[])]);
+
+    // Expire.
+    let mut lab = Lab::new();
+    let dial = lab.synced_with_aspas("c1", "192.0.2.1", 0, &[(64496, &[64497])]);
+    lab.lost(10, &dial);
+    assert_eq!(lab.aspas(), ["64496: 64497 (c1)"]);
+    lab.tick(899);
+    assert_eq!(lab.aspas(), ["64496: 64497 (c1)"]);
+    lab.tick(900);
+    assert_eq!(lab.aspas(), NONE);
+    assert_eq!(lab.aspa_counts("c1"), (0, 0));
+}
+
+/// A cache that speaks version 1 has no ASPA records, and one that
+/// comes back speaking it has none any more.
+#[test]
+fn a_version_1_answer_takes_the_place_of_the_aspa_records() {
+    let mut lab = Lab::new();
+    let dial = lab.synced_with_aspas("c1", "192.0.2.1", 0, &[(64496, &[64497])]);
+    lab.lost(10, &dial);
+    assert_eq!(lab.aspas(), ["64496: 64497 (c1)"]);
+    // The Retry interval of the scripted cache.
+    lab.tick(70);
+    let mut again = lab.dial();
+    lab.open(70, &again);
+    assert_eq!(
+        sent(&mut again),
+        ["send v2 Serial Query session 7 serial 1"]
+    );
+    let v1 = |pdu| Packet::new(Version::V1, pdu);
+    let refused = Pdu::ErrorReport(rtr_packet::ErrorReport::new(
+        rtr_packet::ErrorCode::UnsupportedVersion,
+        &[],
+        "version 1 only",
+    ));
+    lab.event(70, &again, ConnEvent::Pdus(vec![v1(refused)]));
+    // Asked again at once, in the cache's version.
+    assert_eq!(sent(&mut again), ["closed"]);
+    let mut lower = lab.dial();
+    lab.open(70, &lower);
+    assert_eq!(sent(&mut lower), ["send v1 Reset Query"]);
+    assert_eq!(lab.rpki.caches["c1"].session.stats.failures, 1);
+    // The records stay in use until the answer is whole.
+    assert_eq!(lab.aspas(), ["64496: 64497 (c1)"]);
+    lab.event(
+        71,
+        &lower,
+        ConnEvent::Pdus(vec![v1(response(9)), v1(announce(a())), v1(end(9, 1))]),
+    );
+    assert_eq!(lab.state("c1"), State::Synced);
+    assert_eq!(lab.aspas(), NONE);
+    assert_eq!(lab.aspa_counts("c1"), (0, 0));
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+    let cache = show::caches(&lab.rpki, Some("c1"), lab.at(72), false).unwrap();
+    assert!(cache.contains("\n  Protocol version: 1\n"), "{cache}");
 }

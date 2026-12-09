@@ -707,6 +707,17 @@ module exec {
           type inet:as-number;
         }
       }
+      // `show rpki aspa [customer N]`: the ASPA records in effect, one
+      // for a customer AS; with `customer`, that of one AS and what
+      // each source gave for it.
+      container aspa {
+        ext:help "ASPA records in effect: the providers each customer AS names";
+        presence "Show every ASPA record in effect";
+        leaf customer {
+          ext:help "The record of this customer AS, with what each source gave";
+          type inet:as-number;
+        }
+      }
       // `show rpki cache [NAME]`: a presence list, so that the bare form
       // (every cache) is a command and a name narrows it to one.
       list cache {
