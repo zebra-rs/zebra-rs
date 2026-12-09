@@ -206,11 +206,17 @@ counts and the SPFs saved by sharing (`dedup-saved`):
 > show isis spf
 SPF stats:
   L2: last 12s ago, took 41ms, inflight=false, pending=false
-      ti-lfa: targets=998 mode=aggressive workers=16 spf{q=998 pc=8 dedup-saved=990} took 38ms
+      ti-lfa: targets=998 mode=aggressive workers=16 spf{q=990 pc=8 dedup-saved=990} took 38ms
 
 > show ospf            # OSPFv2; `show ospfv3` carries the same line
  TI-LFA compute: targets=6 mode=sharding(2) workers=2 spf{q=6 pc=3 dedup-saved=3} took 215 usecs
 ```
+
+In `aggressive` mode `q` can be lower than `targets`. A destination
+with no path around its first-hop router has no repair: the first-hop
+router itself, or a router reachable only through it. `aggressive`
+finds that out first and does not run the reverse SPF for such a
+destination; the other modes run it for every target.
 
 On a 5-core machine with a 400-router topology, `aggressive` computes
 the full repair set ~12× faster than the pre-series serial code. The
