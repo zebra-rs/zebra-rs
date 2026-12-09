@@ -1,0 +1,38 @@
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.1/32
+- if-name: i1
+  ipv4:
+    address: 10.0.1.1/24
+- if-name: i2
+  ipv4:
+    address: 10.0.2.1/24
+router:
+  isis:
+    net: 49.0001.0000.0000.0001.00
+    is-type: level-1-2
+    hostname: r1
+    interface:
+    - if-name: lo
+      circuit-type: level-1-2
+      ipv4:
+        enabled: true
+    - if-name: i1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      metric: 10
+      hello:
+        interval: 1
+        multiplier: 60
+      ipv4:
+        enabled: true
+    - if-name: i2
+      circuit-type: level-1-2
+      metric: 30
+      priority: 100
+      hello:
+        interval: 1
+        multiplier: 60
+      ipv4:
+        enabled: true
