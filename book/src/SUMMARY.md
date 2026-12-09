@@ -162,6 +162,10 @@
 ## Data Plane
 
 - [eBPF Data Plane](ch-16-00-ebpf.md)
+- [VPP Data Plane](ch-19-00-vpp.md)
+  - [Building VPP with the Cradle Plugin](ch-19-01-vpp-building.md)
+  - [Configuring VPP and zebra-rs](ch-19-02-vpp-configuration.md)
+  - [Running zebra-rs with VPP](ch-19-03-vpp-running.md)
 
 ## Performance Measurement
 
