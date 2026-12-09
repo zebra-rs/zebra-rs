@@ -1209,8 +1209,8 @@ smallest first and one at a time, is my decision; it was not asked.
   neighbor, `rpki { send-state-community; accept-state-community; }`,
   both off by default, allowed on an eBGP neighbor too. Splitting it in
   three is mine: **8c-1** the codec, the show and the RFC's default
-  rules, with no knob — built, below; **8c-2** `accept-state-community`;
-  **8c-3** `send-state-community`.
+  rules, with no knob — built, below; **8c-2** `accept-state-community`
+  — built, below; **8c-3** `send-state-community`.
 
 **PR 8a as built.**
 
@@ -1473,6 +1473,63 @@ smallest first and one at a time, is my decision; it was not asked.
   test kept an invalid.
 * **BDD.** None in 8c-1: nothing in the tree sends the community before
   8c-3, whose BDD feature covers the receive rules too.
+
+**PR 8c-2 as built.**
+
+* **Configuration** (`yang/zebra-bgp-rpki-state-community.yang`, a
+  grouping with `container rpki { leaf accept-state-community; }`):
+  augments the global neighbor (set and delete), `uses` in the
+  neighbor-group and in the VRF neighbor; `config.yang` imports it.
+  `send-state-community` joins the grouping in 8c-3. One field,
+  `InheritableKnobs::rpki_accept_state_community`, serves the
+  neighbor's statement, the group's and the resolved value; the
+  per-neighbor callback, the group sweep, `apply_inherited` (binding)
+  and `apply_resolved_session_knobs` (VRF) all go through
+  `config::apply_rpki_accept_state_community`, which writes
+  `PeerConfig::rpki_accept_state_community`.
+* **A change never resets the session** (my decision). On an
+  established neighbor with the Route Refresh capability, a change of
+  the resolved value sends a Route Refresh for each family in its
+  received MP capabilities; a neighbor without it is not asked (logged
+  at info) and its routes follow the setting as it sends them again.
+  The state is given only on receipt, so without the refresh the rows
+  already held would keep the old one.
+* **The state.** `Validity` gained `signalled: Option<RpkiState>`: what
+  the neighbor's community said, set per UPDATE on the main task by
+  `rpki::signalled(peer, attr)` (the setting on, `signalled_state`: the
+  greatest defined value), carried to the shard in `ShardUpdateV4` /
+  `ShardRouteBatchV4`, and kept on the Adj-RIB-In and Loc-RIB rows.
+  `rpki::received_origin(view, prefix, attr, signalled)` is the state:
+  the VRP lookup while the view is active, else `signalled`, else
+  not-found. Used at the IPv4 shard ingest, the IPv6 ingest and
+  `revalidate`, so the routes take the community's state back when the
+  last VRP goes; the ASPA replay keeps the row's `signalled`. "In the
+  absence of validation state set based on local data" is read as "no
+  VRPs at all" (my reading), not per prefix: a router with any VRP
+  ignores the community, so a not-found from local data is not
+  overridden by a neighbor.
+* **Receipt.** With the setting, the community is kept from an eBGP
+  neighbor (the §2 MUST drop is the default; the RFC lets
+  configuration override it) and reduced to one instance like an iBGP
+  neighbor's.
+* **Show.** `BgpShowView::rpki_shown`: the state column and the detail
+  line are shown while the view is active or any neighbor of the
+  instance accepts. `show bgp neighbor` prints `RPKI state community:
+  accepted`; the neighbor-group detail `RPKI accept-state-community:
+  enabled`.
+* **Tests.** Lab (N=1 and a pool, both families): the community's state
+  on an accepting neighbor's routes and not-found without one, another
+  neighbor's ignored; an inbound `match rpki invalid` deny; the
+  router's VRPs win and the community's state returns when they go; an
+  eBGP neighbor's community kept and read; a route sent again after the
+  setting changes follows it; the state kept through an ASPA replay. A
+  VRF without VRPs and one with them. Config: group / explicit
+  precedence, binding, the Route Refresh count per family, none without
+  a change, the capability or a session; a VRF neighbor and its group.
+  The show line; the YANG paths. **Mutants:** 29, all caught; the ASPA
+  replay and an explicit delete under a group survived the first run
+  until a test covered each.
+* **BDD.** None, as in 8c-1: nothing sends the community before 8c-3.
 
 ### PR 9 — ASPA (§7), in four PRs
 

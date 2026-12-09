@@ -259,9 +259,51 @@ Without any setting zebra-rs keeps to the RFC's defaults:
 - It is not sent to an eBGP neighbor: a route that carries it goes out
   to one without it.
 
-The community does not change the route's state: the state is the one
-this router computes from its own VRPs. Neither sending it nor taking
-a route's state from it is offered yet (see [Not yet](#not-yet)).
+Without a setting the community does not change the route's state: the
+state is the one this router computes from its own VRPs. Sending it is
+not offered yet (see [Not yet](#not-yet)).
+
+### Taking the state from the community
+
+A router with no VRPs of its own — no cache and no static VRP — can
+take the state of a neighbor's routes from the community, as RFC 8097
+allows "in the absence of validation state set based on local data":
+
+```
+router bgp {
+  neighbor 192.0.2.1 {
+    remote-as 65000;
+    rpki {
+      accept-state-community;
+    }
+  }
+}
+```
+
+With `accept-state-community` on a neighbor:
+
+- A route it sends with the community has the state the community
+  says; a route without one is `not-found`. `match rpki` in the
+  neighbor's inbound policy, `show bgp`'s state column and its detail
+  line see that state. Routes from the other neighbors are `not-found`.
+- As soon as the router has VRPs, it validates every route itself and
+  the community is not read; when its last VRP goes, the routes of the
+  neighbor have the state their community said again.
+- From an eBGP neighbor the community is kept rather than dropped, and
+  read like an iBGP neighbor's: one instance, the greatest state.
+- The state is given as a route comes in. A change of the setting on an
+  established session asks the neighbor for its routes again (Route
+  Refresh, RFC 2918), in each family it has; a neighbor without Route
+  Refresh is not asked, and its routes take the new setting as it sends
+  them again. The session is not reset.
+
+The setting is a statement of trust: the neighbor decides the state of
+its routes. Set it only toward a router of your own that validates,
+such as a route reflector with a cache.
+
+`neighbor-group` and `vrf … neighbor` take `rpki
+accept-state-community` too; a neighbor without the statement takes
+its group's. `show bgp neighbor` says `RPKI state community: accepted`.
 
 ## Caches
 
@@ -923,10 +965,9 @@ whole daemon.
   `action deny` does it in the open.
 - AS_PATH verification of a neighbor without an `otc-local-role`, and a
   setting for a neighbor whose relationship differs by prefix.
-- Sending the validation state community (RFC 8097) to a neighbor, and
-  taking a route's state from it on a router without VRPs of its own.
-  It is kept to the RFC's defaults on receipt and toward eBGP neighbors
-  (see [The validation state community](#the-validation-state-community)).
+- Sending the validation state community (RFC 8097) to a neighbor. It
+  is kept to the RFC's defaults toward eBGP neighbors (see [The
+  validation state community](#the-validation-state-community)).
 - Validation of labeled-unicast routes (`afi-safi label-v4`,
   `label-v6`), received or originated.
 - Validation as a step of best-path selection. A policy that lowers
