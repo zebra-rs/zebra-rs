@@ -1,0 +1,21 @@
+# z3 has no `rpki`: it shows what z1 sends it.
+router:
+  bgp:
+    global:
+      as: 65003
+      router-id: 192.168.0.3
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 2001:db8:60::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65001
