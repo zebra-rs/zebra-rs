@@ -1398,3 +1398,6 @@ mod state_community;
 
 #[path = "rpki_labeled_tests.rs"]
 mod labeled;
+
+#[path = "redist_policy_tests.rs"]
+mod redist_policy;

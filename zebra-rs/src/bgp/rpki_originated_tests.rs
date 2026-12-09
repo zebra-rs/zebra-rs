@@ -79,7 +79,7 @@ impl Lab {
     /// update groups since the last call. The queue is sent when the
     /// group's timer fires, which it does not in the lab: it is emptied
     /// here.
-    fn queued(&mut self) -> usize {
+    pub(super) fn queued(&mut self) -> usize {
         let mut queued = 0;
         for groups in self.bgp.update_groups.values_mut() {
             for group in groups.groups.values_mut() {

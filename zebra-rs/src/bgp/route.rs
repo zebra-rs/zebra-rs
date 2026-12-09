@@ -21511,7 +21511,8 @@ impl Bgp {
                 ShardMsg::OriginateV4 {
                     prefix,
                     remote_id: 0,
-                    med: None,
+                    attr: None,
+                    weight: 32768,
                     withdraw: false,
                 },
             );
@@ -21586,7 +21587,8 @@ impl Bgp {
                 ShardMsg::OriginateV4 {
                     prefix,
                     remote_id: 0,
-                    med: None,
+                    attr: None,
+                    weight: 32768,
                     withdraw: true,
                 },
             );
@@ -21961,11 +21963,15 @@ impl Bgp {
         }
     }
 
-    pub fn route_redist_inject(
+    /// Originate `prefix`, which `rtype` delivered, with `attr` and
+    /// `weight`: what its `redistribute` row and policy made of it
+    /// ([`Bgp::redist_apply`]).
+    pub fn route_redist_originate(
         &mut self,
         rtype: crate::rib::RibType,
         prefix: Ipv4Net,
-        metric: u32,
+        attr: BgpAttr,
+        weight: u32,
     ) {
         let ident = ORIGINATED_PEER;
         let remote_id = Self::redist_remote_id(rtype);
@@ -21978,20 +21984,19 @@ impl Bgp {
                 ShardMsg::OriginateV4 {
                     prefix,
                     remote_id,
-                    med: Some(metric),
+                    attr: Some(attr),
+                    weight,
                     withdraw: false,
                 },
             );
             return;
         }
-        let mut attr = BgpAttr::new();
-        attr.med = Some(bgp_packet::Med::new(metric));
         let mut rib = BgpRib::new(
             ident,
             Ipv4Addr::UNSPECIFIED,
             BgpRibType::Originated,
             remote_id,
-            32768,
+            weight,
             &attr,
             None,
             None,
@@ -22040,6 +22045,62 @@ impl Bgp {
         }
     }
 
+    /// [`Self::route_redist_originate`] with the attribute of a
+    /// redistributed route under no policy: the metric as MED.
+    #[cfg(test)]
+    pub fn route_redist_inject(
+        &mut self,
+        rtype: crate::rib::RibType,
+        prefix: Ipv4Net,
+        metric: u32,
+    ) {
+        let mut attr = BgpAttr::new();
+        attr.med = Some(bgp_packet::Med::new(metric));
+        self.route_redist_originate(rtype, prefix, attr, 32768);
+    }
+
+    /// [`Self::route_redist_originate_v6`] with the attribute of a
+    /// redistributed route under no policy: the metric as MED.
+    #[cfg(test)]
+    pub fn route_redist_inject_v6(
+        &mut self,
+        rtype: crate::rib::RibType,
+        prefix: Ipv6Net,
+        metric: u32,
+    ) {
+        let mut attr = BgpAttr::new();
+        attr.med = Some(bgp_packet::Med::new(metric));
+        self.route_redist_originate_v6(rtype, prefix, attr, 32768);
+    }
+
+    /// [`Self::route_redist_originate_labelv4`] with the attribute of a
+    /// redistributed route under no policy: the metric as MED.
+    #[cfg(test)]
+    pub fn route_redist_inject_labelv4(
+        &mut self,
+        rtype: crate::rib::RibType,
+        prefix: Ipv4Net,
+        metric: u32,
+    ) {
+        let mut attr = BgpAttr::new();
+        attr.med = Some(bgp_packet::Med::new(metric));
+        self.route_redist_originate_labelv4(rtype, prefix, attr, 32768);
+    }
+
+    /// [`Self::route_redist_originate_labelv6`] with the attribute of a
+    /// redistributed route under no policy: the metric as MED.
+    #[cfg(test)]
+    pub fn route_redist_inject_labelv6(
+        &mut self,
+        rtype: crate::rib::RibType,
+        prefix: Ipv6Net,
+        metric: u32,
+    ) {
+        let mut attr = BgpAttr::new();
+        attr.med = Some(bgp_packet::Med::new(metric));
+        self.route_redist_originate_labelv6(rtype, prefix, attr, 32768);
+    }
+
     pub fn route_redist_withdraw(&mut self, rtype: crate::rib::RibType, prefix: Ipv4Net) {
         let ident = ORIGINATED_PEER;
         let remote_id = Self::redist_remote_id(rtype);
@@ -22050,7 +22111,8 @@ impl Bgp {
                 ShardMsg::OriginateV4 {
                     prefix,
                     remote_id,
-                    med: None,
+                    attr: None,
+                    weight: 32768,
                     withdraw: true,
                 },
             );
@@ -22113,16 +22175,19 @@ impl Bgp {
     /// originated route has no usable next-hop, so the FIB install
     /// withdraws any BGP entry and the source protocol's RIB owns
     /// forwarding.
-    pub fn route_redist_inject_v6(
+    /// Originate `prefix`, which `rtype` delivered, with `attr` and
+    /// `weight`: what its `redistribute` row and policy made of it
+    /// ([`Bgp::redist_apply`]).
+    pub fn route_redist_originate_v6(
         &mut self,
         rtype: crate::rib::RibType,
         prefix: Ipv6Net,
-        metric: u32,
+        attr: BgpAttr,
+        weight: u32,
     ) {
         let ident = ORIGINATED_PEER;
         let remote_id = Self::redist_remote_id(rtype);
-        let mut attr = BgpAttr::new();
-        attr.med = Some(bgp_packet::Med::new(metric));
+        let mut attr = attr;
         if let Some(exp) = &self.srv6_ipv6_export {
             attr.prefix_sid = Some(exp.prefix_sid.clone());
         }
@@ -22131,7 +22196,7 @@ impl Bgp {
             Ipv4Addr::UNSPECIFIED,
             BgpRibType::Originated,
             remote_id,
-            32768,
+            weight,
             &attr,
             None,
             None,
@@ -22219,22 +22284,24 @@ impl Bgp {
     /// originates into `v4lu` with implicit-null (we are the egress FEC)
     /// and advertises via the labelv4 path. No FIB install (control-plane
     /// only; the per-prefix local label + ILM comes later).
-    pub fn route_redist_inject_labelv4(
+    /// Originate `prefix`, which `rtype` delivered, with `attr` and
+    /// `weight`: what its `redistribute` row and policy made of it
+    /// ([`Bgp::redist_apply`]).
+    pub fn route_redist_originate_labelv4(
         &mut self,
         rtype: crate::rib::RibType,
         prefix: Ipv4Net,
-        metric: u32,
+        attr: BgpAttr,
+        weight: u32,
     ) {
         let ident = ORIGINATED_PEER;
         let remote_id = Self::redist_remote_id(rtype);
-        let mut attr = BgpAttr::new();
-        attr.med = Some(bgp_packet::Med::new(metric));
         let mut rib = BgpRib::new(
             ident,
             Ipv4Addr::UNSPECIFIED,
             BgpRibType::Originated,
             remote_id,
-            32768,
+            weight,
             &attr,
             Some(Label::new(3, 0, true)),
             None,
@@ -22324,22 +22391,24 @@ impl Bgp {
 
     /// Redistribute an IPv6 route into the label-v6 (SAFI 4) Loc-RIB.
     /// The v6 counterpart of [`Bgp::route_redist_inject_labelv4`].
-    pub fn route_redist_inject_labelv6(
+    /// Originate `prefix`, which `rtype` delivered, with `attr` and
+    /// `weight`: what its `redistribute` row and policy made of it
+    /// ([`Bgp::redist_apply`]).
+    pub fn route_redist_originate_labelv6(
         &mut self,
         rtype: crate::rib::RibType,
         prefix: Ipv6Net,
-        metric: u32,
+        attr: BgpAttr,
+        weight: u32,
     ) {
         let ident = ORIGINATED_PEER;
         let remote_id = Self::redist_remote_id(rtype);
-        let mut attr = BgpAttr::new();
-        attr.med = Some(bgp_packet::Med::new(metric));
         let mut rib = BgpRib::new(
             ident,
             Ipv4Addr::UNSPECIFIED,
             BgpRibType::Originated,
             remote_id,
-            32768,
+            weight,
             &attr,
             Some(Label::new(3, 0, true)),
             None,

@@ -99,8 +99,12 @@ pub enum ShardMsg {
         /// `0` for `network`, else `Bgp::redist_remote_id` of the source,
         /// so the origins of one prefix coexist.
         remote_id: u32,
-        /// The redistributed metric; `None` for `network`.
-        med: Option<u32>,
+        /// The attribute the route is originated with: `None` for
+        /// `network`'s empty one; a redistributed route's, after its
+        /// `redistribute … policy`, with the metric as MED.
+        attr: Option<bgp_packet::BgpAttr>,
+        /// Its weight: 32768, unless a `redistribute … policy` set one.
+        weight: u32,
         withdraw: bool,
     },
 
