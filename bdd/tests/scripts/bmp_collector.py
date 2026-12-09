@@ -150,6 +150,46 @@ A withdrawn Type 1 route is named by its key, with zero where its tunnel
 was said: anything else there is written, as
 `withdraw_tunnel=<teid>/<qfi>/<endpoint>/<source>`.
 
+Flow Specification (SAFI 133, RFC 8955, RFC 8956): a message about a flow
+specification has `family=flowspec-ipv4` or `family=flowspec-ipv6`. Each
+is written as its components, in the order it has them, each in brackets
+under the name `show bgp flowspec` gives it:
+
+  [dst:10.27.1.0/24][proto:=6][dport:=80|=443]
+
+A prefix is written as one; an IPv6 one that has an offset (RFC 8956 §3.1)
+as `<pattern in hex>/<length>/off<offset>`. The operators of a numeric
+component are `<`, `>` and `=` in front of the value, those of a bitmask
+one (`tcp-flags`, `fragment`) `!` and `=` in front of the value in hex,
+and the terms are joined by `&` or `|`. A flow specification has no next
+hop: `next_hop=none`, and an MP_REACH_NLRI whose next hop has a length
+is a message that cannot be read. So is one whose components are not in
+the order of their types, or of a type the RFCs do not have.
+
+BGP Link-State (AFI 16388, SAFI 71, RFC 9552): a message about an object
+of a topology has `family=link-state`. Each object is written as its NLRI
+says it, in brackets: what it is, the protocol it is from, the identifier
+of its topology when that is not zero, then its descriptors:
+
+  [node][isis-l2][0000.0000.0001]
+  [link][isis-l2][0000.0000.0001][0000.0000.0002][if4=10.0.0.1;nbr4=10.0.0.2]
+  [prefix4][isis-l2][0000.0000.0001][10.1.0.0/24]
+
+A node is its descriptors joined by `;`: `as=<n>`, `ls-id=<n>`,
+`area=<n>` and its IGP Router-ID — an IS-IS system id as it is written,
+with the pseudonode number behind it when it has one, an OSPF one dotted.
+A link has its two nodes and then what tells it from the other links
+between them: `id=<local>/<remote>`, `if4=`, `nbr4=`, `if6=`, `nbr6=`,
+`mt=`. A prefix has its node and then `mt=`, `ospf-type=` and the prefix.
+A TLV the station has no name for is `<type>=<hex>`. What is known of an
+announced object — its BGP-LS Attribute (§5.3) — follows the list of
+objects: `ls_attr` has each TLV of it as `<type>:<value in hex>`, or is
+`none`:
+
+  conn=1 type=route_monitoring peer=0.0.0.0 peer_type=3 ... time=set
+      family=link-state announce=[node][isis-l2][0000.0000.0001]
+      ls_attr=1026:6c7331 as_path=empty next_hop=0.0.0.0
+
 Path identifiers: the UPDATEs of a neighbor are read as that session's
 OPENs say, the two the Peer Up carried. A family has path identifiers
 (RFC 7911) when the neighbor's OPEN offers to send them and the router's
@@ -192,7 +232,12 @@ both address families, are in the table with `/mup` after the name of
 the RIB (`192.168.50.2/pre/mup`, `loc_rib/mup`), sorted the same way —
 by distinguisher, then by route type as it is numbered (ISD, DSD, ST1,
 ST2), then by address family, then by the octets of the key — and a
-table both families were closed in has `eor=ipv4-mup,ipv6-mup`. The
+table both families were closed in has `eor=ipv4-mup,ipv6-mup`. Its flow
+specifications, of both address families, are in the table with
+`/flowspec` after the name of the RIB, sorted by address family and then
+by the octets of their components; its Link-State objects in the one with
+`/link-state`, nodes first, then links, then prefixes, each kind by its
+octets, and each object with its `ls_attr`. The
 tables of a connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
 says what the table holds, no more and no less.
@@ -785,6 +830,268 @@ def mup_tunnel_said(extra):
     return f"{extra['teid']}/{extra['qfi']}/{endpoint}/{source if source is not None else 'none'}"
 
 
+class FlowKey:
+    """What tells a flow specification from the others (RFC 8955 §4): its
+    address family and its components, as their octets. It stands where
+    the prefix of a route of another family does."""
+
+    def __init__(self, afi, octets, text):
+        self.afi, self.octets, self.text = afi, bytes(octets), text
+
+    def __eq__(self, other):
+        return isinstance(other, FlowKey) and self.order() == other.order()
+
+    def __hash__(self):
+        return hash(self.order())
+
+    def __str__(self):
+        return self.text
+
+    def order(self):
+        return (self.afi, self.octets)
+
+
+# The component types of a flow specification (RFC 8955 §4.2.2, RFC 8956
+# §3), as the router names them, and the ones whose operators are those
+# of a bitmask.
+FLOW_TYPES = {
+    1: "dst",
+    2: "src",
+    3: "proto",
+    4: "port",
+    5: "dport",
+    6: "sport",
+    7: "icmp-type",
+    8: "icmp-code",
+    9: "tcp-flags",
+    10: "length",
+    11: "dscp",
+    12: "fragment",
+    13: "flow-label",
+}
+FLOW_BITMASKS = (9, 12)
+
+
+def flow_prefix(data, afi, what):
+    """A prefix component behind its type, and what follows it: a length
+    in bits and the octets it covers (RFC 8955 §4.2.2.1); for IPv6 a
+    length, an offset, and the octets of what is between them (RFC 8956
+    §3.1)."""
+    if afi == 1:
+        need(data, 1, what)
+        bits = data[0]
+        if bits > 32:
+            raise Malformed(f"{what}_of_{bits}_bits")
+        size = (bits + 7) // 8
+        need(data, 1 + size, what)
+        address = int.from_bytes(data[1 : 1 + size] + bytes(4 - size), "big")
+        network = ipaddress.ip_network((address, bits), strict=False)
+        return str(network), data[1 + size :]
+    need(data, 2, what)
+    bits, offset = data[0], data[1]
+    if bits > 128 or offset > bits:
+        raise Malformed(f"{what}_of_{bits}_bits_from_{offset}")
+    size = (bits - offset + 7) // 8
+    need(data, 2 + size, what)
+    pattern, rest = data[2 : 2 + size], data[2 + size :]
+    if offset:
+        return f"{pattern.hex()}/{bits}/off{offset}", rest
+    address = int.from_bytes(pattern + bytes(16 - size), "big")
+    return str(ipaddress.ip_network((address, bits), strict=False)), rest
+
+
+def flow_terms(data, bitmask, what):
+    """The operators and values of a component behind its type, and what
+    follows them: an operator octet — the last of the list, AND with the
+    one before, the length of the value, and what to compare by — and a
+    value of 1, 2, 4 or 8 octets (RFC 8955 §4.2.1)."""
+    text, first = "", True
+    while True:
+        need(data, 1, what)
+        op = data[0]
+        size = 1 << ((op >> 4) & 3)
+        need(data, 1 + size, what)
+        value = int.from_bytes(data[1 : 1 + size], "big")
+        if not first:
+            text += "&" if op & 0x40 else "|"
+        if bitmask:
+            text += ("!" if op & 0x02 else "") + ("=" if op & 0x01 else "") + f"0x{value:x}"
+        else:
+            text += ("<" if op & 0x04 else "") + (">" if op & 0x02 else "")
+            text += ("=" if op & 0x01 else "") + str(value)
+        data, first = data[1 + size :], False
+        if op & 0x80:
+            return text, data
+
+
+def flowspec_nlri(data, afi, what, add_path=False):
+    """The flow specifications of an NLRI field of the address family
+    `afi`, each (FlowKey, path identifier): a length — of one octet, or of
+    two when it is 240 or more, the first nibble all ones — and that many
+    octets of components (RFC 8955 §4.1), behind four octets of path
+    identifier with `add_path`. The components are in the order of their
+    types, each once (§4.2)."""
+    out = []
+    while data:
+        path_id = None
+        if add_path:
+            need(data, 4, what)
+            (path_id,) = struct.unpack("!I", data[:4])
+            data = data[4:]
+        need(data, 1, what)
+        length, head = data[0], 1
+        if length >= 0xF0:
+            need(data, 2, what)
+            length, head = ((data[0] & 0x0F) << 8) | data[1], 2
+        need(data, head + length, what)
+        value, data = data[head : head + length], data[head + length :]
+        text, rest, last = "", value, 0
+        while rest:
+            kind = rest[0]
+            name = FLOW_TYPES.get(kind)
+            if name is None:
+                raise Malformed(f"flowspec_component_{kind}_in_{what}")
+            if kind <= last:
+                raise Malformed(f"flowspec_component_{kind}_after_{last}_in_{what}")
+            if kind in (1, 2):
+                said, rest = flow_prefix(rest[1:], afi, f"flowspec_{name}_of_{what}")
+            else:
+                said, rest = flow_terms(rest[1:], kind in FLOW_BITMASKS, f"flowspec_{name}_of_{what}")
+            text += f"[{name}:{said}]"
+            last = kind
+        out.append((FlowKey(afi, value, text or "[any]"), path_id))
+    return out
+
+
+class LsKey:
+    """What tells a Link-State object from the others (RFC 9552 §5.2):
+    its NLRI type and the octets of its NLRI. Written as what it is, the
+    protocol it is from and its descriptors; it stands where the prefix
+    of a route of another family does."""
+
+    def __init__(self, kind, octets, text):
+        self.kind, self.octets, self.text = kind, bytes(octets), text
+
+    def __eq__(self, other):
+        return isinstance(other, LsKey) and self.order() == other.order()
+
+    def __hash__(self):
+        return hash(self.order())
+
+    def __str__(self):
+        return self.text
+
+    def order(self):
+        return (self.kind, self.octets)
+
+
+# The NLRI types of BGP Link-State (RFC 9552 §5.2) and the protocols an
+# object may be from (Table 2).
+LS_KINDS = {1: "node", 2: "link", 3: "prefix4", 4: "prefix6"}
+LS_PROTOCOLS = {
+    1: "isis-l1",
+    2: "isis-l2",
+    3: "ospfv2",
+    4: "direct",
+    5: "static",
+    6: "ospfv3",
+    7: "bgp",
+}
+
+
+def ls_tlvs(data, what):
+    """The TLVs of a Link-State NLRI or of a BGP-LS Attribute: a type and
+    a length of two octets each, and the value (RFC 9552 §5.1)."""
+    out = []
+    while data:
+        need(data, 4, what)
+        typ, length = struct.unpack("!HH", data[:4])
+        need(data, 4 + length, what)
+        out.append((typ, data[4 : 4 + length]))
+        data = data[4 + length :]
+    return out
+
+
+def ls_node(value, what):
+    """A node as its descriptors name it (RFC 9552 §5.2.1.4)."""
+    words = []
+    for typ, v in ls_tlvs(value, what):
+        if typ == 512 and len(v) == 4:
+            words.append(f"as={int.from_bytes(v, 'big')}")
+        elif typ == 513 and len(v) == 4:
+            words.append(f"ls-id={int.from_bytes(v, 'big')}")
+        elif typ == 514 and len(v) == 4:
+            words.append(f"area={int.from_bytes(v, 'big')}")
+        elif typ == 515 and len(v) in (6, 7):
+            system = ".".join(v[at : at + 2].hex() for at in (0, 2, 4))
+            words.append(system + (f".{v[6]:02x}" if len(v) == 7 else ""))
+        elif typ == 515 and len(v) == 4:
+            words.append(str(ipaddress.IPv4Address(v)))
+        else:
+            words.append(f"{typ}={v.hex()}")
+    return ";".join(words)
+
+
+def ls_object(kind, value, what):
+    """One Link-State object of the NLRI type `kind`: the protocol, the
+    identifier of the topology, and the descriptors of the type — of the
+    node; of the two nodes and of the link; of the node and of the
+    prefix (RFC 9552 §5.2)."""
+    name = LS_KINDS.get(kind)
+    if name is None:
+        return LsKey(kind, value, f"[type{kind}][{value.hex()}]")
+    need(value, 9, what)
+    protocol = LS_PROTOCOLS.get(value[0], f"proto{value[0]}")
+    (identifier,) = struct.unpack("!Q", value[1:9])
+    text = f"[{name}][{protocol}]" + (f"[id={identifier}]" if identifier else "")
+    said = []
+    for typ, v in ls_tlvs(value[9:], what):
+        if typ in (256, 257):
+            text += f"[{ls_node(v, what)}]"
+        elif typ == 258 and len(v) == 8:
+            said.append("id=%d/%d" % struct.unpack("!II", v))
+        elif typ in (259, 260) and len(v) == 4:
+            said.append(("if4=" if typ == 259 else "nbr4=") + str(ipaddress.IPv4Address(v)))
+        elif typ in (261, 262) and len(v) == 16:
+            said.append(("if6=" if typ == 261 else "nbr6=") + str(ipaddress.IPv6Address(v)))
+        elif typ == 263 and len(v) == 2:
+            said.append(f"mt={int.from_bytes(v, 'big') & 0x0FFF}")
+        elif typ == 264 and len(v) == 1:
+            said.append(f"ospf-type={v[0]}")
+        elif typ == 265 and v:
+            # IP Reachability: a length in bits and the octets it covers.
+            bits, size = v[0], 4 if kind == 3 else 16
+            if bits > 8 * size or len(v) - 1 != (bits + 7) // 8:
+                raise Malformed(f"ip_reachability_of_{bits}_bits_in_{len(v) - 1}_octets")
+            address = int.from_bytes(v[1:] + bytes(size - len(v) + 1), "big")
+            said.append(str(ipaddress.ip_network((address, bits), strict=False)))
+        else:
+            said.append(f"{typ}={v.hex()}")
+    if said:
+        text += "[" + ";".join(said) + "]"
+    return LsKey(kind, value, text)
+
+
+def ls_nlri(data, what, add_path=False):
+    """The objects of a Link-State NLRI field, each (LsKey, path
+    identifier): an NLRI type and a length of two octets each, and that
+    many octets (RFC 9552 §5.2), behind four octets of path identifier
+    with `add_path`."""
+    out = []
+    while data:
+        path_id = None
+        if add_path:
+            need(data, 4, what)
+            (path_id,) = struct.unpack("!I", data[:4])
+            data = data[4:]
+        need(data, 4, what)
+        kind, length = struct.unpack("!HH", data[:4])
+        need(data, 4 + length, what)
+        out.append((ls_object(kind, data[4 : 4 + length], f"ls_type_{kind}_of_{what}"), path_id))
+        data = data[4 + length :]
+    return out
+
+
 # The families the station reads, by AFI and SAFI: the name an End-of-RIB
 # goes by, which is the family's name in the router's configuration — but
 # for MUP, whose two address families the router configures under the one
@@ -799,9 +1106,14 @@ FAMILIES = {
     (25, 70): "evpn",
     (1, 85): "ipv4-mup",
     (2, 85): "ipv6-mup",
+    (1, 133): "flowspec-ipv4",
+    (2, 133): "flowspec-ipv6",
+    (16388, 71): "link-state",
 }
 EVPN_FAMILY = (25, 70)
 MUP_SAFI = 85
+FLOWSPEC_SAFI = 133
+LS_FAMILY = (16388, 71)
 # The SAFIs whose routes have a label (RFC 8277), and the one whose routes
 # have a route distinguisher too.
 LABELED_SAFIS = (4, 128)
@@ -827,7 +1139,9 @@ def update_fields(pdu, add_path=frozenset()):
     what each announced route says beside its key, and `odd_labels` the
     label fields of the withdrawn ones that are not zero. For MUP,
     `details` is the same, and `odd_tunnels` has what the withdrawn
-    Type 1 routes say where their tunnel was, when it is not zero."""
+    Type 1 routes say where their tunnel was, when it is not zero.
+    `ls_attr` is the BGP-LS Attribute, each TLV as `<type>:<hex>`, or
+    None when the UPDATE has none."""
     if pdu[18] != 2:
         raise Malformed(f"route_monitoring_pdu_is_type_{pdu[18]}")
     body = pdu[BGP_HEADER:]
@@ -840,7 +1154,7 @@ def update_fields(pdu, add_path=frozenset()):
     need(body, 4 + wlen + alen, "update")
     attrs = body[4 + wlen : 4 + wlen + alen]
     announced, _ = nlri(body[4 + wlen + alen :], 4, "nlri", v4_ids)
-    as_path, next_hop, eor = None, None, None
+    as_path, next_hop, eor, ls_attr = None, None, None, None
     labels, odd_labels, details, odd_tunnels = [], [], [], []
     # The families the UPDATE has routes of.
     families = {(1, 1)} if withdrawn or announced else set()
@@ -879,6 +1193,14 @@ def update_fields(pdu, add_path=frozenset()):
             nh = value[4 : 4 + nh_len]
             if (afi, safi) not in FAMILIES:
                 raise Malformed(f"mp_reach_of_{afi}/{safi}")
+            ids = (afi, safi) in add_path
+            if safi == FLOWSPEC_SAFI:
+                # No next hop (RFC 8955 §4): its length is zero.
+                if nh_len:
+                    raise Malformed(f"flowspec_next_hop_of_{nh_len}_octets")
+                announced += flowspec_nlri(value[5:], afi, "mp_reach", ids)
+                families.add((afi, safi))
+                continue
             if safi == VPN_SAFI:
                 # A VPN address: a distinguisher, which is zero, and the
                 # address (RFC 4364 §4.3.2, RFC 4659 §3.2.1, RFC 8950 §3).
@@ -897,7 +1219,10 @@ def update_fields(pdu, add_path=frozenset()):
                 next_hop = ipaddress.IPv4Address(nh)
             else:
                 raise Malformed(f"mp_reach_next_hop_of_{nh_len}_octets")
-            ids = (afi, safi) in add_path
+            if (afi, safi) == LS_FAMILY:
+                announced += ls_nlri(value[4 + nh_len + 1 :], "mp_reach", ids)
+                families.add((afi, safi))
+                continue
             if (afi, safi) == EVPN_FAMILY or safi == MUP_SAFI:
                 field = value[4 + nh_len + 1 :]
                 if safi == MUP_SAFI:
@@ -932,6 +1257,10 @@ def update_fields(pdu, add_path=frozenset()):
             elif safi == MUP_SAFI:
                 gone, said = mup_nlri(value[3:], afi, "mp_unreach", ids)
                 odd_tunnels += [t for t in map(mup_tunnel_said, said) if t is not None]
+            elif safi == FLOWSPEC_SAFI:
+                gone = flowspec_nlri(value[3:], afi, "mp_unreach", ids)
+            elif (afi, safi) == LS_FAMILY:
+                gone = ls_nlri(value[3:], "mp_unreach", ids)
             else:
                 gone, unbound = nlri(
                     value[3:],
@@ -947,6 +1276,8 @@ def update_fields(pdu, add_path=frozenset()):
                 families.add((afi, safi))
             elif alen == head + length and not announced:
                 eor = FAMILIES[(afi, safi)]
+        elif code == 29:  # BGP-LS Attribute
+            ls_attr = ",".join(f"{t}:{v.hex()}" for t, v in ls_tlvs(value, "bgp_ls_attribute"))
     if len(families) > 1:
         raise Malformed("update_of_" + "_and_".join(FAMILIES[f] for f in sorted(families)))
     return {
@@ -960,15 +1291,18 @@ def update_fields(pdu, add_path=frozenset()):
         "odd_labels": odd_labels,
         "details": details,
         "odd_tunnels": odd_tunnels,
+        "ls_attr": ls_attr,
     }
 
 
 def route_key(route):
     """Where a route stands in its table: by distinguisher when it has
     one, then by prefix — an EVPN route and a MUP route by its type and
-    the octets of its key — then by path identifier."""
+    the octets of its key, a flow specification by its address family
+    and its components, a Link-State object by what it is and its octets
+    — then by path identifier."""
     prefix, path_id = route
-    if isinstance(prefix, (EvpnKey, MupKey)):
+    if isinstance(prefix, (EvpnKey, MupKey, FlowKey, LsKey)):
         return prefix.order() + (path_id or 0,)
     rd, network = (prefix.rd, prefix.network) if isinstance(prefix, VpnPrefix) else (b"", prefix)
     return (rd, network.version, int(network.network_address), network.prefixlen, path_id or 0)
@@ -1052,8 +1386,10 @@ LABELED = "/label"
 VPN = "/vpn"
 EVPN = "/evpn"
 MUP = "/mup"
+FLOWSPEC = "/flowspec"
+LINK_STATE = "/link-state"
 # The table a family's routes are in, by SAFI: unicast in the RIB's own.
-TABLE_OF_SAFI = {4: LABELED, 128: VPN, 70: EVPN, 85: MUP}
+TABLE_OF_SAFI = {4: LABELED, 128: VPN, 70: EVPN, 85: MUP, 133: FLOWSPEC, 71: LINK_STATE}
 TABLE_OF_EOR = {
     "label-v4": LABELED,
     "label-v6": LABELED,
@@ -1062,16 +1398,21 @@ TABLE_OF_EOR = {
     "evpn": EVPN,
     "ipv4-mup": MUP,
     "ipv6-mup": MUP,
+    "flowspec-ipv4": FLOWSPEC,
+    "flowspec-ipv6": FLOWSPEC,
+    "link-state": LINK_STATE,
 }
 
 
 def tables_of(peer):
     """The names of every table the station may hold of `peer`: its
     Loc-RIB or its two RIBs, each with the table of its labeled routes,
-    that of its VPN routes, that of its EVPN routes and that of its MUP
-    routes."""
+    that of its VPN routes, that of its EVPN routes, that of its MUP
+    routes, that of its flow specifications and that of its Link-State
+    objects."""
     ribs = [peer] if is_loc_rib(peer) else [f"{peer}/pre", f"{peer}/post"]
-    return ribs + [rib + other for other in (LABELED, VPN, EVPN, MUP) for rib in ribs]
+    others = (LABELED, VPN, EVPN, MUP, FLOWSPEC, LINK_STATE)
+    return ribs + [rib + other for other in others for rib in ribs]
 
 
 def negotiated_add_path(sent, received):
@@ -1164,8 +1505,10 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
         labeled = safi in LABELED_SAFIS
         evpn = update["family"] == EVPN_FAMILY
         mup = safi == MUP_SAFI
-        if labeled or evpn or mup:
+        link_state = update["family"] == LS_FAMILY
+        if labeled or evpn or mup or link_state or safi == FLOWSPEC_SAFI:
             fields.append(f"family={FAMILIES[update['family']]}")
+        ls_attr = f"ls_attr={update['ls_attr'] or 'none'}"
         if announced:
             fields += route_words("announce", announced)
             if labeled:
@@ -1174,6 +1517,8 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
                 fields += evpn_words(update["details"])
             if mup:
                 fields += mup_words(update["details"])
+            if link_state:
+                fields.append(ls_attr)
             fields.append(f"as_path={as_path if as_path is not None else 'none'}")
             fields.append(f"next_hop={next_hop if next_hop is not None else 'none'}")
         if withdrawn:
@@ -1194,6 +1539,8 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
             said = [evpn_words([extra]) for extra in update["details"]]
         elif mup:
             said = [mup_words([extra]) for extra in update["details"]]
+        elif link_state:
+            said = [[ls_attr] for _ in announced]
         action = ("update", table, announced, withdrawn, as_path, next_hop, eor, said)
     elif typ == 1:  # Statistics Report
         peer, _flags, rest = per_peer(body)
@@ -1317,7 +1664,8 @@ class Station:
                 prefix, path_id = route
                 ident = "" if path_id is None else f" path_id={path_id}"
                 ident += "".join(f" {word}" for word in said)
-                lines.append(f"{head} route={prefix}{ident} as_path={as_path} next_hop={next_hop}")
+                hop = "none" if next_hop is None else next_hop
+                lines.append(f"{head} route={prefix}{ident} as_path={as_path} next_hop={hop}")
         self.replace(self.rib_path, lines)
 
     def serve(self, conn_id, sock):

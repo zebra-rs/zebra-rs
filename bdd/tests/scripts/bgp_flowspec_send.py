@@ -19,7 +19,8 @@ Flow:
   2. Announce the three rules.
   3. Keep the session alive and act on trigger files, each consumed when it
      fires:
-       <TRIGGER_BASE>.noadv1   re-announce rule 1 with NO_ADVERTISE
+       <TRIGGER_BASE>.noadv1      re-announce rule 1 with NO_ADVERTISE
+       <TRIGGER_BASE>.withdraw1   withdraw rule 1
   4. Exit when the peer closes the connection. The feature wraps the
      script in `timeout N` as a backstop.
 
@@ -42,11 +43,11 @@ MARKER = b"\xff" * 16
 MSG_OPEN, MSG_UPDATE, MSG_NOTIFICATION, MSG_KEEPALIVE = 1, 2, 3, 4
 CAP_MP, CAP_AS4 = 1, 65
 ATTR_ORIGIN, ATTR_AS_PATH, ATTR_LOCAL_PREF = 1, 2, 5
-ATTR_COMMUNITIES, ATTR_MP_REACH = 8, 14
+ATTR_COMMUNITIES, ATTR_MP_REACH, ATTR_MP_UNREACH = 8, 14, 15
 SAFI_FLOWSPEC = 133
 NO_EXPORT, NO_ADVERTISE = 0xFFFFFF01, 0xFFFFFF02
 HOLDTIME = 90
-TRIGGERS = ("noadv1",)
+TRIGGERS = ("noadv1", "withdraw1")
 
 
 def bgp_msg(msg_type, body):
@@ -118,6 +119,14 @@ def update_announce(local_as, afi, n, communities, as4, ibgp):
     # MP_REACH: AFI / SAFI 133, no next-hop (RFC 8955 §4), SNPA 0, NLRI.
     value = struct.pack("!HBBB", afi, SAFI_FLOWSPEC, 0, 0) + flowspec_nlri(afi, n)
     attrs += attr(0x80, ATTR_MP_REACH, value)
+    body = struct.pack("!H", 0) + struct.pack("!H", len(attrs)) + attrs
+    return bgp_msg(MSG_UPDATE, body)
+
+
+def update_withdraw(afi, n):
+    # MP_UNREACH: AFI / SAFI 133 and the NLRI, which is all the UPDATE has.
+    value = struct.pack("!HB", afi, SAFI_FLOWSPEC) + flowspec_nlri(afi, n)
+    attrs = attr(0x80, ATTR_MP_UNREACH, value)
     body = struct.pack("!H", 0) + struct.pack("!H", len(attrs)) + attrs
     return bgp_msg(MSG_UPDATE, body)
 
@@ -205,10 +214,14 @@ def session(dut_ip, local_as, router_id, afi, base, ibgp):
         if time.time() - last_keepalive > 20:
             sock.sendall(bgp_msg(MSG_KEEPALIVE, b""))
             last_keepalive = time.time()
-        if take_trigger(base) == "noadv1":
+        trigger = take_trigger(base)
+        if trigger == "noadv1":
             print("re-announcing rule 1 with NO_ADVERTISE", flush=True)
             sock.sendall(update_announce(local_as, afi, 1, [NO_ADVERTISE],
                                          peer_as4, ibgp))
+        elif trigger == "withdraw1":
+            print("withdrawing rule 1", flush=True)
+            sock.sendall(update_withdraw(afi, 1))
 
 
 def main():

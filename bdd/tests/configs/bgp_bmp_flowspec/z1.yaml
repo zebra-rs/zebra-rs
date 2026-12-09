@@ -1,0 +1,52 @@
+# z1 is the router a monitoring station is shown the flow specifications
+# of. It originates none: its two neighbors are scripted speakers
+# (tests/scripts/bgp_flowspec_send.py), which never listen, so each is
+# `passive-mode`. s4 is an internal neighbor that sends IPv4 flow
+# specifications, s6 an external one that sends IPv6 ones — which do not
+# pass validation: z1 has no unicast route to what they match.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.50.1
+    hostname: z1
+    tracing:
+      bmp: null
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: flowspec-ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      transport:
+        passive-mode: true
+    - remote-address: 192.168.50.4
+      afi-safi:
+      - name: flowspec-ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65006
+      transport:
+        passive-mode: true
+    bmp:
+      target:
+      # The monitoring station on h1, shown every RIB of both families.
+      # One second between attempts: the station starts after the
+      # sessions are up, and is dialed again soon after it closes. A
+      # Statistics Report every two seconds counts each family of a RIB.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 2
+        afi-safi:
+        - name: flowspec-ipv4
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+          loc-rib: null
+        - name: flowspec-ipv6
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+          loc-rib: null

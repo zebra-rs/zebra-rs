@@ -1,0 +1,36 @@
+# ls3 is ls1's BGP Link-State neighbor, in another AS. It runs IS-IS with
+# ls4 — a domain of their own — and sends ls1 the objects of it. Its
+# loopback has an address IS-IS is given later.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.72.0.3/32
+- if-name: ls3-ls4
+  ipv4:
+    address: 192.168.72.1/30
+router:
+  isis:
+    net: 49.0072.0000.0000.0003.00
+    hostname: ls3
+    is-type: level-2-only
+    interface:
+    - if-name: ls3-ls4
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+  bgp:
+    global:
+      as: 65072
+      router-id: 10.72.0.3
+    hostname: ls3
+    # An object goes out a second after it changes, not thirty.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.1
+      remote-as: 65071
+      enabled: true
+      afi-safi:
+      - name: link-state
+        enabled: true

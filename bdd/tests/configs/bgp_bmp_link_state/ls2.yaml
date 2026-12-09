@@ -1,0 +1,16 @@
+# ls2 is ls1's IS-IS neighbor, and runs no BGP: what a station is told of
+# it is what ls1 makes of its LSP.
+interface:
+- if-name: ls2-ls1
+  ipv4:
+    address: 192.168.71.2/30
+router:
+  isis:
+    net: 49.0071.0000.0000.0002.00
+    hostname: ls2
+    is-type: level-2-only
+    interface:
+    - if-name: ls2-ls1
+      network-type: point-to-point
+      ipv4:
+        enabled: true

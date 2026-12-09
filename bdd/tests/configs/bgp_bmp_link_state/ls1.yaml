@@ -1,0 +1,50 @@
+# ls1 is the router a monitoring station is shown the Link-State objects
+# of. It runs IS-IS level 2 with ls2 over the link between them and hands
+# the topology IS-IS knows to BGP: the objects it originates. ls3, in
+# another AS, sends it the objects of an IS-IS domain of its own, the
+# one it is in with ls4.
+interface:
+- if-name: ls1-ls2
+  ipv4:
+    address: 192.168.71.1/30
+router:
+  isis:
+    net: 49.0071.0000.0000.0001.00
+    hostname: ls1
+    is-type: level-2-only
+    interface:
+    - if-name: ls1-ls2
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+  bgp:
+    global:
+      as: 65071
+      router-id: 10.71.0.1
+    hostname: ls1
+    tracing:
+      bmp: null
+    neighbor:
+    - remote-address: 192.168.50.4
+      remote-as: 65072
+      enabled: true
+      afi-safi:
+      - name: link-state
+        enabled: true
+    bmp:
+      target:
+      # The monitoring station on h1, shown every RIB of Link-State. One
+      # second between attempts: the station starts after the routers
+      # have converged, and is dialed again soon after it closes. A
+      # Statistics Report every two seconds counts the objects of a RIB.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 2
+        afi-safi:
+        - name: link-state
+          adj-rib-in-pre: null
+          adj-rib-in-post: null
+          loc-rib: null
