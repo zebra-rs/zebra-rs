@@ -478,6 +478,15 @@ one of RFC 5302 section 3.2 and RFC 5308 section 5, and it decides
 between two routers of one level that advertise a prefix as it does
 between the levels.
 
+BDD coverage: `isis_updown_bit` — a script speaks IS-IS to one router
+at both levels and sets the bit, which neither zebra-rs nor FRR does.
+A prefix both levels reach is used at level 1 at twice the cost; at
+level 2 once its level-1 entry carries the bit, with the level-1 route
+still computed; and at level 1 again when the bit is cleared. At level
+2, of two routers that advertise an IPv6 prefix, the farther one is
+used when the nearer one's entry carries the bit, and the nearer one
+for IPv4.
+
 A level-2 route that changes under a level-1 route changes nothing in
 the routing table. When level 1 loses the prefix the level-2 route is
 used, and the level-1 route again when level 1 has one again. `r1`
