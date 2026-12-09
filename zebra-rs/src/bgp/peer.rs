@@ -1470,6 +1470,11 @@ pub struct Peer {
     /// every (v4-unicast) `SyncCtx`, so the per-route egress evaluation
     /// (and later a shard worker) reads the policy without a deep clone.
     pub out_policy: Arc<super::policy::OutPolicy>,
+    /// The instance's view of the validation database: an outbound
+    /// policy of a neighbor whose egress changes the AS_PATH reads the
+    /// state of the route as sent (RFC 8893). Every peer of a
+    /// [`PeerMap`](super::peer_map::PeerMap) is given the map's.
+    pub rpki: super::rpki::RpkiView,
     /// The exact Route Targets of the peer's RTC membership (RFC 4684).
     pub rtcv4: BTreeSet<ExtCommunityValue>,
     pub rtcv6: BTreeSet<ExtCommunityValue>,
@@ -1684,6 +1689,7 @@ impl Peer {
             policy_list_legacy: InOuts::<PolicyListValue>::default(),
             prefix_set_legacy: InOuts::<PrefixSetValue>::default(),
             out_policy: Arc::new(super::policy::OutPolicy::default()),
+            rpki: Default::default(),
             rtcv4: BTreeSet::default(),
             rtcv6: BTreeSet::default(),
             rtcv4_origins: BTreeSet::default(),
@@ -2211,6 +2217,7 @@ impl Peer {
                 || (self.is_ebgp() && self.config.route_server_client),
             egress_as: self.egress_as(),
             out_policy: self.out_policy.clone(),
+            rpki: self.rpki.clone(),
             packet_tx: self.packet_tx.clone(),
             egress_depth: self.egress_depth.clone(),
             extended_message: self.opt.extended_message,

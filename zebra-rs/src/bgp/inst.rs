@@ -8665,6 +8665,7 @@ impl Bgp {
         if let Some(pool) = self.shards.as_ref() {
             pool.broadcast(|| super::shard::ShardMsg::RpkiAttach(view.clone()));
         }
+        self.peers.rpki_attach(view.clone());
         self.shard.rpki = view;
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = handle.tx.send(crate::rpki::Message::Subscribe {

@@ -21,7 +21,7 @@ impl Lab {
     /// address beside the IPv4 one. An originated route has no next
     /// hop of its own, and an IPv6 one goes to a neighbor only with
     /// this router's address of that family as its next hop.
-    fn with_addresses(n: usize) -> Self {
+    pub(super) fn with_addresses(n: usize) -> Self {
         let mut lab = Self::new(n);
         for addr in ["10.0.0.99/24", "2001:db8:ffff::99/64"] {
             lab.bgp.interface_addrs.record(&crate::rib::link::LinkAddr {
@@ -35,7 +35,7 @@ impl Lab {
     }
 
     /// `network <prefix>`.
-    async fn network(&mut self, prefix: &str) {
+    pub(super) async fn network(&mut self, prefix: &str) {
         match prefix.parse::<IpNet>().unwrap() {
             IpNet::V4(p) => self.bgp.route_add(p),
             IpNet::V6(p) => self.bgp.route_add_v6(p),
@@ -53,7 +53,7 @@ impl Lab {
     }
 
     /// A static route to `prefix` comes in by `redistribute static`.
-    async fn redistribute(&mut self, prefix: &str) {
+    pub(super) async fn redistribute(&mut self, prefix: &str) {
         match prefix.parse::<IpNet>().unwrap() {
             IpNet::V4(p) => self.bgp.route_redist_inject(RibType::Static, p, 10),
             IpNet::V6(p) => self.bgp.route_redist_inject_v6(RibType::Static, p, 10),
@@ -95,7 +95,7 @@ impl Lab {
     }
 
     /// The state of that row.
-    fn own_state(&self, prefix: &str, id: u32) -> Option<RpkiState> {
+    pub(super) fn own_state(&self, prefix: &str, id: u32) -> Option<RpkiState> {
         self.own(prefix, id).map(|row| row.rpki.origin)
     }
 }

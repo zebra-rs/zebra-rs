@@ -2097,6 +2097,7 @@ impl BgpVrf {
     /// its next change.
     pub fn rpki_attach(&mut self, handle: crate::rpki::Handle) {
         self.shard.rpki = super::super::rpki::RpkiView::new(handle.db, self.asn);
+        self.peers.rpki_attach(self.shard.rpki.clone());
         let (tx, rx) = mpsc::unbounded_channel();
         let _ = handle.tx.send(crate::rpki::Message::Subscribe {
             who: self.rpki_subscriber(),
