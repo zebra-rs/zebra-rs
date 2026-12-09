@@ -2138,6 +2138,9 @@ has its own reader). Scenarios:
 
 ## 9. Deferred / out of scope
 
+What was found along the way and not fixed is in
+`bgp-bmp-followups.md`.
+
 * **Route Mirroring** (type 6) — needs the raw received PDUs (§8, decision 3).
 * **Passive listener** — §8, decision 4.
 * **Coalescing queue** (state compression) — §3.5.
