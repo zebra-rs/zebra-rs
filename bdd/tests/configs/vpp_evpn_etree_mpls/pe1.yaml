@@ -1,0 +1,74 @@
+# pe1: a PE of an EVPN E-Tree over MPLS, with VPP as its forwarding plane
+# (`system cradle`).
+#
+# - IS-IS with SR-MPLS on the link to pe2 gives the label switched path
+#   to its loopback; EVPN runs over iBGP between the loopbacks, with MPLS
+#   as the encapsulation, as in the vpp_evpn_mpls configs.
+# - e1, the link to lf1, is a port of the engine and a leaf of the tree
+#   (`etree leaf-interface`). e2, the link to rt1, is a port and a root.
+#   Both are of the bridge br100, which is EVI 100.
+# - With a leaf zebra-rs takes a label for the leaves of this router and
+#   advertises it: pe2 puts it under the label of the instance on what
+#   its leaves sent and is flooded, and this router keeps such a frame
+#   from its leaves.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_evpn_etree_mpls_pe1/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.1/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.1/30
+- if-name: e1
+  ebpf:
+    enabled: true
+- if-name: e2
+  ebpf:
+    enabled: true
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: pe1
+    is-type: level-2-only
+    segment-routing: mpls
+    te-router-id: 192.168.1.1
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 1
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.1
+    timer:
+      adv-interval:
+        ibgp: 1
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      encapsulation: mpls
+      evi:
+      - id: 100
+        bridge: br100
+      etree:
+        leaf-interface:
+        - name: e1
+    neighbor:
+    - remote-address: 192.168.1.2
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 192.168.1.1
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true

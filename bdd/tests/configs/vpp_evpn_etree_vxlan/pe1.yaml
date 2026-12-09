@@ -1,0 +1,60 @@
+# pe1: a PE of an EVPN E-Tree over VXLAN, with VPP as its forwarding plane
+# (`system cradle`).
+#
+# - e1, the link to lf1, is a port of the engine and a leaf of the tree
+#   (`etree leaf-interface`). e2, the link to rt1, is a port too, and a
+#   root: every port which is not named as a leaf is one.
+# - The ports of VNI 100 are the ports of the bridge br100, which the
+#   feature makes. It begins with e1 alone, so pe1 has leaves alone in the
+#   VNI and says so with its inclusive multicast route; a scenario puts e2
+#   in the bridge and takes it out again.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_evpn_etree_vxlan_pe1/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.1/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.1/30
+- if-name: e1
+  ebpf:
+    enabled: true
+- if-name: e2
+  ebpf:
+    enabled: true
+vxlan:
+- name: vxlan100
+  vni: 100
+  local-address: 192.168.1.1
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 192.168.1.2/32
+        nexthop:
+        - address: 10.0.12.2
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.1
+    timer:
+      adv-interval:
+        ibgp: 1
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      etree:
+        leaf-interface:
+        - name: e1
+    neighbor:
+    - remote-address: 192.168.1.2
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 192.168.1.1
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true
