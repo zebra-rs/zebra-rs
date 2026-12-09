@@ -1,7 +1,9 @@
 # zebra-rs on VPP — integration design (Plan A vs Plan B)
 
 Status: **Phases 0 to 6 of §9 are built and were run (§9.1 – §9.9); what
-is left is in their "Not done" lists and in §11.**
+is left is in their "Not done" lists and in §11.** On 2026-12-09 five of
+the open questions were settled (D10 – D14): VPP sits beside the eBPF
+engine, and a restart of zebra-rs is to be hitless end to end.
 Written: 2026-12-07. Revised the same day: Plan B is now a grpc++ server
 inside VPP, not a separate daemon (D1); the plugin is carried privately (D7),
 targets VPP master (D8), and listens on a path socket (D9).
@@ -767,6 +769,51 @@ tools, without gRPC; the gRPC plugin reaches them like any other plugin.
   sit in different ones. Each VPP instance needs its own path; the BDD
   harness gives each one its own runtime directory.
 
+**D10 — EVPN first.** Decided 2026-12-09 (question 1). EVPN
+multihoming is the one feature which needs the forwarding plugin; a full
+Internet table and L3VPN run on what VPP has. All three forward through
+the plugin since Phase 5, so this orders the work which is still to come:
+what EVPN needs goes first (questions 12 and 13 among it).
+
+**D11 — VPP sits beside the eBPF engine; it does not replace it.**
+Decided 2026-12-09 (question 2).
+
+- Both are data planes of zebra-rs, programmed through the same contract.
+  An operator chooses one per router: `system ebpf` for the eBPF engine,
+  `system cradle` with the socket of VPP for VPP.
+- The contract stays shared, which is the strongest argument for Plan B
+  (D1). It keeps the parts which are there for the eBPF engine; the
+  plugin answers `UNIMPLEMENTED` where they mean nothing to VPP, and
+  additions to the contract stay additive, so that both servers can take
+  them (§8.1).
+- A feature which both can do is tested on both: the `@vpp` features
+  beside those which run the eBPF engine.
+
+**D12 — An external engine does not imply `--claim-main-bgp`.** Decided
+2026-12-09 (question 5). The flag says that zebra-rs is the only BGP
+speaker of the host, which only the operator knows. It stays explicit;
+the book says to pass it where VPP is the data plane.
+
+**D13 — VPP and zebra-rs restart together.** Decided 2026-12-09
+(question 6). A restart of VPP under a running zebra-rs is not supported:
+the taps are made anew and zebra-rs does not put the addresses back on
+them. The two are run as one unit; nothing in zebra-rs is changed for it.
+
+**D14 — A restart of zebra-rs is to be hitless end to end.** Decided
+2026-12-09 (question 7). The engine already forwards across a restart of
+zebra-rs (§9.4). What is left (§8.2):
+
+- BGP, OSPF and IS-IS restart gracefully, with the neighbours as helpers,
+  so that the neighbours keep their routes through the router meanwhile.
+  All three have a restarter in zebra-rs; what is not done is to run them
+  with VPP as the data plane and see that nothing is lost.
+- The leftover sweep, and with it the end of the engine's resync, stays
+  where it is for now: `--leftover-sweep-time` after the start, 120 s by
+  default, and not on the convergence of the protocols. A graceful
+  restart which lasts longer than that loses in the engine, at the sweep,
+  what the protocol still keeps in the kernel (OSPF's leftovers, which it
+  sweeps itself); the timer is raised for such a router.
+
 What would reopen D1:
 
 - grpc++ proves unstable in-process: exit-time crashes, heap-lock contention
@@ -904,11 +951,18 @@ to the file is copied over the other two.
   whose bridge is deleted (§9.7).**
 - **Gate features on capabilities.** The RPC exists and its answer is
   kept; nothing reads it yet but the resync.
-- **Graceful restart towards the neighbours (§9.4).** The router that
-  restarts zebra-rs keeps forwarding; its neighbours take back the routes
-  through it when their sessions drop. What the engine now keeps is of
-  use only where BGP, OSPF and IS-IS restart gracefully, with the
+- **Graceful restart towards the neighbours (§9.4, D14).** The router
+  that restarts zebra-rs keeps forwarding; its neighbours take back the
+  routes through it when their sessions drop. What the engine now keeps
+  is of use only where BGP, OSPF and IS-IS restart gracefully, with the
   neighbours as helpers.
+- **End the leftover sweep and the resync on convergence.** Left for
+  later (D14): the RIB goes on sweeping the leftovers, and ending the
+  engine's resync, `--leftover-sweep-time` after its start (120 s). The
+  other way is to do it when every protocol which is configured says that
+  it has converged (BGP: End-of-RIB from its peers, or the end of its
+  restart; OSPF and IS-IS: the end of their graceful restart, or their
+  first full SPF), with the timer as the upper bound.
 - **Tee blackhole routes.**
 - **Make the BFD helper endpoint follow `system cradle grpc-endpoint`.**
   Done: the cradle task publishes the endpoint at the end of each commit
@@ -2612,34 +2666,29 @@ Not done, or known and left:
 
 Settled on 2026-12-07 and recorded in §7: carried privately (D7), target
 master (D8), path socket (D9). Settled on 2026-12-08: linux-nl stays, with
-its route mirroring off (D4, question 4 below).
+its route mirroring off (D4, question 4 below). Settled on 2026-12-09:
+questions 1, 2, 5, 6 and 7 (D10 – D14).
 
 Still open:
 
 1. **Which feature comes first** — a full Internet table, L3VPN, or EVPN?
-   EVPN multihoming puts the forwarding plugin on the critical path; the
-   others do not.
-2. **Is VPP meant to sit beside the eBPF engine or replace it?** Beside it,
-   the shared contract is the strongest argument for Plan B. If it replaces
-   it, the contract can shed its eBPF-shaped parts.
+   Settled 2026-12-09, D10: EVPN.
+2. **Is VPP meant to sit beside the eBPF engine or replace it?** Settled
+   2026-12-09, D11: beside it, with the contract shared.
 3. **Is punt-based BFD with slow timers acceptable at first**, leaving
    delegated sessions for Phase 6? Overtaken: Echo and the detection
    time are in VPP (§9.9). A delegated session, VPP sending the control
    packets as well, would still need an RPC; nothing asks for one yet.
 4. **linux-nl end state:** settled, D4. Kept, with a switch that turns its
    route mirroring off (§8.3, §9.2).
-5. **Should an external engine imply `--claim-main-bgp`?** Without it a
-   restarted zebra-rs leaves VPP without its BGP routes (§9.3). The flag
-   says that zebra-rs is the only BGP speaker of the host, which may or
-   may not be true where VPP runs.
-6. **Is a VPP restart under a running zebra-rs a case to support?** It
-   needs the addresses put back on the new taps (§8.2). The alternative
-   is to restart zebra-rs with VPP, as one unit.
-7. **How much of a hitless restart is wanted?** The engine keeps
-   forwarding across a restart of zebra-rs (§9.4). End to end that needs
-   graceful restart in BGP, OSPF and IS-IS, with the neighbours helping,
-   and the end of the resync to wait for the protocol which takes
-   longest instead of for the leftover sweep.
+5. **Should an external engine imply `--claim-main-bgp`?** Settled
+   2026-12-09, D12: no. The flag stays explicit.
+6. **Is a VPP restart under a running zebra-rs a case to support?**
+   Settled 2026-12-09, D13: no. VPP and zebra-rs restart together.
+7. **How much of a hitless restart is wanted?** Settled 2026-12-09, D14:
+   end to end, by graceful restart in BGP, OSPF and IS-IS with the
+   neighbours helping. The leftover sweep and the end of the resync stay
+   at 120 s for now, not on convergence (§8.2).
 8. **When does cradle-rs take the three RPCs of Phase 2b?** Its copy of
    the proto is the original (§8.1). The eBPF engine can answer
    `GetCapabilities` without doing more; a resync there is its own piece
