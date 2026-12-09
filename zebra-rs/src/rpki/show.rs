@@ -597,6 +597,9 @@ struct CacheJson {
     state: String,
     state_seconds: u64,
     protocol_version: u8,
+    /// Why the session is in a version below the one it was opened in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    protocol_version_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -642,6 +645,7 @@ fn cache_json(rpki: &Rpki, cache: &Cache, now: Instant) -> CacheJson {
         state: cache.standing(),
         state_seconds: ago(cache.since),
         protocol_version: session.version().as_u8(),
+        protocol_version_reason: session.stats.lowered.clone(),
         session_id: held.map(|held| held.session_id),
         serial: held.map(|held| held.serial),
         vrps: CountsJson {
@@ -738,7 +742,14 @@ fn write_cache(buf: &mut String, cache: &CacheJson) -> std::fmt::Result {
         cache.state,
         format_elapsed(Duration::from_secs(cache.state_seconds))
     )?;
-    writeln!(buf, "  Protocol version: {}", cache.protocol_version)?;
+    match &cache.protocol_version_reason {
+        Some(why) => writeln!(
+            buf,
+            "  Protocol version: {} ({why})",
+            cache.protocol_version
+        )?,
+        None => writeln!(buf, "  Protocol version: {}", cache.protocol_version)?,
+    }
     match (cache.session_id, cache.serial) {
         (Some(session_id), Some(serial)) => {
             writeln!(buf, "  Session ID: {session_id}, serial: {serial}")?

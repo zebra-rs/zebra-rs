@@ -2887,8 +2887,28 @@ fn a_version_1_answer_takes_the_place_of_the_aspa_records() {
     assert_eq!(lab.aspas(), NONE);
     assert_eq!(lab.aspa_counts("c1"), (0, 0));
     assert_eq!(lab.table(), [format!("{A} c1")]);
+    // Which version, and why it is not the one the cache was asked in.
+    // It is no error of the session.
     let cache = show::caches(&lab.rpki, Some("c1"), lab.at(72), false).unwrap();
-    assert!(cache.contains("\n  Protocol version: 1\n"), "{cache}");
+    assert!(
+        cache.contains(
+            "\n  Protocol version: 1 (the cache speaks version 1, not 2: \
+             Unsupported Protocol Version (4): version 1 only)\n"
+        ),
+        "{cache}"
+    );
+    assert!(
+        cache.contains("\n  Last error: 00:01:02 ago, the cache closed the connection\n"),
+        "{cache}"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&show::caches(&lab.rpki, Some("c1"), lab.at(72), true).unwrap())
+            .unwrap();
+    assert_eq!(json[0]["protocol_version"], 1);
+    assert_eq!(
+        json[0]["protocol_version_reason"],
+        "the cache speaks version 1, not 2: Unsupported Protocol Version (4): version 1 only"
+    );
 }
 
 /// 8210bis §10: the configuration is one more source of ASPA records.
