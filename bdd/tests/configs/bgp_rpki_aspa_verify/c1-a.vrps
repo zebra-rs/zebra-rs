@@ -1,0 +1,5 @@
+# rtr1 as it starts: one ASPA record, and no VRP. AS 65009 names AS
+# 65099 as its only provider.
+session 7
+timers 1800 30 3600
+aspa 65009 65099

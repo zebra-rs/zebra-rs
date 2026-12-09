@@ -1,0 +1,30 @@
+# z4 is behind z3 and has no `rpki`: it shows what z3 passes on. It
+# originates one prefix, which z3 receives from a neighbor it has no
+# `otc-local-role` toward.
+router:
+  bgp:
+    global:
+      as: 65004
+      router-id: 192.168.0.4
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65003
+    - remote-address: 2001:db8:60::3
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65003
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.4.0.0/24
