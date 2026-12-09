@@ -479,13 +479,19 @@ impl<F: IsisRibFamily> SpfRoute<F> {
     /// route never counts as one that came down, and the list of RFC 5308
     /// section 5 for IPv6, where no route is of the external type.
     pub(super) fn preference(&self, level: Level) -> (bool, u8, u32) {
-        let class = match (level, self.down) {
-            (Level::L1, false) => 0,
-            (Level::L2, false) => 1,
-            (Level::L2, true) => 2,
-            (Level::L1, true) => 3,
-        };
-        (self.external, class, self.metric)
+        (self.external, learned_class(level, self.down), self.metric)
+    }
+}
+
+/// Where a prefix was learned, as [`SpfRoute::preference`] orders it:
+/// at level 1, at level 2, at level 2 after it came down there, at
+/// level 1 after it came down from level 2.
+fn learned_class(level: Level, down: bool) -> u8 {
+    match (level, down) {
+        (Level::L1, false) => 0,
+        (Level::L2, false) => 1,
+        (Level::L2, true) => 2,
+        (Level::L1, true) => 3,
     }
 }
 
@@ -541,7 +547,6 @@ impl<F: IsisRibFamily> PartialEq for SpfNexthop<F> {
 /// output legible and avoids `u32::MAX` sentinels.
 pub const BACKUP_METRIC_OFFSET: u32 = 1;
 
-pub type DiffResult<'a, F> = spf::TableDiffResult<'a, <F as IsisRibFamily>::Prefix, SpfRoute<F>>;
 pub type DiffIlmResult<'a> = spf::TableDiffResult<'a, u32, SpfIlm>;
 
 fn nhop_to_nexthop_uni<F: IsisRibFamily>(
@@ -710,84 +715,106 @@ fn make_flex_algo_route(
     })
 }
 
-/// Diff per-algo IPv4 RIB snapshots and emit `Message::FlexAlgoRoute
-/// Add` / `Del` messages so RIB's shadow tracks the live state.
-///
-/// Iteration covers every algo present in either side so an algo
-/// dropped from `flex_algo.config` (and therefore absent from `next`)
-/// yields one Del per prefix that used to be there.
-///
-/// Within an algo we use `spf::table_diff` for the same `only_curr /
-/// different / only_next` split the IPv4 and IPv6 diff helpers use,
-/// so the semantics of "route changed under the hood but same
-/// prefix" match what RIB already sees from algo-0.
-/// Diff per-algo IPv6 RIB snapshots (SRv6 dataplane) and install the
-/// per-algo locator routes into the kernel FIB as real IPv6 routes.
-///
-/// Unlike `diff_apply_flex_algo` (SR-MPLS), which feeds the colour-aware
-/// nexthop resolver an outer-label-per-(algo, prefix) shadow, SRv6
-/// per-algo reachability is plain longest-prefix IPv6 to each node's
-/// distinct per-algo locator. So we reuse the ordinary IPv6 install path
-/// (`diff_apply::<V6>` → `Ipv6Add` / `Ipv6Del`) per algorithm; the
-/// per-algo locator prefixes never collide with algo-0 reachability.
-fn diff_apply_flex_algo6(
-    rib_client: &crate::rib::client::RibClient,
-    level: Level,
-    prev: &BTreeMap<u8, PrefixMap<Ipv6Net, SpfRoute<V6>>>,
-    next: &BTreeMap<u8, PrefixMap<Ipv6Net, SpfRoute<V6>>>,
-) {
-    let all_algos: BTreeSet<u8> = prev.keys().chain(next.keys()).copied().collect();
-    let empty: PrefixMap<Ipv6Net, SpfRoute<V6>> = PrefixMap::new();
-    for algo in all_algos {
-        let prev_table = prev.get(&algo).unwrap_or(&empty);
-        let next_table = next.get(&algo).unwrap_or(&empty);
-        let diff = spf::table_diff(prev_table.iter(), next_table.iter());
-        diff_apply::<V6>(rib_client, &diff, level);
-    }
+/// The Flex-Algo SR-MPLS route in use for a prefix of `algo`, of the
+/// routes the two levels have to it, as the RIB is given it. A route with
+/// no Prefix-SID of the algorithm, or with no nexthop, is no route: it has
+/// no forwarding plane in the algorithm. Between two that have one the
+/// order is [`route_in_use`]'s.
+fn flex_algo_route_in_use(
+    algo: u8,
+    prefix: Ipv4Net,
+    l1: Option<&SpfRoute<V4>>,
+    l2: Option<&SpfRoute<V4>>,
+) -> Option<crate::rib::api::FlexAlgoRoute> {
+    let l1 = l1.filter(|route| route.sid.is_some());
+    let l2 = l2.filter(|route| route.sid.is_some());
+    let (_, route) = route_in_use(l1, l2)?;
+    make_flex_algo_route(algo, prefix, route)
 }
 
-pub fn diff_apply_flex_algo(
+/// Tell the RIB what the new Flex-Algo SR-MPLS tables of `level` change
+/// in the routes in use, with `Message::FlexAlgoRouteAdd` / `Del`.
+///
+/// The RIB's shadow, which the colour-aware nexthop resolver reads, holds
+/// one route for a prefix of an algorithm, and both levels can have one.
+/// Each level sent its own changes before: the route was the one of the
+/// level that had changed last, and a level that lost the prefix took the
+/// route away although the other level still had one. The one sent is
+/// the one [`flex_algo_route_in_use`] names.
+///
+/// `tables` is what the two levels had before and `next` what `level`
+/// has now. An algorithm that left the configuration is absent from
+/// `next`, and its routes of `level` are given up.
+fn publish_flex_algo(
     rib_client: &crate::rib::client::RibClient,
-    prev: &BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>>,
+    tables: &Levels<BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>>>,
+    level: Level,
     next: &BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>>,
 ) {
-    let all_algos: BTreeSet<u8> = prev.keys().chain(next.keys()).copied().collect();
-    let empty: PrefixMap<Ipv4Net, SpfRoute<V4>> = PrefixMap::new();
-    for algo in all_algos {
-        let prev_table = prev.get(&algo).unwrap_or(&empty);
-        let next_table = next.get(&algo).unwrap_or(&empty);
-        let diff = spf::table_diff(prev_table.iter(), next_table.iter());
-
-        for (prefix, _) in diff.only_curr.iter() {
-            let msg = rib::Message::FlexAlgoRouteDel {
-                algo,
-                prefix: *prefix,
+    let none = PrefixMap::<Ipv4Net, SpfRoute<V4>>::new();
+    let algos: BTreeSet<u8> = (tables.get(&level).keys())
+        .chain(next.keys())
+        .copied()
+        .collect();
+    for algo in algos {
+        let l1 = tables.l1.get(&algo).unwrap_or(&none);
+        let l2 = tables.l2.get(&algo).unwrap_or(&none);
+        let next = next.get(&algo).unwrap_or(&none);
+        let curr = match level {
+            Level::L1 => l1,
+            Level::L2 => l2,
+        };
+        let diff = spf::table_diff(curr.iter(), next.iter());
+        let changed = (diff.only_curr.iter().map(|(prefix, _)| *prefix))
+            .chain(diff.different.iter().map(|(prefix, _, _)| *prefix))
+            .chain(diff.only_next.iter().map(|(prefix, _)| *prefix));
+        for prefix in changed {
+            let (l1, l2) = (l1.get(&prefix), l2.get(&prefix));
+            let was = flex_algo_route_in_use(algo, prefix, l1, l2);
+            let now = match level {
+                Level::L1 => flex_algo_route_in_use(algo, prefix, next.get(&prefix), l2),
+                Level::L2 => flex_algo_route_in_use(algo, prefix, l1, next.get(&prefix)),
+            };
+            if was == now {
+                continue;
+            }
+            let msg = match now {
+                Some(route) => rib::Message::FlexAlgoRouteAdd { route },
+                None => rib::Message::FlexAlgoRouteDel { algo, prefix },
             };
             rib_client.send(msg).unwrap();
         }
-        for (prefix, _, route) in diff.different.iter() {
-            // A changed route that no longer has a usable forwarding
-            // plane (lost SID or lost all nhops) collapses to a Del.
-            match make_flex_algo_route(algo, *prefix, route) {
-                Some(r) => {
-                    let msg = rib::Message::FlexAlgoRouteAdd { route: r };
-                    rib_client.send(msg).unwrap();
-                }
-                None => {
-                    let msg = rib::Message::FlexAlgoRouteDel {
-                        algo,
-                        prefix: *prefix,
-                    };
-                    rib_client.send(msg).unwrap();
-                }
-            }
-        }
-        for (prefix, route) in diff.only_next.iter() {
-            if let Some(r) = make_flex_algo_route(algo, *prefix, route) {
-                let msg = rib::Message::FlexAlgoRouteAdd { route: r };
-                rib_client.send(msg).unwrap();
-            }
-        }
+    }
+}
+
+/// Tell the RIB what the new Flex-Algo SRv6 tables of `level` change in
+/// the routes in use: the routes to the other routers' locators of each
+/// algorithm, installed as plain IPv6 routes.
+///
+/// A locator of an algorithm is a prefix as any other to the RIB, which
+/// holds one IS-IS route for it, and both levels can reach it. The route
+/// is the one [`route_in_use`] names, sent as [`publish_routes`] sends
+/// the routes of the base topology. The locators of an algorithm are its
+/// own, so the tables of two algorithms have no prefix in common.
+fn publish_flex_algo6(
+    rib_client: &crate::rib::client::RibClient,
+    tables: &Levels<BTreeMap<u8, PrefixMap<Ipv6Net, SpfRoute<V6>>>>,
+    level: Level,
+    next: &BTreeMap<u8, PrefixMap<Ipv6Net, SpfRoute<V6>>>,
+) {
+    let none = PrefixMap::<Ipv6Net, SpfRoute<V6>>::new();
+    let algos: BTreeSet<u8> = (tables.get(&level).keys())
+        .chain(next.keys())
+        .copied()
+        .collect();
+    for algo in algos {
+        publish_routes_between::<V6>(
+            rib_client,
+            tables.l1.get(&algo).unwrap_or(&none),
+            tables.l2.get(&algo).unwrap_or(&none),
+            level,
+            next.get(&algo).unwrap_or(&none),
+        );
     }
 }
 
@@ -829,12 +856,28 @@ fn publish_routes<F: IsisRibFamily>(
     level: Level,
     next: &PrefixMap<F::Prefix, SpfRoute<F>>,
 ) {
-    let diff = spf::table_diff(tables.get(&level).iter(), next.iter());
+    publish_routes_between::<F>(rib_client, &tables.l1, &tables.l2, level, next);
+}
+
+/// [`publish_routes`] for the two levels' tables given one by one: `l1`
+/// and `l2` are what the levels had before, `next` what `level` has now.
+fn publish_routes_between<F: IsisRibFamily>(
+    rib_client: &crate::rib::client::RibClient,
+    l1: &PrefixMap<F::Prefix, SpfRoute<F>>,
+    l2: &PrefixMap<F::Prefix, SpfRoute<F>>,
+    level: Level,
+    next: &PrefixMap<F::Prefix, SpfRoute<F>>,
+) {
+    let curr = match level {
+        Level::L1 => l1,
+        Level::L2 => l2,
+    };
+    let diff = spf::table_diff(curr.iter(), next.iter());
     let changed = (diff.only_curr.iter().map(|(prefix, _)| *prefix))
         .chain(diff.different.iter().map(|(prefix, _, _)| *prefix))
         .chain(diff.only_next.iter().map(|(prefix, _)| *prefix));
     for prefix in changed {
-        let (l1, l2) = (tables.l1.get(&prefix), tables.l2.get(&prefix));
+        let (l1, l2) = (l1.get(&prefix), l2.get(&prefix));
         let was = route_in_use(l1, l2);
         let now = match level {
             Level::L1 => route_in_use(next.get(&prefix), l2),
@@ -849,43 +892,6 @@ fn publish_routes<F: IsisRibFamily>(
             (None, None) => continue,
         };
         rib_client.send(msg).unwrap();
-    }
-}
-
-pub fn diff_apply<F: IsisRibFamily>(
-    rib_client: &crate::rib::client::RibClient,
-    diff: &DiffResult<'_, F>,
-    level: Level,
-) {
-    // Mirrors `diff_apply_flex_algo`: a prefix that left the table, or
-    // changed to a route with no forwarding plane, must always be
-    // withdrawn. `rib_del` is keyed on RibType, so it is a harmless
-    // no-op when nothing is installed — but skipping it leaks a
-    // previously-installed route whose nexthops were later cleared.
-    // (An earlier V4 builder could cache empty-nexthop entries; guarding
-    // the delete on `!nhops.is_empty()` then dropped their withdrawal and
-    // orphaned the kernel FIB route.)
-    for (prefix, route) in diff.only_curr.iter() {
-        let entry = make_rib_entry::<F>(route, level);
-        rib_client.send(F::rib_del(*prefix, entry)).unwrap();
-    }
-    for (prefix, _, route) in diff.different.iter() {
-        let entry = make_rib_entry::<F>(route, level);
-        if route.nhops.is_empty() {
-            // Lost all nexthops: collapse the change to a withdrawal so
-            // the stale install is removed rather than left behind.
-            rib_client.send(F::rib_del(*prefix, entry)).unwrap();
-        } else {
-            rib_client.send(F::rib_add(*prefix, entry)).unwrap();
-        }
-    }
-    for (prefix, route) in diff.only_next.iter() {
-        // A brand-new prefix with no nexthops has nothing to install and
-        // no prior FIB state to withdraw, so it is simply skipped.
-        if !route.nhops.is_empty() {
-            let entry = make_rib_entry::<F>(route, level);
-            rib_client.send(F::rib_add(*prefix, entry)).unwrap();
-        }
     }
 }
 
@@ -928,6 +934,73 @@ fn make_ilm_entry(label: u32, ilm: &SpfIlm) -> IlmEntry {
         ilm_type: ilm.ilm_type.clone(),
         nexthop: Nexthop::Multi(multi),
         ..IlmEntry::new(RibType::Isis)
+    }
+}
+
+/// The entry in use for a label, of the entries the two levels have for
+/// it. A Prefix-SID's label is the same at both levels, and each level
+/// forwards it along its own route to the prefix: the entry in use is the
+/// one of the level whose route is in use ([`route_in_use`]), so that a
+/// labelled packet and a plain one to the prefix leave the same way. An
+/// entry with no nexthop is no entry.
+fn ilm_in_use<'a>(l1: Option<&'a SpfIlm>, l2: Option<&'a SpfIlm>) -> Option<&'a SpfIlm> {
+    let l1 = l1.filter(|ilm| !ilm.nhops.is_empty());
+    let l2 = l2.filter(|ilm| !ilm.nhops.is_empty());
+    match (l1, l2) {
+        (Some(l1), Some(l2)) if l2.preference(Level::L2) < l1.preference(Level::L1) => Some(l2),
+        (Some(l1), _) => Some(l1),
+        (None, l2) => l2,
+    }
+}
+
+/// Send the RIB what `next`, the label table `level` has computed, changes
+/// in the entries in use. `tables` are the two levels' tables as they
+/// stand, the one of `level` not yet replaced.
+///
+/// The RIB keeps one IS-IS entry for a label and does not know of levels.
+/// Each level sent its own changes before: the entry was the one of the
+/// level that had changed last, and a level that lost the label withdrew
+/// the entry although the other level still had one.
+fn publish_ilm(
+    rib_client: &crate::rib::client::RibClient,
+    tables: &Levels<BTreeMap<u32, SpfIlm>>,
+    level: Level,
+    next: &BTreeMap<u32, SpfIlm>,
+) {
+    // What the RIB is sent of an entry: a change in anything else changes
+    // nothing there.
+    fn sent(ilm: &SpfIlm) -> (&BTreeMap<Ipv4Addr, SpfNexthop<V4>>, &IlmType, bool) {
+        (&ilm.nhops, &ilm.ilm_type, ilm.no_php)
+    }
+    let diff = spf::table_diff(
+        tables.get(&level).iter().map(|(&k, v)| (k, v)),
+        next.iter().map(|(&k, v)| (k, v)),
+    );
+    let changed = (diff.only_curr.iter().map(|(label, _)| *label))
+        .chain(diff.different.iter().map(|(label, _, _)| *label))
+        .chain(diff.only_next.iter().map(|(label, _)| *label));
+    for label in changed {
+        let (l1, l2) = (tables.l1.get(&label), tables.l2.get(&label));
+        let was = ilm_in_use(l1, l2);
+        let now = match level {
+            Level::L1 => ilm_in_use(next.get(&label), l2),
+            Level::L2 => ilm_in_use(l1, next.get(&label)),
+        };
+        if was.map(sent) == now.map(sent) {
+            continue;
+        }
+        let msg = match (was, now) {
+            (_, Some(ilm)) => rib::Message::IlmAdd {
+                label,
+                ilm: make_ilm_entry(label, ilm),
+            },
+            (Some(ilm), None) => rib::Message::IlmDel {
+                label,
+                ilm: make_ilm_entry(label, ilm),
+            },
+            (None, None) => continue,
+        };
+        rib_client.send(msg).unwrap();
     }
 }
 
@@ -990,6 +1063,22 @@ pub struct SpfIlm {
     /// label is recognised and the old one held (`spf::ilm_hold`).
     /// `None` for an Adjacency-SID.
     pub fec: Option<SidFec>,
+    /// The metric type of the route this entry follows, and whether the
+    /// route's prefix came down: what decides between the entries the
+    /// two levels have for one label ([`ilm_in_use`]), as it decides
+    /// between their routes. Both false for an Adjacency-SID, whose label
+    /// one level allocates.
+    pub external: bool,
+    pub down: bool,
+}
+
+impl SpfIlm {
+    /// The order between the two levels' entries for a label: that of
+    /// [`SpfRoute::preference`] without the cost, which the two levels'
+    /// routes never come to (the class of a route names its level).
+    fn preference(&self, level: Level) -> (bool, u8) {
+        (self.external, learned_class(level, self.down))
+    }
 }
 
 impl SidIlm for SpfIlm {
@@ -1044,6 +1133,8 @@ fn build_adjacency_ilm(
             // Adjacency-SID semantics are unaffected by the prefix no-PHP flag.
             no_php: false,
             fec: None,
+            external: false,
+            down: false,
         };
         ilm.insert(label, spf_ilm);
     }
@@ -1318,13 +1409,10 @@ fn apply_routing_updates(
     top.ilm_hold
         .get_mut(&level)
         .apply(top.ilm.get(&level), &mut ilm, tokio::time::Instant::now());
-    // Update MPLS ILM
+    // Update MPLS ILM. `top.ilm` stays each level's own table, and the
+    // RIB is given the one entry the two tables come to for a label.
     if top.config.distribute.rib {
-        let diff = spf::table_diff(
-            top.ilm.get(&level).iter().map(|(&k, v)| (k, v)),
-            ilm.iter().map(|(&k, v)| (k, v)),
-        );
-        diff_ilm_apply(top.rib_client, &diff);
+        publish_ilm(top.rib_client, top.ilm, level, &ilm);
     }
     *top.ilm.get_mut(&level) = ilm;
 
@@ -1368,6 +1456,101 @@ fn publish_native_routes(
         reconcile_retained_locators(top, level, &rib_v6);
     }
     *top.rib_v6.get_mut(&level) = rib_v6;
+}
+
+/// Send the RIB all of what the two levels' tables of one kind come to
+/// (`on`), or take all of it away, through `publish`, the sender of that
+/// kind. The tables are left as they are: they are what IS-IS computed.
+///
+/// `publish` is given what the two levels had before and what one of
+/// them has now, as an SPF run gives it. Turned on, the RIB has nothing:
+/// level 1's tables are sent against none, then level 2's against level
+/// 1's. Turned off, level 2 gives up its own first, then level 1: a
+/// route of level 2 is rarely the one in use where level 1 has one, so
+/// little is sent that the next step takes away again.
+fn publish_all<T: Default>(
+    tables: &mut Levels<T>,
+    on: bool,
+    mut publish: impl FnMut(&Levels<T>, Level, &T),
+) {
+    if on {
+        let l1 = std::mem::take(&mut tables.l1);
+        let l2 = std::mem::take(&mut tables.l2);
+        publish(tables, Level::L1, &l1);
+        tables.l1 = l1;
+        publish(tables, Level::L2, &l2);
+        tables.l2 = l2;
+    } else {
+        let none = T::default();
+        publish(tables, Level::L2, &none);
+        let l2 = std::mem::take(&mut tables.l2);
+        publish(tables, Level::L1, &none);
+        tables.l2 = l2;
+    }
+}
+
+/// Take every retained Mirror SID backup out of the RIB and forget the
+/// two levels' retention state, hold-downs included: the next reconcile
+/// starts from none.
+fn withdraw_retained(
+    rib_client: &crate::rib::client::RibClient,
+    retained: &mut Levels<BTreeMap<Ipv6Net, RetainEntry>>,
+) {
+    let locators: BTreeSet<Ipv6Net> = (retained.l1.keys())
+        .chain(retained.l2.keys())
+        .copied()
+        .collect();
+    for loc in locators {
+        let was = retain_backup_in_use(retained, &loc);
+        retained.l1.remove(&loc);
+        retained.l2.remove(&loc);
+        publish_retain_backup(rib_client, loc, was, None);
+    }
+}
+
+/// `distribute rib` changed: the RIB is brought to what the setting says
+/// now. Turned off, everything IS-IS computed is taken out of the RIB;
+/// turned on, everything it has computed is sent.
+///
+/// The setting was read only where an SPF run sent its changes. Turned
+/// off, what the RIB had stayed, at the value it had when the setting
+/// changed; turned on, a route computed in the meantime was not sent
+/// until it changed again, as the tables it is compared against already
+/// had it.
+///
+/// A node's own Prefix-SID labels (`update_self_sid_ilm`) are not part
+/// of this: they do not come from a computation and are not gated by the
+/// setting.
+pub(super) fn distribute_rib_changed(top: &mut IsisTop, on: bool) {
+    let rib_client = top.rib_client;
+    publish_all(top.rib, on, |tables, level, next| {
+        publish_routes::<V4>(rib_client, tables, level, next)
+    });
+    publish_all(top.rib_v6, on, |tables, level, next| {
+        publish_routes::<V6>(rib_client, tables, level, next)
+    });
+    publish_all(top.ilm, on, |tables, level, next| {
+        publish_ilm(rib_client, tables, level, next)
+    });
+    publish_all(top.rib_flex_algo, on, |tables, level, next| {
+        publish_flex_algo(rib_client, tables, level, next)
+    });
+    publish_all(top.rib6_flex_algo, on, |tables, level, next| {
+        publish_flex_algo6(rib_client, tables, level, next)
+    });
+    publish_all(top.flex_algo_srv6_export, on, |tables, level, next| {
+        publish_flex_algo_srv6(rib_client, tables, level, next)
+    });
+    if on {
+        for level in [Level::L1, Level::L2] {
+            // The reconcile reads the level's table beside `top`.
+            let rib_v6 = std::mem::take(top.rib_v6.get_mut(&level));
+            reconcile_retained_locators(top, level, &rib_v6);
+            *top.rib_v6.get_mut(&level) = rib_v6;
+        }
+    } else {
+        withdraw_retained(rib_client, top.retained_locators);
+    }
 }
 
 pub(super) fn publish_microloop_routes(
@@ -1760,11 +1943,24 @@ fn apply_mirror_sid_backups(
 /// up; the retained backup is promoted by best-path only once it is gone.
 const RETAIN_DISTANCE: u8 = 250;
 
-/// Per-locator node-protection retention state (see
+/// A level's backup for a protected locator: an H.Encaps to the Mirror
+/// SID, by the nexthop the level has toward the protector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainBackup {
+    pub mirror_sid: Ipv6Addr,
+    pub addr: Ipv6Addr,
+    pub ifindex: u32,
+}
+
+/// Per-locator node-protection retention state of one level (see
 /// [`reconcile_retained_locators`]).
 pub struct RetainEntry {
-    /// Whether the seg6 backup is currently in the FIB. Cleared once the
-    /// hold-down withdraws it; re-set when the egress returns.
+    /// The backup this level has for the locator.
+    pub backup: RetainBackup,
+    /// Whether this level wants its backup in the RIB. Cleared once the
+    /// hold-down gives it up; re-set when the egress returns. The RIB
+    /// has one backup for a locator, the one [`retain_backup_in_use`]
+    /// names of the two levels'.
     pub installed: bool,
     /// Armed hold-down timer — `Some` while the egress is down and the
     /// hold-down is counting; dropped (cancelled) on recovery. `None` when
@@ -1780,13 +1976,11 @@ pub struct RetainEntry {
 fn install_retain_backup(
     rib_client: &crate::rib::client::RibClient,
     loc: Ipv6Net,
-    mirror_sid: Ipv6Addr,
-    addr: Ipv6Addr,
-    ifindex: u32,
+    backup: RetainBackup,
 ) {
-    let mut nhop = rib::NexthopUni::new(IpAddr::V6(addr), 0, vec![]);
-    nhop.ifindex_origin = (ifindex != 0).then_some(ifindex);
-    nhop.segs = vec![mirror_sid];
+    let mut nhop = rib::NexthopUni::new(IpAddr::V6(backup.addr), 0, vec![]);
+    nhop.ifindex_origin = (backup.ifindex != 0).then_some(backup.ifindex);
+    nhop.segs = vec![backup.mirror_sid];
     nhop.encap_type = Some(EncapType::HEncap);
     nhop.valid = true;
     let mut entry = rib::entry::RibEntry::new(RibType::Static);
@@ -1804,6 +1998,43 @@ fn withdraw_retain_backup(rib_client: &crate::rib::client::RibClient, loc: Ipv6N
         prefix: loc,
         rib: entry,
     });
+}
+
+/// The backup in use for `loc`, of those the two levels want in the RIB.
+/// Both levels can have one: a protector at both levels advertises its
+/// Mirror SID in both. Level 1's first, as a level-1 route is used before
+/// a level-2 route.
+fn retain_backup_in_use(
+    retained: &Levels<BTreeMap<Ipv6Net, RetainEntry>>,
+    loc: &Ipv6Net,
+) -> Option<RetainBackup> {
+    [&retained.l1, &retained.l2].into_iter().find_map(|level| {
+        level
+            .get(loc)
+            .filter(|entry| entry.installed)
+            .map(|entry| entry.backup)
+    })
+}
+
+/// Send the RIB what a change in one level's state changes in the backup
+/// in use for `loc`: `was` before the change, `now` after it.
+///
+/// The RIB has one backup for a locator. Each level installed and
+/// withdrew its own before: a level that no longer wanted a backup took
+/// away the one the other level still counted as installed.
+fn publish_retain_backup(
+    rib_client: &crate::rib::client::RibClient,
+    loc: Ipv6Net,
+    was: Option<RetainBackup>,
+    now: Option<RetainBackup>,
+) {
+    if was == now {
+        return;
+    }
+    match now {
+        Some(backup) => install_retain_backup(rib_client, loc, backup),
+        None => withdraw_retain_backup(rib_client, loc),
+    }
 }
 
 /// Arm a one-shot hold-down timer that fires `EgressRetentionExpire` for
@@ -1861,8 +2092,7 @@ fn reconcile_retained_locators(
     let hold_secs = top.config.egress_protection_holddown.unwrap_or(0) as u64;
 
     // Desired backups: protected locators whose protector is reachable.
-    // locator -> (mirror_sid, nexthop addr, ifindex).
-    let mut desired: BTreeMap<Ipv6Net, (Ipv6Addr, Ipv6Addr, u32)> = BTreeMap::new();
+    let mut desired: BTreeMap<Ipv6Net, RetainBackup> = BTreeMap::new();
     for entry in super::egress_protection::collect_received_mirror_sids(top.lsdb.get(&level)) {
         if my_locator.is_some_and(|my| my.contains(&entry.protected_locator)) {
             continue; // our own locator.
@@ -1870,64 +2100,88 @@ fn reconcile_retained_locators(
         let Some((addr, ifindex)) = nexthop_toward_protector(rib_v6, entry.mirror_sid) else {
             continue; // protector unreachable — can't back it up.
         };
-        desired.insert(entry.protected_locator, (entry.mirror_sid, addr, ifindex));
+        desired.insert(
+            entry.protected_locator,
+            RetainBackup {
+                mirror_sid: entry.mirror_sid,
+                addr,
+                ifindex,
+            },
+        );
     }
 
-    // `&RibClient` and the message sender are `Copy`/clonable out, so the
-    // `retained` mutable borrow below does not conflict with using them.
-    let rib_client = top.rib_client;
-    let tx = top.tx.clone();
-    let retained = top.retained_locators.get_mut(&level);
+    reconcile_retained(
+        top.rib_client,
+        top.tx,
+        top.retained_locators,
+        level,
+        &desired,
+        hold_secs,
+        |loc| rib_v6.get(loc).is_some(),
+    );
+}
 
-    // Withdraw backups no longer desired (protector gone / unprotected).
-    let stale: Vec<Ipv6Net> = retained
-        .keys()
-        .filter(|k| !desired.contains_key(k))
+/// Bring `level`'s retention state to `desired`, the backups the level
+/// wants now, and send the RIB what that changes in the backup in use for
+/// each locator. `egress_up` says whether the level's SPF result has the
+/// locator.
+fn reconcile_retained(
+    rib_client: &crate::rib::client::RibClient,
+    tx: &super::inst::MsgSender,
+    retained: &mut Levels<BTreeMap<Ipv6Net, RetainEntry>>,
+    level: Level,
+    desired: &BTreeMap<Ipv6Net, RetainBackup>,
+    hold_secs: u64,
+    egress_up: impl Fn(&Ipv6Net) -> bool,
+) {
+    let locators: BTreeSet<Ipv6Net> = (retained.get(&level).keys())
+        .chain(desired.keys())
         .copied()
         .collect();
-    for loc in stale {
-        if let Some(e) = retained.remove(&loc)
-            && e.installed
-        {
-            withdraw_retain_backup(rib_client, loc);
-        }
-    }
-
-    // Drive each desired backup's state machine off the egress's presence
-    // in the SPF result and the hold-down.
-    for (loc, (mirror_sid, addr, ifindex)) in desired {
-        let egress_up = rib_v6.get(&loc).is_some();
-        match retained.get_mut(&loc) {
+    for loc in locators {
+        let was = retain_backup_in_use(retained, &loc);
+        let of_level = retained.get_mut(&level);
+        match desired.get(&loc) {
+            // No longer desired at this level: the protector is gone
+            // from it, or the locator is unprotected.
             None => {
-                install_retain_backup(rib_client, loc, mirror_sid, addr, ifindex);
-                // First-seen while already down arms the hold-down at once.
-                let holddown = (!egress_up && hold_secs > 0)
-                    .then(|| arm_holddown_timer(&tx, level, loc, hold_secs));
-                retained.insert(
-                    loc,
-                    RetainEntry {
-                        installed: true,
-                        holddown,
-                    },
-                );
+                of_level.remove(&loc);
             }
-            Some(e) => {
-                if egress_up {
-                    // Up (or recovered): cancel any hold-down; re-install if
-                    // a prior hold-down had withdrawn it.
-                    e.holddown = None;
-                    if !e.installed {
-                        install_retain_backup(rib_client, loc, mirror_sid, addr, ifindex);
+            // Drive the backup's state machine off the egress's presence
+            // in the SPF result and the hold-down.
+            Some(&backup) => {
+                let up = egress_up(&loc);
+                if let Some(e) = of_level.get_mut(&loc) {
+                    // The nexthop toward the protector can have changed.
+                    e.backup = backup;
+                    if up {
+                        // Up (or recovered): cancel any hold-down; wanted
+                        // again if a prior hold-down had given it up.
+                        e.holddown = None;
                         e.installed = true;
+                    } else if e.installed && e.holddown.is_none() && hold_secs > 0 {
+                        // Egress just went down and the backup is live:
+                        // start the hold-down. (Already-armed / expired /
+                        // hold-down-disabled entries are left as-is.)
+                        e.holddown = Some(arm_holddown_timer(tx, level, loc, hold_secs));
                     }
-                } else if e.installed && e.holddown.is_none() && hold_secs > 0 {
-                    // Egress just went down and the backup is live: start
-                    // the hold-down. (Already-armed / expired / hold-down-
-                    // disabled entries are left as-is.)
-                    e.holddown = Some(arm_holddown_timer(&tx, level, loc, hold_secs));
+                } else {
+                    // First-seen while already down arms the hold-down at
+                    // once.
+                    let holddown = (!up && hold_secs > 0)
+                        .then(|| arm_holddown_timer(tx, level, loc, hold_secs));
+                    of_level.insert(
+                        loc,
+                        RetainEntry {
+                            backup,
+                            installed: true,
+                            holddown,
+                        },
+                    );
                 }
             }
         }
+        publish_retain_backup(rib_client, loc, was, retain_backup_in_use(retained, &loc));
     }
 }
 
@@ -1937,10 +2191,9 @@ fn reconcile_retained_locators(
 /// egress (the reconcile already cancelled the timer) is a no-op.
 pub(super) fn egress_retention_expire(top: &mut IsisTop, level: Level, locator: Ipv6Net) {
     let egress_up = top.rib_v6.get(&level).get(&locator).is_some();
-    let rib_client = top.rib_client;
+    let was = retain_backup_in_use(top.retained_locators, &locator);
     if let Some(e) = top.retained_locators.get_mut(&level).get_mut(&locator) {
         if e.installed && e.holddown.is_some() && !egress_up {
-            withdraw_retain_backup(rib_client, locator);
             e.installed = false;
             tracing::info!(
                 "[egress-protect] hold-down expired for {} ({}) — withdrew retained Mirror SID backup",
@@ -1950,6 +2203,10 @@ pub(super) fn egress_retention_expire(top: &mut IsisTop, level: Level, locator: 
         }
         e.holddown = None;
     }
+    // The other level's backup stays, or takes over, while that level
+    // still wants one.
+    let now = retain_backup_in_use(top.retained_locators, &locator);
+    publish_retain_backup(top.rib_client, locator, was, now);
 }
 
 /// Recompute and push the node's Mirror SID egress-protection
@@ -2287,21 +2544,22 @@ pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
     // label per (algo, prefix)); SRv6 installs per-algo locator routes
     // straight into the kernel FIB as plain IPv6 routes.
     if top.config.distribute.rib {
-        diff_apply_flex_algo(
+        //
+        // Both levels can reach a prefix of an algorithm, and the RIB
+        // holds one route for it: each of the three is given what the
+        // two levels' tables come to.
+        publish_flex_algo(top.rib_client, top.rib_flex_algo, level, &new_flex_algo_rib);
+        publish_flex_algo6(
             top.rib_client,
-            top.rib_flex_algo.get(&level),
-            &new_flex_algo_rib,
-        );
-        diff_apply_flex_algo6(
-            top.rib_client,
+            top.rib6_flex_algo,
             level,
-            top.rib6_flex_algo.get(&level),
             &new_flex_algo_rib6,
         );
         // SRv6 colour-steering export → RIB → BGP colour-aware resolver.
-        diff_apply_flex_algo_srv6(
+        publish_flex_algo_srv6(
             top.rib_client,
-            top.flex_algo_srv6_export.get(&level),
+            top.flex_algo_srv6_export,
+            level,
             &new_flex_algo_srv6_export,
         );
     }
@@ -2516,42 +2774,66 @@ fn build_flex_algo_srv6_export(
     out
 }
 
-/// Diff per-algo SRv6 colour-steering exports and emit
-/// `Message::FlexAlgoSrv6RouteAdd/Del` so RIB (→ BGP colour resolver)
-/// tracks the live (prefix → node End SID) state. An add is emitted for
-/// a new or changed End SID; a del when a prefix leaves algo-N.
-fn diff_apply_flex_algo_srv6(
+/// Tell the RIB, and through it the BGP colour resolver, what a new SRv6
+/// colour-steering export of `level` changes, with
+/// `Message::FlexAlgoSrv6RouteAdd` / `Del`. An export maps a prefix
+/// reachable in an algorithm to the End SID of the router that advertises
+/// it.
+///
+/// The resolver holds one End SID for a prefix of an algorithm, and both
+/// levels can reach the prefix. Each level sent its own changes before:
+/// the End SID was the one of the level that had changed last, and a
+/// level that lost the prefix took it away although the other level
+/// still had one. Level 1's is the one sent where both have one, as a
+/// level-1 route is used before a level-2 route; an export does not hold
+/// what else decides between two routes.
+fn publish_flex_algo_srv6(
     rib_client: &crate::rib::client::RibClient,
-    prev: &BTreeMap<u8, BTreeMap<IpNet, Ipv6Addr>>,
+    tables: &Levels<BTreeMap<u8, BTreeMap<IpNet, Ipv6Addr>>>,
+    level: Level,
     next: &BTreeMap<u8, BTreeMap<IpNet, Ipv6Addr>>,
 ) {
-    let all_algos: BTreeSet<u8> = prev.keys().chain(next.keys()).copied().collect();
-    let empty: BTreeMap<IpNet, Ipv6Addr> = BTreeMap::new();
-    for algo in all_algos {
-        let prev_t = prev.get(&algo).unwrap_or(&empty);
-        let next_t = next.get(&algo).unwrap_or(&empty);
-        for prefix in prev_t.keys() {
-            if !next_t.contains_key(prefix) {
-                rib_client
-                    .send(rib::Message::FlexAlgoSrv6RouteDel {
+    let none: BTreeMap<IpNet, Ipv6Addr> = BTreeMap::new();
+    let algos: BTreeSet<u8> = (tables.get(&level).keys())
+        .chain(next.keys())
+        .copied()
+        .collect();
+    for algo in algos {
+        let l1 = tables.l1.get(&algo).unwrap_or(&none);
+        let l2 = tables.l2.get(&algo).unwrap_or(&none);
+        let next = next.get(&algo).unwrap_or(&none);
+        let curr = match level {
+            Level::L1 => l1,
+            Level::L2 => l2,
+        };
+        let changed: BTreeSet<IpNet> = (curr.iter())
+            .filter(|&(prefix, end_sid)| next.get(prefix) != Some(end_sid))
+            .chain(
+                next.iter()
+                    .filter(|&(prefix, end_sid)| curr.get(prefix) != Some(end_sid)),
+            )
+            .map(|(prefix, _)| *prefix)
+            .collect();
+        for prefix in changed {
+            let was = l1.get(&prefix).or_else(|| l2.get(&prefix));
+            let now = match level {
+                Level::L1 => next.get(&prefix).or_else(|| l2.get(&prefix)),
+                Level::L2 => l1.get(&prefix).or_else(|| next.get(&prefix)),
+            };
+            if was == now {
+                continue;
+            }
+            let msg = match now {
+                Some(&end_sid) => rib::Message::FlexAlgoSrv6RouteAdd {
+                    route: crate::rib::api::FlexAlgoSrv6Route {
                         algo,
-                        prefix: *prefix,
-                    })
-                    .unwrap();
-            }
-        }
-        for (prefix, end_sid) in next_t {
-            if prev_t.get(prefix) != Some(end_sid) {
-                rib_client
-                    .send(rib::Message::FlexAlgoSrv6RouteAdd {
-                        route: crate::rib::api::FlexAlgoSrv6Route {
-                            algo,
-                            prefix: *prefix,
-                            end_sid: *end_sid,
-                        },
-                    })
-                    .unwrap();
-            }
+                        prefix,
+                        end_sid,
+                    },
+                },
+                None => rib::Message::FlexAlgoSrv6RouteDel { algo, prefix },
+            };
+            rib_client.send(msg).unwrap();
         }
     }
 }
@@ -2790,6 +3072,8 @@ pub(super) fn update_self_sid_ilm(isis: &mut Isis) {
                         algo: 0,
                         prefix: IpNet::V4(local.prefix.trunc()),
                     }),
+                    external: false,
+                    down: false,
                 },
             );
         }
@@ -2838,6 +3122,8 @@ pub(super) fn update_self_sid_ilm(isis: &mut Isis) {
                         algo: 0,
                         prefix: IpNet::V4(prefix),
                     }),
+                    external: false,
+                    down: false,
                 },
             );
         }
@@ -2869,11 +3155,7 @@ pub(super) fn ilm_hold_expire(isis: &mut Isis) {
             .get_mut(&level)
             .refresh(isis.ilm.get(&level), now);
         if isis.config.distribute.rib {
-            let diff = spf::table_diff(
-                isis.ilm.get(&level).iter().map(|(&k, v)| (k, v)),
-                next.iter().map(|(&k, v)| (k, v)),
-            );
-            diff_ilm_apply(&isis.ctx.rib, &diff);
+            publish_ilm(&isis.ctx.rib, &isis.ilm, level, &next);
         }
         *isis.ilm.get_mut(&level) = next;
     }
@@ -2914,6 +3196,8 @@ pub fn mpls_route(
                     algo,
                     prefix: IpNet::V4(prefix),
                 }),
+                external: route.external,
+                down: route.down,
             };
             ilm.insert(sid, spf_ilm);
         }
@@ -3096,8 +3380,22 @@ mod tests {
         }
     }
 
+    /// What level 2 sends when its Flex-Algo tables go from `prev` to
+    /// `next` and level 1 has none.
+    fn publish_flex_algo_of_level_2(
+        client: &crate::rib::client::RibClient,
+        prev: &BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>>,
+        next: &BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>>,
+    ) {
+        let tables = Levels {
+            l1: BTreeMap::new(),
+            l2: prev.clone(),
+        };
+        publish_flex_algo(client, &tables, Level::L2, next);
+    }
+
     #[test]
-    fn diff_apply_flex_algo_emits_add_for_new_route() {
+    fn publish_flex_algo_emits_add_for_new_route() {
         let (client, mut rx) = rib_client_for_test();
         let mut next: BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>> = BTreeMap::new();
         let mut t = PrefixMap::new();
@@ -3107,7 +3405,7 @@ mod tests {
         );
         next.insert(128, t);
 
-        diff_apply_flex_algo(&client, &BTreeMap::new(), &next);
+        publish_flex_algo_of_level_2(&client, &BTreeMap::new(), &next);
         let msgs = drain(&mut rx);
         assert_eq!(msgs.len(), 1);
         assert!(matches!(
@@ -3118,7 +3416,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_apply_flex_algo_emits_del_for_removed_algo() {
+    fn publish_flex_algo_emits_del_for_removed_algo() {
         let (client, mut rx) = rib_client_for_test();
         let mut prev: BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>> = BTreeMap::new();
         let mut t = PrefixMap::new();
@@ -3132,7 +3430,7 @@ mod tests {
         );
         prev.insert(128, t);
 
-        diff_apply_flex_algo(&client, &prev, &BTreeMap::new());
+        publish_flex_algo_of_level_2(&client, &prev, &BTreeMap::new());
         let msgs = drain(&mut rx);
         assert_eq!(msgs.len(), 2);
         for m in &msgs {
@@ -3144,7 +3442,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_apply_flex_algo_changed_route_emits_single_add() {
+    fn publish_flex_algo_changed_route_emits_single_add() {
         let (client, mut rx) = rib_client_for_test();
         let mut prev: BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>> = BTreeMap::new();
         let mut p = PrefixMap::new();
@@ -3163,7 +3461,7 @@ mod tests {
         );
         next.insert(128, n);
 
-        diff_apply_flex_algo(&client, &prev, &next);
+        publish_flex_algo_of_level_2(&client, &prev, &next);
         let msgs = drain(&mut rx);
         assert_eq!(msgs.len(), 1);
         assert!(matches!(
@@ -3174,7 +3472,7 @@ mod tests {
     }
 
     #[test]
-    fn diff_apply_flex_algo_changed_route_losing_sid_collapses_to_del() {
+    fn publish_flex_algo_changed_route_losing_sid_collapses_to_del() {
         let (client, mut rx) = rib_client_for_test();
         let mut prev: BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>> = BTreeMap::new();
         let mut p = PrefixMap::new();
@@ -3190,7 +3488,7 @@ mod tests {
         n.insert(pfx("10.0.0.1/32"), spf_route(30, None, &[("10.0.0.5", 9)]));
         next.insert(128, n);
 
-        diff_apply_flex_algo(&client, &prev, &next);
+        publish_flex_algo_of_level_2(&client, &prev, &next);
         let msgs = drain(&mut rx);
         assert_eq!(msgs.len(), 1);
         assert!(matches!(
@@ -3301,32 +3599,6 @@ mod tests {
         assert!(matches!(entry.nexthop, rib::Nexthop::Uni(_)));
     }
 
-    // Collect the prefixes `diff_apply` withdraws (Ipv4Del) and installs
-    // (Ipv4Add) when fed `curr`→`next`, so the empty-nexthop tests can
-    // assert on the exact messages without a live RIB task.
-    fn run_diff_apply(
-        curr: &PrefixMap<Ipv4Net, SpfRoute<V4>>,
-        next: &PrefixMap<Ipv4Net, SpfRoute<V4>>,
-    ) -> (Vec<Ipv4Net>, Vec<Ipv4Net>) {
-        use crate::rib::client::{ProtoId, RibClient};
-
-        let diff = spf::table_diff(curr.iter(), next.iter());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = RibClient::new(tx, ProtoId::from_raw(1));
-        diff_apply::<V4>(&client, &diff, Level::L1);
-        drop(client); // close the channel so the drain terminates
-
-        let (mut dels, mut adds) = (vec![], vec![]);
-        while let Ok(env) = rx.try_recv() {
-            match env.msg {
-                crate::rib::Message::Ipv4Del { prefix, .. } => dels.push(prefix),
-                crate::rib::Message::Ipv4Add { prefix, .. } => adds.push(prefix),
-                _ => panic!("unexpected message variant"),
-            }
-        }
-        (dels, adds)
-    }
-
     /// The ILM entries `diff_ilm_apply` sends for `curr` → `next`, as
     /// (is_add, label).
     fn run_diff_ilm_apply(
@@ -3372,6 +3644,8 @@ mod tests {
             ilm_type: IlmType::Adjacency(0),
             no_php: false,
             fec: None,
+            external: false,
+            down: false,
         }
     }
 
@@ -3389,45 +3663,6 @@ mod tests {
         assert_eq!(run_diff_ilm_apply(&empty, &gone), vec![(false, 15000)]);
         assert_eq!(run_diff_ilm_apply(&gone, &empty), vec![]);
         assert_eq!(run_diff_ilm_apply(&empty, &up), vec![(true, 15000)]);
-    }
-
-    #[test]
-    fn diff_apply_withdraws_empty_nexthop_route() {
-        // A cached route whose nexthops were cleared still has to be
-        // withdrawn when the prefix leaves the table. Guarding the delete
-        // on `!nhops.is_empty()` once leaked the kernel FIB route here.
-        let prefix: Ipv4Net = "10.0.0.2/32".parse().unwrap();
-        let mut curr = PrefixMap::new();
-        curr.insert(prefix, spf_route(10, None, &[])); // empty nexthops
-        let next = PrefixMap::new();
-
-        let (dels, adds) = run_diff_apply(&curr, &next);
-        assert_eq!(
-            dels,
-            vec![prefix],
-            "withdrawal must fire for empty-nhop route"
-        );
-        assert!(adds.is_empty());
-    }
-
-    #[test]
-    fn diff_apply_collapses_emptied_route_to_del() {
-        // A route that changes to a no-nexthop state (in both tables, so
-        // it lands in `different`) must collapse to a withdrawal, not be
-        // skipped — otherwise the prior install lingers in the FIB.
-        let prefix: Ipv4Net = "10.0.0.2/32".parse().unwrap();
-        let mut curr = PrefixMap::new();
-        curr.insert(prefix, spf_route(10, None, &[("10.0.1.2", 2)])); // had a nexthop
-        let mut next = PrefixMap::new();
-        next.insert(prefix, spf_route(20, None, &[])); // now empty -> "different"
-
-        let (dels, adds) = run_diff_apply(&curr, &next);
-        assert_eq!(
-            dels,
-            vec![prefix],
-            "emptied route must collapse to a delete"
-        );
-        assert!(adds.is_empty(), "must not re-add a nexthop-less route");
     }
 
     #[test]
@@ -3757,6 +3992,8 @@ mod tests {
             ilm_type: IlmType::Node(7),
             no_php,
             fec: None,
+            external: false,
+            down: false,
         };
         let entry = make_ilm_entry(label, &ilm);
         let rib::Nexthop::Uni(uni) = &entry.nexthop else {
@@ -4173,6 +4410,820 @@ mod metric_style_tests {
 }
 
 #[cfg(test)]
+mod retained_backup_levels_tests {
+    //! The retained Mirror SID backup of a protected locator: one in the
+    //! RIB, of the two a router at both levels can want.
+    use std::collections::BTreeMap;
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::rib::client::{ProtoId, RibClient, RibInbound};
+
+    /// The protected egress's locator.
+    fn loc() -> Ipv6Net {
+        "fcbb:bbbb:3::/48".parse().unwrap()
+    }
+
+    /// A backup to the protector's Mirror SID out of interface `ifindex`.
+    fn backup(ifindex: u32) -> RetainBackup {
+        RetainBackup {
+            mirror_sid: "fcbb:bbbb:4:1::".parse().unwrap(),
+            addr: format!("fe80::{ifindex}").parse().unwrap(),
+            ifindex,
+        }
+    }
+
+    /// The backup as the RIB is sent it: installed out of an interface,
+    /// or withdrawn.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Sent {
+        Installed(u32),
+        Withdrawn,
+    }
+    use Sent::*;
+
+    fn sent(rx: &mut mpsc::UnboundedReceiver<RibInbound>) -> Vec<Sent> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|envelope| match envelope.msg {
+                rib::Message::Ipv6Add { prefix, rib } if rib.rtype == RibType::Static => {
+                    assert_eq!(prefix, loc());
+                    assert_eq!(rib.distance, RETAIN_DISTANCE);
+                    match rib.nexthop {
+                        rib::Nexthop::Uni(uni) => Some(Installed(uni.ifindex_origin.unwrap())),
+                        other => panic!("a backup has one nexthop, got {other:?}"),
+                    }
+                }
+                rib::Message::Ipv6Del { prefix, rib } if rib.rtype == RibType::Static => {
+                    assert_eq!(prefix, loc());
+                    Some(Withdrawn)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The two levels' retention state, and what each step sends the RIB.
+    struct Plr {
+        client: RibClient,
+        rx: mpsc::UnboundedReceiver<RibInbound>,
+        tx: crate::isis::inst::MsgSender,
+        _expiries: mpsc::UnboundedReceiver<crate::isis::Message>,
+        retained: Levels<BTreeMap<Ipv6Net, RetainEntry>>,
+    }
+
+    impl Plr {
+        fn new() -> Self {
+            let (rib_tx, rx) = mpsc::unbounded_channel();
+            let (tx, _expiries) = mpsc::unbounded_channel();
+            Self {
+                client: RibClient::new(rib_tx, ProtoId::from_raw(1)),
+                rx,
+                tx,
+                _expiries,
+                retained: Levels::default(),
+            }
+        }
+
+        /// An SPF run of `level`: it wants `wanted` for the locator, its
+        /// result has the locator or not, and the hold-down is `hold`
+        /// seconds.
+        fn spf(
+            &mut self,
+            level: Level,
+            wanted: Option<RetainBackup>,
+            egress_up: bool,
+            hold: u64,
+        ) -> Vec<Sent> {
+            let desired: BTreeMap<Ipv6Net, RetainBackup> =
+                wanted.into_iter().map(|backup| (loc(), backup)).collect();
+            reconcile_retained(
+                &self.client,
+                &self.tx,
+                &mut self.retained,
+                level,
+                &desired,
+                hold,
+                |_| egress_up,
+            );
+            sent(&mut self.rx)
+        }
+
+        fn entry(&self, level: Level) -> Option<&RetainEntry> {
+            self.retained.get(&level).get(&loc())
+        }
+    }
+
+    /// One level, as a level-2-only router has it: installed when the
+    /// protector is reachable, withdrawn when it no longer is.
+    #[tokio::test]
+    async fn one_level_installs_its_backup_and_withdraws_it() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 0),
+            vec![Installed(2)]
+        );
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), true, 0), vec![]);
+        // The egress leaves the result, and no hold-down is configured:
+        // none is armed.
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), false, 0), vec![]);
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+        assert_eq!(plr.spf(Level::L2, None, false, 0), vec![Withdrawn]);
+        assert!(plr.entry(Level::L2).is_none());
+        assert_eq!(plr.spf(Level::L2, None, false, 0), vec![]);
+    }
+
+    /// The defect: the protector leaves level 1, level 1 no longer wants a
+    /// backup, and its withdrawal took away the one level 2 still counted
+    /// as installed. Level 2's is installed in its place.
+    #[tokio::test]
+    async fn a_level_that_no_longer_wants_a_backup_leaves_the_other_levels() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L1, Some(backup(1)), true, 0),
+            vec![Installed(1)]
+        );
+        // Level 1's is the one in use: level 2's changes nothing.
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), true, 0), vec![]);
+        assert_eq!(plr.spf(Level::L1, None, true, 0), vec![Installed(2)]);
+        assert!(plr.entry(Level::L1).is_none());
+        assert!(plr.entry(Level::L2).is_some_and(|entry| entry.installed));
+        // And level 1 takes over again when it has one again.
+        assert_eq!(
+            plr.spf(Level::L1, Some(backup(1)), true, 0),
+            vec![Installed(1)]
+        );
+        // Level 2 goes under it: nothing changes.
+        assert_eq!(plr.spf(Level::L2, None, true, 0), vec![]);
+        assert_eq!(plr.spf(Level::L1, None, true, 0), vec![Withdrawn]);
+    }
+
+    /// Both levels reach the protector by the same link: what the RIB has
+    /// does not change with the level it is from.
+    #[tokio::test]
+    async fn the_same_backup_at_both_levels_is_sent_once() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 0),
+            vec![Installed(2)]
+        );
+        assert_eq!(plr.spf(Level::L1, Some(backup(2)), true, 0), vec![]);
+        assert_eq!(plr.spf(Level::L1, None, true, 0), vec![]);
+        assert_eq!(plr.spf(Level::L2, None, true, 0), vec![Withdrawn]);
+    }
+
+    /// The nexthop toward the protector changes: the backup in the RIB
+    /// kept the old one for as long as the entry lived.
+    #[tokio::test]
+    async fn a_backup_whose_nexthop_changes_is_installed_again() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 0),
+            vec![Installed(2)]
+        );
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(3)), true, 0),
+            vec![Installed(3)]
+        );
+        // Not the one of a level whose backup is not in use.
+        assert_eq!(
+            plr.spf(Level::L1, Some(backup(1)), true, 0),
+            vec![Installed(1)]
+        );
+        assert_eq!(plr.spf(Level::L2, Some(backup(4)), true, 0), vec![]);
+        assert_eq!(plr.entry(Level::L2).map(|e| e.backup), Some(backup(4)));
+    }
+
+    /// The hold-down is armed when the egress leaves the level's result,
+    /// at once for a backup first seen with the egress down, and not at
+    /// all when it is not configured. The egress back cancels it.
+    #[tokio::test]
+    async fn the_hold_down_of_a_level_is_armed_and_cancelled_as_before() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 10),
+            vec![Installed(2)]
+        );
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), false, 10), vec![]);
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_some());
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), true, 10), vec![]);
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), false, 10),
+            vec![Installed(2)]
+        );
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_some());
+
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), false, 0),
+            vec![Installed(2)]
+        );
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+    }
+
+    /// A level whose hold-down gave its backup up wants it again when the
+    /// egress is back in its result.
+    #[tokio::test]
+    async fn an_egress_that_returns_makes_the_level_want_its_backup_again() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 10),
+            vec![Installed(2)]
+        );
+        plr.retained.l2.get_mut(&loc()).unwrap().installed = false;
+        // Still down: it stays given up, and no second hold-down runs.
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), false, 10), vec![]);
+        assert!(!plr.entry(Level::L2).unwrap().installed);
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 10),
+            vec![Installed(2)]
+        );
+    }
+
+    /// The hold-down of one level runs out: that level gives its backup
+    /// up, and the RIB keeps the one the other level still wants. The
+    /// withdrawal took that one away.
+    #[tokio::test]
+    async fn a_hold_down_that_runs_out_leaves_the_other_levels_backup() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        for (level, ifindex) in [(Level::L1, 1), (Level::L2, 2)] {
+            let holddown = Some(arm_holddown_timer(&isis.tx, level, loc(), 100));
+            isis.retained_locators.get_mut(&level).insert(
+                loc(),
+                RetainEntry {
+                    backup: backup(ifindex),
+                    installed: true,
+                    holddown,
+                },
+            );
+        }
+
+        egress_retention_expire(&mut isis.top(), Level::L1, loc());
+        assert_eq!(sent(&mut rx), vec![Installed(2)]);
+        let l1 = isis.retained_locators.l1.get(&loc()).unwrap();
+        assert!(!l1.installed && l1.holddown.is_none());
+        assert!(isis.retained_locators.l2.get(&loc()).unwrap().installed);
+
+        // A hold-down that fires twice gives nothing up twice.
+        egress_retention_expire(&mut isis.top(), Level::L1, loc());
+        assert_eq!(sent(&mut rx), vec![]);
+
+        egress_retention_expire(&mut isis.top(), Level::L2, loc());
+        assert_eq!(sent(&mut rx), vec![Withdrawn]);
+    }
+
+    /// The egress came back before the hold-down fired: the reconcile
+    /// cancelled the timer, and an expiry that was already on its way
+    /// gives nothing up.
+    #[tokio::test]
+    async fn a_hold_down_cancelled_by_the_egress_gives_nothing_up() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.retained_locators.l2.insert(
+            loc(),
+            RetainEntry {
+                backup: backup(2),
+                installed: true,
+                holddown: None,
+            },
+        );
+        egress_retention_expire(&mut isis.top(), Level::L2, loc());
+        assert_eq!(sent(&mut rx), vec![]);
+        assert!(isis.retained_locators.l2.get(&loc()).unwrap().installed);
+    }
+
+    /// The hold-down fires with the egress back in the level's result,
+    /// before an SPF run cancelled it: the level keeps its backup.
+    #[tokio::test]
+    async fn a_hold_down_that_fires_with_the_egress_back_gives_nothing_up() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        let nhop = SpfNexthop::<V6> {
+            ifindex: 1,
+            adjacency: true,
+            sys_id: None,
+            backup: None,
+        };
+        isis.rib_v6.l2.insert(
+            loc(),
+            SpfRoute::<V6> {
+                metric: 10,
+                external: false,
+                down: false,
+                nhops: BTreeMap::from([("fe80::1".parse().unwrap(), nhop)]),
+                sid: None,
+                prefix_sid: None,
+                no_php: false,
+                dest_vertex: None,
+                backup_as_primary: false,
+            },
+        );
+        let holddown = Some(arm_holddown_timer(&isis.tx, Level::L2, loc(), 100));
+        isis.retained_locators.l2.insert(
+            loc(),
+            RetainEntry {
+                backup: backup(2),
+                installed: true,
+                holddown,
+            },
+        );
+
+        egress_retention_expire(&mut isis.top(), Level::L2, loc());
+
+        assert_eq!(sent(&mut rx), vec![]);
+        let l2 = isis.retained_locators.l2.get(&loc()).unwrap();
+        assert!(l2.installed && l2.holddown.is_none());
+    }
+
+    /// `is-type level-2-only` on the router that protects: the level-1
+    /// SPF has no root, level 1 wants no backup any more, and the one
+    /// level 2 wants is in the RIB from then on.
+    #[tokio::test]
+    async fn a_level_that_goes_leaves_the_other_levels_backup() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        for (level, ifindex) in [(Level::L1, 1), (Level::L2, 2)] {
+            isis.retained_locators.get_mut(&level).insert(
+                loc(),
+                RetainEntry {
+                    backup: backup(ifindex),
+                    installed: true,
+                    holddown: None,
+                },
+            );
+        }
+        isis.spf_result.l1 = Some(BTreeMap::from([(1, spf::Path::new(1))]));
+
+        isis.process_msg(crate::isis::Message::SpfCalc(Level::L1));
+
+        assert_eq!(sent(&mut rx), vec![Installed(2)]);
+        assert!(isis.retained_locators.l1.is_empty());
+        assert!(isis.retained_locators.l2.get(&loc()).unwrap().installed);
+    }
+}
+
+#[cfg(test)]
+mod distribute_rib_tests {
+    //! `distribute rib` turned off and on: the RIB is given, or gives
+    //! up, all of what the two levels' tables come to, at once.
+    use std::collections::{BTreeMap, VecDeque};
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::config::{Args, ConfigOp};
+    use crate::isis::Isis;
+    use crate::isis::config::config_distribute_rib;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::rib::client::{ProtoId, RibClient, RibInbound};
+
+    /// Both levels reach it: level 1 at 40 by interface 2, level 2 at 20
+    /// by interface 1. Level 1's is the one in use.
+    const P: &str = "10.255.0.2/32";
+    const P6: &str = "2001:db8::2/128";
+    /// Level 2 alone reaches it, at 30 by interface 1.
+    const Q: &str = "10.255.0.3/32";
+    const Q6: &str = "2001:db8::3/128";
+    /// The locator of algorithm 128, at both levels as `P6` is.
+    const LOC: &str = "2001:db8:b128::/48";
+    /// The egress a Mirror SID protects, and its protector's locator.
+    const EGRESS: &str = "fcbb:bbbb:3::/48";
+    const PROTECTOR: &str = "fcbb:bbbb:4::/48";
+    const MIRROR_SID: &str = "fcbb:bbbb:4:1::";
+
+    fn nexthop<F: IsisRibFamily>(ifindex: u32) -> SpfNexthop<F> {
+        SpfNexthop::<F> {
+            ifindex,
+            adjacency: true,
+            sys_id: None,
+            backup: None,
+        }
+    }
+
+    fn route(metric: u32, ifindex: u32, sid: Option<u32>) -> SpfRoute<V4> {
+        SpfRoute::<V4> {
+            metric,
+            external: false,
+            down: false,
+            nhops: BTreeMap::from([(
+                format!("10.0.{ifindex}.2").parse().unwrap(),
+                nexthop::<V4>(ifindex),
+            )]),
+            sid,
+            prefix_sid: None,
+            no_php: false,
+            dest_vertex: None,
+            backup_as_primary: false,
+        }
+    }
+
+    fn route6(metric: u32, ifindex: u32) -> SpfRoute<V6> {
+        SpfRoute::<V6> {
+            metric,
+            external: false,
+            down: false,
+            nhops: BTreeMap::from([(
+                format!("fe80::{ifindex}").parse().unwrap(),
+                nexthop::<V6>(ifindex),
+            )]),
+            sid: None,
+            prefix_sid: None,
+            no_php: false,
+            dest_vertex: None,
+            backup_as_primary: false,
+        }
+    }
+
+    /// The entry of a Prefix-SID label whose route leaves by `ifindex`.
+    fn label(ifindex: u32) -> SpfIlm {
+        SpfIlm {
+            nhops: BTreeMap::from([(
+                format!("10.0.{ifindex}.2").parse().unwrap(),
+                nexthop::<V4>(ifindex),
+            )]),
+            ilm_type: IlmType::Node(2),
+            no_php: false,
+            fec: Some(SidFec {
+                algo: 0,
+                prefix: P.parse().unwrap(),
+            }),
+            external: false,
+            down: false,
+        }
+    }
+
+    fn table<P: std::str::FromStr + prefix_trie::Prefix, R: Clone>(
+        routes: &[(&str, R)],
+    ) -> PrefixMap<P, R>
+    where
+        P::Err: std::fmt::Debug,
+    {
+        let mut out = PrefixMap::new();
+        for (prefix, route) in routes {
+            out.insert(prefix.parse().unwrap(), route.clone());
+        }
+        out
+    }
+
+    /// A router with something of every kind computed, at both levels:
+    /// routes, labels, an algorithm's routes and exports. `distribute`
+    /// is what the setting is, and nothing has been said of the RIB.
+    fn router(distribute: bool) -> (Isis, mpsc::UnboundedReceiver<RibInbound>) {
+        let mut isis = fresh_isis();
+        let (tx, rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.config.distribute.rib = distribute;
+
+        isis.rib.l1 = table(&[(P, route(40, 2, None))]);
+        isis.rib.l2 = table(&[(P, route(20, 1, None)), (Q, route(30, 1, None))]);
+        isis.rib_v6.l1 = table(&[(P6, route6(40, 2))]);
+        isis.rib_v6.l2 = table(&[(P6, route6(20, 1)), (Q6, route6(30, 1))]);
+        isis.ilm.l1 = BTreeMap::from([(16002, label(2))]);
+        isis.ilm.l2 = BTreeMap::from([(16002, label(1)), (16003, label(1))]);
+        isis.rib_flex_algo.l1 = BTreeMap::from([(128, table(&[(P, route(40, 2, Some(17002)))]))]);
+        isis.rib_flex_algo.l2 = BTreeMap::from([(128, table(&[(P, route(20, 1, Some(17002)))]))]);
+        isis.rib6_flex_algo.l1 = BTreeMap::from([(128, table(&[(LOC, route6(40, 2))]))]);
+        isis.rib6_flex_algo.l2 = BTreeMap::from([(128, table(&[(LOC, route6(20, 1))]))]);
+        let export = |end_sid: &str| {
+            BTreeMap::from([(
+                128,
+                BTreeMap::from([(P6.parse().unwrap(), end_sid.parse().unwrap())]),
+            )])
+        };
+        isis.flex_algo_srv6_export.l1 = export("2001:db8:b128:1::");
+        isis.flex_algo_srv6_export.l2 = export("2001:db8:b128:2::");
+        (isis, rx)
+    }
+
+    /// What the RIB is sent, one line an update, in the order sent: `+`
+    /// with what tells the two levels' apart (the metric, the interface
+    /// of a label, the End SID of an export), `-` for a withdrawal.
+    fn sent(rx: &mut mpsc::UnboundedReceiver<RibInbound>) -> Vec<String> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|envelope| match envelope.msg {
+                rib::Message::Ipv4Add { prefix, rib } => Some(format!("+ {prefix} {}", rib.metric)),
+                rib::Message::Ipv4Del { prefix, .. } => Some(format!("- {prefix}")),
+                rib::Message::Ipv6Add { prefix, rib } if rib.rtype == RibType::Static => {
+                    Some(format!("+ {prefix} backup"))
+                }
+                rib::Message::Ipv6Del { prefix, rib } if rib.rtype == RibType::Static => {
+                    Some(format!("- {prefix} backup"))
+                }
+                rib::Message::Ipv6Add { prefix, rib } => Some(format!("+ {prefix} {}", rib.metric)),
+                rib::Message::Ipv6Del { prefix, .. } => Some(format!("- {prefix}")),
+                rib::Message::IlmAdd { label, ilm } => {
+                    let ifindex = match &ilm.nexthop {
+                        rib::Nexthop::Uni(uni) => uni.ifindex_origin,
+                        _ => None,
+                    };
+                    Some(format!("+ label {label} if{}", ifindex.unwrap_or(0)))
+                }
+                rib::Message::IlmDel { label, .. } => Some(format!("- label {label}")),
+                rib::Message::FlexAlgoRouteAdd { route } => Some(format!(
+                    "+ algo {} {} {}",
+                    route.algo, route.prefix, route.metric
+                )),
+                rib::Message::FlexAlgoRouteDel { algo, prefix } => {
+                    Some(format!("- algo {algo} {prefix}"))
+                }
+                rib::Message::FlexAlgoSrv6RouteAdd { route } => Some(format!(
+                    "+ srv6 {} {} {}",
+                    route.algo, route.prefix, route.end_sid
+                )),
+                rib::Message::FlexAlgoSrv6RouteDel { algo, prefix } => {
+                    Some(format!("- srv6 {algo} {prefix}"))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The same, in no order: for where the order says nothing.
+    fn sent_sorted(rx: &mut mpsc::UnboundedReceiver<RibInbound>) -> Vec<String> {
+        sorted(sent(rx))
+    }
+
+    fn sorted(mut lines: Vec<String>) -> Vec<String> {
+        lines.sort();
+        lines
+    }
+
+    fn set(isis: &mut Isis, value: &str, op: ConfigOp) {
+        let args = Args(VecDeque::from([value.to_string()]));
+        config_distribute_rib(isis, args, op).unwrap();
+    }
+
+    /// The sizes of the tables, to see that a change of the setting
+    /// leaves what IS-IS computed as it is.
+    fn computed(isis: &Isis) -> Vec<usize> {
+        vec![
+            isis.rib.l1.iter().count(),
+            isis.rib.l2.iter().count(),
+            isis.rib_v6.l1.iter().count(),
+            isis.rib_v6.l2.iter().count(),
+            isis.ilm.l1.len(),
+            isis.ilm.l2.len(),
+            isis.rib_flex_algo.l1[&128].iter().count(),
+            isis.rib_flex_algo.l2[&128].iter().count(),
+            isis.rib6_flex_algo.l1[&128].iter().count(),
+            isis.rib6_flex_algo.l2[&128].iter().count(),
+            isis.flex_algo_srv6_export.l1[&128].len(),
+            isis.flex_algo_srv6_export.l2[&128].len(),
+        ]
+    }
+
+    const COMPUTED: [usize; 12] = [1, 2, 1, 2, 1, 2, 1, 1, 1, 1, 1, 1];
+
+    /// What one sender is called with: the two levels' tables as it sees
+    /// them, the level, and what that level has now.
+    type Call = (Vec<u8>, Vec<u8>, Level, Vec<u8>);
+
+    fn calls(on: bool) -> (Vec<Call>, Levels<Vec<u8>>) {
+        let mut tables = Levels {
+            l1: vec![1],
+            l2: vec![2],
+        };
+        let mut seen = Vec::new();
+        publish_all(&mut tables, on, |tables, level, next| {
+            seen.push((tables.l1.clone(), tables.l2.clone(), level, next.clone()));
+        });
+        (seen, tables)
+    }
+
+    /// Turned on, the RIB has nothing: level 1's table against none,
+    /// then level 2's against level 1's. The tables are as they were.
+    #[test]
+    fn turned_on_each_level_is_sent_against_what_is_in_the_rib() {
+        let (seen, tables) = calls(true);
+        assert_eq!(
+            seen,
+            vec![
+                (vec![], vec![], Level::L1, vec![1]),
+                (vec![1], vec![], Level::L2, vec![2]),
+            ]
+        );
+        assert_eq!((tables.l1, tables.l2), (vec![1], vec![2]));
+    }
+
+    /// Turned off, level 2 gives up its own beside level 1's, then level
+    /// 1 its own beside none. The tables are as they were.
+    #[test]
+    fn turned_off_each_level_gives_up_what_is_in_the_rib() {
+        let (seen, tables) = calls(false);
+        assert_eq!(
+            seen,
+            vec![
+                (vec![1], vec![2], Level::L2, vec![]),
+                (vec![1], vec![], Level::L1, vec![]),
+            ]
+        );
+        assert_eq!((tables.l1, tables.l2), (vec![1], vec![2]));
+    }
+
+    /// The defect: turned off, the RIB kept every route it had. All of
+    /// them are withdrawn, each once, and what was computed stays.
+    #[tokio::test]
+    async fn turned_off_everything_is_withdrawn() {
+        let (mut isis, mut rx) = router(true);
+        isis.retained_locators.l2.insert(
+            EGRESS.parse().unwrap(),
+            RetainEntry {
+                backup: RetainBackup {
+                    mirror_sid: MIRROR_SID.parse().unwrap(),
+                    addr: "fe80::3".parse().unwrap(),
+                    ifindex: 3,
+                },
+                installed: true,
+                holddown: None,
+            },
+        );
+
+        set(&mut isis, "false", ConfigOp::Set);
+
+        assert!(!isis.config.distribute.rib);
+        assert_eq!(
+            sent_sorted(&mut rx),
+            sorted(vec![
+                format!("- {P}"),
+                format!("- {Q}"),
+                format!("- {P6}"),
+                format!("- {Q6}"),
+                format!("- {LOC}"),
+                format!("- {EGRESS} backup"),
+                format!("- algo 128 {P}"),
+                "- label 16002".to_string(),
+                "- label 16003".to_string(),
+                format!("- srv6 128 {P6}"),
+            ])
+        );
+        assert_eq!(computed(&isis), COMPUTED);
+        // The retention state starts from none when it is turned on.
+        assert!(isis.retained_locators.l1.is_empty());
+        assert!(isis.retained_locators.l2.is_empty());
+    }
+
+    /// The defect: turned on, nothing was sent until a route changed.
+    /// Everything computed is sent, each once: level 1's where both
+    /// levels have one.
+    #[tokio::test]
+    async fn turned_on_everything_computed_is_sent() {
+        let (mut isis, mut rx) = router(false);
+
+        set(&mut isis, "true", ConfigOp::Set);
+
+        assert!(isis.config.distribute.rib);
+        assert_eq!(
+            sent_sorted(&mut rx),
+            sorted(vec![
+                format!("+ {P} 40"),
+                format!("+ {Q} 30"),
+                format!("+ {P6} 40"),
+                format!("+ {Q6} 30"),
+                format!("+ {LOC} 40"),
+                format!("+ algo 128 {P} 40"),
+                "+ label 16002 if2".to_string(),
+                "+ label 16003 if1".to_string(),
+                format!("+ srv6 128 {P6} 2001:db8:b128:1::"),
+            ])
+        );
+        assert_eq!(computed(&isis), COMPUTED);
+    }
+
+    /// The setting set to what it is changes nothing in the RIB.
+    #[tokio::test]
+    async fn the_setting_it_already_has_sends_nothing() {
+        let (mut isis, mut rx) = router(true);
+        set(&mut isis, "true", ConfigOp::Set);
+        assert_eq!(sent(&mut rx), Vec::<String>::new());
+
+        let (mut isis, mut rx) = router(false);
+        set(&mut isis, "false", ConfigOp::Set);
+        assert_eq!(sent(&mut rx), Vec::<String>::new());
+        assert!(!isis.config.distribute.rib);
+    }
+
+    /// The setting deleted is the default, distributed: as turned on.
+    #[tokio::test]
+    async fn the_setting_deleted_turns_distribution_on() {
+        let (mut isis, mut rx) = router(false);
+        set(&mut isis, "false", ConfigOp::Delete);
+        assert!(isis.config.distribute.rib);
+        assert_eq!(sent_sorted(&mut rx).len(), 9);
+
+        // Deleted where it is on: nothing.
+        set(&mut isis, "true", ConfigOp::Delete);
+        assert!(isis.config.distribute.rib);
+        assert_eq!(sent(&mut rx), Vec::<String>::new());
+    }
+
+    /// Where level 2's route is the one in use beside a level-1 route
+    /// (an external one), the RIB ends with level 2's when turned on and
+    /// with none when turned off. Level 1's is sent on the way.
+    #[tokio::test]
+    async fn a_level_2_route_in_use_is_the_one_left_or_withdrawn() {
+        let both = |isis: &mut Isis| {
+            let mut external = route(10, 2, None);
+            external.external = true;
+            isis.rib.l1 = table(&[(P, external)]);
+            isis.rib.l2 = table(&[(P, route(20, 1, None))]);
+        };
+        let only_v4 = |lines: Vec<String>| -> Vec<String> {
+            (lines.into_iter())
+                .filter(|line| line.contains(P) && !line.contains("algo"))
+                .collect()
+        };
+
+        let (mut isis, mut rx) = router(false);
+        both(&mut isis);
+        set(&mut isis, "true", ConfigOp::Set);
+        assert_eq!(
+            only_v4(sent(&mut rx)),
+            vec![format!("+ {P} 10"), format!("+ {P} 20")]
+        );
+
+        let (mut isis, mut rx) = router(true);
+        both(&mut isis);
+        set(&mut isis, "false", ConfigOp::Set);
+        assert_eq!(
+            only_v4(sent(&mut rx)),
+            vec![format!("+ {P} 10"), format!("- {P}")]
+        );
+    }
+
+    /// Turned on, the Mirror SID backup of a protected locator is
+    /// installed again, from the LSPs the level has.
+    #[tokio::test]
+    async fn turned_on_the_retained_backup_is_installed_again() {
+        use isis_packet::prefix::IsisSubTlv;
+        use isis_packet::{
+            Algo, Behavior, IsisLsp, IsisLspId, IsisMirrorSub2Tlv, IsisSub2ProtectedLocators,
+            IsisSubSrv6MirrorSid, IsisTlvSrv6, Srv6Locator,
+        };
+
+        let (mut isis, mut rx) = router(false);
+        // The protector's LSP at level 2, with its Mirror SID.
+        let mirror = IsisSubSrv6MirrorSid {
+            flags: 0,
+            behavior: Behavior::EndM,
+            sid: MIRROR_SID.parse().unwrap(),
+            sub2s: vec![IsisMirrorSub2Tlv::ProtectedLocators(
+                IsisSub2ProtectedLocators {
+                    locator: EGRESS.parse().unwrap(),
+                },
+            )],
+        };
+        let lsp_id = IsisLspId::new(
+            IsisSysId {
+                id: [0, 0, 0, 0, 0, 4],
+            },
+            0,
+            0,
+        );
+        let lsp = IsisLsp {
+            lsp_id,
+            hold_time: 1200,
+            tlvs: vec![IsisTlv::Srv6(IsisTlvSrv6 {
+                flags: 0u16.into(),
+                locators: vec![Srv6Locator {
+                    metric: 0,
+                    flags: 0,
+                    algo: Algo::Spf,
+                    locator: PROTECTOR.parse().unwrap(),
+                    subs: vec![IsisSubTlv::Srv6MirrorSid(mirror)],
+                }],
+            })],
+            ..Default::default()
+        };
+        (isis.lsdb.l2.map).insert(lsp_id, crate::isis::lsdb::Lsa::new(lsp));
+        isis.rib_v6.l2 = table(&[(EGRESS, route6(10, 2)), (PROTECTOR, route6(10, 3))]);
+
+        set(&mut isis, "true", ConfigOp::Set);
+
+        let lines = sent(&mut rx);
+        assert!(
+            lines.contains(&format!("+ {EGRESS} backup")),
+            "no backup in {lines:?}"
+        );
+        let entry = isis.retained_locators.l2.get(&EGRESS.parse().unwrap());
+        assert!(entry.is_some_and(|entry| entry.installed && entry.backup.ifindex == 3));
+        assert!(isis.retained_locators.l1.is_empty());
+        // The level's table is where it was.
+        assert_eq!(isis.rib_v6.l2.iter().count(), 2);
+    }
+}
+
+#[cfg(test)]
 mod two_way_tests {
     //! The two-way connectivity check, from the LSDB to the route table:
     //! a link one end alone reports carries no route.
@@ -4283,6 +5334,506 @@ mod two_way_tests {
             let mut isis = domain(ours, &links, theirs);
             assert_eq!(routes_v6(&mut isis, &v6, false), expected, "{ours}");
         }
+    }
+}
+
+#[cfg(test)]
+mod level_flex_algo_tests {
+    //! One route for a prefix of a Flexible Algorithm that both levels
+    //! reach: the SR-MPLS route the RIB's shadow has, the route to an
+    //! SRv6 locator, and the End SID the colour resolver has.
+    use std::collections::BTreeMap;
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::rib::client::{ProtoId, RibClient, RibInbound};
+
+    const P: &str = "10.255.0.2/32";
+    const Q: &str = "10.255.0.3/32";
+    /// The other router's locator of algorithm 128.
+    const LOC: &str = "2001:db8:b128::/48";
+
+    /// A route of an algorithm at `metric` out of interface `ifindex`,
+    /// to a prefix with a Prefix-SID of the algorithm.
+    fn route(metric: u32, ifindex: u32) -> SpfRoute<V4> {
+        let nhop = SpfNexthop::<V4> {
+            ifindex,
+            adjacency: true,
+            sys_id: None,
+            backup: None,
+        };
+        SpfRoute::<V4> {
+            metric,
+            external: false,
+            down: false,
+            nhops: BTreeMap::from([(format!("10.0.{ifindex}.2").parse().unwrap(), nhop)]),
+            sid: Some(17002),
+            prefix_sid: None,
+            no_php: false,
+            dest_vertex: None,
+            backup_as_primary: false,
+        }
+    }
+
+    fn route6(metric: u32, ifindex: u32) -> SpfRoute<V6> {
+        let nhop = SpfNexthop::<V6> {
+            ifindex,
+            adjacency: true,
+            sys_id: None,
+            backup: None,
+        };
+        SpfRoute::<V6> {
+            metric,
+            external: false,
+            down: false,
+            nhops: BTreeMap::from([(format!("fe80::{ifindex}").parse().unwrap(), nhop)]),
+            sid: None,
+            prefix_sid: None,
+            no_php: false,
+            dest_vertex: None,
+            backup_as_primary: false,
+        }
+    }
+
+    type Algos<F> = BTreeMap<u8, PrefixMap<<F as IsisRibFamily>::Prefix, SpfRoute<F>>>;
+
+    /// The tables of a level: the routes of each algorithm.
+    fn algos<F: IsisRibFamily>(tables: &[(u8, &[(&str, SpfRoute<F>)])]) -> Algos<F>
+    where
+        F::Prefix: std::str::FromStr,
+        <F::Prefix as std::str::FromStr>::Err: std::fmt::Debug,
+    {
+        let mut out = Algos::<F>::new();
+        for (algo, routes) in tables {
+            let table = out.entry(*algo).or_default();
+            for (prefix, route) in routes.iter() {
+                table.insert(prefix.parse().unwrap(), route.clone());
+            }
+        }
+        out
+    }
+
+    fn client() -> (RibClient, mpsc::UnboundedReceiver<RibInbound>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (RibClient::new(tx, ProtoId::from_raw(1)), rx)
+    }
+
+    /// One update as the RIB is sent it: installed or withdrawn, the
+    /// algorithm, the prefix, and of an installed route what tells the
+    /// two levels' routes apart (the metric; the End SID of an export).
+    type Sent = (bool, u8, String, String);
+
+    fn add(algo: u8, prefix: &str, what: impl ToString) -> Sent {
+        (true, algo, prefix.to_string(), what.to_string())
+    }
+
+    fn del(algo: u8, prefix: &str) -> Sent {
+        (false, algo, prefix.to_string(), String::new())
+    }
+
+    fn sent(rx: &mut mpsc::UnboundedReceiver<RibInbound>) -> Vec<Sent> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|envelope| match envelope.msg {
+                rib::Message::FlexAlgoRouteAdd { route } => {
+                    Some(add(route.algo, &route.prefix.to_string(), route.metric))
+                }
+                rib::Message::FlexAlgoRouteDel { algo, prefix } => {
+                    Some(del(algo, &prefix.to_string()))
+                }
+                rib::Message::FlexAlgoSrv6RouteAdd { route } => {
+                    Some(add(route.algo, &route.prefix.to_string(), route.end_sid))
+                }
+                rib::Message::FlexAlgoSrv6RouteDel { algo, prefix } => {
+                    Some(del(algo, &prefix.to_string()))
+                }
+                // A locator route has no algorithm to the RIB: 0 here.
+                rib::Message::Ipv6Add { prefix, rib } => Some(add(
+                    0,
+                    &prefix.to_string(),
+                    format!("{:?} {}", rib.rsubtype, rib.metric),
+                )),
+                rib::Message::Ipv6Del { prefix, .. } => Some(del(0, &prefix.to_string())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the RIB is sent when `level`, with the two levels' SR-MPLS
+    /// tables at `l1` and `l2`, computes `next`.
+    fn published(
+        l1: &[(u8, &[(&str, SpfRoute<V4>)])],
+        l2: &[(u8, &[(&str, SpfRoute<V4>)])],
+        level: Level,
+        next: &[(u8, &[(&str, SpfRoute<V4>)])],
+    ) -> Vec<Sent> {
+        let (client, mut rx) = client();
+        let tables = Levels {
+            l1: algos::<V4>(l1),
+            l2: algos::<V4>(l2),
+        };
+        publish_flex_algo(&client, &tables, level, &algos::<V4>(next));
+        sent(&mut rx)
+    }
+
+    /// The same for the routes to SRv6 locators.
+    fn published6(
+        l1: &[(u8, &[(&str, SpfRoute<V6>)])],
+        l2: &[(u8, &[(&str, SpfRoute<V6>)])],
+        level: Level,
+        next: &[(u8, &[(&str, SpfRoute<V6>)])],
+    ) -> Vec<Sent> {
+        let (client, mut rx) = client();
+        let tables = Levels {
+            l1: algos::<V6>(l1),
+            l2: algos::<V6>(l2),
+        };
+        publish_flex_algo6(&client, &tables, level, &algos::<V6>(next));
+        sent(&mut rx)
+    }
+
+    type Export = BTreeMap<u8, BTreeMap<IpNet, Ipv6Addr>>;
+
+    /// An export: (algorithm, prefix, the last group of the End SID).
+    fn export(entries: &[(u8, &str, u16)]) -> Export {
+        let mut out = Export::new();
+        for (algo, prefix, node) in entries {
+            out.entry(*algo)
+                .or_default()
+                .insert(prefix.parse().unwrap(), end_sid(*node));
+        }
+        out
+    }
+
+    fn end_sid(node: u16) -> Ipv6Addr {
+        Ipv6Addr::new(0x2001, 0xdb8, 0xb128, 0, 0, 0, 0, node)
+    }
+
+    /// The same for the colour-steering export.
+    fn exported(
+        l1: &[(u8, &str, u16)],
+        l2: &[(u8, &str, u16)],
+        level: Level,
+        next: &[(u8, &str, u16)],
+    ) -> Vec<Sent> {
+        let (client, mut rx) = client();
+        let tables = Levels {
+            l1: export(l1),
+            l2: export(l2),
+        };
+        publish_flex_algo_srv6(&client, &tables, level, &export(next));
+        sent(&mut rx)
+    }
+
+    fn in_use(l1: Option<&SpfRoute<V4>>, l2: Option<&SpfRoute<V4>>) -> Option<u32> {
+        flex_algo_route_in_use(128, P.parse().unwrap(), l1, l2).map(|route| route.metric)
+    }
+
+    /// Level 1's route of the algorithm is the one in use, at any cost,
+    /// as level 1's route of the base topology is.
+    #[test]
+    fn the_level_1_route_of_an_algorithm_is_the_one_in_use() {
+        let (l1, l2) = (route(40, 2), route(20, 1));
+        assert_eq!(in_use(Some(&l1), Some(&l2)), Some(40));
+        assert_eq!(in_use(Some(&l1), None), Some(40));
+        assert_eq!(in_use(None, Some(&l2)), Some(20));
+        assert_eq!(in_use(None, None), None);
+
+        // The order is the base topology's: a level-1 route to a prefix
+        // that came down from level 2 is behind the level-2 route.
+        let mut came_down = route(40, 2);
+        came_down.down = true;
+        assert_eq!(in_use(Some(&came_down), Some(&l2)), Some(20));
+        assert_eq!(in_use(Some(&came_down), None), Some(40));
+    }
+
+    /// A route with no Prefix-SID of the algorithm has no forwarding
+    /// plane in it, and neither has one with no nexthop: the other
+    /// level's route is the one in use, whatever the order says.
+    #[test]
+    fn a_route_that_cannot_forward_in_the_algorithm_is_no_route() {
+        let l2 = route(20, 1);
+        let mut unlabelled = route(40, 2);
+        unlabelled.sid = None;
+        assert_eq!(in_use(Some(&unlabelled), Some(&l2)), Some(20));
+        assert_eq!(in_use(Some(&unlabelled), None), None);
+        let mut came_down = route(40, 2);
+        came_down.down = true;
+        let mut l2_unlabelled = route(20, 1);
+        l2_unlabelled.sid = None;
+        assert_eq!(in_use(Some(&came_down), Some(&l2_unlabelled)), Some(40));
+        assert_eq!(in_use(None, Some(&l2_unlabelled)), None);
+
+        let mut unreachable = route(40, 2);
+        unreachable.nhops.clear();
+        assert_eq!(in_use(Some(&unreachable), Some(&l2)), Some(20));
+        assert_eq!(in_use(Some(&unreachable), None), None);
+    }
+
+    /// The defect: each level sent its own changes, and the RIB's shadow
+    /// holds one route for a prefix of an algorithm. A level-2 route that
+    /// changed replaced the level-1 route, and one that went took it
+    /// away.
+    #[test]
+    fn level_2_changes_nothing_under_a_level_1_route_of_an_algorithm() {
+        let l1: &[(u8, &[_])] = &[(128, &[(P, route(40, 2))])];
+        let l2: &[(u8, &[_])] = &[(128, &[(P, route(20, 1))])];
+        assert_eq!(
+            published(l1, l2, Level::L2, &[(128, &[(P, route(25, 1))])]),
+            vec![]
+        );
+        assert_eq!(published(l1, l2, Level::L2, &[]), vec![]);
+        assert_eq!(published(l1, l2, Level::L2, &[(128, &[])]), vec![]);
+        assert_eq!(published(l1, &[], Level::L2, l2), vec![]);
+    }
+
+    /// The other half: level 1 loses the prefix, and its withdrawal took
+    /// away the route level 2 still had.
+    #[test]
+    fn a_level_that_loses_a_prefix_of_an_algorithm_hands_the_route_over() {
+        let l1: &[(u8, &[_])] = &[(128, &[(P, route(40, 2))])];
+        let l2: &[(u8, &[_])] = &[(128, &[(P, route(20, 1))])];
+        assert_eq!(
+            published(l1, l2, Level::L1, &[(128, &[])]),
+            vec![add(128, P, 20)]
+        );
+        // The same when the prefix stays and its Prefix-SID goes, or its
+        // last nexthop.
+        let mut unlabelled = route(40, 2);
+        unlabelled.sid = None;
+        assert_eq!(
+            published(l1, l2, Level::L1, &[(128, &[(P, unlabelled)])]),
+            vec![add(128, P, 20)]
+        );
+        let mut unreachable = route(40, 2);
+        unreachable.nhops.clear();
+        assert_eq!(
+            published(l1, l2, Level::L1, &[(128, &[(P, unreachable)])]),
+            vec![add(128, P, 20)]
+        );
+    }
+
+    #[test]
+    fn a_level_1_route_of_an_algorithm_takes_over_from_the_level_2_route() {
+        let l1: &[(u8, &[_])] = &[(128, &[(P, route(40, 2))])];
+        let l2: &[(u8, &[_])] = &[(128, &[(P, route(20, 1))])];
+        assert_eq!(published(&[], l2, Level::L1, l1), vec![add(128, P, 40)]);
+        // And changes as the route in use.
+        assert_eq!(
+            published(l1, l2, Level::L1, &[(128, &[(P, route(45, 2))])]),
+            vec![add(128, P, 45)]
+        );
+        assert_eq!(
+            published(&[], l2, Level::L2, &[(128, &[(P, route(25, 1))])]),
+            vec![add(128, P, 25)]
+        );
+    }
+
+    #[test]
+    fn a_route_of_an_algorithm_is_withdrawn_when_neither_level_has_one() {
+        let l1: &[(u8, &[_])] = &[(128, &[(P, route(40, 2))])];
+        assert_eq!(
+            published(l1, &[], Level::L1, &[(128, &[])]),
+            vec![del(128, P)]
+        );
+        assert_eq!(
+            published(&[], l1, Level::L2, &[(128, &[])]),
+            vec![del(128, P)]
+        );
+        let mut unlabelled = route(40, 2);
+        unlabelled.sid = None;
+        assert_eq!(
+            published(l1, &[], Level::L1, &[(128, &[(P, unlabelled.clone())])]),
+            vec![del(128, P)]
+        );
+        // The RIB never had a route that could not forward: nothing to
+        // withdraw, and nothing to install.
+        let never: &[(u8, &[_])] = &[(128, &[(P, unlabelled)])];
+        assert_eq!(published(never, &[], Level::L1, &[(128, &[])]), vec![]);
+        assert_eq!(published(&[], &[], Level::L1, never), vec![]);
+    }
+
+    /// Two levels that have the same route: a hand-over changes nothing
+    /// in what the RIB has, and nothing is sent.
+    #[test]
+    fn the_same_route_of_an_algorithm_at_both_levels_is_sent_once() {
+        let both: &[(u8, &[_])] = &[(128, &[(P, route(40, 2))])];
+        assert_eq!(published(both, both, Level::L1, &[(128, &[])]), vec![]);
+        assert_eq!(published(&[], both, Level::L1, both), vec![]);
+    }
+
+    /// An algorithm that left the configuration is in the level's new
+    /// tables no longer: the level gives up its routes of that algorithm,
+    /// and the other level's are sent where it has them.
+    #[test]
+    fn an_algorithm_a_level_no_longer_has_gives_up_that_levels_routes() {
+        let l1: &[(u8, &[_])] = &[(128, &[(P, route(40, 2))]), (129, &[(Q, route(40, 2))])];
+        let l2: &[(u8, &[_])] = &[(128, &[(P, route(20, 1))])];
+        let mut gone = published(l1, l2, Level::L1, &[]);
+        gone.sort();
+        assert_eq!(gone, vec![del(129, Q), add(128, P, 20)]);
+        // Level 2's go under level 1's: nothing changes.
+        assert_eq!(published(l1, l2, Level::L2, &[]), vec![]);
+    }
+
+    /// The algorithms are apart: a prefix of one is not handed to the
+    /// route another has to it.
+    #[test]
+    fn a_route_of_one_algorithm_is_not_the_route_of_another() {
+        let l1: &[(u8, &[_])] = &[(128, &[(P, route(40, 2))])];
+        let l2: &[(u8, &[_])] = &[(129, &[(P, route(20, 1))])];
+        assert_eq!(
+            published(l1, l2, Level::L1, &[(128, &[])]),
+            vec![del(128, P)]
+        );
+        assert_eq!(
+            published(l1, l2, Level::L2, &[(129, &[])]),
+            vec![del(129, P)]
+        );
+    }
+
+    /// The locator of an algorithm is a plain IPv6 route to the RIB, and
+    /// goes the way the routes of the base topology go.
+    #[test]
+    fn level_2_changes_nothing_under_a_level_1_route_to_a_locator() {
+        let l1: &[(u8, &[_])] = &[(128, &[(LOC, route6(30, 2))])];
+        let l2: &[(u8, &[_])] = &[(128, &[(LOC, route6(10, 1))])];
+        assert_eq!(
+            published6(l1, l2, Level::L2, &[(128, &[(LOC, route6(15, 1))])]),
+            vec![]
+        );
+        assert_eq!(published6(l1, l2, Level::L2, &[]), vec![]);
+        assert_eq!(published6(l1, &[], Level::L2, l2), vec![]);
+    }
+
+    #[test]
+    fn a_level_that_loses_a_locator_hands_the_route_to_the_other() {
+        let l1: &[(u8, &[_])] = &[(128, &[(LOC, route6(30, 2))])];
+        let l2: &[(u8, &[_])] = &[(128, &[(LOC, route6(10, 1))])];
+        let level_2s = add(0, LOC, format!("{:?} 10", level_subtype(Level::L2)));
+        let level_1s = add(0, LOC, format!("{:?} 30", level_subtype(Level::L1)));
+        assert_eq!(
+            published6(l1, l2, Level::L1, &[(128, &[])]),
+            vec![level_2s.clone()]
+        );
+        // The algorithm is in the level's new tables no longer.
+        assert_eq!(published6(l1, l2, Level::L1, &[]), vec![level_2s]);
+        // And level 1 takes the route over again.
+        assert_eq!(published6(&[], l2, Level::L1, l1), vec![level_1s]);
+    }
+
+    #[test]
+    fn a_route_to_a_locator_is_withdrawn_when_neither_level_has_one() {
+        let l1: &[(u8, &[_])] = &[(128, &[(LOC, route6(30, 2))])];
+        assert_eq!(published6(l1, &[], Level::L1, &[]), vec![del(0, LOC)]);
+        assert_eq!(published6(&[], l1, Level::L2, &[]), vec![del(0, LOC)]);
+        // A route whose last nexthop went is withdrawn, not left behind.
+        let mut unreachable = route6(30, 2);
+        unreachable.nhops.clear();
+        assert_eq!(
+            published6(l1, &[], Level::L1, &[(128, &[(LOC, unreachable)])]),
+            vec![del(0, LOC)]
+        );
+    }
+
+    /// The colour resolver holds one End SID for a prefix of an
+    /// algorithm. Level 1's is the one it is given.
+    #[test]
+    fn level_2_changes_nothing_under_a_level_1_end_sid() {
+        let l1 = [(128, P, 1)];
+        let l2 = [(128, P, 2)];
+        assert_eq!(exported(&l1, &l2, Level::L2, &[(128, P, 3)]), vec![]);
+        assert_eq!(exported(&l1, &l2, Level::L2, &[]), vec![]);
+        assert_eq!(exported(&l1, &[], Level::L2, &l2), vec![]);
+    }
+
+    #[test]
+    fn a_level_that_loses_a_prefix_hands_its_end_sid_over() {
+        let l1 = [(128, P, 1)];
+        let l2 = [(128, P, 2)];
+        assert_eq!(
+            exported(&l1, &l2, Level::L1, &[]),
+            vec![add(128, P, end_sid(2))]
+        );
+        // Level 1 has it again, and changes it.
+        assert_eq!(
+            exported(&[], &l2, Level::L1, &l1),
+            vec![add(128, P, end_sid(1))]
+        );
+        assert_eq!(
+            exported(&l1, &l2, Level::L1, &[(128, P, 3)]),
+            vec![add(128, P, end_sid(3))]
+        );
+        assert_eq!(
+            exported(&[], &l2, Level::L2, &[(128, P, 3)]),
+            vec![add(128, P, end_sid(3))]
+        );
+        // The same router at both levels: the End SID does not change.
+        assert_eq!(exported(&l1, &l1, Level::L1, &[]), vec![]);
+        assert_eq!(exported(&[], &l1, Level::L1, &l1), vec![]);
+    }
+
+    #[test]
+    fn an_end_sid_is_withdrawn_when_neither_level_has_one() {
+        let l1 = [(128, P, 1), (129, Q, 1)];
+        assert_eq!(
+            exported(&l1, &[], Level::L1, &[(129, Q, 1)]),
+            vec![del(128, P)]
+        );
+        assert_eq!(
+            exported(&[], &l1, Level::L2, &[(128, P, 1)]),
+            vec![del(129, Q)]
+        );
+        // The algorithms are apart here too.
+        assert_eq!(
+            exported(&[(128, P, 1)], &[(129, P, 2)], Level::L1, &[]),
+            vec![del(128, P)]
+        );
+    }
+
+    /// `is-type level-2-only` on a router with Flexible Algorithms: the
+    /// level-1 SPF has no root and gives up all level 1 has, and what
+    /// level 2 has of it is in the RIB from then on.
+    #[tokio::test]
+    async fn a_level_that_goes_leaves_the_other_levels_algorithm_routes() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.rib_flex_algo = Levels {
+            l1: algos::<V4>(&[(128, &[(P, route(40, 2)), (Q, route(40, 2))])]),
+            l2: algos::<V4>(&[(128, &[(P, route(20, 1))])]),
+        };
+        isis.rib6_flex_algo = Levels {
+            l1: algos::<V6>(&[(128, &[(LOC, route6(30, 2))])]),
+            l2: algos::<V6>(&[(128, &[(LOC, route6(10, 1))])]),
+        };
+        isis.flex_algo_srv6_export = Levels {
+            l1: export(&[(128, P, 1)]),
+            l2: export(&[(128, P, 2)]),
+        };
+        isis.spf_result.l1 = Some(BTreeMap::from([(1, spf::Path::new(1))]));
+
+        isis.process_msg(crate::isis::Message::SpfCalc(Level::L1));
+
+        assert!(isis.rib_flex_algo.l1.is_empty());
+        assert!(isis.rib6_flex_algo.l1.is_empty());
+        assert!(isis.flex_algo_srv6_export.l1.is_empty());
+        assert_eq!(
+            isis.rib_flex_algo.l2,
+            algos::<V4>(&[(128, &[(P, route(20, 1))])])
+        );
+        let mut gone = sent(&mut rx);
+        gone.sort();
+        assert_eq!(
+            gone,
+            vec![
+                del(128, Q),
+                add(0, LOC, format!("{:?} 10", level_subtype(Level::L2))),
+                add(128, P, 20),
+                add(128, P, end_sid(2)),
+            ]
+        );
     }
 }
 
@@ -4935,6 +6486,8 @@ mod level_preference_tests {
                 ilm_type: IlmType::Adjacency(0),
                 no_php: false,
                 fec: None,
+                external: false,
+                down: false,
             },
         );
         let mut labelled = via.clone();
@@ -4985,5 +6538,344 @@ mod level_preference_tests {
         assert_eq!(isis.rib.l1.get(&P.parse().unwrap()).unwrap().metric, 40);
         assert_eq!(isis.rib_v6.l2.get(&p6).unwrap().metric, 25);
         assert_eq!(isis.rib_v6.l1.get(&p6).unwrap().metric, 40);
+    }
+}
+
+#[cfg(test)]
+mod level_label_tests {
+    //! One entry for a label both levels have: which of the two it is,
+    //! and what the RIB is sent when one level's label table changes.
+    use std::collections::BTreeMap;
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::rib::client::{ProtoId, RibClient, RibInbound};
+
+    /// The label of the Prefix-SID of `10.255.0.2/32`.
+    const SID: u32 = 16002;
+
+    fn nexthops(ifindex: u32) -> BTreeMap<Ipv4Addr, SpfNexthop<V4>> {
+        BTreeMap::from([(
+            Ipv4Addr::new(10, 0, ifindex as u8, 2),
+            SpfNexthop::<V4> {
+                ifindex,
+                adjacency: true,
+                sys_id: None,
+                backup: None,
+            },
+        )])
+    }
+
+    /// The entry of a Prefix-SID whose route leaves by `ifindex`.
+    fn entry(ifindex: u32) -> SpfIlm {
+        SpfIlm {
+            nhops: nexthops(ifindex),
+            ilm_type: IlmType::Node(2),
+            no_php: false,
+            fec: Some(SidFec {
+                algo: 0,
+                prefix: "10.255.0.2/32".parse().unwrap(),
+            }),
+            external: false,
+            down: false,
+        }
+    }
+
+    fn table(entries: &[(u32, SpfIlm)]) -> BTreeMap<u32, SpfIlm> {
+        entries.iter().cloned().collect()
+    }
+
+    /// (installed or withdrawn, label, the interface it leaves by).
+    type Sent = (bool, u32, Option<u32>);
+
+    fn add(label: u32, ifindex: u32) -> Sent {
+        (true, label, Some(ifindex))
+    }
+
+    fn del(label: u32, ifindex: u32) -> Sent {
+        (false, label, Some(ifindex))
+    }
+
+    fn sent(rx: &mut mpsc::UnboundedReceiver<RibInbound>) -> Vec<Sent> {
+        let mut out = Vec::new();
+        while let Ok(envelope) = rx.try_recv() {
+            let (installed, label, ilm) = match envelope.msg {
+                rib::Message::IlmAdd { label, ilm } => (true, label, ilm),
+                rib::Message::IlmDel { label, ilm } => (false, label, ilm),
+                _ => continue,
+            };
+            let ifindex = match &ilm.nexthop {
+                rib::Nexthop::Uni(uni) => uni.ifindex_origin,
+                _ => None,
+            };
+            out.push((installed, label, ifindex));
+        }
+        out
+    }
+
+    /// What the RIB is sent when `level`, with the two tables at `l1` and
+    /// `l2`, computes `next`.
+    fn published(
+        l1: &[(u32, SpfIlm)],
+        l2: &[(u32, SpfIlm)],
+        level: Level,
+        next: &[(u32, SpfIlm)],
+    ) -> Vec<Sent> {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = RibClient::new(tx, ProtoId::from_raw(1));
+        let tables = Levels {
+            l1: table(l1),
+            l2: table(l2),
+        };
+        publish_ilm(&client, &tables, level, &table(next));
+        sent(&mut rx)
+    }
+
+    fn in_use(l1: Option<&SpfIlm>, l2: Option<&SpfIlm>) -> Option<u32> {
+        ilm_in_use(l1, l2).and_then(|ilm| ilm.nhops.values().next().map(|nhop| nhop.ifindex))
+    }
+
+    /// Level 1's entry is the one in use, as level 1's route is.
+    #[test]
+    fn the_level_1_entry_is_the_one_in_use() {
+        let (l1, l2) = (entry(2), entry(1));
+        assert_eq!(in_use(Some(&l1), Some(&l2)), Some(2));
+        assert_eq!(in_use(Some(&l1), None), Some(2));
+        assert_eq!(in_use(None, Some(&l2)), Some(1));
+        assert_eq!(in_use(None, None), None);
+    }
+
+    /// The label follows the route. A level-1 route to a prefix that came
+    /// down from level 2 loses to the level-2 route, and so does its
+    /// label; a route of the external metric type loses to one of the
+    /// internal type at the other level, and so does its label.
+    #[test]
+    fn the_entry_in_use_is_the_one_of_the_route_in_use() {
+        let l2 = entry(1);
+        let mut came_down = entry(2);
+        came_down.down = true;
+        assert_eq!(in_use(Some(&came_down), Some(&l2)), Some(1));
+
+        let mut external = entry(2);
+        external.external = true;
+        assert_eq!(in_use(Some(&external), Some(&l2)), Some(1));
+        let mut l2_external = entry(1);
+        l2_external.external = true;
+        assert_eq!(in_use(Some(&external), Some(&l2_external)), Some(2));
+        assert_eq!(in_use(Some(&entry(2)), Some(&l2_external)), Some(2));
+
+        // At level 2 a prefix that came down is behind level 1's alone.
+        let mut l2_down = entry(1);
+        l2_down.down = true;
+        assert_eq!(in_use(Some(&entry(2)), Some(&l2_down)), Some(2));
+        assert_eq!(in_use(Some(&came_down), Some(&l2_down)), Some(1));
+    }
+
+    #[test]
+    fn an_entry_with_no_nexthop_is_no_entry() {
+        let mut empty = entry(2);
+        empty.nhops.clear();
+        assert_eq!(in_use(Some(&empty), Some(&entry(1))), Some(1));
+        assert_eq!(in_use(Some(&entry(2)), Some(&empty)), Some(2));
+        assert!(ilm_in_use(Some(&empty), None).is_none());
+        assert!(ilm_in_use(None, Some(&empty)).is_none());
+        assert!(ilm_in_use(Some(&empty), Some(&empty)).is_none());
+        // Not even to an entry that would lose to it with a nexthop.
+        let mut came_down = entry(2);
+        came_down.down = true;
+        assert_eq!(in_use(Some(&came_down), Some(&empty)), Some(2));
+        // And the RIB is sent none.
+        let emptied = [(SID, empty)];
+        assert_eq!(published(&[], &[], Level::L1, &emptied), vec![]);
+        assert_eq!(published(&[], &[], Level::L2, &emptied), vec![]);
+    }
+
+    /// A label's entry is built from the route it follows, and takes what
+    /// decides between the levels from it.
+    #[test]
+    fn an_entry_has_what_decides_of_its_route() {
+        let mut ilm = BTreeMap::new();
+        let mut rib = PrefixMap::<Ipv4Net, SpfRoute<V4>>::new();
+        for (prefix, sid, external, down) in [
+            ("10.255.0.2/32", 16002, false, false),
+            ("10.255.0.3/32", 16003, true, false),
+            ("10.255.0.4/32", 16004, false, true),
+        ] {
+            rib.insert(
+                prefix.parse().unwrap(),
+                SpfRoute::<V4> {
+                    metric: 40,
+                    nhops: nexthops(2),
+                    sid: Some(sid),
+                    prefix_sid: None,
+                    no_php: false,
+                    dest_vertex: None,
+                    backup_as_primary: false,
+                    external,
+                    down,
+                },
+            );
+        }
+        mpls_route(&rib, 0, &mut ilm, None);
+        let decides = |label: u32| {
+            ilm.get(&label)
+                .map(|entry: &SpfIlm| (entry.external, entry.down))
+        };
+        assert_eq!(decides(16002), Some((false, false)));
+        assert_eq!(decides(16003), Some((true, false)));
+        assert_eq!(decides(16004), Some((false, true)));
+    }
+
+    /// The defect: each level sent its own changes. Level 2's entry
+    /// replaced level 1's when level 2 changed last.
+    #[test]
+    fn level_2_changes_nothing_under_a_level_1_entry() {
+        let l1 = [(SID, entry(2))];
+        assert_eq!(published(&l1, &[], Level::L2, &[(SID, entry(1))]), vec![]);
+        assert_eq!(
+            published(&l1, &[(SID, entry(1))], Level::L2, &[(SID, entry(3))]),
+            vec![]
+        );
+        assert_eq!(published(&l1, &[(SID, entry(1))], Level::L2, &[]), vec![]);
+    }
+
+    /// The other half: a level that lost the label withdrew the entry,
+    /// and the other level, whose table had not changed, did not send
+    /// its own.
+    #[test]
+    fn a_level_that_loses_a_label_hands_the_entry_to_the_other() {
+        let (l1, l2) = ([(SID, entry(2))], [(SID, entry(1))]);
+        assert_eq!(published(&l1, &l2, Level::L1, &[]), vec![add(SID, 1)]);
+
+        let mut empty = entry(2);
+        empty.nhops.clear();
+        assert_eq!(
+            published(&l1, &l2, Level::L1, &[(SID, empty)]),
+            vec![add(SID, 1)]
+        );
+    }
+
+    /// Both levels leave by the same link: the entry does not change
+    /// with the level it is from, and nothing is sent.
+    #[test]
+    fn the_same_entry_at_both_levels_is_sent_once() {
+        let both = [(SID, entry(2))];
+        assert_eq!(published(&both, &both, Level::L1, &[]), vec![]);
+        assert_eq!(published(&[], &both, Level::L1, &both), vec![]);
+        // And what decides between the levels is not what the RIB has.
+        let mut came_down = entry(2);
+        came_down.down = true;
+        assert_eq!(
+            published(&both, &both, Level::L1, &[(SID, came_down.clone())]),
+            vec![]
+        );
+        assert_eq!(
+            published(&both, &[], Level::L1, &[(SID, came_down)]),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn the_entry_is_withdrawn_when_neither_level_has_one() {
+        let l1 = [(SID, entry(2))];
+        assert_eq!(published(&l1, &[], Level::L1, &[]), vec![del(SID, 2)]);
+        assert_eq!(published(&[], &l1, Level::L2, &[]), vec![del(SID, 2)]);
+
+        // A label whose last nexthop went first, then the entry.
+        let mut empty = entry(2);
+        empty.nhops.clear();
+        let emptied = [(SID, empty)];
+        assert_eq!(published(&l1, &[], Level::L1, &emptied), vec![del(SID, 2)]);
+        assert_eq!(published(&emptied, &[], Level::L1, &[]), vec![]);
+    }
+
+    #[test]
+    fn a_level_1_entry_takes_over_from_the_level_2_entry() {
+        let l2 = [(SID, entry(1))];
+        assert_eq!(
+            published(&[], &l2, Level::L1, &[(SID, entry(2))]),
+            vec![add(SID, 2)]
+        );
+    }
+
+    #[test]
+    fn the_entry_in_use_is_sent_again_when_it_changes() {
+        let l2 = [(SID, entry(1))];
+        assert_eq!(
+            published(&[(SID, entry(2))], &l2, Level::L1, &[(SID, entry(3))]),
+            vec![add(SID, 3)]
+        );
+        assert_eq!(
+            published(&[], &l2, Level::L2, &[(SID, entry(3))]),
+            vec![add(SID, 3)]
+        );
+        // The route it follows is found to have come down: level 2's.
+        let mut came_down = entry(2);
+        came_down.down = true;
+        assert_eq!(
+            published(&[(SID, entry(2))], &l2, Level::L1, &[(SID, came_down)]),
+            vec![add(SID, 1)]
+        );
+    }
+
+    /// Each level's table stays what that level computed, and the label
+    /// of an adjacency, which one level has, goes when that level does.
+    /// `is-type level-2-only` on a router with Segment Routing: the
+    /// level-1 SPF has no root and gives up level 1's labels, and the
+    /// Prefix-SID label level 2 has as well stays in the RIB, with level
+    /// 2's nexthop.
+    #[tokio::test]
+    async fn a_level_that_goes_leaves_the_other_levels_labels() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.config.sr_mpls_enabled = true;
+        let adjacency = SpfIlm {
+            ilm_type: IlmType::Adjacency(1),
+            fec: None,
+            ..entry(2)
+        };
+        isis.ilm.l1 = table(&[(SID, entry(2)), (15001, adjacency)]);
+        isis.ilm.l2 = table(&[(SID, entry(1))]);
+        isis.spf_result.l1 = Some(BTreeMap::from([(1, spf::Path::new(1))]));
+
+        isis.process_msg(crate::isis::Message::SpfCalc(Level::L1));
+
+        assert!(isis.ilm.l1.is_empty());
+        assert_eq!(isis.ilm.l2, table(&[(SID, entry(1))]));
+        let mut gone = sent(&mut rx);
+        gone.sort();
+        assert_eq!(gone, vec![del(15001, 2), add(SID, 1)]);
+    }
+
+    /// A Prefix-SID that moved keeps its old label for a minute, in the
+    /// table of the level that saw it move. When that minute is up the
+    /// level gives the old label up, and the RIB keeps the entry the other
+    /// level still has for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_label_that_runs_out_leaves_the_other_levels_entry() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        let moved = 18002;
+        // Level 1 saw the Prefix-SID move to another label and holds the
+        // old one; level 2 has the old one still.
+        let mut next = table(&[(moved, entry(2))]);
+        isis.ilm_hold.l1.apply(
+            &table(&[(SID, entry(2))]),
+            &mut next,
+            tokio::time::Instant::now(),
+        );
+        assert!(next.contains_key(&SID));
+        isis.ilm.l1 = next;
+        isis.ilm.l2 = table(&[(SID, entry(1))]);
+
+        tokio::time::advance(crate::spf::ilm_hold::SID_MOVE_HOLD + Duration::from_secs(1)).await;
+        ilm_hold_expire(&mut isis);
+
+        assert_eq!(isis.ilm.l1, table(&[(moved, entry(2))]));
+        assert_eq!(sent(&mut rx), vec![add(SID, 1)]);
     }
 }

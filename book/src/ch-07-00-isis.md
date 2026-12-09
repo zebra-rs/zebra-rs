@@ -482,6 +482,31 @@ L2 *> 10.255.0.2/32 [115/20] via 10.0.1.2, i1, 00:00:08
 A router that leaves a level has no route of that level from then on,
 and `show isis route` lists the other level alone.
 
+With Segment Routing over MPLS the label of a Prefix-SID goes the way
+the route does. The label is the same at both levels, and each level
+forwards it along its own route to the prefix. The one entry the label
+table has for it is the entry of the level whose route is in use, so a
+labelled packet and a plain one to the prefix leave by the same link.
+`r2`'s Prefix-SID is index 2, label 16002:
+
+```
+r1> show mpls ilm
+   P Dist Local  Outgoing    Prefix             Outgoing     Next Hop
+          Label  Label       or ID              Interface
+-- - ---- ------ ----------- ------------------ ------------ ---------------
+...
+*> i 115  16002  Pop         SR Pfx (idx 2  )   i2           10.0.2.2
+```
+
+and after `is-type level-2-only`:
+
+```
+*> i 115  16002  Pop         SR Pfx (idx 2  )   i1           10.0.1.2
+```
+
+The label of an adjacency belongs to one level, and goes when the
+router leaves that level.
+
 Releases up to v26.12.2 sent the routing table each level's routes as
 the level computed them. The route in use was the one of the level that
 had changed last, and a level that lost a prefix took the route away
@@ -489,8 +514,46 @@ although the other level still had one: there was no route until that
 other level's route changed. A router that left a level kept that
 level's routes.
 
+The labels went the same way. Each level sent the label table its own
+entries: the entry of a Prefix-SID's label was the one of the level
+that had changed last, which could be the other level than the route's,
+and a level that lost the prefix took the entry away although the other
+level still had one.
+
 BDD coverage: `isis_level_preference` — two routers at both levels
 with a level-1 route at twice the cost of the level-2 route: the
 level-1 route is in use, stays in use when the level-2 route changes,
 gives way to the level-2 route when `is-type` takes level 1 away, and
-is back with level 1. IPv4 and IPv6.
+is back with level 1. IPv4 and IPv6. `isis_level_label` — the same two
+routers with Segment Routing over MPLS: the label of the other router's
+Prefix-SID leaves by the link of the level-1 route on both routers, by
+the level-2 link when `is-type` takes level 1 away, and by the level-1
+link again when level 1 is back. Read in `show mpls ilm` and in the
+kernel's MPLS table.
+
+## Routes in the routing table: `distribute rib`
+
+`distribute rib false` keeps what IS-IS computes out of the routing
+table: the router forms adjacencies, floods and computes as before, and
+`show isis route` lists the routes, but nothing is installed. `true` is
+the default.
+
+```
+set router isis distribute rib false
+```
+
+The routing table follows the setting when it changes. Turned off,
+every IS-IS route, Prefix-SID label, Flexible Algorithm route and
+retained Mirror SID backup is withdrawn; turned on, all of them are
+installed as they are computed then. A node's own Prefix-SID labels are
+not IS-IS routes and stay.
+
+Releases up to v26.12.2 read the setting only when a route changed.
+Turned off, every route that was installed stayed, at the value it had
+then; turned on, a route was not installed until it changed again.
+
+BDD coverage: `isis_distribute_rib` — two routers at both levels with
+Segment Routing over MPLS: distribution is turned off on one and its
+route and label to the other's loopback leave the routing table and the
+kernel; a metric changed while it is off leaves them out; turned on,
+they are installed at the metric computed now.

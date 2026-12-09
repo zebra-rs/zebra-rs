@@ -179,6 +179,34 @@ One leaf sits beside `protect` (not inside it), governing node protection:
   protector advertises). Configured on the PLR, e.g. `router isis
   egress-protection hold-down 120`.
 
+A protector at both levels advertises its Mirror SID in both, and a PLR
+at both levels keeps a backup for the locator at each, from that
+level's LSPs and with that level's hold-down. The routing table has one
+backup for a locator: level 1's while level 1 wants one, level 2's
+otherwise. It goes when neither level wants one.
+
+```
+pe1> show ipv6 route
+...
+L1 *> fcbb:bbbb:3::/48 [115/1] via fe80::bc45:88ff:fe07:c5bf, pe1-pea, 00:00:01
+   *?                  [115/2] via seg6 [fcbb:bbbb:4:1::], pe1-peb, 00:00:01
+S     fcbb:bbbb:3::/48 [250/0] via seg6 [fcbb:bbbb:4:1::], pe1-peb, 00:00:01
+```
+
+The `S` line is the backup. Releases up to v26.12.2 withdrew it as soon
+as one level no longer wanted its own, although the other level still
+did: a protector that left level 1 (`is-type level-2-only`) took the
+backup away, and the egress's locator had no route once the egress
+failed. The hold-down of one level running out did the same. They also
+kept a backup on the nexthop it was first installed with when the path
+toward the protector changed.
+
+BDD coverage: `isis_mirror_sid_levels` — the lab of
+`mirror_sid_node_base` with the three routers at both levels: the
+protector leaves level 1 and the backup stays; the egress fails and the
+backup carries its locator; the egress returns; the protector returns to
+level 1.
+
 ## Configuration guidelines
 
 Mirror SID egress protection is, by the IETF draft's own guidance,
