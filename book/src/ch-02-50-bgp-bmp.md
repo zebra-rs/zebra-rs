@@ -35,14 +35,17 @@ router bgp {
 
 > **What is sent today.** The session itself, the neighbors' sessions,
 > of IPv4 and IPv6 unicast, [labeled unicast](#labeled-unicast),
-> [VPN](#vpn-ipv4-and-vpn-ipv6), [EVPN](#evpn) and [MUP](#mup) the
+> [VPN](#vpn-ipv4-and-vpn-ipv6), [EVPN](#evpn), [MUP](#mup),
+> [Flow Specification](#flow-specification) and
+> [BGP Link-State](#bgp-link-state) the
 > Adj-RIBs-In — before and after inbound policy — and the Loc-RIB, and
 > counters and table sizes at an interval: Initiation, Termination, Peer
 > Up, Peer Down, Route Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
 > the same is sent: the sessions of its neighbors, their Adj-RIBs-In,
 > the VRF's own Loc-RIB and Statistics Reports. What is sent to each
-> neighbor (Adj-RIB-Out) and the routes of the other address families
-> are not sent yet.
+> neighbor (Adj-RIB-Out) is not sent yet.
+> [Route target membership and SR Policy](#route-target-membership-and-sr-policy)
+> are not reported.
 >
 > All of it is sent at every `router bgp shards` count. Above 1 the
 > shard workers hold the IPv4 routes as received, and a station is sent
@@ -62,7 +65,7 @@ that is slow or down does not hold up another.
 | `min-retry <1-3600>` | 30 | Seconds before the first new attempt after a failure. |
 | `max-retry <1-86400>` | 720 | The longest wait between attempts, in seconds. |
 | `stats-interval <0-86400>` | 0 | Seconds between [Statistics Reports](#statistics-reports). 0 sends none. |
-| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6\|vpnv4\|vpnv6\|evpn\|mup>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
+| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6\|vpnv4\|vpnv6\|evpn\|mup\|flowspec-ipv4\|flowspec-ipv6\|link-state>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
 | `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
 | `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
 | `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
@@ -606,6 +609,178 @@ route is a route type and its key under a distinguisher.
 MUP routes are held by BGP's main task at every `router bgp shards`
 count, and are sent from there.
 
+## Flow Specification
+
+`afi-safi flowspec-ipv4` and `afi-safi flowspec-ipv6` show a station
+the flow specifications (SAFI 133; RFC 8955, RFC 8956) of the RIBs
+named under them: what [`show bgp flowspec`](ch-02-48-bgp-show.md#show-bgp-flowspec-ipv6)
+and `show bgp flowspec ipv6` list.
+
+```
+router bgp {
+  bmp {
+    target collector1 {
+      address 192.0.2.10;
+      port 5000;
+      afi-safi flowspec-ipv4 {
+        adj-rib-in-pre;
+        adj-rib-in-post;
+        loc-rib;
+      }
+      afi-safi flowspec-ipv6 {
+        loc-rib;
+      }
+    }
+  }
+}
+```
+
+The two are families of their own, as they are under a neighbor's
+`afi-safi`: each is asked for by itself, and has its own routes, its
+own End-of-RIB and its own counters.
+
+A flow specification is **its components**: what a packet has to match
+— a destination prefix, a protocol, a port — in the order of the
+component types. Nothing else names it; it has no route distinguisher.
+The flow specifications of a family are sent in the order `show bgp
+flowspec` has them.
+
+**How a flow specification is sent.** As a neighbor would send it: the
+components are the NLRI, in MP_REACH_NLRI of SAFI 133 and of the
+family's AFI. **It has no next hop** — the next hop of the attribute
+has a length of zero, and no NEXT_HOP attribute stands beside it. What
+is to be done with the traffic — a rate, a redirect, a mark — is in the
+extended communities among the attributes, which are sent as the path
+has them.
+
+**Which flow specifications.**
+
+- In the **Adj-RIBs-In**, what a neighbor sent of the family. The
+  router has no inbound policy for Flow Specification, so
+  `adj-rib-in-post` holds what `adj-rib-in-pre` does.
+- In the **Loc-RIB**, the path selected for each flow specification, as
+  `show bgp flowspec` lists it. The router originates none.
+
+**A flow specification that is not valid is reported.** Whether one
+passes validation (RFC 9117) — `show bgp flowspec` says for each, as
+`[valid (as-path local)]` or `[invalid (no unicast route)]` — decides
+whether the router acts on it and sends it on. It does not decide
+whether the router holds it: one that is not valid is in the neighbor's
+Adj-RIB-In and may be the path the Loc-RIB has, and a station is sent
+it in both. The validity itself is not in the route, and a station is
+not told it.
+
+**Path identifiers.** A neighbor that sends path identifiers (ADD-PATH)
+has each of its paths as a route of its own, the identifier in front of
+the NLRI as the OPENs of its Peer Up say. The Loc-RIB has none, and **a
+flow specification is in the Loc-RIB once**: where the router holds one
+under more than one identifier, it selects a path under each, and a
+station is sent the flow specification with the path of the lowest
+identifier — and counts it once.
+
+**A withdrawal** names the flow specification, by its components.
+
+**The Loc-RIB's Peer Up** lists each of the two families that is
+monitored, in the OPEN nobody sent. It says nothing there of an IPv6
+next hop for an IPv4 flow specification: there is no next hop.
+
+**VRFs.** A [VRF](#vrfs) has no Flow Specification family: the tables
+are the default instance's.
+
+**Statistics Reports** count each of the two families by itself.
+
+Flow specifications are held by BGP's main task at every `router bgp
+shards` count, and are sent from there.
+
+## BGP Link-State
+
+`afi-safi link-state` shows a station the BGP Link-State objects (AFI
+16388, SAFI 71; RFC 9552) of the RIBs named under it: what
+[`show bgp link-state`](ch-02-48-bgp-show.md#show-bgp-link-state) lists.
+
+```
+router bgp {
+  bmp {
+    target collector1 {
+      address 192.0.2.10;
+      port 5000;
+      afi-safi link-state {
+        adj-rib-in-pre;
+        adj-rib-in-post;
+        loc-rib;
+      }
+    }
+  }
+}
+```
+
+A Link-State route is **an object of a topology**: a node, a link, an
+IPv4 prefix or an IPv6 prefix, described by the protocol that knows it,
+an identifier, and the descriptors of its kind — the node, the two ends
+of a link and its addresses, the node and the prefix. The whole
+description is what names the object; it has no route distinguisher.
+The objects are sent nodes first, then links, then the prefixes.
+
+**How an object is sent.** As a neighbor would send it: the description
+is the NLRI, in MP_REACH_NLRI of AFI 16388 and SAFI 71, with the next
+hop of its path. **What the object is like** — the name of a node, the
+metrics, the delay and the SIDs of a link, the metric of a prefix — is
+in the BGP-LS Attribute (type 29, RFC 9552 section 5.3) among the
+attributes, TLV for TLV as the path has it.
+
+**Which objects.**
+
+- In the **Adj-RIBs-In**, what a neighbor sent. The router has no
+  inbound policy for Link-State, so `adj-rib-in-post` holds what
+  `adj-rib-in-pre` does.
+- In the **Loc-RIB**, the path selected for each object: one learned
+  from a neighbor, and one **the router originates** — the nodes, links
+  and prefixes of its own IS-IS database, which IS-IS hands to BGP. An
+  originated object is no neighbor's, so the Loc-RIB is the one place a
+  station sees it.
+
+**An object whose BGP-LS Attribute changes is announced again**, with
+the Attribute as it now is: the metric of a link that changes is the
+same object, sent again.
+
+**A withdrawal** names the object, by its description.
+
+**The next hop** is the one the route came with, an IPv4 or an IPv6
+address. An object the router originates has none, and is sent with
+`0.0.0.0`, an ORIGIN of IGP and an empty AS path.
+
+**The Loc-RIB's Peer Up** lists the family among those monitored, in
+the OPEN nobody sent.
+
+**VRFs.** A [VRF](#vrfs) has no Link-State family: the table is the
+default instance's.
+
+**Statistics Reports** count the objects: each node, link and prefix is
+a route.
+
+Link-State objects are held by BGP's main task at every `router bgp
+shards` count, and are sent from there.
+
+## Route target membership and SR Policy
+
+Two of the address families of `router bgp afi-safi` are not names
+under a target's `afi-safi`, and a station is sent no route of them:
+
+- **Route target membership** (`rtcv4`, `rtcv6`; RFC 4684). What the
+  router keeps of it is, for each neighbor, the set of route targets
+  the neighbor asked for — which it uses to decide what to send that
+  neighbor. It keeps no route with its attributes.
+- **SR Policy** (`sr-policy-v4`, `sr-policy-v6`; RFC 9830). What the
+  router keeps of it is the candidate paths it decoded, for the policy
+  they belong to — without the attributes, the next hop or the path
+  identifier they came with, and not by neighbor.
+
+A station is sent a route as the UPDATE that would announce it, and
+neither of the two can be written again from what is kept. A session
+that carries them is reported like any other — its Peer Up has the two
+OPENs, with the families in them — and its [Statistics
+Reports](#statistics-reports) do not count their routes.
+
 ## Statistics Reports
 
 `stats-interval <seconds>` sends the station numbers, every interval: a
@@ -811,10 +986,12 @@ neighbors sent and policy accepted, what it imports — from a VPN route
 or from another VRF — and what it redistributes or originates.
 
 A VRF has no [labeled unicast](#labeled-unicast), no
-[VPN family](#vpn-ipv4-and-vpn-ipv6), no [EVPN](#evpn) and no
-[MUP](#mup). Where the
-target is shown the Loc-RIB of `label-v4`, `label-v6`, `vpnv4`, `vpnv6`,
-`evpn` or `mup`, a VRF's Loc-RIB
+[VPN family](#vpn-ipv4-and-vpn-ipv6), no [EVPN](#evpn), no
+[MUP](#mup), no [Flow Specification](#flow-specification) and no
+[Link-State](#bgp-link-state). Where the
+target is shown the Loc-RIB of one of those — `label-v4`, `label-v6`,
+`vpnv4`, `vpnv6`, `evpn`, `mup`, `flowspec-ipv4`, `flowspec-ipv6` or
+`link-state` — a VRF's Loc-RIB
 is announced with the unicast families alone, and a target that is shown
 no unicast Loc-RIB is not sent a VRF's at all.
 
