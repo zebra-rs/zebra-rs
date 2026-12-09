@@ -1,7 +1,7 @@
 # IS-IS — follow-ups not fixed
 
-Status as of 2026-12-09 (main `6e3d491c`). This file collects what the
-IS-IS work of #2765 to #2852 left open: choices made in merged PRs that
+Status as of 2026-12-09 (main `ba07f83f`). This file collects what the
+IS-IS work of #2765 to #2857 left open, and a few older items (2.1): choices made in merged PRs that
 the maintainer has not confirmed, defects found along the way and **not
 fixed**, open design questions, and what still owes a CHANGELOG entry. A
 few daemon defects found during the same work are at the end.
@@ -103,6 +103,20 @@ v26.12.2):
 The order of external and internal metrics across levels, once open
 here, was settled by #2832 (RFC 5302 section 3.2).
 
+### 2.1 Prefix Attribute Flags (#2747)
+
+#2747 (2026-12-03, before the range of this file) decodes and shows the
+RFC 7794 Prefix Attribute Flags sub-TLV that Cisco IOS sends with wide
+metrics. Left open:
+
+- zebra-rs does not originate the sub-TLV.
+- Nothing acts on its flags: R on a prefix passed between levels, N for
+  a node SID.
+- Bits 5 and 6 have no name: the IANA registry was not checked (they may
+  be the U and UP flags of the unreachable-prefix work).
+- Not tested against a live Cisco router: the test octets were rebuilt
+  from two dumps.
+
 ## 3. IS-IS, found and not fixed
 
 ### 3.1 Routing
@@ -186,9 +200,16 @@ here, was settled by #2832 (RFC 5302 section 3.2).
 
 ### 3.5 Show and logging
 
-- **The up/down bit is not shown.** `show isis database detail` and
-  `show isis route` do not mark a prefix whose entry carries it; FRR
-  prints `Down`.
+- **Where the up/down bit is still not shown.** #2857 shows it in
+  `show isis database detail` (`(Metric: N, Down)` in TLVs 135, 235, 236
+  and 237) and in `show isis route` (`30 down`, `[metric 30, down]` in
+  `detail`, `"down"` in JSON). Not marked: the SPF tree of `show isis
+  route` and `show isis topology` (left out on purpose: FRR's tree does
+  not mark it either), and `show isis flex-algo … route`. *Read.*
+- **The external flag of a wide IPv6 prefix is not shown.** The X flag of
+  TLVs 236 and 237 is not printed in `show isis database detail`; only
+  the old-style TLV 130 shows `External Metric`. The `show isis route`
+  table does not mark an external route either. *Read.*
 - **20 of the 25 `warn!` sites under `zebra-rs/src/isis` carry no
   `proto="isis"` field** (count of 2026-12-09), though the book
   (Conditional Tracing, "Warnings stay on") says warnings are tagged
@@ -203,6 +224,12 @@ Found during the IS-IS work (#2796, #2813):
   the bind would avoid it.
 - **A panic in a daemonized process goes to `/dev/null`.** There is no
   panic hook.
+- **Addresses swept from the host's `lo` are not restored for good.**
+  A BDD run from another checkout on the same host swept the host
+  daemon's `lo` addresses (`sweep_host_loopback_addrs`); `addr_recover`
+  gave up after 3 deletions in 60 s. Open: restore the addresses, and
+  whether `addr_recover` should retry when its 600 s cool-down ends
+  (`lo` never bounces). *Seen* (2026-12-03, #2746).
 - **zebra-rs brings up the kernel's fallback tunnel devices**
   (`gre0`, `ip6tnl0`, `ip6gre0`) like every other link. Documented
   since #2813, not changed.
@@ -211,7 +238,30 @@ Found during the IS-IS work (#2796, #2813):
 
 - **No FRR or vendor interop run for #2777 to #2818 and #2852.** The
   #2832 work ran FRR 10.3.1. A candidate is a level taken off a
-  point-to-point circuit, with FRR as the neighbour.
+  point-to-point circuit, with FRR as the neighbour. For #2834 (a DIS
+  that returns to a level) FRR ran against the fix only, not against
+  the build without it.
+- **FRR does not use the up/down bit to choose a route.** zebra-rs puts a
+  route to a prefix that came down behind one that did not, at any cost
+  (RFC 5302 section 3.2, RFC 5308 section 5; confirmed by the maintainer
+  2026-12-09). FRR 10.3.1 shows the bit and ignores it: next to an FRR
+  router the two can use different routes to such a prefix. *Measured*
+  with the scripted router of `isis_updown_bit`: a level-1 entry with
+  the bit, zebra-rs `[115/15]` (level 2), FRR `[115/30]` (level 1); an
+  IPv6 prefix at level 2 whose nearer router's entry has the bit,
+  zebra-rs `[115/20]`, FRR `[115/10]`. Neither the book nor this file
+  said so before.
+- **Unit tests only, not seen in a lab:**
+  - #2841: the SR-MPLS Flex-Algo routes, and the SRv6 colour-steering
+    End SID where both levels have one (level 1's is used). Only BGP
+    colour steering reads them.
+  - #2844: a hold-down that runs out at one level while the other level
+    still wants the backup; a backup installed again when the next hop
+    toward the protector changes.
+  - #2846: `distribute rib` turned on where level 2's route is the one
+    in use (level 1's is sent first, then level 2's).
+- **The `vpp_*` BDD features were not run** in the wide passes of #2832's
+  follow-ups and #2857: the host had no VPP.
 - **`isis_lsp_expiry` no longer checks that refreshes arrive.** #2821
   took out the step that waited for one exact sequence number. A step
   on a range of sequence numbers would keep the check, at about 15 s a
@@ -223,7 +273,7 @@ CHANGELOG entries are written at the release cut. Owed from #2765 on:
 
 - IS-IS: #2767, #2770, #2774, #2777, #2780, #2781, #2783, #2785, #2786,
   #2788, #2789, #2796, #2806, #2813, #2818, #2852; and #2832 with its
-  follow-ups #2834, #2837, #2841, #2843, #2844, #2846.
+  follow-ups #2834, #2837, #2841, #2843, #2844, #2846, #2857.
 - Daemon: #2796. RIB: #2813.
 - Upgrade notes:
   - #2770: IS-IS over GRE peers differently.
