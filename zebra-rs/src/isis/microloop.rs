@@ -753,6 +753,7 @@ mod tests {
             no_php: false,
             dest_vertex: Some(1),
             external: false,
+            down: false,
             backup_as_primary: false,
         }
     }
