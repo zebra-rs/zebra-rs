@@ -1,7 +1,7 @@
 //! `rpki` through the manager: the grammar of `set rpki static …`, of
-//! `set rpki cache …` and of `show rpki …`, the commit checks, and a
-//! commit's lines as the RPKI task takes them. The task is the real one,
-//! fed what the manager sends its subscriber.
+//! `set rpki aspa …`, of `set rpki cache …` and of `show rpki …`, the
+//! commit checks, and a commit's lines as the RPKI task takes them. The
+//! task is the real one, fed what the manager sends its subscriber.
 
 use super::test_support::{commit, edit, running};
 use super::*;
@@ -784,6 +784,340 @@ fn the_saved_config_loads_into_the_database_at_startup() {
             "{name}"
         );
     }
+}
+
+/// The ASPA records in the task's database, as `customer: providers`.
+fn aspas(rpki: &Rpki) -> Vec<String> {
+    let table = rpki.db.aspa();
+    table
+        .iter()
+        .map(|entry| {
+            let providers: Vec<String> = entry.providers.iter().map(u32::to_string).collect();
+            format!("{}: {}", entry.customer, providers.join(" "))
+        })
+        .collect()
+}
+
+/// The config grammar of `rpki aspa`: a customer AS, and under it the
+/// ASes it names as its providers.
+#[test]
+fn rpki_aspa_grammar() {
+    let cm = manager("aspa-grammar");
+    let cases: [(&str, &str, &[&str]); 4] = [
+        (
+            "rpki aspa customer 64496",
+            "/rpki/aspa/customer",
+            &["64496"],
+        ),
+        (
+            "rpki aspa customer 64496 provider 64497",
+            "/rpki/aspa/customer/provider",
+            &["64496", "64497"],
+        ),
+        (
+            "rpki aspa customer 4294967295 provider 0",
+            "/rpki/aspa/customer/provider",
+            &["4294967295", "0"],
+        ),
+        (
+            "rpki aspa customer 1 provider 4294967295",
+            "/rpki/aspa/customer/provider",
+            &["1", "4294967295"],
+        ),
+    ];
+    for (line, path, args) in cases {
+        let paths = cm
+            .paths(line.to_string())
+            .unwrap_or_else(|| panic!("`{line}` parses"));
+        let (got, got_args) = path_from_command(&paths);
+        assert_eq!(got, path, "`{line}`");
+        assert_eq!(got_args.0, args, "`{line}`");
+    }
+
+    let configure = cm.modes.get("configure").expect("configure mode");
+    let refused = [
+        ("set rpki aspa", ExecCode::Incomplete),
+        ("set rpki aspa customer", ExecCode::Incomplete),
+        (
+            "set rpki aspa customer 64496 provider",
+            ExecCode::Incomplete,
+        ),
+        ("set rpki aspa customer x", ExecCode::Nomatch),
+        ("set rpki aspa customer 4294967296", ExecCode::Nomatch),
+        ("set rpki aspa customer 64496 provider x", ExecCode::Nomatch),
+        (
+            "set rpki aspa customer 64496 provider 4294967296",
+            ExecCode::Nomatch,
+        ),
+        // A provider is a customer AS's.
+        ("set rpki aspa provider 64497", ExecCode::Nomatch),
+        // One provider to a line.
+        (
+            "set rpki aspa customer 64496 provider 64497 64498",
+            ExecCode::Nomatch,
+        ),
+    ];
+    for (line, code) in refused {
+        assert_eq!(cm.execute(configure, line).0, code, "`{line}`");
+    }
+    assert_eq!(test_support::candidate(&cm), "");
+}
+
+/// A commit of `rpki aspa` is in the ASPA table when it ends: a record
+/// made, a provider added and taken away, a record removed, the whole
+/// container removed.
+#[test]
+fn a_commit_of_aspa_records_is_in_the_table_when_it_ends() {
+    let cm = manager("aspa-commit");
+    let mut rpki = subscribed(&cm);
+
+    commit(
+        &cm,
+        &[
+            "set rpki aspa customer 64496 provider 64498",
+            "set rpki aspa customer 64496 provider 64497",
+            "set rpki aspa customer 64499 provider 0",
+        ],
+    );
+    assert_eq!(
+        running(&cm),
+        "rpki aspa customer 64496\n\
+         rpki aspa customer 64496 provider 64497\n\
+         rpki aspa customer 64496 provider 64498\n\
+         rpki aspa customer 64499\n\
+         rpki aspa customer 64499 provider 0\n"
+    );
+    assert_eq!(
+        aspas(&rpki),
+        NONE,
+        "nothing before the task takes its lines"
+    );
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Set /rpki/aspa/customer 64496",
+            "Set /rpki/aspa/customer 64499",
+            "Set /rpki/aspa/customer/provider 64496 64497",
+            "Set /rpki/aspa/customer/provider 64496 64498",
+            "Set /rpki/aspa/customer/provider 64499 0",
+        ]
+    );
+    assert_eq!(aspas(&rpki), ["64496: 64497 64498", "64499: 0"]);
+    // An ASPA record is no VRP.
+    assert_eq!(vrps(&rpki), NONE);
+    assert!(!rpki.db.active());
+
+    // A provider added, and one taken away.
+    commit(
+        &cm,
+        &[
+            "set rpki aspa customer 64496 provider 64500",
+            "delete rpki aspa customer 64496 provider 64497",
+        ],
+    );
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Delete /rpki/aspa/customer/provider 64496 64497",
+            "Set /rpki/aspa/customer/provider 64496 64500",
+        ]
+    );
+    assert_eq!(aspas(&rpki), ["64496: 64498 64500", "64499: 0"]);
+
+    // Provider 0 gives way to a provider in one commit.
+    commit(
+        &cm,
+        &[
+            "delete rpki aspa customer 64499 provider 0",
+            "set rpki aspa customer 64499 provider 64497",
+        ],
+    );
+    deliver(&mut rpki);
+    assert_eq!(aspas(&rpki), ["64496: 64498 64500", "64499: 64497"]);
+
+    // A commit of something else changes nothing here.
+    commit(&cm, &["set rpki static 192.0.2.0/24 origin-as 65001"]);
+    deliver(&mut rpki);
+    assert_eq!(aspas(&rpki), ["64496: 64498 64500", "64499: 64497"]);
+    assert_eq!(vrps(&rpki), ["192.0.2.0/24 24 65001"]);
+
+    // A customer AS deleted: a line for it and one for each provider.
+    commit(&cm, &["delete rpki aspa customer 64496"]);
+    assert_eq!(
+        deliver(&mut rpki),
+        [
+            "Delete /rpki/aspa/customer 64496",
+            "Delete /rpki/aspa/customer/provider 64496 64498",
+            "Delete /rpki/aspa/customer/provider 64496 64500",
+        ]
+    );
+    assert_eq!(aspas(&rpki), ["64499: 64497"]);
+
+    // The whole container; the static VRPs are not under it.
+    commit(&cm, &["delete rpki aspa"]);
+    deliver(&mut rpki);
+    assert_eq!(aspas(&rpki), NONE);
+    assert_eq!(vrps(&rpki), ["192.0.2.0/24 24 65001"]);
+    assert_eq!(
+        running(&cm),
+        "rpki static 192.0.2.0/24\nrpki static 192.0.2.0/24 origin-as 65001\n"
+    );
+}
+
+/// What the schema lets through and an ASPA record cannot be fails the
+/// commit: nothing of it reaches the running config or the task.
+#[test]
+fn an_aspa_record_the_schema_cannot_refuse_fails_the_commit() {
+    let cm = manager("aspa-check");
+    let mut rpki = subscribed(&cm);
+    commit(&cm, &["set rpki aspa customer 64496 provider 64497"]);
+    deliver(&mut rpki);
+    let before = running(&cm);
+
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &["set rpki aspa customer 0 provider 64497"],
+            "rpki aspa customer 0: AS 0 is no customer AS",
+        ),
+        (
+            &["set rpki aspa customer 64499"],
+            "rpki aspa customer 64499: no provider; \
+             `provider 0` is how a customer AS says that it has none",
+        ),
+        (
+            &["set rpki aspa customer 64499 provider 64499"],
+            "rpki aspa customer 64499: AS 64499 is not its own provider",
+        ),
+        (
+            &[
+                "set rpki aspa customer 64499 provider 0",
+                "set rpki aspa customer 64499 provider 64497",
+            ],
+            "rpki aspa customer 64499: provider 0 says that the AS has no provider; \
+             it does not go with provider 64497",
+        ),
+        // To a record already committed.
+        (
+            &["set rpki aspa customer 64496 provider 0"],
+            "rpki aspa customer 64496: provider 0 says that the AS has no provider; \
+             it does not go with provider 64497",
+        ),
+        // Its last provider taken away: the customer AS is still there.
+        (
+            &["delete rpki aspa customer 64496 provider 64497"],
+            "rpki aspa customer 64496: no provider; \
+             `provider 0` is how a customer AS says that it has none",
+        ),
+    ];
+    for (lines, why) in cases {
+        for line in lines {
+            edit(&cm, line);
+        }
+        assert_eq!(
+            cm.commit_config().expect_err(why).to_string(),
+            why,
+            "{lines:?}"
+        );
+        cm.store.discard();
+    }
+    // Each finding has its line.
+    edit(&cm, "set rpki aspa customer 0 provider 1");
+    edit(&cm, "set rpki aspa customer 64499 provider 64499");
+    assert_eq!(
+        cm.commit_config().expect_err("two findings").to_string(),
+        "rpki aspa customer 0: AS 0 is no customer AS\n\
+         rpki aspa customer 64499: AS 64499 is not its own provider"
+    );
+    cm.store.discard();
+
+    assert_eq!(running(&cm), before);
+    assert_eq!(deliver(&mut rpki), NONE);
+    assert_eq!(aspas(&rpki), ["64496: 64497"]);
+
+    // The customer AS deleted with its last provider passes.
+    commit(&cm, &["delete rpki aspa customer 64496"]);
+    deliver(&mut rpki);
+    assert_eq!(aspas(&rpki), NONE);
+}
+
+/// The startup config: what `save` writes for `rpki aspa` is what a
+/// start reads back into the table. A record a commit would refuse is
+/// left out at startup, and the others are there.
+#[test]
+fn the_saved_aspa_records_load_at_startup() {
+    let saved = "rpki {\n\
+                 \x20 aspa {\n\
+                 \x20   customer 64496 {\n\
+                 \x20     provider 64497;\n\
+                 \x20     provider 64498;\n\
+                 \x20   }\n\
+                 \x20   customer 64499 {\n\
+                 \x20     provider 0;\n\
+                 \x20   }\n\
+                 \x20 }\n\
+                 }\n";
+
+    let cm = manager("aspa-save");
+    commit(
+        &cm,
+        &[
+            "set rpki aspa customer 64496 provider 64497",
+            "set rpki aspa customer 64496 provider 64498",
+            "set rpki aspa customer 64499 provider 0",
+        ],
+    );
+    assert_eq!(cm.serialize_running(ConfigFormat::Cli), saved);
+    let yaml = cm.serialize_running(ConfigFormat::Yaml);
+    assert_eq!(
+        yaml,
+        "rpki:\n\
+         \x20 aspa:\n\
+         \x20   customer:\n\
+         \x20   - as: 64496\n\
+         \x20     provider:\n\
+         \x20     - as: 64497\n\
+         \x20     - as: 64498\n\
+         \x20   - as: 64499\n\
+         \x20     provider:\n\
+         \x20     - as: 0\n"
+    );
+
+    for (name, text) in [
+        ("aspa-startup-cli", saved),
+        ("aspa-startup-yaml", yaml.as_str()),
+    ] {
+        let path = temp_path(name);
+        std::fs::write(&path, text).expect("startup config written");
+        let cm = test_support::manager(&path, Vec::new(), Default::default());
+        let mut rpki = subscribed(&cm);
+        cm.load_config();
+        let _ = std::fs::remove_file(&path);
+        deliver(&mut rpki);
+        assert_eq!(aspas(&rpki), ["64496: 64497 64498", "64499: 0"], "{name}");
+    }
+
+    // A startup config is not refused for a record that is none.
+    let bad = "rpki {\n\
+               \x20 aspa {\n\
+               \x20   customer 64496 {\n\
+               \x20     provider 64497;\n\
+               \x20   }\n\
+               \x20   customer 64499 {\n\
+               \x20     provider 0;\n\
+               \x20     provider 64497;\n\
+               \x20   }\n\
+               \x20   customer 64500;\n\
+               \x20 }\n\
+               }\n";
+    let path = temp_path("aspa-startup-bad");
+    std::fs::write(&path, bad).expect("startup config written");
+    let cm = test_support::manager(&path, Vec::new(), Default::default());
+    let mut rpki = subscribed(&cm);
+    cm.load_config();
+    let _ = std::fs::remove_file(&path);
+    deliver(&mut rpki);
+    assert_eq!(aspas(&rpki), ["64496: 64497"]);
+    assert!(running(&cm).contains("rpki aspa customer 64499 provider 0"));
 }
 
 /// The config grammar of a cache: a name, and under it the address, the

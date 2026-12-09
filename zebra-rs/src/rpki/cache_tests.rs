@@ -28,7 +28,7 @@ use super::conn::{self, ConnCmd, ConnEvent, Connector, Events, VrfDevice};
 use super::inst::{Message, Rpki, RpkiRx};
 use super::rtr::{Overrides, State};
 use super::show;
-use super::table::{RpkiState, Vrp};
+use super::table::{RpkiState, SOURCE_STATIC, Vrp};
 
 const NONE: [&str; 0] = [];
 
@@ -2603,12 +2603,14 @@ impl Lab {
             .iter()
             .map(|entry| {
                 let providers: Vec<String> = entry.providers.iter().map(u32::to_string).collect();
+                let configured = entry.sources() & SOURCE_STATIC != 0;
                 let sources: Vec<&str> = self
                     .rpki
                     .caches
                     .values()
                     .filter(|cache| entry.sources() & cache.source != 0)
                     .map(|cache| cache.name.as_str())
+                    .chain(configured.then_some("static"))
                     .collect();
                 format!(
                     "{}: {} ({})",
@@ -2618,6 +2620,17 @@ impl Lab {
                 )
             })
             .collect()
+    }
+
+    /// One line of `rpki aspa customer`: a customer AS, or a customer
+    /// AS, `provider` and a provider AS.
+    fn aspa_line(&mut self, words: &str, op: ConfigOp) {
+        let mut words: VecDeque<String> = words.split_whitespace().map(String::from).collect();
+        let path = match words.len() {
+            1 => "/rpki/aspa/customer".to_string(),
+            _ => format!("/rpki/aspa/customer/{}", words.remove(1).unwrap()),
+        };
+        self.rpki.aspa_line(&path, Args(words), op);
     }
 
     /// The ASPA records and the provider ASes the task counts for the
@@ -2876,4 +2889,109 @@ fn a_version_1_answer_takes_the_place_of_the_aspa_records() {
     assert_eq!(lab.table(), [format!("{A} c1")]);
     let cache = show::caches(&lab.rpki, Some("c1"), lab.at(72), false).unwrap();
     assert!(cache.contains("\n  Protocol version: 1\n"), "{cache}");
+}
+
+/// 8210bis §10: the configuration is one more source of ASPA records.
+/// What is in effect for a customer AS is what the configuration and
+/// the caches name between them, and AS 0 from one of them gives way to
+/// a provider from another (aspa-verification §5.3).
+#[test]
+fn a_configured_aspa_record_and_those_of_the_caches_are_one() {
+    let mut lab = Lab::new();
+    lab.aspa_line("64496 provider 64500", ConfigOp::Set);
+    lab.aspa_line("64499 provider 0", ConfigOp::Set);
+    lab.aspa_line("64501 provider 64497", ConfigOp::Set);
+    assert_eq!(lab.aspas(), NONE, "nothing before the commit ends");
+    lab.commit(0);
+    assert_eq!(
+        lab.aspas(),
+        [
+            "64496: 64500 (static)",
+            "64499: 0 (static)",
+            "64501: 64497 (static)",
+        ]
+    );
+    // A configured ASPA record puts origin validation to no use.
+    assert!(!lab.rpki.db.active());
+    assert_eq!(lab.told(), []);
+
+    let mut dial = lab.synced_with_aspas(
+        "c1",
+        "192.0.2.1",
+        1,
+        &[(64496, &[64497]), (64499, &[64497]), (64502, &[0])],
+    );
+    assert_eq!(
+        lab.aspas(),
+        [
+            "64496: 64497 64500 (c1,static)",
+            "64499: 64497 (c1,static)",
+            "64501: 64497 (static)",
+            "64502: 0 (c1)",
+        ]
+    );
+    assert_eq!(
+        lab.show("/show/rpki/aspa", &[], false),
+        "Customer AS  Providers    Source\n\
+         64496        64497 64500  c1,static\n\
+         64499        64497        c1,static\n\
+         64501        64497        static\n\
+         64502        none (AS 0)  c1\n"
+    );
+    assert_eq!(
+        lab.show("/show/rpki/aspa/customer", &["64499"], false),
+        "ASPA record of AS 64499\n\
+         \x20 Providers in effect: 64497\n\
+         \x20 From c1: 64497\n\
+         \x20 From static: none (AS 0)\n"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&show::summary(&lab.rpki, lab.at(2), true).unwrap()).unwrap();
+    assert_eq!(json["aspas"], 4);
+    assert_eq!(
+        json["sources"],
+        serde_json::json!([
+            {"source": "c1", "vrps": 0, "aspas": 3, "state": "synced"},
+            {"source": "static", "vrps": 0, "aspas": 3},
+        ])
+    );
+    // The cache's count is of its own records.
+    assert_eq!(lab.aspa_counts("c1"), (3, 3));
+
+    // The configuration changes under the cache's records: a provider
+    // more, a record less.
+    lab.aspa_line("64499 provider 0", ConfigOp::Delete);
+    lab.aspa_line("64499 provider 64503", ConfigOp::Set);
+    lab.aspa_line("64501", ConfigOp::Delete);
+    lab.commit(3);
+    assert_eq!(
+        lab.aspas(),
+        [
+            "64496: 64497 64500 (c1,static)",
+            "64499: 64497 64503 (c1,static)",
+            "64502: 0 (c1)",
+        ]
+    );
+    assert_eq!(lab.aspa_counts("c1"), (3, 3));
+
+    // The cache's data dropped: what is configured stays.
+    lab.pdus(4, &dial, vec![Pdu::CacheReset]);
+    let said = sent(&mut dial);
+    assert!(
+        said[0].starts_with("close v2 Error Report 0 (Corrupt Data)"),
+        "{said:?}"
+    );
+    assert_eq!(
+        lab.aspas(),
+        ["64496: 64500 (static)", "64499: 64503 (static)"]
+    );
+    assert_eq!(lab.aspa_counts("c1"), (0, 0));
+
+    // A commit that changes nothing writes nothing.
+    lab.aspa_line("64496 provider 64500", ConfigOp::Set);
+    lab.commit(5);
+    assert_eq!(
+        lab.aspas(),
+        ["64496: 64500 (static)", "64499: 64503 (static)"]
+    );
 }

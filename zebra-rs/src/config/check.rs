@@ -561,6 +561,50 @@ pub fn rpki_static(path: &str, args: &[&str]) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a config line can carry a node [`rpki_aspa`] reads.
+pub fn rpki_aspa_line(line: &str) -> bool {
+    line.starts_with("rpki aspa ")
+}
+
+/// `rpki aspa customer <as> provider <as>`: what the schema cannot say
+/// about an ASPA record. `leaves` are a whole config's
+/// [`rpki_aspa_line`]s as (callback path, arguments); the result is one
+/// error per customer AS whose entries are no record
+/// (`rpki::check_aspa_record` has the rules: a customer AS that is not
+/// AS 0, with a provider, not its own provider, and with provider 0
+/// only alone).
+///
+/// The entries are taken by value, as the RPKI task takes them: `64496`
+/// and `064496` are two entries of the list and one customer AS.
+pub fn rpki_aspa(leaves: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut records: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for (path, args) in leaves {
+        let asn = |at: usize| args.get(at).and_then(|word| word.parse::<u32>().ok());
+        match path.as_str() {
+            "/rpki/aspa/customer" => {
+                if let Some(customer) = asn(0) {
+                    records.entry(customer).or_default();
+                }
+            }
+            "/rpki/aspa/customer/provider" => {
+                if let (Some(customer), Some(provider)) = (asn(0), asn(1)) {
+                    records.entry(customer).or_default().push(provider);
+                }
+            }
+            _ => {}
+        }
+    }
+    records
+        .into_iter()
+        .filter_map(|(customer, mut providers)| {
+            providers.sort_unstable();
+            crate::rpki::check_aspa_record(customer, &providers)
+                .err()
+                .map(|why| format!("rpki aspa customer {customer}: {why}"))
+        })
+        .collect()
+}
+
 /// Whether a config line can carry a node [`rpki_cache`] reads.
 pub fn rpki_cache_line(line: &str) -> bool {
     line.starts_with("rpki cache ")
@@ -688,6 +732,85 @@ pub fn rpki_cache(leaves: &[(String, Vec<String>)]) -> Vec<String> {
         }
     }
     errors
+}
+
+#[cfg(test)]
+mod rpki_aspa_tests {
+    use super::{rpki_aspa, rpki_aspa_line};
+
+    const NONE: [&str; 0] = [];
+
+    /// `lines` (the words after `rpki aspa customer`) as the leaves the
+    /// check is given.
+    fn leaves(lines: &[&str]) -> Vec<(String, Vec<String>)> {
+        lines
+            .iter()
+            .map(|line| {
+                let mut words: Vec<String> = line.split_whitespace().map(String::from).collect();
+                let path = match words.len() {
+                    1 => "/rpki/aspa/customer".to_string(),
+                    _ => format!("/rpki/aspa/customer/{}", words.remove(1)),
+                };
+                (path, words)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_rpki_aspa_lines_are_read() {
+        assert!(rpki_aspa_line("rpki aspa customer 64496"));
+        assert!(rpki_aspa_line("rpki aspa customer 64496 provider 0"));
+        assert!(!rpki_aspa_line("rpki static 192.0.2.0/24"));
+        assert!(!rpki_aspa_line("rpki cache aspa"));
+        assert!(!rpki_aspa_line("router bgp rpki aspa customer 1"));
+        let other = vec![("/rpki/cache/address".to_string(), vec!["0".to_string()])];
+        assert_eq!(rpki_aspa(&other), NONE);
+        assert_eq!(rpki_aspa(&[]), NONE);
+    }
+
+    #[test]
+    fn a_record_is_checked_as_a_whole() {
+        assert_eq!(
+            rpki_aspa(&leaves(&[
+                "64496",
+                "64496 provider 64497",
+                "64496 provider 64498",
+                "64499",
+                "64499 provider 0",
+            ])),
+            NONE
+        );
+        assert_eq!(
+            rpki_aspa(&leaves(&[
+                "64496",
+                "64499 provider 0",
+                "64499 provider 64497",
+                "64500 provider 64497",
+                "64500 provider 64500",
+                "0 provider 64497",
+            ])),
+            [
+                "rpki aspa customer 0: AS 0 is no customer AS",
+                "rpki aspa customer 64496: no provider; \
+                 `provider 0` is how a customer AS says that it has none",
+                "rpki aspa customer 64499: provider 0 says that the AS has no provider; \
+                 it does not go with provider 64497",
+                "rpki aspa customer 64500: AS 64500 is not its own provider",
+            ]
+        );
+        // By value: two spellings of a customer AS are one record.
+        assert_eq!(
+            rpki_aspa(&leaves(&["64496 provider 0", "064496 provider 64497"])),
+            [
+                "rpki aspa customer 64496: provider 0 says that the AS has no provider; \
+              it does not go with provider 64497"
+            ]
+        );
+        assert_eq!(
+            rpki_aspa(&leaves(&["64496", "064496 provider 64497"])),
+            NONE
+        );
+    }
 }
 
 #[cfg(test)]

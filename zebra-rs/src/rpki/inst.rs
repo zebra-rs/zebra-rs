@@ -16,8 +16,9 @@ use crate::policy::{self, KeyChain, PolicyRx};
 use crate::rib::api::RibRx;
 use crate::rib::client::RibClient;
 
+use super::cache::apply_aspas;
 use super::cache::{Cache, CacheConfig, PROTO};
-use super::config::StaticConfig;
+use super::config::{AspaConfig, StaticConfig};
 use super::conn::{self, ConnEvent, Connector, VrfDevice};
 use super::table::{RpkiDb, SOURCE_STATIC, Vrp};
 use super::tracing::Tracing;
@@ -132,6 +133,10 @@ pub struct Rpki {
     statics_dirty: bool,
     /// The VRPs the database holds from the static configuration.
     pub(super) static_vrps: BTreeSet<Vrp>,
+    /// `rpki aspa` as configured.
+    aspas: AspaConfig,
+    /// Whether a line of the commit in progress was one of `aspas`.
+    aspas_dirty: bool,
     pub(super) last_change: Option<LastChange>,
     /// `rpki cache` as configured.
     pub(super) cache_config: CacheConfig,
@@ -242,6 +247,8 @@ impl Rpki {
             statics: StaticConfig::default(),
             statics_dirty: false,
             static_vrps: BTreeSet::new(),
+            aspas: AspaConfig::default(),
+            aspas_dirty: false,
             last_change: None,
             cache_config: CacheConfig::default(),
             caches_dirty: false,
@@ -302,6 +309,8 @@ impl Rpki {
                         Ok(()) => self.statics_dirty = true,
                         Err(e) => tracing::warn!("{e:#}"),
                     }
+                } else if AspaConfig::handles(&path) {
+                    self.aspa_line(&path, args, msg.op);
                 } else if CacheConfig::handles(&path) {
                     self.cache_line(&path, args, msg.op);
                 } else if Tracing::handles(&path)
@@ -321,10 +330,60 @@ impl Rpki {
         }
     }
 
-    /// The end of a commit, at `now`: the static VRPs, then the caches.
+    /// The end of a commit, at `now`: the static VRPs and ASPA records,
+    /// then the caches.
     pub(super) fn commit(&mut self, now: Instant) {
         self.commit_statics();
+        self.commit_aspas();
         self.commit_caches(now);
+    }
+
+    /// One line of `rpki aspa`. The table follows at the commit's end.
+    pub(super) fn aspa_line(&mut self, path: &str, args: Args, op: ConfigOp) {
+        match self.aspas.exec(path, args, op) {
+            Ok(()) => self.aspas_dirty = true,
+            Err(e) => tracing::warn!("{e:#}"),
+        }
+    }
+
+    /// Bring the ASPA table to what `rpki aspa` now stands for, in one
+    /// write: the configuration is one more source of records, beside
+    /// the caches.
+    fn commit_aspas(&mut self) {
+        if !std::mem::take(&mut self.aspas_dirty) {
+            return;
+        }
+        let (records, refused) = self.aspas.records();
+        for line in refused {
+            tracing::warn!("{line}; not installed");
+        }
+        let (set, remove) = {
+            let table = self.db.aspa();
+            let remove: Vec<u32> = table
+                .held_by(SOURCE_STATIC)
+                .filter(|customer| !records.contains_key(customer))
+                .collect();
+            let set: Vec<(u32, Vec<u32>)> = records
+                .into_iter()
+                .filter(|(customer, providers)| {
+                    table.given(*customer, SOURCE_STATIC) != Some(providers.as_slice())
+                })
+                .collect();
+            (set, remove)
+        };
+        if set.is_empty() && remove.is_empty() {
+            return;
+        }
+        let applied = apply_aspas(&mut self.db.aspa_write(), SOURCE_STATIC, &set, &remove);
+        if self.tracing.table() {
+            tracing::info!(
+                "rpki aspa: {} records set, {} removed; \
+                 the providers of {} customer ASes changed",
+                set.len(),
+                remove.len(),
+                applied.customers.len()
+            );
+        }
     }
 
     /// Bring the database to what the static configuration now stands

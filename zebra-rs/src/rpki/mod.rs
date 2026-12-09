@@ -19,13 +19,13 @@
 //!
 //! A cache that speaks version 2 of the protocol sends ASPA records as
 //! well: a customer AS and the ASes it names as its providers. They are
-//! kept in a second table, by source as the VRPs are, and shown
-//! (`show rpki aspa`). Nothing reads that table for a route yet: AS_PATH
+//! kept in a second table, by source as the VRPs are and with those of
+//! the configuration (`rpki aspa`), and shown (`show rpki aspa`). Nothing reads that table for a route yet: AS_PATH
 //! verification (draft-ietf-sidrops-aspa-verification) is not built.
 //!
 //! * [`table`] — the VRP table and the validation of a route against it.
 //! * [`aspa`] — the ASPA table: the providers each customer AS names.
-//! * [`config`] — the `rpki static` list.
+//! * [`config`] — the `rpki static` list and the `rpki aspa` one.
 //! * [`rtr`] — one RTR session as a state machine: events and the time
 //!   in, what to send and what to install out. No socket, no clock.
 //! * [`conn`] — one TCP connection to a cache: PDUs in and out.
@@ -51,6 +51,7 @@ pub(crate) mod cache_tests;
 #[cfg(test)]
 mod rtr_tests;
 
+pub use config::check_aspa_record;
 pub use inst::{Handle, Message, Rpki, RpkiRx, serve};
 pub use table::{RpkiDb, RpkiState};
 #[cfg(test)]
