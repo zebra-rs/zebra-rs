@@ -1,0 +1,81 @@
+# pe2: one of the two PEs the device ce is attached to, over MPLS, with VPP
+# as its forwarding plane (`system cradle`).
+#
+# - e1, the link to ce, is a port of the engine, of the bridge br100 which
+#   the EVPN instance 100 names, and of Ethernet segment es1: pe3 has the
+#   same identifier on its link to ce.
+# - `encapsulation mpls`: zebra-rs takes a label for the instance and one
+#   for the segment. The other PE of the segment puts the second under the
+#   first on what ce sent it, and this router then keeps that from ce.
+# - `vtep-source` is the address the routes of the segment are originated
+#   with.
+# - Of the two, pe2 is the designated forwarder of the instance 100.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_evpn_mh_mpls_pe2/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.2/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.2/30
+- if-name: e1
+  ebpf:
+    enabled: true
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: pe2
+    is-type: level-2-only
+    segment-routing: mpls
+    te-router-id: 192.168.1.2
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 2
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.2
+    timer:
+      adv-interval:
+        ibgp: 1
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      encapsulation: mpls
+      evi:
+      - id: 100
+        bridge: br100
+      vtep-source: 192.168.1.2
+      ethernet-segment:
+      - name: es1
+        esi: "00:00:00:00:00:00:00:00:00:01"
+        redundancy-mode: all-active
+        interface: e1
+    neighbor:
+    - remote-address: 192.168.1.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 192.168.1.2
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true
+    - remote-address: 192.168.1.3
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 192.168.1.2
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true
