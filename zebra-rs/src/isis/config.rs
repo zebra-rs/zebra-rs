@@ -1310,6 +1310,14 @@ fn config_is_type(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
     //    the circuit starts emitting that level's Hellos — so without this
     //    the new level's LSDB would hold no self-LSP at all.
     //
+    //    The same goes for the pseudonode LSP of a LAN this router is
+    //    still the designated router of at that level. It is one when
+    //    the level was away for less than the hold time: the adjacencies
+    //    were kept (see above), no election ran, and an election is the
+    //    only other thing that asks for that LSP. Its purge went out
+    //    when the level was lost, so the level would have no path across
+    //    the LAN.
+    //
     //  * A level we no longer participate in (e.g. demoting level-1-2 ->
     //    level-2-only drops L1) must purge our self-originated LSP(s)
     //    (router fragments and any pseudonode LSPs we own) so peers in
@@ -1321,6 +1329,15 @@ fn config_is_type(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
         let now = has_level(curr, level);
         if now && !was {
             let _ = isis.tx.send(Message::LspOriginate(level, None));
+            for (_, link) in isis.links.iter() {
+                if *link.state.dis_status.get(&level) == link::DisStatus::Myself
+                    && let Some((neighbor_id, _)) = link.state.adj.get(&level)
+                {
+                    let _ = isis
+                        .tx
+                        .send(Message::DisOriginate(level, *neighbor_id, None));
+                }
+            }
         } else if was && !now {
             let purge_ids: Vec<IsisLspId> = isis
                 .lsdb
@@ -2839,6 +2856,107 @@ mod metric_style_tests {
 
         set(&mut isis, "wide", ConfigOp::Set);
         assert_eq!(asked(&mut isis), (vec![], vec![], vec![]));
+    }
+}
+
+#[cfg(test)]
+mod is_type_tests {
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::isis::link::{DisStatus, IsisLink, LinkConfig, LinkState, LinkTimer};
+    use isis_packet::IsisNeighborId;
+    use std::collections::VecDeque;
+
+    /// A LAN circuit of `isis` on which it is the designated router at
+    /// `levels`, with `pseudonode` as the LAN's ID there.
+    fn a_lan_it_is_dis_of(isis: &mut Isis, ifindex: u32, circuit_id: u8, levels: &[Level]) {
+        let pseudonode = IsisNeighborId::from_sys_id(&isis.config.net.sys_id(), circuit_id);
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        let mut link = IsisLink {
+            ifindex,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: netlink_packet_route::link::LinkFlags::empty(),
+            circuit_id,
+            config: LinkConfig::default(),
+            state: LinkState::default(),
+            timer: LinkTimer::default(),
+        };
+        for level in levels {
+            *link.state.adj.get_mut(level) = Some((pseudonode, None));
+            *link.state.dis_status.get_mut(level) = DisStatus::Myself;
+        }
+        isis.links.insert(ifindex, link);
+    }
+
+    /// `is-type` gives a level back before any adjacency of that level
+    /// was given up: the router is the designated router of its LANs
+    /// still, and no election will run. So the pseudonode LSPs it purged
+    /// when it lost the level are asked for with its own LSP, for the
+    /// level it has again and for the LANs it is the designated router
+    /// of at that level, and for nothing else.
+    #[tokio::test]
+    async fn a_level_given_back_brings_the_pseudonode_lsps_back() {
+        let mut isis = fresh_isis();
+        let sys_id = isis.config.net.sys_id();
+        let lan = |circuit_id| IsisNeighborId::from_sys_id(&sys_id, circuit_id);
+        a_lan_it_is_dis_of(&mut isis, 7, 1, &[Level::L1, Level::L2]);
+        a_lan_it_is_dis_of(&mut isis, 8, 2, &[Level::L2]);
+        a_lan_it_is_dis_of(&mut isis, 9, 3, &[Level::L1]);
+        // On this one another router is: the LAN has an ID and it is
+        // not this router's to originate.
+        a_lan_it_is_dis_of(&mut isis, 10, 4, &[Level::L1]);
+        let other = isis.links.get_mut(&10).unwrap();
+        *other.state.dis_status.get_mut(&Level::L1) = DisStatus::Other;
+
+        // What the change asked for: (router LSPs, pseudonode LSPs).
+        fn asked(isis: &mut Isis) -> (Vec<Level>, Vec<(Level, IsisNeighborId)>) {
+            let (mut lsps, mut pseudonodes) = (Vec::new(), Vec::new());
+            while let Ok(msg) = isis.rx.try_recv() {
+                match msg {
+                    Message::LspOriginate(level, _) => lsps.push(level),
+                    Message::DisOriginate(level, id, _) => pseudonodes.push((level, id)),
+                    _ => {}
+                }
+            }
+            pseudonodes.sort_by_key(|(_, id)| *id);
+            (lsps, pseudonodes)
+        }
+        let is_type = |isis: &mut Isis, is_type: &str| {
+            let args = Args(VecDeque::from([is_type.to_string()]));
+            config_is_type(isis, args, ConfigOp::Set).unwrap();
+        };
+        is_type(&mut isis, "level-1-2");
+        asked(&mut isis);
+
+        // A level that is lost asks for no LSP.
+        is_type(&mut isis, "level-2-only");
+        assert_eq!(asked(&mut isis), (vec![], vec![]));
+
+        is_type(&mut isis, "level-1-2");
+        assert_eq!(
+            asked(&mut isis),
+            (
+                vec![Level::L1],
+                vec![(Level::L1, lan(1)), (Level::L1, lan(3))]
+            )
+        );
+
+        // The same level again changes nothing.
+        is_type(&mut isis, "level-1-2");
+        assert_eq!(asked(&mut isis), (vec![], vec![]));
+
+        is_type(&mut isis, "level-1");
+        assert_eq!(asked(&mut isis), (vec![], vec![]));
+        is_type(&mut isis, "level-1-2");
+        assert_eq!(
+            asked(&mut isis),
+            (
+                vec![Level::L2],
+                vec![(Level::L2, lan(1)), (Level::L2, lan(2))]
+            )
+        );
     }
 }
 
