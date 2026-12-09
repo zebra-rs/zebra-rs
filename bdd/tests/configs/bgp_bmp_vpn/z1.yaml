@@ -130,7 +130,9 @@ router:
           adj-rib-in-pre: null
           adj-rib-in-post: null
           loc-rib: null
+          adj-rib-out-post: null
         - name: vpnv6
           adj-rib-in-pre: null
           adj-rib-in-post: null
           loc-rib: null
+          adj-rib-out-post: null

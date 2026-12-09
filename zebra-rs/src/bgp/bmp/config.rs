@@ -16,7 +16,6 @@ use crate::bgp::inst::Bgp;
 use crate::bgp::shard::ShardMsg;
 use crate::config::{Args, ConfigOp};
 
-use super::adj_rib_out;
 use super::target::{SysInfo, TargetHandle};
 
 /// RFC 7854 §3.2 suggests these two.
@@ -457,21 +456,6 @@ fn config_target_afi_safi(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option
 fn stage_view(bgp: &mut Bgp, mut args: Args, op: ConfigOp, view: BmpView) -> Option<()> {
     let (name, families) = target_family(&mut args)?;
     let set = op.is_set();
-    // The schema has the flag under every family; the Adj-RIB-Out of
-    // most is not reported yet, and the flag is then not taken.
-    if set
-        && view == BmpView::OutPost
-        && let Some(family) = families
-            .iter()
-            .find(|family| !adj_rib_out::reported(**family))
-    {
-        tracing::warn!(
-            bmp_target = %name,
-            afi_safi = family.as_str(),
-            "bmp: adj-rib-out-post is not supported for the family; ignored",
-        );
-        return Some(());
-    }
     stage(bgp, name, op, |t| {
         for family in families {
             if set {
@@ -628,7 +612,7 @@ impl Bgp {
         // The tables that are here — the Loc-RIB and the Adj-RIBs-In —
         // as the task of a VRF does for its own; and the Adj-RIBs-Out.
         self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
-        self.bmp.watch_sent(&mut self.peers);
+        self.bmp.watch_sent(&mut self.peers, &self.update_groups);
     }
 
     /// Record the Peer Up of every session that is Established now.

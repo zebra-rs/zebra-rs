@@ -30,6 +30,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use crate::context::task::Task;
 
 use super::adj_rib::{AdjRibTable, Out};
+use super::bmp::egress::{self as bmp_egress, SentAnswer, SentCount, SentReport, SentTap};
 use super::route::{BgpRib, EnheNextHop, SyncCtx};
 use super::store::BgpAttrStore;
 use super::update_group::{UpdateGroupId, encode_ipv4_update};
@@ -113,6 +114,24 @@ pub enum GroupEgressDeltaV4 {
     CountAdjOut {
         reply: tokio::sync::oneshot::Sender<(usize, BTreeMap<usize, usize>)>,
     },
+    /// BMP: how the session of member `ident` is reported now
+    /// ([`bmp_egress::SentFollow`]); with `all`, the station is to be
+    /// told all the member holds — its session has just begun, or it is
+    /// sent all of it again with another next hop.
+    BmpTap {
+        ident: usize,
+        tap: Option<SentTap>,
+        all: bool,
+    },
+    /// BMP: the dump of a station's session asks for up to `max`
+    /// prefixes that follow `after` of the table as member `ident` holds
+    /// it: every path but its own.
+    BmpDump {
+        ident: usize,
+        after: Option<Ipv4Net>,
+        max: usize,
+        answer: SentAnswer,
+    },
 }
 
 /// Handle main keeps on each [`UpdateGroup`](super::update_group::UpdateGroup)
@@ -123,6 +142,9 @@ pub enum GroupEgressDeltaV4 {
 pub struct GroupEgressTask {
     /// `attach` / `detach` (and, later, the reduce) push deltas here.
     delta_tx: UnboundedSender<GroupEgressDeltaV4>,
+    /// BMP: the routes each member is sent, counted by the task while
+    /// the instance reports to a target.
+    pub sent: Arc<SentCount>,
     // Held only for its abort-on-drop teardown; the task is driven entirely by
     // the channel, so the handle is never read after spawn.
     #[allow(dead_code)]
@@ -148,10 +170,25 @@ impl GroupEgressTask {
                 "BGP egress group task: spawned (group {id:?})"
             );
         }
+        let (bmp, sent) = SentReport::new();
         let task = Task::spawn(async move {
-            let mut engine = Engine::default();
-            while let Some(delta) = delta_rx.recv().await {
-                engine.handle(delta);
+            let mut engine = Engine {
+                bmp,
+                ..Default::default()
+            };
+            // What BMP is to be told goes out when the instance's queue
+            // has room, beside the deltas and never ahead of one that
+            // is there.
+            loop {
+                let tx = engine.bmp.wants();
+                tokio::select! {
+                    biased;
+                    delta = delta_rx.recv() => match delta {
+                        Some(delta) => engine.handle(delta),
+                        None => break,
+                    },
+                    permit = bmp_egress::permit(tx) => engine.bmp_send(permit),
+                }
             }
             if trace {
                 tracing::info!(
@@ -161,7 +198,11 @@ impl GroupEgressTask {
                 );
             }
         });
-        GroupEgressTask { delta_tx, task }
+        GroupEgressTask {
+            delta_tx,
+            sent,
+            task,
+        }
     }
 
     /// Push a delta to the task. A send failure means the task has already
@@ -211,6 +252,8 @@ struct Engine {
     add_path: bool,
     adj_out: AdjRibTable<Out>,
     attr_store: BgpAttrStore,
+    /// BMP: what the table changed, and the dumps' questions.
+    bmp: SentReport,
 }
 
 impl Engine {
@@ -222,12 +265,35 @@ impl Engine {
                 add_path,
             } => {
                 self.add_path = add_path;
-                self.members.insert(ident, *ctx);
+                let joined = self.members.insert(ident, *ctx).is_none();
+                self.bmp_taps();
+                // A member that joins holds the table from here on: a
+                // station that follows it is told all of it.
+                if joined {
+                    self.bmp.log.tell_all(ident);
+                }
             }
             GroupEgressDeltaV4::Resend { ident } => self.resend_to(ident),
             GroupEgressDeltaV4::RemoveMember { ident } => {
                 self.members.remove(&ident);
+                self.bmp.log.forget(ident);
+                self.bmp_taps();
             }
+            GroupEgressDeltaV4::BmpTap { ident, tap, all } => {
+                if let Some(member) = self.members.get_mut(&ident) {
+                    member.bmp_sent = tap;
+                    self.bmp_taps();
+                    if all {
+                        self.bmp.log.tell_all(ident);
+                    }
+                }
+            }
+            GroupEgressDeltaV4::BmpDump {
+                ident,
+                after,
+                max,
+                answer,
+            } => self.bmp.ask(ident, after, max, answer),
             GroupEgressDeltaV4::Advertise { prefix, rib } => self.advertise(prefix, rib),
             GroupEgressDeltaV4::RecordAdjOut { prefix, rib } => self.record_adj_out(prefix, rib),
             GroupEgressDeltaV4::Withdraw { prefix, id } => self.withdraw(prefix, id),
@@ -303,7 +369,9 @@ impl Engine {
         };
         let arc = self.attr_store.intern(decision.attr);
         rib.attr = arc.clone();
+        let was = self.bmp.log.before(&self.adj_out, &prefix);
         let prev = self.adj_out.record_out(prefix, rib, self.add_path);
+        self.bmp.log.after(&self.adj_out, prefix, was);
         // The source member is skipped below (split-horizon), but it holds
         // the previous best, another source's path we sent it: withdraw
         // that from it, as the per-peer path does (review finding #22). An
@@ -388,7 +456,9 @@ impl Engine {
     /// twin.
     fn record_adj_out(&mut self, prefix: Ipv4Net, mut rib: BgpRib) {
         rib.attr = self.attr_store.intern((*rib.attr).clone());
+        let was = self.bmp.log.before(&self.adj_out, &prefix);
         self.adj_out.add(prefix, rib);
+        self.bmp.log.after(&self.adj_out, prefix, was);
     }
 
     /// Drop a path from `adj_out` and, if it had been advertised, fan one
@@ -403,11 +473,13 @@ impl Engine {
     /// have no source and named the first neighbor's index, which kept that
     /// neighbor on every route they withdrew (review finding #22).
     fn withdraw(&mut self, prefix: Ipv4Net, id: u32) {
+        let was = self.bmp.log.before(&self.adj_out, &prefix);
         let removed: Vec<BgpRib> = if id == 0 {
             self.adj_out.0.remove(&prefix).unwrap_or_default()
         } else {
             self.adj_out.remove(prefix, id).into_iter().collect()
         };
+        self.bmp.log.after(&self.adj_out, prefix, was);
         let Some(first) = removed.first().map(|r| r.ident) else {
             return;
         };
@@ -415,6 +487,29 @@ impl Engine {
         if let Some(bytes) = self.withdraw_update(prefix, id) {
             self.fan(&[bytes], skip);
         }
+    }
+
+    /// BMP: a member's tap changed, or may have.
+    fn bmp_taps(&mut self) {
+        let taps = self
+            .members
+            .iter()
+            .map(|(ident, ctx)| (*ident, ctx.bmp_sent.as_ref()));
+        self.bmp.taps(taps, &self.adj_out, self.add_path);
+    }
+
+    /// BMP: send the next thing to say, in the room `permit` holds.
+    fn bmp_send(&mut self, permit: Option<mpsc::OwnedPermit<super::inst::Message>>) {
+        let members: Vec<(usize, u32)> = self
+            .members
+            .iter()
+            .filter_map(|(ident, ctx)| {
+                let tap = ctx.bmp_sent.as_ref().filter(|tap| tap.follow.shown)?;
+                Some((*ident, tap.follow.epoch))
+            })
+            .collect();
+        self.bmp
+            .send(permit, &self.adj_out, self.add_path, &members);
     }
 
     /// One withdraw of `prefix` (path `id`), encoded.
@@ -805,5 +900,157 @@ mod tests {
         assert_eq!(pfx_snt(5), 2);
         assert_eq!(pfx_snt(7), 3);
         assert_eq!(pfx_snt(9), 4);
+    }
+
+    /// BMP: the tap of a member, reported under the Peer Up `epoch`, on
+    /// the queue `tx`.
+    fn tap(
+        epoch: u32,
+        tx: &mpsc::Sender<super::super::inst::Message>,
+    ) -> Option<super::super::bmp::egress::SentTap> {
+        Some(super::super::bmp::egress::SentTap {
+            follow: super::super::bmp::egress::SentFollow { epoch, shown: true },
+            tx: tx.clone(),
+        })
+    }
+
+    /// BMP: what the engine says next, as `ident prefix next-hop` per
+    /// path (`gone` for a withdrawal), or `chunk ident: prefixes`.
+    async fn said(
+        engine: &mut Engine,
+        tx: &mpsc::Sender<super::super::inst::Message>,
+        rx: &mut mpsc::Receiver<super::super::inst::Message>,
+    ) -> Vec<String> {
+        use super::super::bmp::egress::SentNote;
+        assert!(engine.bmp.wants().is_some(), "something to say");
+        let permit = tx.clone().reserve_owned().await.ok();
+        engine.bmp_send(permit);
+        let Ok(super::super::inst::Message::BmpSent(note)) = rx.try_recv() else {
+            panic!("nothing said");
+        };
+        match note {
+            SentNote::Changes(changes) => changes
+                .into_iter()
+                .map(|change| {
+                    let what = match change.row {
+                        Some(row) => match row.attr.nexthop {
+                            Some(BgpNexthop::Ipv4(nh)) => nh.to_string(),
+                            _ => "?".to_string(),
+                        },
+                        None => "gone".to_string(),
+                    };
+                    format!("{}@{} {} {what}", change.ident, change.epoch, change.prefix)
+                })
+                .collect(),
+            SentNote::Chunk { asked, chunk } => {
+                let chunk = chunk.expect("an answer");
+                let prefixes: Vec<String> = chunk.rows.iter().map(|(p, _)| p.to_string()).collect();
+                vec![format!("chunk {}: {}", asked.ident, prefixes.join(" "))]
+            }
+        }
+    }
+
+    /// BMP: each member is told what the group's table holds for it —
+    /// every path but its own — and a member that joins is told all of
+    /// it. A dump's question is answered before what changed after it.
+    #[tokio::test]
+    async fn bmp_each_member_is_told_what_it_holds() {
+        use super::super::bmp::egress::{SentAnswer, SentAsked};
+        let (tx, mut rx) = mpsc::channel(16);
+        let mut engine = Engine::default();
+        // Members that are sent the next hop as it is, which tells the
+        // paths apart here.
+        let join = |engine: &mut Engine, ident: usize, bmp_sent| {
+            let (packets, rx) = mpsc::unbounded_channel();
+            let mut ctx = SyncCtx::for_test();
+            ctx.packet_tx = Some(packets);
+            ctx.unicast_next_hop_unchanged = true;
+            ctx.bmp_sent = bmp_sent;
+            engine.handle(GroupEgressDeltaV4::AddMember {
+                ident,
+                ctx: Box::new(ctx),
+                add_path: false,
+            });
+            rx
+        };
+        let _one = join(&mut engine, 1, None);
+        let _two = join(&mut engine, 2, None);
+        // Not followed yet: nothing is noted.
+        advertise(&mut engine, "10.1.0.0/16", 1);
+        assert!(engine.bmp.wants().is_none());
+
+        for (ident, epoch) in [(1, 11), (2, 12)] {
+            engine.handle(GroupEgressDeltaV4::BmpTap {
+                ident,
+                tap: tap(epoch, &tx),
+                all: false,
+            });
+        }
+        advertise(&mut engine, "10.2.0.0/16", 2);
+        assert_eq!(
+            said(&mut engine, &tx, &mut rx).await,
+            ["1@11 10.2.0.0/16 192.0.2.1"],
+            "member 2 is not sent its own path"
+        );
+        assert!(engine.bmp.wants().is_none());
+
+        // A member that joins is told the table.
+        let _three = join(&mut engine, 3, tap(13, &tx));
+        assert_eq!(
+            said(&mut engine, &tx, &mut rx).await,
+            ["3@13 10.1.0.0/16 192.0.2.1", "3@13 10.2.0.0/16 192.0.2.1"]
+        );
+
+        // A dump asks; then a route changes. The answer goes first.
+        let asked = SentAsked {
+            target: 1,
+            session: 1,
+            ident: 1,
+        };
+        let answer = SentAnswer::new(asked, tx.clone());
+        engine.handle(GroupEgressDeltaV4::BmpDump {
+            ident: 1,
+            after: None,
+            max: 10,
+            answer,
+        });
+        engine.handle(GroupEgressDeltaV4::Advertise {
+            prefix: "10.1.0.0/16".parse().unwrap(),
+            rib: rib(1, "192.0.2.7"),
+        });
+        assert_eq!(
+            said(&mut engine, &tx, &mut rx).await,
+            ["chunk 1: 10.2.0.0/16"],
+            "member 1 holds no path of its own"
+        );
+        assert_eq!(
+            said(&mut engine, &tx, &mut rx).await,
+            ["2@12 10.1.0.0/16 192.0.2.7", "3@13 10.1.0.0/16 192.0.2.7"]
+        );
+
+        // A member that leaves is told nothing more, and a dump's
+        // question the engine drops unanswered says so.
+        engine.handle(GroupEgressDeltaV4::RemoveMember { ident: 3 });
+        advertise(&mut engine, "10.3.0.0/16", 1);
+        assert_eq!(
+            said(&mut engine, &tx, &mut rx).await,
+            ["2@12 10.3.0.0/16 192.0.2.1"]
+        );
+        engine.handle(GroupEgressDeltaV4::BmpDump {
+            ident: 2,
+            after: None,
+            max: 10,
+            answer: SentAnswer::new(asked, tx.clone()),
+        });
+        drop(engine);
+        let note = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            note,
+            Some(super::super::inst::Message::BmpSent(
+                super::super::bmp::egress::SentNote::Chunk { chunk: None, .. }
+            ))
+        ));
     }
 }

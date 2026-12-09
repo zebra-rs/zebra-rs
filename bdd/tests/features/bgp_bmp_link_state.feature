@@ -21,6 +21,14 @@ Feature: BGP Monitoring Protocol — BGP Link-State (RFC 7854, RFC 9069, RFC 955
   RIB. They have no next hop — a station is sent `0.0.0.0` — and an AS
   path with nothing in it.
 
+  `adj-rib-out-post` under `link-state` shows a station what each
+  neighbor is sent of the family (RFC 8671), as it does for the unicast
+  families (the feature bgp_bmp_adj_rib_out), under the neighbor's
+  per-peer header with the O flag: the objects the router originates,
+  as they go out — with the next hop the neighbor is told, which is the
+  router's identifier, and the router's AS in the path. The station
+  keeps them in a table `<neighbor>/out/link-state`.
+
   The station is tests/scripts/bmp_collector.py on h1, as in @bgp_bmp. It
   writes a line per message to /tmp/bgp_bmp_link_state.log, where a
   message about Link-State has `family=link-state`, each object as its
@@ -124,18 +132,34 @@ Feature: BGP Monitoring Protocol — BGP Link-State (RFC 7854, RFC 9069, RFC 955
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/link-state route=[link][isis-l2][0000.0000.0002][0000.0000.0001] ls_attr=1095:00000a as_path=empty next_hop=0.0.0.0"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/link-state route=[prefix4][isis-l2][0000.0000.0003][192.168.72.0/30] ls_attr=1155:0000000a as_path=65072 next_hop=10.72.0.3"
     And command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should not contain "type=error"
-    And show command "show bgp bmp" in namespace "ls1" should eventually contain "Monitoring: link-state adj-rib-in-pre, link-state adj-rib-in-post, link-state loc-rib"
+    # What ls3 is sent (RFC 8671): the six objects ls1 originates, with
+    # ls1's AS in the path and ls1's identifier as the next hop — which
+    # the Loc-RIB does not have for them. Nothing ls3 sent goes back to
+    # it. ls3 holds what the station is told.
+    And show command "show bgp link-state" in namespace "ls3" should eventually contain "Node proto=IsisL2 [router-id 0000.0000.0001]   from 192.168.50.1"
+    And show command "show bgp link-state" in namespace "ls3" should eventually contain "path: origin i, as-path 65071, med 0, next-hop 10.71.0.1"
+    And command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.4 peer_type=0 as=65072 bgp_id=10.72.0.3 time=zero view=out family=link-state announce=[link][isis-l2][0000.0000.0001][0000.0000.0002] ls_attr=1095:00000a as_path=65071 next_hop=10.71.0.1"
+    And command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should eventually contain "peer=192.168.50.4 peer_type=0 as=65072 bgp_id=10.72.0.3 time=zero view=out eor=link-state"
+    And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out/link-state routes=6 eor=link-state prefixes=[node][isis-l2][0000.0000.0001],[node][isis-l2][0000.0000.0002],[link][isis-l2][0000.0000.0001][0000.0000.0002],[link][isis-l2][0000.0000.0002][0000.0000.0001],[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0002][192.168.71.0/30]"
+    And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out/link-state route=[node][isis-l2][0000.0000.0002] ls_attr=none as_path=65071 next_hop=10.71.0.1"
+    And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out/link-state route=[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30] ls_attr=1155:0000000a as_path=65071 next_hop=10.71.0.1"
+    And show command "show bgp bmp" in namespace "ls1" should eventually contain "Monitoring: link-state adj-rib-in-pre, link-state adj-rib-in-post, link-state loc-rib, link-state adj-rib-out-post"
     And show command "show bgp bmp" in namespace "ls1" should eventually contain "Adj-RIB-In: initial dump complete, 12 routes"
+    And show command "show bgp bmp" in namespace "ls1" should eventually contain "Adj-RIB-Out: initial dump complete, 6 routes"
     And show command "show bgp bmp" in namespace "ls1" should eventually contain "Loc-RIB: initial dump complete, 12 routes"
     # The Statistics Reports count the objects.
     And command "cat /tmp/bgp_bmp_link_state.log.stats" in namespace "h1" should eventually contain "conn=1 report=loc_rib loc_rib=12 loc_rib_16388/71=12"
     And command "cat /tmp/bgp_bmp_link_state.log.stats" in namespace "h1" should eventually contain "adj_rib_in=6 adj_rib_in_1/1=0 adj_rib_in_16388/71=6"
+    # And what ls3 is sent (RFC 8671 §6.2): per family (17), and in all
+    # (15).
+    And command "cat /tmp/bgp_bmp_link_state.log.stats" in namespace "h1" should eventually contain "adj_rib_out_post=6 adj_rib_out_post_1/1=0 adj_rib_out_post_16388/71=6"
 
   # The metric of ls1's own link changes. The link and the prefix of it
   # are the same objects, and their BGP-LS Attributes are others: each
-  # is told again — in the Loc-RIB, the one place it is. The other end's
-  # are as they were. Nothing of ls1's own is ever said of a neighbor.
-  Scenario: An object the router originates that changes is told again, in the Loc-RIB alone
+  # is told again — in the Loc-RIB, and in what ls3 is sent, which ls1
+  # sends them to again. The other end's are as they were. Nothing of
+  # ls1's own is ever said in what a neighbor sent.
+  Scenario: An object the router originates that changes is told again, in the Loc-RIB and in what the neighbor is sent
     Given the test topology exists
     When I apply command "set router isis interface ls1-ls2 metric 20" in namespace "ls1"
     Then command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=0.0.0.0 peer_type=3 as=65071 bgp_id=10.71.0.1 time=set family=link-state announce=[link][isis-l2][0000.0000.0001][0000.0000.0002] ls_attr=1095:000014 as_path=empty next_hop=0.0.0.0"
@@ -143,7 +167,12 @@ Feature: BGP Monitoring Protocol — BGP Link-State (RFC 7854, RFC 9069, RFC 955
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/link-state route=[link][isis-l2][0000.0000.0001][0000.0000.0002] ls_attr=1095:000014 as_path=empty next_hop=0.0.0.0"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/link-state route=[link][isis-l2][0000.0000.0002][0000.0000.0001] ls_attr=1095:00000a as_path=empty next_hop=0.0.0.0"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/link-state routes=12 eor=link-state prefixes=[node][isis-l2][0000.0000.0001],[node][isis-l2][0000.0000.0002],[node][isis-l2][0000.0000.0003],[node][isis-l2][0000.0000.0004],[link][isis-l2][0000.0000.0001][0000.0000.0002],[link][isis-l2][0000.0000.0002][0000.0000.0001],[link][isis-l2][0000.0000.0003][0000.0000.0004],[link][isis-l2][0000.0000.0004][0000.0000.0003],[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0002][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0003][192.168.72.0/30],[prefix4][isis-l2][0000.0000.0004][192.168.72.0/30]"
-    And command "grep view= /tmp/bgp_bmp_link_state.log" in namespace "h1" should not contain "[0000.0000.0001]"
+    And show command "show bgp link-state" in namespace "ls3" should eventually contain "attr: igp-metric 20"
+    And command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should eventually contain "bgp_id=10.72.0.3 time=set view=out family=link-state announce=[link][isis-l2][0000.0000.0001][0000.0000.0002] ls_attr=1095:000014 as_path=65071 next_hop=10.71.0.1"
+    And command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should eventually contain "bgp_id=10.72.0.3 time=set view=out family=link-state announce=[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30] ls_attr=1155:00000014 as_path=65071 next_hop=10.71.0.1"
+    And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out/link-state route=[link][isis-l2][0000.0000.0001][0000.0000.0002] ls_attr=1095:000014 as_path=65071 next_hop=10.71.0.1"
+    And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out/link-state routes=6 eor=link-state prefixes=[node][isis-l2][0000.0000.0001],[node][isis-l2][0000.0000.0002],[link][isis-l2][0000.0000.0001][0000.0000.0002],[link][isis-l2][0000.0000.0002][0000.0000.0001],[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0002][192.168.71.0/30]"
+    And command "grep view=p /tmp/bgp_bmp_link_state.log" in namespace "h1" should not contain "[0000.0000.0001]"
     And command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should not contain "type=error"
 
   # ls3 changes the metric of its link. ls1 is sent the link and its
@@ -219,6 +248,8 @@ Feature: BGP Monitoring Protocol — BGP Link-State (RFC 7854, RFC 9069, RFC 955
     Then BGP session in "ls1" to "192.168.50.4" should eventually be "Established"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/pre/link-state routes=6 eor=none prefixes=[node][isis-l2][0000.0000.0003],[node][isis-l2][0000.0000.0004],[link][isis-l2][0000.0000.0003][0000.0000.0004],[link][isis-l2][0000.0000.0004][0000.0000.0003],[prefix4][isis-l2][0000.0000.0003][192.168.72.0/30],[prefix4][isis-l2][0000.0000.0004][192.168.72.0/30]"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/post/link-state routes=6 eor=none prefixes=[node][isis-l2][0000.0000.0003],[node][isis-l2][0000.0000.0004],[link][isis-l2][0000.0000.0003][0000.0000.0004],[link][isis-l2][0000.0000.0004][0000.0000.0003],[prefix4][isis-l2][0000.0000.0003][192.168.72.0/30],[prefix4][isis-l2][0000.0000.0004][192.168.72.0/30]"
+    # What ls3 is sent anew is told as changes too.
+    And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out/link-state routes=6 eor=none prefixes=[node][isis-l2][0000.0000.0001],[node][isis-l2][0000.0000.0002],[link][isis-l2][0000.0000.0001][0000.0000.0002],[link][isis-l2][0000.0000.0002][0000.0000.0001],[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0002][192.168.71.0/30]"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/link-state routes=12 eor=link-state prefixes=[node][isis-l2][0000.0000.0001],[node][isis-l2][0000.0000.0002],[node][isis-l2][0000.0000.0003],[node][isis-l2][0000.0000.0004],[link][isis-l2][0000.0000.0001][0000.0000.0002],[link][isis-l2][0000.0000.0002][0000.0000.0001],[link][isis-l2][0000.0000.0003][0000.0000.0004],[link][isis-l2][0000.0000.0004][0000.0000.0003],[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0002][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0003][192.168.72.0/30],[prefix4][isis-l2][0000.0000.0004][192.168.72.0/30]"
     And command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should not contain "type=error"
 
@@ -234,8 +265,11 @@ Feature: BGP Monitoring Protocol — BGP Link-State (RFC 7854, RFC 9069, RFC 955
     And command "cat /tmp/bgp_bmp_link_state.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=0.0.0.0 peer_type=3 as=65071 bgp_id=10.71.0.1 time=zero family=link-state announce=[link][isis-l2][0000.0000.0001][0000.0000.0002] ls_attr=1095:000014 as_path=empty next_hop=0.0.0.0"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.4/pre/link-state routes=6 eor=link-state prefixes=[node][isis-l2][0000.0000.0003],[node][isis-l2][0000.0000.0004],[link][isis-l2][0000.0000.0003][0000.0000.0004],[link][isis-l2][0000.0000.0004][0000.0000.0003],[prefix4][isis-l2][0000.0000.0003][192.168.72.0/30],[prefix4][isis-l2][0000.0000.0004][192.168.72.0/30]"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.4/post/link-state routes=6 eor=link-state prefixes=[node][isis-l2][0000.0000.0003],[node][isis-l2][0000.0000.0004],[link][isis-l2][0000.0000.0003][0000.0000.0004],[link][isis-l2][0000.0000.0004][0000.0000.0003],[prefix4][isis-l2][0000.0000.0003][192.168.72.0/30],[prefix4][isis-l2][0000.0000.0004][192.168.72.0/30]"
+    And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.4/out/link-state routes=6 eor=link-state prefixes=[node][isis-l2][0000.0000.0001],[node][isis-l2][0000.0000.0002],[link][isis-l2][0000.0000.0001][0000.0000.0002],[link][isis-l2][0000.0000.0002][0000.0000.0001],[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0002][192.168.71.0/30]"
+    And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.4/out/link-state route=[link][isis-l2][0000.0000.0001][0000.0000.0002] ls_attr=1095:000014 as_path=65071 next_hop=10.71.0.1"
     And command "cat /tmp/bgp_bmp_link_state.log.rib" in namespace "h1" should eventually contain "conn=2 table=loc_rib/link-state routes=12 eor=link-state prefixes=[node][isis-l2][0000.0000.0001],[node][isis-l2][0000.0000.0002],[node][isis-l2][0000.0000.0003],[node][isis-l2][0000.0000.0004],[link][isis-l2][0000.0000.0001][0000.0000.0002],[link][isis-l2][0000.0000.0002][0000.0000.0001],[link][isis-l2][0000.0000.0003][0000.0000.0004],[link][isis-l2][0000.0000.0004][0000.0000.0003],[prefix4][isis-l2][0000.0000.0001][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0002][192.168.71.0/30],[prefix4][isis-l2][0000.0000.0003][192.168.72.0/30],[prefix4][isis-l2][0000.0000.0004][192.168.72.0/30]"
     And show command "show bgp bmp" in namespace "ls1" should eventually contain "Adj-RIB-In: initial dump complete, 12 routes"
+    And show command "show bgp bmp" in namespace "ls1" should eventually contain "Adj-RIB-Out: initial dump complete, 6 routes"
     And show command "show bgp bmp" in namespace "ls1" should eventually contain "Loc-RIB: initial dump complete, 12 routes"
 
   # A station cannot be told that a RIB it was promised is no longer

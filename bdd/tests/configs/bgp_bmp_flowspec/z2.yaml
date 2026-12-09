@@ -1,0 +1,17 @@
+# z2 (AS 65002) is the neighbor z1 sends flow specifications on to. It
+# originates none.
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.50.5
+    hostname: z2
+    neighbor:
+    - remote-address: 192.168.50.1
+      afi-safi:
+      - name: flowspec-ipv4
+        enabled: true
+      - name: flowspec-ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65001

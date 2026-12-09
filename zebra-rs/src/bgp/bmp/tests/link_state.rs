@@ -31,6 +31,7 @@ const LS: BmpFamily = BmpFamily::LinkState;
 const PRE: BmpView = BmpView::PrePolicy;
 const POST: BmpView = BmpView::PostPolicy;
 const LOC: BmpView = BmpView::LocRib;
+const OUT: BmpView = BmpView::OutPost;
 
 /// The TLV of the BGP-LS Attribute that says a node's name (RFC 9552
 /// §5.3.1.3), and the one that says a link's IGP metric (§5.3.2.4).
@@ -743,6 +744,66 @@ fn the_loc_rib_counts_link_state() {
             },
         ]
     );
+}
+
+/// RFC 8671: what a neighbor is sent of BGP Link-State. The row keeps
+/// the next hop the object goes out with among its attributes
+/// (`bgpls_send_reach`), beside the BGP-LS Attribute.
+#[tokio::test]
+async fn what_a_neighbor_is_sent_of_link_state_is_dumped_and_followed() {
+    let station = Station::new().await;
+    let mut router = Router::new();
+    router.add(
+        "c1",
+        super::adj_rib_in::showing(station.port(), &[(LS, OUT)]),
+    );
+    router.sent_neighbor(2, PeerFamilies::default().with(LS, Some(false)));
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out.bgp_ls.add(node(9), row_via(2, "65001", "10.0.0.1"));
+    adj_out.bgp_ls.add(
+        link(9, 8),
+        saying(row_via(2, "65001", "10.0.0.1"), IGP_METRIC, &[10]),
+    );
+    router.sent_upkeep();
+
+    let mut conn = opened(&mut router, &station, &[65002]).await;
+    router.dump("c1").await;
+    let said = read(&mut conn, 3).await;
+    assert_eq!(
+        said[0],
+        "65002/out +Node proto=IsisL2 [router-id 0000.0000.0009] via 10.0.0.1 path=65001"
+    );
+    assert!(said[1].starts_with("65002/out +Link "), "{}", said[1]);
+    assert!(
+        said[1].ends_with(&format!("via 10.0.0.1 path=65001 ls={IGP_METRIC}:0a")),
+        "{}",
+        said[1]
+    );
+    assert_eq!(said[2], "65002/out eor link-state");
+
+    // The link's metric changes; the same node again says nothing; then
+    // the node is withdrawn.
+    let adj_out = &mut router.sent_to(2).adj_out;
+    adj_out.bgp_ls.add(
+        link(9, 8),
+        saying(row_via(2, "65001", "10.0.0.1"), IGP_METRIC, &[20]),
+    );
+    adj_out.bgp_ls.add(node(9), row_via(2, "65001", "10.0.0.1"));
+    router.sent_upkeep();
+    let said = read(&mut conn, 1).await;
+    assert!(
+        said[0].ends_with(&format!("path=65001 ls={IGP_METRIC}:14")),
+        "{}",
+        said[0]
+    );
+    router.sent_to(2).adj_out.bgp_ls.remove(node(9), 0);
+    router.sent_upkeep();
+    assert_eq!(
+        read(&mut conn, 1).await,
+        ["65002/out -Node proto=IsisL2 [router-id 0000.0000.0009]"]
+    );
+    let peer = router.peers.get_by_idx(2).unwrap();
+    assert_eq!(super::super::adj_rib_out::routes(peer, LS, false), 1);
 }
 
 mod instance {

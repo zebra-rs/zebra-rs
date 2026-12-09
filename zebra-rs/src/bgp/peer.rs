@@ -1429,6 +1429,11 @@ pub struct Peer {
     /// task is spawned/torn down here but idle; routing the egress
     /// through it comes later.
     pub pet: Option<super::peer_egress::PeerEgressTask>,
+    /// BMP: how this session is reported, for the egress task that holds
+    /// its IPv4 unicast Adj-RIB-Out — it rides in every egress snapshot
+    /// ([`Self::sync_ctx`]). `None` between sessions, and while the
+    /// instance reports to no target.
+    pub bmp_sent: Option<super::bmp::egress::SentFollow>,
     /// The RFC 8950 extended next-hop toward this peer as of the last
     /// refresh (`refresh_enhe_next_hop`: at session-up and on every address
     /// event for its interface). Carried in `sync_ctx` to the gate-on
@@ -1670,6 +1675,7 @@ impl Peer {
             sync_v4: None,
             dump_v4_req: None,
             pet: None,
+            bmp_sent: None,
             enhe_next_hop: super::route::EnheNextHop::Off,
             egress_depth: Arc::new(AtomicUsize::new(0)),
             opt: ParseOption::default(),
@@ -2212,7 +2218,17 @@ impl Peer {
             attach_unknown_attr: self.config.attach_unknown_attr.clone(),
             as_sets_withdraw,
             enhe: self.enhe_next_hop,
+            bmp_sent: self.sent_tap(),
         }
+    }
+
+    /// BMP: how this session is reported, with the queue of the
+    /// instance's task, as an egress task is given it.
+    pub fn sent_tap(&self) -> Option<super::bmp::egress::SentTap> {
+        self.bmp_sent.map(|follow| super::bmp::egress::SentTap {
+            follow,
+            tx: self.tx.clone(),
+        })
     }
 
     /// Recompute [`Self::enhe_next_hop`] from our interface addresses;
@@ -2726,6 +2742,8 @@ pub fn fsm(
             // A2 ⑥: drop the per-peer egress task (abort-on-drop) so it
             // doesn't outlive the session.
             peer.pet = None;
+            // Nor is what BMP said of the session kept for the next.
+            peer.bmp_sent = None;
         }
     }
 

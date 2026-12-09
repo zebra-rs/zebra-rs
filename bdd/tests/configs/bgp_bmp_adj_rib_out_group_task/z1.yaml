@@ -1,0 +1,49 @@
+# Started with ZEBRA_BGP_EGRESS_GROUP_TASK=1: what the neighbors are sent
+# of IPv4 unicast is kept by one task per update group. z2 and z3 are in
+# one group — the same egress, the remote AS is not part of it — whose
+# table holds every route, and each member is sent all of it but its own
+# (split horizon, applied when a route goes out).
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    hostname: z1
+    # `sharding` says in the log that the group's task is spawned.
+    tracing:
+      bmp: null
+      sharding: null
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.50.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 192.168.50.4
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65003
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.1.0/24
+    bmp:
+      target:
+      # The monitoring station on h1 asks for what every neighbor is
+      # sent, and a Statistics Report every two seconds.
+      - name: c1
+        address: 192.168.50.3
+        port: 5000
+        min-retry: 1
+        max-retry: 2
+        stats-interval: 2
+        afi-safi:
+        - name: ipv4
+          adj-rib-out-post: null

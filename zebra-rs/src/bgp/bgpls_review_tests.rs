@@ -132,6 +132,14 @@ fn bgpls_review_oversized_replacement_withdraws_then_small_restores() {
         Some(MpReachAttr::LinkState { .. })
     ));
     assert!(peer.adj_out.bgp_ls.0.contains_key(&nlri));
+    // The UPDATE has the next hop in MP_REACH_NLRI and none among its
+    // attributes; the row of the Adj-RIB-Out keeps it, as the record of
+    // what the neighbor was sent (a BMP station is told it from there).
+    assert!(decoded.bgp_attr.is_none_or(|attr| attr.nexthop.is_none()));
+    assert_eq!(
+        peer.adj_out.bgp_ls.0[&nlri][0].attr.nexthop,
+        Some(BgpNexthop::Ipv4(peer.router_id))
+    );
 
     let mut large = small.clone();
     let mut ls = BgpLsAttr::new();

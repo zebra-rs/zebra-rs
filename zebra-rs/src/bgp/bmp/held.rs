@@ -160,6 +160,10 @@ impl<K: Ord + Clone> Journal<K> {
 pub struct Held<'a> {
     pub local_rib: &'a LocalRib,
     pub peers: &'a PeerMap,
+    /// The update groups, whose egress tasks may hold IPv4 unicast
+    /// Adj-RIBs-Out ([`super::egress`]). `None` where they are not
+    /// looked at.
+    pub update_groups: Option<&'a crate::bgp::update_group::UpdateGroupMap>,
 }
 
 impl<'a> Held<'a> {

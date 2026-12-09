@@ -53,7 +53,6 @@ use bgp_packet::{BgpAttr, EvpnPrefix, MupPrefix, RouteDistinguisher};
 use crate::bgp::adj_rib::{AdjRibTable, In};
 use crate::bgp::route::{BgpRib, same_candidate, same_evpn_candidate, same_mup_candidate};
 
-use super::adj_rib_out;
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
 use super::event::{self, BmpNlri, PeerFamilies};
 use super::evpn;
@@ -447,19 +446,14 @@ impl AdjInDump {
 
     /// The dump of the Adj-RIBs-Out of a session opened under `config`
     /// while `peers` were Established: for each, the families the session
-    /// is shown as sent, that the neighbor's session carries, and that
-    /// are reported from here ([`adj_rib_out`]). `None` when there is
-    /// nothing to walk.
+    /// is shown as sent, and that the neighbor's session carries. `None`
+    /// when there is nothing to walk.
     pub fn sent(
         config: &BmpTargetConfig,
         peers: impl Iterator<Item = (usize, DumpPeer)>,
     ) -> Option<Self> {
         let peers: BTreeMap<usize, DumpPeer> = peers.collect();
-        let shown: Vec<BmpFamily> = config
-            .families(BmpView::OutPost)
-            .into_iter()
-            .filter(|family| adj_rib_out::reported(*family) && adj_rib_out::held_here(*family))
-            .collect();
+        let shown: Vec<BmpFamily> = config.families(BmpView::OutPost);
         let mut steps = VecDeque::new();
         for (ident, peer) in &peers {
             for family in &shown {

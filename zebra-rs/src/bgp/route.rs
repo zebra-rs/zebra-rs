@@ -288,6 +288,10 @@ pub struct SyncCtx {
     /// enhe_next_hop`): the gate-on egress engines encode with it, and hold
     /// a route back while it is `Missing` (review finding #29).
     pub enhe: EnheNextHop,
+    /// BMP: how the peer's session is reported, and where to — for an
+    /// egress engine that holds its IPv4 unicast Adj-RIB-Out
+    /// (`Peer::bmp_sent`). `None`: nothing is said of it.
+    pub bmp_sent: Option<super::bmp::egress::SentTap>,
 }
 
 /// The RFC 8950 extended next-hop for IPv4 unicast toward one peer: an
@@ -439,6 +443,7 @@ impl SyncCtx {
             attach_unknown_attr: None,
             as_sets_withdraw: true,
             enhe: EnheNextHop::Off,
+            bmp_sent: None,
         }
     }
 }
@@ -6977,8 +6982,7 @@ impl BatchAfi for V6Batch {
                 let add_path = peer.opt.is_add_path_send(afi, safi);
                 peer.adj_out
                     .v6vpn
-                    .entry(rd)
-                    .or_default()
+                    .table(rd)
                     .record_out(prefix, rib, add_path);
             }
             let vpnv6_nlri = Vpnv6Nlri {
@@ -7098,11 +7102,7 @@ impl BatchAfi for V6Batch {
             // could never be withdrawn by it (review follow-up on #8).
             let mut adj = rib.clone();
             adj.attr = attr.clone();
-            peer.adj_out
-                .v6vpn
-                .entry(rd)
-                .or_default()
-                .record_out(prefix, adj, true);
+            peer.adj_out.v6vpn.table(rd).record_out(prefix, adj, true);
             let vpnv6_nlri = Vpnv6Nlri {
                 label: vpnv6_service_label(rib, &attr),
                 rd,
@@ -8647,8 +8647,7 @@ fn route_soft_out_peer_table_v6vpn(
         adj.attr = attr.clone();
         peer.adj_out
             .v6vpn
-            .entry(rd)
-            .or_default()
+            .table(rd)
             .record_out(*prefix, adj, add_path);
         newly_advertised.insert((*prefix, nlri.id));
         peer.send_vpnv6(Vpnv6Nlri { label, rd, nlri }, attr, true);
@@ -13039,6 +13038,20 @@ fn mup_adj_out_entry(rib: &BgpRib, attr: &Arc<BgpAttr>) -> BgpRib {
     adj
 }
 
+/// The attributes the Adj-RIB-Out row of a MUP route keeps: the ones
+/// that are sent, `attr`, and with them the next hop the route goes out
+/// with. The UPDATE has that in MP_REACH_NLRI and none among its
+/// attributes, so the row would not say it otherwise — and the row is
+/// the record of what the neighbor was sent.
+fn mup_adj_out_attr(attr: &BgpAttr, nhop: IpAddr) -> BgpAttr {
+    let mut held = attr.clone();
+    held.nexthop = Some(match nhop {
+        IpAddr::V4(addr) => BgpNexthop::Ipv4(addr),
+        IpAddr::V6(addr) => BgpNexthop::Ipv6(addr),
+    });
+    held
+}
+
 /// Advertise one selected MUP path to a single peer: apply egress
 /// transforms, record the Adj-RIB-Out entry, and emit the UPDATE.
 fn mup_advertise_one(
@@ -13058,9 +13071,10 @@ fn mup_advertise_one(
     // No per-AFI MUP outbound route-policy binding exists yet, so the
     // egress passes through unfiltered (parity with EVPN when no Output
     // policy is configured).
+    let held = bgp.attr_store.intern(mup_adj_out_attr(&attrs, nhop));
     let attr = bgp.attr_store.intern(attrs);
     peer.adj_out
-        .add_mup(rd, prefix.clone(), mup_adj_out_entry(rib, &attr));
+        .add_mup(rd, prefix.clone(), mup_adj_out_entry(rib, &held));
     mup_send_one(peer, prefix.afi(), route, &attr, nhop);
     true
 }
@@ -13283,9 +13297,10 @@ pub fn route_sync_mup(peer: &mut Peer, bgp: &mut BgpTop) {
         let Some((route, attrs, nhop)) = route_update_mup(peer, rd, &prefix, &rib, bgp) else {
             continue;
         };
+        let held = bgp.attr_store.intern(mup_adj_out_attr(&attrs, nhop));
         let attr = bgp.attr_store.intern(attrs);
         peer.adj_out
-            .add_mup(rd, prefix.clone(), mup_adj_out_entry(&rib, &attr));
+            .add_mup(rd, prefix.clone(), mup_adj_out_entry(&rib, &held));
         mup_send_one(peer, afi, route, &attr, nhop);
     }
     // RFC 4724 / RFC 7606 §3 EoR: empty MP_UNREACH per negotiated MUP AFI.
@@ -14240,6 +14255,13 @@ fn bgpls_send_reach(peer: &mut Peer, nhop: IpAddr, nlri: &BgpLsNlri, mut attr: B
             if let Some(ref tx) = peer.packet_tx {
                 let _ = tx.send(bytes);
             }
+            // The row keeps the next hop the object went out with in
+            // its attributes: MP_REACH_NLRI has it on the wire, and the
+            // row is the record of what the neighbor was sent.
+            attr.nexthop = Some(match nhop {
+                IpAddr::V4(addr) => BgpNexthop::Ipv4(addr),
+                IpAddr::V6(addr) => BgpNexthop::Ipv6(addr),
+            });
             let rib = BgpRib::new(
                 peer.ident,
                 peer.router_id,
@@ -16234,8 +16256,8 @@ fn route_clean_sweep(
         adj_in.v6lu.0.clear();
     }
     let peer = peers.get_mut_by_idx(peer_id).expect("peer must exist");
-    peer.adj_out.v4lu.0.clear();
-    peer.adj_out.v6lu.0.clear();
+    peer.adj_out.v4lu.clear();
+    peer.adj_out.v6lu.clear();
 
     // Flowspec v4 / v6 (SAFI 133). Withdraw each rule the peer gave
     // us — `route_flowspec_withdraw` removes adj-in + Loc-RIB entry
@@ -16257,8 +16279,8 @@ fn route_clean_sweep(
     let peer = peers.get_mut_by_idx(peer_id).expect("peer must exist");
     peer.adj_in.flowspec_v4.0.clear();
     peer.adj_in.flowspec_v6.0.clear();
-    peer.adj_out.flowspec_v4.0.clear();
-    peer.adj_out.flowspec_v6.0.clear();
+    peer.adj_out.flowspec_v4.clear();
+    peer.adj_out.flowspec_v6.clear();
 
     // BGP Link-State (SAFI 71). Withdraw each NLRI the peer gave us
     // from the bgp_ls Loc-RIB, then drop the Adj-RIB tables.
@@ -16271,7 +16293,7 @@ fn route_clean_sweep(
     }
     let peer = peers.get_mut_by_idx(peer_id).expect("peer must exist");
     peer.adj_in.bgp_ls.0.clear();
-    peer.adj_out.bgp_ls.0.clear();
+    peer.adj_out.bgp_ls.clear();
 
     // SR Policy (SAFI 73). The candidate paths live in the headend
     // database keyed by <color, endpoint, discriminator> with the
@@ -16599,16 +16621,41 @@ pub fn stale_route_withdraw(
 /// passes through unchanged. Mirrors the Labeled-Unicast rule in
 /// [`route_update_labelv4`].
 fn vpnv4_service_label(peer: &Peer, rib: &BgpRib) -> Label {
-    // `next-hop-unchanged` keeps the received label with the received
-    // next-hop: the label was allocated by (and only means anything to)
-    // the next-hop router, so rewriting one without the other would
-    // black-hole. Locally-originated rows are exempt — the originator's
-    // own local label belongs with its own address.
-    let unchanged = !rib.is_originated() && peer.next_hop_unchanged(Afi::Ip, Safi::MplsVpn);
-    let rewrites_nh = (peer.is_ebgp() && !unchanged) || peer.next_hop_self(Afi::Ip, Safi::MplsVpn);
-    match (rewrites_nh, rib.local_label) {
-        (true, Some(l)) => Label::new(l, 0, true),
-        _ => rib.label.unwrap_or_default(),
+    Vpnv4LabelRule::of(peer).label(rib)
+}
+
+/// What of a neighbor [`vpnv4_service_label`] goes by: read once, it
+/// gives the label of every VPNv4 row the neighbor is sent — also to
+/// what reports the neighbor's Adj-RIB-Out, whose rows keep the label
+/// the route was learned with.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Vpnv4LabelRule {
+    ebgp: bool,
+    next_hop_unchanged: bool,
+    next_hop_self: bool,
+}
+
+impl Vpnv4LabelRule {
+    pub(crate) fn of(peer: &Peer) -> Self {
+        Vpnv4LabelRule {
+            ebgp: peer.is_ebgp(),
+            next_hop_unchanged: peer.next_hop_unchanged(Afi::Ip, Safi::MplsVpn),
+            next_hop_self: peer.next_hop_self(Afi::Ip, Safi::MplsVpn),
+        }
+    }
+
+    pub(crate) fn label(self, rib: &BgpRib) -> Label {
+        // `next-hop-unchanged` keeps the received label with the received
+        // next-hop: the label was allocated by (and only means anything to)
+        // the next-hop router, so rewriting one without the other would
+        // black-hole. Locally-originated rows are exempt — the originator's
+        // own local label belongs with its own address.
+        let unchanged = !rib.is_originated() && self.next_hop_unchanged;
+        let rewrites_nh = (self.ebgp && !unchanged) || self.next_hop_self;
+        match (rewrites_nh, rib.local_label) {
+            (true, Some(l)) => Label::new(l, 0, true),
+            _ => rib.label.unwrap_or_default(),
+        }
     }
 }
 
@@ -16622,7 +16669,7 @@ fn vpnv4_service_label(peer: &Peer, rib: &BgpRib) -> Label {
 /// label must then travel with it (review follow-up). A row whose next-hop
 /// we rewrite always carries a transit label — the builder withholds it
 /// otherwise. Originated rows advertise their own VRF label.
-fn vpnv6_service_label(rib: &BgpRib, attrs: &BgpAttr) -> Label {
+pub(crate) fn vpnv6_service_label(rib: &BgpRib, attrs: &BgpAttr) -> Label {
     let received = match &rib.nexthop {
         Some(VpnNexthop::V6(v6nh)) => Some(v6nh.nhop),
         _ => None,
@@ -19600,8 +19647,7 @@ fn vpnv6_dump(peer: &mut Peer, bgp: &mut BgpTop, missing_only: bool) {
             let arc_attr = rib.attr.clone();
             peer.adj_out
                 .v6vpn
-                .entry(rd)
-                .or_default()
+                .table(rd)
                 .record_out(prefix, rib, add_path);
             let vpnv6_nlri = Vpnv6Nlri { label, rd, nlri };
             peer.send_vpnv6(vpnv6_nlri, arc_attr, false);
@@ -30114,6 +30160,29 @@ mod tests {
         assert!(super::mup_withdraw_route(&mut adj_out, rd, &prefix).is_none());
     }
 
+    /// The Adj-RIB-Out row of a MUP route says the next hop the route
+    /// went out with: the attributes that are sent have none (it is in
+    /// MP_REACH_NLRI), and the row is the record of what was sent.
+    #[test]
+    fn mup_adj_out_row_keeps_the_outgoing_next_hop() {
+        let sent = BgpAttr {
+            origin: Some(bgp_packet::Origin::Incomplete),
+            ..Default::default()
+        };
+        assert!(sent.nexthop.is_none());
+        let held = super::mup_adj_out_attr(&sent, "192.0.2.1".parse().unwrap());
+        assert_eq!(
+            held.nexthop,
+            Some(BgpNexthop::Ipv4("192.0.2.1".parse().unwrap()))
+        );
+        assert_eq!(held.origin, sent.origin, "the rest is as it is sent");
+        let held = super::mup_adj_out_attr(&sent, "2001:db8::1".parse().unwrap());
+        assert_eq!(
+            held.nexthop,
+            Some(BgpNexthop::Ipv6("2001:db8::1".parse().unwrap()))
+        );
+    }
+
     #[test]
     fn smet_advertisable_group_filters_link_local() {
         let adv = |s: &str| super::smet_advertisable_group(IpAddr::from_str(s).unwrap());
@@ -36576,6 +36645,7 @@ mod as_sets_withdraw_tests {
             attach_unknown_attr: None,
             as_sets_withdraw: true,
             enhe: crate::bgp::route::EnheNextHop::Off,
+            bmp_sent: None,
         };
         let rib = BgpRib::new(
             2,
@@ -36636,6 +36706,7 @@ mod as_sets_withdraw_tests {
             attach_unknown_attr: None,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
+            bmp_sent: None,
         };
 
         // A VPNv4 row learned from an iBGP RR client: the originating PE
@@ -36729,6 +36800,7 @@ mod as_sets_withdraw_tests {
             attach_unknown_attr: None,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
+            bmp_sent: None,
         };
         // A plain v4-unicast row learned from eBGP (so the iBGP→iBGP
         // suppression doesn't apply), received next-hop 3.3.3.3.
@@ -36800,6 +36872,7 @@ mod as_sets_withdraw_tests {
             attach_unknown_attr: None,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
+            bmp_sent: None,
         };
         let recv = Ipv4Addr::new(3, 3, 3, 3);
         let mut attr = attr_with_path("65001");

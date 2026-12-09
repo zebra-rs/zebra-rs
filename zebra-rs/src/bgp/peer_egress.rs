@@ -25,6 +25,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use crate::context::task::Task;
 
 use super::adj_rib::{AdjRibTable, Out};
+use super::bmp::egress::{self as bmp_egress, SentAnswer, SentCount, SentReport, SentTap};
 use super::route::{BgpRib, SyncCtx};
 use super::store::BgpAttrStore;
 
@@ -133,6 +134,18 @@ pub enum EgressDeltaV4 {
     CountAdjOut {
         reply: tokio::sync::oneshot::Sender<usize>,
     },
+    /// BMP: how the peer's session is reported now
+    /// ([`bmp_egress::SentFollow`]); with `all`, the station is to be
+    /// told all the peer holds — its session has just begun, or it is
+    /// sent all of it again with another next hop.
+    BmpTap { tap: Option<SentTap>, all: bool },
+    /// BMP: the dump of a station's session asks for up to `max`
+    /// prefixes of the Adj-RIB-Out that follow `after`.
+    BmpDump {
+        after: Option<Ipv4Net>,
+        max: usize,
+        answer: SentAnswer,
+    },
 }
 
 /// Handle main keeps for a peer's egress task: the delta channel plus the
@@ -142,6 +155,9 @@ pub enum EgressDeltaV4 {
 pub struct PeerEgressTask {
     /// Main forwards v4 egress deltas here (the reduce / withdraw paths).
     pub delta_tx: UnboundedSender<EgressDeltaV4>,
+    /// BMP: the routes the peer is sent, counted by the task while the
+    /// instance reports to a target.
+    pub sent: Arc<SentCount>,
     // Held only for its abort-on-drop teardown; the task is driven entirely
     // by the channel, so the handle is never read after spawn.
     #[allow(dead_code)]
@@ -159,18 +175,36 @@ impl PeerEgressTask {
     /// Exits when `delta_tx` is dropped at teardown.
     pub fn spawn(ctx: SyncCtx, add_path: bool) -> Self {
         let (delta_tx, mut delta_rx) = mpsc::unbounded_channel::<EgressDeltaV4>();
+        let (bmp, sent) = SentReport::new();
         let task = Task::spawn(async move {
             let mut engine = Engine {
                 ctx,
                 add_path,
                 adj_out: AdjRibTable::new(),
                 attr_store: BgpAttrStore::new(),
+                bmp,
             };
-            while let Some(delta) = delta_rx.recv().await {
-                engine.handle(delta);
+            engine.bmp_taps();
+            // What BMP is to be told goes out when the instance's queue
+            // has room, beside the deltas and never ahead of one that
+            // is there.
+            loop {
+                let tx = engine.bmp.wants();
+                tokio::select! {
+                    biased;
+                    delta = delta_rx.recv() => match delta {
+                        Some(delta) => engine.handle(delta),
+                        None => break,
+                    },
+                    permit = bmp_egress::permit(tx) => engine.bmp_send(permit),
+                }
             }
         });
-        PeerEgressTask { delta_tx, task }
+        PeerEgressTask {
+            delta_tx,
+            sent,
+            task,
+        }
     }
 }
 
@@ -183,6 +217,8 @@ struct Engine {
     add_path: bool,
     adj_out: AdjRibTable<Out>,
     attr_store: BgpAttrStore,
+    /// BMP: what the table changed, and the dumps' questions.
+    bmp: SentReport,
 }
 
 impl Engine {
@@ -194,6 +230,17 @@ impl Engine {
             EgressDeltaV4::Refresh { ctx, add_path } => {
                 self.ctx = *ctx;
                 self.add_path = add_path;
+                self.bmp_taps();
+            }
+            EgressDeltaV4::BmpTap { tap, all } => {
+                self.ctx.bmp_sent = tap;
+                self.bmp_taps();
+                if all {
+                    self.bmp.log.tell_all(self.ctx.ident);
+                }
+            }
+            EgressDeltaV4::BmpDump { after, max, answer } => {
+                self.bmp.ask(self.ctx.ident, after, max, answer);
             }
             EgressDeltaV4::Resend => self.resend(),
             EgressDeltaV4::DumpAdjOut { reply } => {
@@ -237,7 +284,9 @@ impl Engine {
         // Record in adj_out and dedup against the prior interned attr
         // (pointer identity) exactly as the cursor / event-driven path does:
         // a re-advertise of the same attr records but does not re-send.
+        let was = self.bmp.log.before(&self.adj_out, &prefix);
         let prev = self.adj_out.record_out(prefix, rib, self.add_path);
+        self.bmp.log.after(&self.adj_out, prefix, was);
         let already_sent = prev.is_some_and(|p| Arc::ptr_eq(&p.attr, &arc));
         // Toward an extended-next-hop peer, its next-hop on the interface —
         // or nothing while it has none: the route is recorded and goes out
@@ -280,7 +329,9 @@ impl Engine {
     /// (interned there too) stays pointer-consistent.
     fn record_adj_out(&mut self, prefix: Ipv4Net, mut rib: BgpRib) {
         rib.attr = self.attr_store.intern((*rib.attr).clone());
+        let was = self.bmp.log.before(&self.adj_out, &prefix);
         self.adj_out.add(prefix, rib);
+        self.bmp.log.after(&self.adj_out, prefix, was);
     }
 
     /// Drop `prefix`'s advertised path(s) from `adj_out` and, if it had
@@ -291,11 +342,35 @@ impl Engine {
     /// miss. Non-AddPath has one entry per prefix; the wire withdraw carries
     /// `id` (0 for non-AddPath). Per-path AddPath withdraw is a follow-on.
     fn withdraw(&mut self, prefix: Ipv4Net, id: u32) {
-        if self.adj_out.0.remove(&prefix).is_some() {
+        let was = self.bmp.log.before(&self.adj_out, &prefix);
+        let removed = self.adj_out.0.remove(&prefix).is_some();
+        self.bmp.log.after(&self.adj_out, prefix, was);
+        if removed {
             let mut update = UpdatePacket::with_max_packet_size(self.ctx.max_packet_size());
             update.ipv4_withdraw.push(Ipv4Nlri { id, prefix });
             self.ctx.send_update(update);
         }
+    }
+
+    /// BMP: the peer's tap changed, or may have.
+    fn bmp_taps(&mut self) {
+        let tap = (self.ctx.ident, self.ctx.bmp_sent.as_ref());
+        self.bmp
+            .taps(std::iter::once(tap), &self.adj_out, self.add_path);
+    }
+
+    /// BMP: send the next thing to say, in the room `permit` holds.
+    fn bmp_send(&mut self, permit: Option<mpsc::OwnedPermit<super::inst::Message>>) {
+        let members: Vec<(usize, u32)> = self
+            .ctx
+            .bmp_sent
+            .as_ref()
+            .filter(|tap| tap.follow.shown)
+            .map(|tap| (self.ctx.ident, tap.follow.epoch))
+            .into_iter()
+            .collect();
+        self.bmp
+            .send(permit, &self.adj_out, self.add_path, &members);
     }
 }
 
@@ -351,6 +426,7 @@ mod tests {
             add_path: false,
             adj_out: AdjRibTable::new(),
             attr_store: BgpAttrStore::new(),
+            bmp: SentReport::default(),
         };
         let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
 
@@ -400,6 +476,7 @@ mod tests {
             add_path: false,
             adj_out: AdjRibTable::new(),
             attr_store: BgpAttrStore::new(),
+            bmp: SentReport::default(),
         };
         let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
         let mut invalid = rib(5, "192.0.2.1");
@@ -432,6 +509,7 @@ mod tests {
             add_path: false,
             adj_out: AdjRibTable::new(),
             attr_store: BgpAttrStore::new(),
+            bmp: SentReport::default(),
         };
         let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
 
@@ -459,6 +537,7 @@ mod tests {
             add_path: false,
             adj_out: AdjRibTable::new(),
             attr_store: BgpAttrStore::new(),
+            bmp: SentReport::default(),
         };
         let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
 
@@ -489,6 +568,7 @@ mod tests {
             add_path: false,
             adj_out: AdjRibTable::new(),
             attr_store: BgpAttrStore::new(),
+            bmp: SentReport::default(),
         };
         let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
 
@@ -523,6 +603,7 @@ mod tests {
             add_path: false,
             adj_out: AdjRibTable::new(),
             attr_store: BgpAttrStore::new(),
+            bmp: SentReport::default(),
         };
 
         // Refresh to a new snapshot whose writer is a different channel.
@@ -554,6 +635,7 @@ mod tests {
             add_path: false,
             adj_out: AdjRibTable::new(),
             attr_store: BgpAttrStore::new(),
+            bmp: SentReport::default(),
         };
         let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
         engine.advertise(prefix, rib(5, "192.0.2.1"));
