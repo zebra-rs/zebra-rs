@@ -1,0 +1,57 @@
+vrf:
+- name: vrf-cust
+  ipv6:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+interface:
+- if-name: lo
+  ipv6:
+    address: 2001:db8::4/128
+- if-name: peb-pe1
+  ipv6:
+    address: 2001:db8:0:14::4/64
+- if-name: peb-ce2
+  vrf: vrf-cust
+  ipv6:
+    address: 2001:db8:bc::1/64
+segment-routing:
+  locator:
+  - name: LOC4
+    prefix: fcbb:bbbb:4::/48
+    behavior: usid
+router:
+  static:
+    vrf:
+    - name: vrf-cust
+      ipv6:
+        route:
+        - prefix: 2001:db8:c2::1/128
+          nexthop:
+          - address: 2001:db8:bc::2
+  isis:
+    net: 49.0000.0000.0000.0004.00
+    hostname: peb
+    is-type: level-1-2
+    segment-routing:
+      srv6:
+        locator: LOC4
+    egress-protection:
+      protect:
+      - protected-locator: fcbb:bbbb:3::/48
+        # Quoted: a bare-"::"-terminated IPv6 scalar trips the YAML
+        # scanner (reads the trailing ":" as a mapping indicator).
+        mirror-sid: "fcbb:bbbb:4:1::"
+        via-vrf: vrf-cust
+        dataplane: srv6
+    interface:
+    - if-name: lo
+      ipv6:
+        enabled: true
+    - if-name: peb-pe1
+      network-type: point-to-point
+      metric: 1
+      ipv6:
+        enabled: true

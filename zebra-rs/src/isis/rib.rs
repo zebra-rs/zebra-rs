@@ -1848,11 +1848,24 @@ fn apply_mirror_sid_backups(
 /// up; the retained backup is promoted by best-path only once it is gone.
 const RETAIN_DISTANCE: u8 = 250;
 
-/// Per-locator node-protection retention state (see
+/// A level's backup for a protected locator: an H.Encaps to the Mirror
+/// SID, by the nexthop the level has toward the protector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainBackup {
+    pub mirror_sid: Ipv6Addr,
+    pub addr: Ipv6Addr,
+    pub ifindex: u32,
+}
+
+/// Per-locator node-protection retention state of one level (see
 /// [`reconcile_retained_locators`]).
 pub struct RetainEntry {
-    /// Whether the seg6 backup is currently in the FIB. Cleared once the
-    /// hold-down withdraws it; re-set when the egress returns.
+    /// The backup this level has for the locator.
+    pub backup: RetainBackup,
+    /// Whether this level wants its backup in the RIB. Cleared once the
+    /// hold-down gives it up; re-set when the egress returns. The RIB
+    /// has one backup for a locator, the one [`retain_backup_in_use`]
+    /// names of the two levels'.
     pub installed: bool,
     /// Armed hold-down timer — `Some` while the egress is down and the
     /// hold-down is counting; dropped (cancelled) on recovery. `None` when
@@ -1868,13 +1881,11 @@ pub struct RetainEntry {
 fn install_retain_backup(
     rib_client: &crate::rib::client::RibClient,
     loc: Ipv6Net,
-    mirror_sid: Ipv6Addr,
-    addr: Ipv6Addr,
-    ifindex: u32,
+    backup: RetainBackup,
 ) {
-    let mut nhop = rib::NexthopUni::new(IpAddr::V6(addr), 0, vec![]);
-    nhop.ifindex_origin = (ifindex != 0).then_some(ifindex);
-    nhop.segs = vec![mirror_sid];
+    let mut nhop = rib::NexthopUni::new(IpAddr::V6(backup.addr), 0, vec![]);
+    nhop.ifindex_origin = (backup.ifindex != 0).then_some(backup.ifindex);
+    nhop.segs = vec![backup.mirror_sid];
     nhop.encap_type = Some(EncapType::HEncap);
     nhop.valid = true;
     let mut entry = rib::entry::RibEntry::new(RibType::Static);
@@ -1892,6 +1903,43 @@ fn withdraw_retain_backup(rib_client: &crate::rib::client::RibClient, loc: Ipv6N
         prefix: loc,
         rib: entry,
     });
+}
+
+/// The backup in use for `loc`, of those the two levels want in the RIB.
+/// Both levels can have one: a protector at both levels advertises its
+/// Mirror SID in both. Level 1's first, as a level-1 route is used before
+/// a level-2 route.
+fn retain_backup_in_use(
+    retained: &Levels<BTreeMap<Ipv6Net, RetainEntry>>,
+    loc: &Ipv6Net,
+) -> Option<RetainBackup> {
+    [&retained.l1, &retained.l2].into_iter().find_map(|level| {
+        level
+            .get(loc)
+            .filter(|entry| entry.installed)
+            .map(|entry| entry.backup)
+    })
+}
+
+/// Send the RIB what a change in one level's state changes in the backup
+/// in use for `loc`: `was` before the change, `now` after it.
+///
+/// The RIB has one backup for a locator. Each level installed and
+/// withdrew its own before: a level that no longer wanted a backup took
+/// away the one the other level still counted as installed.
+fn publish_retain_backup(
+    rib_client: &crate::rib::client::RibClient,
+    loc: Ipv6Net,
+    was: Option<RetainBackup>,
+    now: Option<RetainBackup>,
+) {
+    if was == now {
+        return;
+    }
+    match now {
+        Some(backup) => install_retain_backup(rib_client, loc, backup),
+        None => withdraw_retain_backup(rib_client, loc),
+    }
 }
 
 /// Arm a one-shot hold-down timer that fires `EgressRetentionExpire` for
@@ -1949,8 +1997,7 @@ fn reconcile_retained_locators(
     let hold_secs = top.config.egress_protection_holddown.unwrap_or(0) as u64;
 
     // Desired backups: protected locators whose protector is reachable.
-    // locator -> (mirror_sid, nexthop addr, ifindex).
-    let mut desired: BTreeMap<Ipv6Net, (Ipv6Addr, Ipv6Addr, u32)> = BTreeMap::new();
+    let mut desired: BTreeMap<Ipv6Net, RetainBackup> = BTreeMap::new();
     for entry in super::egress_protection::collect_received_mirror_sids(top.lsdb.get(&level)) {
         if my_locator.is_some_and(|my| my.contains(&entry.protected_locator)) {
             continue; // our own locator.
@@ -1958,64 +2005,88 @@ fn reconcile_retained_locators(
         let Some((addr, ifindex)) = nexthop_toward_protector(rib_v6, entry.mirror_sid) else {
             continue; // protector unreachable — can't back it up.
         };
-        desired.insert(entry.protected_locator, (entry.mirror_sid, addr, ifindex));
+        desired.insert(
+            entry.protected_locator,
+            RetainBackup {
+                mirror_sid: entry.mirror_sid,
+                addr,
+                ifindex,
+            },
+        );
     }
 
-    // `&RibClient` and the message sender are `Copy`/clonable out, so the
-    // `retained` mutable borrow below does not conflict with using them.
-    let rib_client = top.rib_client;
-    let tx = top.tx.clone();
-    let retained = top.retained_locators.get_mut(&level);
+    reconcile_retained(
+        top.rib_client,
+        top.tx,
+        top.retained_locators,
+        level,
+        &desired,
+        hold_secs,
+        |loc| rib_v6.get(loc).is_some(),
+    );
+}
 
-    // Withdraw backups no longer desired (protector gone / unprotected).
-    let stale: Vec<Ipv6Net> = retained
-        .keys()
-        .filter(|k| !desired.contains_key(k))
+/// Bring `level`'s retention state to `desired`, the backups the level
+/// wants now, and send the RIB what that changes in the backup in use for
+/// each locator. `egress_up` says whether the level's SPF result has the
+/// locator.
+fn reconcile_retained(
+    rib_client: &crate::rib::client::RibClient,
+    tx: &super::inst::MsgSender,
+    retained: &mut Levels<BTreeMap<Ipv6Net, RetainEntry>>,
+    level: Level,
+    desired: &BTreeMap<Ipv6Net, RetainBackup>,
+    hold_secs: u64,
+    egress_up: impl Fn(&Ipv6Net) -> bool,
+) {
+    let locators: BTreeSet<Ipv6Net> = (retained.get(&level).keys())
+        .chain(desired.keys())
         .copied()
         .collect();
-    for loc in stale {
-        if let Some(e) = retained.remove(&loc)
-            && e.installed
-        {
-            withdraw_retain_backup(rib_client, loc);
-        }
-    }
-
-    // Drive each desired backup's state machine off the egress's presence
-    // in the SPF result and the hold-down.
-    for (loc, (mirror_sid, addr, ifindex)) in desired {
-        let egress_up = rib_v6.get(&loc).is_some();
-        match retained.get_mut(&loc) {
+    for loc in locators {
+        let was = retain_backup_in_use(retained, &loc);
+        let of_level = retained.get_mut(&level);
+        match desired.get(&loc) {
+            // No longer desired at this level: the protector is gone
+            // from it, or the locator is unprotected.
             None => {
-                install_retain_backup(rib_client, loc, mirror_sid, addr, ifindex);
-                // First-seen while already down arms the hold-down at once.
-                let holddown = (!egress_up && hold_secs > 0)
-                    .then(|| arm_holddown_timer(&tx, level, loc, hold_secs));
-                retained.insert(
-                    loc,
-                    RetainEntry {
-                        installed: true,
-                        holddown,
-                    },
-                );
+                of_level.remove(&loc);
             }
-            Some(e) => {
-                if egress_up {
-                    // Up (or recovered): cancel any hold-down; re-install if
-                    // a prior hold-down had withdrawn it.
-                    e.holddown = None;
-                    if !e.installed {
-                        install_retain_backup(rib_client, loc, mirror_sid, addr, ifindex);
+            // Drive the backup's state machine off the egress's presence
+            // in the SPF result and the hold-down.
+            Some(&backup) => {
+                let up = egress_up(&loc);
+                if let Some(e) = of_level.get_mut(&loc) {
+                    // The nexthop toward the protector can have changed.
+                    e.backup = backup;
+                    if up {
+                        // Up (or recovered): cancel any hold-down; wanted
+                        // again if a prior hold-down had given it up.
+                        e.holddown = None;
                         e.installed = true;
+                    } else if e.installed && e.holddown.is_none() && hold_secs > 0 {
+                        // Egress just went down and the backup is live:
+                        // start the hold-down. (Already-armed / expired /
+                        // hold-down-disabled entries are left as-is.)
+                        e.holddown = Some(arm_holddown_timer(tx, level, loc, hold_secs));
                     }
-                } else if e.installed && e.holddown.is_none() && hold_secs > 0 {
-                    // Egress just went down and the backup is live: start
-                    // the hold-down. (Already-armed / expired / hold-down-
-                    // disabled entries are left as-is.)
-                    e.holddown = Some(arm_holddown_timer(&tx, level, loc, hold_secs));
+                } else {
+                    // First-seen while already down arms the hold-down at
+                    // once.
+                    let holddown = (!up && hold_secs > 0)
+                        .then(|| arm_holddown_timer(tx, level, loc, hold_secs));
+                    of_level.insert(
+                        loc,
+                        RetainEntry {
+                            backup,
+                            installed: true,
+                            holddown,
+                        },
+                    );
                 }
             }
         }
+        publish_retain_backup(rib_client, loc, was, retain_backup_in_use(retained, &loc));
     }
 }
 
@@ -2025,10 +2096,9 @@ fn reconcile_retained_locators(
 /// egress (the reconcile already cancelled the timer) is a no-op.
 pub(super) fn egress_retention_expire(top: &mut IsisTop, level: Level, locator: Ipv6Net) {
     let egress_up = top.rib_v6.get(&level).get(&locator).is_some();
-    let rib_client = top.rib_client;
+    let was = retain_backup_in_use(top.retained_locators, &locator);
     if let Some(e) = top.retained_locators.get_mut(&level).get_mut(&locator) {
         if e.installed && e.holddown.is_some() && !egress_up {
-            withdraw_retain_backup(rib_client, locator);
             e.installed = false;
             tracing::info!(
                 "[egress-protect] hold-down expired for {} ({}) — withdrew retained Mirror SID backup",
@@ -2038,6 +2108,10 @@ pub(super) fn egress_retention_expire(top: &mut IsisTop, level: Level, locator: 
         }
         e.holddown = None;
     }
+    // The other level's backup stays, or takes over, while that level
+    // still wants one.
+    let now = retain_backup_in_use(top.retained_locators, &locator);
+    publish_retain_backup(top.rib_client, locator, was, now);
 }
 
 /// Recompute and push the node's Mirror SID egress-protection
@@ -4227,6 +4301,370 @@ mod metric_style_tests {
                 "{style}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod retained_backup_levels_tests {
+    //! The retained Mirror SID backup of a protected locator: one in the
+    //! RIB, of the two a router at both levels can want.
+    use std::collections::BTreeMap;
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+    use crate::rib::client::{ProtoId, RibClient, RibInbound};
+
+    /// The protected egress's locator.
+    fn loc() -> Ipv6Net {
+        "fcbb:bbbb:3::/48".parse().unwrap()
+    }
+
+    /// A backup to the protector's Mirror SID out of interface `ifindex`.
+    fn backup(ifindex: u32) -> RetainBackup {
+        RetainBackup {
+            mirror_sid: "fcbb:bbbb:4:1::".parse().unwrap(),
+            addr: format!("fe80::{ifindex}").parse().unwrap(),
+            ifindex,
+        }
+    }
+
+    /// The backup as the RIB is sent it: installed out of an interface,
+    /// or withdrawn.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Sent {
+        Installed(u32),
+        Withdrawn,
+    }
+    use Sent::*;
+
+    fn sent(rx: &mut mpsc::UnboundedReceiver<RibInbound>) -> Vec<Sent> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|envelope| match envelope.msg {
+                rib::Message::Ipv6Add { prefix, rib } if rib.rtype == RibType::Static => {
+                    assert_eq!(prefix, loc());
+                    assert_eq!(rib.distance, RETAIN_DISTANCE);
+                    match rib.nexthop {
+                        rib::Nexthop::Uni(uni) => Some(Installed(uni.ifindex_origin.unwrap())),
+                        other => panic!("a backup has one nexthop, got {other:?}"),
+                    }
+                }
+                rib::Message::Ipv6Del { prefix, rib } if rib.rtype == RibType::Static => {
+                    assert_eq!(prefix, loc());
+                    Some(Withdrawn)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The two levels' retention state, and what each step sends the RIB.
+    struct Plr {
+        client: RibClient,
+        rx: mpsc::UnboundedReceiver<RibInbound>,
+        tx: crate::isis::inst::MsgSender,
+        _expiries: mpsc::UnboundedReceiver<crate::isis::Message>,
+        retained: Levels<BTreeMap<Ipv6Net, RetainEntry>>,
+    }
+
+    impl Plr {
+        fn new() -> Self {
+            let (rib_tx, rx) = mpsc::unbounded_channel();
+            let (tx, _expiries) = mpsc::unbounded_channel();
+            Self {
+                client: RibClient::new(rib_tx, ProtoId::from_raw(1)),
+                rx,
+                tx,
+                _expiries,
+                retained: Levels::default(),
+            }
+        }
+
+        /// An SPF run of `level`: it wants `wanted` for the locator, its
+        /// result has the locator or not, and the hold-down is `hold`
+        /// seconds.
+        fn spf(
+            &mut self,
+            level: Level,
+            wanted: Option<RetainBackup>,
+            egress_up: bool,
+            hold: u64,
+        ) -> Vec<Sent> {
+            let desired: BTreeMap<Ipv6Net, RetainBackup> =
+                wanted.into_iter().map(|backup| (loc(), backup)).collect();
+            reconcile_retained(
+                &self.client,
+                &self.tx,
+                &mut self.retained,
+                level,
+                &desired,
+                hold,
+                |_| egress_up,
+            );
+            sent(&mut self.rx)
+        }
+
+        fn entry(&self, level: Level) -> Option<&RetainEntry> {
+            self.retained.get(&level).get(&loc())
+        }
+    }
+
+    /// One level, as a level-2-only router has it: installed when the
+    /// protector is reachable, withdrawn when it no longer is.
+    #[tokio::test]
+    async fn one_level_installs_its_backup_and_withdraws_it() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 0),
+            vec![Installed(2)]
+        );
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), true, 0), vec![]);
+        // The egress leaves the result, and no hold-down is configured:
+        // none is armed.
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), false, 0), vec![]);
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+        assert_eq!(plr.spf(Level::L2, None, false, 0), vec![Withdrawn]);
+        assert!(plr.entry(Level::L2).is_none());
+        assert_eq!(plr.spf(Level::L2, None, false, 0), vec![]);
+    }
+
+    /// The defect: the protector leaves level 1, level 1 no longer wants a
+    /// backup, and its withdrawal took away the one level 2 still counted
+    /// as installed. Level 2's is installed in its place.
+    #[tokio::test]
+    async fn a_level_that_no_longer_wants_a_backup_leaves_the_other_levels() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L1, Some(backup(1)), true, 0),
+            vec![Installed(1)]
+        );
+        // Level 1's is the one in use: level 2's changes nothing.
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), true, 0), vec![]);
+        assert_eq!(plr.spf(Level::L1, None, true, 0), vec![Installed(2)]);
+        assert!(plr.entry(Level::L1).is_none());
+        assert!(plr.entry(Level::L2).is_some_and(|entry| entry.installed));
+        // And level 1 takes over again when it has one again.
+        assert_eq!(
+            plr.spf(Level::L1, Some(backup(1)), true, 0),
+            vec![Installed(1)]
+        );
+        // Level 2 goes under it: nothing changes.
+        assert_eq!(plr.spf(Level::L2, None, true, 0), vec![]);
+        assert_eq!(plr.spf(Level::L1, None, true, 0), vec![Withdrawn]);
+    }
+
+    /// Both levels reach the protector by the same link: what the RIB has
+    /// does not change with the level it is from.
+    #[tokio::test]
+    async fn the_same_backup_at_both_levels_is_sent_once() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 0),
+            vec![Installed(2)]
+        );
+        assert_eq!(plr.spf(Level::L1, Some(backup(2)), true, 0), vec![]);
+        assert_eq!(plr.spf(Level::L1, None, true, 0), vec![]);
+        assert_eq!(plr.spf(Level::L2, None, true, 0), vec![Withdrawn]);
+    }
+
+    /// The nexthop toward the protector changes: the backup in the RIB
+    /// kept the old one for as long as the entry lived.
+    #[tokio::test]
+    async fn a_backup_whose_nexthop_changes_is_installed_again() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 0),
+            vec![Installed(2)]
+        );
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(3)), true, 0),
+            vec![Installed(3)]
+        );
+        // Not the one of a level whose backup is not in use.
+        assert_eq!(
+            plr.spf(Level::L1, Some(backup(1)), true, 0),
+            vec![Installed(1)]
+        );
+        assert_eq!(plr.spf(Level::L2, Some(backup(4)), true, 0), vec![]);
+        assert_eq!(plr.entry(Level::L2).map(|e| e.backup), Some(backup(4)));
+    }
+
+    /// The hold-down is armed when the egress leaves the level's result,
+    /// at once for a backup first seen with the egress down, and not at
+    /// all when it is not configured. The egress back cancels it.
+    #[tokio::test]
+    async fn the_hold_down_of_a_level_is_armed_and_cancelled_as_before() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 10),
+            vec![Installed(2)]
+        );
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), false, 10), vec![]);
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_some());
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), true, 10), vec![]);
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), false, 10),
+            vec![Installed(2)]
+        );
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_some());
+
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), false, 0),
+            vec![Installed(2)]
+        );
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+    }
+
+    /// A level whose hold-down gave its backup up wants it again when the
+    /// egress is back in its result.
+    #[tokio::test]
+    async fn an_egress_that_returns_makes_the_level_want_its_backup_again() {
+        let mut plr = Plr::new();
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 10),
+            vec![Installed(2)]
+        );
+        plr.retained.l2.get_mut(&loc()).unwrap().installed = false;
+        // Still down: it stays given up, and no second hold-down runs.
+        assert_eq!(plr.spf(Level::L2, Some(backup(2)), false, 10), vec![]);
+        assert!(!plr.entry(Level::L2).unwrap().installed);
+        assert!(plr.entry(Level::L2).unwrap().holddown.is_none());
+        assert_eq!(
+            plr.spf(Level::L2, Some(backup(2)), true, 10),
+            vec![Installed(2)]
+        );
+    }
+
+    /// The hold-down of one level runs out: that level gives its backup
+    /// up, and the RIB keeps the one the other level still wants. The
+    /// withdrawal took that one away.
+    #[tokio::test]
+    async fn a_hold_down_that_runs_out_leaves_the_other_levels_backup() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        for (level, ifindex) in [(Level::L1, 1), (Level::L2, 2)] {
+            let holddown = Some(arm_holddown_timer(&isis.tx, level, loc(), 100));
+            isis.retained_locators.get_mut(&level).insert(
+                loc(),
+                RetainEntry {
+                    backup: backup(ifindex),
+                    installed: true,
+                    holddown,
+                },
+            );
+        }
+
+        egress_retention_expire(&mut isis.top(), Level::L1, loc());
+        assert_eq!(sent(&mut rx), vec![Installed(2)]);
+        let l1 = isis.retained_locators.l1.get(&loc()).unwrap();
+        assert!(!l1.installed && l1.holddown.is_none());
+        assert!(isis.retained_locators.l2.get(&loc()).unwrap().installed);
+
+        // A hold-down that fires twice gives nothing up twice.
+        egress_retention_expire(&mut isis.top(), Level::L1, loc());
+        assert_eq!(sent(&mut rx), vec![]);
+
+        egress_retention_expire(&mut isis.top(), Level::L2, loc());
+        assert_eq!(sent(&mut rx), vec![Withdrawn]);
+    }
+
+    /// The egress came back before the hold-down fired: the reconcile
+    /// cancelled the timer, and an expiry that was already on its way
+    /// gives nothing up.
+    #[tokio::test]
+    async fn a_hold_down_cancelled_by_the_egress_gives_nothing_up() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        isis.retained_locators.l2.insert(
+            loc(),
+            RetainEntry {
+                backup: backup(2),
+                installed: true,
+                holddown: None,
+            },
+        );
+        egress_retention_expire(&mut isis.top(), Level::L2, loc());
+        assert_eq!(sent(&mut rx), vec![]);
+        assert!(isis.retained_locators.l2.get(&loc()).unwrap().installed);
+    }
+
+    /// The hold-down fires with the egress back in the level's result,
+    /// before an SPF run cancelled it: the level keeps its backup.
+    #[tokio::test]
+    async fn a_hold_down_that_fires_with_the_egress_back_gives_nothing_up() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        let nhop = SpfNexthop::<V6> {
+            ifindex: 1,
+            adjacency: true,
+            sys_id: None,
+            backup: None,
+        };
+        isis.rib_v6.l2.insert(
+            loc(),
+            SpfRoute::<V6> {
+                metric: 10,
+                external: false,
+                down: false,
+                nhops: BTreeMap::from([("fe80::1".parse().unwrap(), nhop)]),
+                sid: None,
+                prefix_sid: None,
+                no_php: false,
+                dest_vertex: None,
+                backup_as_primary: false,
+            },
+        );
+        let holddown = Some(arm_holddown_timer(&isis.tx, Level::L2, loc(), 100));
+        isis.retained_locators.l2.insert(
+            loc(),
+            RetainEntry {
+                backup: backup(2),
+                installed: true,
+                holddown,
+            },
+        );
+
+        egress_retention_expire(&mut isis.top(), Level::L2, loc());
+
+        assert_eq!(sent(&mut rx), vec![]);
+        let l2 = isis.retained_locators.l2.get(&loc()).unwrap();
+        assert!(l2.installed && l2.holddown.is_none());
+    }
+
+    /// `is-type level-2-only` on the router that protects: the level-1
+    /// SPF has no root, level 1 wants no backup any more, and the one
+    /// level 2 wants is in the RIB from then on.
+    #[tokio::test]
+    async fn a_level_that_goes_leaves_the_other_levels_backup() {
+        let mut isis = fresh_isis();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        isis.ctx.rib = RibClient::new(tx, ProtoId::from_raw(1));
+        for (level, ifindex) in [(Level::L1, 1), (Level::L2, 2)] {
+            isis.retained_locators.get_mut(&level).insert(
+                loc(),
+                RetainEntry {
+                    backup: backup(ifindex),
+                    installed: true,
+                    holddown: None,
+                },
+            );
+        }
+        isis.spf_result.l1 = Some(BTreeMap::from([(1, spf::Path::new(1))]));
+
+        isis.process_msg(crate::isis::Message::SpfCalc(Level::L1));
+
+        assert_eq!(sent(&mut rx), vec![Installed(2)]);
+        assert!(isis.retained_locators.l1.is_empty());
+        assert!(isis.retained_locators.l2.get(&loc()).unwrap().installed);
     }
 }
 
