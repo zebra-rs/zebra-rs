@@ -64,6 +64,10 @@ pub struct ExtCommunityValue {
     pub val: [u8; 6],
 }
 
+/// RFC 8097 §2 / IANA: the sub-type of the origin validation state in
+/// the Non-Transitive Opaque extended community registry.
+pub const ORIGIN_VALIDATION_STATE_SUBTYPE: u8 = 0x00;
+
 impl ExtCommunityValue {
     pub fn encode(&self, buf: &mut BytesMut) {
         buf.put_u8(self.high_type);
@@ -77,6 +81,31 @@ impl ExtCommunityValue {
     pub fn is_color(&self) -> bool {
         self.high_type == ExtCommunityType::TransOpaque as u8
             && self.low_type == ExtCommunitySubType::Color as u8
+    }
+
+    /// RFC 8097 §2: whether this is the origin validation state extended
+    /// community — Non-Transitive Opaque (0x43), sub-type 0x00.
+    pub fn is_origin_validation_state(&self) -> bool {
+        self.high_type == ExtCommunityType::NonTransOpaque as u8
+            && self.low_type == ORIGIN_VALIDATION_STATE_SUBTYPE
+    }
+
+    /// RFC 8097 §2: the validation state the community carries, its last
+    /// octet as it is (0 valid, 1 not-found, 2 invalid; the receiver
+    /// discards a greater one). The five reserved octets are ignored, as
+    /// the RFC asks. `None` for any other extended community.
+    pub fn as_origin_validation_state(&self) -> Option<u8> {
+        self.is_origin_validation_state().then_some(self.val[5])
+    }
+
+    /// RFC 8097 §2: the origin validation state extended community for
+    /// `state`, with the reserved octets zero.
+    pub fn origin_validation_state(state: u8) -> Self {
+        ExtCommunityValue {
+            high_type: ExtCommunityType::NonTransOpaque as u8,
+            low_type: ORIGIN_VALIDATION_STATE_SUBTYPE,
+            val: [0, 0, 0, 0, 0, state],
+        }
     }
 
     /// Decode the Color value if this entry is a Color extcomm.
@@ -1182,6 +1211,15 @@ impl fmt::Display for ExtCommunityValue {
                     self.val[0], self.val[1], self.val[2], self.val[3], self.val[4], self.val[5]
                 ),
             }
+        } else if let Some(state) = self.as_origin_validation_state() {
+            // RFC 8097 origin validation state: the RFC 6811 name of the
+            // state, or the number of one the RFC does not define.
+            match state {
+                0 => write!(f, "rpki-state:valid"),
+                1 => write!(f, "rpki-state:not-found"),
+                2 => write!(f, "rpki-state:invalid"),
+                n => write!(f, "rpki-state:{n}"),
+            }
         } else {
             let ip = Ipv4Addr::new(self.val[0], self.val[1], self.val[2], self.val[3]);
             let val = u16::from_be_bytes([self.val[4], self.val[5]]);
@@ -1305,6 +1343,46 @@ impl From<RouteDistinguisher> for ExtCommunityValue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RFC 8097 §2: type 0x43, sub-type 0x00, five reserved octets, the
+    /// state in the last one.
+    #[test]
+    fn origin_validation_state_layout_and_display() {
+        let ec = ExtCommunityValue::origin_validation_state(2);
+        let mut buf = BytesMut::new();
+        ec.encode(&mut buf);
+        assert_eq!(&buf[..], &[0x43, 0x00, 0, 0, 0, 0, 0, 0x02]);
+        assert_eq!(ec.as_origin_validation_state(), Some(2));
+        for (state, name) in [
+            (0, "rpki-state:valid"),
+            (1, "rpki-state:not-found"),
+            (2, "rpki-state:invalid"),
+            (7, "rpki-state:7"),
+        ] {
+            let ec = ExtCommunityValue::origin_validation_state(state);
+            assert_eq!(ec.to_string(), name);
+        }
+        // The reserved octets are ignored on receipt.
+        let reserved = ExtCommunityValue {
+            high_type: 0x43,
+            low_type: 0x00,
+            val: [1, 2, 3, 4, 5, 0],
+        };
+        assert_eq!(reserved.as_origin_validation_state(), Some(0));
+        // Neither the transitive opaque type nor another sub-type is it.
+        for (high_type, low_type) in [(0x03, 0x00), (0x43, 0x01), (0x40, 0x00)] {
+            let other = ExtCommunityValue {
+                high_type,
+                low_type,
+                val: [0, 0, 0, 0, 0, 1],
+            };
+            assert_eq!(
+                other.as_origin_validation_state(),
+                None,
+                "{high_type:#x}/{low_type:#x}"
+            );
+        }
+    }
 
     /// RFC 7606 §7.14: a payload that is empty or not a multiple of 8 is
     /// malformed — a trailing partial value must fail the parse instead of

@@ -15,6 +15,10 @@ pub enum ExtCommunityType {
     /// decode is deferred to a later phase; raw 8-byte value passes
     /// through the generic ExtCommunity path for now.
     Mup = 0x0c,
+    /// RFC 4360 §3.3 Non-Transitive Opaque. Sub-type 0x00 is the RFC 8097
+    /// origin validation state; see
+    /// `ExtCommunityValue::as_origin_validation_state`.
+    NonTransOpaque = 0x43,
 }
 
 #[derive(

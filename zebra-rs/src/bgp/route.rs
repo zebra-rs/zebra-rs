@@ -7854,12 +7854,17 @@ mod evpn_nexthop_wiring_tests {
         // Stand in for a policy's `set local-preference`, which lands on
         // the attribute after the egress transform has run.
         base.local_pref = Some(LocalPref::new(300));
+        // An RFC 8097 state community received from an iBGP neighbor.
+        base.ecom = Some(ExtCommunity::from([
+            ExtCommunityValue::origin_validation_state(2),
+        ]));
 
         let out = bgpls_out_attr(&mut peer, &base, 0).expect("no policy bound, so permitted");
         assert!(
             out.local_pref.is_none(),
             "LOCAL_PREF must not reach an external peer"
         );
+        assert!(out.ecom.is_none(), "nor the RFC 8097 state community");
         assert!(
             out.aspath.is_some(),
             "AS_PATH is still mandatory on the same UPDATE"
@@ -14335,6 +14340,8 @@ fn bgpls_out_attr(peer: &mut Peer, base: &BgpAttr, weight: u32) -> Option<BgpAtt
     // type, so the check belongs here — after every writer.
     if !peer.is_ibgp() {
         attr.local_pref = None;
+        // RFC 8097 §2: not sent to an eBGP neighbor by default.
+        remove_origin_validation_state(&mut attr);
     }
     Some(attr)
 }
@@ -15672,6 +15679,22 @@ pub fn route_from_peer(
         && let Some(aspath) = attr.aspath.as_mut()
     {
         aspath.prepend_mut(As4Path::from(vec![substitute]));
+    }
+    // RFC 8097: the origin validation state community, once per UPDATE
+    // for every family — dropped from an eBGP neighbor, one instance kept
+    // from an iBGP one.
+    if let Some(peer) = peers.get_by_idx(peer_id)
+        && let Some(attr) = packet.bgp_attr.as_mut()
+    {
+        let discarded = origin_validation_state_ingress(peer.is_ebgp(), attr);
+        if !discarded.is_empty() {
+            tracing::warn!(
+                peer = %peer.display_name(),
+                values = ?discarded,
+                "bgp: origin validation state community with an undefined state \
+                 (RFC 8097: greater than 2); discarded",
+            );
+        }
     }
     // Inbound loop checks: our AS in the AS_PATH (`aspath_own_as_loop`,
     // whose budget counts the prepend above), ORIGINATOR_ID equal to our
@@ -17303,12 +17326,68 @@ fn llgr_blocks_advertisement(
 ///   confederation exception does not apply — zebra-rs has no confederation
 ///   peering, so every `PeerType::EBGP` is a true AS boundary).
 ///
+/// - The RFC 8097 origin validation state extended community: an
+///   implementation "SHOULD NOT send the community to EBGP peers" by
+///   default (§2). Every other extended community is left as it is.
+///
 /// Mirrors BIRD (UNSET when `!is_internal`) and GoBGP (delPathAttr for
 /// non-internal peers).
 fn strip_ibgp_only_attrs(attrs: &mut BgpAttr) {
     attrs.originator_id = None;
     attrs.cluster_list = None;
     attrs.local_pref = None;
+    remove_origin_validation_state(attrs);
+}
+
+/// Take every RFC 8097 origin validation state extended community off
+/// `attr`, and the attribute itself when nothing else is left in it.
+fn remove_origin_validation_state(attr: &mut BgpAttr) {
+    if let Some(ecom) = attr.ecom.as_mut()
+        && ecom.0.iter().any(|v| v.is_origin_validation_state())
+    {
+        ecom.0.retain(|v| !v.is_origin_validation_state());
+        if ecom.0.is_empty() {
+            attr.ecom = None;
+        }
+    }
+}
+
+/// RFC 8097 §2 on receipt of an UPDATE, once for all its routes. From an
+/// eBGP neighbor the origin validation state community is dropped
+/// without being looked at ("By default, implementations MUST drop the
+/// origin validation state extended community if received from an
+/// External BGP (EBGP) peer, without processing it further"). From an
+/// iBGP neighbor one instance is kept: a value above 2 is discarded (to
+/// be logged, as RFC 7606's attribute discard), and of the others the
+/// numerically greatest stays, with its reserved octets zero. Returns
+/// the values discarded as out of range.
+///
+/// Out-of-range values are discarded before the greatest is taken, so a
+/// defined state that came with an erroneous one is kept (my reading of
+/// the two rules together).
+pub(super) fn origin_validation_state_ingress(ebgp: bool, attr: &mut BgpAttr) -> Vec<u8> {
+    let Some(ecom) = attr.ecom.as_ref() else {
+        return Vec::new();
+    };
+    let states: Vec<u8> = ecom
+        .0
+        .iter()
+        .filter_map(|v| v.as_origin_validation_state())
+        .collect();
+    if states.is_empty() {
+        return Vec::new();
+    }
+    remove_origin_validation_state(attr);
+    if ebgp {
+        return Vec::new();
+    }
+    if let Some(keep) = states.iter().copied().filter(|state| *state <= 2).max() {
+        attr.ecom
+            .get_or_insert_with(Default::default)
+            .0
+            .insert(ExtCommunityValue::origin_validation_state(keep));
+    }
+    states.into_iter().filter(|state| *state > 2).collect()
 }
 
 pub fn route_update_ipv4(
