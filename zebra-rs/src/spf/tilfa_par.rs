@@ -7,13 +7,17 @@
 //! * **I1** — the P-space SPF is byte-identical to the primary
 //!   reachability SPF; only the per-`x` filter differs. No mode here
 //!   runs it: every mode derives P-space via
-//!   [`p_space_from_spf`] over the caller's primary SPF result.
+//!   [`p_space_from_spf`] over the caller's primary SPF result. The
+//!   filters run where the mode's other work runs: on the calling
+//!   thread for serial, on the pool for the other three.
 //! * **I2** — the PC-path (x-excluded) SPF depends on the protected
 //!   node `x` only, not the destination; destinations behind the same
 //!   first hop can share one tree.
 //!
 //! What remains per destination is the Q-space reverse SPF plus the
-//! SPF-free reduce ([`repair_from_parts`]). The
+//! SPF-free reduce ([`repair_from_parts`]). Q-space and the PC tree
+//! do not read each other, so either may come first; a destination
+//! the PC tree does not reach has no repair and needs no Q SPF. The
 //! [`TilfaComputeMode`]s differ in how those jobs are scheduled on
 //! the rayon global pool — see each variant. All modes return the
 //! same map; equivalence against the [`super::calc::tilfa`] reference
@@ -40,17 +44,23 @@ pub enum TilfaComputeMode {
     #[default]
     Serial,
     /// One parallel task per destination running the serial loop's
-    /// body — 2 SPFs per task, no shared SPF work between tasks.
+    /// body — 2 SPFs per task, no shared SPF work between tasks. The
+    /// P-space filters fan out first, one per protected node.
     Conservative,
-    /// SPF-granularity map-reduce: phase A computes the PC tree per
-    /// distinct protected node in parallel, phase B runs each
-    /// target's Q SPF with the reduce fused in. Full PC dedup
-    /// (`N + |X|` SPFs), fastest wall clock.
+    /// SPF-granularity map-reduce: phase A computes the P-space
+    /// filter and the PC tree per distinct protected node in
+    /// parallel, phase B runs each
+    /// target's Q SPF with the reduce fused in. Full PC dedup (at
+    /// most `N + |X|` SPFs), fastest wall clock. Phase B reads the PC
+    /// tree before it runs the Q SPF: a target the tree does not
+    /// reach has no repair, so its Q SPF is skipped.
     Aggressive,
     /// Targets grouped by protected node and LPT-bin-packed into at
     /// most this many parallel shards — the operator's hard upper
-    /// bound on TI-LFA parallelism. Each shard computes a group's PC
-    /// tree once, so the SPF count matches Aggressive.
+    /// bound on TI-LFA parallelism. Each shard computes a group's
+    /// P-space filter and PC tree once, inside the shard, so the
+    /// filters stay under the bound too. The PC SPF count matches
+    /// Aggressive.
     Sharding(u16),
 }
 
@@ -115,7 +125,9 @@ pub struct TilfaStats {
     pub mode: TilfaComputeMode,
     /// Protected destinations computed this run.
     pub targets: usize,
-    /// Q-space reverse SPFs run (one per target).
+    /// Q-space reverse SPFs run: one per target, except under
+    /// [`TilfaComputeMode::Aggressive`], which runs none for a target
+    /// its PC tree does not reach (`targets - q_spf` were skipped).
     pub q_spf: usize,
     /// PC-path (x-excluded) SPFs run.
     pub pc_spf: usize,
@@ -149,6 +161,10 @@ impl TilfaStats {
 /// PC-SPF sharing unit for the sharding mode.
 type XGroup = (usize, Vec<TilfaTarget>);
 
+/// P-space per distinct protected node, shared read-only by the
+/// per-target tasks of the serial and conservative modes.
+type PSets = HashMap<usize, BTreeSet<usize>>;
+
 /// Compute TI-LFA repair paths for `targets`, scheduling the work per
 /// `mode`. `spf_result` must be the primary full-path SPF tree rooted
 /// at `source` on this `graph` (it seeds the P-space filters — I1).
@@ -172,21 +188,37 @@ pub fn tilfa_compute(
         return (BTreeMap::new(), stats);
     }
 
-    // P-space per distinct protected node — filters over the primary
-    // SPF result, no SPF (I1). Cheap; shared read-only by every mode.
-    let p_sets: HashMap<usize, BTreeSet<usize>> = targets
+    // Distinct protected nodes, ascending. Each has one P-space: a
+    // filter over the primary SPF result, no SPF (I1).
+    let xs: Vec<usize> = targets
         .iter()
         .map(|t| t.x)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|x| (x, p_space_from_spf(spf_result, source, &[x])))
         .collect();
 
+    // The P-space filters run where the mode's other work runs.
+    // Serial keeps them on this thread, so a default config never
+    // touches rayon. Conservative fans them out before its tasks.
+    // Aggressive and sharding compute them next to the PC tree of the
+    // same protected node (sharding inside the shard, under its cap).
     let (result, mut stats) = match mode {
-        TilfaComputeMode::Serial => run_per_target(graph, source, targets, &p_sets, false),
-        TilfaComputeMode::Conservative => run_per_target(graph, source, targets, &p_sets, true),
-        TilfaComputeMode::Aggressive => run_aggressive(graph, source, targets, &p_sets),
-        TilfaComputeMode::Sharding(k) => run_sharded(graph, source, targets, &p_sets, k),
+        TilfaComputeMode::Serial => {
+            let p_sets: PSets = xs
+                .iter()
+                .map(|&x| (x, p_space_from_spf(spf_result, source, &[x])))
+                .collect();
+            run_per_target(graph, source, targets, &p_sets, false)
+        }
+        TilfaComputeMode::Conservative => {
+            let p_sets: PSets = xs
+                .par_iter()
+                .map(|&x| (x, p_space_from_spf(spf_result, source, &[x])))
+                .collect();
+            run_per_target(graph, source, targets, &p_sets, true)
+        }
+        TilfaComputeMode::Aggressive => run_aggressive(graph, source, spf_result, targets, &xs),
+        TilfaComputeMode::Sharding(k) => run_sharded(graph, source, spf_result, targets, k),
     };
     stats.mode = mode;
     stats.targets = targets.len();
@@ -224,7 +256,7 @@ fn run_per_target(
     graph: &Graph,
     source: usize,
     targets: &[TilfaTarget],
-    p_sets: &HashMap<usize, BTreeSet<usize>>,
+    p_sets: &PSets,
     parallel: bool,
 ) -> (BTreeMap<usize, Vec<RepairPath>>, TilfaStats) {
     let pairs: Vec<(usize, Vec<RepairPath>)> = if parallel {
@@ -255,53 +287,53 @@ fn run_per_target(
 fn run_aggressive(
     graph: &Graph,
     source: usize,
+    spf_result: &BTreeMap<usize, Path>,
     targets: &[TilfaTarget],
-    p_sets: &HashMap<usize, BTreeSet<usize>>,
+    xs: &[usize],
 ) -> (BTreeMap<usize, Vec<RepairPath>>, TilfaStats) {
-    // Phase A: one x-excluded PC SPF per distinct protected node (I2).
-    let xs: Vec<usize> = p_sets.keys().copied().collect();
-    let pc_trees: HashMap<usize, BTreeMap<usize, Path>> = xs
+    // Phase A: per distinct protected node, one job computing its
+    // P-space filter (I1) and its x-excluded PC SPF (I2).
+    let per_x: HashMap<usize, (BTreeSet<usize>, BTreeMap<usize, Path>)> = xs
         .par_iter()
         .map(|&x| {
-            (
-                x,
-                spf_calc(
-                    graph,
-                    source,
-                    &[x],
-                    &SpfOpt::full_path(),
-                    &SpfDirect::Normal,
-                ),
-            )
+            let p = p_space_from_spf(spf_result, source, &[x]);
+            let pc = spf_calc(
+                graph,
+                source,
+                &[x],
+                &SpfOpt::full_path(),
+                &SpfDirect::Normal,
+            );
+            (x, (p, pc))
         })
         .collect();
 
     // Phase B: per-target Q SPF with the reduce fused in, so no
     // N-sized intermediate barrier — each task drops its Q set on
-    // emit.
-    let pairs: Vec<(usize, Vec<RepairPath>)> = targets
+    // emit. The PC tree is read first: a destination it does not
+    // reach (`d == x`, or `d` reachable only through `x`) has no
+    // repair whatever its Q-space holds, so its Q SPF is not run.
+    // `None` marks such a target.
+    let outcomes: Vec<(usize, Option<Vec<RepairPath>>)> = targets
         .par_iter()
         .map(|t| {
-            let q = q_space_vertices(graph, t.d, &[t.x]);
-            let repairs = pc_trees[&t.x]
-                .get(&t.d)
-                .map(|dp| {
-                    repair_from_parts(
-                        graph,
-                        source,
-                        &p_sets[&t.x],
-                        &q,
-                        &dp.paths,
-                        &dp.first_hop_links,
-                    )
-                })
-                .unwrap_or_default();
+            let (p, pc) = &per_x[&t.x];
+            let repairs = pc.get(&t.d).map(|dp| {
+                let q = q_space_vertices(graph, t.d, &[t.x]);
+                repair_from_parts(graph, source, p, &q, &dp.paths, &dp.first_hop_links)
+            });
             (t.d, repairs)
         })
         .collect();
 
+    let q_spf = outcomes.iter().filter(|(_, r)| r.is_some()).count();
+    let pairs: Vec<(usize, Vec<RepairPath>)> = outcomes
+        .into_iter()
+        .map(|(d, r)| (d, r.unwrap_or_default()))
+        .collect();
+
     let stats = TilfaStats {
-        q_spf: targets.len(),
+        q_spf,
         pc_spf: xs.len(),
         pc_deduped: targets.len() - xs.len(),
         width: rayon::current_num_threads(),
@@ -313,8 +345,8 @@ fn run_aggressive(
 fn run_sharded(
     graph: &Graph,
     source: usize,
+    spf_result: &BTreeMap<usize, Path>,
     targets: &[TilfaTarget],
-    p_sets: &HashMap<usize, BTreeSet<usize>>,
     k: u16,
 ) -> (BTreeMap<usize, Vec<RepairPath>>, TilfaStats) {
     let k = (k.max(1)) as usize;
@@ -327,8 +359,11 @@ fn run_sharded(
         .map(|shard| {
             let mut out = Vec::new();
             for (x, ts) in shard {
-                // One PC tree per group; dropped at group end so a
-                // shard keeps at most one tree alive.
+                // One P-space filter and one PC tree per group, both
+                // dropped at group end so a shard keeps at most one
+                // of each alive. Computed here, not up front, so the
+                // filters too stay under the shard cap.
+                let p = p_space_from_spf(spf_result, source, &[*x]);
                 let pc = spf_calc(
                     graph,
                     source,
@@ -336,13 +371,12 @@ fn run_sharded(
                     &SpfOpt::full_path(),
                     &SpfDirect::Normal,
                 );
-                let p = &p_sets[x];
                 for t in ts {
                     let q = q_space_vertices(graph, t.d, &[t.x]);
                     let repairs = pc
                         .get(&t.d)
                         .map(|dp| {
-                            repair_from_parts(graph, source, p, &q, &dp.paths, &dp.first_hop_links)
+                            repair_from_parts(graph, source, &p, &q, &dp.paths, &dp.first_hop_links)
                         })
                         .unwrap_or_default();
                     out.push((t.d, repairs));
@@ -550,7 +584,8 @@ mod tests {
     /// SPF counters per mode on the RFC 9855 fixture: 6 targets over
     /// 3 distinct protected nodes (d=4 is ECMP-skipped). Serial and
     /// conservative recompute PC per target; aggressive and sharding
-    /// share it per x.
+    /// share it per x. Aggressive also runs no Q SPF for a target
+    /// its PC tree does not reach; the other modes run one per target.
     #[test]
     fn stats_reflect_spf_sharing() {
         let graph = tilfa_graph();
@@ -564,8 +599,22 @@ mod tests {
         assert_eq!((serial.q_spf, serial.pc_spf, serial.pc_deduped), (6, 6, 0));
         assert_eq!(serial.width, 1);
 
+        // Aggressive reads the PC tree first and runs no Q SPF for a
+        // target the tree does not reach. Counted independently here:
+        // on this fixture those are the three targets that are their
+        // own protected node (`d == x`).
+        let reached = targets
+            .iter()
+            .filter(|t| {
+                spf_calc(&graph, 0, &[t.x], &SpfOpt::full_path(), &SpfDirect::Normal)
+                    .contains_key(&t.d)
+            })
+            .count();
+        assert_eq!(reached, 3);
+        assert_eq!(targets.iter().filter(|t| t.d == t.x).count(), 3);
+
         let (_, aggr) = tilfa_compute(&graph, 0, &primary, &targets, TilfaComputeMode::Aggressive);
-        assert_eq!((aggr.q_spf, aggr.pc_spf, aggr.pc_deduped), (6, 3, 3));
+        assert_eq!((aggr.q_spf, aggr.pc_spf, aggr.pc_deduped), (3, 3, 3));
 
         let (_, shard) =
             tilfa_compute(&graph, 0, &primary, &targets, TilfaComputeMode::Sharding(2));
