@@ -99,10 +99,13 @@ reuses the same shape; `prefix` is a string and family-agnostic.)
 ### `show bgp labeled-unicast`
 
 The Labeled-Unicast Loc-RIB (SAFI 4), IPv4 and IPv6, with a per-prefix
-MPLS label column.
+MPLS label column. While `rpki` is in use each row starts with the
+route's origin validation code, V / I / N (see [RPKI Origin
+Validation](ch-02-51-bgp-rpki.md#in-show-bgp)).
 
 JSON: an array with `family` (`ipv4`/`ipv6`), `prefix`, `label`, plus the
-common route attributes.
+common route attributes, and `rpki_validation_state` while `rpki` is in
+use.
 
 ### `show bgp evpn [route-type <type>]`
 
