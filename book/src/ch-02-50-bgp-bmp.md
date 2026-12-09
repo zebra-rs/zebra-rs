@@ -35,7 +35,7 @@ router bgp {
 
 > **What is sent today.** The session itself, the neighbors' sessions,
 > of IPv4 and IPv6 unicast, [labeled unicast](#labeled-unicast),
-> [VPN](#vpn-ipv4-and-vpn-ipv6) and [EVPN](#evpn) the
+> [VPN](#vpn-ipv4-and-vpn-ipv6), [EVPN](#evpn) and [MUP](#mup) the
 > Adj-RIBs-In — before and after inbound policy — and the Loc-RIB, and
 > counters and table sizes at an interval: Initiation, Termination, Peer
 > Up, Peer Down, Route Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
@@ -62,7 +62,7 @@ that is slow or down does not hold up another.
 | `min-retry <1-3600>` | 30 | Seconds before the first new attempt after a failure. |
 | `max-retry <1-86400>` | 720 | The longest wait between attempts, in seconds. |
 | `stats-interval <0-86400>` | 0 | Seconds between [Statistics Reports](#statistics-reports). 0 sends none. |
-| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6\|vpnv4\|vpnv6\|evpn>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
+| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6\|vpnv4\|vpnv6\|evpn\|mup>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
 | `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
 | `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
 | `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
@@ -505,6 +505,107 @@ route type and its key under a distinguisher.
 EVPN routes are held by BGP's main task at every `router bgp shards`
 count, and are sent from there.
 
+## MUP
+
+`afi-safi mup` shows a station the Mobile User Plane routes (SAFI 85,
+draft-ietf-bess-mup-safi) of the RIBs named under it: what `show bgp
+mup` lists. The routes themselves are the subject of
+[Mobile User Plane (MUP)](ch-02-35-bgp-mup.md).
+
+```
+router bgp {
+  bmp {
+    target collector1 {
+      address 192.0.2.10;
+      port 5000;
+      afi-safi mup {
+        adj-rib-in-pre;
+        adj-rib-in-post;
+        loc-rib;
+      }
+    }
+  }
+}
+```
+
+**One name, two address families.** `mup` is IPv4 MUP (AFI 1) and IPv6
+MUP (AFI 2), as it is under `router bgp afi-safi`: a station is shown
+both or neither. To the station they are two families. Each is a RIB of
+its own — its own routes, its own End-of-RIB, its own counters — and a
+route is in the one its address is of: the prefix of an Interwork
+segment or of a session's UE, the address of a Direct segment, the
+endpoint of a Type 2 route. `show bgp bmp` lists the name once.
+
+A MUP route is **a route type and its key under a route
+distinguisher**: an Interwork Segment Discovery route (ISD), a Direct
+Segment Discovery route (DSD), and the Type 1 and Type 2 Session
+Transformed routes (ST1, ST2). The routes of every type and of every
+distinguisher are sent one distinguisher after another, and within a
+distinguisher in the order `show bgp mup` has them.
+
+**How a route is sent.** As a neighbor would send it: the NLRI — the
+architecture type, the route type, and the fields of that type — is in
+MP_REACH_NLRI of SAFI 85 and of the route's address family, and the
+next hop is in the same attribute. The route targets and the MUP
+extended community of a Direct segment are among the route's extended
+communities, and the SID of a segment that has one is in its Prefix-SID
+attribute. A route with a path identifier (ADD-PATH) has it in front of
+the NLRI, as the OPENs of the neighbor's Peer Up say.
+
+**The tunnel of a session.** A Type 1 Session Transformed route is told
+from the others by its distinguisher and the prefix of its UE. Its NLRI
+says more — the TEID, the QFI, the address of the endpoint and, when
+there is one, the source address — and a station is sent all of it. A
+session that moves to another tunnel is the same route, sent again as
+an announcement.
+
+**The NLRI is written from what the router keeps** of a route, which is
+all it says and not always every octet as it came: the architecture
+type is 3GPP-5G, and a Type 2 route has an endpoint length that takes
+in the whole TEID. A route of a type the router does not know is kept
+as it came, and is in the IPv4 MUP RIB whichever family it came in.
+
+**Which routes.**
+
+- In the **Adj-RIBs-In**, what a neighbor sent of the family. The
+  router has no inbound policy for MUP, so `adj-rib-in-post` holds what
+  `adj-rib-in-pre` does.
+- In the **Loc-RIB**, the path selected for each route, as `show bgp
+  mup` marks it with `>`: a route learned from another PE, and a route
+  **the router originates** — the Segment Discovery route of a VRF's
+  `segment`, the Session Transformed route the MUP controller makes of
+  a PFCP session — under the distinguisher of its VRF. An originated
+  route is no neighbor's, so the Loc-RIB is the one place a station
+  sees it.
+
+**A withdrawal** names the route: its distinguisher and the key of its
+type. A Type 1 route has zero where its tunnel was said.
+
+**The next hop** is the one the route came with, an IPv4 or an IPv6
+address whichever the family of the route: an IPv4 MUP route that
+comes over SRv6 has an IPv6 one. A route the router originates has the
+next hop the router holds for it, and one it holds none for is sent
+with the unspecified address of the route's family, `0.0.0.0` or `::`.
+
+**A route the router does not take** — a Type 2 route without a TEID is
+one — is in no RIB, and a station is sent nothing of it.
+
+**The Loc-RIB's Peer Up** lists the two families among those monitored,
+in the OPEN nobody sent, and says there that an IPv4 MUP route may have
+an IPv6 next hop (RFC 8950).
+
+**VRFs.** A [VRF](#vrfs) has no MUP family: the MUP tables are the
+default instance's. The route a VRF's `segment` originates is there,
+under the VRF's `rd`, whether or not the VRF itself reports to the
+target. What `show bgp vrf <name> mup` lists is the VRF's copy of the
+routes it imports, which are reported once, where they are.
+
+**Statistics Reports** count each of the two families by itself: a
+route is a route type and its key under a distinguisher.
+
+MUP routes are held by BGP's main task at every `router bgp shards`
+count, and are sent from there.
+
 ## Statistics Reports
 
 `stats-interval <seconds>` sends the station numbers, every interval: a
@@ -710,9 +811,10 @@ neighbors sent and policy accepted, what it imports — from a VPN route
 or from another VRF — and what it redistributes or originates.
 
 A VRF has no [labeled unicast](#labeled-unicast), no
-[VPN family](#vpn-ipv4-and-vpn-ipv6) and no [EVPN](#evpn). Where the
-target is shown the Loc-RIB of `label-v4`, `label-v6`, `vpnv4`, `vpnv6`
-or `evpn`, a VRF's Loc-RIB
+[VPN family](#vpn-ipv4-and-vpn-ipv6), no [EVPN](#evpn) and no
+[MUP](#mup). Where the
+target is shown the Loc-RIB of `label-v4`, `label-v6`, `vpnv4`, `vpnv6`,
+`evpn` or `mup`, a VRF's Loc-RIB
 is announced with the unicast families alone, and a target that is shown
 no unicast Loc-RIB is not sent a VRF's at all.
 
