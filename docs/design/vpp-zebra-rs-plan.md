@@ -1,7 +1,7 @@
 # zebra-rs on VPP — integration design (Plan A vs Plan B)
 
-Status: **Phases 0, 1, 2, 2b and 3 of §9 are built and were run (§9.1 –
-§9.6); everything after them is a proposal.**
+Status: **Phases 0, 1, 2, 2b, 3 and 4 of §9 are built and were run (§9.1 –
+§9.7); everything after them is a proposal.**
 Written: 2026-12-07. Revised the same day: Plan B is now a grpc++ server
 inside VPP, not a separate daemon (D1); the plugin is carried privately (D7),
 targets VPP master (D8), and listens on a path socket (D9).
@@ -568,14 +568,18 @@ forwarding code. Appendix A has the RPC-by-RPC table.
   run in Phase 3: a policy for each nexthop with segments, and the routes
   through it by a recursive path instead of VPP's steering (§9.6).
 - Bridge domains, access ports, VLAN sub-interfaces, static and learned MACs,
-  MAC flush, and integrated routing through a BVI.
+  MAC flush, and integrated routing through a BVI. Built and run in Phase 4
+  (§9.7), as are the next three but for SRv6.
 - EVPN over VXLAN, single-homed: one VXLAN tunnel per (remote VTEP, VNI) in
   the bridge domain, over IPv4 or IPv6. Symmetric IRB composes from an L3VNI
   bridge domain, a BVI carrying the router MAC, and static neighbours.
 - EVPN over MPLS, single-homed, when a PE's unicast and BUM labels are equal:
   an L2-only MPLS tunnel per (PE, label). The pattern is covered by VPP's own
-  VPLS test (`vpp/test/test_mpls.py:2810`).
-- VPWS over VXLAN, MPLS and SRv6 (End.DX2), one VLAN per service.
+  VPLS test (`vpp/test/test_mpls.py:2810`). As built, a tunnel is made for
+  each label of a PE, and one which no slot names is not flooded to, so
+  labels which differ would do too; zebra-rs advertises one.
+- VPWS over VXLAN, MPLS and SRv6 (End.DX2), one VLAN per service. As built
+  for VXLAN and MPLS, with a sub-interface for the VLAN.
 
 ### 5.2 Works with caveats
 
@@ -602,6 +606,10 @@ forwarding code. Appendix A has the RPC-by-RPC table.
   FIB. In-process, the plugin may be able to read the L2 FIB directly instead
   of using the event channel, which would remove most of these limits; that
   depends on which L2 functions `libvnet` exports and is not yet checked.
+  As built (§9.7) it does read the L2 FIB, with `l2fib_table_dump` exported
+  for it, and the event channel is not used: any number of watchers, the
+  bridge domain in each event, nothing flushed and nothing dropped. The
+  price is a walk of the table four times a second.
 - **Interface scale.** Tunnel interfaces number remotes × bridge domains.
 - **Split horizon.** One group id per interface, tested for equality
   (`vpp/src/vnet/l2/l2_output.c:113-121`). It can isolate the core, or local
@@ -614,7 +622,7 @@ Ordered by how much of the contract each one unblocks.
 | # | New code | Unblocks |
 |---|---|---|
 | 1 | An L2 output feature that filters on (ingress interface, egress interface, BUM or unicast) | DF/non-DF filter, local bias, ESI-label split horizon, E-Tree toward remote leaves, per-ingress slot selection |
-| 2 | A way to make a bridge member non-flooding (the internal `VNET_FLOOD_CLASS_NO_FLOOD`) | Unicast label ≠ BUM label, aliasing-group members, DT2U next to DT2M |
+| 2 | A way to make a bridge member non-flooding (the internal `VNET_FLOOD_CLASS_NO_FLOOD`) | Unicast label ≠ BUM label, aliasing-group members, DT2U next to DT2M. **Needs no new code in-process:** the plugin sets the flood class of its tunnels (§9.7). |
 | 3 | SRv6 L2 endpoints: End.DT2U and End.DT2M (with Arg.FE2) and a bridgeable SRv6 L2 interface | All of EVPN over SRv6 |
 | 4 | An L2 multipath member (one bridged interface hashing onto several tunnels) | `SetEsNhg` aliasing and mass withdraw for VXLAN and SRv6 |
 | 5 | End.DT46 / uDT46, and one MPLS label serving both IPv4 and IPv6 | Per-VRF SIDs and labels shared by both families. **Both built, in the cradle plugin:** the label as a node in front of VPP's own disposition (§9.5), End.DT46 as a behaviour registered with VPP's SRv6 (§9.6). A uN with a table of its own (uDT46 as a prefix) is not. |
@@ -866,6 +874,17 @@ to the file is copied over the other two.
   the source of an encapsulation (§9.6).** The source is the address of
   the first local SID, and that one is `block:function`, the same on
   every node.
+- **Done: a VXLAN device which was there before its configuration is
+  read again when the configuration comes (§9.7).** Without it a
+  restarted zebra-rs had no VNI for the device of its earlier run.
+- **Done: a bridge whose VNI is not known yet has no bridge domain
+  (§9.7)**, instead of the domain 0 or one which is made up: an engine
+  which kept its ports over the restart keeps them where they are.
+- **Say that a route has the implicit null label (§9.7, question 11).**
+  The tee drops the label, and VPP needs it to send a labelled packet to
+  a neighbour. The plugin guesses it for host routes meanwhile.
+- **Withdraw the inclusive multicast route of an EVPN instance over MPLS
+  whose bridge is deleted (§9.7).**
 - **Gate features on capabilities.** The RPC exists and its answer is
   kept; nothing reads it yet but the resync.
 - **Graceful restart towards the neighbours (§9.4).** The router that
@@ -886,19 +905,30 @@ to the file is copied over the other two.
 All carried in the private branch (D7):
 
 - The `cradle` plugin (§4).
-- `__clib_export` markers on the `libvnet` functions it calls. Three so
-  far: `ip6_mfib_interface_enable_disable` (§9.3), `mpls_disp_dpo_create`
-  (§9.5) and `sr_policy_del` (§9.6). `libvnet` is built with hidden visibility and the build checks
-  that everything a plugin in the tree uses is exported, so a missing one
-  fails the build and not the load. The functions of linux-cp the plugin
+- `__clib_export` markers on the functions it calls. Three in `libvnet`
+  until Phase 4: `ip6_mfib_interface_enable_disable` (§9.3),
+  `mpls_disp_dpo_create` (§9.5) and `sr_policy_del` (§9.6). Fifteen more
+  with Phase 4 (§9.7): of the bridge domains `bd_add_del`, `bd_add_member`
+  and `bd_remove_member`, of the L2 FIB `l2fib_add_entry`,
+  `l2fib_del_entry`, `l2fib_table_dump` and the three flushes, of the MPLS
+  tunnels create, delete, path add and the two lookups, and of the vxlan
+  plugin `vnet_vxlan_add_del_tunnel`. `libvnet` is built with hidden
+  visibility and the build checks that everything a plugin in the tree
+  uses is exported, so a missing one fails the build and not the load.
+  The functions of linux-cp and of the vxlan plugin which the plugin
   needs are looked up by name when VPP starts, so it loads without
-  linux-cp too.
+  either.
 - `linux-nl { no-route-sync }` (D4), in `lcp_nl.c` alone: linux-nl does not
   join the route groups of its notification socket, does not dump routes
   when it resynchronizes, and hands no route to its clients. Everything
   else is mirrored as before. It is a startup option only.
 - One fix in VPP's SRv6, found on the way (§9.6): a uA local SID did not
   give back its adjacency when it was deleted (`sr_localsid.c`).
+- Two more fixes, found in Phase 4 (§9.7): linux-nl took `RTM_DELLINK` of
+  the bridge family, a port leaving a Linux bridge, for the link being
+  deleted (`lcp_router.c`); and deleting an MPLS tunnel which still has
+  paths stacked it on a path list which was already freed
+  (`mpls_tunnel.c`).
 - The forwarding plugin of §5.3.
 
 ---
@@ -916,8 +946,8 @@ All carried in the private branch (D7):
 | 5 — Forwarding plugin | §5.3 items 1–4. | vpp | Multihoming, E-Tree and EVPN-SRv6 scenarios pass. |
 | 6 — Remainder | §5.3 items 5–7, the GTP model, delegated BFD. | vpp, proto | Per feature. |
 
-Done as of 2026-12-08: Phases 0, 1, 2, 2b and 3 (§9.1 – §9.6). Next is
-Phase 4.
+Done as of 2026-12-08: Phases 0, 1, 2, 2b, 3 and 4 (§9.1 – §9.7). Next is
+Phase 5.
 
 Phase 0 needs no product code and tells us early whether linux-cp behaves
 under zebra-rs's protocol load. Phase 1 carries no routing feature on
@@ -1765,6 +1795,208 @@ Not done, or known and left:
   for the segments, and the resync and the flush with both. It forwards
   no packet.
 
+### 9.7 What Phase 4 built and found: L2 and single-homed EVPN
+
+Built on 2026-12-08: in the plugin the bridged part of the contract
+(`l2.c`, `irb.c`, `xc.c`, some 3,700 lines with their headers, and what
+`l3.c` asks of them), in VPP fifteen exports and two fixes, and in
+zebra-rs two fixes and five features. The contract did not change.
+
+**What zebra-rs sends**
+
+Read off labs of two and three VPP routers:
+
+- **A bridged port is one which is in a Linux bridge.** `SetPort` without
+  `l3` and with the bridge domain, `SetL2Domain` with the ports, and
+  `WatchFdb`. The id of the bridge domain is 16 bits: the EVI
+  configured for the bridge, else the VNI of the VXLAN device in it if
+  that fits, else the lowest free id. With a VXLAN device, `SetVni` and
+  `SetVtepSource`. The Linux bridge forwards nothing; it is how zebra-rs
+  is told.
+- **From the routes of BGP:** `AddReplSlot` for the inclusive multicast
+  route of another PE, `AddFdbRemote` for a MAC route, with the VTEP, or
+  with the PE and its label. No `esi`, no nexthop.
+- **Symmetric IRB:** `SetVni` with `l3`, the table of the VRF and the
+  router MAC, and for a route of the other PE one nexthop with
+  `vxlan_vtep`, `vxlan_vni` and `vxlan_rmac`, next to the gateway and the
+  interface towards the VTEP.
+- **EVPN over MPLS:** `AddIlm` with `MPLS_OP_POP_L2`, the bridge domain
+  in `vrf_table_id` and a nexthop with nothing in it. The label of the
+  instance was 24000 on every PE in every run, so a label does not tell
+  the PEs apart. A PE whose session goes is taken out with `DelReplSlot`
+  without a label and `DelFdbRemote`.
+- **VPWS:** one `AddXconnect` for a service once the route of the other
+  end is there, with the VTEP, its VNI and this PE's VNI, after
+  `SetVtepSource`; or with the PE, its label and this PE's label, and
+  then no `AddIlm` for that label. A service of one VLAN of a port has
+  `vid`, and the EVI as `dx2v_table`. Each service has a VNI or a label
+  of its own.
+
+**The plugin**
+
+- **A bridge domain is a bridge domain of VPP with the same id, a port
+  an interface of it.** VPP learns, forwards and floods. Nothing of that
+  is the plugin's.
+- **A remote is a tunnel of VPP, one for each bridge domain it is named
+  in:** a VXLAN tunnel to a VTEP, an L2-only MPLS tunnel to a PE with its
+  label. The tunnel is in split horizon group 1, nothing is learned on
+  it, and it is flooded to only while a slot names it. That last is the
+  flood class of the interface, `VNET_FLOOD_CLASS_NO_FLOOD`, which a
+  plugin can set: §5.3 item 2 needs no forwarding code.
+- **An address behind a remote is an L2 FIB entry which is not aged and
+  not static.** VPP moves it to a port when it learns the address there,
+  the plugin sees that as any learned address, and zebra-rs advertises
+  the move. `AddFdbLocal` is such an entry at a port.
+- **`WatchFdb` is served from the L2 FIB itself**, which a plugin can
+  read (§5.2): none of the limits of VPP's event channel apply. While a
+  client watches, the table is dumped four times a second and compared
+  with what was found before. That is a walk of the whole table on the
+  main thread, and the interval stretches so that it takes a twentieth
+  of the time at most.
+- **The client sends the calls in any order**, so what it set is kept as
+  it said it, and a VXLAN tunnel is made when the VNI of the bridge
+  domain and the address of this VTEP are both there, and made again when
+  either changes.
+- **Symmetric IRB is composed as §5.1 said:** for the L3 VNI a bridge
+  domain of the plugin's own, with ids from 16777215 down, and a loopback
+  as its BVI, with the router MAC and in the table of the VRF; for each
+  router at a VTEP a tunnel, an L2 FIB entry for its MAC and a neighbour
+  of the BVI, VTEP address to router MAC, without a host route; the route
+  is a path through the BVI to the address of the VTEP. The gateway of
+  the nexthop is not used.
+- **A label which pops into a bridge domain is an `INTERFACE_RX` path**
+  to an interface of the bridge domain, as Appendix A had it, but the
+  interface is a loopback, one for a bridge domain and all its labels,
+  and not the tunnel of a PE: the label is this router's and says nothing
+  of the PE the frame came from. The loopback is in the group of the
+  tunnels, and frames are bridged from it before any PE is known.
+- **A cross-connect is VPP's `l2 xconnect`**, the port to a tunnel and
+  the tunnel to the port, to a VXLAN or an L2-only MPLS tunnel. Where the
+  two ends have different VNIs there are two tunnels. One VLAN of a port
+  is a sub-interface which the plugin makes. `dx2v_table`, a gap in
+  Appendix A, is not needed while each service has its own VNI or label.
+- **Everything is in the resync and in the flush:** an address, a slot,
+  a VNI, the address of the VTEP, an L3 VNI and a cross-connect each have
+  the epoch of §9.4. A tunnel whose remote is named again is not touched.
+
+**Found**
+
+- **linux-nl deleted the pair of a port which left a Linux bridge.** The
+  kernel says that with `RTM_DELLINK` of the family `AF_BRIDGE`, and
+  `lcp_router_link_del` took it for the link being deleted: the tap and
+  its pair went, and with them the interface zebra-rs was configuring.
+  Fixed in the branch, eight lines in `lcp_router.c`.
+- **A router with linux-cp needs `arp_announce=2`.** Linux asks for a
+  neighbour with the source address of the packet which waits. For a
+  session between loopbacks that is the loopback, VPP at the other end
+  answers only a sender in the subnet of the link, and the session never
+  comes up. The harness sets it. Nothing of this is the plugin's: it
+  holds for stock VPP with linux-cp as well.
+- **A restarted zebra-rs never learned the VNI of its own VXLAN device.**
+  The device of the earlier run is in the kernel dump before the
+  configuration is read, the kernel has no VNI for it, and nothing says
+  more of a device which does not change. Nothing was told of the VNI,
+  neither to BGP nor to the engine, and the port was moved to a bridge
+  domain zebra-rs made up. Fixed: the link is read again when its
+  configuration arrives, and a bridge whose VNI is not known yet has no
+  domain until it is.
+- **VPP takes a VXLAN packet only from a VTEP it has a tunnel to**, with
+  that VNI. Until then the packet is an IP packet to this router and goes
+  to Linux, whose VXLAN device has no addresses. This holds for an L3 VNI
+  too: a router no route leads to is not listened to.
+- **An address was advertised five seconds after VPP learned it**, the
+  default advertisement interval of iBGP. The labs set it to one second.
+- **`WatchFdb` has no mark between what was learned before the call and
+  what is learned from then on.** zebra-rs does not need one today.
+- **A restarted zebra-rs gives the id of a nexthop to another nexthop
+  before it says the old one again.** The nexthop into the L3 VNI was a
+  plain one for a moment, its tunnel had no user and went, and came back.
+  A tunnel of an L3 VNI is now kept through an open resync and taken away
+  at its end.
+- **VPP sends nothing which is labelled by a route without a label, and
+  zebra-rs gives the route to a neighbour without one.** The implicit
+  null label which the neighbour advertised is dropped before the tee,
+  and the contract has no way to say it. A PE which was the neighbour was
+  not reached: the tunnel stacked on a drop. The plugin now takes a route
+  of the default table to one address, by a gateway on an interface and
+  without labels, to have the implicit null label; IP forwarding is as it
+  was. This is a guess about what the client means, see question 11.
+- **Two bugs of VPP's MPLS tunnels**, both of which the plugin met.
+  Deleting an L2 tunnel which still has its paths stacked the tunnel on a
+  path list which was freed a line earlier, as its interface went down:
+  an assertion in a debug build, and what the CLI `mpls tunnel del` does
+  too. It also left the label stacks of the paths allocated. Fixed in the
+  branch. And an L2 tunnel without a path stops VPP at `show mpls
+  tunnel` and at the API dump: not fixed, and the reason why the
+  interface for popped labels is a loopback.
+- **VPP sends a frame out of an interface only if that interface is
+  itself bridged or cross-connected.** A tunnel which a port is
+  connected to and which nothing comes back through dropped every frame
+  (`L2 Output interface not valid`). The tunnel is connected to the port
+  both ways, and where nothing is to come in at it, its input is turned
+  off.
+- **linux-cp with `lcp-auto-subint` makes a Linux device for a
+  sub-interface of VPP, and makes the sub-interface again when Linux
+  tells of that device late.** A sub-interface the plugin made and
+  deleted came back, down and without a pair, and the next cross-connect
+  of that VLAN used it and forwarded nothing. The plugin now tells
+  linux-cp that Linux is being followed while it makes and deletes such
+  a sub-interface, so that linux-cp makes no device for it: Linux gets
+  nothing of what is on a wire anyway.
+- **VPP deletes the other end of a cross-connect from it when an
+  interface is deleted**, but not a second tunnel which leads to it. A
+  cross-connect therefore goes with the interface of its port.
+- **Deleting the Linux bridge withdraws the MAC routes of an EVPN
+  instance over MPLS and leaves its inclusive multicast route.** Seen in
+  zebra-rs, not looked into.
+- **The three PEs of the MPLS lab need a full mesh of sessions:** a PE in
+  the middle does not reflect.
+- BDD, five features against the debug build of the private VPP:
+  `@vpp_evpn_vxlan`, two PEs, 7 scenarios and 137 steps: the bridge
+  domain and its tunnel, what VPP learns advertised and withdrawn, a
+  port which leaves its bridge, a restart; `@vpp_evpn_vxlan_irb`, 5 and
+  87: two VRFs routed through an L3 VNI, a restart; `@vpp_evpn_mpls`,
+  three PEs in a line, 6 and 146: the neighbour under one label and the
+  PE behind it under two, a PE withdrawn and back, a restart;
+  `@vpp_vpws_vxlan`, 6 and 115, and `@vpp_vpws_mpls`, with a router
+  which is no PE in between, 6 and 138: a port and VLAN 30 of it as two
+  wires, an end withdrawn and back, a restart. In each restart VPP kept
+  its tunnels and nothing was flushed. All ten `@vpp` features pass in
+  one run: 65 scenarios and 1,317 steps.
+
+Not done, or known and left:
+
+- **Everything with more than one PE at a site:** Ethernet segments, the
+  designated forwarder, aliasing, the ESI label. A call which names a
+  segment is refused. Phase 5.
+- **E-Tree and EVPN over SRv6**, refused likewise.
+- **A PE which is reached by a route to a prefix and not to its
+  address**, when that route has no label: the implicit null label is
+  taken to be on host routes only.
+- **A label under the label of an instance**, such as a flow label or an
+  ESI label: the entry is for the last label alone.
+- **Unicast and BUM labels which differ.** zebra-rs advertises one label
+  for an instance. Two would be two tunnels to one PE, of which one is
+  not flooded to, and the plugin makes a tunnel for each label already.
+- **A bridge domain id above 65535, and so a VNI above it as an id**,
+  was not run: zebra-rs has 16 bits for the id.
+- **The MAC of a host may be in the Linux bridge.** A frame which comes
+  before the port is bridged in VPP goes up the tap, and the bridge of
+  Linux learns it. Nothing reads that entry; it ages out.
+- **`WatchFdb` costs a walk of the L2 FIB** every quarter of a second,
+  in one piece on the main thread. With many addresses that wants to be
+  done in slices, or from VPP's own scan.
+- **A VLAN of a port which is in a bridge domain, and QinQ**, were not
+  run. The first is allowed, the second refused.
+- **A sub-interface which is there already is used as it is**, up or
+  down, and left when the cross-connect goes.
+- **No measurement:** neither the rate through a tunnel nor the time to
+  program many addresses.
+- The plugin's test has 25 cases, nine of them new: bridge domains and
+  their remotes over VXLAN and over MPLS, the L3 VNI, the refusals, and a
+  resync of each. It has no port, so it makes no cross-connect and
+  forwards no packet.
+
 ---
 
 ## 10. Risks
@@ -1862,6 +2094,13 @@ Still open:
 10. **Where does the source of an SRv6 encapsulation come from?** zebra-rs
     sends the first local SID it installs (§9.6). A configured address,
     the loopback, would be the same in every run.
+11. **Who says that a route has the implicit null label?** VPP sends a
+    labelled packet only by a route with a label, and zebra-rs gives the
+    route to a neighbour without one. The plugin takes every host route
+    of the default table with a gateway and no label to have it (§9.7),
+    which is a guess, and misses a PE behind a shorter prefix. The other
+    way is a flag on the nexthop in the contract, set where the neighbour
+    advertised the label.
 
 ---
 
@@ -1877,31 +2116,31 @@ them.
 | RPCs | VPP mapping | Stock VPP |
 |---|---|---|
 | `SetPort` (L3), `DelPort` | LCP pair lookup; `sw_interface_set_flags`, `sw_interface_set_table`, `sw_interface_add_del_address` | compose |
-| `SetPort` (L2), `SetL2Domain` | `bridge_domain_add_del_v2`, `sw_interface_set_l2_bridge`; VLAN sub-interface plus tag rewrite; member list diffed | compose |
+| `SetPort` (L2), `SetL2Domain` | `bridge_domain_add_del_v2`, `sw_interface_set_l2_bridge`; VLAN sub-interface plus tag rewrite; member list diffed | compose. **Built** (§9.7): the port as it is, no VLAN of it; the member list only keeps the bridge domain. |
 | `SetNexthop`, `SetNexthopGroup` | No VPP object; held by the layer and inlined as path sets | compose |
 | `AddRoute4/6`, `DelRoute4/6`, `AddRoute4Batch` | `ip_route_add_del_v2` under the layer's own FIB source | direct |
 | `SetNeighbor4/6` | `ip_neighbor_add_del` | direct |
 | `AddIlm`/`DelIlm`: swap, pop-to-IP, pop | `mpls_route_add_del` (EOS and non-EOS entries), `sw_interface_set_mpls_enable` | direct; one label for both families is a node of the plugin (§9.5). **Built.** |
-| `AddIlm`: pop-to-L2 | `INTERFACE_RX` path into an L2-only MPLS tunnel in the bridge domain | compose |
+| `AddIlm`: pop-to-L2 | `INTERFACE_RX` path into an interface of the bridge domain | compose. **Built** (§9.7): into a loopback, one for the labels of a bridge domain, and not into the tunnel of a PE. |
 | `Nexthop.labels`, `mpls_pipe_ttl`, `Ilm.ttl_uniform` | `fib_path.label_stack` with `is_uniform` | direct. **Built** (§9.5). |
 | `Nexthop.segs`, `encap_mode` | `sr_policy_add_v2` per nexthop; a route is a recursive path through the binding SID in a table of the plugin, not `sr_steering_add_del` per prefix | compose. **Built** (§9.6). |
 | `Nexthop.backup_id` | Path preference; recursion through a synthetic nexthop prefix | compose, untested; SRv6 repair is a gap |
 | `Nexthop.gtp_*`, `AddGtpPdr`/`DelGtpPdr` | `gtpu_add_del_tunnel_v2` per (peer, TEID) | compose, decap key differs |
-| `Nexthop.vxlan_*`, `SetVni` (L3) | L3VNI bridge domain, BVI, tunnel, `l2fib_add_del`, static neighbour | compose |
+| `Nexthop.vxlan_*`, `SetVni` (L3) | L3VNI bridge domain, BVI, tunnel, `l2fib_add_del`, static neighbour | compose. **Built** (§9.7). |
 | `AddLocalSid`: End, End.X, End.T, DT4, DT6, DX2/4/6, uN, uA | `sr_localsid_add_del_v2` | direct. **Built** but for DX2 (§9.6). |
 | `AddLocalSid`: DT46 | A behaviour of the plugin, registered with VPP's SRv6 | **Built** (§9.6). |
 | `AddLocalSid`: DT2U, DT2M, DX2V, End.Replicate, End.M, REPLACE-C-SID; USP/USD; a uN with a table | — | gap |
 | `SetSrv6EncapSource` | The source of each policy; a change makes the policies anew | compose. **Built** (§9.6). |
-| `SetVni`, `SetVtepSource`, `AddFdbRemote` (VTEP), `AddReplSlot` (VTEP) | `vxlan_add_del_tunnel_v3` per (VTEP, VNI), bridged with a split-horizon group; `l2fib_add_del` | compose |
-| `AddFdbRemote`, `AddReplSlot` (PE + label) | `mpls_tunnel_add_del` (L2-only) per (PE, label), bridged | compose; differing unicast and BUM labels need §5.3 item 2 |
+| `SetVni`, `SetVtepSource`, `AddFdbRemote` (VTEP), `AddReplSlot` (VTEP) | `vxlan_add_del_tunnel_v3` per (VTEP, VNI), bridged with a split-horizon group; `l2fib_add_del` | compose. **Built** (§9.7). |
+| `AddFdbRemote`, `AddReplSlot` (PE + label) | `mpls_tunnel_add_del` (L2-only) per (PE, label), bridged | compose. **Built** (§9.7); differing unicast and BUM labels would be two tunnels, not run. |
 | `AddFdbRemote`, `AddReplSlot` (SID) | — | gap |
-| `AddFdbLocal`, `DelFdbRemote`, `FlushFdb` | `l2fib_add_del`, `l2fib_flush_int`, `l2fib_flush_bd` | direct |
-| `WatchFdb` | `want_l2_macs_events2` plus `l2_fib_table_dump`, or direct L2 FIB access in-process; served from the layer's own table | compose with caveats |
+| `AddFdbLocal`, `DelFdbRemote`, `FlushFdb` | `l2fib_add_del`, `l2fib_flush_int`, `l2fib_flush_bd` | direct. **Built** (§9.7). |
+| `WatchFdb` | `want_l2_macs_events2` plus `l2_fib_table_dump`, or direct L2 FIB access in-process; served from the layer's own table | compose with caveats. **Built** (§9.7) by reading the L2 FIB in-process. |
 | `SetEthernetSegment`, `SetEsRole`, `SetEsPeers`, ESI label | — | gap (a single-active standby port alone can be composed) |
 | `SetEsNhg` | MPLS: one L2 tunnel with several paths. VXLAN and SRv6: — | partial / gap |
 | `SetEtreeRole` | Split-horizon group shared by local leaves | compose |
 | `SetEtreeLeafLabel`, `SetEtreeLeafArg`, `SetEtreeRemote`, `SetEtreeRootOnly`, `FdbRemote.etree_leaf` | — | gap |
-| `AddXconnect`, `DelXconnect` | `sw_interface_set_l2_xconnect` with a VXLAN or MPLS tunnel, or End.DX2 plus L2 steering | compose; `dx2v_table` is a gap |
+| `AddXconnect`, `DelXconnect` | `sw_interface_set_l2_xconnect` with a VXLAN or MPLS tunnel, or End.DX2 plus L2 steering | compose. **Built** (§9.7) for VXLAN and MPLS; a VLAN of a port is a sub-interface, and `dx2v_table` is not needed while each service has its own VNI or label. SRv6 is not built. |
 | `SetReplSeg`, `DelReplSeg` | — (the "spray" policy replicates at the head end only) | gap |
 | `AddMirrorRoute`, `DelMirrorRoute` | — | gap |
 | `ArmBfdEcho`, `ArmBfdDetect`, `WatchBfd` | — as specified; whole sessions via `bfd_udp_add` and `want_bfd_events` need a new RPC | mismatch |
