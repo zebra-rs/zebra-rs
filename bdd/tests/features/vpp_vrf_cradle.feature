@@ -54,12 +54,18 @@ Feature: An interface zebra-rs puts in a VRF is in that VRF's table in VPP
     And I add route "::/0" via "2001:db8:2::1" in namespace "h2"
     And I start zebra-rs in namespace "r1"
     And I apply config "r1.yaml" to namespace "r1"
-    # Linux: the taps are slaves of the VRF device.
-    Then command "ip -br link show master blue" in namespace "r1" should eventually contain "e1"
-    And command "ip -br link show master blue" in namespace "r1" should eventually contain "e2"
+    # Linux: the taps are slaves of the VRF device. The name is looked for
+    # with the blanks `ip -br` puts after it: "e1" alone is also a byte of
+    # one MAC address of a tap in sixty-four.
+    Then command "ip -br link show master blue" in namespace "r1" should eventually contain "e1  "
+    And command "ip -br link show master blue" in namespace "r1" should eventually contain "e2  "
     # VPP: the plugin has both as ports, in a table that is not the
     # default one, and the addresses of both families went along.
-    And VPP command "show cradle" in namespace "r1" should eventually contain "ports:         2, 2 tables"
+    # The count of tables is left out on purpose: it is two when zebra-rs
+    # named a port before it knew of the VRF, the default table being one
+    # then, and one when it did not. Both happen.
+    And VPP command "show cradle" in namespace "r1" should eventually contain "ports:         2, "
+    And VPP command "show cradle" in namespace "r1" should eventually contain ", 4 moves of an interface"
     And VPP command "show interface address tap1" in namespace "r1" should eventually contain "L3 10.1.1.1/24 ip4 table-id"
     And VPP command "show interface address tap1" in namespace "r1" should eventually contain "L3 2001:db8:1::1/64 ip6 table-id"
     And VPP command "show interface address tap2" in namespace "r1" should eventually contain "L3 10.1.2.1/24 ip4 table-id"
@@ -94,7 +100,8 @@ Feature: An interface zebra-rs puts in a VRF is in that VRF's table in VPP
     And VPP is running in namespace "r1"
     # What VPP was told of ports so far: two, each moved into the table
     # once for IPv4 and once for IPv6.
-    Then VPP command "show cradle" in namespace "r1" should contain "ports:         2, 2 tables, 4 moves of an interface"
+    Then VPP command "show cradle" in namespace "r1" should contain "ports:         2, "
+    And VPP command "show cradle" in namespace "r1" should contain ", 4 moves of an interface"
     When I stop zebra-rs in namespace "r1"
     And I start zebra-rs in namespace "r1"
     And I apply config "r1.yaml" to namespace "r1"
@@ -107,7 +114,8 @@ Feature: An interface zebra-rs puts in a VRF is in that VRF's table in VPP
     And the zebra-rs log in namespace "r1" should contain "attached port e1 (ifindex"
     And the zebra-rs log in namespace "r1" should not contain "vrf 0)"
     # Nothing moved, and nothing was removed.
-    And VPP command "show cradle" in namespace "r1" should contain "ports:         2, 2 tables, 4 moves of an interface"
+    And VPP command "show cradle" in namespace "r1" should contain "ports:         2, "
+    And VPP command "show cradle" in namespace "r1" should contain ", 4 moves of an interface"
     And VPP command "show cradle" in namespace "r1" should contain "flushes:       0,"
     And VPP command "show interface address tap1" in namespace "r1" should contain "L3 10.1.1.1/24 ip4 table-id"
     And VPP command "show interface address tap2" in namespace "r1" should contain "L3 2001:db8:2::1/64 ip6 table-id"
@@ -120,7 +128,7 @@ Feature: An interface zebra-rs puts in a VRF is in that VRF's table in VPP
     Given the test topology exists
     And VPP is running in namespace "r1"
     When I apply command "delete interface e1 vrf" in namespace "r1"
-    Then command "ip -br link show master blue" in namespace "r1" should eventually not contain "e1"
+    Then command "ip -br link show master blue" in namespace "r1" should eventually not contain "e1  "
     And VPP command "show interface address tap1" in namespace "r1" should eventually contain "L3 10.1.1.1/24"
     And VPP command "show interface address tap1" in namespace "r1" should eventually not contain "table-id"
     # The other one stays, and so do the routes of the VRF.

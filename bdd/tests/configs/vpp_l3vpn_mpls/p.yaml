@@ -1,0 +1,40 @@
+# p: the core router between the two PEs, VPP as well. It runs no BGP and
+# knows no VRF: IS-IS level 2 with SR-MPLS on both links, and what it
+# forwards between the PEs are labels. loop0 has the node SID, index 2.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_l3vpn_mpls_p/cradle.sock
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.2/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.2/30
+- if-name: e1
+  ipv4:
+    address: 10.0.23.1/30
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: p
+    is-type: level-2-only
+    segment-routing: mpls
+    te-router-id: 192.168.1.2
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 2
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+    - if-name: e1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true

@@ -1,0 +1,95 @@
+# pe1, with the other model of the TTL of a label: pe1.yaml and
+# `mpls ttl propagate uniform`, nothing else. A label gets the TTL of the
+# packet it is put on, and the packet the TTL of the label that is taken
+# off: the hops of the provider count for the customer. zebra-rs says so
+# with each nexthop that has labels and each label of a VRF, so this is a
+# configuration to start with, not one to change to.
+mpls:
+  ttl:
+    propagate: uniform
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_l3vpn_mpls_pe1/cradle.sock
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+  ipv6:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+interface:
+- if-name: loop0
+  ipv4:
+    address: 192.168.1.1/32
+- if-name: e0
+  ipv4:
+    address: 10.0.12.1/30
+- if-name: e2
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: e1
+  vrf: cust
+  ebpf:
+    enabled: true
+  ipv4:
+    address:
+    - 10.1.1.1/24
+  ipv6:
+    address:
+    - 2001:db8:1::1/64
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: pe1
+    is-type: level-2-only
+    segment-routing: mpls
+    te-router-id: 192.168.1.1
+    interface:
+    - if-name: loop0
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 1
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.1.1
+    neighbor:
+    - remote-address: 192.168.1.3
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      update-source: 192.168.1.1
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 2001:db8:12::2
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: cust
+      rd: 65000:1
+      afi-safi:
+        ipv4:
+          redistribute:
+            connected: {}
+        ipv6:
+          redistribute:
+            connected: {}

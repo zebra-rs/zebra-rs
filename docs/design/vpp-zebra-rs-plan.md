@@ -1,7 +1,7 @@
 # zebra-rs on VPP — integration design (Plan A vs Plan B)
 
-Status: **Phases 0, 1, 2 and 2b of §9 are built and were run (§9.1 –
-§9.4); everything after them is a proposal.**
+Status: **Phases 0, 1, 2, 2b and 3 of §9 are built and were run (§9.1 –
+§9.6); everything after them is a proposal.**
 Written: 2026-12-07. Revised the same day: Plan B is now a grpc++ server
 inside VPP, not a separate daemon (D1); the plugin is carried privately (D7),
 targets VPP master (D8), and listens on a path socket (D9).
@@ -559,10 +559,14 @@ forwarding code. Appendix A has the RPC-by-RPC table.
   ARP and ND itself).
 - MPLS: swap, penultimate-hop pop, pop-and-lookup in a VRF, label imposition
   with up to 12 labels, pipe and uniform TTL at both ends. The proto's
-  defaults and VPP's differ, so the layer sets the mode explicitly.
+  defaults and VPP's differ, so the layer sets the mode explicitly. Built
+  and run in Phase 3 (§9.5).
 - SRv6 local SIDs: End, End.X, End.T, End.DT4, End.DT6, End.DX2/DX4/DX6, uN
-  and uA (NEXT-C-SID), with locator-prefix SIDs.
-- SRv6 encapsulation via SR policy plus steering, for H.Encaps and H.Insert.
+  and uA (NEXT-C-SID), with locator-prefix SIDs. Built and run in Phase 3,
+  but for End.DX2 (§9.6).
+- SRv6 encapsulation via SR policy, for H.Encaps and H.Insert. Built and
+  run in Phase 3: a policy for each nexthop with segments, and the routes
+  through it by a recursive path instead of VPP's steering (§9.6).
 - Bridge domains, access ports, VLAN sub-interfaces, static and learned MACs,
   MAC flush, and integrated routing through a BVI.
 - EVPN over VXLAN, single-homed: one VXLAN tunnel per (remote VTEP, VNI) in
@@ -581,10 +585,13 @@ forwarding code. Appendix A has the RPC-by-RPC table.
   preference. Making it independent of prefix count needs routes to recurse
   through a synthetic per-nexthop prefix *(inferred from the code, untested)*.
   An SRv6 repair path cannot be expressed as a backup at all.
-- **SRv6 encap.** Costs one policy per segment list and one steering entry per
-  prefix. The encap cannot be pinned to a chosen adjacency, and more than one
-  SID always gets a full SRH. Steered entries use the SR source at priority
-  0x10, the same as `lcp-rt`.
+- **SRv6 encap.** Costs one policy per nexthop with segments. The encap
+  cannot be pinned to a chosen adjacency: VPP sends the packet by its own
+  route to the first segment. More than one SID always gets a full SRH.
+  The address VPP knows a policy by is in the default table, and has to be
+  one that is routed nowhere. As built (§9.6) the routes are under the
+  plugin's own FIB source, so the priority of the SR source, 0x10 as
+  `lcp-rt`, does not come into it.
 - **GTP-U.** One tunnel interface per (peer, TEID); decap is keyed on the
   peer's address, not on the local destination as `GtpPdr` specifies.
 - **MAC learning events.** VPP's event channel allows a single subscriber,
@@ -610,9 +617,9 @@ Ordered by how much of the contract each one unblocks.
 | 2 | A way to make a bridge member non-flooding (the internal `VNET_FLOOD_CLASS_NO_FLOOD`) | Unicast label ≠ BUM label, aliasing-group members, DT2U next to DT2M |
 | 3 | SRv6 L2 endpoints: End.DT2U and End.DT2M (with Arg.FE2) and a bridgeable SRv6 L2 interface | All of EVPN over SRv6 |
 | 4 | An L2 multipath member (one bridged interface hashing onto several tunnels) | `SetEsNhg` aliasing and mass withdraw for VXLAN and SRv6 |
-| 5 | End.DT46 / uDT46, and one MPLS label serving both IPv4 and IPv6 | Per-VRF SIDs and labels shared by both families |
+| 5 | End.DT46 / uDT46, and one MPLS label serving both IPv4 and IPv6 | Per-VRF SIDs and labels shared by both families. **Both built, in the cradle plugin:** the label as a node in front of VPP's own disposition (§9.5), End.DT46 as a behaviour registered with VPP's SRv6 (§9.6). A uN with a table of its own (uDT46 as a prefix) is not. |
 | 6 | End.Replicate (RFC 9524), End.DX2V, End.M, REPLACE-C-SID, USP/USD | `SetReplSeg`, VLAN-demuxed E-Line, egress protection, RFC 9800 |
-| 7 | A primary/backup switch in the FIB, and SRv6 segments as a FIB path | Prefix-independent fast reroute, TI-LFA repairs |
+| 7 | A primary/backup switch in the FIB, and SRv6 segments as a FIB path | Prefix-independent fast reroute, TI-LFA repairs. A route through segments is a recursive FIB path as built (§9.6); the switch to a backup is not there, and a repair that ends on a node SID needs USD (item 6). |
 
 BFD is a mismatch rather than a gap. The contract offloads only Echo and a
 detection watchdog while zebra-rs keeps the state machine. VPP offers whole
@@ -767,6 +774,7 @@ What would reopen D1:
 | Real status codes: `UNIMPLEMENTED`, `FAILED_PRECONDITION`, `NOT_FOUND` | Everything is `INTERNAL` today and the client only logs it. |
 | Blackhole and unreachable routes | They are not teed today (`handle.rs:746`). On cradle a FIB miss falls through to the kernel; on VPP a miss is a drop, and a covering less-specific route would forward instead. |
 | Batch or streaming RPCs for IPv6 routes and deletes | `AddRoute4Batch` covers IPv4 adds only. zebra-rs makes up for part of it by sending a run of such calls at once: 45k routes a second against the 1M of the batch (§9.4). |
+| A TTL model, and the family of the payload, for a label that is popped and sent on (`MPLS_OP_SWAP` with a nexthop without labels) | `Ilm.ttl_uniform` is set for a label of a VRF alone. The hop before the last pops without knowing the model, so the plugin pops as in pipe, and a path in the uniform model loses that hop's count. And VPP's entry for the last label says what is under it, which the plugin has to guess from the gateway (§9.5). |
 | A delegated BFD session RPC (later) | The only BFD model VPP supports beyond punting. |
 | A stated rule for nexthop id lifetime, or `DelNexthop` (later) | Ids are never freed and ECMP groups get a fresh id per install. |
 
@@ -845,6 +853,19 @@ to the file is copied over the other two.
   (§9.4).** `GetCapabilities` when the engine comes up, then
   `ResyncBegin`, the ports, the replay, and `ResyncEnd` with the leftover
   sweep.
+- **Done: the walk for an engine which came up passes the leftover
+  labels by (§9.5).** A leftover of an earlier run is known to the RIB by
+  its label and its gateway. Teed, it made a pop of what the kernel, and
+  the engine until then, had as a swap.
+- **Done: the same walk passes the local SIDs by (§9.6).** A SID is in
+  the IPv6 table of the RIB for the show command. Teed as a route it led
+  out of the seg6 device, which an engine has no port for, or out of the
+  link of an adjacency SID. The tee re-sends the SIDs itself, from its
+  own record of them.
+- **Done: the LIB twin of an adjacency SID does not lend its address as
+  the source of an encapsulation (§9.6).** The source is the address of
+  the first local SID, and that one is `block:function`, the same on
+  every node.
 - **Gate features on capabilities.** The RPC exists and its answer is
   kept; nothing reads it yet but the resync.
 - **Graceful restart towards the neighbours (§9.4).** The router that
@@ -865,14 +886,19 @@ to the file is copied over the other two.
 All carried in the private branch (D7):
 
 - The `cradle` plugin (§4).
-- `__clib_export` markers on the `libvnet` functions it calls. One so far:
-  `ip6_mfib_interface_enable_disable` (§9.3). The functions of linux-cp it
-  needs are looked up by name when VPP starts, so the plugin loads without
+- `__clib_export` markers on the `libvnet` functions it calls. Three so
+  far: `ip6_mfib_interface_enable_disable` (§9.3), `mpls_disp_dpo_create`
+  (§9.5) and `sr_policy_del` (§9.6). `libvnet` is built with hidden visibility and the build checks
+  that everything a plugin in the tree uses is exported, so a missing one
+  fails the build and not the load. The functions of linux-cp the plugin
+  needs are looked up by name when VPP starts, so it loads without
   linux-cp too.
 - `linux-nl { no-route-sync }` (D4), in `lcp_nl.c` alone: linux-nl does not
   join the route groups of its notification socket, does not dump routes
   when it resynchronizes, and hands no route to its clients. Everything
   else is mirrored as before. It is a startup option only.
+- One fix in VPP's SRv6, found on the way (§9.6): a uA local SID did not
+  give back its adjacency when it was deleted (`sr_localsid.c`).
 - The forwarding plugin of §5.3.
 
 ---
@@ -890,7 +916,8 @@ All carried in the private branch (D7):
 | 5 — Forwarding plugin | §5.3 items 1–4. | vpp | Multihoming, E-Tree and EVPN-SRv6 scenarios pass. |
 | 6 — Remainder | §5.3 items 5–7, the GTP model, delegated BFD. | vpp, proto | Per feature. |
 
-Done as of 2026-12-08: Phases 0, 1, 2 and 2b (§9.1 – §9.4). Next is 3.
+Done as of 2026-12-08: Phases 0, 1, 2, 2b and 3 (§9.1 – §9.6). Next is
+Phase 4.
 
 Phase 0 needs no product code and tells us early whether linux-cp behaves
 under zebra-rs's protocol load. Phase 1 carries no routing feature on
@@ -1354,6 +1381,390 @@ Not done, or known and left:
 - The plugin's test has twelve cases now and passes as in §9.3, against
   a VPP started by hand.
 
+### 9.5 What Phase 3 built and found: MPLS
+
+Built on 2026-12-08, the MPLS half of the phase: in the plugin the labels
+of a nexthop, `AddIlm`, `DelIlm` and the dump of the labels (`l3.c`,
+`mpls_dpo.c`, `mpls_node.c`, `cradle.rst`), one export in `libvnet`, and
+in zebra-rs one change to the RIB and the feature `@vpp_l3vpn_mpls`. The
+contract did not change. The SRv6 half is §9.6.
+
+**What zebra-rs sends**
+
+Read off a lab of three VPP routers, two PEs and a P, with IS-IS SR-MPLS
+and an L3VPN:
+
+- A label of IS-IS is `MPLS_OP_SWAP` with a nexthop: gateway, interface
+  and the outgoing label for a node SID further away; gateway and
+  interface and no label for the node SID of the neighbour and for an
+  adjacency SID, which is a pop at the hop before the last.
+- The label of a VRF is `MPLS_OP_POP_L3` with the table, and a nexthop
+  with nothing in it. One label for the VRF, whichever family.
+- A route of the VPN is a route in the table of the VRF with one nexthop:
+  the gateway and interface of the IGP path, and both labels, the node
+  SID of the other PE and the label of its VRF. zebra-rs has resolved the
+  BGP next hop before it tees; the engine needs no recursion and no label
+  of another route.
+- Every interface of Linux gets `net.mpls.conf.<if>.input=1` from
+  zebra-rs. The contract says nothing of MPLS on a port.
+
+**The plugin**
+
+- **The labels of a nexthop are the label stack of a FIB path**, for a
+  route of either family and for a label which is swapped.
+  `mpls_pipe_ttl` is a TTL of 255 set on each label, as VPP's own default
+  for pipe is 64; without it the labels are uniform.
+- **A label is two entries of VPP's MPLS FIB**, one for when it is the
+  last of the stack and one for when it is not, and what they are is read
+  from the action and the nexthop: labels on the nexthop, a swap; a
+  gateway or an interface and none, a pop with the packet sent on (a path
+  with the label `pop`); nothing, the router's own label, popped and what
+  is under it looked up; `POP_L3`, the entry for the last label alone,
+  and the lookup in the table of the VRF. `POP_L2` is `UNIMPLEMENTED`
+  until Phase 4.
+- **One label for both families is a node of the plugin, with VPP's
+  forwarding behind it.** An entry of VPP for the last label of a stack
+  is for one payload protocol. The entry of a label which is looked up
+  leads to a DPO of the plugin, whose node `cradle-mpls-pop-ip` reads the
+  first four bits of the packet and hands it to VPP's disposition for
+  IPv4 or for IPv6, each stacked on a lookup in the table. The header
+  check and the TTL are VPP's. This is the MPLS half of §5.3 item 5, and
+  it did not need the forwarding plugin: some 250 lines, one more node on the
+  way of such a packet.
+- **It needed one more export.** `mpls_disp_dpo_create` is not exported
+  from `libvnet`, which is built with hidden visibility; the build checks
+  the exports the plugins of the tree use, so this fails at build time.
+  What the SRv6 half will want is not exported either:
+  `sr_localsid_add_del`, `sr_steering_policy`, `sr_set_source`
+  (`sr_policy_add` and the CLI functions are). It did without the three
+  (§9.6).
+- **MPLS is enabled on every interface linux-cp has a pair for**, from
+  the first label on, with MPLS table 0, which VPP does not have until
+  it is made. linux-cp then enables it on the tap and in Linux, and lets
+  the labelled packets Linux sends on a tap through to the wire. Without
+  that the BGP session between the loopbacks of the PEs does not come up:
+  Linux sends its packets with the label of the other PE's node SID.
+  That includes the interface to a customer, as it does in Linux under
+  zebra-rs.
+- **A label is in a resync as a route is.** It has an epoch, a label
+  which is sent again is changed where it is, with the entry kept unless
+  it becomes of another kind, and `ResyncEnd` removes those which were
+  not sent, counted with the routes. A label counts as a route of its
+  nexthop, so the nexthop stays while a label uses it.
+
+**With zebra-rs**
+
+- **An L3VPN over three VPP routers forwards.** A packet of the VPN
+  leaves the PE under two labels, the P pops the first, the other PE pops
+  the label of the VRF into its table. Seen in the traces of the three:
+  `mpls-label` imposition, `mpls-lookup` and `mpls-output` on the P,
+  `mpls-lookup`, `cradle-mpls-pop-ip`, `ip4-mpls-label-disposition-pipe`
+  and `lookup-ip4-dst` on the PE. The kernels of the PEs forwarded
+  nothing.
+- **The IPv6 routes of the VPN do not go through the P, and that is
+  zebra-rs, not VPP.** zebra-rs originates a VPNv6 route with an IPv6
+  next hop of its own only, it has no IPv4-mapped one (6VPE), and IS-IS
+  has no node SID for an IPv6 prefix over MPLS. So an IPv6 route of the
+  VPN needs a next hop that is reached without a label: in the lab a
+  link between the two PEs, with a VPNv6 session on it. A packet goes
+  over it under the label of the VRF alone, an IPv6 route with a label
+  over an IPv6 neighbour. Both families arrive under the same label,
+  24000, and both are forwarded.
+- **A zebra-rs which is killed and starts again finds its labels where
+  it left them**, with both PEs killed at once: VPP flushes nothing, and
+  the pings are answered again once the new runs have their sessions.
+  What is lost on the way was not measured: the feature pings after the
+  restart alone. In the SRv6 lab a ping between the kill and the restart
+  failed, for a reason which is BGP's and holds here as well (§9.6). The
+  labels of IS-IS are the same labels again. The label of
+  the VRF is not: 24000 is a leftover, which the new run hands out to
+  nobody, so the VRF gets 24001, and 24000 stays in the kernel and in VPP
+  for the two minutes to the leftover sweep and leaves both then, by
+  `DelIlm`.
+- **Found and fixed in zebra-rs: the leftover labels were teed.** The
+  RIB knows of a leftover its label and its gateway, from the kernel's
+  dump. The walk which re-sends the RIB to an engine that came up sent
+  that: for the node SID of the other PE a nexthop with a gateway and no
+  label, which the plugin, rightly, makes a pop of. VPP had the swap of
+  the earlier run until then, and had it again seconds later from IS-IS.
+  The walk passes a leftover by now (`cradle_rib_walk`). An engine which
+  kept its state has the earlier run's label whole, and loses it with the
+  kernel at the sweep; one which starts empty leaves the label to the
+  kernel.
+- **The TTL model is a property of what zebra-rs programs, when it
+  programs it.** `mpls ttl propagate uniform` is read when a nexthop or a
+  label is sent; one which is there keeps its model, on any engine. A
+  zebra-rs which starts with it sends its nexthops and the label of the
+  VRF uniform, and the plugin changes them where they are.
+- **A ping does not see the model here**, 62 either way. With pipe the
+  two PEs count and the P does not. With uniform the P should count too,
+  but it pops its label at the hop before the last, and the contract has
+  no model for such a label (§8.1): the plugin pops as in pipe, and the
+  count of the P is not handed to the label under it. Popping as in
+  uniform without knowing is the worse mistake: it would write the 255
+  of a pipe label into the packet.
+- BDD: `@vpp_l3vpn_mpls`, three VPP routers and two hosts, 7 scenarios
+  and 157 steps: the labels of IS-IS in VPP, the routes of the VPN under
+  their labels, pings of both families with the traces, a restart of
+  both PEs by SIGKILL into the uniform model, and a VRF taken out of BGP.
+  With it `@vpp_cradle`, `@vpp_vrf_cradle` and `@vpp_baseline` pass
+  against the debug build of the private VPP: 28 scenarios and 521 steps
+  in the four.
+
+Not done, or known and left:
+
+- **The payload under a label that is popped and sent on is taken to be
+  of the family of the gateway.** IPv6 over an IPv4 next hop under such a
+  label (6PE with penultimate hop popping) would be dropped by VPP's
+  check of the IPv4 header. The node which tells the families apart for
+  a lookup could do it here too. zebra-rs does not send such a path
+  today.
+- **A label has one nexthop.** zebra-rs tees the first member of an ECMP
+  label, and the contract has no group for one.
+- **Two members of a group with the same gateway and interface and
+  different labels** are one path in VPP's FIB. The first is used.
+- **MPLS per port.** Enabled everywhere, as in Linux; a port flag in the
+  contract would let the engine refuse labels from a customer.
+- **Not specific to VPP, seen in the lab:** `delete router bgp vrf`
+  takes the label of the VRF away and leaves the routes the VRF had
+  imported, in the kernel and so in VPP.
+- **No measurement.** The numbers of §9.3 and §9.4 are for IP routes;
+  labelled forwarding and the cost of the extra node were not measured,
+  and the release build of the private VPP is older than the fork's
+  master.
+- The plugin's test has fourteen cases, with the labels of a nexthop,
+  each kind of incoming label and its change in place, and labels in a
+  resync and in a flush. It forwards no packet: that is the feature
+  above.
+
+### 9.6 What Phase 3 built and found: SRv6
+
+Built on 2026-12-08, the SRv6 half of the phase, which ends it: in the
+plugin `AddLocalSid`, `DelLocalSid`, `SetSrv6EncapSource`, the segments of
+a nexthop and the dump of both (`srv6.c`, `srv6_node.c`, some 1,300 lines,
+and what `l3.c` asks of them), in `libvnet` one export and one fix, and in
+zebra-rs two fixes and the feature `@vpp_l3vpn_srv6`. The contract did not
+change.
+
+**What zebra-rs sends**
+
+Read off a lab of three VPP routers, two PEs and a P, with IS-IS SRv6 in
+micro-SIDs, the block `fcbb:bbbb::/32` and node N at `fcbb:bbbb:N::/48`,
+and an L3VPN of both families:
+
+- **Four local SIDs for a PE**, none with a flavor: uN,
+  `fcbb:bbbb:N::/48` with a block of 32 bits, the node; uA,
+  `fcbb:bbbb:N:e000::/128`, with the neighbour, its interface and the id
+  of a nexthop, the adjacency as an address of its own; the LIB twin of
+  that uA, `fcbb:bbbb:e000::/48`, block and function without the node,
+  for a packet whose uN is shifted out already; and End.DT46,
+  `fcbb:bbbb:N:40::/128` with the table of the VRF, one SID for both
+  families.
+- `SetSrv6EncapSource`, once, with the address of the first local SID it
+  installs.
+- A route of the VPN is a route in the table of the VRF with one nexthop:
+  the gateway and interface of the IGP path, and one segment, the End.DT46
+  SID of the other PE, as H.Encaps. The IPv4 and the IPv6 routes share
+  the nexthop.
+- The VPNv4 and the VPNv6 routes come over one session between IPv6
+  loopbacks, with the address of the locator as next hop. The core needs
+  IPv6 alone for both families, where over MPLS the IPv6 routes needed a
+  link of their own (§9.5).
+- The locators of the other routers are plain IPv6 routes of IS-IS.
+
+**The plugin**
+
+- **A local SID is a local SID of VPP's SRv6**, made by the function
+  behind `sr localsid` (`sr_cli_localsid`), which `libvnet` exports where
+  it does not export `sr_localsid_add_del`. End, End.X, End.T, End.DT4,
+  End.DT6, End.DX4 and End.DX6 are VPP's of the name, PSP is VPP's
+  `end psp`. uN is VPP's uN which shifts while a micro-SID follows and
+  goes on with the SRH when none does. A uA of 128 bits is an End.X,
+  nothing can follow in such an address; its LIB twin is VPP's uA, which
+  shifts by the length less the block. The adjacency is the neighbour and
+  the interface of the call, by the pair of linux-cp, or the gateway of
+  the nexthop it names. A table a SID looks up in is made first if it is
+  not there. Everything else is `UNIMPLEMENTED`: the L2 behaviours until
+  Phases 4 and 5, a uN with a table of its own, and the flavors USP and
+  USD, which VPP's End does not do: it drops where they would pop.
+- **End.DT46 is a behaviour of the plugin, registered with VPP's SRv6**
+  (`sr_localsid_register_function`). So the SID is in `show sr localsids`
+  with its counters like any other, and can be made by hand:
+  `sr localsid address … behavior cradle.dt46 <table>`. Its node,
+  `cradle-srv6-end-dt46`, goes over the extension headers to what is
+  carried, drops a packet whose SRH has segments left, and hands IPv4 to
+  `ip4-lookup` and IPv6 to `ip6-lookup` in the tables of the VRF. This is
+  the SRv6 half of §5.3 item 5, some 200 lines and again without the
+  forwarding plugin. The keyword is not `end.dt46`: VPP's CLI tries its
+  own behaviours first and does not look for the end of the word, so
+  `end.dt46 55` is read as `end.dt4 6`.
+- **A nexthop with segments is an SR policy, and a route through it is a
+  recursive path.** VPP's steering was the plan (§5.2): an entry for each
+  prefix, under the SR source. Instead the policy has an address of its
+  own, the binding SID VPP wants of it anyway: `srv6-bsid-prefix` of the
+  plugin's stanza, by default `fd63:7261:646c:6500::/64`, with the id of
+  the nexthop in the last 32 bits. The plugin keeps two IPv6 tables of
+  its own which no interface is in, one for the IPv4 routes and one for
+  the IPv6 routes, and in each that address leads to what the policy does
+  to a packet of that family. A route through the nexthop is a path
+  through the address in the table of its family, under the plugin's own
+  source as every route of the client is. So there is one policy for a
+  nexthop and nothing for a prefix, segments which change change one
+  policy and every route follows, and a group may have such a member
+  beside plain ones. It is the "segments as a FIB path" of §5.3 item 7 as
+  far as stock VPP goes, and `sr_steering_policy`, which is not exported,
+  is not needed.
+- **Such a route is exempt from the loose check of the source**, as the
+  routes of VPP's own steering are. A route through a DPO has no
+  interface to check a source against, and `ip4-local` dropped the ping
+  of a host to the address of the far PE in the VRF, whose answer came
+  back from behind such a route.
+- **The source of the encapsulation is given to each policy.**
+  `sr_policy_add` takes one; `SetSrv6EncapSource` with another address
+  makes the policies anew, with the workers stopped. VPP's own
+  `set sr encaps source` is left alone, and `sr_set_source`, not
+  exported, is not needed either. A flush forgets the source.
+- **What VPP decides and the nexthop does not.** With one segment VPP
+  sends no SRH, the outer IPv6 header alone, and that is what the VPN of
+  the lab is carried in. The gateway and the interface of the nexthop are
+  not used: VPP sends the packet by its own route to the first segment in
+  the default table, which in the lab is the same way (§5.2). H.Insert is
+  taken for an IPv6 route and is `INVALID_ARGUMENT` for an IPv4 one. A
+  label through a nexthop with segments is `UNIMPLEMENTED`. Sixteen
+  segments at most.
+- **A policy VPP refuses leaves a nexthop which refuses its routes.** The
+  one case seen is a binding address which is taken:
+  `FAILED_PRECONDITION`, the nexthop is kept with its segments and
+  without a policy, `show cradle` counts it, and a route through it is
+  refused until the nexthop is set again and taken.
+- **One export and one fix in `libvnet`.** `sr_policy_del` was not
+  exported where `sr_policy_add` is. And a uA local SID kept its
+  adjacency locked for good when it was deleted: the delete in
+  `sr_cli_localsid` gives the adjacency back for End.X and the DX
+  behaviours and had not been told of uA.
+- **A SID is in a resync as a route is.** It has an epoch; one which is
+  set again as it is stays in VPP untouched, with its counters; one which
+  changed is taken out and made again; `ResyncEnd` removes those which
+  were not sent, counted with the routes. A policy goes with its nexthop.
+  A table a SID looks up in is in use.
+- Every call into VPP's SRv6 is made with the workers stopped.
+
+**With zebra-rs**
+
+- **An L3VPN of both families over three VPP routers forwards.** The
+  hosts ping each other over IPv4 and IPv6, with a TTL of 62, and each
+  the address of the far PE in the VRF. The PE counts the packets in
+  `sr-pl-rewrite-encaps`, the P forwards an IPv6 packet from
+  `fcbb:bbbb:1:…` by its IS-IS route to the locator of the other PE, and
+  that PE's trace has `cradle-srv6-end-dt46: table 1, the packet is IPv4`
+  and `… is IPv6`, then the rewrite to the host. The kernels of the PEs
+  forwarded no IPv4 packet. Their count of forwarded IPv6 packets stood
+  at 1 after the start, 2 on the P, and did not grow with the pings; what
+  the one or two were was not found out, and the feature does not assert
+  it.
+- **The micro-SIDs were run by hand**, with the plugin's test client in
+  the lab, as zebra-rs sends one segment and no carrier: a route through
+  `fcbb:bbbb:2:3:40::` is shifted by the uN of the P to
+  `fcbb:bbbb:3:40::`; through `fcbb:bbbb:2:e001:3:40::` by the uN and
+  then by the LIB twin of the uA, out of its adjacency; and two segments,
+  `fcbb:bbbb:2::` and `fcbb:bbbb:3:40::`, travel in an SRH which the P
+  steps through and the End.DT46 node passes over at the end.
+- **Found and fixed in zebra-rs: the walk for an engine which came up
+  sent the local SIDs as routes.** A SID is in the IPv6 table of the RIB.
+  The walk sent it as a route out of the device the seg6local routes of
+  Linux hang on, which the engine has no port for, and the uA out of its
+  link: four calls for a PE, to be refused or, worse, taken. The walk
+  passes them by now (`cradle_rib_walk`); the tee sends the SIDs from its
+  own record.
+- **Found and fixed in zebra-rs: the source of the encapsulation was
+  `fcbb:bbbb:e000::`**, the LIB twin of the uA when that was the first
+  SID installed: an address every node of the domain has and none is
+  reached by. The twin is no candidate now
+  (`is_encap_source_candidate`). The source is still whichever other SID
+  comes first, `fcbb:bbbb:1::` in one run and `fcbb:bbbb:1:e000::` in
+  another, both in the locator of the node.
+- **A zebra-rs which is killed and starts again finds its SIDs and its
+  segments where it left them**, with both PEs killed at once. After the
+  kill the PE which went first has its SIDs and its routes with their
+  segments, the other its SIDs. The new run sets each SID again and VPP
+  keeps the one it has:
+  `SIDs: 4, 8 set, 0 deleted`, no flush, no call refused, and the pings
+  are answered once BGP is up again.
+- **It is not hitless, and that is BGP.** A ping between the kill and the
+  restart failed. The PE whose zebra-rs was killed second had outlived
+  the first by an instant: the kernel of the first closed the BGP
+  session of the dead process, and the second took the two routes it had
+  from it out of its kernel and out of VPP, as a BGP speaker without
+  graceful restart does. This is what §9.4 found for the neighbours of a
+  router which restarts, and it is why the feature looks at what VPP
+  holds between the kill and the start and does not ping. What the
+  engine keeps is of use to the VPN where BGP restarts gracefully (§8.2,
+  question 7).
+- **The resync of the new run ended with nothing to remove**, two
+  minutes on, at the leftover sweep: `0 routes, 0 nexthops and 0 ports`.
+  zebra-rs keeps the ids of the nexthop objects it finds in the kernel,
+  so the nexthop with the segments has its id again, the policy of the
+  earlier run is the policy of the new one, and it was never taken out
+  of VPP. The pings were answered after the sweep as before it.
+- **A VRF taken out of BGP takes its SID out of VPP**, by `DelLocalSid`,
+  and the other PE loses the routes of both families. The uN stays.
+- BDD: `@vpp_l3vpn_srv6`, three VPP routers and two hosts, 7 scenarios
+  and 170 steps: the SIDs of IS-IS and of the VRF in VPP, the routes of
+  the VPN through their segments, pings of both families with the
+  traces, a restart of both PEs by SIGKILL, and a VRF taken out of BGP.
+  It passed three times in a row. With it `@vpp_cradle`,
+  `@vpp_l3vpn_mpls`, `@vpp_vrf_cradle` and `@vpp_baseline` pass against
+  the debug build of the private VPP: 35 scenarios and 694 steps in the
+  five.
+- **A needle of `@vpp_vrf_cradle` was a race, found in that run.** It
+  wanted two tables of the plugin, the VRF's and the default one, and
+  the plugin has the default one only when zebra-rs named a port before
+  it knew of the VRF. Both orders happen. The feature no longer counts
+  the tables.
+
+Not done, or known and left:
+
+- **USP and USD are refused**, so a locator configured with one of them
+  gets no SID in VPP. Dropping the flavor without saying so would pass
+  the call and drop the packets the flavor is for. zebra-rs sends none
+  in the lab. TI-LFA repairs which end on a node SID want USD (§5.3
+  item 6).
+- **A uN with a table of its own**, and End.DX2 and the other L2
+  behaviours.
+- **VPP's uA shifts always.** At the end of a carrier it should go on
+  with the next segment of the SRH, as VPP's uN does; it shifts in
+  zeroes and sends that out of the adjacency. The 128-bit uA is not
+  touched by it, being an End.X here.
+- **End.X, End.DX4 and End.DX6 were not run:** no SID of them was made.
+  They are made as the uA of 128 bits is, which zebra-rs made in the lab
+  and which no packet went through. A SID with an adjacency needs an
+  interface with a pair of linux-cp, and the plugin's own test has none.
+- **The binding addresses are addresses of the default table.** VPP puts
+  them there itself, so a packet which is sent to one gets the segments.
+  The prefix has to be one nothing routes towards the router; the
+  default is a ULA made up for it.
+- **The encapsulation cannot be pinned to the gateway of the nexthop**
+  (§5.2). With TI-LFA, where the segments are a way around what the
+  route to the first segment would take, this is the thing to solve.
+- **A nexthop whose segments are taken away** leaves the routes through
+  it without a path until they are sent again. zebra-rs was not seen to
+  do it.
+- **A SID which changes and cannot be made again is gone**; the old one
+  is taken out first.
+- **The source of the encapsulation is not configured in zebra-rs.** It
+  is the first SID installed, and so not the same in every run. A change
+  of it makes every policy of the router anew.
+- **Found in VPP, not fixed:** `sr localsid … behavior end.dt4 <table>`,
+  and so End.T and End.DT6, with a table which is not there makes a SID
+  with no table at all, and `show sr localsids` then stops VPP on an
+  assertion in a debug build. The plugin makes the table first and is
+  not exposed to it; an operator at the CLI is.
+- **No measurement**, as for MPLS: neither the forwarding rate through a
+  policy nor the cost of the End.DT46 node.
+- The plugin's test has sixteen cases, two of them new, for the SIDs and
+  for the segments, and the resync and the flush with both. It forwards
+  no packet.
+
 ---
 
 ## 10. Risks
@@ -1393,7 +1804,9 @@ Not done, or known and left:
   that cheap.
 - **FIB source priorities.** SR steering and `lcp-rt` share priority 0x10;
   which wins on the same prefix is untested. Mitigation: D4 — with
-  `no-route-sync` linux-nl installs no route — and a Phase 3 test.
+  `no-route-sync` linux-nl installs no route. As built there is no
+  steering entry either (§9.6): the SR source has the binding addresses
+  of the policies alone.
 - **The synchronous tee** makes full-table convergence slow until Phase 2b.
 - **Tunnel-interface scale** for large EVPN fabrics is unmeasured.
 - **Licensing.** Carried privately (D7), so upstream licensing does not
@@ -1442,6 +1855,13 @@ Still open:
    the proto is the original (§8.1). The eBPF engine can answer
    `GetCapabilities` without doing more; a resync there is its own piece
    of work.
+9. **Is a SID with USP or USD refused, or made without the flavor?** VPP
+   does neither flavor. The plugin refuses (§9.6), which leaves the SID
+   out of VPP; the other way the call passes and the packets the flavor
+   is for are dropped.
+10. **Where does the source of an SRv6 encapsulation come from?** zebra-rs
+    sends the first local SID it installs (§9.6). A configured address,
+    the loopback, would be the same in every run.
 
 ---
 
@@ -1461,16 +1881,17 @@ them.
 | `SetNexthop`, `SetNexthopGroup` | No VPP object; held by the layer and inlined as path sets | compose |
 | `AddRoute4/6`, `DelRoute4/6`, `AddRoute4Batch` | `ip_route_add_del_v2` under the layer's own FIB source | direct |
 | `SetNeighbor4/6` | `ip_neighbor_add_del` | direct |
-| `AddIlm`/`DelIlm`: swap, pop-to-IP, pop | `mpls_route_add_del` (EOS and non-EOS entries), `sw_interface_set_mpls_enable` | direct; one label for both families is a gap |
+| `AddIlm`/`DelIlm`: swap, pop-to-IP, pop | `mpls_route_add_del` (EOS and non-EOS entries), `sw_interface_set_mpls_enable` | direct; one label for both families is a node of the plugin (§9.5). **Built.** |
 | `AddIlm`: pop-to-L2 | `INTERFACE_RX` path into an L2-only MPLS tunnel in the bridge domain | compose |
-| `Nexthop.labels`, `mpls_pipe_ttl`, `Ilm.ttl_uniform` | `fib_path.label_stack` with `is_uniform` | direct |
-| `Nexthop.segs`, `encap_mode` | `sr_policy_add_v2` plus `sr_steering_add_del` per prefix | compose |
+| `Nexthop.labels`, `mpls_pipe_ttl`, `Ilm.ttl_uniform` | `fib_path.label_stack` with `is_uniform` | direct. **Built** (§9.5). |
+| `Nexthop.segs`, `encap_mode` | `sr_policy_add_v2` per nexthop; a route is a recursive path through the binding SID in a table of the plugin, not `sr_steering_add_del` per prefix | compose. **Built** (§9.6). |
 | `Nexthop.backup_id` | Path preference; recursion through a synthetic nexthop prefix | compose, untested; SRv6 repair is a gap |
 | `Nexthop.gtp_*`, `AddGtpPdr`/`DelGtpPdr` | `gtpu_add_del_tunnel_v2` per (peer, TEID) | compose, decap key differs |
 | `Nexthop.vxlan_*`, `SetVni` (L3) | L3VNI bridge domain, BVI, tunnel, `l2fib_add_del`, static neighbour | compose |
-| `AddLocalSid`: End, End.X, End.T, DT4, DT6, DX2/4/6, uN, uA | `sr_localsid_add_del_v2` | direct |
-| `AddLocalSid`: DT46, DT2U, DT2M, DX2V, End.Replicate, End.M, REPLACE-C-SID; USP/USD | — | gap |
-| `SetSrv6EncapSource` | `sr_set_encap_source`; existing policies keep the old source | direct with caveat |
+| `AddLocalSid`: End, End.X, End.T, DT4, DT6, DX2/4/6, uN, uA | `sr_localsid_add_del_v2` | direct. **Built** but for DX2 (§9.6). |
+| `AddLocalSid`: DT46 | A behaviour of the plugin, registered with VPP's SRv6 | **Built** (§9.6). |
+| `AddLocalSid`: DT2U, DT2M, DX2V, End.Replicate, End.M, REPLACE-C-SID; USP/USD; a uN with a table | — | gap |
+| `SetSrv6EncapSource` | The source of each policy; a change makes the policies anew | compose. **Built** (§9.6). |
 | `SetVni`, `SetVtepSource`, `AddFdbRemote` (VTEP), `AddReplSlot` (VTEP) | `vxlan_add_del_tunnel_v3` per (VTEP, VNI), bridged with a split-horizon group; `l2fib_add_del` | compose |
 | `AddFdbRemote`, `AddReplSlot` (PE + label) | `mpls_tunnel_add_del` (L2-only) per (PE, label), bridged | compose; differing unicast and BUM labels need §5.3 item 2 |
 | `AddFdbRemote`, `AddReplSlot` (SID) | — | gap |

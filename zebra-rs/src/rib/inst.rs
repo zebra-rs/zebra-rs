@@ -6033,7 +6033,14 @@ impl Rib {
             }
         }
         for (prefix, entries) in self.table_v6.iter() {
-            if let Some(entry) = entries.iter().find(|e| e.is_fib())
+            // Not a local SID, which is in this table for the show command
+            // (`sid_rib_insert`): the tee sends those as SIDs, from its own
+            // record of them (`CradleFib::replay`). As a route one would
+            // lead out of the seg6 device, which an engine has no port for,
+            // or out of the link of an adjacency SID, in the SID's place.
+            if let Some(entry) = entries
+                .iter()
+                .find(|e| e.is_fib() && !is_seg6local_entry(e))
                 && self
                     .fib_handle
                     .cradle_route_resync_v6(&prefix, entry, 0)
@@ -6068,9 +6075,17 @@ impl Rib {
         // service label is programmed once, at config load, which is exactly
         // when the tee is still connecting — so without this walk the label
         // FIB stays permanently empty for anything installed in that window.
+        //
+        // Not an earlier run's leftover (`ilm_leftover`): that entry holds
+        // the label in the kernel's name and knows of its next hop the
+        // gateway alone, no interface and no outgoing label. An engine
+        // given that would pop where the kernel swaps. One which kept its
+        // state over our restart has what the earlier run sent, whole, and
+        // loses it with the kernel at the leftover sweep; one which starts
+        // empty leaves the label to the kernel.
         let mut ilms = 0usize;
         for (label, entries) in self.ilm.iter() {
-            if let Some(entry) = entries.iter().find(|e| e.selected)
+            if let Some(entry) = entries.iter().find(|e| e.selected && !e.stale)
                 && self.fib_handle.cradle_ilm_resync(*label, entry).await
             {
                 ilms += 1;
@@ -9851,6 +9866,43 @@ mod ilm_leftover_tests {
         assert_eq!(queued(), before + 2);
     }
 
+    /// The engine is not told of a leftover: the RIB knows its label and
+    /// its gateway and no more, and an engine which was given that would
+    /// pop where the kernel swaps. The walk for an engine which came up
+    /// passes it by, and names an ILM which is live.
+    #[tokio::test]
+    async fn the_walk_for_the_engine_passes_a_leftover_by() {
+        const ENGINE: &str = "unix:/nonexistent/zebra-rs-test/cradle.sock";
+        let up = || Message::CradleEngineUp {
+            endpoint: ENGINE.to_string(),
+            resync: true,
+        };
+        let mut rib = Rib::new(false).expect("rib");
+        rib.fib_handle.set_cradle(Some(ENGINE));
+        let stats = rib.fib_handle.cradle.as_ref().unwrap().tee_stats();
+        let queued = || stats.queued.load(std::sync::atomic::Ordering::Relaxed);
+
+        // What an engine which comes up is sent when there is no label.
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        let without = queued() - before;
+
+        rib.ilm_leftover(16003, RibType::Isis, Some("10.0.0.2".parse().unwrap()));
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        assert_eq!(queued() - before, without, "nothing for the leftover");
+
+        // One the tee has not seen, as one installed before the tee was
+        // there: that is what the walk is for.
+        let mut entry = live(RibType::Isis, "10.0.0.3");
+        entry.selected = true;
+        rib.ilm.insert(16004, vec![entry]);
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        assert!(queued() - before > without, "the live one is sent");
+    }
+
     /// The word that the engine is up and the tee to it follow from the
     /// same configuration, in either order.
     #[tokio::test]
@@ -10987,6 +11039,60 @@ mod sid_device_tests {
         rib.sid_interface_commit().await;
         assert_eq!(told(&mut early), ["sr0"]);
         assert_eq!(told(&mut late), ["rif0", "sr0"]);
+    }
+
+    /// A local SID is in the IPv6 table for `show ipv6 route` to list, and
+    /// it reaches an engine as a SID, from the tee's own record of them
+    /// (`CradleFib::replay`). The walk for an engine which came up passes
+    /// it by: sent as a route it would be one out of the seg6 device, which
+    /// an engine has no port for, or out of the link of an adjacency SID,
+    /// which would take the place of the SID.
+    #[tokio::test]
+    async fn the_walk_for_the_engine_passes_a_local_sid_by() {
+        const ENGINE: &str = "unix:/nonexistent/zebra-rs-test/cradle.sock";
+        let up = || Message::CradleEngineUp {
+            endpoint: ENGINE.to_string(),
+            resync: true,
+        };
+        let mut rib = rib(true);
+        rib.fib_handle.set_cradle(Some(ENGINE));
+        let stats = rib.fib_handle.cradle.as_ref().unwrap().tee_stats();
+        let queued = || stats.queued.load(std::sync::atomic::Ordering::Relaxed);
+
+        // What an engine which comes up is sent when there is no SID.
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        let without = queued() - before;
+
+        let mut decap = sid("fcbb:bbbb:1:40::", SidBehavior::EndDT46);
+        decap.ifindex = SR0;
+        let mut adj = sid("fcbb:bbbb:1:e000::", SidBehavior::UA);
+        adj.ifindex = RIF0;
+        adj.nh6 = Some("2001:db8:12::2".parse().unwrap());
+        rib.sid_rib_insert(&decap);
+        rib.sid_rib_insert(&adj);
+        assert_eq!(rib.table_v6.iter().count(), 2);
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        assert_eq!(queued() - before, without, "nothing for the SIDs");
+
+        // A route to the same prefix is sent, whichever comes first.
+        let prefix: Ipv6Net = "fcbb:bbbb:1:40::/128".parse().unwrap();
+        let mut route = RibEntry::new(RibType::Isis);
+        route.set_valid(true);
+        route.set_selected(true);
+        route.set_fib(true);
+        route.nexthop = Nexthop::Uni(NexthopUni {
+            addr: "fe80::2".parse().unwrap(),
+            ifindex_origin: Some(RIF0),
+            valid: true,
+            ..Default::default()
+        });
+        rib.table_v6.entry(prefix).or_default().push(route);
+        let before = queued();
+        rib.process_msg(up(), RT_TABLE_MAIN).await;
+        assert!(queued() - before > without, "the route is sent");
     }
 }
 
