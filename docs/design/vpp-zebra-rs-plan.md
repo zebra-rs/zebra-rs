@@ -1,7 +1,7 @@
 # zebra-rs on VPP — integration design (Plan A vs Plan B)
 
-Status: **Phases 0, 1, 2, 2b, 3 and 4 of §9 are built and were run (§9.1 –
-§9.7); everything after them is a proposal.**
+Status: **Phases 0, 1, 2, 2b, 3, 4 and 5 of §9 are built and were run (§9.1
+– §9.8); everything after them is a proposal.**
 Written: 2026-12-07. Revised the same day: Plan B is now a grpc++ server
 inside VPP, not a separate daemon (D1); the plugin is carried privately (D7),
 targets VPP master (D8), and listens on a path socket (D9).
@@ -621,12 +621,12 @@ Ordered by how much of the contract each one unblocks.
 
 | # | New code | Unblocks |
 |---|---|---|
-| 1 | An L2 output feature that filters on (ingress interface, egress interface, BUM or unicast) | DF/non-DF filter, local bias, ESI-label split horizon, E-Tree toward remote leaves, per-ingress slot selection |
+| 1 | An L2 output feature that filters on (ingress interface, egress interface, BUM or unicast) | DF/non-DF filter, local bias, ESI-label split horizon, E-Tree toward remote leaves, per-ingress slot selection. **Built, in the cradle plugin, and not as one feature** (§9.8): an interface of the plugin which stands in the flood list for another one, so that the flooded frames are told from the others, and an output feature for the leaf ports alone. |
 | 2 | A way to make a bridge member non-flooding (the internal `VNET_FLOOD_CLASS_NO_FLOOD`) | Unicast label ≠ BUM label, aliasing-group members, DT2U next to DT2M. **Needs no new code in-process:** the plugin sets the flood class of its tunnels (§9.7). |
-| 3 | SRv6 L2 endpoints: End.DT2U and End.DT2M (with Arg.FE2) and a bridgeable SRv6 L2 interface | All of EVPN over SRv6 |
-| 4 | An L2 multipath member (one bridged interface hashing onto several tunnels) | `SetEsNhg` aliasing and mass withdraw for VXLAN and SRv6 |
+| 3 | SRv6 L2 endpoints: End.DT2U and End.DT2M (with Arg.FE2) and a bridgeable SRv6 L2 interface | All of EVPN over SRv6. **Built, in the cradle plugin** (§9.8): one behaviour for both, registered with VPP's SRv6, the same interface of the plugin as what encapsulates, and End.DX2 for VPWS. |
+| 4 | An L2 multipath member (one bridged interface hashing onto several tunnels) | `SetEsNhg` aliasing and mass withdraw for VXLAN and SRv6. **Built, in the cradle plugin** (§9.8), the same interface again, for MPLS as well. |
 | 5 | End.DT46 / uDT46, and one MPLS label serving both IPv4 and IPv6 | Per-VRF SIDs and labels shared by both families. **Both built, in the cradle plugin:** the label as a node in front of VPP's own disposition (§9.5), End.DT46 as a behaviour registered with VPP's SRv6 (§9.6). A uN with a table of its own (uDT46 as a prefix) is not. |
-| 6 | End.Replicate (RFC 9524), End.DX2V, End.M, REPLACE-C-SID, USP/USD | `SetReplSeg`, VLAN-demuxed E-Line, egress protection, RFC 9800 |
+| 6 | End.Replicate (RFC 9524), End.DX2V, End.M, REPLACE-C-SID, USP/USD | `SetReplSeg`, VLAN-demuxed E-Line, egress protection, RFC 9800. A VLAN of a port as an E-Line is built without the table of End.DX2V (§9.8): zebra-rs gives each service a SID of its own. |
 | 7 | A primary/backup switch in the FIB, and SRv6 segments as a FIB path | Prefix-independent fast reroute, TI-LFA repairs. A route through segments is a recursive FIB path as built (§9.6); the switch to a backup is not there, and a repair that ends on a node SID needs USD (item 6). |
 
 BFD is a mismatch rather than a gap. The contract offloads only Echo and a
@@ -853,6 +853,16 @@ to the file is copied over the other two.
   supervisor loop (`cradle/supervisor.rs`, `run_external`), one `GetStats`
   per second, with the instance id of §4.4. `system ebpf enabled` stays the
   managed eBPF engine and must not be set on a VPP host.
+  **The probe is opt-in since 2026-12-08: `system cradle probe`, off by
+  default.** With another engine a probe missed its budget of two seconds
+  while the engine was fine, and took it down. Without the leaf the
+  engine is reported up once, when the tee is enabled, programmed once,
+  and never declared down: a VPP which restarts under a running zebra-rs
+  is not noticed, and zebra-rs is restarted after it. The configurations
+  of the features which restart VPP (`@vpp_cradle`, `@vpp_vrf_cradle`,
+  `@vpp_l3vpn_mpls`, `@vpp_l3vpn_srv6`) and of `bdd/vpp-lab` set the leaf.
+  The EVPN and VPWS features do not restart VPP and run without it, those
+  of Phase 5 among them. Question 6 of §11 is what this leaves open.
 - **Done: the tee is off the RIB loop (§9.4).** Operations are queued to a
   connection task, as the FPM tee already did (`fib/fpm/client.rs`), and
   route operations are batched. The mirror is updated before the call is
@@ -943,11 +953,11 @@ All carried in the private branch (D7):
 | 2b — Tee throughput | The tee off the RIB loop (§8.2), `GetCapabilities`, resync markers. | zebra-rs, proto, vpp | The RIB loop no longer waits on the engine; a zebra-rs restart does not drop traffic. |
 | 3 — MPLS and SRv6 L3 | ILM, label imposition, TTL modes; local SIDs; SRv6 encap through policy and steering. | vpp | L3VPN over MPLS and over SRv6 scenarios pass. |
 | 4 — L2 and single-homed EVPN | Bridge domains, tunnel-per-remote lifecycle, FDB, `WatchFdb`, VNI and VTEP, symmetric IRB, VPWS. | vpp | EVPN-VXLAN, single-homed EVPN-MPLS and VPWS scenarios pass. |
-| 5 — Forwarding plugin | §5.3 items 1–4. | vpp | Multihoming, E-Tree and EVPN-SRv6 scenarios pass. |
+| 5 — Forwarding plugin | §5.3 items 1–4. Built inside the cradle plugin, not as a plugin of its own (§9.8). | vpp | Multihoming, E-Tree and EVPN-SRv6 scenarios pass. |
 | 6 — Remainder | §5.3 items 5–7, the GTP model, delegated BFD. | vpp, proto | Per feature. |
 
-Done as of 2026-12-08: Phases 0, 1, 2, 2b, 3 and 4 (§9.1 – §9.7). Next is
-Phase 5.
+Done as of 2026-12-08: Phases 0, 1, 2, 2b, 3, 4 and 5 (§9.1 – §9.8). Next
+is Phase 6.
 
 Phase 0 needs no product code and tells us early whether linux-cp behaves
 under zebra-rs's protocol load. Phase 1 carries no routing feature on
@@ -1968,13 +1978,15 @@ Not done, or known and left:
 
 - **Everything with more than one PE at a site:** Ethernet segments, the
   designated forwarder, aliasing, the ESI label. A call which names a
-  segment is refused. Phase 5.
-- **E-Tree and EVPN over SRv6**, refused likewise.
+  segment is refused. Phase 5, built since (§9.8).
+- **E-Tree and EVPN over SRv6**, refused likewise, and built since (§9.8).
 - **A PE which is reached by a route to a prefix and not to its
   address**, when that route has no label: the implicit null label is
   taken to be on host routes only.
 - **A label under the label of an instance**, such as a flow label or an
-  ESI label: the entry is for the last label alone.
+  ESI label: the entry is for the last label alone. The ESI label and
+  the label of the leaves are read since Phase 5 (§9.8); a flow label is
+  not.
 - **Unicast and BUM labels which differ.** zebra-rs advertises one label
   for an instance. Two would be two tunnels to one PE, of which one is
   not flooded to, and the plugin makes a tunnel for each label already.
@@ -1996,6 +2008,171 @@ Not done, or known and left:
   their remotes over VXLAN and over MPLS, the L3 VNI, the refusals, and a
   resync of each. It has no port, so it makes no cross-connect and
   forwards no packet.
+
+### 9.8 What Phase 5 built and found: multihoming, E-Tree and EVPN over SRv6
+
+Built on 2026-12-08: in the plugin the Ethernet segments, E-Tree and
+EVPN over SRv6 (`relay.c`, `relay_node.c`, `es.c`, `etree.c`, and what
+`l2.c`, `srv6.c`, `srv6_node.c`, `mpls_dpo.c`, `mpls_node.c` and `xc.c`
+took of them, some 5,500 lines), in VPP nothing outside the plugin, no
+export and no fix, and in zebra-rs no code: eight features. The contract
+did not change.
+
+**Where it is**
+
+§5.3 and the table of §9 call this a forwarding plugin. It is part of the
+cradle plugin. What its nodes read on the workers is what the calls write
+on the main thread, with the workers stopped; as two plugins that would be
+an interface between them with nothing on either side but the other.
+
+**What zebra-rs sends**
+
+Read off labs of two and three VPP routers, with `ethernet-segment` and
+`etree leaf-interface` under `router bgp afi-safi evpn`:
+
+- **A segment over VXLAN:** `SetEthernetSegment` with the port,
+  `SetEsRole` on the PE which is not the designated forwarder,
+  `SetEsPeers` with the address of the other PE; on a PE which is not of
+  the segment, `SetEsNhg` with the VTEPs of the segment and
+  `AddFdbRemote` with the `esi` for an address behind it.
+- **Over MPLS** a PE takes a label for the segment and advertises it:
+  `SetEthernetSegment` has it as `esi_label`, and `AddReplSlot` with
+  `esi` and `esi_label` is the slot to the other PE of the segment with
+  that PE's label. The members of `SetEsNhg` are PEs with their labels.
+- **Over SRv6** as over VXLAN: the peers are the addresses the packets of
+  the other PE come from (`vtep-source`), and the members of `SetEsNhg`
+  are End.DT2U SIDs.
+- **E-Tree:** `SetEtreeRole` for a leaf port, `AddFdbRemote` with
+  `etree_leaf` for an address of a leaf of another PE. Over VXLAN a PE
+  marks its inclusive multicast route if its ports in the VNI are all
+  leaves, and the other PE gets `SetEtreeRemote`; a PE with a leaf and a
+  root says nothing. Over MPLS a PE with a leaf takes a second label,
+  `SetEtreeLeafLabel`, and the other PE a second slot, `AddReplSlot` with
+  `etree_leaf_label`. Over SRv6 the same with `SetEtreeLeafArg`, an
+  End.DT2M SID which is a prefix with `arg_bits`, and a slot with
+  `etree_leaf_sid`, the SID with the argument in it.
+- **EVPN over SRv6:** two SIDs of the locator for a VNI, `AddLocalSid`
+  with End.DT2M and, when the first address is advertised, End.DT2U, with
+  the bridge domain as `vrf_table_id`; `AddReplSlot` with the End.DT2M SID
+  of the other PE and `AddFdbRemote` with its End.DT2U SID. The bridge
+  needs a VXLAN device for its VNI; nothing is sent with VXLAN.
+- **VPWS over SRv6:** one `AddXconnect` with the SID of the other PE as
+  `remote_sid` and this PE's as `local_sid`, and no `AddLocalSid` for it.
+  A service of one VLAN has `vid` and End.DX2V, and a SID of its own.
+
+**The plugin**
+
+- **A relay is an interface of the plugin which stands for another
+  one.** A bridge domain of VPP floods to its flood list and forwards by
+  its L2 FIB, and nothing at an interface tells the two kinds of frame
+  apart. A relay is in the flood list in the place of an interface,
+  which is taken out of the list and stays in the bridge domain, or it
+  is what an address is behind. What it is sent it drops or sends on:
+  to an interface, to one of several by the flow, or to a SID. That is
+  items 1, 3 and 4 of §5.3 in one node, and item 1 is not the output
+  feature the table expected: a feature on the output of a port sees a
+  frame and not whether it was flooded.
+- **Where a frame is from is what the interface it came in at says:** a
+  port, a port of a segment, a leaf port, another router and which one.
+  The plugin keeps that for each interface it puts in a bridge domain,
+  and the rules of a relay read it.
+- **The port of a segment** is taken out of the flood list. The relay in
+  its place sends on nothing of the segment itself, nothing a router of
+  the segment sent over, and on a PE which is not the designated
+  forwarder nothing any router sent over. A single-active port which
+  does not forward is a blocked port of VPP.
+- **The routers of a segment** are the members of a relay in the L2 FIB,
+  for VXLAN, MPLS and SRv6 alike. A router which is withdrawn is taken
+  out of the relay, for all the addresses at once.
+- **A label beneath the label of an instance** is read by a node of the
+  plugin in front of the bridge domain: the frame comes in at an
+  interface the bridge domain has for that second label, which says the
+  segment, or that a leaf sent it.
+- **A leaf port has an output feature** which drops what a leaf sent, an
+  address of a leaf of another PE is behind a relay which sends on what
+  no leaf sent, and the slots to a PE have relays before them which
+  give the frames of the leaves to one slot and the rest to the other.
+- **A SID of another PE is a relay which encapsulates:** an IPv6 header
+  to the SID, protocol 143, a flow label from the frame, and a lookup.
+  No SR policy and no routing header.
+- **End.DT2U and End.DT2M are one behaviour of the plugin**, registered
+  with VPP's SRv6 as End.DT46 is. The frame comes in at one relay of the
+  bridge domain, and the node writes where it is from into the buffer:
+  the router by the source address of the packet, a leaf by the argument
+  of the SID. Local bias over SRv6 is that source address.
+- **A wire to a SID** is the port connected to a relay which is of no
+  bridge domain, and End.DX2 the same behaviour with that relay as where
+  the frame comes in. The SID is made and removed with the cross-connect.
+- **A call which failed is in the log of VPP**, with what was wrong.
+
+**Found**
+
+- **A restarted zebra-rs takes other SIDs.** The functions of a locator
+  are given out again from the first, and the first goes to a SID for
+  bridge domain 0: the VXLAN device of the run before is there before
+  its configuration, with no VNI. The plugin refuses that one, the one
+  call which fails in a restart. The SIDs of the VNI are the next two,
+  so the other PE is told new ones, and forwarding is back when BGP has
+  said them. The old ones are in VPP until the resync ends. Question 13.
+- **A restarted zebra-rs says an L3 VNI once or twice.** It says the VNI
+  when it reads the VXLAN device and again when it replays what it holds
+  to the engine, if it has read the device by then. The feature of
+  Phase 4 asserted two `SetVni` in all and failed two runs of three on
+  this host; it now asserts that the VNI is said again. The engine takes
+  either.
+- **Which router gives a segment a frame of a port of the other** is
+  not what the contract says of `SetEsRole`, over VXLAN and SRv6.
+  Question 12.
+- **Two PEs with leaves and roots over VXLAN do not keep their leaves
+  apart** for the flooded frames: zebra-rs marks only a PE with leaves
+  alone. The feature asserts that as it is. Over MPLS and SRv6 they do.
+- **A frame which a PE floods because it does not know the address yet
+  can reach the device twice:** from the PE of the segment which knows
+  the address, and from the designated forwarder, which floods. It ends
+  when the address is advertised. Seen as duplicates of the first ping.
+- **Where a frame over SRv6 is from is in the part of the buffer which
+  VPP keeps for features and nothing uses** (`vnet_buffer2`, `unused`).
+  A later VPP which uses it will say so at build time or not at all.
+- **A relay costs a pass through one more node** for each frame which is
+  flooded to it or is for an address behind it. Not measured.
+- BDD, eight features against the debug build of the private VPP, each
+  with zebra-rs on every PE: `@vpp_evpn_mh_vxlan`, three PEs, 7 scenarios
+  and 177 steps; `@vpp_evpn_mh_mpls`, 6 and 156; `@vpp_evpn_mh_srv6`, 6
+  and 148: what the device sends does not come back, one copy of what is
+  flooded, a flow to it by one of the two PEs, the other PE taking over,
+  and over VXLAN single-active. `@vpp_evpn_etree_vxlan`, two PEs, 10 and
+  167; `@vpp_evpn_etree_mpls`, 7 and 143; `@vpp_evpn_etree_srv6`, 6 and
+  121: leaves and roots on both PEs, counted in the hosts.
+  `@vpp_evpn_srv6`, 6 and 118: bridging over SRv6, an address forgotten
+  and learned, a restart. `@vpp_vpws_srv6`, 6 and 122: a port and VLAN
+  30 of it as two wires, an end withdrawn and back, a restart.
+  All eighteen `@vpp` features are 119 scenarios and 2,469 steps. In one
+  run of them all seventeen passed and `@vpp_evpn_vxlan_irb` failed, on
+  the count of the next point.
+
+Not done, or known and left:
+
+- **A segment whose PEs are on different engines** was not run
+  (question 12).
+- **Single-active redundancy over MPLS and SRv6**, and a segment
+  together with E-Tree, were run in the plugin's test alone, or not at
+  all.
+- **VPWS with a segment** (`bgp_evpn_vpws_multihoming` on the eBPF
+  engine) was not run.
+- **The size of a frame over SRv6** is not looked at (question 14).
+- **End.DT2U and End.DT2M are told apart by nothing:** a frame to the
+  End.DT2U SID whose address the bridge domain does not know is flooded
+  to the ports.
+- **An argument of a SID is at most 32 bits**, and is read where the
+  locator and the function end.
+- **A flow label beneath the label of an instance** is not read.
+- **A nexthop to reach a remote by** (`AddFdbRemote` with one) is
+  refused, as before.
+- **No measurement:** neither the rate through a relay nor the time to
+  move the addresses of a segment.
+- The plugin's test has 33 cases, eight of them new: the segments, their
+  routers and their labels, the leaves, the bridge domain over SRv6, and
+  a resync of each. It has no port and forwards no packet.
 
 ---
 
@@ -2101,6 +2278,25 @@ Still open:
     which is a guess, and misses a PE behind a shorter prefix. The other
     way is a flag on the nexthop in the contract, set where the neighbour
     advertised the label.
+12. **Which router gives a segment the frame a port of the other one
+    sent?** Where the routers cannot name the segment of a frame, over
+    VXLAN and over SRv6, the plugin has the router which is not the
+    designated forwarder give its own ports' flooded frames to the
+    segment itself (RFC 8365 §8.3.1, local bias), and the designated
+    forwarder drop what a router of the segment sent over (§9.8). The
+    contract says of `SetEsRole` that such a router withholds the
+    flooded frames from the segment. Both ends of a segment have to do
+    the same, so a segment with one PE on VPP and one on the eBPF
+    engine has to be looked at before it is run.
+13. **Should the SIDs of a service outlive zebra-rs?** A restarted
+    zebra-rs takes other SIDs than before for a VNI and for a wire
+    (§9.8). Forwarding comes back when BGP has said the new ones; the
+    old ones are in the engine until the resync ends. Labels are given
+    out anew in the same way, and came out the same in every run.
+14. **Does a frame over SRv6 need its size looked at?** The plugin puts
+    40 bytes in front of a frame and looks the packet up. A frame which
+    then does not fit a link on the way is dropped by VPP as any IPv6
+    packet which is too long is, and no host is told.
 
 ---
 
@@ -2121,26 +2317,27 @@ them.
 | `AddRoute4/6`, `DelRoute4/6`, `AddRoute4Batch` | `ip_route_add_del_v2` under the layer's own FIB source | direct |
 | `SetNeighbor4/6` | `ip_neighbor_add_del` | direct |
 | `AddIlm`/`DelIlm`: swap, pop-to-IP, pop | `mpls_route_add_del` (EOS and non-EOS entries), `sw_interface_set_mpls_enable` | direct; one label for both families is a node of the plugin (§9.5). **Built.** |
-| `AddIlm`: pop-to-L2 | `INTERFACE_RX` path into an interface of the bridge domain | compose. **Built** (§9.7): into a loopback, one for the labels of a bridge domain, and not into the tunnel of a PE. |
+| `AddIlm`: pop-to-L2 | `INTERFACE_RX` path into an interface of the bridge domain | compose. **Built** (§9.7): into a loopback, one for the labels of a bridge domain, and not into the tunnel of a PE. With an ESI label or the label of the leaves beneath it, into an interface for that label (§9.8). |
 | `Nexthop.labels`, `mpls_pipe_ttl`, `Ilm.ttl_uniform` | `fib_path.label_stack` with `is_uniform` | direct. **Built** (§9.5). |
 | `Nexthop.segs`, `encap_mode` | `sr_policy_add_v2` per nexthop; a route is a recursive path through the binding SID in a table of the plugin, not `sr_steering_add_del` per prefix | compose. **Built** (§9.6). |
 | `Nexthop.backup_id` | Path preference; recursion through a synthetic nexthop prefix | compose, untested; SRv6 repair is a gap |
 | `Nexthop.gtp_*`, `AddGtpPdr`/`DelGtpPdr` | `gtpu_add_del_tunnel_v2` per (peer, TEID) | compose, decap key differs |
 | `Nexthop.vxlan_*`, `SetVni` (L3) | L3VNI bridge domain, BVI, tunnel, `l2fib_add_del`, static neighbour | compose. **Built** (§9.7). |
-| `AddLocalSid`: End, End.X, End.T, DT4, DT6, DX2/4/6, uN, uA | `sr_localsid_add_del_v2` | direct. **Built** but for DX2 (§9.6). |
+| `AddLocalSid`: End, End.X, End.T, DT4, DT6, DX2/4/6, uN, uA | `sr_localsid_add_del_v2` | direct. **Built** (§9.6); DX2 is not set by this call, it comes with `AddXconnect` (§9.8). |
 | `AddLocalSid`: DT46 | A behaviour of the plugin, registered with VPP's SRv6 | **Built** (§9.6). |
-| `AddLocalSid`: DT2U, DT2M, DX2V, End.Replicate, End.M, REPLACE-C-SID; USP/USD; a uN with a table | — | gap |
+| `AddLocalSid`: DT2U, DT2M | A behaviour of the plugin, registered with VPP's SRv6, with the argument of a leaf | gap in stock VPP. **Built** (§9.8). |
+| `AddLocalSid`: End.Replicate, End.M, REPLACE-C-SID; USP/USD; a uN with a table | — | gap |
 | `SetSrv6EncapSource` | The source of each policy; a change makes the policies anew | compose. **Built** (§9.6). |
 | `SetVni`, `SetVtepSource`, `AddFdbRemote` (VTEP), `AddReplSlot` (VTEP) | `vxlan_add_del_tunnel_v3` per (VTEP, VNI), bridged with a split-horizon group; `l2fib_add_del` | compose. **Built** (§9.7). |
 | `AddFdbRemote`, `AddReplSlot` (PE + label) | `mpls_tunnel_add_del` (L2-only) per (PE, label), bridged | compose. **Built** (§9.7); differing unicast and BUM labels would be two tunnels, not run. |
-| `AddFdbRemote`, `AddReplSlot` (SID) | — | gap |
+| `AddFdbRemote`, `AddReplSlot` (SID) | An interface of the plugin in the bridge domain which puts the frame in an IPv6 packet to the SID | gap in stock VPP. **Built** (§9.8). |
 | `AddFdbLocal`, `DelFdbRemote`, `FlushFdb` | `l2fib_add_del`, `l2fib_flush_int`, `l2fib_flush_bd` | direct. **Built** (§9.7). |
 | `WatchFdb` | `want_l2_macs_events2` plus `l2_fib_table_dump`, or direct L2 FIB access in-process; served from the layer's own table | compose with caveats. **Built** (§9.7) by reading the L2 FIB in-process. |
-| `SetEthernetSegment`, `SetEsRole`, `SetEsPeers`, ESI label | — | gap (a single-active standby port alone can be composed) |
-| `SetEsNhg` | MPLS: one L2 tunnel with several paths. VXLAN and SRv6: — | partial / gap |
-| `SetEtreeRole` | Split-horizon group shared by local leaves | compose |
-| `SetEtreeLeafLabel`, `SetEtreeLeafArg`, `SetEtreeRemote`, `SetEtreeRootOnly`, `FdbRemote.etree_leaf` | — | gap |
-| `AddXconnect`, `DelXconnect` | `sw_interface_set_l2_xconnect` with a VXLAN or MPLS tunnel, or End.DX2 plus L2 steering | compose. **Built** (§9.7) for VXLAN and MPLS; a VLAN of a port is a sub-interface, and `dx2v_table` is not needed while each service has its own VNI or label. SRv6 is not built. |
+| `SetEthernetSegment`, `SetEsRole`, `SetEsPeers`, ESI label | The port out of the flood list and an interface of the plugin in its place, which drops by where a frame is from; a single-active standby port is a blocked port of VPP | gap in stock VPP. **Built** (§9.8), over VXLAN, MPLS and SRv6. |
+| `SetEsNhg` | An interface of the plugin in the L2 FIB with the tunnels of the routers as its members, one for a flow | gap in stock VPP. **Built** (§9.8), for the three alike: not as one MPLS tunnel with several paths. |
+| `SetEtreeRole` | An output feature on the leaf port, and where its frames are from | **Built** (§9.8). Not a split-horizon group: a leaf port has to get what a root of another router sent, which comes in in the group of the tunnels. |
+| `SetEtreeLeafLabel`, `SetEtreeLeafArg`, `SetEtreeRemote`, `SetEtreeRootOnly`, `FdbRemote.etree_leaf` | The interfaces of the plugin as gates of the slots and before an address of a leaf | gap in stock VPP. **Built** (§9.8). |
+| `AddXconnect`, `DelXconnect` | `sw_interface_set_l2_xconnect` with a VXLAN or MPLS tunnel, or End.DX2 plus L2 steering | compose. **Built** (§9.7) for VXLAN and MPLS; a VLAN of a port is a sub-interface, and `dx2v_table` is not needed while each service has its own VNI or label. **Built** for SRv6 (§9.8): the port connected to an interface of the plugin which encapsulates, and End.DX2 as a behaviour of the plugin, not VPP's. |
 | `SetReplSeg`, `DelReplSeg` | — (the "spray" policy replicates at the head end only) | gap |
 | `AddMirrorRoute`, `DelMirrorRoute` | — | gap |
 | `ArmBfdEcho`, `ArmBfdDetect`, `WatchBfd` | — as specified; whole sessions via `bfd_udp_add` and `want_bfd_events` need a new RPC | mismatch |
