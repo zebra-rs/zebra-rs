@@ -2,6 +2,10 @@
 //! 0.6.4, RTRTR 0.3.3 and Routinator 0.16.2, each serving three VRPs and
 //! answering queries written by hand.
 //!
+//! The version 2 answers were recorded on 2026-12-08 from the same RTRTR
+//! and Routinator, each serving two VRPs and two ASPA records. StayRTR
+//! 0.6.4 speaks no version 2.
+//!
 //! The streams are decoded as the daemon decodes them, one PDU at a time
 //! from a buffer, and every PDU is emitted again to the octets it came
 //! from.
@@ -11,8 +15,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use bytes::BytesMut;
 use hex_literal::hex;
 use rtr_packet::{
-    EndOfData, ErrorCode, ErrorReport, Ipv4Prefix, Ipv6Prefix, Packet, ParseError, Pdu, Timers,
-    Version,
+    Aspa, EndOfData, ErrorCode, ErrorReport, Ipv4Prefix, Ipv6Prefix, Packet, Pdu, Timers, Version,
 };
 
 /// Every PDU of `wire`, which must hold whole PDUs and nothing else.
@@ -324,21 +327,190 @@ fn rtrtr_and_routinator_serial_query_under_another_session_id() {
     assert_eq!(packets, [Packet::new(Version::V1, Pdu::CacheReset)]);
 }
 
-/// Both speak version 2 (draft-ietf-sidrops-8210bis) and answer a
-/// version 2 query in it. This codec does not read version 2: a router
-/// that asks in version 1 is answered in version 1.
-#[test]
-fn rtrtr_and_routinator_version_2_is_not_read() {
-    let wire = hex!("0203ba7900000008");
-    let error = Packet::parse(&wire).unwrap_err();
-    assert!(matches!(error, ParseError::UnsupportedVersion { .. }));
-    assert_eq!(error.error_code(), ErrorCode::UnsupportedVersion);
-    assert!(error.reportable());
-    let mut buf = BytesMut::from(&wire[..]);
-    assert_eq!(Packet::decode(&mut buf), Err(error));
+// ------------------------------------- RTRTR and Routinator, version 2
+//
+// Both speak version 2 (draft-ietf-sidrops-8210bis) and answer a version
+// 2 query in it; a router that asks in version 1 is answered in version
+// 1, without the ASPA records. Session ID 0xab27 is both caches': they
+// were started in the same second.
+//
+// The data: 10.1.0.0/24 AS65001 and 2001:db8::/32-48 AS65002; AS64496
+// with the providers AS64497 and AS64498, and AS64499 with AS 0, the
+// statement that it has no provider.
+
+fn aspa(announce: bool, customer: u32, providers: &[u32]) -> Pdu {
+    Pdu::Aspa(Aspa {
+        announce,
+        customer,
+        providers: providers.to_vec(),
+    })
 }
 
-// ---------------------------------------------------- the text of a report
+fn v6_as65002(announce: bool) -> Pdu {
+    Pdu::Ipv6Prefix(Ipv6Prefix {
+        announce,
+        addr: "2001:db8::".parse::<Ipv6Addr>().unwrap(),
+        prefix_len: 32,
+        max_len: 48,
+        asn: 65002,
+    })
+}
+
+/// RTRTR's answer to a version 2 Reset Query: the prefixes, then the
+/// ASPA records in the order of their Customer AS, in the form of
+/// 8210bis-31 §5.12.
+#[test]
+fn rtrtr_reset_query_version_2() {
+    let wire = hex!(
+        "0203ab2700000008"
+        "0204000000000014011818000a0100000000fde9"
+        "02060000000000200120300020010db80000000000000000000000000000fdea"
+        "020b0100000000140000fbf00000fbf10000fbf2"
+        "020b0100000000100000fbf300000000"
+        "0207ab27000000180000000000000e100000025800001c20"
+    );
+    assert_eq!(
+        pdus(&wire, Version::V2),
+        [
+            Pdu::CacheResponse { session_id: 0xab27 },
+            v4([10, 1, 0, 0], 65001),
+            v6_as65002(true),
+            aspa(true, 64496, &[64497, 64498]),
+            aspa(true, 64499, &[0]),
+            Pdu::EndOfData(EndOfData {
+                session_id: 0xab27,
+                serial: 0,
+                timers: Some(Timers::default()),
+            }),
+        ]
+    );
+}
+
+/// Routinator's answer to the same query differs in its Refresh interval
+/// alone: the time to its next validation run.
+#[test]
+fn routinator_reset_query_version_2() {
+    let wire = hex!(
+        "0203ab2700000008"
+        "0204000000000014011818000a0100000000fde9"
+        "02060000000000200120300020010db80000000000000000000000000000fdea"
+        "020b0100000000140000fbf00000fbf10000fbf2"
+        "020b0100000000100000fbf300000000"
+        "0207ab270000001800000000000000040000025800001c20"
+    );
+    let pdus = pdus(&wire, Version::V2);
+    assert_eq!(pdus.len(), 6);
+    assert_eq!(pdus[3], aspa(true, 64496, &[64497, 64498]));
+    assert_eq!(pdus[4], aspa(true, 64499, &[0]));
+    assert_eq!(
+        pdus[5],
+        Pdu::EndOfData(EndOfData {
+            session_id: 0xab27,
+            serial: 0,
+            timers: Some(Timers {
+                refresh: 4,
+                retry: 600,
+                expire: 7200,
+            }),
+        })
+    );
+}
+
+/// The data changed: the IPv6 VRP is gone, AS64496 has a third provider
+/// (AS64500), AS64499 has no record any more and AS64501 has a new one.
+/// This is Routinator's answer to a version 2 Serial Query from serial
+/// 0. The changed record is announced again whole, and the withdrawal is
+/// the twelve octets of 8210bis-31 §5.12.
+///
+/// The ASPA PDUs come in the order of their Customer AS, the withdrawal
+/// between two announcements. §11.2.3 has every announcement before any
+/// withdrawal; a router that held a cache to it (§11.4 lets it, and
+/// advises against) would refuse this answer.
+#[test]
+fn routinator_serial_query_version_2_withdraws_an_aspa_in_twelve_octets() {
+    let wire = hex!(
+        "0203ab2700000008"
+        "02060000000000200020300020010db80000000000000000000000000000fdea"
+        "020b0100000000180000fbf00000fbf10000fbf20000fbf4"
+        "020b00000000000c0000fbf3"
+        "020b0100000000100000fbf50000fbf1"
+        "0207ab270000001800000001000000040000025800001c20"
+    );
+    let pdus = pdus(&wire, Version::V2);
+    assert_eq!(
+        pdus[..5],
+        [
+            Pdu::CacheResponse { session_id: 0xab27 },
+            v6_as65002(false),
+            aspa(true, 64496, &[64497, 64498, 64500]),
+            aspa(false, 64499, &[]),
+            aspa(true, 64501, &[64497]),
+        ]
+    );
+    assert_eq!(pdus[3].to_string(), "ASPA withdraw AS64499");
+}
+
+/// RTRTR's answer to the same query. Its withdrawal carries the provider
+/// list of the record it withdraws, where 8210bis-31 §5.12 has "there
+/// MUST be no provider list, and the PDU Length MUST be 12". It is read:
+/// the record goes whole either way.
+#[test]
+fn rtrtr_serial_query_version_2_withdraws_an_aspa_with_its_providers() {
+    let wire = hex!(
+        "0203ab2700000008"
+        "02060000000000200020300020010db80000000000000000000000000000fdea"
+        "020b0100000000180000fbf00000fbf10000fbf20000fbf4"
+        "020b0000000000100000fbf300000000"
+        "020b0100000000100000fbf50000fbf1"
+        "0207ab27000000180000000100000e100000025800001c20"
+    );
+    let pdus = pdus(&wire, Version::V2);
+    assert_eq!(
+        pdus[..5],
+        [
+            Pdu::CacheResponse { session_id: 0xab27 },
+            v6_as65002(false),
+            aspa(true, 64496, &[64497, 64498, 64500]),
+            aspa(false, 64499, &[0]),
+            aspa(true, 64501, &[64497]),
+        ]
+    );
+    assert_eq!(pdus[3].to_string(), "ASPA withdraw AS64499 providers 0");
+    assert_eq!(
+        pdus[5],
+        Pdu::EndOfData(EndOfData {
+            session_id: 0xab27,
+            serial: 1,
+            timers: Some(Timers::default()),
+        })
+    );
+}
+
+/// The answer of both to a query in version 3: an Error Report in the
+/// highest version they speak, with the query in it, and the connection
+/// left open. 8210bis §7 has the router ask again in that version.
+#[test]
+fn rtrtr_and_routinator_query_in_a_version_they_do_not_speak() {
+    let wire = hex!(
+        "020a000400000047"
+        "000000080302000000000008"
+        "0000002f"
+        "6f6e6c792076657273696f6e73203020757020746f20616e6420696e636c7564"
+        "696e67203220737570706f72746564"
+    );
+    let packets = decode(&wire);
+    assert_eq!(packets.len(), 1);
+    assert_eq!(packets[0].version, Version::V2);
+    let Pdu::ErrorReport(report) = &packets[0].pdu else {
+        panic!("{}", packets[0]);
+    };
+    assert_eq!(report.error_code(), Some(ErrorCode::UnsupportedVersion));
+    assert_eq!(report.pdu, hex!("0302000000000008"));
+    assert_eq!(
+        report.printable_text(),
+        "only versions 0 up to and including 2 supported"
+    );
+}
 
 /// The text of an Error Report is the peer's: what is printed of it has
 /// no control character in it and an end.

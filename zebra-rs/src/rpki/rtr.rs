@@ -34,6 +34,14 @@ use rtr_packet::{EndOfData, ErrorCode, ErrorReport, Packet, ParseError, Pdu, Tim
 
 use super::table::Vrp;
 
+/// The version a session is opened in, and the highest one it is held
+/// in: the highest of which this client takes every PDU (RFC 8210 §7).
+///
+/// The codec reads version 2 (draft-ietf-sidrops-8210bis). A version 2
+/// cache sends ASPA PDUs among the prefixes, and there is no table for
+/// them here yet, so a cache is asked in version 1 and answers in it.
+pub const OPEN_VERSION: Version = Version::V1;
+
 /// The most VRPs one cache may hold here. The global RPKI holds well
 /// under a million; a cache that sends more than this is broken or
 /// hostile, and its answer is refused rather than kept in memory.
@@ -223,9 +231,9 @@ enum Phase {
 }
 
 pub struct Session {
-    /// The version the next query is sent in. It starts at the latest
-    /// and follows what the cache turns out to speak (RFC 8210 §7); it
-    /// is kept from one connection to the next.
+    /// The version the next query is sent in. It starts at
+    /// [`OPEN_VERSION`] and follows what the cache turns out to speak
+    /// (RFC 8210 §7); it is kept from one connection to the next.
     version: Version,
     /// Whether the cache has answered on this connection: from then on
     /// every PDU has to be in `version`.
@@ -281,7 +289,7 @@ fn describe(report: &ErrorReport) -> String {
 impl Session {
     pub fn new(overrides: Overrides) -> Self {
         Self {
-            version: Version::LATEST,
+            version: OPEN_VERSION,
             negotiated: false,
             hurried: false,
             held: None,
@@ -408,12 +416,12 @@ impl Session {
     }
 
     /// Start over: drop the connection and ask the cache for everything,
-    /// in the latest version. The data stays in use until the answer is
-    /// complete. For `clear rpki cache`, and for a cache whose address
-    /// or port changed.
+    /// in the version a session is opened in. The data stays in use
+    /// until the answer is complete. For `clear rpki cache`, and for a
+    /// cache whose address or port changed.
     pub fn restart(&mut self, _now: Instant) -> Vec<Action> {
         let mut actions = self.stop();
-        self.version = Version::LATEST;
+        self.version = OPEN_VERSION;
         self.held = None;
         self.hurried = false;
         self.phase = Phase::Connecting;
@@ -464,11 +472,25 @@ impl Session {
             return Vec::new();
         }
         let text = error.to_string();
+        // What is wrong with a PDU of a version no session is held in is
+        // its version, whatever else the codec finds in it. The code
+        // for the rest may be one the session's version does not have,
+        // and a party sends "only … error codes that were defined by the
+        // specification that corresponds to the version of the relevant
+        // session" (8210bis §12).
+        let above = error
+            .header()
+            .is_some_and(|header| header.version > OPEN_VERSION.as_u8());
+        let code = if above {
+            ErrorCode::UnsupportedVersion
+        } else {
+            error.error_code()
+        };
         // RFC 8210 §5.11: no Error Report about an Error Report.
         let report = error.reportable().then(|| {
             Packet::new(
                 self.version,
-                Pdu::ErrorReport(ErrorReport::new(error.error_code(), front, &text)),
+                Pdu::ErrorReport(ErrorReport::new(code, front, &text)),
             )
         });
         self.held = None;
@@ -558,6 +580,30 @@ impl Session {
         holds: &dyn Fn(&Vrp) -> bool,
     ) -> Vec<Action> {
         let was = self.version;
+        if packet.version > OPEN_VERSION {
+            // A version above the query's is not one to fall back to. A
+            // cache that speaks nothing as low as the query says so with
+            // an Error Report in its own version, and "the router MUST
+            // abort the transport connection, as negotiation is
+            // hopeless" (8210bis §7); one that answers the query in a
+            // higher version breaks that section. Either way the next
+            // attempt asks as this one did, after the Retry interval.
+            let why = match &packet.pdu {
+                Pdu::ErrorReport(report) => format!(
+                    "the cache speaks version {}, which this router does not: {}",
+                    packet.version,
+                    describe(report)
+                ),
+                _ => format!(
+                    "the cache speaks version {}, which this router does not",
+                    packet.version
+                ),
+            };
+            let report = (!matches!(packet.pdu, Pdu::ErrorReport(_)))
+                .then(|| self.report(ErrorCode::UnsupportedVersion, packet, &why));
+            self.held = None;
+            return self.fail(now, why, report);
+        }
         self.version = packet.version;
         // The answer to a Reset Query is as good in the cache's version.
         // That to a Serial Query is not: the serial asked from is one of
@@ -609,7 +655,9 @@ impl Session {
             Pdu::CacheReset => self.cache_reset(now, packet),
             // BGPsec router keys: nothing here uses them.
             Pdu::RouterKey(_) if matches!(self.phase, Phase::Receiving { .. }) => Vec::new(),
-            Pdu::RouterKey(_) | Pdu::SerialQuery { .. } | Pdu::ResetQuery => {
+            // An ASPA PDU is one of version 2, and no session is held in
+            // a version above `OPEN_VERSION`: it does not come this far.
+            Pdu::RouterKey(_) | Pdu::SerialQuery { .. } | Pdu::ResetQuery | Pdu::Aspa(_) => {
                 self.unexpected(now, packet)
             }
         }
@@ -629,7 +677,7 @@ impl Session {
                 }
                 None => {
                     // Nothing lower to try: from the top again, later.
-                    self.version = Version::LATEST;
+                    self.version = OPEN_VERSION;
                     self.fail(now, why, None)
                 }
             },

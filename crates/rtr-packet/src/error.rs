@@ -1,13 +1,15 @@
-//! Error codes (RFC 8210 §12) and parse errors.
+//! Error codes (RFC 8210 §12, 8210bis §12) and parse errors.
 
 use std::fmt;
 
-use crate::pdu::Header;
+use crate::pdu::{Header, Version};
 
-/// Error code of an Error Report PDU (RFC 6810 §10, RFC 8210 §12).
+/// Error code of an Error Report PDU (RFC 6810 §10, RFC 8210 §12,
+/// draft-ietf-sidrops-8210bis-31 §12).
 ///
-/// Codes 0–7 exist in both protocol versions; code 8 was added by
-/// version 1.
+/// Codes 0–7 exist in every protocol version; code 8 was added by
+/// version 1 and codes 9–13 by version 2. A party sends only the codes
+/// of the session's version ([`Self::in_version`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum ErrorCode {
@@ -29,9 +31,24 @@ pub enum ErrorCode {
     WithdrawalOfUnknownRecord = 6,
     /// An announcement names a record the receiver already holds.
     DuplicateAnnouncement = 7,
-    /// The Protocol Version differs from the negotiated one (version 1
-    /// only).
+    /// The Protocol Version differs from the negotiated one (not in
+    /// version 0).
     UnexpectedVersion = 8,
+    /// The Provider ASes of an ASPA PDU are not a list the protocol
+    /// allows (version 2).
+    AspaProviderList = 9,
+    /// The transport stalled or failed (version 2).
+    TransportFailure = 10,
+    /// A payload PDU is not where the mandatory order puts it
+    /// (version 2).
+    OrderingError = 11,
+    /// The cache is about to restart and means to be back before the
+    /// Expire interval is over: what was learned from it stays
+    /// (version 2).
+    CacheRestart = 12,
+    /// The cache is shut down on purpose and what was learned from it is
+    /// to be dropped (version 2).
+    CacheShutdown = 13,
 }
 
 impl ErrorCode {
@@ -47,6 +64,11 @@ impl ErrorCode {
             6 => Self::WithdrawalOfUnknownRecord,
             7 => Self::DuplicateAnnouncement,
             8 => Self::UnexpectedVersion,
+            9 => Self::AspaProviderList,
+            10 => Self::TransportFailure,
+            11 => Self::OrderingError,
+            12 => Self::CacheRestart,
+            13 => Self::CacheShutdown,
             _ => return None,
         })
     }
@@ -56,13 +78,34 @@ impl ErrorCode {
         self as u16
     }
 
-    /// Whether the error ends the session. RFC 8210 §12 marks every
-    /// code fatal except No Data Available.
-    pub fn is_fatal(self) -> bool {
-        self != Self::NoDataAvailable
+    /// Whether the code exists in `version`. A party sends no other
+    /// (8210bis §12), and an Error Report with another is an invalid
+    /// one: the session is dropped without an answer.
+    pub fn in_version(self, version: Version) -> bool {
+        match self.as_u16() {
+            0..=7 => true,
+            8 => version >= Version::V1,
+            _ => version >= Version::V2,
+        }
     }
 
-    /// The name RFC 8210 §12 gives the code.
+    /// Whether the error is fatal in a session of `version`: the session
+    /// is dropped and the router flushes what it learned from the cache.
+    ///
+    /// Versions 0 and 1 mark every code fatal except No Data Available
+    /// (RFC 6810 §10, RFC 8210 §12). Version 2 takes Unsupported
+    /// Protocol Version out as well, "a session is not [re-]established,
+    /// but data previously learned need not be flushed", and adds Cache
+    /// Restart as a code that is not fatal (8210bis §12).
+    pub fn is_fatal(self, version: Version) -> bool {
+        match self {
+            Self::NoDataAvailable => false,
+            Self::UnsupportedVersion | Self::CacheRestart => version < Version::V2,
+            _ => true,
+        }
+    }
+
+    /// The name RFC 8210 §12 and 8210bis §12 give the code.
     pub fn name(self) -> &'static str {
         match self {
             Self::CorruptData => "Corrupt Data",
@@ -74,6 +117,11 @@ impl ErrorCode {
             Self::WithdrawalOfUnknownRecord => "Withdrawal of Unknown Record",
             Self::DuplicateAnnouncement => "Duplicate Announcement Received",
             Self::UnexpectedVersion => "Unexpected Protocol Version",
+            Self::AspaProviderList => "ASPA Provider List Error",
+            Self::TransportFailure => "Transport Failure",
+            Self::OrderingError => "Ordering Error",
+            Self::CacheRestart => "Cache Restart",
+            Self::CacheShutdown => "Cache Shutdown",
         }
     }
 }
@@ -81,6 +129,56 @@ impl ErrorCode {
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
+    }
+}
+
+/// What is wrong with an ASPA PDU (8210bis §5.12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AspaError {
+    /// What follows the Customer AS is not a whole number of 32-bit AS
+    /// numbers.
+    RaggedLength,
+    /// An announcement with no Provider AS: "the PDU MUST contain at
+    /// least one".
+    NoProvider,
+    /// `asn` comes after a larger one: the list is not "in increasing
+    /// numerical order".
+    Unordered { asn: u32 },
+    /// `asn` is in the list twice.
+    Duplicate { asn: u32 },
+    /// AS 0 "alongside other Provider ASNs". By itself it is the
+    /// statement that the customer has no provider.
+    AsZeroAmongOthers,
+}
+
+impl AspaError {
+    /// The Error Report code for it. A fault of an announcement's list
+    /// is ASPA Provider List Error, the code 8210bis §5.12 names for its
+    /// four rules; a length that is not a list at all is Corrupt Data.
+    pub fn error_code(self) -> ErrorCode {
+        match self {
+            Self::RaggedLength => ErrorCode::CorruptData,
+            Self::NoProvider
+            | Self::Unordered { .. }
+            | Self::Duplicate { .. }
+            | Self::AsZeroAmongOthers => ErrorCode::AspaProviderList,
+        }
+    }
+}
+
+impl fmt::Display for AspaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RaggedLength => {
+                f.write_str("the provider list is not a whole number of AS numbers")
+            }
+            Self::NoProvider => f.write_str("an announcement with no provider AS"),
+            Self::Unordered { asn } => {
+                write!(f, "provider AS {asn} is out of increasing order")
+            }
+            Self::Duplicate { asn } => write!(f, "provider AS {asn} is listed twice"),
+            Self::AsZeroAmongOthers => f.write_str("AS 0 is listed beside other provider ASes"),
+        }
     }
 }
 
@@ -120,6 +218,8 @@ pub enum ParseError {
     /// An Error Report's Length of Encapsulated PDU and Length of Error
     /// Text do not add up to the PDU's Length.
     BadErrorReport { header: Header },
+    /// An ASPA PDU whose provider list breaks a rule of 8210bis §5.12.
+    BadAspa { header: Header, error: AspaError },
 }
 
 impl ParseError {
@@ -133,7 +233,8 @@ impl ParseError {
             | Self::UnsupportedPduType { header }
             | Self::BadLength { header, .. }
             | Self::BadPrefixLength { header, .. }
-            | Self::BadErrorReport { header } => Some(*header),
+            | Self::BadErrorReport { header }
+            | Self::BadAspa { header, .. } => Some(*header),
         }
     }
 
@@ -147,6 +248,7 @@ impl ParseError {
             | Self::BadLength { .. }
             | Self::BadPrefixLength { .. }
             | Self::BadErrorReport { .. } => ErrorCode::CorruptData,
+            Self::BadAspa { error, .. } => error.error_code(),
         }
     }
 
@@ -195,6 +297,7 @@ impl fmt::Display for ParseError {
                     "inner lengths of the Error Report do not add up ({header})"
                 )
             }
+            Self::BadAspa { header, error } => write!(f, "{error} ({header})"),
         }
     }
 }

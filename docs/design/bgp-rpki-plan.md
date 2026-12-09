@@ -1,11 +1,13 @@
 # RPKI for BGP — RTR client, origin validation, VRF, ASPA
 
-**Status: decisions confirmed 2026-12-06; PR 1 (the RTR codec), PR 2
-(the RPKI task, static VRPs, `show rpki`) and PR 3 (validation in the
-default instance, `match rpki`, the show column, re-evaluation) of §6
-are built. The VRPs are the static ones: there is no RTR client yet.**
+**Status: decisions confirmed 2026-12-06; PR 1 to PR 7 of §6 are built.
+Of ASPA (§7) the first piece is built (PR 9a): `crates/rtr-packet` reads
+and writes RTR version 2 and the ASPA PDU. The daemon asks a cache in
+version 1 as before and holds no ASPA data yet.**
 The proposals of §2 were accepted as written; §8 records how each open
-question was closed, and the one (ASPA timing) that still is open.
+question was closed. The last one (ASPA timing) was closed on
+2026-12-08: ASPA is built on the Internet-Drafts. §7.6 has the questions
+ASPA itself opens.
 
 Plan for RPKI-based route security in zebra-rs BGP: an RPKI-to-Router (RTR)
 client that receives Validated ROA Payloads (VRPs) from validator caches, a
@@ -23,8 +25,10 @@ References: RFC 6810 / 8210 (RTR v0 / v1), RFC 6811 + 8481 (origin
 validation and its clarifications), RFC 9324 (no Route Refresh), RFC 8893
 (export), RFC 8097 (validation-state extended community), RFC 9234 (BGP
 Role, already implemented — `bgp-rfc9234-plan.md`),
-draft-ietf-sidrops-8210bis (RTR v2) and
-draft-ietf-sidrops-aspa-verification. Vendor behaviour was looked up on
+draft-ietf-sidrops-8210bis-31 (RTR v2),
+draft-ietf-sidrops-aspa-verification-33 and
+draft-ietf-sidrops-aspa-profile-32: the revisions current on 2026-12-08,
+all three in IESG evaluation. Vendor behaviour was looked up on
 2026-12-06; the pages are listed at the end.
 
 > §1.1 and §1.2 were checked against the RFC text when PR 1 was written:
@@ -32,7 +36,9 @@ draft-ietf-sidrops-aspa-verification. Vendor behaviour was looked up on
 > code, error code and timer range below is pinned by a test in
 > `crates/rtr-packet`. RFC 8481 and 9324 were added and re-read for PR 3
 > (§1.2, §1.3). RFC 8893 and 8097 are still summarised from memory; add
-> their text and re-read it in the PR that implements them.
+> their text and re-read it in the PR that implements them. §7 was
+> written from the three drafts as read on 2026-12-08; their text is in
+> `rfc/bgp/` under the draft's name and revision.
 
 ## 0. What is already in the tree
 
@@ -76,7 +82,7 @@ sent as zero and ignored on receipt.
 | 8 | Cache Reset | cache → router | 8 |
 | 9 | Router Key (v1) | cache → router | variable — BGPsec; parsed and ignored |
 | 10 | Error Report | both | variable |
-| 11 | ASPA (v2 draft) | cache → router | variable — §7 |
+| 11 | ASPA (v2) | cache → router | 12 + 4 for each Provider AS — §7.1 |
 
 * **Session.** Connect, send Reset Query (or Serial Query when we hold a
   session-id and serial), receive Cache Response, a run of prefix PDUs
@@ -111,7 +117,9 @@ sent as zero and ignored on receipt.
   Withdrawal of Unknown Record and Duplicate Announcement: send Error
   Report, close, reconnect with Reset Query. No Data Available: keep what
   we have, retry after Retry. **An Error Report is never answered with an
-  Error Report** (§5.11): a broken one just drops the session.
+  Error Report** (§5.11): a broken one just drops the session. Version 2
+  adds codes 9–13 and changes which codes are fatal and what fatal
+  means: §7.1.
 * **Transport.** Plain TCP, port 323 (`rpki-rtr`); in practice caches
   listen elsewhere (Routinator 3323, StayRTR 8282), so the port is always
   configurable. Protected transports: TCP-AO, SSH, TLS (324), TCP-MD5.
@@ -1167,47 +1175,299 @@ bytes, enforce the fixed length of each type, and never panic on input.
 * Validation of locally originated routes for display.
 * Labeled-unicast.
 
-### PR 9 — ASPA (§7)
+### PR 9 — ASPA (§7), in four PRs
 
-## 7. ASPA (later phase, sketch only)
+* **PR 9a — codec: RTR version 2 and the ASPA PDU — built.** §7.1.
+* **PR 9b — the client in version 2, the ASPA table, `show rpki aspa`.**
+  No effect on routing. §7.2, §7.3.
+* **PR 9c — verification, `match aspa`, the show line, re-evaluation.**
+  §7.4.
+* **PR 9d — documentation.** The book's RPKI chapter, the policy and
+  show chapters, the supported-RFC appendix; `CHANGELOG.yaml` at the
+  release cut.
 
-The verification draft was in IESG evaluation and RTR v2 still a draft
-when this was written (per the 2026-12 survey; not re-checked). Re-read
-the current revisions before starting. BIRD 2.16 and OpenBGPD 7.8 are the
-interop references.
+**PR 9a as built.**
 
-* **RTR v2.** Open at version 2, fall back to 1 then 0. ASPA PDU (type
-  11): customer AS + provider AS list; an announce replaces that cache's
-  previous record for the customer.
-* **Table.** `customer AS → provider set`, the union across sources, with
-  the same per-source bookkeeping and `Changed`-style notification (keyed
-  by customer AS; re-evaluation finds affected routes by AS_PATH content,
-  which needs an index or a full walk — to be designed).
-* **Verification.** Two procedures, chosen by who sent the route. The
-  relationship comes from `otc-local-role`:
+* `crates/rtr-packet`: `Version::V2` (`LATEST`), `PduType::Aspa` (11,
+  version 2 only), `Pdu::Aspa(Aspa { announce, customer, providers })`,
+  `MAX_ASPA_PROVIDERS` (16,380: what fits the 65,535-octet PDU),
+  `AspaError` and `ParseError::BadAspa`, error codes 9–13,
+  `ErrorCode::in_version` and `ErrorCode::is_fatal(version)`. End of
+  Data and every other PDU of version 1 keep their form in version 2.
+* The four rules of an announcement's provider list are enforced by the
+  parser and reported as Error Code 9. A length that is not `12 + 4n` is
+  Corrupt Data.
+* **A withdrawal that carries a provider list is read**, and its list is
+  kept as sent and not looked at. The draft has "there MUST be no
+  provider list, and the PDU Length MUST be 12" and names no error for
+  one that has it. RTRTR 0.3.3 sends the withdrawn record's providers
+  (recorded 2026-12-08, `tests/real_caches.rs`); Routinator 0.16.2 sends
+  the twelve octets. Refused, the session with RTRTR would end at every
+  ASPA record that leaves it.
+* A Customer AS among its own providers is passed on: the profile
+  forbids it in the signed object, 8210bis has no such rule for the PDU.
+* The order of the payload PDUs (§7.1) is not the codec's to check.
+* The daemon (`rpki/rtr.rs`) opens and holds a session in
+  `OPEN_VERSION`, which stays version 1 until PR 9b. What it does with a
+  version 2 PDU, now that the codec reads one:
+  * before the cache's first answer: Error Report 4 (Unsupported
+    Protocol Version) and the Retry interval, as when the PDU could not
+    be read. The version is not adopted, as a lower one is;
+  * a version 2 Error Report there (a cache that speaks nothing lower):
+    no answer, the Retry interval, the same query again;
+  * inside a version 1 or 0 session: Error Report 8 (Unexpected Protocol
+    Version), the code RFC 8210 §7 names. It was Error Report 4 while
+    the codec could not read the PDU. The session ends either way;
+  * a version 2 PDU that is malformed: Error Report 4, as before. Code 9
+    is not a code of version 1.
+* Octets recorded from RTRTR 0.3.3 and Routinator 0.16.2 answering
+  version 2 queries with two ASPA records are in
+  `crates/rtr-packet/tests/real_caches.rs`. Both send the ASPA PDU in
+  the form of 8210bis-31. StayRTR 0.6.4 speaks no version 2: it answers
+  a version 2 query with a version 1 Error Report 4 and closes.
+* Found and not changed: in a version 0 session the daemon answers a
+  PDU of another version with Error Report 8, a code RFC 6810 does not
+  have. 8210bis §12 has a party "send errors only with error codes that
+  were defined by the specification that corresponds to the version of
+  the relevant session". For PR 9b (§7.2).
+
+## 7. ASPA
+
+ASPA (Autonomous System Provider Authorization) lets an AS sign the list
+of its providers. A router that has those lists can tell a route leak
+from the AS_PATH alone: a path that goes up from the origin through
+providers, across at most one lateral hop, and down through customers
+is plausible; one that goes down and up again is not.
+
+Built on the Internet-Drafts (question 8, closed 2026-12-08):
+
+| Draft | Revision read | Gives |
+|---|---|---|
+| draft-ietf-sidrops-8210bis | -31, 2026-12-05 | RTR version 2, the ASPA PDU |
+| draft-ietf-sidrops-aspa-verification | -33, 2026-12-06 | the verification procedures |
+| draft-ietf-sidrops-aspa-profile | -32, 2026-12-03 | the signed object; the union and AS 0 rules the other two cite |
+
+All three were in IESG evaluation on that day. Each PR of §7 looks up
+the revision current then, reads what changed since the one in
+`rfc/bgp/`, and replaces the text there in the same PR. The form of
+the ASPA PDU is a draft's: what the caches of §7.5 send is the check
+that the one built here is the deployed one.
+
+### 7.1 RTR version 2 (8210bis-31): what differs from version 1
+
+* **ASPA PDU, type 11.** Header: version 2, type 11, Flags in the third
+  octet (bit 0: 1 announce, 0 withdraw), a zero octet, Length. Then the
+  Customer AS and zero or more Provider ASes, 32 bits each.
+  * A cache has **one record for a Customer AS**: it forms the union of
+    the ASPA objects it validated. An announcement carries the whole
+    record and **replaces** the one the router has from that cache.
+  * An announcement MUST list at least one Provider AS, in increasing
+    order, none twice, and AS 0 only by itself; otherwise the router
+    MUST answer Error Report 9. AS 0 by itself is the statement that the
+    customer has no provider.
+  * A withdrawal has the Customer AS only (Length 12). The router
+    removes the whole record of that cache for that customer.
+  * Length is at most 65,535 (a rule of version 2 for every PDU): 16,380
+    providers.
+* **Error codes.** 9 ASPA Provider List Error, 10 Transport Failure, 11
+  Ordering Error, 12 Cache Restart, 13 Cache Shutdown. A party sends
+  only the codes of the session's version; an Error Report with a code
+  that is not one of them is an invalid report: the session is dropped
+  with no answer.
+
+  | Code | Version 0 / 1 | Version 2 |
+  |---|---|---|
+  | 2 No Data Available | not fatal | not fatal |
+  | 4 Unsupported Protocol Version | fatal | **not fatal**: no session, "data previously learned need not be flushed" |
+  | 12 Cache Restart | — | not fatal: keep the data until Expire, retry at the Retry interval |
+  | 13 Cache Shutdown | — | fatal: flush, retry at the default Retry interval |
+  | every other | fatal | fatal |
+
+* **Fatal means flush.** RFC 8210 §12: a fatal error "MUST cause the
+  session to be dropped". 8210bis §12 adds: "and the router MUST flush
+  all data learned from that cache". The daemon today keeps a cache's
+  data until Expire after a fatal error (a flush only on a Session ID
+  mismatch). In a version 2 session it has to flush.
+* **Code 6 and 7.** Withdrawal of Unknown Record now also covers a
+  Customer AS the router has no record of. Duplicate Announcement does
+  not apply to ASPA: a second announcement is the replacement. Both are
+  SHOULD-send; "because the PDU in each scenario is idempotent, an
+  implementor may opt simply to ignore the relevant PDU".
+* **Version negotiation (§7).** As in RFC 8210, with two cases spelled
+  out: a cache whose highest version C is below the query's answers
+  Error Report 4 in version C, and the router SHOULD ask again in C
+  "unless it has already failed at that version"; a cache that speaks
+  nothing as low as the query answers Error Report 4 in its own version
+  and closes, "as negotiation is hopeless". A downgrade may query at
+  once (§6).
+* **Order of the payload PDUs (§11.2), a MUST for a version 2 cache.**
+  Lower PDU type first. Prefix PDUs: announcements first (higher
+  address, max length, prefix length and AS first), then withdrawals
+  (lower first). ASPA PDUs: announcements before withdrawals, then by
+  Customer AS ascending. A router MAY check it and answer Error Report
+  11 (§11.4, which doubts that ending the session is worth it). What
+  the order protects is a router that applies PDUs as they come;
+  "clients are RECOMMENDED to apply PDUs only on receipt of an End of
+  Data PDU" (§11.3), which is what `Session` does in every version.
+* **Stall (§9).** A transport that makes no progress for three times the
+  Retry interval SHOULD be closed, with Error Report 10.
+* **Several caches (§10).** What they send is combined, and validation
+  MUST NOT tell their data apart. For ASPA: the union of the provider
+  lists of a Customer AS over the caches, with AS 0 left out when
+  another provider is in it.
+* End of Data, Router Key and the intervals are those of version 1.
+
+### 7.2 The client in version 2 (PR 9b)
+
+* `OPEN_VERSION` becomes version 2. The fall-back 2 → 1 → 0 is the one
+  that exists for 1 → 0. A cache that is version 1 only (StayRTR 0.6.4)
+  costs one extra connection at the first contact; the version is
+  remembered per cache.
+* `Session` collects ASPA PDUs beside the prefixes of an answer and
+  hands both over at End of Data. A full answer (Reset Query) replaces
+  the cache's ASPA records as it replaces its VRPs. In a delta, an
+  announcement replaces the customer's record and a withdrawal removes
+  it; a withdrawal for a customer the cache gave no record of is Error
+  Report 6, as for a prefix today.
+* A fatal error in a version 2 session flushes (§7.1). Cache Restart:
+  log, keep, retry at the Retry interval. Cache Shutdown: log, flush,
+  retry at the default Retry interval. Unsupported Protocol Version
+  after the first answer: no flush.
+* Every Error Report the session sends goes through one place that
+  knows the session's version (`ErrorCode::in_version`): no code 9–13
+  below version 2, and no code 8 in version 0 (sent today).
+* The order of §11.2 is not checked. Both caches of §7.5 send an ASPA
+  withdrawal between two announcements (Customer AS order alone), which
+  §11.2.3 forbids: a router that checked would refuse their deltas.
+* A bound on what one cache may make the router hold, beside the one on
+  VRPs: ASPA records and Provider ASes in all. One PDU can carry 16,380
+  providers.
+
+### 7.3 The ASPA table (PR 9b)
+
+* Per source (a cache, or the static configuration), `customer AS →
+  provider list` as that source gave it. Per customer, the **effective
+  set**: the union over the sources, without AS 0 when it holds another
+  AS. A customer with no record from any source has no entry ("No
+  Attestation"), which is not the same as an entry that is AS 0 alone
+  (every `authorized(customer, x)` is "Not Provider+").
+* A source that goes (Expire, a flush, `delete rpki cache`) takes its
+  records with it; the effective sets are computed again.
+* The table reports the Customer ASes whose effective set changed, after
+  the write, as the VRP table reports prefixes (§5.3). A set that is
+  rebuilt to the same content is not a change.
+* `show rpki aspa [customer N]`: the effective set and which source
+  gave what. A line in `show rpki` and `show rpki cache` with the
+  counts.
+
+### 7.4 Verification (PR 9c; aspa-verification-33 §5, §6)
+
+* **Where.** Routes of IPv4 unicast and IPv6 unicast ("MUST NOT be
+  applied to other address families by default"), received on an eBGP
+  session; not iBGP, not an eBGP session inside a confederation. In a
+  VRF's instance as in the default one.
+* **The path.** The AS_PATH with consecutive duplicates removed:
+  AS(1) the origin … AS(N) the neighbor. `authorized(x, y)` for a hop is
+  "No Attestation" (no entry for x), "Provider+" (y in x's set) or "Not
+  Provider+". `max_up_ramp` is the first index I at which
+  `authorized(AS(I), AS(I+1))` is "Not Provider+", `min_up_ramp` the
+  first at which it is that or "No Attestation"; N when there is none.
+  `max_down_ramp` and `min_down_ramp` are the same from the neighbor's
+  end, over `authorized(AS(J), AS(J-1))`.
+* **Two procedures, by who sent the route.** The relationship is the
+  neighbor's `otc-local-role` (RFC 9234, which the draft recommends for
+  this):
 
   | Local role toward the neighbor | Route came from | Procedure |
   |---|---|---|
   | `provider` | a customer | upstream |
   | `peer` | a lateral peer | upstream |
   | `route-server` | an RS client | upstream |
-  | `route-server-client` | a route server | upstream |
+  | `route-server-client` | a route server | upstream, without the first-AS step |
   | `customer` | a provider | downstream |
   | none | — | not verified |
 
-  Outcome `valid` / `invalid` / `unknown`. A path with an AS_SET, or whose
-  first AS is not the neighbor's (unless the neighbor is a route server),
-  is `invalid`.
-* **CLI.** `match aspa {valid|invalid|unknown}`; `show rpki aspa
-  [customer N]`; an `A`-style code or a detail line in `show bgp`.
-  Family scope as for ROV.
+  Upstream: empty path → Invalid; first AS not the neighbor's → Invalid
+  (not when the local role is `route-server-client`); an AS_SET →
+  Invalid; `max_up_ramp < N` → Invalid; `min_up_ramp < N` → Unknown;
+  else Valid. Downstream: the same three first steps, with no
+  route-server exception; `max_up_ramp + max_down_ramp < N` → Invalid;
+  `min_up_ramp + min_down_ramp < N` → Unknown; else Valid.
+* **Checks that come first (§5.1).** `as-sets-withdraw` (RFC 9774, on
+  by default) and `enforce-first-as` run before verification when they
+  are configured. Without them the path they would have stopped is
+  Invalid by the steps above.
+* **What is done with the outcome.** The draft: Invalid "SHOULD be
+  considered ineligible for route selection … and MUST be kept in the
+  Adj-RIB-In"; Unknown is treated as Valid. Here, as for origin
+  validation (decision 6): the state is marked and policy decides,
+  `match aspa invalid` → deny in the inbound policy. Adj-RIB-In is
+  always stored.
+* **Re-evaluation (§5.8).** When the effective set of a Customer AS is
+  added, removed or changed, every route "whose AS_PATH contains that
+  CAS" MUST be verified again, whatever its state was. One End of Data
+  gives one set of changed customers and one pass over the Adj-RIB-In
+  of the eBGP neighbors with a role: a path is looked at once however
+  many routes share it (attributes are interned), and a row is replayed
+  through the soft-in path of §5.4 only when its state changed. The
+  first sync is a pass over everything. Whether an index from AS to
+  paths is worth its memory is measured in PR 9c, not assumed.
+* **CLI.** `match aspa {valid|invalid|unknown}` in `ch-05-02`'s terms; a
+  detail line and a JSON key in `show bgp <prefix>`; `show bgp aspa
+  {valid|invalid|unknown}` beside `show bgp rpki`.
 
-## 8. Questions closed on 2026-12-06, and the one still open
+### 7.5 Caches that serve version 2 (run 2026-12-08)
+
+| Cache | Version 2 | ASPA PDU | Withdrawal | Source of the ASPA data in the run |
+|---|---|---|---|---|
+| Routinator 0.16.2 | yes | the form of -31 | Length 12 | SLURM `aspaAssertions` (`customerAsn`, `providerAsns`) |
+| RTRTR 0.3.3 | yes | the form of -31 | **with the record's provider list** | JSON `aspas` (`customer`, `providers`) |
+| StayRTR 0.6.4 | no: Error Report 4 in version 1, and closes | — | — | — |
+
+* Both order ASPA PDUs by Customer AS, a withdrawal between two
+  announcements (§7.2).
+* Asked in version 3, both answer Error Report 4 in version 2 with the
+  query in it and leave the connection open. Asked in version 1, both
+  answer in version 1 without the ASPA records.
+* Of the BGP implementations the verification draft lists (§9:
+  OpenBGPD 7.8 and higher, a side branch of BIRD, FRRouting and others)
+  none was run here. OpenBGPD is the reference for PR 9c.
+
+### 7.6 Questions ASPA opens
+
+Each has a proposal. None blocks PR 9a.
+
+9. **Static ASPA records.** `rpki aspa customer N provider M …`, as
+   static VRPs (§2.10): the local equivalent of a SLURM assertion, and
+   what the unit tests and the BDD of PR 9c stand on. *Proposal: yes, in
+   PR 9b.*
+10. **A route that is not verified** (no role on the neighbor, iBGP,
+    another address family). A fourth state, shown as such and matched
+    by no `match aspa` clause, or `unknown`? *Proposal: a fourth state.
+    `unknown` says the ASPA data did not settle it; a neighbor without a
+    role is a gap in the configuration, and the two should not look
+    alike.*
+11. **Invalid: policy only, or ineligible without a policy?** The draft
+    recommends ineligible. *Proposal: policy only, as question 6 was
+    closed for origin validation; the book gives the two-line policy.*
+12. **A neighbor whose relationship differs by prefix** (§6.4,
+    "Complex"). The draft lets an operator apply the downstream
+    procedure to such a session. *Proposal: no knob in the first cut;
+    the role decides.*
+13. **A column in `show bgp`.** The origin-validation column already
+    shifts every route line. *Proposal: no second column; the detail
+    line, the JSON key and `show bgp aspa`.*
+14. **A fatal error in a version 2 session flushes at once** (§7.1),
+    where a version 1 session keeps the data until Expire. It follows
+    the draft and makes a cache's behaviour depend on the version it
+    negotiated. *Proposal: follow the draft, and say so in the book.*
+
+## 8. Questions closed on 2026-12-06, and the one closed on 2026-12-08
 
 Questions 1–7 each had a proposal and were closed in favour of it. The
 alternative is kept on each line because it is the first thing to revisit
-if the choice turns out wrong. Question 8 had no proposal and is still
-open; it blocks nothing before PR 9.
+if the choice turns out wrong. Question 8 had no proposal; it was closed
+on 2026-12-08. Questions 9–14 are ASPA's own and are in §7.6.
 
 1. **Codec:** own `crates/rtr-packet`. Not NLnet Labs' `rpki` crate.
 2. **Config root:** top-level `rpki { … }`. Not under `router bgp`
@@ -1224,9 +1484,10 @@ open; it blocks nothing before PR 9.
 6. **Best-path knob:** none; policy-only. No "invalid is unusable" /
    "prefer valid" at instance level (SR OS, IOS-XR).
 7. **Cache by hostname:** addresses only in the first cut.
-8. **ASPA timing — open:** start on the draft or wait for the RFC? ASPA
-   is the last phase either way (PR 9); decide when PR 5 is in, against
-   the draft revisions current then.
+8. **ASPA timing:** start on the Internet-Drafts (2026-12-08). Not: wait
+   for the RFCs. The cost is following the drafts until they are
+   published: §7 names the revisions built against, and each ASPA PR
+   re-reads the current ones.
 
 ## 9. Gotchas to carry into implementation
 

@@ -1,16 +1,17 @@
 //! Wire round-trip and structural-validation tests for the RTR codec.
 //!
 //! The byte strings are written out from the PDU diagrams of RFC 6810 §5
-//! (version 0) and RFC 8210 §5 (version 1), not produced by the emitter.
+//! (version 0), RFC 8210 §5 (version 1) and draft-ietf-sidrops-8210bis-31
+//! §5 (version 2), not produced by the emitter.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use bytes::BytesMut;
 use hex_literal::hex;
 use rtr_packet::{
-    EndOfData, ErrorCode, ErrorReport, HEADER_LEN, Header, Ipv4Prefix, Ipv6Prefix,
-    MAX_ERROR_TEXT_LEN, MAX_PDU_LEN, Packet, ParseError, Pdu, PduType, RTR_PORT, RTR_TLS_PORT,
-    RouterKey, Timers, Version,
+    Aspa, AspaError, EndOfData, ErrorCode, ErrorReport, HEADER_LEN, Header, Ipv4Prefix, Ipv6Prefix,
+    MAX_ASPA_PROVIDERS, MAX_ERROR_TEXT_LEN, MAX_PDU_LEN, Packet, ParseError, Pdu, PduType,
+    RTR_PORT, RTR_TLS_PORT, RouterKey, Timers, Version,
 };
 
 fn emit(packet: &Packet) -> Vec<u8> {
@@ -43,6 +44,14 @@ fn header_of(wire: &[u8]) -> Header {
     Header::parse(wire).expect("eight octets")
 }
 
+fn aspa(announce: bool, customer: u32, providers: &[u32]) -> Pdu {
+    Pdu::Aspa(Aspa {
+        announce,
+        customer,
+        providers: providers.to_vec(),
+    })
+}
+
 // ---------------------------------------------------------------- constants
 
 #[test]
@@ -53,26 +62,31 @@ fn ports_are_the_iana_assignments() {
 
 #[test]
 fn pdu_type_values_match_the_registry() {
-    // RFC 8210 §14. Type 5 is unassigned; 9 is version 1 only.
+    // RFC 8210 §14, 8210bis §5.12. Type 5 is unassigned; 9 is not in
+    // version 0; 11 is in version 2 only. The last column is the first
+    // version that has the type.
     let registry = [
-        (0, PduType::SerialNotify),
-        (1, PduType::SerialQuery),
-        (2, PduType::ResetQuery),
-        (3, PduType::CacheResponse),
-        (4, PduType::Ipv4Prefix),
-        (6, PduType::Ipv6Prefix),
-        (7, PduType::EndOfData),
-        (8, PduType::CacheReset),
-        (9, PduType::RouterKey),
-        (10, PduType::ErrorReport),
+        (0, PduType::SerialNotify, 0),
+        (1, PduType::SerialQuery, 0),
+        (2, PduType::ResetQuery, 0),
+        (3, PduType::CacheResponse, 0),
+        (4, PduType::Ipv4Prefix, 0),
+        (6, PduType::Ipv6Prefix, 0),
+        (7, PduType::EndOfData, 0),
+        (8, PduType::CacheReset, 0),
+        (9, PduType::RouterKey, 1),
+        (10, PduType::ErrorReport, 0),
+        (11, PduType::Aspa, 2),
     ];
-    for (value, typ) in registry {
+    for (value, typ, since) in registry {
         assert_eq!(PduType::from_u8(value), Some(typ));
         assert_eq!(typ.as_u8(), value);
-        assert!(typ.in_version(Version::V1));
-        assert_eq!(typ.in_version(Version::V0), typ != PduType::RouterKey);
+        assert_eq!(typ.in_version(Version::V0), since == 0, "{typ}");
+        assert_eq!(typ.in_version(Version::V1), since <= 1, "{typ}");
+        assert!(typ.in_version(Version::V2), "{typ}");
     }
-    for value in [5u8, 11, 12, 254, 255] {
+    assert_eq!(PduType::Aspa.name(), "ASPA");
+    for value in [5u8, 12, 13, 254, 255] {
         assert_eq!(PduType::from_u8(value), None, "type {value}");
     }
 }
@@ -80,35 +94,136 @@ fn pdu_type_values_match_the_registry() {
 #[test]
 fn error_code_values_match_the_registry() {
     // RFC 8210 §12: every code is fatal except No Data Available.
+    // 8210bis §12 (version 2): Unsupported Protocol Version is not fatal
+    // any more, and of the new codes Cache Restart is not.
+    // (value, code, the first version that has it, fatal in version 1,
+    // fatal in version 2, name)
     let registry = [
-        (0, ErrorCode::CorruptData, true),
-        (1, ErrorCode::InternalError, true),
-        (2, ErrorCode::NoDataAvailable, false),
-        (3, ErrorCode::InvalidRequest, true),
-        (4, ErrorCode::UnsupportedVersion, true),
-        (5, ErrorCode::UnsupportedPduType, true),
-        (6, ErrorCode::WithdrawalOfUnknownRecord, true),
-        (7, ErrorCode::DuplicateAnnouncement, true),
-        (8, ErrorCode::UnexpectedVersion, true),
+        (0, ErrorCode::CorruptData, 0, true, true, "Corrupt Data"),
+        (1, ErrorCode::InternalError, 0, true, true, "Internal Error"),
+        (
+            2,
+            ErrorCode::NoDataAvailable,
+            0,
+            false,
+            false,
+            "No Data Available",
+        ),
+        (
+            3,
+            ErrorCode::InvalidRequest,
+            0,
+            true,
+            true,
+            "Invalid Request",
+        ),
+        (
+            4,
+            ErrorCode::UnsupportedVersion,
+            0,
+            true,
+            false,
+            "Unsupported Protocol Version",
+        ),
+        (
+            5,
+            ErrorCode::UnsupportedPduType,
+            0,
+            true,
+            true,
+            "Unsupported PDU Type",
+        ),
+        (
+            6,
+            ErrorCode::WithdrawalOfUnknownRecord,
+            0,
+            true,
+            true,
+            "Withdrawal of Unknown Record",
+        ),
+        (
+            7,
+            ErrorCode::DuplicateAnnouncement,
+            0,
+            true,
+            true,
+            "Duplicate Announcement Received",
+        ),
+        (
+            8,
+            ErrorCode::UnexpectedVersion,
+            1,
+            true,
+            true,
+            "Unexpected Protocol Version",
+        ),
+        (
+            9,
+            ErrorCode::AspaProviderList,
+            2,
+            true,
+            true,
+            "ASPA Provider List Error",
+        ),
+        (
+            10,
+            ErrorCode::TransportFailure,
+            2,
+            true,
+            true,
+            "Transport Failure",
+        ),
+        (
+            11,
+            ErrorCode::OrderingError,
+            2,
+            true,
+            true,
+            "Ordering Error",
+        ),
+        (12, ErrorCode::CacheRestart, 2, true, false, "Cache Restart"),
+        (
+            13,
+            ErrorCode::CacheShutdown,
+            2,
+            true,
+            true,
+            "Cache Shutdown",
+        ),
     ];
-    for (value, code, fatal) in registry {
+    for (value, code, since, fatal_v1, fatal_v2, name) in registry {
         assert_eq!(ErrorCode::from_u16(value), Some(code));
         assert_eq!(code.as_u16(), value);
-        assert_eq!(code.is_fatal(), fatal, "{code}");
+        assert_eq!(code.to_string(), name);
+        assert_eq!(code.in_version(Version::V0), since == 0, "{code}");
+        assert_eq!(code.in_version(Version::V1), since <= 1, "{code}");
+        assert!(code.in_version(Version::V2), "{code}");
+        assert_eq!(code.is_fatal(Version::V0), fatal_v1, "{code} in version 0");
+        assert_eq!(code.is_fatal(Version::V1), fatal_v1, "{code} in version 1");
+        assert_eq!(code.is_fatal(Version::V2), fatal_v2, "{code} in version 2");
     }
-    assert_eq!(ErrorCode::from_u16(9), None);
-    assert_eq!(ErrorCode::NoDataAvailable.to_string(), "No Data Available");
+    // 8210bis §15: 14 to 254 are unassigned, 255 is reserved.
+    for value in [14u16, 254, 255, 256, u16::MAX] {
+        assert_eq!(ErrorCode::from_u16(value), None, "code {value}");
+    }
 }
 
 #[test]
 fn versions() {
-    assert_eq!(Version::LATEST, Version::V1);
+    assert_eq!(Version::LATEST, Version::V2);
     assert_eq!(Version::from_u8(0), Some(Version::V0));
     assert_eq!(Version::from_u8(1), Some(Version::V1));
-    assert_eq!(Version::from_u8(2), None);
+    assert_eq!(Version::from_u8(2), Some(Version::V2));
+    assert_eq!(Version::from_u8(3), None);
+    assert_eq!(Version::V2.lower(), Some(Version::V1));
     assert_eq!(Version::V1.lower(), Some(Version::V0));
     assert_eq!(Version::V0.lower(), None);
-    assert!(Version::V0 < Version::V1);
+    assert!(Version::V0 < Version::V1 && Version::V1 < Version::V2);
+    assert_eq!(
+        [Version::V0, Version::V1, Version::V2].map(Version::as_u8),
+        [0, 1, 2]
+    );
+    assert_eq!(Version::V2.to_string(), "2");
 }
 
 #[test]
@@ -377,16 +492,20 @@ fn end_of_data_length_is_tied_to_the_version() {
             max: 12
         })
     );
-    // ... and a 12-octet one in version 1.
-    let wire = hex!("01 07 1234 0000000c  00000007");
-    assert_eq!(
-        Packet::parse(&wire),
-        Err(ParseError::BadLength {
-            header: header_of(&wire),
-            min: 24,
-            max: 24
-        })
-    );
+    // ... and a 12-octet one in version 1, or in version 2: "The Version
+    // 2 End of Data PDU is the same as that of Version 1" (8210bis §5.7).
+    for version in [1u8, 2] {
+        let mut wire = hex!("01 07 1234 0000000c  00000007");
+        wire[0] = version;
+        assert_eq!(
+            Packet::parse(&wire),
+            Err(ParseError::BadLength {
+                header: header_of(&wire),
+                min: 24,
+                max: 24
+            })
+        );
+    }
 }
 
 #[test]
@@ -507,6 +626,280 @@ fn error_report_keeps_a_code_it_does_not_know() {
     assert_eq!(emit(&packet), wire);
 }
 
+// ------------------------------------------------------- version 2: ASPA
+
+#[test]
+fn aspa_roundtrip() {
+    // 8210bis §5.12, Figure 11: Flags in the header's third octet, a
+    // zero octet, the Customer AS, then the Provider ASes.
+    roundtrip(
+        &hex!("02 0b 01 00 00000014  0000fbf0  0000fbf1 0000fbf2"),
+        Packet::new(Version::V2, aspa(true, 64496, &[64497, 64498])),
+    );
+    roundtrip(
+        &hex!("02 0b 01 00 00000010  0000fbf0  0000fbf1"),
+        Packet::new(Version::V2, aspa(true, 64496, &[64497])),
+    );
+    // AS 0 by itself: the customer has no provider at all.
+    roundtrip(
+        &hex!("02 0b 01 00 00000010  0000fbf0  00000000"),
+        Packet::new(Version::V2, aspa(true, 64496, &[0])),
+    );
+    // A withdrawal: the Customer AS and nothing else. "The PDU Length
+    // MUST be 12."
+    roundtrip(
+        &hex!("02 0b 00 00 0000000c  0000fbf0"),
+        Packet::new(Version::V2, aspa(false, 64496, &[])),
+    );
+    // A cache that sends the withdrawn record's providers all the same
+    // (RTRTR 0.3.3 does) is read: the record goes whole either way. The
+    // list comes back as it was sent, and is held to no rule.
+    roundtrip(
+        &hex!("02 0b 00 00 00000014  0000fbf0  0000fbf1 0000fbf2"),
+        Packet::new(Version::V2, aspa(false, 64496, &[64497, 64498])),
+    );
+    roundtrip(
+        &hex!("02 0b 00 00 00000018  0000fbf0  0000fbf2 00000000 0000fbf2"),
+        Packet::new(Version::V2, aspa(false, 64496, &[64498, 0, 64498])),
+    );
+    // AS numbers are 32 bits wide, at both ends of the range.
+    roundtrip(
+        &hex!("02 0b 01 00 00000018  ffffffff  00000001 80000000 fffffffe"),
+        Packet::new(
+            Version::V2,
+            aspa(true, u32::MAX, &[1, 0x8000_0000, 0xffff_fffe]),
+        ),
+    );
+    assert_eq!(
+        Packet::new(Version::V2, aspa(true, 1, &[2])).pdu.pdu_type(),
+        PduType::Aspa
+    );
+}
+
+#[test]
+fn aspa_is_not_a_pdu_of_versions_0_and_1() {
+    for version in [0u8, 1] {
+        let mut wire = hex!("02 0b 01 00 00000010  0000fbf0  0000fbf1");
+        wire[0] = version;
+        let err = Packet::parse(&wire).unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::UnsupportedPduType {
+                header: header_of(&wire)
+            }
+        );
+        assert_eq!(err.error_code(), ErrorCode::UnsupportedPduType);
+    }
+}
+
+#[test]
+fn aspa_holds_as_many_providers_as_the_largest_pdu() {
+    // draft-ietf-sidrops-aspa-profile-32 §5.5 gives the figure.
+    assert_eq!(MAX_ASPA_PROVIDERS, 16_380);
+    let providers: Vec<u32> = (1..=16_380).collect();
+    let packet = Packet::new(Version::V2, aspa(true, 64496, &providers));
+    let wire = emit(&packet);
+    assert_eq!(wire.len(), 65_532);
+    assert_eq!(Packet::parse(&wire), Ok(packet));
+
+    // One more is past "this length MUST NOT exceed 65,535 octets".
+    let providers: Vec<u32> = (1..=16_381).collect();
+    let wire = emit(&Packet::new(Version::V2, aspa(true, 64496, &providers)));
+    assert_eq!(wire.len(), 65_536);
+    let err = Packet::parse(&wire).unwrap_err();
+    assert_eq!(
+        err,
+        ParseError::BadLength {
+            header: header_of(&wire),
+            min: 12,
+            max: MAX_PDU_LEN
+        }
+    );
+    // And it is refused from its header, before the rest has come.
+    let mut buf = BytesMut::from(&wire[..HEADER_LEN]);
+    assert_eq!(Packet::decode(&mut buf), Err(err));
+}
+
+#[test]
+fn aspa_provider_list_rules() {
+    // 8210bis §5.12: an announcement MUST "contain at least one Provider
+    // ASN; list the Provider ASNs in increasing numerical order; not
+    // include AS0 alongside other Provider ASNs; and not include
+    // duplicate Provider ASNs", or Error Code 9 is returned.
+    let cases: [(&[u8], AspaError, &str); 7] = [
+        (
+            &hex!("02 0b 01 00 0000000c  0000fbf0"),
+            AspaError::NoProvider,
+            "an announcement with no provider AS",
+        ),
+        (
+            &hex!("02 0b 01 00 00000014  0000fbf0  0000fbf2 0000fbf1"),
+            AspaError::Unordered { asn: 64497 },
+            "provider AS 64497 is out of increasing order",
+        ),
+        (
+            &hex!("02 0b 01 00 00000018  0000fbf0  0000fbf1 0000fbf3 0000fbf2"),
+            AspaError::Unordered { asn: 64498 },
+            "provider AS 64498 is out of increasing order",
+        ),
+        (
+            &hex!("02 0b 01 00 00000014  0000fbf0  0000fbf1 0000fbf1"),
+            AspaError::Duplicate { asn: 64497 },
+            "provider AS 64497 is listed twice",
+        ),
+        (
+            &hex!("02 0b 01 00 00000018  0000fbf0  0000fbf1 0000fbf2 0000fbf2"),
+            AspaError::Duplicate { asn: 64498 },
+            "provider AS 64498 is listed twice",
+        ),
+        (
+            &hex!("02 0b 01 00 00000014  0000fbf0  00000000 0000fbf1"),
+            AspaError::AsZeroAmongOthers,
+            "AS 0 is listed beside other provider ASes",
+        ),
+        // AS 0 after another AS is out of order before it is anything
+        // else.
+        (
+            &hex!("02 0b 01 00 00000014  0000fbf0  0000fbf1 00000000"),
+            AspaError::Unordered { asn: 0 },
+            "provider AS 0 is out of increasing order",
+        ),
+    ];
+    for (wire, error, text) in cases {
+        let err = Packet::parse(wire).unwrap_err();
+        assert_eq!(
+            err,
+            ParseError::BadAspa {
+                header: header_of(wire),
+                error
+            },
+            "{text}"
+        );
+        assert_eq!(error.to_string(), text);
+        assert_eq!(error.error_code(), ErrorCode::AspaProviderList, "{text}");
+        assert_eq!(err.error_code(), ErrorCode::AspaProviderList, "{text}");
+        assert_eq!(err.error_code().as_u16(), 9);
+        assert_eq!(err.header(), Some(header_of(wire)));
+        assert!(err.reportable());
+        // The stream form reports it too, and leaves the PDU where it
+        // is for the Error Report to copy.
+        let mut buf = BytesMut::from(wire);
+        assert_eq!(Packet::decode(&mut buf), Err(err));
+        assert_eq!(&buf[..], wire);
+    }
+}
+
+#[test]
+fn aspa_whose_list_is_not_whole_as_numbers_is_corrupt() {
+    // One, two and three octets past the Customer AS, and past one
+    // Provider AS; announced and withdrawn.
+    for flags in [0u8, 1] {
+        for length in [13u32, 14, 15, 17, 18, 19] {
+            let mut wire = vec![2, 11, flags, 0];
+            wire.extend_from_slice(&length.to_be_bytes());
+            wire.resize(length as usize, 0x11);
+            let err = Packet::parse(&wire).unwrap_err();
+            assert_eq!(
+                err,
+                ParseError::BadAspa {
+                    header: header_of(&wire),
+                    error: AspaError::RaggedLength
+                },
+                "flags {flags} length {length}"
+            );
+            assert_eq!(err.error_code(), ErrorCode::CorruptData);
+            assert_eq!(
+                AspaError::RaggedLength.to_string(),
+                "the provider list is not a whole number of AS numbers"
+            );
+        }
+    }
+}
+
+#[test]
+fn aspa_list_error_names_the_first_rule_broken() {
+    // The list of a withdrawal is held to no rule.
+    let ok: [(bool, &[u32]); 9] = [
+        (true, &[1]),
+        (true, &[0]),
+        (true, &[1, 2]),
+        (true, &[1, 2, 3, u32::MAX]),
+        (true, &[u32::MAX]),
+        (false, &[]),
+        (false, &[1]),
+        (false, &[2, 1, 1]),
+        (false, &[0, 1]),
+    ];
+    for (announce, providers) in ok {
+        assert_eq!(Aspa::list_error(announce, providers), None, "{providers:?}");
+    }
+    let bad: [(bool, &[u32], AspaError); 8] = [
+        (true, &[], AspaError::NoProvider),
+        (true, &[2, 1], AspaError::Unordered { asn: 1 }),
+        (true, &[1, 3, 2], AspaError::Unordered { asn: 2 }),
+        (true, &[1, 1], AspaError::Duplicate { asn: 1 }),
+        (true, &[0, 0], AspaError::Duplicate { asn: 0 }),
+        (true, &[1, 2, 2, 1], AspaError::Duplicate { asn: 2 }),
+        (true, &[0, 1], AspaError::AsZeroAmongOthers),
+        (true, &[0, 1, 2], AspaError::AsZeroAmongOthers),
+    ];
+    for (announce, providers, error) in bad {
+        assert_eq!(
+            Aspa::list_error(announce, providers),
+            Some(error),
+            "{providers:?}"
+        );
+    }
+}
+
+#[test]
+fn a_customer_among_its_own_providers_is_passed_on() {
+    // The ASPA profile forbids it in the signed object (§3.3); 8210bis
+    // has no such rule for the PDU, and the validator is the one to
+    // apply it.
+    roundtrip(
+        &hex!("02 0b 01 00 00000014  0000fbf0  0000fbf0 0000fbf1"),
+        Packet::new(Version::V2, aspa(true, 64496, &[64496, 64497])),
+    );
+}
+
+#[test]
+fn version_2_keeps_the_forms_of_version_1() {
+    // "The Version 2 End of Data PDU is the same as that of Version 1",
+    // and so is every other PDU of version 1: only the first octet
+    // differs.
+    let mut packets = reset_response();
+    packets.extend(
+        [
+            Pdu::SerialNotify {
+                session_id: 7,
+                serial: 99,
+            },
+            Pdu::SerialQuery {
+                session_id: 7,
+                serial: 99,
+            },
+            Pdu::ResetQuery,
+            Pdu::CacheReset,
+            Pdu::Ipv4Prefix(v4(false, [10, 0, 0, 0], 8, 8, 64512)),
+            Pdu::ErrorReport(ErrorReport::new(
+                ErrorCode::CorruptData,
+                &hex!("0204000000000014"),
+                "broken",
+            )),
+        ]
+        .map(|pdu| Packet::new(Version::V1, pdu)),
+    );
+    for v1 in packets {
+        let mut wire = emit(&v1);
+        assert_eq!(wire[0], 1);
+        wire[0] = 2;
+        let v2 = Packet::new(Version::V2, v1.pdu.clone());
+        assert_eq!(Packet::parse(&wire).as_ref(), Ok(&v2), "{v1}");
+        assert_eq!(emit(&v2), wire, "{v1}");
+    }
+}
+
 // ------------------------------------------------- fields ignored on receipt
 
 #[test]
@@ -549,6 +942,23 @@ fn zero_fields_and_reserved_flag_bits_are_ignored() {
         panic!("Router Key did not parse");
     };
     assert!(!key.announce);
+    // ASPA: the same two octets of the header.
+    for (wire, pdu) in [
+        (
+            &hex!("02 0b ff 99 00000010  0000fbf0  0000fbf1")[..],
+            aspa(true, 64496, &[64497]),
+        ),
+        (
+            &hex!("02 0b fe 99 0000000c  0000fbf0")[..],
+            aspa(false, 64496, &[]),
+        ),
+    ] {
+        let packet = Packet::new(Version::V2, pdu);
+        assert_eq!(Packet::parse(wire).as_ref(), Ok(&packet));
+        // And they are written as zero.
+        assert_eq!(emit(&packet)[2] & 0xfe, 0);
+        assert_eq!(emit(&packet)[3], 0);
+    }
 }
 
 #[test]
@@ -647,8 +1057,8 @@ fn bad_prefix_and_max_length_combinations() {
 
 #[test]
 fn unsupported_version_is_reported_with_its_header() {
-    // Version 2 (draft 8210bis) and beyond.
-    for version in [2u8, 3, 127, 255] {
+    // Beyond version 2 (draft 8210bis).
+    for version in [3u8, 4, 127, 255] {
         let mut wire = hex!("00 02 0000 00000008");
         wire[0] = version;
         let err = Packet::parse(&wire).unwrap_err();
@@ -663,7 +1073,7 @@ fn unsupported_version_is_reported_with_its_header() {
         assert!(err.reportable());
     }
     // The version is judged before the type and the length.
-    let wire = hex!("02 63 0000 00000001");
+    let wire = hex!("03 63 0000 00000001");
     assert!(matches!(
         Packet::parse(&wire),
         Err(ParseError::UnsupportedVersion { .. })
@@ -684,6 +1094,17 @@ fn unsupported_pdu_type_is_reported_with_its_header() {
         );
         assert_eq!(err.error_code(), ErrorCode::UnsupportedPduType);
         assert_eq!(err.header().unwrap().pdu_type, typ);
+    }
+    // Version 2 has type 11 and no other new one.
+    for typ in [5u8, 12, 13, 100, 255] {
+        let mut wire = hex!("02 00 0000 00000008");
+        wire[1] = typ;
+        assert_eq!(
+            Packet::parse(&wire),
+            Err(ParseError::UnsupportedPduType {
+                header: header_of(&wire)
+            })
+        );
     }
 }
 
@@ -706,7 +1127,15 @@ fn router_key_does_not_exist_in_version_0() {
 #[test]
 fn fixed_length_types_reject_every_other_length() {
     // (version, type, the one legal length)
-    let fixed: [(u8, u8, u32); 14] = [
+    let fixed: [(u8, u8, u32); 22] = [
+        (2, 0, 12),
+        (2, 1, 12),
+        (2, 2, 8),
+        (2, 3, 8),
+        (2, 4, 20),
+        (2, 6, 32),
+        (2, 7, 24),
+        (2, 8, 8),
         (1, 0, 12),
         (1, 1, 12),
         (1, 2, 8),
@@ -767,9 +1196,16 @@ fn fixed_length_types_reject_every_other_length() {
 #[test]
 fn variable_length_types_have_a_floor_and_the_cap() {
     // Router Key: 32 ..= MAX_PDU_LEN.  Error Report: 16 ..= MAX_PDU_LEN.
-    for (typ, min) in [(9u8, 32usize), (10, 16)] {
+    // ASPA (version 2): 12 ..= MAX_PDU_LEN.
+    for (version, typ, min) in [
+        (1u8, 9u8, 32usize),
+        (1, 10, 16),
+        (2, 9, 32),
+        (2, 10, 16),
+        (2, 11, 12),
+    ] {
         for length in [0, 8, min - 1, MAX_PDU_LEN + 1, u32::MAX as usize] {
-            let mut wire = vec![1, typ, 0, 0];
+            let mut wire = vec![version, typ, 0, 0];
             wire.extend_from_slice(&(length as u32).to_be_bytes());
             let err = Packet::parse(&wire).unwrap_err();
             assert_eq!(
@@ -995,7 +1431,7 @@ fn decode_waits_for_a_whole_pdu() {
 #[test]
 fn decode_rejects_a_bad_header_without_waiting_for_the_body() {
     // Only the eight header octets have arrived.
-    let cases: [(&[u8], ErrorCode); 5] = [
+    let cases: [(&[u8], ErrorCode); 8] = [
         // A fixed-length type claiming four gigabytes.
         (&hex!("01 04 0000 ffffffff"), ErrorCode::CorruptData),
         // An Error Report longer than the cap.
@@ -1003,8 +1439,14 @@ fn decode_rejects_a_bad_header_without_waiting_for_the_body() {
         // A Length smaller than the header itself.
         (&hex!("01 02 0000 00000000"), ErrorCode::CorruptData),
         // Unknown version; unknown type.
-        (&hex!("02 02 0000 00000008"), ErrorCode::UnsupportedVersion),
+        (&hex!("03 02 0000 00000008"), ErrorCode::UnsupportedVersion),
         (&hex!("01 05 0000 00000008"), ErrorCode::UnsupportedPduType),
+        // An ASPA PDU longer than the cap, and one too short for its
+        // Customer AS.
+        (&hex!("02 0b 0100 00010000"), ErrorCode::CorruptData),
+        (&hex!("02 0b 0100 0000000b"), ErrorCode::CorruptData),
+        // An ASPA PDU in a version that has none.
+        (&hex!("01 0b 0100 00000010"), ErrorCode::UnsupportedPduType),
     ];
     for (wire, code) in cases {
         let mut buf = BytesMut::from(wire);
@@ -1058,10 +1500,14 @@ fn mixed_versions_on_one_stream_are_decoded_as_sent() {
     buf.extend_from_slice(&hex!("00 03 0001 00000008"));
     buf.extend_from_slice(&hex!("00 07 0001 0000000c 00000005"));
     buf.extend_from_slice(&hex!("01 00 0001 0000000c 00000006"));
+    buf.extend_from_slice(&hex!("02 00 0001 0000000c 00000006"));
     let versions: Vec<Version> = std::iter::from_fn(|| Packet::decode(&mut buf).unwrap())
         .map(|p| p.version)
         .collect();
-    assert_eq!(versions, [Version::V0, Version::V0, Version::V1]);
+    assert_eq!(
+        versions,
+        [Version::V0, Version::V0, Version::V1, Version::V2]
+    );
 }
 
 // ------------------------------------------------------------------ display
@@ -1128,6 +1574,39 @@ fn display_is_one_line_per_pdu() {
             ),
             "v1 Error Report 77: who knows",
         ),
+        (
+            Packet::new(Version::V2, aspa(true, 64496, &[64497, 64498])),
+            "v2 ASPA announce AS64496 providers 64497 64498",
+        ),
+        (
+            Packet::new(Version::V2, aspa(true, 64496, &[0])),
+            "v2 ASPA announce AS64496 providers 0",
+        ),
+        (
+            Packet::new(Version::V2, aspa(false, 64496, &[])),
+            "v2 ASPA withdraw AS64496",
+        ),
+        (
+            Packet::new(Version::V2, aspa(false, 64496, &[64497])),
+            "v2 ASPA withdraw AS64496 providers 64497",
+        ),
+        // A list of any length is one line: the first eight, and how
+        // many there are.
+        (
+            Packet::new(Version::V2, aspa(true, 64496, &[1, 2, 3, 4, 5, 6, 7, 8])),
+            "v2 ASPA announce AS64496 providers 1 2 3 4 5 6 7 8",
+        ),
+        (
+            Packet::new(Version::V2, aspa(true, 64496, &[1, 2, 3, 4, 5, 6, 7, 8, 9])),
+            "v2 ASPA announce AS64496 providers 1 2 3 4 5 6 7 8 … (9 in all)",
+        ),
+        (
+            Packet::new(
+                Version::V2,
+                Pdu::ErrorReport(ErrorReport::new(ErrorCode::CacheRestart, &[], "back soon")),
+            ),
+            "v2 Error Report 12 (Cache Restart): back soon",
+        ),
     ];
     for (packet, line) in more {
         assert_eq!(packet.to_string(), line);
@@ -1136,6 +1615,11 @@ fn display_is_one_line_per_pdu() {
     assert_eq!(
         Packet::parse(&wire).unwrap_err().to_string(),
         "length is not 20 (version 1 type 4 length 21)"
+    );
+    let wire = hex!("02 0b 01 00 00000014  0000fbf0  0000fbf1 0000fbf1");
+    assert_eq!(
+        Packet::parse(&wire).unwrap_err().to_string(),
+        "provider AS 64497 is listed twice (version 2 type 11 length 20)"
     );
 }
 
@@ -1194,6 +1678,11 @@ fn no_input_panics_the_parser() {
         )),
     )));
     valid.push(hex!("00 07 1234 0000000c 00000007").to_vec());
+    valid.push(hex!("02 0b 01 00 00000018  0000fbf0  0000fbf1 0000fbf2 0000fbf3").to_vec());
+    valid.push(hex!("02 0b 01 00 00000010  0000fbf0  00000000").to_vec());
+    valid.push(hex!("02 0b 00 00 0000000c  0000fbf0").to_vec());
+    valid.push(hex!("02 0b 00 00 00000010  0000fbf0  00000000").to_vec());
+    valid.push(hex!("02 07 1234 00000018  00000007  00000e10 00000258 00001c20").to_vec());
 
     // Every truncation, and every single-octet change, of every valid PDU.
     for wire in &valid {
