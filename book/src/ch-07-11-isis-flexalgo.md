@@ -525,6 +525,62 @@ algorithm's label; the
 [playset README](https://github.com/zebra-rs/zebra-rs/tree/main/playset/isis-flexalgo)
 walks a real ping over algorithm 128 hop by hop, TTL-verified.
 
+## A router at both levels
+
+A router that runs both levels computes each algorithm twice, once from
+the LSPs of each level, and `show isis flex-algo route` lists the two
+results. A prefix of the algorithm can be in both. `r1` and `r2` have
+two point-to-point links, `i1` at level 2 only and metric 10, `i2` at
+both levels and metric 30, and `r2` has the locator
+`2001:db8:b128::/48` for algorithm 128:
+
+```
+r1> show isis flex-algo route algorithm 128
+Area 49.0001:
+
+Level-1 Algorithm 128 (SRv6):
+  Locator                                  Metric   Nexthop                      Interface
+  2001:db8:b128::/48                       30       fe80::7c6c:c1ff:fe61:fad6    i2
+
+Level-2 Algorithm 128 (SRv6):
+  Locator                                  Metric   Nexthop                      Interface
+  2001:db8:b128::/48                       10       fe80::a06a:29ff:fe19:47dd    i1
+```
+
+One of the two is used, by the order of the base topology: the level-1
+route before the level-2 route, whatever they cost (see
+[Routes: one for a prefix both levels reach](ch-07-00-isis.md#routes-one-for-a-prefix-both-levels-reach)).
+
+```
+r1> show ipv6 route
+...
+L1 *> 2001:db8:b128::/48 [115/30] via fe80::7c6c:c1ff:fe61:fad6, i2, 00:00:06
+```
+
+When level 1 loses the locator, as it does when `r1` leaves level 1
+with `is-type level-2-only`, the level-2 route is used, at 10 over
+`i1`; and the level-1 route again when level 1 has one again.
+
+The same holds for what BGP color steering is given of an algorithm.
+On SR-MPLS that is the route to a prefix with its Prefix-SID of the
+algorithm: the route in use is chosen as above, among the levels whose
+route has such a Prefix-SID. On SRv6 it is the End SID of the router
+that advertises the prefix, which says nothing of cost or of where the
+prefix came from: level 1's is used where both levels have one.
+
+Releases up to v26.12.2 sent each level's results as the level computed
+them. The route was the one of the level that had changed last, and a
+level that lost the prefix took the route away although the other
+level still had one: a locator of an algorithm was not reachable until
+that other level's route changed.
+
+BDD coverage: `isis_level_flexalgo` — two routers at both levels, each
+with an SRv6 locator for algorithm 128 that level 1 reaches at three
+times the cost of level 2: the level-1 route to the locator is in use
+on both routers, gives way to the level-2 route when `is-type` takes
+level 1 away, and is back with level 1. Read in `show ipv6 route` and
+in the kernel's table.
+
 ## TI-LFA interaction
 
 TI-LFA is enabled once, at the instance level
