@@ -2330,29 +2330,29 @@ impl BgpVrf {
 
     /// BMP: report what this turn of the loop changed in the RIBs of
     /// this VRF the targets are shown: the Adj-RIBs-In of its neighbors,
-    /// and its Loc-RIB.
+    /// what they are sent, and its Loc-RIB.
     fn bmp_upkeep(&mut self) {
         if self.bmp.is_active() {
             let identity = self.bmp_identity();
             self.bmp.upkeep(&mut self.shard, identity);
             self.bmp.held_upkeep(&mut self.local_rib);
+            self.bmp.adj_rib_out_upkeep(&mut self.peers);
         }
     }
 
     /// BMP: queue this VRF's part of the round `due`: a Statistics
     /// Report about each of its neighbors a session was told of, and
     /// one about its Loc-RIB where the session is shown it. The numbers
-    /// are all here: the counters on the peer, and the tables.
+    /// are all here: the counters on the peer, and the tables — what
+    /// the neighbor sent, and what it is sent.
     fn bmp_stats_report(&mut self, due: crate::bgp::bmp::StatsDue) {
         let (peers, shard) = (&self.peers, &self.shard);
         let ribs = crate::bgp::bmp::Ribs::new(shard, &self.local_rib, peers);
         self.bmp.stats_report(due, ribs, |ident, _epoch| {
             let peer = peers.get_by_idx(ident)?;
-            Some(crate::bgp::bmp::stats::neighbor(
-                peer,
-                shard.adj_in(ident),
-                None,
-            ))
+            let mut stats = crate::bgp::bmp::stats::neighbor(peer, shard.adj_in(ident), None);
+            stats.extend(crate::bgp::bmp::stats::sent(peer));
+            Some(stats)
         });
     }
 
@@ -4332,6 +4332,7 @@ impl BgpVrf {
                 let identity = self.bmp_identity();
                 self.bmp.follow(seeds, &self.peers, identity);
                 self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
+                self.bmp.watch_sent(&mut self.peers);
             }
             BgpVrfMsg::Bmp(crate::bgp::bmp::BmpVrfMsg::Notice(notice)) => {
                 // A session opened or closed, or a round of Statistics
@@ -8852,9 +8853,10 @@ mod tests {
     }
 
     /// Everything the VRF has put on the queue, each as `pre` or `post`
-    /// (which of the neighbor's two RIBs) or `loc` (the VRF's Loc-RIB),
-    /// then `+prefix`, `-prefix` or `eor`; `up`, `down` and `stats
-    /// <routes>` for the rest, after `loc` when it is of the Loc-RIB.
+    /// (which of the neighbor's two RIBs), `out` (what the neighbor is
+    /// sent) or `loc` (the VRF's Loc-RIB), then `+prefix`, `-prefix` or
+    /// `eor`; `up`, `down` and `stats <routes>` for the rest, after
+    /// `loc` when it is of the Loc-RIB.
     fn bmp_fed_all(rx: &mut BmpQueue) -> Vec<String> {
         let mut all = Vec::new();
         while let Ok(fed) = rx.try_recv() {
@@ -8866,8 +8868,9 @@ mod tests {
     /// One thing of the queue, as [`bmp_fed_all`] writes it.
     fn bmp_said(event: crate::bgp::bmp::BmpEvent) -> String {
         use crate::bgp::bmp::{BmpEvent, BmpPeerId};
-        let rib = |peer: BmpPeerId, post_policy: bool| match (peer, post_policy) {
+        let rib = |peer: BmpPeerId, post_policy: bool, out: bool| match (peer, post_policy) {
             (BmpPeerId::LocRib, _) => "loc",
+            (_, true) if out => "out",
             (_, true) => "post",
             (_, false) => "pre",
         };
@@ -8881,13 +8884,16 @@ mod tests {
             BmpEvent::PeerDown { .. } => "down".to_string(),
             BmpEvent::Route(route) => format!(
                 "{} {}{}",
-                rib(route.peer, route.post_policy),
+                rib(route.peer, route.post_policy, route.out),
                 if route.attr.is_some() { '+' } else { '-' },
                 route.nlri.prefix()
             ),
             BmpEvent::EndOfRib {
-                peer, post_policy, ..
-            } => format!("{} eor", rib(peer, post_policy)),
+                peer,
+                post_policy,
+                out,
+                ..
+            } => format!("{} eor", rib(peer, post_policy, out)),
             BmpEvent::Stats { peer, stats, .. } => {
                 let routes = stats.iter().find_map(|stat| match (peer, stat) {
                     (BmpPeerId::Neighbor(_), bmp_packet::Stat::AdjRibIn(routes)) => {
@@ -9163,6 +9169,123 @@ mod tests {
         vrf.process_global_msg(BgpVrfMsg::Bmp(BmpVrfMsg::Targets(Vec::new())));
         assert!(!vrf.shard.bmp_received.is_enabled(BmpFamily::Ipv4));
         assert!(!vrf.shard.v4.5.is_recording());
+    }
+
+    /// A VRF reports what its own neighbors are sent (RFC 8671), from
+    /// the Adj-RIBs-Out its task holds: a route when it is put in a
+    /// neighbor's table, a withdraw when it is taken out, both at the
+    /// end of the turn and once; the routes the neighbor is sent in its
+    /// Statistics Report; and nothing but the Peer Down when the
+    /// session ends. The tables note exactly while a target is shown
+    /// them.
+    #[tokio::test]
+    async fn vrf_bmp_reports_what_a_neighbor_is_sent() {
+        use crate::bgp::bmp::{BmpEvent, BmpNotice, BmpView, BmpVrfMsg};
+        use bmp_packet::Stat;
+        let (mut vrf, ce) = vrf_for_bmp(57, "vrf-bmp-o");
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.1").await;
+        assert!(!vrf.peers.get(&ce).unwrap().adj_out.v4.is_watched());
+        let mut rx = vrf_bmp_follows_views(&mut vrf, 1, &[BmpView::OutPost]);
+        // The tables of the VRF's neighbors note from here on, the one
+        // of the family the target is shown.
+        assert!(vrf.peers.get(&ce).unwrap().adj_out.v4.is_watched());
+        assert!(!vrf.peers.get(&ce).unwrap().adj_out.v6.is_watched());
+        assert!(
+            !vrf.shard
+                .bmp_received
+                .is_enabled(crate::bgp::bmp::BmpFamily::Ipv4),
+            "the target is not shown what the neighbors sent"
+        );
+
+        let (ident, _conn, _) = vrf_ce_establishes(&mut vrf, ce);
+        vrf.bmp_upkeep();
+        assert_eq!(bmp_fed_all(&mut rx), ["up"]);
+
+        let first: ipnet::Ipv4Net = "10.9.0.0/24".parse().unwrap();
+        let second: ipnet::Ipv4Net = "10.9.1.0/24".parse().unwrap();
+        vrf.originate_self_network_v4(first);
+        vrf.originate_self_network_v4(second);
+        assert!(rx.try_recv().is_err(), "told at the end of the turn");
+        vrf.bmp_upkeep();
+        assert_eq!(
+            bmp_fed_all(&mut rx),
+            ["out +10.9.0.0/24", "out +10.9.1.0/24"]
+        );
+        vrf.bmp_upkeep();
+        assert!(rx.try_recv().is_err(), "once");
+
+        // A round of Statistics Reports: the two routes the neighbor is
+        // sent, of the one family its session carries, and so in all.
+        let due = BgpVrfMsg::Bmp(BmpVrfMsg::Notice(BmpNotice::StatsDue {
+            target: "c1".to_string(),
+            id: 1,
+            session: 1,
+        }));
+        vrf.process_global_msg(due);
+        let BmpEvent::Stats { stats, .. } = bmp_fed(&mut rx) else {
+            panic!("a Statistics Report");
+        };
+        assert!(stats.contains(&Stat::AdjRibOutPost(2)), "{stats:?}");
+        assert!(
+            stats.contains(&Stat::AdjRibOutPostFamily {
+                afi: 1,
+                safi: 1,
+                routes: 2
+            }),
+            "{stats:?}"
+        );
+
+        vrf.withdraw_self_network_v4(first);
+        vrf.bmp_upkeep();
+        assert_eq!(bmp_fed_all(&mut rx), ["out -10.9.0.0/24"]);
+
+        // The session ends: one Peer Down, and not a withdrawal for the
+        // route that goes with it.
+        vrf.process_msg(Message::Event(ident, crate::bgp::peer::Event::Stop));
+        vrf.bmp_upkeep();
+        assert_eq!(bmp_fed_all(&mut rx), ["down"]);
+
+        // The VRF stops reporting: the tables note nothing more.
+        vrf.process_global_msg(BgpVrfMsg::Bmp(BmpVrfMsg::Targets(Vec::new())));
+        assert!(!vrf.peers.get(&ce).unwrap().adj_out.v4.is_watched());
+    }
+
+    /// A VRF that is told to report to a target whose session is open
+    /// sends it what its neighbors have been sent so far: after the
+    /// Peer Ups, each neighbor's routes and an End-of-RIB. What the
+    /// neighbor is sent from then on is a change.
+    #[tokio::test]
+    async fn vrf_bmp_dumps_what_the_neighbors_are_sent() {
+        use crate::bgp::bmp::{BmpView, Ribs};
+        let (mut vrf, ce) = vrf_for_bmp(58, "vrf-bmp-p");
+        let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.1").await;
+        let (_ident, _conn, _) = vrf_ce_establishes(&mut vrf, ce);
+        vrf.originate_self_network_v4("10.9.0.0/24".parse().unwrap());
+        vrf.originate_self_network_v4("10.9.1.0/24".parse().unwrap());
+        vrf.bmp_upkeep();
+        assert!(vrf.bmp.tick_rx.try_recv().is_err(), "nothing to dump yet");
+
+        let mut rx = vrf_bmp_follows_views(&mut vrf, 1, &[BmpView::OutPost]);
+        assert_eq!(bmp_fed_all(&mut rx), ["up"]);
+        let mut ticks = 0;
+        while vrf.bmp.targets["c1"].dump_running() {
+            vrf.bmp.tick_rx.try_recv().expect("the dump wakes the loop");
+            let ribs = Ribs::new(&vrf.shard, &vrf.local_rib, &vrf.peers);
+            vrf.bmp.dump_tick(ribs, None);
+            ticks += 1;
+            assert!(ticks < 10, "the dump does not end");
+        }
+        assert_eq!(
+            bmp_fed_all(&mut rx),
+            ["out +10.9.0.0/24", "out +10.9.1.0/24", "out eor"]
+        );
+        // What was in the table when the VRF joined the session was
+        // dumped, and is no change.
+        vrf.bmp_upkeep();
+        assert!(rx.try_recv().is_err());
+        vrf.originate_self_network_v4("10.9.2.0/24".parse().unwrap());
+        vrf.bmp_upkeep();
+        assert_eq!(bmp_fed_all(&mut rx), ["out +10.9.2.0/24"]);
     }
 
     /// A VRF that is told to report to a target whose session is open

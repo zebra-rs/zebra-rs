@@ -1,6 +1,8 @@
 //! The Adj-RIBs-Out as a monitoring station sees them (RFC 8671): for
-//! each neighbor of the default instance, the routes it is sent, as
-//! outbound policy left them.
+//! each neighbor of the default instance, and of each VRF that reports
+//! to the target, the routes it is sent, as outbound policy left them.
+//! An instance's task holds the tables of its own neighbors, and
+//! reports them itself.
 //!
 //! * **One view.** *Post-policy* is a neighbor's Adj-RIB-Out, as `show
 //!   bgp neighbor <n> advertised-routes` lists it: a route is in it once
