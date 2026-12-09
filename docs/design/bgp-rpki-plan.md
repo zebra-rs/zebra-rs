@@ -481,6 +481,8 @@ zebra-rs/src/rpki/
   inst.rs     the actor: config, show, subscriptions, source bookkeeping
   rtr.rs      one RTR session: FSM, timers, pending set
   table.rs    RpkiState, Vrp, VrpTable + validate(), RpkiDb
+  aspa.rs     AspaTable: per customer AS, each source's providers and
+              the effective set (§7.3)
   config.rs   /rpki/... callbacks
   show.rs     show rpki ...
 zebra-rs/src/bgp/rpki.rs      RpkiView (the database as one instance reads
@@ -1178,8 +1180,8 @@ bytes, enforce the fixed length of each type, and never panic on input.
 ### PR 9 — ASPA (§7), in four PRs
 
 * **PR 9a — codec: RTR version 2 and the ASPA PDU — built.** §7.1.
-* **PR 9b — the client in version 2, the ASPA table, `show rpki aspa`.**
-  No effect on routing. §7.2, §7.3.
+* **PR 9b — the client in version 2, the ASPA table, `show rpki aspa`
+  — built.** No effect on routing. §7.2, §7.3.
 * **PR 9c — verification, `match aspa`, the show line, re-evaluation.**
   §7.4.
 * **PR 9d — documentation.** The book's RPKI chapter, the policy and
@@ -1230,6 +1232,117 @@ bytes, enforce the fixed length of each type, and never panic on input.
   have. 8210bis §12 has a party "send errors only with error codes that
   were defined by the specification that corresponds to the version of
   the relevant session". For PR 9b (§7.2).
+
+**PR 9b as built.** The client, the table and the show commands are
+one commit; the records of the configuration (question 9) are one of
+their own.
+
+* **The session is opened in version 2** (`OPEN_VERSION`), and **each
+  attempt after a wait starts there again**. §7.2 had the version
+  remembered per cache, as it was for 1 → 0. Remembered, a lower
+  version is never left when the cache is upgraded, short of `clear
+  rpki cache`; and 8210bis §7 has a session opened "with the highest
+  version of this protocol the router implements". The price: a cache
+  below version 2 (StayRTR 0.6.4) is two connections at every
+  reconnect, not at the first contact only.
+* **The step down has a path of its own** (`Session::lower`): the
+  connection is closed and made again at once (§6 allows the first
+  query of a lower version without the Retry interval), it is not a
+  failure of the session and leaves `Last error` alone. Why the session
+  is below version 2 is kept (`Stats::lowered`), shown in `show rpki
+  cache` beside the version (`protocol_version_reason` in the JSON) and
+  logged once a cache has synchronised below version 2 or in another
+  version than before (§7: "SHOULD log … version changes"). Each step
+  is to a lower version, so there are two at most before a wait; a
+  cache that refuses version 0 too is tried again after the Retry
+  interval, from the top.
+* A first answer in a version **above** the query's is refused: Error
+  Report 4 unless it is itself an Error Report, no version taken from
+  it, the Retry interval.
+* **Fatal means flush in a version 2 session** (question 14, built as
+  proposed). `Session::fatal` is where every fatal end goes: an
+  unexpected or unreadable PDU, a duplicate announcement, a withdrawal
+  of what the cache does not have, a PDU of another version, a bound
+  exceeded, and an Error Report with a code that is fatal in the
+  session's version or is not one of its codes. It flushes when the
+  cache **has answered in version 2 on this connection** and there is
+  data; otherwise the data stays until Expire, as in version 1 and 0.
+  So an unreadable first answer on a new connection does not take what
+  an earlier session brought.
+* Not fatal, data kept, everything asked for at the next attempt: No
+  Data Available, Unsupported Protocol Version past the first answer,
+  Cache Restart (the cache's Retry interval). Cache Shutdown flushes and
+  forgets the cache's intervals, so the Retry interval is the default
+  one or the configured one.
+* **One constructor for every Error Report** (`Session::error`). A code
+  the session's version does not have becomes Unsupported Protocol
+  Version when it is Unexpected Protocol Version (a PDU of another
+  version inside a version 0 session; RFC 6810's text for code 4 is
+  "The Protocol Version is not known by the receiver of the PDU"), and
+  Corrupt Data otherwise. Once the version is settled, an unreadable
+  PDU of another version is reported for its version (code 8), whatever
+  else the codec found in it.
+* **ASPA PDUs in an answer.** Full answer: the record of each customer
+  AS, a later announcement in the place of an earlier one. Delta: for
+  each customer AS the record the cache has from now on, or none. A
+  withdrawal of a record the cache has not given is Error Report 6, in
+  a delta and in a full answer. The order of §11.2 is not checked.
+* **Bounds** (`MAX_ASPAS` 1,000,000, `MAX_PROVIDER_ASES` 4,000,000):
+  on the ASPA PDUs and the provider ASes of one answer as they come,
+  and at the End of Data of a delta on what the cache would then hold
+  in all. That second check holds the VRPs of a cache to `MAX_VRPS`
+  over a series of deltas too, which the bound on one answer did not.
+* **The table** (`rpki/aspa.rs`, `RpkiDb::aspa`): per customer AS what
+  each source gave and the effective set of §7.3. `AspaTable::set`
+  says whether the effective set changed, and `apply_aspas` collects
+  those customer ASes for the trace line. **Nothing is sent to a
+  subscriber**: nothing reads the table for a route before PR 9c.
+  `RpkiDb::active` (whether origin validation has anything to say) is
+  about VRPs only.
+* The session asks the database through `Holdings` (does it hold this
+  VRP, how many providers has its record for this customer AS, how
+  much it holds in all), one lock for each question.
+* **Show.** `show rpki aspa`, `show rpki aspa customer N`; `ASPA
+  records: N` in `show rpki` (the JSON has the count for each source
+  too), `ASPA records: N (provider ASes M)` in `show rpki cache`. The
+  listing cuts a record at eight providers and says how many there are.
+* **Records of the configuration** (question 9, built as proposed):
+  `rpki aspa customer N provider M`, a list in a list as `rpki static
+  P origin-as N` is. The configuration is the source `static`. A commit
+  refuses what aspa-profile §3 does not let an ASPA be
+  (`check::rpki_aspa`, the rule in `rpki::check_aspa_record`): customer
+  AS 0, no provider, the customer AS among its providers, provider 0
+  beside another. A startup config is warned about and the task leaves
+  such a record out. Two spellings of an AS number are two entries of
+  the list and one record.
+* **BDD.** `tests/scripts/rtr_cache.py` speaks version 2 by default,
+  serves `aspa <customer> <providers…>` lines, and answers every query
+  with a told Error Report (`error N`). `bgp_rpki_aspa.feature` (12
+  scenarios): the records of a version 2 cache, a delta with a
+  replacement and a withdrawal, the union with the configuration and AS
+  0 giving way, the commit checks, a version 1 cache asked in version 1
+  on a second connection with `Failures: 0`, a fatal error that leaves
+  the data of the version 1 session and drops that of the version 2
+  one, removal of a cache and of the configured records. Against the
+  build of before PR 9b ten of the twelve scenarios fail (setup and
+  teardown pass). `bgp_rpki_rtr.feature` and
+  `bgp_rpki_rtr_vrf.feature` now read `v2` where they read `v1`.
+* **Run against the caches of §7.5 on 2026-12-08.** RTRTR 0.3.3 and
+  Routinator 0.16.2: version 2 at the first query, two ASPA records
+  each, then a delta with a changed record, a withdrawn one (RTRTR with
+  its providers, Routinator with twelve octets) and a new one, and the
+  union with a configured record. StayRTR 0.6.4: version 1 on the
+  second connection, no failure counted; after its restart the version
+  2 query again, then version 1.
+* **Not built, by decision.** No Error Report 10 (§9): the 60 seconds a
+  query is given are a limit on a cache that does not answer, not the
+  draft's transport that makes no progress for three Retry intervals.
+  No check of the order of the payload PDUs (§7.2).
+* **Found and not changed.** A cache that closes the connection on a
+  version 2 query, without a word, is never asked in a lower version:
+  the step down needs an answer. None of the three caches does that.
+  `Last change` in `show rpki` is the last change of the VRPs; a change
+  of the ASPA records is in the trace only.
 
 ## 7. ASPA
 
@@ -1319,6 +1432,9 @@ that the one built here is the deployed one.
 
 ### 7.2 The client in version 2 (PR 9b)
 
+As planned. What was built differs in the first point: the version is
+not remembered (§6, PR 9b as built).
+
 * `OPEN_VERSION` becomes version 2. The fall-back 2 → 1 → 0 is the one
   that exists for 1 → 0. A cache that is version 1 only (StayRTR 0.6.4)
   costs one extra connection at the first contact; the version is
@@ -1355,7 +1471,8 @@ that the one built here is the deployed one.
   records with it; the effective sets are computed again.
 * The table reports the Customer ASes whose effective set changed, after
   the write, as the VRP table reports prefixes (§5.3). A set that is
-  rebuilt to the same content is not a change.
+  rebuilt to the same content is not a change. (PR 9b computes them and
+  tells no subscriber: the message is PR 9c's.)
 * `show rpki aspa [customer N]`: the effective set and which source
   gave what. A line in `show rpki` and `show rpki cache` with the
   counts.
@@ -1440,7 +1557,8 @@ Each has a proposal. None blocks PR 9a.
 9. **Static ASPA records.** `rpki aspa customer N provider M …`, as
    static VRPs (§2.10): the local equivalent of a SLURM assertion, and
    what the unit tests and the BDD of PR 9c stand on. *Proposal: yes, in
-   PR 9b.*
+   PR 9b.* **Built in PR 9b as proposed, in a commit of its own; the
+   question was not answered.**
 10. **A route that is not verified** (no role on the neighbor, iBGP,
     another address family). A fourth state, shown as such and matched
     by no `match aspa` clause, or `unknown`? *Proposal: a fourth state.
@@ -1461,6 +1579,9 @@ Each has a proposal. None blocks PR 9a.
     where a version 1 session keeps the data until Expire. It follows
     the draft and makes a cache's behaviour depend on the version it
     negotiated. *Proposal: follow the draft, and say so in the book.*
+    **Built in PR 9b as proposed; the question was not answered.** With
+    one cache, in version 2, a fatal error leaves the router without
+    VRPs for the Retry interval.
 
 ## 8. Questions closed on 2026-12-06, and the one closed on 2026-12-08
 

@@ -220,21 +220,29 @@ sr-policy, etc.). MUP `mup-c` status renders a structured object.
 
 | Command | Description | JSON |
 |---|---|---|
-| `show rpki` | The validation database: VRP counts, per source, the caches' states, the last change | ✅ |
+| `show rpki` | The validation database: VRP and ASPA record counts, per source, the caches' states, the last change | ✅ |
 | `show rpki cache [<name>]` | The caches and their RTR sessions | ✅ |
 | `show rpki table [ipv4\|ipv6]` | Every VRP | ✅ |
+| `show rpki aspa` | Every ASPA record: customer AS, providers in effect, sources | ✅ |
+| `show rpki aspa customer <as>` | The ASPA record of one customer AS | ✅ |
 | `show rpki prefix <prefix> [origin-as <as>]` | The VRPs covering a prefix; with `origin-as`, the state of that route | ✅ |
 | `show rpki as-number <as>` | The VRPs naming an AS | ✅ |
 
-`show rpki`: `{ vrps: { total, ipv4, ipv6 }, sources: [ { source, vrps,
-state? } ], last_change?: { seconds_ago, added, removed } }`. `show rpki
-cache`: an array of `{ name, address?, port, vrf?, source_address?,
-tcp_ao?: { key_chain, include_tcp_options, send_id?, recv_id? }, state,
-state_seconds, protocol_version, session_id?, serial?, vrps, refresh,
-retry, expire, last_end_of_data_seconds_ago?, connections,
-reset_queries, serial_queries, failures, flushes, last_error?: {
-seconds_ago, text } }`, each interval `{ configured?, received?, in_use,
-remaining? }`. A VRP is `{ prefix, max_length, origin_as, sources: [...]
+`show rpki`: `{ vrps: { total, ipv4, ipv6 }, aspas, sources: [ { source,
+vrps, aspas, state? } ], last_change?: { seconds_ago, added, removed }
+}`. `show rpki cache`: an array of `{ name, address?, port, vrf?,
+source_address?, tcp_ao?: { key_chain, include_tcp_options, send_id?,
+recv_id? }, state, state_seconds, protocol_version,
+protocol_version_reason?, session_id?, serial?, vrps, aspas: { records,
+provider_ases }, refresh, retry, expire, last_end_of_data_seconds_ago?,
+connections, reset_queries, serial_queries, failures, flushes,
+last_error?: { seconds_ago, text } }`, each interval `{ configured?,
+received?, in_use, remaining? }`; `protocol_version_reason` is there
+while the session is in a version below 2. An ASPA record is `{
+customer_as, providers: [...], sources: [ { source, providers: [...] } ]
+}`, `providers` being those in effect, AS 0 (`[0]`) for a customer AS
+that has none; `show rpki aspa` is an array of them and `show rpki aspa
+customer` an array of one, or of none. A VRP is `{ prefix, max_length, origin_as, sources: [...]
 }`; `show rpki table` and `show rpki as-number` are arrays of them, and
 `show rpki prefix` is `{ prefix, origin_as?, validation_state?, vrps:
 [...] }`, each VRP there with `matches` and, when it does not match,
