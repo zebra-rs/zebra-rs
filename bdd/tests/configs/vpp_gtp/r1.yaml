@@ -1,0 +1,54 @@
+# r1: a UPF whose forwarding plane is VPP, and the MUP controller of its
+# sessions. pfcp-inject, the SMF, sets up the session of UE 10.60.1.5 on
+# the Network Instance `access`; VRF mobile, `dataplane gtp`, takes both
+# Session-Transformed routes of the session:
+#
+# - the Type 1 (downlink): what is to the UE, in VRF mobile, goes in a
+#   GTP-U tunnel to the gNB g1, 10.0.1.1, with the TEID of the gNB;
+# - the Type 2 (uplink): what comes in the tunnel to r1's N3 address,
+#   10.0.1.254, with r1's TEID 0x500 is taken out and looked up in VRF
+#   mobile, where the data network d1 is, behind e2.
+#
+# zebra-rs asks VPP for both through the cradle plugin: a nexthop with a
+# GTP-U tunnel (SetNexthop) and the route of the UE through it, and a
+# tunnel which comes in (AddGtpPdr).
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_gtp_r1/cradle.sock
+vrf:
+- name: mobile
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: e1
+  ipv4:
+    address: 10.0.1.254/24
+- if-name: e2
+  vrf: mobile
+  ebpf:
+    enabled: true
+  ipv4:
+    address: 10.70.0.1/24
+router:
+  bgp:
+    global:
+      as: 65501
+      router-id: 10.0.1.254
+    vrf:
+    - name: mobile
+      rd: "65501:20"
+      afi-safi:
+        mup:
+          dataplane: gtp
+          route:
+          - type: st1
+            network-instance: access
+          - type: st2
+            network-instance: access
+    mup-c:
+      enabled: true
+      controller-address: 2001:db8::1
+      pfcp:
+        listen-address: 127.0.0.1
