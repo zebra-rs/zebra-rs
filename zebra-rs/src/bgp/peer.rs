@@ -718,6 +718,10 @@ pub struct PeerConfig {
     /// no VRPs of its own, and keep the community from an eBGP neighbor
     /// rather than drop it. Default `false`.
     pub rpki_accept_state_community: bool,
+    /// `rpki send-state-community`: attach the RFC 8097 community, with
+    /// the state of the route as this router has it, to the IPv4 and IPv6
+    /// unicast routes sent to this neighbor. Default `false`.
+    pub rpki_send_state_community: bool,
     /// Per-neighbor `remove-private-as` (zebra-bgp-remove-private-as.yang).
     /// `None` leaves the AS_PATH untouched; `Some` strips (or, with
     /// `replace_as`, rewrites) private ASNs from every outbound eBGP
@@ -952,6 +956,7 @@ impl Default for PeerConfig {
             max_prefix_explicit: BTreeMap::new(),
             as_override: false,
             rpki_accept_state_community: false,
+            rpki_send_state_community: false,
             remove_private_as: None,
             enforce_first_as: false,
             otc_local_role: None,
@@ -2229,6 +2234,7 @@ impl Peer {
             extended_message: self.opt.extended_message,
             as4: self.as4,
             attach_unknown_attr: self.config.attach_unknown_attr.clone(),
+            rpki_send_state_community: self.config.rpki_send_state_community,
             as_sets_withdraw,
             enhe: self.enhe_next_hop,
             bmp_sent: self.sent_tap(),

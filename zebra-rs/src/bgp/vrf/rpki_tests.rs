@@ -956,3 +956,48 @@ async fn a_vrf_neighbor_accepting_the_state_community() {
         assert_eq!(red.state(prefix, ce), Some(Valid), "{prefix}");
     }
 }
+
+/// A VRF neighbor with `rpki send-state-community` is sent each route of
+/// the VRF with its state in the community; another is sent it without.
+#[tokio::test]
+async fn a_vrf_neighbor_sent_the_state_community() {
+    let mut rpki = Rpki::for_test();
+    let mut red = Vrf::new("red", &mut rpki);
+    let ce = red.peer(NH4, 65002, |_| {});
+    let s = red.peer("10.0.0.4", 65004, |peer| {
+        peer.config.rpki_send_state_community = true;
+    });
+    let t = red.peer("10.0.0.5", 65005, |_| {});
+    vrps(
+        &mut rpki,
+        &[("192.0.2.0/24", 24, 65001), ("2001:db8:1::/48", 48, 65009)],
+        &mut [&mut red],
+    );
+    let states = |red: &Vrf, prefix: &str, to: usize| -> Vec<String> {
+        let peer = red.vrf.peers.get_by_idx(to).unwrap();
+        let rows = match prefix.parse::<IpNet>().unwrap() {
+            IpNet::V4(p) => peer.adj_out.v4.0.get(&p),
+            IpNet::V6(p) => peer.adj_out.v6.0.get(&p),
+        };
+        rows.expect("sent")[0]
+            .attr
+            .ecom
+            .as_ref()
+            .map(|ecom| {
+                ecom.0
+                    .iter()
+                    .filter(|v| v.is_origin_validation_state())
+                    .map(|v| v.to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for (prefix, nh, want) in [
+        (P4, NH4, "rpki-state:valid"),
+        (P6, NH6, "rpki-state:invalid"),
+    ] {
+        red.announce(ce, prefix, "65002 65001", nh);
+        assert_eq!(states(&red, prefix, s), [want], "{prefix}");
+        assert!(states(&red, prefix, t).is_empty(), "{prefix}");
+    }
+}

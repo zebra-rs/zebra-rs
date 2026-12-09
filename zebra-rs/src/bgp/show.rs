@@ -4169,6 +4169,8 @@ struct Neighbor<'a> {
     /// RFC 8097 `neighbor X rpki accept-state-community`
     /// (zebra-bgp-rpki-state-community.yang).
     rpki_accept_state_community: bool,
+    /// RFC 8097 `neighbor X rpki send-state-community`.
+    rpki_send_state_community: bool,
     /// FRR-style `neighbor X remove-private-as`
     /// (zebra-bgp-remove-private-as.yang), if configured. `None` leaves
     /// the egress AS_PATH untouched; `Some` strips (or, with
@@ -4522,6 +4524,7 @@ fn fetch<'a>(peer: &'a Peer, shard: &super::shard::BgpShard) -> Neighbor<'a> {
         as_override: peer.config.as_override,
         route_server_client: peer.config.route_server_client,
         rpki_accept_state_community: peer.config.rpki_accept_state_community,
+        rpki_send_state_community: peer.config.rpki_send_state_community,
         remove_private_as: peer.config.remove_private_as,
         local_as_config: peer.config.local_as,
         local_as_dual_fallback: peer.local_as_dual_fallback,
@@ -4767,6 +4770,10 @@ fn render(out: &mut String, neighbor: &Neighbor) -> std::fmt::Result {
             out,
             "  RPKI state community: accepted (RFC 8097; used while this router has no VRPs)"
         )?;
+    }
+
+    if neighbor.rpki_send_state_community {
+        writeln!(out, "  RPKI state community: sent (RFC 8097)")?;
     }
 
     if let Some(rpa) = neighbor.remove_private_as {
@@ -7565,6 +7572,13 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
         let out = ask(&view);
         assert!(out.contains(line), "{out}");
         assert!(view.rpki_shown());
+        assert!(!out.contains("RPKI state community: sent"), "{out}");
+        view.peers
+            .get_mut(&Ipv4Addr::new(10, 0, 0, 9).into())
+            .unwrap()
+            .config
+            .rpki_send_state_community = true;
+        assert!(ask(&view).contains("RPKI state community: sent"));
     }
 
     /// `show bgp neighbor <name>` resolves an `interface-neighbor`
@@ -7852,6 +7866,7 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
             as_override: false,
             route_server_client: false,
             rpki_accept_state_community: false,
+            rpki_send_state_community: false,
             remove_private_as: None,
             local_as_config: None,
             local_as_dual_fallback: false,
@@ -9746,6 +9761,8 @@ struct NeighborGroupKnobsJson {
     route_server_client: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rpki_accept_state_community: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpki_send_state_community: Option<bool>,
     /// Serializes as `{"all":bool,"replace_as":bool}`
     /// (RemovePrivateAs's own Serialize derive).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -9785,6 +9802,7 @@ impl NeighborGroupKnobsJson {
             as_override: k.as_override,
             route_server_client: k.route_server_client,
             rpki_accept_state_community: k.rpki_accept_state_community,
+            rpki_send_state_community: k.rpki_send_state_community,
             remove_private_as: k.remove_private_as,
             enforce_first_as: k.enforce_first_as,
             otc_local_role: k.otc_local_role.map(|r| OtcLocalRoleJson {
@@ -10024,6 +10042,9 @@ fn show_bgp_neighbor_group_detail(
     }
     if k.rpki_accept_state_community == Some(true) {
         writeln!(buf, "  RPKI accept-state-community: enabled")?;
+    }
+    if k.rpki_send_state_community == Some(true) {
+        writeln!(buf, "  RPKI send-state-community: enabled")?;
     }
     if let Some(rpa) = k.remove_private_as {
         let mut desc = "enabled".to_string();

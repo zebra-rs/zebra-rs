@@ -89,6 +89,8 @@ pub struct InheritableKnobs {
     pub route_reflector_client: Option<bool>,
     /// `rpki accept-state-community` (RFC 8097 §2) presence leaf.
     pub rpki_accept_state_community: Option<bool>,
+    /// `rpki send-state-community` (RFC 8097 §2) presence leaf.
+    pub rpki_send_state_community: Option<bool>,
     /// RFC 9572 §6.1 region identifier — the 8-octet, EC-formatted Region ID
     /// (`region_id_from_asn`). A peer-group carrying this *is* a region; a
     /// Regional Border Router uses it to aggregate the region's IMET into a
@@ -1099,6 +1101,29 @@ pub fn config_neighbor_group_rpki_accept_state_community(
     Some(())
 }
 
+/// `set router bgp neighbor-group <NAME> rpki send-state-community`: the
+/// group's opinion, resolved onto every member that has no statement of
+/// its own. The members' update groups are re-formed, and their routes
+/// sent again, at `CommitEnd`.
+pub fn config_neighbor_group_rpki_send_state_community(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    let name = args.string()?;
+    bgp.neighbor_groups
+        .entry(name.clone())
+        .or_default()
+        .knobs
+        .rpki_send_state_community = op.is_set().then_some(true);
+    sweep_members(bgp, &name, |groups, peer| {
+        let want =
+            resolve_knob(groups, &peer.config, |k| k.rpki_send_state_community).unwrap_or(false);
+        super::config::apply_rpki_send_state_community(peer, want)
+    });
+    Some(())
+}
+
 /// Decode an `otc-local-role` list key (IOS XR token) or warn.
 pub(super) fn parse_otc_role(token: &str) -> Option<bgp_packet::BgpRole> {
     match token.parse::<bgp_packet::BgpRole>() {
@@ -1694,6 +1719,7 @@ pub(super) fn resolve_inherited_knobs(
         rpki_accept_state_community: resolve_knob(groups, config, |k| {
             k.rpki_accept_state_community
         }),
+        rpki_send_state_community: resolve_knob(groups, config, |k| k.rpki_send_state_community),
         region_id: resolve_knob(groups, config, |k| k.region_id),
     }
 }
@@ -1745,6 +1771,10 @@ pub(super) fn apply_resolved_session_knobs(peer: &mut Peer, want: &InheritableKn
     super::config::apply_rpki_accept_state_community(
         peer,
         want.rpki_accept_state_community.unwrap_or(false),
+    );
+    super::config::apply_rpki_send_state_community(
+        peer,
+        want.rpki_send_state_community.unwrap_or(false),
     );
     // An interface name is only a name so far: the per-VRF task finds
     // what it gives among its own VRF's interfaces right after this
@@ -1811,6 +1841,7 @@ pub(super) fn apply_inherited(
         route_server_client,
         route_reflector_client,
         rpki_accept_state_community,
+        rpki_send_state_community,
         region_id,
     } = resolved;
 
@@ -1853,6 +1884,10 @@ pub(super) fn apply_inherited(
     super::config::apply_rpki_accept_state_community(
         peer,
         rpki_accept_state_community.unwrap_or(false),
+    );
+    super::config::apply_rpki_send_state_community(
+        peer,
+        rpki_send_state_community.unwrap_or(false),
     );
     outcome.source_changed = super::config::apply_update_source(peer, update_source.as_ref());
     outcome.mss_refresh = super::config::apply_tcp_mss(peer, tcp_mss);

@@ -40,12 +40,15 @@ module zebra-bgp-rpki-state-community {
          }
        }
 
+     send-state-community sends the state of each IPv4 and IPv6
+     unicast route to the neighbor in the community.
+
      Without a setting the community is dropped from an eBGP neighbor,
      kept once from an iBGP one, never sent to an eBGP neighbor, and its
      state is not used.";
 
   revision 2026-12-09 {
-    description "Initial revision: accept-state-community.";
+    description "Initial revision: accept-state-community, send-state-community.";
     reference "RFC 8097, BGP Prefix Origin Validation State Extended Community.";
   }
 
@@ -69,6 +72,17 @@ module zebra-bgp-rpki-state-community {
            From an eBGP neighbor the community is kept rather than
            dropped. A change on an established session asks the
            neighbor for its routes again (Route Refresh).";
+      }
+      leaf send-state-community {
+        ext:help "Send this neighbor the RPKI state of each route in its community";
+        type empty;
+        description
+          "The IPv4 and IPv6 unicast routes sent to this neighbor carry
+           one RFC 8097 community with the state of the route as this
+           router has it (RFC 8097 section 2), in place of any they
+           carried; a route this router has no state for (no VRPs, and
+           none taken from its community) is sent as it is. Allowed
+           toward an eBGP neighbor too.";
       }
     }
   }

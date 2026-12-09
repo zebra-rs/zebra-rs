@@ -161,6 +161,7 @@
 /router/bgp/neighbor-group/route-reflector/client
 /router/bgp/neighbor-group/route-server-client
 /router/bgp/neighbor-group/rpki/accept-state-community
+/router/bgp/neighbor-group/rpki/send-state-community
 /router/bgp/neighbor-group/tcp-ao/include-tcp-options
 /router/bgp/neighbor-group/tcp-ao/key-chain
 /router/bgp/neighbor-group/tcp-mss
@@ -221,6 +222,7 @@
 /router/bgp/neighbor/route-reflector/client
 /router/bgp/neighbor/route-server-client
 /router/bgp/neighbor/rpki/accept-state-community
+/router/bgp/neighbor/rpki/send-state-community
 /router/bgp/neighbor/soft-reconfiguration/inbound
 /router/bgp/neighbor/tcp-ao/include-tcp-options
 /router/bgp/neighbor/tcp-ao/key-chain
@@ -327,6 +329,7 @@
 /router/bgp/vrf/neighbor/route-reflector/client
 /router/bgp/vrf/neighbor/route-server-client
 /router/bgp/vrf/neighbor/rpki/accept-state-community
+/router/bgp/vrf/neighbor/rpki/send-state-community
 /router/bgp/vrf/neighbor/tcp-ao/include-tcp-options
 /router/bgp/vrf/neighbor/tcp-ao/key-chain
 /router/bgp/vrf/neighbor/timers/advertisement-interval

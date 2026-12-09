@@ -303,6 +303,10 @@ pub struct SyncCtx {
     /// §9 origination test). `None` = off. See
     /// [`super::peer::PeerConfig::attach_unknown_attr`].
     pub attach_unknown_attr: Option<bgp_packet::UnknownAttr>,
+    /// `rpki send-state-community` (RFC 8097): the IPv4 unicast routes
+    /// sent on this session carry their state in the community
+    /// ([`super::rpki::attach_state_community`]).
+    pub rpki_send_state_community: bool,
     /// RFC 9774 global toggle (`router bgp as-sets-withdraw`).
     pub as_sets_withdraw: bool,
     /// The RFC 8950 extended next-hop toward this peer (`Peer::
@@ -462,6 +466,7 @@ impl SyncCtx {
             extended_message: false,
             as4: true,
             attach_unknown_attr: None,
+            rpki_send_state_community: false,
             as_sets_withdraw: true,
             enhe: EnheNextHop::Off,
             bmp_sent: None,
@@ -4816,6 +4821,10 @@ pub fn route_apply_policy_out(
     rpki: Validity,
 ) -> Option<PolicyDecision> {
     let prefix = IpNet::V4(nlri.prefix);
+    let send = ctx
+        .rpki_send_state_community
+        .then(|| super::rpki::sent_state(&ctx.rpki, prefix, &bgp_attr, rpki))
+        .flatten();
     let rpki = super::rpki::egress_validity(
         &ctx.rpki,
         &ctx.egress_as,
@@ -4833,7 +4842,13 @@ pub fn route_apply_policy_out(
         weight,
         tag,
         rpki,
-    );
+    )
+    .map(|mut decision| {
+        if let Some(state) = send {
+            super::rpki::attach_state_community(state, &mut decision.attr);
+        }
+        decision
+    });
     // Egress (Adj-RIB-Out) Lua hook after native out-policy. Runs on the
     // canonical member's encode; under Model B a scripted peer is a
     // singleton group, so it runs per-peer.
@@ -4908,7 +4923,11 @@ pub fn route_apply_policy_out_v6(
     tag: u32,
     rpki: Validity,
 ) -> Option<PolicyDecision> {
-    let rpki = if afi_safi == AfiSafi::new(Afi::Ip6, Safi::Unicast) {
+    let unicast = afi_safi == AfiSafi::new(Afi::Ip6, Safi::Unicast);
+    let send = (unicast && peer.config.rpki_send_state_community)
+        .then(|| super::rpki::sent_state(&peer.rpki, IpNet::V6(nlri.prefix), &bgp_attr, rpki))
+        .flatten();
+    let rpki = if unicast {
         super::rpki::egress_validity(
             &peer.rpki,
             &peer.egress_as(),
@@ -4932,6 +4951,12 @@ pub fn route_apply_policy_out_v6(
         tag,
         rpki,
     )
+    .map(|mut decision| {
+        if let Some(state) = send {
+            super::rpki::attach_state_community(state, &mut decision.attr);
+        }
+        decision
+    })
 }
 
 /// Next-Hop Tracking for a received route: register its BGP next-hop
@@ -9610,7 +9635,9 @@ pub(super) fn route_rpki_changed(
 ///
 /// A neighbor is looked at for a family when its egress can change the
 /// origin ([`EgressAs::may_change_origin`]) and its outbound policy of
-/// the family has a `match rpki`. With an IPv4 egress task
+/// the family has a `match rpki`, or when it is sent the state in the
+/// RFC 8097 community (`rpki send-state-community`), whose value is the
+/// state as it is now. With an IPv4 egress task
 /// (`sharding peer-sharding`, or the per-group one) the whole IPv4 table
 /// is sent again.
 fn route_rpki_egress_soft_out(
@@ -9626,12 +9653,13 @@ fn route_rpki_egress_soft_out(
             .filter(|(_, peer)| {
                 peer.state.is_established()
                     && peer.is_afi_safi(afi, Safi::Unicast)
-                    && peer.egress_as().may_change_origin()
-                    && peer
-                        .policy_list_at(afi_safi, InOut::Output)
-                        .policy_list
-                        .as_ref()
-                        .is_some_and(|list| list.uses_rpki())
+                    && (peer.config.rpki_send_state_community
+                        || peer.egress_as().may_change_origin()
+                            && peer
+                                .policy_list_at(afi_safi, InOut::Output)
+                                .policy_list
+                                .as_ref()
+                                .is_some_and(|list| list.uses_rpki()))
             })
             .map(|(_, peer)| peer.ident)
             .collect()
@@ -17365,7 +17393,7 @@ fn strip_ibgp_only_attrs(attrs: &mut BgpAttr) {
 
 /// Take every RFC 8097 origin validation state extended community off
 /// `attr`, and the attribute itself when nothing else is left in it.
-fn remove_origin_validation_state(attr: &mut BgpAttr) {
+pub(super) fn remove_origin_validation_state(attr: &mut BgpAttr) {
     if let Some(ecom) = attr.ecom.as_mut()
         && ecom.0.iter().any(|v| v.is_origin_validation_state())
     {
@@ -37454,6 +37482,7 @@ mod as_sets_withdraw_tests {
             extended_message: false,
             as4: true,
             attach_unknown_attr: None,
+            rpki_send_state_community: false,
             as_sets_withdraw: true,
             enhe: crate::bgp::route::EnheNextHop::Off,
             bmp_sent: None,
@@ -37516,6 +37545,7 @@ mod as_sets_withdraw_tests {
             extended_message: false,
             as4: true,
             attach_unknown_attr: None,
+            rpki_send_state_community: false,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
             bmp_sent: None,
@@ -37611,6 +37641,7 @@ mod as_sets_withdraw_tests {
             extended_message: false,
             as4: true,
             attach_unknown_attr: None,
+            rpki_send_state_community: false,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
             bmp_sent: None,
@@ -37684,6 +37715,7 @@ mod as_sets_withdraw_tests {
             extended_message: false,
             as4: true,
             attach_unknown_attr: None,
+            rpki_send_state_community: false,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
             bmp_sent: None,

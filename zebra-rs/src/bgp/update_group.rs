@@ -40,7 +40,7 @@ use crate::context::Timer;
 
 /// Bumped whenever a new field is added to `UpdateGroupSig`. Surfaced
 /// in `show bgp update-group` so a stale view is detectable.
-pub const SIGNATURE_VERSION: u32 = 10;
+pub const SIGNATURE_VERSION: u32 = 11;
 
 /// Address families the grouping logic considers — every family whose
 /// advertise pipeline consults `peer.update_group_id`. IPv6 unicast
@@ -157,6 +157,11 @@ pub struct UpdateGroupSig {
     /// peer, so it must never share canonical bytes with an ordinary
     /// eBGP neighbor that gets the prepended / rewritten form.
     pub route_server_client: bool,
+    /// `rpki send-state-community` (RFC 8097), stamped only for the IPv4
+    /// and IPv6 unicast groups: the routes sent to such a neighbor carry
+    /// their state in the community, so it must never share canonical
+    /// bytes with one that is sent them without it.
+    pub rpki_send_state_community: bool,
     // Negotiated wire-format capabilities (intersection of cap_send
     // and cap_recv on the peer). Anything that changes encoded
     // UPDATE bytes belongs here.
@@ -492,6 +497,9 @@ pub fn signature_of(peer: &Peer, afi: Afi, safi: Safi) -> Option<UpdateGroupSig>
         // route-server-client makes the egress AS_PATH transparent and
         // keeps the forwarded next-hop (eBGP only — iBGP never prepends).
         route_server_client: peer.is_ebgp() && peer.config.route_server_client,
+        rpki_send_state_community: safi == Safi::Unicast
+            && matches!(afi, Afi::Ip | Afi::Ip6)
+            && peer.config.rpki_send_state_community,
         as4_negotiated: peer.as4,
         extended_message: peer.opt.extended_message,
         addpath_send: peer.opt.is_add_path_send(afi, safi),
@@ -1909,6 +1917,7 @@ mod tests {
             local_as_substitute: None,
             otc_local_role: None,
             route_server_client: false,
+            rpki_send_state_community: false,
             as4_negotiated: true,
             extended_message: true,
             addpath_send: false,
