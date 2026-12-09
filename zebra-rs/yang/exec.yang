@@ -47,7 +47,8 @@ module exec {
   // `show bgp …` tree and the per-VRF `show bgp vrf <name> …` tree. A
   // bare address does a longest-match lookup; a prefix matches exactly;
   // `longer-prefix` widens it to equal-or-more-specific; `rpki` picks
-  // the routes in one origin validation state.
+  // the routes in one origin validation state, `aspa` those of one
+  // outcome of the AS_PATH verification.
   grouping bgp-show-afi-rib {
     list ipv4 {
       ext:help "BGP IPv4 unicast RIB";
@@ -107,6 +108,31 @@ module exec {
           enum valid;
           enum invalid;
           enum not-found;
+        }
+      }
+      leaf ipv4 {
+        ext:help "IPv4 unicast";
+        type empty;
+      }
+      leaf ipv6 {
+        ext:help "IPv6 unicast";
+        type empty;
+      }
+    }
+    // The unicast routes by what the verification of their AS_PATH
+    // against the ASPA records came to
+    // (draft-ietf-sidrops-aspa-verification): `show bgp aspa invalid`,
+    // `show bgp aspa unknown ipv6`, `show bgp vrf X aspa invalid`. A
+    // route that was not verified is in none of the three.
+    list aspa {
+      ext:help "Routes by ASPA verification state of the AS_PATH";
+      key state;
+      leaf state {
+        ext:help "Verification state";
+        type enumeration {
+          enum valid;
+          enum unknown;
+          enum invalid;
         }
       }
       leaf ipv4 {

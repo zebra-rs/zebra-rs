@@ -267,6 +267,19 @@ pub enum ShardMsg {
         replay_all: bool,
     },
 
+    /// ASPA records changed: verify again the AS_PATH of the shard's
+    /// IPv4 unicast Adj-RIB-In rows of `neighbors` — the neighbors whose
+    /// routes are verified, each with what the procedure needs of it,
+    /// which the shard does not hold — when the path has one of
+    /// `customers`, or of all their rows for `None`. Answered as a
+    /// [`Self::RpkiRevalidateV4`] is, with `match aspa` in the place of
+    /// `match rpki`. Broadcast at N>1.
+    AspaReverifyV4 {
+        neighbors: std::sync::Arc<[(usize, crate::rpki::AspaNeighbor)]>,
+        customers: Option<std::sync::Arc<[u32]>>,
+        replay_all: bool,
+    },
+
     /// Receive `update` again — the route of an Adj-RIB-In row main was
     /// handed by [`ShardOut::RpkiReplayV4`], with its next hop tracked
     /// and resolved — provided the row is still the one handed over:
@@ -377,6 +390,11 @@ pub struct ShardUpdateV4 {
     /// ingest; `false` on the synchronous (N=1) path, where main already
     /// computed `decision`.
     pub compute_policy: bool,
+    /// What the verification of the AS_PATH against the ASPA records
+    /// came to. Main's to give, since the shard does not know who the
+    /// neighbor is; the shard stores it on the row beside the origin
+    /// validation state it finds itself. Unverified for VPNv4.
+    pub aspa: crate::rpki::AspaState,
 }
 
 /// Payload of [`ShardMsg::RouteBatchV4`]: the IPv4-unicast NLRIs from one
@@ -396,6 +414,8 @@ pub struct ShardRouteBatchV4 {
     pub stale: bool,
     pub nexthop_reachable: bool,
     pub compute_policy: bool,
+    /// See [`ShardUpdateV4::aspa`]: one outcome for the UPDATE.
+    pub aspa: crate::rpki::AspaState,
 }
 
 /// Payload of [`ShardMsg::UpdateV6`]. Mirrors [`ShardUpdateV4`]: `attr`
@@ -424,10 +444,11 @@ pub struct ShardUpdateV6 {
     /// Inter-AS Option AB for VPNv6 (see [`ShardUpdateV4::vrf_transit_only`]).
     pub vrf_transit_only: bool,
     pub decision: Option<PolicyDecision>,
-    /// The origin validation state main gave the route before it ran
-    /// the inbound policy that made `decision`; the shard stores it on
-    /// the row. NotFound for VPNv6, which is not validated.
-    pub rpki: crate::rpki::RpkiState,
+    /// The origin validation state and the outcome of the AS_PATH
+    /// verification main gave the route before it ran the inbound
+    /// policy that made `decision`; the shard stores them on the row.
+    /// Not-found and unverified for VPNv6, which is not looked at.
+    pub rpki: crate::rpki::Validity,
 }
 
 /// IPv4-or-IPv6 Labeled-Unicast NLRI — lets one `UpdateLu` /
@@ -581,15 +602,16 @@ pub enum ShardOut {
         row: BgpRib,
     },
 
-    /// From a [`ShardMsg::RpkiRevalidateV4`]: the validation state of
-    /// the Loc-RIB row of `prefix` from neighbor `ident`, path-id `id`,
-    /// is now `state`, and no policy looks at it. The shard has updated
-    /// its row; at N>1 main does the same on its read replica.
+    /// From a [`ShardMsg::RpkiRevalidateV4`] or a
+    /// [`ShardMsg::AspaReverifyV4`]: the states of the Loc-RIB row of
+    /// `prefix` from neighbor `ident`, path-id `id`, are now `state`,
+    /// and no policy looks at the one that changed. The shard has
+    /// updated its row; at N>1 main does the same on its read replica.
     RpkiStateV4 {
         prefix: ipnet::Ipv4Net,
         ident: usize,
         id: u32,
-        state: crate::rpki::RpkiState,
+        state: crate::rpki::Validity,
     },
 
     /// BMP: what the message just handled changed in the shard's IPv4
@@ -660,6 +682,7 @@ mod tests {
                 tag: 0,
             }),
             compute_policy: false,
+            aspa: crate::rpki::AspaState::Unverified,
         });
         match msg {
             ShardMsg::UpdateV4(u) => {

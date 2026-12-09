@@ -73,10 +73,11 @@ impl Vrf {
     fn new(name: &str, rpki: &mut Rpki) -> Self {
         let mut vrf = Self::unattached(name);
         vrf.vrf.rpki_attach(rpki.handle());
-        // The task answers a subscription with `ChangedAll`: take it in
-        // here, so that a scenario sees only what its own changes send.
+        // The task answers a subscription with `ChangedAll` and
+        // `AspaChangedAll`: take them in here, so that a scenario sees
+        // only what its own changes send.
         rpki.pump_for_test();
-        assert_eq!(vrf.deliver(), [RpkiRx::ChangedAll]);
+        assert_eq!(vrf.deliver(), [RpkiRx::ChangedAll, RpkiRx::AspaChangedAll]);
         vrf
     }
 
@@ -235,7 +236,7 @@ impl Vrf {
     /// The state on the Loc-RIB row of `prefix` from `from`; `None`
     /// when inbound policy kept the route out.
     fn state(&self, prefix: &str, from: usize) -> Option<RpkiState> {
-        self.row(prefix, from).map(|row| row.rpki)
+        self.row(prefix, from).map(|row| row.rpki.origin)
     }
 
     /// The state on the Adj-RIB-In row of `prefix` from `from`.
@@ -245,7 +246,8 @@ impl Vrf {
             IpNet::V4(p) => adj_in.v4.0.get(&p),
             IpNet::V6(p) => adj_in.v6.0.get(&p),
         };
-        rows.and_then(|rows| rows.first()).map(|row| row.rpki)
+        rows.and_then(|rows| rows.first())
+            .map(|row| row.rpki.origin)
     }
 
     /// Whether `prefix` is installed in the VRF's table, after
@@ -486,7 +488,7 @@ async fn a_state_no_policy_of_the_vrf_looks_at_is_updated_in_place() {
     );
     for (prefix, old) in [P4, P6].iter().zip(&before) {
         let row = red.row(prefix, ce).unwrap();
-        assert_eq!(row.rpki, Invalid, "{prefix}");
+        assert_eq!(row.rpki.origin, Invalid, "{prefix}");
         assert_eq!(red.received(prefix, ce), Some(Invalid), "{prefix}");
         assert!(std::sync::Arc::ptr_eq(&row.attr, &old.attr), "{prefix}");
         assert_eq!(row.local_id, old.local_id, "{prefix}");
@@ -520,6 +522,7 @@ async fn each_vrf_is_told_and_acts_by_its_own_policy() {
     assert_eq!(red.vrf.rpki_subscriber(), "bgp-vrf:red");
     assert_eq!(blue.vrf.rpki_subscriber(), "bgp-vrf:blue");
     assert_eq!(default_rx.try_recv(), Ok(RpkiRx::ChangedAll));
+    assert_eq!(default_rx.try_recv(), Ok(RpkiRx::AspaChangedAll));
 
     let red_ce = red.peer(NH4, 65002, |peer| {
         bind(peer, V4U, InOut::Input, deny(Invalid));
@@ -634,7 +637,7 @@ async fn a_route_imported_into_a_vrf_is_not_validated() {
             .get(&prefix)
             .expect("the import is there");
         assert_eq!(rows.len(), 1);
-        rows[0].rpki
+        rows[0].rpki.origin
     };
     assert_eq!(state(&red), NotFound, "65001 is not the VRP's AS");
 
@@ -743,3 +746,8 @@ async fn a_running_vrf_task_follows_the_vrps_and_shows_the_states() {
     inbox.send(BgpVrfMsg::Shutdown).unwrap();
     drop(task);
 }
+
+// The verification of AS_PATHs against the ASPA records, in the same
+// lab.
+#[path = "aspa_tests.rs"]
+mod aspa;

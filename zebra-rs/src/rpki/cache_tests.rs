@@ -211,6 +211,10 @@ struct Lab {
     dials: Dials,
     t0: Instant,
     told: UnboundedReceiver<RpkiRx>,
+    /// What the subscriber was told and no test has read yet: of the
+    /// VRPs, and of the ASPA records.
+    told_vrps: Vec<RpkiRx>,
+    told_aspas: Vec<RpkiRx>,
     policy: UnboundedReceiver<policy::Message>,
 }
 
@@ -223,6 +227,7 @@ impl Lab {
             tx,
         });
         assert_eq!(told.try_recv(), Ok(RpkiRx::ChangedAll));
+        assert_eq!(told.try_recv(), Ok(RpkiRx::AspaChangedAll));
         let (policy_tx, mut policy) = mpsc::unbounded_channel();
         rpki.policy_attach(policy_tx);
         // Where its answers are to go, before anything is asked.
@@ -235,6 +240,8 @@ impl Lab {
             dials,
             t0: Instant::now(),
             told,
+            told_vrps: Vec::new(),
+            told_aspas: Vec::new(),
             policy,
         }
     }
@@ -418,13 +425,40 @@ impl Lab {
         self.rpki.caches[name].session.state()
     }
 
-    /// Everything the subscriber was told since the last call.
-    fn told(&mut self) -> Vec<RpkiRx> {
-        let mut out = Vec::new();
+    /// Sort what the subscriber was told into what is of the VRPs and
+    /// what is of the ASPA records: a test reads the one it is about.
+    fn sort_told(&mut self) {
         while let Ok(msg) = self.told.try_recv() {
-            out.push(msg);
+            match msg {
+                RpkiRx::Changed { .. } | RpkiRx::ChangedAll => self.told_vrps.push(msg),
+                RpkiRx::AspaChanged { .. } | RpkiRx::AspaChangedAll => self.told_aspas.push(msg),
+            }
         }
-        out
+    }
+
+    /// Everything the subscriber was told of the VRPs since the last
+    /// call.
+    fn told(&mut self) -> Vec<RpkiRx> {
+        self.sort_told();
+        std::mem::take(&mut self.told_vrps)
+    }
+
+    /// Everything the subscriber was told of the ASPA records since the
+    /// last call: the customer ASes of each message, `all` for
+    /// [`RpkiRx::AspaChangedAll`].
+    fn told_aspa(&mut self) -> Vec<String> {
+        self.sort_told();
+        std::mem::take(&mut self.told_aspas)
+            .into_iter()
+            .map(|msg| match msg {
+                RpkiRx::AspaChanged { customers } => customers
+                    .iter()
+                    .map(|asn| asn.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                _ => "all".to_string(),
+            })
+            .collect()
     }
 
     fn show(&self, path: &str, args: &[&str], json: bool) -> String {
@@ -2496,6 +2530,7 @@ async fn over_tcp() {
         .unwrap();
     tokio::spawn(async move { rpki.event_loop().await });
     assert_eq!(told.recv().await, Some(RpkiRx::ChangedAll));
+    assert_eq!(told.recv().await, Some(RpkiRx::AspaChangedAll));
 
     cm.send(ConfigRequest::new(
         line("address", "127.0.0.1"),
@@ -2523,6 +2558,9 @@ async fn over_tcp() {
         ]))
         .await
         .unwrap();
+    // The commit of the cache came first: something now feeds the ASPA
+    // table, and the routes are verified against it.
+    assert_eq!(told.recv().await, Some(RpkiRx::AspaChangedAll));
     assert_eq!(
         told.recv().await,
         Some(changed(&["192.0.2.0/24"], &["2001:db8::/32"]))
@@ -2684,6 +2722,9 @@ fn the_aspa_records_of_the_caches_are_in_the_table() {
     // An ASPA record is no VRP: origin validation has nothing new.
     assert_eq!(lab.table(), NONE);
     assert_eq!(lab.told(), []);
+    // The cache is a source of ASPA records from the commit that
+    // configured it; its answer then names two customer ASes.
+    assert_eq!(lab.told_aspa(), ["all", "64496 64499"]);
 
     // A second cache: a provider the first does not name, a provider
     // for the AS the first has AS 0 for, and a customer AS of its own.
@@ -2707,6 +2748,7 @@ fn the_aspa_records_of_the_caches_are_in_the_table() {
     );
     assert_eq!(lab.aspa_counts("c1"), (2, 3));
     assert_eq!(lab.aspa_counts("c2"), (3, 4));
+    assert_eq!(lab.told_aspa(), ["64496 64499 64501"]);
 
     // A delta: one record in the place of another, one gone, one new.
     lab.changes(
@@ -2730,6 +2772,9 @@ fn the_aspa_records_of_the_caches_are_in_the_table() {
     );
     assert_eq!(lab.aspa_counts("c1"), (2, 3));
     assert_eq!(lab.state("c1"), State::Synced);
+    // What is in effect for 64496 and 64499 is as it was: the second
+    // cache names all of it.
+    assert_eq!(lab.told_aspa(), ["64502"]);
 
     // What `show rpki aspa` makes of it.
     assert_eq!(
@@ -2788,6 +2833,7 @@ fn the_aspa_records_of_the_caches_are_in_the_table() {
         ["64496: 64497 (c1)", "64502: 64503 64504 (c1)"]
     );
     drop(d2);
+    assert_eq!(lab.told_aspa(), ["64496 64499 64501"]);
 
     // A full answer is all the cache has: what it does not name is gone.
     lab.pdus(5, &d1, vec![notify(7, 3)]);
@@ -2806,6 +2852,7 @@ fn the_aspa_records_of_the_caches_are_in_the_table() {
     );
     assert_eq!(lab.aspas(), ["64502: 64503 (c1)", "64505: 64497 (c1)"]);
     assert_eq!(lab.aspa_counts("c1"), (2, 2));
+    assert_eq!(lab.told_aspa(), ["64496 64502 64505"]);
 }
 
 /// What takes a cache's VRPs takes its ASPA records: a fatal error in
@@ -2818,6 +2865,7 @@ fn a_flush_takes_the_aspa_records_of_a_cache() {
     assert_eq!(lab.aspas(), ["64496: 64497 (c1)"]);
     assert_eq!(lab.table(), [format!("{A} c1")]);
     lab.told();
+    assert_eq!(lab.told_aspa(), ["all", "64496"]);
 
     // A withdrawal of a record the cache does not have (8210bis §12,
     // code 6).
@@ -2834,6 +2882,10 @@ fn a_flush_takes_the_aspa_records_of_a_cache() {
     assert_eq!(lab.aspa_counts("c1"), (0, 0));
     assert_eq!(lab.table(), NONE);
     assert_eq!(lab.told(), [changed(&["192.0.2.0/24"], &[])]);
+    // The cache is still configured. Its customer ASes have no record
+    // now, which is not the same as nothing being verified.
+    assert_eq!(lab.told_aspa(), ["64496"]);
+    assert!(lab.rpki.db.aspa_active());
 
     // Expire.
     let mut lab = Lab::new();
@@ -2842,9 +2894,11 @@ fn a_flush_takes_the_aspa_records_of_a_cache() {
     assert_eq!(lab.aspas(), ["64496: 64497 (c1)"]);
     lab.tick(899);
     assert_eq!(lab.aspas(), ["64496: 64497 (c1)"]);
+    assert_eq!(lab.told_aspa(), ["all", "64496"]);
     lab.tick(900);
     assert_eq!(lab.aspas(), NONE);
     assert_eq!(lab.aspa_counts("c1"), (0, 0));
+    assert_eq!(lab.told_aspa(), ["64496"]);
 }
 
 /// A cache that speaks version 1 has no ASPA records, and one that
@@ -2887,6 +2941,9 @@ fn a_version_1_answer_takes_the_place_of_the_aspa_records() {
     assert_eq!(lab.aspas(), NONE);
     assert_eq!(lab.aspa_counts("c1"), (0, 0));
     assert_eq!(lab.table(), [format!("{A} c1")]);
+    // The commit, the version 2 answer, and the version 1 answer that
+    // took its place.
+    assert_eq!(lab.told_aspa(), ["all", "64496", "64496"]);
     // Which version, and why it is not the one the cache was asked in.
     // It is no error of the session.
     let cache = show::caches(&lab.rpki, Some("c1"), lab.at(72), false).unwrap();
@@ -2934,6 +2991,10 @@ fn a_configured_aspa_record_and_those_of_the_caches_are_one() {
     // A configured ASPA record puts origin validation to no use.
     assert!(!lab.rpki.db.active());
     assert_eq!(lab.told(), []);
+    // It does put the verification of AS_PATHs to use: the customer
+    // ASes of the records, then every route.
+    assert!(lab.rpki.db.aspa_active());
+    assert_eq!(lab.told_aspa(), ["64496 64499 64501", "all"]);
 
     let mut dial = lab.synced_with_aspas(
         "c1",
@@ -2950,6 +3011,8 @@ fn a_configured_aspa_record_and_those_of_the_caches_are_one() {
             "64502: 0 (c1)",
         ]
     );
+    // A cache beside the records brings nothing into use that was not.
+    assert_eq!(lab.told_aspa(), ["64496 64499 64502"]);
     assert_eq!(
         lab.show("/show/rpki/aspa", &[], false),
         "Customer AS  Providers    Source\n\
@@ -2992,6 +3055,7 @@ fn a_configured_aspa_record_and_those_of_the_caches_are_one() {
             "64502: 0 (c1)",
         ]
     );
+    assert_eq!(lab.told_aspa(), ["64499 64501"]);
     assert_eq!(lab.aspa_counts("c1"), (3, 3));
 
     // The cache's data dropped: what is configured stays.
@@ -3006,6 +3070,7 @@ fn a_configured_aspa_record_and_those_of_the_caches_are_one() {
         ["64496: 64500 (static)", "64499: 64503 (static)"]
     );
     assert_eq!(lab.aspa_counts("c1"), (0, 0));
+    assert_eq!(lab.told_aspa(), ["64496 64499 64502"]);
 
     // A commit that changes nothing writes nothing.
     lab.aspa_line("64496 provider 64500", ConfigOp::Set);
@@ -3014,4 +3079,74 @@ fn a_configured_aspa_record_and_those_of_the_caches_are_one() {
         lab.aspas(),
         ["64496: 64500 (static)", "64499: 64503 (static)"]
     );
+    assert_eq!(lab.told_aspa(), NONE);
+}
+
+/// The verification of AS_PATHs is in use while something is configured
+/// to feed the ASPA table: a cache, whatever it has sent and whatever
+/// the state of its session, or a record of `rpki aspa`. A static VRP
+/// is not such a thing. The subscribers are told when that changes:
+/// every verified route has another outcome then, whatever the table
+/// holds.
+#[test]
+fn the_verification_is_in_use_while_a_source_of_records_is_configured() {
+    let mut lab = Lab::new();
+    assert!(!lab.rpki.db.aspa_active());
+    lab.rpki
+        .set_statics_for_test(&[("192.0.2.0/24", 24, 65001)]);
+    assert!(lab.rpki.db.active());
+    assert!(!lab.rpki.db.aspa_active());
+    assert_eq!(lab.told(), [changed(&["192.0.2.0/24"], &[])]);
+    assert_eq!(lab.told_aspa(), NONE);
+
+    // A cache that has answered nothing yet.
+    lab.set("c1 address 192.0.2.1");
+    lab.commit(0);
+    assert!(lab.rpki.db.aspa_active());
+    assert_eq!(lab.told_aspa(), ["all"]);
+
+    // A second cache, and a record beside them, bring nothing into use
+    // that was not: the record's customer AS is all there is to tell.
+    lab.set("c2 address 192.0.2.2");
+    lab.commit(1);
+    assert_eq!(lab.told_aspa(), NONE);
+    lab.aspa_line("64496 provider 64497", ConfigOp::Set);
+    lab.commit(2);
+    assert_eq!(lab.told_aspa(), ["64496"]);
+
+    // The caches go, one by one. The record keeps it in use.
+    lab.delete("c1");
+    lab.commit(3);
+    assert_eq!(lab.told_aspa(), NONE);
+    lab.delete("c2");
+    lab.commit(4);
+    assert!(lab.rpki.db.aspa_active());
+    assert_eq!(lab.told_aspa(), NONE);
+
+    // The record goes: nothing is left to feed the table.
+    lab.aspa_line("64496", ConfigOp::Delete);
+    lab.commit(5);
+    assert!(!lab.rpki.db.aspa_active());
+    assert_eq!(lab.told_aspa(), ["64496", "all"]);
+    // The static VRP is there all along, and nothing more was told of
+    // the VRPs.
+    assert!(lab.rpki.db.active());
+    assert_eq!(lab.told(), []);
+
+    // A record and a cache in one commit, and out in one commit: told
+    // once each way.
+    lab.aspa_line("64496 provider 64497", ConfigOp::Set);
+    lab.set("c1 address 192.0.2.1");
+    lab.commit(6);
+    assert!(lab.rpki.db.aspa_active());
+    assert_eq!(lab.told_aspa(), ["64496", "all"]);
+    lab.aspa_line("64496", ConfigOp::Delete);
+    lab.delete("c1");
+    lab.commit(7);
+    assert!(!lab.rpki.db.aspa_active());
+    assert_eq!(lab.told_aspa(), ["64496", "all"]);
+
+    // A commit that touches neither tells nothing.
+    lab.commit(8);
+    assert_eq!(lab.told_aspa(), NONE);
 }

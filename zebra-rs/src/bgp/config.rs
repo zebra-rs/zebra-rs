@@ -15031,6 +15031,7 @@ mod transit_label_tests {
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
+            aspa: crate::rpki::AspaState::Unverified,
         })
     }
 
@@ -15114,7 +15115,7 @@ mod transit_label_tests {
                 weight: 0,
                 tag: 0,
             }),
-            rpki: crate::rpki::RpkiState::NotFound,
+            rpki: crate::rpki::Validity::default(),
         })
     }
 

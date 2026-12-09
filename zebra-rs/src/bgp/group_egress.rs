@@ -665,7 +665,7 @@ mod tests {
         });
         let prefix: Ipv4Net = "10.10.10.0/24".parse().unwrap();
         let mut invalid = rib(99, "192.0.2.1");
-        invalid.rpki = crate::rpki::RpkiState::Invalid;
+        invalid.rpki.origin = crate::rpki::RpkiState::Invalid;
 
         engine.handle(GroupEgressDeltaV4::Advertise {
             prefix,

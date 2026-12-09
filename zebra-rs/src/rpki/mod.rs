@@ -20,11 +20,18 @@
 //! A cache that speaks version 2 of the protocol sends ASPA records as
 //! well: a customer AS and the ASes it names as its providers. They are
 //! kept in a second table, by source as the VRPs are and with those of
-//! the configuration (`rpki aspa`), and shown (`show rpki aspa`). Nothing reads that table for a route yet: AS_PATH
-//! verification (draft-ietf-sidrops-aspa-verification) is not built.
+//! the configuration (`rpki aspa`), and shown (`show rpki aspa`). The
+//! AS_PATH of a route is verified against that table
+//! (draft-ietf-sidrops-aspa-verification): BGP asks for it for each
+//! IPv4 or IPv6 unicast route of an eBGP neighbor whose `otc-local-role`
+//! says who the neighbor is, marks the route Valid / Unknown / Invalid
+//! for policy to match (`match aspa`), and is told ([`RpkiRx`]) which
+//! customer ASes' records changed, so that it can verify again the
+//! routes with one of them on their path.
 //!
 //! * [`table`] — the VRP table and the validation of a route against it.
 //! * [`aspa`] — the ASPA table: the providers each customer AS names.
+//! * [`verify`] — the verification of an AS_PATH against the ASPA table.
 //! * [`config`] — the `rpki static` list and the `rpki aspa` one.
 //! * [`rtr`] — one RTR session as a state machine: events and the time
 //!   in, what to send and what to install out. No socket, no clock.
@@ -45,6 +52,7 @@ mod rtr;
 mod show;
 mod table;
 mod tracing;
+mod verify;
 
 #[cfg(test)]
 pub(crate) mod cache_tests;
@@ -56,3 +64,4 @@ pub use inst::{Handle, Message, Rpki, RpkiRx, serve};
 pub use table::{RpkiDb, RpkiState};
 #[cfg(test)]
 pub use table::{SOURCE_STATIC, Vrp};
+pub use verify::{AspaNeighbor, AspaState, Validity};

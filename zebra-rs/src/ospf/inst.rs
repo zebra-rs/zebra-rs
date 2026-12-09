@@ -780,6 +780,30 @@ mod redist_policy_tests {
             assert_eq!(redist_policy_eval(&take_it, prefix, 20), None, "{state}");
         }
     }
+
+    /// Nor has it an AS_PATH that was verified against the ASPA
+    /// records: an entry with `match aspa` is passed over the same way.
+    #[test]
+    fn an_entry_that_matches_on_aspa_is_passed_over() {
+        use crate::rpki::AspaState;
+        let prefix: ipnet::IpNet = "10.0.0.0/24".parse().unwrap();
+        for state in [AspaState::Valid, AspaState::Unknown, AspaState::Invalid] {
+            let mut drop_it = PolicyList::default();
+            drop_it.entry(10).match_aspa = Some(state);
+            drop_it.entry(10).action = PolicyAction::Deny;
+            drop_it.entry(20).action = PolicyAction::Permit;
+            assert_eq!(
+                redist_policy_eval(&drop_it, prefix, 20),
+                Some(20),
+                "{state}"
+            );
+
+            let mut take_it = PolicyList::default();
+            take_it.entry(10).match_aspa = Some(state);
+            take_it.entry(10).action = PolicyAction::Permit;
+            assert_eq!(redist_policy_eval(&take_it, prefix, 20), None, "{state}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3071,6 +3095,7 @@ fn redist_policy_eval(
             || entry.match_evpn_vni.is_some()
             || entry.match_color.is_some()
             || entry.match_rpki.is_some()
+            || entry.match_aspa.is_some()
         {
             continue;
         }

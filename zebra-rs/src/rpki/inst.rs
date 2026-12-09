@@ -27,9 +27,10 @@ pub type ShowCallback = fn(&Rpki, Args, bool) -> Result<String, Error>;
 
 /// To the RPKI task, from a task that validates routes.
 pub enum Message {
-    /// Tell `who` of every change to the VRPs in effect from now on. The
-    /// first thing it is told is [`RpkiRx::ChangedAll`]: what it validated
-    /// before it subscribed may be out of date.
+    /// Tell `who` of every change to the VRPs and to the ASPA records in
+    /// effect from now on. The first things it is told are
+    /// [`RpkiRx::ChangedAll`] and [`RpkiRx::AspaChangedAll`]: what it
+    /// validated before it subscribed may be out of date.
     Subscribe {
         who: String,
         tx: UnboundedSender<RpkiRx>,
@@ -51,6 +52,15 @@ pub enum RpkiRx {
     },
     /// The state of any route may have changed.
     ChangedAll,
+    /// The providers in effect of these customer ASes are no longer the
+    /// same (aspa-verification §5.8). Only a route whose AS_PATH has
+    /// one of them can have come out of the verification otherwise. In
+    /// increasing order, each AS once.
+    AspaChanged { customers: Arc<[u32]> },
+    /// The outcome of the verification of any route may have changed:
+    /// more customer ASes than are worth naming, or the verification
+    /// came into use or went out of it.
+    AspaChangedAll,
 }
 
 /// More changed prefixes than this in one step are told as
@@ -106,6 +116,22 @@ pub(super) fn changed(prefixes: &BTreeSet<IpNet>) -> Option<RpkiRx> {
     Some(RpkiRx::Changed {
         v4: outermost(v4, |a: &Ipv4Net, b| a.contains(b)),
         v6: outermost(v6, |a: &Ipv6Net, b| a.contains(b)),
+    })
+}
+
+/// The message that tells of a change to the providers in effect of
+/// `customers`, or `None` when there are none.
+pub(super) fn aspa_changed(customers: &BTreeSet<u32>) -> Option<RpkiRx> {
+    if customers.is_empty() {
+        return None;
+    }
+    // Every route of a verified neighbor is looked at either way: past
+    // this many the list tells the reader of few routes it may skip.
+    if customers.len() > CHANGED_ALL_ABOVE {
+        return Some(RpkiRx::AspaChangedAll);
+    }
+    Some(RpkiRx::AspaChanged {
+        customers: customers.iter().copied().collect(),
     })
 }
 
@@ -285,6 +311,7 @@ impl Rpki {
                 // Whatever it validated so far was against a table this
                 // task may have changed since.
                 let _ = tx.send(RpkiRx::ChangedAll);
+                let _ = tx.send(RpkiRx::AspaChangedAll);
                 self.subscribers.insert(who, tx);
             }
         }
@@ -333,9 +360,17 @@ impl Rpki {
     /// The end of a commit, at `now`: the static VRPs and ASPA records,
     /// then the caches.
     pub(super) fn commit(&mut self, now: Instant) {
+        let verifying = self.db.aspa_active();
         self.commit_statics();
         self.commit_aspas();
         self.commit_caches(now);
+        // The first cache or record of the configuration brings the
+        // verification of AS_PATHs into use, the last to go takes it
+        // out: every verified route has another outcome then, whatever
+        // the table holds.
+        if verifying != self.db.aspa_active() {
+            self.notify(RpkiRx::AspaChangedAll);
+        }
     }
 
     /// One line of `rpki aspa`. The table follows at the commit's end.
@@ -357,6 +392,8 @@ impl Rpki {
         for line in refused {
             tracing::warn!("{line}; not installed");
         }
+        // Before the table and the message, as for the VRPs.
+        self.db.set_aspa_static(!records.is_empty());
         let (set, remove) = {
             let table = self.db.aspa();
             let remove: Vec<u32> = table
@@ -383,6 +420,9 @@ impl Rpki {
                 remove.len(),
                 applied.customers.len()
             );
+        }
+        if let Some(msg) = aspa_changed(&applied.customers) {
+            self.notify(msg);
         }
     }
 
@@ -453,6 +493,30 @@ impl Rpki {
             })
             .collect();
         self.install_statics(vrps);
+    }
+
+    /// For the tests of the tasks that verify AS_PATHs: make `records`
+    /// (customer AS, its provider ASes) the configured ASPA records, as
+    /// a commit of `rpki aspa` does, after taking in what those tasks
+    /// sent. `[0]` is the record of a customer AS without a provider.
+    #[cfg(test)]
+    pub fn set_aspas_for_test(&mut self, records: &[(u32, &[u32])]) {
+        self.pump_for_test();
+        self.aspas = AspaConfig::default();
+        for (customer, providers) in records {
+            for provider in *providers {
+                let words = [customer.to_string(), provider.to_string()];
+                self.aspas
+                    .exec(
+                        "/rpki/aspa/customer/provider",
+                        Args(words.into()),
+                        ConfigOp::Set,
+                    )
+                    .unwrap();
+            }
+        }
+        self.aspas_dirty = true;
+        self.commit(Instant::now());
     }
 
     /// Take in every message the tasks that validate routes have sent.
@@ -813,7 +877,7 @@ mod tests {
     fn a_subscriber_is_first_told_that_anything_may_have_changed() {
         let mut rpki = Rpki::for_test();
         let mut rx = subscribe(&mut rpki, "bgp");
-        assert_eq!(told(&mut rx), [RpkiRx::ChangedAll]);
+        assert_eq!(told(&mut rx), [RpkiRx::ChangedAll, RpkiRx::AspaChangedAll]);
         commit_end(&mut rpki);
         assert_eq!(told(&mut rx), []);
     }
@@ -931,7 +995,14 @@ mod tests {
         );
         commit_end(&mut rpki);
         assert_eq!(rpki.subscribers.keys().collect::<Vec<_>>(), ["bgp-vrf:red"]);
-        assert_eq!(told(&mut stays).len(), 2);
+        assert_eq!(
+            told(&mut stays),
+            [
+                RpkiRx::ChangedAll,
+                RpkiRx::AspaChangedAll,
+                changed_msg(&["192.0.2.0/24"], &[])
+            ]
+        );
 
         let mut again = subscribe(&mut rpki, "bgp-vrf:red");
         assert_eq!(rpki.subscribers.len(), 1);
@@ -944,7 +1015,11 @@ mod tests {
         assert_eq!(told(&mut stays), [], "its channel was replaced");
         assert_eq!(
             told(&mut again),
-            [RpkiRx::ChangedAll, changed_msg(&["192.0.2.0/24"], &[])]
+            [
+                RpkiRx::ChangedAll,
+                RpkiRx::AspaChangedAll,
+                changed_msg(&["192.0.2.0/24"], &[])
+            ]
         );
     }
 
@@ -966,6 +1041,27 @@ mod tests {
         };
         assert_eq!((v4.len(), v6.len()), (CHANGED_ALL_ABOVE, 0));
         assert_eq!(changed(&hosts(at + 1)), Some(RpkiRx::ChangedAll));
+    }
+
+    /// The customer ASes whose providers changed are named in order, up
+    /// to the same number; above it every route is to be looked at.
+    #[test]
+    fn more_customer_ases_than_are_worth_naming_are_everything() {
+        assert_eq!(aspa_changed(&BTreeSet::new()), None);
+        assert_eq!(
+            aspa_changed(&[64499, 64496].into()),
+            Some(RpkiRx::AspaChanged {
+                customers: [64496, 64499].into()
+            })
+        );
+        let ases = |n: u32| -> BTreeSet<u32> { (1..=n).collect() };
+        let Some(RpkiRx::AspaChanged { customers }) = aspa_changed(&ases(10_000)) else {
+            panic!("the limit itself is still a list");
+        };
+        assert_eq!(customers.len(), 10_000);
+        assert_eq!(customers[0], 1);
+        assert_eq!(customers[9_999], 10_000);
+        assert_eq!(aspa_changed(&ases(10_001)), Some(RpkiRx::AspaChangedAll));
     }
 
     /// Of the prefixes of a change only those inside no other one are

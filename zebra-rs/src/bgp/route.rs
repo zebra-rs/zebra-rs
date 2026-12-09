@@ -12,7 +12,7 @@ use crate::bgp::timer::{start_adv_timer_evpn, start_stale_timer};
 use crate::policy::{AsPathPrependConfig, CommunityMatcher, PolicyList, StandardMatcher};
 use crate::rib::tracing::fib_l2_fdb;
 use crate::rib::{self, MacAddr, api::FdbEntry};
-use crate::rpki::RpkiState;
+use crate::rpki::{RpkiState, Validity};
 use crate::{bgp_adj_in_trace, bgp_adj_out_trace};
 
 use super::adj_rib::{AdjRib, AdjRibTable, Out};
@@ -1017,7 +1017,7 @@ fn table_map_apply<'a>(
         (*best.attr).clone(),
         best.weight,
         best.tag,
-        RpkiState::NotFound,
+        Validity::default(),
         router_id,
     )?;
     let mut mapped = best.clone();
@@ -2102,7 +2102,14 @@ pub struct BgpRib {
     /// It is never an input to best-path selection (RFC 8481 section 5
     /// leaves what to do with it to policy), so two rows that differ in
     /// this field alone select the same.
-    pub rpki: RpkiState,
+    ///
+    /// With it, the outcome of the verification of the route's AS_PATH
+    /// against the ASPA records (`match aspa`), under the same rules:
+    /// given before inbound policy, kept on both rows, brought up to
+    /// date when a record of an AS on the path changes, never an input
+    /// to selection. Unverified on every row the procedures are not
+    /// applied to.
+    pub rpki: Validity,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2216,7 +2223,7 @@ impl BgpRib {
             vxlan_vtep: None,
             evpn_label2: None,
             evpn_gw_ip: None,
-            rpki: RpkiState::NotFound,
+            rpki: Validity::default(),
         }
     }
 
@@ -4600,7 +4607,7 @@ pub fn route_apply_policy_in(
     nlri: &Ipv4Nlri,
     bgp_attr: BgpAttr,
     weight: u32,
-    rpki: RpkiState,
+    rpki: Validity,
 ) -> Option<PolicyDecision> {
     apply_policy_in_pure(
         peer.prefix_set_at(afi_safi, InOut::Input),
@@ -4639,7 +4646,7 @@ pub fn apply_policy_net(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
-    rpki: RpkiState,
+    rpki: Validity,
 ) -> Option<PolicyDecision> {
     if prefix_cfg.name.is_some() {
         let Some(prefix_set) = &prefix_cfg.prefix_set else {
@@ -4672,7 +4679,7 @@ pub fn apply_policy_in_pure(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
-    rpki: RpkiState,
+    rpki: Validity,
 ) -> Option<PolicyDecision> {
     apply_policy_net(
         prefix_cfg,
@@ -4784,7 +4791,7 @@ pub fn route_apply_policy_out(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
-    rpki: RpkiState,
+    rpki: Validity,
 ) -> Option<PolicyDecision> {
     let decision = apply_policy_net(
         &ctx.out_policy.prefix_set,
@@ -4818,7 +4825,7 @@ pub fn route_apply_policy_out_at(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
-    rpki: RpkiState,
+    rpki: Validity,
 ) -> Option<PolicyDecision> {
     apply_policy_net(
         peer.prefix_set_at(afi_safi, InOut::Output),
@@ -4843,7 +4850,7 @@ pub fn route_apply_policy_in_v6(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
-    rpki: RpkiState,
+    rpki: Validity,
 ) -> Option<PolicyDecision> {
     apply_policy_net(
         peer.prefix_set_at(afi_safi, InOut::Input),
@@ -4866,7 +4873,7 @@ pub fn route_apply_policy_out_v6(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
-    rpki: RpkiState,
+    rpki: Validity,
 ) -> Option<PolicyDecision> {
     apply_policy_net(
         peer.prefix_set_at(afi_safi, InOut::Output),
@@ -5180,7 +5187,7 @@ pub fn route_ipv4_update(
     let decision = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
         // VPNv4 only comes this way, and is not validated.
-        route_apply_policy_in(peer, afi_safi, nlri, attr.clone(), 0, RpkiState::NotFound)
+        route_apply_policy_in(peer, afi_safi, nlri, attr.clone(), 0, Validity::default())
     };
     let jobs = route_ipv4_update_decided(
         peer_ident,
@@ -5283,6 +5290,14 @@ pub fn route_ipv4_update_batch(
     // split — every prefix (and the N>1 batch clone) sees the same attr.
     let attr = otc_stamped.as_ref().unwrap_or(attr);
     let stale = stale || attr_has_llgr_stale(attr);
+    // The AS_PATH is verified against the ASPA records here, once for
+    // the UPDATE: the outcome is the path's and the neighbor's, the
+    // same for every prefix, and main is where the neighbor is known.
+    // (The origin is validated per prefix, in the shard.)
+    let aspa = {
+        let neighbor = peers.get_by_idx(ident).and_then(super::rpki::aspa_neighbor);
+        bgp.shard.rpki.aspa(neighbor, attr)
+    };
     // RFC 8950 §4: the receiver ignores an ENHE route's v4 NEXT_HOP, so
     // NHT never tracks it (on an unnumbered link it is the sender's
     // router-id, unreachable) — the same rule as `route_ipv4_update_decided`.
@@ -5322,6 +5337,7 @@ pub fn route_ipv4_update_batch(
                     stale,
                     nexthop_reachable: reachable,
                     compute_policy: true,
+                    aspa,
                 }),
             );
         }
@@ -5355,6 +5371,7 @@ pub fn route_ipv4_update_batch(
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
+            aspa,
         });
         let deltas = bgp.shard.handle(msg);
         for delta in deltas {
@@ -5583,6 +5600,8 @@ fn route_ipv4_update_decided(
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
+            // This entry is VPNv4's (`route_ipv4_update`).
+            aspa: crate::rpki::AspaState::Unverified,
         });
         pool.dispatch(pool.shard_of(std::net::IpAddr::V4(nlri.prefix.addr())), msg);
         return Vec::new();
@@ -5623,6 +5642,7 @@ fn route_ipv4_update_decided(
         vrf_transit_only,
         decision,
         compute_policy: false,
+        aspa: crate::rpki::AspaState::Unverified,
     });
     let deltas = bgp.shard.handle(msg);
 
@@ -9209,16 +9229,36 @@ fn route_soft_in_peer_table(
     }
 }
 
+/// Which of a route's two states a re-evaluation is about: the one a
+/// policy has to read for the change to matter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Restated {
+    /// The origin validation state: `match rpki`.
+    Origin,
+    /// The outcome of the AS_PATH verification: `match aspa`.
+    Aspa,
+}
+
+impl Restated {
+    /// Whether `list` can tell one value of the state from another.
+    fn read_by(self, list: &crate::policy::PolicyList) -> bool {
+        match self {
+            Restated::Origin => list.uses_rpki(),
+            Restated::Aspa => list.uses_aspa(),
+        }
+    }
+}
+
 /// Whether an outbound policy of `afi_safi`, on any neighbor, has a
-/// `match rpki`. A route whose origin validation state changed may then
-/// have to be advertised or withdrawn even where no inbound policy
-/// looks at the state.
-pub(super) fn rpki_out_policy_in_use(peers: &PeerMap, afi_safi: AfiSafi) -> bool {
+/// `match rpki` (a `match aspa`, for [`Restated::Aspa`]). A route whose
+/// state changed may then have to be advertised or withdrawn even where
+/// no inbound policy looks at the state.
+pub(super) fn rpki_out_policy_in_use(peers: &PeerMap, afi_safi: AfiSafi, what: Restated) -> bool {
     peers.iter_all().any(|(_, peer)| {
         peer.policy_list_at(afi_safi, InOut::Output)
             .policy_list
             .as_ref()
-            .is_some_and(|list| list.uses_rpki())
+            .is_some_and(|list| what.read_by(list))
     })
 }
 
@@ -9244,11 +9284,21 @@ pub(super) fn route_rpki_changed(
     let (v4, v6) = match msg {
         crate::rpki::RpkiRx::Changed { v4, v6 } => (Some(v4), Some(v6)),
         crate::rpki::RpkiRx::ChangedAll => (None, None),
+        crate::rpki::RpkiRx::AspaChanged { customers } => {
+            return route_aspa_changed(bgp, peers, shards, Some(customers));
+        }
+        crate::rpki::RpkiRx::AspaChangedAll => {
+            return route_aspa_changed(bgp, peers, shards, None);
+        }
     };
 
     // IPv4 unicast: the shards hold the Adj-RIB-In.
     if v4.as_ref().is_none_or(|within| !within.is_empty()) {
-        let replay_all = rpki_out_policy_in_use(peers, AfiSafi::new(Afi::Ip, Safi::Unicast));
+        let replay_all = rpki_out_policy_in_use(
+            peers,
+            AfiSafi::new(Afi::Ip, Safi::Unicast),
+            Restated::Origin,
+        );
         match shards {
             Some(pool) => pool.broadcast(|| ShardMsg::RpkiRevalidateV4 {
                 within: v4.clone(),
@@ -9270,8 +9320,67 @@ pub(super) fn route_rpki_changed(
     }
 }
 
+/// ASPA records changed (aspa-verification §5.8): verify again the
+/// AS_PATH of the received IPv4 and IPv6 unicast routes that have one
+/// of `customers` on it — of all of them for `None` — from the
+/// Adj-RIB-In of the instance `bgp` is the view of.
+///
+/// Only the neighbors whose routes are verified have rows to look at
+/// ([`super::rpki::aspa_neighbor`]): every other row is unverified and
+/// stays so. The walk of a neighbor's rows is one step, as for the
+/// VRPs; a row that comes out as it did costs the look and nothing
+/// more.
+fn route_aspa_changed(
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    shards: Option<&super::shard::pool::ShardPool>,
+    customers: Option<Arc<[u32]>>,
+) {
+    let neighbors: Arc<[(usize, crate::rpki::AspaNeighbor)]> = peers
+        .iter_all()
+        .filter_map(|(_, peer)| Some((peer.ident, super::rpki::aspa_neighbor(peer)?)))
+        .collect();
+    if neighbors.is_empty() {
+        return;
+    }
+
+    // IPv4 unicast: the shards hold the Adj-RIB-In, and are told who
+    // the verified neighbors are.
+    let replay_all =
+        rpki_out_policy_in_use(peers, AfiSafi::new(Afi::Ip, Safi::Unicast), Restated::Aspa);
+    match shards {
+        Some(pool) => pool.broadcast(|| ShardMsg::AspaReverifyV4 {
+            neighbors: neighbors.clone(),
+            customers: customers.clone(),
+            replay_all,
+        }),
+        None => {
+            let outs = bgp.shard.handle(ShardMsg::AspaReverifyV4 {
+                neighbors: neighbors.clone(),
+                customers: customers.clone(),
+                replay_all,
+            });
+            route_rpki_apply_v4(bgp, peers, None, outs);
+        }
+    }
+
+    // IPv6 unicast: main's, at every shard count.
+    route_restate_v6(
+        bgp,
+        peers,
+        Restated::Aspa,
+        |view, ident, table| match neighbors.iter().find(|(verified, _)| *verified == ident) {
+            Some((_, neighbor)) => {
+                super::rpki::reverify(view, *neighbor, table, customers.as_deref())
+            }
+            None => Vec::new(),
+        },
+    );
+}
+
 /// Main's half of an IPv4 unicast re-validation: act on what a shard
-/// answered a [`ShardMsg::RpkiRevalidateV4`] with.
+/// answered a [`ShardMsg::RpkiRevalidateV4`] or a
+/// [`ShardMsg::AspaReverifyV4`] with.
 ///
 /// A row to receive again ([`ShardOut::RpkiReplayV4`]) goes the way the
 /// UPDATE it came in went, from the point where the Adj-RIB-In row is
@@ -9310,12 +9419,22 @@ pub(super) fn route_rpki_apply_v4(
                 // The neighbor's role as a route reflector client is
                 // read now, as the soft-in replay does: the stored row
                 // has the role of when it was learned.
-                let Some(from_client) = peers
-                    .get_by_idx(ident)
-                    .map(|peer| peer.is_ibgp() && peer.is_reflector_client())
-                else {
+                let Some(peer) = peers.get_by_idx(ident) else {
                     continue;
                 };
+                let from_client = peer.is_ibgp() && peer.is_reflector_client();
+                // The AS_PATH is verified again here, as for an UPDATE,
+                // and not taken from the row the shard handed over:
+                // with a pool, a walk for the ASPA records may have run
+                // between that hand-over and this replay, and the state
+                // on the row is then the older of the two. What is
+                // found here is followed by every later change, since
+                // the walk a later change asks for is sent to the shard
+                // after this message.
+                let aspa = bgp
+                    .shard
+                    .rpki
+                    .aspa(super::rpki::aspa_neighbor(peer), &row.attr);
                 let nexthop_reachable = row.enhe_egress.is_some()
                     || nht_track_received_attr(bgp, &row.attr, super::nht::NhtDep::V4(nlri.prefix));
                 let msg = ShardMsg::RpkiReplayV4 {
@@ -9336,6 +9455,7 @@ pub(super) fn route_rpki_apply_v4(
                         vrf_transit_only: false,
                         decision: None,
                         compute_policy: true,
+                        aspa,
                     },
                 };
                 match shards {
@@ -9378,8 +9498,28 @@ pub(super) fn route_rpki_revalidate_v6(
     peers: &mut PeerMap,
     within: Option<&[Ipv6Net]>,
 ) {
+    route_restate_v6(bgp, peers, Restated::Origin, |view, _ident, table| {
+        super::rpki::revalidate(view, table, within)
+    });
+}
+
+/// Bring a state of the IPv6 unicast Adj-RIB-In rows up to date, and
+/// act on those it changed for. `look` is given each neighbor's table
+/// and returns the rows whose state it changed, as they now are; `what`
+/// is the state it is about, which says by what clause a policy can
+/// tell.
+fn route_restate_v6(
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    what: Restated,
+    mut look: impl FnMut(
+        &super::rpki::RpkiView,
+        usize,
+        &mut super::adj_rib::AdjRibTable<super::adj_rib::In, Ipv6Net>,
+    ) -> Vec<(Ipv6Net, BgpRib)>,
+) {
     let v6u = AfiSafi::new(Afi::Ip6, Safi::Unicast);
-    let replay_all = rpki_out_policy_in_use(peers, v6u);
+    let replay_all = rpki_out_policy_in_use(peers, v6u, what);
     let view = bgp.shard.rpki.clone();
     let idents: Vec<usize> = bgp.shard.adj_in.keys().copied().collect();
     let mut replays: Vec<(usize, Ipv6Nlri, BgpRib)> = Vec::new();
@@ -9387,7 +9527,7 @@ pub(super) fn route_rpki_revalidate_v6(
         let Some(adj_in) = bgp.shard.adj_in.get_mut(&ident) else {
             continue;
         };
-        let changed = super::rpki::revalidate(&view, &mut adj_in.v6, within);
+        let changed = look(&view, ident, &mut adj_in.v6);
         if changed.is_empty() {
             continue;
         }
@@ -9398,7 +9538,7 @@ pub(super) fn route_rpki_revalidate_v6(
                         .policy_list_at(v6u, InOut::Input)
                         .policy_list
                         .as_ref()
-                        .is_some_and(|list| list.uses_rpki()))
+                        .is_some_and(|list| what.read_by(list)))
         });
         for (prefix, row) in changed {
             if replay {
@@ -9734,10 +9874,16 @@ pub fn route_ipv6_update(
     };
     // Origin validation (RFC 6811) of an IPv6 unicast route, before the
     // inbound policy that may match on the state. VPNv6 is not validated.
+    // With it, the verification of its AS_PATH against the ASPA
+    // records, when the neighbor is one whose routes are verified.
     let rpki = if rd.is_none() {
-        bgp.shard.rpki.state(IpNet::V6(nlri.prefix), attr)
+        let neighbor = peers.get_by_idx(ident).and_then(super::rpki::aspa_neighbor);
+        Validity {
+            origin: bgp.shard.rpki.state(IpNet::V6(nlri.prefix), attr),
+            aspa: bgp.shard.rpki.aspa(neighbor, attr),
+        }
     } else {
-        RpkiState::NotFound
+        Validity::default()
     };
     let decision = {
         let peer = peers.get_by_idx(ident).expect("peer must exist");
@@ -10122,7 +10268,7 @@ pub fn route_labelv4_update(
             &lu.nlri,
             attr.clone(),
             0,
-            RpkiState::NotFound,
+            Validity::default(),
         )
     };
 
@@ -10246,7 +10392,7 @@ pub fn route_labelv6_update(
             attr.clone(),
             0,
             0,
-            RpkiState::NotFound,
+            Validity::default(),
         )
     };
 
@@ -14053,6 +14199,8 @@ fn entry_matches_bgpls(
         match_tag,
         // A Link-State object is not validated: its state is NotFound.
         match_rpki,
+        // Nor verified: no `match aspa` clause holds for it.
+        match_aspa,
         // Set actions and bookkeeping: not conditions.
         local_pref: _,
         med: _,
@@ -14111,6 +14259,9 @@ fn entry_matches_bgpls(
     if let Some(want) = match_rpki
         && *want != RpkiState::NotFound
     {
+        return false;
+    }
+    if match_aspa.is_some() {
         return false;
     }
     if let Some(set) = community_set
@@ -17834,7 +17985,7 @@ impl LabeledAfi for LabeledV4 {
             attr,
             weight,
             0,
-            RpkiState::NotFound,
+            Validity::default(),
         )
     }
     fn reach(nhop: IpAddr, label: Label, nlri: Ipv4Nlri) -> MpReachAttr {
@@ -17905,7 +18056,7 @@ impl LabeledAfi for LabeledV6 {
             attr,
             weight,
             0,
-            RpkiState::NotFound,
+            Validity::default(),
         )
     }
     fn reach(nhop: IpAddr, label: Label, nlri: Ipv6Nlri) -> MpReachAttr {
@@ -18455,7 +18606,7 @@ pub fn policy_list_apply(
         bgp_attr,
         weight,
         0,
-        RpkiState::NotFound,
+        Validity::default(),
         local_addr,
     )
 }
@@ -18470,7 +18621,7 @@ pub fn policy_list_apply_net(
     bgp_attr: BgpAttr,
     weight: u32,
     tag: u32,
-    rpki: RpkiState,
+    rpki: Validity,
     local_addr: Ipv4Addr,
 ) -> Option<PolicyDecision> {
     use crate::policy::{PolicyAction, SetNextHop};
@@ -18604,7 +18755,7 @@ fn entry_matches(
     bgp_attr: &BgpAttr,
     weight: u32,
     tag: u32,
-    rpki: RpkiState,
+    rpki: Validity,
 ) -> bool {
     if let Some(want) = entry.match_tag
         && want != tag
@@ -18612,7 +18763,14 @@ fn entry_matches(
         return false;
     }
     if let Some(want) = entry.match_rpki
-        && want != rpki
+        && want != rpki.origin
+    {
+        return false;
+    }
+    // Unverified is not a state the clause can name: an entry with
+    // `match aspa` is not the entry of a route that was not verified.
+    if let Some(want) = entry.match_aspa
+        && want != rpki.aspa
     {
         return false;
     }
@@ -18857,6 +19015,11 @@ fn entry_matches_evpn(
     if let Some(want) = entry.match_rpki
         && want != RpkiState::NotFound
     {
+        return false;
+    }
+    // Nor are their AS_PATHs verified, and no `match aspa` clause holds
+    // for a route that was not.
+    if entry.match_aspa.is_some() {
         return false;
     }
     if let Some(community_set) = &entry.community_set
@@ -28446,7 +28609,7 @@ mod policy_apply_tests {
                 BgpAttr::new(),
                 0,
                 tag_in,
-                RpkiState::NotFound,
+                Validity::default(),
                 std::net::Ipv4Addr::UNSPECIFIED,
             )
         }
@@ -28538,7 +28701,10 @@ mod policy_apply_tests {
                 BgpAttr::new(),
                 0,
                 0,
-                rpki,
+                Validity {
+                    origin: rpki,
+                    ..Validity::default()
+                },
                 std::net::Ipv4Addr::UNSPECIFIED,
             )
             .is_some()
@@ -28597,7 +28763,10 @@ mod policy_apply_tests {
                 BgpAttr::new(),
                 0,
                 7,
-                Valid,
+                Validity {
+                    origin: Valid,
+                    ..Validity::default()
+                },
                 std::net::Ipv4Addr::UNSPECIFIED,
             );
             assert!(tagged.is_some());
@@ -28614,6 +28783,125 @@ mod policy_apply_tests {
             outer.entry(10).action = PolicyAction::Permit;
             assert!(apply(&outer, Valid));
             assert!(!apply(&outer, Invalid));
+        }
+    }
+
+    /// `match aspa`: an entry with the clause is the route's entry only
+    /// when the verification of the route's AS_PATH came to the outcome
+    /// it names. A route that was not verified has none of the three.
+    mod aspa_semantics {
+        use super::*;
+        use crate::policy::{PolicyAction, PolicyList};
+        use crate::rpki::AspaState::{self, Invalid, Unknown, Unverified, Valid};
+        use crate::rpki::RpkiState;
+
+        fn apply_both(list: &PolicyList, origin: RpkiState, aspa: AspaState) -> bool {
+            super::super::policy_list_apply_net(
+                list,
+                IpNet::V4(Ipv4Net::from_str("10.0.0.0/24").unwrap()),
+                BgpAttr::new(),
+                0,
+                0,
+                Validity { origin, aspa },
+                std::net::Ipv4Addr::UNSPECIFIED,
+            )
+            .is_some()
+        }
+
+        fn apply(list: &PolicyList, aspa: AspaState) -> bool {
+            apply_both(list, RpkiState::NotFound, aspa)
+        }
+
+        fn matching(state: AspaState, action: PolicyAction) -> PolicyList {
+            let mut list = PolicyList::default();
+            list.entry(10).match_aspa = Some(state);
+            list.entry(10).action = action;
+            list
+        }
+
+        #[test]
+        fn the_entry_is_the_routes_only_for_the_outcome_it_names() {
+            for want in [Valid, Unknown, Invalid] {
+                let list = matching(want, PolicyAction::Permit);
+                for state in [Valid, Unknown, Invalid, Unverified] {
+                    assert_eq!(
+                        apply(&list, state),
+                        state == want,
+                        "match aspa {want} against a route that is {state}"
+                    );
+                }
+            }
+        }
+
+        /// The policy the feature is for: drop invalid, take the rest —
+        /// the routes of the neighbors that are not verified among it.
+        #[test]
+        fn deny_invalid_then_permit() {
+            let mut list = matching(Invalid, PolicyAction::Deny);
+            list.entry(20).action = PolicyAction::Permit;
+            assert!(!apply(&list, Invalid));
+            assert!(apply(&list, Valid));
+            assert!(apply(&list, Unknown));
+            assert!(apply(&list, Unverified));
+        }
+
+        /// A policy that takes only what was verified and found valid
+        /// takes nothing of a neighbor without a role.
+        #[test]
+        fn permit_valid_alone_takes_no_unverified_route() {
+            let list = matching(Valid, PolicyAction::Permit);
+            assert!(apply(&list, Valid));
+            assert!(!apply(&list, Unverified));
+        }
+
+        /// An entry without the clause does not look at the outcome.
+        #[test]
+        fn an_entry_without_the_clause_takes_every_outcome() {
+            let mut list = PolicyList::default();
+            list.entry(10).action = PolicyAction::Permit;
+            for state in [Valid, Unknown, Invalid, Unverified] {
+                assert!(apply(&list, state));
+            }
+        }
+
+        /// `match rpki` and `match aspa` in one entry both have to
+        /// hold, each against its own state.
+        #[test]
+        fn the_clause_and_match_rpki_both_have_to_hold() {
+            let mut list = matching(Valid, PolicyAction::Permit);
+            list.entry(10).match_rpki = Some(RpkiState::Valid);
+            assert!(apply_both(&list, RpkiState::Valid, Valid));
+            assert!(!apply_both(&list, RpkiState::Valid, Invalid));
+            assert!(!apply_both(&list, RpkiState::Invalid, Valid));
+            assert!(!apply_both(&list, RpkiState::NotFound, Unverified));
+
+            // And neither reads the other's: the two `invalid` are two
+            // facts about the route.
+            let origin_only = {
+                let mut list = PolicyList::default();
+                list.entry(10).match_rpki = Some(RpkiState::Invalid);
+                list.entry(10).action = PolicyAction::Permit;
+                list
+            };
+            assert!(!apply_both(&origin_only, RpkiState::Valid, Invalid));
+            assert!(apply_both(&origin_only, RpkiState::Invalid, Valid));
+            let aspa_only = matching(Invalid, PolicyAction::Permit);
+            assert!(!apply_both(&aspa_only, RpkiState::Invalid, Valid));
+            assert!(apply_both(&aspa_only, RpkiState::Valid, Invalid));
+        }
+
+        /// A called policy is asked about the same route with the same
+        /// outcome.
+        #[test]
+        fn a_called_policy_sees_the_outcome() {
+            let mut outer = PolicyList::default();
+            outer.entry(10).call_name = Some("INNER".to_string());
+            outer.entry(10).call_policy =
+                Some(std::sync::Arc::new(matching(Valid, PolicyAction::Permit)));
+            outer.entry(10).action = PolicyAction::Permit;
+            assert!(apply(&outer, Valid));
+            assert!(!apply(&outer, Invalid));
+            assert!(!apply(&outer, Unverified));
         }
     }
 
@@ -29421,6 +29709,53 @@ mod policy_apply_tests {
                 evpn_apply(&list, &evpn_mac(100), attr_with("1", None, None)).is_some(),
                 matches,
                 "match rpki {state} against an EVPN route"
+            );
+        }
+    }
+
+    /// The AS_PATH of an EVPN route is not verified against the ASPA
+    /// records, and no `match aspa` clause holds for a route that was
+    /// not: an entry that drops invalid routes does not drop the EVPN
+    /// table, and one that takes valid routes takes none of it.
+    #[test]
+    fn match_aspa_on_evpn_never_matches() {
+        use crate::policy::PolicyAction;
+        use crate::rpki::AspaState;
+        for state in [AspaState::Valid, AspaState::Unknown, AspaState::Invalid] {
+            let mut list = PolicyList::default();
+            list.entry(10).match_aspa = Some(state);
+            assert!(
+                evpn_apply(&list, &evpn_mac(100), attr_with("1", None, None)).is_none(),
+                "match aspa {state} against an EVPN route"
+            );
+            list.entry(10).action = PolicyAction::Deny;
+            list.entry(20).action = PolicyAction::Permit;
+            assert!(
+                evpn_apply(&list, &evpn_mac(100), attr_with("1", None, None)).is_some(),
+                "deny on match aspa {state}, then permit, against an EVPN route"
+            );
+        }
+    }
+
+    /// The same for a BGP-LS object.
+    #[test]
+    fn match_aspa_on_bgpls_never_matches() {
+        use crate::policy::PolicyAction;
+        use crate::rpki::AspaState;
+        for state in [AspaState::Valid, AspaState::Unknown, AspaState::Invalid] {
+            let mut list = PolicyList::default();
+            list.entry(10).match_aspa = Some(state);
+            assert!(
+                super::policy_list_apply_bgpls(&list, BgpAttr::new(), 0, Ipv4Addr::UNSPECIFIED)
+                    .is_none(),
+                "match aspa {state} against a BGP-LS object"
+            );
+            list.entry(10).action = PolicyAction::Deny;
+            list.entry(20).action = PolicyAction::Permit;
+            assert!(
+                super::policy_list_apply_bgpls(&list, BgpAttr::new(), 0, Ipv4Addr::UNSPECIFIED)
+                    .is_some(),
+                "deny on match aspa {state}, then permit, against a BGP-LS object"
             );
         }
     }
@@ -32025,7 +32360,7 @@ mod local_as_tests {
                 BgpAttr::default(),
                 0,
                 0,
-                crate::rpki::RpkiState::NotFound,
+                crate::rpki::Validity::default(),
             )
             .is_none(),
             "VPNv4 Output policy (deny) must filter the route",
@@ -32040,7 +32375,7 @@ mod local_as_tests {
                 BgpAttr::default(),
                 0,
                 0,
-                crate::rpki::RpkiState::NotFound,
+                crate::rpki::Validity::default(),
             )
             .is_some(),
             "v4-unicast has no Output policy → permit (no cross-family leak)",

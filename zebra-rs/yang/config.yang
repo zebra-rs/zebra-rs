@@ -6802,6 +6802,29 @@ module config {
                runs; any other route is `not-found`. Nothing but a
                policy acts on the state.";
           }
+          leaf "aspa" {
+            ext:help "Match the outcome of the ASPA verification of the AS_PATH";
+            type enumeration {
+              enum valid;
+              enum unknown;
+              enum invalid;
+            }
+            description
+              "Match what the verification of the route's AS_PATH
+               against the ASPA records of `rpki` came to
+               (draft-ietf-sidrops-aspa-verification): `invalid` when
+               the records say that the path went where it should not
+               have — a provider or a peer where only customers may
+               be — or the path is not one an eBGP neighbor sends,
+               `unknown` when nothing says so and an AS on the path
+               has no record, `valid` when every hop is attested. A
+               received IPv4 or IPv6 unicast route is verified before
+               the neighbor's inbound policy runs, when it came from
+               an eBGP neighbor with an `otc-local-role`. A route that
+               is not verified is none of the three, and no `match
+               aspa` clause holds for it. Nothing but a policy acts on
+               the outcome.";
+          }
           leaf "color" {
             ext:help "Match the BGP Color community";
             type uint32;
