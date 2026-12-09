@@ -1373,3 +1373,6 @@ fn the_scenarios_use_both_shards_of_a_pool() {
 // lab.
 #[path = "aspa_tests.rs"]
 mod aspa;
+
+#[path = "rpki_originated_tests.rs"]
+mod originated;

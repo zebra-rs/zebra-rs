@@ -28,6 +28,14 @@
 //! The rows come from the Adj-RIB-In, which is always kept: no Route
 //! Refresh is sent (RFC 9324).
 //!
+//! A route this router originates itself — a `network`, a redistributed
+//! route — has no AS_PATH, and its origin is the router's own AS (RFC
+//! 8481 section 4). It is given its state where it is put into the
+//! Loc-RIB, which is the only table it is in, and that is where a
+//! change of the VRPs finds it again ([`originated_restated`]): it is
+//! originated again when an outbound policy can tell the difference,
+//! and has its state updated where it lies otherwise.
+//!
 //! This module holds what a shard needs — the view of the database, the
 //! walk of an Adj-RIB-In, the update in place. The main task's half (the
 //! second pass through the receive path) is in `route.rs`, beside the
@@ -46,7 +54,7 @@ use crate::rpki::{AspaNeighbor, AspaState, RpkiDb, RpkiState, Validity};
 
 use super::adj_rib::{AdjRibTable, In};
 use super::peer::Peer;
-use super::route::{BgpRib, LocalRibTable};
+use super::route::{BgpRib, BgpRibType, LocalRibTable};
 use super::shard::msg::ShardUpdateV4;
 use super::shard::{BgpShard, ShardMsg, ShardOut};
 
@@ -224,6 +232,55 @@ pub fn revalidate<P: Covering>(
                     .0
                     .range_mut((Bound::Included(first), Bound::Included(last)))
                 {
+                    look(prefix, rows);
+                }
+            }
+        }
+    }
+    changed
+}
+
+/// Whether this router originated `row` itself: a `network` or a
+/// redistributed route. A route imported from the VPN table has the
+/// same type and is another router's.
+pub fn originated_here(row: &BgpRib) -> bool {
+    row.typ == BgpRibType::Originated && !row.vrf_imported
+}
+
+/// The routes of `table` this router originated whose origin validation
+/// state is no longer what the VRPs say: those to a prefix inside one of
+/// `within`, or all of them for `None`. Each is returned as it has to
+/// be — the stored row, with the state of now — and the table is left
+/// as it is: the caller puts the row back where a policy can tell, and
+/// sets the state in place where none can.
+///
+/// These rows are in no Adj-RIB-In, so [`revalidate`] does not come by
+/// them.
+pub fn originated_restated<P: Covering + Prefix>(
+    view: &RpkiView,
+    table: &LocalRibTable<P>,
+    within: Option<&[P]>,
+) -> Vec<(P, BgpRib)> {
+    let mut changed = Vec::new();
+    let mut look = |prefix: P, rows: &Vec<BgpRib>| {
+        for row in rows.iter().filter(|row| originated_here(row)) {
+            let state = view.state(prefix.net(), &row.attr);
+            if state != row.rpki.origin {
+                let mut row = row.clone();
+                row.rpki.origin = state;
+                changed.push((prefix, row));
+            }
+        }
+    };
+    match within {
+        None => {
+            for (prefix, rows) in table.0.iter() {
+                look(prefix, rows);
+            }
+        }
+        Some(within) => {
+            for q in within {
+                for (prefix, rows) in table.0.children(q) {
                     look(prefix, rows);
                 }
             }
@@ -414,6 +471,13 @@ impl BgpShard {
     /// Loc-RIB row is updated here and main is told so for its replica
     /// ([`ShardOut::RpkiStateV4`]): nothing is selected again and nothing
     /// is advertised.
+    ///
+    /// A route this router originated is in the Loc-RIB alone, and its
+    /// state has one reader, outbound policy. Where `replay_all` says
+    /// one reads it, the route is originated again — the delta an
+    /// origination answers with ([`ShardOut::BestPathV4`]), which main
+    /// reduces into advertisements; otherwise its state is set in place
+    /// as a received route's is.
     pub(super) fn rpki_revalidate_v4(
         &mut self,
         within: Option<&[Ipv4Net]>,
@@ -435,6 +499,18 @@ impl BgpShard {
                     .get(&ident)
                     .is_some_and(|policy| policy.uses_rpki());
             self.restated_v4(ident, changed, replay, &mut outs);
+        }
+        for (prefix, row) in originated_restated(&self.rpki, &self.v4, within) {
+            if replay_all {
+                outs.push(self.originated_delta_v4(prefix, row));
+            } else if set_state(&mut self.v4, &prefix, row.ident, row.remote_id, row.rpki) {
+                outs.push(ShardOut::RpkiStateV4 {
+                    prefix,
+                    ident: row.ident,
+                    id: row.remote_id,
+                    state: row.rpki,
+                });
+            }
         }
         outs
     }
@@ -774,6 +850,85 @@ mod tests {
     /// Make `records` (customer AS, its provider ASes) the configured
     /// ASPA records of `db`, as the RPKI task does at the end of a
     /// commit.
+    /// The walk of the routes this router originated takes those and
+    /// no other: a route imported from the VPN table has the type of an
+    /// originated one and is another router's, and a received one has
+    /// its Adj-RIB-In row to be found by. What it returns is the row
+    /// with the state of now; the table is as it was.
+    #[test]
+    fn the_walk_of_originated_routes_takes_those_alone() {
+        use super::super::route::ORIGINATED_PEER;
+        let own = |id: u32| {
+            let mut rib = BgpRib::new(
+                ORIGINATED_PEER,
+                Ipv4Addr::UNSPECIFIED,
+                BgpRibType::Originated,
+                id,
+                32768,
+                &BgpAttr::new(),
+                None,
+                None,
+                false,
+            );
+            rib.nexthop_reachable = true;
+            rib
+        };
+        let mut table = LocalRibTable::<Ipv4Net>::default();
+        table.update(v4("192.0.2.0/24"), own(0));
+        table.update(v4("192.0.2.0/24"), own(2));
+        table.update(v4("192.0.2.128/25"), own(0));
+        table.update(v4("198.51.100.0/24"), own(0));
+        let mut imported = own(7);
+        imported.vrf_imported = true;
+        table.update(v4("192.0.2.0/24"), imported);
+        // A received route with an empty AS_PATH, as an iBGP neighbor
+        // sends one: the same origin, and not this walk's to look at.
+        let mut received = row(3, 0, "");
+        received.typ = BgpRibType::IBGP;
+        table.update(v4("192.0.2.0/24"), received);
+
+        let (db, view) = view(&[("192.0.2.0/24", 24, 65000), ("198.51.100.0/24", 24, 65009)]);
+        let found = |table: &LocalRibTable<Ipv4Net>, within: Option<&[Ipv4Net]>| {
+            let mut found: Vec<(String, u32, RpkiState)> =
+                originated_restated(&view, table, within)
+                    .into_iter()
+                    .map(|(prefix, row)| {
+                        assert!(originated_here(&row));
+                        (prefix.to_string(), row.remote_id, row.rpki.origin)
+                    })
+                    .collect();
+            found.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+            found
+        };
+        let all = [
+            ("192.0.2.0/24".to_string(), 0, RpkiState::Valid),
+            ("192.0.2.0/24".to_string(), 2, RpkiState::Valid),
+            // Longer than the VRP's max-length.
+            ("192.0.2.128/25".to_string(), 0, RpkiState::Invalid),
+            ("198.51.100.0/24".to_string(), 0, RpkiState::Invalid),
+        ];
+        assert_eq!(found(&table, None), all);
+        assert_eq!(found(&table, Some(&[v4("192.0.2.0/24")])), all[..3]);
+        assert_eq!(found(&table, Some(&[v4("192.0.2.128/25")])), all[2..3]);
+        assert_eq!(found(&table, Some(&[v4("198.51.0.0/16")])), all[3..]);
+        assert_eq!(found(&table, Some(&[v4("203.0.113.0/24")])), []);
+        assert_eq!(found(&table, Some(&[])), []);
+        // Nothing was written.
+        for (_, rows) in table.0.iter() {
+            for row in rows {
+                assert_eq!(row.rpki.origin, RpkiState::NotFound);
+            }
+        }
+
+        // A row that has the state the VRPs give it is not returned.
+        for (prefix, row) in originated_restated(&view, &table, None) {
+            set_state(&mut table, &prefix, row.ident, row.remote_id, row.rpki);
+        }
+        assert_eq!(found(&table, None), []);
+        set(&db, &[]);
+        assert_eq!(found(&table, None).len(), 4);
+    }
+
     fn set_aspas(db: &RpkiDb, records: &[(u32, &[u32])]) {
         let mut table = db.aspa_write();
         let old: Vec<u32> = table.held_by(SOURCE_STATIC).collect();

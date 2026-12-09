@@ -645,6 +645,118 @@ async fn a_route_imported_into_a_vrf_is_not_validated() {
     assert_eq!(state(&red), NotFound);
 }
 
+/// A route the VRF originates itself — a `network`, a redistributed
+/// route — is validated with the VRF's own AS as its origin, and a
+/// change of the VRPs reaches it where it lies: nothing goes to the
+/// RIB, nothing is exported again.
+#[tokio::test]
+async fn a_vrfs_own_route_is_validated_against_the_vrfs_as() {
+    use crate::bgp::route::ORIGINATED_PEER;
+    let mut rpki = Rpki::for_test();
+    let mut red = Vrf::new("red", &mut rpki);
+    vrps(
+        &mut rpki,
+        &[
+            ("192.0.2.0/24", 24, 65000),
+            ("2001:db8:1::/48", 48, 65009),
+            ("10.20.0.0/16", 24, 65000),
+            ("2001:db8:20::/48", 48, 65000),
+        ],
+        &mut [&mut red],
+    );
+    red.vrf.originate_self_network_v4(P4.parse().unwrap());
+    red.vrf.originate_self_network_v6(P6.parse().unwrap());
+    red.vrf.redist_inject_v4(
+        crate::rib::RibType::Static,
+        "10.20.1.0/24".parse().unwrap(),
+        10,
+    );
+    red.vrf.redist_inject_v6(
+        crate::rib::RibType::Static,
+        "2001:db8:20:1::/64".parse().unwrap(),
+        10,
+    );
+    red.vrf
+        .originate_self_network_v4("203.0.113.0/24".parse().unwrap());
+    let own = ORIGINATED_PEER;
+    assert_eq!(red.state(P4, own), Some(Valid));
+    assert_eq!(red.state(P6, own), Some(Invalid));
+    assert_eq!(red.state("10.20.1.0/24", own), Some(Valid));
+    // Longer than the VRP lets its AS announce.
+    assert_eq!(red.state("2001:db8:20:1::/64", own), Some(Invalid));
+    assert_eq!(red.state("203.0.113.0/24", own), Some(NotFound));
+    assert!(red.exported(P4) && red.exported(P6));
+    let (exports, row) = (red.export_msgs, red.row(P4, own).unwrap());
+    while red.rib.try_recv().is_ok() {}
+
+    vrps(
+        &mut rpki,
+        &[("192.0.2.0/24", 24, 65009), ("2001:db8:1::/48", 48, 65000)],
+        &mut [&mut red],
+    );
+    assert_eq!(red.state(P4, own), Some(Invalid));
+    assert_eq!(red.state(P6, own), Some(Valid));
+    assert_eq!(red.state("10.20.1.0/24", own), Some(NotFound));
+    assert_eq!(red.state("2001:db8:20:1::/64", own), Some(NotFound));
+    let now = red.row(P4, own).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&now.attr, &row.attr));
+    assert_eq!(now.local_id, row.local_id);
+    assert!(now.best_path);
+    assert!(red.rib.try_recv().is_err(), "nothing was sent to the RIB");
+    assert!(red.exported(P4) && red.exported(P6));
+    assert_eq!(red.export_msgs, exports, "nothing was exported again");
+}
+
+/// An outbound policy of a VRF neighbor reads the state of a route the
+/// VRF originates, and follows it: withdrawn when the VRPs make the
+/// route invalid, advertised again when they no longer do.
+#[tokio::test]
+async fn a_vrf_neighbors_outbound_policy_follows_the_state_of_the_vrfs_own_route() {
+    use crate::bgp::route::ORIGINATED_PEER;
+    let mut rpki = Rpki::for_test();
+    let mut red = Vrf::new("red", &mut rpki);
+    let strict = red.peer("10.0.0.4", 65004, |peer| {
+        bind(peer, V4U, InOut::Output, deny(Invalid));
+    });
+    let open = red.peer("10.0.0.5", 65005, |_| {});
+    // Two networks. (A route redistributed into a VRF is not sent to a
+    // neighbor that is up already, with or without `rpki`.)
+    red.vrf.originate_self_network_v4(P4.parse().unwrap());
+    red.vrf
+        .originate_self_network_v4("198.51.100.0/24".parse().unwrap());
+    for prefix in [P4, "198.51.100.0/24"] {
+        assert!(red.advertised(prefix, strict), "{prefix}");
+        assert!(red.advertised(prefix, open), "{prefix}");
+    }
+
+    vrps(
+        &mut rpki,
+        &[("192.0.2.0/24", 24, 65009), ("198.51.100.0/24", 24, 65009)],
+        &mut [&mut red],
+    );
+    for prefix in [P4, "198.51.100.0/24"] {
+        assert_eq!(
+            red.state(prefix, ORIGINATED_PEER),
+            Some(Invalid),
+            "{prefix}"
+        );
+        assert!(!red.advertised(prefix, strict), "{prefix} is withdrawn");
+        assert!(red.advertised(prefix, open), "{prefix}");
+        assert!(red.exported(prefix), "{prefix} stays exported");
+    }
+
+    vrps(&mut rpki, &[], &mut [&mut red]);
+    for prefix in [P4, "198.51.100.0/24"] {
+        assert_eq!(
+            red.state(prefix, ORIGINATED_PEER),
+            Some(NotFound),
+            "{prefix}"
+        );
+        assert!(red.advertised(prefix, strict), "{prefix} is advertised");
+        assert!(red.exported(prefix), "{prefix}");
+    }
+}
+
 /// The answer of a VRF's running task to a show command, given as the
 /// manager hands it on: `vrf <name>` taken out, each word with its kind
 /// (0 a node, 2 a list, 3 a list's key, 4 a leaf).

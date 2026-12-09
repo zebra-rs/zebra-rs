@@ -8444,8 +8444,10 @@ impl Bgp {
         // else is a best-path delta for the reduce below.
         let mut deltas = Vec::with_capacity(result.out.len());
         let mut multipath = Vec::new();
-        // A re-validation's answers: one result answers one message, and
-        // a shard answers a `RpkiRevalidateV4` with these alone.
+        // A re-validation's answers: one result answers one message. A
+        // shard answers a `RpkiRevalidateV4` with these, and with a
+        // best-path delta for each route this router originates that
+        // has to be advertised again, which goes with the other deltas.
         let mut rpki = Vec::new();
         // Handled after the deltas, which a teardown must not overtake.
         let mut barrier_answers = Vec::new();
