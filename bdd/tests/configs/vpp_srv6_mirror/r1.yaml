@@ -1,0 +1,47 @@
+# r1: the router of the host h1, which sends the packets a router
+# repairing a path to a PE which is down would send: to the Mirror SID of
+# r2, with a packet to a SID of that PE in them.
+system:
+  cradle:
+    enabled: true
+    grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_srv6_mirror_r1/cradle.sock
+interface:
+- if-name: loop0
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: e0
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: e2
+  ipv6:
+    address: 2001:db8:1::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    flavor:
+    - psp
+    - usp
+    - usd
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: loop0
+      ipv6:
+        enabled: true
+    - if-name: e0
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv6:
+        enabled: true
+    - if-name: e2
+      circuit-type: level-2-only
+      passive: true
+      ipv6:
+        enabled: true
