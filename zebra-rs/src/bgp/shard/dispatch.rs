@@ -710,7 +710,19 @@ impl BgpShard {
             false,
         );
         rib.nexthop_reachable = true;
+        // The origin of a route without an AS_PATH is this router's own
+        // AS (RFC 8481 section 4).
+        rib.rpki.origin = self.rpki.state(ipnet::IpNet::V4(prefix), &attr);
         rib.attr = self.intern(attr);
+        vec![self.originated_delta_v4(prefix, rib)]
+    }
+
+    /// Put `rib`, a route this router originates, into the Loc-RIB —
+    /// in the place of the row it had there, if any — and answer with
+    /// the best-path delta. Also the way a route goes whose origin
+    /// validation state changed while an outbound policy reads it
+    /// (`rpki_revalidate_v4`): originated again, with its new state.
+    pub(in crate::bgp) fn originated_delta_v4(&mut self, prefix: Ipv4Net, rib: BgpRib) -> ShardOut {
         let mut added = rib.clone();
         let (replaced, selected, next_id) = self.update(None, prefix, rib);
         added.local_id = next_id;
@@ -719,16 +731,16 @@ impl BgpShard {
         } else {
             self.candidate_nexthops_v4(None, prefix)
         };
-        vec![ShardOut::BestPathV4 {
-            ident: orig,
+        ShardOut::BestPathV4 {
+            ident: super::super::route::ORIGINATED_PEER,
             rd: None,
-            prefix: nlri,
+            prefix: Ipv4Nlri { id: 0, prefix },
             selected,
             replaced,
             added: Some(added),
             survivor_nexthops,
             nexthop_flipped: Vec::new(),
-        }]
+        }
     }
 
     /// Build a [`ShardOut::BestPathV4`] after removing a prefix from

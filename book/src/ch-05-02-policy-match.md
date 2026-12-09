@@ -402,11 +402,13 @@ policy RPKI-IN {
 }
 ```
 
-Only IPv4 and IPv6 unicast routes received from a BGP neighbor are
-validated. Every other route BGP has is `not-found`: a route of another
-address family, a route the router originates, and what a table-map or a
-policy on redistribution into BGP is given. `match rpki not-found`
-therefore holds for them and the other two never do. Without `rpki` in
+IPv4 and IPv6 unicast routes are validated: those received from a BGP
+neighbor, and those the router originates itself (`network`,
+redistribution), whose origin is the router's own AS. Every other route
+BGP has is `not-found`: a route of another address family, a route a VRF
+imports, and what a table-map or a policy on redistribution into BGP is
+given — that policy is run before the route is in BGP's table and has
+its state. `match rpki not-found` therefore holds for them and the other two never do. Without `rpki` in
 the configuration every route is `not-found`.
 
 A route OSPF redistributes has no validation state at all. In a policy
@@ -416,10 +418,12 @@ meet.
 
 In an inbound policy the state is the one computed for the route as it
 was received, before the policy changes anything. In an outbound policy
-it is the state the route was given on receipt.
+it is the state the route has in the BGP table: the one it was given on
+receipt, or, for a route the router originates, when it was originated.
 
-When VRPs change, the routes they cover are run through the inbound
-policy again, so an entry with `match rpki` follows the state without a
+When VRPs change, the received routes they cover are run through the
+inbound policy again, and the originated ones through the outbound
+policies, so an entry with `match rpki` follows the state without a
 `clear` and without a Route Refresh.
 
 ### `match aspa`

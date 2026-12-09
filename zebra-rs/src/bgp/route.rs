@@ -9266,7 +9266,9 @@ pub(super) fn rpki_out_policy_in_use(peers: &PeerMap, afi_safi: AfiSafi, what: R
 /// IPv4 and IPv6 unicast routes they cover up to date, from the
 /// Adj-RIB-In of the instance `bgp` is the view of — the default one,
 /// or a VRF's. No Route Refresh is sent (RFC 9324): every received
-/// route is kept, whatever `soft-reconfiguration inbound` says.
+/// route is kept, whatever `soft-reconfiguration inbound` says. The
+/// routes the instance originates itself are looked at in the same
+/// step, where they are: in the Loc-RIB.
 ///
 /// The whole walk runs in one step. A change that covers the full
 /// table costs what a change of every neighbor's inbound policy
@@ -9317,6 +9319,38 @@ pub(super) fn route_rpki_changed(
     // IPv6 unicast: main's, at every shard count.
     if v6.as_ref().is_none_or(|within| !within.is_empty()) {
         route_rpki_revalidate_v6(bgp, peers, v6.as_deref());
+        route_rpki_originated_v6(bgp, peers, v6.as_deref());
+    }
+}
+
+/// The IPv6 unicast routes this instance originates, after a change of
+/// VRPs: those to a prefix inside one of `within` (all for `None`)
+/// whose state is no longer what the VRPs say. The only reader of that
+/// state is outbound policy. Where one of the family has a `match
+/// rpki`, the route is put into the Loc-RIB again with its new state,
+/// and advertised to, or withdrawn from, each neighbor by its policy.
+/// Nothing of it changed that the FIB or a VRF's export reads.
+/// Otherwise the state is set where the row lies.
+fn route_rpki_originated_v6(bgp: &mut BgpTop, peers: &mut PeerMap, within: Option<&[Ipv6Net]>) {
+    let changed = super::rpki::originated_restated(&bgp.shard.rpki, &bgp.shard.v6, within);
+    if changed.is_empty() {
+        return;
+    }
+    let again = rpki_out_policy_in_use(
+        peers,
+        AfiSafi::new(Afi::Ip6, Safi::Unicast),
+        Restated::Origin,
+    );
+    for (prefix, row) in changed {
+        if again {
+            let (_replaced, selected, _id) = bgp.shard.update_v6(prefix, row);
+            if !selected.is_empty() {
+                route_advertise_to_peers_v6(prefix, &selected, bgp, peers);
+            }
+        } else {
+            bgp.shard
+                .set_rpki_v6(prefix, row.ident, row.remote_id, row.rpki);
+        }
     }
 }
 
@@ -9395,6 +9429,12 @@ fn route_aspa_changed(
 /// neighbor has sent the prefix again in the meantime
 /// ([`ShardMsg::RpkiReplayV4`]), and the delta comes back through
 /// `process_shard_result` like any other.
+///
+/// A route this instance originates, whose state changed while an
+/// outbound policy reads it, is answered with the delta of an
+/// origination ([`ShardOut::BestPathV4`]). Without a pool it is
+/// reduced here; with one it never comes here: `process_shard_result`
+/// takes it with the other deltas.
 pub(super) fn route_rpki_apply_v4(
     bgp: &mut BgpTop,
     peers: &mut PeerMap,
@@ -9469,6 +9509,11 @@ pub(super) fn route_rpki_apply_v4(
                             }
                         }
                     }
+                }
+            }
+            delta @ ShardOut::BestPathV4 { .. } => {
+                if let Some(job) = reduce_bestpath_v4_nht_fib(bgp, delta) {
+                    jobs.push(job);
                 }
             }
             _ => {}
@@ -20844,6 +20889,9 @@ impl Bgp {
             None,
             false,
         );
+        // The origin of a route without an AS_PATH is this router's own
+        // AS (RFC 8481 section 4).
+        rib.rpki.origin = self.shard.rpki.state(IpNet::V4(prefix), &attr);
         let (_replaced, selected, next_id) = self.shard.update(None, prefix, rib.clone());
         rib.local_id = next_id;
 
@@ -20965,7 +21013,7 @@ impl Bgp {
         if let Some(exp) = &self.srv6_ipv6_export {
             attr.prefix_sid = Some(exp.prefix_sid.clone());
         }
-        let rib = BgpRib::new(
+        let mut rib = BgpRib::new(
             ORIGINATED_PEER,
             Ipv4Addr::UNSPECIFIED,
             BgpRibType::Originated,
@@ -20976,6 +21024,7 @@ impl Bgp {
             None,
             false,
         );
+        rib.rpki.origin = self.shard.rpki.state(IpNet::V6(prefix), &attr);
         let (_replaced, selected, _next_id) = self.shard.update_v6(prefix, rib);
 
         let mut bgp_ref = BgpTop {
@@ -21301,6 +21350,7 @@ impl Bgp {
             None,
             false,
         );
+        rib.rpki.origin = self.shard.rpki.state(IpNet::V4(prefix), &attr);
         let (_replaced, selected, next_id) = self.shard.update(None, prefix, rib.clone());
         rib.local_id = next_id;
 
@@ -21440,6 +21490,7 @@ impl Bgp {
             None,
             false,
         );
+        rib.rpki.origin = self.shard.rpki.state(IpNet::V6(prefix), &attr);
         let (_replaced, selected, next_id) = self.shard.update_v6(prefix, rib.clone());
         rib.local_id = next_id;
 

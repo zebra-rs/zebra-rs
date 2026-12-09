@@ -3416,7 +3416,7 @@ impl BgpVrf {
         attr.nexthop = Some(BgpNexthop::Ipv4(self.router_id));
         let interned = self.shard.intern(attr);
 
-        let rib = self.self_originated_rib(interned);
+        let rib = self.self_originated_rib(ipnet::IpNet::V4(prefix), interned);
         let (_, selected, _) = self.shard.update(None, prefix, rib);
         // The new row is our own, so there is now something to export:
         // the winner, or our best own row if an import outranks it.
@@ -3475,7 +3475,7 @@ impl BgpVrf {
         attr.nexthop = Some(BgpNexthop::Ipv6(std::net::Ipv6Addr::UNSPECIFIED));
         let interned = self.shard.intern(attr);
 
-        let rib = self.self_originated_rib(interned);
+        let rib = self.self_originated_rib(ipnet::IpNet::V6(prefix), interned);
         let (_, selected, _) = self.shard.update_v6(prefix, rib);
         let exporter = self.exporter();
         vrf_export_best_v6(
@@ -3646,7 +3646,7 @@ impl BgpVrf {
         attr.med = Some(Med::new(metric));
         let interned = self.shard.intern(attr);
 
-        let rib = self.redist_originated_rib(interned, rtype);
+        let rib = self.redist_originated_rib(ipnet::IpNet::V4(prefix), interned, rtype);
         let (_, selected, _) = self.shard.update(None, prefix, rib);
         let exporter = self.exporter();
         vrf_export_best_v4(
@@ -3692,7 +3692,7 @@ impl BgpVrf {
         attr.med = Some(Med::new(metric));
         let interned = self.shard.intern(attr);
 
-        let rib = self.redist_originated_rib(interned, rtype);
+        let rib = self.redist_originated_rib(ipnet::IpNet::V6(prefix), interned, rtype);
         let (_, selected, _) = self.shard.update_v6(prefix, rib);
         let exporter = self.exporter();
         vrf_export_best_v6(
@@ -3727,10 +3727,11 @@ impl BgpVrf {
     /// id 0 — coexist for the same prefix without overwriting.
     fn redist_originated_rib(
         &self,
+        prefix: ipnet::IpNet,
         attr: std::sync::Arc<bgp_packet::BgpAttr>,
         rtype: crate::rib::RibType,
     ) -> super::super::route::BgpRib {
-        let mut rib = self.self_originated_rib(attr);
+        let mut rib = self.self_originated_rib(prefix, attr);
         rib.ident = ORIGINATED_PEER;
         rib.remote_id = redist_remote_id(rtype);
         rib
@@ -3746,15 +3747,22 @@ impl BgpVrf {
         }
     }
 
-    /// A self-originated `BgpRib` (ident 0 / remote 0) carrying the
-    /// interned `attr`. Identical shape for v4 and v6 — only the
-    /// shard table the caller inserts into differs.
+    /// A self-originated `BgpRib` (ident 0 / remote 0) to `prefix`,
+    /// carrying the interned `attr`. Identical shape for v4 and v6 —
+    /// only the shard table the caller inserts into differs.
     fn self_originated_rib(
         &self,
+        prefix: ipnet::IpNet,
         attr: std::sync::Arc<bgp_packet::BgpAttr>,
     ) -> super::super::route::BgpRib {
         super::super::route::BgpRib {
-            rpki: crate::rpki::Validity::default(),
+            // The origin of a route without an AS_PATH is this VRF's
+            // own AS (RFC 8481 section 4). Its AS_PATH is not verified:
+            // no neighbor sent it.
+            rpki: crate::rpki::Validity {
+                origin: self.shard.rpki.state(prefix, &attr),
+                ..Default::default()
+            },
             evpn_label2: None,
             evpn_gw_ip: None,
             remote_id: 0,
