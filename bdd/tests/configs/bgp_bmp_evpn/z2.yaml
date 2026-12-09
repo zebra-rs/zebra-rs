@@ -1,0 +1,53 @@
+# z2 is the other EVPN PE: a VXLAN (VNI 10) whose Inclusive Multicast
+# route and whose stations it originates, and a VRF, vrf-blue, whose
+# network it originates as an IP Prefix route (type 5) under the VRF's
+# distinguisher. 10.2.1.0/24 goes to z1 a second time as a plain unicast
+# route.
+#
+# The bridge br10 and its access port host0 are made by the feature; a
+# station behind host0 is a MAC/IP route z2 originates.
+vrf:
+- name: vrf-blue
+  ipv4:
+    route-target:
+      import:
+      - 65001:200
+      export:
+      - 65001:200
+vxlan:
+- name: vxlan10
+  vni: 10
+  local-address: 192.168.50.2
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.50.2
+    # Routes go out a second after they change, not five.
+    timer:
+      adv-interval:
+        ibgp: 1
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.2.1.0/24
+    - name: evpn
+      advertise-all-vni: true
+    neighbor:
+    - remote-address: 192.168.50.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: evpn
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    vrf:
+    - name: vrf-blue
+      rd: 65001:22
+      evpn:
+        advertise-ipv4: true
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.2.1.0/24

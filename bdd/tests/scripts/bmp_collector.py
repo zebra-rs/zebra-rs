@@ -89,6 +89,38 @@ next hop of a VPN route has a distinguisher of its own in front, which is
 zero (RFC 4364 §4.3.2): the station writes the address, and does not read
 a message in which that distinguisher is anything else.
 
+EVPN (AFI 25, SAFI 70, RFC 7432): a message about an EVPN route has
+`family=evpn`, and each route is written behind its route distinguisher
+as `show bgp evpn` writes its key, `[<rd>]<key>`:
+
+  [1]:[<esi>]:[<tag>]                          Ethernet Auto-Discovery
+  [2]:[<tag>]:[48]:[<mac>]                     MAC/IP, with no IP address
+  [2]:[<tag>]:[48]:[<mac>]:[<bits>]:[<ip>]     MAC/IP
+  [3]:[<tag>]:[<bits>]:[<router>]              Inclusive Multicast
+  [4]:[<esi>]:[<bits>]:[<router>]              Ethernet Segment
+  [5]:[<tag>]:[<length>]:[<prefix>]            IP Prefix
+  [6]:[<tag>]:[<bits>]:[<source>]:[<bits>]:[<group>]:[<bits>]:[<router>]
+                                               Selective Multicast
+
+(`[0]:[*]` is the source of a route for every source.) A route of another
+type is `[<type>]:<hex>`, behind the first eight octets of it as its
+distinguisher. What an announced route says beside its key follows the
+list of routes, each word a list in the order of the routes with `none`
+where a route has no such field: `label` (types 1, 2 and 5: the three
+octets as one number, which is the VNI where the overlay is VXLAN),
+`label2` (type 2, when it has one), `esi` (types 2 and 5, when it is not
+zero), `gw` (type 5, when it is not the unspecified address) and `flags`
+(type 6, when not zero):
+
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=zero view=pre
+      family=evpn announce=[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02]
+      label=10 as_path=empty next_hop=192.168.50.2
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=set view=pre
+      family=evpn withdraw=[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02]
+
+A withdrawn route is named by its key, and the label field of one that
+has it is zero: another value is written, as `withdraw_label=<hex>`.
+
 Path identifiers: the UPDATEs of a neighbor are read as that session's
 OPENs say, the two the Peer Up carried. A family has path identifiers
 (RFC 7911) when the neighbor's OPEN offers to send them and the router's
@@ -122,8 +154,12 @@ of the RIB with `/label` after it (`192.168.50.2/pre/label`,
 may be a unicast and a labeled route, and they are two. So are its VPN
 routes, in the table with `/vpn` after the name of the RIB
 (`192.168.50.2/pre/vpn`, `loc_rib/vpn`), sorted by distinguisher and then
-by prefix: the same prefix under two distinguishers is two routes. The
-tables of a connection that closed stay in the file.
+by prefix: the same prefix under two distinguishers is two routes. Its
+EVPN routes are in the table with `/evpn` after the name of the RIB
+(`192.168.50.2/pre/evpn`, `loc_rib/evpn`), sorted by distinguisher, then
+by route type, then by the octets of the key; each route has there what
+it says beside its key, as its announcement had it. The tables of a
+connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
 says what the table holds, no more and no less.
 
@@ -408,6 +444,163 @@ def nlri(data, version, what, add_path=False, labeled=False, vpn=False):
     return out, labels
 
 
+class EvpnKey:
+    """What tells an EVPN route from the others (RFC 7432 §7): its route
+    distinguisher, its route type, and the fields of that type that are
+    its key (`octets`). Written `[<rd>]<key>`, the key as the router
+    shows it; it stands where the prefix of a route of another family
+    does."""
+
+    def __init__(self, rd, kind, octets, text):
+        self.rd, self.kind, self.octets, self.text = bytes(rd), kind, bytes(octets), text
+
+    def __eq__(self, other):
+        return isinstance(other, EvpnKey) and self.order() == other.order()
+
+    def __hash__(self):
+        return hash(self.order())
+
+    def __str__(self):
+        return f"[{rd_text(self.rd)}]{self.text}"
+
+    def order(self):
+        return (self.rd, self.kind, self.octets)
+
+
+def evpn_address(data, what):
+    """An address behind its length in bits, which is 0 for none, 32 or
+    128: the octets of both, the address or None, and what follows."""
+    need(data, 1, what)
+    bits = data[0]
+    if bits not in (0, 32, 128):
+        raise Malformed(f"address_of_{bits}_bits_in_{what}")
+    end = 1 + bits // 8
+    need(data, end, what)
+    address = ipaddress.ip_address(data[1:end]) if bits else None
+    return data[:end], address, data[end:]
+
+
+def evpn_label(octets):
+    """The three octets of a label field as one number."""
+    return int.from_bytes(octets, "big")
+
+
+def evpn_route(kind, value, what):
+    """One EVPN route (RFC 7432 §7, RFC 9136 §3.1, RFC 9251 §9.1): its
+    EvpnKey, and what it says beside the key, by name."""
+    # The least a route of each type is: what is in front of its first
+    # field of no fixed length, or all of it.
+    need(value, {1: 25, 2: 33, 3: 13, 4: 19, 5: 34, 6: 13}.get(kind, 8), what)
+    rd, rest = value[:8], value[8:]
+    extra = {}
+    hexes = lambda octets: ":".join(f"{o:02x}" for o in octets)
+    if kind == 1:  # Ethernet Auto-Discovery
+        if len(value) != 25:
+            raise Malformed(f"evpn_type_1_of_{len(value)}_octets")
+        esi, tag = rest[:10], rest[10:14]
+        extra["label"] = evpn_label(rest[14:17])
+        text = f"[1]:[{hexes(esi)}]:[{int.from_bytes(tag, 'big')}]"
+        return EvpnKey(rd, kind, esi + tag, text), extra
+    if kind == 2:  # MAC/IP Advertisement
+        esi, tag, mac_bits, mac = rest[:10], rest[10:14], rest[14], rest[15:21]
+        if mac_bits != 48:
+            raise Malformed(f"mac_address_of_{mac_bits}_bits")
+        raw, address, rest = evpn_address(rest[21:], what)
+        if len(rest) not in (3, 6):
+            raise Malformed(f"evpn_type_2_with_{len(rest)}_octets_of_labels")
+        extra["label"] = evpn_label(rest[:3])
+        if len(rest) == 6:
+            extra["label2"] = evpn_label(rest[3:])
+        if any(esi):
+            extra["esi"] = hexes(esi)
+        text = f"[2]:[{int.from_bytes(tag, 'big')}]:[48]:[{hexes(mac)}]"
+        if address is not None:
+            text += f":[{raw[0]}]:[{address}]"
+        return EvpnKey(rd, kind, tag + mac + raw, text), extra
+    if kind == 3:  # Inclusive Multicast Ethernet Tag
+        tag = rest[:4]
+        raw, address, rest = evpn_address(rest[4:], what)
+        if address is None or rest:
+            raise Malformed("evpn_type_3_originator")
+        text = f"[3]:[{int.from_bytes(tag, 'big')}]:[{raw[0]}]:[{address}]"
+        return EvpnKey(rd, kind, tag + raw, text), extra
+    if kind == 4:  # Ethernet Segment
+        esi = rest[:10]
+        raw, address, rest = evpn_address(rest[10:], what)
+        if address is None or rest:
+            raise Malformed("evpn_type_4_originator")
+        text = f"[4]:[{hexes(esi)}]:[{raw[0]}]:[{address}]"
+        return EvpnKey(rd, kind, esi + raw, text), extra
+    if kind == 5:  # IP Prefix: both addresses are of one family
+        if len(value) not in (34, 58):
+            raise Malformed(f"evpn_type_5_of_{len(value)}_octets")
+        size = 4 if len(value) == 34 else 16
+        esi, tag, bits = rest[:10], rest[10:14], rest[14]
+        if bits > size * 8:
+            raise Malformed(f"evpn_type_5_prefix_of_{bits}_bits")
+        prefix = ipaddress.ip_network((rest[15 : 15 + size], bits), strict=False)
+        gateway = ipaddress.ip_address(rest[15 + size : 15 + 2 * size])
+        extra["label"] = evpn_label(rest[15 + 2 * size :])
+        if not gateway.is_unspecified:
+            extra["gw"] = gateway
+        if any(esi):
+            extra["esi"] = hexes(esi)
+        text = f"[5]:[{int.from_bytes(tag, 'big')}]:[{bits}]:[{prefix.network_address}]"
+        return EvpnKey(rd, kind, tag + rest[14 : 15 + size], text), extra
+    if kind == 6:  # Selective Multicast Ethernet Tag
+        tag = rest[:4]
+        source_raw, source, rest = evpn_address(rest[4:], what)
+        group_raw, group, rest = evpn_address(rest, what)
+        router_raw, router, rest = evpn_address(rest, what)
+        if group is None or router is None or len(rest) != 1:
+            raise Malformed("evpn_type_6_fields")
+        if rest[0]:
+            extra["flags"] = rest[0]
+        text = (
+            f"[6]:[{int.from_bytes(tag, 'big')}]:[{source_raw[0]}]:"
+            f"[{'*' if source is None else source}]:[{group_raw[0]}]:[{group}]:"
+            f"[{router_raw[0]}]:[{router}]"
+        )
+        return EvpnKey(rd, kind, tag + source_raw + group_raw + router_raw, text), extra
+    return EvpnKey(rd, kind, rest, f"[{kind}]:{rest.hex()}"), extra
+
+
+def evpn_nlri(data, what, add_path=False):
+    """The routes of an EVPN NLRI field, each (EvpnKey, path identifier),
+    and for each what it says beside its key: a route type, a length,
+    and that many octets (RFC 7432 §7), behind four octets of path
+    identifier with `add_path`."""
+    out, extras = [], []
+    while data:
+        path_id = None
+        if add_path:
+            need(data, 4, what)
+            (path_id,) = struct.unpack("!I", data[:4])
+            data = data[4:]
+        need(data, 2, what)
+        kind, length = data[0], data[1]
+        need(data, 2 + length, what)
+        key, extra = evpn_route(kind, data[2 : 2 + length], f"evpn_type_{kind}_of_{what}")
+        out.append((key, path_id))
+        extras.append(extra)
+        data = data[2 + length :]
+    return out, extras
+
+
+# What an EVPN route may say beside its key, in the order it is written.
+EVPN_WORDS = ("label", "label2", "esi", "gw", "flags")
+
+
+def evpn_words(extras):
+    """`<name>=<values>` for each field some route of `extras` has: the
+    value of each route, `none` for one that has no such field."""
+    return [
+        f"{name}=" + ",".join(str(extra.get(name, "none")) for extra in extras)
+        for name in EVPN_WORDS
+        if any(name in extra for extra in extras)
+    ]
+
+
 # The families the station reads, by AFI and SAFI: the name an End-of-RIB
 # goes by, which is the family's name in the router's configuration.
 FAMILIES = {
@@ -417,7 +610,9 @@ FAMILIES = {
     (2, 4): "label-v6",
     (1, 128): "vpnv4",
     (2, 128): "vpnv6",
+    (25, 70): "evpn",
 }
+EVPN_FAMILY = (25, 70)
 # The SAFIs whose routes have a label (RFC 8277), and the one whose routes
 # have a route distinguisher too.
 LABELED_SAFIS = (4, 128)
@@ -439,7 +634,9 @@ def update_fields(pdu, add_path=frozenset()):
     `withdrawn`, `as_path`, `next_hop`, `eor`, the `family` of its routes
     (None for an End-of-RIB), the `labels` of the announced routes of a
     labeled family, and the label fields of the withdrawn ones that are
-    not what RFC 8277 has there (`odd_labels`)."""
+    not what RFC 8277 has there (`odd_labels`). For EVPN, `details` has
+    what each announced route says beside its key, and `odd_labels` the
+    label fields of the withdrawn ones that are not zero."""
     if pdu[18] != 2:
         raise Malformed(f"route_monitoring_pdu_is_type_{pdu[18]}")
     body = pdu[BGP_HEADER:]
@@ -453,7 +650,7 @@ def update_fields(pdu, add_path=frozenset()):
     attrs = body[4 + wlen : 4 + wlen + alen]
     announced, _ = nlri(body[4 + wlen + alen :], 4, "nlri", v4_ids)
     as_path, next_hop, eor = None, None, None
-    labels, odd_labels = [], []
+    labels, odd_labels, details = [], [], []
     # The families the UPDATE has routes of.
     families = {(1, 1)} if withdrawn or announced else set()
     if wlen == 0 and alen == 0 and not announced:
@@ -510,6 +707,12 @@ def update_fields(pdu, add_path=frozenset()):
             else:
                 raise Malformed(f"mp_reach_next_hop_of_{nh_len}_octets")
             ids = (afi, safi) in add_path
+            if (afi, safi) == EVPN_FAMILY:
+                routes, said = evpn_nlri(value[4 + nh_len + 1 :], "mp_reach", ids)
+                announced += routes
+                details += said
+                families.add((afi, safi))
+                continue
             version = 4 if afi == 1 else 6
             routes, bound = nlri(
                 value[4 + nh_len + 1 :],
@@ -528,15 +731,19 @@ def update_fields(pdu, add_path=frozenset()):
             if (afi, safi) not in FAMILIES:
                 raise Malformed(f"mp_unreach_of_{afi}/{safi}")
             ids = (afi, safi) in add_path
-            gone, unbound = nlri(
-                value[3:],
-                4 if afi == 1 else 6,
-                "mp_unreach",
-                ids,
-                safi in LABELED_SAFIS,
-                safi == VPN_SAFI,
-            )
-            odd_labels += [raw.hex() for raw in unbound if raw != WITHDRAWN_LABEL]
+            if (afi, safi) == EVPN_FAMILY:
+                gone, said = evpn_nlri(value[3:], "mp_unreach", ids)
+                odd_labels += [f"{extra['label']:06x}" for extra in said if extra.get("label")]
+            else:
+                gone, unbound = nlri(
+                    value[3:],
+                    4 if afi == 1 else 6,
+                    "mp_unreach",
+                    ids,
+                    safi in LABELED_SAFIS,
+                    safi == VPN_SAFI,
+                )
+                odd_labels += [raw.hex() for raw in unbound if raw != WITHDRAWN_LABEL]
             if gone:
                 withdrawn += gone
                 families.add((afi, safi))
@@ -553,13 +760,17 @@ def update_fields(pdu, add_path=frozenset()):
         "family": families.pop() if families else None,
         "labels": labels,
         "odd_labels": odd_labels,
+        "details": details,
     }
 
 
 def route_key(route):
     """Where a route stands in its table: by distinguisher when it has
-    one, then by prefix, then by path identifier."""
+    one, then by prefix — an EVPN route by its type and the octets of
+    its key — then by path identifier."""
     prefix, path_id = route
+    if isinstance(prefix, EvpnKey):
+        return prefix.order() + (path_id or 0,)
     rd, network = (prefix.rd, prefix.network) if isinstance(prefix, VpnPrefix) else (b"", prefix)
     return (rd, network.version, int(network.network_address), network.prefixlen, path_id or 0)
 
@@ -640,17 +851,24 @@ def table_of(body):
 # routes, and in that of its VPN routes.
 LABELED = "/label"
 VPN = "/vpn"
+EVPN = "/evpn"
 # The table a family's routes are in, by SAFI: unicast in the RIB's own.
-TABLE_OF_SAFI = {4: LABELED, 128: VPN}
-TABLE_OF_EOR = {"label-v4": LABELED, "label-v6": LABELED, "vpnv4": VPN, "vpnv6": VPN}
+TABLE_OF_SAFI = {4: LABELED, 128: VPN, 70: EVPN}
+TABLE_OF_EOR = {
+    "label-v4": LABELED,
+    "label-v6": LABELED,
+    "vpnv4": VPN,
+    "vpnv6": VPN,
+    "evpn": EVPN,
+}
 
 
 def tables_of(peer):
     """The names of every table the station may hold of `peer`: its
-    Loc-RIB or its two RIBs, each with the table of its labeled routes
-    and that of its VPN routes."""
+    Loc-RIB or its two RIBs, each with the table of its labeled routes,
+    that of its VPN routes and that of its EVPN routes."""
     ribs = [peer] if is_loc_rib(peer) else [f"{peer}/pre", f"{peer}/post"]
-    return ribs + [rib + LABELED for rib in ribs] + [rib + VPN for rib in ribs]
+    return ribs + [rib + other for other in (LABELED, VPN, EVPN) for rib in ribs]
 
 
 def negotiated_add_path(sent, received):
@@ -665,7 +883,9 @@ def negotiated_add_path(sent, received):
 def describe(typ, body, add_path_of=lambda peer: frozenset()):
     """The words of one message, and what it does to what the station
     keeps: None, ("reset", peer, add_path), ("update", table, announced,
-    withdrawn, as_path, next_hop, eor, labels) or ("stats", peer, words).
+    withdrawn, as_path, next_hop, eor, said) or ("stats", peer, words);
+    `said` has, for each announced route of a family whose routes say
+    more than a prefix, the words of it, and is None in another.
     `add_path_of` says which families of a peer's UPDATEs carry path
     identifiers."""
     name = TYPES.get(typ, f"unknown_{typ}")
@@ -739,12 +959,15 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
         # A labeled family, or a VPN one: named, and a table of its own.
         safi = update["family"][1] if update["family"] is not None else None
         labeled = safi in LABELED_SAFIS
-        if labeled:
+        evpn = update["family"] == EVPN_FAMILY
+        if labeled or evpn:
             fields.append(f"family={FAMILIES[update['family']]}")
         if announced:
             fields += route_words("announce", announced)
             if labeled:
                 fields.append("label=" + ",".join(str(label) for label in update["labels"]))
+            if evpn:
+                fields += evpn_words(update["details"])
             fields.append(f"as_path={as_path if as_path is not None else 'none'}")
             fields.append(f"next_hop={next_hop if next_hop is not None else 'none'}")
         if withdrawn:
@@ -756,8 +979,12 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
         if not (announced or withdrawn or eor):
             raise Malformed("update_that_says_nothing")
         table = table_of(body) + TABLE_OF_SAFI.get(safi, "") + TABLE_OF_EOR.get(eor, "")
-        labels = update["labels"] if labeled else None
-        action = ("update", table, announced, withdrawn, as_path, next_hop, eor, labels)
+        said = None
+        if labeled:
+            said = [[f"label={label}"] for label in update["labels"]]
+        elif evpn:
+            said = [evpn_words([extra]) for extra in update["details"]]
+        action = ("update", table, announced, withdrawn, as_path, next_hop, eor, said)
     elif typ == 1:  # Statistics Report
         peer, _flags, rest = per_peer(body)
         fields += peer
@@ -859,12 +1086,12 @@ class Station:
             if all(table is None for table in dropped):
                 return
         else:
-            _, table, announced, withdrawn, as_path, next_hop, eor, labels = action
+            _, table, announced, withdrawn, as_path, next_hop, eor, said = action
             routes, eors = self.tables.setdefault((conn_id, table), ({}, set()))
             for route in withdrawn:
                 routes.pop(route, None)
             for at, route in enumerate(announced):
-                routes[route] = (as_path, next_hop, labels[at] if labels else None)
+                routes[route] = (as_path, next_hop, said[at] if said else [])
             if eor:
                 eors.add(eor)
         lines = []
@@ -876,11 +1103,10 @@ class Station:
                 f"prefixes={','.join(route_text(r) for r in held) or 'none'}"
             )
             for route in held:
-                as_path, next_hop, label = routes[route]
+                as_path, next_hop, said = routes[route]
                 prefix, path_id = route
                 ident = "" if path_id is None else f" path_id={path_id}"
-                if label is not None:
-                    ident += f" label={label}"
+                ident += "".join(f" {word}" for word in said)
                 lines.append(f"{head} route={prefix}{ident} as_path={as_path} next_hop={next_hop}")
         self.replace(self.rib_path, lines)
 
