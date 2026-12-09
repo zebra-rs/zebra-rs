@@ -377,6 +377,12 @@ impl Bfd {
         self.reflectors.set_cradle_port_tx(tx);
     }
 
+    /// Wire the configured cradle endpoint (from `ConfigManager`), which the
+    /// Echo / detect-offload driver dials and follows.
+    pub fn set_cradle_endpoint_rx(&mut self, rx: tokio::sync::watch::Receiver<String>) {
+        self.reflectors.set_cradle_endpoint_rx(rx);
+    }
+
     /// Apply a [`ClientReq`]. Public so pre-`serve` callers (notably
     /// the integration test) can drive the API directly without going
     /// through the channel; production callers go through

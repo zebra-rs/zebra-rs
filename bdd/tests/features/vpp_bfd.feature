@@ -10,8 +10,8 @@ Feature: BFD Echo and the detection of missing control packets in VPP
   interface of the session, notes those which come back, and notes the
   control packets of a session on their way to Linux.
 
-  The BFD driver of zebra-rs dials its own socket, not that of `system
-  cradle`: the step which starts zebra-rs here names the socket of VPP.
+  The BFD driver of zebra-rs dials the engine where `system cradle
+  grpc-endpoint` says, on a connection of its own: the socket of VPP.
 
   A classifier of VPP drops the Echo packets which r2 would send back, and
   then the control packets which come to r1, while the rest goes on.
@@ -41,8 +41,8 @@ Feature: BFD Echo and the detection of missing control packets in VPP
     And I run VPP command "lcp osi-proto enable 0x83" in namespace "r2"
     Then VPP command "show cradle" in namespace "r1" should eventually contain "listening"
     And VPP command "show cradle" in namespace "r2" should eventually contain "listening"
-    When I start zebra-rs in namespace "r1" with BFD in VPP
-    And I start zebra-rs in namespace "r2" with BFD in VPP
+    When I start zebra-rs in namespace "r1"
+    And I start zebra-rs in namespace "r2"
     And I apply config "r1.yaml" to namespace "r1"
     And I apply config "r2.yaml" to namespace "r2"
     Then isis neighbor in namespace "r1" at level 2 on interface "e0" should be up

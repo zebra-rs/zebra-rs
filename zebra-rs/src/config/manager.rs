@@ -500,6 +500,17 @@ pub struct ConfigManager {
     /// `None` after it has been taken (or if cradle never spawns — the sender
     /// then just buffers into a channel nobody drains, which is harmless).
     pub(super) cradle_port_rx: RefCell<Option<UnboundedReceiver<crate::cradle::PortRequest>>>,
+    /// The configured cradle endpoint (`system cradle grpc-endpoint`, else
+    /// the default), as the cradle task publishes it at the end of each
+    /// commit. Created eagerly in [`Self::new`], like
+    /// [`Self::cradle_port_tx`], so BFD can take a receiver whichever task
+    /// spawns first: its Echo / detect-offload driver dials the engine on a
+    /// connection of its own, and follows the leaf through this. Until a
+    /// cradle task runs it holds the default.
+    pub cradle_endpoint_rx: tokio::sync::watch::Receiver<String>,
+    /// Sender half of [`Self::cradle_endpoint_rx`], taken by
+    /// [`super::cradle::spawn_cradle`] the first time the cradle task starts.
+    pub(super) cradle_endpoint_tx: RefCell<Option<tokio::sync::watch::Sender<String>>>,
     pub protocol_tasks: RefCell<HashMap<String, Task<()>>>,
 }
 
@@ -653,6 +664,8 @@ impl ConfigManager {
 
         let (tx, rx) = mpsc::channel(255);
         let (cradle_port_tx, cradle_port_rx) = mpsc::unbounded_channel();
+        let (cradle_endpoint_tx, cradle_endpoint_rx) =
+            tokio::sync::watch::channel(crate::cradle::DEFAULT_ENDPOINT.to_string());
         let mut cm = Self {
             yang_path,
             features,
@@ -687,6 +700,8 @@ impl ConfigManager {
             leftover_sweep_time: Cell::new(std::time::Duration::from_secs(120)),
             cradle_port_tx,
             cradle_port_rx: RefCell::new(Some(cradle_port_rx)),
+            cradle_endpoint_rx,
+            cradle_endpoint_tx: RefCell::new(Some(cradle_endpoint_tx)),
             protocol_tasks: RefCell::new(HashMap::new()),
         };
         cm.init()?;

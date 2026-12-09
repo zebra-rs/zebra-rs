@@ -31,7 +31,12 @@ pub fn spawn_cradle(config: &ConfigManager) {
         // the unbounded channel buffers them and the event loop drains them on
         // the first poll.
         let port_rx = config.cradle_port_rx.borrow_mut().take();
-        let cradle = crate::cradle::Cradle::new(rib_client, rib_rx, port_rx);
+        let mut cradle = crate::cradle::Cradle::new(rib_client, rib_rx, port_rx);
+        // Publish the configured endpoint for BFD's offload driver (see
+        // `ConfigManager::cradle_endpoint_rx`).
+        if let Some(tx) = config.cradle_endpoint_tx.borrow_mut().take() {
+            cradle.set_endpoint_tx(tx);
+        }
         config.subscribe("cradle", cradle.cm.tx.clone());
         config.subscribe_show("cradle", cradle.show.tx.clone());
         let task = crate::cradle::serve(cradle);

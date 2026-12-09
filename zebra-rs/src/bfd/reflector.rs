@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 
 use crate::context::Task;
 use crate::cradle::PortRequest;
@@ -47,10 +48,10 @@ use crate::fib::cradle::CradleFib;
 use super::inst::Message;
 use super::trace::{bfd_debug, bfd_info, bfd_warn};
 
-/// Env override for the cradle gRPC endpoint the BFD driver dials. Defaults to
-/// the same per-netns abstract socket the rest of zebra uses.
+/// Env override for the cradle gRPC endpoint the BFD driver dials. Without it
+/// the driver dials `system cradle grpc-endpoint`, or the default per-netns
+/// abstract socket the rest of zebra uses.
 const ENDPOINT_ENV: &str = "ZEBRA_CRADLE_BFD_ENDPOINT";
-const DEFAULT_ENDPOINT: &str = "unix:cradle/grpc";
 
 /// One arm/disarm request to the cradle BFD driver task — the typed form of the
 /// line protocol the BFD instance still emits via [`EchoReflectors::send_command`].
@@ -97,6 +98,11 @@ pub struct EchoReflectors {
     /// without an explicit `interface … ebpf enabled` line. `None` when no
     /// cradle stream was wired (e.g. unit tests) — then it is pure bookkeeping.
     cradle_port_tx: Option<UnboundedSender<PortRequest>>,
+    /// The configured cradle endpoint (`system cradle grpc-endpoint`, else
+    /// the default), as the cradle task publishes it (wired at spawn from
+    /// `ConfigManager`). `None` in unit tests: the driver then dials the
+    /// default.
+    endpoint_rx: Option<watch::Receiver<String>>,
     /// The driver task (arm/disarm + WatchBfd consumer). Aborts when dropped.
     /// `None` until [`Self::ensure_driver`] runs (or outside a runtime).
     _task: Option<Task<()>>,
@@ -123,6 +129,7 @@ impl EchoReflectors {
             pending: Some((cmd_rx, main_tx)),
             _task: None,
             cradle_port_tx: None,
+            endpoint_rx: None,
             #[cfg(test)]
             ready_override: std::collections::HashSet::new(),
         }
@@ -132,6 +139,14 @@ impl EchoReflectors {
     /// `config::bfd::spawn_bfd`); tests leave it unset.
     pub fn set_cradle_port_tx(&mut self, tx: UnboundedSender<PortRequest>) {
         self.cradle_port_tx = Some(tx);
+    }
+
+    /// Wire the configured cradle endpoint, which the driver dials and
+    /// follows: a new `system cradle grpc-endpoint` has it reconnect there.
+    /// Called once at spawn (see `config::bfd::spawn_bfd`), before
+    /// [`Self::ensure_driver`].
+    pub fn set_cradle_endpoint_rx(&mut self, rx: watch::Receiver<String>) {
+        self.endpoint_rx = Some(rx);
     }
 
     /// Spawn the cradle gRPC driver task if it has not started yet. Idempotent;
@@ -145,8 +160,16 @@ impl EchoReflectors {
             return;
         }
         if let Some((cmd_rx, main_tx)) = self.pending.take() {
+            // Nothing wired: the default, which never changes (the sender of
+            // this channel is dropped at once, which the driver takes as
+            // "fixed").
+            let endpoint_rx = self
+                .endpoint_rx
+                .clone()
+                .unwrap_or_else(|| watch::channel(crate::cradle::DEFAULT_ENDPOINT.to_string()).1);
             self._task = Some(Task::spawn(bfd_driver(
-                resolve_endpoint(),
+                std::env::var(ENDPOINT_ENV).ok(),
+                endpoint_rx,
                 cmd_rx,
                 main_tx,
                 self.connected.clone(),
@@ -245,13 +268,27 @@ impl Drop for EchoReflectors {
 /// Reconnects with a fixed backoff; commands issued while disconnected queue
 /// and drain on reconnect (BFD state is soft — a session lost to an engine
 /// restart re-arms on the next reconcile). Aborted when [`EchoReflectors`] drops.
+///
+/// The endpoint is `env` (`$ZEBRA_CRADLE_BFD_ENDPOINT`) when set, else the
+/// latest value of `endpoint_rx`, read at every (re)connect. A change there
+/// while connected drops the stream and reconnects to the new endpoint, as
+/// an engine restart would; one while disconnected cuts the backoff short.
 async fn bfd_driver(
-    endpoint: String,
+    env: Option<String>,
+    mut endpoint_rx: watch::Receiver<String>,
     mut cmd_rx: UnboundedReceiver<BfdCmd>,
     main_tx: UnboundedSender<Message>,
     connected: Arc<AtomicBool>,
 ) {
+    // Whether the endpoint can still change: not when the variable fixes it,
+    // nor once the publisher is gone (`changed()` would then fail at once,
+    // for ever).
+    let mut follow = env.is_none();
     loop {
+        let endpoint = match &env {
+            Some(endpoint) => endpoint.clone(),
+            None => endpoint_rx.borrow_and_update().clone(),
+        };
         let cradle = CradleFib::new(&endpoint);
         match cradle.watch_bfd().await {
             Ok(mut stream) => {
@@ -262,8 +299,17 @@ async fn bfd_driver(
                 // left the watchdog unarmed. Nudge the FSM to re-evaluate them
                 // (refresh the honest echo-rx advertisement + arm detection).
                 let _ = main_tx.send(Message::HelperReady);
+                let mut moved = false;
                 loop {
                     tokio::select! {
+                        changed = endpoint_rx.changed(), if follow => match changed {
+                            Ok(()) if *endpoint_rx.borrow() != endpoint => {
+                                moved = true;
+                                break;
+                            }
+                            Ok(()) => {}
+                            Err(_) => follow = false,
+                        },
                         cmd = cmd_rx.recv() => match cmd {
                             Some(c) => apply_cmd(&cradle, c).await,
                             None => return, // EchoReflectors dropped
@@ -283,9 +329,15 @@ async fn bfd_driver(
                     }
                 }
                 connected.store(false, Ordering::Relaxed);
-                bfd_warn!(
-                    "bfd: cradle BFD stream lost; sessions revert to userspace detection until it returns"
-                );
+                if moved {
+                    bfd_info!(
+                        "bfd: cradle endpoint changed from {endpoint}; sessions revert to userspace detection until the new one answers"
+                    );
+                } else {
+                    bfd_warn!(
+                        "bfd: cradle BFD stream lost; sessions revert to userspace detection until it returns"
+                    );
+                }
                 // Engine unreachable: tell the FSM so armed sessions revert to
                 // userspace detection promptly (they also self-heal on the next
                 // reconcile once a control packet arrives).
@@ -295,10 +347,20 @@ async fn bfd_driver(
                 bfd_debug!("bfd: cradle BFD not reachable ({endpoint}): {e}");
             }
         }
-        // Backoff before reconnect. Commands queue meanwhile (unbounded). The
-        // task is aborted when `EchoReflectors` drops, so no shutdown check
-        // is needed here.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // Backoff before reconnect, cut short by a new endpoint. Commands
+        // queue meanwhile (unbounded). The task is aborted when
+        // `EchoReflectors` drops, so no shutdown check is needed here.
+        if *endpoint_rx.borrow() != endpoint && follow {
+            continue;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+            changed = endpoint_rx.changed(), if follow => {
+                if changed.is_err() {
+                    follow = false;
+                }
+            }
+        }
     }
 }
 
@@ -356,14 +418,6 @@ fn parse_command(ifindex: u32, line: &str) -> Option<BfdCmd> {
         }),
         _ => None,
     }
-}
-
-/// The cradle endpoint the BFD driver dials: `$ZEBRA_CRADLE_BFD_ENDPOINT`, else
-/// the default per-netns abstract socket. (Reacting live to a runtime
-/// `system cradle grpc-endpoint` change is a follow-up; the default covers the
-/// managed-engine deployment.)
-fn resolve_endpoint() -> String {
-    std::env::var(ENDPOINT_ENV).unwrap_or_else(|_| DEFAULT_ENDPOINT.to_string())
 }
 
 /// `if_indextoname(3)` — cradle's Echo originator transmits by interface name.
@@ -487,5 +541,87 @@ mod tests {
         assert!(parse_command(0, "detect-del").is_none());
         assert!(parse_command(0, "detect-del nope").is_none());
         assert!(parse_command(0, "bogus 1").is_none());
+    }
+
+    /// The driver dials the endpoint it is given, and a new one at once:
+    /// a change of `system cradle grpc-endpoint` cuts the backoff short.
+    /// Neither listener speaks gRPC, so each dial fails after the accept,
+    /// which is all this needs to see where the driver went.
+    #[tokio::test]
+    async fn driver_dials_the_configured_endpoint_and_follows_it() {
+        use tokio::net::UnixListener;
+        use tokio::time::timeout;
+
+        let dir = std::env::temp_dir().join(format!("zebra-bfd-ep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.sock"), dir.join("b.sock"));
+        let la = UnixListener::bind(&a).unwrap();
+        let lb = UnixListener::bind(&b).unwrap();
+
+        let (ep_tx, ep_rx) = watch::channel(format!("unix:{}", a.display()));
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (main_tx, _main_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(bfd_driver(
+            None,
+            ep_rx,
+            cmd_rx,
+            main_tx,
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        let first = timeout(Duration::from_secs(5), la.accept()).await;
+        assert!(first.is_ok(), "the driver did not dial the first endpoint");
+        drop(first);
+
+        // Well inside the 2 s backoff, so only the change can explain it.
+        ep_tx.send_replace(format!("unix:{}", b.display()));
+        let second = timeout(Duration::from_millis(1500), lb.accept()).await;
+        assert!(
+            second.is_ok(),
+            "the driver did not move to the new endpoint"
+        );
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `$ZEBRA_CRADLE_BFD_ENDPOINT` wins over the configured endpoint.
+    #[tokio::test]
+    async fn the_variable_fixes_the_endpoint() {
+        use tokio::net::UnixListener;
+        use tokio::time::timeout;
+
+        let dir = std::env::temp_dir().join(format!("zebra-bfd-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (env, conf) = (dir.join("env.sock"), dir.join("conf.sock"));
+        let le = UnixListener::bind(&env).unwrap();
+        let lc = UnixListener::bind(&conf).unwrap();
+
+        let (_ep_tx, ep_rx) = watch::channel(format!("unix:{}", conf.display()));
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (main_tx, _main_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(bfd_driver(
+            Some(format!("unix:{}", env.display())),
+            ep_rx,
+            cmd_rx,
+            main_tx,
+            Arc::new(AtomicBool::new(false)),
+        ));
+
+        assert!(
+            timeout(Duration::from_secs(5), le.accept()).await.is_ok(),
+            "the driver did not dial the endpoint of the variable"
+        );
+        assert!(
+            timeout(Duration::from_millis(500), lc.accept())
+                .await
+                .is_err(),
+            "the driver dialled the configured endpoint"
+        );
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

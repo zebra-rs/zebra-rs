@@ -650,41 +650,6 @@ async fn start_zebra_rs(world: &mut World, namespace: String) {
     );
 }
 
-/// Start zebra-rs with its BFD Echo and detection offload in the VPP of the
-/// namespace, that is in the cradle plugin, which has the same RPCs as the
-/// cradle engine (`ArmBfdEcho`, `ArmBfdDetect`, `WatchBfd`, …).
-///
-/// The BFD driver of zebra-rs dials `$ZEBRA_CRADLE_BFD_ENDPOINT`, or the
-/// engine's own socket, and not `system cradle grpc-endpoint`, which is
-/// where the plugin is (`bfd/reflector.rs`: following that leaf is left for
-/// later). The socket of the namespace's VPP is named here instead.
-#[when(expr = "I start zebra-rs in namespace {string} with BFD in VPP")]
-async fn start_zebra_rs_bfd_in_vpp(world: &mut World, namespace: String) {
-    let scoped = world.ns(&namespace);
-    let log_file = format!("logs/{}.log", scoped);
-    world.mark_log_start(&scoped);
-    let pid_file = world.pid_file(&namespace);
-    let endpoint = format!("unix:{}", vpp::cradle_socket(&scoped));
-    let _child = netns::spawn_in_netns_env(
-        &scoped,
-        &[("ZEBRA_CRADLE_BFD_ENDPOINT", endpoint.as_str())],
-        "zebra-rs",
-        &[
-            "--daemon",
-            "--log-output=file",
-            &format!("--log-file={}", log_file),
-            &format!("--pid-file={}", pid_file),
-        ],
-    )
-    .await
-    .expect("Failed to start zebra-rs");
-    zebra_rs_ready(world, &scoped, &pid_file).await;
-    println!(
-        "✓ zebra-rs started in namespace {} with BFD in VPP at {} (pid file {})",
-        scoped, endpoint, pid_file
-    );
-}
-
 /// Start zebra-rs with `--leftover-sweep-time`: the routes and MPLS labels
 /// an earlier run left in the kernel that nothing replaced are swept that
 /// many seconds after startup, instead of after the default 120.

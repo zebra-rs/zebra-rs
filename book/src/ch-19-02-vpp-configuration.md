@@ -210,19 +210,16 @@ router isis {
 }
 ```
 
-zebra-rs's BFD driver does not read `system cradle grpc-endpoint`. It
-dials `$ZEBRA_CRADLE_BFD_ENDPOINT`, and without it the eBPF engine's
-socket. Start zebra-rs with the variable set to the plugin's socket:
+zebra-rs's BFD driver dials the plugin at `system cradle grpc-endpoint`,
+on a connection of its own, and follows that leaf when it changes.
+`$ZEBRA_CRADLE_BFD_ENDPOINT`, when set, overrides the leaf for BFD alone.
 
-```shell
-ZEBRA_CRADLE_BFD_ENDPOINT=unix:/run/vpp/cradle.sock zebra-rs --claim-main-bgp
-```
-
-Without the variable the sessions still come up, but detection stays in
-zebra-rs. `show bfd peers` says `Detection runs in: userspace` and
-`Echo transmission interval: disabled`. With it, the session shows
-`Detection runs in: kernel/XDP`. The label is the eBPF engine's, but the
-work is done in VPP. Interfaces need no `ebpf enabled` for BFD.
+While the driver is not connected the sessions still come up, but
+detection stays in zebra-rs. `show bfd peers` says `Detection runs in:
+userspace` and `Echo transmission interval: disabled`. Once it is, the
+session shows `Detection runs in: kernel/XDP`. The label is the eBPF
+engine's, but the work is done in VPP. Interfaces need no `ebpf enabled`
+for BFD.
 
 In VPP, the plugin sends the Echo packets itself and catches those that
 come back before VPP's lookup. It watches the control packets on their way
