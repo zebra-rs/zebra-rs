@@ -52,13 +52,22 @@ impl Display for IsisTlvExtIpReach {
     }
 }
 
+/// `(Metric: N)`, with `, Down` where the prefix's up/down bit is set
+/// (RFC 5305 section 4, RFC 5308 section 2): it was passed down from
+/// level 2 and is not to go back up. The narrow entries print it the
+/// same way.
+fn write_metric(f: &mut Formatter<'_>, metric: u32, down: bool) -> Result {
+    write!(f, "(Metric: {}", metric)?;
+    if down {
+        write!(f, ", Down")?;
+    }
+    write!(f, ")")
+}
+
 impl Display for IsisTlvExtIpReachEntry {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        write!(
-            f,
-            r#"  Extended IP Reachability: {} (Metric: {})"#,
-            self.prefix, self.metric,
-        )?;
+        write!(f, "  Extended IP Reachability: {} ", self.prefix)?;
+        write_metric(f, self.metric, self.flags.distribution())?;
         for sub in &self.subs {
             write!(f, "\n{}", sub)?;
         }
@@ -80,11 +89,8 @@ impl Display for IsisTlvIpv6Reach {
 
 impl Display for IsisTlvIpv6ReachEntry {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        write!(
-            f,
-            r#"  IPv6 Reachability: {} (Metric: {})"#,
-            self.prefix, self.metric,
-        )?;
+        write!(f, "  IPv6 Reachability: {} ", self.prefix)?;
+        write_metric(f, self.metric, self.flags.dist_up())?;
         for sub in self.subs.iter() {
             write!(f, "\n{}", sub)?;
         }
@@ -291,11 +297,9 @@ impl Display for IsisTlvMtIpReach {
             if pos != 0 {
                 writeln!(f)?;
             }
-            write!(
-                f,
-                "  MT IP Reachability: {} (Metric: {}) {}",
-                entry.prefix, entry.metric, topology,
-            )?;
+            write!(f, "  MT IP Reachability: {} ", entry.prefix)?;
+            write_metric(f, entry.metric, entry.flags.distribution())?;
+            write!(f, " {}", topology)?;
             for sub in &entry.subs {
                 write!(f, "\n{sub}")?;
             }
@@ -313,11 +317,9 @@ impl Display for IsisTlvMtIpv6Reach {
             if pos != 0 {
                 writeln!(f)?;
             }
-            write!(
-                f,
-                "  MT IPv6 Reachability: {} (Metric: {}) {}",
-                entry.prefix, entry.metric, topology,
-            )?;
+            write!(f, "  MT IPv6 Reachability: {} ", entry.prefix)?;
+            write_metric(f, entry.metric, entry.flags.dist_up())?;
+            write!(f, " {}", topology)?;
             for sub in &entry.subs {
                 write!(f, "\n{sub}")?;
             }

@@ -1184,6 +1184,9 @@ fn format_graph(graph: &spf::Graph, level: &str, te: Option<&LinkTeIndex>) -> Op
 struct RouteJson {
     prefix: String,
     metric: u32,
+    /// The prefix came down from level 2 (the up/down bit).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    down: bool,
     nexthops: Vec<NexthopJson>,
 }
 
@@ -1680,6 +1683,7 @@ fn show_isis_route(
                 routes.push(RouteJson {
                     prefix: prefix.to_string(),
                     metric: route.metric,
+                    down: route.down,
                     nexthops,
                 });
             }
@@ -3020,7 +3024,12 @@ where
     entries.sort_by_key(|(p, _)| *p);
 
     for (prefix, route) in entries {
-        writeln!(buf, "{} {} [metric {}]", level_short, prefix, route.metric)?;
+        let down = if route.down { ", down" } else { "" };
+        writeln!(
+            buf,
+            "{} {} [metric {}{}]",
+            level_short, prefix, route.metric, down
+        )?;
         if route.nhops.is_empty() {
             writeln!(buf, "  (directly connected / no nexthop)")?;
             continue;
@@ -3081,6 +3090,17 @@ fn write_show_isis_route_text_detail(isis: &Isis) -> std::result::Result<String,
     Ok(buf)
 }
 
+/// The metric of a route as `show isis route` prints it: with `down`
+/// after it where the route's prefix came down from level 2 (the
+/// up/down bit), which decides between routes before the metric does.
+fn metric_col<F: IsisRibFamily>(route: &SpfRoute<F>) -> String {
+    if route.down {
+        format!("{} down", route.metric)
+    } else {
+        route.metric.to_string()
+    }
+}
+
 fn write_rib_table<F>(
     buf: &mut String,
     isis: &Isis,
@@ -3121,7 +3141,7 @@ where
                 buf,
                 " {:<wp$} {:<wm$} {:<wi$} {:<wn$} {}",
                 prefix.to_string(),
-                route.metric,
+                metric_col(route),
                 "-",
                 "-",
                 label,
@@ -3138,7 +3158,7 @@ where
                 buf,
                 " {:<wp$} {:<wm$} {:<wi$} {:<wn$} {}",
                 prefix.to_string(),
-                route.metric,
+                metric_col(route),
                 isis.ifname(nhop.ifindex),
                 addr,
                 label,
@@ -6097,5 +6117,87 @@ mod tests {
             "    Backup path: TI-LFA, via 192.168.13.3, r1-r3 r3\n\
              \x20     (trivial repair, no SR segments)\n"
         );
+    }
+
+    /// A route whose prefix came down from level 2 says so in `show isis
+    /// route`, in its detail view and in its JSON: the up/down bit puts
+    /// it after a route with none, whatever the metrics, and nothing
+    /// showed why. A route with no such bit prints as before.
+    #[tokio::test]
+    async fn a_route_that_came_down_is_shown_down() {
+        use std::collections::VecDeque;
+
+        use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
+
+        fn route<F: IsisRibFamily>(metric: u32, down: bool) -> SpfRoute<F> {
+            SpfRoute::<F> {
+                metric,
+                external: false,
+                down,
+                nhops: BTreeMap::new(),
+                sid: None,
+                prefix_sid: None,
+                no_php: false,
+                dest_vertex: None,
+                backup_as_primary: false,
+            }
+        }
+        fn row<'a>(text: &'a str, prefix: &str) -> &'a str {
+            let mut rows = text.lines().filter(|line| line.contains(prefix));
+            let row = rows
+                .next()
+                .unwrap_or_else(|| panic!("no {prefix} in\n{text}"));
+            assert!(rows.next().is_none(), "{prefix} twice in\n{text}");
+            row
+        }
+
+        let mut isis = fresh_isis();
+        isis.rib
+            .l1
+            .insert("10.9.9.9/32".parse().unwrap(), route::<V4>(20, true));
+        isis.rib
+            .l1
+            .insert("10.9.9.10/32".parse().unwrap(), route::<V4>(30, false));
+        isis.rib_v6
+            .l2
+            .insert("2001:db8:9::9/128".parse().unwrap(), route::<V6>(40, true));
+
+        let mut table = String::new();
+        write_rib_table::<V4>(&mut table, &isis, isis.rib.get(&Level::L1)).unwrap();
+        assert!(row(&table, "10.9.9.9/32").contains(" 20 down "), "{table}");
+        let up = row(&table, "10.9.9.10/32");
+        assert!(up.contains(" 30 ") && !up.contains("down"), "{table}");
+        let mut table = String::new();
+        write_rib_table::<V6>(&mut table, &isis, isis.rib_v6.get(&Level::L2)).unwrap();
+        assert!(
+            row(&table, "2001:db8:9::9/128").contains(" 40 down "),
+            "{table}"
+        );
+
+        let mut detail = String::new();
+        write_rib_detail::<V4>(
+            &mut detail,
+            &isis,
+            &Level::L1,
+            isis.rib.get(&Level::L1),
+            write_isis_nhop_detail::<V4>,
+        )
+        .unwrap();
+        assert!(
+            detail.contains("L1 10.9.9.9/32 [metric 20, down]\n"),
+            "{detail}"
+        );
+        assert!(detail.contains("L1 10.9.9.10/32 [metric 30]\n"), "{detail}");
+
+        let json = show_isis_route(&isis, Args(VecDeque::new()), true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let level_1 = json["level_1"].as_array().unwrap();
+        let down = |prefix: &str| {
+            let route = level_1.iter().find(|r| r["prefix"] == prefix).unwrap();
+            route.get("down").cloned()
+        };
+        assert_eq!(down("10.9.9.9/32"), Some(serde_json::Value::Bool(true)));
+        // Only a route that came down has the key.
+        assert_eq!(down("10.9.9.10/32"), None);
     }
 }
