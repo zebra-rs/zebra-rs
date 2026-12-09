@@ -1,0 +1,82 @@
+# z2 is a MUP PE and a MUP controller, and z1's neighbor. It originates
+# a route of each kind the feature reads at the station:
+#
+#   N3         an Interwork segment, 10.0.1.0/24       ISD, IPv4 MUP
+#   N6         a Direct segment, `mup-ext-comm 1:6`     DSD, IPv4 MUP
+#   N9         nothing at first; the feature gives it an Interwork
+#              segment with an IPv6 prefix              ISD, IPv6 MUP
+#   mobile-up  the sessions of the Network Instance `access`, which
+#              `pfcp-inject` establishes on the PFCP listener:
+#              a Type 1 Session Transformed route each  ST1, the family
+#                                                       of the UE address
+#
+# No VRF has an SRv6 locator (`dataplane gtp`): the controller address,
+# an IPv6 one, is the next hop of every route, IPv4 MUP included. z2
+# announces 10.2.1.0/24 as a unicast route too.
+vrf:
+- name: N3
+- name: N6
+- name: N9
+- name: mobile-up
+  mup:
+    route-target:
+      export:
+      - "65001:200"
+      import:
+      - "65001:200"
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.50.2
+    timer:
+      adv-interval:
+        ibgp: 1
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.2.1.0/24
+    neighbor:
+    - remote-address: 192.168.50.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: mup
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    vrf:
+    - name: N3
+      rd: "65001:10"
+      afi-safi:
+        mup:
+          dataplane: gtp
+          segment:
+          - type: interwork
+            prefix: 10.0.1.0/24
+    - name: N6
+      rd: "65001:20"
+      afi-safi:
+        mup:
+          dataplane: gtp
+          segment:
+          - type: direct
+            mup-ext-comm: "1:6"
+    - name: N9
+      rd: "65001:30"
+      afi-safi:
+        mup:
+          dataplane: gtp
+    - name: mobile-up
+      rd: "65001:100"
+      afi-safi:
+        mup:
+          route:
+          - type: st1
+            network-instance: access
+    mup-c:
+      enabled: true
+      controller-address: 2001:db8::2
+      pfcp:
+        listen-address: 192.168.50.2
+        port: 8805

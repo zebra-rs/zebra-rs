@@ -121,6 +121,35 @@ zero), `gw` (type 5, when it is not the unspecified address) and `flags`
 A withdrawn route is named by its key, and the label field of one that
 has it is zero: another value is written, as `withdraw_label=<hex>`.
 
+MUP (SAFI 85, draft-ietf-bess-mup-safi): the router configures its two
+address families under the one name `mup`; to a station they are two,
+and a message about a MUP route has `family=ipv4-mup` (AFI 1) or
+`family=ipv6-mup` (AFI 2), which are also the names of their End-of-RIBs.
+Each route is written as `show bgp mup` writes its key, the route type
+and the distinguisher first:
+
+  [ISD][<rd>][<prefix>]                 Interwork Segment Discovery
+  [DSD][<rd>][<address>]                Direct Segment Discovery
+  [ST1][<rd>][ue=<prefix>]              Type 1 Session Transformed
+  [ST2][<rd>][ep=<address>][teid=<n>]   Type 2 Session Transformed
+
+A Type 2 route whose endpoint length does not take in the whole TEID has
+`[len=<bits>]` at the end; a route of another type is `[<type>][0:0][<hex>]`,
+and one of another architecture than 3GPP-5G has `[arch=<n>]` in front.
+What an announced Type 1 route says beside its key — the tunnel of its
+session — follows the list of routes, as for EVPN: `teid`, `qfi`,
+`endpoint`, and `source` when it has a source address:
+
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=set view=pre
+      family=ipv4-mup announce=[ST1][65001:100][ue=192.0.2.5/32] teid=256
+      qfi=9 endpoint=10.0.0.1 as_path=empty next_hop=2001:db8::2
+  conn=1 type=route_monitoring peer=192.168.50.2 ... time=set view=pre
+      family=ipv4-mup withdraw=[ST1][65001:100][ue=192.0.2.5/32]
+
+A withdrawn Type 1 route is named by its key, with zero where its tunnel
+was said: anything else there is written, as
+`withdraw_tunnel=<teid>/<qfi>/<endpoint>/<source>`.
+
 Path identifiers: the UPDATEs of a neighbor are read as that session's
 OPENs say, the two the Peer Up carried. A family has path identifiers
 (RFC 7911) when the neighbor's OPEN offers to send them and the router's
@@ -158,8 +187,13 @@ by prefix: the same prefix under two distinguishers is two routes. Its
 EVPN routes are in the table with `/evpn` after the name of the RIB
 (`192.168.50.2/pre/evpn`, `loc_rib/evpn`), sorted by distinguisher, then
 by route type, then by the octets of the key; each route has there what
-it says beside its key, as its announcement had it. The tables of a
-connection that closed stay in the file.
+it says beside its key, as its announcement had it. Its MUP routes, of
+both address families, are in the table with `/mup` after the name of
+the RIB (`192.168.50.2/pre/mup`, `loc_rib/mup`), sorted the same way —
+by distinguisher, then by route type as it is numbered (ISD, DSD, ST1,
+ST2), then by address family, then by the octets of the key — and a
+table both families were closed in has `eor=ipv4-mup,ipv6-mup`. The
+tables of a connection that closed stay in the file.
 `prefixes` is sorted, so one `should eventually contain` on the summary line
 says what the table holds, no more and no less.
 
@@ -601,8 +635,160 @@ def evpn_words(extras):
     ]
 
 
+class MupKey:
+    """What tells a MUP route from the others (draft-ietf-bess-mup-safi
+    §3.1): the address family it is of, its architecture type, its route
+    type, its route distinguisher, and the fields of that type that are
+    its key (`octets`). Written as the router shows it, the route type
+    and the distinguisher first; it stands where the prefix of a route
+    of another family does."""
+
+    def __init__(self, afi, arch, kind, rd, octets, text):
+        self.afi, self.arch, self.kind = afi, arch, kind
+        self.rd, self.octets, self.text = bytes(rd), bytes(octets), text
+
+    def __eq__(self, other):
+        return isinstance(other, MupKey) and self.order() == other.order()
+
+    def __hash__(self):
+        return hash(self.order())
+
+    def __str__(self):
+        return self.text
+
+    def order(self):
+        return (self.rd, self.kind, self.afi, self.arch, self.octets)
+
+
+# The route types of MUP, as the router names them.
+MUP_TYPES = {1: "ISD", 2: "DSD", 3: "ST1", 4: "ST2"}
+# The architecture type the router knows: 3GPP-5G.
+MUP_3GPP_5G = 1
+
+
+def mup_prefix(data, afi, what):
+    """A prefix of the address family `afi` behind its length in bits:
+    the octets of both, the network, and what follows."""
+    need(data, 1, what)
+    bits, size = data[0], 4 if afi == 1 else 16
+    if bits > 8 * size:
+        raise Malformed(f"prefix_of_{bits}_bits_in_{what}")
+    end = 1 + (bits + 7) // 8
+    need(data, end, what)
+    address = bytes(data[1:end]).ljust(size, b"\0")
+    network = ipaddress.ip_network((address, bits), strict=False)
+    return data[:end], network, data[end:]
+
+
+def mup_route(afi, arch, kind, value, what):
+    """One MUP route of the address family `afi` (draft-ietf-bess-mup-safi
+    §3.1.1 to §3.1.4): its MupKey, and what it says beside the key, by
+    name — the tunnel of a Type 1 Session Transformed route."""
+    size = 4 if afi == 1 else 16
+    name = MUP_TYPES.get(kind)
+    front = "" if arch == MUP_3GPP_5G else f"[arch={arch}]"
+    if name is None:
+        zero = bytes(8)
+        text = f"{front}[{kind}][{rd_text(zero)}][{value.hex()}]"
+        return MupKey(afi, arch, kind, zero, value, text), {}
+    need(value, 8, what)
+    rd, rest = value[:8], value[8:]
+    head = f"{front}[{name}][{rd_text(rd)}]"
+    extra = {}
+    if kind == 1:  # Interwork Segment Discovery: a prefix
+        raw, network, rest = mup_prefix(rest, afi, what)
+        if rest:
+            raise Malformed(f"{len(rest)}_octets_after_{what}")
+        return MupKey(afi, arch, kind, rd, raw, f"{head}[{network}]"), extra
+    if kind == 2:  # Direct Segment Discovery: an address
+        if len(rest) != size:
+            raise Malformed(f"{what}_address_of_{len(rest)}_octets")
+        return MupKey(afi, arch, kind, rd, rest, f"{head}[{ipaddress.ip_address(rest)}]"), extra
+    if kind == 3:  # Type 1 Session Transformed: the UE, and its tunnel
+        raw, network, rest = mup_prefix(rest, afi, what)
+        need(rest, 5, what)
+        (teid,) = struct.unpack("!I", rest[:4])
+        extra["teid"], extra["qfi"] = teid, rest[4]
+        _, endpoint, rest = evpn_address(rest[5:], what)
+        if endpoint is None:
+            raise Malformed(f"{what}_without_an_endpoint")
+        extra["endpoint"] = endpoint
+        if rest:
+            _, source, rest = evpn_address(rest, what)
+            if source is not None:
+                extra["source"] = source
+        if rest:
+            raise Malformed(f"{len(rest)}_octets_after_{what}")
+        return MupKey(afi, arch, kind, rd, raw, f"{head}[ue={network}]"), extra
+    # Type 2 Session Transformed: an endpoint and, in the bits of the
+    # endpoint length that are past the address, the TEID from its top.
+    need(rest, 1 + size, what)
+    bits = rest[0]
+    if bits > 8 * size + 32:
+        raise Malformed(f"endpoint_of_{bits}_bits_in_{what}")
+    endpoint = ipaddress.ip_address(rest[1 : 1 + size])
+    teid_octets = (max(bits - 8 * size, 0) + 7) // 8
+    if len(rest) != 1 + size + teid_octets:
+        raise Malformed(f"{what}_of_{len(value)}_octets_for_{bits}_bits")
+    teid = int.from_bytes(bytes(rest[1 + size :]).ljust(4, b"\0"), "big")
+    text = f"{head}[ep={endpoint}][teid={teid}]"
+    if bits != 8 * size + 32:
+        text += f"[len={bits}]"
+    return MupKey(afi, arch, kind, rd, rest, text), extra
+
+
+def mup_nlri(data, afi, what, add_path=False):
+    """The routes of a MUP NLRI field of the address family `afi`, each
+    (MupKey, path identifier), and for each what it says beside its key:
+    an architecture type, a route type of two octets, a length, and that
+    many octets (draft-ietf-bess-mup-safi §3.1), behind four octets of
+    path identifier with `add_path`."""
+    out, extras = [], []
+    while data:
+        path_id = None
+        if add_path:
+            need(data, 4, what)
+            (path_id,) = struct.unpack("!I", data[:4])
+            data = data[4:]
+        need(data, 4, what)
+        arch, kind, length = struct.unpack("!BHB", data[:4])
+        need(data, 4 + length, what)
+        key, extra = mup_route(afi, arch, kind, data[4 : 4 + length], f"mup_type_{kind}_of_{what}")
+        out.append((key, path_id))
+        extras.append(extra)
+        data = data[4 + length :]
+    return out, extras
+
+
+# What a MUP route may say beside its key, in the order it is written.
+MUP_WORDS = ("teid", "qfi", "endpoint", "source")
+
+
+def mup_words(extras):
+    """`<name>=<values>` for each field some route of `extras` has: the
+    value of each route, `none` for one that has no such field."""
+    return [
+        f"{name}=" + ",".join(str(extra.get(name, "none")) for extra in extras)
+        for name in MUP_WORDS
+        if any(name in extra for extra in extras)
+    ]
+
+
+def mup_tunnel_said(extra):
+    """What a withdrawn route says where its tunnel was, when that is not
+    zero (None when it is, or when the route has no such fields)."""
+    if not extra:
+        return None
+    endpoint, source = extra["endpoint"], extra.get("source")
+    if not (extra["teid"] or extra["qfi"] or int(endpoint) or source is not None):
+        return None
+    return f"{extra['teid']}/{extra['qfi']}/{endpoint}/{source if source is not None else 'none'}"
+
+
 # The families the station reads, by AFI and SAFI: the name an End-of-RIB
-# goes by, which is the family's name in the router's configuration.
+# goes by, which is the family's name in the router's configuration — but
+# for MUP, whose two address families the router configures under the one
+# name `mup`, and which the station tells apart.
 FAMILIES = {
     (1, 1): "ipv4",
     (2, 1): "ipv6",
@@ -611,8 +797,11 @@ FAMILIES = {
     (1, 128): "vpnv4",
     (2, 128): "vpnv6",
     (25, 70): "evpn",
+    (1, 85): "ipv4-mup",
+    (2, 85): "ipv6-mup",
 }
 EVPN_FAMILY = (25, 70)
+MUP_SAFI = 85
 # The SAFIs whose routes have a label (RFC 8277), and the one whose routes
 # have a route distinguisher too.
 LABELED_SAFIS = (4, 128)
@@ -636,7 +825,9 @@ def update_fields(pdu, add_path=frozenset()):
     labeled family, and the label fields of the withdrawn ones that are
     not what RFC 8277 has there (`odd_labels`). For EVPN, `details` has
     what each announced route says beside its key, and `odd_labels` the
-    label fields of the withdrawn ones that are not zero."""
+    label fields of the withdrawn ones that are not zero. For MUP,
+    `details` is the same, and `odd_tunnels` has what the withdrawn
+    Type 1 routes say where their tunnel was, when it is not zero."""
     if pdu[18] != 2:
         raise Malformed(f"route_monitoring_pdu_is_type_{pdu[18]}")
     body = pdu[BGP_HEADER:]
@@ -650,7 +841,7 @@ def update_fields(pdu, add_path=frozenset()):
     attrs = body[4 + wlen : 4 + wlen + alen]
     announced, _ = nlri(body[4 + wlen + alen :], 4, "nlri", v4_ids)
     as_path, next_hop, eor = None, None, None
-    labels, odd_labels, details = [], [], []
+    labels, odd_labels, details, odd_tunnels = [], [], [], []
     # The families the UPDATE has routes of.
     families = {(1, 1)} if withdrawn or announced else set()
     if wlen == 0 and alen == 0 and not announced:
@@ -707,8 +898,12 @@ def update_fields(pdu, add_path=frozenset()):
             else:
                 raise Malformed(f"mp_reach_next_hop_of_{nh_len}_octets")
             ids = (afi, safi) in add_path
-            if (afi, safi) == EVPN_FAMILY:
-                routes, said = evpn_nlri(value[4 + nh_len + 1 :], "mp_reach", ids)
+            if (afi, safi) == EVPN_FAMILY or safi == MUP_SAFI:
+                field = value[4 + nh_len + 1 :]
+                if safi == MUP_SAFI:
+                    routes, said = mup_nlri(field, afi, "mp_reach", ids)
+                else:
+                    routes, said = evpn_nlri(field, "mp_reach", ids)
                 announced += routes
                 details += said
                 families.add((afi, safi))
@@ -734,6 +929,9 @@ def update_fields(pdu, add_path=frozenset()):
             if (afi, safi) == EVPN_FAMILY:
                 gone, said = evpn_nlri(value[3:], "mp_unreach", ids)
                 odd_labels += [f"{extra['label']:06x}" for extra in said if extra.get("label")]
+            elif safi == MUP_SAFI:
+                gone, said = mup_nlri(value[3:], afi, "mp_unreach", ids)
+                odd_tunnels += [t for t in map(mup_tunnel_said, said) if t is not None]
             else:
                 gone, unbound = nlri(
                     value[3:],
@@ -761,15 +959,16 @@ def update_fields(pdu, add_path=frozenset()):
         "labels": labels,
         "odd_labels": odd_labels,
         "details": details,
+        "odd_tunnels": odd_tunnels,
     }
 
 
 def route_key(route):
     """Where a route stands in its table: by distinguisher when it has
-    one, then by prefix — an EVPN route by its type and the octets of
-    its key — then by path identifier."""
+    one, then by prefix — an EVPN route and a MUP route by its type and
+    the octets of its key — then by path identifier."""
     prefix, path_id = route
-    if isinstance(prefix, EvpnKey):
+    if isinstance(prefix, (EvpnKey, MupKey)):
         return prefix.order() + (path_id or 0,)
     rd, network = (prefix.rd, prefix.network) if isinstance(prefix, VpnPrefix) else (b"", prefix)
     return (rd, network.version, int(network.network_address), network.prefixlen, path_id or 0)
@@ -852,23 +1051,27 @@ def table_of(body):
 LABELED = "/label"
 VPN = "/vpn"
 EVPN = "/evpn"
+MUP = "/mup"
 # The table a family's routes are in, by SAFI: unicast in the RIB's own.
-TABLE_OF_SAFI = {4: LABELED, 128: VPN, 70: EVPN}
+TABLE_OF_SAFI = {4: LABELED, 128: VPN, 70: EVPN, 85: MUP}
 TABLE_OF_EOR = {
     "label-v4": LABELED,
     "label-v6": LABELED,
     "vpnv4": VPN,
     "vpnv6": VPN,
     "evpn": EVPN,
+    "ipv4-mup": MUP,
+    "ipv6-mup": MUP,
 }
 
 
 def tables_of(peer):
     """The names of every table the station may hold of `peer`: its
     Loc-RIB or its two RIBs, each with the table of its labeled routes,
-    that of its VPN routes and that of its EVPN routes."""
+    that of its VPN routes, that of its EVPN routes and that of its MUP
+    routes."""
     ribs = [peer] if is_loc_rib(peer) else [f"{peer}/pre", f"{peer}/post"]
-    return ribs + [rib + other for other in (LABELED, VPN, EVPN) for rib in ribs]
+    return ribs + [rib + other for other in (LABELED, VPN, EVPN, MUP) for rib in ribs]
 
 
 def negotiated_add_path(sent, received):
@@ -960,7 +1163,8 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
         safi = update["family"][1] if update["family"] is not None else None
         labeled = safi in LABELED_SAFIS
         evpn = update["family"] == EVPN_FAMILY
-        if labeled or evpn:
+        mup = safi == MUP_SAFI
+        if labeled or evpn or mup:
             fields.append(f"family={FAMILIES[update['family']]}")
         if announced:
             fields += route_words("announce", announced)
@@ -968,12 +1172,16 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
                 fields.append("label=" + ",".join(str(label) for label in update["labels"]))
             if evpn:
                 fields += evpn_words(update["details"])
+            if mup:
+                fields += mup_words(update["details"])
             fields.append(f"as_path={as_path if as_path is not None else 'none'}")
             fields.append(f"next_hop={next_hop if next_hop is not None else 'none'}")
         if withdrawn:
             fields += route_words("withdraw", withdrawn)
         if update["odd_labels"]:
             fields.append("withdraw_label=" + ",".join(update["odd_labels"]))
+        if update["odd_tunnels"]:
+            fields.append("withdraw_tunnel=" + ",".join(update["odd_tunnels"]))
         if eor:
             fields.append(f"eor={eor}")
         if not (announced or withdrawn or eor):
@@ -984,6 +1192,8 @@ def describe(typ, body, add_path_of=lambda peer: frozenset()):
             said = [[f"label={label}"] for label in update["labels"]]
         elif evpn:
             said = [evpn_words([extra]) for extra in update["details"]]
+        elif mup:
+            said = [mup_words([extra]) for extra in update["details"]]
         action = ("update", table, announced, withdrawn, as_path, next_hop, eor, said)
     elif typ == 1:  # Statistics Report
         peer, _flags, rest = per_peer(body)
