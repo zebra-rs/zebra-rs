@@ -451,9 +451,10 @@ module zebra-bgp-bmp {
                neighbor is told, which for a route the router
                originates is not the one its Loc-RIB has. With the
                per-peer egress task (`router bgp sharding
-               peer-sharding`) the IPv4 unicast Adj-RIBs-Out are not
-               held where they are read: `ipv4 adj-rib-out-post` then
-               sends nothing, and `show bgp bmp` says so.";
+               peer-sharding`) or the per-group one, the task that
+               holds a neighbor's IPv4 unicast Adj-RIB-Out reports it:
+               each neighbor is reported what it is sent, as without
+               the task.";
             reference
               "RFC 8671 §5.1: Post-policy Adj-RIB-Out";
           }

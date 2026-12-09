@@ -2346,12 +2346,13 @@ impl BgpVrf {
     /// are all here: the counters on the peer, and the tables — what
     /// the neighbor sent, and what it is sent.
     fn bmp_stats_report(&mut self, due: crate::bgp::bmp::StatsDue) {
-        let (peers, shard) = (&self.peers, &self.shard);
+        let (peers, shard, groups) = (&self.peers, &self.shard, &self.update_groups);
         let ribs = crate::bgp::bmp::Ribs::new(shard, &self.local_rib, peers);
         self.bmp.stats_report(due, ribs, |ident, _epoch| {
             let peer = peers.get_by_idx(ident)?;
             let mut stats = crate::bgp::bmp::stats::neighbor(peer, shard.adj_in(ident), None);
-            stats.extend(crate::bgp::bmp::stats::sent(peer));
+            let egress_v4 = crate::bgp::bmp::egress::count(peer, groups);
+            stats.extend(crate::bgp::bmp::stats::sent(peer, egress_v4));
             Some(stats)
         });
     }
@@ -2442,7 +2443,8 @@ impl BgpVrf {
                     // session this VRF has one running on; it re-arms
                     // itself. The tables are all here: no shard workers.
                     let ribs =
-                        crate::bgp::bmp::Ribs::new(&self.shard, &self.local_rib, &self.peers);
+                        crate::bgp::bmp::Ribs::new(&self.shard, &self.local_rib, &self.peers)
+                            .with_groups(&self.update_groups);
                     self.bmp.dump_tick(ribs, None);
                 }
                 msg = self.global_rx.recv() => {
@@ -2584,6 +2586,7 @@ impl BgpVrf {
                 if self.bmp.is_active() {
                     self.bmp.session_transition(
                         &mut self.peers,
+                        &self.update_groups,
                         ident,
                         prev_state,
                         bmp_notification,
@@ -2670,6 +2673,11 @@ impl BgpVrf {
             Message::Bmp(_) => {
                 // BMP targets are tasks of the global BGP instance and
                 // report to it; per-VRF tasks never see `Bmp`.
+            }
+            Message::BmpSent(note) => {
+                // An egress task that holds the IPv4 unicast
+                // Adj-RIB-Out of one of this VRF's neighbors.
+                self.bmp.sent_noted(note, &self.peers);
             }
             Message::Relisten => {
                 // `router bgp port` is a global-instance knob; only the
@@ -4332,7 +4340,7 @@ impl BgpVrf {
                 let identity = self.bmp_identity();
                 self.bmp.follow(seeds, &self.peers, identity);
                 self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
-                self.bmp.watch_sent(&mut self.peers);
+                self.bmp.watch_sent(&mut self.peers, &self.update_groups);
             }
             BgpVrfMsg::Bmp(crate::bgp::bmp::BmpVrfMsg::Notice(notice)) => {
                 // A session opened or closed, or a round of Statistics

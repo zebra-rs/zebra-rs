@@ -612,7 +612,7 @@ impl Bgp {
         // The tables that are here — the Loc-RIB and the Adj-RIBs-In —
         // as the task of a VRF does for its own; and the Adj-RIBs-Out.
         self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
-        self.bmp.watch_sent(&mut self.peers);
+        self.bmp.watch_sent(&mut self.peers, &self.update_groups);
     }
 
     /// Record the Peer Up of every session that is Established now.

@@ -9,6 +9,7 @@ use ipnet::IpNet;
 
 use crate::bgp::peer::Peer;
 use crate::bgp::route::{BgpRib, EnheNextHop};
+use crate::bgp::update_group::empty_map;
 
 use super::super::config::BmpView;
 use super::super::event::PeerFamilies;
@@ -321,7 +322,7 @@ async fn a_table_is_followed_only_while_a_target_is_shown_it() {
     // what they sent of IPv4.
     router.add("c1", showing(station.port(), &[(V6, OUT)]));
     router.add("c2", showing(other.port(), &[(V4, BmpView::PrePolicy)]));
-    router.bmp.watch_sent(&mut router.peers);
+    router.bmp.watch_sent(&mut router.peers, &empty_map());
     assert_eq!(followed(&mut router), [false, true]);
     let mut conn = opened(&mut router, &station, &[65002]).await;
     let mut conn2 = opened(&mut router, &other, &[65002]).await;
@@ -346,7 +347,7 @@ async fn a_table_is_followed_only_while_a_target_is_shown_it() {
     // had noted is dropped.
     router.send(2, "2001:db8:2::/48", 1, "65001");
     router.bmp.targets.remove("c1");
-    router.bmp.watch_sent(&mut router.peers);
+    router.bmp.watch_sent(&mut router.peers, &empty_map());
     assert_eq!(followed(&mut router), [false, false]);
     assert!(router.sent_to(2).adj_out.v6.take_noted().is_empty());
 }
@@ -381,7 +382,7 @@ async fn an_ipv4_route_is_reported_with_the_ipv6_next_hop_it_is_sent_with() {
     // The address goes: a route is recorded and not sent.
     router.sent_to(2).enhe_next_hop = EnheNextHop::Missing;
     let peer = router.peers.get_mut_by_idx(2).unwrap();
-    router.bmp.sent_again_v4(peer);
+    router.bmp.sent_again_v4(peer, &empty_map());
     router.send(2, "10.2.0.0/16", 2, "65001");
     router.sent_upkeep();
 
@@ -389,7 +390,7 @@ async fn an_ipv4_route_is_reported_with_the_ipv6_next_hop_it_is_sent_with() {
     router.sent_to(2).enhe_next_hop =
         EnheNextHop::Ready(Ipv4MpReachNextHop::Dual { global, link_local });
     let peer = router.peers.get_mut_by_idx(2).unwrap();
-    router.bmp.sent_again_v4(peer);
+    router.bmp.sent_again_v4(peer, &empty_map());
     router.sent_upkeep();
     let again = monitorings(&mut conn, 2).await;
     let mut both_addresses = vec![32u8];
@@ -489,7 +490,7 @@ async fn a_report_counts_the_routes_a_neighbor_is_sent() {
 
     let sent = |router: &Router| -> Vec<Stat> {
         let peer = router.peers.get_by_idx(2).unwrap();
-        stats::sent(peer)
+        stats::sent(peer, None)
     };
     let per_family = [
         Stat::AdjRibOutPostFamily {
@@ -516,6 +517,196 @@ async fn a_report_counts_the_routes_a_neighbor_is_sent() {
         routes: 0,
     });
     assert_eq!(sent(&router), all);
+}
+
+/// The IPv4 unicast Adj-RIB-Out of a neighbor that a per-peer egress
+/// task holds (`router bgp sharding peer-sharding`): the session's dump
+/// asks the task for it, the task says what changes in it, and counts it.
+mod egress_task {
+    use ipnet::Ipv4Net;
+
+    use crate::bgp::bmp::egress::{self, SentNote, SentV4};
+    use crate::bgp::inst::Message;
+    use crate::bgp::peer_egress::{EgressDeltaV4, PeerEgressTask};
+
+    use super::*;
+
+    impl Router {
+        /// The neighbor `ident`'s IPv4 unicast Adj-RIB-Out is held by an
+        /// egress task of its own.
+        fn give_egress_task(&mut self, ident: usize) {
+            let peer = self.sent_to(ident);
+            let ctx = peer.sync_ctx(Ipv4Addr::new(1, 1, 1, 1), true);
+            let add_path = peer.opt.is_add_path_send(Afi::Ip, Safi::Unicast);
+            peer.pet = Some(PeerEgressTask::spawn(ctx, add_path));
+        }
+
+        /// The task is told how the neighbor's session is reported.
+        fn follow_task(&mut self, ident: usize) {
+            let peer = self.peers.get_mut_by_idx(ident).unwrap();
+            self.bmp.follow_sent(peer, &empty_map(), false);
+        }
+
+        /// The neighbor's egress task records `prefix`, sent with the AS
+        /// path `path`.
+        fn task_sends(&mut self, ident: usize, prefix: &str, id: u32, path: &str) {
+            let prefix: Ipv4Net = prefix.parse().unwrap();
+            let rib = sent_row(IpNet::V4(prefix), id, path);
+            let pet = self.sent_to(ident).pet.as_ref().unwrap();
+            let _ = pet
+                .delta_tx
+                .send(EgressDeltaV4::RecordAdjOut { prefix, rib });
+        }
+
+        fn task_unsends(&mut self, ident: usize, prefix: &str) {
+            let prefix: Ipv4Net = prefix.parse().unwrap();
+            let pet = self.sent_to(ident).pet.as_ref().unwrap();
+            let _ = pet.delta_tx.send(EgressDeltaV4::Withdraw { prefix, id: 0 });
+        }
+
+        /// Take what an egress task says, as the BGP task does, until
+        /// `done` says so.
+        async fn hear_tasks(&mut self, mut done: impl FnMut(&mut Router) -> bool) {
+            let started = std::time::Instant::now();
+            while !done(self) {
+                assert!(started.elapsed() < PATIENCE, "the egress task says nothing");
+                enum Woke {
+                    Tick,
+                    Message(Message),
+                }
+                let woke = tokio::select! {
+                    Some(()) = self.bmp.tick_rx.recv() => Woke::Tick,
+                    Some(message) = self.rx.recv() => Woke::Message(message),
+                };
+                match woke {
+                    Woke::Tick => {
+                        let ribs = Ribs::new(&self.shard, &self.local_rib, &self.peers);
+                        self.bmp.dump_tick(ribs, None);
+                    }
+                    Woke::Message(Message::BmpSent(note)) => {
+                        self.bmp.sent_noted(note, &self.peers);
+                    }
+                    Woke::Message(other) => panic!("not from an egress task: {other:?}"),
+                }
+            }
+        }
+
+        /// Take what the egress tasks say until they have said nothing
+        /// for a while.
+        async fn hear_quiet(&mut self) {
+            let quiet = std::time::Duration::from_millis(200);
+            while let Ok(message) = timeout(quiet, self.rx.recv()).await {
+                match message {
+                    Some(Message::BmpSent(note)) => self.bmp.sent_noted(note, &self.peers),
+                    other => panic!("not from an egress task: {other:?}"),
+                }
+            }
+        }
+
+        /// What the egress task of `ident` counted it is sent.
+        async fn task_count(&mut self, ident: usize, routes: Option<u64>) {
+            let started = std::time::Instant::now();
+            loop {
+                let peer = self.peers.get_by_idx(ident).unwrap();
+                let counted = egress::count(peer, &empty_map()).unwrap();
+                if counted == routes {
+                    return;
+                }
+                assert!(started.elapsed() < PATIENCE, "counted {counted:?}");
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_adj_rib_out_an_egress_task_holds_is_dumped_followed_and_counted() {
+        let station = Station::new().await;
+        let mut router = Router::new();
+        router.add("c1", showing(station.port(), &[(V4, OUT)]));
+        router.sent_neighbor(2, v4_only());
+        router.give_egress_task(2);
+        router.task_sends(2, "10.1.0.0/16", 1, "65001 65009");
+        router.task_sends(2, "10.2.0.0/16", 2, "65001");
+        // Not what the BGP task's own table says: it holds nothing.
+        assert!(router.sent_to(2).adj_out.v4.0.is_empty());
+
+        let mut conn = opened(&mut router, &station, &[65002]).await;
+        router.follow_task(2);
+        router.task_count(2, Some(2)).await;
+        let running = |router: &mut Router| !router.target("c1").dump_running();
+        router.hear_tasks(running).await;
+        assert_eq!(
+            read(&mut conn, 3).await,
+            [
+                "65002/out +10.1.0.0/16 path=65001 65009",
+                "65002/out +10.2.0.0/16 path=65001",
+                "65002/out eor ipv4",
+            ]
+        );
+
+        // A route the task records, and one it withdraws, are told,
+        // once the queue has room.
+        router.task_sends(2, "10.3.0.0/16", 3, "65001 65003");
+        router.task_unsends(2, "10.1.0.0/16");
+        router.hear_quiet().await;
+        assert_eq!(
+            read(&mut conn, 2).await,
+            [
+                "65002/out -10.1.0.0/16",
+                "65002/out +10.3.0.0/16 path=65001 65003",
+            ],
+            "in the order of the prefixes"
+        );
+        router.task_count(2, Some(2)).await;
+        // The session carries IPv4 unicast, as its report says.
+        let cap = router
+            .sent_to(2)
+            .cap_map
+            .entries
+            .entry(CapMultiProtocol::new(&Afi::Ip, &Safi::Unicast))
+            .or_default();
+        cap.send = true;
+        cap.recv = true;
+        let peer = router.peers.get_by_idx(2).unwrap();
+        let egress_v4 = egress::count(peer, &empty_map());
+        assert_eq!(
+            stats::sent(peer, egress_v4),
+            [
+                Stat::AdjRibOutPost(2),
+                Stat::AdjRibOutPostFamily {
+                    afi: 1,
+                    safi: 1,
+                    routes: 2
+                }
+            ]
+        );
+
+        // What is said of an earlier session of the neighbor is not
+        // told: its Peer Down took its routes.
+        let epoch = router.bmp.peers[&2].epoch;
+        let stale = SentV4 {
+            ident: 2,
+            epoch: epoch.wrapping_sub(1),
+            prefix: "10.9.0.0/16".parse().unwrap(),
+            id: 0,
+            row: None,
+        };
+        router
+            .bmp
+            .sent_noted(SentNote::Changes(vec![stale]), &router.peers);
+        router.task_sends(2, "10.4.0.0/16", 4, "65001");
+        router.hear_quiet().await;
+        assert_eq!(
+            read(&mut conn, 1).await,
+            ["65002/out +10.4.0.0/16 path=65001"]
+        );
+
+        // No target: nothing is counted any more.
+        router.bmp.targets.remove("c1");
+        router.bmp.forget_peers();
+        router.bmp.watch_sent(&mut router.peers, &empty_map());
+        router.task_count(2, None).await;
+    }
 }
 
 mod instance {

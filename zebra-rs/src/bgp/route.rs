@@ -288,6 +288,10 @@ pub struct SyncCtx {
     /// enhe_next_hop`): the gate-on egress engines encode with it, and hold
     /// a route back while it is `Missing` (review finding #29).
     pub enhe: EnheNextHop,
+    /// BMP: how the peer's session is reported, and where to — for an
+    /// egress engine that holds its IPv4 unicast Adj-RIB-Out
+    /// (`Peer::bmp_sent`). `None`: nothing is said of it.
+    pub bmp_sent: Option<super::bmp::egress::SentTap>,
 }
 
 /// The RFC 8950 extended next-hop for IPv4 unicast toward one peer: an
@@ -439,6 +443,7 @@ impl SyncCtx {
             attach_unknown_attr: None,
             as_sets_withdraw: true,
             enhe: EnheNextHop::Off,
+            bmp_sent: None,
         }
     }
 }
@@ -36640,6 +36645,7 @@ mod as_sets_withdraw_tests {
             attach_unknown_attr: None,
             as_sets_withdraw: true,
             enhe: crate::bgp::route::EnheNextHop::Off,
+            bmp_sent: None,
         };
         let rib = BgpRib::new(
             2,
@@ -36700,6 +36706,7 @@ mod as_sets_withdraw_tests {
             attach_unknown_attr: None,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
+            bmp_sent: None,
         };
 
         // A VPNv4 row learned from an iBGP RR client: the originating PE
@@ -36793,6 +36800,7 @@ mod as_sets_withdraw_tests {
             attach_unknown_attr: None,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
+            bmp_sent: None,
         };
         // A plain v4-unicast row learned from eBGP (so the iBGP→iBGP
         // suppression doesn't apply), received next-hop 3.3.3.3.
@@ -36864,6 +36872,7 @@ mod as_sets_withdraw_tests {
             attach_unknown_attr: None,
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
+            bmp_sent: None,
         };
         let recv = Ipv4Addr::new(3, 3, 3, 3);
         let mut attr = attr_with_path("65001");

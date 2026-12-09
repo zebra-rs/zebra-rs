@@ -13,8 +13,7 @@ use serde::Serialize;
 use crate::bgp::inst::Bgp;
 use crate::config::Args;
 
-use super::adj_rib_out;
-use super::config::{BmpFamily, BmpView};
+use super::config::BmpView;
 use super::event::BmpScope;
 use super::target::{TargetHandle, TargetState};
 
@@ -108,10 +107,6 @@ struct TargetJson {
     /// The Adj-RIBs-Out.
     #[serde(skip_serializing_if = "Option::is_none")]
     adj_rib_out: Option<DumpJson>,
-    /// The families whose Adj-RIBs-Out the target is shown and the BGP
-    /// task does not hold: an egress task does, and they are not sent.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    adj_rib_out_not_sent: Vec<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     loc_rib: Option<DumpJson>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -250,13 +245,6 @@ fn target_json(name: &str, target: &TargetHandle, now: Instant) -> TargetJson {
         adj_rib_out: target
             .adj_out_dump()
             .map(|(running, dumped)| DumpJson::new(running, dumped)),
-        adj_rib_out_not_sent: target
-            .config
-            .families(BmpView::OutPost)
-            .into_iter()
-            .filter(|family| !adj_rib_out::held_here(*family))
-            .map(BmpFamily::as_str)
-            .collect(),
         loc_rib: target
             .loc_rib()
             .map(|loc_rib| DumpJson::new(loc_rib.dump.is_some(), loc_rib.dumped)),
@@ -375,13 +363,6 @@ fn render(view: &BmpJson) -> Result<String, std::fmt::Error> {
                 adj_rib_out.dump, adj_rib_out.dumped
             )?;
         }
-        if !t.adj_rib_out_not_sent.is_empty() {
-            writeln!(
-                buf,
-                "  Adj-RIB-Out: {} not sent, an egress task holds it",
-                t.adj_rib_out_not_sent.join(", ")
-            )?;
-        }
         if let Some(loc_rib) = &t.loc_rib {
             writeln!(
                 buf,
@@ -470,7 +451,6 @@ mod tests {
             monitor: Vec::new(),
             adj_rib_in: None,
             adj_rib_out: None,
-            adj_rib_out_not_sent: Vec::new(),
             loc_rib: None,
             statistics: None,
             sent: SentJson {
@@ -526,7 +506,6 @@ mod tests {
             ],
             adj_rib_in: Some(DumpJson::new(false, 1200)),
             adj_rib_out: Some(DumpJson::new(true, 30)),
-            adj_rib_out_not_sent: vec!["ipv4"],
             loc_rib: Some(DumpJson::new(true, 4000)),
             queued: 32_768,
             queue_peak: 32_768,
@@ -553,7 +532,7 @@ mod tests {
         assert!(
             out.contains(
                 "  Adj-RIB-Out: initial dump running, 30 routes\n\
-                 \x20 Adj-RIB-Out: ipv4 not sent, an egress task holds it\n"
+                 \x20 Loc-RIB:"
             ),
             "{out}"
         );

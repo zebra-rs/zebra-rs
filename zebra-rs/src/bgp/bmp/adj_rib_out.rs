@@ -56,9 +56,9 @@
 //!   station ([`note_all_v4`]).
 //! * **The other egress models.** With the per-peer egress task (`router
 //!   bgp sharding peer-sharding`) or the per-group one, the IPv4 unicast
-//!   Adj-RIBs-Out are held by those tasks and not by the BGP task: that
-//!   family is then not reported ([`held_here`]), and `show bgp bmp`
-//!   says so.
+//!   Adj-RIBs-Out are held by those tasks and not by the BGP task
+//!   ([`held_here`]): the tasks say what changes in them, answer the
+//!   dump and count them ([`super::egress`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -370,6 +370,12 @@ pub fn note_all_v4(peer: &mut Peer) {
 fn vpn_position<P: TableKey>(after: Option<&Position>) -> Option<RdKey<P>> {
     let key = after?.prefix()?;
     Some(RdKey::new(key.rd?, P::position(Some(key.prefix))?))
+}
+
+/// Where the dump of an IPv4 unicast table that an egress task holds
+/// goes on.
+pub fn v4_position(after: Option<&Position>) -> Option<ipnet::Ipv4Net> {
+    prefix_position(after)
 }
 
 /// Where the walk of a unicast or labeled-unicast table goes on.

@@ -318,6 +318,9 @@ pub enum DumpJob {
         peer: DumpPeer,
         family: BmpFamily,
         after: Option<Position>,
+        /// Where an egress task holds the table: it was asked for the
+        /// chunk and has not answered.
+        asked: bool,
     },
     /// The selected paths: the Loc-RIB.
     LocRib {
@@ -937,6 +940,7 @@ impl TargetHandle {
                 peer: dump.peer(ident)?,
                 family,
                 after,
+                asked: dump.worker().1,
             };
             return Some((job, room, claim));
         }
@@ -1023,6 +1027,40 @@ impl TargetHandle {
             self.feed(name, rib.end_of_rib(family));
         }
         self.adj_out_advance(count, last, done);
+    }
+
+    /// The egress task that holds the table the Adj-RIBs-Out dump is
+    /// walking was asked for the next chunk. Its answer moves the dump
+    /// on ([`Self::dump_sent`]); no tick does until then.
+    pub fn dump_sent_asked(&mut self) {
+        if let Some(dump) = self.feed.as_mut().and_then(|feed| feed.adj_out.as_mut()) {
+            dump.asked();
+        }
+    }
+
+    /// The task asked is gone and did not answer: the next tick asks
+    /// again.
+    pub fn dump_sent_unasked(&mut self) {
+        if let Some(dump) = self.feed.as_mut().and_then(|feed| feed.adj_out.as_mut()) {
+            dump.advance(0, None::<Position>);
+        }
+    }
+
+    /// An egress task answers for a chunk of neighbor `ident`'s IPv4
+    /// unicast Adj-RIB-Out, asked for on `session`. The neighbor as the
+    /// session was told of it, if that is the answer the dump waits for:
+    /// the session is still the one being fed, and its dump is at that
+    /// neighbor's table and has asked.
+    pub fn dump_sent_awaits(&self, session: u64, ident: usize) -> Option<DumpPeer> {
+        let feed = self.feed.as_ref().filter(|feed| feed.session == session)?;
+        let dump = feed.adj_out.as_ref()?;
+        let at = DumpStep::Sent {
+            ident,
+            family: BmpFamily::Ipv4,
+        };
+        (dump.position()?.0 == at && dump.worker().1)
+            .then(|| dump.peer(ident))
+            .flatten()
     }
 
     /// The session that is being fed, if there is one.

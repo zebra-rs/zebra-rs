@@ -120,6 +120,10 @@ pub enum Message {
     /// A BMP target task reports that its session to the monitoring
     /// station opened or closed ([`super::bmp::BmpNotice`]).
     Bmp(super::bmp::BmpNotice),
+    /// BMP: an egress task that holds IPv4 unicast Adj-RIBs-Out says what
+    /// changed in them, or answers the dump of a station's session
+    /// ([`super::bmp::egress::SentNote`]).
+    BmpSent(super::bmp::egress::SentNote),
     /// `router bgp port <0-65535>` changed: close the BGP listen
     /// sockets and reopen them on the (new) configured port — or leave
     /// them closed when the port is 0. Sent by the config callback
@@ -1843,9 +1847,13 @@ impl Bgp {
         prev: Option<super::peer::State>,
         received: Option<bytes::Bytes>,
     ) {
-        let up = self
-            .bmp
-            .session_transition(&mut self.peers, ident, prev, received);
+        let up = self.bmp.session_transition(
+            &mut self.peers,
+            &self.update_groups,
+            ident,
+            prev,
+            received,
+        );
         // The shard workers are told before anything the session sends
         // is handed to them: what they say of the neighbor's Adj-RIB-In
         // from here on is of this session, and is marked so.
@@ -1903,7 +1911,8 @@ impl Bgp {
     /// one running, from the tables of the instance: the shard's, and
     /// the EVPN ones, which are held beside it.
     pub(crate) fn bmp_dump_tick(&mut self) {
-        let ribs = super::bmp::Ribs::new(&self.shard, &self.local_rib, &self.peers);
+        let ribs = super::bmp::Ribs::new(&self.shard, &self.local_rib, &self.peers)
+            .with_groups(&self.update_groups);
         self.bmp.dump_tick(ribs, self.shards.as_ref());
     }
 
@@ -1916,7 +1925,7 @@ impl Bgp {
         due: super::bmp::StatsDue,
         gathered: Option<&super::bmp::stats::StatsGather>,
     ) {
-        let (peers, shard) = (&self.peers, &self.shard);
+        let (peers, shard, groups) = (&self.peers, &self.shard, &self.update_groups);
         let ribs = super::bmp::Ribs::new(shard, &self.local_rib, peers);
         self.bmp.stats_report(due, ribs, |ident, epoch| {
             let peer = peers.get_by_idx(ident)?;
@@ -1929,7 +1938,8 @@ impl Bgp {
                 _ => None,
             };
             let mut stats = super::bmp::stats::neighbor(peer, shard.adj_in(ident), pooled_v4);
-            stats.extend(super::bmp::stats::sent(peer));
+            let egress_v4 = super::bmp::egress::count(peer, groups);
+            stats.extend(super::bmp::stats::sent(peer, egress_v4));
             Some(stats)
         });
     }
@@ -3160,6 +3170,9 @@ impl Bgp {
                     MupCEvent::Listener { .. } | MupCEvent::AssocUp { .. } => {}
                 }
                 self.mup_c_view.apply(ev);
+            }
+            Message::BmpSent(note) => {
+                self.bmp.sent_noted(note, &self.peers);
             }
             Message::Bmp(notice) => {
                 let identity = self.bmp_identity();
@@ -4763,7 +4776,7 @@ impl Bgp {
         // BMP: a station that is shown what the peer is sent is told the
         // same again.
         if let Some(peer) = self.peers.get_mut_by_idx(ident) {
-            self.bmp.sent_again_v4(peer);
+            self.bmp.sent_again_v4(peer, &self.update_groups);
         }
         let Some(peer) = self.peers.get_by_idx(ident) else {
             return;

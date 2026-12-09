@@ -15,6 +15,9 @@
 //! * [`adj_rib_out`] — the Adj-RIBs-Out (RFC 8671), after outbound
 //!   policy, of every family: how their changes are read, and their
 //!   initial dump.
+//! * [`egress`] — the IPv4 unicast Adj-RIBs-Out that an egress task
+//!   holds (the per-peer and the per-group egress models): what the task
+//!   says of them, and how it is followed.
 //! * [`loc_rib`] — the Loc-RIB (RFC 9069): the peer it is reported as, and
 //!   the cursor of its initial dump.
 //! * [`update`] — the UPDATE of a Route Monitoring message, made from a row
@@ -49,6 +52,7 @@
 pub mod adj_rib_in;
 pub mod adj_rib_out;
 pub mod config;
+pub mod egress;
 pub mod event;
 pub mod evpn;
 pub mod flowspec;
@@ -82,6 +86,7 @@ use crate::bgp::route::{BgpRib, LocalRib, LocalRibTable, PathKey};
 use crate::bgp::shard::pool::ShardPool;
 use crate::bgp::shard::{BgpShard, ShardMsg};
 use crate::bgp::tracing::BgpTracing;
+use crate::bgp::update_group::UpdateGroupMap;
 use crate::bgp_bmp_trace;
 
 use adj_rib_in::{DumpPeer, Received, ReceivedLog};
@@ -119,8 +124,23 @@ impl<'a> Ribs<'a> {
     pub fn new(shard: &'a BgpShard, local_rib: &'a LocalRib, peers: &'a PeerMap) -> Self {
         Ribs {
             shard,
-            held: Some(Held { local_rib, peers }),
+            held: Some(Held {
+                local_rib,
+                peers,
+                update_groups: None,
+            }),
         }
+    }
+}
+
+impl<'a> Ribs<'a> {
+    /// The update groups of the instance too: their egress tasks hold
+    /// IPv4 unicast Adj-RIBs-Out under the per-group egress model.
+    pub fn with_groups(mut self, update_groups: &'a UpdateGroupMap) -> Self {
+        if let Some(held) = &mut self.held {
+            held.update_groups = Some(update_groups);
+        }
+        self
     }
 }
 
@@ -297,6 +317,7 @@ impl Bmp {
     pub fn session_transition(
         &mut self,
         peers: &mut PeerMap,
+        update_groups: &UpdateGroupMap,
         ident: usize,
         prev: Option<State>,
         received: Option<bytes::Bytes>,
@@ -308,7 +329,11 @@ impl Bmp {
             (false, true) => match event::peer_up(peer, scope) {
                 Some(up) => {
                     self.sent_session_starts(peer);
-                    Some(self.peer_up(ident, up, PeerFamilies::of(peer)))
+                    let epoch = self.peer_up(ident, up, PeerFamilies::of(peer));
+                    // What it is sent so far is in the egress task's
+                    // table, if one holds it, and in no dump.
+                    self.follow_sent(peer, update_groups, true);
+                    Some(epoch)
                 }
                 None => {
                     tracing::debug!(
@@ -319,6 +344,7 @@ impl Bmp {
                 }
             },
             (true, false) => {
+                peer.bmp_sent = None;
                 let cause = DownCause {
                     reason: peer
                         .last_reset
@@ -560,10 +586,51 @@ impl Bmp {
     /// is followed from here on has nothing noted, and needs nothing: a
     /// change of what a target is shown opens a new session, whose dump
     /// reads the table.
-    pub fn watch_sent(&self, peers: &mut PeerMap) {
+    pub fn watch_sent(&self, peers: &mut PeerMap, update_groups: &UpdateGroupMap) {
         for (_, peer) in peers.iter_mut_all() {
             self.watch_sent_of(peer);
+            self.follow_sent(peer, update_groups, false);
         }
+    }
+
+    /// How the session of `peer` is reported, for an egress task that
+    /// holds its IPv4 unicast Adj-RIB-Out: under the Peer Up it was
+    /// reported with, and whether a target is shown what it is sent.
+    /// `None` when it is not reported, and where no task holds the
+    /// table: the BGP task's own is read where it is, and the egress
+    /// snapshots carry nothing for BMP.
+    fn sent_follow(
+        &self,
+        peer: &peer::Peer,
+        update_groups: &UpdateGroupMap,
+    ) -> Option<egress::SentFollow> {
+        let tasks = !adj_rib_out::held_here(BmpFamily::Ipv4)
+            || egress::holder(peer, Some(update_groups)).is_some();
+        if !self.is_active() || !tasks {
+            return None;
+        }
+        let up = self.peers.get(&peer.ident)?;
+        let shown = self
+            .targets
+            .values()
+            .any(|t| t.config.shows(BmpFamily::Ipv4, BmpView::OutPost));
+        Some(egress::SentFollow {
+            epoch: up.epoch,
+            shown,
+        })
+    }
+
+    /// Keep [`peer::Peer::bmp_sent`] as [`Self::sent_follow`] says, and
+    /// tell the egress task that holds the IPv4 unicast Adj-RIB-Out of
+    /// `peer`, if one does, when that changes — or when `all`: the
+    /// station is to be told all the neighbor holds.
+    pub fn follow_sent(&self, peer: &mut peer::Peer, update_groups: &UpdateGroupMap, all: bool) {
+        let follow = self.sent_follow(peer, update_groups);
+        if follow == peer.bmp_sent && !(all && follow.is_some()) {
+            return;
+        }
+        peer.bmp_sent = follow;
+        egress::tell(peer, update_groups, all);
     }
 
     /// What the turn changed in the Adj-RIBs-Out, each path as it is
@@ -603,8 +670,108 @@ impl Bmp {
     /// The neighbor `peer` is sent all its IPv4 unicast routes again,
     /// with another next hop (RFC 8950): the station is told all of them
     /// again too.
-    pub fn sent_again_v4(&self, peer: &mut peer::Peer) {
+    pub fn sent_again_v4(&self, peer: &mut peer::Peer, update_groups: &UpdateGroupMap) {
         adj_rib_out::note_all_v4(peer);
+        if peer.bmp_sent.is_some() {
+            egress::tell(peer, update_groups, true);
+        }
+    }
+
+    /// An egress task that holds IPv4 unicast Adj-RIBs-Out says what
+    /// changed in them, or answers the dump of a session. `peers` are
+    /// the instance's neighbors. What is said of a session that is not
+    /// the one reported now is dropped: it ended while the note was on
+    /// its way, and its Peer Down took its routes.
+    pub fn sent_noted(&mut self, note: egress::SentNote, peers: &PeerMap) {
+        match note {
+            egress::SentNote::Changes(changes) => self.sent_changes(changes, peers),
+            egress::SentNote::Chunk { asked, chunk } => self.sent_chunk(asked, chunk, peers),
+        }
+    }
+
+    fn sent_changes(&mut self, changes: Vec<egress::SentV4>, peers: &PeerMap) {
+        if !self.targets.values().any(|t| t.is_up()) {
+            return;
+        }
+        let family = BmpFamily::Ipv4;
+        let now = Some(SystemTime::now());
+        for change in changes {
+            let Some(up) = self
+                .peers
+                .get(&change.ident)
+                .filter(|up| up.epoch == change.epoch)
+            else {
+                continue;
+            };
+            let Some(peer) = peers.get_by_idx(change.ident) else {
+                continue;
+            };
+            let rib = NeighborRib::sent(change.ident, up);
+            let key = RouteKey::new(None, change.prefix);
+            let route = match &change.row {
+                Some(row) => {
+                    let sent = adj_rib_out::SentAs::of(peer);
+                    // Held back: the neighbor is not sent it yet.
+                    let Some(path) = sent.path(family, row) else {
+                        continue;
+                    };
+                    let nlri = sent.nlri(family, &key, row);
+                    rib.route_with(family, nlri, row.local_id, path, now)
+                }
+                None => {
+                    let nlri = key.nlri(family, None);
+                    rib.route_with(family, nlri, change.id, RoutePath::default(), now)
+                }
+            };
+            for (name, target) in self.targets.iter_mut() {
+                target.adj_in_route(name, family, BmpView::OutPost, &route);
+            }
+        }
+    }
+
+    /// The answer to the dump of a neighbor's IPv4 unicast Adj-RIB-Out
+    /// that an egress task holds. If the dump that asked still waits for
+    /// it, the chunk is queued and the dump goes on. A task that was gone
+    /// before it answered is asked again, by the next tick: another may
+    /// hold the table now.
+    fn sent_chunk(
+        &mut self,
+        asked: egress::SentAsked,
+        chunk: Option<egress::SentChunk>,
+        peers: &PeerMap,
+    ) {
+        let Some((name, target)) = self
+            .targets
+            .iter_mut()
+            .find(|(_, target)| target.id == asked.target)
+        else {
+            return;
+        };
+        let Some(dumped) = target.dump_sent_awaits(asked.session, asked.ident) else {
+            return;
+        };
+        let current = self.peers.get(&asked.ident).map(|up| up.epoch) == Some(dumped.epoch);
+        match (peers.get_by_idx(asked.ident).filter(|_| current), chunk) {
+            (None, _) => target.dump_skip_sent(),
+            (Some(_), None) => target.dump_sent_unasked(),
+            (Some(peer), Some(chunk)) => {
+                let rib = NeighborRib {
+                    ident: asked.ident,
+                    epoch: dumped.epoch,
+                    families: dumped.families,
+                    post_policy: true,
+                    out: true,
+                };
+                let rows = chunk
+                    .rows
+                    .iter()
+                    .map(|(prefix, rows)| (RouteKey::from(*prefix), rows))
+                    .collect();
+                let sent = adj_rib_out::SentAs::of(peer);
+                target.dump_sent(name, rib, BmpFamily::Ipv4, rows, sent, chunk.done);
+            }
+        }
+        self.arm_tick(None);
     }
 
     /// A target task reports. A notice from a task that is no longer the
@@ -1079,7 +1246,10 @@ impl Bmp {
             };
             // A shard worker was asked for the next chunk: its answer
             // moves this dump on ([`Self::adj_in_gathered`]), not a tick.
-            if matches!(job, DumpJob::Received { asked: true, .. }) {
+            if matches!(
+                job,
+                DumpJob::Received { asked: true, .. } | DumpJob::Sent { asked: true, .. }
+            ) {
                 continue;
             }
             if room > 0 {
@@ -1228,6 +1398,7 @@ impl Bmp {
                         peer,
                         family,
                         after,
+                        ..
                     } => {
                         // As for what it sent: a neighbor that went down
                         // took its routes with it, and one that came up
@@ -1248,6 +1419,23 @@ impl Bmp {
                             out: true,
                         };
                         let after = after.as_ref();
+                        // A table an egress task holds is asked of it.
+                        let groups = held.and_then(|held| held.update_groups);
+                        if family == BmpFamily::Ipv4
+                            && let Some(holder) = egress::holder(sent_to, groups)
+                            && let Some(session) = target.session()
+                        {
+                            let asked = egress::SentAsked {
+                                target: target.id,
+                                session,
+                                ident,
+                            };
+                            let at = adj_rib_out::v4_position(after);
+                            holder.dump(asked, at, room, sent_to.tx.clone());
+                            target.dump_sent_asked();
+                            running |= target.dump_running();
+                            continue;
+                        }
                         adj_rib_out::dump(target, name, rib, sent_to, family, after, room);
                     }
                     DumpJob::LocRib { family, after } => {
