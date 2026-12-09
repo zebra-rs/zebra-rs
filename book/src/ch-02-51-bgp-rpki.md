@@ -177,8 +177,13 @@ the ROAs let it. An `I` in front of one of the router's own networks
 means that neighbors which drop invalid routes will drop this one: a
 ROA is missing, names another AS, or has too short a max-length.
 
-No inbound policy sees an originated route. The policy that can act on
-its state is a neighbor's **outbound** one:
+No inbound policy sees an originated route. A redistributed route can
+be kept from being originated at all by the policy of its
+`redistribute` row (`afi-safi ipv4 { redistribute { static { policy
+NO-INVALID-OUT; } } }`), which sees the state it would have once
+originated; see [Redistributed routes](ch-05-00-policy.md#redistributed-routes).
+The policy that can act on the state of every originated route is a
+neighbor's **outbound** one:
 
 ```
 policy NO-INVALID-OUT {
