@@ -34,8 +34,8 @@ router bgp {
 ```
 
 > **What is sent today.** The session itself, the neighbors' sessions,
-> of IPv4 and IPv6 unicast, [labeled unicast](#labeled-unicast) and
-> [VPN](#vpn-ipv4-and-vpn-ipv6) the
+> of IPv4 and IPv6 unicast, [labeled unicast](#labeled-unicast),
+> [VPN](#vpn-ipv4-and-vpn-ipv6) and [EVPN](#evpn) the
 > Adj-RIBs-In — before and after inbound policy — and the Loc-RIB, and
 > counters and table sizes at an interval: Initiation, Termination, Peer
 > Up, Peer Down, Route Monitoring and Statistics Reports. Of a [VRF](#vrfs) that asks for it
@@ -62,7 +62,7 @@ that is slow or down does not hold up another.
 | `min-retry <1-3600>` | 30 | Seconds before the first new attempt after a failure. |
 | `max-retry <1-86400>` | 720 | The longest wait between attempts, in seconds. |
 | `stats-interval <0-86400>` | 0 | Seconds between [Statistics Reports](#statistics-reports). 0 sends none. |
-| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6\|vpnv4\|vpnv6>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
+| `afi-safi <ipv4\|ipv6\|label-v4\|label-v6\|vpnv4\|vpnv6\|evpn>` | none | An address family whose routes the station is sent, by the name it has under `router bgp afi-safi`. What of it is said inside. |
 | `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
 | `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
 | `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
@@ -404,6 +404,107 @@ prefix under a distinguisher.
 VPN routes are held by BGP's main task at every `router bgp shards`
 count, and are sent from there.
 
+## EVPN
+
+`afi-safi evpn` shows a station the EVPN routes (AFI 25, SAFI 70, RFC
+7432) of the RIBs named under it: what `show bgp evpn` lists.
+
+```
+router bgp {
+  bmp {
+    target collector1 {
+      address 192.0.2.10;
+      port 5000;
+      afi-safi evpn {
+        adj-rib-in-pre;
+        adj-rib-in-post;
+        loc-rib;
+      }
+    }
+  }
+}
+```
+
+An EVPN route is **a route type and its key under a route
+distinguisher**: an Ethernet Auto-Discovery route (type 1), a MAC/IP
+route (type 2), an Inclusive Multicast route (type 3), an Ethernet
+Segment route (type 4), an IP Prefix route (type 5), and the multicast
+ones of RFC 9251 (types 6, 7 and 8). The routes of every type and of
+every distinguisher are one family to a station: it is sent them one
+distinguisher after another, within a distinguisher in the order of
+their types, and the family is closed by one End-of-RIB.
+
+**How a route is sent.** As a neighbor would send it (RFC 7432 section
+7): the NLRI of its route type is in MP_REACH_NLRI of AFI 25 and SAFI
+70, and the next hop — four octets or sixteen, with no distinguisher in
+front — is in the same attribute. The route targets, the encapsulation
+and the router's MAC are among the route's extended communities, and
+the tunnel of an Inclusive Multicast route is in its PMSI Tunnel
+attribute. A route with a path identifier (ADD-PATH) has it in front of
+the NLRI, as the OPENs of the neighbor's Peer Up say.
+
+**What the NLRI says beside the key.** A route is told from the others
+by its distinguisher and the key of its type — the tag and the MAC and
+IP addresses of a MAC/IP route, the tag and the prefix of an IP Prefix
+route. Its NLRI says more than that, and a station is sent all of it:
+
+| Route type | Beside the key |
+| --- | --- |
+| 1, Ethernet Auto-Discovery | the label |
+| 2, MAC/IP | the Ethernet Segment, the label, and the second label of a route that has one |
+| 5, IP Prefix | the Ethernet Segment, the gateway address and the label |
+| 6, 7, 8, multicast | the flags, and the maximum response time of type 8 |
+
+A label is what the neighbor sent in the field: an MPLS label, or the
+VNI where the overlay is VXLAN. A route in which one of these changes
+and nothing else is sent again, as an announcement.
+
+**Which routes.**
+
+- In the **Adj-RIBs-In**, what a neighbor sent of the family, and what
+  inbound policy left of that.
+- In the **Loc-RIB**, the path selected for each route, as `show bgp
+  evpn` marks it with `>`: a route learned from another PE, and a route
+  **the router originates** — the Inclusive Multicast route of a VNI,
+  the MAC/IP route of a station behind it, the IP Prefix route of a
+  VRF's network — under the distinguisher the router gave it. An
+  originated route is no neighbor's, so the Loc-RIB is the one place a
+  station sees it.
+
+**A withdrawal** names the route: its distinguisher and the key of its
+type, with zero in every field of the table above. The path that had
+them is gone.
+
+**The next hop** is the one the route came with, IPv4 or IPv6. A route
+the router originates has the next hop the router holds for it — the
+local address of the VXLAN, for the routes of a VNI. Where a neighbor is
+told another address, that one is written when the route is sent to it.
+A route that has no next hop is sent with `0.0.0.0`.
+
+**A route the router does not accept.** An EVPN route that inbound
+policy denies is not kept in the neighbor's Adj-RIB-In — `show bgp
+neighbor <address> received-routes` does not list it — and neither is
+one of the router's own routes that a neighbor sends back. So
+`adj-rib-in-pre` does not hold it either: the station is sent the route
+as received, and a withdrawal right behind it. This is where EVPN
+differs from [the other families](#the-adj-ribs-in), whose denied
+routes stay in the first RIB.
+
+**The Loc-RIB's Peer Up** lists EVPN among the families monitored, in
+the OPEN nobody sent.
+
+**VRFs.** A [VRF](#vrfs) has no EVPN family: the EVPN table is the
+default instance's. The IP Prefix route a VRF originates is there, under
+the VRF's `rd`, whether or not the VRF itself reports to the target, and
+what a VRF imports from an IP Prefix route is in
+[the VRF's own Loc-RIB](#the-loc-rib-of-a-vrf), as a unicast route.
+
+**Statistics Reports** count EVPN as any other family: a route is a
+route type and its key under a distinguisher.
+
+EVPN routes are held by BGP's main task at every `router bgp shards`
+count, and are sent from there.
+
 ## Statistics Reports
 
 `stats-interval <seconds>` sends the station numbers, every interval: a
@@ -608,9 +709,10 @@ ipv4` and `ipv6` show, the path marked `>` for each prefix: what its
 neighbors sent and policy accepted, what it imports — from a VPN route
 or from another VRF — and what it redistributes or originates.
 
-A VRF has no [labeled unicast](#labeled-unicast) and no
-[VPN family](#vpn-ipv4-and-vpn-ipv6). Where the target is shown the
-Loc-RIB of `label-v4`, `label-v6`, `vpnv4` or `vpnv6`, a VRF's Loc-RIB
+A VRF has no [labeled unicast](#labeled-unicast), no
+[VPN family](#vpn-ipv4-and-vpn-ipv6) and no [EVPN](#evpn). Where the
+target is shown the Loc-RIB of `label-v4`, `label-v6`, `vpnv4`, `vpnv6`
+or `evpn`, a VRF's Loc-RIB
 is announced with the unicast families alone, and a target that is shown
 no unicast Loc-RIB is not sent a VRF's at all.
 
@@ -789,6 +891,7 @@ or not tracing is on. See [Conditional Tracing](ch-02-10-bgp-tracing.md).
 | `bmp monitor ipv4 unicast loc-rib` | `afi-safi ipv4 { loc-rib; }` |
 | `bmp monitor ipv6 unicast …` | the same under `afi-safi ipv6` |
 | `bmp monitor ipv4 vpn …`, `bmp monitor ipv6 vpn …` | the same under `afi-safi vpnv4`, `afi-safi vpnv6` |
+| `bmp monitor l2vpn evpn …` | the same under `afi-safi evpn` |
 | `bmp stats interval MS` | `stats-interval <seconds>` |
 | `bmp targets` under `router bgp AS vrf NAME`, `bmp import-vrf-view NAME` | `bmp target NAME` under `router bgp vrf NAME`, naming a target of the default instance: one session carries the default instance and the VRFs |
 | `bmp mirror`, `bmp listener` | not yet |
