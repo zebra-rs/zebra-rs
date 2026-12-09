@@ -1050,11 +1050,14 @@ impl IsisConfig {
     const DEFAULT_SPF_INITIAL_WAIT_MS: u32 = 50;
     const DEFAULT_SPF_SECONDARY_WAIT_MS: u32 = 200;
     const DEFAULT_SPF_MAXIMUM_WAIT_MS: u32 = 5000;
-    // IOS-XR-style LSP-generation exponential-backoff defaults
-    // (milliseconds). IOS-XR's defaults are 50 ms / 5000 ms / 5000 ms —
-    // a long maximum keeps self-LSP origination spaced out under churn.
+    // LSP-generation exponential-backoff defaults (milliseconds): IOS
+    // XR's `lsp-gen-interval`, 50 / 200 / 5000, the same as its and our
+    // `spf-interval`. The second LSP of a burst waits 200 ms, and the
+    // waits double from there up to five seconds. Releases up to v26.12.2
+    // had classic IOS's 5000 ms secondary wait, which kept the routes
+    // that wait on our own LSP five seconds behind its SPF.
     const DEFAULT_LSP_GEN_INITIAL_WAIT_MS: u32 = 50;
-    const DEFAULT_LSP_GEN_SECONDARY_WAIT_MS: u32 = 5000;
+    const DEFAULT_LSP_GEN_SECONDARY_WAIT_MS: u32 = 200;
     const DEFAULT_LSP_GEN_MAXIMUM_WAIT_MS: u32 = 5000;
     /// ISO 10589 §7.2.5.1: the originatingLSPBufferSize every IS-IS
     /// implementation is required to accept. Larger values are valid
@@ -2482,6 +2485,25 @@ pub(super) fn config_distribute_rib(isis: &mut Isis, mut args: Args, op: ConfigO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With no `lsp-gen-interval` configured, the LSPs of a burst wait
+    /// 50 ms, 200 ms, and then twice the wait before up to five seconds.
+    /// Releases up to v26.12.2 went from 50 ms straight to five seconds.
+    #[test]
+    fn lsp_gen_interval_defaults_ramp_from_200_ms() {
+        let config = IsisConfig::default();
+        let mut throttle = crate::throttle::Throttle::default();
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            waits.push(throttle.schedule(
+                config.lsp_gen_initial_wait(),
+                config.lsp_gen_secondary_wait(),
+                config.lsp_gen_maximum_wait(),
+            ));
+            throttle.mark_run();
+        }
+        assert_eq!(waits, [50, 200, 400, 800, 1600, 3200, 5000, 5000]);
+    }
 
     #[test]
     fn auth_type_parses_yang_enum_names() {
