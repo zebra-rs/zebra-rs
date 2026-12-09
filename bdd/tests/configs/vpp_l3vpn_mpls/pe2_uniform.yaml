@@ -11,6 +11,7 @@ system:
   cradle:
     enabled: true
     grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_l3vpn_mpls_pe2/cradle.sock
+    probe: true
 vrf:
 - name: cust
   ipv4:

@@ -87,6 +87,7 @@ system:
   cradle:
     enabled: true
     grpc-endpoint: unix:$dir/cradle.sock
+    probe: true
 YAML
     fi
     # --claim-main-bgp: zebra-rs is the only BGP speaker of the namespace. A

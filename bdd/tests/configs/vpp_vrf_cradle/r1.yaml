@@ -11,6 +11,7 @@ system:
   cradle:
     enabled: true
     grpc-endpoint: unix:/run/zebra-rs-bdd/vpp/vpp_vrf_cradle_r1/cradle.sock
+    probe: true
 vrf:
 - name: blue
 interface:

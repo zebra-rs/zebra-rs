@@ -5,8 +5,9 @@
 //! empty maps, so every port must be re-applied).
 //!
 //! An external engine (`system cradle enabled` alone) gets [`run_external`]
-//! instead: the same events from probing only — it is never spawned and
-//! never killed.
+//! instead: it is never spawned and never killed. The same events come
+//! from probing with `system cradle probe`; without it the engine is
+//! reported up once and that is all.
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -276,17 +277,48 @@ pub(crate) async fn run(
     }
 }
 
+/// The `Up` of an external engine: no pid, since it is not ours.
+const EXTERNAL_UP: EngineEvent = EngineEvent::Up {
+    pid: None,
+    adopted: true,
+};
+
 /// The supervisor loop for an external engine at one endpoint — one that is
 /// not ours to start or stop, such as VPP serving the cradle API from a
-/// plugin. Probe only: it never spawns a process and never kills one. See
-/// [`watch_external`] for the events.
+/// plugin. It never spawns a process and never kills one. With `probe`
+/// (`system cradle probe`) it probes the endpoint, see [`watch_external`]
+/// for the events; without, it takes the engine to be there, see
+/// [`assume_external`].
 pub(crate) async fn run_external(
     endpoint: String,
+    probe: bool,
     shutdown: watch::Receiver<bool>,
     events: UnboundedSender<EngineEvent>,
 ) {
-    let probe = || crate::fib::cradle::probe_engine(&endpoint);
-    watch_external(&endpoint, probe, shutdown, events).await;
+    if probe {
+        let probe = || crate::fib::cradle::probe_engine(&endpoint);
+        watch_external(&endpoint, probe, shutdown, events).await;
+    } else {
+        assume_external(shutdown, events).await;
+    }
+}
+
+/// [`run_external`] without a probe: the engine is reported `Up` once, at
+/// the start, so that its ports are attached and the FIB mirror is replayed
+/// into it, and `Down` only when `shutdown` flips. Nothing is dialed here,
+/// so an engine that is slow to answer is never mistaken for a dead one —
+/// and one that restarts is not noticed either.
+async fn assume_external(
+    mut shutdown: watch::Receiver<bool>,
+    events: UnboundedSender<EngineEvent>,
+) {
+    let _ = events.send(EXTERNAL_UP);
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            break;
+        }
+    }
+    let _ = events.send(EngineEvent::Down);
 }
 
 /// [`run_external`] over any `probe`. Sends [`EngineEvent::Up`] when the
@@ -305,10 +337,7 @@ async fn watch_external<P, F>(
     P: FnMut() -> F,
     F: Future<Output = Option<EngineProbe>>,
 {
-    const UP: EngineEvent = EngineEvent::Up {
-        pid: None,
-        adopted: true,
-    };
+    const UP: EngineEvent = EXTERNAL_UP;
     // The instance last reported `Up`; `None` while the engine is down.
     let mut up: Option<EngineProbe> = None;
     while !*shutdown.borrow() {
@@ -479,6 +508,21 @@ mod tests {
 
         let w = Watched::start().await;
         assert_eq!(w.stop().await, vec![], "it never went up");
+    }
+
+    /// Without a probe the engine is up from the start until the loop is
+    /// stopped, and nothing else is ever said of it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unprobed_engine_is_up_until_the_loop_stops() {
+        let (events_tx, mut events) = mpsc::unbounded_channel();
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(assume_external(shutdown_rx, events_tx));
+        assert_eq!(events.recv().await, Some(UP));
+        tokio::time::sleep(EXTERNAL_PROBE_INTERVAL * 60).await;
+        assert!(events.try_recv().is_err(), "it is never declared down");
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        assert_eq!(events.recv().await, Some(DOWN));
     }
 
     /// A probe of an engine that hangs takes its whole budget; a stop does

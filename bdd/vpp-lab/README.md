@@ -106,7 +106,8 @@ Each VPP then loads `cradle_plugin.so`, which serves the cradle contract on
 `/run/vpp-lab/<router>/cradle.sock`, and runs with
 `linux-nl { no-route-sync }`. Each zebra-rs gets `system cradle enabled`
 with that socket as its `grpc-endpoint`, which makes VPP an engine it does
-not manage, and is started with `--claim-main-bgp`. The routes of the
+not manage, and `system cradle probe`, so that a VPP which restarts is
+programmed again. It is started with `--claim-main-bgp`. The routes of the
 protocols go to the kernel and to VPP: links, addresses and neighbours
 reach VPP through linux-nl as before, routes through the plugin only.
 

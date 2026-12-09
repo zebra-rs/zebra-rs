@@ -71,6 +71,7 @@ interface enp0s6 {
 | `/system/ebpf/enabled` | `boolean` | `false` | Engine lifecycle: spawn and supervise the data plane. Implies the FIB tee. |
 | `/system/cradle/enabled` | `boolean` | `false` | The FIB tee standalone (for an externally-run engine): program routes / ILM / SRv6 / EVPN into the engine. |
 | `/system/cradle/grpc-endpoint` | `string` | `unix:cradle/grpc` | Endpoint override, shared by the tee and the managed engine. Does not enable the tee. |
+| `/system/cradle/probe` | `boolean` | `false` | Probe an externally-run engine every second and replay into it when it comes back. Off: the engine is taken to be up, and programmed once. |
 | `/interface/ebpf/enabled` | `boolean` | `false` | Per-interface port membership. |
 
 Port membership is **reconciled**: enabling `ebpf` on an interface that does
@@ -120,8 +121,14 @@ the zebra-rs package); zebra-rs finds it at `/usr/bin/cradle` and needs no
 further configuration.
 
 An **external** engine (`system cradle enabled` without `system ebpf`) is
-never started or stopped by zebra-rs. zebra-rs probes its endpoint every
-second instead. When the engine starts answering, its ports are attached and
+never started or stopped by zebra-rs. By default it is not probed either:
+zebra-rs takes it to be there, attaches its ports and replays the programmed
+FIB state into it once, when the tee is enabled, and never declares it down.
+Start such an engine before zebra-rs, and restart zebra-rs after it.
+
+With **`system cradle probe true`** zebra-rs probes the endpoint every
+second (a fresh connection and a `GetStats`, with a budget of two seconds).
+When the engine starts answering, its ports are attached and
 the programmed FIB state is replayed into it, as after a managed respawn;
 when it stops answering, zebra-rs keeps probing until it is back. An engine
 that reports an instance id (a `GetStats` entry named `engine_start_time`)
@@ -129,6 +136,7 @@ is also caught restarting between two probes; one that does not is noticed
 only when a probe goes unanswered. `show ebpf` shows the state:
 
 ```
+  Engine:          external (not probed, taken to be up; never spawned), up 42s
   Engine:          external (probed for liveness; never spawned), up 42s
   Engine:          down (external engine not answering; probing, never spawned), for 12s
 ```
