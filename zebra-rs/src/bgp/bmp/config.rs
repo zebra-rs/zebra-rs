@@ -38,16 +38,19 @@ pub enum BmpFamily {
     VpnV4,
     /// VPN-IPv6 (RFC 4659).
     VpnV6,
+    /// EVPN (RFC 7432).
+    Evpn,
 }
 
 impl BmpFamily {
-    pub const ALL: [BmpFamily; 6] = [
+    pub const ALL: [BmpFamily; 7] = [
         BmpFamily::Ipv4,
         BmpFamily::Ipv6,
         BmpFamily::LabelV4,
         BmpFamily::LabelV6,
         BmpFamily::VpnV4,
         BmpFamily::VpnV6,
+        BmpFamily::Evpn,
     ];
 
     pub fn from_afi_safi(afi_safi: AfiSafi) -> Option<Self> {
@@ -64,6 +67,7 @@ impl BmpFamily {
             BmpFamily::LabelV6 => AfiSafi::new(Afi::Ip6, Safi::MplsLabel),
             BmpFamily::VpnV4 => AfiSafi::new(Afi::Ip, Safi::MplsVpn),
             BmpFamily::VpnV6 => AfiSafi::new(Afi::Ip6, Safi::MplsVpn),
+            BmpFamily::Evpn => AfiSafi::new(Afi::L2vpn, Safi::Evpn),
         }
     }
 
@@ -76,13 +80,18 @@ impl BmpFamily {
             BmpFamily::LabelV6 => "label-v6",
             BmpFamily::VpnV4 => "vpnv4",
             BmpFamily::VpnV6 => "vpnv6",
+            BmpFamily::Evpn => "evpn",
         }
     }
 
-    /// Whether a route of the family has a label in its NLRI (RFC 8277):
-    /// labeled unicast, and VPN.
+    /// Whether a route of the family has a label in front of its prefix
+    /// (RFC 8277): labeled unicast, and VPN. Not EVPN: where a route of
+    /// it has labels they are fields of its own NLRI (RFC 7432 §7).
     pub fn is_labeled(self) -> bool {
-        !matches!(self, BmpFamily::Ipv4 | BmpFamily::Ipv6)
+        matches!(
+            self,
+            BmpFamily::LabelV4 | BmpFamily::LabelV6 | BmpFamily::VpnV4 | BmpFamily::VpnV6
+        )
     }
 
     /// Whether a route of the family has a route distinguisher in front
@@ -519,7 +528,7 @@ impl Bgp {
         }
         // The tables that are here — the Loc-RIB and the Adj-RIBs-In —
         // as the task of a VRF does for its own.
-        self.bmp.watch_ribs(&mut self.shard);
+        self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
     }
 
     /// Record the Peer Up of every session that is Established now.
@@ -548,13 +557,16 @@ mod tests {
             let mut args = Args(std::collections::VecDeque::from([name.to_string()]));
             args.afi_safi().and_then(BmpFamily::from_afi_safi)
         };
-        let names = ["ipv4", "ipv6", "label-v4", "label-v6", "vpnv4", "vpnv6"];
+        let names = [
+            "ipv4", "ipv6", "label-v4", "label-v6", "vpnv4", "vpnv6", "evpn",
+        ];
+        assert_eq!(names.len(), BmpFamily::ALL.len());
         for (name, family) in names.into_iter().zip(BmpFamily::ALL) {
             assert_eq!(named(name), Some(family));
             assert_eq!(family.as_str(), name);
             assert_eq!(BmpFamily::ALL[family.index()], family);
         }
-        assert_eq!(named("evpn"), None);
+        assert_eq!(named("flowspec-ipv4"), None);
     }
 
     #[test]

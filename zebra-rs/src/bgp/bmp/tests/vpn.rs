@@ -634,7 +634,9 @@ async fn a_vpn_family_that_is_not_shown_is_not_sent() {
     // Nobody is shown it: the tables note nothing, and none is marked.
     router.vpn_accept(2, RED, "10.3.0.0/16", "65002", 102);
     router.bmp.targets.clear();
-    router.bmp.watch_ribs(&mut router.shard);
+    router
+        .bmp
+        .watch_ribs(&mut router.shard, &mut router.local_rib);
     assert!(!router.shard.v4vpn[&rd(RED)].4.is_enabled());
     assert!(!router.shard.v4vpn[&rd(BLUE)].4.is_enabled());
     assert!(router.shard.bmp_vpn4.touched_selected.is_empty());

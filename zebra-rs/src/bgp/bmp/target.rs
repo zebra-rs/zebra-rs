@@ -50,7 +50,7 @@ use super::event::{
 };
 use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity, LocRibOwner};
 use super::stats::{StatsGather, WorkerCount};
-use super::tables::RouteKey;
+use super::tables::{Position, RouteKey, RouteName};
 use super::update;
 
 /// Events a session's queue holds before the station counts as not keeping
@@ -285,7 +285,7 @@ struct Feed {
 
 /// The next chunk of a session's initial dump: the table to read, and
 /// the route to go on after.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DumpJob {
     /// The Adj-RIB-In of the neighbor `ident`, which the session was told
     /// of as `peer`.
@@ -293,7 +293,7 @@ pub enum DumpJob {
         ident: usize,
         peer: DumpPeer,
         family: BmpFamily,
-        after: Option<RouteKey>,
+        after: Option<Position>,
         /// Where shard workers hold the table: the worker whose part is
         /// being walked, and whether it was asked for the chunk and has
         /// not answered.
@@ -304,12 +304,12 @@ pub enum DumpJob {
     /// routes.
     Accepted {
         family: BmpFamily,
-        after: Option<RouteKey>,
+        after: Option<Position>,
     },
     /// The selected paths: the Loc-RIB.
     LocRib {
         family: BmpFamily,
-        after: Option<RouteKey>,
+        after: Option<Position>,
     },
 }
 
@@ -805,7 +805,7 @@ impl TargetHandle {
         &mut self,
         name: &str,
         family: BmpFamily,
-        key: RouteKey,
+        key: &impl RouteName,
         row: Option<&BgpRib>,
         time: Option<SystemTime>,
     ) {
@@ -893,7 +893,7 @@ impl TargetHandle {
     /// `count` routes of the table the Adj-RIBs-In dump is walking were
     /// queued, `last` being the last route walked; `done` when the
     /// table ends there.
-    fn adj_in_advance(&mut self, count: usize, last: Option<RouteKey>, done: bool) {
+    fn adj_in_advance(&mut self, count: usize, last: Option<Position>, done: bool) {
         // The session may be gone by now: the queue was full after all.
         let Some(feed) = &mut self.feed else {
             return;
@@ -981,7 +981,7 @@ impl TargetHandle {
         if let Some(feed) = &mut self.feed
             && let Some(dump) = &mut feed.adj_in
         {
-            dump.advance(count, None);
+            dump.advance(count, None::<Position>);
             feed.adj_in_dumped = dump.rows;
             dump.next_worker();
         }
@@ -990,35 +990,35 @@ impl TargetHandle {
     /// Queue `rows` of a neighbor's Adj-RIB-In of `family`, each route
     /// with the paths the neighbor sent for it. Says how many routes
     /// that was and which was the last.
-    fn received_rows<'a>(
+    fn received_rows<'a, K: RouteName>(
         &mut self,
         name: &str,
         rib: &NeighborRib,
         family: BmpFamily,
-        rows: impl Iterator<Item = (RouteKey, &'a [BgpRib])>,
-    ) -> (usize, Option<RouteKey>) {
+        rows: impl Iterator<Item = (K, &'a [BgpRib])>,
+    ) -> (usize, Option<Position>) {
         let mut count = 0;
         let mut last = None;
         for (key, paths) in rows {
             for path in paths {
-                let route = rib.route(family, key, path.remote_id, Some(path), None);
+                let route = rib.route(family, &key, path.remote_id, Some(path), None);
                 self.feed(name, BmpEvent::Route(route));
                 count += 1;
             }
-            last = Some(key);
+            last = Some(key.into());
         }
         (count, last)
     }
 
     /// Queue one chunk of a neighbor's Adj-RIB-In: `rows` of `family`,
-    /// each prefix with the paths the neighbor sent for it, which end the
+    /// each route with the paths the neighbor sent for it, which end the
     /// table when `done`.
-    pub fn dump_received<'a>(
+    pub fn dump_received<'a, K: RouteName>(
         &mut self,
         name: &str,
         rib: NeighborRib,
         family: BmpFamily,
-        rows: impl Iterator<Item = (RouteKey, &'a [BgpRib])>,
+        rows: impl Iterator<Item = (K, &'a [BgpRib])>,
         done: bool,
     ) {
         let (count, last) = self.received_rows(name, &rib, family, rows);
@@ -1029,7 +1029,7 @@ impl TargetHandle {
     }
 
     /// Queue one chunk of what policy left of the neighbors' routes:
-    /// `rows` are prefixes of `family` with their candidate paths, which
+    /// `rows` are routes of `family` with their candidate paths, which
     /// end the table when `done`. A path is reported when it is from a
     /// neighbor the session was told of when it opened, and `current`
     /// still gives that neighbor the epoch it had then. No more than
@@ -1038,11 +1038,11 @@ impl TargetHandle {
     /// End-of-RIB — in a chunk of their own when the routes of this one
     /// leave no room for them, so that a session with many neighbors
     /// does not close its dump with a burst on top of a full chunk.
-    pub fn dump_accepted<'a>(
+    pub fn dump_accepted<'a, K: RouteName>(
         &mut self,
         name: &str,
         family: BmpFamily,
-        rows: impl Iterator<Item = (RouteKey, &'a Vec<BgpRib>)>,
+        rows: impl Iterator<Item = (K, &'a Vec<BgpRib>)>,
         done: bool,
         room: usize,
         current: impl Fn(usize) -> Option<u32>,
@@ -1075,12 +1075,12 @@ impl TargetHandle {
             }
             for path in paths {
                 if let Some(rib) = ribs.get(&path.ident) {
-                    let route = rib.route(family, key, path.remote_id, Some(path), None);
+                    let route = rib.route(family, &key, path.remote_id, Some(path), None);
                     self.feed(name, BmpEvent::Route(route));
                     count += 1;
                 }
             }
-            last = Some(key);
+            last = Some(key.into());
         }
         let done = done && walked_all && (count == 0 || count + ribs.len() <= room);
         if done {
@@ -1095,23 +1095,23 @@ impl TargetHandle {
 
     /// Queue one chunk of the Loc-RIB's dump: `rows` of `family`, which
     /// end the family's table when `done`.
-    pub fn dump_rows<'a>(
+    pub fn dump_rows<'a, K: RouteName>(
         &mut self,
         name: &str,
         family: BmpFamily,
-        rows: impl Iterator<Item = (RouteKey, &'a BgpRib)>,
+        rows: impl Iterator<Item = (K, &'a BgpRib)>,
         done: bool,
     ) {
         let Some(epoch) = self.loc_rib().map(|l| l.up.epoch) else {
             return;
         };
         let mut count = 0;
-        let mut last = None;
+        let mut last: Option<Position> = None;
         for (key, row) in rows {
-            let route = BmpRoute::loc_rib(epoch, family, key, Some(row), None);
+            let route = BmpRoute::loc_rib(epoch, family, &key, Some(row), None);
             self.feed(name, BmpEvent::Route(route));
             count += 1;
-            last = Some(key);
+            last = Some(key.into());
         }
         if done {
             self.feed(
@@ -1628,7 +1628,7 @@ impl TargetTask {
                 let Some(update) = update::route(&route) else {
                     tracing::warn!(
                         bmp_target = %self.name,
-                        prefix = %route.prefix,
+                        route = %route.nlri,
                         "bmp: a route has no encoding as an UPDATE; not reported",
                     );
                     return;

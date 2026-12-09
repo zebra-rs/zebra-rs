@@ -16,14 +16,19 @@ use tokio::time::timeout;
 
 use crate::bgp::inst::Message;
 use crate::bgp::peer;
+use crate::bgp::peer_map::PeerMap;
+use crate::bgp::route::LocalRib;
 use crate::bgp::shard::BgpShard;
 use crate::context::ProtoContext;
 
 use super::event::{DownCause, notification_bytes};
 use super::target::{QUEUE_LEN, SysInfo, TargetHandle, TargetState};
-use super::{Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity, LocRibOwner, StatsDue};
+use super::{
+    Bmp, BmpFamily, BmpNotice, BmpTargetConfig, LocRibIdentity, LocRibOwner, Ribs, StatsDue,
+};
 
 mod adj_rib_in;
+mod evpn;
 mod labeled;
 mod loc_rib;
 mod stats;
@@ -133,6 +138,11 @@ fn identity() -> LocRibIdentity {
 struct Router {
     bmp: Bmp,
     shard: BgpShard,
+    /// The tables the BGP task holds beside its shard: the EVPN ones.
+    local_rib: LocalRib,
+    /// The neighbors, each with the Adj-RIB-In the shard does not hold.
+    /// None here: a neighbor is what `Bmp::peer_up` was told.
+    peers: PeerMap,
     identity: LocRibIdentity,
     /// The round of Statistics Reports the last notice asked for, if it
     /// asked for one the BGP task would make.
@@ -156,6 +166,8 @@ impl Router {
         Router {
             bmp: Bmp::default(),
             shard,
+            local_rib: LocalRib::default(),
+            peers: PeerMap::new(),
             identity: identity(),
             due: None,
             tx,

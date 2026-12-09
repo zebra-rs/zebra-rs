@@ -51,7 +51,7 @@ impl Router {
     /// takes, as a commit leaves them (`Bgp::apply_bmp_commit_diff`).
     pub(super) fn shown(&mut self, station: &Station, views: &[(BmpFamily, BmpView)]) {
         self.add("c1", showing(station.port(), views));
-        self.bmp.watch_ribs(&mut self.shard);
+        self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
     }
 
     /// The neighbor sends the labeled route `prefix` under `label`: into

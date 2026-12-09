@@ -767,10 +767,10 @@ mod tests {
             .take()
             .into_iter()
             .map(|change| {
-                let label = change.label.map(|label| label.label);
+                let label = change.nlri.label().map(|label| label.label);
                 (
                     change.family,
-                    change.key.prefix,
+                    change.nlri.prefix(),
                     change.attr.is_some(),
                     label,
                 )
@@ -874,7 +874,7 @@ mod tests {
             .bmp_received
             .take()
             .iter()
-            .map(|r| (r.key.prefix.to_string(), r.attr.is_some()))
+            .map(|r| (r.nlri.prefix().to_string(), r.attr.is_some()))
             .collect();
         assert_eq!(
             said,
@@ -956,8 +956,8 @@ mod tests {
             .take()
             .into_iter()
             .map(|change| {
-                let label = change.label.map(|label| label.label);
-                let key = (change.key.rd, change.key.prefix);
+                let label = change.nlri.label().map(|label| label.label);
+                let key = (change.nlri.rd(), change.nlri.prefix());
                 (change.family, key, label, change.nexthop)
             })
             .collect();

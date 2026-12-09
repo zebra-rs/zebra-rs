@@ -35,20 +35,28 @@
 //!   the worker was told of for the neighbor
 //!   ([`ShardMsg::BmpPeer`](crate::bgp::shard::ShardMsg::BmpPeer)): what
 //!   a worker noted of a session that has ended since is not passed on.
+//! * **EVPN.** A neighbor's EVPN routes are on the peer, not in the
+//!   shard, and named by the key of their route type ([`super::evpn`]).
+//!   They are noted in the same log, where the receive path writes that
+//!   table, and dumped behind the other families of the neighbor. The
+//!   table does not keep an EVPN route the router turns down — one
+//!   inbound policy denies, or one of the router's own that comes back —
+//!   so the pre-policy view has it announced and withdrawn at once.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::IpAddr;
 use std::ops::Bound;
 use std::sync::Arc;
 
-use bgp_packet::{BgpAttr, Label};
+use bgp_packet::{BgpAttr, EvpnPrefix, RouteDistinguisher};
 
 use crate::bgp::adj_rib::{AdjRibTable, In};
-use crate::bgp::route::{BgpRib, same_candidate};
+use crate::bgp::route::{BgpRib, same_candidate, same_evpn_candidate};
 
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
-use super::event::{self, PeerFamilies};
-use super::tables::RouteKey;
+use super::event::{self, BmpNlri, PeerFamilies};
+use super::evpn;
+use super::tables::{Position, RouteKey, RouteName};
 
 /// One change to a neighbor's Adj-RIB-In.
 #[derive(Debug, Clone)]
@@ -56,15 +64,14 @@ pub struct Received {
     /// The neighbor, by `Peer::ident`.
     pub ident: usize,
     pub family: BmpFamily,
-    /// The route: its prefix, under its route distinguisher in a VPN
-    /// family.
-    pub key: RouteKey,
+    /// The route, as the row says it: a prefix — under its route
+    /// distinguisher in a VPN family, with the label the neighbor gave
+    /// it in a family that has one — or an EVPN route.
+    pub nlri: BmpNlri,
     /// The path identifier the neighbor gave, zero when it gives none.
     pub path_id: u32,
     /// The attributes, as the Adj-RIB-In keeps them. `None`: withdrawn.
     pub attr: Option<Arc<BgpAttr>>,
-    /// The label the neighbor gave a route of a family that has one.
-    pub label: Option<Label>,
     /// The next hop the row keeps apart from its attributes
     /// ([`BmpRoute::nexthop`](super::event::BmpRoute::nexthop)).
     pub nexthop: Option<IpAddr>,
@@ -81,8 +88,10 @@ pub struct Received {
 /// It is written by the shard that holds the tables, where a path is put
 /// in or taken out ([`BgpShard::adj_in_add_v4`] and its siblings), so it
 /// says what the tables say: the dump of a session and the changes after
-/// it are read from the same rows. It is off unless a target is shown
-/// the view, per family. A shard worker keeps one for the IPv4 unicast
+/// it are read from the same rows. The EVPN tables are on the peer, not
+/// in the shard; the receive path that writes them tells the log there
+/// ([`Self::added_evpn`], [`Self::removed_evpn`]). It is off unless a
+/// target is shown the view, per family. A shard worker keeps one for the IPv4 unicast
 /// tables it holds, hands it over with each answer
 /// ([`Self::take_stamped`]), and the BGP task puts that at the end of
 /// its own ([`Self::extend`]).
@@ -142,11 +151,57 @@ impl ReceivedLog {
         self.log.push(Received {
             ident,
             family,
-            key: key.into(),
+            nlri: key.into().nlri(family, Some(new)),
             path_id: new.remote_id,
             attr: Some(new.attr.clone()),
-            label: new.label.filter(|_| family.is_labeled()),
             nexthop: event::nexthop(family, Some(new)),
+            epoch: None,
+        });
+    }
+
+    /// [`Self::added`] for the EVPN route `(rd, prefix)`.
+    pub fn added_evpn(
+        &mut self,
+        ident: usize,
+        rd: &RouteDistinguisher,
+        prefix: &EvpnPrefix,
+        old: Option<&BgpRib>,
+        new: &BgpRib,
+    ) {
+        let family = BmpFamily::Evpn;
+        if !self.wants(family) || old.is_some_and(|old| same_evpn_candidate(old, new)) {
+            return;
+        }
+        self.log.push(Received {
+            ident,
+            family,
+            nlri: BmpNlri::Evpn(evpn::announced(rd, prefix, new)),
+            path_id: new.remote_id,
+            attr: Some(new.attr.clone()),
+            nexthop: None,
+            epoch: None,
+        });
+    }
+
+    /// [`Self::removed`] for the EVPN route `(rd, prefix)`.
+    pub fn removed_evpn(
+        &mut self,
+        ident: usize,
+        rd: &RouteDistinguisher,
+        prefix: &EvpnPrefix,
+        path_id: u32,
+    ) {
+        let family = BmpFamily::Evpn;
+        if !self.wants(family) {
+            return;
+        }
+        self.log.push(Received {
+            ident,
+            family,
+            nlri: BmpNlri::Evpn(evpn::withdrawn(rd, prefix)),
+            path_id,
+            attr: None,
+            nexthop: None,
             epoch: None,
         });
     }
@@ -166,10 +221,9 @@ impl ReceivedLog {
         self.log.push(Received {
             ident,
             family,
-            key: key.into(),
+            nlri: key.into().nlri(family, None),
             path_id,
             attr: None,
-            label: None,
             nexthop: None,
             epoch: None,
         });
@@ -232,7 +286,7 @@ pub struct AdjInDump {
     /// walked.
     steps: VecDeque<DumpStep>,
     /// The last route sent of that table; `None` before its first.
-    after: Option<RouteKey>,
+    after: Option<Position>,
     /// When shard workers hold the table: the worker whose part of it is
     /// being walked. `after` is a position in that part.
     worker: usize,
@@ -288,8 +342,8 @@ impl AdjInDump {
     }
 
     /// The table being walked, and the route to go on after.
-    pub fn position(&self) -> Option<(DumpStep, Option<RouteKey>)> {
-        self.steps.front().map(|step| (*step, self.after))
+    pub fn position(&self) -> Option<(DumpStep, Option<Position>)> {
+        self.steps.front().map(|step| (*step, self.after.clone()))
     }
 
     /// The neighbor the session was told of under `ident`.
@@ -314,11 +368,11 @@ impl AdjInDump {
     }
 
     /// `rows` routes were sent, the last route walked being `last`.
-    pub fn advance(&mut self, rows: usize, last: Option<RouteKey>) {
+    pub fn advance(&mut self, rows: usize, last: Option<impl Into<Position>>) {
         self.rows += rows as u64;
         self.asked = false;
-        if last.is_some() {
-            self.after = last;
+        if let Some(last) = last {
+            self.after = Some(last.into());
         }
     }
 
@@ -473,10 +527,10 @@ mod tests {
         let said: Vec<(usize, String, u32, bool)> = taken
             .iter()
             .map(|r| {
-                assert_eq!(r.key.rd, None);
+                assert_eq!(r.nlri.rd(), None);
                 (
                     r.ident,
-                    r.key.prefix.to_string(),
+                    r.nlri.prefix().to_string(),
                     r.path_id,
                     r.attr.is_some(),
                 )
@@ -663,7 +717,7 @@ mod tests {
         let last = RouteKey::from(last);
         dump.advance(3, Some(last));
         assert_eq!(dump.worker(), (0, false), "answered");
-        assert_eq!(dump.position().unwrap().1, Some(last));
+        assert_eq!(dump.position().unwrap().1, Some(last.into()));
 
         dump.asked();
         dump.next_worker();
@@ -716,16 +770,16 @@ mod tests {
         let last: IpNet = "10.0.0.0/8".parse().unwrap();
         let last = RouteKey::from(last);
         dump.advance(3, Some(last));
-        assert_eq!(dump.position().unwrap().1, Some(last));
+        assert_eq!(dump.position().unwrap().1, Some(last.into()));
         // A chunk that held nothing leaves the position where it was.
-        dump.advance(0, None);
-        assert_eq!(dump.position().unwrap().1, Some(last));
+        dump.advance(0, None::<Position>);
+        assert_eq!(dump.position().unwrap().1, Some(last.into()));
         assert!(!dump.step_done());
         assert_eq!(
             dump.position(),
             Some((DumpStep::Accepted { family: V4 }, None))
         );
-        dump.advance(2, None);
+        dump.advance(2, None::<Position>);
         assert!(dump.step_done());
         assert_eq!(dump.position(), None);
         assert_eq!(dump.rows, 5);

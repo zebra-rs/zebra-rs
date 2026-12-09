@@ -1760,7 +1760,7 @@ mod tests {
                 .bmp_received
                 .take()
                 .iter()
-                .map(|r| (r.key.prefix.to_string(), r.attr.is_some()))
+                .map(|r| (r.nlri.prefix().to_string(), r.attr.is_some()))
                 .collect()
         };
         assert_eq!(
@@ -1817,7 +1817,10 @@ mod tests {
                     run,
                     changes
                         .iter()
-                        .map(|r| (r.ident, r.key.prefix.to_string(), r.epoch, r.attr.is_some()))
+                        .map(|r| {
+                            let prefix = r.nlri.prefix().to_string();
+                            (r.ident, prefix, r.epoch, r.attr.is_some())
+                        })
                         .collect(),
                 )),
                 _ => None,

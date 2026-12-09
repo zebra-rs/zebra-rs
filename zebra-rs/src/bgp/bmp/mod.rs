@@ -16,8 +16,12 @@
 //!   the cursor of its initial dump.
 //! * [`update`] — the UPDATE of a Route Monitoring message, made from a row
 //!   of the RIB.
-//! * [`tables`] — where the routes of each family are kept: unicast,
-//!   labeled unicast and VPN, of IPv4 and of IPv6 ([`BmpFamily`]).
+//! * [`tables`] — where the routes of each family of prefixes are kept:
+//!   unicast, labeled unicast and VPN, of IPv4 and of IPv6
+//!   ([`BmpFamily`]).
+//! * [`evpn`] — EVPN, whose routes are no prefixes and whose tables the
+//!   shard does not hold: its key, what notes its changes, and the walk
+//!   of its tables.
 //! * [`stats`] — the Statistics Reports (RFC 7854 §4.8), sent every
 //!   `stats-interval`.
 //! * [`show`] — `show bgp bmp`.
@@ -43,6 +47,7 @@
 pub mod adj_rib_in;
 pub mod config;
 pub mod event;
+pub mod evpn;
 pub mod loc_rib;
 pub mod open_log;
 pub mod show;
@@ -65,7 +70,7 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use crate::bgp::adj_rib::{AdjRibTable, In};
 use crate::bgp::peer::{self, State};
 use crate::bgp::peer_map::PeerMap;
-use crate::bgp::route::{BgpRib, LocalRibTable};
+use crate::bgp::route::{BgpRib, LocalRib, LocalRibTable};
 use crate::bgp::shard::pool::ShardPool;
 use crate::bgp::shard::{BgpShard, ShardMsg};
 use crate::bgp::tracing::BgpTracing;
@@ -78,16 +83,43 @@ pub use event::{
     StatsDue,
 };
 use event::{NeighborRib, RoutePath};
+use evpn::EvpnKey;
+pub use evpn::EvpnTables;
 pub use loc_rib::{LocRibIdentity, LocRibOwner};
 use stats::{StatsGather, WorkerCount};
 pub use tables::RouteKey;
-use tables::{ByAfi, TableKey, TableSet};
+use tables::{ByAfi, Position, RouteName, TableKey, TableSet};
 pub use target::TargetSeed;
 use target::{DumpJob, TargetHandle};
 
 /// How long a dump that found every queue half full waits before it looks
 /// again.
 const DUMP_PARK: Duration = Duration::from_millis(20);
+
+/// The tables of an instance a dump walks and a Statistics Report
+/// counts: the ones its shard holds, and the EVPN ones, which the BGP
+/// task holds beside it. A shard alone stands for an instance without
+/// those.
+#[derive(Clone, Copy)]
+pub struct Ribs<'a> {
+    pub shard: &'a BgpShard,
+    pub evpn: Option<EvpnTables<'a>>,
+}
+
+impl<'a> Ribs<'a> {
+    pub fn new(shard: &'a BgpShard, local_rib: &'a LocalRib, peers: &'a PeerMap) -> Self {
+        Ribs {
+            shard,
+            evpn: Some(EvpnTables { local_rib, peers }),
+        }
+    }
+}
+
+impl<'a> From<&'a BgpShard> for Ribs<'a> {
+    fn from(shard: &'a BgpShard) -> Self {
+        Ribs { shard, evpn: None }
+    }
+}
 
 /// What the default instance tells the task of a VRF about the targets
 /// the VRF reports to.
@@ -443,13 +475,21 @@ impl Bmp {
     /// candidate paths for what policy left of the Adj-RIBs-In, and what
     /// the neighbors send for what was received. Run whenever the
     /// targets, or what they are shown, may have changed.
-    pub fn watch_ribs(&self, shard: &mut BgpShard) {
+    ///
+    /// `shard` holds the tables of the families of prefixes, and the log
+    /// of what the neighbors send, of every family; `local_rib` the
+    /// EVPN tables.
+    pub fn watch_ribs(&self, shard: &mut BgpShard, local_rib: &mut LocalRib) {
         let shown = |family, view| self.targets.values().any(|t| t.config.shows(family, view));
         for family in BmpFamily::ALL {
             let loc_rib = self.loc_rib_owner.is_some()
                 && self.from.holds(family)
                 && shown(family, BmpView::LocRib);
-            tables::watch(shard, family, loc_rib, shown(family, BmpView::PostPolicy));
+            let candidates = shown(family, BmpView::PostPolicy);
+            match family {
+                BmpFamily::Evpn => local_rib.bmp_evpn.watch(loc_rib, candidates),
+                _ => tables::watch(shard, family, loc_rib, candidates),
+            }
             shard
                 .bmp_received
                 .set_enabled(family, shown(family, BmpView::PrePolicy));
@@ -582,17 +622,18 @@ impl Bmp {
     ///
     /// `neighbor` gives what is said of a neighbor, by its ident and the
     /// epoch of its Peer Up; `None` leaves that neighbor out of this
-    /// round. `shard` holds the Loc-RIB's tables.
+    /// round. `ribs` holds the Loc-RIB's tables.
     ///
     /// The round is sent whole or not at all: when the session's queue
     /// has no room for it ([`TargetHandle::stats_feed`]) it is counted
     /// as skipped, and the station hears the same from the next.
-    pub fn stats_report(
+    pub fn stats_report<'a>(
         &mut self,
         due: StatsDue,
-        shard: &BgpShard,
+        ribs: impl Into<Ribs<'a>>,
         mut neighbor: impl FnMut(usize, u32) -> Option<Vec<bmp_packet::Stat>>,
     ) {
+        let ribs = ribs.into();
         let peers = &self.peers;
         let Some(target) = self
             .targets
@@ -619,7 +660,7 @@ impl Bmp {
                 peer: BmpPeerId::LocRib,
                 epoch: loc_rib.up.epoch,
                 time,
-                stats: stats::loc_rib(shard, &loc_rib.families),
+                stats: stats::loc_rib(ribs, &loc_rib.families),
             });
         }
         if !target.stats_feed(round) {
@@ -651,10 +692,61 @@ impl Bmp {
 
     /// Once per turn of the BGP task's loop: tell the targets what the
     /// turn changed in the RIBs they are shown. `shard` holds the tables
-    /// — at N>1 main's mirror of the pool's IPv4 table, which is as good.
+    /// — at N>1 main's mirror of the pool's IPv4 table, which is as good
+    /// — but for the EVPN ones, which [`Self::evpn_upkeep`] is given
+    /// after this.
     pub fn upkeep(&mut self, shard: &mut BgpShard, identity: Option<LocRibIdentity>) {
         self.adj_rib_in_upkeep(shard);
         self.loc_rib_upkeep(shard, identity);
+    }
+
+    /// [`Self::upkeep`] for the EVPN tables, which `local_rib` holds:
+    /// what the turn changed in what policy left of the neighbors'
+    /// routes, then in the Loc-RIB. What the neighbors sent is in the
+    /// log the families share, and [`Self::upkeep`] has told it. Run
+    /// after that: it is what announces the Loc-RIB the routes go
+    /// under.
+    ///
+    /// The journal names the routes and paths that changed, not how;
+    /// each is reported as it is now, so one that changed twice is
+    /// reported once.
+    pub fn evpn_upkeep(&mut self, local_rib: &mut LocalRib) {
+        if local_rib.bmp_evpn.is_empty() {
+            return;
+        }
+        let family = BmpFamily::Evpn;
+        let now = Some(SystemTime::now());
+
+        // Taken whether or not a session is fed: what changed is in the
+        // tables, where the dump of the next session finds it.
+        let mut paths = local_rib.bmp_evpn.candidates.take();
+        if self.targets.values().any(|t| t.is_up()) {
+            paths.sort_unstable();
+            paths.dedup();
+            for (key, ident, id) in paths {
+                let row = local_rib
+                    .evpn
+                    .get(&key.rd)
+                    .and_then(|table| table.cands.get(&key.prefix))
+                    .and_then(|rows| rows.iter().find(|r| r.ident == ident && r.remote_id == id));
+                self.accepted(family, &key, (ident, id), row, now);
+            }
+        }
+
+        let mut routes = local_rib.bmp_evpn.selected.take();
+        if self.targets.values().any(|t| t.loc_rib().is_some()) {
+            routes.sort_unstable();
+            routes.dedup();
+            for key in routes {
+                let row = local_rib
+                    .evpn
+                    .get(&key.rd)
+                    .and_then(|table| table.selected.get(&key.prefix));
+                for (name, target) in self.targets.iter_mut() {
+                    target.loc_rib_route(name, family, &key, row, now);
+                }
+            }
+        }
     }
 
     /// What the turn changed in the Adj-RIBs-In: first in what the
@@ -691,12 +783,11 @@ impl Bmp {
             }
             let path = RoutePath {
                 attr: change.attr,
-                label: change.label,
                 nexthop: change.nexthop,
             };
             let route = NeighborRib::of(change.ident, up, false).route_with(
                 change.family,
-                change.key,
+                change.nlri,
                 change.path_id,
                 path,
                 now,
@@ -710,7 +801,7 @@ impl Bmp {
         // a session is fed.
         for family in BmpFamily::ALL {
             tables::candidate_changes(shard, family, fed, |key, ident, id, row| {
-                self.accepted(family, key, (ident, id), row, now)
+                self.accepted(family, &key, (ident, id), row, now)
             });
         }
     }
@@ -722,7 +813,7 @@ impl Bmp {
     fn accepted(
         &mut self,
         family: BmpFamily,
-        key: RouteKey,
+        key: &impl RouteName,
         path: (usize, u32),
         row: Option<&BgpRib>,
         time: Option<SystemTime>,
@@ -758,7 +849,7 @@ impl Bmp {
         for family in BmpFamily::ALL {
             tables::selected_changes(shard, family, shown, |key, row| {
                 for (name, target) in self.targets.iter_mut() {
-                    target.loc_rib_route(name, family, key, row, now);
+                    target.loc_rib_route(name, family, &key, row, now);
                 }
             });
         }
@@ -803,8 +894,10 @@ impl Bmp {
     /// One chunk of every initial dump that is running, then a wake-up
     /// for the next. A dump whose queue is half full does nothing this
     /// time; when none could, the next look is a little later, and the
-    /// target tasks write meanwhile.
-    pub fn dump_tick(&mut self, shard: &BgpShard, pool: Option<&ShardPool>) {
+    /// target tasks write meanwhile. `ribs` holds the tables; an
+    /// instance without EVPN tables has an empty one of each.
+    pub fn dump_tick<'a>(&mut self, ribs: impl Into<Ribs<'a>>, pool: Option<&ShardPool>) {
+        let Ribs { shard, evpn } = ribs.into();
         self.tick_armed = false;
         let mut running = false;
         let mut moved = false;
@@ -854,7 +947,12 @@ impl Bmp {
                                     target: target.id,
                                     session,
                                     ident,
-                                    after: Ipv4Net::position(after.map(|key| key.prefix)),
+                                    after: Ipv4Net::position(
+                                        after
+                                            .as_ref()
+                                            .and_then(Position::prefix)
+                                            .map(|key| key.prefix),
+                                    ),
                                     max: room,
                                 },
                             );
@@ -867,45 +965,65 @@ impl Bmp {
                             families: peer.families,
                             post_policy: false,
                         };
-                        let at = Walk {
-                            name,
-                            family,
-                            after,
-                            room,
-                        };
+                        let at = Walk::new(name, family, &after, room);
                         // A neighbor that has sent nothing yet has no
                         // table: its Adj-RIB-In is empty, and ends at
                         // once with its End-of-RIB.
-                        match shard.adj_in(ident).map(|held| tables::adj_in(held, family)) {
-                            Some(ByAfi::V4(tables)) => received_chunk(target, at, rib, tables),
-                            Some(ByAfi::V6(tables)) => received_chunk(target, at, rib, tables),
-                            None => {
-                                target.dump_received(name, rib, family, std::iter::empty(), true)
+                        let none = std::iter::empty::<(RouteKey, &[BgpRib])>;
+                        if family == BmpFamily::Evpn {
+                            match evpn.and_then(|tables| tables.adj_in(ident)) {
+                                Some(tables) => {
+                                    let (rows, done) = evpn::received_after(tables, at.evpn, room);
+                                    let rows =
+                                        rows.into_iter().map(|(key, rows)| (key, rows.as_slice()));
+                                    target.dump_received(name, rib, family, rows, done);
+                                }
+                                None => target.dump_received(name, rib, family, none(), true),
+                            }
+                        } else {
+                            match shard
+                                .adj_in(ident)
+                                .and_then(|held| tables::adj_in(held, family))
+                            {
+                                Some(ByAfi::V4(tables)) => received_chunk(target, at, rib, tables),
+                                Some(ByAfi::V6(tables)) => received_chunk(target, at, rib, tables),
+                                None => target.dump_received(name, rib, family, none(), true),
                             }
                         }
                     }
                     DumpJob::Accepted { family, after } => {
-                        let at = Walk {
-                            name,
-                            family,
-                            after,
-                            room,
-                        };
+                        let at = Walk::new(name, family, &after, room);
                         match tables::ribs(shard, family) {
-                            ByAfi::V4(tables) => accepted_chunk(target, at, tables, epoch_of),
-                            ByAfi::V6(tables) => accepted_chunk(target, at, tables, epoch_of),
+                            Some(ByAfi::V4(tables)) => accepted_chunk(target, at, tables, epoch_of),
+                            Some(ByAfi::V6(tables)) => accepted_chunk(target, at, tables, epoch_of),
+                            // EVPN.
+                            None => {
+                                let (rows, done) = match evpn {
+                                    Some(tables) => {
+                                        evpn::candidates_after(tables.ribs(), at.evpn, room)
+                                    }
+                                    None => (Vec::new(), true),
+                                };
+                                let rows = rows.into_iter();
+                                target.dump_accepted(name, family, rows, done, room, epoch_of);
+                            }
                         }
                     }
                     DumpJob::LocRib { family, after } => {
-                        let at = Walk {
-                            name,
-                            family,
-                            after,
-                            room,
-                        };
+                        let at = Walk::new(name, family, &after, room);
                         match tables::ribs(shard, family) {
-                            ByAfi::V4(tables) => selected_chunk(target, at, tables),
-                            ByAfi::V6(tables) => selected_chunk(target, at, tables),
+                            Some(ByAfi::V4(tables)) => selected_chunk(target, at, tables),
+                            Some(ByAfi::V6(tables)) => selected_chunk(target, at, tables),
+                            // EVPN.
+                            None => {
+                                let (rows, done) = match evpn {
+                                    Some(tables) => {
+                                        evpn::selected_after(tables.ribs(), at.evpn, room)
+                                    }
+                                    None => (Vec::new(), true),
+                                };
+                                target.dump_rows(name, family, rows.into_iter(), done);
+                            }
                         }
                     }
                 }
@@ -970,13 +1088,26 @@ pub struct Gathered {
 }
 
 /// Where a dump is in the tables of `family` on the session of the
-/// target `name`: the route to go on after, and the routes there is room
-/// for.
+/// target `name`: the route to go on after — in a family of prefixes, or
+/// in EVPN — and the routes there is room for.
 struct Walk<'a> {
     name: &'a str,
     family: BmpFamily,
     after: Option<RouteKey>,
+    evpn: Option<&'a EvpnKey>,
     room: usize,
+}
+
+impl<'a> Walk<'a> {
+    fn new(name: &'a str, family: BmpFamily, after: &'a Option<Position>, room: usize) -> Self {
+        Walk {
+            name,
+            family,
+            after: after.as_ref().and_then(Position::prefix),
+            evpn: after.as_ref().and_then(Position::evpn),
+            room,
+        }
+    }
 }
 
 /// Queue the next chunk of a neighbor's Adj-RIB-In: of `tables`, as
