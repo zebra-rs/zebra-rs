@@ -52,6 +52,7 @@ module zebra-bgp-bmp {
                adj-rib-in-pre;
                adj-rib-in-post;
                loc-rib;
+               adj-rib-out-post;
              }
            }
          }
@@ -66,12 +67,15 @@ module zebra-bgp-bmp {
      Sent today: Initiation, Termination, Peer Up / Peer Down for the
      neighbors of the default instance, Route Monitoring for the
      Adj-RIBs-In (before and after inbound policy) and the Loc-RIB of
-     the families named under `afi-safi`, and Statistics Reports every
-     `stats-interval`. The Adj-RIBs-Out are not sent yet; their leaves
-     arrive with them.";
+     the families named under `afi-safi`, for the Adj-RIBs-Out (after
+     outbound policy) of IPv4 and IPv6 unicast, and Statistics Reports
+     every `stats-interval`. The Adj-RIBs-Out of the other families,
+     and those before outbound policy, are not sent.";
 
   reference
     "RFC 7854: BGP Monitoring Protocol (BMP)
+     RFC 8671: Support for Adj-RIB-Out in the BGP Monitoring Protocol
+     (BMP)
      RFC 9069: Support for Local RIB in the BGP Monitoring Protocol
      (BMP)";
 
@@ -84,7 +88,9 @@ module zebra-bgp-bmp {
        Route Monitoring for IPv4 MUP and IPv6 MUP. `afi-safi
        flowspec-ipv4` and `afi-safi flowspec-ipv6`: Route Monitoring
        for Flow Specification. `afi-safi link-state`: Route
-       Monitoring for BGP Link-State.";
+       Monitoring for BGP Link-State. `adj-rib-out-post`: Route
+       Monitoring for the Adj-RIBs-Out of IPv4 and IPv6 unicast,
+       after outbound policy.";
   }
 
   revision 2026-12-07 {
@@ -418,6 +424,35 @@ module zebra-bgp-bmp {
                change after that. The Loc-RIB is reported as a peer of
                its own (peer type 3) named `global`.";
             reference "RFC 9069";
+          }
+
+          leaf adj-rib-out-post {
+            ext:help "Monitor the Adj-RIBs-Out: routes as neighbors are sent them";
+            type empty;
+            description
+              "Send, for every neighbor of the default instance, the
+               routes of this family the neighbor is sent, with the
+               attributes outbound policy left them: what `show bgp
+               neighbor <n> advertised-routes` lists. A route is in
+               that table once it is to be sent, which is up to the
+               neighbor's advertisement interval before its UPDATE
+               leaves. The routes of the neighbors that are
+               Established when the session opens are sent then, each
+               neighbor's closed by an End-of-RIB; after that each
+               change to the table is, and a route sent again as it is
+               says nothing. Sent under the neighbor's own per-peer
+               header with the O and the L flag set. A neighbor that
+               is sent path identifiers has each path reported under
+               its own.
+
+               For `ipv4` and `ipv6` only. Under another family the
+               flag is accepted, logged and has no effect. With the
+               per-peer egress task (`router bgp sharding
+               peer-sharding`) the IPv4 Adj-RIBs-Out are not held
+               where they are read: `ipv4 adj-rib-out-post` then sends
+               nothing, and `show bgp bmp` says so.";
+            reference
+              "RFC 8671 §5.1: Post-policy Adj-RIB-Out";
           }
         }
       }

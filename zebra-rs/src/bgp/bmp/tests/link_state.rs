@@ -879,6 +879,7 @@ mod instance {
             adj_rib_in_pre: true,
             adj_rib_in_post: true,
             loc_rib: true,
+            ..Default::default()
         };
         assert_eq!(staged.monitored_names(), [("link-state", all)]);
         // The other families the BGP task holds note nothing.

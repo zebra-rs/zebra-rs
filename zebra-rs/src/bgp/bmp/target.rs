@@ -44,9 +44,11 @@ use crate::context::{ProtoContext, Task};
 use crate::bgp::route::BgpRib;
 
 use super::adj_rib_in::{AdjInDump, DumpPeer, DumpStep};
+use super::adj_rib_out;
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
 use super::event::{
     self, BmpEvent, BmpInstance, BmpNotice, BmpPeerId, BmpPeerUp, BmpRoute, Fed, NeighborRib,
+    RoutePath,
 };
 use super::loc_rib::{self, DumpCursor, LocRibFeed, LocRibIdentity, LocRibOwner};
 use super::stats::{StatsGather, WorkerCount};
@@ -277,6 +279,10 @@ struct Feed {
     adj_in: Option<AdjInDump>,
     /// Routes that dump sent, kept for `show` after it is complete.
     adj_in_dumped: u64,
+    /// The initial dump of the Adj-RIBs-Out, until it is complete, and
+    /// the routes it sent: behind that of the Adj-RIBs-In.
+    adj_out: Option<AdjInDump>,
+    adj_out_dumped: u64,
     /// A round of Statistics Reports that waits for the shard workers.
     stats: Option<StatsGather>,
     /// The most events the queue has held at once.
@@ -303,6 +309,14 @@ pub enum DumpJob {
     /// The candidate paths, for what policy left of every neighbor's
     /// routes.
     Accepted {
+        family: BmpFamily,
+        after: Option<Position>,
+    },
+    /// The Adj-RIB-Out of the neighbor `ident`, which the session was
+    /// told of as `peer`.
+    Sent {
+        ident: usize,
+        peer: DumpPeer,
         family: BmpFamily,
         after: Option<Position>,
     },
@@ -525,6 +539,8 @@ impl TargetHandle {
             loc_rib: None,
             adj_in: None,
             adj_in_dumped: 0,
+            adj_out: None,
+            adj_out_dumped: 0,
             stats: None,
             peak: 0,
         });
@@ -828,6 +844,31 @@ impl TargetHandle {
         feed.adj_in.is_some()
     }
 
+    /// Start the initial dump of the Adj-RIBs-Out on the session that
+    /// just opened: `peers` are the neighbors it was told of. Says
+    /// whether there is anything to dump.
+    pub fn adj_out_start(&mut self, peers: impl Iterator<Item = (usize, DumpPeer)>) -> bool {
+        let Some(feed) = &mut self.feed else {
+            return false;
+        };
+        feed.adj_out = AdjInDump::sent(&self.config, peers);
+        feed.adj_out_dumped = 0;
+        feed.adj_out.is_some()
+    }
+
+    /// The initial dump of the Adj-RIBs-Out on the session, if the
+    /// session is shown any: whether it is still running, and the routes
+    /// it has sent.
+    pub fn adj_out_dump(&self) -> Option<(bool, u64)> {
+        let feed = self.feed.as_ref()?;
+        let shown = self
+            .config
+            .afi_safi
+            .values()
+            .any(|views| views.adj_rib_out_post);
+        shown.then_some((feed.adj_out.is_some(), feed.adj_out_dumped))
+    }
+
     /// A route of a neighbor's Adj-RIB-In changed: `route` says how, in
     /// `view` of `family`. Queued when the session is shown that.
     pub fn adj_in_route(&mut self, name: &str, family: BmpFamily, view: BmpView, route: &BmpRoute) {
@@ -851,15 +892,17 @@ impl TargetHandle {
 
     /// Whether the initial dump of the session is still running.
     pub fn dump_running(&self) -> bool {
-        self.feed.as_ref().is_some_and(|f| f.adj_in.is_some())
+        self.feed
+            .as_ref()
+            .is_some_and(|f| f.adj_in.is_some() || f.adj_out.is_some())
             || self.loc_rib().is_some_and(|l| l.dump.is_some())
     }
 
     /// What the dump reads next, and how many rows it may queue now.
     /// `None` when there is no dump; zero rows when the queue is half
     /// full, and the dump is then parked until a later tick. The
-    /// Adj-RIBs-In go first, then the Loc-RIB. The claim is to be held
-    /// until the rows are queued.
+    /// Adj-RIBs-In go first, then the Adj-RIBs-Out, then the Loc-RIB.
+    /// The claim is to be held until the rows are queued.
     pub fn dump_job(&mut self) -> Option<(DumpJob, usize, DumpClaim)> {
         if !self.dump_running() {
             return None;
@@ -881,6 +924,20 @@ impl TargetHandle {
                     asked,
                 },
                 DumpStep::Accepted { family } => DumpJob::Accepted { family, after },
+                // Not a step of this dump ([`AdjInDump::new`]).
+                DumpStep::Sent { .. } => return None,
+            };
+            return Some((job, room, claim));
+        }
+        if let Some(dump) = &mut feed.adj_out
+            && let Some((DumpStep::Sent { ident, family }, after)) = dump.position()
+        {
+            dump.parked = room == 0;
+            let job = DumpJob::Sent {
+                ident,
+                peer: dump.peer(ident)?,
+                family,
+                after,
             };
             return Some((job, room, claim));
         }
@@ -913,6 +970,61 @@ impl TargetHandle {
     /// and a Peer Down has said so.
     pub fn dump_skip(&mut self) {
         self.adj_in_advance(0, None, true);
+    }
+
+    /// [`Self::adj_in_advance`] for the dump of the Adj-RIBs-Out.
+    fn adj_out_advance(&mut self, count: usize, last: Option<Position>, done: bool) {
+        // The session may be gone by now: the queue was full after all.
+        let Some(feed) = &mut self.feed else {
+            return;
+        };
+        let Some(dump) = &mut feed.adj_out else {
+            return;
+        };
+        dump.advance(count, last);
+        feed.adj_out_dumped = dump.rows;
+        if done && dump.step_done() {
+            feed.adj_out = None;
+        }
+    }
+
+    /// [`Self::dump_skip`] for the dump of the Adj-RIBs-Out.
+    pub fn dump_skip_sent(&mut self) {
+        self.adj_out_advance(0, None, true);
+    }
+
+    /// Queue one chunk of a neighbor's Adj-RIB-Out: `rows` of `family`,
+    /// each route with the rows the table has for it, which end the
+    /// table when `done`. `add_path`: the neighbor is sent path
+    /// identifiers. `path_of` says what the neighbor is sent of a row; a
+    /// route it is not sent yet is passed by.
+    pub fn dump_sent<'a>(
+        &mut self,
+        name: &str,
+        rib: NeighborRib,
+        family: BmpFamily,
+        rows: impl Iterator<Item = (RouteKey, &'a [BgpRib])>,
+        path_of: impl Fn(&BgpRib) -> Option<RoutePath>,
+        done: bool,
+    ) {
+        let add_path = rib.families.add_path_sent(family);
+        let mut count = 0;
+        let mut last = None;
+        for (key, rows) in rows {
+            for row in adj_rib_out::paths(rows, add_path) {
+                if let Some(path) = path_of(row) {
+                    let nlri = key.nlri(family, Some(row));
+                    let route = rib.route_with(family, nlri, row.local_id, path, None);
+                    self.feed(name, BmpEvent::Route(route));
+                    count += 1;
+                }
+            }
+            last = Some(key.into());
+        }
+        if done {
+            self.feed(name, rib.end_of_rib(family));
+        }
+        self.adj_out_advance(count, last, done);
     }
 
     /// The session that is being fed, if there is one.
@@ -1061,6 +1173,7 @@ impl TargetHandle {
                     epoch: peer.epoch,
                     families: peer.families,
                     post_policy: true,
+                    out: false,
                 };
                 (ident, rib)
             })
@@ -1120,6 +1233,7 @@ impl TargetHandle {
                     peer: BmpPeerId::LocRib,
                     epoch,
                     post_policy: false,
+                    out: false,
                     family,
                 },
             );
@@ -1201,26 +1315,29 @@ impl Announced {
     }
 
     /// The header for a route of `peer`, which `from` reports under
-    /// `epoch`, stamped with `time`; `post_policy` says which of a
-    /// neighbor's two RIBs the route is of (the L flag, RFC 7854 §4.2).
-    /// `None` when that is not the announcement in force: the route is of
-    /// a peer that is gone, or of an earlier life of it.
+    /// `epoch`, stamped with `time`; `rib` says which of a neighbor's
+    /// RIBs the route is of: after policy (the L flag, RFC 7854 §4.2),
+    /// and its Adj-RIB-Out (the O flag, RFC 8671 §4). `None` when that
+    /// is not the announcement in force: the route is of a peer that is
+    /// gone, or of an earlier life of it.
     fn header(
         &self,
         from: BmpInstance,
         peer: BmpPeerId,
         epoch: u32,
-        post_policy: bool,
+        rib: (bool, bool),
         time: Option<SystemTime>,
     ) -> Option<PerPeerHeader> {
         let up = self.0.get(&(from, peer))?;
         if up.epoch != epoch {
             return None;
         }
+        let (post_policy, out) = rib;
         let mut header = up.up.peer.clone();
-        if post_policy {
-            header.flags = header.flags.with(PeerFlags::L, true);
-        }
+        header.flags = header
+            .flags
+            .with(PeerFlags::L, post_policy)
+            .with(PeerFlags::O, out);
         match time {
             Some(time) => header.set_time(time),
             // RFC 7854 §4.2: zero when the time is not known.
@@ -1620,8 +1737,8 @@ impl TargetTask {
                 return;
             }
             BmpEvent::Route(route) => {
-                let Some(peer) =
-                    announced.header(from, route.peer, route.epoch, route.post_policy, route.time)
+                let rib = (route.post_policy, route.out);
+                let Some(peer) = announced.header(from, route.peer, route.epoch, rib, route.time)
                 else {
                     return;
                 };
@@ -1639,9 +1756,11 @@ impl TargetTask {
                 peer,
                 epoch,
                 post_policy,
+                out,
                 family,
             } => {
-                let Some(peer) = announced.header(from, peer, epoch, post_policy, None) else {
+                let Some(peer) = announced.header(from, peer, epoch, (post_policy, out), None)
+                else {
                     return;
                 };
                 let Some(update) = update::end_of_rib(family) else {
@@ -1655,7 +1774,10 @@ impl TargetTask {
                 time,
                 stats,
             } => {
-                let Some(peer) = announced.header(from, peer, epoch, false, Some(time)) else {
+                // Neither flag: a report is of the peer, not of one of
+                // its RIBs (RFC 8671 §6.2).
+                let Some(peer) = announced.header(from, peer, epoch, (false, false), Some(time))
+                else {
                     return;
                 };
                 BmpMessage::StatisticsReport(StatisticsReport { peer, stats })

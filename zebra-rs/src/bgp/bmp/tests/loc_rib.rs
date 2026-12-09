@@ -534,6 +534,7 @@ async fn a_route_of_an_announcement_that_is_over_is_not_sent() {
             peer,
             epoch,
             post_policy: false,
+            out: false,
             family: BmpFamily::Ipv4,
             nlri: BmpNlri::Prefix {
                 rd: None,
@@ -543,6 +544,7 @@ async fn a_route_of_an_announcement_that_is_over_is_not_sent() {
             path_id: None,
             attr: Some(std::sync::Arc::new(attr("65002", nexthop.clone()))),
             nexthop: None,
+            link_local: None,
             time: None,
         })
     };

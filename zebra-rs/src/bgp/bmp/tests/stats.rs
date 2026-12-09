@@ -582,7 +582,8 @@ mod instance {
 
     /// What a report says of a neighbor that carries IPv4 unicast alone,
     /// has `routes` in its Adj-RIB-In and had `as_path_loops` UPDATEs
-    /// refused for our AS in their path.
+    /// refused for our AS in their path. It is sent nothing: its own
+    /// routes do not go back to it.
     fn says(as_path_loops: u32, routes: u64) -> Vec<Stat> {
         vec![
             Stat::ClusterListLoops(0),
@@ -596,6 +597,12 @@ mod instance {
             },
             Stat::TreatAsWithdrawUpdates(0),
             Stat::TreatAsWithdrawPrefixes(0),
+            Stat::AdjRibOutPost(0),
+            Stat::AdjRibOutPostFamily {
+                afi: 1,
+                safi: 1,
+                routes: 0,
+            },
         ]
     }
 

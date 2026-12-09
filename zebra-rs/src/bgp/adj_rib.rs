@@ -1,5 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bgp_packet::*;
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -51,16 +53,54 @@ impl RibDirection for Out {
     const ZERO_ID_WILDCARD: bool = true;
 }
 
+/// What changed in an Adj-RIB-Out since it was last read: the paths
+/// that were put in, replaced by one that says something else, or taken
+/// out, each by its prefix and the identifier its row has. Kept only
+/// while somebody reads it (BMP, RFC 8671): see
+/// [`AdjRibTable::watch`].
+#[derive(Debug)]
+pub struct SentJournal<P> {
+    changed: BTreeSet<(P, u32)>,
+    /// Raised with every note: the reader looks at the tables of the
+    /// neighbors only when one of them has something.
+    noted: Arc<AtomicBool>,
+}
+
+impl<P: Ord> SentJournal<P> {
+    fn note(&mut self, prefix: P, id: u32) {
+        self.changed.insert((prefix, id));
+        self.noted.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Whether a neighbor that was sent `old` is told nothing new by `new`:
+/// the same attributes — the ones policy left, with the next hop — and,
+/// in a family that has one, the same label. Which candidate of the
+/// Loc-RIB the path is does not show on the wire.
+fn same_sent(old: &BgpRib, new: &BgpRib) -> bool {
+    old.nexthop == new.nexthop
+        && old.label == new.label
+        && (Arc::ptr_eq(&old.attr, &new.attr) || old.attr == new.attr)
+}
+
 /// Per-AFI Adj-RIB table, generic over the prefix type `P` (defaults
 /// to `Ipv4Net` so existing `AdjRibTable<D>` uses are unchanged). The
 /// direction marker `D` selects which path-id field disambiguates
 /// AddPath candidates; both are independent of `P`.
+///
+/// The third field is the journal of an Adj-RIB-Out that is followed
+/// ([`Self::watch`]); `None` for a table nobody follows, and for every
+/// Adj-RIB-In.
 #[derive(Debug)]
-pub struct AdjRibTable<D: RibDirection, P = Ipv4Net>(pub BTreeMap<P, Vec<BgpRib>>, PhantomData<D>);
+pub struct AdjRibTable<D: RibDirection, P = Ipv4Net>(
+    pub BTreeMap<P, Vec<BgpRib>>,
+    PhantomData<D>,
+    Option<SentJournal<P>>,
+);
 
-impl<D: RibDirection, P: Ord> AdjRibTable<D, P> {
+impl<D: RibDirection, P: Ord + Copy> AdjRibTable<D, P> {
     pub fn new() -> Self {
-        Self(BTreeMap::new(), PhantomData)
+        Self(BTreeMap::new(), PhantomData, None)
     }
 
     // Add a route using the direction-specific ID field
@@ -71,12 +111,19 @@ impl<D: RibDirection, P: Ord> AdjRibTable<D, P> {
         // Find existing route with same ID (for AddPath support)
         if let Some(pos) = candidates.iter().position(|r| D::get_id(r) == route_id) {
             // Replace existing route with same ID and return the old one
-            let old_route = candidates[pos].clone();
-            candidates[pos] = route;
+            let old_route = std::mem::replace(&mut candidates[pos], route);
+            if let Some(journal) = &mut self.2
+                && !same_sent(&old_route, &candidates[pos])
+            {
+                journal.note(prefix, route_id);
+            }
             Some(old_route)
         } else {
             // No existing route with this ID, insert new route
             candidates.push(route);
+            if let Some(journal) = &mut self.2 {
+                journal.note(prefix, route_id);
+            }
             None
         }
     }
@@ -93,10 +140,18 @@ impl<D: RibDirection, P: Ord> AdjRibTable<D, P> {
             if candidates.is_empty() {
                 self.0.remove(&prefix);
             }
+            if let Some(journal) = &mut self.2 {
+                journal.note(prefix, id);
+            }
 
             Some(removed_route)
         } else if id == 0 && D::ZERO_ID_WILDCARD {
-            self.0.remove(&prefix);
+            let gone = self.0.remove(&prefix);
+            if let Some(journal) = &mut self.2 {
+                for row in gone.iter().flatten() {
+                    journal.note(prefix, D::get_id(row));
+                }
+            }
             None
         } else {
             None
@@ -104,7 +159,7 @@ impl<D: RibDirection, P: Ord> AdjRibTable<D, P> {
     }
 }
 
-impl<P: Ord> AdjRibTable<Out, P> {
+impl<P: Ord + Copy> AdjRibTable<Out, P> {
     /// Record an outbound best path, returning the prior best (for the
     /// caller's re-send dedup). In non-AddPath mode a prefix carries exactly
     /// one advertised path, so replace the whole entry: `add` keys Out rows by
@@ -116,9 +171,75 @@ impl<P: Ord> AdjRibTable<Out, P> {
         if add_path {
             self.add(prefix, route)
         } else {
-            let previous = self.0.get(&prefix).and_then(|rows| rows.first()).cloned();
-            self.0.insert(prefix, vec![route]);
-            previous
+            let was = self.0.insert(prefix, vec![route]).unwrap_or_default();
+            if let Some(journal) = &mut self.2 {
+                // The one path the neighbor holds for the prefix: noted
+                // when it says something else than the one before, under
+                // the identifier of each row that is involved.
+                let now = &self.0[&prefix][0];
+                if !(was.len() == 1 && same_sent(&was[0], now)) {
+                    journal.note(prefix, now.local_id);
+                    for row in &was {
+                        journal.note(prefix, row.local_id);
+                    }
+                }
+            }
+            was.into_iter().next()
+        }
+    }
+
+    /// Note what changes in the table from here on, for a reader that
+    /// follows it: `noted` is raised with each change. `None` ends that,
+    /// and drops what was noted and not read. A table that is followed
+    /// already keeps what it has noted.
+    pub fn watch(&mut self, noted: Option<&Arc<AtomicBool>>) {
+        match (noted, &mut self.2) {
+            (None, journal) => *journal = None,
+            (Some(noted), Some(journal)) => journal.noted = noted.clone(),
+            (Some(noted), journal @ None) => {
+                *journal = Some(SentJournal {
+                    changed: BTreeSet::new(),
+                    noted: noted.clone(),
+                })
+            }
+        }
+    }
+
+    /// Whether the table is followed ([`Self::watch`]).
+    #[cfg(test)]
+    pub fn is_watched(&self) -> bool {
+        self.2.is_some()
+    }
+
+    /// Note every path the table holds, if it is followed: its reader is
+    /// to be told all of it again — a neighbor it has just been told of,
+    /// or one whose routes are all sent again with another next hop.
+    pub fn note_all(&mut self) {
+        let Some(journal) = &mut self.2 else {
+            return;
+        };
+        for (prefix, rows) in &self.0 {
+            for row in rows {
+                journal.note(*prefix, row.local_id);
+            }
+        }
+    }
+
+    /// Empty the table, and its journal with it: the session ended, and
+    /// its end says of every route that it is gone.
+    pub fn clear(&mut self) {
+        self.0.clear();
+        if let Some(journal) = &mut self.2 {
+            journal.changed.clear();
+        }
+    }
+
+    /// What was noted since the last call: each path once, by prefix and
+    /// by the identifier of its row, in the order of the prefixes.
+    pub fn take_noted(&mut self) -> BTreeSet<(P, u32)> {
+        match &mut self.2 {
+            Some(journal) => std::mem::take(&mut journal.changed),
+            None => BTreeSet::new(),
         }
     }
 }
@@ -404,7 +525,7 @@ impl<D: RibDirection> AdjRib<D> {
 }
 
 // Default implementation for AdjRibTable<D, P> - needed for or_default()
-impl<D: RibDirection, P: Ord> Default for AdjRibTable<D, P> {
+impl<D: RibDirection, P: Ord + Copy> Default for AdjRibTable<D, P> {
     fn default() -> Self {
         Self::new()
     }

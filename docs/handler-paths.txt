@@ -80,6 +80,7 @@
 /router/bgp/bmp/target/afi-safi
 /router/bgp/bmp/target/afi-safi/adj-rib-in-post
 /router/bgp/bmp/target/afi-safi/adj-rib-in-pre
+/router/bgp/bmp/target/afi-safi/adj-rib-out-post
 /router/bgp/bmp/target/afi-safi/loc-rib
 /router/bgp/bmp/target/max-retry
 /router/bgp/bmp/target/min-retry

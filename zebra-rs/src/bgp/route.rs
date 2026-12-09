@@ -15657,7 +15657,7 @@ fn route_clean_sweep(
         bgp.shard.adj_in_mut(peer_id).v4.0.clear();
     }
     let peer = peers.get_mut_by_idx(peer_id).expect("peer must exist");
-    peer.adj_out.v4.0.clear();
+    peer.adj_out.v4.clear();
 
     // Clear the whole VPN advertise-cache state — forward map, reverse
     // map, AND the debounce timer — exactly like the EVPN teardown
@@ -15699,7 +15699,7 @@ fn route_clean_sweep(
     }
     bgp.shard.adj_in_mut(peer_id).v6.0.clear();
     let peer = peers.get_mut_by_idx(peer_id).expect("peer must exist");
-    peer.adj_out.v6.0.clear();
+    peer.adj_out.v6.clear();
 
     // IPv4 VPN.
     let afi_safi = AfiSafi::new(Afi::Ip, Safi::MplsVpn);

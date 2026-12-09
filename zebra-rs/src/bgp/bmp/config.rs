@@ -16,6 +16,7 @@ use crate::bgp::inst::Bgp;
 use crate::bgp::shard::ShardMsg;
 use crate::config::{Args, ConfigOp};
 
+use super::adj_rib_out;
 use super::target::{SysInfo, TargetHandle};
 
 /// RFC 7854 §3.2 suggests these two.
@@ -160,10 +161,18 @@ pub enum BmpView {
     PostPolicy,
     /// `loc-rib`: the path selected for each prefix (RFC 9069).
     LocRib,
+    /// `adj-rib-out-post`: what each neighbor is sent, after outbound
+    /// policy (RFC 8671).
+    OutPost,
 }
 
 impl BmpView {
-    pub const ALL: [BmpView; 3] = [BmpView::PrePolicy, BmpView::PostPolicy, BmpView::LocRib];
+    pub const ALL: [BmpView; 4] = [
+        BmpView::PrePolicy,
+        BmpView::PostPolicy,
+        BmpView::LocRib,
+        BmpView::OutPost,
+    ];
 
     /// The name the view has in the configuration.
     pub fn as_str(self) -> &'static str {
@@ -171,6 +180,7 @@ impl BmpView {
             BmpView::PrePolicy => "adj-rib-in-pre",
             BmpView::PostPolicy => "adj-rib-in-post",
             BmpView::LocRib => "loc-rib",
+            BmpView::OutPost => "adj-rib-out-post",
         }
     }
 }
@@ -182,6 +192,7 @@ pub struct BmpViews {
     pub adj_rib_in_pre: bool,
     pub adj_rib_in_post: bool,
     pub loc_rib: bool,
+    pub adj_rib_out_post: bool,
 }
 
 impl BmpViews {
@@ -190,6 +201,7 @@ impl BmpViews {
             BmpView::PrePolicy => self.adj_rib_in_pre,
             BmpView::PostPolicy => self.adj_rib_in_post,
             BmpView::LocRib => self.loc_rib,
+            BmpView::OutPost => self.adj_rib_out_post,
         }
     }
 
@@ -198,6 +210,7 @@ impl BmpViews {
             BmpView::PrePolicy => self.adj_rib_in_pre = on,
             BmpView::PostPolicy => self.adj_rib_in_post = on,
             BmpView::LocRib => self.loc_rib = on,
+            BmpView::OutPost => self.adj_rib_out_post = on,
         }
     }
 
@@ -444,6 +457,21 @@ fn config_target_afi_safi(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option
 fn stage_view(bgp: &mut Bgp, mut args: Args, op: ConfigOp, view: BmpView) -> Option<()> {
     let (name, families) = target_family(&mut args)?;
     let set = op.is_set();
+    // The schema has the flag under every family; the Adj-RIB-Out of
+    // most is not reported yet, and the flag is then not taken.
+    if set
+        && view == BmpView::OutPost
+        && let Some(family) = families
+            .iter()
+            .find(|family| !adj_rib_out::reported(**family))
+    {
+        tracing::warn!(
+            bmp_target = %name,
+            afi_safi = family.as_str(),
+            "bmp: adj-rib-out-post is not supported for the family; ignored",
+        );
+        return Some(());
+    }
     stage(bgp, name, op, |t| {
         for family in families {
             if set {
@@ -472,6 +500,11 @@ fn config_target_loc_rib(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> 
     stage_view(bgp, args, op, BmpView::LocRib)
 }
 
+/// `… bmp target <name> afi-safi <family> adj-rib-out-post`
+fn config_target_adj_rib_out_post(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    stage_view(bgp, args, op, BmpView::OutPost)
+}
+
 impl Bgp {
     pub(crate) fn bmp_callback_build(&mut self) {
         self.callback_add("/router/bgp/bmp/target/afi-safi", config_target_afi_safi);
@@ -486,6 +519,10 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/bmp/target/afi-safi/loc-rib",
             config_target_loc_rib,
+        );
+        self.callback_add(
+            "/router/bgp/bmp/target/afi-safi/adj-rib-out-post",
+            config_target_adj_rib_out_post,
         );
         self.callback_add("/router/bgp/bmp/target", config_target);
         self.callback_add("/router/bgp/bmp/target/address", config_target_address);
@@ -589,8 +626,9 @@ impl Bgp {
             pool.broadcast(|| ShardMsg::BmpReceivedV4 { run });
         }
         // The tables that are here — the Loc-RIB and the Adj-RIBs-In —
-        // as the task of a VRF does for its own.
+        // as the task of a VRF does for its own; and the Adj-RIBs-Out.
         self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
+        self.bmp.watch_sent(&mut self.peers);
     }
 
     /// Record the Peer Up of every session that is Established now.

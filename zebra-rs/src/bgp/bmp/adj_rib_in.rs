@@ -53,6 +53,7 @@ use bgp_packet::{BgpAttr, EvpnPrefix, MupPrefix, RouteDistinguisher};
 use crate::bgp::adj_rib::{AdjRibTable, In};
 use crate::bgp::route::{BgpRib, same_candidate, same_evpn_candidate, same_mup_candidate};
 
+use super::adj_rib_out;
 use super::config::{BmpFamily, BmpTargetConfig, BmpView};
 use super::event::{self, BmpNlri, PeerFamilies};
 use super::evpn;
@@ -374,9 +375,13 @@ pub enum DumpStep {
     /// What inbound policy left of every neighbor's routes of one family:
     /// one walk of the candidate paths, whoever each is from.
     Accepted { family: BmpFamily },
+    /// What one neighbor is sent of one family: its Adj-RIB-Out.
+    Sent { ident: usize, family: BmpFamily },
 }
 
-/// Where the initial dump of the Adj-RIBs-In of one session is.
+/// Where the initial dump of the Adj-RIBs-In of one session is — or
+/// that of the Adj-RIBs-Out ([`Self::sent`]), which is one more of these
+/// behind it.
 #[derive(Debug)]
 pub struct AdjInDump {
     /// The neighbors the session was told of when it opened, by ident.
@@ -427,6 +432,43 @@ impl AdjInDump {
         for family in config.families(BmpView::PostPolicy) {
             if carried(family) {
                 steps.push_back(DumpStep::Accepted { family });
+            }
+        }
+        (!steps.is_empty()).then_some(AdjInDump {
+            peers,
+            steps,
+            after: None,
+            worker: 0,
+            asked: false,
+            rows: 0,
+            parked: false,
+        })
+    }
+
+    /// The dump of the Adj-RIBs-Out of a session opened under `config`
+    /// while `peers` were Established: for each, the families the session
+    /// is shown as sent, that the neighbor's session carries, and that
+    /// are reported from here ([`adj_rib_out`]). `None` when there is
+    /// nothing to walk.
+    pub fn sent(
+        config: &BmpTargetConfig,
+        peers: impl Iterator<Item = (usize, DumpPeer)>,
+    ) -> Option<Self> {
+        let peers: BTreeMap<usize, DumpPeer> = peers.collect();
+        let shown: Vec<BmpFamily> = config
+            .families(BmpView::OutPost)
+            .into_iter()
+            .filter(|family| adj_rib_out::reported(*family) && adj_rib_out::held_here(*family))
+            .collect();
+        let mut steps = VecDeque::new();
+        for (ident, peer) in &peers {
+            for family in &shown {
+                if peer.families.add_path(*family).is_some() {
+                    steps.push_back(DumpStep::Sent {
+                        ident: *ident,
+                        family: *family,
+                    });
+                }
             }
         }
         (!steps.is_empty()).then_some(AdjInDump {

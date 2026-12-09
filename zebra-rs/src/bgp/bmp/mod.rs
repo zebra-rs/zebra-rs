@@ -12,6 +12,9 @@
 //!   default instance becomes a Peer Up and a Peer Down.
 //! * [`adj_rib_in`] — the Adj-RIBs-In (RFC 7854 §5), before and after
 //!   inbound policy: what notes their changes, and their initial dump.
+//! * [`adj_rib_out`] — the Adj-RIBs-Out (RFC 8671), after outbound
+//!   policy, of IPv4 and IPv6 unicast: how their changes are read, and
+//!   their initial dump.
 //! * [`loc_rib`] — the Loc-RIB (RFC 9069): the peer it is reported as, and
 //!   the cursor of its initial dump.
 //! * [`update`] — the UPDATE of a Route Monitoring message, made from a row
@@ -26,8 +29,6 @@
 //! * [`stats`] — the Statistics Reports (RFC 7854 §4.8), sent every
 //!   `stats-interval`.
 //! * [`show`] — `show bgp bmp`.
-//!
-//! The Adj-RIBs-Out are not sent yet.
 //!
 //! [`Bmp`] is what a BGP task itself holds. With no target configured it
 //! is empty and every tap is one `is_active()` that says no.
@@ -46,6 +47,7 @@
 //! distinguisher of its neighbors ([`LocRibOwner`]).
 
 pub mod adj_rib_in;
+pub mod adj_rib_out;
 pub mod config;
 pub mod event;
 pub mod evpn;
@@ -66,7 +68,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
 use bgp_packet::{BgpLsNlri, FlowspecNlri};
@@ -181,6 +183,9 @@ pub struct Bmp {
     /// The name of the last round of Statistics Reports the shard
     /// workers were asked for ([`Self::stats_gather`]).
     stats_round: u64,
+    /// Raised by an Adj-RIB-Out that is followed when it notes a change
+    /// ([`Self::adj_rib_out_upkeep`]).
+    sent_noted: Arc<AtomicBool>,
     /// Wakes the BGP task for the next chunk of an initial dump
     /// ([`Self::dump_tick`]). The task polls [`Self::tick_rx`].
     tick_tx: UnboundedSender<()>,
@@ -206,6 +211,7 @@ impl Default for Bmp {
             epoch: 0,
             received_run: 0,
             stats_round: 0,
+            sent_noted: Arc::default(),
             tick_tx,
             tick_rx,
             tick_armed: false,
@@ -300,7 +306,10 @@ impl Bmp {
         let peer = peers.get_mut_by_idx(ident)?;
         match (was, peer.state.is_established()) {
             (false, true) => match event::peer_up(peer, scope) {
-                Some(up) => Some(self.peer_up(ident, up, PeerFamilies::of(peer))),
+                Some(up) => {
+                    self.sent_session_starts(peer);
+                    Some(self.peer_up(ident, up, PeerFamilies::of(peer)))
+                }
                 None => {
                     tracing::debug!(
                         peer = %peer.address,
@@ -469,7 +478,8 @@ impl Bmp {
             };
             (*ident, peer)
         });
-        if handle.adj_in_start(peers) {
+        let sent = self.from.is_default() && handle.adj_out_start(peers.clone());
+        if handle.adj_in_start(peers) || sent {
             self.arm_tick(None);
         }
         // Then the Loc-RIB, and every route in it.
@@ -513,6 +523,95 @@ impl Bmp {
                 .bmp_received
                 .set_enabled(family, shown(family, BmpView::PrePolicy));
         }
+    }
+
+    /// Whether a target this instance reports to is shown what the
+    /// neighbors are sent of `family`, and the tables are here to be
+    /// read. The neighbors of a VRF are not reported that way yet.
+    fn sent_shown(&self, family: BmpFamily) -> bool {
+        self.from.is_default()
+            && adj_rib_out::held_here(family)
+            && self
+                .targets
+                .values()
+                .any(|t| t.config.shows(family, BmpView::OutPost))
+    }
+
+    /// Have the Adj-RIB-Out of `peer` note what changes in it exactly
+    /// while a target is shown it, family by family.
+    fn watch_sent_of(&self, peer: &mut peer::Peer) {
+        for family in adj_rib_out::FAMILIES {
+            let noted = self.sent_shown(family).then_some(&self.sent_noted);
+            adj_rib_out::watch(peer, family, noted);
+        }
+    }
+
+    /// A session of `peer` begins. Its Adj-RIB-Out is followed, if a
+    /// target is shown it, with nothing noted: what a table noted before
+    /// is of a session that is over. What this one has been sent already
+    /// is in its table and in no dump, and is all noted: it is said as a
+    /// change.
+    pub fn sent_session_starts(&self, peer: &mut peer::Peer) {
+        for family in adj_rib_out::FAMILIES {
+            adj_rib_out::watch(peer, family, None);
+        }
+        self.watch_sent_of(peer);
+        for family in adj_rib_out::FAMILIES {
+            adj_rib_out::note_all(peer, family);
+        }
+    }
+
+    /// [`Self::watch_sent_of`] for every neighbor: run whenever the
+    /// targets, or what they are shown, may have changed. A table that
+    /// is followed from here on has nothing noted, and needs nothing: a
+    /// change of what a target is shown opens a new session, whose dump
+    /// reads the table.
+    pub fn watch_sent(&self, peers: &mut PeerMap) {
+        for (_, peer) in peers.iter_mut_all() {
+            self.watch_sent_of(peer);
+        }
+    }
+
+    /// What the turn changed in the Adj-RIBs-Out, each path as it is
+    /// now: the tables say which changed, not how, so one that changed
+    /// twice is reported once.
+    ///
+    /// A neighbor no session was told of has nothing reported: it went
+    /// down in this turn and its Peer Down is on its way.
+    pub fn adj_rib_out_upkeep(&mut self, peers: &mut PeerMap) {
+        if !self.sent_noted.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        // No session right now: what changed is in the tables, where the
+        // dump of the next session finds it.
+        let fed = self.targets.values().any(|t| t.is_up());
+        let now = Some(SystemTime::now());
+        for (_, peer) in peers.iter_mut_all() {
+            let up = self.peers.get(&peer.ident);
+            for family in adj_rib_out::FAMILIES {
+                let add_path = up.is_some_and(|up| up.families.add_path_sent(family));
+                // Read in any case: what is noted is not kept for later.
+                let changes = adj_rib_out::changes(peer, family, add_path);
+                let Some(up) = up.filter(|_| fed) else {
+                    continue;
+                };
+                let rib = NeighborRib::sent(peer.ident, up);
+                for (key, id, path) in changes {
+                    let nlri = key.nlri(family, None);
+                    let route = rib.route_with(family, nlri, id, path.unwrap_or_default(), now);
+                    for (name, target) in self.targets.iter_mut() {
+                        target.adj_in_route(name, family, BmpView::OutPost, &route);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The neighbor `peer` is sent all its IPv4 unicast routes again,
+    /// with another next hop (RFC 8950): the station is told all of them
+    /// again too.
+    pub fn sent_again_v4(&self, peer: &mut peer::Peer) {
+        adj_rib_out::note_all(peer, BmpFamily::Ipv4);
     }
 
     /// A target task reports. A notice from a task that is no longer the
@@ -859,6 +958,7 @@ impl Bmp {
             let path = RoutePath {
                 attr: change.attr,
                 nexthop: change.nexthop,
+                link_local: None,
             };
             let route = NeighborRib::of(change.ident, up, false).route_with(
                 change.family,
@@ -1039,6 +1139,7 @@ impl Bmp {
                             epoch: peer.epoch,
                             families: peer.families,
                             post_policy: false,
+                            out: false,
                         };
                         let at = Walk::new(name, family, &after, room);
                         // A neighbor that has sent nothing yet has no
@@ -1129,6 +1230,36 @@ impl Bmp {
                             },
                         }
                     }
+                    DumpJob::Sent {
+                        ident,
+                        peer,
+                        family,
+                        after,
+                    } => {
+                        // As for what it sent: a neighbor that went down
+                        // took its routes with it, and one that came up
+                        // again is reported as it is sent.
+                        let sent_to = held
+                            .and_then(|held| held.peers.get_by_idx(ident))
+                            .filter(|_| epoch_of(ident) == Some(peer.epoch));
+                        let Some(sent_to) = sent_to else {
+                            target.dump_skip_sent();
+                            running |= target.dump_running();
+                            continue;
+                        };
+                        let rib = NeighborRib {
+                            ident,
+                            epoch: peer.epoch,
+                            families: peer.families,
+                            post_policy: true,
+                            out: true,
+                        };
+                        let after = after.as_ref().and_then(Position::prefix);
+                        let (rows, done) = adj_rib_out::dump_after(sent_to, family, after, room);
+                        let enhe = sent_to.enhe_next_hop;
+                        let path_of = |row: &BgpRib| adj_rib_out::path(family, enhe, row);
+                        target.dump_sent(name, rib, family, rows.into_iter(), path_of, done);
+                    }
                     DumpJob::LocRib { family, after } => {
                         let at = Walk::new(name, family, &after, room);
                         match tables::ribs(shard, family) {
@@ -1205,6 +1336,7 @@ impl Bmp {
                 epoch: peer.epoch,
                 families: peer.families,
                 post_policy: false,
+                out: false,
             };
             let last_worker = answer.worker + 1 >= answer.workers;
             target.dump_gathered(name, rib, &answer.rows, answer.done, last_worker);
