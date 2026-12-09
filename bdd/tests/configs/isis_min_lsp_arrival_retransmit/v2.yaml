@@ -1,5 +1,5 @@
 # v2 — the router with a limit on how often it takes a new version of
-# an LSP: `min-lsp-arrival-time 8000`.
+# an LSP: `min-lsp-arrival-time 4000`.
 #
 # `csnp-interval 600`: after the CSNP at the start of the adjacency there
 # is none for ten minutes, so a version that is not taken comes again
@@ -17,7 +17,7 @@ router:
     hostname: v2
     is-type: level-2-only
     timers:
-      min-lsp-arrival-time: 8000
+      min-lsp-arrival-time: 4000
     interface:
     - if-name: lo
       ipv4:
