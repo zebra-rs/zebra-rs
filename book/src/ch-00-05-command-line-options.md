@@ -247,13 +247,17 @@ managers and for the test harness to locate and stop the daemon. In
 SIGINT and SIGTERM both stop zebra-rs in order. Before it exits, with
 status 0, it takes back what nothing would find again after it:
 
-- the VRF devices it created, and the routes it installed in their
-  tables (a VRF it found and adopted stays, with its routes);
+- its VRF devices, and the routes it installed in their tables: every
+  VRF of the configuration, whether zebra-rs made the device in this run
+  or found it in the kernel when it started (see
+  [VRF devices found at startup](#vrf-devices-found-at-startup));
 - the bridge and VXLAN devices it set up;
 - its MPLS label routes, and the EVPN entries it put in the bridge
   forwarding tables.
 
-SIGKILL ends it at once, and all of that stays in the kernel.
+SIGKILL ends it at once, and all of that stays in the kernel. The next
+start takes it over: the routes as the protocols learn them again, the
+VRF devices as described [below](#vrf-devices-found-at-startup).
 
 `systemctl stop zebra-rs` sends both signals: the unit's
 `ExecStop=/bin/kill -INT`, and systemd's own SIGTERM as soon as that
@@ -267,6 +271,67 @@ ended the process at once, behind a SIGINT as well. A plain `kill` and a
 
 BDD coverage: `vrf_delete_routes` — a daemon stopped by SIGINT, by
 SIGTERM, and by the two together takes the VRF it created with it.
+
+## VRF devices found at startup
+
+zebra-rs takes every VRF device of its network namespace as its own. A
+VRF is a `vrf NAME` of the configuration, and zebra-rs makes its device.
+
+A daemon that is killed, or that crashes, leaves its VRF devices in the
+kernel, each with its table and its interfaces. The next start finds
+them, and:
+
+- **Their tables are taken.** A VRF made afterwards is given the lowest
+  table that no VRF device has.
+- **A device the configuration names is used as it is**, with the table
+  it has. From then on it is a VRF like one made in this run: it goes
+  when the VRF is deleted, and when zebra-rs is stopped.
+- **A device no configuration names is removed** when the leftovers of
+  the earlier run are swept, `--leftover-sweep-time` seconds after the
+  start (120 by default). The routes zebra-rs left in its table go with
+  it, and its interfaces are back in the global table. Until then it
+  stays as it was left, so a configuration that is applied after the
+  start finds its VRFs in place. A daemon that is stopped before the
+  sweep removes it then.
+
+A VRF device made by hand is treated the same way:
+
+- Named in the configuration, it is used with the table it was made on,
+  and it goes when zebra-rs stops. The next start makes the VRF's device
+  itself, on the lowest free table: a table chosen by hand does not
+  outlast a stop.
+- Not named, it goes at the sweep after the next start.
+
+So zebra-rs is not to be run in a network namespace where another
+program keeps VRF devices of its own, such as a management VRF the
+system's network configuration sets up: zebra-rs removes a VRF device
+its configuration does not name.
+
+A device made by hand while zebra-rs runs can hold the table zebra-rs
+would give out next. The kernel refuses a second VRF on a table
+(`net.vrf.strict_mode`, which zebra-rs turns on), and zebra-rs takes the
+table after it. A kernel that lacks the knob does not refuse: there the
+two VRFs would share the table, so make no VRF device by hand while
+zebra-rs runs.
+
+Releases up to v26.12.2 left a VRF device they found in the kernel
+alone, whoever had made it:
+
+- It was not removed at a stop, even if the daemon itself had made it
+  before it was killed. After one kill, no later stop removed it.
+- A device no configuration named any more stayed, with its interfaces
+  in it.
+- Its table was given out again. The VRF that was given it was not made:
+  the log had `vrf_add(NAME, table=N) error: … Device or resource busy`,
+  and nothing tried again.
+
+BDD coverage: `vrf_leftover_device` — after a kill, a VRF of another
+name is made on the next table, the device no configuration names goes
+at the sweep and its interface is back in the global table, a device
+that is named again goes when the daemon is stopped, and a table the
+kernel refuses is passed over. `vrf_unreachable_default` — a device made
+by hand before the start is used with its table and goes when the daemon
+stops.
 
 ## `--vty-socket ADDRESS`
 
