@@ -47,8 +47,7 @@ router bgp {
 > the VRF's own Loc-RIB and Statistics Reports. What each neighbor
 > is sent — its
 > [Adj-RIB-Out](#the-adj-ribs-out), after outbound policy — is reported
-> for IPv4 and IPv6 unicast, of the default instance and of a VRF; for
-> the other families, not yet.
+> for every family, of the default instance and of a VRF.
 > [Route target membership and SR Policy](#route-target-membership-and-sr-policy)
 > are not reported.
 >
@@ -74,7 +73,7 @@ that is slow or down does not hold up another.
 | `afi-safi <family> adj-rib-in-pre` | off | Send what each neighbor sent of the family, before inbound policy. |
 | `afi-safi <family> adj-rib-in-post` | off | Send what inbound policy left of it. |
 | `afi-safi <family> loc-rib` | off | Send the family's Loc-RIB: the path selected for each prefix. |
-| `afi-safi <ipv4\|ipv6> adj-rib-out-post` | off | Send what each neighbor is sent of the family, after outbound policy. |
+| `afi-safi <family> adj-rib-out-post` | off | Send what each neighbor is sent of the family, after outbound policy. |
 
 A target is dialed once it has both `address` and `port`; until then it
 is `idle`. The router always connects to the station. It does not listen
@@ -252,8 +251,9 @@ has no BGP identifier yet announces no Loc-RIB until it has one.
 
 ## The Adj-RIBs-Out
 
-`afi-safi ipv4 adj-rib-out-post` and `afi-safi ipv6 adj-rib-out-post`
-show a station what the router **sends** each neighbor (RFC 8671) — of
+`afi-safi <family> adj-rib-out-post` shows a station what the router
+**sends** each neighbor of the family (RFC 8671) — under `ipv4` and
+`ipv6`, and under every other family a target can be shown — of
 the default instance, and of each [VRF](#vrfs) that reports to the
 target: the neighbor's routes of the family with the
 attributes outbound policy left them, which is what
@@ -295,6 +295,34 @@ a Route Monitoring message, with four-octet AS numbers:
   that interface as its next hop (RFC 8950), and is reported with them:
   the link-local address, or the global and the link-local one.
 
+**The other families** are written as their sections below say, each
+route as the neighbor is sent it — which is not always as the Loc-RIB
+has it:
+
+- A **labeled-unicast** route has the label the router sends: its own
+  where it puts itself in the next hop, implicit null for a route it
+  originates.
+- A **VPN** route has the label that goes with its next hop. Toward a
+  neighbor in another AS, or one with `next-hop-self`, a route the
+  router learned and bound a label to goes out with the router's
+  address and that label; otherwise with the label it was learned
+  with. A route a VRF exports has the VRF's label, and the next hop
+  the neighbor is told — which the Loc-RIB does not have for VPN-IPv6.
+- An **EVPN** route is put together as it is for the other RIBs, by
+  way of the next hop the neighbor is told.
+- A **MUP** route has the next hop the neighbor is told: the router's
+  address on the session, where the Loc-RIB has its controller address
+  for a route it originates. The two MUP families are two RIBs, as
+  everywhere.
+- A **flow specification** has no next hop. A neighbor is sent the
+  ones that pass validation and that their communities let out
+  (`NO_EXPORT`, `NO_ADVERTISE`), so its Adj-RIB-Out can hold less than
+  the Loc-RIB.
+- A **BGP Link-State** object has the router's AS in its path toward
+  an eBGP neighbor and the next hop the neighbor is told — the
+  router's identifier, or what outbound policy set — where the Loc-RIB
+  has no next hop for an object the router originates.
+
 **When a session to the station opens**, behind the Adj-RIBs-In: every
 route each Established neighbor is sent, a neighbor and a family at a
 time, each closed by an End-of-RIB. These routes have no timestamp.
@@ -332,16 +360,15 @@ What "sent" means here:
 
 What is not reported:
 
-- **The other families.** `adj-rib-out-post` is for `ipv4` and `ipv6`.
-  Under another family it is accepted and does nothing, with a warning
-  in the log; `show bgp bmp` does not list it.
+- **Route target membership and SR Policy**, which no RIB of BMP is
+  shown of.
 - **Before outbound policy** (the O flag without the L flag): the
   router keeps no such table.
-- **IPv4 with `router bgp sharding peer-sharding`.** The IPv4 routes of
-  a neighbor are then kept by a task of its own, where they are not
-  read from: `ipv4 adj-rib-out-post` sends nothing, and `show bgp bmp`
-  says `Adj-RIB-Out: ipv4 not sent, an egress task holds it`. IPv6 is
-  reported as ever.
+- **IPv4 unicast with `router bgp sharding peer-sharding`.** The IPv4
+  unicast routes of a neighbor are then kept by a task of its own,
+  where they are not read from: `ipv4 adj-rib-out-post` sends nothing,
+  and `show bgp bmp` says `Adj-RIB-Out: ipv4 not sent, an egress task
+  holds it`. Every other family is reported as ever.
 
 ## Labeled unicast
 
@@ -941,11 +968,12 @@ The **gauges** are read from the tables when the report is made.
 
 - What a neighbor is sent is its
   [Adj-RIB-Out](#the-adj-ribs-out): what `show bgp neighbor <n>
-  advertised-routes` lists, counted for IPv4 and IPv6 unicast, whether
-  or not the station is shown those routes. Statistic 15, the total, is
-  sent only when the two are all the session carries: with another
-  family negotiated their sum would not be the total, and is not sent
-  as one. With `sharding peer-sharding` IPv4 is not counted.
+  advertised-routes` lists, counted per family as the Adj-RIBs-In are
+  — every family the session carries is listed, an empty one with zero
+  — whether or not the station is shown those routes. Statistic 15,
+  the total, is their sum. With `sharding peer-sharding` IPv4 unicast
+  is not counted, and the total is then not sent: the sum of a part
+  would not be one.
 
 The other statistics of RFC 7854 are not sent: prefixes rejected by
 inbound policy (0), duplicate advertisements, withdraws and updates (1,
@@ -1009,7 +1037,7 @@ instance, on the same session:
 - their **Adj-RIBs-In**, when the target is shown them (`afi-safi
   <family> adj-rib-in-pre`, `adj-rib-in-post`);
 - their **Adj-RIBs-Out**, when the target is shown them (`afi-safi
-  <ipv4|ipv6> adj-rib-out-post`);
+  <family> adj-rib-out-post`);
 - the VRF's own **Loc-RIB**, when the target is shown that (`afi-safi
   <family> loc-rib`), [as a peer of its own](#the-loc-rib-of-a-vrf);
 - a **Statistics Report** about each of them, when the target has a

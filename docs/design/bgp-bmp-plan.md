@@ -1016,9 +1016,9 @@ one owner that is the BGP task:
   notes the whole table for the station (`AdjRibTable::note_all`).
 * **Withheld**: the IPv4 unicast view under either opt-in egress model
   (`adj_rib_out::held_here`): no route, no End-of-RIB, and a line in
-  `show bgp bmp`. The flag under a family other than IPv4 and IPv6
-  unicast is not staged, and logged (the schema's `when` is not
-  enforced, so it cannot be refused).
+  `show bgp bmp`. In 6a the flag under a family other than IPv4 and
+  IPv6 unicast was not staged, and logged; since 6b it is taken under
+  every family.
 * **Not as the RFC has it, and known**: a row is written when the route
   is *queued* for the neighbor, up to the MRAI before its UPDATE leaves
   (and the IPv4 dump of a new session at shards > 1 writes its rows
@@ -1032,6 +1032,55 @@ one owner that is the BGP task:
   8950 next hop changes, has its whole Adj-RIB-Out noted at once. Past
   the queue's bound that is an overrun and a resync (§3.5), as a full
   table withdrawn from the Loc-RIB in one turn is.
+
+*As built* (phase 6b) — **the Adj-RIBs-Out of the other families**:
+labeled unicast, VPN, EVPN, MUP, Flow Specification and BGP Link-State,
+read the way 6a reads the two unicast ones.
+
+* **One table type.** `AdjRibTable<D, P>` is generic over its key, and
+  the EVPN, MUP, Flow Specification and Link-State tables — four copies
+  of it before — are aliases. Every Adj-RIB-Out table therefore has
+  6a's journal (`add`, `record_out` and `remove` note what they change,
+  `same_sent` tells a row sent again as it is), and `same_sent` now
+  compares all a row says of its NLRI: the labels, the ESI, the EVPN
+  gateway, the SMET fields and a MUP session's tunnel.
+* **The tables that are one per distinguisher** (VPN-IPv4, VPN-IPv6,
+  EVPN, MUP) are a `SentByRd<P>`: the `BTreeMap` of 6a behind a wrapper
+  that reads as the map (`Deref`) and is written through `table(rd)` —
+  which gives a table made later the watch the family has, and marks it
+  written — or `get_mut(&rd)`, which makes none. `take_noted` reads
+  only the tables written since the last turn. `AdjRib::remove` and
+  `contains_key` no longer make an empty table for a distinguisher
+  they are asked about.
+* **What a row does not say is read from where the sender reads it.**
+  The label of a VPN route is not on its row (the row keeps the label
+  the route was learned with): `adj_rib_out::SentAs` holds the
+  neighbor's `Vpnv4LabelRule` — the rule `vpnv4_service_label` sends
+  by, split out of it — and calls `vpnv6_service_label` with the row's
+  own attributes for VPN-IPv6, as the sender does. A labeled-unicast
+  row is the advertised form already, an EVPN row has all its NLRI
+  says, a flow specification has no next hop.
+* **Two writers now keep the next hop on the row.** A MUP route and a
+  Link-State object go out with their next hop in MP_REACH_NLRI and
+  none among the attributes, and their rows had none: `mup_adj_out_attr`
+  and `bgpls_send_reach` write it into the row's attributes (the
+  UPDATE's are as before). No other reader of those rows reads the
+  attribute's next hop.
+* **MUP's two families share the tables**, as its Adj-RIBs-In do: a
+  noted key is of the family `mup::family` says, the tables are watched
+  while either family is shown, and the dump walks them once for each.
+* **Statistics.** `stats::sent` counts every family the session carries
+  (17), and their sum (15) is the total for every session — but one
+  whose IPv4 unicast table an egress task holds.
+* **Known, and left**: the label of a VPN route is worked out when it
+  is reported, from the neighbor's knobs as they are then — a knob
+  changed without the route being sent again reports the new label for
+  a route the neighbor holds under the old one, until it is sent; the
+  VNI of an EVPN MAC/IP route falls back to the route target in the
+  row's attributes, which are the ones outbound policy left, so a
+  policy that rewrites route targets could make the VNI reported
+  differ from the one sent; route target membership and SR Policy are
+  not reported (§9).
 
 *As built* (phase 3) — **the Loc-RIB tap is the table mutation**, the
 alternative above, not the advertise fan-out:
@@ -1440,7 +1489,7 @@ Sent every `stats-interval` per monitored peer, only the types zebra-rs has.
 | 0 — prefixes rejected by inbound policy | **not counted** (below) |
 | 1, 2, 13 — duplicate advertisements / withdraws / updates | not counted; low value, skip unless asked |
 | 6 — loops in a confederation | not counted: confederations are not implemented |
-| 15, 17 — routes in Adj-RIB-Out post-policy (total, per AFI/SAFI) | *phase 6a*: the size of `peer.adj_out.v4` / `.v6` (`stats::sent`); since *6d* for a VRF's neighbors too. 17 for each of the two the session carries and the BGP task holds; 15 only when the session carries no family that is not counted — a sum of a part is not sent as the total |
+| 15, 17 — routes in Adj-RIB-Out post-policy (total, per AFI/SAFI) | *phase 6a*: the size of `peer.adj_out.v4` / `.v6` (`stats::sent`); since *6d* for a VRF's neighbors too; since *6b* of every family's table. 17 for each family the session carries and the BGP task holds; 15 only when the session carries no family that is not counted — which since 6b is IPv4 unicast under an egress task alone: a sum of a part is not sent as the total |
 | 14, 16 — Adj-RIB-Out pre-policy | not kept (§9) |
 
 * **The counters are on the peer, not in BMP** (`Peer::update_faults`,
@@ -1542,7 +1591,7 @@ router bgp {
 | `stats-interval` | seconds, 0 = off (default), up to 86400 | phase 5a; a change does not restart the session |
 | `afi-safi <name>` | the shared `afi-safi` name enum | families to monitor |
 | `adj-rib-in-pre`, `adj-rib-in-post`, `loc-rib` | presence flags (`type empty`) | name it to enable, as in `tracing` |
-| `adj-rib-out-post` | presence flag | *phase 6a*: for `ipv4` and `ipv6`; under another family it is accepted, logged and not staged. `adj-rib-out-pre` does not exist (§9) |
+| `adj-rib-out-post` | presence flag | *phase 6a*: for `ipv4` and `ipv6`; since *6b* under every family. `adj-rib-out-pre` does not exist (§9) |
 
 Behaviour:
 
@@ -1642,7 +1691,7 @@ earlier one is reviewed — its shape may change the next.
 | — | SR Policy, route target membership — **left out** | Not held as routes; not reported (§3.7) | — |
 | — | A neighbor's Adj-RIB-Out holds one path for a prefix — **done** | the fix phase 6 stands on: without ADD-PATH a best path that moved to another candidate left a second row (§3.8) | — |
 | 6a | Adj-RIB-Out (RFC 8671), post-policy, IPv4 + IPv6 unicast — **done** | the `adj-rib-out-post` leaf; the O flag; the journal in the table, the dump behind the Adj-RIBs-In, the changes once per turn; path identifiers by the send direction; the RFC 8950 next hop of the session; statistics 15 and 17; default instance and default egress model, the IPv4 view withheld and said so under the two task models (§3.8, §3.10) | 5 |
-| 6b | Adj-RIB-Out, the other families | labeled unicast and VPN need the label that goes out, which the row does not hold; EVPN, MUP, Flow Specification and BGP-LS have their own keys. Statistic 15 becomes the total for every session | 6a |
+| 6b | Adj-RIB-Out, the other families — **done** | labeled unicast, VPN, EVPN, MUP, Flow Specification and BGP-LS: one generic table with 6a's journal, `SentByRd` for the tables that are one per distinguisher, the VPN label from the sender's own rule (the row does not hold it), the next hop kept on MUP and Link-State rows. Statistic 15 is the total for every session (§3.8) | 6a |
 | 6c | Adj-RIB-Out, the two egress task models | the per-peer task's table and the per-group engine's, where split horizon is applied at fan time | 6a |
 | 6d | Adj-RIB-Out, VRF instances — **done** | a VRF's neighbors, from the VRF's task: the three checks that kept 6a to the default instance lifted, and the VRF's task calling `watch_sent`, `adj_rib_out_upkeep` and `stats::sent` (§3.9) | 6a |
 
@@ -1966,6 +2015,21 @@ each CE's `received-routes` through the dump, a route sent and taken
 back, a change of policy told in one VRF and not in the other, a
 session that ends and comes back, the station restarted, and a VRF
 that stops reporting and starts again on the open session.
+*As built* in phase 6b each family's own feature
+(`bgp_bmp_labeled`, `_vpn`, `_evpn`, `_mup`, `_flowspec`,
+`_link_state`) shows its target the Adj-RIB-Out too: the table
+`<address>/out/<family>` against the receiving router's own table —
+the label and the next hop the neighbor holds, which for VPN-IPv6, MUP
+and Link-State are not the Loc-RIB's — through the dump, a route the
+router originates and takes back, the session that comes back, the
+station restarted and the family taken out, with statistics 15 and 17.
+`bgp_bmp_flowspec` gained a router that is sent what the scripted
+speakers announce: one flow specification of six, the others kept back
+by NO_EXPORT, NO_ADVERTISE and validation, and withdrawn from it when
+its community changes. Not run live: a VPN route passed on between
+ASes (the router's own label behind its own address), a neighbor that
+is sent path identifiers in one of these families, and an outbound
+policy on them — the unit tests have the first two.
 `bgp_bmp_adj_rib_out_peer_task.feature` has the router with `sharding
 peer-sharding`: IPv6 is reported, IPv4 is not and is said so, and the
 report has statistic 17 for IPv6 and no statistic 15. Not run live:
