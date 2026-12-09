@@ -7704,7 +7704,7 @@ mod evpn_nexthop_wiring_tests {
         let mut peer = ebgp_peer(false);
         let mut base = BgpAttr::new();
         base.origin = Some(Origin::Igp);
-        base.aspath = Some(As4Path::from(Vec::<u32>::new()));
+        base.aspath = Some(As4Path::new());
         // Stand in for a policy's `set local-preference`, which lands on
         // the attribute after the egress transform has run.
         base.local_pref = Some(LocalPref::new(300));
@@ -7728,7 +7728,7 @@ mod evpn_nexthop_wiring_tests {
         peer.peer_type = PeerType::IBGP;
         let mut base = BgpAttr::new();
         base.origin = Some(Origin::Igp);
-        base.aspath = Some(As4Path::from(Vec::<u32>::new()));
+        base.aspath = Some(As4Path::new());
 
         let out = bgpls_out_attr(&mut peer, &base, 0).expect("permitted");
         assert!(
@@ -13641,11 +13641,15 @@ pub fn route_bgpls_originate(
     }
     // ORIGIN and AS_PATH are well-known mandatory on any UPDATE that
     // carries reachability (RFC 4271 §4.3), and MP_REACH does not
-    // exempt them (RFC 4760 §3). An originated row starts with an empty
-    // AS_SEQUENCE so the eBGP egress prepend has something to prepend
-    // to — `ebgp_egress_aspath` no-ops on `None`.
+    // exempt them (RFC 4760 §3). An originated row starts with an
+    // AS_PATH of no segment, so the eBGP egress prepend has something
+    // to prepend to — `ebgp_egress_aspath` no-ops on `None`. Not
+    // `As4Path::from(vec![])`: that holds one AS_SEQUENCE with no ASNs,
+    // which an internal neighbor — whose path nothing is prepended to —
+    // and a monitoring station were sent as a zero Path Segment Length:
+    // a malformed AS_PATH (RFC 7606 §7.2).
     attr.origin = Some(Origin::Igp);
-    attr.aspath = Some(As4Path::from(Vec::<u32>::new()));
+    attr.aspath = Some(As4Path::new());
     let mut rib = BgpRib::new(
         ORIGINATED_PEER,
         Ipv4Addr::UNSPECIFIED,

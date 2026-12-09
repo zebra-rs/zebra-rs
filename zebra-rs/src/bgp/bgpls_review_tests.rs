@@ -523,3 +523,51 @@ fn bgpls_review_sender_honors_negotiated_extended_message_limit() {
         }
     }
 }
+
+/// An originated object has an AS_PATH with nothing in it — and no
+/// segment either. Nothing is prepended to the path toward an internal
+/// neighbor, so the row's path is the one on the wire: an AS_SEQUENCE
+/// with no AS in it would be a zero Path Segment Length, which RFC 7606
+/// §7.2 calls malformed and has the neighbor treat as a withdrawal. An
+/// external neighbor is sent the router's AS, as before.
+#[tokio::test]
+async fn an_originated_object_is_sent_with_no_empty_as_path_segment() {
+    for internal in [true, false] {
+        let mut bgp = feed_instance();
+        let (ident, mut rx) = feed_peer(&mut bgp, "192.0.2.2", true);
+        if internal {
+            bgp.peers.get_mut_by_idx(ident).unwrap().peer_type = super::super::peer::PeerType::IBGP;
+        }
+        let nlri = node();
+        route_bgpls_originate(
+            nlri.clone(),
+            BgpLsAttr::new(),
+            &mut bgp.local_rib,
+            &mut bgp.attr_store,
+        );
+        let rib = bgp.local_rib.bgp_ls.selected[&nlri].clone();
+        assert_eq!(
+            rib.attr.aspath,
+            Some(As4Path::new()),
+            "the row has a path of no segment"
+        );
+        bgpls_origin_reach(&mut bgp, &nlri, &rib.attr, rib.weight);
+        let update = decode_feed(&mut rx);
+        assert!(matches!(update.mp_update,
+            Some(MpReachAttr::LinkState { updates, .. }) if updates == vec![nlri.clone()]));
+        let path = update
+            .bgp_attr
+            .unwrap()
+            .aspath
+            .expect("AS_PATH is mandatory");
+        if internal {
+            assert!(
+                path.segs.is_empty(),
+                "an internal neighbor is sent an AS_PATH of length zero, not an empty segment: {:?}",
+                path.segs
+            );
+        } else {
+            assert_eq!(path, As4Path::from(vec![65001]));
+        }
+    }
+}
