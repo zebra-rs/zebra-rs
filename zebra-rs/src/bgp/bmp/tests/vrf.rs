@@ -186,6 +186,7 @@ struct Vrf {
     n: u8,
     bmp: Bmp,
     shard: BgpShard,
+    local_rib: LocalRib,
 }
 
 impl Vrf {
@@ -194,6 +195,7 @@ impl Vrf {
             n,
             bmp: vrf(n),
             shard: BgpShard::default(),
+            local_rib: LocalRib::default(),
         }
     }
 
@@ -207,7 +209,7 @@ impl Vrf {
     fn follow(&mut self, seeds: Vec<TargetSeed>) {
         let identity = self.identity();
         self.bmp.follow(seeds, &PeerMap::new(), Some(identity));
-        self.bmp.watch_ribs(&mut self.shard);
+        self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
     }
 
     /// The session of the VRF's neighbor `ident` is Established and
@@ -802,7 +804,7 @@ async fn a_vrf_announces_its_loc_rib_next_to_the_default_instances() {
 /// Loc-RIB has them.
 #[tokio::test]
 async fn a_vrf_announces_no_labeled_family() {
-    a_vrf_announces_nothing_of(BmpFamily::LabelV4, |shard| shard.v4lu.4.is_enabled()).await;
+    a_vrf_announces_nothing_of(BmpFamily::LabelV4, |shard, _| shard.v4lu.4.is_enabled()).await;
 }
 
 /// Nor does a VRF hold VPN routes: what it exports is a route of the
@@ -810,19 +812,36 @@ async fn a_vrf_announces_no_labeled_family() {
 /// there.
 #[tokio::test]
 async fn a_vrf_announces_no_vpn_family() {
-    a_vrf_announces_nothing_of(BmpFamily::VpnV4, |shard| shard.bmp_vpn4.watching().0).await;
-    a_vrf_announces_nothing_of(BmpFamily::VpnV6, |shard| shard.bmp_vpn6.watching().0).await;
+    a_vrf_announces_nothing_of(BmpFamily::VpnV4, |shard, _| shard.bmp_vpn4.watching().0).await;
+    a_vrf_announces_nothing_of(BmpFamily::VpnV6, |shard, _| shard.bmp_vpn6.watching().0).await;
 }
 
-/// `family` is one a VRF has no table of; `noting` says whether a
-/// shard's tables of it note the selected paths that change.
-async fn a_vrf_announces_nothing_of(family: BmpFamily, noting: fn(&BgpShard) -> bool) {
+/// Nor EVPN routes: a VRF's neighbors do not carry the family, and what
+/// a VRF has to do with it — the IP Prefix routes it exports and
+/// imports — is in the router's EVPN tables, and is reported there.
+#[tokio::test]
+async fn a_vrf_announces_no_evpn() {
+    a_vrf_announces_nothing_of(BmpFamily::Evpn, |_, local_rib| {
+        local_rib.bmp_evpn.selected.is_enabled()
+    })
+    .await;
+}
+
+/// `family` is one a VRF has no table of; `noting` says whether an
+/// instance's tables of it — in its shard, or beside it for EVPN — note
+/// the selected paths that change.
+async fn a_vrf_announces_nothing_of(family: BmpFamily, noting: fn(&BgpShard, &LocalRib) -> bool) {
     let station = Station::new().await;
     let mut router = Router::new();
     router.add("c1", showing(station.port(), &[(V4, LOC), (family, LOC)]));
     router.add("c2", showing(station.port(), &[(family, LOC)]));
-    router.bmp.watch_ribs(&mut router.shard);
-    assert!(noting(&router.shard), "the router has the family");
+    router
+        .bmp
+        .watch_ribs(&mut router.shard, &mut router.local_rib);
+    assert!(
+        noting(&router.shard, &router.local_rib),
+        "the router has the family"
+    );
     let mut conn = station.accept().await;
     let mut other = station.accept().await;
 
@@ -830,7 +849,7 @@ async fn a_vrf_announces_nothing_of(family: BmpFamily, noting: fn(&BgpShard) -> 
     red.accept(ORIGINATED_PEER, "10.9.0.0/16", "65100");
     red.follow(router.seeds(&["c1", "c2"]));
     assert!(red.shard.v4.4.is_enabled());
-    assert!(!noting(&red.shard), "nothing to note there");
+    assert!(!noting(&red.shard, &red.local_rib), "nothing to note there");
     for _ in 0..2 {
         assert_eq!(router.notice_vrfs(&mut [&mut red]).await, "up");
     }
@@ -1161,6 +1180,7 @@ async fn a_vrf_with_a_zero_distinguisher_reports_no_loc_rib() {
         n: 0,
         bmp: Bmp::of_a_vrf("zero", Some(BmpScope::Rd([0; 8]))),
         shard: BgpShard::default(),
+        local_rib: LocalRib::default(),
     };
     assert_eq!(zero.bmp.loc_rib_owner, None);
     zero.accept(ORIGINATED_PEER, "10.1.0.0/16", "65100");

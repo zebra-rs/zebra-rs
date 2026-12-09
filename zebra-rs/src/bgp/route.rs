@@ -2293,7 +2293,7 @@ impl<P> BestJournal<P> {
         self.0.as_ref().is_none_or(|log| log.is_empty())
     }
 
-    fn record(&mut self, prefix: P) {
+    pub(crate) fn record(&mut self, prefix: P) {
         if let Some(log) = &mut self.0 {
             log.push(prefix);
         }
@@ -2404,6 +2404,26 @@ pub(crate) fn same_selected(a: &BgpRib, b: &BgpRib) -> bool {
 /// neighbor sends again is one its new session had not sent before.
 pub(crate) fn same_candidate(old: &BgpRib, new: &BgpRib) -> bool {
     same_selected(old, new) && old.stale == new.stale
+}
+
+/// [`same_selected`] for a row of an EVPN table. An EVPN route says more
+/// in its NLRI than its key holds — the Ethernet Segment and the second
+/// label of a MAC/IP route, the gateway of an IP prefix route, the flags
+/// of the multicast ones (RFC 7432 §7, RFC 9136 §3.1, RFC 9251 §9) — and
+/// the row keeps each beside its attributes: all that
+/// [`evpn_route_from_row`] reads.
+pub(crate) fn same_evpn_selected(a: &BgpRib, b: &BgpRib) -> bool {
+    same_selected(a, b)
+        && a.esi == b.esi
+        && a.evpn_label2 == b.evpn_label2
+        && a.evpn_gw_ip == b.evpn_gw_ip
+        && a.smet_flags == b.smet_flags
+        && a.igmp_max_resp_time == b.igmp_max_resp_time
+}
+
+/// [`same_candidate`] for a row of an EVPN table.
+pub(crate) fn same_evpn_candidate(old: &BgpRib, new: &BgpRib) -> bool {
+    same_evpn_selected(old, new) && old.stale == new.stale
 }
 
 /// Instance-level MED knobs (zebra-bgp-bestpath.yang): `router bgp
@@ -4177,10 +4197,21 @@ pub struct LocalRib {
     /// The leaf-only remote PEs teed (`SetEtreeRemote`): `(bd, VTEP)`. Both
     /// the receive path (a new leaf-only IMET) and the sync add to it.
     pub etree_remotes_sent: BTreeSet<(u32, IpAddr)>,
+    /// BMP: the routes of the EVPN tables whose candidate paths or
+    /// selected path changed, noted where the tables are written
+    /// ([`Self::update_evpn`], [`Self::remove_evpn`],
+    /// [`Self::select_best_path_evpn`]) while a target is shown them.
+    pub bmp_evpn: super::bmp::evpn::EvpnJournal,
 }
 
 impl LocalRib {
     // EVPN dispatch ----------------------------------------------------------
+
+    // Every write of an EVPN table goes through the three functions
+    // below, and each notes for BMP what it changed
+    // ([`EvpnJournal`](super::bmp::evpn::EvpnJournal)): the candidate path
+    // it put in or took out, and the selected path when that is no
+    // longer what it was.
 
     pub fn update_evpn(
         &mut self,
@@ -4189,9 +4220,63 @@ impl LocalRib {
         rib: BgpRib,
     ) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
         let before = self.evpn_segment_winner(&rd, &prefix);
+        let was = self.bmp_evpn_selected(&rd, &prefix);
+        let new = self.bmp_evpn.candidates.is_recording().then(|| rib.clone());
         let out = self.evpn.entry(rd).or_default().update(prefix.clone(), rib);
+        // A path replaced by one that says the same is not noted.
+        if let Some(new) = new
+            && !matches!(&out.0[..], [old] if same_evpn_candidate(old, &new))
+        {
+            let key = super::bmp::evpn::EvpnKey::new(rd, prefix.clone());
+            self.bmp_evpn
+                .candidates
+                .record(key, new.ident, new.remote_id);
+        }
+        self.bmp_evpn_selected_now(&rd, &prefix, was);
         self.etree_role_mark(&rd, &prefix, before);
         out
+    }
+
+    /// The selected path of `(rd, prefix)` before a write that may
+    /// change it, if BMP follows the selected paths: `None` when it
+    /// does not.
+    fn bmp_evpn_selected(
+        &self,
+        rd: &RouteDistinguisher,
+        prefix: &EvpnPrefix,
+    ) -> Option<Option<BgpRib>> {
+        self.bmp_evpn.selected.is_enabled().then(|| {
+            self.evpn
+                .get(rd)
+                .and_then(|table| table.selected.get(prefix))
+                .cloned()
+        })
+    }
+
+    /// The write is done: note `(rd, prefix)` unless its selected path
+    /// says what `was` said.
+    fn bmp_evpn_selected_now(
+        &mut self,
+        rd: &RouteDistinguisher,
+        prefix: &EvpnPrefix,
+        was: Option<Option<BgpRib>>,
+    ) {
+        let Some(was) = was else {
+            return;
+        };
+        let now = self
+            .evpn
+            .get(rd)
+            .and_then(|table| table.selected.get(prefix));
+        let same = match (&was, now) {
+            (None, None) => true,
+            (Some(was), Some(now)) => same_evpn_selected(was, now),
+            _ => false,
+        };
+        if !same {
+            let key = super::bmp::evpn::EvpnKey::new(*rd, prefix.clone());
+            self.bmp_evpn.selected.record(key);
+        }
     }
 
     /// Whether the selected path for `(rd, prefix)` is a received Type-2 on
@@ -4224,7 +4309,12 @@ impl LocalRib {
         id: u32,
         ident: usize,
     ) -> Vec<BgpRib> {
-        self.evpn.entry(rd).or_default().remove(prefix, id, ident)
+        let removed = self.evpn.entry(rd).or_default().remove(prefix, id, ident);
+        if !removed.is_empty() {
+            let key = super::bmp::evpn::EvpnKey::new(rd, prefix.clone());
+            self.bmp_evpn.candidates.record(key, ident, id);
+        }
+        removed
     }
 
     pub fn select_best_path_evpn(
@@ -4233,7 +4323,9 @@ impl LocalRib {
         prefix: &EvpnPrefix,
     ) -> Vec<BgpRib> {
         let before = self.evpn_segment_winner(rd, prefix);
+        let was = self.bmp_evpn_selected(rd, prefix);
         let selected = self.evpn.entry(*rd).or_default().select_best_path(prefix);
+        self.bmp_evpn_selected_now(rd, prefix, was);
         self.etree_role_mark(rd, prefix, before);
         selected
     }
@@ -7886,7 +7978,11 @@ fn evpn_cache_key(route: &EvpnRoute) -> super::peer::EvpnCacheKey {
     (rd, prefix, evpn_path_id(route))
 }
 
-fn evpn_route_from_prefix(rd: &RouteDistinguisher, prefix: &EvpnPrefix, id: u32) -> EvpnRoute {
+pub(crate) fn evpn_route_from_prefix(
+    rd: &RouteDistinguisher,
+    prefix: &EvpnPrefix,
+    id: u32,
+) -> EvpnRoute {
     match prefix {
         // Type-1/4: reconstructed from the key for a withdraw (label/RD are
         // not part of the key, so 0/empty is correct for a key-matched pull).
@@ -12122,11 +12218,13 @@ pub fn route_evpn_update(
             bos: true,
         });
     }
-    // RFC 9251 Type-7/8 Synch: the Flags (and the Type-8 Maximum Response
-    // Time) ride off the route key, so capture them onto the BgpRib path so a
-    // reflected route re-emits them faithfully. The ESI is part of the key,
-    // so it travels in the `EvpnPrefix` rather than here.
+    // RFC 9251 Type-6 SMET and Type-7/8 Synch: the Flags (and the Type-8
+    // Maximum Response Time) ride off the route key, so capture them onto
+    // the BgpRib path so a reflected route re-emits them faithfully. The ESI
+    // of a Synch route is part of the key, so it travels in the `EvpnPrefix`
+    // rather than here.
     match route {
+        EvpnRoute::Smet(s) => rib.smet_flags = s.flags,
         EvpnRoute::IgmpJoinSync(j) => rib.smet_flags = j.flags,
         EvpnRoute::IgmpLeaveSync(l) => {
             rib.smet_flags = l.flags;
@@ -12141,7 +12239,13 @@ pub fn route_evpn_update(
     // implicit withdrawal so any stale path is also pulled.
     let decision = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        peer.adj_in.add_evpn(rd, prefix.clone(), rib.clone());
+        // The Adj-RIB-In is written here, and BMP is told here: of the
+        // row as the table has it, unless it says what the one it
+        // replaces said.
+        let old = peer.adj_in.add_evpn(rd, prefix.clone(), rib.clone());
+        bgp.shard
+            .bmp_received
+            .added_evpn(peer_ident, &rd, &prefix, old.as_ref(), &rib);
         route_apply_policy_in_evpn(peer, route, attr.clone(), rib.weight)
     };
     // Lua EVPN import hook (Adj-RIB-In → Loc-RIB), after native policy.
@@ -12252,7 +12356,12 @@ pub fn route_evpn_withdraw(ident: usize, route: &EvpnRoute, bgp: &mut BgpTop, pe
 
     {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
-        peer.adj_in.remove_evpn(rd, &prefix, id);
+        // BMP is told when there was a path to take out.
+        if peer.adj_in.remove_evpn(rd, &prefix, id).is_some() {
+            bgp.shard
+                .bmp_received
+                .removed_evpn(peer.ident, &rd, &prefix, id);
+        }
     }
 
     // Capture the removed path so the export below can read its
@@ -15261,8 +15370,10 @@ pub fn route_clean(
     // below is therefore not reported route by route: what follows the
     // Adj-RIBs-In looks away while it runs.
     let was_paused = bgp.shard.bmp_adj_in_pause(true);
+    let evpn_was_paused = bgp.local_rib.bmp_evpn.candidates.pause(true);
     route_clean_sweep(peer_id, bgp, peers, shards);
     bgp.shard.bmp_adj_in_pause(was_paused);
+    bgp.local_rib.bmp_evpn.candidates.pause(evpn_was_paused);
 }
 
 fn route_clean_sweep(
@@ -16004,58 +16115,70 @@ fn build_evpn_route(
     prefix: &EvpnPrefix,
     rib: &BgpRib,
 ) -> Option<EvpnRoute> {
+    Some(evpn_route_from_row(rd, prefix, rib, rib.remote_id))
+}
+
+/// The wire `EvpnRoute` of the row `rib` of `(rd, prefix)`, under the
+/// path identifier `id`: the key, and what the row keeps of the NLRI
+/// beside it. [`build_evpn_route`] gives it the identifier the neighbor
+/// sent; BMP writes the identifier itself and asks for none
+/// ([`evpn::announced`](super::bmp::evpn::announced)).
+pub(crate) fn evpn_route_from_row(
+    rd: &RouteDistinguisher,
+    prefix: &EvpnPrefix,
+    rib: &BgpRib,
+    id: u32,
+) -> EvpnRoute {
     match prefix {
         // Type-1/4: ESI is in the key; label (Type-1) preserved from the path.
-        EvpnPrefix::EthernetAd { esi, eth_tag } => Some(EvpnRoute::EthernetAd(EvpnEthernetAd {
-            id: rib.remote_id,
+        EvpnPrefix::EthernetAd { esi, eth_tag } => EvpnRoute::EthernetAd(EvpnEthernetAd {
+            id,
             rd: *rd,
             esi: *esi,
             ether_tag: *eth_tag,
             label: rib.label.as_ref().map(|l| l.label).unwrap_or(0),
-        })),
-        EvpnPrefix::EthernetSeg { esi, orig } => Some(EvpnRoute::EthernetSeg(EvpnEthernetSeg {
-            id: rib.remote_id,
+        }),
+        EvpnPrefix::EthernetSeg { esi, orig } => EvpnRoute::EthernetSeg(EvpnEthernetSeg {
+            id,
             rd: *rd,
             esi: *esi,
             orig: *orig,
-        })),
+        }),
         EvpnPrefix::MacIp { eth_tag, mac, ip } => {
             let vni = macip_service_field(rib);
-            Some(EvpnRoute::Mac(EvpnMac {
+            EvpnRoute::Mac(EvpnMac {
                 label2: rib.evpn_label2,
                 ip: *ip,
-                id: rib.remote_id,
+                id,
                 rd: *rd,
                 esi: rib.esi.unwrap_or([0; 10]),
                 ether_tag: *eth_tag,
                 mac: *mac,
                 vni,
-            }))
+            })
         }
-        EvpnPrefix::InclusiveMulticast { eth_tag, orig } => {
-            Some(EvpnRoute::Multicast(EvpnMulticast {
-                id: rib.remote_id,
-                rd: *rd,
-                ether_tag: *eth_tag,
-                addr: *orig,
-            }))
-        }
-        EvpnPrefix::IpPrefix { eth_tag, prefix } => Some(EvpnRoute::Prefix(EvpnIpPrefix {
-            id: rib.remote_id,
+        EvpnPrefix::InclusiveMulticast { eth_tag, orig } => EvpnRoute::Multicast(EvpnMulticast {
+            id,
+            rd: *rd,
+            ether_tag: *eth_tag,
+            addr: *orig,
+        }),
+        EvpnPrefix::IpPrefix { eth_tag, prefix } => EvpnRoute::Prefix(EvpnIpPrefix {
+            id,
             rd: *rd,
             esi: rib.esi.unwrap_or([0; 10]),
             ether_tag: *eth_tag,
             prefix: *prefix,
             gw: type5_gateway(prefix, rib),
             label: rib.label.as_ref().map(|l| l.label).unwrap_or(0),
-        })),
+        }),
         EvpnPrefix::Smet {
             eth_tag,
             src,
             grp,
             orig,
-        } => Some(EvpnRoute::Smet(EvpnSmet {
-            id: rib.remote_id,
+        } => EvpnRoute::Smet(EvpnSmet {
+            id,
             rd: *rd,
             ether_tag: *eth_tag,
             src: *src,
@@ -16065,7 +16188,7 @@ fn build_evpn_route(
             // (a peer-down withdraw is key-matched, but keeping the real
             // flags is harmless and consistent with the advertise path).
             flags: rib.smet_flags,
-        })),
+        }),
         // RFC 9251 Type-7/8 Synch: ESI is in the key; flags / Max Response
         // Time ride on the stored path, preserved for a faithful withdraw.
         EvpnPrefix::IgmpJoinSync {
@@ -16074,8 +16197,8 @@ fn build_evpn_route(
             src,
             grp,
             orig,
-        } => Some(EvpnRoute::IgmpJoinSync(EvpnIgmpJoinSync {
-            id: rib.remote_id,
+        } => EvpnRoute::IgmpJoinSync(EvpnIgmpJoinSync {
+            id,
             rd: *rd,
             esi: *esi,
             ether_tag: *eth_tag,
@@ -16083,15 +16206,15 @@ fn build_evpn_route(
             grp: *grp,
             orig: *orig,
             flags: rib.smet_flags,
-        })),
+        }),
         EvpnPrefix::IgmpLeaveSync {
             esi,
             eth_tag,
             src,
             grp,
             orig,
-        } => Some(EvpnRoute::IgmpLeaveSync(EvpnIgmpLeaveSync {
-            id: rib.remote_id,
+        } => EvpnRoute::IgmpLeaveSync(EvpnIgmpLeaveSync {
+            id,
             rd: *rd,
             esi: *esi,
             ether_tag: *eth_tag,
@@ -16100,37 +16223,37 @@ fn build_evpn_route(
             orig: *orig,
             max_resp_time: rib.igmp_max_resp_time,
             flags: rib.smet_flags,
-        })),
+        }),
         // RFC 9572 A-D routes are not stored in the Loc-RIB in the current
         // codec-only phase (dropped at receive), so this is unreachable in
         // practice; reconstruct faithfully from the key for forward
         // compatibility with the later control-plane phase.
         EvpnPrefix::PerRegionImet { eth_tag, region_id } => {
-            Some(EvpnRoute::PerRegionImet(EvpnPerRegionImet {
-                id: rib.remote_id,
+            EvpnRoute::PerRegionImet(EvpnPerRegionImet {
+                id,
                 rd: *rd,
                 ether_tag: *eth_tag,
                 region_id: *region_id,
-            }))
+            })
         }
         EvpnPrefix::SPmsi {
             eth_tag,
             src,
             grp,
             orig,
-        } => Some(EvpnRoute::SPmsi(EvpnSPmsi {
-            id: rib.remote_id,
+        } => EvpnRoute::SPmsi(EvpnSPmsi {
+            id,
             rd: *rd,
             ether_tag: *eth_tag,
             src: *src,
             grp: *grp,
             originator: *orig,
-        })),
-        EvpnPrefix::LeafAd { route_key, orig } => Some(EvpnRoute::LeafAd(EvpnLeafAd {
-            id: rib.remote_id,
+        }),
+        EvpnPrefix::LeafAd { route_key, orig } => EvpnRoute::LeafAd(EvpnLeafAd {
+            id,
             route_key: route_key.clone(),
             originator: *orig,
-        })),
+        }),
     }
 }
 

@@ -3,7 +3,7 @@
 //! It is made from a row of the RIB, never copied from what a neighbor
 //! sent (RFC 7854 §5), and one way whatever the row is of: 4-octet AS
 //! numbers (RFC 7854 §4.2 lets the router choose, and a station then needs
-//! no AS4_PATH) and one prefix.
+//! no AS4_PATH) and one route.
 //!
 //! The message is put together here, not by the encoders the sessions
 //! use, for the sake of the path identifier. A station reads an UPDATE
@@ -11,6 +11,10 @@
 //! path identifiers (ADD-PATH, RFC 7911) has one, whatever its value;
 //! those encoders write one when it is not zero, which is right for the
 //! identifiers the router hands out itself and wrong for a neighbor's.
+//! An EVPN route is the one NLRI the codec does write
+//! ([`EvpnRoute::nlri_emit`](bgp_packet::EvpnRoute::nlri_emit)): it comes
+//! here without an identifier, and the identifier is put in front of it
+//! as for every other family.
 
 use std::borrow::Cow;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -24,7 +28,7 @@ use bytes::{BufMut, BytesMut};
 use ipnet::IpNet;
 
 use super::config::BmpFamily;
-use super::event::{BmpRoute, rd_octets};
+use super::event::{BmpNlri, BmpRoute, rd_octets};
 
 /// What the label field of a route that is withdrawn says: it names no
 /// label (RFC 8277 §2.4).
@@ -59,15 +63,17 @@ enum LabelField {
 }
 
 impl LabelField {
-    fn of(route: &BmpRoute) -> Self {
-        let unlabeled = match route.family.is_vpn() {
+    /// Of a route of `family` whose path has `label` on record:
+    /// `announced`, or withdrawn.
+    fn of(family: BmpFamily, label: Option<Label>, announced: bool) -> Self {
+        let unlabeled = match family.is_vpn() {
             true => NO_LABEL,
             false => IMPLICIT_NULL,
         };
-        match (route.family.is_labeled(), &route.attr) {
+        match (family.is_labeled(), announced) {
             (false, _) => LabelField::None,
-            (true, Some(_)) => LabelField::Bound(route.label.unwrap_or(unlabeled)),
-            (true, None) => LabelField::Withdrawn,
+            (true, true) => LabelField::Bound(label.unwrap_or(unlabeled)),
+            (true, false) => LabelField::Withdrawn,
         }
     }
 
@@ -216,18 +222,29 @@ fn vpn_nexthop(route: &BmpRoute, attr: &BgpAttr) -> Option<IpAddr> {
     })
 }
 
-/// The UPDATE that announces or withdraws the prefix of `route`. `None`
-/// when it has no encoding: attributes too long for any BGP message.
+/// The UPDATE that announces or withdraws `route`. `None` when it has
+/// no encoding: attributes too long for any BGP message.
 pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
     let family = route.family;
     let mut nlri = BytesMut::new();
-    put_nlri(
-        &mut nlri,
-        route.path_id,
-        LabelField::of(route),
-        route.rd.filter(|_| family.is_vpn()),
-        route.prefix,
-    );
+    match &route.nlri {
+        BmpNlri::Prefix { rd, prefix, label } => put_nlri(
+            &mut nlri,
+            route.path_id,
+            LabelField::of(family, *label, route.attr.is_some()),
+            rd.filter(|_| family.is_vpn()),
+            *prefix,
+        ),
+        // The path identifier of a neighbor that sends them, then the
+        // route as the codec writes it (RFC 7432 §7: route type, length,
+        // and what the type says).
+        BmpNlri::Evpn(evpn) => {
+            if let Some(id) = route.path_id {
+                nlri.put_u32(id);
+            }
+            evpn.nlri_emit(&mut nlri);
+        }
+    }
     let Some(attr) = &route.attr else {
         // The withdrawn routes field is IPv4 unicast's alone.
         if family == BmpFamily::Ipv4 {
@@ -318,6 +335,17 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
             };
             reach(family, &beside_mp_reach(attr), Nexthop::V6(nexthop), &nlri)
         }
+        // An EVPN route keeps its next hop in its attributes: the
+        // address of the PE, IPv4 or IPv6, with nothing in front of it
+        // (RFC 7432 §11). One the row has none for says 0.0.0.0.
+        BmpFamily::Evpn => {
+            let nexthop = match attr.nexthop {
+                Some(BgpNexthop::Evpn(IpAddr::V4(nexthop))) => Nexthop::V4(nexthop),
+                Some(BgpNexthop::Evpn(IpAddr::V6(nexthop))) => Nexthop::V6(nexthop),
+                _ => Nexthop::V4(Ipv4Addr::UNSPECIFIED),
+            };
+            reach(family, &beside_mp_reach(attr), nexthop, &nlri)
+        }
     }
 }
 
@@ -342,7 +370,8 @@ pub(super) mod tests {
     use std::net::IpAddr;
 
     use bgp_packet::{
-        As4Path, BgpPacket, Direct, MpReachAttr, MpUnreachAttr, Origin, ParseOption, UpdatePacket,
+        As4Path, BgpPacket, Direct, EvpnMac, EvpnRoute, MpReachAttr, MpUnreachAttr, Origin,
+        ParseOption, UpdatePacket,
     };
 
     use super::super::event::BmpPeerId;
@@ -358,9 +387,11 @@ pub(super) mod tests {
                 IpNet::V4(_) => BmpFamily::Ipv4,
                 IpNet::V6(_) => BmpFamily::Ipv6,
             },
-            rd: None,
-            prefix,
-            label: None,
+            nlri: BmpNlri::Prefix {
+                rd: None,
+                prefix,
+                label: None,
+            },
             path_id: None,
             attr: attr.map(Arc::new),
             nexthop: nexthop6.map(|a| IpAddr::V6(a.parse().unwrap())),
@@ -371,11 +402,13 @@ pub(super) mod tests {
     /// A route of the labeled family of `prefix`, under `label`.
     fn labeled(prefix: &str, attr: Option<BgpAttr>, label: Option<u32>) -> BmpRoute {
         let mut route = bmp_route(prefix, attr, None);
-        route.family = match route.prefix {
+        route.family = match route.nlri.prefix() {
             IpNet::V4(_) => BmpFamily::LabelV4,
             IpNet::V6(_) => BmpFamily::LabelV6,
         };
-        route.label = label.map(|label| Label::new(label, 0, true));
+        route
+            .nlri
+            .set_label(label.map(|label| Label::new(label, 0, true)));
         route
     }
 
@@ -392,12 +425,14 @@ pub(super) mod tests {
         nexthop: Option<&str>,
     ) -> BmpRoute {
         let mut route = bmp_route(prefix, attr, None);
-        route.family = match route.prefix {
+        route.family = match route.nlri.prefix() {
             IpNet::V4(_) => BmpFamily::VpnV4,
             IpNet::V6(_) => BmpFamily::VpnV6,
         };
-        route.rd = Some("65000:1".parse().unwrap());
-        route.label = label.map(|label| Label::new(label, 0, true));
+        route.nlri.set_rd(Some("65000:1".parse().unwrap()));
+        route
+            .nlri
+            .set_label(label.map(|label| Label::new(label, 0, true)));
         route.nexthop = nexthop.map(|nexthop| nexthop.parse().unwrap());
         route
     }
@@ -1142,7 +1177,7 @@ pub(super) mod tests {
     fn a_distinguisher_is_written_for_a_vpn_route_alone() {
         let nexthop = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
         let mut route = labeled("10.1.0.0/16", Some(attr("65001", Some(nexthop))), Some(100));
-        route.rd = Some("65000:1".parse().unwrap());
+        route.nlri.set_rd(Some("65000:1".parse().unwrap()));
         assert_eq!(
             attribute(&super::route(&route).unwrap(), 14),
             [0, 1, 4, 4, 192, 0, 2, 1, 0, 40, 0x00, 0x06, 0x41, 10, 1]
@@ -1202,7 +1237,7 @@ pub(super) mod tests {
         ] {
             let mut route = vpn("10.1.0.0/16", None, None, None);
             let rd: RouteDistinguisher = text.parse().unwrap();
-            route.rd = Some(rd);
+            route.nlri.set_rd(Some(rd));
             let pdu = super::route(&route).unwrap();
             assert_eq!(attribute(&pdu, 15)[7..15], wire, "{text}");
             let Some(MpUnreachAttr::Vpnv4(withdrawn)) = decode(&pdu).mp_withdraw else {
@@ -1261,5 +1296,160 @@ pub(super) mod tests {
             };
             assert_eq!(withdrawn[0].nlri.prefix.to_string(), prefix);
         }
+    }
+
+    /// The MAC/IP route of 02:00:00:00:00:01 under 65000:1 and the
+    /// label 100, with `attr` and — a symmetric IRB route — `label2`.
+    fn evpn(attr: Option<BgpAttr>, label2: Option<u32>) -> BmpRoute {
+        let mut route = bmp_route("10.1.0.0/16", attr, None);
+        route.family = BmpFamily::Evpn;
+        route.nlri = BmpNlri::Evpn(EvpnRoute::Mac(EvpnMac {
+            id: 0,
+            rd: "65000:1".parse().unwrap(),
+            esi: [0; 10],
+            ether_tag: 0,
+            mac: [2, 0, 0, 0, 0, 1],
+            ip: None,
+            vni: 100,
+            label2,
+        }));
+        route
+    }
+
+    /// The MAC/IP route of [`evpn`] on the wire, without a second
+    /// label: type 2, 33 octets — the distinguisher, no Ethernet
+    /// Segment, tag 0, a MAC address of 48 bits, no IP address, and
+    /// three octets of label.
+    fn evpn_nlri(label: u8) -> Vec<u8> {
+        octets(&[
+            &[2, 33],
+            &RD,
+            &[0; 10],
+            &[0; 4],
+            &[48, 2, 0, 0, 0, 0, 1],
+            &[0],
+            &[0, 0, label],
+        ])
+    }
+
+    /// RFC 7432 §7 and §11: an EVPN route goes in an MP_REACH_NLRI of
+    /// AFI 25 and SAFI 70, with the next hop its attributes have — the
+    /// address of the PE, four octets or sixteen, and no distinguisher
+    /// in front of it — and no NEXT_HOP beside it. The NLRI is the
+    /// route type's: its type, its length, its fields.
+    #[test]
+    fn an_evpn_route_carries_its_nlri_and_the_next_hop_of_its_attributes() {
+        let nexthop = BgpNexthop::Evpn("192.0.2.1".parse().unwrap());
+        let route = evpn(Some(attr("65001", Some(nexthop))), None);
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14], "no NEXT_HOP beside the MP_REACH_NLRI");
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 25, 70, 4, 192, 0, 2, 1, 0], &evpn_nlri(100)])
+        );
+
+        let nexthop: Ipv6Addr = "2001:db8::1".parse().unwrap();
+        let in_attr = BgpNexthop::Evpn(IpAddr::V6(nexthop));
+        let route = evpn(Some(attr("65001", Some(in_attr))), Some(5000));
+        let pdu = super::route(&route).unwrap();
+        let value = attribute(&pdu, 14);
+        assert_eq!(value[..4], [0, 25, 70, 16]);
+        assert_eq!(value[4..20], nexthop.octets());
+        // No SNPA; then the route, three octets longer by its second
+        // label.
+        assert_eq!(value[20..23], [0, 2, 36]);
+        assert_eq!(value[value.len() - 6..], [0, 0, 100, 0, 0x13, 0x88]);
+        let Some(MpReachAttr::Evpn { nhop, updates, .. }) = decode(&pdu).mp_update else {
+            panic!("MP_REACH_NLRI for EVPN");
+        };
+        assert_eq!(nhop, IpAddr::V6(nexthop));
+        let BmpNlri::Evpn(sent) = &route.nlri else {
+            panic!("an EVPN route");
+        };
+        assert_eq!(updates, std::slice::from_ref(sent));
+    }
+
+    /// A row of the EVPN tables has its next hop in its attributes. One
+    /// that has none there is reported with the unspecified address:
+    /// the route is in the table, and the attribute has to say one.
+    #[test]
+    fn an_evpn_route_without_a_next_hop_says_the_unspecified_address() {
+        let route = evpn(Some(attr("65001", None)), None);
+        let pdu = super::route(&route).unwrap();
+        assert_eq!(
+            attribute(&pdu, 14),
+            octets(&[&[0, 25, 70, 4, 0, 0, 0, 0, 0], &evpn_nlri(100)])
+        );
+    }
+
+    /// RFC 4760 §3: the next hop of an EVPN route is the one in its
+    /// MP_REACH_NLRI. No NEXT_HOP is written beside it, whatever the
+    /// attributes of the row hold — no row of the EVPN tables has an
+    /// IPv4 NEXT_HOP there, and one that had would not be given two.
+    #[test]
+    fn an_evpn_route_has_no_next_hop_beside_its_mp_reach() {
+        let in_attr = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
+        let route = evpn(Some(attr("65001", Some(in_attr))), None);
+        let pdu = super::route(&route).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [1, 2, 14]);
+    }
+
+    /// RFC 7911 §3: where the neighbor sends path identifiers, the one
+    /// it gave the path goes in front of the route — zero too, which
+    /// the codec leaves out of a route it writes for the router itself
+    /// — in an announcement and in a withdrawal.
+    #[test]
+    fn an_evpn_route_of_a_neighbor_that_sends_path_identifiers_has_one_in_front() {
+        let nexthop = BgpNexthop::Evpn("192.0.2.1".parse().unwrap());
+        for id in [0u8, 7] {
+            let route = evpn(Some(attr("65001", Some(nexthop.clone()))), None);
+            let pdu = super::route(&with_path_id(route, u32::from(id))).unwrap();
+            assert_eq!(
+                attribute(&pdu, 14),
+                octets(&[
+                    &[0, 25, 70, 4, 192, 0, 2, 1, 0],
+                    &[0, 0, 0, id],
+                    &evpn_nlri(100)
+                ])
+            );
+            let Some(MpReachAttr::Evpn { updates, .. }) = decode_add_path(&pdu).mp_update else {
+                panic!("MP_REACH_NLRI for EVPN");
+            };
+            assert_eq!(crate::bgp::route::evpn_path_id(&updates[0]), u32::from(id));
+
+            let pdu = super::route(&with_path_id(evpn(None, None), u32::from(id))).unwrap();
+            assert_eq!(
+                attribute(&pdu, 15),
+                octets(&[&[0, 25, 70], &[0, 0, 0, id], &evpn_nlri(100)])
+            );
+        }
+    }
+
+    /// A withdrawn EVPN route is named in an MP_UNREACH_NLRI, which is
+    /// all the UPDATE has: the route as its NLRI was given, and no path
+    /// identifier where the neighbor sends none.
+    #[test]
+    fn a_withdrawn_evpn_route_is_named_in_an_mp_unreach() {
+        let pdu = super::route(&evpn(None, None)).unwrap();
+        let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+        assert_eq!(types, [15]);
+        assert_eq!(
+            attribute(&pdu, 15),
+            octets(&[&[0, 25, 70], &evpn_nlri(100)])
+        );
+        let Some(MpUnreachAttr::Evpn(withdrawn)) = decode(&pdu).mp_withdraw else {
+            panic!("MP_UNREACH_NLRI for EVPN");
+        };
+        assert_eq!(withdrawn.len(), 1);
+
+        // The End-of-RIB of the family is the same attribute, empty.
+        let pdu = end_of_rib(BmpFamily::Evpn).unwrap();
+        assert_eq!(attribute(&pdu, 15), [0, 25, 70]);
+        assert!(matches!(
+            decode(&pdu).mp_withdraw,
+            Some(MpUnreachAttr::EvpnEor)
+        ));
     }
 }

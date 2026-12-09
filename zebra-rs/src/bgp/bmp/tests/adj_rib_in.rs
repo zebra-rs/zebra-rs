@@ -6,13 +6,13 @@ use std::net::Ipv6Addr;
 use std::str::FromStr;
 
 use bgp_packet::{
-    As4Path, BgpAttr, BgpNexthop, Ipv4Nlri, Ipv6Nlri, MpReachAttr, MpUnreachAttr, Origin,
-    RouteDistinguisher,
+    As4Path, BgpAttr, BgpNexthop, EvpnPrefix, EvpnRoute, Ipv4Nlri, Ipv6Nlri, MpReachAttr,
+    MpUnreachAttr, Origin, RouteDistinguisher,
 };
 use bmp_packet::RouteMonitoring;
 use ipnet::{IpNet, Ipv4Net};
 
-use crate::bgp::route::{BgpRib, BgpRibType, ORIGINATED_PEER};
+use crate::bgp::route::{BgpRib, BgpRibType, ORIGINATED_PEER, evpn_path_id};
 
 use crate::bgp::shard::pool::{ShardPool, ShardResult};
 use crate::bgp::shard::{ShardMsg, ShardOut};
@@ -184,9 +184,11 @@ impl Router {
 /// `-prefix` for a withdraw, `eor <family>`. A labeled route is `+prefix
 /// label=<label> via <next hop> path=…`, and its withdrawal `-prefix
 /// label`; a VPN route as a labeled one, its prefix behind its route
-/// distinguisher: `[<rd>]prefix`. With `add_path` the UPDATE is read as a station reads that of
-/// a neighbor that sends path identifiers, and each prefix is followed
-/// by `#<identifier>`.
+/// distinguisher: `[<rd>]prefix`. An EVPN route is `+[<rd>]<key>`, the
+/// key as `show bgp evpn` writes it, then what else its NLRI says
+/// ([`evpn_said`]), then `via <next hop> path=…`. With `add_path` the
+/// UPDATE is read as a station reads that of a neighbor that sends path
+/// identifiers, and each prefix is followed by `#<identifier>`.
 pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
     let monitoring = match message {
         BmpMessage::RouteMonitoring(monitoring) => monitoring,
@@ -268,6 +270,18 @@ pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
             }
             (Some(MpUnreachAttr::Vpnv4Eor), _) => "eor vpnv4".to_string(),
             (Some(MpUnreachAttr::Vpnv6Eor), _) => "eor vpnv6".to_string(),
+            (Some(MpUnreachAttr::EvpnEor), _) => "eor evpn".to_string(),
+            (Some(MpUnreachAttr::Evpn(withdrawn)), _) => {
+                assert_eq!(withdrawn.len(), 1, "one route in an UPDATE");
+                format!("-{}", evpn_said(&withdrawn[0], add_path))
+            }
+            (_, Some(MpReachAttr::Evpn { nhop, updates, .. })) => {
+                assert_eq!(updates.len(), 1, "one route in an UPDATE");
+                format!(
+                    "+{} via {nhop} path={path}",
+                    evpn_said(&updates[0], add_path)
+                )
+            }
             (_, Some(MpReachAttr::Vpnv4(reach))) => {
                 // RFC 4364 §4.3.2: the next hop's own distinguisher.
                 assert_eq!(reach.nhop.rd, RouteDistinguisher::default());
@@ -291,6 +305,56 @@ pub(super) fn said_as(message: &BmpMessage, add_path: bool) -> String {
         }
     };
     format!("{whose} {what}")
+}
+
+/// An EVPN route as its NLRI says it: `[<rd>]<key>`, the path
+/// identifier where the neighbor sends them, then the fields that are
+/// no part of the key — ` label=` of a route type that has one, and
+/// where they are not zero ` label2=`, ` esi=` (its last octet),
+/// ` gw=` and ` flags=`.
+pub(super) fn evpn_said(route: &EvpnRoute, add_path: bool) -> String {
+    let (rd, prefix) = EvpnPrefix::from_route(route);
+    let mut said = format!("[{rd}]{prefix}");
+    if add_path {
+        said.push_str(&format!("#{}", evpn_path_id(route)));
+    } else {
+        assert_eq!(evpn_path_id(route), 0, "no identifier was read");
+    }
+    let esi = |esi: &[u8; 10]| match esi {
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] => String::new(),
+        _ => format!(" esi={}", esi[9]),
+    };
+    let flags = |flags: u8| match flags {
+        0 => String::new(),
+        _ => format!(" flags={flags}"),
+    };
+    match route {
+        EvpnRoute::EthernetAd(ad) => said.push_str(&format!(" label={}", ad.label)),
+        EvpnRoute::Mac(mac) => {
+            said.push_str(&format!(" label={}", mac.vni));
+            if let Some(label2) = mac.label2 {
+                said.push_str(&format!(" label2={label2}"));
+            }
+            said.push_str(&esi(&mac.esi));
+        }
+        EvpnRoute::Prefix(prefix) => {
+            said.push_str(&format!(" label={}", prefix.label));
+            if !prefix.gw.is_unspecified() {
+                said.push_str(&format!(" gw={}", prefix.gw));
+            }
+            said.push_str(&esi(&prefix.esi));
+        }
+        EvpnRoute::Smet(smet) => said.push_str(&flags(smet.flags)),
+        EvpnRoute::IgmpJoinSync(join) => said.push_str(&flags(join.flags)),
+        EvpnRoute::IgmpLeaveSync(leave) => {
+            said.push_str(&flags(leave.flags));
+            if leave.max_resp_time != 0 {
+                said.push_str(&format!(" max-resp={}", leave.max_resp_time));
+            }
+        }
+        _ => {}
+    }
+    said
 }
 
 pub(super) fn said(message: &BmpMessage) -> String {
@@ -926,7 +990,7 @@ fn event_said(event: &BmpEvent) -> String {
             "{} {}{}",
             view(route.post_policy),
             if route.attr.is_some() { '+' } else { '-' },
-            route.prefix
+            route.nlri.prefix()
         ),
         BmpEvent::EndOfRib { post_policy, .. } => format!("{} eor", view(*post_policy)),
         BmpEvent::PeerUp(_) => "up".to_string(),
@@ -1054,7 +1118,7 @@ async fn a_walk_shared_by_many_neighbors_stays_within_the_queue() {
                 let BmpPeerId::Neighbor(ident) = route.peer else {
                     panic!("a neighbor's route");
                 };
-                Some((route.prefix.to_string(), ident))
+                Some((route.nlri.prefix().to_string(), ident))
             }
             _ => None,
         })
@@ -1140,7 +1204,7 @@ async fn a_change_during_the_dump_is_reported_at_once() {
         while let Ok(fed) = rx.try_recv() {
             match fed.event {
                 BmpEvent::Route(route) => {
-                    let key = (route.post_policy, route.prefix.to_string());
+                    let key = (route.post_policy, route.nlri.prefix().to_string());
                     match route.attr {
                         Some(attr) => {
                             let path = attr.aspath.as_ref().unwrap().to_string();

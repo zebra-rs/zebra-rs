@@ -13,7 +13,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use crate::bgp::route::{BgpRib, BgpRibType};
 
 use super::super::config::{BmpFamily, BmpViews};
-use super::super::event::{BmpEvent, BmpPeerId, BmpRoute};
+use super::super::event::{BmpEvent, BmpNlri, BmpPeerId, BmpRoute};
 use super::super::update::tests::decode;
 use super::*;
 
@@ -83,6 +83,7 @@ impl Router {
     /// What the BGP task does at the end of each turn of its loop.
     pub(super) fn upkeep(&mut self) {
         self.bmp.upkeep(&mut self.shard, Some(self.identity));
+        self.bmp.evpn_upkeep(&mut self.local_rib);
     }
 
     /// The same in the middle of a commit, where who the router is
@@ -100,7 +101,8 @@ impl Router {
                 .await
                 .expect("the dump wakes the BGP task")
                 .unwrap();
-            self.bmp.dump_tick(&self.shard, None);
+            let ribs = Ribs::new(&self.shard, &self.local_rib, &self.peers);
+            self.bmp.dump_tick(ribs, None);
         }
     }
 }
@@ -434,7 +436,7 @@ async fn the_dump_takes_half_the_queue_and_waits_for_room() {
     let prefixes: Vec<String> = read
         .iter()
         .filter_map(|event| match event {
-            BmpEvent::Route(route) => Some(route.prefix.to_string()),
+            BmpEvent::Route(route) => Some(route.nlri.prefix().to_string()),
             _ => None,
         })
         .collect();
@@ -486,10 +488,10 @@ async fn a_change_during_the_dump_is_reported_at_once() {
                 match route.attr {
                     Some(attr) => {
                         let path = attr.aspath.as_ref().unwrap().to_string();
-                        table.insert(route.prefix.to_string(), path);
+                        table.insert(route.nlri.prefix().to_string(), path);
                     }
                     None => {
-                        table.remove(&route.prefix.to_string());
+                        table.remove(&route.nlri.prefix().to_string());
                     }
                 }
             }
@@ -533,9 +535,11 @@ async fn a_route_of_an_announcement_that_is_over_is_not_sent() {
             epoch,
             post_policy: false,
             family: BmpFamily::Ipv4,
-            rd: None,
-            prefix: prefix.parse().unwrap(),
-            label: None,
+            nlri: BmpNlri::Prefix {
+                rd: None,
+                prefix: prefix.parse().unwrap(),
+                label: None,
+            },
             path_id: None,
             attr: Some(std::sync::Arc::new(attr("65002", nexthop.clone()))),
             nexthop: None,
@@ -844,7 +848,7 @@ mod instance {
         // A family the Loc-RIB of which cannot be monitored is refused.
         let callback = bgp.callbacks["/router/bgp/bmp/target/afi-safi/loc-rib"];
         let args = crate::config::Args(
-            ["c1", "evpn"]
+            ["c1", "flowspec-ipv4"]
                 .iter()
                 .map(|s| s.to_string())
                 .collect::<std::collections::VecDeque<_>>(),

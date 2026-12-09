@@ -79,7 +79,8 @@ module zebra-bgp-bmp {
     description
       "`afi-safi label-v4` and `afi-safi label-v6`: Route Monitoring
        for the labeled-unicast families. `afi-safi vpnv4` and
-       `afi-safi vpnv6`: Route Monitoring for the VPN families.";
+       `afi-safi vpnv6`: Route Monitoring for the VPN families.
+       `afi-safi evpn`: Route Monitoring for EVPN.";
   }
 
   revision 2026-12-07 {
@@ -238,6 +239,12 @@ module zebra-bgp-bmp {
                   "VPN-IPv6 (SAFI 128). Each route is sent with its
                    route distinguisher and its label.";
               }
+              enum evpn {
+                description
+                  "EVPN (AFI 25, SAFI 70). Each route is sent with its
+                   route distinguisher and the NLRI of its route
+                   type.";
+              }
             }
             description
               "The address family, by the name it has under `router
@@ -257,13 +264,30 @@ module zebra-bgp-bmp {
                VRF is reached over SRv6, the label the router sends
                such a route with.
 
-               The Loc-RIB of a VRF has no labeled and no VPN family.";
+               EVPN holds the routes of every route distinguisher,
+               whatever their route type: what `show bgp evpn` lists.
+               A route is sent with what its NLRI says beside the
+               fields that name it — the labels and the Ethernet
+               Segment of a MAC/IP route, the label, the gateway and
+               the Ethernet Segment of an IP Prefix route, the flags
+               of a multicast one — and again when any of that
+               changes. A withdrawal names the route, with zero in
+               those fields. The routes the router originates are in
+               the Loc-RIB as a neighbor's are. An EVPN route the
+               router does not accept — one inbound policy denies, or
+               one of its own that comes back — is not kept in the
+               neighbor's Adj-RIB-In: `adj-rib-in-pre` announces it
+               and withdraws it at once.
+
+               The Loc-RIB of a VRF has no labeled, no VPN and no EVPN
+               family.";
             reference
               "RFC 8277: Using BGP to Bind MPLS Labels to Address
                Prefixes
                RFC 4364: BGP/MPLS IP Virtual Private Networks (VPNs)
                RFC 4659: BGP-MPLS IP Virtual Private Network (VPN)
-               Extension for IPv6 VPN";
+               Extension for IPv6 VPN
+               RFC 7432: BGP MPLS-Based Ethernet VPN";
           }
 
           leaf adj-rib-in-pre {

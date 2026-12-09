@@ -17,8 +17,9 @@ was received of IPv4 at shards > 1 (4b) — phase 5a — Statistics
 Reports — phase 5b-1 — the sessions of a VRF's neighbors — phase
 5b-2 — their Adj-RIBs-In, and Statistics Reports about them — phase
 5b-3 — the Loc-RIB of a VRF — phase 5c-1 — labeled unicast in every
-view — and phase 5c-2 — VPN-IPv4 and VPN-IPv6 in every view — are in
-the tree. Phases 5c-3, 5c-4 and 6 are not started.** The
+view — phase 5c-2 — VPN-IPv4 and VPN-IPv6 in every view — and phase
+5c-3 — EVPN in every view — are in the tree. Phases 5c-4 and 6 are not
+started.** The
 four decisions in §8 are locked. What a phase settled that this plan had
 left open is marked *(as built)*.
 
@@ -217,6 +218,12 @@ zero. Adds stat types 14–17 and the Admin Label TLV (Peer Up type 4).
     5c-2 a family is one table or one per route distinguisher
     (`TableSet`), a route is named by both (`RouteKey`), and the shard
     notes which of the per-distinguisher tables changed (`VpnWatch`).
+    Since phase 5c-3 what names a route is a trait (`RouteName`), and
+    where a dump stands is a prefix key or an EVPN one (`Position`).
+  * `evpn.rs` — EVPN (phase 5c-3, §3.7): the key of a route
+    (`EvpnKey`), its NLRI from a row and for a withdrawal, the journal
+    the Loc-RIB's EVPN tables keep (`EvpnJournal`), and the walk of the
+    tables the dump is handed (`EvpnTables`).
   * `stats.rs` — the Statistics Reports (phase 5a, §3.10): what a report
     says of a neighbor and of the Loc-RIB, and the gather of a round from
     the shard workers (`StatsGather`).
@@ -652,6 +659,81 @@ tables, and the log of what was received, written where the VPN
 Adj-RIBs-In are (`adj_in_add_v4` / `adj_in_remove_v4` with a
 distinguisher, `adj_in_add_v6vpn` / `adj_in_remove_v6vpn`). VPN routes
 are handled by the main task at every shard count.
+
+*As built* (phase 5c-3): **an EVPN route is the key of its route type
+under a route distinguisher** (`EvpnKey { rd, prefix: EvpnPrefix }`),
+and the first family whose routes are no prefixes. What names a route
+became a trait (`RouteName`, of `RouteKey` and `EvpnKey`), the NLRI of a
+`BmpRoute` an enum (`BmpNlri::Prefix` / `Evpn`), and where a dump stands
+a `Position` of either kind; the journals, the log of what was received
+and the dump are written over the trait. EVPN is sent as RFC 7432 §7
+has it: MP_REACH_NLRI of AFI 25 / SAFI 70, the next hop 4 or 16 octets
+with no distinguisher in front, the NLRI of the route type from the
+codec (`EvpnRoute::nlri_emit`), a path identifier in front where the
+session has them — written here, a zero included, since the codec
+writes one only when it is not zero. A withdrawal is MP_UNREACH_NLRI,
+the End-of-RIB the empty one of the family. The decisions:
+
+* **The NLRI is put together from the row** (`evpn::announced`, which is
+  `evpn_route_from_row`, the function the router's own sender uses): the
+  key, and what the row keeps of the NLRI beside it — the label of an
+  Ethernet A-D route, the Ethernet Segment and the two labels of a
+  MAC/IP route, the Ethernet Segment, gateway and label of an IP Prefix
+  route, the flags (and the maximum response time) of the RFC 9251
+  routes. **A change in one of them is a change**: the journals compare
+  them (`same_evpn_selected`, `same_evpn_candidate`) beside what
+  `same_selected` compares, since none is in the attributes.
+* **A withdrawal has zero in every field that is no part of the key**
+  (`evpn::withdrawn`). The router's own withdrawal of a MAC/IP route
+  writes a VNI it derives from the distinguisher into the label field;
+  BMP writes zero. A receiver matches a withdrawal on the key (RFC 7432
+  §7), the path that had the label is gone, and a number read off the
+  distinguisher is no label of any path.
+* **A row without a next hop says `0.0.0.0`.** Every EVPN row in the
+  tree has one (`BgpNexthop::Evpn`), an originated one the VTEP or the
+  router-id; the fallback is there so that a row that has none is told
+  rather than dropped.
+* **The tables are the BGP task's, and they keep a journal**
+  (`LocalRib::bmp_evpn`, an `EvpnJournal` of the selected routes and of
+  the candidate paths). EVPN is not in the shard: its Loc-RIB is
+  `LocalRib::evpn`, a table per distinguisher with no journal of its
+  own. Every write of it goes through three functions of `LocalRib` —
+  `update_evpn`, `remove_evpn`, `select_best_path_evpn` — and those note
+  the change; `Bmp::evpn_upkeep` reads the journal after the shard's
+  upkeep, each turn. A neighbor's Adj-RIB-In (`peer.adj_in`) is written
+  in two places of the receive path, `route_evpn_update` and
+  `route_evpn_withdraw`, which tell the log the other families share
+  (`ReceivedLog::added_evpn` / `removed_evpn`). The sweep of a session
+  that ends pauses both the log and the journal of candidate paths, as
+  it does for the other families — the Peer Down takes the neighbor's
+  two RIBs — and leaves the journal of selected routes recording: the
+  Loc-RIB's peer stays up and is sent the withdrawals.
+* **The dump is handed the tables** (`Ribs { shard, evpn }`, the second
+  being `EvpnTables` over `LocalRib::evpn` and the peers): it walks them
+  distinguisher after distinguisher, within one in the order of
+  `EvpnPrefix` — route type, then key (`evpn::walk`) — a chunk at a
+  time, and goes on behind the key it stopped at, whether or not that
+  route is still there.
+* **The routes the router originates are in the Loc-RIB** like a
+  neighbor's: they are rows of the same tables.
+* **A VRF has no EVPN family** (`BmpInstance::holds`): the table is the
+  default instance's, and the IP Prefix route a VRF originates is in it
+  under the VRF's distinguisher.
+* **Pre-policy follows the table, and for EVPN the table does not keep
+  what the router turns down.** `route_evpn_update` stores the row in
+  the Adj-RIB-In and then, where inbound policy denies the route or its
+  next hop is one of the router's own VTEPs, withdraws it again
+  (`route_evpn_withdraw`). So `received-routes` does not list such a
+  route, and BMP — which reports the table (§3.8) — announces it in the
+  pre-policy view and withdraws it at once. The other families keep the
+  row. This is a property of the EVPN receive path, not of BMP: if the
+  row is kept there one day, the view follows without a change here. A
+  unit test pins what a station is sent today.
+
+One defect of the receive path came out of it and is fixed with the
+phase: the Flags octet of a received Selective Multicast Ethernet Tag
+route (type 6) was not kept on the row — the two Synch types' was — so a
+reflected SMET route, and BMP, said flags 0.
 
 ### 3.8 Where each view is tapped
 
@@ -1260,7 +1342,7 @@ earlier one is reviewed — its shape may change the next.
 | 5b-3 | VRF instances: the Loc-RIB — **done** | a VRF's Loc-RIB as an emulated peer of type 3 with the distinguisher of the VRF's neighbors, the VRF's name and its router-id; announced, dumped, kept up to date and counted by the VRF's own task with the default instance's code; taken back with reason 6 when the VRF stops reporting, ends or starts again (§3.9) | 5b-2 |
 | 5c-1 | Labeled unicast — **done** | `afi-safi label-v4` / `label-v6` in the three views, each route with its label; a route carries its family, the tables are reached by family (`tables.rs`), and the Statistics Reports count the Loc-RIB of each (§3.7) | 5b |
 | 5c-2 | VPN — **done** | `afi-safi vpnv4` / `vpnv6` in the three views: the per-RD tables read as one, a route named by distinguisher and prefix (`RouteKey`), RD and label in the NLRI, the route a VRF exports in the default instance's Loc-RIB (§3.7) | 5c-1 |
-| 5c-3 | EVPN | Route Monitoring for EVPN | 5c-1 |
+| 5c-3 | EVPN — **done** | `afi-safi evpn` in the three views: a route named by distinguisher and the key of its route type (`EvpnKey`), its NLRI put together from the row, the main task's EVPN tables with a journal of their own and walked by the dump, the routes the router originates in the Loc-RIB (§3.7) | 5c-1 |
 | 5c-4 | The rest | Flowspec, MUP, BGP-LS, SR Policy, route target membership | 5c-1 |
 | 6 | Adj-RIB-Out (RFC 8671) | post-policy across the three egress models; stats 14–17 | 5 |
 
@@ -1284,7 +1366,10 @@ prefix, one per address family — so it is the phase that takes "IPv4 or
 IPv6 unicast" out of the sender's code without a new kind of table. The
 VPN tables are per RD, EVPN and the rest are keyed by NLRIs of their
 own: each needs its own walk and its own encoding, and builds on the
-family a route now carries.
+family a route now carries. *As built*, EVPN added what the rest will
+use: a route named by something other than a prefix (`RouteName`,
+`BmpNlri`, `Position`), and tables of the main task that keep their own
+journal.
 
 ## 7. Testing
 
@@ -1442,7 +1527,42 @@ zero, and keeps the VPN routes of a RIB in a table of their own,
 with an IPv6 next hop, a VPN-IPv6 route with an IPv4-mapped one, a
 route exported over SRv6 (label 0) and a neighbor that sends path
 identifiers for a VPN family; the unit tests of the UPDATE and of the
-dump have each. Scenarios:
+dump have each. *As built* in phase 5c-3 `bgp_bmp_evpn.feature` has two
+PEs in one AS, each with a VXLAN of VNI 10 on a bridge and a dummy
+access port, so that each originates the Inclusive Multicast route of
+the VNI and a MAC/IP route for every static FDB row on the port; the
+neighbor also has a VRF that originates an IP Prefix route, and
+announces the same prefix as a unicast route. Inbound policy prepends
+an AS to every EVPN route, which is how the two RIBs of the neighbor
+differ. It covers the dump of each table with its End-of-RIB — three
+route types under three distinguishers in one Loc-RIB, the router's own
+routes among them by way of its own VTEP — the OPEN of the Loc-RIB
+naming the family; a MAC/IP route announced and withdrawn, told in
+three RIBs; a MAC/IP route the router originates, told in the Loc-RIB
+alone; an IP Prefix route announced and withdrawn with the label of its
+VRF; the session ending — its tables forgotten, the Loc-RIB's routes
+withdrawn, the router's own untouched — and coming back; the station
+restarting; the reports counting the family; and `evpn` taken out of
+the target. Two things are said not to be there: that no withdrawal has
+a label — run against a build that leaves the label of a withdrawn
+MAC/IP route as the router's own withdrawal has it, where the three
+steps that say so failed and nothing else did — and that a route of the
+family taken out is not told, which waits for a unicast route announced
+after it — run against a build that notes what is received of every
+family and queues a change whatever the target is shown, where that
+step failed and nothing else did. That the dump of the session after it
+has nothing of EVPN is said by its count of routes. The collector reads
+AFI 25 / SAFI 70,
+writes a route as `show bgp evpn` writes its key behind the
+distinguisher (`[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02]`),
+the label, second label, Ethernet Segment, gateway and flags that are
+not zero as words of their own, `withdraw_label=` for a withdrawn route
+whose label is not zero, and keeps the EVPN routes of a RIB in a table
+of their own, `<rib>/evpn`, sorted by distinguisher and route type. Not
+run live: route types 1, 4, 6, 7 and 8, an IPv6 next hop, a second
+label, a neighbor that sends path identifiers for EVPN, and a route the
+router turns down; the unit tests of the UPDATE, of the dump and of the
+receive path have each. Scenarios:
   * Initiation first, then Peer Up for an already-Established peer, with both
     OPENs decodable;
   * Peer Down with the right reason for a NOTIFICATION sent, one received, and

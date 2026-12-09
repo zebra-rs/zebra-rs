@@ -329,6 +329,46 @@ async fn reflected_type5_keeps_esi_and_gateway() {
     assert_eq!(reflected[&plain], ([0; 10], unspecified(&plain)));
 }
 
+/// RFC 9251 §9.1: a Type-6's Flags octet — the IGMP and MLD versions the
+/// receivers speak, and whether the source is one they leave out — is no
+/// part of the route key either. A reflector passes it on as received,
+/// and adds none to a route that had none.
+#[tokio::test]
+async fn reflected_smet_keeps_its_flags() {
+    let mut bgp = fresh_bgp();
+    let (from, _from_rx) = peer(&mut bgp, "10.0.0.11", false);
+    let (to, mut to_rx) = peer(&mut bgp, "10.0.0.12", false);
+
+    let mut attr = BgpAttr::new();
+    attr.nexthop = Some(BgpNexthop::Evpn("10.0.0.11".parse().unwrap()));
+    attr.local_pref = Some(LocalPref::default());
+    attr.ecom = Some(ExtCommunity::from([evpn_route_target(65000, 1000)]));
+    // IGMPv2 and v3 with an exclude-mode source list; no flags at all.
+    for (grp, flags) in [("239.1.1.1", 0x0e), ("239.1.1.2", 0)] {
+        let route = EvpnRoute::Smet(bgp_packet::EvpnSmet {
+            id: 0,
+            rd: rd_from_router_id_vni("10.0.0.11".parse().unwrap(), 1000).unwrap(),
+            ether_tag: 0,
+            src: None,
+            grp: grp.parse().unwrap(),
+            orig: "10.0.0.11".parse().unwrap(),
+            flags,
+        });
+        receive_evpn(&mut bgp, from, &route, &attr);
+    }
+
+    let reflected: BTreeMap<IpAddr, u8> = sent(&mut bgp, to, &mut to_rx)
+        .into_iter()
+        .filter_map(|(route, _)| match route {
+            EvpnRoute::Smet(smet) => Some((smet.grp, smet.flags)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reflected.len(), 2, "every client route is reflected");
+    assert_eq!(reflected[&"239.1.1.1".parse::<IpAddr>().unwrap()], 0x0e);
+    assert_eq!(reflected[&"239.1.1.2".parse::<IpAddr>().unwrap()], 0);
+}
+
 /// A BGP instance whose messages to the RIB the test reads back.
 fn bgp_with_rib() -> (Bgp, mpsc::UnboundedReceiver<crate::rib::client::RibInbound>) {
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();

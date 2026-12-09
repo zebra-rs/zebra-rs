@@ -36,7 +36,7 @@ use crate::bgp::route::{BgpRib, LocalRibTable};
 
 use super::config::BmpFamily;
 use super::event::{BmpPeerUp, BmpScope};
-use super::tables::RouteKey;
+use super::tables::Position;
 
 /// RFC 9069 §5.2.1: the name of the default instance's Loc-RIB.
 pub const TABLE_NAME: &str = "global";
@@ -191,7 +191,7 @@ pub struct DumpCursor {
     /// being walked.
     families: VecDeque<BmpFamily>,
     /// The last route sent of that family; `None` before its first.
-    after: Option<RouteKey>,
+    after: Option<Position>,
     /// Rows sent so far.
     pub rows: u64,
     /// The last tick found no room in the queue.
@@ -209,15 +209,17 @@ impl DumpCursor {
     }
 
     /// The family being walked, and the route to go on after.
-    pub fn position(&self) -> Option<(BmpFamily, Option<RouteKey>)> {
-        self.families.front().map(|family| (*family, self.after))
+    pub fn position(&self) -> Option<(BmpFamily, Option<Position>)> {
+        self.families
+            .front()
+            .map(|family| (*family, self.after.clone()))
     }
 
     /// `rows` rows were sent, the last being `last`.
-    pub fn advance(&mut self, rows: usize, last: Option<RouteKey>) {
+    pub fn advance(&mut self, rows: usize, last: Option<impl Into<Position>>) {
         self.rows += rows as u64;
-        if last.is_some() {
-            self.after = last;
+        if let Some(last) = last {
+            self.after = Some(last.into());
         }
     }
 
@@ -297,6 +299,7 @@ mod tests {
 
     use crate::bgp::route::BgpRibType;
 
+    use super::super::tables::RouteKey;
     use super::*;
 
     fn identity() -> LocRibIdentity {
@@ -563,10 +566,16 @@ mod tests {
         let last: ipnet::IpNet = "10.0.0.0/8".parse().unwrap();
         let last = RouteKey::from(last);
         cursor.advance(2, Some(last));
-        assert_eq!(cursor.position(), Some((BmpFamily::Ipv4, Some(last))));
+        assert_eq!(
+            cursor.position(),
+            Some((BmpFamily::Ipv4, Some(last.into())))
+        );
         // A chunk that held nothing leaves the position where it was.
-        cursor.advance(0, None);
-        assert_eq!(cursor.position(), Some((BmpFamily::Ipv4, Some(last))));
+        cursor.advance(0, None::<RouteKey>);
+        assert_eq!(
+            cursor.position(),
+            Some((BmpFamily::Ipv4, Some(last.into())))
+        );
         assert!(!cursor.family_done());
         assert_eq!(cursor.position(), Some((BmpFamily::Ipv6, None)));
         assert!(cursor.family_done());

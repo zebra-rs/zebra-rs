@@ -31,10 +31,10 @@ use ipnet::IpNet;
 use crate::bgp::adj_rib::{AdjRibMupTable, In, ShardAdjIn};
 use crate::bgp::peer::Peer;
 use crate::bgp::route::BgpRib;
-use crate::bgp::shard::BgpShard;
 
+use super::Ribs;
 use super::config::BmpFamily;
-use super::tables;
+use super::{evpn, tables};
 
 /// The families a neighbor's Adj-RIB-In has a table for, in the order a
 /// report lists them.
@@ -168,17 +168,22 @@ pub fn neighbor(peer: &Peer, held: Option<&ShardAdjIn>, pooled_v4: Option<u64>) 
 
 /// What a Statistics Report says of the Loc-RIB (RFC 9069 §5.6): the
 /// routes selected, in all and for each of `families`, the ones the
-/// session is shown. `shard` holds the tables — with shard workers
+/// session is shown. `ribs` holds the tables — with shard workers
 /// main's mirror of theirs.
-pub fn loc_rib(shard: &BgpShard, families: &[BmpFamily]) -> Vec<Stat> {
+pub fn loc_rib<'a>(ribs: impl Into<Ribs<'a>>, families: &[BmpFamily]) -> Vec<Stat> {
+    let Ribs { shard, evpn } = ribs.into();
     let per_family: Vec<Stat> = families
         .iter()
         .map(|family| {
             let afi_safi = family.afi_safi();
+            let routes = match family {
+                BmpFamily::Evpn => evpn.map_or(0, |tables| evpn::selected(tables.local_rib)),
+                _ => tables::selected(shard, *family),
+            };
             Stat::LocRibFamily {
                 afi: afi_safi.afi.into(),
                 safi: afi_safi.safi.into(),
-                routes: tables::selected(shard, *family) as u64,
+                routes: routes as u64,
             }
         })
         .collect();
@@ -247,6 +252,8 @@ impl StatsGather {
 
 #[cfg(test)]
 mod tests {
+    use crate::bgp::shard::BgpShard;
+
     use super::*;
 
     #[test]

@@ -19,14 +19,16 @@ use bytes::{Bytes, BytesMut};
 use ipnet::IpNet;
 use tokio::sync::mpsc;
 
-use bgp_packet::{AfiSafi, BgpAttr, Label, NotificationPacket, RouteDistinguisher};
+use bgp_packet::{
+    AfiSafi, BgpAttr, EvpnPrefix, EvpnRoute, Label, NotificationPacket, RouteDistinguisher,
+};
 
 use crate::bgp::peer::{self, Peer};
 use crate::bgp::route::{BgpRib, VpnNexthop};
 
 use super::config::BmpFamily;
 use super::loc_rib;
-use super::tables::RouteKey;
+use super::tables::RouteName;
 
 /// One of the router's BGP instances, as a session's queue tells them
 /// apart: the default instance, or one run of the task of a VRF. A VRF's
@@ -49,11 +51,12 @@ impl BmpInstance {
         self == Self::DEFAULT
     }
 
-    /// Whether the instance has a Loc-RIB of `family`. A VRF has none
-    /// of the labeled families, nor of the VPN ones: its neighbors do
-    /// not carry them, and nothing puts a route in.
+    /// Whether the instance has a Loc-RIB of `family`. A VRF has one of
+    /// the two unicast families and of no other — not of the labeled
+    /// ones, nor of the VPN ones, nor of EVPN: its neighbors do not
+    /// carry them, and nothing puts a route in.
     pub fn holds(self, family: BmpFamily) -> bool {
-        self.is_default() || !family.is_labeled()
+        self.is_default() || matches!(family, BmpFamily::Ipv4 | BmpFamily::Ipv6)
     }
 }
 
@@ -191,8 +194,87 @@ impl PeerFamilies {
     }
 }
 
-/// One route of a monitored RIB: what is to be said about `prefix` of
-/// `family` — under `rd`, in a VPN family.
+/// The route a [`BmpRoute`] is about, as its NLRI says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BmpNlri {
+    /// Of a family of prefixes.
+    Prefix {
+        /// The route distinguisher of a VPN route (RFC 4364). `None` in
+        /// the other families.
+        rd: Option<RouteDistinguisher>,
+        prefix: IpNet,
+        /// Of a family whose routes have one — labeled unicast, VPN:
+        /// the label the path has in the RIB, which is the one it was
+        /// learned with. `None` for a path that has none on record, for
+        /// a prefix that is withdrawn, and in the other families.
+        label: Option<Label>,
+    },
+    /// An EVPN route (RFC 7432 §7), which says its route distinguisher
+    /// itself, and its labels where it has any. Without a path
+    /// identifier: that is [`BmpRoute::path_id`]. Of a route that is
+    /// withdrawn, what is no part of its key is zero
+    /// ([`evpn::withdrawn`](super::evpn::withdrawn)).
+    Evpn(EvpnRoute),
+}
+
+impl std::fmt::Display for BmpNlri {
+    /// The route as `show bgp` names it: under its route distinguisher,
+    /// when it has one.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BmpNlri::Prefix {
+                rd: Some(rd),
+                prefix,
+                ..
+            } => write!(f, "[{rd}]{prefix}"),
+            BmpNlri::Prefix {
+                rd: None, prefix, ..
+            } => write!(f, "{prefix}"),
+            BmpNlri::Evpn(route) => {
+                let (rd, prefix) = EvpnPrefix::from_route(route);
+                write!(f, "[{rd}]{prefix}")
+            }
+        }
+    }
+}
+
+/// What the tests read of a route of a family of prefixes, and set.
+#[cfg(test)]
+impl BmpNlri {
+    fn parts(&self) -> (Option<RouteDistinguisher>, IpNet, Option<Label>) {
+        match self {
+            BmpNlri::Prefix { rd, prefix, label } => (*rd, *prefix, *label),
+            BmpNlri::Evpn(_) => panic!("an EVPN route has no prefix"),
+        }
+    }
+
+    pub fn rd(&self) -> Option<RouteDistinguisher> {
+        self.parts().0
+    }
+
+    pub fn prefix(&self) -> IpNet {
+        self.parts().1
+    }
+
+    pub fn label(&self) -> Option<Label> {
+        self.parts().2
+    }
+
+    pub fn set_rd(&mut self, to: Option<RouteDistinguisher>) {
+        if let BmpNlri::Prefix { rd, .. } = self {
+            *rd = to;
+        }
+    }
+
+    pub fn set_label(&mut self, to: Option<Label>) {
+        if let BmpNlri::Prefix { label, .. } = self {
+            *label = to;
+        }
+    }
+}
+
+/// One route of a monitored RIB: what is to be said about the route
+/// `nlri` of `family`.
 #[derive(Debug, Clone)]
 pub struct BmpRoute {
     pub peer: BmpPeerId,
@@ -201,15 +283,7 @@ pub struct BmpRoute {
     /// received (the L flag, RFC 7854 §4.2), not the one received.
     pub post_policy: bool,
     pub family: BmpFamily,
-    /// The route distinguisher of a VPN route (RFC 4364). `None` in the
-    /// other families.
-    pub rd: Option<RouteDistinguisher>,
-    pub prefix: IpNet,
-    /// Of a family whose routes have one — labeled unicast, VPN: the
-    /// label the path has in the RIB, which is the one it was learned
-    /// with. `None` for a path that has none on record, for a prefix
-    /// that is withdrawn, and in the other families.
-    pub label: Option<Label>,
+    pub nlri: BmpNlri,
     /// The path identifier, for a neighbor that sends them
     /// ([`PeerFamilies::add_path`]). Zero is one.
     pub path_id: Option<u32>,
@@ -219,7 +293,7 @@ pub struct BmpRoute {
     /// The next hop of a row that keeps it apart from its attributes:
     /// the IPv6 one of an IPv4 unicast route that has one (RFC 8950),
     /// and the one of a VPN route. `None` for a row whose next hop is in
-    /// its attributes, or that has none.
+    /// its attributes — as that of an EVPN route is — or that has none.
     pub nexthop: Option<IpAddr>,
     /// When the route changed. `None` for a row of the initial dump: the
     /// RIB does not record when a path was selected.
@@ -232,7 +306,7 @@ impl BmpRoute {
     pub fn loc_rib(
         epoch: u32,
         family: BmpFamily,
-        key: RouteKey,
+        key: &impl RouteName,
         row: Option<&BgpRib>,
         time: Option<SystemTime>,
     ) -> Self {
@@ -241,9 +315,7 @@ impl BmpRoute {
             epoch,
             post_policy: false,
             family,
-            rd: key.rd,
-            prefix: key.prefix,
-            label: label(family, row),
+            nlri: key.nlri(family, row),
             path_id: None,
             attr: row.map(|r| r.attr.clone()),
             nexthop: nexthop(family, row),
@@ -267,17 +339,11 @@ pub fn nexthop(family: BmpFamily, row: Option<&BgpRib>) -> Option<IpAddr> {
     }
 }
 
-/// The label of a path of a family whose routes have one.
-fn label(family: BmpFamily, row: Option<&BgpRib>) -> Option<Label> {
-    row.filter(|_| family.is_labeled()).and_then(|r| r.label)
-}
-
-/// What a path of a RIB says, apart from whose it is: as
-/// [`BmpRoute::attr`], [`BmpRoute::label`] and [`BmpRoute::nexthop`].
+/// What a path of a RIB says beside its NLRI: as [`BmpRoute::attr`] and
+/// [`BmpRoute::nexthop`].
 #[derive(Debug, Clone, Default)]
 pub struct RoutePath {
     pub attr: Option<Arc<BgpAttr>>,
-    pub label: Option<Label>,
     pub nexthop: Option<IpAddr>,
 }
 
@@ -310,24 +376,23 @@ impl NeighborRib {
     pub fn route(
         self,
         family: BmpFamily,
-        key: RouteKey,
+        key: &impl RouteName,
         id: u32,
         row: Option<&BgpRib>,
         time: Option<SystemTime>,
     ) -> BmpRoute {
         let path = RoutePath {
             attr: row.map(|r| r.attr.clone()),
-            label: label(family, row),
             nexthop: nexthop(family, row),
         };
-        self.route_with(family, key, id, path, time)
+        self.route_with(family, key.nlri(family, row), id, path, time)
     }
 
-    /// [`Self::route`] from what the path says itself.
+    /// [`Self::route`] from what the route and its path say themselves.
     pub fn route_with(
         self,
         family: BmpFamily,
-        key: RouteKey,
+        nlri: BmpNlri,
         id: u32,
         path: RoutePath,
         time: Option<SystemTime>,
@@ -337,9 +402,7 @@ impl NeighborRib {
             epoch: self.epoch,
             post_policy: self.post_policy,
             family,
-            rd: key.rd,
-            prefix: key.prefix,
-            label: path.label,
+            nlri,
             path_id: self.families.path_id(family, id),
             attr: path.attr,
             nexthop: path.nexthop,

@@ -1874,6 +1874,7 @@ impl Bgp {
         if self.bmp.is_active() {
             let identity = self.bmp_identity();
             self.bmp.upkeep(&mut self.shard, identity);
+            self.bmp.evpn_upkeep(&mut self.local_rib);
         }
     }
 
@@ -1897,6 +1898,14 @@ impl Bgp {
         }
     }
 
+    /// BMP: one chunk of the initial dump of every session that has
+    /// one running, from the tables of the instance: the shard's, and
+    /// the EVPN ones, which are held beside it.
+    pub(crate) fn bmp_dump_tick(&mut self) {
+        let ribs = super::bmp::Ribs::new(&self.shard, &self.local_rib, &self.peers);
+        self.bmp.dump_tick(ribs, self.shards.as_ref());
+    }
+
     /// BMP: queue the round `due`. `gathered` is what the shard workers
     /// counted, when there are any: a neighbor that carries IPv4 unicast
     /// and whose session is not the one they counted is left out of the
@@ -1907,7 +1916,8 @@ impl Bgp {
         gathered: Option<&super::bmp::stats::StatsGather>,
     ) {
         let (peers, shard) = (&self.peers, &self.shard);
-        self.bmp.stats_report(due, shard, |ident, epoch| {
+        let ribs = super::bmp::Ribs::new(shard, &self.local_rib, peers);
+        self.bmp.stats_report(due, ribs, |ident, epoch| {
             let peer = peers.get_by_idx(ident)?;
             let pooled_v4 = match gathered {
                 Some(gathered)
@@ -8352,7 +8362,7 @@ impl Bgp {
                 Some(()) = self.bmp.tick_rx.recv() => {
                     // One chunk of the initial dump of every BMP
                     // session that has one running; it re-arms itself.
-                    self.bmp.dump_tick(&self.shard, self.shards.as_ref());
+                    self.bmp_dump_tick();
                 }
                 Some(ident) = self.sync_tick_rx.recv() => {
                     // Tier 1a: one chunk of a peer's resumable IPv4

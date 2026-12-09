@@ -2335,6 +2335,7 @@ impl BgpVrf {
         if self.bmp.is_active() {
             let identity = self.bmp_identity();
             self.bmp.upkeep(&mut self.shard, identity);
+            self.bmp.evpn_upkeep(&mut self.local_rib);
         }
     }
 
@@ -2344,7 +2345,8 @@ impl BgpVrf {
     /// are all here: the counters on the peer, and the tables.
     fn bmp_stats_report(&mut self, due: crate::bgp::bmp::StatsDue) {
         let (peers, shard) = (&self.peers, &self.shard);
-        self.bmp.stats_report(due, shard, |ident, _epoch| {
+        let ribs = crate::bgp::bmp::Ribs::new(shard, &self.local_rib, peers);
+        self.bmp.stats_report(due, ribs, |ident, _epoch| {
             let peer = peers.get_by_idx(ident)?;
             Some(crate::bgp::bmp::stats::neighbor(
                 peer,
@@ -2439,7 +2441,9 @@ impl BgpVrf {
                     // One chunk of the initial dump of every BMP
                     // session this VRF has one running on; it re-arms
                     // itself. The tables are all here: no shard workers.
-                    self.bmp.dump_tick(&self.shard, None);
+                    let ribs =
+                        crate::bgp::bmp::Ribs::new(&self.shard, &self.local_rib, &self.peers);
+                    self.bmp.dump_tick(ribs, None);
                 }
                 msg = self.global_rx.recv() => {
                     match msg {
@@ -4327,7 +4331,7 @@ impl BgpVrf {
                 // after is noted.
                 let identity = self.bmp_identity();
                 self.bmp.follow(seeds, &self.peers, identity);
-                self.bmp.watch_ribs(&mut self.shard);
+                self.bmp.watch_ribs(&mut self.shard, &mut self.local_rib);
             }
             BgpVrfMsg::Bmp(crate::bgp::bmp::BmpVrfMsg::Notice(notice)) => {
                 // A session opened or closed, or a round of Statistics
@@ -8879,7 +8883,7 @@ mod tests {
                 "{} {}{}",
                 rib(route.peer, route.post_policy),
                 if route.attr.is_some() { '+' } else { '-' },
-                route.prefix
+                route.nlri.prefix()
             ),
             BmpEvent::EndOfRib {
                 peer, post_policy, ..
@@ -9351,7 +9355,7 @@ mod tests {
         let mut told = Vec::new();
         while let Ok(fed) = rx.try_recv() {
             if let BmpEvent::Route(route) = &fed.event
-                && route.prefix == ipnet::IpNet::V4(imported)
+                && route.nlri.prefix() == ipnet::IpNet::V4(imported)
             {
                 let attr = route.attr.as_ref().expect("announced");
                 assert_eq!(
