@@ -757,6 +757,47 @@ async fn a_vrf_neighbors_outbound_policy_follows_the_state_of_the_vrfs_own_route
     }
 }
 
+/// RFC 8893 in a VRF: a CE neighbor with `local-as … replace-as` is sent
+/// the VRF's own route with the substitute AS as its origin, and its
+/// outbound policy reads the state of that origin — also after a change
+/// of the VRPs that leaves the stored state as it was.
+#[tokio::test]
+async fn a_vrf_neighbor_with_replace_as_reads_the_state_of_the_substitute() {
+    use crate::bgp::route::ORIGINATED_PEER;
+    let mut rpki = Rpki::for_test();
+    let mut red = Vrf::new("red", &mut rpki);
+    vrps(&mut rpki, &[("192.0.2.0/24", 24, 65000)], &mut [&mut red]);
+    let s = red.peer("10.0.0.4", 65004, |peer| {
+        peer.config.local_as = Some(crate::bgp::peer::LocalAs {
+            as_number: 65100,
+            no_prepend: false,
+            replace_as: true,
+            dual_as: false,
+        });
+        bind(peer, V4U, InOut::Output, deny(Invalid));
+    });
+    let t = red.peer("10.0.0.5", 65005, |peer| {
+        bind(peer, V4U, InOut::Output, deny(Invalid));
+    });
+    red.vrf.originate_self_network_v4(P4.parse().unwrap());
+    assert_eq!(red.state(P4, ORIGINATED_PEER), Some(Valid));
+    assert!(red.advertised(P4, t));
+    assert!(!red.advertised(P4, s));
+
+    vrps(
+        &mut rpki,
+        &[("192.0.2.0/24", 24, 65000), ("192.0.2.0/24", 24, 65100)],
+        &mut [&mut red],
+    );
+    assert_eq!(red.state(P4, ORIGINATED_PEER), Some(Valid));
+    assert!(red.advertised(P4, s), "sent");
+    assert!(red.advertised(P4, t));
+
+    vrps(&mut rpki, &[("192.0.2.0/24", 24, 65000)], &mut [&mut red]);
+    assert!(!red.advertised(P4, s), "withdrawn");
+    assert!(red.advertised(P4, t));
+}
+
 /// The answer of a VRF's running task to a show command, given as the
 /// manager hands it on: `vrf <name>` taken out, each word with its kind
 /// (0 a node, 2 a list, 3 a list's key, 4 a leaf).

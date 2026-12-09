@@ -36,7 +36,8 @@ all three in IESG evaluation. Vendor behaviour was looked up on
 > code, error code and timer range below is pinned by a test in
 > `crates/rtr-packet`. RFC 8481 and 9324 were added and re-read for PR 3
 > (§1.2, §1.3). RFC 8893 and 8097 were added to `rfc/bgp/` and §1.4
-> was corrected against their text in PR 8a (2026-12-09). §7 was
+> was corrected against their text in PR 8a (2026-12-09) and re-read
+> for PR 8b. §7 was
 > written from the three drafts as read on 2026-12-08; their text is in
 > `rfc/bgp/` under the draft's name and revision.
 
@@ -1195,10 +1196,8 @@ smallest first and one at a time, is my decision; it was not asked.
 
 * **PR 8a — validation of the routes the router originates — built.**
   RFC 8481 §4. Below.
-* **PR 8b — RFC 8893.** Outbound `match rpki` on the effective origin
-  AS, with a targeted soft-out when VRPs change. Builds on 8a, whose
-  originated routes are the ones whose origin a `local-as` or
-  `remove-private-as` changes most often.
+* **PR 8b — RFC 8893 — built.** Outbound `match rpki` on the effective
+  origin AS, with a targeted soft-out when VRPs change. Below.
 * **PR 8d — labeled-unicast.** The received and originated routes of
   `label-v4` / `label-v6`.
 * **PR 8c — RFC 8097.** Decode and display the community; a
@@ -1224,9 +1223,7 @@ smallest first and one at a time, is my decision; it was not asked.
   has the type `Originated` too, with `vrf_imported`; it is another
   router's route and stays `not-found`, as before
   (`rpki::originated_here`). The labeled-unicast originations
-  (`route_add_label_v4` …) are PR 8d. A route a policy under
-  `redistribute` sees is not in BGP yet: that policy is run by the RIB
-  and sees `not-found` (see "Found and not changed").
+  (`route_add_label_v4` …) are PR 8d.
 * **When the VRPs change.** `rpki::originated_restated(view, table,
   within)` walks the originated rows of a Loc-RIB — the whole table,
   or the rows inside the changed prefixes — and returns each whose
@@ -1298,12 +1295,15 @@ smallest first and one at a time, is my decision; it was not asked.
   fail; the topology, its teardown, the advertising without a policy,
   the Route Refresh counters and `delete rpki` pass.
 * **Found and not changed.**
-  * A `policy` under `redistribute` is run by the RIB before the route
-    reaches BGP, so `match rpki` there always sees `not-found`. RFC 8893
-    §3 asks for the same primitives in redistribution policy as in
-    ingress and egress; for a redistributed route the state is known
-    only once it is in BGP. Left for PR 8b, where the order of policy
-    and validation is looked at anyway.
+  * (Corrected in PR 8b.) PR 8a said a `policy` under `redistribute`
+    is run by the RIB and sees `not-found`. It is not run at all:
+    `router bgp afi-safi … redistribute <source> policy <name>` is
+    stored in `BgpRedistribute.policy` (`bgp/config.rs`) and nothing
+    reads it — `send_redist` sends the RIB the source and its subtypes
+    alone, and BGP injects what comes back without a policy. A VRF's
+    `redistribute` has no `policy`. With or without `rpki`; reported
+    as its own defect. RFC 8893 §3's redistribution primitive waits on
+    it.
   * A change of the router's AS (`router bgp` AS) does not re-evaluate
     the originated rows, as it does not re-evaluate the received ones.
   * A route redistributed into a VRF is not sent to a VRF neighbor
@@ -1323,6 +1323,108 @@ smallest first and one at a time, is my decision; it was not asked.
     received route whose state changes under such a policy has been
     treated the same way since PR 3. Only where an outbound policy of
     the family has `match rpki`.
+
+**PR 8b as built.**
+
+* **Which neighbors.** RFC 8893 §3: egress policy determines the state
+  from the origin AS of the UPDATE as it is sent. zebra-rs builds the
+  outgoing attribute — `ebgp_egress_aspath` (remove-private-as, then
+  as-override, then the prepend of the local AS or of the `local-as`
+  substitute) — before outbound policy is run on it, so the policy is
+  given the path as sent. The last AS of that path differs from the
+  stored origin only toward an eBGP neighbor that is not a route
+  server's client, and only with `remove-private-as`, `as-override`
+  or `local-as … replace-as` (`EgressAs::may_change_origin`): a plain
+  prepend, and `local-as` without `replace-as`, add ASes in front and
+  keep the last one. Confederations are not offered; an AS_PATH change
+  by outbound policy itself (`set as-path prepend`) adds in front too.
+* **The state.** `rpki::egress_validity(view, egress_as, policy, prefix,
+  attr, stored)`: for such a neighbor whose outbound policy of the
+  family has a `match rpki` (`PolicyList::uses_rpki`), and while the
+  instance has `rpki`, the origin state of the prefix and the egress
+  attribute; the stored validity otherwise, ASPA outcome included
+  (ASPA is verified on receipt only). Computed per neighbor and per
+  route on the way out — not stored. The choice of those neighbors
+  alone is mine: every other neighbor would get the same state from
+  the computation, at a VRP lookup per route sent. Called in
+  `route_apply_policy_out` (IPv4 unicast: every caller, main, the
+  egress tasks and a shard's dump, through `SyncCtx`) and
+  `route_apply_policy_out_v6` (IPv6 unicast only). `show bgp` shows the
+  stored state.
+* **The view at egress.** The `RpkiView` (database + the instance's AS)
+  is put on every `Peer` (`Peer::rpki`) by the instance's `PeerMap`:
+  `PeerMap::rpki_attach` stamps the peers in the map and keeps the view
+  for the ones inserted later. `Bgp::rpki_attach` and
+  `BgpVrf::rpki_attach` call it. `Peer::sync_ctx` copies it to
+  `SyncCtx::rpki`, so the off-main egress tasks have it.
+* **The update groups.** `UpdateGroupSig` already holds `local_as`, the
+  `local-as` substitute, `as_override_target`, `remove_private_as`,
+  `route_server_client` and the outbound policy name, so the neighbors
+  that share a memoised outcome share the effective origin. No new
+  knob, no `SIGNATURE_VERSION` bump.
+* **When the VRPs change.** The walks of PR 3 and 8a follow the stored
+  state, which can stay as it was while the effective one changes.
+  `route_rpki_egress_soft_out`, called at the end of
+  `route_rpki_changed`, sends again — to each Established neighbor with
+  `may_change_origin` and an outbound `match rpki` in the family — the
+  selected routes (every reachable candidate for AddPath) inside the
+  changed prefixes, through its outbound policy, and withdraws those it
+  held that the policy no longer lets out: `route_soft_out_peer_table`
+  / `_v6` were given `within: Option<&[P]>` (`soft_out_rows`: the
+  Loc-RIB's `children` of each prefix; `sent_rows`: the Adj-RIB-Out's
+  range of `Covering::span`, filtered to the prefixes inside). With an
+  IPv4 egress task (`group_egress`, `peer_egress`) the whole IPv4 table
+  is sent to the task again (`soft_out_v4_to_group` / `_to_pet`): the
+  task has no restricted form. A route whose effective state did not
+  change is sent again unchanged (the soft-out does not compare); the
+  number is the routes inside the changed prefixes, to the few
+  neighbors that read the effective state.
+* **Tests.** `bgp/rpki_egress_tests.rs` (the lab, N=1 and with a pool,
+  both families): `local-as … replace-as` makes the substitute the
+  origin of an originated route, a VRP for it sends the route, taking it
+  away withdraws it, and a session that comes up later is sent what its
+  state lets out; `remove-private-as` judges the path without its
+  private ASes; `as-override` with the neighbor's AS replaced; no
+  `match rpki` (or one in the other family only) turns nothing away;
+  `local-as` without `replace-as` keeps the router's AS the origin; a
+  VRP change is sent again only to the neighbor that reads the
+  effective state, for the changed prefixes alone (its socket tapped:
+  two UPDATEs, none to the others). In `bgp/route.rs` unit tests of
+  `may_change_origin` and of the restricted rows (a /16 that sorts
+  inside a /24's span is not taken). In `bgp/rpki.rs`: every peer of a
+  map has the view, before and after the attach. In the VRF lab: a CE
+  neighbor with `replace-as`. A labeled IPv6 route keeps its
+  (not-found) state toward a `replace-as` neighbor; a neighbor whose
+  session is down is sent nothing on a VRP change; `egress_validity`
+  returns the stored validity at each of its three gates and keeps the
+  ASPA outcome.
+* **Mutants.** 34: each term of `may_change_origin` (seven), the three
+  gates of `egress_validity` and its state, each call site, the view on
+  the peer, in the map, in the instance and the VRF, the soft-out (not
+  run, which neighbors, which family, whole table instead of the
+  prefixes, the empty change, a neighbor whose session is down) and the
+  restricted rows. All 34 are caught. Six survived the first run: the
+  three gates of `egress_validity` (for the neighbors they pass over
+  the lookup gives the stored state, so only a direct test with a
+  stored state the VRPs do not say tells them apart), the state as
+  sent on every IPv6 family (a labeled route shows it), the soft-out to
+  a neighbor whose session is down, and the containment filter of
+  `sent_rows` (the test's /16 did not sort inside the /24's span; a key
+  with bits after its length does).
+* **BDD.** `bgp_rpki_effective_origin.feature`: z1 presents `local-as
+  65100 replace-as` to z2 and validates its own four networks against
+  static VRPs, one of z1's AS and one of 65100 per family, with
+  `match rpki invalid` deny out to z2 and z3. Each neighbor is sent the
+  routes valid as it gets them (z2 the 65100 ones with AS_PATH
+  "65100", z3 the 65001 ones); a VRP for 65100 added to z1's network
+  sends it to z2 while `show bgp` keeps `V`; taking it away withdraws
+  it; no Route Refresh. Seven scenarios, all pass, with the seven other
+  RPKI features (93 scenarios). On the build of main before this PR
+  the three that read the state as sent fail; the topology, the stored
+  state, the Route Refresh counters and the teardown pass.
+* **Not done.** RFC 8893 §4's SHOULDs: a validating policy run after
+  the other outbound ones, and a list of the announcements not sent
+  because invalid. Labeled unicast (8d).
 
 ### PR 9 — ASPA (§7), in four PRs
 

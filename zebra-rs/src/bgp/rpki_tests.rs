@@ -1376,3 +1376,6 @@ mod aspa;
 
 #[path = "rpki_originated_tests.rs"]
 mod originated;
+
+#[path = "rpki_egress_tests.rs"]
+mod egress;

@@ -247,6 +247,36 @@ pub fn originated_here(row: &BgpRib) -> bool {
     row.typ == BgpRibType::Originated && !row.vrf_imported
 }
 
+/// The validation state an outbound policy of a neighbor reads for a
+/// route it is about to be sent with `attr` (RFC 8893): the state of the
+/// route's *effective* origin AS, the last AS of the AS_PATH as the
+/// neighbor will receive it. `attr` is that attribute, after the egress
+/// rewrite of the AS_PATH.
+///
+/// Only a neighbor whose egress can make the path end in another AS than
+/// the stored one (`remove-private-as`, `as-override`, `local-as …
+/// replace-as`: [`EgressAs::may_change_origin`]) has a state of its own,
+/// and only where its policy has a `match rpki`. Everywhere else the
+/// effective origin is the stored one, and so is the state (`stored`).
+///
+/// [`EgressAs::may_change_origin`]: super::route::EgressAs::may_change_origin
+pub fn egress_validity(
+    view: &RpkiView,
+    eas: &super::route::EgressAs,
+    policy: Option<&crate::policy::PolicyList>,
+    prefix: IpNet,
+    attr: &BgpAttr,
+    stored: Validity,
+) -> Validity {
+    if !eas.may_change_origin() || !policy.is_some_and(|list| list.uses_rpki()) || !view.active() {
+        return stored;
+    }
+    Validity {
+        origin: view.state(prefix, attr),
+        ..stored
+    }
+}
+
 /// The routes of `table` this router originated whose origin validation
 /// state is no longer what the VRPs say: those to a prefix inside one of
 /// `within`, or all of them for `None`. Each is returned as it has to
@@ -1015,6 +1045,76 @@ mod tests {
         set_aspas(&db, &[]);
         assert!(!view.aspa_active());
         assert_eq!(view.aspa(Some(customer()), &path), AspaState::Unverified);
+    }
+
+    /// The state of the route as sent is looked up only toward a
+    /// neighbor whose egress can change the origin, whose outbound
+    /// policy reads a state, and while the instance has `rpki`. Every
+    /// other one is given the stored validity, as it is.
+    #[test]
+    fn the_state_as_sent_is_looked_up_only_where_it_can_differ() {
+        use crate::policy::{PolicyAction, PolicyList};
+        use crate::rpki::AspaState;
+        let (_db, view) = view(&[("192.0.2.0/24", 24, 65100)]);
+        let prefix: IpNet = "192.0.2.0/24".parse().unwrap();
+        let sent = attr("65100");
+        let stored = Validity {
+            origin: RpkiState::Invalid,
+            aspa: AspaState::Invalid,
+        };
+        let changing = super::super::route::EgressAs {
+            is_ebgp: true,
+            local_as: 65000,
+            remote_as: 65004,
+            as_override: false,
+            remove_private_as: None,
+            local_as_substitute: Some(65100),
+            local_as_replace: true,
+            otc_local_role: None,
+            route_server_client: false,
+        };
+        let mut reading = PolicyList::default();
+        reading.entry(10).match_rpki = Some(RpkiState::Invalid);
+        reading.entry(10).action = PolicyAction::Deny;
+        let mut other = PolicyList::default();
+        other.entry(10).action = PolicyAction::Permit;
+
+        let got = egress_validity(&view, &changing, Some(&reading), prefix, &sent, stored);
+        assert_eq!(got.origin, RpkiState::Valid);
+        assert_eq!(got.aspa, AspaState::Invalid, "ASPA is not looked at again");
+
+        let plain = super::super::route::EgressAs {
+            local_as_substitute: None,
+            local_as_replace: false,
+            ..changing
+        };
+        let none = RpkiView::default();
+        for (what, view, eas, policy) in [
+            ("no knob", &view, &plain, Some(&reading)),
+            ("no match rpki", &view, &changing, Some(&other)),
+            ("no policy", &view, &changing, None),
+            ("no rpki", &none, &changing, Some(&reading)),
+        ] {
+            let got = egress_validity(view, eas, policy, prefix, &sent, stored);
+            assert_eq!(got.origin, RpkiState::Invalid, "{what}");
+        }
+    }
+
+    /// Every peer of an instance reads the instance's view: one in the
+    /// map when the instance is attached, and one put in after.
+    #[test]
+    fn every_peer_of_a_map_has_the_instances_view() {
+        let (_db, view) = view(&[("192.0.2.0/24", 24, 65000)]);
+        let mut peers = super::super::peer_map::PeerMap::new();
+        let before: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        peers.insert(before, peer(65002, None));
+        assert!(!peers.get(&before).unwrap().rpki.active());
+        peers.rpki_attach(view);
+        let after: std::net::IpAddr = "10.0.0.3".parse().unwrap();
+        peers.insert(after, peer(65003, None));
+        for addr in [before, after] {
+            assert!(peers.get(&addr).unwrap().rpki.active(), "{addr}");
+        }
     }
 
     fn peer(remote_as: u32, role: Option<bgp_packet::BgpRole>) -> Peer {

@@ -63,7 +63,13 @@ Untrusted:
   origin is the router's own AS: with an outbound `match rpki invalid`
   deny, a VRP from a cache that names another AS withdraws the router's
   own prefix from that neighbor, and taking the VRP away announces it
-  again (`zebra-rs/src/bgp/rpki.rs`, `originated_restated`); each cache
+  again (`zebra-rs/src/bgp/rpki.rs`, `originated_restated`). Toward a
+  neighbor whose `local-as … replace-as`, `remove-private-as` or
+  `as-override` sends a route with another origin AS, the outbound
+  `match rpki` reads the state of that origin (RFC 8893,
+  `egress_validity`), and each change of the VRPs sends that neighbor
+  again the routes inside the changed prefixes — its whole IPv4 unicast
+  table with an egress task (`route_rpki_egress_soft_out`); each cache
   can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`),
   1,000,000 ASPA records and 4,000,000 Provider ASes in them
   (`MAX_ASPAS`, `MAX_PROVIDER_ASES`), over one answer or a series of

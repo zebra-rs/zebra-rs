@@ -217,6 +217,24 @@ pub struct EgressAs {
 }
 
 impl EgressAs {
+    /// Whether the AS_PATH this neighbor is sent can end in another AS
+    /// than the path the route is stored with, so that its origin AS as
+    /// sent — RFC 8893's effective origin AS — is not the stored one:
+    /// `remove-private-as` can take the origin away (or put this router's
+    /// AS in its place), `as-override` can replace it, and `local-as …
+    /// replace-as` sends a route without an AS_PATH with the substitute
+    /// AS alone. The prepend of this router's AS cannot: it goes in front
+    /// of a path, and a route without one has this router's AS as its
+    /// origin already. Nothing changes the path to an iBGP neighbor or a
+    /// route server's client.
+    pub fn may_change_origin(&self) -> bool {
+        self.is_ebgp
+            && !self.route_server_client
+            && (self.remove_private_as.is_some()
+                || self.as_override
+                || (self.local_as_substitute.is_some() && self.local_as_replace))
+    }
+
     /// The AS number the neighbor sees us as — the `local-as` substitute
     /// when one is active, else the router's AS. RFC 9234 ER1 stamps this
     /// into OTC, matching what the neighbor's own IR3 would stamp.
@@ -265,6 +283,9 @@ pub struct SyncCtx {
     pub unicast_next_hop_unchanged: bool,
     pub egress_as: EgressAs,
     pub out_policy: Arc<super::policy::OutPolicy>,
+    /// The instance's view of the validation database, for the state an
+    /// outbound policy reads (RFC 8893, [`super::rpki::egress_validity`]).
+    pub rpki: super::rpki::RpkiView,
     /// Egress sink (Tier 1b): the peer's writer channel, the shared
     /// in-flight gauge, and the negotiated extended-message flag. Lets the
     /// build enqueue its own UPDATEs (`SyncCtx::send_packet`) without a
@@ -444,6 +465,7 @@ impl SyncCtx {
             as_sets_withdraw: true,
             enhe: EnheNextHop::Off,
             bmp_sent: None,
+            rpki: Default::default(),
         }
     }
 }
@@ -4793,11 +4815,20 @@ pub fn route_apply_policy_out(
     tag: u32,
     rpki: Validity,
 ) -> Option<PolicyDecision> {
+    let prefix = IpNet::V4(nlri.prefix);
+    let rpki = super::rpki::egress_validity(
+        &ctx.rpki,
+        &ctx.egress_as,
+        ctx.out_policy.policy_list.policy_list.as_ref(),
+        prefix,
+        &bgp_attr,
+        rpki,
+    );
     let decision = apply_policy_net(
         &ctx.out_policy.prefix_set,
         &ctx.out_policy.policy_list,
         ctx.router_id,
-        IpNet::V4(nlri.prefix),
+        prefix,
         bgp_attr,
         weight,
         tag,
@@ -4865,7 +4896,9 @@ pub fn route_apply_policy_in_v6(
 }
 
 /// Outbound-policy evaluation for an IPv6 NLRI: the v6 / Output
-/// projection of [`apply_policy_net`].
+/// projection of [`apply_policy_net`]. `bgp_attr` is the attribute the
+/// neighbor is to be sent: an IPv6 unicast route's state is that of its
+/// AS_PATH as sent (RFC 8893, [`super::rpki::egress_validity`]).
 pub fn route_apply_policy_out_v6(
     peer: &Peer,
     afi_safi: AfiSafi,
@@ -4875,6 +4908,20 @@ pub fn route_apply_policy_out_v6(
     tag: u32,
     rpki: Validity,
 ) -> Option<PolicyDecision> {
+    let rpki = if afi_safi == AfiSafi::new(Afi::Ip6, Safi::Unicast) {
+        super::rpki::egress_validity(
+            &peer.rpki,
+            &peer.egress_as(),
+            peer.policy_list_at(afi_safi, InOut::Output)
+                .policy_list
+                .as_ref(),
+            IpNet::V6(nlri.prefix),
+            &bgp_attr,
+            rpki,
+        )
+    } else {
+        rpki
+    };
     apply_policy_net(
         peer.prefix_set_at(afi_safi, InOut::Output),
         peer.policy_list_at(afi_safi, InOut::Output),
@@ -8555,14 +8602,14 @@ pub fn route_soft_out_peer(peer_idx: usize, bgp: &mut BgpTop, peers: &mut PeerMa
         } else if super::peer_egress::peer_egress_task_enabled() {
             soft_out_v4_to_pet(peer_idx, bgp, peers);
         } else {
-            route_soft_out_peer_table(peer_idx, None, bgp, peers);
+            route_soft_out_peer_table(peer_idx, None, None, bgp, peers);
         }
     }
     if do_v6 {
-        route_soft_out_peer_table_v6(peer_idx, bgp, peers);
+        route_soft_out_peer_table_v6(peer_idx, None, bgp, peers);
     }
     for rd in vpn_rds {
-        route_soft_out_peer_table(peer_idx, Some(rd), bgp, peers);
+        route_soft_out_peer_table(peer_idx, Some(rd), None, bgp, peers);
     }
     for rd in v6vpn_rds {
         route_soft_out_peer_table_v6vpn(peer_idx, rd, bgp, peers);
@@ -8687,9 +8734,243 @@ fn route_soft_out_peer_table_v6vpn(
     }
 }
 
+/// The Loc-RIB rows a soft-out of one neighbor runs through its outbound
+/// policy again: every candidate whose next hop is reachable for an
+/// AddPath neighbor, the selected path otherwise — of every prefix, or
+/// (`within`) of the prefixes inside one of those.
+fn soft_out_rows<P>(
+    table: &LocalRibTable<P>,
+    add_path: bool,
+    within: Option<&[P]>,
+) -> Vec<(P, BgpRib)>
+where
+    P: prefix_trie::Prefix + Copy,
+{
+    let mut rows = Vec::new();
+    let mut take = |prefix: P, cands: Option<&Vec<BgpRib>>, selected: Option<&BgpRib>| {
+        if add_path {
+            for rib in cands.into_iter().flatten() {
+                if rib.nexthop_reachable {
+                    rows.push((prefix, rib.clone()));
+                }
+            }
+        } else if let Some(rib) = selected {
+            rows.push((prefix, rib.clone()));
+        }
+    };
+    match within {
+        None if add_path => {
+            for (prefix, cands) in table.0.iter() {
+                take(prefix, Some(cands), None);
+            }
+        }
+        None => {
+            for (prefix, rib) in table.1.iter() {
+                take(prefix, None, Some(rib));
+            }
+        }
+        Some(within) => {
+            for q in within {
+                if add_path {
+                    for (prefix, cands) in table.0.children(q) {
+                        take(prefix, Some(cands), None);
+                    }
+                } else {
+                    for (prefix, rib) in table.1.children(q) {
+                        take(prefix, None, Some(rib));
+                    }
+                }
+            }
+        }
+    }
+    rows
+}
+
+/// What a neighbor's Adj-RIB-Out holds: every prefix, or (`within`) the
+/// prefixes inside one of those, to be withdrawn where the soft-out does
+/// not send them again.
+fn sent_rows<'a, P>(
+    table: &'a BTreeMap<P, Vec<BgpRib>>,
+    within: Option<&'a [P]>,
+) -> Box<dyn Iterator<Item = (&'a P, &'a Vec<BgpRib>)> + 'a>
+where
+    P: super::rpki::Covering,
+{
+    match within {
+        None => Box::new(table.iter()),
+        Some(within) => Box::new(within.iter().flat_map(move |q| {
+            let (first, last) = q.span();
+            table
+                .range(first..=last)
+                .filter(move |(prefix, _)| q.net().contains(&prefix.net()))
+        })),
+    }
+}
+
+#[cfg(test)]
+mod effective_origin_tests {
+    use super::*;
+
+    fn eas() -> EgressAs {
+        EgressAs {
+            is_ebgp: true,
+            local_as: 65000,
+            remote_as: 65004,
+            as_override: false,
+            remove_private_as: None,
+            local_as_substitute: None,
+            local_as_replace: false,
+            otc_local_role: None,
+            route_server_client: false,
+        }
+    }
+
+    /// Only a rewrite that can change the last AS of the path counts,
+    /// and only toward an eBGP neighbor that is not a route server's
+    /// client.
+    #[test]
+    fn the_settings_that_can_change_the_origin() {
+        assert!(!eas().may_change_origin(), "the prepend alone");
+        let rpa = Some(super::super::peer::RemovePrivateAs::default());
+        let changing = [
+            EgressAs {
+                remove_private_as: rpa,
+                ..eas()
+            },
+            EgressAs {
+                as_override: true,
+                ..eas()
+            },
+            EgressAs {
+                local_as_substitute: Some(65100),
+                local_as_replace: true,
+                ..eas()
+            },
+        ];
+        for e in changing {
+            assert!(e.may_change_origin(), "{e:?}");
+            assert!(
+                !EgressAs {
+                    is_ebgp: false,
+                    ..e
+                }
+                .may_change_origin(),
+                "iBGP {e:?}"
+            );
+            assert!(
+                !EgressAs {
+                    route_server_client: true,
+                    ..e
+                }
+                .may_change_origin(),
+                "route server {e:?}"
+            );
+        }
+        let substitute = EgressAs {
+            local_as_substitute: Some(65100),
+            ..eas()
+        };
+        assert!(
+            !substitute.may_change_origin(),
+            "local-as without replace-as"
+        );
+        let replace = EgressAs {
+            local_as_replace: true,
+            ..eas()
+        };
+        assert!(
+            !replace.may_change_origin(),
+            "replace-as with no substitute"
+        );
+    }
+
+    fn row(id: u32, reachable: bool) -> BgpRib {
+        let mut rib = BgpRib::new(
+            ORIGINATED_PEER,
+            Ipv4Addr::UNSPECIFIED,
+            BgpRibType::Originated,
+            id,
+            0,
+            &BgpAttr::new(),
+            None,
+            None,
+            false,
+        );
+        rib.nexthop_reachable = reachable;
+        rib
+    }
+
+    /// A soft-out limited to some prefixes takes the rows inside them
+    /// alone, from the Loc-RIB and from what the neighbor holds; an
+    /// AddPath neighbor every reachable candidate, another the selected
+    /// path.
+    #[test]
+    fn a_soft_out_inside_some_prefixes_takes_their_rows_alone() {
+        let net = |s: &str| s.parse::<Ipv4Net>().unwrap();
+        let mut table = LocalRibTable::<Ipv4Net>::default();
+        for p in ["192.0.2.0/24", "192.0.2.128/25", "198.51.100.0/24"] {
+            table.update(net(p), row(0, true));
+            table.update(net(p), row(2, true));
+        }
+        table.update(net("192.0.2.0/24"), row(3, false));
+        let key = |rows: Vec<(Ipv4Net, BgpRib)>| {
+            let mut keys: Vec<(String, u32)> = rows
+                .into_iter()
+                .map(|(p, r)| (p.to_string(), r.remote_id))
+                .collect();
+            keys.sort();
+            keys
+        };
+        let within = [net("192.0.2.0/24")];
+        assert_eq!(soft_out_rows(&table, false, None).len(), 3);
+        assert_eq!(
+            soft_out_rows(&table, true, None).len(),
+            6,
+            "not the unreachable one"
+        );
+        assert_eq!(
+            key(soft_out_rows(&table, true, Some(&within))),
+            [
+                ("192.0.2.0/24".to_string(), 0),
+                ("192.0.2.0/24".to_string(), 2),
+                ("192.0.2.128/25".to_string(), 0),
+                ("192.0.2.128/25".to_string(), 2),
+            ]
+        );
+        let selected = key(soft_out_rows(&table, false, Some(&within)));
+        assert_eq!(selected.len(), 2);
+        assert!(selected.iter().all(|(p, _)| p.starts_with("192.0.2.")));
+        assert!(soft_out_rows(&table, false, Some(&[])).is_empty());
+
+        let mut sent: BTreeMap<Ipv4Net, Vec<BgpRib>> = BTreeMap::new();
+        for p in [
+            "192.0.2.5/16",
+            "192.0.2.0/24",
+            "192.0.2.128/25",
+            "198.51.100.0/24",
+        ] {
+            sent.insert(net(p), vec![row(0, true)]);
+        }
+        let keys = |within: Option<&[Ipv4Net]>| {
+            sent_rows(&sent, within)
+                .map(|(p, _)| p.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(None).len(), 4);
+        // 192.0.2.5/16, kept with the bits after its length, sorts
+        // inside the /24's span and is not inside it.
+        assert_eq!(keys(Some(&within)), ["192.0.2.0/24", "192.0.2.128/25"]);
+        assert_eq!(
+            keys(Some(&[net("192.0.2.128/25"), net("198.51.100.0/24")])),
+            ["192.0.2.128/25", "198.51.100.0/24"]
+        );
+    }
+}
+
 fn route_soft_out_peer_table(
     peer_idx: usize,
     rd: Option<RouteDistinguisher>,
+    within: Option<&[Ipv4Net]>,
     bgp: &mut BgpTop,
     peers: &mut PeerMap,
 ) {
@@ -8720,19 +9001,7 @@ fn route_soft_out_peer_table(
             Some(rd) => bgp.shard.v4vpn.get(&rd),
             None => Some(&bgp.shard.v4),
         };
-        match table {
-            Some(t) if add_path => {
-                t.0.iter()
-                    .flat_map(|(prefix, ribs)| {
-                        ribs.iter()
-                            .filter(|rib| rib.nexthop_reachable)
-                            .map(move |rib| (prefix, rib.clone()))
-                    })
-                    .collect()
-            }
-            Some(t) => t.1.iter().map(|(p, r)| (p, r.clone())).collect(),
-            None => Vec::new(),
-        }
+        table.map_or_else(Vec::new, |t| soft_out_rows(t, add_path, within))
     };
 
     // What the peer holds now: `(prefix, path-id)` rows for AddPath, the
@@ -8744,7 +9013,7 @@ fn route_soft_out_peer_table(
             None => Some(&peer.adj_out.v4),
         };
         table.map_or_else(BTreeSet::new, |t| {
-            t.0.iter()
+            sent_rows(&t.0, within)
                 .flat_map(|(prefix, rows)| {
                     rows.iter()
                         .map(move |row| (*prefix, if add_path { row.local_id } else { 0 }))
@@ -8899,7 +9168,12 @@ fn route_soft_out_peer_table(
 /// id — a path-id-0 MP_UNREACH is encoded without the path-id field and
 /// rejected by the peer. A plain peer holds the best path only, keyed by
 /// prefix, and is withdrawn with id 0.
-fn route_soft_out_peer_table_v6(peer_idx: usize, bgp: &mut BgpTop, peers: &mut PeerMap) {
+fn route_soft_out_peer_table_v6(
+    peer_idx: usize,
+    within: Option<&[Ipv6Net]>,
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+) {
     let (afi, safi) = (Afi::Ip6, Safi::Unicast);
     let afi_safi = AfiSafi::new(afi, safi);
     let Some(add_path) = peers
@@ -8908,29 +9182,13 @@ fn route_soft_out_peer_table_v6(peer_idx: usize, bgp: &mut BgpTop, peers: &mut P
     else {
         return;
     };
-    let candidates: Vec<(Ipv6Net, BgpRib)> = if add_path {
-        bgp.shard
-            .v6
-            .0
-            .iter()
-            .flat_map(|(prefix, ribs)| {
-                ribs.iter()
-                    .filter(|rib| rib.nexthop_reachable)
-                    .map(move |rib| (prefix, rib.clone()))
-            })
-            .collect()
-    } else {
-        bgp.shard.v6.1.iter().map(|(p, r)| (p, r.clone())).collect()
-    };
+    let candidates: Vec<(Ipv6Net, BgpRib)> = soft_out_rows(&bgp.shard.v6, add_path, within);
     // What the peer holds now: `(prefix, path-id)` rows for AddPath, the
     // prefixes (id 0) otherwise.
     let was_advertised: BTreeSet<(Ipv6Net, u32)> = peers
         .get_by_idx(peer_idx)
         .map(|peer| {
-            peer.adj_out
-                .v6
-                .0
-                .iter()
+            sent_rows(&peer.adj_out.v6.0, within)
                 .flat_map(|(prefix, rows)| {
                     rows.iter()
                         .map(move |row| (*prefix, if add_path { row.local_id } else { 0 }))
@@ -9294,6 +9552,8 @@ pub(super) fn route_rpki_changed(
         }
     };
 
+    let (v4_within, v6_within) = (v4.clone(), v6.clone());
+
     // IPv4 unicast: the shards hold the Adj-RIB-In.
     if v4.as_ref().is_none_or(|within| !within.is_empty()) {
         let replay_all = rpki_out_policy_in_use(
@@ -9320,6 +9580,63 @@ pub(super) fn route_rpki_changed(
     if v6.as_ref().is_none_or(|within| !within.is_empty()) {
         route_rpki_revalidate_v6(bgp, peers, v6.as_deref());
         route_rpki_originated_v6(bgp, peers, v6.as_deref());
+    }
+
+    route_rpki_egress_soft_out(bgp, peers, v4_within.as_deref(), v6_within.as_deref());
+}
+
+/// After a change of VRPs: the neighbors whose outbound policy reads the
+/// state of a route as they are sent it (RFC 8893's effective origin
+/// AS, [`super::rpki::egress_validity`]) are sent again what that state
+/// may have changed for — the selected routes inside one of `v4` / `v6`
+/// (all for `None`), through their outbound policy, and withdrawn where
+/// it no longer lets them out. The state of such a route can change
+/// where the stored one did not, so the walks above, which follow the
+/// stored state, do not see it.
+///
+/// A neighbor is looked at for a family when its egress can change the
+/// origin ([`EgressAs::may_change_origin`]) and its outbound policy of
+/// the family has a `match rpki`. With an IPv4 egress task
+/// (`sharding peer-sharding`, or the per-group one) the whole IPv4 table
+/// is sent again.
+fn route_rpki_egress_soft_out(
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    v4: Option<&[Ipv4Net]>,
+    v6: Option<&[Ipv6Net]>,
+) {
+    let reading = |peers: &PeerMap, afi: Afi| -> Vec<usize> {
+        let afi_safi = AfiSafi::new(afi, Safi::Unicast);
+        peers
+            .iter_all()
+            .filter(|(_, peer)| {
+                peer.state.is_established()
+                    && peer.is_afi_safi(afi, Safi::Unicast)
+                    && peer.egress_as().may_change_origin()
+                    && peer
+                        .policy_list_at(afi_safi, InOut::Output)
+                        .policy_list
+                        .as_ref()
+                        .is_some_and(|list| list.uses_rpki())
+            })
+            .map(|(_, peer)| peer.ident)
+            .collect()
+    };
+    if v4.is_none_or(|within| !within.is_empty()) {
+        for idx in reading(peers, Afi::Ip) {
+            if super::group_egress::egress_group_task_enabled() {
+                soft_out_v4_to_group(idx, bgp, peers);
+            } else if super::peer_egress::peer_egress_task_enabled() {
+                soft_out_v4_to_pet(idx, bgp, peers);
+            } else {
+                route_soft_out_peer_table(idx, None, v4, bgp, peers);
+            }
+        }
+    }
+    if v6.is_none_or(|within| !within.is_empty()) {
+        for idx in reading(peers, Afi::Ip6) {
+            route_soft_out_peer_table_v6(idx, v6, bgp, peers);
+        }
     }
 }
 
@@ -37033,6 +37350,7 @@ mod as_sets_withdraw_tests {
             as_sets_withdraw: true,
             enhe: crate::bgp::route::EnheNextHop::Off,
             bmp_sent: None,
+            rpki: Default::default(),
         };
         let rib = BgpRib::new(
             2,
@@ -37094,6 +37412,7 @@ mod as_sets_withdraw_tests {
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
             bmp_sent: None,
+            rpki: Default::default(),
         };
 
         // A VPNv4 row learned from an iBGP RR client: the originating PE
@@ -37188,6 +37507,7 @@ mod as_sets_withdraw_tests {
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
             bmp_sent: None,
+            rpki: Default::default(),
         };
         // A plain v4-unicast row learned from eBGP (so the iBGP→iBGP
         // suppression doesn't apply), received next-hop 3.3.3.3.
@@ -37260,6 +37580,7 @@ mod as_sets_withdraw_tests {
             as_sets_withdraw: false,
             enhe: crate::bgp::route::EnheNextHop::Off,
             bmp_sent: None,
+            rpki: Default::default(),
         };
         let recv = Ipv4Addr::new(3, 3, 3, 3);
         let mut attr = attr_with_path("65001");

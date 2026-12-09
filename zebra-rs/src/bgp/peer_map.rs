@@ -28,6 +28,9 @@ pub struct PeerMap {
     /// the checks that must not see a half-applied block (`max_prefix`).
     /// `Bgp` sets it with its own `commit_open`.
     commit_open: bool,
+    /// The instance's view of the validation database, given to every
+    /// peer the map holds (`Peer::rpki`).
+    rpki: super::rpki::RpkiView,
 }
 
 impl PeerMap {
@@ -98,7 +101,17 @@ impl PeerMap {
             }
         };
         peer.ident = idx;
+        peer.rpki = self.rpki.clone();
         self.peers.insert(idx, (key, peer));
+    }
+
+    /// The instance was attached to the validation database: its view
+    /// goes to every peer it holds now and to every one it is given.
+    pub fn rpki_attach(&mut self, view: super::rpki::RpkiView) {
+        for (_, peer) in self.peers.values_mut() {
+            peer.rpki = view.clone();
+        }
+        self.rpki = view;
     }
 
     pub fn remove(&mut self, addr: &IpAddr) -> Option<Peer> {

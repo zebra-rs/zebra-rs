@@ -133,8 +133,10 @@ other; `show bgp` marks it with `I`.
 In an inbound policy the state is the one just computed for the route.
 In an outbound policy it is the state the route has in the BGP table:
 the one it was given when it was received, or, for a route the router
-originates, when it was originated. On a neighbor inside a VRF the same
-policy works the same way.
+originates, when it was originated — unless the neighbor is sent the
+route with another origin AS (see
+[The state as the neighbor gets it](#the-state-as-the-neighbor-gets-it)).
+On a neighbor inside a VRF the same policy works the same way.
 
 ## When the VRPs change
 
@@ -189,8 +191,7 @@ Bound as the outbound policy of a neighbor's address family
 (`afi-safi ipv4 { policy { out NO-INVALID-OUT; } }`), it keeps from that
 neighbor every route that is `invalid` in the BGP table, the router's
 own included. Without such a policy an invalid network is announced
-like any other. A `policy` under `redistribute` is run before the route
-is in BGP's table: it sees `not-found`.
+like any other.
 
 When VRPs change, the originated routes they cover get their new state
 where they are. If an outbound policy of the address family has a
@@ -201,10 +202,41 @@ policy now turns it away, sent to the one whose policy now lets it out
 unchanged). Without such a policy nothing is sent; the routes whose
 state did not change are not looked at.
 
-The state is the one of the route as it is in the table. What a
-neighbor's settings do to the AS_PATH on the way out — `local-as`,
-`remove-private-as` and the like — is not taken into account (see
-[Not yet](#not-yet)).
+## The state as the neighbor gets it
+
+The origin AS a route is stored with is the last AS of its AS_PATH, or
+the router's own for a route it originates. Toward an eBGP neighbor the
+path can end in another AS, which RFC 8893 calls the *effective origin
+AS*:
+
+| On the neighbor | The route is sent with the origin |
+|---|---|
+| [`local-as 65100 replace-as`](ch-02-30-bgp-local-as.md) | 65100 for a route the router originates: the substitute alone is put on the path |
+| `remove-private-as` | for a path whose origin is private — of private ASes alone, or any with `all` — the last AS left once they are taken out, or the router's AS (with `replace-as` the router's AS stands in for each private one) |
+| `as-override` | the router's AS for a route the neighbor's AS originated |
+
+Toward such a neighbor, and where its outbound policy of the address
+family has a `match rpki`, that policy reads the state of the route's
+prefix and its effective origin AS: the route as the neighbor will get
+it, after every change the neighbor's settings make to the AS_PATH.
+With a VRP for `192.0.2.0/24` that names AS 65001 alone, a router in
+AS 65001 holds its `network 192.0.2.0/24` as `valid`, and a neighbor
+with `local-as 65100 replace-as` and `NO-INVALID-OUT` is not sent it:
+there it would be originated by AS 65100, which the VRP does not
+authorize. A second VRP that names AS 65100 sends it to that neighbor.
+
+`local-as` without `replace-as` keeps the router's AS on the path
+behind the substitute, so the origin stays the same. An iBGP neighbor
+and a route server's client are sent the path as it is. Every other
+neighbor, and one whose outbound policy has no `match rpki`, reads the
+stored state; `show bgp` shows the stored state throughout.
+
+When VRPs change, each neighbor that reads the state of the route as it
+gets it is sent again the routes inside the prefixes that changed,
+through its outbound policy: the state can change for it where the
+stored one does not. With an egress task for IPv4 unicast
+(`sharding peer-sharding`, or the per-group one) such a neighbor is
+sent its whole IPv4 unicast table again.
 
 ## Caches
 
@@ -868,10 +900,6 @@ whole daemon.
   setting for a neighbor whose relationship differs by prefix.
 - The origin validation state extended community (RFC 8097), to carry
   the state to iBGP neighbors.
-- RFC 8893's rule for outbound policy: the state of the route as it
-  will be sent, after `local-as`, `as-override` and the like have
-  changed its origin. An outbound `match rpki` reads the state the
-  route has in the table.
 - Validation of labeled-unicast routes (`afi-safi label-v4`,
   `label-v6`), received or originated.
 - Validation as a step of best-path selection. A policy that lowers

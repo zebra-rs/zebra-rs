@@ -1,0 +1,95 @@
+# z1 originates two prefixes a family in AS 65001 and validates them
+# against its static VRPs. To z2 it presents `local-as 65100 replace-as`:
+# z2 is sent each route with AS_PATH "65100", whose origin is 65100.
+rpki:
+  static:
+  # z1's own AS: valid as stored and toward z3; invalid as z2 is sent it.
+  - prefix: 10.1.0.0/24
+    origin-as:
+    - as: 65001
+  # The substitute: invalid as stored and toward z3; valid as z2 is sent it.
+  - prefix: 10.2.0.0/24
+    origin-as:
+    - as: 65100
+  # As 10.1.0.0/24.
+  - prefix: 2001:db8:1::/48
+    origin-as:
+    - as: 65001
+  # As 10.2.0.0/24.
+  - prefix: 2001:db8:2::/48
+    origin-as:
+    - as: 65100
+policy:
+- name: DROP-INVALID
+  entry:
+  - number: 10
+    action: deny
+    match:
+      rpki: invalid
+  - number: 20
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    timer:
+      adv-interval:
+        ebgp: 1
+    # One session a family to each neighbor (IPv4 unicast is turned off
+    # on the IPv6 ones), each with DROP-INVALID as its outbound policy.
+    # z2's sessions present the substitute AS.
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          out: DROP-INVALID
+      # RFC 7705: z2 is sent the substitute AS alone.
+      local-as:
+      - as-number: 65100
+        replace-as: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+        policy:
+          out: DROP-INVALID
+      # RFC 7705: z2 is sent the substitute AS alone.
+      local-as:
+      - as-number: 65100
+        replace-as: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          out: DROP-INVALID
+      enabled: true
+      remote-as: 65003
+    - remote-address: 2001:db8:60::3
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+        policy:
+          out: DROP-INVALID
+      enabled: true
+      remote-as: 65003
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.0.0/24
+      - prefix: 10.2.0.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:1::/48
+      - prefix: 2001:db8:2::/48
