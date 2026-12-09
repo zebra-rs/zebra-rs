@@ -1115,6 +1115,59 @@ pub(super) fn apply_as_override(peer: &mut Peer, want: bool) -> bool {
     false
 }
 
+/// `set router bgp neighbor X rpki accept-state-community` (RFC 8097 §2,
+/// zebra-bgp-rpki-state-community.yang): take the state of this
+/// neighbor's routes from their origin validation state community while
+/// this router has no VRPs of its own, and keep the community from an
+/// eBGP neighbor. Resolved through the neighbor-group precedence like
+/// the other inheritable knobs.
+fn config_rpki_accept_state_community(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+    let addr = args.addr()?;
+    let peer = bgp.peers.get_mut(&addr)?;
+    peer.config.knobs_explicit.rpki_accept_state_community = op.is_set().then_some(true);
+    let want = super::neighbor_group::resolve_knob(&bgp.neighbor_groups, &peer.config, |k| {
+        k.rpki_accept_state_community
+    })
+    .unwrap_or(false);
+    apply_rpki_accept_state_community(peer, want);
+    Some(())
+}
+
+/// Write a resolved `rpki accept-state-community` onto the peer. Never a
+/// bounce: the state is given to a route as it is received, so a change
+/// on an established session asks the neighbor for its routes again
+/// (Route Refresh, RFC 2918) in each family it has; their new rows are
+/// given their state under the new setting. A neighbor without the
+/// Route Refresh capability is not asked, and the change applies to the
+/// routes it sends from then on. Shared by the per-neighbor callback,
+/// the neighbor-group sweep and VRF materialization.
+pub(super) fn apply_rpki_accept_state_community(peer: &mut Peer, want: bool) -> bool {
+    if peer.config.rpki_accept_state_community == want {
+        return false;
+    }
+    peer.config.rpki_accept_state_community = want;
+    if peer.state.is_established() {
+        if peer.cap_recv.refresh.is_some() {
+            let families: Vec<(u16, u8)> = peer
+                .cap_recv
+                .mp
+                .keys()
+                .map(|af| (u16::from(af.afi), u8::from(af.safi)))
+                .collect();
+            for (afi, safi) in families {
+                super::peer::peer_send_route_refresh(peer, afi, safi);
+            }
+        } else {
+            tracing::info!(
+                peer = %peer.display_name(),
+                "bgp: rpki accept-state-community changed; the neighbor has no Route Refresh, \
+                 so the routes it sent before keep their state until it sends them again",
+            );
+        }
+    }
+    false
+}
+
 /// `set router bgp neighbor X remove-private-as` — the presence
 /// container (zebra-bgp-remove-private-as.yang). Enables egress
 /// private-AS stripping toward this neighbor with both modifiers off
@@ -5674,6 +5727,10 @@ impl Bgp {
             super::neighbor_group::config_neighbor_group_otc_local_role,
         );
         self.callback_add(
+            "/router/bgp/neighbor-group/rpki/accept-state-community",
+            super::neighbor_group::config_neighbor_group_rpki_accept_state_community,
+        );
+        self.callback_add(
             "/router/bgp/neighbor-group/otc-local-role/strict",
             super::neighbor_group::config_neighbor_group_otc_local_role_strict,
         );
@@ -5889,6 +5946,10 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/vrf/neighbor/otc-local-role",
             super::vrf_config::config_vrf_neighbor_otc_local_role,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/neighbor/rpki/accept-state-community",
+            super::vrf_config::config_vrf_neighbor_rpki_accept_state_community,
         );
         self.callback_add(
             "/router/bgp/vrf/neighbor/otc-local-role/strict",
@@ -6675,6 +6736,10 @@ impl Bgp {
         // (zebra-bgp-route-server.yang): transparent AS_PATH + next-hop.
         self.callback_peer("/route-server-client", config_route_server_client);
         self.callback_peer("/otc-local-role", config_otc_local_role);
+        self.callback_peer(
+            "/rpki/accept-state-community",
+            config_rpki_accept_state_community,
+        );
         self.callback_peer("/otc-local-role/strict", config_otc_local_role_strict);
         self.callback_peer("/pic-retention", config_pic_retention);
 
@@ -12831,6 +12896,7 @@ mod neighbor_group_wiring_tests {
         config_neighbor_group_remove_private_as_all,
         config_neighbor_group_remove_private_as_replace_as,
         config_neighbor_group_route_reflector_client, config_neighbor_group_route_server_client,
+        config_neighbor_group_rpki_accept_state_community,
     };
 
     /// Attach `10.0.0.1` to group `G` (which has a remote-as so the
@@ -13054,6 +13120,128 @@ mod neighbor_group_wiring_tests {
         assert!(
             drain_stop_events(&mut bgp).is_empty(),
             "allowas-in changes must never bounce the session",
+        );
+    }
+
+    /// Group `rpki accept-state-community` propagates with explicit-wins
+    /// / fallback and never bounces; each change of the resolved value on
+    /// an established neighbor with the Route Refresh capability asks it
+    /// for its routes again, once per family it has, and a statement that
+    /// changes nothing asks nothing. Without the capability nothing is
+    /// asked.
+    #[tokio::test]
+    async fn group_rpki_accept_state_community_propagates_and_asks_again() {
+        use crate::bgp::peer::State;
+        use bgp_packet::{AfiSafi, BgpType, CapMultiProtocol, CapRefresh};
+        let mut bgp = bgp_with_member();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        {
+            let peer = bgp.peers.get_mut(&peer_addr()).unwrap();
+            peer.state = State::Established;
+            peer.packet_tx = Some(tx);
+            peer.cap_recv.refresh = Some(CapRefresh::default());
+            for (afi, safi) in [(Afi::Ip, Safi::Unicast), (Afi::Ip6, Safi::Unicast)] {
+                peer.cap_recv
+                    .mp
+                    .insert(AfiSafi::new(afi, safi), CapMultiProtocol::new(&afi, &safi));
+            }
+        }
+        let asked = |bgp: &Bgp| member(bgp).counter[BgpType::RouteRefresh as usize].sent;
+
+        config_neighbor_group_rpki_accept_state_community(
+            &mut bgp,
+            arg_words(&["G"]),
+            ConfigOp::Set,
+        )
+        .unwrap();
+        assert!(
+            member(&bgp).config.rpki_accept_state_community,
+            "group opinion applies"
+        );
+        assert_eq!(asked(&bgp), 2, "asked again, IPv4 and IPv6");
+
+        config_rpki_accept_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Set)
+            .unwrap();
+        config_neighbor_group_rpki_accept_state_community(
+            &mut bgp,
+            arg_words(&["G"]),
+            ConfigOp::Delete,
+        )
+        .unwrap();
+        assert!(
+            member(&bgp).config.rpki_accept_state_community,
+            "explicit statement survives the group delete",
+        );
+        assert_eq!(asked(&bgp), 2, "nothing changed, nothing asked");
+
+        config_rpki_accept_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Delete)
+            .unwrap();
+        assert!(
+            !member(&bgp).config.rpki_accept_state_community,
+            "dropping both clears it"
+        );
+        assert_eq!(asked(&bgp), 4);
+        let mut sent = 0;
+        while rx.try_recv().is_ok() {
+            sent += 1;
+        }
+        assert_eq!(sent, 4, "each one went to the socket");
+
+        bgp.peers.get_mut(&peer_addr()).unwrap().cap_recv.refresh = None;
+        config_rpki_accept_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Set)
+            .unwrap();
+        assert!(member(&bgp).config.rpki_accept_state_community);
+        assert_eq!(asked(&bgp), 4, "no capability, nothing asked");
+
+        {
+            let peer = bgp.peers.get_mut(&peer_addr()).unwrap();
+            peer.cap_recv.refresh = Some(CapRefresh::default());
+            peer.state = State::Idle;
+        }
+        config_rpki_accept_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Delete)
+            .unwrap();
+        assert!(!member(&bgp).config.rpki_accept_state_community);
+        assert_eq!(asked(&bgp), 4, "no session, nothing asked");
+
+        assert!(
+            drain_stop_events(&mut bgp).is_empty(),
+            "rpki accept-state-community never bounces the session",
+        );
+    }
+
+    /// A neighbor bound to a group that already has `rpki
+    /// accept-state-community` takes it, and loses it when unbound.
+    #[tokio::test]
+    async fn binding_to_a_group_brings_rpki_accept_state_community() {
+        let mut bgp = fresh_bgp();
+        config_neighbor_group_remote_as(&mut bgp, arg_words(&["G", "65000"]), ConfigOp::Set)
+            .unwrap();
+        config_neighbor_group_rpki_accept_state_community(
+            &mut bgp,
+            arg_words(&["G"]),
+            ConfigOp::Set,
+        )
+        .unwrap();
+        config_peer(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Set).unwrap();
+        assert!(!member(&bgp).config.rpki_accept_state_community);
+        config_peer_neighbor_group(&mut bgp, arg_words(&["10.0.0.1", "G"]), ConfigOp::Set).unwrap();
+        assert!(
+            member(&bgp).config.rpki_accept_state_community,
+            "bound: the group's"
+        );
+        config_rpki_accept_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Set)
+            .unwrap();
+        config_rpki_accept_state_community(&mut bgp, arg_words(&["10.0.0.1"]), ConfigOp::Delete)
+            .unwrap();
+        assert!(
+            member(&bgp).config.rpki_accept_state_community,
+            "its own statement deleted: the group's again",
+        );
+        config_peer_neighbor_group(&mut bgp, arg_words(&["10.0.0.1", "G"]), ConfigOp::Delete)
+            .unwrap();
+        assert!(
+            !member(&bgp).config.rpki_accept_state_community,
+            "unbound: none"
         );
     }
 
@@ -15032,6 +15220,7 @@ mod transit_label_tests {
             decision: None,
             compute_policy: true,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         })
     }
 

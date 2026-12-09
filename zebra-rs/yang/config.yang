@@ -169,6 +169,10 @@ module config {
     prefix zbao;
   }
 
+  import zebra-bgp-rpki-state-community {
+    prefix zbrsc;
+  }
+
   import zebra-bgp-as-sets-withdraw {
     prefix zbasw;
   }

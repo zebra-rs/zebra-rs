@@ -473,6 +473,7 @@ impl BgpShard {
                 nexthop_reachable: b.nexthop_reachable,
                 vrf_transit_only: false,
                 aspa: b.aspa,
+                signalled: b.signalled,
                 decision: None,
                 compute_policy: b.compute_policy,
                 // The batch path is v4-unicast only (`rd: None`), so it
@@ -506,6 +507,7 @@ impl BgpShard {
             decision,
             compute_policy,
             aspa,
+            signalled,
         } = u;
 
         // The message owns the pre-policy attr; move it straight into
@@ -531,8 +533,14 @@ impl BgpShard {
         // outcome of the AS_PATH verification comes with the message.
         if rd.is_none() {
             rib.rpki = crate::rpki::Validity {
-                origin: self.rpki.state(ipnet::IpNet::V4(nlri.prefix), &rib.attr),
+                origin: crate::bgp::rpki::received_origin(
+                    &self.rpki,
+                    ipnet::IpNet::V4(nlri.prefix),
+                    &rib.attr,
+                    signalled,
+                ),
                 aspa,
+                signalled,
             };
         }
         // Adj-RIB-In keeps the pre-policy attribute (soft-reconfig replay).
@@ -1360,6 +1368,7 @@ mod tests {
             }),
             compute_policy: false,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         })
     }
 
@@ -1386,6 +1395,7 @@ mod tests {
             decision: None,
             compute_policy: true,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         })
     }
 
@@ -1469,6 +1479,7 @@ mod tests {
             }),
             compute_policy: false,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         }));
         let [ShardOut::BestPathV4 { selected, .. }] = &out[..] else {
             panic!("expected one BestPathV4");
@@ -1590,6 +1601,7 @@ mod tests {
             decision: None,
             compute_policy: true,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         }));
         let row = shard
             .v4vpn
@@ -1630,6 +1642,7 @@ mod tests {
             decision: None,
             compute_policy: true,
             aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
         }));
         let row = shard
             .v4vpn

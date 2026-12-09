@@ -1,0 +1,96 @@
+module zebra-bgp-rpki-state-community {
+  yang-version "1";
+
+  namespace "urn:ietf:params:xml:ns:yang:zebra-bgp-rpki-state-community";
+  prefix "zbrsc";
+
+  import ietf-bgp {
+    prefix bgp;
+  }
+
+  import config {
+    prefix config;
+  }
+
+  import configure {
+    prefix configure;
+  }
+
+  import extension {
+    prefix ext;
+  }
+
+  organization
+    "zebra-rs";
+
+  contact
+    "https://github.com/zebra-rs";
+
+  description
+    "Per-neighbor settings for the RFC 8097 origin validation state
+     extended community, which carries a route's RPKI origin validation
+     state from one router of an AS to the others.
+
+       router bgp {
+         neighbor 192.0.2.1 {
+           remote-as 65000;
+           rpki {
+             accept-state-community;
+           }
+         }
+       }
+
+     Without a setting the community is dropped from an eBGP neighbor,
+     kept once from an iBGP one, never sent to an eBGP neighbor, and its
+     state is not used.";
+
+  revision 2026-12-09 {
+    description "Initial revision: accept-state-community.";
+    reference "RFC 8097, BGP Prefix Origin Validation State Extended Community.";
+  }
+
+  grouping bgp-neighbor-rpki-state-community-extension {
+    description
+      "The `rpki` container on a BGP neighbor.";
+
+    container rpki {
+      ext:help "RPKI settings for this neighbor";
+      description
+        "Settings for the RFC 8097 origin validation state community of
+         this neighbor's routes.";
+      leaf accept-state-community {
+        ext:help "Take the RPKI state of this neighbor's routes from their community";
+        type empty;
+        description
+          "While this router has no VRPs of its own, the origin
+           validation state of a route this neighbor sends is the one
+           its RFC 8097 community says (RFC 8097 section 2); not-found
+           without one. A router with VRPs validates the route itself.
+           From an eBGP neighbor the community is kept rather than
+           dropped. A change on an established session asks the
+           neighbor for its routes again (Route Refresh).";
+      }
+    }
+  }
+
+  /* =========================================================
+   * Augments into the zebra-rs configure tree
+   * ========================================================= */
+
+  augment "/configure:set/config:router"
+        + "/bgp:bgp/bgp:neighbor" {
+    description
+      "Attach the rpki container to BGP neighbors in the candidate-set
+       subtree.";
+    uses bgp-neighbor-rpki-state-community-extension;
+  }
+
+  augment "/configure:delete/config:router"
+        + "/bgp:bgp/bgp:neighbor" {
+    description
+      "Same attachment for the delete subtree so
+       `delete router bgp neighbor X rpki accept-state-community` is
+       path-valid.";
+    uses bgp-neighbor-rpki-state-community-extension;
+  }
+}

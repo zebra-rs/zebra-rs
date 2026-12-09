@@ -30,6 +30,18 @@ pub trait BgpShowView {
     fn peers(&self) -> &PeerMap;
     fn router_id(&self) -> Ipv4Addr;
     fn asn(&self) -> u32;
+
+    /// Whether routes are shown with their origin validation state:
+    /// while the instance has VRPs (`rpki` in use), or while one of its
+    /// neighbors has `rpki accept-state-community`, whose routes can
+    /// carry the state their neighbor said (RFC 8097).
+    fn rpki_shown(&self) -> bool {
+        self.shard().rpki.active()
+            || self
+                .peers()
+                .iter_all()
+                .any(|(_, peer)| peer.config.rpki_accept_state_community)
+    }
 }
 
 impl BgpShowView for Bgp {
@@ -1985,7 +1997,7 @@ fn write_bgp_entry_detail<V: BgpShowView>(
         }
 
         // RPKI origin validation state (RFC 6811), while `rpki` is in use.
-        if bgp.shard().rpki.active() {
+        if bgp.rpki_shown() {
             writeln!(out, "    RPKI validation state: {}", rib.rpki.origin)?;
         }
         // What the verification of the AS_PATH against the ASPA records
@@ -2115,7 +2127,7 @@ fn show_bgp_ipv4<V: BgpShowView>(
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     let Some(tok) = args.string() else {
-        return render_unicast_table(&bgp.shard().v4.0, json, bgp.shard().rpki.active());
+        return render_unicast_table(&bgp.shard().v4.0, json, bgp.rpki_shown());
     };
     // `summary` arrives as the list-key value (an enum arm of the key
     // union — see exec.yang), not as a separate path element.
@@ -2171,7 +2183,7 @@ fn show_bgp_ipv4_longer<V: BgpShowView>(
         writeln!(out, "% Malformed IPv4 prefix: {tok}")?;
         return Ok(out);
     };
-    let rpki = bgp.shard().rpki.active();
+    let rpki = bgp.rpki_shown();
     if json {
         let mut routes: Vec<BgpRouteJson> = Vec::new();
         for (prefix, ribs) in bgp.shard().v4.0.children(&net) {
@@ -2199,7 +2211,7 @@ fn show_bgp_ipv6<V: BgpShowView>(
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     let Some(tok) = args.string() else {
-        return render_unicast_table(&bgp.shard().v6.0, json, bgp.shard().rpki.active());
+        return render_unicast_table(&bgp.shard().v6.0, json, bgp.rpki_shown());
     };
     if tok == "summary" {
         return show_bgp_summary_one(bgp, AfiSafi::new(Afi::Ip6, Safi::Unicast), json);
@@ -2253,7 +2265,7 @@ fn show_bgp_ipv6_longer<V: BgpShowView>(
         writeln!(out, "% Malformed IPv6 prefix: {tok}")?;
         return Ok(out);
     };
-    let rpki = bgp.shard().rpki.active();
+    let rpki = bgp.rpki_shown();
     if json {
         let mut routes: Vec<BgpRouteJson> = Vec::new();
         for (prefix, ribs) in bgp.shard().v6.0.children(&net) {
@@ -2329,7 +2341,7 @@ fn show_bgp_rpki_ipv4<V: BgpShowView>(
             &bgp.shard().v4.0,
             |rpki| rpki.origin == state,
             json,
-            bgp.shard().rpki.active(),
+            bgp.rpki_shown(),
         ),
         Err(e) => Ok(e),
     }
@@ -2347,7 +2359,7 @@ fn show_bgp_rpki_ipv6<V: BgpShowView>(
             &bgp.shard().v6.0,
             |rpki| rpki.origin == state,
             json,
-            bgp.shard().rpki.active(),
+            bgp.rpki_shown(),
         ),
         Err(e) => Ok(e),
     }
@@ -2378,7 +2390,7 @@ fn show_bgp_aspa_ipv4<V: BgpShowView>(
             &bgp.shard().v4.0,
             |rpki| rpki.aspa == state,
             json,
-            bgp.shard().rpki.active(),
+            bgp.rpki_shown(),
         ),
         Err(e) => Ok(e),
     }
@@ -2396,7 +2408,7 @@ fn show_bgp_aspa_ipv6<V: BgpShowView>(
             &bgp.shard().v6.0,
             |rpki| rpki.aspa == state,
             json,
-            bgp.shard().rpki.active(),
+            bgp.rpki_shown(),
         ),
         Err(e) => Ok(e),
     }
@@ -2572,7 +2584,7 @@ fn show_bgp_received(
         .adj_in(peer.ident)
         .map(|a| &a.v4.0)
         .unwrap_or(&empty);
-    show_adj_rib_routes(table, bgp.router_id, json, bgp.shard.rpki.active())
+    show_adj_rib_routes(table, bgp.router_id, json, bgp.rpki_shown())
 }
 
 /// `show bgp neighbor <X> advertised-routes ipv6` — the v6-unicast twin
@@ -2623,7 +2635,7 @@ fn show_bgp_received_ipv6(
         .adj_in(peer.ident)
         .map(|a| &a.v6.0)
         .unwrap_or(&empty);
-    show_adj_rib_routes(table, bgp.router_id, json, bgp.shard.rpki.active())
+    show_adj_rib_routes(table, bgp.router_id, json, bgp.rpki_shown())
 }
 
 /// The "BGP router identifier" field of the summary headers.
@@ -4154,6 +4166,9 @@ struct Neighbor<'a> {
     /// (zebra-bgp-route-server.yang): routes are advertised to this
     /// neighbor with the AS_PATH and forwarded next-hop untouched.
     route_server_client: bool,
+    /// RFC 8097 `neighbor X rpki accept-state-community`
+    /// (zebra-bgp-rpki-state-community.yang).
+    rpki_accept_state_community: bool,
     /// FRR-style `neighbor X remove-private-as`
     /// (zebra-bgp-remove-private-as.yang), if configured. `None` leaves
     /// the egress AS_PATH untouched; `Some` strips (or, with
@@ -4506,6 +4521,7 @@ fn fetch<'a>(peer: &'a Peer, shard: &super::shard::BgpShard) -> Neighbor<'a> {
         allowas_in: peer.config.allowas_in,
         as_override: peer.config.as_override,
         route_server_client: peer.config.route_server_client,
+        rpki_accept_state_community: peer.config.rpki_accept_state_community,
         remove_private_as: peer.config.remove_private_as,
         local_as_config: peer.config.local_as,
         local_as_dual_fallback: peer.local_as_dual_fallback,
@@ -4743,6 +4759,13 @@ fn render(out: &mut String, neighbor: &Neighbor) -> std::fmt::Result {
         writeln!(
             out,
             "  Route-server client: enabled (transparent AS_PATH and next-hop, RFC 7947)"
+        )?;
+    }
+
+    if neighbor.rpki_accept_state_community {
+        writeln!(
+            out,
+            "  RPKI state community: accepted (RFC 8097; used while this router has no VRPs)"
         )?;
     }
 
@@ -7522,6 +7545,28 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
         assert!(addr.get("interface").is_none());
     }
 
+    /// `show bgp neighbor` says when a neighbor's RPKI state community
+    /// is accepted, and only then; with it, routes are shown with their
+    /// state although the instance has no VRPs.
+    #[test]
+    fn neighbor_show_says_the_state_community_is_accepted() {
+        let mut view = view_with_unnumbered_peer();
+        let ask = |view: &TestView| {
+            show_bgp_neighbor(view, Args(VecDeque::from(["10.0.0.9".to_string()])), false).unwrap()
+        };
+        let line = "RPKI state community: accepted";
+        assert!(!ask(&view).contains(line));
+        assert!(!view.rpki_shown());
+        view.peers
+            .get_mut(&Ipv4Addr::new(10, 0, 0, 9).into())
+            .unwrap()
+            .config
+            .rpki_accept_state_community = true;
+        let out = ask(&view);
+        assert!(out.contains(line), "{out}");
+        assert!(view.rpki_shown());
+    }
+
     /// `show bgp neighbor <name>` resolves an `interface-neighbor`
     /// name (the completion offers them) and renders the FRR-style
     /// `BGP neighbor on <ifname>: <link-local>` identity; address
@@ -7806,6 +7851,7 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
             allowas_in: None,
             as_override: false,
             route_server_client: false,
+            rpki_accept_state_community: false,
             remove_private_as: None,
             local_as_config: None,
             local_as_dual_fallback: false,
@@ -9698,6 +9744,8 @@ struct NeighborGroupKnobsJson {
     as_override: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     route_server_client: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rpki_accept_state_community: Option<bool>,
     /// Serializes as `{"all":bool,"replace_as":bool}`
     /// (RemovePrivateAs's own Serialize derive).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -9736,6 +9784,7 @@ impl NeighborGroupKnobsJson {
             allowas_in: k.allowas_in,
             as_override: k.as_override,
             route_server_client: k.route_server_client,
+            rpki_accept_state_community: k.rpki_accept_state_community,
             remove_private_as: k.remove_private_as,
             enforce_first_as: k.enforce_first_as,
             otc_local_role: k.otc_local_role.map(|r| OtcLocalRoleJson {
@@ -9972,6 +10021,9 @@ fn show_bgp_neighbor_group_detail(
     }
     if k.route_server_client == Some(true) {
         writeln!(buf, "  Route-server-client: enabled")?;
+    }
+    if k.rpki_accept_state_community == Some(true) {
+        writeln!(buf, "  RPKI accept-state-community: enabled")?;
     }
     if let Some(rpa) = k.remove_private_as {
         let mut desc = "enabled".to_string();

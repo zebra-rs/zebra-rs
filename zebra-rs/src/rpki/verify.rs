@@ -81,6 +81,11 @@ impl std::fmt::Display for AspaState {
 pub struct Validity {
     pub origin: RpkiState,
     pub aspa: AspaState,
+    /// The state the RFC 8097 community of a route said, when the
+    /// neighbor that sent it has `rpki accept-state-community`. It is
+    /// the route's `origin` while this router has no VRPs of its own
+    /// (`bgp::rpki::received_origin`).
+    pub signalled: Option<RpkiState>,
 }
 
 /// The procedure a neighbor's routes are verified with.
@@ -310,7 +315,8 @@ mod tests {
             Validity::default(),
             Validity {
                 origin: RpkiState::NotFound,
-                aspa: AspaState::Unverified
+                aspa: AspaState::Unverified,
+                signalled: None,
             }
         );
     }

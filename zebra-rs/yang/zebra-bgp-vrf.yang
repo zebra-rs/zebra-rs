@@ -24,6 +24,10 @@ module zebra-bgp-vrf {
     prefix zbak;
   }
 
+  import zebra-bgp-rpki-state-community {
+    prefix zbrsc;
+  }
+
   import config {
     prefix config;
   }
@@ -428,6 +432,7 @@ module zebra-bgp-vrf {
              Same as the global neighbor's route-reflector/client.";
         }
       }
+      uses zbrsc:bgp-neighbor-rpki-state-community-extension;
       container allowas-in {
         ext:help "Accept routes containing our own AS in the AS_PATH";
         presence "Enable allowas-in (default occurrence count 3)";

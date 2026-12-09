@@ -1006,6 +1006,7 @@ async fn a_vpn_route_is_neither_validated_nor_verified() {
         let invalid = Validity {
             origin: RpkiState::Invalid,
             aspa: AspaState::Invalid,
+            signalled: None,
         };
         for (prefix, nh) in [(P4, NH4), (P6, NH6)] {
             lab.announce(a, prefix, PATH, nh).await;
@@ -1085,6 +1086,50 @@ async fn a_vpn_route_is_neither_validated_nor_verified() {
             .chain(adj_in.v6vpn[&rd].0[&p6].iter())
         {
             assert_eq!(row.rpki, Validity::default(), "N={n}: {row:?}");
+        }
+    }
+}
+
+/// A change of the ASPA records runs a neighbor's routes through its
+/// policy again; a route whose state its RFC 8097 community gave (`rpki
+/// accept-state-community`, no VRPs) keeps that state through it.
+#[tokio::test]
+async fn a_state_taken_from_the_community_stays_through_a_change_of_the_records() {
+    let invalid = |attr: &mut BgpAttr| {
+        attr.ecom = Some(
+            [bgp_packet::ExtCommunityValue::origin_validation_state(2)]
+                .into_iter()
+                .collect(),
+        );
+    };
+    for n in SHARDS {
+        let mut lab = Lab::new(n);
+        let a = lab.peer(NH4, 65002, |peer| {
+            role(peer, BgpRole::Provider);
+            peer.config.rpki_accept_state_community = true;
+            bind(peer, V4U, InOut::Input, deny_aspa(AspaState::Invalid));
+            bind(peer, V6U, InOut::Input, deny_aspa(AspaState::Invalid));
+        });
+        lab.aspas(ATTESTED).await;
+        for (prefix, nh) in [(P4, NH4), (P6, NH6)] {
+            lab.announce_with(a, prefix, PATH, nh, invalid);
+            lab.settle().await;
+            lab.resolve(nh, true).await;
+            assert_eq!(lab.aspa(prefix, a), VALID, "{prefix} at N={n}");
+            assert_eq!(
+                lab.state(prefix, a),
+                Some(RpkiState::Invalid),
+                "{prefix} at N={n}"
+            );
+        }
+        lab.aspas(SILENT).await;
+        for prefix in [P4, P6] {
+            assert_eq!(lab.aspa(prefix, a), UNKNOWN, "{prefix} at N={n}");
+            assert_eq!(
+                lab.state(prefix, a),
+                Some(RpkiState::Invalid),
+                "{prefix} at N={n}"
+            );
         }
     }
 }

@@ -73,7 +73,13 @@ Untrusted:
   origin validation state community is dropped from an eBGP neighbor's
   UPDATE and not sent to an eBGP neighbor; from an iBGP neighbor one
   instance is kept and shown, and does not change the route's state
-  (`origin_validation_state_ingress` in `zebra-rs/src/bgp/route.rs`);
+  (`origin_validation_state_ingress` in `zebra-rs/src/bgp/route.rs`).
+  With `rpki accept-state-community` on a neighbor (off by default) and
+  no VRPs on the router, the community decides the state of that
+  neighbor's routes — what `match rpki` acts on — and is kept from it
+  even over eBGP (`signalled`, `received_origin` in
+  `zebra-rs/src/bgp/rpki.rs`); a change of the setting sends that
+  neighbor a Route Refresh per family;
   each cache
   can also make the daemon hold up to 4,000,000 VRPs (`MAX_VRPS`),
   1,000,000 ASPA records and 4,000,000 Provider ASes in them
