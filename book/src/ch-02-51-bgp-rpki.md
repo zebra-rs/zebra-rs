@@ -238,6 +238,31 @@ stored one does not. With an egress task for IPv4 unicast
 (`sharding peer-sharding`, or the per-group one) such a neighbor is
 sent its whole IPv4 unicast table again.
 
+## The validation state community
+
+RFC 8097 defines an extended community that carries a route's
+validation state from one router of an AS to the others: non-transitive
+opaque, type `0x43`, sub-type `0x00`, the state in its last octet
+(0 valid, 1 not-found, 2 invalid). `show bgp` shows it among a route's
+extended communities as `rpki-state:valid`, `rpki-state:not-found` or
+`rpki-state:invalid` (`rpki-state:<n>` for a number the RFC does not
+define).
+
+Without any setting zebra-rs keeps to the RFC's defaults:
+
+- From an eBGP neighbor the community is dropped as the UPDATE comes
+  in, without being looked at; the route's other extended communities
+  stay.
+- From an iBGP neighbor one instance is kept. A value above 2 is
+  discarded, and logged with the neighbor's name; of the others, the
+  greatest stays — `invalid` over `not-found` over `valid`.
+- It is not sent to an eBGP neighbor: a route that carries it goes out
+  to one without it.
+
+The community does not change the route's state: the state is the one
+this router computes from its own VRPs. Neither sending it nor taking
+a route's state from it is offered yet (see [Not yet](#not-yet)).
+
 ## Caches
 
 A `cache` is one validator, under a name of your choosing. The name is
@@ -898,8 +923,10 @@ whole daemon.
   `action deny` does it in the open.
 - AS_PATH verification of a neighbor without an `otc-local-role`, and a
   setting for a neighbor whose relationship differs by prefix.
-- The origin validation state extended community (RFC 8097), to carry
-  the state to iBGP neighbors.
+- Sending the validation state community (RFC 8097) to a neighbor, and
+  taking a route's state from it on a router without VRPs of its own.
+  It is kept to the RFC's defaults on receipt and toward eBGP neighbors
+  (see [The validation state community](#the-validation-state-community)).
 - Validation of labeled-unicast routes (`afi-safi label-v4`,
   `label-v6`), received or originated.
 - Validation as a step of best-path selection. A policy that lowers
