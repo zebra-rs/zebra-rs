@@ -860,6 +860,10 @@ pub struct EviConfig {
     pub label: Option<u32>,
 }
 
+/// What the RIB says of a route it delivers to `redistribute`: its cost,
+/// its tag and its subtype (`Bgp::redist_origination`).
+type RedistCost = (u32, u32, crate::rib::RibSubType);
+
 pub struct Bgp {
     pub asn: u32,
     /// Effective BGP Identifier — what OPENs, EVPN RDs and the show
@@ -1539,6 +1543,11 @@ pub struct Bgp {
     /// policy kept out.
     pub redist_resync_pending:
         std::collections::BTreeSet<(bgp_packet::AfiSafi, super::config::BgpRedistSource)>,
+    /// The redistribution subscriptions asked of the RIB, one per AFI
+    /// and source: the families of the AFI share it
+    /// (`config::send_redist`).
+    pub redist_subscribed:
+        std::collections::BTreeSet<(bgp_packet::Afi, super::config::BgpRedistSource)>,
 
     /// Global MinRouteAdvertisementInterval (MRAI) per RFC 4271
     /// §9.2.1.1, split by peer type. Source of truth for the per-Peer
@@ -1753,6 +1762,7 @@ impl Bgp {
             redist_v4: BTreeMap::new(),
             redist_v6: BTreeMap::new(),
             redist_resync_pending: Default::default(),
+            redist_subscribed: Default::default(),
             adv_interval: super::timer::AdvInterval::default(),
         };
         bgp.callback_build();
@@ -7793,10 +7803,10 @@ impl Bgp {
             crate::rib::RouteBatch::V4(entries) => {
                 let families = families(Afi::Ip, self);
                 for e in entries {
-                    let (prefix, cost) = (e.prefix, (e.metric, e.tag));
+                    let (prefix, cost) = (e.prefix, (e.metric, e.tag, e.subtype.clone()));
                     self.redist_v4.insert((rtype, prefix), e);
                     for afi_safi in &families {
-                        self.redist_apply(*afi_safi, rtype, ipnet::IpNet::V4(prefix), cost);
+                        self.redist_apply(*afi_safi, rtype, ipnet::IpNet::V4(prefix), cost.clone());
                     }
                 }
             }
@@ -7806,10 +7816,10 @@ impl Bgp {
                 // Prefix-SID at origination.
                 let families = families(Afi::Ip6, self);
                 for e in entries {
-                    let (prefix, cost) = (e.prefix, (e.metric, e.tag));
+                    let (prefix, cost) = (e.prefix, (e.metric, e.tag, e.subtype.clone()));
                     self.redist_v6.insert((rtype, prefix), e);
                     for afi_safi in &families {
-                        self.redist_apply(*afi_safi, rtype, ipnet::IpNet::V6(prefix), cost);
+                        self.redist_apply(*afi_safi, rtype, ipnet::IpNet::V6(prefix), cost.clone());
                     }
                 }
             }
@@ -7817,10 +7827,13 @@ impl Bgp {
     }
 
     /// What the `redistribute` row of `afi_safi` for the source of
-    /// `rtype` originates `prefix` with, the RIB's cost and tag of it
-    /// being `rib`: the attribute — the row's `metric`, else that cost,
-    /// as MED — and the weight, after the row's `policy`. `None` when
-    /// there is no row, when the policy denies the route, or when the
+    /// `rtype` originates `prefix` with, the RIB's cost, tag and subtype
+    /// of it being `rib`: the attribute — the row's `metric`, else that
+    /// cost, as MED — and the weight, after the row's `policy`. `None`
+    /// when there is no row, when the row's IS-IS levels or OSPF route
+    /// types do not admit the subtype (the RIB delivers what the rows of
+    /// every family of the AFI admit), when the policy denies the route,
+    /// or when the
     /// policy the row names has not resolved: a bound name that does not
     /// resolve denies everything, as a neighbor's does.
     ///
@@ -7832,12 +7845,14 @@ impl Bgp {
         afi_safi: bgp_packet::AfiSafi,
         rtype: crate::rib::RibType,
         prefix: ipnet::IpNet,
-        (rib_metric, rib_tag): (u32, u32),
+        (rib_metric, rib_tag, subtype): RedistCost,
     ) -> Option<(bgp_packet::BgpAttr, u32)> {
         const WEIGHT: u32 = 32768;
-        let row = self
-            .redistribute
-            .get(&(afi_safi, Self::redist_source(rtype)?))?;
+        let source = Self::redist_source(rtype)?;
+        let row = self.redistribute.get(&(afi_safi, source))?;
+        if !super::config::redist_admits(source, row, &subtype) {
+            return None;
+        }
         let mut attr = bgp_packet::BgpAttr::new();
         attr.med = Some(bgp_packet::Med::new(row.metric.unwrap_or(rib_metric)));
         if row.policy.is_none() {
@@ -7870,7 +7885,7 @@ impl Bgp {
         afi_safi: bgp_packet::AfiSafi,
         rtype: crate::rib::RibType,
         prefix: ipnet::IpNet,
-        rib: (u32, u32),
+        rib: RedistCost,
     ) {
         use bgp_packet::{Afi, Safi};
         let route = self.redist_origination(afi_safi, rtype, prefix, rib);
@@ -7940,18 +7955,30 @@ impl Bgp {
         inside: impl Fn(&ipnet::IpNet) -> bool,
     ) {
         let of_source = |rtype: &crate::rib::RibType| Self::redist_source(*rtype) == Some(source);
-        let routes: Vec<(crate::rib::RibType, ipnet::IpNet, (u32, u32))> = match afi_safi.afi {
+        let routes: Vec<(crate::rib::RibType, ipnet::IpNet, RedistCost)> = match afi_safi.afi {
             bgp_packet::Afi::Ip => self
                 .redist_v4
                 .iter()
                 .filter(|((rtype, _), _)| of_source(rtype))
-                .map(|((rtype, prefix), e)| (*rtype, ipnet::IpNet::V4(*prefix), (e.metric, e.tag)))
+                .map(|((rtype, prefix), e)| {
+                    (
+                        *rtype,
+                        ipnet::IpNet::V4(*prefix),
+                        (e.metric, e.tag, e.subtype.clone()),
+                    )
+                })
                 .collect(),
             bgp_packet::Afi::Ip6 => self
                 .redist_v6
                 .iter()
                 .filter(|((rtype, _), _)| of_source(rtype))
-                .map(|((rtype, prefix), e)| (*rtype, ipnet::IpNet::V6(*prefix), (e.metric, e.tag)))
+                .map(|((rtype, prefix), e)| {
+                    (
+                        *rtype,
+                        ipnet::IpNet::V6(*prefix),
+                        (e.metric, e.tag, e.subtype.clone()),
+                    )
+                })
                 .collect(),
             _ => return,
         };

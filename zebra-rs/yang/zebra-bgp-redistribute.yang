@@ -58,7 +58,10 @@ module zebra-bgp-redistribute {
 
      A route the RIB delivers is originated in each family that has
      a row for its source, through that row: `metric` is its MED,
-     `policy` decides whether it is originated and with what.";
+     `policy` decides whether it is originated and with what. The
+     families of one AFI share one RIB subscription per source, and
+     each takes from it what its own row's `level` / `match type`
+     admits.";
 
   reference
     "Cisco IOS-XR UM YANG (`Cisco-IOS-XR-um-router-bgp-cfg.yang`),
