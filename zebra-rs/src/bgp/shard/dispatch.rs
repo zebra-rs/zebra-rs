@@ -89,9 +89,10 @@ impl BgpShard {
             ShardMsg::OriginateV4 {
                 prefix,
                 remote_id,
-                med,
+                attr,
+                weight,
                 withdraw,
-            } => self.handle_originate_v4(prefix, remote_id, med, withdraw),
+            } => self.handle_originate_v4(prefix, remote_id, attr, weight, withdraw),
             ShardMsg::UpdateV6(u) => self.handle_update_v6(u),
             ShardMsg::WithdrawV6 { ident, rd, nlri } => {
                 vec![self.best_path_delta_v6(ident, rd, nlri, Vec::new())]
@@ -687,7 +688,8 @@ impl BgpShard {
         &mut self,
         prefix: Ipv4Net,
         remote_id: u32,
-        med: Option<u32>,
+        attr: Option<bgp_packet::BgpAttr>,
+        weight: u32,
         withdraw: bool,
     ) -> Vec<ShardOut> {
         let orig = super::super::route::ORIGINATED_PEER;
@@ -704,14 +706,20 @@ impl BgpShard {
         }
         // Identical row to the synchronous `route_add` /
         // `route_redist_inject`, interned for dedup.
-        let mut attr = bgp_packet::BgpAttr::new();
-        attr.med = med.map(bgp_packet::Med::new);
+        // `network`'s: the attribute of an originated route, no MED.
+        let attr = match attr {
+            Some(attr) => attr,
+            None => bgp_packet::BgpAttr {
+                med: None,
+                ..bgp_packet::BgpAttr::new()
+            },
+        };
         let mut rib = BgpRib::new(
             orig,
             std::net::Ipv4Addr::UNSPECIFIED,
             super::super::route::BgpRibType::Originated,
             remote_id,
-            32768,
+            weight,
             &attr,
             None,
             None,
@@ -2179,6 +2187,44 @@ mod tests {
         assert_eq!(out.len(), 1, "one delta, got {out:?}");
     }
 
+    /// `network` is originated with no MED; a redistributed route with
+    /// the attribute and the weight its `redistribute` row gave it.
+    #[test]
+    fn originate_takes_the_attribute_and_weight_it_is_given() {
+        let mut shard = BgpShard::default();
+        let net: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
+        shard.handle(ShardMsg::OriginateV4 {
+            prefix: net,
+            remote_id: 0,
+            attr: None,
+            weight: 32768,
+            withdraw: false,
+        });
+        let row = shard.v4.candidates(net)[0].clone();
+        assert_eq!(row.attr.med, None);
+        assert_eq!(row.weight, 32768);
+
+        let redist: ipnet::Ipv4Net = "10.1.0.0/24".parse().unwrap();
+        let mut attr = bgp_packet::BgpAttr::new();
+        attr.med = Some(bgp_packet::Med::new(55));
+        attr.local_pref = Some(bgp_packet::LocalPref::new(200));
+        shard.handle(ShardMsg::OriginateV4 {
+            prefix: redist,
+            remote_id: 2,
+            attr: Some(attr),
+            weight: 100,
+            withdraw: false,
+        });
+        let row = shard.v4.candidates(redist)[0].clone();
+        assert_eq!(row.attr.med.as_ref().map(|m| m.med), Some(55));
+        assert_eq!(
+            row.attr.local_pref.as_ref().map(|l| l.local_pref),
+            Some(200)
+        );
+        assert_eq!(row.weight, 100);
+        assert_eq!(row.remote_id, 2);
+    }
+
     #[test]
     fn originate_withdraw_that_removes_nothing_reports_no_delta() {
         // Removing a `network` that was never originated, while a peer's
@@ -2188,7 +2234,8 @@ mod tests {
         let out = shard.handle(ShardMsg::OriginateV4 {
             prefix: "10.0.0.0/24".parse().unwrap(),
             remote_id: 0,
-            med: None,
+            attr: None,
+            weight: 32768,
             withdraw: true,
         });
         assert!(out.is_empty(), "no delta, got {out:?}");
@@ -2199,13 +2246,15 @@ mod tests {
         shard.handle(ShardMsg::OriginateV4 {
             prefix: "10.0.0.0/24".parse().unwrap(),
             remote_id: 0,
-            med: None,
+            attr: None,
+            weight: 32768,
             withdraw: false,
         });
         let out = shard.handle(ShardMsg::OriginateV4 {
             prefix: "10.0.0.0/24".parse().unwrap(),
             remote_id: 0,
-            med: None,
+            attr: None,
+            weight: 32768,
             withdraw: true,
         });
         assert_eq!(out.len(), 1, "one delta, got {out:?}");

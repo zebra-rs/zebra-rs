@@ -30,6 +30,13 @@ pub enum PolicyType {
     /// the subscriber needs the definitive answer to resync its FIB
     /// installs exactly once.
     TableMap,
+    /// A BGP `afi-safi <af> redistribute <source> policy` binding
+    /// (zebra-bgp-redistribute.yang). Rides the policy-list registry like
+    /// [`Self::TableMap`]; `ident` encodes the family and the source.
+    /// `Register` always answers, as for the others: an unresolved name
+    /// is deny-all, and the subscriber re-runs its redistributed routes
+    /// on the answer.
+    Redistribute,
     /// Subscription to a named `/key-chains/key-chain <name>`. The
     /// inner `KeyChainScope` lets the subscribed protocol
     /// demultiplex updates back to the right per-link / per-neighbor
@@ -331,7 +338,10 @@ impl Policy {
                         };
                         self.watch_prefix.entry(name).or_default().push(watch);
                     }
-                    PolicyType::PolicyListIn | PolicyType::PolicyListOut | PolicyType::TableMap => {
+                    PolicyType::PolicyListIn
+                    | PolicyType::PolicyListOut
+                    | PolicyType::TableMap
+                    | PolicyType::Redistribute => {
                         // Always answer, even when the named list is
                         // absent (`policy_list: None`). For a peer
                         // policy a bound-but-unresolved name is
@@ -390,9 +400,10 @@ impl Policy {
             } => {
                 let map = match policy_type {
                     PolicyType::PrefixSetIn | PolicyType::PrefixSetOut => &mut self.watch_prefix,
-                    PolicyType::PolicyListIn | PolicyType::PolicyListOut | PolicyType::TableMap => {
-                        &mut self.watch_policy
-                    }
+                    PolicyType::PolicyListIn
+                    | PolicyType::PolicyListOut
+                    | PolicyType::TableMap
+                    | PolicyType::Redistribute => &mut self.watch_policy,
                     PolicyType::KeyChain(_) => &mut self.watch_keychain,
                 };
                 if let Some(watches) = map.get_mut(&name) {
@@ -424,14 +435,15 @@ impl Policy {
                             prefix_set: None,
                         })
                     }
-                    PolicyType::PolicyListIn | PolicyType::PolicyListOut | PolicyType::TableMap => {
-                        Some(PolicyRx::PolicyList {
-                            name,
-                            ident,
-                            policy_type,
-                            policy_list: None,
-                        })
-                    }
+                    PolicyType::PolicyListIn
+                    | PolicyType::PolicyListOut
+                    | PolicyType::TableMap
+                    | PolicyType::Redistribute => Some(PolicyRx::PolicyList {
+                        name,
+                        ident,
+                        policy_type,
+                        policy_list: None,
+                    }),
                     PolicyType::KeyChain(_) => None,
                 };
                 if let Some(reply) = reply
@@ -732,6 +744,69 @@ mod unregister_reply_tests {
             }
             other => panic!("expected a clearing PolicyList reply, got {other:?}"),
         }
+    }
+
+    /// A `redistribute … policy` binding rides the policy-list registry:
+    /// the `Register` is answered with the definition, a change of it
+    /// is sent to the watch, and the unbind pushes the clearing reply.
+    #[tokio::test]
+    async fn a_redistribute_binding_is_answered_watched_and_cleared() {
+        let mut policy = Policy::new();
+        let (tx, mut rx) = mpsc::unbounded_channel::<PolicyRx>();
+        policy
+            .process_msg(Message::Subscribe {
+                proto: "bgp".to_string(),
+                tx,
+            })
+            .await;
+        let mut list = PolicyList::default();
+        list.entry(10).match_tag = Some(7);
+        policy
+            .policy_config
+            .config
+            .insert("P".to_string(), list.clone());
+        let reg = |policy_type| Message::Register {
+            proto: "bgp".to_string(),
+            name: "P".to_string(),
+            ident: 6,
+            policy_type,
+        };
+        policy.process_msg(reg(PolicyType::Redistribute)).await;
+        match rx.try_recv() {
+            Ok(PolicyRx::PolicyList {
+                name,
+                ident: 6,
+                policy_type: PolicyType::Redistribute,
+                policy_list: Some(got),
+            }) => {
+                assert_eq!(name, "P");
+                assert_eq!(got.entry.len(), list.entry.len());
+            }
+            other => panic!("expected the definition, got {other:?}"),
+        }
+        let watches = &policy.watch_policy["P"];
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0].policy_type, PolicyType::Redistribute);
+        policy
+            .process_msg(Message::Unregister {
+                proto: "bgp".to_string(),
+                name: "P".to_string(),
+                ident: 6,
+                policy_type: PolicyType::Redistribute,
+            })
+            .await;
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(PolicyRx::PolicyList {
+                    policy_type: PolicyType::Redistribute,
+                    policy_list: None,
+                    ..
+                })
+            ),
+            "the unbind pushes a None reply"
+        );
+        assert!(!policy.watch_policy.contains_key("P"));
     }
 
     /// The prefix-set unbind pushes the same clearing reply.

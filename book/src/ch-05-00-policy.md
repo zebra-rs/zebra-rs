@@ -78,5 +78,53 @@ router bgp {
 }
 ```
 
+## Redistributed routes
+
+A policy also decides which routes BGP redistributes from the RIB, and
+with what. It is bound per address family and per source:
+
+```console
+router bgp {
+    afi-safi ipv4 {
+        redistribute {
+            static {
+                policy REDIST;
+                metric 20;
+            }
+        }
+    }
+}
+```
+
+The families are `ipv4`, `ipv6`, `label-v4` and `label-v6`. The sources
+are `connected`, `static`, `isis` and `ospf`. Each family has its own
+binding: one static route can be originated in IPv4 unicast with one
+policy and in labeled unicast with another.
+
+The route is run through the policy before BGP originates it:
+
+- The policy is given the route as BGP would originate it. Its MED is
+  `metric` if one is set, and otherwise the RIB's cost of the route.
+  Its weight is 32768. `match med` reads that MED, `match tag` reads the
+  RIB's tag of the route, and `match rpki` reads the state of the route
+  from the router's own AS (see [BGP RPKI](ch-02-51-bgp-rpki.md)).
+- A route the policy denies is not originated. If it was originated
+  already, it is withdrawn.
+- A route the policy permits is originated with what the `set` clauses
+  made of it: MED, local preference, communities, weight, and so on.
+- A name that no `policy` defines denies every route of the row, as a
+  neighbor's policy does. The configuration can name a policy before the
+  policy is defined. Once it is defined, the routes of the row are run
+  through it.
+
+The routes of a row are run through the policy again whenever the
+policy changes, a different policy is bound, or `metric` changes. If the
+policy has `match rpki`, a change of the VRPs also runs the routes they
+cover through it again. When
+`policy` is removed, every route of the row is originated as it comes,
+at the end of the commit.
+
+`router bgp vrf` has no `policy` or `metric` under `redistribute`.
+
 The next three sections cover control flow, match, and set in
 detail, with worked examples for every clause.

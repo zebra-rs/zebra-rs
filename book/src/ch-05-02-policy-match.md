@@ -419,13 +419,16 @@ In an inbound policy the state is the one computed for the route as it
 was received, before the policy changes anything. In an outbound policy
 it is the state the route has in the BGP table: the one it was given on
 receipt, or, for a route the router originates, when it was originated.
+In the policy of `afi-safi <family> redistribute <source>` it is the
+state the route has once originated, from the router's own AS.
 Toward an eBGP neighbor whose `local-as … replace-as`,
 `remove-private-as` or `as-override` sends the route with another origin
 AS, it is the state of that origin instead (RFC 8893; see
 [The state as the neighbor gets it](ch-02-51-bgp-rpki.md#the-state-as-the-neighbor-gets-it)).
 
 When VRPs change, the received routes they cover are run through the
-inbound policy again, the originated ones through the outbound
+inbound policy again, the redistributed ones through the policy of
+their `redistribute` row, the originated ones through the outbound
 policies, and every route they cover through the outbound policy of a
 neighbor that is sent another origin, so an entry with `match rpki`
 follows the state without a `clear` and without a Route Refresh.

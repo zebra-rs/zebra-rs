@@ -742,7 +742,9 @@ pub(super) fn apply_peer_policy_ref(
         // Key-chain subscriptions ride a different registry, and
         // table-map subscriptions are AFI-scoped rather than
         // peer-scoped; neither reaches this helper.
-        policy::PolicyType::KeyChain(_) | policy::PolicyType::TableMap => return,
+        policy::PolicyType::KeyChain(_)
+        | policy::PolicyType::TableMap
+        | policy::PolicyType::Redistribute => return,
     };
     let prior = match &want {
         Some(n) => slot.replace(n.clone()),
@@ -771,7 +773,9 @@ pub(super) fn apply_peer_afi_policy_ref(
         }
         policy::PolicyType::PrefixSetIn => &mut peer.prefix_set_slot(afi_safi, InOut::Input).name,
         policy::PolicyType::PrefixSetOut => &mut peer.prefix_set_slot(afi_safi, InOut::Output).name,
-        policy::PolicyType::KeyChain(_) | policy::PolicyType::TableMap => return,
+        policy::PolicyType::KeyChain(_)
+        | policy::PolicyType::TableMap
+        | policy::PolicyType::Redistribute => return,
     };
     let prior = match &want {
         Some(n) => slot.replace(n.clone()),
@@ -3438,8 +3442,9 @@ fn config_evpn_bum_tunnel_type(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> O
 // Per-AFI redistribution sources (zebra-bgp-redistribute.yang). Each
 // source is a presence container with modifier leaves; storage is a
 // BTreeMap<(AfiSafi, Source), BgpRedistribute> on the Bgp instance.
-// Storage-only today — the BGP RIB-source plumbing that consumes
-// these entries lands in a follow-up.
+// `Bgp::route_redist_add` originates what the RIB delivers through the
+// row of each family (`Bgp::redist_apply`): its `metric` and `policy`.
+// `multipath` is stored and not read.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BgpRedistSource {
@@ -3468,7 +3473,13 @@ pub enum BgpRedistOspfMatch {
 
 #[derive(Debug, Default, Clone)]
 pub struct BgpRedistribute {
+    /// The name `policy` binds; its definition comes from the policy
+    /// task (`PolicyType::Redistribute`) into `policy_list`.
     pub policy: Option<String>,
+    /// What `policy` resolved to. `None` while a bound name does not
+    /// resolve, or before the policy task has answered: every route of
+    /// the row is then denied, as under a neighbor's unresolved policy.
+    pub policy_list: Option<crate::policy::PolicyList>,
     pub metric: Option<u32>,
     pub multipath: bool,
     /// Populated only when source == Isis. Empty set means "no filter".
@@ -3618,8 +3629,16 @@ fn bgp_redist_set_presence(
     let first_time = !bgp.redistribute.contains_key(&(afi_safi, src));
     if op.is_set() {
         bgp.redistribute.entry((afi_safi, src)).or_default();
-    } else {
-        bgp.redistribute.remove(&(afi_safi, src));
+    } else if let Some(row) = bgp.redistribute.remove(&(afi_safi, src)) {
+        // The RIB answers the `RedistDel` with the routes to withdraw;
+        // the policy watch goes now.
+        policy_attach_msgs(
+            &bgp.policy_tx,
+            redist_policy_ident(afi_safi, src)?,
+            policy::PolicyType::Redistribute,
+            row.policy,
+            None,
+        );
     }
     send_redist(bgp, &afi_safi, src, first_time && op.is_set());
     Some(())
@@ -3653,12 +3672,129 @@ where
     Some(())
 }
 
-fn bgp_set_policy(e: &mut BgpRedistribute, a: &mut Args, op: ConfigOp) -> Option<()> {
-    e.policy = if op.is_set() { Some(a.string()?) } else { None };
+/// The four families BGP redistributes into, in the order of
+/// [`redist_policy_ident`].
+const REDIST_FAMILIES: [AfiSafi; 4] = [
+    AfiSafi {
+        afi: Afi::Ip,
+        safi: Safi::Unicast,
+    },
+    AfiSafi {
+        afi: Afi::Ip6,
+        safi: Safi::Unicast,
+    },
+    AfiSafi {
+        afi: Afi::Ip,
+        safi: Safi::MplsLabel,
+    },
+    AfiSafi {
+        afi: Afi::Ip6,
+        safi: Safi::MplsLabel,
+    },
+];
+
+/// The sources, in the order of [`redist_policy_ident`].
+const REDIST_SOURCES: [BgpRedistSource; 5] = [
+    BgpRedistSource::Kernel,
+    BgpRedistSource::Connected,
+    BgpRedistSource::Static,
+    BgpRedistSource::Isis,
+    BgpRedistSource::Ospf,
+];
+
+/// The policy watch `ident` of the `redistribute` row of `afi_safi` and
+/// `src`: one per row, so that two rows bound to one name each hear of
+/// it, and unbinding one leaves the other's watch.
+pub(super) fn redist_policy_ident(afi_safi: AfiSafi, src: BgpRedistSource) -> Option<usize> {
+    let fam = REDIST_FAMILIES.iter().position(|f| *f == afi_safi)?;
+    let src = REDIST_SOURCES.iter().position(|s| *s == src)?;
+    Some(fam * REDIST_SOURCES.len() + src)
+}
+
+/// Inverse of [`redist_policy_ident`].
+pub(super) fn redist_policy_ident_decode(ident: usize) -> Option<(AfiSafi, BgpRedistSource)> {
+    let fam = REDIST_FAMILIES.get(ident / REDIST_SOURCES.len())?;
+    Some((*fam, REDIST_SOURCES[ident % REDIST_SOURCES.len()]))
+}
+
+/// `afi-safi <af> redistribute <source> policy <name>`: bind the
+/// policy the routes of the row are run through before they are
+/// originated. The name is registered with the policy task, whose
+/// answer brings its definition and runs the routes of the row again
+/// (`Bgp::process_policy_msg`); until then a new route of the row is
+/// denied, and the ones already originated stay. Taking the name away
+/// originates every route of the row as it comes, at the end of the
+/// commit (`Bgp::redist_commit_end`).
+fn bgp_redist_policy(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+    src: BgpRedistSource,
+) -> Option<()> {
+    let afi_safi: AfiSafi = args.afi_safi()?;
+    if !redist_afi_valid(&afi_safi) {
+        return None;
+    }
+    let ident = redist_policy_ident(afi_safi, src)?;
+    let new = if op.is_set() {
+        Some(args.string()?)
+    } else {
+        None
+    };
+    let row = if op.is_set() {
+        bgp.redistribute.entry((afi_safi, src)).or_default()
+    } else {
+        // The row went with its container: nothing is bound any more.
+        let Some(row) = bgp.redistribute.get_mut(&(afi_safi, src)) else {
+            return Some(());
+        };
+        row
+    };
+    if row.policy == new {
+        return Some(());
+    }
+    let prior = std::mem::replace(&mut row.policy, new.clone());
+    row.policy_list = None;
+    policy_attach_msgs(
+        &bgp.policy_tx,
+        ident,
+        policy::PolicyType::Redistribute,
+        prior,
+        new.clone(),
+    );
+    if new.is_none() {
+        bgp.redist_resync_pending.insert((afi_safi, src));
+    }
     Some(())
 }
-fn bgp_set_metric(e: &mut BgpRedistribute, a: &mut Args, op: ConfigOp) -> Option<()> {
-    e.metric = if op.is_set() { Some(a.u32()?) } else { None };
+
+/// `afi-safi <af> redistribute <source> metric <n>`: the MED of the
+/// routes of the row, in place of the RIB's cost. A change runs the
+/// routes of the row again at the end of the commit.
+fn bgp_redist_metric(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+    src: BgpRedistSource,
+) -> Option<()> {
+    let afi_safi: AfiSafi = args.afi_safi()?;
+    if !redist_afi_valid(&afi_safi) {
+        return None;
+    }
+    let metric = if op.is_set() { Some(args.u32()?) } else { None };
+    let row = if op.is_set() {
+        bgp.redistribute.entry((afi_safi, src)).or_default()
+    } else {
+        let Some(row) = bgp.redistribute.get_mut(&(afi_safi, src)) else {
+            return Some(());
+        };
+        row
+    };
+    if row.metric == metric {
+        return Some(());
+    }
+    row.metric = metric;
+    bgp.redist_resync_pending.insert((afi_safi, src));
     Some(())
 }
 fn bgp_set_multipath(e: &mut BgpRedistribute, _a: &mut Args, op: ConfigOp) -> Option<()> {
@@ -3705,28 +3841,14 @@ pub(super) fn config_redistribute_connected_policy(
     args: Args,
     op: ConfigOp,
 ) -> Option<()> {
-    bgp_redist_with(
-        bgp,
-        args,
-        op,
-        BgpRedistSource::Connected,
-        false,
-        bgp_set_policy,
-    )
+    bgp_redist_policy(bgp, args, op, BgpRedistSource::Connected)
 }
 pub(super) fn config_redistribute_connected_metric(
     bgp: &mut Bgp,
     args: Args,
     op: ConfigOp,
 ) -> Option<()> {
-    bgp_redist_with(
-        bgp,
-        args,
-        op,
-        BgpRedistSource::Connected,
-        false,
-        bgp_set_metric,
-    )
+    bgp_redist_metric(bgp, args, op, BgpRedistSource::Connected)
 }
 pub(super) fn config_redistribute_connected_multipath(
     bgp: &mut Bgp,
@@ -3751,28 +3873,14 @@ pub(super) fn config_redistribute_static_policy(
     args: Args,
     op: ConfigOp,
 ) -> Option<()> {
-    bgp_redist_with(
-        bgp,
-        args,
-        op,
-        BgpRedistSource::Static,
-        false,
-        bgp_set_policy,
-    )
+    bgp_redist_policy(bgp, args, op, BgpRedistSource::Static)
 }
 pub(super) fn config_redistribute_static_metric(
     bgp: &mut Bgp,
     args: Args,
     op: ConfigOp,
 ) -> Option<()> {
-    bgp_redist_with(
-        bgp,
-        args,
-        op,
-        BgpRedistSource::Static,
-        false,
-        bgp_set_metric,
-    )
+    bgp_redist_metric(bgp, args, op, BgpRedistSource::Static)
 }
 pub(super) fn config_redistribute_static_multipath(
     bgp: &mut Bgp,
@@ -3797,14 +3905,14 @@ pub(super) fn config_redistribute_isis_policy(
     args: Args,
     op: ConfigOp,
 ) -> Option<()> {
-    bgp_redist_with(bgp, args, op, BgpRedistSource::Isis, false, bgp_set_policy)
+    bgp_redist_policy(bgp, args, op, BgpRedistSource::Isis)
 }
 pub(super) fn config_redistribute_isis_metric(
     bgp: &mut Bgp,
     args: Args,
     op: ConfigOp,
 ) -> Option<()> {
-    bgp_redist_with(bgp, args, op, BgpRedistSource::Isis, false, bgp_set_metric)
+    bgp_redist_metric(bgp, args, op, BgpRedistSource::Isis)
 }
 pub(super) fn config_redistribute_isis_multipath(
     bgp: &mut Bgp,
@@ -3846,14 +3954,14 @@ pub(super) fn config_redistribute_ospf_policy(
     args: Args,
     op: ConfigOp,
 ) -> Option<()> {
-    bgp_redist_with(bgp, args, op, BgpRedistSource::Ospf, false, bgp_set_policy)
+    bgp_redist_policy(bgp, args, op, BgpRedistSource::Ospf)
 }
 pub(super) fn config_redistribute_ospf_metric(
     bgp: &mut Bgp,
     args: Args,
     op: ConfigOp,
 ) -> Option<()> {
-    bgp_redist_with(bgp, args, op, BgpRedistSource::Ospf, false, bgp_set_metric)
+    bgp_redist_metric(bgp, args, op, BgpRedistSource::Ospf)
 }
 pub(super) fn config_redistribute_ospf_multipath(
     bgp: &mut Bgp,

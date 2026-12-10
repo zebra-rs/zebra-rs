@@ -1527,10 +1527,18 @@ pub struct Bgp {
     /// Keyed by `(RibType, prefix)` so different source protocols
     /// advertising the same prefix stay distinct (each row carries
     /// its own policy / metric / multipath override at Loc-RIB
-    /// injection time). Consumed by the BGP origination path in a
-    /// follow-up.
+    /// injection time). Read again whenever a row changes
+    /// (`Bgp::redist_resync`).
     pub redist_v4: BTreeMap<(crate::rib::RibType, ipnet::Ipv4Net), crate::rib::RouteEntryV4>,
     pub redist_v6: BTreeMap<(crate::rib::RibType, ipnet::Ipv6Net), crate::rib::RouteEntryV6>,
+    /// The `redistribute` rows whose `metric` changed, or whose
+    /// `policy` was taken away, in the commit under way: their routes
+    /// are run again at `CommitEnd`, once the whole commit is in. Not at
+    /// once: a commit that deletes the whole row deletes its `policy`
+    /// too, and would otherwise originate, for a moment, every route the
+    /// policy kept out.
+    pub redist_resync_pending:
+        std::collections::BTreeSet<(bgp_packet::AfiSafi, super::config::BgpRedistSource)>,
 
     /// Global MinRouteAdvertisementInterval (MRAI) per RFC 4271
     /// §9.2.1.1, split by peer type. Source of truth for the per-Peer
@@ -1744,6 +1752,7 @@ impl Bgp {
             redistribute: BTreeMap::new(),
             redist_v4: BTreeMap::new(),
             redist_v6: BTreeMap::new(),
+            redist_resync_pending: Default::default(),
             adv_interval: super::timer::AdvInterval::default(),
         };
         bgp.callback_build();
@@ -2463,22 +2472,15 @@ impl Bgp {
         for prefix in networks {
             self.route_add_v6(prefix);
         }
-        let redist: Vec<(crate::rib::RibType, ipnet::Ipv6Net, u32)> = self
-            .redist_v6
-            .iter()
-            .filter_map(|((rtype, prefix), e)| {
-                let source = Self::redist_source(*rtype)?;
-                let uni = bgp_packet::AfiSafi::new(bgp_packet::Afi::Ip6, bgp_packet::Safi::Unicast);
-                if self.redistribute.contains_key(&(uni, source)) {
-                    let metric = self.redist_metric_override(uni, source).unwrap_or(e.metric);
-                    Some((*rtype, *prefix, metric))
-                } else {
-                    None
-                }
-            })
+        let uni = bgp_packet::AfiSafi::new(bgp_packet::Afi::Ip6, bgp_packet::Safi::Unicast);
+        let sources: Vec<crate::bgp::config::BgpRedistSource> = self
+            .redistribute
+            .keys()
+            .filter(|(afi_safi, _)| *afi_safi == uni)
+            .map(|(_, source)| *source)
             .collect();
-        for (rtype, prefix, metric) in redist {
-            self.route_redist_inject_v6(rtype, prefix, metric);
+        for source in sources {
+            self.redist_resync(uni, source);
         }
     }
 
@@ -3955,6 +3957,7 @@ impl Bgp {
                 // has had its `update-source <interface>` resolved by its
                 // own callback; this is for a path that did not.
                 super::config::update_source_resolve_all(self);
+                self.redist_commit_end();
             }
             ConfigOp::Completion => {
                 // `comps_dynamic` carries the dynamic handler name
@@ -7773,59 +7776,190 @@ impl Bgp {
     fn route_redist_add(&mut self, rtype: crate::rib::RibType, batch: crate::rib::RouteBatch) {
         use bgp_packet::{Afi, AfiSafi, Safi};
         let source = Self::redist_source(rtype);
+        // One RIB subscription (per AFI) can feed several configured
+        // families: each that has this (afi-safi, source) row originates
+        // the route through it.
+        let families = |afi: Afi, this: &Self| -> Vec<AfiSafi> {
+            let Some(source) = source else {
+                return Vec::new();
+            };
+            [Safi::Unicast, Safi::MplsLabel]
+                .into_iter()
+                .map(|safi| AfiSafi::new(afi, safi))
+                .filter(|afi_safi| this.redistribute.contains_key(&(*afi_safi, source)))
+                .collect()
+        };
         match batch {
             crate::rib::RouteBatch::V4(entries) => {
+                let families = families(Afi::Ip, self);
                 for e in entries {
-                    let prefix = e.prefix;
-                    let rib_metric = e.metric;
+                    let (prefix, cost) = (e.prefix, (e.metric, e.tag));
                     self.redist_v4.insert((rtype, prefix), e);
-                    let Some(source) = source else { continue };
-                    // One RIB subscription (per AFI) can feed several
-                    // configured families: inject into each that has this
-                    // (afi-safi, source) redistribute row. Per-row metric
-                    // override beats the RIB cost; else RIB cost → MED.
-                    let uni = AfiSafi::new(Afi::Ip, Safi::Unicast);
-                    if self.redistribute.contains_key(&(uni, source)) {
-                        let metric = self
-                            .redist_metric_override(uni, source)
-                            .unwrap_or(rib_metric);
-                        self.route_redist_inject(rtype, prefix, metric);
-                    }
-                    let lu = AfiSafi::new(Afi::Ip, Safi::MplsLabel);
-                    if self.redistribute.contains_key(&(lu, source)) {
-                        let metric = self
-                            .redist_metric_override(lu, source)
-                            .unwrap_or(rib_metric);
-                        self.route_redist_inject_labelv4(rtype, prefix, metric);
+                    for afi_safi in &families {
+                        self.redist_apply(*afi_safi, rtype, ipnet::IpNet::V4(prefix), cost);
                     }
                 }
             }
             crate::rib::RouteBatch::V6(entries) => {
+                // With `segment-routing srv6 ipv6-unicast` on,
+                // `route_redist_originate_v6` stamps the End.DT6
+                // Prefix-SID at origination.
+                let families = families(Afi::Ip6, self);
                 for e in entries {
-                    let prefix = e.prefix;
-                    let rib_metric = e.metric;
+                    let (prefix, cost) = (e.prefix, (e.metric, e.tag));
                     self.redist_v6.insert((rtype, prefix), e);
-                    let Some(source) = source else { continue };
-                    // Plain IPv6 unicast. With `segment-routing srv6
-                    // ipv6-unicast` on, `route_redist_inject_v6` stamps the
-                    // End.DT6 Prefix-SID at origination.
-                    let uni = AfiSafi::new(Afi::Ip6, Safi::Unicast);
-                    if self.redistribute.contains_key(&(uni, source)) {
-                        let metric = self
-                            .redist_metric_override(uni, source)
-                            .unwrap_or(rib_metric);
-                        self.route_redist_inject_v6(rtype, prefix, metric);
-                    }
-                    // IPv6 labeled-unicast.
-                    let lu = AfiSafi::new(Afi::Ip6, Safi::MplsLabel);
-                    if self.redistribute.contains_key(&(lu, source)) {
-                        let metric = self
-                            .redist_metric_override(lu, source)
-                            .unwrap_or(rib_metric);
-                        self.route_redist_inject_labelv6(rtype, prefix, metric);
+                    for afi_safi in &families {
+                        self.redist_apply(*afi_safi, rtype, ipnet::IpNet::V6(prefix), cost);
                     }
                 }
             }
+        }
+    }
+
+    /// What the `redistribute` row of `afi_safi` for the source of
+    /// `rtype` originates `prefix` with, the RIB's cost and tag of it
+    /// being `rib`: the attribute — the row's `metric`, else that cost,
+    /// as MED — and the weight, after the row's `policy`. `None` when
+    /// there is no row, when the policy denies the route, or when the
+    /// policy the row names has not resolved: a bound name that does not
+    /// resolve denies everything, as a neighbor's does.
+    ///
+    /// The policy's `match tag` reads the RIB's tag, and its `match
+    /// rpki` the state of the route as originated, from the router's own
+    /// AS (RFC 8481 section 4).
+    fn redist_origination(
+        &self,
+        afi_safi: bgp_packet::AfiSafi,
+        rtype: crate::rib::RibType,
+        prefix: ipnet::IpNet,
+        (rib_metric, rib_tag): (u32, u32),
+    ) -> Option<(bgp_packet::BgpAttr, u32)> {
+        const WEIGHT: u32 = 32768;
+        let row = self
+            .redistribute
+            .get(&(afi_safi, Self::redist_source(rtype)?))?;
+        let mut attr = bgp_packet::BgpAttr::new();
+        attr.med = Some(bgp_packet::Med::new(row.metric.unwrap_or(rib_metric)));
+        if row.policy.is_none() {
+            return Some((attr, WEIGHT));
+        }
+        let list = row.policy_list.as_ref()?;
+        let rpki = crate::rpki::Validity {
+            origin: self.shard.rpki.state(prefix, &attr),
+            ..Default::default()
+        };
+        let decision = super::route::policy_list_apply_net(
+            list,
+            prefix,
+            attr,
+            WEIGHT,
+            rib_tag,
+            rpki,
+            self.router_id,
+        )?;
+        Some((decision.attr, decision.weight))
+    }
+
+    /// Originate `prefix`, which `rtype` delivered with cost and tag
+    /// `rib`, in `afi_safi` as its `redistribute` row says
+    /// ([`Self::redist_origination`]), or withdraw it from the family
+    /// where the row does not let it in. A withdraw of a route not
+    /// originated changes nothing.
+    fn redist_apply(
+        &mut self,
+        afi_safi: bgp_packet::AfiSafi,
+        rtype: crate::rib::RibType,
+        prefix: ipnet::IpNet,
+        rib: (u32, u32),
+    ) {
+        use bgp_packet::{Afi, Safi};
+        let route = self.redist_origination(afi_safi, rtype, prefix, rib);
+        match (afi_safi.safi, prefix, route) {
+            (Safi::Unicast, ipnet::IpNet::V4(p), Some((attr, weight)))
+                if afi_safi.afi == Afi::Ip =>
+            {
+                self.route_redist_originate(rtype, p, attr, weight)
+            }
+            (Safi::Unicast, ipnet::IpNet::V4(p), None) if afi_safi.afi == Afi::Ip => {
+                self.route_redist_withdraw(rtype, p)
+            }
+            (Safi::Unicast, ipnet::IpNet::V6(p), Some((attr, weight)))
+                if afi_safi.afi == Afi::Ip6 =>
+            {
+                self.route_redist_originate_v6(rtype, p, attr, weight)
+            }
+            (Safi::Unicast, ipnet::IpNet::V6(p), None) if afi_safi.afi == Afi::Ip6 => {
+                self.route_redist_withdraw_v6(rtype, p)
+            }
+            (Safi::MplsLabel, ipnet::IpNet::V4(p), Some((attr, weight)))
+                if afi_safi.afi == Afi::Ip =>
+            {
+                self.route_redist_originate_labelv4(rtype, p, attr, weight)
+            }
+            (Safi::MplsLabel, ipnet::IpNet::V4(p), None) if afi_safi.afi == Afi::Ip => {
+                self.route_redist_withdraw_labelv4(rtype, p)
+            }
+            (Safi::MplsLabel, ipnet::IpNet::V6(p), Some((attr, weight)))
+                if afi_safi.afi == Afi::Ip6 =>
+            {
+                self.route_redist_originate_labelv6(rtype, p, attr, weight)
+            }
+            (Safi::MplsLabel, ipnet::IpNet::V6(p), None) if afi_safi.afi == Afi::Ip6 => {
+                self.route_redist_withdraw_labelv6(rtype, p)
+            }
+            _ => {}
+        }
+    }
+
+    /// `CommitEnd`: run the routes of the rows the commit changed
+    /// ([`Self::redist_resync_pending`]) again. A row the commit deleted
+    /// is gone by now, and its routes go with it.
+    pub(super) fn redist_commit_end(&mut self) {
+        for (afi_safi, source) in std::mem::take(&mut self.redist_resync_pending) {
+            self.redist_resync(afi_safi, source);
+        }
+    }
+
+    /// Run every route `source` has delivered through the `redistribute`
+    /// row of `afi_safi` again: after its policy, the binding of one, or
+    /// its metric changed.
+    pub(super) fn redist_resync(
+        &mut self,
+        afi_safi: bgp_packet::AfiSafi,
+        source: crate::bgp::config::BgpRedistSource,
+    ) {
+        self.redist_rerun(afi_safi, source, |_| true);
+    }
+
+    /// [`Self::redist_resync`] for the routes to a prefix `inside`
+    /// says yes to.
+    fn redist_rerun(
+        &mut self,
+        afi_safi: bgp_packet::AfiSafi,
+        source: crate::bgp::config::BgpRedistSource,
+        inside: impl Fn(&ipnet::IpNet) -> bool,
+    ) {
+        let of_source = |rtype: &crate::rib::RibType| Self::redist_source(*rtype) == Some(source);
+        let routes: Vec<(crate::rib::RibType, ipnet::IpNet, (u32, u32))> = match afi_safi.afi {
+            bgp_packet::Afi::Ip => self
+                .redist_v4
+                .iter()
+                .filter(|((rtype, _), _)| of_source(rtype))
+                .map(|((rtype, prefix), e)| (*rtype, ipnet::IpNet::V4(*prefix), (e.metric, e.tag)))
+                .collect(),
+            bgp_packet::Afi::Ip6 => self
+                .redist_v6
+                .iter()
+                .filter(|((rtype, _), _)| of_source(rtype))
+                .map(|((rtype, prefix), e)| (*rtype, ipnet::IpNet::V6(*prefix), (e.metric, e.tag)))
+                .collect(),
+            _ => return,
+        };
+        for (rtype, prefix, rib) in routes {
+            if !inside(&prefix) {
+                continue;
+            }
+            self.redist_apply(afi_safi, rtype, prefix, rib);
         }
     }
 
@@ -7870,18 +8004,6 @@ impl Bgp {
             crate::rib::RibType::Ospf => Some(BgpRedistSource::Ospf),
             _ => None,
         }
-    }
-
-    /// The static `metric` override for an `(afi-safi, source)`
-    /// redistribute row, or `None` (use the RIB cost as MED).
-    fn redist_metric_override(
-        &self,
-        afi_safi: bgp_packet::AfiSafi,
-        source: crate::bgp::config::BgpRedistSource,
-    ) -> Option<u32> {
-        self.redistribute
-            .get(&(afi_safi, source))
-            .and_then(|c| c.metric)
     }
 
     /// Replicate a peer's resolved **inbound** policy into the shard(s)
@@ -7973,6 +8095,25 @@ impl Bgp {
                 // peer lookup. The refresh step is a FIB resync, not
                 // a soft-reconfiguration: table-map never changes
                 // best-path or what peers are advertised.
+                // A `redistribute … policy`: `ident` names the row. The
+                // routes of the row are run through what came.
+                if policy_type == policy::PolicyType::Redistribute {
+                    let Some((afi_safi, source)) = super::config::redist_policy_ident_decode(ident)
+                    else {
+                        return;
+                    };
+                    let Some(row) = self.redistribute.get_mut(&(afi_safi, source)) else {
+                        return;
+                    };
+                    // An answer for a name the row is no longer bound to
+                    // (the `None` an unbinding brings) is not this row's.
+                    if row.policy.as_deref() != Some(name.as_str()) {
+                        return;
+                    }
+                    row.policy_list = policy_list;
+                    self.redist_resync(afi_safi, source);
+                    return;
+                }
                 if policy_type == policy::PolicyType::TableMap {
                     let Some(afi_safi) = super::config::table_map_ident_decode(ident) else {
                         return;
@@ -8685,6 +8826,11 @@ impl Bgp {
     /// VRF's task is told by the RPKI task itself and does the same for
     /// its own routes.
     pub(super) fn process_rpki_msg(&mut self, msg: crate::rpki::RpkiRx) {
+        let redist = match &msg {
+            crate::rpki::RpkiRx::Changed { v4, v6 } => Some((Some(v4.clone()), Some(v6.clone()))),
+            crate::rpki::RpkiRx::ChangedAll => Some((None, None)),
+            _ => None,
+        };
         let import_dispatcher = super::vrf::VrfImportDispatcher {
             rib_known_vrfs: &self.rib_known_vrfs,
             vrf_registry: &self.vrf_registry,
@@ -8710,6 +8856,35 @@ impl Bgp {
             as_sets_withdraw: self.as_sets_withdraw,
         };
         super::route::route_rpki_changed(&mut bgp_ref, &mut self.peers, self.shards.as_ref(), msg);
+        if let Some((v4, v6)) = redist {
+            self.redist_rpki_changed(v4.as_deref(), v6.as_deref());
+        }
+    }
+
+    /// VRPs changed: the `redistribute` rows whose policy has a `match
+    /// rpki` run their routes to a prefix inside one of `v4` / `v6` (all
+    /// for `None`) through it again, so that a route the policy kept out
+    /// for its state comes in when the state changes, and the other way
+    /// round. A row whose policy does not read the state is left alone.
+    /// ASPA does not come into it: a route of this router's own has no
+    /// AS_PATH to verify.
+    fn redist_rpki_changed(
+        &mut self,
+        v4: Option<&[ipnet::Ipv4Net]>,
+        v6: Option<&[ipnet::Ipv6Net]>,
+    ) {
+        let rows: Vec<(bgp_packet::AfiSafi, crate::bgp::config::BgpRedistSource)> = self
+            .redistribute
+            .iter()
+            .filter(|(_, row)| row.policy_list.as_ref().is_some_and(|l| l.uses_rpki()))
+            .map(|(key, _)| *key)
+            .collect();
+        for (afi_safi, source) in rows {
+            self.redist_rerun(afi_safi, source, |prefix| match prefix {
+                ipnet::IpNet::V4(p) => v4.is_none_or(|within| within.iter().any(|w| w.contains(p))),
+                ipnet::IpNet::V6(p) => v6.is_none_or(|within| within.iter().any(|w| w.contains(p))),
+            });
+        }
     }
 
     /// `maximum-prefix` at N>1: the last answer of a barrier round may end the

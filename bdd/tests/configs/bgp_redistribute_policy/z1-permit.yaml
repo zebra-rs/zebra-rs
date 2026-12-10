@@ -1,0 +1,69 @@
+# z1.yaml with REDIST changed: entry 10 is gone, so every route goes
+# out with MED 55, those of KEEP-OUT too.
+prefix-set:
+- name: KEEP-OUT
+  prefixes:
+  - prefix: 10.50.1.0/24
+  - prefix: 2001:db8:50:1::/64
+policy:
+- name: REDIST
+  entry:
+  - number: 20
+    action: permit
+    set:
+      med:
+        set: 55
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.50.1.0/24
+        nexthop:
+        - address: 192.168.0.254
+      - prefix: 10.50.2.0/24
+        nexthop:
+        - address: 192.168.0.254
+    ipv6:
+      route:
+      - prefix: 2001:db8:50:1::/64
+        nexthop:
+        - address: 2001:db8:60::254
+      - prefix: 2001:db8:50:2::/64
+        nexthop:
+        - address: 2001:db8:60::254
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    sharding:
+      rib-sharding: 4
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        static:
+          policy: REDIST
+          metric: 20
+    - name: ipv6
+      redistribute:
+        static:
+          policy: REDIST
+          metric: 20

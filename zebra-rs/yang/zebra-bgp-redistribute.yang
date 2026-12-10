@@ -56,9 +56,9 @@ module zebra-bgp-redistribute {
        - `multipath` (BGP-only) installs all RIB-resolved paths,
          not just the best one. Per-source.
 
-     Config plane only in the PR that introduces this module —
-     the BGP RIB-source and policy-evaluation hooks that consume
-     these entries land in a follow-up.";
+     A route the RIB delivers is originated in each family that has
+     a row for its source, through that row: `metric` is its MED,
+     `policy` decides whether it is originated and with what.";
 
   reference
     "Cisco IOS-XR UM YANG (`Cisco-IOS-XR-um-router-bgp-cfg.yang`),
@@ -72,16 +72,20 @@ module zebra-bgp-redistribute {
       ext:help "Route policy name for redistributed routes";
       type string;
       description
-        "Name of a top-level `policy`. Plain string (not a leafref)
-         so the redistribute config can be staged before the policy
-         is committed.";
+        "Name of a top-level `policy` every route of the row is run
+         through before it is originated: a route it denies is not
+         originated, a route it permits is originated with what its
+         set clauses made of it. A name no policy defines denies every
+         route. Plain string (not a leafref) so the redistribute config
+         can be staged before the policy is committed.";
     }
     leaf metric {
       ext:help "Static MED override for redistributed routes";
       type uint32;
       description
         "Static MED override for redistributed routes. When omitted,
-         MED follows the source RIB cost / protocol default.";
+         MED is the RIB's cost of the route. The policy of the row
+         sees this MED and may change it.";
     }
     leaf multipath {
       ext:help "Redistribute all resolved paths not just best";
