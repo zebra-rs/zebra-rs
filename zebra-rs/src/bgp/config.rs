@@ -3444,7 +3444,8 @@ fn config_evpn_bum_tunnel_type(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> O
 // BTreeMap<(AfiSafi, Source), BgpRedistribute> on the Bgp instance.
 // `Bgp::route_redist_add` originates what the RIB delivers through the
 // row of each family (`Bgp::redist_apply`): its `metric` and `policy`.
-// `multipath` is stored and not read.
+// The families of one AFI share the RIB subscription of a source
+// (`send_redist`).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BgpRedistSource {
@@ -3481,7 +3482,6 @@ pub struct BgpRedistribute {
     /// the row is then denied, as under a neighbor's unresolved policy.
     pub policy_list: Option<crate::policy::PolicyList>,
     pub metric: Option<u32>,
-    pub multipath: bool,
     /// Populated only when source == Isis. Empty set means "no filter".
     pub isis_levels: std::collections::BTreeSet<BgpRedistIsisLevel>,
     /// Populated only when source == Ospf. Empty set means "no filter".
@@ -3694,7 +3694,7 @@ fn bgp_redist_set_presence(
 /// `subtype_relevant = true` means the mutation may have changed the
 /// wire-level subtype set (only the `isis level` and `ospf match`
 /// callbacks today), triggering a RedistUpdate to RIB. Other modifier
-/// leaves (policy, metric, multipath) are consumer-side overrides
+/// leaves (policy, metric) are consumer-side overrides
 /// and don't need to flip the RIB filter.
 fn bgp_redist_with<F>(
     bgp: &mut Bgp,
@@ -3856,10 +3856,6 @@ fn bgp_redist_metric(
     bgp.redist_resync_pending.insert((afi_safi, src));
     Some(())
 }
-fn bgp_set_multipath(e: &mut BgpRedistribute, _a: &mut Args, op: ConfigOp) -> Option<()> {
-    e.multipath = op.is_set();
-    Some(())
-}
 fn bgp_set_isis_level(e: &mut BgpRedistribute, a: &mut Args, op: ConfigOp) -> Option<()> {
     let v = match a.string()?.as_str() {
         "level-1" => BgpRedistIsisLevel::L1,
@@ -3909,20 +3905,6 @@ pub(super) fn config_redistribute_connected_metric(
 ) -> Option<()> {
     bgp_redist_metric(bgp, args, op, BgpRedistSource::Connected)
 }
-pub(super) fn config_redistribute_connected_multipath(
-    bgp: &mut Bgp,
-    args: Args,
-    op: ConfigOp,
-) -> Option<()> {
-    bgp_redist_with(
-        bgp,
-        args,
-        op,
-        BgpRedistSource::Connected,
-        false,
-        bgp_set_multipath,
-    )
-}
 
 pub(super) fn config_redistribute_static(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
     bgp_redist_set_presence(bgp, args, op, BgpRedistSource::Static)
@@ -3941,20 +3923,6 @@ pub(super) fn config_redistribute_static_metric(
 ) -> Option<()> {
     bgp_redist_metric(bgp, args, op, BgpRedistSource::Static)
 }
-pub(super) fn config_redistribute_static_multipath(
-    bgp: &mut Bgp,
-    args: Args,
-    op: ConfigOp,
-) -> Option<()> {
-    bgp_redist_with(
-        bgp,
-        args,
-        op,
-        BgpRedistSource::Static,
-        false,
-        bgp_set_multipath,
-    )
-}
 
 pub(super) fn config_redistribute_isis(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
     bgp_redist_set_presence(bgp, args, op, BgpRedistSource::Isis)
@@ -3972,20 +3940,6 @@ pub(super) fn config_redistribute_isis_metric(
     op: ConfigOp,
 ) -> Option<()> {
     bgp_redist_metric(bgp, args, op, BgpRedistSource::Isis)
-}
-pub(super) fn config_redistribute_isis_multipath(
-    bgp: &mut Bgp,
-    args: Args,
-    op: ConfigOp,
-) -> Option<()> {
-    bgp_redist_with(
-        bgp,
-        args,
-        op,
-        BgpRedistSource::Isis,
-        false,
-        bgp_set_multipath,
-    )
 }
 // `level <N>` flips the wire-level subtype set (BGP-from-IS-IS level
 // filter); pass `subtype_relevant: true` so the callback emits a
@@ -4021,20 +3975,6 @@ pub(super) fn config_redistribute_ospf_metric(
     op: ConfigOp,
 ) -> Option<()> {
     bgp_redist_metric(bgp, args, op, BgpRedistSource::Ospf)
-}
-pub(super) fn config_redistribute_ospf_multipath(
-    bgp: &mut Bgp,
-    args: Args,
-    op: ConfigOp,
-) -> Option<()> {
-    bgp_redist_with(
-        bgp,
-        args,
-        op,
-        BgpRedistSource::Ospf,
-        false,
-        bgp_set_multipath,
-    )
 }
 // `match { type … }` flips the wire-level subtype set; set
 // `subtype_relevant: true` so the callback emits a `RedistUpdate`.
@@ -6771,10 +6711,6 @@ impl Bgp {
             config_redistribute_connected_metric,
         );
         self.callback_add(
-            "/router/bgp/afi-safi/redistribute/connected/multipath",
-            config_redistribute_connected_multipath,
-        );
-        self.callback_add(
             "/router/bgp/afi-safi/redistribute/static",
             config_redistribute_static,
         );
@@ -6787,10 +6723,6 @@ impl Bgp {
             config_redistribute_static_metric,
         );
         self.callback_add(
-            "/router/bgp/afi-safi/redistribute/static/multipath",
-            config_redistribute_static_multipath,
-        );
-        self.callback_add(
             "/router/bgp/afi-safi/redistribute/isis",
             config_redistribute_isis,
         );
@@ -6801,10 +6733,6 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/afi-safi/redistribute/isis/metric",
             config_redistribute_isis_metric,
-        );
-        self.callback_add(
-            "/router/bgp/afi-safi/redistribute/isis/multipath",
-            config_redistribute_isis_multipath,
         );
         self.callback_add(
             "/router/bgp/afi-safi/redistribute/isis/level",
@@ -6821,10 +6749,6 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/afi-safi/redistribute/ospf/metric",
             config_redistribute_ospf_metric,
-        );
-        self.callback_add(
-            "/router/bgp/afi-safi/redistribute/ospf/multipath",
-            config_redistribute_ospf_multipath,
         );
         self.callback_add(
             "/router/bgp/afi-safi/redistribute/ospf/match/type",

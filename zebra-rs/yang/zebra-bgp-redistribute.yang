@@ -36,7 +36,7 @@ module zebra-bgp-redistribute {
            redistribute {
              connected { policy HOGE; }
              static    { policy STATIC-OUT; metric 100; }
-             isis      { policy ISIS-LEAK; level level-2; multipath; }
+             isis      { policy ISIS-LEAK; level level-2; }
              ospf      { policy OSPF-LEAK; match { type external-1; type external-2; } }
            }
          }
@@ -53,8 +53,6 @@ module zebra-bgp-redistribute {
        - BGP-from-OSPF allows the full E1/E2/NSSA-1/NSSA-2 matrix
          in one entry (combinable, unlike OSPF-into-IS-IS); modeled
          as a leaf-list.
-       - `multipath` (BGP-only) installs all RIB-resolved paths,
-         not just the best one. Per-source.
 
      A route the RIB delivers is originated in each family that has
      a row for its source, through that row: `metric` is its MED,
@@ -89,13 +87,6 @@ module zebra-bgp-redistribute {
         "Static MED override for redistributed routes. When omitted,
          MED is the RIB's cost of the route. The policy of the row
          sees this MED and may change it.";
-    }
-    leaf multipath {
-      ext:help "Redistribute all resolved paths not just best";
-      type empty;
-      description
-        "Install all RIB-resolved paths from this source, not just
-         the best one. BGP-only knob (IOS-XR `redistribute … multipath`).";
     }
   }
 
