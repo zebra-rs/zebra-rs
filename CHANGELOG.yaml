@@ -11,6 +11,241 @@
 # Fields "distribution" and "urgency" are optional per-entry; if you omit them,
 # changelog-gen.sh defaults to distribution "unstable" and urgency "medium".
 
+- semver: 26.12.3
+  date: 2026-12-10T18:00:00+09:00
+  distribution: unstable
+  urgency: medium
+  packager: Kunihiro Ishiguro <kunihiro@zebra.rs>
+  changes:
+    - note: |
+        ### Upgrade notes
+        * `afi-safi <af> redistribute <source> policy <name>` is
+          applied. It was stored and never read, and every
+          redistributed route was originated. A configuration that
+          names a policy now originates only what the policy permits,
+          with what its set clauses make of it, and a name that does
+          not resolve denies every route of its row
+        * A refused `vtyctl clear` line ends with `command rejected:
+          <reason>` and status 1. It ended with status 0. A clear that
+          was taken is sent to the daemon once: it was sent twice, and
+          `clear rpki cache` reset the cache's session twice. The
+          daemon is unchanged, so an older `vtyctl` against this
+          release still sends both
+        * Every VRF device in zebra-rs's network namespace is its own.
+          One a start finds and the configuration names is used as it
+          is and removed at a stop. One the configuration does not
+          name is removed at the leftover sweep, 120 seconds after the
+          start. A VRF device made by hand, or by another program, in
+          that namespace goes the same way. With `--feature sonic` the
+          VRF devices are SONiC's: none is made, removed or swept
+        * The IPv4 table of every VRF ends in `unreachable default
+          metric 4278198272`. A destination the VRF has no route for
+          used to be looked up in the main table: a packet of the VRF
+          was forwarded by the global table, and a socket bound to the
+          VRF (a BGP neighbor, an RPKI cache) connected through it.
+          The IPv6 table has no such route yet
+        * `router bgp vrf <name>` without `vrf <name>` runs no session
+          and holds nothing: no export, no label, no SID. Its sessions
+          used to come up over the default table. Deleting a VRF
+          closes the sessions of its BGP instance
+        * SIGTERM stops the daemon as SIGINT does, taking back the VRF
+          devices, routes, bridge and VXLAN devices, labels and EVPN
+          entries it installed. It used to end the process at once,
+          and `systemctl stop`, whose `kill -INT` systemd follows with
+          SIGTERM, left them behind
+        * IS-IS over a GRE tunnel sends a bare PDU (protocol 0x00FE),
+          as other implementations do. A router of v26.12.2 or earlier
+          and one of this release form no adjacency over GRE: upgrade
+          both ends of a tunnel together. Other links are not affected
+        * IS-IS `min-lsp-arrival-time` is off unless it is configured.
+          A new version of an LSP that arrived within 100 ms of the
+          one before was dropped by default
+        * IS-IS `lsp-gen-interval secondary-wait` defaults to 200 ms,
+          IOS XR's value. At 5000 ms every change to the router's own
+          LSP after the first of a burst was five seconds late.
+          `secondary-wait 5000` keeps the old spacing
+        * `system cradle probe` says whether an external cradle engine
+          (`system cradle enabled` without `system ebpf`) is probed,
+          and it is off. Without it an engine that restarts is not
+          noticed, and zebra-rs is restarted after it. A VPP that may
+          restart under a running zebra-rs needs `probe true`
+    - note: |
+        ### BGP: RPKI origin validation and ASPA
+        * Received routes are validated against VRPs (RFC 6811), in
+          the default instance and in VRFs. The VRPs come from RTR
+          caches (RFC 6810, RFC 8210) under `rpki cache <name>`, and
+          from `rpki static <prefix>`. The state is a mark on the
+          route: nothing is dropped or preferred until a policy says
+          so with `match rpki valid|invalid|not-found` (RFC 8481)
+        * A cache can be reached through a VRF, from a
+          `source-address`, and under TCP-AO. It is not dialed from a
+          link-local address, and the caches of a deleted VRF see
+          their connections closed. `show rpki`, `show rpki cache` and
+          `clear rpki cache`
+        * RTR version 2 brings the ASPA records, and `rpki aspa
+          customer <AS> provider <AS>` configures them locally; `show
+          rpki aspa` lists them. The AS_PATH of a neighbor's routes is
+          verified against them, and `match aspa` acts on the outcome.
+          `show rpki cache` says why a session is below version 2
+        * The routes the router originates are validated too (RFC
+          8481), and an outbound `match rpki` reads the state of the
+          route as the neighbor gets it, after `local-as`,
+          `remove-private-as` or `as-override` change its origin AS
+          (RFC 8893)
+        * The validation state community (RFC 8097), shown as
+          `rpki-state:<state>`. By default it is dropped from an eBGP
+          neighbor, kept from an iBGP one and not sent to eBGP. A
+          neighbor's `rpki send-state-community` puts this router's
+          state in it; `rpki accept-state-community` takes a route's
+          state from it, for a router without VRPs of its own
+        * Labeled-unicast routes are validated as unicast routes are
+        * Book: an RPKI origin validation chapter
+    - note: |
+        ### BGP: Monitoring Protocol (BMP)
+        * `router bgp bmp target <name>` reports to a monitoring
+          station (RFC 7854): the neighbors' sessions, their
+          Adj-RIBs-In before and after policy (`adj-rib-in-pre`,
+          `adj-rib-in-post`), the Loc-RIB (`loc-rib`, RFC 9069), what
+          each neighbor is sent (`adj-rib-out-post`, RFC 8671), and
+          Statistics Reports every `stats-interval`
+        * Of IPv4 and IPv6 unicast, labeled unicast, VPN-IPv4 and
+          VPN-IPv6, EVPN, MUP, Flow Specification and BGP Link-State.
+          Route target membership and SR Policy are not reported
+        * A VRF can ask for the same: its neighbors' sessions and
+          RIBs, its own Loc-RIB and its Statistics Reports. All of it
+          is sent at every `sharding rib-sharding` count and with
+          either egress task model. `show bgp bmp` shows each target
+        * Found on the way: a reflected SMET route keeps its flags,
+          and a Link-State object the router originates has no empty
+          AS path segment
+        * Book: a BMP chapter
+    - note: |
+        ### BGP: sessions, prefixes and redistribution
+        * The redistribute policy is given the route as it would be
+          originated: the MED from `metric` or the RIB's cost, weight
+          32768, the RIB's tag for `match tag`. A changed policy, a
+          changed `metric` or a VRP change runs the routes of the row
+          again (see the upgrade notes)
+        * A prefix is the same prefix however its trailing bits are
+          padded (RFC 4271, 4760, 8955, 8956). A /25 sent with its
+          trailing bits set was a row of its own, and its withdrawal
+          with other padding removed nothing
+        * When both routers dial at once and the connection §6.8 keeps
+          stays silent, the session goes to the other connection after
+          ten seconds. It waited for the 240-second OpenSent hold
+          timer, and a silent first connection's expiry dropped both
+        * A bridge without a port is a loopback for a session's
+          interface, as a dummy device is: a session between such
+          loopbacks no longer had its BFD session moved onto the
+          bridge, where it went down for good
+        * A VRF neighbor without an MD5 key no longer warns `listener
+          MD5 set failed` at every sweep of the VRF's listener
+    - note: |
+        ### VRFs and the daemon's life
+        * Every VRF device is zebra-rs's own (see the upgrade notes).
+          A start reserves the tables of the ones it finds, so a VRF
+          named by a new configuration no longer fails with `Device or
+          resource busy` on the table a killed daemon left behind. A
+          table the kernel refuses is passed over
+        * The IPv4 table of a VRF ends in an unreachable default, put
+          in at the VRF's creation and taken out at its deletion and
+          at a stop
+        * A VRF's deletion is announced to the protocols before it is
+          carried out, and the interfaces of a commit are bound to
+          their VRFs when the commit ends. The connections of a
+          deleted VRF are closed while there is still a way out
+        * With `--feature sonic` the VRF devices are SONiC's. A `vrf
+          <name>` is the device of that name and waits for it; a VRF
+          device SONiC made is no longer removed after a restart of
+          the `bgp` container, which left `vrfmgrd` unable to make any
+          VRF
+        * SIGTERM shuts the daemon down in order, as SIGINT does
+        * A daemon that does not start says why in its log
+    - note: |
+        ### IS-IS: flooding and the LSP database
+        * An LSP marked for flooding is sent 33 ms later, not a second
+          later. The same version of an LSP is not sent on a circuit
+          twice within a second, so a stream of CSNPs cannot make the
+          router flood without end
+        * An LSP that reaches a LAN before the DIS election is done is
+          taken. An LSP is sent on a point-to-point link until it is
+          acknowledged. A PSNP asks for a newer LSP with the version
+          the router holds. A CSNP or PSNP is taken only from a
+          neighbour, and a CSNP only for its range
+        * An LSP that `min-lsp-arrival-time` ignores is not
+          acknowledged, stored or sent on, as OSPF's MinLSArrival does
+        * Purges: one is newer than the LSP whose sequence number it
+          has, its checksum is not checked, and one is sent with no
+          Remaining Lifetime. An LSP whose lifetime runs out is
+          purged, and an LSP with no lifetime left is not routed by
+        * The second LSP of a burst waits 200 ms (`lsp-gen-interval`),
+          and `min-lsp-arrival-time` is off by default (see the
+          upgrade notes)
+    - note: |
+        ### IS-IS: routes, levels and circuits
+        * A link is used only when both ends report it, in the base
+          topology, the IPv6 topology and each Flexible Algorithm. A
+          link that died on one side carried routes into it
+        * A prefix both levels reach has one route in the RIB, from
+          level 1 first. So does its Prefix-SID label, a Flex-Algo
+          prefix, and a retained Mirror SID backup for a locator at
+          both levels
+        * `distribute rib false` takes IS-IS's routes and labels out
+          of the RIB at once, and `true` puts back what IS-IS computes
+          now. The setting used to act only on the next change
+        * `show isis database detail`, `show isis route` and its JSON
+          show a prefix whose up/down bit says it came down from level
+          2
+        * A level given back by `is-type` originates again the
+          pseudonode LSPs of the LANs the router is the DIS of. A
+          level taken off a circuit ends its adjacencies there. An
+          interface IS-IS is taken off is left
+        * IS-IS runs over GRE and ip6gre tunnels as other routers do:
+          the PDU is sent bare, and an unconfigured tunnel is a
+          point-to-point circuit. A send the kernel refuses is logged,
+          and a link the kernel refuses to bring up is named
+        * BFD: a level-1-2 circuit has one session for its two
+          adjacencies, and a session is given back when its neighbour
+          is gone. Under `narrow` metrics `show isis summary` warns of
+          a link's affinity and TE metric, which have no TLV there
+        * Book: IS-IS over GRE, the two-way check, the route of a
+          prefix both levels reach, and `distribute rib`
+    - note: |
+        ### VPP data plane
+        * fd.io VPP can be zebra-rs's forwarding plane, programmed
+          through cradle by a VPP plugin (github.com/zebra-rs/vpp).
+          IPv4 and IPv6 routes, VRFs, SR-MPLS and SRv6 L3VPN, EVPN
+          over VXLAN, MPLS and SRv6, symmetric IRB, multihoming,
+          E-Tree, VPWS, TI-LFA, the SRv6 endpoints, GTP-U of a MUP UPF
+          and BFD Echo have run end to end, each under a BDD feature
+          tagged `@vpp`
+        * An external cradle engine is probed when `system cradle
+          probe` is set, and a restarted engine has its ports attached
+          and the FIB replayed into it. The tee to an engine has a
+          queue of its own and resyncs when the engine comes up, so a
+          zebra-rs restart keeps VPP's FIB
+        * BFD offload dials the engine at `system cradle
+          grpc-endpoint`, not only at `$ZEBRA_CRADLE_BFD_ENDPOINT`
+        * A BGP route is installed through the attached next hop, a
+          VXLAN device found before its configuration gets its VNI,
+          and the node SID label of a host prefix is given on any
+          interface
+        * Book: a VPP chapter (building, configuration, running).
+          Docs: the design and its open questions, and a blog post
+    - note: |
+        ### TI-LFA, vtyctl and the vty
+        * TI-LFA `compute-mode aggressive` runs no Q-space SPF for a
+          destination its post-convergence tree does not reach, so
+          `q=` in `show isis spf`, `show ospf` and `show ospfv3` can
+          be below `targets`. The P-space filters run on the worker
+          pool in `conservative`, `aggressive` and `sharding`. Repairs
+          are unchanged. Docs: a timeline chart of each mode
+        * `vtyctl mcp --fleet` survives a rebuild or an upgrade of its
+          binary. Every call failed with `exec of ".../vtyctl
+          (deleted)" failed` until the server was restarted
+        * A `show` reply too large for one gRPC message is sent in
+          pieces
+
 - semver: 26.12.2
   date: 2026-12-06T18:00:00+09:00
   distribution: unstable
