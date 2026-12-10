@@ -5,6 +5,9 @@
 //! row out; a change of the policy, of its binding or of the metric runs
 //! the routes of the row again.
 //!
+//! The families of an AFI share one RIB feed per source; each takes
+//! from it what its own row admits.
+//!
 //! On the lab of `bgp/rpki_tests.rs`, at one shard and with a pool, and
 //! through the configuration callbacks.
 
@@ -704,4 +707,287 @@ async fn a_change_of_vrps_runs_again_only_the_routes_it_covers() {
         assert_eq!(lab.own_state("10.50.2.0/24", STATIC), Some(Valid), "N={n}");
         assert!(lab.queued() <= 1, "N={n}");
     }
+}
+
+// The RIB feed the families of an AFI share: one subscription per AFI
+// and source, carrying the union of the rows' filters, each family
+// keeping out what its own row does not admit.
+
+/// What BGP asked of the RIB for redistribution: `(kind, afi, rtype,
+/// subtypes)`, the kind `add`, `update` or `del`.
+type Asked = (
+    &'static str,
+    crate::rib::RedistAfi,
+    RibType,
+    Vec<RibSubType>,
+);
+
+/// The path-id a redistributed IS-IS route is stored under.
+const ISIS: u32 = 4;
+
+impl Lab {
+    /// The redistribution messages sent to the RIB since the last call.
+    fn asked(&mut self) -> Vec<Asked> {
+        let mut out = Vec::new();
+        while let Ok(m) = self.rib.try_recv() {
+            match m.msg {
+                crate::rib::Message::RedistAdd {
+                    afi,
+                    rtype,
+                    subtypes,
+                    ..
+                } => out.push(("add", afi, rtype, subtypes.into_iter().collect())),
+                crate::rib::Message::RedistUpdate {
+                    afi,
+                    rtype,
+                    subtypes,
+                    ..
+                } => out.push(("update", afi, rtype, subtypes.into_iter().collect())),
+                crate::rib::Message::RedistDel { afi, rtype, .. } => {
+                    out.push(("del", afi, rtype, Vec::new()))
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// `afi-safi <fam> redistribute isis`, and its `no`.
+    fn redist_isis(&mut self, fam: AfiSafi, op: ConfigOp) {
+        crate::bgp::config::config_redistribute_isis(&mut self.bgp, words(&[family(fam)]), op)
+            .unwrap();
+    }
+
+    /// `afi-safi <fam> redistribute isis level <level>`, and its `no`.
+    fn isis_level(&mut self, fam: AfiSafi, level: &str, op: ConfigOp) {
+        crate::bgp::config::config_redistribute_isis_level(
+            &mut self.bgp,
+            words(&[family(fam), level]),
+            op,
+        )
+        .unwrap();
+    }
+
+    /// The RIB delivers `rtype` routes `(prefix, subtype)`.
+    async fn deliver_rib(&mut self, rtype: RibType, routes: &[(&str, RibSubType)]) {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for (prefix, subtype) in routes {
+            match prefix.parse::<IpNet>().unwrap() {
+                IpNet::V4(prefix) => v4.push(RouteEntryV4 {
+                    prefix,
+                    nexthop: Ipv4Addr::new(10, 0, 0, 1),
+                    subtype: subtype.clone(),
+                    metric: COST,
+                    tag: 0,
+                    ifindex: 5,
+                }),
+                IpNet::V6(prefix) => v6.push(RouteEntryV6 {
+                    prefix,
+                    nexthop: "2001:db8:ffff::1".parse().unwrap(),
+                    subtype: subtype.clone(),
+                    metric: COST,
+                    tag: 0,
+                    ifindex: 5,
+                }),
+            }
+        }
+        if !v4.is_empty() {
+            self.bgp.route_redist_add(rtype, RouteBatch::V4(v4));
+        }
+        if !v6.is_empty() {
+            self.bgp.route_redist_add(rtype, RouteBatch::V6(v6));
+        }
+        self.settle().await;
+    }
+
+    /// Whether `prefix` is originated in `fam` under path-id `id`.
+    fn has(&self, fam: AfiSafi, prefix: &str, id: u32) -> bool {
+        let rows = match (fam.safi, prefix.parse::<IpNet>().unwrap()) {
+            (Safi::Unicast, IpNet::V4(p)) => self.bgp.shard.v4.0.get(&p),
+            (Safi::Unicast, IpNet::V6(p)) => self.bgp.shard.v6.0.get(&p),
+            (Safi::MplsLabel, IpNet::V4(p)) => self.bgp.shard.v4lu.0.get(&p),
+            (Safi::MplsLabel, IpNet::V6(p)) => self.bgp.shard.v6lu.0.get(&p),
+            _ => unreachable!(),
+        };
+        rows.is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row.ident == ORIGINATED_PEER && row.remote_id == id)
+        })
+    }
+}
+
+use crate::rib::RedistAfi;
+
+/// Unicast and labeled unicast of an AFI share one RIB subscription:
+/// the first row asks for it, the second changes nothing the RIB has to
+/// know of, and only the last row's going ends it. The family whose row
+/// goes withdraws its routes; the other keeps them.
+#[tokio::test]
+async fn one_family_going_leaves_the_others_routes() {
+    for n in SHARDS {
+        let mut lab = Lab::with_addresses(n);
+        lab.asked();
+        for (uni, lu, afi) in [(V4U, V4L, RedistAfi::Ipv4), (V6U, V6L, RedistAfi::Ipv6)] {
+            lab.redist_static(uni, ConfigOp::Set);
+            assert_eq!(
+                lab.asked(),
+                [("add", afi, RibType::Static, vec![])],
+                "N={n}"
+            );
+            lab.redist_static(lu, ConfigOp::Set);
+            assert_eq!(
+                lab.asked(),
+                [("update", afi, RibType::Static, vec![])],
+                "N={n}"
+            );
+        }
+        lab.commit().await;
+        lab.deliver_static(&ROUTES).await;
+        for (prefix, _) in ROUTES {
+            let (uni, lu) = if prefix.contains(':') {
+                (V6U, V6L)
+            } else {
+                (V4U, V4L)
+            };
+            assert!(lab.has(uni, prefix, STATIC), "{prefix} at N={n}");
+            assert!(lab.has(lu, prefix, STATIC), "{prefix} at N={n}");
+        }
+        for (uni, afi) in [(V4U, RedistAfi::Ipv4), (V6U, RedistAfi::Ipv6)] {
+            lab.redist_static(uni, ConfigOp::Delete);
+            assert_eq!(
+                lab.asked(),
+                [("update", afi, RibType::Static, vec![])],
+                "N={n}"
+            );
+        }
+        lab.commit().await;
+        for (prefix, _) in ROUTES {
+            let (uni, lu) = if prefix.contains(':') {
+                (V6U, V6L)
+            } else {
+                (V4U, V4L)
+            };
+            assert!(!lab.has(uni, prefix, STATIC), "{prefix} at N={n}");
+            assert!(lab.has(lu, prefix, STATIC), "{prefix} at N={n}");
+        }
+        // A row that comes back takes the routes the other has delivered.
+        lab.redist_static(V4U, ConfigOp::Set);
+        lab.commit().await;
+        assert!(lab.has(V4U, "10.50.2.0/24", STATIC), "N={n}");
+        lab.asked();
+        for (uni, lu, afi) in [(V4U, V4L, RedistAfi::Ipv4), (V6U, V6L, RedistAfi::Ipv6)] {
+            lab.redist_static(uni, ConfigOp::Delete);
+            lab.redist_static(lu, ConfigOp::Delete);
+            let asked = lab.asked();
+            assert_eq!(
+                asked.last(),
+                Some(&("del", afi, RibType::Static, vec![])),
+                "N={n}"
+            );
+            assert_eq!(asked.iter().filter(|a| a.0 == "del").count(), 1, "N={n}");
+        }
+        // Nothing left: a delete of what is not there asks nothing.
+        lab.redist_static(V4U, ConfigOp::Delete);
+        assert!(lab.asked().is_empty(), "N={n}");
+    }
+}
+
+/// The subscription carries the union of the rows' IS-IS levels, every
+/// level when one row has none; each family originates only the levels
+/// its own row admits, and a changed level runs its routes again.
+#[tokio::test]
+async fn each_family_admits_its_own_levels() {
+    use RibSubType::{IsisLevel1, IsisLevel2};
+    for n in SHARDS {
+        let mut lab = Lab::with_addresses(n);
+        lab.asked();
+        lab.redist_isis(V4U, ConfigOp::Set);
+        lab.isis_level(V4U, "level-1", ConfigOp::Set);
+        lab.redist_isis(V4L, ConfigOp::Set);
+        lab.isis_level(V4L, "level-2", ConfigOp::Set);
+        let asked = lab.asked();
+        assert_eq!(asked[0].0, "add", "N={n}");
+        assert_eq!(
+            asked.last(),
+            Some(&(
+                "update",
+                RedistAfi::Ipv4,
+                RibType::Isis,
+                // `level-1` is level-1 and intra-area routes.
+                vec![IsisLevel1, IsisLevel2, RibSubType::IsisIntraArea]
+            )),
+            "N={n}"
+        );
+        lab.commit().await;
+        lab.deliver_rib(
+            RibType::Isis,
+            &[("10.70.1.0/24", IsisLevel1), ("10.70.2.0/24", IsisLevel2)],
+        )
+        .await;
+        assert!(lab.has(V4U, "10.70.1.0/24", ISIS), "N={n}");
+        assert!(!lab.has(V4U, "10.70.2.0/24", ISIS), "N={n}");
+        assert!(!lab.has(V4L, "10.70.1.0/24", ISIS), "N={n}");
+        assert!(lab.has(V4L, "10.70.2.0/24", ISIS), "N={n}");
+
+        // ipv4 moves to level 2: the union does not change, and the
+        // family's routes are run again.
+        lab.isis_level(V4U, "level-2", ConfigOp::Set);
+        lab.isis_level(V4U, "level-1", ConfigOp::Delete);
+        lab.commit().await;
+        assert!(!lab.has(V4U, "10.70.1.0/24", ISIS), "N={n}");
+        assert!(lab.has(V4U, "10.70.2.0/24", ISIS), "N={n}");
+        assert_eq!(
+            lab.asked().last(),
+            Some(&("update", RedistAfi::Ipv4, RibType::Isis, vec![IsisLevel2])),
+            "N={n}"
+        );
+
+        // A row with no level asks for every level.
+        lab.isis_level(V4U, "level-2", ConfigOp::Delete);
+        assert_eq!(
+            lab.asked().last(),
+            Some(&("update", RedistAfi::Ipv4, RibType::Isis, vec![])),
+            "N={n}"
+        );
+    }
+}
+
+/// A leaf applied before its container makes the row; the container then
+/// asks for the subscription with a `RedistAdd`, which the RIB honours
+/// for a wildcard filter (a `RedistUpdate` to the empty set it would
+/// take for no change). A leaf deleted after its container does not
+/// bring the row back.
+#[tokio::test]
+async fn the_order_of_a_row_and_its_leaves_does_not_matter() {
+    let mut lab = Lab::with_addresses(1);
+    lab.asked();
+    lab.static_metric(V4U, 20, ConfigOp::Set);
+    lab.redist_static(V4U, ConfigOp::Set);
+    assert_eq!(
+        lab.asked(),
+        [("add", RedistAfi::Ipv4, RibType::Static, vec![])]
+    );
+
+    lab.redist_isis(V4U, ConfigOp::Set);
+    lab.isis_level(V4U, "level-2", ConfigOp::Set);
+    lab.asked();
+    lab.redist_isis(V4U, ConfigOp::Delete);
+    lab.isis_level(V4U, "level-2", ConfigOp::Delete);
+    lab.static_metric(V4U, 20, ConfigOp::Delete);
+    lab.static_policy(V4U, "P", ConfigOp::Delete);
+    assert_eq!(
+        lab.asked(),
+        [("del", RedistAfi::Ipv4, RibType::Isis, vec![])]
+    );
+    assert!(
+        !lab.bgp
+            .redistribute
+            .contains_key(&(V4U, BgpRedistSource::Isis))
+    );
+
+    // A row a leaf made, never asked for, goes without a `RedistDel`.
+    lab.static_metric(V6U, 20, ConfigOp::Set);
+    lab.redist_static(V6U, ConfigOp::Delete);
+    assert!(lab.asked().is_empty());
 }

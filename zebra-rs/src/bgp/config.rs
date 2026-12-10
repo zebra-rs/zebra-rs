@@ -3592,26 +3592,69 @@ fn wire_subtypes(
     out
 }
 
-/// Send the RIB the appropriate Redist message for the current state
-/// of `(afi_safi, src)`. Mirrors the IS-IS helper of the same name.
-fn send_redist(bgp: &Bgp, afi_safi: &bgp_packet::AfiSafi, src: BgpRedistSource, first_time: bool) {
-    let afi = wire_afi(afi_safi);
+/// Whether the `redistribute` row of `src` admits a route of
+/// `subtype`: its IS-IS levels or OSPF route types, every route for a
+/// row without them.
+pub(super) fn redist_admits(
+    src: BgpRedistSource,
+    row: &BgpRedistribute,
+    subtype: &crate::rib::RibSubType,
+) -> bool {
+    crate::rib::redist::subtype_matches(&wire_subtypes(src, row), subtype)
+}
+
+/// Bring the RIB subscription for `afi` and `src` in step with the rows.
+/// What has been asked of the RIB is kept in `Bgp::redist_subscribed`:
+/// the first row asks with `RedistAdd`, whatever made the row — its
+/// container, or a leaf of it applied first.
+///
+/// The RIB knows one subscription per AFI and source, and the families
+/// of the AFI share it: unicast and labeled unicast. It carries the union
+/// of their rows' filters — every subtype if one row has no filter — and
+/// goes only with the last row. Each family keeps out, at origination,
+/// what its own row's filter does not admit (`Bgp::redist_origination`).
+fn send_redist(bgp: &mut Bgp, afi: Afi, src: BgpRedistSource) {
+    let subscribed = bgp.redist_subscribed.contains(&(afi, src));
+    let rows: Vec<&BgpRedistribute> = REDIST_FAMILIES
+        .iter()
+        .filter(|fam| fam.afi == afi)
+        .filter_map(|fam| bgp.redistribute.get(&(*fam, src)))
+        .collect();
+    let wire = wire_afi(&AfiSafi::new(afi, Safi::Unicast));
     let rtype = wire_rtype(src);
     let proto = "bgp".to_string();
-    let msg = match bgp.redistribute.get(&(*afi_safi, src)) {
-        None => crate::rib::Message::RedistDel { proto, afi, rtype },
-        Some(entry) if first_time => crate::rib::Message::RedistAdd {
+    let msg = if rows.is_empty() {
+        if !bgp.redist_subscribed.remove(&(afi, src)) {
+            return;
+        }
+        crate::rib::Message::RedistDel {
             proto,
-            afi,
+            afi: wire,
             rtype,
-            subtypes: wire_subtypes(src, entry),
-        },
-        Some(entry) => crate::rib::Message::RedistUpdate {
-            proto,
-            afi,
-            rtype,
-            subtypes: wire_subtypes(src, entry),
-        },
+        }
+    } else {
+        let filters: Vec<_> = rows.iter().map(|row| wire_subtypes(src, row)).collect();
+        let subtypes = if filters.iter().any(|f| f.is_empty()) {
+            Default::default()
+        } else {
+            filters.into_iter().flatten().collect()
+        };
+        bgp.redist_subscribed.insert((afi, src));
+        if subscribed {
+            crate::rib::Message::RedistUpdate {
+                proto,
+                afi: wire,
+                rtype,
+                subtypes,
+            }
+        } else {
+            crate::rib::Message::RedistAdd {
+                proto,
+                afi: wire,
+                rtype,
+                subtypes,
+            }
+        }
     };
     let _ = bgp.ctx.rib.send(msg);
 }
@@ -3626,12 +3669,9 @@ fn bgp_redist_set_presence(
     if !redist_afi_valid(&afi_safi) {
         return None;
     }
-    let first_time = !bgp.redistribute.contains_key(&(afi_safi, src));
     if op.is_set() {
         bgp.redistribute.entry((afi_safi, src)).or_default();
     } else if let Some(row) = bgp.redistribute.remove(&(afi_safi, src)) {
-        // The RIB answers the `RedistDel` with the routes to withdraw;
-        // the policy watch goes now.
         policy_attach_msgs(
             &bgp.policy_tx,
             redist_policy_ident(afi_safi, src)?,
@@ -3639,8 +3679,15 @@ fn bgp_redist_set_presence(
             row.policy,
             None,
         );
+    } else {
+        return Some(());
     }
-    send_redist(bgp, &afi_safi, src, first_time && op.is_set());
+    // The routes the other family of the AFI has the RIB deliver are this
+    // family's too: a row that comes takes them, a row that goes gives
+    // them back — no RIB replay or withdrawal comes for a subscription
+    // that stays.
+    bgp.redist_resync_pending.insert((afi_safi, src));
+    send_redist(bgp, afi_safi.afi, src);
     Some(())
 }
 
@@ -3664,10 +3711,22 @@ where
     if !redist_afi_valid(&afi_safi) {
         return None;
     }
-    let entry = bgp.redistribute.entry((afi_safi, src)).or_default();
+    let entry = if op.is_set() {
+        bgp.redistribute.entry((afi_safi, src)).or_default()
+    } else {
+        // The row went with its container; a leaf deleted after it must
+        // not bring it back.
+        let Some(entry) = bgp.redistribute.get_mut(&(afi_safi, src)) else {
+            return Some(());
+        };
+        entry
+    };
     f(entry, &mut args, op)?;
     if subtype_relevant {
-        send_redist(bgp, &afi_safi, src, /* first_time = */ false);
+        // The family's own filter changed: its routes are run again,
+        // whatever the union of the filters does.
+        bgp.redist_resync_pending.insert((afi_safi, src));
+        send_redist(bgp, afi_safi.afi, src);
     }
     Some(())
 }

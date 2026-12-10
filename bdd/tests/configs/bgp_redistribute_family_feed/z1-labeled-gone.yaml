@@ -1,0 +1,48 @@
+# z1.yaml without `redistribute static` in label-v4 and label-v6: the
+# unicast families keep theirs.
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.50.1.0/24
+        nexthop:
+        - address: 192.168.0.254
+    ipv6:
+      route:
+      - prefix: 2001:db8:50:1::/64
+        nexthop:
+        - address: 2001:db8:60::254
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: label-v4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 2001:db8:60::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      - name: label-v6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        static: {}
+    - name: ipv6
+      redistribute:
+        static: {}

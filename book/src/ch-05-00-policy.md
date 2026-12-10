@@ -101,6 +101,12 @@ are `connected`, `static`, `isis` and `ospf`. Each family has its own
 binding: one static route can be originated in IPv4 unicast with one
 policy and in labeled unicast with another.
 
+The rows of the families of one AFI are independent of each other.
+`ipv4` and `label-v4` (or `ipv6` and `label-v6`) can each redistribute a
+source with their own `level` (IS-IS) or `match type` (OSPF). Taking
+one row away withdraws that family's routes and leaves the other
+family's as they are.
+
 The route is run through the policy before BGP originates it:
 
 - The policy is given the route as BGP would originate it. Its MED is
