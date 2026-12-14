@@ -1,10 +1,12 @@
 # IS-IS — follow-ups not fixed
 
-Status as of 2026-12-09 (main `ba07f83f`). This file collects what the
-IS-IS work of #2765 to #2857 left open, and a few older items (2.1): choices made in merged PRs that
-the maintainer has not confirmed, defects found along the way and **not
-fixed**, open design questions, and what still owes a CHANGELOG entry. A
-few daemon defects found during the same work are at the end.
+Status as of 2026-12-13 (main `aef3afbf`). This file collects what the
+IS-IS work of #2765 to #2857 left open, and a few older items (2.1):
+choices made in merged PRs that the maintainer has not confirmed,
+defects found along the way and **not fixed**, and open design
+questions. A few daemon defects found during the same work are in
+section 4. No IS-IS or daemon code has changed since 2026-12-09
+(`ba07f83f`): every item of sections 1 to 5 is still open.
 
 Each defect says how it was found: *seen* (in a run), *measured* (a run
 with numbers), or *read* (in the code, not reproduced). Where it helps,
@@ -267,19 +269,14 @@ Found during the IS-IS work (#2796, #2813):
   on a range of sequence numbers would keep the check, at about 15 s a
   run.
 
-## 6. CHANGELOG and upgrade notes owed
+## 6. CHANGELOG and upgrade notes
 
-CHANGELOG entries are written at the release cut. Owed from #2765 on:
+Done at the v26.12.3 cut (2026-12-10): its entry covers the IS-IS work
+of #2765 to #2857 and the daemon start log of #2796, and its upgrade
+notes cover IS-IS over GRE (#2770), `min-lsp-arrival-time` off by
+default (#2781, #2788) and `lsp-gen-interval secondary-wait` (#2852).
+Left:
 
-- IS-IS: #2767, #2770, #2774, #2777, #2780, #2781, #2783, #2785, #2786,
-  #2788, #2789, #2796, #2806, #2813, #2818, #2852; and #2832 with its
-  follow-ups #2834, #2837, #2841, #2843, #2844, #2846, #2857.
-- Daemon: #2796. RIB: #2813.
-- Upgrade notes:
-  - #2770: IS-IS over GRE peers differently.
-  - #2781 and #2788: flooding timing.
-  - #2852: `lsp-gen-interval secondary-wait` defaults to 200 ms; set
-    `secondary-wait 5000` to keep the old spacing.
 - #2777's PR description still blames the harness's one-second start
   sleep for a failure whose cause was a stop-then-start race on the vty
   address.
