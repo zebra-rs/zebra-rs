@@ -221,12 +221,15 @@ the same day; not individually confirmed:
    live.
 5. *(PR 3)* Gates ask the process-global subscription table, not a
    per-peer overlay (§2.3): nothing to push, nothing to keep in step.
-6. *(PR 3)* Opening a gate needs no more than watching does: a
-   view-role session can trace `packet update` on every neighbor, which
-   costs the daemon the formatting of each event while it runs (the
-   monitor drops what it cannot send; the formatting is done first).
-   Bounded by the subscription limits (4 per user, 16 in all). The
-   user's call, as 2.
+6. *(PR 3)* Opening a gate takes the admin role (`enforce_admin`, as
+   `Apply` and `Clear`), as turning the trace on in the configuration
+   does; watching takes none (2). Without it a view-role session could
+   trace `packet update` on every neighbor, which costs the daemon the
+   formatting of each event while it runs. Raised by the automated
+   security review of PR 3. No session (TCP): refused. The vty's
+   `monitor bgp …` gets the helper's role refusal (exit 4) and asks for
+   `enable` and runs again, as `configure` does. Each opened gate is
+   logged with the uid.
 7. *(PR 3)* A monitor-opened event reaches every monitor whose filter
    matches it, not only the one that opened the gate: a line is made
    once, at the call site, for every subscriber.

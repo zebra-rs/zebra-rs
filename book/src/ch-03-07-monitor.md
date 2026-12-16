@@ -120,6 +120,17 @@ monitors on the same trace keep it on until both have ended.
 A trace the configuration turns on is logged as before, and shown to the
 monitors as before.
 
+Turning a trace on takes the admin role, as it does in the
+configuration: in the vty, `monitor bgp …` asks for `enable` first, as
+`configure` does; `vtyctl monitor --trace` is refused without it
+(`% admin role required; run 'enable' first`), and over TCP. Root has
+it. Watching takes no role. The log records each trace a monitor turns
+on, and whose:
+
+```
+INFO monitor opened a trace uid=1000 proto="bgp" category="fsm" peer="10.0.0.5"
+```
+
 Only the BGP neighbor traces can be turned on this way; IS-IS, OSPF and
 the RIB/FIB come later. `--trace` with anything else is refused.
 

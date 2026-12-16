@@ -3,12 +3,15 @@
 //! from the monitor layer of the subscriber (`rib/monitor.rs`).
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
+use super::serve::enforce_admin;
+use super::session::SessionTable;
 use super::vty::monitor_server::Monitor;
 use super::vty::{MonitorEvent, MonitorRequest};
 use crate::rib::monitor::{self, MonitorHandle, MonitorLine, MonitorSpec};
@@ -18,8 +21,12 @@ use crate::rib::monitor::{self, MonitorHandle, MonitorLine, MonitorSpec};
 /// the count would otherwise never come.
 const DROPPED_REPORT: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Default)]
-pub(super) struct MonitorService;
+/// Watching needs no role, as `Show` needs none; opening a trace gate
+/// (`trace`) needs the admin role, as turning the trace on in the
+/// configuration does.
+pub(super) struct MonitorService {
+    pub sessions: Arc<SessionTable>,
+}
 
 fn field(s: &str) -> Option<String> {
     let s = s.trim();
@@ -120,11 +127,6 @@ impl Monitor for MonitorService {
         &self,
         request: Request<MonitorRequest>,
     ) -> Result<Response<Self::MonitorStream>, Status> {
-        if !monitor::installed() {
-            return Err(Status::unavailable(
-                "this daemon's logging has no monitor (TOKIO_CONSOLE)",
-            ));
-        }
         // Counted per uid: the peer's credentials on the Unix socket,
         // none over TCP.
         let owner = request
@@ -133,6 +135,22 @@ impl Monitor for MonitorService {
             .and_then(|info| info.peer_cred)
             .map(|cred| cred.uid());
         let spec = spec(request.get_ref())?;
+        if spec.trace {
+            // No session over TCP: refused.
+            enforce_admin(&self.sessions, &request)?;
+            tracing::info!(
+                uid = owner,
+                proto = spec.proto.as_deref().unwrap_or_default(),
+                category = spec.category.as_deref().unwrap_or("all"),
+                peer = spec.peer.as_deref().unwrap_or("all"),
+                "monitor opened a trace"
+            );
+        }
+        if !monitor::installed() {
+            return Err(Status::unavailable(
+                "this daemon's logging has no monitor (TOKIO_CONSOLE)",
+            ));
+        }
         let (handle, lines) = monitor::subscribe(spec, owner)
             .map_err(|refused| Status::resource_exhausted(refused.to_string()))?;
         let (tx, rx) = mpsc::channel(16);
@@ -296,6 +314,53 @@ mod tests {
             let err = spec(&request).unwrap_err();
             assert_eq!(err.code(), tonic::Code::InvalidArgument, "{request:?}");
         }
+    }
+
+    /// Opening a trace gate is turning a trace on: the admin role, as in
+    /// the configuration. Watching needs none.
+    #[tokio::test]
+    async fn a_trace_needs_the_admin_role() {
+        use super::super::session::SessionContext;
+        let sessions = SessionTable::new();
+        let service = MonitorService {
+            sessions: sessions.clone(),
+        };
+        let trace = MonitorRequest {
+            proto: "bgp".into(),
+            category: "fsm".into(),
+            trace: true,
+            ..Default::default()
+        };
+        let ask = |request: MonitorRequest, key: Option<(u32, u32)>| {
+            let mut request = Request::new(request);
+            if let Some(key) = key {
+                request.extensions_mut().insert(SessionContext { key });
+            }
+            request
+        };
+        let code = |r: Result<Response<_>, Status>| r.err().map(|e| e.code());
+
+        // No session (TCP): refused.
+        let got = service.monitor(ask(trace.clone(), None)).await;
+        assert_eq!(code(got), Some(tonic::Code::Unauthenticated));
+        // A view session: refused.
+        sessions.insert_for_test((1000, 999), std::time::Instant::now());
+        let got = service.monitor(ask(trace.clone(), Some((1000, 999)))).await;
+        assert_eq!(code(got), Some(tonic::Code::PermissionDenied));
+        // The same session watching: past the role check (this test's
+        // process has no monitor layer, so it ends there).
+        let got = service
+            .monitor(ask(MonitorRequest::default(), Some((1000, 999))))
+            .await;
+        assert_eq!(code(got), Some(tonic::Code::Unavailable));
+        // After `enable`: past the role check.
+        sessions.promote_to_admin(
+            &(1000, 999),
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+        );
+        let got = service.monitor(ask(trace, Some((1000, 999)))).await;
+        assert_eq!(code(got), Some(tonic::Code::Unavailable));
     }
 
     /// The client going ends the subscription, with no event to notice

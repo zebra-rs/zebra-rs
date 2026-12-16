@@ -985,9 +985,12 @@ pub fn serve(cli: Cli, addr: VtyAddr) -> anyhow::Result<()> {
                 show_service,
                 interceptor.clone(),
             ))
-            // Read-only as `Show` is: no role, the same interceptor.
+            // Read-only as `Show` is: no role, the same interceptor;
+            // a monitor that opens a trace gate needs the admin role.
             .add_service(MonitorServer::with_interceptor(
-                super::monitor::MonitorService,
+                super::monitor::MonitorService {
+                    sessions: sessions.clone(),
+                },
                 interceptor.clone(),
             ))
             .add_service(ApplyServer::with_interceptor(
