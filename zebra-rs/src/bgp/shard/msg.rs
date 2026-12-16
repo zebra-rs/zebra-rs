@@ -372,6 +372,9 @@ pub struct ShardUpdateV4 {
     pub typ: BgpRibType,
     /// Learned from a route-reflector client (see `BgpRib::from_client`).
     pub from_client: bool,
+    /// The address of the peer the route came from (see
+    /// `BgpRib::peer_addr`).
+    pub peer_addr: Option<std::net::IpAddr>,
     pub attr: bgp_packet::BgpAttr,
     pub label: Option<Label>,
     pub nexthop: Option<VpnNexthop>,
@@ -416,6 +419,9 @@ pub struct ShardRouteBatchV4 {
     pub typ: BgpRibType,
     /// Learned from a route-reflector client (see `BgpRib::from_client`).
     pub from_client: bool,
+    /// The address of the peer the route came from (see
+    /// `BgpRib::peer_addr`).
+    pub peer_addr: Option<std::net::IpAddr>,
     pub attr: bgp_packet::BgpAttr,
     pub nlris: Vec<Ipv4Nlri>,
     pub enhe_egress: Option<(std::net::Ipv6Addr, u32)>,
@@ -441,6 +447,9 @@ pub struct ShardUpdateV6 {
     pub typ: BgpRibType,
     /// Learned from a route-reflector client (see `BgpRib::from_client`).
     pub from_client: bool,
+    /// The address of the peer the route came from (see
+    /// `BgpRib::peer_addr`).
+    pub peer_addr: Option<std::net::IpAddr>,
     pub attr: bgp_packet::BgpAttr,
     /// VPNv6 service label (`None` for plain v6 unicast).
     pub label: Option<Label>,
@@ -491,6 +500,9 @@ pub struct ShardUpdateLu {
     pub typ: BgpRibType,
     /// Learned from a route-reflector client (see `BgpRib::from_client`).
     pub from_client: bool,
+    /// The address of the peer the route came from (see
+    /// `BgpRib::peer_addr`).
+    pub peer_addr: Option<std::net::IpAddr>,
     pub attr: bgp_packet::BgpAttr,
     pub received_label: Label,
     pub stale: bool,
@@ -679,6 +691,7 @@ mod tests {
             peer_router_id: Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr: bgp_packet::BgpAttr::default(),
             label: None,
             nexthop: None,

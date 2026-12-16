@@ -2002,6 +2002,13 @@ pub struct BgpRib {
     pub ident: usize,
     // Peer router id.
     pub router_id: Ipv4Addr,
+    /// The address of the peer the path was learned from, for the
+    /// RFC 4271 §9.1.2.2 (g) tie-break (lowest peer address). Stamped at
+    /// ingest next to `from_client`; `None` on originated and imported
+    /// rows, and on a row whose ingest does not stamp it, where the
+    /// tie-break falls back to `ident`. A property of the path, the same
+    /// for every member of an update-group, so it is signature-neutral.
+    pub peer_addr: Option<IpAddr>,
     // Weight
     pub weight: u32,
     /// Route tag stamped by `set tag`, kept here so an egress policy can
@@ -2151,6 +2158,7 @@ pub enum Reason {
     LocalPref,
     Med,
     RouterId,
+    ClusterList,
     PeerAddress,
     PathId,
     NotSelected,
@@ -2169,7 +2177,8 @@ impl std::fmt::Display for Reason {
             Reason::LocalPref => write!(f, "Local preference"),
             Reason::Med => write!(f, "MED attribute"),
             Reason::RouterId => write!(f, "lowest BGP Identifier"),
-            Reason::PeerAddress => write!(f, "lowest peer"),
+            Reason::ClusterList => write!(f, "shorter CLUSTER_LIST"),
+            Reason::PeerAddress => write!(f, "lowest peer address"),
             Reason::PathId => write!(f, "lowest path-id"),
             Reason::NotSelected => write!(f, "Not selected"),
         }
@@ -2224,6 +2233,7 @@ impl BgpRib {
             local_id: 0, // Will be assigned in LocalRibTable::update_route()
             ident,
             router_id,
+            peer_addr: None,
             attr,
             weight,
             // A newly-received route starts untagged; ingress policy is
@@ -2885,7 +2895,8 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         if max_paths > 1 {
             let cands = self.0.get_mut(&prefix).expect("prefix checked above");
             // Walk the eligible candidates in tie-break order (BGP
-            // Identifier, then peer slot, then AddPath path-id) rather
+            // Identifier, CLUSTER_LIST length, peer address, peer slot,
+            // then AddPath path-id) rather
             // than arrival order. `update` re-pushes a re-advertised
             // route at the tail of the candidate vec, so arrival order
             // would let an unrelated refresh reshuffle the ECMP legs —
@@ -2900,6 +2911,8 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             eligible.sort_by_key(|&i| {
                 (
                     Self::bgp_identifier(&cands[i]),
+                    Self::cluster_list_len(&cands[i]),
+                    cands[i].peer_addr,
                     cands[i].ident,
                     cands[i].remote_id,
                 )
@@ -3174,21 +3187,6 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             return (cand_lp > incb_lp, Reason::LocalPref);
         }
 
-        // RFC 4456: Prefer path with shorter CLUSTER_LIST length (fewer route reflector hops)
-        // let cand_cluster_len = cand
-        //     .attr
-        //     .cluster_list
-        //     .as_ref()
-        //     .map_or(0, |cl| cl.list.len());
-        // let incb_cluster_len = incb
-        //     .attr
-        //     .cluster_list
-        //     .as_ref()
-        //     .map_or(0, |cl| cl.list.len());
-        // if cand_cluster_len != incb_cluster_len {
-        //     return cand_cluster_len < incb_cluster_len;
-        // }
-
         // Genuine local originations only: a VRF row imported from the VPN
         // table carries `typ: Originated` for FIB-install purposes but is
         // semantically iBGP-learned (`vrf_imported`) — it must not beat a
@@ -3243,10 +3241,30 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             return (cand_id < incb_id, Reason::RouterId);
         }
 
-        // RFC 4271 §9.1.2.2 (g): lowest peer address. The rib carries no
-        // peer address, so the slot index stands in — only reached when
-        // two peers share a BGP Identifier (a misconfig), where any
-        // deterministic order suffices.
+        // RFC 4456 §9: between steps (f) and (g), the shorter
+        // CLUSTER_LIST (a route without one has length 0). Two reflected
+        // copies of one route carry the same ORIGINATOR_ID, so step (f)
+        // ties on them and this prefers the copy that crossed fewer
+        // route reflectors.
+        let cand_clusters = Self::cluster_list_len(cand);
+        let incb_clusters = Self::cluster_list_len(incb);
+        if cand_clusters != incb_clusters {
+            return (cand_clusters < incb_clusters, Reason::ClusterList);
+        }
+
+        // RFC 4271 §9.1.2.2 (g): lowest peer address — the address of
+        // the neighbor the path was learned from, not its next hop.
+        // Reached by two reflected copies of one route (same
+        // ORIGINATOR_ID, same CLUSTER_LIST length) from two reflectors,
+        // so it is a real decision, not only a misconfig's tie-break.
+        if let (Some(cand_addr), Some(incb_addr)) = (cand.peer_addr, incb.peer_addr)
+            && cand_addr != incb_addr
+        {
+            return (cand_addr < incb_addr, Reason::PeerAddress);
+        }
+        // A row without a peer address (originated or imported), or two
+        // peers sharing one (the same link-local on two links): the slot
+        // index keeps the order deterministic.
         if cand.ident != incb.ident {
             return (cand.ident < incb.ident, Reason::PeerAddress);
         }
@@ -3267,8 +3285,8 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
     ///
     /// Mirrors [`is_better`]'s ladder up to — and including — the
     /// eBGP/iBGP comparison, and deliberately ignores everything after
-    /// it. Those trailing comparisons (BGP Identifier, peer slot,
-    /// AddPath path-id) exist only to pick one winner among equals;
+    /// it. Those trailing comparisons (BGP Identifier, CLUSTER_LIST
+    /// length, peer address, AddPath path-id) exist only to pick one winner among equals;
     /// disqualifying on them would mean no two paths ever qualify and
     /// multipath would silently do nothing.
     ///
@@ -3355,6 +3373,15 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             .as_ref()
             .map(|o| o.id)
             .unwrap_or(rib.router_id)
+    }
+
+    /// The number of cluster IDs in the path's CLUSTER_LIST, 0 without
+    /// one (RFC 4456 §9).
+    fn cluster_list_len(rib: &BgpRib) -> usize {
+        rib.attr
+            .cluster_list
+            .as_ref()
+            .map_or(0, |cluster_list| cluster_list.list.len())
     }
 
     fn effective_local_pref(rib: &BgpRib) -> u32 {
@@ -5238,7 +5265,8 @@ pub fn route_ipv4_update(
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
         inbound_attr_checks(peer, attr, rd.is_none() && label.is_none())
     };
-    let Some((peer_ident, peer_router_id, typ, from_client, otc_stamped)) = checks else {
+    let Some((peer_ident, peer_router_id, typ, from_client, peer_addr, otc_stamped)) = checks
+    else {
         // An RFC 9234 leak: the UPDATE replaces the neighbor's earlier
         // path for this prefix, so that path goes too. (This entry runs
         // without the shard pool, like the ingest below.)
@@ -5266,6 +5294,7 @@ pub fn route_ipv4_update(
         peer_router_id,
         typ,
         from_client,
+        peer_addr,
         nlri,
         rd,
         label,
@@ -5293,7 +5322,14 @@ fn inbound_attr_checks(
     peer: &mut Peer,
     attr: &BgpAttr,
     otc_unicast: bool,
-) -> Option<(usize, Ipv4Addr, BgpRibType, bool, Option<BgpAttr>)> {
+) -> Option<(
+    usize,
+    Ipv4Addr,
+    BgpRibType,
+    bool,
+    Option<IpAddr>,
+    Option<BgpAttr>,
+)> {
     // RFC 9234 §5 ingress: a leak is ineligible, never stored — `None`,
     // on which the callers withdraw the neighbor's earlier path for the
     // prefix (the leaked UPDATE replaces it); IR3 hands back a stamped
@@ -5320,7 +5356,14 @@ fn inbound_attr_checks(
         BgpRibType::EBGP
     };
     let from_client = peer.is_ibgp() && peer.is_reflector_client();
-    Some((peer.ident, peer.remote_id, typ, from_client, otc_stamped))
+    Some((
+        peer.ident,
+        peer.remote_id,
+        typ,
+        from_client,
+        Some(peer.address),
+        otc_stamped,
+    ))
 }
 
 /// Parallel ingest for a packet's plain IPv4-unicast NLRIs (RIB
@@ -5350,7 +5393,8 @@ pub fn route_ipv4_update_batch(
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
         inbound_attr_checks(peer, attr, true)
     };
-    let Some((peer_ident, peer_router_id, typ, from_client, otc_stamped)) = checks else {
+    let Some((peer_ident, peer_router_id, typ, from_client, peer_addr, otc_stamped)) = checks
+    else {
         // An RFC 9234 leak: the UPDATE replaces the neighbor's earlier
         // path for each prefix, so those paths go too.
         for nlri in prefixes {
@@ -5408,6 +5452,7 @@ pub fn route_ipv4_update_batch(
                     peer_router_id,
                     typ,
                     from_client,
+                    peer_addr,
                     attr: attr.clone(),
                     nlris,
                     enhe_egress,
@@ -5440,6 +5485,7 @@ pub fn route_ipv4_update_batch(
             peer_router_id,
             typ,
             from_client,
+            peer_addr,
             attr: attr.clone(),
             label: None,
             nexthop: None,
@@ -5630,6 +5676,7 @@ fn route_ipv4_update_decided(
     peer_router_id: Ipv4Addr,
     typ: BgpRibType,
     from_client: bool,
+    peer_addr: Option<IpAddr>,
     nlri: &Ipv4Nlri,
     rd: Option<RouteDistinguisher>,
     label: Option<Label>,
@@ -5670,6 +5717,7 @@ fn route_ipv4_update_decided(
             peer_router_id,
             typ,
             from_client,
+            peer_addr,
             attr: attr.clone(),
             label,
             nexthop,
@@ -5713,6 +5761,7 @@ fn route_ipv4_update_decided(
         peer_router_id,
         typ,
         from_client,
+        peer_addr,
         attr: attr.clone(),
         label,
         nexthop,
@@ -9934,6 +9983,7 @@ pub(super) fn route_rpki_apply_v4(
                         peer_router_id: row.router_id,
                         typ: row.typ,
                         from_client,
+                        peer_addr: row.peer_addr,
                         attr: (*row.attr).clone(),
                         label: None,
                         nexthop: None,
@@ -10332,9 +10382,16 @@ pub fn route_ipv6_update(
             BgpRibType::EBGP
         };
         let from_client = peer.is_ibgp() && peer.is_reflector_client();
-        Some((peer.ident, peer.remote_id, typ, from_client, otc_stamp))
+        Some((
+            peer.ident,
+            peer.remote_id,
+            typ,
+            from_client,
+            Some(peer.address),
+            otc_stamp,
+        ))
     };
-    let Some((peer_ident, peer_router_id, typ, from_client, otc_stamp)) = checks else {
+    let Some((peer_ident, peer_router_id, typ, from_client, peer_addr, otc_stamp)) = checks else {
         // A refused route (an RFC 9234 leak, or one without a SID from an
         // SRv6-only peer): the UPDATE replaces the neighbor's earlier
         // path for this prefix (RFC 4271 §3.1), so that path goes too.
@@ -10442,6 +10499,7 @@ pub fn route_ipv6_update(
         peer_router_id,
         typ,
         from_client,
+        peer_addr,
         attr: attr.clone(),
         label,
         nexthop,
@@ -10753,7 +10811,7 @@ pub fn route_labelv4_update(
     peers: &mut PeerMap,
     stale: bool,
 ) {
-    let (peer_ident, peer_router_id, typ, from_client) = {
+    let (peer_ident, peer_router_id, typ, from_client, peer_addr) = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
 
         // RFC 4271 / 4456 loop detection ran once per UPDATE in
@@ -10769,6 +10827,7 @@ pub fn route_labelv4_update(
             peer.remote_id,
             typ,
             peer.is_ibgp() && peer.is_reflector_client(),
+            Some(peer.address),
         )
     };
 
@@ -10814,6 +10873,7 @@ pub fn route_labelv4_update(
         stale,
     );
     rib.from_client = from_client;
+    rib.peer_addr = peer_addr;
     rib.rpki = rpki;
     bgp.shard.adj_in_add_v4lu(peer_ident, lu.nlri.prefix, &rib);
 
@@ -10884,7 +10944,7 @@ pub fn route_labelv6_update(
     peers: &mut PeerMap,
     stale: bool,
 ) {
-    let (peer_ident, peer_router_id, typ, from_client) = {
+    let (peer_ident, peer_router_id, typ, from_client, peer_addr) = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
 
         // RFC 4271 / 4456 loop detection ran once per UPDATE in
@@ -10900,6 +10960,7 @@ pub fn route_labelv6_update(
             peer.remote_id,
             typ,
             peer.is_ibgp() && peer.is_reflector_client(),
+            Some(peer.address),
         )
     };
 
@@ -10940,6 +11001,7 @@ pub fn route_labelv6_update(
         stale,
     );
     rib.from_client = from_client;
+    rib.peer_addr = peer_addr;
     rib.rpki = rpki;
     bgp.shard.adj_in_add_v6lu(peer_ident, lu.nlri.prefix, &rib);
 
@@ -12988,7 +13050,7 @@ pub fn route_evpn_update(
 
     // Loop detection mirrors route_ipv4_update — drop the route silently
     // (no eprintln) on local-AS / ORIGINATOR_ID / CLUSTER_LIST hits.
-    let (peer_ident, peer_router_id, typ, from_client) = {
+    let (peer_ident, peer_router_id, typ, from_client, peer_addr) = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
 
         // RFC 4271 / 4456 loop detection ran once per UPDATE in
@@ -13005,6 +13067,7 @@ pub fn route_evpn_update(
             peer.remote_id,
             typ,
             peer.is_ibgp() && peer.is_reflector_client(),
+            Some(peer.address),
         )
     };
 
@@ -13021,6 +13084,7 @@ pub fn route_evpn_update(
         stale,
     );
     rib.from_client = from_client;
+    rib.peer_addr = peer_addr;
 
     // RFC 9572 §6.1: stamp the ingress peer's segmentation region so the
     // advertise gate can suppress per-PE IMET (Type-3) across region
@@ -13316,7 +13380,7 @@ pub fn route_mup_update(
         return;
     }
 
-    let (peer_ident, peer_router_id, typ, from_client) = {
+    let (peer_ident, peer_router_id, typ, from_client, peer_addr) = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
 
         // RFC 4271 / 4456 loop detection ran once per UPDATE in
@@ -13332,6 +13396,7 @@ pub fn route_mup_update(
             peer.remote_id,
             typ,
             peer.is_ibgp() && peer.is_reflector_client(),
+            Some(peer.address),
         )
     };
 
@@ -13348,6 +13413,7 @@ pub fn route_mup_update(
         stale,
     );
     rib.from_client = from_client;
+    rib.peer_addr = peer_addr;
     // §3.2.1: an ST1's TEID/QFI/endpoint/source are off the route key, so
     // carry them on the path — the FIB reconcile, show and re-advertise all
     // read them here rather than from the (RD+Prefix-only) key. `None` for
@@ -14013,7 +14079,7 @@ pub fn route_flowspec_update(
 ) {
     let id = nlri.id;
 
-    let (peer_ident, peer_router_id, typ, from_client) = {
+    let (peer_ident, peer_router_id, typ, from_client, peer_addr) = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
 
         // RFC 4271 / 4456 loop detection ran once per UPDATE in
@@ -14030,6 +14096,7 @@ pub fn route_flowspec_update(
             peer.remote_id,
             typ,
             peer.is_ibgp() && peer.is_reflector_client(),
+            Some(peer.address),
         )
     };
 
@@ -14046,6 +14113,7 @@ pub fn route_flowspec_update(
         stale,
     );
     rib.from_client = from_client;
+    rib.peer_addr = peer_addr;
     rib.attr = bgp.attr_store.intern(attr.clone());
 
     {
@@ -14335,7 +14403,7 @@ pub fn route_bgpls_update(
     peers: &mut PeerMap,
     stale: bool,
 ) {
-    let (peer_ident, peer_router_id, typ, from_client) = {
+    let (peer_ident, peer_router_id, typ, from_client, peer_addr) = {
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
 
         // RFC 4271 / 4456 loop detection ran once per UPDATE in
@@ -14352,6 +14420,7 @@ pub fn route_bgpls_update(
             peer.remote_id,
             typ,
             peer.is_ibgp() && peer.is_reflector_client(),
+            Some(peer.address),
         )
     };
 
@@ -14380,6 +14449,7 @@ pub fn route_bgpls_update(
         stale,
     );
     rib.from_client = from_client;
+    rib.peer_addr = peer_addr;
     rib.attr = bgp.attr_store.intern(attr.clone());
 
     {
@@ -39681,6 +39751,7 @@ mod multipath_tests {
                     matches!(
                         reason,
                         Reason::RouterId
+                            | Reason::ClusterList
                             | Reason::PeerAddress
                             | Reason::PathId
                             | Reason::NotSelected
@@ -39968,6 +40039,92 @@ mod bestpath_router_id_tests {
         let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(&p1, &p2);
         assert!(better, "lower path-id wins the final tie");
         assert!(matches!(reason, Reason::PathId));
+    }
+
+    /// `row` with an ORIGINATOR_ID of `originator` and a CLUSTER_LIST
+    /// of `clusters` cluster IDs: a reflected copy of one route.
+    fn reflected(mut row: BgpRib, originator: [u8; 4], clusters: u8) -> BgpRib {
+        let mut attr = (*row.attr).clone();
+        attr.originator_id = Some(OriginatorId {
+            id: Ipv4Addr::from(originator),
+        });
+        attr.cluster_list = (clusters > 0).then(|| bgp_packet::ClusterList {
+            list: (1..=clusters).map(|i| Ipv4Addr::new(9, 9, 9, i)).collect(),
+        });
+        row.attr = std::sync::Arc::new(attr);
+        row
+    }
+
+    /// RFC 4456 §9: two reflected copies of one route tie on the
+    /// ORIGINATOR_ID, and the one with the shorter CLUSTER_LIST wins —
+    /// whatever the slot indexes and peer addresses say.
+    #[test]
+    fn shorter_cluster_list_wins_between_reflected_copies() {
+        let mut short = reflected(ibgp_row(7, [2, 2, 2, 2]), [5, 5, 5, 5], 1);
+        short.peer_addr = Some("10.0.0.9".parse().unwrap());
+        let mut long = reflected(ibgp_row(1, [1, 1, 1, 1]), [5, 5, 5, 5], 2);
+        long.peer_addr = Some("10.0.0.1".parse().unwrap());
+
+        for (x, y, want) in [(&short, &long, true), (&long, &short, false)] {
+            let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(x, y);
+            assert_eq!(better, want);
+            assert!(matches!(reason, Reason::ClusterList), "{reason:?}");
+        }
+        // No CLUSTER_LIST counts as length 0.
+        let none = reflected(ibgp_row(8, [2, 2, 2, 2]), [5, 5, 5, 5], 0);
+        let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(&none, &short);
+        assert!(better);
+        assert!(matches!(reason, Reason::ClusterList), "{reason:?}");
+    }
+
+    /// The CLUSTER_LIST comes after the BGP Identifier (between RFC
+    /// 4271 steps f and g), so a lower ORIGINATOR_ID wins over a
+    /// shorter CLUSTER_LIST.
+    #[test]
+    fn bgp_identifier_comes_before_cluster_list() {
+        let low_id_long = reflected(ibgp_row(1, [2, 2, 2, 2]), [1, 1, 1, 1], 3);
+        let high_id_short = reflected(ibgp_row(2, [2, 2, 2, 2]), [4, 4, 4, 4], 1);
+        let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(&low_id_long, &high_id_short);
+        assert!(better);
+        assert!(matches!(reason, Reason::RouterId), "{reason:?}");
+    }
+
+    /// RFC 4271 §9.1.2.2 (g): with the Identifier and the CLUSTER_LIST
+    /// tied, the lower peer ADDRESS wins, not the lower slot index —
+    /// the two are set inversely here.
+    #[test]
+    fn lowest_peer_address_wins_not_slot_index() {
+        let mut high_addr_low_slot = reflected(ibgp_row(1, [2, 2, 2, 2]), [5, 5, 5, 5], 1);
+        high_addr_low_slot.peer_addr = Some("10.0.0.9".parse().unwrap());
+        let mut low_addr_high_slot = reflected(ibgp_row(6, [3, 3, 3, 3]), [5, 5, 5, 5], 1);
+        low_addr_high_slot.peer_addr = Some("10.0.0.2".parse().unwrap());
+
+        for (x, y, want) in [
+            (&low_addr_high_slot, &high_addr_low_slot, true),
+            (&high_addr_low_slot, &low_addr_high_slot, false),
+        ] {
+            let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(x, y);
+            assert_eq!(better, want);
+            assert!(matches!(reason, Reason::PeerAddress), "{reason:?}");
+        }
+    }
+
+    /// A row without a peer address (originated, imported, or not
+    /// stamped) and two peers with one address both fall back to the
+    /// slot index, so the order stays deterministic.
+    #[test]
+    fn peer_address_falls_back_to_slot_index() {
+        let mut a = ibgp_row(1, [2, 2, 2, 2]);
+        a.peer_addr = Some("10.0.0.9".parse().unwrap());
+        let b = ibgp_row(4, [2, 2, 2, 2]);
+        let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(&a, &b);
+        assert!(better, "lower slot index wins when one address is missing");
+        assert!(matches!(reason, Reason::PeerAddress), "{reason:?}");
+
+        let mut c = ibgp_row(4, [2, 2, 2, 2]);
+        c.peer_addr = Some("10.0.0.9".parse().unwrap());
+        let (better, _) = LocalRibTable::<Ipv4Net>::is_better(&a, &c);
+        assert!(better, "lower slot index wins between equal addresses");
     }
 }
 
@@ -41523,8 +41680,59 @@ mod rfc4456_reflect_stamp_tests {
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0].typ, BgpRibType::IBGP);
                 assert_eq!(rows[0].from_client, client, "client={client}");
+                assert_eq!(rows[0].peer_addr, Some(addr), "client={client}");
             });
         }
+    }
+
+    /// End to end through ingest: two iBGP neighbors with one BGP
+    /// Identifier send the same route. The one with the lower ADDRESS is
+    /// selected although it was configured second (the higher slot).
+    #[tokio::test]
+    async fn ingest_selects_the_lower_peer_address_on_a_full_tie() {
+        use crate::bgp::peer_map::PeerMap;
+        use bgp_packet::CapMultiProtocol;
+
+        with_top!(top, {
+            let mut top = top;
+            let mut peers = PeerMap::new();
+            let mut idents = Vec::new();
+            // Configured first, so the lower slot index.
+            for addr in ["10.0.0.9", "10.0.0.2"] {
+                let mut peer = non_client_peer();
+                peer.address = addr.parse().unwrap();
+                peer.remote_id = Ipv4Addr::new(2, 2, 2, 2);
+                let key = CapMultiProtocol::new(&Afi::Ip, &Safi::Unicast);
+                let entry = peer.cap_map.entries.get_mut(&key).unwrap();
+                entry.send = true;
+                entry.recv = true;
+                let addr: IpAddr = addr.parse().unwrap();
+                peers.insert(addr, peer);
+                let id = peers.get(&addr).unwrap().ident;
+                peers.membership_enroll(id);
+                idents.push(id);
+            }
+            assert!(idents[0] < idents[1]);
+
+            let prefix: Ipv4Net = "10.9.0.0/24".parse().unwrap();
+            for &id in &idents {
+                let mut packet = UpdatePacket::new();
+                packet.bgp_attr = Some(base_attr());
+                packet.ipv4_update.push(Ipv4Nlri { id: 0, prefix });
+                route_from_peer(id, packet, &mut top, &mut peers, None);
+            }
+
+            let rows = top.shard.v4.0.get(&prefix).expect("route accepted");
+            assert_eq!(rows.len(), 2);
+            let best = rows.iter().find(|r| r.best_path).expect("a best path");
+            assert_eq!(best.peer_addr, Some("10.0.0.2".parse().unwrap()));
+            assert_eq!(best.ident, idents[1]);
+            assert!(
+                matches!(best.best_reason, Reason::PeerAddress),
+                "{:?}",
+                best.best_reason
+            );
+        });
     }
 
     /// A soft-in replay re-derives `from_client` from the peer's CURRENT

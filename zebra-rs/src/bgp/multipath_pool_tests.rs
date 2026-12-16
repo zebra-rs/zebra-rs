@@ -157,6 +157,7 @@ fn announce(bgp: &Bgp, source: usize, typ: BgpRibType, as_path: &str, prefixes: 
                 peer_router_id: addr,
                 typ,
                 from_client: false,
+                peer_addr: None,
                 attr,
                 label: None,
                 nexthop: None,

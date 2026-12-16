@@ -15456,6 +15456,7 @@ mod transit_label_tests {
             peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
             typ: BgpRibType::IBGP,
             from_client: false,
+            peer_addr: None,
             attr: BgpAttr {
                 nexthop: Some(BgpNexthop::Ipv4("10.0.0.2".parse().unwrap())),
                 ..Default::default()
@@ -15539,6 +15540,7 @@ mod transit_label_tests {
             peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
             typ: BgpRibType::IBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr.clone(),
             label: Some(Label::new(24, 0, true)),
             nexthop: Some(crate::bgp::route::VpnNexthop::V6(nhop)),
@@ -16352,6 +16354,7 @@ mod transit_label_tests {
             peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
             typ: BgpRibType::IBGP,
             from_client: false,
+            peer_addr: None,
             attr: BgpAttr {
                 nexthop: Some(BgpNexthop::Ipv4("10.0.0.2".parse().unwrap())),
                 ..Default::default()
