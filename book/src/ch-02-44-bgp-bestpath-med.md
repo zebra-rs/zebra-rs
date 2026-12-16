@@ -10,6 +10,41 @@ as MED 0** — the most preferred value.
 zebra-rs follows those defaults and offers the two knobs FRR and Cisco
 IOS have for changing them.
 
+## The order of comparisons
+
+When a prefix has more than one path, zebra-rs compares them in this
+order and stops at the first comparison that tells them apart. The
+words in the last column are what `show bgp <prefix>` prints in its
+`Reason:` line.
+
+| # | Prefer the path | Reason |
+|---|-----------------|--------|
+| 1 | whose next hop is reachable | `next-hop unreachable` |
+| 2 | that is not LLGR-stale | `llgr-stale` |
+| 3 | with the higher weight | `weight` |
+| 4 | with the higher LOCAL_PREF | `Local preference` |
+| 5 | that this router originated | `self originated route` |
+| 6 | with the shorter AS_PATH | `AS Path length` |
+| 7 | with the lower ORIGIN (IGP, then EGP, then incomplete) | `origin attribute` |
+| 8 | with the lower MED (see below for which paths MED is compared between) | `MED attribute` |
+| 9 | learned over eBGP rather than iBGP | `origin attribute` |
+| 10 | with the lower BGP Identifier: the ORIGINATOR_ID of a reflected path, else the router-id the neighbor sent in its OPEN | `lowest BGP Identifier` |
+| 11 | with the shorter CLUSTER_LIST (none counts as 0) | `shorter CLUSTER_LIST` |
+| 12 | learned from the neighbor with the lower address | `lowest peer address` |
+| 13 | with the lower ADD-PATH path ID, between two paths from one neighbor | `lowest path-id` |
+
+Steps 10 to 12 are RFC 4271 §9.1.2.2 (f) and (g), with RFC 4456 §9's
+CLUSTER_LIST rule between them. Two reflected copies of one route, from
+two route reflectors, carry the same ORIGINATOR_ID: step 11 prefers the
+copy that crossed fewer route reflectors, and step 12 the one from the
+reflector with the lower address. Step 12 compares the address of the
+neighbor, not the path's next hop. Two neighbors with one address (the
+same link-local address on two links) are ordered by the order they
+were configured in.
+
+Multipath (`maximum-paths`) treats paths as equal-cost when steps 1 to
+9 tie; steps 10 to 13 only pick which of them is the best path.
+
 ## Deterministic MED
 
 Comparing MED only within one neighboring AS makes the pairwise
