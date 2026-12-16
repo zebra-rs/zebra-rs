@@ -5854,6 +5854,7 @@ mod metric_style_tests {
                     .get_mut(&Level::L2)
                     .insert(sys_id, BTreeSet::from([MtId::Ipv6Unicast]));
             }
+            crate::isis::graph::two_way_tests::adjacencies(&mut isis);
             let (graph, _, _) = graph_mt2(&mut isis.top(), Level::L2);
             let pseudonode = isis.lsp_map.get_mut(&Level::L2).get(&lan);
             let members = graph[&pseudonode].olinks.len();
