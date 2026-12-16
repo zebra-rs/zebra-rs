@@ -1,0 +1,32 @@
+# z2 — reflector (cluster id = router-id 10.51.0.2). Every neighbor is a
+# client: z3 (the other reflector), z1 (the originator), z4 (the receiver).
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.51.0.2
+    neighbor:
+    - remote-address: 192.168.51.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      route-reflector:
+        client: true
+    - remote-address: 192.168.51.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      route-reflector:
+        client: true
+    - remote-address: 192.168.51.4
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      route-reflector:
+        client: true

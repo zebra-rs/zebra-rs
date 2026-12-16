@@ -1,0 +1,24 @@
+# z1 — the originator (AS 65001): an ordinary iBGP speaker that sends
+# 10.51.1.0/24 to both reflectors.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.51.0.1
+    neighbor:
+    - remote-address: 192.168.51.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 192.168.51.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.51.1.0/24

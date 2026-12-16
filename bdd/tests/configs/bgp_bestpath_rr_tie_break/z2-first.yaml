@@ -1,0 +1,15 @@
+# z2 — reflector, first step: only z3, so z3 takes z2's lower peer slot.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.51.0.2
+    neighbor:
+    - remote-address: 192.168.51.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      route-reflector:
+        client: true
