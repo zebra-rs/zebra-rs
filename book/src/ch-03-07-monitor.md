@@ -74,6 +74,13 @@ events, and is told how many:
 
 With `--json` the note is a line of its own, `{"dropped":37}`.
 
+## Limits
+
+At most 16 monitors run at once; another is refused until one ends.
+In the text form, control characters that a terminal would act on —
+escape sequences a BGP peer could put in a hostname or a shutdown
+message — are written out as `\u{1b}`.
+
 ## Exit status
 
 `vtyctl monitor` runs until it is interrupted. It ends with 2 when an

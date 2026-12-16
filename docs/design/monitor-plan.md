@@ -70,6 +70,12 @@ subscriptions — id, filter, a bounded `mpsc::Sender`, a dropped counter.
   runs inside the protocol task: a slow terminal must never block BGP.
   A full channel counts a drop; the next line that gets through carries
   the count, and the client prints `% N events dropped`.
+* At most `MONITOR_MAX` (16) subscriptions at once; the next client is
+  refused with `ResourceExhausted`. Each one is matched against every
+  event in the task that logged it.
+* The text form writes out the control characters a terminal would act
+  on (`\u{1b}`): an event can carry what a peer sent. Line feed and tab
+  stay. JSON is escaped by its encoder.
 * No logging while the table's write lock is held (`on_event` would take
   the read lock on the same thread).
 
@@ -173,7 +179,11 @@ Proposed in the design sketch (2026-12-16), go-ahead given for PR 1 on
 the same day; not individually confirmed:
 
 1. Monitor-opened traces stay out of the daemon log (§2.3).
-2. `monitor` needs the role `show` needs: none.
+2. `monitor` needs the role `show` needs: none. Raised by the automated
+   security review of PR 1: a view-role session sees the log. Kept: the
+   view role already reads every configured value through `show
+   running-config` (no redaction), and the `ZEBRA_VTY_ALLOW_UIDS`
+   allow-list applies; the user's call.
 3. Typed RIB events left out; BMP covers programs.
 4. *(PR 1)* The layer sees `info` and above only — never `debug` /
    `trace` — so a monitor cannot make every call site in the daemon

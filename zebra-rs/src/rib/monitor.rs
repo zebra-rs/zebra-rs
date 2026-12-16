@@ -13,6 +13,7 @@
 //!
 //! Design: `docs/design/monitor-plan.md`.
 
+use std::borrow::Cow;
 use std::fmt::Write;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,6 +34,11 @@ use tracing_subscriber::registry::LookupSpan;
 
 /// Lines a subscription holds for its client before it counts drops.
 pub const MONITOR_QUEUE: usize = 1024;
+
+/// Subscriptions at once. Each one is matched against every event in
+/// the task that logged it: without a limit, clients that open many
+/// would slow every protocol down.
+pub const MONITOR_MAX: usize = 16;
 
 /// What a client asked to see. `None` matches anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,9 +190,34 @@ impl MonitorSpec {
     }
 }
 
+/// A control character a terminal would act on: every one but line
+/// feed and tab.
+fn acted_on(c: char) -> bool {
+    c.is_control() && c != '\n' && c != '\t'
+}
+
+/// `s` with the control characters a terminal would act on written out
+/// as `\u{1b}`. An event can carry what a peer sent — a hostname, a
+/// shutdown message — and the text form goes straight to a terminal.
+fn terminal_safe(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(acted_on) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if acted_on(c) {
+            let _ = write!(out, "\\u{{{:x}}}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// `2026-12-16T10:02:11.402Z  INFO bgp fsm 10.0.0.5: message key=value`.
 /// `proto`, `category` and `peer` lead, when the event has them; the
-/// other fields follow the message, a value with a space quoted.
+/// other fields follow the message, a value with a space quoted. No
+/// control character a terminal would act on is left in.
 fn render_text(now: DateTime<Utc>, level: Level, fields: &Fields) -> String {
     let mut out = format!(
         "{} {:>5} ",
@@ -196,21 +227,23 @@ fn render_text(now: DateTime<Utc>, level: Level, fields: &Fields) -> String {
     let lead: Vec<String> = ["proto", "category", "peer"]
         .iter()
         .filter_map(|name| fields.get_str(name))
+        .map(|text| terminal_safe(&text).into_owned())
         .collect();
     if !lead.is_empty() {
         out.push_str(&lead.join(" "));
         out.push_str(": ");
     }
-    out.push_str(&fields.message);
+    out.push_str(&terminal_safe(&fields.message));
     for (name, value) in fields.values.iter() {
         if matches!(*name, "proto" | "category" | "peer") {
             continue;
         }
         let text = value_text(value);
+        // Quoted with Debug, which escapes control characters itself.
         if text.is_empty() || text.contains(char::is_whitespace) {
             let _ = write!(out, " {name}={text:?}");
         } else {
-            let _ = write!(out, " {name}={text}");
+            let _ = write!(out, " {name}={}", terminal_safe(&text));
         }
     }
     out
@@ -265,12 +298,13 @@ pub struct MonitorTable {
 }
 
 impl MonitorTable {
-    /// Add a subscription. It lasts as long as the handle.
+    /// Add a subscription. It lasts as long as the handle. `None` when
+    /// [`MONITOR_MAX`] are running already.
     pub fn subscribe(
         self: &Arc<Self>,
         spec: MonitorSpec,
         queue: usize,
-    ) -> (MonitorHandle, mpsc::Receiver<MonitorLine>) {
+    ) -> Option<(MonitorHandle, mpsc::Receiver<MonitorLine>)> {
         let (tx, rx) = mpsc::channel(queue);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let sub = Arc::new(Subscription {
@@ -282,6 +316,9 @@ impl MonitorTable {
         // Nothing may log while the write lock is held: `dispatch` would
         // take the read lock on this thread.
         let mut subs = self.subs.write().unwrap_or_else(|e| e.into_inner());
+        if subs.len() >= MONITOR_MAX {
+            return None;
+        }
         subs.push(sub.clone());
         self.active.store(subs.len(), Ordering::Relaxed);
         drop(subs);
@@ -289,7 +326,7 @@ impl MonitorTable {
             table: self.clone(),
             sub,
         };
-        (handle, rx)
+        Some((handle, rx))
     }
 
     fn remove(&self, id: u64) {
@@ -433,8 +470,9 @@ pub fn subscriptions() -> usize {
     TABLE.len()
 }
 
-/// Subscribe to the daemon's events.
-pub fn subscribe(spec: MonitorSpec) -> (MonitorHandle, mpsc::Receiver<MonitorLine>) {
+/// Subscribe to the daemon's events. `None` when [`MONITOR_MAX`] are
+/// running already.
+pub fn subscribe(spec: MonitorSpec) -> Option<(MonitorHandle, mpsc::Receiver<MonitorLine>)> {
     TABLE.subscribe(spec, MONITOR_QUEUE)
 }
 
@@ -574,6 +612,27 @@ mod tests {
     }
 
     #[test]
+    fn text_writes_out_what_a_terminal_would_act_on() {
+        let f = fields(
+            "peer says \u{1b}[2Jhi\r",
+            &[
+                ("hostname", json!("r1\u{1b}]0;x\u{7}")),
+                ("quoted", json!("a b\u{1b}")),
+            ],
+        );
+        let line = render_text(now(), Level::INFO, &f);
+        assert!(!line.contains(acted_on), "{line:?}");
+        assert!(
+            line.ends_with(
+                "peer says \\u{1b}[2Jhi\\u{d} hostname=r1\\u{1b}]0;x\\u{7} quoted=\"a b\\u{1b}\""
+            ),
+            "{line}"
+        );
+        // Line feed and tab are left as they are.
+        assert_eq!(terminal_safe("a\n\tb"), "a\n\tb");
+    }
+
+    #[test]
     fn json_is_the_log_layout() {
         let line = render_json(now(), Level::INFO, "zebra_rs::bgp::peer", &bgp_fsm());
         let v: Value = serde_json::from_str(&line).unwrap();
@@ -588,7 +647,7 @@ mod tests {
     #[test]
     fn a_full_queue_counts_drops_and_the_next_line_carries_them() {
         let table = Arc::new(MonitorTable::default());
-        let (handle, mut rx) = table.subscribe(MonitorSpec::default(), 2);
+        let (handle, mut rx) = table.subscribe(MonitorSpec::default(), 2).unwrap();
         for _ in 0..5 {
             table.dispatch(Level::INFO, "t", &bgp_fsm());
         }
@@ -604,7 +663,7 @@ mod tests {
     #[test]
     fn drops_with_no_line_after_are_left_for_the_handle() {
         let table = Arc::new(MonitorTable::default());
-        let (handle, _rx) = table.subscribe(MonitorSpec::default(), 1);
+        let (handle, _rx) = table.subscribe(MonitorSpec::default(), 1).unwrap();
         for _ in 0..4 {
             table.dispatch(Level::INFO, "t", &bgp_fsm());
         }
@@ -615,21 +674,25 @@ mod tests {
     #[test]
     fn each_subscription_gets_its_own_form() {
         let table = Arc::new(MonitorTable::default());
-        let (_h1, mut text) = table.subscribe(MonitorSpec::default(), 4);
-        let (_h2, mut json) = table.subscribe(
-            MonitorSpec {
-                json: true,
-                ..Default::default()
-            },
-            4,
-        );
-        let (_h3, mut isis) = table.subscribe(
-            MonitorSpec {
-                proto: Some("isis".into()),
-                ..Default::default()
-            },
-            4,
-        );
+        let (_h1, mut text) = table.subscribe(MonitorSpec::default(), 4).unwrap();
+        let (_h2, mut json) = table
+            .subscribe(
+                MonitorSpec {
+                    json: true,
+                    ..Default::default()
+                },
+                4,
+            )
+            .unwrap();
+        let (_h3, mut isis) = table
+            .subscribe(
+                MonitorSpec {
+                    proto: Some("isis".into()),
+                    ..Default::default()
+                },
+                4,
+            )
+            .unwrap();
         table.dispatch(Level::INFO, "t", &bgp_fsm());
         assert!(text.try_recv().unwrap().line.contains("INFO bgp fsm"));
         assert!(json.try_recv().unwrap().line.starts_with('{'));
@@ -637,10 +700,21 @@ mod tests {
     }
 
     #[test]
+    fn no_more_than_the_limit_at_once() {
+        let table = Arc::new(MonitorTable::default());
+        let held: Vec<_> = (0..MONITOR_MAX)
+            .map(|_| table.subscribe(MonitorSpec::default(), 1).unwrap())
+            .collect();
+        assert!(table.subscribe(MonitorSpec::default(), 1).is_none());
+        drop(held);
+        assert!(table.subscribe(MonitorSpec::default(), 1).is_some());
+    }
+
+    #[test]
     fn dropping_the_handle_ends_the_subscription() {
         let table = Arc::new(MonitorTable::default());
-        let (h1, _rx1) = table.subscribe(MonitorSpec::default(), 4);
-        let (h2, _rx2) = table.subscribe(MonitorSpec::default(), 4);
+        let (h1, _rx1) = table.subscribe(MonitorSpec::default(), 4).unwrap();
+        let (h2, _rx2) = table.subscribe(MonitorSpec::default(), 4).unwrap();
         assert_eq!(table.len(), 2);
         drop(h1);
         assert_eq!(table.len(), 1);
@@ -656,7 +730,7 @@ mod tests {
     fn the_layer_takes_info_and_above_from_a_subscriber() {
         let table = Arc::new(MonitorTable::default());
         let subscriber = tracing_subscriber::registry().with(layer_for(table.clone()));
-        let (handle, mut rx) = table.subscribe(MonitorSpec::default(), 8);
+        let (handle, mut rx) = table.subscribe(MonitorSpec::default(), 8).unwrap();
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(proto = "bgp", peer = %"10.0.0.5", "monitor-test info line");
             tracing::debug!(proto = "bgp", "monitor-test debug line");

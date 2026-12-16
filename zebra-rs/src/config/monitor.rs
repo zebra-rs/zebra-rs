@@ -54,7 +54,12 @@ impl Monitor for MonitorService {
             ));
         }
         let spec = spec(request.get_ref())?;
-        let (handle, lines) = monitor::subscribe(spec);
+        let (handle, lines) = monitor::subscribe(spec).ok_or_else(|| {
+            Status::resource_exhausted(format!(
+                "{} monitors are running already",
+                monitor::MONITOR_MAX
+            ))
+        })?;
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(forward(handle, lines, tx));
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -135,7 +140,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_goes_ends_the_subscription() {
         let before = monitor::subscriptions();
-        let (handle, lines) = monitor::subscribe(MonitorSpec::default());
+        let (handle, lines) = monitor::subscribe(MonitorSpec::default()).unwrap();
         assert_eq!(monitor::subscriptions(), before + 1);
         let (tx, rx) = mpsc::channel(1);
         let task = tokio::spawn(forward(handle, lines, tx));
