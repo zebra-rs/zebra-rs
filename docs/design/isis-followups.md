@@ -1,7 +1,7 @@
 # IS-IS — follow-ups not fixed
 
 Status as of 2026-12-16. This file collects what the IS-IS work of
-#2765 to #2857 left open, and a few older items (2.1): choices made in
+#2765 to #2872 left open, and a few older items (2.1): choices made in
 merged PRs that the maintainer has not confirmed, defects found along
 the way and **not fixed**, and open design questions. A few daemon
 defects found during the same work are in section 4. The PR that fixes
@@ -80,6 +80,17 @@ alternative keeps the pin for one hold time.
   daemon writes `/var/run/zebra-rs.pid` by default. Since a9dfe52c
   (2026-05-20) no pid file is written without `--pid-file`. Either the
   default comes back or the text goes.
+
+### 1.7 SPF and the router's own links (#2872)
+
+- **SPF takes this router's first hops from its live adjacencies, not
+  from its own LSP.** An entry of the own LSP that pairs with no Up
+  adjacency is left out of the base, MT 2 and Flex-Algo graphs
+  (`own_entry_interfaces` in `isis/graph.rs`). The other way was to
+  build the own LSP before each SPF. The choice follows ISO 10589
+  Annex C.2.4, step 0, which takes the first hops from the adjacency
+  database. That was cited from memory: the ISO text is not in `rfc/`.
+- The LAN case is not covered by it; see 3.1.
 
 ## 2. Narrow metrics (`metric-style`)
 
@@ -188,6 +199,14 @@ metrics. Left open:
   `Lsdb::live`).
 - **The source MAC of a CSNP or PSNP is not compared** with the
   neighbour's.
+- **Two versions of an LSP with the same sequence number and different
+  checksums are read as the same.** `Recency` (`lsdb.rs`) compares the
+  sequence number and whether the LSP is a purge, not the checksum.
+  ISO 10589 7.3.16.2 treats this as LSP confusion. *Read* (#2792).
+- **A purge of an LSP that is not held is stored and sent on.**
+  `lsp_recv` takes no database entry the same way as a newer version
+  (`None | Some(Ordering::Greater)`). ISO 10589 7.3.16.4 a says to
+  acknowledge such a purge and not keep it. *Read* (#2792).
 - **Fragments of a router whose LSP number zero is missing or purged
   are still read** by the prefix maps and BGP-LS (not by the graphs, so
   no route comes of it). *Read* (#2816).
@@ -280,6 +299,11 @@ notes cover IS-IS over GRE (#2770), `min-lsp-arrival-time` off by
 default (#2781, #2788) and `lsp-gen-interval secondary-wait` (#2852).
 Left:
 
+- **Owed at the next cut**, merged after v26.12.3: #2871 (an
+  Adjacency-SID label is installed on its own link only, not on every
+  parallel link to the same neighbour) and #2872 (SPF takes this
+  router's own links from its adjacencies; a lost point-to-point
+  neighbour stops being a first hop at once).
 - #2777's PR description still blames the harness's one-second start
   sleep for a failure whose cause was a stop-then-start race on the vty
   address.
