@@ -1,0 +1,180 @@
+# `monitor`: stream log events to the session that asks — design & plan
+
+`gobgp monitor` prints events to the terminal that asked for them until
+Ctrl-C, without a config change and without the log. zebra-rs has the
+events — every trace macro emits a structured `tracing` event tagged
+`proto`, `category` and, per peer, `peer` — but they reach only the log,
+and only when a commit turns the category on. This plan adds a `monitor`
+command that streams those events to the asking session, and lets a
+session open a trace gate for as long as it watches.
+
+Status: **plan written 2026-12-16; PR 1 in progress.**
+
+## 0. What is already in the tree
+
+| Piece | State |
+|---|---|
+| Events | `bgp_fsm_trace!`, `bgp_packet_trace!`, `bgp_adj_in_trace!`, … (`bgp/tracing.rs`), the IS-IS / OSPF / RIB / FIB equivalents: `info!` events with `proto` and `category` fields; BGP's per-peer ones add `peer` |
+| Gates | config only. `Peer::trace_fsm()` = instance config ∪ neighbor config; `propagate_instance_tracing` copies the instance config onto every peer and every per-VRF task |
+| Subscriber | `rib/logging.rs` `setup_tracing_with_format`: one `tracing_subscriber::fmt()…with_env_filter(filter)…init()` per output × format (9) plus two fallbacks in `tracing_set`. The `EnvFilter` is **global**: with `RUST_LOG=warn`, an `info` event is disabled before any other consumer could see it |
+| Streaming RPC precedent | `zebra.config.v1` `Subscribe` (`vtyctl watch`): server stream, runs until the client goes |
+| Show path | `Show` streams, but `forward_show_stream` expects the answer to end; the vty shell captures the helper's whole output (`input=$(…)` in `_cli_exec`, `vty/additions/vty.sh`) and pages it after — an endless stream would never print |
+| Authorization | the vty interceptor (`VtyPeerInterceptor`): `ZEBRA_VTY_ALLOW_UIDS` allow-list and a session; `Show` needs no role |
+
+## 1. User-facing shape
+
+```
+monitor log [proto P] [category C] [peer A] [severity error|warn|info] [match WORD]
+monitor bgp [neighbor A] fsm | adj-in | adj-out | packet <type> [direction …] [detail]   (PR 3)
+```
+
+and the same from `vtyctl monitor …` (`--json` for one JSON object per
+line). Output runs until Ctrl-C (vty) or a signal (vtyctl).
+
+Text line:
+
+```
+2026-12-16T10:02:11.402Z  INFO bgp fsm 10.0.0.5: OpenConfirm -> Established packet=update
+% 37 events dropped
+```
+
+JSON line — the layout of `--log-format json`, so the same `jq` filters
+work on both:
+
+```json
+{"timestamp":"…","level":"INFO","target":"…","fields":{"message":"…","proto":"bgp","category":"fsm","peer":"10.0.0.5"}}
+```
+
+`severity`, not `level`: IS-IS events carry a `level` field of their own
+(L1 / L2).
+
+## 2. Design
+
+### 2.1 A monitor layer next to the log layer
+
+The subscriber becomes `registry().with(log_layer.with_filter(env_filter)).with(monitor_layer)`:
+the `EnvFilter` filters the log layer only, so `RUST_LOG` keeps deciding
+the log and no longer decides the monitor.
+
+`MonitorLayer` (`rib/monitor.rs`) holds a process-global table of
+subscriptions — id, filter, a bounded `mpsc::Sender`, a dropped counter.
+
+* **Filter of the layer itself:** `info` and above (`callsite_enabled`
+  says never below `info`; `max_level_hint` is `INFO`). The default log
+  is `info`, so the set of live call sites does not grow; a `debug!` /
+  `trace!` call site stays disabled even while a monitor runs. Per event,
+  `enabled` reads one atomic: no subscriber, no work.
+* **Per event, with subscribers:** the fields are visited once, each
+  subscription's filter is tested, a matching one gets the line
+  formatted (text or JSON, as it asked) and **`try_send`**. `on_event`
+  runs inside the protocol task: a slow terminal must never block BGP.
+  A full channel counts a drop; the next line that gets through carries
+  the count, and the client prints `% N events dropped`.
+* No logging while the table's write lock is held (`on_event` would take
+  the read lock on the same thread).
+
+### 2.2 The RPC
+
+`proto/vty.proto`:
+
+```proto
+message MonitorRequest {
+  string proto = 1;     // empty: any
+  string category = 2;  // empty: any
+  string peer = 3;      // empty: any — matches the `peer` field
+  string severity = 4;  // "error" | "warn" | "info"; empty: info
+  string match = 5;     // empty: any — substring of the message or a field value
+  bool json = 6;
+}
+message MonitorEvent { string line = 1; uint64 dropped = 2; }
+service Monitor { rpc Monitor(MonitorRequest) returns (stream MonitorEvent) {} }
+```
+
+Typed, not a command line: a program can call it without the CLI
+grammar, and the vty (PR 2) turns its parsed paths into the same
+request. Behind the vty interceptor, as `Show` is; no role needed.
+
+The server registers the subscription and spawns a forwarder that owns
+its handle. The forwarder selects on the next line and on the reply
+stream closing (`tx.closed()`): a client that goes — Ctrl-C, `kill -9`,
+a lost SSH session — ends the forwarder even when no event comes, and
+dropping the handle unregisters the subscription. In PR 3 that is what
+closes a gate the session opened.
+
+### 2.3 Gates a session opens (PR 3)
+
+Each gate gains a second source: config **or** an active monitor.
+`BgpTracing` gets a reference-counted `monitor` overlay (two sessions on
+`fsm` keep it open until both go); the BGP task changes it on
+subscribe / unsubscribe and calls `propagate_instance_tracing`, so peers
+and VRF tasks get it the way they get config.
+
+A trace on only for a monitor stays out of the log. The macros take one
+of two branches, each with its own call site:
+
+```rust
+if $peer.trace_fsm_config()       { tracing::info!(proto = "bgp", category = "fsm", …) }
+else if $peer.trace_fsm_monitor() { tracing::info!(target: "zebra_monitor", proto = "bgp", category = "fsm", …) }
+```
+
+The log layer's filter drops target `zebra_monitor`; the monitor layer
+takes both. `target` is fixed per call site, so a metadata-only filter
+tells them apart.
+
+### 2.4 The vty (PR 2)
+
+`monitor …` parses through `exec.yang` like any exec command (errors and
+completion for free). The reply is a new `ExecCode::MONITOR`;
+`vtyhelper` prints `Monitor`, and a new branch of `_cli_exec` runs
+`vtyhelper --monitor …` again **uncaptured and unpaged**, in the
+foreground. Ctrl-C ends the helper, the stream closes, the prompt
+returns.
+
+## 3. PRs, smallest first
+
+| PR | What | Gate change |
+|---|---|---|
+| 1 | Subscriber as registry + per-layer filters; `MonitorLayer`; the `Monitor` RPC; `vtyctl monitor`. Shows what is logged today — warnings, errors, configured traces — filtered, live, without the journal or root | no |
+| 2 | vty: `monitor log …` in `exec.yang`, `ExecCode::MONITOR`, the uncaptured `Monitor` branch of `vty.sh` | no |
+| 3 | BGP gates a session opens (`monitor bgp …`), target `zebra_monitor`, the overlay | yes |
+| 4 | IS-IS; OSPF v2 and v3 (one PR, one generic path); RIB / FIB | yes |
+
+Left out: typed best-path events (`gobgp monitor global rib`). They are
+not trace lines today and need new emit points in the Loc-RIB; a program
+that wants them has BMP's `loc-rib` (`bgp-bmp-plan.md`).
+
+## 4. Tests
+
+* Unit (PR 1): filter matching; text and JSON rendering; `try_send`
+  drops and the count on the next line; unregister on handle drop; an
+  event below `info` never reaches the layer. Driven through a local
+  subscriber (`tracing::subscriber::with_default`).
+* Live (PR 1): a daemon on its own vty socket, `vtyctl monitor` in the
+  background, a config change that logs; the line arrives; the
+  subscription is gone after the client is killed.
+* BDD (PR 3): monitor a neighbor's `fsm`, flap it: the transition is in
+  the monitor output and **not** in the daemon log (mutation-check that
+  negative first); after the client is killed a second flap traces
+  nothing; `show running-config` unchanged.
+
+## 5. Risks
+
+* Adj-RIB-Out under peer sharding and the shard workers read tracing
+  from process globals, not the per-peer copy (`set_trace_sharding`): the
+  overlay must reach them (PR 3).
+* `packet update detail` on many peers outruns any terminal: the drop
+  count is the design, not a fallback.
+* `TOKIO_CONSOLE=1` installs `console_subscriber` instead of the whole
+  stack: no monitor in that mode.
+
+## 6. Decisions
+
+Proposed in the design sketch (2026-12-16), go-ahead given for PR 1 on
+the same day; not individually confirmed:
+
+1. Monitor-opened traces stay out of the daemon log (§2.3).
+2. `monitor` needs the role `show` needs: none.
+3. Typed RIB events left out; BMP covers programs.
+4. *(PR 1)* The layer sees `info` and above only — never `debug` /
+   `trace` — so a monitor cannot make every call site in the daemon
+   live.

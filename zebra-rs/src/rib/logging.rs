@@ -4,12 +4,16 @@ use std::io;
 use chrono::Utc;
 use clap::ValueEnum;
 use serde_json::json;
-use tracing::{Event, Level, Subscriber};
+use tracing::level_filters::LevelFilter;
+use tracing::{Event, Subscriber};
 use tracing_appender::rolling;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::fmt;
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::util::SubscriberInitExt;
+use tracing_subscriber::{EnvFilter, Layer, Registry};
 
 #[derive(Debug, Clone)]
 pub enum LogFormat {
@@ -229,16 +233,33 @@ pub fn tracing_set(daemon_mode: bool, log_config: Option<LoggingConfig>) {
             )
             .unwrap_or_else(|e| {
                 eprintln!("Failed to setup file logging: {}, discarding logs", e);
-                tracing_subscriber::fmt()
-                    .with_max_level(Level::INFO)
-                    .with_writer(std::io::sink)
-                    .init();
+                let _ = install(
+                    fmt::layer()
+                        .with_writer(std::io::sink)
+                        .with_filter(LevelFilter::INFO),
+                );
             });
         } else {
             // In interactive mode, fallback to basic stdout
-            tracing_subscriber::fmt().with_max_level(Level::INFO).init();
+            let _ = install(fmt::layer().with_filter(LevelFilter::INFO));
         }
     });
+}
+
+/// Install `log` — the log layer, behind its own filter — as the
+/// process's subscriber, with the monitor layer beside it. The log's
+/// filter (`RUST_LOG`) decides the log only; the monitor has its own
+/// (`monitor.rs`).
+fn install<L>(log: L) -> anyhow::Result<()>
+where
+    L: Layer<Registry> + Send + Sync + 'static,
+{
+    tracing_subscriber::registry()
+        .with(log)
+        .with(super::monitor::layer())
+        .try_init()?;
+    super::monitor::set_installed();
+    Ok(())
 }
 
 pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> anyhow::Result<()> {
@@ -246,29 +267,32 @@ pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> an
 
     match (output, format) {
         (LoggingOutput::Stdout, LogFormat::Json) => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .json()
-                .with_target(false)
-                .with_thread_ids(false)
-                .with_file(true)
-                .with_line_number(true)
-                .init();
+            install(
+                fmt::layer()
+                    .json()
+                    .with_target(false)
+                    .with_thread_ids(false)
+                    .with_file(true)
+                    .with_line_number(true)
+                    .with_filter(filter),
+            )?;
         }
         (LoggingOutput::Stdout, LogFormat::Elasticsearch) => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .event_format(ElasticsearchFormatter)
-                .init();
+            install(
+                fmt::layer()
+                    .event_format(ElasticsearchFormatter)
+                    .with_filter(filter),
+            )?;
         }
         (LoggingOutput::Stdout, LogFormat::Terminal) => {
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_target(false)
-                .with_thread_ids(false)
-                .with_file(true)
-                .with_line_number(true)
-                .init();
+            install(
+                fmt::layer()
+                    .with_target(false)
+                    .with_thread_ids(false)
+                    .with_file(true)
+                    .with_line_number(true)
+                    .with_filter(filter),
+            )?;
         }
         (LoggingOutput::Syslog, LogFormat::Elasticsearch) => {
             #[cfg(unix)]
@@ -314,11 +338,12 @@ pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> an
                 }
 
                 let syslog_writer = SyslogWriter::new()?;
-                tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .event_format(ElasticsearchFormatter)
-                    .with_writer(Mutex::new(syslog_writer))
-                    .init();
+                install(
+                    fmt::layer()
+                        .event_format(ElasticsearchFormatter)
+                        .with_writer(Mutex::new(syslog_writer))
+                        .with_filter(filter),
+                )?;
             }
             #[cfg(not(unix))]
             {
@@ -369,16 +394,17 @@ pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> an
                 }
 
                 let syslog_writer = SyslogWriter::new()?;
-                tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .json()
-                    .with_writer(Mutex::new(syslog_writer))
-                    .with_target(false)
-                    .with_thread_ids(false)
-                    .with_file(true)
-                    .with_line_number(true)
-                    .with_ansi(false)
-                    .init();
+                install(
+                    fmt::layer()
+                        .json()
+                        .with_writer(Mutex::new(syslog_writer))
+                        .with_target(false)
+                        .with_thread_ids(false)
+                        .with_file(true)
+                        .with_line_number(true)
+                        .with_ansi(false)
+                        .with_filter(filter),
+                )?;
             }
             #[cfg(not(unix))]
             {
@@ -429,15 +455,16 @@ pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> an
                 }
 
                 let syslog_writer = SyslogWriter::new()?;
-                tracing_subscriber::fmt()
-                    .with_env_filter(filter)
-                    .with_writer(Mutex::new(syslog_writer))
-                    .with_target(false)
-                    .with_thread_ids(false)
-                    .with_file(true)
-                    .with_line_number(true)
-                    .with_ansi(false)
-                    .init();
+                install(
+                    fmt::layer()
+                        .with_writer(Mutex::new(syslog_writer))
+                        .with_target(false)
+                        .with_thread_ids(false)
+                        .with_file(true)
+                        .with_line_number(true)
+                        .with_ansi(false)
+                        .with_filter(filter),
+                )?;
             }
         }
         (LoggingOutput::File(path), LogFormat::Elasticsearch) => {
@@ -521,11 +548,12 @@ pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> an
                 .ok_or_else(|| anyhow::anyhow!("Invalid log filename"))?;
 
             let writer = rolling::never(log_dir, log_filename);
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .event_format(ElasticsearchFormatter)
-                .with_writer(writer)
-                .init();
+            install(
+                fmt::layer()
+                    .event_format(ElasticsearchFormatter)
+                    .with_writer(writer)
+                    .with_filter(filter),
+            )?;
         }
         (LoggingOutput::File(path), LogFormat::Json) => {
             // Create a safe fallback path for log files
@@ -608,16 +636,17 @@ pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> an
                 .ok_or_else(|| anyhow::anyhow!("Invalid log filename"))?;
 
             let writer = rolling::never(log_dir, log_filename);
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .json()
-                .with_writer(writer)
-                .with_target(false)
-                .with_thread_ids(false)
-                .with_file(true)
-                .with_line_number(true)
-                .with_ansi(false)
-                .init();
+            install(
+                fmt::layer()
+                    .json()
+                    .with_writer(writer)
+                    .with_target(false)
+                    .with_thread_ids(false)
+                    .with_file(true)
+                    .with_line_number(true)
+                    .with_ansi(false)
+                    .with_filter(filter),
+            )?;
         }
         (LoggingOutput::File(path), LogFormat::Terminal) => {
             // Create a safe fallback path for log files
@@ -700,15 +729,16 @@ pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> an
                 .ok_or_else(|| anyhow::anyhow!("Invalid log filename"))?;
 
             let writer = rolling::never(log_dir, log_filename);
-            tracing_subscriber::fmt()
-                .with_env_filter(filter)
-                .with_writer(writer)
-                .with_target(false)
-                .with_thread_ids(false)
-                .with_file(true)
-                .with_line_number(true)
-                .with_ansi(false)
-                .init();
+            install(
+                fmt::layer()
+                    .with_writer(writer)
+                    .with_target(false)
+                    .with_thread_ids(false)
+                    .with_file(true)
+                    .with_line_number(true)
+                    .with_ansi(false)
+                    .with_filter(filter),
+            )?;
         }
     }
     Ok(())

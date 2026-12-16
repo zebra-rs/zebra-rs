@@ -12,6 +12,7 @@ pub use manager::event_loop;
 pub use manager::feature_enabled;
 pub use resolver::resume_resolver;
 
+mod monitor;
 mod serve;
 pub use serve::Cli;
 pub use serve::VtyAddr;
