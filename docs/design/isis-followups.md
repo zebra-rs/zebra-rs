@@ -1,12 +1,11 @@
 # IS-IS — follow-ups not fixed
 
-Status as of 2026-12-13 (main `aef3afbf`). This file collects what the
-IS-IS work of #2765 to #2857 left open, and a few older items (2.1):
-choices made in merged PRs that the maintainer has not confirmed,
-defects found along the way and **not fixed**, and open design
-questions. A few daemon defects found during the same work are in
-section 4. No IS-IS or daemon code has changed since 2026-12-09
-(`ba07f83f`): every item of sections 1 to 5 is still open.
+Status as of 2026-12-16. This file collects what the IS-IS work of
+#2765 to #2857 left open, and a few older items (2.1): choices made in
+merged PRs that the maintainer has not confirmed, defects found along
+the way and **not fixed**, and open design questions. A few daemon
+defects found during the same work are in section 4. The PR that fixes
+an item takes it out of this file.
 
 Each defect says how it was found: *seen* (in a run), *measured* (a run
 with numbers), or *read* (in the code, not reproduced). Where it helps,
@@ -132,10 +131,13 @@ metrics. Left open:
   still reach 5 s deep in a burst (`lsp-gen-interval maximum-wait`).
   Fixing it means building the own LSP before SPF, or having SPF read
   the new neighbour table. Needs a design choice.
-- **An Adjacency-SID label gets a next hop on every parallel link to
-  the neighbour at that level.** Label 15000 is installed via `i1` and
-  `i2` at once. `build_adjacency_ilm` resolves by system ID over all
-  links. *Measured* (in the #2832 follow-ups).
+- **A TI-LFA repair may name the Adjacency-SID of the wrong parallel
+  link.** `adj_sid_label_for_link` (`tilfa.rs`) takes the first Adj-SID
+  under any IS reachability entry that names the far router: with
+  parallel links between two routers of the repair path, it can be the
+  label of a link other than the one the repair runs over. The traffic
+  still reaches the same router. *Read* (while fixing the Adjacency-SID
+  next hops of parallel links).
 - **Mirror SID repair across levels.** A level-1 route in use has no
   in-route Mirror SID repair when only level 2 has the Mirror SID.
   *Seen* (#2844).
