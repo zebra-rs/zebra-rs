@@ -53,13 +53,16 @@ impl Monitor for MonitorService {
                 "this daemon's logging has no monitor (TOKIO_CONSOLE)",
             ));
         }
+        // Counted per uid: the peer's credentials on the Unix socket,
+        // none over TCP.
+        let owner = request
+            .extensions()
+            .get::<tonic::transport::server::UdsConnectInfo>()
+            .and_then(|info| info.peer_cred)
+            .map(|cred| cred.uid());
         let spec = spec(request.get_ref())?;
-        let (handle, lines) = monitor::subscribe(spec).ok_or_else(|| {
-            Status::resource_exhausted(format!(
-                "{} monitors are running already",
-                monitor::MONITOR_MAX
-            ))
-        })?;
+        let (handle, lines) = monitor::subscribe(spec, owner)
+            .map_err(|refused| Status::resource_exhausted(refused.to_string()))?;
         let (tx, rx) = mpsc::channel(16);
         tokio::spawn(forward(handle, lines, tx));
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -140,7 +143,7 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_goes_ends_the_subscription() {
         let before = monitor::subscriptions();
-        let (handle, lines) = monitor::subscribe(MonitorSpec::default()).unwrap();
+        let (handle, lines) = monitor::subscribe(MonitorSpec::default(), None).unwrap();
         assert_eq!(monitor::subscriptions(), before + 1);
         let (tx, rx) = mpsc::channel(1);
         let task = tokio::spawn(forward(handle, lines, tx));

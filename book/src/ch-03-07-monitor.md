@@ -76,10 +76,14 @@ With `--json` the note is a line of its own, `{"dropped":37}`.
 
 ## Limits
 
-At most 16 monitors run at once; another is refused until one ends.
+A user runs at most 4 monitors at once, and all users but root at most
+16 together; another is refused until one ends. Root's are not counted
+in the 16.
+
 In the text form, control characters that a terminal would act on —
 escape sequences a BGP peer could put in a hostname or a shutdown
-message — are written out as `\u{1b}`.
+message — are written out as `\u{1b}`, and the lines after a line feed
+in an event are indented, so they cannot pass for events of their own.
 
 ## Exit status
 

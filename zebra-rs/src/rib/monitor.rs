@@ -35,10 +35,38 @@ use tracing_subscriber::registry::LookupSpan;
 /// Lines a subscription holds for its client before it counts drops.
 pub const MONITOR_QUEUE: usize = 1024;
 
-/// Subscriptions at once. Each one is matched against every event in
-/// the task that logged it: without a limit, clients that open many
-/// would slow every protocol down.
+/// Subscriptions at once, of every client but root. Each one is
+/// matched against every event in the task that logged it: without a
+/// limit, clients that open many would slow every protocol down. Root's
+/// are not counted here, so no other user can lock it out.
 pub const MONITOR_MAX: usize = 16;
+
+/// Subscriptions at once of one uid (root included), or of the clients
+/// without credentials (TCP) together.
+pub const MONITOR_PER_UID: usize = 4;
+
+/// Why a subscription was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// [`MONITOR_MAX`] are running already.
+    Full,
+    /// [`MONITOR_PER_UID`] of this client's uid are running already.
+    OwnerFull,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Refused::Full => write!(f, "{MONITOR_MAX} monitors are running already"),
+            Refused::OwnerFull => {
+                write!(
+                    f,
+                    "{MONITOR_PER_UID} monitors of this user are running already"
+                )
+            }
+        }
+    }
+}
 
 /// What a client asked to see. `None` matches anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,22 +218,29 @@ impl MonitorSpec {
     }
 }
 
-/// A control character a terminal would act on: every one but line
-/// feed and tab.
+/// A control character a terminal would act on: every one but tab.
+/// Line feed counts: it would start what reads as an event of its own.
 fn acted_on(c: char) -> bool {
-    c.is_control() && c != '\n' && c != '\t'
+    c.is_control() && c != '\t'
 }
 
+/// Where a line feed leaves the next line: indented, so that no text an
+/// event carries can start a line that reads as an event of its own.
+const CONTINUATION: &str = "\n    ";
+
 /// `s` with the control characters a terminal would act on written out
-/// as `\u{1b}`. An event can carry what a peer sent — a hostname, a
-/// shutdown message — and the text form goes straight to a terminal.
+/// as `\u{1b}`, and a line feed followed by an indent. An event can
+/// carry what a peer sent — a hostname, a shutdown message — and the
+/// text form goes straight to a terminal.
 fn terminal_safe(s: &str) -> Cow<'_, str> {
     if !s.chars().any(acted_on) {
         return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
-        if acted_on(c) {
+        if c == '\n' {
+            out.push_str(CONTINUATION);
+        } else if acted_on(c) {
             let _ = write!(out, "\\u{{{:x}}}", c as u32);
         } else {
             out.push(c);
@@ -267,6 +302,8 @@ fn render_json(now: DateTime<Utc>, level: Level, target: &str, fields: &Fields) 
 
 struct Subscription {
     id: u64,
+    /// The client's uid; `None` without credentials (TCP).
+    owner: Option<u32>,
     spec: MonitorSpec,
     tx: mpsc::Sender<MonitorLine>,
     dropped: AtomicU64,
@@ -298,17 +335,19 @@ pub struct MonitorTable {
 }
 
 impl MonitorTable {
-    /// Add a subscription. It lasts as long as the handle. `None` when
-    /// [`MONITOR_MAX`] are running already.
+    /// Add a subscription for the client of uid `owner`. It lasts as
+    /// long as the handle.
     pub fn subscribe(
         self: &Arc<Self>,
         spec: MonitorSpec,
         queue: usize,
-    ) -> Option<(MonitorHandle, mpsc::Receiver<MonitorLine>)> {
+        owner: Option<u32>,
+    ) -> Result<(MonitorHandle, mpsc::Receiver<MonitorLine>), Refused> {
         let (tx, rx) = mpsc::channel(queue);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let sub = Arc::new(Subscription {
             id,
+            owner,
             spec,
             tx,
             dropped: AtomicU64::new(0),
@@ -316,8 +355,11 @@ impl MonitorTable {
         // Nothing may log while the write lock is held: `dispatch` would
         // take the read lock on this thread.
         let mut subs = self.subs.write().unwrap_or_else(|e| e.into_inner());
-        if subs.len() >= MONITOR_MAX {
-            return None;
+        if subs.iter().filter(|s| s.owner == owner).count() >= MONITOR_PER_UID {
+            return Err(Refused::OwnerFull);
+        }
+        if owner != Some(0) && subs.iter().filter(|s| s.owner != Some(0)).count() >= MONITOR_MAX {
+            return Err(Refused::Full);
         }
         subs.push(sub.clone());
         self.active.store(subs.len(), Ordering::Relaxed);
@@ -326,7 +368,7 @@ impl MonitorTable {
             table: self.clone(),
             sub,
         };
-        Some((handle, rx))
+        Ok((handle, rx))
     }
 
     fn remove(&self, id: u64) {
@@ -470,10 +512,12 @@ pub fn subscriptions() -> usize {
     TABLE.len()
 }
 
-/// Subscribe to the daemon's events. `None` when [`MONITOR_MAX`] are
-/// running already.
-pub fn subscribe(spec: MonitorSpec) -> Option<(MonitorHandle, mpsc::Receiver<MonitorLine>)> {
-    TABLE.subscribe(spec, MONITOR_QUEUE)
+/// Subscribe to the daemon's events for the client of uid `owner`.
+pub fn subscribe(
+    spec: MonitorSpec,
+    owner: Option<u32>,
+) -> Result<(MonitorHandle, mpsc::Receiver<MonitorLine>), Refused> {
+    TABLE.subscribe(spec, MONITOR_QUEUE, owner)
 }
 
 #[cfg(test)]
@@ -628,8 +672,18 @@ mod tests {
             ),
             "{line}"
         );
-        // Line feed and tab are left as they are.
-        assert_eq!(terminal_safe("a\n\tb"), "a\n\tb");
+        // Tab is left as it is; a line after a line feed is indented, so
+        // no text can start a line that reads as an event.
+        assert_eq!(terminal_safe("a\tb"), "a\tb");
+        let forged = render_text(
+            now(),
+            Level::INFO,
+            &fields("up\n2026-12-16T10:02:11.402Z  WARN forged", &[]),
+        );
+        assert_eq!(
+            forged,
+            "2026-12-16T10:02:11.402Z  INFO up\n    2026-12-16T10:02:11.402Z  WARN forged"
+        );
     }
 
     #[test]
@@ -647,7 +701,7 @@ mod tests {
     #[test]
     fn a_full_queue_counts_drops_and_the_next_line_carries_them() {
         let table = Arc::new(MonitorTable::default());
-        let (handle, mut rx) = table.subscribe(MonitorSpec::default(), 2).unwrap();
+        let (handle, mut rx) = table.subscribe(MonitorSpec::default(), 2, None).unwrap();
         for _ in 0..5 {
             table.dispatch(Level::INFO, "t", &bgp_fsm());
         }
@@ -663,7 +717,7 @@ mod tests {
     #[test]
     fn drops_with_no_line_after_are_left_for_the_handle() {
         let table = Arc::new(MonitorTable::default());
-        let (handle, _rx) = table.subscribe(MonitorSpec::default(), 1).unwrap();
+        let (handle, _rx) = table.subscribe(MonitorSpec::default(), 1, None).unwrap();
         for _ in 0..4 {
             table.dispatch(Level::INFO, "t", &bgp_fsm());
         }
@@ -674,7 +728,7 @@ mod tests {
     #[test]
     fn each_subscription_gets_its_own_form() {
         let table = Arc::new(MonitorTable::default());
-        let (_h1, mut text) = table.subscribe(MonitorSpec::default(), 4).unwrap();
+        let (_h1, mut text) = table.subscribe(MonitorSpec::default(), 4, None).unwrap();
         let (_h2, mut json) = table
             .subscribe(
                 MonitorSpec {
@@ -682,6 +736,7 @@ mod tests {
                     ..Default::default()
                 },
                 4,
+                None,
             )
             .unwrap();
         let (_h3, mut isis) = table
@@ -691,6 +746,7 @@ mod tests {
                     ..Default::default()
                 },
                 4,
+                None,
             )
             .unwrap();
         table.dispatch(Level::INFO, "t", &bgp_fsm());
@@ -703,18 +759,68 @@ mod tests {
     fn no_more_than_the_limit_at_once() {
         let table = Arc::new(MonitorTable::default());
         let held: Vec<_> = (0..MONITOR_MAX)
-            .map(|_| table.subscribe(MonitorSpec::default(), 1).unwrap())
+            .map(|i| {
+                let uid = 1000 + (i / MONITOR_PER_UID) as u32;
+                table
+                    .subscribe(MonitorSpec::default(), 1, Some(uid))
+                    .unwrap()
+            })
             .collect();
-        assert!(table.subscribe(MonitorSpec::default(), 1).is_none());
+        assert_eq!(
+            table.subscribe(MonitorSpec::default(), 1, Some(2000)).err(),
+            Some(Refused::Full)
+        );
+        // Root is not counted with the others: no user locks it out.
+        let root: Vec<_> = (0..MONITOR_PER_UID)
+            .map(|_| table.subscribe(MonitorSpec::default(), 1, Some(0)).unwrap())
+            .collect();
+        assert_eq!(
+            table.subscribe(MonitorSpec::default(), 1, Some(0)).err(),
+            Some(Refused::OwnerFull)
+        );
         drop(held);
-        assert!(table.subscribe(MonitorSpec::default(), 1).is_some());
+        drop(root);
+        assert!(
+            table
+                .subscribe(MonitorSpec::default(), 1, Some(2000))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn no_more_than_the_limit_of_one_user() {
+        let table = Arc::new(MonitorTable::default());
+        let held: Vec<_> = (0..MONITOR_PER_UID)
+            .map(|_| {
+                table
+                    .subscribe(MonitorSpec::default(), 1, Some(1000))
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(
+            table.subscribe(MonitorSpec::default(), 1, Some(1000)).err(),
+            Some(Refused::OwnerFull)
+        );
+        // Another user is not held back by it.
+        assert!(
+            table
+                .subscribe(MonitorSpec::default(), 1, Some(1001))
+                .is_ok()
+        );
+        // The clients without credentials share one allowance.
+        let tcp: Vec<_> = (0..MONITOR_PER_UID)
+            .map(|_| table.subscribe(MonitorSpec::default(), 1, None).unwrap())
+            .collect();
+        assert!(table.subscribe(MonitorSpec::default(), 1, None).is_err());
+        drop(held);
+        drop(tcp);
     }
 
     #[test]
     fn dropping_the_handle_ends_the_subscription() {
         let table = Arc::new(MonitorTable::default());
-        let (h1, _rx1) = table.subscribe(MonitorSpec::default(), 4).unwrap();
-        let (h2, _rx2) = table.subscribe(MonitorSpec::default(), 4).unwrap();
+        let (h1, _rx1) = table.subscribe(MonitorSpec::default(), 4, None).unwrap();
+        let (h2, _rx2) = table.subscribe(MonitorSpec::default(), 4, None).unwrap();
         assert_eq!(table.len(), 2);
         drop(h1);
         assert_eq!(table.len(), 1);
@@ -730,7 +836,7 @@ mod tests {
     fn the_layer_takes_info_and_above_from_a_subscriber() {
         let table = Arc::new(MonitorTable::default());
         let subscriber = tracing_subscriber::registry().with(layer_for(table.clone()));
-        let (handle, mut rx) = table.subscribe(MonitorSpec::default(), 8).unwrap();
+        let (handle, mut rx) = table.subscribe(MonitorSpec::default(), 8, None).unwrap();
         tracing::subscriber::with_default(subscriber, || {
             tracing::info!(proto = "bgp", peer = %"10.0.0.5", "monitor-test info line");
             tracing::debug!(proto = "bgp", "monitor-test debug line");

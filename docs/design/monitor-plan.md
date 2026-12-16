@@ -70,12 +70,16 @@ subscriptions — id, filter, a bounded `mpsc::Sender`, a dropped counter.
   runs inside the protocol task: a slow terminal must never block BGP.
   A full channel counts a drop; the next line that gets through carries
   the count, and the client prints `% N events dropped`.
-* At most `MONITOR_MAX` (16) subscriptions at once; the next client is
-  refused with `ResourceExhausted`. Each one is matched against every
-  event in the task that logged it.
+* At most `MONITOR_PER_UID` (4) subscriptions of one uid (by the Unix
+  socket's peer credentials; the TCP clients share one allowance), and
+  `MONITOR_MAX` (16) of every uid but root together — root's are not
+  counted there, so no user locks it out. A refused client gets
+  `ResourceExhausted`. Each subscription is matched against every event
+  in the task that logged it.
 * The text form writes out the control characters a terminal would act
-  on (`\u{1b}`): an event can carry what a peer sent. Line feed and tab
-  stay. JSON is escaped by its encoder.
+  on (`\u{1b}`): an event can carry what a peer sent. A line feed is
+  followed by an indent, so that no text can start a line that reads as
+  an event of its own; tab stays. JSON is escaped by its encoder.
 * No logging while the table's write lock is held (`on_event` would take
   the read lock on the same thread).
 
