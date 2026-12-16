@@ -257,8 +257,10 @@ change that comes after that LSP, while the burst lasts, waits
 200 ms, the next one 400 ms, and so on up to five seconds. A burst
 ends when no LSP was built for twice the maximum wait, ten seconds.
 Everything that waits on the router's own LSP follows these waits:
-its neighbours' routes through it, and its own routes after an
-adjacency is lost, since the router's SPF reads its own LSP too.
+its neighbours' routes through it, for one. Its own routes do not
+wait for it when an adjacency is lost: its SPF takes its own links
+from the adjacencies that are up (see
+[Links: used when both ends report them](ch-07-00-isis.md#links-used-when-both-ends-report-them)).
 
 Releases up to v26.12.2 had a secondary wait of 5000 ms, the default
 of classic IOS: every LSP of a burst after the first waited five

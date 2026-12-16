@@ -5241,6 +5241,7 @@ mod two_way_tests {
         domain, internal, neighbours, routes, routes_v6, wide_neighbours, wide_prefixes,
     };
     use crate::isis::config::MetricStyle;
+    use crate::isis::level::Level;
 
     fn route(prefix: &str, metric: u32, ifindex: u32) -> (String, (u32, bool, Vec<u32>)) {
         (prefix.to_string(), (metric, false, vec![ifindex]))
@@ -5301,6 +5302,52 @@ mod two_way_tests {
         assert_eq!(
             routes(&mut isis),
             BTreeMap::from([route("192.0.2.0/24", 40, 7)])
+        );
+    }
+
+    /// Router 10 is behind routers 9 and 8, and advertises
+    /// 192.0.2.0/24: through 9 at 40, through 8 at 80. The adjacency to 9
+    /// is lost, and SPF runs before our LSP is rebuilt: the LSP still
+    /// lists 9, and 9 still lists us. The route goes through 8 at once.
+    /// The path through 9 was the shorter, it had no interface to leave
+    /// by, and there was no route until our LSP no longer listed 9.
+    #[tokio::test]
+    async fn an_adjacency_lost_before_our_lsp_is_rebuilt_is_no_path() {
+        let lsps = vec![
+            (9, vec![wide_neighbours(&[(0, 10), (10, 10)])]),
+            (8, vec![wide_neighbours(&[(0, 50), (10, 10)])]),
+            (
+                10,
+                vec![
+                    wide_neighbours(&[(9, 10), (8, 10)]),
+                    wide_prefixes(&[("192.0.2.0/24", 20)]),
+                ],
+            ),
+        ];
+        let v6 = [(10, "2001:db8::/64", 20)];
+        let mut isis = domain(MetricStyle::Wide, &[(7, 9, 10), (8, 8, 50)], lsps);
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([route("192.0.2.0/24", 40, 7)])
+        );
+        assert_eq!(
+            routes_v6(&mut isis, &v6, false),
+            BTreeMap::from([("2001:db8::/64".to_string(), 40)])
+        );
+
+        // What `nfsm::nbr_hold_timer_expire` does to a point-to-point
+        // link: the adjacency and the neighbour go, the LSP is asked for.
+        let link = isis.links.map.get_mut(&7).unwrap();
+        *link.state.adj.get_mut(&Level::L2) = None;
+        link.state.nbrs.get_mut(&Level::L2).clear();
+
+        assert_eq!(
+            routes(&mut isis),
+            BTreeMap::from([route("192.0.2.0/24", 80, 8)])
+        );
+        assert_eq!(
+            routes_v6(&mut isis, &v6, false),
+            BTreeMap::from([("2001:db8::/64".to_string(), 80)])
         );
     }
 

@@ -122,15 +122,16 @@ metrics. Left open:
 
 ### 3.1 Routing
 
-- **SPF runs on the old own LSP against the new neighbour table.** After
-  an adjacency is lost, SPF runs at once while the router's own LSP
-  still lists the neighbour, so the routes behind the adjacency are
-  gone until the LSP is rebuilt. *Measured* before #2852: no route for
-  5.2 s when the change came 12 s after start, 0.5 s when it came 20 s
-  after. Since #2852 the gap is 50 to 200 ms in the usual case, and can
-  still reach 5 s deep in a burst (`lsp-gen-interval maximum-wait`).
-  Fixing it means building the own LSP before SPF, or having SPF read
-  the new neighbour table. Needs a design choice.
+- **A LAN member that is lost is still a path until the pseudonode's
+  LSP drops it.** SPF takes this router's own links from its
+  adjacencies (the own LSP's entries that still pair with one), so a
+  lost point-to-point neighbour is no first hop at once. On a LAN the
+  router's own entry is the pseudonode, whose adjacency stays; the
+  members are listed by the pseudonode's LSP, which the Designated IS
+  rebuilds after `lsp-gen-interval`. Until then the shortest path to
+  what is behind a lost member goes through it, has no next hop, and
+  the routes behind it are gone though another way is up. *Read*, not
+  run.
 - **A TI-LFA repair may name the Adjacency-SID of the wrong parallel
   link.** `adj_sid_label_for_link` (`tilfa.rs`) takes the first Adj-SID
   under any IS reachability entry that names the far router: with

@@ -434,16 +434,20 @@ pub fn graph(
             if top.lsdb.get(&level).live_get(&neighbor_lsp_id).is_none() {
                 continue;
             }
+            let link_id = if own_router_lsp {
+                // An entry of ours with no adjacency left is no path:
+                // see `own_entry_interfaces`.
+                let Some(&ifindex) = own_ifindex.get(&entry_key) else {
+                    continue;
+                };
+                ifindex
+            } else {
+                0
+            };
             let to_id = top
                 .lsp_map
                 .get_mut(&level)
                 .get(&neighbor_lsp_id.neighbor_id());
-
-            let link_id = if own_router_lsp {
-                own_ifindex.get(&entry_key).copied().unwrap_or(0)
-            } else {
-                0
-            };
 
             let link = spf::Link::with_id(node_id, to_id, metric, link_id);
             if let Some(from_id) = graph.get_mut(&node_id) {
@@ -743,10 +747,12 @@ fn process_outgoing_links_mt2(
     // routers' LSPs carry link_id = 0, as in graph().
     for (position, entry) in ReachTopology::Mt2.entries(lsp).enumerate() {
         let link_id = if own_router_lsp {
-            own_ifindex
-                .get(&(lsp.lsp_id, position))
-                .copied()
-                .unwrap_or(0)
+            // An entry of ours with no adjacency left is no path: see
+            // `own_entry_interfaces`.
+            let Some(&ifindex) = own_ifindex.get(&(lsp.lsp_id, position)) else {
+                continue;
+            };
+            ifindex
         } else {
             0
         };
@@ -893,7 +899,12 @@ pub fn graph_flex_algo(
 
         for (position, entry_reach) in ReachTopology::Base.entries(lsp).enumerate() {
             let own_ifx = if own_router_lsp {
-                own_ifindex.get(&(lsp.lsp_id, position)).copied()
+                // An entry of ours with no adjacency left is no path, and
+                // no link reported either: see `own_entry_interfaces`.
+                let Some(&ifindex) = own_ifindex.get(&(lsp.lsp_id, position)) else {
+                    continue;
+                };
+                Some(ifindex)
             } else {
                 None
             };
@@ -1177,6 +1188,16 @@ struct OwnEntry {
 /// links that differ therefore pair exactly, and identical ones still get
 /// one interface each. `link_metric` is the metric this router advertises
 /// for a link in the topology, `None` for a link that is not in it.
+///
+/// An entry no interface takes is one whose adjacency is gone since the
+/// LSP was built, and the graphs leave it out: the first hops of SPF are
+/// this router's adjacencies as they are (ISO 10589 Annex C.2.4, Step 0
+/// pre-loads TENT from the adjacency database), not as the LSP last
+/// listed them. SPF runs as soon as an adjacency is lost, and the LSP is
+/// rebuilt after `lsp-gen-interval`. In between, a path through the lost
+/// neighbour was the shortest, it had no interface to leave by, and the
+/// routes behind it were gone until the LSP was rebuilt, though another
+/// way to them was up.
 fn own_entry_interfaces(
     own: impl Iterator<Item = OwnEntry>,
     links: &IsisLinks,
@@ -1765,7 +1786,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod two_way_tests {
+pub(in crate::isis) mod two_way_tests {
     //! The two-way connectivity check, in each of the three graphs: a
     //! link from one system to another is in the graph only when the
     //! second reports a link back to the first.
@@ -1896,7 +1917,74 @@ mod two_way_tests {
                     .insert(sys_id, BTreeSet::from([128]));
             }
         }
+        adjacencies(&mut isis);
         isis
+    }
+
+    /// A link of this router, in the base topology and in the IPv6 one,
+    /// with its level-2 adjacency up to `to`: a router, or the
+    /// pseudonode of a LAN.
+    fn adjacent_link(ifindex: u32, to: IsisNeighborId) -> IsisLink {
+        let (ptx, prx) = tokio::sync::mpsc::unbounded_channel();
+        Box::leak(Box::new(prx));
+        let mut link = IsisLink {
+            ifindex,
+            ptx,
+            read_task: tokio::spawn(async {}),
+            flags: netlink_packet_route::link::LinkFlags::empty(),
+            circuit_id: 0,
+            config: crate::isis::link::LinkConfig::default(),
+            state: crate::isis::link::LinkState::default(),
+            timer: crate::isis::link::LinkTimer::default(),
+        };
+        link.config.enable.v6 = true;
+        *link.state.adj.get_mut(&Level::L2) = Some((to, None));
+        link
+    }
+
+    /// The adjacencies this router's own LSPs list: a link for each of
+    /// its entries, in the topology that lists a neighbour the most
+    /// times. An entry of ours is a path only while the adjacency it
+    /// was built from is up.
+    pub(in crate::isis) fn adjacencies(isis: &mut Isis) {
+        let mut wanted: BTreeMap<IsisNeighborId, usize> = BTreeMap::new();
+        let count = |kind: u8, to: IsisNeighborId, per: &mut BTreeMap<_, usize>| {
+            *per.entry((kind, to)).or_default() += 1;
+        };
+        let mut per: BTreeMap<(u8, IsisNeighborId), usize> = BTreeMap::new();
+        for lsa in isis.lsdb.get(&Level::L2).map.values() {
+            if !lsa.originated || lsa.lsp.lsp_id.is_pseudo() {
+                continue;
+            }
+            for tlv in &lsa.lsp.tlvs {
+                match tlv {
+                    IsisTlv::ExtIsReach(reach) => reach
+                        .entries
+                        .iter()
+                        .for_each(|e| count(0, e.neighbor_id, &mut per)),
+                    IsisTlv::IsReach(reach) => reach
+                        .entries
+                        .iter()
+                        .for_each(|e| count(1, e.neighbor_id, &mut per)),
+                    IsisTlv::MtIsReach(reach) => reach
+                        .entries
+                        .iter()
+                        .for_each(|e| count(2, e.neighbor_id, &mut per)),
+                    _ => {}
+                }
+            }
+        }
+        for ((_, to), n) in per {
+            let most = wanted.entry(to).or_default();
+            *most = (*most).max(n);
+        }
+        let mut ifindex = 100;
+        for (to, n) in wanted {
+            for _ in 0..n {
+                isis.links.insert(ifindex, adjacent_link(ifindex, to));
+                ifindex += 1;
+            }
+        }
     }
 
     /// The graph's links, each from the system that reports it.
@@ -2180,7 +2268,7 @@ mod lifetime_tests {
 
     /// The links of the base topology, of the IPv6 topology and of
     /// algorithm 128, in that order.
-    fn links_of_each_graph(isis: &mut Isis) -> [BTreeSet<(Node, Node)>; 3] {
+    pub(super) fn links_of_each_graph(isis: &mut Isis) -> [BTreeSet<(Node, Node)>; 3] {
         let (base, _, _) = graph(&mut isis.top(), Level::L2);
         let base = links(isis, &base);
         let (ipv6, _, _) = graph_mt2(&mut isis.top(), Level::L2);
@@ -2192,11 +2280,11 @@ mod lifetime_tests {
     }
 
     /// The neighbours `to`, in the base topology and in the IPv6 one.
-    fn both(to: &[Node]) -> Vec<IsisTlv> {
+    pub(super) fn both(to: &[Node]) -> Vec<IsisTlv> {
         vec![wide(to), mt2(to)]
     }
 
-    fn two_way(pairs: &[(Node, Node)]) -> BTreeSet<(Node, Node)> {
+    pub(super) fn two_way(pairs: &[(Node, Node)]) -> BTreeSet<(Node, Node)> {
         pairs
             .iter()
             .flat_map(|(a, b)| [(*a, *b), (*b, *a)])
@@ -2204,7 +2292,7 @@ mod lifetime_tests {
     }
 
     /// The same links in each of the three graphs.
-    fn in_each(links: BTreeSet<(Node, Node)>) -> [BTreeSet<(Node, Node)>; 3] {
+    pub(super) fn in_each(links: BTreeSet<(Node, Node)>) -> [BTreeSet<(Node, Node)>; 3] {
         [links.clone(), links.clone(), links]
     }
 
@@ -2295,5 +2383,102 @@ mod lifetime_tests {
             let (left, _, _) = graph(&mut isis.top(), Level::L2);
             assert_eq!(links(&isis, &left), BTreeSet::new(), "{style}");
         }
+    }
+}
+
+#[cfg(test)]
+mod own_adjacency_tests {
+    //! The first hops of SPF are this router's adjacencies as they are,
+    //! in each of the three graphs: an entry of our own LSP whose
+    //! adjacency is gone since the LSP was built is no link.
+    use super::lifetime_tests::{both, in_each, links_of_each_graph, two_way};
+    use super::two_way_tests::{Node, US, id, isis};
+    use super::*;
+    use crate::isis::inst::Isis;
+
+    /// The adjacency of the link our LSP pairs with `to` goes, as
+    /// `nfsm::nbr_hold_timer_expire` takes it off a point-to-point link.
+    fn lose_one(isis: &mut Isis, to: Node) {
+        let link = isis
+            .links
+            .map
+            .values_mut()
+            .find(|link| link.state.adj.l2.is_some_and(|(adj, _)| adj == id(to)))
+            .expect("a link with the adjacency");
+        link.state.adj.l2 = None;
+    }
+
+    /// We list routers 9 and 8, which list us and each other. The
+    /// adjacency to 9 is lost, and our LSP is not rebuilt yet: it still
+    /// lists 9, and 9 still lists us. There is no link between us and 9
+    /// in any graph, either way, and router 9 is reached through 8.
+    #[tokio::test]
+    async fn a_neighbour_whose_adjacency_is_gone_is_no_first_hop() {
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, both(&[(9, 0), (8, 0)])),
+                ((9, 0), 0, both(&[US, (8, 0)])),
+                ((8, 0), 0, both(&[US, (9, 0)])),
+            ],
+            &[],
+        );
+        let whole = two_way(&[(US, (9, 0)), (US, (8, 0)), ((9, 0), (8, 0))]);
+        assert_eq!(links_of_each_graph(&mut isis), in_each(whole));
+
+        lose_one(&mut isis, (9, 0));
+
+        let left = two_way(&[(US, (8, 0)), ((9, 0), (8, 0))]);
+        assert_eq!(links_of_each_graph(&mut isis), in_each(left));
+    }
+
+    /// Two parallel links to router 9, which our LSP lists twice. One
+    /// adjacency is lost: the other is still a link to 9. The entry left
+    /// out is the lost link's, by its metric, as the pairing goes.
+    #[tokio::test]
+    async fn a_parallel_link_left_keeps_the_neighbour() {
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, both(&[(9, 0), (9, 0)])),
+                ((9, 0), 0, both(&[US, US])),
+            ],
+            &[],
+        );
+        let up = two_way(&[(US, (9, 0))]);
+        assert_eq!(links_of_each_graph(&mut isis), in_each(up.clone()));
+
+        lose_one(&mut isis, (9, 0));
+        assert_eq!(links_of_each_graph(&mut isis), in_each(up));
+
+        lose_one(&mut isis, (9, 0));
+        assert_eq!(links_of_each_graph(&mut isis), in_each(BTreeSet::new()));
+    }
+
+    /// A LAN is the same: our LSP lists the pseudonode of the LAN, and
+    /// the link's adjacency there is gone.
+    #[tokio::test]
+    async fn a_lan_whose_adjacency_is_gone_is_no_first_hop() {
+        let lan: Node = (9, 1);
+        let mut isis = isis(
+            MetricStyle::Wide,
+            vec![
+                (US, 0, both(&[lan])),
+                ((9, 0), 0, both(&[lan])),
+                (lan, 0, vec![super::two_way_tests::wide(&[US, (9, 0)])]),
+            ],
+            &[],
+        );
+        let (base, _, _) = graph(&mut isis.top(), Level::L2);
+        let before = super::two_way_tests::links(&isis, &base);
+        assert!(before.contains(&(US, lan)), "{before:?}");
+
+        lose_one(&mut isis, lan);
+
+        let (base, _, _) = graph(&mut isis.top(), Level::L2);
+        let after = super::two_way_tests::links(&isis, &base);
+        assert!(!after.contains(&(US, lan)), "{after:?}");
+        assert!(!after.contains(&(lan, US)), "{after:?}");
+        assert!(after.contains(&((9, 0), lan)), "{after:?}");
     }
 }

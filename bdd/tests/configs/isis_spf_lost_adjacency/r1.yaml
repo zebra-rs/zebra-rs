@@ -1,0 +1,31 @@
+# r1 — the router that loses its adjacency to r2. Its way to r4 is
+# through r2 (cost 30) or through r3 (cost 70).
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.1/32
+- if-name: i2
+  ipv4:
+    address: 10.0.12.1/24
+- if-name: i3
+  ipv4:
+    address: 10.0.13.1/24
+router:
+  isis:
+    net: 49.0001.0000.0000.0001.00
+    is-type: level-2-only
+    hostname: r1
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: i2
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true
+    - if-name: i3
+      network-type: point-to-point
+      metric: 50
+      ipv4:
+        enabled: true
