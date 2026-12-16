@@ -109,14 +109,10 @@ impl BgpShard {
             }
             ShardMsg::MultipathResyncV4 { cfg } => self.handle_multipath_resync_v4(cfg),
             ShardMsg::ReselectUntrackedV4 => self.handle_reselect_untracked_v4(),
-            ShardMsg::NexthopReachableBatchV4 {
-                nlris,
-                nh,
-                reachable,
-            } => {
+            ShardMsg::NexthopReachableBatchV4 { nlris, nh, state } => {
                 let mut outs = Vec::with_capacity(nlris.len());
                 for nlri in nlris {
-                    outs.push(self.reeval_nexthop_v4(nlri, nh, reachable));
+                    outs.push(self.reeval_nexthop_v4(nlri, nh, state));
                 }
                 outs
             }
@@ -473,6 +469,7 @@ impl BgpShard {
                 enhe_egress: b.enhe_egress,
                 stale: b.stale,
                 nexthop_reachable: b.nexthop_reachable,
+                igp_metric: b.igp_metric,
                 vrf_transit_only: false,
                 aspa: b.aspa,
                 signalled: b.signalled,
@@ -506,6 +503,7 @@ impl BgpShard {
             enhe_egress,
             stale,
             nexthop_reachable,
+            igp_metric,
             vrf_transit_only,
             decision,
             compute_policy,
@@ -639,6 +637,7 @@ impl BgpShard {
         // Main resolved next-hop reachability via NHT; gate the row with
         // it before best-path (it's a tiebreaker / FIB-eligibility input).
         rib.nexthop_reachable = nexthop_reachable;
+        rib.igp_metric = igp_metric;
         rib.vrf_transit_only = vrf_transit_only;
         if let Some(rd) = rd
             && self.vpn_v4_transit
@@ -834,8 +833,9 @@ impl BgpShard {
             .collect()
     }
 
-    /// Re-evaluate one IPv4-unicast prefix after its next-hop's
-    /// reachability flipped: refresh the gate flag and re-run best-path
+    /// Re-evaluate one IPv4-unicast prefix after what its next-hop
+    /// resolves to changed: refresh the gate flag and the IGP cost, and
+    /// re-run best-path
     /// WITHOUT removing the row, then report the delta (RIB sharding — the
     /// pool-shard half of `Bgp::nht_reeval_dep` at N>1). `ident` is unused
     /// by the reduce's advertise (it keys split-horizon off the surviving
@@ -844,9 +844,9 @@ impl BgpShard {
         &mut self,
         nlri: Ipv4Nlri,
         nh: std::net::IpAddr,
-        reachable: bool,
+        state: super::super::nht::NexthopState,
     ) -> ShardOut {
-        let flipped = self.v4.set_nexthop_reachable(nlri.prefix, nh, reachable);
+        let flipped = self.v4.set_nexthop_state(nlri.prefix, nh, state);
         let selected = self.select_best_path(nlri.prefix);
         let survivor_nexthops = self.candidate_nexthops_v4(None, nlri.prefix);
         // The candidates that track `nh`, now flipped: main re-runs the
@@ -895,6 +895,7 @@ impl BgpShard {
             enhe_egress,
             stale,
             nexthop_reachable,
+            igp_metric,
             vrf_transit_only,
             decision,
             rpki,
@@ -941,6 +942,7 @@ impl BgpShard {
         // Ingress `set tag` — same fix as the v4 twin above.
         rib.tag = decision.tag;
         rib.nexthop_reachable = nexthop_reachable;
+        rib.igp_metric = igp_metric;
         rib.vrf_transit_only = vrf_transit_only;
         if let Some(rd) = rd
             && self.vpn_v6_transit
@@ -1027,6 +1029,7 @@ impl BgpShard {
             received_label,
             stale,
             nexthop_reachable,
+            igp_metric,
         } = u;
         // No inbound policy (like v6): Adj-RIB-In and Loc-RIB share one
         // interned attr.
@@ -1049,6 +1052,7 @@ impl BgpShard {
             LuNlri::V6(n) => self.adj_in_add_v6lu(ident, n.prefix, &rib),
         };
         rib.nexthop_reachable = nexthop_reachable;
+        rib.igp_metric = igp_metric;
         let (replaced, selected, survivor_nexthops) = match &nlri {
             LuNlri::V4(n) => {
                 rib.local_label = if self.lu_v4_transit {
@@ -1311,6 +1315,7 @@ impl BgpShard {
                         // than the stored row carries — same fix as the
                         // live-ingest path.
                         new_rib.tag = d.tag;
+                        self.v4.inherit_nexthop_state(prefix, &mut new_rib);
                         let mut added = new_rib.clone();
                         let (replaced, selected, next_id) = self.update(None, prefix, new_rib);
                         added.local_id = next_id;
@@ -1376,6 +1381,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: permit.then_some(PolicyDecision {
                 attr,
@@ -1408,6 +1414,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
@@ -1442,6 +1449,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: Some(PolicyDecision {
                 attr,
@@ -1464,6 +1472,7 @@ mod tests {
             received_label: bgp_packet::Label::new(recv_label, 0, true),
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
         })
     }
 
@@ -1491,6 +1500,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: Some(PolicyDecision {
                 attr,
@@ -1529,6 +1539,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: Some(PolicyDecision {
                 attr,
@@ -1619,6 +1630,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
@@ -1661,6 +1673,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
@@ -1742,6 +1755,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: Some(PolicyDecision {
                 attr,
@@ -1806,6 +1820,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             compute_policy: true,
             aspa: crate::rpki::AspaState::Unverified,
             signalled: None,
@@ -2325,7 +2340,10 @@ mod tests {
             let out = shard.handle(ShardMsg::NexthopReachableBatchV4 {
                 nlris: vec![v4("10.0.0.0/24")],
                 nh,
-                reachable,
+                state: crate::bgp::nht::NexthopState {
+                    reachable,
+                    metric: 0,
+                },
             });
             match out.as_slice() {
                 [
@@ -2342,6 +2360,46 @@ mod tests {
         assert_eq!(reeval(&mut shard, false), vec![(1, false)]);
         assert_eq!(reeval(&mut shard, false), vec![], "nothing flipped");
         assert_eq!(reeval(&mut shard, true), vec![(1, true)]);
+    }
+
+    /// A pool batch re-evaluation carries the IGP cost: the rows take it
+    /// and the best path moves to the nearer next hop.
+    #[test]
+    fn nexthop_reeval_carries_the_igp_cost() {
+        let mut shard = BgpShard::default();
+        // Identical but for the next hop; the slot breaks the tie: 1.
+        shard.handle(update_v4(1, "10.0.0.0/24", "192.0.2.1", true));
+        shard.handle(update_v4(2, "10.0.0.0/24", "192.0.2.2", true));
+        let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
+        let best = |shard: &BgpShard| {
+            shard
+                .v4
+                .candidates(prefix)
+                .iter()
+                .find(|r| r.best_path)
+                .unwrap()
+                .ident
+        };
+        assert_eq!(best(&shard), 1);
+        shard.handle(ShardMsg::NexthopReachableBatchV4 {
+            nlris: vec![v4("10.0.0.0/24")],
+            nh: "192.0.2.1".parse().unwrap(),
+            state: crate::bgp::nht::NexthopState {
+                reachable: true,
+                metric: 20,
+            },
+        });
+        let row = |ident| {
+            shard
+                .v4
+                .candidates(prefix)
+                .iter()
+                .find(|r| r.ident == ident)
+                .unwrap()
+                .igp_metric
+        };
+        assert_eq!((row(1), row(2)), (20, 0));
+        assert_eq!(best(&shard), 2, "the nearer next hop wins");
     }
 
     /// The counter `maximum-prefix` reads, against a full scan of the rows.

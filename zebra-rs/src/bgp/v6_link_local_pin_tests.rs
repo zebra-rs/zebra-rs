@@ -436,7 +436,14 @@ fn a_pinned_row_is_not_matched_against_its_tracked_link_local() {
     shard.update_v6(prefix(), row(1, true));
     shard.update_v6(prefix(), row(2, false));
 
-    assert!(shard.v6.set_nexthop_reachable(prefix(), ll, false));
+    assert!(shard.v6.set_nexthop_state(
+        prefix(),
+        ll,
+        crate::bgp::nht::NexthopState {
+            reachable: false,
+            metric: 0
+        }
+    ));
     let mut reachable: Vec<_> = shard
         .v6
         .candidates(prefix())
@@ -495,7 +502,10 @@ fn an_enhe_row_is_not_matched_against_its_ignored_v4_next_hop() {
     let out = shard.handle(ShardMsg::NexthopReachableBatchV4 {
         nlris: vec![Ipv4Nlri { id: 0, prefix }],
         nh,
-        reachable: false,
+        state: crate::bgp::nht::NexthopState {
+            reachable: false,
+            metric: 0,
+        },
     });
     let [
         ShardOut::BestPathV4 {

@@ -15466,6 +15466,7 @@ mod transit_label_tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
@@ -15547,6 +15548,7 @@ mod transit_label_tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             // The v6 shard handler takes the inbound decision ready-made
             // (no `compute_policy` switch as on the v4 side).
@@ -16031,7 +16033,7 @@ mod transit_label_tests {
         bgp.nht_reeval_dep(
             0,
             "2001:db8::2".parse().unwrap(),
-            false,
+            crate::bgp::nht::NexthopState::default(),
             crate::bgp::nht::NhtDep::V6vpn(rd, "2001:db8:1::/64".parse().unwrap()),
         );
         assert_eq!(
@@ -16362,6 +16364,7 @@ mod transit_label_tests {
             received_label: Label::new(24, 0, true),
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
         })
     }
 

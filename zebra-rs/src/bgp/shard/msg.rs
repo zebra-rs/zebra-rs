@@ -195,7 +195,8 @@ pub enum ShardMsg {
     ReselectUntrackedV4,
 
     /// Re-evaluate a batch of IPv4-unicast prefixes that share a next-hop,
-    /// after that next-hop's reachability flipped (`RibRx::NexthopUpdate`).
+    /// after what that next-hop resolves to changed — its reachability or
+    /// the IGP cost to it (`RibRx::NexthopUpdate`).
     /// All of the next-hop's dependent prefixes hashing to this shard ride
     /// one message (RouteBatch-style) rather than one dispatch per prefix —
     /// collapsing the futex storm when a first-seen next-hop resolves and
@@ -207,7 +208,7 @@ pub enum ShardMsg {
     NexthopReachableBatchV4 {
         nlris: Vec<Ipv4Nlri>,
         nh: IpAddr,
-        reachable: bool,
+        state: crate::bgp::nht::NexthopState,
     },
 
     /// A2 step ① — fan a session-up IPv4-unicast dump across the pool.
@@ -385,6 +386,9 @@ pub struct ShardUpdateV4 {
     /// before best-path. `true` when main has no NHT view (matches
     /// `BgpRib::new`'s default).
     pub nexthop_reachable: bool,
+    /// The IGP cost to the next-hop main resolved with it (see
+    /// `BgpRib::igp_metric`); 0 when main has no NHT view.
+    pub igp_metric: u32,
     /// Inter-AS Option AB: main computed (against its VRF-import view)
     /// that an `inter-as-hybrid` VRF imports this VPNv4 route, so the
     /// shard marks the Loc-RIB row transit-only. Always `false` for
@@ -427,6 +431,8 @@ pub struct ShardRouteBatchV4 {
     pub enhe_egress: Option<(std::net::Ipv6Addr, u32)>,
     pub stale: bool,
     pub nexthop_reachable: bool,
+    /// See [`ShardUpdateV4::igp_metric`].
+    pub igp_metric: u32,
     pub compute_policy: bool,
     /// See [`ShardUpdateV4::aspa`]: one outcome for the UPDATE.
     pub aspa: crate::rpki::AspaState,
@@ -460,6 +466,8 @@ pub struct ShardUpdateV6 {
     pub stale: bool,
     /// See [`ShardUpdateV4::nexthop_reachable`].
     pub nexthop_reachable: bool,
+    /// See [`ShardUpdateV4::igp_metric`].
+    pub igp_metric: u32,
     /// Inter-AS Option AB for VPNv6 (see [`ShardUpdateV4::vrf_transit_only`]).
     pub vrf_transit_only: bool,
     pub decision: Option<PolicyDecision>,
@@ -508,6 +516,8 @@ pub struct ShardUpdateLu {
     pub stale: bool,
     /// See [`ShardUpdateV4::nexthop_reachable`].
     pub nexthop_reachable: bool,
+    /// See [`ShardUpdateV4::igp_metric`].
+    pub igp_metric: u32,
 }
 
 /// Shard → main. The result of applying a [`ShardMsg`]: the best-path
@@ -698,6 +708,7 @@ mod tests {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: Some(PolicyDecision {
                 attr: bgp_packet::BgpAttr::default(),

@@ -1069,8 +1069,18 @@ mod instance {
         let prefix: Ipv4Net = "10.1.0.0/16".parse().unwrap();
         let prefix6: Ipv6Net = "2001:db8:1::/48".parse().unwrap();
 
-        bgp.nht_reeval_dep(0, nexthop, true, NhtDep::V4vpn(rd(RED), prefix));
-        bgp.nht_reeval_dep(0, nexthop, true, NhtDep::V6vpn(rd(RED), prefix6));
+        bgp.nht_reeval_dep(
+            0,
+            nexthop,
+            crate::bgp::nht::NexthopState::UNTRACKED,
+            NhtDep::V4vpn(rd(RED), prefix),
+        );
+        bgp.nht_reeval_dep(
+            0,
+            nexthop,
+            crate::bgp::nht::NexthopState::UNTRACKED,
+            NhtDep::V6vpn(rd(RED), prefix6),
+        );
         let (table, table6) = (&bgp.shard.v4vpn[&rd(RED)], &bgp.shard.v6vpn[&rd(RED)]);
         assert!(table.4.is_enabled() && table.5.is_recording());
         assert!(table6.4.is_enabled() && table6.5.is_recording());
