@@ -26,6 +26,7 @@ use super::vty;
 use super::vty::apply_server::{Apply, ApplyServer};
 use super::vty::clear_server::{Clear, ClearServer};
 use super::vty::exec_server::{Exec, ExecServer};
+use super::vty::monitor_server::MonitorServer;
 use super::vty::show_server::{Show, ShowServer};
 use super::vty::{
     ApplyReply, ApplyRequest, ClearReply, ClearRequest, CommandPath, DisableReply, DisableRequest,
@@ -982,6 +983,11 @@ pub fn serve(cli: Cli, addr: VtyAddr) -> anyhow::Result<()> {
             ))
             .add_service(ShowServer::with_interceptor(
                 show_service,
+                interceptor.clone(),
+            ))
+            // Read-only as `Show` is: no role, the same interceptor.
+            .add_service(MonitorServer::with_interceptor(
+                super::monitor::MonitorService,
                 interceptor.clone(),
             ))
             .add_service(ApplyServer::with_interceptor(

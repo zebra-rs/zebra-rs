@@ -10,6 +10,7 @@ pub mod configdb;
 pub mod endpoint;
 pub mod frr;
 pub mod mcp;
+pub mod monitor;
 pub mod out;
 pub mod show;
 pub mod watch;
@@ -118,6 +119,39 @@ enum Commands {
         #[arg(help = "Config path to watch, e.g. 'router bgp' (omit for the whole config)")]
         path: Vec<String>,
     },
+    /// Print the daemon's log events, filtered, as they happen, until
+    /// interrupted. Events of severity info and above; an option left
+    /// out matches anything.
+    #[command(disable_help_flag = true)]
+    Monitor {
+        #[arg(short, long, help = "Server endpoint URI (overrides --vty-socket)")]
+        host: Option<String>,
+
+        #[arg(short, long, help = "One JSON object per line, as --log-format json")]
+        json: bool,
+
+        #[arg(long, help = "The event's proto field: bgp, isis, ospf, ...")]
+        proto: Option<String>,
+
+        #[arg(long, help = "The event's category field: fsm, packet, adj-in, ...")]
+        category: Option<String>,
+
+        #[arg(long, help = "The event's peer field (BGP neighbor address)")]
+        peer: Option<String>,
+
+        #[arg(
+            long,
+            help = "The least severe event shown: error, warn or info [default: info]"
+        )]
+        severity: Option<String>,
+
+        #[arg(
+            short = 'm',
+            long = "match",
+            help = "A substring of the message or of a field value"
+        )]
+        pattern: Option<String>,
+    },
     /// FRR vtysh compatibility: `vtyctl vtysh -c 'show bgp summary json'`
     #[command(disable_help_flag = true)]
     Vtysh {
@@ -169,6 +203,7 @@ fn print_help() {
     eprintln!("  clear       Clear commands.");
     eprintln!("  show        Show commands.");
     eprintln!("  watch       Watch running-config commits.");
+    eprintln!("  monitor     Print log events as they happen.");
     eprintln!("  config-db   Take and answer CONFIG_DB changes (SONiC).");
     eprintln!("  vtysh       Take an FRR vtysh command line (-c 'show ...').");
     eprintln!("  mcp         Start MCP server for AI assistant integration.");
@@ -218,6 +253,25 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Watch { host, json, path }) => {
             watch::watch(endpoint(host, &cli.vty_socket), *json, path.clone()).await?;
+        }
+        Some(Commands::Monitor {
+            host,
+            json,
+            proto,
+            category,
+            peer,
+            severity,
+            pattern,
+        }) => {
+            let request = vty::MonitorRequest {
+                proto: proto.clone().unwrap_or_default(),
+                category: category.clone().unwrap_or_default(),
+                peer: peer.clone().unwrap_or_default(),
+                severity: severity.clone().unwrap_or_default(),
+                r#match: pattern.clone().unwrap_or_default(),
+                json: *json,
+            };
+            monitor::monitor(endpoint(host, &cli.vty_socket), request).await?;
         }
         Some(Commands::Mcp {
             host,

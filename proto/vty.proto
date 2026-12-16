@@ -264,6 +264,37 @@ service Show {
   rpc Show(ShowRequest) returns (stream ShowReply) {}
 }
 
+// Monitor service.
+//
+// Streams the daemon's log events, filtered, to the client that asks,
+// until it goes. Events of severity info and above only. An empty field
+// matches anything.
+message MonitorRequest {
+  // The event's `proto` field: bgp, isis, ospf, …
+  string proto = 1;
+  // The event's `category` field: fsm, packet, adj-in, …
+  string category = 2;
+  // The event's `peer` field (BGP neighbor address).
+  string peer = 3;
+  // The least severe event sent: error, warn or info (empty: info).
+  string severity = 4;
+  // A substring of the message or of a field value.
+  string match = 5;
+  // One JSON object per line, laid out as `--log-format json`.
+  bool json = 6;
+}
+
+message MonitorEvent {
+  // One event, without the line feed.
+  string line = 1;
+  // Events left out before this one: the client read too slowly.
+  uint64 dropped = 2;
+}
+
+service Monitor {
+  rpc Monitor(MonitorRequest) returns (stream MonitorEvent) {}
+}
+
 // Apply service.
 message ApplyRequest {
   string line = 1;
