@@ -178,9 +178,23 @@ adjacency coming up brings within seconds.
 Releases up to v26.12.2 did not make the check: a path crossed a link
 for as long as the router at its near end listed the one at the far end.
 
+This router's own links are its adjacencies as they are. A link its LSP
+lists is used while the adjacency the LSP was built from is up, as
+ISO 10589's computation starts from the adjacency database. An
+adjacency that is lost leaves at once, though the LSP that no longer
+lists it is built `lsp-gen-interval` later (see
+[Timer Configuration](ch-07-01-isis-timers.md)): the routes through a
+neighbour lost on a point-to-point link move to another way when the
+computation runs. Releases up to v26.12.3 read the router's own links
+from its LSP alone, and the routes behind a lost adjacency were gone
+until the LSP was rebuilt: 50 ms to 200 ms with the defaults, up to
+five seconds in a burst.
+
 BDD coverage: `isis_two_way_check` — three routers in a triangle; the
 cheap link dies silently, and one end holds it ten times as long as the
-other.
+other. `isis_spf_lost_adjacency` — a router whose LSP is built ten
+seconds after a change loses its adjacency on the cheaper of two ways,
+and its route takes the other within three seconds.
 
 ## Interfaces: where IS-IS runs
 
