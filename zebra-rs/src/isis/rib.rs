@@ -1112,8 +1112,16 @@ fn build_adjacency_ilm(
     for (&label, nhop_id) in sids.iter() {
         let mut nhops = BTreeMap::new();
 
+        // An Adjacency-SID is one adjacency's: its label was drawn for a
+        // neighbour address heard on one link, and it is advertised under
+        // that link's IS reachability entry. With parallel links to one
+        // router the system ID names each of them, so the label goes only
+        // to the link whose neighbour holds it. Resolved by system ID
+        // alone, it was installed on every parallel link, and traffic
+        // steered onto one was shared across them all.
         for (ifindex, link) in top.links.iter() {
             if let Some(nbr) = link.state.nbrs.get(&level).get(nhop_id)
+                && nbr.addr4.values().any(|a| a.label == Some(label))
                 && let Some(addr) = nbr_v4_pick(&link.state.v4addr, &nbr.addr4)
             {
                 let nhop = SpfNexthop::<V4> {
@@ -4030,7 +4038,7 @@ mod metric_style_tests {
     use crate::isis::packet::NeighborAddr4;
     use crate::spf::SpfOpt;
 
-    fn sys(n: u8) -> IsisSysId {
+    pub(super) fn sys(n: u8) -> IsisSysId {
         IsisSysId {
             id: [0, 0, 0, 0, 0, n],
         }
@@ -6877,5 +6885,78 @@ mod level_label_tests {
 
         assert_eq!(isis.ilm.l1, table(&[(moved, entry(2))]));
         assert_eq!(sent(&mut rx), vec![add(SID, 1)]);
+    }
+}
+
+#[cfg(test)]
+mod adjacency_ilm_tests {
+    //! The Adjacency-SID labels, from the router's own LSP to the label
+    //! table: each label leaves by its own adjacency.
+    use super::metric_style_tests::{domain, sys};
+    use super::*;
+    use crate::isis::config::MetricStyle;
+    use crate::isis::lsdb::Lsa;
+    use isis_packet::neigh::IsisSubAdjSid;
+
+    /// Our router has two point-to-point links to router 9, by interfaces
+    /// 1 and 2, and an Adjacency-SID for each: 15001 and 15002. Its own
+    /// LSP lists router 9 twice, each entry with its link's label, as
+    /// `lsp.rs` builds it. Each label is installed by its own link and
+    /// only by it: resolved by system ID, both labels went out of both
+    /// interfaces.
+    #[tokio::test]
+    async fn an_adjacency_sid_leaves_by_its_own_link_only() {
+        let mut isis = domain(MetricStyle::Wide, &[(1, 9, 10), (2, 9, 10)], vec![]);
+        let labels = [(1u32, 15001u32), (2, 15002)];
+        let mut entries = Vec::new();
+        for (ifindex, label) in labels {
+            let link = isis.links.map.get_mut(&ifindex).unwrap();
+            let nbr = link
+                .state
+                .nbrs
+                .get_mut(&Level::L2)
+                .get_mut(&sys(9))
+                .unwrap();
+            for addr in nbr.addr4.values_mut() {
+                addr.label = Some(label);
+            }
+            entries.push(IsisTlvExtIsReachEntry {
+                neighbor_id: IsisNeighborId::from_sys_id(&sys(9), 0),
+                metric: 10,
+                subs: vec![neigh::IsisSubTlv::AdjSid(IsisSubAdjSid {
+                    flags: AdjSidFlags::lan_adj_flag_ipv4(),
+                    weight: 0,
+                    sid: SidLabelValue::Label(label),
+                })],
+            });
+        }
+        let own = IsisLsp {
+            lsp_id: IsisLspId::new(sys(0), 0, 0),
+            hold_time: 1200,
+            tlvs: vec![IsisTlv::ExtIsReach(IsisTlvExtIsReach { entries })],
+            ..Default::default()
+        };
+        let mut lsa = Lsa::new(own);
+        lsa.originated = true;
+        isis.lsdb
+            .get_mut(&Level::L2)
+            .map
+            .insert(lsa.lsp.lsp_id, lsa);
+
+        let mut top = isis.top();
+        let (_, _, sids) = graph(&mut top, Level::L2);
+        assert_eq!(sids.len(), 2, "both labels are read from our LSP");
+        let ilm = build_adjacency_ilm(&mut top, Level::L2, &sids);
+
+        for (ifindex, label) in labels {
+            let entry = ilm.get(&label).expect("the label is installed");
+            let out: Vec<(Ipv4Addr, u32)> =
+                entry.nhops.iter().map(|(a, n)| (*a, n.ifindex)).collect();
+            assert_eq!(
+                out,
+                vec![(Ipv4Addr::new(10, 0, ifindex as u8, 2), ifindex)],
+                "label {label} leaves by interface {ifindex} only"
+            );
+        }
     }
 }
