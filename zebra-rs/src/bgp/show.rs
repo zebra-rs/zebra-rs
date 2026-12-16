@@ -2125,6 +2125,13 @@ fn write_bgp_entry_detail<V: BgpShowView>(
             )?;
         }
 
+        // Why the best path won: the comparison that decided it against
+        // the runner-up (the `Reason:` of the VPN detail, on the best
+        // path only).
+        if rib.best_path {
+            writeln!(out, "    Reason: {}", rib.best_reason)?;
+        }
+
         writeln!(out)?;
     }
     Ok(())
@@ -8362,6 +8369,29 @@ mod detail_tests {
         assert!(
             out.contains("Remote SID: 2001:dead:8:0:2:: (End.DT46)"),
             "Remote SID missing:\n{out}"
+        );
+    }
+
+    /// The best path says why it won; the other paths say nothing.
+    #[test]
+    fn detail_names_the_reason_on_the_best_path_only() {
+        let view = test_view();
+        let mut best = srv6_rib(BgpRibType::IBGP, 0);
+        best.best_path = true;
+        best.best_reason = crate::bgp::route::Reason::PeerAddress;
+        let mut other = srv6_rib(BgpRibType::IBGP, 0);
+        other.best_reason = crate::bgp::route::Reason::NotSelected;
+        let mut out = String::new();
+        write_bgp_entry_detail(&mut out, &view, "2001:db8:ff00:2::/64", &[other, best]).unwrap();
+
+        assert_eq!(
+            out.matches("Reason:").count(),
+            1,
+            "one Reason: line, the best path's:\n{out}"
+        );
+        assert!(
+            out.contains("    Reason: lowest peer address"),
+            "the best path's reason:\n{out}"
         );
     }
 
