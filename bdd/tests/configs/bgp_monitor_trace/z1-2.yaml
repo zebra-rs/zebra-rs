@@ -1,0 +1,6 @@
+# The neighbor taken away: the session goes down.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1

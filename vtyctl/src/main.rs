@@ -151,6 +151,24 @@ enum Commands {
             help = "A substring of the message or of a field value"
         )]
         pattern: Option<String>,
+
+        #[arg(
+            long,
+            help = "The event's packet field: open, update, keepalive, notification, route-refresh"
+        )]
+        packet: Option<String>,
+
+        #[arg(long, help = "The event's direction field: send or receive")]
+        direction: Option<String>,
+
+        #[arg(
+            long,
+            help = "Trace what the filter names for as long as the monitor runs, with no \
+                    config change (kept out of the log): --proto bgp, and --category fsm, \
+                    packet, adj-in or adj-out (none: all four); --peer, --packet and \
+                    --direction narrow it"
+        )]
+        trace: bool,
     },
     /// FRR vtysh compatibility: `vtyctl vtysh -c 'show bgp summary json'`
     #[command(disable_help_flag = true)]
@@ -262,6 +280,9 @@ async fn main() -> Result<()> {
             peer,
             severity,
             pattern,
+            packet,
+            direction,
+            trace,
         }) => {
             let request = vty::MonitorRequest {
                 proto: proto.clone().unwrap_or_default(),
@@ -270,6 +291,9 @@ async fn main() -> Result<()> {
                 severity: severity.clone().unwrap_or_default(),
                 r#match: pattern.clone().unwrap_or_default(),
                 json: *json,
+                packet: packet.clone().unwrap_or_default(),
+                direction: direction.clone().unwrap_or_default(),
+                trace: *trace,
             };
             monitor::monitor(endpoint(host, &cli.vty_socket), request).await?;
         }

@@ -307,10 +307,14 @@ fn output(reply: ExecReply) {
     println!("{:}", reply.lines);
 }
 
-/// The Monitor request a `monitor log …` command stands for, from the
+/// The Monitor request a `monitor …` command stands for, from the
 /// paths the daemon parsed it to. A value is a path named after it whose
 /// key is the leaf it is the value of (`proto bgp` is the list `proto`,
-/// then `bgp` keyed `name`); see `config/monitor_tests.rs`.
+/// then `bgp` keyed `name`); an empty leaf is its name with no key. See
+/// `config/monitor_tests.rs`.
+///
+/// `monitor bgp …` opens the gate it names (`trace`); `monitor log …`
+/// only filters.
 fn monitor_request(paths: &[CommandPath], json: bool) -> MonitorRequest {
     let mut request = MonitorRequest {
         json,
@@ -319,12 +323,22 @@ fn monitor_request(paths: &[CommandPath], json: bool) -> MonitorRequest {
     let mut previous = "";
     for path in paths {
         let value = path.name.clone();
-        match (previous, path.key.as_str()) {
-            ("proto", "name") => request.proto = value,
-            (_, "category") => request.category = value,
-            (_, "peer") => request.peer = value,
-            (_, "severity") => request.severity = value,
-            (_, "match") => request.r#match = value,
+        match (previous, path.name.as_str(), path.key.as_str()) {
+            ("monitor", "bgp", "") => {
+                request.proto = value;
+                request.trace = true;
+            }
+            ("proto", _, "name") => request.proto = value,
+            ("neighbor", _, "address") => request.peer = value,
+            (_, "fsm" | "adj-in" | "adj-out", "") if request.trace => request.category = value,
+            (_, _, "packet") => {
+                request.category = String::from("packet");
+                request.packet = value;
+            }
+            (_, _, "category") => request.category = value,
+            (_, _, "peer") => request.peer = value,
+            (_, _, "severity") => request.severity = value,
+            (_, _, "match") => request.r#match = value,
             _ => {}
         }
         previous = &path.name;
@@ -1024,6 +1038,59 @@ mod tests {
             };
             assert_eq!(got, value, "{leaf}");
         }
+    }
+
+    #[test]
+    fn monitor_bgp_opens_the_gate_it_names() {
+        let fsm = [path("monitor", ""), path("bgp", ""), path("fsm", "")];
+        let request = monitor_request(&fsm, false);
+        assert!(request.trace);
+        assert_eq!(
+            (request.proto.as_str(), request.category.as_str()),
+            ("bgp", "fsm")
+        );
+        assert_eq!(request.peer, "");
+
+        let packet = [
+            path("monitor", ""),
+            path("bgp", ""),
+            path("neighbor", ""),
+            path("2001:db8::1", "address"),
+            path("packet", ""),
+            path("update", "packet"),
+        ];
+        let request = monitor_request(&packet, false);
+        assert!(request.trace);
+        assert_eq!(request.peer, "2001:db8::1");
+        assert_eq!(
+            (request.category.as_str(), request.packet.as_str()),
+            ("packet", "update")
+        );
+
+        // A neighbor alone: every category.
+        let neighbor = [
+            path("monitor", ""),
+            path("bgp", ""),
+            path("neighbor", ""),
+            path("10.0.0.5", "address"),
+        ];
+        let request = monitor_request(&neighbor, false);
+        assert!(request.trace);
+        assert_eq!(
+            (request.peer.as_str(), request.category.as_str()),
+            ("10.0.0.5", "")
+        );
+    }
+
+    #[test]
+    fn monitor_log_opens_nothing() {
+        let paths = [
+            path("monitor", ""),
+            path("log", "log"),
+            path("proto", "proto"),
+            path("bgp", "name"),
+        ];
+        assert!(!monitor_request(&paths, false).trace);
     }
 
     #[test]

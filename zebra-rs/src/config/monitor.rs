@@ -2,6 +2,7 @@
 //! client that asks until it goes (`vtyctl monitor`). The events come
 //! from the monitor layer of the subscriber (`rib/monitor.rs`).
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -25,18 +26,89 @@ fn field(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
+/// The categories of BGP whose gate a monitor can open: those traced
+/// per neighbor.
+const BGP_TRACED: [&str; 4] = ["fsm", "packet", "adj-in", "adj-out"];
+
+/// The BGP message types, as the `packet` field names them.
+const PACKETS: [&str; 5] = [
+    "open",
+    "update",
+    "keepalive",
+    "notification",
+    "route-refresh",
+];
+
 /// The request as the monitor layer takes it.
 fn spec(request: &MonitorRequest) -> Result<MonitorSpec, Status> {
     let severity =
         monitor::parse_severity(request.severity.trim()).map_err(Status::invalid_argument)?;
+    let bad = |what: String| Err(Status::invalid_argument(what));
+    let peer = field(&request.peer);
+    if let Some(peer) = &peer
+        && peer.parse::<IpAddr>().is_err()
+    {
+        return bad(format!("peer {peer}: not an address"));
+    }
+    let packet = match field(&request.packet).map(|p| p.to_ascii_lowercase()) {
+        Some(p) if p == "all" => None,
+        Some(p) if !PACKETS.contains(&p.as_str()) => {
+            return bad(format!(
+                "packet {p}: not one of all, {}",
+                PACKETS.join(", ")
+            ));
+        }
+        other => other,
+    };
+    let direction = match field(&request.direction).map(|d| d.to_ascii_lowercase()) {
+        Some(d) if d == "recv" => Some("receive".to_string()),
+        Some(d) if d != "send" && d != "receive" => {
+            return bad(format!("direction {d}: not send or receive"));
+        }
+        other => other,
+    };
+    let proto = field(&request.proto);
+    let category = field(&request.category);
+    // No category opens every one of them.
+    if request.trace {
+        if !proto
+            .as_deref()
+            .is_some_and(|p| p.eq_ignore_ascii_case("bgp"))
+            || category
+                .as_deref()
+                .is_some_and(|c| !BGP_TRACED.contains(&c))
+        {
+            return bad(format!(
+                "trace: needs proto bgp, and a category of {} or none",
+                BGP_TRACED.join(", ")
+            ));
+        }
+        // A trace is an `info` event: a monitor that shows only
+        // warnings would open the gate and drop all it made.
+        if severity != tracing::Level::INFO {
+            return bad(String::from(
+                "trace: the traces are info; leave severity out",
+            ));
+        }
+        if category.as_deref().is_some_and(|c| c != "packet")
+            && (packet.is_some() || direction.is_some())
+        {
+            return bad(String::from(
+                "trace: packet and direction go with category packet",
+            ));
+        }
+    }
     Ok(MonitorSpec {
-        proto: field(&request.proto),
-        category: field(&request.category),
-        peer: field(&request.peer),
+        proto,
+        category,
+        peer,
         severity,
         // Taken as it is: a space can be part of what is looked for.
         pattern: (!request.r#match.is_empty()).then(|| request.r#match.clone()),
         json: request.json,
+        packet,
+        direction,
+        trace: request.trace,
     })
 }
 
@@ -118,6 +190,7 @@ mod tests {
             severity: "warn".into(),
             r#match: "hold timer".into(),
             json: true,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(s.proto.as_deref(), Some("bgp"));
@@ -136,6 +209,93 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    fn a_trace_request_names_a_bgp_gate() {
+        let s = spec(&MonitorRequest {
+            proto: "bgp".into(),
+            category: "packet".into(),
+            peer: "10.0.0.5".into(),
+            packet: "all".into(),
+            direction: "recv".into(),
+            trace: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(s.trace);
+        // `all` is any message type; `recv` is the field's `receive`.
+        assert_eq!(s.packet, None);
+        assert_eq!(s.direction.as_deref(), Some("receive"));
+    }
+
+    /// `monitor bgp neighbor A`: every category traced per neighbor.
+    #[test]
+    fn a_trace_request_without_a_category_is_every_one() {
+        let s = spec(&MonitorRequest {
+            proto: "bgp".into(),
+            peer: "10.0.0.5".into(),
+            trace: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(s.trace && s.category.is_none());
+    }
+
+    #[test]
+    fn a_trace_request_is_refused_what_it_cannot_open() {
+        for request in [
+            // No protocol.
+            MonitorRequest {
+                category: "fsm".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // Not a protocol whose gates a monitor opens (yet).
+            MonitorRequest {
+                proto: "isis".into(),
+                category: "fsm".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // An instance category.
+            MonitorRequest {
+                proto: "bgp".into(),
+                category: "vpn".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // A packet type on another category.
+            MonitorRequest {
+                proto: "bgp".into(),
+                category: "fsm".into(),
+                packet: "update".into(),
+                trace: true,
+                ..Default::default()
+            },
+            MonitorRequest {
+                proto: "bgp".into(),
+                category: "fsm".into(),
+                severity: "warn".into(),
+                trace: true,
+                ..Default::default()
+            },
+            MonitorRequest {
+                packet: "hello".into(),
+                ..Default::default()
+            },
+            MonitorRequest {
+                direction: "up".into(),
+                ..Default::default()
+            },
+            MonitorRequest {
+                peer: "r2".into(),
+                ..Default::default()
+            },
+        ] {
+            let err = spec(&request).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "{request:?}");
+        }
     }
 
     /// The client going ends the subscription, with no event to notice

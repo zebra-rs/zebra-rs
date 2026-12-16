@@ -2752,6 +2752,8 @@ impl Bgp {
             // `&mut` on the cursor — `bgp_adj_out_trace!` needs `&peer`,
             // which `sync_v4.as_mut()` would conflict with.
             let trace = peer.trace_adj_out();
+            // The same gate, opened by a monitor (see `bgp_adj_out_trace!`).
+            let monitor = !trace && peer.monitor_adj_out();
             let address = peer.address;
             if let Some(cursor) = peer.sync_v4.as_mut() {
                 let transition = if over && !cursor.parked {
@@ -2763,17 +2765,27 @@ impl Bgp {
                 } else {
                     None
                 };
-                if let Some(msg) = transition
-                    && trace
-                {
-                    tracing::info!(
-                        proto = "bgp",
-                        category = "adj-out",
-                        peer = %address,
-                        ident,
-                        depth,
-                        "{msg}"
-                    );
+                if let Some(msg) = transition {
+                    if trace {
+                        tracing::info!(
+                            proto = "bgp",
+                            category = "adj-out",
+                            peer = %address,
+                            ident,
+                            depth,
+                            "{msg}"
+                        );
+                    } else if monitor {
+                        tracing::info!(
+                            target: crate::rib::monitor::MONITOR_TARGET,
+                            proto = "bgp",
+                            category = "adj-out",
+                            peer = %address,
+                            ident,
+                            depth,
+                            "{msg}"
+                        );
+                    }
                 }
             }
             over

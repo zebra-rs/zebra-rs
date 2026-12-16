@@ -8,7 +8,7 @@ and only when a commit turns the category on. This plan adds a `monitor`
 command that streams those events to the asking session, and lets a
 session open a trace gate for as long as it watches.
 
-Status: **plan written 2026-12-16; PR 1 (#2873) and PR 2 open.**
+Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874) and PR 3 open.**
 
 ## 0. What is already in the tree
 
@@ -25,7 +25,7 @@ Status: **plan written 2026-12-16; PR 1 (#2873) and PR 2 open.**
 
 ```
 monitor log [proto P [category C] | peer A | severity error|warn|info | match WORD]
-monitor bgp [neighbor A] fsm | adj-in | adj-out | packet <type> [direction …] [detail]   (PR 3)
+monitor bgp [neighbor A] fsm | adj-in | adj-out | packet <type>   (PR 3, as built)
 ```
 
 and the same from `vtyctl monitor …` (`--json` for one JSON object per
@@ -114,22 +114,40 @@ closes a gate the session opened.
 ### 2.3 Gates a session opens (PR 3)
 
 Each gate gains a second source: config **or** an active monitor.
-`BgpTracing` gets a reference-counted `monitor` overlay (two sessions on
-`fsm` keep it open until both go); the BGP task changes it on
-subscribe / unsubscribe and calls `propagate_instance_tracing`, so peers
-and VRF tasks get it the way they get config.
+
+*(as built)* Not the overlay first planned — a reference-counted
+`monitor` copy in `BgpTracing`, pushed to peers and VRF tasks by
+`propagate_instance_tracing`. A gate asks the subscription table itself
+(`rib::monitor::traced(&Gate { proto, category, peer, packet,
+direction })`): one atomic load while no subscription traces, a read
+lock and a walk of at most 16 + root's subscriptions while one does.
+The table is process-global, so the VRF runtimes, egress tasks and shard
+workers see it with nothing pushed to them, and two sessions on `fsm`
+keep it open until both go because each is its own entry. The BGP task
+is not told of a subscribe at all.
+
+A subscription traces when the request says `trace`; the RPC takes it
+for `proto bgp` with a per-neighbor category (`fsm`, `packet`, `adj-in`,
+`adj-out`) or none (all four); `peer`, `packet` and `direction` narrow
+it. The instance categories (`update-group`, `sharding`, `vpn`, …) are
+not offered.
 
 A trace on only for a monitor stays out of the log. The macros take one
 of two branches, each with its own call site:
 
 ```rust
-if $peer.trace_fsm_config()       { tracing::info!(proto = "bgp", category = "fsm", …) }
-else if $peer.trace_fsm_monitor() { tracing::info!(target: "zebra_monitor", proto = "bgp", category = "fsm", …) }
+if $peer.trace_fsm()          { tracing::info!(proto = "bgp", category = "fsm", …) }
+else if $peer.monitor_fsm()  { tracing::info!(target: "zebra_monitor", proto = "bgp", category = "fsm", …) }
 ```
 
-The log layer's filter drops target `zebra_monitor`; the monitor layer
+The log layer's filter drops target `zebra_monitor` (a `zebra_monitor=off`
+directive added to every log filter, `RUST_LOG`'s too); the monitor layer
 takes both. `target` is fixed per call site, so a metadata-only filter
 tells them apart.
+
+*(as built)* The monitor branch leaves out the `detail` field of
+`packet … detail`: it changes nothing in the line, and a monitor has no
+way to ask for it.
 
 ### 2.4 The vty (PR 2)
 
@@ -179,7 +197,8 @@ that wants them has BMP's `loc-rib` (`bgp-bmp-plan.md`).
 
 * Adj-RIB-Out under peer sharding and the shard workers read tracing
   from process globals, not the per-peer copy (`set_trace_sharding`): the
-  overlay must reach them (PR 3).
+  overlay must reach them (PR 3). *(as built: no overlay; the table is
+  process-global, see §2.3.)*
 * `packet update detail` on many peers outruns any terminal: the drop
   count is the design, not a fallback.
 * `TOKIO_CONSOLE=1` installs `console_subscriber` instead of the whole
@@ -200,3 +219,14 @@ the same day; not individually confirmed:
 4. *(PR 1)* The layer sees `info` and above only — never `debug` /
    `trace` — so a monitor cannot make every call site in the daemon
    live.
+5. *(PR 3)* Gates ask the process-global subscription table, not a
+   per-peer overlay (§2.3): nothing to push, nothing to keep in step.
+6. *(PR 3)* Opening a gate needs no more than watching does: a
+   view-role session can trace `packet update` on every neighbor, which
+   costs the daemon the formatting of each event while it runs (the
+   monitor drops what it cannot send; the formatting is done first).
+   Bounded by the subscription limits (4 per user, 16 in all). The
+   user's call, as 2.
+7. *(PR 3)* A monitor-opened event reaches every monitor whose filter
+   matches it, not only the one that opened the gate: a line is made
+   once, at the call site, for every subscriber.
