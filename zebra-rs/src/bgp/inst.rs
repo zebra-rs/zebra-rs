@@ -6831,11 +6831,14 @@ impl Bgp {
         resolution: &crate::rib::nht::NexthopResolution,
     ) {
         use super::nht::CacheChange;
-        let reachable = resolution.reachable;
         match self.nexthop_cache.update(vrf_id, nh, resolution) {
             CacheChange::Unchanged => {}
-            // Gate flipped → full re-eval: best-path, advertise, install.
-            CacheChange::Reachability(deps) => self.nht_reeval_deps(vrf_id, nh, reachable, deps),
+            // Gate flipped, or the IGP cost moved → full re-eval:
+            // best-path, advertise, install.
+            CacheChange::Selection(deps) => {
+                let state = self.nexthop_cache.state(vrf_id, nh);
+                self.nht_reeval_deps(vrf_id, nh, state, deps)
+            }
             // PE still reachable but its transport rerouted → only the
             // fully-resolved VPN FIB entry is stale; re-install it
             // without re-advertising (best-path is unchanged).
@@ -7172,7 +7175,7 @@ impl Bgp {
         &mut self,
         vrf_id: u32,
         nh: std::net::IpAddr,
-        reachable: bool,
+        state: super::nht::NexthopState,
         deps: Vec<super::nht::NhtDep>,
     ) {
         // At N>1, batch the v4-unicast re-evals per shard — every one of
@@ -7197,11 +7200,7 @@ impl Bgp {
                 if !nlris.is_empty() {
                     pool.dispatch(
                         idx,
-                        super::shard::ShardMsg::NexthopReachableBatchV4 {
-                            nlris,
-                            nh,
-                            reachable,
-                        },
+                        super::shard::ShardMsg::NexthopReachableBatchV4 { nlris, nh, state },
                     );
                 }
             }
@@ -7209,7 +7208,7 @@ impl Bgp {
             inline.extend(deps);
         }
         for dep in inline {
-            self.nht_reeval_dep(vrf_id, nh, reachable, dep);
+            self.nht_reeval_dep(vrf_id, nh, state, dep);
         }
     }
 
@@ -7249,20 +7248,28 @@ impl Bgp {
     pub(super) fn bestpath_recompute_all(&mut self) {
         use super::nht::NhtDep;
         let med = super::route::MedPolicy::current();
-        let mut keys_of: std::collections::BTreeMap<NhtDep, Vec<(u32, std::net::IpAddr, bool)>> =
-            std::collections::BTreeMap::new();
+        let mut keys_of: std::collections::BTreeMap<
+            NhtDep,
+            Vec<(u32, std::net::IpAddr, super::nht::NexthopState)>,
+        > = std::collections::BTreeMap::new();
         for ((vrf_id, nh), entry) in &self.nexthop_cache.entries {
+            let state = super::nht::NexthopState {
+                reachable: entry.reachable,
+                metric: entry.metric,
+            };
             for dep in &entry.deps {
                 keys_of
                     .entry(dep.clone())
                     .or_default()
-                    .push((*vrf_id, *nh, entry.reachable));
+                    .push((*vrf_id, *nh, state));
             }
         }
         // One re-eval per dep, grouped by the key it runs under so the
         // per-shard batching of v4-unicast deps still applies.
-        let mut batches: std::collections::BTreeMap<(u32, std::net::IpAddr, bool), Vec<NhtDep>> =
-            std::collections::BTreeMap::new();
+        let mut batches: std::collections::BTreeMap<
+            (u32, std::net::IpAddr, super::nht::NexthopState),
+            Vec<NhtDep>,
+        > = std::collections::BTreeMap::new();
         for (dep, mut keys) in keys_of {
             let changes = match &dep {
                 NhtDep::V4(p) => {
@@ -7311,8 +7318,8 @@ impl Bgp {
                 .unwrap_or(keys[0]);
             batches.entry(key).or_default().push(dep);
         }
-        for ((vrf_id, nh, reachable), deps) in batches {
-            self.nht_reeval_deps(vrf_id, nh, reachable, deps);
+        for ((vrf_id, nh, state), deps) in batches {
+            self.nht_reeval_deps(vrf_id, nh, state, deps);
         }
         // The pool owns IPv4-unicast selection at N>1, so its shards walk
         // their own untracked prefixes; main walks the rest below.
@@ -7352,7 +7359,7 @@ impl Bgp {
         &mut self,
         vrf_id: u32,
         nh: std::net::IpAddr,
-        reachable: bool,
+        state: super::nht::NexthopState,
         dep: super::nht::NhtDep,
     ) {
         use super::nht::NhtDep;
@@ -7366,33 +7373,27 @@ impl Bgp {
         let mut flipped = false;
         let selected = match &dep {
             NhtDep::V4(p) => {
-                flipped = self.shard.v4.set_nexthop_reachable(*p, nh, reachable);
+                flipped = self.shard.v4.set_nexthop_state(*p, nh, state);
                 self.shard.v4.select_best_path(*p)
             }
             NhtDep::V6(p) => {
-                self.shard.v6.set_nexthop_reachable(*p, nh, reachable);
+                self.shard.v6.set_nexthop_state(*p, nh, state);
                 self.shard.v6.select_best_path(*p)
             }
             NhtDep::V4lu(p) => {
-                self.shard.v4lu.set_nexthop_reachable(*p, nh, reachable);
+                self.shard.v4lu.set_nexthop_state(*p, nh, state);
                 self.shard.v4lu.select_best_path(*p)
             }
             NhtDep::V6lu(p) => {
-                self.shard.v6lu.set_nexthop_reachable(*p, nh, reachable);
+                self.shard.v6lu.set_nexthop_state(*p, nh, state);
                 self.shard.v6lu.select_best_path(*p)
             }
             NhtDep::V4vpn(rd, p) => {
-                flipped = self
-                    .shard
-                    .vpn4(*rd)
-                    .set_nexthop_reachable(*p, nh, reachable);
+                flipped = self.shard.vpn4(*rd).set_nexthop_state(*p, nh, state);
                 self.shard.select_best_path_vpn(rd, *p)
             }
             NhtDep::V6vpn(rd, p) => {
-                flipped = self
-                    .shard
-                    .vpn6(*rd)
-                    .set_nexthop_reachable(*p, nh, reachable);
+                flipped = self.shard.vpn6(*rd).set_nexthop_state(*p, nh, state);
                 self.shard.select_best_path_vpn_v6(rd, *p)
             }
             // EVPN Type-5 best-path isn't gated on next-hop reachability
@@ -7516,7 +7517,9 @@ impl Bgp {
                     rib_known_vrfs: &self.rib_known_vrfs,
                     vrf_registry: &self.vrf_registry,
                 };
-                if reachable && let Some(winner) = selected.first() {
+                if state.reachable
+                    && let Some(winner) = selected.first()
+                {
                     let label = winner.label.map(|l| l.label).unwrap_or(0);
                     let transport = top
                         .nexthop_cache
@@ -7585,7 +7588,9 @@ impl Bgp {
                     rib_known_vrfs: &self.rib_known_vrfs,
                     vrf_registry: &self.vrf_registry,
                 };
-                if reachable && let Some(winner) = selected.first() {
+                if state.reachable
+                    && let Some(winner) = selected.first()
+                {
                     let label = winner.label.map(|l| l.label).unwrap_or(0);
                     let transport = top
                         .nexthop_cache
@@ -7655,7 +7660,7 @@ impl Bgp {
                         .map_or(&[][..], |c| c.transport_for(vrf_id, nh));
                     match net {
                         ipnet::IpNet::V4(p) => {
-                            if reachable {
+                            if state.reachable {
                                 super::vrf::dispatch_import_v4(
                                     &dispatcher,
                                     *rd,
@@ -7678,7 +7683,7 @@ impl Bgp {
                             }
                         }
                         ipnet::IpNet::V6(p) => {
-                            if reachable {
+                            if state.reachable {
                                 super::vrf::dispatch_import_v6(
                                     &dispatcher,
                                     *rd,
@@ -7729,7 +7734,7 @@ impl Bgp {
             NhtDep::Mup(rd, prefix) => {
                 let selected = top.local_rib.select_best_path_mup(rd, prefix);
                 if let Some(winner) = selected.first() {
-                    let transport = if reachable {
+                    let transport = if state.reachable {
                         top.nexthop_cache
                             .as_deref()
                             .map_or(Vec::new(), |c| c.transport_for(vrf_id, nh).to_vec())
@@ -7770,7 +7775,7 @@ impl Bgp {
                     } else {
                         None
                     };
-                    let endpoint_transport = if reachable {
+                    let endpoint_transport = if state.reachable {
                         top.nexthop_cache
                             .as_deref()
                             .map_or(Vec::new(), |c| c.transport_for(vrf_id, nh).to_vec())
@@ -9139,6 +9144,7 @@ impl Bgp {
                     local_label: None,
                     nexthop: Some(super::route::VpnNexthop::V4(nexthop)),
                     nexthop_reachable: true,
+                    igp_metric: 0,
                     enhe_egress: None,
                     stale: false,
                     esi: None,
@@ -9357,6 +9363,7 @@ impl Bgp {
                     local_label: None,
                     nexthop: Some(super::route::VpnNexthop::V6(nexthop)),
                     nexthop_reachable: true,
+                    igp_metric: 0,
                     enhe_egress: None,
                     stale: false,
                     esi: None,
@@ -10429,6 +10436,10 @@ mod tests {
 #[cfg(test)]
 #[path = "addpath_nht_review_tests.rs"]
 mod addpath_nht_review_tests;
+
+#[cfg(test)]
+#[path = "igp_metric_tests.rs"]
+mod igp_metric_tests;
 
 #[cfg(test)]
 #[path = "vrf_rt_change_review_tests.rs"]

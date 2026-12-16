@@ -70,18 +70,19 @@ the remaining comparisons are pure tie-breakers. In order, that ladder is:
 | 7 | origin | must match |
 | 8 | MED (same neighbouring AS only) | must match |
 | 9 | eBGP vs iBGP (`route_type_rank`) | must match |
+| 10 | IGP cost to the next hop (`igp_metric`, from NHT) | must match |
 | — | **cut here** | |
-| 10 | BGP Identifier / ORIGINATOR_ID | ignored |
-| 11 | CLUSTER_LIST length (RFC 4456 §9) | ignored |
-| 12 | peer address (`peer_addr`; the slot `ident` without one) | ignored |
-| 13 | AddPath path-id (`remote_id`) | ignored |
+| 11 | BGP Identifier / ORIGINATOR_ID | ignored |
+| 12 | CLUSTER_LIST length (RFC 4456 §9) | ignored |
+| 13 | peer address (`peer_addr`; the slot `ident` without one) | ignored |
+| 14 | AddPath path-id (`remote_id`) | ignored |
 
-Steps 10–13 exist only to pick *one* winner deterministically among
+Steps 11–14 exist only to pick *one* winner deterministically among
 otherwise-equal paths. Disqualifying on them is precisely wrong: they are
 what makes a set of equal paths a set.
 
 This matches FRR, and it is why a candidate set is best computed as "ties
-with the winner through step 9" rather than by re-running `is_better`,
+with the winner through step 10" rather than by re-running `is_better`,
 which never reports equality — it returns `(false, NotSelected)` both for
 "worse" and for "identical".
 
@@ -239,7 +240,8 @@ the other installed members, blank for candidates that lost.
 "equal-cost to my eye but not installed" is the question an operator
 actually arrives with. The existing `Reason` enum gives the bestpath
 comparison a vocabulary; multipath eligibility needs the same, and the
-answer is usually step 8 (MED) or step 9 (eBGP vs iBGP).
+answer is usually step 8 (MED), step 9 (eBGP vs iBGP) or step 10
+(IGP cost).
 
 ## Tests
 

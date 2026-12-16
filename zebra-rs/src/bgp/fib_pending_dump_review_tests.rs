@@ -253,6 +253,7 @@ fn learn_in_pool(bgp: &Bgp) {
             enhe_egress: None,
             stale: false,
             nexthop_reachable: true,
+            igp_metric: 0,
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,

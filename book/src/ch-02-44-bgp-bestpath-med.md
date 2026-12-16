@@ -27,23 +27,34 @@ words in the last column are what `show bgp <prefix>` prints in its
 | 6 | with the shorter AS_PATH | `AS Path length` |
 | 7 | with the lower ORIGIN (IGP, then EGP, then incomplete) | `origin attribute` |
 | 8 | with the lower MED (see below for which paths MED is compared between) | `MED attribute` |
-| 9 | learned over eBGP rather than iBGP | `origin attribute` |
-| 10 | with the lower BGP Identifier: the ORIGINATOR_ID of a reflected path, else the router-id the neighbor sent in its OPEN | `lowest BGP Identifier` |
-| 11 | with the shorter CLUSTER_LIST (none counts as 0) | `shorter CLUSTER_LIST` |
-| 12 | learned from the neighbor with the lower address | `lowest peer address` |
-| 13 | with the lower ADD-PATH path ID, between two paths from one neighbor | `lowest path-id` |
+| 9 | learned over eBGP rather than iBGP | `eBGP over iBGP` |
+| 10 | whose next hop the IGP reaches at the lower cost | `lowest IGP cost to the next hop` |
+| 11 | with the lower BGP Identifier: the ORIGINATOR_ID of a reflected path, else the router-id the neighbor sent in its OPEN | `lowest BGP Identifier` |
+| 12 | with the shorter CLUSTER_LIST (none counts as 0) | `shorter CLUSTER_LIST` |
+| 13 | learned from the neighbor with the lower address | `lowest peer address` |
+| 14 | with the lower ADD-PATH path ID, between two paths from one neighbor | `lowest path-id` |
 
-Steps 10 to 12 are RFC 4271 §9.1.2.2 (f) and (g), with RFC 4456 §9's
+Step 10 is RFC 4271 §9.1.2.2 (e). The cost is the metric of the route
+that resolves the next hop in the RIB — the IS-IS or OSPF distance to it,
+0 for a next hop on a connected subnet — which next-hop tracking reports,
+and `show bgp <prefix>` prints as `IGP metric` on each path that has one.
+When the IGP moves, the best path moves with it, without the next hop
+becoming unreachable. A path whose next hop is not tracked (a locally
+originated route, an RFC 8950 or link-local next hop, a route of a
+per-VRF instance) has cost 0.
+
+Steps 11 to 13 are RFC 4271 §9.1.2.2 (f) and (g), with RFC 4456 §9's
 CLUSTER_LIST rule between them. Two reflected copies of one route, from
-two route reflectors, carry the same ORIGINATOR_ID: step 11 prefers the
-copy that crossed fewer route reflectors, and step 12 the one from the
-reflector with the lower address. Step 12 compares the address of the
+two route reflectors, carry the same ORIGINATOR_ID: step 12 prefers the
+copy that crossed fewer route reflectors, and step 13 the one from the
+reflector with the lower address. Step 13 compares the address of the
 neighbor, not the path's next hop. Two neighbors with one address (the
 same link-local address on two links) are ordered by the order they
 were configured in.
 
 Multipath (`maximum-paths`) treats paths as equal-cost when steps 1 to
-9 tie; steps 10 to 13 only pick which of them is the best path.
+10 tie: members of one ECMP set share one IGP cost, as in FRR and Cisco
+IOS. Steps 11 to 14 only pick which of them is the best path.
 
 ## Deterministic MED
 

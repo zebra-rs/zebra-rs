@@ -674,7 +674,10 @@ async fn v4_sharded_non_best_flip_reaches_addpath_neighbors_and_the_late_dump() 
         let outs = worker.handle(ShardMsg::NexthopReachableBatchV4 {
             nlris: vec![Ipv4Nlri { id: 0, prefix }],
             nh: fam.nexthop(2).parse().unwrap(),
-            reachable,
+            state: crate::bgp::nht::NexthopState {
+                reachable,
+                metric: 0,
+            },
         });
         let (mut top, peers) = split(bgp);
         route_apply_bestpath_v4_batch(&mut top, peers, outs);
@@ -738,7 +741,10 @@ async fn v4_sharded_flip_under_suppress_fib_pending_withdraws_now_and_releases_l
         let outs = worker.handle(ShardMsg::NexthopReachableBatchV4 {
             nlris: vec![Ipv4Nlri { id: 0, prefix }],
             nh: fam.nexthop(2).parse().unwrap(),
-            reachable,
+            state: crate::bgp::nht::NexthopState {
+                reachable,
+                metric: 0,
+            },
         });
         let (mut top, peers) = split(bgp);
         route_apply_bestpath_v4_batch(&mut top, peers, outs);
@@ -860,10 +866,13 @@ async fn v6_soft_out_withdraws_an_unreachable_addpath_path() {
     let id_b = fam.install(&mut bgp, 2, b, true);
     fam.dump(&mut bgp, c);
     assert_eq!(fam.held(&bgp, c), vec![id_a, id_b]);
-    bgp.shard.v6.set_nexthop_reachable(
+    bgp.shard.v6.set_nexthop_state(
         fam.prefix().parse().unwrap(),
         fam.nexthop(1).parse().unwrap(),
-        false,
+        crate::bgp::nht::NexthopState {
+            reachable: false,
+            metric: 0,
+        },
     );
     let (mut top, peers) = split(&mut bgp);
     route_soft_out_peer(c, &mut top, peers);

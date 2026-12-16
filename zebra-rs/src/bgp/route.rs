@@ -2054,6 +2054,13 @@ pub struct BgpRib {
     /// not-yet-tracked paths are never gated; `route_*_update` lowers
     /// it from the `Bgp` nexthop cache for received routes.
     pub nexthop_reachable: bool,
+    /// The IGP cost to this path's BGP next-hop: the metric of the RIB
+    /// route that resolves it (RFC 4271 §9.1.2.2 (e)), kept beside
+    /// `nexthop_reachable` from the same `Bgp` nexthop cache. 0 for a
+    /// path NHT does not track (originated, an RFC 8950 or link-local
+    /// next-hop, per-VRF instances) and while the next-hop is pending or
+    /// unreachable.
+    pub igp_metric: u32,
     /// RFC 8950 IPv4-over-IPv6: when the route was received via
     /// MP_REACH(AFI=1) with an IPv6 next-hop, this is that next-hop
     /// (the peer's link-local) plus the local egress ifindex (the
@@ -2157,6 +2164,8 @@ pub enum Reason {
     AsPath,
     LocalPref,
     Med,
+    PeerType,
+    IgpMetric,
     RouterId,
     ClusterList,
     PeerAddress,
@@ -2176,6 +2185,8 @@ impl std::fmt::Display for Reason {
             Reason::AsPath => write!(f, "AS Path length"),
             Reason::LocalPref => write!(f, "Local preference"),
             Reason::Med => write!(f, "MED attribute"),
+            Reason::PeerType => write!(f, "eBGP over iBGP"),
+            Reason::IgpMetric => write!(f, "lowest IGP cost to the next hop"),
             Reason::RouterId => write!(f, "lowest BGP Identifier"),
             Reason::ClusterList => write!(f, "shorter CLUSTER_LIST"),
             Reason::PeerAddress => write!(f, "lowest peer address"),
@@ -2248,6 +2259,7 @@ impl BgpRib {
             local_label: None,
             nexthop,
             nexthop_reachable: true,
+            igp_metric: 0,
             enhe_egress: None,
             stale,
             esi: None,
@@ -2939,27 +2951,53 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         selected
     }
 
-    /// Set `nexthop_reachable` on every candidate at `prefix` whose BGP
-    /// next-hop equals `nh`. Returns true if any candidate changed (the
-    /// caller then re-runs `select_best_path`). Used by the NHT update
-    /// path when a tracked next-hop's reachability flips.
-    pub fn set_nexthop_reachable(
+    /// Set `nexthop_reachable` and `igp_metric` from `state` on every
+    /// candidate at `prefix` whose BGP next-hop equals `nh`. Returns true
+    /// if any candidate's reachability flipped (the caller re-runs the
+    /// AddPath advertise for those; a cost change alone moves no AddPath
+    /// candidate in or out). The caller re-runs `select_best_path`
+    /// either way. Used by the NHT update path when what a tracked
+    /// next-hop resolves to changes.
+    pub fn set_nexthop_state(
         &mut self,
         prefix: P,
         nh: std::net::IpAddr,
-        reachable: bool,
+        state: super::nht::NexthopState,
     ) -> bool {
         let Some(cands) = self.0.get_mut(&prefix) else {
             return false;
         };
-        let mut changed = false;
+        let mut flipped = false;
         for c in cands.iter_mut() {
-            if super::nht::nht_tracked_target(c) == Some(nh) && c.nexthop_reachable != reachable {
-                c.nexthop_reachable = reachable;
-                changed = true;
+            if super::nht::nht_tracked_target(c) == Some(nh) {
+                if c.nexthop_reachable != state.reachable {
+                    c.nexthop_reachable = state.reachable;
+                    flipped = true;
+                }
+                c.igp_metric = state.metric;
             }
         }
-        changed
+        flipped
+    }
+
+    /// Give `rib`, a row a soft-in replay rebuilt from the Adj-RIB-In,
+    /// the NHT state of the Loc-RIB row it replaces: the Adj-RIB-In row
+    /// was stored before NHT stamped anything, so it reads reachable at
+    /// cost 0. Taken only when the replaced row tracks the same next-hop
+    /// (inbound policy may rewrite it); a row that was not in the Loc-RIB
+    /// keeps the defaults.
+    pub fn inherit_nexthop_state(&self, prefix: P, rib: &mut BgpRib) {
+        let Some(old) = self.0.get(&prefix).and_then(|cands| {
+            cands
+                .iter()
+                .find(|c| c.ident == rib.ident && c.remote_id == rib.remote_id)
+        }) else {
+            return;
+        };
+        if super::nht::nht_tracked_target(old) == super::nht::nht_tracked_target(rib) {
+            rib.nexthop_reachable = old.nexthop_reachable;
+            rib.igp_metric = old.igp_metric;
+        }
     }
 
     /// A representative candidate's attr for `prefix`. Used by the NHT
@@ -3223,7 +3261,15 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         let cand_type_rank = Self::route_type_rank(cand);
         let incb_type_rank = Self::route_type_rank(incb);
         if cand_type_rank != incb_type_rank {
-            return (cand_type_rank < incb_type_rank, Reason::Origin);
+            return (cand_type_rank < incb_type_rank, Reason::PeerType);
+        }
+
+        // RFC 4271 §9.1.2.2 (e): the lower interior cost to the next hop
+        // — the metric of the RIB route that resolves it, from NHT. Both
+        // paths are reachable or both are not here (the gate above); an
+        // unreachable one carries 0, so two of them tie.
+        if cand.igp_metric != incb.igp_metric {
+            return (cand.igp_metric < incb.igp_metric, Reason::IgpMetric);
         }
 
         // RFC 4271 §9.1.2.2 (f): lowest BGP Identifier. Per RFC 4456 §9
@@ -3283,8 +3329,8 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
 
     /// Is `cand` equal-cost to `best` for multipath purposes?
     ///
-    /// Mirrors [`is_better`]'s ladder up to — and including — the
-    /// eBGP/iBGP comparison, and deliberately ignores everything after
+    /// Mirrors [`is_better`]'s ladder up to — and including — the IGP
+    /// cost to the next hop, and deliberately ignores everything after
     /// it. Those trailing comparisons (BGP Identifier, CLUSTER_LIST
     /// length, peer address, AddPath path-id) exist only to pick one winner among equals;
     /// disqualifying on them would mean no two paths ever qualify and
@@ -3335,6 +3381,12 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         // 9: eBGP vs iBGP. Mixing the two in one ECMP set is not
         // equal-cost forwarding.
         if Self::route_type_rank(cand) != Self::route_type_rank(best) {
+            return false;
+        }
+        // 10: IGP cost to the next hop. Two exits at different distances
+        // are not equal-cost; FRR and IOS require the same IGP metric of
+        // every multipath member too.
+        if cand.igp_metric != best.igp_metric {
             return false;
         }
         true
@@ -4999,8 +5051,10 @@ fn nht_track_received(bgp: &mut BgpTop, rib: &mut BgpRib, dep: super::nht::NhtDe
     let Some(nh) = super::nht::nht_target(&rib.attr) else {
         return;
     };
-    let (needs_register, reachable) = cache.track(0, nh, dep);
-    rib.nexthop_reachable = reachable;
+    let (needs_register, _) = cache.track(0, nh, dep);
+    let state = cache.state(0, nh);
+    rib.nexthop_reachable = state.reachable;
+    rib.igp_metric = state.metric;
     if needs_register {
         let _ = bgp.rib_client.send(rib::Message::NexthopRegister {
             proto: "bgp".to_string(),
@@ -5013,18 +5067,24 @@ fn nht_track_received(bgp: &mut BgpTop, rib: &mut BgpRib, dep: super::nht::NhtDe
 /// Main-side NHT for a route whose rib lives in the shard (RIB sharding
 /// B.3 sync-dispatch): register the post-policy attr's next-hop (when
 /// new) and return its reachability, to pass into the shard's `Update*`
-/// message — the shard gates the row with it before best-path. The
-/// gating half of [`nht_track_received`] without needing the rib.
-/// Returns `true` when there is no NHT view or no next-hop (matching
-/// `BgpRib::new`'s default).
-fn nht_track_received_attr(bgp: &mut BgpTop, attr: &BgpAttr, dep: super::nht::NhtDep) -> bool {
+/// message — the shard gates the row with it before best-path, and
+/// stamps the IGP cost it carries. The half of [`nht_track_received`]
+/// that needs no rib. Returns [`NexthopState::UNTRACKED`] when there is
+/// no NHT view or no next-hop (matching `BgpRib::new`'s defaults).
+///
+/// [`NexthopState::UNTRACKED`]: super::nht::NexthopState::UNTRACKED
+fn nht_track_received_attr(
+    bgp: &mut BgpTop,
+    attr: &BgpAttr,
+    dep: super::nht::NhtDep,
+) -> super::nht::NexthopState {
     let Some(cache) = bgp.nexthop_cache.as_deref_mut() else {
-        return true;
+        return super::nht::NexthopState::UNTRACKED;
     };
     let Some(nh) = super::nht::nht_target(attr) else {
-        return true;
+        return super::nht::NexthopState::UNTRACKED;
     };
-    let (needs_register, reachable) = cache.track(0, nh, dep);
+    let (needs_register, _) = cache.track(0, nh, dep);
     if needs_register {
         let _ = bgp.rib_client.send(rib::Message::NexthopRegister {
             proto: "bgp".to_string(),
@@ -5032,7 +5092,7 @@ fn nht_track_received_attr(bgp: &mut BgpTop, attr: &BgpAttr, dep: super::nht::Nh
             vrf_id: 0,
         });
     }
-    reachable
+    cache.state(0, nh)
 }
 
 /// NHT for a received MUP **segment** route (DSD or ISD): register its
@@ -5422,8 +5482,12 @@ pub fn route_ipv4_update_batch(
     // RFC 8950 §4: the receiver ignores an ENHE route's v4 NEXT_HOP, so
     // NHT never tracks it (on an unnumbered link it is the sender's
     // router-id, unreachable) — the same rule as `route_ipv4_update_decided`.
-    let nexthop_reachable = |bgp: &mut BgpTop, prefix: Ipv4Net| {
-        enhe_egress.is_some() || nht_track_received_attr(bgp, attr, super::nht::NhtDep::V4(prefix))
+    let nexthop_state = |bgp: &mut BgpTop, prefix: Ipv4Net| {
+        if enhe_egress.is_some() {
+            super::nht::NexthopState::UNTRACKED
+        } else {
+            nht_track_received_attr(bgp, attr, super::nht::NhtDep::V4(prefix))
+        }
     };
 
     // N>1 (RIB sharding Phase C + RouteBatch): inbound policy runs in the
@@ -5435,9 +5499,9 @@ pub fn route_ipv4_update_batch(
     // (a no-op when NHT is off); reachability is shared (same attr).
     if let Some(pool) = shards {
         let mut per_shard: Vec<Vec<Ipv4Nlri>> = vec![Vec::new(); pool.n()];
-        let mut reachable = true;
+        let mut state = super::nht::NexthopState::UNTRACKED;
         for nlri in prefixes {
-            reachable = nexthop_reachable(bgp, nlri.prefix);
+            state = nexthop_state(bgp, nlri.prefix);
             let idx = pool.shard_of(std::net::IpAddr::V4(nlri.prefix.addr()));
             per_shard[idx].push(nlri.clone());
         }
@@ -5457,7 +5521,8 @@ pub fn route_ipv4_update_batch(
                     nlris,
                     enhe_egress,
                     stale,
-                    nexthop_reachable: reachable,
+                    nexthop_reachable: state.reachable,
+                    igp_metric: state.metric,
                     compute_policy: true,
                     aspa,
                     signalled,
@@ -5477,7 +5542,7 @@ pub fn route_ipv4_update_batch(
     // N>1 reduce uses; the out-policy advertise is deferred to Phase B/C.
     let mut jobs: Vec<Ipv4AdvertiseJob> = Vec::new();
     for nlri in prefixes {
-        let reachable = nexthop_reachable(bgp, nlri.prefix);
+        let state = nexthop_state(bgp, nlri.prefix);
         let msg = ShardMsg::UpdateV4(ShardUpdateV4 {
             ident: peer_ident,
             rd: None,
@@ -5491,7 +5556,8 @@ pub fn route_ipv4_update_batch(
             nexthop: None,
             enhe_egress,
             stale,
-            nexthop_reachable: reachable,
+            nexthop_reachable: state.reachable,
+            igp_metric: state.metric,
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
@@ -5705,10 +5771,10 @@ fn route_ipv4_update_decided(
     if let Some(pool) = shards
         && rd.is_none()
     {
-        let nexthop_reachable = if enhe_egress.is_none() {
+        let state = if enhe_egress.is_none() {
             nht_track_received_attr(bgp, attr, dep.clone())
         } else {
-            true
+            super::nht::NexthopState::UNTRACKED
         };
         let msg = ShardMsg::UpdateV4(ShardUpdateV4 {
             ident: peer_ident,
@@ -5723,7 +5789,8 @@ fn route_ipv4_update_decided(
             nexthop,
             enhe_egress,
             stale,
-            nexthop_reachable,
+            nexthop_reachable: state.reachable,
+            igp_metric: state.metric,
             vrf_transit_only: false,
             decision: None,
             compute_policy: true,
@@ -5738,12 +5805,12 @@ fn route_ipv4_update_decided(
     // N=1: main resolves NHT + the Inter-AS Option AB transit flag on the
     // (already-computed) decision, then the synchronous shard applies it.
     // `import_attr` feeds the VPNv4 import-withdraw dispatch.
-    let (nexthop_reachable, vrf_transit_only, import_attr) = match &decision {
+    let (nexthop_state, vrf_transit_only, import_attr) = match &decision {
         Some(d) => {
             let reachable = if enhe_egress.is_none() {
                 nht_track_received_attr(bgp, &d.attr, dep.clone())
             } else {
-                true
+                super::nht::NexthopState::UNTRACKED
             };
             let transit = rd.is_some()
                 && peer_ident != ORIGINATED_PEER
@@ -5752,7 +5819,7 @@ fn route_ipv4_update_decided(
                 });
             (reachable, transit, d.attr.clone())
         }
-        None => (true, false, attr.clone()),
+        None => (super::nht::NexthopState::UNTRACKED, false, attr.clone()),
     };
     let msg = ShardMsg::UpdateV4(ShardUpdateV4 {
         ident: peer_ident,
@@ -5767,7 +5834,8 @@ fn route_ipv4_update_decided(
         nexthop,
         enhe_egress,
         stale,
-        nexthop_reachable,
+        nexthop_reachable: nexthop_state.reachable,
+        igp_metric: nexthop_state.metric,
         vrf_transit_only,
         decision,
         compute_policy: false,
@@ -9555,6 +9623,13 @@ fn route_soft_in_peer_table(
                     new_rib.attr = bgp.shard.intern(decision.attr);
                     new_rib.weight = decision.weight;
                     new_rib.tag = decision.tag;
+                    match rd {
+                        None => bgp.shard.v4.inherit_nexthop_state(prefix, &mut new_rib),
+                        Some(rd) => bgp
+                            .shard
+                            .vpn4(rd)
+                            .inherit_nexthop_state(prefix, &mut new_rib),
+                    }
                     let (_, selected, next_id) = bgp.shard.update(rd, prefix, new_rib.clone());
 
                     // Policy-in change may have shifted the best path
@@ -9972,8 +10047,11 @@ pub(super) fn route_rpki_apply_v4(
                 // What the row was given on receipt stays: the community
                 // and the setting it was read under are not this walk's.
                 let signalled = row.rpki.signalled;
-                let nexthop_reachable = row.enhe_egress.is_some()
-                    || nht_track_received_attr(bgp, &row.attr, super::nht::NhtDep::V4(nlri.prefix));
+                let state = if row.enhe_egress.is_some() {
+                    super::nht::NexthopState::UNTRACKED
+                } else {
+                    nht_track_received_attr(bgp, &row.attr, super::nht::NhtDep::V4(nlri.prefix))
+                };
                 let msg = ShardMsg::RpkiReplayV4 {
                     expect: row.attr.clone(),
                     update: ShardUpdateV4 {
@@ -9989,7 +10067,8 @@ pub(super) fn route_rpki_apply_v4(
                         nexthop: None,
                         enhe_egress: row.enhe_egress,
                         stale: row.stale,
-                        nexthop_reachable,
+                        nexthop_reachable: state.reachable,
+                        igp_metric: state.metric,
                         vrf_transit_only: false,
                         decision: None,
                         compute_policy: true,
@@ -10473,12 +10552,12 @@ pub fn route_ipv6_update(
     // `import_attr` feeds the VPNv6 import-withdraw dispatch below.
     // A pinned link-local is not tracked, like an ENHE path:
     // `nht_tracked_target` skips rows carrying `enhe_egress`.
-    let (nexthop_reachable, vrf_transit_only, import_attr) = match &decision {
+    let (nexthop_state, vrf_transit_only, import_attr) = match &decision {
         Some(d) => {
             let reachable = if enhe_egress.is_none() {
                 nht_track_received_attr(bgp, &d.attr, dep.clone())
             } else {
-                true
+                super::nht::NexthopState::UNTRACKED
             };
             let transit = rd.is_some()
                 && peer_ident != ORIGINATED_PEER
@@ -10487,7 +10566,7 @@ pub fn route_ipv6_update(
                 });
             (reachable, transit, d.attr.clone())
         }
-        None => (true, false, attr.clone()),
+        None => (super::nht::NexthopState::UNTRACKED, false, attr.clone()),
     };
 
     // Hand the table op (Adj-RIB-In + policy decision → intern + Loc-RIB
@@ -10505,7 +10584,8 @@ pub fn route_ipv6_update(
         nexthop,
         enhe_egress,
         stale,
-        nexthop_reachable,
+        nexthop_reachable: nexthop_state.reachable,
+        igp_metric: nexthop_state.metric,
         vrf_transit_only,
         decision,
         rpki,
@@ -28273,7 +28353,14 @@ mod vpnv6_transit_label_tests {
         // reachability flag and the selection empties.
         {
             let table = top.shard.v6vpn.get_mut(&rd()).unwrap();
-            assert!(table.set_nexthop_reachable(prefix(), IpAddr::V6(PE1_V6), false));
+            assert!(table.set_nexthop_state(
+                prefix(),
+                IpAddr::V6(PE1_V6),
+                crate::bgp::nht::NexthopState {
+                    reachable: false,
+                    metric: 0
+                }
+            ));
             assert!(table.select_best_path(prefix()).is_empty());
         }
 
@@ -35759,12 +35846,26 @@ mod lu_sync_winner_tests {
             let p6: Ipv6Net = "2001:db8:20::1/128".parse().unwrap();
             if afi == Afi::Ip {
                 announce_v4lu(&mut top, &mut peers, ids[0], &nh.to_string(), 2);
-                assert!(top.shard.v4lu.set_nexthop_reachable(p4, nh, false));
+                assert!(top.shard.v4lu.set_nexthop_state(
+                    p4,
+                    nh,
+                    crate::bgp::nht::NexthopState {
+                        reachable: false,
+                        metric: 0
+                    }
+                ));
                 assert!(top.shard.select_best_path_v4lu(p4).is_empty());
                 assert_eq!(top.shard.v4lu.candidates(p4).len(), 1);
             } else {
                 announce_v6lu(&mut top, &mut peers, ids[0], &nh.to_string(), 2);
-                assert!(top.shard.v6lu.set_nexthop_reachable(p6, nh, false));
+                assert!(top.shard.v6lu.set_nexthop_state(
+                    p6,
+                    nh,
+                    crate::bgp::nht::NexthopState {
+                        reachable: false,
+                        metric: 0
+                    }
+                ));
                 assert!(top.shard.select_best_path_v6lu(p6).is_empty());
                 assert_eq!(top.shard.v6lu.candidates(p6).len(), 1);
             }
@@ -35784,14 +35885,28 @@ mod lu_sync_winner_tests {
             );
 
             if afi == Afi::Ip {
-                assert!(top.shard.v4lu.set_nexthop_reachable(p4, nh, true));
+                assert!(top.shard.v4lu.set_nexthop_state(
+                    p4,
+                    nh,
+                    crate::bgp::nht::NexthopState {
+                        reachable: true,
+                        metric: 0
+                    }
+                ));
                 assert_eq!(top.shard.select_best_path_v4lu(p4).len(), 1);
                 route_sync_labelv4(&mut c, &mut top);
                 let sent = &c.adj_out.v4lu.0[&p4][0];
                 assert_eq!(sent.ident, ids[0]);
                 assert_eq!(sent.label.unwrap().label, 16002);
             } else {
-                assert!(top.shard.v6lu.set_nexthop_reachable(p6, nh, true));
+                assert!(top.shard.v6lu.set_nexthop_state(
+                    p6,
+                    nh,
+                    crate::bgp::nht::NexthopState {
+                        reachable: true,
+                        metric: 0
+                    }
+                ));
                 assert_eq!(top.shard.select_best_path_v6lu(p6).len(), 1);
                 route_sync_labelv6(&mut c, &mut top);
                 let sent = &c.adj_out.v6lu.0[&p6][0];
@@ -37533,7 +37648,14 @@ mod addpath_exact_id_tests {
             route_advertise_to_addpath(Some(rd), prefix, &rib, a, &mut top, &mut peers);
         }
         let table = top.shard.v4vpn.get_mut(&rd).unwrap();
-        assert!(table.set_nexthop_reachable(prefix, "10.0.0.7".parse().unwrap(), false));
+        assert!(table.set_nexthop_state(
+            prefix,
+            "10.0.0.7".parse().unwrap(),
+            crate::bgp::nht::NexthopState {
+                reachable: false,
+                metric: 0
+            }
+        ));
         assert_eq!(table.select_best_path(prefix)[0].local_id, sent[1]);
         drain(&mut rc);
         route_soft_out_peer(c, &mut top, &mut peers);
@@ -37580,11 +37702,14 @@ mod addpath_exact_id_tests {
         );
         let sent = held_v4(&peers, c, "10.18.9.0/24");
         assert_eq!(sent.len(), 1);
-        assert!(
-            top.shard
-                .v4
-                .set_nexthop_reachable(prefix, "10.0.0.2".parse().unwrap(), false)
-        );
+        assert!(top.shard.v4.set_nexthop_state(
+            prefix,
+            "10.0.0.2".parse().unwrap(),
+            crate::bgp::nht::NexthopState {
+                reachable: false,
+                metric: 0
+            }
+        ));
         assert!(top.shard.v4.select_best_path(prefix).is_empty());
         drain(&mut rc);
         route_soft_out_peer(c, &mut top, &mut peers);
@@ -40039,6 +40164,78 @@ mod bestpath_router_id_tests {
         let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(&p1, &p2);
         assert!(better, "lower path-id wins the final tie");
         assert!(matches!(reason, Reason::PathId));
+    }
+
+    /// RFC 4271 §9.1.2.2 (e): the lower IGP cost to the next hop wins,
+    /// ahead of the BGP Identifier.
+    #[test]
+    fn lower_igp_cost_wins_before_the_bgp_identifier() {
+        let mut near_high_id = ibgp_row(1, [9, 9, 9, 9]);
+        near_high_id.igp_metric = 10;
+        let mut far_low_id = ibgp_row(2, [1, 1, 1, 1]);
+        far_low_id.igp_metric = 20;
+        for (x, y, want) in [
+            (&near_high_id, &far_low_id, true),
+            (&far_low_id, &near_high_id, false),
+        ] {
+            let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(x, y);
+            assert_eq!(better, want);
+            assert!(matches!(reason, Reason::IgpMetric), "{reason:?}");
+        }
+    }
+
+    /// The eBGP-over-iBGP step comes before the IGP cost: an eBGP path
+    /// wins over a nearer iBGP one, and says so in its reason.
+    #[test]
+    fn ebgp_over_ibgp_comes_before_the_igp_cost() {
+        let mut ibgp = ibgp_row(1, [1, 1, 1, 1]);
+        ibgp.igp_metric = 0;
+        let mut ebgp = ibgp_row(2, [2, 2, 2, 2]);
+        ebgp.typ = BgpRibType::EBGP;
+        ebgp.igp_metric = 100;
+        let (better, reason) = LocalRibTable::<Ipv4Net>::is_better(&ebgp, &ibgp);
+        assert!(better);
+        assert!(matches!(reason, Reason::PeerType), "{reason:?}");
+    }
+
+    /// Multipath members share one IGP cost: two exits at different
+    /// distances are not equal-cost.
+    #[test]
+    fn multipath_needs_the_same_igp_cost() {
+        let mut a = ibgp_row(1, [1, 1, 1, 1]);
+        a.igp_metric = 10;
+        let mut b = ibgp_row(2, [2, 2, 2, 2]);
+        b.igp_metric = 10;
+        let med = MedPolicy::default();
+        assert!(LocalRibTable::<Ipv4Net>::multipath_eligible(
+            &b, &a, false, med
+        ));
+        b.igp_metric = 11;
+        assert!(!LocalRibTable::<Ipv4Net>::multipath_eligible(
+            &b, &a, false, med
+        ));
+    }
+
+    /// A metric-only change updates the cost but reports no reachability
+    /// flip (no AddPath re-advertise is owed for it).
+    #[test]
+    fn set_nexthop_state_reports_reachability_flips_only() {
+        let mut row = ibgp_row(1, [1, 1, 1, 1]);
+        row.attr = {
+            let mut attr = (*row.attr).clone();
+            attr.nexthop = Some(bgp_packet::BgpNexthop::Ipv4(Ipv4Addr::new(192, 0, 2, 1)));
+            std::sync::Arc::new(attr)
+        };
+        let prefix: Ipv4Net = "10.9.0.0/24".parse().unwrap();
+        let mut table = LocalRibTable::<Ipv4Net>::default();
+        table.update(prefix, row);
+        let nh = "192.0.2.1".parse().unwrap();
+        let state = |reachable, metric| crate::bgp::nht::NexthopState { reachable, metric };
+
+        assert!(!table.set_nexthop_state(prefix, nh, state(true, 30)));
+        assert_eq!(table.candidates(prefix)[0].igp_metric, 30);
+        assert!(table.set_nexthop_state(prefix, nh, state(false, 0)));
+        assert!(!table.candidates(prefix)[0].nexthop_reachable);
     }
 
     /// `row` with an ORIGINATOR_ID of `originator` and a CLUSTER_LIST

@@ -1999,6 +1999,13 @@ fn write_bgp_entry_detail<V: BgpShowView>(
 
         attr_parts.push(format!("weight {}", rib.weight));
 
+        // The IGP cost to the next hop best-path compared (RFC 4271
+        // §9.1.2.2 (e)). Shown when there is one, as FRR does: 0 is also
+        // what a path NHT does not track carries.
+        if rib.igp_metric != 0 {
+            attr_parts.push(format!("IGP metric {}", rib.igp_metric));
+        }
+
         writeln!(out, "    {}", attr_parts.join(", "))?;
 
         // Display AS path if present
@@ -8369,6 +8376,30 @@ mod detail_tests {
         assert!(
             out.contains("Remote SID: 2001:dead:8:0:2:: (End.DT46)"),
             "Remote SID missing:\n{out}"
+        );
+    }
+
+    /// A path with an IGP cost to its next hop shows it; one without
+    /// shows nothing.
+    #[test]
+    fn detail_shows_the_igp_metric_when_there_is_one() {
+        let view = test_view();
+        let mut far = srv6_rib(BgpRibType::IBGP, 0);
+        far.igp_metric = 30;
+        let mut out = String::new();
+        write_bgp_entry_detail(&mut out, &view, "2001:db8:ff00:2::/64", &[far]).unwrap();
+        assert!(
+            out.contains(", IGP metric 30"),
+            "IGP metric missing:\n{out}"
+        );
+
+        let near = srv6_rib(BgpRibType::IBGP, 0);
+        let mut out = String::new();
+        write_bgp_entry_detail(&mut out, &view, "2001:db8:ff00:2::/64", &[near]).unwrap();
+        // (The fixture's "AIGP metric" line is another attribute.)
+        assert!(
+            !out.contains(", IGP metric"),
+            "no IGP metric expected:\n{out}"
         );
     }
 

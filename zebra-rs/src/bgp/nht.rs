@@ -4,7 +4,9 @@
 //! ([`crate::rib::nht`]): one registration per distinct BGP next-hop,
 //! with the set of dependent routes recorded so a `RibRx::NexthopUpdate`
 //! can re-evaluate exactly the affected prefixes. The cached
-//! `reachable` flag feeds the best-path gate via `BgpRib.nexthop_reachable`.
+//! `reachable` flag feeds the best-path gate via `BgpRib.nexthop_reachable`,
+//! and the cached IGP `metric` the lowest-IGP-cost step via
+//! `BgpRib.igp_metric`.
 //!
 //! Scope: the global `Bgp` instance (it owns the `rib_rx` stream);
 //! per-VRF tasks pass `None` and don't gate (their CE next-hops resolve
@@ -66,20 +68,47 @@ pub enum NhtDep {
     MupEndpoint(RouteDistinguisher, bgp_packet::MupPrefix),
 }
 
+/// What best-path reads off a tracked next-hop: whether it resolves, and
+/// the IGP cost to it (the metric of the RIB route that resolves it, 0
+/// while it does not resolve). Main hands it to the row
+/// (`BgpRib::nexthop_reachable`, `BgpRib::igp_metric`) at ingest and on
+/// every change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct NexthopState {
+    pub reachable: bool,
+    pub metric: u32,
+}
+
+impl NexthopState {
+    /// The state of a path NHT does not track: reachable, at no cost
+    /// (`BgpRib::new`'s defaults).
+    pub const UNTRACKED: NexthopState = NexthopState {
+        reachable: true,
+        metric: 0,
+    };
+}
+
 /// How a tracked next-hop's resolution changed, returned by
 /// [`NexthopCache::update`]. Lets the caller react proportionally —
-/// a full re-evaluation on a reachability flip, but only a dataplane
-/// re-install on a transport-only reroute (no peer re-advertisement).
+/// a full re-evaluation when what best-path reads changed, but only a
+/// dataplane re-install on a transport-only reroute (no peer
+/// re-advertisement).
 #[derive(Debug, PartialEq, Eq)]
 pub enum CacheChange {
     Unchanged,
-    Reachability(Vec<NhtDep>),
+    /// The reachability flipped, or the next-hop stays reachable at
+    /// another IGP cost: best-path, advertisement and the dataplane all
+    /// need re-evaluating.
+    Selection(Vec<NhtDep>),
     Transport(Vec<NhtDep>),
 }
 
 #[derive(Debug, Default)]
 pub struct NhtCacheEntry {
     pub reachable: bool,
+    /// The IGP cost to the next-hop from the last `RibRx::NexthopUpdate`
+    /// (`NexthopResolution::metric`); 0 while pending or unreachable.
+    pub metric: u32,
     /// Resolved transport egress(es) for this next-hop, from the last
     /// `RibRx::NexthopUpdate`. Consumed by the VPN dataplane install to
     /// build the `{service-label, transport-labels}` stack. Empty while
@@ -124,6 +153,7 @@ impl NexthopCache {
                 deps.insert(dep);
                 v.insert(NhtCacheEntry {
                     reachable: false,
+                    metric: 0,
                     nexthops: Vec::new(),
                     deps,
                 });
@@ -135,8 +165,9 @@ impl NexthopCache {
     /// Apply a resolution update, refreshing the stored reachability +
     /// resolved transport. Classifies the change so the caller can react
     /// proportionally:
-    /// - [`CacheChange::Reachability`] — the gate flipped; best-path,
-    ///   peer advertisement and the dataplane all need re-evaluation.
+    /// - [`CacheChange::Selection`] — the gate flipped, or the IGP cost
+    ///   to a reachable next-hop moved; best-path, peer advertisement and
+    ///   the dataplane all need re-evaluation.
     /// - [`CacheChange::Transport`] — still reachable, but the resolved
     ///   egress/labels changed (an IGP reroute of the PE). Best-path is
     ///   unchanged, so only the fully-resolved VPN FIB entry needs
@@ -151,12 +182,15 @@ impl NexthopCache {
     ) -> CacheChange {
         match self.entries.get_mut(&(vrf_id, nh)) {
             Some(e) => {
+                let metric = Self::metric_of(resolution);
                 let reachability_flipped = e.reachable != resolution.reachable;
+                let metric_changed = e.metric != metric;
                 let transport_changed = e.nexthops != resolution.nexthops;
                 e.reachable = resolution.reachable;
+                e.metric = metric;
                 e.nexthops = resolution.nexthops.clone();
-                if reachability_flipped {
-                    CacheChange::Reachability(e.deps.iter().cloned().collect())
+                if reachability_flipped || metric_changed {
+                    CacheChange::Selection(e.deps.iter().cloned().collect())
                 } else if transport_changed {
                     CacheChange::Transport(e.deps.iter().cloned().collect())
                 } else {
@@ -165,6 +199,29 @@ impl NexthopCache {
             }
             None => CacheChange::Unchanged,
         }
+    }
+
+    /// The IGP cost a resolution gives: its metric while it resolves, 0
+    /// when it does not (an unreachable path loses at the gate, ahead of
+    /// the cost, so the value only has to be stable).
+    fn metric_of(resolution: &NexthopResolution) -> u32 {
+        if resolution.reachable {
+            resolution.metric
+        } else {
+            0
+        }
+    }
+
+    /// What best-path reads off `nh` in table `vrf_id` now. An untracked
+    /// `nh` reads as pending: unreachable, at no cost.
+    pub fn state(&self, vrf_id: u32, nh: IpAddr) -> NexthopState {
+        self.entries
+            .get(&(vrf_id, nh))
+            .map(|e| NexthopState {
+                reachable: e.reachable,
+                metric: e.metric,
+            })
+            .unwrap_or_default()
     }
 
     /// Drop `dep`'s interest in `nh` (a withdrawal). Returns `true` when
@@ -321,7 +378,7 @@ mod tests {
         // Resolving the VRF-7 entry leaves the global one untouched.
         assert_eq!(
             c.update(7, nh, &reachable(vec![])),
-            CacheChange::Reachability(vec![NhtDep::V4(p1)])
+            CacheChange::Selection(vec![NhtDep::V4(p1)])
         );
         assert!(c.transport_for(0, nh).is_empty());
         assert!(!c.transport_for(7, nh).is_empty());
@@ -387,6 +444,50 @@ mod tests {
         }
     }
 
+    /// The IGP cost to a reachable next-hop moving is a best-path input
+    /// change (`Selection`), whatever the transport does; the cost of an
+    /// unreachable next-hop reads 0.
+    #[test]
+    fn update_reports_an_igp_cost_change_as_selection() {
+        let mut c = NexthopCache::default();
+        let nh: IpAddr = "10.0.0.8".parse().unwrap();
+        let p1: Ipv4Net = "1.0.0.0/24".parse().unwrap();
+        c.track(0, nh, NhtDep::V4(p1));
+        assert_eq!(
+            c.update(0, nh, &reachable(vec![16800])),
+            CacheChange::Selection(vec![NhtDep::V4(p1)])
+        );
+        assert_eq!(
+            c.state(0, nh),
+            NexthopState {
+                reachable: true,
+                metric: 10
+            }
+        );
+
+        let mut farther = reachable(vec![16800]);
+        farther.metric = 20;
+        assert_eq!(
+            c.update(0, nh, &farther),
+            CacheChange::Selection(vec![NhtDep::V4(p1)]),
+            "same transport, new cost"
+        );
+        assert_eq!(c.state(0, nh).metric, 20);
+        assert_eq!(c.update(0, nh, &farther), CacheChange::Unchanged);
+
+        // Unreachable: the RIB's metric is not kept.
+        let gone = NexthopResolution {
+            reachable: false,
+            metric: 7,
+            nexthops: vec![],
+        };
+        assert_eq!(
+            c.update(0, nh, &gone),
+            CacheChange::Selection(vec![NhtDep::V4(p1)])
+        );
+        assert_eq!(c.state(0, nh), NexthopState::default());
+    }
+
     #[test]
     fn update_classifies_reachability_vs_transport_vs_unchanged() {
         let mut c = NexthopCache::default();
@@ -398,7 +499,7 @@ mod tests {
         // re-eval, and the resolved transport is now retrievable.
         assert_eq!(
             c.update(0, nh, &reachable(vec![16800])),
-            CacheChange::Reachability(vec![NhtDep::V4(p1)])
+            CacheChange::Selection(vec![NhtDep::V4(p1)])
         );
         assert_eq!(c.transport_for(0, nh)[0].labels, vec![16800]);
         assert_eq!(c.transport_for(0, nh)[0].ifindex, 3);
