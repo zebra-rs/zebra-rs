@@ -1,0 +1,30 @@
+# r3 — on the expensive way from r1 to r4.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.3/32
+- if-name: i1
+  ipv4:
+    address: 10.0.13.3/24
+- if-name: i4
+  ipv4:
+    address: 10.0.34.3/24
+router:
+  isis:
+    net: 49.0001.0000.0000.0003.00
+    is-type: level-2-only
+    hostname: r3
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: i1
+      network-type: point-to-point
+      metric: 50
+      ipv4:
+        enabled: true
+    - if-name: i4
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true

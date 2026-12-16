@@ -1,0 +1,30 @@
+# r4 — the destination, behind r2 and r3.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.4/32
+- if-name: i2
+  ipv4:
+    address: 10.0.24.4/24
+- if-name: i3
+  ipv4:
+    address: 10.0.34.4/24
+router:
+  isis:
+    net: 49.0001.0000.0000.0004.00
+    is-type: level-2-only
+    hostname: r4
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: i2
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true
+    - if-name: i3
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true
