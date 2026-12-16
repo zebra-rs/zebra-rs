@@ -369,6 +369,13 @@ _cli_exec ()
       echo "% Ambiguous command: $*" ;;
     "Incomplete")
       echo "% Incomplete command." ;;
+    "Monitor")
+      # `monitor …` prints until Ctrl-C, so the helper's output above,
+      # taken whole before it is printed, cannot carry it. Run it again
+      # on the terminal, neither captured nor paged. The helper catches
+      # SIGINT and ends cleanly, so the rest of this function still runs.
+      ${cli_command} --monitor ${JSON_FLAG} -m ${mode} -- $@
+      rc=$? ;;
     "SuccessExec")
       if [[ "${line}" == "exit" ]];then
         exit

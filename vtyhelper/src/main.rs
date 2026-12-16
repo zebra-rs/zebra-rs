@@ -6,10 +6,11 @@ use tokio::io::{self, AsyncWriteExt};
 use tokio_stream::StreamExt;
 use tonic::transport::Channel;
 use vty::exec_client::ExecClient;
+use vty::monitor_client::MonitorClient;
 use vty::show_client::ShowClient;
 use vty::{
     CommandPath, DisableRequest, EnableRequest, ExecCode, ExecReply, ExecRequest, ExecType,
-    LogoutRequest, ShowRequest,
+    LogoutRequest, MonitorEvent, MonitorRequest, ShowRequest,
 };
 
 mod endpoint;
@@ -41,6 +42,13 @@ struct Cli {
 
     #[arg(short, long, help = "Show output in JSON format")]
     json: bool,
+
+    #[arg(
+        long,
+        help = "Run a `monitor …` command: print its events until Ctrl-C. The vty shell \
+                runs this on the terminal after the command was answered `Monitor`."
+    )]
+    monitor: bool,
 
     #[arg(
         short,
@@ -289,7 +297,107 @@ fn output(reply: ExecReply) {
     if reply.code == ExecCode::Show as i32 {
         println!("Show");
     }
+    // `monitor …` streams until interrupted, so the vty, which takes
+    // this reply's whole output before printing it, cannot run it here:
+    // it runs `--monitor` with the same line on the terminal.
+    if reply.code == ExecCode::Monitor as i32 {
+        println!("Monitor");
+        return;
+    }
     println!("{:}", reply.lines);
+}
+
+/// The Monitor request a `monitor log …` command stands for, from the
+/// paths the daemon parsed it to. A value is a path named after it whose
+/// key is the leaf it is the value of (`proto bgp` is the list `proto`,
+/// then `bgp` keyed `name`); see `config/monitor_tests.rs`.
+fn monitor_request(paths: &[CommandPath], json: bool) -> MonitorRequest {
+    let mut request = MonitorRequest {
+        json,
+        ..Default::default()
+    };
+    let mut previous = "";
+    for path in paths {
+        let value = path.name.clone();
+        match (previous, path.key.as_str()) {
+            ("proto", "name") => request.proto = value,
+            (_, "category") => request.category = value,
+            (_, "peer") => request.peer = value,
+            (_, "severity") => request.severity = value,
+            (_, "match") => request.r#match = value,
+            _ => {}
+        }
+        previous = &path.name;
+    }
+    request
+}
+
+/// What to print of one event: the note of events left out, if any,
+/// then the line. In JSON the note is an object of its own, so that
+/// every line still parses. As `vtyctl monitor` prints it.
+fn monitor_lines(event: &MonitorEvent, json: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if event.dropped > 0 {
+        let n = event.dropped;
+        lines.push(if json {
+            format!("{{\"dropped\":{n}}}")
+        } else {
+            format!("% {n} event{} dropped", if n == 1 { "" } else { "s" })
+        });
+    }
+    if !event.line.is_empty() {
+        lines.push(event.line.clone());
+    }
+    lines
+}
+
+/// `--monitor`: parse the line again, then print its events until
+/// Ctrl-C. SIGINT is caught, not left to kill the helper: the shell
+/// then goes on with the rest of the command as after any other.
+async fn monitor(cli: Cli) -> Result<()> {
+    let channel = dial(&endpoint_uri(&cli.base, cli.port)).await?;
+    let mut exec = ExecClient::new(channel.clone());
+    let request = tonic::Request::new(exec_request(
+        ExecType::Exec as i32,
+        &cli.mode,
+        &cli.commands,
+    ));
+    let reply = exec.do_exec(request).await?.into_inner();
+    if reply.code != ExecCode::Monitor as i32 {
+        println!("% Not a monitor command: {}", command_string(&cli.commands));
+        return Ok(());
+    }
+    let request = monitor_request(&reply.paths, cli.json);
+    let mut client = MonitorClient::new(channel);
+    let mut stream = client.monitor(request).await?.into_inner();
+    let mut stdout = io::stdout();
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        tokio::select! {
+            _ = &mut interrupt => {
+                // The terminal echoed ^C; end its line.
+                stdout.write_all(b"\n").await?;
+                break;
+            }
+            event = stream.next() => match event {
+                Some(Ok(event)) => {
+                    for line in monitor_lines(&event, cli.json) {
+                        stdout.write_all(line.as_bytes()).await?;
+                        stdout.write_all(b"\n").await?;
+                    }
+                    stdout.flush().await?;
+                }
+                Some(Err(status)) => return Err(status.into()),
+                None => {
+                    println!("% The daemon ended the monitor");
+                    break;
+                }
+            },
+        }
+    }
+    stdout.flush().await?;
+    Ok(())
 }
 
 fn command_string(commands: &[String]) -> String {
@@ -750,6 +858,8 @@ async fn run(cli: Cli) -> Result<()> {
         state(cli).await?;
     } else if cli.show {
         show(cli, None, Vec::new()).await?;
+    } else if cli.monitor {
+        monitor(cli).await?;
     } else if cli.completion || cli.trailing || cli.first {
         completion(cli).await?;
     } else {
@@ -862,6 +972,70 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{CommandPath, MonitorEvent, monitor_lines, monitor_request};
+
+    /// A path as the daemon parses a `monitor log …` line to (pinned on
+    /// the daemon side by `config/monitor_tests.rs`).
+    fn path(name: &str, key: &str) -> CommandPath {
+        CommandPath {
+            name: name.into(),
+            key: key.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn monitor_log_alone_asks_for_everything() {
+        let paths = [path("monitor", ""), path("log", "log")];
+        let request = monitor_request(&paths, false);
+        assert_eq!(request, super::MonitorRequest::default());
+    }
+
+    #[test]
+    fn monitor_options_become_the_request() {
+        let proto = [
+            path("monitor", ""),
+            path("log", "log"),
+            path("proto", "proto"),
+            path("bgp", "name"),
+            path("category", ""),
+            path("fsm", "category"),
+        ];
+        let request = monitor_request(&proto, true);
+        assert_eq!(request.proto, "bgp");
+        assert_eq!(request.category, "fsm");
+        assert!(request.json);
+        for (leaf, value) in [
+            ("peer", "2001:db8::1"),
+            ("severity", "warn"),
+            ("match", "hold"),
+        ] {
+            let paths = [
+                path("monitor", ""),
+                path("log", "log"),
+                path(leaf, ""),
+                path(value, leaf),
+            ];
+            let request = monitor_request(&paths, false);
+            let got = match leaf {
+                "peer" => &request.peer,
+                "severity" => &request.severity,
+                _ => &request.r#match,
+            };
+            assert_eq!(got, value, "{leaf}");
+        }
+    }
+
+    #[test]
+    fn monitor_drops_are_noted_before_the_line() {
+        let event = MonitorEvent {
+            line: "x".into(),
+            dropped: 2,
+        };
+        assert_eq!(monitor_lines(&event, false), ["% 2 events dropped", "x"]);
+        assert_eq!(monitor_lines(&event, true), ["{\"dropped\":2}", "x"]);
+    }
+
     use super::*;
 
     const URI: &str = "unix:zebra-rs/vty";

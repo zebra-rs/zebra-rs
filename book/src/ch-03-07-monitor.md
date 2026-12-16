@@ -1,4 +1,4 @@
-# Watching Events Live: `vtyctl monitor`
+# Watching Events Live: `monitor`
 
 `vtyctl monitor` prints the daemon's log events as they happen, filtered,
 until it is interrupted. It needs no access to the log file or the
@@ -26,6 +26,24 @@ the layout of `--log-format json` — the message and every field under
 ```json
 {"timestamp":"2026-12-16T16:44:02.320228Z","level":"INFO","target":"zebra_rs::bgp::inst","fields":{"message":"FSM transition","proto":"bgp","category":"fsm","peer":"10.99.0.2","from":"Idle","to":"Active"}}
 ```
+
+## In the vty
+
+The same, from the vty, until Ctrl-C:
+
+```
+router# monitor log
+router# monitor log proto bgp
+router# monitor log proto bgp category fsm
+router# monitor log peer 10.0.0.5
+router# monitor log severity warn
+router# monitor log match hold
+```
+
+A line takes one option, except `category` after `proto`; `vtyctl
+monitor` combines any. The events are printed as they come, not paged.
+After `cli format json` each is a JSON object. In configure mode,
+`run monitor log …`.
 
 ## Options
 

@@ -86,6 +86,9 @@ enum ExecCode {
   SHOW = 4;
   REDIRECT = 5;
   REDIRECT_SHOW = 6;
+  // `monitor …`: the client streams it on the Monitor RPC, on the
+  // terminal, until interrupted. The reply's paths are the command.
+  MONITOR = 7;
 }
 
 // The response message containing the completion with help.

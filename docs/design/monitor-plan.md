@@ -8,7 +8,7 @@ and only when a commit turns the category on. This plan adds a `monitor`
 command that streams those events to the asking session, and lets a
 session open a trace gate for as long as it watches.
 
-Status: **plan written 2026-12-16; PR 1 in progress.**
+Status: **plan written 2026-12-16; PR 1 (#2873) and PR 2 open.**
 
 ## 0. What is already in the tree
 
@@ -24,7 +24,7 @@ Status: **plan written 2026-12-16; PR 1 in progress.**
 ## 1. User-facing shape
 
 ```
-monitor log [proto P] [category C] [peer A] [severity error|warn|info] [match WORD]
+monitor log [proto P [category C] | peer A | severity error|warn|info | match WORD]
 monitor bgp [neighbor A] fsm | adj-in | adj-out | packet <type> [direction …] [detail]   (PR 3)
 ```
 
@@ -132,6 +132,14 @@ takes both. `target` is fixed per call site, so a metadata-only filter
 tells them apart.
 
 ### 2.4 The vty (PR 2)
+
+*(as built)* The CLI parser takes no sibling after a leaf, so a vty
+line has one option, except `category` after `proto` (`proto` is a
+keyed list with `category` in it). `vtyctl monitor` combines any. The
+helper maps the paths to a `MonitorRequest` (`monitor_request`); the
+path shape is pinned by `config/monitor_tests.rs`. The helper catches
+SIGINT and exits 0: a child killed by SIGINT would make the interactive
+shell abandon the rest of `_cli_exec`.
 
 `monitor …` parses through `exec.yang` like any exec command (errors and
 completion for free). The reply is a new `ExecCode::MONITOR`;

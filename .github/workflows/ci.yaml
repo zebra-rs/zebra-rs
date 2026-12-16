@@ -81,6 +81,10 @@ jobs:
       # The case for the vty patch's redraw skips (vty is not built here).
       - name: Admin-role timeout and unreachable daemon
         run: python3 vty/tests/admin-timeout/run.py
+      # `monitor …` runs until Ctrl-C: vty.sh runs it again on the
+      # terminal, unpaged, when the daemon answers `Monitor`.
+      - name: Monitor on the terminal
+        run: python3 vty/tests/monitor/run.py
 
   test:
     name: cargo test
