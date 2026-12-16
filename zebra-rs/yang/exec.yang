@@ -1895,6 +1895,47 @@ module exec {
       }
     }
   }
+  // What `monitor bgp [neighbor A] …` traces: the categories traced per
+  // neighbor (`router bgp tracing`). The gate is open for as long as the
+  // monitor runs, with no change to the configuration.
+  grouping monitor-bgp-traces {
+    leaf fsm {
+      ext:help "Session state changes";
+      type empty;
+    }
+    leaf adj-in {
+      ext:help "Routes received, and what became of them";
+      type empty;
+    }
+    leaf adj-out {
+      ext:help "Routes advertised";
+      type empty;
+    }
+    leaf packet {
+      ext:help "BGP messages of a type, sent and received";
+      type enumeration {
+        enum all {
+          description "Every message type";
+        }
+        enum open {
+          description "OPEN";
+        }
+        enum update {
+          description "UPDATE";
+        }
+        enum keepalive {
+          description "KEEPALIVE";
+        }
+        enum notification {
+          description "NOTIFICATION";
+        }
+        enum route-refresh {
+          description "ROUTE-REFRESH";
+        }
+      }
+    }
+  }
+
   // `monitor log …`: the daemon's log events as they happen, until
   // Ctrl-C. Answered with ExecCode MONITOR; the vty then runs the helper
   // on the terminal, unpaged, on the Monitor RPC (rib/monitor.rs).
@@ -1939,6 +1980,19 @@ module exec {
       leaf match {
         ext:help "Only events with this word in the message or a field";
         type string;
+      }
+    }
+    container bgp {
+      ext:help "BGP events, traced for as long as the monitor runs";
+      uses monitor-bgp-traces;
+      list neighbor {
+        ext:help "One neighbor's events";
+        key address;
+        leaf address {
+          ext:help "Neighbor address";
+          type inet:ip-address;
+        }
+        uses monitor-bgp-traces;
       }
     }
   }

@@ -285,6 +285,16 @@ message MonitorRequest {
   string match = 5;
   // One JSON object per line, laid out as `--log-format json`.
   bool json = 6;
+  // Open the trace gate the filter names, for as long as the monitor
+  // runs: the events are made where the configuration does not trace
+  // them, and kept out of the log. BGP: proto bgp and a category of
+  // fsm, packet, adj-in or adj-out; peer, packet and direction narrow it.
+  bool trace = 7;
+  // The event's `packet` field: open, update, keepalive, notification,
+  // route-refresh (empty or `all`: any).
+  string packet = 8;
+  // The event's `direction` field: send or receive (empty: either).
+  string direction = 9;
 }
 
 message MonitorEvent {

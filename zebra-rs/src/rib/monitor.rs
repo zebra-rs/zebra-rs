@@ -79,6 +79,15 @@ pub struct MonitorSpec {
     /// A substring of the message or of a field value.
     pub pattern: Option<String>,
     pub json: bool,
+    /// The event's `packet` field (a BGP message type).
+    pub packet: Option<String>,
+    /// The event's `direction` field: `send` or `receive`.
+    pub direction: Option<String>,
+    /// Open the trace gate the filter names — `proto`, `category`,
+    /// `peer`, `packet`, `direction` — for as long as the subscription
+    /// lasts: the events are made where the configuration does not trace
+    /// them, and kept out of the log. See [`traced`].
+    pub trace: bool,
 }
 
 impl Default for MonitorSpec {
@@ -90,6 +99,9 @@ impl Default for MonitorSpec {
             severity: Level::INFO,
             pattern: None,
             json: false,
+            packet: None,
+            direction: None,
+            trace: false,
         }
     }
 }
@@ -195,7 +207,11 @@ impl MonitorSpec {
                 .get_str(name)
                 .is_some_and(|got| got.eq_ignore_ascii_case(want)),
         };
-        if !field_is("proto", &self.proto) || !field_is("category", &self.category) {
+        if !field_is("proto", &self.proto)
+            || !field_is("category", &self.category)
+            || !field_is("packet", &self.packet)
+            || !field_is("direction", &self.direction)
+        {
             return false;
         }
         if let Some(want) = &self.peer
@@ -215,6 +231,34 @@ impl MonitorSpec {
             return false;
         }
         true
+    }
+}
+
+/// What a trace gate asks of the monitors: is this traced for one of
+/// them? The fields are those its event would carry.
+#[derive(Debug, Clone, Copy)]
+pub struct Gate<'a> {
+    pub proto: &'a str,
+    pub category: &'a str,
+    pub peer: Option<IpAddr>,
+    pub packet: Option<&'a str>,
+    pub direction: Option<&'a str>,
+}
+
+impl MonitorSpec {
+    /// Does this spec open `gate`? A field the spec leaves out opens it
+    /// for any value; `peer` is the spec's, parsed.
+    fn opens(&self, peer: Option<IpAddr>, gate: &Gate<'_>) -> bool {
+        let same = |want: &Option<String>, got: Option<&str>| match want {
+            None => true,
+            Some(want) => got.is_some_and(|got| got.eq_ignore_ascii_case(want)),
+        };
+        self.trace
+            && same(&self.proto, Some(gate.proto))
+            && same(&self.category, Some(gate.category))
+            && (self.peer.is_none() || (peer.is_some() && peer == gate.peer))
+            && same(&self.packet, gate.packet)
+            && same(&self.direction, gate.direction)
     }
 }
 
@@ -302,6 +346,8 @@ fn render_json(now: DateTime<Utc>, level: Level, target: &str, fields: &Fields) 
 
 struct Subscription {
     id: u64,
+    /// `spec.peer`, parsed once: a gate asks per event.
+    peer: Option<IpAddr>,
     /// The client's uid; `None` without credentials (TCP).
     owner: Option<u32>,
     spec: MonitorSpec,
@@ -331,6 +377,9 @@ pub struct MonitorTable {
     subs: RwLock<Vec<Arc<Subscription>>>,
     /// `subs.len()`, read per event without the lock.
     active: AtomicUsize,
+    /// The subscriptions that open a gate, read per gate without the
+    /// lock: none is the common case, and then a gate costs one load.
+    tracing: AtomicUsize,
     next_id: AtomicU64,
 }
 
@@ -345,8 +394,10 @@ impl MonitorTable {
     ) -> Result<(MonitorHandle, mpsc::Receiver<MonitorLine>), Refused> {
         let (tx, rx) = mpsc::channel(queue);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let peer = spec.peer.as_deref().and_then(|p| p.parse().ok());
         let sub = Arc::new(Subscription {
             id,
+            peer,
             owner,
             spec,
             tx,
@@ -362,7 +413,7 @@ impl MonitorTable {
             return Err(Refused::Full);
         }
         subs.push(sub.clone());
-        self.active.store(subs.len(), Ordering::Relaxed);
+        self.count(&subs);
         drop(subs);
         let handle = MonitorHandle {
             table: self.clone(),
@@ -374,7 +425,22 @@ impl MonitorTable {
     fn remove(&self, id: u64) {
         let mut subs = self.subs.write().unwrap_or_else(|e| e.into_inner());
         subs.retain(|s| s.id != id);
+        self.count(&subs);
+    }
+
+    fn count(&self, subs: &[Arc<Subscription>]) {
         self.active.store(subs.len(), Ordering::Relaxed);
+        let tracing = subs.iter().filter(|s| s.spec.trace).count();
+        self.tracing.store(tracing, Ordering::Relaxed);
+    }
+
+    /// Is `gate` open for a subscription?
+    pub fn traced(&self, gate: &Gate<'_>) -> bool {
+        if self.tracing.load(Ordering::Relaxed) == 0 {
+            return false;
+        }
+        let subs = self.subs.read().unwrap_or_else(|e| e.into_inner());
+        subs.iter().any(|s| s.spec.opens(s.peer, gate))
     }
 
     /// Subscriptions now.
@@ -511,6 +577,17 @@ pub fn installed() -> bool {
 pub fn subscriptions() -> usize {
     TABLE.len()
 }
+
+/// Is `gate` open for one of the daemon's monitors? A trace site asks
+/// this when the configuration does not trace it, and logs to
+/// [`MONITOR_TARGET`] when it is.
+pub fn traced(gate: &Gate<'_>) -> bool {
+    TABLE.traced(gate)
+}
+
+/// The target of an event made only because a monitor opened its gate:
+/// the log layer's filter leaves it out (`logging.rs`).
+pub const MONITOR_TARGET: &str = "zebra_monitor";
 
 /// Subscribe to the daemon's events for the client of uid `owner`.
 pub fn subscribe(
@@ -814,6 +891,115 @@ mod tests {
         assert!(table.subscribe(MonitorSpec::default(), 1, None).is_err());
         drop(held);
         drop(tcp);
+    }
+
+    fn bgp_gate<'a>(category: &'a str, peer: &str, packet: Option<&'a str>) -> Gate<'a> {
+        Gate {
+            proto: "bgp",
+            category,
+            peer: Some(peer.parse().unwrap()),
+            packet,
+            direction: packet.map(|_| "receive"),
+        }
+    }
+
+    #[test]
+    fn a_gate_is_open_while_a_tracing_subscription_names_it() {
+        let table = Arc::new(MonitorTable::default());
+        let gate = bgp_gate("fsm", "10.0.0.5", None);
+        // A subscription that only filters opens nothing.
+        let (_plain, _rx) = table
+            .subscribe(
+                MonitorSpec {
+                    proto: Some("bgp".into()),
+                    category: Some("fsm".into()),
+                    ..Default::default()
+                },
+                1,
+                None,
+            )
+            .unwrap();
+        assert!(!table.traced(&gate));
+        let (handle, _rx) = table
+            .subscribe(
+                MonitorSpec {
+                    proto: Some("bgp".into()),
+                    category: Some("fsm".into()),
+                    peer: Some("10.0.0.5".into()),
+                    trace: true,
+                    ..Default::default()
+                },
+                1,
+                None,
+            )
+            .unwrap();
+        assert!(table.traced(&gate));
+        // Another neighbor, another category: closed.
+        assert!(!table.traced(&bgp_gate("fsm", "10.0.0.6", None)));
+        assert!(!table.traced(&bgp_gate("adj-in", "10.0.0.5", None)));
+        drop(handle);
+        assert!(!table.traced(&gate));
+    }
+
+    #[test]
+    fn a_gate_without_a_peer_is_every_peer_and_packet_narrows_it() {
+        let table = Arc::new(MonitorTable::default());
+        let (_h, _rx) = table
+            .subscribe(
+                MonitorSpec {
+                    proto: Some("bgp".into()),
+                    category: Some("packet".into()),
+                    packet: Some("update".into()),
+                    trace: true,
+                    ..Default::default()
+                },
+                1,
+                None,
+            )
+            .unwrap();
+        assert!(table.traced(&bgp_gate("packet", "10.0.0.5", Some("update"))));
+        assert!(table.traced(&bgp_gate("packet", "2001:db8::1", Some("update"))));
+        assert!(!table.traced(&bgp_gate("packet", "10.0.0.5", Some("keepalive"))));
+    }
+
+    #[test]
+    fn two_subscriptions_keep_a_gate_open_until_both_go() {
+        let table = Arc::new(MonitorTable::default());
+        let spec = MonitorSpec {
+            proto: Some("bgp".into()),
+            category: Some("fsm".into()),
+            trace: true,
+            ..Default::default()
+        };
+        let gate = bgp_gate("fsm", "10.0.0.5", None);
+        let (a, _ra) = table.subscribe(spec.clone(), 1, None).unwrap();
+        let (b, _rb) = table.subscribe(spec, 1, None).unwrap();
+        drop(a);
+        assert!(table.traced(&gate));
+        drop(b);
+        assert!(!table.traced(&gate));
+    }
+
+    #[test]
+    fn packet_and_direction_filter_events() {
+        let spec = MonitorSpec {
+            packet: Some("update".into()),
+            direction: Some("receive".into()),
+            ..Default::default()
+        };
+        let update = fields(
+            "recv UPDATE",
+            &[("packet", json!("update")), ("direction", json!("receive"))],
+        );
+        let keepalive = fields(
+            "recv KEEPALIVE",
+            &[
+                ("packet", json!("keepalive")),
+                ("direction", json!("receive")),
+            ],
+        );
+        assert!(spec.matches(Level::INFO, &update));
+        assert!(!spec.matches(Level::INFO, &keepalive));
     }
 
     #[test]

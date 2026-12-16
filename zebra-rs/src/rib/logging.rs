@@ -4,7 +4,6 @@ use std::io;
 use chrono::Utc;
 use clap::ValueEnum;
 use serde_json::json;
-use tracing::level_filters::LevelFilter;
 use tracing::{Event, Subscriber};
 use tracing_appender::rolling;
 use tracing_subscriber::fmt;
@@ -236,14 +235,21 @@ pub fn tracing_set(daemon_mode: bool, log_config: Option<LoggingConfig>) {
                 let _ = install(
                     fmt::layer()
                         .with_writer(std::io::sink)
-                        .with_filter(LevelFilter::INFO),
+                        .with_filter(log_filter(EnvFilter::new("info"))),
                 );
             });
         } else {
             // In interactive mode, fallback to basic stdout
-            let _ = install(fmt::layer().with_filter(LevelFilter::INFO));
+            let _ = install(fmt::layer().with_filter(log_filter(EnvFilter::new("info"))));
         }
     });
+}
+
+/// The log's filter: `base`, without the events made only because a
+/// monitor opened their gate. Those go to the monitor alone.
+fn log_filter(base: EnvFilter) -> EnvFilter {
+    let off = format!("{}=off", super::monitor::MONITOR_TARGET);
+    base.add_directive(off.parse().expect("a valid directive"))
 }
 
 /// Install `log` — the log layer, behind its own filter — as the
@@ -263,7 +269,8 @@ where
 }
 
 pub fn setup_tracing_with_format(output: LoggingOutput, format: LogFormat) -> anyhow::Result<()> {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter =
+        log_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")));
 
     match (output, format) {
         (LoggingOutput::Stdout, LogFormat::Json) => {

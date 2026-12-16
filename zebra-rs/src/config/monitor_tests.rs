@@ -107,3 +107,49 @@ fn what_the_schema_does_not_have_is_refused() {
         ExecCode::Nomatch
     );
 }
+
+/// `monitor bgp …`: the empty leaves are their names with no key; the
+/// neighbor is keyed `address`, the packet type `packet`.
+#[test]
+fn monitor_bgp_paths() {
+    let cm = manager();
+    let head = [("monitor", ""), ("bgp", "")];
+    for (line, tail) in [
+        ("monitor bgp fsm", vec![("fsm", "")]),
+        ("monitor bgp adj-out", vec![("adj-out", "")]),
+        (
+            "monitor bgp packet update",
+            vec![("packet", ""), ("update", "packet")],
+        ),
+        (
+            "monitor bgp neighbor 10.0.0.5 adj-in",
+            vec![("neighbor", ""), ("10.0.0.5", "address"), ("adj-in", "")],
+        ),
+        (
+            "monitor bgp neighbor 2001:db8::1 packet all",
+            vec![
+                ("neighbor", ""),
+                ("2001:db8::1", "address"),
+                ("packet", ""),
+                ("all", "packet"),
+            ],
+        ),
+        (
+            "monitor bgp neighbor 10.0.0.5",
+            vec![("neighbor", ""), ("10.0.0.5", "address")],
+        ),
+    ] {
+        let mut want = head.to_vec();
+        want.extend(tail);
+        assert_eq!(
+            exec(&cm, "exec", line),
+            (ExecCode::Monitor, pairs(&want)),
+            "`{line}`"
+        );
+    }
+    assert_eq!(exec(&cm, "exec", "monitor bgp").0, ExecCode::Incomplete);
+    assert_eq!(
+        exec(&cm, "exec", "monitor bgp packet hello").0,
+        ExecCode::Nomatch
+    );
+}

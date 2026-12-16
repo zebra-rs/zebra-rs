@@ -40,8 +40,17 @@ router# monitor log severity warn
 router# monitor log match hold
 ```
 
-A line takes one option, except `category` after `proto`; `vtyctl
-monitor` combines any. The events are printed as they come, not paged.
+```
+router# monitor bgp fsm
+router# monitor bgp neighbor 10.0.0.5
+router# monitor bgp neighbor 10.0.0.5 packet update
+```
+
+`monitor bgp …` traces what it names for as long as it runs — see
+[Tracing a neighbor for as long as you watch](#tracing-a-neighbor-for-as-long-as-you-watch).
+
+A line takes one option, except `category` after `proto` and a
+neighbor before its trace; `vtyctl monitor` combines any. The events are printed as they come, not paged.
 After `cli format json` each is a JSON object. In configure mode,
 `run monitor log …`.
 
@@ -54,6 +63,9 @@ After `cli format json` each is a JSON object. In configure mode,
 | `--peer A` | the event's `peer` field, a BGP neighbor address (`2001:db8::1` matches `2001:DB8:0::1`) |
 | `--severity S` | `error`, `warn` or `info` (the default): that and more severe |
 | `-m`, `--match W` | `W` anywhere in the message or in a field value |
+| `--packet T` | the event's `packet` field: `open`, `update`, `keepalive`, `notification`, `route-refresh` |
+| `--direction D` | the event's `direction` field: `send` or `receive` |
+| `--trace` | trace what the other options name, for as long as the monitor runs (below) |
 | `--json` | output one JSON object per line |
 
 Options combine: an event is shown when it matches every one given.
@@ -65,20 +77,62 @@ errors, and the traces the configuration turns on — see
 [BGP Conditional Tracing](ch-02-10-bgp-tracing.md),
 [IS-IS Tracing](ch-07-09-isis-tracing.md),
 [OSPF Tracing](ch-08-10-ospf-tracing.md) and
-[RIB/FIB Tracing](ch-03-06-rib-fib-tracing.md). To watch a BGP
-neighbor's session, turn its trace on, then monitor it:
-
-```
-set router bgp neighbor 10.0.0.5 tracing fsm
-commit
-```
-
-```bash
-vtyctl monitor --peer 10.0.0.5 --category fsm
-```
+[RIB/FIB Tracing](ch-03-06-rib-fib-tracing.md). A trace the
+configuration does not turn on is not made, unless a monitor traces it
+(below).
 
 `debug` and `trace` events are never shown; `--severity debug` is
 refused. They go to the log only, with `RUST_LOG`.
+
+## Tracing a neighbor for as long as you watch
+
+`monitor bgp …` (`vtyctl monitor --trace`) turns a BGP neighbor trace on
+for as long as the monitor runs, with no change to the configuration:
+
+```
+router# monitor bgp neighbor 10.0.0.5 fsm
+2026-12-16T17:16:19.398Z  INFO bgp fsm 10.0.0.5: FSM transition from=Idle to=Connect
+2026-12-16T17:16:19.399Z  INFO bgp fsm 10.0.0.5: FSM transition from=OpenConfirm to=Established
+^C
+router#
+```
+
+| vty | `vtyctl monitor --trace --proto bgp …` | Traces |
+|---|---|---|
+| `monitor bgp fsm` | `--category fsm` | session state changes |
+| `monitor bgp adj-in` | `--category adj-in` | routes received, and what became of them |
+| `monitor bgp adj-out` | `--category adj-out` | routes advertised |
+| `monitor bgp packet T` | `--category packet --packet T` | messages of type `T` (`all`: every type); `--direction` narrows to `send` or `receive` |
+| `monitor bgp neighbor A …` | `--peer A` | the same, for one neighbor |
+| `monitor bgp neighbor A` | `--peer A` (no category) | all four, for one neighbor |
+
+Without a neighbor it is every neighbor, in every VRF. The categories
+are those of [BGP Conditional Tracing](ch-02-10-bgp-tracing.md); the
+lines are the same, without the `detail` of `packet … detail`.
+
+What a monitor traces goes to the monitors only, never to the log:
+the log has what the configuration traces, as before. Every monitor
+running sees it, not only the one that asked — a plain `vtyctl monitor
+--proto bgp` next to it shows the same lines. When the monitor ends —
+Ctrl-C, the client killed, the SSH session lost — the trace stops. Two
+monitors on the same trace keep it on until both have ended.
+
+A trace the configuration turns on is logged as before, and shown to the
+monitors as before.
+
+Turning a trace on takes the admin role, as it does in the
+configuration: in the vty, `monitor bgp …` asks for `enable` first, as
+`configure` does; `vtyctl monitor --trace` is refused without it
+(`% admin role required; run 'enable' first`), and over TCP. Root has
+it. Watching takes no role. The log records each trace a monitor turns
+on, and whose:
+
+```
+INFO monitor opened a trace uid=1000 proto="bgp" category="fsm" peer="10.0.0.5"
+```
+
+Only the BGP neighbor traces can be turned on this way; IS-IS, OSPF and
+the RIB/FIB come later. `--trace` with anything else is refused.
 
 ## When the client reads too slowly
 

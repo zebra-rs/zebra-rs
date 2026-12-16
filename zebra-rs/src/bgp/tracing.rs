@@ -44,12 +44,23 @@ macro_rules! bgp_trace {
 }
 
 /// Conditional FSM-transition trace. Fires when this peer's effective
-/// (instance ∪ per-neighbor) config enables `tracing fsm`.
+/// (instance ∪ per-neighbor) config enables `tracing fsm`; else, when a
+/// monitor opened the gate (`monitor bgp … fsm`), to the monitor's
+/// target, which the log leaves out. The peer-scoped macros below do the
+/// same.
 #[macro_export]
 macro_rules! bgp_fsm_trace {
     ($peer:expr, $($arg:tt)*) => {
         if $peer.trace_fsm() {
             tracing::info!(
+                proto = "bgp",
+                category = "fsm",
+                peer = %$peer.address,
+                $($arg)*
+            );
+        } else if $peer.monitor_fsm() {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
                 proto = "bgp",
                 category = "fsm",
                 peer = %$peer.address,
@@ -80,6 +91,16 @@ macro_rules! bgp_packet_trace {
                 detail = $peer.trace_packet_detail(__kind, __dir),
                 $($arg)*
             );
+        } else if $peer.monitor_packet(__kind, __dir) {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = "bgp",
+                category = "packet",
+                peer = %$peer.address,
+                packet = __kind.as_str(),
+                direction = __dir.as_str(),
+                $($arg)*
+            );
         }
     }};
 }
@@ -96,6 +117,14 @@ macro_rules! bgp_adj_in_trace {
                 peer = %$peer.address,
                 $($arg)*
             );
+        } else if $peer.monitor_adj_in() {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = "bgp",
+                category = "adj-in",
+                peer = %$peer.address,
+                $($arg)*
+            );
         }
     };
 }
@@ -107,6 +136,14 @@ macro_rules! bgp_adj_out_trace {
     ($peer:expr, $($arg:tt)*) => {
         if $peer.trace_adj_out() {
             tracing::info!(
+                proto = "bgp",
+                category = "adj-out",
+                peer = %$peer.address,
+                $($arg)*
+            );
+        } else if $peer.monitor_adj_out() {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
                 proto = "bgp",
                 category = "adj-out",
                 peer = %$peer.address,

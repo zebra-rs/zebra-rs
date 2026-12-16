@@ -1818,6 +1818,39 @@ impl Peer {
         self.tracing_instance.should_trace_adj_out() || self.tracing.should_trace_adj_out()
     }
 
+    // ---- the same gates, opened by a monitor -------------------------
+    // `monitor bgp …` opens a gate for as long as the session watches,
+    // with no config change (`rib/monitor.rs`). A trace site asks these
+    // when the config does not trace it, and logs to the monitor's
+    // target, which the log leaves out. One atomic load when nobody
+    // monitors.
+
+    fn monitor_gate(&self, category: &str, packet: Option<(PacketKind, Direction)>) -> bool {
+        crate::rib::monitor::traced(&crate::rib::monitor::Gate {
+            proto: "bgp",
+            category,
+            peer: Some(self.address),
+            packet: packet.map(|(kind, _)| kind.as_str()),
+            direction: packet.map(|(_, dir)| dir.as_str()),
+        })
+    }
+
+    pub fn monitor_fsm(&self) -> bool {
+        self.monitor_gate("fsm", None)
+    }
+
+    pub fn monitor_packet(&self, kind: PacketKind, dir: Direction) -> bool {
+        self.monitor_gate("packet", Some((kind, dir)))
+    }
+
+    pub fn monitor_adj_in(&self) -> bool {
+        self.monitor_gate("adj-in", None)
+    }
+
+    pub fn monitor_adj_out(&self) -> bool {
+        self.monitor_gate("adj-out", None)
+    }
+
     pub fn max_packet_size(&self) -> usize {
         if self.opt.extended_message {
             BGP_EXTENDED_PACKET_LEN
