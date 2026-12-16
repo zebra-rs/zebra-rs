@@ -72,10 +72,11 @@ the remaining comparisons are pure tie-breakers. In order, that ladder is:
 | 9 | eBGP vs iBGP (`route_type_rank`) | must match |
 | — | **cut here** | |
 | 10 | BGP Identifier / ORIGINATOR_ID | ignored |
-| 11 | peer slot (`ident`) | ignored |
-| 12 | AddPath path-id (`remote_id`) | ignored |
+| 11 | CLUSTER_LIST length (RFC 4456 §9) | ignored |
+| 12 | peer address (`peer_addr`; the slot `ident` without one) | ignored |
+| 13 | AddPath path-id (`remote_id`) | ignored |
 
-Steps 10–12 exist only to pick *one* winner deterministically among
+Steps 10–13 exist only to pick *one* winner deterministically among
 otherwise-equal paths. Disqualifying on them is precisely wrong: they are
 what makes a set of equal paths a set.
 

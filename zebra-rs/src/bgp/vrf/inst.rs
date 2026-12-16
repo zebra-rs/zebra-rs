@@ -2857,6 +2857,7 @@ impl BgpVrf {
             // its per-VRF PE-CE eBGP session to the other ASBR.
             ident: super::super::route::ORIGINATED_PEER,
             router_id: self.router_id,
+            peer_addr: None,
             weight: 0,
             tag: 0,
             typ: super::super::route::BgpRibType::Originated,
@@ -3133,6 +3134,7 @@ impl BgpVrf {
             // its per-VRF PE-CE eBGP session to the other ASBR.
             ident: super::super::route::ORIGINATED_PEER,
             router_id: self.router_id,
+            peer_addr: None,
             weight: 0,
             tag: 0,
             typ: super::super::route::BgpRibType::Originated,
@@ -3778,6 +3780,7 @@ impl BgpVrf {
             // same reason; the withdraw paths key on it too.
             ident: super::super::route::ORIGINATED_PEER,
             router_id: self.router_id,
+            peer_addr: None,
             weight: 32768,
             tag: 0,
             typ: super::super::route::BgpRibType::Originated,
@@ -7252,6 +7255,7 @@ mod tests {
             peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr,
             label: None,
             nexthop: None,
@@ -7378,6 +7382,7 @@ mod tests {
             peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr,
             label: None,
             nexthop: None,

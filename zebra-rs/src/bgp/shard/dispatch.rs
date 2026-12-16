@@ -466,6 +466,7 @@ impl BgpShard {
                 peer_router_id: b.peer_router_id,
                 typ: b.typ,
                 from_client: b.from_client,
+                peer_addr: b.peer_addr,
                 attr: b.attr.clone(),
                 label: None,
                 nexthop: None,
@@ -498,6 +499,7 @@ impl BgpShard {
             peer_router_id,
             typ,
             from_client,
+            peer_addr,
             attr,
             label,
             nexthop,
@@ -527,6 +529,7 @@ impl BgpShard {
         );
         rib.enhe_egress = enhe_egress;
         rib.from_client = from_client;
+        rib.peer_addr = peer_addr;
         // Origin validation (RFC 6811) of an IPv4 unicast route, before
         // inbound policy, which may match on the state. On the pre-policy
         // AS_PATH: a policy that prepends does not change who originated
@@ -885,6 +888,7 @@ impl BgpShard {
             peer_router_id,
             typ,
             from_client,
+            peer_addr,
             attr,
             label,
             nexthop,
@@ -912,6 +916,7 @@ impl BgpShard {
         );
         rib.enhe_egress = enhe_egress;
         rib.from_client = from_client;
+        rib.peer_addr = peer_addr;
         rib.rpki = rpki;
         match rd {
             Some(rd) => self.adj_in_add_v6vpn(ident, rd, nlri.prefix, &rib),
@@ -1017,6 +1022,7 @@ impl BgpShard {
             peer_router_id,
             typ,
             from_client,
+            peer_addr,
             attr,
             received_label,
             stale,
@@ -1037,6 +1043,7 @@ impl BgpShard {
             stale,
         );
         rib.from_client = from_client;
+        rib.peer_addr = peer_addr;
         match &nlri {
             LuNlri::V4(n) => self.adj_in_add_v4lu(ident, n.prefix, &rib),
             LuNlri::V6(n) => self.adj_in_add_v6lu(ident, n.prefix, &rib),
@@ -1362,6 +1369,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr.clone(),
             label: None,
             nexthop: None,
@@ -1393,6 +1401,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr,
             label: None,
             nexthop: None,
@@ -1426,6 +1435,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr.clone(),
             label: None,
             nexthop: None,
@@ -1449,6 +1459,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr_with_nh("192.0.2.1"),
             received_label: bgp_packet::Label::new(recv_label, 0, true),
             stale: false,
@@ -1473,6 +1484,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr.clone(),
             label: None,
             nexthop: None,
@@ -1510,6 +1522,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr.clone(),
             label: None,
             nexthop: None,
@@ -1599,6 +1612,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr_with_nh("172.16.0.2"),
             label: Some(bgp_packet::Label::new(16, 0, true)),
             nexthop: None,
@@ -1640,6 +1654,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::IBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr_with_nh("172.16.0.2"),
             label: Some(bgp_packet::Label::new(16, 0, true)),
             nexthop: None,
@@ -1720,6 +1735,7 @@ mod tests {
             peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
             typ: BgpRibType::EBGP,
             from_client: false,
+            peer_addr: None,
             attr: attr.clone(),
             label: Some(bgp_packet::Label::new(16, 0, true)),
             nexthop: Some(super::super::super::route::VpnNexthop::V6(nhop)),
@@ -1769,6 +1785,41 @@ mod tests {
             }
             _ => panic!("expected one BestPathV4, got {out:?}"),
         }
+    }
+
+    /// A pool batch (`RouteBatchV4`, the N>1 ingest) keeps the peer
+    /// address on both the Adj-RIB-In row and the Loc-RIB row: the
+    /// lowest-peer-address tie-break reads it.
+    #[test]
+    fn route_batch_v4_stamps_the_peer_address() {
+        let mut shard = BgpShard::default();
+        let addr: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
+        shard.handle(ShardMsg::RouteBatchV4(ShardRouteBatchV4 {
+            ident: 1,
+            peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 1),
+            typ: BgpRibType::IBGP,
+            from_client: false,
+            peer_addr: Some(addr),
+            attr: attr_with_nh("192.0.2.1"),
+            nlris: vec![v4("10.0.0.0/24")],
+            enhe_egress: None,
+            stale: false,
+            nexthop_reachable: true,
+            compute_policy: true,
+            aspa: crate::rpki::AspaState::Unverified,
+            signalled: None,
+        }));
+        let loc = shard.v4.0.get(&prefix).expect("Loc-RIB row");
+        assert_eq!(loc[0].peer_addr, Some(addr));
+        let adj = shard
+            .adj_in(1)
+            .unwrap()
+            .v4
+            .0
+            .get(&prefix)
+            .expect("Adj-RIB-In row");
+        assert_eq!(adj[0].peer_addr, Some(addr));
     }
 
     #[test]

@@ -1,0 +1,19 @@
+# z4 — receiver: an ordinary iBGP speaker peering with both reflectors.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.51.0.4
+    neighbor:
+    - remote-address: 192.168.51.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+    - remote-address: 192.168.51.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001

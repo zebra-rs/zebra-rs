@@ -9127,6 +9127,7 @@ impl Bgp {
                     // a real peer.
                     ident: super::route::ORIGINATED_PEER,
                     router_id: self.router_id,
+                    peer_addr: None,
                     weight: 0,
                     tag: 0,
                     typ: super::route::BgpRibType::Originated,
@@ -9344,6 +9345,7 @@ impl Bgp {
                     // a real peer.
                     ident: super::route::ORIGINATED_PEER,
                     router_id: self.router_id,
+                    peer_addr: None,
                     weight: 0,
                     tag: 0,
                     typ: super::route::BgpRibType::Originated,
