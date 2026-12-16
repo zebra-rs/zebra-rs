@@ -33,6 +33,10 @@ pub(crate) fn exec_reply_error(code: i32, lines: &str) -> Option<String> {
             };
             Some(format!("command rejected: {reason}"))
         }
+        // Streams until interrupted: not a show, and no answer to wait for.
+        Ok(ExecCode::Monitor) => Some(String::from(
+            "monitor runs until interrupted; use `vtyctl monitor`",
+        )),
         Err(_) => Some(format!("unexpected exec code {code} from daemon")),
     }
 }

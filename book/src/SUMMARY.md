@@ -191,7 +191,7 @@
   - [Log Formats](ch-03-02-log-formats.md)
   - [Protocol-Specific Logging](ch-03-03-protocol-logging.md)
   - [RIB/FIB Tracing](ch-03-06-rib-fib-tracing.md)
-  - [Watching Events Live: vtyctl monitor](ch-03-07-monitor.md)
+  - [Watching Events Live: monitor](ch-03-07-monitor.md)
   - [Logging Integration](ch-03-04-logging-integration.md)
   - [Logging Troubleshooting](ch-03-05-logging-troubleshooting.md)
 

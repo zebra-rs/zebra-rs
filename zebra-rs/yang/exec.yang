@@ -1895,6 +1895,53 @@ module exec {
       }
     }
   }
+  // `monitor log …`: the daemon's log events as they happen, until
+  // Ctrl-C. Answered with ExecCode MONITOR; the vty then runs the helper
+  // on the terminal, unpaged, on the Monitor RPC (rib/monitor.rs).
+  container monitor {
+    ext:help "Print events as they happen, until Ctrl-C";
+    container log {
+      ext:help "Log events of severity info and above";
+      presence "Every log event of severity info and above";
+      // One option per line, except `category` after `proto`: the CLI
+      // takes no sibling after a leaf. `vtyctl monitor` combines any.
+      list proto {
+        ext:help "Only events of this protocol";
+        ext:presence "Every event of this protocol";
+        key name;
+        leaf name {
+          ext:help "Protocol (bgp, isis, ospf, ...)";
+          type string;
+        }
+        leaf category {
+          ext:help "Only events of this trace category (fsm, packet, adj-in, ...)";
+          type string;
+        }
+      }
+      leaf peer {
+        ext:help "Only events of this BGP neighbor";
+        type inet:ip-address;
+      }
+      leaf severity {
+        ext:help "The least severe event shown (default info)";
+        type enumeration {
+          enum error {
+            description "Errors only";
+          }
+          enum warn {
+            description "Warnings and errors";
+          }
+          enum info {
+            description "Info, warnings and errors";
+          }
+        }
+      }
+      leaf match {
+        ext:help "Only events with this word in the message or a field";
+        type string;
+      }
+    }
+  }
   container renew {
     ext:help "Renew a lease";
     uses dhcp-client-action;

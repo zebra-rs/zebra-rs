@@ -2125,6 +2125,13 @@ impl ConfigManager {
             return (ExecCode::Show, String::new(), state.paths);
         }
 
+        // `monitor …` runs on its own stream (the Monitor RPC), not as a
+        // show: the client takes the paths and asks for it.
+        let paths = path_try_trim("run", state.paths.clone());
+        if paths.first().is_some_and(|p| p.name == "monitor") {
+            return (ExecCode::Monitor, String::new(), paths);
+        }
+
         // Lookup command.
         let path = paths_str(&state.paths);
         if let Some(f) = mode.fmap.get(&path) {
@@ -11515,3 +11522,7 @@ mod rpki_tests;
 #[cfg(test)]
 #[path = "clear_tests.rs"]
 mod clear_tests;
+
+#[cfg(test)]
+#[path = "monitor_tests.rs"]
+mod monitor_tests;
