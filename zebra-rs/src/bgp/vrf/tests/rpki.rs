@@ -915,7 +915,7 @@ async fn a_running_vrf_task_follows_the_vrps_and_shows_the_states() {
 
 // The verification of AS_PATHs against the ASPA records, in the same
 // lab.
-#[path = "aspa_tests.rs"]
+#[path = "aspa.rs"]
 mod aspa;
 
 /// A VRF neighbor with `rpki accept-state-community`: in a VRF without

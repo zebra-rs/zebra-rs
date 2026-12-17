@@ -1384,20 +1384,20 @@ fn the_scenarios_use_both_shards_of_a_pool() {
 
 // The verification of AS_PATHs against the ASPA records, in the same
 // lab.
-#[path = "aspa_tests.rs"]
+#[path = "aspa.rs"]
 mod aspa;
 
-#[path = "rpki_originated_tests.rs"]
+#[path = "rpki_originated.rs"]
 mod originated;
 
-#[path = "rpki_egress_tests.rs"]
+#[path = "rpki_egress.rs"]
 mod egress;
 
-#[path = "rpki_state_community_tests.rs"]
+#[path = "rpki_state_community.rs"]
 mod state_community;
 
-#[path = "rpki_labeled_tests.rs"]
+#[path = "rpki_labeled.rs"]
 mod labeled;
 
-#[path = "redist_policy_tests.rs"]
+#[path = "redist_policy.rs"]
 mod redist_policy;

@@ -31389,15 +31389,15 @@ mod table_map_tests {
 }
 
 #[cfg(test)]
-#[path = "es_remote_review_tests.rs"]
+#[path = "tests/es_remote_review.rs"]
 mod es_remote_review_tests;
 
 #[cfg(test)]
-#[path = "es_carve_tests.rs"]
+#[path = "tests/es_carve.rs"]
 mod es_carve_tests;
 
 #[cfg(test)]
-#[path = "evpn_vtep_tests.rs"]
+#[path = "tests/evpn_vtep.rs"]
 mod evpn_vtep_tests;
 
 #[cfg(test)]
@@ -42901,7 +42901,7 @@ mod update_group_next_hop_knob_tests {
 }
 
 #[cfg(test)]
-#[path = "bgpls_review_tests.rs"]
+#[path = "tests/bgpls_review.rs"]
 mod bgpls_review_tests;
 
 #[cfg(test)]

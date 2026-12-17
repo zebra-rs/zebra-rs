@@ -4681,7 +4681,7 @@ pub fn serve_vrf(mut vrf: BgpVrf) -> Task<()> {
 }
 
 #[cfg(test)]
-#[path = "rpki_tests.rs"]
+#[path = "tests/rpki.rs"]
 mod rpki_tests;
 
 #[cfg(test)]

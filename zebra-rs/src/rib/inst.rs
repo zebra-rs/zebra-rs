@@ -7719,7 +7719,7 @@ mod stop_signal_tests {
 }
 
 #[cfg(test)]
-#[path = "kernel_exchange_tests.rs"]
+#[path = "tests/kernel_exchange.rs"]
 mod kernel_exchange_tests;
 
 /// The two decisions #2362 added: which kernel FDB rows are this node's
@@ -11388,9 +11388,9 @@ mod vrf_going_tests {
 }
 
 #[cfg(test)]
-#[path = "vrf_leftover_tests.rs"]
+#[path = "tests/vrf_leftover.rs"]
 mod vrf_leftover_tests;
 
 #[cfg(test)]
-#[path = "vrf_foreign_tests.rs"]
+#[path = "tests/vrf_foreign.rs"]
 mod vrf_foreign_tests;

@@ -11500,31 +11500,31 @@ module test-insomnia-gated {
 }
 
 #[cfg(test)]
-#[path = "apply_isolation_tests.rs"]
+#[path = "tests/apply_isolation.rs"]
 mod apply_isolation_tests;
 
 #[cfg(test)]
-#[path = "multikey_tests.rs"]
+#[path = "tests/multikey.rs"]
 mod multikey_tests;
 
 #[cfg(test)]
-#[path = "sonic_tests.rs"]
+#[path = "tests/sonic.rs"]
 mod sonic_tests;
 
 #[cfg(test)]
-#[path = "configdb_tests.rs"]
+#[path = "tests/configdb.rs"]
 mod configdb_tests;
 
 #[cfg(test)]
-#[path = "rpki_tests.rs"]
+#[path = "tests/rpki.rs"]
 mod rpki_tests;
 
 #[cfg(test)]
-#[path = "clear_tests.rs"]
+#[path = "tests/clear.rs"]
 mod clear_tests;
 
 #[cfg(test)]
-#[path = "monitor_tests.rs"]
+#[path = "tests/monitor.rs"]
 mod monitor_tests;
 
 #[cfg(test)]

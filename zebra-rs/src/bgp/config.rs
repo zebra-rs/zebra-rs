@@ -4157,7 +4157,7 @@ fn config_gr_llgr_stale_time(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
 }
 
 #[cfg(test)]
-#[path = "med_config_review_tests.rs"]
+#[path = "tests/med_config_review.rs"]
 mod med_config_review_tests;
 
 /// `set/delete router bgp bestpath always-compare-med <bool>`
