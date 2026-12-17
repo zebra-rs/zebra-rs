@@ -5270,6 +5270,34 @@ fn nht_track_policy_nexthop_v4(bgp: &mut BgpTop, prefix: Ipv4Net, nh: IpAddr) {
     }
 }
 
+/// The next hop of `row`, a received path a shard just took into the
+/// Loc-RIB of `prefix`, tracked for the prefix again if it is not
+/// ([`NexthopCache::retrack`](super::nht::NexthopCache::retrack)). An
+/// originated path, and a path whose next hop is never tracked (RFC
+/// 8950), are left alone.
+fn nht_retrack_added_v4(bgp: &mut BgpTop, prefix: Ipv4Net, row: &BgpRib) {
+    if row.typ.is_originated() {
+        return;
+    }
+    let Some(nh) = super::nht::nht_tracked_target(row) else {
+        return;
+    };
+    let Some(cache) = bgp.nexthop_cache.as_deref_mut() else {
+        return;
+    };
+    let stamped = super::nht::NexthopState {
+        reachable: row.nexthop_reachable,
+        metric: row.igp_metric,
+    };
+    if cache.retrack(nh, super::nht::NhtDep::V4(prefix), stamped) {
+        let _ = bgp.rib_client.send(rib::Message::NexthopRegister {
+            proto: "bgp".to_string(),
+            nh,
+            vrf_id: 0,
+        });
+    }
+}
+
 /// [`ShardOut::ReleaseNexthopV4`]: `prefix` no longer depends on `nh`,
 /// the received next hop of a route to it that inbound policy denied or
 /// gave another next hop, unless a path of the prefix uses it: a change
@@ -6161,15 +6189,16 @@ fn mirror_v4_delta(bgp: &mut BgpTop, out: &ShardOut) {
         selected,
         replaced,
         added,
-        nexthop_flipped,
+        refreshed,
         ..
     } = out
     {
         bgp.shard
             .mirror_v4(prefix.prefix, added.as_ref(), replaced, selected.first());
-        // A next-hop flip changes candidates in place; the AddPath dump
-        // reads their reachability from the mirror.
-        bgp.shard.mirror_v4_refresh(prefix.prefix, nexthop_flipped);
+        // A next-hop re-evaluation changes candidates in place: the
+        // AddPath dump reads their reachability from the mirror, `show
+        // bgp` their IGP cost.
+        bgp.shard.mirror_v4_refresh(prefix.prefix, refreshed);
         // Last: `show bgp ipv4` renders `>` / `=` from these flags.
         bgp.shard.mirror_v4_selection(prefix.prefix, selected);
     }
@@ -6203,6 +6232,8 @@ fn reduce_bestpath_v4_nht_fib(
         added,
         survivor_nexthops,
         nexthop_flipped,
+        // The read replica's (`mirror_v4_delta`).
+        refreshed: _,
     } = out
     else {
         return None;
@@ -6214,6 +6245,14 @@ fn reduce_bestpath_v4_nht_fib(
             &survivor_nexthops,
             super::nht::NhtDep::V4(prefix.prefix),
         );
+    }
+    // The path just added may have lost its tracking to the release of
+    // an earlier delta (a pool worker took another neighbor's withdrawal
+    // first): track it again.
+    if rd.is_none()
+        && let Some(row) = &added
+    {
+        nht_retrack_added_v4(bgp, prefix.prefix, row);
     }
     fib_install_v4(bgp, prefix.prefix, &selected);
     // Per-VRF VPNv4 export (rd == None, inside a VRF task) — mirror the

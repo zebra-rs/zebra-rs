@@ -699,6 +699,7 @@ impl BgpShard {
             added: Some(added),
             survivor_nexthops,
             nexthop_flipped: Vec::new(),
+            refreshed: Vec::new(),
         }];
         if let Some(nh) = track {
             outs.push(ShardOut::TrackNexthopV4 {
@@ -836,6 +837,7 @@ impl BgpShard {
             added: Some(added),
             survivor_nexthops,
             nexthop_flipped: Vec::new(),
+            refreshed: Vec::new(),
         }
     }
 
@@ -869,6 +871,7 @@ impl BgpShard {
             added: None,
             survivor_nexthops,
             nexthop_flipped: Vec::new(),
+            refreshed: Vec::new(),
         }
     }
 
@@ -907,6 +910,7 @@ impl BgpShard {
                 added: None,
                 survivor_nexthops: Default::default(),
                 nexthop_flipped: Vec::new(),
+                refreshed: Vec::new(),
             })
             .collect()
     }
@@ -930,13 +934,17 @@ impl BgpShard {
         // The candidates that track `nh`, now flipped: main re-runs the
         // AddPath advertise for them (review finding #23). None when the
         // flag was already `reachable` (a recompute, not a flip).
+        // The candidates that track `nh`, as the state just set them:
+        // main's read replica copies them, a change of cost alone too.
+        let refreshed: Vec<BgpRib> = self
+            .v4
+            .candidates(nlri.prefix)
+            .iter()
+            .filter(|rib| super::super::nht::nht_tracked_target(rib) == Some(nh))
+            .cloned()
+            .collect();
         let nexthop_flipped = if flipped {
-            self.v4
-                .candidates(nlri.prefix)
-                .iter()
-                .filter(|rib| super::super::nht::nht_tracked_target(rib) == Some(nh))
-                .cloned()
-                .collect()
+            refreshed.clone()
         } else {
             Vec::new()
         };
@@ -949,6 +957,7 @@ impl BgpShard {
             added: None,
             survivor_nexthops,
             nexthop_flipped,
+            refreshed,
         }
     }
 
@@ -1419,6 +1428,7 @@ impl BgpShard {
                             added: Some(added),
                             survivor_nexthops,
                             nexthop_flipped: Vec::new(),
+                            refreshed: Vec::new(),
                         });
                         if let Some(nh) = track {
                             outs.push(ShardOut::TrackNexthopV4 { prefix, nh });

@@ -243,6 +243,33 @@ impl NexthopCache {
         needs_register
     }
 
+    /// [`Self::track`] in the global table, for a path the Loc-RIB took
+    /// with the state `stamped`, when `dep` is not tracked under `nh` any
+    /// more. With a shard pool main tracks a next hop when it dispatches
+    /// an UPDATE, and releases one when a worker reports a path gone with
+    /// no other path of the prefix using it: another UPDATE for the
+    /// prefix, with the same next hop, can be on its way to the worker
+    /// then, and the release takes the tracking its path needs. Its delta
+    /// comes after the release; this tracks the next hop again, and
+    /// queues `dep` for a re-evaluation when the state moved meanwhile
+    /// (a RIB answer that found no dep to re-evaluate). A first
+    /// registration (the release unregistered it) waits for the RIB's
+    /// answer. Returns `needs_register`; nothing when `dep` is tracked.
+    pub fn retrack(&mut self, nh: IpAddr, dep: NhtDep, stamped: NexthopState) -> bool {
+        if self
+            .entries
+            .get(&(0, nh))
+            .is_some_and(|e| e.deps.contains(&dep))
+        {
+            return false;
+        }
+        let (needs_register, _) = self.track(0, nh, dep.clone());
+        if !needs_register && self.state(0, nh) != stamped {
+            self.restated.push((nh, dep));
+        }
+        needs_register
+    }
+
     /// The deps [`Self::track_restated`] queued, by next hop.
     pub fn take_restated(&mut self) -> BTreeMap<IpAddr, Vec<NhtDep>> {
         let mut by_nh: BTreeMap<IpAddr, Vec<NhtDep>> = BTreeMap::new();
@@ -491,6 +518,53 @@ mod tests {
     /// The IGP cost to a reachable next-hop moving is a best-path input
     /// change (`Selection`), whatever the transport does; the cost of an
     /// unreachable next-hop reads 0.
+    /// `retrack`: nothing while the dep is tracked; a dep released while
+    /// the registration stayed is tracked again, and queued for a
+    /// re-evaluation when the state moved since the path was stamped; a
+    /// next hop unregistered meanwhile is registered again, the RIB's
+    /// answer to come.
+    #[test]
+    fn retrack_restores_a_released_dep() {
+        let mut c = NexthopCache::default();
+        let nh: IpAddr = "10.0.0.8".parse().unwrap();
+        let p1: Ipv4Net = "1.0.0.0/24".parse().unwrap();
+        let p2: Ipv4Net = "2.0.0.0/24".parse().unwrap();
+        c.track(0, nh, NhtDep::V4(p1));
+        c.track(0, nh, NhtDep::V4(p2));
+        c.update(0, nh, &reachable(vec![16800]));
+        let stamped = c.state(0, nh);
+
+        assert!(!c.retrack(nh, NhtDep::V4(p1), stamped));
+        assert!(c.take_restated().is_empty(), "tracked: nothing to do");
+
+        // p1's dep goes (p2 keeps the registration); the cost moves.
+        assert!(!c.untrack(0, nh, &NhtDep::V4(p1)));
+        let mut farther = reachable(vec![16800]);
+        farther.metric = 20;
+        c.update(0, nh, &farther);
+        assert!(!c.retrack(nh, NhtDep::V4(p1), stamped));
+        assert!(c.entries[&(0, nh)].deps.contains(&NhtDep::V4(p1)));
+        assert_eq!(
+            c.take_restated().into_iter().collect::<Vec<_>>(),
+            vec![(nh, vec![NhtDep::V4(p1)])],
+            "the path was stamped at cost 10"
+        );
+
+        // The state did not move: tracked again, nothing queued.
+        assert!(!c.untrack(0, nh, &NhtDep::V4(p1)));
+        assert!(!c.retrack(nh, NhtDep::V4(p1), c.state(0, nh)));
+        assert!(c.take_restated().is_empty());
+
+        // Every dep gone, unregistered: registered again.
+        assert!(!c.untrack(0, nh, &NhtDep::V4(p1)));
+        assert!(c.untrack(0, nh, &NhtDep::V4(p2)));
+        assert!(c.retrack(nh, NhtDep::V4(p1), stamped));
+        assert!(
+            c.take_restated().is_empty(),
+            "the RIB's answer re-evaluates"
+        );
+    }
+
     #[test]
     fn update_reports_an_igp_cost_change_as_selection() {
         let mut c = NexthopCache::default();

@@ -568,6 +568,13 @@ async fn a_pool_tracks_the_next_hop_the_inbound_policy_sets() {
         row_now(bgp, a).is_some_and(|r| r.nexthop_reachable && r.igp_metric == 8)
     })
     .await;
+    // A change of cost alone reaches main's read replica too (`show bgp`
+    // reads it at N>1).
+    resolve(&mut bgp, "192.0.2.4", 9);
+    turn_until(&mut bgp, |bgp| {
+        row_now(bgp, a).is_some_and(|r| r.igp_metric == 9)
+    })
+    .await;
 }
 
 /// An inbound policy that denies a route, or sets another next hop:
@@ -604,4 +611,56 @@ async fn the_received_next_hop_is_released_when_no_path_uses_it() {
     announce(&mut bgp, a, "192.0.2.1");
     assert!(tracked_for_prefix(&bgp, "192.0.2.1"));
     assert!(tracked_for_prefix(&bgp, "192.0.2.3"));
+}
+
+/// A withdrawal through the shard pool, of `prefix` from `from`.
+fn withdraw_pooled(bgp: &mut Bgp, from: usize, prefix: &str) {
+    let mut packet = UpdatePacket::new();
+    packet.ipv4_withdraw.push(Ipv4Nlri {
+        id: 0,
+        prefix: prefix.parse().unwrap(),
+    });
+    let shards = bgp.shards.take();
+    {
+        let (mut top, peers) = split(bgp);
+        route_from_peer(from, packet, &mut top, peers, shards.as_ref());
+    }
+    bgp.shards = shards;
+}
+
+/// With a shard pool, main tracks a next hop when it dispatches an
+/// UPDATE, and releases one when the shard reports a path gone and no
+/// other path of the prefix using it. a's withdrawal reaches the worker
+/// before b's UPDATE with the same next hop, which main has tracked
+/// already: the release must not take the tracking from b's path.
+#[tokio::test]
+async fn a_release_does_not_take_the_tracking_an_update_on_its_way_needs() {
+    let mut bgp = pooled_bgp();
+    let a = add_ibgp_peer(&mut bgp, "10.0.0.1");
+    let b = add_ibgp_peer(&mut bgp, "10.0.0.2");
+    announce_pooled(&mut bgp, a, PREFIX, "192.0.2.1");
+    resolve(&mut bgp, "192.0.2.1", 10);
+    turn_until(&mut bgp, |bgp| {
+        row_now(bgp, a).is_some_and(|r| r.nexthop_reachable && r.igp_metric == 10)
+    })
+    .await;
+
+    // Both dispatched before either answer is reduced.
+    withdraw_pooled(&mut bgp, a, PREFIX);
+    announce_pooled(&mut bgp, b, PREFIX, "192.0.2.1");
+    turn_until(&mut bgp, |bgp| {
+        row_now(bgp, a).is_none() && row_now(bgp, b).is_some()
+    })
+    .await;
+    assert!(
+        tracked_for_prefix(&bgp, "192.0.2.1"),
+        "b's path uses the next hop"
+    );
+
+    // And b's path follows it.
+    resolve(&mut bgp, "192.0.2.1", 20);
+    turn_until(&mut bgp, |bgp| {
+        row_now(bgp, b).is_some_and(|r| r.nexthop_reachable && r.igp_metric == 20)
+    })
+    .await;
 }
