@@ -85,7 +85,8 @@ disable. Absence means the category is silent.
 | `label` | MPLS LFIB programming — ILM entries (swap / pop / php). | — |
 | `neighbor` | ARP / ND (IPv4 / IPv6 neighbor) table programming. | — |
 | `interface` | Link admin up, MTU set, dummy-device create/delete, address add/delete. | `detail` |
-| `vrf` | VRF device create/delete, enslaving an interface to a VRF master. | — |
+| `link` | Enslaving an interface to a bridge master (`link_bridge_bind`), and the bind held pending until both the interface and the bridge are there. | — |
+| `vrf` | A VRF device added (`vrf_add`: its table and ifindex), and enslaving an interface to a VRF master (`link_vrf_bind`), held pending until both are there. | — |
 
 The `l2` sub-tree groups four independent toggles:
 
@@ -99,11 +100,13 @@ system tracing fib l2 mdb       # multicast forwarding database
 > **Instrumented vs reserved.** The full category surface is defined and
 > the config round-trips for every leaf, but only the categories that
 > already have trace sites emit anything today: `rib` `route` / `nexthop`
-> / `interface` / `srv6`, and `fib` `route` / `nexthop` / `srv6` /
-> `l2 {vxlan, fdb, mdb}`. The remaining leaves (`redistribute`, `label`,
-> `static`, `vrf`, `kernel`, `neighbor`, `l2 bridge`) are accepted,
-> stored, and covered by `all` — they light up once their sites are
-> instrumented.
+> / `interface` / `srv6`, and `fib` `route` / `nexthop` / `srv6` / `link`
+> / `vrf` / `l2 {vxlan, fdb, mdb}`. The remaining leaves (`rib`
+> `redistribute` / `label` / `static` / `vrf`, and `fib` `kernel` /
+> `label` / `neighbor` / `interface` / `l2 bridge`) are accepted, stored,
+> and covered by `all` — they light up once their sites are
+> instrumented. The instrumented ones are those a
+> [monitor](ch-03-07-monitor.md#tracing-the-rib-and-the-fib) can trace.
 
 ## Config subsystem categories
 

@@ -344,12 +344,9 @@ kept, is the implementer's choice and has not been confirmed.
 - Typed best-path events (§3): BMP's `loc-rib` covers programs.
 - `TOKIO_CONSOLE=1` runs no monitor (§5).
 
-**Found, not fixed:**
-
-- `ch-03-06-rib-fib-tracing.md`: the FIB table has no `link` row, and
-  the "Instrumented vs reserved" note leaves `fib link` and `fib vrf`
-  out of the instrumented list, though both have trace sites (and a
-  monitor, PR 4c).
+**Found on the way, since fixed:** the book's `jq` recipes read the
+fields of a JSON log line at the top level (#2885); the RIB/FIB tracing
+chapter left `fib link` and `fib vrf` out (this change).
 
 **Owed at the next release cut:** CHANGELOG lines for PR 1 to 4c, and
 upgrade notes for what changed in the log:
