@@ -526,6 +526,27 @@ pub struct ShardUpdateLu {
 /// `Arc` is `Send`, so it crosses the channel without a re-intern.
 #[derive(Debug)]
 pub enum ShardOut {
+    /// An IPv4-unicast row went into the Loc-RIB with a next hop other
+    /// than the received one (inbound policy set it), which main does
+    /// not track: main stamped the row with the received next hop's
+    /// state, so the shard put it in pending instead. Main tracks `nh`
+    /// for `prefix`, and re-evaluates the prefix with its state when the
+    /// RIB has already resolved it (a first registration waits for the
+    /// RIB's answer, as a received next hop does). Comes after the
+    /// prefix's [`ShardOut::BestPathV4`].
+    TrackNexthopV4 { prefix: ipnet::Ipv4Net, nh: IpAddr },
+
+    /// Main tracked `nh`, the received next hop of an IPv4-unicast route
+    /// to `prefix`, and inbound policy denied the route or set another
+    /// next hop: no path of the prefix uses `nh` now. Main drops the
+    /// prefix from the routes that depend on `nh` (the RIB registration
+    /// stays).
+    /// Only the inline shard sends it ([`ShardNht`]). Comes after the
+    /// prefix's [`ShardOut::BestPathV4`], if there is one.
+    ///
+    /// [`ShardNht`]: super::ShardNht
+    ReleaseNexthopV4 { prefix: ipnet::Ipv4Net, nh: IpAddr },
+
     /// Answer to a [`ShardMsg::MaxPrefixBarrierV4`]: the peer's accepted paths
     /// and Adj-RIB-In prefixes on this shard.
     MaxPrefixBarrierV4 {

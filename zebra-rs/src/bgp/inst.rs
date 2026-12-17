@@ -1608,7 +1608,12 @@ impl Bgp {
         let (shard_results_tx, shard_results_rx) = mpsc::unbounded_channel();
         let n_shards = shard_count();
         let shards = (n_shards > 1).then(move || {
-            let workers = (0..n_shards).map(|_| BgpShard::default()).collect();
+            let workers = (0..n_shards)
+                .map(|_| BgpShard {
+                    nht: super::shard::ShardNht::Pool,
+                    ..BgpShard::default()
+                })
+                .collect();
             super::shard::pool::ShardPool::spawn(workers, shard_results_tx)
         });
         // The global instance's transit labels (LU, VPN Option B) come from
@@ -1620,6 +1625,7 @@ impl Bgp {
                 "bgp",
                 ctx.rib.proto_id(),
             )),
+            nht: super::shard::ShardNht::Inline,
             ..BgpShard::default()
         };
         let service_labels = super::label_chunks::LabelChunks::new(
@@ -6732,6 +6738,19 @@ impl Bgp {
         }
     }
 
+    /// Re-evaluate the routes that went into the Loc-RIB pending on a
+    /// next hop the cache had resolved already (the next hop an inbound
+    /// policy set; [`NexthopCache::track_restated`]), with its state:
+    /// no RIB answer is coming for them. Runs after every event.
+    ///
+    /// [`NexthopCache::track_restated`]: super::nht::NexthopCache::track_restated
+    pub(super) fn nht_restated_drain(&mut self) {
+        for (nh, deps) in self.nexthop_cache.take_restated() {
+            let state = self.nexthop_cache.state(0, nh);
+            self.nht_reeval_deps(0, nh, state, deps);
+        }
+    }
+
     /// Re-install the dataplane for a dep after its next-hop's
     /// transport rerouted (reachability unchanged). VPN deps
     /// re-dispatch the per-VRF import with the freshly-resolved
@@ -8382,6 +8401,7 @@ impl Bgp {
     }
 
     pub(super) fn event_upkeep(&mut self) {
+        self.nht_restated_drain();
         self.drain_pending_stops();
         self.evpn_dad_drain();
         self.label_chunk_upkeep();

@@ -2984,19 +2984,21 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
     /// was stored before NHT stamped anything, so it reads reachable at
     /// cost 0. Taken only when the replaced row tracks the same next-hop
     /// (inbound policy may rewrite it); a row that was not in the Loc-RIB
-    /// keeps the defaults.
-    pub fn inherit_nexthop_state(&self, prefix: P, rib: &mut BgpRib) {
+    /// keeps the defaults. Returns whether it took them.
+    pub fn inherit_nexthop_state(&self, prefix: P, rib: &mut BgpRib) -> bool {
         let Some(old) = self.0.get(&prefix).and_then(|cands| {
             cands
                 .iter()
                 .find(|c| c.ident == rib.ident && c.remote_id == rib.remote_id)
         }) else {
-            return;
+            return false;
         };
-        if super::nht::nht_tracked_target(old) == super::nht::nht_tracked_target(rib) {
-            rib.nexthop_reachable = old.nexthop_reachable;
-            rib.igp_metric = old.igp_metric;
+        if super::nht::nht_tracked_target(old) != super::nht::nht_tracked_target(rib) {
+            return false;
         }
+        rib.nexthop_reachable = old.nexthop_reachable;
+        rib.igp_metric = old.igp_metric;
+        true
     }
 
     /// A representative candidate's attr for `prefix`. Used by the NHT
@@ -5244,6 +5246,44 @@ pub(super) fn mup_endpoint_untrack_cache(
     }
 }
 
+/// [`ShardOut::TrackNexthopV4`]: track the next hop inbound policy set
+/// on a row of `prefix`, which went into the Loc-RIB pending. The
+/// re-evaluation follows from the RIB's answer to a first registration,
+/// or from the event loop when the next hop is resolved already
+/// ([`NexthopCache::track_restated`](super::nht::NexthopCache::track_restated)).
+/// Nothing when no row of `prefix` uses `nh` any more (replaced or
+/// withdrawn in the same batch: tracking it would hold a registration
+/// nothing releases).
+fn nht_track_policy_nexthop_v4(bgp: &mut BgpTop, prefix: Ipv4Net, nh: IpAddr) {
+    if bgp.nexthop_cache.is_none() || !bgp.shard.candidate_nexthops_v4(None, prefix).contains(&nh) {
+        return;
+    }
+    let Some(cache) = bgp.nexthop_cache.as_deref_mut() else {
+        return;
+    };
+    if cache.track_restated(nh, super::nht::NhtDep::V4(prefix)) {
+        let _ = bgp.rib_client.send(rib::Message::NexthopRegister {
+            proto: "bgp".to_string(),
+            nh,
+            vrf_id: 0,
+        });
+    }
+}
+
+/// [`ShardOut::ReleaseNexthopV4`]: `prefix` no longer depends on `nh`,
+/// the received next hop of a route to it that inbound policy denied or
+/// gave another next hop, unless a path of the prefix uses it: a change
+/// of `nh` re-evaluates the prefix no more. The RIB registration stays
+/// ([`NexthopCache::release_dep`](super::nht::NexthopCache::release_dep)).
+fn nht_release_received_nexthop_v4(bgp: &mut BgpTop, prefix: Ipv4Net, nh: IpAddr) {
+    if bgp.shard.candidate_nexthops_v4(None, prefix).contains(&nh) {
+        return;
+    }
+    if let Some(cache) = bgp.nexthop_cache.as_deref_mut() {
+        cache.release_dep(0, nh, &super::nht::NhtDep::V4(prefix));
+    }
+}
+
 /// Symmetric to [`nht_track_received`]: on a withdrawal, drop `dep` from
 /// each distinct next-hop the `removed` paths used, and unregister a
 /// next-hop from the RIB once it has no deps left. `survivor_nhs` are
@@ -5536,7 +5576,8 @@ pub fn route_ipv4_update_batch(
     // `PolicyReplace`), so policy is applied in exactly one place at every
     // N and the main-side par_iter is gone. NHT registers on the raw attr
     // (as the N>1 path does; reachability is shared across the UPDATE's
-    // prefixes — one attr). `reduce_bestpath_v4_nht_fib` runs the
+    // prefixes — one attr); a next hop the policy sets comes back as a
+    // `TrackNexthopV4`, which the reduce tracks. `reduce_bestpath_v4_nht_fib` runs the
     // NHT-untrack + FIB + advertise-job post-work, the same routine the
     // N>1 reduce uses; the out-policy advertise is deferred to Phase B/C.
     let mut jobs: Vec<Ipv4AdvertiseJob> = Vec::new();
@@ -5760,9 +5801,9 @@ fn route_ipv4_update_decided(
 
     // N-shard (N>1): v4-unicast (rd == None) fans out to the worker pool
     // by prefix hash. Phase C runs inbound policy IN the shard, so main
-    // only resolves NHT on the raw attr (policy rarely rewrites the
-    // next-hop; exact NHT-in-shard is a follow-up) and ships the raw-attr
-    // table op with `compute_policy`. The best-path delta returns
+    // resolves NHT on the raw attr and ships the raw-attr table op with
+    // `compute_policy`; a next hop the policy sets comes back as a
+    // `TrackNexthopV4`. The best-path delta returns
     // asynchronously on the event loop (`process_shard_result`) — no
     // inline advertise job. VPNv4 (rd == Some) stays on the synchronous
     // shard (its transit label comes from the inline shard's label
@@ -6142,6 +6183,17 @@ fn reduce_bestpath_v4_nht_fib(
     bgp: &mut BgpTop,
     out: ShardOut,
 ) -> Option<(usize, Ipv4AdvertiseJob)> {
+    match out {
+        ShardOut::TrackNexthopV4 { prefix, nh } => {
+            nht_track_policy_nexthop_v4(bgp, prefix, nh);
+            return None;
+        }
+        ShardOut::ReleaseNexthopV4 { prefix, nh } => {
+            nht_release_received_nexthop_v4(bgp, prefix, nh);
+            return None;
+        }
+        _ => {}
+    }
     let ShardOut::BestPathV4 {
         ident,
         rd,
@@ -9622,14 +9674,27 @@ fn route_soft_in_peer_table(
                     new_rib.attr = bgp.shard.intern(decision.attr);
                     new_rib.weight = decision.weight;
                     new_rib.tag = decision.tag;
-                    match rd {
-                        None => bgp.shard.v4.inherit_nexthop_state(prefix, &mut new_rib),
-                        Some(rd) => bgp
-                            .shard
-                            .vpn4(rd)
-                            .inherit_nexthop_state(prefix, &mut new_rib),
+                    // Next-hop tracking as at ingest: the Adj-RIB-In row
+                    // holds no NHT state, and the policy may have set
+                    // another next hop, or permitted a route the old one
+                    // denied, whose next hop nothing tracks yet. A next hop
+                    // seen for the first time reads unreachable until the
+                    // RIB resolves it, as a received one does.
+                    let dep = match rd {
+                        Some(rd) => super::nht::NhtDep::V4vpn(rd, prefix),
+                        None => super::nht::NhtDep::V4(prefix),
+                    };
+                    if new_rib.enhe_egress.is_none() {
+                        nht_track_received(bgp, &mut new_rib, dep.clone());
                     }
-                    let (_, selected, next_id) = bgp.shard.update(rd, prefix, new_rib.clone());
+                    let (replaced, selected, next_id) =
+                        bgp.shard.update(rd, prefix, new_rib.clone());
+                    // The row replaced may have tracked a next hop the
+                    // replay moved away from.
+                    if bgp.nexthop_cache.is_some() && !replaced.is_empty() {
+                        let survivors = bgp.shard.candidate_nexthops_v4(rd, prefix);
+                        nht_untrack_withdrawn(bgp, &replaced, &survivors, dep);
+                    }
 
                     // Policy-in change may have shifted the best path
                     // for this prefix; reconcile the FIB so the kernel
@@ -10088,7 +10153,9 @@ pub(super) fn route_rpki_apply_v4(
                     }
                 }
             }
-            delta @ ShardOut::BestPathV4 { .. } => {
+            delta @ (ShardOut::BestPathV4 { .. }
+            | ShardOut::TrackNexthopV4 { .. }
+            | ShardOut::ReleaseNexthopV4 { .. }) => {
                 if let Some(job) = reduce_bestpath_v4_nht_fib(bgp, delta) {
                     jobs.push(job);
                 }

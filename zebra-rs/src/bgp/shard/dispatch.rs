@@ -21,10 +21,10 @@ use bgp_packet::{Ipv4Nlri, Ipv6Nlri, RouteDistinguisher};
 use ipnet::Ipv4Net;
 
 use super::super::route::{BgpRib, same_candidate};
-use super::BgpShard;
 use super::msg::{
     LuNlri, ShardMsg, ShardOut, ShardRouteBatchV4, ShardUpdateLu, ShardUpdateV4, ShardUpdateV6,
 };
+use super::{BgpShard, ShardNht};
 
 /// Re-poll interval while a `DumpV4` parks on the Tier-1b egress gauge
 /// (mirrors the main-loop cursor's `SYNC_PARK_MS`). The shard blocks the
@@ -614,17 +614,36 @@ impl BgpShard {
             }
         });
 
+        // The next hop main tracked and stamped the state of: the received
+        // one (main does not see the policy's outcome). An RFC 8950 path
+        // tracks none.
+        let policy_ran = compute_policy && rd.is_none();
+        let received_nexthop = if rib.enhe_egress.is_none() {
+            super::super::nht::nht_target(&rib.attr)
+        } else {
+            None
+        };
+
         let Some(decision) = decision else {
             // Inbound policy denied: drop any Loc-RIB row from this peer.
             let removed = self.remove(rd, nlri.prefix, nlri.id, ident);
+            let release =
+                self.received_nexthop_unused_v4(policy_ran, received_nexthop, nlri.prefix);
             // This peer had no path here (a route never accepted): the
             // selection is unchanged, so report no delta — main would
             // reinstall the survivor and re-advertise it, as on a no-op
             // withdraw.
-            if removed.is_empty() {
-                return Vec::new();
+            let mut outs = Vec::new();
+            if !removed.is_empty() {
+                outs.push(self.best_path_delta_v4(ident, rd, nlri.clone(), removed));
             }
-            return vec![self.best_path_delta_v4(ident, rd, nlri, removed)];
+            if let Some(nh) = release {
+                outs.push(ShardOut::ReleaseNexthopV4 {
+                    prefix: nlri.prefix,
+                    nh,
+                });
+            }
+            return outs;
         };
 
         rib.attr = self.intern(decision.attr);
@@ -638,6 +657,10 @@ impl BgpShard {
         // it before best-path (it's a tiebreaker / FIB-eligibility input).
         rib.nexthop_reachable = nexthop_reachable;
         rib.igp_metric = igp_metric;
+        // Inbound policy (or the import hook) set another next hop: the
+        // state main sent is not this one's. Pending until main tracks
+        // it, as a next hop seen for the first time is.
+        let track = self.policy_nexthop_v4(policy_ran, received_nexthop, &mut rib);
         rib.vrf_transit_only = vrf_transit_only;
         if let Some(rd) = rd
             && self.vpn_v4_transit
@@ -667,16 +690,71 @@ impl BgpShard {
         } else {
             self.candidate_nexthops_v4(rd, nlri.prefix)
         };
-        vec![ShardOut::BestPathV4 {
+        let mut outs = vec![ShardOut::BestPathV4 {
             ident,
             rd,
-            prefix: nlri,
+            prefix: nlri.clone(),
             selected,
             replaced,
             added: Some(added),
             survivor_nexthops,
             nexthop_flipped: Vec::new(),
-        }]
+        }];
+        if let Some(nh) = track {
+            outs.push(ShardOut::TrackNexthopV4 {
+                prefix: nlri.prefix,
+                nh,
+            });
+            if let Some(nh) =
+                self.received_nexthop_unused_v4(policy_ran, received_nexthop, nlri.prefix)
+            {
+                outs.push(ShardOut::ReleaseNexthopV4 {
+                    prefix: nlri.prefix,
+                    nh,
+                });
+            }
+        }
+        outs
+    }
+
+    /// The received next hop main tracked for `prefix` (`received`),
+    /// when inbound policy ran (`policy_ran`) and no path of the prefix
+    /// uses it now: for main to release. Inline shard only ([`ShardNht`]).
+    fn received_nexthop_unused_v4(
+        &self,
+        policy_ran: bool,
+        received: Option<std::net::IpAddr>,
+        prefix: Ipv4Net,
+    ) -> Option<std::net::IpAddr> {
+        if self.nht != ShardNht::Inline || !policy_ran {
+            return None;
+        }
+        let nh = received?;
+        (!self.candidate_nexthops_v4(None, prefix).contains(&nh)).then_some(nh)
+    }
+
+    /// Of an IPv4-unicast row inbound policy accepted (`policy_ran`):
+    /// when its next hop is not the one main tracked (`tracked`, the
+    /// received next hop), put the row in pending and return the next
+    /// hop for main to track. `None` when the instance tracks no next
+    /// hops, or the row's next hop is the tracked one, or untracked
+    /// (an RFC 8950 path).
+    fn policy_nexthop_v4(
+        &self,
+        policy_ran: bool,
+        tracked: Option<std::net::IpAddr>,
+        rib: &mut BgpRib,
+    ) -> Option<std::net::IpAddr> {
+        if self.nht == ShardNht::Off || !policy_ran {
+            return None;
+        }
+        let nh = super::super::nht::nht_tracked_target(rib)?;
+        if Some(nh) == tracked {
+            return None;
+        }
+        rib.nexthop_reachable = false;
+        rib.igp_metric = 0;
+        Some(nh)
     }
 
     /// Originate / withdraw one locally-configured `network` prefix in this
@@ -1315,7 +1393,15 @@ impl BgpShard {
                         // than the stored row carries — same fix as the
                         // live-ingest path.
                         new_rib.tag = d.tag;
-                        self.v4.inherit_nexthop_state(prefix, &mut new_rib);
+                        // The Loc-RIB row it replaces has the next hop's
+                        // state; without one (a route the old policy
+                        // denied, or a next hop the new one set), the row
+                        // waits for main to track the next hop.
+                        let track = if self.v4.inherit_nexthop_state(prefix, &mut new_rib) {
+                            None
+                        } else {
+                            self.policy_nexthop_v4(true, None, &mut new_rib)
+                        };
                         let mut added = new_rib.clone();
                         let (replaced, selected, next_id) = self.update(None, prefix, new_rib);
                         added.local_id = next_id;
@@ -1334,6 +1420,9 @@ impl BgpShard {
                             survivor_nexthops,
                             nexthop_flipped: Vec::new(),
                         });
+                        if let Some(nh) = track {
+                            outs.push(ShardOut::TrackNexthopV4 { prefix, nh });
+                        }
                     }
                 }
             }
@@ -2661,6 +2750,130 @@ mod tests {
         // select_best_path pruned the now-empty Loc-RIB keys.
         assert!(shard.v4.0.is_empty(), "Loc-RIB emptied");
         assert!(shard.adj_in(7).is_none(), "peer's adj-in slice dropped");
+    }
+
+    /// `set next-hop <addr>` as peer `ident`'s replicated inbound policy.
+    fn set_next_hop_policy(shard: &mut BgpShard, ident: usize, nh: &str) {
+        use crate::bgp::policy::{PolicyListValue, PrefixSetValue};
+        use crate::policy::{PolicyAction, PolicyList, SetNextHop};
+        let mut list = PolicyList::default();
+        list.entry(10).action = PolicyAction::Permit;
+        list.entry(10).set_next_hop = Some(SetNextHop::Address(nh.parse().unwrap()));
+        shard.set_in_policy(
+            ident,
+            Some(std::sync::Arc::new(super::super::InPolicy {
+                prefix_set: PrefixSetValue::default(),
+                policy_list: PolicyListValue {
+                    name: Some("IN".into()),
+                    policy_list: Some(list),
+                },
+            })),
+        );
+    }
+
+    /// Main stamps a row with the state of the received next hop, the one
+    /// it tracks. A row whose inbound policy set another goes in pending,
+    /// and main is told to track the one the policy set.
+    #[test]
+    fn a_next_hop_the_inbound_policy_sets_goes_in_pending() {
+        let mut shard = BgpShard {
+            nht: ShardNht::Inline,
+            ..BgpShard::default()
+        };
+        set_next_hop_policy(&mut shard, 7, "192.0.2.9");
+        let out = shard.handle(update_v4_compute(7, "10.0.0.0/24", "192.0.2.1"));
+        let prefix: Ipv4Net = "10.0.0.0/24".parse().unwrap();
+        let set: std::net::IpAddr = "192.0.2.9".parse().unwrap();
+        let received: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(
+            matches!(
+                &out[..],
+                [
+                    ShardOut::BestPathV4 { selected, .. },
+                    ShardOut::TrackNexthopV4 { prefix: p, nh },
+                    ShardOut::ReleaseNexthopV4 { prefix: q, nh: r },
+                ] if selected.is_empty() && *p == prefix && *nh == set && *q == prefix && *r == received
+            ),
+            "pending: not selected; main tracks the policy's next hop and \
+             releases the received one, got {out:?}"
+        );
+        let row = &shard.v4.candidates(prefix)[0];
+        assert!(!row.nexthop_reachable);
+
+        // The policy keeps the received next hop: main's state stands.
+        set_next_hop_policy(&mut shard, 7, "192.0.2.1");
+        let out = shard.handle(update_v4_compute(7, "10.0.0.0/24", "192.0.2.1"));
+        assert!(
+            matches!(&out[..], [ShardOut::BestPathV4 { selected, .. }] if selected.len() == 1),
+            "{out:?}"
+        );
+    }
+
+    /// A pool worker holds the row pending as the inline shard does, but
+    /// hands back no received next hop: another neighbor's UPDATE for the
+    /// prefix, with the same next hop, may be on its way to it.
+    #[test]
+    fn a_pool_worker_releases_no_received_next_hop() {
+        let mut shard = BgpShard {
+            nht: ShardNht::Pool,
+            ..BgpShard::default()
+        };
+        set_next_hop_policy(&mut shard, 7, "192.0.2.9");
+        let out = shard.handle(update_v4_compute(7, "10.0.0.0/24", "192.0.2.1"));
+        assert!(
+            matches!(
+                &out[..],
+                [ShardOut::BestPathV4 { .. }, ShardOut::TrackNexthopV4 { .. }]
+            ),
+            "{out:?}"
+        );
+    }
+
+    /// The inline shard hands back the received next hop of a route its
+    /// policy denies, unless another path of the prefix uses it.
+    #[test]
+    fn a_denied_routes_received_next_hop_is_handed_back() {
+        use crate::bgp::policy::{PolicyListValue, PrefixSetValue};
+        use crate::policy::{PolicyAction, PolicyList};
+        let mut shard = BgpShard {
+            nht: ShardNht::Inline,
+            ..BgpShard::default()
+        };
+        let mut deny = PolicyList::default();
+        deny.entry(10).action = PolicyAction::Deny;
+        shard.set_in_policy(
+            7,
+            Some(std::sync::Arc::new(super::super::InPolicy {
+                prefix_set: PrefixSetValue::default(),
+                policy_list: PolicyListValue {
+                    name: Some("IN".into()),
+                    policy_list: Some(deny),
+                },
+            })),
+        );
+        let out = shard.handle(update_v4_compute(7, "10.0.0.0/24", "192.0.2.1"));
+        assert!(
+            matches!(&out[..], [ShardOut::ReleaseNexthopV4 { .. }]),
+            "{out:?}"
+        );
+
+        // Peer 9's path uses the same next hop: kept.
+        shard.handle(update_v4_compute(9, "10.0.0.0/24", "192.0.2.1"));
+        let out = shard.handle(update_v4_compute(7, "10.0.0.0/24", "192.0.2.1"));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    /// A VRF instance tracks no next hops: what main sent stands, as
+    /// before.
+    #[test]
+    fn without_next_hop_tracking_the_policy_next_hop_is_not_pending() {
+        let mut shard = BgpShard::default();
+        set_next_hop_policy(&mut shard, 7, "192.0.2.9");
+        let out = shard.handle(update_v4_compute(7, "10.0.0.0/24", "192.0.2.1"));
+        assert!(
+            matches!(&out[..], [ShardOut::BestPathV4 { selected, .. }] if selected.len() == 1),
+            "{out:?}"
+        );
     }
 
     #[test]

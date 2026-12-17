@@ -239,3 +239,369 @@ async fn a_soft_in_replay_keeps_the_cost() {
     assert_eq!(metric_of(&bgp, high_id), 10);
     assert_eq!(best(&bgp).0, high_id, "the replay must not reset the costs");
 }
+
+/// Bind `list` as `ident`'s IPv4-unicast inbound policy, where both the
+/// ingest (the shard's snapshot) and a soft-in replay read it.
+fn bind_in(bgp: &mut Bgp, ident: usize, list: crate::policy::PolicyList) {
+    let slot = bgp.peers.get_mut_by_idx(ident).unwrap().policy_list_slot(
+        bgp_packet::AfiSafi::new(Afi::Ip, Safi::Unicast),
+        crate::bgp::policy::InOut::Input,
+    );
+    slot.name = Some("IN".into());
+    slot.policy_list = Some(list);
+    bgp.shard_replace_in_policy(ident);
+}
+
+fn soft_in(bgp: &mut Bgp, ident: usize) {
+    let (mut top, peers) = split(bgp);
+    route_soft_in_peer(ident, &mut top, peers, None);
+}
+
+/// The next-hop cache entry for `nh`: whether it is tracked, and for
+/// `PREFIX`.
+fn tracked_for_prefix(bgp: &Bgp, nh: &str) -> bool {
+    let prefix: Ipv4Net = PREFIX.parse().unwrap();
+    bgp.nexthop_cache
+        .entries
+        .get(&(0, nh.parse().unwrap()))
+        .is_some_and(|e| e.deps.contains(&crate::bgp::nht::NhtDep::V4(prefix)))
+}
+
+fn row_of(bgp: &Bgp, ident: usize) -> crate::bgp::route::BgpRib {
+    let prefix: Ipv4Net = PREFIX.parse().unwrap();
+    bgp.shard
+        .v4
+        .candidates(prefix)
+        .iter()
+        .find(|r| r.ident == ident)
+        .expect("a Loc-RIB row")
+        .clone()
+}
+
+/// A route the old inbound policy denied has no Loc-RIB row to take the
+/// next hop's state from. When a new policy lets it in, the path reads
+/// the state from the next-hop cache (here: registered, no answer yet)
+/// and waits for the RIB as a received one does, instead of reading
+/// reachable at cost 0 and winning on it.
+#[tokio::test]
+async fn a_route_the_old_policy_denied_comes_back_tracked() {
+    use crate::policy::{PolicyAction, PolicyList};
+    let mut bgp = fresh_bgp();
+    let a = add_ibgp_peer(&mut bgp, "10.0.0.1");
+    let b = add_ibgp_peer(&mut bgp, "10.0.0.2");
+    let mut deny = PolicyList::default();
+    deny.entry(10).action = PolicyAction::Deny;
+    bind_in(&mut bgp, a, deny);
+    announce(&mut bgp, a, "192.0.2.1");
+    announce(&mut bgp, b, "192.0.2.2");
+    resolve(&mut bgp, "192.0.2.2", 10);
+    assert_eq!(best(&bgp).0, b);
+
+    let mut permit = PolicyList::default();
+    permit.entry(10).action = PolicyAction::Permit;
+    bind_in(&mut bgp, a, permit);
+    soft_in(&mut bgp, a);
+    assert!(
+        tracked_for_prefix(&bgp, "192.0.2.1"),
+        "the replay registers the next hop of the route it lets in"
+    );
+    assert!(
+        !row_of(&bgp, a).nexthop_reachable,
+        "unresolved until the RIB answers"
+    );
+    assert_eq!(best(&bgp).0, b, "an unresolved next hop does not win");
+
+    resolve(&mut bgp, "192.0.2.1", 5);
+    assert_eq!(metric_of(&bgp, a), 5);
+    let (winner, reason) = best(&bgp);
+    assert_eq!(winner, a, "the RIB's answer re-runs the selection");
+    assert!(matches!(reason, Reason::IgpMetric), "{reason:?}");
+}
+
+/// A new inbound policy sets another next hop: the replay tracks the new
+/// one, takes its state from the cache, and releases the old one.
+#[tokio::test]
+async fn a_next_hop_the_policy_sets_is_tracked_and_the_old_one_released() {
+    use crate::policy::{PolicyAction, PolicyList, SetNextHop};
+    let mut bgp = fresh_bgp();
+    let a = add_ibgp_peer(&mut bgp, "10.0.0.1");
+    let b = add_ibgp_peer(&mut bgp, "10.0.0.2");
+    let c = add_ibgp_peer(&mut bgp, "10.0.0.3");
+    announce(&mut bgp, a, "192.0.2.1");
+    announce(&mut bgp, b, "192.0.2.2");
+    resolve(&mut bgp, "192.0.2.1", 30);
+    resolve(&mut bgp, "192.0.2.2", 10);
+    // 192.0.2.3 is already resolved, at cost 5, for another prefix's
+    // route: tracking it again brings no RIB answer.
+    let mut other = UpdatePacket::new();
+    other.bgp_attr = Some(BgpAttr {
+        origin: Some(Origin::Igp),
+        aspath: Some(As4Path::from_str("").unwrap()),
+        nexthop: Some(BgpNexthop::Ipv4("192.0.2.3".parse().unwrap())),
+        ..Default::default()
+    });
+    other.ipv4_update.push(Ipv4Nlri {
+        id: 0,
+        prefix: "10.98.0.0/24".parse().unwrap(),
+    });
+    {
+        let (mut top, peers) = split(&mut bgp);
+        route_from_peer(c, other, &mut top, peers, None);
+    }
+    resolve(&mut bgp, "192.0.2.3", 5);
+    assert_eq!(best(&bgp).0, b);
+
+    let mut set = PolicyList::default();
+    set.entry(10).action = PolicyAction::Permit;
+    set.entry(10).set_next_hop = Some(SetNextHop::Address("192.0.2.3".parse().unwrap()));
+    bind_in(&mut bgp, a, set);
+    soft_in(&mut bgp, a);
+
+    assert!(tracked_for_prefix(&bgp, "192.0.2.3"));
+    assert!(
+        !tracked_for_prefix(&bgp, "192.0.2.1"),
+        "no path of the prefix uses the old next hop any more"
+    );
+    assert!(
+        !bgp.nexthop_cache
+            .entries
+            .contains_key(&(0, "192.0.2.1".parse().unwrap())),
+        "nothing else uses it: unregistered"
+    );
+    let row = row_of(&bgp, a);
+    assert!(row.nexthop_reachable);
+    assert_eq!(
+        row.igp_metric, 5,
+        "the state of the next hop the policy set"
+    );
+    let (winner, reason) = best(&bgp);
+    assert_eq!(winner, a);
+    assert!(matches!(reason, Reason::IgpMetric), "{reason:?}");
+}
+
+/// Inbound policy `set next-hop 192.0.2.3` on `ident`.
+fn set_next_hop(bgp: &mut Bgp, ident: usize, nh: &str) {
+    use crate::policy::{PolicyAction, PolicyList, SetNextHop};
+    let mut set = PolicyList::default();
+    set.entry(10).action = PolicyAction::Permit;
+    set.entry(10).set_next_hop = Some(SetNextHop::Address(nh.parse().unwrap()));
+    bind_in(bgp, ident, set);
+}
+
+/// A received route whose inbound policy sets the next hop: the row is
+/// tracked on that next hop, not on the received one, and follows it.
+/// Here the RIB resolves it after the route came in.
+#[tokio::test]
+async fn ingest_tracks_the_next_hop_the_inbound_policy_sets() {
+    let mut bgp = fresh_bgp();
+    let a = add_ibgp_peer(&mut bgp, "10.0.0.1");
+    set_next_hop(&mut bgp, a, "192.0.2.3");
+    announce(&mut bgp, a, "192.0.2.1");
+    bgp.nht_restated_drain();
+    assert!(tracked_for_prefix(&bgp, "192.0.2.3"));
+    assert!(
+        !tracked_for_prefix(&bgp, "192.0.2.1"),
+        "no path uses the received next hop: the prefix no longer depends on it"
+    );
+    assert!(
+        !row_of(&bgp, a).nexthop_reachable,
+        "pending until the RIB answers"
+    );
+
+    // The received next hop resolving says nothing about the row.
+    resolve(&mut bgp, "192.0.2.1", 30);
+    assert!(!row_of(&bgp, a).nexthop_reachable);
+
+    resolve(&mut bgp, "192.0.2.3", 5);
+    let row = row_of(&bgp, a);
+    assert!(
+        row.nexthop_reachable,
+        "the RIB's answer for the policy's next hop"
+    );
+    assert_eq!(row.igp_metric, 5);
+    assert!(row.best_path);
+
+    resolve(&mut bgp, "192.0.2.3", 7);
+    assert_eq!(metric_of(&bgp, a), 7, "and it follows the IGP");
+}
+
+/// The same with a next hop the RIB resolved already, for another
+/// route: no RIB answer comes, so the event loop re-evaluates the row.
+#[tokio::test]
+async fn ingest_takes_the_state_of_a_policy_next_hop_resolved_already() {
+    let mut bgp = fresh_bgp();
+    let a = add_ibgp_peer(&mut bgp, "10.0.0.1");
+    let b = add_ibgp_peer(&mut bgp, "10.0.0.2");
+    announce(&mut bgp, b, "192.0.2.3");
+    resolve(&mut bgp, "192.0.2.3", 5);
+    resolve(&mut bgp, "192.0.2.1", 30);
+    set_next_hop(&mut bgp, a, "192.0.2.3");
+    announce(&mut bgp, a, "192.0.2.1");
+    assert!(
+        !row_of(&bgp, a).nexthop_reachable,
+        "pending until the event loop's turn"
+    );
+
+    bgp.nht_restated_drain();
+    let row = row_of(&bgp, a);
+    assert!(row.nexthop_reachable);
+    assert_eq!(row.igp_metric, 5, "192.0.2.3's cost, not 192.0.2.1's");
+}
+
+/// An instance with two shard workers of the global instance's kind.
+fn pooled_bgp() -> Bgp {
+    let mut bgp = fresh_bgp();
+    let (tx, rx) = mpsc::unbounded_channel();
+    bgp.shards = Some(crate::bgp::shard::pool::ShardPool::spawn(
+        (0..2)
+            .map(|_| crate::bgp::shard::BgpShard {
+                nht: crate::bgp::shard::ShardNht::Pool,
+                ..Default::default()
+            })
+            .collect(),
+        tx,
+    ));
+    bgp.shard_results_rx = rx;
+    bgp
+}
+
+/// Turns of the BGP task's loop (a shard worker's answer, then the
+/// upkeep) until `done`.
+async fn turn_until(bgp: &mut Bgp, mut done: impl FnMut(&Bgp) -> bool) {
+    let started = std::time::Instant::now();
+    while !done(bgp) {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "it does not come about"
+        );
+        tokio::select! {
+            Some(result) = bgp.shard_results_rx.recv() => bgp.process_shard_result(result),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+        bgp.event_upkeep();
+    }
+}
+
+/// A received UPDATE for `prefix` from `from`, next hop `nh`, through the
+/// shard pool.
+fn announce_pooled(bgp: &mut Bgp, from: usize, prefix: &str, nh: &str) {
+    let mut packet = UpdatePacket::new();
+    packet.bgp_attr = Some(BgpAttr {
+        origin: Some(Origin::Igp),
+        aspath: Some(As4Path::from_str("").unwrap()),
+        nexthop: Some(BgpNexthop::Ipv4(nh.parse().unwrap())),
+        ..Default::default()
+    });
+    packet.ipv4_update.push(Ipv4Nlri {
+        id: 0,
+        prefix: prefix.parse().unwrap(),
+    });
+    let shards = bgp.shards.take();
+    {
+        let (mut top, peers) = split(bgp);
+        route_from_peer(from, packet, &mut top, peers, shards.as_ref());
+    }
+    bgp.shards = shards;
+}
+
+/// `row_of`, while the pool's answer may not have come yet.
+fn row_now(bgp: &Bgp, ident: usize) -> Option<crate::bgp::route::BgpRib> {
+    let prefix: Ipv4Net = PREFIX.parse().unwrap();
+    bgp.shard
+        .v4
+        .candidates(prefix)
+        .iter()
+        .find(|r| r.ident == ident)
+        .cloned()
+}
+
+/// With a shard pool: the worker puts the row in pending and main tracks
+/// the next hop the policy set, both when it is resolved already and
+/// when it is seen for the first time.
+#[tokio::test]
+async fn a_pool_tracks_the_next_hop_the_inbound_policy_sets() {
+    let mut bgp = pooled_bgp();
+    let a = add_ibgp_peer(&mut bgp, "10.0.0.1");
+    let b = add_ibgp_peer(&mut bgp, "10.0.0.2");
+    // 192.0.2.3 resolved for another prefix's route.
+    announce_pooled(&mut bgp, b, "10.98.0.0/24", "192.0.2.3");
+    resolve(&mut bgp, "192.0.2.3", 5);
+    let other: Ipv4Net = "10.98.0.0/24".parse().unwrap();
+    turn_until(&mut bgp, |bgp| {
+        bgp.shard
+            .v4
+            .candidates(other)
+            .iter()
+            .any(|r| r.nexthop_reachable)
+    })
+    .await;
+
+    set_next_hop(&mut bgp, a, "192.0.2.3");
+    announce_pooled(&mut bgp, a, PREFIX, "192.0.2.1");
+    turn_until(&mut bgp, |bgp| {
+        row_now(bgp, a).is_some_and(|r| r.nexthop_reachable && r.igp_metric == 5)
+    })
+    .await;
+    assert!(tracked_for_prefix(&bgp, "192.0.2.3"));
+
+    // Another next hop, seen for the first time: pending until the RIB
+    // answers for it.
+    set_next_hop(&mut bgp, a, "192.0.2.4");
+    announce_pooled(&mut bgp, a, PREFIX, "192.0.2.1");
+    turn_until(&mut bgp, |bgp| {
+        row_now(bgp, a)
+            .is_some_and(|r| r.attr.nexthop == Some(BgpNexthop::Ipv4("192.0.2.4".parse().unwrap())))
+    })
+    .await;
+    assert!(!row_of(&bgp, a).nexthop_reachable);
+    assert!(tracked_for_prefix(&bgp, "192.0.2.4"));
+    assert!(
+        !tracked_for_prefix(&bgp, "192.0.2.3"),
+        "the replaced row's next hop is released"
+    );
+    assert!(
+        tracked_for_prefix(&bgp, "192.0.2.1"),
+        "a pool keeps the received next hop (ShardNht::Pool)"
+    );
+    resolve(&mut bgp, "192.0.2.4", 8);
+    turn_until(&mut bgp, |bgp| {
+        row_now(bgp, a).is_some_and(|r| r.nexthop_reachable && r.igp_metric == 8)
+    })
+    .await;
+}
+
+/// An inbound policy that denies a route, or sets another next hop:
+/// the prefix stops depending on the received next hop, which ingest
+/// registered, unless another of its paths uses it.
+#[tokio::test]
+async fn the_received_next_hop_is_released_when_no_path_uses_it() {
+    use crate::policy::{PolicyAction, PolicyList};
+    let mut bgp = fresh_bgp();
+    let a = add_ibgp_peer(&mut bgp, "10.0.0.1");
+    let b = add_ibgp_peer(&mut bgp, "10.0.0.2");
+    let mut deny = PolicyList::default();
+    deny.entry(10).action = PolicyAction::Deny;
+    bind_in(&mut bgp, a, deny);
+    announce(&mut bgp, a, "192.0.2.1");
+    assert!(
+        !tracked_for_prefix(&bgp, "192.0.2.1"),
+        "denied: nothing uses it"
+    );
+    assert!(
+        bgp.nexthop_cache
+            .entries
+            .contains_key(&(0, "192.0.2.1".parse().unwrap())),
+        "the registration stays, for the next route with it"
+    );
+
+    // b's path uses 192.0.2.1: a's denied route releases nothing.
+    announce(&mut bgp, b, "192.0.2.1");
+    announce(&mut bgp, a, "192.0.2.1");
+    assert!(tracked_for_prefix(&bgp, "192.0.2.1"));
+
+    // a's policy now sets another next hop; b's path still uses 192.0.2.1.
+    set_next_hop(&mut bgp, a, "192.0.2.3");
+    announce(&mut bgp, a, "192.0.2.1");
+    assert!(tracked_for_prefix(&bgp, "192.0.2.1"));
+    assert!(tracked_for_prefix(&bgp, "192.0.2.3"));
+}
