@@ -400,6 +400,10 @@ async fn ingest_tracks_the_next_hop_the_inbound_policy_sets() {
     bgp.nht_restated_drain();
     assert!(tracked_for_prefix(&bgp, "192.0.2.3"));
     assert!(
+        !tracked_for_prefix(&bgp, "192.0.2.1"),
+        "no path uses the received next hop: the prefix no longer depends on it"
+    );
+    assert!(
         !row_of(&bgp, a).nexthop_reachable,
         "pending until the RIB answers"
     );
@@ -451,7 +455,7 @@ fn pooled_bgp() -> Bgp {
     bgp.shards = Some(crate::bgp::shard::pool::ShardPool::spawn(
         (0..2)
             .map(|_| crate::bgp::shard::BgpShard {
-                tracks_nexthops: true,
+                nht: crate::bgp::shard::ShardNht::Pool,
                 ..Default::default()
             })
             .collect(),
@@ -555,9 +559,49 @@ async fn a_pool_tracks_the_next_hop_the_inbound_policy_sets() {
         !tracked_for_prefix(&bgp, "192.0.2.3"),
         "the replaced row's next hop is released"
     );
+    assert!(
+        tracked_for_prefix(&bgp, "192.0.2.1"),
+        "a pool keeps the received next hop (ShardNht::Pool)"
+    );
     resolve(&mut bgp, "192.0.2.4", 8);
     turn_until(&mut bgp, |bgp| {
         row_now(bgp, a).is_some_and(|r| r.nexthop_reachable && r.igp_metric == 8)
     })
     .await;
+}
+
+/// An inbound policy that denies a route, or sets another next hop:
+/// the prefix stops depending on the received next hop, which ingest
+/// registered, unless another of its paths uses it.
+#[tokio::test]
+async fn the_received_next_hop_is_released_when_no_path_uses_it() {
+    use crate::policy::{PolicyAction, PolicyList};
+    let mut bgp = fresh_bgp();
+    let a = add_ibgp_peer(&mut bgp, "10.0.0.1");
+    let b = add_ibgp_peer(&mut bgp, "10.0.0.2");
+    let mut deny = PolicyList::default();
+    deny.entry(10).action = PolicyAction::Deny;
+    bind_in(&mut bgp, a, deny);
+    announce(&mut bgp, a, "192.0.2.1");
+    assert!(
+        !tracked_for_prefix(&bgp, "192.0.2.1"),
+        "denied: nothing uses it"
+    );
+    assert!(
+        bgp.nexthop_cache
+            .entries
+            .contains_key(&(0, "192.0.2.1".parse().unwrap())),
+        "the registration stays, for the next route with it"
+    );
+
+    // b's path uses 192.0.2.1: a's denied route releases nothing.
+    announce(&mut bgp, b, "192.0.2.1");
+    announce(&mut bgp, a, "192.0.2.1");
+    assert!(tracked_for_prefix(&bgp, "192.0.2.1"));
+
+    // a's policy now sets another next hop; b's path still uses 192.0.2.1.
+    set_next_hop(&mut bgp, a, "192.0.2.3");
+    announce(&mut bgp, a, "192.0.2.1");
+    assert!(tracked_for_prefix(&bgp, "192.0.2.1"));
+    assert!(tracked_for_prefix(&bgp, "192.0.2.3"));
 }

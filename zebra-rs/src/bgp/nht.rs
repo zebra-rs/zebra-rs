@@ -255,6 +255,19 @@ impl NexthopCache {
         by_nh
     }
 
+    /// Drop `dep`'s interest in `nh` and keep the entry, and with it the
+    /// RIB registration and the state, even with no dep left: for a next
+    /// hop a route was received with and inbound policy kept out of
+    /// use. A policy that denies a neighbor's whole table would
+    /// otherwise register and unregister the next hop once per prefix.
+    /// The entry goes with the next [`Self::untrack`] that leaves it
+    /// without deps.
+    pub fn release_dep(&mut self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) {
+        if let Some(e) = self.entries.get_mut(&(vrf_id, nh)) {
+            e.deps.remove(dep);
+        }
+    }
+
     /// Drop `dep`'s interest in `nh` (a withdrawal). Returns `true` when
     /// that was the last dep for `nh` — the entry is removed and the
     /// caller should send `Message::NexthopUnregister` so the RIB drops

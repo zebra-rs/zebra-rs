@@ -1610,7 +1610,7 @@ impl Bgp {
         let shards = (n_shards > 1).then(move || {
             let workers = (0..n_shards)
                 .map(|_| BgpShard {
-                    tracks_nexthops: true,
+                    nht: super::shard::ShardNht::Pool,
                     ..BgpShard::default()
                 })
                 .collect();
@@ -1625,7 +1625,7 @@ impl Bgp {
                 "bgp",
                 ctx.rib.proto_id(),
             )),
-            tracks_nexthops: true,
+            nht: super::shard::ShardNht::Inline,
             ..BgpShard::default()
         };
         let service_labels = super::label_chunks::LabelChunks::new(

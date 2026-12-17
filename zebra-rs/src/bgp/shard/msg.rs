@@ -536,6 +536,17 @@ pub enum ShardOut {
     /// prefix's [`ShardOut::BestPathV4`].
     TrackNexthopV4 { prefix: ipnet::Ipv4Net, nh: IpAddr },
 
+    /// Main tracked `nh`, the received next hop of an IPv4-unicast route
+    /// to `prefix`, and inbound policy denied the route or set another
+    /// next hop: no path of the prefix uses `nh` now. Main drops the
+    /// prefix from the routes that depend on `nh` (the RIB registration
+    /// stays).
+    /// Only the inline shard sends it ([`ShardNht`]). Comes after the
+    /// prefix's [`ShardOut::BestPathV4`], if there is one.
+    ///
+    /// [`ShardNht`]: super::ShardNht
+    ReleaseNexthopV4 { prefix: ipnet::Ipv4Net, nh: IpAddr },
+
     /// Answer to a [`ShardMsg::MaxPrefixBarrierV4`]: the peer's accepted paths
     /// and Adj-RIB-In prefixes on this shard.
     MaxPrefixBarrierV4 {

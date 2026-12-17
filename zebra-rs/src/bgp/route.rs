@@ -5270,6 +5270,20 @@ fn nht_track_policy_nexthop_v4(bgp: &mut BgpTop, prefix: Ipv4Net, nh: IpAddr) {
     }
 }
 
+/// [`ShardOut::ReleaseNexthopV4`]: `prefix` no longer depends on `nh`,
+/// the received next hop of a route to it that inbound policy denied or
+/// gave another next hop, unless a path of the prefix uses it: a change
+/// of `nh` re-evaluates the prefix no more. The RIB registration stays
+/// ([`NexthopCache::release_dep`](super::nht::NexthopCache::release_dep)).
+fn nht_release_received_nexthop_v4(bgp: &mut BgpTop, prefix: Ipv4Net, nh: IpAddr) {
+    if bgp.shard.candidate_nexthops_v4(None, prefix).contains(&nh) {
+        return;
+    }
+    if let Some(cache) = bgp.nexthop_cache.as_deref_mut() {
+        cache.release_dep(0, nh, &super::nht::NhtDep::V4(prefix));
+    }
+}
+
 /// Symmetric to [`nht_track_received`]: on a withdrawal, drop `dep` from
 /// each distinct next-hop the `removed` paths used, and unregister a
 /// next-hop from the RIB once it has no deps left. `survivor_nhs` are
@@ -6169,9 +6183,16 @@ fn reduce_bestpath_v4_nht_fib(
     bgp: &mut BgpTop,
     out: ShardOut,
 ) -> Option<(usize, Ipv4AdvertiseJob)> {
-    if let ShardOut::TrackNexthopV4 { prefix, nh } = out {
-        nht_track_policy_nexthop_v4(bgp, prefix, nh);
-        return None;
+    match out {
+        ShardOut::TrackNexthopV4 { prefix, nh } => {
+            nht_track_policy_nexthop_v4(bgp, prefix, nh);
+            return None;
+        }
+        ShardOut::ReleaseNexthopV4 { prefix, nh } => {
+            nht_release_received_nexthop_v4(bgp, prefix, nh);
+            return None;
+        }
+        _ => {}
     }
     let ShardOut::BestPathV4 {
         ident,
@@ -10132,7 +10153,9 @@ pub(super) fn route_rpki_apply_v4(
                     }
                 }
             }
-            delta @ (ShardOut::BestPathV4 { .. } | ShardOut::TrackNexthopV4 { .. }) => {
+            delta @ (ShardOut::BestPathV4 { .. }
+            | ShardOut::TrackNexthopV4 { .. }
+            | ShardOut::ReleaseNexthopV4 { .. }) => {
                 if let Some(job) = reduce_bestpath_v4_nht_fib(bgp, delta) {
                     jobs.push(job);
                 }

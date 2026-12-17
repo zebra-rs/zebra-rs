@@ -189,6 +189,30 @@ pub struct InPolicy {
     pub policy_list: super::policy::PolicyListValue,
 }
 
+/// Next-hop tracking as a shard sees it. Main registers every received
+/// IPv4-unicast next hop with the RIB, before inbound policy (which runs
+/// in the shard), and stamps the row with its state.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ShardNht {
+    /// The instance tracks no next hops: a VRF instance.
+    #[default]
+    Off,
+    /// The global instance's inline shard (no pool), which main drives
+    /// one message at a time. A row whose next hop inbound policy
+    /// changed goes in pending, and main is told to track that next hop
+    /// ([`ShardOut::TrackNexthopV4`](super::ShardOut::TrackNexthopV4));
+    /// a received next hop no path of the prefix uses any more is handed
+    /// back for main to release
+    /// ([`ShardOut::ReleaseNexthopV4`](super::ShardOut::ReleaseNexthopV4)).
+    Inline,
+    /// A pool worker of the global instance: as [`Self::Inline`], but no
+    /// release. Main registers a next hop when it dispatches an UPDATE,
+    /// so another neighbor's UPDATE for the prefix, with the same next
+    /// hop, may be on its way to this worker: releasing would take the
+    /// tracking from its path.
+    Pool,
+}
+
 #[derive(Debug, Default)]
 pub struct BgpShard {
     pub v4: LocalRibTable<Ipv4Net>,
@@ -242,14 +266,9 @@ pub struct BgpShard {
     /// the inline (N=1) shard is ever set: pool workers have no label
     /// space (`pool.rs`) and cannot mint regardless.
     pub vpn_v4_transit: bool,
-    /// The instance tracks next hops: main registers every received
-    /// IPv4-unicast next hop with the RIB and stamps the row with its
-    /// state. Set for the global instance's shards (the inline one and
-    /// the pool workers); a VRF instance has no next-hop tracking. With
-    /// it, a row whose next hop inbound policy changed goes in pending,
-    /// and main is told to track that next hop
-    /// ([`ShardOut::TrackNexthopV4`](super::ShardOut::TrackNexthopV4)).
-    pub tracks_nexthops: bool,
+    /// Whether the instance tracks next hops, and how this shard runs
+    /// beside main: see [`ShardNht`].
+    pub nht: ShardNht,
     /// [`Self::vpn_v4_transit`] for VPNv6: gates the per-`(RD, prefix)`
     /// mint in `handle_update_v6` and the VPNv6 arm of
     /// `Bgp::reconcile_transit_labels` (review finding #8).
