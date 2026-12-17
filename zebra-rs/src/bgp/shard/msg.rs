@@ -584,6 +584,11 @@ pub enum ShardOut {
         /// main re-runs the AddPath advertise for each (review finding
         /// #23) and refreshes its read replica.
         nexthop_flipped: Vec<BgpRib>,
+        /// The candidates whose next-hop state (reachability or IGP cost)
+        /// a [`ShardMsg::NexthopReachableBatchV4`] just set, as they now
+        /// are: a superset of `nexthop_flipped`. Main's read replica (N>1)
+        /// copies them; a change of cost alone re-advertises nothing.
+        refreshed: Vec<BgpRib>,
     },
 
     /// IPv6 / VPNv6 counterpart of [`Self::BestPathV4`].
@@ -770,6 +775,7 @@ mod tests {
             added: None,
             survivor_nexthops: BTreeSet::new(),
             nexthop_flipped: Vec::new(),
+            refreshed: Vec::new(),
         };
         let ShardOut::BestPathV4 { selected, .. } = out else {
             panic!("expected BestPathV4");
