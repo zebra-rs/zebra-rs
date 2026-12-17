@@ -202,6 +202,24 @@ system {
 }
 ```
 
+## Structured fields
+
+Every RIB and FIB trace line is stamped `proto="rib"` or `proto="fib"`
+and a `category` — the category's leaf, with the `fib l2` ones named
+alone (`vxlan`, `fdb`, `mdb`) — so the filtering recipes in
+[Protocol-Specific Logging](ch-03-03-protocol-logging.md) and
+`monitor log proto fib category fdb` find them.
+
+Releases up to v26.12.3 wrote these lines with neither field, and a few
+`rib route` and `rib nexthop` lines (`[ipv6_route_add]`,
+`[ipv6_entry_selection]`, `[ipv6_nexthop_sync]`,
+`[GroupUni::resolve_v6]`, …) to the daemon's standard output, not to
+the log.
+
+`monitor rib …` and `monitor fib …` make these lines for as long as
+they run, for the session that runs them and not for the log: see
+[Watching Events Live](ch-03-07-monitor.md#tracing-the-rib-and-the-fib).
+
 ## Interaction with `RUST_LOG`
 
 RIB/FIB tracing is a *content* filter — it decides which sites emit — and
