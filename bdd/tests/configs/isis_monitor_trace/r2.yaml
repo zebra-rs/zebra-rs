@@ -1,0 +1,15 @@
+# r2: IS-IS level 2 over one point-to-point link. No `tracing`.
+interface:
+- if-name: r2-r1
+  ipv4:
+    address: 10.0.12.2/30
+router:
+  isis:
+    net: 49.0001.0000.0000.0002.00
+    is-type: level-2-only
+    hostname: r2
+    interface:
+    - if-name: r2-r1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
