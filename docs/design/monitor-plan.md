@@ -332,14 +332,15 @@ kept, is the implementer's choice and has not been confirmed.
 
 - BGP's instance categories (`update-group`, `sharding`, `vpn`,
   `label`, `srv6`, `vrf`, `bfd`, `bmp`): only those traced per neighbor
-  (decision 3's scope, §2.3).
+  (§2.3).
 - The finer OSPF toggles (`fsm ifsm|nfsm`, `spf`, `lsdb`, `bfd`) and the
   IS-IS `level`: a monitor opens the whole category, at both levels
   (decisions 9, 10).
 - `detail`, in every protocol: summary lines only.
 - The `system tracing` categories with no trace site (`rib
-  redistribute`, `label`, `static`, `vrf`, `fib kernel`, `label`,
-  `neighbor`, `interface`, `l2 bridge`) and `task` (decision 11).
+  redistribute`, `rib label`, `rib static`, `rib vrf`, `fib kernel`,
+  `fib label`, `fib neighbor`, `fib interface`, `fib l2 bridge`) and
+  `task` (decision 11).
 - Typed best-path events (§3): BMP's `loc-rib` covers programs.
 - `TOKIO_CONSOLE=1` runs no monitor (§5).
 
