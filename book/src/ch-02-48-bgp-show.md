@@ -428,6 +428,17 @@ The first line counts the Established sessions a station is told of. See
 JSON: `{ peers_up, targets: [ { name, state, state_for, address, port,
 sessions, failed_connects, overruns, queued, sent: { … } } ] }`.
 
+### `show bgp snmp`
+
+Shows the AgentX socket, registration status, current error, IPv4 peer
+count, sample age in milliseconds and notification counters for the
+default instance, along with the configured VRF contexts. When the
+subagent is disabled, only `enabled` appears in JSON. See
+[Monitoring BGP with SNMP](ch-02-52-bgp-snmp.md#verify-polling).
+
+`JSON` fields include `enabled`, `socket`, `registered`, `error`, `peers`,
+`age_ms`, `queued`, `dropped`, `failed`, `acknowledged` and `configured_contexts`.
+
 ## Per-VRF BGP
 
 ### `show bgp vrf [<name>] [summary|neighbor|ipv4|ipv6|mup]`

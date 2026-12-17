@@ -11526,3 +11526,36 @@ mod clear_tests;
 #[cfg(test)]
 #[path = "monitor_tests.rs"]
 mod monitor_tests;
+
+#[cfg(test)]
+#[test]
+fn bgp_snmp_grammar() {
+    let cm = test_support::manager(
+        &std::env::temp_dir().join("zebra-snmp-grammar"),
+        vec![],
+        Default::default(),
+    );
+    for suffix in [
+        "socket /tmp/agentx.sock",
+        "enterprise-number 32473",
+        "bgp4v2 true",
+        "traps format bgp4v2",
+        "traps format bgp-m2",
+        "vrf blue",
+        "traps format rfc1657",
+        "traps established true",
+        "traps backward-transition true",
+        "traps backward-traps-only-from-established false",
+    ] {
+        let cmd = format!("router bgp snmp agentx {suffix}");
+        let paths = cm.paths(cmd.clone()).unwrap_or_else(|| panic!("{cmd}"));
+        let (path, args) = path_from_command(&paths);
+        let (leaf, value) = cmd.rsplit_once(' ').unwrap();
+        assert_eq!(path, format!("/{}", leaf.replace(' ', "/")));
+        assert_eq!(args.0, [value]);
+    }
+    let exec = cm.modes.get("exec").unwrap();
+    let (code, _, state) = parse("show bgp snmp", exec.entry.clone(), None, State::new());
+    assert_eq!(code, ExecCode::Success);
+    assert_eq!(show_proto(&state.paths), "bgp");
+}

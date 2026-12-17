@@ -255,10 +255,10 @@ fn summary_pfx_counts(
 ) -> (u64, u64) {
     match counts.and_then(|m| m.get(&peer.ident)) {
         Some(&(pr, ps)) => (pr, ps),
-        None => (
-            (shard.adj_in_count(peer.ident, afi, safi) + peer.adj_in.count(afi, safi)) as u64,
-            peer.adj_out.count(afi, safi) as u64,
-        ),
+        None => {
+            super::prefix_counts::Counts::local(shard, peer, bgp_packet::AfiSafi::new(afi, safi))
+                .summary()
+        }
     }
 }
 
@@ -10245,6 +10245,8 @@ impl Bgp {
             .set(show_bgp_mup)
             .path("/show/bgp/mup/summary")
             .set(show_bgp_mup_summary)
+            .path("/show/bgp/snmp")
+            .set(super::snmp::show)
             .path("/show/bgp/bmp")
             .set(super::bmp::show::show_bgp_bmp)
             .path("/show/bgp/mup-c")

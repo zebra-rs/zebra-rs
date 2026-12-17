@@ -97,6 +97,7 @@ pub enum ConnTag {
 /// BGP-Identifier comparison can pick the winner.
 #[derive(Debug)]
 pub struct CollisionConn {
+    pub snmp: super::snmp::Connection,
     /// This connection's identity; becomes `Peer::primary_conn_id` if
     /// it wins §6.8 resolution and is promoted.
     pub conn_id: ConnId,
@@ -1349,6 +1350,7 @@ pub struct Peer {
     pub state: State,
     pub task: PeerTask,
     pub timer: PeerTimer,
+    pub snmp: super::snmp::History,
     pub counter: [PeerCounter; BgpType::Max as usize],
     /// What was wrong with the UPDATEs of the session that is up.
     pub update_faults: UpdateFaults,
@@ -1659,6 +1661,7 @@ impl Peer {
             state: State::Idle,
             task: PeerTask::default(),
             timer: PeerTimer::default(),
+            snmp: Default::default(),
             counter: [PeerCounter::default(); BgpType::Max as usize],
             ptx: tx.clone(),
             last_rx_ms: Arc::new(AtomicU64::new(0)),
@@ -2680,7 +2683,7 @@ pub fn fsm(
     let event_reason = PeerDownReason::from_event(&event);
 
     // Compute new state (single match, only &mut Peer).
-    let (prev_state, effect) = {
+    let (prev_state, new_state, effect) = {
         // Events carry a bare peer ident and sit queued in the event
         // channel: a config delete (`peers.remove`), interface-neighbor
         // delete, or the dynamic-peer reaper can remove the peer
@@ -2696,9 +2699,15 @@ pub fn fsm(
         };
         let prev_state = peer.state;
         let (new_state, effect) = fsm_next_state(peer, event);
+        peer.snmp.transition(prev_state, new_state);
         peer.state = new_state;
-        (prev_state, effect)
+        (prev_state, new_state, effect)
     };
+
+    // Capture even short-lived transitions before a recursive max-prefix teardown.
+    if prev_state != new_state && peer_map.snmp.is_some() {
+        peer_map.notify_transition(id, prev_state);
+    }
 
     // Keep the membership index in lockstep with the live
     // `state.is_established()` predicate the fan-outs used to scan:
@@ -3124,6 +3133,7 @@ fn close_primary(peer: &mut Peer, code: NotifyCode, sub_code: u8) {
 /// tears the session down — the two things the §6.8 winner's conn
 /// silently lost when its role tag was baked in at spawn.
 fn promote_collision_to_primary(peer: &mut Peer, collision: CollisionConn) {
+    peer.snmp.connection = collision.snmp;
     peer.packet_tx = Some(collision.packet_tx);
     peer.task.reader = Some(collision.reader);
     peer.task.writer = Some(collision.writer);
@@ -3392,6 +3402,9 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
         return peer.state;
     }
 
+    peer.snmp.connection.version = packet.version;
+    peer.snmp.connection.remote_as = Some(packet.asn);
+    peer.snmp.connection.resolved_as = Some(asn);
     peer.remote_id = remote_id;
 
     timer::update_open_timers(peer, &packet);
@@ -3428,6 +3441,9 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
 }
 
 pub fn fsm_bgp_notification(peer: &mut Peer, conn: ConnTag, packet: NotificationPacket) -> State {
+    if conn == ConnTag::Primary {
+        peer.snmp.connection.notification(&packet, true);
+    }
     peer.counter[BgpType::Notification as usize].rcvd += 1;
     // A NOTIFICATION is the peer telling us why it is tearing the session down.
     // The dispatch-level `recv NOTIFICATION` in `Bgp::process_msg` only records
@@ -3632,11 +3648,18 @@ pub fn fsm_connected(peer: &mut Peer, role: Role, stream: TcpStream) -> State {
     peer.primary_role = Some(role);
     peer.primary_conn_id = Some(conn_id);
     let (read_half, write_half) = stream.into_split();
-    peer.task.reader = Some(peer_start_reader(peer, conn_id, read_half));
+    peer.snmp.connection = Default::default();
+    peer.task.reader = Some(peer_start_reader(
+        peer,
+        conn_id,
+        read_half,
+        peer.snmp.connection.incoming.clone(),
+    ));
     peer.task.writer = Some(peer_start_writer(
         write_half,
         packet_rx,
         peer.egress_depth.clone(),
+        peer.snmp.connection.outgoing.clone(),
     ));
     peer_send_open(peer);
     // RFC 4271 §8.2.2: bound the wait for the remote's OPEN. Armed here
@@ -4021,6 +4044,7 @@ pub async fn peer_read(
     mut config: PeerConfig,
     mut opt: ParseOption,
     last_rx: Arc<AtomicU64>,
+    traffic: Arc<super::snmp::Traffic>,
 ) {
     let event_conn_fail = async |ident, conn| {
         let _ = tx.send(Message::Event(ident, Event::ConnFail(conn))).await;
@@ -4044,6 +4068,7 @@ pub async fn peer_read(
                     let mut remain = buf.split_off(length);
                     remain.reserve(BGP_EXTENDED_PACKET_LEN * 3);
 
+                    traffic.record(&buf, Some(monotonic_ms()));
                     match peer_packet_parse(&buf, ident, conn, tx.clone(), &mut config, &mut opt)
                         .await
                     {
@@ -4088,7 +4113,12 @@ fn reader_parse_option(peer: &Peer) -> ParseOption {
     }
 }
 
-pub fn peer_start_reader(peer: &Peer, conn: ConnId, read_half: OwnedReadHalf) -> Task<()> {
+pub fn peer_start_reader(
+    peer: &Peer,
+    conn: ConnId,
+    read_half: OwnedReadHalf,
+    traffic: Arc<super::snmp::Traffic>,
+) -> Task<()> {
     let ident = peer.ident;
     let tx = peer.tx.clone();
     let config = peer.config.clone();
@@ -4100,7 +4130,17 @@ pub fn peer_start_reader(peer: &Peer, conn: ConnId, read_half: OwnedReadHalf) ->
     let last_rx = peer.last_rx_ms.clone();
     last_rx.store(monotonic_ms(), Ordering::Relaxed);
     Task::spawn(async move {
-        peer_read(ident, conn, tx.clone(), read_half, config, opt, last_rx).await;
+        peer_read(
+            ident,
+            conn,
+            tx.clone(),
+            read_half,
+            config,
+            opt,
+            last_rx,
+            traffic,
+        )
+        .await;
     })
 }
 
@@ -4124,6 +4164,7 @@ pub fn peer_start_writer(
     mut write_half: OwnedWriteHalf,
     mut rx: UnboundedReceiver<BytesMut>,
     egress_depth: Arc<AtomicUsize>,
+    traffic: Arc<super::snmp::Traffic>,
 ) -> Task<()> {
     // Fresh connection ⇒ fresh queue: reset the in-flight gauge
     // synchronously (before any `send_packet` on the new channel) so it
@@ -4132,7 +4173,9 @@ pub fn peer_start_writer(
     let delay = writer_delay_ms();
     Task::spawn(async move {
         while let Some(msg) = rx.recv().await {
-            let _ = write_half.write_all(&msg).await;
+            if write_half.write_all(&msg).await.is_ok() {
+                traffic.record(&msg, None);
+            }
             // Tier 1b: decrement the in-flight gauge that `send_packet`
             // incremented on queue. Saturating because control frames
             // (keepalive/OPEN) bypass `send_packet` so weren't counted,
@@ -4329,6 +4372,7 @@ pub fn peer_send_open(peer: &mut Peer) {
     let Some(packet_tx) = peer.packet_tx.clone() else {
         return;
     };
+    peer.snmp.connection.local_as = Some(peer.open_local_as());
     let bytes = build_open_packet(peer);
     if let Some(conn) = peer.primary_conn_id {
         peer.log_open_sent(conn, &bytes);
@@ -4542,6 +4586,7 @@ pub fn peer_send_notification(peer: &mut Peer, code: NotifyCode, sub_code: u8, d
         return;
     };
     let notification = NotificationPacket::new(code, sub_code, data);
+    peer.snmp.connection.notification(&notification, false);
     let mut bytes: BytesMut = notification.into();
     // RFC 8654: NOTIFICATION to non-extended peer MUST NOT exceed 4096.
     if !peer.opt.extended_message && bytes.len() > BGP_PACKET_LEN {
@@ -4641,8 +4686,17 @@ fn start_collision_conn(peer: &mut Peer, role: Role, stream: TcpStream) {
     let conn_id = peer.alloc_conn_id();
     let (packet_tx, packet_rx) = mpsc::unbounded_channel::<BytesMut>();
     let (read_half, write_half) = stream.into_split();
-    let reader = peer_start_reader(peer, conn_id, read_half);
-    let writer = peer_start_writer(write_half, packet_rx, peer.egress_depth.clone());
+    let snmp = super::snmp::Connection {
+        local_as: Some(peer.open_local_as()),
+        ..Default::default()
+    };
+    let reader = peer_start_reader(peer, conn_id, read_half, snmp.incoming.clone());
+    let writer = peer_start_writer(
+        write_half,
+        packet_rx,
+        peer.egress_depth.clone(),
+        snmp.outgoing.clone(),
+    );
     // RFC 4271 §8.2.2: this conn is in OpenSent once our OPEN is out,
     // and the wait for the remote's is bounded like the primary's
     // (`fsm_connected`).
@@ -4650,6 +4704,7 @@ fn start_collision_conn(peer: &mut Peer, role: Role, stream: TcpStream) {
     // Stash before sending OPEN so peer_send_open_on_tx has the tx to
     // write into.
     peer.collision = Some(CollisionConn {
+        snmp,
         conn_id,
         packet_tx: packet_tx.clone(),
         reader,
@@ -5627,6 +5682,7 @@ mod fsm_idle_hold_tests {
         let (packet_tx, packet_rx) = mpsc::unbounded_channel::<BytesMut>();
         Box::leak(Box::new(packet_rx));
         CollisionConn {
+            snmp: Default::default(),
             conn_id,
             packet_tx,
             reader: Task::spawn(async {}),
@@ -5785,7 +5841,12 @@ mod fsm_idle_hold_tests {
 
         let (_read_half, write_half) = client.into_split();
         let (tx, rx) = mpsc::unbounded_channel::<BytesMut>();
-        let writer = peer_start_writer(write_half, rx, Arc::new(AtomicUsize::new(0)));
+        let writer = peer_start_writer(
+            write_half,
+            rx,
+            Arc::new(AtomicUsize::new(0)),
+            Default::default(),
+        );
 
         // Queue a frame, close the channel, detach — mirroring
         // `close_primary` / the Idle-entry teardown ordering.
@@ -7608,6 +7669,8 @@ mod as4_negotiation_tests {
             open_packet(AS_TRANS, Some(4_200_000_000)),
         );
         assert_eq!(next, State::OpenConfirm);
+        assert_eq!(peer.snmp.connection.remote_as, Some(AS_TRANS));
+        assert_eq!(peer.snmp.connection.resolved_as, Some(4_200_000_000));
         assert!(peer.as4, "both sides advertised the capability");
         assert!(peer.opt.is_as4());
     }
@@ -7899,6 +7962,7 @@ mod bad_bgp_identifier_tests {
         let (packet_tx, mut collision_rx) = mpsc::unbounded_channel::<BytesMut>();
         let conn_id = peer.alloc_conn_id();
         peer.collision = Some(CollisionConn {
+            snmp: Default::default(),
             conn_id,
             packet_tx,
             reader: Task::spawn(async {}),

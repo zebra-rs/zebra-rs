@@ -43,6 +43,7 @@ pub struct BgpVrf {
     /// Per-VRF peer table — CE peers configured under
     /// `/router/bgp/vrf/<name>/neighbor/...`.
     pub peers: PeerMap,
+    pub(crate) snmp: Option<crate::bgp::snmp::VrfMonitor>,
     /// IPv4/IPv6 unicast Loc-RIB scoped to this VRF. VPNv4/v6 /
     /// EVPN stay anchored on the global Loc-RIB; the per-VRF Loc-
     /// RIB holds only the CE-facing surface plus routes imported
@@ -960,6 +961,7 @@ impl BgpVrf {
             pending_stops: std::collections::BTreeSet::new(),
             no_vrf,
             // A placeholder: `spawn_bgp_vrf` says how the VRF is named.
+            snmp: None,
             bmp: crate::bgp::bmp::Bmp::of_a_vrf("", None),
             ptx,
             prx,
@@ -2439,6 +2441,7 @@ impl BgpVrf {
                 Some(msg) = self.prx.recv() => {
                     self.process_msg(msg);
                 }
+                () = crate::bgp::snmp::vrf_tick(&mut self.snmp) => self.sample_snmp_context(),
                 Some(()) = self.bmp.tick_rx.recv() => {
                     // One chunk of the initial dump of every BMP
                     // session this VRF has one running on; it re-arms
@@ -4341,6 +4344,7 @@ impl BgpVrf {
                 self.color_policy = color_policy;
                 self.flex_algo_srv6_routes = srv6_shadow;
             }
+            BgpVrfMsg::Snmp(path) => self.set_snmp_context(path),
             BgpVrfMsg::Tracing(tracing) => {
                 // Instance-wide tracing config changed. Purely a
                 // logging switch — nothing to re-run.

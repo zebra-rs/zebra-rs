@@ -239,6 +239,14 @@
 /router/bgp/port
 /router/bgp/segment-routing/srv6/ipv6-unicast
 /router/bgp/segment-routing/srv6/locator
+/router/bgp/snmp/agentx/bgp4v2
+/router/bgp/snmp/agentx/enterprise-number
+/router/bgp/snmp/agentx/socket
+/router/bgp/snmp/agentx/traps/backward-transition
+/router/bgp/snmp/agentx/traps/backward-traps-only-from-established
+/router/bgp/snmp/agentx/traps/established
+/router/bgp/snmp/agentx/traps/format
+/router/bgp/snmp/agentx/vrf
 /router/bgp/sr-policy/policy
 /router/bgp/sr-policy/policy/binding-sid-label
 /router/bgp/sr-policy/policy/binding-sid-sid

@@ -51,7 +51,7 @@ stage:
 unstage:
 	rm -rf $(STAGE) $(STAGE).tmp
 
-# fd.io VPP is the one prerequisite the suite does not insist on. The cradle
+# fd.io VPP is an optional prerequisite. The cradle
 # engine is a dependency of zebra-rs: its features carry no tag of their own
 # and `all` runs them wherever it is run. VPP is not, and few hosts have it,
 # so the features tagged @vpp (bdd/src/vpp.rs) join `all` only where the
@@ -65,7 +65,18 @@ VPP_BIN := $(or $(strip $(ZEBRA_VPP_BIN)),/usr/bin/vpp)
 # join `all` only where the plugin is: in $ZEBRA_VPP_PLUGIN_PATH, else where
 # the packages put the plugins.
 VPP_PLUGIN_DIR := $(or $(strip $(ZEBRA_VPP_PLUGIN_PATH)),/usr/lib/$(shell uname -m)-linux-gnu/vpp_plugins)
-ALL_TAGS := $(if $(wildcard $(VPP_BIN)),$(if $(wildcard $(VPP_PLUGIN_DIR)/cradle_plugin.so),,--tags "not @vpp_cradle"),--tags "not @vpp")
+VPP_FILTER := $(if $(wildcard $(VPP_BIN)),$(if $(wildcard $(VPP_PLUGIN_DIR)/cradle_plugin.so),,not @vpp_cradle),not @vpp)
+# Only the SNMP feature needs the Net-SNMP daemons and client tools.
+SNMP_TOOLS := snmpd snmptrapd snmpget openssl python3
+SNMP_MISSING := $(foreach tool,$(SNMP_TOOLS),$(if $(shell command -v $(tool)),,$(tool)))
+SNMP_FILTER := $(if $(strip $(SNMP_MISSING)),not @bgp_snmp)
+FILTER := $(VPP_FILTER) $(if $(and $(VPP_FILTER),$(SNMP_FILTER)),and) $(SNMP_FILTER)
+ALL_TAGS := $(if $(strip $(FILTER)),--tags "$(strip $(FILTER))")
+
+.PHONY: bgp_snmp
+bgp_snmp:
+	mkdir -p allure-results
+	$(CUCUMBER) -- --concurrency=1 --tags "@bgp_snmp"
 
 all:
 	rm -rf allure-results

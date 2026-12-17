@@ -1,0 +1,39 @@
+vrf:
+- name: blue
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.0.2.1
+    snmp:
+      agentx:
+        bgp4v2: true
+        enterprise-number: 32473
+        traps:
+          established: true
+          backward-transition: true
+          backward-traps-only-from-established: true
+    neighbor:
+    - remote-address: 192.0.2.2
+      remote-as: 65002
+      timers:
+        connect-retry-time: 3
+        hold-time: 90
+        originate-interval: 15
+        advertisement-interval: 1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    # Same remote address as the established peer in the default table.
+    # No CE is attached to blue, so its transition count stays at zero.
+    vrf:
+    - name: blue
+      router-id: 192.0.2.100
+      neighbor:
+      - remote-address: 192.0.2.2
+        remote-as: 65003
+        transport:
+          passive-mode: true
+        afi-safi:
+        - name: ipv4
+          enabled: true

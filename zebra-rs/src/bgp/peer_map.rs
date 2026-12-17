@@ -9,6 +9,7 @@ use super::peer_key::PeerKey;
 
 #[derive(Debug, Default)]
 pub struct PeerMap {
+    pub(super) snmp: Option<super::snmp::Sink>,
     map: BTreeMap<PeerKey, usize>,
     /// Live peers by ident, each beside the key it is stored under so
     /// the mutable walk needs no reverse lookup. Removal drops both
