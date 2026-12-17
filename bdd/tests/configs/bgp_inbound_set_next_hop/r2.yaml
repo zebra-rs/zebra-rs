@@ -1,0 +1,47 @@
+# r2, as in bgp_bestpath_igp_metric: announces 10.99.7.0/24, the subnet
+# of its dummy interface lan0, to r1 over iBGP between the loopbacks.
+# lan0 is not in IS-IS.
+interface:
+- if-name: lo
+  ipv4:
+    address: 192.168.7.2/32
+- if-name: to-r1
+  ipv4:
+    address: 10.0.12.2/30
+- if-name: lan0
+  ipv4:
+    address: 10.99.7.2/24
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: r2
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: to-r1
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 10
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.7.2
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.7.1
+      remote-as: 65000
+      update-source: 192.168.7.2
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.99.7.0/24
