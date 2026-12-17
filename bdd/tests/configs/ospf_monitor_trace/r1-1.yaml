@@ -1,0 +1,25 @@
+# r1: OSPFv2 and OSPFv3 side by side over one dual-stack link. No
+# `tracing`: what is traced comes from the monitors alone.
+interface:
+- if-name: r1-r2
+  ipv4:
+    address: 10.0.12.1/30
+  ipv6:
+    address: 2001:db8:12::1/64
+router:
+  ospf:
+    router-id: 1.1.1.1
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: r1-r2
+        enabled: true
+        network-type: point-to-point
+  ospfv3:
+    router-id: 1.1.1.1
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: r1-r2
+        enabled: true
+        network-type: point-to-point

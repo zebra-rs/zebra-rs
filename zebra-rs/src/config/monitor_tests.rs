@@ -153,3 +153,35 @@ fn monitor_bgp_paths() {
         ExecCode::Nomatch
     );
 }
+
+/// `monitor ospf …` and `monitor ospfv3 …`: as `monitor bgp …`, with no
+/// neighbor (an OSPF event names no neighbor address).
+#[test]
+fn monitor_ospf_paths() {
+    let cm = manager();
+    for proto in ["ospf", "ospfv3"] {
+        let head = [("monitor", ""), (proto, "")];
+        for (option, tail) in [
+            ("fsm", vec![("fsm", "")]),
+            ("event", vec![("event", "")]),
+            ("packet all", vec![("packet", ""), ("all", "packet")]),
+            (
+                "packet ls-update",
+                vec![("packet", ""), ("ls-update", "packet")],
+            ),
+        ] {
+            let line = format!("monitor {proto} {option}");
+            let mut want = head.to_vec();
+            want.extend(tail);
+            assert_eq!(
+                exec(&cm, "exec", &line),
+                (ExecCode::Monitor, pairs(&want)),
+                "`{line}`"
+            );
+        }
+        let line = format!("monitor {proto}");
+        assert_eq!(exec(&cm, "exec", &line).0, ExecCode::Incomplete, "`{line}`");
+        let line = format!("monitor {proto} packet update");
+        assert_eq!(exec(&cm, "exec", &line).0, ExecCode::Nomatch, "`{line}`");
+    }
+}

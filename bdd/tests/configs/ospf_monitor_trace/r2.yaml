@@ -1,0 +1,25 @@
+# r2: OSPFv2 and OSPFv3 side by side over one dual-stack link. No
+# `tracing`.
+interface:
+- if-name: r2-r1
+  ipv4:
+    address: 10.0.12.2/30
+  ipv6:
+    address: 2001:db8:12::2/64
+router:
+  ospf:
+    router-id: 2.2.2.2
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: r2-r1
+        enabled: true
+        network-type: point-to-point
+  ospfv3:
+    router-id: 2.2.2.2
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: r2-r1
+        enabled: true
+        network-type: point-to-point

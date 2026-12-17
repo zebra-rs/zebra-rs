@@ -44,10 +44,14 @@ router# monitor log match hold
 router# monitor bgp fsm
 router# monitor bgp neighbor 10.0.0.5
 router# monitor bgp neighbor 10.0.0.5 packet update
+router# monitor ospf fsm
+router# monitor ospfv3 packet hello
 ```
 
-`monitor bgp …` traces what it names for as long as it runs — see
-[Tracing a neighbor for as long as you watch](#tracing-a-neighbor-for-as-long-as-you-watch).
+`monitor bgp …`, `monitor ospf …` and `monitor ospfv3 …` trace what
+they name for as long as they run — see
+[Tracing a neighbor for as long as you watch](#tracing-a-neighbor-for-as-long-as-you-watch)
+and [Tracing OSPF](#tracing-ospf).
 
 A line takes one option, except `category` after `proto` and a
 neighbor before its trace; `vtyctl monitor` combines any. The events are printed as they come, not paged.
@@ -63,7 +67,7 @@ After `cli format json` each is a JSON object. In configure mode,
 | `--peer A` | the event's `peer` field, a BGP neighbor address (`2001:db8::1` matches `2001:DB8:0::1`) |
 | `--severity S` | `error`, `warn` or `info` (the default): that and more severe |
 | `-m`, `--match W` | `W` anywhere in the message or in a field value |
-| `--packet T` | the event's `packet` field: `open`, `update`, `keepalive`, `notification`, `route-refresh` |
+| `--packet T` | the event's `packet` field: `open`, `update`, `keepalive`, `notification`, `route-refresh` (BGP); `hello`, `dd`, `ls-req`, `ls-update`, `ls-ack` (OSPF) |
 | `--direction D` | the event's `direction` field: `send` or `receive` |
 | `--trace` | trace what the other options name, for as long as the monitor runs (below) |
 | `--json` | output one JSON object per line |
@@ -131,8 +135,35 @@ on, and whose:
 INFO monitor opened a trace uid=1000 proto="bgp" category="fsm" peer="10.0.0.5"
 ```
 
-Only the BGP neighbor traces can be turned on this way; IS-IS, OSPF and
-the RIB/FIB come later. `--trace` with anything else is refused.
+## Tracing OSPF
+
+`monitor ospf …` (`vtyctl monitor --trace --proto ospf`) does the same
+for OSPFv2, `monitor ospfv3 …` (`--proto ospfv3`) for OSPFv3: one
+version's trace, in every instance and VRF of it.
+
+```
+router# monitor ospf fsm
+2026-12-16T21:03:44.120Z  INFO ospf fsm: [NFSM:State] 2.2.2.2: Loading -> Full fsm=nfsm detail=false
+^C
+router#
+```
+
+| vty | `vtyctl monitor --trace --proto ospf …` | Traces |
+|---|---|---|
+| `monitor ospf fsm` | `--category fsm` | interface and neighbor state changes |
+| `monitor ospf event` | `--category event` | SPF runs, LSDB changes and BFD |
+| `monitor ospf packet T` | `--category packet --packet T` | packets of type `T` (`all`: every type); `--direction` narrows to `send` or `receive` |
+| — | (no category) | all three |
+
+The categories are those of [OSPF Tracing](ch-08-10-ospf-tracing.md),
+summary lines only: what `detail` adds there, a monitor does not show.
+An OSPF event names no neighbor address, so `--peer` is refused with
+`--proto ospf` and `ospfv3`; `-m` with the neighbor's router ID finds
+its lines. The role, the log and the end of a trace are as for BGP
+above.
+
+IS-IS and the RIB/FIB traces cannot be turned on this way yet;
+`--trace` with another protocol is refused.
 
 ## When the client reads too slowly
 
