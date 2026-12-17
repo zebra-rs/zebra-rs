@@ -256,9 +256,9 @@ switch enables it alongside every other category. Unlike the per-PDU
 `packet` categories there is no `level` refinement: a BFD session is keyed
 per interface and neighbour address, not per IS-IS level.
 
-Every traced line is stamped `proto="isis"`, so the
+Every traced line is stamped `proto="isis"` and `category="bfd"`, so the
 [Protocol-Specific Logging](ch-03-03-protocol-logging.md) recipes apply —
-e.g. `jq 'select(.proto=="isis" and (.message | contains("bfd")))'`.
+e.g. `jq 'select(.fields.proto=="isis" and .fields.category=="bfd")'`.
 
 > **Note.** This category also gates the adjacency-teardown message (the
 > RFC 5882 §5 `warn`). Enable `tracing bfd` when diagnosing why an

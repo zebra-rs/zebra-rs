@@ -113,7 +113,7 @@ tail -f /var/log/zebra-rs.log
 grep '"proto":"isis"' /var/log/zebra-rs.log
 
 # Parse JSON
-jq '.message' /var/log/zebra-rs.log
+jq '.fields.message' /var/log/zebra-rs.log
 ```
 
 ## Integration Snippets

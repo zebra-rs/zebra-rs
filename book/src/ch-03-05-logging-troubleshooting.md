@@ -204,7 +204,7 @@ tail /var/log/syslog | grep zebra-rs-test
 jq -r .level /var/log/zebra-rs.log | sort | uniq -c
 
 # Find most common messages
-jq -r .message /var/log/zebra-rs.log | sort | uniq -c | sort -rn | head
+jq -r .fields.message /var/log/zebra-rs.log | sort | uniq -c | sort -rn | head
 
 # Check log rate
 tail -f /var/log/zebra-rs.log | pv -l -i 10 > /dev/null
