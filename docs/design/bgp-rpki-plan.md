@@ -733,7 +733,7 @@ bytes, enforce the fixed length of each type, and never panic on input.
   and v6, several covering VRPs; source bookkeeping (a VRP stays while
   any source holds it); the config handler for every line shape and both
   orders of a changed max-length; show output, text and JSON; and, in
-  `config/rpki_tests.rs`, the grammar of both trees, the routing, the
+  `config/tests/rpki.rs`, the grammar of both trees, the routing, the
   commit check, and real commits and a startup load through the manager
   into the task.
 
@@ -758,7 +758,7 @@ bytes, enforce the fixed length of each type, and never panic on input.
 * Show: the V/I/N column in `show bgp [ipv4|ipv6]`, `longer-prefix` and
   `received-routes`; the detail line; the JSON key; `show bgp rpki
   <state> [ipv4|ipv6]` (§3.3 on the word order).
-* Tests: the scenarios of `bgp/rpki_tests.rs` run at one shard and with
+* Tests: the scenarios of `bgp/tests/rpki.rs` run at one shard and with
   a pool of two, against the real RPKI task — states in both families,
   the local AS for an empty path, the inbound deny, VRPs going and
   coming with no Route Refresh sent, a state changed in place (same
@@ -811,7 +811,7 @@ bytes, enforce the fixed length of each type, and never panic on input.
   `% BGP VRF X is not running` while the VRF has no task. The V/I/N
   column, the detail line and the JSON key need nothing: they read
   `shard.rpki`, which a VRF now has.
-* Tests: `bgp/vrf/rpki_tests.rs`, a VRF's instance attached to the real
+* Tests: `bgp/vrf/tests/rpki.rs`, a VRF's instance attached to the real
   RPKI task — states in both families with install and VPN export, an
   instance that was given no handle, the VRF's AS for an empty path, the
   inbound deny followed through VRPs going and coming (table, VPN
@@ -821,7 +821,7 @@ bytes, enforce the fixed length of each type, and never panic on input.
   dropping what the other keeps, a task started again, outbound
   `match rpki`, an imported route, and the task as it runs: its event
   loop follows a change and answers the three show paths. In
-  `bgp/rpki_tests.rs`: a VRF's task started through
+  `bgp/tests/rpki.rs`: a VRF's task started through
   `Bgp::spawn_vrf_task` is attached, and the answer for a VRF that is
   not running. The grammar through the manager. BDD
   `bgp_rpki_vrf.feature`: a CE in each of two VRFs of one PE, an IPv4
@@ -897,8 +897,8 @@ bytes, enforce the fixed length of each type, and never panic on input.
   `forward_show_stream` now sends a large output in pieces of up to
   1 MiB, cut at line ends. The table is still rendered whole in the
   task's memory first.
-* Tests: `rpki/rtr_tests.rs` (the session against a scripted cache with
-  a clock of its own, every rule above), `rpki/cache_tests.rs` (the
+* Tests: `rpki/tests/rtr.rs` (the session against a scripted cache with
+  a clock of its own, every rule above), `rpki/tests/cache.rs` (the
   task with a connector that records: the list, the union, Expire, the
   show output, the event loop under a paused clock, and one cache over
   real TCP), `rpki/conn.rs`, the grammar and the commit through the
@@ -1134,14 +1134,14 @@ bytes, enforce the fixed length of each type, and never panic on input.
   `TCP-AO: key-chain K, send-id N, recv-id M` when configured; JSON
   `vrf`, `source_address`, `tcp_ao`. The key is not shown, logged or
   traced.
-* Tests: `rpki/cache_tests.rs` (what a cache waits for and what ends
+* Tests: `rpki/tests/cache.rs` (what a cache waits for and what ends
   the wait, which changes ask for everything and which for what changed,
   the `Register`s, the show output; the task with a real policy task
   and a RIB channel beside it), `rpki/conn.rs` on loopback (the source
   address, each way a socket cannot be made, a connect the kernel
   refuses, and TCP-AO against a keyed listener: the key, its IDs, the
   TCP-options flag, and a cache that hears no other key; skipped where
-  the kernel has no TCP-AO), `rpki/rtr_tests.rs` (`undialed`), the
+  the kernel has no TCP-AO), `rpki/tests/rtr.rs` (`undialed`), the
   grammar and the commit through the manager, `check::rpki_cache`.
 * BDD `bgp_rpki_rtr_vrf.feature`: a cache whose VRF does not exist is
   not spoken to through the global table, where it answers; with the
@@ -1256,8 +1256,8 @@ smallest first and one at a time, is my decision; it was not asked.
     a VRF's export reads has changed, and neither is sent anything
     new by the IPv6 path; the IPv4 delta takes the path an
     origination takes.
-* **Tests.** `bgp/rpki_originated_tests.rs` (on the lab of
-  `bgp/rpki_tests.rs`, at one shard and with a pool): the three states
+* **Tests.** `bgp/tests/rpki_originated.rs` (on the lab of
+  `bgp/tests/rpki.rs`, at one shard and with a pool): the three states
   for a `network` and a redistributed route in both families, against
   the configured AS; nothing without `rpki`; a change of VRPs followed
   in place (same attribute `Arc`, same `local_id`, nothing to the RIB,
@@ -1385,7 +1385,7 @@ smallest first and one at a time, is my decision; it was not asked.
   change is sent again unchanged (the soft-out does not compare); the
   number is the routes inside the changed prefixes, to the few
   neighbors that read the effective state.
-* **Tests.** `bgp/rpki_egress_tests.rs` (the lab, N=1 and with a pool,
+* **Tests.** `bgp/tests/rpki_egress.rs` (the lab, N=1 and with a pool,
   both families): `local-as … replace-as` makes the substitute the
   origin of an originated route, a VRP for it sends the route, taking it
   away withdraws it, and a session that comes up later is sent what its
@@ -1459,7 +1459,7 @@ smallest first and one at a time, is my decision; it was not asked.
   (`bgpls_out_attr`), which clears LOCAL_PREF on its own.
 * **Tests.** In `crates/bgp-packet`: the layout, the display, the
   reserved octets ignored, other types and sub-types not taken.
-  `bgp/rpki_state_community_tests.rs` (the lab, N=1 and with a pool,
+  `bgp/tests/rpki_state_community.rs` (the lab, N=1 and with a pool,
   both families): dropped from an eBGP neighbor with the other extended
   communities kept; from an iBGP one the greatest defined state kept;
   an attribute left with nothing removed; a route from an iBGP neighbor
@@ -1624,8 +1624,8 @@ smallest first and one at a time, is my decision; it was not asked.
   `show bgp rpki <state>` lists unicast routes only. A labeled family has
   no update group, so either would be a change of the labeled advertise
   path of its own.
-* **Tests.** `bgp/rpki_labeled_tests.rs` on the lab of
-  `bgp/rpki_tests.rs` (N=1 and a pool, both families): the three states
+* **Tests.** `bgp/tests/rpki_labeled.rs` on the lab of
+  `bgp/tests/rpki.rs` (N=1 and a pool, both families): the three states
   on receipt, on the Adj-RIB-In and the Loc-RIB rows, advertised without
   a policy and not verified against ASPA records; a change of VRPs runs
   the labeled inbound policy again (in, out, in), not the unicast one,
@@ -1924,8 +1924,8 @@ is built as proposed there, and marked so.
   three, and holds the outcome against §5.5 and §5.6 written out a
   second time with the draft's own indices. In a BGP instance with the
   real RPKI task, at one shard and with a pool of two
-  (`bgp/aspa_tests.rs`, on the lab of `bgp/rpki_tests.rs`), and in a VRF
-  (`bgp/vrf/aspa_tests.rs`). The grammar in `config/rpki_tests.rs`.
+  (`bgp/tests/aspa.rs`, on the lab of `bgp/tests/rpki.rs`), and in a VRF
+  (`bgp/vrf/tests/aspa.rs`). The grammar in `config/tests/rpki.rs`.
   Mutants: 61 of `verify.rs`, each caught by a test; 57 of the BGP side,
   one for each place the outcome is found, handed on, walked for or read
   by a policy or a show. Four of the 57 were caught by nothing at first

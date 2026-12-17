@@ -311,7 +311,7 @@ fn output(reply: ExecReply) {
 /// paths the daemon parsed it to. A value is a path named after it whose
 /// key is the leaf it is the value of (`proto bgp` is the list `proto`,
 /// then `bgp` keyed `name`); an empty leaf is its name with no key. See
-/// `config/monitor_tests.rs`.
+/// `config/tests/monitor.rs`.
 ///
 /// `monitor bgp …`, `monitor ospf …`, `monitor ospfv3 …`, `monitor isis
 /// …`, `monitor rib …` and `monitor fib …` open the gate they name
@@ -996,7 +996,7 @@ mod tests {
     use super::{CommandPath, MonitorEvent, monitor_lines, monitor_request};
 
     /// A path as the daemon parses a `monitor log …` line to (pinned on
-    /// the daemon side by `config/monitor_tests.rs`).
+    /// the daemon side by `config/tests/monitor.rs`).
     fn path(name: &str, key: &str) -> CommandPath {
         CommandPath {
             name: name.into(),

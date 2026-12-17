@@ -579,7 +579,7 @@ fn send_route_to(member: &SyncCtx, attr: &Arc<BgpAttr>, nlri: &Ipv4Nlri, legacy:
 }
 
 #[cfg(test)]
-#[path = "group_egress_review_tests.rs"]
+#[path = "tests/group_egress_review.rs"]
 mod review_tests;
 
 #[cfg(test)]

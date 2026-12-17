@@ -55,8 +55,10 @@ mod tracing;
 mod verify;
 
 #[cfg(test)]
+#[path = "tests/cache.rs"]
 pub(crate) mod cache_tests;
 #[cfg(test)]
+#[path = "tests/rtr.rs"]
 mod rtr_tests;
 
 pub use config::check_aspa_record;

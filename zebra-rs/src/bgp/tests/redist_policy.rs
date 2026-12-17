@@ -8,7 +8,7 @@
 //! The families of an AFI share one RIB feed per source; each takes
 //! from it what its own row admits.
 //!
-//! On the lab of `bgp/rpki_tests.rs`, at one shard and with a pool, and
+//! On the lab of `bgp/tests/rpki.rs`, at one shard and with a pool, and
 //! through the configuration callbacks.
 
 use super::*;

@@ -98,7 +98,7 @@ window is open.
 - **Tests.** The unit tests in `evpn_dad.rs` drive `EvpnDad` alone, through
   `local_learn` and `remote_takeover`. Derived state needs `local_fdb` and
   the Loc-RIB, so they would move to the `Bgp`-level fixture (`Flap` in
-  `evpn_vtep_tests.rs`).
+  `bgp/tests/evpn_vtep.rs`).
 - **Event order.** Kernel FDB events and BGP UPDATEs arrive on different
   channels. Derivation sees the location as of the event being processed;
   so does the tracked model. Neither changes the order.

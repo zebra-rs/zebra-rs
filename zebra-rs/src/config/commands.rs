@@ -523,9 +523,9 @@ fn clear_isis_spf(_config: &ConfigManager) -> (ExecCode, String) {
 }
 
 #[cfg(test)]
-#[path = "compare_tests.rs"]
+#[path = "tests/compare.rs"]
 mod compare_tests;
 
 #[cfg(test)]
-#[path = "rollback_tests.rs"]
+#[path = "tests/rollback.rs"]
 mod rollback_tests;

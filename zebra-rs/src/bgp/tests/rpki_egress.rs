@@ -5,7 +5,7 @@
 //! in another AS: `local-as … replace-as`, `remove-private-as`,
 //! `as-override`.
 //!
-//! On the lab of `bgp/rpki_tests.rs`, at one shard and with a pool.
+//! On the lab of `bgp/tests/rpki.rs`, at one shard and with a pool.
 
 use super::*;
 use crate::bgp::peer::{LocalAs, RemovePrivateAs};

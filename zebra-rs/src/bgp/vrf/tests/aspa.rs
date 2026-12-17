@@ -3,7 +3,7 @@
 //! A VRF's BGP task verifies what its own neighbors send against the
 //! daemon's one ASPA table, as the default instance does, and hears of
 //! a change of the records through its own subscription. The tests of
-//! the default instance (`bgp/aspa_tests.rs`) cover the receive path
+//! the default instance (`bgp/tests/aspa.rs`) cover the receive path
 //! and the walk of the Adj-RIB-In, which a VRF shares; these cover what
 //! a VRF adds: a neighbor of the VRF with a role, the export of its
 //! best path to the VPN tables when a route goes out or comes in again,

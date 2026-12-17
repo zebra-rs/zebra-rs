@@ -10337,89 +10337,89 @@ mod tests {
 }
 
 #[cfg(test)]
-#[path = "addpath_nht_review_tests.rs"]
+#[path = "tests/addpath_nht_review.rs"]
 mod addpath_nht_review_tests;
 
 #[cfg(test)]
-#[path = "igp_metric_tests.rs"]
+#[path = "tests/igp_metric.rs"]
 mod igp_metric_tests;
 
 #[cfg(test)]
-#[path = "vrf_rt_change_review_tests.rs"]
+#[path = "tests/vrf_rt_change_review.rs"]
 mod vrf_rt_change_review_tests;
 
 #[cfg(test)]
-#[path = "rtc_mid_session_review_tests.rs"]
+#[path = "tests/rtc_mid_session_review.rs"]
 mod rtc_mid_session_review_tests;
 
 #[cfg(test)]
-#[path = "router_id_change_review_tests.rs"]
+#[path = "tests/router_id_change_review.rs"]
 mod router_id_change_review_tests;
 
 #[cfg(test)]
-#[path = "system_hostname_tests.rs"]
+#[path = "tests/system_hostname.rs"]
 mod system_hostname_tests;
 
 #[cfg(test)]
-#[path = "pet_sync_review_tests.rs"]
+#[path = "tests/pet_sync_review.rs"]
 mod pet_sync_review_tests;
 
 #[cfg(test)]
-#[path = "fs_srp_egress_review_tests.rs"]
+#[path = "tests/fs_srp_egress_review.rs"]
 mod fs_srp_egress_review_tests;
 
 #[cfg(test)]
-#[path = "enhe_link_local_review_tests.rs"]
+#[path = "tests/enhe_link_local_review.rs"]
 mod enhe_link_local_review_tests;
 
 #[cfg(test)]
-#[path = "fib_pending_dump_review_tests.rs"]
+#[path = "tests/fib_pending_dump_review.rs"]
 mod fib_pending_dump_review_tests;
 
 #[cfg(test)]
-#[path = "local_withdraw_noop_tests.rs"]
+#[path = "tests/local_withdraw_noop.rs"]
 pub(super) mod local_withdraw_noop_tests;
 
 #[cfg(test)]
-#[path = "adj_out_one_path_tests.rs"]
+#[path = "tests/adj_out_one_path.rs"]
 mod adj_out_one_path_tests;
 
 #[cfg(test)]
-#[path = "redist_pool_tests.rs"]
+#[path = "tests/redist_pool.rs"]
 mod redist_pool_tests;
 
 #[cfg(test)]
-#[path = "dump_v4_afi_tests.rs"]
+#[path = "tests/dump_v4_afi.rs"]
 mod dump_v4_afi_tests;
 
 #[cfg(test)]
-#[path = "v4_receive_afi_tests.rs"]
+#[path = "tests/v4_receive_afi.rs"]
 mod v4_receive_afi_tests;
 
 #[cfg(test)]
-#[path = "multipath_pool_tests.rs"]
+#[path = "tests/multipath_pool.rs"]
 mod multipath_pool_tests;
 
 #[cfg(test)]
-#[path = "rpki_tests.rs"]
+#[path = "tests/rpki.rs"]
 mod rpki_tests;
 
 #[cfg(test)]
-#[path = "enhe_pool_tests.rs"]
+#[path = "tests/enhe_pool.rs"]
 mod enhe_pool_tests;
 
 #[cfg(test)]
-#[path = "v6_link_local_pin_tests.rs"]
+#[path = "tests/v6_link_local_pin.rs"]
 mod v6_link_local_pin_tests;
 
 #[cfg(test)]
-#[path = "replica_flags_tests.rs"]
+#[path = "tests/replica_flags.rs"]
 mod replica_flags_tests;
 
 #[cfg(test)]
-#[path = "multipath_resync_tests.rs"]
+#[path = "tests/multipath_resync.rs"]
 mod multipath_resync_tests;
 
 #[cfg(test)]
-#[path = "max_prefix_teardown_review_tests.rs"]
+#[path = "tests/max_prefix_teardown_review.rs"]
 mod max_prefix_teardown_review_tests;
