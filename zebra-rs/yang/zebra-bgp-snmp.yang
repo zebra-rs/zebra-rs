@@ -1,0 +1,65 @@
+module zebra-bgp-snmp {
+  yang-version "1";
+  namespace "urn:ietf:params:xml:ns:yang:zebra-bgp-snmp";
+  prefix zbsnmp;
+
+  import ietf-bgp { prefix bgp; }
+  import config { prefix config; }
+  import configure { prefix configure; }
+  import extension { prefix ext; }
+
+  grouping bgp-snmp {
+    container snmp {
+      ext:help "BGP SNMP monitoring";
+      container agentx {
+        ext:help "Local AgentX master";
+        leaf socket {
+          ext:help "Absolute Unix socket path to enable BGP polling";
+          type string {
+            length "2..107";
+            pattern '/.+';
+          }
+        }
+        leaf bgp4v2 {
+          ext:help "Enable FRR-compatible BGP4V2-MIB peer polling";
+          type boolean;
+        }
+        leaf enterprise-number {
+          ext:help "Enable BGP4-V2-MIB-ZEBRA under enterprises.<PEN>.1";
+          type uint32 { range "1..4294967294"; }
+        }
+        leaf-list vrf {
+          ext:help "Expose a VRF in an SNMP context of the same name";
+          type string { length "1..32"; }
+        }
+        container traps {
+          ext:help "BGP state change notifications";
+          leaf established {
+            ext:help "Notify when entering Established";
+            type boolean;
+          }
+          leaf backward-transition {
+            ext:help "Notify on a lower numbered BGP state";
+            type boolean;
+          }
+          leaf backward-traps-only-from-established {
+            ext:help "Limit backward notifications to leaving Established";
+            type boolean;
+          }
+          leaf format {
+            ext:help "Notification OIDs and payload (default rfc4273)";
+            type enumeration {
+              enum rfc4273;
+              enum rfc1657;
+              enum bgp-m2;
+              enum bgp4v2;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  augment "/configure:set/config:router/bgp:bgp" { uses bgp-snmp; }
+  augment "/configure:delete/config:router/bgp:bgp" { uses bgp-snmp; }
+}

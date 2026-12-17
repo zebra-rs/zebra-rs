@@ -1,0 +1,223 @@
+BGP4-V2-MIB-ZEBRA DEFINITIONS ::= BEGIN
+
+IMPORTS
+    MODULE-IDENTITY, OBJECT-TYPE, NOTIFICATION-TYPE, enterprises, IpAddress,
+    Gauge32, Unsigned32
+        FROM SNMPv2-SMI
+    OBJECT-GROUP, NOTIFICATION-GROUP, MODULE-COMPLIANCE FROM SNMPv2-CONF
+    InetAddressType, InetAddress, InetAutonomousSystemNumber
+        FROM INET-ADDRESS-MIB;
+
+bgpM2 MODULE-IDENTITY
+    LAST-UPDATED "202612160000Z"
+    ORGANIZATION "zebra-rs"
+    CONTACT-INFO "https://github.com/zebra-rs/zebra-rs"
+    DESCRIPTION
+        "Read-only BGP sessions in one SNMP context. Substitute the
+         operator's delegated enterprise number before loading."
+    REVISION "202612160000Z"
+    DESCRIPTION "Initial dual-stack peer table and notifications."
+    ::= { enterprises @PEN@ 1 }
+
+bgpM2Notifications OBJECT IDENTIFIER ::= { bgpM2 0 }
+
+bgpM2LocalAs OBJECT-TYPE
+    SYNTAX InetAutonomousSystemNumber
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Local AS of the routing instance."
+    ::= { bgpM2 1 }
+
+bgpM2PeerTable OBJECT-TYPE
+    SYNTAX SEQUENCE OF BgpM2PeerEntry
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "One row per resolved peer, independent of negotiated AFI/SAFI."
+    ::= { bgpM2 2 }
+
+bgpM2PeerEntry OBJECT-TYPE
+    SYNTAX BgpM2PeerEntry
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "The SNMP context identifies the routing instance."
+    INDEX { bgpM2PeerRemoteAddrType, bgpM2PeerRemoteAddr }
+    ::= { bgpM2PeerTable 1 }
+
+BgpM2PeerEntry ::= SEQUENCE {
+    bgpM2PeerRemoteAddrType InetAddressType,
+    bgpM2PeerRemoteAddr     InetAddress,
+    bgpM2PeerState          INTEGER,
+    bgpM2PeerLastError      OCTET STRING,
+    bgpM2PeerLocalAs        InetAutonomousSystemNumber,
+    bgpM2PeerRemoteAs       InetAutonomousSystemNumber,
+    bgpM2PeerIdentifier     IpAddress,
+    bgpM2PeerLocalAddrType  InetAddressType,
+    bgpM2PeerLocalAddr      InetAddress,
+    bgpM2PeerAdminStatus    INTEGER
+}
+
+bgpM2PeerRemoteAddrType OBJECT-TYPE
+    SYNTAX InetAddressType
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "Address family of the remote transport endpoint."
+    ::= { bgpM2PeerEntry 1 }
+
+bgpM2PeerRemoteAddr OBJECT-TYPE
+    SYNTAX InetAddress (SIZE (4 | 16 | 20))
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION
+        "Remote address interpreted according to bgpM2PeerRemoteAddrType.
+         Interface peers use ipv6z with the interface index as zone."
+    ::= { bgpM2PeerEntry 2 }
+
+bgpM2PeerState OBJECT-TYPE
+    SYNTAX INTEGER { idle(1), connect(2), active(3), openSent(4),
+                     openConfirm(5), established(6) }
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Current state of the BGP finite state machine."
+    ::= { bgpM2PeerEntry 3 }
+
+bgpM2PeerLastError OBJECT-TYPE
+    SYNTAX OCTET STRING (SIZE (2))
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Last notification code and subcode, or two zero octets."
+    ::= { bgpM2PeerEntry 4 }
+
+bgpM2PeerLocalAs OBJECT-TYPE
+    SYNTAX InetAutonomousSystemNumber
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Effective AS sent in the current OPEN, absent until sent."
+    ::= { bgpM2PeerEntry 5 }
+
+bgpM2PeerRemoteAs OBJECT-TYPE
+    SYNTAX InetAutonomousSystemNumber
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "AS resolved from the accepted OPEN, absent until accepted."
+    ::= { bgpM2PeerEntry 6 }
+
+bgpM2PeerIdentifier OBJECT-TYPE
+    SYNTAX IpAddress
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Four-octet BGP identifier from the accepted OPEN, if known."
+    ::= { bgpM2PeerEntry 7 }
+
+bgpM2PeerLocalAddrType OBJECT-TYPE
+    SYNTAX InetAddressType
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Address family of the local TCP endpoint, if connected."
+    ::= { bgpM2PeerEntry 8 }
+
+bgpM2PeerLocalAddr OBJECT-TYPE
+    SYNTAX InetAddress (SIZE (4 | 16 | 20))
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Local TCP address interpreted per bgpM2PeerLocalAddrType."
+    ::= { bgpM2PeerEntry 9 }
+
+bgpM2PeerAdminStatus OBJECT-TYPE
+    SYNTAX INTEGER { stop(1), start(2) }
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Configured administrative state."
+    ::= { bgpM2PeerEntry 10 }
+
+bgpM2Established NOTIFICATION-TYPE
+    OBJECTS { bgpM2PeerState, bgpM2PeerLastError }
+    STATUS current
+    DESCRIPTION "Peer entered Established. Available session ASNs follow."
+    ::= { bgpM2Notifications 1 }
+
+bgpM2BackwardTransition NOTIFICATION-TYPE
+    OBJECTS { bgpM2PeerState, bgpM2PeerLastError }
+    STATUS current
+    DESCRIPTION "Peer moved to a lower state. Available session ASNs follow."
+    ::= { bgpM2Notifications 2 }
+
+bgpM2PeerAfTable OBJECT-TYPE
+    SYNTAX SEQUENCE OF BgpM2PeerAfEntry
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION
+        "Current prefix counts for negotiated families of established
+         peers. Unsupported families and unavailable counts are absent."
+    ::= { bgpM2 4 }
+
+bgpM2PeerAfEntry OBJECT-TYPE
+    SYNTAX BgpM2PeerAfEntry
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "One address family on a session in bgpM2PeerTable."
+    INDEX { bgpM2PeerRemoteAddrType, bgpM2PeerRemoteAddr,
+            bgpM2PeerAfAfi, bgpM2PeerAfSafi }
+    ::= { bgpM2PeerAfTable 1 }
+
+BgpM2PeerAfEntry ::= SEQUENCE {
+    bgpM2PeerAfAfi                Unsigned32,
+    bgpM2PeerAfSafi               Unsigned32,
+    bgpM2PeerAfPrefixesReceived   Gauge32,
+    bgpM2PeerAfPrefixesAdvertised Gauge32
+}
+
+bgpM2PeerAfAfi OBJECT-TYPE
+    SYNTAX Unsigned32 (1..65535)
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "Address family identifier negotiated for this session."
+    ::= { bgpM2PeerAfEntry 1 }
+
+bgpM2PeerAfSafi OBJECT-TYPE
+    SYNTAX Unsigned32 (1..255)
+    MAX-ACCESS not-accessible
+    STATUS current
+    DESCRIPTION "Subsequent address family identifier."
+    ::= { bgpM2PeerAfEntry 2 }
+
+bgpM2PeerAfPrefixesReceived OBJECT-TYPE
+    SYNTAX Gauge32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Current prefix count in the peer's Adj-RIB-In."
+    ::= { bgpM2PeerAfEntry 3 }
+
+bgpM2PeerAfPrefixesAdvertised OBJECT-TYPE
+    SYNTAX Gauge32
+    MAX-ACCESS read-only
+    STATUS current
+    DESCRIPTION "Current prefix count in the peer's Adj-RIB-Out."
+    ::= { bgpM2PeerAfEntry 4 }
+
+bgpM2Conformance OBJECT IDENTIFIER ::= { bgpM2 3 }
+
+bgpM2PeerGroup OBJECT-GROUP
+    OBJECTS { bgpM2LocalAs, bgpM2PeerState, bgpM2PeerLastError,
+              bgpM2PeerLocalAs, bgpM2PeerRemoteAs, bgpM2PeerIdentifier,
+              bgpM2PeerLocalAddrType, bgpM2PeerLocalAddr, bgpM2PeerAdminStatus,
+              bgpM2PeerAfPrefixesReceived, bgpM2PeerAfPrefixesAdvertised }
+    STATUS current
+    DESCRIPTION "Read-only session monitoring."
+    ::= { bgpM2Conformance 1 }
+
+bgpM2NotificationGroup NOTIFICATION-GROUP
+    NOTIFICATIONS { bgpM2Established, bgpM2BackwardTransition }
+    STATUS current
+    DESCRIPTION "Default instance state changes."
+    ::= { bgpM2Conformance 2 }
+
+bgpM2Compliance MODULE-COMPLIANCE
+    STATUS current
+    DESCRIPTION "BGP monitoring compliance."
+    MODULE
+        MANDATORY-GROUPS { bgpM2PeerGroup }
+        GROUP bgpM2NotificationGroup
+        DESCRIPTION "Optional when notifications are enabled."
+    ::= { bgpM2Conformance 3 }
+
+END

@@ -12,8 +12,12 @@ use cucumber::{World as CucumberWorld, WriterExt, cli, given, then, when, writer
 use futures::stream::{self, StreamExt};
 use serde_json::Value;
 
+#[path = "steps/snmp.rs"]
+mod snmp;
+
 #[derive(Debug, Default, CucumberWorld)]
 pub struct World {
+    snmp: Option<snmp::Lab>,
     topology_running: bool,
     feature_tag: String,
     /// Byte length of `logs/<ns>.log` when this run started the daemon

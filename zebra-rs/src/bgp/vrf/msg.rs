@@ -317,6 +317,9 @@ pub enum BgpVrfMsg {
     /// instance-wide and never reaches this task by config dispatch.
     Bmp(crate::bgp::bmp::BmpVrfMsg),
 
+    /// Start or stop read-only BGP polling in this VRF’s SNMP context.
+    Snmp(Option<(String, Option<u32>, bool)>),
+
     /// The kernel VRF this task runs in is about to be deleted
     /// (`RibRx::VrfGoing`). The task closes every session it has, while
     /// the VRF is still whole and the close reaches the neighbor, and

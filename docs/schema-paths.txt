@@ -303,6 +303,17 @@
 /router/bgp/sharding	container
 /router/bgp/sharding/peer-sharding	leaf
 /router/bgp/sharding/rib-sharding	leaf
+/router/bgp/snmp	container
+/router/bgp/snmp/agentx	container
+/router/bgp/snmp/agentx/bgp4v2	leaf
+/router/bgp/snmp/agentx/enterprise-number	leaf
+/router/bgp/snmp/agentx/socket	leaf
+/router/bgp/snmp/agentx/traps	container
+/router/bgp/snmp/agentx/traps/backward-transition	leaf
+/router/bgp/snmp/agentx/traps/backward-traps-only-from-established	leaf
+/router/bgp/snmp/agentx/traps/established	leaf
+/router/bgp/snmp/agentx/traps/format	leaf
+/router/bgp/snmp/agentx/vrf	leaf-list
 /router/bgp/sr-policy	p-container
 /router/bgp/sr-policy/policy	list keys=name
 /router/bgp/sr-policy/policy/binding-sid-label	leaf

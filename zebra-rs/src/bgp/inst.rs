@@ -928,6 +928,7 @@ pub struct Bgp {
     /// sessions. Empty, and every tap a no-op, while no target is
     /// configured.
     pub bmp: super::bmp::Bmp,
+    pub snmp: super::snmp::Snmp,
     /// VRF-first MUP Segment Discovery change-detection: keyed by VRF name →
     /// the last resolved segment inputs [`Bgp::reconcile_mup_segment`]
     /// dispatched to that VRF (RD, NLRI, End.DT46 SID, export RTs, and the
@@ -1641,6 +1642,7 @@ impl Bgp {
             mup_c: None,
             mup_c_view: crate::mup_c::inst::MupCView::default(),
             mup_c_dirty: false,
+            snmp: Default::default(),
             bmp: Default::default(),
             mup_segment_desired: BTreeMap::new(),
             mup_segment_catalog: Default::default(),
@@ -3965,6 +3967,7 @@ impl Bgp {
                 self.set_commit_open(false);
                 self.apply_mup_c_commit_diff();
                 self.apply_bmp_commit_diff();
+                self.snmp_commit();
                 // Peer-derived: whether any VPNv4 / Labeled-Unicast peer is
                 // sent routes with the next-hop rewritten to us (Option B /
                 // Option C transit). Re-derive after every commit; a flip
@@ -4062,7 +4065,7 @@ impl Bgp {
                 || super::peer_egress::peer_egress_task_enabled()
                 || super::group_egress::egress_group_task_enabled())
         {
-            let counts = self.gather_v4_summary_counts().await;
+            let counts = super::prefix_counts::V4Request::start(self).summary().await;
             let output =
                 super::show::render_summary_with_counts(self, afi_safi_opt, msg.json, &counts);
             let _ = msg.resp.send(output).await;
@@ -4205,128 +4208,6 @@ impl Bgp {
             }
         }
         merged
-    }
-
-    /// Gather per-peer v4-unicast summary prefix counts — `(PfxRcd, PfxSnt)` —
-    /// from their off-main owners for `show … summary` at gate-on: PfxRcd from
-    /// the pool shards' Adj-RIB-In (N>1), PfxSnt from the PET's Adj-RIB-Out
-    /// (peer-task) or the per-update-group egress task's shared Adj-RIB-Out
-    /// (group-task, minus the member's split-horizoned own paths). **Counts
-    /// only** — no prefixes or attributes cross the channel (lighter than the
-    /// received/advertised dumps, which the summary row doesn't need). Keyed by
-    /// peer ident, Established v4 peers only; each value is the COMPLETE count,
-    /// falling back to the main-side read for the half that is not off-main
-    /// (N=1 PfxRcd, gate-off PfxSnt), so the render uses it verbatim.
-    async fn gather_v4_summary_counts(&self) -> std::collections::BTreeMap<usize, (u64, u64)> {
-        use bgp_packet::{Afi, Safi};
-        let v4 = bgp_packet::AfiSafi::new(Afi::Ip, Safi::Unicast);
-
-        // PfxRcd: one count scatter per shard, summed per peer (N>1 only).
-        let mut rcvd: std::collections::BTreeMap<usize, u64> = std::collections::BTreeMap::new();
-        if let Some(pool) = self.shards.as_ref() {
-            let mut rxs = Vec::with_capacity(pool.n());
-            for idx in 0..pool.n() {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                pool.dispatch(idx, super::shard::ShardMsg::CountAdjInV4All { reply: tx });
-                rxs.push(rx);
-            }
-            for rx in rxs {
-                if let Ok(map) = rx.await {
-                    for (ident, n) in map {
-                        *rcvd.entry(ident).or_default() += n as u64;
-                    }
-                }
-            }
-        }
-
-        // PfxSnt at group-gate-on: the v4 Adj-RIB-Out lives in each update
-        // group's egress task (shared across members), so query each group's
-        // counts ONCE — `(total, {ident → solely-sourced prefixes})` — and
-        // derive every member's split-horizoned sent count below. Collect the
-        // group reply receivers first so no borrow is held across await.
-        let group_on = super::group_egress::egress_group_task_enabled();
-        let mut group_counts: std::collections::BTreeMap<
-            super::update_group::UpdateGroupId,
-            (u64, std::collections::BTreeMap<usize, u64>),
-        > = std::collections::BTreeMap::new();
-        if group_on {
-            let mut seen = std::collections::BTreeSet::new();
-            let mut rxs = Vec::new();
-            for (_, peer) in self.peers.iter_all() {
-                if peer.state != super::peer::State::Established || !peer.config.mp.has(&v4) {
-                    continue;
-                }
-                let Some(gid) = peer.update_group_id.get(&v4).cloned() else {
-                    continue;
-                };
-                if !seen.insert(gid.clone()) {
-                    continue;
-                }
-                if let Some(rx) = self
-                    .update_groups
-                    .get(&v4)
-                    .and_then(|af| af.group_by_id(&gid))
-                    .and_then(|g| g.task.as_ref())
-                    .map(|t| t.request_count())
-                {
-                    rxs.push((gid, rx));
-                }
-            }
-            for (gid, rx) in rxs {
-                if let Ok((total, sole)) = rx.await {
-                    let sole = sole.into_iter().map(|(k, v)| (k, v as u64)).collect();
-                    group_counts.insert(gid, (total as u64, sole));
-                }
-            }
-        }
-
-        // Per-peer (rcvd, sent); query the PET for sent when present. Collect
-        // the PET reply receivers first so no peer borrow is held across await.
-        let mut out: std::collections::BTreeMap<usize, (u64, u64)> =
-            std::collections::BTreeMap::new();
-        let mut sent_rxs: Vec<(usize, tokio::sync::oneshot::Receiver<usize>)> = Vec::new();
-        for (_, peer) in self.peers.iter_all() {
-            if peer.state != super::peer::State::Established || !peer.config.mp.has(&v4) {
-                continue;
-            }
-            let rcvd_count = if self.shards.is_some() {
-                rcvd.get(&peer.ident).copied().unwrap_or(0)
-            } else {
-                (self.shard.adj_in_count(peer.ident, Afi::Ip, Safi::Unicast)
-                    + peer.adj_in.count(Afi::Ip, Safi::Unicast)) as u64
-            };
-            // Sent precedence mirrors the egress gate (group → PET → flush).
-            if group_on {
-                // PfxSnt(member) = group total − the member's solely-sourced
-                // prefixes (the ones split-horizon drops from its fan).
-                let sent = peer
-                    .update_group_id
-                    .get(&v4)
-                    .and_then(|gid| group_counts.get(gid))
-                    .map(|(total, sole)| {
-                        total.saturating_sub(sole.get(&peer.ident).copied().unwrap_or(0))
-                    })
-                    .unwrap_or(0);
-                out.insert(peer.ident, (rcvd_count, sent));
-            } else if let Some(pet) = peer.pet.as_ref() {
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let _ = pet
-                    .delta_tx
-                    .send(super::peer_egress::EgressDeltaV4::CountAdjOut { reply: tx });
-                sent_rxs.push((peer.ident, rx));
-                out.insert(peer.ident, (rcvd_count, 0));
-            } else {
-                let sent = peer.adj_out.count(Afi::Ip, Safi::Unicast) as u64;
-                out.insert(peer.ident, (rcvd_count, sent));
-            }
-        }
-        for (ident, rx) in sent_rxs {
-            let sent = rx.await.unwrap_or(0) as u64;
-            if let Some(slot) = out.get_mut(&ident) {
-                slot.1 = sent;
-            }
-        }
-        out
     }
 
     pub async fn listen(&mut self) -> anyhow::Result<()> {
@@ -6717,6 +6598,7 @@ impl Bgp {
         // not running yet, and follows at the end of that commit
         // (`apply_bmp_commit_diff`).
         self.bmp_tell_vrf(&handle, cfg);
+        self.snmp.on_spawn(&handle, name);
         handle
     }
 
@@ -8549,6 +8431,7 @@ impl Bgp {
                 // event.
                 _ = fib_pending_tick.tick() => {
                     self.fib_pending_sweep();
+                    if !self.commit_open { self.snmp_tick(); }
                 }
                 Some(msg) = self.prx.recv() => {
                     self.process_msg(msg);
@@ -10475,7 +10358,7 @@ mod fib_pending_dump_review_tests;
 
 #[cfg(test)]
 #[path = "local_withdraw_noop_tests.rs"]
-mod local_withdraw_noop_tests;
+pub(super) mod local_withdraw_noop_tests;
 
 #[cfg(test)]
 #[path = "adj_out_one_path_tests.rs"]

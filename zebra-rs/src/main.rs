@@ -12,6 +12,7 @@ use daemonize::Daemonize;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+mod agentx;
 mod async_fd;
 mod bfd;
 mod bgp;

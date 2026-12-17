@@ -21,11 +21,11 @@ use tokio::sync::mpsc;
 pub(super) const ROUTER_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
 /// The source of the peer-learned best: not a configured neighbor.
 pub(super) const SOURCE: usize = 1000;
-pub(super) const V4U: AfiSafi = AfiSafi {
+pub(in crate::bgp) const V4U: AfiSafi = AfiSafi {
     afi: Afi::Ip,
     safi: Safi::Unicast,
 };
-pub(super) const V6U: AfiSafi = AfiSafi {
+pub(in crate::bgp) const V6U: AfiSafi = AfiSafi {
     afi: Afi::Ip6,
     safi: Safi::Unicast,
 };
@@ -38,10 +38,10 @@ const V6LU: AfiSafi = AfiSafi {
     safi: Safi::MplsLabel,
 };
 
-pub(super) type RibRx = mpsc::UnboundedReceiver<crate::rib::client::RibInbound>;
+pub(in crate::bgp) type RibRx = mpsc::UnboundedReceiver<crate::rib::client::RibInbound>;
 
 /// A `Bgp` whose RIB messages the test counts.
-pub(super) fn fresh_bgp() -> (Bgp, RibRx) {
+pub(in crate::bgp) fn fresh_bgp() -> (Bgp, RibRx) {
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
     let (_rib_rx_tx, rib_rx) = mpsc::unbounded_channel();
     let client =
@@ -81,7 +81,7 @@ fn drain(rx: &mut RibRx) -> usize {
 }
 
 /// An Established eBGP neighbor C for `family`, in its update group.
-pub(super) fn add_peer(bgp: &mut Bgp, addr: &str, family: AfiSafi) -> usize {
+pub(in crate::bgp) fn add_peer(bgp: &mut Bgp, addr: &str, family: AfiSafi) -> usize {
     let (tx, rx) = mpsc::channel(64);
     Box::leak(Box::new(rx));
     let ip: IpAddr = addr.parse().unwrap();
@@ -120,7 +120,7 @@ pub(super) fn add_peer(bgp: &mut Bgp, addr: &str, family: AfiSafi) -> usize {
 }
 
 /// A reachable eBGP path from [`SOURCE`] via `nh`, labeled when `label`.
-pub(super) fn source_rib(nh: IpAddr, label: bool) -> BgpRib {
+pub(in crate::bgp) fn source_rib(nh: IpAddr, label: bool) -> BgpRib {
     let attr = BgpAttr {
         origin: Some(Origin::Igp),
         aspath: Some(As4Path::from_str("65100").unwrap()),

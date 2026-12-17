@@ -6660,6 +6660,7 @@ impl Bgp {
         // BGP Monitoring Protocol targets, under `router bgp bmp`.
         // Augmented in by zebra-bgp-bmp.yang.
         self.bmp_callback_build();
+        self.snmp_callback_build();
 
         // EVPN Assisted Replication role + AR-IP (RFC 9574), under
         // `router bgp afi-safi evpn assisted-replication`. Augmented in by

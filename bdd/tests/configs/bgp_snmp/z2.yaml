@@ -1,0 +1,23 @@
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.0.2.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.0.2.1
+      remote-as: 65001
+      transport:
+        passive-mode: true
+      timers:
+        connect-retry-time: 3
+        hold-time: 60
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.2.0.1/32
