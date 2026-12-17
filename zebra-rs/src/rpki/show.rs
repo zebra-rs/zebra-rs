@@ -1209,7 +1209,7 @@ mod tests {
     }
 
     // The sources of a VRP named after its caches, and `show rpki cache`:
-    // `cache_tests.rs`, where there are caches to name.
+    // `tests/cache.rs`, where there are caches to name.
     #[test]
     fn the_static_source_is_named() {
         let rpki = Rpki::for_test();

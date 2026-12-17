@@ -5,7 +5,7 @@
 //! main's at every shard count; the AS_PATH is not verified against the
 //! ASPA records (aspa-verification §5: IPv4 and IPv6 unicast only).
 //!
-//! On the lab of `bgp/rpki_tests.rs`, at one shard and with a pool.
+//! On the lab of `bgp/tests/rpki.rs`, at one shard and with a pool.
 
 use super::*;
 use crate::bgp::route::{BgpRibType, ORIGINATED_PEER};

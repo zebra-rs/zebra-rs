@@ -3,7 +3,7 @@
 //! A VRF's BGP task validates what its own neighbors send against the
 //! daemon's one validation database, as the default instance does, and
 //! hears of a change of the VRPs through its own subscription. The
-//! tests of the default instance (`bgp/rpki_tests.rs`) cover the
+//! tests of the default instance (`bgp/tests/rpki.rs`) cover the
 //! receive path and the walk of the Adj-RIB-In, which a VRF shares;
 //! these cover what a VRF adds: the attach when its task is started,
 //! the subscription under its own name, the export of its best path to

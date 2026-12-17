@@ -3,7 +3,7 @@
 //! neighbor, one instance kept from an iBGP one, not sent to an eBGP
 //! neighbor.
 //!
-//! On the lab of `bgp/rpki_tests.rs`, at one shard and with a pool.
+//! On the lab of `bgp/tests/rpki.rs`, at one shard and with a pool.
 
 use super::*;
 use crate::bgp::route::origin_validation_state_ingress;

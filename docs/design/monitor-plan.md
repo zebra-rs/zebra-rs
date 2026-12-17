@@ -206,7 +206,7 @@ standard output with `println!` (16) go to the log. `Trace` moved to
 line has one option, except `category` after `proto` (`proto` is a
 keyed list with `category` in it). `vtyctl monitor` combines any. The
 helper maps the paths to a `MonitorRequest` (`monitor_request`); the
-path shape is pinned by `config/monitor_tests.rs`. The helper catches
+path shape is pinned by `config/tests/monitor.rs`. The helper catches
 SIGINT and exits 0: a child killed by SIGINT would make the interactive
 shell abandon the rest of `_cli_exec`.
 
@@ -251,7 +251,7 @@ that wants them has BMP's `loc-rib` (`bgp-bmp-plan.md`).
 | PR | Tests |
 |---|---|
 | 1 | `rib/monitor.rs` unit tests; the subscriber stack under one capture subscriber (`test_log.rs`) |
-| 2 | `config/monitor_tests.rs` (the parsed paths), `vtyhelper` `monitor_request` tests, `vty/tests/monitor/run.py` (CI job `vty exit hook`: Ctrl-C leaves the shell at its prompt) |
+| 2 | `config/tests/monitor.rs` (the parsed paths), `vtyhelper` `monitor_request` tests, `vty/tests/monitor/run.py` (CI job `vty exit hook`: Ctrl-C leaves the shell at its prompt) |
 | 3 | BDD `bgp_monitor_trace`, with `tests/scripts/monitor_to_file.sh` (removing its file stops the client) |
 | 4a | BDD `ospf_monitor_trace` |
 | 4b | BDD `isis_monitor_trace` |

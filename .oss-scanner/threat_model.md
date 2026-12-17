@@ -171,7 +171,7 @@ environment.
   StayRTR, RTRTR and Routinator in `tests/real_caches.rs`, version 2
   answers with ASPA PDUs among them; the daemon's
   RTR client reads a cache's stream through `Packet::decode`, and
-  `zebra-rs/src/rpki/rtr_tests.rs` drives the session with scripted
+  `zebra-rs/src/rpki/tests/rtr.rs` drives the session with scripted
   PDUs and no socket),
   `bmp_packet::BmpMessage::parse` / `BmpMessage::frame_len`
   (`crates/bmp-packet/tests/roundtrip.rs`; the daemon's BMP sender,

@@ -868,7 +868,7 @@ cap. The two reviews agree on every overlapping item.
   next-hop-tracked prefixes, so a knob change left FlowSpec and EVPN
   Type-2 winners — and their advertisements — as they were until another
   route event. The reviewer's retained probes
-  (`med_config_review_tests.rs`, `#[ignore]`: they flip the process-wide
+  (`bgp/tests/med_config_review.rs`, `#[ignore]`: they flip the process-wide
   policy through the config handlers, so they run alone with
   `-- --ignored --test-threads=1`) failed on the branch. Fixed:
   `bestpath_recompute_untracked` walks EVPN (every route type, so the NHT
@@ -1363,7 +1363,7 @@ cap. The two reviews agree on every overlapping item.
 - Gates (branch `bgp-rtc-mid-session`; each compiles on `main` and fails
   there, except the control). Scope widened with the user to the whole RTC
   mid-session story — both sides, both directions. Unit,
-  `rtc_mid_session_review_tests.rs` (a child of `inst.rs`; membership
+  `bgp/tests/rtc_mid_session_review.rs` (a child of `inst.rs`; membership
   arrives as RTC MP_REACH / MP_UNREACH through `route_from_peer`, a
   PE-side change as `RibRx::VrfRouteTargets` / `VrfDel` through
   `Bgp::process_rib_msg`): receiving side —
@@ -1429,7 +1429,7 @@ cap. The two reviews agree on every overlapping item.
     `bgp_vpnv6_transit_label_at_receive`, `bgp_addpath_soft_out`,
     `bgp_vpnv6_llgr_stale_expiry` and `bgp_peer_down_cleanup` stay green.
 - Review round (both FIXED on the branch; the reviewer's three probes are
-  now named gates in `rtc_mid_session_review_tests.rs`):
+  now named gates in `bgp/tests/rtc_mid_session_review.rs`):
   - P2: the exact membership was keyed by the RT alone, but two NLRIs may
     name one RT from different origin ASes; withdrawing either dropped the
     RT and withdrew the VPN routes the other still selected. The exact
@@ -1531,7 +1531,7 @@ cap. The two reviews agree on every overlapping item.
   router-id keeps the old one until the next commit, whatever it changes,
   respawns it and bounces its CE sessions.
 - Gates (branch `bgp-live-signature-knobs`; each compiles on `main` and
-  fails there, except the controls). Unit, `router_id_change_review_tests.rs`
+  fails there, except the controls). Unit, `bgp/tests/router_id_change_review.rs`
   (a child of `inst.rs`; router-id changes arrive as the config callback
   applies them and as `RibRx::RouterIdUpdate`, a reset is a session that
   left the state it was in, VRF tasks are real spawns at `CommitEnd`): `a_configured_router_id_change_bounces_every_session_that_sent_an_open`
@@ -1611,7 +1611,7 @@ cap. The two reviews agree on every overlapping item.
   build filters the new best: that withdraw skipped the new path's source,
   which held the previous best.
 - Gates (branch `bgp-group-engine-slot0`; each compiles on `main` and fails
-  there, except the control). Unit, `group_egress_review_tests.rs` (a child
+  there, except the control). Unit, `bgp/tests/group_egress_review.rs` (a child
   of `group_egress.rs`, driving the engine through its deltas with members
   that carry their own `PeerMap` index): `a_withdraw_reaches_the_member_in_slot_0`
   and its AddPath twin `an_addpath_withdraw_reaches_the_member_in_slot_0`,
@@ -1694,7 +1694,7 @@ cap. The two reviews agree on every overlapping item.
   not resolved yet, so a first-contact path reaches an AddPath neighbor
   before a plain one.
 - Gates (branch `bgp-addpath-nht`; each compiles on `main` and fails
-  there, except the control). Unit, `addpath_nht_review_tests.rs` (a
+  there, except the control). Unit, `bgp/tests/addpath_nht_review.rs` (a
   child of `inst.rs`; every flip goes through `Bgp::nht_handle_update`,
   the entry a RIB next-hop reply takes):
   `v4_next_hop_loss_withdraws_the_addpath_path_id_and_recovery_restores_it`
@@ -1785,7 +1785,7 @@ cap. The two reviews agree on every overlapping item.
   withdraw at N>1 (through the pool reduce) and, at N=1, an update the
   inbound policy now denies. It contradicts the knob's own contract
   ("Withdrawals are NEVER suppressed", zebra-bgp-suppress-fib-pending.yang).
-  Gates in `addpath_nht_review_tests.rs`:
+  Gates in `bgp/tests/addpath_nht_review.rs`:
   `v4_sharded_withdraw_under_suppress_fib_pending_reaches_addpath_neighbors_now`
   and `v4_inbound_deny_under_suppress_fib_pending_reaches_addpath_neighbors_now`
   (each confirms the hold is armed, then fails on `main`: the AddPath
@@ -1834,7 +1834,7 @@ cap. The two reviews agree on every overlapping item.
   re-dispatch the re-tagged rows through the import path and withdraw the
   RTC-filtered peers' stale rows.
 - Gates (branch `bgp-rt-import`; each compiles on `main` and fails
-  there, except the control). Unit, `vrf_rt_change_review_tests.rs` (a
+  there, except the control). Unit, `bgp/tests/vrf_rt_change_review.rs` (a
   child of `inst.rs`; RT changes go through `Bgp::process_rib_msg`, and
   each VRF task is a registered inbox the test reads):
   `vpnv4_import_rt_change_imports_and_withdraws_held_routes` and its
@@ -1938,7 +1938,7 @@ cap. The two reviews agree on every overlapping item.
   PET's soft-out re-evaluation (a dumped route an out-policy change now
   denies is never withdrawn either).
 - Gates (branch `bgp-pet-sync-adj-out`; each compiles on `main` and fails
-  there, except the control). Unit, `pet_sync_review_tests.rs` (a child of
+  there, except the control). Unit, `bgp/tests/pet_sync_review.rs` (a child of
   `inst.rs`; the peer's PET is a real spawn, read back through
   `DumpAdjOut`): `the_session_up_dump_records_its_routes_in_the_peer_egress_task`,
   `a_route_from_the_session_up_dump_is_withdrawn_through_the_peer_egress_task`,
@@ -2021,7 +2021,7 @@ cap. The two reviews agree on every overlapping item.
     is not stored), so replaying reflected policies to a late peer needs a
     received-policy store first.
 - Gates (branch `bgp-fs-srp-egress-gates`; each compiles on `main` and
-  fails there). Unit, `fs_srp_egress_review_tests.rs` (a child of
+  fails there). Unit, `bgp/tests/fs_srp_egress_review.rs` (a child of
   `inst.rs`; flow specs and policies arrive through `route_from_peer`, and
   what each neighbor is sent is parsed off its packet channel), each with
   an IPv4 and an IPv6 twin: Flowspec
@@ -2128,7 +2128,7 @@ cap. The two reviews agree on every overlapping item.
   or an `AddrAdd` that reaches BGP after the session came up.
 - Gates (branch `bgp-enhe-link-local-flush`; each compiles on `main` and
   fails there, except the controls). Unit,
-  `enhe_link_local_review_tests.rs` (a child of `inst.rs`; an unnumbered
+  `bgp/tests/enhe_link_local_review.rs` (a child of `inst.rs`; an unnumbered
   eBGP neighbor on interface 7 with RFC 8950 negotiated, in its update
   group; the flush job built and run in place; the address arrives as
   `RibRx::AddrAdd`):
@@ -2276,7 +2276,7 @@ cap. The two reviews agree on every overlapping item.
   dataplane too. IPv4 only: the pool serves plain IPv4 unicast, and the
   IPv6 session-up dump runs on main.
 - Gates (branch `bgp-fib-pending-sharded-dump`; each compiles on `main`).
-  Unit, `fib_pending_dump_review_tests.rs` (a child of `inst.rs`; a real
+  Unit, `bgp/tests/fib_pending_dump_review.rs` (a child of `inst.rs`; a real
   two-shard pool with a held and a free prefix in one shard's slice and in
   main's replica; the session-up dump as the transition to Established
   starts it, `route_sync` and then `broadcast_dump_v4`, run to completion:
