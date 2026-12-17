@@ -242,6 +242,14 @@ pub struct BgpShard {
     /// the inline (N=1) shard is ever set: pool workers have no label
     /// space (`pool.rs`) and cannot mint regardless.
     pub vpn_v4_transit: bool,
+    /// The instance tracks next hops: main registers every received
+    /// IPv4-unicast next hop with the RIB and stamps the row with its
+    /// state. Set for the global instance's shards (the inline one and
+    /// the pool workers); a VRF instance has no next-hop tracking. With
+    /// it, a row whose next hop inbound policy changed goes in pending,
+    /// and main is told to track that next hop
+    /// ([`ShardOut::TrackNexthopV4`](super::ShardOut::TrackNexthopV4)).
+    pub tracks_nexthops: bool,
     /// [`Self::vpn_v4_transit`] for VPNv6: gates the per-`(RD, prefix)`
     /// mint in `handle_update_v6` and the VPNv6 arm of
     /// `Bgp::reconcile_transit_labels` (review finding #8).

@@ -5025,7 +5025,9 @@ pub fn apply_soft_in_peer(bgp: &mut Bgp, peer_idx: usize) {
             flex_algo_routes: Some(&bgp.flex_algo_routes),
             flex_algo_srv6_routes: Some(&bgp.flex_algo_srv6_routes),
             vrf_import: None,
-            nexthop_cache: None,
+            // The replay tracks next hops as ingest does: a route the old
+            // policy denied, or a next hop the new one sets.
+            nexthop_cache: Some(&mut bgp.nexthop_cache),
             vrf_transport_v4: None,
             vrf_transport_v6: None,
             as_sets_withdraw: bgp.as_sets_withdraw,

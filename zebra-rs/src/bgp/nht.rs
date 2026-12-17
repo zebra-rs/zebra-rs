@@ -14,7 +14,7 @@
 //! a follow-up — registrations persist for the life of the process,
 //! bounded by the number of distinct next-hops seen.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use bgp_packet::{BgpAttr, BgpNexthop, EvpnPrefix, RouteDistinguisher};
@@ -133,6 +133,11 @@ pub struct NexthopCache {
     /// track/untrack helpers resolve it without threading the catalog
     /// through every `BgpTop`.
     mup_interwork: Vec<(ipnet::IpNet, u32)>,
+    /// Deps whose rows went into the Loc-RIB pending on a next hop the
+    /// cache had already resolved ([`Self::track_restated`]): the next
+    /// hop brings no RIB answer to re-evaluate them, so the event loop
+    /// does it ([`Self::take_restated`]).
+    restated: Vec<(IpAddr, NhtDep)>,
 }
 
 impl NexthopCache {
@@ -222,6 +227,32 @@ impl NexthopCache {
                 metric: e.metric,
             })
             .unwrap_or_default()
+    }
+
+    /// [`Self::track`] in the global table, for a row that went into the
+    /// Loc-RIB pending rather than with `nh`'s state: the next hop its
+    /// inbound policy set. When the cache already has a state for `nh`
+    /// other than pending, `dep` is queued for a re-evaluation with it;
+    /// a first sighting waits for the RIB's answer, as at ingest.
+    /// Returns `needs_register`.
+    pub fn track_restated(&mut self, nh: IpAddr, dep: NhtDep) -> bool {
+        let (needs_register, _) = self.track(0, nh, dep.clone());
+        if !needs_register && self.state(0, nh) != NexthopState::default() {
+            self.restated.push((nh, dep));
+        }
+        needs_register
+    }
+
+    /// The deps [`Self::track_restated`] queued, by next hop.
+    pub fn take_restated(&mut self) -> BTreeMap<IpAddr, Vec<NhtDep>> {
+        let mut by_nh: BTreeMap<IpAddr, Vec<NhtDep>> = BTreeMap::new();
+        for (nh, dep) in self.restated.drain(..) {
+            let deps = by_nh.entry(nh).or_default();
+            if !deps.contains(&dep) {
+                deps.push(dep);
+            }
+        }
+        by_nh
     }
 
     /// Drop `dep`'s interest in `nh` (a withdrawal). Returns `true` when
