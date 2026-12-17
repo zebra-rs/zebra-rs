@@ -26,6 +26,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
 use crate::config::{Args, ConfigOp};
+use crate::rib::monitor::Trace;
 
 /// Every `system tracing` leaf as an atomic toggle. `*_detail` mirror
 /// the optional `detail` refinement; `fib_kernel_dir` holds the
@@ -215,46 +216,120 @@ pub fn config_dispatch(path: &str, mut args: Args, op: ConfigOp) {
     }
 }
 
-// ---- readers: one per category with a live trace site --------------
+// ---- readers ---------------------------------------------------------
 
+/// `system tracing task`: per-VRF task spawn / despawn. Not a RIB or FIB
+/// category, so no monitor opens it.
 pub fn task() -> bool {
     STATE.on(&STATE.task)
 }
-pub fn rib_route() -> bool {
-    STATE.on(&STATE.rib_route)
+
+/// A RIB or FIB category with a live trace site: the gate of
+/// [`rib_trace!`](crate::rib_trace). Each is open when `system tracing`
+/// turns it on, or while a monitor traces it (`monitor rib …`,
+/// `monitor fib …`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    RibRoute,
+    RibNexthop,
+    RibInterface,
+    RibSrv6,
+    FibRoute,
+    FibNexthop,
+    FibSrv6,
+    FibLink,
+    FibVrf,
+    FibVxlan,
+    FibFdb,
+    FibMdb,
 }
-pub fn rib_nexthop() -> bool {
-    STATE.on(&STATE.rib_nexthop)
+
+impl Category {
+    /// The event's `proto` field: `rib` or `fib`.
+    pub const fn proto(self) -> &'static str {
+        use Category::*;
+        match self {
+            RibRoute | RibNexthop | RibInterface | RibSrv6 => "rib",
+            FibRoute | FibNexthop | FibSrv6 | FibLink | FibVrf | FibVxlan | FibFdb | FibMdb => {
+                "fib"
+            }
+        }
+    }
+
+    /// The event's `category` field: the configuration's leaf, with the
+    /// `fib l2` ones named alone (`vxlan`, `fdb`, `mdb`).
+    pub const fn name(self) -> &'static str {
+        use Category::*;
+        match self {
+            RibRoute | FibRoute => "route",
+            RibNexthop | FibNexthop => "nexthop",
+            RibInterface => "interface",
+            RibSrv6 | FibSrv6 => "srv6",
+            FibLink => "link",
+            FibVrf => "vrf",
+            FibVxlan => "vxlan",
+            FibFdb => "fdb",
+            FibMdb => "mdb",
+        }
+    }
+
+    fn flag(self) -> &'static AtomicBool {
+        use Category::*;
+        match self {
+            RibRoute => &STATE.rib_route,
+            RibNexthop => &STATE.rib_nexthop,
+            RibInterface => &STATE.rib_interface,
+            RibSrv6 => &STATE.rib_srv6,
+            FibRoute => &STATE.fib_route,
+            FibNexthop => &STATE.fib_nexthop,
+            FibSrv6 => &STATE.fib_srv6,
+            FibLink => &STATE.fib_link,
+            FibVrf => &STATE.fib_vrf,
+            FibVxlan => &STATE.fib_l2_vxlan,
+            FibFdb => &STATE.fib_l2_fdb,
+            FibMdb => &STATE.fib_l2_mdb,
+        }
+    }
+
+    /// Where a line of this category goes: the log when `system
+    /// tracing` turns it on, else the monitors when one opened it. One
+    /// atomic load more than before while no monitor traces.
+    pub fn trace(self) -> Trace {
+        Trace::of(STATE.on(self.flag()), || {
+            crate::rib::monitor::traced(&crate::rib::monitor::Gate {
+                proto: self.proto(),
+                category: self.name(),
+                peer: None,
+                packet: None,
+                direction: None,
+            })
+        })
+    }
 }
-pub fn rib_interface() -> bool {
-    STATE.on(&STATE.rib_interface)
-}
-pub fn rib_srv6() -> bool {
-    STATE.on(&STATE.rib_srv6)
-}
-pub fn fib_route() -> bool {
-    STATE.on(&STATE.fib_route)
-}
-pub fn fib_nexthop() -> bool {
-    STATE.on(&STATE.fib_nexthop)
-}
-pub fn fib_srv6() -> bool {
-    STATE.on(&STATE.fib_srv6)
-}
-pub fn fib_link() -> bool {
-    STATE.on(&STATE.fib_link)
-}
-pub fn fib_vrf() -> bool {
-    STATE.on(&STATE.fib_vrf)
-}
-pub fn fib_l2_vxlan() -> bool {
-    STATE.on(&STATE.fib_l2_vxlan)
-}
-pub fn fib_l2_fdb() -> bool {
-    STATE.on(&STATE.fib_l2_fdb)
-}
-pub fn fib_l2_mdb() -> bool {
-    STATE.on(&STATE.fib_l2_mdb)
+
+/// A RIB or FIB trace line, at `info`, stamped `proto` and `category`:
+/// `rib_trace!(FibRoute, "NewRoute error: {prefix} {e}")`. It goes to
+/// the log when `system tracing` traces the category, else to the
+/// monitors that opened it, never to both.
+#[macro_export]
+macro_rules! rib_trace {
+    ($category:ident, $($arg:tt)*) => {{
+        let __c = $crate::rib::tracing::Category::$category;
+        match __c.trace() {
+            $crate::rib::monitor::Trace::Log => tracing::info!(
+                proto = __c.proto(),
+                category = __c.name(),
+                $($arg)*
+            ),
+            $crate::rib::monitor::Trace::Monitor => tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = __c.proto(),
+                category = __c.name(),
+                $($arg)*
+            ),
+            $crate::rib::monitor::Trace::Off => {}
+        }
+    }};
 }
 
 #[cfg(test)]

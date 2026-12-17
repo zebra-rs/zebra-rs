@@ -11,7 +11,6 @@ use crate::rib::{Link, LinkFlagsExt, Nexthop};
 use super::entry::RibEntry;
 use super::inst::{IlmEntry, IlmType, RT_TABLE_MAIN, Rib};
 use super::nexthop::NexthopUni;
-use super::tracing::{rib_interface, rib_nexthop, rib_route};
 use super::{
     Group, GroupTrait, NexthopList, NexthopMap, NexthopMember, NexthopMulti, NexthopProtect,
     ProtectActive, RibEntries, RibType,
@@ -450,13 +449,12 @@ impl Rib {
     async fn addr_reinstall(&self, ifindex: u32, link_name: &str, addr: &IpNet) {
         match addr {
             IpNet::V4(net) => {
-                if rib_interface() {
-                    tracing::info!(
-                        "addr_reinstall: {} re-installing IPv4 {} to kernel",
-                        link_name,
-                        net
-                    );
-                }
+                crate::rib_trace!(
+                    RibInterface,
+                    "addr_reinstall: {} re-installing IPv4 {} to kernel",
+                    link_name,
+                    net
+                );
                 if let Err(e) = self.fib_handle.addr_add_ipv4(ifindex, net).await {
                     tracing::warn!(
                         "addr_reinstall: {} failed to re-install IPv4 {}: {}",
@@ -467,13 +465,12 @@ impl Rib {
                 }
             }
             IpNet::V6(net) => {
-                if rib_interface() {
-                    tracing::info!(
-                        "addr_reinstall: {} re-installing IPv6 {} to kernel",
-                        link_name,
-                        net
-                    );
-                }
+                crate::rib_trace!(
+                    RibInterface,
+                    "addr_reinstall: {} re-installing IPv6 {} to kernel",
+                    link_name,
+                    net
+                );
                 if let Err(e) = self.fib_handle.addr_add_ipv6(ifindex, net).await {
                     tracing::warn!(
                         "addr_reinstall: {} failed to re-install IPv6 {}: {}",
@@ -568,15 +565,14 @@ impl Rib {
                 true
             }
             RecoveryDecision::Recover => {
-                if rib_interface() {
-                    tracing::info!(
-                        "addr_recover: {} {} kernel-deleted, still in config — \
+                crate::rib_trace!(
+                    RibInterface,
+                    "addr_recover: {} {} kernel-deleted, still in config — \
                          re-installing (history len now {})",
-                        link_name,
-                        prefix,
-                        state.history.len(),
-                    );
-                }
+                    link_name,
+                    prefix,
+                    state.history.len(),
+                );
                 // Drop the &mut self borrow held by `state` before
                 // calling the FibHandle.
                 let _ = state;
@@ -789,25 +785,23 @@ impl Rib {
         // calls `&mut self` helpers, so we can't keep an immutable borrow
         // of `self.links` alive across them.
         let Some(link) = self.links.get(&ifindex).cloned() else {
-            if rib_interface() {
-                tracing::info!(
-                    "link_up: ifindex {} not found in link table; skipping connected route recovery",
-                    ifindex
-                );
-            }
+            crate::rib_trace!(
+                RibInterface,
+                "link_up: ifindex {} not found in link table; skipping connected route recovery",
+                ifindex
+            );
             return;
         };
         let link_name = link.name.clone();
 
-        if rib_interface() {
-            tracing::info!(
-                "link_up: {} (ifindex {}) recovering {} IPv4 + {} IPv6 connected addresses",
-                link_name,
-                ifindex,
-                link.addr4.len(),
-                link.addr6.len()
-            );
-        }
+        crate::rib_trace!(
+            RibInterface,
+            "link_up: {} (ifindex {}) recovering {} IPv4 + {} IPv6 connected addresses",
+            link_name,
+            ifindex,
+            link.addr4.len(),
+            link.addr6.len()
+        );
 
         // Notify protocol daemons.
         self.api_link_up(ifindex);
@@ -823,13 +817,12 @@ impl Rib {
             .chain(link.addr6.iter())
             .filter(|a| a.has_connected_route())
         {
-            if rib_interface() {
-                tracing::info!(
-                    "link_up: {} re-adding connected prefix {}",
-                    link_name,
-                    addr.addr
-                );
-            }
+            crate::rib_trace!(
+                RibInterface,
+                "link_up: {} re-adding connected prefix {}",
+                link_name,
+                addr.addr
+            );
             self.connected_route_add(ifindex, addr.addr).await;
         }
 
@@ -1399,16 +1392,15 @@ impl Rib {
     }
 
     pub async fn ipv6_route_add(&mut self, prefix: &Ipv6Net, mut entry: RibEntry, table_id: u32) {
-        if rib_route() {
-            tracing::info!(
-                "[ipv6_route_add] prefix={} rtype={:?} is_protocol={} is_connected={} valid_in={}",
-                prefix,
-                entry.rtype,
-                entry.is_protocol(),
-                entry.is_connected(),
-                entry.is_valid(),
-            );
-        }
+        crate::rib_trace!(
+            RibRoute,
+            "[ipv6_route_add] prefix={} rtype={:?} is_protocol={} is_connected={} valid_in={}",
+            prefix,
+            entry.rtype,
+            entry.is_protocol(),
+            entry.is_connected(),
+            entry.is_valid(),
+        );
 
         // Static seg6local routes (action End.DT6 / End.DT4 / End / uN
         // configured on a prefix) arrive without an ifindex — the
@@ -1439,13 +1431,12 @@ impl Rib {
             let replace = rib_replace_v6(&mut self.table_v6, prefix, entry.rtype);
             attach_nexthops(&mut entry, &self.nht);
             rib_resolve_nexthop_v6(&mut entry, &self.table_v6, &mut self.nmap, table_id);
-            if rib_route() {
-                println!(
-                    "[ipv6_route_add] after resolve: entry.valid={} nexthop={:?}",
-                    entry.is_valid(),
-                    entry.nexthop
-                );
-            }
+            crate::rib_trace!(
+                RibRoute,
+                "[ipv6_route_add] after resolve: entry.valid={} nexthop={:?}",
+                entry.is_valid(),
+                entry.nexthop
+            );
             rib_add_v6(&mut self.table_v6, prefix, entry);
             self.rib_selection_v6(prefix, replace, table_id).await;
         } else {
@@ -3229,17 +3220,27 @@ async fn ipv6_entry_selection(
     fib: &FibHandle,
     table_id: u32,
 ) -> bool {
-    if rib_route() {
-        println!(
+    // One gate for the lines of every entry: no walk while it is shut.
+    if crate::rib::tracing::Category::RibRoute.trace() != crate::rib::monitor::Trace::Off {
+        crate::rib_trace!(
+            RibRoute,
             "[ipv6_entry_selection] prefix={} entries={} replace={}",
             prefix,
             entries.len(),
             !replace.is_empty(),
         );
         for (i, e) in entries.iter().enumerate() {
-            println!(
-                "  entry[{}] rtype={:?} valid={} selected={} fib={} distance={} metric={}",
-                i, e.rtype, e.valid, e.selected, e.fib, e.distance, e.metric
+            crate::rib_trace!(
+                RibRoute,
+                "[ipv6_entry_selection] prefix={} entry[{}] rtype={:?} valid={} selected={} fib={} distance={} metric={}",
+                prefix,
+                i,
+                e.rtype,
+                e.valid,
+                e.selected,
+                e.fib,
+                e.distance,
+                e.metric
             );
         }
     }
@@ -3286,9 +3287,12 @@ async fn ipv6_entry_selection(
         return false;
     }
 
-    if rib_route() {
-        println!("[ipv6_entry_selection] prev={:?} next={:?}", prev, next);
-    }
+    crate::rib_trace!(
+        RibRoute,
+        "[ipv6_entry_selection] prev={:?} next={:?}",
+        prev,
+        next
+    );
 
     if prev == next {
         // No selection change — re-add a selected route the kernel
@@ -3682,37 +3686,36 @@ fn fetch_nexthop_uni_v6(
     table: &PrefixMap<Ipv6Net, RibEntries>,
     table_id: u32,
 ) -> bool {
-    if rib_nexthop() {
-        println!(
-            "[resolve_nexthop_uni_v6] addr={} gid_before={}",
-            uni.addr, uni.gid
-        );
-    }
+    crate::rib_trace!(
+        RibNexthop,
+        "[resolve_nexthop_uni_v6] addr={} gid_before={}",
+        uni.addr,
+        uni.gid
+    );
     let Some(Group::Uni(group)) = nmap.fetch(uni, table_id) else {
-        if rib_nexthop() {
-            println!("[resolve_nexthop_uni_v6] nmap.fetch returned None");
-        }
+        crate::rib_trace!(
+            RibNexthop,
+            "[resolve_nexthop_uni_v6] nmap.fetch returned None"
+        );
         uni.valid = false;
         return false;
     };
-    if rib_nexthop() {
-        println!(
-            "[resolve_nexthop_uni_v6] fetched group gid={} refcnt={} valid={} ifindex={:?}",
-            group.gid(),
-            group.refcnt(),
+    crate::rib_trace!(
+        RibNexthop,
+        "[resolve_nexthop_uni_v6] fetched group gid={} refcnt={} valid={} ifindex={:?}",
+        group.gid(),
+        group.refcnt(),
+        group.is_valid(),
+        group.ifindex(),
+    );
+    if group.refcnt() == 0 {
+        group.resolve_v6(table);
+        crate::rib_trace!(
+            RibNexthop,
+            "[resolve_nexthop_uni_v6] after resolve_v6 valid={} ifindex={:?}",
             group.is_valid(),
             group.ifindex(),
         );
-    }
-    if group.refcnt() == 0 {
-        group.resolve_v6(table);
-        if rib_nexthop() {
-            println!(
-                "[resolve_nexthop_uni_v6] after resolve_v6 valid={} ifindex={:?}",
-                group.is_valid(),
-                group.ifindex(),
-            );
-        }
     }
     group.refcnt_inc();
 
@@ -3726,14 +3729,13 @@ fn fetch_nexthop_uni_v6(
     // Kept on the nexthop too, as in `resolve_nexthop_uni`.
     let valid = group.is_valid();
     uni.valid = valid;
-    if rib_nexthop() {
-        println!(
-            "[resolve_nexthop_uni_v6] returning uni.gid={} uni.ifindex={:?} valid={}",
-            uni.gid,
-            uni.ifindex(),
-            valid
-        );
-    }
+    crate::rib_trace!(
+        RibNexthop,
+        "[resolve_nexthop_uni_v6] returning uni.gid={} uni.ifindex={:?} valid={}",
+        uni.gid,
+        uni.ifindex(),
+        valid
+    );
     valid
 }
 
@@ -3744,21 +3746,22 @@ pub async fn ipv6_nexthop_sync(
     links: &BTreeMap<u32, Link>,
     fib: &FibHandle,
 ) {
-    if rib_nexthop() {
-        println!("[ipv6_nexthop_sync] start; v6 table size={}", table.len());
-    }
+    crate::rib_trace!(
+        RibNexthop,
+        "[ipv6_nexthop_sync] start; v6 table size={}",
+        table.len()
+    );
     for nhop in nmap.iter_mut() {
         if let Group::Uni(uni) = nhop {
-            if rib_nexthop() {
-                println!(
-                    "[ipv6_nexthop_sync] visiting uni gid={} addr={} ifindex={:?} valid={} installed={}",
-                    uni.gid(),
-                    uni.addr,
-                    uni.ifindex(),
-                    uni.is_valid(),
-                    uni.is_installed(),
-                );
-            }
+            crate::rib_trace!(
+                RibNexthop,
+                "[ipv6_nexthop_sync] visiting uni gid={} addr={} ifindex={:?} valid={} installed={}",
+                uni.gid(),
+                uni.addr,
+                uni.ifindex(),
+                uni.is_valid(),
+                uni.is_installed(),
+            );
             // Origin wins — skip the table walk entirely when the
             // caller pinned the egress link, but only if that link
             // is still up. When it isn't, the kernel removed the
@@ -3794,12 +3797,11 @@ pub async fn ipv6_nexthop_sync(
                 Some(rt) => rib_resolve_v6(rt, ipv6_addr, &ResolveOpt::default()).is_valid(),
                 None => 0,
             };
-            if rib_nexthop() {
-                println!(
-                    "[ipv6_nexthop_sync] resolved ifindex={} (0 means unresolved)",
-                    ifindex
-                );
-            }
+            crate::rib_trace!(
+                RibNexthop,
+                "[ipv6_nexthop_sync] resolved ifindex={} (0 means unresolved)",
+                ifindex
+            );
             if ifindex == 0 {
                 uni.ifindex_resolved = None;
                 uni.set_valid(false);
@@ -3818,9 +3820,7 @@ pub async fn ipv6_nexthop_sync(
     }
     protect_groups_sync(nmap, fib).await;
 
-    if rib_nexthop() {
-        println!("[ipv6_nexthop_sync] done");
-    }
+    crate::rib_trace!(RibNexthop, "[ipv6_nexthop_sync] done");
 }
 
 /// Remove kernel nexthop objects for recursive `Uni` groups that went

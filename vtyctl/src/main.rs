@@ -169,8 +169,10 @@ enum Commands {
                     config change (kept out of the log): --proto bgp with --category fsm, \
                     packet, adj-in or adj-out, --proto ospf or ospfv3 with --category \
                     fsm, packet or event, or --proto isis with --category fsm, packet, \
-                    event, database or bfd (none: every one); --packet and --direction \
-                    narrow it, and --peer for bgp"
+                    event, database or bfd, or --proto rib or fib with a category of \
+                    `system tracing rib` / `fib` (`fdb`, `mdb`, `vxlan` for `fib l2 …`) \
+                    (none: every one); --packet and --direction narrow it, and --peer \
+                    for bgp"
         )]
         trace: bool,
     },

@@ -46,9 +46,10 @@ struct Traced {
 const OSPF_CATEGORIES: &[&str] = &["fsm", "packet", "event"];
 const OSPF_PACKETS: &[&str] = &["hello", "dd", "ls-req", "ls-update", "ls-ack"];
 
-/// BGP: the categories traced per neighbor. OSPF v2 and v3, IS-IS:
-/// every one, as the events name it in their `category` field.
-const TRACED: [Traced; 4] = [
+/// BGP: the categories traced per neighbor. OSPF v2 and v3, IS-IS, the
+/// RIB and the FIB: every one, as the events name it in their `category`
+/// field.
+const TRACED: [Traced; 6] = [
     Traced {
         proto: "bgp",
         categories: &["fsm", "packet", "adj-in", "adj-out"],
@@ -77,6 +78,20 @@ const TRACED: [Traced; 4] = [
         proto: "isis",
         categories: &["fsm", "packet", "event", "database", "bfd"],
         packets: &["hello", "lsp", "csnp", "psnp"],
+        peer: false,
+    },
+    Traced {
+        proto: "rib",
+        categories: &["route", "nexthop", "interface", "srv6"],
+        packets: &[],
+        peer: false,
+    },
+    Traced {
+        proto: "fib",
+        categories: &[
+            "route", "nexthop", "srv6", "link", "vrf", "vxlan", "fdb", "mdb",
+        ],
+        packets: &[],
         peer: false,
     },
 ];
@@ -367,6 +382,31 @@ mod tests {
         }
     }
 
+    /// `monitor rib …` and `monitor fib …`: every category.
+    #[test]
+    fn a_trace_request_names_a_rib_or_fib_gate() {
+        for (proto, categories) in [
+            ("rib", &["", "route", "nexthop", "interface", "srv6"][..]),
+            (
+                "fib",
+                &[
+                    "", "route", "nexthop", "srv6", "link", "vrf", "vxlan", "fdb", "mdb",
+                ][..],
+            ),
+        ] {
+            for category in categories {
+                let request = MonitorRequest {
+                    proto: proto.into(),
+                    category: category.to_string(),
+                    trace: true,
+                    ..Default::default()
+                };
+                let s = spec(&request).unwrap_or_else(|e| panic!("{request:?}: {e}"));
+                assert!(s.trace);
+            }
+        }
+    }
+
     /// `monitor bgp neighbor A`: every category traced per neighbor.
     #[test]
     fn a_trace_request_without_a_category_is_every_one() {
@@ -457,6 +497,28 @@ mod tests {
                 proto: "isis".into(),
                 category: "packet".into(),
                 packet: "ls-update".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // `interface` is a RIB category, not a FIB one.
+            MonitorRequest {
+                proto: "fib".into(),
+                category: "interface".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // `l2 fdb` is the configuration's path, `fdb` the events'.
+            MonitorRequest {
+                proto: "fib".into(),
+                category: "l2-fdb".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // The RIB has no packets.
+            MonitorRequest {
+                proto: "rib".into(),
+                category: "route".into(),
+                packet: "hello".into(),
                 trace: true,
                 ..Default::default()
             },

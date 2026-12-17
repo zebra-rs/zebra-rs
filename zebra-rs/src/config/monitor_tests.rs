@@ -215,3 +215,36 @@ fn monitor_isis_paths() {
         ExecCode::Nomatch
     );
 }
+
+/// `monitor rib …` and `monitor fib …`: one category each.
+#[test]
+fn monitor_rib_and_fib_paths() {
+    let cm = manager();
+    for (proto, categories) in [
+        ("rib", &["route", "nexthop", "interface", "srv6"][..]),
+        (
+            "fib",
+            &[
+                "route", "nexthop", "srv6", "link", "vrf", "vxlan", "fdb", "mdb",
+            ][..],
+        ),
+    ] {
+        for category in categories {
+            let line = format!("monitor {proto} {category}");
+            assert_eq!(
+                exec(&cm, "exec", &line),
+                (
+                    ExecCode::Monitor,
+                    pairs(&[("monitor", ""), (proto, ""), (category, "")])
+                ),
+                "`{line}`"
+            );
+        }
+        let line = format!("monitor {proto}");
+        assert_eq!(exec(&cm, "exec", &line).0, ExecCode::Incomplete, "`{line}`");
+    }
+    assert_eq!(
+        exec(&cm, "exec", "monitor fib interface").0,
+        ExecCode::Nomatch
+    );
+}

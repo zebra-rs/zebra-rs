@@ -585,6 +585,32 @@ pub fn traced(gate: &Gate<'_>) -> bool {
     TABLE.traced(gate)
 }
 
+/// Where a line a trace gate lets through goes: to the log, as the
+/// configuration traces it, or only to the monitors, because one of them
+/// opened the gate ([`traced`]). A site that asks once and logs later,
+/// or that logs through a macro taking it, reads this rather than two
+/// booleans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trace {
+    Off,
+    Log,
+    Monitor,
+}
+
+impl Trace {
+    /// `Log` when the configuration traces the line, else `Monitor` when
+    /// a monitor opened its gate (asked only then), else `Off`.
+    pub fn of(configured: bool, monitored: impl FnOnce() -> bool) -> Self {
+        if configured {
+            Trace::Log
+        } else if monitored() {
+            Trace::Monitor
+        } else {
+            Trace::Off
+        }
+    }
+}
+
 /// The target of an event made only because a monitor opened its gate:
 /// the log layer's filter leaves it out (`logging.rs`).
 pub const MONITOR_TARGET: &str = "zebra_monitor";
