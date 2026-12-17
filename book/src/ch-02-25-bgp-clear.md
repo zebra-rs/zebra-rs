@@ -54,12 +54,14 @@ clear bgp ipv4 192.168.0.2 soft out      # outbound only
 
 Soft clears re-run policy without touching the TCP session:
 
-- **`soft in`** replays the peer's stored Adj-RIB-In through the
-  current inbound policy. zebra-rs always stores received routes
-  pre-policy (soft-reconfiguration inbound is effectively always on),
-  so no Route Refresh round-trip is needed: routes the new policy
-  denies are withdrawn from the Loc-RIB, routes it now permits are
-  (re-)installed.
+- **`soft in`** asks the neighbor to send its routes again (an RFC 2918
+  Route Refresh) and runs them through the current inbound policy as
+  they arrive: routes the new policy denies are withdrawn from the
+  Loc-RIB, routes it now permits are (re-)installed. A neighbor that did
+  not advertise the Route Refresh capability is left alone; its routes
+  meet the new policy when it next sends them. (A per-VRF instance
+  instead replays the routes it keeps from the neighbor, pre-policy,
+  when the neighbor's policy changes.)
 - **`soft out`** re-runs the egress transform and outbound policy over
   the Loc-RIB and re-advertises toward the peer, withdrawing anything
   the peer previously received that the current policy no longer

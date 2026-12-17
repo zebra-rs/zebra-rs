@@ -162,6 +162,13 @@ policy NH-EXPLICIT {
 }
 ```
 
+In an inbound policy, the address set is the next hop BGP's best-path
+selection reads: next-hop tracking follows it, not the one the neighbor
+sent, so the path is installed, advertised and compared on the IGP cost
+by whether and how far the RIB reaches the address set. The path waits
+until the RIB has answered for that address, as it does for any next
+hop it sees for the first time.
+
 ### `self` — local router
 
 `set next-hop self` resolves at apply time to the local
