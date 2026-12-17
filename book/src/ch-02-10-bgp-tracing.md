@@ -14,7 +14,7 @@ consult a config struct — but with the BGP-specific category set.
 
 Every traced line is stamped `proto="bgp"` and `category="<name>"`, so the
 filtering recipes in [Protocol-Specific Logging](ch-03-03-protocol-logging.md)
-apply directly (e.g. `jq 'select(.proto=="bgp" and .category=="vpn")'`).
+apply directly (e.g. `jq 'select(.fields.proto=="bgp" and .fields.category=="vpn")'`).
 
 ## Two scopes, one option set
 

@@ -346,11 +346,6 @@ kept, is the implementer's choice and has not been confirmed.
 
 **Found, not fixed:**
 
-- The book's `jq` recipes read `.proto` and `.message` at the top level
-  (`ch-02-10-bgp-tracing.md` line 17, `ch-03-03-protocol-logging.md`
-  "Using jq", `ch-03-05-logging-troubleshooting.md`), but
-  `--log-format json` puts them under `.fields`: as written they match
-  nothing.
 - `ch-03-06-rib-fib-tracing.md`: the FIB table has no `link` row, and
   the "Instrumented vs reserved" note leaves `fib link` and `fib vrf`
   out of the instrumented list, though both have trace sites (and a

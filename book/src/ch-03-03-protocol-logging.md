@@ -12,6 +12,16 @@ All protocol-specific logs include a `proto` field that identifies the source pr
 | BGP | `proto="bgp"` | BGP sessions, route updates |
 | OSPF | `proto="ospf"` | OSPF neighbors, LSA processing |
 
+In a JSON log (`--log-format json`, see [Log Formats](ch-03-02-log-formats.md))
+the message and these fields are under `fields`; `timestamp` and `level`
+are at the top level of the line:
+
+```json
+{"timestamp":"2026-12-17T05:28:43.064637Z","level":"INFO","fields":{"message":"FSM transition","proto":"bgp","category":"fsm","peer":"192.0.2.99","from":"Idle","to":"Active"},"filename":"zebra-rs/src/bgp/inst.rs","line_number":2942}
+```
+
+The examples below show the `fields` object only.
+
 ## ISIS Logging
 
 ISIS module uses custom macros that automatically include the protocol field:
@@ -131,16 +141,16 @@ OSPF-related logs include protocol identification:
 grep '"proto":"isis"' /var/log/zebra-rs.log
 
 # Show only BGP errors
-grep '"proto":"bgp"' /var/log/zebra-rs.log | grep '"level":"error"'
+grep '"proto":"bgp"' /var/log/zebra-rs.log | grep '"level":"ERROR"'
 ```
 
 ### Using jq
 ```bash
 # Extract ISIS messages
-jq 'select(.proto == "isis") | .message' /var/log/zebra-rs.log
+jq 'select(.fields.proto == "isis") | .fields.message' /var/log/zebra-rs.log
 
 # Get BGP session events
-jq 'select(.proto == "bgp" and (.message | contains("session")))' /var/log/zebra-rs.log
+jq 'select(.fields.proto == "bgp" and (.fields.message | contains("session")))' /var/log/zebra-rs.log
 ```
 
 ### Using Elasticsearch
@@ -187,10 +197,10 @@ To troubleshoot ISIS adjacency issues:
 RUST_LOG=zebra_rs::isis=debug zebra-rs --log-format=json
 
 # 2. Filter for adjacency-related messages
-jq 'select(.proto == "isis" and (.message | contains("NFSM") or contains("Hello")))' 
+jq 'select(.fields.proto == "isis" and (.fields.message | contains("NFSM") or contains("Hello")))'
 
 # 3. Look for specific interface
-jq 'select(.proto == "isis" and (.message | contains("eth0")))'
+jq 'select(.fields.proto == "isis" and (.fields.message | contains("eth0")))'
 ```
 
 ## Example: Multi-Protocol Monitoring
@@ -199,7 +209,7 @@ Create a dashboard showing protocol health:
 
 ```bash
 # Count messages by protocol and level
-jq -r '[.proto, .level] | @tsv' /var/log/zebra-rs.log | \
+jq -r '[.fields.proto, .level] | @tsv' /var/log/zebra-rs.log | \
   sort | uniq -c | sort -rn
 
 # Result:
