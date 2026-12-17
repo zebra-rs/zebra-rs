@@ -1977,6 +1977,50 @@ module exec {
     }
   }
 
+  // What `monitor isis …` traces: the categories the events name in
+  // their `category` field (`router isis tracing` has `fsm nfsm`,
+  // `lsp-originate` / `lsp-purge` for `event` and `lsdb` for
+  // `database`), at both levels. The gate is open for as long as the
+  // monitor runs, with no change to the configuration.
+  grouping monitor-isis-traces {
+    leaf fsm {
+      ext:help "Adjacency state changes and DIS election";
+      type empty;
+    }
+    leaf event {
+      ext:help "LSP origination and purges";
+      type empty;
+    }
+    leaf database {
+      ext:help "What the link-state database installs";
+      type empty;
+    }
+    leaf bfd {
+      ext:help "BFD sessions of adjacencies (RFC 5882)";
+      type empty;
+    }
+    leaf packet {
+      ext:help "IS-IS PDUs of a type, sent and received";
+      type enumeration {
+        enum all {
+          description "Every PDU type";
+        }
+        enum hello {
+          description "Hello (IIH)";
+        }
+        enum lsp {
+          description "Link State PDU";
+        }
+        enum csnp {
+          description "Complete Sequence Numbers PDU";
+        }
+        enum psnp {
+          description "Partial Sequence Numbers PDU";
+        }
+      }
+    }
+  }
+
   // `monitor log …`: the daemon's log events as they happen, until
   // Ctrl-C. Answered with ExecCode MONITOR; the vty then runs the helper
   // on the terminal, unpaged, on the Monitor RPC (rib/monitor.rs).
@@ -2043,6 +2087,10 @@ module exec {
     container ospfv3 {
       ext:help "OSPFv3 events, traced for as long as the monitor runs";
       uses monitor-ospf-traces;
+    }
+    container isis {
+      ext:help "IS-IS events, traced for as long as the monitor runs";
+      uses monitor-isis-traces;
     }
   }
   container renew {

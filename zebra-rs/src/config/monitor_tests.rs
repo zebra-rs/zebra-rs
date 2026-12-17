@@ -185,3 +185,33 @@ fn monitor_ospf_paths() {
         assert_eq!(exec(&cm, "exec", &line).0, ExecCode::Nomatch, "`{line}`");
     }
 }
+
+/// `monitor isis …`: as `monitor ospf …`, with the IS-IS categories and
+/// PDU types.
+#[test]
+fn monitor_isis_paths() {
+    let cm = manager();
+    let head = [("monitor", ""), ("isis", "")];
+    for (option, tail) in [
+        ("fsm", vec![("fsm", "")]),
+        ("event", vec![("event", "")]),
+        ("database", vec![("database", "")]),
+        ("bfd", vec![("bfd", "")]),
+        ("packet all", vec![("packet", ""), ("all", "packet")]),
+        ("packet psnp", vec![("packet", ""), ("psnp", "packet")]),
+    ] {
+        let line = format!("monitor isis {option}");
+        let mut want = head.to_vec();
+        want.extend(tail);
+        assert_eq!(
+            exec(&cm, "exec", &line),
+            (ExecCode::Monitor, pairs(&want)),
+            "`{line}`"
+        );
+    }
+    assert_eq!(exec(&cm, "exec", "monitor isis").0, ExecCode::Incomplete);
+    assert_eq!(
+        exec(&cm, "exec", "monitor isis packet ls-update").0,
+        ExecCode::Nomatch
+    );
+}

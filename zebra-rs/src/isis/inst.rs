@@ -7,6 +7,7 @@ use isis_packet::*;
 use prefix_trie::PrefixMap;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+use crate::isis_bfd_trace;
 use crate::isis_event_trace;
 use crate::rib::{
     Block, Locator, LocatorBehavior, RibSrRx, Sid, SidAllocationType, SidBehavior, SidContext,
@@ -2406,9 +2407,12 @@ impl Isis {
 
     fn process_bfd_subscribe(&self, key: crate::bfd::session::SessionKey) {
         let Some(tx) = self.bfd_client_tx.as_ref() else {
-            if self.tracing.should_trace_bfd() {
-                tracing::debug!(?key, "isis: bfd not configured; skipping subscribe");
-            }
+            isis_bfd_trace!(
+                self.tracing.bfd_trace(),
+                info,
+                ?key,
+                "isis: bfd not configured; skipping subscribe"
+            );
             return;
         };
         // Resolve the interface's effective offload config (per-interface
@@ -3294,15 +3298,15 @@ impl Isis {
     /// transition and are ignored.
     pub fn process_bfd_event(&mut self, event: crate::bfd::inst::BfdEvent) {
         let crate::bfd::inst::BfdEvent::StateChange { key, change } = event;
-        if self.tracing.should_trace_bfd() {
-            tracing::info!(
-                ?key,
-                from = %change.from,
-                to = %change.to,
-                diag = %change.diag,
-                "isis: bfd session state change",
-            );
-        }
+        isis_bfd_trace!(
+            self.tracing.bfd_trace(),
+            info,
+            ?key,
+            from = %change.from,
+            to = %change.to,
+            diag = %change.diag,
+            "isis: bfd session state change",
+        );
 
         if change.from == change.to {
             return;
@@ -3335,20 +3339,26 @@ impl Isis {
         change: &crate::bfd::session::StateChange,
     ) {
         let ifindex = key.ifindex;
-        let trace_bfd = self.tracing.should_trace_bfd();
+        let trace_bfd = self.tracing.bfd_trace();
         if let Some(link) = self.links.get(&ifindex)
             && !link.config.bfd.resolve(&self.config.bfd).enable
         {
-            if trace_bfd {
-                tracing::debug!(?key, "isis: bfd-down where bfd is not enabled; ignoring");
-            }
+            isis_bfd_trace!(
+                trace_bfd,
+                info,
+                ?key,
+                "isis: bfd-down where bfd is not enabled; ignoring"
+            );
             return;
         }
         let failed = self.bfd_resolve_neighbors(key);
         if failed.is_empty() {
-            if trace_bfd {
-                tracing::debug!(?key, "isis: bfd-down for unknown neighbor; ignoring");
-            }
+            isis_bfd_trace!(
+                trace_bfd,
+                info,
+                ?key,
+                "isis: bfd-down for unknown neighbor; ignoring"
+            );
             return;
         }
         // What the neighbour asked to be held for, read before the teardown
@@ -3377,15 +3387,15 @@ impl Isis {
             return;
         };
         for (level, sys_id) in failed {
-            if trace_bfd {
-                tracing::warn!(
-                    peer = %key.remote,
-                    ifindex,
-                    ?level,
-                    diag = %change.diag,
-                    "isis: tearing down adjacency on bfd-down (RFC 5882 §5)",
-                );
-            }
+            isis_bfd_trace!(
+                trace_bfd,
+                warn,
+                peer = %key.remote,
+                ifindex,
+                ?level,
+                diag = %change.diag,
+                "isis: tearing down adjacency on bfd-down (RFC 5882 §5)",
+            );
             // Tear the adjacency but keep the BFD session probing. This clears
             // any prior hold-down pin, here and in the reverse map, so set
             // the pin afterwards.
@@ -3430,7 +3440,7 @@ impl Isis {
     /// neither is left: heard from at one level, it is still there, and
     /// the session with it.
     fn process_bfd_held_expire(&mut self, key: &crate::bfd::session::SessionKey) {
-        let trace_bfd = self.tracing.should_trace_bfd();
+        let trace_bfd = self.tracing.bfd_trace();
         let Some(link) = self.links.get_mut(&key.ifindex) else {
             return;
         };
@@ -3459,13 +3469,13 @@ impl Isis {
         if link.state.bfd_session_in_use(key.ifindex, key) {
             return;
         }
-        if trace_bfd {
-            tracing::info!(
-                peer = %key.remote,
-                ifindex = key.ifindex,
-                "isis: the neighbour held down on bfd-down is gone; releasing its session",
-            );
-        }
+        isis_bfd_trace!(
+            trace_bfd,
+            info,
+            peer = %key.remote,
+            ifindex = key.ifindex,
+            "isis: the neighbour held down on bfd-down is gone; releasing its session",
+        );
         let _ = self.tx.send(Message::BfdUnsubscribe(*key));
     }
 
@@ -3496,7 +3506,7 @@ impl Isis {
         // nbr_hold_timer_expire (BFD Down → teardown) when BFD came back Up
         // before the next IIH re-created it.
         let mut recovering = self.bfd_resolve_neighbors(key);
-        let trace_bfd = self.tracing.should_trace_bfd();
+        let trace_bfd = self.tracing.bfd_trace();
         let Some(link) = self.links.get_mut(&key.ifindex) else {
             return;
         };
@@ -3517,8 +3527,10 @@ impl Isis {
             // Lift the hold-down pin; the next received IIH re-promotes the
             // held (Init) neighbour.
             let lifted = link.state.bfd_holddown.get_mut(&level).remove(&sys_id);
-            if lifted && trace_bfd {
-                tracing::info!(
+            if lifted {
+                isis_bfd_trace!(
+                    trace_bfd,
+                    info,
                     peer = %key.remote,
                     ifindex = key.ifindex,
                     ?level,

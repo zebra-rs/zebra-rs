@@ -46,8 +46,9 @@ struct Traced {
 const OSPF_CATEGORIES: &[&str] = &["fsm", "packet", "event"];
 const OSPF_PACKETS: &[&str] = &["hello", "dd", "ls-req", "ls-update", "ls-ack"];
 
-/// BGP: the categories traced per neighbor. OSPF v2 and v3: every one.
-const TRACED: [Traced; 3] = [
+/// BGP: the categories traced per neighbor. OSPF v2 and v3, IS-IS:
+/// every one, as the events name it in their `category` field.
+const TRACED: [Traced; 4] = [
     Traced {
         proto: "bgp",
         categories: &["fsm", "packet", "adj-in", "adj-out"],
@@ -70,6 +71,12 @@ const TRACED: [Traced; 3] = [
         proto: "ospfv3",
         categories: OSPF_CATEGORIES,
         packets: OSPF_PACKETS,
+        peer: false,
+    },
+    Traced {
+        proto: "isis",
+        categories: &["fsm", "packet", "event", "database", "bfd"],
+        packets: &["hello", "lsp", "csnp", "psnp"],
         peer: false,
     },
 ];
@@ -334,6 +341,32 @@ mod tests {
         assert_eq!(s.packet.as_deref(), Some("hello"));
     }
 
+    /// `monitor isis …`: every IS-IS category, a PDU type and a
+    /// direction.
+    #[test]
+    fn a_trace_request_names_an_isis_gate() {
+        for (category, packet, direction) in [
+            ("", "", ""),
+            ("fsm", "", ""),
+            ("event", "", ""),
+            ("database", "", ""),
+            ("bfd", "", ""),
+            ("packet", "all", ""),
+            ("packet", "csnp", "receive"),
+        ] {
+            let request = MonitorRequest {
+                proto: "isis".into(),
+                category: category.into(),
+                packet: packet.into(),
+                direction: direction.into(),
+                trace: true,
+                ..Default::default()
+            };
+            let s = spec(&request).unwrap_or_else(|e| panic!("{request:?}: {e}"));
+            assert!(s.trace);
+        }
+    }
+
     /// `monitor bgp neighbor A`: every category traced per neighbor.
     #[test]
     fn a_trace_request_without_a_category_is_every_one() {
@@ -356,9 +389,9 @@ mod tests {
                 trace: true,
                 ..Default::default()
             },
-            // Not a protocol whose gates a monitor opens (yet).
+            // Not a protocol whose gates a monitor opens.
             MonitorRequest {
-                proto: "isis".into(),
+                proto: "static".into(),
                 category: "fsm".into(),
                 trace: true,
                 ..Default::default()
@@ -408,6 +441,30 @@ mod tests {
                 proto: "ospfv3".into(),
                 category: "packet".into(),
                 packet: "update".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // Not an IS-IS category: `lsdb` is the configuration's name,
+            // `database` the events'.
+            MonitorRequest {
+                proto: "isis".into(),
+                category: "lsdb".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // Not an IS-IS PDU type.
+            MonitorRequest {
+                proto: "isis".into(),
+                category: "packet".into(),
+                packet: "ls-update".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // An IS-IS event names no neighbor address either.
+            MonitorRequest {
+                proto: "isis".into(),
+                category: "fsm".into(),
+                peer: "10.0.0.5".into(),
                 trace: true,
                 ..Default::default()
             },

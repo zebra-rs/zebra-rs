@@ -7,6 +7,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::bfd::session::SessionKey;
 use crate::context::Timer;
 use crate::isis::rib::spf_schedule;
+use crate::isis_bfd_trace;
 
 use super::link::LinkTop;
 use super::{IfsmEvent, Level, Message};
@@ -90,14 +91,14 @@ fn bfd_release_unused(
         if !release_bfd || link.state.bfd_session_in_use(link.ifindex, &key) {
             continue;
         }
-        if link.tracing.should_trace_bfd() {
-            tracing::info!(
-                peer = %key.remote,
-                ifindex = key.ifindex,
-                ?level,
-                "isis: the adjacency is gone and nothing else uses its bfd session; releasing it",
-            );
-        }
+        isis_bfd_trace!(
+            link.tracing.bfd_trace(),
+            info,
+            peer = %key.remote,
+            ifindex = key.ifindex,
+            ?level,
+            "isis: the adjacency is gone and nothing else uses its bfd session; releasing it",
+        );
         let _ = link.tx.send(Message::BfdUnsubscribe(key));
     }
 }
