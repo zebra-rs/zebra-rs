@@ -100,29 +100,8 @@ impl PacketType {
     }
 }
 
-/// Where a line a gate lets through goes: to the log, as the
-/// configuration traces it, or only to the monitors, because one of them
-/// opened the gate (`rib::monitor::traced`). Asked once by a site that
-/// logs more than one line, or that cannot borrow the instance where it
-/// logs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Trace {
-    Off,
-    Log,
-    Monitor,
-}
-
-impl Trace {
-    fn of(configured: bool, monitored: impl FnOnce() -> bool) -> Self {
-        if configured {
-            Trace::Log
-        } else if monitored() {
-            Trace::Monitor
-        } else {
-            Trace::Off
-        }
-    }
-}
+/// Where a line a gate lets through goes; see `rib::monitor::Trace`.
+pub use crate::rib::monitor::Trace;
 
 /// IS-IS event category, selected at an event trace site.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

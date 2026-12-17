@@ -313,8 +313,9 @@ fn output(reply: ExecReply) {
 /// then `bgp` keyed `name`); an empty leaf is its name with no key. See
 /// `config/monitor_tests.rs`.
 ///
-/// `monitor bgp …`, `monitor ospf …`, `monitor ospfv3 …` and `monitor
-/// isis …` open the gate they name (`trace`); `monitor log …`
+/// `monitor bgp …`, `monitor ospf …`, `monitor ospfv3 …`, `monitor isis
+/// …`, `monitor rib …` and `monitor fib …` open the gate they name
+/// (`trace`); `monitor log …`
 /// only filters.
 fn monitor_request(paths: &[CommandPath], json: bool) -> MonitorRequest {
     let mut request = MonitorRequest {
@@ -325,17 +326,18 @@ fn monitor_request(paths: &[CommandPath], json: bool) -> MonitorRequest {
     for path in paths {
         let value = path.name.clone();
         match (previous, path.name.as_str(), path.key.as_str()) {
-            ("monitor", "bgp" | "ospf" | "ospfv3" | "isis", "") => {
+            ("monitor", "bgp" | "ospf" | "ospfv3" | "isis" | "rib" | "fib", "") => {
                 request.proto = value;
                 request.trace = true;
             }
             ("proto", _, "name") => request.proto = value,
             ("neighbor", _, "address") => request.peer = value,
-            (_, "fsm" | "adj-in" | "adj-out" | "event" | "database" | "bfd", "")
-                if request.trace =>
-            {
-                request.category = value
-            }
+            (
+                _,
+                "fsm" | "adj-in" | "adj-out" | "event" | "database" | "bfd" | "route" | "nexthop"
+                | "interface" | "srv6" | "link" | "vrf" | "vxlan" | "fdb" | "mdb",
+                "",
+            ) if request.trace => request.category = value,
             (_, _, "packet") => {
                 request.category = String::from("packet");
                 request.packet = value;
@@ -1136,6 +1138,25 @@ mod tests {
             (request.category.as_str(), request.packet.as_str()),
             ("packet", "csnp")
         );
+    }
+
+    #[test]
+    fn monitor_rib_and_fib_open_the_gate_they_name() {
+        for (proto, category) in [
+            ("rib", "route"),
+            ("rib", "interface"),
+            ("fib", "route"),
+            ("fib", "fdb"),
+            ("fib", "link"),
+        ] {
+            let paths = [path("monitor", ""), path(proto, ""), path(category, "")];
+            let request = monitor_request(&paths, false);
+            assert!(request.trace);
+            assert_eq!(
+                (request.proto.as_str(), request.category.as_str()),
+                (proto, category)
+            );
+        }
     }
 
     #[test]

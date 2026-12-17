@@ -2508,19 +2508,18 @@ impl Rib {
         } else {
             self.sid_device_sids.remove(&sid.addr);
         }
-        if crate::rib::tracing::rib_srv6() {
-            tracing::info!(
-                "[sid_install] addr={} behavior={:?} locator={} owner={} \
+        crate::rib_trace!(
+            RibSrv6,
+            "[sid_install] addr={} behavior={:?} locator={} owner={} \
                  ifindex={} (orig={}) nh6={:?}",
-                sid.addr,
-                sid.behavior,
-                sid.locator,
-                sid.owner,
-                sid.ifindex,
-                original_ifindex,
-                sid.nh6,
-            );
-        }
+            sid.addr,
+            sid.behavior,
+            sid.locator,
+            sid.owner,
+            sid.ifindex,
+            original_ifindex,
+            sid.nh6,
+        );
         // No usable ifindex → skip FIB install but keep the registry
         // entry so the LSP advertisement and show table are unaffected.
         if sid.ifindex == 0 {
@@ -2549,15 +2548,14 @@ impl Rib {
         // it waited for the next next-hop sync to find the group valid.
         group.set_valid(true);
         group.refcnt_inc();
-        if crate::rib::tracing::rib_srv6() {
-            tracing::info!(
-                "[sid_install] addr={} resolved gid={} need_install={} refcnt={}",
-                sid.addr,
-                gid,
-                need_install,
-                group.refcnt(),
-            );
-        }
+        crate::rib_trace!(
+            RibSrv6,
+            "[sid_install] addr={} resolved gid={} need_install={} refcnt={}",
+            sid.addr,
+            gid,
+            need_install,
+            group.refcnt(),
+        );
 
         if need_install {
             let installed = self.fib_handle.nexthop_add(group).await;
@@ -2666,15 +2664,14 @@ impl Rib {
             })
             .collect();
         for (mut sid, device) in moving {
-            if crate::rib::tracing::rib_srv6() {
-                tracing::info!(
-                    "[sid_device_sync] addr={} behavior={:?} ifindex {} -> {}",
-                    sid.addr,
-                    sid.behavior,
-                    sid.ifindex,
-                    device
-                );
-            }
+            crate::rib_trace!(
+                RibSrv6,
+                "[sid_device_sync] addr={} behavior={:?} ifindex {} -> {}",
+                sid.addr,
+                sid.behavior,
+                sid.ifindex,
+                device
+            );
             if self.redirected_sids.contains_key(&sid.addr) {
                 // Redirected to its protector (egress protection): the
                 // route in the kernel is the H.Encaps on the underlay
@@ -2708,15 +2705,14 @@ impl Rib {
             let Nexthop::Uni(uni) = &old.nexthop else {
                 continue;
             };
-            if crate::rib::tracing::rib_srv6() {
-                tracing::info!(
-                    "[sid_device_sync] static {} action={:?} ifindex {:?} -> {}",
-                    prefix,
-                    uni.seg6local_action,
-                    uni.ifindex_origin,
-                    device
-                );
-            }
+            crate::rib_trace!(
+                RibSrv6,
+                "[sid_device_sync] static {} action={:?} ifindex {:?} -> {}",
+                prefix,
+                uni.seg6local_action,
+                uni.ifindex_origin,
+                device
+            );
             // The route as the configuration gave it, without a device:
             // `ipv6_route_add` gives it the one of now.
             let mut entry = RibEntry::new(RibType::Static);
@@ -3967,12 +3963,11 @@ impl Rib {
         let (ifindex, current_master) = match self.links.values().find(|l| l.name == ifname) {
             Some(link) => (link.index, link.master.unwrap_or(0)),
             None => {
-                if crate::rib::tracing::fib_vrf() {
-                    tracing::info!(
-                        "link_vrf_bind: interface {} not present yet — pending",
-                        ifname
-                    );
-                }
+                crate::rib_trace!(
+                    FibVrf,
+                    "link_vrf_bind: interface {} not present yet — pending",
+                    ifname
+                );
                 return;
             }
         };
@@ -3981,9 +3976,11 @@ impl Rib {
             Some(vrf_name) => match self.vrfs.get(vrf_name) {
                 Some(v) => v.ifindex,
                 None => {
-                    if crate::rib::tracing::fib_vrf() {
-                        tracing::info!("link_vrf_bind: vrf {} not present yet — pending", vrf_name);
-                    }
+                    crate::rib_trace!(
+                        FibVrf,
+                        "link_vrf_bind: vrf {} not present yet — pending",
+                        vrf_name
+                    );
                     return;
                 }
             },
@@ -4003,15 +4000,14 @@ impl Rib {
         }
 
         self.fib_handle.link_set_master(ifindex, master).await;
-        if crate::rib::tracing::fib_vrf() {
-            tracing::info!(
-                "link_vrf_bind: ifname={} ifindex={} master={} vrf={:?}",
-                ifname,
-                ifindex,
-                master,
-                vrf
-            );
-        }
+        crate::rib_trace!(
+            FibVrf,
+            "link_vrf_bind: ifname={} ifindex={} master={} vrf={:?}",
+            ifname,
+            ifindex,
+            master,
+            vrf
+        );
     }
 
     /// Apply the bridge binding `bridge` to `ifname` (`None` detaches),
@@ -4021,12 +4017,11 @@ impl Rib {
         let (ifindex, current_master) = match self.links.values().find(|l| l.name == ifname) {
             Some(link) => (link.index, link.master.unwrap_or(0)),
             None => {
-                if crate::rib::tracing::fib_link() {
-                    tracing::info!(
-                        "link_bridge_bind: interface {} not present yet — pending",
-                        ifname
-                    );
-                }
+                crate::rib_trace!(
+                    FibLink,
+                    "link_bridge_bind: interface {} not present yet — pending",
+                    ifname
+                );
                 return;
             }
         };
@@ -4051,23 +4046,21 @@ impl Rib {
         let master_ifindex = match &bridge {
             Some(bridge) => {
                 if !self.bridges.contains_key(bridge) {
-                    if crate::rib::tracing::fib_link() {
-                        tracing::info!(
-                            "link_bridge_bind: bridge {} not configured — pending",
-                            bridge
-                        );
-                    }
+                    crate::rib_trace!(
+                        FibLink,
+                        "link_bridge_bind: bridge {} not configured — pending",
+                        bridge
+                    );
                     return;
                 }
                 match self.links.values().find(|l| l.name == *bridge) {
                     Some(l) => l.index,
                     None => {
-                        if crate::rib::tracing::fib_link() {
-                            tracing::info!(
-                                "link_bridge_bind: bridge {} not present yet — pending",
-                                bridge
-                            );
-                        }
+                        crate::rib_trace!(
+                            FibLink,
+                            "link_bridge_bind: bridge {} not present yet — pending",
+                            bridge
+                        );
                         return;
                     }
                 }
@@ -4088,15 +4081,14 @@ impl Rib {
         self.fib_handle
             .link_set_master(ifindex, master_ifindex)
             .await;
-        if crate::rib::tracing::fib_link() {
-            tracing::info!(
-                "link_bridge_bind: ifname={} ifindex={} master={} bridge={:?}",
-                ifname,
-                ifindex,
-                master_ifindex,
-                bridge
-            );
-        }
+        crate::rib_trace!(
+            FibLink,
+            "link_bridge_bind: ifname={} ifindex={} master={} bridge={:?}",
+            ifname,
+            ifindex,
+            master_ifindex,
+            bridge
+        );
     }
 
     async fn process_msg(&mut self, msg: Message, table_id: u32) {
@@ -4517,14 +4509,13 @@ impl Rib {
                 // install was dropped if it raced ahead of the VRF.
                 self.static_vrf_v4.reinstall(&name, &self.tx);
                 self.static_vrf_v6.reinstall(&name, &self.tx);
-                if crate::rib::tracing::fib_vrf() {
-                    tracing::info!(
-                        "vrf_add: {} table_id={} ifindex={}",
-                        name,
-                        table_id,
-                        ifindex
-                    );
-                }
+                crate::rib_trace!(
+                    FibVrf,
+                    "vrf_add: {} table_id={} ifindex={}",
+                    name,
+                    table_id,
+                    ifindex
+                );
                 // Notify default-VRF subscribers (currently only the
                 // global BGP instance). The per-VRF spawn site lifts
                 // the placeholder `ProtoContext` to a real

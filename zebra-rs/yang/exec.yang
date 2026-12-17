@@ -2021,6 +2021,65 @@ module exec {
     }
   }
 
+  // What `monitor rib …` and `monitor fib …` trace: the categories of
+  // `system tracing rib` / `fib` with a trace site, as the events name
+  // them in their `category` field (`fib l2 fdb` is `fdb`). The gate is
+  // open for as long as the monitor runs, with no change to the
+  // configuration.
+  grouping monitor-rib-traces {
+    leaf route {
+      ext:help "Route selection";
+      type empty;
+    }
+    leaf nexthop {
+      ext:help "Nexthop resolution";
+      type empty;
+    }
+    leaf interface {
+      ext:help "Interfaces and their connected routes";
+      type empty;
+    }
+    leaf srv6 {
+      ext:help "SRv6 locators and SIDs";
+      type empty;
+    }
+  }
+
+  grouping monitor-fib-traces {
+    leaf route {
+      ext:help "Routes sent to the kernel";
+      type empty;
+    }
+    leaf nexthop {
+      ext:help "Nexthops sent to the kernel";
+      type empty;
+    }
+    leaf srv6 {
+      ext:help "SRv6 SIDs sent to the kernel";
+      type empty;
+    }
+    leaf link {
+      ext:help "Links the kernel reports";
+      type empty;
+    }
+    leaf vrf {
+      ext:help "VRF devices and their members";
+      type empty;
+    }
+    leaf vxlan {
+      ext:help "VXLAN devices";
+      type empty;
+    }
+    leaf fdb {
+      ext:help "Bridge forwarding database entries";
+      type empty;
+    }
+    leaf mdb {
+      ext:help "Bridge multicast database entries";
+      type empty;
+    }
+  }
+
   // `monitor log …`: the daemon's log events as they happen, until
   // Ctrl-C. Answered with ExecCode MONITOR; the vty then runs the helper
   // on the terminal, unpaged, on the Monitor RPC (rib/monitor.rs).
@@ -2091,6 +2150,14 @@ module exec {
     container isis {
       ext:help "IS-IS events, traced for as long as the monitor runs";
       uses monitor-isis-traces;
+    }
+    container rib {
+      ext:help "RIB events, traced for as long as the monitor runs";
+      uses monitor-rib-traces;
+    }
+    container fib {
+      ext:help "FIB events, traced for as long as the monitor runs";
+      uses monitor-fib-traces;
     }
   }
   container renew {

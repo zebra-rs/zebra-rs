@@ -38,7 +38,6 @@ use crate::fib::fpm::{FpmFib, RouteOp, encode_route};
 use crate::fib::{FibAddr, FibLink, FibMdbEntry, FibMessage, FibNeighbor, FibNexthop, FibRoute};
 use crate::rib::entry::RibEntry;
 use crate::rib::inst::{IlmEntry, IlmType};
-use crate::rib::tracing::{fib_l2_fdb, fib_l2_mdb, fib_l2_vxlan, fib_nexthop, fib_route, fib_srv6};
 use crate::rib::{
     AddrGenMode, Bridge, Group, GroupTrait, MacAddr, Nexthop, NexthopMulti, NexthopUni, RibType,
     Vxlan, link,
@@ -1768,15 +1767,14 @@ impl FibHandle {
                     continue;
                 }
                 ok = false;
-                if fib_route() {
-                    tracing::info!(
-                        "NewRoute error: {prefix} {e} table={table_id} rtype={:?} metric={} use_nhid={} nh={}",
-                        entry.rtype,
-                        entry.metric,
-                        self.use_nhid,
-                        fmt_nexthop_for_trace(nexthop),
-                    );
-                }
+                crate::rib_trace!(
+                    FibRoute,
+                    "NewRoute error: {prefix} {e} table={table_id} rtype={:?} metric={} use_nhid={} nh={}",
+                    entry.rtype,
+                    entry.metric,
+                    self.use_nhid,
+                    fmt_nexthop_for_trace(nexthop),
+                );
             }
         }
         if ok {
@@ -1976,13 +1974,12 @@ impl FibHandle {
                     continue;
                 }
                 ok = false;
-                if fib_route() {
-                    tracing::info!(
-                        "Discard ({kind}) {} error: {prefix} {e} table={table_id} rtype={:?}",
-                        if add { "add" } else { "del" },
-                        entry.rtype,
-                    );
-                }
+                crate::rib_trace!(
+                    FibRoute,
+                    "Discard ({kind}) {} error: {prefix} {e} table={table_id} rtype={:?}",
+                    if add { "add" } else { "del" },
+                    entry.rtype,
+                );
             }
         }
         if ok {
@@ -2095,10 +2092,9 @@ impl FibHandle {
 
         let mut response = self.handle.clone().request(req).unwrap();
         while let Some(msg) = response.next().await {
-            if let NetlinkPayload::Error(e) = msg.payload
-                && fib_route()
-            {
-                tracing::info!(
+            if let NetlinkPayload::Error(e) = msg.payload {
+                crate::rib_trace!(
+                    FibRoute,
                     "DelRoute error: {prefix} {e} table={table_id} rtype={:?} metric={} use_nhid={} nh={}",
                     entry.rtype,
                     entry.metric,
@@ -2275,15 +2271,14 @@ impl FibHandle {
                 .evpn_prefix_route(IpNet::V6(*prefix), table_id, metric, encap, true)
                 .await;
         }
-        if fib_route() {
-            tracing::info!(
-                "[IPv6 route_add_uni] prefix={} prefixlen={} rtype={:?} use_nhid={}",
-                prefix,
-                prefix.prefix_len(),
-                entry.rtype,
-                self.use_nhid,
-            );
-        }
+        crate::rib_trace!(
+            FibRoute,
+            "[IPv6 route_add_uni] prefix={} prefixlen={} rtype={:?} use_nhid={}",
+            prefix,
+            prefix.prefix_len(),
+            entry.rtype,
+            self.use_nhid,
+        );
 
         let mut msg = RouteMessage::default();
         msg.header.address_family = AddressFamily::Inet6;
@@ -2401,39 +2396,36 @@ impl FibHandle {
                 return false;
             }
             if let Nexthop::Uni(uni) = &nexthop {
-                if fib_route() {
-                    tracing::info!(
-                        "[IPv6 route_add_uni] using nhid: gid={} metric={}",
-                        uni.gid,
-                        uni.metric
-                    );
-                }
+                crate::rib_trace!(
+                    FibRoute,
+                    "[IPv6 route_add_uni] using nhid: gid={} metric={}",
+                    uni.gid,
+                    uni.metric
+                );
                 msg.attributes.push(RouteAttribute::Nhid(uni.gid as u32));
                 let attr = RouteAttribute::Priority(uni.metric);
                 msg.attributes.push(attr);
             }
             if let Nexthop::Multi(multi) = &nexthop {
-                if fib_route() {
-                    tracing::info!(
-                        "[IPv6 route_add_uni] using nhid (multi): gid={} metric={}",
-                        multi.gid,
-                        multi.metric
-                    );
-                }
+                crate::rib_trace!(
+                    FibRoute,
+                    "[IPv6 route_add_uni] using nhid (multi): gid={} metric={}",
+                    multi.gid,
+                    multi.metric
+                );
                 msg.attributes.push(RouteAttribute::Nhid(multi.gid as u32));
                 let attr = RouteAttribute::Priority(multi.metric);
                 msg.attributes.push(attr);
             }
         } else {
             if let Nexthop::Uni(uni) = &nexthop {
-                if fib_route() {
-                    tracing::info!(
-                        "[IPv6 route_add_uni] embed nexthop: addr={} ifindex={:?} metric={}",
-                        uni.addr,
-                        uni.ifindex(),
-                        uni.metric
-                    );
-                }
+                crate::rib_trace!(
+                    FibRoute,
+                    "[IPv6 route_add_uni] embed nexthop: addr={} ifindex={:?} metric={}",
+                    uni.addr,
+                    uni.ifindex(),
+                    uni.metric
+                );
                 match uni.addr {
                     IpAddr::V4(ipv4) => {
                         msg.attributes
@@ -2489,14 +2481,13 @@ impl FibHandle {
             }
         }
 
-        if fib_route() {
-            tracing::info!(
-                "[IPv6 route_add_uni] netlink request: af={:?} dest_prefix_len={} attrs={:?}",
-                msg.header.address_family,
-                msg.header.destination_prefix_length,
-                msg.attributes
-            );
-        }
+        crate::rib_trace!(
+            FibRoute,
+            "[IPv6 route_add_uni] netlink request: af={:?} dest_prefix_len={} attrs={:?}",
+            msg.header.address_family,
+            msg.header.destination_prefix_length,
+            msg.attributes
+        );
 
         let replaced = self.leftover_key(&msg);
         let mut req = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(msg));
@@ -2525,13 +2516,12 @@ impl FibHandle {
                     continue;
                 }
                 ok = false;
-                if fib_route() {
-                    tracing::info!(
-                        "NewRoute IPv6 error: {prefix} {e} use_nhid={} nh={}",
-                        self.use_nhid,
-                        fmt_nexthop_for_trace(nexthop),
-                    );
-                }
+                crate::rib_trace!(
+                    FibRoute,
+                    "NewRoute IPv6 error: {prefix} {e} use_nhid={} nh={}",
+                    self.use_nhid,
+                    fmt_nexthop_for_trace(nexthop),
+                );
             }
         }
         if ok {
@@ -2662,13 +2652,12 @@ impl FibHandle {
                     continue;
                 }
                 ok = false;
-                if fib_route() {
-                    tracing::info!(
-                        "Discard ({kind}) {} error: {prefix} {e} table={table_id} rtype={:?}",
-                        if add { "add" } else { "del" },
-                        entry.rtype,
-                    );
-                }
+                crate::rib_trace!(
+                    FibRoute,
+                    "Discard ({kind}) {} error: {prefix} {e} table={table_id} rtype={:?}",
+                    if add { "add" } else { "del" },
+                    entry.rtype,
+                );
             }
         }
         if ok {
@@ -2808,10 +2797,9 @@ impl FibHandle {
 
         let mut response = self.handle.clone().request(req).unwrap();
         while let Some(msg) = response.next().await {
-            if let NetlinkPayload::Error(e) = msg.payload
-                && fib_route()
-            {
-                tracing::info!(
+            if let NetlinkPayload::Error(e) = msg.payload {
+                crate::rib_trace!(
+                    FibRoute,
                     "DelRoute IPv6 error: {prefix} {e} table={table_id} rtype={:?} metric={} use_nhid={} nh={}",
                     entry.rtype,
                     entry.metric,
@@ -2968,16 +2956,15 @@ impl FibHandle {
                 gid = uni.gid();
                 refcnt = uni.refcnt();
 
-                if fib_nexthop() {
-                    tracing::info!(
-                        "[nexthop_add Uni] gid={} addr={} ifindex={:?} valid={} installed={}",
-                        gid,
-                        uni.addr,
-                        uni.ifindex(),
-                        uni.is_valid(),
-                        uni.is_installed(),
-                    );
-                }
+                crate::rib_trace!(
+                    FibNexthop,
+                    "[nexthop_add Uni] gid={} addr={} ifindex={:?} valid={} installed={}",
+                    gid,
+                    uni.addr,
+                    uni.ifindex(),
+                    uni.is_valid(),
+                    uni.is_installed(),
+                );
 
                 // seg6local can't be advertised via the kernel nexthop
                 // table — only seg6 (encap) and mpls are supported as
@@ -2987,13 +2974,12 @@ impl FibHandle {
                 // refcounts the logical group for dedup / cleanup
                 // bookkeeping inside zebra-rs.
                 if uni.seg6local_action.is_some() {
-                    if fib_srv6() {
-                        tracing::info!(
-                            "[nexthop_add seg6local] gid={} skipped — seg6local \
+                    crate::rib_trace!(
+                        FibSrv6,
+                        "[nexthop_add seg6local] gid={} skipped — seg6local \
                              install rides on the route, not the nh_id",
-                            uni.gid(),
-                        );
-                    }
+                        uni.gid(),
+                    );
                     return true;
                 }
 
@@ -3042,13 +3028,12 @@ impl FibHandle {
                 let attr = NexthopAttribute::Oif(uni.ifindex().unwrap_or(0));
                 msg.attributes.push(attr);
 
-                if fib_nexthop() {
-                    tracing::info!(
-                        "[nexthop_add Uni] netlink: af={:?} attrs={:?}",
-                        msg.header.address_family,
-                        msg.attributes
-                    );
-                }
+                crate::rib_trace!(
+                    FibNexthop,
+                    "[nexthop_add Uni] netlink: af={:?} attrs={:?}",
+                    msg.header.address_family,
+                    msg.attributes
+                );
 
                 // MPLS.
                 if !uni.labels.is_empty() {
@@ -3169,12 +3154,11 @@ impl FibHandle {
                 // An ACK is an error message without a code.
                 NetlinkPayload::Error(e) if e.code.is_some() => {
                     ok = false;
-                    if fib_nexthop() {
-                        tracing::info!(
-                            "NewNexthop error: {e} gid: {gid} refcnt: {refcnt} {}",
-                            group_summary,
-                        );
-                    }
+                    crate::rib_trace!(
+                        FibNexthop,
+                        "NewNexthop error: {e} gid: {gid} refcnt: {refcnt} {}",
+                        group_summary,
+                    );
                 }
                 NetlinkPayload::Error(_) => {}
                 // Non-error payloads here are mostly the RTNLGRP_NEXTHOP
@@ -3230,10 +3214,9 @@ impl FibHandle {
 
         let mut response = self.handle.clone().request(req).unwrap();
         while let Some(msg) = response.next().await {
-            if let NetlinkPayload::Error(e) = msg.payload
-                && fib_nexthop()
-            {
-                tracing::info!(
+            if let NetlinkPayload::Error(e) = msg.payload {
+                crate::rib_trace!(
+                    FibNexthop,
                     "DelNexthop error: {e} gid: {gid} refcnt: {refcnt} nhop: {nexthop:?}",
                     gid = nexthop.gid(),
                     refcnt = nexthop.refcnt(),
@@ -3355,22 +3338,21 @@ impl FibHandle {
             attempt.attributes.push(encap);
             attempt.attributes.push(encap_type);
 
-            if fib_srv6() {
-                tracing::info!(
-                    "[route_sid_install] addr={}/{} behavior={:?} ifindex={} nh6={:?} gid={} \
+            crate::rib_trace!(
+                FibSrv6,
+                "[route_sid_install] addr={}/{} behavior={:?} ifindex={} nh6={:?} gid={} \
                      use_nhid={} kind={:?} protocol={:?} attrs={:?}",
-                    sid.addr,
-                    attempt.header.destination_prefix_length,
-                    sid.behavior,
-                    ifindex,
-                    sid.nh6,
-                    gid,
-                    self.use_nhid,
-                    attempt.header.kind,
-                    attempt.header.protocol,
-                    attempt.attributes,
-                );
-            }
+                sid.addr,
+                attempt.header.destination_prefix_length,
+                sid.behavior,
+                ifindex,
+                sid.nh6,
+                gid,
+                self.use_nhid,
+                attempt.header.kind,
+                attempt.header.protocol,
+                attempt.attributes,
+            );
 
             let mut req = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(attempt));
             req.header.flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
@@ -4836,21 +4818,18 @@ impl FibHandle {
     }
 
     pub fn register_vxlan_ifindex(&mut self, vni: u32, ifindex: u32) {
-        if fib_l2_vxlan() {
-            tracing::info!(
-                "[FIB] Registered VXLAN VNI {} with ifindex {}",
-                vni,
-                ifindex
-            );
-        }
+        crate::rib_trace!(
+            FibVxlan,
+            "[FIB] Registered VXLAN VNI {} with ifindex {}",
+            vni,
+            ifindex
+        );
         self.vni_ifindex_map.insert(vni, ifindex);
     }
 
     /// Unregister VXLAN interface mapping
     pub fn unregister_vxlan_ifindex(&mut self, vni: u32) {
-        if fib_l2_vxlan() {
-            tracing::info!("[FIB] Unregistered VXLAN VNI {}", vni);
-        }
+        crate::rib_trace!(FibVxlan, "[FIB] Unregistered VXLAN VNI {}", vni);
         self.vni_ifindex_map.remove(&vni);
         self.vni_bridge_map.remove(&vni);
         self.vni_metadata_map.remove(&vni);
@@ -5667,27 +5646,25 @@ impl FibHandle {
             return true;
         }
         let Some(&vxlan_ifindex) = self.vni_ifindex_map.get(&vni) else {
-            if fib_l2_fdb() {
-                tracing::info!(
-                    "mac_add: no local VXLAN for VNI {} — skipping (mac {})",
-                    vni,
-                    mac
-                );
-            }
+            crate::rib_trace!(
+                FibFdb,
+                "mac_add: no local VXLAN for VNI {} — skipping (mac {})",
+                vni,
+                mac
+            );
             return false;
         };
 
-        if fib_l2_fdb() {
-            tracing::info!(
-                "mac_add: VNI {} mac {} ifindex {} dst {}",
-                vni,
-                mac,
-                vxlan_ifindex,
-                tunnel_endpoint
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "-".into()),
-            );
-        }
+        crate::rib_trace!(
+            FibFdb,
+            "mac_add: VNI {} mac {} ifindex {} dst {}",
+            vni,
+            mac,
+            vxlan_ifindex,
+            tunnel_endpoint
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "-".into()),
+        );
 
         // Entry 1 — bridge master FDB. No VXLAN-specific attrs.
         const NTF_SELF: u8 = 0x02;
@@ -5740,9 +5717,8 @@ impl FibHandle {
         // will be wired when ECMP nexthop groups are supported.
         if let Some(esi_val) = esi
             && esi_val != [0u8; 10]
-            && fib_l2_fdb()
         {
-            tracing::info!("mac_add: ESI type {} for MAC {}", esi_val[0], mac);
+            crate::rib_trace!(FibFdb, "mac_add: ESI type {} for MAC {}", esi_val[0], mac);
         }
         master_ok && self_ok
     }
@@ -5942,16 +5918,15 @@ impl FibHandle {
             r
         };
 
-        if fib_l2_mdb() {
-            tracing::info!(
-                "mdb_install[{}](add={}): dev {} grp {} dst {}",
-                kind,
-                add,
-                dev_ifindex,
-                group,
-                dst
-            );
-        }
+        crate::rib_trace!(
+            FibMdb,
+            "mdb_install[{}](add={}): dev {} grp {} dst {}",
+            kind,
+            add,
+            dev_ifindex,
+            group,
+            dst
+        );
 
         let mut response = self.handle.clone().request(req).unwrap();
         while let Some(rsp) = response.next().await {
@@ -5987,9 +5962,10 @@ impl FibHandle {
         let Some(&vxlan_ifindex) = self.vni_ifindex_map.get(&vni) else {
             return;
         };
-        if fib_l2_fdb() {
-            tracing::info!("mac_unstick: VNI {vni} mac {mac} ifindex {vxlan_ifindex}");
-        }
+        crate::rib_trace!(
+            FibFdb,
+            "mac_unstick: VNI {vni} mac {mac} ifindex {vxlan_ifindex}"
+        );
         const NTF_MASTER: u8 = 0x04;
         self.fdb_neigh_send(
             vxlan_ifindex,
@@ -6022,19 +5998,22 @@ impl FibHandle {
         // `unwrap_or(vni)` would have issued a stray RTM_DELNEIGH
         // against a random interface.
         let Some(&vxlan_ifindex) = self.vni_ifindex_map.get(&vni) else {
-            if fib_l2_fdb() {
-                tracing::info!(
-                    "mac_del: no local VXLAN for VNI {} — skipping (mac {})",
-                    vni,
-                    mac
-                );
-            }
+            crate::rib_trace!(
+                FibFdb,
+                "mac_del: no local VXLAN for VNI {} — skipping (mac {})",
+                vni,
+                mac
+            );
             return;
         };
 
-        if fib_l2_fdb() {
-            tracing::info!("mac_del: VNI {} mac {} ifindex {}", vni, mac, vxlan_ifindex);
-        }
+        crate::rib_trace!(
+            FibFdb,
+            "mac_del: VNI {} mac {} ifindex {}",
+            vni,
+            mac,
+            vxlan_ifindex
+        );
 
         // Mirror `mac_add` — remove BOTH the bridge master entry and
         // the VXLAN self entry. NUD state is irrelevant on delete
@@ -6111,24 +6090,22 @@ impl FibHandle {
             return;
         }
         let Some(&vxlan_ifindex) = self.vni_ifindex_map.get(&vni) else {
-            if fib_l2_mdb() {
-                tracing::info!(
-                    "mdb_add: no local VXLAN for VNI {} — skipping (group {})",
-                    vni,
-                    group
-                );
-            }
+            crate::rib_trace!(
+                FibMdb,
+                "mdb_add: no local VXLAN for VNI {} — skipping (group {})",
+                vni,
+                group
+            );
             return;
         };
 
-        if fib_l2_mdb() {
-            tracing::info!(
-                "mdb_add: VNI {} dst {} ifindex {} (zero-MAC FDB / ingress replication)",
-                vni,
-                group,
-                vxlan_ifindex,
-            );
-        }
+        crate::rib_trace!(
+            FibMdb,
+            "mdb_add: VNI {} dst {} ifindex {} (zero-MAC FDB / ingress replication)",
+            vni,
+            group,
+            vxlan_ifindex,
+        );
 
         const NTF_SELF: u8 = 0x02;
         const NTF_EXT_LEARNED: u8 = 0x10;
@@ -6162,24 +6139,22 @@ impl FibHandle {
             return;
         }
         let Some(&vxlan_ifindex) = self.vni_ifindex_map.get(&vni) else {
-            if fib_l2_mdb() {
-                tracing::info!(
-                    "mdb_del: no local VXLAN for VNI {} — skipping (group {})",
-                    vni,
-                    group
-                );
-            }
+            crate::rib_trace!(
+                FibMdb,
+                "mdb_del: no local VXLAN for VNI {} — skipping (group {})",
+                vni,
+                group
+            );
             return;
         };
 
-        if fib_l2_mdb() {
-            tracing::info!(
-                "mdb_del: VNI {} dst {} ifindex {} (zero-MAC FDB / ingress replication)",
-                vni,
-                group,
-                vxlan_ifindex,
-            );
-        }
+        crate::rib_trace!(
+            FibMdb,
+            "mdb_del: VNI {} dst {} ifindex {} (zero-MAC FDB / ingress replication)",
+            vni,
+            group,
+            vxlan_ifindex,
+        );
 
         const NTF_SELF: u8 = 0x02;
 

@@ -14,7 +14,6 @@ use crate::fib::os_traffic_dump;
 use crate::fib::sysctl::{sysctl_keep_addr_on_down, sysctl_mpls_enable, sysctl_seg6_enable};
 
 use super::entry::RibEntry;
-use super::tracing::rib_interface;
 use super::util::IpNetExt;
 use super::{LinkFlagsExt, MacAddr, Message, Rib, RibType, Vlan};
 
@@ -1044,15 +1043,14 @@ impl Rib {
             }
         }
 
-        if rib_interface() {
-            tracing::info!(
-                "link_add: ifindex {} name {} vni {:?} master {:?}",
-                fib_link.index,
-                fib_link.name,
-                fib_link.vni,
-                fib_link.master,
-            );
-        }
+        crate::rib_trace!(
+            RibInterface,
+            "link_add: ifindex {} name {} vni {:?} master {:?}",
+            fib_link.index,
+            fib_link.name,
+            fib_link.vni,
+            fib_link.master,
+        );
         // Capture pre-state so we can detect a VXLAN-bridge association
         // gaining valid `(master, vni)` and trigger an FDB rescan. The
         // common case is operator-driven sequence:
@@ -1106,13 +1104,12 @@ impl Rib {
             // down event handling.
             if link.is_up() {
                 if !fib_link.flags.is_up() {
-                    if rib_interface() {
-                        tracing::info!(
-                            "kernel: link {} (ifindex {}) Up => Down",
-                            link.name,
-                            link.index
-                        );
-                    }
+                    crate::rib_trace!(
+                        RibInterface,
+                        "kernel: link {} (ifindex {}) Up => Down",
+                        link.name,
+                        link.index
+                    );
 
                     link.flags = fib_link.flags;
                     let _ = self.tx.send(Message::LinkDown {
@@ -1120,13 +1117,12 @@ impl Rib {
                     });
                 }
             } else if fib_link.flags.is_up() {
-                if rib_interface() {
-                    tracing::info!(
-                        "kernel: link {} (ifindex {}) Down => Up; recovering connected routes",
-                        link.name,
-                        link.index
-                    );
-                }
+                crate::rib_trace!(
+                    RibInterface,
+                    "kernel: link {} (ifindex {}) Down => Up; recovering connected routes",
+                    link.name,
+                    link.index
+                );
                 link.flags = fib_link.flags;
                 let _ = self.tx.send(Message::LinkUp {
                     ifindex: link.index,

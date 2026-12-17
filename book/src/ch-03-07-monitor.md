@@ -48,12 +48,15 @@ router# monitor ospf fsm
 router# monitor ospfv3 packet hello
 router# monitor isis fsm
 router# monitor isis packet lsp
+router# monitor fib route
 ```
 
-`monitor bgp …`, `monitor ospf …`, `monitor ospfv3 …` and `monitor
-isis …` trace what they name for as long as they run — see
+`monitor bgp …`, `monitor ospf …`, `monitor ospfv3 …`, `monitor isis
+…`, `monitor rib …` and `monitor fib …` trace what they name for as
+long as they run — see
 [Tracing a neighbor for as long as you watch](#tracing-a-neighbor-for-as-long-as-you-watch),
-[Tracing OSPF](#tracing-ospf) and [Tracing IS-IS](#tracing-is-is).
+[Tracing OSPF](#tracing-ospf), [Tracing IS-IS](#tracing-is-is) and
+[Tracing the RIB and the FIB](#tracing-the-rib-and-the-fib).
 
 A line takes one option, except `category` after `proto` and a
 neighbor before its trace; `vtyctl monitor` combines any. The events are printed as they come, not paged.
@@ -194,8 +197,42 @@ neighbor address, so `--peer` is refused with `--proto isis`; `-m` with
 the neighbor's system ID finds its lines. The role, the log and the end
 of a trace are as for BGP above.
 
-The RIB/FIB traces cannot be turned on this way yet; `--trace` with
-another protocol is refused.
+## Tracing the RIB and the FIB
+
+`monitor rib …` (`vtyctl monitor --trace --proto rib`) and `monitor fib
+…` (`--proto fib`) do the same for the categories of
+[RIB/FIB Tracing](ch-03-06-rib-fib-tracing.md) that have trace sites.
+
+```
+router# monitor rib interface
+2026-12-17T04:12:40.806Z  INFO rib interface: link_add: ifindex 7 name d0 vni None master None
+^C
+router#
+```
+
+| vty | `vtyctl monitor --trace …` | Configuration |
+|---|---|---|
+| `monitor rib route` | `--proto rib --category route` | `rib route` |
+| `monitor rib nexthop` | `--proto rib --category nexthop` | `rib nexthop` |
+| `monitor rib interface` | `--proto rib --category interface` | `rib interface` |
+| `monitor rib srv6` | `--proto rib --category srv6` | `rib srv6` |
+| `monitor fib route` | `--proto fib --category route` | `fib route` |
+| `monitor fib nexthop` | `--proto fib --category nexthop` | `fib nexthop` |
+| `monitor fib srv6` | `--proto fib --category srv6` | `fib srv6` |
+| `monitor fib link` | `--proto fib --category link` | `fib link` |
+| `monitor fib vrf` | `--proto fib --category vrf` | `fib vrf` |
+| `monitor fib vxlan` | `--proto fib --category vxlan` | `fib l2 vxlan` |
+| `monitor fib fdb` | `--proto fib --category fdb` | `fib l2 fdb` |
+| `monitor fib mdb` | `--proto fib --category mdb` | `fib l2 mdb` |
+| — | `--proto rib` or `fib`, no category | every one of the plane |
+
+Summary lines only: what `detail` adds there, a monitor does not show.
+The categories with no trace site yet (`rib redistribute`, `fib kernel`,
+…) are not offered, and neither is `task`. A RIB or FIB line names no
+neighbor, so `--peer` is refused with `--proto rib` and `fib`. The
+role, the log and the end of a trace are as for BGP above.
+
+`--trace` with any other protocol is refused.
 
 ## When the client reads too slowly
 

@@ -9,8 +9,8 @@ command that streams those events to the asking session, and lets a
 session open a trace gate for as long as it watches.
 
 Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874), PR 3
-(#2875) and PR 4a (#2879, OSPF) merged 2026-12-16; PR 4b (IS-IS)
-open.**
+(#2875), PR 4a (#2879, OSPF) and PR 4b (#2881, IS-IS) merged
+2026-12-16; PR 4c (RIB / FIB) open.**
 
 ## 0. What is already in the tree
 
@@ -30,6 +30,8 @@ monitor log [proto P [category C] | peer A | severity error|warn|info | match WO
 monitor bgp [neighbor A] fsm | adj-in | adj-out | packet <type>   (PR 3, as built)
 monitor ospf | ospfv3  fsm | event | packet <type>                (PR 4a, as built)
 monitor isis  fsm | event | database | bfd | packet <type>         (PR 4b, as built)
+monitor rib   route | nexthop | interface | srv6                   (PR 4c, as built)
+monitor fib   route | nexthop | srv6 | link | vrf | vxlan | fdb | mdb   (PR 4c, as built)
 ```
 
 and the same from `vtyctl monitor …` (`--json` for one JSON object per
@@ -186,6 +188,18 @@ field (`hello`, `lsp`, `csnp`, `psnp`), which the monitor filters on;
 levels; `peer` is refused, as for OSPF (only some `bfd` lines name
 one).
 
+*(PR 4c, as built)* RIB / FIB: every site that read one of the twelve
+category readers of `rib/tracing.rs` (`rib_route()`, `fib_l2_fdb()`, …)
+and logged by hand is a `rib_trace!(Category, …)`. `Category` names
+the twelve categories with a trace site, its `proto` (`rib` or `fib`)
+and its `category` (the configuration's leaf; `fib l2 fdb` is `fdb`);
+`Category::trace()` is the configured toggle, else the gate. The
+readers are gone, but `task()`: per-VRF task spawn / despawn, which is
+neither plane, and whose lines one protocol writes with a `proto` of
+its own. The lines gain `proto` and `category`; the ones that went to
+standard output with `println!` (16) go to the log. `Trace` moved to
+`rib::monitor`, shared with IS-IS. No packets, no neighbor.
+
 ### 2.4 The vty (PR 2)
 
 *(as built)* The CLI parser takes no sibling after a leaf, so a vty
@@ -212,7 +226,7 @@ returns.
 | 3 | BGP gates a session opens (`monitor bgp …`), target `zebra_monitor`, the overlay | yes |
 | 4a | OSPF v2 and v3 (one generic path): `monitor ospf …`, `monitor ospfv3 …` | yes |
 | 4b | IS-IS. About 25 sites gate by hand (`should_trace_fsm()`, `should_trace_bfd()`) and log with no `proto` or `category`, some at `debug`: they become macros first *(as built: 12 FSM sites, 8 BFD sites, §2.3)* | yes |
-| 4c | RIB / FIB: about 90 sites read the global toggles by hand, with no `proto` or `category` field | yes |
+| 4c | RIB / FIB: about 90 sites read the global toggles by hand, with no `proto` or `category` field *(as built: 68 sites, §2.3)* | yes |
 
 Left out: typed best-path events (`gobgp monitor global rib`). They are
 not trace lines today and need new emit points in the Loc-RIB; a program
@@ -287,3 +301,7 @@ the same day; not individually confirmed:
     `bfd` lines become `info`: with `tracing bfd` configured they are
     now in the log at the default level. IS-IS packet lines gain a
     `packet` field beside `packet_type`.
+11. *(PR 4c)* The RIB / FIB monitor categories are the twelve with a
+    trace site, named as the configuration names them, the `fib l2`
+    ones alone (`vxlan`, `fdb`, `mdb`). `task` is left out. The
+    `println!` trace lines go to the log.
