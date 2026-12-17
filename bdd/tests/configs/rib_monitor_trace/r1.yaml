@@ -1,0 +1,13 @@
+# r1: one dummy link and a static IPv6 route through a neighbor on it.
+# No `system tracing`: what is traced comes from the monitors alone.
+interface:
+- if-name: d0
+  ipv6:
+    address: 2001:db8:1::1/64
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: 2001:db8:99::/64
+        nexthop:
+        - address: 2001:db8:1::2
