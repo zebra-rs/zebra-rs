@@ -155,7 +155,8 @@ enum Commands {
         #[arg(
             long,
             help = "The event's packet field: open, update, keepalive, notification, \
-                    route-refresh (bgp); hello, dd, ls-req, ls-update, ls-ack (ospf, ospfv3)"
+                    route-refresh (bgp); hello, dd, ls-req, ls-update, ls-ack (ospf, ospfv3); \
+                    hello, lsp, csnp, psnp (isis)"
         )]
         packet: Option<String>,
 
@@ -166,8 +167,9 @@ enum Commands {
             long,
             help = "Trace what the filter names for as long as the monitor runs, with no \
                     config change (kept out of the log): --proto bgp with --category fsm, \
-                    packet, adj-in or adj-out, or --proto ospf or ospfv3 with --category \
-                    fsm, packet or event (none: every one); --packet and --direction \
+                    packet, adj-in or adj-out, --proto ospf or ospfv3 with --category \
+                    fsm, packet or event, or --proto isis with --category fsm, packet, \
+                    event, database or bfd (none: every one); --packet and --direction \
                     narrow it, and --peer for bgp"
         )]
         trace: bool,

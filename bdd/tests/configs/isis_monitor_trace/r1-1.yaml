@@ -1,0 +1,16 @@
+# r1: IS-IS level 2 over one point-to-point link. No `tracing`: what is
+# traced comes from the monitors alone.
+interface:
+- if-name: r1-r2
+  ipv4:
+    address: 10.0.12.1/30
+router:
+  isis:
+    net: 49.0001.0000.0000.0001.00
+    is-type: level-2-only
+    hostname: r1
+    interface:
+    - if-name: r1-r2
+      network-type: point-to-point
+      ipv4:
+        enabled: true

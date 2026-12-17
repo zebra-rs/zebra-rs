@@ -8,8 +8,9 @@ and only when a commit turns the category on. This plan adds a `monitor`
 command that streams those events to the asking session, and lets a
 session open a trace gate for as long as it watches.
 
-Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874) and PR 3
-(#2875) merged 2026-12-16; PR 4a (OSPF) open.**
+Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874), PR 3
+(#2875) and PR 4a (#2879, OSPF) merged 2026-12-16; PR 4b (IS-IS)
+open.**
 
 ## 0. What is already in the tree
 
@@ -28,6 +29,7 @@ Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874) and PR 3
 monitor log [proto P [category C] | peer A | severity error|warn|info | match WORD]
 monitor bgp [neighbor A] fsm | adj-in | adj-out | packet <type>   (PR 3, as built)
 monitor ospf | ospfv3  fsm | event | packet <type>                (PR 4a, as built)
+monitor isis  fsm | event | database | bfd | packet <type>         (PR 4b, as built)
 ```
 
 and the same from `vtyctl monitor …` (`--json` for one JSON object per
@@ -164,6 +166,26 @@ never open). The RPC's checks became a table, `TRACED` in
 `config/monitor.rs`: per protocol its categories, its message types,
 and whether its events name a neighbor.
 
+*(PR 4b, as built)* IS-IS: the hand-gated sites became two macros,
+`isis_fsm_trace!` (the adjacency and DIS lines of `fsm nfsm`) and
+`isis_bfd_trace!` (the lines of `bfd`), which add `proto = "isis"` and
+`category = "fsm"` / `"bfd"`, the fields every other IS-IS trace line
+had. They take a `Trace` (`Off`, `Log`, `Monitor`) that
+`IsisTracing::fsm_trace()` / `bfd_trace()` work out, because the BFD
+sites ask once and log while the instance is borrowed. The three
+`bfd` lines that were `debug` are `info`, as every trace line is:
+`debug` never reaches a monitor (§2.1). The packet, event and database
+macros get the second branch, as OSPF's; the gate is
+`IsisTracing::monitor_packet` / `monitor_event` / `monitor_database`.
+The categories are those the events name in `category` — `fsm`,
+`packet`, `event`, `database`, `bfd` — not the configuration's
+(`lsp-originate`, `lsdb`, …), so that `monitor log proto isis category
+C` shows what `monitor isis C` makes. A packet line gains a `packet`
+field (`hello`, `lsp`, `csnp`, `psnp`), which the monitor filters on;
+`packet_type` stays, for what reads the log. A monitor opens both
+levels; `peer` is refused, as for OSPF (only some `bfd` lines name
+one).
+
 ### 2.4 The vty (PR 2)
 
 *(as built)* The CLI parser takes no sibling after a leaf, so a vty
@@ -189,7 +211,7 @@ returns.
 | 2 | vty: `monitor log …` in `exec.yang`, `ExecCode::MONITOR`, the uncaptured `Monitor` branch of `vty.sh` | no |
 | 3 | BGP gates a session opens (`monitor bgp …`), target `zebra_monitor`, the overlay | yes |
 | 4a | OSPF v2 and v3 (one generic path): `monitor ospf …`, `monitor ospfv3 …` | yes |
-| 4b | IS-IS. About 25 sites gate by hand (`should_trace_fsm()`, `should_trace_bfd()`) and log with no `proto` or `category`, some at `debug`: they become macros first | yes |
+| 4b | IS-IS. About 25 sites gate by hand (`should_trace_fsm()`, `should_trace_bfd()`) and log with no `proto` or `category`, some at `debug`: they become macros first *(as built: 12 FSM sites, 8 BFD sites, §2.3)* | yes |
 | 4c | RIB / FIB: about 90 sites read the global toggles by hand, with no `proto` or `category` field | yes |
 
 Left out: typed best-path events (`gobgp monitor global rib`). They are
@@ -258,3 +280,10 @@ the same day; not individually confirmed:
    request has no field for them, and the volume is small. Summary
    lines only, as BGP (no `detail`). No neighbor: the events have no
    `peer` field.
+10. *(PR 4b)* An IS-IS monitor's categories are the events' `category`
+    values (`fsm`, `packet`, `event`, `database`, `bfd`), not the
+    configuration's toggles; no `level`: both levels. The `fsm nfsm`
+    and `bfd` lines gain `proto` and `category`, and the three `debug`
+    `bfd` lines become `info`: with `tracing bfd` configured they are
+    now in the log at the default level. IS-IS packet lines gain a
+    `packet` field beside `packet_type`.

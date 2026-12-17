@@ -17,6 +17,7 @@ use crate::isis::neigh::Neighbor;
 use crate::isis::nfsm::nfsm_hold_timer;
 use crate::isis::rib::spf_schedule;
 use crate::isis::{IfsmEvent, Message, NfsmState};
+use crate::isis_fsm_trace;
 use crate::isis_pdu_trace;
 use crate::rib::MacAddr;
 
@@ -454,22 +455,14 @@ pub fn hello_recv(link: &mut LinkTop, level: Level, pdu: IsisHello, mac: Option<
         ));
 
     // Logging.
-    if link.tracing.should_trace_fsm() {
-        if nbr.created {
-            tracing::info!(
-                "[NBR] {} Created on {} state {}",
-                pdu.source_id,
-                DisplayOpt(&mac),
-                nbr.state
-            );
-        } else {
-            // tracing::info!(
-            //     "[NBR] {} Fonud on {} state {}",
-            //     pdu.source_id,
-            //     DisplayOpt(&mac),
-            //     nbr.state
-            // );
-        }
+    if nbr.created {
+        isis_fsm_trace!(
+            link.tracing.fsm_trace(),
+            "[NBR] {} Created on {} state {}",
+            pdu.source_id,
+            DisplayOpt(&mac),
+            nbr.state
+        );
     }
     nbr.created = false;
 
@@ -572,9 +565,11 @@ pub fn hello_recv(link: &mut LinkTop, level: Level, pdu: IsisHello, mac: Option<
         // system and the source of the PDU (R) is two-way. However R shall be
         // included in future Level n LAN IIH PDUs transmitted by this system.
         state = NfsmState::Init;
-        if link.tracing.should_trace_fsm() {
-            tracing::info!("[NBR] {} Down -> Init", nbr.sys_id);
-        }
+        isis_fsm_trace!(
+            link.tracing.fsm_trace(),
+            "[NBR] {} Down -> Init",
+            nbr.sys_id
+        );
         nbr.event(Message::Ifsm(HelloOriginate, nbr.ifindex, Some(level)));
     }
 
@@ -587,9 +582,7 @@ pub fn hello_recv(link: &mut LinkTop, level: Level, pdu: IsisHello, mac: Option<
         // pinned at Init until BFD recovers, even while IIHs keep arriving.
         if has_mac && !held {
             state = NfsmState::Up;
-            if link.tracing.should_trace_fsm() {
-                tracing::info!("[NBR] {} Init -> Up", nbr.sys_id);
-            }
+            isis_fsm_trace!(link.tracing.fsm_trace(), "[NBR] {} Init -> Up", nbr.sys_id);
             // XXX Adjacency(Up)
             nbr.event(Message::Ifsm(HelloOriginate, nbr.ifindex, Some(level)));
             // Drive exit-success when every checkpointed peer has
@@ -607,9 +600,12 @@ pub fn hello_recv(link: &mut LinkTop, level: Level, pdu: IsisHello, mac: Option<
         // b) generate an adjacencyStateChange (Down) event.
         if !has_mac {
             state = NfsmState::Init;
-            if link.tracing.should_trace_fsm() {
-                tracing::info!("[NBR] {} {} -> Init", nbr.sys_id, nbr.state);
-            }
+            isis_fsm_trace!(
+                link.tracing.fsm_trace(),
+                "[NBR] {} {} -> Init",
+                nbr.sys_id,
+                nbr.state
+            );
             // XXX Adjacency(Down)
             nbr.event(Message::Ifsm(HelloOriginate, nbr.ifindex, Some(level)));
         }
@@ -744,14 +740,13 @@ pub fn hello_p2p_recv(link: &mut LinkTop, pdu: IsisP2pHello, mac: Option<MacAddr
                 && !has_level(pdu_level, level)
                 && link.state.nbrs.get(&level).contains_key(&pdu.source_id)
             {
-                if link.tracing.should_trace_fsm() {
-                    tracing::info!(
-                        "[NBR] {} {} adjacency ends: its circuit type is now {}",
-                        pdu.source_id,
-                        level,
-                        pdu_level
-                    );
-                }
+                isis_fsm_trace!(
+                    link.tracing.fsm_trace(),
+                    "[NBR] {} {} adjacency ends: its circuit type is now {}",
+                    pdu.source_id,
+                    level,
+                    pdu_level
+                );
                 nbr_hold_timer_expire(link, level, pdu.source_id, true);
             }
             continue;
@@ -871,9 +866,11 @@ pub fn hello_p2p_recv(link: &mut LinkTop, pdu: IsisP2pHello, mac: Option<MacAddr
             state = NfsmState::Up;
 
             // Set adjacency.
-            if link.tracing.should_trace_fsm() {
-                tracing::info!("[NBR] Adjacency set {}", nbr.sys_id);
-            }
+            isis_fsm_trace!(
+                link.tracing.fsm_trace(),
+                "[NBR] Adjacency set {}",
+                nbr.sys_id
+            );
             *link.state.adj.get_mut(&level) =
                 Some((IsisNeighborId::from_sys_id(&nbr.sys_id, 0), nbr.mac));
             link.lsdb.get_mut(&level).adj_set(nbr.ifindex);
@@ -893,12 +890,11 @@ pub fn hello_p2p_recv(link: &mut LinkTop, pdu: IsisP2pHello, mac: Option<MacAddr
         // peer comes back (labels and End.X SID stay allocated).
         if state == NfsmState::Up && !has_my_sys_id {
             state = NfsmState::Init;
-            if link.tracing.should_trace_fsm() {
-                tracing::info!(
-                    "[NBR] {} Up -> Init (peer no longer reports our sys-id)",
-                    nbr.sys_id
-                );
-            }
+            isis_fsm_trace!(
+                link.tracing.fsm_trace(),
+                "[NBR] {} Up -> Init (peer no longer reports our sys-id)",
+                nbr.sys_id
+            );
             *link.state.adj.get_mut(&level) = None;
             link.lsdb.get_mut(&level).adj_clear(nbr.ifindex);
             nbr.event(Message::Ifsm(HelloOriginate, nbr.ifindex, Some(level)));

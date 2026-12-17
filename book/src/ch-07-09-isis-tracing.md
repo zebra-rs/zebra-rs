@@ -120,11 +120,25 @@ per-category fields, so the filtering recipes in
 [Protocol-Specific Logging](ch-03-03-protocol-logging.md) apply
 directly:
 
-- `packet` lines carry `category="packet"`, `packet_type`,
-  `direction`, and `level`.
+- `packet` lines carry `category="packet"`, `packet_type`, `packet`
+  (the type in lower case, `hello`, `lsp`, `csnp` or `psnp`, as BGP and
+  OSPF name theirs), `direction`, and `level`.
 - `lsp-originate` / `lsp-purge` lines carry `category="event"`,
   `event_type`, and `level`.
 - `lsdb` lines carry `category="database"`, `db_type`, and `level`.
+- `fsm nfsm` lines carry `category="fsm"`.
+- `bfd` lines carry `category="bfd"`; some name the neighbor's
+  address in `peer`. They are `info` lines, except the adjacency
+  torn down on a BFD session going down, a `warn`.
+
+Releases up to v26.12.3 wrote the `fsm nfsm` and `bfd` lines with no
+`proto` or `category`, and three `bfd` lines (no BFD configured, a
+session down where BFD is not enabled or for an unknown neighbor) at
+`debug`, where the default log level does not show them.
+
+`monitor isis …` makes these lines for as long as it runs, for the
+session that runs it and not for the log: see
+[Watching Events Live](ch-03-07-monitor.md#tracing-is-is).
 
 ## Interaction with `RUST_LOG`
 

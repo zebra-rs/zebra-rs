@@ -313,7 +313,8 @@ fn output(reply: ExecReply) {
 /// then `bgp` keyed `name`); an empty leaf is its name with no key. See
 /// `config/monitor_tests.rs`.
 ///
-/// `monitor bgp …` opens the gate it names (`trace`); `monitor log …`
+/// `monitor bgp …`, `monitor ospf …`, `monitor ospfv3 …` and `monitor
+/// isis …` open the gate they name (`trace`); `monitor log …`
 /// only filters.
 fn monitor_request(paths: &[CommandPath], json: bool) -> MonitorRequest {
     let mut request = MonitorRequest {
@@ -324,13 +325,15 @@ fn monitor_request(paths: &[CommandPath], json: bool) -> MonitorRequest {
     for path in paths {
         let value = path.name.clone();
         match (previous, path.name.as_str(), path.key.as_str()) {
-            ("monitor", "bgp" | "ospf" | "ospfv3", "") => {
+            ("monitor", "bgp" | "ospf" | "ospfv3" | "isis", "") => {
                 request.proto = value;
                 request.trace = true;
             }
             ("proto", _, "name") => request.proto = value,
             ("neighbor", _, "address") => request.peer = value,
-            (_, "fsm" | "adj-in" | "adj-out" | "event", "") if request.trace => {
+            (_, "fsm" | "adj-in" | "adj-out" | "event" | "database" | "bfd", "")
+                if request.trace =>
+            {
                 request.category = value
             }
             (_, _, "packet") => {
@@ -1108,6 +1111,31 @@ mod tests {
                 ("packet", "ls-ack")
             );
         }
+    }
+
+    #[test]
+    fn monitor_isis_opens_the_gate_it_names() {
+        for category in ["fsm", "event", "database", "bfd"] {
+            let paths = [path("monitor", ""), path("isis", ""), path(category, "")];
+            let request = monitor_request(&paths, false);
+            assert!(request.trace);
+            assert_eq!(
+                (request.proto.as_str(), request.category.as_str()),
+                ("isis", category)
+            );
+        }
+        let packet = [
+            path("monitor", ""),
+            path("isis", ""),
+            path("packet", ""),
+            path("csnp", "packet"),
+        ];
+        let request = monitor_request(&packet, false);
+        assert!(request.trace);
+        assert_eq!(
+            (request.category.as_str(), request.packet.as_str()),
+            ("packet", "csnp")
+        );
     }
 
     #[test]

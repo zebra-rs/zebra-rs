@@ -46,12 +46,14 @@ router# monitor bgp neighbor 10.0.0.5
 router# monitor bgp neighbor 10.0.0.5 packet update
 router# monitor ospf fsm
 router# monitor ospfv3 packet hello
+router# monitor isis fsm
+router# monitor isis packet lsp
 ```
 
-`monitor bgp …`, `monitor ospf …` and `monitor ospfv3 …` trace what
-they name for as long as they run — see
-[Tracing a neighbor for as long as you watch](#tracing-a-neighbor-for-as-long-as-you-watch)
-and [Tracing OSPF](#tracing-ospf).
+`monitor bgp …`, `monitor ospf …`, `monitor ospfv3 …` and `monitor
+isis …` trace what they name for as long as they run — see
+[Tracing a neighbor for as long as you watch](#tracing-a-neighbor-for-as-long-as-you-watch),
+[Tracing OSPF](#tracing-ospf) and [Tracing IS-IS](#tracing-is-is).
 
 A line takes one option, except `category` after `proto` and a
 neighbor before its trace; `vtyctl monitor` combines any. The events are printed as they come, not paged.
@@ -67,7 +69,7 @@ After `cli format json` each is a JSON object. In configure mode,
 | `--peer A` | the event's `peer` field, a BGP neighbor address (`2001:db8::1` matches `2001:DB8:0::1`) |
 | `--severity S` | `error`, `warn` or `info` (the default): that and more severe |
 | `-m`, `--match W` | `W` anywhere in the message or in a field value |
-| `--packet T` | the event's `packet` field: `open`, `update`, `keepalive`, `notification`, `route-refresh` (BGP); `hello`, `dd`, `ls-req`, `ls-update`, `ls-ack` (OSPF) |
+| `--packet T` | the event's `packet` field: `open`, `update`, `keepalive`, `notification`, `route-refresh` (BGP); `hello`, `dd`, `ls-req`, `ls-update`, `ls-ack` (OSPF); `hello`, `lsp`, `csnp`, `psnp` (IS-IS) |
 | `--direction D` | the event's `direction` field: `send` or `receive` |
 | `--trace` | trace what the other options name, for as long as the monitor runs (below) |
 | `--json` | output one JSON object per line |
@@ -162,8 +164,38 @@ An OSPF event names no neighbor address, so `--peer` is refused with
 its lines. The role, the log and the end of a trace are as for BGP
 above.
 
-IS-IS and the RIB/FIB traces cannot be turned on this way yet;
-`--trace` with another protocol is refused.
+## Tracing IS-IS
+
+`monitor isis …` (`vtyctl monitor --trace --proto isis`) does the same
+for IS-IS, in every instance, at both levels.
+
+```
+router# monitor isis fsm
+2026-12-17T03:10:02.511Z  INFO isis fsm: [NBR] Adjacency set 0000.0000.0002
+^C
+router#
+```
+
+| vty | `vtyctl monitor --trace --proto isis …` | Traces | Configuration |
+|---|---|---|---|
+| `monitor isis fsm` | `--category fsm` | adjacency state changes and DIS election | `fsm nfsm` |
+| `monitor isis event` | `--category event` | LSP origination and purges | `lsp-originate`, `lsp-purge` |
+| `monitor isis database` | `--category database` | what the LSDB installs | `lsdb` |
+| `monitor isis bfd` | `--category bfd` | BFD sessions of adjacencies (RFC 5882) | `bfd` |
+| `monitor isis packet T` | `--category packet --packet T` | PDUs of type `T` (`all`: every type); `--direction` narrows to `send` or `receive` | `packet T` |
+| — | (no category) | all five | |
+
+The categories are named as the events name them in their `category`
+field, so `monitor log proto isis category database` shows the same
+lines; the last column is the toggle of
+[IS-IS Tracing](ch-07-09-isis-tracing.md) that makes them for the log.
+A monitor has no `level`: it traces both. An IS-IS trace names no
+neighbor address, so `--peer` is refused with `--proto isis`; `-m` with
+the neighbor's system ID finds its lines. The role, the log and the end
+of a trace are as for BGP above.
+
+The RIB/FIB traces cannot be turned on this way yet; `--trace` with
+another protocol is refused.
 
 ## When the client reads too slowly
 

@@ -87,6 +87,41 @@ impl PacketType {
             PacketType::Psnp => "Psnp",
         }
     }
+
+    /// The type as the `packet` field and a monitor name it: `hello`,
+    /// `lsp`, `csnp`, `psnp`, as BGP and OSPF name theirs.
+    pub const fn name(&self) -> &'static str {
+        match self {
+            PacketType::Hello => "hello",
+            PacketType::Lsp => "lsp",
+            PacketType::Csnp => "csnp",
+            PacketType::Psnp => "psnp",
+        }
+    }
+}
+
+/// Where a line a gate lets through goes: to the log, as the
+/// configuration traces it, or only to the monitors, because one of them
+/// opened the gate (`rib::monitor::traced`). Asked once by a site that
+/// logs more than one line, or that cannot borrow the instance where it
+/// logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trace {
+    Off,
+    Log,
+    Monitor,
+}
+
+impl Trace {
+    fn of(configured: bool, monitored: impl FnOnce() -> bool) -> Self {
+        if configured {
+            Trace::Log
+        } else if monitored() {
+            Trace::Monitor
+        } else {
+            Trace::Off
+        }
+    }
 }
 
 /// IS-IS event category, selected at an event trace site.
@@ -240,6 +275,51 @@ impl IsisTracing {
     /// master switch applies on top of the `bfd` toggle.
     pub fn should_trace_bfd(&self) -> bool {
         self.all || self.bfd
+    }
+
+    /// Is the gate a monitor opens for `category` open? Asked when the
+    /// configuration does not trace the event; one atomic load while no
+    /// monitor traces (`rib::monitor::traced`). A monitor opens both
+    /// levels; an IS-IS event names no neighbor address, so no monitor
+    /// opens it for one.
+    fn monitored(category: &str, packet: Option<&str>, direction: Option<&str>) -> bool {
+        crate::rib::monitor::traced(&crate::rib::monitor::Gate {
+            proto: "isis",
+            category,
+            peer: None,
+            packet,
+            direction,
+        })
+    }
+
+    /// `monitor isis packet <type>`: a `ty` PDU in `dir`, at either level.
+    pub fn monitor_packet(&self, ty: PacketType, dir: PacketDirection) -> bool {
+        Self::monitored("packet", Some(ty.name()), Some(dir.as_str()))
+    }
+
+    /// `monitor isis event`: LSP origination and purges.
+    pub fn monitor_event(&self) -> bool {
+        Self::monitored("event", None, None)
+    }
+
+    /// `monitor isis database`: what the LSDB installs.
+    pub fn monitor_database(&self) -> bool {
+        Self::monitored("database", None, None)
+    }
+
+    /// The adjacency and DIS lines: `tracing fsm nfsm`, or `monitor isis
+    /// fsm`.
+    pub fn fsm_trace(&self) -> Trace {
+        Trace::of(self.should_trace_fsm(), || {
+            Self::monitored("fsm", None, None)
+        })
+    }
+
+    /// The IS-IS↔BFD lines: `tracing bfd`, or `monitor isis bfd`.
+    pub fn bfd_trace(&self) -> Trace {
+        Trace::of(self.should_trace_bfd(), || {
+            Self::monitored("bfd", None, None)
+        })
     }
 }
 
@@ -440,22 +520,32 @@ macro_rules! isis_trace {
 /// Conditional packet tracing macro
 #[macro_export]
 macro_rules! isis_packet_trace {
-    ($tracing:expr, $packet_type:ident, $direction:ident, $level:expr, $($arg:tt)*) => {
-        if $tracing.should_trace_packet(
-            $crate::isis::tracing::PacketType::$packet_type,
-            $crate::isis::tracing::PacketDirection::$direction,
-            $level
-        ) {
+    ($tracing:expr, $packet_type:ident, $direction:ident, $level:expr, $($arg:tt)*) => {{
+        let __ty = $crate::isis::tracing::PacketType::$packet_type;
+        let __dir = $crate::isis::tracing::PacketDirection::$direction;
+        if $tracing.should_trace_packet(__ty, __dir, $level) {
             tracing::info!(
                 proto = "isis",
                 category = "packet",
                 packet_type = stringify!($packet_type),
+                packet = __ty.name(),
+                direction = stringify!($direction),
+                level = %$level,
+                $($arg)*
+            )
+        } else if $tracing.monitor_packet(__ty, __dir) {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = "isis",
+                category = "packet",
+                packet_type = stringify!($packet_type),
+                packet = __ty.name(),
                 direction = stringify!($direction),
                 level = %$level,
                 $($arg)*
             )
         }
-    };
+    }};
 }
 
 /// Conditional event tracing macro
@@ -467,6 +557,15 @@ macro_rules! isis_event_trace {
             $level
         ) {
             tracing::info!(
+                proto = "isis",
+                category = "event",
+                event_type = stringify!($event_type),
+                level = %$level,
+                $($arg)*
+            )
+        } else if $tracing.monitor_event() {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
                 proto = "isis",
                 category = "event",
                 event_type = stringify!($event_type),
@@ -492,6 +591,15 @@ macro_rules! isis_database_trace {
                 level = %$level,
                 $($arg)*
             )
+        } else if $tracing.monitor_database() {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = "isis",
+                category = "database",
+                db_type = stringify!($db_type),
+                level = %$level,
+                $($arg)*
+            )
         }
     };
 }
@@ -507,6 +615,18 @@ macro_rules! isis_pkt_trace {
                 proto = "isis",
                 category = "packet",
                 packet_type = _ISIS_PKT_TYPE.as_str(),
+                packet = _ISIS_PKT_TYPE.name(),
+                direction = _ISIS_PKT_DIR.as_str(),
+                level = %$level,
+                $($arg)*
+            )
+        } else if $tracing.monitor_packet(_ISIS_PKT_TYPE, _ISIS_PKT_DIR) {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = "isis",
+                category = "packet",
+                packet_type = _ISIS_PKT_TYPE.as_str(),
+                packet = _ISIS_PKT_TYPE.name(),
                 direction = _ISIS_PKT_DIR.as_str(),
                 level = %$level,
                 $($arg)*
@@ -525,10 +645,62 @@ macro_rules! isis_pdu_trace {
                 proto = "isis",
                 category = "packet",
                 packet_type = _ISIS_PKT_TYPE.as_str(),
+                packet = _ISIS_PKT_TYPE.name(),
                 direction = _ISIS_PKT_DIR.as_str(),
                 level = %$level,
                 $($arg)*
             )
+        } else if $tracing.tracing.monitor_packet(_ISIS_PKT_TYPE, _ISIS_PKT_DIR) {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = "isis",
+                category = "packet",
+                packet_type = _ISIS_PKT_TYPE.as_str(),
+                packet = _ISIS_PKT_TYPE.name(),
+                direction = _ISIS_PKT_DIR.as_str(),
+                level = %$level,
+                $($arg)*
+            )
+        }
+    };
+}
+
+/// An adjacency or DIS line, gated by [`IsisTracing::fsm_trace`]:
+/// `isis_fsm_trace!(link.tracing.fsm_trace(), "[NBR] …", …)`.
+#[macro_export]
+macro_rules! isis_fsm_trace {
+    ($trace:expr, $($arg:tt)*) => {
+        match $trace {
+            $crate::isis::tracing::Trace::Log => {
+                tracing::info!(proto = "isis", category = "fsm", $($arg)*)
+            }
+            $crate::isis::tracing::Trace::Monitor => tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = "isis",
+                category = "fsm",
+                $($arg)*
+            ),
+            $crate::isis::tracing::Trace::Off => {}
+        }
+    };
+}
+
+/// An IS-IS↔BFD line, gated by [`IsisTracing::bfd_trace`], at `info` or
+/// `warn`: `isis_bfd_trace!(trace, info, ?key, "…")`.
+#[macro_export]
+macro_rules! isis_bfd_trace {
+    ($trace:expr, $severity:ident, $($arg:tt)*) => {
+        match $trace {
+            $crate::isis::tracing::Trace::Log => {
+                tracing::$severity!(proto = "isis", category = "bfd", $($arg)*)
+            }
+            $crate::isis::tracing::Trace::Monitor => tracing::$severity!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = "isis",
+                category = "bfd",
+                $($arg)*
+            ),
+            $crate::isis::tracing::Trace::Off => {}
         }
     };
 }

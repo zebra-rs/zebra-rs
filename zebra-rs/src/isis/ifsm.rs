@@ -6,6 +6,7 @@ use crate::context::Timer;
 use crate::fmt::DisplayOpt;
 use crate::isis::link::DisStatus;
 use crate::isis::network::P2P_ISS;
+use crate::isis_fsm_trace;
 use crate::isis_pdu_trace;
 use crate::rib::MacAddr;
 
@@ -761,13 +762,12 @@ pub fn dis_selection(link: &mut LinkTop, level: Level) {
     }
 
     // Logging.
-    if link.tracing.should_trace_fsm() {
-        tracing::info!(
-            "[NBR] DIS selection on {} up neighbor count {}",
-            link.ifindex,
-            nbrs_up
-        );
-    }
+    isis_fsm_trace!(
+        link.tracing.fsm_trace(),
+        "[NBR] DIS selection on {} up neighbor count {}",
+        link.ifindex,
+        nbrs_up
+    );
 
     // DIS selection and get new status and new sys_id.
     let (new_status, new_sys_id, lan_id, reason) = if nbrs_up == 0 {
@@ -796,12 +796,11 @@ pub fn dis_selection(link: &mut LinkTop, level: Level) {
         // as a changed DIS input and schedules a re-election for — and
         // that run completes the transition cleanly.
         if nbr.lan_id.is_empty() {
-            if link.tracing.should_trace_fsm() {
-                tracing::info!(
-                    "[NBR] DIS election: {} elected but LAN ID not yet known, deferring transition",
-                    nbr.sys_id
-                );
-            }
+            isis_fsm_trace!(
+                link.tracing.fsm_trace(),
+                "[NBR] DIS election: {} elected but LAN ID not yet known, deferring transition",
+                nbr.sys_id
+            );
             return;
         }
 
@@ -824,14 +823,13 @@ pub fn dis_selection(link: &mut LinkTop, level: Level) {
         (DisStatus::Myself, sys_id, None, reason)
     };
 
-    if link.tracing.should_trace_fsm() {
-        tracing::info!(
-            "[NBR] DIS selection {:?} -> {:?} {}",
-            old_status,
-            new_status,
-            reason
-        );
-    }
+    isis_fsm_trace!(
+        link.tracing.fsm_trace(),
+        "[NBR] DIS selection {:?} -> {:?} {}",
+        old_status,
+        new_status,
+        reason
+    );
 
     // A change of the *elected DIS* while our status stays Other (a
     // higher-priority IS joined or a peer raised its priority, so the LAN
@@ -876,19 +874,16 @@ pub fn dis_selection(link: &mut LinkTop, level: Level) {
             }
             DisStatus::Other => {
                 use IfsmEvent::*;
-                if link.tracing.should_trace_fsm() {
-                    tracing::info!(
-                        "[NBR] Adjacency {:?} LAN ID {}",
-                        link.state.adj.get(&level),
-                        DisplayOpt(&lan_id)
-                    );
-                }
+                isis_fsm_trace!(
+                    link.tracing.fsm_trace(),
+                    "[NBR] Adjacency {:?} LAN ID {}",
+                    link.state.adj.get(&level),
+                    DisplayOpt(&lan_id)
+                );
                 if link.state.adj.get(&level).is_none()
                     && let Some(lan_id) = lan_id
                 {
-                    if link.tracing.should_trace_fsm() {
-                        tracing::info!("[NBR] Adjacency set {}", lan_id);
-                    }
+                    isis_fsm_trace!(link.tracing.fsm_trace(), "[NBR] Adjacency set {}", lan_id);
                     *link.state.adj.get_mut(&level) = Some((lan_id, None));
                     link.lsdb.get_mut(&level).adj_set(link.ifindex);
                     link.event(Message::Ifsm(HelloOriginate, link.ifindex, Some(level)));
