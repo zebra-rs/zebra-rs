@@ -90,6 +90,16 @@ macro_rules! ospf_packet_trace {
                 detail = __t.packet_detail(__ty, __dir),
                 $($arg)*
             );
+        } else if __t.monitor_packet(__ty, __dir) {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = __t.proto,
+                category = "packet",
+                packet = __ty.as_str(),
+                direction = __dir.as_str(),
+                detail = false,
+                $($arg)*
+            );
         }
     }};
 }
@@ -110,6 +120,15 @@ macro_rules! ospf_fsm_trace {
                 detail = __detail,
                 $($arg)*
             );
+        } else if !__detail && __t.monitor_fsm() {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = __t.proto,
+                category = "fsm",
+                fsm = __ty.as_str(),
+                detail = __detail,
+                $($arg)*
+            );
         }
     }};
 }
@@ -122,6 +141,14 @@ macro_rules! ospf_event_trace {
         let __ty = $crate::ospf::tracing::EventType::$event_type;
         if __t.should_trace_event(__ty) {
             tracing::info!(
+                proto = __t.proto,
+                category = "event",
+                event = __ty.as_str(),
+                $($arg)*
+            );
+        } else if __t.monitor_event() {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
                 proto = __t.proto,
                 category = "event",
                 event = __ty.as_str(),
@@ -161,6 +188,16 @@ macro_rules! ospf_pdu_trace {
                 packet = _OSPF_PKT_TYPE.as_str(),
                 direction = _OSPF_PKT_DIR.as_str(),
                 detail = __t.packet_detail(_OSPF_PKT_TYPE, _OSPF_PKT_DIR),
+                $($arg)*
+            );
+        } else if __t.monitor_packet(_OSPF_PKT_TYPE, _OSPF_PKT_DIR) {
+            tracing::info!(
+                target: $crate::rib::monitor::MONITOR_TARGET,
+                proto = __t.proto,
+                category = "packet",
+                packet = _OSPF_PKT_TYPE.as_str(),
+                direction = _OSPF_PKT_DIR.as_str(),
+                detail = false,
                 $($arg)*
             );
         }
@@ -416,6 +453,37 @@ impl OspfTracing {
             EventType::Lsdb => self.lsdb.enabled,
             EventType::Bfd => self.bfd.enabled,
         }
+    }
+
+    /// Is the gate a monitor opens for this instance's `category` open?
+    /// Asked when the configuration does not trace the event; one atomic
+    /// load while no monitor traces (`rib::monitor::traced`). The
+    /// version's `proto` tells v2 from v3; an OSPF event names no
+    /// neighbor address, so no monitor opens it for one.
+    fn monitored(&self, category: &str, packet: Option<&str>, direction: Option<&str>) -> bool {
+        crate::rib::monitor::traced(&crate::rib::monitor::Gate {
+            proto: self.proto,
+            category,
+            peer: None,
+            packet,
+            direction,
+        })
+    }
+
+    /// `monitor ospf packet <type>`: a `ty` message in `dir`. Summary
+    /// lines only: a monitor has no way to ask for `detail`.
+    pub fn monitor_packet(&self, ty: PacketType, dir: PacketDirection) -> bool {
+        self.monitored("packet", Some(ty.as_str()), Some(dir.as_str()))
+    }
+
+    /// `monitor ospf fsm`: both state machines, summary lines only.
+    pub fn monitor_fsm(&self) -> bool {
+        self.monitored("fsm", None, None)
+    }
+
+    /// `monitor ospf event`: SPF runs, LSDB changes and BFD.
+    pub fn monitor_event(&self) -> bool {
+        self.monitored("event", None, None)
     }
 }
 

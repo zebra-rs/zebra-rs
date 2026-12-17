@@ -1936,6 +1936,43 @@ module exec {
     }
   }
 
+  // What `monitor ospf …` and `monitor ospfv3 …` trace: the categories
+  // of `router ospf tracing`, summary lines only. The gate is open for
+  // as long as the monitor runs, with no change to the configuration.
+  grouping monitor-ospf-traces {
+    leaf fsm {
+      ext:help "Interface and neighbor state changes";
+      type empty;
+    }
+    leaf event {
+      ext:help "SPF runs, LSDB changes and BFD";
+      type empty;
+    }
+    leaf packet {
+      ext:help "OSPF packets of a type, sent and received";
+      type enumeration {
+        enum all {
+          description "Every packet type";
+        }
+        enum hello {
+          description "Hello";
+        }
+        enum dd {
+          description "Database Description";
+        }
+        enum ls-req {
+          description "Link State Request";
+        }
+        enum ls-update {
+          description "Link State Update";
+        }
+        enum ls-ack {
+          description "Link State Acknowledgment";
+        }
+      }
+    }
+  }
+
   // `monitor log …`: the daemon's log events as they happen, until
   // Ctrl-C. Answered with ExecCode MONITOR; the vty then runs the helper
   // on the terminal, unpaged, on the Monitor RPC (rib/monitor.rs).
@@ -1994,6 +2031,14 @@ module exec {
         }
         uses monitor-bgp-traces;
       }
+    }
+    container ospf {
+      ext:help "OSPFv2 events, traced for as long as the monitor runs";
+      uses monitor-ospf-traces;
+    }
+    container ospfv3 {
+      ext:help "OSPFv3 events, traced for as long as the monitor runs";
+      uses monitor-ospf-traces;
     }
   }
   container renew {

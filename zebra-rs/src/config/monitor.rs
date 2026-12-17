@@ -33,18 +33,51 @@ fn field(s: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_string())
 }
 
-/// The categories of BGP whose gate a monitor can open: those traced
-/// per neighbor.
-const BGP_TRACED: [&str; 4] = ["fsm", "packet", "adj-in", "adj-out"];
+/// A protocol whose trace gates a monitor opens: the categories, and the
+/// message types its `packet` field names.
+struct Traced {
+    proto: &'static str,
+    categories: &'static [&'static str],
+    packets: &'static [&'static str],
+    /// Its events name the neighbor address (`peer`).
+    peer: bool,
+}
 
-/// The BGP message types, as the `packet` field names them.
-const PACKETS: [&str; 5] = [
-    "open",
-    "update",
-    "keepalive",
-    "notification",
-    "route-refresh",
+const OSPF_CATEGORIES: &[&str] = &["fsm", "packet", "event"];
+const OSPF_PACKETS: &[&str] = &["hello", "dd", "ls-req", "ls-update", "ls-ack"];
+
+/// BGP: the categories traced per neighbor. OSPF v2 and v3: every one.
+const TRACED: [Traced; 3] = [
+    Traced {
+        proto: "bgp",
+        categories: &["fsm", "packet", "adj-in", "adj-out"],
+        packets: &[
+            "open",
+            "update",
+            "keepalive",
+            "notification",
+            "route-refresh",
+        ],
+        peer: true,
+    },
+    Traced {
+        proto: "ospf",
+        categories: OSPF_CATEGORIES,
+        packets: OSPF_PACKETS,
+        peer: false,
+    },
+    Traced {
+        proto: "ospfv3",
+        categories: OSPF_CATEGORIES,
+        packets: OSPF_PACKETS,
+        peer: false,
+    },
 ];
+
+fn traced(proto: Option<&str>) -> Option<&'static Traced> {
+    let proto = proto?;
+    TRACED.iter().find(|t| t.proto.eq_ignore_ascii_case(proto))
+}
 
 /// The request as the monitor layer takes it.
 fn spec(request: &MonitorRequest) -> Result<MonitorSpec, Status> {
@@ -57,12 +90,29 @@ fn spec(request: &MonitorRequest) -> Result<MonitorSpec, Status> {
     {
         return bad(format!("peer {peer}: not an address"));
     }
+    let proto = field(&request.proto);
+    let category = field(&request.category);
+    let gates = traced(proto.as_deref());
+    // The protocol's message types; with no protocol of these, any of
+    // theirs.
+    let packets: Vec<&str> = match gates {
+        Some(t) => t.packets.to_vec(),
+        None => {
+            let mut all: Vec<&str> = Vec::new();
+            for p in TRACED.iter().flat_map(|t| t.packets) {
+                if !all.contains(p) {
+                    all.push(p);
+                }
+            }
+            all
+        }
+    };
     let packet = match field(&request.packet).map(|p| p.to_ascii_lowercase()) {
         Some(p) if p == "all" => None,
-        Some(p) if !PACKETS.contains(&p.as_str()) => {
+        Some(p) if !packets.contains(&p.as_str()) => {
             return bad(format!(
                 "packet {p}: not one of all, {}",
-                PACKETS.join(", ")
+                packets.join(", ")
             ));
         }
         other => other,
@@ -74,20 +124,25 @@ fn spec(request: &MonitorRequest) -> Result<MonitorSpec, Status> {
         }
         other => other,
     };
-    let proto = field(&request.proto);
-    let category = field(&request.category);
     // No category opens every one of them.
     if request.trace {
-        if !proto
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("bgp"))
-            || category
-                .as_deref()
-                .is_some_and(|c| !BGP_TRACED.contains(&c))
+        let Some(gates) = gates else {
+            let protos: Vec<&str> = TRACED.iter().map(|t| t.proto).collect();
+            return bad(format!("trace: needs proto {}", protos.join(", ")));
+        };
+        if let Some(c) = category.as_deref()
+            && !gates.categories.contains(&c)
         {
             return bad(format!(
-                "trace: needs proto bgp, and a category of {} or none",
-                BGP_TRACED.join(", ")
+                "trace: {} has a category of {} or none",
+                gates.proto,
+                gates.categories.join(", ")
+            ));
+        }
+        if peer.is_some() && !gates.peer {
+            return bad(format!(
+                "trace: {} events name no neighbor address; leave peer out",
+                gates.proto
             ));
         }
         // A trace is an `info` event: a monitor that shows only
@@ -247,6 +302,38 @@ mod tests {
         assert_eq!(s.direction.as_deref(), Some("receive"));
     }
 
+    /// `monitor ospf …` and `monitor ospfv3 …`: every OSPF category.
+    #[test]
+    fn a_trace_request_names_an_ospf_gate() {
+        for proto in ["ospf", "ospfv3", "OSPF"] {
+            for (category, packet, direction) in [
+                ("", "", ""),
+                ("fsm", "", ""),
+                ("event", "", ""),
+                ("packet", "all", ""),
+                ("packet", "ls-update", "send"),
+            ] {
+                let request = MonitorRequest {
+                    proto: proto.into(),
+                    category: category.into(),
+                    packet: packet.into(),
+                    direction: direction.into(),
+                    trace: true,
+                    ..Default::default()
+                };
+                let s = spec(&request).unwrap_or_else(|e| panic!("{request:?}: {e}"));
+                assert!(s.trace);
+            }
+        }
+        // Without a protocol, any protocol's message type filters.
+        let s = spec(&MonitorRequest {
+            packet: "hello".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.packet.as_deref(), Some("hello"));
+    }
+
     /// `monitor bgp neighbor A`: every category traced per neighbor.
     #[test]
     fn a_trace_request_without_a_category_is_every_one() {
@@ -298,8 +385,39 @@ mod tests {
                 trace: true,
                 ..Default::default()
             },
+            // Not a BGP message type.
             MonitorRequest {
+                proto: "bgp".into(),
                 packet: "hello".into(),
+                ..Default::default()
+            },
+            // Not a message type of any protocol.
+            MonitorRequest {
+                packet: "hullo".into(),
+                ..Default::default()
+            },
+            // Not an OSPF category.
+            MonitorRequest {
+                proto: "ospf".into(),
+                category: "adj-in".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // Not an OSPF message type.
+            MonitorRequest {
+                proto: "ospfv3".into(),
+                category: "packet".into(),
+                packet: "update".into(),
+                trace: true,
+                ..Default::default()
+            },
+            // An OSPF event names no neighbor address: the gate would
+            // never open.
+            MonitorRequest {
+                proto: "ospf".into(),
+                category: "fsm".into(),
+                peer: "10.0.0.5".into(),
+                trace: true,
                 ..Default::default()
             },
             MonitorRequest {

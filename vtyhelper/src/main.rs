@@ -324,13 +324,15 @@ fn monitor_request(paths: &[CommandPath], json: bool) -> MonitorRequest {
     for path in paths {
         let value = path.name.clone();
         match (previous, path.name.as_str(), path.key.as_str()) {
-            ("monitor", "bgp", "") => {
+            ("monitor", "bgp" | "ospf" | "ospfv3", "") => {
                 request.proto = value;
                 request.trace = true;
             }
             ("proto", _, "name") => request.proto = value,
             ("neighbor", _, "address") => request.peer = value,
-            (_, "fsm" | "adj-in" | "adj-out", "") if request.trace => request.category = value,
+            (_, "fsm" | "adj-in" | "adj-out" | "event", "") if request.trace => {
+                request.category = value
+            }
             (_, _, "packet") => {
                 request.category = String::from("packet");
                 request.packet = value;
@@ -1080,6 +1082,32 @@ mod tests {
             (request.peer.as_str(), request.category.as_str()),
             ("10.0.0.5", "")
         );
+    }
+
+    #[test]
+    fn monitor_ospf_opens_the_gate_it_names() {
+        for proto in ["ospf", "ospfv3"] {
+            let event = [path("monitor", ""), path(proto, ""), path("event", "")];
+            let request = monitor_request(&event, false);
+            assert!(request.trace);
+            assert_eq!(
+                (request.proto.as_str(), request.category.as_str()),
+                (proto, "event")
+            );
+
+            let packet = [
+                path("monitor", ""),
+                path(proto, ""),
+                path("packet", ""),
+                path("ls-ack", "packet"),
+            ];
+            let request = monitor_request(&packet, false);
+            assert!(request.trace);
+            assert_eq!(
+                (request.category.as_str(), request.packet.as_str()),
+                ("packet", "ls-ack")
+            );
+        }
     }
 
     #[test]

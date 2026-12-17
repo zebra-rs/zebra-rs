@@ -8,7 +8,8 @@ and only when a commit turns the category on. This plan adds a `monitor`
 command that streams those events to the asking session, and lets a
 session open a trace gate for as long as it watches.
 
-Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874) and PR 3 open.**
+Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874) and PR 3
+(#2875) merged 2026-12-16; PR 4a (OSPF) open.**
 
 ## 0. What is already in the tree
 
@@ -26,6 +27,7 @@ Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874) and PR 3 open.**
 ```
 monitor log [proto P [category C] | peer A | severity error|warn|info | match WORD]
 monitor bgp [neighbor A] fsm | adj-in | adj-out | packet <type>   (PR 3, as built)
+monitor ospf | ospfv3  fsm | event | packet <type>                (PR 4a, as built)
 ```
 
 and the same from `vtyctl monitor …` (`--json` for one JSON object per
@@ -149,6 +151,19 @@ tells them apart.
 `packet … detail`: it changes nothing in the line, and a monitor has no
 way to ask for it.
 
+*(PR 4a, as built)* OSPF: the four `ospf_*_trace!` macros (every OSPF
+trace site) get the same second branch; the gate is
+`OspfTracing::monitor_packet` / `monitor_fsm` / `monitor_event`, with
+the instance's `proto` (`ospf` or `ospfv3`) in the `Gate`, so a monitor
+opens one version. The categories are `fsm`, `packet` and `event`;
+`packet` and `direction` narrow `packet`. Summary lines only: an FSM
+line the configuration shows under `detail` is not made for a monitor,
+and the packet branch says `detail = false`. An OSPF event has no
+`peer` field, so `peer` with an OSPF trace is refused (the gate could
+never open). The RPC's checks became a table, `TRACED` in
+`config/monitor.rs`: per protocol its categories, its message types,
+and whether its events name a neighbor.
+
 ### 2.4 The vty (PR 2)
 
 *(as built)* The CLI parser takes no sibling after a leaf, so a vty
@@ -173,7 +188,9 @@ returns.
 | 1 | Subscriber as registry + per-layer filters; `MonitorLayer`; the `Monitor` RPC; `vtyctl monitor`. Shows what is logged today — warnings, errors, configured traces — filtered, live, without the journal or root | no |
 | 2 | vty: `monitor log …` in `exec.yang`, `ExecCode::MONITOR`, the uncaptured `Monitor` branch of `vty.sh` | no |
 | 3 | BGP gates a session opens (`monitor bgp …`), target `zebra_monitor`, the overlay | yes |
-| 4 | IS-IS; OSPF v2 and v3 (one PR, one generic path); RIB / FIB | yes |
+| 4a | OSPF v2 and v3 (one generic path): `monitor ospf …`, `monitor ospfv3 …` | yes |
+| 4b | IS-IS. About 25 sites gate by hand (`should_trace_fsm()`, `should_trace_bfd()`) and log with no `proto` or `category`, some at `debug`: they become macros first | yes |
+| 4c | RIB / FIB: about 90 sites read the global toggles by hand, with no `proto` or `category` field | yes |
 
 Left out: typed best-path events (`gobgp monitor global rib`). They are
 not trace lines today and need new emit points in the Loc-RIB; a program
@@ -233,3 +250,11 @@ the same day; not individually confirmed:
 7. *(PR 3)* A monitor-opened event reaches every monitor whose filter
    matches it, not only the one that opened the gate: a line is made
    once, at the call site, for every subscriber.
+8. *(PR 4)* PR 4 is three PRs, smallest first: OSPF (every site already
+   goes through a macro), then IS-IS, then RIB / FIB (§3).
+9. *(PR 4a)* An OSPF monitor opens a category of one version — `fsm`,
+   `event`, `packet` with a type and a direction — not the finer
+   `fsm ifsm|nfsm` or `spf` / `lsdb` / `bfd` of the configuration: the
+   request has no field for them, and the volume is small. Summary
+   lines only, as BGP (no `detail`). No neighbor: the events have no
+   `peer` field.

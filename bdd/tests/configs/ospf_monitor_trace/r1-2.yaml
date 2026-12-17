@@ -1,0 +1,12 @@
+# r1 with the link taken out of both areas: both adjacencies go down.
+interface:
+- if-name: r1-r2
+  ipv4:
+    address: 10.0.12.1/30
+  ipv6:
+    address: 2001:db8:12::1/64
+router:
+  ospf:
+    router-id: 1.1.1.1
+  ospfv3:
+    router-id: 1.1.1.1
