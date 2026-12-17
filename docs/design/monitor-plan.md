@@ -8,11 +8,11 @@ and only when a commit turns the category on. This plan adds a `monitor`
 command that streams those events to the asking session, and lets a
 session open a trace gate for as long as it watches.
 
-Status: **plan written 2026-12-16; PR 1 (#2873), PR 2 (#2874), PR 3
-(#2875), PR 4a (#2879, OSPF) and PR 4b (#2881, IS-IS) merged
-2026-12-16; PR 4c (RIB / FIB) open.**
+Status: **done.** Plan written 2026-12-16; every PR merged the same day:
+PR 1 (#2873), PR 2 (#2874), PR 3 (#2875), PR 4a (#2879, OSPF), PR 4b
+(#2881, IS-IS), PR 4c (#2882, RIB / FIB). What it left open is in §7.
 
-## 0. What is already in the tree
+## 0. What was in the tree before PR 1
 
 | Piece | State |
 |---|---|
@@ -221,12 +221,12 @@ returns.
 
 | PR | What | Gate change |
 |---|---|---|
-| 1 | Subscriber as registry + per-layer filters; `MonitorLayer`; the `Monitor` RPC; `vtyctl monitor`. Shows what is logged today — warnings, errors, configured traces — filtered, live, without the journal or root | no |
-| 2 | vty: `monitor log …` in `exec.yang`, `ExecCode::MONITOR`, the uncaptured `Monitor` branch of `vty.sh` | no |
-| 3 | BGP gates a session opens (`monitor bgp …`), target `zebra_monitor`, the overlay | yes |
-| 4a | OSPF v2 and v3 (one generic path): `monitor ospf …`, `monitor ospfv3 …` | yes |
-| 4b | IS-IS. About 25 sites gate by hand (`should_trace_fsm()`, `should_trace_bfd()`) and log with no `proto` or `category`, some at `debug`: they become macros first *(as built: 12 FSM sites, 8 BFD sites, §2.3)* | yes |
-| 4c | RIB / FIB: about 90 sites read the global toggles by hand, with no `proto` or `category` field *(as built: 68 sites, §2.3)* | yes |
+| 1 (#2873) | Subscriber as registry + per-layer filters; `MonitorLayer`; the `Monitor` RPC; `vtyctl monitor`. Shows what is logged today — warnings, errors, configured traces — filtered, live, without the journal or root | no |
+| 2 (#2874) | vty: `monitor log …` in `exec.yang`, `ExecCode::MONITOR`, the uncaptured `Monitor` branch of `vty.sh` | no |
+| 3 (#2875) | BGP gates a session opens (`monitor bgp …`), target `zebra_monitor`, the overlay | yes |
+| 4a (#2879) | OSPF v2 and v3 (one generic path): `monitor ospf …`, `monitor ospfv3 …` | yes |
+| 4b (#2881) | IS-IS. About 25 sites gate by hand (`should_trace_fsm()`, `should_trace_bfd()`) and log with no `proto` or `category`, some at `debug`: they become macros first *(as built: 12 FSM sites, 8 BFD sites, §2.3)* | yes |
+| 4c (#2882) | RIB / FIB: about 90 sites read the global toggles by hand, with no `proto` or `category` field *(as built: 68 sites, §2.3)* | yes |
 
 Left out: typed best-path events (`gobgp monitor global rib`). They are
 not trace lines today and need new emit points in the Loc-RIB; a program
@@ -245,6 +245,23 @@ that wants them has BMP's `loc-rib` (`bgp-bmp-plan.md`).
   the monitor output and **not** in the daemon log (mutation-check that
   negative first); after the client is killed a second flap traces
   nothing; `show running-config` unchanged.
+
+*(as built)*
+
+| PR | Tests |
+|---|---|
+| 1 | `rib/monitor.rs` unit tests; the subscriber stack under one capture subscriber (`test_log.rs`) |
+| 2 | `config/monitor_tests.rs` (the parsed paths), `vtyhelper` `monitor_request` tests, `vty/tests/monitor/run.py` (CI job `vty exit hook`: Ctrl-C leaves the shell at its prompt) |
+| 3 | BDD `bgp_monitor_trace`, with `tests/scripts/monitor_to_file.sh` (removing its file stops the client) |
+| 4a | BDD `ospf_monitor_trace` |
+| 4b | BDD `isis_monitor_trace` |
+| 4c | BDD `rib_monitor_trace` |
+
+Each BDD feature follows the shape of PR 3's: a monitor that traces, a
+plain one that opens nothing, the log negative, the gate closing when
+the client goes, and a new monitor opening it again (which proves the
+plain one still runs). Every log negative and every closed-gate
+negative was checked on a mutant that breaks it.
 
 ## 5. Risks
 
@@ -305,3 +322,48 @@ the same day; not individually confirmed:
     trace site, named as the configuration names them, the `fib l2`
     ones alone (`vxlan`, `fdb`, `mdb`). `task` is left out. The
     `println!` trace lines go to the log.
+
+## 7. Left open
+
+**Decisions to confirm.** Everything in §6 but 2, which the maintainer
+kept, is the implementer's choice and has not been confirmed.
+
+**Not offered by `monitor … --trace`:**
+
+- BGP's instance categories (`update-group`, `sharding`, `vpn`,
+  `label`, `srv6`, `vrf`, `bfd`, `bmp`): only those traced per neighbor
+  (§2.3).
+- The finer OSPF toggles (`fsm ifsm|nfsm`, `spf`, `lsdb`, `bfd`) and the
+  IS-IS `level`: a monitor opens the whole category, at both levels
+  (decisions 9, 10).
+- `detail`, in every protocol: summary lines only.
+- The `system tracing` categories with no trace site (`rib
+  redistribute`, `rib label`, `rib static`, `rib vrf`, `fib kernel`,
+  `fib label`, `fib neighbor`, `fib interface`, `fib l2 bridge`) and
+  `task` (decision 11).
+- Typed best-path events (§3): BMP's `loc-rib` covers programs.
+- `TOKIO_CONSOLE=1` runs no monitor (§5).
+
+**Found, not fixed:**
+
+- The book's `jq` recipes read `.proto` and `.message` at the top level
+  (`ch-02-10-bgp-tracing.md` line 17, `ch-03-03-protocol-logging.md`
+  "Using jq", `ch-03-05-logging-troubleshooting.md`), but
+  `--log-format json` puts them under `.fields`: as written they match
+  nothing.
+- `ch-03-06-rib-fib-tracing.md`: the FIB table has no `link` row, and
+  the "Instrumented vs reserved" note leaves `fib link` and `fib vrf`
+  out of the instrumented list, though both have trace sites (and a
+  monitor, PR 4c).
+
+**Owed at the next release cut:** CHANGELOG lines for PR 1 to 4c, and
+upgrade notes for what changed in the log:
+
+- IS-IS (PR 4b): the `fsm nfsm` and `bfd` lines carry `proto` and
+  `category`; three `bfd` lines are `info`, not `debug`, so with
+  `tracing bfd` they are in the log at the default level; packet lines
+  carry a `packet` field.
+- RIB / FIB (PR 4c): every trace line carries `proto` (`rib` / `fib`)
+  and `category`; the `println!` trace lines are in the log, no longer
+  on standard output.
+- Every log filter, `RUST_LOG`'s too, gets `zebra_monitor=off` (PR 3).
