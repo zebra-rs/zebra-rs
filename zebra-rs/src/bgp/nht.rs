@@ -512,6 +512,7 @@ mod tests {
                 segs: vec![],
                 seg_encap: None,
             }],
+            covering: None,
         }
     }
 
@@ -598,6 +599,7 @@ mod tests {
             reachable: false,
             metric: 7,
             nexthops: vec![],
+            covering: None,
         };
         assert_eq!(
             c.update(0, nh, &gone),

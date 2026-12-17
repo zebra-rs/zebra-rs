@@ -2702,6 +2702,7 @@ mod instance {
                 reachable,
                 metric: 0,
                 nexthops: Vec::new(),
+                covering: None,
             },
         });
         bgp.event_upkeep();

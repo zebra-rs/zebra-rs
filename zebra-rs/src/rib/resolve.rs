@@ -171,8 +171,18 @@ fn rib_resolve_v4_inner(
     if !opt.allow_default() && prefix.prefix_len() == 0 {
         return Resolve::NotFound;
     }
+    rib_resolve_entries(table, entries.iter(), opt, depth)
+}
 
-    for entry in entries.iter() {
+/// The step of [`rib_resolve`] at one prefix: the first of `entries`
+/// that resolves, in their order.
+pub(crate) fn rib_resolve_entries<'a>(
+    table: &PrefixMap<Ipv4Net, RibEntries>,
+    entries: impl Iterator<Item = &'a RibEntry>,
+    opt: &ResolveOpt,
+    depth: u8,
+) -> Resolve {
+    for entry in entries {
         if !entry_resolvable(entry) {
             continue;
         }
@@ -221,8 +231,17 @@ fn rib_resolve_v6_inner(
     if !opt.allow_default() && prefix.prefix_len() == 0 {
         return Resolve::NotFound;
     }
+    rib_resolve_entries_v6(table, entries.iter(), opt, depth)
+}
 
-    for entry in entries.iter() {
+/// IPv6 sibling of [`rib_resolve_entries`].
+pub(crate) fn rib_resolve_entries_v6<'a>(
+    table: &PrefixMap<Ipv6Net, RibEntries>,
+    entries: impl Iterator<Item = &'a RibEntry>,
+    opt: &ResolveOpt,
+    depth: u8,
+) -> Resolve {
+    for entry in entries {
         if !entry_resolvable(entry) {
             continue;
         }
