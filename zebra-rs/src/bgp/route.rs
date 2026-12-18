@@ -2979,6 +2979,25 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         flipped
     }
 
+    /// [`Self::set_nexthop_state`] for the candidates that track `nh` as
+    /// an SRv6 SID.
+    pub fn set_sid_nexthop_state(
+        &mut self,
+        prefix: P,
+        nh: std::net::IpAddr,
+        state: super::nht::NexthopState,
+    ) {
+        let Some(cands) = self.0.get_mut(&prefix) else {
+            return;
+        };
+        for c in cands.iter_mut() {
+            if c.attr.srv6_l3_sid().is_some() && super::nht::nht_tracked_target(c) == Some(nh) {
+                c.nexthop_reachable = state.reachable;
+                c.igp_metric = state.metric;
+            }
+        }
+    }
+
     /// Give `rib`, a row a soft-in replay rebuilt from the Adj-RIB-In,
     /// the NHT state of the Loc-RIB row it replaces: the Adj-RIB-In row
     /// was stored before NHT stamped anything, so it reads reachable at
@@ -5052,8 +5071,8 @@ fn nht_track_received(bgp: &mut BgpTop, rib: &mut BgpRib, dep: super::nht::NhtDe
     let Some(nh) = super::nht::nht_target(&rib.attr) else {
         return;
     };
-    let (needs_register, _) = cache.track(0, nh, dep);
-    let state = cache.state(0, nh);
+    let (needs_register, _) = cache.track(0, nh, dep.clone());
+    let state = cache.state_for_attr(0, nh, &dep, &rib.attr);
     rib.nexthop_reachable = state.reachable;
     rib.igp_metric = state.metric;
     if needs_register {
@@ -5085,7 +5104,7 @@ fn nht_track_received_attr(
     let Some(nh) = super::nht::nht_target(attr) else {
         return super::nht::NexthopState::UNTRACKED;
     };
-    let (needs_register, _) = cache.track(0, nh, dep);
+    let (needs_register, _) = cache.track(0, nh, dep.clone());
     if needs_register {
         let _ = bgp.rib_client.send(rib::Message::NexthopRegister {
             proto: "bgp".to_string(),
@@ -5093,7 +5112,7 @@ fn nht_track_received_attr(
             vrf_id: 0,
         });
     }
-    cache.state(0, nh)
+    cache.state_for_attr(0, nh, &dep, attr)
 }
 
 /// NHT for a received MUP **segment** route (DSD or ISD): register its
@@ -5563,19 +5582,23 @@ pub fn route_ipv4_update_batch(
     // per-prefix dispatch (a futex wake + attr clone each) to one per
     // shard. Best-path + advertise happen asynchronously on the event
     // loop (`process_shard_result`). NHT registers per prefix in main
-    // (a no-op when NHT is off); reachability is shared (same attr).
+    // (a no-op when NHT is off). The state is shared (same attr) except
+    // for a prefix that would resolve the next hop through itself, so
+    // each shard gets one batch per state.
     if let Some(pool) = shards {
-        let mut per_shard: Vec<Vec<Ipv4Nlri>> = vec![Vec::new(); pool.n()];
-        let mut state = super::nht::NexthopState::UNTRACKED;
+        let mut per_shard: Vec<
+            std::collections::BTreeMap<super::nht::NexthopState, Vec<Ipv4Nlri>>,
+        > = vec![std::collections::BTreeMap::new(); pool.n()];
         for nlri in prefixes {
-            state = nexthop_state(bgp, nlri.prefix);
+            let state = nexthop_state(bgp, nlri.prefix);
             let idx = pool.shard_of(std::net::IpAddr::V4(nlri.prefix.addr()));
-            per_shard[idx].push(nlri.clone());
+            per_shard[idx].entry(state).or_default().push(nlri.clone());
         }
-        for (idx, nlris) in per_shard.into_iter().enumerate() {
-            if nlris.is_empty() {
-                continue;
-            }
+        for (idx, (state, nlris)) in per_shard
+            .into_iter()
+            .enumerate()
+            .flat_map(|(idx, batches)| batches.into_iter().map(move |b| (idx, b)))
+        {
             pool.dispatch(
                 idx,
                 ShardMsg::RouteBatchV4(super::shard::msg::ShardRouteBatchV4 {
@@ -5603,8 +5626,8 @@ pub fn route_ipv4_update_batch(
     // the shard (`compute_policy: true` — it holds the peer's policy via
     // `PolicyReplace`), so policy is applied in exactly one place at every
     // N and the main-side par_iter is gone. NHT registers on the raw attr
-    // (as the N>1 path does; reachability is shared across the UPDATE's
-    // prefixes — one attr); a next hop the policy sets comes back as a
+    // (as the N>1 path does) and gates each prefix on its own, since a
+    // prefix may hold the next hop itself; a next hop the policy sets comes back as a
     // `TrackNexthopV4`, which the reduce tracks. `reduce_bestpath_v4_nht_fib` runs the
     // NHT-untrack + FIB + advertise-job post-work, the same routine the
     // N>1 reduce uses; the out-policy advertise is deferred to Phase B/C.

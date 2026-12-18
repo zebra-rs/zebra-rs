@@ -6723,15 +6723,22 @@ impl Bgp {
             CacheChange::Unchanged => {}
             // Gate flipped, or the IGP cost moved → full re-eval:
             // best-path, advertise, install.
-            CacheChange::Selection(deps) => {
-                let state = self.nexthop_cache.state(vrf_id, nh);
-                self.nht_reeval_deps(vrf_id, nh, state, deps)
-            }
+            CacheChange::Selection(deps) => self.nht_reeval_deps(vrf_id, nh, deps),
             // PE still reachable but its transport rerouted → only the
             // fully-resolved VPN FIB entry is stale; re-install it
             // without re-advertising (best-path is unchanged).
             CacheChange::Transport(deps) => {
                 for dep in deps {
+                    self.nht_reinstall_transport(vrf_id, nh, dep);
+                }
+            }
+            // Still reachable at the same cost, but the covering route
+            // moved and flipped the gate of the prefixes in `moved`:
+            // re-evaluate only those. The other deps see at most a
+            // transport change.
+            CacheChange::Gate { moved, rest } => {
+                self.nht_reeval_deps(vrf_id, nh, moved);
+                for dep in rest {
                     self.nht_reinstall_transport(vrf_id, nh, dep);
                 }
             }
@@ -6746,8 +6753,7 @@ impl Bgp {
     /// [`NexthopCache::track_restated`]: super::nht::NexthopCache::track_restated
     pub(super) fn nht_restated_drain(&mut self) {
         for (nh, deps) in self.nexthop_cache.take_restated() {
-            let state = self.nexthop_cache.state(0, nh);
-            self.nht_reeval_deps(0, nh, state, deps);
+            self.nht_reeval_deps(0, nh, deps);
         }
     }
 
@@ -7071,12 +7077,12 @@ impl Bgp {
     /// imported route only becomes best-path here, so this is where the
     /// VRF dataplane install is triggered.
     /// Full re-evaluation — best-path, advertise, install — of the
-    /// prefixes that depend on `nh`, whose reachability is `reachable`.
+    /// prefixes that depend on `nh`, each with the state the cache gives
+    /// its path ([`super::nht::NexthopCache::state_for`]).
     fn nht_reeval_deps(
         &mut self,
         vrf_id: u32,
         nh: std::net::IpAddr,
-        state: super::nht::NexthopState,
         deps: Vec<super::nht::NhtDep>,
     ) {
         // At N>1, batch the v4-unicast re-evals per shard — every one of
@@ -7085,20 +7091,30 @@ impl Bgp {
         // release path; a first-seen next-hop can release a whole table's
         // worth of held routes at once). Non-v4 deps (v6 / LU / VPN /
         // EVPN / SR-Policy) stay on the inline sync-shard path.
+        //
+        // A unicast dep stays gated off while `nh` is reachable if its
+        // prefix would take `nh`'s resolution away; that differs per
+        // prefix, so each shard gets one batch per state.
         let mut inline: Vec<super::nht::NhtDep> = Vec::new();
         if let Some(pool) = self.shards.as_ref() {
-            let mut per_shard: Vec<Vec<bgp_packet::Ipv4Nlri>> = vec![Vec::new(); pool.n()];
+            let mut per_shard: Vec<
+                std::collections::BTreeMap<super::nht::NexthopState, Vec<bgp_packet::Ipv4Nlri>>,
+            > = vec![std::collections::BTreeMap::new(); pool.n()];
             for dep in deps {
                 match dep {
                     super::nht::NhtDep::V4(p) => {
+                        let state = self.nexthop_cache.state_for(vrf_id, nh, &dep);
                         let idx = pool.shard_of(std::net::IpAddr::V4(p.addr()));
-                        per_shard[idx].push(bgp_packet::Ipv4Nlri { id: 0, prefix: p });
+                        per_shard[idx]
+                            .entry(state)
+                            .or_default()
+                            .push(bgp_packet::Ipv4Nlri { id: 0, prefix: p });
                     }
                     other => inline.push(other),
                 }
             }
-            for (idx, nlris) in per_shard.into_iter().enumerate() {
-                if !nlris.is_empty() {
+            for (idx, batches) in per_shard.into_iter().enumerate() {
+                for (state, nlris) in batches {
                     pool.dispatch(
                         idx,
                         super::shard::ShardMsg::NexthopReachableBatchV4 { nlris, nh, state },
@@ -7109,7 +7125,16 @@ impl Bgp {
             inline.extend(deps);
         }
         for dep in inline {
+            let state = self.nexthop_cache.state_for(vrf_id, nh, &dep);
             self.nht_reeval_dep(vrf_id, nh, state, dep);
+        }
+    }
+
+    /// Follow `no-fib-install` in the self-resolution gate and
+    /// re-evaluate the paths it holds off or lets back in.
+    pub(super) fn nht_set_install_suppressed(&mut self, on: bool) {
+        for (vrf_id, nh, deps) in self.nexthop_cache.set_install_suppressed(on) {
+            self.nht_reeval_deps(vrf_id, nh, deps);
         }
     }
 
@@ -7219,8 +7244,8 @@ impl Bgp {
                 .unwrap_or(keys[0]);
             batches.entry(key).or_default().push(dep);
         }
-        for ((vrf_id, nh, state), deps) in batches {
-            self.nht_reeval_deps(vrf_id, nh, state, deps);
+        for ((vrf_id, nh, _), deps) in batches {
+            self.nht_reeval_deps(vrf_id, nh, deps);
         }
         // The pool owns IPv4-unicast selection at N>1, so its shards walk
         // their own untracked prefixes; main walks the rest below.
@@ -7279,6 +7304,11 @@ impl Bgp {
             }
             NhtDep::V6(p) => {
                 self.shard.v6.set_nexthop_state(*p, nh, state);
+                // A row tracking an SRv6 SID keeps the ungated state
+                // (`NexthopCache::state_for_attr`). SIDs are IPv6, so no
+                // IPv4 dep is gated on one.
+                let ungated = self.nexthop_cache.state(vrf_id, nh);
+                self.shard.v6.set_sid_nexthop_state(*p, nh, ungated);
                 self.shard.v6.select_best_path(*p)
             }
             NhtDep::V4lu(p) => {
@@ -10339,6 +10369,10 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/addpath_nht_review.rs"]
 mod addpath_nht_review_tests;
+
+#[cfg(test)]
+#[path = "tests/nht_self_resolve.rs"]
+mod nht_self_resolve_tests;
 
 #[cfg(test)]
 #[path = "tests/igp_metric.rs"]
