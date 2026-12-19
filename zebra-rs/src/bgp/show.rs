@@ -855,21 +855,28 @@ struct Srv6ServiceSidJson {
     local: bool,
 }
 
-/// An EVPN row's attribute the way the show commands print it: a Type-5
-/// whose originator transposed its SRv6 L3 Service SID (RFC 9252 §4,
-/// §6.5) shows the whole SID, put back together from the route's 24-bit
-/// label field. Every other row shows its attribute as it is.
-fn evpn_attr_shown<'a>(prefix: &EvpnPrefix, rib: &'a BgpRib) -> std::borrow::Cow<'a, BgpAttr> {
-    if let EvpnPrefix::IpPrefix { .. } = prefix
-        && let Some(ps) = rib.attr.prefix_sid.as_ref()
-        && ps.has_transposed_sid()
-    {
-        let label = rib.label.map(|l| l.label).unwrap_or(0);
-        let mut attr = (*rib.attr).clone();
-        attr.prefix_sid = Some(ps.untransposed(label, bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS));
-        return std::borrow::Cow::Owned(attr);
+/// An EVPN row's attribute the way the show commands print it: a route
+/// whose originator transposed its SRv6 Service SID (RFC 9252 §4, §6)
+/// shows the whole SID, put back together from the route's 24-bit label
+/// field (Label1, or the PMSI Tunnel label of a Type-3). Every other row
+/// shows its attribute as it is.
+fn evpn_attr_shown(rib: &BgpRib) -> std::borrow::Cow<'_, BgpAttr> {
+    match super::route::evpn_srv6_prefix_sid(rib) {
+        Some(std::borrow::Cow::Owned(ps)) => {
+            let mut attr = (*rib.attr).clone();
+            attr.prefix_sid = Some(ps);
+            std::borrow::Cow::Owned(attr)
+        }
+        _ => std::borrow::Cow::Borrowed(&rib.attr),
     }
-    std::borrow::Cow::Borrowed(&rib.attr)
+}
+
+/// Whether an EVPN row's originator transposed an SRv6 Service SID.
+fn evpn_transposed(rib: &BgpRib) -> bool {
+    rib.attr
+        .prefix_sid
+        .as_ref()
+        .is_some_and(|ps| ps.has_transposed_sid())
 }
 
 fn evpn_route_json(rd: &RouteDistinguisher, prefix: &EvpnPrefix, rib: &BgpRib) -> EvpnRouteJson {
@@ -890,7 +897,7 @@ fn evpn_route_json(rd: &RouteDistinguisher, prefix: &EvpnPrefix, rib: &BgpRib) -
         attrs: common_route_attrs(rib),
         extended_communities: (!ecom.is_empty()).then_some(ecom),
         srv6_sids: {
-            let shown = evpn_attr_shown(prefix, rib);
+            let shown = evpn_attr_shown(rib);
             shown
                 .srv6_l2_sids()
                 .map(sid_json("l2"))
@@ -1735,10 +1742,11 @@ fn show_adj_rib_routes_evpn<D: RibDirection>(
 
                 write_evpn_path_attrs(
                     &mut buf,
-                    &evpn_attr_shown(prefix, rib),
+                    &evpn_attr_shown(rib),
                     rib.is_originated(),
                     path_level_esi(prefix, rib.esi),
                     rib.evpn_gw_ip,
+                    evpn_transposed(rib),
                 )?;
             }
         }
@@ -5671,6 +5679,7 @@ fn write_evpn_path_attrs(
     originated: bool,
     esi: Option<[u8; 10]>,
     gateway: Option<std::net::IpAddr>,
+    transposed: bool,
 ) -> std::fmt::Result {
     const PAD: &str = "                    ";
 
@@ -5687,8 +5696,15 @@ fn write_evpn_path_attrs(
     } else {
         "Remote SID"
     };
+    // A SID its originator transposed (RFC 9252 §4) is shown whole, put
+    // back together by the caller, and says so.
+    let how = if transposed { ", transposed" } else { "" };
     for (sid, behavior) in attr.srv6_l2_sids().chain(attr.srv6_l3_sids()) {
-        writeln!(buf, "{PAD}{kind}: {sid} ({})", srv6_behavior_name(behavior))?;
+        writeln!(
+            buf,
+            "{PAD}{kind}: {sid} ({}{how})",
+            srv6_behavior_name(behavior)
+        )?;
     }
 
     // The Ethernet Segment this route's MAC (Type-2) or prefix (Type-5) sits
@@ -5719,7 +5735,9 @@ fn write_evpn_path_attrs(
         writeln!(
             buf,
             "{PAD}PMSI: {}",
-            format_pmsi_tunnel(pmsi, !super::route::attr_has_encap_ec(attr))
+            // A transposed End.DT2M's Function rides in the field (RFC
+            // 9252 §6.3): a label, as under MPLS.
+            format_pmsi_tunnel(pmsi, transposed || !super::route::attr_has_encap_ec(attr))
         )?;
     }
     if let Some(com) = &attr.com {
@@ -5903,10 +5921,11 @@ fn show_bgp_evpn(
             // only when the attribute is present.
             write_evpn_path_attrs(
                 &mut buf,
-                &evpn_attr_shown(prefix, rib),
+                &evpn_attr_shown(rib),
                 rib.is_originated(),
                 path_level_esi(prefix, rib.esi),
                 rib.evpn_gw_ip,
+                evpn_transposed(rib),
             )?;
 
             // Line 4 (Type-9 only): RFC 9572 §5.3.1 inter-AS DF election among
@@ -7149,7 +7168,7 @@ mod evpn_show_tests {
         };
 
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &attr, false, None, None).unwrap();
+        write_evpn_path_attrs(&mut buf, &attr, false, None, None, false).unwrap();
 
         let pad = " ".repeat(20);
         let expected = format!(
@@ -7174,7 +7193,7 @@ mod evpn_show_tests {
         };
 
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &attr, false, None, None).unwrap();
+        write_evpn_path_attrs(&mut buf, &attr, false, None, None, false).unwrap();
 
         let pad = " ".repeat(20);
         assert_eq!(
@@ -7196,7 +7215,7 @@ mod evpn_show_tests {
         };
 
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &attr, false, None, None).unwrap();
+        write_evpn_path_attrs(&mut buf, &attr, false, None, None, false).unwrap();
 
         let pad = " ".repeat(20);
         assert_eq!(buf, format!("{pad}Cluster list: 10.0.0.2\n"));
@@ -7216,7 +7235,7 @@ mod evpn_show_tests {
         };
 
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &attr, false, None, None).unwrap();
+        write_evpn_path_attrs(&mut buf, &attr, false, None, None, false).unwrap();
 
         let pad = " ".repeat(20);
         let expected = format!(
@@ -7234,7 +7253,7 @@ mod evpn_show_tests {
     #[test]
     fn write_path_attrs_empty_attr_writes_nothing() {
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &BgpAttr::default(), false, None, None).unwrap();
+        write_evpn_path_attrs(&mut buf, &BgpAttr::default(), false, None, None, false).unwrap();
         assert!(buf.is_empty());
     }
 
@@ -7247,7 +7266,15 @@ mod evpn_show_tests {
         let pad = " ".repeat(20);
 
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &BgpAttr::default(), false, Some(esi), gateway).unwrap();
+        write_evpn_path_attrs(
+            &mut buf,
+            &BgpAttr::default(),
+            false,
+            Some(esi),
+            gateway,
+            false,
+        )
+        .unwrap();
         assert_eq!(
             buf,
             format!(
@@ -7257,8 +7284,15 @@ mod evpn_show_tests {
         );
 
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &BgpAttr::default(), false, Some([0; 10]), gateway)
-            .unwrap();
+        write_evpn_path_attrs(
+            &mut buf,
+            &BgpAttr::default(),
+            false,
+            Some([0; 10]),
+            gateway,
+            false,
+        )
+        .unwrap();
         assert_eq!(buf, format!("{pad}Gateway IP: 2001:db8:20::1\n"));
     }
 
@@ -7282,7 +7316,7 @@ mod evpn_show_tests {
         };
 
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &attr, false, None, None).unwrap();
+        write_evpn_path_attrs(&mut buf, &attr, false, None, None, false).unwrap();
 
         let pad = " ".repeat(20);
         assert_eq!(
@@ -7315,7 +7349,7 @@ mod evpn_show_tests {
             };
 
             let mut buf = String::new();
-            write_evpn_path_attrs(&mut buf, &attr, true, None, None).unwrap();
+            write_evpn_path_attrs(&mut buf, &attr, true, None, None, false).unwrap();
 
             let pad = " ".repeat(20);
             assert_eq!(
@@ -7357,7 +7391,7 @@ mod evpn_show_tests {
         };
 
         let mut buf = String::new();
-        write_evpn_path_attrs(&mut buf, &attr, false, None, None).unwrap();
+        write_evpn_path_attrs(&mut buf, &attr, false, None, None, false).unwrap();
 
         let pad = " ".repeat(20);
         assert_eq!(

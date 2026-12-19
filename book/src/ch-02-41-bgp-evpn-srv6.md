@@ -72,8 +72,8 @@ binding the routes carry: a per-VNI `End.DT2U` on every Type-2 and an
 
 | | VXLAN | SRv6 | MPLS |
 |---|---|---|---|
-| Type-2 service binding | VNI (NLRI label field) | **End.DT2U SID** (SRv6 L2 Services attribute) | service label (NLRI label field) |
-| Type-3 BUM binding | VNI (PMSI) | **End.DT2M SID** (SRv6 L2 Services attribute) | BUM service label (PMSI) |
+| Type-2 service binding | VNI (NLRI label field) | **End.DT2U SID** (SRv6 L2 Services attribute; its Function in the NLRI label field) | service label (NLRI label field) |
+| Type-3 BUM binding | VNI (PMSI) | **End.DT2M SID** (SRv6 L2 Services attribute; its Function in the PMSI label) | BUM service label (PMSI) |
 | Next hop | local VTEP | **local VTEP address** | router-id |
 
 A receiver classifies by the SID's presence — the SRv6 L2 Services
@@ -83,6 +83,48 @@ the same way: an IMET carrying an `End.DT2M` SID populates only SRv6
 replication slots and never enters the VXLAN head-end flood set (an MPLS
 BUM-label IMET likewise stays out), so a mixed-encapsulation fabric cannot
 deliver a BUM frame twice.
+
+### SID transposition
+
+By default zebra-rs sends its SRv6 L2 Service SIDs **transposed** (RFC 9252
+§4, §6), as FRR and the vendor stacks do: the SID in the attribute is the
+bare locator, its SID Structure says where the Function goes, and the
+Function travels in the route's 24-bit label field, high-order. That field
+is Label1 of a Type-2 or a VPWS Type-1, and the PMSI Tunnel label of an
+ingress-replication Type-3. The VNI is then the route target's, never the
+label's. A receiver puts every transposed SID it gets back together,
+whatever its own setting, and also accepts a whole SID with Implicit NULL
+(`0x000030`) or with the VNI in the label field.
+
+```
+router:
+  bgp:
+    segment-routing:
+      srv6:
+        transposition: false
+```
+
+`transposition false` sends the whole SIDs with the VNI in the label
+fields, as zebra-rs did before. Set it while older zebra-rs PEs remain:
+they take a transposed route's Function for its VNI. Changing it
+re-advertises the routes in place, with no session reset. The same knob
+covers L3VPN and EVPN Type-5
+([SID transposition](ch-02-05-bgp-l3vpn-srv6.md#sid-transposition)). A
+structure whose Function is wider than 20 bits is always sent whole, and so
+is the End.DT2M of an IMET whose PMSI tunnel is not ingress replication.
+The E-Tree leaf-label route is not transposed: its End.DT2M carries the
+leaf argument whole.
+
+`show bgp evpn` prints a transposed SID whole, marked `transposed`, and the
+PMSI field as `label`:
+
+```
+ *>  [3]:[0]:[128]:[2001:db8::1]
+                    2001:db8::1                0    100      0 i
+                    Remote SID: fcbb:bbbb:1:40:: (End.DT2M, transposed)
+                    Extended community: RT:65001:10 ET:8
+                    PMSI: ingress-replication endpoint:2001:db8::1 label:16384
+```
 
 ## Forwarding
 
@@ -117,17 +159,17 @@ pe1>show bgp evpn
 Route Distinguisher: 10.0.0.1:100
  *>  [2]:[0]:[48]:[ce:c5:b5:8f:b5:e4]
                     2001:db8::1                0         32768 i
-                    Local SID: fcbb:bbbb:1:41:: (End.DT2U)
+                    Local SID: fcbb:bbbb:1:41:: (End.DT2U, transposed)
                     Extended community: RT:65001:100 ET:8
  *>  [3]:[0]:[128]:[2001:db8::1]
                     2001:db8::1                0         32768 i
-                    Local SID: fcbb:bbbb:1:40:: (End.DT2M)
+                    Local SID: fcbb:bbbb:1:40:: (End.DT2M, transposed)
                     Extended community: RT:65001:100 ET:8
-                    PMSI: ingress-replication endpoint:2001:db8::1 vni:100
+                    PMSI: ingress-replication endpoint:2001:db8::1 label:16384
 Route Distinguisher: 10.0.0.2:100
  *>  [2]:[0]:[48]:[ca:c4:f0:78:ef:a5]
                     2001:db8::2                0    100      0 i
-                    Remote SID: fcbb:bbbb:2:41:: (End.DT2U)
+                    Remote SID: fcbb:bbbb:2:41:: (End.DT2U, transposed)
                     Extended community: RT:65001:100 ET:8
 ```
 

@@ -61,12 +61,12 @@ Feature: A route reflector preserves EVPN SRv6 L2 service SIDs
     Given the test topology exists
     # The RR itself holds the route with the SID it must pass on.
     Then show command "show bgp evpn" in namespace "rr" should eventually contain "Remote SID: fcbb:bbbb:1:"
-    And show command "show bgp evpn" in namespace "rr" should contain "(End.DT2M)"
+    And show command "show bgp evpn" in namespace "rr" should contain "(End.DT2M"
 
   Scenario: pe2 receives the reflected Type-3 with the SID intact
     Given the test topology exists
     Then show command "show bgp evpn" in namespace "pe2" should eventually contain "Remote SID: fcbb:bbbb:1:"
-    And show command "show bgp evpn" in namespace "pe2" should contain "(End.DT2M)"
+    And show command "show bgp evpn" in namespace "pe2" should contain "(End.DT2M"
     # pe2 has no locator, so nothing here can be self-originated.
     And show command "show bgp evpn" in namespace "pe2" should not contain "Local SID:"
     # RFC 4456: the reflector stamps its own identity on what it passes on.
@@ -77,7 +77,7 @@ Feature: A route reflector preserves EVPN SRv6 L2 service SIDs
     Given the test topology exists
     When I execute "bridge fdb add aa:bb:cc:dd:ee:01 dev host0 master static" in namespace "pe1"
     Then show command "show bgp evpn" in namespace "pe2" should eventually contain "aa:bb:cc:dd:ee:01"
-    And show command "show bgp evpn" in namespace "pe2" should eventually contain "(End.DT2U)"
+    And show command "show bgp evpn" in namespace "pe2" should eventually contain "(End.DT2U"
     # The SID survived reflection well enough to bind in the MAC table —
     # the reflected route is usable, not merely present.
     And show command "show l2 mac table" in namespace "pe2" should eventually contain "aa:bb:cc:dd:ee:01"
