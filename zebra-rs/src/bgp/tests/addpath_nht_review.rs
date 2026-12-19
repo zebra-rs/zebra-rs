@@ -175,6 +175,7 @@ fn resolve(bgp: &mut Bgp, nh: &str, reachable: bool) {
         reachable,
         metric: 0,
         nexthops: Vec::new(),
+        covering: None,
     };
     bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
 }

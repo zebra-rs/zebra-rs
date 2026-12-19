@@ -20,7 +20,7 @@ use std::net::IpAddr;
 use bgp_packet::{BgpAttr, BgpNexthop, EvpnPrefix, RouteDistinguisher};
 use ipnet::{Ipv4Net, Ipv6Net};
 
-use crate::rib::nht::{NexthopResolution, ResolvedNexthop};
+use crate::rib::nht::{NexthopResolution, NhtCovering, ResolvedNexthop};
 
 /// A route that depends on a tracked next-hop — enough to locate its
 /// candidates and re-run best-path on a resolution change.
@@ -101,6 +101,15 @@ pub enum CacheChange {
     /// need re-evaluating.
     Selection(Vec<NhtDep>),
     Transport(Vec<NhtDep>),
+    /// Reachability and IGP cost unchanged, but a move of the covering
+    /// route flipped [`resolves_through_itself`] for `moved`: only those
+    /// need a full re-evaluation. `rest` is every other dep when the
+    /// transport moved too (a dataplane re-install, as for `Transport`),
+    /// else empty.
+    Gate {
+        moved: Vec<NhtDep>,
+        rest: Vec<NhtDep>,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -114,7 +123,64 @@ pub struct NhtCacheEntry {
     /// build the `{service-label, transport-labels}` stack. Empty while
     /// a registration is pending or the next-hop is unreachable.
     pub nexthops: Vec<ResolvedNexthop>,
+    /// The route the next-hop resolved through, from the last update.
+    pub covering: Option<NhtCovering>,
     pub deps: BTreeSet<NhtDep>,
+}
+
+/// Whether a unicast path for `dep`'s prefix P with next hop `nh` would
+/// take `nh`'s resolution away once installed (RFC 4271 §9.1.2): P holds
+/// `nh`, P would be `nh`'s longest match, and no route of another
+/// protocol resolves `nh` there (a labeled BGP route at P is replaced by
+/// the install). The RIB does not let a BGP route cover its own next hop
+/// (`rib::nht`), so it would report `nh` unreachable, the path would
+/// leave, `nh` would resolve again, and the path would come back. A
+/// route more specific than P keeps resolving `nh`, and so does an IGP,
+/// static, connected or kernel route at P itself.
+pub fn resolves_through_itself(dep: &NhtDep, nh: IpAddr, covering: Option<&NhtCovering>) -> bool {
+    let prefix_len = match (dep, nh) {
+        (NhtDep::V4(p), IpAddr::V4(a)) if p.contains(&a) => p.prefix_len(),
+        (NhtDep::V6(p), IpAddr::V6(a)) if p.contains(&a) => p.prefix_len(),
+        _ => return false,
+    };
+    covering.is_some_and(|c| match prefix_len.cmp(&c.prefix.prefix_len()) {
+        std::cmp::Ordering::Greater => true,
+        std::cmp::Ordering::Equal => !c.underlay,
+        std::cmp::Ordering::Less => false,
+    })
+}
+
+/// The unicast deps of `deps` whose prefix holds `nh`: the only ones
+/// [`resolves_through_itself`] can be true for. One lookup per prefix
+/// length, whatever the size of `deps`.
+fn deps_holding(deps: &BTreeSet<NhtDep>, nh: IpAddr) -> impl Iterator<Item = NhtDep> + '_ {
+    let bits = match nh {
+        IpAddr::V4(_) => 32u8,
+        IpAddr::V6(_) => 128u8,
+    };
+    (0..=bits)
+        .filter_map(move |len| match nh {
+            IpAddr::V4(a) => Ipv4Net::new(a, len).ok().map(|p| NhtDep::V4(p.trunc())),
+            IpAddr::V6(a) => Ipv6Net::new(a, len).ok().map(|p| NhtDep::V6(p.trunc())),
+        })
+        .filter(move |dep| deps.contains(dep))
+}
+
+/// Whether the self-resolution gate holds `dep` off `nh` under
+/// `covering`. `gate` is false while BGP installs nothing.
+fn gated(gate: bool, nh: IpAddr, dep: &NhtDep, covering: Option<&NhtCovering>) -> bool {
+    gate && resolves_through_itself(dep, nh, covering)
+}
+
+impl NhtCacheEntry {
+    /// What best-path reads off the next hop for `dep`: reachable, and
+    /// not through `dep` itself, at the cached IGP cost.
+    fn state_for(&self, gate: bool, nh: IpAddr, dep: &NhtDep) -> NexthopState {
+        NexthopState {
+            reachable: self.reachable && !gated(gate, nh, dep, self.covering.as_ref()),
+            metric: self.metric,
+        }
+    }
 }
 
 /// Per-instance BGP next-hop cache. Entries are keyed `(vrf_id, address)`
@@ -138,20 +204,29 @@ pub struct NexthopCache {
     /// hop brings no RIB answer to re-evaluate them, so the event loop
     /// does it ([`Self::take_restated`]).
     restated: Vec<(IpAddr, NhtDep)>,
+    /// `no-fib-install`: `RibClient::send` drops BGP's forwarding
+    /// installs, so no path can take its next hop's resolution away; the
+    /// self-resolution gate is off, the reachability check still applies.
+    install_suppressed: bool,
 }
 
 impl NexthopCache {
     /// Record that `dep` uses `nh` in table `vrf_id`. Returns
     /// `(needs_register, reachable_now)`: `needs_register` is true on the
     /// first sighting of `(vrf_id, nh)` (the caller registers it with the
-    /// RIB), and `reachable_now` is the current cached reachability
-    /// (`false` while a fresh registration is pending — register-then-gate).
+    /// RIB), and `reachable_now` is the current cached reachability for
+    /// `dep` ([`Self::state_for`]; `false` while a fresh registration is
+    /// pending — register-then-gate).
     pub fn track(&mut self, vrf_id: u32, nh: IpAddr, dep: NhtDep) -> (bool, bool) {
         use std::collections::hash_map::Entry;
         match self.entries.entry((vrf_id, nh)) {
             Entry::Occupied(mut e) => {
+                let reachable = e
+                    .get()
+                    .state_for(!self.install_suppressed, nh, &dep)
+                    .reachable;
                 e.get_mut().deps.insert(dep);
-                (false, e.get().reachable)
+                (false, reachable)
             }
             Entry::Vacant(v) => {
                 let mut deps = BTreeSet::new();
@@ -160,6 +235,7 @@ impl NexthopCache {
                     reachable: false,
                     metric: 0,
                     nexthops: Vec::new(),
+                    covering: None,
                     deps,
                 });
                 (true, false)
@@ -187,15 +263,38 @@ impl NexthopCache {
     ) -> CacheChange {
         match self.entries.get_mut(&(vrf_id, nh)) {
             Some(e) => {
+                let gate = !self.install_suppressed;
                 let metric = Self::metric_of(resolution);
                 let reachability_flipped = e.reachable != resolution.reachable;
                 let metric_changed = e.metric != metric;
                 let transport_changed = e.nexthops != resolution.nexthops;
+                let moved: Vec<NhtDep> = if e.covering != resolution.covering {
+                    deps_holding(&e.deps, nh)
+                        .filter(|d| {
+                            gated(gate, nh, d, e.covering.as_ref())
+                                != gated(gate, nh, d, resolution.covering.as_ref())
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 e.reachable = resolution.reachable;
                 e.metric = metric;
                 e.nexthops = resolution.nexthops.clone();
+                e.covering = resolution.covering;
                 if reachability_flipped || metric_changed {
                     CacheChange::Selection(e.deps.iter().cloned().collect())
+                } else if !moved.is_empty() {
+                    let rest = if transport_changed {
+                        e.deps
+                            .iter()
+                            .filter(|d| !moved.contains(d))
+                            .cloned()
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    CacheChange::Gate { moved, rest }
                 } else if transport_changed {
                     CacheChange::Transport(e.deps.iter().cloned().collect())
                 } else {
@@ -227,6 +326,52 @@ impl NexthopCache {
                 metric: e.metric,
             })
             .unwrap_or_default()
+    }
+
+    /// What best-path reads off `nh` in table `vrf_id` for the path of
+    /// `dep`: [`Self::state`], unreachable when the path would resolve
+    /// `nh` through its own prefix ([`resolves_through_itself`]).
+    pub fn state_for(&self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) -> NexthopState {
+        self.entries
+            .get(&(vrf_id, nh))
+            .map(|e| e.state_for(!self.install_suppressed, nh, dep))
+            .unwrap_or_default()
+    }
+
+    /// [`Self::state_for`] for a path with `attr`. A path that tracks an
+    /// SRv6 SID in place of its next hop ([`nht_target`]) keeps
+    /// [`Self::state`]: the gate is for plain unicast next hops.
+    pub fn state_for_attr(
+        &self,
+        vrf_id: u32,
+        nh: IpAddr,
+        dep: &NhtDep,
+        attr: &BgpAttr,
+    ) -> NexthopState {
+        if attr.srv6_l3_sid().is_some() {
+            self.state(vrf_id, nh)
+        } else {
+            self.state_for(vrf_id, nh, dep)
+        }
+    }
+
+    /// Follow `no-fib-install`. Returns, per next hop, the deps whose
+    /// state the change moves: they need a re-evaluation.
+    pub fn set_install_suppressed(&mut self, on: bool) -> Vec<(u32, IpAddr, Vec<NhtDep>)> {
+        if self.install_suppressed == on {
+            return Vec::new();
+        }
+        self.install_suppressed = on;
+        self.entries
+            .iter()
+            .filter(|(_, e)| e.reachable)
+            .filter_map(|(&(vrf_id, nh), e)| {
+                let deps: Vec<NhtDep> = deps_holding(&e.deps, nh)
+                    .filter(|d| gated(true, nh, d, e.covering.as_ref()))
+                    .collect();
+                (!deps.is_empty()).then_some((vrf_id, nh, deps))
+            })
+            .collect()
     }
 
     /// [`Self::track`] in the global table, for a row that went into the
@@ -264,7 +409,7 @@ impl NexthopCache {
             return false;
         }
         let (needs_register, _) = self.track(0, nh, dep.clone());
-        if !needs_register && self.state(0, nh) != stamped {
+        if !needs_register && self.state_for(0, nh, &dep) != stamped {
             self.restated.push((nh, dep));
         }
         needs_register
@@ -512,6 +657,7 @@ mod tests {
                 segs: vec![],
                 seg_encap: None,
             }],
+            covering: None,
         }
     }
 
@@ -598,6 +744,7 @@ mod tests {
             reachable: false,
             metric: 7,
             nexthops: vec![],
+            covering: None,
         };
         assert_eq!(
             c.update(0, nh, &gone),

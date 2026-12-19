@@ -33,14 +33,17 @@
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use isis_packet::srv6::EncapType;
 use prefix_trie::PrefixMap;
 
 use super::Nexthop;
 use super::RibEntries;
 use super::nexthop::{Label, NexthopUni};
-use super::resolve::{ResolveOpt, entry_resolvable, rib_resolve, rib_resolve_v6};
+use super::resolve::{
+    ResolveOpt, entry_resolvable, rib_resolve, rib_resolve_entries, rib_resolve_entries_v6,
+    rib_resolve_v6,
+};
 use super::types::RibType;
 
 /// Cap on recursive resolution depth — also the loop backstop until a
@@ -130,6 +133,24 @@ pub struct NexthopResolution {
     pub reachable: bool,
     pub metric: u32,
     pub nexthops: Vec<ResolvedNexthop>,
+    /// The route the nexthop resolved through (`None` when unreachable).
+    pub covering: Option<NhtCovering>,
+}
+
+/// The longest-match prefix a tracked nexthop resolved through, and
+/// whether a non-BGP route at that prefix resolves the nexthop
+/// (`underlay`): the one NHT would pick there leads to an egress, or one
+/// resolves the gateway as `rib_resolve` does, which keeps an installed
+/// BGP route's attached nexthop a resolver ([`nht_best_entry`]). A plain BGP
+/// route does not cover its own next hop ([`nht_best_entry`]), and
+/// installing one replaces every BGP entry at its prefix, labeled ones
+/// included; so a BGP path whose prefix would be the next hop's longest
+/// match with no such route under it takes its own resolution away once
+/// installed. BGP needs this to leave that path out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NhtCovering {
+    pub prefix: IpNet,
+    pub underlay: bool,
 }
 
 /// Resolve an IPv4 nexthop against the global IPv4 table.
@@ -142,10 +163,16 @@ pub fn resolve_v4(table: &PrefixMap<Ipv4Net, RibEntries>, target: Ipv4Addr) -> N
         &Transport::default(),
         &mut nexthops,
     );
+    let reachable = !nexthops.is_empty();
     NexthopResolution {
-        reachable: !nexthops.is_empty(),
+        reachable,
         metric: metric.unwrap_or(0),
         nexthops,
+        covering: if reachable {
+            covering_v4(table, target)
+        } else {
+            None
+        },
     }
 }
 
@@ -159,10 +186,16 @@ pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> N
         &Transport::default(),
         &mut nexthops,
     );
+    let reachable = !nexthops.is_empty();
     NexthopResolution {
-        reachable: !nexthops.is_empty(),
+        reachable,
         metric: metric.unwrap_or(0),
         nexthops,
+        covering: if reachable {
+            covering_v6(table, target)
+        } else {
+            None
+        },
     }
 }
 
@@ -188,6 +221,66 @@ pub fn attached(gateway: IpAddr, resolution: &NexthopResolution) -> Option<(IpAd
         return None;
     }
     Some((egress.addr, egress.ifindex))
+}
+
+/// The covering route of a reachable `target`: its longest match, which
+/// the resolution went through.
+fn covering_v4(table: &PrefixMap<Ipv4Net, RibEntries>, target: Ipv4Addr) -> Option<NhtCovering> {
+    let key = Ipv4Net::new(target, Ipv4Addr::BITS as u8).ok()?;
+    let (prefix, entries) = table.get_lpm(&key)?;
+    let reaches = |gateway: IpAddr| match gateway {
+        IpAddr::V4(g) => {
+            let mut out = Vec::new();
+            resolve_v4_inner(table, g, RESOLVE_DEPTH - 1, &Transport::default(), &mut out);
+            !out.is_empty()
+        }
+        IpAddr::V6(_) => false,
+    };
+    // A BGP install replaces every BGP entry here; its attached nexthop
+    // keeps it a resolver while the gateway resolves without them, as
+    // `nht_best_entry` asks `rib_resolve`. This foresees direct
+    // self-recursion, not every change of RIB preference: a discard route
+    // that outranks the installed BGP route is missed.
+    let attached = rib_resolve_entries(
+        table,
+        entries.iter().filter(|e| e.rtype != RibType::Bgp),
+        &ResolveOpt::default(),
+        0,
+    )
+    .is_valid()
+        != 0;
+    Some(NhtCovering {
+        prefix: IpNet::V4(prefix),
+        underlay: underlay_entry(entries).is_some_and(|e| resolves_under_bgp(e, reaches))
+            || attached,
+    })
+}
+
+/// IPv6 sibling of [`covering_v4`].
+fn covering_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> Option<NhtCovering> {
+    let key = Ipv6Net::new(target, Ipv6Addr::BITS as u8).ok()?;
+    let (prefix, entries) = table.get_lpm(&key)?;
+    let reaches = |gateway: IpAddr| match gateway {
+        IpAddr::V6(g) => {
+            let mut out = Vec::new();
+            resolve_v6_inner(table, g, RESOLVE_DEPTH - 1, &Transport::default(), &mut out);
+            !out.is_empty()
+        }
+        IpAddr::V4(_) => false,
+    };
+    let attached = rib_resolve_entries_v6(
+        table,
+        entries.iter().filter(|e| e.rtype != RibType::Bgp),
+        &ResolveOpt::default(),
+        0,
+    )
+    .is_valid()
+        != 0;
+    Some(NhtCovering {
+        prefix: IpNet::V6(prefix),
+        underlay: underlay_entry(entries).is_some_and(|e| resolves_under_bgp(e, reaches))
+            || attached,
+    })
 }
 
 /// Append the resolved egress(es) for `target` into `out`. Returns the
@@ -293,7 +386,7 @@ fn nht_best_entry(
     entries
         .iter()
         .filter(|e| {
-            entry_resolvable(e)
+            resolves_without_plain_bgp(e)
                 // A plain (eBGP) IP underlay route is usable once its next
                 // hops are resolved onto interfaces. Never recurse through an
                 // unresolved BGP route, which could itself depend on this NHT.
@@ -312,17 +405,62 @@ fn nht_best_entry(
                                 && u.addr_origin.is_none_or(&underlay)
                         })
                 })
-                || (e.is_valid()
-                    && matches!(e.rtype, RibType::Kernel | RibType::Dhcp)
-                    && !entry_unis(&e.nexthop).is_empty())
         })
-        .min_by(|a, b| {
-            matches!(a.rtype, RibType::Kernel | RibType::Dhcp)
-                .cmp(&matches!(b.rtype, RibType::Kernel | RibType::Dhcp))
-                .then(a.distance.cmp(&b.distance))
-                .then(a.metric.cmp(&b.metric))
-                .then(a.rtype.u8().cmp(&b.rtype.u8()))
-        })
+        .min_by(|a, b| nht_order(a, b))
+}
+
+/// The order NHT picks among the resolvers at a prefix: kernel and DHCP
+/// routes last, then by distance, metric and protocol.
+fn nht_order(
+    a: &crate::rib::entry::RibEntry,
+    b: &crate::rib::entry::RibEntry,
+) -> std::cmp::Ordering {
+    matches!(a.rtype, RibType::Kernel | RibType::Dhcp)
+        .cmp(&matches!(b.rtype, RibType::Kernel | RibType::Dhcp))
+        .then(a.distance.cmp(&b.distance))
+        .then(a.metric.cmp(&b.metric))
+        .then(a.rtype.u8().cmp(&b.rtype.u8()))
+}
+
+/// The non-BGP route NHT would resolve a nexthop through at a prefix: the
+/// first non-BGP resolver in [`nht_order`]. A BGP install replaces every
+/// BGP entry at the prefix.
+fn underlay_entry(entries: &RibEntries) -> Option<&crate::rib::entry::RibEntry> {
+    entries
+        .iter()
+        .filter(|e| e.rtype != RibType::Bgp && resolves_without_plain_bgp(e))
+        .min_by(|a, b| nht_order(a, b))
+}
+
+/// Whether `e` resolves a nexthop for NHT without being a plain BGP
+/// route: what the install path follows ([`entry_resolvable`]), or a
+/// kernel / DHCP route.
+fn resolves_without_plain_bgp(e: &crate::rib::entry::RibEntry) -> bool {
+    entry_resolvable(e)
+        || (e.is_valid()
+            && matches!(e.rtype, RibType::Kernel | RibType::Dhcp)
+            && !entry_unis(&e.nexthop).is_empty())
+}
+
+/// Whether NHT resolves a nexthop through `e` (an [`underlay_entry`]) to
+/// an egress: a non-BGP route of [`resolves_without_plain_bgp`] (a
+/// labeled BGP route is replaced by a BGP install at its prefix) whose
+/// nexthops lead to an interface, as
+/// [`resolve_v4_inner`] follows them. A discard route (blackhole,
+/// unreachable) or an interface-only route yields no egress
+/// ([`entry_unis`] is empty for it), so it does not count. `reaches`
+/// resolves a gateway that is not on a link.
+fn resolves_under_bgp(e: &crate::rib::entry::RibEntry, reaches: impl Fn(IpAddr) -> bool) -> bool {
+    if e.rtype == RibType::Bgp || !resolves_without_plain_bgp(e) {
+        return false;
+    }
+    if e.is_connected() {
+        return e.ifindex != 0;
+    }
+    entry_unis(&e.nexthop).iter().any(|u| match u.ifindex() {
+        Some(_) => true,
+        None => reaches(u.addr),
+    })
 }
 
 /// MPLS labels to push for recursive resolution. Prefer the explicit
@@ -520,6 +658,289 @@ mod tests {
         }
         let unresolved = table_rows(vec![("198.51.100.1/32", entry)]);
         assert!(!resolve_v4(&unresolved, "198.51.100.1".parse().unwrap()).reachable);
+    }
+
+    /// A plain BGP route whose next hop is resolved onto `ifindex`.
+    fn bgp_plain(addr: &str, ifindex: u32) -> RibEntry {
+        let mut e = RibEntry::new(RibType::Bgp);
+        e.valid = true;
+        e.distance = 20;
+        let mut uni = NexthopUni::new(addr.parse().unwrap(), 0, vec![]);
+        uni.ifindex_resolved = Some(ifindex);
+        uni.valid = true;
+        e.nexthop = Nexthop::Uni(uni);
+        e
+    }
+
+    /// The resolution names the longest-match prefix, and whether a
+    /// non-BGP route resolves the nexthop there; nothing when unresolved.
+    #[test]
+    fn resolution_reports_the_covering_route() {
+        let bgp = bgp_plain("10.1.1.1", 7);
+        let mut ospf = RibEntry::new(RibType::Ospf);
+        ospf.valid = true;
+        ospf.distance = 110;
+        let mut uni = NexthopUni::new("10.1.1.1".parse().unwrap(), 0, vec![]);
+        uni.ifindex_origin = Some(7);
+        uni.valid = true;
+        ospf.nexthop = Nexthop::Uni(uni);
+        let t = table_multi(vec![
+            ("10.1.1.0/30", vec![connected(7)]),
+            ("10.0.0.101/32", vec![bgp.clone()]),
+            ("10.0.0.102/32", vec![bgp.clone(), ospf]),
+        ]);
+        let cover = |nh: &str| resolve_v4(&t, nh.parse().unwrap()).covering;
+        let at = |prefix: &str, underlay| {
+            Some(NhtCovering {
+                prefix: prefix.parse().unwrap(),
+                underlay,
+            })
+        };
+        assert_eq!(cover("10.0.0.101"), at("10.0.0.101/32", false));
+        assert_eq!(cover("10.0.0.102"), at("10.0.0.102/32", true));
+        assert_eq!(cover("10.1.1.1"), at("10.1.1.0/30", true));
+        assert_eq!(cover("192.0.2.1"), None);
+
+        let mut v6 = PrefixMap::new();
+        v6.insert("2001:db8::101/128".parse::<Ipv6Net>().unwrap(), vec![bgp]);
+        if let Some(entries) = v6.get_mut(&"2001:db8::101/128".parse::<Ipv6Net>().unwrap())
+            && let Nexthop::Uni(uni) = &mut entries[0].nexthop
+        {
+            uni.addr = "fe80::1".parse().unwrap();
+        }
+        assert_eq!(
+            resolve_v6(&v6, "2001:db8::101".parse().unwrap()).covering,
+            Some(NhtCovering {
+                prefix: "2001:db8::101/128".parse().unwrap(),
+                underlay: false,
+            })
+        );
+    }
+
+    /// `underlay` is true for a resolver NHT accepts other than a BGP
+    /// route: kernel and DHCP routes, IGP routes and a recursive static
+    /// chain. A labeled or SRv6 BGP route resolves the next hop but is
+    /// replaced by a BGP install at its prefix, so it is no underlay.
+    #[test]
+    fn covering_underlay_is_a_resolver_of_another_protocol() {
+        let mut dhcp = kernel_shadow("172.31.11.1".parse().unwrap(), 11);
+        dhcp.rtype = RibType::Dhcp;
+        let mut bgp_lu = RibEntry::new(RibType::Bgp);
+        bgp_lu.valid = true;
+        bgp_lu.distance = 200;
+        let mut uni = NexthopUni::new("10.0.0.8".parse().unwrap(), 0, vec![Label::Explicit(24001)]);
+        uni.ifindex_origin = Some(4);
+        uni.valid = true;
+        bgp_lu.nexthop = Nexthop::Uni(uni);
+        let sid = "fcbb:bbbb:3:40::";
+        let mut bgp_srv6 = RibEntry::new(RibType::Bgp);
+        bgp_srv6.valid = true;
+        bgp_srv6.distance = 200;
+        bgp_srv6.nexthop = Nexthop::Uni(NexthopUni {
+            addr: sid.parse::<IpAddr>().unwrap(),
+            segs: vec![sid.parse().unwrap()],
+            encap_type: Some(EncapType::HEncap),
+            ifindex_origin: Some(2),
+            valid: true,
+            ..Default::default()
+        });
+        let t = table_rows(vec![
+            (
+                "192.0.2.0/24",
+                kernel_shadow("172.31.11.1".parse().unwrap(), 11),
+            ),
+            ("198.51.100.0/24", dhcp),
+            ("10.1.0.0/24", bgp_lu),
+            ("10.2.0.0/24", bgp_srv6),
+            (
+                "10.3.0.0/24",
+                isis_mpls_via("172.16.0.2".parse().unwrap(), 16003, 7),
+            ),
+            (
+                "10.4.0.0/24",
+                static_via("172.16.0.2".parse().unwrap(), vec![]),
+            ),
+            ("10.5.0.0/24", bgp_plain("172.16.0.2", 7)),
+            ("172.16.0.0/24", connected(7)),
+        ]);
+        for (nh, underlay) in [
+            ("192.0.2.2", true),
+            ("198.51.100.2", true),
+            // Labeled BGP resolves, but a BGP install replaces it.
+            ("10.1.0.1", false),
+            ("10.2.0.1", false),
+            ("10.3.0.1", true),
+            ("10.4.0.1", true),
+            ("10.5.0.1", false),
+            ("172.16.0.2", true),
+        ] {
+            let r = resolve_v4(&t, nh.parse().unwrap());
+            assert!(r.reachable, "{nh} resolves for NHT");
+            assert_eq!(r.covering.map(|c| c.underlay), Some(underlay), "{nh}");
+        }
+        // The same for IPv6: an SRv6 BGP route resolves, but is no underlay.
+        let mut v6 = PrefixMap::new();
+        v6.insert(
+            "2001:db8:200::/64".parse::<Ipv6Net>().unwrap(),
+            vec![bgp_srv6_via(sid, Some(2))],
+        );
+        let r = resolve_v6(&v6, "2001:db8:200::1".parse().unwrap());
+        assert!(r.reachable);
+        assert_eq!(r.covering.map(|c| c.underlay), Some(false));
+    }
+
+    /// A static discard route (blackhole, unreachable) or an
+    /// interface-only static route at the covering prefix is no underlay:
+    /// NHT resolves nothing through it, and `rib_resolve` skips it, so a
+    /// BGP route installed there would lose its next hop all the same.
+    /// With an IGP route there, whether the discard route sits below it
+    /// (floating, distance 250) or above it (distance 100), the installed
+    /// route resolves through the IGP route. Kernel routes come last in NHT's order, so a floating discard
+    /// route goes first, and `rib_resolve` skips a kernel route.
+    #[test]
+    fn covering_underlay_leaves_out_a_route_without_an_egress() {
+        let fixed = |nexthop: Nexthop, distance: u8| {
+            let mut e = RibEntry::new(RibType::Static);
+            e.valid = true;
+            e.distance = distance;
+            e.nexthop = nexthop;
+            e
+        };
+        for (name, nexthop) in [
+            ("blackhole", Nexthop::blackhole(0)),
+            ("unreachable", Nexthop::unreachable(0)),
+            ("interface", Nexthop::Link(7)),
+        ] {
+            for (distance, others, underlay) in [
+                (250, vec![], false),
+                (250, vec![ospf_via("10.1.1.1", 7)], true),
+                (100, vec![ospf_via("10.1.1.1", 7)], true),
+                (
+                    250,
+                    vec![kernel_shadow("10.1.1.1".parse().unwrap(), 7)],
+                    false,
+                ),
+            ] {
+                let mut entries = vec![bgp_plain("10.1.1.1", 7), fixed(nexthop.clone(), distance)];
+                entries.extend(others);
+                let t = table_multi(vec![
+                    ("10.1.1.0/30", vec![connected(7)]),
+                    ("10.0.0.101/32", entries),
+                ]);
+                let r = resolve_v4(&t, "10.0.0.101".parse().unwrap());
+                assert!(r.reachable, "{name}");
+                assert_eq!(
+                    r.covering.map(|c| c.underlay),
+                    Some(underlay),
+                    "{name} at {distance}, underlay {underlay}"
+                );
+            }
+        }
+        // IPv6 takes the same pick.
+        for (name, nexthop) in [
+            ("blackhole", Nexthop::blackhole(0)),
+            ("unreachable", Nexthop::unreachable(0)),
+        ] {
+            for (distance, ospf, underlay) in
+                [(250, false, false), (250, true, true), (100, true, true)]
+            {
+                let mut entries = vec![
+                    bgp_plain("2001:db8:1::1", 7),
+                    fixed(nexthop.clone(), distance),
+                ];
+                if ospf {
+                    entries.push(ospf_via("2001:db8:1::1", 7));
+                }
+                let mut t: PrefixMap<Ipv6Net, RibEntries> = PrefixMap::new();
+                t.insert("2001:db8:1::/64".parse().unwrap(), vec![connected(7)]);
+                t.insert("2001:db8::101/128".parse().unwrap(), entries);
+                let r = resolve_v6(&t, "2001:db8::101".parse().unwrap());
+                assert!(r.reachable, "v6 {name}");
+                assert_eq!(
+                    r.covering.map(|c| c.underlay),
+                    Some(underlay),
+                    "v6 {name} at {distance}, ospf {ospf}"
+                );
+            }
+        }
+        // A kernel route: NHT picks it, unless a floating discard route
+        // goes first, and `rib_resolve` skips it.
+        for (floating, underlay) in [(false, true), (true, false)] {
+            let mut kernel = RibEntry::new(RibType::Kernel);
+            kernel.valid = true;
+            let mut uni = NexthopUni::new("2001:db8:1::1".parse().unwrap(), 0, vec![]);
+            uni.ifindex_origin = Some(7);
+            kernel.nexthop = Nexthop::Uni(uni);
+            let mut entries = vec![bgp_plain("2001:db8:1::1", 7), kernel];
+            if floating {
+                entries.push(fixed(Nexthop::blackhole(0), 250));
+            }
+            let mut t: PrefixMap<Ipv6Net, RibEntries> = PrefixMap::new();
+            t.insert("2001:db8:1::/64".parse().unwrap(), vec![connected(7)]);
+            t.insert("2001:db8::101/128".parse().unwrap(), entries);
+            let r = resolve_v6(&t, "2001:db8::101".parse().unwrap());
+            assert_eq!(
+                r.covering.map(|c| c.underlay),
+                Some(underlay),
+                "v6 kernel, floating {floating}"
+            );
+        }
+    }
+
+    /// `underlay` foretells what NHT answers once the BGP route at the
+    /// covering prefix takes the nexthop itself as a next hop, attached:
+    /// still reachable with a route under it, gone with none.
+    #[test]
+    fn covering_underlay_foretells_a_route_through_its_own_next_hop() {
+        let lo = "10.0.0.101";
+        for (others, underlay) in [
+            (vec![], false),
+            (vec![ospf_via("10.1.1.1", 7)], true),
+            (vec![kernel_shadow("10.1.1.1".parse().unwrap(), 7)], true),
+        ] {
+            let at = |bgp: RibEntry| {
+                let mut entries = vec![bgp];
+                entries.extend(others.clone());
+                table_multi(vec![
+                    ("10.1.1.0/30", vec![connected(7)]),
+                    ("10.0.0.101/32", entries),
+                ])
+            };
+            let before = resolve_v4(&at(bgp_plain("10.1.1.1", 7)), lo.parse().unwrap());
+            assert_eq!(before.covering.map(|c| c.underlay), Some(underlay));
+            let after = resolve_v4(&at(bgp_attached(lo, "10.1.1.1", 7)), lo.parse().unwrap());
+            assert_eq!(after.reachable, underlay);
+        }
+    }
+
+    /// A BGP route more specific than the IGP route its next hop resolves
+    /// through becomes the next hop's longest match once installed, and
+    /// does not cover its own next hop: NHT reports it unreachable, which
+    /// BGP foresees from a covering prefix shorter than the path's. A
+    /// route more specific still resolves it again.
+    #[test]
+    fn a_bgp_route_more_specific_than_the_cover_takes_its_next_hop_away() {
+        let nh = "10.5.5.5";
+        let rows = |extra: Vec<(&'static str, RibEntry)>| {
+            let mut rows = vec![
+                ("10.1.1.0/30", vec![connected(7)]),
+                ("10.5.0.0/16", vec![ospf_via("10.1.1.1", 7)]),
+            ];
+            rows.extend(extra.into_iter().map(|(p, e)| (p, vec![e])));
+            table_multi(rows)
+        };
+        let before = resolve_v4(&rows(vec![]), nh.parse().unwrap());
+        assert!(before.reachable);
+        assert_eq!(
+            before.covering.map(|c| c.prefix),
+            Some("10.5.0.0/16".parse().unwrap())
+        );
+        let installed = ("10.5.5.0/24", bgp_attached(nh, "10.1.1.1", 7));
+        let after = resolve_v4(&rows(vec![installed.clone()]), nh.parse().unwrap());
+        assert!(!after.reachable);
+        let specific = ("10.5.5.0/28", ospf_via("10.1.1.1", 7));
+        let under = resolve_v4(&rows(vec![installed, specific]), nh.parse().unwrap());
+        assert!(under.reachable);
     }
 
     #[test]
@@ -843,6 +1264,17 @@ mod tests {
         e.distance = 115;
         let mut uni = NexthopUni::new(addr.parse().unwrap(), 10, vec![]);
         uni.ifindex_origin = Some(ifindex);
+        e.nexthop = Nexthop::Uni(uni);
+        e
+    }
+
+    fn ospf_via(addr: &str, ifindex: u32) -> RibEntry {
+        let mut e = RibEntry::new(RibType::Ospf);
+        e.valid = true;
+        e.distance = 110;
+        let mut uni = NexthopUni::new(addr.parse().unwrap(), 0, vec![]);
+        uni.ifindex_origin = Some(ifindex);
+        uni.valid = true;
         e.nexthop = Nexthop::Uni(uni);
         e
     }

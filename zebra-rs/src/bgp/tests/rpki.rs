@@ -314,6 +314,7 @@ impl Lab {
             reachable,
             metric: 0,
             nexthops: Vec::new(),
+            covering: None,
         };
         self.bgp
             .nht_handle_update(0, nh.parse().unwrap(), &resolution);

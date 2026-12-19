@@ -82,6 +82,7 @@ fn config_global_no_fib_install(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> 
     let enabled = op.is_set() && flag;
     bgp.no_fib_install = enabled;
     bgp.ctx.rib.set_suppress_install(enabled);
+    bgp.nht_set_install_suppressed(enabled);
     Some(())
 }
 

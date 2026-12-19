@@ -1,0 +1,1252 @@
+//! A unicast path whose next hop would resolve through the path's own
+//! prefix is not selected (RFC 4271 §9.1.2).
+//!
+//! The RIB installs a BGP route through the attached next hop its BGP
+//! next hop resolves to, and does not let a plain BGP route cover its own
+//! next hop. A leaf that learns a spine's loopback route over an eBGP
+//! underlay and again from a multihop session between the loopbacks, with
+//! the loopback itself as next hop, ran into that: the second path
+//! resolved the loopback through the route learned on the link and joined
+//! the selection, the RIB then saw the loopback route covering its own
+//! next hop and reported the loopback unreachable, the path left, the
+//! loopback resolved again, and the loop restarted.
+//!
+//! The same holds for a prefix that holds its next hop under a shorter
+//! cover: installed, the prefix would be the next hop's longest match.
+//! A route under the prefix that is not a plain BGP one (IGP, static,
+//! connected, kernel) or a more specific route keeps the next hop
+//! resolved, and the path eligible.
+
+use super::*;
+use crate::bgp::nht::NhtDep;
+use crate::bgp::peer::{Peer, PeerType, State};
+use crate::bgp::route::route_from_peer;
+use crate::rib::client::RibInbound;
+use crate::rib::nht::{NexthopResolution, NhtCovering};
+use bgp_packet::{
+    Afi, AfiSafi, As4Path, BgpAttr, BgpNexthop, CapMultiProtocol, Ipv4Nlri, Origin, Safi,
+    UpdatePacket,
+};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
+use std::str::FromStr;
+use std::time::Duration;
+use tokio::sync::mpsc;
+
+const ROUTER_ID: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 11);
+const V4U: AfiSafi = AfiSafi {
+    afi: Afi::Ip,
+    safi: Safi::Unicast,
+};
+
+/// The spine loopback, learned both ways.
+const LOOPBACK: &str = "10.0.0.101/32";
+const SPINE_LO: &str = "10.0.0.101";
+const SPINE_LINK: &str = "10.1.1.1";
+
+/// What the RIB was asked to install: the next hops of each prefix
+/// (empty after a delete), and how many install / delete messages each
+/// prefix got.
+struct Fib {
+    rx: mpsc::UnboundedReceiver<RibInbound>,
+    legs: BTreeMap<Ipv4Net, Vec<IpAddr>>,
+    sent: BTreeMap<Ipv4Net, usize>,
+}
+
+impl Fib {
+    /// The install / delete messages `prefix` got since the last call.
+    fn sent(&mut self, prefix: &str) -> usize {
+        self.drain();
+        let prefix: Ipv4Net = prefix.parse().unwrap();
+        self.sent.remove(&prefix).unwrap_or(0)
+    }
+
+    fn legs(&mut self, prefix: &str) -> Vec<IpAddr> {
+        self.drain();
+        let prefix: Ipv4Net = prefix.parse().unwrap();
+        self.legs.get(&prefix).cloned().unwrap_or_default()
+    }
+
+    fn drain(&mut self) {
+        while let Ok(m) = self.rx.try_recv() {
+            match &m.msg {
+                crate::rib::Message::Ipv4Add { prefix, .. }
+                | crate::rib::Message::Ipv4Del { prefix, .. } => {
+                    *self.sent.entry(*prefix).or_default() += 1;
+                }
+                _ => {}
+            }
+            match m.msg {
+                crate::rib::Message::Ipv4Add { prefix, rib } => {
+                    let legs = match rib.nexthop {
+                        crate::rib::Nexthop::Uni(uni) => vec![uni.addr],
+                        crate::rib::Nexthop::Multi(multi) => {
+                            multi.nexthops.iter().map(|u| u.addr).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    self.legs.insert(prefix, legs);
+                }
+                crate::rib::Message::Ipv4Del { prefix, .. } => {
+                    self.legs.insert(prefix, Vec::new());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn new_bgp(shards: usize) -> (Bgp, Fib) {
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    let (_rib_rx_tx, rib_rx) = mpsc::unbounded_channel();
+    let client =
+        crate::rib::client::RibClient::new(inbound_tx, crate::rib::client::ProtoId::from_raw(0));
+    let ctx = crate::context::ProtoContext::default_table(client);
+    let (rib_tx, rib_out_rx) = mpsc::unbounded_channel();
+    let (rib_inbound_tx, sub_inbound_rx) = mpsc::unbounded_channel();
+    Box::leak(Box::new(rib_out_rx));
+    Box::leak(Box::new(sub_inbound_rx));
+    let subscriber = crate::config::RibSubscriber::for_test(
+        rib_tx,
+        rib_inbound_tx,
+        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1)),
+    );
+    let (policy_tx, policy_rx) = mpsc::unbounded_channel();
+    Box::leak(Box::new(policy_rx));
+    let mut bgp = Bgp::new(
+        ctx,
+        rib_rx,
+        subscriber,
+        policy_tx,
+        None,
+        None,
+        mpsc::channel(1).0,
+    );
+    bgp.asn = 65011;
+    bgp.router_id = ROUTER_ID;
+    if shards > 1 {
+        let (tx, rx) = mpsc::unbounded_channel();
+        bgp.shards = Some(crate::bgp::shard::pool::ShardPool::spawn(
+            (0..shards).map(|_| Default::default()).collect(),
+            tx,
+        ));
+        bgp.shard_results_rx = rx;
+    }
+    (
+        bgp,
+        Fib {
+            rx: inbound_rx,
+            legs: BTreeMap::new(),
+            sent: BTreeMap::new(),
+        },
+    )
+}
+
+/// An Established eBGP neighbor of AS `remote_as` at `addr`, with AddPath send
+/// toward it when `addpath`.
+fn add_peer(bgp: &mut Bgp, addr: &str, remote_as: u32, addpath: bool) -> (usize, Rx) {
+    let (tx, rx) = mpsc::channel(64);
+    Box::leak(Box::new(rx));
+    let ip: IpAddr = addr.parse().unwrap();
+    let mut peer = Peer::new(
+        0,
+        65011,
+        ROUTER_ID,
+        remote_as,
+        ip,
+        None,
+        tx,
+        crate::context::ProtoContext::default_table_no_rib(),
+    );
+    peer.state = State::Established;
+    peer.peer_type = PeerType::EBGP;
+    // Both sessions to the spine carry its BGP Identifier.
+    peer.remote_id = SPINE_LO.parse().unwrap();
+    let entry = peer
+        .cap_map
+        .entries
+        .entry(CapMultiProtocol::new(&V4U.afi, &V4U.safi))
+        .or_default();
+    entry.send = true;
+    entry.recv = true;
+    if addpath {
+        peer.opt.add_path.entry(V4U).or_default().send = true;
+    }
+    peer.param.local_addr = Some("10.0.0.11:179".parse().unwrap());
+    let (ptx, prx) = mpsc::unbounded_channel();
+    peer.packet_tx = Some(ptx);
+    bgp.peers.insert(ip, peer);
+    let id = bgp.peers.get(&ip).unwrap().ident;
+    bgp.peers.membership_enroll(id);
+    crate::bgp::update_group::attach(&mut bgp.update_groups, &mut bgp.peers, id, ROUTER_ID, false);
+    (id, prx)
+}
+
+type Rx = mpsc::UnboundedReceiver<bytes::BytesMut>;
+
+/// `maximum-paths <n>` for IPv4 unicast, handed to the pool at N>1.
+fn set_max_paths(bgp: &mut Bgp, max_paths: u32) {
+    bgp.shard.v4.2.max_paths = max_paths;
+    bgp.multipath_resync(V4U);
+}
+
+/// One UPDATE from `from` for `prefixes` via `nh`, through the ingest.
+fn announce(bgp: &mut Bgp, from: usize, prefixes: &[&str], nh: &str) {
+    let mut packet = UpdatePacket::new();
+    packet.bgp_attr = Some(BgpAttr {
+        origin: Some(Origin::Igp),
+        aspath: Some(As4Path::from_str("65000").unwrap()),
+        nexthop: Some(BgpNexthop::Ipv4(nh.parse().unwrap())),
+        ..Default::default()
+    });
+    for prefix in prefixes {
+        packet.ipv4_update.push(Ipv4Nlri {
+            id: 0,
+            prefix: prefix.parse().unwrap(),
+        });
+    }
+    receive(bgp, from, packet);
+}
+
+/// One UPDATE from `from` withdrawing `prefixes`.
+fn withdraw(bgp: &mut Bgp, from: usize, prefixes: &[&str]) {
+    let mut packet = UpdatePacket::new();
+    for prefix in prefixes {
+        packet.ipv4_withdraw.push(Ipv4Nlri {
+            id: 0,
+            prefix: prefix.parse().unwrap(),
+        });
+    }
+    receive(bgp, from, packet);
+}
+
+fn receive(bgp: &mut Bgp, from: usize, packet: UpdatePacket) {
+    let mut top = BgpTop {
+        router_id: &bgp.router_id,
+        srv6_ipv6_export: None,
+        local_rib: &mut bgp.local_rib,
+        shard: &mut bgp.shard,
+        tx: &bgp.tx,
+        rib_client: &bgp.ctx.rib,
+        attr_store: &mut bgp.attr_store,
+        update_groups: &mut bgp.update_groups,
+        interface_addrs: &bgp.interface_addrs,
+        vrf_export: None,
+        color_policy: None,
+        flex_algo_routes: None,
+        flex_algo_srv6_routes: None,
+        vrf_import: None,
+        nexthop_cache: Some(&mut bgp.nexthop_cache),
+        vrf_transport_v4: None,
+        vrf_transport_v6: None,
+        as_sets_withdraw: bgp.as_sets_withdraw,
+    };
+    route_from_peer(from, packet, &mut top, &mut bgp.peers, bgp.shards.as_ref());
+}
+
+/// The RIB's NHT reply: `nh` resolves through `covering` (a prefix and
+/// whether a non-BGP resolver there survives a BGP install at that
+/// prefix), or does not resolve.
+fn resolve(bgp: &mut Bgp, nh: &str, covering: Option<(&str, bool)>) {
+    resolve_at(bgp, nh, covering, 0);
+}
+
+/// [`resolve`] at IGP cost `metric`.
+fn resolve_at(bgp: &mut Bgp, nh: &str, covering: Option<(&str, bool)>, metric: u32) {
+    let resolution = NexthopResolution {
+        reachable: covering.is_some(),
+        metric,
+        nexthops: Vec::new(),
+        covering: covering.map(|(prefix, underlay)| NhtCovering {
+            prefix: prefix.parse().unwrap(),
+            underlay,
+        }),
+    };
+    bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
+}
+
+/// The loopback route as the RIB holds it once the underlay path is in:
+/// spine link connected; at the loopback prefix only the plain BGP route.
+fn underlay_up(bgp: &mut Bgp) {
+    resolve(bgp, SPINE_LINK, Some(("10.1.1.0/30", true)));
+    resolve(bgp, SPINE_LO, Some((LOOPBACK, false)));
+}
+
+/// Main reduces every pool result dispatched so far (no-op at N=1).
+async fn settle(bgp: &mut Bgp) {
+    let Some(pool) = bgp.shards.as_ref() else {
+        return;
+    };
+    let mut barriers = Vec::new();
+    pool.broadcast(|| {
+        let (reply, rx) = tokio::sync::oneshot::channel();
+        barriers.push(rx);
+        crate::bgp::shard::ShardMsg::CountAdjInV4All { reply }
+    });
+    for rx in barriers {
+        tokio::time::timeout(Duration::from_secs(5), rx)
+            .await
+            .expect("the pool answers")
+            .unwrap();
+    }
+    while let Ok(result) = bgp.shard_results_rx.try_recv() {
+        bgp.process_shard_result(result);
+    }
+}
+
+fn addr(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+/// The overlay session (next hop = the loopback) has the lower peer
+/// address (10.0.0.101 < 10.1.1.1), so it would win the final tie-break
+/// between the two sessions to the same spine.
+async fn loopback_both_ways(shards: usize, max_paths: u32) -> (Bgp, Fib, usize, usize) {
+    let (mut bgp, fib) = new_bgp(shards);
+    set_max_paths(&mut bgp, max_paths);
+    let (overlay, _) = add_peer(&mut bgp, SPINE_LO, 65000, false);
+    let (underlay, _) = add_peer(&mut bgp, SPINE_LINK, 65000, false);
+    announce(&mut bgp, overlay, &[LOOPBACK], SPINE_LO);
+    announce(&mut bgp, underlay, &[LOOPBACK], SPINE_LINK);
+    underlay_up(&mut bgp);
+    settle(&mut bgp).await;
+    (bgp, fib, overlay, underlay)
+}
+
+#[tokio::test]
+async fn a_host_route_through_itself_is_neither_best_nor_multipath() {
+    for shards in [1, 2] {
+        for max_paths in [1, 8] {
+            let (_bgp, mut fib, _, _) = loopback_both_ways(shards, max_paths).await;
+            assert_eq!(
+                fib.legs(LOOPBACK),
+                vec![addr(SPINE_LINK)],
+                "N={shards} maximum-paths {max_paths}: only the underlay leg"
+            );
+        }
+    }
+}
+
+/// The underlay leaves: the loopback no longer resolves, and the self
+/// path cannot hold the loopback route up on its own.
+#[tokio::test]
+async fn the_self_path_does_not_survive_the_underlay() {
+    for shards in [1, 2] {
+        let (mut bgp, mut fib, _, _) = loopback_both_ways(shards, 8).await;
+        resolve(&mut bgp, SPINE_LINK, None);
+        resolve(&mut bgp, SPINE_LO, None);
+        settle(&mut bgp).await;
+        assert!(fib.legs(LOOPBACK).is_empty(), "N={shards}");
+    }
+}
+
+/// The self path is withdrawn and announced again, then the underlay
+/// path is withdrawn: the self path stays out throughout and drops its
+/// NHT dependency when withdrawn.
+#[tokio::test]
+async fn withdraws_around_the_self_path_keep_it_out() {
+    let prefix: Ipv4Net = LOOPBACK.parse().unwrap();
+    for shards in [1, 2] {
+        let (mut bgp, mut fib, overlay, underlay) = loopback_both_ways(shards, 8).await;
+        withdraw(&mut bgp, overlay, &[LOOPBACK]);
+        settle(&mut bgp).await;
+        assert_eq!(fib.legs(LOOPBACK), vec![addr(SPINE_LINK)], "N={shards}");
+        let tracked = bgp
+            .nexthop_cache
+            .entries
+            .get(&(0, addr(SPINE_LO)))
+            .is_some_and(|e| e.deps.contains(&NhtDep::V4(prefix)));
+        assert!(!tracked, "N={shards}: the withdrawn path is untracked");
+
+        announce(&mut bgp, overlay, &[LOOPBACK], SPINE_LO);
+        resolve(&mut bgp, SPINE_LO, Some((LOOPBACK, false)));
+        settle(&mut bgp).await;
+        assert_eq!(fib.legs(LOOPBACK), vec![addr(SPINE_LINK)], "N={shards}");
+
+        withdraw(&mut bgp, underlay, &[LOOPBACK]);
+        settle(&mut bgp).await;
+        assert!(fib.legs(LOOPBACK).is_empty(), "N={shards}");
+    }
+}
+
+/// A route that covers its next hop is eligible while a more specific
+/// route resolves the next hop: an aggregate holding the peer's link, or
+/// the BGP copy of a connected prefix.
+#[tokio::test]
+async fn a_more_specific_or_non_bgp_cover_keeps_the_path_eligible() {
+    let (mut bgp, mut fib) = new_bgp(1);
+    let (peer, _) = add_peer(&mut bgp, SPINE_LINK, 65000, false);
+    announce(&mut bgp, peer, &["10.1.0.0/16", "10.1.1.0/30"], SPINE_LINK);
+    resolve(&mut bgp, SPINE_LINK, Some(("10.1.1.0/30", true)));
+    assert_eq!(fib.legs("10.1.0.0/16"), vec![addr(SPINE_LINK)]);
+    assert_eq!(fib.legs("10.1.1.0/30"), vec![addr(SPINE_LINK)]);
+}
+
+/// An IGP underlay carries the spine loopback, and the multihop session
+/// advertises it again with the loopback as next hop. The IGP route at
+/// the loopback prefix resolves the loopback before and after the BGP
+/// route goes in, so the path stays eligible; when NHT then resolves the
+/// loopback through the installed BGP entry only the egress changes, and
+/// nothing is withdrawn.
+#[tokio::test]
+async fn an_igp_route_at_the_same_prefix_keeps_the_path_installed() {
+    let (mut bgp, mut fib) = new_bgp(1);
+    let (overlay, _) = add_peer(&mut bgp, SPINE_LO, 65000, false);
+    announce(&mut bgp, overlay, &[LOOPBACK], SPINE_LO);
+    resolve(&mut bgp, SPINE_LO, Some((LOOPBACK, true)));
+    assert_eq!(fib.legs(LOOPBACK), vec![addr(SPINE_LO)]);
+    let installed = NexthopResolution {
+        reachable: true,
+        metric: 0,
+        nexthops: vec![crate::rib::nht::ResolvedNexthop {
+            addr: addr(SPINE_LO),
+            ifindex: 3,
+            labels: vec![],
+            segs: vec![],
+            seg_encap: None,
+        }],
+        covering: Some(NhtCovering {
+            prefix: LOOPBACK.parse().unwrap(),
+            underlay: true,
+        }),
+    };
+    bgp.nht_handle_update(0, addr(SPINE_LO), &installed);
+    assert_eq!(fib.legs(LOOPBACK), vec![addr(SPINE_LO)]);
+    let prefix: Ipv4Net = LOOPBACK.parse().unwrap();
+    assert!(bgp.shard.v4.candidates(prefix)[0].nexthop_reachable);
+}
+
+/// An AddPath neighbor is sent every eligible candidate; the self path is
+/// not one.
+#[tokio::test]
+async fn the_addpath_neighbor_is_not_sent_the_self_path() {
+    let (mut bgp, _fib, _overlay, underlay) = loopback_both_ways(1, 8).await;
+    let (c, _rx) = add_peer(&mut bgp, "10.0.0.12", 65012, true);
+    let mut top = BgpTop {
+        router_id: &bgp.router_id,
+        srv6_ipv6_export: None,
+        local_rib: &mut bgp.local_rib,
+        shard: &mut bgp.shard,
+        tx: &bgp.tx,
+        rib_client: &bgp.ctx.rib,
+        attr_store: &mut bgp.attr_store,
+        update_groups: &mut bgp.update_groups,
+        interface_addrs: &bgp.interface_addrs,
+        vrf_export: None,
+        color_policy: None,
+        flex_algo_routes: None,
+        flex_algo_srv6_routes: None,
+        vrf_import: None,
+        nexthop_cache: Some(&mut bgp.nexthop_cache),
+        vrf_transport_v4: None,
+        vrf_transport_v6: None,
+        as_sets_withdraw: bgp.as_sets_withdraw,
+    };
+    let peer = bgp.peers.get_mut_by_idx(c).unwrap();
+    crate::bgp::route::route_sync_ipv4(peer, &mut top);
+    let prefix: Ipv4Net = LOOPBACK.parse().unwrap();
+    let underlay_id = bgp
+        .shard
+        .v4
+        .candidates(prefix)
+        .iter()
+        .find(|r| r.ident == underlay)
+        .unwrap()
+        .local_id;
+    let held: Vec<u32> = bgp
+        .peers
+        .get_by_idx(c)
+        .unwrap()
+        .adj_out
+        .v4
+        .0
+        .get(&prefix)
+        .map_or(Vec::new(), |rows| rows.iter().map(|r| r.local_id).collect());
+    assert_eq!(held, vec![underlay_id]);
+}
+
+/// leaf2's loopback reaches leaf1 over the underlay and, from the multihop
+/// session, with the spine's loopback as next hop, which only the BGP
+/// route for that loopback resolves. The prefix does not hold that next
+/// hop, so the path is eligible: the RIB installs it
+/// through the attached next hop. It has the lower peer address and wins
+/// the final tie-break.
+#[tokio::test]
+async fn a_next_hop_only_bgp_resolves_is_selected_for_another_prefix() {
+    const LEAF2_LO: &str = "10.0.0.12/32";
+    for shards in [1, 2] {
+        for max_paths in [1, 8] {
+            let (mut bgp, mut fib) = new_bgp(shards);
+            set_max_paths(&mut bgp, max_paths);
+            let (overlay, _) = add_peer(&mut bgp, SPINE_LO, 65000, false);
+            let (underlay, _) = add_peer(&mut bgp, SPINE_LINK, 65000, false);
+            announce(&mut bgp, overlay, &[LEAF2_LO], SPINE_LO);
+            announce(&mut bgp, underlay, &[LEAF2_LO], SPINE_LINK);
+            underlay_up(&mut bgp);
+            settle(&mut bgp).await;
+            let mut legs = fib.legs(LEAF2_LO);
+            legs.sort();
+            let mut want = vec![addr(SPINE_LO)];
+            if max_paths > 1 {
+                want.push(addr(SPINE_LINK));
+            }
+            want.sort();
+            assert_eq!(legs, want, "N={shards} maximum-paths {max_paths}");
+        }
+    }
+}
+
+/// One next hop tracked by a unicast path, a VPNv4 path and a
+/// labeled-unicast path for the prefix that holds it. When only BGP
+/// resolves it there, the unicast path is gated off and the other two
+/// become reachable: a VPN prefix lives in a VRF table and a labeled
+/// route is one the RIB resolves through, so the gate is per family.
+#[tokio::test]
+async fn the_gate_closes_for_unicast_only_on_a_shared_next_hop() {
+    use crate::bgp::route::{BgpRib, BgpRibType, VpnNexthop};
+    use bgp_packet::{Label, RouteDistinguisher, Vpnv4Nexthop};
+    let (mut bgp, _fib) = new_bgp(1);
+    let (peer, _) = add_peer(&mut bgp, SPINE_LO, 65000, false);
+    let prefix: Ipv4Net = LOOPBACK.parse().unwrap();
+    let nh = addr(SPINE_LO);
+    let nh4: Ipv4Addr = SPINE_LO.parse().unwrap();
+    let rd = RouteDistinguisher::from_str("65000:1").unwrap();
+    let row = |nexthop: BgpNexthop, label: Option<Label>, vpn: Option<VpnNexthop>| {
+        let attr = BgpAttr {
+            origin: Some(Origin::Igp),
+            aspath: Some(As4Path::from_str("65000").unwrap()),
+            nexthop: Some(nexthop),
+            ..Default::default()
+        };
+        let mut rib = BgpRib::new(peer, nh4, BgpRibType::EBGP, 0, 0, &attr, label, vpn, false);
+        rib.nexthop_reachable = false;
+        rib
+    };
+    bgp.shard
+        .v4
+        .update(prefix, row(BgpNexthop::Ipv4(nh4), None, None));
+    let v = Vpnv4Nexthop { rd, nhop: nh };
+    bgp.shard.v4vpn.entry(rd).or_default().update(
+        prefix,
+        row(
+            BgpNexthop::Vpnv4(v.clone()),
+            Some(Label::new(100, 0, true)),
+            Some(VpnNexthop::V4(v)),
+        ),
+    );
+    bgp.shard.v4lu.update(
+        prefix,
+        row(BgpNexthop::Ipv4(nh4), Some(Label::new(200, 0, true)), None),
+    );
+    for dep in [
+        NhtDep::V4(prefix),
+        NhtDep::V4vpn(rd, prefix),
+        NhtDep::V4lu(prefix),
+    ] {
+        bgp.nexthop_cache.track(0, nh, dep);
+    }
+    resolve(&mut bgp, SPINE_LO, Some((LOOPBACK, false)));
+    assert!(!bgp.shard.v4.candidates(prefix)[0].nexthop_reachable);
+    assert!(bgp.shard.v4vpn[&rd].candidates(prefix)[0].nexthop_reachable);
+    assert!(bgp.shard.v4lu.candidates(prefix)[0].nexthop_reachable);
+}
+
+/// A path that would resolve through itself is not advertised either: a
+/// plain neighbor holds it only while a more specific route resolves its
+/// next hop.
+#[tokio::test]
+async fn a_path_through_itself_is_not_advertised() {
+    const PREFIX: &str = "10.0.0.0/24";
+    let (mut bgp, mut fib) = new_bgp(1);
+    let (source, _) = add_peer(&mut bgp, SPINE_LO, 65000, false);
+    let (plain, _rx) = add_peer(&mut bgp, "10.0.0.12", 65012, false);
+    announce(&mut bgp, source, &[PREFIX], SPINE_LO);
+    let held = |bgp: &Bgp| {
+        let prefix: Ipv4Net = PREFIX.parse().unwrap();
+        bgp.peers
+            .get_by_idx(plain)
+            .unwrap()
+            .adj_out
+            .v4
+            .0
+            .get(&prefix)
+            .map_or(0, |rows| rows.len())
+    };
+    resolve(&mut bgp, SPINE_LO, Some(("10.0.0.0/16", true)));
+    assert_eq!(held(&bgp), 0);
+    assert!(fib.legs(PREFIX).is_empty());
+    resolve(&mut bgp, SPINE_LO, Some((LOOPBACK, true)));
+    assert_eq!(held(&bgp), 1);
+    assert_eq!(fib.legs(PREFIX), vec![addr(SPINE_LO)]);
+    resolve(&mut bgp, SPINE_LO, Some(("10.0.0.0/16", true)));
+    assert_eq!(held(&bgp), 0);
+    assert!(fib.legs(PREFIX).is_empty());
+}
+
+/// A best-path recompute (a MED knob change) re-evaluates the tracked
+/// prefixes with each next hop's cached reachability; it must not reopen
+/// the gate.
+#[tokio::test]
+async fn a_bestpath_recompute_keeps_the_gate() {
+    for shards in [1, 2] {
+        for max_paths in [1, 8] {
+            let (mut bgp, mut fib, _, _) = loopback_both_ways(shards, max_paths).await;
+            bgp.bestpath_recompute_all();
+            settle(&mut bgp).await;
+            assert_eq!(
+                fib.legs(LOOPBACK),
+                vec![addr(SPINE_LINK)],
+                "N={shards} maximum-paths {max_paths}"
+            );
+        }
+    }
+}
+
+/// The IGP route at the loopback's prefix goes and a plain BGP route
+/// stays: the next hop is still reachable, but the path for that prefix
+/// would now resolve through itself. Only that dep is re-evaluated, and
+/// gated off.
+#[test]
+fn the_cache_reevaluates_when_the_route_under_the_prefix_goes() {
+    use crate::bgp::nht::{CacheChange, NexthopCache};
+    let lo = addr(SPINE_LO);
+    let dep = NhtDep::V4(LOOPBACK.parse().unwrap());
+    let via = |underlay| NexthopResolution {
+        reachable: true,
+        covering: Some(NhtCovering {
+            prefix: LOOPBACK.parse().unwrap(),
+            underlay,
+        }),
+        ..Default::default()
+    };
+    let mut c = NexthopCache::default();
+    c.track(0, lo, dep.clone());
+    c.update(0, lo, &via(true));
+    assert_eq!(c.track(0, lo, dep.clone()), (false, true));
+    assert_eq!(
+        c.update(0, lo, &via(false)),
+        CacheChange::Gate {
+            moved: vec![dep.clone()],
+            rest: vec![],
+        }
+    );
+    assert_eq!(c.track(0, lo, dep.clone()), (false, false));
+}
+
+/// A refresh of a path whose next hop would resolve through its own
+/// prefix re-runs the ingest gate, which must keep it out — also when the
+/// same UPDATE carries an eligible prefix (one N>1 batch per shard used to
+/// share a single gate value). 10.5.5.0/24 holds its next hop 10.5.5.5,
+/// which an IGP 10.5.0.0/16 resolves: installed, the /24 would be the
+/// next hop's longest match.
+#[tokio::test]
+async fn a_refresh_keeps_the_self_path_out_next_to_an_eligible_prefix() {
+    const SELF: &str = "10.5.5.0/24";
+    for shards in [1, 2] {
+        let (mut bgp, mut fib) = new_bgp(shards);
+        set_max_paths(&mut bgp, 1);
+        let (peer, _) = add_peer(&mut bgp, "10.9.9.9", 65000, false);
+        // A prefix on the same shard, so both ride one batch.
+        let other = (0..=255u8)
+            .map(|i| format!("10.40.{i}.0/24"))
+            .find(|p| {
+                bgp.shards.as_ref().is_none_or(|pool| {
+                    let p: Ipv4Net = p.parse().unwrap();
+                    let s: Ipv4Net = SELF.parse().unwrap();
+                    pool.shard_of(IpAddr::V4(p.addr())) == pool.shard_of(IpAddr::V4(s.addr()))
+                })
+            })
+            .unwrap();
+        announce(&mut bgp, peer, &[&other], "10.5.5.5");
+        resolve(&mut bgp, "10.5.5.5", Some(("10.5.0.0/16", true)));
+        settle(&mut bgp).await;
+        // The self prefix first, the eligible one last.
+        announce(&mut bgp, peer, &[SELF, &other], "10.5.5.5");
+        settle(&mut bgp).await;
+        assert!(fib.legs(SELF).is_empty(), "N={shards}");
+        assert_eq!(fib.legs(&other), vec![addr("10.5.5.5")], "N={shards}");
+    }
+}
+
+/// The textbook case: 10.5.5.0/24 via 10.5.5.5, which resolves through an
+/// IGP 10.5.0.0/16. Installed, the /24 would be the next hop's longest
+/// match and could not resolve it. A more specific IGP route makes the
+/// path eligible; when it goes, the path is ineligible again — a move of
+/// the covering route alone, with reachability unchanged.
+#[tokio::test]
+async fn a_covering_route_move_reopens_and_closes_the_gate() {
+    let (mut bgp, mut fib) = new_bgp(1);
+    let (peer, _) = add_peer(&mut bgp, "10.9.9.9", 65000, false);
+    announce(&mut bgp, peer, &["10.5.5.0/24"], "10.5.5.5");
+    resolve(&mut bgp, "10.5.5.5", Some(("10.5.0.0/16", true)));
+    assert!(fib.legs("10.5.5.0/24").is_empty());
+    resolve(&mut bgp, "10.5.5.5", Some(("10.5.5.0/28", true)));
+    assert_eq!(fib.legs("10.5.5.0/24"), vec![addr("10.5.5.5")]);
+    resolve(&mut bgp, "10.5.5.5", Some(("10.5.0.0/16", true)));
+    assert!(fib.legs("10.5.5.0/24").is_empty());
+}
+
+#[test]
+fn resolves_through_itself_by_prefix_and_cover() {
+    use crate::bgp::nht::resolves_through_itself;
+    let v4 = |p: &str| NhtDep::V4(p.parse().unwrap());
+    let v6 = |p: &str| NhtDep::V6(p.parse::<Ipv6Net>().unwrap());
+    let cover = |p: &str, underlay| {
+        Some(NhtCovering {
+            prefix: p.parse::<IpNet>().unwrap(),
+            underlay,
+        })
+    };
+    let nh = addr("10.5.5.5");
+    let through =
+        |dep: &NhtDep, nh, c: Option<NhtCovering>| resolves_through_itself(dep, nh, c.as_ref());
+    // A shorter cover would be replaced as the longest match, whatever
+    // resolves the next hop there.
+    for underlay in [true, false] {
+        assert!(through(
+            &v4("10.5.5.0/24"),
+            nh,
+            cover("10.5.0.0/16", underlay)
+        ));
+    }
+    // A more specific cover keeps resolving it.
+    for underlay in [true, false] {
+        assert!(!through(
+            &v4("10.5.0.0/16"),
+            nh,
+            cover("10.5.5.0/24", underlay)
+        ));
+    }
+    // A default route never resolves a next hop (`resolve_v4_inner`),
+    // so a cover is never /0; a default-route path is less specific
+    // than any cover and keeps the next hop resolved.
+    for underlay in [true, false] {
+        assert!(!through(
+            &v4("0.0.0.0/0"),
+            nh,
+            cover("10.5.0.0/16", underlay)
+        ));
+    }
+    // At the prefix itself: a route of another protocol keeps resolving
+    // it, a BGP route alone does not.
+    assert!(!through(&v4("10.5.5.0/24"), nh, cover("10.5.5.0/24", true)));
+    assert!(through(&v4("10.5.5.0/24"), nh, cover("10.5.5.0/24", false)));
+    assert!(through(&v4("10.5.5.5/32"), nh, cover("10.5.5.5/32", false)));
+    // The prefix does not hold the next hop.
+    for underlay in [true, false] {
+        assert!(!through(
+            &v4("10.6.0.0/24"),
+            nh,
+            cover("10.5.0.0/16", underlay)
+        ));
+        assert!(!through(
+            &v4("10.6.0.0/24"),
+            nh,
+            cover("10.5.5.5/32", underlay)
+        ));
+    }
+    // Unresolved: the reachability gate already decides.
+    assert!(!through(&v4("10.5.5.0/24"), nh, None));
+    // IPv6, and a family mismatch.
+    let nh6 = addr("2001:db8:5::5");
+    assert!(through(
+        &v6("2001:db8:5::/64"),
+        nh6,
+        cover("2001:db8::/32", true)
+    ));
+    assert!(through(
+        &v6("2001:db8:5::5/128"),
+        nh6,
+        cover("2001:db8:5::5/128", false)
+    ));
+    assert!(!through(
+        &v6("2001:db8:5::5/128"),
+        nh6,
+        cover("2001:db8:5::5/128", true)
+    ));
+    assert!(!through(
+        &v6("2001:db8:5::/64"),
+        nh,
+        cover("10.5.0.0/16", false)
+    ));
+    // Only unicast deps.
+    let rd = bgp_packet::RouteDistinguisher::from_str("65000:1").unwrap();
+    let vpn = NhtDep::V4vpn(rd, "10.5.5.0/24".parse().unwrap());
+    assert!(!through(&vpn, nh, cover("10.5.0.0/16", false)));
+    let lu = NhtDep::V4lu("10.5.5.0/24".parse().unwrap());
+    assert!(!through(&lu, nh, cover("10.5.0.0/16", false)));
+}
+
+/// The cache gates each dep, and a cover move re-evaluates the deps whose
+/// gate it changes, and only those.
+#[test]
+fn the_cache_gates_each_dep_and_flags_a_cover_move() {
+    use crate::bgp::nht::{CacheChange, NexthopCache};
+    let nh = addr("10.5.5.5");
+    let own = NhtDep::V4("10.5.5.0/24".parse().unwrap());
+    let other = NhtDep::V4("10.40.0.0/24".parse().unwrap());
+    let via = |prefix: &str| NexthopResolution {
+        reachable: true,
+        covering: Some(NhtCovering {
+            prefix: prefix.parse().unwrap(),
+            underlay: true,
+        }),
+        ..Default::default()
+    };
+    let mut c = NexthopCache::default();
+    assert_eq!(c.track(0, nh, own.clone()), (true, false));
+    assert!(matches!(
+        c.update(0, nh, &via("10.5.0.0/16")),
+        CacheChange::Selection(_)
+    ));
+    assert_eq!(
+        c.track(0, nh, own.clone()),
+        (false, false),
+        "through itself"
+    );
+    assert_eq!(
+        c.track(0, nh, other.clone()),
+        (false, true),
+        "another prefix"
+    );
+    // A more specific cover appears and the self dep's gate opens.
+    assert_eq!(
+        c.update(0, nh, &via("10.5.5.0/28")),
+        CacheChange::Gate {
+            moved: vec![own.clone()],
+            rest: vec![],
+        }
+    );
+    assert_eq!(c.track(0, nh, own.clone()), (false, true));
+    // A move that changes no dep's gate is not a reachability change.
+    let mut c = NexthopCache::default();
+    c.track(0, nh, other.clone());
+    c.update(0, nh, &via("10.5.0.0/16"));
+    assert_eq!(c.update(0, nh, &via("10.0.0.0/8")), CacheChange::Unchanged);
+    // Nor is a move over a dep that holds the next hop when its gate
+    // stays as it was: /8 and /16 are both shorter than the /24.
+    c.track(0, nh, own.clone());
+    assert_eq!(c.update(0, nh, &via("10.5.0.0/16")), CacheChange::Unchanged);
+    // IPv6: the dep that holds the next hop is found among the others.
+    let nh6 = addr("2001:db8:5::5");
+    let own6 = NhtDep::V6("2001:db8:5::/64".parse().unwrap());
+    let other6 = NhtDep::V6("2001:db8:40::/64".parse().unwrap());
+    let mut c = NexthopCache::default();
+    c.track(0, nh6, own6.clone());
+    c.track(0, nh6, other6.clone());
+    c.update(0, nh6, &via("2001:db8:5::5/128"));
+    assert_eq!(c.track(0, nh6, own6.clone()), (false, true));
+    assert_eq!(
+        c.update(0, nh6, &via("2001:db8::/32")),
+        CacheChange::Gate {
+            moved: vec![own6.clone()],
+            rest: vec![],
+        }
+    );
+    assert_eq!(c.track(0, nh6, own6.clone()), (false, false));
+    assert_eq!(c.track(0, nh6, other6.clone()), (false, true));
+}
+
+/// A cover move that flips one prefix's gate leaves the next hop's other
+/// deps alone: another unicast prefix and a VPNv4 prefix are not
+/// re-evaluated. When the egress moves at the same time, they get the
+/// transport-only re-install a reroute gives them.
+#[test]
+fn a_cover_move_reevaluates_only_the_prefix_whose_gate_flips() {
+    use crate::bgp::nht::{CacheChange, NexthopCache};
+    use crate::rib::nht::ResolvedNexthop;
+    use std::collections::BTreeSet;
+    let nh = addr("10.5.5.5");
+    let own = NhtDep::V4("10.5.5.0/24".parse().unwrap());
+    let other = NhtDep::V4("10.40.0.0/24".parse().unwrap());
+    let rd = bgp_packet::RouteDistinguisher::from_str("65000:1").unwrap();
+    let vpn = NhtDep::V4vpn(rd, "10.5.5.0/24".parse().unwrap());
+    let via = |prefix: &str, ifindex: u32| NexthopResolution {
+        reachable: true,
+        nexthops: vec![ResolvedNexthop {
+            addr: addr("10.1.1.1"),
+            ifindex,
+            labels: vec![],
+            segs: vec![],
+            seg_encap: None,
+        }],
+        covering: Some(NhtCovering {
+            prefix: prefix.parse().unwrap(),
+            underlay: true,
+        }),
+        ..Default::default()
+    };
+    let mut c = NexthopCache::default();
+    for d in [&own, &other, &vpn] {
+        c.track(0, nh, d.clone());
+    }
+    c.update(0, nh, &via("10.5.0.0/16", 2));
+    assert_eq!(
+        c.update(0, nh, &via("10.5.5.0/28", 2)),
+        CacheChange::Gate {
+            moved: vec![own.clone()],
+            rest: vec![],
+        }
+    );
+    // Back under the /16 over another link.
+    match c.update(0, nh, &via("10.5.0.0/16", 3)) {
+        CacheChange::Gate { moved, rest } => {
+            assert_eq!(moved, vec![own.clone()]);
+            assert_eq!(
+                rest.into_iter().collect::<BTreeSet<_>>(),
+                BTreeSet::from([other.clone(), vpn.clone()])
+            );
+        }
+        change => panic!("expected a gate change, got {change:?}"),
+    }
+}
+
+/// At N>1 one NHT reply gates the prefixes on one shard apart: the one
+/// holding its next hop under a shorter cover stays out, its neighbour on
+/// the same shard goes in (one NHT batch per shard used to carry a single
+/// gate value).
+#[tokio::test]
+async fn one_nht_reply_gates_prefixes_on_one_shard_apart() {
+    const SELF: &str = "10.5.5.0/24";
+    let (mut bgp, mut fib) = new_bgp(2);
+    let (peer, _) = add_peer(&mut bgp, "10.9.9.9", 65000, false);
+    let other = (0..=255u8)
+        .map(|i| format!("10.40.{i}.0/24"))
+        .find(|p| {
+            let pool = bgp.shards.as_ref().unwrap();
+            let p: Ipv4Net = p.parse().unwrap();
+            let s: Ipv4Net = SELF.parse().unwrap();
+            pool.shard_of(IpAddr::V4(p.addr())) == pool.shard_of(IpAddr::V4(s.addr()))
+        })
+        .unwrap();
+    // Both wait for the next hop's first resolution.
+    announce(&mut bgp, peer, &[SELF, &other], "10.5.5.5");
+    settle(&mut bgp).await;
+    resolve(&mut bgp, "10.5.5.5", Some(("10.5.0.0/16", true)));
+    settle(&mut bgp).await;
+    assert!(fib.legs(SELF).is_empty());
+    assert_eq!(fib.legs(&other), vec![addr("10.5.5.5")]);
+}
+
+/// A cover move that flips one prefix's gate, with the cost and the
+/// transport to the next hop unchanged, goes through `Bgp` as a re-run
+/// of that prefix alone: the other prefix on the same next hop gets no
+/// install or delete, and keeps its route.
+#[tokio::test]
+async fn a_cover_move_sends_nothing_for_a_prefix_whose_gate_stays() {
+    const SELF: &str = "10.5.5.0/24";
+    const OTHER: &str = "10.40.0.0/24";
+    let (mut bgp, mut fib) = new_bgp(1);
+    let (peer, _) = add_peer(&mut bgp, "10.9.9.9", 65000, false);
+    announce(&mut bgp, peer, &[SELF, OTHER], "10.5.5.5");
+    resolve(&mut bgp, "10.5.5.5", Some(("10.5.0.0/16", true)));
+    assert!(fib.legs(SELF).is_empty());
+    assert_eq!(fib.legs(OTHER), vec![addr("10.5.5.5")]);
+    fib.sent(SELF);
+    fib.sent(OTHER);
+
+    resolve(&mut bgp, "10.5.5.5", Some(("10.5.5.0/28", true)));
+    assert_eq!(fib.sent(SELF), 1, "the self prefix goes in");
+    assert_eq!(fib.legs(SELF), vec![addr("10.5.5.5")]);
+    assert_eq!(fib.sent(OTHER), 0, "the other prefix is left alone");
+    assert_eq!(fib.legs(OTHER), vec![addr("10.5.5.5")]);
+}
+
+/// The covering route moves and the IGP cost to the next hop changes in
+/// the same NHT reply: the cost reaches every path on the next hop, not
+/// only the one whose gate the move flips.
+#[tokio::test]
+async fn a_cover_move_with_a_cost_change_reaches_every_path() {
+    use crate::bgp::nht::{CacheChange, NexthopCache};
+    const SELF: &str = "10.5.5.0/24";
+    const OTHER: &str = "10.40.0.0/24";
+    for shards in [1, 2] {
+        let (mut bgp, mut fib) = new_bgp(shards);
+        let (peer, _) = add_peer(&mut bgp, "10.9.9.9", 65000, false);
+        announce(&mut bgp, peer, &[SELF, OTHER], "10.5.5.5");
+        resolve_at(&mut bgp, "10.5.5.5", Some(("10.5.0.0/16", true)), 10);
+        settle(&mut bgp).await;
+        assert!(fib.legs(SELF).is_empty(), "N={shards}");
+
+        resolve_at(&mut bgp, "10.5.5.5", Some(("10.5.5.0/28", true)), 20);
+        settle(&mut bgp).await;
+        assert_eq!(fib.legs(SELF), vec![addr("10.5.5.5")], "N={shards}");
+        for prefix in [SELF, OTHER] {
+            let p: Ipv4Net = prefix.parse().unwrap();
+            assert_eq!(
+                bgp.shard.v4.candidates(p)[0].igp_metric,
+                20,
+                "N={shards} {prefix}: the new cost"
+            );
+        }
+    }
+    // In the cache: a cost change is a selection change for every dep,
+    // whatever the cover does.
+    let nh = addr("10.5.5.5");
+    let own = NhtDep::V4(SELF.parse().unwrap());
+    let other = NhtDep::V4(OTHER.parse().unwrap());
+    let via = |prefix: &str, metric| NexthopResolution {
+        reachable: true,
+        metric,
+        covering: Some(NhtCovering {
+            prefix: prefix.parse().unwrap(),
+            underlay: true,
+        }),
+        ..Default::default()
+    };
+    let mut c = NexthopCache::default();
+    c.track(0, nh, own.clone());
+    c.track(0, nh, other.clone());
+    c.update(0, nh, &via("10.5.0.0/16", 10));
+    assert_eq!(
+        c.update(0, nh, &via("10.5.5.0/28", 20)),
+        CacheChange::Selection(vec![own, other])
+    );
+}
+
+/// Bind `list` as `ident`'s IPv4-unicast inbound policy.
+fn bind_in(bgp: &mut Bgp, ident: usize, list: crate::policy::PolicyList) {
+    let slot = bgp
+        .peers
+        .get_mut_by_idx(ident)
+        .unwrap()
+        .policy_list_slot(V4U, crate::bgp::policy::InOut::Input);
+    slot.name = Some("IN".into());
+    slot.policy_list = Some(list);
+    bgp.shard_replace_in_policy(ident);
+}
+
+/// Inbound policy `set next-hop <nh>` on `ident`.
+fn set_next_hop(bgp: &mut Bgp, ident: usize, nh: &str) {
+    use crate::policy::{PolicyAction, PolicyList, SetNextHop};
+    let mut set = PolicyList::default();
+    set.entry(10).action = PolicyAction::Permit;
+    set.entry(10).set_next_hop = Some(SetNextHop::Address(nh.parse().unwrap()));
+    bind_in(bgp, ident, set);
+}
+
+/// The gate looks at the next hop the inbound policy sets, not the one
+/// received: a policy that moves the next hop into the prefix keeps the
+/// path out while only a shorter cover resolves it, and one that moves
+/// it out of the prefix lets the path in.
+#[tokio::test]
+async fn the_gate_follows_the_next_hop_an_inbound_policy_sets() {
+    const SELF: &str = "10.5.5.0/24";
+    for shards in [1, 2] {
+        // Received via the link, set into the prefix.
+        let (mut bgp, mut fib) = new_bgp(shards);
+        let (peer, _) = add_peer(&mut bgp, "10.9.9.9", 65000, false);
+        resolve(&mut bgp, SPINE_LINK, Some(("10.1.1.0/30", true)));
+        set_next_hop(&mut bgp, peer, "10.5.5.5");
+        announce(&mut bgp, peer, &[SELF], SPINE_LINK);
+        settle(&mut bgp).await;
+        bgp.nht_restated_drain();
+        resolve(&mut bgp, "10.5.5.5", Some(("10.5.0.0/16", true)));
+        settle(&mut bgp).await;
+        assert!(fib.legs(SELF).is_empty(), "N={shards}: set into the prefix");
+        resolve(&mut bgp, "10.5.5.5", Some(("10.5.5.0/28", true)));
+        settle(&mut bgp).await;
+        assert_eq!(fib.legs(SELF), vec![addr("10.5.5.5")], "N={shards}");
+
+        // Received inside the prefix, set to the link.
+        let (mut bgp, mut fib) = new_bgp(shards);
+        let (peer, _) = add_peer(&mut bgp, "10.9.9.9", 65000, false);
+        set_next_hop(&mut bgp, peer, SPINE_LINK);
+        announce(&mut bgp, peer, &[SELF], "10.5.5.5");
+        settle(&mut bgp).await;
+        bgp.nht_restated_drain();
+        resolve(&mut bgp, "10.5.5.5", Some(("10.5.0.0/16", true)));
+        resolve(&mut bgp, SPINE_LINK, Some(("10.1.1.0/30", true)));
+        settle(&mut bgp).await;
+        assert_eq!(
+            fib.legs(SELF),
+            vec![addr(SPINE_LINK)],
+            "N={shards}: set out of the prefix"
+        );
+    }
+}
+
+/// With `no-fib-install` BGP installs nothing, so no path can take its
+/// next hop's resolution away: the gate lets the path through while the
+/// knob is set, and holds it off again once it is cleared.
+#[tokio::test]
+async fn no_fib_install_takes_the_gate_away() {
+    const PREFIX: &str = "10.0.0.0/24";
+    const LATER: &str = "10.0.0.0/25";
+    let (mut bgp, _fib) = new_bgp(1);
+    let (source, _) = add_peer(&mut bgp, SPINE_LO, 65000, false);
+    let (plain, _rx) = add_peer(&mut bgp, "10.0.0.12", 65012, false);
+    announce(&mut bgp, source, &[PREFIX], SPINE_LO);
+    let held = |bgp: &Bgp, prefix: &str| {
+        let prefix: Ipv4Net = prefix.parse().unwrap();
+        bgp.peers
+            .get_by_idx(plain)
+            .unwrap()
+            .adj_out
+            .v4
+            .0
+            .get(&prefix)
+            .map_or(0, |rows| rows.len())
+    };
+    resolve(&mut bgp, SPINE_LO, Some(("10.0.0.0/16", true)));
+    assert_eq!(held(&bgp, PREFIX), 0);
+    bgp.ctx.rib.set_suppress_install(true);
+    bgp.nht_set_install_suppressed(true);
+    assert_eq!(held(&bgp, PREFIX), 1, "set: re-evaluated");
+    announce(&mut bgp, source, &[LATER], SPINE_LO);
+    assert_eq!(held(&bgp, LATER), 1, "set: received");
+    bgp.ctx.rib.set_suppress_install(false);
+    bgp.nht_set_install_suppressed(false);
+    assert_eq!(held(&bgp, PREFIX), 0, "cleared");
+    assert_eq!(held(&bgp, LATER), 0, "cleared");
+}
+
+/// One address tracked as an SRv6 SID by service routes and as the BGP
+/// next hop of a plain route. The gate holds off the plain route, whose
+/// prefix holds the address under a shorter cover, and leaves the SRv6
+/// routes as on main, also one whose prefix holds its own SID: in either
+/// arrival order, when received after the resolution, and when
+/// re-evaluated after the plain route is withdrawn.
+#[tokio::test]
+async fn the_gate_leaves_routes_tracking_an_srv6_sid_as_they_were() {
+    use bgp_packet::{Ipv6Nlri, MpReachAttr};
+    const SID: &str = "2001:db8:5:1::";
+    const SERVICE: &str = "2001:db8:100::/48";
+    const PLAIN: &str = "2001:db8:5:1::/128";
+    const OWN_SID: &str = "2001:db8:5::/48";
+    for plain_first in [false, true] {
+        let (mut bgp, _fib) = new_bgp(1);
+        let (source, _) = add_peer(&mut bgp, SPINE_LO, 65000, false);
+        {
+            let peer = bgp.peers.get_mut(&addr(SPINE_LO)).unwrap();
+            let entry = peer
+                .cap_map
+                .entries
+                .entry(CapMultiProtocol::new(&Afi::Ip6, &Safi::Unicast))
+                .or_default();
+            entry.send = true;
+            entry.recv = true;
+        }
+        let announce_v6 = |bgp: &mut Bgp, prefix: &str, nhop: &str, sid: Option<&str>| {
+            let mut attr = BgpAttr {
+                origin: Some(Origin::Igp),
+                aspath: Some(As4Path::from_str("65000").unwrap()),
+                ..Default::default()
+            };
+            if let Some(sid) = sid {
+                attr.prefix_sid = Some(bgp_packet::PrefixSid {
+                    tlvs: vec![bgp_packet::PrefixSidTlv::Srv6L3Service(
+                        bgp_packet::Srv6ServiceTlv {
+                            sids: vec![bgp_packet::Srv6SidInfo::new(
+                                sid.parse().unwrap(),
+                                0,
+                                bgp_packet::SRV6_BEHAVIOR_END_DT6,
+                                None,
+                            )],
+                            ..Default::default()
+                        },
+                    )],
+                });
+            }
+            let mut packet = UpdatePacket::new();
+            packet.bgp_attr = Some(attr);
+            packet.mp_update = Some(MpReachAttr::Ipv6 {
+                snpa: 0,
+                nhop: addr(nhop),
+                updates: vec![Ipv6Nlri {
+                    id: 0,
+                    prefix: prefix.parse().unwrap(),
+                }],
+            });
+            receive(bgp, source, packet);
+        };
+        let reachable = |bgp: &Bgp, prefix: &str| {
+            let prefix: Ipv6Net = prefix.parse().unwrap();
+            bgp.shard.v6.candidates(prefix)[0].nexthop_reachable
+        };
+        if plain_first {
+            announce_v6(&mut bgp, PLAIN, SID, None);
+        }
+        announce_v6(&mut bgp, SERVICE, "2001:db8:9::1", Some(SID));
+        announce_v6(&mut bgp, OWN_SID, "2001:db8:9::1", Some(SID));
+        if !plain_first {
+            announce_v6(&mut bgp, PLAIN, SID, None);
+        }
+        resolve(&mut bgp, SID, Some(("2001:db8::/32", true)));
+        assert!(
+            reachable(&bgp, SERVICE),
+            "plain first {plain_first}: service"
+        );
+        assert!(!reachable(&bgp, PLAIN), "plain first {plain_first}: plain");
+        assert!(
+            reachable(&bgp, OWN_SID),
+            "plain first {plain_first}: own SID"
+        );
+        // Received after the resolution: the ingest gives each its state.
+        announce_v6(&mut bgp, "2001:db8:5:1::/64", "2001:db8:9::1", Some(SID));
+        assert!(
+            reachable(&bgp, "2001:db8:5:1::/64"),
+            "plain first {plain_first}: own SID, late"
+        );
+        // The plain route goes; a cost change re-evaluates the others,
+        // which keep their state.
+        let mut packet = UpdatePacket::new();
+        packet.mp_withdraw = Some(bgp_packet::MpUnreachAttr::Ipv6Nlri(vec![Ipv6Nlri {
+            id: 0,
+            prefix: PLAIN.parse().unwrap(),
+        }]));
+        receive(&mut bgp, source, packet);
+        resolve_at(&mut bgp, SID, Some(("2001:db8::/32", true)), 10);
+        assert!(
+            reachable(&bgp, SERVICE),
+            "plain first {plain_first}: service"
+        );
+        assert!(
+            reachable(&bgp, OWN_SID),
+            "plain first {plain_first}: own SID"
+        );
+    }
+}
+
+/// The cache side of `no-fib-install`: a dep that holds the next hop is
+/// out of the gate, and a cover move then re-evaluates nothing. Setting
+/// and clearing the knob names the deps whose state it moves.
+#[test]
+fn the_gate_is_off_without_installs() {
+    use crate::bgp::nht::{CacheChange, NexthopCache};
+    let nh = addr("10.5.5.5");
+    let own = NhtDep::V4("10.5.5.0/24".parse().unwrap());
+    let other = NhtDep::V4("10.40.0.0/24".parse().unwrap());
+    let via = |prefix: &str| NexthopResolution {
+        reachable: true,
+        covering: Some(NhtCovering {
+            prefix: prefix.parse().unwrap(),
+            underlay: true,
+        }),
+        ..Default::default()
+    };
+    let mut c = NexthopCache::default();
+    c.track(0, nh, own.clone());
+    c.track(0, nh, other.clone());
+    c.update(0, nh, &via("10.5.0.0/16"));
+    assert!(!c.state_for(0, nh, &own).reachable);
+    assert_eq!(
+        c.set_install_suppressed(true),
+        vec![(0, nh, vec![own.clone()])]
+    );
+    assert!(c.set_install_suppressed(true).is_empty(), "already set");
+    assert!(c.state_for(0, nh, &own).reachable);
+    assert!(c.state_for(0, nh, &other).reachable);
+    assert_eq!(c.update(0, nh, &via("10.5.5.0/28")), CacheChange::Unchanged);
+    assert_eq!(c.update(0, nh, &via("10.5.0.0/16")), CacheChange::Unchanged);
+    assert_eq!(
+        c.set_install_suppressed(false),
+        vec![(0, nh, vec![own.clone()])]
+    );
+    assert!(!c.state_for(0, nh, &own).reachable);
+    // An unreachable next hop holds every dep off either way.
+    let mut c = NexthopCache::default();
+    c.track(0, nh, own.clone());
+    assert!(c.set_install_suppressed(true).is_empty());
+}
