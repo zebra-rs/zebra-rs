@@ -358,6 +358,15 @@ fn config_srv6_ipv6_unicast(bgp: &mut Bgp, _args: Args, op: ConfigOp) -> Option<
     Some(())
 }
 
+/// `set router bgp segment-routing srv6 transposition <true|false>` —
+/// whether SRv6 VPN routes are sent with their SID transposed (RFC 9252
+/// §4). On by default, so Delete restores `true`.
+fn config_srv6_transposition(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+    let flag = args.boolean().unwrap_or(true);
+    bgp.set_srv6_transposition(!op.is_set() || flag);
+    Some(())
+}
+
 fn config_peer(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     let addr = args.addr()?;
     if op == ConfigOp::Set {
@@ -5707,6 +5716,10 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/segment-routing/srv6/ipv6-unicast",
             config_srv6_ipv6_unicast,
+        );
+        self.callback_add(
+            "/router/bgp/segment-routing/srv6/transposition",
+            config_srv6_transposition,
         );
         // Embedded Lua scripting (zebra-bgp-lua.yang): define scripts and
         // bind the IPv4-unicast Adj-RIB-In → Loc-RIB import hook.

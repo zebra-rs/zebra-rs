@@ -205,6 +205,130 @@ pub struct Srv6SidStructure {
     pub transposition_offset: u8,
 }
 
+impl Srv6SidStructure {
+    /// Whether the SID this structure describes has part of its value
+    /// carried in a label field (RFC 9252 §4 Transposition Scheme).
+    pub fn is_transposed(&self) -> bool {
+        self.transposition_len != 0
+    }
+}
+
+/// Width of the RFC 8277 Label Value a VPNv4 / VPNv6 NLRI carries: the
+/// most bits a VPN route may transpose (RFC 9252 §5.1, §5.2).
+pub const SRV6_TRANSPOSITION_LABEL_BITS: u8 = 20;
+
+/// Width of an EVPN NLRI's MPLS Label field: the most bits an EVPN
+/// route may transpose (RFC 9252 §6).
+pub const SRV6_TRANSPOSITION_EVPN_BITS: u8 = 24;
+
+/// The bits of a `len`-bit run at bit `off` of a 128-bit value, `None`
+/// when the run is empty or does not fit.
+fn sid_run_mask(off: u8, len: u8) -> Option<(u32, u128)> {
+    let (off, len) = (u32::from(off), u32::from(len));
+    if len == 0 || len > 32 || off + len > 128 {
+        return None;
+    }
+    let shift = 128 - off - len;
+    Some((shift, ((1u128 << len) - 1) << shift))
+}
+
+/// RFC 9252 §4, sending: move the `len` bits at bit `off` of `sid` into
+/// the high-order bits of a `field_bits`-wide label field. Returns the
+/// SID with those bits set to 0 (as the RFC requires) and the label
+/// field, right-aligned in `field_bits` bits. `None` when the run is
+/// empty, wider than the field, or past the end of the SID.
+///
+/// The bits go high-order first, so a 16-bit Function `F` rides in a
+/// 20-bit Label Value as `F << 4`: what FRR and the vendor stacks put
+/// there, and what they read back.
+pub fn srv6_sid_transpose(
+    sid: Ipv6Addr,
+    off: u8,
+    len: u8,
+    field_bits: u8,
+) -> Option<(Ipv6Addr, u32)> {
+    if len > field_bits || field_bits > 32 {
+        return None;
+    }
+    let (shift, mask) = sid_run_mask(off, len)?;
+    let bits = ((u128::from(sid) & mask) >> shift) as u64;
+    let field = (bits << (field_bits - len)) as u32;
+    Some((Ipv6Addr::from(u128::from(sid) & !mask), field))
+}
+
+/// RFC 9252 §4, receiving: rebuild the SID a transposing sender split.
+/// The `transposition_len` high-order bits of `field` (a label field
+/// right-aligned in `field_bits` bits) are put back at bit
+/// `transposition_offset` of `sid`. A structure that transposes nothing
+/// gives `sid` back unchanged. `None` when the structure's run is wider
+/// than the field or past the end of the SID: the bits cannot be put
+/// back.
+pub fn srv6_sid_untranspose(
+    sid: Ipv6Addr,
+    st: &Srv6SidStructure,
+    field: u32,
+    field_bits: u8,
+) -> Option<Ipv6Addr> {
+    let len = st.transposition_len;
+    if len == 0 {
+        return Some(sid);
+    }
+    if len > field_bits || field_bits > 32 {
+        return None;
+    }
+    let (shift, mask) = sid_run_mask(st.transposition_offset, len)?;
+    let bits = (u64::from(field) >> (field_bits - len)) & ((1u64 << len) - 1);
+    Some(Ipv6Addr::from(
+        (u128::from(sid) & !mask) | (u128::from(bits) << shift),
+    ))
+}
+
+impl PrefixSid {
+    /// Whether any SRv6 Service SID here is transposed (RFC 9252 §4).
+    pub fn has_transposed_sid(&self) -> bool {
+        self.srv6_service_tlvs()
+            .flat_map(|svc| svc.sids.iter())
+            .any(|info| info.structure.is_some_and(|st| st.is_transposed()))
+    }
+
+    /// The attribute with every transposed SRv6 Service SID rebuilt from
+    /// `field`, the label field of the route's NLRI right-aligned in
+    /// `field_bits` bits (RFC 9252 §4): the SID value then carries the
+    /// whole SID, and its structure says nothing is transposed, the form
+    /// a non-transposing sender would have used. A SID whose bits cannot
+    /// be put back is left as it came.
+    pub fn untransposed(&self, field: u32, field_bits: u8) -> PrefixSid {
+        let mut out = self.clone();
+        for tlv in out.tlvs.iter_mut() {
+            let svc = match tlv {
+                PrefixSidTlv::Srv6L3Service(svc) | PrefixSidTlv::Srv6L2Service(svc) => svc,
+                _ => continue,
+            };
+            for info in svc.sids.iter_mut() {
+                let Some(st) = info.structure.as_mut() else {
+                    continue;
+                };
+                if !st.is_transposed() {
+                    continue;
+                }
+                if let Some(sid) = srv6_sid_untranspose(info.sid, st, field, field_bits) {
+                    info.sid = sid;
+                    st.transposition_len = 0;
+                    st.transposition_offset = 0;
+                }
+            }
+        }
+        out
+    }
+
+    fn srv6_service_tlvs(&self) -> impl Iterator<Item = &Srv6ServiceTlv> {
+        self.tlvs.iter().filter_map(|t| match t {
+            PrefixSidTlv::Srv6L3Service(svc) | PrefixSidTlv::Srv6L2Service(svc) => Some(svc),
+            _ => None,
+        })
+    }
+}
+
 /// One SRGB range advertised inside the Originator SRGB TLV. Both
 /// fields are 24-bit on the wire (3 octets each) but stored as `u32`
 /// for ergonomics. The high byte of each is always zero on read and
@@ -782,6 +906,170 @@ mod tests {
             }
             _ => panic!("expected SRv6 L2 Service TLV"),
         }
+    }
+
+    /// The structure FRR (and a zebra-rs locator) advertise for a 16-bit
+    /// Function after a 48-bit locator, transposed into the label.
+    fn transposed_structure() -> Srv6SidStructure {
+        Srv6SidStructure {
+            locator_block_len: 32,
+            locator_node_len: 16,
+            function_len: 16,
+            argument_len: 0,
+            transposition_len: 16,
+            transposition_offset: 48,
+        }
+    }
+
+    #[test]
+    fn transpose_moves_the_function_to_the_top_of_the_label() {
+        let sid: Ipv6Addr = "fc00:0:1:e004::".parse().unwrap();
+        let (bare, field) = srv6_sid_transpose(sid, 48, 16, SRV6_TRANSPOSITION_LABEL_BITS).unwrap();
+        // The Function leaves the SID as zeros and rides high-order in
+        // the 20-bit Label Value: 0xe004 << 4.
+        assert_eq!(bare, "fc00:0:1::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(field, 0xe0040);
+        // In a 24-bit EVPN label field the same bits sit 8 below the top.
+        let (_, evpn) = srv6_sid_transpose(sid, 48, 16, SRV6_TRANSPOSITION_EVPN_BITS).unwrap();
+        assert_eq!(evpn, 0xe00400);
+    }
+
+    #[test]
+    fn untranspose_rebuilds_what_transpose_split() {
+        let st = transposed_structure();
+        let bare: Ipv6Addr = "fc00:0:1::".parse().unwrap();
+        let full: Ipv6Addr = "fc00:0:1:e004::".parse().unwrap();
+        assert_eq!(
+            srv6_sid_untranspose(bare, &st, 0xe0040, SRV6_TRANSPOSITION_LABEL_BITS),
+            Some(full)
+        );
+        assert_eq!(
+            srv6_sid_untranspose(bare, &st, 0xe00400, SRV6_TRANSPOSITION_EVPN_BITS),
+            Some(full)
+        );
+        // RFC 9252 §4's second example: the low 20 bits of a 24-bit
+        // Function, at offset 68 after a 64-bit locator.
+        let st = Srv6SidStructure {
+            locator_block_len: 40,
+            locator_node_len: 24,
+            function_len: 24,
+            argument_len: 0,
+            transposition_len: 20,
+            transposition_offset: 68,
+        };
+        let full: Ipv6Addr = "2001:db8:0:1:a12:3450::".parse().unwrap();
+        let (bare, field) =
+            srv6_sid_transpose(full, 68, 20, SRV6_TRANSPOSITION_LABEL_BITS).unwrap();
+        // The Function is 0x0a1234; its low 20 bits leave, the top 4 (0)
+        // and the 0x50 after it stay.
+        assert_eq!(bare, "2001:db8:0:1:0:50::".parse::<Ipv6Addr>().unwrap());
+        assert_eq!(field, 0xa1234);
+        assert_eq!(
+            srv6_sid_untranspose(bare, &st, field, SRV6_TRANSPOSITION_LABEL_BITS),
+            Some(full)
+        );
+    }
+
+    #[test]
+    fn untranspose_overwrites_bits_the_sender_left_set() {
+        // RFC 9252 §4 says the transposed bits MUST be 0 in the SID; the
+        // label's bits win over whatever a sender left there.
+        let st = transposed_structure();
+        let dirty: Ipv6Addr = "fc00:0:1:ffff::".parse().unwrap();
+        assert_eq!(
+            srv6_sid_untranspose(dirty, &st, 0xe0040, SRV6_TRANSPOSITION_LABEL_BITS),
+            Some("fc00:0:1:e004::".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn transposition_that_does_not_fit_is_refused() {
+        let sid: Ipv6Addr = "fc00:0:1:e004::".parse().unwrap();
+        // Wider than the 20-bit Label Value.
+        assert_eq!(
+            srv6_sid_transpose(sid, 48, 21, SRV6_TRANSPOSITION_LABEL_BITS),
+            None
+        );
+        let wide = Srv6SidStructure {
+            transposition_len: 21,
+            ..transposed_structure()
+        };
+        assert_eq!(
+            srv6_sid_untranspose(sid, &wide, 0, SRV6_TRANSPOSITION_LABEL_BITS),
+            None
+        );
+        // Past the end of the SID.
+        assert_eq!(
+            srv6_sid_transpose(sid, 120, 16, SRV6_TRANSPOSITION_LABEL_BITS),
+            None
+        );
+        let late = Srv6SidStructure {
+            transposition_offset: 120,
+            ..transposed_structure()
+        };
+        assert_eq!(
+            srv6_sid_untranspose(sid, &late, 0, SRV6_TRANSPOSITION_LABEL_BITS),
+            None
+        );
+        // Nothing to move.
+        assert_eq!(
+            srv6_sid_transpose(sid, 48, 0, SRV6_TRANSPOSITION_LABEL_BITS),
+            None
+        );
+        let none = Srv6SidStructure {
+            transposition_len: 0,
+            transposition_offset: 0,
+            ..transposed_structure()
+        };
+        assert_eq!(
+            srv6_sid_untranspose(sid, &none, 0xe0040, SRV6_TRANSPOSITION_LABEL_BITS),
+            Some(sid)
+        );
+    }
+
+    #[test]
+    fn untransposed_attribute_carries_the_whole_sid() {
+        let bare: Ipv6Addr = "fc00:0:1::".parse().unwrap();
+        let plain: Ipv6Addr = "fc00:0:2:e009::".parse().unwrap();
+        let st = transposed_structure();
+        let bad = Srv6SidStructure {
+            transposition_offset: 120,
+            ..st
+        };
+        let wire = PrefixSid {
+            tlvs: vec![PrefixSidTlv::Srv6L3Service(Srv6ServiceTlv {
+                sids: vec![
+                    Srv6SidInfo::new(bare, 0, SRV6_BEHAVIOR_END_DT46, Some(st)),
+                    Srv6SidInfo::new(plain, 0, SRV6_BEHAVIOR_END_DT6, None),
+                    Srv6SidInfo::new(bare, 0, SRV6_BEHAVIOR_END_DT4, Some(bad)),
+                ],
+                ..Default::default()
+            })],
+        };
+        // Through the codec, as a received attribute would be.
+        let wire = round_trip(wire);
+        assert!(wire.has_transposed_sid());
+        let whole = wire.untransposed(0xe0040, SRV6_TRANSPOSITION_LABEL_BITS);
+        let PrefixSidTlv::Srv6L3Service(svc) = &whole.tlvs[0] else {
+            panic!("L3 service TLV");
+        };
+        // The transposed SID is whole, and its structure says so.
+        assert_eq!(
+            svc.sids[0].sid,
+            "fc00:0:1:e004::".parse::<Ipv6Addr>().unwrap()
+        );
+        let st = svc.sids[0].structure.unwrap();
+        assert_eq!((st.transposition_len, st.transposition_offset), (0, 0));
+        assert_eq!(
+            (st.locator_block_len, st.locator_node_len, st.function_len),
+            (32, 16, 16)
+        );
+        // A SID that was whole already is untouched, and so is one whose
+        // bits cannot be put back.
+        assert_eq!(svc.sids[1].sid, plain);
+        assert_eq!(svc.sids[2].sid, bare);
+        assert_eq!(svc.sids[2].structure, Some(bad));
+        assert!(whole.has_transposed_sid(), "the bad one still says so");
     }
 
     #[test]

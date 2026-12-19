@@ -100,6 +100,7 @@ needs; the SRv6 forwarding token is shared.
 |---|---|
 | `segment-routing locator <name> prefix <p>` | An IPv6 locator prefix SIDs are carved from |
 | `router bgp segment-routing srv6 locator <name>` | The locator BGP carves per-VRF End.DT46 SIDs from |
+| `router bgp segment-routing srv6 transposition <true\|false>` | Send the SID's Function in the VPN label (default `true`, see [SID transposition](#sid-transposition)) |
 | `router bgp vrf <name> encapsulation srv6` | Use the SRv6 data plane for this VRF (default `mpls`) |
 | `router bgp vrf <name> rd <RD>` | Route Distinguisher for this VRF's VPN NLRI |
 | `vrf <name> {ipv4,ipv6} route-target import/export <RT>` | Which VPN routes land in / leave the VRF |
@@ -132,8 +133,10 @@ appended:
   it advertises to remote PEs.
 
 Because the SID carries the forwarding semantics, an `encapsulation
-srv6` VRF advertises **no MPLS service label** (the label field of the
-VPN NLRI is zero) and installs no AF_MPLS decap.
+srv6` VRF installs no AF_MPLS decap, and the label field of its VPN NLRI
+is no MPLS label: it carries the SID's Function (see [SID
+transposition](#sid-transposition)), or Implicit NULL (3) when the SID
+goes whole.
 
 ## Control plane
 
@@ -142,7 +145,10 @@ pieces relative to the MPLS case:
 
 * a **BGP Prefix-SID attribute** (RFC 8669) with an **SRv6 L3 Service
   TLV** (RFC 9252) holding the VRF's End.DT46 SID and its endpoint
-  behavior. The full SID is in the TLV (no label transposition).
+  behavior, and its SID Structure (the locator block, node, Function
+  and argument lengths). By default the SID is
+  [transposed](#sid-transposition): the TLV holds the locator and the
+  NLRI label holds the Function.
 * an **IPv6 next-hop** — the PE's locator address — instead of
   next-hop-self with the session's local address. For VPNv4 NLRI this
   uses the RFC 8950 encoding (a VPN-IPv4 route reachable via an IPv6
@@ -153,6 +159,49 @@ advertising PE, and reads the End.DT46 SID from the Prefix-SID
 attribute to build the encapsulation. The next-hop is preserved
 end-to-end (not rewritten next-hop-self) so the locator stays
 resolvable.
+
+### SID transposition
+
+RFC 9252 §4 lets a PE move part of its service SID into the label field
+of the NLRI: the *Transposition Scheme*. The SID Structure says which
+bits moved (Transposition Offset and Length); those bits are zero in
+the SID the TLV carries, and the label carries them high-order in its
+20-bit Label Value. Routes that share a locator then share one
+Prefix-SID attribute, so they pack into fewer UPDATE messages. FRR and
+the vendor stacks transpose by default.
+
+zebra-rs does too. With a 48-bit locator and a 16-bit Function, the
+End.DT46 SID `fcbb:bbbb:1:40::` goes out as `fcbb:bbbb:1::` in the TLV,
+Transposition Offset 48 and Length 16, and label 1024 (`0x40 << 4`):
+
+```
+router bgp {
+  segment-routing {
+    srv6 {
+      locator LOC1;
+      transposition false;   # send the whole SID, label 3 (Implicit NULL)
+    }
+  }
+}
+```
+
+* **Sending.** A SID goes whole, with label 3, when `transposition` is
+  false, when its locator gives no SID Structure, when its Function is
+  wider than the 20-bit Label Value, or when the label would come out
+  below 16 (an MPLS reserved value).
+* **Receiving.** A transposed SID is put back together from the label
+  whatever `transposition` says. The VRF's copy of the route holds the
+  whole SID, so the kernel encapsulates toward it, and `show bgp vpnv4`
+  / `show bgp vpnv6 <prefix>` show it whole, marked `transposed`. The
+  VPN table keeps the attribute as it arrived, so a route reflector
+  passes a transposed route on unchanged.
+* **Turning it off** re-advertises every srv6 VRF's routes with the
+  whole SID. No SID changes and no CE session resets.
+
+A PE that does not understand transposition reads the bare locator as
+the SID and drops the traffic into the wrong place. While such PEs (a
+zebra-rs older than this feature among them) are in the network, set
+`transposition false` on the PEs that send to them.
 
 ## Forwarding plane
 
@@ -212,7 +261,7 @@ token:
 |---|---|---|
 | Per-VRF token | Dynamic MPLS label | End.DT46 SID from a locator |
 | Advertised next-hop | Next-hop-self (IPv4/IPv6) | PE locator (IPv6) |
-| Service signalling | NLRI label field | Prefix-SID SRv6 L3 Service TLV |
+| Service signalling | NLRI label field | Prefix-SID SRv6 L3 Service TLV (+ the Function in the label, transposed) |
 | Egress decap | AF_MPLS pop → VRF device | `seg6local End.DT46 vrftable` |
 | Ingress encap | `encap mpls <transport>/<service>` | `encap seg6 segs <SID>` |
 

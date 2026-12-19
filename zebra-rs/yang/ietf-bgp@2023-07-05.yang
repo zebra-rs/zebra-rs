@@ -394,6 +394,26 @@ module ietf-bgp {
                resolves, `encapsulation srv6` VRFs run without a
                service SID.";
           }
+          // zebra-rs extension: not part of the IETF model.
+          leaf transposition {
+            ext:help "Carry the service SID Function in the VPN label (RFC 9252 Transposition Scheme)";
+            type boolean;
+            default "true";
+            description
+              "When true (the default), VPNv4, VPNv6 and EVPN Type-5
+               routes of `encapsulation srv6` VRFs carry their End.DT46
+               SID transposed (RFC 9252 §4): the SID value holds the
+               locator, the SID Structure says where the Function goes,
+               and the NLRI label carries the Function, as FRR and the
+               vendor stacks send it. When false, the SID goes whole
+               and the label is Implicit NULL (3). A SID structure whose
+               Function does not fit the 20-bit label is always sent
+               whole. Routes received transposed are put back together
+               whatever this says. A receiver that does not support
+               transposition cannot use a transposed route: set this
+               false while such PEs remain. Changing it re-advertises
+               every SRv6 VRF's routes.";
+          }
           container ipv6-unicast {
             presence
               "Originate an SRv6 End.DT6 service SID for the global

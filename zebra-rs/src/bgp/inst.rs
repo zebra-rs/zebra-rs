@@ -275,6 +275,43 @@ pub struct Srv6Ipv6Export {
     pub nexthop: std::net::Ipv6Addr,
 }
 
+/// The label a local VRF's own VPN row leaks into a sibling VRF with:
+/// the one its transposed SRv6 SID needs to be put back together (RFC
+/// 9252 §4), else 0 — a local leak carries no MPLS transport, so it has
+/// no use for an MPLS service label.
+fn local_leak_label(attr: &bgp_packet::BgpAttr, label: Option<bgp_packet::Label>) -> u32 {
+    if attr
+        .prefix_sid
+        .as_ref()
+        .is_some_and(|ps| ps.has_transposed_sid())
+    {
+        label.map(|l| l.label).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// What [`Bgp::srv6_export_nexthop`] gives an SRv6 VRF's exported route
+/// besides its Prefix-SID: the next-hop and the NLRI label.
+#[derive(Debug, Clone, Copy)]
+pub struct Srv6VpnExport {
+    /// The PE's locator node address.
+    pub nexthop: std::net::Ipv6Addr,
+    /// The VPNv4 / VPNv6 (and EVPN Type-5) NLRI label: the transposed
+    /// Function, or Implicit NULL.
+    pub label: u32,
+}
+
+impl Srv6VpnExport {
+    pub fn label_obj(&self) -> bgp_packet::Label {
+        bgp_packet::Label {
+            label: self.label,
+            exp: 0,
+            bos: true,
+        }
+    }
+}
+
 pub(super) fn srv6_l3_service_prefix_sid(
     sid: std::net::Ipv6Addr,
     structure: Option<crate::rib::SidStructure>,
@@ -296,6 +333,58 @@ pub(super) fn srv6_l3_service_prefix_sid(
             },
         )],
     }
+}
+
+/// The label of an SRv6 VPN route whose SID is not transposed: Implicit
+/// NULL (RFC 9252 §5.1, §5.2).
+pub(super) const SRV6_VPN_WHOLE_SID_LABEL: u32 = 3;
+
+/// The Prefix-SID and the NLRI label of a VPNv4 / VPNv6 route served by
+/// the SRv6 L3 Service `sid` (RFC 9252 §5). With `transpose`, and a SID
+/// structure whose Function fits the 20-bit Label Value, the Function
+/// moves into the label and the SID carries the locator alone (RFC 9252
+/// §4): the label then names the service, the way FRR and the vendor
+/// stacks send it. Otherwise the SID goes whole and the label is
+/// Implicit NULL. A Function that would leave the label a reserved value
+/// (below 16) is never transposed.
+pub(super) fn srv6_l3_vpn_service(
+    sid: std::net::Ipv6Addr,
+    structure: Option<crate::rib::SidStructure>,
+    behavior: u16,
+    transpose: bool,
+) -> (bgp_packet::PrefixSid, u32) {
+    if transpose
+        && let Some(s) = structure
+        && let Some((bare, label)) = bgp_packet::srv6_sid_transpose(
+            sid,
+            s.lb_bits + s.ln_bits,
+            s.fun_bits,
+            bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS,
+        )
+        && label >= 16
+    {
+        let st = bgp_packet::Srv6SidStructure {
+            locator_block_len: s.lb_bits,
+            locator_node_len: s.ln_bits,
+            function_len: s.fun_bits,
+            argument_len: s.arg_bits,
+            transposition_len: s.fun_bits,
+            transposition_offset: s.lb_bits + s.ln_bits,
+        };
+        let ps = bgp_packet::PrefixSid {
+            tlvs: vec![bgp_packet::PrefixSidTlv::Srv6L3Service(
+                bgp_packet::Srv6ServiceTlv {
+                    sids: vec![bgp_packet::Srv6SidInfo::new(bare, 0, behavior, Some(st))],
+                    ..Default::default()
+                },
+            )],
+        };
+        return (ps, label);
+    }
+    (
+        srv6_l3_service_prefix_sid(sid, structure, behavior),
+        SRV6_VPN_WHOLE_SID_LABEL,
+    )
 }
 
 /// Build an SRv6 **L2** Service Prefix-SID (RFC 9252 §6) carrying a single
@@ -1366,6 +1455,11 @@ pub struct Bgp {
     /// IPv6 unicast table originates routes with an SRv6 End.DT6 service
     /// SID (the default-table analogue of a per-VRF `encapsulation srv6`).
     pub srv6_ipv6_unicast: bool,
+    /// `segment-routing srv6 transposition` — whether VPN routes carry
+    /// their service SID with the Function moved into the label (RFC 9252
+    /// §4 Transposition Scheme). On unless configured off: FRR and the
+    /// vendor stacks transpose, and the RFC recommends it.
+    pub srv6_transposition: bool,
     /// The instance End.DT6 SID for the global IPv6 unicast table:
     /// `(addr, function)`, carved from [`Self::srv6_locator`] when
     /// [`Self::srv6_ipv6_unicast`] is on and the locator has resolved.
@@ -1735,6 +1829,7 @@ impl Bgp {
             srv6_locator: None,
             srv6_sid_pool: super::vrf::BgpSidPool::new(),
             srv6_ipv6_unicast: false,
+            srv6_transposition: true,
             srv6_ipv6_sid: None,
             evpn_dt2m_sids: BTreeMap::new(),
             evpn_dt2u_sids: BTreeMap::new(),
@@ -2395,6 +2490,27 @@ impl Bgp {
         self.withdraw_srv6_ipv6_sid(true);
         self.install_srv6_ipv6_sid();
         self.reoriginate_srv6_ipv6();
+    }
+
+    /// `segment-routing srv6 transposition` toggle: re-advertise every
+    /// SRv6 VRF's exported routes (and their EVPN Type-5 copies) with the
+    /// Prefix-SID and label the new setting gives them. The SIDs do not
+    /// change, so no VRF is respawned and no CE session bounces.
+    pub fn set_srv6_transposition(&mut self, enabled: bool) {
+        if self.srv6_transposition == enabled {
+            return;
+        }
+        self.srv6_transposition = enabled;
+        let srv6_vrfs: Vec<String> = self
+            .vrf_registry
+            .keys()
+            .filter(|name| self.is_srv6_vrf(name))
+            .cloned()
+            .collect();
+        for name in srv6_vrfs {
+            self.retag_vrf_exports_v4(&name);
+            self.retag_vrf_exports_v6(&name);
+        }
     }
 
     /// Withdraw the instance global-IPv6 End.DT6 SID, if installed, and
@@ -3666,14 +3782,15 @@ impl Bgp {
                 vrf_registry: &self.vrf_registry,
             };
             if let Some(winner) = selected.first() {
+                let (label, transport) = self.import_label_transport(winner);
                 super::vrf::dispatch_import_v4(
                     &dispatcher,
                     rd,
                     super::vrf::ImportSource::Vpn,
                     prefix,
                     &winner.attr,
-                    0,
-                    &[],
+                    label,
+                    &transport,
                     Some(vrf),
                 );
             } else if let Some(gone) = removed.first() {
@@ -3756,14 +3873,15 @@ impl Bgp {
                 vrf_registry: &self.vrf_registry,
             };
             if let Some(winner) = selected.first() {
+                let (label, transport) = self.import_label_transport(winner);
                 super::vrf::dispatch_import_v6(
                     &dispatcher,
                     rd,
                     super::vrf::ImportSource::Vpn,
                     prefix,
                     &winner.attr,
-                    0,
-                    &[],
+                    label,
+                    &transport,
                     Some(vrf),
                 );
             } else if let Some(gone) = removed.first() {
@@ -4783,15 +4901,17 @@ impl Bgp {
     }
 
     /// The service label and resolved transport a VRF import of `winner`
-    /// carries: a route a local VRF originated leaks with neither, as the
-    /// Export path sends it; a received one carries its label and its
-    /// next-hop's transport, as the ingest import does.
+    /// carries: a route a local VRF originated leaks with no transport,
+    /// and no label but the one its transposed SID needs
+    /// ([`local_leak_label`]), as the Export path sends it; a received
+    /// one carries its label and its next-hop's transport, as the ingest
+    /// import does.
     fn import_label_transport(
         &self,
         winner: &super::route::BgpRib,
     ) -> (u32, Vec<crate::rib::nht::ResolvedNexthop>) {
         if winner.ident == super::route::ORIGINATED_PEER {
-            return (0, Vec::new());
+            return (local_leak_label(&winner.attr, winner.label), Vec::new());
         }
         let label = winner.label.map(|l| l.label).unwrap_or(0);
         let transport = super::nht::nht_target(&winner.attr)
@@ -4812,6 +4932,7 @@ impl Bgp {
         prefix: ipnet::Ipv4Net,
         old: &bgp_packet::BgpAttr,
         new: &bgp_packet::BgpAttr,
+        label: u32,
     ) {
         let before = import_targets(&self.rib_known_vrfs, &old.ecom, Some(vrf));
         let after = import_targets(&self.rib_known_vrfs, &new.ecom, Some(vrf));
@@ -4833,7 +4954,7 @@ impl Bgp {
                     source: super::vrf::ImportSource::Vpn,
                     prefix,
                     attr: new.clone(),
-                    label: 0,
+                    label,
                     transport: Vec::new(),
                 });
             }
@@ -4848,6 +4969,7 @@ impl Bgp {
         prefix: ipnet::Ipv6Net,
         old: &bgp_packet::BgpAttr,
         new: &bgp_packet::BgpAttr,
+        label: u32,
     ) {
         let before = import_targets_v6(&self.rib_known_vrfs, &old.ecom, Some(vrf));
         let after = import_targets_v6(&self.rib_known_vrfs, &new.ecom, Some(vrf));
@@ -4869,7 +4991,7 @@ impl Bgp {
                     source: super::vrf::ImportSource::Vpn,
                     prefix,
                     attr: new.clone(),
-                    label: 0,
+                    label,
                     transport: Vec::new(),
                 });
             }
@@ -4934,6 +5056,11 @@ impl Bgp {
                     attr.ecom = None;
                 }
             }
+            // An SRv6 VRF's row takes its Prefix-SID and label again, so a
+            // `segment-routing srv6 transposition` change reaches it.
+            if let Some(e) = self.srv6_export_nexthop(vrf, &mut attr) {
+                rib.label = Some(e.label_obj());
+            }
             let tagged = tag_attr_with_export_rts(attr, &export_rts);
             rib.attr = self.shard.intern(tagged);
             if advertise_type5 {
@@ -4943,7 +5070,8 @@ impl Bgp {
                     rib.label.map(|l| l.label).unwrap_or(0),
                 ));
             }
-            self.releak_retagged_v4(vrf, rd, prefix, &old_attr, &rib.attr);
+            let leak_label = local_leak_label(&rib.attr, rib.label);
+            self.releak_retagged_v4(vrf, rd, prefix, &old_attr, &rib.attr, leak_label);
             let mut addpath_rib = rib.clone();
             let (_, selected, local_id) = self.shard.update(Some(rd), prefix, rib);
             addpath_rib.local_id = local_id;
@@ -4988,19 +5116,12 @@ impl Bgp {
         }
         // Re-originate the Type-5 rows now that the VPNv4 borrow is released.
         for (prefix, mut attr, label) in type5_work {
-            let srv6_nexthop = self.srv6_export_nexthop(vrf, &mut attr);
+            let srv6 = self.srv6_export_nexthop(vrf, &mut attr);
             let (t5_label, vxlan) = match self.vxlan_type5(vrf) {
                 Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
                 None => (label, None),
             };
-            self.evpn_originate_type5(
-                rd,
-                ipnet::IpNet::V4(prefix),
-                attr,
-                t5_label,
-                srv6_nexthop,
-                vxlan,
-            );
+            self.evpn_originate_type5(rd, ipnet::IpNet::V4(prefix), attr, t5_label, srv6, vxlan);
         }
     }
 
@@ -5055,6 +5176,11 @@ impl Bgp {
                     attr.ecom = None;
                 }
             }
+            // An SRv6 VRF's row takes its Prefix-SID and label again, so a
+            // `segment-routing srv6 transposition` change reaches it.
+            if let Some(e) = self.srv6_export_nexthop(vrf, &mut attr) {
+                rib.label = Some(e.label_obj());
+            }
             let tagged = tag_attr_with_export_rts(attr, &export_rts);
             rib.attr = self.shard.intern(tagged);
             if advertise_type5 {
@@ -5064,7 +5190,8 @@ impl Bgp {
                     rib.label.map(|l| l.label).unwrap_or(0),
                 ));
             }
-            self.releak_retagged_v6(vrf, rd, prefix, &old_attr, &rib.attr);
+            let leak_label = local_leak_label(&rib.attr, rib.label);
+            self.releak_retagged_v6(vrf, rd, prefix, &old_attr, &rib.attr, leak_label);
             let mut addpath_rib = rib.clone();
             let (_, selected, local_id) = self.shard.update_v6vpn(rd, prefix, rib);
             addpath_rib.local_id = local_id;
@@ -5106,19 +5233,12 @@ impl Bgp {
         }
         // Re-originate the Type-5 (v6 inner) rows now that the borrow ended.
         for (prefix, mut attr, label) in type5_work {
-            let srv6_nexthop = self.srv6_export_nexthop(vrf, &mut attr);
+            let srv6 = self.srv6_export_nexthop(vrf, &mut attr);
             let (t5_label, vxlan) = match self.vxlan_type5(vrf) {
                 Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
                 None => (label, None),
             };
-            self.evpn_originate_type5(
-                rd,
-                ipnet::IpNet::V6(prefix),
-                attr,
-                t5_label,
-                srv6_nexthop,
-                vxlan,
-            );
+            self.evpn_originate_type5(rd, ipnet::IpNet::V6(prefix), attr, t5_label, srv6, vxlan);
         }
     }
 
@@ -8932,23 +9052,27 @@ impl Bgp {
     /// If `vrf` is an `encapsulation srv6` VRF with an allocated
     /// End.DT46 SID and a resolved locator, attach the SRv6 L3 Service
     /// TLV (RFC 9252) to `attr` and return the IPv6 next-hop the VPN
-    /// route should advertise — the PE's locator node address. Returns
-    /// `None` for MPLS-mode VRFs (the caller keeps the MPLS service
-    /// label and next-hop-self), and leaves `attr` untouched.
+    /// route should advertise — the PE's locator node address — with
+    /// the label its NLRI carries: the transposed Function, or Implicit
+    /// NULL ([`srv6_l3_vpn_service`]). Returns `None` for MPLS-mode VRFs
+    /// (the caller keeps the MPLS service label and next-hop-self), and
+    /// leaves `attr` untouched.
     fn srv6_export_nexthop(
         &self,
         vrf: &str,
         attr: &mut bgp_packet::BgpAttr,
-    ) -> Option<std::net::Ipv6Addr> {
+    ) -> Option<Srv6VpnExport> {
         let (sid, _function) = self.vrf_registry.get(vrf)?.srv6_sid?;
         let locator = self.srv6_locator.as_ref()?;
         let nexthop = locator.node_sid_addr()?;
-        attr.prefix_sid = Some(srv6_l3_service_prefix_sid(
+        let (prefix_sid, label) = srv6_l3_vpn_service(
             sid,
             locator.sid_structure(),
             bgp_packet::SRV6_BEHAVIOR_END_DT46,
-        ));
-        Some(nexthop)
+            self.srv6_transposition,
+        );
+        attr.prefix_sid = Some(prefix_sid);
+        Some(Srv6VpnExport { nexthop, label })
     }
 
     /// The `(l3vni, vtep, rmac)` for an EVPN symmetric-IRB (`encapsulation
@@ -9007,7 +9131,7 @@ impl Bgp {
                 // this PE's and go first.
                 let mut attr = attr;
                 clear_learned_forwarding_attrs(&mut attr);
-                let srv6_nexthop = self.srv6_export_nexthop(&vrf, &mut attr);
+                let srv6 = self.srv6_export_nexthop(&vrf, &mut attr);
 
                 // Tag with export-RT extcommunities, then intern
                 // the result in the global attr_store. The VRF
@@ -9026,22 +9150,26 @@ impl Bgp {
                 // treat as "no label allocated yet":
                 // `make_bgp_rib_entry_v4` and the VPNv4 emit path
                 // interpret it as "skip install / advertise" rather
-                // than emit the explicit-null label. SRv6-mode routes
-                // carry no MPLS label (label 0 in the NLRI).
-                let label_obj = if label != 0 && srv6_nexthop.is_none() {
-                    Some(bgp_packet::Label {
+                // than emit the explicit-null label. An SRv6-mode route
+                // carries its SID's transposed Function, or Implicit
+                // NULL (RFC 9252 §5.1), never the MPLS service label.
+                let label_obj = match srv6 {
+                    Some(e) => Some(e.label_obj()),
+                    None if label != 0 => Some(bgp_packet::Label {
                         label,
                         exp: 0,
                         bos: true,
-                    })
-                } else {
-                    None
+                    }),
+                    None => None,
                 };
+                // What a sibling VRF importing this route locally needs to
+                // put a transposed SID back together.
+                let leak_label = local_leak_label(&interned, label_obj);
 
                 let nexthop = bgp_packet::Vpnv4Nexthop {
                     rd,
-                    nhop: match srv6_nexthop {
-                        Some(v6) => std::net::IpAddr::V6(v6),
+                    nhop: match srv6 {
+                        Some(e) => std::net::IpAddr::V6(e.nexthop),
                         None => std::net::IpAddr::V4(self.router_id),
                     },
                 };
@@ -9112,7 +9240,7 @@ impl Bgp {
                         super::vrf::ImportSource::Vpn,
                         prefix,
                         &winner.attr,
-                        0,
+                        leak_label,
                         // Local VRF-to-VRF leak carries no SR-MPLS
                         // transport; FIB install for local-leak is out
                         // of scope (remote-PE import is the gated path).
@@ -9183,7 +9311,7 @@ impl Bgp {
                         ipnet::IpNet::V4(prefix),
                         attr,
                         t5_label,
-                        srv6_nexthop,
+                        srv6,
                         vxlan,
                     );
                 }
@@ -9240,21 +9368,24 @@ impl Bgp {
                 // also clears the forwarding attributes learned with it.
                 let mut attr = attr;
                 clear_learned_forwarding_attrs(&mut attr);
-                let srv6_nexthop = self.srv6_export_nexthop(&vrf, &mut attr);
+                let srv6 = self.srv6_export_nexthop(&vrf, &mut attr);
 
                 let tagged = tag_attr_with_export_rts(attr, &export_rts);
                 let interned = self.shard.intern(tagged);
                 let evpn_attr = advertise_type5.then(|| (*interned).clone());
 
-                let label_obj = if label != 0 && srv6_nexthop.is_none() {
-                    Some(bgp_packet::Label {
+                // See the VPNv4 arm: an SRv6-mode route carries the
+                // transposed Function or Implicit NULL (RFC 9252 §5.2).
+                let label_obj = match srv6 {
+                    Some(e) => Some(e.label_obj()),
+                    None if label != 0 => Some(bgp_packet::Label {
                         label,
                         exp: 0,
                         bos: true,
-                    })
-                } else {
-                    None
+                    }),
+                    None => None,
                 };
+                let leak_label = local_leak_label(&interned, label_obj);
 
                 // The on-wire next-hop is rewritten per-peer in
                 // `route_update_ipv6` (next-hop-self), except SRv6
@@ -9262,7 +9393,9 @@ impl Bgp {
                 // only the RD matters for the MPLS-mode placeholder.
                 let nexthop = bgp_packet::Vpnv6Nexthop {
                     rd,
-                    nhop: srv6_nexthop.unwrap_or(std::net::Ipv6Addr::UNSPECIFIED),
+                    nhop: srv6
+                        .map(|e| e.nexthop)
+                        .unwrap_or(std::net::Ipv6Addr::UNSPECIFIED),
                 };
 
                 let rib = super::route::BgpRib {
@@ -9329,7 +9462,7 @@ impl Bgp {
                         super::vrf::ImportSource::Vpn,
                         prefix,
                         &winner.attr,
-                        0,
+                        leak_label,
                         // Local VRF-to-VRF leak: no SR-MPLS transport.
                         &[],
                         Some(vrf.as_str()),
@@ -9386,7 +9519,7 @@ impl Bgp {
                         ipnet::IpNet::V6(prefix),
                         attr,
                         t5_label,
-                        srv6_nexthop,
+                        srv6,
                         vxlan,
                     );
                 }
@@ -10457,3 +10590,7 @@ mod multipath_resync_tests;
 #[cfg(test)]
 #[path = "tests/max_prefix_teardown_review.rs"]
 mod max_prefix_teardown_review_tests;
+
+#[cfg(test)]
+#[path = "tests/srv6_transposition.rs"]
+mod srv6_transposition_tests;

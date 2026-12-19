@@ -300,6 +300,7 @@
 /router/bgp/segment-routing/srv6	container
 /router/bgp/segment-routing/srv6/ipv6-unicast	p-container
 /router/bgp/segment-routing/srv6/locator	leaf
+/router/bgp/segment-routing/srv6/transposition	leaf
 /router/bgp/sharding	container
 /router/bgp/sharding/peer-sharding	leaf
 /router/bgp/sharding/rib-sharding	leaf
