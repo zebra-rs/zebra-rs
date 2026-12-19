@@ -23271,7 +23271,8 @@ impl Bgp {
     /// service rides exactly as it does for VPNv4/VPNv6: an MPLS
     /// service `label` carried on the `BgpRib` (MPLS mode), or the
     /// SRv6 L3 Service TLV already attached to `attr` by
-    /// `srv6_export_nexthop` (SRv6 mode, `label` 0). The route is
+    /// `srv6_export_nexthop` (SRv6 mode, `srv6` names the next-hop and
+    /// the label the SID needs; `label` is unused). The route is
     /// inserted into `local_rib.evpn` and advertised to peers that
     /// negotiated the (L2vpn, Evpn) AFI/SAFI — so this composes with,
     /// rather than replaces, the VPNv4/VPNv6 advertisement of the same
@@ -23286,7 +23287,7 @@ impl Bgp {
         net: IpNet,
         mut attr: BgpAttr,
         label: u32,
-        srv6_nexthop: Option<std::net::Ipv6Addr>,
+        srv6: Option<super::inst::Srv6VpnExport>,
         vxlan: Option<(IpAddr, [u8; 6])>,
     ) {
         let prefix = EvpnPrefix::IpPrefix {
@@ -23296,7 +23297,7 @@ impl Bgp {
         // EVPN symmetric IRB (RFC 9135): the nexthop is this PE's VTEP and a
         // Router's-MAC EC carries its router MAC; the label (=L3VNI) rides the
         // NLRI. Otherwise SRv6 (v6 SID nexthop) or MPLS/VXLAN-L2 (router-id).
-        let nexthop = match (vxlan, srv6_nexthop) {
+        let nexthop = match (vxlan, srv6.map(|e| e.nexthop)) {
             (Some((vtep, rmac)), _) => {
                 // RFC 8365 §5.1.2.4: the VXLAN Encapsulation EC, so a
                 // receiver selects the VXLAN data plane.
@@ -23309,16 +23310,23 @@ impl Bgp {
         };
         attr.nexthop = Some(BgpNexthop::Evpn(nexthop));
         // MPLS: the service label rides on the BgpRib (mirrored by the
-        // Type-5 NLRI emit in `route_update_evpn`). SRv6: label 0, the
-        // SID is in `attr.prefix_sid`.
-        let label_obj = if label != 0 && srv6_nexthop.is_none() {
-            Some(bgp_packet::Label {
+        // Type-5 NLRI emit in `route_update_evpn`). SRv6: the SID is in
+        // `attr.prefix_sid`, and the label field carries what the VPN
+        // route's does — the transposed Function, or Implicit NULL
+        // (0x000030) — in the high-order bits of the 24-bit EVPN label
+        // field, the raw field the Type-5 emit writes (RFC 9252 §6.5).
+        let label_obj = match srv6.filter(|_| vxlan.is_none()) {
+            Some(e) => Some(bgp_packet::Label {
+                label: e.label << 4,
+                exp: 0,
+                bos: true,
+            }),
+            None if label != 0 => Some(bgp_packet::Label {
                 label,
                 exp: 0,
                 bos: true,
-            })
-        } else {
-            None
+            }),
+            None => None,
         };
         let mut rib = BgpRib::new(
             ORIGINATED_PEER,

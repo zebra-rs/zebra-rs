@@ -855,6 +855,23 @@ struct Srv6ServiceSidJson {
     local: bool,
 }
 
+/// An EVPN row's attribute the way the show commands print it: a Type-5
+/// whose originator transposed its SRv6 L3 Service SID (RFC 9252 §4,
+/// §6.5) shows the whole SID, put back together from the route's 24-bit
+/// label field. Every other row shows its attribute as it is.
+fn evpn_attr_shown<'a>(prefix: &EvpnPrefix, rib: &'a BgpRib) -> std::borrow::Cow<'a, BgpAttr> {
+    if let EvpnPrefix::IpPrefix { .. } = prefix
+        && let Some(ps) = rib.attr.prefix_sid.as_ref()
+        && ps.has_transposed_sid()
+    {
+        let label = rib.label.map(|l| l.label).unwrap_or(0);
+        let mut attr = (*rib.attr).clone();
+        attr.prefix_sid = Some(ps.untransposed(label, bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS));
+        return std::borrow::Cow::Owned(attr);
+    }
+    std::borrow::Cow::Borrowed(&rib.attr)
+}
+
 fn evpn_route_json(rd: &RouteDistinguisher, prefix: &EvpnPrefix, rib: &BgpRib) -> EvpnRouteJson {
     let ecom = show_evpn_ecom(&rib.attr);
     let local = rib.is_originated();
@@ -872,12 +889,14 @@ fn evpn_route_json(rd: &RouteDistinguisher, prefix: &EvpnPrefix, rib: &BgpRib) -
         prefix: prefix.to_string(),
         attrs: common_route_attrs(rib),
         extended_communities: (!ecom.is_empty()).then_some(ecom),
-        srv6_sids: rib
-            .attr
-            .srv6_l2_sids()
-            .map(sid_json("l2"))
-            .chain(rib.attr.srv6_l3_sids().map(sid_json("l3")))
-            .collect(),
+        srv6_sids: {
+            let shown = evpn_attr_shown(prefix, rib);
+            shown
+                .srv6_l2_sids()
+                .map(sid_json("l2"))
+                .chain(shown.srv6_l3_sids().map(sid_json("l3")))
+                .collect()
+        },
         esi: path_level_esi(prefix, rib.esi)
             .filter(|esi| esi != &[0u8; 10])
             .map(|esi| bgp_packet::esi_display(&esi)),
@@ -1716,7 +1735,7 @@ fn show_adj_rib_routes_evpn<D: RibDirection>(
 
                 write_evpn_path_attrs(
                     &mut buf,
-                    &rib.attr,
+                    &evpn_attr_shown(prefix, rib),
                     rib.is_originated(),
                     path_level_esi(prefix, rib.esi),
                     rib.evpn_gw_ip,
@@ -1930,11 +1949,64 @@ fn write_vpnv4_entry_detail(
             writeln!(out, "{}", cluster_ids.join(" "))?;
         }
 
+        // SRv6 L3VPN (RFC 9252): the service SID the route carries, whole
+        // even when its originator transposed it into the label.
+        if let Some(label) = rib.label {
+            writeln!(out, "    Label: {}", label.label)?;
+        }
+        for (sid, behavior, transposed) in srv6_l3_sids_whole(rib) {
+            writeln!(
+                out,
+                "    {}: {} ({}{})",
+                if rib.is_originated() {
+                    "Local SID"
+                } else {
+                    "Remote SID"
+                },
+                sid,
+                srv6_behavior_name(behavior),
+                if transposed { ", transposed" } else { "" }
+            )?;
+        }
+
         writeln!(out, "    Reason: {}", rib.best_reason)?;
 
         writeln!(out)?;
     }
     Ok(())
+}
+
+/// The SRv6 L3 Service SIDs of a VPNv4 / VPNv6 (or unicast) row, each
+/// with its endpoint behavior and whether its originator transposed it
+/// (RFC 9252 §4). A transposed SID is put back together from the row's
+/// label, the 20-bit Label Value of the NLRI; nothing else carries one.
+pub(super) fn srv6_l3_sids_whole(
+    rib: &super::route::BgpRib,
+) -> Vec<(std::net::Ipv6Addr, u16, bool)> {
+    let Some(ps) = rib.attr.prefix_sid.as_ref() else {
+        return Vec::new();
+    };
+    let label = rib.label.map(|l| l.label).unwrap_or(0);
+    let whole = ps.untransposed(label, bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS);
+    let sids = |ps: &bgp_packet::PrefixSid| -> Vec<(std::net::Ipv6Addr, u16, bool)> {
+        ps.tlvs
+            .iter()
+            .filter_map(|t| match t {
+                bgp_packet::PrefixSidTlv::Srv6L3Service(svc) => Some(svc),
+                _ => None,
+            })
+            .flat_map(|svc| svc.sids.iter())
+            .map(|i| {
+                let t = i.structure.is_some_and(|st| st.is_transposed());
+                (i.sid, i.behavior, t)
+            })
+            .collect()
+    };
+    sids(ps)
+        .into_iter()
+        .zip(sids(&whole))
+        .map(|((_, _, was), (sid, behavior, _))| (sid, behavior, was))
+        .collect()
 }
 
 /// IOS-XR-style detail block for one prefix's path set. Shared by the
@@ -2117,7 +2189,9 @@ fn write_bgp_entry_detail<V: BgpShowView>(
         // Every SRv6 L3 service SID, not just the first: an originator
         // may advertise a split End.DT4 + End.DT6 pair, and the FIB
         // picks per destination family — show what is actually carried.
-        for (sid, behavior) in rib.attr.srv6_l3_sids() {
+        // A SID the originator transposed (RFC 9252 §4) is shown whole,
+        // put back together from the route's label, and says so.
+        for (sid, behavior, transposed) in srv6_l3_sids_whole(rib) {
             let kind = if rib.is_originated() {
                 "Local SID"
             } else {
@@ -2125,10 +2199,11 @@ fn write_bgp_entry_detail<V: BgpShowView>(
             };
             writeln!(
                 out,
-                "    {}: {} ({})",
+                "    {}: {} ({}{})",
                 kind,
                 sid,
-                srv6_behavior_name(behavior)
+                srv6_behavior_name(behavior),
+                if transposed { ", transposed" } else { "" }
             )?;
         }
 
@@ -5828,7 +5903,7 @@ fn show_bgp_evpn(
             // only when the attribute is present.
             write_evpn_path_attrs(
                 &mut buf,
-                &rib.attr,
+                &evpn_attr_shown(prefix, rib),
                 rib.is_originated(),
                 path_level_esi(prefix, rib.esi),
                 rib.evpn_gw_ip,

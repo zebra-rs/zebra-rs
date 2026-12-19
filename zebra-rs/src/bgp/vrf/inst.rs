@@ -27,6 +27,32 @@ use super::super::store::BgpAttrStore;
 use super::super::update_group::UpdateGroupMap;
 use super::msg::{BgpGlobalMsg, BgpVrfMsg, ImportSource};
 
+/// RFC 9252 §4: a PE that transposes sends its service SID's Function in
+/// the route's label, and the SID value carries the locator alone. Put
+/// the SID back together on the VRF's copy of an imported route, so its
+/// FIB entry encapsulates toward the whole SID. `label` is the route's
+/// label as the import carries it: the 20-bit Label Value of a VPNv4 /
+/// VPNv6 NLRI, the raw 24-bit label field of an EVPN Type-5. The global
+/// table keeps the attribute as it arrived, so a route reflected from
+/// there leaves the way it came.
+pub(in crate::bgp) fn untranspose_import_sid(
+    attr: &mut bgp_packet::BgpAttr,
+    source: ImportSource,
+    label: u32,
+) {
+    let Some(ps) = attr.prefix_sid.as_ref() else {
+        return;
+    };
+    if !ps.has_transposed_sid() {
+        return;
+    }
+    let bits = match source {
+        ImportSource::Vpn => bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS,
+        ImportSource::Evpn => bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS,
+    };
+    attr.prefix_sid = Some(ps.untransposed(label, bits));
+}
+
 /// Per-VRF BGP runtime. One task per `router bgp vrf X` block.
 pub struct BgpVrf {
     /// VRF name (matches the YANG list key under
@@ -2826,6 +2852,7 @@ impl BgpVrf {
         // Rewrite the next-hop to "self" (the VRF's router-id)
         // so CE peers receive a reachable v4 address.
         attr.nexthop = Some(bgp_packet::BgpNexthop::Ipv4(self.router_id));
+        untranspose_import_sid(&mut attr, source, label);
         let interned = self.shard.intern(attr);
         // Per-origin-RD candidate identity: a dual-homed prefix
         // imported from two PEs (two RDs) must keep two rows, so one
@@ -3106,6 +3133,7 @@ impl BgpVrf {
         // FIB install reads it back to build the VXLAN L3 encap.
         let vxlan_vtep = super::super::route::attr_vxlan_vtep(&attr);
         attr.nexthop = None;
+        untranspose_import_sid(&mut attr, source, label);
         let interned = self.shard.intern(attr);
         // Per-origin-RD candidate identity — see `handle_import_v4`.
         let import_id = self.import_id(rd, source);

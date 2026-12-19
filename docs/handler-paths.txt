@@ -239,6 +239,7 @@
 /router/bgp/port
 /router/bgp/segment-routing/srv6/ipv6-unicast
 /router/bgp/segment-routing/srv6/locator
+/router/bgp/segment-routing/srv6/transposition
 /router/bgp/snmp/agentx/bgp4v2
 /router/bgp/snmp/agentx/enterprise-number
 /router/bgp/snmp/agentx/socket
