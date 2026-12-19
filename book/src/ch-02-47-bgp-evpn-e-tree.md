@@ -233,7 +233,9 @@ with RFC 9819's placement). Each PE with a leaf AC uses the leaf argument 1,
   Every other EVI keeps its SID and its IMET exactly as without E-Tree.
 * The leaf-label route carries the E-Tree EC with no label, and an SRv6 L2
   Service SID (End.DT2M) whose only bits are the leaf argument, at its
-  offset after the block, node and function. Nothing is transposed.
+  offset after the block, node and function. Nothing in it is transposed,
+  unlike the IMET's End.DT2M, which goes transposed by default (see
+  [SID transposition](ch-02-41-bgp-evpn-srv6.md#sid-transposition)).
 * A copy of a leaf's BUM toward a PE that advertised a leaf argument is sent
   to that PE's End.DT2M SID with the argument in place. The receiving PE
   delivers it to its roots only. A copy carrying any other non-zero argument

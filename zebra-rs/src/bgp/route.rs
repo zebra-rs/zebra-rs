@@ -8457,7 +8457,9 @@ pub(super) fn macip_service_field(rib: &BgpRib) -> u32 {
 /// route target, which can sort first, so the route target alone may name
 /// the wrong bridge. MPLS/SRv6 keep their RT-derived local service mapping.
 fn macip_kernel_vni(rib: &BgpRib) -> Option<u32> {
-    if encap_ec_tunnel_type(&rib.attr) == Some(8) {
+    if encap_ec_tunnel_type(&rib.attr) == Some(8)
+        && evpn_label_names_service(&rib.attr, macip_service_field(rib))
+    {
         let vni = macip_service_field(rib);
         (vni != 0).then_some(vni)
     } else {
@@ -11624,8 +11626,14 @@ fn evpn_route_type_of(route: &EvpnRoute) -> crate::policy::EvpnRouteType {
 fn evpn_vni_of(route: &EvpnRoute, attr: &BgpAttr) -> Option<u32> {
     match route {
         // Type-1 A-D carries the VNI in its label field; Type-4 ES carries none.
+        // An SRv6 route's label field carries its SID's Function or
+        // Implicit NULL: the VNI then comes from the route target.
+        EvpnRoute::EthernetAd(e) if !evpn_label_names_service(attr, e.label) => {
+            extract_vni_from_attr(attr)
+        }
         EvpnRoute::EthernetAd(e) => (e.label != 0).then_some(e.label),
         EvpnRoute::EthernetSeg(_) => None,
+        EvpnRoute::Mac(m) if !evpn_label_names_service(attr, m.vni) => extract_vni_from_attr(attr),
         EvpnRoute::Mac(m) => (m.vni != 0).then_some(m.vni),
         EvpnRoute::Multicast(_) => extract_vni_from_attr(attr),
         // Type-5 (IP Prefix) is an L3VPN-style route: forwarding rides
@@ -11714,19 +11722,88 @@ fn extract_mac_mobility_seq(attr: &BgpAttr) -> u32 {
 /// which made `mac_add` build an FDB row with no NDA_DST and the
 /// kernel rejected the install with EINVAL.
 /// The SRv6 L2 Service SID of the wanted behavior on an EVPN route's
-/// Prefix-SID attribute (RFC 9252), if any.
-fn evpn_srv6_sid(attr: &BgpAttr, behavior: u16) -> Option<std::net::Ipv6Addr> {
-    attr.srv6_l2_sid()
-        .filter(|(_, b)| *b == behavior)
-        .map(|(sid, _)| sid)
+/// Prefix-SID attribute (RFC 9252), if any: whole, even when its
+/// originator transposed it ([`evpn_srv6_prefix_sid`]).
+fn evpn_srv6_sid(rib: &BgpRib, behavior: u16) -> Option<std::net::Ipv6Addr> {
+    evpn_srv6_sid_info(rib, behavior).map(|(sid, _)| sid)
+}
+
+/// The 24-bit label field an EVPN route's SRv6 L2 Service SID is
+/// transposed into (RFC 9252 §6): Label1 of a Type-1 or a Type-2, the
+/// PMSI Tunnel label of an ingress-replication Type-3.
+fn evpn_srv6_label_field(rib: &BgpRib) -> u32 {
+    if let Some(label) = rib.label {
+        return label.label;
+    }
+    rib.attr
+        .pmsi_tunnel
+        .as_ref()
+        .filter(|p| p.is_ingress_replication())
+        .map(|p| p.vni)
+        .unwrap_or(0)
+}
+
+/// An EVPN route's Prefix-SID with every transposed SRv6 Service SID
+/// put back together from the route's label field (RFC 9252 §4). The
+/// route itself keeps the attribute as it arrived, so a route reflector
+/// passes it on unchanged.
+pub(super) fn evpn_srv6_prefix_sid(
+    rib: &BgpRib,
+) -> Option<std::borrow::Cow<'_, bgp_packet::PrefixSid>> {
+    let ps = rib.attr.prefix_sid.as_ref()?;
+    if !ps.has_transposed_sid() {
+        return Some(std::borrow::Cow::Borrowed(ps));
+    }
+    Some(std::borrow::Cow::Owned(ps.untransposed(
+        evpn_srv6_label_field(rib),
+        bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS,
+    )))
+}
+
+/// The 24-bit label field of an EVPN route whose SRv6 L2 Service SID goes
+/// whole: Implicit NULL in the high-order 20 bits (RFC 9252 §6).
+const EVPN_SRV6_IMPLICIT_NULL: u32 = 0x000030;
+
+/// Whether an EVPN route's label field names its service — a VNI or an
+/// MPLS label — rather than an SRv6 SID's Function. A route with an SRv6
+/// L2 Service SID uses the field for the SID (RFC 9252 §6): the transposed
+/// Function, or Implicit NULL. Older zebra-rs sent the VNI there with a
+/// whole SID, and still does with `transposition false`: that reads as
+/// the service.
+fn evpn_label_names_service(attr: &BgpAttr, label: u32) -> bool {
+    let Some(ps) = attr.prefix_sid.as_ref() else {
+        return true;
+    };
+    let l2 = ps
+        .tlvs
+        .iter()
+        .filter_map(|t| match t {
+            bgp_packet::PrefixSidTlv::Srv6L2Service(svc) => Some(svc),
+            _ => None,
+        })
+        .flat_map(|svc| svc.sids.iter());
+    let mut any = false;
+    for info in l2 {
+        any = true;
+        if info.structure.is_some_and(|st| st.is_transposed()) {
+            return false;
+        }
+    }
+    !(any && label == EVPN_SRV6_IMPLICIT_NULL)
+}
+
+/// Whether an EVPN route carries an SRv6 L2 Service SID, which makes it an
+/// SRv6 route whatever its Encapsulation EC says (RFC 9252 §6).
+fn evpn_has_srv6_l2_sid(attr: &BgpAttr) -> bool {
+    attr.srv6_l2_sid().is_some()
 }
 
 /// The remote VPWS service SID on a Type-1 (RFC 9252 §6.3): `End.DX2`, or
 /// `End.DX2V` when the remote's attachment circuit is VLAN-scoped. The
 /// ingress encapsulation treats the SID as opaque either way.
-fn evpn_vpws_sid(attr: &BgpAttr) -> Option<std::net::Ipv6Addr> {
-    evpn_srv6_sid(attr, bgp_packet::SRV6_BEHAVIOR_END_DX2)
-        .or_else(|| evpn_srv6_sid(attr, bgp_packet::SRV6_BEHAVIOR_END_DX2V))
+fn evpn_vpws_sid(rib: &BgpRib) -> Option<std::net::Ipv6Addr> {
+    evpn_srv6_sid(rib, bgp_packet::SRV6_BEHAVIOR_END_DX2)
+        .or_else(|| evpn_srv6_sid(rib, bgp_packet::SRV6_BEHAVIOR_END_DX2V))
 }
 
 /// The dataplane endpoint a remote VPWS Type-1 advertises, per its
@@ -11739,7 +11816,7 @@ fn evpn_vpws_sid(attr: &BgpAttr) -> Option<std::net::Ipv6Addr> {
 /// `None` = nothing we can bind: an RFC 9572 A-D form, a zero label, or
 /// some other explicitly-named tunnel type.
 fn vpws_remote_endpoint(rib: &BgpRib) -> Option<VpwsEndpoint> {
-    if let Some(sid) = evpn_vpws_sid(&rib.attr) {
+    if let Some(sid) = evpn_vpws_sid(rib) {
         return Some(VpwsEndpoint::Srv6(sid));
     }
     let label = rib.label.as_ref().map(|l| l.label).filter(|&l| l != 0)?;
@@ -11764,7 +11841,7 @@ fn vpws_remote_endpoint(rib: &BgpRib) -> Option<VpwsEndpoint> {
 /// non-zero label), else its VTEP — our own per-EVI A-D under VXLAN carries
 /// label 0, and the VNI is the bridge domain's.
 fn elan_es_member(rib: &BgpRib, originator: IpAddr) -> crate::rib::EsNhgMember {
-    if let Some(sid) = evpn_srv6_sid(&rib.attr, bgp_packet::SRV6_BEHAVIOR_END_DT2U) {
+    if let Some(sid) = evpn_srv6_sid(rib, bgp_packet::SRV6_BEHAVIOR_END_DT2U) {
         return crate::rib::EsNhgMember::Srv6(sid);
     }
     let label = rib.label.as_ref().map(|l| l.label).filter(|&l| l != 0);
@@ -11925,15 +12002,24 @@ fn etree_route_leaf_label(attr: &BgpAttr) -> Option<u32> {
         .and_then(|etree| etree.valid_leaf_label())
 }
 
-/// The SRv6 L2 Service SID with endpoint `behavior` on `attr`, with its SID
-/// structure when the route carried one.
+/// The SRv6 L2 Service SID with endpoint `behavior` on `rib`, whole even
+/// when its originator transposed it, with its SID structure when the
+/// route carried one.
 fn evpn_srv6_sid_info(
-    attr: &BgpAttr,
+    rib: &BgpRib,
     behavior: u16,
 ) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
-    attr.prefix_sid
+    l2_sid_info(evpn_srv6_prefix_sid(rib)?.as_ref(), behavior)
+}
+
+/// The SRv6 L2 Service SID with endpoint `behavior` in `ps`, as it is
+/// carried, with its SID structure.
+fn l2_sid_info(
+    ps: &bgp_packet::PrefixSid,
+    behavior: u16,
+) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
+    ps.tlvs
         .iter()
-        .flat_map(|ps| ps.tlvs.iter())
         .filter_map(|t| match t {
             bgp_packet::PrefixSidTlv::Srv6L2Service(svc) => Some(svc),
             _ => None,
@@ -11979,7 +12065,10 @@ fn sid_read_arg(sid: std::net::Ipv6Addr, off: u8, len: u8) -> Option<u32> {
 /// (TL > 0) is not read: on an ESI-0 route there is no ESI Label EC to
 /// carry the bits, and no implementation documents another place.
 pub(super) fn etree_route_leaf_arg(attr: &BgpAttr) -> Option<Result<(u32, u8), &'static str>> {
-    let (sid, st) = evpn_srv6_sid_info(attr, bgp_packet::SRV6_BEHAVIOR_END_DT2M)?;
+    let (sid, st) = l2_sid_info(
+        attr.prefix_sid.as_ref()?,
+        bgp_packet::SRV6_BEHAVIOR_END_DT2M,
+    )?;
     let Some(st) = st else {
         return Some(Err("no SID structure"));
     };
@@ -12074,8 +12163,7 @@ fn imet_srv6_dt2m(
             if let EvpnPrefix::InclusiveMulticast { orig, .. } = prefix
                 && rib.typ != BgpRibType::Originated
                 && extract_vni_from_attr(&rib.attr) == Some(vni)
-                && let Some((sid, st)) =
-                    evpn_srv6_sid_info(&rib.attr, bgp_packet::SRV6_BEHAVIOR_END_DT2M)
+                && let Some((sid, st)) = evpn_srv6_sid_info(rib, bgp_packet::SRV6_BEHAVIOR_END_DT2M)
             {
                 let nh = match rib.attr.nexthop {
                     Some(BgpNexthop::Evpn(nh)) => Some(nh),
@@ -12113,7 +12201,7 @@ fn etree_leaf_only_remotes(local_rib: &LocalRib) -> BTreeSet<(u32, IpAddr)> {
                 && rib.typ != BgpRibType::Originated
                 && imet_etree_leaf_only(&rib.attr)
                 && evpn_mpls_bum(rib).is_none()
-                && evpn_srv6_sid(&rib.attr, bgp_packet::SRV6_BEHAVIOR_END_DT2M).is_none()
+                && evpn_srv6_sid(rib, bgp_packet::SRV6_BEHAVIOR_END_DT2M).is_none()
                 && let Some(vni) = extract_vni_from_attr(&rib.attr)
             {
                 out.insert((vni, *orig));
@@ -12486,8 +12574,7 @@ fn route_evpn_export_selected(
                     bgp.local_rib.etree_dirty = true;
                     // Mirror the announce side: the withdrawn IMET carried a
                     // DT2M SID -> drop its replication slot.
-                    if let Some(dt2m) = evpn_srv6_sid(&wd.attr, bgp_packet::SRV6_BEHAVIOR_END_DT2M)
-                    {
+                    if let Some(dt2m) = evpn_srv6_sid(wd, bgp_packet::SRV6_BEHAVIOR_END_DT2M) {
                         let _ = bgp
                             .rib_client
                             .send(rib::Message::CradleReplDel { vni, sid: dt2m });
@@ -12723,7 +12810,7 @@ fn route_evpn_export_selected(
                     esi: best.esi, // Extracted from EVPN route.
                     // RFC 9252: a remote End.DT2U SID selects the SRv6 L2
                     // data plane (cradle tee) over the kernel VXLAN FDB.
-                    srv6_sid: evpn_srv6_sid(&best.attr, bgp_packet::SRV6_BEHAVIOR_END_DT2U),
+                    srv6_sid: evpn_srv6_sid(best, bgp_packet::SRV6_BEHAVIOR_END_DT2U),
                     // RFC 7432: an MPLS service label likewise selects the
                     // cradle tee — the kernel cannot pop a label into a
                     // bridge. The next hop is the PE the transport LSP
@@ -12767,7 +12854,7 @@ fn route_evpn_export_selected(
                 // bridge domain's flood list, one slot per remote PE, so any
                 // number of remotes works (the old single-remote all-ones
                 // sentinel is superseded). Independent of the PMSI mode.
-                let dt2m = evpn_srv6_sid(&best.attr, bgp_packet::SRV6_BEHAVIOR_END_DT2M);
+                let dt2m = evpn_srv6_sid(best, bgp_packet::SRV6_BEHAVIOR_END_DT2M);
                 if let Some(dt2m) = dt2m {
                     let _ = bgp
                         .rib_client
@@ -22946,8 +23033,13 @@ impl Bgp {
         // RFC 9252 §6.1/§6.2: under `encapsulation srv6` the Type-2 carries
         // this PE's per-VNI End.DT2U SID (SRv6 L2 Service TLV) so receivers
         // install the MAC against the SID instead of a VXLAN VTEP.
-        if self.evpn_encap.is_srv6() {
-            attr.prefix_sid = self.vni_dt2u_prefix_sid(entry.vni);
+        // RFC 9252 §6.2: transposed, the SID's Function rides in Label1.
+        let mut srv6_label = None;
+        if self.evpn_encap.is_srv6()
+            && let Some((ps, label)) = self.vni_dt2u_prefix_sid(entry.vni)
+        {
+            attr.prefix_sid = Some(ps);
+            srv6_label = label;
         }
         // RFC 7432: under `encapsulation mpls` the Type-2 carries this PE's
         // per-EVI service label in the NLRI's label field, which is what the
@@ -22958,7 +23050,8 @@ impl Bgp {
             .evpn_encap
             .is_mpls()
             .then(|| self.evpn_evis.get(&entry.vni).and_then(|cfg| cfg.label))
-            .flatten();
+            .flatten()
+            .or(srv6_label);
 
         let mut rib = BgpRib::new(
             ORIGINATED_PEER,
@@ -23496,8 +23589,22 @@ impl Bgp {
         // for the VNI on the IMET route (SRv6 L2 Service TLV in the Prefix-SID
         // attribute) so remote roots fan replicated BUM to it. SID-less when no
         // locator has resolved yet (reconciled on the next locator update).
+        // RFC 9252 §6.3: transposed, the Function rides in the PMSI Tunnel
+        // label of an ingress-replication IMET; any other tunnel keeps its
+        // label and the SID goes whole.
         if matches!(bum, EvpnBumTunnel::SrV6P2mp) || self.evpn_encap.is_srv6() {
-            attr.prefix_sid = self.vni_dt2m_prefix_sid(vni);
+            let ir = attr
+                .pmsi_tunnel
+                .as_ref()
+                .is_some_and(|p| p.is_ingress_replication());
+            if let Some((ps, label)) = self.vni_dt2m_prefix_sid(vni, ir) {
+                attr.prefix_sid = Some(ps);
+                if let (Some(label), Some(pmsi)) = (label, attr.pmsi_tunnel.as_mut()) {
+                    pmsi.vni = label;
+                }
+            } else {
+                attr.prefix_sid = None;
+            }
         }
 
         let mut rib = BgpRib::new(
@@ -24390,14 +24497,20 @@ impl Bgp {
         }
         attr.ecom = Some(ecom);
         attr.nexthop = Some(BgpNexthop::Evpn(self.evpn_nexthop_for_vni(vni)));
-        if self.evpn_encap.is_srv6() {
-            attr.prefix_sid = self.vni_dt2u_prefix_sid(vni);
+        // RFC 9252 §6.1.2: transposed, the SID's Function rides in the label.
+        let mut srv6_label = None;
+        if self.evpn_encap.is_srv6()
+            && let Some((ps, label)) = self.vni_dt2u_prefix_sid(vni)
+        {
+            attr.prefix_sid = Some(ps);
+            srv6_label = label;
         }
         let evi_label = self
             .evpn_encap
             .is_mpls()
             .then(|| self.evpn_evis.get(&vni).and_then(|cfg| cfg.label))
-            .flatten();
+            .flatten()
+            .or(srv6_label);
         let mut rib = BgpRib::new(
             ORIGINATED_PEER,
             Ipv4Addr::UNSPECIFIED,
@@ -24517,6 +24630,28 @@ impl Bgp {
     /// means a drain that changes nothing advertises nothing — this runs on
     /// every ES event, and re-advertising an identical route on each of them
     /// is how an update loop starts.
+    /// Re-originate every per-EVI A-D this PE originates, so a change of
+    /// `segment-routing srv6 transposition` reaches its SID and label.
+    pub(super) fn evpn_reoriginate_ad_evi_all(&mut self) {
+        let mut again: Vec<([u8; 10], u32)> = Vec::new();
+        for es in self.ethernet_segments.values() {
+            let (Some(esi), Some(port)) = (es.esi, es.interface.clone()) else {
+                continue;
+            };
+            let Some(ifindex) = self.link_index_by_name.get(&port).copied() else {
+                continue;
+            };
+            for vni in self.port_evis(ifindex) {
+                if self.evpn_ad_evi_originated(&esi, vni) {
+                    again.push((esi, vni));
+                }
+            }
+        }
+        for (esi, vni) in again {
+            self.evpn_originate_ethernet_ad_evi(esi, vni);
+        }
+    }
+
     pub fn evpn_reconcile_ad_evi_roles(&mut self) {
         let mut restate: Vec<([u8; 10], u32)> = Vec::new();
         for es in self.ethernet_segments.values() {
@@ -24829,10 +24964,14 @@ impl Bgp {
         } else if let Some(svc) = self.local_rib.evpn_vpws.services.get_mut(name) {
             svc.vni_conflict = None;
         }
-        let prefix_sid = if local_vni.is_some() || self.evpn_encap.is_mpls() {
-            None
+        // RFC 9252 §6.1.2: transposed, the SID's Function rides in the label.
+        let (prefix_sid, srv6_label) = if local_vni.is_some() || self.evpn_encap.is_mpls() {
+            (None, None)
         } else {
-            self.vpws_dx2_prefix_sid(name)
+            match self.vpws_dx2_prefix_sid(name) {
+                Some((ps, label)) => (Some(ps), label),
+                None => (None, None),
+            }
         };
         let prefix = EvpnPrefix::EthernetAd {
             esi,
@@ -24863,11 +25002,14 @@ impl Bgp {
             0,
             32768,
             &attr,
-            local_vni.or(local_label).map(|service| bgp_packet::Label {
-                label: service,
-                exp: 0,
-                bos: true,
-            }),
+            local_vni
+                .or(local_label)
+                .or(srv6_label)
+                .map(|service| bgp_packet::Label {
+                    label: service,
+                    exp: 0,
+                    bos: true,
+                }),
             None,
             false,
         );
@@ -27363,7 +27505,7 @@ fn attr_encap_is_mpls(attr: &BgpAttr) -> bool {
 /// config to consult. An SRv6 route is classified before this by its L2
 /// service SID.
 fn evpn_mpls_label(rib: &BgpRib) -> Option<u32> {
-    if !attr_encap_is_mpls(&rib.attr) {
+    if !attr_encap_is_mpls(&rib.attr) || evpn_has_srv6_l2_sid(&rib.attr) {
         return None;
     }
     rib.label.as_ref().map(|l| l.label).filter(|l| *l != 0)
@@ -27377,7 +27519,7 @@ fn evpn_mpls_label(rib: &BgpRib) -> Option<u32> {
 /// field, which is where RFC 7432 §11.2 puts the ingress-replication label,
 /// and the PE is the PMSI's tunnel endpoint.
 fn evpn_mpls_bum(rib: &BgpRib) -> Option<(IpAddr, u32)> {
-    if !attr_encap_is_mpls(&rib.attr) {
+    if !attr_encap_is_mpls(&rib.attr) || evpn_has_srv6_l2_sid(&rib.attr) {
         return None;
     }
     let pmsi = rib.attr.pmsi_tunnel.as_ref()?;
@@ -42997,3 +43139,7 @@ mod vxlan_type5_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/srv6_evpn_transposition.rs"]
+mod srv6_evpn_transposition_tests;

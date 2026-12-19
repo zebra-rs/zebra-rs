@@ -400,19 +400,24 @@ module ietf-bgp {
             type boolean;
             default "true";
             description
-              "When true (the default), VPNv4, VPNv6 and EVPN Type-5
-               routes of `encapsulation srv6` VRFs carry their End.DT46
-               SID transposed (RFC 9252 §4): the SID value holds the
-               locator, the SID Structure says where the Function goes,
-               and the NLRI label carries the Function, as FRR and the
-               vendor stacks send it. When false, the SID goes whole
-               and the label is Implicit NULL (3). A SID structure whose
-               Function does not fit the 20-bit label is always sent
-               whole. Routes received transposed are put back together
-               whatever this says. A receiver that does not support
-               transposition cannot use a transposed route: set this
-               false while such PEs remain. Changing it re-advertises
-               every SRv6 VRF's routes.";
+              "When true (the default), SRv6 service routes carry
+               their SID transposed (RFC 9252 §4): the SID value holds
+               the locator, the SID Structure says where the Function
+               goes, and the route's label field carries the Function,
+               as FRR and the vendor stacks send it. That is the NLRI
+               label of the VPNv4, VPNv6 and EVPN Type-5 routes of
+               `encapsulation srv6` VRFs, Label1 of the EVPN Type-1 and
+               Type-2 routes, and the PMSI Tunnel label of an
+               ingress-replication Type-3. When false, the SID goes
+               whole: a VPN route's label is Implicit NULL (3), and an
+               EVPN Type-1, Type-2 or Type-3 carries the VNI in its
+               label field, as older zebra-rs sends and reads it. A SID
+               structure whose Function does not fit the 20-bit label is
+               always sent whole. Routes received transposed are put
+               back together whatever this says. A receiver that does
+               not support transposition cannot use a transposed route:
+               set this false while such PEs remain. Changing it
+               re-advertises every SRv6 route this router originates.";
           }
           container ipv6-unicast {
             presence

@@ -65,11 +65,11 @@ Feature: L2 and L3 EVPN-over-SRv6 coexist on one PE, sharing a SID pool
     When I execute "bridge fdb add aa:bb:cc:dd:ee:01 dev host0 master static" in namespace "z1"
     # L2: the MAC route under the auto-derived VNI RD, with End.DT2U.
     Then show command "show bgp evpn" in namespace "z2" should eventually contain "aa:bb:cc:dd:ee:01"
-    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2U)"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2U"
     # L3: the VRF prefixes as Type-5 under the configured RD, with End.DT46.
     And show command "show bgp evpn" in namespace "z2" should eventually contain "65001:100"
     And show command "show bgp evpn" in namespace "z2" should contain "10.1.1.0"
-    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT46)"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT46"
     # Both SIDs came from z1's one locator.
     And show command "show bgp evpn" in namespace "z2" should contain "Remote SID: fcbb:bbbb:1:"
 
@@ -88,7 +88,7 @@ Feature: L2 and L3 EVPN-over-SRv6 coexist on one PE, sharing a SID pool
     Then show command "show l2 mac table" in namespace "z2" should eventually not contain "aa:bb:cc:dd:ee:01"
     # The shared pool must not have released the VRF's End.DT46 with it.
     And show command "show ip route vrf vrf-cust" in namespace "z2" should contain "10.1.1.0/24"
-    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT46)"
+    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT46"
 
   Scenario: Teardown topology
     Given the test topology exists

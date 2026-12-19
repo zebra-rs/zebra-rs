@@ -353,28 +353,11 @@ pub(super) fn srv6_l3_vpn_service(
     behavior: u16,
     transpose: bool,
 ) -> (bgp_packet::PrefixSid, u32) {
-    if transpose
-        && let Some(s) = structure
-        && let Some((bare, label)) = bgp_packet::srv6_sid_transpose(
-            sid,
-            s.lb_bits + s.ln_bits,
-            s.fun_bits,
-            bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS,
-        )
-        && label >= 16
-    {
-        let st = bgp_packet::Srv6SidStructure {
-            locator_block_len: s.lb_bits,
-            locator_node_len: s.ln_bits,
-            function_len: s.fun_bits,
-            argument_len: s.arg_bits,
-            transposition_len: s.fun_bits,
-            transposition_offset: s.lb_bits + s.ln_bits,
-        };
+    if transpose && let Some((info, label)) = srv6_transposed_sid(sid, structure, behavior) {
         let ps = bgp_packet::PrefixSid {
             tlvs: vec![bgp_packet::PrefixSidTlv::Srv6L3Service(
                 bgp_packet::Srv6ServiceTlv {
-                    sids: vec![bgp_packet::Srv6SidInfo::new(bare, 0, behavior, Some(st))],
+                    sids: vec![info],
                     ..Default::default()
                 },
             )],
@@ -385,6 +368,68 @@ pub(super) fn srv6_l3_vpn_service(
         srv6_l3_service_prefix_sid(sid, structure, behavior),
         SRV6_VPN_WHOLE_SID_LABEL,
     )
+}
+
+/// The SID Information of `sid` with its Function moved out (RFC 9252
+/// §4), and the 20-bit Label Value that carries the Function high-order.
+/// `None` when the SID cannot be transposed: no SID structure, a
+/// Function wider than the Label Value, or a label that would be a
+/// reserved value (below 16).
+fn srv6_transposed_sid(
+    sid: std::net::Ipv6Addr,
+    structure: Option<crate::rib::SidStructure>,
+    behavior: u16,
+) -> Option<(bgp_packet::Srv6SidInfo, u32)> {
+    let s = structure?;
+    let (bare, label) = bgp_packet::srv6_sid_transpose(
+        sid,
+        s.lb_bits + s.ln_bits,
+        s.fun_bits,
+        bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS,
+    )?;
+    if label < 16 {
+        return None;
+    }
+    let st = bgp_packet::Srv6SidStructure {
+        locator_block_len: s.lb_bits,
+        locator_node_len: s.ln_bits,
+        function_len: s.fun_bits,
+        argument_len: s.arg_bits,
+        transposition_len: s.fun_bits,
+        transposition_offset: s.lb_bits + s.ln_bits,
+    };
+    Some((
+        bgp_packet::Srv6SidInfo::new(bare, 0, behavior, Some(st)),
+        label,
+    ))
+}
+
+/// The Prefix-SID of an EVPN route served by the SRv6 L2 Service `sid`
+/// (RFC 9252 §6), and the route's 24-bit label field when the SID is
+/// transposed: the Function's 20-bit Label Value in the high-order bits,
+/// where FRR and the vendor stacks read it (Label1 of a Type-1 or
+/// Type-2, the PMSI Tunnel label of a Type-3). `None` for the label when
+/// the SID goes whole; the route then keeps the label field it carried
+/// before transposition (the VNI), which older zebra-rs reads and an RFC
+/// 9252 receiver ignores.
+pub(super) fn srv6_l2_evpn_service(
+    sid: std::net::Ipv6Addr,
+    structure: Option<crate::rib::SidStructure>,
+    behavior: u16,
+    transpose: bool,
+) -> (bgp_packet::PrefixSid, Option<u32>) {
+    if transpose && let Some((info, label)) = srv6_transposed_sid(sid, structure, behavior) {
+        let ps = bgp_packet::PrefixSid {
+            tlvs: vec![bgp_packet::PrefixSidTlv::Srv6L2Service(
+                bgp_packet::Srv6ServiceTlv {
+                    sids: vec![info],
+                    ..Default::default()
+                },
+            )],
+        };
+        return (ps, Some(label << 4));
+    }
+    (srv6_l2_service_prefix_sid(sid, structure, behavior), None)
 }
 
 /// Build an SRv6 **L2** Service Prefix-SID (RFC 9252 §6) carrying a single
@@ -2313,23 +2358,35 @@ impl Bgp {
     }
 
     /// Build the SRv6 L2 Service Prefix-SID attribute advertised on `vni`'s
-    /// Type-2 MAC/IP routes — this PE's `End.DT2U` SID for the VNI. `None`
-    /// when no locator has resolved.
-    pub(super) fn vni_dt2u_prefix_sid(&mut self, vni: u32) -> Option<bgp_packet::PrefixSid> {
+    /// Type-2 MAC/IP and per-EVI A-D routes — this PE's `End.DT2U` SID for
+    /// the VNI — with the label field its transposition needs
+    /// ([`srv6_l2_evpn_service`]). `None` when no locator has resolved.
+    pub(super) fn vni_dt2u_prefix_sid(
+        &mut self,
+        vni: u32,
+    ) -> Option<(bgp_packet::PrefixSid, Option<u32>)> {
         let sid = self.alloc_vni_dt2u_sid(vni)?;
         let structure = self.srv6_locator.as_ref().and_then(|l| l.sid_structure());
-        Some(srv6_l2_service_prefix_sid(
+        Some(srv6_l2_evpn_service(
             sid,
             structure,
             bgp_packet::SRV6_BEHAVIOR_END_DT2U,
+            self.srv6_transposition,
         ))
     }
 
     /// Build the SRv6 L2 Service Prefix-SID attribute advertised on `vni`'s
-    /// Type-3 IMET — this PE's `End.DT2M` SID for the VNI. `None` when no
-    /// locator has resolved (the IMET is advertised SID-less and reconciled
-    /// on the next locator update).
-    pub(super) fn vni_dt2m_prefix_sid(&mut self, vni: u32) -> Option<bgp_packet::PrefixSid> {
+    /// Type-3 IMET — this PE's `End.DT2M` SID for the VNI — with the PMSI
+    /// Tunnel label its transposition needs. RFC 9252 §6.3 transposes only
+    /// into the label of an ingress-replication PMSI, so a caller with any
+    /// other tunnel passes `ingress_replication` false and the SID goes
+    /// whole. `None` when no locator has resolved (the IMET is advertised
+    /// SID-less and reconciled on the next locator update).
+    pub(super) fn vni_dt2m_prefix_sid(
+        &mut self,
+        vni: u32,
+        ingress_replication: bool,
+    ) -> Option<(bgp_packet::PrefixSid, Option<u32>)> {
         let sid = self.alloc_vni_dt2m_sid(vni)?;
         // A VNI with a leaf AC advertises the argument length, so peers
         // place our leaf argument (RFC 9819 §3.3, plan D6.4).
@@ -2338,10 +2395,11 @@ impl Bgp {
         } else {
             self.srv6_locator.as_ref().and_then(|l| l.sid_structure())
         };
-        Some(srv6_l2_service_prefix_sid(
+        Some(srv6_l2_evpn_service(
             sid,
             structure,
             bgp_packet::SRV6_BEHAVIOR_END_DT2M,
+            self.srv6_transposition && ingress_replication,
         ))
     }
 
@@ -2411,9 +2469,12 @@ impl Bgp {
 
     /// Build the SRv6 L2 Service Prefix-SID attribute advertised on VPWS
     /// service `name`'s Type-1 route — this PE's `End.DX2` (or, for a
-    /// VLAN-scoped service, `End.DX2V`) SID. `None` when no locator has
-    /// resolved.
-    pub(super) fn vpws_dx2_prefix_sid(&mut self, name: &str) -> Option<bgp_packet::PrefixSid> {
+    /// VLAN-scoped service, `End.DX2V`) SID — with the label field its
+    /// transposition needs. `None` when no locator has resolved.
+    pub(super) fn vpws_dx2_prefix_sid(
+        &mut self,
+        name: &str,
+    ) -> Option<(bgp_packet::PrefixSid, Option<u32>)> {
         let sid = self.alloc_vpws_dx2_sid(name)?;
         let vlan_scoped = self
             .local_rib
@@ -2422,7 +2483,7 @@ impl Bgp {
             .get(name)
             .is_some_and(|s| s.vid_table().0 != 0);
         let structure = self.srv6_locator.as_ref().and_then(|l| l.sid_structure());
-        Some(srv6_l2_service_prefix_sid(
+        Some(srv6_l2_evpn_service(
             sid,
             structure,
             if vlan_scoped {
@@ -2430,6 +2491,7 @@ impl Bgp {
             } else {
                 bgp_packet::SRV6_BEHAVIOR_END_DX2
             },
+            self.srv6_transposition,
         ))
     }
 
@@ -2493,7 +2555,8 @@ impl Bgp {
     }
 
     /// `segment-routing srv6 transposition` toggle: re-advertise every
-    /// SRv6 VRF's exported routes (and their EVPN Type-5 copies) with the
+    /// SRv6 VRF's exported routes (and their EVPN Type-5 copies), and every
+    /// EVPN Type-1, Type-2 and Type-3 this PE originates, with the
     /// Prefix-SID and label the new setting gives them. The SIDs do not
     /// change, so no VRF is respawned and no CE session bounces.
     pub fn set_srv6_transposition(&mut self, enabled: bool) {
@@ -2510,6 +2573,13 @@ impl Bgp {
         for name in srv6_vrfs {
             self.retag_vrf_exports_v4(&name);
             self.retag_vrf_exports_v6(&name);
+        }
+        // The EVPN L2 routes carry their SIDs the same way (RFC 9252 §6).
+        self.evpn_reoriginate_l2();
+        self.evpn_reoriginate_ad_evi_all();
+        let vpws: Vec<String> = self.local_rib.evpn_vpws.services.keys().cloned().collect();
+        for name in vpws {
+            self.evpn_originate_vpws(&name);
         }
     }
 

@@ -71,8 +71,8 @@ Feature: EVPN-over-SRv6 L2 service SIDs track the locator's lifecycle
     # The already-advertised IMET and MAC route are re-originated carrying
     # the freshly carved SIDs — no session bounce, no re-learn.
     Then show command "show bgp evpn" in namespace "z2" should eventually contain "Remote SID: fcbb:bbbb:1:"
-    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2M)"
-    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2U)"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2M"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2U"
     And show command "show l2 mac table" in namespace "z2" should eventually contain "fcbb:bbbb:1:"
     And BGP session in "z2" to "2001:db8:12::1" should be "Established"
 

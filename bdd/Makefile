@@ -248,6 +248,10 @@ bgp_srv6_vpn_transposition:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@bgp_srv6_vpn_transposition"
 
+bgp_evpn_srv6_transposition:
+	mkdir -p allure-results
+	$(CUCUMBER) -- --concurrency=1 --tags "@bgp_evpn_srv6_transposition"
+
 # MUP controller end-to-end: PFCP session -> ST route origination ->
 # peer receive. Needs the `pfcp-inject` binary on the host PATH
 # (cargo build --release -p pfcp-inject; copy to /usr/bin).
