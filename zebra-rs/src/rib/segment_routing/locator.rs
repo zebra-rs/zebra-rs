@@ -147,6 +147,26 @@ impl Locator {
     }
 }
 
+/// `segment-routing locator <name> prefix`: a locator is at least one
+/// bit long. IS-IS carries its length as Loc-Size, which MUST be 1-128,
+/// and a receiver ignores the whole SRv6 Locator TLV when one is not
+/// (RFC 9352 §7.1). That TLV also carries the router's other locators,
+/// so a `::/0` locator would take every one of them out of the network.
+/// `::/0` is no range to allocate SIDs from either.
+pub fn check_prefix(value: &str) -> Result<(), String> {
+    let prefix: Ipv6Net = value
+        .parse()
+        .map_err(|_| "a locator prefix is an IPv6 prefix".to_string())?;
+    check_prefix_len(prefix.prefix_len())
+}
+
+fn check_prefix_len(len: u8) -> Result<(), String> {
+    if len == 0 {
+        return Err("a locator prefix is 1 to 128 bits long, not 0".to_string());
+    }
+    Ok(())
+}
+
 /// In-flight Locator configuration, mirroring the YANG list shape:
 ///
 /// ```yang
@@ -297,6 +317,10 @@ impl ConfigBuilder {
             .path("/prefix")
             .set(|config, cache, name, args| {
                 let prefix = args.v6net().context(PREFIX_ERR)?;
+                // A commit is refused before it gets here
+                // (`config::check::startup_tolerant_check`); a startup
+                // config only warns, and its `/0` is not applied.
+                check_prefix_len(prefix.prefix_len()).map_err(anyhow::Error::msg)?;
                 let s = cache_get(config, cache, name).context(CONFIG_ERR)?;
                 s.prefix = Some(prefix);
                 Ok(())
@@ -397,6 +421,37 @@ mod tests {
             table_id: 0,
         };
         assert_eq!(loc.node_sid_addr(), Some("2001:db8:a:2::".parse().unwrap()));
+    }
+
+    /// A `::/0` from a startup config, which the commit check only warns
+    /// about, is not applied: the locator keeps the prefix it had, and a
+    /// new one is not created.
+    #[test]
+    fn default_prefix_is_not_applied() {
+        use crate::config::{Args, ConfigOp};
+        let set = |b: &mut LocatorBuilder, name: &str, prefix: &str| {
+            let args = Args([name.to_string(), prefix.to_string()].into());
+            b.exec(
+                "/segment-routing/locator/prefix".into(),
+                args,
+                ConfigOp::Set,
+            )
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut b = LocatorBuilder::new();
+        set(&mut b, "A", "2001:db8:1::/48").expect("a /48 is applied");
+        b.commit(tx.clone());
+        assert!(matches!(rx.try_recv(), Ok(Message::LocatorAdd { .. })));
+
+        assert!(set(&mut b, "A", "::/0").is_err());
+        assert!(set(&mut b, "B", "::/0").is_err());
+        b.commit(tx);
+        assert!(rx.try_recv().is_err(), "nothing is sent");
+        assert_eq!(
+            b.config.get("A").and_then(|c| c.prefix),
+            Some("2001:db8:1::/48".parse().unwrap())
+        );
+        assert!(!b.config.contains_key("B"));
     }
 
     #[test]

@@ -4686,6 +4686,45 @@ mod save_config_tests {
         assert_eq!(errors, Vec::<String>::new(), "{candidate}");
     }
 
+    /// An SRv6 locator of `::/0` is refused at commit: IS-IS would send
+    /// it as Loc-Size 0, and a receiver ignores the TLV that carries it
+    /// and every other locator of the router (RFC 9352 §7.1). The
+    /// startup config only warns: an earlier release took one.
+    #[test]
+    fn a_default_srv6_locator_fails_the_commit_but_not_the_startup_config() {
+        let path = temp_path("srv6-locator-default");
+        let cm = manager_with_config(&path);
+        let mode = cm.modes.get("configure").expect("configure mode");
+        let (code, output, _) = cm.execute(mode, "set segment-routing locator L prefix ::/0");
+        assert_eq!(
+            code,
+            ExecCode::Show,
+            "schema accepts the prefix: {output:?}"
+        );
+        let err = cm.commit_config().expect_err("locator ::/0").to_string();
+        assert_eq!(
+            err,
+            "'segment-routing locator L prefix ::/0': a locator prefix is 1 to 128 bits long, not 0"
+        );
+        let mut running = String::new();
+        cm.store.running.borrow().list(&mut running);
+        assert_eq!(running, "", "`::/0` must not reach the running config");
+        let mut candidate = String::new();
+        cm.store.candidate.borrow().list(&mut candidate);
+        let errors = cm.value_errors(candidate.lines().map(str::to_string), true);
+        assert_eq!(errors, Vec::<String>::new(), "{candidate}");
+        cm.store.discard();
+
+        // Any longer prefix passes.
+        let (code, output, _) =
+            cm.execute(mode, "set segment-routing locator L prefix 2001:db8:1::/48");
+        assert_eq!(code, ExecCode::Show, "set rejected: {output:?}");
+        let mut candidate = String::new();
+        cm.store.candidate.borrow().list(&mut candidate);
+        let errors = cm.value_errors(candidate.lines().map(str::to_string), false);
+        assert_eq!(errors, Vec::<String>::new(), "{candidate}");
+    }
+
     /// The .deb ships `/etc/zebra-rs/zebra-rs.conf` comment-only, and
     /// that file must count as "nothing to load": it used to reach the
     /// format sniffer, whose no-content fallback is YAML, so the first
