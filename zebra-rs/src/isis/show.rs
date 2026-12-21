@@ -4273,7 +4273,8 @@ struct PeerSrv6LocJson {
     hostname: String,
     algorithm: u8,
     locator: String,
-    end_sid: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    end_sid: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -4424,13 +4425,15 @@ fn show_isis_flex_algo(
             for (sys_id, locs) in peer_algo_srv6.iter() {
                 let hostname = hostname_for(isis, level, sys_id);
                 for (algo, loc) in locs {
-                    peer_srv6_locators.push(PeerSrv6LocJson {
-                        system_id: sys_id.to_string(),
-                        hostname: hostname.clone(),
-                        algorithm: *algo,
-                        locator: loc.locator.to_string(),
-                        end_sid: loc.end.sid.to_string(),
-                    });
+                    for locator in &loc.locators {
+                        peer_srv6_locators.push(PeerSrv6LocJson {
+                            system_id: sys_id.to_string(),
+                            hostname: hostname.clone(),
+                            algorithm: *algo,
+                            locator: locator.to_string(),
+                            end_sid: loc.end.as_ref().map(|e| e.sid.to_string()),
+                        });
+                    }
                 }
             }
             levels.push(FlexAlgoLevelJson {
@@ -4619,11 +4622,16 @@ fn show_isis_flex_algo(
             for (sys_id, locs) in peer_algo_srv6.iter() {
                 let name = hostname_for(isis, level, sys_id);
                 for (algo, loc) in locs {
-                    writeln!(
-                        buf,
-                        "    {name} ({sys_id}): algo {algo} locator {} end-sid {}",
-                        loc.locator, loc.end.sid,
-                    )?;
+                    let end_sid = loc
+                        .end
+                        .as_ref()
+                        .map_or_else(|| "-".to_string(), |e| e.sid.to_string());
+                    for locator in &loc.locators {
+                        writeln!(
+                            buf,
+                            "    {name} ({sys_id}): algo {algo} locator {locator} end-sid {end_sid}",
+                        )?;
+                    }
                 }
             }
         }

@@ -1,0 +1,259 @@
+use ipnet::Ipv6Net;
+
+use isis_packet::prefix::IsisSubTlv as PrefixSubTlv;
+use isis_packet::prefix::Srv6TlvFlags;
+use isis_packet::{Behavior, IsisSubSrv6EndSid, IsisTlvSrv6, Srv6Locator};
+
+use super::*;
+
+struct Learned {
+    reach_v6: ReachMapV6,
+    mt2_reach_v6: ReachMapV6,
+    srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSidInfo>,
+    peer_algo_srv6: BTreeMap<IsisSysId, BTreeMap<u8, crate::isis::srv6::Srv6AlgoLoc>>,
+}
+
+fn peer() -> IsisSysId {
+    IsisSysId {
+        id: [0, 0, 0, 0, 0, 12],
+    }
+}
+
+fn learn(tlvs: Vec<IsisTlv>) -> Learned {
+    let mut lsdb = Lsdb::default();
+    let mut f0 = IsisLsp {
+        lsp_id: IsisLspId::new(peer(), 0, 0),
+        hold_time: 1200,
+        ..Default::default()
+    };
+    f0.tlvs = tlvs;
+    lsdb.map.insert(f0.lsp_id, Lsa::new(f0));
+
+    let mut hostname = Hostname::default();
+    let mut label_map = IsisLabelMap::default();
+    let mut reach_v4 = ReachMapV4::default();
+    let mut reach_v6 = ReachMapV6::default();
+    let mut mt_membership: BTreeMap<IsisSysId, BTreeSet<MtId>> = BTreeMap::new();
+    let mut mt2_reach_v6 = ReachMapV6::default();
+    let mut srv6_end_map = BTreeMap::new();
+    let mut peer_fad: BTreeMap<IsisSysId, BTreeMap<u8, IsisSubFlexAlgoDef>> = BTreeMap::new();
+    let mut peer_algo_sid: BTreeMap<IsisSysId, BTreeMap<(u8, Ipv4Net), SidLabelValue>> =
+        BTreeMap::new();
+    let mut peer_algos: BTreeMap<IsisSysId, BTreeSet<u8>> = BTreeMap::new();
+    let mut peer_algo_srv6 = BTreeMap::new();
+    rebuild_sys_state(
+        &lsdb,
+        &IsisSysId {
+            id: [0, 0, 0, 0, 0, 0xff],
+        },
+        &peer(),
+        SysStateRefs {
+            hostname: &mut hostname,
+            label_map: &mut label_map,
+            reach_v4: &mut reach_v4,
+            metric_style: MetricStyle::Wide,
+            reach_v6: &mut reach_v6,
+            mt_membership: &mut mt_membership,
+            mt2_reach_v6: &mut mt2_reach_v6,
+            srv6_end_map: &mut srv6_end_map,
+            peer_fad: &mut peer_fad,
+            peer_algo_sid: &mut peer_algo_sid,
+            peer_algos: &mut peer_algos,
+            peer_algo_srv6: &mut peer_algo_srv6,
+        },
+    );
+    Learned {
+        reach_v6,
+        mt2_reach_v6,
+        srv6_end_map,
+        peer_algo_srv6,
+    }
+}
+
+fn net(s: &str) -> Ipv6Net {
+    s.parse().unwrap()
+}
+
+fn end_sid(sid: &str) -> PrefixSubTlv {
+    PrefixSubTlv::Srv6EndSid(IsisSubSrv6EndSid {
+        flags: 0,
+        behavior: Behavior::End,
+        sid: sid.parse().unwrap(),
+        sub2s: Vec::new(),
+    })
+}
+
+fn locator(algo: Algo, metric: u32, prefix: &str, subs: Vec<PrefixSubTlv>) -> Srv6Locator {
+    Srv6Locator {
+        metric,
+        flags: 0,
+        algo,
+        locator: net(prefix),
+        subs,
+    }
+}
+
+fn srv6(mtid: u16, locators: Vec<Srv6Locator>) -> IsisTlv {
+    IsisTlv::Srv6(IsisTlvSrv6 {
+        flags: Srv6TlvFlags::new().with_mtid(mtid),
+        locators,
+    })
+}
+
+fn ipv6_reach(metric: u32, prefix: &str) -> IsisTlv {
+    IsisTlv::Ipv6Reach(IsisTlvIpv6Reach {
+        entries: vec![IsisTlvIpv6ReachEntry {
+            metric,
+            flags: prefix::Ipv6ControlInfo::new(),
+            prefix: net(prefix),
+            subs: Vec::new(),
+        }],
+    })
+}
+
+fn reach(map: &ReachMapV6) -> Vec<(Ipv6Net, u32, bool)> {
+    map.get(&peer())
+        .map(|v| {
+            v.iter()
+                .map(|e| (e.prefix, e.metric, e.flags.dist_up()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn algo_locators(learned: &Learned, algo: u8) -> Vec<Ipv6Net> {
+    learned
+        .peer_algo_srv6
+        .get(&peer())
+        .and_then(|m| m.get(&algo))
+        .map(|l| l.locators.clone())
+        .unwrap_or_default()
+}
+
+/// RFC 9352 §5: "Forwarding entries for the locators advertised in the
+/// SRv6 Locator TLV MUST be installed in the forwarding plane of
+/// receiving SRv6-capable routers when the associated topology/algorithm
+/// is supported by the receiving node." A Flex-Algo locator that carries
+/// no End SID sub-TLV is still a locator to route to.
+#[test]
+fn rfc9352_5_flex_algo_locator_without_end_sid_is_learned() {
+    let learned = learn(vec![srv6(
+        0,
+        vec![locator(
+            Algo::FlexAlgo(128),
+            10,
+            "2001:db8:128::/48",
+            vec![],
+        )],
+    )]);
+    assert_eq!(algo_locators(&learned, 128), vec![net("2001:db8:128::/48")]);
+    let loc = &learned.peer_algo_srv6[&peer()][&128];
+    assert_eq!(loc.end, None);
+}
+
+/// RFC 9352 §5 (same text). Every locator of one algorithm advertised by
+/// one node gets a forwarding entry, and the node End SID is the first
+/// one advertised under them.
+#[test]
+fn rfc9352_5_every_locator_of_one_algo_is_learned() {
+    let learned = learn(vec![srv6(
+        0,
+        vec![
+            locator(
+                Algo::FlexAlgo(128),
+                10,
+                "2001:db8:128::/48",
+                vec![end_sid("2001:db8:128::")],
+            ),
+            locator(
+                Algo::FlexAlgo(128),
+                10,
+                "2001:db8:129::/48",
+                vec![end_sid("2001:db8:129::")],
+            ),
+        ],
+    )]);
+    assert_eq!(
+        algo_locators(&learned, 128),
+        vec![net("2001:db8:128::/48"), net("2001:db8:129::/48")]
+    );
+    let loc = &learned.peer_algo_srv6[&peer()][&128];
+    assert_eq!(
+        loc.end.as_ref().map(|e| e.sid),
+        Some("2001:db8:128::".parse().unwrap())
+    );
+}
+
+/// RFC 9352 §5: "The processing of the prefix advertised in the SRv6
+/// Locator TLV, the calculation of its reachability, and the installation
+/// in the forwarding plane follows the process defined for the Prefix
+/// Reachability TLV 236 [RFC5308] or TLV 237 [RFC5120]." An algo-0
+/// locator advertised only in the SRv6 Locator TLV is a reachable prefix
+/// of its advertiser, with the locator's metric.
+#[test]
+fn rfc9352_5_algo0_locator_only_in_tlv27_is_reachable() {
+    let learned = learn(vec![srv6(
+        0,
+        vec![locator(
+            Algo::Spf,
+            20,
+            "2001:db8:1::/48",
+            vec![end_sid("2001:db8:1::")],
+        )],
+    )]);
+    assert_eq!(
+        reach(&learned.reach_v6),
+        vec![(net("2001:db8:1::/48"), 20, false)]
+    );
+    assert_eq!(
+        learned.srv6_end_map.get(&peer()).map(|e| e.sid),
+        Some("2001:db8:1::".parse().unwrap())
+    );
+}
+
+/// RFC 9352 §5: "In cases where the same prefix with the same prefix
+/// length, Multi-Topology Identifier (MTID), and algorithm is received in
+/// both a Prefix Reachability TLV and an SRv6 Locator TLV, the Prefix
+/// Reachability advertisement MUST be preferred when installing entries
+/// in the forwarding plane."
+#[test]
+fn rfc9352_5_tlv236_is_preferred_over_tlv27() {
+    let learned = learn(vec![
+        srv6(0, vec![locator(Algo::Spf, 20, "2001:db8:1::/48", vec![])]),
+        ipv6_reach(0, "2001:db8:1::/48"),
+    ]);
+    assert_eq!(
+        reach(&learned.reach_v6),
+        vec![(net("2001:db8:1::/48"), 0, false)]
+    );
+}
+
+/// RFC 9352 §5 (same text): the TLV 237 counterpart is per MTID. A
+/// locator of an MTID 2 SRv6 Locator TLV is an MT 2 (IPv6 unicast)
+/// prefix, not a prefix of the standard topology.
+#[test]
+fn rfc9352_5_mtid2_locator_is_an_mt2_prefix() {
+    let learned = learn(vec![srv6(
+        2,
+        vec![locator(Algo::Spf, 20, "2001:db8:2::/48", vec![])],
+    )]);
+    assert_eq!(
+        reach(&learned.mt2_reach_v6),
+        vec![(net("2001:db8:2::/48"), 20, false)]
+    );
+    assert!(reach(&learned.reach_v6).is_empty());
+}
+
+/// RFC 9352 §7.1: "D-flag: "up/down bit" as described in Section 4.1 of
+/// [RFC5305]." A locator leaked down keeps the up/down bit of the prefix
+/// it is processed as, so it ranks as a down route.
+#[test]
+fn rfc9352_7_1_locator_d_flag_is_the_up_down_bit() {
+    let mut loc = locator(Algo::Spf, 20, "2001:db8:1::/48", vec![]);
+    loc.flags = 0x80;
+    let learned = learn(vec![srv6(0, vec![loc])]);
+    assert_eq!(
+        reach(&learned.reach_v6),
+        vec![(net("2001:db8:1::/48"), 20, true)]
+    );
+}
