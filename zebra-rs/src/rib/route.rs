@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::fib::FibHandle;
-use crate::rib::resolve::{ResolveOpt, rib_resolve, rib_resolve_v6};
+use crate::rib::resolve::{ResolveOpt, rib_on_link, rib_on_link_v6, rib_resolve, rib_resolve_v6};
 use crate::rib::util::IpNetExt;
 use crate::rib::{Link, LinkFlagsExt, Nexthop};
 
@@ -2045,9 +2045,14 @@ pub async fn ipv4_nexthop_sync(
             } else {
                 uni.ifindex_resolved = Some(ifindex);
                 uni.set_valid(true);
-                if !uni.is_installed() {
-                    let installed = fib.nexthop_add(&Group::Uni(uni.clone())).await;
-                    uni.set_installed(installed);
+                // Also when it is installed on another link than its own:
+                // the kernel object keeps the link it was sent on, and
+                // every route on it would keep leaving by that link.
+                let on_link =
+                    || resolve_table.is_some_and(|rt| rib_on_link(rt, ipv4_addr, ifindex));
+                if uni.needs_send(ifindex, on_link) {
+                    let ok = fib.nexthop_add(&Group::Uni(uni.clone())).await;
+                    uni.sent(ifindex, ok);
                 }
             }
         }
@@ -3811,9 +3816,14 @@ pub async fn ipv6_nexthop_sync(
             } else {
                 uni.ifindex_resolved = Some(ifindex);
                 uni.set_valid(true);
-                if !uni.is_installed() {
-                    let installed = fib.nexthop_add(&Group::Uni(uni.clone())).await;
-                    uni.set_installed(installed);
+                // Also when it is installed on another link than its own:
+                // the kernel object keeps the link it was sent on, and
+                // every route on it would keep leaving by that link.
+                let on_link =
+                    || resolve_table.is_some_and(|rt| rib_on_link_v6(rt, ipv6_addr, ifindex));
+                if uni.needs_send(ifindex, on_link) {
+                    let ok = fib.nexthop_add(&Group::Uni(uni.clone())).await;
+                    uni.sent(ifindex, ok);
                 }
             }
         }

@@ -56,6 +56,10 @@ pub struct GroupUni {
     /// `None` means resolution hasn't run yet or didn't find a covering
     /// route.
     pub ifindex_resolved: Option<u32>,
+    /// The link the deferred resolve last sent this gateway to the
+    /// kernel on, while it is `installed`. A gateway the source gave no
+    /// interface for can move to another link with its object in place.
+    pub ifindex_sent: Option<u32>,
 
     pub labels: Vec<u32>,
 
@@ -88,10 +92,43 @@ impl GroupUni {
             table_id,
             ifindex_origin: uni.ifindex_origin,
             ifindex_resolved: None,
+            ifindex_sent: None,
             labels: uni.mpls_label.clone(),
             segs: uni.segs.clone(),
             encap_type: uni.encap_type,
             seg6local_action: uni.seg6local_action,
+        }
+    }
+
+    /// Whether the deferred resolve sends this gateway, now resolved on
+    /// `ifindex`, to the kernel: it is not there, or it is there on
+    /// another link than the one it is a neighbor on (`on_link`). A
+    /// replace keeps the object's id, and the routes and groups on it
+    /// move with it. One that now resolves through another router stays
+    /// where it is: the object is onlink, and the gateway would not
+    /// answer on that router's link. `on_link` looks up a route, so it is
+    /// asked only when the answer matters.
+    pub fn needs_send(&self, ifindex: u32, on_link: impl FnOnce() -> bool) -> bool {
+        !self.is_installed() || (self.ifindex_sent != Some(ifindex) && self.can_move() && on_link())
+    }
+
+    /// Whether the object may move to another link while routes use it.
+    /// They all move with it, so not an encapsulated nexthop: its group is
+    /// shared across tables and with sources that named their link. Nor a
+    /// link-local gateway: every link has a route for it.
+    fn can_move(&self) -> bool {
+        let link_local = matches!(self.addr, IpAddr::V6(a) if a.is_unicast_link_local());
+        self.labels.is_empty() && self.segs.is_empty() && !link_local
+    }
+
+    /// Record how sending it on `ifindex` went. A refused replace leaves
+    /// the old object in the kernel: the group stays `installed`, so the
+    /// object goes with its last route, and keeps the link it was sent
+    /// on, so the next resolve sends it again.
+    pub fn sent(&mut self, ifindex: u32, ok: bool) {
+        if ok {
+            self.set_installed(true);
+            self.ifindex_sent = Some(ifindex);
         }
     }
 
