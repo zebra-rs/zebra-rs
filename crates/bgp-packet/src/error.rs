@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::AttrType;
+use crate::{AttrType, UpdateError};
 
 #[derive(Error, Debug)]
 pub enum BgpParseError {
@@ -38,6 +38,53 @@ pub enum BgpParseError {
 
     #[error("Header length is smaller than expected: got {actual}, expected {expected}")]
     InvalidHeaderLength { expected: usize, actual: usize },
+
+    /// A path attribute of an UPDATE whose Value does not parse, and whose
+    /// RFC 7606 error action is session reset. `attr` carries the full
+    /// attribute TLV (flags, type, length, value) for the NOTIFICATION
+    /// Data field; `optional` is the attribute's Optional flag.
+    #[error("Malformed {attr_type:?} attribute: {source}")]
+    MalformedAttribute {
+        attr_type: AttrType,
+        optional: bool,
+        attr: Vec<u8>,
+        #[source]
+        source: Box<BgpParseError>,
+    },
+}
+
+impl BgpParseError {
+    /// The UPDATE Message Error subcode and Data of the NOTIFICATION that
+    /// answers an UPDATE which failed to parse with this error (RFC 4271
+    /// §6.3):
+    /// - an unrecognized well-known attribute: subcode 2, the attribute;
+    /// - an optional attribute in error: Optional Attribute Error, the
+    ///   attribute;
+    /// - AS_PATH: Malformed AS_PATH, no Data;
+    /// - any other well-known attribute: Attribute Length Error, the
+    ///   attribute. Those whose parse can fail are fixed-length (ORIGIN,
+    ///   NEXT_HOP, LOCAL_PREF, ATOMIC_AGGREGATE), so the length is what
+    ///   was wrong;
+    /// - anything else (the attribute list's framing, the NLRI):
+    ///   Malformed Attribute List, no Data.
+    pub fn update_error(&self) -> (UpdateError, Vec<u8>) {
+        match self {
+            BgpParseError::UnrecognizedWellknownAttribute { attr, .. } => {
+                (UpdateError::UnrecognizedWellknownAttribute, attr.clone())
+            }
+            BgpParseError::MalformedAttribute {
+                attr_type,
+                optional,
+                attr,
+                ..
+            } => match attr_type {
+                _ if *optional => (UpdateError::OptionalAttributeError, attr.clone()),
+                AttrType::AsPath => (UpdateError::MalformedAspath, Vec::new()),
+                _ => (UpdateError::AttributeLengthError, attr.clone()),
+            },
+            _ => (UpdateError::MalformedAttributeList, Vec::new()),
+        }
+    }
 }
 
 impl From<nom::Err<nom::error::Error<&[u8]>>> for BgpParseError {

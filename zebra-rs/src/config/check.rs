@@ -487,6 +487,11 @@ pub fn startup_tolerant_check(path: &str) -> Option<ValueCheck> {
         // it is the same name, so the rule is the same. A startup name that
         // fails stays a label and is not applied (`rib::hostname`).
         "/system/hostname" => Some(crate::rib::hostname::valid),
+        // An earlier release took `::/0`, and IS-IS sent it as Loc-Size
+        // 0. A startup `/0` is not applied (`LocatorBuilder`).
+        "/segment-routing/locator/prefix" => {
+            Some(crate::rib::segment_routing::locator::check_prefix)
+        }
         _ => None,
     }
 }
@@ -1581,6 +1586,22 @@ mod tests {
         }
         // The other hostname leaves are not system names.
         assert!(startup_tolerant_check("/router/isis/hostname").is_none());
+    }
+
+    /// An SRv6 locator is 1 to 128 bits long (RFC 9352 §7.1). Only the
+    /// startup config tolerates a `/0`: an earlier release took one.
+    #[test]
+    fn srv6_locator_prefix_is_checked() {
+        let path = "/segment-routing/locator/prefix";
+        assert!(value_check(path).is_none());
+        let check = startup_tolerant_check(path).expect("checked");
+        for good in ["2001:db8:1::/48", "fc00::/1", "2001:db8::1/128"] {
+            assert!(check(good).is_ok(), "{good}");
+        }
+        // Host bits do not make a `/0` longer.
+        for bad in ["::/0", "2001:db8::/0"] {
+            assert!(check(bad).is_err(), "{bad}");
+        }
     }
 
     /// An Ethernet Segment's ESI: well-formed and not reserved (RFC 7432

@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use crate::fib::FibHandle;
 
-use super::nexthop::{GroupTrait, NexthopUni};
+use super::nexthop::{Group, GroupTrait, NexthopUni};
 use super::{Nexthop, NexthopMap, NexthopMember, NexthopMulti, RibSubType, RibType};
 
 pub type RibEntries = Vec<RibEntry>;
@@ -110,6 +110,17 @@ impl RibEntry {
 
     pub fn is_selected(&self) -> bool {
         self.selected
+    }
+
+    /// The order the RIB prefers routes at one prefix in: distance, then
+    /// metric, then protocol. Selection takes the least
+    /// (`route::rib_next`), and nexthop resolution tries them in it, so
+    /// that a gateway resolves through the route the RIB installed.
+    pub fn preference(&self, other: &Self) -> Ordering {
+        self.distance
+            .cmp(&other.distance)
+            .then(self.metric.cmp(&other.metric))
+            .then(self.rtype.u8().cmp(&other.rtype.u8()))
     }
 
     pub fn set_selected(&mut self, selected: bool) {
@@ -250,6 +261,11 @@ async fn uni_group_sync(uni: &NexthopUni, nmap: &mut NexthopMap, fib: &FibHandle
     }
     let installed = fib.nexthop_add(group).await;
     group.set_installed(installed);
+    // The deferred resolve sends a gateway again when it is on another
+    // link than this, so record the link it went on.
+    if installed && let Group::Uni(g) = group {
+        g.ifindex_sent = g.ifindex();
+    }
 }
 
 /// Install the protection indirection group once it's valid — same

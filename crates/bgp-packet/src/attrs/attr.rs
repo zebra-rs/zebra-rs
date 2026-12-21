@@ -510,7 +510,15 @@ pub fn parse_bgp_update_attribute(
                     remaining = new_remaining;
                     continue;
                 }
-                return Err(e);
+                // Session reset: keep the attribute's TLV for the
+                // NOTIFICATION Data field (RFC 4271 §6.3).
+                let consumed = remaining.len() - new_remaining.len();
+                return Err(BgpParseError::MalformedAttribute {
+                    attr_type,
+                    optional: flags.contains(AttributeFlags::OPTIONAL),
+                    attr: remaining[..consumed].to_vec(),
+                    source: Box::new(e),
+                });
             }
         };
         match attr {

@@ -174,18 +174,59 @@ fn rib_resolve_v4_inner(
     rib_resolve_entries(table, entries.iter(), opt, depth)
 }
 
+/// Whether `p` is itself a neighbor on link `ifindex`: the route over it
+/// is connected there. [`Resolve::Onlink`] alone does not tell, since a
+/// static route through another router resolves to that router's link.
+///
+/// Every entry at the prefix is asked, not only the one [`rib_resolve`]
+/// takes first. An IGP route for the attached subnet can sit ahead of
+/// the connected one: OSPF learns it through another router while the
+/// link is down, and the connected route comes back after it. When the
+/// IGP route is then rewritten onto the link, the resolver returns its
+/// `Recursive` link, and the gateway would stay where the outage put it.
+pub fn rib_on_link(table: &PrefixMap<Ipv4Net, RibEntries>, p: Ipv4Addr, ifindex: u32) -> bool {
+    let Ok(key) = Ipv4Net::new(p, Ipv4Addr::BITS as u8) else {
+        return false;
+    };
+    table
+        .get_lpm(&key)
+        .is_some_and(|(prefix, entries)| connected_on(prefix.prefix_len(), entries, ifindex))
+}
+
+/// Whether `entries`, at a prefix of length `len`, have a usable
+/// connected route on link `ifindex`. A default route is no neighbor's.
+fn connected_on(len: u8, entries: &RibEntries, ifindex: u32) -> bool {
+    len != 0
+        && entries.iter().any(|entry| {
+            entry.is_connected()
+                && entry_resolvable(entry)
+                && entry_nexthop_ifindex(entry) == Some(ifindex)
+        })
+}
+
+/// The resolvable of `entries`, the route the RIB prefers first
+/// ([`RibEntry::preference`]); equals keep their stored order.
+///
+/// Stored order is the order the routes came in, not the order the RIB
+/// prefers them in. After a link flap the connected route of the link
+/// comes back behind the IGP or static route that covered its subnet
+/// while it was down, and the RIB installs the connected route but a
+/// gateway on the link resolved through the other one, to another link.
+fn by_preference<'a>(entries: impl Iterator<Item = &'a RibEntry>) -> Vec<&'a RibEntry> {
+    let mut entries: Vec<_> = entries.filter(|e| entry_resolvable(e)).collect();
+    entries.sort_by(|a, b| a.preference(b));
+    entries
+}
+
 /// The step of [`rib_resolve`] at one prefix: the first of `entries`
-/// that resolves, in their order.
+/// that resolves, in the order the RIB prefers them.
 pub(crate) fn rib_resolve_entries<'a>(
     table: &PrefixMap<Ipv4Net, RibEntries>,
     entries: impl Iterator<Item = &'a RibEntry>,
     opt: &ResolveOpt,
     depth: u8,
 ) -> Resolve {
-    for entry in entries {
-        if !entry_resolvable(entry) {
-            continue;
-        }
+    for entry in by_preference(entries) {
         if entry.is_connected() {
             if let Some(ifindex) = entry_nexthop_ifindex(entry) {
                 return Resolve::Onlink(ifindex);
@@ -234,6 +275,16 @@ fn rib_resolve_v6_inner(
     rib_resolve_entries_v6(table, entries.iter(), opt, depth)
 }
 
+/// IPv6 sibling of [`rib_on_link`].
+pub fn rib_on_link_v6(table: &PrefixMap<Ipv6Net, RibEntries>, p: Ipv6Addr, ifindex: u32) -> bool {
+    let Ok(key) = Ipv6Net::new(p, Ipv6Addr::BITS as u8) else {
+        return false;
+    };
+    table
+        .get_lpm(&key)
+        .is_some_and(|(prefix, entries)| connected_on(prefix.prefix_len(), entries, ifindex))
+}
+
 /// IPv6 sibling of [`rib_resolve_entries`].
 pub(crate) fn rib_resolve_entries_v6<'a>(
     table: &PrefixMap<Ipv6Net, RibEntries>,
@@ -241,10 +292,7 @@ pub(crate) fn rib_resolve_entries_v6<'a>(
     opt: &ResolveOpt,
     depth: u8,
 ) -> Resolve {
-    for entry in entries {
-        if !entry_resolvable(entry) {
-            continue;
-        }
+    for entry in by_preference(entries) {
         if entry.is_connected() {
             if let Some(ifindex) = entry_nexthop_ifindex(entry) {
                 return Resolve::Onlink(ifindex);
@@ -351,6 +399,95 @@ mod tests {
         assert!(matches!(resolve, Resolve::Onlink(7)));
     }
 
+    fn with_distance(mut e: RibEntry, distance: u8) -> RibEntry {
+        e.distance = distance;
+        e
+    }
+
+    /// The connected route wins wherever it is stored. After a link flap
+    /// it comes back behind the route that covered its subnet while the
+    /// link was down: a static route through a router on another link,
+    /// or the IGP route through it.
+    #[test]
+    fn connected_wins_behind_the_route_of_the_outage() {
+        let router: Ipv6Addr = "2001:db8:2::1".parse().unwrap();
+        for outage in [
+            with_distance(protocol_v6_unresolved(RibType::Static, router), 1),
+            with_distance(protocol_v6(RibType::Ospf, router, 9), 110),
+        ] {
+            let mut table = PrefixMap::<Ipv6Net, RibEntries>::new();
+            table.insert("2001:db8:2::/64".parse().unwrap(), vec![connected_v6(9)]);
+            table.insert(
+                "2001:db8:1::/64".parse().unwrap(),
+                vec![outage, connected_v6(7)],
+            );
+            let resolve = rib_resolve_v6(
+                &table,
+                "2001:db8:1::1".parse().unwrap(),
+                &ResolveOpt::default(),
+            );
+            assert!(matches!(resolve, Resolve::Onlink(7)));
+        }
+    }
+
+    /// Among protocol routes too, the one the RIB prefers: the lower
+    /// distance, then the lower metric, whatever the stored order.
+    #[test]
+    fn the_preferred_protocol_route_resolves() {
+        let router: Ipv6Addr = "fe80::1".parse().unwrap();
+        let mut table = PrefixMap::<Ipv6Net, RibEntries>::new();
+        table.insert(
+            "2001:db8:1::/64".parse().unwrap(),
+            vec![
+                with_distance(protocol_v6(RibType::Ospf, router, 9), 110),
+                with_distance(protocol_v6(RibType::Static, router, 7), 1),
+            ],
+        );
+        let resolve = rib_resolve_v6(
+            &table,
+            "2001:db8:1::1".parse().unwrap(),
+            &ResolveOpt::default(),
+        );
+        assert!(matches!(resolve, Resolve::Recursive(7)));
+
+        let mut far = with_distance(protocol_v6(RibType::Ospf, router, 9), 110);
+        far.metric = 20;
+        let near = with_distance(protocol_v6(RibType::Ospf, router, 7), 110);
+        table.insert("2001:db8:1::/64".parse().unwrap(), vec![far, near]);
+        let resolve = rib_resolve_v6(
+            &table,
+            "2001:db8:1::1".parse().unwrap(),
+            &ResolveOpt::default(),
+        );
+        assert!(matches!(resolve, Resolve::Recursive(7)));
+    }
+
+    /// A preferred route that does not resolve still gives way to the
+    /// next one, as before.
+    #[test]
+    fn a_preferred_route_that_does_not_resolve_gives_way() {
+        let mut table = PrefixMap::<Ipv6Net, RibEntries>::new();
+        table.insert(
+            "2001:db8:1::/64".parse().unwrap(),
+            vec![
+                with_distance(
+                    protocol_v6(RibType::Ospf, "fe80::1".parse().unwrap(), 9),
+                    110,
+                ),
+                with_distance(
+                    protocol_v6_unresolved(RibType::Static, "2001:db8:99::1".parse().unwrap()),
+                    1,
+                ),
+            ],
+        );
+        let resolve = rib_resolve_v6(
+            &table,
+            "2001:db8:1::1".parse().unwrap(),
+            &ResolveOpt::default(),
+        );
+        assert!(matches!(resolve, Resolve::Recursive(9)));
+    }
+
     #[test]
     fn bgp_routes_are_skipped() {
         // BGP next-hops should resolve over the underlay, not over BGP itself.
@@ -392,6 +529,26 @@ mod tests {
             &ResolveOpt::default(),
         );
         assert!(matches!(resolve, Resolve::Onlink(9)));
+    }
+
+    /// Both resolve to link 9, but only the router is a neighbor there.
+    #[test]
+    fn a_gateway_behind_a_router_is_not_on_the_routers_link() {
+        let mut table = PrefixMap::<Ipv6Net, RibEntries>::new();
+        let router: Ipv6Addr = "2001:db8:2::1".parse().unwrap();
+        table.insert("2001:db8:2::/64".parse().unwrap(), vec![connected_v6(9)]);
+        for route in [
+            protocol_v6_unresolved(RibType::Static, router),
+            protocol_v6(RibType::Ospf, router, 9),
+        ] {
+            table.insert("2001:db8:1::/64".parse().unwrap(), vec![route]);
+            let gateway = "2001:db8:1::1".parse().unwrap();
+            let resolve = rib_resolve_v6(&table, gateway, &ResolveOpt::default());
+            assert_eq!(resolve.is_valid(), 9);
+            assert!(!rib_on_link_v6(&table, gateway, 9));
+        }
+        assert!(rib_on_link_v6(&table, router, 9));
+        assert!(!rib_on_link_v6(&table, router, 7));
     }
 
     #[test]

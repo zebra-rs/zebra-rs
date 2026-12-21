@@ -1,0 +1,35 @@
+interface:
+- if-name: i1
+  ipv4:
+    address: 192.168.0.1/24
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    timer:
+      adv-interval:
+        ibgp: 1
+        ebgp: 1
+    # The NOTIFICATION z2 answers with is logged decoded on receipt.
+    tracing:
+      packet:
+        notification: null
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+      # Debug knob: attach an MP_REACH_NLRI (type 14, flags 0x80 =
+      # Optional) for VPNv4 (AFI 1, SAFI 128) whose next-hop is 4 octets
+      # long, a length no VPNv4 next-hop has: the attribute does not
+      # parse, and the UPDATE must be answered with a NOTIFICATION.
+      attach-unknown-attribute: "14:128:00018004c000020100"
+      timers:
+        connect-retry-time: 3
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.0.0.1/32
