@@ -1,0 +1,25 @@
+# z1: the leaf. eBGP to z2 over e1; e2 goes to z3, the router a static
+# route sends e1's subnet through while e1 is down.
+interface:
+- if-name: e1
+  ipv4:
+    address: 10.1.1.2/30
+- if-name: e2
+  ipv4:
+    address: 10.1.2.2/30
+router:
+  bgp:
+    global:
+      as: 65011
+      router-id: 10.0.0.11
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.1.1.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true

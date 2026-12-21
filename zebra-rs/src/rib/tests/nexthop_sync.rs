@@ -346,3 +346,61 @@ async fn a_gateway_with_no_usable_connected_route_on_the_link_is_left_alone() {
         assert_eq!(sent_on(&rib, gid), Some(9));
     }
 }
+
+/// The reproducer of #2896 while its static route is still there: eth1
+/// (link 7) went down, a static route sent its subnet through a router
+/// on eth2 (link 9), and eth1 came back. The connected route is now
+/// stored behind the static one: [Static, Connected 7]. The RIB installs
+/// the connected route, and the gateway goes back to eth1 with it, not
+/// once the static route is gone.
+#[tokio::test]
+async fn a_gateway_goes_back_to_its_link_while_the_outage_route_is_there() {
+    let mut rib = rib_without_nhid();
+    let mut outage = static_via("10.1.2.1");
+    outage.distance = 1;
+    outage.selected = false;
+    rib.table.insert(
+        "10.1.1.0/30".parse().unwrap(),
+        vec![outage, connected_on(7)],
+    );
+    rib.table
+        .insert("10.1.2.0/30".parse().unwrap(), vec![connected_on(9)]);
+    let gid = group_sent_on(&mut rib, "10.1.1.1", 9);
+
+    ipv4_nexthop_sync(
+        &mut rib.nmap,
+        &rib.table,
+        &rib.vrf_tables,
+        &rib.links,
+        &rib.fib_handle,
+    )
+    .await;
+
+    assert_eq!(sent_on(&rib, gid), Some(7));
+}
+
+#[tokio::test]
+async fn a_v6_gateway_goes_back_to_its_link_while_the_outage_route_is_there() {
+    let mut rib = rib_without_nhid();
+    let mut outage = static_via("2001:db8:2::1");
+    outage.distance = 1;
+    outage.selected = false;
+    rib.table_v6.insert(
+        "2001:db8:1::/64".parse().unwrap(),
+        vec![outage, connected_on(7)],
+    );
+    rib.table_v6
+        .insert("2001:db8:2::/64".parse().unwrap(), vec![connected_on(9)]);
+    let gid = group_sent_on(&mut rib, "2001:db8:1::1", 9);
+
+    ipv6_nexthop_sync(
+        &mut rib.nmap,
+        &rib.table_v6,
+        &rib.vrf_tables,
+        &rib.links,
+        &rib.fib_handle,
+    )
+    .await;
+
+    assert_eq!(sent_on(&rib, gid), Some(7));
+}
