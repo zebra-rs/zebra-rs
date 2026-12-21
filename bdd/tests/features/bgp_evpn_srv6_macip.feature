@@ -61,19 +61,19 @@ Feature: EVPN Type-2 / Type-3 over SRv6 — End.DT2U and End.DT2M signalling
     Given the test topology exists
     # Our own IMET advertises the SID we will decapsulate BUM on ...
     Then show command "show bgp evpn" in namespace "z1" should eventually contain "Local SID: fcbb:bbbb:1:"
-    And show command "show bgp evpn" in namespace "z1" should contain "(End.DT2M)"
+    And show command "show bgp evpn" in namespace "z1" should contain "(End.DT2M"
     # ... and the peer sees it as the remote end of the flood path.
     And show command "show bgp evpn" in namespace "z2" should eventually contain "Remote SID: fcbb:bbbb:1:"
-    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2M)"
+    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2M"
 
   Scenario: A local MAC originates a Type-2 carrying a per-VNI End.DT2U SID
     Given the test topology exists
     When I execute "bridge fdb add aa:bb:cc:dd:ee:01 dev host0 master static" in namespace "z1"
     Then show command "show bgp evpn" in namespace "z1" should eventually contain "aa:bb:cc:dd:ee:01"
-    And show command "show bgp evpn" in namespace "z1" should eventually contain "(End.DT2U)"
+    And show command "show bgp evpn" in namespace "z1" should eventually contain "(End.DT2U"
     # z2 receives the MAC route with z1's End.DT2U as the unicast target.
     And show command "show bgp evpn" in namespace "z2" should eventually contain "aa:bb:cc:dd:ee:01"
-    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2U)"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2U"
 
   Scenario: The importing PE binds the remote End.DT2U SID to the MAC
     Given the test topology exists
@@ -89,11 +89,11 @@ Feature: EVPN Type-2 / Type-3 over SRv6 — End.DT2U and End.DT2M signalling
     # srv6 -> vxlan: the SRv6 L2 Service TLVs must disappear from the
     # re-originated routes without the session bouncing.
     When I apply command "set router bgp afi-safi evpn encapsulation vxlan" in namespace "z1"
-    Then show command "show bgp evpn" in namespace "z2" should eventually not contain "(End.DT2U)"
+    Then show command "show bgp evpn" in namespace "z2" should eventually not contain "(End.DT2U"
     And BGP session in "z2" to "2001:db8:12::1" should be "Established"
     # vxlan -> srv6: the SIDs come back, from the same locator as before.
     When I apply command "set router bgp afi-safi evpn encapsulation srv6" in namespace "z1"
-    Then show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2U)"
+    Then show command "show bgp evpn" in namespace "z2" should eventually contain "(End.DT2U"
     And show command "show bgp evpn" in namespace "z2" should contain "Remote SID: fcbb:bbbb:1:"
     And show command "show l2 mac table" in namespace "z2" should eventually contain "srv6"
 
@@ -118,7 +118,7 @@ Feature: EVPN Type-2 / Type-3 over SRv6 — End.DT2U and End.DT2M signalling
     Then show command "show bgp evpn" in namespace "z2" should eventually contain "ESI: 00:11:22:33:44:55:66:77:88:99"
     # A refresh, not a re-learn: the MAC and its End.DT2U SID are unchanged.
     And show command "show bgp evpn" in namespace "z2" should contain "aa:bb:cc:dd:ee:01"
-    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2U)"
+    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2U"
 
   Scenario: Deleting the segment returns the MAC to single-homed
     Given the test topology exists
@@ -133,7 +133,7 @@ Feature: EVPN Type-2 / Type-3 over SRv6 — End.DT2U and End.DT2M signalling
     Then show command "show bgp evpn" in namespace "z2" should eventually not contain "aa:bb:cc:dd:ee:01"
     And show command "show l2 mac table" in namespace "z2" should eventually not contain "aa:bb:cc:dd:ee:01"
     # The Type-3 IMET is independent of any MAC and must survive.
-    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2M)"
+    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2M"
 
   Scenario: Teardown topology
     Given the test topology exists

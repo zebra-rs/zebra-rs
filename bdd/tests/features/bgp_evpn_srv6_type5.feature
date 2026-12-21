@@ -80,7 +80,7 @@ Feature: EVPN Type-5 (IP Prefix) over SRv6 — End.DT46 dataplane forwarding
     # routes forwardable at all — a Type-5 without it has no encapsulation
     # target. z2's view of z1's routes names z1's locator, and vice versa.
     Then show command "show bgp evpn" in namespace "z2" should eventually contain "Remote SID: fcbb:bbbb:1:"
-    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT46)"
+    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT46"
     And show command "show bgp evpn" in namespace "z1" should eventually contain "Remote SID: fcbb:bbbb:2:"
     # Our own originated Type-5 carries our own SID, labelled Local.
     And show command "show bgp evpn" in namespace "z1" should contain "Local SID: fcbb:bbbb:1:"

@@ -2164,6 +2164,19 @@ fn local_imet(bgp: &Bgp) -> BgpAttr {
     (*bgp.local_rib.evpn[&rd].selected[&prefix].attr).clone()
 }
 
+/// The End.DT2M SID a receiver reads from our IMET, as (SID, AL): whole,
+/// put back together from the PMSI label when it is transposed.
+fn local_imet_dt2m(bgp: &Bgp) -> Option<(std::net::Ipv6Addr, u8)> {
+    let rd = rd_from_router_id_vni(RID, 100).unwrap();
+    let prefix = EvpnPrefix::InclusiveMulticast {
+        eth_tag: 0,
+        orig: IpAddr::V4(RID),
+    };
+    let rib = &bgp.local_rib.evpn[&rd].selected[&prefix];
+    evpn_srv6_sid_info(rib, bgp_packet::SRV6_BEHAVIOR_END_DT2M)
+        .map(|(sid, st)| (sid, st.map_or(0, |st| st.argument_len)))
+}
+
 /// The V1+ scheme (plan §8.5): a VNI whose ACs here are all leaves has its
 /// IMET coloured with the Leaf flag. A root AC in it, or none of the ACs a
 /// leaf, leaves it uncoloured; the VXLAN device is no AC. Not under MPLS.
@@ -2690,8 +2703,11 @@ fn etree_srv6_messages(
 
 /// The End.DT2M SID structure on an attribute, as (SID, AL).
 fn dt2m_of(attr: &BgpAttr) -> Option<(std::net::Ipv6Addr, u8)> {
-    evpn_srv6_sid_info(attr, bgp_packet::SRV6_BEHAVIOR_END_DT2M)
-        .map(|(sid, st)| (sid, st.map_or(0, |st| st.argument_len)))
+    l2_sid_info(
+        attr.prefix_sid.as_ref()?,
+        bgp_packet::SRV6_BEHAVIOR_END_DT2M,
+    )
+    .map(|(sid, st)| (sid, st.map_or(0, |st| st.argument_len)))
 }
 
 #[test]
@@ -2722,7 +2738,7 @@ async fn an_srv6_leaf_ac_gets_a_leaf_argument() {
     assert!(msgs.contains(&"arg 1".to_string()), "{msgs:?}");
     let dt2m = bgp.evpn_dt2m_sids[&100].0;
     assert!(msgs.contains(&format!("dt2m {dt2m} al 16")), "{msgs:?}");
-    assert_eq!(dt2m_of(&local_imet(&bgp)), Some((dt2m, 16)));
+    assert_eq!(local_imet_dt2m(&bgp), Some((dt2m, 16)));
 
     let ad = local_leaf_ad(&bgp).expect("the leaf-label route");
     let ecom = ad.ecom.as_ref().unwrap();
@@ -2741,7 +2757,7 @@ async fn an_srv6_leaf_ac_gets_a_leaf_argument() {
     assert!(msgs.contains(&"arg 0".to_string()), "{msgs:?}");
     assert!(msgs.contains(&format!("sid del {dt2m}")), "{msgs:?}");
     assert!(msgs.contains(&format!("dt2m {dt2m} al 0")), "{msgs:?}");
-    assert_eq!(dt2m_of(&local_imet(&bgp)), Some((dt2m, 0)));
+    assert_eq!(local_imet_dt2m(&bgp), Some((dt2m, 0)));
     assert!(local_leaf_ad(&bgp).is_none(), "withdrawn");
 }
 

@@ -100,7 +100,7 @@ Feature: EVPN Type-2 multihoming signals over SRv6 — ESI on the MAC route
     Then show command "show bgp evpn" in namespace "z1" should eventually contain "ESI: 00:11:22:33:44:55:66:77:88:99"
     And show command "show bgp evpn" in namespace "z2" should eventually contain "aa:bb:cc:dd:ee:01"
     And show command "show bgp evpn" in namespace "z2" should eventually contain "ESI: 00:11:22:33:44:55:66:77:88:99"
-    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2U)"
+    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2U"
     # z2 now holds the complete RFC 7432 §8.4 aliasing input set: the MAC
     # under a non-zero ESI, plus a live per-ES A-D for that ESI from z1 —
     # and z2 is itself attached to the segment.
@@ -135,7 +135,7 @@ Feature: EVPN Type-2 multihoming signals over SRv6 — ESI on the MAC route
     And show command "show bgp evpn" in namespace "z2" should eventually not contain "ESI: 00:11:22:33:44:55:66:77:88:99"
     And show command "show bgp evpn ethernet-segment" in namespace "z2" should eventually contain "Member VTEPs (1)"
     And show command "show bgp evpn" in namespace "z2" should contain "aa:bb:cc:dd:ee:01"
-    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2U)"
+    And show command "show bgp evpn" in namespace "z2" should contain "(End.DT2U"
 
   Scenario: Teardown topology
     Given the test topology exists
