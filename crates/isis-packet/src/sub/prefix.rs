@@ -1377,12 +1377,21 @@ impl Srv6Locator {
     }
 }
 
+/// Parses one SRv6 Locator TLV entry. A Loc-Size outside 1-128 is a
+/// [`nom::Err::Failure`], which the TLV parse does not get past: RFC 9352
+/// §7.1 makes the whole TLV ignored for it, not only the entry.
 impl ParseBe<Srv6Locator> for Srv6Locator {
     fn parse_be(input: &[u8]) -> IResult<&[u8], Self> {
         let (input, metric) = be_u32(input)?;
         let (input, flags) = be_u8(input)?;
         let (input, algo) = be_u8(input)?;
         let (input, prefixlen) = be_u8(input)?;
+        if !(1..=128).contains(&prefixlen) {
+            return Err(nom::Err::Failure(nom::error::make_error(
+                input,
+                nom::error::ErrorKind::Verify,
+            )));
+        }
         let (input, locator) = ptakev6(input, prefixlen)?;
         let mut tlv = Self {
             metric,
@@ -1403,6 +1412,9 @@ pub struct IsisTlvSrv6 {
     pub locators: Vec<Srv6Locator>,
 }
 
+/// Parses the SRv6 Locator TLV. It fails when an entry has a Loc-Size
+/// outside 1-128, and [`IsisTlv::parse_tlv`] then keeps the TLV as an
+/// unknown one: ignored as a whole, as RFC 9352 §7.1 requires.
 impl ParseBe<IsisTlvSrv6> for IsisTlvSrv6 {
     fn parse_be(input: &[u8]) -> IResult<&[u8], Self> {
         let (input, flags) = be_u16(input)?;
@@ -1452,6 +1464,10 @@ impl TlvEmitter for IsisTlvSrv6 {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rfc9352_locator.rs"]
+mod rfc9352_locator_tests;
 
 #[cfg(test)]
 mod tests {
