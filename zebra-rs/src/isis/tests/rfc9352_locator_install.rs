@@ -257,3 +257,87 @@ fn rfc9352_7_1_locator_d_flag_is_the_up_down_bit() {
         vec![(net("2001:db8:1::/48"), 20, true)]
     );
 }
+
+fn node_end_sid(learned: &Learned) -> Option<std::net::Ipv6Addr> {
+    learned.srv6_end_map.get(&peer()).map(|e| e.sid)
+}
+
+fn algo_end_sid(learned: &Learned, algo: u8) -> Option<std::net::Ipv6Addr> {
+    learned
+        .peer_algo_srv6
+        .get(&peer())
+        .and_then(|m| m.get(&algo))
+        .and_then(|l| l.end.as_ref())
+        .map(|e| e.sid)
+}
+
+/// RFC 9352 §7.2: "SRv6 End SIDs that are not allocated from the
+/// associated locator MUST be ignored."
+#[test]
+fn rfc9352_7_2_end_sid_outside_locator_is_ignored() {
+    let learned = learn(vec![srv6(
+        0,
+        vec![locator(
+            Algo::Spf,
+            10,
+            "2001:db8:1::/48",
+            vec![end_sid("2001:db8:99::")],
+        )],
+    )]);
+    assert_eq!(node_end_sid(&learned), None);
+}
+
+/// RFC 9352 §7.2: an End SID outside the locator is skipped, and one
+/// inside it under the same locator is the node End SID.
+#[test]
+fn rfc9352_7_2_end_sid_inside_locator_wins_over_one_outside() {
+    let learned = learn(vec![srv6(
+        0,
+        vec![locator(
+            Algo::Spf,
+            10,
+            "2001:db8:1::/48",
+            vec![end_sid("2001:db8:99::"), end_sid("2001:db8:1::")],
+        )],
+    )]);
+    assert_eq!(
+        node_end_sid(&learned),
+        Some("2001:db8:1::".parse().unwrap())
+    );
+}
+
+/// RFC 9352 §7.2: an End SID must come from its own locator, not from
+/// another locator the node advertises.
+#[test]
+fn rfc9352_7_2_end_sid_from_another_locator_is_ignored() {
+    let learned = learn(vec![srv6(
+        0,
+        vec![
+            locator(
+                Algo::Spf,
+                10,
+                "2001:db8:1::/48",
+                vec![end_sid("2001:db8:2::")],
+            ),
+            locator(Algo::Spf, 10, "2001:db8:2::/48", Vec::new()),
+        ],
+    )]);
+    assert_eq!(node_end_sid(&learned), None);
+}
+
+/// RFC 9352 §7.2: a Flex-Algo locator whose End SID lies outside it is
+/// still a locator to route to (§5), with no node End SID.
+#[test]
+fn rfc9352_7_2_flex_algo_end_sid_outside_locator_is_ignored() {
+    let learned = learn(vec![srv6(
+        0,
+        vec![locator(
+            Algo::FlexAlgo(128),
+            10,
+            "2001:db8:128::/48",
+            vec![end_sid("2001:db8:99::")],
+        )],
+    )]);
+    assert_eq!(algo_locators(&learned, 128), vec![net("2001:db8:128::/48")]);
+    assert_eq!(algo_end_sid(&learned, 128), None);
+}

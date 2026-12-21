@@ -307,6 +307,35 @@ fn add_locator_reach(
     }
 }
 
+/// The node End SID of one SRv6 Locator TLV entry: the first End SID
+/// sub-TLV whose SID lies inside `locator.locator`, with its behavior and
+/// SID Structure (the TI-LFA / NEXT-C-SID encoder needs both). An End SID
+/// outside the locator is skipped, as RFC 9352 §7.2 requires: "SRv6 End
+/// SIDs that are not allocated from the associated locator MUST be
+/// ignored."
+fn locator_end_sid(locator: &Srv6Locator) -> Option<super::srv6::Srv6EndSidInfo> {
+    locator.subs.iter().find_map(|sub| {
+        let prefix::IsisSubTlv::Srv6EndSid(es) = sub else {
+            return None;
+        };
+        if !locator.locator.contains(&es.sid) {
+            return None;
+        }
+        let structure = es.sub2s.iter().find_map(|s2| {
+            if let isis_packet::IsisSub2Tlv::SidStructure(st) = s2 {
+                Some(st.clone())
+            } else {
+                None
+            }
+        });
+        Some(super::srv6::Srv6EndSidInfo {
+            sid: es.sid,
+            behavior: es.behavior,
+            structure,
+        })
+    })
+}
+
 /// References to every per-sys-id map that depends on TLV content
 /// inside a peer's LSP. Bundled here so `rebuild_sys_state` can be
 /// called from both the receive path (`LinkTop`) and the hold-expire
@@ -559,27 +588,7 @@ pub(super) fn rebuild_sys_state(
                 }
                 IsisTlv::Srv6(t) => {
                     for locator in &t.locators {
-                        // First End SID sub-TLV under this sub-locator,
-                        // keeping behavior + SID structure (the TI-LFA /
-                        // NEXT-C-SID encoder needs them to decide carrier
-                        // membership).
-                        let end = locator.subs.iter().find_map(|sub| {
-                            let prefix::IsisSubTlv::Srv6EndSid(es) = sub else {
-                                return None;
-                            };
-                            let structure = es.sub2s.iter().find_map(|s2| {
-                                if let isis_packet::IsisSub2Tlv::SidStructure(st) = s2 {
-                                    Some(st.clone())
-                                } else {
-                                    None
-                                }
-                            });
-                            Some(super::srv6::Srv6EndSidInfo {
-                                sid: es.sid,
-                                behavior: es.behavior,
-                                structure,
-                            })
-                        });
+                        let end = locator_end_sid(locator);
                         match locator.algo {
                             // Base (algo-0) Node SID — first wins, matching
                             // the historical single-locator behavior.
