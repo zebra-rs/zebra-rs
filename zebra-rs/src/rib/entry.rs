@@ -112,6 +112,17 @@ impl RibEntry {
         self.selected
     }
 
+    /// The order the RIB prefers routes at one prefix in: distance, then
+    /// metric, then protocol. Selection takes the least
+    /// (`route::rib_next`), and nexthop resolution tries them in it, so
+    /// that a gateway resolves through the route the RIB installed.
+    pub fn preference(&self, other: &Self) -> Ordering {
+        self.distance
+            .cmp(&other.distance)
+            .then(self.metric.cmp(&other.metric))
+            .then(self.rtype.u8().cmp(&other.rtype.u8()))
+    }
+
     pub fn set_selected(&mut self, selected: bool) {
         self.selected = selected;
     }

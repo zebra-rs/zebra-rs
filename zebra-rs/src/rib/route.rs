@@ -3170,12 +3170,7 @@ fn rib_next(ribs: &RibEntries) -> Option<usize> {
     ribs.iter()
         .enumerate()
         .filter(|(_, e)| e.is_valid())
-        .min_by(|(_, a), (_, b)| {
-            a.distance
-                .cmp(&b.distance)
-                .then(a.metric.cmp(&b.metric))
-                .then(a.rtype.u8().cmp(&b.rtype.u8()))
-        })
+        .min_by(|(_, a), (_, b)| a.preference(b))
         .map(|(i, _)| i)
 }
 

@@ -417,9 +417,7 @@ fn nht_order(
 ) -> std::cmp::Ordering {
     matches!(a.rtype, RibType::Kernel | RibType::Dhcp)
         .cmp(&matches!(b.rtype, RibType::Kernel | RibType::Dhcp))
-        .then(a.distance.cmp(&b.distance))
-        .then(a.metric.cmp(&b.metric))
-        .then(a.rtype.u8().cmp(&b.rtype.u8()))
+        .then(a.preference(b))
 }
 
 /// The non-BGP route NHT would resolve a nexthop through at a prefix: the
