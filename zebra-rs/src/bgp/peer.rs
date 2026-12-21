@@ -4427,23 +4427,19 @@ fn build_open_packet(peer: &mut Peer) -> BytesMut {
     if peer.config.extended_message {
         bgp_cap.extended = Some(CapExtended::default());
     }
-    // Auto-advertise RFC 8950 Extended Next Hop Encoding for IPv4
-    // unicast over IPv6 next-hop on interface-keyed (unnumbered)
-    // peers. Without this the peer can't carry IPv4 routes over a
-    // session that has no IPv4 source address. Other AFIs / SAFIs
-    // can be added once the operator has a knob, but the
-    // single-tuple case covers every interface-neighbor deployment.
-    // Skipped when IPv4 unicast itself is disabled on the peer (e.g.
-    // via the neighbor-group's `afi-safi ipv4 enabled false`) — ENHE
-    // qualifies an MP family we would not be advertising.
+    // Advertise RFC 8950 receive support only for enabled MP families.
+    // Unnumbered IPv4 unicast and VPNv4 can share one capability.
+    let mut next_hops = Vec::new();
     if matches!(peer.origin, PeerOrigin::Interface { .. })
         && peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::Unicast))
     {
-        bgp_cap.extended_nexthop = Some(CapExtendedNextHop::new(vec![ExtendedNextHopValue::new(
-            Afi::Ip,
-            Safi::Unicast,
-            Afi::Ip6,
-        )]));
+        next_hops.push(ExtendedNextHopValue::new(Afi::Ip, Safi::Unicast, Afi::Ip6));
+    }
+    if peer.address.is_ipv6() && peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::MplsVpn)) {
+        next_hops.push(ExtendedNextHopValue::new(Afi::Ip, Safi::MplsVpn, Afi::Ip6));
+    }
+    if !next_hops.is_empty() {
+        bgp_cap.extended_nexthop = Some(CapExtendedNextHop::new(next_hops));
     }
     if let Some(name) = &peer.local_hostname {
         // FQDN capability (draft-walton, code 73). Domain name is left
@@ -5334,6 +5330,10 @@ pub(super) fn test_peer(passive: bool) -> Peer {
     peer.first_start = false;
     peer
 }
+
+#[cfg(test)]
+#[path = "tests/vpnv4_enhe.rs"]
+mod vpnv4_enhe;
 
 #[cfg(test)]
 mod fsm_start_passive_tests {
