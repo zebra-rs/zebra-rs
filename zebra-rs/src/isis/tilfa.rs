@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use ipnet::Ipv6Net;
 use isis_packet::neigh;
 use isis_packet::srv6::EncapType;
-use isis_packet::{Algo, IsisNeighborId, IsisSysId, SidLabelValue};
+use isis_packet::{Algo, IsisNeighborId, IsisSysId, IsisTlv, SidLabelValue};
 
 use crate::rib;
 use crate::spf;
@@ -271,6 +272,15 @@ fn endx_structure(sub2s: &[isis_packet::IsisSub2Tlv]) -> Option<isis_packet::Isi
 /// hasn't originated a per-algo End.X (older peer). The advertiser now
 /// emits one End.X per algo, so this must filter by algo rather than
 /// taking the first.
+///
+/// An End.X SID is a candidate only when it lies inside a locator that
+/// `from_sys` advertises for the End.X SID's algorithm in an SRv6 Locator
+/// TLV of the topology the End.X is read from (MTID 0, as only the IS
+/// Reach entries of the base topology are read). RFC 9352 §8: "All SIDs
+/// advertised in SRv6 End.X SID and SRv6 LAN End.X SID sub-TLVs MUST be
+/// a subnet of a Locator with matching topology and algorithm that are
+/// advertised by the same node in an SRv6 Locator TLV. SIDs that do not
+/// meet this requirement MUST be ignored."
 fn srv6_endx_sid_for_link(
     top: &IsisTop,
     level: Level,
@@ -287,6 +297,7 @@ fn srv6_endx_sid_for_link(
         IsisNeighborId::from_sys_id(&to_sys, 0)
     };
     let to_sys = top.lsp_map.get(&level).resolve(to_vertex).copied();
+    let locators = srv6_base_locators(top, level, &from_sys);
 
     // Preferred (algo-N) and fallback (algo-0) matches, collected over
     // the whole walk so the order of End.X sub-TLVs doesn't matter.
@@ -332,6 +343,12 @@ fn srv6_endx_sid_for_link(
                     }
                     _ => continue,
                 };
+                if !locators
+                    .iter()
+                    .any(|(a, l)| *a == algo && l.contains(&info.sid))
+                {
+                    continue;
+                }
                 if Some(algo) == want && algo_n.is_none() {
                     algo_n = Some(info);
                 } else if algo == Algo::Spf && algo_0.is_none() {
@@ -341,6 +358,28 @@ fn srv6_endx_sid_for_link(
         }
     }
     algo_n.or(algo_0)
+}
+
+/// Every locator `sys` advertises at `level` in its SRv6 Locator TLVs of
+/// MTID 0, with the algorithm of each, from every non-pseudonode fragment
+/// that has lifetime left.
+fn srv6_base_locators(top: &IsisTop, level: Level, sys: &IsisSysId) -> Vec<(Algo, Ipv6Net)> {
+    let mut locators = Vec::new();
+    for (lsp_id, lsa) in top.lsdb.get(&level).live() {
+        if lsp_id.sys_id() != *sys || lsp_id.is_pseudo() {
+            continue;
+        }
+        for tlv in &lsa.lsp.tlvs {
+            let IsisTlv::Srv6(t) = tlv else {
+                continue;
+            };
+            if t.flags.mtid() != 0 {
+                continue;
+            }
+            locators.extend(t.locators.iter().map(|l| (l.algo, l.locator)));
+        }
+    }
+    locators
 }
 
 /// Resolve a peer-advertised SID to an absolute MPLS label, using
@@ -873,7 +912,8 @@ mod carrier_tests {
 mod link_sid_tests {
     use isis_packet::neigh::{AdjSidFlags, IsisSubAdjSid, IsisSubSrv6EndXSid};
     use isis_packet::{
-        Behavior, IsisLsp, IsisLspId, IsisTlv, IsisTlvExtIsReach, IsisTlvExtIsReachEntry,
+        Behavior, IsisLsp, IsisLspId, IsisTlvExtIsReach, IsisTlvExtIsReachEntry, IsisTlvSrv6,
+        Srv6Locator,
     };
 
     use super::*;
@@ -915,9 +955,21 @@ mod link_sid_tests {
         let lsp = IsisLsp {
             lsp_id: key,
             hold_time: 1200,
-            tlvs: vec![IsisTlv::ExtIsReach(IsisTlvExtIsReach {
-                entries: vec![link],
-            })],
+            tlvs: vec![
+                IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+                    entries: vec![link],
+                }),
+                IsisTlv::Srv6(IsisTlvSrv6 {
+                    flags: Default::default(),
+                    locators: vec![Srv6Locator {
+                        metric: 0,
+                        flags: 0,
+                        algo: Algo::Spf,
+                        locator: "2001:db8:9::/48".parse().unwrap(),
+                        subs: vec![],
+                    }],
+                }),
+            ],
             ..Default::default()
         };
         let mut isis = fresh_isis();
@@ -940,3 +992,7 @@ mod link_sid_tests {
         assert_eq!(sids(&mut isis), (None, None));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rfc9352_endx_in_locator.rs"]
+mod rfc9352_endx_in_locator_tests;
