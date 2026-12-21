@@ -234,7 +234,7 @@ fn node_sid_info(
             .get(&level)
             .get(sys_id)
             .and_then(|m| m.get(&n))
-            .map(|loc| loc.end.clone()),
+            .and_then(|loc| loc.end.clone()),
     }
 }
 

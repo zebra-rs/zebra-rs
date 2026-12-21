@@ -272,6 +272,41 @@ pub struct LspCapView<'a> {
     pub fads: Vec<&'a IsisSubFlexAlgoDef>,
 }
 
+/// D-flag of an SRv6 Locator TLV entry: the up/down bit of RFC 5305
+/// §4.1 (RFC 9352 §7.1).
+const SRV6_LOCATOR_D_FLAG: u8 = 0x80;
+
+/// Adds the algorithm-0 locators of a peer's SRv6 Locator TLVs, each
+/// paired with its TLV's MTID, to the peer's IPv6 prefixes of that
+/// topology: `v6` (TLV 236, MTID 0) or `mt2_v6` (TLV 237, MTID 2), with
+/// the locator's metric and up/down bit (RFC 9352 §5, §7.1). A prefix a
+/// Prefix Reachability entry already carries keeps that entry, and a
+/// locator of any other MTID is left out.
+fn add_locator_reach(
+    locators: Vec<(u16, &Srv6Locator)>,
+    v6: &mut Vec<IsisTlvIpv6ReachEntry>,
+    mt2_v6: &mut Vec<IsisTlvIpv6ReachEntry>,
+) {
+    for (mtid, locator) in locators {
+        let entries = match mtid {
+            0 => &mut *v6,
+            2 => &mut *mt2_v6,
+            _ => continue,
+        };
+        let prefix = locator.locator.trunc();
+        if entries.iter().any(|e| e.prefix.trunc() == prefix) {
+            continue;
+        }
+        entries.push(IsisTlvIpv6ReachEntry {
+            metric: locator.metric,
+            flags: prefix::Ipv6ControlInfo::new()
+                .with_dist_up(locator.flags & SRV6_LOCATOR_D_FLAG != 0),
+            prefix,
+            subs: Vec::new(),
+        });
+    }
+}
+
 /// References to every per-sys-id map that depends on TLV content
 /// inside a peer's LSP. Bundled here so `rebuild_sys_state` can be
 /// called from both the receive path (`LinkTop`) and the hold-expire
@@ -513,6 +548,7 @@ pub(super) fn rebuild_sys_state(
     let mut mt2_v6_entries: Vec<IsisTlvIpv6ReachEntry> = Vec::new();
     let mut end_sid: Option<super::srv6::Srv6EndSidInfo> = None;
     let mut algo_srv6: BTreeMap<u8, super::srv6::Srv6AlgoLoc> = BTreeMap::new();
+    let mut algo0_locators: Vec<(u16, &Srv6Locator)> = Vec::new();
 
     for f in &frags {
         for tlv in &f.tlvs {
@@ -527,7 +563,7 @@ pub(super) fn rebuild_sys_state(
                         // keeping behavior + SID structure (the TI-LFA /
                         // NEXT-C-SID encoder needs them to decide carrier
                         // membership).
-                        let Some(end) = locator.subs.iter().find_map(|sub| {
+                        let end = locator.subs.iter().find_map(|sub| {
                             let prefix::IsisSubTlv::Srv6EndSid(es) = sub else {
                                 return None;
                             };
@@ -543,27 +579,18 @@ pub(super) fn rebuild_sys_state(
                                 behavior: es.behavior,
                                 structure,
                             })
-                        }) else {
-                            continue;
-                        };
+                        });
                         match locator.algo {
                             // Base (algo-0) Node SID — first wins, matching
                             // the historical single-locator behavior.
                             Algo::Spf => {
                                 if end_sid.is_none() {
-                                    end_sid = Some(end);
+                                    end_sid = end;
                                 }
+                                algo0_locators.push((t.flags.mtid(), locator));
                             }
-                            // Per-Flexible-Algorithm locator (RFC 9352
-                            // §7.1, Algorithm = N). Last fragment wins.
                             Algo::FlexAlgo(n) => {
-                                algo_srv6.insert(
-                                    n,
-                                    super::srv6::Srv6AlgoLoc {
-                                        locator: locator.locator,
-                                        end,
-                                    },
-                                );
+                                algo_srv6.entry(n).or_default().learn(locator.locator, end);
                             }
                             _ => {}
                         }
@@ -573,6 +600,8 @@ pub(super) fn rebuild_sys_state(
             }
         }
     }
+
+    add_locator_reach(algo0_locators, &mut v6_entries, &mut mt2_v6_entries);
 
     if v4_entries.is_empty() {
         s.reach_v4.remove(sys_id);
@@ -1686,8 +1715,8 @@ mod tests {
             .expect("peer_algo_srv6 must populate");
         assert_eq!(locs.len(), 1, "only the flex-algo locator is cached");
         let l = locs.get(&128).expect("algo 128 locator");
-        assert_eq!(l.locator, algo_loc);
-        assert_eq!(l.end.sid, algo_end);
+        assert_eq!(l.locators, vec![algo_loc]);
+        assert_eq!(l.end.as_ref().map(|e| e.sid), Some(algo_end));
 
         lsdb.map.remove(&IsisLspId::new(peer, 0, 0));
         rebuild_sys_state(
@@ -2556,3 +2585,7 @@ mod lsp_expiry_tests {
         assert_eq!(kept.tlvs, lsa.lsp.tlvs);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rfc9352_locator_install.rs"]
+mod rfc9352_locator_install_tests;

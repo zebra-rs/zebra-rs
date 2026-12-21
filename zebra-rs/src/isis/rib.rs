@@ -2650,14 +2650,12 @@ fn build_rib6_from_flex_algo(
         let Some(sys_id) = top.lsp_map.get(&level).resolve(*node).copied() else {
             continue;
         };
-        // The per-algo SRv6 locator this origin advertised. Absent → the
-        // node doesn't participate in algo-N SRv6; skip it.
-        let Some(locator) = top
+        let Some(locators) = top
             .peer_algo_srv6
             .get(&level)
             .get(&sys_id)
             .and_then(|m| m.get(&algo))
-            .map(|l| l.locator)
+            .map(|l| l.locators.clone())
         else {
             continue;
         };
@@ -2727,7 +2725,9 @@ fn build_rib6_from_flex_algo(
             nhop.backup = Some(backup);
         }
 
-        rib.insert(locator.trunc(), route);
+        for locator in &locators {
+            rib.insert(locator.trunc(), route.clone());
+        }
     }
 
     rib
@@ -2764,7 +2764,8 @@ fn build_flex_algo_srv6_export(
             .get(&level)
             .get(&sys_id)
             .and_then(|m| m.get(&algo))
-            .map(|l| l.end.sid)
+            .and_then(|l| l.end.as_ref())
+            .map(|e| e.sid)
         else {
             continue;
         };

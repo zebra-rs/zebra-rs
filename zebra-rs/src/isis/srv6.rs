@@ -121,15 +121,30 @@ pub struct Srv6EndSidInfo {
     pub structure: Option<isis_packet::IsisSub2SidStructure>,
 }
 
-/// A peer's per-Flexible-Algorithm SRv6 locator as learned from its
-/// SRv6 Locator TLV (RFC 9352 §7.1) with Algorithm in 128..=255: the
-/// locator prefix (the destination the per-algo IPv6 RIB routes to over
-/// the algo-N constrained topology) plus the node End SID under it (for
-/// colour / SR-policy headend encapsulation).
-#[derive(Debug, Clone, PartialEq)]
+/// A peer's per-Flexible-Algorithm SRv6 locators as learned from its
+/// SRv6 Locator TLVs (RFC 9352 §7.1) with Algorithm in 128..=255: every
+/// locator prefix of the algorithm (each a destination the per-algo IPv6
+/// RIB routes to over the algo-N constrained topology, RFC 9352 §5), plus
+/// the first node End SID advertised under them (for colour / SR-policy
+/// headend encapsulation), if any.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Srv6AlgoLoc {
-    pub locator: Ipv6Net,
-    pub end: Srv6EndSidInfo,
+    pub locators: Vec<Ipv6Net>,
+    pub end: Option<Srv6EndSidInfo>,
+}
+
+impl Srv6AlgoLoc {
+    /// Records one more SRv6 Locator TLV entry of the algorithm: `locator`
+    /// joins `locators` unless already there, and `end` becomes the node
+    /// End SID unless an earlier entry gave one.
+    pub fn learn(&mut self, locator: Ipv6Net, end: Option<Srv6EndSidInfo>) {
+        if !self.locators.contains(&locator) {
+            self.locators.push(locator);
+        }
+        if self.end.is_none() {
+            self.end = end;
+        }
+    }
 }
 
 #[cfg(test)]
