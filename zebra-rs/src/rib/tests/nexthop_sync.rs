@@ -258,3 +258,91 @@ async fn a_gateway_installed_with_its_route_is_not_sent_again() {
     assert_eq!(g.ifindex_sent, Some(7));
     assert!(!g.needs_send(7, || true));
 }
+
+/// An IGP route for the attached subnet, on link `ifindex`: what OSPF
+/// rewrites its entry to once the link is back, `0.0.0.0` on the link.
+fn igp_on(unspecified: &str, ifindex: u32) -> RibEntry {
+    let mut e = RibEntry::new(RibType::Ospf);
+    let mut uni = NexthopUni::new(unspecified.parse().unwrap(), 10, vec![]);
+    uni.ifindex_origin = Some(ifindex);
+    e.nexthop = Nexthop::Uni(uni);
+    e.valid = true;
+    e
+}
+
+/// After a flap the connected route is back behind the IGP route OSPF
+/// learned while the link was down, which it then rewrote onto the link:
+/// [Ospf on 7, Connected on 7]. The resolver takes the OSPF entry first
+/// and says `Recursive(7)`, but the gateway is a neighbor on link 7 and
+/// is sent there again.
+#[tokio::test]
+async fn a_gateway_whose_connected_route_is_behind_an_igp_route_is_sent_again() {
+    let mut rib = rib_without_nhid();
+    rib.table.insert(
+        "10.1.1.0/30".parse().unwrap(),
+        vec![igp_on("0.0.0.0", 7), connected_on(7)],
+    );
+    let gid = group_sent_on(&mut rib, "10.1.1.1", 9);
+
+    ipv4_nexthop_sync(
+        &mut rib.nmap,
+        &rib.table,
+        &rib.vrf_tables,
+        &rib.links,
+        &rib.fib_handle,
+    )
+    .await;
+
+    assert_eq!(sent_on(&rib, gid), Some(7));
+}
+
+#[tokio::test]
+async fn a_v6_gateway_whose_connected_route_is_behind_an_igp_route_is_sent_again() {
+    let mut rib = rib_without_nhid();
+    rib.table_v6.insert(
+        "2001:db8:1::/64".parse().unwrap(),
+        vec![igp_on("::", 7), connected_on(7)],
+    );
+    let gid = group_sent_on(&mut rib, "2001:db8:1::1", 9);
+
+    ipv6_nexthop_sync(
+        &mut rib.nmap,
+        &rib.table_v6,
+        &rib.vrf_tables,
+        &rib.links,
+        &rib.fib_handle,
+    )
+    .await;
+
+    assert_eq!(sent_on(&rib, gid), Some(7));
+}
+
+/// Only a connected route that is usable makes the gateway a neighbor:
+/// an IGP route on the link alone does not, nor one that is no longer
+/// valid, nor one on another link.
+#[tokio::test]
+async fn a_gateway_with_no_usable_connected_route_on_the_link_is_left_alone() {
+    let mut invalid = connected_on(7);
+    invalid.valid = false;
+    for entries in [
+        vec![igp_on("0.0.0.0", 7)],
+        vec![igp_on("0.0.0.0", 7), invalid],
+        vec![igp_on("0.0.0.0", 7), connected_on(9)],
+    ] {
+        let mut rib = rib_without_nhid();
+        rib.table.insert("10.1.1.0/30".parse().unwrap(), entries);
+        // In the kernel on 9; the resolver takes the IGP route, on 7.
+        let gid = group_sent_on(&mut rib, "10.1.1.1", 9);
+
+        ipv4_nexthop_sync(
+            &mut rib.nmap,
+            &rib.table,
+            &rib.vrf_tables,
+            &rib.links,
+            &rib.fib_handle,
+        )
+        .await;
+
+        assert_eq!(sent_on(&rib, gid), Some(9));
+    }
+}
