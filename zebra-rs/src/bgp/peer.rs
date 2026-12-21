@@ -175,12 +175,12 @@ pub enum Event {
     NotifMsg(ConnId, NotificationPacket), // 25
     KeepAliveMsg(ConnId),                 // 26
     UpdateMsg(UpdatePacket),              // 27
-    /// A received UPDATE failed validation with an error that RFC 4271
-    /// §6.3 maps to a NOTIFICATION + session reset (today: an
-    /// unrecognized well-known attribute). Carries the NOTIFICATION code,
-    /// subcode, and Data field. The reader emits it before the
-    /// connection drops; the FSM sends the NOTIFICATION and goes Idle.
-    UpdateError(NotifyCode, u8, Vec<u8>),
+    /// A received UPDATE failed to parse with an error whose action is
+    /// session reset (RFC 4271 §6.3, RFC 7606). Carries the connection it
+    /// arrived on and the NOTIFICATION code, subcode, and Data field. The
+    /// reader emits it before the connection drops; the FSM sends the
+    /// NOTIFICATION on that connection and goes Idle.
+    UpdateError(ConnId, NotifyCode, u8, Vec<u8>),
     /// `maximum-prefix`: the accepted count passed the limit. The FSM sends
     /// Cease/1 and holds the peer in Idle.
     MaxPrefixExceeded(super::max_prefix::MaxPrefixExceeded),
@@ -2621,10 +2621,16 @@ pub fn fsm_next_state(peer: &mut Peer, event: Event) -> (State, FsmEffect) {
                 (peer.state, FsmEffect::None)
             }
         }
-        Event::UpdateError(code, sub_code, data) => (
-            fsm_update_error(peer, code, sub_code, data),
-            FsmEffect::None,
-        ),
+        Event::UpdateError(id, code, sub_code, data) => match resolve_conn(peer, id) {
+            Some(ConnTag::Primary) => (
+                fsm_update_error(peer, code, sub_code, data),
+                FsmEffect::None,
+            ),
+            // The NOTIFICATION would go down the primary session, which
+            // is not the one in error. The collision conn's ConnFail,
+            // which follows, drops it.
+            Some(ConnTag::Collision) | None => (peer.state, FsmEffect::None),
+        },
         Event::MaxPrefixExceeded(exceeded) => {
             (fsm_max_prefix_exceeded(peer, exceeded), FsmEffect::None)
         }
@@ -3962,6 +3968,7 @@ pub async fn peer_packet_parse(
     tx: mpsc::Sender<Message>,
     config: &mut PeerConfig,
     opt: &mut ParseOption,
+    name: &str,
 ) -> Result<(), String> {
     match BgpPacket::parse_packet(rx, opt.is_as4(), Some(opt.clone())) {
         Ok((_, p)) => {
@@ -4014,26 +4021,58 @@ pub async fn peer_packet_parse(
             Ok(())
         }
         Err(e) => {
-            // RFC 4271 §6.3: an unrecognized well-known attribute must be
-            // answered with a NOTIFICATION (Update Message Error, subcode
-            // 2) before the session drops. The reader has no `&mut Peer`,
-            // so hand the FSM the code/subcode/Data via an event; the
-            // subsequent ConnFail is a no-op once the FSM has gone Idle.
-            if let BgpParseError::UnrecognizedWellknownAttribute { attr, .. } = &e {
+            let typ = rx.get(18).copied();
+            let reason = parse_error_reason(&e);
+            tracing::warn!(
+                peer = name,
+                "bgp: {} from the neighbor does not parse, the session is reset: {reason}",
+                message_name(typ),
+            );
+            // RFC 4271 §6.3: an UPDATE in error is answered with a
+            // NOTIFICATION (Update Message Error) before the session
+            // drops. The reader has no `&mut Peer`, so hand the FSM the
+            // code/subcode/Data via an event; the subsequent ConnFail is a
+            // no-op once the FSM has gone Idle.
+            if typ == Some(BgpType::Update as u8) {
+                let (sub_code, data) = e.update_error();
                 let _ = tx
                     .send(Message::Event(
                         ident,
-                        Event::UpdateError(
-                            NotifyCode::UpdateMsgError,
-                            UpdateError::UnrecognizedWellknownAttribute.into(),
-                            attr.clone(),
-                        ),
+                        Event::UpdateError(conn, NotifyCode::UpdateMsgError, sub_code.into(), data),
                     ))
                     .await;
             }
-            Err(e.to_string())
+            Err(reason)
         }
     }
+}
+
+/// The name of a BGP message type for a log line, from its header octet.
+fn message_name(typ: Option<u8>) -> &'static str {
+    match typ {
+        Some(1) => "an OPEN",
+        Some(2) => "an UPDATE",
+        Some(3) => "a NOTIFICATION",
+        Some(4) => "a KEEPALIVE",
+        Some(5) => "a ROUTE-REFRESH",
+        _ => "a message",
+    }
+}
+
+/// A parse error for a log line. A nom error carries the rest of the
+/// message's bytes, which can run to thousands of octets: cut it short.
+fn parse_error_reason(e: &BgpParseError) -> String {
+    const MAX: usize = 256;
+    let mut reason = e.to_string();
+    if reason.len() > MAX {
+        let mut cut = MAX;
+        while !reason.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        reason.truncate(cut);
+        reason.push('…');
+    }
+    reason
 }
 
 pub async fn peer_read(
@@ -4045,6 +4084,7 @@ pub async fn peer_read(
     mut opt: ParseOption,
     last_rx: Arc<AtomicU64>,
     traffic: Arc<super::snmp::Traffic>,
+    name: String,
 ) {
     let event_conn_fail = async |ident, conn| {
         let _ = tx.send(Message::Event(ident, Event::ConnFail(conn))).await;
@@ -4061,6 +4101,11 @@ pub async fn peer_read(
 
                 while let Some(length) = peek_bgp_length(&buf) {
                     if length < BGP_HEADER_LEN.into() || length > opt.max_message_len() {
+                        tracing::warn!(
+                            peer = name,
+                            "bgp: a message from the neighbor has a bad length {length} (at most {}), the session is reset",
+                            opt.max_message_len(),
+                        );
                         event_conn_fail(ident, conn).await;
                         return;
                     }
@@ -4069,8 +4114,16 @@ pub async fn peer_read(
                     remain.reserve(BGP_EXTENDED_PACKET_LEN * 3);
 
                     traffic.record(&buf, Some(monotonic_ms()));
-                    match peer_packet_parse(&buf, ident, conn, tx.clone(), &mut config, &mut opt)
-                        .await
+                    match peer_packet_parse(
+                        &buf,
+                        ident,
+                        conn,
+                        tx.clone(),
+                        &mut config,
+                        &mut opt,
+                        &name,
+                    )
+                    .await
                     {
                         Ok(_) => {
                             last_rx.store(monotonic_ms(), Ordering::Relaxed);
@@ -4129,6 +4182,7 @@ pub fn peer_start_reader(
     // queued unprocessed.
     let last_rx = peer.last_rx_ms.clone();
     last_rx.store(monotonic_ms(), Ordering::Relaxed);
+    let name = peer.display_name();
     Task::spawn(async move {
         peer_read(
             ident,
@@ -4139,6 +4193,7 @@ pub fn peer_start_reader(
             opt,
             last_rx,
             traffic,
+            name,
         )
         .await;
     })
@@ -5334,6 +5389,10 @@ pub(super) fn test_peer(passive: bool) -> Peer {
     peer.first_start = false;
     peer
 }
+
+#[cfg(test)]
+#[path = "tests/update_error_notification.rs"]
+mod update_error_notification;
 
 #[cfg(test)]
 mod fsm_start_passive_tests {
