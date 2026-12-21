@@ -270,6 +270,13 @@ pub struct SyncCtx {
     /// (and VPN label) when advertising forwarded VPN routes to this
     /// eBGP peer. The inter-RR session of an RR-based Inter-AS Option C.
     pub vpnv4_next_hop_unchanged: bool,
+    /// Both ends advertised RFC 8950 Extended Next Hop for VPNv4 over an
+    /// IPv6 next-hop. Without it a VPNv4 route whose next-hop is IPv6 (an
+    /// SRv6 L3VPN route, or one received with an IPv6 next-hop and sent
+    /// on unchanged) is not sent to this peer: it never said it could
+    /// read one (RFC 8950 §3). Keyed into the VPNv4 update-group by
+    /// `UpdateGroupSig::extended_next_hop`.
+    pub vpnv4_enhe: bool,
     /// `afi-safi ipv4 next-hop-self` — advertise self as the next-hop for
     /// plain IPv4-unicast rows even when the route was learned from another
     /// peer (force semantics, like FRR's `FORCE_NEXTHOP_SELF`). Forces the
@@ -446,6 +453,7 @@ impl SyncCtx {
             remote_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             vpnv4_next_hop_self: false,
             vpnv4_next_hop_unchanged: false,
+            vpnv4_enhe: false,
             unicast_next_hop_self: false,
             unicast_next_hop_unchanged: false,
             egress_as: EgressAs {
@@ -18056,6 +18064,15 @@ pub fn route_update_ipv4(
             _ => Some(BgpNexthop::Ipv4(nexthop)),
         };
     };
+
+    // RFC 8950 §3: a VPNv4 route goes out with an IPv6 next-hop only to
+    // a peer that negotiated the (VPNv4, IPv6) tuple. Kept SRv6 locators
+    // and next-hops sent on unchanged are the ones that can be IPv6 here;
+    // to any other peer the route is not sent (a withdraw, when it was).
+    if !ctx.vpnv4_enhe && matches!(&attrs.nexthop, Some(BgpNexthop::Vpnv4(nh)) if nh.nhop.is_ipv6())
+    {
+        return None;
+    }
 
     // 4. MED - Pass through.
 
@@ -38208,6 +38225,7 @@ mod as_sets_withdraw_tests {
             remote_address: "10.0.0.2".parse().unwrap(),
             vpnv4_next_hop_self: false,
             vpnv4_next_hop_unchanged: false,
+            vpnv4_enhe: false,
             unicast_next_hop_self: false,
             unicast_next_hop_unchanged: false,
             egress_as: EgressAs {
@@ -38271,6 +38289,7 @@ mod as_sets_withdraw_tests {
             remote_address: "9.9.9.2".parse().unwrap(),
             vpnv4_next_hop_self: false,
             vpnv4_next_hop_unchanged: unchanged,
+            vpnv4_enhe: false,
             unicast_next_hop_self: false,
             unicast_next_hop_unchanged: false,
             egress_as: EgressAs {
@@ -38367,6 +38386,7 @@ mod as_sets_withdraw_tests {
             remote_address: "9.9.9.2".parse().unwrap(),
             vpnv4_next_hop_self: false,
             vpnv4_next_hop_unchanged: false,
+            vpnv4_enhe: false,
             unicast_next_hop_self: nhs,
             unicast_next_hop_unchanged: false,
             egress_as: EgressAs {
@@ -38441,6 +38461,7 @@ mod as_sets_withdraw_tests {
             remote_address: "9.9.9.2".parse().unwrap(),
             vpnv4_next_hop_self: false,
             vpnv4_next_hop_unchanged: false,
+            vpnv4_enhe: false,
             unicast_next_hop_self: false,
             unicast_next_hop_unchanged: unchanged,
             egress_as: EgressAs {
