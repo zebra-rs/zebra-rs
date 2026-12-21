@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use crate::fib::FibHandle;
 
-use super::nexthop::{GroupTrait, NexthopUni};
+use super::nexthop::{Group, GroupTrait, NexthopUni};
 use super::{Nexthop, NexthopMap, NexthopMember, NexthopMulti, RibSubType, RibType};
 
 pub type RibEntries = Vec<RibEntry>;
@@ -250,6 +250,11 @@ async fn uni_group_sync(uni: &NexthopUni, nmap: &mut NexthopMap, fib: &FibHandle
     }
     let installed = fib.nexthop_add(group).await;
     group.set_installed(installed);
+    // The deferred resolve sends a gateway again when it is on another
+    // link than this, so record the link it went on.
+    if installed && let Group::Uni(g) = group {
+        g.ifindex_sent = g.ifindex();
+    }
 }
 
 /// Install the protection indirection group once it's valid — same

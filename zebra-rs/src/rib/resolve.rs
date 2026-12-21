@@ -36,6 +36,15 @@ pub struct ResolveOpt {
 }
 
 impl ResolveOpt {
+    /// Look only at the route over the address, not at what its own
+    /// next hop resolves to.
+    fn no_recursion() -> Self {
+        Self {
+            limit: 1,
+            ..Default::default()
+        }
+    }
+
     // Use default route for recursive lookup.
     pub fn allow_default(&self) -> bool {
         self.allow_default
@@ -174,6 +183,13 @@ fn rib_resolve_v4_inner(
     rib_resolve_entries(table, entries.iter(), opt, depth)
 }
 
+/// Whether `p` is itself a neighbor on link `ifindex`: the route over it
+/// is connected there. [`Resolve::Onlink`] alone does not tell, since a
+/// static route through another router resolves to that router's link.
+pub fn rib_on_link(table: &PrefixMap<Ipv4Net, RibEntries>, p: Ipv4Addr, ifindex: u32) -> bool {
+    matches!(rib_resolve(table, p, &ResolveOpt::no_recursion()), Resolve::Onlink(i) if i == ifindex)
+}
+
 /// The step of [`rib_resolve`] at one prefix: the first of `entries`
 /// that resolves, in their order.
 pub(crate) fn rib_resolve_entries<'a>(
@@ -232,6 +248,11 @@ fn rib_resolve_v6_inner(
         return Resolve::NotFound;
     }
     rib_resolve_entries_v6(table, entries.iter(), opt, depth)
+}
+
+/// IPv6 sibling of [`rib_on_link`].
+pub fn rib_on_link_v6(table: &PrefixMap<Ipv6Net, RibEntries>, p: Ipv6Addr, ifindex: u32) -> bool {
+    matches!(rib_resolve_v6(table, p, &ResolveOpt::no_recursion()), Resolve::Onlink(i) if i == ifindex)
 }
 
 /// IPv6 sibling of [`rib_resolve_entries`].
@@ -392,6 +413,26 @@ mod tests {
             &ResolveOpt::default(),
         );
         assert!(matches!(resolve, Resolve::Onlink(9)));
+    }
+
+    /// Both resolve to link 9, but only the router is a neighbor there.
+    #[test]
+    fn a_gateway_behind_a_router_is_not_on_the_routers_link() {
+        let mut table = PrefixMap::<Ipv6Net, RibEntries>::new();
+        let router: Ipv6Addr = "2001:db8:2::1".parse().unwrap();
+        table.insert("2001:db8:2::/64".parse().unwrap(), vec![connected_v6(9)]);
+        for route in [
+            protocol_v6_unresolved(RibType::Static, router),
+            protocol_v6(RibType::Ospf, router, 9),
+        ] {
+            table.insert("2001:db8:1::/64".parse().unwrap(), vec![route]);
+            let gateway = "2001:db8:1::1".parse().unwrap();
+            let resolve = rib_resolve_v6(&table, gateway, &ResolveOpt::default());
+            assert_eq!(resolve.is_valid(), 9);
+            assert!(!rib_on_link_v6(&table, gateway, 9));
+        }
+        assert!(rib_on_link_v6(&table, router, 9));
+        assert!(!rib_on_link_v6(&table, router, 7));
     }
 
     #[test]
