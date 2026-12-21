@@ -268,7 +268,36 @@ impl MpReachAttr {
             // an IPv6 next-hop (length 24, or 48 for global ||
             // link-local) when VPN-IPv4 NLRI rides an SRv6 underlay;
             // surface the global half.
+            //
+            // RFC 5549 encoded that IPv6 next-hop without the RDs, as 16
+            // or 32 octets; RFC 8950 changed it to 24 / 48 (erratum
+            // 5253). Pre-RFC 8950 implementations still send the old
+            // form — Junos does by default, without `rfc8950-compliant`
+            // — so accept it too: the length alone tells the forms apart,
+            // and refusing it resets the session on every resend
+            // (RFC 7606 §7.11).
             let (input, nhop) = match header.nhop_len {
+                16 => {
+                    let (input, addr) = be_u128(input)?;
+                    (
+                        input,
+                        Vpnv4Nexthop {
+                            rd: RouteDistinguisher::default(),
+                            nhop: IpAddr::V6(Ipv6Addr::from(addr)),
+                        },
+                    )
+                }
+                32 => {
+                    let (input, global) = be_u128(input)?;
+                    let (input, _link_local) = be_u128(input)?;
+                    (
+                        input,
+                        Vpnv4Nexthop {
+                            rd: RouteDistinguisher::default(),
+                            nhop: IpAddr::V6(Ipv6Addr::from(global)),
+                        },
+                    )
+                }
                 12 => {
                     let (input, rd) = RouteDistinguisher::parse_be(input)?;
                     let (input, addr) = be_u32(input)?;
