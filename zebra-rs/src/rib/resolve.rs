@@ -36,15 +36,6 @@ pub struct ResolveOpt {
 }
 
 impl ResolveOpt {
-    /// Look only at the route over the address, not at what its own
-    /// next hop resolves to.
-    fn no_recursion() -> Self {
-        Self {
-            limit: 1,
-            ..Default::default()
-        }
-    }
-
     // Use default route for recursive lookup.
     pub fn allow_default(&self) -> bool {
         self.allow_default
@@ -186,8 +177,31 @@ fn rib_resolve_v4_inner(
 /// Whether `p` is itself a neighbor on link `ifindex`: the route over it
 /// is connected there. [`Resolve::Onlink`] alone does not tell, since a
 /// static route through another router resolves to that router's link.
+///
+/// Every entry at the prefix is asked, not only the one [`rib_resolve`]
+/// takes first. An IGP route for the attached subnet can sit ahead of
+/// the connected one: OSPF learns it through another router while the
+/// link is down, and the connected route comes back after it. When the
+/// IGP route is then rewritten onto the link, the resolver returns its
+/// `Recursive` link, and the gateway would stay where the outage put it.
 pub fn rib_on_link(table: &PrefixMap<Ipv4Net, RibEntries>, p: Ipv4Addr, ifindex: u32) -> bool {
-    matches!(rib_resolve(table, p, &ResolveOpt::no_recursion()), Resolve::Onlink(i) if i == ifindex)
+    let Ok(key) = Ipv4Net::new(p, Ipv4Addr::BITS as u8) else {
+        return false;
+    };
+    table
+        .get_lpm(&key)
+        .is_some_and(|(prefix, entries)| connected_on(prefix.prefix_len(), entries, ifindex))
+}
+
+/// Whether `entries`, at a prefix of length `len`, have a usable
+/// connected route on link `ifindex`. A default route is no neighbor's.
+fn connected_on(len: u8, entries: &RibEntries, ifindex: u32) -> bool {
+    len != 0
+        && entries.iter().any(|entry| {
+            entry.is_connected()
+                && entry_resolvable(entry)
+                && entry_nexthop_ifindex(entry) == Some(ifindex)
+        })
 }
 
 /// The step of [`rib_resolve`] at one prefix: the first of `entries`
@@ -252,7 +266,12 @@ fn rib_resolve_v6_inner(
 
 /// IPv6 sibling of [`rib_on_link`].
 pub fn rib_on_link_v6(table: &PrefixMap<Ipv6Net, RibEntries>, p: Ipv6Addr, ifindex: u32) -> bool {
-    matches!(rib_resolve_v6(table, p, &ResolveOpt::no_recursion()), Resolve::Onlink(i) if i == ifindex)
+    let Ok(key) = Ipv6Net::new(p, Ipv6Addr::BITS as u8) else {
+        return false;
+    };
+    table
+        .get_lpm(&key)
+        .is_some_and(|(prefix, entries)| connected_on(prefix.prefix_len(), entries, ifindex))
 }
 
 /// IPv6 sibling of [`rib_resolve_entries`].
