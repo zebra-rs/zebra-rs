@@ -11,6 +11,174 @@
 # Fields "distribution" and "urgency" are optional per-entry; if you omit them,
 # changelog-gen.sh defaults to distribution "unstable" and urgency "medium".
 
+- semver: 26.12.4
+  date: 2026-12-21T18:00:00+09:00
+  distribution: unstable
+  urgency: medium
+  packager: Kunihiro Ishiguro <kunihiro@zebra.rs>
+  changes:
+    - note: |
+        ### Upgrade notes
+        * An SRv6 service route goes with its SID transposed (RFC
+          9252): the SID holds the locator, and the Function is in
+          the route's label field. A receiver that cannot put the
+          SID back together, zebra-rs v26.12.3 and earlier included,
+          cannot use such a route. While one remains, set `router
+          bgp segment-routing srv6 transposition false` on the PEs
+          that send to it; EVPN routes then go as before
+        * A VPNv4 route with an IPv6 next hop, which every SRv6
+          L3VPN IPv4 route has, is sent only to a neighbor that
+          negotiated it (RFC 8950, Extended Next Hop Encoding for
+          VPNv4). zebra-rs v26.12.3 and earlier does not advertise
+          that and gets no such route from this release, whatever
+          `transposition` says: upgrade the PEs and the route
+          reflectors between them together. An unnumbered neighbor
+          does not negotiate it
+        * BGP best path compares the IGP cost to the next hop, then
+          the CLUSTER_LIST length and the neighbor address, so
+          another path can win than before. Multipath needs an equal
+          IGP cost: a prefix whose equal paths have next hops at
+          different costs installs fewer of them
+        * `afi-safi <af> redistribute <source> multipath` is gone.
+          It was stored and never read. Take it out of a saved
+          configuration before the upgrade: a line with it no longer
+          parses
+        * A commit with a `segment-routing locator <name> prefix` of
+          length 0 is refused. In a startup configuration it is
+          warned about and not applied
+        * Trace lines in the log: those of the RIB and the FIB carry
+          `proto` and `category`, and the ones that were printed on
+          standard output are in the log. IS-IS adjacency and BFD
+          lines carry both too, and three IS-IS `bfd` lines that
+          were `debug` are `info`
+    - note: |
+        ### BGP: SRv6 service SIDs and the VPNv4 next hop
+        * SID transposition (RFC 9252 §4), as FRR and the vendor
+          stacks send it, for VPNv4, VPNv6 and the EVPN routes of
+          Type 1, 2, 3 and 5. A transposed route from another
+          implementation was encapsulated toward the bare locator,
+          and its traffic was lost. L3VPN was checked against FRR
+          10.3.1 in both directions
+        * It is sent by default (see the upgrade notes). A Function
+          that does not fit the label goes in a whole SID, and the
+          label of a VPN route is then Implicit NULL (3) where it
+          was 0. Received routes are read in either form whatever
+          the knob says, and a route reflector passes them on as
+          they came
+        * `show bgp vpnv4 <prefix>` and `show bgp vpnv6 <prefix>`
+          have the label and the local and remote SID. They and
+          `show bgp evpn` show a transposed SID whole, marked
+          `transposed`
+        * Extended Next Hop Encoding is advertised for VPNv4 to
+          every numbered neighbor of that family, so a PE that
+          follows RFC 8950 sends its SRv6 IPv4 VPN routes
+          (contributed by @m-asama). The next hop is also read in
+          its RFC 5549 form, without the RDs, which Junos sends by
+          default: it used to reset the session
+    - note: |
+        ### BGP: best path and next hops
+        * The path whose next hop the IGP reaches at the lower cost
+          wins (RFC 4271 §9.1.2.2 e), after eBGP over iBGP. A change
+          of the cost alone selects again. `show bgp <prefix>`
+          prints `IGP metric`. In a VRF instance the cost is not
+          known and counts as equal
+        * After the BGP Identifier, the shorter CLUSTER_LIST wins
+          (RFC 4456), then the lower neighbor address. The order the
+          neighbors were configured in used to decide, which is
+          where two reflected copies of a route always came out
+        * `show bgp <prefix>` gives the reason the best path won
+        * Next-hop tracking follows the next hop an inbound policy
+          sets. An IPv4 route with `set next-hop` was judged by the
+          next hop it was received with, and stayed unreachable for
+          good when that one did not resolve
+        * A unicast path that would resolve its next hop through its
+          own prefix is left out (contributed by @kurokiyokiyo).
+          With IPv4 unicast on both the link and the loopback
+          sessions of an eBGP underlay, the route of the neighbor's
+          loopback was installed and withdrawn without end
+        * With `sharding rib-sharding` above 1, a withdrawal from
+          one neighbor no longer takes the next-hop tracking away
+          from another neighbor's route that is on its way to the
+          shard
+    - note: |
+        ### BGP: SNMP over AgentX
+        * `router bgp snmp agentx socket <path>` registers BGP with
+          a local AgentX master such as Net-SNMP's `snmpd`. It is
+          read-only, and off by default
+        * BGP4-MIB for the IPv4 neighbors, FRRouting's BGP4V2-MIB
+          peer tables with `bgp4v2 true`, and BGP4-V2-MIB-ZEBRA with
+          IPv6 and interface neighbors and prefix counts per address
+          family under your own `enterprise-number`
+        * `vrf <name>` puts a VRF in the SNMP context of its name.
+          `traps` sends the established and backward-transition
+          notifications of the default instance, in one of four
+          formats
+        * `show bgp snmp`. Book: a chapter on monitoring BGP with
+          SNMP
+    - note: |
+        ### BGP: UPDATE errors and redistribution
+        * An UPDATE that does not parse and must reset the session
+          is answered with a NOTIFICATION, UPDATE Message Error with
+          the attribute at fault. The connection was closed without
+          a word to the neighbor or the log. Every BGP message that
+          does not parse is logged with the neighbor and the reason
+        * An error on the second connection of a collision no longer
+          sends its NOTIFICATION on the healthy session
+        * The `redistribute` rows of `ipv4` and `label-v4`, and of
+          `ipv6` and `label-v6`, are independent. Taking one away
+          took the routes of the other too, and their IS-IS level
+          and OSPF match-type filters overwrote each other
+    - note: |
+        ### The `monitor` command
+        * `vtyctl monitor`, and `monitor log` in the vty, print the
+          daemon's events as they happen until Ctrl-C, whatever
+          `RUST_LOG` says. `--proto`, `--category`, `--peer`,
+          `--severity`, `--match` and others filter them, and
+          `--json` gives one object per line
+        * `monitor bgp|ospf|ospfv3|isis|rib|fib` (`vtyctl monitor
+          --trace`) turns a trace on for as long as it runs, such as
+          `monitor bgp neighbor 10.0.0.5 packet update`. The
+          configuration does not change, and nothing of it goes to
+          the log
+        * Turning a trace on takes the admin role; watching takes
+          none. At most 16 monitors run at once and four per user,
+          with root's not counted in the 16. A slow client loses
+          events and is told how many; the daemon does not wait for
+          it
+        * Book: a chapter on `monitor`, `jq` recipes that match the
+          JSON log (its fields are under `.fields`), and `fib link`
+          and `fib vrf` in the RIB/FIB tracing chapter
+    - note: |
+        ### IS-IS
+        * SPF takes the router's own links from its live
+          adjacencies. After an adjacency was lost, the routes
+          behind it were gone until the router's own LSP was
+          rebuilt, up to five seconds in a burst, though another way
+          was up
+        * An Adjacency-SID label leaves by its own link. With
+          parallel links to one router, each label was installed
+          over all of them
+        * Every SRv6 locator a peer advertises gets a route (RFC
+          9352 §5): a Flex-Algo locator without an End SID, a second
+          locator of one algorithm, and an algorithm 0 locator
+          without a prefix reachability entry had none (contributed
+          by @ryskn). `show isis flex-algo` lists each locator
+        * An SRv6 Locator TLV with a locator length outside 1 to 128
+          is ignored whole. A locator of length 0 put a default
+          route toward its sender in the main table (contributed by
+          @ryskn). zebra-rs no longer sends one (see the upgrade
+          notes)
+    - note: |
+        ### RIB: gateways after a link flap
+        * A gateway is resolved through the route the RIB prefers.
+          After a flap, the connected route came back behind the
+          route that had covered its subnet, and a BGP gateway
+          stayed on the other link, where nothing answers for it
+        * The kernel nexthop object of a gateway is sent again when
+          the gateway is back on its own link (started by
+          @kurokiyokiyo). It stayed on the link used during the
+          outage, and so did every route on it
+
 - semver: 26.12.3
   date: 2026-12-10T18:00:00+09:00
   distribution: unstable
