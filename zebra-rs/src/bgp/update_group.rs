@@ -503,11 +503,11 @@ pub fn signature_of(peer: &Peer, afi: Afi, safi: Safi) -> Option<UpdateGroupSig>
         as4_negotiated: peer.as4,
         extended_message: peer.opt.extended_message,
         addpath_send: peer.opt.is_add_path_send(afi, safi),
-        // RFC 8950 Extended Next Hop Encoding for IPv4 unicast over
-        // IPv6 next-hop is negotiated when both directions advertise
-        // the matching tuple. Only meaningful for the IPv4-unicast
-        // update-group; other AFI/SAFI groups stay at false until
-        // the codec / wire format extends.
+        // RFC 8950 Extended Next Hop Encoding over an IPv6 next-hop is
+        // negotiated when both directions advertise the matching tuple.
+        // IPv4 unicast encodes with it; VPNv4 sends a route with an
+        // IPv6 next-hop only when it is negotiated. Other AFI/SAFI
+        // groups stay at false.
         extended_next_hop: enhe_negotiated(peer, afi, safi),
         // RFC 8277 multiple-labels is still not negotiated by zebra-rs;
         // the field is forward-compatible for the day it lands.
@@ -574,9 +574,11 @@ fn egress_script_key(peer: &Peer, afi: Afi, safi: Safi) -> Option<EgressScriptKe
 }
 
 /// True iff both sides advertised the ENHE capability with an entry
-/// for (IPv4-Unicast, IPv6 next-hop), and the local update-group's
-/// AFI/SAFI is IPv4 unicast. The check is symmetric — a one-sided
-/// advertisement is treated as "not negotiated" per RFC 8950 §3.
+/// for (the group's family, IPv6 next-hop), and that family is IPv4
+/// unicast or VPNv4. The check is symmetric — a one-sided
+/// advertisement is treated as "not negotiated" per RFC 8950 §3. For
+/// VPNv4 it decides whether a route with an IPv6 next-hop may be sent
+/// at all (`SyncCtx::vpnv4_enhe`), so it must split the group.
 fn enhe_negotiated(peer: &Peer, afi: Afi, safi: Safi) -> bool {
     enhe_negotiated_for(
         peer.cap_send.extended_nexthop.as_ref(),
@@ -592,11 +594,11 @@ fn enhe_negotiated_for(
     afi: Afi,
     safi: Safi,
 ) -> bool {
-    if afi != Afi::Ip || safi != Safi::Unicast {
+    if afi != Afi::Ip || !matches!(safi, Safi::Unicast | Safi::MplsVpn) {
         return false;
     }
-    let sent = send.is_some_and(|c| c.supports_v6_nexthop_for_ipv4_unicast());
-    let received = recv.is_some_and(|c| c.supports_v6_nexthop_for_ipv4_unicast());
+    let sent = send.is_some_and(|c| c.supports_v6_nexthop_for(afi, safi));
+    let received = recv.is_some_and(|c| c.supports_v6_nexthop_for(afi, safi));
     sent && received
 }
 
@@ -2924,6 +2926,27 @@ mod tests {
             Some(&cap),
             Afi::Ip,
             Safi::Unicast
+        ));
+        // ... but it is what the VPNv4 group is keyed on, and the
+        // IPv4-unicast tuple is not.
+        assert!(enhe_negotiated_for(
+            Some(&cap),
+            Some(&cap),
+            Afi::Ip,
+            Safi::MplsVpn
+        ));
+        let v4 = enhe_v4_over_v6();
+        assert!(!enhe_negotiated_for(
+            Some(&v4),
+            Some(&v4),
+            Afi::Ip,
+            Safi::MplsVpn
+        ));
+        assert!(!enhe_negotiated_for(
+            Some(&cap),
+            None,
+            Afi::Ip,
+            Safi::MplsVpn
         ));
     }
 

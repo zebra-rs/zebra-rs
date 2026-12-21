@@ -59,9 +59,15 @@ impl CapExtendedNextHop {
     /// unicast NLRI — the gating condition for emitting RFC 8950
     /// UPDATEs on a peer (e.g., an unnumbered BGP session).
     pub fn supports_v6_nexthop_for_ipv4_unicast(&self) -> bool {
-        self.values.iter().any(|v| {
-            v.nlri_afi == Afi::Ip && v.nlri_safi == Safi::Unicast && v.nexthop_afi == Afi::Ip6
-        })
+        self.supports_v6_nexthop_for(Afi::Ip, Safi::Unicast)
+    }
+
+    /// True if this capability advertises a v6 next-hop for NLRI of
+    /// `(afi, safi)`.
+    pub fn supports_v6_nexthop_for(&self, afi: Afi, safi: Safi) -> bool {
+        self.values
+            .iter()
+            .any(|v| v.nlri_afi == afi && v.nlri_safi == safi && v.nexthop_afi == Afi::Ip6)
     }
 }
 

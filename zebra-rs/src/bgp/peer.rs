@@ -2255,6 +2255,7 @@ impl Peer {
             remote_address: self.address,
             vpnv4_next_hop_self: self.next_hop_self(Afi::Ip, Safi::MplsVpn),
             vpnv4_next_hop_unchanged: self.next_hop_unchanged(Afi::Ip, Safi::MplsVpn),
+            vpnv4_enhe: self.is_enhe_negotiated(Afi::Ip, Safi::MplsVpn),
             unicast_next_hop_self: self.next_hop_self(Afi::Ip, Safi::Unicast),
             // RFC 7947 §2.2.1: a route server never rewrites the next-hop
             // of a forwarded route — the client must reach the originating
@@ -2419,17 +2420,19 @@ impl Peer {
     /// `update_group::signature_of` so the encoder and the
     /// update-group accounting agree on what's negotiated.
     pub fn is_enhe_v4_negotiated(&self) -> bool {
-        let sent = self
-            .cap_send
-            .extended_nexthop
-            .as_ref()
-            .is_some_and(|c| c.supports_v6_nexthop_for_ipv4_unicast());
-        let received = self
-            .cap_recv
-            .extended_nexthop
-            .as_ref()
-            .is_some_and(|c| c.supports_v6_nexthop_for_ipv4_unicast());
-        sent && received
+        self.is_enhe_negotiated(Afi::Ip, Safi::Unicast)
+    }
+
+    /// True iff both directions advertised RFC 8950 Extended Next Hop
+    /// for (`afi`, `safi`, IPv6 next-hop). For VPNv4 it gates sending a
+    /// route whose next-hop is IPv6 (RFC 8950 §3: a speaker that has
+    /// not received the tuple cannot be sent one).
+    pub fn is_enhe_negotiated(&self, afi: Afi, safi: Safi) -> bool {
+        let supports = |cap: &Option<CapExtendedNextHop>| {
+            cap.as_ref()
+                .is_some_and(|c| c.supports_v6_nexthop_for(afi, safi))
+        };
+        supports(&self.cap_send.extended_nexthop) && supports(&self.cap_recv.extended_nexthop)
     }
 }
 
@@ -4428,14 +4431,25 @@ fn build_open_packet(peer: &mut Peer) -> BytesMut {
         bgp_cap.extended = Some(CapExtended::default());
     }
     // Advertise RFC 8950 receive support only for enabled MP families.
-    // Unnumbered IPv4 unicast and VPNv4 can share one capability.
+    //
+    // IPv4 unicast over an IPv6 next-hop: interface-keyed (unnumbered)
+    // peers only — the session has no IPv4 source address to carry.
+    // Skipped when IPv4 unicast is disabled on the peer (e.g. via the
+    // neighbor-group's `afi-safi ipv4 enabled false`).
+    //
+    // VPNv4 over an IPv6 next-hop (an SRv6 L3VPN, RFC 9252): every
+    // numbered peer with VPNv4 enabled, whatever its transport, since
+    // without the tuple a peer may not send such a route (RFC 8950 §4),
+    // and zebra-rs sends one only to a peer that advertised it
+    // (`SyncCtx::vpnv4_enhe`). Not on an unnumbered peer: its next-hop
+    // would be a link-local address, which the VPNv4 next-hop cannot
+    // carry with its interface.
+    let unnumbered = matches!(peer.origin, PeerOrigin::Interface { .. });
     let mut next_hops = Vec::new();
-    if matches!(peer.origin, PeerOrigin::Interface { .. })
-        && peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::Unicast))
-    {
+    if unnumbered && peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::Unicast)) {
         next_hops.push(ExtendedNextHopValue::new(Afi::Ip, Safi::Unicast, Afi::Ip6));
     }
-    if peer.address.is_ipv6() && peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::MplsVpn)) {
+    if !unnumbered && peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::MplsVpn)) {
         next_hops.push(ExtendedNextHopValue::new(Afi::Ip, Safi::MplsVpn, Afi::Ip6));
     }
     if !next_hops.is_empty() {
