@@ -56,9 +56,10 @@ pub struct GroupUni {
     /// `None` means resolution hasn't run yet or didn't find a covering
     /// route.
     pub ifindex_resolved: Option<u32>,
-    /// The link the deferred resolve last sent this gateway to the
-    /// kernel on, while it is `installed`. A gateway the source gave no
-    /// interface for can move to another link with its object in place.
+    /// The link this gateway was last sent to the kernel on, by the
+    /// deferred resolve or with a route, while it is `installed`. A
+    /// gateway the source gave no interface for can move to another link
+    /// with its object in place.
     pub ifindex_sent: Option<u32>,
 
     pub labels: Vec<u32>,

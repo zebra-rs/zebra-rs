@@ -231,3 +231,30 @@ async fn an_installed_nexthop_that_is_no_plain_gateway_is_left_alone() {
         assert_left_behind(&rib, gid);
     }
 }
+
+/// A route can install its gateway's object itself, as on startup before
+/// the deferred resolve runs. The resolve then finds the gateway on the
+/// link it was sent on and does not send the same object again.
+#[tokio::test]
+async fn a_gateway_installed_with_its_route_is_not_sent_again() {
+    let mut rib = rib_without_nhid();
+    let mut uni = NexthopUni::new("10.1.1.1".parse().unwrap(), 0, vec![]);
+    let group = rib.nmap.fetch_uni(&uni, RT_TABLE_MAIN).unwrap();
+    group.set_valid(true);
+    if let Group::Uni(g) = group {
+        g.ifindex_resolved = Some(7);
+    }
+    uni.gid = group.gid();
+    let gid = uni.gid;
+    let mut entry = RibEntry::new(RibType::Static);
+    entry.nexthop = Nexthop::Uni(uni);
+
+    entry.nexthop_sync(&mut rib.nmap, &rib.fib_handle).await;
+
+    let Some(Group::Uni(g)) = rib.nmap.get(gid) else {
+        panic!("a gateway is a uni group");
+    };
+    assert!(g.is_installed());
+    assert_eq!(g.ifindex_sent, Some(7));
+    assert!(!g.needs_send(7, || true));
+}
