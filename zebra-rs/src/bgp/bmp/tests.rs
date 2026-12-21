@@ -918,7 +918,10 @@ mod instance {
     /// We end the neighbor's session, and tell it why.
     pub(super) fn close_with_notification(bgp: &mut Bgp) {
         let ident = neighbor(bgp).ident;
-        let error = Event::UpdateError(NotifyCode::UpdateMsgError, 2, vec![0x40, 0xff]);
+        let conn = neighbor(bgp)
+            .primary_conn_id
+            .expect("an established session");
+        let error = Event::UpdateError(conn, NotifyCode::UpdateMsgError, 2, vec![0x40, 0xff]);
         bgp.process_msg(Message::Event(ident, error));
         assert!(!neighbor(bgp).state.is_established());
     }
