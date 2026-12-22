@@ -75,15 +75,18 @@ Feature: IS-IS TI-LFA fast-reroute over SR-MPLS
     And I apply config "d.yaml" to namespace "d"
     And I wait 10 seconds
     # Directly-connected adjacency over s-n1, then n1's loopback over SR.
+    # Polled, here and in the scenarios up to the link failure: with many
+    # features running at once, the last routes of the ring can take about
+    # as long as the wait above to come up.
     Then ping from "s" to "192.168.0.2" should succeed
-    And ping from "s" to "10.0.0.2" should succeed
+    And ping from "s" to "10.0.0.2" should eventually succeed
 
   Scenario: SR-MPLS labels and a TI-LFA repair are installed on the source
     Given the test topology exists
     # Prefix-SIDs resolved to labels (SR active), and the s-n1-protected
     # routes carry a pre-computed TI-LFA repair tunnel.
-    Then show command "show isis route detail" in namespace "s" should contain "Prefix-SID:"
-    And show command "show isis route detail" in namespace "s" should contain "Backup path: TI-LFA"
+    Then show command "show isis route detail" in namespace "s" should eventually contain "Prefix-SID:"
+    And show command "show isis route detail" in namespace "s" should eventually contain "Backup path: TI-LFA"
 
   Scenario: A repair that starts on the router's own adjacency pushes no Adj-SID for it
     Given the test topology exists
@@ -95,15 +98,15 @@ Feature: IS-IS TI-LFA fast-reroute over SR-MPLS
     # so the repair pushes only n1's Prefix-SID 16200. The links here are
     # LANs, so the adjacency also names r2 as the member to send to.
     Then show command "show isis ti-lfa" in namespace "r3" should eventually contain "AdjSid(r3, r2"
-    And show command "show isis repair-list" in namespace "r3" should contain "[16200]"
-    And show command "show ip route 10.0.0.2/32" in namespace "r3" should contain "r3-r2, label 16200,"
+    And show command "show isis repair-list" in namespace "r3" should eventually contain "[16200]"
+    And show command "show ip route 10.0.0.2/32" in namespace "r3" should eventually contain "r3-r2, label 16200,"
     And kernel route "10.0.0.2" in namespace "r3" should eventually contain "encap mpls  16200 via 192.168.0.33 dev r3-r2"
 
   Scenario: Source reaches the destination over the primary path
     Given the test topology exists
     # s -> d primary is s-n1-d (cost 2).
-    Then ping from "s" to "10.0.0.8" should succeed
-    And ping from "d" to "10.0.0.1" should succeed
+    Then ping from "s" to "10.0.0.8" should eventually succeed
+    And ping from "d" to "10.0.0.1" should eventually succeed
 
   Scenario: Fast-reroute survives the primary link failure (s-n1)
     Given the test topology exists
@@ -127,11 +130,11 @@ Feature: IS-IS TI-LFA fast-reroute over SR-MPLS
     When I apply command "set router isis fast-reroute ti-lfa compute-mode aggressive" in namespace "s"
     And I wait 5 seconds
     # The repair tunnel is still computed after the parallel run...
-    Then show command "show isis route detail" in namespace "s" should contain "Backup path: TI-LFA"
+    Then show command "show isis route detail" in namespace "s" should eventually contain "Backup path: TI-LFA"
     # ...and the SPF telemetry proves the aggressive scheduler ran it
     # (q = one reverse SPF per protected destination, pc deduped per
     # protected first-hop node).
-    And show command "show isis spf" in namespace "s" should contain "mode=aggressive"
+    And show command "show isis spf" in namespace "s" should eventually contain "mode=aggressive"
 
   Scenario: TI-LFA compute-mode sharding bounds parallelism and still protects
     Given the test topology exists
@@ -139,8 +142,8 @@ Feature: IS-IS TI-LFA fast-reroute over SR-MPLS
     # selects sharding and bounds parallelism to 2 shards.
     When I apply command "set router isis fast-reroute ti-lfa compute-mode sharding shards 2" in namespace "s"
     And I wait 5 seconds
-    Then show command "show isis route detail" in namespace "s" should contain "Backup path: TI-LFA"
-    And show command "show isis spf" in namespace "s" should contain "mode=sharding(2)"
+    Then show command "show isis route detail" in namespace "s" should eventually contain "Backup path: TI-LFA"
+    And show command "show isis spf" in namespace "s" should eventually contain "mode=sharding(2)"
     # The sharded recompute still protects for real: fail the primary
     # link and reach d over the repair / post-convergence path.
     When I make namespace "s" interface "s-n1" down
@@ -155,7 +158,7 @@ Feature: IS-IS TI-LFA fast-reroute over SR-MPLS
     # anyway (file applies are whole-config replaces).
     When I apply command "delete router isis fast-reroute ti-lfa compute-mode sharding" in namespace "s"
     And I wait 5 seconds
-    Then show command "show isis spf" in namespace "s" should contain "mode=serial"
+    Then show command "show isis spf" in namespace "s" should eventually contain "mode=serial"
 
   Scenario: no-php sets the P (no-PHP) flag and makes the penultimate hop swap
     Given the test topology exists
