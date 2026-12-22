@@ -145,6 +145,21 @@ impl Locator {
             arg_bits: 0,
         })
     }
+
+    /// `sid_structure()` as an IGP may advertise it. The four sizes MUST
+    /// NOT add up to more than 128 bits, and a receiver ignores the whole
+    /// SID when they do (RFC 9352 §9, RFC 9513 §10). A locator longer than
+    /// /112 has no room for the 16-bit Function, so its node SID goes out
+    /// without the structure, which is optional.
+    pub fn advertised_sid_structure(&self) -> Option<crate::rib::SidStructure> {
+        self.sid_structure().filter(|s| {
+            [s.lb_bits, s.ln_bits, s.fun_bits, s.arg_bits]
+                .into_iter()
+                .map(u16::from)
+                .sum::<u16>()
+                <= 128
+        })
+    }
 }
 
 /// `segment-routing locator <name> prefix`: a locator is at least one
@@ -466,3 +481,7 @@ mod tests {
         assert_eq!(loc.node_sid_addr(), None);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/advertised_sid_structure.rs"]
+mod advertised_sid_structure_tests;
