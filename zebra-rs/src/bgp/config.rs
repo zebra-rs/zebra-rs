@@ -3596,7 +3596,7 @@ fn wire_subtypes(
                 }
             }
         }
-        // Connected / Static have no subtype dimension → always wildcard.
+        // Kernel / Connected / Static have no subtype dimension → always wildcard.
         _ => {}
     }
     out
@@ -3898,6 +3898,24 @@ fn bgp_set_ospf_match(e: &mut BgpRedistribute, a: &mut Args, op: ConfigOp) -> Op
 }
 
 // Per-source presence + modifier wrappers. Mirrors the IS-IS shape.
+pub(super) fn config_redistribute_kernel(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    bgp_redist_set_presence(bgp, args, op, BgpRedistSource::Kernel)
+}
+pub(super) fn config_redistribute_kernel_policy(
+    bgp: &mut Bgp,
+    args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    bgp_redist_policy(bgp, args, op, BgpRedistSource::Kernel)
+}
+pub(super) fn config_redistribute_kernel_metric(
+    bgp: &mut Bgp,
+    args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    bgp_redist_metric(bgp, args, op, BgpRedistSource::Kernel)
+}
+
 pub(super) fn config_redistribute_connected(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
     bgp_redist_set_presence(bgp, args, op, BgpRedistSource::Connected)
 }
@@ -6713,6 +6731,18 @@ impl Bgp {
         // One presence-container callback per source plus one per
         // modifier leaf, dispatched through `bgp_redist_set_presence`
         // / `bgp_redist_with`. Storage-only today.
+        self.callback_add(
+            "/router/bgp/afi-safi/redistribute/kernel",
+            config_redistribute_kernel,
+        );
+        self.callback_add(
+            "/router/bgp/afi-safi/redistribute/kernel/policy",
+            config_redistribute_kernel_policy,
+        );
+        self.callback_add(
+            "/router/bgp/afi-safi/redistribute/kernel/metric",
+            config_redistribute_kernel_metric,
+        );
         self.callback_add(
             "/router/bgp/afi-safi/redistribute/connected",
             config_redistribute_connected,

@@ -969,7 +969,7 @@ fn subtype_long_name(s: &super::types::RibSubType) -> Option<&'static str> {
         RibSubType::IsisLevel1 => Some("level-1"),
         RibSubType::IsisLevel2 => Some("level-2"),
         RibSubType::IsisIntraArea => Some("intra-area"),
-        RibSubType::Other(_) => None,
+        RibSubType::KernelBgp | RibSubType::Other(_) => None,
     }
 }
 

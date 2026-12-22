@@ -46,6 +46,11 @@ combination can be active at once. The knobs also exist per VRF
 instance, where the subscription is scoped so a VRF's OSPF sees only
 that VRF's routes.
 
+`kernel` is what other programs put in the main table, shown as `K` in
+`show ip route`. A `proto bgp` route is left out, whoever installed it: it
+is another BGP daemon's, or was left by an earlier run of zebra-rs. DHCP
+routes (`D`) are left out too.
+
 ## Kernel routing tables (`redistribute table`)
 
 `redistribute table <id>` — FRR's `redistribute table (1-65535)` —

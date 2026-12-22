@@ -119,6 +119,11 @@ pub enum RibSubType {
     IsisLevel1,
     IsisLevel2,
     IsisIntraArea,
+    /// A main-table `proto bgp` route the kernel reported and zebra-rs
+    /// does not claim: another daemon's, or an earlier run's without
+    /// `--claim-main-bgp`. Next-hop tracking uses it like any other kernel
+    /// route; no protocol redistributes it (`redist::row_admits`).
+    KernelBgp,
     Other(u8),
 }
 
@@ -132,6 +137,7 @@ const RIB_SUB_OSPF_EXTERNAL_2: u8 = 5;
 const RIB_SUB_ISIS_LEVEL_1: u8 = 6;
 const RIB_SUB_ISIS_LEVEL_2: u8 = 7;
 const RIB_SUB_ISIS_INTRA_AREA: u8 = 8;
+const RIB_SUB_KERNEL_BGP: u8 = 9;
 
 impl From<u8> for RibSubType {
     fn from(d: u8) -> Self {
@@ -145,6 +151,7 @@ impl From<u8> for RibSubType {
             RIB_SUB_ISIS_LEVEL_1 => Self::IsisLevel1,
             RIB_SUB_ISIS_LEVEL_2 => Self::IsisLevel2,
             RIB_SUB_ISIS_INTRA_AREA => Self::IsisIntraArea,
+            RIB_SUB_KERNEL_BGP => Self::KernelBgp,
             _ => Self::Other(d),
         }
     }
@@ -162,7 +169,7 @@ impl RibSubType {
             Self::IsisLevel1 => "L1".to_string(),
             Self::IsisLevel2 => "L2".to_string(),
             Self::IsisIntraArea => "ia".to_string(),
-            Self::Other(_) => "".to_string(),
+            Self::KernelBgp | Self::Other(_) => "".to_string(),
         }
     }
 
@@ -175,6 +182,7 @@ impl RibSubType {
             Self::IsisLevel1 => "level1".to_string(),
             Self::IsisLevel2 => "level2".to_string(),
             Self::IsisIntraArea => "intra-area".to_string(),
+            Self::KernelBgp => "bgp".to_string(),
             other => format!("{other:?}").to_lowercase(),
         }
     }

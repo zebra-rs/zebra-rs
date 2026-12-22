@@ -1,6 +1,6 @@
 # `redistribute kernel` in the default BGP instance, and `redistribute dhcp`
 
-**Status: design, nothing is built. Decided on 2026-12-22: DHCP routes are
+**Status: PR 1 of §7 is built; the rest is design. Decided on 2026-12-22: DHCP routes are
 not kernel routes and get a source of their own (D1), no protocol
 redistributes `proto bgp` kernel routes (D5), scope-link routes are typed
 by protocol number (D6), and IS-IS is in scope (§5.4). D2, D3 and D4 are
@@ -294,10 +294,11 @@ the whole prefix is announced once, however many LANs are numbered from it.
   decide whether to look; the per-row comparison decides what to send.
 
 For D5, `rib/types.rs` gets `RibSubType::KernelBgp`, which the netlink
-decoder sets on a `proto bgp` route that is not a leftover. `pick_entry`
-and `entry_for_subscriber_v4|v6` skip an entry that has it, so no protocol
-needs a filter of its own. `entry_for_default_v4|v6` do not skip it. A VRF
-table never holds one: the decoder drops `proto bgp` there.
+decoder sets on a `proto bgp` route that is not a leftover. `row_admits`,
+which `pick_entry` and `entry_for_subscriber_v4|v6` ask, takes no entry
+that has it, so no protocol needs a filter of its own.
+`entry_for_default_v4|v6` do not skip it. A VRF table never holds one: the
+decoder drops `proto bgp` there.
 
 ### 5.2 BGP
 
@@ -378,7 +379,7 @@ upgrade note.
 | Feature | What it shows |
 |---|---|
 | `bgp_redistribute_kernel` | `proto boot` and `proto static` routes, IPv4 and IPv6, reach the neighbor and go when deleted; `policy` and `metric` apply; a `proto bgp` route, a `proto dhcp` route and a zebra-rs static do not go out |
-| `bgp_redistribute_kernel_restart` | after a kill and restart without `--claim-main-bgp`, a route learned from the neighbor is not originated |
+| `bgp_redistribute_kernel_restart` | after a kill and restart without `--claim-main-bgp`, the BGP route the first run left in the kernel is not originated |
 | `ospfv2_redistribute_kernel`, `ospfv3_redistribute_kernel` | a `proto boot` route has an LSA, a `proto bgp` route has none |
 | `kernel_route_scope_link` | an IPv4 `dev X` route is `K`, and `D` with `proto dhcp`; `redistribute kernel` announces the first; the interface's own prefix stays `C` |
 | `bgp_redistribute_dhcp` | a learned `proto dhcp` route and a real lease (dnsmasq, as in `dhcp_client`) both go out; a release withdraws; `redistribute kernel` alone announces neither |
@@ -395,7 +396,7 @@ same burst to arrive, so that it cannot pass on an empty table.
 
 | PR | Content | Depends on |
 |---|---|---|
-| 1 | The RIB redistributes no `proto bgp` kernel route (D5), which changes OSPF. `redistribute kernel` in the default BGP instance. A book chapter on BGP redistribution. Closes the main request of #2919 | – |
+| 1 (built) | The RIB redistributes no `proto bgp` kernel route (D5), which changes OSPF. `redistribute kernel` in the default BGP instance. A book chapter on BGP redistribution. Closes the main request of #2919 | – |
 | 2 | The `dhcp` source in the RIB (D2, D3), and in BGP: default instance and VRF. Answers the DHCP question of #2919 | 1 |
 | 3 | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
 | 4 | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |

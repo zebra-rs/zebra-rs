@@ -48,6 +48,9 @@
 /router/bgp/afi-safi/redistribute/isis/level	leaf-list
 /router/bgp/afi-safi/redistribute/isis/metric	leaf
 /router/bgp/afi-safi/redistribute/isis/policy	leaf
+/router/bgp/afi-safi/redistribute/kernel	p-container
+/router/bgp/afi-safi/redistribute/kernel/metric	leaf
+/router/bgp/afi-safi/redistribute/kernel/policy	leaf
 /router/bgp/afi-safi/redistribute/ospf	p-container
 /router/bgp/afi-safi/redistribute/ospf/match	container
 /router/bgp/afi-safi/redistribute/ospf/match/type	leaf-list

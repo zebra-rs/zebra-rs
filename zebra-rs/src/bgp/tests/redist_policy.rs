@@ -14,8 +14,10 @@
 use super::*;
 use crate::bgp::config::{
     BgpRedistSource, config_redistribute_connected, config_redistribute_connected_policy,
-    config_redistribute_static, config_redistribute_static_metric,
-    config_redistribute_static_policy, redist_policy_ident, redist_policy_ident_decode,
+    config_redistribute_kernel, config_redistribute_kernel_metric,
+    config_redistribute_kernel_policy, config_redistribute_static,
+    config_redistribute_static_metric, config_redistribute_static_policy, redist_policy_ident,
+    redist_policy_ident_decode,
 };
 use crate::bgp::route::ORIGINATED_PEER;
 use crate::config::{Args, ConfigOp};
@@ -33,6 +35,8 @@ const V6L: AfiSafi = AfiSafi {
 
 /// The path-id a redistributed static route is stored under.
 const STATIC: u32 = 2;
+/// The path-id a redistributed kernel route is stored under.
+const KERNEL: u32 = 5;
 /// The RIB's cost of every route delivered here.
 const COST: u32 = 10;
 /// The tag the policies of the scenarios keep out.
@@ -106,10 +110,16 @@ impl Lab {
     /// The policy task's answer for `name`, bound to the static row of
     /// `fam`: its definition, `None` when there is none.
     async fn answer(&mut self, fam: AfiSafi, name: &str, list: Option<PolicyList>) {
+        let ident = redist_policy_ident(fam, BgpRedistSource::Static).unwrap();
+        self.answer_ident(ident, name, list).await;
+    }
+
+    /// [`Self::answer`] for the row watched under `ident`.
+    async fn answer_ident(&mut self, ident: usize, name: &str, list: Option<PolicyList>) {
         self.bgp
             .process_policy_msg(PolicyRx::PolicyList {
                 name: name.to_string(),
-                ident: redist_policy_ident(fam, BgpRedistSource::Static).unwrap(),
+                ident,
                 policy_type: PolicyType::Redistribute,
                 policy_list: list,
             })
@@ -120,6 +130,11 @@ impl Lab {
     /// The RIB delivers static routes `(prefix, tag)` to `redistribute
     /// static`, at cost [`COST`].
     async fn deliver_static(&mut self, routes: &[(&str, u32)]) {
+        self.deliver_as(RibType::Static, routes).await;
+    }
+
+    /// [`Self::deliver_static`] for the routes of `rtype`.
+    async fn deliver_as(&mut self, rtype: RibType, routes: &[(&str, u32)]) {
         let mut v4 = Vec::new();
         let mut v6 = Vec::new();
         for (prefix, tag) in routes {
@@ -143,12 +158,10 @@ impl Lab {
             }
         }
         if !v4.is_empty() {
-            self.bgp
-                .route_redist_add(RibType::Static, RouteBatch::V4(v4));
+            self.bgp.route_redist_add(rtype, RouteBatch::V4(v4));
         }
         if !v6.is_empty() {
-            self.bgp
-                .route_redist_add(RibType::Static, RouteBatch::V6(v6));
+            self.bgp.route_redist_add(rtype, RouteBatch::V6(v6));
         }
         self.settle().await;
     }
@@ -156,6 +169,11 @@ impl Lab {
     /// The Loc-RIB row of the static route to `prefix` in `fam`, in the
     /// table main reads; `None` when it is not originated.
     fn originated(&self, fam: AfiSafi, prefix: &str) -> Option<BgpRib> {
+        self.originated_as(fam, prefix, STATIC)
+    }
+
+    /// [`Self::originated`] for the source stored under `remote_id`.
+    fn originated_as(&self, fam: AfiSafi, prefix: &str, remote_id: u32) -> Option<BgpRib> {
         let rows = match (fam.safi, prefix.parse::<IpNet>().unwrap()) {
             (Safi::Unicast, IpNet::V4(p)) => self.bgp.shard.v4.0.get(&p),
             (Safi::Unicast, IpNet::V6(p)) => self.bgp.shard.v6.0.get(&p),
@@ -165,14 +183,19 @@ impl Lab {
         };
         rows.and_then(|rows| {
             rows.iter()
-                .find(|row| row.ident == ORIGINATED_PEER && row.remote_id == STATIC)
+                .find(|row| row.ident == ORIGINATED_PEER && row.remote_id == remote_id)
                 .cloned()
         })
     }
 
     /// The MED the static route to `prefix` is originated with in `fam`.
     fn med(&self, fam: AfiSafi, prefix: &str) -> Option<u32> {
-        self.originated(fam, prefix)
+        self.med_of(fam, prefix, STATIC)
+    }
+
+    /// [`Self::med`] for the source stored under `remote_id`.
+    fn med_of(&self, fam: AfiSafi, prefix: &str, remote_id: u32) -> Option<u32> {
+        self.originated_as(fam, prefix, remote_id)
             .and_then(|row| row.attr.med.as_ref().map(|med| med.med))
     }
 }
@@ -990,4 +1013,56 @@ async fn the_order_of_a_row_and_its_leaves_does_not_matter() {
     lab.static_metric(V6U, 20, ConfigOp::Set);
     lab.redist_static(V6U, ConfigOp::Delete);
     assert!(lab.asked().is_empty());
+}
+
+/// `redistribute kernel` in every family: the RIB is asked for kernel
+/// routes once per AFI, a delivered route is originated beside a static
+/// one with the row's metric and policy, and goes with the row.
+#[tokio::test]
+async fn a_kernel_row_originates_as_a_static_row_does() {
+    for n in SHARDS {
+        for (fam, prefix) in [
+            (V4U, "10.50.2.0/24"),
+            (V6U, "2001:db8:50:2::/64"),
+            (V4L, "10.50.2.0/24"),
+            (V6L, "2001:db8:50:2::/64"),
+        ] {
+            let mut lab = Lab::with_addresses(n);
+            let mut task = lab.policy_task();
+            let af = family(fam);
+            config_redistribute_kernel(&mut lab.bgp, words(&[af]), ConfigOp::Set).unwrap();
+            assert!(
+                lab.bgp
+                    .redist_subscribed
+                    .contains(&(fam.afi, BgpRedistSource::Kernel))
+            );
+            config_redistribute_kernel_metric(&mut lab.bgp, words(&[af, "0"]), ConfigOp::Set)
+                .unwrap();
+            lab.commit().await;
+            lab.deliver_as(RibType::Kernel, &[(prefix, 0)]).await;
+            assert_eq!(lab.med_of(fam, prefix, KERNEL), Some(0), "N={n} {af}");
+            assert_eq!(lab.med_of(fam, prefix, STATIC), None, "N={n} {af}");
+
+            // A name nothing defines keeps the route out.
+            config_redistribute_kernel_policy(&mut lab.bgp, words(&[af, "P"]), ConfigOp::Set)
+                .unwrap();
+            let Ok(crate::policy::Message::Register { ident, name, .. }) = task.try_recv() else {
+                panic!("N={n} {af}: the policy is not registered");
+            };
+            assert_eq!(name, "P");
+            assert_eq!(
+                redist_policy_ident_decode(ident),
+                Some((fam, BgpRedistSource::Kernel))
+            );
+            lab.answer_ident(ident, "P", None).await;
+            assert_eq!(lab.med_of(fam, prefix, KERNEL), None, "N={n} {af}");
+            lab.answer_ident(ident, "P", Some(deny_tag_7())).await;
+            assert_eq!(lab.med_of(fam, prefix, KERNEL), Some(55), "N={n} {af}");
+
+            config_redistribute_kernel(&mut lab.bgp, words(&[af]), ConfigOp::Delete).unwrap();
+            lab.commit().await;
+            assert_eq!(lab.med_of(fam, prefix, KERNEL), None, "N={n} {af}");
+            assert!(lab.bgp.redist_subscribed.is_empty());
+        }
+    }
 }

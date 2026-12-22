@@ -77,6 +77,7 @@
   - [BFD](ch-02-08-bgp-bfd.md)
   - [Route Reflector](ch-02-09-bgp-route-reflector.md)
   - [RIB Sharding (Parallel Route Processing)](ch-02-31-bgp-rib-sharding.md)
+  - [Route Redistribution](ch-02-53-bgp-redistribution.md)
   - [BGP Monitoring Protocol (BMP)](ch-02-50-bgp-bmp.md)
   - [Monitoring BGP with SNMP](ch-02-52-bgp-snmp.md)
   - [RPKI Origin Validation](ch-02-51-bgp-rpki.md)
