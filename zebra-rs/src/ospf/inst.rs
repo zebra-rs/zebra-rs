@@ -3566,10 +3566,10 @@ impl Ospf<Ospfv2> {
         // omitting it stays interop-safe; wiring the Nt-bit is left to
         // the NSSA-translator work.
         if self.is_abr() {
-            router_lsa.flags |= 0x0001;
+            router_lsa.flags |= ospf_packet::ROUTER_LSA_FLAG_B;
         }
         if self.is_asbr() {
-            router_lsa.flags |= 0x0002;
+            router_lsa.flags |= ospf_packet::ROUTER_LSA_FLAG_E;
         }
         // RFC 2328 §12.4.2 V-bit (0x04): set in the *transit area's*
         // Router-LSA when this router is the endpoint of one or more
@@ -3580,7 +3580,7 @@ impl Ospf<Ospfv2> {
                 && l.nbrs.values().any(|n| n.advertised_full())
         });
         if vl_full_through_area {
-            router_lsa.flags |= 0x0004;
+            router_lsa.flags |= ospf_packet::ROUTER_LSA_FLAG_V;
         }
 
         // RFC 6987 stub router: transit links (P2p / Transit /
@@ -4682,7 +4682,6 @@ impl Ospf<Ospfv2> {
         area_a: Ipv4Addr,
         attached: &[Ipv4Addr],
     ) -> BTreeMap<Ipv4Addr, u32> {
-        const E_BIT: u16 = 0x0002;
         const LS_INFINITY: u32 = 0x00FF_FFFF;
 
         let mut desired: BTreeMap<Ipv4Addr, u32> = BTreeMap::new();
@@ -4702,7 +4701,7 @@ impl Ospf<Ospfv2> {
                 let OspfLsp::Router(ref body) = lsa.data.lsp else {
                     continue;
                 };
-                if (body.flags & E_BIT) == 0 {
+                if (body.flags & ospf_packet::ROUTER_LSA_FLAG_E) == 0 {
                     continue;
                 }
                 let asbr_id = lsa.data.h.adv_router;
@@ -5773,9 +5772,8 @@ impl Ospf<Ospfv2> {
                         let OspfLsp::Router(ref body) = lsa.data.lsp else {
                             return None;
                         };
-                        // B-bit (bit 0, mask 0x01) in Router-LSA
-                        // flags = peer is an ABR.
-                        if (body.flags & 0x0001) == 0 {
+                        // B-bit in Router-LSA flags = peer is an ABR.
+                        if (body.flags & ospf_packet::ROUTER_LSA_FLAG_B) == 0 {
                             return None;
                         }
                         // Skip our own Router-LSA when present —
@@ -23203,7 +23201,7 @@ mod max_age_removal_tests {
         let mut abr = OspfLsa::from(
             OspfLsaHeader::new(OspfLsType::Router, higher, higher),
             OspfLsp::Router(RouterLsa {
-                flags: 0x0001,
+                flags: ospf_packet::ROUTER_LSA_FLAG_B,
                 links: vec![],
             }),
         );
@@ -25231,7 +25229,7 @@ mod gr_helper_tests {
     }
 
     /// `adv`'s OSPFv2 Router-LSA.
-    fn v2_router(adv: Ipv4Addr, flags: u16, seq: u32) -> OspfLsa {
+    fn v2_router(adv: Ipv4Addr, flags: u8, seq: u32) -> OspfLsa {
         let mut h = OspfLsaHeader::new(OspfLsType::Router, adv, adv);
         h.ls_seq_number = seq;
         let body = RouterLsa {
@@ -31114,3 +31112,7 @@ mod virtual_link_tests {
         assert_eq!(lab.hellos().await, [peer]);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/router_lsa_flags.rs"]
+mod router_lsa_flags_tests;

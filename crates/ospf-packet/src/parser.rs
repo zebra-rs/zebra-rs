@@ -816,9 +816,17 @@ impl OspfRouterTOS {
     }
 }
 
+/// Router-LSA flag bits (RFC 2328 §A.4.2): this router is an area border
+/// router, an AS boundary router, the endpoint of a virtual link.
+pub const ROUTER_LSA_FLAG_B: u8 = 0x01;
+pub const ROUTER_LSA_FLAG_E: u8 = 0x02;
+pub const ROUTER_LSA_FLAG_V: u8 = 0x04;
+
 #[derive(Debug, Clone, Default)]
 pub struct RouterLsa {
-    pub flags: u16,
+    /// The `ROUTER_LSA_FLAG_*` bits: the first octet of the body. The
+    /// second is always zero.
+    pub flags: u8,
     pub links: Vec<RouterLsaLink>,
 }
 
@@ -827,7 +835,8 @@ impl ParseBe<RouterLsa> for RouterLsa {
         // The wire `# links` count is informational; the link records are
         // parsed by consuming the rest of the LSA, and the authoritative count
         // on emit is `links.len()`, so it is not stored.
-        let (input, flags) = be_u16(input)?;
+        let (input, flags) = be_u8(input)?;
+        let (input, _zero) = be_u8(input)?;
         let (input, _num_links) = be_u16(input)?;
         let (input, links) = parse_router_links(input)?;
         Ok((input, RouterLsa { flags, links }))
@@ -836,12 +845,13 @@ impl ParseBe<RouterLsa> for RouterLsa {
 
 impl RouterLsa {
     pub fn lsa_len(&self) -> u16 {
-        // flags (2) + # links (2) + sum of link lengths
+        // flags (1) + zero (1) + # links (2) + sum of link lengths
         4 + self.links.iter().map(|l| l.lsa_len()).sum::<u16>()
     }
 
     pub fn emit(&self, buf: &mut BytesMut) {
-        buf.put_u16(self.flags);
+        buf.put_u8(self.flags);
+        buf.put_u8(0);
         buf.put_u16(self.links.len().min(u16::MAX as usize) as u16);
         for link in &self.links {
             link.emit(buf);

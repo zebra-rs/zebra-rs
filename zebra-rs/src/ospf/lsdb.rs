@@ -1280,7 +1280,7 @@ mod change_tests {
     }
 
     /// ADV's OSPFv2 Router-LSA.
-    fn v2_router(flags: u16, seq: u32, options: u8) -> OspfLsa {
+    fn v2_router(flags: u8, seq: u32, options: u8) -> OspfLsa {
         let mut h = OspfLsaHeader::new(OspfLsType::Router, ADV, ADV);
         h.ls_seq_number = seq;
         h.options = options;
