@@ -48,4 +48,6 @@ built-in check of the per-MT → base → default fallback chain.
 | LSPs carry the multi-topology TLVs | |
 | MT IPv6 Reachability carries the per-MT interface metric | |
 | MT metric falls back to the default for an interface without an override | |
+| A changed per-MT metric is advertised at once | |
+| Multi-topology turned off and on again on running routers is advertised at once | |
 | Teardown topology | |

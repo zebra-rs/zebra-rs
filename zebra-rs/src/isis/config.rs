@@ -2034,7 +2034,11 @@ fn config_gr_restarter_enabled(isis: &mut Isis, mut args: Args, op: ConfigOp) ->
 // classic dual-flavour matrix never landed in any operator's running
 // config. Set with `ipv6-unicast` flips MT on for that topology;
 // delete clears both the flag and the set.
+/// A change asks for the router LSP, which says what topologies this router
+/// is in, and for an SPF run, which computes the IPv6 routes in one topology
+/// or the other. Nothing else would until the next refresh.
 fn config_mt(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
+    let prev = (isis.config.mt_enabled, isis.config.mt_topologies.clone());
     if op.is_set() {
         let id_str = args.string()?;
         let id = MtId::from_str(&id_str).ok()?;
@@ -2044,6 +2048,16 @@ fn config_mt(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
     } else {
         isis.config.mt_enabled = false;
         isis.config.mt_topologies.clear();
+    }
+    if (isis.config.mt_enabled, &isis.config.mt_topologies) == (prev.0, &prev.1) {
+        return Some(());
+    }
+
+    for level in [Level::L1, Level::L2] {
+        if has_level(isis.config.is_type(), level) {
+            let _ = isis.tx.send(Message::LspOriginate(level, None));
+            let _ = isis.tx.send(Message::SpfCalc(level));
+        }
     }
     Some(())
 }
@@ -3009,3 +3023,7 @@ mod min_lsp_arrival_time_tests {
         assert_eq!(isis.config.min_lsp_arrival_time(), None);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/multi_topology_config.rs"]
+mod multi_topology_config_tests;
