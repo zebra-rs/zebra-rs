@@ -455,10 +455,18 @@ fn underlay_entry(entries: &RibEntries) -> Option<&crate::rib::entry::RibEntry> 
 /// resolution. An IGP route has its egress from the IGP alone. A static
 /// route has one it was resolved to, maybe through BGP, and a kernel or
 /// DHCP route may be a shadow of what BGP installed.
+///
+/// Only the address and interface are taken, so of a route with a TI-LFA
+/// repair it is the shortest path, also while the repair is promoted: the
+/// first hop of a repair may send a packet without the repair's labels
+/// straight back.
 fn igp_egress(entries: &RibEntries) -> Option<(IpAddr, u32)> {
     let e = underlay_entry(entries).filter(|e| matches!(e.rtype, RibType::Ospf | RibType::Isis))?;
-    entry_unis(&e.nexthop)
-        .into_iter()
+    let unis = match &e.nexthop {
+        Nexthop::Protect(p) => p.shortest_path().iter_unis().collect(),
+        nexthop => entry_unis(nexthop),
+    };
+    unis.into_iter()
         .filter(|u| u.valid && u.segs.is_empty())
         .find_map(|u| Some((u.addr, u.ifindex().filter(|i| *i != 0)?)))
 }
@@ -1114,6 +1122,7 @@ mod tests {
                 primary: NexthopMember::Uni(primary),
                 backup: NexthopMember::Uni(backup),
                 gid: 0,
+                promoted: false,
             });
             e
         }

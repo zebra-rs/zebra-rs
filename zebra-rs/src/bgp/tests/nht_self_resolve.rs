@@ -1571,6 +1571,78 @@ async fn a_loopback_route_goes_and_comes_with_the_igp_route_under_it() {
     assert_eq!(l.egress("10.99.0.0/24"), [8]);
 }
 
+/// The IS-IS SR-MPLS route to the loopback as IS-IS installs it: the
+/// shortest path over eth1, and a TI-LFA repair over eth2 that reaches the
+/// loopback only with its label stack. `promoted` is `fast-reroute
+/// backup-as-primary`.
+fn isis_with_repair(promoted: bool) -> crate::rib::entry::RibEntry {
+    use crate::isis::Level;
+    use crate::isis::rib::{SpfNexthop, SpfRoute, V4, make_rib_entry};
+    use crate::isis::tilfa::RepairPathMpls;
+    use crate::rib::Label;
+    let primary = SpfNexthop::<V4> {
+        ifindex: 7,
+        adjacency: false,
+        sys_id: None,
+        backup: Some(RepairPathMpls {
+            ifindex: 8,
+            addr: "10.1.2.1".parse().unwrap(),
+            labels: [16500, 15003, 16101].map(Label::Explicit).to_vec(),
+        }),
+    };
+    let route = SpfRoute::<V4> {
+        metric: 20,
+        nhops: BTreeMap::from([(SPINE_LINK.parse().unwrap(), primary)]),
+        sid: Some(16101),
+        prefix_sid: None,
+        no_php: false,
+        dest_vertex: None,
+        external: false,
+        down: false,
+        backup_as_primary: promoted,
+    };
+    make_rib_entry(&route, Level::L2)
+}
+
+/// `fast-reroute backup-as-primary` puts the repair in the primary slot of
+/// the IS-IS route under the BGP one. A BGP route is installed without the
+/// labels of the repair, so it is not attached to the repair's first hop,
+/// whose own shortest path may lead back here: it keeps the shortest path.
+#[tokio::test]
+async fn a_loopback_route_is_not_attached_to_a_promoted_repair() {
+    for shards in [1, 2] {
+        let mut l = Loop::new(shards);
+        let (overlay, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+        l.add(LOOPBACK, isis_with_repair(false)).await;
+        announce(&mut l.bgp, overlay, &[LOOPBACK, "10.99.0.0/24"], SPINE_LO);
+        l.converge().await;
+        for promoted in [false, true, false] {
+            l.add(LOOPBACK, isis_with_repair(promoted)).await;
+            l.converge().await;
+            for prefix in [LOOPBACK, "10.99.0.0/24"] {
+                assert_eq!(
+                    l.egress(prefix),
+                    [7],
+                    "N={shards}, promoted {promoted}: {prefix}"
+                );
+            }
+        }
+    }
+}
+
+/// The same with the repair promoted before BGP has the route.
+#[tokio::test]
+async fn a_new_loopback_route_is_not_attached_to_a_promoted_repair() {
+    let mut l = Loop::new(1);
+    let (overlay, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+    l.add(LOOPBACK, isis_with_repair(true)).await;
+    announce(&mut l.bgp, overlay, &[LOOPBACK, "10.99.0.0/24"], SPINE_LO);
+    l.converge().await;
+    for prefix in [LOOPBACK, "10.99.0.0/24"] {
+        assert_eq!(l.egress(prefix), [7], "{prefix}");
+    }
+}
+
 /// An SR-MPLS policy <`color`, `endpoint`> with one segment.
 fn sr_policy(bgp: &mut Bgp, color: u32, endpoint: &str, label: u32) {
     use crate::bgp::sr_policy::{CandidatePath, CandidatePathKey, SrPolicyKey};

@@ -4313,6 +4313,7 @@ mod tests {
             primary: NexthopMember::Multi(multi),
             backup: NexthopMember::Uni(backup),
             gid: 0,
+            promoted: false,
         });
 
         let mut nmap = NexthopMap::default();
@@ -4363,6 +4364,7 @@ mod tests {
                 primary: NexthopMember::Uni(primary),
                 backup: NexthopMember::Uni(backup),
                 gid: 0,
+                promoted: false,
             });
             entry
         };
@@ -4421,6 +4423,7 @@ mod tests {
             primary: NexthopMember::Uni(primary),
             backup: NexthopMember::Uni(backup),
             gid: 0,
+            promoted: false,
         });
 
         let mut nmap = NexthopMap::default();
@@ -4558,6 +4561,7 @@ mod tests {
             primary: NexthopMember::Uni(primary),
             backup: NexthopMember::Uni(backup),
             gid: 0,
+            promoted: false,
         });
 
         let mut nmap = NexthopMap::default();
@@ -4601,6 +4605,7 @@ mod tests {
                 primary: NexthopMember::Uni(primary),
                 backup: NexthopMember::Uni(backup),
                 gid: 0,
+                promoted: false,
             });
             entry
         };
@@ -4735,6 +4740,7 @@ mod tests {
             primary: NexthopMember::Uni(primary),
             backup: NexthopMember::Uni(backup),
             gid: 0,
+            promoted: false,
         });
 
         let mut nmap = NexthopMap::default();
@@ -4782,6 +4788,7 @@ mod tests {
             primary: NexthopMember::Multi(multi),
             backup: NexthopMember::Uni(backup),
             gid: 0,
+            promoted: false,
         });
 
         let mut nmap = NexthopMap::default();
@@ -4823,6 +4830,7 @@ mod tests {
             primary: NexthopMember::Multi(multi),
             backup: NexthopMember::Uni(backup),
             gid: 0,
+            promoted: false,
         });
 
         let mut nmap = NexthopMap::default();
@@ -4874,6 +4882,7 @@ mod tests {
             primary: NexthopMember::Uni(primary),
             backup: NexthopMember::Uni(backup),
             gid: 0,
+            promoted: false,
         });
 
         let mut nmap = NexthopMap::default();
@@ -4931,6 +4940,7 @@ mod tests {
                 primary: NexthopMember::Uni(primary),
                 backup: NexthopMember::Uni(backup),
                 gid: 0,
+                promoted: false,
             });
             e
         }
@@ -5018,6 +5028,7 @@ mod tests {
                 primary: NexthopMember::Uni(primary),
                 backup: NexthopMember::Uni(backup),
                 gid: 0,
+                promoted: false,
             });
             e
         }
@@ -5287,6 +5298,7 @@ mod tests {
             primary: NexthopMember::Uni(uni("10.0.0.1", 20)),
             backup: NexthopMember::Uni(uni("10.0.0.2", 30)),
             gid: 0,
+            promoted: false,
         }));
         assert_eq!(
             uncovered_priorities(&protected, &c, false),
@@ -5378,6 +5390,7 @@ mod tests {
             primary: member(0),
             backup: member(1),
             gid: 0,
+            promoted: false,
         }));
         assert_eq!(kernel_priorities(&protected, true), [1, 2]);
         assert_eq!(kernel_priorities(&protected, false), [0, 1]);

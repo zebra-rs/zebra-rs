@@ -332,9 +332,26 @@ pub struct NexthopProtect {
     // can't nest, so a Multi primary's ECMP group is itself the
     // switch point). See docs/design/nexthop-protect-kernel-failover.md.
     pub gid: usize,
+
+    // The repair holds the primary slot and the shortest path the backup
+    // one (`fast-reroute backup-as-primary`). RIB-internal: show output
+    // goes by the slots.
+    #[serde(skip)]
+    pub promoted: bool,
 }
 
 impl NexthopProtect {
+    /// The shortest path of the IGP, whichever slot it is in. A packet
+    /// without the path's labels gets to the prefix by this one, while a
+    /// repair may need its labels or segments.
+    pub fn shortest_path(&self) -> &NexthopMember {
+        if self.promoted {
+            &self.backup
+        } else {
+            &self.primary
+        }
+    }
+
     /// Members in install order with their protection role, as
     /// `(member, is_backup)`. Keeps the role decision in one place
     /// for the show / JSON renderers.
@@ -466,6 +483,7 @@ mod tests {
             primary: NexthopMember::Multi(multi),
             backup: NexthopMember::Uni(mk_uni("10.0.0.5", 21)),
             gid: 0,
+            promoted: false,
         };
         let addrs: Vec<_> = pro.iter_unis().map(|u| u.addr.to_string()).collect();
         assert_eq!(addrs, vec!["10.0.0.1", "10.0.0.2", "10.0.0.5"]);
@@ -477,6 +495,7 @@ mod tests {
             primary: NexthopMember::Uni(mk_uni("10.0.0.1", 20)),
             backup: NexthopMember::Uni(mk_uni("10.0.0.5", 21)),
             gid: 0,
+            promoted: false,
         };
         let roles: Vec<bool> = pro.roles().iter().map(|(_, b)| *b).collect();
         assert_eq!(roles, vec![false, true]);
