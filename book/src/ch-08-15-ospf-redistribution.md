@@ -32,6 +32,7 @@ router ospf {
 | `connected` | presence container | — (absent = off) |
 | `static` | presence container | — (absent = off) |
 | `kernel` | presence container | — (absent = off) |
+| `dhcp` | presence container | — (absent = off) |
 | `isis` | presence container | — (absent = off) |
 | `bgp` | presence container | — (absent = off) |
 | `table` | list, key `id` (1..65535) | — (empty = off) |
@@ -49,13 +50,66 @@ that VRF's routes.
 `kernel` is what other programs put in the main table, shown as `K` in
 `show ip route`. A `proto bgp` route is left out, whoever installed it: it
 is another BGP daemon's, or was left by an earlier run of zebra-rs. DHCP
-routes (`D`) are left out too.
+routes (`D`) are left out too; they are a source of their own, `dhcp`.
 
 A prefix has one Type-5, however many sources have it. A route that moves
 from one source to another keeps its LSA, with the `metric` and
 `metric-type` of the new source. When several want the prefix at once,
 `default-information originate` decides first (for 0.0.0.0/0), then
 `table`, then the other sources.
+
+## DHCP routes (`redistribute dhcp`)
+
+`dhcp` is every route shown as `D` in `show ip route`: those of
+[zebra-rs's own client](ch-00-10-dhcp-client.md), and those another
+program's client installed (`proto dhcp`). They are the default route and
+the classless static routes of a lease, and in OSPFv3 a delegated prefix.
+They are withdrawn when the lease ends.
+
+A leased default route is one of them. To keep it in, deny it in a
+`route-map`:
+
+```yaml
+prefix-set:
+- name: DEFAULT
+  prefixes:
+  - prefix: 0.0.0.0/0
+    le: 0
+policy:
+- name: DHCP-OUT
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: DEFAULT
+  - number: 20
+    action: permit
+router:
+  ospf:
+    redistribute:
+      dhcp:
+        route-map: DHCP-OUT
+```
+
+`le: 0` limits the entry to the default route itself. Without it the entry
+matches every longer prefix too, which is every route.
+
+**Two routers with a leased default each.** Only a selected route is
+redistributed, and a lease's routes have distance 210, above OSPF's 110.
+When both routers redistribute `dhcp`, each prefers the default the other
+announces. For a few seconds the two point at each other, then one of them
+withdraws its own and sends its traffic to the other's uplink. For both to
+use their own uplink, set the lease's `default-route-distance` below 110:
+
+```yaml
+interface:
+- if-name: wan0
+  ipv4:
+    address:
+    - dhcp
+    dhcp-options:
+      default-route-distance: 100
+```
 
 ## Kernel routing tables (`redistribute table`)
 
@@ -211,8 +265,8 @@ semantics.
 
 ## OSPFv3
 
-`router ospfv3` exposes the same five instance-level redistribute
-sources (connected, static, kernel, isis, bgp) with the same
+`router ospfv3` exposes the same six instance-level redistribute
+sources (connected, static, kernel, dhcp, isis, bgp) with the same
 `metric` / `metric-type` / `route-map` leaves — including the live
 route-map re-application. The `table` source is the one exception:
 it is OSPFv2-only, matching FRR, where `ospf6d` has no

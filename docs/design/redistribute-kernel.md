@@ -1,6 +1,6 @@
 # `redistribute kernel` in the default BGP instance, and `redistribute dhcp`
 
-**Status: PRs 1 to 3 of §7 are built; the rest is design. Decided on
+**Status: PRs 1 to 4 of §7 are built; the rest is design. Decided on
 2026-12-22: DHCP routes are not kernel routes and get a source of their
 own (D1), no protocol redistributes `proto bgp` kernel routes (D5),
 scope-link routes are typed by protocol number (D6), and IS-IS is in scope
@@ -358,6 +358,13 @@ After it, `dhcp` is one `ospf_redist_handlers!` (and
 `ospfv3_redist_handlers!`) block, the YANG container, and `Dhcp => 6` in
 `redist_rtype_ident`, whose fallback is a shared 0 as well.
 
+**Two ASBRs with a leased default each** (seen on a live pair): a lease has
+distance 210, OSPF 110, so each router prefers the default the other
+announces. The two pointed at each other for 3 seconds, then one withdrew
+its own and used the other's uplink. With `default-route-distance` 100 on
+both, each kept its own. This is what the distances say, for any source
+above 110, and not special to `dhcp`; the book describes it.
+
 ### 5.4 IS-IS: apply the policy first
 
 `redistribute <source> policy <name>` in IS-IS stores the name and
@@ -414,7 +421,7 @@ same burst to arrive, so that it cannot pass on an empty table.
 | 1 (built) | The RIB redistributes no `proto bgp` kernel route (D5), which changes OSPF. `redistribute kernel` in the default BGP instance. A book chapter on BGP redistribution. Closes the main request of #2919 | – |
 | 2 (built) | The `dhcp` source in the RIB (D2, D3), and in BGP: default instance and VRF. Answers the DHCP question of #2919 | 1 |
 | 3 (built) | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
-| 4 | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
+| 4 (built) | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
 | 5 | IS-IS applies the redistribute `policy` (§5.4) | – |
 | 6 | `redistribute dhcp` in IS-IS | 2, 5 |
 | 7 | Type scope-link routes by protocol number (D6) | – |

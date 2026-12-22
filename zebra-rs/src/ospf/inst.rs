@@ -512,7 +512,7 @@ pub struct Ospf<V: OspfVersion = Ospfv2> {
     /// both maps; a v2 instance leaves this empty.
     pub redist_v6: BTreeMap<(crate::rib::RibType, ipnet::Ipv6Net), crate::rib::RouteEntryV6>,
     /// Instance-level `redistribute <source>` knobs, keyed by the RIB
-    /// route type (connected / static / kernel / isis / bgp). An entry
+    /// route type (connected / static / kernel / dhcp / isis / bgp). An entry
     /// enables Type-5 AS-External origination (FA=0) for every route of
     /// that source in `redist_v4` / `redist_v6`; removing it stops and
     /// flushes. In a per-VRF instance the bgp source injects the
@@ -3081,6 +3081,7 @@ fn redist_rtype_ident(rtype: crate::rib::RibType) -> usize {
         RibType::Kernel => 3,
         RibType::Isis => 4,
         RibType::Bgp => 5,
+        RibType::Dhcp => 6,
         _ => 0,
     }
 }
@@ -5436,8 +5437,8 @@ impl Ospf<Ospfv2> {
     /// Rebuild self-originated Type-5 AS-External LSAs for one
     /// instance-level `redistribute <source>` knob from `redist_v4`.
     /// Idempotent: originates missing, refreshes changed, flushes stale.
-    /// Generic over the source — connected, static, kernel, isis, and
-    /// bgp all share this body; for a per-VRF instance the bgp source
+    /// Generic over the source — connected, static, kernel, dhcp, isis,
+    /// and bgp all share this body; for a per-VRF instance the bgp source
     /// carries the VPNv4 routes BGP imported into the VRF (the L3VPN
     /// PE-CE down direction).
     pub fn as_external_redist_resync(&mut self, rtype: crate::rib::RibType) {
@@ -31108,3 +31109,7 @@ mod nssa_translation_tests;
 #[cfg(test)]
 #[path = "tests/link_state_id.rs"]
 mod link_state_id_tests;
+
+#[cfg(test)]
+#[path = "tests/redistribute_dhcp.rs"]
+mod redistribute_dhcp_tests;

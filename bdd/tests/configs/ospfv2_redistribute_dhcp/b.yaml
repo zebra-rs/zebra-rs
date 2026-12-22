@@ -1,0 +1,28 @@
+# ASBR with a DHCP client on wan0. The metric says which source a route has.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.2/32
+- if-name: etha
+  ipv4:
+    address: 10.0.12.2/30
+- if-name: wan0
+  ipv4:
+    address:
+    - dhcp
+router:
+  ospf:
+    router-id: 10.0.0.2
+    redistribute:
+      static:
+        metric: 40
+      dhcp:
+        metric: 20
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: lo
+        enabled: true
+      - if-name: etha
+        enabled: true
+        network-type: point-to-point
