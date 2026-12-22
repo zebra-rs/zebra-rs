@@ -17975,6 +17975,19 @@ pub fn route_update_ipv4(
     // Build attributes
     let mut attrs = (*rib.attr).clone();
 
+    // A VRF import keeps the remote service SID for PE forwarding.
+    // A plain IPv4 CE should resolve our next hop, not the provider SID.
+    if rib.vrf_imported
+        && rib.nexthop.is_none()
+        && let Some(ps) = &mut attrs.prefix_sid
+    {
+        ps.tlvs
+            .retain(|tlv| !matches!(tlv, bgp_packet::PrefixSidTlv::Srv6L3Service(_)));
+        if ps.tlvs.is_empty() {
+            attrs.prefix_sid = None;
+        }
+    }
+
     // 1. Origin.  Pass through
 
     // 2. AS_PATH
@@ -43164,3 +43177,7 @@ mod vxlan_type5_tests {
 #[cfg(test)]
 #[path = "tests/srv6_evpn_transposition.rs"]
 mod srv6_evpn_transposition_tests;
+
+#[cfg(test)]
+#[path = "tests/ce_service_sid.rs"]
+mod ce_service_sid;
