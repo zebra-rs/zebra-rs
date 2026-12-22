@@ -18,6 +18,7 @@ use crate::{
     many0_complete,
 };
 
+use super::prefix::parse_sid_sub2s;
 use super::{Behavior, IsisNeighCode, IsisSub2Tlv, IsisSubTlvUnknown};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
@@ -1091,7 +1092,7 @@ impl ParseBe<IsisSubSrv6EndXSid> for IsisSubSrv6EndXSid {
         let (input, weight) = be_u8(input)?;
         let (input, behavior) = be_u16(input)?;
         let (input, sid) = Ipv6Addr::parse_be(input)?;
-        let (input, sub2s) = parse_sub_block(input, IsisSub2Tlv::parse_subs)?;
+        let (input, sub2s) = parse_sid_sub2s(input)?;
         Ok((
             input,
             Self {
@@ -1151,7 +1152,7 @@ impl ParseBe<IsisSubSrv6LanEndXSid> for IsisSubSrv6LanEndXSid {
         let (input, weight) = be_u8(input)?;
         let (input, behavior) = be_u16(input)?;
         let (input, sid) = Ipv6Addr::parse_be(input)?;
-        let (input, sub2s) = parse_sub_block(input, IsisSub2Tlv::parse_subs)?;
+        let (input, sub2s) = parse_sid_sub2s(input)?;
         Ok((
             input,
             Self {

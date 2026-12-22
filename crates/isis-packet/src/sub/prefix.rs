@@ -114,7 +114,7 @@ impl ParseBe<IsisSubSrv6EndSid> for IsisSubSrv6EndSid {
         let (input, flags) = be_u8(input)?;
         let (input, behavior) = be_u16(input)?;
         let (input, sid) = Ipv6Addr::parse_be(input)?;
-        let (input, sub2s) = parse_sub_block(input, IsisSub2Tlv::parse_subs)?;
+        let (input, sub2s) = parse_sid_sub2s(input)?;
         Ok((
             input,
             Self {
@@ -277,22 +277,43 @@ pub struct IsisSub2SidStructure {
     pub arg_len: u8,
 }
 
+impl IsisSub2SidStructure {
+    /// The four parts describe one 128-bit SID (RFC 8986 §3.1).
+    fn fits_sid(&self) -> bool {
+        [self.lb_len, self.ln_len, self.fun_len, self.arg_len]
+            .into_iter()
+            .map(u16::from)
+            .sum::<u16>()
+            <= 128
+    }
+}
+
+/// Parse the sub-sub-TLV block of an SRv6 End, End.X or LAN End.X SID.
+///
+/// RFC 9352 §9: when the four sizes of a SID Structure add up to more
+/// than 128 bits, "the parent sub-TLV MUST be ignored by the receiver".
+/// The error fails the parent's parser, and its registry keeps the
+/// parent as `Unknown`.
+pub(super) fn parse_sid_sub2s(input: &[u8]) -> IResult<&[u8], Vec<IsisSub2Tlv>> {
+    let (rest, sub2s) = parse_sub_block(input, IsisSub2Tlv::parse_subs)?;
+    if sub2s
+        .iter()
+        .any(|sub2| matches!(sub2, IsisSub2Tlv::SidStructure(s) if !s.fits_sid()))
+    {
+        return Err(nom::Err::Error(nom::error::make_error(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
+    Ok((rest, sub2s))
+}
+
 impl ParseBe<IsisSub2SidStructure> for IsisSub2SidStructure {
     fn parse_be(input: &[u8]) -> IResult<&[u8], Self> {
         let (input, lb_len) = be_u8(input)?;
         let (input, ln_len) = be_u8(input)?;
         let (input, fun_len) = be_u8(input)?;
         let (input, arg_len) = be_u8(input)?;
-        // The four parts describe one 128-bit SID (RFC 9352 §9 /
-        // RFC 8986 §3.1); a sum over 128 bits is malformed — reject so
-        // the registry degrades it to Unknown rather than handing
-        // consumers an impossible layout.
-        if lb_len as usize + ln_len as usize + fun_len as usize + arg_len as usize > 128 {
-            return Err(nom::Err::Error(nom::error::make_error(
-                input,
-                nom::error::ErrorKind::Verify,
-            )));
-        }
         Ok((
             input,
             Self {
@@ -1470,6 +1491,10 @@ impl TlvEmitter for IsisTlvSrv6 {
 mod rfc9352_locator_tests;
 
 #[cfg(test)]
+#[path = "tests/rfc9352_sid_structure.rs"]
+mod rfc9352_sid_structure_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1565,22 +1590,6 @@ mod tests {
             panic!("expected PrefixSid");
         };
         assert_eq!(p.sid, SidLabelValue::Label(16001));
-    }
-
-    /// Follow-up #3: the SID Structure's four parts must fit one
-    /// 128-bit SID; an over-128 claim degrades to Unknown.
-    #[test]
-    fn sid_structure_over_128_bits_degrades_to_unknown() {
-        // Valid: 32+16+16+0 = 64 bits.
-        let raw = [1u8, 4, 32, 16, 16, 0];
-        let (rest, sub2) = IsisSub2Tlv::parse_subs(&raw).expect("parse");
-        assert!(rest.is_empty());
-        assert!(matches!(sub2, IsisSub2Tlv::SidStructure(_)));
-
-        // Malformed: 64+64+8+0 = 136 bits.
-        let raw = [1u8, 4, 64, 64, 8, 0];
-        let (_, sub2) = IsisSub2Tlv::parse_subs(&raw).expect("parse");
-        assert!(matches!(sub2, IsisSub2Tlv::Unknown(_)));
     }
 
     /// Finding #11: the receiver keys the sub-TLV block on the S bit,
