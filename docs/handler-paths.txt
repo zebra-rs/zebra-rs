@@ -44,6 +44,9 @@
 /router/bgp/afi-safi/redistribute/isis/level
 /router/bgp/afi-safi/redistribute/isis/metric
 /router/bgp/afi-safi/redistribute/isis/policy
+/router/bgp/afi-safi/redistribute/kernel
+/router/bgp/afi-safi/redistribute/kernel/metric
+/router/bgp/afi-safi/redistribute/kernel/policy
 /router/bgp/afi-safi/redistribute/ospf
 /router/bgp/afi-safi/redistribute/ospf/match/type
 /router/bgp/afi-safi/redistribute/ospf/metric

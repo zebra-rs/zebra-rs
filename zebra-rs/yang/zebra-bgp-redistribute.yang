@@ -34,6 +34,7 @@ module zebra-bgp-redistribute {
        router bgp {
          afi-safi ipv4 {
            redistribute {
+             kernel    { policy KERNEL-OUT; metric 0; }
              connected { policy HOGE; }
              static    { policy STATIC-OUT; metric 100; }
              isis      { policy ISIS-LEAK; level level-2; }
@@ -137,8 +138,18 @@ module zebra-bgp-redistribute {
       // A bare `redistribute` with no source child enables nothing:
       // reject it at commit and prune the container when its last
       // source is deleted (ext:non-empty on a presence container).
-      ext:non-empty "connected, static, ospf or isis";
+      ext:non-empty "kernel, connected, static, ospf or isis";
       presence "Enable route redistribution into BGP for this AFI";
+      container kernel {
+        ext:help "Redistribute kernel routes";
+        presence "Redistribute kernel routes";
+        description
+          "Routes other programs put in the main table (`ip route add`,
+           a CNI, keepalived), shown as `K`. Not DHCP routes, not
+           `proto bgp` routes, whoever installed them, and not the
+           routes zebra-rs installs itself.";
+        uses bgp-redist-common;
+      }
       container connected {
         ext:help "Redistribute connected routes";
         presence "Redistribute connected routes";
