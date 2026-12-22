@@ -36,3 +36,59 @@ async fn a_repair_is_as_short_in_mt2_as_in_the_base_topology() {
         in_base
     );
 }
+
+/// This router - 9 - 8 - 6 - this router is a ring with 7 behind 8, and the
+/// link 6 - 8 is a costly one. Without 9 this router reaches 7 through 6,
+/// the only one in the P space, and 8, the only one in the Q space: 6 itself
+/// reaches 7 back through this router and 9. The repair has to name the
+/// link 6 - 8, or 6 returns the packet.
+#[tokio::test]
+async fn an_mt2_repair_names_the_link_between_the_p_and_the_q_node() {
+    let (protected, release, destination, first) = ((9, 0), (8, 0), (7, 0), (6, 0));
+    let links: [(Node, Node, u32); 5] = [
+        (US, protected, 10),
+        (protected, release, 10),
+        (US, first, 10),
+        (first, release, 1000),
+        (release, destination, 10),
+    ];
+    let entry = |to, metric| IsisTlvExtIsReachEntry {
+        neighbor_id: id(to),
+        metric,
+        subs: vec![],
+    };
+    let lsps = [US, protected, release, destination, first]
+        .into_iter()
+        .map(|node| {
+            let entries = links
+                .iter()
+                .filter_map(|&(a, b, metric)| match node {
+                    _ if node == a => Some(entry(b, metric)),
+                    _ if node == b => Some(entry(a, metric)),
+                    _ => None,
+                })
+                .collect();
+            let reach = isis_packet::IsisTlvMtIsReach {
+                mt: isis_packet::MultiTopologyId::from(MtId::Ipv6Unicast.wire_id()),
+                entries,
+            };
+            (node, 0, vec![IsisTlv::MtIsReach(reach)])
+        })
+        .collect();
+    let mut isis = isis(MetricStyle::Wide, lsps, &[]);
+    let (graph, source, _) = graph_mt2(&mut isis.top(), Level::L2);
+    let source = source.expect("this router's vertex");
+    let mut vertex = |node| isis.lsp_map.get_mut(&Level::L2).get(&id(node));
+    let (protected, destination) = (vertex(protected), vertex(destination));
+    let (release, first) = (vertex(release), vertex(first));
+
+    let repairs = spf::tilfa(&graph, source, destination, &[protected]);
+    let lists: Vec<_> = repairs.iter().map(|repair| &repair.segs).collect();
+    assert_eq!(
+        lists,
+        [&vec![
+            spf::SrSegment::NodeSid(first),
+            spf::SrSegment::AdjSid(first, release, None),
+        ]]
+    );
+}
