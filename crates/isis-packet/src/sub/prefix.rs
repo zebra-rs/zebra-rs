@@ -290,16 +290,19 @@ impl IsisSub2SidStructure {
 
 /// Parse the sub-sub-TLV block of an SRv6 End, End.X or LAN End.X SID.
 ///
-/// RFC 9352 §9: when the four sizes of a SID Structure add up to more
-/// than 128 bits, "the parent sub-TLV MUST be ignored by the receiver".
-/// The error fails the parent's parser, and its registry keeps the
-/// parent as `Unknown`.
+/// RFC 9352 §9: "the parent sub-TLV MUST be ignored by the receiver" when
+/// the SID Structure appears more than once in it, readable or not, or
+/// when its four sizes add up to more than 128 bits. The error fails the
+/// parent's parser, and its registry keeps the parent as `Unknown`.
 pub(super) fn parse_sid_sub2s(input: &[u8]) -> IResult<&[u8], Vec<IsisSub2Tlv>> {
     let (rest, sub2s) = parse_sub_block(input, IsisSub2Tlv::parse_subs)?;
-    if sub2s
-        .iter()
-        .any(|sub2| matches!(sub2, IsisSub2Tlv::SidStructure(s) if !s.fits_sid()))
-    {
+    let mut structures = sub2s.iter().filter_map(|sub2| match sub2 {
+        IsisSub2Tlv::SidStructure(s) => Some(s.fits_sid()),
+        IsisSub2Tlv::Unknown(u) if u.code == IsisSrv6SidSub2Code::SidStructure.into() => Some(true),
+        IsisSub2Tlv::Unknown(_) => None,
+    });
+    let valid = structures.next().unwrap_or(true) && structures.next().is_none();
+    if !valid {
         return Err(nom::Err::Error(nom::error::make_error(
             input,
             nom::error::ErrorKind::Verify,

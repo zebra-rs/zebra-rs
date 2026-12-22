@@ -3165,10 +3165,7 @@ impl Ospfv3Srv6SidStructure {
         4
     }
 
-    /// RFC 9513 §10: the four sizes describe one 128-bit SID. When their
-    /// sum is larger, "the parent TLV or sub-TLV MUST be ignored by the
-    /// receiver": the parent's parser fails, and the parent is kept as
-    /// `Unknown`.
+    /// The four sizes describe one 128-bit SID (`parse_sid_subs`).
     fn fits_sid(&self) -> bool {
         [self.lb_len, self.ln_len, self.fun_len, self.arg_len]
             .into_iter()
@@ -3199,6 +3196,37 @@ impl Ospfv3Srv6SidStructure {
             },
         ))
     }
+}
+
+/// Parse the sub-TLVs of an SRv6 End, End.X or LAN End.X SID, to the end
+/// of `input`. `structure_fits` is `Some` for a SID Structure sub-TLV,
+/// readable or not, and tells whether its sizes fit a SID.
+///
+/// RFC 9513 §10: the parent sub-TLV "MUST be ignored by the receiver" when
+/// the SID Structure appears more than once in it, or when its four sizes
+/// add up to more than 128 bits. The error fails the parent's parser, and
+/// its registry keeps the parent as `Unknown`.
+fn parse_sid_subs<T>(
+    input: &[u8],
+    parse_one: impl Fn(&[u8]) -> IResult<&[u8], T>,
+    structure_fits: impl Fn(&T) -> Option<bool>,
+) -> IResult<&[u8], Vec<T>> {
+    let mut rest = input;
+    let mut subs = Vec::new();
+    while !rest.is_empty() {
+        let (next, sub) = parse_one(rest)?;
+        subs.push(sub);
+        rest = next;
+    }
+    let mut structures = subs.iter().filter_map(structure_fits);
+    let valid = structures.next().unwrap_or(true) && structures.next().is_none();
+    if !valid {
+        return Err(nom::Err::Error(nom::error::make_error(
+            input,
+            nom::error::ErrorKind::Verify,
+        )));
+    }
+    Ok((rest, subs))
 }
 
 /// SRv6 End.X SID sub-TLV (RFC 9513 §9.1) — per-adjacency SID on a
@@ -3242,19 +3270,14 @@ impl Ospfv3Srv6EndXSidSubTlv {
         let (input, algo) = be_u8(input)?;
         let (input, weight) = be_u8(input)?;
         let (input, _rsv) = be_u8(input)?;
-        let (mut input, sid) = parse_ipv6_sid(input)?;
-        let mut subs = Vec::new();
-        while !input.is_empty() {
-            let (rest, sub) = Ospfv3SubTlv::parse_be(input)?;
-            if matches!(&sub, Ospfv3SubTlv::Srv6SidStructure(s) if !s.fits_sid()) {
-                return Err(nom::Err::Error(nom::error::make_error(
-                    input,
-                    nom::error::ErrorKind::Verify,
-                )));
+        let (input, sid) = parse_ipv6_sid(input)?;
+        let (input, subs) = parse_sid_subs(input, Ospfv3SubTlv::parse_be, |sub| match sub {
+            Ospfv3SubTlv::Srv6SidStructure(s) => Some(s.fits_sid()),
+            Ospfv3SubTlv::Unknown { typ, .. } => {
+                (*typ == OSPFV3_SUB_TLV_SRV6_SID_STRUCTURE).then_some(true)
             }
-            subs.push(sub);
-            input = rest;
-        }
+            _ => None,
+        })?;
         Ok((
             input,
             Self {
@@ -3309,19 +3332,14 @@ impl Ospfv3Srv6LanEndXSidSubTlv {
         let (input, weight) = be_u8(input)?;
         let (input, _rsv) = be_u8(input)?;
         let (input, neighbor_router_id) = Ipv4Addr::parse_be(input)?;
-        let (mut input, sid) = parse_ipv6_sid(input)?;
-        let mut subs = Vec::new();
-        while !input.is_empty() {
-            let (rest, sub) = Ospfv3SubTlv::parse_be(input)?;
-            if matches!(&sub, Ospfv3SubTlv::Srv6SidStructure(s) if !s.fits_sid()) {
-                return Err(nom::Err::Error(nom::error::make_error(
-                    input,
-                    nom::error::ErrorKind::Verify,
-                )));
+        let (input, sid) = parse_ipv6_sid(input)?;
+        let (input, subs) = parse_sid_subs(input, Ospfv3SubTlv::parse_be, |sub| match sub {
+            Ospfv3SubTlv::Srv6SidStructure(s) => Some(s.fits_sid()),
+            Ospfv3SubTlv::Unknown { typ, .. } => {
+                (*typ == OSPFV3_SUB_TLV_SRV6_SID_STRUCTURE).then_some(true)
             }
-            subs.push(sub);
-            input = rest;
-        }
+            _ => None,
+        })?;
         Ok((
             input,
             Self {
@@ -3441,19 +3459,15 @@ impl Ospfv3Srv6EndSidSubTlv {
         let (input, flags) = be_u8(input)?;
         let (input, _rsv) = be_u8(input)?;
         let (input, behavior) = be_u16(input)?;
-        let (mut input, sid) = parse_ipv6_sid(input)?;
-        let mut subs = Vec::new();
-        while !input.is_empty() {
-            let (rest, sub) = Ospfv3Srv6LocatorSubTlv::parse_be(input)?;
-            if matches!(&sub, Ospfv3Srv6LocatorSubTlv::SidStructure(s) if !s.fits_sid()) {
-                return Err(nom::Err::Error(nom::error::make_error(
-                    input,
-                    nom::error::ErrorKind::Verify,
-                )));
-            }
-            subs.push(sub);
-            input = rest;
-        }
+        let (input, sid) = parse_ipv6_sid(input)?;
+        let (input, subs) =
+            parse_sid_subs(input, Ospfv3Srv6LocatorSubTlv::parse_be, |sub| match sub {
+                Ospfv3Srv6LocatorSubTlv::SidStructure(s) => Some(s.fits_sid()),
+                Ospfv3Srv6LocatorSubTlv::Unknown { typ, .. } => {
+                    (*typ == OSPFV3_SRV6_LOCATOR_SUB_TLV_SID_STRUCTURE).then_some(true)
+                }
+                _ => None,
+            })?;
         Ok((
             input,
             Self {
