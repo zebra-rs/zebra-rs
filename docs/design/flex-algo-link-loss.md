@@ -486,8 +486,9 @@ These are independent of the constraint, and listed so they are not lost:
   E-Router-LSA carrying it.*
 - **IS-IS codec comment** (`isis-packet/src/sub/neigh.rs:652`): "The reserved value 0xFFFFFF marks
   the metric as unavailable" is not in RFC 8570. Fixed in PR 2 (it matters to D4).
-- **IS-IS Flex-Algo graphs walk TLV 22 only** (`isis/graph.rs:703`), not the multi-topology
-  TLV 222.
+- **IS-IS Flex-Algo graphs walked TLV 22 only** (`isis/graph.rs:703`), not the multi-topology
+  TLV 222. *Fixed: with MT 2 enabled, an algorithm on the SRv6 dataplane is also computed from
+  TLV 222, for the locators advertised with MTID 2.*
 - **Stale documents:** `flex-algo-roadmap.md:295-308` and `ospf-flex-algo-recap.md:122-123` still
   describe the delay metric and the participation cache as not implemented. There is also a stale
   comment at `isis/graph.rs:743`.

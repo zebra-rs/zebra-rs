@@ -314,3 +314,50 @@ async fn an_mt2_repair_falls_back_to_a_base_end_sid_that_mt2_reaches() {
     );
     assert_eq!(pick("2001:db8:a::/48"), None);
 }
+
+/// The End SID of an algorithm for a repair hop in a topology is the one
+/// whose locator is routed there: with MT 2, a locator in both topologies
+/// is routed in MT 2 only. Without MT 2 the base topology has them all.
+#[tokio::test]
+async fn a_flex_algo_repair_takes_the_end_sid_routed_in_its_topology() {
+    use crate::isis::srv6::{Srv6AlgoLocs, Srv6EndSidInfo};
+
+    let picked =
+        |mt2_enabled: bool, topology: ReachTopology, locators: &[(ReachTopology, &str)]| {
+            let mut locs = Srv6AlgoLocs::default();
+            for (topology, prefix) in locators {
+                let prefix: ipnet::Ipv6Net = prefix.parse().unwrap();
+                let end = Srv6EndSidInfo {
+                    sid: prefix.addr(),
+                    behavior: Behavior::End,
+                    structure: None,
+                };
+                locs.get_mut(*topology).learn(prefix, Some(end));
+            }
+            let mut isis = fresh_isis();
+            isis.config.mt_enabled = mt2_enabled;
+            isis.config
+                .mt_topologies
+                .insert(crate::isis::config::MtId::Ipv6Unicast);
+            isis.peer_algo_srv6
+                .l2
+                .insert(sys(9), [(128, locs)].into_iter().collect());
+            let vertex = isis.lsp_map.l2.get_sys(&sys(9));
+            node_sid_info(&isis.top(), Level::L2, vertex, topology, Some(128))
+                .map(|end| end.sid.to_string())
+        };
+    let (base, mt2) = (ReachTopology::Base, ReachTopology::Mt2);
+    let (a, b) = ("2001:db8:a::/48", "2001:db8:b::/48");
+    let sid = |sid: &str| Some(sid.to_string());
+
+    let apart = [(base, a), (mt2, b)];
+    assert_eq!(picked(true, base, &apart), sid("2001:db8:a::"));
+    assert_eq!(picked(true, mt2, &apart), sid("2001:db8:b::"));
+
+    let both = [(base, a), (mt2, a)];
+    assert_eq!(picked(true, base, &both), None);
+    assert_eq!(picked(true, mt2, &both), sid("2001:db8:a::"));
+    assert_eq!(picked(false, base, &both), sid("2001:db8:a::"));
+
+    assert_eq!(picked(true, mt2, &[(base, a)]), None);
+}

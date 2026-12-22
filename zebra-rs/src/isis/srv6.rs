@@ -7,6 +7,8 @@ use std::net::Ipv6Addr;
 
 use ipnet::Ipv6Net;
 
+use super::graph::ReachTopology;
+
 /// ELIB (Explicit allocation Locator-block Information Block) function
 /// range. RFC 9352 reserves the upper half of the 16-bit function space
 /// for explicit allocations; we start at 0xE000 and grow upward, which
@@ -133,6 +135,13 @@ pub struct Srv6EndSids {
 }
 
 impl Srv6EndSids {
+    pub fn get(&self, topology: ReachTopology) -> Option<&Srv6EndSidInfo> {
+        match topology {
+            ReachTopology::Base => self.base.as_ref(),
+            ReachTopology::Mt2 => self.mt2.as_ref(),
+        }
+    }
+
     /// Records the End SID of one more SRv6 Locator TLV entry, in a TLV
     /// with `mtid`. One of a topology we do not compute is left out.
     pub fn learn(&mut self, mtid: u16, end: Option<Srv6EndSidInfo>) {
@@ -174,6 +183,48 @@ impl Srv6AlgoLoc {
         if self.end.is_none() {
             self.end = end;
         }
+    }
+}
+
+/// A peer's locators of one Flexible Algorithm in each topology. RFC 9350
+/// §14.2: "the paths to the locator prefix MUST be calculated using the
+/// specified Flex-Algorithm in the associated topology."
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Srv6AlgoLocs {
+    /// From the TLVs with MTID 0.
+    pub base: Srv6AlgoLoc,
+    /// From the TLVs with MTID 2 (IPv6 unicast).
+    pub mt2: Srv6AlgoLoc,
+}
+
+impl Srv6AlgoLocs {
+    pub fn get(&self, topology: ReachTopology) -> &Srv6AlgoLoc {
+        match topology {
+            ReachTopology::Base => &self.base,
+            ReachTopology::Mt2 => &self.mt2,
+        }
+    }
+
+    pub fn get_mut(&mut self, topology: ReachTopology) -> &mut Srv6AlgoLoc {
+        match topology {
+            ReachTopology::Base => &mut self.base,
+            ReachTopology::Mt2 => &mut self.mt2,
+        }
+    }
+
+    /// The locators this router routes in `topology`, with the End SID to
+    /// use there. `mt2_enabled` says whether it computes the algorithm in
+    /// MT 2: a locator that is in both topologies is then routed in MT 2,
+    /// as every IPv6 prefix is, and not in the base topology.
+    pub fn routed(&self, topology: ReachTopology, mt2_enabled: bool) -> Srv6AlgoLoc {
+        let mut loc = self.get(topology).clone();
+        if topology == ReachTopology::Base && mt2_enabled {
+            loc.locators.retain(|l| !self.mt2.locators.contains(l));
+            loc.end = loc
+                .end
+                .filter(|end| loc.locators.iter().any(|l| l.contains(&end.sid)));
+        }
+        loc
     }
 }
 

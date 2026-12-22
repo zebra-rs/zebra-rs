@@ -1,0 +1,52 @@
+interface:
+- if-name: lo
+  ipv6:
+    address: 2001:db8::2/128
+- if-name: a-s
+  ipv6:
+    address: 2001:db8:0:2::2/64
+- if-name: a-b
+  ipv6:
+    address: 2001:db8:0:3::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:2::/48
+  - name: A128
+    prefix: fcbb:bbbb:12::/48
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: a
+    is-type: level-2-only
+    multi-topology: ipv6-unicast
+    segment-routing:
+      srv6:
+        locator: LOC1
+        flex-algo-locator:
+        - algo: 128
+          locator: A128
+    fast-reroute:
+      ti-lfa: {}
+    flex-algo:
+    - algo: 128
+      advertise-definition: true
+      dataplane:
+        srv6: true
+    interface:
+    - if-name: lo
+      ipv6:
+        enabled: true
+    - if-name: a-s
+      network-type: point-to-point
+      metric: 1
+      ipv6:
+        enabled: true
+    - if-name: a-b
+      network-type: point-to-point
+      metric: 1
+      multi-topology:
+      - id: ipv6-unicast
+        metric: 1000
+      ipv6:
+        enabled: true

@@ -409,10 +409,11 @@ namespace's FIB. End with an explicit `Teardown topology` scenario
   `Levels<BTreeMap<IsisSysId, <inner>>>` shape as `peer_algo_sid` /
   `peer_fad`; update the field on `Isis`/`IsisTop`/`LinkTop`/
   `SysStateRefs` and all `SysStateRefs` construction sites.
-- **MT:** the minimal plan runs the algo-N SPF over the default graph
-  (single-topology, the common SRv6 case). If an MT2 (IPv6 MT)
-  constrained SPF is needed, parameterize `graph_flex_algo` by topology
-  as a follow-up — out of scope here.
+- **MT:** the minimal plan ran the algo-N SPF over the default graph
+  (single-topology, the common SRv6 case). Since then `graph_flex_algo`
+  takes the topology: with MT 2 enabled, an algorithm with the SRv6
+  dataplane is computed in MT 2 too, and a locator is routed in the
+  topology of its TLV (RFC 9350 §14.2), in MT 2 when it is in both.
 - **Style references:** new per-peer cache → mirror `peer_algo_sid`
   (PR #619); per-algo locator emit → mirror the algo-0 TLV 27 emit at
   `lsp.rs:742`; IPv6 per-algo RIB → mirror `build_rib_from_flex_algo`
