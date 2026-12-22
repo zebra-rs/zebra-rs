@@ -1,6 +1,6 @@
 # `redistribute kernel` in the default BGP instance, and `redistribute dhcp`
 
-**Status: PRs 1 and 2 of §7 are built; the rest is design. Decided on
+**Status: PRs 1 to 3 of §7 are built; the rest is design. Decided on
 2026-12-22: DHCP routes are not kernel routes and get a source of their
 own (D1), no protocol redistributes `proto bgp` kernel routes (D5),
 scope-link routes are typed by protocol number (D6), and IS-IS is in scope
@@ -321,9 +321,9 @@ decoder drops `proto bgp` there.
 The rest is generic over the source: the shared subscription per AFI,
 the policy watch, the replay at commit end, and RIB sharding.
 
-### 5.3 OSPF: fix the handover first
+### 5.3 OSPF: fix the handover first (built)
 
-OSPFv2 loses the AS-External LSA of a prefix that moves between two
+OSPFv2 lost the AS-External LSA of a prefix that moves between two
 redistributed sources in one direction. Seen on the build of §2.1 with
 `redistribute kernel` and `static`:
 
@@ -336,14 +336,23 @@ redistributed sources in one direction. Seen on the build of §2.1 with
 4. The prefix is selected and redistributed, but has no LSA. It came back
    only when the kernel route was removed.
 
-OSPFv3's `as_external_redist_sync_v3` has the same structure, from
-reading; it was not run.
+OSPFv3's `as_external_redist_sync_v3` had the same structure and lost its
+LSA the same way.
 
 `redistribute dhcp` would hit this in an ordinary case: a leased default
 (210) that a static default (1) takes over gives *Add (Static)*, *Del
-(Dhcp)*. So the fix comes first: flush a prefix only when no other
-configured source wants it. One fix for both versions, with tests for
-both.
+(Dhcp)*. So the fix came first, the same in both versions:
+
+- `as_external_wanted` decides what the one LSA for a prefix says, over
+  everything that can want it: `default-information originate`, then
+  `redistribute table`, then the sources. That is the order in which the
+  last writer won before.
+- A row that takes a prefix up or is done with it calls
+  `as_external_settle`, which originates what that function says, or gives
+  the LSA to the NSSA translation that has it, or flushes it.
+- An NSSA translation that ends leaves an LSA a row wants as well.
+- An LSA of `redistribute table` that a neighbor sends back counts as this
+  router's own; it was flushed.
 
 After it, `dhcp` is one `ospf_redist_handlers!` (and
 `ospfv3_redist_handlers!`) block, the YANG container, and `Dhcp => 6` in
@@ -386,6 +395,7 @@ upgrade note.
 | `bgp_redistribute_kernel` | `proto boot` and `proto static` routes, IPv4 and IPv6, reach the neighbor and go when deleted; `policy` and `metric` apply; a `proto bgp` route, a `proto dhcp` route and a zebra-rs static do not go out |
 | `bgp_redistribute_kernel_restart` | after a kill and restart without `--claim-main-bgp`, the BGP route the first run left in the kernel is not originated |
 | `ospfv2_redistribute_kernel`, `ospfv3_redistribute_kernel` | a `proto boot` route has an LSA, a `proto bgp` route has none |
+| `ospfv2_redistribute_source_change`, `ospfv3_redistribute_source_change` | a prefix that moves from static to kernel and back is announced with the metric of the source that has it |
 | `kernel_route_scope_link` | an IPv4 `dev X` route is `K`, and `D` with `proto dhcp`; `redistribute kernel` announces the first; the interface's own prefix stays `C` |
 | `bgp_redistribute_dhcp` | a learned `proto dhcp` route and a real lease (dnsmasq, as in `dhcp_client`) both go out; a release withdraws; `redistribute kernel` alone announces neither |
 | `bgp_vrf_redistribute_dhcp` | a lease in a VRF is exported to VPNv4 |
@@ -403,7 +413,7 @@ same burst to arrive, so that it cannot pass on an empty table.
 |---|---|---|
 | 1 (built) | The RIB redistributes no `proto bgp` kernel route (D5), which changes OSPF. `redistribute kernel` in the default BGP instance. A book chapter on BGP redistribution. Closes the main request of #2919 | – |
 | 2 (built) | The `dhcp` source in the RIB (D2, D3), and in BGP: default instance and VRF. Answers the DHCP question of #2919 | 1 |
-| 3 | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
+| 3 (built) | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
 | 4 | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
 | 5 | IS-IS applies the redistribute `policy` (§5.4) | – |
 | 6 | `redistribute dhcp` in IS-IS | 2, 5 |
