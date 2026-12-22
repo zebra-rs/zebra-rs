@@ -2447,8 +2447,9 @@ fn ipv6_reach_entry(prefix: Ipv6Net, metric: u32, external: bool) -> IsisTlvIpv6
 
 /// Walk a per-family redistributed-route map and build one reach
 /// entry per route whose (afi, source) has redistribution configured
-/// at this generation level, resolving the metric from the
-/// per-source override / metric-type. `make` builds the family's
+/// at this generation level and whose policy, if any, permits the
+/// prefix. The metric is that of the per-source override / metric-type,
+/// unless the policy sets another. `make` builds the family's
 /// entry from (prefix, resolved metric, configured metric-type).
 fn collect_redist_entries<P, R, E>(
     redist: &BTreeMap<(crate::rib::RibType, P), R>,
@@ -2459,7 +2460,7 @@ fn collect_redist_entries<P, R, E>(
     make: impl Fn(P, u32, Option<IsisRedistMetricType>) -> E,
 ) -> Vec<E>
 where
-    P: Copy,
+    P: Copy + Into<ipnet::IpNet>,
 {
     let mut out = Vec::new();
     for ((rtype, prefix), route) in redist.iter() {
@@ -2473,6 +2474,9 @@ where
             continue;
         }
         let metric = redist_metric(cfg.metric, cfg.metric_type, rib_metric(route));
+        let Some(metric) = cfg.policy_metric((*prefix).into(), metric) else {
+            continue;
+        };
         out.push(make(*prefix, metric, cfg.metric_type));
     }
     out

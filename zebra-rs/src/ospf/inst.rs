@@ -754,63 +754,6 @@ fn ospf_interface_config_name(proto: &str, paths: &[CommandPath]) -> Option<Stri
 }
 
 #[cfg(test)]
-mod redist_policy_tests {
-    use super::redist_policy_eval;
-    use crate::policy::{PolicyAction, PolicyList};
-    use crate::rpki::RpkiState;
-
-    /// A redistributed route has no origin validation state: an entry
-    /// with `match rpki` is not its entry, whatever state it names —
-    /// as with every other clause only a BGP route can meet. The policy
-    /// written to drop invalid BGP routes then drops nothing here, and
-    /// one that takes only valid routes takes nothing.
-    #[test]
-    fn an_entry_that_matches_on_rpki_is_passed_over() {
-        let prefix: ipnet::IpNet = "10.0.0.0/24".parse().unwrap();
-        for state in [RpkiState::Valid, RpkiState::Invalid, RpkiState::NotFound] {
-            let mut drop_it = PolicyList::default();
-            drop_it.entry(10).match_rpki = Some(state);
-            drop_it.entry(10).action = PolicyAction::Deny;
-            drop_it.entry(20).action = PolicyAction::Permit;
-            assert_eq!(
-                redist_policy_eval(&drop_it, prefix, 20),
-                Some(20),
-                "{state}"
-            );
-
-            let mut take_it = PolicyList::default();
-            take_it.entry(10).match_rpki = Some(state);
-            take_it.entry(10).action = PolicyAction::Permit;
-            assert_eq!(redist_policy_eval(&take_it, prefix, 20), None, "{state}");
-        }
-    }
-
-    /// Nor has it an AS_PATH that was verified against the ASPA
-    /// records: an entry with `match aspa` is passed over the same way.
-    #[test]
-    fn an_entry_that_matches_on_aspa_is_passed_over() {
-        use crate::rpki::AspaState;
-        let prefix: ipnet::IpNet = "10.0.0.0/24".parse().unwrap();
-        for state in [AspaState::Valid, AspaState::Unknown, AspaState::Invalid] {
-            let mut drop_it = PolicyList::default();
-            drop_it.entry(10).match_aspa = Some(state);
-            drop_it.entry(10).action = PolicyAction::Deny;
-            drop_it.entry(20).action = PolicyAction::Permit;
-            assert_eq!(
-                redist_policy_eval(&drop_it, prefix, 20),
-                Some(20),
-                "{state}"
-            );
-
-            let mut take_it = PolicyList::default();
-            take_it.entry(10).match_aspa = Some(state);
-            take_it.entry(10).action = PolicyAction::Permit;
-            assert_eq!(redist_policy_eval(&take_it, prefix, 20), None, "{state}");
-        }
-    }
-}
-
-#[cfg(test)]
 mod interface_config_path_tests {
     use super::*;
 
@@ -923,7 +866,11 @@ impl<V: OspfVersion> Ospf<V> {
     ) -> Option<u32> {
         match route_map {
             None => Some(entry.metric),
-            Some(name) => redist_policy_eval(self.policy_lists.get(name)?, prefix, entry.metric),
+            Some(name) => crate::policy::redist_policy_eval(
+                self.policy_lists.get(name)?,
+                prefix,
+                entry.metric,
+            ),
         }
     }
 
@@ -3098,72 +3045,6 @@ fn redist_scope<P: Copy + Ord>(
         None => all.collect(),
         Some(prefixes) => prefixes.iter().copied().filter(has).collect(),
     }
-}
-
-/// Evaluate a policy-list (route-map) against one redistributed
-/// prefix. Returns the final metric (`base_metric` unless a matching
-/// entry `set med`/metric) or `None` when the route is denied.
-///
-/// Semantics mirror the BGP engine and FRR route-maps: entries run
-/// in sequence order; an entry with no prefix-set matches
-/// everything; an entry naming an unresolved prefix-set never
-/// matches; an entry carrying any BGP-only match clause (communities,
-/// as-path, MED, origin, ...) never matches a redistributed IGP
-/// route; falling off the end of the list is an implicit deny.
-fn redist_policy_eval(
-    list: &crate::policy::PolicyList,
-    prefix: ipnet::IpNet,
-    base_metric: u32,
-) -> Option<u32> {
-    use crate::policy::PolicyAction;
-    let mut metric = base_metric;
-    for entry in list.entry.values() {
-        // BGP-only match clauses can never hold for a redistributed
-        // IGP route — the entry is skipped, mirroring FRR's "match
-        // of an inapplicable type never matches".
-        if entry.community_set_name.is_some()
-            || entry.ext_community_set_name.is_some()
-            || entry.large_community_set_name.is_some()
-            || entry.as_path_set_name.is_some()
-            || entry.match_next_hop.is_some()
-            || entry.match_med.is_some()
-            || entry.match_as_path_len.is_some()
-            || entry.match_as_path_len_uniq.is_some()
-            || entry.match_local_pref.is_some()
-            || entry.match_weight.is_some()
-            || entry.match_origin.is_some()
-            || entry.match_evpn_route_type.is_some()
-            || entry.match_evpn_vni.is_some()
-            || entry.match_color.is_some()
-            || entry.match_rpki.is_some()
-            || entry.match_aspa.is_some()
-        {
-            continue;
-        }
-        let matched = match (&entry.prefix_set_name, &entry.prefix_set) {
-            // No prefix match clause — matches everything.
-            (None, _) => true,
-            // Named but unresolved — never matches (deny-ish),
-            // consistent with the BGP policy engine.
-            (Some(_), None) => false,
-            (Some(_), Some(set)) => set.matches(prefix),
-        };
-        if !matched {
-            continue;
-        }
-        // `set med` doubles as FRR's `set metric` for IGP
-        // redistribution.
-        if let Some(med) = &entry.med {
-            metric = med.apply(metric);
-        }
-        match entry.action {
-            PolicyAction::Permit => return Some(metric),
-            PolicyAction::Deny => return None,
-            PolicyAction::Next => continue,
-        }
-    }
-    // Implicit deny at end-of-list (FRR route-map semantics).
-    None
 }
 
 impl Ospf<Ospfv2> {

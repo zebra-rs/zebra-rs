@@ -297,6 +297,10 @@ module config {
       // be staged before the policy is committed — same convention
       // as `router isis / segment-routing / srv6 / locator`.
       type string;
+      description
+        "Policy each route is run through before it is advertised. A
+         route it denies, or no entry matches, is left out; `set med`
+         replaces the metric. A name no policy has denies every route.";
     }
     leaf metric {
       ext:help "Static metric for redistributed routes";

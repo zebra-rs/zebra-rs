@@ -106,6 +106,51 @@ with an internal metric to one with an external metric whatever the two
 cost. The metric of that TLV is six bits, so one above 63 is advertised
 as 63.
 
+## Filtering with a policy
+
+`policy <name>` runs each route of the source through a
+[policy](ch-05-00-policy.md) before it is advertised. This one lets
+`10.71.0.0/16` and what is in it out, with metric 55, and nothing else:
+
+```yaml
+prefix-set:
+- name: OUT
+  prefixes:
+  - prefix: 10.71.0.0/16
+policy:
+- name: ISIS-OUT
+  entry:
+  - number: 10
+    action: permit
+    match:
+      prefix-set: OUT
+    set:
+      med:
+        set: 55
+router:
+  isis:
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        static:
+          policy: ISIS-OUT
+```
+
+- A route no entry matches is denied, and so is every route when no policy
+  has the name.
+- `set med` replaces the metric, whatever `metric` and `metric-type` made
+  it. `set tag` is seen by a later `match tag` of the same policy. No other
+  `set` clause has an effect.
+- `call` runs another policy: a route that one denies is denied.
+- An entry with a match clause about a BGP attribute (community, AS path,
+  MED, ...) matches no route. The clause for a redistributed route is
+  `prefix-set`.
+- Each source of each address family has a policy of its own.
+- A change of the policy or of a prefix-set it names takes effect at once.
+
+Releases up to v26.12.4 accept `policy` here and ignore it: every route of
+the source is advertised.
+
 ## Filtering OSPF by route subtype
 
 The `ospf` source accepts a `match` filter that narrows which OSPF
