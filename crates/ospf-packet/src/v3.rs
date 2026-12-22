@@ -3165,6 +3165,18 @@ impl Ospfv3Srv6SidStructure {
         4
     }
 
+    /// RFC 9513 §10: the four sizes describe one 128-bit SID. When their
+    /// sum is larger, "the parent TLV or sub-TLV MUST be ignored by the
+    /// receiver": the parent's parser fails, and the parent is kept as
+    /// `Unknown`.
+    fn fits_sid(&self) -> bool {
+        [self.lb_len, self.ln_len, self.fun_len, self.arg_len]
+            .into_iter()
+            .map(u16::from)
+            .sum::<u16>()
+            <= 128
+    }
+
     fn emit(&self, buf: &mut BytesMut) {
         buf.put_u8(self.lb_len);
         buf.put_u8(self.ln_len);
@@ -3234,6 +3246,12 @@ impl Ospfv3Srv6EndXSidSubTlv {
         let mut subs = Vec::new();
         while !input.is_empty() {
             let (rest, sub) = Ospfv3SubTlv::parse_be(input)?;
+            if matches!(&sub, Ospfv3SubTlv::Srv6SidStructure(s) if !s.fits_sid()) {
+                return Err(nom::Err::Error(nom::error::make_error(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )));
+            }
             subs.push(sub);
             input = rest;
         }
@@ -3295,6 +3313,12 @@ impl Ospfv3Srv6LanEndXSidSubTlv {
         let mut subs = Vec::new();
         while !input.is_empty() {
             let (rest, sub) = Ospfv3SubTlv::parse_be(input)?;
+            if matches!(&sub, Ospfv3SubTlv::Srv6SidStructure(s) if !s.fits_sid()) {
+                return Err(nom::Err::Error(nom::error::make_error(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )));
+            }
             subs.push(sub);
             input = rest;
         }
@@ -3363,20 +3387,22 @@ impl Ospfv3Srv6LocatorSubTlv {
         let (input, len) = be_u16(input)?;
         let len = len as usize;
         let (input, value) = take(len)(input)?;
-        let parsed = match typ {
-            OSPFV3_SRV6_LOCATOR_SUB_TLV_END_SID => {
-                let (_, s) = Ospfv3Srv6EndSidSubTlv::parse_be(value)?;
-                Ospfv3Srv6LocatorSubTlv::EndSid(s)
-            }
-            OSPFV3_SRV6_LOCATOR_SUB_TLV_SID_STRUCTURE => {
-                let (_, s) = Ospfv3Srv6SidStructure::parse_be(value)?;
-                Ospfv3Srv6LocatorSubTlv::SidStructure(s)
-            }
-            _ => Ospfv3Srv6LocatorSubTlv::Unknown {
-                typ,
-                value: value.to_vec(),
-            },
+        // As in `Ospfv3SubTlv::parse_be`: a known sub-TLV whose value
+        // cannot be read is kept as unknown rather than failing the whole
+        // LS Update.
+        let known = match typ {
+            OSPFV3_SRV6_LOCATOR_SUB_TLV_END_SID => Ospfv3Srv6EndSidSubTlv::parse_be(value)
+                .ok()
+                .map(|(_, s)| Ospfv3Srv6LocatorSubTlv::EndSid(s)),
+            OSPFV3_SRV6_LOCATOR_SUB_TLV_SID_STRUCTURE => Ospfv3Srv6SidStructure::parse_be(value)
+                .ok()
+                .map(|(_, s)| Ospfv3Srv6LocatorSubTlv::SidStructure(s)),
+            _ => None,
         };
+        let parsed = known.unwrap_or_else(|| Ospfv3Srv6LocatorSubTlv::Unknown {
+            typ,
+            value: value.to_vec(),
+        });
         let padded = (len + 3) & !3;
         let (input, _) = take(padded - len)(input)?;
         Ok((input, parsed))
@@ -3419,6 +3445,12 @@ impl Ospfv3Srv6EndSidSubTlv {
         let mut subs = Vec::new();
         while !input.is_empty() {
             let (rest, sub) = Ospfv3Srv6LocatorSubTlv::parse_be(input)?;
+            if matches!(&sub, Ospfv3Srv6LocatorSubTlv::SidStructure(s) if !s.fits_sid()) {
+                return Err(nom::Err::Error(nom::error::make_error(
+                    input,
+                    nom::error::ErrorKind::Verify,
+                )));
+            }
             subs.push(sub);
             input = rest;
         }
@@ -6138,3 +6170,7 @@ mod standard_encoding_tests {
         assert!(Ospfv3Lsa::decode(&wire[..wire.len() - 1]).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/srv6_sid_structure.rs"]
+mod srv6_sid_structure_tests;
