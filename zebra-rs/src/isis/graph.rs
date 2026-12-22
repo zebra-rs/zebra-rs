@@ -275,6 +275,22 @@ fn retain_two_way(graph: &mut spf::Graph, reported: &ReportedLinks) {
     }
 }
 
+/// Give every vertex of `graph`, whose links are outgoing ones alone, the
+/// same links as incoming ones. The reverse SPF walks those, and TI-LFA's
+/// Q space is made of it: with none every Q space is empty, and a repair
+/// names each hop up to the destination.
+fn add_incoming_links(graph: &mut spf::Graph) {
+    let links: Vec<spf::Link> = graph
+        .values()
+        .flat_map(|vertex| vertex.olinks.iter().cloned())
+        .collect();
+    for link in links {
+        if let Some(to) = graph.get_mut(&link.to) {
+            to.ilinks.push(link);
+        }
+    }
+}
+
 pub fn graph(
     top: &mut IsisTop,
     level: Level,
@@ -648,6 +664,7 @@ pub fn graph_mt2(
     // MT 2, so a member is on the LAN here when it lists the LAN in MT 2.
     let reported = reported_links(&graph);
     retain_two_way(&mut graph, &reported);
+    add_incoming_links(&mut graph);
 
     (graph, source_node, adjacency_sids)
 }
@@ -2135,6 +2152,7 @@ pub(in crate::isis) mod two_way_tests {
             links(&isis, &graph),
             BTreeSet::from([(US, (8, 0)), ((8, 0), US)])
         );
+        incoming_mirror_outgoing(&graph);
     }
 
     /// A LAN's pseudonode lists its members once, for every topology
@@ -2159,6 +2177,7 @@ pub(in crate::isis) mod two_way_tests {
             links(&isis, &graph),
             BTreeSet::from([(US, lan), (lan, US), ((9, 0), lan), (lan, (9, 0))])
         );
+        incoming_mirror_outgoing(&graph);
     }
 
     /// A router's links are those of all its LSP fragments. The IPv6
@@ -2190,6 +2209,7 @@ pub(in crate::isis) mod two_way_tests {
             ])
         );
         assert!(source.is_some());
+        incoming_mirror_outgoing(&graph);
     }
 
     fn loss(max: u32) -> FadConstraints {
@@ -2482,3 +2502,7 @@ mod own_adjacency_tests {
         assert!(after.contains(&((9, 0), lan)), "{after:?}");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/mt2_repair.rs"]
+mod mt2_repair_tests;
