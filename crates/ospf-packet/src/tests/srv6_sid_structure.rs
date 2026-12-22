@@ -172,3 +172,62 @@ fn truncated_locator_sub_tlvs_are_kept_as_unknown() {
     .to_vec();
     assert_eq!(locator_subs(short.clone()), short);
 }
+
+/// The three SIDs, each with a valid SID Structure and one more sub-TLV
+/// of type `typ` (in the registry of each) after it.
+fn sids_with(typ: Option<u16>, value: &[u8]) -> (Ospfv3Srv6LocatorSubTlv, [Ospfv3SubTlv; 2]) {
+    let st = structure(32, 16, 16, 0);
+    let mut end = end_sid("fcbb:bbbb:5::", st);
+    if let Ospfv3Srv6LocatorSubTlv::EndSid(s) = &mut end {
+        s.subs.push(Ospfv3Srv6LocatorSubTlv::Unknown {
+            typ: typ.unwrap_or(OSPFV3_SRV6_LOCATOR_SUB_TLV_SID_STRUCTURE),
+            value: value.to_vec(),
+        });
+    }
+    let extra = Ospfv3SubTlv::Unknown {
+        typ: typ.unwrap_or(OSPFV3_SUB_TLV_SRV6_SID_STRUCTURE),
+        value: value.to_vec(),
+    };
+    let mut adj = [endx_sid(st), lan_endx_sid(st)];
+    for sub in &mut adj {
+        match sub {
+            Ospfv3SubTlv::Srv6EndXSid(s) => s.subs.push(extra.clone()),
+            Ospfv3SubTlv::Srv6LanEndXSid(s) => s.subs.push(extra.clone()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    (end, adj)
+}
+
+/// RFC 9513 §10: "If it appears more than once in its parent sub-TLV, the
+/// parent sub-TLV MUST be ignored by the receiver." The second one is the
+/// same, a different one, or one too short to read.
+#[test]
+fn rfc9513_10_sid_with_two_structures_is_ignored() {
+    let seconds: [&[u8]; 3] = [&[32, 16, 16, 0], &[40, 8, 16, 0], &[32]];
+    for second in seconds {
+        let (end, adj) = sids_with(None, second);
+        let good = end_sid("fcbb:bbbb:5:1::", structure(32, 16, 16, 0));
+        let subs = locator_subs(vec![end, good.clone()]);
+        assert!(
+            matches!(subs[0], Ospfv3Srv6LocatorSubTlv::Unknown { .. }),
+            "{:?}",
+            subs[0]
+        );
+        assert_eq!(subs[1..], [good]);
+        for sid in &adj {
+            let parsed = sub_tlv(sid);
+            assert!(matches!(parsed, Ospfv3SubTlv::Unknown { .. }), "{parsed:?}");
+        }
+    }
+}
+
+/// A sub-TLV of another type next to the one structure is no duplicate.
+#[test]
+fn rfc9513_10_structure_next_to_another_sub_tlv_is_accepted() {
+    let (end, adj) = sids_with(Some(0x7ff0), &[0, 0, 0, 0]);
+    assert_eq!(locator_subs(vec![end.clone()]), [end]);
+    for sid in adj {
+        assert_eq!(sub_tlv(&sid), sid);
+    }
+}

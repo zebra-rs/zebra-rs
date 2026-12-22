@@ -124,3 +124,46 @@ fn rfc9352_9_structure_of_128_bits_is_accepted() {
         assert_eq!(sizes_of(&s.sub2s), sizes);
     }
 }
+
+/// `raw`, a SID sub-TLV that ends in its one SID Structure, with another
+/// sub-sub-TLV added after it.
+fn with_sub2(mut raw: Vec<u8>, sub2: &[u8]) -> Vec<u8> {
+    let sub2_len = raw.len() - 7;
+    assert_eq!(raw[sub2_len..][..3], [6, 1, 4]);
+    raw[sub2_len] += sub2.len() as u8;
+    raw[1] += sub2.len() as u8;
+    raw.extend_from_slice(sub2);
+    raw
+}
+
+/// RFC 9352 §9: "If it appears more than once in its parent sub-TLV, the
+/// parent sub-TLV MUST be ignored by the receiver." The second one is the
+/// same, a different one, or one too short to read.
+#[test]
+fn rfc9352_9_sid_with_two_structures_is_ignored() {
+    let seconds: [&[u8]; 3] = [&[1, 4, 32, 16, 16, 0], &[1, 4, 40, 8, 16, 0], &[1, 1, 32]];
+    for second in seconds {
+        let sub = prefix_sub(&with_sub2(end(VALID), second), &end(VALID));
+        assert!(matches!(sub, IsisSubTlv::Unknown(_)), "{sub:?}");
+        let sub = neigh_sub(&with_sub2(endx(VALID), second), &endx(VALID));
+        assert!(matches!(sub, neigh::IsisSubTlv::Unknown(_)), "{sub:?}");
+        let sub = neigh_sub(&with_sub2(lan_endx(VALID), second), &lan_endx(VALID));
+        assert!(matches!(sub, neigh::IsisSubTlv::Unknown(_)), "{sub:?}");
+    }
+}
+
+/// A sub-sub-TLV of another type next to the one structure is no
+/// duplicate.
+#[test]
+fn rfc9352_9_structure_next_to_another_sub2_is_accepted() {
+    let other = [200, 1, 0];
+    let sub = prefix_sub(&with_sub2(end(VALID), &other), &end(VALID));
+    assert!(matches!(sub, IsisSubTlv::Srv6EndSid(_)), "{sub:?}");
+    let sub = neigh_sub(&with_sub2(endx(VALID), &other), &endx(VALID));
+    assert!(matches!(sub, neigh::IsisSubTlv::Srv6EndXSid(_)), "{sub:?}");
+    let sub = neigh_sub(&with_sub2(lan_endx(VALID), &other), &lan_endx(VALID));
+    assert!(
+        matches!(sub, neigh::IsisSubTlv::Srv6LanEndXSid(_)),
+        "{sub:?}"
+    );
+}
