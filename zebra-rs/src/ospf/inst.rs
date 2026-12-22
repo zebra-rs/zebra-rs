@@ -887,6 +887,26 @@ impl<V: OspfVersion> Ospf<V> {
         }
     }
 
+    /// Whether an NSSA has this router set the E-bit in its Router-LSA for
+    /// `area_id`, whatever it redistributes itself (RFC 3101 §3.1 and
+    /// Appendix B): the border router (`abr`) of an NSSA in each area that
+    /// carries Type-5 LSAs, translating or not, and a router that
+    /// originates Type-7 LSAs in their NSSA. FRR uses no external LSA of a
+    /// router without it, and so none that was translated here.
+    fn nssa_sets_e_bit(&self, area_id: Ipv4Addr, abr: bool) -> bool {
+        let Some(area) = self.areas.get(area_id) else {
+            return false;
+        };
+        if area.area_type.is_nssa() {
+            return area.redistribute.connected.is_some() || area.area_type.nssa_default_originate;
+        }
+        abr && area.area_type.accepts_as_external()
+            && self
+                .areas
+                .iter()
+                .any(|(_, a)| a.area_type.is_nssa() && !a.links.is_empty())
+    }
+
     /// The NSSA whose Type-7 the AS-External LSA `ls_id` was translated
     /// from, if one was (RFC 3101 §3.2): the first, when several have it.
     fn nssa_translating(&self, ls_id: Ipv4Addr) -> Option<Ipv4Addr> {
@@ -3568,7 +3588,7 @@ impl Ospf<Ospfv2> {
         if self.is_abr() {
             router_lsa.flags |= ospf_packet::ROUTER_LSA_FLAG_B;
         }
-        if self.is_asbr() {
+        if self.is_asbr() || self.nssa_sets_e_bit(area_id, self.is_abr()) {
             router_lsa.flags |= ospf_packet::ROUTER_LSA_FLAG_E;
         }
         // RFC 2328 §12.4.2 V-bit (0x04): set in the *transit area's*
@@ -4686,6 +4706,15 @@ impl Ospf<Ospfv2> {
 
         let mut desired: BTreeMap<Ipv4Addr, u32> = BTreeMap::new();
 
+        // Only an area with Type-5 LSAs has a use for these.
+        if self
+            .areas
+            .get(area_a)
+            .is_none_or(|a| !a.area_type.accepts_as_external())
+        {
+            return desired;
+        }
+
         for &area_b in attached {
             if area_b == area_a {
                 continue;
@@ -4696,6 +4725,11 @@ impl Ospf<Ospfv2> {
             let Some(area_b_ref) = self.areas.get(area_b) else {
                 continue;
             };
+            // The Type-7s of an NSSA's ASBR stay in the NSSA: no Type-4
+            // for it (RFC 3101 §2.2).
+            if area_b_ref.area_type.is_nssa() {
+                continue;
+            }
             // Walk all Router-LSAs in area B; if E-bit set → ASBR.
             for ((_ls_id, _adv), lsa) in area_b_ref.lsdb.iter_by_type(OspfLsType::Router) {
                 let OspfLsp::Router(ref body) = lsa.data.lsp else {
@@ -10385,10 +10419,11 @@ impl Ospf<Ospfv3> {
         // areas — both peers (and our own NSSA Candidate election in
         // `is_nssa_translator_for`) read it to identify ABRs. The
         // E-bit follows `is_asbr()` (any instance-level redistribute)
-        // so remote ABRs originate Inter-Area-Router-LSAs only for
-        // real ASBRs — v2 parity.
+        // and the NSSA rules (`nssa_sets_e_bit`), so remote ABRs
+        // originate Inter-Area-Router-LSAs only for real ASBRs — v2
+        // parity.
         let mut router_flags = 0u8;
-        if self.is_asbr() {
+        if self.is_asbr() || self.nssa_sets_e_bit(area_id, self.is_abr()) {
             router_flags |= OSPFV3_ROUTER_LSA_FLAG_E;
         }
         if self.is_abr() {
@@ -11465,6 +11500,15 @@ impl Ospf<Ospfv3> {
 
         let mut desired: BTreeMap<Ipv4Addr, u32> = BTreeMap::new();
 
+        // Only an area with Type-5 LSAs has a use for these.
+        if self
+            .areas
+            .get(area_a)
+            .is_none_or(|a| !a.area_type.accepts_as_external())
+        {
+            return desired;
+        }
+
         for &area_b in attached {
             if area_b == area_a {
                 continue;
@@ -11475,6 +11519,11 @@ impl Ospf<Ospfv3> {
             let Some(area_b_ref) = self.areas.get(area_b) else {
                 continue;
             };
+            // The Type-7s of an NSSA's ASBR stay in the NSSA: no Type-4
+            // for it (RFC 3101 §2.2).
+            if area_b_ref.area_type.is_nssa() {
+                continue;
+            }
             for (_, lsa) in area_b_ref.lsdb.iter_by_raw_type(OSPFV3_ROUTER_LSA_TYPE) {
                 let Ospfv3LsBody::Router(ref body) = lsa.data.body else {
                     continue;

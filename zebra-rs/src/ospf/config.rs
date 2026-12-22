@@ -601,6 +601,8 @@ fn config_ospf_area_type(ospf: &mut Ospf, mut args: Args, op: ConfigOp) -> Optio
     // exit and seeds fresh ones on entry (if we are an ABR with
     // translator-role = Always).
     ospf.nssa_translate_resync(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 
@@ -623,6 +625,8 @@ fn config_ospf_area_nssa_default_originate(
     let value = op.is_set() && args.boolean()?;
     area_nssa_default_originate_set(ospf, area_id, value);
     ospf.nssa_default_lsa_originate(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 
@@ -1286,6 +1290,8 @@ fn config_ospf_area_redist_connected(ospf: &mut Ospf, mut args: Args, op: Config
         first_time && op.is_set(),
     );
     ospf.nssa_redist_connected_resync(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 

@@ -602,6 +602,8 @@ fn config_ospfv3_area_type(ospf: &mut Ospf<Ospfv3>, mut args: Args, op: ConfigOp
     // we are an ABR with translator-role = Always or are the
     // Candidate-elected winner).
     ospf.nssa_translate_resync(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 
@@ -645,6 +647,8 @@ fn config_ospfv3_area_nssa_default_originate(
     // the current area type + knob value and picks the right
     // action.
     ospf.nssa_default_lsa_originate(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 
@@ -1332,6 +1336,8 @@ fn config_ospfv3_area_redist_connected(
         first_time && op.is_set(),
     );
     ospf.nssa_redist_connected_resync_v3(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 
