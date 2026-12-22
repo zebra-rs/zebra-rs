@@ -1,0 +1,44 @@
+# b.yaml with a route-map that keeps the default route in, and metric 50.
+prefix-set:
+- name: DEFAULT
+  prefixes:
+  # `le: 0`: this prefix only. Without it every longer one matches too.
+  - prefix: 0.0.0.0/0
+    le: 0
+policy:
+- name: DHCP-OUT
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: DEFAULT
+  - number: 20
+    action: permit
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.2/32
+- if-name: etha
+  ipv4:
+    address: 10.0.12.2/30
+- if-name: wan0
+  ipv4:
+    address:
+    - dhcp
+router:
+  ospf:
+    router-id: 10.0.0.2
+    redistribute:
+      static:
+        metric: 40
+      dhcp:
+        metric: 50
+        route-map: DHCP-OUT
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: lo
+        enabled: true
+      - if-name: etha
+        enabled: true
+        network-type: point-to-point

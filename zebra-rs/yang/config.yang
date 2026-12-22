@@ -976,6 +976,34 @@ module config {
               type string;
             }
           }
+          container dhcp {
+            ext:help "Redistribute DHCP routes";
+            presence "Redistribute DHCP routes as Type-5 AS-External LSAs";
+            description
+              "Routes a DHCP lease gave, shown as `D`: those of zebra-rs's
+               own client, a delegated prefix among them, and those another
+               program's client installed (`proto dhcp`). A leased default
+               route is one of them; `route-map` can keep it out.";
+            leaf metric {
+              ext:help "Metric for redistributed routes";
+              type uint32 {
+                range "0..16777214";
+              }
+              default 20;
+            }
+            leaf metric-type {
+              ext:help "OSPF external metric type (1 or 2)";
+              type enumeration {
+                enum type-1;
+                enum type-2;
+              }
+              default type-2;
+            }
+            leaf route-map {
+              ext:help "Filter/modify redistributed routes via a named policy-list";
+              type string;
+            }
+          }
           container isis {
             ext:help "Redistribute IS-IS routes";
             presence "Redistribute IS-IS routes as Type-5 AS-External LSAs";
@@ -2146,7 +2174,7 @@ module config {
         // Instance-level redistribution into AS-External (Type-5) LSAs.
         // Instance-level redistribute into AS-External (Type-5) LSAs,
         // flooded AS-wide into all normal areas. Sources mirror the v2
-        // sibling (connected / static / kernel / isis / bgp);
+        // sibling (connected / static / kernel / dhcp / isis / bgp);
         // `redistribute bgp` additionally serves the SRv6 L3VPN PE-CE
         // down direction: a PE injects the VPNv6 routes it imported
         // into a VRF into the CE-facing OSPFv3. Per-area NSSA
@@ -2202,6 +2230,34 @@ module config {
           container kernel {
             ext:help "Redistribute kernel routes (Type-5)";
             presence "Redistribute kernel routes as AS-External (Type-5) LSAs";
+            leaf metric {
+              ext:help "External metric for redistributed routes";
+              type uint32 {
+                range "0..16777214";
+              }
+              default 20;
+            }
+            leaf metric-type {
+              ext:help "External metric type (E1 or E2)";
+              type enumeration {
+                enum type-1;
+                enum type-2;
+              }
+              default type-2;
+            }
+            leaf route-map {
+              ext:help "Filter/modify redistributed routes via a named policy-list";
+              type string;
+            }
+          }
+          container dhcp {
+            ext:help "Redistribute DHCP routes (Type-5)";
+            presence "Redistribute DHCP routes as AS-External (Type-5) LSAs";
+            description
+              "Routes a DHCP lease gave, shown as `D`: those of zebra-rs's
+               own client, a delegated prefix among them, and those another
+               program's client installed (`proto dhcp`). A leased default
+               route is one of them; `route-map` can keep it out.";
             leaf metric {
               ext:help "External metric for redistributed routes";
               type uint32 {

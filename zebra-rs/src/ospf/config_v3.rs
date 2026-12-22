@@ -151,6 +151,15 @@ impl Ospf<Ospfv3> {
                 "/redistribute/kernel/metric-type",
                 config_ospfv3_redist_kernel_metric_type,
             ),
+            ("/redistribute/dhcp", config_ospfv3_redist_dhcp),
+            (
+                "/redistribute/dhcp/metric",
+                config_ospfv3_redist_dhcp_metric,
+            ),
+            (
+                "/redistribute/dhcp/metric-type",
+                config_ospfv3_redist_dhcp_metric_type,
+            ),
             ("/redistribute/isis", config_ospfv3_redist_isis),
             (
                 "/redistribute/isis/metric",
@@ -177,6 +186,10 @@ impl Ospf<Ospfv3> {
             (
                 "/redistribute/kernel/route-map",
                 config_ospfv3_redist_kernel_route_map,
+            ),
+            (
+                "/redistribute/dhcp/route-map",
+                config_ospfv3_redist_dhcp_route_map,
             ),
             (
                 "/redistribute/isis/route-map",
@@ -847,6 +860,13 @@ ospfv3_redist_handlers!(
     config_ospfv3_redist_kernel_metric_type,
     config_ospfv3_redist_kernel_route_map,
     crate::rib::RibType::Kernel
+);
+ospfv3_redist_handlers!(
+    config_ospfv3_redist_dhcp,
+    config_ospfv3_redist_dhcp_metric,
+    config_ospfv3_redist_dhcp_metric_type,
+    config_ospfv3_redist_dhcp_route_map,
+    crate::rib::RibType::Dhcp
 );
 ospfv3_redist_handlers!(
     config_ospfv3_redist_isis,
