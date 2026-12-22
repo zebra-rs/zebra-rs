@@ -9,7 +9,7 @@ use super::*;
 struct Learned {
     reach_v6: ReachMapV6,
     mt2_reach_v6: ReachMapV6,
-    srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSidInfo>,
+    srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSids>,
     peer_algo_srv6: BTreeMap<IsisSysId, BTreeMap<u8, crate::isis::srv6::Srv6AlgoLoc>>,
 }
 
@@ -206,7 +206,7 @@ fn rfc9352_5_algo0_locator_only_in_tlv27_is_reachable() {
         vec![(net("2001:db8:1::/48"), 20, false)]
     );
     assert_eq!(
-        learned.srv6_end_map.get(&peer()).map(|e| e.sid),
+        node_end_sid(&learned),
         Some("2001:db8:1::".parse().unwrap())
     );
 }
@@ -259,7 +259,8 @@ fn rfc9352_7_1_locator_d_flag_is_the_up_down_bit() {
 }
 
 fn node_end_sid(learned: &Learned) -> Option<std::net::Ipv6Addr> {
-    learned.srv6_end_map.get(&peer()).map(|e| e.sid)
+    let ends = learned.srv6_end_map.get(&peer())?;
+    ends.base.as_ref().map(|e| e.sid)
 }
 
 fn algo_end_sid(learned: &Learned, algo: u8) -> Option<std::net::Ipv6Addr> {
@@ -340,4 +341,52 @@ fn rfc9352_7_2_flex_algo_end_sid_outside_locator_is_ignored() {
     )]);
     assert_eq!(algo_locators(&learned, 128), vec![net("2001:db8:128::/48")]);
     assert_eq!(algo_end_sid(&learned, 128), None);
+}
+
+/// RFC 9352 §7.2: "SRv6 End SIDs inherit the topology/algorithm from the
+/// parent locator." A node with a locator in each topology has an End SID
+/// in each, whichever TLV comes first.
+#[test]
+fn rfc9352_7_2_an_end_sid_is_of_the_topology_of_its_locator() {
+    let in_topology = |mtid, prefix, sid| {
+        let entry = locator(Algo::Spf, 10, prefix, vec![end_sid(sid)]);
+        srv6(mtid, vec![entry])
+    };
+    let base = in_topology(0, "2001:db8:1::/48", "2001:db8:1::");
+    let mt2 = in_topology(2, "2001:db8:2::/48", "2001:db8:2::");
+    let other = in_topology(3, "2001:db8:3::/48", "2001:db8:3::");
+    for tlvs in [
+        vec![base.clone(), mt2.clone(), other.clone()],
+        vec![other.clone(), mt2, base],
+    ] {
+        let learned = learn(tlvs);
+        let ends = &learned.srv6_end_map[&peer()];
+        let sid = |end: &Option<crate::isis::srv6::Srv6EndSidInfo>| end.as_ref().map(|e| e.sid);
+        assert_eq!(sid(&ends.base), Some("2001:db8:1::".parse().unwrap()));
+        assert_eq!(sid(&ends.mt2), Some("2001:db8:2::".parse().unwrap()));
+    }
+    assert!(learn(vec![other]).srv6_end_map.is_empty());
+}
+
+/// The per-algorithm graphs are of the base topology: with a locator of
+/// the algorithm in each topology, the End SID is the MTID 0 one, also
+/// when the MTID 2 one comes first. Both locators are still routed to.
+#[test]
+fn a_flex_algo_end_sid_is_taken_from_the_base_topology_first() {
+    let in_topology = |mtid, prefix, sid| {
+        let entry = locator(Algo::FlexAlgo(128), 10, prefix, vec![end_sid(sid)]);
+        srv6(mtid, vec![entry])
+    };
+    let learned = learn(vec![
+        in_topology(2, "2001:db8:a2::/48", "2001:db8:a2::"),
+        in_topology(0, "2001:db8:a0::/48", "2001:db8:a0::"),
+    ]);
+    assert_eq!(
+        algo_end_sid(&learned, 128),
+        Some("2001:db8:a0::".parse().unwrap())
+    );
+    assert_eq!(
+        algo_locators(&learned, 128),
+        vec![net("2001:db8:a0::/48"), net("2001:db8:a2::/48")]
+    );
 }

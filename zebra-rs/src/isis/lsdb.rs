@@ -351,7 +351,7 @@ pub(super) struct SysStateRefs<'a> {
     pub reach_v6: &'a mut ReachMapV6,
     pub mt_membership: &'a mut BTreeMap<IsisSysId, BTreeSet<MtId>>,
     pub mt2_reach_v6: &'a mut ReachMapV6,
-    pub srv6_end_map: &'a mut BTreeMap<IsisSysId, super::srv6::Srv6EndSidInfo>,
+    pub srv6_end_map: &'a mut BTreeMap<IsisSysId, super::srv6::Srv6EndSids>,
     /// Per-peer Flex-Algorithm Definition store. Outer key is peer
     /// sys-id, inner key is the FAD's `flex_algorithm` field
     /// (128..=255). RFC 9350 §5.1 places FADs inside Router
@@ -575,9 +575,10 @@ pub(super) fn rebuild_sys_state(
     let v4_entries = super::graph::reach_v4(s.metric_style, frags.iter().copied());
     let mut v6_entries: Vec<IsisTlvIpv6ReachEntry> = Vec::new();
     let mut mt2_v6_entries: Vec<IsisTlvIpv6ReachEntry> = Vec::new();
-    let mut end_sid: Option<super::srv6::Srv6EndSidInfo> = None;
+    let mut end_sids = super::srv6::Srv6EndSids::default();
     let mut algo_srv6: BTreeMap<u8, super::srv6::Srv6AlgoLoc> = BTreeMap::new();
     let mut algo0_locators: Vec<(u16, &Srv6Locator)> = Vec::new();
+    let mut flex_locators: Vec<(u16, u8, &Srv6Locator)> = Vec::new();
 
     for f in &frags {
         for tlv in &f.tlvs {
@@ -588,19 +589,13 @@ pub(super) fn rebuild_sys_state(
                 }
                 IsisTlv::Srv6(t) => {
                     for locator in &t.locators {
-                        let end = locator_end_sid(locator);
+                        let mtid = t.flags.mtid();
                         match locator.algo {
-                            // Base (algo-0) Node SID — first wins, matching
-                            // the historical single-locator behavior.
                             Algo::Spf => {
-                                if end_sid.is_none() {
-                                    end_sid = end;
-                                }
-                                algo0_locators.push((t.flags.mtid(), locator));
+                                end_sids.learn(mtid, locator_end_sid(locator));
+                                algo0_locators.push((mtid, locator));
                             }
-                            Algo::FlexAlgo(n) => {
-                                algo_srv6.entry(n).or_default().learn(locator.locator, end);
-                            }
+                            Algo::FlexAlgo(n) => flex_locators.push((mtid, n, locator)),
                             _ => {}
                         }
                     }
@@ -608,6 +603,16 @@ pub(super) fn rebuild_sys_state(
                 _ => {}
             }
         }
+    }
+
+    // The per-algorithm graphs are of the base topology, so the node End
+    // SID of its locators (MTID 0) goes before one of another topology.
+    flex_locators.sort_by_key(|(mtid, _, _)| *mtid != 0);
+    for (_, algo, locator) in flex_locators {
+        algo_srv6
+            .entry(algo)
+            .or_default()
+            .learn(locator.locator, locator_end_sid(locator));
     }
 
     add_locator_reach(algo0_locators, &mut v6_entries, &mut mt2_v6_entries);
@@ -627,10 +632,10 @@ pub(super) fn rebuild_sys_state(
     } else {
         s.mt2_reach_v6.insert(*sys_id, mt2_v6_entries);
     }
-    if let Some(sid) = end_sid {
-        s.srv6_end_map.insert(*sys_id, sid);
-    } else {
+    if end_sids.is_empty() {
         s.srv6_end_map.remove(sys_id);
+    } else {
+        s.srv6_end_map.insert(*sys_id, end_sids);
     }
     if algo_srv6.is_empty() {
         s.peer_algo_srv6.remove(sys_id);
@@ -1153,8 +1158,7 @@ mod tests {
         let mut reach_v6 = ReachMapV6::default();
         let mut mt_membership: BTreeMap<IsisSysId, BTreeSet<MtId>> = BTreeMap::new();
         let mut mt2_reach_v6 = ReachMapV6::default();
-        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSidInfo> =
-            BTreeMap::new();
+        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSids> = BTreeMap::new();
         let mut peer_fad: BTreeMap<IsisSysId, BTreeMap<u8, IsisSubFlexAlgoDef>> = BTreeMap::new();
         let mut peer_algo_sid: BTreeMap<IsisSysId, BTreeMap<(u8, Ipv4Net), SidLabelValue>> =
             BTreeMap::new();
@@ -1271,8 +1275,7 @@ mod tests {
         let mut reach_v6 = ReachMapV6::default();
         let mut mt_membership: BTreeMap<IsisSysId, BTreeSet<MtId>> = BTreeMap::new();
         let mut mt2_reach_v6 = ReachMapV6::default();
-        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSidInfo> =
-            BTreeMap::new();
+        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSids> = BTreeMap::new();
         let mut peer_fad: BTreeMap<IsisSysId, BTreeMap<u8, IsisSubFlexAlgoDef>> = BTreeMap::new();
         let mut peer_algo_sid: BTreeMap<IsisSysId, BTreeMap<(u8, Ipv4Net), SidLabelValue>> =
             BTreeMap::new();
@@ -1349,8 +1352,7 @@ mod tests {
         let mut reach_v6 = ReachMapV6::default();
         let mut mt_membership: BTreeMap<IsisSysId, BTreeSet<MtId>> = BTreeMap::new();
         let mut mt2_reach_v6 = ReachMapV6::default();
-        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSidInfo> =
-            BTreeMap::new();
+        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSids> = BTreeMap::new();
         let mut peer_fad: BTreeMap<IsisSysId, BTreeMap<u8, IsisSubFlexAlgoDef>> = BTreeMap::new();
         let mut peer_algo_sid: BTreeMap<IsisSysId, BTreeMap<(u8, Ipv4Net), SidLabelValue>> =
             BTreeMap::new();
@@ -1453,8 +1455,7 @@ mod tests {
         let mut reach_v6 = ReachMapV6::default();
         let mut mt_membership: BTreeMap<IsisSysId, BTreeSet<MtId>> = BTreeMap::new();
         let mut mt2_reach_v6 = ReachMapV6::default();
-        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSidInfo> =
-            BTreeMap::new();
+        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSids> = BTreeMap::new();
         let mut peer_fad: BTreeMap<IsisSysId, BTreeMap<u8, IsisSubFlexAlgoDef>> = BTreeMap::new();
         let mut peer_algo_sid: BTreeMap<IsisSysId, BTreeMap<(u8, Ipv4Net), SidLabelValue>> =
             BTreeMap::new();
@@ -1689,8 +1690,7 @@ mod tests {
         let mut reach_v6 = ReachMapV6::default();
         let mut mt_membership: BTreeMap<IsisSysId, BTreeSet<MtId>> = BTreeMap::new();
         let mut mt2_reach_v6 = ReachMapV6::default();
-        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSidInfo> =
-            BTreeMap::new();
+        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSids> = BTreeMap::new();
         let mut peer_fad: BTreeMap<IsisSysId, BTreeMap<u8, IsisSubFlexAlgoDef>> = BTreeMap::new();
         let mut peer_algo_sid: BTreeMap<IsisSysId, BTreeMap<(u8, Ipv4Net), SidLabelValue>> =
             BTreeMap::new();
@@ -1718,7 +1718,8 @@ mod tests {
             },
         );
 
-        assert_eq!(srv6_end_map.get(&peer).map(|e| e.sid), Some(base_sid));
+        let base_end = srv6_end_map.get(&peer).and_then(|e| e.base.as_ref());
+        assert_eq!(base_end.map(|e| e.sid), Some(base_sid));
         let locs = peer_algo_srv6
             .get(&peer)
             .expect("peer_algo_srv6 must populate");
@@ -1780,8 +1781,7 @@ mod tests {
         let mut reach_v6 = ReachMapV6::default();
         let mut mt_membership: BTreeMap<IsisSysId, BTreeSet<MtId>> = BTreeMap::new();
         let mut mt2_reach_v6 = ReachMapV6::default();
-        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSidInfo> =
-            BTreeMap::new();
+        let mut srv6_end_map: BTreeMap<IsisSysId, crate::isis::srv6::Srv6EndSids> = BTreeMap::new();
         let mut peer_fad: BTreeMap<IsisSysId, BTreeMap<u8, IsisSubFlexAlgoDef>> = BTreeMap::new();
         let mut peer_algo_sid: BTreeMap<IsisSysId, BTreeMap<(u8, Ipv4Net), SidLabelValue>> =
             BTreeMap::new();

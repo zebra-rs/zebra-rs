@@ -392,6 +392,9 @@ impl Display for IsisTlvSrv6 {
                 "  SRv6 Locator: {} (Metric: {}) Algo: {}",
                 locator.locator, locator.metric, locator.algo
             )?;
+            if self.flags.mtid() != 0 {
+                write!(f, " MTID: {}", self.flags.mtid())?;
+            }
             for sub in locator.subs.iter() {
                 write!(f, "\n{}", sub)?;
             }

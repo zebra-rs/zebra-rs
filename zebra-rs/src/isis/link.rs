@@ -243,7 +243,7 @@ pub struct LinkTop<'a> {
         &'a mut Levels<std::collections::BTreeMap<IsisSysId, std::collections::BTreeSet<MtId>>>,
     pub label_map: &'a mut Levels<IsisLabelMap>,
     pub srv6_end_map:
-        &'a mut Levels<std::collections::BTreeMap<IsisSysId, super::srv6::Srv6EndSidInfo>>,
+        &'a mut Levels<std::collections::BTreeMap<IsisSysId, super::srv6::Srv6EndSids>>,
     pub peer_fad: &'a mut Levels<
         std::collections::BTreeMap<
             IsisSysId,

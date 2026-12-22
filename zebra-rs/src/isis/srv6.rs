@@ -121,6 +121,36 @@ pub struct Srv6EndSidInfo {
     pub structure: Option<isis_packet::IsisSub2SidStructure>,
 }
 
+/// A peer's algorithm-0 node End SID in each topology: an End SID is of
+/// the topology of the SRv6 Locator TLV it is in (RFC 9352 §7.2). Each is
+/// the first one advertised in its topology.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Srv6EndSids {
+    /// From the TLVs with MTID 0.
+    pub base: Option<Srv6EndSidInfo>,
+    /// From the TLVs with MTID 2 (IPv6 unicast).
+    pub mt2: Option<Srv6EndSidInfo>,
+}
+
+impl Srv6EndSids {
+    /// Records the End SID of one more SRv6 Locator TLV entry, in a TLV
+    /// with `mtid`. One of a topology we do not compute is left out.
+    pub fn learn(&mut self, mtid: u16, end: Option<Srv6EndSidInfo>) {
+        let slot = match mtid {
+            0 => &mut self.base,
+            2 => &mut self.mt2,
+            _ => return,
+        };
+        if slot.is_none() {
+            *slot = end;
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.base.is_none() && self.mt2.is_none()
+    }
+}
+
 /// A peer's per-Flexible-Algorithm SRv6 locators as learned from its
 /// SRv6 Locator TLVs (RFC 9352 §7.1) with Algorithm in 128..=255: every
 /// locator prefix of the algorithm (each a destination the per-algo IPv6
