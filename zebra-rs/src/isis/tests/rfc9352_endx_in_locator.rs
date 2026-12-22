@@ -1,11 +1,12 @@
 use isis_packet::neigh::IsisSubSrv6EndXSid;
 use isis_packet::prefix::Srv6TlvFlags;
 use isis_packet::{
-    Behavior, IsisLsp, IsisLspId, IsisTlvExtIsReach, IsisTlvExtIsReachEntry, IsisTlvMtIsReach,
-    IsisTlvSrv6, MultiTopologyId, Srv6Locator,
+    Behavior, IsisLsp, IsisLspId, IsisTlvExtIsReach, IsisTlvExtIsReachEntry, IsisTlvIpv6ReachEntry,
+    IsisTlvMtIsReach, IsisTlvSrv6, MultiTopologyId, Srv6Locator,
 };
 
 use super::*;
+use crate::isis::inst::Isis;
 use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
 use crate::isis::lsdb::Lsa;
 
@@ -57,6 +58,19 @@ fn picked(
     picked_for(ReachTopology::Base, tlvs, want)
 }
 
+/// Router 9 advertises `prefix` in MT 2.
+fn advertise_in_mt2(isis: &mut Isis, prefix: &str) {
+    let entry = IsisTlvIpv6ReachEntry {
+        metric: 0,
+        flags: Default::default(),
+        prefix: prefix.parse().unwrap(),
+        subs: vec![],
+    };
+    isis.mt2_reach_map_v6
+        .get_mut(&Level::L2)
+        .insert(sys(9), vec![entry]);
+}
+
 fn to_router_8(subs: Vec<neigh::IsisSubTlv>) -> IsisTlvExtIsReachEntry {
     IsisTlvExtIsReachEntry {
         neighbor_id: IsisNeighborId::from_sys_id(&sys(8), 0),
@@ -68,6 +82,16 @@ fn to_router_8(subs: Vec<neigh::IsisSubTlv>) -> IsisTlvExtIsReachEntry {
 /// The End.X SID picked for a repair in `topology` over the link from
 /// router 9 to router 8, when router 9's LSP carries `tlvs`.
 fn picked_for(topology: ReachTopology, tlvs: Vec<IsisTlv>, want: Option<u8>) -> Option<Ipv6Addr> {
+    picked_with_mt2_prefix(topology, tlvs, want, None)
+}
+
+/// The same, with router 9 advertising `mt2_prefix` in MT 2 (TLV 237).
+fn picked_with_mt2_prefix(
+    topology: ReachTopology,
+    tlvs: Vec<IsisTlv>,
+    want: Option<u8>,
+    mt2_prefix: Option<&str>,
+) -> Option<Ipv6Addr> {
     let key = IsisLspId::new(sys(9), 0, 0);
     let lsp = IsisLsp {
         lsp_id: key,
@@ -76,6 +100,9 @@ fn picked_for(topology: ReachTopology, tlvs: Vec<IsisTlv>, want: Option<u8>) -> 
         ..Default::default()
     };
     let mut isis = fresh_isis();
+    if let Some(prefix) = mt2_prefix {
+        advertise_in_mt2(&mut isis, prefix);
+    }
     isis.lsdb.get_mut(&Level::L2).map.insert(key, Lsa::new(lsp));
     let from = isis.lsp_map.get_mut(&Level::L2).get_sys(&sys(9));
     let to = isis.lsp_map.get_mut(&Level::L2).get_sys(&sys(8));
@@ -216,14 +243,74 @@ async fn an_mt2_only_locator_serves_mt2_repairs_only() {
     assert_eq!(picked_for(ReachTopology::Base, tlvs, None), None);
 }
 
-/// zebra-rs up to v26.12.4 has the End.X SID in both TLVs and its locator
-/// with MTID 0 only. An MT 2 repair falls back to the TLV 22 End.X SID.
+/// zebra-rs up to v26.12.4 has the End.X SID in both TLVs, its locator
+/// with MTID 0 only, and the locator prefix in TLV 237. An MT 2 repair
+/// falls back to the TLV 22 End.X SID. Without the prefix in MT 2 nothing
+/// there leads to the SID, and it is not used.
 #[tokio::test]
-async fn an_mt2_repair_falls_back_to_the_base_topology() {
+async fn an_mt2_repair_falls_back_to_a_base_endx_sid_that_mt2_reaches() {
     let mut tlvs = links("2001:db8:9:e000::", "2001:db8:9:e001::");
     tlvs.push(locators(0, &[(Algo::Spf, "2001:db8:9::/48")]));
+    let pick =
+        |mt2_prefix| picked_with_mt2_prefix(ReachTopology::Mt2, tlvs.clone(), None, mt2_prefix);
     assert_eq!(
-        picked_for(ReachTopology::Mt2, tlvs, None),
+        pick(Some("2001:db8:9::/48")),
         Some("2001:db8:9:e000::".parse().unwrap())
     );
+    assert_eq!(pick(Some("2001:db8:a::/48")), None);
+    assert_eq!(pick(None), None);
+}
+
+/// The End SID of router 9 for a repair in `topology`, when it has `base`
+/// and `mt2` as its End SIDs and advertises `mt2_prefix` in MT 2.
+fn node_sid(
+    topology: ReachTopology,
+    base: Option<&str>,
+    mt2: Option<&str>,
+    mt2_prefix: &str,
+) -> Option<Ipv6Addr> {
+    let end = |sid: &str| crate::isis::srv6::Srv6EndSidInfo {
+        sid: sid.parse().unwrap(),
+        behavior: Behavior::End,
+        structure: None,
+    };
+    let mut isis = fresh_isis();
+    advertise_in_mt2(&mut isis, mt2_prefix);
+    isis.srv6_end_map.get_mut(&Level::L2).insert(
+        sys(9),
+        crate::isis::srv6::Srv6EndSids {
+            base: base.map(end),
+            mt2: mt2.map(end),
+        },
+    );
+    let vertex = isis.lsp_map.get_mut(&Level::L2).get_sys(&sys(9));
+    node_sid_info(&isis.top(), Level::L2, vertex, topology, None).map(|info| info.sid)
+}
+
+/// RFC 9352 §7.2: "SRv6 End SIDs inherit the topology/algorithm from the
+/// parent locator." A repair takes the End SID of its own topology.
+#[tokio::test]
+async fn rfc9352_7_2_a_repair_takes_the_end_sid_of_its_topology() {
+    let (base, mt2) = (Some("2001:db8:9::"), Some("2001:db8:a::"));
+    let pick = |topology| node_sid(topology, base, mt2, "2001:db8:a::/48");
+    assert_eq!(pick(ReachTopology::Base), base.map(|s| s.parse().unwrap()));
+    assert_eq!(pick(ReachTopology::Mt2), mt2.map(|s| s.parse().unwrap()));
+    // An End SID of MT 2 is not one of the base topology.
+    assert_eq!(
+        node_sid(ReachTopology::Base, None, mt2, "2001:db8:a::/48"),
+        None
+    );
+}
+
+/// Without an End SID in MT 2, an MT 2 repair takes the base topology's
+/// when the router's MT 2 prefixes cover it, and no other.
+#[tokio::test]
+async fn an_mt2_repair_falls_back_to_a_base_end_sid_that_mt2_reaches() {
+    let base = Some("2001:db8:9::");
+    let pick = |mt2_prefix| node_sid(ReachTopology::Mt2, base, None, mt2_prefix);
+    assert_eq!(
+        pick("2001:db8:9::/48"),
+        Some("2001:db8:9::".parse().unwrap())
+    );
+    assert_eq!(pick("2001:db8:a::/48"), None);
 }

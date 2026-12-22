@@ -152,7 +152,7 @@ pub(super) fn build_repair_path_srv6(
                 // segment the endpoint would misread the neighbouring
                 // list entries as containers. No compression-aware
                 // repair encoder exists, so such a hop is unprotectable.
-                node_sid_info(top, level, *v, algo)
+                node_sid_info(top, level, *v, topology, algo)
                     .filter(|info| !info.behavior.is_end_replace_csid())
                     .map(|info| RepairSeg {
                         sid: info.sid,
@@ -224,15 +224,32 @@ pub(super) fn build_repair_path_srv6(
 /// unconstrained algo-0 ones. Adjacency (End.X) segments prefer the
 /// peer's algo-N End.X (see `srv6_endx_sid_for_link`) and fall back to
 /// the algo-0 End.X — the final single hop into the repair link.
+///
+/// `topology` is the one the repair is for. An MT 2 repair takes the End
+/// SID of the peer's MT 2 locator, and that of its base topology locator
+/// when MT 2 has none, if MT 2 has a route to it (see
+/// [`reachable_in_mt2`]).
 fn node_sid_info(
     top: &IsisTop,
     level: Level,
     vertex: usize,
+    topology: ReachTopology,
     algo: Option<u8>,
 ) -> Option<super::srv6::Srv6EndSidInfo> {
     let sys_id = top.lsp_map.get(&level).resolve(vertex)?;
     match algo {
-        None => top.srv6_end_map.get(&level).get(sys_id).cloned(),
+        None => {
+            let ends = top.srv6_end_map.get(&level).get(sys_id)?;
+            let base = ends.base.as_ref();
+            match topology {
+                ReachTopology::Base => base,
+                ReachTopology::Mt2 => ends
+                    .mt2
+                    .as_ref()
+                    .or_else(|| base.filter(|end| reachable_in_mt2(top, level, sys_id, end.sid))),
+            }
+            .cloned()
+        }
         Some(n) => top
             .peer_algo_srv6
             .get(&level)
@@ -240,6 +257,19 @@ fn node_sid_info(
             .and_then(|m| m.get(&n))
             .and_then(|loc| loc.end.clone()),
     }
+}
+
+/// Whether `sys` advertises a prefix in MT 2 that covers `sid`, one of its
+/// SIDs of the base topology. RFC 9352 §5: "Reachability to SRv6 SIDs
+/// depends upon the existence of a covering locator". zebra-rs up to
+/// v26.12.4 advertises its locator in the SRv6 Locator TLV with MTID 0
+/// only, and as an MT 2 prefix in TLV 237: its SIDs can be used in MT 2.
+/// Those of a router with another locator in each topology cannot.
+fn reachable_in_mt2(top: &IsisTop, level: Level, sys: &IsisSysId, sid: Ipv6Addr) -> bool {
+    top.mt2_reach_map_v6
+        .get(&level)
+        .get(sys)
+        .is_some_and(|entries| entries.iter().any(|e| e.prefix.contains(&sid)))
 }
 
 /// SRv6 End.X SID as advertised in an IS-reach sub-TLV: the SID plus
@@ -278,9 +308,8 @@ fn endx_structure(sub2s: &[isis_packet::IsisSub2Tlv]) -> Option<isis_packet::Isi
 ///
 /// `topology` is the one the repair is for. An MT 2 repair takes the
 /// End.X SID the advertiser lists in MT 2 (TLV 222), and one it lists in
-/// the base topology (TLV 22) when MT 2 has none that can be used: up to
-/// v26.12.4 zebra-rs advertises its locators with MTID 0 only, under
-/// which its TLV 222 End.X SIDs have no locator of their topology.
+/// the base topology (TLV 22) when MT 2 has none that can be used, if MT 2
+/// has a route to it (see [`reachable_in_mt2`]).
 fn srv6_endx_sid_for_link(
     top: &IsisTop,
     level: Level,
@@ -303,7 +332,10 @@ fn srv6_endx_sid_for_link(
     };
     match topology {
         ReachTopology::Base => find(ReachTopology::Base),
-        ReachTopology::Mt2 => find(ReachTopology::Mt2).or_else(|| find(ReachTopology::Base)),
+        ReachTopology::Mt2 => find(ReachTopology::Mt2).or_else(|| {
+            let from = top.lsp_map.get(&level).resolve(from_vertex)?;
+            find(ReachTopology::Base).filter(|endx| reachable_in_mt2(top, level, from, endx.sid))
+        }),
     }
 }
 
