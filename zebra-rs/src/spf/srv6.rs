@@ -41,11 +41,14 @@ pub(crate) struct CsidBits {
     pub(crate) lib_owner: Option<usize>,
 }
 
+/// Bits `[start, start+width)` of `sid`, right-aligned; zero when the
+/// range is empty or runs past the SID. The lengths come from a peer's
+/// SID Structure, so `width` may be the full 128.
 pub(crate) fn sid_bits(sid: Ipv6Addr, start: u32, width: u32) -> u128 {
     if width == 0 || start + width > 128 {
         return 0;
     }
-    (u128::from(sid) >> (128 - start - width)) & ((1u128 << width) - 1)
+    (u128::from(sid) >> (128 - start - width)) & (u128::MAX >> (128 - width))
 }
 
 pub(crate) fn sid_block(sid: Ipv6Addr, lb: u8) -> u128 {
@@ -141,3 +144,7 @@ pub(crate) fn pack_carriers(parts: &[RepairSeg]) -> Vec<Ipv6Addr> {
     }
     out
 }
+
+#[cfg(test)]
+#[path = "tests/srv6.rs"]
+mod srv6_tests;
