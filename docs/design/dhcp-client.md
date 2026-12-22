@@ -1697,7 +1697,7 @@ is given), and Router Advertisements (RDNSS, DNSSL).**
 | P4 (done) | IA_PD: discard route, LAN assignment, prefix change. The state machine, `dhcpv6-options pd <id> [length]`, the discard route, `pd <id> interface <lan>` with `AddrOrigin::Pd` and the `sla-id` arithmetic, prefixes and the addresses they give in the lease file and in show, `dhcpv6_client_pd`, `dhcpv6_client_pd_lan`. The route is an unreachable one (WPD-5(a)). Left: `dhcpv6_pd_insomnia` | P3 |
 | ND-PIO (done) | `nd` advertises PIOs for LAN /64s with counted-down lifetimes, deprecates removed ones (L-13 as RFC 9096 has it), `RibRx::AddrRenewed` on lifetime change; `ra_prefix` | P1's RIB plumbing; parallel to P2–P4 |
 | Resolver (the three sources done) | The `resolver` task; the name servers of a DHCPv4 lease, of a DHCPv6 server and of Router Advertisements to systemd-resolved by default, `no-name-server` under `dhcp-options`, `dhcpv6-options` and `ra-options` to keep them back; what an earlier run set and the next does not learn again taken back after `--leftover-sweep-time` (§13) | P1; P2 and P3 for their sources |
-| P5 | MTU options, Reconfigure, IA_TA, prefix exclude, RFC 4191 routes, stable-privacy identifiers, `redistribute dhcp` | as needed |
+| P5 | MTU options, Reconfigure, IA_TA, prefix exclude, RFC 4191 routes, stable-privacy identifiers, `redistribute dhcp` (design: [`redistribute-kernel.md`](redistribute-kernel.md)) | as needed |
 
 Each phase is one PR, or a short series, with its own BDD feature.
 
