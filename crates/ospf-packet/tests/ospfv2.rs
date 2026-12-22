@@ -537,3 +537,57 @@ pub fn grace_lsa_decode_from_bytes() {
     assert_eq!(body.grace_period(), Some(180));
     assert_eq!(body.reason(), Some(GraceRestartReason::SoftwareRestart));
 }
+
+/// The body of a Router-LSA with no links and the flags `flags`.
+fn router_lsa_body(flags: u8) -> Vec<u8> {
+    let header = OspfLsaHeader::new(
+        OspfLsType::Router,
+        Ipv4Addr::new(1, 1, 1, 1),
+        Ipv4Addr::new(1, 1, 1, 1),
+    );
+    let body = RouterLsa {
+        flags,
+        links: vec![],
+    };
+    let mut buf = BytesMut::new();
+    OspfLsa::from(header, body.into()).emit_lsp(&mut buf);
+    buf.to_vec()
+}
+
+/// RFC 2328 §A.4.2: V, E and B are the low bits of the FIRST octet of the
+/// body, and the second is zero. They were written to the second one, and
+/// other implementations saw neither an ABR nor an ASBR.
+#[test]
+fn router_lsa_flags_are_in_the_first_octet() {
+    for (flags, first) in [
+        (ROUTER_LSA_FLAG_B, 0x01),
+        (ROUTER_LSA_FLAG_E, 0x02),
+        (ROUTER_LSA_FLAG_V, 0x04),
+        (ROUTER_LSA_FLAG_B | ROUTER_LSA_FLAG_E, 0x03),
+    ] {
+        assert_eq!(router_lsa_body(flags), [first, 0, 0, 0]);
+    }
+}
+
+/// A Router-LSA of FRR 10.3.1, an ABR and ASBR (`03 00`), and the same
+/// with the bits in the octet that is always zero, where they say nothing.
+#[test]
+fn router_lsa_flags_are_read_from_the_first_octet() {
+    for (octets, flags) in [
+        ([0x03, 0x00], ROUTER_LSA_FLAG_B | ROUTER_LSA_FLAG_E),
+        ([0x00, 0x03], 0),
+    ] {
+        let mut lsa = hex!(
+            "0001 02 01 02020202 02020202 80000003 0000 0024"
+            "0000 0001"
+            "ac1f0000 fffffffc 03 00 000a"
+        );
+        lsa[20..22].copy_from_slice(&octets);
+        let lsa = OspfLsa::decode(&lsa).unwrap();
+        let OspfLsp::Router(body) = &lsa.lsp else {
+            panic!("a Router-LSA");
+        };
+        assert_eq!(body.flags, flags, "{octets:02x?}");
+        assert_eq!(body.links.len(), 1);
+    }
+}
