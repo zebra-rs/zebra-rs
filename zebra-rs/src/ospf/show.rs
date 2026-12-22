@@ -1589,23 +1589,16 @@ fn mask_len(mask: Ipv4Addr) -> u32 {
 /// The route a Summary, AS-external or NSSA LSA describes, and the tag
 /// of the external kinds: `172.16.4.0/24`, or `E2 172.16.1.0/24` and 0.
 fn lsa_route(lsa: &super::lsdb::Lsa) -> Option<(String, Option<u32>)> {
-    let prefix = |mask| format!("{}/{}", lsa.data.h.ls_id, mask_len(mask));
+    // Not the Link State ID as it is: that may have host bits set.
+    let prefix = super::ls_id::described_prefix(&lsa.data)?;
     match &lsa.data.lsp {
-        OspfLsp::Summary(sum) => Some((prefix(sum.netmask), None)),
+        OspfLsp::Summary(_) => Some((prefix.to_string(), None)),
         OspfLsp::AsExternal(ext) => Some((
-            format!(
-                "E{} {}",
-                external_metric_type(ext.ext_and_resvd),
-                prefix(ext.netmask)
-            ),
+            format!("E{} {}", external_metric_type(ext.ext_and_resvd), prefix),
             Some(ext.external_route_tag),
         )),
         OspfLsp::NssaAsExternal(ext) => Some((
-            format!(
-                "E{} {}",
-                external_metric_type(ext.ext_and_tos),
-                prefix(ext.netmask)
-            ),
+            format!("E{} {}", external_metric_type(ext.ext_and_tos), prefix),
             Some(ext.external_route_tag),
         )),
         _ => None,

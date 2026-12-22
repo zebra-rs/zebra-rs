@@ -168,7 +168,15 @@ number and checksum. `Route` is the prefix a Summary, AS-external or
 NSSA-external LSA carries, with the metric type (`E1`/`E2`) and route
 tag for the external kinds. `Hold` is the time left before the LSA
 reaches MaxAge; for this router's own LSAs the time to the next refresh
-follows in parentheses. Opaque LSAs are listed by `type.id`, for example
+follows in parentheses.
+
+The Link-State ID of a Summary, AS-external or NSSA-external LSA is
+the network address, and one LSA is all there is for an ID. Of the
+prefixes with the same network address, such as `10.0.0.0/8` and
+`10.0.0.0/16`, the least specific therefore has that ID and the others
+have host bits set (RFC 2328 Appendix E): `10.0.255.255` for the
+`/16`. A prefix keeps its ID when another is withdrawn. `Route` shows
+the prefix itself. Opaque LSAs are listed by `type.id`, for example
 `7.0.0.1` for Extended Prefix LSA 1.
 
 ```

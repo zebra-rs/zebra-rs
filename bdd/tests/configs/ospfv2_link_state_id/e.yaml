@@ -1,0 +1,24 @@
+# Internal router of area 1. The dummy interfaces d1 and d2 give it two
+# prefixes with the same network address, 100.64.0.0/16 and 100.64.0.0/10.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.3/32
+- if-name: etha
+  ipv4:
+    address: 10.0.13.2/30
+router:
+  ospf:
+    router-id: 10.0.0.3
+    area:
+    - area-id: 0.0.0.1
+      interface:
+      - if-name: lo
+        enabled: true
+      - if-name: etha
+        enabled: true
+        network-type: point-to-point
+      - if-name: d1
+        enabled: true
+      - if-name: d2
+        enabled: true
