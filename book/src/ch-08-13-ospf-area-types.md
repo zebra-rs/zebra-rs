@@ -137,6 +137,16 @@ Election is computed locally with no protocol negotiation; the
 Nt-bit announcement in the Router-LSA is intentionally not emitted,
 matching how FRR, IOS and Junos behave in practice.
 
+Every ABR of an NSSA, translating or not, sets the E-bit in its
+Router-LSA for the areas that carry Type-5 LSAs (RFC 3101 §3.1), and
+a router that originates Type-7 LSAs sets it in the NSSA.
+
+A prefix is translated once. When several routers of the NSSA
+announce it, the preferred Type-7 is used: type 1 before type 2, then
+the lower metric, then the higher Router ID (RFC 3101 §2.5). A prefix
+that an instance-level `redistribute` of the ABR announces as well
+keeps the Type-5 of the `redistribute`.
+
 An NSSA ASBR originates its P-bit Type-7s with a **non-zero
 forwarding address** — an address on one of its NSSA-connected
 interfaces (RFC 3101 §2.3) — and the translator preserves it in the

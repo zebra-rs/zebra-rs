@@ -127,7 +127,10 @@ E-bit (ASBR flag) of an ASBR sitting in area 0 — without help it
 could not compute routes for that ASBR's Type-5 externals. The ABR
 closes the gap (RFC 2328 §12.4.3): for every Router-LSA with the
 E-bit set in one attached area it originates a Type-4 ASBR-Summary
-into the others, carrying the ABR's own SPF cost to that ASBR.
+into the others, carrying the ABR's own SPF cost to that ASBR. An
+NSSA is left out on both sides (RFC 3101 §2.2): its ASBRs get no
+Type-4, as their Type-7s stay in the area, and neither it nor a stub
+area receives one.
 
 On the consuming side, when an AS-External LSA's advertising router
 is not in the local area's SPF result, route computation falls back
