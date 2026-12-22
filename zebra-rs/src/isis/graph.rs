@@ -1868,16 +1868,16 @@ pub(in crate::isis) mod two_way_tests {
 
     /// A system in these tests: the last octet of its system ID and its
     /// pseudonode ID. `(0, 0)` is this router, `(9, 1)` a LAN of router 9.
-    pub(super) type Node = (u8, u8);
+    pub(in crate::isis) type Node = (u8, u8);
 
-    pub(super) fn id(node: Node) -> IsisNeighborId {
+    pub(in crate::isis) fn id(node: Node) -> IsisNeighborId {
         let sys = IsisSysId {
             id: [0, 0, 0, 0, 0, node.0],
         };
         IsisNeighborId::from_sys_id(&sys, node.1)
     }
 
-    pub(super) fn wide(to: &[Node]) -> IsisTlv {
+    pub(in crate::isis) fn wide(to: &[Node]) -> IsisTlv {
         IsisTlv::ExtIsReach(IsisTlvExtIsReach {
             entries: to.iter().map(|to| wide_entry(*to, Vec::new())).collect(),
         })
@@ -1941,7 +1941,7 @@ pub(in crate::isis) mod two_way_tests {
     /// IPv6 topology and in algorithm 128, but for those of `outside`.
     /// This router is in neither map, as in the daemon: what it is in is
     /// its configuration, and its own LSP is not read back into them.
-    pub(super) fn isis(
+    pub(in crate::isis) fn isis(
         style: MetricStyle,
         lsps: Vec<(Node, u8, Vec<IsisTlv>)>,
         outside: &[u8],
@@ -2074,7 +2074,7 @@ pub(in crate::isis) mod two_way_tests {
         assert_eq!(pairs(true), pairs(false));
     }
 
-    pub(super) const US: Node = (0, 0);
+    pub(in crate::isis) const US: Node = (0, 0);
 
     /// Router 9 and this router report each other: the link is in the
     /// graph, both ways. Router 8 this router reports, and it reports

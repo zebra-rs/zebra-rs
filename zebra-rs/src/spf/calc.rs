@@ -545,11 +545,12 @@ pub fn make_repair_list(pc_inter: &[Intersect], s: usize, graph: &Graph) -> Vec<
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct RepairPath {
-    /// Immediate nexthop node id on the post-convergence path —
-    /// what the FIB needs to look up the local egress (ifindex /
-    /// next-hop address) for the repair route.
+    /// The router the repair is sent to: the first one on the post-
+    /// convergence path. The FIB looks up the next-hop address by it.
+    /// It is never the pseudonode of a LAN, which would leave open which
+    /// member to send to, the protected router being one of them.
     pub first_hop: usize,
-    /// link_id of the SPF edge into `first_hop`, propagated from
+    /// link_id of the SPF edge out of the source, propagated from
     /// `Link::link_id` on the modified-graph SPF. For IS-IS this
     /// is the local ifindex of the physical interface that produced
     /// the underlying ExtIsReach entry, letting the rib-builder
@@ -618,11 +619,14 @@ pub fn repair_from_parts(
 
     // PC Paths could be ECMP.
     for path in pc_paths {
-        // Skip empty PC Paths.
-        if path.is_empty() {
+        // The router the repair is sent to. A path without one is empty,
+        // or ends at the pseudonode of a LAN of ours: nothing to repair.
+        let is_router = |id: &usize| !graph.get(id).is_some_and(|v| v.is_pseudo_node());
+        let Some(first_hop) = path.iter().copied().find(is_router) else {
             continue;
-        }
-        // First hop as RepairPath's nhop.
+        };
+        // The vertex our own link leads to: that router, or the
+        // pseudonode of the LAN it is reached over.
         let nhop = path[0];
 
         // Look up the link_id chosen by the modified SPF for this
@@ -649,7 +653,7 @@ pub fn repair_from_parts(
         let segs = make_repair_list(&pc_inter, s, graph);
 
         let repair_path = RepairPath {
-            first_hop: nhop,
+            first_hop,
             first_hop_link_id,
             segs,
         };
@@ -1358,10 +1362,9 @@ mod tests {
         assert_eq!(repair_paths.len(), 1);
         let repair = repair_paths.first().unwrap();
 
-        // In the all-LAN topology the first vertex on the PC path is
-        // the pseudonode PN_S_N2 (id 9); leading-pseudonode skipping
-        // is the IS-IS caller's job (see `find_local_nhop_v4`).
-        assert_eq!(repair.first_hop, 9, "expected first-hop = PN_S_N2 (id 9)");
+        // The first vertex on the PC path is the pseudonode PN_S_N2
+        // (id 9); the repair goes to the router behind it.
+        assert_eq!(repair.first_hop, 2, "expected first-hop = N2 (id 2)");
 
         assert_eq!(repair.segs.len(), 3);
         assert_eq!(seg_disp(&graph, &repair.segs[0]), "NodeSid(R1)");
@@ -1717,7 +1720,7 @@ mod tests {
         // On a LAN the adjacency names the member to cross to, and
         // the segments after it are carried.
         let lan = RepairPath {
-            first_hop: 9,
+            first_hop: 2,
             first_hop_link_id: 0,
             segs: vec![SrSegment::AdjSid(0, 2, Some(9)), SrSegment::NodeSid(3)],
         };

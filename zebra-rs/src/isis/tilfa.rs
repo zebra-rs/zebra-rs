@@ -66,12 +66,11 @@ pub(super) fn first_router_hop_id(lsp_map: &LspMap, path: &[usize]) -> Option<us
 ///
 /// A list that starts with `source`'s own adjacency is sent over that
 /// adjacency without its Adj-SID, which is local to `source` (see
-/// `RepairPath::split_local_adjacency`); on a LAN the adjacency names
-/// the member to send to. Otherwise a LAN trivial-repair (empty label
-/// stack, first_hop is a pseudonode) is skipped: picking an arbitrary
-/// LAN member for an un-steered repair can loop. SR-steered LAN
-/// repairs are fine — the labels drive forwarding independent of
-/// which LAN member receives the packet first.
+/// `RepairPath::split_local_adjacency`).
+///
+/// On a LAN the repair goes to the member the post-convergence path
+/// crosses it to, `first_hop`, whatever the labels are: any other may be
+/// the protected router, or forward by a path through it.
 pub(super) fn build_repair_path_mpls(
     top: &IsisTop,
     level: Level,
@@ -79,34 +78,21 @@ pub(super) fn build_repair_path_mpls(
     algo: Option<u8>,
     rp: &spf::RepairPath,
 ) -> Option<RepairPathMpls> {
-    let (local_adj_to, segs) = rp.split_local_adjacency(source);
+    let (_, segs) = rp.split_local_adjacency(source);
     let labels = repair_segments_to_mpls_labels(top, level, algo, segs)?;
 
     let ifindex = (rp.first_hop_link_id != 0).then_some(rp.first_hop_link_id)?;
     let link = top.links.get(&ifindex)?;
-    let lsp_map = top.lsp_map.get(&level);
-
-    let to = local_adj_to.unwrap_or(rp.first_hop);
-    let addr = if lsp_map.is_pseudo(to) {
-        if labels.is_empty() {
-            return None;
-        }
-        link.state
-            .nbrs
-            .get(&level)
-            .values()
-            .find_map(|nbr| nbr.addr4.keys().next().copied())?
-    } else {
-        let sys_id = lsp_map.resolve(to)?;
-        link.state
-            .nbrs
-            .get(&level)
-            .get(sys_id)?
-            .addr4
-            .keys()
-            .next()
-            .copied()?
-    };
+    let sys_id = top.lsp_map.get(&level).resolve(rp.first_hop)?;
+    let addr = link
+        .state
+        .nbrs
+        .get(&level)
+        .get(sys_id)?
+        .addr4
+        .keys()
+        .next()
+        .copied()?;
 
     Some(RepairPathMpls {
         ifindex,
@@ -126,10 +112,8 @@ pub(super) fn build_repair_path_mpls(
 /// H.Encap.
 ///
 /// A list that is only `source`'s own adjacency becomes a plain next
-/// hop to that neighbor, with no SID (see `RepairPath::srv6_segments`);
-/// on a LAN the adjacency names the member to send to. Otherwise a LAN
-/// trivial-repair (empty segs, first_hop is a pseudonode) is skipped
-/// for the same reason as in the MPLS sibling.
+/// hop to that neighbor, with no SID (see `RepairPath::srv6_segments`).
+/// On a LAN the repair goes to `first_hop`, as in the MPLS sibling.
 ///
 /// `topology` is the one whose graph `rp` was computed on.
 pub(super) fn build_repair_path_srv6(
@@ -141,7 +125,6 @@ pub(super) fn build_repair_path_srv6(
     rp: &spf::RepairPath,
 ) -> Option<RepairPathSrv6> {
     let lsp_map = top.lsp_map.get(&level);
-    let (local_adj_to, _) = rp.split_local_adjacency(source);
     let repair_segs = rp.srv6_segments(source);
     let mut parts: Vec<RepairSeg> = Vec::with_capacity(repair_segs.len());
     for (idx, seg) in repair_segs.iter().enumerate() {
@@ -184,26 +167,9 @@ pub(super) fn build_repair_path_srv6(
     let ifindex = (rp.first_hop_link_id != 0).then_some(rp.first_hop_link_id)?;
     let link = top.links.get(&ifindex)?;
 
-    let to = local_adj_to.unwrap_or(rp.first_hop);
-    let addr = if lsp_map.is_pseudo(to) {
-        if segs.is_empty() {
-            return None;
-        }
-        link.state
-            .nbrs
-            .get(&level)
-            .values()
-            .find_map(|nbr| super::link::nbr_v6ll_pick(&nbr.addr6l))?
-    } else {
-        let sys_id = lsp_map.resolve(to)?;
-        link.state
-            .nbrs
-            .get(&level)
-            .get(sys_id)?
-            .addr6l
-            .first()
-            .copied()?
-    };
+    let sys_id = lsp_map.resolve(rp.first_hop)?;
+    let nbr = link.state.nbrs.get(&level).get(sys_id)?;
+    let addr = super::link::nbr_v6ll_pick(&nbr.addr6l)?;
 
     Some(RepairPathSrv6 {
         ifindex,
@@ -1069,3 +1035,7 @@ mod link_sid_tests {
 #[cfg(test)]
 #[path = "tests/rfc9352_endx_in_locator.rs"]
 mod rfc9352_endx_in_locator_tests;
+
+#[cfg(test)]
+#[path = "tests/tilfa_lan_first_hop.rs"]
+mod tilfa_lan_first_hop_tests;
