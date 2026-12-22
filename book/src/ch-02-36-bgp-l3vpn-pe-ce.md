@@ -49,6 +49,7 @@ VRF but never be told to the customer.
 |---|---|---|---|
 | **BGP** (eBGP in the VRF) | session import | session advertise | `router bgp vrf <name> neighbor` |
 | **Static** | `redistribute static` | n/a (host points default at PE) | per-VRF static routes |
+| **DHCP** | `redistribute dhcp` | n/a | the routes of a lease in the VRF, [its default route included](ch-02-53-bgp-redistribution.md#dhcp-routes) |
 | **OSPFv2** (IPv4) | `redistribute ospf` | `redistribute bgp` → Type-5 | `router ospf vrf <name>` |
 | **OSPFv3** (IPv6) | `redistribute ospf` | `redistribute bgp` → Type-5 | `router ospfv3 vrf <name>` |
 | **IS-IS** (v4 + v6) | `redistribute isis` | `redistribute bgp` | `router isis vrf <name>` |

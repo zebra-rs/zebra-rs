@@ -14,6 +14,7 @@
 use super::*;
 use crate::bgp::config::{
     BgpRedistSource, config_redistribute_connected, config_redistribute_connected_policy,
+    config_redistribute_dhcp, config_redistribute_dhcp_metric, config_redistribute_dhcp_policy,
     config_redistribute_kernel, config_redistribute_kernel_metric,
     config_redistribute_kernel_policy, config_redistribute_static,
     config_redistribute_static_metric, config_redistribute_static_policy, redist_policy_ident,
@@ -37,6 +38,8 @@ const V6L: AfiSafi = AfiSafi {
 const STATIC: u32 = 2;
 /// The path-id a redistributed kernel route is stored under.
 const KERNEL: u32 = 5;
+/// The path-id a redistributed DHCP route is stored under.
+const DHCP: u32 = 6;
 /// The RIB's cost of every route delivered here.
 const COST: u32 = 10;
 /// The tag the policies of the scenarios keep out.
@@ -642,6 +645,7 @@ async fn two_rows_bound_to_one_name_are_watched_apart() {
             BgpRedistSource::Static,
             BgpRedistSource::Isis,
             BgpRedistSource::Ospf,
+            BgpRedistSource::Dhcp,
         ] {
             let ident = redist_policy_ident(fam, src).unwrap();
             assert_eq!(redist_policy_ident_decode(ident), Some((fam, src)));
@@ -1015,11 +1019,51 @@ async fn the_order_of_a_row_and_its_leaves_does_not_matter() {
     assert!(lab.asked().is_empty());
 }
 
-/// `redistribute kernel` in every family: the RIB is asked for kernel
-/// routes once per AFI, a delivered route is originated beside a static
-/// one with the row's metric and policy, and goes with the row.
+/// A source of the default instance: its callbacks, and what its routes
+/// are delivered and stored as.
+struct Source {
+    src: BgpRedistSource,
+    rtype: RibType,
+    id: u32,
+    set: Row,
+    policy: Row,
+    metric: Row,
+}
+
+type Row = fn(&mut Bgp, Args, ConfigOp) -> Option<()>;
+
+/// `redistribute kernel` in every family: see [`originates_as_static`].
 #[tokio::test]
 async fn a_kernel_row_originates_as_a_static_row_does() {
+    originates_as_static(Source {
+        src: BgpRedistSource::Kernel,
+        rtype: RibType::Kernel,
+        id: KERNEL,
+        set: config_redistribute_kernel,
+        policy: config_redistribute_kernel_policy,
+        metric: config_redistribute_kernel_metric,
+    })
+    .await;
+}
+
+/// `redistribute dhcp` in every family: see [`originates_as_static`].
+#[tokio::test]
+async fn a_dhcp_row_originates_as_a_static_row_does() {
+    originates_as_static(Source {
+        src: BgpRedistSource::Dhcp,
+        rtype: RibType::Dhcp,
+        id: DHCP,
+        set: config_redistribute_dhcp,
+        policy: config_redistribute_dhcp_policy,
+        metric: config_redistribute_dhcp_metric,
+    })
+    .await;
+}
+
+/// The RIB is asked for the routes of `s` once per AFI; a delivered one
+/// is originated beside a static one with the row's metric and policy,
+/// and goes with the row.
+async fn originates_as_static(s: Source) {
     for n in SHARDS {
         for (fam, prefix) in [
             (V4U, "10.50.2.0/24"),
@@ -1030,39 +1074,55 @@ async fn a_kernel_row_originates_as_a_static_row_does() {
             let mut lab = Lab::with_addresses(n);
             let mut task = lab.policy_task();
             let af = family(fam);
-            config_redistribute_kernel(&mut lab.bgp, words(&[af]), ConfigOp::Set).unwrap();
-            assert!(
-                lab.bgp
-                    .redist_subscribed
-                    .contains(&(fam.afi, BgpRedistSource::Kernel))
-            );
-            config_redistribute_kernel_metric(&mut lab.bgp, words(&[af, "0"]), ConfigOp::Set)
-                .unwrap();
+            (s.set)(&mut lab.bgp, words(&[af]), ConfigOp::Set).unwrap();
+            assert!(lab.bgp.redist_subscribed.contains(&(fam.afi, s.src)));
+            (s.metric)(&mut lab.bgp, words(&[af, "0"]), ConfigOp::Set).unwrap();
+            lab.redist_static(fam, ConfigOp::Set);
             lab.commit().await;
-            lab.deliver_as(RibType::Kernel, &[(prefix, 0)]).await;
-            assert_eq!(lab.med_of(fam, prefix, KERNEL), Some(0), "N={n} {af}");
+            lab.deliver_as(s.rtype, &[(prefix, 0)]).await;
+            assert_eq!(lab.med_of(fam, prefix, s.id), Some(0), "N={n} {af}");
             assert_eq!(lab.med_of(fam, prefix, STATIC), None, "N={n} {af}");
+            lab.deliver_static(&[(prefix, 0)]).await;
+            assert_eq!(lab.med_of(fam, prefix, STATIC), Some(COST), "N={n} {af}");
+            assert_eq!(lab.med_of(fam, prefix, s.id), Some(0), "N={n} {af}");
 
             // A name nothing defines keeps the route out.
-            config_redistribute_kernel_policy(&mut lab.bgp, words(&[af, "P"]), ConfigOp::Set)
-                .unwrap();
+            (s.policy)(&mut lab.bgp, words(&[af, "P"]), ConfigOp::Set).unwrap();
             let Ok(crate::policy::Message::Register { ident, name, .. }) = task.try_recv() else {
                 panic!("N={n} {af}: the policy is not registered");
             };
             assert_eq!(name, "P");
-            assert_eq!(
-                redist_policy_ident_decode(ident),
-                Some((fam, BgpRedistSource::Kernel))
-            );
+            assert_eq!(redist_policy_ident_decode(ident), Some((fam, s.src)));
             lab.answer_ident(ident, "P", None).await;
-            assert_eq!(lab.med_of(fam, prefix, KERNEL), None, "N={n} {af}");
+            assert_eq!(lab.med_of(fam, prefix, s.id), None, "N={n} {af}");
             lab.answer_ident(ident, "P", Some(deny_tag_7())).await;
-            assert_eq!(lab.med_of(fam, prefix, KERNEL), Some(55), "N={n} {af}");
+            assert_eq!(lab.med_of(fam, prefix, s.id), Some(55), "N={n} {af}");
 
-            config_redistribute_kernel(&mut lab.bgp, words(&[af]), ConfigOp::Delete).unwrap();
+            (s.set)(&mut lab.bgp, words(&[af]), ConfigOp::Delete).unwrap();
             lab.commit().await;
-            assert_eq!(lab.med_of(fam, prefix, KERNEL), None, "N={n} {af}");
-            assert!(lab.bgp.redist_subscribed.is_empty());
+            assert_eq!(lab.med_of(fam, prefix, s.id), None, "N={n} {af}");
+            assert_eq!(lab.med_of(fam, prefix, STATIC), Some(COST), "N={n} {af}");
+            assert!(!lab.bgp.redist_subscribed.contains(&(fam.afi, s.src)));
         }
+    }
+}
+
+/// Every source is stored under an id of its own, in the default instance
+/// and in a VRF, and none under 0, which is a `network` statement's.
+#[test]
+fn every_source_has_an_id_of_its_own() {
+    let mut ids = std::collections::BTreeSet::from([0]);
+    for rtype in [
+        RibType::Kernel,
+        RibType::Connected,
+        RibType::Static,
+        RibType::Isis,
+        RibType::Ospf,
+        RibType::Dhcp,
+    ] {
+        let id = Bgp::redist_remote_id(rtype);
+        assert!(ids.insert(id), "{rtype:?}");
+        assert_eq!(crate::bgp::vrf::inst::redist_remote_id(rtype), id);
+        assert!(id < crate::bgp::vrf::inst::IMPORT_ID_BASE);
     }
 }

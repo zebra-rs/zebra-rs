@@ -72,6 +72,21 @@ pub fn subtype_matches(filter: &BTreeSet<RibSubType>, subtype: &RibSubType) -> b
     filter.is_empty() || filter.contains(subtype)
 }
 
+/// The type a route of `rtype` is redistributed as: its own, except that
+/// a route of zebra-rs's DHCP client goes as `Dhcp`, like one another
+/// program's client installed. They are one source, `dhcp`, and one code,
+/// `D`; which client runs is a detail.
+///
+/// They are joined here and not in the subscribers, so that a prefix that
+/// moves from one to the other is a change within one row: with a row for
+/// each, the new one's Add would come before the old one's Del.
+fn redist_rtype(rtype: RibType) -> RibType {
+    match rtype {
+        RibType::DhcpClient => RibType::Dhcp,
+        rtype => rtype,
+    }
+}
+
 /// Whether a filter row for `rtype` with the subtype set `filter` takes
 /// `entry`.
 ///
@@ -81,7 +96,7 @@ pub fn subtype_matches(filter: &BTreeSet<RibSubType>, subtype: &RibSubType) -> b
 /// Originated here it would be announced as this router's own, ahead of
 /// the route its real origin announces and after that one is withdrawn.
 fn row_admits(entry: &RibEntry, rtype: RibType, filter: &BTreeSet<RibSubType>) -> bool {
-    entry.rtype == rtype
+    redist_rtype(entry.rtype) == rtype
         && entry.rsubtype != RibSubType::KernelBgp
         && subtype_matches(filter, &entry.rsubtype)
 }
@@ -502,7 +517,7 @@ pub fn notify_v6_delta(
 /// Feeds `default-information originate` tracking — the consumer
 /// learns whether a non-self default exists without subscribing to
 /// whole routing tables. Deliveries ride the ordinary RouteAdd /
-/// RouteDel channel with the route's real rtype.
+/// RouteDel channel with the rtype it is redistributed as.
 fn notify_default_v4(
     default_watch: &HashMap<String, BTreeSet<super::RedistAfi>>,
     registry: &ClientRegistry,
@@ -569,7 +584,7 @@ pub(super) fn entry_for_default_v4(
     if !deliverable(proto, e.rtype) {
         return None;
     }
-    build_v4_entry(prefix, e).map(|b| (e.rtype, b))
+    build_v4_entry(prefix, e).map(|b| (redist_rtype(e.rtype), b))
 }
 
 /// IPv6 sibling of [`entry_for_default_v4`].
@@ -582,7 +597,7 @@ pub(super) fn entry_for_default_v6(
     if !deliverable(proto, e.rtype) {
         return None;
     }
-    build_v6_entry(prefix, e).map(|b| (e.rtype, b))
+    build_v6_entry(prefix, e).map(|b| (redist_rtype(e.rtype), b))
 }
 
 /// Diff-emit for the default watch. Unlike `emit_v4_diff` the rtype
@@ -1057,5 +1072,103 @@ mod tests {
             delivered(&mut rx),
             [(true, RibType::Kernel, default.into())]
         );
+    }
+
+    /// A selected DHCP route via `gw`: one of zebra-rs's own client, or
+    /// one another program's client installed.
+    fn dhcp(gw: &str, own: bool) -> RibEntry {
+        let mut e = static_uni(gw, 0);
+        e.rtype = if own {
+            RibType::DhcpClient
+        } else {
+            RibType::Dhcp
+        };
+        e.selected = true;
+        e
+    }
+
+    /// The initial walk gives a `dhcp` row the routes of both clients,
+    /// all as `Dhcp`, and a `kernel` row neither.
+    #[test]
+    fn walk_joins_the_dhcp_routes_of_both_clients() {
+        let (tx, mut rx) = unbounded_channel();
+        let any = BTreeSet::new();
+        let mut v4 = PrefixMap::<Ipv4Net, RibEntries>::new();
+        let mut v6 = PrefixMap::<Ipv6Net, RibEntries>::new();
+        let mut want4 = Vec::new();
+        let mut want6 = Vec::new();
+        for (n, own) in [(1, true), (2, false)] {
+            let p4: Ipv4Net = format!("10.71.{n}.0/24").parse().unwrap();
+            v4.entry(p4).or_default().push(dhcp("10.0.0.2", own));
+            want4.push((true, RibType::Dhcp, p4.into()));
+            let p6: Ipv6Net = format!("2001:db8:71:{n}::/64").parse().unwrap();
+            v6.entry(p6).or_default().push(dhcp("10.0.0.2", own));
+            want6.push((true, RibType::Dhcp, p6.into()));
+        }
+        walk_v4(&v4, "bgp", RibType::Kernel, &any, WalkOp::Add, &tx);
+        walk_v6(&v6, "bgp", RibType::Kernel, &any, WalkOp::Add, &tx);
+        assert_eq!(delivered(&mut rx), []);
+        walk_v4(&v4, "bgp", RibType::Dhcp, &any, WalkOp::Add, &tx);
+        assert_eq!(delivered(&mut rx), want4);
+        walk_v6(&v6, "bgp", RibType::Dhcp, &any, WalkOp::Add, &tx);
+        assert_eq!(delivered(&mut rx), want6);
+    }
+
+    /// A prefix that moves between the two clients is one route that
+    /// changes: nothing is sent when it is delivered the same, and
+    /// otherwise the Del comes before the Add. So it is for the default
+    /// watch.
+    #[test]
+    fn a_dhcp_route_that_changes_clients_is_one_route() {
+        let mut reg = ClientRegistry::new();
+        let (tx, mut rx) = unbounded_channel();
+        reg.register_with_id(ProtoId::from_raw(0), "ospf", tx, 0, false);
+        let any = BTreeSet::new;
+        let rows: HashMap<String, FilterMap> = HashMap::from([(
+            "ospf".to_string(),
+            FilterMap::from([
+                ((RedistAfi::Ipv4, RibType::Kernel), any()),
+                ((RedistAfi::Ipv4, RibType::Dhcp), any()),
+                ((RedistAfi::Ipv6, RibType::Kernel), any()),
+                ((RedistAfi::Ipv6, RibType::Dhcp), any()),
+            ]),
+        )]);
+        let watch = HashMap::from([(
+            "ospf".to_string(),
+            BTreeSet::from([RedistAfi::Ipv4, RedistAfi::Ipv6]),
+        )]);
+        let (no_rows, no_watch) = (HashMap::new(), HashMap::new());
+        let own = dhcp("10.0.0.2", true);
+        let same = dhcp("10.0.0.2", false);
+        let mut other = dhcp("10.0.0.3", false);
+        other.metric = 100;
+
+        let v4: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+        let v6: Ipv6Net = "::/0".parse().unwrap();
+        for (rows, watch) in [(&rows, &no_watch), (&no_rows, &watch)] {
+            let mut change = |before: Option<&RibEntry>, after: Option<&RibEntry>| {
+                notify_v4_delta(rows, watch, &reg, &v4, before, after, 0);
+                let four = delivered(&mut rx);
+                notify_v6_delta(rows, watch, &reg, &v6, before, after, 0);
+                let six = delivered(&mut rx);
+                let ops = |sent: &[(bool, RibType, ipnet::IpNet)], prefix: ipnet::IpNet| {
+                    sent.iter()
+                        .map(|(add, rtype, p)| {
+                            assert_eq!((*rtype, *p), (RibType::Dhcp, prefix));
+                            *add
+                        })
+                        .collect::<Vec<bool>>()
+                };
+                let four = ops(&four, v4.into());
+                assert_eq!(four, ops(&six, v6.into()));
+                four
+            };
+            assert_eq!(change(None, Some(&own)), [true]);
+            assert!(change(Some(&own), Some(&same)).is_empty());
+            assert!(change(Some(&same), Some(&own)).is_empty());
+            assert_eq!(change(Some(&own), Some(&other)), [false, true]);
+            assert_eq!(change(Some(&other), Some(&own)), [false, true]);
+            assert_eq!(change(Some(&own), None), [false]);
+        }
     }
 }
