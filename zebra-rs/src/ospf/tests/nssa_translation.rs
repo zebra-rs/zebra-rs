@@ -335,20 +335,20 @@ async fn nssas_done_with_many_prefixes_do_not_nest() {
     fn done_with_all<V: OspfVersion>(top: &mut Ospf<V>) {
         for area_id in [AREA1, AREA2] {
             let area = top.areas.get_mut(area_id).unwrap();
-            area.nssa_translated = (1..=50_000).map(Ipv4Addr::from).collect();
+            let ids = (1..=50_000).map(Ipv4Addr::from);
+            area.nssa_translated = ids.clone().map(Ipv4Net::from).collect();
+            area.nssa_translated_v6 = ids.collect();
         }
     }
-    let left = |areas: [&BTreeSet<Ipv4Addr>; 2]| areas.map(BTreeSet::len);
-
     let mut top = translator(v2_top());
     done_with_all(&mut top);
     top.nssa_translate_resync(AREA1);
-    let area = |id| &top.areas.get(id).unwrap().nssa_translated;
-    assert_eq!(left([area(AREA1), area(AREA2)]), [0, 0], "v2");
+    let left = [AREA1, AREA2].map(|id| top.areas.get(id).unwrap().nssa_translated.len());
+    assert_eq!(left, [0, 0], "v2");
 
     let mut top = translator(v3_top());
     done_with_all(&mut top);
     top.nssa_translate_resync(AREA1);
-    let area = |id| &top.areas.get(id).unwrap().nssa_translated;
-    assert_eq!(left([area(AREA1), area(AREA2)]), [0, 0], "v3");
+    let left = [AREA1, AREA2].map(|id| top.areas.get(id).unwrap().nssa_translated_v6.len());
+    assert_eq!(left, [0, 0], "v3");
 }
