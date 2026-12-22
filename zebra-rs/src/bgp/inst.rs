@@ -8167,6 +8167,7 @@ impl Bgp {
             crate::rib::RibType::Static => Some(BgpRedistSource::Static),
             crate::rib::RibType::Isis => Some(BgpRedistSource::Isis),
             crate::rib::RibType::Ospf => Some(BgpRedistSource::Ospf),
+            crate::rib::RibType::Dhcp => Some(BgpRedistSource::Dhcp),
             _ => None,
         }
     }

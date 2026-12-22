@@ -3464,6 +3464,7 @@ pub enum BgpRedistSource {
     Static,
     Isis,
     Ospf,
+    Dhcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -3534,6 +3535,7 @@ fn wire_rtype(src: BgpRedistSource) -> crate::rib::RibType {
         BgpRedistSource::Static => crate::rib::RibType::Static,
         BgpRedistSource::Isis => crate::rib::RibType::Isis,
         BgpRedistSource::Ospf => crate::rib::RibType::Ospf,
+        BgpRedistSource::Dhcp => crate::rib::RibType::Dhcp,
     }
 }
 
@@ -3596,7 +3598,7 @@ fn wire_subtypes(
                 }
             }
         }
-        // Kernel / Connected / Static have no subtype dimension → always wildcard.
+        // Kernel / Connected / Static / Dhcp have no subtype dimension → always wildcard.
         _ => {}
     }
     out
@@ -3763,12 +3765,13 @@ const REDIST_FAMILIES: [AfiSafi; 4] = [
 ];
 
 /// The sources, in the order of [`redist_policy_ident`].
-const REDIST_SOURCES: [BgpRedistSource; 5] = [
+const REDIST_SOURCES: [BgpRedistSource; 6] = [
     BgpRedistSource::Kernel,
     BgpRedistSource::Connected,
     BgpRedistSource::Static,
     BgpRedistSource::Isis,
     BgpRedistSource::Ospf,
+    BgpRedistSource::Dhcp,
 ];
 
 /// The policy watch `ident` of the `redistribute` row of `afi_safi` and
@@ -3914,6 +3917,24 @@ pub(super) fn config_redistribute_kernel_metric(
     op: ConfigOp,
 ) -> Option<()> {
     bgp_redist_metric(bgp, args, op, BgpRedistSource::Kernel)
+}
+
+pub(super) fn config_redistribute_dhcp(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    bgp_redist_set_presence(bgp, args, op, BgpRedistSource::Dhcp)
+}
+pub(super) fn config_redistribute_dhcp_policy(
+    bgp: &mut Bgp,
+    args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    bgp_redist_policy(bgp, args, op, BgpRedistSource::Dhcp)
+}
+pub(super) fn config_redistribute_dhcp_metric(
+    bgp: &mut Bgp,
+    args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    bgp_redist_metric(bgp, args, op, BgpRedistSource::Dhcp)
 }
 
 pub(super) fn config_redistribute_connected(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
@@ -6267,6 +6288,10 @@ impl Bgp {
             super::vrf_config::config_vrf_afi_ipv4_redistribute_kernel,
         );
         self.callback_add(
+            "/router/bgp/vrf/afi-safi/ipv4/redistribute/dhcp",
+            super::vrf_config::config_vrf_afi_ipv4_redistribute_dhcp,
+        );
+        self.callback_add(
             "/router/bgp/vrf/afi-safi/ipv4/redistribute/connected",
             super::vrf_config::config_vrf_afi_ipv4_redistribute_connected,
         );
@@ -6297,6 +6322,10 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/vrf/afi-safi/ipv6/redistribute/kernel",
             super::vrf_config::config_vrf_afi_ipv6_redistribute_kernel,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/afi-safi/ipv6/redistribute/dhcp",
+            super::vrf_config::config_vrf_afi_ipv6_redistribute_dhcp,
         );
         self.callback_add(
             "/router/bgp/vrf/afi-safi/ipv6/redistribute/connected",
@@ -6742,6 +6771,18 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/afi-safi/redistribute/kernel/metric",
             config_redistribute_kernel_metric,
+        );
+        self.callback_add(
+            "/router/bgp/afi-safi/redistribute/dhcp",
+            config_redistribute_dhcp,
+        );
+        self.callback_add(
+            "/router/bgp/afi-safi/redistribute/dhcp/policy",
+            config_redistribute_dhcp_policy,
+        );
+        self.callback_add(
+            "/router/bgp/afi-safi/redistribute/dhcp/metric",
+            config_redistribute_dhcp_metric,
         );
         self.callback_add(
             "/router/bgp/afi-safi/redistribute/connected",

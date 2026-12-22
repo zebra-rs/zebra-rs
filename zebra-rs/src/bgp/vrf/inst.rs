@@ -899,10 +899,10 @@ pub fn withdraw_mup_segment(
 /// one prefix in the per-VRF shard without overwriting one another.
 /// First synthetic `remote_id` for imported rows ([`BgpVrf::import_slots`]).
 /// Everything below is reserved: 0 is the legacy shared-import id (and the
-/// unknown-rtype redistribute fallback), 1..=5 are the per-rtype
+/// unknown-rtype redistribute fallback), 1..=6 are the per-rtype
 /// redistribute identities of [`redist_remote_id`] — all under the same
 /// `ORIGINATED_PEER` ident.
-const IMPORT_ID_BASE: u32 = 16;
+pub(in crate::bgp) const IMPORT_ID_BASE: u32 = 16;
 
 /// The candidate id of origin-RD slot `slot`'s `source` import: two ids per
 /// slot, EVPN then VPN (see [`BgpVrf::import_id`]).
@@ -914,13 +914,14 @@ fn import_id_of(slot: u32, source: ImportSource) -> u32 {
     IMPORT_ID_BASE + slot * 2 + offset
 }
 
-fn redist_remote_id(rtype: crate::rib::RibType) -> u32 {
+pub(in crate::bgp) fn redist_remote_id(rtype: crate::rib::RibType) -> u32 {
     match rtype {
         crate::rib::RibType::Connected => 1,
         crate::rib::RibType::Static => 2,
         crate::rib::RibType::Ospf => 3,
         crate::rib::RibType::Isis => 4,
         crate::rib::RibType::Kernel => 5,
+        crate::rib::RibType::Dhcp => 6,
         _ => 0,
     }
 }
@@ -934,6 +935,7 @@ pub(super) fn redist_source_rtype(source: BgpRedistSource) -> crate::rib::RibTyp
         BgpRedistSource::Static => crate::rib::RibType::Static,
         BgpRedistSource::Isis => crate::rib::RibType::Isis,
         BgpRedistSource::Ospf => crate::rib::RibType::Ospf,
+        BgpRedistSource::Dhcp => crate::rib::RibType::Dhcp,
     }
 }
 

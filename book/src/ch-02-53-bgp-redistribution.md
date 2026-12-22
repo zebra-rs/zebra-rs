@@ -10,6 +10,7 @@ router bgp {
     redistribute {
       connected { policy SELF-ONLY; }
       kernel    { policy KERNEL-OUT; metric 0; }
+      dhcp      { policy DHCP-OUT; }
     }
   }
 }
@@ -20,6 +21,7 @@ router bgp {
 | `connected` | the prefixes of the interfaces | `C` |
 | `static` | `router static` | `S` |
 | `kernel` | what other programs put in the main table | `K` |
+| `dhcp` | what a DHCP lease gave | `D` |
 | `isis` | IS-IS routes, optionally by `level` | `L1`, `L2` |
 | `ospf` | OSPF routes, optionally by `match type` | `O`, `IA`, `E1`, ... |
 
@@ -55,8 +57,8 @@ Some routes in the kernel are not kernel routes in this sense:
   look like this router's own prefixes, and stay announced after their real
   origin has withdrawn them. They are still in the RIB, shown as `K`, and
   resolve next hops.
-- **DHCP routes** (`proto dhcp`), shown as `D`. FRR counts them as kernel
-  routes; zebra-rs does not.
+- **DHCP routes** (`proto dhcp`), shown as `D`. They have
+  [a source of their own](#dhcp-routes). FRR counts them as kernel routes.
 - **IPv4 routes with a device and no gateway**, such as `ip route add
   10.244.0.12 dev lxc0`. They are shown as `C`, and `redistribute connected`
   announces them. An IPv6 route of that form is a kernel route.
@@ -88,9 +90,60 @@ router:
 
 A route no entry matches is denied.
 
+## DHCP routes
+
+`redistribute dhcp` announces the routes a DHCP lease gave: those of
+[zebra-rs's own client](ch-00-10-dhcp-client.md), and those another
+program's client, such as systemd-networkd, installed. They are
+
+- the default route,
+- the classless static routes of a DHCPv4 lease (option 121),
+- a delegated IPv6 prefix. It is announced whole, once, however many LANs
+  are numbered from it.
+
+They are withdrawn when the lease ends. The interface's own prefix is not
+one of them; that is `connected`.
+
+A leased default route is announced too, if it is the selected one. To
+announce a delegated prefix and keep the default in:
+
+```yaml
+prefix-set:
+- name: DEFAULTS
+  prefixes:
+  - prefix: ::/0
+    le: 0
+policy:
+- name: DHCP-OUT
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: DEFAULTS
+  - number: 20
+    action: permit
+router:
+  bgp:
+    afi-safi:
+    - name: ipv6
+      redistribute:
+        dhcp:
+          policy: DHCP-OUT
+```
+
+`le: 0` matters. Without it the entry matches every longer prefix as well,
+which for `::/0` is every route.
+
+The metric of a DHCP route depends on who installed it: 0 for zebra-rs's
+client, the kernel's for another (often 100 or 1024). Set `metric` for a
+MED that does not depend on that.
+
+A VRF has the source too, without `policy`: a default route leased in the
+VRF goes to every PE that imports the VRF's route target.
+
 To see what is announced:
 
 ```text
-show ip route          the source: K, selected (>)
+show ip route          the source: K or D, selected (>)
 show bgp               the originated route
 ```

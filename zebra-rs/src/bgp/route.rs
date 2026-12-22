@@ -22351,6 +22351,7 @@ impl Bgp {
             crate::rib::RibType::Ospf => 3,
             crate::rib::RibType::Isis => 4,
             crate::rib::RibType::Kernel => 5,
+            crate::rib::RibType::Dhcp => 6,
             crate::rib::RibType::Bgp => 0, // self-loop prevented upstream
             _ => 0,
         }

@@ -40,6 +40,9 @@
 /router/bgp/afi-safi/redistribute/connected
 /router/bgp/afi-safi/redistribute/connected/metric
 /router/bgp/afi-safi/redistribute/connected/policy
+/router/bgp/afi-safi/redistribute/dhcp
+/router/bgp/afi-safi/redistribute/dhcp/metric
+/router/bgp/afi-safi/redistribute/dhcp/policy
 /router/bgp/afi-safi/redistribute/isis
 /router/bgp/afi-safi/redistribute/isis/level
 /router/bgp/afi-safi/redistribute/isis/metric
@@ -270,6 +273,7 @@
 /router/bgp/vrf/afi-safi/ipv4/network
 /router/bgp/vrf/afi-safi/ipv4/redistribute
 /router/bgp/vrf/afi-safi/ipv4/redistribute/connected
+/router/bgp/vrf/afi-safi/ipv4/redistribute/dhcp
 /router/bgp/vrf/afi-safi/ipv4/redistribute/isis
 /router/bgp/vrf/afi-safi/ipv4/redistribute/kernel
 /router/bgp/vrf/afi-safi/ipv4/redistribute/ospf
@@ -278,6 +282,7 @@
 /router/bgp/vrf/afi-safi/ipv6/network
 /router/bgp/vrf/afi-safi/ipv6/redistribute
 /router/bgp/vrf/afi-safi/ipv6/redistribute/connected
+/router/bgp/vrf/afi-safi/ipv6/redistribute/dhcp
 /router/bgp/vrf/afi-safi/ipv6/redistribute/isis
 /router/bgp/vrf/afi-safi/ipv6/redistribute/kernel
 /router/bgp/vrf/afi-safi/ipv6/redistribute/ospf

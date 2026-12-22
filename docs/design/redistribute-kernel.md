@@ -1,10 +1,10 @@
 # `redistribute kernel` in the default BGP instance, and `redistribute dhcp`
 
-**Status: PR 1 of §7 is built; the rest is design. Decided on 2026-12-22: DHCP routes are
-not kernel routes and get a source of their own (D1), no protocol
-redistributes `proto bgp` kernel routes (D5), scope-link routes are typed
-by protocol number (D6), and IS-IS is in scope (§5.4). D2, D3 and D4 are
-proposals.**
+**Status: PRs 1 and 2 of §7 are built; the rest is design. Decided on
+2026-12-22: DHCP routes are not kernel routes and get a source of their
+own (D1), no protocol redistributes `proto bgp` kernel routes (D5),
+scope-link routes are typed by protocol number (D6), and IS-IS is in scope
+(§5.4). D2, D3 and D4 were proposals, and are built as proposed.**
 
 Issue [#2919](https://github.com/zebra-rs/zebra-rs/issues/2919) asks for
 `redistribute kernel` under `router bgp afi-safi ipv4|ipv6`, which exists
@@ -256,6 +256,7 @@ prefix-set:
 - name: DEFAULT-V6
   prefixes:
   - prefix: ::/0
+    le: 0
 policy:
 - name: DHCP-OUT
   entry:
@@ -273,6 +274,10 @@ router:
         dhcp:
           policy: DHCP-OUT
 ```
+
+`le: 0` limits the entry to the default route itself: a prefix-set entry
+without `le`, `eq` or `ge` matches every longer prefix too, which for
+`::/0` is every route.
 
 The delegated prefix is in the RIB as the client's unreachable route, so
 the whole prefix is announced once, however many LANs are numbered from it.
@@ -308,7 +313,7 @@ decoder drops `proto bgp` there.
   `Dhcp => 6`.** The fallback is 0, which is the identity of a `network`
   statement: a type left out there would overwrite the `network` row for
   the same prefix without any error. The ids below 16 are reserved for
-  this, so 6 is free; the comment on `IMPORT_ID_BASE` says 1..=5.
+  this, so 6 was free.
 - Handlers for `kernel` and `dhcp`: presence, `policy`, `metric`, each a
   one-line wrapper like those of `static`. For the VRF, `dhcp` in both
   families.
@@ -397,7 +402,7 @@ same burst to arrive, so that it cannot pass on an empty table.
 | PR | Content | Depends on |
 |---|---|---|
 | 1 (built) | The RIB redistributes no `proto bgp` kernel route (D5), which changes OSPF. `redistribute kernel` in the default BGP instance. A book chapter on BGP redistribution. Closes the main request of #2919 | – |
-| 2 | The `dhcp` source in the RIB (D2, D3), and in BGP: default instance and VRF. Answers the DHCP question of #2919 | 1 |
+| 2 (built) | The `dhcp` source in the RIB (D2, D3), and in BGP: default instance and VRF. Answers the DHCP question of #2919 | 1 |
 | 3 | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
 | 4 | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
 | 5 | IS-IS applies the redistribute `policy` (§5.4) | – |
