@@ -23,6 +23,12 @@ SPFs (see `spf::tilfa`, `zebra-rs/src/spf/calc.rs:529`):
 | PC-path | `pc_paths(graph, s, d, x)` | forward SPF from `s` with `x` **excluded**, extract `d` |
 | repair | `intersect` + `make_repair_list` | none (cheap walk) |
 
+Both filters judge every equal-cost path, not one of them: a router
+forwards over all it has. A Q-node reaches `d` by no path through `x`;
+a P-node is kept per first hop (`PSpace`), and the paths `s` has over
+its other neighbors do not count, since a repair leaves over the first
+hop of its PC-path.
+
 Total per run: `1 + 3·N` SPFs for `N` protected destinations, all run
 **serially on one thread** — the single `tokio::task::spawn_blocking`
 worker dispatched by the `Message::SpfCalc` handler
@@ -272,7 +278,7 @@ runs where the mode's other work runs:
   first_hop_links: &HashSet<(usize, u32)>) -> Vec<RepairPath>`
   (slice/set parameters rather than `&Path` so both `pc_paths()`'s
   cloned output and a borrowed tree entry feed it); add
-  `p_space_from_spf(spf_result, s, x) -> BTreeSet<usize>` (the filter
+  `p_space_from_spf(graph, spf_result, s, x) -> PSpace` (the filter
   body of `p_space_vertices`, which is reimplemented on top).
   `spf::tilfa` is reimplemented on top of both — its public signature
   and behavior are unchanged (existing unit tests pin this). Derive
