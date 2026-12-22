@@ -51,6 +51,12 @@ that VRF's routes.
 is another BGP daemon's, or was left by an earlier run of zebra-rs. DHCP
 routes (`D`) are left out too.
 
+A prefix has one Type-5, however many sources have it. A route that moves
+from one source to another keeps its LSA, with the `metric` and
+`metric-type` of the new source. When several want the prefix at once,
+`default-information originate` decides first (for 0.0.0.0/0), then
+`table`, then the other sources.
+
 ## Kernel routing tables (`redistribute table`)
 
 `redistribute table <id>` — FRR's `redistribute table (1-65535)` —
