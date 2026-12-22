@@ -39,8 +39,8 @@ use crate::fib::{FibAddr, FibLink, FibMdbEntry, FibMessage, FibNeighbor, FibNext
 use crate::rib::entry::RibEntry;
 use crate::rib::inst::{IlmEntry, IlmType};
 use crate::rib::{
-    AddrGenMode, Bridge, Group, GroupTrait, MacAddr, Nexthop, NexthopMulti, NexthopUni, RibType,
-    Vxlan, link,
+    AddrGenMode, Bridge, Group, GroupTrait, MacAddr, Nexthop, NexthopMulti, NexthopUni, RibSubType,
+    RibType, Vxlan, link,
     link::{AddrFlags, AddrScope},
     nexthop::{Blackhole, BlackholeKind, NexthopMember},
 };
@@ -6853,7 +6853,8 @@ pub fn route_from_msg_with(
     // BGP routes in a VRF table are our own EVPN/VPN imports: never
     // redistribute them back (an earlier run's come in as leftovers).
     // Main-table BGP routes can belong to another daemon, such as an
-    // underlay bgpd, so NHT and redistribution keep them.
+    // underlay bgpd, so NHT keeps them. Redistribution does not: they are
+    // marked for it below.
     if protocol == RouteProtocol::Bgp
         && table_id != RouteHeader::RT_TABLE_MAIN as u32
         && leftover.is_none()
@@ -6872,6 +6873,8 @@ pub fn route_from_msg_with(
     if let Some((_, distance)) = leftover {
         entry.stale = true;
         entry.distance = distance;
+    } else if protocol == RouteProtocol::Bgp {
+        entry.rsubtype = RibSubType::KernelBgp;
     }
 
     let msg = FibRoute {
@@ -7521,6 +7524,22 @@ mod tests {
         let bgp = dump(route(RouteProtocol::Bgp, main, false)).unwrap();
         assert_eq!(bgp.entry.rtype, RibType::Kernel);
         assert!(!bgp.entry.stale);
+        // Marked, so that no protocol redistributes it; reported later on,
+        // it is the same.
+        assert_eq!(bgp.entry.rsubtype, RibSubType::KernelBgp);
+        let later = route_from_msg(route(RouteProtocol::Bgp, main, false)).unwrap();
+        assert_eq!(later.entry.rsubtype, RibSubType::KernelBgp);
+        // Our own leftover, and any other program's route, is not.
+        for (protocol, table) in [
+            (RouteProtocol::Bgp, 100),
+            (RouteProtocol::Boot, main),
+            (RouteProtocol::Static, main),
+            (RouteProtocol::Ra, main),
+            (RouteProtocol::Dhcp, main),
+        ] {
+            let other = dump(route(protocol, table, false)).unwrap();
+            assert_eq!(other.entry.rsubtype, RibSubType::Default, "{protocol:?}");
+        }
         // `proto static` is an operator's; at startup it may also be a
         // pre-RTPROT_ZEBRA static to adopt.
         let operator = dump(route(RouteProtocol::Static, main, true)).unwrap();

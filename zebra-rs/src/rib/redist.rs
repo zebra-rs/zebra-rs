@@ -72,6 +72,20 @@ pub fn subtype_matches(filter: &BTreeSet<RibSubType>, subtype: &RibSubType) -> b
     filter.is_empty() || filter.contains(subtype)
 }
 
+/// Whether a filter row for `rtype` with the subtype set `filter` takes
+/// `entry`.
+///
+/// No row takes a `proto bgp` route found in the main table
+/// (`RibSubType::KernelBgp`), not even a wildcard one. It is a route BGP
+/// installed: another daemon's, or one an earlier run of zebra-rs left.
+/// Originated here it would be announced as this router's own, ahead of
+/// the route its real origin announces and after that one is withdrawn.
+fn row_admits(entry: &RibEntry, rtype: RibType, filter: &BTreeSet<RibSubType>) -> bool {
+    entry.rtype == rtype
+        && entry.rsubtype != RibSubType::KernelBgp
+        && subtype_matches(filter, &entry.rsubtype)
+}
+
 /// Direction of the bulk push — produces either `RouteAdd` or
 /// `RouteDel` for each batched chunk.
 #[derive(Debug, Clone, Copy)]
@@ -173,9 +187,9 @@ fn pick_entry<'a>(
     rtype: RibType,
     subtype_filter: &BTreeSet<RibSubType>,
 ) -> Option<&'a super::entry::RibEntry> {
-    entries.iter().find(|e| {
-        e.is_selected() && e.rtype == rtype && subtype_matches(subtype_filter, &e.rsubtype)
-    })
+    entries
+        .iter()
+        .find(|e| e.is_selected() && row_admits(e, rtype, subtype_filter))
 }
 
 /// True when a prefix is eligible for redistribution into a routing
@@ -621,13 +635,7 @@ fn entry_for_subscriber_v4(
     proto: &str,
 ) -> Option<RouteEntryV4> {
     let e = entry?;
-    if e.rtype != rtype {
-        return None;
-    }
-    if !deliverable(proto, e.rtype) {
-        return None;
-    }
-    if !subtype_matches(subtypes, &e.rsubtype) {
+    if !row_admits(e, rtype, subtypes) || !deliverable(proto, e.rtype) {
         return None;
     }
     build_v4_entry(prefix, e)
@@ -641,13 +649,7 @@ fn entry_for_subscriber_v6(
     proto: &str,
 ) -> Option<RouteEntryV6> {
     let e = entry?;
-    if e.rtype != rtype {
-        return None;
-    }
-    if !deliverable(proto, e.rtype) {
-        return None;
-    }
-    if !subtype_matches(subtypes, &e.rsubtype) {
+    if !row_admits(e, rtype, subtypes) || !deliverable(proto, e.rtype) {
         return None;
     }
     build_v6_entry(prefix, e)
@@ -951,5 +953,109 @@ mod tests {
         );
         assert!(rx_def.try_recv().is_err());
         assert!(rx_vrf.try_recv().is_err());
+    }
+
+    /// A selected main-table kernel route, as BGP installed it or not.
+    fn kernel(metric: u32, bgp: bool) -> RibEntry {
+        let mut e = static_uni("10.0.0.2", metric);
+        e.rtype = RibType::Kernel;
+        e.selected = true;
+        if bgp {
+            e.rsubtype = RibSubType::KernelBgp;
+        }
+        e
+    }
+
+    /// The prefixes of the RouteAdds (`true`) and RouteDels waiting in
+    /// `rx`, in order. The end-of-replay marker carries none.
+    fn delivered(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<RibRx>,
+    ) -> Vec<(bool, RibType, ipnet::IpNet)> {
+        let mut out = Vec::new();
+        while let Ok(msg) = rx.try_recv() {
+            let (add, rtype, routes) = match msg {
+                RibRx::RouteAdd { rtype, routes, .. } => (true, rtype, routes),
+                RibRx::RouteDel { rtype, routes, .. } => (false, rtype, routes),
+                _ => continue,
+            };
+            let prefixes: Vec<ipnet::IpNet> = match routes {
+                RouteBatch::V4(v) => v.into_iter().map(|e| e.prefix.into()).collect(),
+                RouteBatch::V6(v) => v.into_iter().map(|e| e.prefix.into()).collect(),
+            };
+            out.extend(prefixes.into_iter().map(|p| (add, rtype, p)));
+        }
+        out
+    }
+
+    /// The initial walk gives a kernel row the kernel routes other
+    /// programs added, and none that BGP installed.
+    #[test]
+    fn walk_leaves_out_kernel_routes_bgp_installed() {
+        let (tx, mut rx) = unbounded_channel();
+        let any = BTreeSet::new();
+
+        let mut v4 = PrefixMap::<Ipv4Net, RibEntries>::new();
+        let boot: Ipv4Net = "10.60.1.0/24".parse().unwrap();
+        v4.entry(boot).or_default().push(kernel(0, false));
+        v4.entry("10.60.9.0/24".parse().unwrap())
+            .or_default()
+            .push(kernel(0, true));
+        walk_v4(&v4, "bgp", RibType::Kernel, &any, WalkOp::Add, &tx);
+        assert_eq!(delivered(&mut rx), [(true, RibType::Kernel, boot.into())]);
+
+        let mut v6 = PrefixMap::<Ipv6Net, RibEntries>::new();
+        let boot: Ipv6Net = "2001:db8:60:1::/64".parse().unwrap();
+        v6.entry(boot).or_default().push(kernel(0, false));
+        v6.entry("2001:db8:60:9::/64".parse().unwrap())
+            .or_default()
+            .push(kernel(0, true));
+        walk_v6(&v6, "ospf", RibType::Kernel, &any, WalkOp::Add, &tx);
+        assert_eq!(delivered(&mut rx), [(true, RibType::Kernel, boot.into())]);
+    }
+
+    /// A change is reported the same way: a route BGP installed is as
+    /// good as none, so one that takes a prefix over from another
+    /// program's route withdraws it. The default watch still counts it.
+    #[test]
+    fn delta_leaves_out_kernel_routes_bgp_installed() {
+        let mut reg = ClientRegistry::new();
+        let (tx, mut rx) = unbounded_channel();
+        reg.register_with_id(ProtoId::from_raw(0), "ospf", tx, 0, false);
+        let row = |afi| ((afi, RibType::Kernel), BTreeSet::new());
+        let filters: HashMap<String, FilterMap> = HashMap::from([(
+            "ospf".to_string(),
+            FilterMap::from([row(RedistAfi::Ipv4), row(RedistAfi::Ipv6)]),
+        )]);
+        let none = HashMap::new();
+        let (boot, bgp) = (kernel(10, false), kernel(0, true));
+
+        let v4: Ipv4Net = "10.60.1.0/24".parse().unwrap();
+        let mut change = |before: Option<&RibEntry>, after: Option<&RibEntry>| {
+            notify_v4_delta(&filters, &none, &reg, &v4, before, after, 0);
+            delivered(&mut rx)
+        };
+        assert_eq!(change(None, Some(&bgp)), []);
+        assert_eq!(change(Some(&bgp), None), []);
+        let (add, del) = (
+            (true, RibType::Kernel, v4.into()),
+            (false, RibType::Kernel, v4.into()),
+        );
+        assert_eq!(change(None, Some(&boot)), [add]);
+        assert_eq!(change(Some(&boot), Some(&bgp)), [del]);
+        assert_eq!(change(Some(&bgp), Some(&boot)), [add]);
+
+        let v6: Ipv6Net = "2001:db8:60:1::/64".parse().unwrap();
+        notify_v6_delta(&filters, &none, &reg, &v6, None, Some(&bgp), 0);
+        assert_eq!(delivered(&mut rx), []);
+        notify_v6_delta(&filters, &none, &reg, &v6, None, Some(&boot), 0);
+        assert_eq!(delivered(&mut rx), [(true, RibType::Kernel, v6.into())]);
+
+        let watch = HashMap::from([("ospf".to_string(), BTreeSet::from([RedistAfi::Ipv4]))]);
+        let default: Ipv4Net = "0.0.0.0/0".parse().unwrap();
+        notify_v4_delta(&filters, &watch, &reg, &default, None, Some(&bgp), 0);
+        assert_eq!(
+            delivered(&mut rx),
+            [(true, RibType::Kernel, default.into())]
+        );
     }
 }
