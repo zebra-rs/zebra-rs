@@ -136,6 +136,13 @@ pub struct RestartingState {
     pub t1_timer: Option<crate::context::Timer>,
 }
 
+/// One Flexible Algorithm computed in MT 2.
+#[derive(Debug, Default)]
+pub struct Mt2FlexAlgo {
+    pub graph: Option<spf::Graph>,
+    pub spf: Option<BTreeMap<usize, spf::Path>>,
+}
+
 pub struct Isis {
     pub tx: UnboundedSender<Message>,
     pub rx: UnboundedReceiver<Message>,
@@ -269,7 +276,7 @@ pub struct Isis {
     /// prefix plus its node End SID; the per-algo IPv6 RIB build routes
     /// the prefix over the algo-N constrained topology. Cleared on peer
     /// purge.
-    pub peer_algo_srv6: Levels<BTreeMap<IsisSysId, BTreeMap<u8, super::srv6::Srv6AlgoLoc>>>,
+    pub peer_algo_srv6: Levels<BTreeMap<IsisSysId, BTreeMap<u8, super::srv6::Srv6AlgoLocs>>>,
     pub rib: Levels<PrefixMap<Ipv4Net, SpfRoute<V4>>>,
     pub rib_v6: Levels<PrefixMap<Ipv6Net, SpfRoute<V6>>>,
     /// Runtime state for RFC 8333-style local convergence delay over
@@ -400,6 +407,11 @@ pub struct Isis {
     /// snapshot stays consistent with current config.
     pub graph_flex_algo: Levels<BTreeMap<u8, Option<spf::Graph>>>,
     pub spf_flex_algo: Levels<BTreeMap<u8, Option<BTreeMap<usize, spf::Path>>>>,
+
+    /// The graph and the SPF result of each algorithm in MT 2 (IPv6
+    /// unicast), for the algorithms with the SRv6 dataplane when MT 2 is
+    /// enabled: the locators advertised with MTID 2 are routed by them.
+    pub mt2_flex_algo: Levels<BTreeMap<u8, Mt2FlexAlgo>>,
 
     /// Per-algorithm IPv4 RIB. Outer key is algo id; inner map is the
     /// prefix → SpfRoute table built from `spf_flex_algo` plus the
@@ -703,7 +715,8 @@ pub struct IsisTop<'a> {
     /// Threaded through IsisTop so the LSDB rebuild path can populate it
     /// from peer SRv6 Locator TLVs and the per-algo IPv6 RIB build can
     /// read it.
-    pub peer_algo_srv6: &'a mut Levels<BTreeMap<IsisSysId, BTreeMap<u8, super::srv6::Srv6AlgoLoc>>>,
+    pub peer_algo_srv6:
+        &'a mut Levels<BTreeMap<IsisSysId, BTreeMap<u8, super::srv6::Srv6AlgoLocs>>>,
     pub rib: &'a mut Levels<PrefixMap<Ipv4Net, SpfRoute<V4>>>,
     pub rib_v6: &'a mut Levels<PrefixMap<Ipv6Net, SpfRoute<V6>>>,
     pub microloop: &'a mut super::microloop::MicroloopState,
@@ -737,6 +750,7 @@ pub struct IsisTop<'a> {
     /// runs alongside the legacy + MT 2 SPF.
     pub graph_flex_algo: &'a mut Levels<BTreeMap<u8, Option<spf::Graph>>>,
     pub spf_flex_algo: &'a mut Levels<BTreeMap<u8, Option<BTreeMap<usize, spf::Path>>>>,
+    pub mt2_flex_algo: &'a mut Levels<BTreeMap<u8, Mt2FlexAlgo>>,
 
     /// Per-algorithm IPv4 RIB (see `Isis::rib_flex_algo`). Threaded
     /// so `apply_spf_result` can install the per-algo RIB snapshot
@@ -878,8 +892,9 @@ impl Isis {
                     BTreeMap<IsisSysId, BTreeMap<(u8, Ipv4Net), isis_packet::SidLabelValue>>,
                 >::default(),
                 peer_algos: Levels::<BTreeMap<IsisSysId, BTreeSet<u8>>>::default(),
-                peer_algo_srv6:
-                    Levels::<BTreeMap<IsisSysId, BTreeMap<u8, super::srv6::Srv6AlgoLoc>>>::default(),
+                peer_algo_srv6: Levels::<
+                    BTreeMap<IsisSysId, BTreeMap<u8, super::srv6::Srv6AlgoLocs>>,
+                >::default(),
                 rib: Levels::<PrefixMap<Ipv4Net, SpfRoute<V4>>>::default(),
                 rib_v6: Levels::<PrefixMap<Ipv6Net, SpfRoute<V6>>>::default(),
                 microloop: super::microloop::MicroloopState::default(),
@@ -921,6 +936,7 @@ impl Isis {
                 graph_flex_algo: Levels::<BTreeMap<u8, Option<spf::Graph>>>::default(),
                 spf_flex_algo: Levels::<BTreeMap<u8, Option<BTreeMap<usize, spf::Path>>>>::default(
                 ),
+                mt2_flex_algo: Levels::<BTreeMap<u8, Mt2FlexAlgo>>::default(),
                 rib_flex_algo: Levels::<BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>>>::default(),
                 rib6_flex_algo: Levels::<BTreeMap<u8, PrefixMap<Ipv6Net, SpfRoute<V6>>>>::default(),
                 flex_algo_srv6_export: Levels::<
@@ -3592,6 +3608,7 @@ impl Isis {
             mt2_spf_result: &mut self.mt2_spf_result,
             graph_flex_algo: &mut self.graph_flex_algo,
             spf_flex_algo: &mut self.spf_flex_algo,
+            mt2_flex_algo: &mut self.mt2_flex_algo,
             rib_flex_algo: &mut self.rib_flex_algo,
             rib6_flex_algo: &mut self.rib6_flex_algo,
             flex_algo_srv6_export: &mut self.flex_algo_srv6_export,
@@ -5918,7 +5935,7 @@ mod flex_algo_graph_tests {
     use super::commit_and_microloop_gate_tests::fresh_isis;
     use super::*;
     use crate::isis::flex_algo::FadConstraints;
-    use crate::isis::graph::graph_flex_algo;
+    use crate::isis::graph::{ReachTopology, graph_flex_algo};
     use crate::isis::link::{IsisLink, LinkConfig, LinkState, LinkTimer};
     use crate::isis::lsdb::Lsa;
 
@@ -5996,7 +6013,13 @@ mod flex_algo_graph_tests {
             max_link_loss: Some(1_666_667),
             ..Default::default()
         };
-        let (graph, source, _) = graph_flex_algo(&mut isis.top(), Level::L2, 128, &constraints);
+        let (graph, source, _) = graph_flex_algo(
+            &mut isis.top(),
+            Level::L2,
+            ReachTopology::Base,
+            128,
+            &constraints,
+        );
         graph[&source.expect("local source")]
             .olinks
             .iter()
@@ -6100,7 +6123,13 @@ mod flex_algo_graph_tests {
             metric_type: crate::flex_algo::FadMetricType::MinUnidirLinkDelay,
             ..Default::default()
         };
-        let (graph, source, _) = graph_flex_algo(&mut isis.top(), Level::L2, 128, &constraints);
+        let (graph, source, _) = graph_flex_algo(
+            &mut isis.top(),
+            Level::L2,
+            ReachTopology::Base,
+            128,
+            &constraints,
+        );
         graph[&source.expect("local source")]
             .olinks
             .iter()

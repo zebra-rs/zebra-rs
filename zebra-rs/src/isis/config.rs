@@ -1044,6 +1044,11 @@ impl Default for IsisConfig {
 }
 
 impl IsisConfig {
+    /// Whether IPv6 is routed in MT 2 (IPv6 unicast).
+    pub fn mt2_enabled(&self) -> bool {
+        self.mt_enabled && self.mt_topologies.contains(&MtId::Ipv6Unicast)
+    }
+
     const DEFAULT_REFRESH_TIME: u16 = 15 * 60;
     const DEFAULT_HOLD_TIME: u16 = 1200;
     // IOS-XR-style SPF exponential-backoff defaults (in milliseconds).

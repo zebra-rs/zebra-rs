@@ -228,7 +228,9 @@ pub(super) fn build_repair_path_srv6(
 /// `topology` is the one the repair is for. An MT 2 repair takes the End
 /// SID of the peer's MT 2 locator, and that of its base topology locator
 /// when MT 2 has none, if MT 2 has a route to it (see
-/// [`reachable_in_mt2`]).
+/// [`reachable_in_mt2`]). A Flex-Algo End SID has no such fallback: it
+/// is used only in the topology its locator is routed in (see
+/// `Srv6AlgoLocs::routed`).
 fn node_sid_info(
     top: &IsisTop,
     level: Level,
@@ -240,22 +242,19 @@ fn node_sid_info(
     match algo {
         None => {
             let ends = top.srv6_end_map.get(&level).get(sys_id)?;
-            let base = ends.base.as_ref();
-            match topology {
-                ReachTopology::Base => base,
-                ReachTopology::Mt2 => ends
-                    .mt2
-                    .as_ref()
-                    .or_else(|| base.filter(|end| reachable_in_mt2(top, level, sys_id, end.sid))),
-            }
-            .cloned()
+            ends.get(topology)
+                .or_else(|| {
+                    ends.get(ReachTopology::Base)
+                        .filter(|end| reachable_in_mt2(top, level, sys_id, end.sid))
+                })
+                .cloned()
         }
         Some(n) => top
             .peer_algo_srv6
             .get(&level)
             .get(sys_id)
             .and_then(|m| m.get(&n))
-            .and_then(|loc| loc.end.clone()),
+            .and_then(|locs| locs.routed(topology, top.config.mt2_enabled()).end),
     }
 }
 

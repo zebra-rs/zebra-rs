@@ -377,6 +377,16 @@ FAD instead of (or alongside) `sr-mpls`. The locator name is a plain
 string, so the IS-IS side can be committed before the global locator
 exists.
 
+With `multi-topology ipv6-unicast` the locator is advertised in both
+topologies, and the algorithm is computed twice: from the links of the
+base topology (TLV 22) and from those of MT 2 (TLV 222), under the same
+definition. A locator is routed in the topology it is advertised in (RFC
+9350 §14.2), and in MT 2 when it is in both, as every other IPv6 prefix
+is. A locator advertised in MT 2 alone has no route on a router without
+`multi-topology`. `show isis flex-algo` marks the locators of MT 2 with
+`mtid 2`, and the algorithm's `graph` and `spf` views show the MT 2
+computation after the base one. SR-MPLS uses the base topology only.
+
 ## Rules for a working deployment
 
 The checklist an authoring operator — human or AI — must satisfy.
@@ -410,7 +420,8 @@ Everything here follows from the sections above; violations mostly fail
 9. **A [`metric-style`](ch-07-14-isis-metric-style.md) that sends wide
    metrics on every participant** — `wide` (the default), `transition`
    or `wide-transition`. An algorithm's topology is built from the
-   Extended IS Reachability TLV (22) alone, whatever the style. A
+   Extended IS Reachability TLV (22) alone, whatever the style (and in
+   [MT 2](#srv6-per-algorithm-locators) from TLV 222). A
    router on `narrow` or `narrow-transition` sends none, so it has no
    link in any algorithm; `show isis summary` warns that `flex-algo` is
    configured and not advertised.

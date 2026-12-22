@@ -261,7 +261,7 @@ pub struct LinkTop<'a> {
     pub peer_algo_srv6: &'a mut Levels<
         std::collections::BTreeMap<
             IsisSysId,
-            std::collections::BTreeMap<u8, super::srv6::Srv6AlgoLoc>,
+            std::collections::BTreeMap<u8, super::srv6::Srv6AlgoLocs>,
         >,
     >,
     pub spf_timer: &'a mut Levels<Option<Timer>>,

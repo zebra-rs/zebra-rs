@@ -825,12 +825,19 @@ fn process_neighbor_link_mt2(
 ///     links as every other router costs them. A link that advertises
 ///     no delay is pruned (RFC 9350 §15). IGP uses the reach entry's IGP
 ///     metric.
+///   - **Topology:** the graph is of `topology`. "The Flex-Algorithm
+///     Definition is topology independent. It applies to all topologies
+///     that a router participates in" (§5.3), and so does participation
+///     (§11.1). In MT 2 the routers are those that are in MT 2 as well as
+///     in the algorithm, and the links, their metric and their attributes
+///     are those of TLV 222.
 ///   - Anything the winning definition asks for that this router cannot
 ///     compute — SRLG exclusion, TE-default, the M flag — never reaches
 ///     here: selection stops participation instead.
 pub fn graph_flex_algo(
     top: &mut IsisTop,
     level: Level,
+    topology: ReachTopology,
     algo: u8,
     constraints: &FadConstraints,
 ) -> (spf::Graph, Option<usize>, BTreeMap<u32, IsisSysId>) {
@@ -848,9 +855,10 @@ pub fn graph_flex_algo(
     // LSPs are always kept — they belong to a real router whose
     // participation is already gated by this filter.
     let peer_algos_at_level = top.peer_algos.get(&level);
+    let membership = top.mt_membership.get(&level);
     let mut nodes_to_process = Vec::new();
     for (_, lsa) in top.lsdb.get(&level).live() {
-        if !flex_algo_node_included(lsa, peer_algos_at_level, algo) {
+        if !flex_algo_node_included(lsa, topology, membership, peer_algos_at_level, algo) {
             continue;
         }
         let neighbor_id = lsa.lsp.lsp_id.neighbor_id();
@@ -876,11 +884,11 @@ pub fn graph_flex_algo(
         nodes_to_process
             .iter()
             .filter(|(_, originated, lsp)| *originated && !lsp.lsp_id.is_pseudo())
-            .flat_map(|(_, _, lsp)| ReachTopology::Base.own_entries(lsp)),
+            .flat_map(|(_, _, lsp)| topology.own_entries(lsp)),
         top.links,
         top.affinity_map,
         level,
-        |link| ReachTopology::Base.link_metric(link, style),
+        |link| topology.link_metric(link, style),
     );
 
     // RFC 9350 section 13: "No specific two-way connectivity check is
@@ -897,7 +905,7 @@ pub fn graph_flex_algo(
         let node_id = top.lsp_map.get_mut(&level).get(neighbor_id);
         let own_router_lsp = *is_originated && !lsp.lsp_id.is_pseudo();
 
-        for (position, entry_reach) in ReachTopology::Base.entries(lsp).enumerate() {
+        for (position, entry_reach) in topology.flex_algo_entries(lsp).enumerate() {
             let own_ifx = if own_router_lsp {
                 // An entry of ours with no adjacency left is no path, and
                 // no link reported either: see `own_entry_interfaces`.
@@ -964,11 +972,11 @@ pub fn graph_flex_algo(
 
 /// A topology an LSP lists neighbours in with wide metrics: the base
 /// topology (TLV 22) or MT 2 (TLV 222), which the IPv6 multi-topology
-/// graph is built from. The Flexible Algorithm graphs are built from the
-/// base topology's TLV 22 and nothing else. The algorithm-0 graph is
+/// graph is built from. The Flexible Algorithm graphs of a topology are
+/// built from its entries and nothing else. The algorithm-0 graph is
 /// built from what the metric style reads, which [`BaseTopology`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ReachTopology {
+pub enum ReachTopology {
     Base,
     Mt2,
 }
@@ -980,6 +988,25 @@ impl ReachTopology {
             ReachTopology::Base => 0,
             ReachTopology::Mt2 => MtId::Ipv6Unicast.wire_id(),
         }
+    }
+
+    /// The topology with this MTID, if it is one we compute.
+    pub(super) fn from_mtid(mtid: u16) -> Option<Self> {
+        [ReachTopology::Base, ReachTopology::Mt2]
+            .into_iter()
+            .find(|topology| topology.mtid() == mtid)
+    }
+
+    /// The reach entries a Flexible Algorithm's graph of the topology
+    /// reads in one LSP. A LAN's members are listed once, by its
+    /// pseudonode, in the base topology: MT 2 reads them there too.
+    fn flex_algo_entries(self, lsp: &IsisLsp) -> impl Iterator<Item = &IsisTlvExtIsReachEntry> {
+        let topology = if lsp.lsp_id.is_pseudo() {
+            ReachTopology::Base
+        } else {
+            self
+        };
+        topology.entries(lsp)
     }
 
     /// The topology's reach entries in one LSP, in order. What reads an
@@ -1263,17 +1290,22 @@ fn own_link_attrs(link: &IsisLink, am: &AffinityMap) -> LinkAttrs {
 /// §5.2): ours always — SPF is only computed for algorithms we
 /// participate in — and a pseudonode always, its real router being gated
 /// on its own; any other only when it lists the algorithm in its
-/// SR-Algorithm sub-TLV.
+/// SR-Algorithm sub-TLV and, for the graph of MT 2, is in MT 2.
 fn flex_algo_node_included(
     lsa: &Lsa,
+    topology: ReachTopology,
+    membership: &BTreeMap<IsisSysId, BTreeSet<MtId>>,
     peer_algos: &BTreeMap<IsisSysId, BTreeSet<u8>>,
     algo: u8,
 ) -> bool {
+    let sys_id = lsa.lsp.lsp_id.sys_id();
     lsa.originated
         || lsa.lsp.lsp_id.is_pseudo()
-        || peer_algos
-            .get(&lsa.lsp.lsp_id.sys_id())
-            .is_some_and(|s| s.contains(&algo))
+        || (peer_algos.get(&sys_id).is_some_and(|s| s.contains(&algo))
+            && (topology == ReachTopology::Base
+                || membership
+                    .get(&sys_id)
+                    .is_some_and(|set| set.contains(&MtId::Ipv6Unicast))))
 }
 
 /// One edge a Flexible Algorithm's graph leaves out, and why.
@@ -1289,17 +1321,19 @@ pub struct PrunedEdge {
 /// `show` can say which links an algorithm left out and why.
 pub(super) fn flex_algo_pruned_edges(
     lsdb: &Lsdb,
+    topology: ReachTopology,
+    membership: &BTreeMap<IsisSysId, BTreeSet<MtId>>,
     peer_algos: &BTreeMap<IsisSysId, BTreeSet<u8>>,
     algo: u8,
     constraints: &FadConstraints,
 ) -> Vec<PrunedEdge> {
     let mut out = Vec::new();
     for (_, lsa) in lsdb.live() {
-        if !flex_algo_node_included(lsa, peer_algos, algo) {
+        if !flex_algo_node_included(lsa, topology, membership, peer_algos, algo) {
             continue;
         }
         let from = lsa.lsp.lsp_id.neighbor_id();
-        for entry in ReachTopology::Base.entries(&lsa.lsp) {
+        for entry in topology.flex_algo_entries(&lsa.lsp) {
             if lsdb.live_get(&entry.neighbor_id.into()).is_none() {
                 continue;
             }
@@ -1391,7 +1425,14 @@ mod tests {
                 (sys(1), BTreeSet::from([128])),
                 (sys(2), BTreeSet::from([128])),
             ]);
-            let pruned = flex_algo_pruned_edges(&lsdb, &peer_algos, 128, &constraints);
+            let pruned = flex_algo_pruned_edges(
+                &lsdb,
+                ReachTopology::Base,
+                &BTreeMap::new(),
+                &peer_algos,
+                128,
+                &constraints,
+            );
             assert_eq!(
                 pruned,
                 vec![PrunedEdge {
@@ -1432,7 +1473,16 @@ mod tests {
             }
             lsdb
         };
-        let pruned = |lsdb: &Lsdb| flex_algo_pruned_edges(lsdb, &peer_algos, 128, &constraints);
+        let pruned = |lsdb: &Lsdb| {
+            flex_algo_pruned_edges(
+                lsdb,
+                ReachTopology::Base,
+                &BTreeMap::new(),
+                &peer_algos,
+                128,
+                &constraints,
+            )
+        };
 
         assert_eq!(pruned(&database(0)).len(), 1, "both have lifetime left");
         assert_eq!(pruned(&database(1)), vec![], "the LSP that lists the link");
@@ -2225,7 +2275,13 @@ pub(in crate::isis) mod two_way_tests {
             ],
             &[],
         );
-        let (graph, _, _) = graph_flex_algo(&mut isis.top(), Level::L2, 128, &loss(five_percent));
+        let (graph, _, _) = graph_flex_algo(
+            &mut isis.top(),
+            Level::L2,
+            ReachTopology::Base,
+            128,
+            &loss(five_percent),
+        );
         assert_eq!(links(&isis, &graph), BTreeSet::from([((9, 0), US)]));
         incoming_mirror_outgoing(&graph);
     }
@@ -2246,8 +2302,13 @@ pub(in crate::isis) mod two_way_tests {
             ],
             &[7],
         );
-        let (graph, _, _) =
-            graph_flex_algo(&mut isis.top(), Level::L2, 128, &FadConstraints::default());
+        let (graph, _, _) = graph_flex_algo(
+            &mut isis.top(),
+            Level::L2,
+            ReachTopology::Base,
+            128,
+            &FadConstraints::default(),
+        );
         assert_eq!(
             links(&isis, &graph),
             BTreeSet::from([(US, (9, 0)), ((9, 0), US)])
@@ -2282,7 +2343,13 @@ mod lifetime_tests {
         let (ipv6, _, _) = graph_mt2(&mut isis.top(), Level::L2);
         let ipv6 = links(isis, &ipv6);
         let constraints = FadConstraints::default();
-        let (algo, _, _) = graph_flex_algo(&mut isis.top(), Level::L2, 128, &constraints);
+        let (algo, _, _) = graph_flex_algo(
+            &mut isis.top(),
+            Level::L2,
+            ReachTopology::Base,
+            128,
+            &constraints,
+        );
         let algo = links(isis, &algo);
         [base, ipv6, algo]
     }

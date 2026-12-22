@@ -21,10 +21,9 @@ use crate::throttle::Throttle;
 // here directly (`inject_mirror_sid_backups`).
 use isis_packet::srv6::EncapType;
 
-use super::config::MtId;
 use super::flex_algo::{FadConstraints, FlexAlgoEntry};
 use super::graph::{LspMap, ReachTopology, ReachV4, graph, graph_flex_algo, graph_mt2};
-use super::inst::{Isis, IsisTop, Message};
+use super::inst::{Isis, IsisTop, Message, Mt2FlexAlgo};
 use super::level::Level;
 use super::link::{Afi, IsisLink, LinkTop, nbr_v4_pick, v4_primary_where};
 use super::lsdb::Lsdb;
@@ -1624,6 +1623,10 @@ struct FlexAlgoInput {
     /// algorithm-aware: node segments resolve to this algorithm's
     /// Prefix-SID (SR-MPLS) or End SID (SRv6).
     ti_lfa: bool,
+    /// The algorithm in MT 2, when that is enabled and the algorithm has
+    /// the SRv6 dataplane: locators are IPv6 prefixes, and nothing else
+    /// of an algorithm is.
+    mt2: Option<Mt2Input>,
 }
 
 /// Result of a single IS-IS SPF run, ready to be applied back to
@@ -1669,6 +1672,14 @@ struct FlexAlgoOutput {
     /// IPv6 (SRv6) RIB build to stamp backups; resolved to algo-N End
     /// SIDs so the repair stays in the algo-N topology.
     tilfa: BTreeMap<usize, Vec<spf::RepairPath>>,
+    mt2: Option<FlexAlgoMt2Output>,
+}
+
+struct FlexAlgoMt2Output {
+    graph: spf::Graph,
+    source: Option<usize>,
+    spf: Option<BTreeMap<usize, spf::Path>>,
+    tilfa: BTreeMap<usize, Vec<spf::RepairPath>>,
 }
 
 /// Build the SPF graphs for `level` and snapshot the data the worker
@@ -1699,8 +1710,7 @@ pub(super) fn build_spf_input(top: &mut IsisTop, level: Level) -> Option<SpfInpu
     // Source node check and early return.
     let source = source_node?;
 
-    let mt2_enabled =
-        top.config.mt_enabled && top.config.mt_topologies.contains(&MtId::Ipv6Unicast);
+    let mt2_enabled = top.config.mt2_enabled();
     let mt2 = if mt2_enabled {
         // Separate MT 2 graph, fed into the v6 RIB build via
         // mt2_reach_map_v6 (TLV 237 entries) once SPF returns.
@@ -1743,7 +1753,13 @@ pub(super) fn build_spf_input(top: &mut IsisTop, level: Level) -> Option<SpfInpu
         .collect();
     let mut flex_algos = Vec::with_capacity(configured_algos.len());
     for (algo, entry, constraints) in &configured_algos {
-        let (algo_graph, algo_source, _) = graph_flex_algo(top, level, *algo, constraints);
+        let (algo_graph, algo_source, _) =
+            graph_flex_algo(top, level, ReachTopology::Base, *algo, constraints);
+        let algo_mt2 = (mt2_enabled && entry.dataplane_srv6 == Some(true)).then(|| {
+            let (graph, source, _) =
+                graph_flex_algo(top, level, ReachTopology::Mt2, *algo, constraints);
+            Mt2Input { graph, source }
+        });
         flex_algos.push(FlexAlgoInput {
             algo: *algo,
             graph: algo_graph,
@@ -1759,6 +1775,7 @@ pub(super) fn build_spf_input(top: &mut IsisTop, level: Level) -> Option<SpfInpu
             // An algorithm with no dataplane flag at all keeps the
             // historical SR-MPLS default, matching the RIB build below.
             ti_lfa: top.config.ti_lfa_enabled && !entry.fast_reroute_disable,
+            mt2: algo_mt2,
         });
     }
 
@@ -1856,20 +1873,35 @@ pub(super) fn compute_spf(input: SpfInput) -> SpfOutput {
                  graph,
                  source,
                  ti_lfa,
+                 mt2,
              }| {
-                let spf = source.map(|src| spf::spf(&graph, src, &spf::SpfOpt::full_path()));
-                let tilfa = match (ti_lfa, source, spf.as_ref()) {
-                    (true, Some(src), Some(spf_res)) => {
-                        tilfa_repair_path(&graph, &lsp_map, src, spf_res, tilfa_mode).0
-                    }
-                    _ => BTreeMap::new(),
+                let run = |graph: &spf::Graph, source: Option<usize>| {
+                    let spf = source.map(|src| spf::spf(graph, src, &spf::SpfOpt::full_path()));
+                    let tilfa = match (ti_lfa, source, spf.as_ref()) {
+                        (true, Some(src), Some(spf_res)) => {
+                            tilfa_repair_path(graph, &lsp_map, src, spf_res, tilfa_mode).0
+                        }
+                        _ => BTreeMap::new(),
+                    };
+                    (spf, tilfa)
                 };
+                let (spf, tilfa) = run(&graph, source);
+                let mt2 = mt2.map(|Mt2Input { graph, source }| {
+                    let (spf, tilfa) = run(&graph, source);
+                    FlexAlgoMt2Output {
+                        graph,
+                        source,
+                        spf,
+                        tilfa,
+                    }
+                });
                 FlexAlgoOutput {
                     algo,
                     graph,
                     source,
                     spf,
                     tilfa,
+                    mt2,
                 }
             },
         )
@@ -2496,6 +2528,7 @@ pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
     // so stale graphs / SPFs / RIBs don't survive a delete.
     let mut new_flex_algo_graphs: BTreeMap<u8, Option<spf::Graph>> = BTreeMap::new();
     let mut new_flex_algo_spfs: BTreeMap<u8, Option<BTreeMap<usize, spf::Path>>> = BTreeMap::new();
+    let mut new_mt2_flex_algo: BTreeMap<u8, Mt2FlexAlgo> = BTreeMap::new();
     let mut new_flex_algo_rib: BTreeMap<u8, PrefixMap<Ipv4Net, SpfRoute<V4>>> = BTreeMap::new();
     let mut new_flex_algo_rib6: BTreeMap<u8, PrefixMap<Ipv6Net, SpfRoute<V6>>> = BTreeMap::new();
     let mut new_flex_algo_srv6_export: BTreeMap<u8, BTreeMap<IpNet, Ipv6Addr>> = BTreeMap::new();
@@ -2505,6 +2538,7 @@ pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
         source: algo_source,
         spf: algo_spf,
         tilfa: algo_tilfa,
+        mt2: algo_mt2,
     } in flex_algos
     {
         // Per-algo dataplane participation (RFC 9350 §6). Build the
@@ -2525,11 +2559,11 @@ pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
             (mpls_on, srv6_on)
         };
 
-        // The per-algo SPF graph is address-family-independent, so both
-        // dataplanes reuse the same `spf_res`. Empty PrefixMaps when the
-        // algo lacks a source/SPF or doesn't enable that dataplane, so
-        // the show command and the route diff still see a well-formed
-        // (if empty) snapshot.
+        // The base topology's per-algo SPF is address-family-independent,
+        // so both dataplanes use it. Empty PrefixMaps when the algo lacks
+        // a source/SPF or doesn't enable that dataplane, so the show
+        // command and the route diff still see a well-formed (if empty)
+        // snapshot.
         let algo_rib = match (mpls_on, algo_source, algo_spf.as_ref()) {
             (true, Some(src), Some(spf_res)) => {
                 let r = build_rib_from_flex_algo(top, level, algo, src, spf_res, &algo_tilfa);
@@ -2538,19 +2572,55 @@ pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
             }
             _ => PrefixMap::<Ipv4Net, SpfRoute<V4>>::new(),
         };
-        let algo_rib6 = match (srv6_on, algo_source, algo_spf.as_ref()) {
-            (true, Some(src), Some(spf_res)) => {
-                // Colour-steering export: (prefix → node End SID) for the
-                // BGP resolver. Built only when this algo runs SRv6.
-                let export = build_flex_algo_srv6_export(top, level, algo, src, spf_res);
-                if !export.is_empty() {
-                    new_flex_algo_srv6_export.insert(algo, export);
-                }
-                build_rib6_from_flex_algo(top, level, algo, src, spf_res, &algo_tilfa)
+        // The locators of each topology by the algorithm's SPF in it (RFC
+        // 9350 §14.2), MT 2 first: a prefix or a colour-steering entry
+        // (prefix → node End SID, for the BGP resolver) it has is not
+        // taken from the base topology.
+        let mt2_enabled = algo_mt2.is_some();
+        let mut algo_rib6 = PrefixMap::<Ipv6Net, SpfRoute<V6>>::new();
+        let mut export: BTreeMap<IpNet, Ipv6Addr> = BTreeMap::new();
+        let in_mt2 = algo_mt2
+            .as_ref()
+            .map(|mt2| (ReachTopology::Mt2, mt2.source, mt2.spf.as_ref(), &mt2.tilfa));
+        let in_base = (
+            ReachTopology::Base,
+            algo_source,
+            algo_spf.as_ref(),
+            &algo_tilfa,
+        );
+        for (topology, source, spf_res, tilfa) in in_mt2.into_iter().chain([in_base]) {
+            let (true, Some(src), Some(spf_res)) = (srv6_on, source, spf_res) else {
+                continue;
+            };
+            let run = FlexAlgoRun {
+                algo,
+                topology,
+                mt2_enabled,
+                source: src,
+                spf_result: spf_res,
+            };
+            for (prefix, end_sid) in build_flex_algo_srv6_export(top, level, &run) {
+                export.entry(prefix).or_insert(end_sid);
             }
-            _ => PrefixMap::<Ipv6Net, SpfRoute<V6>>::new(),
-        };
+            for (prefix, route) in build_rib6_from_flex_algo(top, level, &run, tilfa) {
+                if algo_rib6.get(&prefix).is_none() {
+                    algo_rib6.insert(prefix, route);
+                }
+            }
+        }
+        if !export.is_empty() {
+            new_flex_algo_srv6_export.insert(algo, export);
+        }
 
+        if let Some(mt2) = algo_mt2 {
+            new_mt2_flex_algo.insert(
+                algo,
+                Mt2FlexAlgo {
+                    graph: Some(mt2.graph),
+                    spf: mt2.spf,
+                },
+            );
+        }
         new_flex_algo_graphs.insert(algo, Some(algo_graph));
         new_flex_algo_spfs.insert(algo, algo_spf);
         new_flex_algo_rib.insert(algo, algo_rib);
@@ -2587,6 +2657,7 @@ pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
     // entry entirely.
     *top.graph_flex_algo.get_mut(&level) = new_flex_algo_graphs;
     *top.spf_flex_algo.get_mut(&level) = new_flex_algo_spfs;
+    *top.mt2_flex_algo.get_mut(&level) = new_mt2_flex_algo;
     *top.rib_flex_algo.get_mut(&level) = new_flex_algo_rib;
     *top.rib6_flex_algo.get_mut(&level) = new_flex_algo_rib6;
     *top.flex_algo_srv6_export.get_mut(&level) = new_flex_algo_srv6_export;
@@ -2604,6 +2675,18 @@ pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
         ilm.clear();
     }
     apply_routing_updates(top, level, self_lsp_generation, rib, rib_v6, ilm);
+}
+
+/// One algorithm's SPF result in one topology, as the SRv6 locator routes
+/// and the colour-steering export are built from it.
+struct FlexAlgoRun<'a> {
+    algo: u8,
+    topology: ReachTopology,
+    /// Whether the algorithm is computed in MT 2 as well as in the base
+    /// topology.
+    mt2_enabled: bool,
+    source: usize,
+    spf_result: &'a BTreeMap<usize, spf::Path>,
 }
 
 /// Build the per-algorithm IPv4 RIB from a Flex-Algo SPF result.
@@ -2639,14 +2722,22 @@ pub(super) fn apply_spf_result(top: &mut IsisTop, output: SpfOutput) {
 /// Nodes that did not advertise a per-algo locator are skipped: they do
 /// not participate in algo-N SRv6 forwarding. The algo-0 IPv6 RIB still
 /// covers ordinary reachability, so nothing is lost.
+///
+/// Only the locators routed in the run's topology are (see
+/// `Srv6AlgoLocs::routed`).
 fn build_rib6_from_flex_algo(
     top: &mut IsisTop,
     level: Level,
-    algo: u8,
-    source: usize,
-    spf_result: &BTreeMap<usize, spf::Path>,
+    run: &FlexAlgoRun,
     tilfa: &BTreeMap<usize, Vec<spf::RepairPath>>,
 ) -> PrefixMap<Ipv6Net, SpfRoute<V6>> {
+    let FlexAlgoRun {
+        algo,
+        topology,
+        mt2_enabled,
+        source,
+        spf_result,
+    } = *run;
     let mut rib = PrefixMap::<Ipv6Net, SpfRoute<V6>>::new();
 
     for (node, nhops) in spf_result {
@@ -2664,7 +2755,7 @@ fn build_rib6_from_flex_algo(
             .get(&level)
             .get(&sys_id)
             .and_then(|m| m.get(&algo))
-            .map(|l| l.locators.clone())
+            .map(|l| l.routed(topology, mt2_enabled).locators)
         else {
             continue;
         };
@@ -2728,15 +2819,8 @@ fn build_rib6_from_flex_algo(
         // SID for a node hop) is dropped rather than installed partial.
         if route.nhops.len() == 1
             && let Some(repair) = tilfa.get(node).and_then(|paths| paths.first())
-            // The per-algo graphs are built from the base topology.
-            && let Some(backup) = build_repair_path_srv6(
-                top,
-                level,
-                source,
-                ReachTopology::Base,
-                Some(algo),
-                repair,
-            )
+            && let Some(backup) =
+                build_repair_path_srv6(top, level, source, topology, Some(algo), repair)
             && let Some(nhop) = route.nhops.values_mut().next()
         {
             nhop.backup = Some(backup);
@@ -2757,14 +2841,24 @@ fn build_rib6_from_flex_algo(
 /// next-hop against this and H.Encaps toward the End SID. Mirrors the
 /// reach-entry walk in `build_rib_from_flex_algo`, but the value is the
 /// node End SID (one per node, since SRv6 has no per-prefix SID) rather
-/// than a per-prefix label.
+/// than a per-prefix label. The End SID is one of the run's topology, and
+/// so are the IPv6 prefixes.
 fn build_flex_algo_srv6_export(
     top: &IsisTop,
     level: Level,
-    algo: u8,
-    source: usize,
-    spf_result: &BTreeMap<usize, spf::Path>,
+    run: &FlexAlgoRun,
 ) -> BTreeMap<IpNet, Ipv6Addr> {
+    let FlexAlgoRun {
+        algo,
+        topology,
+        mt2_enabled,
+        source,
+        spf_result,
+    } = *run;
+    let reach_v6 = match topology {
+        ReachTopology::Base => top.reach_map_v6.get(&level),
+        ReachTopology::Mt2 => top.mt2_reach_map_v6.get(&level),
+    };
     let mut out = BTreeMap::new();
     for node in spf_result.keys() {
         if *node == source {
@@ -2781,7 +2875,7 @@ fn build_flex_algo_srv6_export(
             .get(&level)
             .get(&sys_id)
             .and_then(|m| m.get(&algo))
-            .and_then(|l| l.end.as_ref())
+            .and_then(|l| l.routed(topology, mt2_enabled).end)
             .map(|e| e.sid)
         else {
             continue;
@@ -2791,7 +2885,7 @@ fn build_flex_algo_srv6_export(
                 out.insert(IpNet::V4(e.prefix.trunc()), end_sid);
             }
         }
-        if let Some(entries) = top.reach_map_v6.get(&level).get(&sys_id) {
+        if let Some(entries) = reach_v6.get(&sys_id) {
             for e in entries.iter() {
                 out.insert(IpNet::V6(e.prefix.trunc()), end_sid);
             }
@@ -7025,3 +7119,7 @@ mod adjacency_ilm_tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rfc9350_flex_algo_topologies.rs"]
+mod rfc9350_flex_algo_topologies_tests;

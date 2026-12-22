@@ -1860,10 +1860,25 @@ fn show_isis_topology_json(isis: &Isis) -> String {
     serde_json::to_string_pretty(&view).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
 }
 
+/// The SPF result IPv6 is routed by in algorithm `algo`, and whether it is
+/// the one of MT 2: that when there is one, else `base`.
+fn flex_algo_spf_v6<'a>(
+    isis: &'a Isis,
+    level: &Level,
+    algo: u8,
+    base: &'a BTreeMap<usize, spf::Path>,
+) -> (&'a BTreeMap<usize, spf::Path>, bool) {
+    let mt2 = isis.mt2_flex_algo.get(level).get(&algo);
+    match mt2.and_then(|run| run.spf.as_ref()) {
+        Some(spf) => (spf, true),
+        None => (base, false),
+    }
+}
+
 /// JSON sibling of `show_isis_flex_algo_topology`: the same shape as
-/// `show isis topology`, built from algorithm `algo`'s SPF result. Both
-/// families walk that one result, as the text view does — there is no
-/// per-algorithm MT 2 run.
+/// `show isis topology`, built from algorithm `algo`'s SPF result. IPv6
+/// is the MT 2 result when the algorithm is computed there, as in the
+/// text view.
 fn show_isis_flex_algo_topology_json(isis: &Isis, algo: u8) -> String {
     let local_sys_id = isis.config.net.sys_id();
     let mut levels = Vec::new();
@@ -1874,14 +1889,15 @@ fn show_isis_flex_algo_topology_json(isis: &Isis, algo: u8) -> String {
         if spf_result.is_empty() {
             continue;
         }
+        let (spf_v6, mt2) = flex_algo_spf_v6(isis, level, algo, spf_result);
         levels.push(TopologyLevelJson {
             level: match level {
                 Level::L1 => 1,
                 Level::L2 => 2,
             },
             ipv4: spf_tree_json::<V4>(isis, level, &local_sys_id, spf_result, false),
-            ipv6: spf_tree_json::<V6>(isis, level, &local_sys_id, spf_result, false),
-            ipv6_mt2: false,
+            ipv6: spf_tree_json::<V6>(isis, level, &local_sys_id, spf_v6, mt2),
+            ipv6_mt2: mt2,
         });
     }
 
@@ -4267,11 +4283,22 @@ struct PeerAlgoJson {
     algorithms: Vec<String>,
 }
 
+/// A peer's Flex-Algo locators, one item per algorithm and topology.
+fn algo_locators(
+    locs: &BTreeMap<u8, super::srv6::Srv6AlgoLocs>,
+) -> impl Iterator<Item = (u8, ReachTopology, &super::srv6::Srv6AlgoLoc)> {
+    locs.iter().flat_map(|(algo, locs)| {
+        [ReachTopology::Base, ReachTopology::Mt2]
+            .map(|topology| (*algo, topology, locs.get(topology)))
+    })
+}
+
 #[derive(Serialize)]
 struct PeerSrv6LocJson {
     system_id: String,
     hostname: String,
     algorithm: u8,
+    mtid: u16,
     locator: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     end_sid: Option<String>,
@@ -4424,12 +4451,13 @@ fn show_isis_flex_algo(
             let mut peer_srv6_locators = Vec::new();
             for (sys_id, locs) in peer_algo_srv6.iter() {
                 let hostname = hostname_for(isis, level, sys_id);
-                for (algo, loc) in locs {
+                for (algo, topology, loc) in algo_locators(locs) {
                     for locator in &loc.locators {
                         peer_srv6_locators.push(PeerSrv6LocJson {
                             system_id: sys_id.to_string(),
                             hostname: hostname.clone(),
-                            algorithm: *algo,
+                            algorithm: algo,
+                            mtid: topology.mtid(),
                             locator: locator.to_string(),
                             end_sid: loc.end.as_ref().map(|e| e.sid.to_string()),
                         });
@@ -4621,7 +4649,11 @@ fn show_isis_flex_algo(
             writeln!(buf, "  Peer SRv6 Flex-Algo Locators:")?;
             for (sys_id, locs) in peer_algo_srv6.iter() {
                 let name = hostname_for(isis, level, sys_id);
-                for (algo, loc) in locs {
+                for (algo, topology, loc) in algo_locators(locs) {
+                    let mtid = match topology {
+                        ReachTopology::Base => String::new(),
+                        ReachTopology::Mt2 => format!(" mtid {}", topology.mtid()),
+                    };
                     let end_sid = loc
                         .end
                         .as_ref()
@@ -4629,7 +4661,7 @@ fn show_isis_flex_algo(
                     for locator in &loc.locators {
                         writeln!(
                             buf,
-                            "    {name} ({sys_id}): algo {algo} locator {locator} end-sid {end_sid}",
+                            "    {name} ({sys_id}): algo {algo} locator {locator} end-sid {end_sid}{mtid}",
                         )?;
                     }
                 }
@@ -5019,7 +5051,8 @@ fn show_isis_flex_algo_topology(
             "IS-IS paths to {} routers that speak IPv6 (algorithm {})",
             level_long, algo
         )?;
-        write_spf_tree::<V6>(&mut buf, isis, level, &local_sys_id, spf_result, false)?;
+        let (spf_v6, mt2) = flex_algo_spf_v6(isis, level, algo, spf_result);
+        write_spf_tree::<V6>(&mut buf, isis, level, &local_sys_id, spf_v6, mt2)?;
         writeln!(buf)?;
     }
     if !wrote_any {
@@ -5058,13 +5091,27 @@ fn show_isis_flex_algo_graph(
     let mut graphs = Vec::new();
     let selections = flex_algo_selections(isis);
     for (level, label) in [(Level::L1, "L1"), (Level::L2, "L2")] {
-        if let Some(Some(graph)) = isis.graph_flex_algo.get(&level).get(&algo)
-            && let Some(mut g) = format_graph(
-                graph,
-                &format!("{} algo {}", label, algo),
-                json.then(|| LinkTeIndex::new(isis, level)).as_ref(),
-            )
-        {
+        let base = isis.graph_flex_algo.get(&level).get(&algo);
+        let mt2 = isis.mt2_flex_algo.get(&level).get(&algo);
+        for (topology, graph, name) in [
+            (
+                ReachTopology::Base,
+                base.and_then(|graph| graph.as_ref()),
+                format!("{} algo {}", label, algo),
+            ),
+            (
+                ReachTopology::Mt2,
+                mt2.and_then(|run| run.graph.as_ref()),
+                format!("{} algo {} MT 2", label, algo),
+            ),
+        ] {
+            let Some(graph) = graph else {
+                continue;
+            };
+            let te = json.then(|| LinkTeIndex::new(isis, level));
+            let Some(mut g) = format_graph(graph, &name, te.as_ref()) else {
+                continue;
+            };
             // The graph holds only the links kept; name the rest, computed
             // with the definition the graph was built from.
             if let Some(c) = selections
@@ -5073,7 +5120,7 @@ fn show_isis_flex_algo_graph(
                 .and_then(|(_, sel)| sel.get(&algo))
                 .and_then(|sel| sel.participation.constraints())
             {
-                g.pruned = flex_algo_pruned_links(isis, level, algo, c);
+                g.pruned = flex_algo_pruned_links(isis, level, topology, algo, c);
             }
             graphs.push(g);
         }
@@ -5095,6 +5142,7 @@ fn show_isis_flex_algo_graph(
 fn flex_algo_pruned_links(
     isis: &Isis,
     level: Level,
+    topology: ReachTopology,
     algo: u8,
     constraints: &super::flex_algo::FadConstraints,
 ) -> Vec<PrunedLinkJson> {
@@ -5108,6 +5156,8 @@ fn flex_algo_pruned_links(
     };
     super::graph::flex_algo_pruned_edges(
         isis.lsdb.get(&level),
+        topology,
+        isis.mt_membership.get(&level),
         isis.peer_algos.get(&level),
         algo,
         constraints,
@@ -5142,6 +5192,10 @@ fn flex_algo_spf_topologies(isis: &Isis, algo: u8) -> Vec<SpfTopology<'_>> {
             continue;
         };
         out.push((format!("{} (algorithm {})", label, algo), graph, spf));
+        if let Some(run) = isis.mt2_flex_algo.get(&level).get(&algo) {
+            let name = format!("{} (algorithm {}, MT 2 / IPv6 unicast)", label, algo);
+            out.push((name, &run.graph, &run.spf));
+        }
     }
     out
 }
