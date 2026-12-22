@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use rayon::prelude::*;
 
 use super::calc::{
-    Graph, Path, RepairPath, SpfDirect, SpfOpt, p_space_from_spf, q_space_vertices,
+    Graph, PSpace, Path, RepairPath, SpfDirect, SpfOpt, p_space_from_spf, q_space_vertices,
     repair_from_parts, spf_calc,
 };
 
@@ -163,7 +163,7 @@ type XGroup = (usize, Vec<TilfaTarget>);
 
 /// P-space per distinct protected node, shared read-only by the
 /// per-target tasks of the serial and conservative modes.
-type PSets = HashMap<usize, BTreeSet<usize>>;
+type PSets = HashMap<usize, PSpace>;
 
 /// Compute TI-LFA repair paths for `targets`, scheduling the work per
 /// `mode`. `spf_result` must be the primary full-path SPF tree rooted
@@ -206,14 +206,14 @@ pub fn tilfa_compute(
         TilfaComputeMode::Serial => {
             let p_sets: PSets = xs
                 .iter()
-                .map(|&x| (x, p_space_from_spf(spf_result, source, &[x])))
+                .map(|&x| (x, p_space_from_spf(graph, spf_result, source, &[x])))
                 .collect();
             run_per_target(graph, source, targets, &p_sets, false)
         }
         TilfaComputeMode::Conservative => {
             let p_sets: PSets = xs
                 .par_iter()
-                .map(|&x| (x, p_space_from_spf(spf_result, source, &[x])))
+                .map(|&x| (x, p_space_from_spf(graph, spf_result, source, &[x])))
                 .collect();
             run_per_target(graph, source, targets, &p_sets, true)
         }
@@ -234,7 +234,7 @@ pub fn tilfa_compute(
 fn per_target(
     graph: &Graph,
     source: usize,
-    p: &BTreeSet<usize>,
+    p: &PSpace,
     t: TilfaTarget,
 ) -> (usize, Vec<RepairPath>) {
     let q = q_space_vertices(graph, t.d, &[t.x]);
@@ -293,10 +293,10 @@ fn run_aggressive(
 ) -> (BTreeMap<usize, Vec<RepairPath>>, TilfaStats) {
     // Phase A: per distinct protected node, one job computing its
     // P-space filter (I1) and its x-excluded PC SPF (I2).
-    let per_x: HashMap<usize, (BTreeSet<usize>, BTreeMap<usize, Path>)> = xs
+    let per_x: HashMap<usize, (PSpace, BTreeMap<usize, Path>)> = xs
         .par_iter()
         .map(|&x| {
-            let p = p_space_from_spf(spf_result, source, &[x]);
+            let p = p_space_from_spf(graph, spf_result, source, &[x]);
             let pc = spf_calc(
                 graph,
                 source,
@@ -363,7 +363,7 @@ fn run_sharded(
                 // dropped at group end so a shard keeps at most one
                 // of each alive. Computed here, not up front, so the
                 // filters too stay under the shard cap.
-                let p = p_space_from_spf(spf_result, source, &[*x]);
+                let p = p_space_from_spf(graph, spf_result, source, &[*x]);
                 let pc = spf_calc(
                     graph,
                     source,

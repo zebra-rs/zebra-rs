@@ -338,6 +338,23 @@ pub fn path_has_x(path: &[usize], x: &[usize]) -> bool {
     path.iter().any(|p| x.contains(p))
 }
 
+/// The first real router on `path`, the pseudonode of a LAN skipped.
+fn first_router(graph: &Graph, path: &[usize]) -> Option<usize> {
+    path.iter()
+        .copied()
+        .find(|id| !graph.get(id).is_some_and(|v| v.is_pseudo_node()))
+}
+
+/// The P-space of `s`, by the neighbor of `s` the packet is given to: the
+/// vertices that neighbor forwards to by no path that crosses `x`.
+///
+/// A repair leaves over the first hop of the post-convergence path, so
+/// the paths `s` has over its other neighbors do not matter: R1 is in
+/// P-space over N2 in the example of RFC 9855, though `s` reaches it at
+/// the same cost through the failed N1. All the equal-cost paths behind
+/// the first hop do: it forwards over each of them.
+pub type PSpace = BTreeMap<usize, BTreeSet<usize>>;
+
 /// P-space of `s` w.r.t. the excluded set `x`, derived from an
 /// already-computed full-path SPF tree rooted at `s` on the
 /// *unmodified* graph. The SPF that `p_space_vertices` runs internally
@@ -345,27 +362,43 @@ pub fn path_has_x(path: &[usize], x: &[usize]) -> bool {
 /// root, same `SpfOpt::full_path()`), so callers that already hold
 /// that result — the IS-IS/OSPF TI-LFA pipelines — can apply this
 /// filter per `x` instead of paying one extra SPF per destination.
-pub fn p_space_from_spf(spf: &BTreeMap<usize, Path>, s: usize, x: &[usize]) -> BTreeSet<usize> {
-    spf.iter()
-        .filter_map(|(vertex, path)| {
-            if *vertex == s {
-                return None; // Skip the source vertex
+pub fn p_space_from_spf(
+    graph: &Graph,
+    spf: &BTreeMap<usize, Path>,
+    s: usize,
+    x: &[usize],
+) -> PSpace {
+    let mut p_space = PSpace::new();
+    for (vertex, path) in spf {
+        if *vertex == s {
+            continue; // Skip the source vertex
+        }
+        // First hop -> whether every path over it avoids `x`.
+        let mut first_hops = BTreeMap::<usize, bool>::new();
+        for p in &path.paths {
+            if let Some(first) = first_router(graph, p) {
+                *first_hops.entry(first).or_insert(true) &= !path_has_x(p, x);
             }
-            let has_valid_paths = path.paths.iter().any(|p| !path_has_x(p, x));
-            if has_valid_paths { Some(*vertex) } else { None }
-        })
-        .collect::<BTreeSet<_>>()
+        }
+        for (first, _) in first_hops.into_iter().filter(|(_, avoids_x)| *avoids_x) {
+            p_space.entry(first).or_default().insert(*vertex);
+        }
+    }
+    p_space
 }
 
 /// Self-contained P-space (runs its own SPF). Test-only since the
 /// protocol pipelines moved to `tilfa_compute` + `p_space_from_spf`;
 /// kept as part of the [`tilfa`] reference implementation.
 #[allow(dead_code)]
-pub fn p_space_vertices(graph: &Graph, s: usize, x: &[usize]) -> BTreeSet<usize> {
+pub fn p_space_vertices(graph: &Graph, s: usize, x: &[usize]) -> PSpace {
     let spf = spf(graph, s, &SpfOpt::full_path());
-    p_space_from_spf(&spf, s, x)
+    p_space_from_spf(graph, &spf, s, x)
 }
 
+/// Q-space of `d` w.r.t. the excluded set `x`: the vertices that reach `d`
+/// by no path that crosses `x`. One of several equal-cost paths crossing
+/// it is enough to keep a vertex out, as it forwards over all of them.
 pub fn q_space_vertices(graph: &Graph, d: usize, x: &[usize]) -> BTreeSet<usize> {
     let spf = spf_reverse(graph, d, &SpfOpt::full_path());
 
@@ -374,8 +407,8 @@ pub fn q_space_vertices(graph: &Graph, d: usize, x: &[usize]) -> BTreeSet<usize>
             if *vertex == d {
                 return None; // Skip the source vertex
             }
-            let has_valid_paths = path.paths.iter().any(|p| !path_has_x(p, x));
-            if has_valid_paths { Some(*vertex) } else { None }
+            let avoids_x = !path.paths.is_empty() && path.paths.iter().all(|p| !path_has_x(p, x));
+            avoids_x.then_some(*vertex)
         })
         .collect::<BTreeSet<_>>()
 }
@@ -446,7 +479,9 @@ pub enum SrSegment {
 /// (possibly empty) Q-space suffix. The repair list collapses the
 /// P prefix to one NodeSid (the deepest P-node) and walks the
 /// middle with AdjSids until Q is reached, after which the Q-node's
-/// natural forwarding carries the packet to D.
+/// natural forwarding carries the packet to D. The middle may have no
+/// vertex: the link from the deepest P-node to the first Q-node is still
+/// walked, unless that P-node is a Q-node itself.
 ///
 /// IS-IS LAN pseudonodes own no Node-SID; they are folded into the
 /// `via` of the surrounding adjacency. The most recently traversed
@@ -464,6 +499,7 @@ pub fn make_repair_list(pc_inter: &[Intersect], s: usize, graph: &Graph) -> Vec<
     let mut state = State::LookingForFirst;
     let mut prev: Option<usize> = None;
     let mut deepest_p: Option<usize> = None;
+    let mut deepest_p_in_q = false;
     let mut pending_via: Option<usize> = None;
 
     for inter in pc_inter {
@@ -476,6 +512,7 @@ pub fn make_repair_list(pc_inter: &[Intersect], s: usize, graph: &Graph) -> Vec<
             State::LookingForFirst => {
                 if inter.p {
                     deepest_p = Some(inter.id);
+                    deepest_p_in_q = inter.q;
                     // The pseudonode hop into this P-vertex is folded
                     // into the NodeSid prefix — its natural forwarding
                     // already crosses the LAN. Drop the cached via so a
@@ -491,6 +528,7 @@ pub fn make_repair_list(pc_inter: &[Intersect], s: usize, graph: &Graph) -> Vec<
             State::InP => {
                 if inter.p {
                     deepest_p = Some(inter.id);
+                    deepest_p_in_q = inter.q;
                     // Same as the LookingForFirst → InP transition: a
                     // pseudonode preceding this P-vertex is absorbed by
                     // the NodeSid prefix, so the via cache is stale.
@@ -499,14 +537,15 @@ pub fn make_repair_list(pc_inter: &[Intersect], s: usize, graph: &Graph) -> Vec<
                     if let Some(p) = deepest_p {
                         sr_segments.push(SrSegment::NodeSid(p));
                     }
-                    if inter.q {
-                        state = State::InQ;
-                    } else {
+                    if !(inter.q && deepest_p_in_q) {
+                        // The deepest P-node is not left to its own
+                        // forwarding: that crosses the failure when it is
+                        // no Q-node, even if the next router is one.
                         let from = deepest_p.unwrap_or(s);
                         sr_segments.push(SrSegment::AdjSid(from, inter.id, pending_via));
                         pending_via = None;
-                        state = State::Walking;
                     }
+                    state = if inter.q { State::InQ } else { State::Walking };
                 }
             }
             State::Walking => {
@@ -601,7 +640,7 @@ impl RepairPath {
 }
 
 /// Build the TI-LFA repair paths for one destination from
-/// already-computed parts: the P-space / Q-space vertex sets and the
+/// already-computed parts: the P-space, the Q-space vertex set and the
 /// destination's PC paths + first-hop links out of the x-excluded SPF
 /// tree. Contains no SPF — this is the "reduce" step shared by
 /// [`tilfa`] and the parallel TI-LFA pipeline, which computes the
@@ -609,12 +648,13 @@ impl RepairPath {
 pub fn repair_from_parts(
     graph: &Graph,
     s: usize,
-    p_vertices: &BTreeSet<usize>,
+    p_space: &PSpace,
     q_vertices: &BTreeSet<usize>,
     pc_paths: &[Vec<usize>],
     first_hop_links: &HashSet<(usize, u32)>,
 ) -> Vec<RepairPath> {
     let mut repair_paths = vec![];
+    let no_vertices = BTreeSet::new();
 
     // PC Paths could be ECMP.
     for path in pc_paths {
@@ -637,6 +677,11 @@ pub fn repair_from_parts(
             .find(|(v, _)| *v == nhop)
             .map(|(_, lid)| *lid)
             .unwrap_or(0);
+
+        // The P-space behind the neighbor this repair is given to.
+        let p_vertices = first_router(graph, path)
+            .and_then(|first| p_space.get(&first))
+            .unwrap_or(&no_vertices);
 
         // Intersect over the full PCPath including pseudonodes and D.
         // make_repair_list folds each pseudonode into the `via`
@@ -668,20 +713,13 @@ pub fn repair_from_parts(
 /// and OSPF pipelines moved to `tilfa_compute`.
 #[allow(dead_code)]
 pub fn tilfa(graph: &Graph, s: usize, d: usize, x: &[usize]) -> Vec<RepairPath> {
-    let p_vertices = p_space_vertices(graph, s, x);
+    let p_space = p_space_vertices(graph, s, x);
     let q_vertices = q_space_vertices(graph, d, x);
 
     // Run a SPF to get PC paths.
     let (pc_paths, first_hop_links) = pc_paths(graph, s, d, x);
 
-    repair_from_parts(
-        graph,
-        s,
-        &p_vertices,
-        &q_vertices,
-        &pc_paths,
-        &first_hop_links,
-    )
+    repair_from_parts(graph, s, &p_space, &q_vertices, &pc_paths, &first_hop_links)
 }
 
 use std::fmt::Write;
@@ -1151,7 +1189,10 @@ mod tests {
         let x: &[usize] = &[1];
 
         // P space.
-        let p = p_space_vertices(&graph, s, x);
+        let p: BTreeSet<usize> = p_space_vertices(&graph, s, x)
+            .into_values()
+            .flatten()
+            .collect();
         let mut p_vertices = BTreeSet::<String>::new();
         for n in p.iter() {
             let name = vertex_name(&graph, *n);
@@ -1202,7 +1243,10 @@ mod tests {
         let d = 7;
         let x: &[usize] = &[1];
 
-        let p = p_space_vertices(&graph, s, x);
+        let p: BTreeSet<usize> = p_space_vertices(&graph, s, x)
+            .into_values()
+            .flatten()
+            .collect();
         let mut p_vertices = BTreeSet::<String>::new();
         for n in p.iter() {
             let name = vertex_name(&graph, *n);
@@ -1389,7 +1433,7 @@ mod tests {
             for x in graph.keys().copied().filter(|x| *x != s) {
                 assert_eq!(
                     p_space_vertices(&graph, s, &[x]),
-                    p_space_from_spf(&primary, s, &[x]),
+                    p_space_from_spf(&graph, &primary, s, &[x]),
                     "P-space mismatch for x={x}"
                 );
             }
@@ -1407,7 +1451,7 @@ mod tests {
             let s = 0;
             let primary = spf(&graph, s, &SpfOpt::full_path());
             for x in graph.keys().copied().filter(|x| *x != s) {
-                let p = p_space_from_spf(&primary, s, &[x]);
+                let p = p_space_from_spf(&graph, &primary, s, &[x]);
                 let pc_tree = spf_calc(&graph, s, &[x], &SpfOpt::full_path(), &SpfDirect::Normal);
                 for d in graph.keys().copied().filter(|d| *d != s) {
                     let q = q_space_vertices(&graph, d, &[x]);
@@ -1774,3 +1818,7 @@ mod tests {
         assert_eq!(elsewhere.srv6_segments(s), &elsewhere.segs[..]);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/tilfa_release_point.rs"]
+mod tilfa_release_point_tests;
