@@ -869,20 +869,23 @@ pub fn proxy_generate(
 
 /// SID Structure sub-sub-TLV (RFC 9352 §9) for one locator: the
 /// locator's behavior plus `[structure]` when it has a prefix, `None`
-/// when it doesn't (no structure to advertise). Geometry comes from
+/// when it doesn't. The list is empty for a locator too long for a valid
+/// structure (`Locator::advertised_sid_structure()`). Geometry comes from
 /// `Locator::sid_structure()` — the same source the FIB installs from —
 /// so the wire and the data plane can't drift. Note REPLACE-C-SID
 /// advertises a non-zero argument length (AL = 128-LBL-LNFL): that is
 /// how RFC 9800 §6.4 receivers infer the compression scheme.
 fn srv6_sid_structure(locator: &Locator) -> Option<(Option<LocatorBehavior>, Vec<IsisSub2Tlv>)> {
-    let st = locator.sid_structure()?;
-    let structure = IsisSub2Tlv::SidStructure(IsisSub2SidStructure {
-        lb_len: st.lb_bits,
-        ln_len: st.ln_bits,
-        fun_len: st.fun_bits,
-        arg_len: st.arg_bits,
+    locator.prefix?;
+    let structure = locator.advertised_sid_structure().map(|st| {
+        IsisSub2Tlv::SidStructure(IsisSub2SidStructure {
+            lb_len: st.lb_bits,
+            ln_len: st.ln_bits,
+            fun_len: st.fun_bits,
+            arg_len: st.arg_bits,
+        })
     });
-    Some((locator.behavior.clone(), vec![structure]))
+    Some((locator.behavior.clone(), structure.into_iter().collect()))
 }
 
 /// Fold a locator's configured RFC 8986 §4.16 flavor mask into a base
@@ -2878,3 +2881,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rfc9352_sid_structure_advertise.rs"]
+mod rfc9352_sid_structure_advertise_tests;

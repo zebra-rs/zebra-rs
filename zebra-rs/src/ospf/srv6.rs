@@ -49,12 +49,14 @@ pub fn srv6_locator_lsa_build(router_id: Ipv4Addr, locator: &Locator) -> Option<
         locator.flavors & crate::rib::FLAVOR_USP != 0,
         locator.flavors & crate::rib::FLAVOR_USD != 0,
     ));
-    let structure = locator.sid_structure().map(|s| Ospfv3Srv6SidStructure {
-        lb_len: s.lb_bits,
-        ln_len: s.ln_bits,
-        fun_len: s.fun_bits,
-        arg_len: s.arg_bits,
-    });
+    let structure = locator
+        .advertised_sid_structure()
+        .map(|s| Ospfv3Srv6SidStructure {
+            lb_len: s.lb_bits,
+            ln_len: s.ln_bits,
+            fun_len: s.fun_bits,
+            arg_len: s.arg_bits,
+        });
 
     let mut end_subs = Vec::new();
     if let Some(st) = structure {
@@ -219,7 +221,7 @@ pub fn endx_behavior(locator: &Locator) -> u16 {
 /// SIDs carved from `locator`, advertised for both classic and uSID
 /// modes like the IS-IS LSP emit.
 fn endx_structure_sub(locator: &Locator) -> Option<ospf_packet::Ospfv3SubTlv> {
-    locator.sid_structure().map(|s| {
+    locator.advertised_sid_structure().map(|s| {
         ospf_packet::Ospfv3SubTlv::Srv6SidStructure(Ospfv3Srv6SidStructure {
             lb_len: s.lb_bits,
             ln_len: s.ln_bits,
@@ -310,3 +312,7 @@ mod endx_tests {
         assert_eq!(lan.neighbor_router_id, Ipv4Addr::new(10, 0, 0, 5));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rfc9513_sid_structure_advertise.rs"]
+mod rfc9513_sid_structure_advertise_tests;
