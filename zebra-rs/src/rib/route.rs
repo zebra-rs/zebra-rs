@@ -1157,7 +1157,7 @@ impl Rib {
         self.record_route(table_id, (*prefix).into(), &entry);
         if entry.is_protocol() {
             let replace = rib_replace(&mut self.table, prefix, entry.rtype);
-            attach_nexthops(&mut entry, &self.nht);
+            attach_nexthops((*prefix).into(), &mut entry, &self.nht);
             rib_resolve_nexthop(&mut entry, &self.table, &mut self.nmap, table_id);
             rib_add(&mut self.table, prefix, entry);
             self.rib_selection(prefix, replace, table_id).await;
@@ -1429,7 +1429,7 @@ impl Rib {
         self.record_route(table_id, (*prefix).into(), &entry);
         if entry.is_protocol() {
             let replace = rib_replace_v6(&mut self.table_v6, prefix, entry.rtype);
-            attach_nexthops(&mut entry, &self.nht);
+            attach_nexthops((*prefix).into(), &mut entry, &self.nht);
             rib_resolve_nexthop_v6(&mut entry, &self.table_v6, &mut self.nmap, table_id);
             crate::rib_trace!(
                 RibRoute,
@@ -2542,9 +2542,14 @@ fn resolve_nexthop_uni(
 /// goes on as it came: with the nexthop group that resolves its
 /// interface and is looked at again on every sync.
 ///
+/// A route at the `prefix` its next hop resolves through is attached to
+/// the egress of the IGP route there, if there is one, and not to the
+/// resolution, which may be that of the route itself
+/// ([`super::nht::NhtRegistry::attached`]).
+///
 /// BGP gives a route one next hop or an ECMP set of them, so these two
 /// are the shapes that attach.
-fn attach_nexthops(entry: &mut RibEntry, nht: &super::nht::NhtRegistry) {
+fn attach_nexthops(prefix: IpNet, entry: &mut RibEntry, nht: &super::nht::NhtRegistry) {
     if entry.rtype != RibType::Bgp {
         return;
     }
@@ -2553,7 +2558,7 @@ fn attach_nexthops(entry: &mut RibEntry, nht: &super::nht::NhtRegistry) {
         let link_local = matches!(uni.addr, IpAddr::V6(a) if a.is_unicast_link_local());
         if uni.attachable()
             && !link_local
-            && let Some((addr, ifindex)) = nht.attached(0, uni.addr)
+            && let Some((addr, ifindex)) = nht.attached(0, prefix, uni.addr)
         {
             uni.attach(addr, ifindex);
         }
@@ -5595,7 +5600,7 @@ mod tests {
             nht: &NhtRegistry,
             nmap: &mut NexthopMap,
         ) {
-            attach_nexthops(entry, nht);
+            attach_nexthops("203.0.113.0/24".parse().unwrap(), entry, nht);
             rib_resolve_nexthop(entry, table, nmap, RT_TABLE_MAIN);
         }
 
@@ -5784,7 +5789,7 @@ mod tests {
                 nht::resolve_v6(&table, gateway.parse().unwrap());
 
             let mut entry = bgp(Nexthop::Uni(via(gateway)));
-            attach_nexthops(&mut entry, &reg);
+            attach_nexthops("2001:db8:ffff::/48".parse().unwrap(), &mut entry, &reg);
             rib_resolve_nexthop_v6(&mut entry, &table, &mut nmap, RT_TABLE_MAIN);
 
             let uni = uni(&entry);

@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::IpAddr;
 
 use bgp_packet::{BgpAttr, BgpNexthop, EvpnPrefix, RouteDistinguisher};
-use ipnet::{Ipv4Net, Ipv6Net};
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
 use crate::rib::nht::{NexthopResolution, NhtCovering, ResolvedNexthop};
 
@@ -103,9 +103,8 @@ pub enum CacheChange {
     Transport(Vec<NhtDep>),
     /// Reachability and IGP cost unchanged, but a move of the covering
     /// route flipped [`resolves_through_itself`] for `moved`: only those
-    /// need a full re-evaluation. `rest` is every other dep when the
-    /// transport moved too (a dataplane re-install, as for `Transport`),
-    /// else empty.
+    /// need a full re-evaluation. `rest` is the other deps whose transport
+    /// moved too (a dataplane re-install, as for `Transport`).
     Gate {
         moved: Vec<NhtDep>,
         rest: Vec<NhtDep>,
@@ -164,6 +163,17 @@ fn deps_holding(deps: &BTreeSet<NhtDep>, nh: IpAddr) -> impl Iterator<Item = Nht
             IpAddr::V6(a) => Ipv6Net::new(a, len).ok().map(|p| NhtDep::V6(p.trunc())),
         })
         .filter(move |dep| deps.contains(dep))
+}
+
+/// The egress the RIB attaches a path of `dep` to in place of the
+/// resolution ([`NhtCovering::igp_for`]).
+fn own_igp(dep: &NhtDep, covering: Option<&NhtCovering>) -> Option<(IpAddr, u32)> {
+    let prefix = match dep {
+        NhtDep::V4(p) => IpNet::V4(*p),
+        NhtDep::V6(p) => IpNet::V6(*p),
+        _ => return None,
+    };
+    covering?.igp_for(prefix)
 }
 
 /// Whether the self-resolution gate holds `dep` off `nh` under
@@ -253,7 +263,8 @@ impl NexthopCache {
     ///   egress/labels changed (an IGP reroute of the PE). Best-path is
     ///   unchanged, so only the fully-resolved VPN FIB entry needs
     ///   re-installing — no peer re-advertisement (which for VPNv4 isn't
-    ///   deduped and would flood PEs).
+    ///   deduped and would flood PEs). When only the IGP route under a BGP
+    ///   one moved ([`NhtCovering::igp`]), just the path of that prefix.
     /// - [`CacheChange::Unchanged`] — nothing moved; a no-op.
     pub fn update(
         &mut self,
@@ -268,35 +279,40 @@ impl NexthopCache {
                 let reachability_flipped = e.reachable != resolution.reachable;
                 let metric_changed = e.metric != metric;
                 let transport_changed = e.nexthops != resolution.nexthops;
-                let moved: Vec<NhtDep> = if e.covering != resolution.covering {
-                    deps_holding(&e.deps, nh)
-                        .filter(|d| {
-                            gated(gate, nh, d, e.covering.as_ref())
-                                != gated(gate, nh, d, resolution.covering.as_ref())
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                let covering = std::mem::replace(&mut e.covering, resolution.covering);
                 e.reachable = resolution.reachable;
                 e.metric = metric;
                 e.nexthops = resolution.nexthops.clone();
-                e.covering = resolution.covering;
                 if reachability_flipped || metric_changed {
-                    CacheChange::Selection(e.deps.iter().cloned().collect())
-                } else if !moved.is_empty() {
-                    let rest = if transport_changed {
-                        e.deps
-                            .iter()
-                            .filter(|d| !moved.contains(d))
-                            .cloned()
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                    return CacheChange::Selection(e.deps.iter().cloned().collect());
+                }
+                // What a covering route says is for the deps that hold `nh`:
+                // the gate, and the IGP egress the path of the covering
+                // prefix is installed on, which moves under an unchanged
+                // resolution.
+                let (mut moved, mut rest) = (Vec::new(), Vec::new());
+                if covering != e.covering {
+                    for dep in deps_holding(&e.deps, nh) {
+                        let (old, new) = (covering.as_ref(), e.covering.as_ref());
+                        if gated(gate, nh, &dep, old) != gated(gate, nh, &dep, new) {
+                            moved.push(dep);
+                        } else if own_igp(&dep, old) != own_igp(&dep, new) {
+                            rest.push(dep);
+                        }
+                    }
+                }
+                if transport_changed {
+                    rest = e
+                        .deps
+                        .iter()
+                        .filter(|d| !moved.contains(d))
+                        .cloned()
+                        .collect();
+                }
+                if !moved.is_empty() {
                     CacheChange::Gate { moved, rest }
-                } else if transport_changed {
-                    CacheChange::Transport(e.deps.iter().cloned().collect())
+                } else if !rest.is_empty() {
+                    CacheChange::Transport(rest)
                 } else {
                     CacheChange::Unchanged
                 }
