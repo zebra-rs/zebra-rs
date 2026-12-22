@@ -69,6 +69,26 @@ Feature: IS-IS multi-topology (RFC 5120)
     Given the test topology exists
     Then show command "show isis database detail" in namespace "z1" should contain "MT IPv6 Reachability: 2001:db8:0:ffff::1/128 (Metric: 10)"
 
+  Scenario: A changed per-MT metric is advertised at once
+    Given the test topology exists
+    When I apply command "set router isis interface vz1ns multi-topology ipv6-unicast metric 88" in namespace "z1"
+    Then show command "show isis database detail" in namespace "z2" should eventually contain "MT IPv6 Reachability: 2001:db8:1::/64 (Metric: 88)"
+
+  Scenario: Multi-topology turned off and on again on running routers is advertised at once
+    Given the test topology exists
+    When I apply command "delete router isis multi-topology" in namespace "z1"
+    And I apply command "delete router isis multi-topology" in namespace "z2"
+    Then show command "show isis database detail" in namespace "z1" should eventually not contain "MT Router Info"
+    And show command "show isis database detail" in namespace "z2" should eventually not contain "MT Router Info"
+    And ping from "z1" to "2001:db8:0:ffff::2" should eventually succeed
+    And ping from "z2" to "2001:db8:0:ffff::1" should eventually succeed
+    When I apply command "set router isis multi-topology ipv6-unicast" in namespace "z1"
+    And I apply command "set router isis multi-topology ipv6-unicast" in namespace "z2"
+    Then show command "show isis database detail" in namespace "z1" should eventually contain "MT IPv6 Reachability: 2001:db8:0:ffff::2/128"
+    And show command "show isis database detail" in namespace "z2" should eventually contain "MT IPv6 Reachability: 2001:db8:0:ffff::1/128"
+    And ping from "z1" to "2001:db8:0:ffff::2" should eventually succeed
+    And ping from "z2" to "2001:db8:0:ffff::1" should eventually succeed
+
   Scenario: Teardown topology
     Given the test topology exists
     When I stop zebra-rs in namespace "z1"

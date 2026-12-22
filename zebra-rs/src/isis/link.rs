@@ -2029,6 +2029,8 @@ pub fn config_mt_metric(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option
     } else {
         link.config.mt_metrics.remove(&id);
     }
+    originate_metric_change(isis);
+
     Some(())
 }
 
@@ -2280,6 +2282,14 @@ pub fn config_metric(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()
     } else {
         link.config.metric = None;
     }
+    originate_metric_change(isis);
+
+    Some(())
+}
+
+/// Advertise a changed link metric: ask for the router LSP of each level
+/// this router has one at.
+fn originate_metric_change(isis: &mut Isis) {
     // Originate L1 LSP when it is .
     let key = IsisLspId::new(isis.config.net.sys_id(), 0, 0);
     if isis.lsdb.get(&Level::L1).get(&key).is_some() {
@@ -2306,8 +2316,6 @@ pub fn config_metric(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()
             .send(Message::LspOriginate(Level::L2, None))
             .unwrap();
     }
-
-    Some(())
 }
 
 pub fn config_ipv6_enable(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
