@@ -7123,3 +7123,7 @@ mod adjacency_ilm_tests {
 #[cfg(test)]
 #[path = "tests/rfc9350_flex_algo_topologies.rs"]
 mod rfc9350_flex_algo_topologies_tests;
+
+#[cfg(test)]
+#[path = "tests/config_change_keeps_routes.rs"]
+mod config_change_keeps_routes_tests;

@@ -1232,6 +1232,11 @@ fn config_net(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
 /// its router LSPs and the pseudonode LSPs of the LANs it is the DIS of
 /// are built again, every router's IPv4 prefixes are read again from the
 /// LSPs already here, and SPF runs on the neighbours the new style reads.
+///
+/// That SPF is the one the new router LSP asks for when it is installed.
+/// None is asked for here: it would run inside the commit, on a router LSP
+/// that does not list our neighbours in the TLVs the new style reads, and
+/// give up every route.
 fn config_metric_style(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
     let prev = isis.config.metric_style();
     if op.is_set() {
@@ -1259,7 +1264,6 @@ fn config_metric_style(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<
                     .send(Message::DisOriginate(level, *neighbor_id, None));
             }
         }
-        let _ = isis.tx.send(Message::SpfCalc(level));
     }
     Some(())
 }
@@ -2040,8 +2044,9 @@ fn config_gr_restarter_enabled(isis: &mut Isis, mut args: Args, op: ConfigOp) ->
 // config. Set with `ipv6-unicast` flips MT on for that topology;
 // delete clears both the flag and the set.
 /// A change asks for the router LSP, which says what topologies this router
-/// is in, and for an SPF run, which computes the IPv6 routes in one topology
-/// or the other. Nothing else would until the next refresh.
+/// is in. Nothing else would until the next refresh. The SPF that computes
+/// the IPv6 routes in one topology or the other comes with that LSP, as in
+/// `config_metric_style`: before it, this router has no link in MT 2.
 fn config_mt(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
     let prev = (isis.config.mt_enabled, isis.config.mt_topologies.clone());
     if op.is_set() {
@@ -2061,7 +2066,6 @@ fn config_mt(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
     for level in [Level::L1, Level::L2] {
         if has_level(isis.config.is_type(), level) {
             let _ = isis.tx.send(Message::LspOriginate(level, None));
-            let _ = isis.tx.send(Message::SpfCalc(level));
         }
     }
     Some(())
@@ -2855,6 +2859,7 @@ mod metric_style_tests {
         isis.links.insert(7, link);
 
         // What the change asked for: (router LSPs, pseudonode LSPs, SPF runs).
+        // No SPF: it comes with the router LSP, when that is installed.
         fn asked(isis: &mut Isis) -> (Vec<Level>, Vec<(Level, IsisNeighborId)>, Vec<Level>) {
             let (mut lsps, mut pseudonodes, mut spfs) = (Vec::new(), Vec::new(), Vec::new());
             while let Ok(msg) = isis.rx.try_recv() {
@@ -2882,7 +2887,7 @@ mod metric_style_tests {
         assert_eq!(isis.config.metric_style(), MetricStyle::Narrow);
         assert_eq!(
             asked(&mut isis),
-            (both.clone(), vec![(Level::L2, pseudonode)], both.clone())
+            (both.clone(), vec![(Level::L2, pseudonode)], vec![])
         );
         assert_eq!(read(&isis), ["192.0.2.0/24"]);
 
@@ -2893,7 +2898,7 @@ mod metric_style_tests {
         assert_eq!(isis.config.metric_style(), MetricStyle::Wide);
         assert_eq!(
             asked(&mut isis),
-            (both.clone(), vec![(Level::L2, pseudonode)], both)
+            (both, vec![(Level::L2, pseudonode)], vec![])
         );
         assert_eq!(read(&isis), Vec::<String>::new());
 
