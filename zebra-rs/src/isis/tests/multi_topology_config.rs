@@ -32,9 +32,10 @@ fn asked(isis: &mut Isis) -> (Vec<Level>, Vec<Level>) {
 /// `multi-topology` changes the topologies this router says it is in and
 /// the one its IPv6 routes are computed in. It was stored and nothing
 /// else: the neighbours were told with the next LSP this router built for
-/// another reason. The value it already has changes nothing.
+/// another reason. The value it already has changes nothing. No SPF is
+/// asked for: it comes with the router LSP, when that is installed.
 #[tokio::test]
-async fn a_change_of_multi_topology_is_said_and_computed_at_once() {
+async fn a_change_of_multi_topology_is_said_at_once() {
     let mut isis = fresh_isis();
     asked(&mut isis);
     let both = vec![Level::L1, Level::L2];
@@ -46,7 +47,7 @@ async fn a_change_of_multi_topology_is_said_and_computed_at_once() {
         isis.config.mt_topologies,
         BTreeSet::from([MtId::Ipv6Unicast])
     );
-    assert_eq!(asked(&mut isis), (both.clone(), both.clone()));
+    assert_eq!(asked(&mut isis), (both.clone(), vec![]));
 
     let again = args(&["ipv6-unicast"]);
     config_mt(&mut isis, again, ConfigOp::Set).unwrap();
@@ -55,12 +56,12 @@ async fn a_change_of_multi_topology_is_said_and_computed_at_once() {
     let delete = args(&["ipv6-unicast"]);
     config_mt(&mut isis, delete, ConfigOp::Delete).unwrap();
     assert!(!isis.config.mt_enabled);
-    assert_eq!(asked(&mut isis), (both.clone(), both));
+    assert_eq!(asked(&mut isis), (both, vec![]));
 
     isis.config.is_type = Some(IsLevel::L2);
     let set = args(&["ipv6-unicast"]);
     config_mt(&mut isis, set, ConfigOp::Set).unwrap();
-    assert_eq!(asked(&mut isis), (vec![Level::L2], vec![Level::L2]));
+    assert_eq!(asked(&mut isis), (vec![Level::L2], vec![]));
 }
 
 /// The metric of a link in MT 2 is in the router LSP as the plain one is,
