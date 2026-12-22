@@ -1,8 +1,8 @@
 use isis_packet::neigh::IsisSubSrv6EndXSid;
 use isis_packet::prefix::Srv6TlvFlags;
 use isis_packet::{
-    Behavior, IsisLsp, IsisLspId, IsisTlvExtIsReach, IsisTlvExtIsReachEntry, IsisTlvSrv6,
-    Srv6Locator,
+    Behavior, IsisLsp, IsisLspId, IsisTlvExtIsReach, IsisTlvExtIsReachEntry, IsisTlvMtIsReach,
+    IsisTlvSrv6, MultiTopologyId, Srv6Locator,
 };
 
 use super::*;
@@ -50,15 +50,25 @@ fn picked(
     srv6: Vec<IsisTlv>,
     want: Option<u8>,
 ) -> Option<Ipv6Addr> {
-    let key = IsisLspId::new(sys(9), 0, 0);
     let mut tlvs = vec![IsisTlv::ExtIsReach(IsisTlvExtIsReach {
-        entries: vec![IsisTlvExtIsReachEntry {
-            neighbor_id: IsisNeighborId::from_sys_id(&sys(8), 0),
-            metric: 10,
-            subs: end_xs,
-        }],
+        entries: vec![to_router_8(end_xs)],
     })];
     tlvs.extend(srv6);
+    picked_for(ReachTopology::Base, tlvs, want)
+}
+
+fn to_router_8(subs: Vec<neigh::IsisSubTlv>) -> IsisTlvExtIsReachEntry {
+    IsisTlvExtIsReachEntry {
+        neighbor_id: IsisNeighborId::from_sys_id(&sys(8), 0),
+        metric: 10,
+        subs,
+    }
+}
+
+/// The End.X SID picked for a repair in `topology` over the link from
+/// router 9 to router 8, when router 9's LSP carries `tlvs`.
+fn picked_for(topology: ReachTopology, tlvs: Vec<IsisTlv>, want: Option<u8>) -> Option<Ipv6Addr> {
+    let key = IsisLspId::new(sys(9), 0, 0);
     let lsp = IsisLsp {
         lsp_id: key,
         hold_time: 1200,
@@ -70,7 +80,7 @@ fn picked(
     let from = isis.lsp_map.get_mut(&Level::L2).get_sys(&sys(9));
     let to = isis.lsp_map.get_mut(&Level::L2).get_sys(&sys(8));
     let top = isis.top();
-    srv6_endx_sid_for_link(&top, Level::L2, from, to, None, want).map(|info| info.sid)
+    srv6_endx_sid_for_link(&top, Level::L2, from, to, None, topology, want).map(|info| info.sid)
 }
 
 /// RFC 9352 §8: an End.X SID inside a locator of its algorithm is used.
@@ -159,4 +169,61 @@ async fn rfc9352_8_endx_sid_needs_a_locator_of_its_topology() {
         None,
     );
     assert_eq!(got, None);
+}
+
+/// Router 9's link to router 8 in both topologies: `base` in TLV 22 and
+/// `mt2` in TLV 222.
+fn links(base: &str, mt2: &str) -> Vec<IsisTlv> {
+    vec![
+        IsisTlv::ExtIsReach(IsisTlvExtIsReach {
+            entries: vec![to_router_8(vec![end_x(Algo::Spf, base)])],
+        }),
+        IsisTlv::MtIsReach(IsisTlvMtIsReach {
+            mt: MultiTopologyId::from(2),
+            entries: vec![to_router_8(vec![end_x(Algo::Spf, mt2)])],
+        }),
+    ]
+}
+
+/// RFC 9352 §8: End.X SIDs "inherit the topology from the associated
+/// neighbor advertisement". A repair takes the End.X SID of its own
+/// topology, inside the locator of that topology.
+#[tokio::test]
+async fn rfc9352_8_a_repair_takes_the_endx_sid_of_its_topology() {
+    let mut tlvs = links("2001:db8:9:e000::", "2001:db8:a:e000::");
+    tlvs.push(locators(0, &[(Algo::Spf, "2001:db8:9::/48")]));
+    tlvs.push(locators(2, &[(Algo::Spf, "2001:db8:a::/48")]));
+    assert_eq!(
+        picked_for(ReachTopology::Base, tlvs.clone(), None),
+        Some("2001:db8:9:e000::".parse().unwrap())
+    );
+    assert_eq!(
+        picked_for(ReachTopology::Mt2, tlvs, None),
+        Some("2001:db8:a:e000::".parse().unwrap())
+    );
+}
+
+/// An advertiser that has its locator in MT 2 only: an MT 2 repair
+/// resolves by TLV 222, and one in the base topology does not.
+#[tokio::test]
+async fn an_mt2_only_locator_serves_mt2_repairs_only() {
+    let mut tlvs = links("2001:db8:9:e000::", "2001:db8:9:e000::");
+    tlvs.push(locators(2, &[(Algo::Spf, "2001:db8:9::/48")]));
+    assert_eq!(
+        picked_for(ReachTopology::Mt2, tlvs.clone(), None),
+        Some("2001:db8:9:e000::".parse().unwrap())
+    );
+    assert_eq!(picked_for(ReachTopology::Base, tlvs, None), None);
+}
+
+/// zebra-rs up to v26.12.4 has the End.X SID in both TLVs and its locator
+/// with MTID 0 only. An MT 2 repair falls back to the TLV 22 End.X SID.
+#[tokio::test]
+async fn an_mt2_repair_falls_back_to_the_base_topology() {
+    let mut tlvs = links("2001:db8:9:e000::", "2001:db8:9:e001::");
+    tlvs.push(locators(0, &[(Algo::Spf, "2001:db8:9::/48")]));
+    assert_eq!(
+        picked_for(ReachTopology::Mt2, tlvs, None),
+        Some("2001:db8:9:e000::".parse().unwrap())
+    );
 }

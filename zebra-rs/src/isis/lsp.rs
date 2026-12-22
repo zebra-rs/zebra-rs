@@ -4,7 +4,7 @@ use std::net::Ipv4Addr;
 use bytes::BytesMut;
 use ipnet::{Ipv4Net, Ipv6Net};
 use isis_packet::neigh::{self, IsisSubAdjSid};
-use isis_packet::prefix::{self, Ipv4ControlInfo, Ipv6ControlInfo};
+use isis_packet::prefix::{self, Ipv4ControlInfo, Ipv6ControlInfo, Srv6TlvFlags};
 use isis_packet::*;
 
 use crate::context::Timer;
@@ -1452,10 +1452,20 @@ pub fn lsp_generate(top: &mut IsisTop, level: Level, seq_floor: Option<u32>) -> 
         });
     }
     if !srv6_locators.is_empty() {
-        distributable.push(IsisTlv::Srv6(IsisTlvSrv6 {
-            flags: Default::default(),
-            locators: srv6_locators,
-        }));
+        // With MT 2 configured, the End.X SIDs are advertised in TLV 222
+        // too, and RFC 9352 §8 has a receiver ignore one that no locator
+        // of its own topology covers: the locators go out once per
+        // topology.
+        let mut topologies = vec![ReachTopology::Base];
+        if top.config.mt_enabled && top.config.mt_topologies.contains(&MtId::Ipv6Unicast) {
+            topologies.push(ReachTopology::Mt2);
+        }
+        for topology in topologies {
+            distributable.push(IsisTlv::Srv6(IsisTlvSrv6 {
+                flags: Srv6TlvFlags::new().with_mtid(topology.mtid()),
+                locators: srv6_locators.clone(),
+            }));
+        }
     }
 
     // SR-MPLS Mirror Context bindings (RFC 8667 §2.4 + RFC 8679): one
@@ -2885,3 +2895,7 @@ mod tests {
 #[cfg(test)]
 #[path = "tests/rfc9352_sid_structure_advertise.rs"]
 mod rfc9352_sid_structure_advertise_tests;
+
+#[cfg(test)]
+#[path = "tests/rfc9352_locator_topologies.rs"]
+mod rfc9352_locator_topologies_tests;

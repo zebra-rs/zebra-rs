@@ -130,10 +130,13 @@ pub(super) fn build_repair_path_mpls(
 /// on a LAN the adjacency names the member to send to. Otherwise a LAN
 /// trivial-repair (empty segs, first_hop is a pseudonode) is skipped
 /// for the same reason as in the MPLS sibling.
+///
+/// `topology` is the one whose graph `rp` was computed on.
 pub(super) fn build_repair_path_srv6(
     top: &IsisTop,
     level: Level,
     source: usize,
+    topology: ReachTopology,
     algo: Option<u8>,
     rp: &spf::RepairPath,
 ) -> Option<RepairPathSrv6> {
@@ -158,7 +161,7 @@ pub(super) fn build_repair_path_srv6(
                     })
             }
             spf::SrSegment::AdjSid(from, to, via) => {
-                srv6_endx_sid_for_link(top, level, *from, *to, *via, algo)
+                srv6_endx_sid_for_link(top, level, *from, *to, *via, topology, algo)
                     .filter(|endx| !endx.behavior.is_endx_replace_csid())
                     .map(|endx| RepairSeg {
                         sid: endx.sid,
@@ -273,20 +276,53 @@ fn endx_structure(sub2s: &[isis_packet::IsisSub2Tlv]) -> Option<isis_packet::Isi
 /// emits one End.X per algo, so this must filter by algo rather than
 /// taking the first.
 ///
-/// An End.X SID is a candidate only when it lies inside a locator that
-/// `from_sys` advertises for the End.X SID's algorithm in an SRv6 Locator
-/// TLV of the topology the End.X is read from (MTID 0, as only the IS
-/// Reach entries of the base topology are read). RFC 9352 §8: "All SIDs
-/// advertised in SRv6 End.X SID and SRv6 LAN End.X SID sub-TLVs MUST be
-/// a subnet of a Locator with matching topology and algorithm that are
-/// advertised by the same node in an SRv6 Locator TLV. SIDs that do not
-/// meet this requirement MUST be ignored."
+/// `topology` is the one the repair is for. An MT 2 repair takes the
+/// End.X SID the advertiser lists in MT 2 (TLV 222), and one it lists in
+/// the base topology (TLV 22) when MT 2 has none that can be used: up to
+/// v26.12.4 zebra-rs advertises its locators with MTID 0 only, under
+/// which its TLV 222 End.X SIDs have no locator of their topology.
 fn srv6_endx_sid_for_link(
     top: &IsisTop,
     level: Level,
     from_vertex: usize,
     to_vertex: usize,
     via_pseudonode: Option<usize>,
+    topology: ReachTopology,
+    want: Option<u8>,
+) -> Option<Srv6EndXInfo> {
+    let find = |topology| {
+        srv6_endx_sid_in_topology(
+            top,
+            level,
+            from_vertex,
+            to_vertex,
+            via_pseudonode,
+            topology,
+            want,
+        )
+    };
+    match topology {
+        ReachTopology::Base => find(ReachTopology::Base),
+        ReachTopology::Mt2 => find(ReachTopology::Mt2).or_else(|| find(ReachTopology::Base)),
+    }
+}
+
+/// [`srv6_endx_sid_for_link`] in the neighbour entries of one topology.
+///
+/// An End.X SID is a candidate only when it lies inside a locator that
+/// `from_sys` advertises for the End.X SID's algorithm in an SRv6 Locator
+/// TLV of `topology`. RFC 9352 §8: "All SIDs advertised in SRv6 End.X SID
+/// and SRv6 LAN End.X SID sub-TLVs MUST be a subnet of a Locator with
+/// matching topology and algorithm that are advertised by the same node
+/// in an SRv6 Locator TLV. SIDs that do not meet this requirement MUST be
+/// ignored."
+fn srv6_endx_sid_in_topology(
+    top: &IsisTop,
+    level: Level,
+    from_vertex: usize,
+    to_vertex: usize,
+    via_pseudonode: Option<usize>,
+    topology: ReachTopology,
     want: Option<u8>,
 ) -> Option<Srv6EndXInfo> {
     let from_sys = *top.lsp_map.get(&level).resolve(from_vertex)?;
@@ -297,7 +333,7 @@ fn srv6_endx_sid_for_link(
         IsisNeighborId::from_sys_id(&to_sys, 0)
     };
     let to_sys = top.lsp_map.get(&level).resolve(to_vertex).copied();
-    let locators = srv6_base_locators(top, level, &from_sys);
+    let locators = srv6_locators(top, level, &from_sys, topology);
 
     // Preferred (algo-N) and fallback (algo-0) matches, collected over
     // the whole walk so the order of End.X sub-TLVs doesn't matter.
@@ -313,7 +349,7 @@ fn srv6_endx_sid_for_link(
         if lsp_id.sys_id() != from_sys || lsp_id.is_pseudo() {
             continue;
         }
-        for entry in ReachTopology::Base.entries(&lsa.lsp) {
+        for entry in topology.entries(&lsa.lsp) {
             if entry.neighbor_id != target_neighbor_id {
                 continue;
             }
@@ -361,9 +397,14 @@ fn srv6_endx_sid_for_link(
 }
 
 /// Every locator `sys` advertises at `level` in its SRv6 Locator TLVs of
-/// MTID 0, with the algorithm of each, from every non-pseudonode fragment
-/// that has lifetime left.
-fn srv6_base_locators(top: &IsisTop, level: Level, sys: &IsisSysId) -> Vec<(Algo, Ipv6Net)> {
+/// `topology`, with the algorithm of each, from every non-pseudonode
+/// fragment that has lifetime left.
+fn srv6_locators(
+    top: &IsisTop,
+    level: Level,
+    sys: &IsisSysId,
+    topology: ReachTopology,
+) -> Vec<(Algo, Ipv6Net)> {
     let mut locators = Vec::new();
     for (lsp_id, lsa) in top.lsdb.get(&level).live() {
         if lsp_id.sys_id() != *sys || lsp_id.is_pseudo() {
@@ -373,7 +414,7 @@ fn srv6_base_locators(top: &IsisTop, level: Level, sys: &IsisSysId) -> Vec<(Algo
             let IsisTlv::Srv6(t) = tlv else {
                 continue;
             };
-            if t.flags.mtid() != 0 {
+            if t.flags.mtid() != topology.mtid() {
                 continue;
             }
             locators.extend(t.locators.iter().map(|l| (l.algo, l.locator)));
@@ -981,7 +1022,8 @@ mod link_sid_tests {
         let sids = |isis: &mut Isis| {
             let top = isis.top();
             let adj = adj_sid_label_for_link(&top, Level::L2, from, to, None);
-            let end_x = srv6_endx_sid_for_link(&top, Level::L2, from, to, None, None);
+            let end_x =
+                srv6_endx_sid_for_link(&top, Level::L2, from, to, None, ReachTopology::Base, None);
             (adj, end_x.map(|info| info.sid))
         };
         assert_eq!(sids(&mut isis), (Some(24008), Some(end_x)));

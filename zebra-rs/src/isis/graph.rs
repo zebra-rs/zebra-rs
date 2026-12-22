@@ -974,6 +974,14 @@ pub(super) enum ReachTopology {
 }
 
 impl ReachTopology {
+    /// The topology's MTID (RFC 5120), as an SRv6 Locator TLV carries it.
+    pub(super) fn mtid(self) -> u16 {
+        match self {
+            ReachTopology::Base => 0,
+            ReachTopology::Mt2 => MtId::Ipv6Unicast.wire_id(),
+        }
+    }
+
     /// The topology's reach entries in one LSP, in order. What reads an
     /// LSP's wide neighbour entries reads them here — these graphs, and
     /// what looks a link's SIDs or TE metrics up afterwards — so they all

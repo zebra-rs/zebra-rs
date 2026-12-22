@@ -1,0 +1,41 @@
+# s - TI-LFA source. IPv6 rides MT 2, where a-b costs 1000, so s reaches
+# b through d and its repair for that has to cross a-b.
+interface:
+- if-name: lo
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: s-d
+  ipv6:
+    address: 2001:db8:0:1::1/64
+- if-name: s-a
+  ipv6:
+    address: 2001:db8:0:2::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: s
+    is-type: level-2-only
+    multi-topology: ipv6-unicast
+    segment-routing:
+      srv6:
+        locator: LOC1
+    fast-reroute:
+      ti-lfa: {}
+    interface:
+    - if-name: lo
+      ipv6:
+        enabled: true
+    - if-name: s-d
+      network-type: point-to-point
+      metric: 1
+      ipv6:
+        enabled: true
+    - if-name: s-a
+      network-type: point-to-point
+      metric: 1
+      ipv6:
+        enabled: true

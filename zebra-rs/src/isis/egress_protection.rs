@@ -9,7 +9,7 @@
 // config and the parsed state — origination, dataplane and PLR
 // repair consume it later.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
 use std::str::FromStr;
 
@@ -143,7 +143,7 @@ pub(crate) fn desired_context_labels(
 /// A Mirror SID advertisement received from a peer — the PLR's view of
 /// the network. The `protector` node advertises `mirror_sid` (End.M)
 /// backing the egress whose locator is `protected_locator`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReceivedMirrorSid {
     pub protector: IsisSysId,
     pub mirror_sid: Ipv6Addr,
@@ -181,14 +181,21 @@ fn mirror_sids_from_tlvs(protector: IsisSysId, tlvs: &[IsisTlv]) -> Vec<Received
 }
 
 /// Scan a level's LSDB for received SRv6 Mirror SID advertisements.
-/// Pseudonode LSPs never carry them and are skipped.
+/// Pseudonode LSPs never carry them and are skipped. A node with MT 2
+/// advertises its locators once per topology, and the Mirror SIDs under
+/// them with it: an advertisement is listed once.
 pub fn collect_received_mirror_sids(lsdb: &Lsdb) -> Vec<ReceivedMirrorSid> {
     let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
     for (id, lsa) in lsdb.live() {
         if id.is_pseudo() {
             continue;
         }
-        out.extend(mirror_sids_from_tlvs(id.sys_id(), &lsa.lsp.tlvs));
+        for received in mirror_sids_from_tlvs(id.sys_id(), &lsa.lsp.tlvs) {
+            if seen.insert(received.clone()) {
+                out.push(received);
+            }
+        }
     }
     out
 }
@@ -648,6 +655,13 @@ mod tests {
 
         let held = database(1200);
         assert_eq!(collect_received_mirror_sids(&held).len(), 1);
+        // A second copy of the locator, as one for MT 2 is, adds nothing.
+        let mut twice = database(1200);
+        for lsa in twice.map.values_mut() {
+            let locator = lsa.lsp.tlvs[0].clone();
+            lsa.lsp.tlvs.push(locator);
+        }
+        assert_eq!(collect_received_mirror_sids(&twice).len(), 1);
         assert_eq!(collect_received_mpls_bindings(&held).len(), 1);
         assert_eq!(
             node_te_router_id(&held, protector),
