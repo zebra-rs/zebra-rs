@@ -77,9 +77,11 @@ Feature: IS-IS TI-LFA kernel-side fast-reroute on BFD failure
     And I apply config "d.yaml" to namespace "d"
     And I wait 10 seconds
     Then bfd session in namespace "s" on interface "s-n1" should be up
-    And show command "show isis route detail" in namespace "s" should contain "Backup path: TI-LFA"
-    And ping from "s" to "10.0.0.8" should succeed
-    And ping from "d" to "10.0.0.1" should succeed
+    # Polled: with many features running at once, the last routes of the
+    # ring have taken about as long as the wait above to come up.
+    And show command "show isis route detail" in namespace "s" should eventually contain "Backup path: TI-LFA"
+    And ping from "s" to "10.0.0.8" should eventually succeed
+    And ping from "d" to "10.0.0.1" should eventually succeed
 
   Scenario: BFD-down with the link up triggers the kernel-side switchover
     Given the test topology exists
