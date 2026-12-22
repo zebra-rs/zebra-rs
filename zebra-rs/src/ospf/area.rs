@@ -266,12 +266,11 @@ pub struct OspfArea<V: OspfVersion = Ospfv2> {
     /// only touches the v4 one and a v3 instance only the v6 one.
     pub redist_connected_originated_v6: BTreeSet<Ipv6Net>,
 
-    /// RFC 3101 §3 NSSA Type-7→Type-5 translator state. ls_ids of
-    /// Type-7 LSAs in this area for which we have translated a
-    /// Type-5 into `lsdb_as`. The translated Type-5's adv_router is
-    /// our router-id by construction, so ls_id alone is enough to
-    /// identify the pair. Maintained by
-    /// `Ospf::nssa_translate_resync` in `inst.rs`.
+    /// RFC 3101 §3 NSSA Type-7→Type-5 translator state: the ls_ids of
+    /// the Type-5s in `lsdb_as` that a Type-7 of this area is translated
+    /// to. In OSPFv3 that is not the ls_id of the Type-7. One that a
+    /// `redistribute` row has is listed as well, for when the row is done
+    /// with it. Maintained by `Ospf::nssa_translate_resync` in `inst.rs`.
     pub nssa_translated: BTreeSet<Ipv4Addr>,
 
     /// Router-IDs of ASBRs for which this ABR has originated a

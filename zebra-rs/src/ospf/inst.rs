@@ -888,7 +888,7 @@ impl<V: OspfVersion> Ospf<V> {
     }
 
     /// The NSSA whose Type-7 the AS-External LSA `ls_id` was translated
-    /// from, if one was (RFC 3101 §3.2).
+    /// from, if one was (RFC 3101 §3.2): the first, when several have it.
     fn nssa_translating(&self, ls_id: Ipv4Addr) -> Option<Ipv4Addr> {
         self.areas
             .iter()
@@ -5796,12 +5796,7 @@ impl Ospf<Ospfv2> {
     /// AS-External LSA, install it in `lsdb_as`, and flood to all
     /// non-stub / non-NSSA areas (RFC 3101 §3.2).
     ///
-    /// Gates (all must hold for translation to happen):
-    /// - source LSA body is `NssaAsExternal` (defensive)
-    /// - not MaxAge — flushed Type-7s shouldn't seed translations
-    /// - not self-originated — re-translating our own Type-7 would
-    ///   double state for no gain
-    /// - P-bit set in the source — RFC 3101 §3.2.1
+    /// `type7` is one [`Self::nssa_translations`] picked.
     ///
     /// The forwarding address is copied verbatim into the Type-5
     /// (RFC 3101 §3.2), unless the area's `nssa-suppress-fa` knob is
@@ -5810,22 +5805,13 @@ impl Ospf<Ospfv2> {
     /// which itself installs the Type-7 route into the NSSA. A zero
     /// FA on the source Type-7 is also permitted, with the same
     /// via-the-ABR semantics on the receive side.
-    fn nssa_translate_one(&mut self, type7: &OspfLsa, suppress_fa: bool) -> bool {
-        use crate::ospf::lsdb::OSPF_MAX_AGE;
-        const P_BIT: u8 = 0x08;
-
+    ///
+    /// Nothing is originated when `lsdb_as` already holds this LSA as
+    /// ours with the same contents ([`Self::keeps_own`]).
+    fn nssa_translate_one(&mut self, type7: &OspfLsa, suppress_fa: bool) {
         let OspfLsp::NssaAsExternal(ref body) = type7.lsp else {
-            return false;
+            return;
         };
-        if type7.h.ls_age >= OSPF_MAX_AGE {
-            return false;
-        }
-        if type7.h.adv_router == self.router_id {
-            return false;
-        }
-        if (type7.h.options & P_BIT) == 0 {
-            return false;
-        }
 
         let ls_id = type7.h.ls_id;
         let mut header = OspfLsaHeader::new(OspfLsType::AsExternal, ls_id, self.router_id);
@@ -5864,44 +5850,55 @@ impl Ospf<Ospfv2> {
             );
         }
         new_lsa.update();
+        if self.keeps_own(None, &new_lsa) {
+            return;
+        }
 
         let flood_lsa = new_lsa.clone();
         self.lsdb_as
             .insert_self_originated(new_lsa, &self.tx, None, &self.tracing);
         self.flood_lsa_through_as(&flood_lsa, None);
-        true
     }
 
-    /// Compute the set of Type-7 ls_ids in `area_id` that we
-    /// SHOULD currently be translating (applies the same gates as
-    /// `nssa_translate_one`). Used by `nssa_translate_resync` to
-    /// diff against the previously-translated set.
-    fn nssa_translatable_ls_ids(&self, area_id: Ipv4Addr) -> BTreeSet<Ipv4Addr> {
+    /// The Type-7 LSAs of `area_id` to translate, by the Link State ID of
+    /// the Type-5 each becomes.
+    ///
+    /// Translatable is an LSA that is not at MaxAge (a flushed one), not
+    /// this router's own, and has the P-bit (RFC 3101 §3.2). Its
+    /// forwarding address may be zero, see [`Self::nssa_translate_one`].
+    ///
+    /// Several routers of the NSSA can have the same prefix, and there is
+    /// one Type-5 for it: the preferred one's ([`nssa_preference`]). Two
+    /// prefixes with one network address share a Link State ID as well;
+    /// the least specific has it.
+    fn nssa_translations(&self, area_id: Ipv4Addr) -> BTreeMap<Ipv4Addr, OspfLsa> {
         use crate::ospf::lsdb::OSPF_MAX_AGE;
         const P_BIT: u8 = 0x08;
-        let mut out = BTreeSet::new();
+        const E_BIT: u8 = 0x80;
+        let mut best = BTreeMap::new();
         let Some(area) = self.areas.get(area_id) else {
-            return out;
+            return BTreeMap::new();
         };
         for (_, lsa) in area.lsdb.iter_by_type(OspfLsType::NssaAsExternal) {
             let d = &lsa.data;
-            if d.h.ls_age >= OSPF_MAX_AGE {
+            if d.h.ls_age >= OSPF_MAX_AGE
+                || d.h.adv_router == self.router_id
+                || (d.h.options & P_BIT) == 0
+            {
                 continue;
             }
-            if d.h.adv_router == self.router_id {
-                continue;
-            }
-            if (d.h.options & P_BIT) == 0 {
-                continue;
-            }
-            // Body shape is the only remaining gate; FA may be zero
-            // (see `nssa_translate_one` for the FA=0 rationale).
-            let OspfLsp::NssaAsExternal(_) = d.lsp else {
+            let OspfLsp::NssaAsExternal(ref body) = d.lsp else {
                 continue;
             };
-            out.insert(d.h.ls_id);
+            let rank = (
+                u32::from(body.netmask).leading_ones(),
+                nssa_preference(body.ext_and_tos & E_BIT != 0, body.metric, d.h.adv_router),
+            );
+            nssa_keep_best(&mut best, d.h.ls_id, rank, d);
         }
-        out
+        best.into_iter()
+            .map(|(id, (_, lsa))| (id, lsa.clone()))
+            .collect()
     }
 
     /// Rebuild this area's translated Type-5 LSA set from the
@@ -5924,9 +5921,9 @@ impl Ospf<Ospfv2> {
         }
         let translating = self.is_nssa_translator_for(area_id);
         let desired = if translating {
-            self.nssa_translatable_ls_ids(area_id)
+            self.nssa_translations(area_id)
         } else {
-            BTreeSet::new()
+            BTreeMap::new()
         };
         let prev: BTreeSet<Ipv4Addr> = self
             .areas
@@ -5934,14 +5931,24 @@ impl Ospf<Ospfv2> {
             .map(|a| a.nssa_translated.clone())
             .unwrap_or_default();
 
+        if let Some(area) = self.areas.get_mut(area_id) {
+            area.nssa_translated = desired.keys().copied().collect();
+        }
+        // The NSSAs that have a prefix this one is done with. They are
+        // brought in line once, at the end, with nothing left to do here:
+        // not one inside the other for each prefix.
+        let mut others = BTreeSet::new();
+
         // Flush translations that should no longer exist.
-        for ls_id in prev.difference(&desired).copied().collect::<Vec<_>>() {
-            if let Some(area) = self.areas.get_mut(area_id) {
-                area.nssa_translated.remove(&ls_id);
-            }
+        for ls_id in prev.into_iter().filter(|id| !desired.contains_key(id)) {
             // One a `redistribute` row wants as well is that row's now.
             if let Some(prefix) = self.redist_originated_as(ls_id) {
                 self.as_external_settle(prefix);
+                continue;
+            }
+            // Or of another NSSA.
+            if let Some(other) = self.nssa_translating(ls_id) {
+                others.insert(other);
                 continue;
             }
             let flushed = self.lsdb_as.flush_lsa(
@@ -5956,41 +5963,21 @@ impl Ospf<Ospfv2> {
             }
         }
 
-        if !translating {
-            return;
-        }
-
-        // Translate / refresh all desired Type-7s. Snapshot the
-        // source LSAs first to release the area borrow before
-        // calling `nssa_translate_one` (which takes `&mut self`).
-        let sources: Vec<OspfLsa> = self
-            .areas
-            .get(area_id)
-            .map(|a| {
-                a.lsdb
-                    .iter_by_type(OspfLsType::NssaAsExternal)
-                    .filter(|(_, lsa)| desired.contains(&lsa.data.h.ls_id))
-                    .map(|(_, lsa)| lsa.data.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // RFC 3101 §3.2.3 says the ABR should prefer the lowest-
-        // metric Type-7 when several share an ls_id; the BTreeMap
-        // key in the LSDB already collapses by `(LS-Type, LS-ID,
-        // Adv-Router)`, so iteration here yields at most one
-        // source per ls_id — fine until cross-NSSA collision
-        // becomes a real shape worth handling (deferred).
         let suppress_fa = self
             .areas
             .get(area_id)
             .is_some_and(|a| a.area_type.nssa_suppress_fa);
-        for source in &sources {
-            if self.nssa_translate_one(source, suppress_fa)
-                && let Some(area) = self.areas.get_mut(area_id)
+        for (ls_id, type7) in &desired {
+            // The LSA of a `redistribute` row says what the row says, and
+            // of two NSSAs with the prefix the first has it.
+            if self.redist_originated_as(*ls_id).is_none()
+                && self.nssa_translating(*ls_id) == Some(area_id)
             {
-                area.nssa_translated.insert(source.h.ls_id);
+                self.nssa_translate_one(type7, suppress_fa);
             }
+        }
+        for other in others {
+            self.nssa_translate_resync(other);
         }
     }
 
@@ -12460,41 +12447,25 @@ impl Ospf<Ospfv3> {
 
     /// Translate a single v3 Type-7 NSSA-LSA into a Type-5
     /// AS-External-LSA, install in `lsdb_as`, and flood AS-wide.
-    /// RFC 3101 §3.2 (inherited by v3 via RFC 5340 §A.4.9). Same
-    /// gate semantics as v2's `nssa_translate_one`:
+    /// RFC 3101 §3.2 (inherited by v3 via RFC 5340 §A.4.9), as v2's
+    /// `nssa_translate_one`. `type7` is one [`Self::nssa_translations_v3`]
+    /// picked, for the Link State ID `link_state_id`.
     ///
-    /// - source body is `Ospfv3LsBody::Nssa(_)` (defensive)
-    /// - not MaxAge — flushed Type-7s shouldn't seed translations
-    /// - not self-originated
-    /// - P-bit set in the source's `prefix_options` per RFC 3101
-    ///   §2.4 (in v3 the P-bit lives in prefix_options, not in
-    ///   the LSA header as in v2)
-    /// - forwarding-address present — FA=None mirrors v2's
-    ///   FA=0.0.0.0 skip (defer FA-resolution symmetrically)
-    fn nssa_translate_one_v3(&mut self, type7: &ospf_packet::Ospfv3Lsa, suppress_fa: bool) -> bool {
-        use crate::ospf::lsdb::OSPF_MAX_AGE;
+    /// FA=None (forwarding address absent) is permitted: the translated
+    /// Type-5 also carries no FA, so receivers reach the prefix via the
+    /// path to this ABR, which itself installs the Type-7 route.
+    /// `nssa-suppress-fa` strips a present FA the same way.
+    fn nssa_translate_one_v3(
+        &mut self,
+        link_state_id: u32,
+        type7: &ospf_packet::Ospfv3Lsa,
+        suppress_fa: bool,
+    ) {
         use ospf_packet::{OSPFV3_AS_EXTERNAL_LSA_TYPE, Ospfv3LsBody, Ospfv3Lsa, Ospfv3LsaHeader};
 
         let Ospfv3LsBody::Nssa(ref body) = type7.body else {
-            return false;
+            return;
         };
-        if type7.h.ls_age >= OSPF_MAX_AGE {
-            return false;
-        }
-        if type7.h.advertising_router == self.router_id {
-            return false;
-        }
-        if !body.prefix_options.p() {
-            return false;
-        }
-        // FA=None (forwarding address absent) is permitted: the
-        // translated Type-5 also carries no FA, so receivers reach the
-        // prefix via the path to this ABR, which itself installs the
-        // Type-7 route. Mirrors the v2 `nssa_translate_one` FA=0
-        // handling. `nssa-suppress-fa` strips a present FA the same
-        // way.
-
-        let link_state_id = type7.h.link_state_id;
         // Build a Type-5 wrapping the same body — RFC 5340 §A.4.9
         // says NSSA-LSA and AS-External-LSA share the wire body.
         let mut translated_body = body.clone();
@@ -12528,33 +12499,38 @@ impl Ospf<Ospfv3> {
             );
         }
         new_lsa.update();
+        if self.keeps_own(None, &new_lsa) {
+            return;
+        }
 
         let flood_lsa = new_lsa.clone();
         self.lsdb_as
             .install_originated(new_lsa, &self.tx, None, &self.tracing);
         self.flood_lsa_through_as_v3(&flood_lsa, None);
-        true
     }
 
-    /// Compute the set of v3 Type-7 link_state_ids in `area_id`
-    /// that we SHOULD currently be translating. Mirror of v2's
-    /// `nssa_translatable_ls_ids`. Stored as `Ipv4Addr` for shape
-    /// parity with the existing `OspfArea::nssa_translated`
-    /// bookkeeping (a v3 link_state_id is just a u32 and round-
-    /// trips through `Ipv4Addr::from(u32)` losslessly).
-    fn nssa_translatable_link_state_ids_v3(&self, area_id: Ipv4Addr) -> BTreeSet<Ipv4Addr> {
+    /// v3's `nssa_translations`: the NSSA-LSAs of `area_id` to translate,
+    /// by the Link State ID of the AS-External-LSA each becomes. The P-bit
+    /// is in the prefix options here.
+    ///
+    /// That ID is this router's own for the prefix ([`nssa_v3_ls_id`]). The
+    /// one of the NSSA-LSA says nothing about the prefix, and is unique
+    /// only among the LSAs of the router that chose it (RFC 5340
+    /// §4.4.3.6): FRR counts 1, 2, 3, and with that ID the prefixes of two FRRs
+    /// in one NSSA took each other's AS-External-LSA.
+    fn nssa_translations_v3(
+        &self,
+        area_id: Ipv4Addr,
+    ) -> BTreeMap<Ipv4Addr, ospf_packet::Ospfv3Lsa> {
         use crate::ospf::lsdb::OSPF_MAX_AGE;
-        use ospf_packet::{OSPFV3_NSSA_LSA_TYPE, Ospfv3LsBody};
-        let mut out = BTreeSet::new();
+        use ospf_packet::{OSPFV3_AS_EXTERNAL_FLAG_E, OSPFV3_NSSA_LSA_TYPE, Ospfv3LsBody};
+        let mut best = BTreeMap::new();
         let Some(area) = self.areas.get(area_id) else {
-            return out;
+            return BTreeMap::new();
         };
         for (_, lsa) in area.lsdb.iter_by_raw_type(OSPFV3_NSSA_LSA_TYPE) {
             let d = &lsa.data;
-            if d.h.ls_age >= OSPF_MAX_AGE {
-                continue;
-            }
-            if d.h.advertising_router == self.router_id {
+            if d.h.ls_age >= OSPF_MAX_AGE || d.h.advertising_router == self.router_id {
                 continue;
             }
             let Ospfv3LsBody::Nssa(ref body) = d.body else {
@@ -12563,10 +12539,17 @@ impl Ospf<Ospfv3> {
             if !body.prefix_options.p() {
                 continue;
             }
-            // FA=None is translatable (see `nssa_translate_one_v3`).
-            out.insert(Ipv4Addr::from(d.h.link_state_id));
+            let Some(prefix) = ospfv3_prefix_to_ipv6net(body.prefix_length, &body.address_prefix)
+            else {
+                continue;
+            };
+            let type_2 = body.flags & OSPFV3_AS_EXTERNAL_FLAG_E != 0;
+            let rank = nssa_preference(type_2, body.metric, d.h.advertising_router);
+            nssa_keep_best(&mut best, Ipv4Addr::from(nssa_v3_ls_id(&prefix)), rank, d);
         }
-        out
+        best.into_iter()
+            .map(|(id, (_, lsa))| (id, lsa.clone()))
+            .collect()
     }
 
     /// Rebuild this NSSA area's translated Type-5 set from the
@@ -12578,13 +12561,13 @@ impl Ospf<Ospfv3> {
         if self.in_restart() {
             return;
         }
-        use ospf_packet::{OSPFV3_AS_EXTERNAL_LSA_TYPE, OSPFV3_NSSA_LSA_TYPE};
+        use ospf_packet::OSPFV3_AS_EXTERNAL_LSA_TYPE;
 
         let translating = self.is_nssa_translator_for(area_id);
         let desired = if translating {
-            self.nssa_translatable_link_state_ids_v3(area_id)
+            self.nssa_translations_v3(area_id)
         } else {
-            BTreeSet::new()
+            BTreeMap::new()
         };
         let prev: BTreeSet<Ipv4Addr> = self
             .areas
@@ -12592,14 +12575,24 @@ impl Ospf<Ospfv3> {
             .map(|a| a.nssa_translated.clone())
             .unwrap_or_default();
 
+        if let Some(area) = self.areas.get_mut(area_id) {
+            area.nssa_translated = desired.keys().copied().collect();
+        }
+        // The NSSAs that have a prefix this one is done with. They are
+        // brought in line once, at the end, with nothing left to do here:
+        // not one inside the other for each prefix.
+        let mut others = BTreeSet::new();
+
         // Flush translations that should no longer exist.
-        for ls_id in prev.difference(&desired).copied().collect::<Vec<_>>() {
-            if let Some(area) = self.areas.get_mut(area_id) {
-                area.nssa_translated.remove(&ls_id);
-            }
+        for ls_id in prev.into_iter().filter(|id| !desired.contains_key(id)) {
             // One a `redistribute` row wants as well is that row's now.
             if let Some(prefix) = self.redist_originated_as_v3(ls_id) {
                 self.as_external_settle_v3(prefix);
+                continue;
+            }
+            // Or of another NSSA.
+            if let Some(other) = self.nssa_translating(ls_id) {
+                others.insert(other);
                 continue;
             }
             let key: super::lsdb::OspfLsaKey = (
@@ -12613,35 +12606,21 @@ impl Ospf<Ospfv3> {
             }
         }
 
-        if !translating {
-            return;
-        }
-
-        // Snapshot source Type-7 LSAs before calling
-        // `nssa_translate_one_v3` (which takes &mut self).
-        let sources: Vec<ospf_packet::Ospfv3Lsa> = self
-            .areas
-            .get(area_id)
-            .map(|a| {
-                a.lsdb
-                    .iter_by_raw_type(OSPFV3_NSSA_LSA_TYPE)
-                    .filter(|(_, lsa)| desired.contains(&Ipv4Addr::from(lsa.data.h.link_state_id)))
-                    .map(|(_, lsa)| lsa.data.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let suppress_fa = self
             .areas
             .get(area_id)
             .is_some_and(|a| a.area_type.nssa_suppress_fa);
-        for source in &sources {
-            if self.nssa_translate_one_v3(source, suppress_fa)
-                && let Some(area) = self.areas.get_mut(area_id)
+        for (ls_id, type7) in &desired {
+            // The LSA of a `redistribute` row says what the row says, and
+            // of two NSSAs with the prefix the first has it.
+            if self.redist_originated_as_v3(*ls_id).is_none()
+                && self.nssa_translating(*ls_id) == Some(area_id)
             {
-                area.nssa_translated
-                    .insert(Ipv4Addr::from(source.h.link_state_id));
+                self.nssa_translate_one_v3(u32::from(*ls_id), type7, suppress_fa);
             }
+        }
+        for other in others {
+            self.nssa_translate_resync(other);
         }
     }
 
@@ -18298,6 +18277,31 @@ fn nssa_v3_ls_id(prefix: &ipnet::Ipv6Net) -> u32 {
     if h == 0 { 1 } else { h }
 }
 
+/// Where a Type-7 LSA stands among those of an NSSA for the same prefix,
+/// the least first: type 1 before type 2, then the lower metric, then the
+/// higher Router ID (RFC 3101 §2.5 (6)). The LSAs are compared, not the
+/// routes: the distance to their routers does not count.
+fn nssa_preference(
+    type_2: bool,
+    metric: u32,
+    adv_router: Ipv4Addr,
+) -> (bool, u32, std::cmp::Reverse<Ipv4Addr>) {
+    (type_2, metric, std::cmp::Reverse(adv_router))
+}
+
+/// Put `lsa` in `best` at `ls_id`, unless one of a lower `rank`, or an
+/// earlier one of the same, is there.
+fn nssa_keep_best<'a, R: Ord, L>(
+    best: &mut BTreeMap<Ipv4Addr, (R, &'a L)>,
+    ls_id: Ipv4Addr,
+    rank: R,
+    lsa: &'a L,
+) {
+    if best.get(&ls_id).is_none_or(|(held, _)| rank < *held) {
+        best.insert(ls_id, (rank, lsa));
+    }
+}
+
 /// Walk Inter-Area-Prefix-LSAs (0x2003) in `area_id`'s LSDB and
 /// install inter-area routes per RFC 2328 §16.2 (RFC 5340 §4.8.3):
 /// for each LSA whose advertising ABR is reachable via SPF, install
@@ -21105,7 +21109,8 @@ mod v3_lsa_aging_tests {
             .lsdb
             .install_lsa(type7, &tx, Some(nssa), &tracing);
         top.nssa_translate_resync(nssa);
-        let type5 = (OSPFV3_AS_EXTERNAL_LSA_TYPE, 1, rid(1));
+        let ls_id = nssa_v3_ls_id(&"2001:db8:99::/64".parse().unwrap());
+        let type5 = (OSPFV3_AS_EXTERNAL_LSA_TYPE, ls_id, rid(1));
         assert!(
             top.lsdb_as
                 .lookup_by_raw_key(type5)
@@ -31116,3 +31121,7 @@ mod virtual_link_tests {
 #[cfg(test)]
 #[path = "tests/router_lsa_flags.rs"]
 mod router_lsa_flags_tests;
+
+#[cfg(test)]
+#[path = "tests/nssa_translation.rs"]
+mod nssa_translation_tests;
