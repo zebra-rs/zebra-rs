@@ -11932,7 +11932,8 @@ pub struct EtreeLeafAd {
 
 /// RFC 7432 §8.3: the ESI label each peer PE advertised for `esi` in its
 /// live per-ES A-D route (the ESI Label EC), by advertising PE. Peers
-/// advertising label 0 (VXLAN / SRv6 local bias) are absent.
+/// advertising no label to impose — 0 (VXLAN / SRv6 local bias), or another
+/// reserved one such as an SRv6 PE's Implicit NULL — are absent.
 fn es_peer_esi_labels(local_rib: &LocalRib, esi: &[u8; 10]) -> BTreeMap<IpAddr, u32> {
     let mut out = BTreeMap::new();
     for table in local_rib.evpn.values() {
@@ -11947,8 +11948,7 @@ fn es_peer_esi_labels(local_rib: &LocalRib, esi: &[u8; 10]) -> BTreeMap<IpAddr, 
                     .ecom
                     .as_ref()
                     .and_then(|ec| ec.0.iter().find_map(|v| v.as_esi_label()))
-                    .map(|l| l.label)
-                    .filter(|l| *l != 0)
+                    .and_then(|l| l.valid_label())
             {
                 out.insert(nh, label);
             }
@@ -31616,6 +31616,10 @@ mod table_map_tests {
 #[cfg(test)]
 #[path = "tests/es_remote_review.rs"]
 mod es_remote_review_tests;
+
+#[cfg(test)]
+#[path = "tests/esi_label.rs"]
+mod esi_label_tests;
 
 #[cfg(test)]
 #[path = "tests/es_carve.rs"]
