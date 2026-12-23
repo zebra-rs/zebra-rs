@@ -40,6 +40,12 @@ pub struct RibEntry {
     /// decoder; meaningless on any other entry.
     #[serde(skip)]
     pub kernel_append: bool,
+    /// A kernel route that goes through a next-hop object (`ip route add
+    /// ... nhid`), which outlives other losses of an interface than one
+    /// with next hops of its own (`rib::link_loss`). Set by the FIB
+    /// decoder; meaningless on any other entry.
+    #[serde(skip)]
+    pub kernel_object: bool,
     pub distance: u8,
     pub metric: u32,
     pub nexthop: Nexthop,
@@ -68,6 +74,7 @@ impl RibEntry {
             valid: false,
             stale: false,
             kernel_append: false,
+            kernel_object: false,
             distance: 0,
             metric: 0,
             nexthop: Nexthop::default(),

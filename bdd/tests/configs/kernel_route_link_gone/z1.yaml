@@ -1,0 +1,28 @@
+# z1 redistributes its kernel routes. Its own route to 10.245.3.0/24 is the one
+# to use when the kernel's is gone.
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.245.3.0/24
+        nexthop:
+        - address: 10.1.2.2
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        kernel: {}

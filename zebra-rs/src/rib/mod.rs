@@ -16,6 +16,8 @@ pub use inst::{EsNhgMember, Message, Rib, XconnectRemote, serve};
 pub mod link;
 pub use link::{Link, LinkType};
 
+pub mod link_loss;
+
 pub mod link_ext;
 pub use link_ext::LinkFlagsExt;
 

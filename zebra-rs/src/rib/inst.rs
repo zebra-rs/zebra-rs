@@ -1368,8 +1368,12 @@ pub struct Rib {
     /// netlink dump/monitor (previously these routes were dropped);
     /// consulted for `RedistTableAdd` replay and kept fresh so
     /// deltas notify `redist_table_watch` subscribers.
-    pub table_routes_v4: BTreeMap<u32, BTreeMap<Ipv4Net, super::RouteEntryV4>>,
+    pub table_routes_v4: BTreeMap<u32, BTreeMap<Ipv4Net, super::link_loss::TableRouteV4>>,
     pub links: BTreeMap<u32, Link>,
+    /// The interfaces that had an IPv4 address and have none left. The
+    /// kernel forwards nothing by a next hop there until one is added
+    /// (`rib::link_loss`). One that never had an address is not here.
+    pub ipv4_unaddressed: BTreeSet<u32>,
     pub bridges: BTreeMap<String, Bridge>,
     /// Desired state for config-created 802.1Q VLAN sub-interfaces,
     /// keyed by device name. Populated by `Message::VlanAdd`, removed
@@ -1745,6 +1749,7 @@ impl Rib {
             redist_table_watch: BTreeMap::new(),
             table_routes_v4: BTreeMap::new(),
             links: BTreeMap::new(),
+            ipv4_unaddressed: BTreeSet::new(),
             bridges: BTreeMap::new(),
             vlans: BTreeMap::new(),
             vxlan: BTreeMap::new(),
@@ -4091,7 +4096,7 @@ impl Rib {
         );
     }
 
-    async fn process_msg(&mut self, msg: Message, table_id: u32) {
+    pub(super) async fn process_msg(&mut self, msg: Message, table_id: u32) {
         match msg {
             Message::AddrDynAdd {
                 ifindex,
@@ -5365,12 +5370,14 @@ impl Rib {
             tag: 0,
             ifindex: entry.ifindex,
         };
-        let slot = self
-            .table_routes_v4
-            .entry(table_id)
-            .or_default()
-            .insert(prefix, e.clone());
-        if slot.as_ref() == Some(&e) {
+        let slot = self.table_routes_v4.entry(table_id).or_default().insert(
+            prefix,
+            super::link_loss::TableRouteV4 {
+                route: e.clone(),
+                links: super::link_loss::KernelLinks::of(entry).unwrap_or_default(),
+            },
+        );
+        if slot.is_some_and(|held| held.route == e) {
             return;
         }
         if let Some(protos) = self.redist_table_watch.get(&table_id) {
@@ -5387,11 +5394,11 @@ impl Rib {
     }
 
     /// Remove one kernel-table route and stream the withdrawal.
-    fn table_route_remove(&mut self, table_id: u32, prefix: Ipv4Net) {
+    pub(super) fn table_route_remove(&mut self, table_id: u32, prefix: Ipv4Net) {
         let Some(routes) = self.table_routes_v4.get_mut(&table_id) else {
             return;
         };
-        let Some(e) = routes.remove(&prefix) else {
+        let Some(e) = routes.remove(&prefix).map(|held| held.route) else {
             return;
         };
         if routes.is_empty() {
@@ -5431,7 +5438,7 @@ impl Rib {
         let entries: Vec<super::RouteEntryV4> = self
             .table_routes_v4
             .get(&table_id)
-            .map(|m| m.values().cloned().collect())
+            .map(|m| m.values().map(|held| held.route.clone()).collect())
             .unwrap_or_default();
         for chunk in entries.chunks(super::types::REDIST_BATCH_MAX.max(1)) {
             let _ = tx.send(RibRx::TableRouteAdd {
@@ -5460,7 +5467,7 @@ impl Rib {
         let entries: Vec<super::RouteEntryV4> = self
             .table_routes_v4
             .get(&table_id)
-            .map(|m| m.values().cloned().collect())
+            .map(|m| m.values().map(|held| held.route.clone()).collect())
             .unwrap_or_default();
         if let Some(sub) = self.client_registry.subscriber_for_proto(&proto) {
             for chunk in entries.chunks(super::types::REDIST_BATCH_MAX.max(1)) {
@@ -5664,6 +5671,9 @@ impl Rib {
             FibMessage::DelAddr(addr) => {
                 // Gone for good: nothing of its withdrawal is under way.
                 self.addr_withdrawing.remove(&(addr.link_index, addr.addr));
+                // Routes go with the last IPv4 address, and do not come
+                // back with it when it is put back.
+                self.ipv4_addr_lost(addr.link_index, &addr.addr).await;
                 // If the deleted address is still in config, push it
                 // back to the kernel rather than tearing down state.
                 // Recovery may be suppressed by hold-down; in either

@@ -52,6 +52,13 @@ A route with a device and no gateway, such as a container network's `ip
 route add 10.244.0.12 dev lxc0`, is one of them. `redistribute connected`
 takes only the subnets of the router's own interfaces.
 
+A route goes with its interface. When the interface is set down or deleted,
+or loses its last IPv4 address, Linux drops the routes through it, and they
+are withdrawn. They are announced again once the program that added them adds
+them again. When only the carrier is gone Linux keeps the routes, and they
+stay announced. A multipath route stays while one of its interfaces is up,
+but goes when any of them is deleted.
+
 Some routes in the kernel are not kernel routes in this sense:
 
 - **zebra-rs's own routes.** It recognizes them, also those it left behind

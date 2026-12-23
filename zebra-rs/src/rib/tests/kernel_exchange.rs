@@ -2661,3 +2661,248 @@ async fn recorded_dhcp_and_ra_leftovers_are_swept_unless_reclaimed() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The prefixes of 10.245.0.0/16 in `ip route show table all`, with their
+/// table, and those the RIB holds.
+fn kernel_and_rib(rib: &Rib, vrf: u32) -> (Vec<String>, Vec<String>) {
+    let ours = |p: &str| p.starts_with("10.245.");
+    let mut kernel: Vec<String> = ip(&["-4", "-o", "route", "show", "table", "all"])
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace().skip_while(|w| !ours(w));
+            let prefix = words.next()?;
+            let words: Vec<&str> = words.collect();
+            let table = words
+                .windows(2)
+                .find(|w| w[0] == "table")
+                .map_or("main", |w| w[1]);
+            let table = table.parse().unwrap_or(RT_TABLE_MAIN);
+            Some(format!("{table} {prefix}"))
+        })
+        .collect();
+    let mut held: Vec<String> = Vec::new();
+    for (table_id, table) in [
+        (RT_TABLE_MAIN, &rib.table),
+        (vrf, &rib.vrf_tables[&vrf].table),
+    ] {
+        held.extend(
+            table
+                .iter()
+                .filter(|(_, entries)| !entries.is_empty())
+                .map(|(prefix, _)| format!("{table_id} {prefix}")),
+        );
+    }
+    for (table_id, routes) in &rib.table_routes_v4 {
+        held.extend(routes.keys().map(|prefix| format!("{table_id} {prefix}")));
+    }
+    held.retain(|h| ours(h.split(' ').nth(1).unwrap()));
+    kernel.sort();
+    kernel.dedup();
+    held.sort();
+    (kernel, held)
+}
+
+/// The kernel drops IPv4 routes with an interface and does not report
+/// them. After everything that can happen to one, the RIB holds the routes
+/// the kernel lists, no more and no less.
+#[tokio::test]
+#[ignore = "requires root in an isolated network namespace"]
+async fn the_rib_follows_the_kernel_as_links_go() {
+    require_netns();
+    const VRF: u32 = 245;
+    ip(&["link", "add", "lossvrf", "type", "vrf", "table", "245"]);
+    ip(&["link", "set", "lossvrf", "up"]);
+    let promote = |on: &str| {
+        std::fs::write("/proc/sys/net/ipv4/conf/all/promote_secondaries", on).unwrap();
+    };
+    let sh = |line: &str| {
+        ip(&line.split_whitespace().collect::<Vec<_>>());
+    };
+    let build = || {
+        for line in [
+            "link add lossa type veth peer name lossap",
+            "link add lossb type veth peer name lossbp",
+            "link set lossa up",
+            "link set lossap up",
+            "link set lossb up",
+            "link set lossbp up",
+            "addr add 192.0.2.1/24 dev lossa",
+            "addr add 192.0.2.5/24 dev lossa",
+            "addr add 198.51.100.1/24 dev lossb",
+            "nexthop add id 11 via 192.0.2.2 dev lossa",
+            "nexthop add id 12 via 198.51.100.2 dev lossb",
+            "nexthop add id 13 group 11/12",
+            "nexthop add id 14 dev lossa",
+            "route add 10.245.1.0/24 via 192.0.2.2",
+            "route add 10.245.2.0/24 dev lossa",
+            "route add 10.245.3.0/24 via 192.0.2.2 proto dhcp",
+            "route add 10.245.4.0/24 dev lossa proto kernel scope link",
+            "route add 10.245.5.0/24 nexthop via 192.0.2.2 nexthop via 198.51.100.2",
+            "route add 10.245.6.0/24 nexthop via 192.0.2.2 nexthop dev lossb",
+            "route add 10.245.7.0/24 nhid 11",
+            "route add 10.245.8.0/24 nhid 13",
+            "route add 10.245.9.0/24 nhid 14",
+            "route add 10.245.10.0/24 via 198.51.100.2",
+            "route add blackhole 10.245.11.0/24",
+            "route add 10.245.12.0/24 via 192.0.2.2 metric 10",
+            "route append 10.245.12.0/24 via 198.51.100.2 metric 10",
+            "route add 10.245.13.0/24 via 192.0.2.2 table 77",
+            "route add 10.245.14.0/24 via 192.0.2.2 table 245",
+            "route add 10.245.15.0/24 table 77 nexthop via 192.0.2.2 nexthop via 198.51.100.2",
+        ] {
+            sh(line);
+        }
+    };
+    // Whatever is left of one round, by a command that may find nothing.
+    let clear = || {
+        for line in [
+            "link del lossa",
+            "link del lossb",
+            "nexthop flush",
+            "route flush table 77",
+            "route flush table 245",
+            "route del blackhole 10.245.11.0/24",
+        ] {
+            let _ = std::process::Command::new("ip")
+                .args(line.split_whitespace())
+                .output();
+        }
+    };
+    let rounds: &[(&str, &[&str])] = &[
+        ("0", &["link set lossa down", "link set lossb down"]),
+        ("0", &["link set lossap down", "link set lossa down"]),
+        ("0", &["link set lossap down", "link set lossbp down"]),
+        ("0", &["link del lossa", "link del lossb"]),
+        (
+            "0",
+            &["addr del 192.0.2.1/24 dev lossa", "link set lossb down"],
+        ),
+        (
+            "1",
+            &[
+                "addr del 192.0.2.1/24 dev lossa",
+                "addr del 192.0.2.5/24 dev lossa",
+                "addr del 198.51.100.1/24 dev lossb",
+            ],
+        ),
+        (
+            "0",
+            &[
+                "addr del 192.0.2.5/24 dev lossa",
+                "addr del 192.0.2.1/24 dev lossa",
+                "addr add 192.0.2.1/24 dev lossa",
+                "route add 10.245.1.0/24 via 192.0.2.2",
+                "link set lossb down",
+                "link set lossa down",
+            ],
+        ),
+        (
+            "0",
+            &[
+                "link set lossa master lossvrf",
+                "route add 10.245.21.0/24 via 192.0.2.2 table 245",
+                "link set lossa nomaster",
+                "route add 10.245.1.0/24 via 192.0.2.2",
+            ],
+        ),
+    ];
+    for dumped in [false, true] {
+        for (secondaries, steps) in rounds {
+            promote(secondaries);
+            if dumped {
+                build();
+            }
+            let mut rib = Rib::new(false).unwrap();
+            crate::fib::fib_dump(&mut rib).await.unwrap();
+            if !dumped {
+                build();
+            }
+            rib.vrf_tables.entry(VRF).or_default();
+            pump(&mut rib).await;
+            drain(&mut rib).await;
+            let (kernel, held) = kernel_and_rib(&rib, VRF);
+            assert!(kernel.len() >= 15, "{kernel:?}");
+            assert_eq!(held, kernel, "before {steps:?}, dumped {dumped}");
+            for step in *steps {
+                sh(step);
+                pump(&mut rib).await;
+                let (kernel, held) = kernel_and_rib(&rib, VRF);
+                assert_eq!(held, kernel, "{step} of {steps:?}, dumped {dumped}");
+                drain(&mut rib).await;
+                let (kernel, held) = kernel_and_rib(&rib, VRF);
+                assert_eq!(held, kernel, "{step} of {steps:?}, drained");
+            }
+            clear();
+        }
+    }
+    ip(&["link", "del", "lossvrf"]);
+}
+
+/// The kernel takes the last address of an interface and its routes; the
+/// configuration puts the address back, but nobody the routes. That we did
+/// so is not reported to us, and the address counts as held all the same:
+/// a second time is as the first, and an address beside it is not the last.
+#[tokio::test]
+#[ignore = "requires root in an isolated network namespace"]
+async fn routes_do_not_come_back_with_a_configured_address() {
+    require_netns();
+    let sh = |line: &str| {
+        ip(&line.split_whitespace().collect::<Vec<_>>());
+    };
+    sh("link add losscfg type dummy");
+    sh("link set losscfg up");
+    let mut rib = Rib::new(false).unwrap();
+    crate::fib::fib_dump(&mut rib).await.unwrap();
+    pump(&mut rib).await;
+    let ifindex = rib
+        .links
+        .values()
+        .find(|l| l.name == "losscfg")
+        .unwrap()
+        .index;
+    let configured: Ipv4Net = "192.0.2.1/24".parse().unwrap();
+    rib.fib_handle
+        .addr_add_ipv4(ifindex, &configured)
+        .await
+        .unwrap();
+    let addr = |addr: Ipv4Net| crate::fib::message::FibAddr {
+        addr: IpNet::V4(addr),
+        link_index: ifindex,
+        ..Default::default()
+    };
+    rib.addr_add(addr(configured), true);
+    rib.vrf_tables.entry(245).or_default();
+    let same = |rib: &Rib, count: usize| {
+        let (kernel, held) = kernel_and_rib(rib, 245);
+        assert_eq!(held, kernel);
+        assert_eq!(held.len(), count, "{held:?}");
+    };
+    for _ in 0..2 {
+        sh("route add 10.245.1.0/24 via 192.0.2.2");
+        pump(&mut rib).await;
+        same(&rib, 1);
+        sh("addr del 192.0.2.1/24 dev losscfg");
+        pump(&mut rib).await;
+        drain(&mut rib).await;
+        assert!(ip(&["addr", "show", "losscfg"]).contains("192.0.2.1/24"));
+        assert!(rib.links[&ifindex].addr4[0].fib);
+        same(&rib, 0);
+    }
+    // One of two goes, and the routes stay.
+    sh("addr add 198.51.100.1/24 dev losscfg");
+    sh("route add 10.245.1.0/24 via 192.0.2.2");
+    pump(&mut rib).await;
+    sh("addr del 198.51.100.1/24 dev losscfg");
+    pump(&mut rib).await;
+    same(&rib, 1);
+    // zebra-rs deletes the primary address, which takes along the secondary
+    // one: the kernel has none for a moment, and no route after it.
+    sh("addr add 192.0.2.5/24 dev losscfg");
+    pump(&mut rib).await;
+    std::fs::write("/proc/sys/net/ipv4/conf/all/promote_secondaries", "0").unwrap();
+    rib.addr4_remove(ifindex, configured).await;
+    pump(&mut rib).await;
+    drain(&mut rib).await;
+    same(&rib, 0);
+    sh("link del losscfg");
+}

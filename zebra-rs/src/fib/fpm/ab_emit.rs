@@ -65,6 +65,7 @@ fn multi(nexthops: Vec<NexthopUni>) -> Nexthop {
         metric: 0,
         nexthops,
         gid: 0,
+        bare_links: Vec::new(),
     })
 }
 

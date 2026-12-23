@@ -1096,6 +1096,7 @@ impl Rib {
         // brand-new link, whose notification is handled in the `else`
         // branch via `api_link_add`.
         let link_existed = self.links.contains_key(&ifindex);
+        let prev_flags = self.links.get(&ifindex).map(|l| l.flags);
         let prev_master: Option<u32> = self.links.get(&ifindex).and_then(|l| l.master);
         let now_master: Option<u32> = fib_link.master;
 
@@ -1128,6 +1129,7 @@ impl Rib {
                     ifindex: link.index,
                 });
             }
+            link.flags = fib_link.flags;
             // Master / VNI can change on an existing link too — most
             // commonly when a VXLAN device is enslaved or re-enslaved
             // via `ip link set ... master <br>` after creation. Track
@@ -1218,6 +1220,13 @@ impl Rib {
             // A link that appears already up sends no LinkUp: when it is
             // `segment-routing sid-interface`, the SIDs move to it here.
             self.sid_device_link_event(&link.name).await;
+        }
+
+        // The kernel dropped the IPv4 routes through a link that was set
+        // down, and does not report them. Moving it into a VRF or out of
+        // one does this too.
+        if let Some(before) = prev_flags {
+            self.ipv4_link_flags_changed(ifindex, before).await;
         }
 
         // Fan out an MTU change on an already-known link to protocol
@@ -1577,6 +1586,7 @@ impl Rib {
         self.api_link_del(oslink.index);
         let master = self.links.get(&oslink.index).and_then(|l| l.master);
         let removed = self.links.remove(&oslink.index);
+        self.ipv4_link_deleted(oslink.index).await;
         // `segment-routing sid-interface` went away: the kernel dropped
         // the SID routes that were on it, and they go to sr0.
         if let Some(link) = removed {
@@ -1714,6 +1724,9 @@ impl Rib {
         {
             println!("FIB: cannot add 0.0.0.0 as interface address");
             return;
+        }
+        if osaddr.addr.addr().is_ipv4() {
+            self.ipv4_unaddressed.remove(&osaddr.link_index);
         }
 
         let mut addr = LinkAddr::from(osaddr);
@@ -1954,6 +1967,7 @@ impl Rib {
             secondary: false,
             ..Default::default()
         };
+        self.ipv4_addr_lost(ifindex, &addr.addr).await;
         self.addr_del(addr);
 
         if !was_primary {
