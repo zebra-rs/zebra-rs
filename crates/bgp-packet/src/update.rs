@@ -56,10 +56,11 @@ fn evpn_mpls(attr: &BgpAttr) -> bool {
 impl BgpAttr {
     fn evpn_wire_attrs(&self, mpls: bool) -> Cow<'_, Self> {
         let mut wire = Cow::Borrowed(self);
-        if mpls && self.pmsi_tunnel.is_some() {
-            if let Some(p) = mpls_pmsi(wire.to_mut()) {
-                p.vni <<= 4;
-            }
+        if mpls
+            && self.pmsi_tunnel.is_some()
+            && let Some(p) = mpls_pmsi(wire.to_mut())
+        {
+            p.vni <<= 4;
         }
         wire
     }
