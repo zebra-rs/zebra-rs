@@ -30,9 +30,10 @@ pub enum PolicyType {
     /// the subscriber needs the definitive answer to resync its FIB
     /// installs exactly once.
     TableMap,
-    /// A BGP `afi-safi <af> redistribute <source> policy` binding
-    /// (zebra-bgp-redistribute.yang). Rides the policy-list registry like
-    /// [`Self::TableMap`]; `ident` encodes the family and the source.
+    /// An `afi-safi <af> redistribute <source> policy` binding of BGP
+    /// (zebra-bgp-redistribute.yang) or IS-IS. Rides the policy-list
+    /// registry like [`Self::TableMap`]; `ident` encodes the family and
+    /// the source.
     /// `Register` always answers, as for the others: an unresolved name
     /// is deny-all, and the subscriber re-runs its redistributed routes
     /// on the answer.

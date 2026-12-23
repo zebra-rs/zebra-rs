@@ -80,4 +80,7 @@ translator roles are BDD-validated for v3
 One v3-specific note on Link-State IDs: OSPFv3 NSSA/AS-External
 LSAs do not encode the prefix in the LS-ID the way v2 does; zebra-rs
 derives the v3 LS-ID from a hash of the full prefix so that
-different prefixes sharing high-order bits cannot collide.
+different prefixes sharing high-order bits cannot collide. The
+translator does the same: a translated AS-External-LSA gets the
+LS-ID zebra-rs derives from the prefix, not the one of the NSSA-LSA,
+which is unique only among the LSAs of the router that chose it.

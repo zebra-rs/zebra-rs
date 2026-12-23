@@ -1,0 +1,31 @@
+# ASBR: redistributes static routes at metric 20 and kernel routes at
+# metric 30, so that the metric says whose LSA a prefix has.
+interface:
+- if-name: lo
+  ipv6:
+    address: 2001:db8::2/128
+- if-name: etha
+  ipv6:
+    address: 2001:db8:12::2/64
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: 2001:db8:99::/64
+        nexthop:
+        - address: 2001:db8:12::1
+  ospfv3:
+    router-id: 10.0.0.2
+    redistribute:
+      static:
+        metric: 20
+      kernel:
+        metric: 30
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: lo
+        enabled: true
+      - if-name: etha
+        enabled: true
+        network-type: point-to-point

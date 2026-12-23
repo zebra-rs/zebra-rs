@@ -1822,6 +1822,24 @@ pub fn config_vrf_afi_ipv6_redistribute_kernel(
     vrf_redist_set(bgp, name, RedistAfi::Ipv6, BgpRedistSource::Kernel, op)
 }
 
+pub fn config_vrf_afi_ipv4_redistribute_dhcp(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    let name = args.string()?;
+    vrf_redist_set(bgp, name, RedistAfi::Ipv4, BgpRedistSource::Dhcp, op)
+}
+
+pub fn config_vrf_afi_ipv6_redistribute_dhcp(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    let name = args.string()?;
+    vrf_redist_set(bgp, name, RedistAfi::Ipv6, BgpRedistSource::Dhcp, op)
+}
+
 pub fn config_vrf_afi_ipv4_redistribute_connected(
     bgp: &mut Bgp,
     mut args: Args,

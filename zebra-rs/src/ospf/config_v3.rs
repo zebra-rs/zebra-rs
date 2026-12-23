@@ -151,6 +151,15 @@ impl Ospf<Ospfv3> {
                 "/redistribute/kernel/metric-type",
                 config_ospfv3_redist_kernel_metric_type,
             ),
+            ("/redistribute/dhcp", config_ospfv3_redist_dhcp),
+            (
+                "/redistribute/dhcp/metric",
+                config_ospfv3_redist_dhcp_metric,
+            ),
+            (
+                "/redistribute/dhcp/metric-type",
+                config_ospfv3_redist_dhcp_metric_type,
+            ),
             ("/redistribute/isis", config_ospfv3_redist_isis),
             (
                 "/redistribute/isis/metric",
@@ -177,6 +186,10 @@ impl Ospf<Ospfv3> {
             (
                 "/redistribute/kernel/route-map",
                 config_ospfv3_redist_kernel_route_map,
+            ),
+            (
+                "/redistribute/dhcp/route-map",
+                config_ospfv3_redist_dhcp_route_map,
             ),
             (
                 "/redistribute/isis/route-map",
@@ -602,6 +615,8 @@ fn config_ospfv3_area_type(ospf: &mut Ospf<Ospfv3>, mut args: Args, op: ConfigOp
     // we are an ABR with translator-role = Always or are the
     // Candidate-elected winner).
     ospf.nssa_translate_resync(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 
@@ -645,6 +660,8 @@ fn config_ospfv3_area_nssa_default_originate(
     // the current area type + knob value and picks the right
     // action.
     ospf.nssa_default_lsa_originate(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 
@@ -843,6 +860,13 @@ ospfv3_redist_handlers!(
     config_ospfv3_redist_kernel_metric_type,
     config_ospfv3_redist_kernel_route_map,
     crate::rib::RibType::Kernel
+);
+ospfv3_redist_handlers!(
+    config_ospfv3_redist_dhcp,
+    config_ospfv3_redist_dhcp_metric,
+    config_ospfv3_redist_dhcp_metric_type,
+    config_ospfv3_redist_dhcp_route_map,
+    crate::rib::RibType::Dhcp
 );
 ospfv3_redist_handlers!(
     config_ospfv3_redist_isis,
@@ -1332,6 +1356,8 @@ fn config_ospfv3_area_redist_connected(
         first_time && op.is_set(),
     );
     ospf.nssa_redist_connected_resync_v3(area_id);
+    // The E-bit depends on it (`nssa_sets_e_bit`).
+    ospf.router_lsa_originate();
     Some(())
 }
 

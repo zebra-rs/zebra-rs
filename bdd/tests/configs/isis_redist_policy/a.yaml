@@ -1,0 +1,20 @@
+# a shows what b redistributes.
+interface:
+- if-name: eth0
+  ipv4:
+    address: 10.0.12.1/30
+  ipv6:
+    address: 2001:db8:12::1/64
+router:
+  isis:
+    net: 49.0001.0000.0000.0001.00
+    is-type: level-2-only
+    hostname: a
+    interface:
+    - if-name: eth0
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true

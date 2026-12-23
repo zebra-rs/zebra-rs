@@ -1,10 +1,10 @@
 # `redistribute kernel` in the default BGP instance, and `redistribute dhcp`
 
-**Status: PR 1 of §7 is built; the rest is design. Decided on 2026-12-22: DHCP routes are
-not kernel routes and get a source of their own (D1), no protocol
-redistributes `proto bgp` kernel routes (D5), scope-link routes are typed
-by protocol number (D6), and IS-IS is in scope (§5.4). D2, D3 and D4 are
-proposals.**
+**Status: PRs 1 to 5 of §7 are built; the rest is design. Decided on
+2026-12-22: DHCP routes are not kernel routes and get a source of their
+own (D1), no protocol redistributes `proto bgp` kernel routes (D5),
+scope-link routes are typed by protocol number (D6), and IS-IS is in scope
+(§5.4). D2, D3 and D4 were proposals, and are built as proposed.**
 
 Issue [#2919](https://github.com/zebra-rs/zebra-rs/issues/2919) asks for
 `redistribute kernel` under `router bgp afi-safi ipv4|ipv6`, which exists
@@ -87,7 +87,7 @@ redistribute code are the same in 26.12.4):
 | BGP, VRF | yes | no | no leaf |
 | OSPFv2, OSPFv3, default instance | yes | no | applied |
 | OSPFv2, OSPFv3, VRF | no | no | no leaf |
-| IS-IS | no | no | **stored, never read** (§5.4) |
+| IS-IS | no | no | stored, never read until PR 5 (§5.4) |
 
 ### 2.3 What FRR does
 
@@ -256,6 +256,7 @@ prefix-set:
 - name: DEFAULT-V6
   prefixes:
   - prefix: ::/0
+    le: 0
 policy:
 - name: DHCP-OUT
   entry:
@@ -273,6 +274,10 @@ router:
         dhcp:
           policy: DHCP-OUT
 ```
+
+`le: 0` limits the entry to the default route itself: a prefix-set entry
+without `le`, `eq` or `ge` matches every longer prefix too, which for
+`::/0` is every route.
 
 The delegated prefix is in the RIB as the client's unreachable route, so
 the whole prefix is announced once, however many LANs are numbered from it.
@@ -308,7 +313,7 @@ decoder drops `proto bgp` there.
   `Dhcp => 6`.** The fallback is 0, which is the identity of a `network`
   statement: a type left out there would overwrite the `network` row for
   the same prefix without any error. The ids below 16 are reserved for
-  this, so 6 is free; the comment on `IMPORT_ID_BASE` says 1..=5.
+  this, so 6 was free.
 - Handlers for `kernel` and `dhcp`: presence, `policy`, `metric`, each a
   one-line wrapper like those of `static`. For the VRF, `dhcp` in both
   families.
@@ -316,9 +321,9 @@ decoder drops `proto bgp` there.
 The rest is generic over the source: the shared subscription per AFI,
 the policy watch, the replay at commit end, and RIB sharding.
 
-### 5.3 OSPF: fix the handover first
+### 5.3 OSPF: fix the handover first (built)
 
-OSPFv2 loses the AS-External LSA of a prefix that moves between two
+OSPFv2 lost the AS-External LSA of a prefix that moves between two
 redistributed sources in one direction. Seen on the build of §2.1 with
 `redistribute kernel` and `static`:
 
@@ -331,20 +336,36 @@ redistributed sources in one direction. Seen on the build of §2.1 with
 4. The prefix is selected and redistributed, but has no LSA. It came back
    only when the kernel route was removed.
 
-OSPFv3's `as_external_redist_sync_v3` has the same structure, from
-reading; it was not run.
+OSPFv3's `as_external_redist_sync_v3` had the same structure and lost its
+LSA the same way.
 
 `redistribute dhcp` would hit this in an ordinary case: a leased default
 (210) that a static default (1) takes over gives *Add (Static)*, *Del
-(Dhcp)*. So the fix comes first: flush a prefix only when no other
-configured source wants it. One fix for both versions, with tests for
-both.
+(Dhcp)*. So the fix came first, the same in both versions:
+
+- `as_external_wanted` decides what the one LSA for a prefix says, over
+  everything that can want it: `default-information originate`, then
+  `redistribute table`, then the sources. That is the order in which the
+  last writer won before.
+- A row that takes a prefix up or is done with it calls
+  `as_external_settle`, which originates what that function says, or gives
+  the LSA to the NSSA translation that has it, or flushes it.
+- An NSSA translation that ends leaves an LSA a row wants as well.
+- An LSA of `redistribute table` that a neighbor sends back counts as this
+  router's own; it was flushed.
 
 After it, `dhcp` is one `ospf_redist_handlers!` (and
 `ospfv3_redist_handlers!`) block, the YANG container, and `Dhcp => 6` in
 `redist_rtype_ident`, whose fallback is a shared 0 as well.
 
-### 5.4 IS-IS: apply the policy first
+**Two ASBRs with a leased default each** (seen on a live pair): a lease has
+distance 210, OSPF 110, so each router prefers the default the other
+announces. The two pointed at each other for 3 seconds, then one withdrew
+its own and used the other's uplink. With `default-route-distance` 100 on
+both, each kept its own. This is what the distances say, for any source
+above 110, and not special to `dhcp`; the book describes it.
+
+### 5.4 IS-IS: apply the policy first (built)
 
 `redistribute <source> policy <name>` in IS-IS stores the name and
 nothing reads it, so it filters nothing. With `dhcp` that would mean a
@@ -354,6 +375,33 @@ that does not resolve denies everything.
 
 This changes existing configurations that name a policy, so it needs an
 upgrade note.
+
+As built:
+
+- The binding is BGP's: `PolicyType::Redistribute`, with one watch per
+  family and source, and the definition kept in the row. The policy runs
+  when the LSP is built (`collect_redist_entries`).
+- The evaluation is OSPF's, moved to `policy/redist.rs` for both. It did
+  not look at `match tag`, so an entry with one took every prefix. Such an
+  entry is passed over now, in OSPF too.
+- A commit deletes a container before its leaves, and each leaf brought
+  the row of the source back. Configured again, the source was not asked
+  for, and its routes were missing until a restart.
+
+### 5.5 IS-IS: `redistribute dhcp` (built)
+
+- A source like the other four, with their leaves, in the default
+  instance and in the one of a VRF.
+- No handover work was needed. IS-IS keeps the routes by source and
+  prefix, and builds the LSP from all of them, so the late Del of the old
+  source removes nothing of the new one.
+- Two routers that each redistribute a leased default (distance 210) take
+  each other's (115) and withdraw their own. In a lab they did so in step
+  when they came up together: 14 to 16 changes in 47 s, paced by the LSP
+  generation interval, then stable. OSPF took about 3 s. With the second
+  one configured 12 s later, or `default-route-distance 100` on both, there
+  was no change at all. The book describes it. It is the same for any
+  source with a distance above 115.
 
 ---
 
@@ -381,6 +429,7 @@ upgrade note.
 | `bgp_redistribute_kernel` | `proto boot` and `proto static` routes, IPv4 and IPv6, reach the neighbor and go when deleted; `policy` and `metric` apply; a `proto bgp` route, a `proto dhcp` route and a zebra-rs static do not go out |
 | `bgp_redistribute_kernel_restart` | after a kill and restart without `--claim-main-bgp`, the BGP route the first run left in the kernel is not originated |
 | `ospfv2_redistribute_kernel`, `ospfv3_redistribute_kernel` | a `proto boot` route has an LSA, a `proto bgp` route has none |
+| `ospfv2_redistribute_source_change`, `ospfv3_redistribute_source_change` | a prefix that moves from static to kernel and back is announced with the metric of the source that has it |
 | `kernel_route_scope_link` | an IPv4 `dev X` route is `K`, and `D` with `proto dhcp`; `redistribute kernel` announces the first; the interface's own prefix stays `C` |
 | `bgp_redistribute_dhcp` | a learned `proto dhcp` route and a real lease (dnsmasq, as in `dhcp_client`) both go out; a release withdraws; `redistribute kernel` alone announces neither |
 | `bgp_vrf_redistribute_dhcp` | a lease in a VRF is exported to VPNv4 |
@@ -397,11 +446,11 @@ same burst to arrive, so that it cannot pass on an empty table.
 | PR | Content | Depends on |
 |---|---|---|
 | 1 (built) | The RIB redistributes no `proto bgp` kernel route (D5), which changes OSPF. `redistribute kernel` in the default BGP instance. A book chapter on BGP redistribution. Closes the main request of #2919 | – |
-| 2 | The `dhcp` source in the RIB (D2, D3), and in BGP: default instance and VRF. Answers the DHCP question of #2919 | 1 |
-| 3 | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
-| 4 | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
-| 5 | IS-IS applies the redistribute `policy` (§5.4) | – |
-| 6 | `redistribute dhcp` in IS-IS | 2, 5 |
+| 2 (built) | The `dhcp` source in the RIB (D2, D3), and in BGP: default instance and VRF. Answers the DHCP question of #2919 | 1 |
+| 3 (built) | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
+| 4 (built) | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
+| 5 (built) | IS-IS applies the redistribute `policy` (§5.4) | – |
+| 6 (built) | `redistribute dhcp` in IS-IS, default instance and VRF (§5.5) | 2, 5 |
 | 7 | Type scope-link routes by protocol number (D6) | – |
 
 PR 1 is enough for the reporter's lab test, provided they keep

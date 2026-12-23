@@ -46,6 +46,8 @@ pub mod packet_v3;
 pub mod lsdb;
 pub use lsdb::*;
 
+pub mod ls_id;
+
 pub mod lsa;
 pub use lsa::*;
 

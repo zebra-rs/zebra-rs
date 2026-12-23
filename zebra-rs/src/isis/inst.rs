@@ -1321,7 +1321,12 @@ impl Isis {
             // not by config — leave it so a re-added block respawns if
             // the kernel VRF still exists.
             if self.vrf_registry.remove(&name).is_some() {
-                super::vrf::despawn_isis_vrf(&name, &self.config_tx, &self.rib_subscriber);
+                super::vrf::despawn_isis_vrf(
+                    &name,
+                    &self.config_tx,
+                    &self.rib_subscriber,
+                    &self.policy_tx,
+                );
             }
         }
         for handle in self.vrf_registry.values() {
@@ -1931,8 +1936,7 @@ impl Isis {
             // Redistribute deliveries from RIB — initial walk (chunks
             // ending in `bulk: Eor`) plus steady-state deltas
             // (single-entry `bulk: More`). Stored in `redist_v{4,6}`
-            // keyed by `(rtype, prefix)`; consumed at LSP-emit time
-            // in a follow-up.
+            // keyed by `(rtype, prefix)`; consumed at LSP-emit time.
             RibRx::RouteAdd { rtype, routes, .. } => {
                 self.route_redist_add(rtype, routes);
             }
@@ -1986,11 +1990,20 @@ impl Isis {
     fn vrf_del(&mut self, name: String) {
         self.rib_known_vrfs.remove(&name);
         if self.vrf_registry.remove(&name).is_some() {
-            super::vrf::despawn_isis_vrf(&name, &self.config_tx, &self.rib_subscriber);
+            super::vrf::despawn_isis_vrf(
+                &name,
+                &self.config_tx,
+                &self.rib_subscriber,
+                &self.policy_tx,
+            );
         }
     }
 
-    fn route_redist_add(&mut self, rtype: crate::rib::RibType, batch: crate::rib::RouteBatch) {
+    pub(super) fn route_redist_add(
+        &mut self,
+        rtype: crate::rib::RibType,
+        batch: crate::rib::RouteBatch,
+    ) {
         let changed = match batch {
             crate::rib::RouteBatch::V4(entries) => {
                 let changed = !entries.is_empty();
@@ -2012,7 +2025,11 @@ impl Isis {
         }
     }
 
-    fn route_redist_del(&mut self, rtype: crate::rib::RibType, batch: crate::rib::RouteBatch) {
+    pub(super) fn route_redist_del(
+        &mut self,
+        rtype: crate::rib::RibType,
+        batch: crate::rib::RouteBatch,
+    ) {
         let mut changed = false;
         match batch {
             crate::rib::RouteBatch::V4(entries) => {
@@ -3233,7 +3250,7 @@ impl Isis {
     /// level when an area / domain-password chain edit lands so
     /// peers see a new signature on the next refresh without
     /// waiting for the periodic timer.
-    fn process_policy_msg(&mut self, msg: crate::policy::PolicyRx) {
+    pub(super) fn process_policy_msg(&mut self, msg: crate::policy::PolicyRx) {
         match msg {
             crate::policy::PolicyRx::KeyChain {
                 name,
@@ -3262,8 +3279,39 @@ impl Isis {
                     }
                 }
             }
+            crate::policy::PolicyRx::PolicyList {
+                name,
+                ident,
+                policy_type: crate::policy::PolicyType::Redistribute,
+                policy_list,
+            } => self.redist_policy_update(&name, ident, policy_list),
             crate::policy::PolicyRx::PrefixSet { .. }
             | crate::policy::PolicyRx::PolicyList { .. } => {}
+        }
+    }
+
+    /// The definition of the policy a `redistribute` row is bound to:
+    /// `ident` names the row. The routes of the row are run through it
+    /// when the LSPs are built, which is now if it is another one.
+    fn redist_policy_update(
+        &mut self,
+        name: &str,
+        ident: usize,
+        list: Option<crate::policy::PolicyList>,
+    ) {
+        let row = self
+            .config
+            .redistribute
+            .iter_mut()
+            .find(|((afi, src), _)| super::config::redist_policy_ident(*afi, *src) == ident);
+        // An answer for a name the row is no longer bound to (the `None`
+        // an unbinding brings) is not this row's.
+        if let Some((_, row)) = row
+            && row.policy.as_deref() == Some(name)
+            && row.policy_list != list
+        {
+            row.policy_list = list;
+            self.reoriginate_self_lsps("redistribute policy change");
         }
     }
 

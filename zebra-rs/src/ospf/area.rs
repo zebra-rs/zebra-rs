@@ -251,28 +251,22 @@ pub struct OspfArea<V: OspfVersion = Ospfv2> {
     /// survive the order swap.
     pub redistribute: AreaRedistribute,
 
-    /// Prefixes of redistributed connected routes that this router
-    /// has originated as Type-7 LSAs into this area. Keyed by
-    /// `prefix.network()`. Used to flush the matching Type-7s when
-    /// the redistribute knob is removed or the area leaves NSSA.
-    /// Populated/maintained by the RIB RouteAdd / RouteDel handlers
-    /// in `inst.rs`.
-    pub redist_connected_originated: BTreeSet<Ipv4Net>,
-
-    /// v6 sibling of `redist_connected_originated`: prefixes of
-    /// redistributed connected routes this router has originated as
-    /// OSPFv3 NSSA-LSAs (Type-7) into this area. The generic
-    /// `OspfArea<V>` carries both the v4 and v6 sets; a v2 instance
-    /// only touches the v4 one and a v3 instance only the v6 one.
+    /// Prefixes of redistributed connected routes this router has
+    /// originated as OSPFv3 NSSA-LSAs (Type-7) into this area. A v2
+    /// instance finds its own in the area's database, by their prefix and
+    /// Link State ID, and leaves this empty.
     pub redist_connected_originated_v6: BTreeSet<Ipv6Net>,
 
-    /// RFC 3101 §3 NSSA Type-7→Type-5 translator state. ls_ids of
-    /// Type-7 LSAs in this area for which we have translated a
-    /// Type-5 into `lsdb_as`. The translated Type-5's adv_router is
-    /// our router-id by construction, so ls_id alone is enough to
-    /// identify the pair. Maintained by
-    /// `Ospf::nssa_translate_resync` in `inst.rs`.
-    pub nssa_translated: BTreeSet<Ipv4Addr>,
+    /// RFC 3101 §3 NSSA Type-7→Type-5 translator state: the prefixes
+    /// that have a Type-5 in `lsdb_as` translated from a Type-7 of this
+    /// area. One that a `redistribute` row has is listed as well, for when
+    /// the row is done with it. Maintained by `Ospf::nssa_translate_resync`
+    /// in `inst.rs`.
+    pub nssa_translated: BTreeSet<Ipv4Net>,
+
+    /// v6 sibling of `nssa_translated`, by the ls_id of the
+    /// AS-External-LSA, which is not that of the NSSA-LSA.
+    pub nssa_translated_v6: BTreeSet<Ipv4Addr>,
 
     /// Router-IDs of ASBRs for which this ABR has originated a
     /// Type-4 Summary-ASBR LSA into this area. Flushed when the
@@ -367,9 +361,9 @@ impl<V: OspfVersion> OspfArea<V> {
             spf_pending: false,
             spf_predates_exit: false,
             redistribute: AreaRedistribute::default(),
-            redist_connected_originated: BTreeSet::new(),
             redist_connected_originated_v6: BTreeSet::new(),
             nssa_translated: BTreeSet::new(),
+            nssa_translated_v6: BTreeSet::new(),
             asbr_summaries_originated: BTreeSet::new(),
             ranges: BTreeMap::new(),
             ranges_v6: BTreeMap::new(),

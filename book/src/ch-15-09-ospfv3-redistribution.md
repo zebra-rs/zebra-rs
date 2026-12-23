@@ -11,6 +11,7 @@ for the metric model):
 | `connected` | presence container | — (absent = off) |
 | `static` | presence container | — (absent = off) |
 | `kernel` | presence container | — (absent = off) |
+| `dhcp` | presence container | — (absent = off) |
 | `isis` | presence container | — (absent = off) |
 | `bgp` | presence container | — (absent = off) |
 | `<source>/metric` | uint32, 0..16777214 | 20 |
@@ -39,6 +40,11 @@ Notes:
 - `redistribute connected` matters mainly for interfaces *outside*
   OSPF — the prefixes of OSPF-enabled interfaces are already
   advertised through Intra-Area-Prefix-LSAs.
+- `redistribute dhcp` announces a delegated prefix, whole and once,
+  however many LANs are numbered from it. The default route of an IPv6
+  host comes from the router advertisement (`A`), not from the lease, and
+  is not redistributed. See
+  [the v2 page](ch-08-15-ospf-redistribution.md#dhcp-routes-redistribute-dhcp).
 - `redistribute bgp` additionally serves the SRv6 L3VPN PE–CE
   "down" direction: a PE injects the VPNv6 routes it imported into
   a VRF into the CE-facing OSPFv3 instance. Per-VRF OSPFv3

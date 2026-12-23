@@ -143,11 +143,20 @@ pub fn spawn_isis_vrf(
 /// The caller removes the [`IsisVrfHandle`] from `vrf_registry`
 /// separately, which drops the `Task` and aborts the event loop. This
 /// drops the manager show channel and the RIB client / SR / redist
-/// rows (via `ProtoCleanup`). The VRF's FIB routes are reclaimed by
+/// rows (via `ProtoCleanup`), and the watches of its `redistribute`
+/// policies, ahead of those a respawn registers. The VRF's FIB routes are reclaimed by
 /// RIB's own `VrfDel` handling when the master device disappears.
-pub fn despawn_isis_vrf(name: &str, config_tx: &Sender<Message>, rib_subscriber: &RibSubscriber) {
+pub fn despawn_isis_vrf(
+    name: &str,
+    config_tx: &Sender<Message>,
+    rib_subscriber: &RibSubscriber,
+    policy_tx: &UnboundedSender<crate::policy::Message>,
+) {
     let _ = config_tx.try_send(Message::UnsubscribeShowVrf {
         key: vrf_show_key(name),
+    });
+    let _ = policy_tx.send(crate::policy::Message::UnregisterProto {
+        proto: vrf_proto_label(name),
     });
     rib_subscriber.send_proto_cleanup(&vrf_proto_label(name));
     tracing::info!(vrf = %name, "isis: despawned per-VRF instance");

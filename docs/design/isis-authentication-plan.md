@@ -78,6 +78,10 @@ to 1 and is only meaningful for the `hmac-sha-*` variants
 The selector lives in `packet::auth_scope_for(IsisType)`; the
 key lookup in `lsp::level_auth_cfg(&IsisConfig, Level)`.
 
+The instance of a VRF (`router isis vrf <name>`) takes the same three
+containers; the leaves are the grouping `isis-auth-key` in both places.
+It asks the policy task for its key-chains under its own proto label.
+
 ## Two-pass HMAC details
 
 The wire layout puts the Auth TLV at the *end* of the real TLVs

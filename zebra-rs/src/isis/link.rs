@@ -1869,6 +1869,7 @@ pub fn config_hello_auth_key_chain(isis: &mut Isis, mut args: Args, op: ConfigOp
         &mut args,
         op,
         &isis.policy_tx,
+        &isis.proto_label,
         ifindex,
         crate::policy::KeyChainScope::IsisIih,
     )

@@ -11567,6 +11567,10 @@ mod clear_tests;
 mod monitor_tests;
 
 #[cfg(test)]
+#[path = "tests/isis_auth.rs"]
+mod isis_auth_tests;
+
+#[cfg(test)]
 #[test]
 fn bgp_snmp_grammar() {
     let cm = test_support::manager(

@@ -244,7 +244,7 @@ impl MpReachAttr {
                 snpa,
                 nhop,
                 updates,
-            } => evpn_attr_emit_mut(*snpa, nhop, updates, buf, max_packet_size),
+            } => evpn_attr_emit_mut(*snpa, nhop, updates, buf, max_packet_size, false),
             _ => 0,
         }
     }
@@ -1001,6 +1001,7 @@ pub(crate) fn evpn_attr_emit_mut(
     updates: &mut Vec<EvpnRoute>,
     buf: &mut BytesMut,
     max_packet_size: usize,
+    mpls: bool,
 ) -> usize {
     let budget = max_packet_size.saturating_sub(buf.len() + MP_REACH_HEADER_LEN);
     let mut value = BytesMut::new();
@@ -1012,7 +1013,7 @@ pub(crate) fn evpn_attr_emit_mut(
     let mut nlri = BytesMut::new();
     for r in updates.iter() {
         nlri.clear();
-        r.nlri_emit(&mut nlri);
+        r.emit_service_nlri(&mut nlri, mpls);
         if value.len() + nlri.len() > budget {
             break;
         }
