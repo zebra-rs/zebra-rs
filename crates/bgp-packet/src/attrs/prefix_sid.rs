@@ -14,6 +14,8 @@ use super::{AttrEmitter, AttrFlags};
 /// EVPN-over-SRv6: VPWS cross-connect (`End.DX2`/`End.DX2V`, RFC 9252
 /// §6.3 on Type-1), unicast bridging (`End.DT2U`, §6.1/§6.2 on Type-2)
 /// and multicast/BUM (`End.DT2M`, §6.4 on Type-3).
+pub const SRV6_BEHAVIOR_END_DX6: u16 = 0x0010;
+pub const SRV6_BEHAVIOR_END_DX4: u16 = 0x0011;
 pub const SRV6_BEHAVIOR_END_DT6: u16 = 0x0012;
 pub const SRV6_BEHAVIOR_END_DT4: u16 = 0x0013;
 pub const SRV6_BEHAVIOR_END_DT46: u16 = 0x0014;
@@ -21,6 +23,20 @@ pub const SRV6_BEHAVIOR_END_DX2: u16 = 0x0015;
 pub const SRV6_BEHAVIOR_END_DX2V: u16 = 0x0016;
 pub const SRV6_BEHAVIOR_END_DT2U: u16 = 0x0017;
 pub const SRV6_BEHAVIOR_END_DT2M: u16 = 0x0018;
+
+/// The behavior a NEXT-CSID (micro-SID) service behavior is a flavor of:
+/// `End.DT2U` for uDT2U. IANA lists uDX6 to uDT2M (60-68) in the order of
+/// `End.DX6` to `End.DT2M` (16-24). Any other codepoint is its own base.
+///
+/// A PE with a uSID locator advertises these. The flavor changes how the
+/// egress matches the SID, not the service: compare a received behavior by
+/// its base.
+pub const fn srv6_behavior_base(behavior: u16) -> u16 {
+    match behavior {
+        60..=68 => behavior - 60 + SRV6_BEHAVIOR_END_DX6,
+        other => other,
+    }
+}
 
 /// Pick the SRv6 L3 Service SID a destination of the given address
 /// family should be steered into, from a route's `(SID, behavior)`
@@ -33,17 +49,22 @@ pub const SRV6_BEHAVIOR_END_DT2M: u16 = 0x0018;
 /// known L3-decap behaviors but none is family-compatible — the route
 /// cannot service this destination. When no SID carries a known
 /// L3-decap behavior at all (unmodeled codepoints), fall back to the
-/// first SID rather than second-guessing semantics we don't know.
+/// first SID rather than second-guessing semantics we don't know. A
+/// NEXT-CSID behavior counts as its base ([`srv6_behavior_base`]); the
+/// behavior returned is the one advertised.
 pub fn srv6_l3_sid_for_dest(sids: &[(Ipv6Addr, u16)], dest_v4: bool) -> Option<(Ipv6Addr, u16)> {
     let exact = if dest_v4 {
         SRV6_BEHAVIOR_END_DT4
     } else {
         SRV6_BEHAVIOR_END_DT6
     };
-    if let Some(hit) = sids.iter().find(|(_, b)| *b == exact) {
+    if let Some(hit) = sids.iter().find(|(_, b)| srv6_behavior_base(*b) == exact) {
         return Some(*hit);
     }
-    if let Some(hit) = sids.iter().find(|(_, b)| *b == SRV6_BEHAVIOR_END_DT46) {
+    if let Some(hit) = sids
+        .iter()
+        .find(|(_, b)| srv6_behavior_base(*b) == SRV6_BEHAVIOR_END_DT46)
+    {
         return Some(*hit);
     }
     const L3_DECAP: [u16; 3] = [
@@ -51,7 +72,10 @@ pub fn srv6_l3_sid_for_dest(sids: &[(Ipv6Addr, u16)], dest_v4: bool) -> Option<(
         SRV6_BEHAVIOR_END_DT6,
         SRV6_BEHAVIOR_END_DT46,
     ];
-    if sids.iter().any(|(_, b)| L3_DECAP.contains(b)) {
+    if sids
+        .iter()
+        .any(|(_, b)| L3_DECAP.contains(&srv6_behavior_base(*b)))
+    {
         return None;
     }
     sids.first().copied()

@@ -546,9 +546,16 @@ fn show_lcom(attr: &BgpAttr) -> String {
 /// behaviors that ride a BGP Prefix-SID SRv6 Service TLV are named — the
 /// L3 ones (RFC 9252 L3VPN / EVPN Type-5) and the L2 ones (RFC 9252
 /// EVPN-over-SRv6 bridging and VPWS); any other codepoint renders as its
-/// hex value.
+/// hex value. A NEXT-CSID (micro-SID) behavior has its IANA name, `uDT2U`
+/// for the flavor of `End.DT2U`.
 fn srv6_behavior_name(behavior: u16) -> String {
+    let base = srv6_behavior_base(behavior);
+    if base != behavior {
+        return srv6_behavior_name(base).replacen("End.", "u", 1);
+    }
     match behavior {
+        SRV6_BEHAVIOR_END_DX6 => "End.DX6".to_string(),
+        SRV6_BEHAVIOR_END_DX4 => "End.DX4".to_string(),
         SRV6_BEHAVIOR_END_DT6 => "End.DT6".to_string(),
         SRV6_BEHAVIOR_END_DT4 => "End.DT4".to_string(),
         SRV6_BEHAVIOR_END_DT46 => "End.DT46".to_string(),
@@ -8458,6 +8465,13 @@ mod detail_tests {
         assert_eq!(srv6_behavior_name(SRV6_BEHAVIOR_END_DT6), "End.DT6");
         assert_eq!(srv6_behavior_name(SRV6_BEHAVIOR_END_DT4), "End.DT4");
         assert_eq!(srv6_behavior_name(0x1234), "0x1234");
+        let usid: Vec<_> = (60..=68).map(srv6_behavior_name).collect();
+        assert_eq!(
+            usid,
+            [
+                "uDX6", "uDX4", "uDT6", "uDT4", "uDT46", "uDX2", "uDX2V", "uDT2U", "uDT2M"
+            ]
+        );
     }
 
     /// A self-originated route shows its weight, the AIGP metric, and the
