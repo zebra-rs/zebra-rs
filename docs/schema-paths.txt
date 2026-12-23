@@ -141,6 +141,7 @@
 /router/bgp/neighbor-group	list keys=name
 /router/bgp/neighbor-group/afi-safi	list keys=name
 /router/bgp/neighbor-group/afi-safi/add-path	leaf
+/router/bgp/neighbor-group/afi-safi/default-encapsulation	leaf
 /router/bgp/neighbor-group/afi-safi/enabled	leaf
 /router/bgp/neighbor-group/afi-safi/maximum-prefix	container
 /router/bgp/neighbor-group/afi-safi/maximum-prefix/force	leaf

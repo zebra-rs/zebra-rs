@@ -28,7 +28,9 @@ grouped by function:
 `ebgp-multihop`, `tcp-mss`, `password`, `disable-connected-check`
 
 **Per-family (afi-safi)**
-`afi-safi <name> enabled`, `afi-safi <name> next-hop-self`
+`afi-safi <name> enabled`, `afi-safi <name> next-hop-self`,
+`afi-safi evpn default-encapsulation`
+([EVPN over MPLS](ch-02-40-bgp-evpn-mpls.md))
 
 **Filtering and policy**
 `policy in`, `policy out`, `prefix-set in`, `prefix-set out`

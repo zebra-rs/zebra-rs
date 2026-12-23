@@ -34,7 +34,8 @@ use bgp_packet::{AddPathSendReceive, AddPathValue, Afi, AfiSafi, AfiSafis, Safi}
 
 use super::Bgp;
 use super::peer::{
-    ALLOWAS_IN_DEFAULT_COUNT, AllowAsIn, Peer, PeerConfig, PeerType, RemovePrivateAs, State,
+    ALLOWAS_IN_DEFAULT_COUNT, AllowAsIn, EvpnDefaultEncap, Peer, PeerConfig, PeerType,
+    RemovePrivateAs, State,
 };
 use super::peer_key::PeerOrigin;
 use super::update_source::UpdateSource;
@@ -260,6 +261,9 @@ pub struct NeighborGroup {
     /// `enabled` is applied as a Delete then a Set, and the Delete removes
     /// that entry while the block's lines stay out of the diff.
     pub max_prefix: BTreeMap<AfiSafi, super::max_prefix::MaxPrefixConfig>,
+    /// `afi-safi evpn default-encapsulation` inherited by members. Kept out
+    /// of [`Self::afi_safi`] for the same reason.
+    pub evpn_default_encap: Option<EvpnDefaultEncap>,
     /// Whole-session knobs inheritable by members.
     pub knobs: InheritableKnobs,
 }
@@ -382,6 +386,9 @@ pub fn config_neighbor_group_afi_safi(bgp: &mut Bgp, mut args: Args, op: ConfigO
             if let Some(group) = bgp.neighbor_groups.get_mut(&name) {
                 group.afi_safi.remove(&family);
                 group.max_prefix.remove(&family);
+                if family == EVPN {
+                    group.evpn_default_encap = None;
+                }
             }
             sweep_group_afi_safi(bgp, &name);
         }
@@ -552,6 +559,51 @@ pub fn config_neighbor_group_afi_safi_add_path(
         changed && peer.open_sent()
     });
     Some(())
+}
+
+const EVPN: AfiSafi = AfiSafi {
+    afi: Afi::L2vpn,
+    safi: Safi::Evpn,
+};
+
+/// `set router bgp neighbor-group <name> afi-safi evpn default-encapsulation
+/// <vxlan|mpls>`. No effect in another family, as on a neighbor. A member
+/// whose effective value changed is reset.
+pub fn config_neighbor_group_afi_safi_default_encapsulation(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+) -> Option<()> {
+    let name = args.string()?;
+    if args.afi_safi()? != EVPN {
+        return Some(());
+    }
+    // A delete must not make again a group that was removed before it.
+    if op.is_set() {
+        let encap = EvpnDefaultEncap::parse(&args.string()?)?;
+        let group = bgp.neighbor_groups.entry(name.clone()).or_default();
+        group.evpn_default_encap = Some(encap);
+    } else {
+        bgp.neighbor_groups.get_mut(&name)?.evpn_default_encap = None;
+    }
+    sweep_members(bgp, &name, refresh_evpn_default_encap);
+    Some(())
+}
+
+/// Resolve a peer's effective EVPN `default-encapsulation`: its own
+/// statement, else its group's. Returns whether the session has to be reset
+/// for it: the reader takes the value when the session starts.
+pub fn refresh_evpn_default_encap(
+    groups: &BTreeMap<String, NeighborGroup>,
+    peer: &mut Peer,
+) -> bool {
+    let vxlan = |peer: &Peer| peer.config.evpn_default_encap == Some(EvpnDefaultEncap::Vxlan);
+    let before = vxlan(peer);
+    peer.config.evpn_default_encap = peer.config.evpn_default_encap_explicit().or_else(|| {
+        let name = peer.config.neighbor_group.as_deref()?;
+        groups.get(name)?.evpn_default_encap
+    });
+    before != vxlan(peer) && peer.open_sent()
 }
 
 /// A group's `afi-safi <name> maximum-prefix` leaf. No bounce: a member whose
@@ -1615,8 +1667,10 @@ fn sweep_group_afi_safi(bgp: &mut Bgp, name: &str) {
         recompute_peer_nhs(groups, peer);
         recompute_peer_addpath(groups, &mut peer.config);
         super::max_prefix::refresh(groups, peer);
+        let encap_bounce = refresh_evpn_default_encap(groups, peer);
         let after: std::collections::BTreeSet<AfiSafi> = peer.config.mp.0.keys().copied().collect();
-        (before != after || addpath_before != peer.config.effective_add_path()) && peer.open_sent()
+        let open_changed = before != after || addpath_before != peer.config.effective_add_path();
+        encap_bounce || open_changed && peer.open_sent()
     });
 }
 
@@ -1852,7 +1906,7 @@ pub(super) fn apply_inherited(
     peer.region_id = region_id;
 
     let mut outcome = InheritOutcome::default();
-    let mut bounce = false;
+    let mut bounce = refresh_evpn_default_encap(groups, peer);
     // ebgp-multihop before ttl-security: the two are mutually
     // exclusive and each apply fn refuses to override the other, so
     // applying ebgp-multihop first lets `apply_ttl_security`'s guard

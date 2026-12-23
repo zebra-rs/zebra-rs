@@ -4659,7 +4659,7 @@ fn fetch<'a>(peer: &'a Peer, shard: &super::shard::BgpShard) -> Neighbor<'a> {
             .sub
             .get(&AfiSafi::new(Afi::Ip6, Safi::Unicast))
             .and_then(|s| s.encapsulation_type),
-        default_encapsulation_evpn: peer.config.evpn_default_encap(),
+        default_encapsulation_evpn: peer.config.evpn_default_encap,
         ttl_security: peer.config.transport.ttl_security,
         ebgp_multihop: peer.config.transport.ebgp_multihop,
         tcp_mss: peer.config.transport.tcp_mss,

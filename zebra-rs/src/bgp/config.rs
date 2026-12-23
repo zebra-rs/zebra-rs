@@ -4483,6 +4483,7 @@ fn config_encapsulation_type(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
 /// default-encapsulation <vxlan|mpls>`. The session's reader takes it when
 /// the session starts, and a route already read as MPLS has lost the low
 /// bits of its VNI, so a change of the effective value resets the session.
+/// Without this statement the neighbor-group's applies.
 fn config_default_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     use super::peer::EvpnDefaultEncap;
     let addr = args.addr()?;
@@ -4494,11 +4495,10 @@ fn config_default_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> 
     };
     let (ident, bounce) = {
         let peer = bgp.peers.get_mut(&addr)?;
-        let vxlan = |peer: &Peer| peer.config.evpn_default_encap() == Some(EvpnDefaultEncap::Vxlan);
-        let before = vxlan(peer);
         let sub = peer.config.sub.entry(afi_safi).or_default();
         sub.default_encapsulation = encap;
-        (peer.ident, before != vxlan(peer) && peer.open_sent())
+        let bounce = super::neighbor_group::refresh_evpn_default_encap(&bgp.neighbor_groups, peer);
+        (peer.ident, bounce)
     };
     if bounce {
         bgp.stop_peer(ident);
@@ -5861,6 +5861,10 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/neighbor-group/afi-safi/next-hop-self",
             super::neighbor_group::config_neighbor_group_afi_safi_next_hop_self,
+        );
+        self.callback_add(
+            "/router/bgp/neighbor-group/afi-safi/default-encapsulation",
+            super::neighbor_group::config_neighbor_group_afi_safi_default_encapsulation,
         );
         self.callback_add(
             "/router/bgp/neighbor-group/afi-safi/maximum-prefix/limit",

@@ -57,6 +57,16 @@ Feature: `default-encapsulation vxlan` reads an EVPN route that names no encapsu
     Then show command "show bgp evpn" in namespace "z2" should eventually contain "endpoint:192.168.31.2 label:625"
     And show command "show bgp evpn" in namespace "z2" should not contain "ET:8"
 
+  Scenario: A dynamic neighbor takes the setting from its neighbor-group
+    Given the test topology exists
+    When I apply config "z1-group.yaml" to namespace "z1"
+    Then show command "show bgp evpn" in namespace "z1" should eventually not contain "192.168.31.2"
+    When I spawn "timeout 300 python3 tests/scripts/bgp_evpn_type5_send.py --imet 10001 192.168.31.1 65000 192.168.31.2 192.168.31.2" in namespace "h1"
+    Then show command "show bgp evpn" in namespace "z1" should eventually contain "endpoint:192.168.31.2 vni:10001"
+    And show command "show bgp neighbor 192.168.31.2" in namespace "z1" should contain "L2VPN EVPN default-encapsulation: vxlan"
+    And show command "show bgp evpn" in namespace "z2" should eventually contain "endpoint:192.168.31.2 vni:10001"
+    And show command "show bgp evpn" in namespace "z2" should contain "RT:65000:100 ET:8"
+
   Scenario: Teardown topology
     Given the test topology exists
     When I stop zebra-rs in namespace "z1"
