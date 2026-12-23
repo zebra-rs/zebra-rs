@@ -187,6 +187,8 @@ submodule ietf-bgp-neighbor {
       // Not in the shared grouping: `clear bgp` does not reach a per-VRF CE
       // peer's task, so a peer held in Idle could not be cleared.
       uses zbak:bgp-neighbor-maximum-prefix;
+      // Not in the shared grouping: a VRF neighbor has no EVPN family.
+      uses zbak:bgp-neighbor-evpn-default-encapsulation;
     }
   }
 }

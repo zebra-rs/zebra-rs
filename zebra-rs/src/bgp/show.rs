@@ -12,7 +12,8 @@ use super::cap::CapAfiMap;
 use super::inst::{Bgp, ShowCallback};
 use super::neighbor_group::InheritableKnobs;
 use super::peer::{
-    AfiSafiEncapType, AllowAsIn, LocalAs, Peer, PeerCounter, PeerParam, RemovePrivateAs, State,
+    AfiSafiEncapType, AllowAsIn, EvpnDefaultEncap, LocalAs, Peer, PeerCounter, PeerParam,
+    RemovePrivateAs, State,
 };
 use super::peer_map::PeerMap;
 use super::route::LocalRib;
@@ -4311,6 +4312,9 @@ struct Neighbor<'a> {
     /// neighbor. `None` = unset.
     #[serde(skip_serializing_if = "Option::is_none")]
     encapsulation_type_ipv6: Option<AfiSafiEncapType>,
+    /// `afi-safi evpn default-encapsulation`. `None` = unset (MPLS).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default_encapsulation_evpn: Option<EvpnDefaultEncap>,
     /// GTSM / `ttl-security` (RFC 5082): the session only accepts a
     /// directly-connected peer (received TTL 255). Mirrors
     /// `peer.config.transport.ttl_security`.
@@ -4655,6 +4659,7 @@ fn fetch<'a>(peer: &'a Peer, shard: &super::shard::BgpShard) -> Neighbor<'a> {
             .sub
             .get(&AfiSafi::new(Afi::Ip6, Safi::Unicast))
             .and_then(|s| s.encapsulation_type),
+        default_encapsulation_evpn: peer.config.evpn_default_encap(),
         ttl_security: peer.config.transport.ttl_security,
         ebgp_multihop: peer.config.transport.ebgp_multihop,
         tcp_mss: peer.config.transport.tcp_mss,
@@ -4950,6 +4955,13 @@ fn render(out: &mut String, neighbor: &Neighbor) -> std::fmt::Result {
 
     if let Some(encap) = neighbor.encapsulation_type_ipv6 {
         writeln!(out, "  IPv6 Unicast encapsulation-type: {}", encap.as_str())?;
+    }
+    if let Some(encap) = neighbor.default_encapsulation_evpn {
+        writeln!(
+            out,
+            "  L2VPN EVPN default-encapsulation: {}",
+            encap.as_str()
+        )?;
     }
 
     if neighbor.ttl_security {
@@ -8013,6 +8025,7 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
             enforce_first_as: false,
             otc: None,
             encapsulation_type_ipv6: None,
+            default_encapsulation_evpn: None,
             ttl_security: false,
             ebgp_multihop: None,
             tcp_mss: None,

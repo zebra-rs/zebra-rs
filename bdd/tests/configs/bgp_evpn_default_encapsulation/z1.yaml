@@ -1,0 +1,26 @@
+# z1: route reflector, h1 with no default-encapsulation.
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.31.1
+    neighbor:
+    # The scripted speaker does not listen: wait for its connection.
+    - remote-address: 192.168.31.2
+      afi-safi:
+      - name: evpn
+        enabled: true
+      enabled: true
+      remote-as: 65000
+      route-reflector:
+        client: true
+      transport:
+        passive-mode: true
+    - remote-address: 192.168.31.3
+      afi-safi:
+      - name: evpn
+        enabled: true
+      enabled: true
+      remote-as: 65000
+      route-reflector:
+        client: true

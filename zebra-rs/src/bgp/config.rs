@@ -4206,6 +4206,10 @@ fn config_gr_llgr_stale_time(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
 }
 
 #[cfg(test)]
+#[path = "tests/evpn_default_encap.rs"]
+mod evpn_default_encap_tests;
+
+#[cfg(test)]
 #[path = "tests/med_config_review.rs"]
 mod med_config_review_tests;
 
@@ -4473,6 +4477,33 @@ fn config_encapsulation_type(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
     let afi_safi: AfiSafi = args.afi_safi()?;
     let peer = bgp.peers.get_mut(&addr)?;
     super::afi_knob::set_encapsulation_type(&mut peer.config, afi_safi, op, &mut args)
+}
+
+/// `set/delete router bgp neighbor <addr> afi-safi evpn
+/// default-encapsulation <vxlan|mpls>`. The session's reader takes it when
+/// the session starts, and a route already read as MPLS has lost the low
+/// bits of its VNI, so a change of the effective value resets the session.
+fn config_default_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+    use super::peer::EvpnDefaultEncap;
+    let addr = args.addr()?;
+    let afi_safi: AfiSafi = args.afi_safi()?;
+    let encap = if op.is_set() {
+        Some(EvpnDefaultEncap::parse(&args.string()?)?)
+    } else {
+        None
+    };
+    let (ident, bounce) = {
+        let peer = bgp.peers.get_mut(&addr)?;
+        let vxlan = |peer: &Peer| peer.config.evpn_default_encap() == Some(EvpnDefaultEncap::Vxlan);
+        let before = vxlan(peer);
+        let sub = peer.config.sub.entry(afi_safi).or_default();
+        sub.default_encapsulation = encap;
+        (peer.ident, before != vxlan(peer) && peer.open_sent())
+    };
+    if bounce {
+        bgp.stop_peer(ident);
+    }
+    Some(())
 }
 
 /// `set/delete router bgp neighbor <addr> afi-safi <name> next-hop-self
@@ -6519,6 +6550,10 @@ impl Bgp {
             config_maximum_prefix_force,
         );
         self.callback_peer("/afi-safi/encapsulation-type", config_encapsulation_type);
+        self.callback_peer(
+            "/afi-safi/default-encapsulation",
+            config_default_encapsulation,
+        );
         self.callback_peer("/afi-safi/next-hop-self", config_next_hop_self);
         self.callback_peer("/afi-safi/next-hop-unchanged", config_next_hop_unchanged);
         self.callback_peer("/afi-safi/graceful-restart/enabled", config_restart);
@@ -7931,7 +7966,7 @@ mod neighbor_group_wiring_tests {
     use super::super::neighbor_group::{config_neighbor_group, config_neighbor_group_remote_as};
     use super::*;
 
-    fn arg_words(parts: &[&str]) -> Args {
+    pub(super) fn arg_words(parts: &[&str]) -> Args {
         Args(
             parts
                 .iter()
@@ -7967,7 +8002,7 @@ mod neighbor_group_wiring_tests {
         crate::config::RibSubscriber::for_test(rib_tx, rib_inbound_tx, next_proto_id)
     }
 
-    fn fresh_bgp() -> Bgp {
+    pub(super) fn fresh_bgp() -> Bgp {
         let (ctx, rib_rx) = test_ctx();
         let (policy_tx, _policy_rx) = mpsc::unbounded_channel();
         Box::leak(Box::new(_policy_rx));
@@ -8007,7 +8042,7 @@ mod neighbor_group_wiring_tests {
 
     /// Drain `bgp.rx`, returning the peer-ident of every queued
     /// `Event::Stop`. Other event variants are ignored.
-    fn drain_stop_events(bgp: &mut Bgp) -> Vec<usize> {
+    pub(super) fn drain_stop_events(bgp: &mut Bgp) -> Vec<usize> {
         use crate::bgp::inst::Message;
         use crate::bgp::peer::Event;
         let mut out = Vec::new();

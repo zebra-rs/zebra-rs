@@ -123,6 +123,35 @@ module zebra-bgp-afi-knobs {
     }
   }
 
+  grouping bgp-neighbor-evpn-default-encapsulation {
+    description
+      "How to read an EVPN route that names no encapsulation. On the global
+       neighbor only: a VRF neighbor has no EVPN family.";
+
+    leaf default-encapsulation {
+      ext:help "Encapsulation of EVPN routes that name none (default mpls)";
+      type enumeration {
+        enum vxlan {
+          description
+            "Take the route for VXLAN and add the community.";
+        }
+        enum mpls {
+          description
+            "Take the route for MPLS, as without this leaf.";
+        }
+      }
+      description
+        "RFC 8365 section 5.1.3: an EVPN route without the BGP Encapsulation
+         extended community is an MPLS one, or one of a statically configured
+         encapsulation. With `vxlan`, the VXLAN community is added to such a
+         route from this neighbor as it is received, so the VNI is read as a
+         VNI and the route is advertised on with the community. A route that
+         has an Encapsulation community or an SRv6 SID is not changed. Only
+         for the evpn family; it has no effect in another. A change resets
+         the session.";
+    }
+  }
+
   grouping bgp-neighbor-afi-knobs {
     description
       "Per-address-family knobs common to the global and per-VRF BGP

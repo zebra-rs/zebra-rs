@@ -187,6 +187,7 @@
 /router/bgp/neighbor-group/update-source	leaf
 /router/bgp/neighbor/afi-safi	list keys=name
 /router/bgp/neighbor/afi-safi/add-path	leaf
+/router/bgp/neighbor/afi-safi/default-encapsulation	leaf
 /router/bgp/neighbor/afi-safi/enabled	leaf
 /router/bgp/neighbor/afi-safi/encapsulation-type	leaf
 /router/bgp/neighbor/afi-safi/graceful-restart	container
