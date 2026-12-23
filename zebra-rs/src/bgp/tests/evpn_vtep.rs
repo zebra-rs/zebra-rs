@@ -3351,3 +3351,92 @@ async fn a_conflict_cleared_by_a_recompute_is_logged() {
     bgp.event_upkeep();
     assert_eq!(bgp.etree_role_conflicts_logged, BTreeSet::from([ESI]));
 }
+
+#[test]
+fn srv6_service_fields_on_the_wire() {
+    for transpose in [false, true] {
+        let (mut bgp, _rib) = bgp_with_rib();
+        bgp.asn = 65000;
+        bgp.advertise_all_vni = true;
+        bgp.evpn_encap = super::super::inst::EvpnEncap::Srv6;
+        bgp.srv6_transposition = transpose;
+        bgp.srv6_locator = Some(crate::rib::Locator {
+            prefix: Some("2001:db8:102::/48".parse().unwrap()),
+            behavior: Some(crate::rib::LocatorBehavior::Usid),
+            ..Default::default()
+        });
+        let nhop: IpAddr = "2001:db8::2".parse().unwrap();
+        bgp.process_rib_msg(RibRx::VxlanAdd {
+            vni: 100,
+            vtep_local: nhop,
+        });
+        bgp.evpn_originate_imet(100, nhop);
+        let mac = MacAddr::from([2, 0, 0, 0, 1, 1]);
+        bgp.evpn_originate_macip(&crate::rib::api::FdbEntry {
+            vni: 100,
+            mac,
+            ip: None,
+            ifindex: 7,
+            bridge_ifindex: 5,
+            flags: 0,
+            vxlan_local: Some(nhop),
+        });
+        bgp.evpn_originate_ethernet_ad_evi(ESI, 100);
+        let rd = rd_from_router_id_vni(RID, 100).unwrap();
+        for prefix in [
+            EvpnPrefix::MacIp {
+                eth_tag: 0,
+                mac: mac.octets(),
+                ip: None,
+            },
+            EvpnPrefix::InclusiveMulticast {
+                eth_tag: 0,
+                orig: nhop,
+            },
+            EvpnPrefix::EthernetAd {
+                esi: ESI,
+                eth_tag: 0,
+            },
+        ] {
+            let row = &bgp.local_rib.evpn[&rd].selected[&prefix];
+            assert!(!attr_has_encap_ec(&row.attr));
+            let route = evpn_route_from_row(&rd, &prefix, row, 0);
+            let mut u = bgp_packet::UpdatePacket::new();
+            u.bgp_attr = Some((*row.attr).clone());
+            u.mp_update = Some(bgp_packet::MpReachAttr::Evpn {
+                snpa: 0,
+                nhop,
+                updates: vec![route],
+            });
+            let bytes = u.pop_evpn().unwrap();
+            let imet = matches!(prefix, EvpnPrefix::InclusiveMulticast { .. });
+            let field = if transpose {
+                let sid = evpn_srv6_sid(
+                    row,
+                    if imet {
+                        bgp_packet::SRV6_BEHAVIOR_END_DT2M
+                    } else {
+                        bgp_packet::SRV6_BEHAVIOR_END_DT2U
+                    },
+                )
+                .unwrap()
+                .octets();
+                assert_ne!(sid[7], 0);
+                [sid[6], sid[7], 0]
+            } else if imet {
+                [0; 3]
+            } else {
+                [0, 0, 48]
+            };
+            if imet {
+                assert!(
+                    bytes
+                        .windows(8)
+                        .any(|w| w[..5] == [0xc0, 22, 21, 0, 6] && w[5..] == field)
+                );
+            } else {
+                assert!(bytes.ends_with(&field));
+            }
+        }
+    }
+}

@@ -11772,12 +11772,18 @@ pub(super) fn evpn_srv6_prefix_sid(
 /// whole: Implicit NULL in the high-order 20 bits (RFC 9252 §6).
 const EVPN_SRV6_IMPLICIT_NULL: u32 = 0x000030;
 
+// An SRv6 service does not offer the default VXLAN tunnel.
+fn attach_evpn_srv6(attr: &mut BgpAttr, ps: bgp_packet::PrefixSid) {
+    if let Some(ec) = &mut attr.ecom {
+        ec.0.remove(&evpn_encap_vxlan());
+    }
+    attr.prefix_sid = Some(ps);
+}
+
 /// Whether an EVPN route's label field names its service — a VNI or an
 /// MPLS label — rather than an SRv6 SID's Function. A route with an SRv6
 /// L2 Service SID uses the field for the SID (RFC 9252 §6): the transposed
-/// Function, or Implicit NULL. Older zebra-rs sent the VNI there with a
-/// whole SID, and still does with `transposition false`: that reads as
-/// the service.
+/// Function, or Implicit NULL. Keep reading the VNI from older senders.
 fn evpn_label_names_service(attr: &BgpAttr, label: u32) -> bool {
     let Some(ps) = attr.prefix_sid.as_ref() else {
         return true;
@@ -23095,8 +23101,8 @@ impl Bgp {
         if self.evpn_encap.is_srv6()
             && let Some((ps, label)) = self.vni_dt2u_prefix_sid(entry.vni)
         {
-            attr.prefix_sid = Some(ps);
-            srv6_label = label;
+            attach_evpn_srv6(&mut attr, ps);
+            srv6_label = Some(label.unwrap_or(EVPN_SRV6_IMPLICIT_NULL));
         }
         // RFC 7432: under `encapsulation mpls` the Type-2 carries this PE's
         // per-EVI service label in the NLRI's label field, which is what the
@@ -23655,9 +23661,10 @@ impl Bgp {
                 .as_ref()
                 .is_some_and(|p| p.is_ingress_replication());
             if let Some((ps, label)) = self.vni_dt2m_prefix_sid(vni, ir) {
-                attr.prefix_sid = Some(ps);
-                if let (Some(label), Some(pmsi)) = (label, attr.pmsi_tunnel.as_mut()) {
-                    pmsi.vni = label;
+                attach_evpn_srv6(&mut attr, ps);
+                if ir && let Some(pmsi) = attr.pmsi_tunnel.as_mut() {
+                    // RFC 6514 §5: no MPLS label assigned for a whole SID.
+                    pmsi.vni = label.unwrap_or(0);
                 }
             } else {
                 attr.prefix_sid = None;
@@ -24559,8 +24566,8 @@ impl Bgp {
         if self.evpn_encap.is_srv6()
             && let Some((ps, label)) = self.vni_dt2u_prefix_sid(vni)
         {
-            attr.prefix_sid = Some(ps);
-            srv6_label = label;
+            attach_evpn_srv6(&mut attr, ps);
+            srv6_label = Some(label.unwrap_or(EVPN_SRV6_IMPLICIT_NULL));
         }
         let evi_label = self
             .evpn_encap
@@ -25026,7 +25033,7 @@ impl Bgp {
             (None, None)
         } else {
             match self.vpws_dx2_prefix_sid(name) {
-                Some((ps, label)) => (Some(ps), label),
+                Some((ps, label)) => (Some(ps), Some(label.unwrap_or(EVPN_SRV6_IMPLICIT_NULL))),
                 None => (None, None),
             }
         };
