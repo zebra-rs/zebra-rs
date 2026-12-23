@@ -127,6 +127,11 @@ zebra-rs takes each as the behavior it is a flavor of, and `show bgp evpn`
 prints it by its own name. Its own SIDs keep the `End.` behaviors, with any
 locator.
 
+A SID with a behavior zebra-rs does not recognize, the opaque `0xffff` for
+example, serves the route it came on, unless its SID structure has an
+argument: then it is ignored (RFC 9252). A SID with the behavior the route
+calls for comes first.
+
 `show bgp evpn` prints a transposed SID whole, marked `transposed`, and the
 PMSI field as `label`:
 
