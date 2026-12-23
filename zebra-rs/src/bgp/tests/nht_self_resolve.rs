@@ -22,6 +22,7 @@ use crate::bgp::nht::NhtDep;
 use crate::bgp::peer::{Peer, PeerType, State};
 use crate::bgp::route::route_from_peer;
 use crate::rib::client::RibInbound;
+use crate::rib::inst::nht_install_tests as rib_tests;
 use crate::rib::nht::{NexthopResolution, NhtCovering};
 use bgp_packet::{
     Afi, AfiSafi, As4Path, BgpAttr, BgpNexthop, CapMultiProtocol, Ipv4Nlri, Origin, Safi,
@@ -261,6 +262,7 @@ fn resolve_at(bgp: &mut Bgp, nh: &str, covering: Option<(&str, bool)>, metric: u
         covering: covering.map(|(prefix, underlay)| NhtCovering {
             prefix: prefix.parse().unwrap(),
             underlay,
+            igp: None,
         }),
     };
     bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
@@ -409,6 +411,7 @@ async fn an_igp_route_at_the_same_prefix_keeps_the_path_installed() {
         covering: Some(NhtCovering {
             prefix: LOOPBACK.parse().unwrap(),
             underlay: true,
+            igp: None,
         }),
     };
     bgp.nht_handle_update(0, addr(SPINE_LO), &installed);
@@ -617,6 +620,7 @@ fn the_cache_reevaluates_when_the_route_under_the_prefix_goes() {
         covering: Some(NhtCovering {
             prefix: LOOPBACK.parse().unwrap(),
             underlay,
+            igp: None,
         }),
         ..Default::default()
     };
@@ -696,6 +700,7 @@ fn resolves_through_itself_by_prefix_and_cover() {
         Some(NhtCovering {
             prefix: p.parse::<IpNet>().unwrap(),
             underlay,
+            igp: None,
         })
     };
     let nh = addr("10.5.5.5");
@@ -791,6 +796,7 @@ fn the_cache_gates_each_dep_and_flags_a_cover_move() {
         covering: Some(NhtCovering {
             prefix: prefix.parse().unwrap(),
             underlay: true,
+            igp: None,
         }),
         ..Default::default()
     };
@@ -874,6 +880,7 @@ fn a_cover_move_reevaluates_only_the_prefix_whose_gate_flips() {
         covering: Some(NhtCovering {
             prefix: prefix.parse().unwrap(),
             underlay: true,
+            igp: None,
         }),
         ..Default::default()
     };
@@ -992,6 +999,7 @@ async fn a_cover_move_with_a_cost_change_reaches_every_path() {
         covering: Some(NhtCovering {
             prefix: prefix.parse().unwrap(),
             underlay: true,
+            igp: None,
         }),
         ..Default::default()
     };
@@ -1223,6 +1231,7 @@ fn the_gate_is_off_without_installs() {
         covering: Some(NhtCovering {
             prefix: prefix.parse().unwrap(),
             underlay: true,
+            igp: None,
         }),
         ..Default::default()
     };
@@ -1249,4 +1258,446 @@ fn the_gate_is_off_without_installs() {
     let mut c = NexthopCache::default();
     c.track(0, nh, own.clone());
     assert!(c.set_install_suppressed(true).is_empty());
+}
+
+/// The IGP route under a BGP one moves and nothing else does: only the
+/// path of the covering prefix is installed again. A cost change with it
+/// re-evaluates every dep, and an egress that moves with it re-installs
+/// every dep.
+#[test]
+fn an_igp_move_under_bgp_reinstalls_only_the_covering_prefix() {
+    use crate::bgp::nht::{CacheChange, NexthopCache};
+    use crate::rib::nht::ResolvedNexthop;
+    use std::collections::BTreeSet;
+    let nh = addr(SPINE_LO);
+    let own = NhtDep::V4(LOOPBACK.parse().unwrap());
+    let shorter = NhtDep::V4("10.0.0.0/24".parse().unwrap());
+    let other = NhtDep::V4("10.99.0.0/24".parse().unwrap());
+    let rd = bgp_packet::RouteDistinguisher::from_str("65000:1").unwrap();
+    let vpn = NhtDep::V4vpn(rd, LOOPBACK.parse().unwrap());
+    let at = |igp: u32, egress: u32, metric: u32| NexthopResolution {
+        reachable: true,
+        metric,
+        nexthops: vec![ResolvedNexthop {
+            addr: addr(SPINE_LINK),
+            ifindex: egress,
+            labels: vec![],
+            segs: vec![],
+            seg_encap: None,
+        }],
+        covering: Some(NhtCovering {
+            prefix: LOOPBACK.parse().unwrap(),
+            underlay: true,
+            igp: Some((addr(SPINE_LINK), igp)),
+        }),
+    };
+    let mut c = NexthopCache::default();
+    let all = BTreeSet::from([own.clone(), shorter, other, vpn]);
+    for d in &all {
+        c.track(0, nh, d.clone());
+    }
+    c.update(0, nh, &at(7, 7, 0));
+    assert_eq!(
+        c.update(0, nh, &at(8, 7, 0)),
+        CacheChange::Transport(vec![own])
+    );
+    assert_eq!(c.update(0, nh, &at(8, 7, 0)), CacheChange::Unchanged);
+    let deps = |change| match change {
+        CacheChange::Transport(d) => ("transport", d.into_iter().collect::<BTreeSet<_>>()),
+        CacheChange::Selection(d) => ("selection", d.into_iter().collect()),
+        change => panic!("{change:?}"),
+    };
+    assert_eq!(
+        deps(c.update(0, nh, &at(7, 8, 0))),
+        ("transport", all.clone())
+    );
+    assert_eq!(deps(c.update(0, nh, &at(8, 7, 5))), ("selection", all));
+}
+
+/// BGP and a RIB run against each other, in the order the daemon has: NHT
+/// is computed again after each route BGP or the test installs, before the
+/// deferred resolve, and what it then has for a next hop is queued for
+/// BGP.
+struct Loop {
+    bgp: Bgp,
+    rx: mpsc::UnboundedReceiver<RibInbound>,
+    rib: crate::rib::Rib,
+    told: BTreeMap<IpAddr, NexthopResolution>,
+    updates: std::collections::VecDeque<(IpAddr, NexthopResolution)>,
+}
+
+impl Loop {
+    fn new(shards: usize) -> Self {
+        let (bgp, fib) = new_bgp(shards);
+        Loop {
+            bgp,
+            rx: fib.rx,
+            rib: rib_tests::two_links(),
+            told: BTreeMap::new(),
+            updates: Default::default(),
+        }
+    }
+
+    /// Queue what NHT has now where BGP was told something else.
+    fn queue_updates(&mut self) {
+        for ((_, nh), e) in &self.rib.nht.entries {
+            if self.told.get(nh) != Some(&e.resolution) {
+                self.told.insert(*nh, e.resolution.clone());
+                self.updates.push_back((*nh, e.resolution.clone()));
+            }
+        }
+    }
+
+    async fn add(&mut self, prefix: &str, entry: crate::rib::entry::RibEntry) {
+        rib_tests::add(&mut self.rib, prefix, entry).await;
+        self.queue_updates();
+    }
+
+    async fn del(&mut self, prefix: &str, entry: crate::rib::entry::RibEntry) {
+        self.rib
+            .ipv4_route_del(&prefix.parse().unwrap(), entry, 254)
+            .await;
+        self.rib.nht_recompute_and_notify();
+        self.queue_updates();
+    }
+
+    /// Run until neither side has anything for the other. Panics when that
+    /// does not come.
+    async fn converge(&mut self) {
+        for _ in 0..200 {
+            settle(&mut self.bgp).await;
+            if let Ok(m) = self.rx.try_recv() {
+                match m.msg {
+                    crate::rib::Message::Ipv4Add { prefix, rib } => {
+                        self.add(&prefix.to_string(), rib).await;
+                    }
+                    crate::rib::Message::Ipv4Del { prefix, rib } => {
+                        self.del(&prefix.to_string(), rib).await;
+                    }
+                    crate::rib::Message::NexthopRegister { proto, vrf_id, nh } => {
+                        self.rib.nht.register(proto, vrf_id, nh);
+                        self.rib.nht_recompute_and_notify();
+                        self.told.remove(&nh);
+                        self.queue_updates();
+                    }
+                    _ => {}
+                }
+            } else if let Some((nh, r)) = self.updates.pop_front() {
+                self.bgp.nht_handle_update(0, nh, &r);
+            } else {
+                // `Message::Resolve`: NHT is not computed after it.
+                self.rib.ipv4_route_resolve().await;
+                return;
+            }
+        }
+        panic!("BGP and the RIB do not settle");
+    }
+
+    async fn ospf(&mut self, prefix: &str, gateway: &str, cost: u32) {
+        self.add(prefix, rib_tests::ospf(gateway, cost)).await;
+    }
+
+    /// The interfaces the BGP route at `prefix` leaves by.
+    fn egress(&self, prefix: &str) -> Vec<u32> {
+        rib_tests::bgp_legs(&self.rib, prefix)
+            .iter()
+            .filter_map(|leg| leg.1)
+            .collect()
+    }
+}
+
+/// eBGP between loopbacks OSPF carries too. OSPF moves to the other link
+/// and back while the session stays up: the loopback route and one behind
+/// the peer move with it.
+#[tokio::test]
+async fn routes_through_a_loopback_follow_the_igp_out_and_back() {
+    for shards in [1, 2] {
+        let mut l = Loop::new(shards);
+        let (overlay, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+        l.ospf(LOOPBACK, SPINE_LINK, 20).await;
+        announce(&mut l.bgp, overlay, &[LOOPBACK, "10.99.0.0/24"], SPINE_LO);
+        l.converge().await;
+        for (gateway, ifindex, cost) in [
+            (SPINE_LINK, 7, 20),
+            ("10.1.2.1", 8, 30),
+            (SPINE_LINK, 7, 20),
+            // Another link at the same cost.
+            ("10.1.2.1", 8, 20),
+        ] {
+            l.ospf(LOOPBACK, gateway, cost).await;
+            l.converge().await;
+            for prefix in [LOOPBACK, "10.99.0.0/24"] {
+                assert_eq!(
+                    l.egress(prefix),
+                    [ifindex],
+                    "N={shards}, OSPF by {gateway}: {prefix}"
+                );
+            }
+        }
+    }
+}
+
+/// Two paths to the loopback: one with it as next hop, one through a
+/// nearer loopback, plain or steered into an SR Policy (a labeled route in
+/// the RIB, which resolves next hops as a transport).
+#[tokio::test]
+async fn two_paths_to_a_loopback_settle() {
+    const OTHER_LO: &str = "10.0.0.102";
+    for steered in [false, true] {
+        for cost in [10, 40] {
+            let mut l = Loop::new(1);
+            if steered {
+                sr_policy(&mut l.bgp, 100, OTHER_LO, 16102);
+            }
+            let (own, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+            let (other, _) = add_peer(&mut l.bgp, OTHER_LO, 65000, false);
+            l.ospf(LOOPBACK, SPINE_LINK, 20).await;
+            l.ospf("10.0.0.102/32", "10.1.2.1", cost).await;
+            announce(&mut l.bgp, own, &[LOOPBACK], SPINE_LO);
+            l.converge().await;
+            announce_with(&mut l.bgp, other, LOOPBACK, OTHER_LO, "65000", 0, Some(100));
+            l.converge().await;
+        }
+    }
+}
+
+/// The loopback is first learned through another router, over eth2, and
+/// then from the peer itself with a shorter AS path. OSPF has it on eth1
+/// all along: the route that takes over is attached there, not to the
+/// egress of the one it replaces.
+#[tokio::test]
+async fn a_loopback_route_is_not_attached_to_the_route_it_replaces() {
+    const OTHER_LO: &str = "10.0.0.102";
+    for shards in [1, 2] {
+        let mut l = Loop::new(shards);
+        let (own, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+        let (other, _) = add_peer(&mut l.bgp, OTHER_LO, 65002, false);
+        l.ospf(LOOPBACK, SPINE_LINK, 20).await;
+        l.ospf("10.0.0.102/32", "10.1.2.1", 20).await;
+        announce_with(
+            &mut l.bgp,
+            other,
+            LOOPBACK,
+            OTHER_LO,
+            "65002 65000",
+            0,
+            None,
+        );
+        l.converge().await;
+        assert_eq!(l.egress(LOOPBACK), [8], "N={shards}");
+        announce_with(&mut l.bgp, own, LOOPBACK, SPINE_LO, "65000", 0, None);
+        l.converge().await;
+        assert_eq!(l.egress(LOOPBACK), [7], "N={shards}");
+    }
+}
+
+/// Two prefixes, each with a path through the other's address, and MEDs
+/// that become the metric of the route installed. The egress of the IGP
+/// route is not part of the cost best path compares, so no pick comes
+/// back to itself through the other prefix.
+#[tokio::test]
+async fn paths_through_each_other_s_prefix_settle() {
+    const P: &str = "10.0.0.101";
+    const Q: &str = "10.0.0.102";
+    const R: &str = "10.0.0.103";
+    let mut l = Loop::new(1);
+    let (a, _) = add_peer(&mut l.bgp, P, 65000, false);
+    let (b, _) = add_peer(&mut l.bgp, Q, 65002, false);
+    for (nh, cost) in [(P, 20), (Q, 25), (R, 20)] {
+        l.ospf(&format!("{nh}/32"), SPINE_LINK, cost).await;
+    }
+    for (from, prefix, nh, asn, med) in [
+        (a, "10.0.0.101/32", P, "65000", 0),
+        (a, "10.0.0.102/32", P, "65000", 10),
+        (b, "10.0.0.102/32", R, "65002", 30),
+        (b, "10.0.0.101/32", Q, "65002", 40),
+    ] {
+        announce_with(&mut l.bgp, from, prefix, nh, asn, med, None);
+        l.converge().await;
+    }
+}
+
+/// Static routes resolved through the BGP route of a loopback, one of them
+/// a floating route to that same loopback. They do not become what the BGP
+/// route to its own next hop stands on: BGP keeps the path through the
+/// other loopback and follows it.
+#[tokio::test]
+async fn static_routes_through_a_bgp_route_do_not_hold_it() {
+    const VIA: &str = "10.0.0.103";
+    let mut l = Loop::new(1);
+    let (own, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+    let (other, _) = add_peer(&mut l.bgp, VIA, 65003, false);
+    l.ospf("10.0.0.103/32", SPINE_LINK, 10).await;
+    announce_with(&mut l.bgp, other, LOOPBACK, VIA, "65003", 60, None);
+    l.converge().await;
+    l.add("10.0.0.102/32", rib_tests::recursive(1, SPINE_LO))
+        .await;
+    l.converge().await;
+    l.add(LOOPBACK, rib_tests::recursive(250, "10.0.0.102"))
+        .await;
+    l.converge().await;
+    announce_with(&mut l.bgp, own, LOOPBACK, SPINE_LO, "65000", 60, None);
+    l.converge().await;
+    assert_eq!(l.egress(LOOPBACK), [7]);
+
+    l.ospf("10.0.0.103/32", "10.1.2.1", 10).await;
+    l.converge().await;
+    assert_eq!(l.egress(LOOPBACK), [8]);
+}
+
+/// The IGP route goes and the loopback route has only itself left: it is
+/// withdrawn, and comes back with the IGP route.
+#[tokio::test]
+async fn a_loopback_route_goes_and_comes_with_the_igp_route_under_it() {
+    let mut l = Loop::new(1);
+    let (overlay, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+    l.ospf(LOOPBACK, SPINE_LINK, 20).await;
+    announce(&mut l.bgp, overlay, &[LOOPBACK, "10.99.0.0/24"], SPINE_LO);
+    l.converge().await;
+    let is_bgp = |l: &Loop, prefix: &str| {
+        rib_tests::rows(&l.rib, prefix)
+            .iter()
+            .any(|(t, _)| *t == crate::rib::RibType::Bgp)
+    };
+    assert!(is_bgp(&l, LOOPBACK) && is_bgp(&l, "10.99.0.0/24"));
+
+    l.del(LOOPBACK, rib_tests::ospf(SPINE_LINK, 20)).await;
+    l.converge().await;
+    assert!(!is_bgp(&l, LOOPBACK) && !is_bgp(&l, "10.99.0.0/24"));
+
+    l.ospf(LOOPBACK, "10.1.2.1", 20).await;
+    l.converge().await;
+    assert_eq!(l.egress(LOOPBACK), [8]);
+    assert_eq!(l.egress("10.99.0.0/24"), [8]);
+}
+
+/// The IS-IS SR-MPLS route to the loopback as IS-IS installs it: the
+/// shortest path over eth1, and a TI-LFA repair over eth2 that reaches the
+/// loopback only with its label stack. `promoted` is `fast-reroute
+/// backup-as-primary`.
+fn isis_with_repair(promoted: bool) -> crate::rib::entry::RibEntry {
+    use crate::isis::Level;
+    use crate::isis::rib::{SpfNexthop, SpfRoute, V4, make_rib_entry};
+    use crate::isis::tilfa::RepairPathMpls;
+    use crate::rib::Label;
+    let primary = SpfNexthop::<V4> {
+        ifindex: 7,
+        adjacency: false,
+        sys_id: None,
+        backup: Some(RepairPathMpls {
+            ifindex: 8,
+            addr: "10.1.2.1".parse().unwrap(),
+            labels: [16500, 15003, 16101].map(Label::Explicit).to_vec(),
+        }),
+    };
+    let route = SpfRoute::<V4> {
+        metric: 20,
+        nhops: BTreeMap::from([(SPINE_LINK.parse().unwrap(), primary)]),
+        sid: Some(16101),
+        prefix_sid: None,
+        no_php: false,
+        dest_vertex: None,
+        external: false,
+        down: false,
+        backup_as_primary: promoted,
+    };
+    make_rib_entry(&route, Level::L2)
+}
+
+/// `fast-reroute backup-as-primary` puts the repair in the primary slot of
+/// the IS-IS route under the BGP one. A BGP route is installed without the
+/// labels of the repair, so it is not attached to the repair's first hop,
+/// whose own shortest path may lead back here: it keeps the shortest path.
+#[tokio::test]
+async fn a_loopback_route_is_not_attached_to_a_promoted_repair() {
+    for shards in [1, 2] {
+        let mut l = Loop::new(shards);
+        let (overlay, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+        l.add(LOOPBACK, isis_with_repair(false)).await;
+        announce(&mut l.bgp, overlay, &[LOOPBACK, "10.99.0.0/24"], SPINE_LO);
+        l.converge().await;
+        for promoted in [false, true, false] {
+            l.add(LOOPBACK, isis_with_repair(promoted)).await;
+            l.converge().await;
+            for prefix in [LOOPBACK, "10.99.0.0/24"] {
+                assert_eq!(
+                    l.egress(prefix),
+                    [7],
+                    "N={shards}, promoted {promoted}: {prefix}"
+                );
+            }
+        }
+    }
+}
+
+/// The same with the repair promoted before BGP has the route.
+#[tokio::test]
+async fn a_new_loopback_route_is_not_attached_to_a_promoted_repair() {
+    let mut l = Loop::new(1);
+    let (overlay, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+    l.add(LOOPBACK, isis_with_repair(true)).await;
+    announce(&mut l.bgp, overlay, &[LOOPBACK, "10.99.0.0/24"], SPINE_LO);
+    l.converge().await;
+    for prefix in [LOOPBACK, "10.99.0.0/24"] {
+        assert_eq!(l.egress(prefix), [7], "{prefix}");
+    }
+}
+
+/// An SR-MPLS policy <`color`, `endpoint`> with one segment.
+fn sr_policy(bgp: &mut Bgp, color: u32, endpoint: &str, label: u32) {
+    use crate::bgp::sr_policy::{CandidatePath, CandidatePathKey, SrPolicyKey};
+    use bgp_packet::{Segment, SegmentList};
+    let key = SrPolicyKey {
+        color,
+        endpoint: addr(endpoint),
+    };
+    let path = CandidatePath {
+        key: CandidatePathKey {
+            protocol_origin: 20,
+            originator: (65000, addr(endpoint)),
+            discriminator: 1,
+        },
+        peer: 0,
+        from_client: false,
+        preference: 100,
+        priority: 128,
+        binding_sid: None,
+        srv6_binding_sid: None,
+        enlp: None,
+        segment_lists: vec![SegmentList {
+            weight: None,
+            segments: vec![Segment::TypeA { flags: 0, label }],
+        }],
+        policy_name: None,
+        cp_name: None,
+        valid: true,
+    };
+    bgp.local_rib.sr_policy.insert(key, path);
+}
+
+/// [`announce`] of one prefix with an AS path, a MED and a color.
+fn announce_with(
+    bgp: &mut Bgp,
+    from: usize,
+    prefix: &str,
+    nh: &str,
+    asn: &str,
+    med: u32,
+    color: Option<u32>,
+) {
+    use bgp_packet::{ExtCommunity, ExtCommunityValue, Med};
+    let mut packet = UpdatePacket::new();
+    packet.bgp_attr = Some(BgpAttr {
+        origin: Some(Origin::Igp),
+        aspath: Some(As4Path::from_str(asn).unwrap()),
+        nexthop: Some(BgpNexthop::Ipv4(nh.parse().unwrap())),
+        med: Some(Med::new(med)),
+        ecom: color.map(|c| ExtCommunity::from([ExtCommunityValue::from_color(0, c)])),
+        ..Default::default()
+    });
+    packet.ipv4_update.push(Ipv4Nlri {
+        id: 0,
+        prefix: prefix.parse().unwrap(),
+    });
+    receive(bgp, from, packet);
 }

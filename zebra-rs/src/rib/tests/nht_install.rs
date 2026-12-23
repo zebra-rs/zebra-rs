@@ -41,7 +41,7 @@ fn link_up(rib: &mut Rib) {
 }
 
 /// A RIB with 10.1.1.0/30 connected on link 7.
-fn new_rib() -> Rib {
+pub(crate) fn new_rib() -> Rib {
     let mut rib = Rib::new(false).unwrap();
     link_up(&mut rib);
     connected(&mut rib, "10.1.1.0/30");
@@ -56,7 +56,7 @@ fn connected(rib: &mut Rib, prefix: &str) {
     rib.table.insert(prefix.parse().unwrap(), vec![e]);
 }
 
-fn via(rtype: RibType, distance: u8, legs: &[&str], label: Option<u32>) -> RibEntry {
+pub(crate) fn via(rtype: RibType, distance: u8, legs: &[&str], label: Option<u32>) -> RibEntry {
     let leg = |a: &&str| {
         let mut u = NexthopUni::new(a.parse().unwrap(), 0, vec![]);
         u.mpls = label.map(crate::rib::Label::Explicit).into_iter().collect();
@@ -80,7 +80,7 @@ fn bgp(legs: &[&str]) -> RibEntry {
 
 /// Add `entry` at `prefix` as `Message::Ipv4Add` does: NHT is told
 /// right away, before the deferred resolve.
-async fn add(rib: &mut Rib, prefix: &str, entry: RibEntry) {
+pub(crate) async fn add(rib: &mut Rib, prefix: &str, entry: RibEntry) {
     rib.ipv4_route_add(&prefix.parse().unwrap(), entry, RT_TABLE_MAIN)
         .await;
     rib.nht_recompute_and_notify();
@@ -110,7 +110,7 @@ fn told(rib: &Rib, nh: IpAddr) -> NexthopResolution {
     rib.nht.entries[&(0, nh)].resolution.clone()
 }
 
-fn rows(rib: &Rib, prefix: &str) -> Vec<(RibType, bool)> {
+pub(crate) fn rows(rib: &Rib, prefix: &str) -> Vec<(RibType, bool)> {
     rib.table
         .get(&prefix.parse().unwrap())
         .map(|es| es.iter().map(|e| (e.rtype, e.is_valid())).collect())
@@ -397,5 +397,164 @@ async fn the_cover_underlay_foretells_an_ipv6_install() {
         rib.ipv6_route_resolve().await;
         rib.nht_recompute_and_notify();
         assert_eq!(told(&rib, nh).reachable, underlay, "ospf {ospf}: resolved");
+    }
+}
+
+/// The RIB of [`new_rib`] with a second link: eth2 (ifindex 8) on
+/// 10.1.2.0/30, next to eth1 (ifindex 7) on 10.1.1.0/30.
+pub(crate) fn two_links() -> Rib {
+    let mut rib = new_rib();
+    let mut eth2 = rib.links[&7].clone();
+    eth2.index = 8;
+    eth2.name = "eth2".to_string();
+    rib.links.insert(8, eth2);
+    let mut c = RibEntry::new(RibType::Connected);
+    c.ifindex = 8;
+    c.valid = true;
+    c.selected = true;
+    rib.table.insert("10.1.2.0/30".parse().unwrap(), vec![c]);
+    rib
+}
+
+/// An OSPF route through `nh` at `cost`.
+pub(crate) fn ospf(nh: &str, cost: u32) -> RibEntry {
+    let mut e = via(RibType::Ospf, 110, &[nh], None);
+    if let Nexthop::Uni(u) = &mut e.nexthop {
+        u.metric = cost;
+    }
+    e
+}
+
+/// The BGP route's next hops as the RIB keeps them: forwarding address,
+/// interface, and the gateway BGP named when it was attached.
+pub(crate) fn bgp_legs(rib: &Rib, prefix: &str) -> Vec<(IpAddr, Option<u32>, Option<IpAddr>)> {
+    let es = rib.table.get(&prefix.parse().unwrap()).unwrap();
+    let e = es.iter().find(|e| e.rtype == RibType::Bgp).unwrap();
+    let leg = |u: &NexthopUni| (u.addr, u.ifindex(), u.addr_origin);
+    match &e.nexthop {
+        Nexthop::Uni(u) => vec![leg(u)],
+        Nexthop::Multi(m) => m.nexthops.iter().map(leg).collect(),
+        other => panic!("{prefix}: {other:?}"),
+    }
+}
+
+/// A static route to `gw` as the config makes it, resolved through NHT.
+pub(crate) fn recursive(distance: u8, gw: &str) -> RibEntry {
+    let mut e = via(RibType::Static, distance, &[gw], None);
+    if let Nexthop::Uni(u) = &mut e.nexthop {
+        u.addr_origin = Some(u.addr);
+    }
+    e
+}
+
+/// The IGP egress BGP was last told for the covering prefix of `nh`.
+fn told_igp(rib: &Rib, nh: IpAddr) -> Option<(IpAddr, u32)> {
+    told(rib, nh).covering.unwrap().igp
+}
+
+/// The peer's loopback by OSPF and by BGP with that loopback as next hop.
+/// The BGP route is what the next hop resolves through; an OSPF move is
+/// still told, and the route sent again takes the new egress.
+#[tokio::test]
+async fn a_bgp_route_to_its_own_next_hop_is_attached_by_the_igp_route_under_it() {
+    let a = |s: &str| s.parse::<IpAddr>().unwrap();
+    for (prefix, legs) in [
+        ("10.0.0.101/32", &["10.0.0.101"][..]),
+        // An ECMP route, and a shorter prefix that holds its next hop.
+        ("10.0.0.101/32", &["10.0.0.101", "10.1.2.1"]),
+        ("10.0.0.0/24", &["10.0.0.101"]),
+    ] {
+        let mut rib = two_links();
+        install(&mut rib, prefix, ospf("10.1.1.1", 20)).await;
+        let nh = track(&mut rib, "10.0.0.101");
+        install(&mut rib, prefix, bgp(legs)).await;
+        let own = |rib: &Rib| bgp_legs(rib, prefix)[0];
+        assert_eq!(own(&rib), (a("10.1.1.1"), Some(7), Some(nh)), "{prefix}");
+
+        // Told right after the OSPF route is in, not by a later resolve.
+        let before = told(&rib, nh);
+        add(&mut rib, prefix, ospf("10.1.2.1", 30)).await;
+        assert_eq!(told_igp(&rib, nh), Some((a("10.1.2.1"), 8)), "{prefix}");
+        let after = told(&rib, nh);
+        assert_eq!(
+            (&before.nexthops, before.metric),
+            (&after.nexthops, after.metric),
+            "{prefix}: the resolution is the BGP route throughout"
+        );
+        add(&mut rib, prefix, bgp(legs)).await;
+        assert_eq!(own(&rib), (a("10.1.2.1"), Some(8), Some(nh)), "{prefix}");
+    }
+}
+
+/// Only an IGP route gives the egress, and only as the one NHT would pick
+/// there without BGP (`nht_order`: a kernel route last, whatever its
+/// distance). A static route may have been resolved through BGP, and a
+/// kernel route may be a shadow of what BGP installed.
+#[tokio::test]
+async fn only_an_igp_route_under_bgp_gives_the_egress() {
+    let a = |s: &str| s.parse::<IpAddr>().unwrap();
+    let kernel = via(RibType::Kernel, 0, &["10.1.2.1"], None);
+    for (others, igp) in [
+        (vec![], None),
+        (vec![kernel.clone()], None),
+        (vec![recursive(250, "10.1.2.1")], None),
+        (vec![recursive(90, "10.1.2.1"), ospf("10.1.1.1", 20)], None),
+        (
+            vec![recursive(250, "10.1.2.1"), ospf("10.1.1.1", 20)],
+            Some((a("10.1.1.1"), 7)),
+        ),
+        (vec![kernel, ospf("10.1.1.1", 20)], Some((a("10.1.1.1"), 7))),
+    ] {
+        let mut rib = two_links();
+        install(&mut rib, "10.0.0.101/32", bgp(&["10.1.1.1"])).await;
+        let nh = track(&mut rib, "10.0.0.101");
+        let names: Vec<_> = others.iter().map(|e| (e.rtype, e.distance)).collect();
+        for e in others {
+            install(&mut rib, "10.0.0.101/32", e).await;
+        }
+        assert_eq!(told_igp(&rib, nh), igp, "{names:?}");
+    }
+}
+
+/// The egress is the first path of the IGP route that is up, and the one
+/// for its own prefix only.
+#[test]
+fn the_igp_egress_is_the_first_live_path_for_the_covering_prefix() {
+    for (addr, gw, prefix) in [
+        ("10.0.0.101", ["10.1.1.1", "10.1.2.1"], "10.0.0.101/32"),
+        ("2001:db8::3", ["fe80::1", "fe80::2"], "2001:db8::3/128"),
+    ] {
+        let prefix: ipnet::IpNet = prefix.parse().unwrap();
+        for live in [[true, true], [false, true], [false, false]] {
+            let mut e = via(RibType::Ospf, 110, &gw, None);
+            e.valid = true;
+            if let Nexthop::Multi(m) = &mut e.nexthop {
+                for (k, u) in m.nexthops.iter_mut().enumerate() {
+                    u.ifindex_origin = Some(7 + k as u32);
+                    u.valid = live[k];
+                }
+            }
+            let nh: IpAddr = addr.parse().unwrap();
+            let covering = match (nh, prefix) {
+                (IpAddr::V4(a), ipnet::IpNet::V4(p)) => {
+                    let mut t = prefix_trie::PrefixMap::new();
+                    t.insert(p, vec![e]);
+                    crate::rib::nht::resolve_v4(&t, a).covering
+                }
+                (IpAddr::V6(a), ipnet::IpNet::V6(p)) => {
+                    let mut t = prefix_trie::PrefixMap::new();
+                    t.insert(p, vec![e]);
+                    crate::rib::nht::resolve_v6(&t, a).covering
+                }
+                _ => unreachable!(),
+            }
+            .unwrap();
+            let want = live
+                .iter()
+                .position(|l| *l)
+                .map(|k| (gw[k].parse().unwrap(), 7 + k as u32));
+            assert_eq!(covering.igp_for(prefix), want, "{addr} {live:?}");
+            assert_eq!(covering.igp_for("10.99.0.0/24".parse().unwrap()), None);
+        }
     }
 }
