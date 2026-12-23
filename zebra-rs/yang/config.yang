@@ -3998,6 +3998,16 @@ module config {
               presence "Redistribute BGP routes";
               uses isis-redist-common;
             }
+            container dhcp {
+              ext:help "Redistribute DHCP routes";
+              presence "Redistribute DHCP routes";
+              description
+                "Routes a DHCP lease gave, shown as `D`: those of zebra-rs's
+                 own client, a delegated prefix among them, and those another
+                 program's client installed (`proto dhcp`). A leased default
+                 route is one of them; `policy` can keep it out.";
+              uses isis-redist-common;
+            }
             container ospf {
               ext:help "Redistribute OSPF routes";
               presence "Redistribute OSPF routes";
@@ -4928,6 +4938,16 @@ module config {
               container bgp {
                 ext:help "Redistribute BGP routes";
                 presence "Redistribute BGP routes";
+                uses isis-redist-common;
+              }
+              container dhcp {
+                ext:help "Redistribute DHCP routes";
+                presence "Redistribute DHCP routes";
+                description
+                  "Routes a DHCP lease gave, shown as `D`: those of zebra-rs's
+                   own client, a delegated prefix among them, and those another
+                   program's client installed (`proto dhcp`). A leased default
+                   route is one of them; `policy` can keep it out.";
                 uses isis-redist-common;
               }
               container ospf {

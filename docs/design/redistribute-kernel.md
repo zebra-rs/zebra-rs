@@ -388,6 +388,21 @@ As built:
   the row of the source back. Configured again, the source was not asked
   for, and its routes were missing until a restart.
 
+### 5.5 IS-IS: `redistribute dhcp` (built)
+
+- A source like the other four, with their leaves, in the default
+  instance and in the one of a VRF.
+- No handover work was needed. IS-IS keeps the routes by source and
+  prefix, and builds the LSP from all of them, so the late Del of the old
+  source removes nothing of the new one.
+- Two routers that each redistribute a leased default (distance 210) take
+  each other's (115) and withdraw their own. In a lab they did so in step
+  when they came up together: 14 to 16 changes in 47 s, paced by the LSP
+  generation interval, then stable. OSPF took about 3 s. With the second
+  one configured 12 s later, or `default-route-distance 100` on both, there
+  was no change at all. The book describes it. It is the same for any
+  source with a distance above 115.
+
 ---
 
 ## 6. Tests
@@ -435,7 +450,7 @@ same burst to arrive, so that it cannot pass on an empty table.
 | 3 (built) | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
 | 4 (built) | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
 | 5 (built) | IS-IS applies the redistribute `policy` (§5.4) | – |
-| 6 | `redistribute dhcp` in IS-IS | 2, 5 |
+| 6 (built) | `redistribute dhcp` in IS-IS, default instance and VRF (§5.5) | 2, 5 |
 | 7 | Type scope-link routes by protocol number (D6) | – |
 
 PR 1 is enough for the reporter's lab test, provided they keep

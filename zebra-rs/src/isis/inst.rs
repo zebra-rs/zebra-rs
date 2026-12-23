@@ -1999,7 +1999,11 @@ impl Isis {
         }
     }
 
-    fn route_redist_add(&mut self, rtype: crate::rib::RibType, batch: crate::rib::RouteBatch) {
+    pub(super) fn route_redist_add(
+        &mut self,
+        rtype: crate::rib::RibType,
+        batch: crate::rib::RouteBatch,
+    ) {
         let changed = match batch {
             crate::rib::RouteBatch::V4(entries) => {
                 let changed = !entries.is_empty();
@@ -2021,7 +2025,11 @@ impl Isis {
         }
     }
 
-    fn route_redist_del(&mut self, rtype: crate::rib::RibType, batch: crate::rib::RouteBatch) {
+    pub(super) fn route_redist_del(
+        &mut self,
+        rtype: crate::rib::RibType,
+        batch: crate::rib::RouteBatch,
+    ) {
         let mut changed = false;
         match batch {
             crate::rib::RouteBatch::V4(entries) => {

@@ -1,0 +1,84 @@
+# b.yaml with static routes to two prefixes the leases give.
+vrf:
+- name: vrf-a
+interface:
+- if-name: etha
+  ipv4:
+    address: 10.0.12.2/30
+  ipv6:
+    address: 2001:db8:12::2/64
+- if-name: ethc
+  vrf: vrf-a
+  ipv4:
+    address: 10.0.13.2/30
+  ipv6:
+    address: 2001:db8:13::2/64
+- if-name: wan0
+  ipv4:
+    address:
+    - dhcp
+  ipv6:
+    address:
+    - dhcpv6
+    dhcpv6-options:
+      pd:
+      - id: 1
+        length: 56
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 0.0.0.0/0
+        nexthop:
+        - address: 10.0.12.1
+    ipv6:
+      route:
+      - prefix: 2001:db8:100::/56
+        nexthop:
+        - address: 2001:db8:12::1
+  isis:
+    net: 49.0001.0000.0000.0002.00
+    is-type: level-2-only
+    hostname: b
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        static:
+          metric: 40
+        dhcp:
+          metric: 20
+    - name: ipv6
+      redistribute:
+        static:
+          metric: 40
+        dhcp:
+          metric: 20
+    interface:
+    - if-name: etha
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    vrf:
+    - name: vrf-a
+      net: 49.0002.0000.0000.0002.00
+      is-type: level-2-only
+      afi-safi:
+      - name: ipv4
+        redistribute:
+          dhcp:
+            metric: 70
+      - name: ipv6
+        redistribute:
+          dhcp:
+            metric: 70
+      interface:
+      - if-name: ethc
+        network-type: point-to-point
+        metric: 10
+        ipv4:
+          enabled: true
+        ipv6:
+          enabled: true

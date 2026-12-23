@@ -357,6 +357,26 @@ impl Isis {
             config_redistribute_bgp_metric_type,
         );
         self.callback_add(
+            "/router/isis/afi-safi/redistribute/dhcp",
+            config_redistribute_dhcp,
+        );
+        self.callback_add(
+            "/router/isis/afi-safi/redistribute/dhcp/policy",
+            config_redistribute_dhcp_policy,
+        );
+        self.callback_add(
+            "/router/isis/afi-safi/redistribute/dhcp/metric",
+            config_redistribute_dhcp_metric,
+        );
+        self.callback_add(
+            "/router/isis/afi-safi/redistribute/dhcp/level",
+            config_redistribute_dhcp_level,
+        );
+        self.callback_add(
+            "/router/isis/afi-safi/redistribute/dhcp/metric-type",
+            config_redistribute_dhcp_metric_type,
+        );
+        self.callback_add(
             "/router/isis/afi-safi/redistribute/ospf",
             config_redistribute_ospf,
         );
@@ -851,6 +871,8 @@ pub enum IsisRedistSource {
     Static,
     Bgp,
     Ospf,
+    /// The routes of a DHCP lease, whichever program's client has it.
+    Dhcp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2169,6 +2191,9 @@ fn wire_rtype(src: IsisRedistSource) -> crate::rib::RibType {
         IsisRedistSource::Static => crate::rib::RibType::Static,
         IsisRedistSource::Bgp => crate::rib::RibType::Bgp,
         IsisRedistSource::Ospf => crate::rib::RibType::Ospf,
+        // The RIB sends those of zebra-rs's own client (`DhcpClient`)
+        // under this type too.
+        IsisRedistSource::Dhcp => crate::rib::RibType::Dhcp,
     }
 }
 
@@ -2520,6 +2545,29 @@ fn config_redistribute_bgp_metric_type(isis: &mut Isis, args: Args, op: ConfigOp
         args,
         op,
         IsisRedistSource::Bgp,
+        false,
+        set_metric_type,
+    )
+}
+
+fn config_redistribute_dhcp(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
+    redist_set_presence(isis, args, op, IsisRedistSource::Dhcp)
+}
+fn config_redistribute_dhcp_policy(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
+    redist_policy(isis, args, op, IsisRedistSource::Dhcp)
+}
+fn config_redistribute_dhcp_metric(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
+    redist_with(isis, args, op, IsisRedistSource::Dhcp, false, set_metric)
+}
+fn config_redistribute_dhcp_level(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
+    redist_with(isis, args, op, IsisRedistSource::Dhcp, false, set_level)
+}
+fn config_redistribute_dhcp_metric_type(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
+    redist_with(
+        isis,
+        args,
+        op,
+        IsisRedistSource::Dhcp,
         false,
         set_metric_type,
     )
@@ -3143,6 +3191,10 @@ mod multi_topology_config_tests;
 #[cfg(test)]
 #[path = "tests/redistribute_policy.rs"]
 mod redistribute_policy_tests;
+
+#[cfg(test)]
+#[path = "tests/redistribute_dhcp.rs"]
+mod redistribute_dhcp_tests;
 
 #[cfg(test)]
 #[path = "tests/vrf_key_chain.rs"]

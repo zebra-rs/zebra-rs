@@ -2344,6 +2344,7 @@ fn redist_source_from_rtype(rtype: crate::rib::RibType) -> Option<IsisRedistSour
         crate::rib::RibType::Static => Some(IsisRedistSource::Static),
         crate::rib::RibType::Bgp => Some(IsisRedistSource::Bgp),
         crate::rib::RibType::Ospf => Some(IsisRedistSource::Ospf),
+        crate::rib::RibType::Dhcp => Some(IsisRedistSource::Dhcp),
         _ => None,
     }
 }
