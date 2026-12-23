@@ -2912,8 +2912,8 @@ fn same_leg(a: &NexthopUni, b: &NexthopUni) -> bool {
 /// what it removed, which is not always the whole route there:
 ///
 /// - IPv4 keeps same-priority routes side by side (`ip route append`); a
-///   deletion names one of them by its next hops, or by its interface
-///   when it has no gateway (else the first).
+///   deletion names one of them by its next hops and its next-hop object,
+///   or by its interface when it has no gateway (else the first).
 /// - IPv6 merges them into one multipath route, and deleting one next hop
 ///   reports only that next hop. Remove those legs and keep the rest.
 ///
@@ -2927,6 +2927,7 @@ fn rib_replace_kernel(entries: &mut RibEntries, entry: &RibEntry, v6: bool) -> V
         let matches_legs = |existing: &RibEntry| {
             let legs = kernel_legs(&existing.nexthop);
             existing.on_link() == entry.on_link()
+                && existing.kernel_object == entry.kernel_object
                 && legs.len() == gone.len()
                 && legs.iter().all(|leg| gone.iter().any(|g| same_leg(leg, g)))
         };

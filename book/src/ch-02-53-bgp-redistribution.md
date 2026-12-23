@@ -59,6 +59,10 @@ them again. When only the carrier is gone Linux keeps the routes, and they
 stay announced. A multipath route stays while one of its interfaces is up,
 but goes when any of them is deleted.
 
+A route through a next-hop object (`ip route add ... nhid`) goes with the
+object: when it is deleted, or its interface is set down or loses its
+carrier. One through a group of them goes with the last member.
+
 Some routes in the kernel are not kernel routes in this sense:
 
 - **zebra-rs's own routes.** It recognizes them, also those it left behind

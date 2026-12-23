@@ -2662,42 +2662,61 @@ async fn recorded_dhcp_and_ra_leftovers_are_swept_unless_reclaimed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The prefixes of 10.245.0.0/16 in `ip route show table all`, with their
-/// table, and those the RIB holds.
+/// The routes of 10.245.0.0/16 and 2001:db8:245::/48 in `ip route show table
+/// all`, each with its table and how many legs it has, and those the RIB
+/// holds. The store for `redistribute table` tells no legs.
 fn kernel_and_rib(rib: &Rib, vrf: u32) -> (Vec<String>, Vec<String>) {
-    let ours = |p: &str| p.starts_with("10.245.");
-    let mut kernel: Vec<String> = ip(&["-4", "-o", "route", "show", "table", "all"])
-        .lines()
-        .filter_map(|line| {
-            let mut words = line.split_whitespace().skip_while(|w| !ours(w));
+    let ours = |p: &str| p.starts_with("10.245.") || p.starts_with("2001:db8:245:");
+    let line = |table: u32, prefix: &str, legs: usize| {
+        if table == RT_TABLE_MAIN || table == vrf {
+            format!("{table} {prefix} x{legs}")
+        } else {
+            format!("{table} {prefix}")
+        }
+    };
+    let mut kernel: Vec<String> = ["-4", "-6"]
+        .iter()
+        .flat_map(|family| {
+            let out = ip(&[family, "-o", "route", "show", "table", "all"]);
+            out.lines().map(str::to_string).collect::<Vec<_>>()
+        })
+        .filter_map(|route| {
+            let mut words = route.split_whitespace().skip_while(|w| !ours(w));
             let prefix = words.next()?;
             let words: Vec<&str> = words.collect();
             let table = words
                 .windows(2)
                 .find(|w| w[0] == "table")
-                .map_or("main", |w| w[1]);
-            let table = table.parse().unwrap_or(RT_TABLE_MAIN);
-            Some(format!("{table} {prefix}"))
+                .and_then(|w| w[1].parse().ok())
+                .unwrap_or(RT_TABLE_MAIN);
+            let legs = words.iter().filter(|w| **w == "nexthop").count().max(1);
+            Some(line(table, prefix, legs))
         })
         .collect();
     let mut held: Vec<String> = Vec::new();
-    for (table_id, table) in [
-        (RT_TABLE_MAIN, &rib.table),
-        (vrf, &rib.vrf_tables[&vrf].table),
+    let legs = |entry: &RibEntry| match &entry.nexthop {
+        Nexthop::Multi(multi) => multi.nexthops.len() + multi.bare_links.len(),
+        _ => 1,
+    };
+    let vrf_tables = &rib.vrf_tables[&vrf];
+    for (table_id, v4, v6) in [
+        (RT_TABLE_MAIN, &rib.table, &rib.table_v6),
+        (vrf, &vrf_tables.table, &vrf_tables.table_v6),
     ] {
-        held.extend(
-            table
-                .iter()
-                .filter(|(_, entries)| !entries.is_empty())
-                .map(|(prefix, _)| format!("{table_id} {prefix}")),
-        );
+        for (prefix, entries) in v4.iter() {
+            let prefix = prefix.to_string();
+            held.extend(entries.iter().map(|e| line(table_id, &prefix, legs(e))));
+        }
+        for (prefix, entries) in v6.iter() {
+            let prefix = prefix.to_string();
+            held.extend(entries.iter().map(|e| line(table_id, &prefix, legs(e))));
+        }
     }
     for (table_id, routes) in &rib.table_routes_v4 {
-        held.extend(routes.keys().map(|prefix| format!("{table_id} {prefix}")));
+        held.extend(routes.keys().map(|p| line(*table_id, &p.to_string(), 0)));
     }
     held.retain(|h| ours(h.split(' ').nth(1).unwrap()));
     kernel.sort();
-    kernel.dedup();
     held.sort();
     (kernel, held)
 }
@@ -2733,6 +2752,14 @@ async fn the_rib_follows_the_kernel_as_links_go() {
             "nexthop add id 12 via 198.51.100.2 dev lossb",
             "nexthop add id 13 group 11/12",
             "nexthop add id 14 dev lossa",
+            "nexthop add id 15 group 11",
+            "nexthop add id 16 blackhole",
+            "nexthop add id 17 group 14/12",
+            "-6 addr add 2001:db8:1::1/64 dev lossa nodad",
+            "-6 addr add 2001:db8:2::1/64 dev lossb nodad",
+            "nexthop add id 61 via 2001:db8:1::2 dev lossa",
+            "nexthop add id 62 via 2001:db8:2::2 dev lossb",
+            "nexthop add id 63 group 61/62",
             "route add 10.245.1.0/24 via 192.0.2.2",
             "route add 10.245.2.0/24 dev lossa",
             "route add 10.245.3.0/24 via 192.0.2.2 proto dhcp",
@@ -2749,6 +2776,16 @@ async fn the_rib_follows_the_kernel_as_links_go() {
             "route add 10.245.13.0/24 via 192.0.2.2 table 77",
             "route add 10.245.14.0/24 via 192.0.2.2 table 245",
             "route add 10.245.15.0/24 table 77 nexthop via 192.0.2.2 nexthop via 198.51.100.2",
+            "route add 10.245.16.0/24 nhid 15",
+            "route add 10.245.17.0/24 nhid 16",
+            "route add 10.245.18.0/24 nhid 61",
+            "route add 10.245.19.0/24 nhid 13 table 77",
+            "route add 10.245.20.0/24 nhid 13 table 245",
+            "route add 10.245.22.0/24 nhid 17",
+            "route add 10.245.23.0/24 nhid 11 metric 10",
+            "route append 10.245.23.0/24 via 192.0.2.2 metric 10",
+            "-6 route add 2001:db8:245:1::/64 nhid 61",
+            "-6 route add 2001:db8:245:2::/64 nhid 63",
         ] {
             sh(line);
         }
@@ -2769,6 +2806,41 @@ async fn the_rib_follows_the_kernel_as_links_go() {
         }
     };
     let rounds: &[(&str, &[&str])] = &[
+        ("0", &["nexthop del id 11", "nexthop del id 12"]),
+        (
+            "0",
+            &[
+                "nexthop del id 13",
+                "nexthop del id 16",
+                "nexthop del id 61",
+            ],
+        ),
+        (
+            "0",
+            &[
+                "nexthop replace id 11 via 198.51.100.9 dev lossb",
+                "nexthop replace id 13 group 12",
+                "nexthop del id 63",
+                "link set lossb down",
+            ],
+        ),
+        // What was on lossa does not come back with it.
+        (
+            "0",
+            &[
+                "link set lossa down",
+                "link set lossa up",
+                "link set lossb down",
+            ],
+        ),
+        (
+            "0",
+            &[
+                "link set lossap down",
+                "link set lossap up",
+                "nexthop del id 12",
+            ],
+        ),
         ("0", &["link set lossa down", "link set lossb down"]),
         ("0", &["link set lossap down", "link set lossa down"]),
         ("0", &["link set lossap down", "link set lossbp down"]),
@@ -2821,7 +2893,7 @@ async fn the_rib_follows_the_kernel_as_links_go() {
             pump(&mut rib).await;
             drain(&mut rib).await;
             let (kernel, held) = kernel_and_rib(&rib, VRF);
-            assert!(kernel.len() >= 15, "{kernel:?}");
+            assert!(kernel.len() >= 26, "{kernel:?}");
             assert_eq!(held, kernel, "before {steps:?}, dumped {dumped}");
             for step in *steps {
                 sh(step);

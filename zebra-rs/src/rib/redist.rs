@@ -264,7 +264,7 @@ pub(crate) fn first_v4_nexthop(nh: &Nexthop) -> Option<std::net::Ipv4Addr> {
     }
 }
 
-fn first_v6_nexthop(nh: &Nexthop) -> Option<std::net::Ipv6Addr> {
+pub(crate) fn first_v6_nexthop(nh: &Nexthop) -> Option<std::net::Ipv6Addr> {
     match nh {
         Nexthop::Uni(uni) => match uni.addr {
             std::net::IpAddr::V6(a) => Some(a),

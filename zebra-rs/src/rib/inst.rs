@@ -1374,6 +1374,9 @@ pub struct Rib {
     /// kernel forwards nothing by a next hop there until one is added
     /// (`rib::link_loss`). One that never had an address is not here.
     pub ipv4_unaddressed: BTreeSet<u32>,
+    /// The next-hop objects of other programs, and those an earlier run
+    /// left, by id (`rib::nexthop_object`).
+    pub kernel_nexthops: BTreeMap<u32, FibNexthop>,
     pub bridges: BTreeMap<String, Bridge>,
     /// Desired state for config-created 802.1Q VLAN sub-interfaces,
     /// keyed by device name. Populated by `Message::VlanAdd`, removed
@@ -1750,6 +1753,7 @@ impl Rib {
             table_routes_v4: BTreeMap::new(),
             links: BTreeMap::new(),
             ipv4_unaddressed: BTreeSet::new(),
+            kernel_nexthops: BTreeMap::new(),
             bridges: BTreeMap::new(),
             vlans: BTreeMap::new(),
             vxlan: BTreeMap::new(),
@@ -5494,7 +5498,7 @@ impl Rib {
     /// mark installed, even with the id of one of our groups: our routes
     /// would forward through it. Its id is kept from the groups made
     /// later.
-    fn fib_nexthop_added(&mut self, nexthop: FibNexthop) {
+    fn fib_nexthop_added(&mut self, nexthop: &FibNexthop) {
         let id = nexthop.id;
         if !nexthop.ours {
             if let Some(gid) = self.nmap.foreign_object(id) {
@@ -5734,6 +5738,7 @@ impl Rib {
                 if foreign_unreachable(&route) {
                     return;
                 }
+                self.nexthop_object_named(&route.entry);
                 if route.legacy_static {
                     self.legacy_statics
                         .insert((route.table_id, route.prefix, route.entry.metric));
@@ -5859,13 +5864,16 @@ impl Rib {
                 }
             }
             FibMessage::NewNexthop(nexthop) => {
-                self.fib_nexthop_added(nexthop);
+                self.fib_nexthop_added(&nexthop);
+                self.nexthop_object_added(nexthop, false).await;
             }
             FibMessage::DelNexthop(id) => {
                 self.fib_nexthop_removed(id);
+                self.nexthop_objects_gone(&[id]).await;
             }
             FibMessage::KernelNexthop(nexthop) => {
                 self.nmap.reserve(nexthop.id);
+                self.nexthop_object_added(nexthop, true).await;
             }
             // Generic AF_BRIDGE rows are not FDB rows of the bridge or a
             // vxlan device: the copy rtnetlink sends after a driver's own

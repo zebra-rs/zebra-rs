@@ -5,14 +5,17 @@
 //! IPv6 routes it takes along, but not the IPv4 ones: a program that lists
 //! the routes finds them gone, and one that listens is told of the link or
 //! the address only. The RIB draws the conclusion itself here, by the
-//! kernel's rules (`fib_sync_down_dev`, `nexthop_flush_dev`):
+//! kernel's rules (`fib_sync_down_dev`):
 //!
-//! | what happened | routes by next hop | through a next-hop object |
-//! |---|---|---|
-//! | set down | gone with their last live leg | gone with their last leg |
-//! | carrier lost | stay | gone with their last leg |
-//! | last IPv4 address gone | gone with their last live leg | stay |
-//! | deleted | gone, live legs or not | gone with their last leg |
+//! | what happened | its IPv4 routes |
+//! |---|---|
+//! | set down | gone, but for those with a leg alive elsewhere |
+//! | last IPv4 address gone | the same |
+//! | deleted | gone, legs elsewhere or not |
+//! | carrier lost | stay |
+//!
+//! A route through a next-hop object goes with the object, by rules of its
+//! own (`rib::nexthop_object`).
 //!
 //! Moving an interface into a VRF or out of one sets it down and up again,
 //! and the kernel says so.
@@ -34,8 +37,8 @@ pub struct KernelLinks {
     /// One for each leg; 0 for one the kernel did not name the interface
     /// of, which counts as alive. Empty for a discard route.
     links: Vec<u32>,
-    /// The route goes through a next-hop object.
-    object: bool,
+    /// The next-hop object the route goes through, 0 for none.
+    pub object: u32,
 }
 
 /// An IPv4 route in a kernel table that is neither main nor a VRF's, for
@@ -46,11 +49,17 @@ pub struct TableRouteV4 {
     pub links: KernelLinks,
 }
 
+/// Routes the kernel dropped: in the tables of the RIB, and among those
+/// kept for `redistribute table`.
+pub(super) struct LostRoutes {
+    gone: Vec<(u32, Ipv4Net, RibEntry)>,
+    stored: Vec<(u32, Ipv4Net)>,
+}
+
 /// What became of an interface.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Loss {
     Down,
-    Carrier,
     /// Its last IPv4 address is gone.
     Unaddressed,
     Deleted,
@@ -83,22 +92,11 @@ impl KernelLinks {
 
     /// Whether the kernel dropped the route when `loss` came over
     /// `ifindex`. `dead` tells of the other interfaces: whether a next hop
-    /// there, or a next-hop object if the second argument says so, is of no
-    /// use to the kernel.
-    fn lost(&self, ifindex: u32, loss: Loss, dead: impl Fn(u32, bool) -> bool) -> bool {
-        if !self.links.contains(&ifindex) {
-            return false;
-        }
-        let last_leg = || {
-            self.links
-                .iter()
-                .all(|&l| l == ifindex || dead(l, self.object))
-        };
-        match (self.object, loss) {
-            (true, Loss::Unaddressed) | (false, Loss::Carrier) => false,
-            (false, Loss::Deleted) => true,
-            _ => last_leg(),
-        }
+    /// there is of no use to the kernel.
+    fn lost(&self, ifindex: u32, loss: Loss, dead: impl Fn(u32) -> bool) -> bool {
+        self.object == 0
+            && self.links.contains(&ifindex)
+            && (loss == Loss::Deleted || self.links.iter().all(|&l| l == ifindex || dead(l)))
     }
 }
 
@@ -142,10 +140,11 @@ impl Rib {
             (false, true) => {
                 self.ipv4_unaddressed.remove(&ifindex);
             }
-            _ if has_carrier(before) && !has_carrier(now) => {
-                self.ipv4_routes_lost(ifindex, Loss::Carrier).await
-            }
             _ => {}
+        }
+        let keeps_objects = |flags: LinkFlags| flags.is_admin_up() && has_carrier(flags);
+        if keeps_objects(before) && !keeps_objects(now) {
+            self.nexthop_objects_lose_link(ifindex).await;
         }
     }
 
@@ -157,6 +156,7 @@ impl Rib {
     pub(super) async fn ipv4_link_deleted(&mut self, ifindex: u32) {
         self.ipv4_unaddressed.remove(&ifindex);
         self.ipv4_routes_lost(ifindex, Loss::Deleted).await;
+        self.nexthop_objects_lose_link(ifindex).await;
         let connected = |entries: &RibEntries| {
             entries
                 .iter()
@@ -200,21 +200,14 @@ impl Rib {
     /// Take out the routes the kernel dropped with `ifindex`, as if it had
     /// reported each of them.
     async fn ipv4_routes_lost(&mut self, ifindex: u32, loss: Loss) {
-        let dead = |l: u32, object: bool| {
-            if l == 0 {
-                return false;
-            }
-            let Some(flags) = self.links.get(&l).map(|link| link.flags) else {
-                return true;
-            };
-            !flags.is_admin_up()
-                || if object {
-                    !has_carrier(flags)
-                } else {
-                    self.ipv4_unaddressed.contains(&l)
-                }
+        let dead = |l: u32| {
+            l != 0
+                && (self.ipv4_unaddressed.contains(&l)
+                    || self
+                        .links
+                        .get(&l)
+                        .is_none_or(|link| !link.flags.is_admin_up()))
         };
-        let lost = |links: &KernelLinks| links.lost(ifindex, loss, dead);
         // The prefix route of an address goes and comes with the address,
         // which the configuration may be putting back at this moment.
         let of_address = |prefix: &Ipv4Net| {
@@ -226,14 +219,27 @@ impl Rib {
             })
         };
 
+        let lost = self.ipv4_routes_where(|entry, links| {
+            links.lost(ifindex, loss, dead)
+                && !entry.is_some_and(|(prefix, entry)| entry.is_connected() && of_address(prefix))
+        });
+        self.ipv4_routes_drop(lost).await;
+    }
+
+    /// The learned IPv4 routes `lost` says so of, in every table. A route
+    /// kept for `redistribute table` has no entry to show it.
+    pub(super) fn ipv4_routes_where(
+        &self,
+        lost: impl Fn(Option<(&Ipv4Net, &RibEntry)>, &KernelLinks) -> bool,
+    ) -> LostRoutes {
         let mut gone: Vec<(u32, Ipv4Net, RibEntry)> = Vec::new();
         for (table_id, table) in std::iter::once((RT_TABLE_MAIN, &self.table))
             .chain(self.vrf_tables.iter().map(|(id, t)| (*id, &t.table)))
         {
             for (prefix, entries) in table.iter() {
                 for entry in entries {
-                    if KernelLinks::of(entry).is_some_and(|links| lost(&links))
-                        && !(entry.is_connected() && of_address(&prefix))
+                    if KernelLinks::of(entry)
+                        .is_some_and(|links| lost(Some((&prefix, entry)), &links))
                     {
                         gone.push((table_id, prefix, entry.clone()));
                     }
@@ -246,15 +252,20 @@ impl Rib {
             .flat_map(|(table_id, routes)| {
                 routes
                     .iter()
-                    .filter(|(_, route)| lost(&route.links))
+                    .filter(|(_, route)| lost(None, &route.links))
                     .map(|(prefix, _)| (*table_id, *prefix))
             })
             .collect();
+        LostRoutes { gone, stored }
+    }
 
+    /// Take `lost` out as if the kernel had reported each deleted.
+    pub(super) async fn ipv4_routes_drop(&mut self, lost: LostRoutes) {
+        let LostRoutes { gone, stored } = lost;
         if !gone.is_empty() || !stored.is_empty() {
             crate::rib_trace!(
                 RibRoute,
-                "ifindex {ifindex} {loss:?}: the kernel dropped {} IPv4 route(s)",
+                "the kernel dropped {} IPv4 route(s) with an interface or next-hop object",
                 gone.len() + stored.len()
             );
         }
