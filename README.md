@@ -38,3 +38,18 @@ Full documentation lives at <https://zebra.rs/docs.html>, including:
   build-host setup script, and the Debian package build.
 - **Configuration** — the candidate/running config model, the CLI, and every
   supported protocol and feature.
+
+## Checking configuration offline
+
+Two flags work on a configuration without starting the daemon. They read
+only the YANG schema (`--yang-path` and `--feature` apply):
+
+- `zebra-rs --check-config FILE` checks a config file in any format
+  `--config-file` takes (CLI, JSON, YAML, set/delete; `-` reads standard
+  input) as a commit would. It exits 0 when the file is valid, 1 when it is
+  not, and 2 when nothing could be checked. `--check-format json` prints
+  `{"file", "valid", "problems": [{"line", "command", "message"}]}`.
+- `zebra-rs --dump-schema` prints, as JSON, the schema tree a YAML or JSON
+  config is checked against: every container, list, leaf, key, type, range,
+  pattern, enumeration and choice, as the daemon resolves them. Generators
+  of typed configuration build on it.

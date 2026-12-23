@@ -1771,14 +1771,7 @@ impl ConfigManager {
         &self,
         config: &str,
     ) -> Result<(ConfigFormat, Vec<String>), Vec<DocError>> {
-        let mode = self.modes.get("configure").unwrap();
-        let mut entry: Option<Rc<Entry>> = None;
-        for e in mode.entry.dir.borrow().iter() {
-            if e.name == "set" {
-                entry = Some(e.clone());
-            }
-        }
-        let entry = entry.unwrap();
+        let entry = self.set_entry().unwrap();
 
         let format_type = config_format_type(config);
         let (cmds, doc_errors) = match format_type {
@@ -1791,6 +1784,83 @@ impl ConfigManager {
             return Err(doc_errors);
         }
         Ok((format_type, cmds))
+    }
+
+    /// The `set` subtree of configure mode: the schema a config
+    /// document is walked against, as the daemon resolved it (features,
+    /// augments and, with `--feature sonic`, SONiC's tables included).
+    pub(crate) fn set_entry(&self) -> Option<Rc<Entry>> {
+        let mode = self.modes.get("configure")?;
+        mode.entry
+            .dir
+            .borrow()
+            .iter()
+            .find(|e| e.name == "set")
+            .cloned()
+    }
+
+    /// Everything that would keep the config document `text` from
+    /// being taken by a commit, with nothing dispatched: the keys the
+    /// schema does not know, the lines it refuses, and then what the
+    /// commit itself would refuse ([`Self::commit_check`]). Unlike a
+    /// startup load, nothing is let through with only a warning. This is
+    /// `zebra-rs --check-config`. The document is checked against the
+    /// running config: whatever the candidate held before is discarded,
+    /// and the candidate is left holding the document's lines.
+    pub(crate) fn check_document(&self, text: &str) -> Vec<CheckProblem> {
+        self.store.discard();
+        if first_meaningful_line(text).is_none() {
+            return Vec::new();
+        }
+        let cmds = match self.config_to_commands(text) {
+            Ok((_, cmds)) => cmds,
+            Err(errors) => {
+                return errors
+                    .into_iter()
+                    .map(|e| CheckProblem {
+                        line: e.line,
+                        command: None,
+                        message: e.message,
+                    })
+                    .collect();
+            }
+        };
+        let Some(mode) = self.modes.get("configure") else {
+            return vec![CheckProblem {
+                line: None,
+                command: None,
+                message: "configure mode unavailable".to_string(),
+            }];
+        };
+        let mut problems = Vec::new();
+        for cmd in cmds {
+            let (code, output, _paths) = self.execute(mode, &cmd);
+            if code != ExecCode::Show {
+                let output = output.trim();
+                problems.push(CheckProblem {
+                    line: None,
+                    message: if output.is_empty() {
+                        format!("rejected by the schema: {cmd}")
+                    } else {
+                        format!("rejected by the schema: {cmd}: {output}")
+                    },
+                    command: Some(cmd),
+                });
+            }
+        }
+        // A commit check of a partly taken document would say more about
+        // the lines left out than about the config.
+        if !problems.is_empty() {
+            return problems;
+        }
+        if let Err(e) = self.commit_check() {
+            problems.extend(e.to_string().lines().map(|message| CheckProblem {
+                line: None,
+                command: None,
+                message: message.to_string(),
+            }));
+        }
+        problems
     }
 
     pub fn load_config(&self) {
@@ -3448,6 +3518,25 @@ fn render_rejected_commands(config_path: &Path, cmds: &[String]) -> String {
         cmds.len(),
         cmds.join("\n  ")
     )
+}
+
+/// One problem [`ConfigManager::check_document`] found: the source line
+/// when the document parser knows it, the command when a line of the
+/// document was refused, and what is wrong.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct CheckProblem {
+    pub line: Option<usize>,
+    pub command: Option<String>,
+    pub message: String,
+}
+
+impl std::fmt::Display for CheckProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line {
+            Some(line) => write!(f, "line {}: {}", line, self.message),
+            None => write!(f, "{}", self.message),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
