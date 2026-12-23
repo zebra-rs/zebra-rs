@@ -121,6 +121,12 @@ the route target. zebra-rs reads the first two-octet-AS route target in
 sort order: an export policy that adds another one, sorting before
 `<AS>:<vni>`, puts the MAC in the wrong bridge domain.
 
+A PE with a micro-SID locator may name its SIDs with the NEXT-CSID
+behaviors (`uDX2`, `uDX2V`, `uDT2U`, `uDT2M`), as Cisco IOS XR does.
+zebra-rs takes each as the behavior it is a flavor of, and `show bgp evpn`
+prints it by its own name. Its own SIDs keep the `End.` behaviors, with any
+locator.
+
 `show bgp evpn` prints a transposed SID whole, marked `transposed`, and the
 PMSI field as `label`:
 

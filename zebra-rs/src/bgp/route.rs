@@ -12026,8 +12026,8 @@ fn evpn_srv6_sid_info(
     l2_sid_info(evpn_srv6_prefix_sid(rib)?.as_ref(), behavior)
 }
 
-/// The SRv6 L2 Service SID with endpoint `behavior` in `ps`, as it is
-/// carried, with its SID structure.
+/// The SRv6 L2 Service SID with endpoint `behavior`, or its NEXT-CSID
+/// (micro-SID) flavor, in `ps`, as it is carried, with its SID structure.
 fn l2_sid_info(
     ps: &bgp_packet::PrefixSid,
     behavior: u16,
@@ -12039,7 +12039,7 @@ fn l2_sid_info(
             _ => None,
         })
         .flat_map(|svc| svc.sids.iter())
-        .find(|info| info.behavior == behavior)
+        .find(|info| bgp_packet::srv6_behavior_base(info.behavior) == behavior)
         .map(|info| (info.sid, info.structure))
 }
 
@@ -43249,6 +43249,10 @@ mod vxlan_type5_tests {
 #[cfg(test)]
 #[path = "tests/srv6_evpn_transposition.rs"]
 mod srv6_evpn_transposition_tests;
+
+#[cfg(test)]
+#[path = "tests/srv6_usid_behavior.rs"]
+mod srv6_usid_behavior_tests;
 
 #[cfg(test)]
 #[path = "tests/ce_service_sid.rs"]

@@ -38,7 +38,7 @@ fn fresh_bgp() -> Bgp {
 }
 
 /// An Established EVPN peer whose writer channel the test drains.
-fn peer(
+pub(super) fn peer(
     bgp: &mut Bgp,
     addr: &str,
     ebgp: bool,
@@ -370,7 +370,7 @@ async fn reflected_smet_keeps_its_flags() {
 }
 
 /// A BGP instance whose messages to the RIB the test reads back.
-fn bgp_with_rib() -> (Bgp, mpsc::UnboundedReceiver<crate::rib::client::RibInbound>) {
+pub(super) fn bgp_with_rib() -> (Bgp, mpsc::UnboundedReceiver<crate::rib::client::RibInbound>) {
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
     let client =
         crate::rib::client::RibClient::new(inbound_tx, crate::rib::client::ProtoId::from_raw(0));
@@ -1924,7 +1924,7 @@ async fn no_leaf_label_outside_mpls() {
 }
 
 /// Feed a received EVPN route (or its withdrawal) from `from`.
-fn feed_evpn(bgp: &mut Bgp, from: usize, route: EvpnRoute, attr: Option<BgpAttr>) {
+pub(super) fn feed_evpn(bgp: &mut Bgp, from: usize, route: EvpnRoute, attr: Option<BgpAttr>) {
     let mut top = BgpTop {
         router_id: &bgp.router_id,
         srv6_ipv6_export: bgp.srv6_ipv6_export.as_ref(),
@@ -1980,7 +1980,7 @@ fn leaf_ad_route(pe: &str, label: u32) -> (EvpnRoute, BgpAttr) {
 }
 
 /// A remote PE's MPLS IMET for VNI 100 with BUM `label`.
-fn mpls_imet_route(pe: &str, label: u32) -> (EvpnRoute, BgpAttr) {
+pub(super) fn mpls_imet_route(pe: &str, label: u32) -> (EvpnRoute, BgpAttr) {
     let rd = rd_from_router_id_vni(pe.parse().unwrap(), 100).unwrap();
     let route = EvpnRoute::Multicast(bgp_packet::EvpnMulticast {
         id: 0,
