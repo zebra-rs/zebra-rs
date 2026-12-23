@@ -1540,8 +1540,12 @@ pub fn auth_set_send_only(cfg: &mut IsisAuthConfig, args: &mut Args, op: ConfigO
 /// Mirrors BGP's `policy_attach_msgs`. Always-Unregister-before-
 /// Register avoids the watcher-leak that would otherwise occur on a
 /// rename.
+///
+/// `proto` is the instance's proto label: the policy actor answers the
+/// client that has the name, and the instance of a VRF is not "isis".
 pub(crate) fn auth_key_chain_attach_msgs(
     policy_tx: &tokio::sync::mpsc::UnboundedSender<crate::policy::Message>,
+    proto: &str,
     ident: usize,
     scope: crate::policy::KeyChainScope,
     prior: Option<String>,
@@ -1553,7 +1557,7 @@ pub(crate) fn auth_key_chain_attach_msgs(
     let policy_type = crate::policy::PolicyType::KeyChain(scope);
     if let Some(prior_name) = prior {
         let _ = policy_tx.send(crate::policy::Message::Unregister {
-            proto: "isis".to_string(),
+            proto: proto.to_string(),
             name: prior_name,
             ident,
             policy_type,
@@ -1561,7 +1565,7 @@ pub(crate) fn auth_key_chain_attach_msgs(
     }
     if let Some(new_name) = new {
         let _ = policy_tx.send(crate::policy::Message::Register {
-            proto: "isis".to_string(),
+            proto: proto.to_string(),
             name: new_name,
             ident,
             policy_type,
@@ -1578,6 +1582,7 @@ pub(crate) fn auth_set_key_chain(
     args: &mut Args,
     op: ConfigOp,
     policy_tx: &tokio::sync::mpsc::UnboundedSender<crate::policy::Message>,
+    proto: &str,
     ident: usize,
     scope: crate::policy::KeyChainScope,
 ) -> Option<()> {
@@ -1588,7 +1593,7 @@ pub(crate) fn auth_set_key_chain(
         None
     };
     cfg.key_chain = new.clone();
-    auth_key_chain_attach_msgs(policy_tx, ident, scope, prior, new);
+    auth_key_chain_attach_msgs(policy_tx, proto, ident, scope, prior, new);
     Some(())
 }
 
@@ -1621,6 +1626,7 @@ fn config_area_password_key_chain(isis: &mut Isis, mut args: Args, op: ConfigOp)
         &mut args,
         op,
         &isis.policy_tx,
+        &isis.proto_label,
         0,
         crate::policy::KeyChainScope::IsisAreaPw,
     )
@@ -1651,6 +1657,7 @@ fn config_domain_password_key_chain(isis: &mut Isis, mut args: Args, op: ConfigO
         &mut args,
         op,
         &isis.policy_tx,
+        &isis.proto_label,
         0,
         crate::policy::KeyChainScope::IsisDomainPw,
     )
@@ -3136,3 +3143,7 @@ mod multi_topology_config_tests;
 #[cfg(test)]
 #[path = "tests/redistribute_policy.rs"]
 mod redistribute_policy_tests;
+
+#[cfg(test)]
+#[path = "tests/vrf_key_chain.rs"]
+mod vrf_key_chain_tests;
