@@ -242,6 +242,7 @@ fn vpn_nexthop(route: &BmpRoute, attr: &BgpAttr) -> Option<IpAddr> {
 pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
     let family = route.family;
     let mut nlri = BytesMut::new();
+    let mut evpn_attr = None;
     match &route.nlri {
         BmpNlri::Prefix { rd, prefix, label } => put_nlri(
             &mut nlri,
@@ -257,7 +258,11 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
             if let Some(id) = route.path_id {
                 nlri.put_u32(id);
             }
-            evpn.nlri_emit(&mut nlri);
+            if let Some(attr) = &route.attr {
+                evpn_attr = Some(attr.emit_evpn_announcement(evpn, &mut nlri));
+            } else {
+                evpn.nlri_emit(&mut nlri);
+            }
         }
         // The same for a MUP route (draft-ietf-bess-mup-safi §3.1:
         // architecture type, route type, length, and what the type
@@ -401,6 +406,7 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
                 Some(BgpNexthop::Evpn(IpAddr::V6(nexthop))) => Nexthop::V6(nexthop),
                 _ => Nexthop::V4(Ipv4Addr::UNSPECIFIED),
             };
+            let attr = evpn_attr.as_deref().unwrap_or(attr);
             reach(family, &beside_mp_reach(attr), nexthop, &nlri)
         }
         // A MUP route keeps its next hop in its attributes too, as an
@@ -1413,7 +1419,7 @@ pub(super) mod tests {
     /// label: type 2, 33 octets — the distinguisher, no Ethernet
     /// Segment, tag 0, a MAC address of 48 bits, no IP address, and
     /// three octets of label.
-    fn evpn_nlri(label: u8) -> Vec<u8> {
+    fn evpn_nlri(field: [u8; 3]) -> Vec<u8> {
         octets(&[
             &[2, 33],
             &RD,
@@ -1421,7 +1427,7 @@ pub(super) mod tests {
             &[0; 4],
             &[48, 2, 0, 0, 0, 0, 1],
             &[0],
-            &[0, 0, label],
+            &field,
         ])
     }
 
@@ -1439,7 +1445,7 @@ pub(super) mod tests {
         assert_eq!(types, [1, 2, 14], "no NEXT_HOP beside the MP_REACH_NLRI");
         assert_eq!(
             attribute(&pdu, 14),
-            octets(&[&[0, 25, 70, 4, 192, 0, 2, 1, 0], &evpn_nlri(100)])
+            octets(&[&[0, 25, 70, 4, 192, 0, 2, 1, 0], &evpn_nlri([0, 6, 0x40])])
         );
 
         let nexthop: Ipv6Addr = "2001:db8::1".parse().unwrap();
@@ -1452,7 +1458,7 @@ pub(super) mod tests {
         // No SNPA; then the route, three octets longer by its second
         // label.
         assert_eq!(value[20..23], [0, 2, 36]);
-        assert_eq!(value[value.len() - 6..], [0, 0, 100, 0, 0x13, 0x88]);
+        assert_eq!(value[value.len() - 6..], [0, 6, 0x40, 1, 0x38, 0x80]);
         let Some(MpReachAttr::Evpn { nhop, updates, .. }) = decode(&pdu).mp_update else {
             panic!("MP_REACH_NLRI for EVPN");
         };
@@ -1472,7 +1478,7 @@ pub(super) mod tests {
         let pdu = super::route(&route).unwrap();
         assert_eq!(
             attribute(&pdu, 14),
-            octets(&[&[0, 25, 70, 4, 0, 0, 0, 0, 0], &evpn_nlri(100)])
+            octets(&[&[0, 25, 70, 4, 0, 0, 0, 0, 0], &evpn_nlri([0, 6, 0x40])])
         );
     }
 
@@ -1504,7 +1510,7 @@ pub(super) mod tests {
                 octets(&[
                     &[0, 25, 70, 4, 192, 0, 2, 1, 0],
                     &[0, 0, 0, id],
-                    &evpn_nlri(100)
+                    &evpn_nlri([0, 6, 0x40])
                 ])
             );
             let Some(MpReachAttr::Evpn { updates, .. }) = decode_add_path(&pdu).mp_update else {
@@ -1515,7 +1521,7 @@ pub(super) mod tests {
             let pdu = super::route(&with_path_id(evpn(None, None), u32::from(id))).unwrap();
             assert_eq!(
                 attribute(&pdu, 15),
-                octets(&[&[0, 25, 70], &[0, 0, 0, id], &evpn_nlri(100)])
+                octets(&[&[0, 25, 70], &[0, 0, 0, id], &evpn_nlri([0, 0, 100])])
             );
         }
     }
@@ -1530,7 +1536,7 @@ pub(super) mod tests {
         assert_eq!(types, [15]);
         assert_eq!(
             attribute(&pdu, 15),
-            octets(&[&[0, 25, 70], &evpn_nlri(100)])
+            octets(&[&[0, 25, 70], &evpn_nlri([0, 0, 100])])
         );
         let Some(MpUnreachAttr::Evpn(withdrawn)) = decode(&pdu).mp_withdraw else {
             panic!("MP_UNREACH_NLRI for EVPN");
