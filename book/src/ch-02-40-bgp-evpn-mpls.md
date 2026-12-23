@@ -73,12 +73,23 @@ only the service's name.
 That last row is the encapsulation signal itself: RFC 8365 §5.1.3 makes MPLS
 the default and marks it by *omitting* the Encapsulation extended community.
 zebra-rs reads a received route the same way (and also accepts an explicit
-tunnel type 10), so a route reflector — which has no `encapsulation` of its
+tunnel type 10, alone or beside MPLS-in-GRE or MPLS-in-UDP), so a route reflector — which has no `encapsulation` of its
 own — classifies traffic exactly as a PE does. Flood state is partitioned by
 the same classification: an IMET carrying an MPLS BUM label populates only
 MPLS replication slots and never enters the VXLAN head-end flood set (an
 `End.DT2M`-bearing IMET likewise stays out), so a mixed-encapsulation fabric
 cannot deliver a BUM frame twice.
+
+The signal also decides how the three-octet service field is read. An MPLS
+label is in its high-order 20 bits (RFC 7432 §9.2.1): label 24001 goes out as
+`05 dc 10`. A VNI fills all 24 bits. So a VXLAN PE has to send the
+Encapsulation community, and a policy (`set ext-community`) or another router
+must not take it off on the way: without it zebra-rs reads the VNI as a label,
+and a route reflector does not pass the field on unchanged.
+
+> **Upgrading.** Up to v26.12.4 zebra-rs sent the label in the low-order bits.
+> PEs on either side of the change read each other's labels wrong, so upgrade
+> all the PEs and route reflectors of an EVPN over MPLS fabric together.
 
 ## Forwarding
 

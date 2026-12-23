@@ -33,27 +33,41 @@ pub enum Ipv4MpReachNextHop {
 // EVPN shares three octets between labels, VNIs and transposed SID bits.
 // Only the complete UPDATE supplies the encapsulation context. Standalone
 // NLRI/PMSI codecs and MP_UNREACH (no path attributes) retain raw fields.
-fn evpn_mpls(attr: &BgpAttr) -> bool {
-    use crate::{PrefixSidTlv, TunnelType};
-    if attr.prefix_sid.as_ref().is_some_and(|sid| {
-        sid.tlvs.iter().any(|t| {
-            matches!(
-                t,
-                PrefixSidTlv::Srv6L2Service(_) | PrefixSidTlv::Srv6L3Service(_)
-            )
-        })
-    }) {
-        return false;
-    }
-    // RFC 8365: MPLS is the default when no Encapsulation EC is present.
-    !attr.ecom.iter().flat_map(|ecs| &ecs.0).any(|ec| {
-        ec.high_type == 3
-            && ec.low_type == 12
-            && u16::from_be_bytes([ec.val[4], ec.val[5]]) != TunnelType::Mpls as u16
-    })
-}
-
 impl BgpAttr {
+    /// Whether the three-octet service field of an EVPN route with these
+    /// attributes is an MPLS label, in the high-order 20 bits, rather than
+    /// a 24-bit VNI or an SRv6 SID's Function.
+    ///
+    /// It says how to read the field, not that plain MPLS reaches the PE:
+    /// a route with only an MPLS-in-GRE or MPLS-in-UDP encapsulation has a
+    /// label too.
+    pub fn evpn_field_is_mpls_label(&self) -> bool {
+        use crate::{PrefixSidTlv, TunnelType};
+        if self.prefix_sid.as_ref().is_some_and(|sid| {
+            sid.tlvs.iter().any(|t| {
+                matches!(
+                    t,
+                    PrefixSidTlv::Srv6L2Service(_) | PrefixSidTlv::Srv6L3Service(_)
+                )
+            })
+        }) {
+            return false;
+        }
+        // RFC 8365 §5.1.3: MPLS is the default when no Encapsulation EC is
+        // present. §6: a PE may list several encapsulations, MPLS and
+        // MPLS over GRE for example, but never VXLAN beside MPLS.
+        self.ecom
+            .iter()
+            .flat_map(|ecs| &ecs.0)
+            .filter(|ec| ec.high_type == 3 && ec.low_type == 12)
+            .all(|ec| {
+                matches!(
+                    TunnelType::try_from(u16::from_be_bytes([ec.val[4], ec.val[5]])),
+                    Ok(TunnelType::Mpls | TunnelType::MplsGre | TunnelType::MplsUdp)
+                )
+            })
+    }
+
     fn evpn_wire_attrs(&self, mpls: bool) -> Cow<'_, Self> {
         let mut wire = Cow::Borrowed(self);
         if mpls
@@ -72,7 +86,7 @@ impl BgpAttr {
         route: &crate::EvpnRoute,
         buf: &mut BytesMut,
     ) -> Cow<'_, Self> {
-        let mpls = evpn_mpls(self);
+        let mpls = self.evpn_field_is_mpls_label();
         route.emit_service_nlri(buf, mpls);
         self.evpn_wire_attrs(mpls)
     }
@@ -145,7 +159,11 @@ impl UpdatePacket {
         let Some(MpReachAttr::Evpn { updates, .. }) = &mut self.mp_update else {
             return;
         };
-        let Some(attr) = self.bgp_attr.as_mut().filter(|a| evpn_mpls(a)) else {
+        let Some(attr) = self
+            .bgp_attr
+            .as_mut()
+            .filter(|a| a.evpn_field_is_mpls_label())
+        else {
             return;
         };
         for route in updates {
@@ -387,7 +405,10 @@ impl UpdatePacket {
         if updates.is_empty() {
             return None;
         }
-        let mpls = self.bgp_attr.as_ref().is_some_and(evpn_mpls);
+        let mpls = self
+            .bgp_attr
+            .as_ref()
+            .is_some_and(BgpAttr::evpn_field_is_mpls_label);
 
         let mut buf = FixedBuf::new(self.max_packet_size);
         let header: BytesMut = self.header.clone().into();

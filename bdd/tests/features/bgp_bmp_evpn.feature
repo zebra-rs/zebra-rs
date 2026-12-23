@@ -116,14 +116,16 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
     And command "grep peer_up.peer=0.0.0.0 /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "sent_caps=1,65 sent_mp=25/70"
     # What z2 sent, a route type at a time: the station behind it under the
     # VNI as its label, the flood list, which has no label, and the prefix
-    # of its VRF under the VRF's distinguisher and label. Before policy the
-    # path is empty, after it 65099.
+    # of its VRF under the VRF's distinguisher and label. The station writes
+    # the three octets of the label field as one number: a VNI fills them,
+    # and an MPLS label has the high-order 20 bits (RFC 9136 §3.1), so 24000
+    # is 384000 (0x05dc00). Before policy the path is empty, after it 65099.
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65001 bgp_id=192.168.50.2 time=zero view=pre family=evpn announce=[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02] label=10 as_path=empty next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=zero view=pre family=evpn announce=[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2] as_path=empty next_hop=192.168.50.2"
-    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=zero view=pre family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.1.0] label=24000 as_path=empty next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=zero view=pre family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.1.0] label=384000 as_path=empty next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=zero view=post family=evpn announce=[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02] label=10 as_path=65099 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=zero view=post family=evpn announce=[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2] as_path=65099 next_hop=192.168.50.2"
-    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=zero view=post family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.1.0] label=24000 as_path=65099 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=zero view=post family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.1.0] label=384000 as_path=65099 next_hop=192.168.50.2"
     # The unicast route of the prefix is a route of another family.
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=zero view=pre announce=10.2.1.0/24 as_path=empty next_hop=192.168.50.2"
     # Each RIB is closed for the family.
@@ -135,7 +137,7 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=zero family=evpn announce=[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1] as_path=empty next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=zero family=evpn announce=[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02] label=10 as_path=65099 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=zero family=evpn announce=[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2] as_path=65099 next_hop=192.168.50.2"
-    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=zero family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.1.0] label=24000 as_path=65099 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=zero family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.1.0] label=384000 as_path=65099 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=zero eor=evpn"
     # What the station holds of z2: the EVPN routes it sent and what policy
     # left of them, next to the one unicast route.
@@ -143,7 +145,7 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/evpn routes=3 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre routes=1 eor=ipv4 prefixes=10.2.1.0/24"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/evpn route=[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02] label=10 as_path=empty next_hop=192.168.50.2"
-    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/evpn route=[65001:22][5]:[0]:[24]:[10.2.1.0] label=24000 as_path=65099 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/evpn route=[65001:22][5]:[0]:[24]:[10.2.1.0] label=384000 as_path=65099 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/post/evpn route=[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2] as_path=65099 next_hop=192.168.50.2"
     # And of z1's Loc-RIB: the routes of three distinguishers in one table.
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/evpn routes=5 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
@@ -224,9 +226,9 @@ Feature: BGP Monitoring Protocol — EVPN (RFC 7854, RFC 7432)
   Scenario: An IP Prefix route is told with the label of its VRF
     Given the test topology exists
     When I apply command "set router bgp vrf vrf-blue afi-safi ipv4 network 10.2.2.0/24" in namespace "z2"
-    Then command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=pre family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.2.0] label=24000 as_path=empty next_hop=192.168.50.2"
-    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=post family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.2.0] label=24000 as_path=65099 next_hop=192.168.50.2"
-    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.2.0] label=24000 as_path=65099 next_hop=192.168.50.2"
+    Then command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=pre family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.2.0] label=384000 as_path=empty next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "bgp_id=192.168.50.2 time=set view=post family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.2.0] label=384000 as_path=65099 next_hop=192.168.50.2"
+    And command "cat /tmp/bgp_bmp_evpn.log" in namespace "h1" should eventually contain "peer_type=3 as=65001 bgp_id=192.168.50.1 time=set family=evpn announce=[65001:22][5]:[0]:[24]:[10.2.2.0] label=384000 as_path=65099 next_hop=192.168.50.2"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/pre/evpn routes=4 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[65001:22][5]:[0]:[24]:[10.2.2.0],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     And command "cat /tmp/bgp_bmp_evpn.log.rib" in namespace "h1" should eventually contain "conn=1 table=loc_rib/evpn routes=6 eor=evpn prefixes=[65001:22][5]:[0]:[24]:[10.2.1.0],[65001:22][5]:[0]:[24]:[10.2.2.0],[192.168.50.1:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:01],[192.168.50.1:10][3]:[0]:[32]:[192.168.50.1],[192.168.50.2:10][2]:[0]:[48]:[aa:bb:cc:dd:ee:02],[192.168.50.2:10][3]:[0]:[32]:[192.168.50.2]"
     When I apply command "delete router bgp vrf vrf-blue afi-safi ipv4 network 10.2.2.0/24" in namespace "z2"

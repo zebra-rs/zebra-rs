@@ -126,4 +126,6 @@ pub enum TunnelType {
     Mpls = 10,
     #[strum(serialize = "MPLS-in-GRE")]
     MplsGre = 11,
+    #[strum(serialize = "MPLS-in-UDP")]
+    MplsUdp = 13,
 }
