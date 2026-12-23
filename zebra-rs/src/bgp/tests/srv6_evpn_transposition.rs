@@ -99,7 +99,7 @@ fn an_l2_sid_that_does_not_transpose_goes_whole_with_no_label() {
             panic!("an L2 Service TLV");
         };
         assert_eq!(svc.sids[0].sid, whole_sid());
-        // The route keeps the field it had before transposition: the VNI.
+        // The caller supplies the route-specific whole-SID field.
         assert_eq!(label, None);
     }
 }
@@ -154,7 +154,7 @@ fn an_frr_or_vendor_shaped_label_field_reads_the_same() {
 
 #[test]
 fn an_older_zebra_rs_type2_still_names_its_vni_in_label1() {
-    // Whole SID, the VNI in Label1: `transposition false`, or older zebra-rs.
+    // Whole SID, the VNI in Label1: older zebra-rs.
     let ps = super::super::inst::srv6_l2_service_prefix_sid(
         whole_sid(),
         Some(structure()),

@@ -135,7 +135,7 @@ impl Engine {
         attr: &BgpAttr,
         peer: &PeerView,
     ) -> mlua::Result<ImportOutcome> {
-        let prefix_t = marshal::evpn_prefix_table(&self.lua, route)?;
+        let prefix_t = marshal::evpn_prefix_table(&self.lua, route, attr)?;
         self.run_import_prefix(name, prefix_t, attr, peer)
     }
 
@@ -167,7 +167,7 @@ impl Engine {
         attr: &BgpAttr,
         peer: &PeerView,
     ) -> mlua::Result<ImportOutcome> {
-        let prefix_t = marshal::evpn_prefix_table(&self.lua, route)?;
+        let prefix_t = marshal::evpn_prefix_table(&self.lua, route, attr)?;
         self.run_hook(name, "adj_rib_out", prefix_t, attr, peer)
     }
 
@@ -243,7 +243,7 @@ impl Engine {
         attr: &BgpAttr,
         peer: &PeerView,
     ) -> mlua::Result<()> {
-        let prefix_t = marshal::evpn_prefix_table(&self.lua, route)?;
+        let prefix_t = marshal::evpn_prefix_table(&self.lua, route, attr)?;
         self.run_withdraw_prefix(name, prefix_t, attr, peer)
     }
 
@@ -1054,6 +1054,64 @@ mod tests {
         assert_eq!(
             loc_rib_import_evpn("evpn", &mac, &BgpAttr::default(), &peer()).action,
             Action::NoMatch
+        );
+    }
+
+    /// A Type-2 with a whole SRv6 SID has Implicit NULL (0x30) in its label
+    /// field: `prefix.evpn.vni` is the route target's VNI, as in the native
+    /// `match evpn vni`.
+    #[test]
+    fn evpn_import_reads_the_vni_of_an_srv6_mac() {
+        use bgp_packet::{
+            EvpnMac, PrefixSid, PrefixSidTlv, SRV6_BEHAVIOR_END_DT2U, Srv6ServiceTlv, Srv6SidInfo,
+        };
+        let _g = install_one(
+            "evpn_srv6",
+            r#"
+            function loc_rib_import(prefix, attributes, peer, FAIL, NOMATCH, MATCH, CHANGE)
+                if prefix.evpn.vni == 100 then
+                    return { action = FAIL }
+                end
+                return { action = NOMATCH }
+            end
+        "#,
+        );
+        let mac = EvpnRoute::Mac(EvpnMac {
+            label2: None,
+            ip: None,
+            id: 0,
+            rd: "65000:1".parse().unwrap(),
+            esi: [0; 10],
+            ether_tag: 0,
+            mac: [2, 0, 0, 0, 1, 1],
+            vni: 0x30,
+        });
+        let attr = BgpAttr {
+            ecom: Some(ExtCommunity::from([ExtCommunityValue {
+                high_type: 0x00,
+                low_type: 0x02,
+                val: [0xfd, 0xe8, 0, 0, 0, 100],
+            }])),
+            prefix_sid: Some(PrefixSid {
+                tlvs: vec![PrefixSidTlv::Srv6L2Service(Srv6ServiceTlv {
+                    reserved: 0,
+                    sids: vec![Srv6SidInfo {
+                        reserved1: 0,
+                        sid: "fcbb:bbbb:1:41::".parse().unwrap(),
+                        flags: 0,
+                        behavior: SRV6_BEHAVIOR_END_DT2U,
+                        reserved2: 0,
+                        structure: None,
+                        unknown_sub_sub_tlvs: Vec::new(),
+                    }],
+                    unknown_sub_tlvs: Vec::new(),
+                })],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            loc_rib_import_evpn("evpn_srv6", &mac, &attr, &peer()).action,
+            Action::Failure
         );
     }
 

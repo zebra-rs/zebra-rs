@@ -12,7 +12,7 @@ Feature: EVPN over SRv6 SID transposition (RFC 9252 §6)
   its Type-2 the End.DT2U (`fcbb:bbbb:1:41::`) with the Function in Label1.
   z2 must rebuild both SIDs, and keep taking the MAC's VNI from the route
   target, not from Label1. Turned off, the SIDs go whole and the label
-  fields carry the VNI, as older zebra-rs sends and reads them.
+  fields name no VNI: Implicit NULL in Label1, 0 in the PMSI Tunnel.
 
   ```
    z1 [br10: vxlan10 + host0]  ══════  z2 [br10: vxlan10]
@@ -60,12 +60,12 @@ Feature: EVPN over SRv6 SID transposition (RFC 9252 §6)
     Then show command "show l2 mac table" in namespace "z2" should eventually contain "10     aa:bb:cc:dd:ee:01   srv6  fcbb:bbbb:1:41::"
     And show command "show bgp evpn" in namespace "z2" should contain "Remote SID: fcbb:bbbb:1:41:: (End.DT2U, transposed)"
 
-  Scenario: Transposition turned off sends the whole SIDs with the VNI in the label fields
+  Scenario: Transposition turned off sends the whole SIDs with no VNI in the label fields
     Given the test topology exists
     When I apply command "set router bgp segment-routing srv6 transposition false" in namespace "z1"
     Then show command "show bgp evpn" in namespace "z2" should eventually contain "Remote SID: fcbb:bbbb:1:41:: (End.DT2U)"
     And show command "show bgp evpn" in namespace "z2" should eventually contain "Remote SID: fcbb:bbbb:1:40:: (End.DT2M)"
-    And show command "show bgp evpn" in namespace "z2" should contain "PMSI: ingress-replication endpoint:2001:db8::1 vni:10"
+    And show command "show bgp evpn" in namespace "z2" should contain "PMSI: ingress-replication endpoint:2001:db8::1 label:0"
     And show command "show l2 mac table" in namespace "z2" should eventually contain "10     aa:bb:cc:dd:ee:01   srv6  fcbb:bbbb:1:41::"
     # z2 still transposes: z1 rebuilds what z2 sends whatever its own knob says.
     And show command "show bgp evpn" in namespace "z1" should contain "Remote SID: fcbb:bbbb:2:40:: (End.DT2M, transposed)"

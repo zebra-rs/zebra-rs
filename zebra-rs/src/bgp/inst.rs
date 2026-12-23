@@ -409,9 +409,8 @@ fn srv6_transposed_sid(
 /// transposed: the Function's 20-bit Label Value in the high-order bits,
 /// where FRR and the vendor stacks read it (Label1 of a Type-1 or
 /// Type-2, the PMSI Tunnel label of a Type-3). `None` for the label when
-/// the SID goes whole; the route then keeps the label field it carried
-/// before transposition (the VNI), which older zebra-rs reads and an RFC
-/// 9252 receiver ignores.
+/// the SID goes whole. Callers supply Implicit NULL for A-D and MAC/IP
+/// routes or zero for ingress replication.
 pub(super) fn srv6_l2_evpn_service(
     sid: std::net::Ipv6Addr,
     structure: Option<crate::rib::SidStructure>,

@@ -104,8 +104,8 @@ router:
         transposition: false
 ```
 
-`transposition false` sends the whole SIDs with the VNI in the label
-fields, as zebra-rs did before. Set it while older zebra-rs PEs remain:
+`transposition false` sends the whole SIDs, with Implicit NULL in Label1
+and 0 in the PMSI Tunnel label. Set it while older zebra-rs PEs remain:
 they take a transposed route's Function for its VNI. Changing it
 re-advertises the routes in place, with no session reset. The same knob
 covers L3VPN and EVPN Type-5
@@ -115,6 +115,12 @@ is the End.DT2M of an IMET whose PMSI tunnel is not ingress replication.
 The E-Tree leaf-label route is not transposed: its End.DT2M carries the
 leaf argument whole.
 
+Either way the label fields name no VNI, and a route with an SRv6 SID
+carries no VXLAN Encapsulation community, so a receiver takes the VNI from
+the route target. zebra-rs reads the first two-octet-AS route target in
+sort order: an export policy that adds another one, sorting before
+`<AS>:<vni>`, puts the MAC in the wrong bridge domain.
+
 `show bgp evpn` prints a transposed SID whole, marked `transposed`, and the
 PMSI field as `label`:
 
@@ -122,7 +128,7 @@ PMSI field as `label`:
  *>  [3]:[0]:[128]:[2001:db8::1]
                     2001:db8::1                0    100      0 i
                     Remote SID: fcbb:bbbb:1:40:: (End.DT2M, transposed)
-                    Extended community: RT:65001:10 ET:8
+                    Extended community: RT:65001:10
                     PMSI: ingress-replication endpoint:2001:db8::1 label:16384
 ```
 
@@ -160,17 +166,17 @@ Route Distinguisher: 10.0.0.1:100
  *>  [2]:[0]:[48]:[ce:c5:b5:8f:b5:e4]
                     2001:db8::1                0         32768 i
                     Local SID: fcbb:bbbb:1:41:: (End.DT2U, transposed)
-                    Extended community: RT:65001:100 ET:8
+                    Extended community: RT:65001:100
  *>  [3]:[0]:[128]:[2001:db8::1]
                     2001:db8::1                0         32768 i
                     Local SID: fcbb:bbbb:1:40:: (End.DT2M, transposed)
-                    Extended community: RT:65001:100 ET:8
+                    Extended community: RT:65001:100
                     PMSI: ingress-replication endpoint:2001:db8::1 label:16384
 Route Distinguisher: 10.0.0.2:100
  *>  [2]:[0]:[48]:[ca:c4:f0:78:ef:a5]
                     2001:db8::2                0    100      0 i
                     Remote SID: fcbb:bbbb:2:41:: (End.DT2U, transposed)
-                    Extended community: RT:65001:100 ET:8
+                    Extended community: RT:65001:100
 ```
 
 The engine's FDB shows the split — locally-learned MACs with an age,

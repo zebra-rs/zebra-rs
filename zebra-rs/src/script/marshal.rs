@@ -17,6 +17,7 @@ use ipnet::IpNet;
 use mlua::{Lua, Table};
 
 use super::PeerView;
+use crate::bgp::route::evpn_vni_of;
 
 /// Format a 6-octet MAC as `aa:bb:cc:dd:ee:ff`.
 fn mac_str(mac: &[u8; 6]) -> String {
@@ -29,8 +30,11 @@ fn mac_str(mac: &[u8; 6]) -> String {
 /// Build the `prefix` table for an EVPN route: `afi = "evpn"`, a
 /// human-readable `network`, and a structured `evpn` sub-table. For a
 /// Type-2 (MAC) route the script gets `prefix.evpn.mac` / `.vni` directly
-/// (no brittle `tostring(network):match(...)` regex, unlike FRR).
-pub fn evpn_prefix_table(lua: &Lua, route: &EvpnRoute) -> mlua::Result<Table> {
+/// (no brittle `tostring(network):match(...)` regex, unlike FRR). `.vni` is
+/// what the native `match evpn vni` compares: an SRv6 route's label field
+/// carries its SID's Function or Implicit NULL, so its VNI comes from the
+/// route target in `attr`. 0 when the route names none.
+pub fn evpn_prefix_table(lua: &Lua, route: &EvpnRoute, attr: &BgpAttr) -> mlua::Result<Table> {
     let table = lua.create_table()?;
     table.set("afi", "evpn")?;
     let evpn = lua.create_table()?;
@@ -54,7 +58,7 @@ pub fn evpn_prefix_table(lua: &Lua, route: &EvpnRoute) -> mlua::Result<Table> {
             evpn.set("rd", m.rd.to_string())?;
             evpn.set("ether_tag", m.ether_tag)?;
             evpn.set("mac", mac_str(&m.mac))?;
-            evpn.set("vni", m.vni)?;
+            evpn.set("vni", evpn_vni_of(route, attr).unwrap_or(0))?;
             format!("[2]:[{}]:[{}]", m.ether_tag, mac_str(&m.mac))
         }
         EvpnRoute::Multicast(m) => {
