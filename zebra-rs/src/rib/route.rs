@@ -446,7 +446,7 @@ impl Rib {
     /// the link was down) and the kernel-driven DelAddr recovery
     /// path. Caller is responsible for the recovery decision; this
     /// helper just performs the netlink call and logs the outcome.
-    async fn addr_reinstall(&self, ifindex: u32, link_name: &str, addr: &IpNet) {
+    async fn addr_reinstall(&mut self, ifindex: u32, link_name: &str, addr: &IpNet) {
         match addr {
             IpNet::V4(net) => {
                 crate::rib_trace!(
@@ -462,6 +462,7 @@ impl Rib {
                         net,
                         e
                     );
+                    return;
                 }
             }
             IpNet::V6(net) => {
@@ -478,8 +479,19 @@ impl Rib {
                         net,
                         e
                     );
+                    return;
                 }
             }
+        }
+        // The kernel does not report our own IPv4 address to us, as it does
+        // an IPv6 one: it is held from here on.
+        if matches!(addr, IpNet::V4(_)) {
+            if let Some(link) = self.links.get_mut(&ifindex)
+                && let Some(held) = link.addr4.iter_mut().find(|a| a.addr == *addr)
+            {
+                held.fib = true;
+            }
+            self.ipv4_unaddressed.remove(&ifindex);
         }
     }
 
@@ -490,7 +502,7 @@ impl Rib {
     ///
     /// Returns `true` when the caller should *skip* the normal
     /// `addr_del` teardown path: either we re-installed the address
-    /// (kernel will echo NewAddr to flip `fib` back to true) or the
+    /// (an IPv6 one is `fib` again when the kernel reports it) or the
     /// suppression policy decided to leave it absent. Returns `false`
     /// when the address was kernel-only — caller falls through to the
     /// existing `addr_del` flow.
@@ -573,12 +585,7 @@ impl Rib {
                     prefix,
                     state.history.len(),
                 );
-                // Drop the &mut self borrow held by `state` before
-                // calling the FibHandle.
-                let _ = state;
-                self.addr_reinstall(ifindex, &link_name, &prefix).await;
-                // Mark fib=false until the kernel echoes back the
-                // NewAddr we just triggered.
+                // Not held until it is back.
                 if let Some(link) = self.links.get_mut(&ifindex) {
                     let bucket = if matches!(prefix, IpNet::V4(_)) {
                         &mut link.addr4
@@ -589,6 +596,7 @@ impl Rib {
                         e.fib = false;
                     }
                 }
+                self.addr_reinstall(ifindex, &link_name, &prefix).await;
                 true
             }
         }
@@ -616,62 +624,9 @@ impl Rib {
         {
             self.connected_route_del(ifindex, addr.addr, vrf_id).await;
         }
-        // Remove DHCP and Kernel routes.
-        #[cfg(any())]
-        for (prefix, rib) in self.table.iter() {
-            for entry in rib.iter() {
-                if entry.rtype == RibType::Dhcp || entry.rtype == RibType::Kernel {
-                    match &entry.nexthop {
-                        Nexthop::Link(_) => {
-                            //
-                        }
-                        Nexthop::Uni(uni) => {
-                            if uni.ifindex() == Some(ifindex) {
-                                let msg = Message::Ipv4Del {
-                                    prefix: *prefix,
-                                    rib: entry.clone(),
-                                };
-                                self.tx.send(msg).unwrap();
-                            }
-                        }
-                        Nexthop::List(_list) => {
-                            //
-                        }
-                        Nexthop::Multi(_multi) => {
-                            //
-                        }
-                    }
-                }
-            }
-        }
-        // Remove IPv6 DHCP and Kernel routes.
-        #[cfg(any())]
-        for (prefix, rib) in self.table_v6.iter() {
-            for entry in rib.iter() {
-                if entry.rtype == RibType::Dhcp || entry.rtype == RibType::Kernel {
-                    match &entry.nexthop {
-                        Nexthop::Link(_) => {
-                            //
-                        }
-                        Nexthop::Uni(uni) => {
-                            if uni.ifindex() == Some(ifindex) {
-                                let msg = Message::Ipv6Del {
-                                    prefix: *prefix,
-                                    rib: entry.clone(),
-                                };
-                                self.tx.send(msg).unwrap();
-                            }
-                        }
-                        Nexthop::List(_list) => {
-                            //
-                        }
-                        Nexthop::Multi(_multi) => {
-                            //
-                        }
-                    }
-                }
-            }
-        }
+        // The routes other programs put on the link are not looked at here:
+        // the kernel keeps them when only the carrier is gone, and those it
+        // drops are taken out as it says why (`rib::link_loss`).
 
         // Resolve RIB. The first sync pass invalidates groups whose
         // egress link just went down; recursive groups (a static via
@@ -4491,6 +4446,7 @@ mod tests {
             metric: 20,
             nexthops: vec![leg_a, leg_b],
             gid: 0,
+            bare_links: Vec::new(),
         });
 
         let mut nmap = NexthopMap::default();

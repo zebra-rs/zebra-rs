@@ -430,6 +430,37 @@ Four things relied on the type of the others:
 IPv6 is unchanged. The kernel reports no scope for it, so an IPv6 `dev X`
 route is `K` as before, and as before no next hop resolves through it.
 
+### 5.7 Routes that go with their interface (built)
+
+Found while testing PR 7. Linux reports a route that is deleted, and an IPv6
+one it drops with its interface, but not an IPv4 one it drops that way. The
+RIB kept those, and every protocol went on announcing them: the host route of
+a container long gone, for one.
+
+`rib/link_loss.rs` draws the conclusion from what Linux does report, and takes
+the routes out as if each had been reported. What goes when, measured on
+Linux 6.8:
+
+| Event | Reported as | Route with its own next hops | Route through a next-hop object |
+|---|---|---|---|
+| Set down | the link, without `IFF_UP` | gone, unless a leg is alive | gone, unless a leg is alive |
+| Moved into or out of a VRF | the link, down and up | as above | as above |
+| Carrier lost | the link, with `IFF_UP` | stays | gone, unless a leg is alive |
+| Last IPv4 address deleted | the address | gone, unless a leg is alive | stays |
+| Deleted | the link | gone, also with a live leg | gone, unless a leg is alive |
+
+- **All tables.** Main, the VRFs', and those kept for `redistribute table`.
+- **In the order of the kernel's messages.** `Message::LinkDown` is queued
+  behind them, and by the time it is handled the interface can be up and the
+  route added again. It also means loss of carrier as much as set down.
+- **No new dump.** Listing the routes again on each event would need no such
+  rules, but a router with a full table and hundreds of containers would list
+  a million routes for each that stops.
+- **Two routes are still missed.** One whose next-hop object somebody deletes
+  (`ip nexthop del`): Linux reports the object only. And one whose preferred
+  source address (`src`) is deleted while the interface has another, on a
+  kernel that does not report it: 6.8 does, older ones did not.
+
 ---
 
 ## 6. Tests
@@ -481,6 +512,7 @@ same burst to arrive, so that it cannot pass on an empty table.
 | 5 (built) | IS-IS applies the redistribute `policy` (§5.4) | – |
 | 6 (built) | `redistribute dhcp` in IS-IS, default instance and VRF (§5.5) | 2, 5 |
 | 7 (built) | Type scope-link routes by protocol number (D6, §5.6) | – |
+| 8 (built) | Drop the IPv4 routes Linux drops with an interface (§5.7). A bug fix on its own | – |
 
 PR 1 is enough for the reporter's lab test, provided they keep
 `redistribute connected` for the scope-link routes until PR 7.

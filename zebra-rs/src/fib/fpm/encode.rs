@@ -590,6 +590,7 @@ mod tests {
             metric: 0,
             nexthops: vec![uni("10.0.0.2", 3), uni("10.0.1.2", 4)],
             gid: 0,
+            bare_links: Vec::new(),
         };
         let e = entry(RibType::Static, Nexthop::Multi(multi));
         let msg = encode_route(RouteOp::Add, &"10.100.2.0/24".parse().unwrap(), &e, 0).unwrap();
@@ -630,6 +631,7 @@ mod tests {
             metric: 0,
             nexthops: vec![uni("2001:db8::2", 3), uni("2001:db8:1::2", 4)],
             gid: 0,
+            bare_links: Vec::new(),
         };
         let e = entry(RibType::Static, Nexthop::Multi(multi));
         let msg = encode_route(RouteOp::Add, &"2001:db8:101::/64".parse().unwrap(), &e, 0).unwrap();

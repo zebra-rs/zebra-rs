@@ -407,6 +407,13 @@ pub struct NexthopMulti {
 
     // Nexthop Group id for multipath.
     pub gid: usize,
+
+    // Of a route another program added: the interfaces of the legs that
+    // have no IPv4 gateway (`nexthop dev X`, `nexthop via inet6 ...`) and
+    // are not in `nexthops`. The route lives as long as one of them does
+    // (`rib::link_loss`).
+    #[serde(skip)]
+    pub bare_links: Vec<u32>,
 }
 
 #[cfg(test)]

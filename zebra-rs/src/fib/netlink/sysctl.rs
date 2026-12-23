@@ -116,6 +116,20 @@ pub fn sysctl_keep_addr_on_down(ifname: &str) -> anyhow::Result<()> {
     sysctl_set_iface("net.ipv6.conf", ifname, "keep_addr_on_down", "1")
 }
 
+/// Whether the kernel keeps the secondary IPv4 addresses of a subnet on
+/// `ifname` when the primary one is deleted, and makes one of them the
+/// primary. Set for all interfaces or for this one.
+pub fn sysctl_promote_secondaries(ifname: &str) -> bool {
+    ["all", ifname].into_iter().any(|name| {
+        std::fs::read_to_string(iface_sysctl_path(
+            "net.ipv4.conf",
+            name,
+            "promote_secondaries",
+        ))
+        .is_ok_and(|value| value.trim() != "0")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CTLNAMES, iface_sysctl_path};

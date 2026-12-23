@@ -6668,10 +6668,18 @@ fn nexthop_of_object(id: u32, nexthops: &BTreeMap<u32, FibNexthop>) -> Option<Ne
     if nexthop.group.is_empty() {
         return uni(&id).map(Nexthop::Uni);
     }
+    let bare_links = nexthop
+        .group
+        .iter()
+        .filter_map(|id| nexthops.get(id))
+        .filter(|member| member.gateway.is_none())
+        .filter_map(|member| member.ifindex)
+        .collect();
     let nexthops: Vec<NexthopUni> = nexthop.group.iter().filter_map(uni).collect();
     (!nexthops.is_empty()).then(|| {
         Nexthop::Multi(NexthopMulti {
             nexthops,
+            bare_links,
             ..Default::default()
         })
     })
@@ -6703,9 +6711,11 @@ pub fn route_from_msg_with(
     // Read it up front: ownership of a leftover depends on the table.
     let mut table_id = msg.header.table as u32;
     let mut srv6 = false;
+    let mut object = false;
     for attr in &msg.attributes {
         match attr {
             RouteAttribute::Table(t) => table_id = *t,
+            attr if route_nhid(attr).is_some() => object = true,
             RouteAttribute::EncapType(RouteLwEnCapType::Seg6 | RouteLwEnCapType::Seg6Local) => {
                 srv6 = true
             }
@@ -6828,6 +6838,7 @@ pub fn route_from_msg_with(
             RouteAttribute::MultiPath(e) => {
                 let mut multi = NexthopMulti::default();
                 for nhop in e.iter() {
+                    let gateways = multi.nexthops.len();
                     for attr in nhop.attributes.iter() {
                         let addr = match attr {
                             RouteAttribute::Gateway(RouteAddress::Inet(n)) => IpAddr::V4(*n),
@@ -6840,6 +6851,9 @@ pub fn route_from_msg_with(
                                 .then_some(nhop.interface_index),
                             ..Default::default()
                         });
+                    }
+                    if multi.nexthops.len() == gateways {
+                        multi.bare_links.push(nhop.interface_index);
                     }
                 }
                 builder = builder.nexthop(Nexthop::Multi(multi));
@@ -6885,6 +6899,7 @@ pub fn route_from_msg_with(
     // The dump lists each IPv4 route at a priority on its own; they sit
     // side by side in the kernel. The monitor sets this from NLM_F_APPEND.
     entry.kernel_append = dump && matches!(prefix, IpNet::V4(_));
+    entry.kernel_object = object;
     if let Some((_, distance)) = leftover {
         entry.stale = true;
         entry.distance = distance;
