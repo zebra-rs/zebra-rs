@@ -83,6 +83,17 @@ impl ExtCommunityValue {
             && self.low_type == ExtCommunitySubType::Color as u8
     }
 
+    /// The Encapsulation extended community (RFC 9012 §4.1).
+    pub fn encapsulation(tunnel: TunnelType) -> Self {
+        let mut val = [0; 6];
+        val[4..].copy_from_slice(&u16::from(tunnel).to_be_bytes());
+        Self {
+            high_type: ExtCommunityType::TransOpaque as u8,
+            low_type: ExtCommunitySubType::Opaque as u8,
+            val,
+        }
+    }
+
     /// Whether this community tells the receiver how to read or install an
     /// EVPN route, as opposed to who imports it: the Encapsulation community
     /// (RFC 9012 §4.1), Default Gateway (RFC 7432 §7.8), and every EVPN one

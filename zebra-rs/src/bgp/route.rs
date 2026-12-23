@@ -27592,14 +27592,7 @@ fn evpn_mpls_bum(rib: &BgpRib) -> Option<(IpAddr, u32)> {
 }
 
 fn evpn_encap_vxlan() -> ExtCommunityValue {
-    let mut encap = ExtCommunityValue {
-        high_type: 0x03,
-        low_type: 0x0c,
-        val: [0; 6],
-    };
-    // Encapsulation type 8 = VXLAN, occupies the trailing 2 octets.
-    encap.val[5] = 8;
-    encap
+    ExtCommunityValue::encapsulation(TunnelType::Vxlan)
 }
 
 /// Review finding #7: the EVPN AddPath fan-out. An AddPath member must

@@ -765,6 +765,13 @@ pub struct PeerConfig {
 }
 
 impl PeerConfig {
+    /// The `default-encapsulation` configured for L2VPN/EVPN.
+    pub fn evpn_default_encap(&self) -> Option<EvpnDefaultEncap> {
+        self.sub
+            .get(&AfiSafi::new(Afi::L2vpn, Safi::Evpn))
+            .and_then(|sub| sub.default_encapsulation)
+    }
+
     /// Record a per-neighbor `afi-safi <name> add-path` statement.
     ///
     /// The verbatim map and the effective value must move together: a
@@ -1010,6 +1017,32 @@ impl AfiSafiEncapType {
     }
 }
 
+/// `afi-safi evpn default-encapsulation`: how to read a route that names no
+/// encapsulation (RFC 8365 §5.1.3). Unset is `Mpls`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EvpnDefaultEncap {
+    Vxlan,
+    Mpls,
+}
+
+impl EvpnDefaultEncap {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "vxlan" => Some(Self::Vxlan),
+            "mpls" => Some(Self::Mpls),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Vxlan => "vxlan",
+            Self::Mpls => "mpls",
+        }
+    }
+}
+
 /// Default RFC 4724 Restart Time (seconds) advertised for a
 /// graceful-restart-enabled family when no explicit value is
 /// configured — matches FRR's `bgp graceful-restart restart-time`
@@ -1075,6 +1108,8 @@ pub struct PeerSubConfig {
     /// settable under `afi-safi ipv6` (YANG `when name = 'ipv6'`).
     /// `None` = no SRv6 encapsulation mode configured for this AF.
     pub encapsulation_type: Option<AfiSafiEncapType>,
+    /// `afi-safi evpn default-encapsulation`. Read for L2VPN/EVPN only.
+    pub default_encapsulation: Option<EvpnDefaultEncap>,
     /// `afi-safi <name> next-hop-self` (ietf-bgp-neighbor). When `true`,
     /// routes re-advertised to this neighbor for this AF carry our own
     /// address as the next-hop even when they were learned from another
@@ -4152,7 +4187,7 @@ pub async fn peer_read(
 /// ended before Established leaves its ADD-PATH, extended message and
 /// 4-octet AS state there, `route_clean` being the only place that clears
 /// it. The OPEN this reader parses sets them (`peer_packet_parse`).
-fn reader_parse_option(peer: &Peer) -> ParseOption {
+pub(super) fn reader_parse_option(peer: &Peer) -> ParseOption {
     ParseOption {
         // Our half of the RFC 6793 negotiation is fixed before the OPEN
         // exchange: it is what `build_open_packet` advertises (the knob,
@@ -4165,6 +4200,7 @@ fn reader_parse_option(peer: &Peer) -> ParseOption {
         // parser discards a LOCAL_PREF received over an external session
         // (§5.1.5).
         peer_type: peer.peer_type.into(),
+        evpn_default_vxlan: peer.config.evpn_default_encap() == Some(EvpnDefaultEncap::Vxlan),
         ..Default::default()
     }
 }

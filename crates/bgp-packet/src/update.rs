@@ -9,8 +9,9 @@ use nom_derive::*;
 
 use crate::{
     Afi, AttrFlags, AttrType, BGP_EXTENDED_PACKET_LEN, BGP_HEADER_LEN, BGP_PACKET_LEN, BgpAttr,
-    BgpHeader, BgpParseError, BgpType, Ipv4Nlri, MpReachAttr, MpUnreachAttr, ParseOption, Safi,
-    nlri_psize, parse_bgp_nlri_ipv4, parse_bgp_update_attribute,
+    BgpHeader, BgpParseError, BgpType, ExtCommunityValue, Ipv4Nlri, MpReachAttr, MpUnreachAttr,
+    ParseOption, PrefixSidTlv, Safi, TunnelType, nlri_psize, parse_bgp_nlri_ipv4,
+    parse_bgp_update_attribute,
 };
 
 /// IPv6 next-hop that an RFC 8950 IPv4-over-IPv6 advertisement carries
@@ -42,30 +43,42 @@ impl BgpAttr {
     /// a route with only an MPLS-in-GRE or MPLS-in-UDP encapsulation has a
     /// label too.
     pub fn evpn_field_is_mpls_label(&self) -> bool {
-        use crate::{PrefixSidTlv, TunnelType};
-        if self.prefix_sid.as_ref().is_some_and(|sid| {
-            sid.tlvs.iter().any(|t| {
-                matches!(
-                    t,
-                    PrefixSidTlv::Srv6L2Service(_) | PrefixSidTlv::Srv6L3Service(_)
-                )
-            })
-        }) {
+        if self.has_srv6_service_sid() {
             return false;
         }
         // RFC 8365 §5.1.3: MPLS is the default when no Encapsulation EC is
         // present. §6: a PE may list several encapsulations, MPLS and
         // MPLS over GRE for example, but never VXLAN beside MPLS.
+        self.encapsulations().all(|tunnel| {
+            matches!(
+                TunnelType::try_from(tunnel),
+                Ok(TunnelType::Mpls | TunnelType::MplsGre | TunnelType::MplsUdp)
+            )
+        })
+    }
+
+    /// Whether an EVPN route with these attributes leaves its encapsulation
+    /// to the receiver's default: no Encapsulation EC and no SRv6 SID.
+    fn evpn_encapsulation_is_unnamed(&self) -> bool {
+        !self.has_srv6_service_sid() && self.encapsulations().next().is_none()
+    }
+
+    fn has_srv6_service_sid(&self) -> bool {
+        self.prefix_sid.iter().flat_map(|sid| &sid.tlvs).any(|t| {
+            matches!(
+                t,
+                PrefixSidTlv::Srv6L2Service(_) | PrefixSidTlv::Srv6L3Service(_)
+            )
+        })
+    }
+
+    /// The tunnel types of the Encapsulation ECs (RFC 9012 §4.1).
+    fn encapsulations(&self) -> impl Iterator<Item = u16> + '_ {
         self.ecom
             .iter()
             .flat_map(|ecs| &ecs.0)
             .filter(|ec| ec.high_type == 3 && ec.low_type == 12)
-            .all(|ec| {
-                matches!(
-                    TunnelType::try_from(u16::from_be_bytes([ec.val[4], ec.val[5]])),
-                    Ok(TunnelType::Mpls | TunnelType::MplsGre | TunnelType::MplsUdp)
-                )
-            })
+            .map(|ec| u16::from_be_bytes([ec.val[4], ec.val[5]]))
     }
 
     fn evpn_wire_attrs(&self, mpls: bool) -> Cow<'_, Self> {
@@ -155,6 +168,28 @@ pub struct UpdatePacket {
 }
 
 impl UpdatePacket {
+    /// Add the VXLAN Encapsulation community to EVPN routes that have a
+    /// service field and name no encapsulation. It has to be there before
+    /// the field is read: as a label the VNI loses its low 4 bits.
+    fn default_evpn_to_vxlan(&mut self) {
+        let Some(MpReachAttr::Evpn { updates, .. }) = &self.mp_update else {
+            return;
+        };
+        let Some(attr) = &mut self.bgp_attr else {
+            return;
+        };
+        let service = updates.iter().any(|route| {
+            use crate::EvpnRoute::*;
+            matches!(route, EthernetAd(_) | Mac(_) | Prefix(_))
+        }) || mpls_pmsi(attr).is_some();
+        if service && attr.evpn_encapsulation_is_unnamed() {
+            attr.ecom
+                .get_or_insert_with(Default::default)
+                .0
+                .insert(ExtCommunityValue::encapsulation(TunnelType::Vxlan));
+        }
+    }
+
     fn map_evpn_labels(&mut self, map: fn(u32) -> u32) {
         let Some(MpReachAttr::Evpn { updates, .. }) = &mut self.mp_update else {
             return;
@@ -859,6 +894,7 @@ impl UpdatePacket {
         } else {
             false
         };
+        let evpn_default_vxlan = opt.as_ref().is_some_and(|opt| opt.evpn_default_vxlan);
         let (input, mut packet) = UpdatePacket::parse_be(input)?;
         let (input, withdraw_len) = be_u16(input)?;
         let (input, mut withdrawal) = parse_bgp_nlri_ipv4(input, withdraw_len, add_path)?;
@@ -872,6 +908,9 @@ impl UpdatePacket {
         packet.bgp_attr = bgp_attr;
         packet.mp_update = mp_update;
         // MP_REACH may precede Extended Communities and Prefix-SID.
+        if evpn_default_vxlan {
+            packet.default_evpn_to_vxlan();
+        }
         packet.map_evpn_labels(|field| field >> 4);
         packet.mp_withdraw = mp_withdraw;
         packet.treat_as_withdraw = treat_as_withdraw;
