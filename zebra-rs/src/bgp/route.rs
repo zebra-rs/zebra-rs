@@ -11788,16 +11788,8 @@ fn evpn_label_names_service(attr: &BgpAttr, label: u32) -> bool {
     let Some(ps) = attr.prefix_sid.as_ref() else {
         return true;
     };
-    let l2 = ps
-        .tlvs
-        .iter()
-        .filter_map(|t| match t {
-            bgp_packet::PrefixSidTlv::Srv6L2Service(svc) => Some(svc),
-            _ => None,
-        })
-        .flat_map(|svc| svc.sids.iter());
     let mut any = false;
-    for info in l2 {
+    for info in l2_sids(ps) {
         any = true;
         if info.structure.is_some_and(|st| st.is_transposed()) {
             return false;
@@ -11813,11 +11805,15 @@ fn evpn_has_srv6_l2_sid(attr: &BgpAttr) -> bool {
 }
 
 /// The remote VPWS service SID on a Type-1 (RFC 9252 §6.3): `End.DX2`, or
-/// `End.DX2V` when the remote's attachment circuit is VLAN-scoped. The
-/// ingress encapsulation treats the SID as opaque either way.
+/// `End.DX2V` when the remote's attachment circuit is VLAN-scoped, or else
+/// one with a behavior unknown here. The ingress encapsulation treats the
+/// SID as opaque either way.
 fn evpn_vpws_sid(rib: &BgpRib) -> Option<std::net::Ipv6Addr> {
-    evpn_srv6_sid(rib, bgp_packet::SRV6_BEHAVIOR_END_DX2)
-        .or_else(|| evpn_srv6_sid(rib, bgp_packet::SRV6_BEHAVIOR_END_DX2V))
+    let ps = evpn_srv6_prefix_sid(rib)?;
+    l2_sid_info(&ps, bgp_packet::SRV6_BEHAVIOR_END_DX2)
+        .or_else(|| l2_sid_info(&ps, bgp_packet::SRV6_BEHAVIOR_END_DX2V))
+        .or_else(|| l2_unrecognized_sid_info(&ps))
+        .map(|(sid, _)| sid)
 }
 
 /// The dataplane endpoint a remote VPWS Type-1 advertises, per its
@@ -12016,14 +12012,45 @@ fn etree_route_leaf_label(attr: &BgpAttr) -> Option<u32> {
         .and_then(|etree| etree.valid_leaf_label())
 }
 
-/// The SRv6 L2 Service SID with endpoint `behavior` on `rib`, whole even
+/// The SRv6 L2 Service SID with endpoint `behavior` on `rib`, or else one
+/// with a behavior unknown here ([`l2_unrecognized_sid_info`]): whole even
 /// when its originator transposed it, with its SID structure when the
 /// route carried one.
 fn evpn_srv6_sid_info(
     rib: &BgpRib,
     behavior: u16,
 ) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
-    l2_sid_info(evpn_srv6_prefix_sid(rib)?.as_ref(), behavior)
+    let ps = evpn_srv6_prefix_sid(rib)?;
+    l2_sid_info(&ps, behavior).or_else(|| l2_unrecognized_sid_info(&ps))
+}
+
+/// The first SRv6 L2 Service SID in `ps` whose behavior zebra-rs does not
+/// recognize, with its SID structure. RFC 9252 §3.1: such a SID is not
+/// invalid, so the route's service uses it when no SID has the behavior the
+/// service asks for. Except one with an argument (§3.2.1): that cannot be
+/// checked against an unknown behavior, and the SID is ignored.
+fn l2_unrecognized_sid_info(
+    ps: &bgp_packet::PrefixSid,
+) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
+    l2_sids(ps)
+        .find(|info| {
+            matches!(
+                isis_packet::srv6::Behavior::from(bgp_packet::srv6_behavior_base(info.behavior)),
+                isis_packet::srv6::Behavior::Resv(_)
+            ) && info.structure.is_none_or(|st| st.argument_len == 0)
+        })
+        .map(|info| (info.sid, info.structure))
+}
+
+/// Every SRv6 L2 Service SID in `ps`, in wire order.
+fn l2_sids(ps: &bgp_packet::PrefixSid) -> impl Iterator<Item = &bgp_packet::Srv6SidInfo> {
+    ps.tlvs
+        .iter()
+        .filter_map(|t| match t {
+            bgp_packet::PrefixSidTlv::Srv6L2Service(svc) => Some(svc),
+            _ => None,
+        })
+        .flat_map(|svc| svc.sids.iter())
 }
 
 /// The SRv6 L2 Service SID with endpoint `behavior`, or its NEXT-CSID
@@ -12032,13 +12059,7 @@ fn l2_sid_info(
     ps: &bgp_packet::PrefixSid,
     behavior: u16,
 ) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
-    ps.tlvs
-        .iter()
-        .filter_map(|t| match t {
-            bgp_packet::PrefixSidTlv::Srv6L2Service(svc) => Some(svc),
-            _ => None,
-        })
-        .flat_map(|svc| svc.sids.iter())
+    l2_sids(ps)
         .find(|info| bgp_packet::srv6_behavior_base(info.behavior) == behavior)
         .map(|info| (info.sid, info.structure))
 }
@@ -43253,6 +43274,10 @@ mod srv6_evpn_transposition_tests;
 #[cfg(test)]
 #[path = "tests/srv6_usid_behavior.rs"]
 mod srv6_usid_behavior_tests;
+
+#[cfg(test)]
+#[path = "tests/srv6_unrecognized_behavior.rs"]
+mod srv6_unrecognized_behavior_tests;
 
 #[cfg(test)]
 #[path = "tests/ce_service_sid.rs"]
