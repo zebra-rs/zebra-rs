@@ -185,7 +185,9 @@ list is an **implicit deny** — so the map above admits only
 `10.1.0.0/16` and drops every other connected prefix. A matching
 entry's `set med` overrides the advertised external metric.
 BGP-specific match clauses (communities, as-path, MED, origin, …)
-never match a redistributed IGP route. Binding a `route-map` name
+never match a redistributed IGP route. Its tag is 0, so `match tag`
+matches only a tag an earlier `set tag` gave it. `call` runs another
+policy, and a route that one denies is denied. Binding a `route-map` name
 that has no definition is deny-all, matching FRR.
 
 **Edits re-apply live.** OSPF subscribes to the policy engine's

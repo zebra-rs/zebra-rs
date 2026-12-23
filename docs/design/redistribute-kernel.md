@@ -1,6 +1,6 @@
 # `redistribute kernel` in the default BGP instance, and `redistribute dhcp`
 
-**Status: PRs 1 to 4 of §7 are built; the rest is design. Decided on
+**Status: PRs 1 to 5 of §7 are built; the rest is design. Decided on
 2026-12-22: DHCP routes are not kernel routes and get a source of their
 own (D1), no protocol redistributes `proto bgp` kernel routes (D5),
 scope-link routes are typed by protocol number (D6), and IS-IS is in scope
@@ -87,7 +87,7 @@ redistribute code are the same in 26.12.4):
 | BGP, VRF | yes | no | no leaf |
 | OSPFv2, OSPFv3, default instance | yes | no | applied |
 | OSPFv2, OSPFv3, VRF | no | no | no leaf |
-| IS-IS | no | no | **stored, never read** (§5.4) |
+| IS-IS | no | no | stored, never read until PR 5 (§5.4) |
 
 ### 2.3 What FRR does
 
@@ -365,7 +365,7 @@ its own and used the other's uplink. With `default-route-distance` 100 on
 both, each kept its own. This is what the distances say, for any source
 above 110, and not special to `dhcp`; the book describes it.
 
-### 5.4 IS-IS: apply the policy first
+### 5.4 IS-IS: apply the policy first (built)
 
 `redistribute <source> policy <name>` in IS-IS stores the name and
 nothing reads it, so it filters nothing. With `dhcp` that would mean a
@@ -375,6 +375,18 @@ that does not resolve denies everything.
 
 This changes existing configurations that name a policy, so it needs an
 upgrade note.
+
+As built:
+
+- The binding is BGP's: `PolicyType::Redistribute`, with one watch per
+  family and source, and the definition kept in the row. The policy runs
+  when the LSP is built (`collect_redist_entries`).
+- The evaluation is OSPF's, moved to `policy/redist.rs` for both. It did
+  not look at `match tag`, so an entry with one took every prefix. Such an
+  entry is passed over now, in OSPF too.
+- A commit deletes a container before its leaves, and each leaf brought
+  the row of the source back. Configured again, the source was not asked
+  for, and its routes were missing until a restart.
 
 ---
 
@@ -422,7 +434,7 @@ same burst to arrive, so that it cannot pass on an empty table.
 | 2 (built) | The `dhcp` source in the RIB (D2, D3), and in BGP: default instance and VRF. Answers the DHCP question of #2919 | 1 |
 | 3 (built) | OSPFv2 and OSPFv3 keep the LSA when a prefix changes source (§5.3). A bug fix on its own | – |
 | 4 (built) | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
-| 5 | IS-IS applies the redistribute `policy` (§5.4) | – |
+| 5 (built) | IS-IS applies the redistribute `policy` (§5.4) | – |
 | 6 | `redistribute dhcp` in IS-IS | 2, 5 |
 | 7 | Type scope-link routes by protocol number (D6) | – |
 

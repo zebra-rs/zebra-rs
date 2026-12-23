@@ -1,0 +1,70 @@
+# b redistributes its static routes. The policy permits the first of each
+# family, the IPv4 one with metric 55.
+prefix-set:
+- name: OUT-V4
+  prefixes:
+  - prefix: 10.71.1.0/24
+- name: OUT-V6
+  prefixes:
+  - prefix: 2001:db8:71:1::/64
+policy:
+- name: ISIS-OUT
+  entry:
+  - number: 10
+    action: permit
+    match:
+      prefix-set: OUT-V4
+    set:
+      med:
+        set: 55
+  - number: 20
+    action: permit
+    match:
+      prefix-set: OUT-V6
+interface:
+- if-name: eth0
+  ipv4:
+    address: 10.0.12.2/30
+  ipv6:
+    address: 2001:db8:12::2/64
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.71.1.0/24
+        nexthop:
+        - address: 10.0.12.1
+      - prefix: 10.71.2.0/24
+        nexthop:
+        - address: 10.0.12.1
+    ipv6:
+      route:
+      - prefix: 2001:db8:71:1::/64
+        nexthop:
+        - address: 2001:db8:12::1
+      - prefix: 2001:db8:71:2::/64
+        nexthop:
+        - address: 2001:db8:12::1
+  isis:
+    net: 49.0001.0000.0000.0002.00
+    is-type: level-2-only
+    hostname: b
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        static:
+          policy: ISIS-OUT
+          metric: 20
+    - name: ipv6
+      redistribute:
+        static:
+          policy: ISIS-OUT
+          metric: 20
+    interface:
+    - if-name: eth0
+      network-type: point-to-point
+      metric: 10
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true

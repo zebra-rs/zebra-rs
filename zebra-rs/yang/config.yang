@@ -285,6 +285,63 @@ module config {
        RFC 5668: 4-Octet AS Specific BGP Extended Community";
   }
 
+  grouping isis-auth-key {
+    description
+      "The key of an IS-IS authentication scope and how to use it. Reused
+       by `area-password`, `domain-password` and `hello-authentication`,
+       of the default instance and of the one of a VRF.
+
+       Either `password` (inline) or `key-chain` (named RFC 8177 chain
+       under /key-chains) may carry the key. When both are set the inline
+       password wins, so that a simple password never gets bytes of a
+       chain on the wire.";
+    leaf password {
+      ext:help "Inline authentication key (cleartext or HMAC key)";
+      type string;
+      description
+        "Authentication key bytes. Sent cleartext on the wire when
+         auth-type is text; used as the HMAC key otherwise.";
+    }
+    leaf key-chain {
+      ext:help "Named key-chain (used when password unset)";
+      type string;
+      description
+        "Reference to a named key-chain under /key-chains. Only
+         consulted when `password` is unset. The chain's active key
+         supplies auth-type, key-id, and material at sign/verify time.";
+    }
+    leaf auth-type {
+      ext:help "Authentication type (text / md5 / hmac-sha)";
+      type enumeration {
+        enum text;         // ISO 10589 §9.5, TLV-10 auth-type 1
+        enum md5;          // RFC 5304, TLV-10 auth-type 54
+        enum hmac-sha-1;   // RFC 5310 generic crypto, 20-byte digest
+        enum hmac-sha-256; // RFC 5310, 32-byte digest
+        enum hmac-sha-384; // RFC 5310, 48-byte digest
+        enum hmac-sha-512; // RFC 5310, 64-byte digest
+      }
+      default text;
+    }
+    leaf key-id {
+      ext:help "Key ID for hmac-sha auth-types";
+      type uint16;
+      default 1;
+      description
+        "Key Identifier (RFC 5310 §3.1). Only meaningful for the
+         hmac-sha-* auth-types; embedded as the 2-byte prefix on the
+         TLV-10 value. Ignored for text and md5. Receivers MUST present
+         the same Key ID to verify.";
+    }
+    leaf send-only {
+      ext:help "Sign outbound but accept any inbound";
+      type boolean;
+      default false;
+      description
+        "Sign outbound but accept any inbound regardless of digest —
+         rollover hatch per RFC 5304 §1.";
+    }
+  }
+
   grouping isis-redist-common {
     description
       "Common per-source knobs for IS-IS redistribution. Reused by
@@ -297,6 +354,10 @@ module config {
       // be staged before the policy is committed — same convention
       // as `router isis / segment-routing / srv6 / locator`.
       type string;
+      description
+        "Policy each route is run through before it is advertised. A
+         route it denies, or no entry matches, is left out; `set med`
+         replaces the metric. A name no policy has denies every route.";
     }
     leaf metric {
       ext:help "Static metric for redistributed routes";
@@ -3969,52 +4030,7 @@ module config {
              password wins so that simple-password operators don't
              accidentally get chain-resolved bytes on the wire.";
 
-          leaf password {
-            ext:help "Authentication key (cleartext or HMAC key)";
-            type string;
-            description
-              "Authentication key bytes. Sent cleartext on the wire
-               when auth-type is text; used as the HMAC key when md5.";
-          }
-          leaf key-chain {
-            ext:help "Named key-chain reference for auth";
-            type string;
-            description
-              "Reference to a named key-chain under /key-chains.
-               Only consulted when `password` is unset. The chain's
-               active key supplies auth-type, key-id, and material
-               at sign/verify time.";
-          }
-          leaf auth-type {
-            ext:help "Authentication type (text / md5 / hmac-sha)";
-            type enumeration {
-              enum text;         // ISO 10589 §9.5, TLV-10 auth-type 1
-              enum md5;          // RFC 5304, TLV-10 auth-type 54
-              enum hmac-sha-1;   // RFC 5310 generic crypto, 20-byte digest
-              enum hmac-sha-256; // RFC 5310, 32-byte digest
-              enum hmac-sha-384; // RFC 5310, 48-byte digest
-              enum hmac-sha-512; // RFC 5310, 64-byte digest
-            }
-            default text;
-          }
-          leaf key-id {
-            ext:help "Key ID for hmac-sha auth-types";
-            type uint16;
-            default 1;
-            description
-              "Key Identifier (RFC 5310 §3.1). Only meaningful for
-               the hmac-sha-* auth-types; embedded as the 2-byte
-               prefix on the TLV-10 value. Ignored for text and md5.
-               Receivers MUST present the same Key ID to verify.";
-          }
-          leaf send-only {
-            ext:help "Sign outbound but accept any inbound";
-            type boolean;
-            default false;
-            description
-              "Sign outbound but accept any inbound regardless of
-               digest — rollover hatch per RFC 5304 §1.";
-          }
+          uses isis-auth-key;
         }
 
         container domain-password {
@@ -4025,39 +4041,7 @@ module config {
              and SNPs. Same shape as area-password but scoped to L2.
              Inline `password` wins over `key-chain` when both are set.";
 
-          leaf password {
-            ext:help "Authentication key (cleartext or HMAC key)";
-            type string;
-          }
-          leaf key-chain {
-            ext:help "Named key-chain reference for auth";
-            type string;
-            description
-              "Reference to a named key-chain under /key-chains.
-               Only consulted when `password` is unset.";
-          }
-          leaf auth-type {
-            ext:help "Authentication type (text / md5 / hmac-sha)";
-            type enumeration {
-              enum text;
-              enum md5;
-              enum hmac-sha-1;
-              enum hmac-sha-256;
-              enum hmac-sha-384;
-              enum hmac-sha-512;
-            }
-            default text;
-          }
-          leaf key-id {
-            ext:help "Key ID for hmac-sha auth-types";
-            type uint16;
-            default 1;
-          }
-          leaf send-only {
-            ext:help "Sign outbound but accept any inbound";
-            type boolean;
-            default false;
-          }
+          uses isis-auth-key;
         }
 
         container timers {
@@ -4370,11 +4354,12 @@ module config {
           }
 
           container hello-authentication {
-            ext:help "Hello/CSNP/PSNP authentication";
-            presence "Per-interface IIH/CSNP/PSNP authentication";
+            ext:help "Hello authentication";
+            presence "Per-interface IS-IS Hello (IIH) authentication";
             description
-              "Authentication key applied to IS-IS Hello (IIH), CSNP,
-               and PSNP PDUs sent and received on this interface. RFC
+              "Authentication key applied to the IS-IS Hellos (IIH) sent
+               and received on this interface; CSNPs and PSNPs use
+               `area-password` or `domain-password`, as LSPs do. RFC
                5304 §2 carries this in the TLV-10 Authentication
                Information TLV with auth-type 1 (text) or 54 (md5).
                Per RFC 5304 §1, send-only enables an asymmetric
@@ -4382,39 +4367,7 @@ module config {
                accepted unconditionally. Inline `password` wins over
                `key-chain` when both are set.";
 
-            leaf password {
-              ext:help "Inline authentication key";
-              type string;
-            }
-            leaf key-chain {
-              ext:help "Named key-chain (used when password unset)";
-              type string;
-              description
-                "Reference to a named key-chain under /key-chains.
-                 Only consulted when `password` is unset.";
-            }
-            leaf auth-type {
-              ext:help "Authentication algorithm (text/md5/hmac-sha)";
-              type enumeration {
-                enum text;
-                enum md5;
-                enum hmac-sha-1;
-                enum hmac-sha-256;
-                enum hmac-sha-384;
-                enum hmac-sha-512;
-              }
-              default text;
-            }
-            leaf key-id {
-              ext:help "Key identifier for hmac-sha auth-types";
-              type uint16;
-              default 1;
-            }
-            leaf send-only {
-              ext:help "Sign outbound, accept any inbound (rollover)";
-              type boolean;
-              default false;
-            }
+            uses isis-auth-key;
           }
 
           container bfd {
@@ -4779,8 +4732,9 @@ module config {
           // (staging-friendly, like `router static`'s per-VRF list)
           // so the VRF need not yet exist at the top-level `vrf` list
           // when this config is parsed. Exposed subset: net / is-type
-          // / metric-style, the instance + per-interface timers, and
-          // afi-safi network / redistribution; more leaves land as the
+          // / metric-style, authentication, the instance +
+          // per-interface timers, and afi-safi network /
+          // redistribution; more leaves land as the
           // per-VRF surface widens toward full parity with the default
           // instance.
           key "name";
@@ -4852,6 +4806,22 @@ module config {
             // so the value stages today and goes on the wire once
             // per-VRF SR lands.
             type inet:ipv4-address;
+          }
+          container area-password {
+            ext:help "Level-1 area authentication";
+            presence "L1 area-wide IS-IS authentication";
+            description
+              "Authentication of this VRF's Level-1 LSPs and SNPs. See
+               the container of the same name under `router isis`.";
+            uses isis-auth-key;
+          }
+          container domain-password {
+            ext:help "Level-2 domain authentication";
+            presence "L2 domain-wide IS-IS authentication";
+            description
+              "Authentication of this VRF's Level-2 LSPs and SNPs. See
+               the container of the same name under `router isis`.";
+            uses isis-auth-key;
           }
           container timers {
             ext:help "IS-IS protocol timers";
@@ -5063,6 +5033,15 @@ module config {
             leaf metric {
               ext:help "IS-IS metric for this interface";
               type uint32;
+            }
+            container hello-authentication {
+              ext:help "Hello authentication";
+              presence "Per-interface IS-IS Hello (IIH) authentication";
+              description
+                "Authentication of the Hellos of this interface. See the
+                 container of the same name under `router isis
+                 interface`.";
+              uses isis-auth-key;
             }
             container ipv4 {
               ext:help "IPv4 address-family settings";

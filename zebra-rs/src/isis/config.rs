@@ -802,8 +802,7 @@ pub struct IsisConfig {
     /// `/router/isis/afi-safi/redistribute/<source>...` callbacks; one
     /// entry per (AFI, source) pair, holding the modifiers (policy,
     /// metric, level, metric-type, optional OSPF source-match).
-    /// Storage-only today — the LSP emitter and RIB-source plumbing
-    /// will read from it in a follow-up.
+    /// `lsp_generate` reads it with the routes the RIB delivered.
     pub redistribute: BTreeMap<(IsisRedistAfi, IsisRedistSource), IsisRedistribute>,
 
     /// Authentication for L1 self-originated LSPs and L1 SNPs
@@ -878,12 +877,30 @@ pub enum IsisRedistOspfMatch {
 
 #[derive(Debug, Default, Clone)]
 pub struct IsisRedistribute {
+    /// The RIB was asked for the routes of the source. Not so for a row a
+    /// leaf made ahead of its container.
+    pub subscribed: bool,
+    /// The policy the routes are run through, by name, and its definition
+    /// once the policy task has answered. A name without a definition
+    /// denies every route.
     pub policy: Option<String>,
+    pub policy_list: Option<crate::policy::PolicyList>,
     pub metric: Option<u32>,
     pub level: Option<IsisRedistLevel>,
     pub metric_type: Option<IsisRedistMetricType>,
     /// Populated only when source == Ospf. Empty set means "no filter".
     pub ospf_match: BTreeSet<IsisRedistOspfMatch>,
+}
+
+impl IsisRedistribute {
+    /// The metric to advertise `prefix` with, `metric` unless the policy
+    /// sets another; `None` when the policy denies the prefix.
+    pub fn policy_metric(&self, prefix: ipnet::IpNet, metric: u32) -> Option<u32> {
+        if self.policy.is_none() {
+            return Some(metric);
+        }
+        crate::policy::redist_policy_eval(self.policy_list.as_ref()?, prefix, metric)
+    }
 }
 
 /// IS-IS Authentication algorithm selector. Maps to the TLV-10
@@ -1523,8 +1540,12 @@ pub fn auth_set_send_only(cfg: &mut IsisAuthConfig, args: &mut Args, op: ConfigO
 /// Mirrors BGP's `policy_attach_msgs`. Always-Unregister-before-
 /// Register avoids the watcher-leak that would otherwise occur on a
 /// rename.
+///
+/// `proto` is the instance's proto label: the policy actor answers the
+/// client that has the name, and the instance of a VRF is not "isis".
 pub(crate) fn auth_key_chain_attach_msgs(
     policy_tx: &tokio::sync::mpsc::UnboundedSender<crate::policy::Message>,
+    proto: &str,
     ident: usize,
     scope: crate::policy::KeyChainScope,
     prior: Option<String>,
@@ -1536,7 +1557,7 @@ pub(crate) fn auth_key_chain_attach_msgs(
     let policy_type = crate::policy::PolicyType::KeyChain(scope);
     if let Some(prior_name) = prior {
         let _ = policy_tx.send(crate::policy::Message::Unregister {
-            proto: "isis".to_string(),
+            proto: proto.to_string(),
             name: prior_name,
             ident,
             policy_type,
@@ -1544,7 +1565,7 @@ pub(crate) fn auth_key_chain_attach_msgs(
     }
     if let Some(new_name) = new {
         let _ = policy_tx.send(crate::policy::Message::Register {
-            proto: "isis".to_string(),
+            proto: proto.to_string(),
             name: new_name,
             ident,
             policy_type,
@@ -1561,6 +1582,7 @@ pub(crate) fn auth_set_key_chain(
     args: &mut Args,
     op: ConfigOp,
     policy_tx: &tokio::sync::mpsc::UnboundedSender<crate::policy::Message>,
+    proto: &str,
     ident: usize,
     scope: crate::policy::KeyChainScope,
 ) -> Option<()> {
@@ -1571,7 +1593,7 @@ pub(crate) fn auth_set_key_chain(
         None
     };
     cfg.key_chain = new.clone();
-    auth_key_chain_attach_msgs(policy_tx, ident, scope, prior, new);
+    auth_key_chain_attach_msgs(policy_tx, proto, ident, scope, prior, new);
     Some(())
 }
 
@@ -1604,6 +1626,7 @@ fn config_area_password_key_chain(isis: &mut Isis, mut args: Args, op: ConfigOp)
         &mut args,
         op,
         &isis.policy_tx,
+        &isis.proto_label,
         0,
         crate::policy::KeyChainScope::IsisAreaPw,
     )
@@ -1634,6 +1657,7 @@ fn config_domain_password_key_chain(isis: &mut Isis, mut args: Args, op: ConfigO
         &mut args,
         op,
         &isis.policy_tx,
+        &isis.proto_label,
         0,
         crate::policy::KeyChainScope::IsisDomainPw,
     )
@@ -2228,11 +2252,18 @@ fn redist_set_presence(
     src: IsisRedistSource,
 ) -> Option<()> {
     let afi = parse_redist_afi(&args.string()?)?;
-    let first_time = !isis.config.redistribute.contains_key(&(afi, src));
+    let mut first_time = false;
     if op.is_set() {
-        isis.config.redistribute.entry((afi, src)).or_default();
+        let row = isis.config.redistribute.entry((afi, src)).or_default();
+        first_time = !std::mem::replace(&mut row.subscribed, true);
     } else {
-        isis.config.redistribute.remove(&(afi, src));
+        let Some(row) = isis.config.redistribute.remove(&(afi, src)) else {
+            return Some(());
+        };
+        redist_policy_attach(isis, afi, src, row.policy, None);
+        if !row.subscribed {
+            return Some(());
+        }
         // The RedistDel below stops future RIB updates for this
         // (afi, src), but the RIB does not replay withdrawals for routes
         // it already delivered. Purge the cached entries here so a later
@@ -2245,7 +2276,7 @@ fn redist_set_presence(
             IsisRedistAfi::Ipv6 => isis.redist_v6.retain(|(rt, _), _| *rt != rtype),
         }
     }
-    send_redist(isis, afi, src, first_time && op.is_set());
+    send_redist(isis, afi, src, first_time);
     notify_lsp_reorigination(isis);
     Some(())
 }
@@ -2268,19 +2299,25 @@ where
     F: FnOnce(&mut IsisRedistribute, &mut Args, ConfigOp) -> Option<()>,
 {
     let afi = parse_redist_afi(&args.string()?)?;
-    let entry = isis.config.redistribute.entry((afi, src)).or_default();
+    let entry = if op.is_set() {
+        isis.config.redistribute.entry((afi, src)).or_default()
+    } else {
+        // A commit deletes the container before its leaves. The row went
+        // with it, and a leaf must not bring it back: the source would
+        // not be asked for again when it is configured anew.
+        let Some(entry) = isis.config.redistribute.get_mut(&(afi, src)) else {
+            return Some(());
+        };
+        entry
+    };
     f(entry, &mut args, op)?;
-    if subtype_relevant {
+    if subtype_relevant && entry.subscribed {
         send_redist(isis, afi, src, /* first_time = */ false);
     }
     notify_lsp_reorigination(isis);
     Some(())
 }
 
-fn set_policy(e: &mut IsisRedistribute, a: &mut Args, op: ConfigOp) -> Option<()> {
-    e.policy = if op.is_set() { Some(a.string()?) } else { None };
-    Some(())
-}
 fn set_metric(e: &mut IsisRedistribute, a: &mut Args, op: ConfigOp) -> Option<()> {
     e.metric = if op.is_set() { Some(a.u32()?) } else { None };
     Some(())
@@ -2327,20 +2364,85 @@ fn set_ospf_match(e: &mut IsisRedistribute, a: &mut Args, op: ConfigOp) -> Optio
     Some(())
 }
 
+/// The policy watch `ident` of a `redistribute` row: one per row, so that
+/// two rows bound to one name each hear of it, and unbinding one leaves
+/// the other's watch.
+pub(super) fn redist_policy_ident(afi: IsisRedistAfi, src: IsisRedistSource) -> usize {
+    (afi as usize) << 8 | src as usize
+}
+
+/// Tell the policy task that a row is bound to `new` in place of `prior`.
+fn redist_policy_attach(
+    isis: &Isis,
+    afi: IsisRedistAfi,
+    src: IsisRedistSource,
+    prior: Option<String>,
+    new: Option<String>,
+) {
+    use crate::policy::{Message as PolicyMsg, PolicyType};
+    let ident = redist_policy_ident(afi, src);
+    if let Some(name) = prior {
+        let _ = isis.policy_tx.send(PolicyMsg::Unregister {
+            proto: isis.proto_label.clone(),
+            name,
+            ident,
+            policy_type: PolicyType::Redistribute,
+        });
+    }
+    if let Some(name) = new {
+        let _ = isis.policy_tx.send(PolicyMsg::Register {
+            proto: isis.proto_label.clone(),
+            name,
+            ident,
+            policy_type: PolicyType::Redistribute,
+        });
+    }
+}
+
+/// `redistribute <source> policy <name>`: the policy the routes of the
+/// source are run through before they are advertised. The policy task
+/// answers with the definition, now and at every change of it
+/// (`Isis::redist_policy_update`).
+fn redist_policy(
+    isis: &mut Isis,
+    mut args: Args,
+    op: ConfigOp,
+    src: IsisRedistSource,
+) -> Option<()> {
+    let afi = parse_redist_afi(&args.string()?)?;
+    let new = if op.is_set() {
+        Some(args.string()?)
+    } else {
+        None
+    };
+    let row = if op.is_set() {
+        isis.config.redistribute.entry((afi, src)).or_default()
+    } else {
+        // Unbound with its container already.
+        let Some(row) = isis.config.redistribute.get_mut(&(afi, src)) else {
+            return Some(());
+        };
+        row
+    };
+    if row.policy == new {
+        return Some(());
+    }
+    let prior = std::mem::replace(&mut row.policy, new.clone());
+    row.policy_list = None;
+    redist_policy_attach(isis, afi, src, prior, new);
+    // The answer is there before the LSP is built: that waits for the end
+    // of the commit and for the LSP generation interval.
+    notify_lsp_reorigination(isis);
+    Some(())
+}
+
 // Per-source presence + modifier wrappers. Each is a one-liner that
 // pins the IsisRedistSource for the path libyang dispatches on.
 fn config_redistribute_connected(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
     redist_set_presence(isis, args, op, IsisRedistSource::Connected)
 }
 fn config_redistribute_connected_policy(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
-    redist_with(
-        isis,
-        args,
-        op,
-        IsisRedistSource::Connected,
-        false,
-        set_policy,
-    )
+    redist_policy(isis, args, op, IsisRedistSource::Connected)
 }
 fn config_redistribute_connected_metric(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
     redist_with(
@@ -2381,7 +2483,7 @@ fn config_redistribute_static(isis: &mut Isis, args: Args, op: ConfigOp) -> Opti
     redist_set_presence(isis, args, op, IsisRedistSource::Static)
 }
 fn config_redistribute_static_policy(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
-    redist_with(isis, args, op, IsisRedistSource::Static, false, set_policy)
+    redist_policy(isis, args, op, IsisRedistSource::Static)
 }
 fn config_redistribute_static_metric(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
     redist_with(isis, args, op, IsisRedistSource::Static, false, set_metric)
@@ -2404,7 +2506,7 @@ fn config_redistribute_bgp(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<
     redist_set_presence(isis, args, op, IsisRedistSource::Bgp)
 }
 fn config_redistribute_bgp_policy(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
-    redist_with(isis, args, op, IsisRedistSource::Bgp, false, set_policy)
+    redist_policy(isis, args, op, IsisRedistSource::Bgp)
 }
 fn config_redistribute_bgp_metric(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
     redist_with(isis, args, op, IsisRedistSource::Bgp, false, set_metric)
@@ -2427,7 +2529,7 @@ fn config_redistribute_ospf(isis: &mut Isis, args: Args, op: ConfigOp) -> Option
     redist_set_presence(isis, args, op, IsisRedistSource::Ospf)
 }
 fn config_redistribute_ospf_policy(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
-    redist_with(isis, args, op, IsisRedistSource::Ospf, false, set_policy)
+    redist_policy(isis, args, op, IsisRedistSource::Ospf)
 }
 fn config_redistribute_ospf_metric(isis: &mut Isis, args: Args, op: ConfigOp) -> Option<()> {
     redist_with(isis, args, op, IsisRedistSource::Ospf, false, set_metric)
@@ -3037,3 +3139,11 @@ mod min_lsp_arrival_time_tests {
 #[cfg(test)]
 #[path = "tests/multi_topology_config.rs"]
 mod multi_topology_config_tests;
+
+#[cfg(test)]
+#[path = "tests/redistribute_policy.rs"]
+mod redistribute_policy_tests;
+
+#[cfg(test)]
+#[path = "tests/vrf_key_chain.rs"]
+mod vrf_key_chain_tests;

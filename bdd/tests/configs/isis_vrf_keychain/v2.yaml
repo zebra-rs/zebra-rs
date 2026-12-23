@@ -1,0 +1,43 @@
+# v2 — the neighbour of v1's vrf-a instance, with the same key-chains in
+# its default instance.
+key-chains:
+  key-chain:
+  - name: HELLO
+    key:
+    - key-id: 1
+      crypto-algorithm: hmac-sha-256
+      key-string:
+        keystring: "hello-secret"
+  - name: LSP
+    key:
+    - key-id: 1
+      crypto-algorithm: hmac-sha-256
+      key-string:
+        keystring: "lsp-secret"
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.95.2/32
+- if-name: v2-v1
+  ipv4:
+    address: 192.168.95.2/30
+router:
+  isis:
+    net: 49.0095.0000.0000.0002.00
+    hostname: v2
+    is-type: level-2-only
+    domain-password:
+      key-chain: LSP
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+    - if-name: v2-v1
+      network-type: point-to-point
+      hello:
+        interval: 1
+        multiplier: 3
+      ipv4:
+        enabled: true
+      hello-authentication:
+        key-chain: HELLO
