@@ -1,0 +1,22 @@
+# z3: the other PE of eline1, VNI 10002. No policy.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.3
+    afi-safi:
+    - name: evpn
+      vpws:
+      - name: eline1
+        evi: 100
+        local-service-id: 102
+        remote-service-id: 101
+        interface: ce3
+        vni: 10002
+    neighbor:
+    - remote-address: 192.168.0.2
+      enabled: true
+      remote-as: 65001
+      afi-safi:
+      - name: evpn
+        enabled: true

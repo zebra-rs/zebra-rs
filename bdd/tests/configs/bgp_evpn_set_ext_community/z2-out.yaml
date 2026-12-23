@@ -1,0 +1,38 @@
+# z2: the reflector replaces the extended communities toward z3.
+ext-community-set:
+- name: RT-SET
+  members:
+  - "rt:65001:100"
+  - "soo:65001:7"
+policy:
+- name: SET-RT
+  entry:
+  - number: 10
+    action: permit
+    set:
+      ext-community:
+        name: RT-SET
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.2
+    neighbor:
+    - remote-address: 192.168.0.1
+      enabled: true
+      remote-as: 65001
+      afi-safi:
+      - name: evpn
+        enabled: true
+      route-reflector:
+        client: true
+    - remote-address: 192.168.0.3
+      enabled: true
+      remote-as: 65001
+      afi-safi:
+      - name: evpn
+        enabled: true
+        policy:
+          out: SET-RT
+      route-reflector:
+        client: true
