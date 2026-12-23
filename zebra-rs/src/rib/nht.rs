@@ -135,6 +135,38 @@ pub struct NexthopResolution {
     pub nexthops: Vec<ResolvedNexthop>,
     /// The route the nexthop resolved through (`None` when unreachable).
     pub covering: Option<NhtCovering>,
+    /// The first egress by the shortest paths, while a promoted TI-LFA
+    /// repair is among the routes `nexthops` comes from; else `None`. It
+    /// is for who takes the address of an egress and not its labels
+    /// ([`attached`]): the first hop of a repair may send a packet without
+    /// them straight back.
+    pub shortest: Option<ResolvedNexthop>,
+}
+
+/// One walk of the recursive resolution: what it found so far, and which
+/// path of a promoted repair it takes.
+#[derive(Default)]
+struct Walk {
+    out: Vec<ResolvedNexthop>,
+    /// Take the shortest path of a route, not its promoted repair.
+    shortest: bool,
+    /// A route on the way has its repair promoted.
+    promoted: bool,
+}
+
+impl Walk {
+    /// The paths of `nexthop` this walk follows.
+    fn unis<'a>(&mut self, nexthop: &'a Nexthop) -> Vec<&'a NexthopUni> {
+        if let Nexthop::Protect(p) = nexthop
+            && p.promoted
+        {
+            self.promoted = true;
+            if self.shortest {
+                return p.shortest_path().iter_unis().collect();
+            }
+        }
+        entry_unis(nexthop)
+    }
 }
 
 /// The longest-match prefix a tracked nexthop resolved through, and
@@ -169,14 +201,20 @@ impl NhtCovering {
 
 /// Resolve an IPv4 nexthop against the global IPv4 table.
 pub fn resolve_v4(table: &PrefixMap<Ipv4Net, RibEntries>, target: Ipv4Addr) -> NexthopResolution {
-    let mut nexthops = Vec::new();
-    let metric = resolve_v4_inner(
-        table,
-        target,
-        RESOLVE_DEPTH,
-        &Transport::default(),
-        &mut nexthops,
-    );
+    let resolve = |walk: &mut Walk| {
+        resolve_v4_inner(table, target, RESOLVE_DEPTH, &Transport::default(), walk)
+    };
+    let mut walk = Walk::default();
+    let metric = resolve(&mut walk);
+    let shortest = walk.promoted.then(|| {
+        let mut walk = Walk {
+            shortest: true,
+            ..Default::default()
+        };
+        resolve(&mut walk);
+        walk.out.into_iter().next()
+    });
+    let nexthops = walk.out;
     let reachable = !nexthops.is_empty();
     NexthopResolution {
         reachable,
@@ -187,19 +225,26 @@ pub fn resolve_v4(table: &PrefixMap<Ipv4Net, RibEntries>, target: Ipv4Addr) -> N
         } else {
             None
         },
+        shortest: shortest.flatten(),
     }
 }
 
 /// Resolve an IPv6 nexthop against the global IPv6 table.
 pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> NexthopResolution {
-    let mut nexthops = Vec::new();
-    let metric = resolve_v6_inner(
-        table,
-        target,
-        RESOLVE_DEPTH,
-        &Transport::default(),
-        &mut nexthops,
-    );
+    let resolve = |walk: &mut Walk| {
+        resolve_v6_inner(table, target, RESOLVE_DEPTH, &Transport::default(), walk)
+    };
+    let mut walk = Walk::default();
+    let metric = resolve(&mut walk);
+    let shortest = walk.promoted.then(|| {
+        let mut walk = Walk {
+            shortest: true,
+            ..Default::default()
+        };
+        resolve(&mut walk);
+        walk.out.into_iter().next()
+    });
+    let nexthops = walk.out;
     let reachable = !nexthops.is_empty();
     NexthopResolution {
         reachable,
@@ -210,6 +255,7 @@ pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> N
         } else {
             None
         },
+        shortest: shortest.flatten(),
     }
 }
 
@@ -224,9 +270,14 @@ pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> N
 /// `None` leaves the gateway as it is: it is on a link itself, or it
 /// does not resolve, or only through SRv6 transport, which a plain next
 /// hop cannot carry. Of equal-cost egresses this is the first: one path,
-/// as the interface-only resolution of a nexthop group picks one.
+/// as the interface-only resolution of a nexthop group picks one. While a
+/// TI-LFA repair is promoted it is that of the shortest path: the labels
+/// of the repair are not inherited ([`NexthopResolution::shortest`]).
 pub fn attached(gateway: IpAddr, resolution: &NexthopResolution) -> Option<(IpAddr, u32)> {
-    let egress = resolution.nexthops.first()?;
+    let egress = resolution
+        .shortest
+        .as_ref()
+        .or(resolution.nexthops.first())?;
     if egress.ifindex == 0 || !egress.segs.is_empty() {
         return None;
     }
@@ -248,9 +299,15 @@ fn covering_v4(table: &PrefixMap<Ipv4Net, RibEntries>, target: Ipv4Addr) -> Opti
     let (prefix, entries) = table.get_lpm(&key)?;
     let reaches = |gateway: IpAddr| match gateway {
         IpAddr::V4(g) => {
-            let mut out = Vec::new();
-            resolve_v4_inner(table, g, RESOLVE_DEPTH - 1, &Transport::default(), &mut out);
-            !out.is_empty()
+            let mut walk = Walk::default();
+            resolve_v4_inner(
+                table,
+                g,
+                RESOLVE_DEPTH - 1,
+                &Transport::default(),
+                &mut walk,
+            );
+            !walk.out.is_empty()
         }
         IpAddr::V6(_) => false,
     };
@@ -281,9 +338,15 @@ fn covering_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> Opti
     let (prefix, entries) = table.get_lpm(&key)?;
     let reaches = |gateway: IpAddr| match gateway {
         IpAddr::V6(g) => {
-            let mut out = Vec::new();
-            resolve_v6_inner(table, g, RESOLVE_DEPTH - 1, &Transport::default(), &mut out);
-            !out.is_empty()
+            let mut walk = Walk::default();
+            resolve_v6_inner(
+                table,
+                g,
+                RESOLVE_DEPTH - 1,
+                &Transport::default(),
+                &mut walk,
+            );
+            !walk.out.is_empty()
         }
         IpAddr::V4(_) => false,
     };
@@ -303,7 +366,7 @@ fn covering_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> Opti
     })
 }
 
-/// Append the resolved egress(es) for `target` into `out`. Returns the
+/// Append the resolved egress(es) for `target` to `walk`. Returns the
 /// metric of the covering route at this level (the IGP cost to reach
 /// the nexthop), or `None` if nothing resolved.
 fn resolve_v4_inner(
@@ -311,7 +374,7 @@ fn resolve_v4_inner(
     target: Ipv4Addr,
     depth: u8,
     accum: &Transport,
-    out: &mut Vec<ResolvedNexthop>,
+    walk: &mut Walk,
 ) -> Option<u32> {
     if depth == 0 {
         return None;
@@ -329,19 +392,19 @@ fn resolve_v4_inner(
     })?;
     // `target` is directly on-link via this entry.
     if let Some(ifindex) = entry.on_link() {
-        out.extend(accum.egress(IpAddr::V4(target), ifindex));
+        walk.out.extend(accum.egress(IpAddr::V4(target), ifindex));
         return Some(entry.metric);
     }
     // Protocol route: resolve each (ECMP) nexthop, accumulating
     // transport (MPLS labels / SRv6 segments) and recursing on
     // not-yet-on-link addresses.
-    for uni in entry_unis(&entry.nexthop) {
+    for uni in walk.unis(&entry.nexthop) {
         let transport = accum.fold(uni);
         match uni.ifindex() {
-            Some(ifindex) => out.extend(transport.egress(uni.addr, ifindex)),
+            Some(ifindex) => walk.out.extend(transport.egress(uni.addr, ifindex)),
             None => {
                 if let IpAddr::V4(next) = uni.addr {
-                    resolve_v4_inner(table, next, depth - 1, &transport, out);
+                    resolve_v4_inner(table, next, depth - 1, &transport, walk);
                 }
             }
         }
@@ -354,7 +417,7 @@ fn resolve_v6_inner(
     target: Ipv6Addr,
     depth: u8,
     accum: &Transport,
-    out: &mut Vec<ResolvedNexthop>,
+    walk: &mut Walk,
 ) -> Option<u32> {
     if depth == 0 {
         return None;
@@ -370,16 +433,16 @@ fn resolve_v6_inner(
         IpAddr::V4(_) => false,
     })?;
     if let Some(ifindex) = entry.on_link() {
-        out.extend(accum.egress(IpAddr::V6(target), ifindex));
+        walk.out.extend(accum.egress(IpAddr::V6(target), ifindex));
         return Some(entry.metric);
     }
-    for uni in entry_unis(&entry.nexthop) {
+    for uni in walk.unis(&entry.nexthop) {
         let transport = accum.fold(uni);
         match uni.ifindex() {
-            Some(ifindex) => out.extend(transport.egress(uni.addr, ifindex)),
+            Some(ifindex) => walk.out.extend(transport.egress(uni.addr, ifindex)),
             None => {
                 if let IpAddr::V6(next) = uni.addr {
-                    resolve_v6_inner(table, next, depth - 1, &transport, out);
+                    resolve_v6_inner(table, next, depth - 1, &transport, walk);
                 }
             }
         }

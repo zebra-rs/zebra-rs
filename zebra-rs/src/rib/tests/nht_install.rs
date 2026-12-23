@@ -558,3 +558,88 @@ fn the_igp_egress_is_the_first_live_path_for_the_covering_prefix() {
         }
     }
 }
+
+/// A `Protect` route of IS-IS: `shortest` over eth1 (7) and `repair` over
+/// eth2 (8), in the slots `promoted` puts them in.
+fn protect(shortest: NexthopUni, repair: NexthopUni, promoted: bool) -> RibEntry {
+    use crate::rib::nexthop::{NexthopMember, NexthopProtect};
+    let on = |mut u: NexthopUni, ifindex| {
+        u.ifindex_origin = Some(ifindex);
+        NexthopMember::Uni(u)
+    };
+    let (shortest, repair) = (on(shortest, 7), on(repair, 8));
+    let (primary, backup) = if promoted {
+        (repair, shortest)
+    } else {
+        (shortest, repair)
+    };
+    let mut e = RibEntry::new(RibType::Isis);
+    e.distance = 115;
+    e.valid = true;
+    e.nexthop = Nexthop::Protect(NexthopProtect {
+        primary,
+        backup,
+        gid: 0,
+        promoted,
+    });
+    e
+}
+
+/// While a repair is promoted, who carries its labels is told the repair
+/// and who does not is attached to the shortest path, also when the next
+/// hop gets to the protected route through another one.
+#[test]
+fn a_promoted_repair_is_told_with_its_labels_and_not_attached_to() {
+    use crate::rib::Label;
+    use crate::rib::nht::{attached, resolve_v4};
+    let a = |s: &str| s.parse::<IpAddr>().unwrap();
+    let uni = |gw: &str, labels: &[u32]| {
+        let labels = labels.iter().copied().map(Label::Explicit).collect();
+        NexthopUni::new(a(gw), 20, labels)
+    };
+    for promoted in [false, true] {
+        let mut t = prefix_trie::PrefixMap::new();
+        let isis = protect(
+            uni("10.1.1.1", &[16101]),
+            uni("10.1.2.1", &[16500, 15003]),
+            promoted,
+        );
+        t.insert("10.0.0.101/32".parse().unwrap(), vec![isis]);
+        let mut over = via(RibType::Static, 1, &["10.0.0.101"], None);
+        over.valid = true;
+        t.insert("10.5.0.0/16".parse().unwrap(), vec![over]);
+        for nh in ["10.0.0.101", "10.5.0.1"] {
+            let r = resolve_v4(&t, nh.parse().unwrap());
+            let told: Vec<_> = r.nexthops.iter().map(|e| (e.addr, &e.labels[..])).collect();
+            let want = if promoted {
+                (a("10.1.2.1"), &[16500, 15003][..])
+            } else {
+                (a("10.1.1.1"), &[16101][..])
+            };
+            assert_eq!(told, [want], "{nh}, promoted {promoted}");
+            assert_eq!(r.shortest.is_some(), promoted, "{nh}");
+            assert_eq!(attached(a(nh), &r), Some((a("10.1.1.1"), 7)), "{nh}");
+        }
+    }
+}
+
+/// The same with an SRv6 repair. A plain next hop cannot carry its
+/// segments, and the shortest path needs none.
+#[test]
+fn a_promoted_srv6_repair_leaves_the_shortest_path_to_attach_to() {
+    use crate::rib::nht::{attached, resolve_v6};
+    let nh: IpAddr = "2001:db8::3".parse().unwrap();
+    let uni = |gw: &str| NexthopUni::new(gw.parse().unwrap(), 20, vec![]);
+    for promoted in [false, true] {
+        let mut repair = uni("fe80::2");
+        repair.segs = vec!["fcbb:bbbb:5::".parse().unwrap()];
+        let mut t = prefix_trie::PrefixMap::new();
+        t.insert(
+            "2001:db8::3/128".parse().unwrap(),
+            vec![protect(uni("fe80::1"), repair, promoted)],
+        );
+        let r = resolve_v6(&t, "2001:db8::3".parse().unwrap());
+        assert_eq!(!r.nexthops[0].segs.is_empty(), promoted);
+        assert_eq!(attached(nh, &r), Some(("fe80::1".parse().unwrap(), 7)));
+    }
+}

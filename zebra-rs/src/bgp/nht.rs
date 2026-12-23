@@ -122,6 +122,9 @@ pub struct NhtCacheEntry {
     /// build the `{service-label, transport-labels}` stack. Empty while
     /// a registration is pending or the next-hop is unreachable.
     pub nexthops: Vec<ResolvedNexthop>,
+    /// The egress the RIB attaches a plain route to while a TI-LFA repair
+    /// is promoted ([`NexthopResolution::shortest`]), from the last update.
+    pub shortest: Option<ResolvedNexthop>,
     /// The route the next-hop resolved through, from the last update.
     pub covering: Option<NhtCovering>,
     pub deps: BTreeSet<NhtDep>,
@@ -245,6 +248,7 @@ impl NexthopCache {
                     reachable: false,
                     metric: 0,
                     nexthops: Vec::new(),
+                    shortest: None,
                     covering: None,
                     deps,
                 });
@@ -278,11 +282,13 @@ impl NexthopCache {
                 let metric = Self::metric_of(resolution);
                 let reachability_flipped = e.reachable != resolution.reachable;
                 let metric_changed = e.metric != metric;
-                let transport_changed = e.nexthops != resolution.nexthops;
+                let transport_changed =
+                    e.nexthops != resolution.nexthops || e.shortest != resolution.shortest;
                 let covering = std::mem::replace(&mut e.covering, resolution.covering);
                 e.reachable = resolution.reachable;
                 e.metric = metric;
                 e.nexthops = resolution.nexthops.clone();
+                e.shortest = resolution.shortest.clone();
                 if reachability_flipped || metric_changed {
                     return CacheChange::Selection(e.deps.iter().cloned().collect());
                 }
@@ -674,6 +680,7 @@ mod tests {
                 seg_encap: None,
             }],
             covering: None,
+            shortest: None,
         }
     }
 
@@ -761,6 +768,7 @@ mod tests {
             metric: 7,
             nexthops: vec![],
             covering: None,
+            shortest: None,
         };
         assert_eq!(
             c.update(0, nh, &gone),

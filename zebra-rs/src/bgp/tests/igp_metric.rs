@@ -140,6 +140,7 @@ fn resolve(bgp: &mut Bgp, nh: &str, metric: u32) {
         metric,
         nexthops: Vec::new(),
         covering: None,
+        shortest: None,
     };
     bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
 }
