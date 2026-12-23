@@ -3440,3 +3440,115 @@ fn srv6_service_fields_on_the_wire() {
         }
     }
 }
+
+/// The whole End.DT2M or End.DT2U Prefix-SID of a PE with `transposition
+/// false`.
+fn whole_l2_sid(behavior: u16) -> bgp_packet::PrefixSid {
+    super::super::inst::srv6_l2_evpn_service(
+        "fcbb:bbbb:1:40::".parse().unwrap(),
+        None,
+        behavior,
+        false,
+    )
+    .0
+}
+
+/// RFC 9572: a Regional Border Router's own Type-9 and Type-10 carry the
+/// VNI in the PMSI and no SRv6 SID, so they name VXLAN even when the
+/// in-region PE's route named only its SID. Without the community the codec
+/// would write the VNI as an MPLS label.
+#[tokio::test]
+async fn a_border_router_names_vxlan_for_an_srv6_pes_vni() {
+    let pe = "10.0.0.11";
+    for srv6 in [true, false] {
+        let mut bgp = fresh_bgp();
+        let (from, _rx) = peer(&mut bgp, pe, false);
+        bgp.peers.get_mut_by_idx(from).unwrap().region_id =
+            Some(bgp_packet::region_id_from_asn(65010));
+        let (imet, mut attr) = mpls_imet_route(pe, if srv6 { 0 } else { 500 });
+        if srv6 {
+            attr.prefix_sid = Some(whole_l2_sid(bgp_packet::SRV6_BEHAVIOR_END_DT2M));
+        }
+        receive_evpn(&mut bgp, from, &imet, &attr);
+        let spmsi = EvpnRoute::SPmsi(bgp_packet::EvpnSPmsi {
+            id: 0,
+            rd: rd_from_router_id_vni(pe.parse().unwrap(), 100).unwrap(),
+            ether_tag: 0,
+            src: None,
+            grp: Some("239.1.1.1".parse().unwrap()),
+            originator: pe.parse().unwrap(),
+        });
+        receive_evpn(&mut bgp, from, &spmsi, &attr);
+
+        let rd = rd_from_router_id_vni(RID, 100).unwrap();
+        let own = &bgp.local_rib.evpn[&rd].selected;
+        assert_eq!(own.len(), 2, "one Type-9 and one Type-10");
+        for (prefix, row) in own.iter() {
+            assert_eq!(row.attr.pmsi_tunnel.as_ref().unwrap().vni, 100);
+            assert!(row.attr.prefix_sid.is_none());
+            // An MPLS region's routes are left as they were.
+            assert_eq!(
+                row.attr.evpn_field_is_mpls_label(),
+                !srv6,
+                "{prefix:?}, srv6 {srv6}"
+            );
+        }
+    }
+}
+
+/// RFC 9574: a Replicator-AR route with an SRv6 SID has no VNI to name, as
+/// for ingress replication. Its SID is whole whatever `transposition` says.
+#[test]
+fn an_srv6_replicator_sends_no_vni_in_the_pmsi() {
+    for transpose in [false, true] {
+        let (mut bgp, _rib) = bgp_with_rib();
+        bgp.asn = 65000;
+        bgp.advertise_all_vni = true;
+        bgp.evpn_encap = super::super::inst::EvpnEncap::Srv6;
+        bgp.srv6_transposition = transpose;
+        bgp.srv6_locator = Some(crate::rib::Locator {
+            prefix: Some("2001:db8:102::/48".parse().unwrap()),
+            behavior: Some(crate::rib::LocatorBehavior::Usid),
+            ..Default::default()
+        });
+        bgp.local_rib.evpn_flood.role = AssistedReplicationRole::Replicator;
+        bgp.local_rib.evpn_flood.ar_ip = Some("2001:db8::a".parse().unwrap());
+        let vtep: IpAddr = "2001:db8::2".parse().unwrap();
+        bgp.evpn_originate_imet(100, vtep);
+        let rd = rd_from_router_id_vni(RID, 100).unwrap();
+        let prefix = EvpnPrefix::InclusiveMulticast {
+            eth_tag: 0,
+            orig: vtep,
+        };
+        let row = &bgp.local_rib.evpn[&rd].selected[&prefix];
+        let pmsi = row.attr.pmsi_tunnel.as_ref().unwrap();
+        assert!(pmsi.is_assisted_replication());
+        assert!(evpn_srv6_sid(row, bgp_packet::SRV6_BEHAVIOR_END_DT2M).is_some());
+        assert_eq!(pmsi.vni, 0, "transposition {transpose}");
+    }
+}
+
+/// `show evpn vni all` counts a remote MAC in the VNI it is installed in, not
+/// under the Implicit NULL or the Function its label field carries.
+#[tokio::test]
+async fn an_srv6_mac_counts_in_its_route_targets_vni() {
+    let (mut bgp, _rib) = bgp_with_rib();
+    let (from, _rx) = peer(&mut bgp, "10.0.0.11", false);
+    let pe = "10.0.0.11";
+    let (_, mut attr) = mpls_imet_route(pe, 0);
+    attr.pmsi_tunnel = None;
+    attr.prefix_sid = Some(whole_l2_sid(bgp_packet::SRV6_BEHAVIOR_END_DT2U));
+    let route = EvpnRoute::Mac(bgp_packet::EvpnMac {
+        label2: None,
+        ip: None,
+        id: 0,
+        rd: rd_from_router_id_vni(pe.parse().unwrap(), 100).unwrap(),
+        esi: ZERO_ESI,
+        ether_tag: 0,
+        mac: [2, 0, 0, 0, 1, 1],
+        vni: EVPN_SRV6_IMPLICIT_NULL,
+    });
+    receive_evpn(&mut bgp, from, &route, &attr);
+    let macs = super::super::show::evpn_remote_macs(&bgp);
+    assert_eq!(macs, BTreeSet::from([(100, [2, 0, 0, 0, 1, 1])]));
+}

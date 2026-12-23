@@ -9232,6 +9232,28 @@ fn evpn_bum_flooding_label(bgp: &Bgp) -> &'static str {
     }
 }
 
+/// Remote MACs per VNI: selected Type-2 paths we did not originate,
+/// deduplicated by MAC (one MAC may appear under several RDs during a
+/// move or with multihoming) and bucketed by the VNI the import path
+/// installs them in.
+pub(super) fn evpn_remote_macs(bgp: &Bgp) -> std::collections::BTreeSet<(u32, [u8; 6])> {
+    let mut remote_macs = std::collections::BTreeSet::new();
+    for table in bgp.local_rib.evpn.values() {
+        for (prefix, rib) in table.selected.iter() {
+            let EvpnPrefix::MacIp { mac, .. } = prefix else {
+                continue;
+            };
+            if rib.is_originated() {
+                continue;
+            }
+            if let Some(vni) = super::route::macip_kernel_vni(rib) {
+                remote_macs.insert((vni, *mac));
+            }
+        }
+    }
+    remote_macs
+}
+
 fn evpn_vni_all_view(bgp: &Bgp) -> EvpnVniAllJson {
     use std::collections::BTreeSet;
 
@@ -9250,25 +9272,7 @@ fn evpn_vni_all_view(bgp: &Bgp) -> EvpnVniAllJson {
     vnis.extend(bgp.local_rib.evpn_flood.vnis());
     vnis.extend(l3vnis.keys().copied());
 
-    // Remote MACs per VNI: selected Type-2 paths we did not originate,
-    // deduplicated by MAC (one MAC may appear under several RDs during a
-    // move or with multihoming) and bucketed by the same service field
-    // (NLRI label, else RT-derived VNI) the import path uses.
-    let mut remote_macs: BTreeSet<(u32, [u8; 6])> = BTreeSet::new();
-    for table in bgp.local_rib.evpn.values() {
-        for (prefix, rib) in table.selected.iter() {
-            let EvpnPrefix::MacIp { mac, .. } = prefix else {
-                continue;
-            };
-            if rib.is_originated() {
-                continue;
-            }
-            let vni = super::route::macip_service_field(rib);
-            if vni != 0 {
-                remote_macs.insert((vni, *mac));
-            }
-        }
-    }
+    let remote_macs = evpn_remote_macs(bgp);
 
     let rows: Vec<EvpnVniJson> = vnis
         .into_iter()

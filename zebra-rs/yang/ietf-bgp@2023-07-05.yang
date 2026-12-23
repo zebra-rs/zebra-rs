@@ -409,9 +409,10 @@ module ietf-bgp {
                `encapsulation srv6` VRFs, Label1 of the EVPN Type-1 and
                Type-2 routes, and the PMSI Tunnel label of an
                ingress-replication Type-3. When false, the SID goes
-               whole: a VPN route's label is Implicit NULL (3), and an
-               EVPN Type-1, Type-2 or Type-3 carries the VNI in its
-               label field, as older zebra-rs sends and reads it. A SID
+               whole: the label of a VPN route and of an EVPN Type-1 or
+               Type-2 is Implicit NULL (3), and the PMSI Tunnel label
+               of an EVPN Type-3 is 0. The VNI of an EVPN route is then
+               its route target's, as when transposed. A SID
                structure whose Function does not fit the 20-bit label is
                always sent whole. Routes received transposed are put
                back together whatever this says. A receiver that does
