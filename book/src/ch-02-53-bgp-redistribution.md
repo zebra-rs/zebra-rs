@@ -48,6 +48,10 @@ something that is not a routing protocol: `ip route add`, a container
 network plugin, keepalived. The route goes out when it appears in the main
 table and is withdrawn when it is deleted.
 
+A route with a device and no gateway, such as a container network's `ip
+route add 10.244.0.12 dev lxc0`, is one of them. `redistribute connected`
+takes only the subnets of the router's own interfaces.
+
 Some routes in the kernel are not kernel routes in this sense:
 
 - **zebra-rs's own routes.** It recognizes them, also those it left behind
@@ -59,9 +63,8 @@ Some routes in the kernel are not kernel routes in this sense:
   resolve next hops.
 - **DHCP routes** (`proto dhcp`), shown as `D`. They have
   [a source of their own](#dhcp-routes). FRR counts them as kernel routes.
-- **IPv4 routes with a device and no gateway**, such as `ip route add
-  10.244.0.12 dev lxc0`. They are shown as `C`, and `redistribute connected`
-  announces them. An IPv6 route of that form is a kernel route.
+- **`proto kernel` routes**, which the kernel adds with an interface's
+  address. They are the connected routes, shown as `C`.
 
 A default route is announced like any other. This policy keeps it in, and
 lets out the prefixes of one pool:

@@ -80,6 +80,21 @@ impl RibEntry {
         self.rtype == RibType::Connected
     }
 
+    /// The interface whose link this route's destinations are on: they are
+    /// neighbors there, and a next hop among them needs no further route.
+    ///
+    /// That is a connected route, and a route another program added out of
+    /// an interface with no gateway (`ip route add 10.244.0.12 dev lxc0`),
+    /// for which the FIB decoder names the interface in `Nexthop::Link`.
+    pub fn on_link(&self) -> Option<u32> {
+        let ifindex = match (self.rtype, &self.nexthop) {
+            (RibType::Connected, _) => self.ifindex,
+            (RibType::Kernel | RibType::Dhcp, Nexthop::Link(ifindex)) if !self.stale => *ifindex,
+            _ => 0,
+        };
+        (ifindex != 0).then_some(ifindex)
+    }
+
     pub fn set_valid(&mut self, valid: bool) {
         self.valid = valid;
     }
@@ -116,11 +131,19 @@ impl RibEntry {
     /// metric, then protocol. Selection takes the least
     /// (`route::rib_next`), and nexthop resolution tries them in it, so
     /// that a gateway resolves through the route the RIB installed.
+    ///
+    /// A kernel route comes before the connected one, except one with no
+    /// gateway: a program that adds the subnet of an interface once more
+    /// (`ip route append`) does not take the prefix from the interface.
     pub fn preference(&self, other: &Self) -> Ordering {
+        let protocol = |e: &Self| match e.rtype {
+            RibType::Kernel if e.on_link().is_some() => (RibType::Connected.u8(), 1),
+            rtype => (rtype.u8(), 0),
+        };
         self.distance
             .cmp(&other.distance)
             .then(self.metric.cmp(&other.metric))
-            .then(self.rtype.u8().cmp(&other.rtype.u8()))
+            .then(protocol(self).cmp(&protocol(other)))
     }
 
     pub fn set_selected(&mut self, selected: bool) {

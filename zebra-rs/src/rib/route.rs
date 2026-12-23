@@ -2328,10 +2328,10 @@ async fn ipv4_entry_selection(
         } else {
             // Connected / kernel routes need no netlink install — the
             // kernel owns their FIB entries — but the FPM tee still
-            // wants the connected ones: FRR sends subnet routes to
+            // wants the on-link ones: FRR sends subnet routes to
             // APPL_DB, and without them the ASIC cannot deliver to
-            // directly-attached hosts (`fpm_prepare` keeps
-            // kernel-learned routes out).
+            // directly-attached hosts (`fpm_prepare` keeps the
+            // kernel-learned routes with a gateway out).
             fib.fpm_tee_add(ipnet::IpNet::V4(*prefix), next, table_id)
                 .await;
             next.set_fib(true);
@@ -2957,7 +2957,8 @@ fn same_leg(a: &NexthopUni, b: &NexthopUni) -> bool {
 /// what it removed, which is not always the whole route there:
 ///
 /// - IPv4 keeps same-priority routes side by side (`ip route append`); a
-///   deletion names one of them by its next hops (else the first).
+///   deletion names one of them by its next hops, or by its interface
+///   when it has no gateway (else the first).
 /// - IPv6 merges them into one multipath route, and deleting one next hop
 ///   reports only that next hop. Remove those legs and keep the rest.
 ///
@@ -2970,7 +2971,9 @@ fn rib_replace_kernel(entries: &mut RibEntries, entry: &RibEntry, v6: bool) -> V
     if !v6 {
         let matches_legs = |existing: &RibEntry| {
             let legs = kernel_legs(&existing.nexthop);
-            legs.len() == gone.len() && legs.iter().all(|leg| gone.iter().any(|g| same_leg(leg, g)))
+            existing.on_link() == entry.on_link()
+                && legs.len() == gone.len()
+                && legs.iter().all(|leg| gone.iter().any(|g| same_leg(leg, g)))
         };
         return entries
             .iter()
