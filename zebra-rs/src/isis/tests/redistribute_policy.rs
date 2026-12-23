@@ -278,12 +278,13 @@ fn every_row_has_an_ident_of_its_own() {
         IsisRedistSource::Static,
         IsisRedistSource::Bgp,
         IsisRedistSource::Ospf,
+        IsisRedistSource::Dhcp,
     ];
     let idents: BTreeSet<usize> = [V4, V6]
         .into_iter()
         .flat_map(|afi| sources.map(|src| redist_policy_ident(afi, src)))
         .collect();
-    assert_eq!(idents.len(), 8);
+    assert_eq!(idents.len(), 10);
 }
 
 /// The instance of a VRF is gone with the VRF, and its watches with it.

@@ -1,9 +1,9 @@
 # Route Redistribution
 
 Redistribution injects routes that IS-IS did not learn itself —
-connected interfaces, static routes, BGP, or OSPF — into the IS-IS
-link-state database as **external reachability**, so the rest of the
-area can reach a prefix that lives outside the IS-IS domain. The
+connected interfaces, static routes, BGP, OSPF, or a DHCP lease — into
+the IS-IS link-state database as **external reachability**, so the rest
+of the area can reach a prefix that lives outside the IS-IS domain. The
 originating router advertises each redistributed prefix as an Extended
 IP Reachability entry in its own LSP; every other router runs SPF
 against it and installs it like any other IS-IS route.
@@ -31,7 +31,7 @@ router isis {
 }
 ```
 
-The four sources are:
+The five sources are:
 
 | Source      | Redistributes                                  |
 |---          |---                                             |
@@ -39,6 +39,10 @@ The four sources are:
 | `static`    | Static routes (`router static`)                |
 | `bgp`       | BGP-learned routes                             |
 | `ospf`      | OSPF-learned routes (with an optional match)   |
+| `dhcp`      | [Routes of a DHCP lease](#dhcp-routes-redistribute-dhcp) |
+
+The instance of a VRF (`router isis vrf <name>`) has the same sources, and
+takes the routes of the VRF's table.
 
 Enabling a source subscribes IS-IS to the matching route type in the
 central RIB; routes the RIB delivers are stored and folded into the
@@ -150,6 +154,66 @@ router:
 
 Releases up to v26.12.4 accept `policy` here and ignore it: every route of
 the source is advertised.
+
+## DHCP routes (`redistribute dhcp`)
+
+`dhcp` is every route shown as `D` in `show ip route` and `show ipv6
+route`: those of [zebra-rs's own client](ch-00-10-dhcp-client.md), and
+those another program's client installed (`proto dhcp`). They are the
+default route and the classless static routes of a lease, and a delegated
+prefix, whole and once. They are withdrawn when the lease ends.
+
+A leased default route is one of them. To keep it in, deny it in a
+`policy`:
+
+```yaml
+prefix-set:
+- name: DEFAULT
+  prefixes:
+  - prefix: 0.0.0.0/0
+    le: 0
+policy:
+- name: DHCP-OUT
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: DEFAULT
+  - number: 20
+    action: permit
+router:
+  isis:
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        dhcp:
+          policy: DHCP-OUT
+```
+
+`le: 0` limits the entry to the default route itself. Without it the entry
+matches every longer prefix too, which is every route.
+
+**Two routers with a leased default each.** Only a selected route is
+redistributed, and a lease's routes have distance 210, above IS-IS's 115.
+When both routers redistribute their default, each prefers the one the
+other advertises, and withdraws its own. A router that joins later finds
+the other's and keeps to it, so one uplink carries everything. Two that
+come up together do this in step: both change over and both change back,
+every five seconds or so, and between the changes each sends to the other.
+It ends when one happens to be first, which can take a minute.
+
+For both to use their own uplink, and for none of this to happen, set the
+lease's `default-route-distance` below 115 on each:
+
+```yaml
+interface:
+- if-name: wan0
+  ipv4:
+    address:
+    - dhcp
+    dhcp-options:
+      default-route-distance: 100
+```
 
 ## Filtering OSPF by route subtype
 
