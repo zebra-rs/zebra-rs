@@ -6711,11 +6711,13 @@ pub fn route_from_msg_with(
     // Read it up front: ownership of a leftover depends on the table.
     let mut table_id = msg.header.table as u32;
     let mut srv6 = false;
-    let mut object = false;
+    let mut object = 0;
     for attr in &msg.attributes {
+        if let Some(id) = route_nhid(attr) {
+            object = id;
+        }
         match attr {
             RouteAttribute::Table(t) => table_id = *t,
-            attr if route_nhid(attr).is_some() => object = true,
             RouteAttribute::EncapType(RouteLwEnCapType::Seg6 | RouteLwEnCapType::Seg6Local) => {
                 srv6 = true
             }

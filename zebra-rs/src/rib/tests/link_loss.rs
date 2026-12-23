@@ -50,7 +50,7 @@ const VIA_B: Leg = (Some("198.51.100.2"), B);
 struct Spec {
     legs: &'static [Leg],
     protocol: RouteProtocol,
-    object: bool,
+    object: u32,
     dump: bool,
 }
 
@@ -58,7 +58,7 @@ fn via(legs: &'static [Leg]) -> Spec {
     Spec {
         legs,
         protocol: RouteProtocol::Boot,
-        object: false,
+        object: 0,
         dump: false,
     }
 }
@@ -83,8 +83,8 @@ fn route(prefix: &str, table_id: u32, spec: &Spec) -> FibRoute {
         RouteAttribute::Table(table_id),
         RouteAttribute::Destination(RouteAddress::Inet(prefix.addr())),
     ]);
-    if spec.object {
-        msg.attributes.push(RouteAttribute::Nhid(9));
+    if spec.object != 0 {
+        msg.attributes.push(RouteAttribute::Nhid(spec.object));
     }
     match spec.legs {
         [] => {}
@@ -120,8 +120,19 @@ async fn rib() -> Rib {
         rib.addr_add(addr(index, a), false);
     }
     rib.vrf_tables.entry(VRF).or_default();
-    let object = |legs| Spec {
-        object: true,
+    for (id, ifindex, group) in [(21, A, vec![]), (22, B, vec![]), (23, 0, vec![21, 22])] {
+        let gateway = [VIA_A, VIA_B].into_iter().find(|leg| leg.1 == ifindex);
+        rib.process_fib_msg(FibMessage::NewNexthop(crate::fib::FibNexthop {
+            id,
+            ours: false,
+            gateway: gateway.map(|leg| leg.0.unwrap().parse().unwrap()),
+            ifindex: (ifindex != 0).then_some(ifindex),
+            group,
+        }))
+        .await;
+    }
+    let object = |object, legs| Spec {
+        object,
         ..via(legs)
     };
     let by = |protocol, legs| Spec {
@@ -135,8 +146,8 @@ async fn rib() -> Rib {
         ("10.0.4.0/24", by(RouteProtocol::Kernel, &[(None, A)])),
         ("10.0.5.0/24", via(&[VIA_A, VIA_B])),
         ("10.0.6.0/24", via(&[VIA_A, (None, B)])),
-        ("10.0.7.0/24", object(&[VIA_A])),
-        ("10.0.8.0/24", object(&[VIA_A, VIA_B])),
+        ("10.0.7.0/24", object(21, &[VIA_A])),
+        ("10.0.8.0/24", object(23, &[VIA_A, VIA_B])),
         ("10.0.9.0/24", via(&[VIA_B])),
         ("10.0.10.0/24", via(&[])),
         (
@@ -199,7 +210,9 @@ async fn loss_of_carrier_takes_next_hop_objects_only() {
     assert_eq!(main_table(&rib), [1, 2, 3, 4, 5, 6, 8, 9, 10, 11]);
     set_flags(&mut rib, A, LinkFlags::empty()).await;
     assert_eq!(main_table(&rib), [5, 6, 8, 9, 10]);
-    // The group's other member goes with the carrier of its interface.
+    // The group's other member goes with the carrier of its interface, the
+    // first not having come back with its own.
+    set_flags(&mut rib, A, up()).await;
     set_flags(&mut rib, B, LinkFlags::Up).await;
     assert_eq!(main_table(&rib), [5, 6, 9, 10]);
 }

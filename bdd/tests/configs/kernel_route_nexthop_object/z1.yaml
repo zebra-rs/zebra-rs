@@ -1,0 +1,21 @@
+# z1 redistributes its kernel routes.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # Routes go out a second after they change, not 30.
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        kernel: {}

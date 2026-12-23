@@ -18,6 +18,8 @@ pub use link::{Link, LinkType};
 
 pub mod link_loss;
 
+pub mod nexthop_object;
+
 pub mod link_ext;
 pub use link_ext::LinkFlagsExt;
 

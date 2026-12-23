@@ -441,13 +441,13 @@ a container long gone, for one.
 the routes out as if each had been reported. What goes when, measured on
 Linux 6.8:
 
-| Event | Reported as | Route with its own next hops | Route through a next-hop object |
+| Event | Reported as | Route with its own next hops | Next-hop objects |
 |---|---|---|---|
-| Set down | the link, without `IFF_UP` | gone, unless a leg is alive | gone, unless a leg is alive |
-| Moved into or out of a VRF | the link, down and up | as above | as above |
-| Carrier lost | the link, with `IFF_UP` | stays | gone, unless a leg is alive |
-| Last IPv4 address deleted | the address | gone, unless a leg is alive | stays |
-| Deleted | the link | gone, also with a live leg | gone, unless a leg is alive |
+| Set down | the link, without `IFF_UP` | gone, unless a leg is alive | gone |
+| Moved into or out of a VRF | the link, down and up | as above | gone |
+| Carrier lost | the link, with `IFF_UP` | stays | gone |
+| Last IPv4 address deleted | the address | gone, unless a leg is alive | stay |
+| Deleted | the link | gone, also with a live leg | gone |
 
 - **All tables.** Main, the VRFs', and those kept for `redistribute table`.
 - **In the order of the kernel's messages.** `Message::LinkDown` is queued
@@ -456,10 +456,18 @@ Linux 6.8:
 - **No new dump.** Listing the routes again on each event would need no such
   rules, but a router with a full table and hundreds of containers would list
   a million routes for each that stops.
-- **Two routes are still missed.** One whose next-hop object somebody deletes
-  (`ip nexthop del`): Linux reports the object only. And one whose preferred
-  source address (`src`) is deleted while the interface has another, on a
-  kernel that does not report it: 6.8 does, older ones did not.
+- **Next-hop objects are followed themselves** (`rib/nexthop_object.rs`,
+  added after). A route through one goes with it, also when somebody deletes
+  it (`ip nexthop del`), and Linux reports the object only. A group loses the
+  member and goes on; its routes lose the leg, which is not reported for IPv6
+  either. An object that went with its interface does not come back with it,
+  and that it went is not reported at all. The RIB keeps the objects of other
+  programs, and an earlier run's, to know all that. Ours it does not keep:
+  they come and go with BGP's routes, and must not cost a look through the
+  tables each.
+- **One route is still missed**: one whose preferred source address (`src`)
+  is deleted while the interface has another, on a kernel that does not
+  report it. 6.8 does, older ones did not.
 
 ---
 
@@ -513,6 +521,7 @@ same burst to arrive, so that it cannot pass on an empty table.
 | 6 (built) | `redistribute dhcp` in IS-IS, default instance and VRF (§5.5) | 2, 5 |
 | 7 (built) | Type scope-link routes by protocol number (D6, §5.6) | – |
 | 8 (built) | Drop the IPv4 routes Linux drops with an interface (§5.7). A bug fix on its own | – |
+| 9 (built) | Drop the routes Linux drops with a next-hop object (§5.7). A bug fix on its own | 8 |
 
 PR 1 is enough for the reporter's lab test, provided they keep
 `redistribute connected` for the scope-link routes until PR 7.
