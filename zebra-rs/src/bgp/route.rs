@@ -27518,12 +27518,15 @@ fn encap_ec_tunnel_type(attr: &BgpAttr) -> Option<u16> {
 /// True when the path is MPLS-encapsulated: RFC 8365 §5.1.3 makes MPLS the
 /// default, signalled by the *absence* of an Encapsulation extended
 /// community — but accept an explicit tunnel type 10 (MPLS) too, since a
-/// peer is free to tag it.
+/// peer is free to tag it, alone or beside another encapsulation that
+/// carries the same label (§6: "MPLS and MPLS over GRE").
+///
+/// The codec decides by the same [`BgpAttr::evpn_field_is_mpls_label`]
+/// whether the route's service field was a label, so a field it left raw
+/// is never imposed as one.
 fn attr_encap_is_mpls(attr: &BgpAttr) -> bool {
-    match encap_ec_tunnel_type(attr) {
-        None => true,
-        Some(t) => t == TunnelType::Mpls as u16,
-    }
+    attr.evpn_field_is_mpls_label()
+        && encap_ec_tunnel_type(attr).is_none_or(|t| t == TunnelType::Mpls as u16)
 }
 
 /// The MPLS service label a received EVPN L2 route asks us to impose toward
@@ -29004,16 +29007,16 @@ mod vpnv6_transit_label_tests {
 mod evpn_encap_classify_tests {
     use super::*;
 
-    fn attr_with_encap(tunnel_type: Option<u16>) -> BgpAttr {
+    fn attr_with_encap(tunnel_types: &[u16]) -> BgpAttr {
         let mut attr = BgpAttr::new();
-        if let Some(t) = tunnel_type {
+        for t in tunnel_types {
             let mut ec = ExtCommunityValue {
                 high_type: 0x03,
                 low_type: 0x0c,
                 val: [0; 6],
             };
             ec.val[4..6].copy_from_slice(&t.to_be_bytes());
-            attr.ecom = Some(ExtCommunity::from([ec]));
+            attr_add_ecom(&mut attr, ec);
         }
         attr
     }
@@ -29021,21 +29024,39 @@ mod evpn_encap_classify_tests {
     /// RFC 8365 §5.1.3: no Encapsulation EC means plain MPLS.
     #[test]
     fn absent_encap_ec_is_mpls() {
-        assert!(attr_encap_is_mpls(&attr_with_encap(None)));
+        assert!(attr_encap_is_mpls(&attr_with_encap(&[])));
     }
 
     /// A peer may tag MPLS explicitly (RFC 9012 tunnel type 10) rather than
     /// signalling it by omission; both must read as MPLS.
     #[test]
     fn explicit_tunnel_type_10_is_mpls() {
-        assert!(attr_encap_is_mpls(&attr_with_encap(Some(10))));
+        assert!(attr_encap_is_mpls(&attr_with_encap(&[10])));
     }
 
     /// VXLAN (8) is not MPLS — this is the case that keeps a VXLAN Type-2
     /// out of the MPLS FDB install.
     #[test]
     fn vxlan_is_not_mpls() {
-        assert!(!attr_encap_is_mpls(&attr_with_encap(Some(8))));
+        assert!(!attr_encap_is_mpls(&attr_with_encap(&[8])));
+    }
+
+    /// RFC 8365 §6: a PE may list MPLS beside MPLS-in-GRE (11) or
+    /// MPLS-in-UDP (13). We impose plain MPLS toward it, and not toward a
+    /// PE that lists only a tunnel we do not build.
+    #[test]
+    fn mpls_beside_another_mpls_encapsulation_is_mpls() {
+        assert!(attr_encap_is_mpls(&attr_with_encap(&[10, 11])));
+        assert!(attr_encap_is_mpls(&attr_with_encap(&[10, 13])));
+        assert!(!attr_encap_is_mpls(&attr_with_encap(&[11])));
+        assert!(!attr_encap_is_mpls(&attr_with_encap(&[13])));
+    }
+
+    /// RFC 8365 §6 forbids VXLAN beside MPLS. The codec leaves the field
+    /// raw there, so it must not be taken for a label.
+    #[test]
+    fn mpls_beside_vxlan_is_not_mpls() {
+        assert!(!attr_encap_is_mpls(&attr_with_encap(&[8, 10])));
     }
 }
 

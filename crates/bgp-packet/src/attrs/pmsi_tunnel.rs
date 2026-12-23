@@ -14,8 +14,9 @@ use crate::{AttrEmitter, AttrFlags, AttrType, ParseBe, u32_u24};
 /// ```text
 ///   Flags         (1 octet)
 ///   Tunnel Type   (1 octet)
-///   MPLS Label    (3 octets, low 24 bits — the VXLAN VNI for EVPN
-///                  per RFC 8365 §5.1.3)
+///   MPLS Label    (3 octets — an MPLS label in the high-order 20 bits
+///                  per RFC 6514 §5, or the 24-bit VXLAN VNI for EVPN per
+///                  RFC 8365 §5.1.3)
 ///   Tunnel Identifier — variable per Tunnel Type. For Ingress
 ///                       Replication (type 6) and Assisted Replication
 ///                       (type 0x0A) it is the PE / replicator IP
@@ -36,10 +37,14 @@ use crate::{AttrEmitter, AttrFlags, AttrType, ParseBe, u32_u24};
 pub struct PmsiTunnel {
     pub flags: u8,
     pub tunnel_type: u8,
-    /// MPLS Label field (low 24 bits). Carries the VXLAN VNI for EVPN with
-    /// Ingress/Assisted Replication (RFC 8365 §5.1.3); zero for SR P2MP
-    /// unless the tunnel is shared (SR-MPLS upstream label) or SRv6
-    /// transposition is in use.
+    /// MPLS Label field. Carries the VXLAN VNI for EVPN with
+    /// Ingress/Assisted Replication (RFC 8365 §5.1.3), or the MPLS label;
+    /// zero for SR P2MP unless the tunnel is shared (SR-MPLS upstream
+    /// label) or SRv6 transposition is in use.
+    ///
+    /// This codec reads and writes the three octets as one number. An
+    /// EVPN UPDATE converts an MPLS label to and from its high-order 20
+    /// bits: see [`BgpAttr::evpn_field_is_mpls_label`](crate::BgpAttr::evpn_field_is_mpls_label).
     pub vni: u32,
     /// Tunnel endpoint IP. The originating PE (Ingress Replication), the
     /// AR-IP (Assisted Replication), or the SR P2MP Policy Root (SR P2MP).
