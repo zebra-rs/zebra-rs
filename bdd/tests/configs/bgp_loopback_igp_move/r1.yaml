@@ -1,0 +1,70 @@
+# r1: the router under test. eBGP to the loopbacks of r3, which IS-IS
+# reaches through r2 (metric 10) or r4 (metric 100). r3 announces those
+# loopbacks too, so r1 has each of them by BGP and by IS-IS.
+interface:
+- if-name: lo
+  ipv4:
+    address: 192.168.3.1/32
+  ipv6:
+    address: 2001:db8:3::1/128
+- if-name: to-r2
+  ipv4:
+    address: 10.0.12.1/30
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: to-r4
+  ipv4:
+    address: 10.0.14.1/30
+  ipv6:
+    address: 2001:db8:14::1/64
+router:
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: r1
+    is-type: level-2-only
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: to-r2
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+      metric: 10
+    - if-name: to-r4
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+      metric: 100
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.3.1
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.3.3
+      remote-as: 65003
+      ebgp-multihop: 5
+      update-source: 192.168.3.1
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    - remote-address: 2001:db8:3::3
+      remote-as: 65003
+      ebgp-multihop: 5
+      update-source: 2001:db8:3::1
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true

@@ -112,7 +112,8 @@ type is `[<type>]:<hex>`, behind the first eight octets of it as its
 distinguisher. What an announced route says beside its key follows the
 list of routes, each word a list in the order of the routes with `none`
 where a route has no such field: `label` (types 1, 2 and 5: the three
-octets as one number, which is the VNI where the overlay is VXLAN),
+octets as one number, which is the VNI where the overlay is VXLAN, and 16
+times the label where it is MPLS),
 `label2` (type 2, when it has one), `esi` (types 2 and 5, when it is not
 zero), `gw` (type 5, when it is not the unspecified address) and `flags`
 (type 6, when not zero):

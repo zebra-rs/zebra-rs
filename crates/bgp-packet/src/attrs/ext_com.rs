@@ -83,6 +83,17 @@ impl ExtCommunityValue {
             && self.low_type == ExtCommunitySubType::Color as u8
     }
 
+    /// Whether this community tells the receiver how to read or install an
+    /// EVPN route, as opposed to who imports it: the Encapsulation community
+    /// (RFC 9012 §4.1), Default Gateway (RFC 7432 §7.8), and every EVPN one
+    /// (type 0x06: Router's MAC, MAC Mobility, ESI Label, ES-Import RT, …).
+    pub fn is_evpn_signalling(&self) -> bool {
+        self.high_type == ExtCommunityType::Evpn as u8
+            || (self.high_type == ExtCommunityType::TransOpaque as u8
+                && (self.low_type == ExtCommunitySubType::Opaque as u8
+                    || self.low_type == DEFAULT_GATEWAY_SUB_TYPE))
+    }
+
     /// RFC 8097 §2: whether this is the origin validation state extended
     /// community — Non-Transitive Opaque (0x43), sub-type 0x00.
     pub fn is_origin_validation_state(&self) -> bool {
@@ -240,16 +251,20 @@ impl ExtCommunityValue {
     /// Build an ESI Label Extended Community (RFC 7432 §7.5): EVPN high-type
     /// (0x06) + ESI Label sub-type (0x01). Carried on the **per-ES** Ethernet
     /// A-D (Type-1) route. The Flags octet's low bit is the redundancy mode
-    /// (`single_active`); the 3-octet `label` (low 20 bits) is the MPLS ESI
-    /// label for split-horizon (unused/0 for VXLAN, where local-bias does the
-    /// filtering — RFC 8365 §8.3.1 — but the mode flag still matters).
+    /// (`single_active`); `label` is the MPLS ESI label for split-horizon, in
+    /// the high-order 20 bits of the 3-octet field (unused/0 for VXLAN, where
+    /// local-bias does the filtering — RFC 8365 §8.3.1 — but the mode flag
+    /// still matters). A `label` above 20 bits is masked.
+    ///
+    /// RFC 7432 does not say which 20 bits; rfc7432bis §7.5 does, and it is
+    /// where RFC 8317 §6.1 puts the leaf label.
     pub fn esi_label(single_active: bool, label: u32) -> Self {
         let mut val = [0u8; 6];
         if single_active {
             val[0] = EsiLabelEc::SINGLE_ACTIVE;
         }
-        // val[1..3] reserved (zero). Label in the low 20 bits of val[3..6].
-        let lbl = label.to_be_bytes();
+        // val[1..3] reserved (zero). Label in the high 20 bits of val[3..6].
+        let lbl = ((label & EsiLabelEc::LABEL_MASK) << 4).to_be_bytes();
         val[3..6].copy_from_slice(&lbl[1..4]);
         ExtCommunityValue {
             high_type: ExtCommunityType::Evpn as u8,
@@ -265,14 +280,15 @@ impl ExtCommunityValue {
     }
 
     /// Decode the ESI Label EC (RFC 7432 §7.5): the redundancy-mode flag and
-    /// the 3-octet ESI label. `None` for any non-matching EC.
+    /// the ESI label, the high-order 20 bits of its field. `None` for any
+    /// non-matching EC.
     pub fn as_esi_label(&self) -> Option<EsiLabelEc> {
         if !self.is_esi_label() {
             return None;
         }
         Some(EsiLabelEc {
             single_active: self.val[0] & EsiLabelEc::SINGLE_ACTIVE != 0,
-            label: u32::from_be_bytes([0, self.val[3], self.val[4], self.val[5]]),
+            label: u32::from_be_bytes([0, self.val[3], self.val[4], self.val[5]]) >> 4,
         })
     }
 
@@ -496,6 +512,10 @@ const EVPN_DF_ELECTION_SUB_TYPE: u8 = 0x06;
 /// high-type (0x06). Shares the Route Target sub-type value (0x02) but is
 /// disambiguated by the EVPN high-type.
 const EVPN_ES_IMPORT_RT_SUB_TYPE: u8 = 0x02;
+
+/// Sub-type of the Default Gateway extended community, a Transitive Opaque
+/// one (RFC 7432 §7.8).
+const DEFAULT_GATEWAY_SUB_TYPE: u8 = 0x0d;
 
 /// ESI Label Extended Community sub-type (RFC 7432 §7.5), carried under the
 /// EVPN high-type (0x06).
@@ -793,13 +813,24 @@ pub struct EsiLabelEc {
     /// Redundancy mode: `true` = Single-Active, `false` = All-Active
     /// (Flags octet low bit).
     pub single_active: bool,
-    /// 3-octet ESI label (low 20 bits). 0 / unused for VXLAN (local-bias).
+    /// The 20-bit ESI label. 0 / unused for VXLAN (local-bias).
     pub label: u32,
 }
 
 impl EsiLabelEc {
     /// Flags octet bit 0 (LSB): set = Single-Active redundancy mode.
     const SINGLE_ACTIVE: u8 = 0x01;
+    /// The 20 bits of an MPLS label.
+    const LABEL_MASK: u32 = 0xF_FFFF;
+    /// Labels 0-15 are reserved (RFC 3032 §2.1).
+    const FIRST_UNRESERVED_LABEL: u32 = 16;
+
+    /// The ESI label if it is one a PE may impose. A reserved one (0-15) is
+    /// `None`: 0 under VXLAN, and Implicit NULL, which an SRv6 PE that does
+    /// not transpose its argument sends (RFC 9252 §6.1.1).
+    pub fn valid_label(&self) -> Option<u32> {
+        (self.label >= Self::FIRST_UNRESERVED_LABEL).then_some(self.label)
+    }
 }
 
 impl From<EsiLabelEc> for ExtCommunityValue {
@@ -2322,7 +2353,7 @@ mod tests {
         let ec = ExtCommunityValue::esi_label(false, 100);
         assert_eq!(ec.high_type, ExtCommunityType::Evpn as u8);
         assert_eq!(ec.low_type, 0x01);
-        assert_eq!(ec.val, [0x00, 0, 0, 0, 0, 100], "flags 0, label in low 24");
+        assert_eq!(ec.val, [0x00, 0, 0, 0, 0x06, 0x40], "label in high 20");
         assert!(ec.is_esi_label());
         let dec = ec.as_esi_label().expect("decode");
         assert!(!dec.single_active);
@@ -2330,7 +2361,7 @@ mod tests {
         assert_eq!(ec.to_string(), "esi-label:all-active:100");
         // Single-active, label 0x12345 (20 bits).
         let sa = ExtCommunityValue::esi_label(true, 0x12345);
-        assert_eq!(sa.val, [0x01, 0, 0, 0x01, 0x23, 0x45]);
+        assert_eq!(sa.val, [0x01, 0, 0, 0x12, 0x34, 0x50]);
         let dec = sa.as_esi_label().expect("decode");
         assert!(dec.single_active);
         assert_eq!(dec.label, 0x12345);
@@ -2342,6 +2373,18 @@ mod tests {
         }
         .into();
         assert_eq!(from, ExtCommunityValue::esi_label(true, 7));
+        // The low 4 bits are not the label's, whatever a peer puts there.
+        let low = ec_from_wire([0x06, 0x01, 0, 0, 0, 0x05, 0xdc, 0x1f]);
+        assert_eq!(low.as_esi_label().expect("decode").label, 24001);
+        // Neither no label nor an SRv6 PE's Implicit NULL (0x000030) is one
+        // to impose.
+        let null = ec_from_wire([0x06, 0x01, 0, 0, 0, 0, 0, 0x30]);
+        let null = null.as_esi_label().expect("decode");
+        assert_eq!((null.label, null.valid_label()), (3, None));
+        let none = ExtCommunityValue::esi_label(false, 0);
+        assert_eq!(none.val, [0; 6]);
+        assert_eq!(none.as_esi_label().expect("decode").valid_label(), None);
+        assert_eq!(dec.valid_label(), Some(0x12345));
         // A standard RT is not an ESI Label EC.
         let rt = ExtCommunityValue {
             high_type: 0x00,

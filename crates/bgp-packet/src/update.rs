@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::net::Ipv6Addr;
 
@@ -27,6 +28,100 @@ pub enum Ipv4MpReachNextHop {
         global: Ipv6Addr,
         link_local: Ipv6Addr,
     },
+}
+
+// EVPN shares three octets between labels, VNIs and transposed SID bits.
+// Only the complete UPDATE supplies the encapsulation context. Standalone
+// NLRI/PMSI codecs and MP_UNREACH (no path attributes) retain raw fields.
+impl BgpAttr {
+    /// Whether the three-octet service field of an EVPN route with these
+    /// attributes is an MPLS label, in the high-order 20 bits, rather than
+    /// a 24-bit VNI or an SRv6 SID's Function.
+    ///
+    /// It says how to read the field, not that plain MPLS reaches the PE:
+    /// a route with only an MPLS-in-GRE or MPLS-in-UDP encapsulation has a
+    /// label too.
+    pub fn evpn_field_is_mpls_label(&self) -> bool {
+        use crate::{PrefixSidTlv, TunnelType};
+        if self.prefix_sid.as_ref().is_some_and(|sid| {
+            sid.tlvs.iter().any(|t| {
+                matches!(
+                    t,
+                    PrefixSidTlv::Srv6L2Service(_) | PrefixSidTlv::Srv6L3Service(_)
+                )
+            })
+        }) {
+            return false;
+        }
+        // RFC 8365 §5.1.3: MPLS is the default when no Encapsulation EC is
+        // present. §6: a PE may list several encapsulations, MPLS and
+        // MPLS over GRE for example, but never VXLAN beside MPLS.
+        self.ecom
+            .iter()
+            .flat_map(|ecs| &ecs.0)
+            .filter(|ec| ec.high_type == 3 && ec.low_type == 12)
+            .all(|ec| {
+                matches!(
+                    TunnelType::try_from(u16::from_be_bytes([ec.val[4], ec.val[5]])),
+                    Ok(TunnelType::Mpls | TunnelType::MplsGre | TunnelType::MplsUdp)
+                )
+            })
+    }
+
+    fn evpn_wire_attrs(&self, mpls: bool) -> Cow<'_, Self> {
+        let mut wire = Cow::Borrowed(self);
+        if mpls
+            && self.pmsi_tunnel.is_some()
+            && let Some(p) = mpls_pmsi(wire.to_mut())
+        {
+            p.vni <<= 4;
+        }
+        wire
+    }
+
+    /// Emit one announced EVPN NLRI and return the matching attributes
+    /// for callers (e.g. BMP) that build their own MP_REACH framing.
+    pub fn emit_evpn_announcement(
+        &self,
+        route: &crate::EvpnRoute,
+        buf: &mut BytesMut,
+    ) -> Cow<'_, Self> {
+        let mpls = self.evpn_field_is_mpls_label();
+        route.emit_service_nlri(buf, mpls);
+        self.evpn_wire_attrs(mpls)
+    }
+}
+
+impl crate::EvpnRoute {
+    pub(crate) fn emit_service_nlri(&self, buf: &mut BytesMut, mpls: bool) {
+        if mpls {
+            let mut wire = self.clone();
+            wire.map_mpls_labels(|label| label << 4);
+            wire.nlri_emit(buf);
+        } else {
+            self.nlri_emit(buf);
+        }
+    }
+
+    // RFC 7432 (Ethernet A-D and MAC/IP), RFC 9136 §3.1 (IP Prefix).
+    fn map_mpls_labels(&mut self, map: impl Fn(u32) -> u32) {
+        match self {
+            Self::EthernetAd(ad) => ad.label = map(ad.label),
+            Self::Mac(mac) => {
+                mac.vni = map(mac.vni);
+                mac.label2 = mac.label2.map(map);
+            }
+            Self::Prefix(prefix) => prefix.label = map(prefix.label),
+            _ => {}
+        }
+    }
+}
+
+// RFC 6514 §5: the PMSI label also occupies the high 20 bits.
+fn mpls_pmsi(attr: &mut BgpAttr) -> Option<&mut crate::PmsiTunnel> {
+    attr.pmsi_tunnel
+        .as_mut()
+        .filter(|p| p.tunnel_type != crate::PmsiTunnel::TUNNEL_SRV6_P2MP)
 }
 
 #[derive(NomBE)]
@@ -60,6 +155,25 @@ pub struct UpdatePacket {
 }
 
 impl UpdatePacket {
+    fn map_evpn_labels(&mut self, map: fn(u32) -> u32) {
+        let Some(MpReachAttr::Evpn { updates, .. }) = &mut self.mp_update else {
+            return;
+        };
+        let Some(attr) = self
+            .bgp_attr
+            .as_mut()
+            .filter(|a| a.evpn_field_is_mpls_label())
+        else {
+            return;
+        };
+        for route in updates {
+            route.map_mpls_labels(map);
+        }
+        if let Some(p) = mpls_pmsi(attr) {
+            p.vni = map(p.vni);
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -280,11 +394,21 @@ impl UpdatePacket {
     /// first route fits beside the path attributes (an empty MP_REACH is
     /// never emitted).
     pub fn pop_evpn(&mut self) -> Option<BytesMut> {
-        match &self.mp_update {
-            Some(MpReachAttr::Evpn { updates, .. }) if !updates.is_empty() => {}
-            _ => return None,
+        let Some(MpReachAttr::Evpn {
+            snpa,
+            nhop,
+            updates,
+        }) = &mut self.mp_update
+        else {
+            return None;
+        };
+        if updates.is_empty() {
+            return None;
         }
-        let mp_update = self.mp_update.as_mut().unwrap();
+        let mpls = self
+            .bgp_attr
+            .as_ref()
+            .is_some_and(BgpAttr::evpn_field_is_mpls_label);
 
         let mut buf = FixedBuf::new(self.max_packet_size);
         let header: BytesMut = self.header.clone().into();
@@ -296,13 +420,20 @@ impl UpdatePacket {
         let attr_len_pos = buf.len();
         let _ = buf.put_u16(0u16); // placeholder
 
-        if let Some(bgp_attr) = &self.bgp_attr {
-            bgp_attr.attr_emit_opt(buf.get_mut(), self.as4);
+        if let Some(attr) = &self.bgp_attr {
+            attr.evpn_wire_attrs(mpls)
+                .attr_emit_opt(buf.get_mut(), self.as4);
         }
 
-        // MP reach: as many routes as fit next to what the packet already
-        // holds; the rest stay queued for the next call.
-        let emitted = mp_update.attr_emit_mut(buf.get_mut(), self.max_packet_size);
+        // Never shift queued routes in place: they may not fit this page.
+        let emitted = crate::evpn_attr_emit_mut(
+            *snpa,
+            nhop,
+            updates,
+            buf.get_mut(),
+            self.max_packet_size,
+            mpls,
+        );
         if emitted == 0 {
             return None;
         }
@@ -605,7 +736,8 @@ impl UpdatePacket {
     /// already emitted today, and rejecting it would be a behaviour change
     /// beyond removing the silent corruption. Callers that batch an unbounded
     /// number of NLRI are still responsible for chunking to `max_packet_size`.
-    pub fn try_emit(self) -> Result<BytesMut, UpdateEmitError> {
+    pub fn try_emit(mut self) -> Result<BytesMut, UpdateEmitError> {
+        self.map_evpn_labels(|label| label << 4);
         let mut buf = BytesMut::new();
         let header: BytesMut = self.header.into();
         buf.put(&header[..]);
@@ -739,6 +871,8 @@ impl UpdatePacket {
         };
         packet.bgp_attr = bgp_attr;
         packet.mp_update = mp_update;
+        // MP_REACH may precede Extended Communities and Prefix-SID.
+        packet.map_evpn_labels(|field| field >> 4);
         packet.mp_withdraw = mp_withdraw;
         packet.treat_as_withdraw = treat_as_withdraw;
         let nlri_len = packet

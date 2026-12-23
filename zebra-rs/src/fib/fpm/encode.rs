@@ -739,6 +739,7 @@ mod tests {
             primary: NexthopMember::Uni(uni("10.0.0.2", 3)),
             backup: NexthopMember::Uni(uni("10.0.1.2", 4)),
             gid: 0,
+            promoted: false,
         };
         let e = entry(RibType::Static, Nexthop::Protect(pro));
         let msg = encode_route(RouteOp::Add, &"10.100.0.0/24".parse().unwrap(), &e, 0).unwrap();

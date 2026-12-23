@@ -589,7 +589,10 @@ fn level_subtype(level: Level) -> RibSubType {
     }
 }
 
-fn make_rib_entry<F: IsisRibFamily>(route: &SpfRoute<F>, level: Level) -> rib::entry::RibEntry {
+pub(crate) fn make_rib_entry<F: IsisRibFamily>(
+    route: &SpfRoute<F>,
+    level: Level,
+) -> rib::entry::RibEntry {
     let mut rib = rib::entry::RibEntry::new(RibType::Isis);
     rib.rsubtype = level_subtype(level);
     rib.distance = 115;
@@ -621,7 +624,7 @@ fn make_rib_entry<F: IsisRibFamily>(route: &SpfRoute<F>, level: Level) -> rib::e
             std::iter::once(primary).chain(backup)
         })
         .collect();
-    rib.nexthop = build_rib_nexthop(nhops);
+    rib.nexthop = build_rib_nexthop(nhops, route.backup_as_primary);
     rib
 }
 
@@ -644,7 +647,10 @@ fn make_rib_entry<F: IsisRibFamily>(route: &SpfRoute<F>, level: Level) -> rib::e
 // to a Protect of two Multi members. The caller only ever feeds two
 // distinct metrics, so >2 groups can't happen — the List fallback is
 // defensive.
-fn build_rib_nexthop(nhops: Vec<rib::NexthopUni>) -> rib::Nexthop {
+//
+// `promoted` is the route's `backup_as_primary`: the metrics alone do not
+// say which of the two groups is the repair.
+fn build_rib_nexthop(nhops: Vec<rib::NexthopUni>, promoted: bool) -> rib::Nexthop {
     if nhops.is_empty() {
         return rib::Nexthop::default();
     }
@@ -685,6 +691,7 @@ fn build_rib_nexthop(nhops: Vec<rib::NexthopUni>) -> rib::Nexthop {
                 primary,
                 backup,
                 gid: 0,
+                promoted,
             })
         } else {
             rib::Nexthop::List(rib::NexthopList { nexthops: members })
@@ -3619,14 +3626,14 @@ mod tests {
 
     #[test]
     fn build_rib_nexthop_empty_yields_default() {
-        let nh = build_rib_nexthop(vec![]);
+        let nh = build_rib_nexthop(vec![], false);
         assert_eq!(nh, rib::Nexthop::default());
     }
 
     #[test]
     fn build_rib_nexthop_single_yields_uni() {
         let only = mk_uni("10.0.0.1", 20);
-        let nh = build_rib_nexthop(vec![only.clone()]);
+        let nh = build_rib_nexthop(vec![only.clone()], false);
         assert!(matches!(nh, rib::Nexthop::Uni(ref u) if u == &only));
     }
 
@@ -3636,7 +3643,7 @@ mod tests {
         // existing pre-TI-LFA shape.
         let a = mk_uni("10.0.0.1", 20);
         let b = mk_uni("10.0.0.2", 20);
-        let nh = build_rib_nexthop(vec![a, b]);
+        let nh = build_rib_nexthop(vec![a, b], false);
         let rib::Nexthop::Multi(m) = nh else {
             panic!("expected Multi, got {nh:?}");
         };
@@ -3652,7 +3659,7 @@ mod tests {
         let primary = mk_uni("10.0.0.1", 20);
         let backup = mk_uni("10.0.0.5", 21);
         // Insert backup first to exercise the metric grouping.
-        let nh = build_rib_nexthop(vec![backup.clone(), primary.clone()]);
+        let nh = build_rib_nexthop(vec![backup.clone(), primary.clone()], false);
         let rib::Nexthop::Protect(pro) = nh else {
             panic!("expected Protect, got {nh:?}");
         };
@@ -3672,7 +3679,7 @@ mod tests {
         let b1 = mk_uni("10.0.0.5", 21);
         let b2 = mk_uni("10.0.0.6", 21);
         // Insert mixed order to exercise BTreeMap grouping + sort.
-        let nh = build_rib_nexthop(vec![b1.clone(), p1.clone(), b2.clone(), p2.clone()]);
+        let nh = build_rib_nexthop(vec![b1.clone(), p1.clone(), b2.clone(), p2.clone()], false);
         let rib::Nexthop::Protect(pro) = nh else {
             panic!("expected Protect, got {nh:?}");
         };
@@ -3827,6 +3834,7 @@ mod tests {
         let rib::NexthopMember::Uni(p) = &pro.primary else {
             panic!("expected Uni primary, got {:?}", pro.primary);
         };
+        assert_eq!(pro.shortest_path(), &pro.primary);
         assert_eq!(p.metric, 20);
         assert_eq!(p.addr, std::net::IpAddr::V4(primary_addr));
 
@@ -3888,6 +3896,7 @@ mod tests {
         let rib::NexthopMember::Uni(p) = &pro.backup else {
             panic!("expected Uni SPF-primary, got {:?}", pro.backup);
         };
+        assert_eq!(pro.shortest_path(), &pro.backup);
         assert_eq!(p.metric, 21);
         assert_eq!(p.addr, std::net::IpAddr::V4(primary_addr));
     }

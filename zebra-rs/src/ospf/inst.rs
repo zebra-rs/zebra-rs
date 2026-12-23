@@ -18594,7 +18594,7 @@ fn make_rib6_entry(route: &SpfRouteV3) -> rib::entry::RibEntry {
     let mut rib_entry = rib::entry::RibEntry::new(RibType::Ospf);
     rib_entry.distance = 110;
     rib_entry.metric = route.metric;
-    rib_entry.nexthop = build_rib_nexthop(nhops);
+    rib_entry.nexthop = build_rib_nexthop(nhops, route.backup_as_primary);
     rib_entry
 }
 
@@ -19248,7 +19248,7 @@ fn make_rib_entry(route: &SpfRoute) -> rib::entry::RibEntry {
             std::iter::once(primary).chain(backup)
         })
         .collect();
-    rib.nexthop = build_rib_nexthop(nhops);
+    rib.nexthop = build_rib_nexthop(nhops, route.backup_as_primary);
 
     rib
 }
@@ -19268,7 +19268,10 @@ fn make_rib_entry(route: &SpfRoute) -> rib::entry::RibEntry {
 // adds the second metric group. The caller only ever feeds two
 // distinct metrics, so >2 groups can't happen — the List fallback is
 // defensive.
-fn build_rib_nexthop(nhops: Vec<rib::NexthopUni>) -> rib::Nexthop {
+//
+// `promoted` is the route's `backup_as_primary`: the metrics alone do not
+// say which of the two groups is the repair.
+fn build_rib_nexthop(nhops: Vec<rib::NexthopUni>, promoted: bool) -> rib::Nexthop {
     if nhops.is_empty() {
         return rib::Nexthop::default();
     }
@@ -19309,6 +19312,7 @@ fn build_rib_nexthop(nhops: Vec<rib::NexthopUni>) -> rib::Nexthop {
                 primary,
                 backup,
                 gid: 0,
+                promoted,
             })
         } else {
             rib::Nexthop::List(rib::NexthopList { nexthops: members })
@@ -29135,6 +29139,10 @@ mod multi_area_tests {
         assert_eq!(rib.get(&p).unwrap().metric, 20);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/promoted_repair.rs"]
+mod promoted_repair_tests;
 
 #[cfg(test)]
 mod repair_tail_sid_tests {

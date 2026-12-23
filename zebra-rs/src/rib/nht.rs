@@ -151,6 +151,20 @@ pub struct NexthopResolution {
 pub struct NhtCovering {
     pub prefix: IpNet,
     pub underlay: bool,
+    /// The egress of the IGP route at `prefix` ([`igp_egress`]). While a
+    /// BGP route there is what the nexthop resolves through, a BGP route
+    /// for `prefix` itself is attached to this one
+    /// ([`NhtRegistry::attached`]): the resolution would hand it the
+    /// egress it has, and an IGP that moved would go unnoticed.
+    pub igp: Option<(IpAddr, u32)>,
+}
+
+impl NhtCovering {
+    /// [`Self::igp`] for a BGP route at `prefix`: only the covering prefix
+    /// has it.
+    pub fn igp_for(&self, prefix: IpNet) -> Option<(IpAddr, u32)> {
+        self.igp.filter(|_| self.prefix == prefix)
+    }
 }
 
 /// Resolve an IPv4 nexthop against the global IPv4 table.
@@ -213,14 +227,18 @@ pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> N
 /// as the interface-only resolution of a nexthop group picks one.
 pub fn attached(gateway: IpAddr, resolution: &NexthopResolution) -> Option<(IpAddr, u32)> {
     let egress = resolution.nexthops.first()?;
-    // An unspecified address is an interface route (an OSPF stub
-    // network that lost to nothing connected): the gateway is on that
-    // link, as under a connected route.
-    let on_link = egress.addr == gateway || egress.addr.is_unspecified();
-    if on_link || egress.ifindex == 0 || !egress.segs.is_empty() {
+    if egress.ifindex == 0 || !egress.segs.is_empty() {
         return None;
     }
-    Some((egress.addr, egress.ifindex))
+    off_link(gateway, (egress.addr, egress.ifindex))
+}
+
+/// `egress`, unless `gateway` is on that link itself. An unspecified
+/// address is an interface route (an OSPF stub network that lost to
+/// nothing connected): the gateway is on that link, as under a connected
+/// route.
+fn off_link(gateway: IpAddr, egress: (IpAddr, u32)) -> Option<(IpAddr, u32)> {
+    (egress.0 != gateway && !egress.0.is_unspecified()).then_some(egress)
 }
 
 /// The covering route of a reachable `target`: its longest match, which
@@ -253,6 +271,7 @@ fn covering_v4(table: &PrefixMap<Ipv4Net, RibEntries>, target: Ipv4Addr) -> Opti
         prefix: IpNet::V4(prefix),
         underlay: underlay_entry(entries).is_some_and(|e| resolves_under_bgp(e, reaches))
             || attached,
+        igp: igp_egress(entries),
     })
 }
 
@@ -280,6 +299,7 @@ fn covering_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> Opti
         prefix: IpNet::V6(prefix),
         underlay: underlay_entry(entries).is_some_and(|e| resolves_under_bgp(e, reaches))
             || attached,
+        igp: igp_egress(entries),
     })
 }
 
@@ -428,6 +448,27 @@ fn underlay_entry(entries: &RibEntries) -> Option<&crate::rib::entry::RibEntry> 
         .min_by(|a, b| nht_order(a, b))
 }
 
+/// The egress of the [`underlay_entry`] at a prefix when an IGP owns it:
+/// the first path that is up, as [`attached`] takes the first of a
+/// resolution. An IGP route has its egress from the IGP alone. A static
+/// route has one it was resolved to, maybe through BGP, and a kernel or
+/// DHCP route may be a shadow of what BGP installed.
+///
+/// Only the address and interface are taken, so of a route with a TI-LFA
+/// repair it is the shortest path, also while the repair is promoted: the
+/// first hop of a repair may send a packet without the repair's labels
+/// straight back.
+fn igp_egress(entries: &RibEntries) -> Option<(IpAddr, u32)> {
+    let e = underlay_entry(entries).filter(|e| matches!(e.rtype, RibType::Ospf | RibType::Isis))?;
+    let unis = match &e.nexthop {
+        Nexthop::Protect(p) => p.shortest_path().iter_unis().collect(),
+        nexthop => entry_unis(nexthop),
+    };
+    unis.into_iter()
+        .filter(|u| u.valid && u.segs.is_empty())
+        .find_map(|u| Some((u.addr, u.ifindex().filter(|i| *i != 0)?)))
+}
+
 /// Whether `e` resolves a nexthop for NHT without being a plain BGP
 /// route: what the install path follows ([`entry_resolvable`]), or a
 /// kernel / DHCP route.
@@ -545,9 +586,16 @@ impl NhtRegistry {
     /// it again, and only a watcher hears that the resolution moved or
     /// is gone. Using what the watchers were told, and not a fresh
     /// lookup, is what makes every later change of it one they hear of.
-    pub fn attached(&self, vrf_id: u32, gateway: IpAddr) -> Option<(IpAddr, u32)> {
-        let entry = self.entries.get(&(vrf_id, gateway))?;
-        attached(gateway, &entry.resolution)
+    ///
+    /// A route at the prefix `gateway` resolves through takes the egress
+    /// of the IGP route there ([`NhtCovering::igp`]), if there is one: it
+    /// replaces the BGP route the resolution may have come from.
+    pub fn attached(&self, vrf_id: u32, prefix: IpNet, gateway: IpAddr) -> Option<(IpAddr, u32)> {
+        let resolution = &self.entries.get(&(vrf_id, gateway))?.resolution;
+        match resolution.covering.and_then(|c| c.igp_for(prefix)) {
+            Some(igp) => off_link(gateway, igp),
+            None => attached(gateway, resolution),
+        }
     }
 }
 
@@ -686,15 +734,17 @@ mod tests {
             ("10.0.0.102/32", vec![bgp.clone(), ospf]),
         ]);
         let cover = |nh: &str| resolve_v4(&t, nh.parse().unwrap()).covering;
-        let at = |prefix: &str, underlay| {
+        let at = |prefix: &str, underlay, igp| {
             Some(NhtCovering {
                 prefix: prefix.parse().unwrap(),
                 underlay,
+                igp,
             })
         };
-        assert_eq!(cover("10.0.0.101"), at("10.0.0.101/32", false));
-        assert_eq!(cover("10.0.0.102"), at("10.0.0.102/32", true));
-        assert_eq!(cover("10.1.1.1"), at("10.1.1.0/30", true));
+        let ospf = Some(("10.1.1.1".parse().unwrap(), 7));
+        assert_eq!(cover("10.0.0.101"), at("10.0.0.101/32", false, None));
+        assert_eq!(cover("10.0.0.102"), at("10.0.0.102/32", true, ospf));
+        assert_eq!(cover("10.1.1.1"), at("10.1.1.0/30", true, None));
         assert_eq!(cover("192.0.2.1"), None);
 
         let mut v6 = PrefixMap::new();
@@ -709,6 +759,7 @@ mod tests {
             Some(NhtCovering {
                 prefix: "2001:db8::101/128".parse().unwrap(),
                 underlay: false,
+                igp: None,
             })
         );
     }
@@ -1069,6 +1120,7 @@ mod tests {
                 primary: NexthopMember::Uni(primary),
                 backup: NexthopMember::Uni(backup),
                 gid: 0,
+                promoted: false,
             });
             e
         }
@@ -1421,22 +1473,23 @@ mod tests {
     fn the_registry_attaches_only_what_is_tracked_by_what_was_told() {
         let t = table_rows(vec![("192.168.3.3/32", isis_via("10.0.12.2", 7))]);
         let gateway: IpAddr = "192.168.3.3".parse().unwrap();
+        let other: IpNet = "10.99.0.0/24".parse().unwrap();
         let mut reg = NhtRegistry::default();
         // Nobody tracks it: left alone, though it resolves.
-        assert_eq!(reg.attached(0, gateway), None);
+        assert_eq!(reg.attached(0, other, gateway), None);
 
         // Tracked, and its watcher not told anything yet.
         reg.register("bgp".into(), 0, gateway);
-        assert_eq!(reg.attached(0, gateway), None);
+        assert_eq!(reg.attached(0, other, gateway), None);
 
         // Told: that resolution is the one used, in its table only.
         reg.entries.get_mut(&(0, gateway)).unwrap().resolution =
             resolve_v4(&t, "192.168.3.3".parse().unwrap());
         assert_eq!(
-            reg.attached(0, gateway),
+            reg.attached(0, other, gateway),
             Some(("10.0.12.2".parse().unwrap(), 7))
         );
-        assert_eq!(reg.attached(7, gateway), None);
+        assert_eq!(reg.attached(7, other, gateway), None);
     }
 
     #[test]

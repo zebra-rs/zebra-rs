@@ -5737,7 +5737,12 @@ fn write_evpn_path_attrs(
             "{PAD}PMSI: {}",
             // A transposed End.DT2M's Function rides in the field (RFC
             // 9252 §6.3): a label, as under MPLS.
-            format_pmsi_tunnel(pmsi, transposed || !super::route::attr_has_encap_ec(attr))
+            format_pmsi_tunnel(
+                pmsi,
+                transposed
+                    || attr.evpn_field_is_mpls_label()
+                    || !super::route::attr_has_encap_ec(attr)
+            )
         )?;
     }
     if let Some(com) = &attr.com {
