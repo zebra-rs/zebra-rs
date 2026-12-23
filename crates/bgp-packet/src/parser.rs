@@ -32,6 +32,10 @@ pub struct ParseOption {
     /// Internal or external session. Derived from configuration (remote
     /// AS versus local AS), not negotiated, so `clear` leaves it alone.
     pub peer_type: BgpPeerType,
+    /// Take an EVPN route that names no encapsulation for VXLAN rather than
+    /// MPLS: the statically configured encapsulation of RFC 8365 §5.1.3.
+    /// Configuration too.
+    pub evpn_default_vxlan: bool,
 }
 
 impl ParseOption {
@@ -61,8 +65,8 @@ impl ParseOption {
         }
     }
 
-    /// Forget everything the OPEN exchange negotiated. `peer_type` is
-    /// configuration, not negotiation, and stays.
+    /// Forget everything the OPEN exchange negotiated. `peer_type` and
+    /// `evpn_default_vxlan` are configuration, not negotiation, and stay.
     pub fn clear(&mut self) {
         self.as4 = Direct::default();
         self.add_path.clear();

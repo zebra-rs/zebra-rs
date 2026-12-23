@@ -88,6 +88,33 @@ Encapsulation community, and a policy (`set ext-community`) or another router
 must not take it off on the way: without it zebra-rs reads the VNI as a label,
 and a route reflector does not pass the field on unchanged.
 
+For a VXLAN neighbor whose routes arrive without the community, set the
+encapsulation to assume:
+
+```
+router {
+  bgp {
+    neighbor 192.0.2.1 {
+      afi-safi evpn {
+        enabled true;
+        default-encapsulation vxlan;
+      }
+    }
+  }
+}
+```
+
+zebra-rs then adds the VXLAN community (`ET:8` in `show bgp evpn`) to such a
+route as it is received, before it reads the field. The route is installed as
+VXLAN and advertised on with the community; BMP and `received-routes` show it
+too. A route that has an Encapsulation community or an SRv6 SID is not changed.
+Do not set it on a neighbor that also passes on MPLS routes: those have no
+community either. The default is `mpls`. A change resets the session.
+
+A `neighbor-group` has the setting under its own `afi-safi evpn`, which is how
+dynamic neighbors get it. A neighbor's own `default-encapsulation` wins, so
+`mpls` on a member takes it out of a `vxlan` group.
+
 > **Upgrading.** Up to v26.12.4 zebra-rs sent both labels in the low-order
 > bits. PEs on either side of the change read each other's labels wrong, so
 > upgrade all the PEs and route reflectors of an EVPN over MPLS fabric

@@ -1,0 +1,28 @@
+# z1: h1 is a dynamic neighbor, and its group says that it is a VXLAN PE.
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.31.1
+    neighbor-group:
+    - name: VTEPS
+      remote-as: 65000
+      afi-safi:
+      - name: evpn
+        enabled: true
+        default-encapsulation: vxlan
+      route-reflector:
+        client: true
+    dynamic-neighbors:
+      listen-range:
+      - prefix: 192.168.31.2/32
+        neighbor-group: VTEPS
+    neighbor:
+    - remote-address: 192.168.31.3
+      afi-safi:
+      - name: evpn
+        enabled: true
+      enabled: true
+      remote-as: 65000
+      route-reflector:
+        client: true

@@ -227,3 +227,88 @@ fn decode_mac_with_trailing_encapsulation_ec() {
         assert!(matches!(&updates[..], [EvpnRoute::Mac(m)] if m.vni == expected));
     }
 }
+
+/// Parse an UPDATE from a neighbor with `evpn_default_vxlan`, its service
+/// field set to `field` on the wire, and give the field as it is read and
+/// the tunnel types the route then names.
+fn parse_default_vxlan(kind: u8, field: u32, encap: &[u8], srv6: bool) -> (u32, Vec<u8>) {
+    const MARK: [u8; 3] = [0xab, 0xcd, 0xe0];
+    let as_label = encap != [8] && !srv6;
+    let mark = if as_label { 0xabcde } else { 0xabcde0 };
+    let mut bytes = update(kind, mark, encap, srv6, 4096).try_emit().unwrap();
+    let at = bytes.windows(3).position(|w| w == MARK).unwrap();
+    bytes[at..at + 3].copy_from_slice(&field.to_be_bytes()[1..]);
+    let opt = ParseOption {
+        evpn_default_vxlan: true,
+        ..Default::default()
+    };
+    let (_, p) = UpdatePacket::parse_packet(&bytes, true, Some(opt)).unwrap();
+    let attr = p.bgp_attr.unwrap();
+    let Some(MpReachAttr::Evpn { updates, .. }) = p.mp_update else {
+        panic!()
+    };
+    let got = match &updates[0] {
+        EvpnRoute::EthernetAd(ad) => ad.label,
+        EvpnRoute::Mac(mac) => mac.vni,
+        EvpnRoute::Multicast(_) => attr.pmsi_tunnel.unwrap().vni,
+        EvpnRoute::Prefix(p) => p.label,
+        _ => unreachable!(),
+    };
+    let ecs = attr.ecom.unwrap_or_default().0;
+    (got, ecs.iter().map(|ec| ec.val[5]).collect())
+}
+
+#[test]
+fn default_vxlan_reads_the_vni_and_names_the_encapsulation() {
+    for kind in [1, 2, 3, 5] {
+        // 10001 is odd: as a label it would read 625.
+        assert_eq!(
+            parse_default_vxlan(kind, 10001, &[], false),
+            (10001, vec![8])
+        );
+        assert_eq!(
+            parse_default_vxlan(kind, 10001, &[8], false),
+            (10001, vec![8])
+        );
+    }
+}
+
+#[test]
+fn default_vxlan_leaves_a_route_that_names_its_encapsulation() {
+    for kind in [1, 2, 3, 5] {
+        assert_eq!(
+            parse_default_vxlan(kind, 24000 << 4, &[10], false),
+            (24000, vec![10])
+        );
+        assert_eq!(
+            parse_default_vxlan(kind, 24000 << 4, &[11], false),
+            (24000, vec![11])
+        );
+        assert_eq!(
+            parse_default_vxlan(kind, 0xe0040, &[], true),
+            (0xe0040, vec![])
+        );
+    }
+}
+
+/// An Ethernet Segment route has no service field, so no encapsulation.
+#[test]
+fn default_vxlan_leaves_a_route_without_a_service_field() {
+    let mut u = update(2, 0, &[], false, 4096);
+    let Some(MpReachAttr::Evpn { updates, .. }) = &mut u.mp_update else {
+        panic!()
+    };
+    *updates = vec![EvpnRoute::EthernetSeg(EvpnEthernetSeg {
+        id: 0,
+        rd: "65000:100".parse().unwrap(),
+        esi: [1; 10],
+        orig: "192.0.2.1".parse().unwrap(),
+    })];
+    let opt = ParseOption {
+        evpn_default_vxlan: true,
+        ..Default::default()
+    };
+    let bytes = u.try_emit().unwrap();
+    let (_, p) = UpdatePacket::parse_packet(&bytes, true, Some(opt)).unwrap();
+    assert_eq!(p.bgp_attr.unwrap().ecom, None);
+}

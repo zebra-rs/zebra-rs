@@ -390,12 +390,9 @@ fn resolve_v4_inner(
         IpAddr::V4(g) => rib_resolve(table, g, &ResolveOpt::default()).is_valid() != 0,
         IpAddr::V6(_) => false,
     })?;
-    // Connected: `target` is directly on-link via this entry.
-    if entry.is_connected() {
-        if entry.ifindex != 0 {
-            walk.out
-                .extend(accum.egress(IpAddr::V4(target), entry.ifindex));
-        }
+    // `target` is directly on-link via this entry.
+    if let Some(ifindex) = entry.on_link() {
+        walk.out.extend(accum.egress(IpAddr::V4(target), ifindex));
         return Some(entry.metric);
     }
     // Protocol route: resolve each (ECMP) nexthop, accumulating
@@ -435,11 +432,8 @@ fn resolve_v6_inner(
         IpAddr::V6(g) => rib_resolve_v6(table, g, &ResolveOpt::default()).is_valid() != 0,
         IpAddr::V4(_) => false,
     })?;
-    if entry.is_connected() {
-        if entry.ifindex != 0 {
-            walk.out
-                .extend(accum.egress(IpAddr::V6(target), entry.ifindex));
-        }
+    if let Some(ifindex) = entry.on_link() {
+        walk.out.extend(accum.egress(IpAddr::V6(target), ifindex));
         return Some(entry.metric);
     }
     for uni in walk.unis(&entry.nexthop) {
@@ -495,14 +489,16 @@ fn nht_best_entry(
 }
 
 /// The order NHT picks among the resolvers at a prefix: kernel and DHCP
-/// routes last, then by distance, metric and protocol.
+/// routes last, then by distance, metric and protocol. One with no gateway
+/// is no shadow of a protocol's route, and goes where a connected one does.
 fn nht_order(
     a: &crate::rib::entry::RibEntry,
     b: &crate::rib::entry::RibEntry,
 ) -> std::cmp::Ordering {
-    matches!(a.rtype, RibType::Kernel | RibType::Dhcp)
-        .cmp(&matches!(b.rtype, RibType::Kernel | RibType::Dhcp))
-        .then(a.preference(b))
+    let shadow = |e: &crate::rib::entry::RibEntry| {
+        matches!(e.rtype, RibType::Kernel | RibType::Dhcp) && e.on_link().is_none()
+    };
+    shadow(a).cmp(&shadow(b)).then(a.preference(b))
 }
 
 /// The non-BGP route NHT would resolve a nexthop through at a prefix: the
@@ -558,8 +554,8 @@ fn resolves_under_bgp(e: &crate::rib::entry::RibEntry, reaches: impl Fn(IpAddr) 
     if e.rtype == RibType::Bgp || !resolves_without_plain_bgp(e) {
         return false;
     }
-    if e.is_connected() {
-        return e.ifindex != 0;
+    if e.on_link().is_some() {
+        return true;
     }
     entry_unis(&e.nexthop).iter().any(|u| match u.ifindex() {
         Some(_) => true,

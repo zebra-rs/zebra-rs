@@ -131,6 +131,7 @@
 /router/bgp/neighbor-group
 /router/bgp/neighbor-group/afi-safi
 /router/bgp/neighbor-group/afi-safi/add-path
+/router/bgp/neighbor-group/afi-safi/default-encapsulation
 /router/bgp/neighbor-group/afi-safi/enabled
 /router/bgp/neighbor-group/afi-safi/maximum-prefix/force
 /router/bgp/neighbor-group/afi-safi/maximum-prefix/limit
@@ -170,6 +171,7 @@
 /router/bgp/neighbor-group/ttl-security
 /router/bgp/neighbor-group/update-source
 /router/bgp/neighbor/afi-safi/add-path
+/router/bgp/neighbor/afi-safi/default-encapsulation
 /router/bgp/neighbor/afi-safi/enabled
 /router/bgp/neighbor/afi-safi/encapsulation-type
 /router/bgp/neighbor/afi-safi/graceful-restart/enabled

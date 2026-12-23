@@ -1,10 +1,11 @@
 # `redistribute kernel` in the default BGP instance, and `redistribute dhcp`
 
-**Status: PRs 1 to 5 of §7 are built; the rest is design. Decided on
+**Status: all seven PRs of §7 are built. Decided on
 2026-12-22: DHCP routes are not kernel routes and get a source of their
 own (D1), no protocol redistributes `proto bgp` kernel routes (D5),
 scope-link routes are typed by protocol number (D6), and IS-IS is in scope
-(§5.4). D2, D3 and D4 were proposals, and are built as proposed.**
+(§5.4). D2, D3 and D4 were proposals, and are built as proposed. §2 is
+what there was before the first of them.**
 
 Issue [#2919](https://github.com/zebra-rs/zebra-rs/issues/2919) asks for
 `redistribute kernel` under `router bgp afi-safi ipv4|ipv6`, which exists
@@ -210,7 +211,8 @@ route keeps the type of its protocol number: `K`, or `D` for `proto dhcp`.
 This matters to #2919, whose use case is container networking. It works
 without it only because the reporter redistributes `connected` as well.
 A configuration with `redistribute connected` alone stops announcing such
-routes, so this is a PR of its own with an upgrade note.
+routes, so this is a PR of its own with an upgrade note. §5.6 has what
+depended on the old type.
 
 ---
 
@@ -403,6 +405,31 @@ As built:
   was no change at all. The book describes it. It is the same for any
   source with a distance above 115.
 
+### 5.6 Scope-link routes (built)
+
+The decoder types such a route `Connected` only under `RTPROT_KERNEL`.
+Four things relied on the type of the others:
+
+- **Next hops resolve through them.** A static or BGP route through a
+  container's address, or through the gateway a cloud's DHCP client adds a
+  host route for, resolved because the host route was `Connected`: next-hop
+  groups do not follow a kernel route. The decoder names the interface in
+  the entry's `Nexthop::Link`, and `RibEntry::on_link` tells such an entry
+  and a connected one from the rest. Resolution and next-hop tracking ask
+  it, not the type.
+- **FPM.** SONiC gets the connected routes and no kernel route. It keeps
+  getting these.
+- **The subnet of an interface.** Another program can add it a second time
+  (`ip route append`, or with a metric). At equal distance and metric a
+  `Kernel` entry precedes a `Connected` one; one with no gateway does not.
+  Deleting the second route used to take the connected route with it. That
+  no longer happens.
+- **Two routes for one prefix on two interfaces.** A deletion is matched by
+  the interface, as it was.
+
+IPv6 is unchanged. The kernel reports no scope for it, so an IPv6 `dev X`
+route is `K` as before, and as before no next hop resolves through it.
+
 ---
 
 ## 6. Tests
@@ -419,6 +446,8 @@ As built:
   `redist_remote_id` is not 0 and is distinct for every source.
 - OSPFv2 and OSPFv3: a prefix that moves between two sources keeps its
   LSA, in both directions.
+- `rib/tests/scope_link.rs`: the type of a scope-link route under each
+  protocol number; what §5.6 lists.
 - `docs/schema-paths.txt` and `docs/handler-paths.txt`, which a test
   compares with the code.
 
@@ -430,7 +459,7 @@ As built:
 | `bgp_redistribute_kernel_restart` | after a kill and restart without `--claim-main-bgp`, the BGP route the first run left in the kernel is not originated |
 | `ospfv2_redistribute_kernel`, `ospfv3_redistribute_kernel` | a `proto boot` route has an LSA, a `proto bgp` route has none |
 | `ospfv2_redistribute_source_change`, `ospfv3_redistribute_source_change` | a prefix that moves from static to kernel and back is announced with the metric of the source that has it |
-| `kernel_route_scope_link` | an IPv4 `dev X` route is `K`, and `D` with `proto dhcp`; `redistribute kernel` announces the first; the interface's own prefix stays `C` |
+| `kernel_route_scope_link` | an IPv4 `dev X` route is `K`, and `D` with `proto dhcp`; each source announces its own; static routes resolve through both; the interface's own prefix stays `C` |
 | `bgp_redistribute_dhcp` | a learned `proto dhcp` route and a real lease (dnsmasq, as in `dhcp_client`) both go out; a release withdraws; `redistribute kernel` alone announces neither |
 | `bgp_vrf_redistribute_dhcp` | a lease in a VRF is exported to VPNv4 |
 | `ospfv2_redistribute_dhcp`, `ospfv3_redistribute_dhcp` | the LSA appears, and stays when a static route takes the prefix over |
@@ -451,10 +480,10 @@ same burst to arrive, so that it cannot pass on an empty table.
 | 4 (built) | `redistribute dhcp` in OSPFv2 and OSPFv3 | 2, 3 |
 | 5 (built) | IS-IS applies the redistribute `policy` (§5.4) | – |
 | 6 (built) | `redistribute dhcp` in IS-IS, default instance and VRF (§5.5) | 2, 5 |
-| 7 | Type scope-link routes by protocol number (D6) | – |
+| 7 (built) | Type scope-link routes by protocol number (D6, §5.6) | – |
 
 PR 1 is enough for the reporter's lab test, provided they keep
-`redistribute connected` for the scope-link routes (D6).
+`redistribute connected` for the scope-link routes until PR 7.
 
 Upgrade notes: PR 1 (OSPF, D5), PR 5 (a policy IS-IS ignored starts to
 filter) and PR 7 (D6). The others add configuration only, or fix a bug.

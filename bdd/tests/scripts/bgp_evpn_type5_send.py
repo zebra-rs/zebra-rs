@@ -28,9 +28,12 @@ route, as a remote PE's symmetric-IRB or SRv6 Type-5 carries them:
   --vxlan-encap     a BGP Encapsulation extended community, VXLAN (RFC 9012)
   --srv6-sid SID    a Prefix-SID attribute with an SRv6 L3 Service TLV
                     carrying SID as End.DT46 (RFC 9252 §2)
+  --imet VNI        also announce, in an UPDATE of its own, a Type-3 (IMET)
+                    route whose PMSI Tunnel attribute (ingress replication)
+                    has VNI in its 3-octet field. Then no ROUTE is needed.
 
 Usage:
-  bgp_evpn_type5_send.py [OPTIONS] DUT_IP LOCAL_AS ROUTER_ID NEXTHOP ROUTE...
+  bgp_evpn_type5_send.py [OPTIONS] DUT_IP LOCAL_AS ROUTER_ID NEXTHOP [ROUTE...]
 """
 
 import ipaddress
@@ -43,11 +46,13 @@ MARKER = b"\xff" * 16
 MSG_OPEN, MSG_UPDATE, MSG_NOTIFICATION, MSG_KEEPALIVE = 1, 2, 3, 4
 CAP_MP, CAP_AS4 = 1, 65
 ATTR_MP_REACH = 14
+ATTR_PMSI_TUNNEL = 22
 ATTR_PREFIX_SID = 40
 SRV6_BEHAVIOR_END_DT46 = 0x0014
 TUNNEL_TYPE_VXLAN = 8
 AFI_L2VPN, SAFI_EVPN = 25, 70
-EVPN_IP_PREFIX = 5
+EVPN_IMET, EVPN_IP_PREFIX = 3, 5
+PMSI_INGRESS_REPLICATION = 6
 HOLDTIME = 90
 
 
@@ -107,10 +112,30 @@ def prefix_sid_srv6_l3(sid):
     return bytes([5]) + struct.pack("!H", len(tlv_value)) + tlv_value
 
 
-def update_announce(local_as, nexthop, routes, opts):
+def route_distinguisher(nexthop):
     # RD type 1: IPv4 administrator NEXTHOP, assigned number 100.
-    rd = struct.pack("!H", 1) + socket.inet_aton(nexthop) + struct.pack("!H", 100)
+    return struct.pack("!H", 1) + socket.inet_aton(nexthop) + struct.pack("!H", 100)
+
+
+def update_imet(local_as, nexthop, opts):
+    """RFC 7432 §7.3: RD, Ethernet Tag, IP length, originator; §11.2 puts the
+    label (here a VNI, RFC 8365 §5.1.3) in the PMSI Tunnel attribute."""
+    addr = socket.inet_aton(nexthop)
+    value = route_distinguisher(nexthop) + struct.pack("!IB", 0, 32) + addr
+    nlri = bytes([EVPN_IMET, len(value)]) + value
+    pmsi = (bytes([0, PMSI_INGRESS_REPLICATION])
+            + opts["imet"].to_bytes(3, "big") + addr)
+    return update_evpn(local_as, nexthop, nlri, opts,
+                       attr(0xC0, ATTR_PMSI_TUNNEL, pmsi))
+
+
+def update_announce(local_as, nexthop, routes, opts):
+    rd = route_distinguisher(nexthop)
     nlri = b"".join(type5_nlri(rd, net, esi, gw, 100) for net, esi, gw in routes)
+    return update_evpn(local_as, nexthop, nlri, opts, b"")
+
+
+def update_evpn(local_as, nexthop, nlri, opts, extra):
     attrs = attr(0x40, 1, b"\x00")  # ORIGIN = IGP
     attrs += attr(0x40, 2, b"")  # AS_PATH, empty on iBGP
     attrs += attr(0x40, 5, struct.pack("!I", 100))  # LOCAL_PREF
@@ -125,7 +150,7 @@ def update_announce(local_as, nexthop, routes, opts):
         attrs += attr(0xC0, ATTR_PREFIX_SID, prefix_sid_srv6_l3(opts["srv6_sid"]))
     value = (struct.pack("!HBB", AFI_L2VPN, SAFI_EVPN, 4)
              + socket.inet_aton(nexthop) + b"\x00" + nlri)
-    attrs += attr(0x80, ATTR_MP_REACH, value)
+    attrs += attr(0x80, ATTR_MP_REACH, value) + extra
     body = struct.pack("!H", 0) + struct.pack("!H", len(attrs)) + attrs
     return bgp_msg(MSG_UPDATE, body)
 
@@ -171,7 +196,10 @@ def session(dut_ip, local_as, router_id, nexthop, routes, opts):
             raise ConnectionError(f"NOTIFICATION in handshake: {body.hex()}")
     print(f"established; announcing {len(routes)} Type-5 route(s) "
           f"via next hop {nexthop}", flush=True)
-    sock.sendall(update_announce(local_as, nexthop, routes, opts))
+    if routes:
+        sock.sendall(update_announce(local_as, nexthop, routes, opts))
+    if "imet" in opts:
+        sock.sendall(update_imet(local_as, nexthop, opts))
 
     sock.settimeout(1)
     last_keepalive = time.time()
@@ -197,6 +225,8 @@ def main():
         flag = args.pop(0)
         if flag == "--vxlan-encap":
             opts["vxlan_encap"] = True
+        elif flag == "--imet":
+            opts["imet"] = int(args.pop(0))
         elif flag in ("--rmac", "--srv6-sid"):
             opts[flag[2:].replace("-", "_")] = args.pop(0)
         else:

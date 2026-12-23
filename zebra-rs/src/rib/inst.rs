@@ -7730,6 +7730,10 @@ pub(crate) mod nht_install_tests;
 #[path = "tests/nexthop_sync.rs"]
 mod nexthop_sync_tests;
 
+#[cfg(test)]
+#[path = "tests/scope_link.rs"]
+mod scope_link_tests;
+
 /// The two decisions #2362 added: which kernel FDB rows are this node's
 /// own devices (never originated), and whether a remote MAC is one of
 /// them in its bridge domain (never programmed). Both pure over their
