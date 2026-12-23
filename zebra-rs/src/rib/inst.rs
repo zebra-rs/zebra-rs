@@ -7724,7 +7724,7 @@ mod kernel_exchange_tests;
 
 #[cfg(test)]
 #[path = "tests/nht_install.rs"]
-mod nht_install_tests;
+pub(crate) mod nht_install_tests;
 
 #[cfg(test)]
 #[path = "tests/nexthop_sync.rs"]
