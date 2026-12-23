@@ -2703,6 +2703,7 @@ mod instance {
                 metric: 0,
                 nexthops: Vec::new(),
                 covering: None,
+                shortest: None,
             },
         });
         bgp.event_upkeep();

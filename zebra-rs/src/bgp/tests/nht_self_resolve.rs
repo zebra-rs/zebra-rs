@@ -264,6 +264,7 @@ fn resolve_at(bgp: &mut Bgp, nh: &str, covering: Option<(&str, bool)>, metric: u
             underlay,
             igp: None,
         }),
+        shortest: None,
     };
     bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
 }
@@ -413,6 +414,7 @@ async fn an_igp_route_at_the_same_prefix_keeps_the_path_installed() {
             underlay: true,
             igp: None,
         }),
+        shortest: None,
     };
     bgp.nht_handle_update(0, addr(SPINE_LO), &installed);
     assert_eq!(fib.legs(LOOPBACK), vec![addr(SPINE_LO)]);
@@ -1290,6 +1292,7 @@ fn an_igp_move_under_bgp_reinstalls_only_the_covering_prefix() {
             underlay: true,
             igp: Some((addr(SPINE_LINK), igp)),
         }),
+        shortest: None,
     };
     let mut c = NexthopCache::default();
     let all = BTreeSet::from([own.clone(), shorter, other, vpn]);
@@ -1576,6 +1579,11 @@ async fn a_loopback_route_goes_and_comes_with_the_igp_route_under_it() {
 /// loopback only with its label stack. `promoted` is `fast-reroute
 /// backup-as-primary`.
 fn isis_with_repair(promoted: bool) -> crate::rib::entry::RibEntry {
+    isis_by(SPINE_LINK, promoted)
+}
+
+/// [`isis_with_repair`] with its shortest path by `gateway` on eth1.
+fn isis_by(gateway: &str, promoted: bool) -> crate::rib::entry::RibEntry {
     use crate::isis::Level;
     use crate::isis::rib::{SpfNexthop, SpfRoute, V4, make_rib_entry};
     use crate::isis::tilfa::RepairPathMpls;
@@ -1592,7 +1600,7 @@ fn isis_with_repair(promoted: bool) -> crate::rib::entry::RibEntry {
     };
     let route = SpfRoute::<V4> {
         metric: 20,
-        nhops: BTreeMap::from([(SPINE_LINK.parse().unwrap(), primary)]),
+        nhops: BTreeMap::from([(gateway.parse().unwrap(), primary)]),
         sid: Some(16101),
         prefix_sid: None,
         no_php: false,
@@ -1640,6 +1648,39 @@ async fn a_new_loopback_route_is_not_attached_to_a_promoted_repair() {
     l.converge().await;
     for prefix in [LOOPBACK, "10.99.0.0/24"] {
         assert_eq!(l.egress(prefix), [7], "{prefix}");
+    }
+}
+
+/// A prefix behind the peer, whose loopback only IS-IS has: the next hop
+/// resolves through the IS-IS route itself. The route takes none of the
+/// labels, so it stays on the shortest path while the repair is promoted,
+/// and follows it when it moves under a repair that stays.
+#[tokio::test]
+async fn a_route_behind_the_peer_is_not_attached_to_a_promoted_repair() {
+    const BEHIND: &str = "10.99.0.0/24";
+    for shards in [1, 2] {
+        for first in [false, true] {
+            let mut l = Loop::new(shards);
+            let (overlay, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+            l.add(LOOPBACK, isis_with_repair(first)).await;
+            announce(&mut l.bgp, overlay, &[BEHIND], SPINE_LO);
+            l.converge().await;
+            for (gateway, promoted) in [
+                (SPINE_LINK, first),
+                (SPINE_LINK, true),
+                ("10.1.1.2", true),
+                (SPINE_LINK, true),
+                (SPINE_LINK, false),
+            ] {
+                l.add(LOOPBACK, isis_by(gateway, promoted)).await;
+                l.converge().await;
+                assert_eq!(
+                    rib_tests::bgp_legs(&l.rib, BEHIND),
+                    [(addr(gateway), Some(7), Some(addr(SPINE_LO)))],
+                    "N={shards}, first {first}, promoted {promoted}, by {gateway}"
+                );
+            }
+        }
     }
 }
 
