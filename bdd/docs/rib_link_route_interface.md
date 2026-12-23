@@ -6,8 +6,7 @@ A connected route, and a kernel route out of an interface with no
 gateway, carry their interface in the RIB entry; the nexthop holds no
 interface of its own. The one-line views read the entry, but the JSON
 and the detail view read the nexthop and named the interface
-"unknown". An IPv4 route added out of an interface (scope link) is
-filed as connected; an IPv6 one is a kernel route.
+"unknown".
 
 ## Test Topology
 
@@ -26,6 +25,6 @@ filed as connected; an IPv6 one is a kernel route.
 |----------|--------|
 | Build the router | |
 | A connected route's JSON nexthop names its interface | |
-| An IPv4 route added out of an interface is connected and names it | |
+| An IPv4 kernel route out of an interface names it in detail and JSON | |
 | An IPv6 kernel route out of an interface names it in detail and JSON | |
 | Teardown | |

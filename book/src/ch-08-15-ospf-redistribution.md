@@ -48,7 +48,9 @@ instance, where the subscription is scoped so a VRF's OSPF sees only
 that VRF's routes.
 
 `kernel` is what other programs put in the main table, shown as `K` in
-`show ip route`. A `proto bgp` route is left out, whoever installed it: it
+`show ip route`. That includes a route with a device and no gateway (`ip
+route add 10.244.0.12 dev lxc0`); `connected` takes only the subnets of the
+router's own interfaces. A `proto bgp` route is left out, whoever installed it: it
 is another BGP daemon's, or was left by an earlier run of zebra-rs. DHCP
 routes (`D`) are left out too; they are a source of their own, `dhcp`.
 

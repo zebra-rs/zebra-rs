@@ -1159,11 +1159,12 @@ impl FibHandle {
 
     /// Tee one route to SONiC's FPM southbound.
     ///
-    /// Connected routes ride along with protocol routes: the kernel
-    /// originates them, but the ASIC still needs them or the switch
-    /// cannot deliver to directly-attached hosts — the same reasoning as
-    /// the cradle tee. Kernel-learned routes stay out; they would echo
-    /// back what SONiC itself installed.
+    /// On-link routes (`RibEntry::on_link`: the connected ones, and those
+    /// another program added with no gateway) ride along with protocol
+    /// routes: zebra-rs does not originate them, but the ASIC still needs
+    /// them or the switch cannot deliver to directly-attached hosts — the
+    /// same reasoning as the cradle tee. Other kernel-learned routes stay
+    /// out; they would echo back what SONiC itself installed.
     async fn fpm_tee(&self, op: RouteOp, prefix: ipnet::IpNet, entry: &RibEntry, table_id: u32) {
         if self.fpm.is_none() {
             return;
@@ -1190,7 +1191,7 @@ impl FibHandle {
         entry: &RibEntry,
         table_id: u32,
     ) -> Option<(u32, Vec<u8>)> {
-        if !entry.is_protocol() && !matches!(entry.rtype, RibType::Connected) {
+        if !entry.is_protocol() && !entry.is_connected() && entry.on_link().is_none() {
             return None;
         }
         if !crate::fib::fpm::is_fpm_prefix(&prefix) {
@@ -6756,7 +6757,12 @@ pub fn route_from_msg_with(
     if msg.header.protocol == RouteProtocol::Dhcp {
         builder = builder.rtype(RibType::Dhcp);
     }
-    if msg.header.scope == RouteScope::Link {
+    // The prefix route the kernel adds with an IPv4 address. A program's
+    // route out of an interface (`ip route add 10.244.0.12 dev lxc0`) has
+    // link scope as well, but belongs to that program: it keeps the type
+    // of its protocol number, as an IPv6 one does.
+    let on_link = msg.header.scope == RouteScope::Link;
+    if on_link && protocol == RouteProtocol::Kernel {
         builder = builder.rtype(RibType::Connected);
     }
     if let Some((rtype, _)) = leftover {
@@ -6867,6 +6873,15 @@ pub fn route_from_msg_with(
     }
 
     let (prefix, mut entry) = builder.build();
+    // Name the interface its destinations are neighbors on, which makes it
+    // resolve next hops as a connected route does (`RibEntry::on_link`).
+    // IPv6 has no scope to tell such a route by.
+    if on_link
+        && matches!(entry.rtype, RibType::Kernel | RibType::Dhcp)
+        && matches!(entry.nexthop, Nexthop::Link(_))
+    {
+        entry.nexthop = Nexthop::Link(entry.ifindex);
+    }
     // The dump lists each IPv4 route at a priority on its own; they sit
     // side by side in the kernel. The monitor sets this from NLM_F_APPEND.
     entry.kernel_append = dump && matches!(prefix, IpNet::V4(_));

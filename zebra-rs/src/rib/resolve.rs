@@ -50,16 +50,13 @@ impl ResolveOpt {
     }
 }
 
-// Pull a usable ifindex out of a RibEntry's nexthop. Connected entries store
-// it on the entry itself; protocol entries (IGP / static / BGP) carry it on
+// Pull a usable ifindex out of a RibEntry's nexthop. On-link entries
+// (`RibEntry::on_link`) have their link's; protocol entries (IGP / static / BGP) carry it on
 // the resolved NexthopUni — IGP routes get this populated by SPF; static
 // routes only have it after recursive resolution has stamped it.
 fn entry_nexthop_ifindex(entry: &RibEntry) -> Option<u32> {
-    if entry.is_connected() {
-        if entry.ifindex != 0 {
-            return Some(entry.ifindex);
-        }
-        return None;
+    if entry.is_connected() || entry.on_link().is_some() {
+        return entry.on_link();
     }
     match &entry.nexthop {
         Nexthop::Uni(uni) if uni.ifindex().is_some() => uni.ifindex(),
@@ -122,8 +119,10 @@ fn entry_has_segs(entry: &RibEntry) -> bool {
 }
 
 // Whether an entry is allowed to act as a resolver target during recursive
-// nexthop lookup. Connected and IGP routes are always trusted; static is
-// trusted up to the depth cap. Plain BGP unicast is excluded — BGP
+// nexthop lookup. Connected and IGP routes are always trusted, and so is a
+// route another program added out of an interface with no gateway (its
+// destinations are neighbors, `RibEntry::on_link`), but no other kernel
+// route; static is trusted up to the depth cap. Plain BGP unicast is excluded — BGP
 // next-hops should resolve over the underlay (IGP / connected), not over
 // BGP itself, and allowing it would risk recursive loops. The BGP
 // exceptions are *tunneled* routes, which provide their own transport:
@@ -142,7 +141,8 @@ pub(crate) fn entry_resolvable(entry: &RibEntry) -> bool {
         && (matches!(
             entry.rtype,
             RibType::Connected | RibType::Static | RibType::Ospf | RibType::Isis
-        ) || (entry.rtype == RibType::Bgp && (entry_has_mpls(entry) || entry_has_segs(entry))))
+        ) || entry.on_link().is_some()
+            || (entry.rtype == RibType::Bgp && (entry_has_mpls(entry) || entry_has_segs(entry))))
 }
 
 pub fn rib_resolve(
@@ -175,7 +175,7 @@ fn rib_resolve_v4_inner(
 }
 
 /// Whether `p` is itself a neighbor on link `ifindex`: the route over it
-/// is connected there. [`Resolve::Onlink`] alone does not tell, since a
+/// is on-link there ([`RibEntry::on_link`]). [`Resolve::Onlink`] alone does not tell, since a
 /// static route through another router resolves to that router's link.
 ///
 /// Every entry at the prefix is asked, not only the one [`rib_resolve`]
@@ -194,14 +194,12 @@ pub fn rib_on_link(table: &PrefixMap<Ipv4Net, RibEntries>, p: Ipv4Addr, ifindex:
 }
 
 /// Whether `entries`, at a prefix of length `len`, have a usable
-/// connected route on link `ifindex`. A default route is no neighbor's.
+/// on-link route on link `ifindex`. A default route is no neighbor's.
 fn connected_on(len: u8, entries: &RibEntries, ifindex: u32) -> bool {
     len != 0
-        && entries.iter().any(|entry| {
-            entry.is_connected()
-                && entry_resolvable(entry)
-                && entry_nexthop_ifindex(entry) == Some(ifindex)
-        })
+        && entries
+            .iter()
+            .any(|entry| entry_resolvable(entry) && entry.on_link() == Some(ifindex))
 }
 
 /// The resolvable of `entries`, the route the RIB prefers first
@@ -227,11 +225,8 @@ pub(crate) fn rib_resolve_entries<'a>(
     depth: u8,
 ) -> Resolve {
     for entry in by_preference(entries) {
-        if entry.is_connected() {
-            if let Some(ifindex) = entry_nexthop_ifindex(entry) {
-                return Resolve::Onlink(ifindex);
-            }
-            continue;
+        if let Some(ifindex) = entry.on_link() {
+            return Resolve::Onlink(ifindex);
         }
         if let Some(ifindex) = entry_nexthop_ifindex(entry) {
             return Resolve::Recursive(ifindex);
@@ -293,11 +288,8 @@ pub(crate) fn rib_resolve_entries_v6<'a>(
     depth: u8,
 ) -> Resolve {
     for entry in by_preference(entries) {
-        if entry.is_connected() {
-            if let Some(ifindex) = entry_nexthop_ifindex(entry) {
-                return Resolve::Onlink(ifindex);
-            }
-            continue;
+        if let Some(ifindex) = entry.on_link() {
+            return Resolve::Onlink(ifindex);
         }
         if let Some(ifindex) = entry_nexthop_ifindex(entry) {
             return Resolve::Recursive(ifindex);

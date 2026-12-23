@@ -116,8 +116,9 @@ fn protocol(rtype: RibType) -> u8 {
         RibType::Ospf => RTPROT_OSPF,
         RibType::Isis => RTPROT_ISIS,
         // zebra2proto() folds CONNECT, LOCAL and KERNEL together
-        // (rt_netlink.c:295-299).
-        RibType::Connected | RibType::Kernel => RTPROT_KERNEL,
+        // (rt_netlink.c:295-299), and to FRR a `proto dhcp` route another
+        // program added is a kernel one.
+        RibType::Connected | RibType::Kernel | RibType::Dhcp => RTPROT_KERNEL,
         _ => RTPROT_ZSTATIC,
     }
 }
@@ -282,15 +283,17 @@ pub fn encode_route(
     };
     let blackhole = discard.is_some();
 
-    // A connected route carries no nexthop object — its "leg" is the
+    // An on-link route carries no nexthop object — its "leg" is the
     // interface itself, which FRR encodes as RTA_OIF with no gateway.
     // Without this the encoder refused every connected route and the
     // switch's APPL_DB never learned the subnet routes it needs to
     // deliver to directly-attached hosts.
-    if legs.is_empty() && entry.rtype == RibType::Connected && entry.ifindex != 0 {
+    if legs.is_empty()
+        && let Some(ifindex) = entry.on_link()
+    {
         legs.push(Leg {
             gateway: None,
-            ifindex: entry.ifindex,
+            ifindex,
             weight: 1,
         });
     }
