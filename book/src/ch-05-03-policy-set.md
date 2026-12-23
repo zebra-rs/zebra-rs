@@ -319,6 +319,12 @@ route already carried** — so reach for `additive` whenever you mean
 to add rather than reset. `delete` removes the named members
 (set difference).
 
+On an **EVPN** route `replace` leaves the communities that say how to
+read the route: Encapsulation, Default Gateway, and the EVPN ones
+(Router's MAC, MAC Mobility, ESI Label, ES-Import RT and so on). It
+replaces the rest, route targets and Color included. Without the
+Encapsulation community a receiver takes a VNI for an MPLS label.
+
 ## `set large-community`
 
 The large-community twin, over the LARGE_COMMUNITIES attribute.

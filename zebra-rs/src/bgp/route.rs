@@ -20028,7 +20028,7 @@ pub fn policy_list_apply_evpn(
                     apply_set_community(&mut decision.attr, cfg);
                 }
                 if let Some(cfg) = &entry.set_ext_community {
-                    apply_set_ext_community(&mut decision.attr, cfg);
+                    apply_set_ext_community_evpn(&mut decision.attr, cfg);
                 }
                 if let Some(cfg) = &entry.set_large_community {
                     apply_set_large_community(&mut decision.attr, cfg);
@@ -20280,6 +20280,32 @@ fn apply_set_ext_community(bgp_attr: &mut BgpAttr, cfg: &crate::policy::SetExtCo
             ecom.0.retain(|v| !new_vals.contains(v));
             bgp_attr.ecom = if ecom.0.is_empty() { None } else { Some(ecom) };
         }
+    }
+}
+
+/// [`apply_set_ext_community`] for an EVPN route. `Replace` leaves the
+/// communities the receiver needs to read the route
+/// ([`ExtCommunityValue::is_evpn_signalling`]): without the Encapsulation
+/// one a VNI is taken for an MPLS label (RFC 8365 §5.1.3), and a set, which
+/// holds only `rt:` and `soo:` values, could not put it back.
+fn apply_set_ext_community_evpn(
+    bgp_attr: &mut BgpAttr,
+    cfg: &crate::policy::SetExtCommunityConfig,
+) {
+    let kept: Vec<ExtCommunityValue> = bgp_attr
+        .ecom
+        .iter()
+        .flat_map(|ecom| ecom.0.iter())
+        .filter(|v| v.is_evpn_signalling())
+        .cloned()
+        .collect();
+    apply_set_ext_community(bgp_attr, cfg);
+    if !kept.is_empty() {
+        bgp_attr
+            .ecom
+            .get_or_insert_with(ExtCommunity::default)
+            .0
+            .extend(kept);
     }
 }
 
@@ -31616,6 +31642,10 @@ mod table_map_tests {
 #[cfg(test)]
 #[path = "tests/es_remote_review.rs"]
 mod es_remote_review_tests;
+
+#[cfg(test)]
+#[path = "tests/evpn_set_ext_community.rs"]
+mod evpn_set_ext_community_tests;
 
 #[cfg(test)]
 #[path = "tests/esi_label.rs"]

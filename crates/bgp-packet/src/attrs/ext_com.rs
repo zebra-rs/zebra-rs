@@ -83,6 +83,17 @@ impl ExtCommunityValue {
             && self.low_type == ExtCommunitySubType::Color as u8
     }
 
+    /// Whether this community tells the receiver how to read or install an
+    /// EVPN route, as opposed to who imports it: the Encapsulation community
+    /// (RFC 9012 §4.1), Default Gateway (RFC 7432 §7.8), and every EVPN one
+    /// (type 0x06: Router's MAC, MAC Mobility, ESI Label, ES-Import RT, …).
+    pub fn is_evpn_signalling(&self) -> bool {
+        self.high_type == ExtCommunityType::Evpn as u8
+            || (self.high_type == ExtCommunityType::TransOpaque as u8
+                && (self.low_type == ExtCommunitySubType::Opaque as u8
+                    || self.low_type == DEFAULT_GATEWAY_SUB_TYPE))
+    }
+
     /// RFC 8097 §2: whether this is the origin validation state extended
     /// community — Non-Transitive Opaque (0x43), sub-type 0x00.
     pub fn is_origin_validation_state(&self) -> bool {
@@ -501,6 +512,10 @@ const EVPN_DF_ELECTION_SUB_TYPE: u8 = 0x06;
 /// high-type (0x06). Shares the Route Target sub-type value (0x02) but is
 /// disambiguated by the EVPN high-type.
 const EVPN_ES_IMPORT_RT_SUB_TYPE: u8 = 0x02;
+
+/// Sub-type of the Default Gateway extended community, a Transitive Opaque
+/// one (RFC 7432 §7.8).
+const DEFAULT_GATEWAY_SUB_TYPE: u8 = 0x0d;
 
 /// ESI Label Extended Community sub-type (RFC 7432 §7.5), carried under the
 /// EVPN high-type (0x06).
