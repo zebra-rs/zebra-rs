@@ -170,6 +170,7 @@
 /router/bgp/neighbor-group/ttl-security
 /router/bgp/neighbor-group/update-source
 /router/bgp/neighbor/afi-safi/add-path
+/router/bgp/neighbor/afi-safi/default-encapsulation
 /router/bgp/neighbor/afi-safi/enabled
 /router/bgp/neighbor/afi-safi/encapsulation-type
 /router/bgp/neighbor/afi-safi/graceful-restart/enabled

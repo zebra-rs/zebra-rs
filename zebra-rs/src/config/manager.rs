@@ -7733,6 +7733,8 @@ mod yang_load_tests {
         for cmd in [
             "set router bgp neighbor 2001:db8::8 afi-safi ipv6 encapsulation-type srv6",
             "set router bgp neighbor 2001:db8::8 afi-safi ipv6 encapsulation-type srv6-relax",
+            "set router bgp neighbor 2001:db8::8 afi-safi evpn default-encapsulation vxlan",
+            "set router bgp neighbor 2001:db8::8 afi-safi evpn default-encapsulation mpls",
         ] {
             let (code, _comps, _state) = parse(cmd, entry.clone(), None, State::new());
             assert_eq!(code, ExecCode::Success, "`{cmd}` must be a settable path");
@@ -8869,6 +8871,7 @@ mod bgp_config_audit_tests {
         ("maximum-prefix/warning-only", MAX_PREFIX_VRF_EXCLUSION),
         ("maximum-prefix/force", MAX_PREFIX_VRF_EXCLUSION),
         ("maximum-prefix/restart", MAX_PREFIX_VRF_EXCLUSION),
+        ("default-encapsulation", "a CE peer has no EVPN family"),
     ];
     const MAX_PREFIX_VRF_EXCLUSION: &str =
         "`clear bgp` does not reach a CE peer's task, so a peer held in Idle could not be cleared";

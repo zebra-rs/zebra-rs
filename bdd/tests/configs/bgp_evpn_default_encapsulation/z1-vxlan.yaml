@@ -1,0 +1,27 @@
+# z1: h1 is a VXLAN PE whose routes have no Encapsulation community.
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.31.1
+    neighbor:
+    # The scripted speaker does not listen: wait for its connection.
+    - remote-address: 192.168.31.2
+      afi-safi:
+      - name: evpn
+        enabled: true
+        default-encapsulation: vxlan
+      enabled: true
+      remote-as: 65000
+      route-reflector:
+        client: true
+      transport:
+        passive-mode: true
+    - remote-address: 192.168.31.3
+      afi-safi:
+      - name: evpn
+        enabled: true
+      enabled: true
+      remote-as: 65000
+      route-reflector:
+        client: true
