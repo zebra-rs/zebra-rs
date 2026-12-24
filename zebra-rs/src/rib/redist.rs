@@ -264,7 +264,7 @@ pub(crate) fn first_v4_nexthop(nh: &Nexthop) -> Option<std::net::Ipv4Addr> {
     }
 }
 
-pub(crate) fn first_v6_nexthop(nh: &Nexthop) -> Option<std::net::Ipv6Addr> {
+fn first_v6_nexthop(nh: &Nexthop) -> Option<std::net::Ipv6Addr> {
     match nh {
         Nexthop::Uni(uni) => match uni.addr {
             std::net::IpAddr::V6(a) => Some(a),
@@ -615,7 +615,10 @@ pub(super) fn emit_default_v4(
         (None, Some((rt, n))) => send_v4_one(tx, rt, WalkOp::Add, n),
         (Some((ort, o)), Some((nrt, n))) if ort == nrt && o == n => {}
         (Some((ort, o)), Some((nrt, n))) => {
-            send_v4_one(tx, ort, WalkOp::Del, o);
+            // Of another type it is another route to the subscriber.
+            if ort != nrt {
+                send_v4_one(tx, ort, WalkOp::Del, o);
+            }
             send_v4_one(tx, nrt, WalkOp::Add, n);
         }
     }
@@ -633,7 +636,10 @@ pub(super) fn emit_default_v6(
         (None, Some((rt, n))) => send_v6_one(tx, rt, WalkOp::Add, n),
         (Some((ort, o)), Some((nrt, n))) if ort == nrt && o == n => {}
         (Some((ort, o)), Some((nrt, n))) => {
-            send_v6_one(tx, ort, WalkOp::Del, o);
+            // Of another type it is another route to the subscriber.
+            if ort != nrt {
+                send_v6_one(tx, ort, WalkOp::Del, o);
+            }
             send_v6_one(tx, nrt, WalkOp::Add, n);
         }
     }
@@ -670,6 +676,12 @@ fn entry_for_subscriber_v6(
     build_v6_entry(prefix, e)
 }
 
+/// Report one row's transition.
+///
+/// A route that changed is sent as a `RouteAdd` alone: a subscriber keeps
+/// one route for each type and prefix, and the new one takes the place of
+/// the old. A `RouteDel` before it would have BGP withdraw the prefix from
+/// its peers, only to announce it again.
 fn emit_v4_diff(
     tx: &UnboundedSender<RibRx>,
     rtype: RibType,
@@ -679,15 +691,12 @@ fn emit_v4_diff(
     match (old, new) {
         (None, None) => {}
         (Some(o), None) => send_v4_one(tx, rtype, WalkOp::Del, o),
-        (None, Some(n)) => send_v4_one(tx, rtype, WalkOp::Add, n),
         (Some(o), Some(n)) if o == n => {}
-        (Some(o), Some(n)) => {
-            send_v4_one(tx, rtype, WalkOp::Del, o);
-            send_v4_one(tx, rtype, WalkOp::Add, n);
-        }
+        (_, Some(n)) => send_v4_one(tx, rtype, WalkOp::Add, n),
     }
 }
 
+/// IPv6 sibling of [`emit_v4_diff`].
 fn emit_v6_diff(
     tx: &UnboundedSender<RibRx>,
     rtype: RibType,
@@ -697,12 +706,8 @@ fn emit_v6_diff(
     match (old, new) {
         (None, None) => {}
         (Some(o), None) => send_v6_one(tx, rtype, WalkOp::Del, o),
-        (None, Some(n)) => send_v6_one(tx, rtype, WalkOp::Add, n),
         (Some(o), Some(n)) if o == n => {}
-        (Some(o), Some(n)) => {
-            send_v6_one(tx, rtype, WalkOp::Del, o);
-            send_v6_one(tx, rtype, WalkOp::Add, n);
-        }
+        (_, Some(n)) => send_v6_one(tx, rtype, WalkOp::Add, n),
     }
 }
 
@@ -1116,8 +1121,8 @@ mod tests {
 
     /// A prefix that moves between the two clients is one route that
     /// changes: nothing is sent when it is delivered the same, and
-    /// otherwise the Del comes before the Add. So it is for the default
-    /// watch.
+    /// otherwise the Add takes the place of the route sent before. So it is
+    /// for the default watch.
     #[test]
     fn a_dhcp_route_that_changes_clients_is_one_route() {
         let mut reg = ClientRegistry::new();
@@ -1166,8 +1171,8 @@ mod tests {
             assert_eq!(change(None, Some(&own)), [true]);
             assert!(change(Some(&own), Some(&same)).is_empty());
             assert!(change(Some(&same), Some(&own)).is_empty());
-            assert_eq!(change(Some(&own), Some(&other)), [false, true]);
-            assert_eq!(change(Some(&other), Some(&own)), [false, true]);
+            assert_eq!(change(Some(&own), Some(&other)), [true]);
+            assert_eq!(change(Some(&other), Some(&own)), [true]);
             assert_eq!(change(Some(&own), None), [false]);
         }
     }

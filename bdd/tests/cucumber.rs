@@ -1756,9 +1756,13 @@ async fn verify_unnumbered_session_eventually_not(
 #[then(expr = "BGP route in {string} has {string}")]
 async fn verify_bgp_route(world: &mut World, namespace: String, expected_prefix: String) {
     let scoped = world.ns(&namespace);
-    let output = netns::exec_in_netns(&scoped, "vtyctl", &["show", "-j", "show bgp"])
-        .await
-        .expect("Failed to get BGP routes");
+    let output = netns::exec_in_netns(
+        &scoped,
+        "vtyctl",
+        &["show", "-j", bgp_table_show(&expected_prefix)],
+    )
+    .await
+    .expect("Failed to get BGP routes");
 
     let routes: Value = serde_json::from_str(&output).expect("Failed to parse JSON output");
 
@@ -1785,9 +1789,13 @@ async fn verify_bgp_route(world: &mut World, namespace: String, expected_prefix:
 #[then(expr = "BGP route in {string} does not have {string}")]
 async fn verify_bgp_route_not(world: &mut World, namespace: String, unexpected_prefix: String) {
     let scoped = world.ns(&namespace);
-    let output = netns::exec_in_netns(&scoped, "vtyctl", &["show", "-j", "show bgp"])
-        .await
-        .expect("Failed to get BGP routes");
+    let output = netns::exec_in_netns(
+        &scoped,
+        "vtyctl",
+        &["show", "-j", bgp_table_show(&unexpected_prefix)],
+    )
+    .await
+    .expect("Failed to get BGP routes");
 
     let routes: Value = serde_json::from_str(&output).expect("Failed to parse JSON output");
 
@@ -1821,7 +1829,7 @@ async fn poll_bgp_route_presence(scoped: &str, prefix: &str, want_present: bool)
     const ATTEMPTS: u32 = 60;
     let mut last = String::new();
     for i in 0..ATTEMPTS {
-        last = netns::exec_in_netns(scoped, "vtyctl", &["show", "-j", "show bgp"])
+        last = netns::exec_in_netns(scoped, "vtyctl", &["show", "-j", bgp_table_show(prefix)])
             .await
             .expect("Failed to get BGP routes");
         let present = serde_json::from_str::<Value>(&last)

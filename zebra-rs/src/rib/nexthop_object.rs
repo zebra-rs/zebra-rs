@@ -19,7 +19,6 @@ use ipnet::{IpNet, Ipv6Net};
 use super::entry::RibEntry;
 use super::inst::RT_TABLE_MAIN;
 use super::link_loss::KernelLinks;
-use super::redist::{first_v4_nexthop, first_v6_nexthop};
 use super::{Nexthop, Rib, RibEntries};
 use crate::fib::FibNexthop;
 
@@ -95,18 +94,6 @@ fn drop_leg(entry: &mut RibEntry, member: &FibNexthop) -> bool {
         _ => {}
     }
     true
-}
-
-/// Whether redistribution describes both the same way.
-fn same_first_leg(a: &RibEntry, b: &RibEntry) -> bool {
-    let first = |e: &RibEntry| {
-        (
-            e.ifindex,
-            first_v4_nexthop(&e.nexthop),
-            first_v6_nexthop(&e.nexthop),
-        )
-    };
-    first(a) == first(b)
 }
 
 /// Take the legs of lost members out of the entries at one prefix. The
@@ -251,24 +238,18 @@ impl Rib {
             return;
         }
         for (vrf_id, prefix, before, after) in &changed {
-            // Subscribers are told of the first leg only. The route itself
-            // is still there, so they get its new form and no `RouteDel`:
-            // BGP would withdraw the prefix, only to announce it again.
-            if same_first_leg(before, after) {
-                continue;
-            }
             let (filters, watch, registry) = (
                 &self.redist_filters,
                 &self.redist_default_watch,
                 &self.client_registry,
             );
-            let after = Some(after);
+            let (before, after) = (Some(before), Some(after));
             match prefix {
                 IpNet::V4(p) => super::redist::notify_v4_delta(
-                    filters, watch, registry, p, None, after, *vrf_id,
+                    filters, watch, registry, p, before, after, *vrf_id,
                 ),
                 IpNet::V6(p) => super::redist::notify_v6_delta(
-                    filters, watch, registry, p, None, after, *vrf_id,
+                    filters, watch, registry, p, before, after, *vrf_id,
                 ),
             }
         }

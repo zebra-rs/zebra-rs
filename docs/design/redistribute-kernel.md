@@ -477,7 +477,7 @@ Linux 6.8:
 
 - `rib/redist.rs`: a `Dhcp` row gets both types as `Dhcp`; a `Kernel` row
   gets neither; a handover with equal content sends nothing; one with
-  another next hop sends Del, then Add; the same for the default watch. A
+  another next hop sends an Add alone; the same for the default watch. A
   `KernelBgp` route is sent to no subscriber, but to the default watch.
 - `fib/netlink/handle.rs`: `proto bgp` in the main table is `KernelBgp`;
   every other learned route is `Default`.
