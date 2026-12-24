@@ -460,14 +460,14 @@ pub fn notify_v4_delta(
         // For each (afi, rtype) row this proto has — only IPv4 rows
         // apply here, and only those whose rtype matches at least one
         // side of the transition.
-        for ((afi, rtype), subtypes) in filter_map {
-            if *afi != RedistAfi::Ipv4 {
-                continue;
-            }
-            let old = entry_for_subscriber_v4(prefix, before, *rtype, subtypes, proto);
-            let new = entry_for_subscriber_v4(prefix, after, *rtype, subtypes, proto);
-            emit_v4_diff(tx, *rtype, old, new);
-        }
+        let rows = filter_map
+            .iter()
+            .filter(|((afi, _), _)| *afi == RedistAfi::Ipv4)
+            .map(|((_, rtype), subtypes)| {
+                let entry = |e| entry_for_subscriber_v4(prefix, e, *rtype, subtypes, proto);
+                (*rtype, entry(before), entry(after))
+            });
+        emit_v4_diff(tx, rows);
     }
 }
 
@@ -501,14 +501,14 @@ pub fn notify_v6_delta(
             continue;
         }
         let tx = &sub.rib_rx_tx;
-        for ((afi, rtype), subtypes) in filter_map {
-            if *afi != RedistAfi::Ipv6 {
-                continue;
-            }
-            let old = entry_for_subscriber_v6(prefix, before, *rtype, subtypes, proto);
-            let new = entry_for_subscriber_v6(prefix, after, *rtype, subtypes, proto);
-            emit_v6_diff(tx, *rtype, old, new);
-        }
+        let rows = filter_map
+            .iter()
+            .filter(|((afi, _), _)| *afi == RedistAfi::Ipv6)
+            .map(|((_, rtype), subtypes)| {
+                let entry = |e| entry_for_subscriber_v6(prefix, e, *rtype, subtypes, proto);
+                (*rtype, entry(before), entry(after))
+            });
+        emit_v6_diff(tx, rows);
     }
 }
 
@@ -602,8 +602,9 @@ pub(super) fn entry_for_default_v6(
 
 /// Diff-emit for the default watch. Unlike `emit_v4_diff` the rtype
 /// can change across the transition (default moved from static to
-/// bgp), so a changed entry is a Del under the old rtype followed by
-/// an Add under the new one.
+/// bgp), so a changed entry is an Add under the new rtype followed by
+/// a Del under the old one: in that order, so that the subscriber has a
+/// default route all the while.
 pub(super) fn emit_default_v4(
     tx: &UnboundedSender<RibRx>,
     old: Option<(RibType, RouteEntryV4)>,
@@ -615,11 +616,11 @@ pub(super) fn emit_default_v4(
         (None, Some((rt, n))) => send_v4_one(tx, rt, WalkOp::Add, n),
         (Some((ort, o)), Some((nrt, n))) if ort == nrt && o == n => {}
         (Some((ort, o)), Some((nrt, n))) => {
+            send_v4_one(tx, nrt, WalkOp::Add, n);
             // Of another type it is another route to the subscriber.
             if ort != nrt {
                 send_v4_one(tx, ort, WalkOp::Del, o);
             }
-            send_v4_one(tx, nrt, WalkOp::Add, n);
         }
     }
 }
@@ -636,11 +637,11 @@ pub(super) fn emit_default_v6(
         (None, Some((rt, n))) => send_v6_one(tx, rt, WalkOp::Add, n),
         (Some((ort, o)), Some((nrt, n))) if ort == nrt && o == n => {}
         (Some((ort, o)), Some((nrt, n))) => {
+            send_v6_one(tx, nrt, WalkOp::Add, n);
             // Of another type it is another route to the subscriber.
             if ort != nrt {
                 send_v6_one(tx, ort, WalkOp::Del, o);
             }
-            send_v6_one(tx, nrt, WalkOp::Add, n);
         }
     }
 }
@@ -676,7 +677,13 @@ fn entry_for_subscriber_v6(
     build_v6_entry(prefix, e)
 }
 
-/// Report one row's transition.
+/// Report a transition to the rows (type, old, new) of one subscriber.
+///
+/// A prefix that moves from one redistributed type to another is an Add in
+/// one row and a Del in another, and the Add goes first, whichever way the
+/// types sort: a subscriber that had the Del first would have no route to
+/// the prefix for a moment, and BGP would withdraw it from its peers. The
+/// old route has one type, so at most one row loses it.
 ///
 /// A route that changed is sent as a `RouteAdd` alone: a subscriber keeps
 /// one route for each type and prefix, and the new one takes the place of
@@ -684,30 +691,38 @@ fn entry_for_subscriber_v6(
 /// its peers, only to announce it again.
 fn emit_v4_diff(
     tx: &UnboundedSender<RibRx>,
-    rtype: RibType,
-    old: Option<RouteEntryV4>,
-    new: Option<RouteEntryV4>,
+    rows: impl Iterator<Item = (RibType, Option<RouteEntryV4>, Option<RouteEntryV4>)>,
 ) {
-    match (old, new) {
-        (None, None) => {}
-        (Some(o), None) => send_v4_one(tx, rtype, WalkOp::Del, o),
-        (Some(o), Some(n)) if o == n => {}
-        (_, Some(n)) => send_v4_one(tx, rtype, WalkOp::Add, n),
+    let mut gone = None;
+    for (rtype, old, new) in rows {
+        match (old, new) {
+            (None, None) => {}
+            (Some(o), None) => gone = Some((rtype, o)),
+            (Some(o), Some(n)) if o == n => {}
+            (_, Some(n)) => send_v4_one(tx, rtype, WalkOp::Add, n),
+        }
+    }
+    if let Some((rtype, o)) = gone {
+        send_v4_one(tx, rtype, WalkOp::Del, o);
     }
 }
 
 /// IPv6 sibling of [`emit_v4_diff`].
 fn emit_v6_diff(
     tx: &UnboundedSender<RibRx>,
-    rtype: RibType,
-    old: Option<RouteEntryV6>,
-    new: Option<RouteEntryV6>,
+    rows: impl Iterator<Item = (RibType, Option<RouteEntryV6>, Option<RouteEntryV6>)>,
 ) {
-    match (old, new) {
-        (None, None) => {}
-        (Some(o), None) => send_v6_one(tx, rtype, WalkOp::Del, o),
-        (Some(o), Some(n)) if o == n => {}
-        (_, Some(n)) => send_v6_one(tx, rtype, WalkOp::Add, n),
+    let mut gone = None;
+    for (rtype, old, new) in rows {
+        match (old, new) {
+            (None, None) => {}
+            (Some(o), None) => gone = Some((rtype, o)),
+            (Some(o), Some(n)) if o == n => {}
+            (_, Some(n)) => send_v6_one(tx, rtype, WalkOp::Add, n),
+        }
+    }
+    if let Some((rtype, o)) = gone {
+        send_v6_one(tx, rtype, WalkOp::Del, o);
     }
 }
 
@@ -1005,6 +1020,54 @@ mod tests {
             out.extend(prefixes.into_iter().map(|p| (add, rtype, p)));
         }
         out
+    }
+
+    /// A prefix that moves from one type to another: the subscriber gets
+    /// the new route before the old one's withdrawal, whichever way the two
+    /// types sort. So does the default watch.
+    #[test]
+    fn a_change_of_type_adds_before_it_deletes() {
+        use RibType::*;
+        let mut reg = ClientRegistry::new();
+        let (tx, mut rx) = unbounded_channel();
+        reg.register_with_id(ProtoId::from_raw(0), "bgp", tx, 0, false);
+        let types = [Kernel, Connected, Static, Ospf, Isis, Dhcp];
+        let afis = [RedistAfi::Ipv4, RedistAfi::Ipv6];
+        let rows = afis
+            .iter()
+            .flat_map(|afi| types.map(|rtype| ((*afi, rtype), BTreeSet::new())));
+        let filters = HashMap::from([("bgp".to_string(), rows.collect::<FilterMap>())]);
+        let watch = HashMap::from([("bgp".to_string(), BTreeSet::from(afis))]);
+        let none = HashMap::new();
+        let route = |rtype| {
+            let mut e = static_uni("10.0.0.2", 0);
+            e.rtype = rtype;
+            Some(e)
+        };
+        let v4: Ipv4Net = "10.61.1.0/24".parse().unwrap();
+        let v6: Ipv6Net = "2001:db8:61:1::/64".parse().unwrap();
+        let (default4, default6) = ("0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap());
+
+        for (from, to) in types
+            .iter()
+            .flat_map(|a| types.iter().map(move |b| (*a, *b)))
+        {
+            if from == to {
+                continue;
+            }
+            let (old, new) = (route(from), route(to));
+            let (old, new) = (old.as_ref(), new.as_ref());
+            let order = |p: ipnet::IpNet| [(true, to, p), (false, from, p)];
+            notify_v4_delta(&filters, &none, &reg, &v4, old, new, 0);
+            assert_eq!(delivered(&mut rx), order(v4.into()));
+            notify_v6_delta(&filters, &none, &reg, &v6, old, new, 0);
+            assert_eq!(delivered(&mut rx), order(v6.into()));
+            // The watch alone.
+            notify_v4_delta(&HashMap::new(), &watch, &reg, &default4, old, new, 0);
+            assert_eq!(delivered(&mut rx), order(default4.into()));
+            notify_v6_delta(&HashMap::new(), &watch, &reg, &default6, old, new, 0);
+            assert_eq!(delivered(&mut rx), order(default6.into()));
+        }
     }
 
     /// The initial walk gives a kernel row the kernel routes other
