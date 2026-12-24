@@ -3599,6 +3599,7 @@ impl Rib {
         for watchers in self.locator_watch.values_mut() {
             watchers.remove(proto);
         }
+        self.nht.unregister_client(proto);
     }
 
     // ---- redistribute subscription handlers ------------------------

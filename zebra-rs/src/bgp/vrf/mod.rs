@@ -13,6 +13,7 @@
 
 pub mod inst;
 pub mod msg;
+pub mod nht;
 pub mod sid;
 pub mod spawn;
 

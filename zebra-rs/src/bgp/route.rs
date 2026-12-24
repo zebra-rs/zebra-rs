@@ -1098,6 +1098,18 @@ fn nht_track_table_map(
     }
 }
 
+/// In a per-VRF task, follow the next hops of what is about to be installed
+/// for `prefix` ([`super::vrf::nht`]). No-op in the global instance.
+fn vrf_track_nexthops(
+    bgp: &mut super::peer::BgpTop,
+    prefix: IpNet,
+    entry: Option<&rib::entry::RibEntry>,
+) {
+    if let Some(nexthops) = &mut bgp.local_rib.vrf_nexthops {
+        nexthops.installing(bgp.rib_client, prefix, entry);
+    }
+}
+
 /// Reconcile the kernel FIB state for `prefix` with the BGP best-path
 /// outcome. `selected` is the `select_best_path` return: at most one
 /// `BgpRib` after best-path selection. Empty means every candidate
@@ -1282,6 +1294,7 @@ pub(super) fn fib_install_v4(bgp: &mut super::peer::BgpTop, prefix: Ipv4Net, sel
                 steer_srv6_vpn(bgp, &best.attr, &mut rib_entry);
             }
             widen_to_multipath(&mut rib_entry, &selected[1..], false);
+            vrf_track_nexthops(bgp, IpNet::V4(prefix), Some(&rib_entry));
             let _ = bgp.rib_client.send(rib::Message::Ipv4Add {
                 prefix,
                 rib: rib_entry,
@@ -1293,6 +1306,7 @@ pub(super) fn fib_install_v4(bgp: &mut super::peer::BgpTop, prefix: Ipv4Net, sel
             // be in the FIB. The RIB layer ignores a Del for an
             // entry it never installed, so this is safe to fire
             // unconditionally.
+            vrf_track_nexthops(bgp, IpNet::V4(prefix), None);
             let mut stub = rib::entry::RibEntry::new(rib::RibType::Bgp);
             stub.valid = false;
             let _ = bgp
@@ -1544,12 +1558,14 @@ pub(super) fn fib_install_v6(bgp: &mut super::peer::BgpTop, prefix: Ipv6Net, sel
                 steer_srv6_vpn(bgp, &best.attr, &mut rib_entry);
             }
             widen_to_multipath(&mut rib_entry, &selected[1..], true);
+            vrf_track_nexthops(bgp, IpNet::V6(prefix), Some(&rib_entry));
             let _ = bgp.rib_client.send(rib::Message::Ipv6Add {
                 prefix,
                 rib: rib_entry,
             });
         }
         None => {
+            vrf_track_nexthops(bgp, IpNet::V6(prefix), None);
             let mut stub = rib::entry::RibEntry::new(rib::RibType::Bgp);
             stub.valid = false;
             let _ = bgp
@@ -4264,6 +4280,11 @@ impl EvpnFloodState {
 /// instead — see the RIB sharding plan (B.1 / D3) for the partition.
 #[derive(Debug, Default)]
 pub struct LocalRib {
+    /// The next hops of the installed routes, in a per-VRF task; `None` in
+    /// the global instance, which has its `NexthopCache`. Here so that
+    /// `fib_install_v4`/`v6` reach it, as `suppress_fib_pending`.
+    pub vrf_nexthops: Option<super::vrf::nht::VrfNexthops>,
+
     /// `router bgp suppress-fib-pending`: hold a prefix out of the
     /// Adj-RIB-Out until the forwarding plane acknowledges installing
     /// it, so we never advertise reachability the ASIC cannot yet

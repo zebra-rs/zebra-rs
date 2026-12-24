@@ -83,9 +83,14 @@ impl Vrf {
 
     /// A VRF's task that was given no handle.
     pub(super) fn unattached(name: &str) -> Self {
+        Self::unattached_in(name, ProtoContext::default_table)
+    }
+
+    /// [`Self::unattached`], in the context `ctx` makes.
+    fn unattached_in(name: &str, ctx: impl FnOnce(RibClient) -> ProtoContext) -> Self {
         let (inbound_tx, rib) = mpsc::unbounded_channel();
         let client = RibClient::new(inbound_tx, ProtoId::from_raw(0));
-        let ctx = ProtoContext::default_table(client);
+        let ctx = ctx(client);
         let (global_tx, global) = mpsc::unbounded_channel();
         let (_rib_tx, rib_rx) = mpsc::unbounded_channel();
         let (vrf, inbox) = BgpVrf::new(
@@ -922,6 +927,9 @@ async fn a_running_vrf_task_follows_the_vrps_and_shows_the_states() {
 // lab.
 #[path = "aspa.rs"]
 mod aspa;
+
+#[path = "nexthops.rs"]
+mod nexthops;
 
 /// A VRF neighbor with `rpki accept-state-community`: in a VRF without
 /// VRPs its routes have the state their community says; in a VRF with

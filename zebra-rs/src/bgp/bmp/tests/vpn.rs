@@ -885,6 +885,7 @@ mod instance {
                 nexthops: Vec::new(),
                 covering: None,
                 shortest: None,
+                vxlan: false,
             },
         });
         bgp.event_upkeep();
