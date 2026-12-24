@@ -498,7 +498,7 @@ Linux 6.8:
 | `bgp_redistribute_kernel_restart` | after a kill and restart without `--claim-main-bgp`, the BGP route the first run left in the kernel is not originated |
 | `ospfv2_redistribute_kernel`, `ospfv3_redistribute_kernel` | a `proto boot` route has an LSA, a `proto bgp` route has none |
 | `ospfv2_redistribute_source_change`, `ospfv3_redistribute_source_change` | a prefix that moves from static to kernel and back is announced with the metric of the source that has it |
-| `bgp_redistribute_source_change` | a prefix that moves between kernel, static and OSPF, in either direction, is not withdrawn from a BGP neighbor |
+| `bgp_redistribute_source_change` | a prefix that moves between kernel, static and OSPF, in either direction, is not withdrawn from a BGP neighbor, with ADD-PATH or without |
 | `kernel_route_scope_link` | an IPv4 `dev X` route is `K`, and `D` with `proto dhcp`; each source announces its own; static routes resolve through both; the interface's own prefix stays `C` |
 | `bgp_redistribute_dhcp` | a learned `proto dhcp` route and a real lease (dnsmasq, as in `dhcp_client`) both go out; a release withdraws; `redistribute kernel` alone announces neither |
 | `bgp_vrf_redistribute_dhcp` | a lease in a VRF is exported to VPNv4 |

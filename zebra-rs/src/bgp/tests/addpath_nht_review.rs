@@ -143,7 +143,7 @@ pub(super) fn add_peer(
 }
 
 /// The route-level view of `bgp`, with the NHT cache, next to its peers.
-fn split(bgp: &mut Bgp) -> (BgpTop<'_>, &mut PeerMap) {
+pub(super) fn split(bgp: &mut Bgp) -> (BgpTop<'_>, &mut PeerMap) {
     (
         BgpTop {
             router_id: &bgp.router_id,

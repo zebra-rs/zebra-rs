@@ -1,0 +1,517 @@
+//! A path that goes and the one that takes over are two paths to an ADD-PATH
+//! neighbor: a withdrawal of one identifier, an announcement of another. The
+//! announcement waits for the advertisement interval, the withdrawal does
+//! not. The neighbor had no route to the prefix until the interval ended.
+//!
+//! So what the neighbor has left for the prefix goes out before the
+//! withdrawal, if all of it is still queued.
+use super::addpath_nht_review_tests::{Rx, add_peer, fresh_bgp, resolve, split};
+use super::*;
+use crate::bgp::peer::PeerType;
+use crate::bgp::route::route_from_peer;
+use crate::bgp::update_group::{UpdateGroup, UpdateGroupCounters, build_flush_job_ipv4};
+use crate::bgp::update_group::{build_flush_job_ipv6, flush_done_ipv4, flush_done_ipv6};
+use bgp_packet::*;
+use std::net::IpAddr;
+use std::str::FromStr;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Fam {
+    V4,
+    V6,
+    Vpnv4,
+    Vpnv6,
+    Evpn,
+}
+use Fam::*;
+
+const FAMS: [Fam; 5] = [V4, V6, Vpnv4, Vpnv6, Evpn];
+
+/// What a neighbor was sent, in order: an announcement or a withdrawal of
+/// prefix `n` under a path identifier.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sent {
+    Add(u8, u32),
+    Del(u8, u32),
+}
+use Sent::*;
+
+impl Fam {
+    fn afi_safi(self) -> AfiSafi {
+        match self {
+            V4 => AfiSafi::new(Afi::Ip, Safi::Unicast),
+            V6 => AfiSafi::new(Afi::Ip6, Safi::Unicast),
+            Vpnv4 => AfiSafi::new(Afi::Ip, Safi::MplsVpn),
+            Vpnv6 => AfiSafi::new(Afi::Ip6, Safi::MplsVpn),
+            Evpn => AfiSafi::new(Afi::L2vpn, Safi::Evpn),
+        }
+    }
+
+    fn nexthop(self, n: u8) -> String {
+        match self {
+            V6 | Vpnv6 => format!("2001:db8::{n}"),
+            _ => format!("10.0.0.{n}"),
+        }
+    }
+
+    /// An UPDATE of neighbor `from` about prefix `n`: an announcement with
+    /// its own next hop, or that of neighbor `via`, or a withdrawal.
+    fn packet(self, from: u8, n: u8, via: Option<u8>) -> UpdatePacket {
+        let rd = RouteDistinguisher::from_str("65002:1").unwrap();
+        let label = Label::new(100 + from as u32, 0, true);
+        let v4 = Ipv4Nlri {
+            id: 0,
+            prefix: format!("10.61.{n}.0/24").parse().unwrap(),
+        };
+        let v6 = Ipv6Nlri {
+            id: 0,
+            prefix: format!("2001:db8:61:{n}::/64").parse().unwrap(),
+        };
+        let vpnv4 = Vpnv4Nlri {
+            label,
+            rd,
+            nlri: v4.clone(),
+        };
+        let vpnv6 = Vpnv6Nlri {
+            label,
+            rd,
+            nlri: v6.clone(),
+        };
+        let mac = EvpnRoute::Mac(EvpnMac {
+            label2: None,
+            ip: None,
+            id: 0,
+            rd,
+            esi: [0; 10],
+            ether_tag: 0,
+            mac: [2, 0, 0, 0, 0, n],
+            vni: 100,
+        });
+        let mut packet = UpdatePacket::new();
+        let Some(via) = via else {
+            match self {
+                V4 => packet.ipv4_withdraw.push(v4),
+                V6 => packet.mp_withdraw = Some(MpUnreachAttr::Ipv6Nlri(vec![v6])),
+                Vpnv4 => packet.mp_withdraw = Some(MpUnreachAttr::Vpnv4(vec![vpnv4])),
+                Vpnv6 => packet.mp_withdraw = Some(MpUnreachAttr::Vpnv6(vec![vpnv6])),
+                Evpn => packet.mp_withdraw = Some(MpUnreachAttr::Evpn(vec![mac])),
+            }
+            return packet;
+        };
+        let nhop: IpAddr = self.nexthop(via).parse().unwrap();
+        let nexthop = match (self, nhop) {
+            (V4, IpAddr::V4(a)) => {
+                packet.ipv4_update.push(v4);
+                BgpNexthop::Ipv4(a)
+            }
+            (V6, IpAddr::V6(a)) => {
+                let updates = vec![v6];
+                packet.mp_update = Some(MpReachAttr::Ipv6 {
+                    snpa: 0,
+                    nhop,
+                    updates,
+                });
+                BgpNexthop::Ipv6(a)
+            }
+            (Vpnv4, _) => {
+                let nhop = Vpnv4Nexthop { rd, nhop };
+                packet.mp_update = Some(MpReachAttr::Vpnv4(Vpnv4Reach {
+                    snpa: 0,
+                    nhop: nhop.clone(),
+                    updates: vec![vpnv4],
+                }));
+                BgpNexthop::Vpnv4(nhop)
+            }
+            (Vpnv6, IpAddr::V6(nhop)) => {
+                let nhop = Vpnv6Nexthop { rd, nhop };
+                packet.mp_update = Some(MpReachAttr::Vpnv6(Vpnv6Reach {
+                    snpa: 0,
+                    nhop: nhop.clone(),
+                    updates: vec![vpnv6],
+                }));
+                BgpNexthop::Vpnv6(nhop)
+            }
+            (Evpn, _) => {
+                let updates = vec![mac];
+                packet.mp_update = Some(MpReachAttr::Evpn {
+                    snpa: 0,
+                    nhop,
+                    updates,
+                });
+                BgpNexthop::Evpn(nhop)
+            }
+            _ => unreachable!(),
+        };
+        packet.bgp_attr = Some(BgpAttr {
+            origin: Some(Origin::Igp),
+            aspath: Some(As4Path::from_str(&format!("6500{from}")).unwrap()),
+            nexthop: Some(nexthop),
+            ..Default::default()
+        });
+        packet
+    }
+
+    /// What `rx` got since the last call.
+    fn sent(self, rx: &mut Rx) -> Vec<Sent> {
+        let mut opt = ParseOption::default();
+        opt.add_path.entry(self.afi_safi()).or_default().recv = true;
+        let n4 = |n: &Ipv4Nlri| (n.prefix.network().octets()[2], n.id);
+        let n6 = |n: &Ipv6Nlri| (n.prefix.network().segments()[3] as u8, n.id);
+        let mac = |r: &EvpnRoute| match r {
+            EvpnRoute::Mac(m) => (m.mac[5], m.id),
+            other => panic!("{other:?}"),
+        };
+        let mut out = Vec::new();
+        while let Ok(bytes) = rx.try_recv() {
+            let (_, packet) = BgpPacket::parse_packet(&bytes, true, Some(opt.clone())).unwrap();
+            let BgpPacket::Update(update) = packet else {
+                panic!("not an UPDATE");
+            };
+            let mut add: Vec<_> = update.ipv4_update.iter().map(n4).collect();
+            match &update.mp_update {
+                None => {}
+                Some(MpReachAttr::Ipv6 { updates, .. }) => add.extend(updates.iter().map(n6)),
+                Some(MpReachAttr::Vpnv4(r)) => add.extend(r.updates.iter().map(|n| n4(&n.nlri))),
+                Some(MpReachAttr::Vpnv6(r)) => add.extend(r.updates.iter().map(|n| n6(&n.nlri))),
+                Some(MpReachAttr::Evpn { updates, .. }) => add.extend(updates.iter().map(mac)),
+                Some(other) => panic!("{other:?}"),
+            }
+            let mut del: Vec<_> = update.ipv4_withdraw.iter().map(n4).collect();
+            match &update.mp_withdraw {
+                None => {}
+                Some(MpUnreachAttr::Ipv6Nlri(v)) => del.extend(v.iter().map(n6)),
+                Some(MpUnreachAttr::Vpnv4(v)) => del.extend(v.iter().map(|n| n4(&n.nlri))),
+                Some(MpUnreachAttr::Vpnv6(v)) => del.extend(v.iter().map(|n| n6(&n.nlri))),
+                Some(MpUnreachAttr::Evpn(v)) => del.extend(v.iter().map(mac)),
+                Some(other) => panic!("{other:?}"),
+            }
+            out.extend(add.into_iter().map(|(n, id)| Add(n, id)));
+            out.extend(del.into_iter().map(|(n, id)| Del(n, id)));
+        }
+        out
+    }
+}
+
+/// This router and its neighbors: `peers[n]` is 10.0.0.n, whose next hop
+/// resolves. The first ones are sources of AS 6500n, the last ones take path
+/// identifiers.
+struct Lab {
+    bgp: Bgp,
+    fam: Fam,
+    peers: BTreeMap<u8, usize>,
+    rx: BTreeMap<u8, Rx>,
+}
+
+impl Lab {
+    /// `addpath`: number and AS of each neighbor that takes path identifiers.
+    fn new(fam: Fam, addpath: &[(u8, u32)]) -> Self {
+        let mut bgp = fresh_bgp();
+        let fams = [fam.afi_safi()];
+        let (mut peers, mut rx) = (BTreeMap::new(), BTreeMap::new());
+        let sources = [2, 3, 4].map(|n| (n, 65000 + n as u32));
+        for (n, remote_as) in sources.iter().chain(addpath) {
+            if peers.contains_key(n) {
+                continue;
+            }
+            let takes_ids = if addpath.iter().any(|a| a.0 == *n) {
+                &fams[..]
+            } else {
+                &[]
+            };
+            let addr = format!("10.0.0.{n}");
+            let (ident, prx) = add_peer(&mut bgp, &addr, *remote_as, &fams, takes_ids);
+            let peer = bgp.peers.get_mut_by_idx(ident).unwrap();
+            if matches!(fam, V6 | Vpnv6) {
+                peer.param.local_addr = Some("[2001:db8::99]:179".parse().unwrap());
+            }
+            peer.as4 = true;
+            peers.insert(*n, ident);
+            rx.insert(*n, prx);
+        }
+        Lab {
+            bgp,
+            fam,
+            peers,
+            rx,
+        }
+    }
+
+    fn update(&mut self, from: u8, n: u8, via: Option<u8>) {
+        let packet = self.fam.packet(from, n, via);
+        let (mut top, peers) = split(&mut self.bgp);
+        route_from_peer(self.peers[&from], packet, &mut top, peers, None);
+        if let Some(via) = via {
+            resolve(&mut self.bgp, &self.fam.nexthop(via), true);
+        }
+    }
+
+    fn announce(&mut self, from: u8, n: u8) {
+        self.update(from, n, Some(from));
+    }
+
+    fn withdraw(&mut self, from: u8, n: u8) {
+        self.update(from, n, None);
+    }
+
+    fn sent(&mut self, to: u8) -> Vec<Sent> {
+        self.fam.sent(self.rx.get_mut(&to).unwrap())
+    }
+
+    fn group(&mut self, of: u8) -> &mut UpdateGroup {
+        let fam = self.fam.afi_safi();
+        let peer = self.bgp.peers.get_by_idx(self.peers[&of]).unwrap();
+        let gid = peer.update_group_id[&fam].clone();
+        let af = self.bgp.update_groups.get_mut(&fam).unwrap();
+        af.group_by_id_mut(&gid).unwrap()
+    }
+
+    /// The advertisement interval ends.
+    fn interval_ends(&mut self) {
+        let fam = self.fam.afi_safi();
+        let (top, peers) = split(&mut self.bgp);
+        for group in top
+            .update_groups
+            .get_mut(&fam)
+            .into_iter()
+            .flat_map(|af| af.groups.values_mut())
+        {
+            if let Some(job) = build_flush_job_ipv4(group, peers, top.interface_addrs) {
+                job.run();
+            }
+            if let Some(job) = build_flush_job_ipv6(group, peers) {
+                job.run();
+            }
+        }
+        for ident in self.peers.values() {
+            let peer = peers.get_mut_by_idx(*ident).unwrap();
+            peer.flush_vpnv4();
+            peer.flush_vpnv6();
+            peer.flush_evpn();
+        }
+    }
+
+    /// Announce prefix `n` from `from` and let the interval end: neighbor
+    /// `to` has the path, whose identifier is returned.
+    fn settled(&mut self, from: u8, n: u8, to: u8) -> u32 {
+        self.announce(from, n);
+        self.interval_ends();
+        match self.sent(to)[..] {
+            [Add(m, id)] if m == n && id != 0 => id,
+            ref other => panic!("{:?}: {other:?}", self.fam),
+        }
+    }
+}
+
+/// The path of 10.0.0.2 goes while the one of 10.0.0.3 is queued.
+#[tokio::test]
+async fn a_queued_path_goes_out_before_the_withdrawal_of_the_only_other_one() {
+    for fam in FAMS {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        lab.announce(3, 1);
+        lab.announce(3, 2);
+        assert_eq!(lab.sent(9), [], "{fam:?}: the interval holds them");
+
+        lab.withdraw(2, 1);
+        let sent = lab.sent(9);
+        let [Add(1, new), Del(1, gone)] = sent[..] else {
+            panic!("{fam:?}: {sent:?}");
+        };
+        assert_eq!(gone, old, "{fam:?}");
+        assert_ne!(new, old, "{fam:?}");
+
+        lab.interval_ends();
+        let sent = lab.sent(9);
+        assert!(
+            matches!(sent[..], [Add(2, _)]),
+            "{fam:?}: the other prefix waited, and the path is not sent again: {sent:?}"
+        );
+    }
+}
+
+/// The neighbor has a path that stays: the queued one goes on waiting.
+#[tokio::test]
+async fn a_queued_path_waits_when_the_neighbor_keeps_another() {
+    for fam in FAMS {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        lab.settled(4, 1, 9);
+        lab.announce(3, 1);
+        lab.withdraw(2, 1);
+        assert_eq!(lab.sent(9), [Del(1, old)], "{fam:?}");
+        lab.interval_ends();
+        let sent = lab.sent(9);
+        assert!(matches!(sent[..], [Add(1, _)]), "{fam:?}: {sent:?}");
+    }
+}
+
+/// Another path of the prefix changes: the one the neighbor has is not sent
+/// again.
+#[tokio::test]
+async fn an_unchanged_path_is_not_sent_again() {
+    for fam in FAMS {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        let new = lab.settled(3, 1, 9);
+        assert_ne!(new, old, "{fam:?}");
+        lab.withdraw(3, 1);
+        lab.interval_ends();
+        assert_eq!(lab.sent(9), [Del(1, new)], "{fam:?}");
+    }
+}
+
+/// The one path goes: nothing is queued, and nothing is announced. Nor is a
+/// path that was never sent and goes itself.
+#[tokio::test]
+async fn a_withdrawal_alone_announces_nothing() {
+    for fam in FAMS {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        lab.announce(3, 1);
+        lab.withdraw(3, 1);
+        assert!(matches!(lab.sent(9)[..], [Del(1, id)] if id != old));
+        lab.withdraw(2, 1);
+        assert_eq!(lab.sent(9), [Del(1, old)], "{fam:?}");
+        lab.interval_ends();
+        assert_eq!(lab.sent(9), [], "{fam:?}");
+    }
+}
+
+/// Both paths have one next hop, which is lost: the queued one is no
+/// replacement. (EVPN routes do not track their next hops this way.)
+#[tokio::test]
+async fn paths_that_go_together_are_not_announced() {
+    for fam in [V4, V6, Vpnv4, Vpnv6] {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        lab.update(3, 1, Some(2));
+        let _ = lab.sent(9);
+        resolve(&mut lab.bgp, &fam.nexthop(2), false);
+        let sent = lab.sent(9);
+        assert!(sent.contains(&Del(1, old)), "{fam:?}: {sent:?}");
+        assert_eq!(sent.len(), 2, "{fam:?}: {sent:?}");
+        assert!(
+            sent.iter().all(|s| matches!(s, Del(..))),
+            "{fam:?}: {sent:?}"
+        );
+    }
+}
+
+/// Neighbors that share the queue, which those of the unicast families do:
+/// each is told of the new path once, but for the one it came from.
+#[tokio::test]
+async fn the_members_of_a_group_each_get_the_queued_path_once() {
+    for fam in [V4, V6] {
+        let mut lab = Lab::new(fam, &[(3, 65003), (8, 65003), (9, 65003)]);
+        let old = lab.settled(2, 1, 9);
+        for n in [3, 8] {
+            assert_eq!(lab.sent(n), [Add(1, old)], "{fam:?}");
+        }
+        let idents = [3, 8, 9].map(|n| lab.peers[&n]);
+        let members = &lab.group(9).members;
+        assert!(idents.iter().all(|ident| members.contains(ident)));
+        lab.announce(3, 1);
+        lab.withdraw(2, 1);
+        lab.interval_ends();
+        for n in [8, 9] {
+            let sent = lab.sent(n);
+            assert!(
+                matches!(sent[..], [Add(1, new), Del(1, gone)] if gone == old && new != old),
+                "{fam:?}, neighbor {n}: {sent:?}"
+            );
+        }
+        assert_eq!(lab.sent(3), [Del(1, old)], "{fam:?}: its own path");
+    }
+}
+
+/// A flush of the queue ends.
+fn flush_done(lab: &mut Lab) {
+    let fam = lab.fam;
+    let gid = lab.group(9).id.clone();
+    let none = UpdateGroupCounters::default();
+    let (top, peers) = split(&mut lab.bgp);
+    let (groups, tx, id) = (top.update_groups, top.tx, *top.router_id);
+    if fam == V4 {
+        flush_done_ipv4(
+            groups,
+            peers,
+            tx,
+            &gid,
+            none,
+            top.interface_addrs,
+            id,
+            false,
+        );
+    } else {
+        flush_done_ipv6(groups, peers, tx, &gid, none, id, false);
+    }
+}
+
+fn flush_starts(lab: &mut Lab) {
+    let v4 = lab.fam == V4;
+    let group = lab.group(9);
+    group.flush_inflight_ipv4 = v4;
+    group.flush_inflight_ipv6 = !v4;
+}
+
+/// The path goes while a flush runs, which defers the withdrawal: the queued
+/// path goes out before it then, too.
+#[tokio::test]
+async fn a_deferred_withdrawal_comes_after_the_queued_path() {
+    for fam in [V4, V6] {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        flush_starts(&mut lab);
+        lab.announce(3, 1);
+        lab.withdraw(2, 1);
+        assert_eq!(lab.sent(9), [], "{fam:?}: deferred");
+        flush_done(&mut lab);
+        let sent = lab.sent(9);
+        assert!(
+            matches!(sent[..], [Add(1, new), Del(1, gone)] if gone == old && new != old),
+            "{fam:?}: {sent:?}"
+        );
+        lab.interval_ends();
+        assert_eq!(lab.sent(9), [], "{fam:?}");
+    }
+}
+
+/// The path comes back, under its identifier, before the flush ends: the
+/// deferred withdrawal would take it away until the next flush.
+#[tokio::test]
+async fn a_deferred_withdrawal_is_dropped_when_the_path_is_back() {
+    for fam in [V4, V6] {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        flush_starts(&mut lab);
+        resolve(&mut lab.bgp, &fam.nexthop(2), false);
+        resolve(&mut lab.bgp, &fam.nexthop(2), true);
+        flush_done(&mut lab);
+        assert_eq!(lab.sent(9), [], "{fam:?}");
+        lab.interval_ends();
+        assert_eq!(lab.sent(9), [Add(1, old)], "{fam:?}");
+    }
+}
+
+/// The same for a neighbor without path identifiers.
+#[tokio::test]
+async fn a_deferred_withdrawal_is_dropped_when_the_prefix_is_back() {
+    for fam in [V4, V6] {
+        let mut lab = Lab::new(fam, &[]);
+        let (ident, mut rx) = add_peer(&mut lab.bgp, "10.0.0.9", 65001, &[fam.afi_safi()], &[]);
+        let peer = lab.bgp.peers.get_mut_by_idx(ident).unwrap();
+        assert_eq!(peer.peer_type, PeerType::IBGP);
+        peer.as4 = true;
+        lab.peers.insert(9, ident);
+        lab.announce(2, 1);
+        lab.interval_ends();
+        assert!(rx.try_recv().is_ok(), "{fam:?}: announced");
+        flush_starts(&mut lab);
+        lab.withdraw(2, 1);
+        lab.announce(3, 1);
+        flush_done(&mut lab);
+        assert!(rx.try_recv().is_err(), "{fam:?}: not withdrawn");
+        lab.interval_ends();
+        assert!(rx.try_recv().is_ok(), "{fam:?}: replaced");
+    }
+}
