@@ -75,7 +75,7 @@ Feature: Deleting a VRF takes its routes out of the kernel
     # created. Nothing would take the discard routes over
     # after a restart, when the table id may be another VRF's: they go
     # as well.
-    When I execute "tests/scripts/sigint_pidfile.sh /tmp/vrf_delete_routes_r.pid" in namespace "r"
+    When I execute "tests/scripts/signal_pidfile.sh /tmp/vrf_delete_routes_r.pid INT" in namespace "r"
     Then command "ip -br link show" in namespace "r" should eventually not contain "blue"
     And command "ip route show table all" in namespace "r" should eventually not contain "10.9.9.0/24"
     And command "ip -6 route show table all" in namespace "r" should eventually not contain "2001:db8:dead::/48"

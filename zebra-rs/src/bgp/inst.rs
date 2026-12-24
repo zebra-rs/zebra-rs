@@ -3834,7 +3834,7 @@ impl Bgp {
 
         // Re-run best-path so any remaining candidate at (rd, prefix)
         // becomes the new selected winner. Pass that result to
-        // `route_advertise_to_peers` — empty `selected` triggers the
+        // `route_withdraw_local_path` — empty `selected` triggers the
         // Withdraw branch there (`peer.adj_out` cleanup, MP_UNREACH
         // emit).
         let selected = self.shard.select_best_path_vpn(&rd, prefix);
@@ -3894,11 +3894,12 @@ impl Bgp {
             vrf_transport_v6: None,
             as_sets_withdraw: self.as_sets_withdraw,
         };
-        super::route::route_advertise_to_peers(
+        let removed_n = removed.len();
+        super::route::route_withdraw_local_path(
             Some(rd),
             prefix,
             &selected,
-            /* source peer */ 0,
+            removed,
             &mut top,
             &mut self.peers,
         );
@@ -3908,7 +3909,7 @@ impl Bgp {
             vrf = %vrf,
             %prefix,
             rd = %rd,
-            removed = removed.len(),
+            removed = removed_n,
             winners = selected.len(),
             "bgp: export withdrawn from LocalRib.v4vpn and PE peers",
         );
@@ -3992,6 +3993,11 @@ impl Bgp {
             &mut top,
             &mut self.peers,
         );
+        // The plain fan-out leaves the ADD-PATH neighbors out: withdraw the
+        // removed path from them by its path-id.
+        for gone in &removed {
+            super::route::route_withdraw_vpnv6_addpath(rd, prefix, gone, &mut self.peers);
+        }
 
         bgp_vpn_trace!(
             self.tracing,
@@ -6061,8 +6067,8 @@ impl Bgp {
                         key.endpoint,
                     );
                     if activated {
-                        let top = self.nht_install_top();
-                        super::route::sr_policy_steer_resync(&top, key.color);
+                        let mut top = self.nht_install_top();
+                        super::route::sr_policy_steer_resync(&mut top, key.color);
                     }
                 }
             }
@@ -6967,16 +6973,16 @@ impl Bgp {
         // cache, which conflicts with the shared `transport` borrow
         // the VPN arms use below.
         match dep {
-            NhtDep::V4(p) => {
+            NhtDep::V4(p) | NhtDep::TableMap(ipnet::IpNet::V4(p)) => {
                 let selected = self.shard.v4.select_best_path(p);
-                let top = self.nht_install_top();
-                super::route::fib_install_v4(&top, p, &selected);
+                let mut top = self.nht_install_top();
+                super::route::fib_install_v4(&mut top, p, &selected);
                 return;
             }
-            NhtDep::V6(p) => {
+            NhtDep::V6(p) | NhtDep::TableMap(ipnet::IpNet::V6(p)) => {
                 let selected = self.shard.v6.select_best_path(p);
-                let top = self.nht_install_top();
-                super::route::fib_install_v6(&top, p, &selected);
+                let mut top = self.nht_install_top();
+                super::route::fib_install_v6(&mut top, p, &selected);
                 return;
             }
             _ => {}
@@ -7115,8 +7121,8 @@ impl Bgp {
                 // BSID activation edge: re-install colour-matched service
                 // routes so they steer onto the now-installed BSID.
                 if activated {
-                    let top = self.nht_install_top();
-                    super::route::sr_policy_steer_resync(&top, color);
+                    let mut top = self.nht_install_top();
+                    super::route::sr_policy_steer_resync(&mut top, color);
                 }
             }
             // MUP: a received segment route (DSD/ISD) next-hop rerouted →
@@ -7133,7 +7139,7 @@ impl Bgp {
                 self.mup_redispatch_endpoint(vrf_id, nh, rd, prefix, true);
             }
             // Handled by the early match above.
-            NhtDep::V4(_) | NhtDep::V6(_) => {}
+            NhtDep::V4(_) | NhtDep::V6(_) | NhtDep::TableMap(_) => {}
         }
     }
 
@@ -7410,6 +7416,9 @@ impl Bgp {
                 | NhtDep::Mup(..)
                 | NhtDep::MupEndpoint(..)
                 | NhtDep::SrPolicy { .. } => false,
+                // Selection does not read the next hop of a `table-map`: a
+                // prefix whose winner moves runs under its own dep.
+                NhtDep::TableMap(..) => false,
             };
             if !changes {
                 continue;
@@ -7526,6 +7535,9 @@ impl Bgp {
             // MUP has no shard best-path; the ST2→DSD re-dispatch is done
             // inline in the match below (it needs `nexthop_cache`).
             NhtDep::Mup(..) | NhtDep::MupEndpoint(..) => Vec::new(),
+            // The next hop a `table-map` set: no path is gated on it.
+            NhtDep::TableMap(ipnet::IpNet::V4(p)) => self.shard.v4.select_best_path(*p),
+            NhtDep::TableMap(ipnet::IpNet::V6(p)) => self.shard.v6.select_best_path(*p),
         };
 
         let mut top = super::peer::BgpTop {
@@ -7553,7 +7565,7 @@ impl Bgp {
         };
         match &dep {
             NhtDep::V4(p) => {
-                super::route::fib_install_v4(&top, *p, &selected);
+                super::route::fib_install_v4(&mut top, *p, &selected);
                 super::route::route_advertise_to_peers(
                     None,
                     *p,
@@ -7575,8 +7587,16 @@ impl Bgp {
                 }
             }
             NhtDep::V6(p) => {
-                super::route::fib_install_v6(&top, *p, &selected);
+                super::route::fib_install_v6(&mut top, *p, &selected);
                 super::route::route_advertise_to_peers_v6(*p, &selected, &mut top, &mut self.peers);
+            }
+            // Only the install uses the next hop a `table-map` set: best
+            // path and advertisement stay as they are.
+            NhtDep::TableMap(ipnet::IpNet::V4(p)) => {
+                super::route::fib_install_v4(&mut top, *p, &selected);
+            }
+            NhtDep::TableMap(ipnet::IpNet::V6(p)) => {
+                super::route::fib_install_v6(&mut top, *p, &selected);
             }
             // Labeled-Unicast reachability flip: re-install the FIB
             // label-push entry (or withdraw) and re-advertise. The cache
@@ -7843,7 +7863,7 @@ impl Bgp {
                 // BSID activation edge: re-install colour-matched service
                 // routes so they steer onto the now-installed BSID.
                 if activated {
-                    super::route::sr_policy_steer_resync(&top, *color);
+                    super::route::sr_policy_steer_resync(&mut top, *color);
                 }
             }
             // MUP reachability flip: (re)dispatch the received DSD to
@@ -8392,7 +8412,7 @@ impl Bgp {
         } else {
             Vec::new()
         };
-        let top = super::peer::BgpTop {
+        let mut top = super::peer::BgpTop {
             router_id: &self.router_id,
             srv6_ipv6_export: self.srv6_ipv6_export.as_ref(),
             local_rib: &mut self.local_rib,
@@ -8417,10 +8437,10 @@ impl Bgp {
             as_sets_withdraw: self.as_sets_withdraw,
         };
         for (prefix, best) in &winners_v4 {
-            super::route::fib_install_v4(&top, *prefix, std::slice::from_ref(best));
+            super::route::fib_install_v4(&mut top, *prefix, std::slice::from_ref(best));
         }
         for (prefix, best) in &winners_v6 {
-            super::route::fib_install_v6(&top, *prefix, std::slice::from_ref(best));
+            super::route::fib_install_v6(&mut top, *prefix, std::slice::from_ref(best));
         }
     }
 
@@ -8559,7 +8579,7 @@ impl Bgp {
         } else {
             (Vec::new(), self.shard.v6.reselect_changed())
         };
-        let top = super::peer::BgpTop {
+        let mut top = super::peer::BgpTop {
             router_id: &self.router_id,
             srv6_ipv6_export: self.srv6_ipv6_export.as_ref(),
             local_rib: &mut self.local_rib,
@@ -8580,10 +8600,10 @@ impl Bgp {
             as_sets_withdraw: self.as_sets_withdraw,
         };
         for (prefix, set) in &selected_v4 {
-            super::route::fib_install_v4(&top, *prefix, set);
+            super::route::fib_install_v4(&mut top, *prefix, set);
         }
         for (prefix, set) in &selected_v6 {
-            super::route::fib_install_v6(&top, *prefix, set);
+            super::route::fib_install_v6(&mut top, *prefix, set);
         }
     }
 
@@ -9288,7 +9308,7 @@ impl Bgp {
                     vxlan_vtep: None,
                 };
 
-                let (_, selected, _gen) = self.shard.update(Some(rd), prefix, rib);
+                let (_, selected, local_id) = self.shard.update(Some(rd), prefix, rib);
                 let selected_len = selected.len();
 
                 // Local intra-router leak. The remote-VPNv4 ingress
@@ -9320,7 +9340,7 @@ impl Bgp {
                 }
 
                 // Fan out the new VPNv4 winner to PE peers via the
-                // existing `route_advertise_to_peers` helper. The
+                // `route_advertise_local_path` helper. The
                 // helper iterates Established peers matching
                 // (Afi=Ip, Safi=MplsVpn), runs split-horizon +
                 // outbound policy + RTC, and pushes to each peer's
@@ -9347,11 +9367,11 @@ impl Bgp {
                     vrf_transport_v6: None,
                     as_sets_withdraw: self.as_sets_withdraw,
                 };
-                super::route::route_advertise_to_peers(
+                super::route::route_advertise_local_path(
                     Some(rd),
                     prefix,
                     &selected,
-                    /* source peer */ 0,
+                    local_id,
                     &mut top,
                     &mut self.peers,
                 );
@@ -9512,7 +9532,9 @@ impl Bgp {
                     vxlan_vtep: None,
                 };
 
-                let (_, selected, _gen) = self.shard.update_v6vpn(rd, prefix, rib);
+                let mut addpath_rib = rib.clone();
+                let (_, selected, local_id) = self.shard.update_v6vpn(rd, prefix, rib);
+                addpath_rib.local_id = local_id;
                 let winners = selected.len();
 
                 // Local intra-router leak — the v6 analog of the VPNv4
@@ -9563,6 +9585,14 @@ impl Bgp {
                     rd,
                     prefix,
                     &selected,
+                    &mut top,
+                    &mut self.peers,
+                );
+                // The plain fan-out leaves the ADD-PATH neighbors out.
+                super::route::route_advertise_to_peers_vpnv6_addpath(
+                    rd,
+                    prefix,
+                    &addpath_rib,
                     &mut top,
                     &mut self.peers,
                 );
@@ -10568,6 +10598,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/addpath_local_routes.rs"]
+mod addpath_local_routes_tests;
 
 #[cfg(test)]
 #[path = "tests/addpath_nht_review.rs"]

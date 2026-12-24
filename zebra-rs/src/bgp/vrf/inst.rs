@@ -956,11 +956,18 @@ impl BgpVrf {
         // A context that is not bound to a VRF device is the one a task
         // is given while its kernel VRF does not exist.
         let no_vrf = !ctx.is_vrf_bound();
+        let local_rib = LocalRib {
+            vrf_nexthops: Some(super::nht::VrfNexthops::new(
+                format!("bgp:vrf:{name}"),
+                ctx.vrf_id(),
+            )),
+            ..Default::default()
+        };
         let vrf = Self {
             name,
             ctx,
             peers: PeerMap::new(),
-            local_rib: LocalRib::default(),
+            local_rib,
             shard: BgpShard::default(),
             // Default all-off; `spawn_bgp_vrf` seeds it from the
             // instance config and `BgpVrfMsg::Tracing` refreshes it.
@@ -2728,7 +2735,7 @@ impl BgpVrf {
     /// `typ: Originated` because there's no peer-side ident
     /// behind the import.
     ///
-    /// After best-path runs, the shared `route_advertise_to_peers`
+    /// After best-path runs, the shared `route_advertise_local_path`
     /// helper flows the winner out to every Established CE peer
     /// with (AFI=Ip, SAFI=Unicast). The BgpTop hands
     /// `vrf_export: None` so the export hook in
@@ -2846,7 +2853,7 @@ impl BgpVrf {
             vxlan_vtep,
         };
 
-        let (_, selected, _gen) = self.shard.update(None, prefix, rib);
+        let (_, selected, local_id) = self.shard.update(None, prefix, rib);
         let winners = selected.len();
 
         // Persist this candidate's resolved transport under its own id;
@@ -2882,11 +2889,11 @@ impl BgpVrf {
             vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
-        super::super::route::route_advertise_to_peers(
+        super::super::route::route_advertise_local_path(
             None,
             prefix,
             &selected,
-            /* source */ 0,
+            local_id,
             &mut top,
             &mut self.peers,
         );
@@ -2897,7 +2904,7 @@ impl BgpVrf {
         // route's plain entry when that wins, or a withdraw when
         // neither. The VRF-bound `ctx.rib` lands it in the VRF table;
         // a placeholder (no-kernel) context's parked client no-ops.
-        super::super::route::fib_install_v4(&top, prefix, &selected);
+        super::super::route::fib_install_v4(&mut top, prefix, &selected);
 
         // Inter-AS Option AB: relay this imported route back into the
         // global VPNv4 table (toward our PEs and the peer ASBR over the
@@ -2991,11 +2998,11 @@ impl BgpVrf {
             vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
-        super::super::route::route_advertise_to_peers(
+        super::super::route::route_withdraw_local_path(
             None,
             prefix,
             &selected,
-            /* source */ 0,
+            removed,
             &mut top,
             &mut self.peers,
         );
@@ -3004,7 +3011,7 @@ impl BgpVrf {
         // route was runner-up it now wins and gets installed; if there's
         // no winner left, `fib_install_v4` emits the withdraw. (The old
         // code unconditionally deleted, dropping a now-winning CE route.)
-        super::super::route::fib_install_v4(&top, prefix, &selected);
+        super::super::route::fib_install_v4(&mut top, prefix, &selected);
 
         // Inter-AS Option AB: mirror `handle_import_v4` — re-export the
         // replacement winner, or withdraw the global VPNv4 row when the
@@ -3159,7 +3166,7 @@ impl BgpVrf {
         );
 
         // Single VRF FIB install path (see `handle_import_v4`).
-        super::super::route::fib_install_v6(&top, prefix, &selected);
+        super::super::route::fib_install_v6(&mut top, prefix, &selected);
 
         // Inter-AS Option AB (VPNv6): re-export the imported route — see
         // `handle_import_v4`.
@@ -3245,7 +3252,7 @@ impl BgpVrf {
         );
 
         // Reconcile against the new best-path (see `handle_withdraw_import`).
-        super::super::route::fib_install_v6(&top, prefix, &selected);
+        super::super::route::fib_install_v6(&mut top, prefix, &selected);
 
         // Inter-AS Option AB (VPNv6): re-export the replacement winner or
         // withdraw the global row — see `handle_withdraw_import`.
@@ -3275,87 +3282,72 @@ impl BgpVrf {
         );
     }
 
-    /// Push `prefix`'s current best path out to this VRF's Established
-    /// CE peers. An empty `selected` is a withdraw (no path left).
+    /// What an advertisement of one of this VRF's own routes to its CE
+    /// peers needs, borrowed at once.
     ///
-    /// The `network` edit paths need this: at spawn the session-up sync
-    /// dumps the whole Loc-RIB, so a config-file `network` reaches the
-    /// CE for free — but a `network` added to (or removed from) an
-    /// already-established session is only seen if the edit advertises
-    /// it, exactly as the import and redistribute paths already do.
-    ///
-    /// The source ident is `ORIGINATED_PEER`: a self-originated row has
-    /// no source peer, and passing a real ident (e.g. 0) would make the
-    /// withdraw's split-horizon skip whichever CE holds it.
-    fn advertise_network_to_ce_v4(
+    /// The `network` and redistribute paths advertise: the session-up sync
+    /// dumps the whole Loc-RIB, so a route that is there by then reaches
+    /// the CE for free — but one added, changed or removed while the
+    /// session is Established is only seen if that path advertises it,
+    /// exactly as the import paths do.
+    fn ce_advertise_top(&mut self) -> (super::super::peer::BgpTop<'_>, &mut PeerMap) {
+        let top = super::super::peer::BgpTop {
+            router_id: &self.router_id,
+            srv6_ipv6_export: None,
+            local_rib: &mut self.local_rib,
+            shard: &mut self.shard,
+            tx: &self.tx,
+            rib_client: &self.ctx.rib,
+            attr_store: &mut self.attr_store,
+            update_groups: &mut self.update_groups,
+            interface_addrs: &self.interface_addrs,
+            // No re-export here: the VPN export is emitted separately
+            // by the caller via `vrf_export_best_v4` / `_v6`.
+            vrf_export: None,
+            color_policy: Some(&self.color_policy),
+            flex_algo_routes: None,
+            flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
+            vrf_import: None,
+            nexthop_cache: None,
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
+            as_sets_withdraw: true,
+        };
+        (top, &mut self.peers)
+    }
+
+    /// Bring the VRF's FIB in line after one of its own routes went.
+    /// `selected` is what is left: a CE's route or an imported one was
+    /// runner-up, was not installed as such, and forwards from now on.
+    /// With nothing left the BGP entry goes.
+    fn fib_reconcile_v4(
         &mut self,
         prefix: ipnet::Ipv4Net,
         selected: &[super::super::route::BgpRib],
     ) {
-        let mut top = super::super::peer::BgpTop {
-            router_id: &self.router_id,
-            srv6_ipv6_export: None,
-            local_rib: &mut self.local_rib,
-            shard: &mut self.shard,
-            tx: &self.tx,
-            rib_client: &self.ctx.rib,
-            attr_store: &mut self.attr_store,
-            update_groups: &mut self.update_groups,
-            interface_addrs: &self.interface_addrs,
-            // No re-export here: the VPNv4 export is emitted separately
-            // by the caller via `vrf_emit_export`.
-            vrf_export: None,
-            color_policy: Some(&self.color_policy),
-            flex_algo_routes: None,
-            flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
-            vrf_import: None,
-            nexthop_cache: None,
-            vrf_transport_v4: Some(&self.import_transport_v4),
-            vrf_transport_v6: Some(&self.import_transport_v6),
-            as_sets_withdraw: true,
-        };
-        super::super::route::route_advertise_to_peers(
-            None,
-            prefix,
-            selected,
-            ORIGINATED_PEER,
-            &mut top,
-            &mut self.peers,
-        );
+        let (mut top, _) = self.ce_advertise_top();
+        super::super::route::fib_install_v4(&mut top, prefix, selected);
     }
 
-    /// IPv6 counterpart of [`Self::advertise_network_to_ce_v4`].
-    fn advertise_network_to_ce_v6(
+    /// IPv6 twin of [`Self::fib_reconcile_v4`].
+    fn fib_reconcile_v6(
         &mut self,
         prefix: ipnet::Ipv6Net,
         selected: &[super::super::route::BgpRib],
     ) {
-        let mut top = super::super::peer::BgpTop {
-            router_id: &self.router_id,
-            srv6_ipv6_export: None,
-            local_rib: &mut self.local_rib,
-            shard: &mut self.shard,
-            tx: &self.tx,
-            rib_client: &self.ctx.rib,
-            attr_store: &mut self.attr_store,
-            update_groups: &mut self.update_groups,
-            interface_addrs: &self.interface_addrs,
-            vrf_export: None,
-            color_policy: Some(&self.color_policy),
-            flex_algo_routes: None,
-            flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
-            vrf_import: None,
-            nexthop_cache: None,
-            vrf_transport_v4: Some(&self.import_transport_v4),
-            vrf_transport_v6: Some(&self.import_transport_v6),
-            as_sets_withdraw: true,
-        };
-        super::super::route::route_advertise_to_peers_v6(
-            prefix,
-            selected,
-            &mut top,
-            &mut self.peers,
-        );
+        let (mut top, _) = self.ce_advertise_top();
+        super::super::route::fib_install_v6(&mut top, prefix, selected);
+    }
+
+    /// Push `prefix`'s current best path out to this VRF's Established
+    /// CE peers. An empty `selected` is a withdraw (no path left).
+    fn advertise_to_ce_v6(
+        &mut self,
+        prefix: ipnet::Ipv6Net,
+        selected: &[super::super::route::BgpRib],
+    ) {
+        let (mut top, peers) = self.ce_advertise_top();
+        super::super::route::route_advertise_to_peers_v6(prefix, selected, &mut top, peers);
     }
 
     /// Originate one `network <p>` self-route into this VRF's
@@ -3376,7 +3368,7 @@ impl BgpVrf {
         let interned = self.shard.intern(attr);
 
         let rib = self.self_originated_rib(ipnet::IpNet::V4(prefix), interned);
-        let (_, selected, _) = self.shard.update(None, prefix, rib);
+        let (_, selected, local_id) = self.shard.update(None, prefix, rib);
         // The new row is our own, so there is now something to export:
         // the winner, or our best own row if an import outranks it.
         let exporter = self.exporter();
@@ -3389,7 +3381,10 @@ impl BgpVrf {
         // Reach CE peers that are already Established (a runtime
         // `network` add); at spawn this is a no-op — no peer is up yet
         // and the session-up sync carries the row.
-        self.advertise_network_to_ce_v4(prefix, &selected);
+        let (mut top, peers) = self.ce_advertise_top();
+        super::super::route::route_advertise_local_path(
+            None, prefix, &selected, local_id, &mut top, peers,
+        );
     }
 
     /// Inverse of [`Self::originate_self_network_v4`]: drop the
@@ -3420,7 +3415,11 @@ impl BgpVrf {
         );
         // Same for the CE side: an empty `selected` withdraws the
         // prefix, a surviving candidate replaces it.
-        self.advertise_network_to_ce_v4(prefix, &selected);
+        self.fib_reconcile_v4(prefix, &selected);
+        let (mut top, peers) = self.ce_advertise_top();
+        super::super::route::route_withdraw_local_path(
+            None, prefix, &selected, removed, &mut top, peers,
+        );
     }
 
     /// IPv6 counterpart of [`Self::originate_self_network_v4`]. The
@@ -3445,7 +3444,7 @@ impl BgpVrf {
         );
         // See `originate_self_network_v4` — reach already-Established
         // CE peers on a runtime `network` add.
-        self.advertise_network_to_ce_v6(prefix, &selected);
+        self.advertise_to_ce_v6(prefix, &selected);
     }
 
     /// IPv6 counterpart of [`Self::withdraw_self_network_v4`].
@@ -3465,7 +3464,8 @@ impl BgpVrf {
             &selected,
             self.shard.v6.candidates(prefix),
         );
-        self.advertise_network_to_ce_v6(prefix, &selected);
+        self.fib_reconcile_v6(prefix, &selected);
+        self.advertise_to_ce_v6(prefix, &selected);
     }
 
     /// Tell the RIB to start redistributing `source` for `afi` into
@@ -3548,8 +3548,9 @@ impl BgpVrf {
     /// per-VRF redistribute subscriber; the link and address events of
     /// this VRF's interfaces are kept for `update-source <interface>`
     /// and for the BFD sessions' interfaces
-    /// ([`Self::source_interfaces`]). Router-id / EoR markers are
-    /// ignored.
+    /// ([`Self::source_interfaces`]), and a next hop that resolves in
+    /// another way has its routes installed again. Router-id / EoR
+    /// markers are ignored.
     fn process_rib_msg(&mut self, msg: crate::rib::api::RibRx) {
         use crate::rib::RouteBatch;
         use crate::rib::api::RibRx;
@@ -3582,12 +3583,41 @@ impl BgpVrf {
                     }
                 }
             },
+            RibRx::NexthopUpdate {
+                vrf_id,
+                nh,
+                resolution,
+            } => {
+                let nexthops = self.local_rib.vrf_nexthops.as_mut();
+                let prefixes = nexthops.map(|n| n.update(vrf_id, nh, resolution));
+                self.reinstall(&prefixes.unwrap_or_default());
+            }
             _ => {}
         }
     }
 
-    /// Originate one redistributed IPv4 route into this VRF's Loc-RIB
-    /// and export the winner to the global VPNv4 table. Mirrors
+    /// Install the best paths of `prefixes` again, for the RIB to attach
+    /// them to what their next hops resolve to now. Nothing is selected or
+    /// advertised anew.
+    fn reinstall(&mut self, prefixes: &[ipnet::IpNet]) {
+        let (mut top, _) = self.ce_advertise_top();
+        for prefix in prefixes {
+            match *prefix {
+                ipnet::IpNet::V4(p) => {
+                    let selected = top.shard.select_best_path(p);
+                    super::super::route::fib_install_v4(&mut top, p, &selected);
+                }
+                ipnet::IpNet::V6(p) => {
+                    let selected = top.shard.select_best_path_v6(p);
+                    super::super::route::fib_install_v6(&mut top, p, &selected);
+                }
+            }
+        }
+    }
+
+    /// Originate one redistributed IPv4 route into this VRF's Loc-RIB,
+    /// export the winner to the global VPNv4 table and advertise it to the
+    /// CE peers. Mirrors
     /// [`Self::originate_self_network_v4`] but keyed by a redistribute
     /// identity (so it coexists with a `network` row for the same
     /// prefix) and carries the source RIB cost as MED.
@@ -3606,13 +3636,17 @@ impl BgpVrf {
         let interned = self.shard.intern(attr);
 
         let rib = self.redist_originated_rib(ipnet::IpNet::V4(prefix), interned, rtype);
-        let (_, selected, _) = self.shard.update(None, prefix, rib);
+        let (_, selected, local_id) = self.shard.update(None, prefix, rib);
         let exporter = self.exporter();
         vrf_export_best_v4(
             &exporter,
             prefix,
             &selected,
             self.shard.v4.candidates(prefix),
+        );
+        let (mut top, peers) = self.ce_advertise_top();
+        super::super::route::route_advertise_local_path(
+            None, prefix, &selected, local_id, &mut top, peers,
         );
     }
 
@@ -3631,6 +3665,11 @@ impl BgpVrf {
             prefix,
             &selected,
             self.shard.v4.candidates(prefix),
+        );
+        self.fib_reconcile_v4(prefix, &selected);
+        let (mut top, peers) = self.ce_advertise_top();
+        super::super::route::route_withdraw_local_path(
+            None, prefix, &selected, removed, &mut top, peers,
         );
     }
 
@@ -3660,6 +3699,7 @@ impl BgpVrf {
             &selected,
             self.shard.v6.candidates(prefix),
         );
+        self.advertise_to_ce_v6(prefix, &selected);
     }
 
     /// IPv6 counterpart of [`Self::redist_withdraw_v4`].
@@ -3678,6 +3718,8 @@ impl BgpVrf {
             &selected,
             self.shard.v6.candidates(prefix),
         );
+        self.fib_reconcile_v6(prefix, &selected);
+        self.advertise_to_ce_v6(prefix, &selected);
     }
 
     /// A redistribute-originated [`BgpRib`]: the self-originated shape
@@ -4630,6 +4672,14 @@ pub fn serve_vrf(mut vrf: BgpVrf) -> Task<()> {
         vrf.event_loop().await;
     })
 }
+
+#[cfg(test)]
+#[path = "tests/addpath_local_routes.rs"]
+mod addpath_local_routes_tests;
+
+#[cfg(test)]
+#[path = "tests/redistribute_to_ce.rs"]
+mod redistribute_to_ce_tests;
 
 #[cfg(test)]
 #[path = "tests/rpki.rs"]

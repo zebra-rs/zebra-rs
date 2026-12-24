@@ -9,8 +9,8 @@
 //! `BgpRib.igp_metric`.
 //!
 //! Scope: the global `Bgp` instance (it owns the `rib_rx` stream);
-//! per-VRF tasks pass `None` and don't gate (their CE next-hops resolve
-//! directly in the VRF). Cache cleanup on route withdrawal (untrack) is
+//! per-VRF tasks pass `None` and don't gate, they only follow the
+//! next-hops of what they install ([`super::vrf::nht`]). Cache cleanup on route withdrawal (untrack) is
 //! a follow-up — registrations persist for the life of the process,
 //! bounded by the number of distinct next-hops seen.
 
@@ -66,6 +66,12 @@ pub enum NhtDep {
     /// importing VRFs with the freshly-resolved endpoint transport. Keyed by
     /// the ST1's `(rd, MupPrefix)`.
     MupEndpoint(RouteDistinguisher, bgp_packet::MupPrefix),
+    /// The FIB entry of a unicast prefix whose next hop the family's
+    /// `table-map` set ([`NexthopCache::track_mapped`]). Only the install
+    /// uses that next hop, so a change of it re-runs the install; the
+    /// Loc-RIB path keeps its own next hop, tracked by [`Self::V4`] /
+    /// [`Self::V6`], and selection does not read this one.
+    TableMap(IpNet),
 }
 
 /// What best-path reads off a tracked next-hop: whether it resolves, and
@@ -153,8 +159,8 @@ pub fn resolves_through_itself(dep: &NhtDep, nh: IpAddr, covering: Option<&NhtCo
 }
 
 /// The unicast deps of `deps` whose prefix holds `nh`: the only ones
-/// [`resolves_through_itself`] can be true for. One lookup per prefix
-/// length, whatever the size of `deps`.
+/// [`resolves_through_itself`] can be true for, or that [`own_igp`] has an
+/// egress for. Two lookups per prefix length, whatever the size of `deps`.
 fn deps_holding(deps: &BTreeSet<NhtDep>, nh: IpAddr) -> impl Iterator<Item = NhtDep> + '_ {
     let bits = match nh {
         IpAddr::V4(_) => 32u8,
@@ -162,9 +168,16 @@ fn deps_holding(deps: &BTreeSet<NhtDep>, nh: IpAddr) -> impl Iterator<Item = Nht
     };
     (0..=bits)
         .filter_map(move |len| match nh {
-            IpAddr::V4(a) => Ipv4Net::new(a, len).ok().map(|p| NhtDep::V4(p.trunc())),
-            IpAddr::V6(a) => Ipv6Net::new(a, len).ok().map(|p| NhtDep::V6(p.trunc())),
+            IpAddr::V4(a) => Ipv4Net::new(a, len).ok().map(|p| {
+                let p = p.trunc();
+                [NhtDep::V4(p), NhtDep::TableMap(p.into())]
+            }),
+            IpAddr::V6(a) => Ipv6Net::new(a, len).ok().map(|p| {
+                let p = p.trunc();
+                [NhtDep::V6(p), NhtDep::TableMap(p.into())]
+            }),
         })
+        .flatten()
         .filter(move |dep| deps.contains(dep))
 }
 
@@ -174,6 +187,7 @@ fn own_igp(dep: &NhtDep, covering: Option<&NhtCovering>) -> Option<(IpAddr, u32)
     let prefix = match dep {
         NhtDep::V4(p) => IpNet::V4(*p),
         NhtDep::V6(p) => IpNet::V6(*p),
+        NhtDep::TableMap(p) => *p,
         _ => return None,
     };
     covering?.igp_for(prefix)
@@ -217,6 +231,9 @@ pub struct NexthopCache {
     /// hop brings no RIB answer to re-evaluate them, so the event loop
     /// does it ([`Self::take_restated`]).
     restated: Vec<(IpAddr, NhtDep)>,
+    /// The next hop a `table-map` set for the FIB entry of a prefix, where
+    /// it is not the one the path came with ([`Self::track_mapped`]).
+    mapped: BTreeMap<IpNet, IpAddr>,
     /// `no-fib-install`: `RibClient::send` drops BGP's forwarding
     /// installs, so no path can take its next hop's resolution away; the
     /// self-resolution gate is off, the reachability check still applies.
@@ -479,6 +496,31 @@ impl NexthopCache {
         false
     }
 
+    /// Follow the next hop a `table-map` sets for the FIB entry of
+    /// `prefix`: `nh` from now on, or none (the map leaves the path its own
+    /// next hop, denies it, or is gone, or there is no path). Runs with
+    /// every install, so what is tracked is what the FIB was last given.
+    /// Returns the next hop to register with the RIB and the one to
+    /// unregister.
+    pub fn track_mapped(
+        &mut self,
+        prefix: IpNet,
+        nh: Option<IpAddr>,
+    ) -> (Option<IpAddr>, Option<IpAddr>) {
+        let old = self.mapped.get(&prefix).copied();
+        if old == nh {
+            return (None, None);
+        }
+        match nh {
+            Some(nh) => self.mapped.insert(prefix, nh),
+            None => self.mapped.remove(&prefix),
+        };
+        let dep = NhtDep::TableMap(prefix);
+        let unregister = old.filter(|old| self.untrack(0, *old, &dep));
+        let register = nh.filter(|nh| self.track(0, *nh, dep.clone()).0);
+        (register, unregister)
+    }
+
     /// The resolved transport egress(es) for `nh` in table `vrf_id` — what
     /// the VPN dataplane install pushes the service label over. Empty slice
     /// when the entry isn't tracked or hasn't resolved yet.
@@ -681,6 +723,7 @@ mod tests {
             }],
             covering: None,
             shortest: None,
+            vxlan: false,
         }
     }
 
@@ -769,6 +812,7 @@ mod tests {
             nexthops: vec![],
             covering: None,
             shortest: None,
+            vxlan: false,
         };
         assert_eq!(
             c.update(0, nh, &gone),

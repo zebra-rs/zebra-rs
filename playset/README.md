@@ -77,6 +77,23 @@ nothing changed; in a git checkout that shows up as a modified file. To put
 a lab back the way it shipped, restore its YAML — `git checkout --
 <playset>/` in a checkout, or reinstall the package.
 
+### Checking a config before bring-up
+
+`zebra-rs --check-config` checks a node's YAML the way a commit would,
+without starting anything: unknown keys (with their line), values the
+schema refuses, and the rules a commit checks across leaves. It exits 0
+when the file is valid and 1 when it is not:
+
+``` shell
+$ zebra-rs --check-config isis-srmpls/s.yaml && echo valid
+valid
+```
+
+Add `--check-format json` for a machine-readable report. `zebra-rs
+--dump-schema` prints the tree these files are checked against as JSON:
+the base for tools that generate configs, such as typed structs in another
+language.
+
 > **One at a time**: the TI-LFA playsets share the same topology and
 > namespace names (`s`, `n1`..`n3`, `r1`..`r3`, `d`, `e1`, `e2`), so bring
 > up only one of them at once — `up.sh` tears down leftovers of the same

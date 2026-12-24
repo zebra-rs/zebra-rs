@@ -695,9 +695,9 @@ pub(super) fn resolve_vrf_peer_config(
 /// [`materialize_peers`] so the spawn-time materialize and the runtime
 /// `AddPeer` handler share ONE insert. `config` / `knobs` are already
 /// resolved by [`resolve_vrf_peer_config`]; this builds the `Peer`, derives
-/// its peer-type from the AS comparison, adopts the config, applies the
-/// session knobs, inserts under a stable ident, binds + registers the
-/// staged policy watches, then arms the idle-hold timer.
+/// its peer-type from the AS comparison, adopts the config, inserts under a
+/// stable ident, applies the session knobs, binds + registers the staged
+/// policy watches, then arms the idle-hold timer.
 pub(super) fn insert_started_peer(
     vrf: &mut BgpVrf,
     addr: &std::net::IpAddr,
@@ -742,17 +742,19 @@ pub(super) fn insert_started_peer(
     } else {
         PeerType::EBGP
     };
-    // Adopt the resolved config before applying knobs / `start()` so the
+    // Adopt the resolved config before the knobs and `start()` so the
     // first idle-hold timer a peer arms already honours a configured
     // `idle-hold-time`; arming from the default and fixing up afterwards
     // would leave the first dial on the wrong cadence.
     peer.config = config;
-    // Apply the resolved session knobs. The bounce is meaningless for a
-    // peer that has not started, so it is discarded here (the reconfigure
-    // handler keeps it).
-    let _ = super::super::neighbor_group::apply_resolved_session_knobs(&mut peer, knobs);
-
     vrf.peers.insert_with_key(PeerKey::Addr(*addr), peer);
+
+    // Apply the resolved session knobs, after the insert: some of them
+    // start the peer, and the timer that arms carries `peer.ident`. The
+    // bounce is meaningless for a peer that has not started, so it is
+    // discarded here (the reconfigure handler keeps it).
+    let peer = vrf.peers.get_mut(addr).expect("peer was just inserted");
+    let _ = super::super::neighbor_group::apply_resolved_session_knobs(peer, knobs);
 
     // Bind the staged policy / prefix-set names and register a watch
     // for each, so the actor resolves them and keeps them current.
@@ -1330,6 +1332,96 @@ mod tests {
             !b.config.transport.ttl_security,
             "ttl-security must be refused when ebgp-multihop is set (mutual exclusion)"
         );
+    }
+
+    /// Every neighbor of a VRF dials, whichever knobs it comes with. Some
+    /// knobs start the peer they are applied to, and the timer that arms
+    /// carries the ident of the peer: before the insert that is 0, the
+    /// first neighbor's, and the others never left Idle.
+    #[tokio::test(start_paused = true)]
+    async fn every_neighbor_starts_whatever_its_knobs() {
+        use super::super::super::neighbor_group::InheritableKnobs;
+        use super::super::super::vrf_config::{BgpVrfConfig, BgpVrfNeighborConfig};
+        use super::super::inst::BgpVrf;
+        use crate::bgp::inst::Message;
+        use crate::bgp::peer::{Event, State};
+        use crate::context::ProtoContext;
+
+        let knobs = |set: fn(&mut InheritableKnobs)| {
+            let mut knobs = InheritableKnobs::default();
+            set(&mut knobs);
+            knobs
+        };
+        for (what, knobs, passive) in [
+            ("none", knobs(|_| {}), false),
+            ("ebgp-multihop", knobs(|k| k.ebgp_multihop = Some(5)), false),
+            (
+                "ttl-security",
+                knobs(|k| k.ttl_security = Some(true)),
+                false,
+            ),
+            ("port", knobs(|k| k.port = Some(1179)), false),
+            (
+                "disable-connected-check",
+                knobs(|k| k.disable_connected_check = Some(true)),
+                false,
+            ),
+            (
+                "ip-transparent",
+                knobs(|k| k.ip_transparent = Some(true)),
+                false,
+            ),
+            (
+                "ebgp-multihop, passive",
+                knobs(|k| {
+                    k.ebgp_multihop = Some(5);
+                    k.passive = Some(true);
+                }),
+                true,
+            ),
+        ] {
+            let (global_tx, _global_rx) = unbounded_channel::<BgpGlobalMsg>();
+            let (_rib_tx, rib_rx) = unbounded_channel();
+            let (mut vrf, _inbox) = BgpVrf::new(
+                "v1".to_string(),
+                ProtoContext::for_vrf_no_rib(7, "v1".to_string()),
+                Ipv4Addr::UNSPECIFIED,
+                65000,
+                /* label */ 16,
+                global_tx,
+                rib_rx,
+            );
+            let mut cfg = BgpVrfConfig::default();
+            for addr in ["192.0.2.1", "192.0.2.2", "2001:db8::3"] {
+                let mut n = BgpVrfNeighborConfig {
+                    remote_as: Some(65001),
+                    ..Default::default()
+                };
+                n.config.knobs_explicit = knobs.clone();
+                cfg.neighbors.insert(addr.parse().unwrap(), n);
+            }
+            materialize_peers(&mut vrf, &cfg, &BTreeMap::new());
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+
+            let mut started: Vec<usize> = std::iter::from_fn(|| vrf.rx.try_recv().ok())
+                .filter_map(|msg| match msg {
+                    Message::Event(ident, Event::Start) => Some(ident),
+                    _ => None,
+                })
+                .collect();
+            started.sort();
+            let idents = vrf.peers.idents();
+            assert_eq!(idents.len(), 3);
+            if passive {
+                assert!(started.is_empty(), "{what}: {started:?}");
+                for ident in idents {
+                    let peer = vrf.peers.get_by_idx(ident).unwrap();
+                    assert!(matches!(peer.state, State::Active), "{what}");
+                }
+            } else {
+                assert_eq!(started, idents, "{what}");
+            }
+        }
     }
 
     /// The TCP-MD5 `password` must resolve (explicit over group) onto

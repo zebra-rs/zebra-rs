@@ -1,0 +1,47 @@
+# z1 redistributes the kernel and static routes of vrf-blue. ce1 is sent path
+# identifiers (ADD-PATH), ce2 is not.
+vrf:
+- name: vrf-blue
+interface:
+- {if-name: ce1, vrf: vrf-blue, ipv4: {address: 10.1.1.1/24}, ipv6: {address: "2001:db8:1::1/64"}}
+- {if-name: ce2, vrf: vrf-blue, ipv4: {address: 10.1.2.1/24}, ipv6: {address: "2001:db8:2::1/64"}}
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.0.1
+    vrf:
+    - name: vrf-blue
+      rd: 65001:1
+      afi-safi:
+        ipv4:
+          redistribute:
+            kernel: {}
+            static: {}
+        ipv6:
+          redistribute:
+            kernel: {}
+            static: {}
+      neighbor:
+      - remote-address: 10.1.1.2
+        remote-as: 65101
+        timers:
+          advertisement-interval: 1
+        afi-safi:
+        - {name: ipv4, enabled: true, add-path: send}
+        - {name: ipv6, enabled: true, add-path: send}
+      - remote-address: 10.1.2.2
+        remote-as: 65102
+        timers:
+          advertisement-interval: 1
+        afi-safi:
+        - {name: ipv4, enabled: true}
+        - {name: ipv6, enabled: true}
+  static:
+    vrf:
+    - name: vrf-blue
+      ipv4:
+        route:
+        - prefix: 10.73.3.0/24
+          nexthop:
+          - address: 10.1.1.2

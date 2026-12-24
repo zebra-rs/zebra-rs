@@ -1,0 +1,55 @@
+# b: the first hop of the repair. Its own link to d is expensive, so its
+# shortest path to d, and to what d announces, is back through s: a packet
+# that s sends here without the label of the repair returns to s.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.3/32
+- if-name: to-s
+  ipv4:
+    address: 10.0.13.2/30
+- if-name: to-d
+  ipv4:
+    address: 10.0.34.1/30
+router:
+  isis:
+    net: 49.0000.0000.0000.0003.00
+    hostname: b
+    is-type: level-2-only
+    segment-routing: mpls
+    fast-reroute: ti-lfa
+    te-router-id: 10.0.0.3
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 300
+    - if-name: to-s
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 10
+    - if-name: to-d
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 1000
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.0.3
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.0.0.4
+      remote-as: 65004
+      ebgp-multihop: 5
+      update-source: 10.0.0.3
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
