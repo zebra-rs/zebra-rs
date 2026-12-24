@@ -1,0 +1,35 @@
+# pe — VRF cust with a CE on each of two links. Everything comes in one
+# commit, so both neighbors are there with their knobs when the BGP task of
+# the VRF starts.
+vrf:
+- name: cust
+interface:
+- if-name: to-ce1
+  vrf: cust
+  ipv4:
+    address: 10.1.1.1/30
+- if-name: to-ce2
+  vrf: cust
+  ipv4:
+    address: 10.1.2.1/30
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.1.1.1
+    vrf:
+    - name: cust
+      rd: 65001:1
+      neighbor:
+      - remote-address: 10.1.1.2
+        remote-as: 65011
+        ebgp-multihop: 5
+        afi-safi:
+        - name: ipv4
+          enabled: true
+      - remote-address: 10.1.2.2
+        remote-as: 65012
+        ebgp-multihop: 5
+        afi-safi:
+        - name: ipv4
+          enabled: true
