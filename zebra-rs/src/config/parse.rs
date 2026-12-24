@@ -844,7 +844,7 @@ pub fn parse(
         .matched_entry
         .extension
         .get("ext:sort")
-        .map_or_else(|| 0, |v| v.parse::<i32>().unwrap_or(0));
+        .map_or(0, |v| v.parse::<i32>().unwrap_or(0));
     // `ext:non-empty` on a list node: forbids key-only entries. Carried
     // on every CommandPath for the list so `config_set_dir` can stamp it
     // onto the list's Config node, where `validate` enforces it.
