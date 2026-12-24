@@ -98,8 +98,6 @@ These are behaviour changes of the speaker; each needs a go-ahead.
 - **A replaced `router-id` is delete-then-set inside the commit**, so the
   RIB-derived id is live for a moment; BMP waits for the commit, other
   users of the router-id see it. *Read.*
-- **ADD-PATH sender does not send a changed `network`.** *Seen*
-  (2026-12-07); repro in the auto-memory note of that name.
 - **An EVPN route the router turns down leaves the Adj-RIB-In.** Inbound
   policy denies it (an unbound-but-named policy counts:
   `route_apply_policy_in_evpn` returns `None`), or its next hop is one of

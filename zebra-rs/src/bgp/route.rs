@@ -6713,6 +6713,62 @@ pub(super) fn route_advertise_to_peers(
     );
 }
 
+/// Advertise the IPv4-unicast or VPNv4 path `local_id` of `prefix`, which
+/// this router put into the Loc-RIB itself: a `network` or redistributed
+/// route, a VRF's export, a VRF's import. `selected` is the selection that
+/// came out of it, for the plain neighbors; the ADD-PATH neighbors are sent
+/// the path, best or not.
+///
+/// It goes through [`apply_ipv4_advertise_job`], as a received path does.
+/// [`route_advertise_to_peers`] alone does not reach an ADD-PATH neighbor.
+pub(super) fn route_advertise_local_path(
+    rd: Option<RouteDistinguisher>,
+    prefix: Ipv4Net,
+    selected: &[BgpRib],
+    local_id: u32,
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+) {
+    let table = match rd {
+        Some(rd) => bgp.shard.v4vpn.get(&rd),
+        None => Some(&bgp.shard.v4),
+    };
+    let added = table
+        .and_then(|t| t.candidates(prefix).iter().find(|r| r.local_id == local_id))
+        .cloned();
+    let job = Ipv4AdvertiseJob {
+        rd,
+        prefix,
+        selected: selected.to_vec(),
+        added,
+        replaced: Vec::new(),
+        nexthop_flipped: Vec::new(),
+    };
+    apply_ipv4_advertise_job(job, ORIGINATED_PEER, BTreeMap::new(), bgp, peers);
+}
+
+/// The removal of paths [`route_advertise_local_path`] advertised: the plain
+/// neighbors get what is `selected` now, or a withdrawal when nothing is, and
+/// the ADD-PATH neighbors a withdrawal of each path in `removed`.
+pub(super) fn route_withdraw_local_path(
+    rd: Option<RouteDistinguisher>,
+    prefix: Ipv4Net,
+    selected: &[BgpRib],
+    removed: Vec<BgpRib>,
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+) {
+    let job = Ipv4AdvertiseJob {
+        rd,
+        prefix,
+        selected: selected.to_vec(),
+        added: None,
+        replaced: removed,
+        nexthop_flipped: Vec::new(),
+    };
+    apply_ipv4_advertise_job(job, ORIGINATED_PEER, BTreeMap::new(), bgp, peers);
+}
+
 /// Advertise a released (formerly FIB-pending) v4 prefix: the full
 /// selected set through the normal fan, plus every candidate to the
 /// ADD-PATH peers. Releasing less than was held (the winner alone, or the
@@ -21994,8 +22050,7 @@ impl Bgp {
         // The origin of a route without an AS_PATH is this router's own
         // AS (RFC 8481 section 4).
         rib.rpki.origin = self.shard.rpki.state(IpNet::V4(prefix), &attr);
-        let (_replaced, selected, next_id) = self.shard.update(None, prefix, rib.clone());
-        rib.local_id = next_id;
+        let (_replaced, selected, local_id) = self.shard.update(None, prefix, rib);
 
         let mut bgp_ref = BgpTop {
             router_id: &self.router_id,
@@ -22027,11 +22082,11 @@ impl Bgp {
         fib_install_v4(&bgp_ref, prefix, &selected);
 
         if !selected.is_empty() {
-            route_advertise_to_peers(
+            route_advertise_local_path(
                 None,
                 prefix,
                 &selected,
-                ident,
+                local_id,
                 &mut bgp_ref,
                 &mut self.peers,
             );
@@ -22091,11 +22146,11 @@ impl Bgp {
         // matches Loc-RIB.
         fib_install_v4(&bgp_ref, prefix, &selected);
 
-        route_advertise_to_peers(
+        route_withdraw_local_path(
             None,
             prefix,
             &selected,
-            ident,
+            removed,
             &mut bgp_ref,
             &mut self.peers,
         );
@@ -22464,8 +22519,7 @@ impl Bgp {
             false,
         );
         rib.rpki.origin = self.shard.rpki.state(IpNet::V4(prefix), &attr);
-        let (_replaced, selected, next_id) = self.shard.update(None, prefix, rib.clone());
-        rib.local_id = next_id;
+        let (_replaced, selected, local_id) = self.shard.update(None, prefix, rib);
 
         let mut bgp_ref = BgpTop {
             router_id: &self.router_id,
@@ -22495,11 +22549,11 @@ impl Bgp {
         fib_install_v4(&bgp_ref, prefix, &selected);
 
         if !selected.is_empty() {
-            route_advertise_to_peers(
+            route_advertise_local_path(
                 None,
                 prefix,
                 &selected,
-                ident,
+                local_id,
                 &mut bgp_ref,
                 &mut self.peers,
             );
@@ -22615,11 +22669,11 @@ impl Bgp {
         // reconcile the FIB.
         fib_install_v4(&bgp_ref, prefix, &selected);
 
-        route_advertise_to_peers(
+        route_withdraw_local_path(
             None,
             prefix,
             &selected,
-            ident,
+            removed,
             &mut bgp_ref,
             &mut self.peers,
         );
