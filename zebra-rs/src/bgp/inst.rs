@@ -1431,7 +1431,7 @@ pub struct Bgp {
     /// one outside respawns them at once (review finding #21). A task
     /// spawned mid-transaction misses its `CommitStart`, which is harmless:
     /// no VRF task runs before the first `CommitEnd`.
-    commit_open: bool,
+    pub(super) commit_open: bool,
     /// Candidate snapshot captured at `CommitStart`. At `CommitEnd`, an
     /// existing VRF whose spawn-time structure differs is safely despawned
     /// and spawned again.
@@ -8645,6 +8645,7 @@ impl Bgp {
         self.evpn_dad_drain();
         self.label_chunk_upkeep();
         self.etree_role_drain();
+        self.evpn_ad_es_drain();
         self.bmp_upkeep();
     }
 

@@ -3591,3 +3591,448 @@ async fn a_vpws_service_ignores_the_tag_of_another_type_1() {
         evpn_config(&mut bgp, leaf, &["e1", "2"], Set);
     }
 }
+
+/// Per-ES A-D routes of `ESI`: the number in the RD, and the EVI RTs.
+type PerEsAd = BTreeMap<u16, BTreeSet<ExtCommunityValue>>;
+
+fn evi_route_targets(attr: &BgpAttr) -> BTreeSet<ExtCommunityValue> {
+    let ecom = attr.ecom.as_ref().unwrap();
+    assert!(ecom.0.contains(&ExtCommunityValue::es_import_rt(&ESI)));
+    assert!(ecom.0.iter().any(|v| v.as_esi_label().is_some()));
+    ecom.0
+        .iter()
+        .filter(|v| v.high_type == 0x00 && v.low_type == 0x02)
+        .cloned()
+        .collect()
+}
+
+/// The per-ES A-D routes we originate for `ESI`, whatever their RD.
+fn per_es_ad(bgp: &Bgp) -> PerEsAd {
+    let prefix = EvpnPrefix::EthernetAd {
+        esi: ESI,
+        eth_tag: MAX_ET,
+    };
+    let routes = bgp.local_rib.evpn.iter().filter_map(|(rd, table)| {
+        let row = table.selected.get(&prefix)?;
+        assert_eq!(rd.val[..4], bgp.router_id.octets());
+        let index = u16::from_be_bytes([rd.val[4], rd.val[5]]);
+        Some((index, evi_route_targets(&row.attr)))
+    });
+    routes.collect()
+}
+
+/// The routes numbered from 0 that carry the RTs of `evis`, one set each.
+fn routes_with<const N: usize>(bgp: &Bgp, evis: [(u16, Vec<u32>); N]) -> PerEsAd {
+    evis.into_iter()
+        .map(|(index, evis)| {
+            let rts = evis.into_iter().map(|evi| evpn_route_target(bgp.asn, evi));
+            (index, rts.collect())
+        })
+        .collect()
+}
+
+/// What a peer has of our per-ES A-D routes, from the UPDATEs it was sent.
+struct PeerView {
+    ident: usize,
+    rx: mpsc::UnboundedReceiver<bytes::BytesMut>,
+    routes: PerEsAd,
+}
+
+impl PeerView {
+    fn new(bgp: &mut Bgp) -> Self {
+        let (ident, rx) = peer(bgp, "10.0.0.11", true);
+        PeerView {
+            ident,
+            rx,
+            routes: PerEsAd::new(),
+        }
+    }
+
+    /// Take in what was sent, and how many of our routes that updated or
+    /// withdrew. An update waits for the advertisement interval; `flush`
+    /// ends it.
+    fn read(&mut self, bgp: &mut Bgp, flush: bool) -> usize {
+        if flush {
+            bgp.peers.get_mut_by_idx(self.ident).unwrap().flush_evpn();
+        }
+        let ours = |route: &EvpnRoute| match route {
+            EvpnRoute::EthernetAd(ad) if ad.esi == ESI && ad.ether_tag == MAX_ET => {
+                Some(u16::from_be_bytes([ad.rd.val[4], ad.rd.val[5]]))
+            }
+            _ => None,
+        };
+        let mut changes = 0;
+        while let Ok(bytes) = self.rx.try_recv() {
+            let (_, packet) =
+                bgp_packet::BgpPacket::parse_packet(&bytes, true, Some(Default::default()))
+                    .expect("a well-formed UPDATE");
+            let bgp_packet::BgpPacket::Update(update) = packet else {
+                continue;
+            };
+            if let Some(MpUnreachAttr::Evpn(withdrawn)) = &update.mp_withdraw {
+                for index in withdrawn.iter().filter_map(ours) {
+                    self.routes.remove(&index).expect("a route it was sent");
+                    changes += 1;
+                }
+            }
+            if let Some(MpReachAttr::Evpn { updates, .. }) = &update.mp_update {
+                for index in updates.iter().filter_map(ours) {
+                    let rts = evi_route_targets(update.bgp_attr.as_ref().unwrap());
+                    self.routes.insert(index, rts);
+                    changes += 1;
+                }
+            }
+        }
+        changes
+    }
+}
+
+/// A PE with segment `es1` on port `ce1` (ifindex 7), which is up and in
+/// bridge `br5`.
+fn bgp_with_segment() -> Bgp {
+    let (mut bgp, _rib) = bgp_with_rib();
+    bgp.asn = 65000;
+    bgp.advertise_all_vni = true;
+    bgp.ethernet_segments.insert(
+        "es1".to_string(),
+        super::super::ethernet_segment::EthernetSegment {
+            esi: Some(ESI),
+            interface: Some("ce1".to_string()),
+            ..Default::default()
+        },
+    );
+    bgp.process_rib_msg(RibRx::LinkAdd(rib_link(5, "br5", None)));
+    use netlink_packet_route::link::LinkFlags;
+    let mut link = rib_link(7, "ce1", None);
+    link.flags = LinkFlags::Up | LinkFlags::LowerUp;
+    bgp.process_rib_msg(RibRx::LinkAdd(link));
+    bgp
+}
+
+/// Put the port in `vnis`, and out of every other.
+fn port_evis(bgp: &mut Bgp, vnis: impl IntoIterator<Item = u32>) {
+    bgp.process_rib_msg(RibRx::L2PortEvis {
+        ifindex: 7,
+        vnis: vnis.into_iter().collect(),
+    });
+    bgp.event_upkeep();
+}
+
+/// RFC 7432 §8.2.1.1: the per-ES A-D carries the route target of every EVI
+/// on the segment, whichever of the two came first, and follows the port
+/// into and out of EVIs. An unchanged set is not sent again.
+#[tokio::test]
+async fn per_es_ad_carries_the_route_targets_of_the_segment_evis() {
+    let mut bgp = bgp_with_segment();
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    assert_eq!(
+        per_es_ad(&bgp),
+        routes_with(&bgp, [(0, vec![])]),
+        "no EVI yet"
+    );
+    port_evis(&mut bgp, [100, 200]);
+    let both = routes_with(&bgp, [(0, vec![100, 200])]);
+    assert_eq!(per_es_ad(&bgp), both);
+
+    bgp.evpn_withdraw_es_routes(ESI, IpAddr::V4(RID));
+    assert!(per_es_ad(&bgp).is_empty());
+    bgp.local_rib.ad_es_dirty = true;
+    bgp.event_upkeep();
+    assert!(per_es_ad(&bgp).is_empty(), "a withheld route stays so");
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    assert_eq!(per_es_ad(&bgp), both);
+
+    port_evis(&mut bgp, [100]);
+    let one = routes_with(&bgp, [(0, vec![100])]);
+    assert_eq!(per_es_ad(&bgp), one);
+
+    let mut view = PeerView::new(&mut bgp);
+    port_evis(&mut bgp, [100]);
+    assert_eq!(view.read(&mut bgp, true), 0, "nothing changed");
+
+    bgp.ethernet_segments.get_mut("es1").unwrap().interface = None;
+    bgp.evpn_resync_ad_evi();
+    bgp.event_upkeep();
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![])]), "no port");
+}
+
+/// More route targets than one 4096-byte UPDATE holds go in several routes,
+/// each under an RD of its own. All of them reach the peer, leave it with the
+/// port, and return with it.
+#[tokio::test]
+async fn per_es_ad_route_targets_split_over_several_routes() {
+    let mut bgp = bgp_with_segment();
+    let mut view = PeerView::new(&mut bgp);
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    port_evis(&mut bgp, 1..=600);
+    let split = routes_with(
+        &bgp,
+        [
+            (0, (1..=256).collect()),
+            (1, (257..=512).collect()),
+            (2, (513..=600).collect()),
+        ],
+    );
+    assert_eq!(per_es_ad(&bgp), split);
+    view.read(&mut bgp, true);
+    assert_eq!(view.routes, split, "a route too long for an UPDATE is lost");
+
+    bgp.process_rib_msg(RibRx::LinkDown(7));
+    bgp.event_upkeep();
+    assert!(per_es_ad(&bgp).is_empty());
+    view.read(&mut bgp, false);
+    assert!(view.routes.is_empty(), "the mass withdraw is at once");
+
+    bgp.process_rib_msg(RibRx::LinkUp(7));
+    bgp.event_upkeep();
+    assert_eq!(per_es_ad(&bgp), split);
+    view.read(&mut bgp, true);
+    assert_eq!(view.routes, split);
+}
+
+/// None of several per-ES A-D routes is left behind: not when the segment's
+/// EVIs drop to a few, not under the old router-id, and not when the segment
+/// is deleted.
+#[tokio::test]
+async fn no_split_per_es_ad_is_left_behind() {
+    let mut bgp = bgp_with_segment();
+    let mut view = PeerView::new(&mut bgp);
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    for left in [vec![1], vec![]] {
+        port_evis(&mut bgp, 1..=600);
+        view.read(&mut bgp, true);
+        assert_eq!(view.routes.len(), 3);
+        port_evis(&mut bgp, left.clone());
+        view.read(&mut bgp, true);
+        assert_eq!(view.routes, routes_with(&bgp, [(0, left)]));
+    }
+
+    port_evis(&mut bgp, 1..=600);
+    let split = per_es_ad(&bgp);
+    assert_eq!(split.len(), 3);
+    bgp.set_router_id(Ipv4Addr::new(192, 0, 2, 9));
+    bgp.event_upkeep();
+    // `per_es_ad` checks that every route is under the new router-id.
+    assert_eq!(per_es_ad(&bgp), split);
+
+    let mut view = PeerView::new(&mut bgp);
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    view.read(&mut bgp, true);
+    assert_eq!(view.routes, split);
+    use crate::config::ConfigOp;
+    evpn_config(&mut bgp, "ethernet-segment", &["es1"], ConfigOp::Delete);
+    assert!(per_es_ad(&bgp).is_empty());
+    assert_eq!(view.read(&mut bgp, false), 3, "all withdrawn at once");
+    view.read(&mut bgp, true);
+    assert!(view.routes.is_empty());
+}
+
+/// EVIs that come and go leave the others' route targets on the routes they
+/// were on. A withdrawal is sent at once and an update is not, so a route
+/// target that moved to another route would be on none in between.
+#[tokio::test]
+async fn an_evi_change_moves_no_other_route_target_to_another_per_es_ad() {
+    let mut bgp = bgp_with_segment();
+    let mut view = PeerView::new(&mut bgp);
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    port_evis(&mut bgp, 1..=600);
+    view.read(&mut bgp, true);
+
+    // One EVI fewer than route 0 holds: only route 0 is sent again.
+    port_evis(&mut bgp, 2..=600);
+    assert_eq!(view.read(&mut bgp, false), 0, "no withdrawal");
+    assert_eq!(view.read(&mut bgp, true), 1);
+    assert_eq!(view.routes, per_es_ad(&bgp));
+
+    // Route 1 has no EVI left: it alone goes, and the numbers have a gap.
+    port_evis(&mut bgp, (2..=256).chain(513..=600));
+    assert_eq!(view.read(&mut bgp, false), 1, "one withdrawal");
+    assert_eq!(view.read(&mut bgp, true), 0);
+    let gap = routes_with(&bgp, [(0, (2..=256).collect()), (2, (513..=600).collect())]);
+    assert_eq!(view.routes, gap);
+
+    // New EVIs take the room there is, and then the number that is free.
+    port_evis(&mut bgp, (2..=256).chain(513..=600).chain([700, 701]));
+    view.read(&mut bgp, true);
+    let refilled = routes_with(
+        &bgp,
+        [
+            (0, (2..=256).chain([700]).collect()),
+            (1, vec![701]),
+            (2, (513..=600).collect()),
+        ],
+    );
+    assert_eq!(view.routes, refilled);
+
+    // Route 0 goes too when its EVIs do: no route is without an RT while the
+    // segment is in an EVI. The others still follow.
+    port_evis(&mut bgp, 513..=600);
+    view.read(&mut bgp, true);
+    assert_eq!(view.routes, routes_with(&bgp, [(2, (513..=600).collect())]));
+
+    // The segment's withdrawal does not stop at a gap.
+    port_evis(&mut bgp, (2..=256).chain(513..=600));
+    view.read(&mut bgp, true);
+    bgp.evpn_withdraw_es_routes(ESI, IpAddr::V4(RID));
+    view.read(&mut bgp, true);
+    assert!(view.routes.is_empty());
+}
+
+/// A commit that moves the segment to another port withdraws no per-ES A-D,
+/// though it deletes the old port first. Its end takes off what is gone.
+#[tokio::test]
+async fn a_port_change_in_one_commit_withdraws_no_per_es_ad() {
+    use crate::config::ConfigOp;
+    let mut bgp = bgp_with_segment();
+    bgp.process_rib_msg(RibRx::LinkAdd(rib_link(8, "ce2", None)));
+    bgp.process_rib_msg(RibRx::L2PortEvis {
+        ifindex: 8,
+        vnis: (300..=600).collect(),
+    });
+    let mut view = PeerView::new(&mut bgp);
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    port_evis(&mut bgp, 1..=600);
+    view.read(&mut bgp, true);
+    assert_eq!(view.routes.len(), 3);
+
+    let interface = "ethernet-segment/interface";
+    bgp.commit_open = true;
+    evpn_config(&mut bgp, interface, &["es1"], ConfigOp::Delete);
+    // What sends the routes again inside the commit takes nothing off either.
+    let mode = "ethernet-segment/redundancy-mode";
+    evpn_config(&mut bgp, mode, &["es1", "single-active"], ConfigOp::Set);
+    evpn_config(&mut bgp, interface, &["es1", "ce2"], ConfigOp::Set);
+    assert_eq!(view.read(&mut bgp, false), 0, "a withdrawal in the commit");
+    bgp.commit_open = false;
+    bgp.event_upkeep();
+    view.read(&mut bgp, true);
+    let left = routes_with(
+        &bgp,
+        [(1, (300..=512).collect()), (2, (513..=600).collect())],
+    );
+    assert_eq!(view.routes, left);
+}
+
+/// Inside a commit an EVI does not change the per-ES A-Ds, and its end
+/// changes them once. A route sent again in the commit, for another reason,
+/// does not keep what the commit took away.
+#[tokio::test]
+async fn the_end_of_a_commit_settles_the_per_es_ads() {
+    use crate::config::ConfigOp;
+    let mut bgp = bgp_with_segment();
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    port_evis(&mut bgp, [100]);
+    let before = per_es_ad(&bgp);
+    let mut view = PeerView::new(&mut bgp);
+    bgp.commit_open = true;
+    evpn_config(&mut bgp, "evi/bridge", &["500", "br5"], ConfigOp::Set);
+    evpn_config(&mut bgp, "evi/bridge", &["501", "br5"], ConfigOp::Set);
+    assert_eq!(per_es_ad(&bgp), before);
+    bgp.commit_open = false;
+    bgp.event_upkeep();
+    assert_eq!(view.read(&mut bgp, true), 1);
+    let after = routes_with(&bgp, [(0, vec![100, 500, 501])]);
+    assert_eq!(view.routes, after);
+
+    // The AS number is in every route target.
+    bgp.commit_open = true;
+    bgp.asn = 65001;
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    bgp.commit_open = false;
+    bgp.event_upkeep();
+    let after = routes_with(&bgp, [(0, vec![100, 500, 501])]);
+    assert_eq!(per_es_ad(&bgp), after);
+}
+
+/// An EVI change leaves the rest of the route as it was: the redundancy mode
+/// and the next hop.
+#[tokio::test]
+async fn an_evi_change_keeps_the_mode_and_next_hop_of_the_per_es_ad() {
+    let mut bgp = bgp_with_segment();
+    let vtep: IpAddr = "10.0.0.99".parse().unwrap();
+    bgp.ethernet_segments
+        .get_mut("es1")
+        .unwrap()
+        .redundancy_mode = super::super::ethernet_segment::EsRedundancyMode::SingleActive;
+    bgp.evpn_originate_es_routes(ESI, vtep, true);
+    port_evis(&mut bgp, [100]);
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![100])]));
+
+    let rd = rd_from_router_id_vni(RID, 0).unwrap();
+    let prefix = EvpnPrefix::EthernetAd {
+        esi: ESI,
+        eth_tag: MAX_ET,
+    };
+    let attr = &bgp.local_rib.evpn[&rd].selected[&prefix].attr;
+    assert_eq!(attr.nexthop, Some(BgpNexthop::Evpn(vtep)));
+    let mut ecs = attr.ecom.as_ref().unwrap().0.iter();
+    assert!(ecs.find_map(|v| v.as_esi_label()).unwrap().single_active);
+}
+
+/// `evi <id> bridge <name>`: the MPLS shape, where the EVI comes from the
+/// configuration and not from a VXLAN device.
+#[tokio::test]
+async fn per_es_ad_follows_a_configured_evi() {
+    let mut bgp = bgp_with_segment();
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    use crate::config::ConfigOp;
+    evpn_config(&mut bgp, "evi/bridge", &["500", "br5"], ConfigOp::Set);
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![500])]));
+    evpn_config(&mut bgp, "evi", &["500"], ConfigOp::Delete);
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![])]));
+}
+
+/// A VPWS service on the segment is one of its EVIs while it is advertised,
+/// under a new router-id too.
+#[tokio::test]
+async fn per_es_ad_carries_the_route_target_of_a_vpws_service() {
+    let mut bgp = bgp_with_segment();
+    port_evis(&mut bgp, [100]);
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    bgp.local_rib.evpn_vpws.services.insert(
+        "line1".to_string(),
+        super::super::vpws::VpwsService {
+            evi: Some(300),
+            local_service_id: Some(1),
+            remote_service_id: Some(2),
+            interface: Some("ce1".to_string()),
+            ..Default::default()
+        },
+    );
+    bgp.vpws_resync_es();
+    bgp.event_upkeep();
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![100, 300])]));
+
+    let svc = bgp.local_rib.evpn_vpws.services.get_mut("line1").unwrap();
+    svc.evi = Some(400);
+    bgp.vpws_reconcile("line1");
+    bgp.event_upkeep();
+    let moved = routes_with(&bgp, [(0, vec![100, 400])]);
+    assert_eq!(per_es_ad(&bgp), moved);
+
+    bgp.set_router_id(Ipv4Addr::new(192, 0, 2, 9));
+    bgp.event_upkeep();
+    assert_eq!(per_es_ad(&bgp), moved, "none left under the old router-id");
+
+    // The bridge domain and the service share a route target: it stays while
+    // either has it.
+    let shared = routes_with(&bgp, [(0, vec![400])]);
+    port_evis(&mut bgp, [400]);
+    assert_eq!(per_es_ad(&bgp), shared);
+    port_evis(&mut bgp, []);
+    assert_eq!(per_es_ad(&bgp), shared, "the service has it");
+    port_evis(&mut bgp, [400]);
+    let mut view = PeerView::new(&mut bgp);
+    bgp.vpws_teardown("line1");
+    bgp.event_upkeep();
+    assert_eq!(per_es_ad(&bgp), shared, "the bridge domain has it");
+    assert_eq!(view.read(&mut bgp, true), 0, "an equal route is not sent");
+
+    port_evis(&mut bgp, [100]);
+    bgp.vpws_reconcile("line1");
+    bgp.event_upkeep();
+    assert_eq!(per_es_ad(&bgp), moved);
+    bgp.vpws_teardown("line1");
+    bgp.event_upkeep();
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![100])]));
+}

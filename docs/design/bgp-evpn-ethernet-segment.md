@@ -110,8 +110,10 @@ follow-ups.
 
 Route key = **ESI + Ethernet Tag**. Two uses (distinguished by the tag):
 - **Per-ES A-D** (§8.2): Ethernet Tag = `MAX-ET` (`0xFFFFFFFF`), NLRI label
-  0, carries the **ESI Label EC** (single-active flag + ESI label). Fast
-  convergence + split-horizon. *Required.*
+  0, carries the **ESI Label EC** (single-active flag + ESI label) and the
+  RT of every EVI on the segment (§8.2.1.1), split over several routes with
+  an RD each (`<router-id>:i`) past 256 RTs. An RT stays on its route while
+  others come and go. Fast convergence + split-horizon. *Required.*
 - **Per-EVI A-D** (§8.4): Ethernet Tag = the EVI's tag. **Aliasing** /
   backup — a remote PE load-balances a MAC to *every* PE that advertised
   both a per-ES A-D (all-active) **and** a per-EVI A-D for that EVI. *Optional.*
@@ -226,11 +228,11 @@ Control-plane only — DF is computed and shown, not enforced.
 **Phase 5 — Type 1 A-D routes. ✅ (#1702)** Originate the **per-ES A-D**
 (MAX-ET + ESI Label EC carrying the single-active flag; zero VXLAN
 local-bias label) via `evpn_originate_ethernet_ad_es`, combined with the
-Type-4 in `evpn_originate/withdraw_es_routes`. A single per-ES A-D withdraw
-is the RFC 7432 **mass-withdraw**. *Delta from plan:* the **per-EVI A-D was
-NOT added** — it needs EVI-to-ES mapping config that doesn't exist yet, so
-aliasing (Phase 6) is still blocked on it. Import/storage of peers' A-D
-routes rides the generic EVPN Loc-RIB.
+Type-4 in `evpn_originate/withdraw_es_routes`. Withdrawing the segment's
+per-ES A-Ds is the RFC 7432 **mass-withdraw**. *Delta from plan:* the
+**per-EVI A-D was NOT added** — it needs EVI-to-ES mapping config that
+doesn't exist yet, so aliasing (Phase 6) is still blocked on it.
+Import/storage of peers' A-D routes rides the generic EVPN Loc-RIB.
 
 **Phase 6 — Data plane (hardest; likely its own multi-PR plan). In
 progress — cradle-only by decision (2026-08-28, see
@@ -307,8 +309,9 @@ kernel VXLAN backend stays single-homed.**
   (`Rib::es_groups`); `Rib::mac_install` installs a MAC with that ESI
   through the group (`FdbRemote.esi`, `FDB_F_ESNHG`) and re-installs every
   MAC on the segment when the group appears or vanishes. **Mass withdraw
-  (§8.2)** is the same path: a per-ES A-D withdraw drops the PE from every
-  group in one `SetEsNhg` each. The **own-segment rule** (§8.4): the Type-2
+  (§8.2)** is the same path: with the last of its per-ES A-Ds for the
+  segment gone, the PE drops from every group in one `SetEsNhg` each. The
+  **own-segment rule** (§8.4): the Type-2
   install arm reads `LocalRib::own_es` (ESI → our access port, refreshed by
   `evpn_es_df_sync`) and sends `MacAdd.local_port`, which the RIB installs
   as a static local entry (`AddFdbLocal`, `FDB_F_STATIC`) instead of an

@@ -2856,6 +2856,8 @@ fn config_evi(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
         }
         _ => {}
     }
+    // The per-ES A-D routes drop a deleted EVI's RT.
+    bgp.local_rib.ad_es_dirty = true;
     // An EVI with a leaf AC is in the leaf-label route's RTs.
     bgp.etree_label_reconcile();
     Some(())
