@@ -583,13 +583,13 @@ impl LossWindow {
 
     /// Loss as a percentage, or `None` before any probe has settled.
     pub fn percent(&self) -> Option<f64> {
-        (self.settled > 0).then(|| self.lost as f64 * 100.0 / self.settled as f64)
+        (self.settled > 0).then_some(self.lost as f64 * 100.0 / self.settled as f64)
     }
 
     /// The smallest step this window can express: one probe, as a
     /// percentage. The honest limit of synthetic probing.
     pub fn resolution_percent(&self) -> Option<f64> {
-        (self.settled > 0).then(|| 100.0 / self.settled as f64)
+        (self.settled > 0).then_some(100.0 / self.settled as f64)
     }
 
     /// Settled probes as a percentage of those the probe rate should
