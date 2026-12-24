@@ -34,23 +34,24 @@ use super::msg::{BgpGlobalMsg, BgpVrfMsg, ImportSource};
 /// label as the import carries it: the 20-bit Label Value of a VPNv4 /
 /// VPNv6 NLRI, the raw 24-bit label field of an EVPN Type-5. The global
 /// table keeps the attribute as it arrived, so a route reflected from
-/// there leaves the way it came.
+/// there leaves the way it came. A SID that is not valid (RFC 9252 §7)
+/// is taken out of the VRF's copy, so a valid one beside it is used.
 pub(in crate::bgp) fn untranspose_import_sid(
     attr: &mut bgp_packet::BgpAttr,
     source: ImportSource,
     label: u32,
 ) {
-    let Some(ps) = attr.prefix_sid.as_ref() else {
+    let Some(ps) = attr.prefix_sid.as_mut() else {
         return;
     };
-    if !ps.has_transposed_sid() {
-        return;
-    }
     let bits = match source {
         ImportSource::Vpn => bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS,
         ImportSource::Evpn => bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS,
     };
-    attr.prefix_sid = Some(ps.untransposed(label, bits));
+    ps.retain_valid_srv6_sids(bits);
+    if ps.has_transposed_sid() {
+        *ps = ps.untransposed(label, bits);
+    }
 }
 
 /// Per-VRF BGP runtime. One task per `router bgp vrf X` block.

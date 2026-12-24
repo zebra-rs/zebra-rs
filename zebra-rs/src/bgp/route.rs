@@ -12150,10 +12150,8 @@ fn l2_unrecognized_sid_info(
 ) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
     l2_sids(ps)
         .find(|info| {
-            matches!(
-                isis_packet::srv6::Behavior::from(bgp_packet::srv6_behavior_base(info.behavior)),
-                isis_packet::srv6::Behavior::Resv(_)
-            ) && info.structure.is_none_or(|st| st.argument_len == 0)
+            !bgp_packet::srv6_behavior_recognized(info.behavior)
+                && info.is_valid(bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS)
         })
         .map(|info| (info.sid, info.structure))
 }
@@ -12169,14 +12167,17 @@ fn l2_sids(ps: &bgp_packet::PrefixSid) -> impl Iterator<Item = &bgp_packet::Srv6
         .flat_map(|svc| svc.sids.iter())
 }
 
-/// The SRv6 L2 Service SID with endpoint `behavior`, or its NEXT-CSID
+/// The valid SRv6 L2 Service SID with endpoint `behavior`, or its NEXT-CSID
 /// (micro-SID) flavor, in `ps`, as it is carried, with its SID structure.
 fn l2_sid_info(
     ps: &bgp_packet::PrefixSid,
     behavior: u16,
 ) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
     l2_sids(ps)
-        .find(|info| bgp_packet::srv6_behavior_base(info.behavior) == behavior)
+        .find(|info| {
+            bgp_packet::srv6_behavior_base(info.behavior) == behavior
+                && info.is_valid(bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS)
+        })
         .map(|info| (info.sid, info.structure))
 }
 
@@ -16422,14 +16423,40 @@ pub fn route_from_peer(
     if as_sets_withdraw_treat_as_withdraw(bgp.as_sets_withdraw, packet.bgp_attr.as_ref()) {
         treat_as_withdraw = true;
     }
+    // RFC 9252 §7: a path with SRv6 SIDs and no valid one among them is not
+    // eligible for best path. Never selected, it is not kept either; the
+    // path it replaces goes, as for a loop.
+    let no_valid_sid = |bits: u8| {
+        packet
+            .bgp_attr
+            .as_ref()
+            .and_then(|attr| attr.prefix_sid.as_ref())
+            .is_some_and(|ps| ps.has_no_valid_srv6_sid(bits))
+    };
+    let v4_sid_reject = !packet.ipv4_update.is_empty() && no_valid_sid(0);
+    let mp_sid_reject = packet
+        .mp_update
+        .as_ref()
+        .and_then(srv6_service_label_bits)
+        .is_some_and(no_valid_sid);
+    if (v4_sid_reject || mp_sid_reject)
+        && let Some(peer) = peers.get_by_idx(peer_id)
+    {
+        tracing::warn!(
+            peer = %peer.display_name(),
+            prefix_sid = ?packet.bgp_attr.as_ref().and_then(|attr| attr.prefix_sid.as_ref()),
+            "bgp: no valid SRv6 SID in the Prefix-SID attribute (RFC 9252 §7); \
+             treating the UPDATE's routes as withdrawn",
+        );
+    }
     // RTC membership carries no loop checks, so a looped UPDATE for it is
     // processed as before; every other family withdraws.
     let rtc = matches!(
         packet.mp_update,
         Some(MpReachAttr::Rtcv4(_) | MpReachAttr::Rtcv6(_))
     );
-    let v4_withdraw = treat_as_withdraw || loop_reject;
-    let mp_withdraw = treat_as_withdraw || (loop_reject && !rtc);
+    let v4_withdraw = treat_as_withdraw || loop_reject || v4_sid_reject;
+    let mp_withdraw = treat_as_withdraw || (loop_reject && !rtc) || mp_sid_reject;
 
     // Count the UPDATE under what its routes were refused for: a BMP
     // Statistics Report says so (RFC 7854 §4.8). Treat-as-withdraw comes
@@ -16442,7 +16469,12 @@ pub fn route_from_peer(
         let refused = packet.ipv4_update.len() + if rtc { 0 } else { in_mp };
         (refused, looped)
     } else {
-        (0, None)
+        let v4 = if v4_sid_reject {
+            packet.ipv4_update.len()
+        } else {
+            0
+        };
+        (v4 + if mp_sid_reject { in_mp } else { 0 }, None)
     };
     if refused > 0
         && let Some(peer) = peers.get_mut_by_idx(peer_id)
@@ -17944,6 +17976,28 @@ fn community_suppresses_advertisement(attr: &BgpAttr, peer_type: PeerType) -> bo
     peer_type == PeerType::EBGP
         && (com.contains(&CommunityValue::NO_EXPORT.value())
             || com.contains(&CommunityValue::NO_EXPORT_SUBCONFED.value()))
+}
+
+/// The bits of the label field an SRv6 Service SID on these routes may be
+/// transposed into (RFC 9252 §5, §6), 0 where the route has no label.
+/// `None` for a family RFC 9252 defines no SRv6 service for, MUP among
+/// them: its SIDs are not judged by that RFC's rules.
+fn srv6_service_label_bits(mp: &MpReachAttr) -> Option<u8> {
+    match mp {
+        MpReachAttr::Vpnv4(_) | MpReachAttr::Vpnv6(_) => {
+            Some(bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS)
+        }
+        MpReachAttr::Evpn { .. } => Some(bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS),
+        MpReachAttr::Ipv4 { .. } | MpReachAttr::Ipv6 { .. } => Some(0),
+        MpReachAttr::Labelv4 { .. }
+        | MpReachAttr::Labelv6 { .. }
+        | MpReachAttr::Mup { .. }
+        | MpReachAttr::Rtcv4(_)
+        | MpReachAttr::Rtcv6(_)
+        | MpReachAttr::Flowspec { .. }
+        | MpReachAttr::SrPolicy { .. }
+        | MpReachAttr::LinkState { .. } => None,
+    }
 }
 
 /// RFC 9774 §3 ingress: treat-as-withdraw when the AS_PATH carries
@@ -43392,6 +43446,10 @@ mod srv6_usid_behavior_tests;
 #[cfg(test)]
 #[path = "tests/srv6_unrecognized_behavior.rs"]
 mod srv6_unrecognized_behavior_tests;
+
+#[cfg(test)]
+#[path = "tests/srv6_ineligible_path.rs"]
+mod srv6_ineligible_path_tests;
 
 #[cfg(test)]
 #[path = "tests/ce_service_sid.rs"]

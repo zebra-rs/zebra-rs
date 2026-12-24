@@ -130,7 +130,8 @@ locator.
 A SID with a behavior zebra-rs does not recognize, the opaque `0xffff` for
 example, serves the route it came on, unless its SID structure has an
 argument: then it is ignored (RFC 9252). A SID with the behavior the route
-calls for comes first.
+calls for comes first. A route with SRv6 SIDs and no valid one is treated as
+withdrawn ([SID transposition](ch-02-05-bgp-l3vpn-srv6.md#sid-transposition)).
 
 `show bgp evpn` prints a transposed SID whole, marked `transposed`, and the
 PMSI field as `label`:

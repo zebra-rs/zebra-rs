@@ -38,6 +38,25 @@ pub const fn srv6_behavior_base(behavior: u16) -> u16 {
     }
 }
 
+/// Whether `behavior` is an SRv6 Endpoint Behavior zebra-rs knows, of a
+/// service or not: the codepoints the IS-IS codec names, and the NEXT-CSID
+/// service ones. An argument cannot be checked against any other (RFC 9252
+/// §3.2.1).
+pub const fn srv6_behavior_recognized(behavior: u16) -> bool {
+    matches!(
+        behavior,
+        1..=12
+            | 14..=24
+            | 27..=39
+            | 43..=50
+            | 52..=68
+            | 74
+            | 85..=97
+            | 101..=108
+            | 128..=135
+    )
+}
+
 /// Pick the SRv6 L3 Service SID a destination of the given address
 /// family should be steered into, from a route's `(SID, behavior)`
 /// pairs in wire order (`BgpAttr::srv6_l3_sids`). An originator may
@@ -216,6 +235,33 @@ impl Srv6SidInfo {
     }
 }
 
+impl Srv6SidInfo {
+    /// Whether the SID is valid on a route whose label field has
+    /// `field_bits` bits, 0 for a route without one (RFC 9252 §3.2.1, §7):
+    /// its parts fit 128 bits, what is transposed fits the label field and
+    /// lies within the parts, and an argument comes only with a behavior
+    /// recognized here. A SID without a structure is valid.
+    ///
+    /// The RFC's text wants the parts to be longer than Transposition
+    /// Offset plus Length. Its example, and every sender that transposes the
+    /// last part, has them equal, which is taken. So is an offset with
+    /// nothing transposed: it says nothing about the SID.
+    pub fn is_valid(&self, field_bits: u8) -> bool {
+        let Some(st) = self.structure else {
+            return true;
+        };
+        let parts = u16::from(st.locator_block_len)
+            + u16::from(st.locator_node_len)
+            + u16::from(st.function_len)
+            + u16::from(st.argument_len);
+        let transposed_end = u16::from(st.transposition_offset) + u16::from(st.transposition_len);
+        parts <= 128
+            && (!st.is_transposed()
+                || (st.transposition_len <= field_bits && transposed_end <= parts))
+            && (st.argument_len == 0 || srv6_behavior_recognized(self.behavior))
+    }
+}
+
 /// SRv6 SID Structure Sub-Sub-TLV (RFC 9252 §3.2.1) — the bit-length
 /// breakdown of the SID. Lets a receiver locate the function/argument
 /// for label transposition (transposition len 0 here = full SID).
@@ -343,6 +389,27 @@ impl PrefixSid {
             }
         }
         out
+    }
+
+    /// Whether the attribute has SRv6 Service SIDs and not one of them is
+    /// valid ([`Srv6SidInfo::is_valid`]): the path is then not eligible for
+    /// best path (RFC 9252 §7).
+    pub fn has_no_valid_srv6_sid(&self, field_bits: u8) -> bool {
+        let mut sids = self
+            .srv6_service_tlvs()
+            .flat_map(|svc| svc.sids.iter())
+            .peekable();
+        sids.peek().is_some() && !sids.any(|info| info.is_valid(field_bits))
+    }
+
+    /// Take the invalid SRv6 Service SIDs out, for a copy of the attribute
+    /// that is used and not passed on.
+    pub fn retain_valid_srv6_sids(&mut self, field_bits: u8) {
+        for tlv in self.tlvs.iter_mut() {
+            if let PrefixSidTlv::Srv6L3Service(svc) | PrefixSidTlv::Srv6L2Service(svc) = tlv {
+                svc.sids.retain(|info| info.is_valid(field_bits));
+            }
+        }
     }
 
     fn srv6_service_tlvs(&self) -> impl Iterator<Item = &Srv6ServiceTlv> {
