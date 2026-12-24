@@ -124,18 +124,15 @@ Feature: BGP traffic while a TI-LFA repair is promoted
     Then kernel route "10.0.0.4" in namespace "s" should eventually contain "via 10.0.13.2 dev to-b proto isis metric 30"
     And kernel route "10.99.0.0/24" in namespace "s" should eventually contain "via 10.0.12.2 dev to-n proto bgp"
 
-  Scenario: A next hop that BGP does not track
+  Scenario: The next hop a table-map sets
     Given the test topology exists
-    # The table-map moves 10.98.0.0/24 to 10.0.0.44. BGP does not track
-    # that next hop, so the kernel gets the address itself, on the link of
-    # the path to it, and asks for it there by ARP. It is two hops away,
-    # so that works only where the neighbor answers for it: both do here,
-    # and it is the link that decides whether the packets arrive.
-    When I execute "sysctl -w net.ipv4.conf.to-s.proxy_arp=1" in namespace "n"
-    And I execute "sysctl -w net.ipv4.conf.to-s.proxy_arp=1" in namespace "b"
-    And I apply command "set router bgp afi-safi ipv4 table-map TM" in namespace "s"
+    # The table-map moves 10.98.0.0/24 to 10.0.0.44, which no route came
+    # with. It is two hops away: the kernel can only reach it by the first
+    # of them, and that is the one of the shortest path.
+    When I apply command "set router bgp afi-safi ipv4 table-map TM" in namespace "s"
     Then kernel route "10.0.0.44" in namespace "s" should eventually contain "via 10.0.13.2 dev to-b proto isis metric 30"
-    And kernel route "10.98.0.0/24" in namespace "s" should eventually contain "via 10.0.0.44 dev to-n proto bgp"
+    And show command "show ip route" in namespace "s" should eventually contain "via 10.0.0.44 (recursive)"
+    And kernel route "10.98.0.0/24" in namespace "s" should eventually contain "via 10.0.12.2 dev to-n proto bgp"
     And ping from "s" to "10.98.0.1" should eventually succeed
 
   Scenario: After the promotion ends everything is on the shortest path again
@@ -145,10 +142,25 @@ Feature: BGP traffic while a TI-LFA repair is promoted
     Then kernel route "10.0.0.4" in namespace "s" should eventually contain "encap mpls  16400 via 10.0.12.2 dev to-n proto isis metric 30"
     And command "ip route show vrf cust 10.50.4.0/24" in namespace "s" should eventually contain "via 10.0.12.2 dev to-n proto bgp"
     And kernel route "10.99.0.0/24" in namespace "s" should eventually contain "via 10.0.12.2 dev to-n proto bgp"
-    And kernel route "10.98.0.0/24" in namespace "s" should eventually contain "via 10.0.0.44 dev to-n proto bgp"
+    And kernel route "10.98.0.0/24" in namespace "s" should eventually contain "via 10.0.12.2 dev to-n proto bgp"
     And ping from "s" to "10.99.0.1" should eventually succeed
     And ping from "s" to "10.98.0.1" should eventually succeed
     And command "ping -c 2 -W 1 -I cust 10.50.4.1" in namespace "s" should eventually contain " 0% packet loss"
+
+  Scenario: The next hop of the table-map follows the IGP and is let go with the map
+    Given the test topology exists
+    # The link to n stays up; IS-IS just prefers the way through b now, on
+    # s and on b.
+    When I apply command "set router isis interface to-n metric 2000" in namespace "s"
+    Then kernel route "10.98.0.0/24" in namespace "s" should eventually contain "via 10.0.13.2 dev to-b proto bgp"
+    And ping from "s" to "10.98.0.1" should eventually succeed
+    When I apply command "set router isis interface to-n metric 10" in namespace "s"
+    Then kernel route "10.98.0.0/24" in namespace "s" should eventually contain "via 10.0.12.2 dev to-n proto bgp"
+    And ping from "s" to "10.98.0.1" should eventually succeed
+    When I apply command "delete router bgp afi-safi ipv4 table-map TM" in namespace "s"
+    Then show command "show ip route" in namespace "s" should eventually not contain "via 10.0.0.44 (recursive)"
+    And kernel route "10.98.0.0/24" in namespace "s" should eventually contain "via 10.0.12.2 dev to-n proto bgp"
+    And ping from "s" to "10.98.0.1" should eventually succeed
 
   Scenario: Teardown topology
     Given the test topology exists

@@ -2973,7 +2973,7 @@ impl BgpVrf {
         // route's plain entry when that wins, or a withdraw when
         // neither. The VRF-bound `ctx.rib` lands it in the VRF table;
         // a placeholder (no-kernel) context's parked client no-ops.
-        super::super::route::fib_install_v4(&top, prefix, &selected);
+        super::super::route::fib_install_v4(&mut top, prefix, &selected);
 
         // Inter-AS Option AB: relay this imported route back into the
         // global VPNv4 table (toward our PEs and the peer ASBR over the
@@ -3081,7 +3081,7 @@ impl BgpVrf {
         // route was runner-up it now wins and gets installed; if there's
         // no winner left, `fib_install_v4` emits the withdraw. (The old
         // code unconditionally deleted, dropping a now-winning CE route.)
-        super::super::route::fib_install_v4(&top, prefix, &selected);
+        super::super::route::fib_install_v4(&mut top, prefix, &selected);
 
         // Inter-AS Option AB: mirror `handle_import_v4` — re-export the
         // replacement winner, or withdraw the global VPNv4 row when the
@@ -3237,7 +3237,7 @@ impl BgpVrf {
         );
 
         // Single VRF FIB install path (see `handle_import_v4`).
-        super::super::route::fib_install_v6(&top, prefix, &selected);
+        super::super::route::fib_install_v6(&mut top, prefix, &selected);
 
         // Inter-AS Option AB (VPNv6): re-export the imported route — see
         // `handle_import_v4`.
@@ -3324,7 +3324,7 @@ impl BgpVrf {
         );
 
         // Reconcile against the new best-path (see `handle_withdraw_import`).
-        super::super::route::fib_install_v6(&top, prefix, &selected);
+        super::super::route::fib_install_v6(&mut top, prefix, &selected);
 
         // Inter-AS Option AB (VPNv6): re-export the replacement winner or
         // withdraw the global row — see `handle_withdraw_import`.

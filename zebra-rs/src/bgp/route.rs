@@ -1061,6 +1061,43 @@ fn table_map_apply<'a>(
     Some(Cow::Owned(mapped))
 }
 
+/// Next-Hop Tracking for the next hop the family's `table-map` gave the
+/// FIB entry of `prefix`: `mapped` is `best` after the map. The RIB
+/// attaches a BGP route to the egress of its next hop only while BGP
+/// tracks that next hop, and a gateway that is not on a link does not
+/// forward otherwise. No-op outside the global instance.
+fn nht_track_table_map(
+    bgp: &mut super::peer::BgpTop,
+    prefix: IpNet,
+    best: Option<&BgpRib>,
+    mapped: Option<&BgpRib>,
+) {
+    let Some(cache) = bgp.nexthop_cache.as_deref_mut() else {
+        return;
+    };
+    let nh = mapped
+        .and_then(super::nht::nht_tracked_target)
+        .filter(|nh| !nh.is_unspecified())
+        .filter(|nh| best.and_then(super::nht::nht_tracked_target) != Some(*nh));
+    let (register, unregister) = cache.track_mapped(prefix, nh);
+    // Ahead of the route on the same channel: the RIB has resolved the next
+    // hop when it comes to attach the route.
+    if let Some(nh) = register {
+        let _ = bgp.rib_client.send(rib::Message::NexthopRegister {
+            proto: "bgp".to_string(),
+            nh,
+            vrf_id: 0,
+        });
+    }
+    if let Some(nh) = unregister {
+        let _ = bgp.rib_client.send(rib::Message::NexthopUnregister {
+            proto: "bgp".to_string(),
+            nh,
+            vrf_id: 0,
+        });
+    }
+}
+
 /// Reconcile the kernel FIB state for `prefix` with the BGP best-path
 /// outcome. `selected` is the `select_best_path` return: at most one
 /// `BgpRib` after best-path selection. Empty means every candidate
@@ -1147,7 +1184,7 @@ fn widen_to_multipath(entry: &mut rib::entry::RibEntry, rest: &[BgpRib], v6: boo
     }
 }
 
-pub(super) fn fib_install_v4(bgp: &super::peer::BgpTop, prefix: Ipv4Net, selected: &[BgpRib]) {
+pub(super) fn fib_install_v4(bgp: &mut super::peer::BgpTop, prefix: Ipv4Net, selected: &[BgpRib]) {
     let transport = bgp
         .vrf_transport_v4
         .and_then(|m| m.get(&prefix))
@@ -1159,6 +1196,7 @@ pub(super) fn fib_install_v4(bgp: &super::peer::BgpTop, prefix: Ipv4Net, selecte
         selected.first(),
     );
     let best = best.as_deref();
+    nht_track_table_map(bgp, IpNet::V4(prefix), selected.first(), best);
     // The winner's NHT resolution (global instance only): carries the
     // SRv6 segment list to inherit when the next-hop is covered by an
     // SRv6-encapsulated route.
@@ -1445,7 +1483,7 @@ pub(super) fn fib_installable_v6(
 /// IPv6 counterpart of [`fib_install_v4`]: the single install path for
 /// `rd == None` v6 winners in a VRF (imported VPNv6 labelled entry vs
 /// CE plain entry), and plain v6 unicast install on the global instance.
-pub(super) fn fib_install_v6(bgp: &super::peer::BgpTop, prefix: Ipv6Net, selected: &[BgpRib]) {
+pub(super) fn fib_install_v6(bgp: &mut super::peer::BgpTop, prefix: Ipv6Net, selected: &[BgpRib]) {
     let transport = bgp
         .vrf_transport_v6
         .and_then(|m| m.get(&prefix))
@@ -1457,6 +1495,7 @@ pub(super) fn fib_install_v6(bgp: &super::peer::BgpTop, prefix: Ipv6Net, selecte
         selected.first(),
     );
     let best = best.as_deref();
+    nht_track_table_map(bgp, IpNet::V6(prefix), selected.first(), best);
     // The winner's NHT resolution (global instance only) — see
     // `fib_install_v4`.
     let nht_transport = winner_nht_transport(bgp, best);
@@ -15738,8 +15777,8 @@ pub(super) fn sr_policy_reconcile_mpls(
 /// selection and advertised attributes are untouched, so nothing is
 /// re-advertised. Colour-filtered — a strict subset of `table_map_resync`'s
 /// all-winners sweep — so it never re-installs uncoloured routes. Snapshot
-/// the winners first; `fib_install_v4/v6` borrows `bgp` immutably.
-pub(super) fn sr_policy_steer_resync(bgp: &super::peer::BgpTop, color: u32) {
+/// the winners first: `fib_install_v4/v6` borrows all of `bgp`.
+pub(super) fn sr_policy_steer_resync(bgp: &mut super::peer::BgpTop, color: u32) {
     let colored = |best: &BgpRib| best.attr.colors().any(|c| c.color == color);
     let v4: Vec<(ipnet::Ipv4Net, BgpRib)> = bgp
         .shard
@@ -22024,7 +22063,7 @@ impl Bgp {
         // previously installed for the same prefix. That's correct:
         // the underlying source (Static / Connected / IGP) owns the
         // forwarding entry now, and BGP shouldn't shadow it.
-        fib_install_v4(&bgp_ref, prefix, &selected);
+        fib_install_v4(&mut bgp_ref, prefix, &selected);
 
         if !selected.is_empty() {
             route_advertise_to_peers(
@@ -22089,7 +22128,7 @@ impl Bgp {
         // When the originated route disappears, a peer route may now
         // be the best (or no path may remain). Reconcile so the FIB
         // matches Loc-RIB.
-        fib_install_v4(&bgp_ref, prefix, &selected);
+        fib_install_v4(&mut bgp_ref, prefix, &selected);
 
         route_advertise_to_peers(
             None,
@@ -22151,7 +22190,7 @@ impl Bgp {
             as_sets_withdraw: self.as_sets_withdraw,
         };
 
-        fib_install_v6(&bgp_ref, prefix, &selected);
+        fib_install_v6(&mut bgp_ref, prefix, &selected);
 
         if !selected.is_empty() {
             route_advertise_to_peers_v6(prefix, &selected, &mut bgp_ref, &mut self.peers);
@@ -22189,7 +22228,7 @@ impl Bgp {
         };
 
         let selected = bgp_ref.shard.select_best_path_v6(prefix);
-        fib_install_v6(&bgp_ref, prefix, &selected);
+        fib_install_v6(&mut bgp_ref, prefix, &selected);
 
         route_advertise_to_peers_v6(prefix, &selected, &mut bgp_ref, &mut self.peers);
     }
@@ -22492,7 +22531,7 @@ impl Bgp {
         // no v4 NEXT_HOP, so winning best causes BGP to withdraw any
         // peer-installed FIB entry for this prefix and let the source
         // protocol's own RIB entry handle forwarding.
-        fib_install_v4(&bgp_ref, prefix, &selected);
+        fib_install_v4(&mut bgp_ref, prefix, &selected);
 
         if !selected.is_empty() {
             route_advertise_to_peers(
@@ -22613,7 +22652,7 @@ impl Bgp {
         let selected = bgp_ref.shard.select_best_path(prefix);
         // A peer route may now be best again (or nothing's left);
         // reconcile the FIB.
-        fib_install_v4(&bgp_ref, prefix, &selected);
+        fib_install_v4(&mut bgp_ref, prefix, &selected);
 
         route_advertise_to_peers(
             None,
@@ -22688,7 +22727,7 @@ impl Bgp {
             as_sets_withdraw: self.as_sets_withdraw,
         };
 
-        fib_install_v6(&bgp_ref, prefix, &selected);
+        fib_install_v6(&mut bgp_ref, prefix, &selected);
 
         if !selected.is_empty() {
             route_advertise_to_peers_v6(prefix, &selected, &mut bgp_ref, &mut self.peers);
@@ -22734,7 +22773,7 @@ impl Bgp {
         };
 
         let selected = bgp_ref.shard.select_best_path_v6(prefix);
-        fib_install_v6(&bgp_ref, prefix, &selected);
+        fib_install_v6(&mut bgp_ref, prefix, &selected);
 
         route_advertise_to_peers_v6(prefix, &selected, &mut bgp_ref, &mut self.peers);
     }

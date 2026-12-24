@@ -154,9 +154,11 @@ advertisements to peers are identical with and without the table-map.
 
 **Useful set clauses.** At the install boundary only attributes that
 shape the kernel route matter: `set med` lands in the kernel route
-metric, `set next-hop` rewrites the installed next-hop. Other set
-clauses (`local-preference`, communities, prepend, …) execute but
-their result is discarded with the copy — they belong in
+metric, `set next-hop` rewrites the installed next-hop. That next-hop
+does not have to be on a connected link: like a received one it is
+resolved through the RIB, and the route follows it when the IGP moves.
+Other set clauses (`local-preference`, communities, prepend, …) execute
+but their result is discarded with the copy — they belong in
 [`policy in`/`policy out`](ch-05-00-policy.md) instead.
 
 **Live edits resync.** Editing the referenced policy — or a prefix-set

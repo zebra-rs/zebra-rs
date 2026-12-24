@@ -683,11 +683,11 @@ async fn install_in(rib: &mut Rib, table_id: u32, prefix: &str, entry: RibEntry)
     rib.ipv6_route_resolve().await;
 }
 
-/// A next hop BGP does not track (one a `table-map` set, or one of a
-/// VRF's BGP) is not attached: its nexthop group takes an interface from
-/// the route that covers it, and nothing else of that route. While the
-/// repair of the route is promoted it is the interface of the shortest
-/// path, not of the repair, whose labels the group does not have.
+/// A next hop BGP does not track (one of a VRF's BGP) is not attached: its
+/// nexthop group takes an interface from the route that covers it, and
+/// nothing else of that route. While the repair of the route is promoted it
+/// is the interface of the shortest path, not of the repair, whose labels
+/// the group does not have.
 #[tokio::test]
 async fn an_untracked_next_hop_does_not_take_the_link_of_a_promoted_repair() {
     let uni = |gw: &str| NexthopUni::new(gw.parse().unwrap(), 20, vec![]);

@@ -1383,6 +1383,10 @@ impl Loop {
                         self.told.remove(&nh);
                         self.queue_updates();
                     }
+                    crate::rib::Message::NexthopUnregister { proto, vrf_id, nh } => {
+                        self.rib.nht.unregister(&proto, vrf_id, nh);
+                        self.told.remove(&nh);
+                    }
                     _ => {}
                 }
             } else if let Some((nh, r)) = self.updates.pop_front() {
@@ -1657,7 +1661,6 @@ async fn a_new_loopback_route_is_not_attached_to_a_promoted_repair() {
 /// and follows it when it moves under a repair that stays.
 #[tokio::test]
 async fn a_route_behind_the_peer_is_not_attached_to_a_promoted_repair() {
-    const BEHIND: &str = "10.99.0.0/24";
     for shards in [1, 2] {
         for first in [false, true] {
             let mut l = Loop::new(shards);
@@ -1680,6 +1683,170 @@ async fn a_route_behind_the_peer_is_not_attached_to_a_promoted_repair() {
                     "N={shards}, first {first}, promoted {promoted}, by {gateway}"
                 );
             }
+        }
+    }
+}
+
+/// Bind an IPv4-unicast `table-map` that sets the next hop `nh` (or, with
+/// `None`, denies), or unbind it, and run it over the Loc-RIB as a commit
+/// or a policy edit does.
+fn table_map(bgp: &mut Bgp, map: Option<Option<&str>>) {
+    use crate::bgp::route::BgpTableMap;
+    use crate::policy::{PolicyAction, PolicyList, SetNextHop};
+    match map {
+        Some(nh) => {
+            let mut policy = PolicyList::default();
+            policy.entry(10).action = match nh {
+                Some(_) => PolicyAction::Permit,
+                None => PolicyAction::Deny,
+            };
+            policy.entry(10).set_next_hop = nh.map(|nh| SetNextHop::Address(addr(nh)));
+            let map = BgpTableMap {
+                name: Some("TM".into()),
+                policy: Some(policy),
+            };
+            bgp.local_rib.table_map.insert(V4U, map);
+        }
+        None => {
+            bgp.local_rib.table_map.remove(&V4U);
+        }
+    }
+    bgp.table_map_resync(V4U);
+}
+
+/// Next hops two hops away that only a `table-map` names.
+const FAR: &str = "10.0.0.44";
+const FAR2: &str = "10.0.0.45";
+const BEHIND: &str = "10.99.0.0/24";
+
+/// A next hop a `table-map` sets is attached to the egress it resolves to,
+/// as one that was received is: the kernel cannot reach a gateway that is
+/// not on the link it is given. The route follows the IGP, leaves the FIB
+/// with the IGP's route to the next hop, and comes back with it.
+#[tokio::test]
+async fn a_next_hop_a_table_map_sets_is_attached_and_follows_the_igp() {
+    let far = &format!("{FAR}/32");
+    for shards in [1, 2] {
+        for map_first in [false, true] {
+            let case = format!("N={shards}, map first {map_first}");
+            let mut l = Loop::new(shards);
+            let (peer, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+            l.ospf(LOOPBACK, SPINE_LINK, 20).await;
+            l.ospf(far, SPINE_LINK, 20).await;
+            if map_first {
+                table_map(&mut l.bgp, Some(Some(FAR)));
+            }
+            announce(&mut l.bgp, peer, &[BEHIND], SPINE_LO);
+            l.converge().await;
+            table_map(&mut l.bgp, Some(Some(FAR)));
+            l.converge().await;
+            for (gateway, ifindex, cost) in [
+                (SPINE_LINK, 7, 20),
+                ("10.1.2.1", 8, 30),
+                // Another link at the same cost.
+                (SPINE_LINK, 7, 30),
+            ] {
+                l.ospf(far, gateway, cost).await;
+                l.converge().await;
+                assert_eq!(
+                    rib_tests::bgp_legs(&l.rib, BEHIND),
+                    [(addr(gateway), Some(ifindex), Some(addr(FAR)))],
+                    "{case}, OSPF by {gateway}"
+                );
+            }
+            l.del(far, rib_tests::ospf(SPINE_LINK, 30)).await;
+            l.converge().await;
+            assert_eq!(
+                rib_tests::rows(&l.rib, BEHIND),
+                [(crate::rib::RibType::Bgp, false)],
+                "{case}: no route to the next hop"
+            );
+            l.ospf(far, SPINE_LINK, 20).await;
+            l.converge().await;
+            assert_eq!(l.egress(BEHIND), [7], "{case}: the route is back");
+            assert_eq!(
+                rib_tests::rows(&l.rib, BEHIND),
+                [(crate::rib::RibType::Bgp, true)],
+                "{case}: the route is back"
+            );
+        }
+    }
+}
+
+/// BGP holds the next hop a `table-map` sets for as long as a route is
+/// installed through it, and no longer: not after the map sets another,
+/// denies the route or goes, nor after the route itself has gone.
+#[tokio::test]
+async fn the_next_hop_of_a_table_map_is_tracked_while_a_route_uses_it() {
+    let tracked = |l: &Loop, nh: &str| {
+        let rib = l.rib.nht.entries.contains_key(&(0, addr(nh)));
+        let bgp = l.bgp.nexthop_cache.entries.contains_key(&(0, addr(nh)));
+        assert_eq!(rib, bgp, "{nh}: the RIB and BGP disagree");
+        rib
+    };
+    const BEHIND2: &str = "10.98.0.0/24";
+    for shards in [1, 2] {
+        let mut l = Loop::new(shards);
+        let (peer, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+        for lo in [SPINE_LO, FAR, FAR2] {
+            l.ospf(&format!("{lo}/32"), SPINE_LINK, 20).await;
+        }
+        announce(&mut l.bgp, peer, &[BEHIND, BEHIND2], SPINE_LO);
+        l.converge().await;
+        assert!(!tracked(&l, FAR), "N={shards}: no map");
+        for (what, map, far, far2) in [
+            ("set", Some(Some(FAR)), true, false),
+            ("another", Some(Some(FAR2)), false, true),
+            ("back", Some(Some(FAR)), true, false),
+            ("deny", Some(None), false, false),
+            ("set again", Some(Some(FAR)), true, false),
+            ("unbound", None, false, false),
+            // The next hop the route came with: tracked for the route.
+            ("the same", Some(Some(SPINE_LO)), false, false),
+            ("at last", Some(Some(FAR)), true, false),
+        ] {
+            table_map(&mut l.bgp, map);
+            l.converge().await;
+            assert_eq!(tracked(&l, FAR), far, "N={shards}, {what}: {FAR}");
+            assert_eq!(tracked(&l, FAR2), far2, "N={shards}, {what}: {FAR2}");
+            assert!(
+                tracked(&l, SPINE_LO),
+                "N={shards}, {what}: the received one"
+            );
+        }
+        withdraw(&mut l.bgp, peer, &[BEHIND]);
+        l.converge().await;
+        assert!(tracked(&l, FAR), "N={shards}: {BEHIND2} uses it");
+        withdraw(&mut l.bgp, peer, &[BEHIND2]);
+        l.converge().await;
+        assert!(!tracked(&l, FAR), "N={shards}: no route is left");
+        assert!(!tracked(&l, SPINE_LO), "N={shards}: no route is left");
+    }
+}
+
+/// Deleting a neighbor releases the next hops of its routes, the received
+/// one and the one a `table-map` set, as the loss of its session does.
+#[tokio::test]
+async fn deleting_a_neighbor_releases_the_next_hops_of_its_routes() {
+    for shards in [1, 2] {
+        for mapped in [false, true] {
+            let case = format!("N={shards}, table-map {mapped}");
+            let mut l = Loop::new(shards);
+            let (peer, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+            for lo in [SPINE_LO, FAR] {
+                l.ospf(&format!("{lo}/32"), SPINE_LINK, 20).await;
+            }
+            if mapped {
+                table_map(&mut l.bgp, Some(Some(FAR)));
+            }
+            announce(&mut l.bgp, peer, &[BEHIND], SPINE_LO);
+            l.converge().await;
+            assert_eq!(l.rib.nht.entries.len(), 1 + mapped as usize, "{case}");
+            crate::bgp::config::remove_peer_full(&mut l.bgp, addr(SPINE_LO)).unwrap();
+            l.converge().await;
+            assert!(rib_tests::rows(&l.rib, BEHIND).is_empty(), "{case}");
+            assert!(l.bgp.nexthop_cache.entries.is_empty(), "{case}: BGP");
+            assert!(l.rib.nht.entries.is_empty(), "{case}: the RIB");
         }
     }
 }
