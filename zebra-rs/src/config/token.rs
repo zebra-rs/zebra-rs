@@ -9,6 +9,9 @@ pub enum Token {
     LeftBracket,
     RightBracket,
     SemiColon,
+    /// Characters that are no part of the format, and are skipped. Kept
+    /// for `--check-config` to say so ([`tokens_at`]).
+    Dropped(String),
 }
 
 /// Split the block format into its tokens.
@@ -16,7 +19,10 @@ pub enum Token {
 /// With `--feature sonic` a word is everything up to the end of its
 /// statement (`tokenizer_whole`). Without it the tokenizer is the one it
 /// was (`tokenizer_classic`), with its narrower idea of a word.
-pub fn tokenizer(input: String) -> Vec<Token> {
+///
+/// Each token is given with the byte of `input` it begins at, and what
+/// was skipped between the words is a token too ([`Token::Dropped`]).
+pub fn tokens_at(input: &str) -> Vec<(usize, Token)> {
     if super::sonic::enabled() {
         tokenizer_whole(input)
     } else {
@@ -24,11 +30,33 @@ pub fn tokenizer(input: String) -> Vec<Token> {
     }
 }
 
-fn tokenizer_classic(input: String) -> Vec<Token> {
-    let mut tokens = Vec::<Token>::new();
-    let mut chars = input.chars().peekable();
+/// The tokens of `input` without what was skipped.
+#[cfg(test)]
+fn tokenizer(input: String) -> Vec<Token> {
+    tokens_at(&input)
+        .into_iter()
+        .map(|(_, token)| token)
+        .filter(|token| !matches!(token, Token::Dropped(_)))
+        .collect()
+}
 
-    while let Some(ch) = chars.next() {
+/// Note `text`, skipped at byte `at`: with what was skipped right before
+/// it, when there is such.
+fn dropped(tokens: &mut Vec<(usize, Token)>, at: usize, text: &str) {
+    if let Some((start, Token::Dropped(before))) = tokens.last_mut()
+        && *start + before.len() == at
+    {
+        before.push_str(text);
+        return;
+    }
+    tokens.push((at, Token::Dropped(text.to_string())));
+}
+
+fn tokenizer_classic(input: &str) -> Vec<(usize, Token)> {
+    let mut tokens = Vec::<(usize, Token)>::new();
+    let mut chars = input.char_indices().peekable();
+
+    while let Some((at, ch)) = chars.next() {
         match ch {
             ch if ch.is_whitespace() => {
                 continue;
@@ -52,7 +80,7 @@ fn tokenizer_classic(input: String) -> Vec<Token> {
                 // which then failed to open at the wrong cwd.
                 let s: String = iter::once(ch)
                     .chain(from_fn(|| {
-                        chars.by_ref().next_if(|c| {
+                        let word = chars.by_ref().next_if(|(_, c)| {
                             c.is_alphabetic()
                                 || c.is_ascii_digit()
                                 || c == &'_'
@@ -60,37 +88,46 @@ fn tokenizer_classic(input: String) -> Vec<Token> {
                                 || c == &'-'
                                 || c == &'/'
                                 || c == &':'
-                        })
+                        });
+                        word.map(|(_, c)| c)
                     }))
                     .collect();
-                tokens.push(Token::String(s));
+                tokens.push((at, Token::String(s)));
             }
             '"' => {
-                let _s: String = chars
-                    .by_ref()
-                    .take_while(|c| c.is_alphabetic() || c.is_ascii_digit() || c == &'.')
-                    .collect();
+                // Skipped with the letters after it, and with the one
+                // character that ends them, whichever it is.
+                let mut text = String::from(ch);
+                for (_, c) in chars.by_ref() {
+                    text.push(c);
+                    if !(c.is_alphabetic() || c.is_ascii_digit() || c == '.') {
+                        break;
+                    }
+                }
+                dropped(&mut tokens, at, &text);
             }
             '#' => {
-                let s: String = chars.by_ref().take_while(|c| c != &'\n').collect();
-                tokens.push(Token::Comment(s));
+                let s: String = chars
+                    .by_ref()
+                    .map(|(_, c)| c)
+                    .take_while(|c| c != &'\n')
+                    .collect();
+                tokens.push((at, Token::Comment(s)));
             }
-            '{' => {
-                tokens.push(Token::LeftBrace);
-            }
-            '}' => tokens.push(Token::RightBrace),
-            '[' => tokens.push(Token::LeftBracket),
-            ']' => tokens.push(Token::RightBracket),
-            ';' => tokens.push(Token::SemiColon),
-            _ => {}
+            '{' => tokens.push((at, Token::LeftBrace)),
+            '}' => tokens.push((at, Token::RightBrace)),
+            '[' => tokens.push((at, Token::LeftBracket)),
+            ']' => tokens.push((at, Token::RightBracket)),
+            ';' => tokens.push((at, Token::SemiColon)),
+            _ => dropped(&mut tokens, at, ch.encode_utf8(&mut [0; 4])),
         }
     }
     tokens
 }
 
-fn tokenizer_whole(input: String) -> Vec<Token> {
-    let mut tokens = Vec::<Token>::new();
-    let mut chars = input.chars().peekable();
+fn tokenizer_whole(input: &str) -> Vec<(usize, Token)> {
+    let mut tokens = Vec::<(usize, Token)>::new();
+    let mut chars = input.char_indices().peekable();
     // Whether a statement has begun and not ended: a word has been read
     // since the last `;`, `{` or `}`. A `#` there is the start of a
     // value (`description port #3`), which the writer put down as it
@@ -105,22 +142,27 @@ fn tokenizer_whole(input: String) -> Vec<Token> {
     // not begin a statement with it (`Config::write`).
     let mut in_statement = false;
 
-    while let Some(ch) = chars.next() {
+    while let Some((at, ch)) = chars.next() {
         match ch {
             ch if ch.is_whitespace() => {
                 continue;
             }
             '{' | '}' | ';' => {
                 in_statement = false;
-                tokens.push(match ch {
+                let token = match ch {
                     '{' => Token::LeftBrace,
                     '}' => Token::RightBrace,
                     _ => Token::SemiColon,
-                });
+                };
+                tokens.push((at, token));
             }
             '#' if !in_statement => {
-                let s: String = chars.by_ref().take_while(|c| c != &'\n').collect();
-                tokens.push(Token::Comment(s));
+                let s: String = chars
+                    .by_ref()
+                    .map(|(_, c)| c)
+                    .take_while(|c| c != &'\n')
+                    .collect();
+                tokens.push((at, Token::Comment(s)));
             }
             _ => {
                 // A word: everything up to whitespace or the `;`, `{` or
@@ -136,10 +178,11 @@ fn tokenizer_whole(input: String) -> Vec<Token> {
                     .chain(from_fn(|| {
                         chars
                             .by_ref()
-                            .next_if(|c| !c.is_whitespace() && !matches!(c, ';' | '{' | '}'))
+                            .next_if(|(_, c)| !c.is_whitespace() && !matches!(c, ';' | '{' | '}'))
+                            .map(|(_, c)| c)
                     }))
                     .collect();
-                tokens.push(Token::String(s));
+                tokens.push((at, Token::String(s)));
                 in_statement = true;
             }
         }
