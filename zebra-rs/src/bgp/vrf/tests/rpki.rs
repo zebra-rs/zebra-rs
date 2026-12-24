@@ -57,7 +57,7 @@ pub(super) struct Vrf {
     /// The default instance's end of the VRF's inbox. The task runs
     /// while it is held.
     inbox: BgpVrfInbox,
-    rib: mpsc::UnboundedReceiver<RibInbound>,
+    pub(super) rib: mpsc::UnboundedReceiver<RibInbound>,
     global: mpsc::UnboundedReceiver<BgpGlobalMsg>,
     /// Whether each prefix is installed, as far as the RIB was told.
     fib: BTreeMap<IpNet, bool>,
@@ -178,7 +178,7 @@ impl Vrf {
     /// `from` sends `prefix` with AS_PATH `path` and next hop `nh`: one
     /// UPDATE through `route_from_peer()`, as the neighbor's FSM runs it
     /// in a VRF's task.
-    fn announce(&mut self, from: usize, prefix: &str, path: &str, nh: &str) {
+    pub(super) fn announce(&mut self, from: usize, prefix: &str, path: &str, nh: &str) {
         self.announce_with(from, prefix, path, nh, |_| {});
     }
 
