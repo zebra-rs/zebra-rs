@@ -1771,3 +1771,18 @@ fn save_leaves_the_copy_out() {
     // What is running still has it.
     assert!(running(&cm).contains("sonic PORT Ethernet0\n"));
 }
+
+/// `--check-config` says of a file with `sonic` in it what the daemon
+/// does with it at start: the file is refused, and not for `sonic` alone.
+#[test]
+fn a_config_file_with_sonic_in_it_is_no_valid_one() {
+    let cm = manager("check");
+    let own = "set system hostname r1\n";
+    assert_eq!(cm.check_document(own), Vec::new());
+    let problems = cm.check_document(&format!("{own}set sonic PORT Ethernet0 mtu 9100\n"));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].message.contains("copy of CONFIG_DB"),
+        "{problems:?}"
+    );
+}

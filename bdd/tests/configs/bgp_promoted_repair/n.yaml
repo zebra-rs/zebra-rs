@@ -1,0 +1,53 @@
+# n: the short way from s to d.
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.2/32
+- if-name: to-s
+  ipv4:
+    address: 10.0.12.2/30
+- if-name: to-d
+  ipv4:
+    address: 10.0.24.1/30
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: n
+    is-type: level-2-only
+    segment-routing: mpls
+    fast-reroute: ti-lfa
+    te-router-id: 10.0.0.2
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 200
+    - if-name: to-s
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 10
+    - if-name: to-d
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 10
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.0.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.0.0.4
+      remote-as: 65004
+      ebgp-multihop: 5
+      update-source: 10.0.0.2
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true

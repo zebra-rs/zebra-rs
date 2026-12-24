@@ -1,0 +1,110 @@
+# d: announces the subnets of lan0 and lan1 over eBGP between the
+# loopbacks, and that of cust0 as VPNv4 to s. IS-IS carries the loopbacks
+# and none of those subnets. svc0 is a second loopback, which no route is
+# announced with as its next hop.
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:100
+      export:
+      - 65000:100
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.4/32
+- if-name: svc0
+  ipv4:
+    address: 10.0.0.44/32
+- if-name: to-n
+  ipv4:
+    address: 10.0.24.2/30
+- if-name: to-b
+  ipv4:
+    address: 10.0.34.2/30
+- if-name: lan0
+  ipv4:
+    address: 10.99.0.1/24
+- if-name: lan1
+  ipv4:
+    address: 10.98.0.1/24
+- if-name: cust0
+  vrf: cust
+  ipv4:
+    address: 10.50.4.1/24
+router:
+  isis:
+    net: 49.0000.0000.0000.0004.00
+    hostname: d
+    is-type: level-2-only
+    segment-routing: mpls
+    fast-reroute: ti-lfa
+    te-router-id: 10.0.0.4
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 400
+    - if-name: svc0
+      ipv4:
+        enabled: true
+    - if-name: to-n
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 10
+    - if-name: to-b
+      circuit-type: level-2-only
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 1000
+  bgp:
+    global:
+      as: 65004
+      router-id: 10.0.0.4
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.0.0.1
+      remote-as: 65001
+      ebgp-multihop: 5
+      update-source: 10.0.0.4
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: vpnv4
+        enabled: true
+    - remote-address: 10.0.0.2
+      remote-as: 65001
+      ebgp-multihop: 5
+      update-source: 10.0.0.4
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    - remote-address: 10.0.0.3
+      remote-as: 65001
+      ebgp-multihop: 5
+      update-source: 10.0.0.4
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.99.0.0/24
+      - prefix: 10.98.0.0/24
+    vrf:
+    - name: cust
+      rd: 65004:1
+      afi-safi:
+        ipv4:
+          redistribute:
+            connected: {}

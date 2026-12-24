@@ -118,6 +118,27 @@ struct Arg {
 
     #[arg(
         long,
+        help = "Print the configuration schema (the tree a YAML or JSON config is checked against, with the --feature set) as JSON and exit; nothing is started"
+    )]
+    dump_schema: bool,
+
+    #[arg(
+        long,
+        value_name = "FILENAME",
+        help = "Check a configuration file (CLI, JSON, YAML or set/delete; - for standard input) as a commit would, and exit: 0 valid, 1 invalid, 2 not checked. Nothing is started"
+    )]
+    check_config: Option<String>,
+
+    #[arg(
+        long,
+        value_enum,
+        help = "Report format of --check-config",
+        default_value = "text"
+    )]
+    check_format: config::CheckFormat,
+
+    #[arg(
+        long,
         help = "VTY gRPC listen address. Forms: unix:NAME (Linux abstract socket), unix:/PATH (filesystem socket) or tcp:HOST:PORT",
         default_value = "unix:zebra-rs/vty"
     )]
@@ -243,6 +264,23 @@ fn start_failed(e: &anyhow::Error) -> ! {
 
 fn main() {
     let arg = Arg::parse();
+
+    // Offline modes: the schema alone, before any daemon state.
+    if arg.dump_schema || arg.check_config.is_some() {
+        if let Err(e) = config::yang_path_given(&arg.yang_path) {
+            eprintln!("zebra-rs: {e:#}");
+            std::process::exit(config::OFFLINE_EXIT_ERROR);
+        }
+        let Some(yang_path) = yang_path(&arg) else {
+            eprintln!("zebra-rs: Can't find YANG load path");
+            std::process::exit(config::OFFLINE_EXIT_ERROR);
+        };
+        let code = match &arg.check_config {
+            Some(file) => config::check_config(yang_path, &arg.feature, file, arg.check_format),
+            None => config::dump_schema(yang_path, &arg.feature),
+        };
+        std::process::exit(code);
+    }
 
     // Daemonize before building the tokio runtime. A failure of it is
     // still said on the terminal: what can fail in there comes before the
