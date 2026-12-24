@@ -1,0 +1,67 @@
+# Z2 (AS 65012), a leaf. VRF red is L3VNI 4000 over VXLAN, its VTEP the
+# address of the link to the other leaf, which is also the EVPN session's.
+# The link to its CE is in the VRF, with the CE as the VRF's neighbor.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:4000
+      export:
+      - 65000:4000
+bridge:
+- name: br4000
+vxlan:
+- name: vni4000
+  vni: 4000
+  local-address: 192.168.12.2
+  bridge: br4000
+interface:
+- if-name: leaf
+  ipv4:
+    address: 192.168.12.2/24
+- if-name: ce
+  vrf: red
+  ipv4:
+    address: 10.1.2.0/31
+- if-name: br4000
+  vrf: red
+router:
+  bgp:
+    global:
+      as: 65012
+      router-id: 192.168.12.2
+    timer:
+      adv-interval:
+        ebgp: 0
+    neighbor:
+    - remote-address: 192.168.12.1
+      remote-as: 65011
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      kernel-route-exchange: true
+      encapsulation: vxlan
+      vtep-source: 192.168.12.2
+    vrf:
+    - name: red
+      rd: 65012:4000
+      encapsulation: vxlan
+      evpn:
+        advertise-ipv4: true
+        l3vni: 4000
+        router-mac: 02:00:00:40:00:02
+      neighbor:
+      - remote-address: 10.1.2.1
+        remote-as: 65102
+        timers:
+          advertisement-interval: 0
+        afi-safi:
+        - name: ipv4
+          enabled: true
