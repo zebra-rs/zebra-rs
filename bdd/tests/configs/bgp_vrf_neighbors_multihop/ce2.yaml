@@ -1,0 +1,22 @@
+# ce2 — announces 10.99.2.0/24 to pe.
+interface:
+- if-name: to-pe
+  ipv4:
+    address: 10.1.2.2/30
+router:
+  bgp:
+    global:
+      as: 65012
+      router-id: 10.1.2.2
+    neighbor:
+    - remote-address: 10.1.2.1
+      remote-as: 65001
+      ebgp-multihop: 5
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.99.2.0/24
