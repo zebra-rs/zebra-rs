@@ -3834,7 +3834,7 @@ impl Bgp {
 
         // Re-run best-path so any remaining candidate at (rd, prefix)
         // becomes the new selected winner. Pass that result to
-        // `route_advertise_to_peers` — empty `selected` triggers the
+        // `route_withdraw_local_path` — empty `selected` triggers the
         // Withdraw branch there (`peer.adj_out` cleanup, MP_UNREACH
         // emit).
         let selected = self.shard.select_best_path_vpn(&rd, prefix);
@@ -3894,11 +3894,12 @@ impl Bgp {
             vrf_transport_v6: None,
             as_sets_withdraw: self.as_sets_withdraw,
         };
-        super::route::route_advertise_to_peers(
+        let removed_n = removed.len();
+        super::route::route_withdraw_local_path(
             Some(rd),
             prefix,
             &selected,
-            /* source peer */ 0,
+            removed,
             &mut top,
             &mut self.peers,
         );
@@ -3908,7 +3909,7 @@ impl Bgp {
             vrf = %vrf,
             %prefix,
             rd = %rd,
-            removed = removed.len(),
+            removed = removed_n,
             winners = selected.len(),
             "bgp: export withdrawn from LocalRib.v4vpn and PE peers",
         );
@@ -3992,6 +3993,11 @@ impl Bgp {
             &mut top,
             &mut self.peers,
         );
+        // The plain fan-out leaves the ADD-PATH neighbors out: withdraw the
+        // removed path from them by its path-id.
+        for gone in &removed {
+            super::route::route_withdraw_vpnv6_addpath(rd, prefix, gone, &mut self.peers);
+        }
 
         bgp_vpn_trace!(
             self.tracing,
@@ -9302,7 +9308,7 @@ impl Bgp {
                     vxlan_vtep: None,
                 };
 
-                let (_, selected, _gen) = self.shard.update(Some(rd), prefix, rib);
+                let (_, selected, local_id) = self.shard.update(Some(rd), prefix, rib);
                 let selected_len = selected.len();
 
                 // Local intra-router leak. The remote-VPNv4 ingress
@@ -9334,7 +9340,7 @@ impl Bgp {
                 }
 
                 // Fan out the new VPNv4 winner to PE peers via the
-                // existing `route_advertise_to_peers` helper. The
+                // `route_advertise_local_path` helper. The
                 // helper iterates Established peers matching
                 // (Afi=Ip, Safi=MplsVpn), runs split-horizon +
                 // outbound policy + RTC, and pushes to each peer's
@@ -9361,11 +9367,11 @@ impl Bgp {
                     vrf_transport_v6: None,
                     as_sets_withdraw: self.as_sets_withdraw,
                 };
-                super::route::route_advertise_to_peers(
+                super::route::route_advertise_local_path(
                     Some(rd),
                     prefix,
                     &selected,
-                    /* source peer */ 0,
+                    local_id,
                     &mut top,
                     &mut self.peers,
                 );
@@ -9526,7 +9532,9 @@ impl Bgp {
                     vxlan_vtep: None,
                 };
 
-                let (_, selected, _gen) = self.shard.update_v6vpn(rd, prefix, rib);
+                let mut addpath_rib = rib.clone();
+                let (_, selected, local_id) = self.shard.update_v6vpn(rd, prefix, rib);
+                addpath_rib.local_id = local_id;
                 let winners = selected.len();
 
                 // Local intra-router leak — the v6 analog of the VPNv4
@@ -9577,6 +9585,14 @@ impl Bgp {
                     rd,
                     prefix,
                     &selected,
+                    &mut top,
+                    &mut self.peers,
+                );
+                // The plain fan-out leaves the ADD-PATH neighbors out.
+                super::route::route_advertise_to_peers_vpnv6_addpath(
+                    rd,
+                    prefix,
+                    &addpath_rib,
                     &mut top,
                     &mut self.peers,
                 );
@@ -10582,6 +10598,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/addpath_local_routes.rs"]
+mod addpath_local_routes_tests;
 
 #[cfg(test)]
 #[path = "tests/addpath_nht_review.rs"]

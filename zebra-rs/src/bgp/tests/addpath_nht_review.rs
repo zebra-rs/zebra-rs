@@ -55,9 +55,9 @@ const LU6: AfiSafi = AfiSafi {
     safi: Safi::MplsLabel,
 };
 
-type Rx = mpsc::UnboundedReceiver<bytes::BytesMut>;
+pub(super) type Rx = mpsc::UnboundedReceiver<bytes::BytesMut>;
 
-fn fresh_bgp() -> Bgp {
+pub(super) fn fresh_bgp() -> Bgp {
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
     let (_rib_rx_tx, rib_rx) = mpsc::unbounded_channel();
     let client =
@@ -90,7 +90,7 @@ fn fresh_bgp() -> Bgp {
 
 /// An Established neighbor of AS 65001 with `fams` negotiated both ways
 /// and AddPath send on `addpath`, enrolled in the update-groups.
-fn add_peer(
+pub(super) fn add_peer(
     bgp: &mut Bgp,
     addr: &str,
     remote_as: u32,
@@ -170,7 +170,7 @@ fn split(bgp: &mut Bgp) -> (BgpTop<'_>, &mut PeerMap) {
 }
 
 /// A RIB next-hop reply: `nh` resolves, or stops resolving.
-fn resolve(bgp: &mut Bgp, nh: &str, reachable: bool) {
+pub(super) fn resolve(bgp: &mut Bgp, nh: &str, reachable: bool) {
     let resolution = NexthopResolution {
         reachable,
         metric: 0,
@@ -183,7 +183,7 @@ fn resolve(bgp: &mut Bgp, nh: &str, reachable: bool) {
 }
 
 /// A received IPv4-unicast UPDATE for `prefix` from `from`.
-fn announce_v4(bgp: &mut Bgp, from: usize, prefix: &str, path: &str, nh: &str) {
+pub(super) fn announce_v4(bgp: &mut Bgp, from: usize, prefix: &str, path: &str, nh: &str) {
     let mut packet = UpdatePacket::new();
     packet.bgp_attr = Some(BgpAttr {
         origin: Some(Origin::Igp),
@@ -216,7 +216,7 @@ fn held_v4(bgp: &Bgp, ident: usize, prefix: &str) -> Vec<u32> {
 }
 
 /// The path-ids of `ident`'s IPv4-unicast withdraws, parsed as AddPath.
-fn withdrawn_v4(rx: &mut Rx) -> Vec<u32> {
+pub(super) fn withdrawn_v4(rx: &mut Rx) -> Vec<u32> {
     let mut opt = ParseOption::default();
     opt.add_path.entry(V4U).or_default().recv = true;
     let mut ids = Vec::new();
@@ -311,7 +311,7 @@ async fn v4_addpath_neighbor_is_not_sent_a_path_whose_next_hop_is_unresolved() {
 
 /// The forwarding plane confirms a hold on `prefix` (a `RouteOffload`
 /// ack): mark it and release, as the RIB reply handler does.
-fn fib_ack(bgp: &mut Bgp, prefix: &str) {
+pub(super) fn fib_ack(bgp: &mut Bgp, prefix: &str) {
     let prefix: ipnet::IpNet = prefix.parse().unwrap();
     assert!(
         crate::bgp::route::fib_pending_blocks_sync(&bgp.local_rib, prefix),
