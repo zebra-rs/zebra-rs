@@ -1110,17 +1110,6 @@ fn vrf_track_nexthops(
     }
 }
 
-/// Reconcile the kernel FIB state for `prefix` with the BGP best-path
-/// outcome. `selected` is the `select_best_path` return: at most one
-/// `BgpRib` after best-path selection. Empty means every candidate
-/// just disappeared — emit a withdraw.
-///
-/// In a per-VRF task this is the single install path for `rd == None`
-/// winners: imported VPN routes (carried in `bgp.vrf_transport_v4`)
-/// install their labelled tunnel entry, CE-learned routes install the
-/// plain next-hop entry, so whichever wins best-path is programmed
-/// correctly. On the global instance `vrf_transport_v4` is `None`, so
-/// this is plain IPv4 unicast install (VPNv4 / EVPN take other paths).
 /// Extend a single-next-hop FIB entry into an ECMP set from the rest of
 /// the multipath selection.
 ///
@@ -1196,11 +1185,45 @@ fn widen_to_multipath(entry: &mut rib::entry::RibEntry, rest: &[BgpRib], v6: boo
     }
 }
 
+/// The resolved transport of an imported VPN winner, from the VRF's
+/// per-candidate map (`BgpTop::vrf_transport_v4`). Keyed by the winner's own `remote_id`, so the
+/// lookup follows best-path: when a CE route that beat the import
+/// withdraws, the import that now wins finds its transport even though
+/// no import event ran since. `None` for a winner that is not imported
+/// (CE-learned, redistributed, `network`) — those install plain entries
+/// — and on the global instance.
+pub(crate) fn vrf_winner_transport_v4<'a>(
+    store: Option<&'a BTreeMap<(Ipv4Net, u32), Vec<rib::nht::ResolvedNexthop>>>,
+    prefix: Ipv4Net,
+    best: Option<&BgpRib>,
+) -> Option<&'a [rib::nht::ResolvedNexthop]> {
+    let best = best.filter(|b| b.vrf_imported)?;
+    store?.get(&(prefix, best.remote_id)).map(|v| v.as_slice())
+}
+
+/// IPv6 twin of [`vrf_winner_transport_v4`].
+pub(crate) fn vrf_winner_transport_v6<'a>(
+    store: Option<&'a BTreeMap<(Ipv6Net, u32), Vec<rib::nht::ResolvedNexthop>>>,
+    prefix: Ipv6Net,
+    best: Option<&BgpRib>,
+) -> Option<&'a [rib::nht::ResolvedNexthop]> {
+    let best = best.filter(|b| b.vrf_imported)?;
+    store?.get(&(prefix, best.remote_id)).map(|v| v.as_slice())
+}
+
+/// Reconcile the kernel FIB state for `prefix` with the BGP best-path
+/// outcome. `selected` is the `select_best_path` return: at most one
+/// `BgpRib` after best-path selection. Empty means every candidate
+/// just disappeared — emit a withdraw.
+///
+/// In a per-VRF task this is the single install path for `rd == None`
+/// winners: an imported VPN route installs its labelled tunnel entry
+/// from its own transport ([`vrf_winner_transport_v4`]), CE-learned
+/// routes install the plain next-hop entry, so whichever wins best-path
+/// is programmed correctly. On the global instance `vrf_transport_v4`
+/// is `None`, so this is plain IPv4 unicast install (VPNv4 / EVPN take
+/// other paths).
 pub(super) fn fib_install_v4(bgp: &mut super::peer::BgpTop, prefix: Ipv4Net, selected: &[BgpRib]) {
-    let transport = bgp
-        .vrf_transport_v4
-        .and_then(|m| m.get(&prefix))
-        .map(|v| v.as_slice());
     let best = table_map_apply(
         &bgp.local_rib.table_map,
         *bgp.router_id,
@@ -1208,6 +1231,7 @@ pub(super) fn fib_install_v4(bgp: &mut super::peer::BgpTop, prefix: Ipv4Net, sel
         selected.first(),
     );
     let best = best.as_deref();
+    let transport = vrf_winner_transport_v4(bgp.vrf_transport_v4, prefix, best);
     nht_track_table_map(bgp, IpNet::V4(prefix), selected.first(), best);
     // The winner's NHT resolution (global instance only): carries the
     // SRv6 segment list to inherit when the next-hop is covered by an
@@ -1455,10 +1479,6 @@ pub(super) fn fib_installable_v4(
     prefix: Ipv4Net,
     selected: &[BgpRib],
 ) -> bool {
-    let transport = bgp
-        .vrf_transport_v4
-        .and_then(|m| m.get(&prefix))
-        .map(|v| v.as_slice());
     let best = table_map_apply(
         &bgp.local_rib.table_map,
         *bgp.router_id,
@@ -1466,6 +1486,7 @@ pub(super) fn fib_installable_v4(
         selected.first(),
     );
     let best = best.as_deref();
+    let transport = vrf_winner_transport_v4(bgp.vrf_transport_v4, prefix, best);
     let nht_transport = winner_nht_transport(bgp, best);
     best.and_then(|b| select_fib_entry_v4(b, transport, nht_transport))
         .is_some()
@@ -1478,10 +1499,6 @@ pub(super) fn fib_installable_v6(
     prefix: Ipv6Net,
     selected: &[BgpRib],
 ) -> bool {
-    let transport = bgp
-        .vrf_transport_v6
-        .and_then(|m| m.get(&prefix))
-        .map(|v| v.as_slice());
     let best = table_map_apply(
         &bgp.local_rib.table_map,
         *bgp.router_id,
@@ -1489,6 +1506,7 @@ pub(super) fn fib_installable_v6(
         selected.first(),
     );
     let best = best.as_deref();
+    let transport = vrf_winner_transport_v6(bgp.vrf_transport_v6, prefix, best);
     let nht_transport = winner_nht_transport(bgp, best);
     best.and_then(|b| select_fib_entry_v6(b, transport, nht_transport))
         .is_some()
@@ -1498,10 +1516,6 @@ pub(super) fn fib_installable_v6(
 /// `rd == None` v6 winners in a VRF (imported VPNv6 labelled entry vs
 /// CE plain entry), and plain v6 unicast install on the global instance.
 pub(super) fn fib_install_v6(bgp: &mut super::peer::BgpTop, prefix: Ipv6Net, selected: &[BgpRib]) {
-    let transport = bgp
-        .vrf_transport_v6
-        .and_then(|m| m.get(&prefix))
-        .map(|v| v.as_slice());
     let best = table_map_apply(
         &bgp.local_rib.table_map,
         *bgp.router_id,
@@ -1509,6 +1523,7 @@ pub(super) fn fib_install_v6(bgp: &mut super::peer::BgpTop, prefix: Ipv6Net, sel
         selected.first(),
     );
     let best = best.as_deref();
+    let transport = vrf_winner_transport_v6(bgp.vrf_transport_v6, prefix, best);
     nht_track_table_map(bgp, IpNet::V6(prefix), selected.first(), best);
     // The winner's NHT resolution (global instance only) — see
     // `fib_install_v4`.

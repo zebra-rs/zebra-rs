@@ -2511,17 +2511,26 @@ pub struct BgpTop<'a> {
     /// in per-VRF tasks and the local-origination/advertise BgpTops
     /// (no gating there).
     pub nexthop_cache: Option<&'a mut super::nht::NexthopCache>,
-    /// Per-VRF imported-route transport maps, keyed by prefix. `Some`
-    /// only inside a `BgpVrf` task; they let `fib_install_v4`/`v6`
-    /// program an imported VPN winner's `{transport,service}` labelled
-    /// tunnel entry instead of the plain next-hop entry, so CE-learned
-    /// and imported routes arbitrate through one install path. `None`
-    /// on the global instance (plain unicast / VPN take other paths).
+    /// Per-VRF imported-route transport maps, keyed by prefix and the
+    /// imported candidate's `remote_id`. `Some` only inside a `BgpVrf`
+    /// task; they let `fib_install_v4`/`v6` program an imported VPN
+    /// winner's `{transport,service}` labelled tunnel entry instead of
+    /// the plain next-hop entry, so CE-learned and imported routes
+    /// arbitrate through one install path. The winner is looked up by
+    /// its own id, so whichever candidate best-path picks — also after
+    /// a CE route withdraws — finds its own transport. `None` on the
+    /// global instance (plain unicast / VPN take other paths).
     pub vrf_transport_v4: Option<
-        &'a std::collections::BTreeMap<ipnet::Ipv4Net, Vec<crate::rib::nht::ResolvedNexthop>>,
+        &'a std::collections::BTreeMap<
+            (ipnet::Ipv4Net, u32),
+            Vec<crate::rib::nht::ResolvedNexthop>,
+        >,
     >,
     pub vrf_transport_v6: Option<
-        &'a std::collections::BTreeMap<ipnet::Ipv6Net, Vec<crate::rib::nht::ResolvedNexthop>>,
+        &'a std::collections::BTreeMap<
+            (ipnet::Ipv6Net, u32),
+            Vec<crate::rib::nht::ResolvedNexthop>,
+        >,
     >,
     /// Colour-aware nexthop resolver inputs. Optional because
     /// per-VRF BGP runtimes don't carry them today — Color →
