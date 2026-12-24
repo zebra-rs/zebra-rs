@@ -643,3 +643,120 @@ fn a_promoted_srv6_repair_leaves_the_shortest_path_to_attach_to() {
         assert_eq!(attached(nh, &r), Some(("fe80::1".parse().unwrap(), 7)));
     }
 }
+
+/// The interface of the nexthop group the BGP route at `prefix` of
+/// `table_id` uses.
+fn group_link(rib: &Rib, table_id: u32, prefix: &str) -> Option<u32> {
+    use crate::rib::nexthop::Group;
+    let (v4, v6) = match rib.vrf_tables.get(&table_id) {
+        Some(vrf) => (&vrf.table, &vrf.table_v6),
+        None => (&rib.table, &rib.table_v6),
+    };
+    let entries = match prefix.parse().unwrap() {
+        ipnet::IpNet::V4(p) => v4.get(&p),
+        ipnet::IpNet::V6(p) => v6.get(&p),
+    };
+    let e = entries.unwrap().iter().find(|e| e.rtype == RibType::Bgp)?;
+    let Nexthop::Uni(uni) = &e.nexthop else {
+        panic!("{:?}", e.nexthop);
+    };
+    assert_eq!(uni.addr_origin, None, "not attached: nobody tracks it");
+    match rib.nmap.get(uni.gid) {
+        Some(Group::Uni(g)) => {
+            assert_eq!(g.table_id, table_id);
+            g.ifindex()
+        }
+        _ => None,
+    }
+}
+
+/// Add `entry` at `prefix` of `table_id` and let the deferred resolve run.
+async fn install_in(rib: &mut Rib, table_id: u32, prefix: &str, entry: RibEntry) {
+    let main = table_id == RT_TABLE_MAIN;
+    match prefix.parse().unwrap() {
+        ipnet::IpNet::V4(p) if main => rib.ipv4_route_add(&p, entry, table_id).await,
+        ipnet::IpNet::V4(p) => rib.ipv4_route_add_vrf(table_id, &p, entry).await,
+        ipnet::IpNet::V6(p) if main => rib.ipv6_route_add(&p, entry, table_id).await,
+        ipnet::IpNet::V6(p) => rib.ipv6_route_add_vrf(table_id, &p, entry).await,
+    }
+    rib.ipv4_route_resolve().await;
+    rib.ipv6_route_resolve().await;
+}
+
+/// A next hop BGP does not track (one a `table-map` set, or one of a
+/// VRF's BGP) is not attached: its nexthop group takes an interface from
+/// the route that covers it, and nothing else of that route. While the
+/// repair of the route is promoted it is the interface of the shortest
+/// path, not of the repair, whose labels the group does not have.
+#[tokio::test]
+async fn an_untracked_next_hop_does_not_take_the_link_of_a_promoted_repair() {
+    let uni = |gw: &str| NexthopUni::new(gw.parse().unwrap(), 20, vec![]);
+    for (table, first) in [
+        (RT_TABLE_MAIN, false),
+        (RT_TABLE_MAIN, true),
+        (100, false),
+        (100, true),
+    ] {
+        let mut rib = two_links();
+        if table != RT_TABLE_MAIN {
+            rib.vrf_tables.entry(table).or_default();
+        }
+        let igp = async |rib: &mut Rib, promoted| {
+            let v4 = protect(uni("10.1.1.1"), uni("10.1.2.1"), promoted);
+            let v6 = protect(uni("fe80::1"), uni("fe80::2"), promoted);
+            install_in(rib, table, "10.0.0.101/32", v4).await;
+            install_in(rib, table, "2001:db8::3/128", v6).await;
+        };
+        igp(&mut rib, first).await;
+        install_in(&mut rib, table, "10.99.0.0/24", bgp(&["10.0.0.101"])).await;
+        install_in(&mut rib, table, "2001:db8:99::/48", bgp(&["2001:db8::3"])).await;
+        for promoted in [first, true, false] {
+            igp(&mut rib, promoted).await;
+            for prefix in ["10.99.0.0/24", "2001:db8:99::/48"] {
+                assert_eq!(
+                    group_link(&rib, table, prefix),
+                    Some(7),
+                    "table {table}, first {first}, promoted {promoted}: {prefix}"
+                );
+            }
+        }
+    }
+}
+
+/// The same where the paths of the covering route name no interface: the
+/// resolver goes on from the gateway of the shortest path. When only the
+/// repair names one, it is still taken: the next hop is reachable.
+#[tokio::test]
+async fn the_resolver_asks_the_shortest_path_of_a_promoted_repair_first() {
+    use crate::rib::resolve::{ResolveOpt, rib_resolve};
+    let uni = |gw: &str| NexthopUni::new(gw.parse().unwrap(), 20, vec![]);
+    for (promoted, links, want) in [
+        (false, [None, None], 7),
+        (true, [None, None], 7),
+        (false, [None, Some(8)], 8),
+        (true, [None, Some(8)], 8),
+        (true, [Some(7), Some(8)], 7),
+    ] {
+        let mut rib = two_links();
+        let mut e = protect(uni("10.1.1.1"), uni("10.1.2.1"), promoted);
+        let Nexthop::Protect(pro) = &mut e.nexthop else {
+            panic!("{:?}", e.nexthop);
+        };
+        let (short, repair) = if promoted {
+            (&mut pro.backup, &mut pro.primary)
+        } else {
+            (&mut pro.primary, &mut pro.backup)
+        };
+        for (member, link) in [(short, links[0]), (repair, links[1])] {
+            member.iter_unis_mut().for_each(|u| u.ifindex_origin = link);
+        }
+        e.valid = true;
+        rib.table.insert("10.0.0.101/32".parse().unwrap(), vec![e]);
+        let got = rib_resolve(
+            &rib.table,
+            "10.0.0.101".parse().unwrap(),
+            &ResolveOpt::default(),
+        );
+        assert_eq!(got.is_valid(), want, "promoted {promoted}, links {links:?}");
+    }
+}
