@@ -1,0 +1,34 @@
+# z1 redistributes its kernel routes.
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # An announcement waits 5 seconds, a withdrawal does not: a route that is
+    # withdrawn and announced again is missing at the neighbors for as long.
+    timer:
+      adv-interval:
+        ebgp: 5
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv6
+        enabled: true
+        add-path: send
+      enabled: true
+      remote-as: 65003
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        kernel: {}
+    - name: ipv6
+      redistribute:
+        kernel: {}
