@@ -52,6 +52,7 @@ impl Lab {
     /// does not come.
     async fn converge(&mut self) {
         for _ in 0..200 {
+            self.vrf.vrf.settle_unsettled_paths();
             if let Ok(env) = self.vrf.rib.try_recv() {
                 use crate::rib::Message::*;
                 if matches!(
@@ -275,11 +276,9 @@ async fn a_next_hop_behind_a_tunnel_is_not_attached() {
 }
 
 /// The CE announces its own loopback too, over the IGP route of the PE to
-/// it: both that route and one behind the CE follow the IGP. Over a shorter
-/// route it takes the place of the one its next hop resolves by. Nothing in
-/// a VRF keeps it out, so nothing is attached, but it settles.
+/// it: both that route and one behind the CE follow the IGP.
 #[tokio::test]
-async fn a_ce_that_announces_its_own_loopback() {
+async fn a_ce_that_announces_its_own_loopback_over_a_route_to_it() {
     let mut l = Lab::new();
     let lo = host(CE4);
     l.route(&lo, rib_tests::ospf("10.1.1.1", 20)).await;
@@ -290,13 +289,157 @@ async fn a_ce_that_announces_its_own_loopback() {
         assert_eq!(l.legs(&lo), attached(gw, ifindex, CE4));
         assert_eq!(l.legs("10.99.0.0/24"), attached(gw, ifindex, CE4));
     }
+    assert!(l.vrf.exported(&lo));
+}
 
-    let mut l = Lab::new();
-    l.route("10.0.0.0/24", fixed("10.1.1.1")).await;
-    l.announce(&lo, CE4).await;
-    l.announce("10.99.0.0/24", CE4).await;
-    for prefix in [&lo, "10.99.0.0/24"] {
-        assert_eq!(l.legs(prefix).unwrap()[0].2, None, "{prefix}");
+/// The PE has a shorter route to the loopback only. The route of the CE to
+/// it would take the place of the one its next hop resolves by, so it is
+/// left out, and those behind the CE keep forwarding. It is let in while
+/// the PE has a route to the loopback itself.
+#[tokio::test]
+async fn a_ce_that_announces_its_own_loopback_over_a_shorter_route() {
+    for ([prefix, ce, eth1, eth2], shorter) in [(V4, "10.0.0.0/24"), (V6, "2001:db8::/64")] {
+        let lo = &host(ce);
+        for first in [true, false] {
+            let mut l = Lab::new();
+            let other = l.vrf.peer("10.1.2.1", 65003, |_| {});
+            l.route(shorter, fixed(eth1)).await;
+            for p in if first { [lo, prefix] } else { [prefix, lo] } {
+                l.announce(p, ce).await;
+            }
+            let left_out = |l: &mut Lab, gw, ifindex| {
+                assert_eq!(l.legs(prefix), attached(gw, ifindex, ce), "{first}");
+                assert!(l.vrf.exported(prefix) && l.vrf.advertised(prefix, other));
+                assert_eq!(l.legs(lo), None);
+                assert!(!l.vrf.exported(lo) && !l.vrf.advertised(lo, other));
+            };
+            left_out(&mut l, eth1, 7);
+            // The way to the loopback moves with the shorter route.
+            l.route(shorter, fixed(eth2)).await;
+            left_out(&mut l, eth2, 8);
+
+            // A route to the loopback itself comes, and goes.
+            l.route(lo, fixed(eth1)).await;
+            assert_eq!(l.legs(lo), attached(eth1, 7, ce));
+            assert_eq!(l.legs(prefix), attached(eth1, 7, ce));
+            assert!(l.vrf.exported(lo) && l.vrf.advertised(lo, other));
+            l.no_route(lo, fixed(eth1)).await;
+            left_out(&mut l, eth2, 8);
+
+            assert_eq!(l.tracked(), [ce]);
+            l.vrf.vrf.remove_peer(CE4.parse().unwrap());
+            l.converge().await;
+            assert!(l.tracked().is_empty());
+            assert!(!l.vrf.exported(prefix));
+        }
+    }
+}
+
+/// Nothing goes out of the path that is left out, not even for a moment:
+/// it waits for the RIB's answer first.
+#[tokio::test]
+async fn a_path_waits_for_what_its_next_hop_resolves_by() {
+    for ([_, ce, eth1, _], shorter) in [(V4, "10.0.0.0/24"), (V6, "2001:db8::/64")] {
+        let mut l = Lab::new();
+        l.route(shorter, fixed(eth1)).await;
+        l.vrf.announce(l.ce, &host(ce), "65002", ce);
+        assert!(!l.vrf.exported(&host(ce)));
+        l.converge().await;
+        assert!(!l.vrf.exported(&host(ce)));
+        // One it can go by: the network of the link, of a CE on it.
+        let link = IpNet::new(eth1.parse().unwrap(), if ce == CE4 { 30 } else { 64 });
+        let link = link.unwrap().trunc().to_string();
+        l.announce(&link, eth1).await;
+        assert!(l.vrf.exported(&link));
+    }
+}
+
+/// A CE on the link that announces its own address on it: the connected
+/// route is the shorter one here.
+#[tokio::test]
+async fn a_ce_on_a_link_that_announces_its_address() {
+    for [prefix, _, eth1, _] in [V4, V6] {
+        let mut l = Lab::new();
+        l.announce(&host(eth1), eth1).await;
+        l.announce(prefix, eth1).await;
+        assert_eq!(l.legs(&host(eth1)), None);
+        assert_eq!(l.legs(prefix).unwrap()[0].2, None);
+        assert!(l.vrf.exported(prefix) && !l.vrf.exported(&host(eth1)));
+    }
+}
+
+/// Another CE has the loopback too, by a next hop that resolves: its path
+/// is taken, though the one left out would win, and the routes of the first
+/// follow it.
+#[tokio::test]
+async fn another_path_to_the_loopback_is_taken() {
+    for ([prefix, ce, eth1, eth2], shorter) in [(V4, "10.0.0.0/24"), (V6, "2001:db8::/64")] {
+        let lo = &host(ce);
+        for first in [true, false] {
+            let mut l = Lab::new();
+            let other = l.vrf.peer("10.1.2.1", 65003, |_| {});
+            l.route(shorter, fixed(eth1)).await;
+            if first {
+                l.announce(lo, ce).await;
+            }
+            l.vrf.announce(other, lo, "65003 65010 65002", eth2);
+            l.converge().await;
+            if !first {
+                l.announce(lo, ce).await;
+            }
+            l.announce(prefix, ce).await;
+            assert_eq!(l.legs(lo).unwrap()[0].0.to_string(), eth2);
+            assert!(l.vrf.exported(lo));
+            assert_eq!(l.legs(prefix), attached(eth2, 8, ce));
+        }
+    }
+}
+
+/// A default route holds every next hop but none resolves by it: the one of
+/// a CE is taken as it comes.
+#[tokio::test]
+async fn a_default_route_waits_for_nothing() {
+    for ([_, ce, ..], default) in [(V4, "0.0.0.0/0"), (V6, "::/0")] {
+        let mut l = Lab::new();
+        l.vrf.announce(l.ce, default, "65002", ce);
+        assert!(l.vrf.exported(default));
+        l.converge().await;
+        assert!(l.vrf.exported(default) && l.legs(default).is_some());
+    }
+}
+
+/// The next hop that counts is the one the inbound policy leaves, and a
+/// path the policy denies leaves no registration.
+#[tokio::test]
+async fn the_next_hop_an_inbound_policy_sets_decides() {
+    use crate::policy::{PolicyAction, PolicyList, SetNextHop};
+    let policy = |nh: Option<&str>| {
+        let mut list = PolicyList::default();
+        list.entry(10).action = match nh {
+            Some(_) => PolicyAction::Permit,
+            None => PolicyAction::Deny,
+        };
+        list.entry(10).set_next_hop = nh.map(|nh| SetNextHop::Address(nh.parse().unwrap()));
+        list
+    };
+    let lo = host(CE4);
+    // (announced with, set to, left in)
+    for (nh, set, left_in) in [
+        (CE4, Some("10.1.1.1"), true),
+        ("10.1.1.1", Some(CE4), false),
+        (CE4, None, false),
+    ] {
+        let mut l = Lab::new();
+        l.route("10.0.0.0/24", fixed("10.1.2.1")).await;
+        let from = l.vrf.peer("10.1.1.1", 65004, |peer| {
+            bind(peer, V4U, InOut::Input, policy(set));
+        });
+        l.vrf.announce(from, &lo, "65004", nh);
+        l.converge().await;
+        assert_eq!(l.vrf.exported(&lo), left_in, "{nh} {set:?}");
+        assert_eq!(l.legs(&lo).is_some(), left_in, "{nh} {set:?}");
+        let tracked: Vec<&str> = set.into_iter().collect();
+        assert_eq!(l.tracked(), tracked, "{nh} {set:?}");
     }
 }
 
