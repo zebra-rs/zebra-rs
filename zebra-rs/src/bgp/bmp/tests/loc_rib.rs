@@ -777,6 +777,7 @@ mod instance {
                 covering: None,
                 shortest: None,
                 vxlan: false,
+                via: Default::default(),
             },
         });
         bgp.event_upkeep();

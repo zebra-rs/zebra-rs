@@ -215,17 +215,6 @@ pub struct BgpVrf {
     /// session ([`Self::bfd_reconcile`]). Not
     /// [`Self::interface_addrs`], which stays empty.
     pub source_interfaces: super::super::update_source::SourceInterfaces,
-    /// Resolved transport for the current best-path *winner* of each
-    /// imported VPN prefix. Refreshed from [`Self::import_transport_v4`]
-    /// (the per-origin-RD store) whenever an import or withdraw-import
-    /// re-runs best-path; read by `fib_install_v4`/`v6` (via `BgpTop`)
-    /// so an imported VPN winner installs its `{transport,service}`
-    /// labelled tunnel entry while CE routes install plain entries —
-    /// one FIB install path arbitrating both.
-    pub transport_v4:
-        std::collections::BTreeMap<ipnet::Ipv4Net, Vec<crate::rib::nht::ResolvedNexthop>>,
-    pub transport_v6:
-        std::collections::BTreeMap<ipnet::Ipv6Net, Vec<crate::rib::nht::ResolvedNexthop>>,
     /// Slot of each origin RD this VRF imported from, in order of first
     /// sight; [`Self::import_id`] turns `(slot, source)` into the
     /// synthetic Loc-RIB candidate id of an imported row. A dual-homed
@@ -240,18 +229,20 @@ pub struct BgpVrf {
     /// recycled; bounded by the number of distinct origin RDs this VRF
     /// ever imported from.
     pub import_slots: std::collections::BTreeMap<bgp_packet::RouteDistinguisher, u32>,
-    /// Resolved transport per `(prefix, origin RD, source)` — the full
-    /// store behind the winner-only `transport_v4`/`v6` maps, so a
-    /// withdraw of one candidate's import can restore the surviving
-    /// candidate's transport.
-    pub import_transport_v4: std::collections::BTreeMap<
-        (ipnet::Ipv4Net, bgp_packet::RouteDistinguisher, ImportSource),
-        Vec<crate::rib::nht::ResolvedNexthop>,
-    >,
-    pub import_transport_v6: std::collections::BTreeMap<
-        (ipnet::Ipv6Net, bgp_packet::RouteDistinguisher, ImportSource),
-        Vec<crate::rib::nht::ResolvedNexthop>,
-    >,
+    /// Resolved transport of each imported candidate, keyed by
+    /// `(prefix, candidate id)` — the id [`Self::import_id`] gives the
+    /// imported Loc-RIB row as its `remote_id`. Read by
+    /// `fib_install_v4`/`v6` (via `BgpTop`) with the best-path winner's
+    /// own id, so an imported VPN winner installs its
+    /// `{transport,service}` labelled tunnel entry while CE routes
+    /// install plain entries — one FIB install path arbitrating both.
+    /// Keyed per candidate rather than per prefix: when a CE route that
+    /// beat the import withdraws, the import wins with no import event
+    /// in between, and it must still find its transport.
+    pub import_transport_v4:
+        std::collections::BTreeMap<(ipnet::Ipv4Net, u32), Vec<crate::rib::nht::ResolvedNexthop>>,
+    pub import_transport_v6:
+        std::collections::BTreeMap<(ipnet::Ipv6Net, u32), Vec<crate::rib::nht::ResolvedNexthop>>,
     /// Colour-steering state mirrored from the global task via
     /// `BgpVrfMsg::ColourSteering`: the Color→Flex-Algo bindings and the
     /// per-algo SRv6 End-SID shadow. Read by `fib_install_v4`/`v6` (via
@@ -1008,8 +999,6 @@ impl BgpVrf {
             update_groups: super::super::update_group::empty_map(),
             interface_addrs: InterfaceAddrs::new(),
             source_interfaces: Default::default(),
-            transport_v4: std::collections::BTreeMap::new(),
-            transport_v6: std::collections::BTreeMap::new(),
             import_slots: std::collections::BTreeMap::new(),
             import_transport_v4: std::collections::BTreeMap::new(),
             import_transport_v6: std::collections::BTreeMap::new(),
@@ -1852,8 +1841,8 @@ impl BgpVrf {
             flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&self.transport_v4),
-            vrf_transport_v6: Some(&self.transport_v6),
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
         match direction {
@@ -2168,8 +2157,8 @@ impl BgpVrf {
             flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&self.transport_v4),
-            vrf_transport_v6: Some(&self.transport_v6),
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
         // A VRF's tables are its own task's: no pool.
@@ -2471,6 +2460,7 @@ impl BgpVrf {
             while let Ok(msg) = self.prx.try_recv() {
                 self.process_msg(msg);
             }
+            self.settle_unsettled_paths();
             self.bmp_upkeep();
             tokio::select! {
                 Some(msg) = self.prx.recv() => {
@@ -2610,8 +2600,8 @@ impl BgpVrf {
                     // so no import dispatcher to thread through.
                     vrf_import: None,
                     nexthop_cache: None,
-                    vrf_transport_v4: Some(&self.transport_v4),
-                    vrf_transport_v6: Some(&self.transport_v6),
+                    vrf_transport_v4: Some(&self.import_transport_v4),
+                    vrf_transport_v6: Some(&self.import_transport_v6),
                     as_sets_withdraw: true,
                 };
                 // Per-VRF tasks don't drive the global shard pool (their
@@ -2779,70 +2769,6 @@ impl BgpVrf {
             .map(|&slot| import_id_of(slot, source))
     }
 
-    /// Reverse of [`Self::import_id`]: which origin RD and source a
-    /// winning imported row's `remote_id` belongs to. Linear scan — the
-    /// map is bounded by the distinct origin RDs seen.
-    fn import_origin_of(&self, id: u32) -> Option<(bgp_packet::RouteDistinguisher, ImportSource)> {
-        let offset = id.checked_sub(IMPORT_ID_BASE)?;
-        let source = if offset % 2 == 0 {
-            ImportSource::Evpn
-        } else {
-            ImportSource::Vpn
-        };
-        self.import_slots
-            .iter()
-            .find(|&(_, &slot)| slot == offset / 2)
-            .map(|(rd, _)| (*rd, source))
-    }
-
-    /// Point `transport_v4[prefix]` at the current best-path winner's
-    /// transport (from the per-RD store), or clear it when the winner
-    /// is not an imported row / has no resolved transport. Keeps the
-    /// single-key map `fib_install_v4` reads coherent when imports
-    /// from several RDs coexist and the winner changes.
-    fn refresh_import_transport_v4(
-        &mut self,
-        prefix: ipnet::Ipv4Net,
-        selected: &[super::super::route::BgpRib],
-    ) {
-        let winner_transport = selected
-            .first()
-            .filter(|w| w.vrf_imported)
-            .and_then(|w| self.import_origin_of(w.remote_id))
-            .and_then(|(rd, source)| self.import_transport_v4.get(&(prefix, rd, source)))
-            .cloned();
-        match winner_transport {
-            Some(t) if !t.is_empty() => {
-                self.transport_v4.insert(prefix, t);
-            }
-            _ => {
-                self.transport_v4.remove(&prefix);
-            }
-        }
-    }
-
-    /// IPv6 twin of [`Self::refresh_import_transport_v4`].
-    fn refresh_import_transport_v6(
-        &mut self,
-        prefix: ipnet::Ipv6Net,
-        selected: &[super::super::route::BgpRib],
-    ) {
-        let winner_transport = selected
-            .first()
-            .filter(|w| w.vrf_imported)
-            .and_then(|w| self.import_origin_of(w.remote_id))
-            .and_then(|(rd, source)| self.import_transport_v6.get(&(prefix, rd, source)))
-            .cloned();
-        match winner_transport {
-            Some(t) if !t.is_empty() => {
-                self.transport_v6.insert(prefix, t);
-            }
-            _ => {
-                self.transport_v6.remove(&prefix);
-            }
-        }
-    }
-
     fn handle_import_v4(
         &mut self,
         rd: bgp_packet::RouteDistinguisher,
@@ -2931,17 +2857,16 @@ impl BgpVrf {
         let (_, selected, local_id) = self.shard.update(None, prefix, rib);
         let winners = selected.len();
 
-        // Persist this RD's resolved transport, then point the
-        // winner-only map `fib_install` reads at the *current* best
-        // path's transport — which may belong to another RD's import.
-        // An empty transport (unresolved) clears this RD's entry.
+        // Persist this candidate's resolved transport under its own id;
+        // `fib_install` looks up whichever candidate wins best-path, now
+        // or after a later change (a CE route withdrawing). An empty
+        // transport (unresolved) clears the candidate's entry.
         if transport.is_empty() {
-            self.import_transport_v4.remove(&(prefix, rd, source));
+            self.import_transport_v4.remove(&(prefix, import_id));
         } else {
             self.import_transport_v4
-                .insert((prefix, rd, source), transport.to_vec());
+                .insert((prefix, import_id), transport.to_vec());
         }
-        self.refresh_import_transport_v4(prefix, &selected);
 
         let mut top = super::super::peer::BgpTop {
             router_id: &self.router_id,
@@ -2961,8 +2886,8 @@ impl BgpVrf {
             flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&self.transport_v4),
-            vrf_transport_v6: Some(&self.transport_v6),
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
         super::super::route::route_advertise_local_path(
@@ -3049,11 +2974,10 @@ impl BgpVrf {
         let removed_n = removed.len();
         let winners = selected.len();
 
-        // Drop the withdrawing RD's transport, then restore the
-        // surviving winner's (a dual-homed prefix keeps forwarding on
-        // the other PE's tunnel).
-        self.import_transport_v4.remove(&(prefix, rd, source));
-        self.refresh_import_transport_v4(prefix, &selected);
+        // Drop the withdrawing candidate's transport. A surviving
+        // candidate keeps its own (a dual-homed prefix keeps forwarding
+        // on the other PE's tunnel).
+        self.import_transport_v4.remove(&(prefix, import_id));
 
         let mut top = super::super::peer::BgpTop {
             router_id: &self.router_id,
@@ -3071,8 +2995,8 @@ impl BgpVrf {
             flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&self.transport_v4),
-            vrf_transport_v6: Some(&self.transport_v6),
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
         super::super::route::route_withdraw_local_path(
@@ -3207,14 +3131,13 @@ impl BgpVrf {
         let (_, selected, _gen) = self.shard.update_v6(prefix, rib);
         let winners = selected.len();
 
-        // Per-RD transport + winner refresh (see `handle_import_v4`).
+        // Per-candidate transport (see `handle_import_v4`).
         if transport.is_empty() {
-            self.import_transport_v6.remove(&(prefix, rd, source));
+            self.import_transport_v6.remove(&(prefix, import_id));
         } else {
             self.import_transport_v6
-                .insert((prefix, rd, source), transport.to_vec());
+                .insert((prefix, import_id), transport.to_vec());
         }
-        self.refresh_import_transport_v6(prefix, &selected);
 
         let mut top = super::super::peer::BgpTop {
             router_id: &self.router_id,
@@ -3232,8 +3155,8 @@ impl BgpVrf {
             flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&self.transport_v4),
-            vrf_transport_v6: Some(&self.transport_v6),
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
         super::super::route::route_advertise_to_peers_v6(
@@ -3300,8 +3223,7 @@ impl BgpVrf {
         let removed_n = removed.len();
         let winners = selected.len();
 
-        self.import_transport_v6.remove(&(prefix, rd, source));
-        self.refresh_import_transport_v6(prefix, &selected);
+        self.import_transport_v6.remove(&(prefix, import_id));
 
         let mut top = super::super::peer::BgpTop {
             router_id: &self.router_id,
@@ -3319,8 +3241,8 @@ impl BgpVrf {
             flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&self.transport_v4),
-            vrf_transport_v6: Some(&self.transport_v6),
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
         super::super::route::route_advertise_to_peers_v6(
@@ -3388,8 +3310,8 @@ impl BgpVrf {
             flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&self.transport_v4),
-            vrf_transport_v6: Some(&self.transport_v6),
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
         (top, &mut self.peers)
@@ -3404,7 +3326,6 @@ impl BgpVrf {
         prefix: ipnet::Ipv4Net,
         selected: &[super::super::route::BgpRib],
     ) {
-        self.refresh_import_transport_v4(prefix, selected);
         let (mut top, _) = self.ce_advertise_top();
         super::super::route::fib_install_v4(&mut top, prefix, selected);
     }
@@ -3415,7 +3336,6 @@ impl BgpVrf {
         prefix: ipnet::Ipv6Net,
         selected: &[super::super::route::BgpRib],
     ) {
-        self.refresh_import_transport_v6(prefix, selected);
         let (mut top, _) = self.ce_advertise_top();
         super::super::route::fib_install_v6(&mut top, prefix, selected);
     }
@@ -3670,10 +3590,67 @@ impl BgpVrf {
                 resolution,
             } => {
                 let nexthops = self.local_rib.vrf_nexthops.as_mut();
-                let prefixes = nexthops.map(|n| n.update(vrf_id, nh, resolution));
-                self.reinstall(&prefixes.unwrap_or_default());
+                let moved = nexthops.map(|n| n.update(vrf_id, nh, resolution));
+                let moved = moved.unwrap_or_default();
+                self.reinstall(&moved.reinstall);
+                for prefix in moved.reselect {
+                    self.settle_paths(prefix);
+                }
             }
             _ => {}
+        }
+    }
+
+    /// Look at the prefixes with a path that may be what its own next hop
+    /// resolves by ([`super::nht`]), where their paths changed since the
+    /// last time.
+    fn settle_unsettled_paths(&mut self) {
+        let nexthops = self.local_rib.vrf_nexthops.as_mut();
+        for prefix in nexthops.map(|n| n.take_unsettled()).unwrap_or_default() {
+            self.settle_paths(prefix);
+        }
+    }
+
+    /// Make the paths to `prefix` candidates, or not, as their next hops
+    /// say, and pass on the best path that is left: to the FIB, the VPN and
+    /// the CEs.
+    fn settle_paths(&mut self, prefix: ipnet::IpNet) {
+        use super::super::route;
+
+        let Some(nexthops) = &mut self.local_rib.vrf_nexthops else {
+            return;
+        };
+        let paths = match prefix {
+            ipnet::IpNet::V4(p) => self.shard.v4.candidates(p),
+            ipnet::IpNet::V6(p) => self.shard.v6.candidates(p),
+        };
+        nexthops.follow(&self.ctx.rib, prefix, paths);
+        let candidate = |path: &route::BgpRib| nexthops.is_candidate(prefix, path);
+        let changed = match prefix {
+            ipnet::IpNet::V4(p) => self.shard.v4.set_reachable(p, candidate),
+            ipnet::IpNet::V6(p) => self.shard.v6.set_reachable(p, candidate),
+        };
+        if changed.is_empty() {
+            return;
+        }
+        let exporter = self.exporter();
+        match prefix {
+            ipnet::IpNet::V4(p) => {
+                let selected = self.shard.select_best_path(p);
+                vrf_export_best_v4(&exporter, p, &selected, self.shard.v4.candidates(p));
+                self.fib_reconcile_v4(p, &selected);
+                let (mut top, peers) = self.ce_advertise_top();
+                route::route_advertise_to_peers(None, p, &selected, 0, &mut top, peers);
+                for nh in changed {
+                    route::route_addpath_nexthop_flip(None, p, nh, &mut top, peers);
+                }
+            }
+            ipnet::IpNet::V6(p) => {
+                let selected = self.shard.select_best_path_v6(p);
+                vrf_export_best_v6(&exporter, p, &selected, self.shard.v6.candidates(p));
+                self.fib_reconcile_v6(p, &selected);
+                self.advertise_to_ce_v6(p, &selected);
+            }
         }
     }
 
@@ -4077,8 +4054,8 @@ impl BgpVrf {
             flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&self.transport_v4),
-            vrf_transport_v6: Some(&self.transport_v6),
+            vrf_transport_v4: Some(&self.import_transport_v4),
+            vrf_transport_v6: Some(&self.import_transport_v6),
             as_sets_withdraw: true,
         };
         // Per-VRF tasks don't drive the global shard pool (their RIB is
@@ -4765,6 +4742,10 @@ mod redistribute_to_ce_tests;
 #[cfg(test)]
 #[path = "tests/rpki.rs"]
 mod rpki_tests;
+
+#[cfg(test)]
+#[path = "tests/ce_import_fallback.rs"]
+mod ce_import_fallback_tests;
 
 #[cfg(test)]
 mod tests {
@@ -7876,6 +7857,34 @@ mod tests {
         .0
     }
 
+    /// The transport the FIB install finds for `prefix`'s current winner.
+    fn winner_transport_v4(
+        vrf: &mut BgpVrf,
+        prefix: ipnet::Ipv4Net,
+    ) -> Option<Vec<crate::rib::nht::ResolvedNexthop>> {
+        let winner = vrf.shard.select_best_path(prefix).into_iter().next();
+        crate::bgp::route::vrf_winner_transport_v4(
+            Some(&vrf.import_transport_v4),
+            prefix,
+            winner.as_ref(),
+        )
+        .map(|t| t.to_vec())
+    }
+
+    /// IPv6 twin of [`winner_transport_v4`].
+    fn winner_transport_v6(
+        vrf: &mut BgpVrf,
+        prefix: ipnet::Ipv6Net,
+    ) -> Option<Vec<crate::rib::nht::ResolvedNexthop>> {
+        let winner = vrf.shard.select_best_path_v6(prefix).into_iter().next();
+        crate::bgp::route::vrf_winner_transport_v6(
+            Some(&vrf.import_transport_v6),
+            prefix,
+            winner.as_ref(),
+        )
+        .map(|t| t.to_vec())
+    }
+
     fn transport(gw: &str, label: u32) -> Vec<crate::rib::nht::ResolvedNexthop> {
         vec![crate::rib::nht::ResolvedNexthop {
             addr: gw.parse().unwrap(),
@@ -7914,19 +7923,23 @@ mod tests {
                 vrf.handle_import_v4(rd, source, prefix, bgp_packet::BgpAttr::new(), 100, t);
             }
             assert_eq!(vrf.shard.v4.candidates(prefix).len(), 2, "{case}");
-            assert_eq!(vrf.transport_v4.get(&prefix), Some(&evpn), "{case}");
+            assert_eq!(
+                winner_transport_v4(&mut vrf, prefix).as_ref(),
+                Some(&evpn),
+                "{case}"
+            );
 
             vrf.handle_withdraw_import(rd, gone, prefix);
             assert_eq!(vrf.shard.v4.candidates(prefix).len(), 1, "{case}");
             assert_eq!(
-                vrf.transport_v4.get(&prefix),
+                winner_transport_v4(&mut vrf, prefix).as_ref(),
                 Some(kept_transport),
                 "{case}"
             );
 
             vrf.handle_withdraw_import(rd, kept, prefix);
             assert!(vrf.shard.select_best_path(prefix).is_empty(), "{case}");
-            assert!(!vrf.transport_v4.contains_key(&prefix), "{case}");
+            assert!(vrf.import_transport_v4.is_empty(), "{case}");
         }
     }
 
@@ -7956,21 +7969,22 @@ mod tests {
             &evpn,
         );
         assert_eq!(vrf.shard.v6.candidates(prefix).len(), 2);
-        assert_eq!(vrf.transport_v6.get(&prefix), Some(&evpn));
+        assert_eq!(winner_transport_v6(&mut vrf, prefix), Some(evpn));
 
         vrf.handle_withdraw_import_v6(rd, ImportSource::Evpn, prefix);
         assert_eq!(vrf.shard.v6.candidates(prefix).len(), 1);
-        assert_eq!(vrf.transport_v6.get(&prefix), Some(&vpn));
+        assert_eq!(winner_transport_v6(&mut vrf, prefix), Some(vpn));
 
         vrf.handle_withdraw_import_v6(rd, ImportSource::Vpn, prefix);
         assert!(vrf.shard.select_best_path_v6(prefix).is_empty());
-        assert!(!vrf.transport_v6.contains_key(&prefix));
+        assert!(vrf.import_transport_v6.is_empty());
     }
 
-    /// Two origin RDs keep two rows per source too (review finding #4), and
-    /// every candidate id maps back to the RD and source it was drawn for.
+    /// Two origin RDs keep two rows per source too (review finding #4):
+    /// each (RD, source) gets its own candidate id, and
+    /// `existing_import_id` returns the same one.
     #[tokio::test]
-    async fn import_ids_map_back_to_their_origin() {
+    async fn import_ids_are_distinct_per_rd_and_source() {
         let rd1: bgp_packet::RouteDistinguisher = "65001:100".parse().unwrap();
         let rd2: bgp_packet::RouteDistinguisher = "65002:100".parse().unwrap();
         let mut vrf = import_test_vrf("vrf-import-ids", 54);
@@ -8000,10 +8014,8 @@ mod tests {
         assert_eq!(distinct.len(), 4);
         for (rd, source, id) in ids {
             assert!(id >= IMPORT_ID_BASE);
-            assert_eq!(vrf.import_origin_of(id), Some((rd, source)));
             assert_eq!(vrf.existing_import_id(rd, source), Some(id));
         }
-        assert_eq!(vrf.import_origin_of(IMPORT_ID_BASE - 1), None);
         let rd3: bgp_packet::RouteDistinguisher = "65003:100".parse().unwrap();
         assert_eq!(vrf.existing_import_id(rd3, ImportSource::Vpn), None);
     }

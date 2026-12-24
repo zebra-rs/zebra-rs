@@ -822,3 +822,43 @@ async fn the_resolver_asks_the_shortest_path_of_a_promoted_repair_first() {
         assert_eq!(got.is_valid(), want, "promoted {promoted}, links {links:?}");
     }
 }
+
+/// A prefix whose last route is gone is no longer the longest match of a
+/// next hop: that resolves by the shorter route again.
+#[tokio::test]
+async fn a_prefix_without_routes_covers_no_next_hop() {
+    for (vrf, shorter, host, gw, link) in [
+        (0, "10.0.0.0/24", "10.0.0.3/32", "10.1.1.1", 7),
+        (100, "10.0.0.0/24", "10.0.0.3/32", "10.1.1.1", 7),
+        (0, "2001:db8::/64", "2001:db8::3/128", "2001:db8:1::1", 7),
+        (100, "2001:db8::/64", "2001:db8::3/128", "2001:db8:1::1", 7),
+    ] {
+        let (mut rib, _rx) = vrf_client(100, "bgp");
+        let link6: ipnet::Ipv6Net = "2001:db8:1::/64".parse().unwrap();
+        let on_link = rib.vrf_tables[&100].table_v6.get(&link6).cloned();
+        rib.table_v6.insert(link6, on_link.unwrap());
+        let nh = host.parse::<ipnet::IpNet>().unwrap().addr();
+        rib.nht.register("bgp".to_string(), vrf, nh);
+        let table = if vrf == 0 { RT_TABLE_MAIN } else { vrf };
+        let via = |rtype| via(rtype, 1, &[gw], None);
+        install_in(&mut rib, table, shorter, via(RibType::Static)).await;
+        install_in(&mut rib, table, host, via(RibType::Isis)).await;
+        rib.nht_recompute_and_notify();
+        let covering = |rib: &Rib| {
+            let r = &rib.nht.entries[&(vrf, nh)].resolution;
+            assert_eq!(r.nexthops.first().map(|n| n.ifindex), Some(link), "{host}");
+            r.covering.unwrap().prefix.to_string()
+        };
+        assert_eq!(covering(&rib), host);
+
+        let gone = via(RibType::Isis);
+        match (host.parse().unwrap(), vrf) {
+            (ipnet::IpNet::V4(p), 0) => rib.ipv4_route_del(&p, gone, table).await,
+            (ipnet::IpNet::V4(p), _) => rib.ipv4_route_del_vrf(table, &p, gone).await,
+            (ipnet::IpNet::V6(p), 0) => rib.ipv6_route_del(&p, gone, table).await,
+            (ipnet::IpNet::V6(p), _) => rib.ipv6_route_del_vrf(table, &p, gone).await,
+        }
+        rib.nht_recompute_and_notify();
+        assert_eq!(covering(&rib), shorter, "table {table}");
+    }
+}

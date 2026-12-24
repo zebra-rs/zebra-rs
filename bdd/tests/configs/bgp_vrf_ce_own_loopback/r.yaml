@@ -1,0 +1,35 @@
+# r — routes between pe and ce, no BGP.
+interface:
+- if-name: to-pe1
+  ipv4:
+    address: 10.1.1.2/30
+  ipv6:
+    address: 2001:db8:1::2/64
+- if-name: to-pe2
+  ipv4:
+    address: 10.1.2.2/30
+  ipv6:
+    address: 2001:db8:2::2/64
+- if-name: to-ce
+  ipv4:
+    address: 10.1.3.2/30
+  ipv6:
+    address: 2001:db8:3::2/64
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.0.0.3/32
+        nexthop:
+        - address: 10.1.3.1
+      - prefix: 10.99.0.0/24
+        nexthop:
+        - address: 10.1.3.1
+    ipv6:
+      route:
+      - prefix: 2001:db8::3/128
+        nexthop:
+        - address: 2001:db8:3::1
+      - prefix: 2001:db8:99::/48
+        nexthop:
+        - address: 2001:db8:3::1

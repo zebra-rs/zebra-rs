@@ -1,0 +1,58 @@
+# z1 redistributes three sources, and has a static route to each prefix.
+router:
+  ospf:
+    router-id: 10.0.0.1
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: vz1ns
+        enabled: true
+  static:
+    ipv4:
+      route:
+      - prefix: 10.61.1.0/24
+        nexthop:
+        - address: 192.168.0.251
+    ipv6:
+      route:
+      - prefix: 2001:db8:61:1::/64
+        nexthop:
+        - address: 2001:db8:60::251
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    # An announcement waits 5 seconds, a withdrawal does not: a route that is
+    # withdrawn and announced again is missing at the neighbors for as long.
+    timer:
+      adv-interval:
+        ebgp: 5
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65002
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        add-path: send
+      - name: ipv6
+        enabled: true
+        add-path: send
+      enabled: true
+      remote-as: 65003
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        kernel: {}
+        static: {}
+        ospf: {}
+    - name: ipv6
+      redistribute:
+        kernel: {}
+        static: {}

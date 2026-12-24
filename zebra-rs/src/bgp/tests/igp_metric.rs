@@ -142,6 +142,7 @@ fn resolve(bgp: &mut Bgp, nh: &str, metric: u32) {
         covering: None,
         shortest: None,
         vxlan: false,
+        via: Default::default(),
     };
     bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
 }

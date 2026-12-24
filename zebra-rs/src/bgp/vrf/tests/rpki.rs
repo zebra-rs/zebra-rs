@@ -230,8 +230,8 @@ impl Vrf {
             flex_algo_srv6_routes: Some(&vrf.flex_algo_srv6_routes),
             vrf_import: None,
             nexthop_cache: None,
-            vrf_transport_v4: Some(&vrf.transport_v4),
-            vrf_transport_v6: Some(&vrf.transport_v6),
+            vrf_transport_v4: Some(&vrf.import_transport_v4),
+            vrf_transport_v6: Some(&vrf.import_transport_v6),
             as_sets_withdraw: true,
         };
         route_from_peer(from, packet, &mut top, &mut vrf.peers, None);

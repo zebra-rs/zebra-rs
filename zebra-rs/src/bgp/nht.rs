@@ -9,9 +9,10 @@
 //! `BgpRib.igp_metric`.
 //!
 //! Scope: the global `Bgp` instance (it owns the `rib_rx` stream);
-//! per-VRF tasks pass `None` and don't gate, they only follow the
-//! next-hops of what they install ([`super::vrf::nht`]). Cache cleanup on route withdrawal (untrack) is
-//! a follow-up — registrations persist for the life of the process,
+//! per-VRF tasks pass `None`. They follow the next-hops of what they
+//! install, and gate only a path that its own next-hop would resolve
+//! through ([`super::vrf::nht`]). Cache cleanup on route withdrawal
+//! (untrack) is a follow-up — registrations persist for the life of the process,
 //! bounded by the number of distinct next-hops seen.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -724,6 +725,7 @@ mod tests {
             covering: None,
             shortest: None,
             vxlan: false,
+            via: Default::default(),
         }
     }
 
@@ -813,6 +815,7 @@ mod tests {
             covering: None,
             shortest: None,
             vxlan: false,
+            via: Default::default(),
         };
         assert_eq!(
             c.update(0, nh, &gone),

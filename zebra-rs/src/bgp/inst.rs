@@ -3995,9 +3995,7 @@ impl Bgp {
         );
         // The plain fan-out leaves the ADD-PATH neighbors out: withdraw the
         // removed path from them by its path-id.
-        for gone in &removed {
-            super::route::route_withdraw_vpnv6_addpath(rd, prefix, gone, &mut self.peers);
-        }
+        super::route::route_withdraw_vpnv6_addpath(rd, prefix, &removed, &mut top, &mut self.peers);
 
         bgp_vpn_trace!(
             self.tracing,
@@ -10598,6 +10596,10 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/addpath_announce_first.rs"]
+mod addpath_announce_first_tests;
 
 #[cfg(test)]
 #[path = "tests/addpath_local_routes.rs"]

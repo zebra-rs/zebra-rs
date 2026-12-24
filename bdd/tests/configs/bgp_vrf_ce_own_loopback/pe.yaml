@@ -1,0 +1,45 @@
+# pe — VRF cust, two links to r, and the CE's loopbacks behind r. The
+# VRF has no route to the loopbacks themselves, only shorter ones.
+vrf:
+- name: cust
+interface:
+- if-name: to-r1
+  vrf: cust
+  ipv4:
+    address: 10.1.1.1/30
+  ipv6:
+    address: 2001:db8:1::1/64
+- if-name: to-r2
+  vrf: cust
+  ipv4:
+    address: 10.1.2.1/30
+  ipv6:
+    address: 2001:db8:2::1/64
+router:
+  static:
+    vrf:
+    - name: cust
+      ipv4:
+        route:
+        - prefix: 10.0.0.0/24
+          nexthop:
+          - address: 10.1.1.2
+      ipv6:
+        route:
+        - prefix: 2001:db8::/64
+          nexthop:
+          - address: 2001:db8:1::2
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.1.1.1
+    vrf:
+    - name: cust
+      rd: 65001:1
+      neighbor:
+      - remote-address: 10.0.0.3
+        remote-as: 65003
+        ebgp-multihop: 5
+        afi-safi:
+        - name: ipv4
+          enabled: true

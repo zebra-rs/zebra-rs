@@ -1,0 +1,17 @@
+# z0 has the prefix as well and tells z1 by OSPF.
+router:
+  ospf:
+    router-id: 10.0.0.9
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: vz0ns
+        enabled: true
+    redistribute:
+      static: {}
+  static:
+    ipv4:
+      route:
+      - prefix: 10.61.1.0/24
+        nexthop:
+        - address: 192.168.0.250

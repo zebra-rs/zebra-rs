@@ -56,6 +56,17 @@ Feature: OSPFv2 default-information originate advertises a Type-5 default
     # and the Type-5 default is originated.
     When I apply command "set router static ipv4 route 0.0.0.0/0 nexthop 10.0.12.1" in namespace "b"
     Then show command "show ospf route" in namespace "a" should eventually contain "0.0.0.0/0"
+    And command "ip route show default" in namespace "a" should eventually contain "dev ethb"
+
+    # A kernel default takes over from the static one. There is a default
+    # all the while, so a keeps its route: b flushed the LSA and announced
+    # it again, and a had no default for some seconds.
+    When I execute "ip route add default via 10.0.12.1 metric 5" in namespace "b"
+    Then show command "show ip route" in namespace "b" should eventually contain "K  *> 0.0.0.0/0"
+    And command "python3 tests/scripts/route_churn_count.py 12 default" in namespace "a" should not contain "CHURN"
+    And show command "show ospf route" in namespace "a" should contain "0.0.0.0/0"
+    When I execute "ip route del default via 10.0.12.1 metric 5" in namespace "b"
+    Then show command "show ip route" in namespace "b" should eventually contain "S  *> 0.0.0.0/0"
 
     # Withdraw the static default: the Type-5 default is flushed.
     When I apply command "delete router static ipv4 route 0.0.0.0/0" in namespace "b"
