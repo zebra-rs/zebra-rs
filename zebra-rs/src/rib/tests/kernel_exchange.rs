@@ -48,14 +48,15 @@ fn kernel_route(
     route_from_msg(msg).unwrap()
 }
 
-fn entries(rib: &Rib, prefix: IpNet, table_id: u32) -> &RibEntries {
+/// The routes at `prefix`, which is not in the table without any.
+fn entries(rib: &Rib, prefix: IpNet, table_id: u32) -> &[RibEntry] {
     match prefix {
         IpNet::V4(prefix) if table_id == RT_TABLE_MAIN => rib.table.get(&prefix),
         IpNet::V6(prefix) if table_id == RT_TABLE_MAIN => rib.table_v6.get(&prefix),
         IpNet::V4(prefix) => rib.vrf_tables[&table_id].table.get(&prefix),
         IpNet::V6(prefix) => rib.vrf_tables[&table_id].table_v6.get(&prefix),
     }
-    .unwrap()
+    .map_or(&[], |entries| entries.as_slice())
 }
 
 fn insert(rib: &mut Rib, prefix: IpNet, table_id: u32, entry: RibEntry) {

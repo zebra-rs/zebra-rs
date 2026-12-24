@@ -2607,6 +2607,7 @@ impl Rib {
         if let Some(entries) = self.table_v6.get_mut(&prefix) {
             entries.retain(|e| !is_seg6local_entry(e));
         }
+        super::route::forget_drained(&mut self.table_v6, &prefix);
     }
 
     /// Tear down a previously-installed SID. Walks back through the

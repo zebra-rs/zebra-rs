@@ -1107,7 +1107,38 @@ fn vrf_track_nexthops(
 ) {
     if let Some(nexthops) = &mut bgp.local_rib.vrf_nexthops {
         nexthops.installing(bgp.rib_client, prefix, entry);
+        let paths = match prefix {
+            IpNet::V4(p) => bgp.shard.v4.candidates(p),
+            IpNet::V6(p) => bgp.shard.v6.candidates(p),
+        };
+        nexthops.paths_changed(prefix, paths);
     }
+}
+
+/// In a per-VRF task, what best path reads off the next hop of a unicast
+/// path just received with `attr`: only one that the prefix of the path
+/// holds itself can keep the path out ([`super::vrf::nht`]).
+/// [`NexthopState::UNTRACKED`] for any other path, and outside a VRF.
+///
+/// [`NexthopState::UNTRACKED`]: super::nht::NexthopState::UNTRACKED
+fn vrf_received_nexthop(
+    bgp: &mut BgpTop,
+    attr: &BgpAttr,
+    dep: &super::nht::NhtDep,
+) -> super::nht::NexthopState {
+    let mut state = super::nht::NexthopState::UNTRACKED;
+    let prefix = match dep {
+        super::nht::NhtDep::V4(p) => IpNet::V4(*p),
+        super::nht::NhtDep::V6(p) => IpNet::V6(*p),
+        _ => return state,
+    };
+    if attr.srv6_l3_sid().is_none()
+        && let Some(nexthops) = &mut bgp.local_rib.vrf_nexthops
+        && let Some(nh) = super::nht::nht_target(attr)
+    {
+        state.reachable = nexthops.received(bgp.rib_client, prefix, nh);
+    }
+    state
 }
 
 /// Extend a single-next-hop FIB entry into an ECMP set from the rest of
@@ -3055,6 +3086,25 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             }
         }
         flipped
+    }
+
+    /// Set `nexthop_reachable` of each path to `prefix` to what `reachable`
+    /// says of it, and return the next hops of those it changed for: a VRF
+    /// decides it by the path ([`super::vrf::nht`]).
+    pub fn set_reachable(
+        &mut self,
+        prefix: P,
+        reachable: impl Fn(&BgpRib) -> bool,
+    ) -> BTreeSet<std::net::IpAddr> {
+        let mut changed = BTreeSet::new();
+        for c in self.0.get_mut(&prefix).into_iter().flatten() {
+            let now = reachable(c);
+            if c.nexthop_reachable != now {
+                c.nexthop_reachable = now;
+                changed.extend(super::nht::nht_tracked_target(c));
+            }
+        }
+        changed
     }
 
     /// [`Self::set_nexthop_state`] for the candidates that track `nh` as
@@ -5145,10 +5195,11 @@ pub fn route_apply_policy_out_v6(
 /// with the RIB on first sight, record `dep` so a resolution change
 /// re-evaluates this prefix, and lower `rib.nexthop_reachable` from the
 /// cache (`false` while a fresh registration is pending — best-path
-/// then holds the path until the first `NexthopUpdate`). No-op outside
-/// the global instance, where `bgp.nexthop_cache` is `None`.
+/// then holds the path until the first `NexthopUpdate`). Outside the global
+/// instance, where `bgp.nexthop_cache` is `None`, [`vrf_received_nexthop`].
 fn nht_track_received(bgp: &mut BgpTop, rib: &mut BgpRib, dep: super::nht::NhtDep) {
     let Some(cache) = bgp.nexthop_cache.as_deref_mut() else {
+        rib.nexthop_reachable = vrf_received_nexthop(bgp, &rib.attr, &dep).reachable;
         return;
     };
     let Some(nh) = super::nht::nht_target(&rib.attr) else {
@@ -5173,7 +5224,8 @@ fn nht_track_received(bgp: &mut BgpTop, rib: &mut BgpRib, dep: super::nht::NhtDe
 /// message — the shard gates the row with it before best-path, and
 /// stamps the IGP cost it carries. The half of [`nht_track_received`]
 /// that needs no rib. Returns [`NexthopState::UNTRACKED`] when there is
-/// no NHT view or no next-hop (matching `BgpRib::new`'s defaults).
+/// no next-hop (matching `BgpRib::new`'s defaults), and what
+/// [`vrf_received_nexthop`] says when there is no NHT view.
 ///
 /// [`NexthopState::UNTRACKED`]: super::nht::NexthopState::UNTRACKED
 fn nht_track_received_attr(
@@ -5182,7 +5234,7 @@ fn nht_track_received_attr(
     dep: super::nht::NhtDep,
 ) -> super::nht::NexthopState {
     let Some(cache) = bgp.nexthop_cache.as_deref_mut() else {
-        return super::nht::NexthopState::UNTRACKED;
+        return vrf_received_nexthop(bgp, attr, &dep);
     };
     let Some(nh) = super::nht::nht_target(attr) else {
         return super::nht::NexthopState::UNTRACKED;

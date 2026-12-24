@@ -178,6 +178,7 @@ pub(super) fn resolve(bgp: &mut Bgp, nh: &str, reachable: bool) {
         covering: None,
         shortest: None,
         vxlan: false,
+        via: Default::default(),
     };
     bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
 }

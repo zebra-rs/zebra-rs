@@ -30,7 +30,7 @@
 //! to an IGP route with no MPLS yields `labels: []` and installs as a
 //! bare `via <addr> dev <ifindex>`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -144,6 +144,11 @@ pub struct NexthopResolution {
     /// A route on the way is a VXLAN tunnel (EVPN symmetric IRB), which an
     /// egress does not say, as it does for labels and segments.
     pub vxlan: bool,
+    /// The gateways the routes on the way go through, with the route each
+    /// is covered by. A BGP route that would cover one of them takes the
+    /// resolution away as one that covers the nexthop itself does
+    /// ([`NhtCovering`]).
+    pub via: BTreeMap<IpAddr, NhtCovering>,
 }
 
 /// One walk of the recursive resolution: what it found so far, and which
@@ -234,6 +239,11 @@ pub fn resolve_v4(table: &PrefixMap<Ipv4Net, RibEntries>, target: Ipv4Addr) -> N
         },
         shortest: shortest.flatten(),
         vxlan: walk.vxlan,
+        via: if reachable {
+            via_v4(table, target)
+        } else {
+            BTreeMap::new()
+        },
     }
 }
 
@@ -265,6 +275,11 @@ pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> N
         },
         shortest: shortest.flatten(),
         vxlan: walk.vxlan,
+        via: if reachable {
+            via_v6(table, target)
+        } else {
+            BTreeMap::new()
+        },
     }
 }
 
@@ -373,6 +388,85 @@ fn covering_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> Opti
             || attached,
         igp: igp_egress(entries),
     })
+}
+
+/// The gateways of `entry` that a route of the table has to resolve: the
+/// address it came with where the RIB attached it to another one, and the
+/// next hop itself where it has no interface.
+fn gateways(entry: &crate::rib::entry::RibEntry) -> impl Iterator<Item = IpAddr> + '_ {
+    entry_unis(&entry.nexthop).into_iter().filter_map(|uni| {
+        uni.addr_origin
+            .or_else(|| uni.ifindex().is_none().then_some(uni.addr))
+    })
+}
+
+/// [`NexthopResolution::via`] of `target`: the gateways of its covering
+/// route, of the route that covers each, and so on.
+fn via_v4(
+    table: &PrefixMap<Ipv4Net, RibEntries>,
+    target: Ipv4Addr,
+) -> BTreeMap<IpAddr, NhtCovering> {
+    let mut via = BTreeMap::new();
+    let mut targets = vec![target];
+    for _ in 1..RESOLVE_DEPTH {
+        for target in std::mem::take(&mut targets) {
+            let entry = Ipv4Net::new(target, Ipv4Addr::BITS as u8)
+                .ok()
+                .and_then(|key| table.get_lpm(&key))
+                .and_then(|(_, entries)| {
+                    nht_best_entry(entries, |gateway| match gateway {
+                        IpAddr::V4(g) => {
+                            rib_resolve(table, g, &ResolveOpt::default()).is_valid() != 0
+                        }
+                        IpAddr::V6(_) => false,
+                    })
+                });
+            for gateway in entry.into_iter().flat_map(gateways) {
+                if let IpAddr::V4(g) = gateway
+                    && !via.contains_key(&gateway)
+                    && let Some(covering) = covering_v4(table, g)
+                {
+                    via.insert(gateway, covering);
+                    targets.push(g);
+                }
+            }
+        }
+    }
+    via
+}
+
+/// IPv6 sibling of [`via_v4`].
+fn via_v6(
+    table: &PrefixMap<Ipv6Net, RibEntries>,
+    target: Ipv6Addr,
+) -> BTreeMap<IpAddr, NhtCovering> {
+    let mut via = BTreeMap::new();
+    let mut targets = vec![target];
+    for _ in 1..RESOLVE_DEPTH {
+        for target in std::mem::take(&mut targets) {
+            let entry = Ipv6Net::new(target, Ipv6Addr::BITS as u8)
+                .ok()
+                .and_then(|key| table.get_lpm(&key))
+                .and_then(|(_, entries)| {
+                    nht_best_entry(entries, |gateway| match gateway {
+                        IpAddr::V6(g) => {
+                            rib_resolve_v6(table, g, &ResolveOpt::default()).is_valid() != 0
+                        }
+                        IpAddr::V4(_) => false,
+                    })
+                });
+            for gateway in entry.into_iter().flat_map(gateways) {
+                if let IpAddr::V6(g) = gateway
+                    && !via.contains_key(&gateway)
+                    && let Some(covering) = covering_v6(table, g)
+                {
+                    via.insert(gateway, covering);
+                    targets.push(g);
+                }
+            }
+        }
+    }
+    via
 }
 
 /// Append the resolved egress(es) for `target` to `walk`. Returns the
