@@ -4,7 +4,7 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use prefix_trie::PrefixMap;
 
 use super::entry::RibEntry;
-use super::nexthop::NexthopUni;
+use super::nexthop::{NexthopProtect, NexthopUni};
 use super::{Nexthop, RibEntries, RibType};
 
 // Default cap on recursive RIB lookups during nexthop resolution. Cycles can
@@ -62,9 +62,19 @@ fn entry_nexthop_ifindex(entry: &RibEntry) -> Option<u32> {
         Nexthop::Uni(uni) if uni.ifindex().is_some() => uni.ifindex(),
         Nexthop::Multi(multi) => first_ifindex(&multi.nexthops),
         Nexthop::List(list) => list.iter_unis().find_map(|u| u.ifindex()),
-        Nexthop::Protect(pro) => pro.iter_unis().find_map(|u| u.ifindex()),
+        Nexthop::Protect(pro) => shortest_first(pro).find_map(|u| u.ifindex()),
         _ => None,
     }
+}
+
+/// The paths of a protected route, the shortest one first. Who resolves
+/// here takes an interface and no labels or segments, and only the
+/// shortest path gets a packet to the prefix without them. A promoted
+/// repair (`NexthopProtect::promoted`) is in the primary slot, so the
+/// order of the slots is not enough. The repair still counts when the
+/// shortest path names no interface: the prefix is reachable.
+fn shortest_first(pro: &NexthopProtect) -> impl Iterator<Item = &NexthopUni> {
+    pro.shortest_path().iter_unis().chain(pro.iter_unis())
 }
 
 fn first_ifindex(nexthops: &[NexthopUni]) -> Option<u32> {
@@ -86,8 +96,7 @@ fn entry_nexthop_addr(entry: &RibEntry) -> Option<IpAddr> {
             .next()
             .filter(|u| u.ifindex().is_none())
             .map(|u| u.addr),
-        Nexthop::Protect(pro) => pro
-            .iter_unis()
+        Nexthop::Protect(pro) => shortest_first(pro)
             .next()
             .filter(|u| u.ifindex().is_none())
             .map(|u| u.addr),
