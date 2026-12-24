@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 use super::inst::Message;
 use super::peer::{Peer, PeerType};
 use super::peer_map::PeerMap;
+use super::route::BgpRib;
 use super::timer::AdvInterval;
 use crate::bgp::InOut;
 use crate::context::Timer;
@@ -995,16 +996,21 @@ pub fn send_ipv4(
 /// `id` is the AddPath path-id (zero for non-AddPath). Bucket entries
 /// are keyed by the full `Ipv4Nlri`, so AddPath and non-AddPath
 /// withdrawals must pass distinct ids when both modes are mixed.
-pub fn cache_remove_ipv4(group: &mut UpdateGroup, prefix: ipnet::Ipv4Net, id: u32) {
+///
+/// Returns what was queued: the attributes and the source.
+pub fn cache_remove_ipv4(
+    group: &mut UpdateGroup,
+    prefix: ipnet::Ipv4Net,
+    id: u32,
+) -> Option<(Arc<BgpAttr>, usize)> {
     let nlri = Ipv4Nlri { id, prefix };
-    if let Some(attr) = group.cache_ipv4_rev.remove(&nlri)
-        && let Some(bucket) = group.cache_ipv4.get_mut(&attr)
-    {
-        bucket.remove(&nlri);
-        if bucket.is_empty() {
-            group.cache_ipv4.remove(&attr);
-        }
+    let attr = group.cache_ipv4_rev.remove(&nlri)?;
+    let bucket = group.cache_ipv4.get_mut(&attr)?;
+    let source = bucket.remove(&nlri);
+    if bucket.is_empty() {
+        group.cache_ipv4.remove(&attr);
     }
+    source.map(|source| (attr, source))
 }
 
 fn start_adv_timer_ipv4(tx: &mpsc::Sender<Message>, id: &UpdateGroupId, secs: u64) -> Timer {
@@ -1274,7 +1280,6 @@ pub(super) fn build_flush_job_ipv4(
     peers: &PeerMap,
     interface_addrs: &super::interface_addrs::InterfaceAddrs,
 ) -> Option<FlushJob<Ipv4Nlri>> {
-    let afi_safi = AfiSafi::new(Afi::Ip, Safi::Unicast);
     group.cache_ipv4_timer = None;
     let buckets: Vec<(Arc<BgpAttr>, Vec<(Ipv4Nlri, usize)>)> = group
         .cache_ipv4
@@ -1285,6 +1290,17 @@ pub(super) fn build_flush_job_ipv4(
     if buckets.is_empty() {
         return None;
     }
+    Some(flush_job_ipv4(group, peers, interface_addrs, buckets))
+}
+
+/// The [`FlushJob`] that sends `buckets` to the group's members.
+fn flush_job_ipv4(
+    group: &UpdateGroup,
+    peers: &PeerMap,
+    interface_addrs: &super::interface_addrs::InterfaceAddrs,
+    buckets: Vec<(Arc<BgpAttr>, Vec<(Ipv4Nlri, usize)>)>,
+) -> FlushJob<Ipv4Nlri> {
+    let afi_safi = AfiSafi::new(Afi::Ip, Safi::Unicast);
     let max_packet_size = if group.sig.extended_message {
         bgp_packet::BGP_EXTENDED_PACKET_LEN
     } else {
@@ -1312,13 +1328,64 @@ pub(super) fn build_flush_job_ipv4(
             }
         })
         .collect();
-    Some(FlushJob {
+    FlushJob {
         buckets,
         members,
         max_packet_size,
         as4: group.sig.as4_negotiated,
         enhe,
-    })
+    }
+}
+
+/// The path-ids of `rows`, one neighbor's Adj-RIB-Out for a prefix, when
+/// every one of them is still queued; none when the neighbor was sent one
+/// already, or has no row.
+pub(super) fn all_queued(rows: Option<&Vec<BgpRib>>, queued: impl Fn(u32) -> bool) -> Vec<u32> {
+    let ids: Vec<u32> = rows.into_iter().flatten().map(|r| r.local_id).collect();
+    if ids.iter().all(|id| queued(*id)) {
+        ids
+    } else {
+        Vec::new()
+    }
+}
+
+/// An ADD-PATH neighbor is about to be sent the withdrawal of a path of
+/// `prefix`, which its Adj-RIB-Out no longer has. If all it has left for the
+/// prefix is still queued, send that to the group now: a withdrawal does not
+/// wait for the advertisement interval, so it would leave the neighbor
+/// without a route until the interval ends. The rest of the queue waits.
+///
+/// With a flush in flight it does nothing: the withdrawal is deferred too,
+/// and `flush_done_ipv4` comes here before it sends it.
+pub(super) fn send_queued_ipv4(
+    update_groups: &mut UpdateGroupMap,
+    peers: &PeerMap,
+    ident: usize,
+    prefix: ipnet::Ipv4Net,
+    interface_addrs: &super::interface_addrs::InterfaceAddrs,
+) {
+    let afi_safi = AfiSafi::new(Afi::Ip, Safi::Unicast);
+    if let Some(peer) = peers.get_by_idx(ident)
+        && let Some(gid) = peer.update_group_id.get(&afi_safi)
+        && let Some(af) = update_groups.get_mut(&afi_safi)
+        && let Some(group) = af.group_by_id_mut(gid)
+        && !group.flush_inflight_ipv4
+    {
+        let ids = all_queued(peer.adj_out.v4.0.get(&prefix), |id| {
+            group.cache_ipv4_rev.contains_key(&Ipv4Nlri { id, prefix })
+        });
+        let buckets: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let (attr, source) = cache_remove_ipv4(group, prefix, id)?;
+                Some((attr, vec![(Ipv4Nlri { id, prefix }, source)]))
+            })
+            .collect();
+        if !buckets.is_empty() {
+            let sent = flush_job_ipv4(group, peers, interface_addrs, buckets).run();
+            group.counters.merge(&sent);
+        }
+    }
 }
 
 /// Flush the IPv4 cache: drain it into a [`FlushJob`] and run the
@@ -1363,6 +1430,13 @@ pub fn flush_ipv4(
     });
 }
 
+/// Whether `rows`, a neighbor's Adj-RIB-Out for a prefix, have what a
+/// deferred withdraw of path-id `id` was to take away: that path, or any
+/// path for the id 0 of a neighbor without ADD-PATH.
+fn holds_again(rows: Option<&Vec<BgpRib>>, id: u32) -> bool {
+    rows.is_some_and(|rows| rows.iter().any(|r| id == 0 || r.local_id == id))
+}
+
 /// Worker completion for an IPv4 flush: merge the counter deltas,
 /// release the in-flight latch, replay the withdraws parked during
 /// the flight, and re-run the flush if the debounce timer fired
@@ -1399,9 +1473,10 @@ pub fn flush_done_ipv4(
     for (ident, nlri) in deferred {
         // Skip members that left the group during the flight (a
         // session bounce re-syncs the table from scratch) and peers
-        // whose Adj-RIB-Out re-acquired the prefix (a newer announce
-        // superseded this withdraw; it is sitting in the pending
-        // cache and the next flush carries it).
+        // whose Adj-RIB-Out re-acquired the prefix — under this path-id
+        // toward an ADD-PATH peer — (a newer announce superseded this
+        // withdraw; it is sitting in the pending cache and the next flush
+        // carries it).
         if !members.contains(&ident) {
             continue;
         }
@@ -1411,10 +1486,13 @@ pub fn flush_done_ipv4(
         if !peer.state.is_established() {
             continue;
         }
-        if nlri.id == 0 && peer.adj_out.contains_key(None, &nlri.prefix) {
+        if holds_again(peer.adj_out.v4.0.get(&nlri.prefix), nlri.id) {
             continue;
         }
-        super::route::route_withdraw_ipv4(peer, None, nlri.prefix, nlri.id);
+        send_queued_ipv4(update_groups, peers, ident, nlri.prefix, interface_addrs);
+        if let Some(peer) = peers.get_mut_by_idx(ident) {
+            super::route::route_withdraw_ipv4(peer, None, nlri.prefix, nlri.id);
+        }
     }
     // Members whose extended next-hop changed while the job was out: every
     // byte it built with the old one is enqueued, so their catch-up goes out
@@ -1619,16 +1697,21 @@ pub fn send_ipv6(
 
 /// Remove an NLRI from the group's IPv6 pending-advert cache.
 /// Idempotent; the flush timer keeps running.
-pub fn cache_remove_ipv6(group: &mut UpdateGroup, prefix: ipnet::Ipv6Net, id: u32) {
+///
+/// Returns what was queued: the attributes and the source.
+pub fn cache_remove_ipv6(
+    group: &mut UpdateGroup,
+    prefix: ipnet::Ipv6Net,
+    id: u32,
+) -> Option<(Arc<BgpAttr>, usize)> {
     let nlri = Ipv6Nlri { id, prefix };
-    if let Some(attr) = group.cache_ipv6_rev.remove(&nlri)
-        && let Some(bucket) = group.cache_ipv6.get_mut(&attr)
-    {
-        bucket.remove(&nlri);
-        if bucket.is_empty() {
-            group.cache_ipv6.remove(&attr);
-        }
+    let attr = group.cache_ipv6_rev.remove(&nlri)?;
+    let bucket = group.cache_ipv6.get_mut(&attr)?;
+    let source = bucket.remove(&nlri);
+    if bucket.is_empty() {
+        group.cache_ipv6.remove(&attr);
     }
+    source.map(|source| (attr, source))
 }
 
 fn start_adv_timer_ipv6(tx: &mpsc::Sender<Message>, id: &UpdateGroupId, secs: u64) -> Timer {
@@ -1656,7 +1739,6 @@ pub(super) fn build_flush_job_ipv6(
     group: &mut UpdateGroup,
     peers: &PeerMap,
 ) -> Option<FlushJob<Ipv6Nlri>> {
-    let afi_safi = AfiSafi::new(Afi::Ip6, Safi::Unicast);
     group.cache_ipv6_timer = None;
     let buckets: Vec<(Arc<BgpAttr>, Vec<(Ipv6Nlri, usize)>)> = group
         .cache_ipv6
@@ -1667,6 +1749,16 @@ pub(super) fn build_flush_job_ipv6(
     if buckets.is_empty() {
         return None;
     }
+    Some(flush_job_ipv6(group, peers, buckets))
+}
+
+/// The [`FlushJob`] that sends `buckets` to the group's members.
+fn flush_job_ipv6(
+    group: &UpdateGroup,
+    peers: &PeerMap,
+    buckets: Vec<(Arc<BgpAttr>, Vec<(Ipv6Nlri, usize)>)>,
+) -> FlushJob<Ipv6Nlri> {
+    let afi_safi = AfiSafi::new(Afi::Ip6, Safi::Unicast);
     let max_packet_size = if group.sig.extended_message {
         bgp_packet::BGP_EXTENDED_PACKET_LEN
     } else {
@@ -1689,13 +1781,44 @@ pub(super) fn build_flush_job_ipv6(
             }
         })
         .collect();
-    Some(FlushJob {
+    FlushJob {
         buckets,
         members,
         max_packet_size,
         as4: group.sig.as4_negotiated,
         enhe: false,
-    })
+    }
+}
+
+/// IPv6 twin of [`send_queued_ipv4`].
+pub(super) fn send_queued_ipv6(
+    update_groups: &mut UpdateGroupMap,
+    peers: &PeerMap,
+    ident: usize,
+    prefix: ipnet::Ipv6Net,
+) {
+    let afi_safi = AfiSafi::new(Afi::Ip6, Safi::Unicast);
+    if let Some(peer) = peers.get_by_idx(ident)
+        && let Some(gid) = peer.update_group_id.get(&afi_safi)
+        && let Some(af) = update_groups.get_mut(&afi_safi)
+        && let Some(group) = af.group_by_id_mut(gid)
+        && !group.flush_inflight_ipv6
+    {
+        let ids = all_queued(peer.adj_out.v6.0.get(&prefix), |id| {
+            group.cache_ipv6_rev.contains_key(&Ipv6Nlri { id, prefix })
+        });
+        let buckets: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| {
+                let (attr, source) = cache_remove_ipv6(group, prefix, id)?;
+                Some((attr, vec![(Ipv6Nlri { id, prefix }, source)]))
+            })
+            .collect();
+        if !buckets.is_empty() {
+            let sent = flush_job_ipv6(group, peers, buckets).run();
+            group.counters.merge(&sent);
+        }
+    }
 }
 
 /// Flush the IPv6 cache on the blocking pool — the v6 twin of
@@ -1762,7 +1885,13 @@ pub fn flush_done_ipv6(
         if !peer.state.is_established() {
             continue;
         }
-        super::route::route_withdraw_ipv6(peer, nlri.prefix, nlri.id);
+        if holds_again(peer.adj_out.v6.0.get(&nlri.prefix), nlri.id) {
+            continue;
+        }
+        send_queued_ipv6(update_groups, peers, ident, nlri.prefix);
+        if let Some(peer) = peers.get_mut_by_idx(ident) {
+            super::route::route_withdraw_ipv6(peer, nlri.prefix, nlri.id);
+        }
     }
     // Members frozen for a pending move: the job that pinned them has
     // completed and their deferred withdraws went out above, so move them

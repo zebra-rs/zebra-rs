@@ -80,7 +80,7 @@ impl<P: Ord> SentJournal<P> {
 /// of a labeled or VPN route, and the fields of an EVPN or MUP route
 /// that are no part of its key. Which candidate of the Loc-RIB the path
 /// is does not show on the wire.
-fn same_sent(old: &BgpRib, new: &BgpRib) -> bool {
+pub(super) fn same_sent(old: &BgpRib, new: &BgpRib) -> bool {
     old.nexthop == new.nexthop
         && old.label == new.label
         && old.local_label == new.local_label

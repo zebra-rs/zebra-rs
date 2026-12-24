@@ -23,7 +23,7 @@ router:
       as: 65001
       router-id: 192.168.0.1
     # An announcement waits 5 seconds, a withdrawal does not: a route that is
-    # withdrawn and announced again is missing at the neighbor for as long.
+    # withdrawn and announced again is missing at the neighbors for as long.
     timer:
       adv-interval:
         ebgp: 5
@@ -36,6 +36,16 @@ router:
         enabled: true
       enabled: true
       remote-as: 65002
+    - remote-address: 192.168.0.3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        add-path: send
+      - name: ipv6
+        enabled: true
+        add-path: send
+      enabled: true
+      remote-as: 65003
     afi-safi:
     - name: ipv4
       redistribute:

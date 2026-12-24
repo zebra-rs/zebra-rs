@@ -1,0 +1,17 @@
+# z3 takes path identifiers, and shows what z1 sends it.
+router:
+  bgp:
+    global:
+      as: 65003
+      router-id: 192.168.0.3
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        add-path: receive
+      - name: ipv6
+        enabled: true
+        add-path: receive
+      enabled: true
+      remote-as: 65001
