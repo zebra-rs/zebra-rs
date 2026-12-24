@@ -265,6 +265,7 @@ fn resolve_at(bgp: &mut Bgp, nh: &str, covering: Option<(&str, bool)>, metric: u
             igp: None,
         }),
         shortest: None,
+        vxlan: false,
     };
     bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
 }
@@ -415,6 +416,7 @@ async fn an_igp_route_at_the_same_prefix_keeps_the_path_installed() {
             igp: None,
         }),
         shortest: None,
+        vxlan: false,
     };
     bgp.nht_handle_update(0, addr(SPINE_LO), &installed);
     assert_eq!(fib.legs(LOOPBACK), vec![addr(SPINE_LO)]);
@@ -1293,6 +1295,7 @@ fn an_igp_move_under_bgp_reinstalls_only_the_covering_prefix() {
             igp: Some((addr(SPINE_LINK), igp)),
         }),
         shortest: None,
+        vxlan: false,
     };
     let mut c = NexthopCache::default();
     let all = BTreeSet::from([own.clone(), shorter, other, vpn]);

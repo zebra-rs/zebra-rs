@@ -141,6 +141,9 @@ pub struct NexthopResolution {
     /// ([`attached`]): the first hop of a repair may send a packet without
     /// them straight back.
     pub shortest: Option<ResolvedNexthop>,
+    /// A route on the way is a VXLAN tunnel (EVPN symmetric IRB), which an
+    /// egress does not say, as it does for labels and segments.
+    pub vxlan: bool,
 }
 
 /// One walk of the recursive resolution: what it found so far, and which
@@ -152,6 +155,8 @@ struct Walk {
     shortest: bool,
     /// A route on the way has its repair promoted.
     promoted: bool,
+    /// A route on the way is a VXLAN tunnel.
+    vxlan: bool,
 }
 
 impl Walk {
@@ -165,7 +170,9 @@ impl Walk {
                 return p.shortest_path().iter_unis().collect();
             }
         }
-        entry_unis(nexthop)
+        let unis = entry_unis(nexthop);
+        self.vxlan |= unis.iter().any(|uni| uni.vxlan.is_some());
+        unis
     }
 }
 
@@ -226,6 +233,7 @@ pub fn resolve_v4(table: &PrefixMap<Ipv4Net, RibEntries>, target: Ipv4Addr) -> N
             None
         },
         shortest: shortest.flatten(),
+        vxlan: walk.vxlan,
     }
 }
 
@@ -256,6 +264,7 @@ pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> N
             None
         },
         shortest: shortest.flatten(),
+        vxlan: walk.vxlan,
     }
 }
 
@@ -268,8 +277,8 @@ pub fn resolve_v6(table: &PrefixMap<Ipv6Net, RibEntries>, target: Ipv6Addr) -> N
 /// does past the first hop.
 ///
 /// `None` leaves the gateway as it is: it is on a link itself, or it
-/// does not resolve, or only through SRv6 transport, which a plain next
-/// hop cannot carry. Of equal-cost egresses this is the first: one path,
+/// does not resolve, or only through an SRv6 or VXLAN tunnel, which a
+/// plain next hop cannot carry. Of equal-cost egresses this is the first: one path,
 /// as the interface-only resolution of a nexthop group picks one. While a
 /// TI-LFA repair is promoted it is that of the shortest path: the labels
 /// of the repair are not inherited ([`NexthopResolution::shortest`]).
@@ -278,7 +287,7 @@ pub fn attached(gateway: IpAddr, resolution: &NexthopResolution) -> Option<(IpAd
         .shortest
         .as_ref()
         .or(resolution.nexthops.first())?;
-    if egress.ifindex == 0 || !egress.segs.is_empty() {
+    if egress.ifindex == 0 || !egress.segs.is_empty() || resolution.vxlan {
         return None;
     }
     off_link(gateway, (egress.addr, egress.ifindex))
@@ -637,6 +646,14 @@ impl NhtRegistry {
         false
     }
 
+    /// Remove `client` from the watchers of every nexthop: it is gone.
+    pub fn unregister_client(&mut self, client: &str) {
+        self.entries.retain(|_, entry| {
+            entry.watchers.remove(client);
+            !entry.watchers.is_empty()
+        });
+    }
+
     /// Tracked (vrf, nexthop) pairs (for re-resolution on a RIB change).
     pub fn tracked(&self) -> Vec<(u32, IpAddr)> {
         self.entries.keys().copied().collect()
@@ -653,10 +670,15 @@ impl NhtRegistry {
     /// A route at the prefix `gateway` resolves through takes the egress
     /// of the IGP route there ([`NhtCovering::igp`]), if there is one: it
     /// replaces the BGP route the resolution may have come from.
+    ///
+    /// In a VRF labels are a tunnel too: those of an imported VPN route,
+    /// whose egress is in the core. Without them the packets of the VRF
+    /// would go out there bare.
     pub fn attached(&self, vrf_id: u32, prefix: IpNet, gateway: IpAddr) -> Option<(IpAddr, u32)> {
         let resolution = &self.entries.get(&(vrf_id, gateway))?.resolution;
         match resolution.covering.and_then(|c| c.igp_for(prefix)) {
             Some(igp) => off_link(gateway, igp),
+            None if vrf_id != 0 && resolution.nexthops.iter().any(|e| !e.labels.is_empty()) => None,
             None => attached(gateway, resolution),
         }
     }

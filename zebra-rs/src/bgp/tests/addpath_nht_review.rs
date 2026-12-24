@@ -177,6 +177,7 @@ pub(super) fn resolve(bgp: &mut Bgp, nh: &str, reachable: bool) {
         nexthops: Vec::new(),
         covering: None,
         shortest: None,
+        vxlan: false,
     };
     bgp.nht_handle_update(0, nh.parse().unwrap(), &resolution);
 }

@@ -890,6 +890,7 @@ impl Rib {
             };
             if entry.is_protocol() {
                 let replace = rib_replace(&mut t.table, prefix, entry.rtype);
+                attach_nexthops(table_id, (*prefix).into(), &mut entry, &self.nht);
                 rib_resolve_nexthop(&mut entry, &t.table, &mut self.nmap, table_id);
                 rib_add(&mut t.table, prefix, entry);
                 replace
@@ -981,6 +982,7 @@ impl Rib {
             };
             if entry.is_protocol() {
                 let replace = rib_replace_v6(&mut t.table_v6, prefix, entry.rtype);
+                attach_nexthops(table_id, (*prefix).into(), &mut entry, &self.nht);
                 rib_resolve_nexthop_v6(&mut entry, &t.table_v6, &mut self.nmap, table_id);
                 rib_add_v6(&mut t.table_v6, prefix, entry);
                 replace
@@ -1112,7 +1114,7 @@ impl Rib {
         self.record_route(table_id, (*prefix).into(), &entry);
         if entry.is_protocol() {
             let replace = rib_replace(&mut self.table, prefix, entry.rtype);
-            attach_nexthops((*prefix).into(), &mut entry, &self.nht);
+            attach_nexthops(0, (*prefix).into(), &mut entry, &self.nht);
             rib_resolve_nexthop(&mut entry, &self.table, &mut self.nmap, table_id);
             rib_add(&mut self.table, prefix, entry);
             self.rib_selection(prefix, replace, table_id).await;
@@ -1384,7 +1386,7 @@ impl Rib {
         self.record_route(table_id, (*prefix).into(), &entry);
         if entry.is_protocol() {
             let replace = rib_replace_v6(&mut self.table_v6, prefix, entry.rtype);
-            attach_nexthops((*prefix).into(), &mut entry, &self.nht);
+            attach_nexthops(0, (*prefix).into(), &mut entry, &self.nht);
             rib_resolve_nexthop_v6(&mut entry, &self.table_v6, &mut self.nmap, table_id);
             crate::rib_trace!(
                 RibRoute,
@@ -2479,8 +2481,8 @@ fn resolve_nexthop_uni(
     fetch_nexthop_uni(uni, nmap, table, table_id)
 }
 
-/// Install a BGP route of the main table through the attached next hop
-/// its next hop resolves to.
+/// Install a BGP route through the attached next hop its next hop resolves
+/// to, in the table of `vrf_id` (0: the main table).
 ///
 /// BGP names the next hop of the path, which for iBGP between loopbacks
 /// is on no link of this router. Each next hop of `entry` that is not on
@@ -2494,9 +2496,11 @@ fn resolve_nexthop_uni(
 /// again (`nht_reinstall_transport`), which is when it is attached
 /// anew, and when it is gone BGP withdraws the route (or, for a next hop
 /// a `table-map` set, sends it again to stay out of the kernel). A next
-/// hop nobody tracks — any of a VRF's BGP task — goes on as it came: with
-/// the nexthop group that resolves its interface and is looked at again
-/// on every sync.
+/// hop nobody tracks goes on as it came: with the nexthop group that
+/// resolves its interface and is looked at again on every sync.
+///
+/// A VRF's BGP task (`bgp::vrf::nht`) sends the route again too, but does
+/// not withdraw it when the next hop is gone.
 ///
 /// A route at the `prefix` its next hop resolves through is attached to
 /// the egress of the IGP route there, if there is one, and not to the
@@ -2505,7 +2509,12 @@ fn resolve_nexthop_uni(
 ///
 /// BGP gives a route one next hop or an ECMP set of them, so these two
 /// are the shapes that attach.
-fn attach_nexthops(prefix: IpNet, entry: &mut RibEntry, nht: &super::nht::NhtRegistry) {
+fn attach_nexthops(
+    vrf_id: u32,
+    prefix: IpNet,
+    entry: &mut RibEntry,
+    nht: &super::nht::NhtRegistry,
+) {
     if entry.rtype != RibType::Bgp {
         return;
     }
@@ -2514,7 +2523,7 @@ fn attach_nexthops(prefix: IpNet, entry: &mut RibEntry, nht: &super::nht::NhtReg
         let link_local = matches!(uni.addr, IpAddr::V6(a) if a.is_unicast_link_local());
         if uni.attachable()
             && !link_local
-            && let Some((addr, ifindex)) = nht.attached(0, prefix, uni.addr)
+            && let Some((addr, ifindex)) = nht.attached(vrf_id, prefix, uni.addr)
         {
             uni.attach(addr, ifindex);
         }
@@ -5574,7 +5583,7 @@ mod tests {
             nht: &NhtRegistry,
             nmap: &mut NexthopMap,
         ) {
-            attach_nexthops("203.0.113.0/24".parse().unwrap(), entry, nht);
+            attach_nexthops(0, "203.0.113.0/24".parse().unwrap(), entry, nht);
             rib_resolve_nexthop(entry, table, nmap, RT_TABLE_MAIN);
         }
 
@@ -5623,7 +5632,7 @@ mod tests {
             // It resolves, and off the link. But nobody would hear of it
             // when that changes, so it stays with the nexthop group that
             // resolves its interface and is looked at again on every
-            // sync — what every next hop of a VRF's BGP task gets.
+            // sync.
             let mut nmap = NexthopMap::default();
             let table = table();
             let mut entry = bgp(Nexthop::Uni(via(GATEWAY)));
@@ -5762,7 +5771,7 @@ mod tests {
                 nht::resolve_v6(&table, gateway.parse().unwrap());
 
             let mut entry = bgp(Nexthop::Uni(via(gateway)));
-            attach_nexthops("2001:db8:ffff::/48".parse().unwrap(), &mut entry, &reg);
+            attach_nexthops(0, "2001:db8:ffff::/48".parse().unwrap(), &mut entry, &reg);
             rib_resolve_nexthop_v6(&mut entry, &table, &mut nmap, RT_TABLE_MAIN);
 
             let uni = uni(&entry);
