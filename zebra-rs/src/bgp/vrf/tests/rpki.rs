@@ -52,8 +52,8 @@ const NH6: &str = "2001:db8:ffff::2";
 /// The task of one VRF in AS 65000, attached as `spawn_bgp_vrf`
 /// attaches it, with what it asked the RIB to install and what it
 /// exported to the default instance for the VPN tables.
-struct Vrf {
-    vrf: BgpVrf,
+pub(super) struct Vrf {
+    pub(super) vrf: BgpVrf,
     /// The default instance's end of the VRF's inbox. The task runs
     /// while it is held.
     inbox: BgpVrfInbox,
@@ -82,7 +82,7 @@ impl Vrf {
     }
 
     /// A VRF's task that was given no handle.
-    fn unattached(name: &str) -> Self {
+    pub(super) fn unattached(name: &str) -> Self {
         let (inbound_tx, rib) = mpsc::unbounded_channel();
         let client = RibClient::new(inbound_tx, ProtoId::from_raw(0));
         let ctx = ProtoContext::default_table(client);
@@ -111,7 +111,12 @@ impl Vrf {
     /// An Established neighbor of the VRF at `addr` in AS `remote_as`,
     /// with IPv4 and IPv6 unicast, in its update groups. `policy` may
     /// bind its policies first.
-    fn peer(&mut self, addr: &str, remote_as: u32, policy: impl FnOnce(&mut Peer)) -> usize {
+    pub(super) fn peer(
+        &mut self,
+        addr: &str,
+        remote_as: u32,
+        policy: impl FnOnce(&mut Peer),
+    ) -> usize {
         let (tx, rx) = mpsc::channel(64);
         Box::leak(Box::new(rx));
         let ip: IpAddr = addr.parse().unwrap();

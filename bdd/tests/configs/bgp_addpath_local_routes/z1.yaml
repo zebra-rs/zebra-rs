@@ -1,0 +1,55 @@
+# z1 sends every path it has (ADD-PATH) to z2 and, inside vrf-blue, to ce1.
+vrf:
+- name: vrf-blue
+  ipv4:
+    route-target:
+      import: [65001:100]
+      export: [65001:100]
+  ipv6:
+    route-target:
+      import: [65001:100]
+      export: [65001:100]
+interface:
+- {if-name: ce1, vrf: vrf-blue, ipv4: {address: 10.1.0.1/30}}
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        add-path: send
+      - name: vpnv4
+        enabled: true
+        add-path: send
+      - name: vpnv6
+        enabled: true
+        add-path: send
+      enabled: true
+      remote-as: 65002
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.70.1.0/24
+      redistribute:
+        kernel: {}
+    vrf:
+    - name: vrf-blue
+      rd: 65001:1
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.71.1.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:71:1::/64
+      neighbor:
+      - remote-address: 10.1.0.2
+        remote-as: 65101
+        afi-safi: [{name: ipv4, enabled: true, add-path: send}]

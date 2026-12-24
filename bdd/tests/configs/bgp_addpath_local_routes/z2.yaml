@@ -1,0 +1,35 @@
+# z2 takes every path z1 has (ADD-PATH), and exports routes z1 imports.
+vrf:
+- name: vrf-blue
+  ipv4:
+    route-target:
+      export: [65001:100]
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.0.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        add-path: receive
+      - name: vpnv4
+        enabled: true
+        add-path: receive
+      - name: vpnv6
+        enabled: true
+        add-path: receive
+      enabled: true
+      remote-as: 65001
+    vrf:
+    - name: vrf-blue
+      rd: 65002:1
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.72.1.0/24

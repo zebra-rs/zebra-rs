@@ -124,27 +124,23 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-In, before and after policy (R
     # The same from the neighbor that sends path identifiers: the
     # withdrawal names the path it takes back.
     #
-    # (`soft out`: a zebra-rs that sends path identifiers to a neighbor
-    # does not send it a `network` that is added or deleted while the
-    # session is up — a bug of the sender, outside BMP. The soft reset is
-    # what makes z3 say it. It also makes z3 send 10.3.1.0/24 again as it
-    # was, and the routes it learned from z1, which z1 refuses for its own
-    # AS in the path: none of that is a change to z3's Adj-RIB-In, and the
-    # tables below have to stay as they are.)
-    When I apply command "set router bgp afi-safi ipv4 network 10.3.2.0/24" in namespace "z3"
-    And I run "clear bgp ipv4 neighbor 192.168.50.1 soft out" in namespace "z3"
+    # (`soft out` makes z3 send 10.3.1.0/24 again as it was, and the routes
+    # it learned from z1, which z1 refuses for its own AS in the path. None
+    # of that is a change to z3's Adj-RIB-In, and the tables below have to
+    # stay as they are.)
+    When I run "clear bgp ipv4 neighbor 192.168.50.1 soft out" in namespace "z3"
+    And I apply command "set router bgp afi-safi ipv4 network 10.3.2.0/24" in namespace "z3"
     Then show command "show bgp ipv4" in namespace "z1" should eventually contain "10.3.2.0/24"
     And command "cat /tmp/bgp_bmp_adj_rib_in.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/pre routes=2 eor=ipv4 prefixes=10.3.1.0/24#1,10.3.2.0/24#1"
     And command "cat /tmp/bgp_bmp_adj_rib_in.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/post routes=2 eor=ipv4 prefixes=10.3.1.0/24#1,10.3.2.0/24#1"
     When I apply command "delete router bgp afi-safi ipv4 network 10.3.2.0/24" in namespace "z3"
-    And I run "clear bgp ipv4 neighbor 192.168.50.1 soft out" in namespace "z3"
     Then command "cat /tmp/bgp_bmp_adj_rib_in.log" in namespace "h1" should eventually contain "bgp_id=3.3.3.3 time=set view=pre withdraw=10.3.2.0/24 path_id=1"
     And command "cat /tmp/bgp_bmp_adj_rib_in.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/pre routes=1 eor=ipv4 prefixes=10.3.1.0/24#1"
     And command "cat /tmp/bgp_bmp_adj_rib_in.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/post routes=1 eor=ipv4 prefixes=10.3.1.0/24#1"
-    # z3 sent 10.3.1.0/24 twice more, as it was: the station was told of it
+    # z3 sent 10.3.1.0/24 once more, as it was: the station was told of it
     # once, in the dump.
     And command "grep -c view=pre.announce=10.3.1.0/24 /tmp/bgp_bmp_adj_rib_in.log" in namespace "h1" should eventually contain "1"
-    And command "grep -c view=pre.announce=10.3.1.0/24 /tmp/bgp_bmp_adj_rib_in.log" in namespace "h1" should not contain "3"
+    And command "grep -c view=pre.announce=10.3.1.0/24 /tmp/bgp_bmp_adj_rib_in.log" in namespace "h1" should not contain "2"
     And command "cat /tmp/bgp_bmp_adj_rib_in.log" in namespace "h1" should not contain "type=error"
 
   # A route z2 sends that policy denies is in one RIB only. The route
