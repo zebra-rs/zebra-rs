@@ -56,7 +56,9 @@ mod mac;
 mod nd;
 mod nsap;
 mod offline;
-pub use offline::{CheckFormat, EXIT_ERROR as OFFLINE_EXIT_ERROR, check_config, dump_schema};
+pub use offline::{
+    CheckFormat, EXIT_ERROR as OFFLINE_EXIT_ERROR, check_config, dump_schema, yang_path_given,
+};
 mod ordered;
 mod ospf;
 mod parse;

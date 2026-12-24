@@ -24,7 +24,8 @@ pub enum CheckFormat {
 pub const EXIT_VALID: i32 = 0;
 /// Exit status: the document has problems.
 pub const EXIT_INVALID: i32 = 1;
-/// Exit status: nothing was checked (no schema, unreadable file).
+/// Exit status: nothing was checked (no schema, or not the one asked for;
+/// unreadable file).
 pub const EXIT_ERROR: i32 = 2;
 
 pub(crate) fn manager(
@@ -38,9 +39,10 @@ pub(crate) fn manager(
     ConfigManager::new(
         yang_path,
         features.to_vec(),
-        // Never read or written here; a path that cannot be the real
-        // config keeps a mistake from ever saving over it.
-        Some(config_file.unwrap_or_else(|| "/dev/null".to_string())),
+        // Never read or written here; a path that cannot exist keeps a
+        // mistake from ever saving over anything. Not `/dev/null`: a save
+        // renames a new file over its path, which root may do there.
+        Some(config_file.unwrap_or_else(|| "/dev/null/zebra-rs.conf".to_string())),
         rib_tx,
         rib_inbound_tx,
         policy_tx,
@@ -48,9 +50,36 @@ pub(crate) fn manager(
     )
 }
 
+/// Whether `--yang-path` as it was given, empty when it was not, is a
+/// directory. The daemon goes on to the installed schema when it is not;
+/// here that would be an answer about another schema than the one asked
+/// about.
+pub fn yang_path_given(given: &str) -> anyhow::Result<()> {
+    if !given.is_empty() && !std::path::Path::new(given).is_dir() {
+        anyhow::bail!("--yang-path {given}: no such directory");
+    }
+    Ok(())
+}
+
+/// A [`manager`] whose schema is the one asked for. What the daemon would
+/// log of the schema is said on standard error, as there is no log here,
+/// and a `--feature` that is not in it is an error.
+fn schema_manager(yang_path: String, features: &[String]) -> anyhow::Result<ConfigManager> {
+    let cm = manager(yang_path, features, None)?;
+    let (absent, warnings): (Vec<_>, Vec<_>) = cm.schema_warnings.iter().partition(|w| w.absent);
+    for warning in warnings {
+        eprintln!("zebra-rs: warning: {}", warning.message);
+    }
+    if !absent.is_empty() {
+        let absent: Vec<&str> = absent.iter().map(|w| w.message.as_str()).collect();
+        anyhow::bail!(absent.join("\n"));
+    }
+    Ok(cm)
+}
+
 /// `--dump-schema`: the schema document on standard output.
 pub fn dump_schema(yang_path: String, features: &[String]) -> i32 {
-    let cm = match manager(yang_path, features, None) {
+    let cm = match schema_manager(yang_path, features) {
         Ok(cm) => cm,
         Err(e) => {
             eprintln!("zebra-rs: {e:#}");
@@ -86,7 +115,7 @@ pub fn check_text(
     features: &[String],
     text: &str,
 ) -> anyhow::Result<Vec<CheckProblem>> {
-    let cm = manager(yang_path, features, None)?;
+    let cm = schema_manager(yang_path, features)?;
     Ok(cm.check_document(text))
 }
 

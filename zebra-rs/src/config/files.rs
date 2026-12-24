@@ -1,5 +1,5 @@
-use super::token::Token;
-use super::token::tokenizer;
+use super::json::DocError;
+use super::token::{Token, tokens_at};
 
 fn flatten(stack: &[Vec<String>]) -> String {
     let mut flat: Vec<String> = Vec::new();
@@ -16,22 +16,75 @@ fn flatten(stack: &[Vec<String>]) -> String {
     cmd
 }
 
+/// The `set` lines of a config file in the block format. What does not
+/// read as the format is skipped without a word: see [`read_config_file`].
 pub fn load_config_file(input: String) -> Vec<String> {
-    let mut stack: Vec<Vec<String>> = Vec::new();
-    let mut cmds: Vec<String> = Vec::new();
-    let mut outputs: Vec<String> = Vec::new();
+    read_config_file(&input).cmds
+}
 
-    let tokens = tokenizer(input);
-    for token in tokens.iter() {
+/// A config file in the block format, as it was read.
+#[derive(Debug, Default)]
+pub struct ConfigFile {
+    /// Its statements, as `set` lines.
+    pub cmds: Vec<String>,
+    /// What the loader does not take as it is written: a block or a
+    /// statement without its end, characters that are skipped.
+    pub errors: Vec<DocError>,
+    /// The blocks with nothing in them: the line each begins on, and its
+    /// path as a `set` line. They come to no statement, so nothing else
+    /// says that they are there.
+    pub empty_blocks: Vec<(usize, String)>,
+}
+
+/// A block that is open: where it began, and whether it holds anything.
+struct Block {
+    line: usize,
+    holds: bool,
+}
+
+pub fn read_config_file(input: &str) -> ConfigFile {
+    let mut file = ConfigFile::default();
+    let mut stack: Vec<Vec<String>> = Vec::new();
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut cmds: Vec<String> = Vec::new();
+    // The line the words in `cmds` begin on, until they are ended or are
+    // reported for not being.
+    let mut begun: Option<usize> = None;
+
+    let (mut line, mut counted) = (1, 0);
+    for (at, token) in tokens_at(input) {
+        line += input[counted..at].matches('\n').count();
+        counted = at;
         match token {
             Token::String(m) => {
-                cmds.push(m.to_string());
+                if cmds.is_empty() {
+                    begun = Some(line);
+                }
+                cmds.push(m);
             }
             Token::LeftBrace => {
-                stack.push(cmds.clone());
-                cmds.clear();
+                if cmds.is_empty() {
+                    file.error(line, "a block without a name before its `{`".to_string());
+                }
+                if let Some(parent) = blocks.last_mut() {
+                    parent.holds = true;
+                }
+                blocks.push(Block { line, holds: false });
+                stack.push(std::mem::take(&mut cmds));
+                begun = None;
             }
             Token::RightBrace => {
+                let unended = begun.take();
+                if let Some(begun) = unended {
+                    file.unended(begun, &cmds);
+                }
+                match blocks.pop() {
+                    Some(block) if !block.holds && unended.is_none() => {
+                        file.empty_blocks.push((block.line, flatten(&stack)));
+                    }
+                    Some(_) => {}
+                    None => file.error(line, "`}` without a block to close".to_string()),
+                }
                 stack.pop();
             }
             Token::SemiColon => {
@@ -44,17 +97,53 @@ pub fn load_config_file(input: String) -> Vec<String> {
                 if cmds.is_empty() {
                     continue;
                 }
-                stack.push(cmds.clone());
-                cmds.clear();
-                let cmd = flatten(&stack);
-                outputs.push(cmd);
+                if let Some(block) = blocks.last_mut() {
+                    block.holds = true;
+                }
+                stack.push(std::mem::take(&mut cmds));
+                begun = None;
+                file.cmds.push(flatten(&stack));
                 stack.pop();
             }
-            _ => {}
+            // Nothing is written in brackets: one in a file is a
+            // character of a value, which is loaded without it.
+            Token::LeftBracket => file.skipped(line, "["),
+            Token::RightBracket => file.skipped(line, "]"),
+            Token::Dropped(text) => file.skipped(line, &text),
+            Token::Comment(_) => {}
         }
     }
-    outputs
+    if let Some(begun) = begun {
+        file.unended(begun, &cmds);
+    }
+    for (block, name) in blocks.iter().zip(&stack) {
+        let name = name.join(" ");
+        file.error(
+            block.line,
+            format!("block `{name}` is not closed by a `}}`"),
+        );
+    }
+    file
 }
+
+impl ConfigFile {
+    fn error(&mut self, line: usize, message: String) {
+        self.errors.push(DocError::new(Some(line), message));
+    }
+
+    fn unended(&mut self, line: usize, words: &[String]) {
+        let words = words.join(" ");
+        self.error(line, format!("statement `{words}` is not ended by a `;`"));
+    }
+
+    fn skipped(&mut self, line: usize, text: &str) {
+        self.error(line, format!("{text:?} cannot be read in this format"));
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/files.rs"]
+mod files_tests;
 
 #[cfg(test)]
 mod tests {

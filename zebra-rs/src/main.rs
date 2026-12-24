@@ -267,6 +267,10 @@ fn main() {
 
     // Offline modes: the schema alone, before any daemon state.
     if arg.dump_schema || arg.check_config.is_some() {
+        if let Err(e) = config::yang_path_given(&arg.yang_path) {
+            eprintln!("zebra-rs: {e:#}");
+            std::process::exit(config::OFFLINE_EXIT_ERROR);
+        }
         let Some(yang_path) = yang_path(&arg) else {
             eprintln!("zebra-rs: Can't find YANG load path");
             std::process::exit(config::OFFLINE_EXIT_ERROR);

@@ -53,3 +53,6 @@ only the YANG schema (`--yang-path` and `--feature` apply):
   config is checked against: every container, list, leaf, key, type, range,
   pattern, enumeration and choice, as the daemon resolves them. Generators
   of typed configuration build on it.
+
+Both exit 2 when the schema is not the one asked for: a `--yang-path` that
+is no directory, or a `--feature` the schema does not have.

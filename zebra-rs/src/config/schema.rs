@@ -28,6 +28,8 @@ use std::rc::Rc;
 use libyang::{Entry, RangeNode, RangeVal, TypeNode, YangType};
 use serde_json::{Map, Value, json};
 
+use super::parse::ytype_from_typedef;
+
 /// Version of the document layout, raised when a field changes meaning
 /// or is taken away (adding one does not).
 pub const SCHEMA_FORMAT: u32 = 1;
@@ -161,13 +163,25 @@ pub fn type_name(t: YangType) -> &'static str {
 /// `{"min", "max"}` intervals whose bounds are numbers, or the strings
 /// `"min"` / `"max"`), `enums`, `union` (member types), `path` (a
 /// leafref's) and `base` (an identityref's).
+///
+/// `kind` is what the daemon matches a value as, which for the typedefs
+/// of an address, a prefix, a MAC address and a NET is a type of its own
+/// and not the `string` they are derived from. Their `pattern` is left
+/// out: the daemon does not match it, and it does not say the same
+/// (`inet:ipv4-address` has one that takes a zone, `10.0.0.1%eth0`).
 pub fn type_json(t: &TypeNode) -> Value {
+    let matched_as = ytype_from_typedef(&t.typedef);
     let mut m = Map::new();
-    m.insert("kind".to_string(), json!(type_name(t.kind)));
+    m.insert(
+        "kind".to_string(),
+        json!(type_name(matched_as.unwrap_or(t.kind))),
+    );
     if let Some(typedef) = &t.typedef {
         m.insert("typedef".to_string(), json!(typedef));
     }
-    if let Some(pattern) = &t.pattern {
+    if let Some(pattern) = &t.pattern
+        && matched_as.is_none()
+    {
         m.insert("pattern".to_string(), json!(pattern));
     }
     if let Some(length) = &t.length {

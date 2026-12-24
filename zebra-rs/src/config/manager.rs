@@ -331,6 +331,8 @@ pub struct ConfigManager {
     /// 7950 YANG features on the schema store; see [`enable_features`].
     pub features: Vec<String>,
     pub config_path: PathBuf,
+    /// What was logged of the schema as it was built.
+    pub(crate) schema_warnings: Vec<SchemaWarning>,
     /// Serialization `save` writes back to [`Self::config_path`]: the
     /// format the file was last *loaded* in, so a `--config-file` handed
     /// to the daemon as YAML (or JSON, or `set`/`delete`) comes back out
@@ -574,6 +576,17 @@ pub fn feature_enabled(specs: &[String], module: &str, feature: &str) -> bool {
         .any(|spec| feature_spec(spec) == (module, feature))
 }
 
+/// Something the schema was built without, or was asked for in a way
+/// that is going away. The daemon logs it and starts; the offline modes
+/// have no log, and read it from [`ConfigManager::schema_warnings`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SchemaWarning {
+    pub message: String,
+    /// A `--feature` that was asked for is not in the schema: what is
+    /// said of the schema is not said of the one that was meant.
+    pub absent: bool,
+}
+
 /// The startup warnings for the `--feature` specs: one for each spec
 /// using a renamed feature's old name, and one for each spec no loaded
 /// module declares. The schema store records any name it is asked to
@@ -581,7 +594,19 @@ pub fn feature_enabled(specs: &[String], module: &str, feature: &str) -> bool {
 /// a misspelled or guessed flag (`--feature firewall`) would otherwise
 /// start the daemon exactly as if it had been left out. Call once every
 /// mode is loaded, so the imported modules are all known.
-fn feature_flag_warnings(yang: &YangStore, features: &[String]) -> Vec<String> {
+fn feature_flag_warnings(yang: &YangStore, features: &[String]) -> Vec<SchemaWarning> {
+    let warned = |message| {
+        Some(SchemaWarning {
+            message,
+            absent: false,
+        })
+    };
+    let absent = |message| {
+        Some(SchemaWarning {
+            message,
+            absent: true,
+        })
+    };
     features
         .iter()
         .filter_map(|spec| {
@@ -593,12 +618,12 @@ fn feature_flag_warnings(yang: &YangStore, features: &[String]) -> Vec<String> {
                 } else {
                     feature.to_string()
                 };
-                return Some(format!(
+                return warned(format!(
                     "--feature {spec} is deprecated: the feature is now named \"{feature}\"; it is enabled, but use --feature {current}"
                 ));
             }
             let Some(m) = yang.find_module(module) else {
-                return Some(format!(
+                return absent(format!(
                     "--feature {spec}: no loaded YANG module is named \"{module}\"; the flag has no effect"
                 ));
             };
@@ -618,7 +643,7 @@ fn feature_flag_warnings(yang: &YangStore, features: &[String]) -> Vec<String> {
             } else {
                 declared.join(", ")
             };
-            Some(format!(
+            absent(format!(
                 "--feature {spec}: module \"{module}\" declares no feature \"{feature}\" (it declares: {known}); the flag has no effect"
             ))
         })
@@ -670,6 +695,7 @@ impl ConfigManager {
             yang_path,
             features,
             config_path,
+            schema_warnings: Vec::new(),
             config_format: RefCell::new(ConfigFormat::Cli),
             modes: HashMap::new(),
             store: ConfigStore::new(),
@@ -841,15 +867,27 @@ impl ConfigManager {
                 Some(dir) => {
                     let (sonic, problems) = super::sonic::sonic_entry(&self.yang_path, &dir);
                     for problem in problems {
-                        tracing::warn!("sonic yang: {problem}");
+                        let message = format!("sonic yang: {problem}");
+                        tracing::warn!("{message}");
+                        self.schema_warnings.push(SchemaWarning {
+                            message,
+                            absent: false,
+                        });
                     }
                     super::sonic::graft(&entry, &sonic);
                     self.sonic_mirror.set(true);
                 }
-                None => tracing::error!(
-                    "--feature sonic: no `sonic` directory with SONiC's YANG models under the YANG path {}; there is no `sonic` configuration",
-                    self.yang_path
-                ),
+                None => {
+                    let message = format!(
+                        "--feature sonic: no `sonic` directory with SONiC's YANG models under the YANG path {}; there is no `sonic` configuration",
+                        self.yang_path
+                    );
+                    tracing::error!("{message}");
+                    self.schema_warnings.push(SchemaWarning {
+                        message,
+                        absent: true,
+                    });
+                }
             }
         }
         let configure_mode = configure_mode_create(entry);
@@ -860,10 +898,16 @@ impl ConfigManager {
         // the tree is still built, but silently dropping them would
         // make a misspelled feature module look like a no-op.
         for diag in yang.take_diagnostics() {
-            tracing::warn!("yang: {diag}");
+            let message = format!("yang: {diag}");
+            tracing::warn!("{message}");
+            self.schema_warnings.push(SchemaWarning {
+                message,
+                absent: false,
+            });
         }
         for warning in feature_flag_warnings(&yang, &self.features) {
-            tracing::warn!("{warning}");
+            tracing::warn!("{}", warning.message);
+            self.schema_warnings.push(warning);
         }
 
         Ok(())
@@ -1802,8 +1846,10 @@ impl ConfigManager {
     /// Everything that would keep the config document `text` from
     /// being taken by a commit, with nothing dispatched: the keys the
     /// schema does not know, the lines it refuses, and then what the
-    /// commit itself would refuse ([`Self::commit_check`]). Unlike a
-    /// startup load, nothing is let through with only a warning. This is
+    /// commit itself would refuse ([`Self::commit_as`]). Unlike a startup
+    /// load, nothing is let through with only a warning, or, in the block
+    /// format, without one. A line that is neither a `set` nor a `delete`
+    /// is a problem, and is not run. This is
     /// `zebra-rs --check-config`. The document is checked against the
     /// running config: whatever the candidate held before is discarded,
     /// and the candidate is left holding the document's lines.
@@ -1811,6 +1857,12 @@ impl ConfigManager {
         self.store.discard();
         if first_meaningful_line(text).is_none() {
             return Vec::new();
+        }
+        if config_format_type(text) == ConfigFormat::Cli {
+            let problems = self.block_format_problems(text);
+            if !problems.is_empty() {
+                return problems;
+            }
         }
         let cmds = match self.config_to_commands(text) {
             Ok((_, cmds)) => cmds,
@@ -1834,31 +1886,69 @@ impl ConfigManager {
         };
         let mut problems = Vec::new();
         for cmd in cmds {
-            let (code, output, _paths) = self.execute(mode, &cmd);
-            if code != ExecCode::Show {
-                let output = output.trim();
-                problems.push(CheckProblem {
-                    line: None,
-                    message: if output.is_empty() {
-                        format!("rejected by the schema: {cmd}")
-                    } else {
-                        format!("rejected by the schema: {cmd}: {output}")
-                    },
-                    command: Some(cmd),
-                });
-            }
+            let message = match self.execute_edit(mode, &cmd) {
+                Some(ExecCode::Show) => continue,
+                Some(_) => format!("rejected by the schema: {cmd}"),
+                None => format!("only `set` and `delete` can be checked: {cmd}"),
+            };
+            problems.push(CheckProblem {
+                line: None,
+                command: Some(cmd),
+                message,
+            });
         }
         // A commit check of a partly taken document would say more about
         // the lines left out than about the config.
         if !problems.is_empty() {
             return problems;
         }
-        if let Err(e) = self.commit_check() {
+        // `sonic` is refused as the startup load and an apply refuse it:
+        // here no writer has taken the change to CONFIG_DB.
+        if let Err(e) = self.commit_as(false, false, SonicChange::Refused, true) {
             problems.extend(e.to_string().lines().map(|message| CheckProblem {
                 line: None,
                 command: None,
                 message: message.to_string(),
             }));
+        }
+        problems
+    }
+
+    /// What the loader of the block format would skip in `text` without
+    /// a word: what does not read as the format, and the blocks that come
+    /// to no `set` line, where they name something the schema does not
+    /// know or something that would have been set.
+    fn block_format_problems(&self, text: &str) -> Vec<CheckProblem> {
+        let file = super::files::read_config_file(text);
+        let mut problems: Vec<CheckProblem> = file
+            .errors
+            .into_iter()
+            .map(|e| CheckProblem {
+                line: e.line,
+                command: None,
+                message: e.message,
+            })
+            .collect();
+        let Some(mode) = self.modes.get("configure") else {
+            return problems;
+        };
+        for (line, cmd) in file.empty_blocks {
+            let candidate = self.store.candidate.borrow().clone();
+            let (code, _, _) = parse(&cmd, mode.entry.clone(), Some(candidate), State::new());
+            let message = match code {
+                // A container, which is nothing without its content.
+                ExecCode::Incomplete => continue,
+                ExecCode::Success => {
+                    let name = cmd.trim_start_matches("set ");
+                    format!("an empty block sets nothing: write `{name};`")
+                }
+                _ => format!("rejected by the schema: {cmd}"),
+            };
+            problems.push(CheckProblem {
+                line: Some(line),
+                command: Some(cmd),
+                message,
+            });
         }
         problems
     }
@@ -2160,6 +2250,26 @@ impl ConfigManager {
         }
     }
 
+    /// Run `input` as [`Self::execute`] does if it is a `set` or a
+    /// `delete`. `None` is any other command, which is not run.
+    fn execute_edit(&self, mode: &Mode, input: &str) -> Option<ExecCode> {
+        let candidate = self.store.candidate.borrow().clone();
+        let (code, _comps, state) = parse(
+            input,
+            mode.entry.clone(),
+            Some(candidate.clone()),
+            State::new(),
+        );
+        if code != ExecCode::Success {
+            return Some(code);
+        }
+        // The first word, as the parser completed it: `del` is one too.
+        match state.paths.first().map(|p| p.name.as_str()) {
+            Some("set" | "delete") => edit_candidate(&state, candidate),
+            _ => None,
+        }
+    }
+
     pub fn execute(&self, mode: &Mode, input: &str) -> (ExecCode, String, Vec<CommandPath>) {
         let state = State::new();
 
@@ -2171,22 +2281,8 @@ impl ConfigManager {
             return (code, String::new(), state.paths);
         }
 
-        // Handle "set"
-        if state.set {
-            let paths = path_try_trim("set", state.paths.clone());
-            set(paths, candidate);
-            return (ExecCode::Show, String::new(), state.paths);
-        }
-
-        // Handle "delete". The parser took every token as at least the
-        // start of something configured; `delete` wants each key and value
-        // in full, and says when the line names nothing that is there.
-        if state.delete {
-            let paths = path_try_trim("delete", state.paths.clone());
-            if !delete(paths, candidate) {
-                return (ExecCode::Nomatch, String::new(), state.paths);
-            }
-            return (ExecCode::Show, String::new(), state.paths);
+        if let Some(code) = edit_candidate(&state, candidate) {
+            return (code, String::new(), state.paths);
         }
 
         // Handle "clear"
@@ -3518,6 +3614,27 @@ fn render_rejected_commands(config_path: &Path, cmds: &[String]) -> String {
         cmds.len(),
         cmds.join("\n  ")
     )
+}
+
+/// Make the edit of a parsed `set` or `delete` in `candidate`. `None`
+/// when the command is neither.
+fn edit_candidate(state: &State, candidate: Rc<Config>) -> Option<ExecCode> {
+    if state.set {
+        let paths = path_try_trim("set", state.paths.clone());
+        set(paths, candidate);
+        return Some(ExecCode::Show);
+    }
+    // The parser took every token as at least the start of something
+    // configured; `delete` wants each key and value in full, and says
+    // when the line names nothing that is there.
+    if state.delete {
+        let paths = path_try_trim("delete", state.paths.clone());
+        if !delete(paths, candidate) {
+            return Some(ExecCode::Nomatch);
+        }
+        return Some(ExecCode::Show);
+    }
+    None
 }
 
 /// One problem [`ConfigManager::check_document`] found: the source line
@@ -9320,6 +9437,9 @@ module test-insomnia-gated {
         yang.read_with_resolve("configure")
             .expect("configure loads");
         feature_flag_warnings(&yang, &specs)
+            .into_iter()
+            .map(|warning| warning.message)
+            .collect()
     }
 
     #[test]
