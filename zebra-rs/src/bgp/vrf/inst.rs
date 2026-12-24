@@ -965,11 +965,18 @@ impl BgpVrf {
         // A context that is not bound to a VRF device is the one a task
         // is given while its kernel VRF does not exist.
         let no_vrf = !ctx.is_vrf_bound();
+        let local_rib = LocalRib {
+            vrf_nexthops: Some(super::nht::VrfNexthops::new(
+                format!("bgp:vrf:{name}"),
+                ctx.vrf_id(),
+            )),
+            ..Default::default()
+        };
         let vrf = Self {
             name,
             ctx,
             peers: PeerMap::new(),
-            local_rib: LocalRib::default(),
+            local_rib,
             shard: BgpShard::default(),
             // Default all-off; `spawn_bgp_vrf` seeds it from the
             // instance config and `BgpVrfMsg::Tracing` refreshes it.
@@ -3627,8 +3634,9 @@ impl BgpVrf {
     /// per-VRF redistribute subscriber; the link and address events of
     /// this VRF's interfaces are kept for `update-source <interface>`
     /// and for the BFD sessions' interfaces
-    /// ([`Self::source_interfaces`]). Router-id / EoR markers are
-    /// ignored.
+    /// ([`Self::source_interfaces`]), and a next hop that resolves in
+    /// another way has its routes installed again. Router-id / EoR
+    /// markers are ignored.
     fn process_rib_msg(&mut self, msg: crate::rib::api::RibRx) {
         use crate::rib::RouteBatch;
         use crate::rib::api::RibRx;
@@ -3661,7 +3669,54 @@ impl BgpVrf {
                     }
                 }
             },
+            RibRx::NexthopUpdate {
+                vrf_id,
+                nh,
+                resolution,
+            } => {
+                let nexthops = self.local_rib.vrf_nexthops.as_mut();
+                let prefixes = nexthops.map(|n| n.update(vrf_id, nh, resolution));
+                self.reinstall(&prefixes.unwrap_or_default());
+            }
             _ => {}
+        }
+    }
+
+    /// Install the best paths of `prefixes` again, for the RIB to attach
+    /// them to what their next hops resolve to now. Nothing is selected or
+    /// advertised anew.
+    fn reinstall(&mut self, prefixes: &[ipnet::IpNet]) {
+        let mut top = super::super::peer::BgpTop {
+            router_id: &self.router_id,
+            srv6_ipv6_export: None,
+            local_rib: &mut self.local_rib,
+            shard: &mut self.shard,
+            tx: &self.tx,
+            rib_client: &self.ctx.rib,
+            attr_store: &mut self.attr_store,
+            update_groups: &mut self.update_groups,
+            interface_addrs: &self.interface_addrs,
+            vrf_export: None,
+            color_policy: Some(&self.color_policy),
+            flex_algo_routes: None,
+            flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
+            vrf_import: None,
+            nexthop_cache: None,
+            vrf_transport_v4: Some(&self.transport_v4),
+            vrf_transport_v6: Some(&self.transport_v6),
+            as_sets_withdraw: true,
+        };
+        for prefix in prefixes {
+            match *prefix {
+                ipnet::IpNet::V4(p) => {
+                    let selected = top.shard.select_best_path(p);
+                    super::super::route::fib_install_v4(&mut top, p, &selected);
+                }
+                ipnet::IpNet::V6(p) => {
+                    let selected = top.shard.select_best_path_v6(p);
+                    super::super::route::fib_install_v6(&mut top, p, &selected);
+                }
+            }
         }
     }
 

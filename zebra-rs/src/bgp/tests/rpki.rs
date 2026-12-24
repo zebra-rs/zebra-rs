@@ -316,6 +316,7 @@ impl Lab {
             nexthops: Vec::new(),
             covering: None,
             shortest: None,
+            vxlan: false,
         };
         self.bgp
             .nht_handle_update(0, nh.parse().unwrap(), &resolution);

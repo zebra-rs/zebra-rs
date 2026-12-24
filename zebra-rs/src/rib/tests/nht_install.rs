@@ -670,8 +670,71 @@ fn group_link(rib: &Rib, table_id: u32, prefix: &str) -> Option<u32> {
     }
 }
 
+/// The RIB of [`two_links`] with VRF `table` that has both links, and
+/// `proto` as the BGP task of that VRF.
+pub(crate) fn vrf_client(
+    table: u32,
+    proto: &str,
+) -> (
+    Rib,
+    tokio::sync::mpsc::UnboundedReceiver<crate::rib::api::RibRx>,
+) {
+    let mut rib = two_links();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let id = crate::rib::client::ProtoId::from_raw(0);
+    rib.client_registry
+        .register_with_id(id, proto, tx, table, false);
+    let connected = |ifindex| {
+        let mut e = RibEntry::new(RibType::Connected);
+        e.ifindex = ifindex;
+        e.valid = true;
+        e.selected = true;
+        vec![e]
+    };
+    let vrf = rib.vrf_tables.entry(table).or_default();
+    for (v4, v6, ifindex) in [
+        ("10.1.1.0/30", "2001:db8:1::/64", 7),
+        ("10.1.2.0/30", "2001:db8:2::/64", 8),
+    ] {
+        vrf.table.insert(v4.parse().unwrap(), connected(ifindex));
+        vrf.table_v6.insert(v6.parse().unwrap(), connected(ifindex));
+    }
+    (rib, rx)
+}
+
+/// One message of a client, as the RIB's task takes it in.
+pub(crate) async fn inbound(rib: &mut Rib, env: crate::rib::client::RibInbound) {
+    rib.process_inbound(env).await;
+}
+
+/// `proto` is gone.
+pub(crate) async fn client_gone(rib: &mut Rib, proto: &str) {
+    rib.proto_cleanup(proto.to_string()).await;
+}
+
+/// The next hops of the BGP route at `prefix` of VRF `table`, as
+/// [`bgp_legs`]; `None` while it is not in the RIB.
+pub(crate) fn vrf_bgp_legs(
+    rib: &Rib,
+    table: u32,
+    prefix: &str,
+) -> Option<Vec<(IpAddr, Option<u32>, Option<IpAddr>)>> {
+    let vrf = &rib.vrf_tables[&table];
+    let entries = match prefix.parse().unwrap() {
+        ipnet::IpNet::V4(p) => vrf.table.get(&p),
+        ipnet::IpNet::V6(p) => vrf.table_v6.get(&p),
+    };
+    let e = entries?.iter().find(|e| e.rtype == RibType::Bgp)?;
+    let leg = |u: &NexthopUni| (u.addr, u.ifindex(), u.addr_origin);
+    Some(match &e.nexthop {
+        Nexthop::Uni(u) => vec![leg(u)],
+        Nexthop::Multi(m) => m.nexthops.iter().map(leg).collect(),
+        other => panic!("{prefix}: {other:?}"),
+    })
+}
+
 /// Add `entry` at `prefix` of `table_id` and let the deferred resolve run.
-async fn install_in(rib: &mut Rib, table_id: u32, prefix: &str, entry: RibEntry) {
+pub(crate) async fn install_in(rib: &mut Rib, table_id: u32, prefix: &str, entry: RibEntry) {
     let main = table_id == RT_TABLE_MAIN;
     match prefix.parse().unwrap() {
         ipnet::IpNet::V4(p) if main => rib.ipv4_route_add(&p, entry, table_id).await,
@@ -683,11 +746,10 @@ async fn install_in(rib: &mut Rib, table_id: u32, prefix: &str, entry: RibEntry)
     rib.ipv6_route_resolve().await;
 }
 
-/// A next hop BGP does not track (one of a VRF's BGP) is not attached: its
-/// nexthop group takes an interface from the route that covers it, and
-/// nothing else of that route. While the repair of the route is promoted it
-/// is the interface of the shortest path, not of the repair, whose labels
-/// the group does not have.
+/// A next hop nobody tracks is not attached: its nexthop group takes an
+/// interface from the route that covers it, and nothing else of that route.
+/// While the repair of the route is promoted it is the interface of the
+/// shortest path, not of the repair, whose labels the group does not have.
 #[tokio::test]
 async fn an_untracked_next_hop_does_not_take_the_link_of_a_promoted_repair() {
     let uni = |gw: &str| NexthopUni::new(gw.parse().unwrap(), 20, vec![]);
