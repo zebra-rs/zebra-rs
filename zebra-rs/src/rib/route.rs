@@ -1063,7 +1063,7 @@ impl Rib {
             let Some(entries) = t.table.get_mut(prefix) else {
                 return;
             };
-            ipv4_entry_selection(
+            let retry = ipv4_entry_selection(
                 prefix,
                 entries,
                 replace,
@@ -1072,7 +1072,9 @@ impl Rib {
                 table_id,
                 false,
             )
-            .await
+            .await;
+            forget_drained(&mut t.table, prefix);
+            retry
         };
         if retry {
             self.schedule_rib_sync();
@@ -1092,7 +1094,7 @@ impl Rib {
             let Some(entries) = t.table_v6.get_mut(prefix) else {
                 return;
             };
-            ipv6_entry_selection(
+            let retry = ipv6_entry_selection(
                 prefix,
                 entries,
                 replace,
@@ -1100,7 +1102,9 @@ impl Rib {
                 &self.fib_handle,
                 table_id,
             )
-            .await
+            .await;
+            forget_drained(&mut t.table_v6, prefix);
+            retry
         };
         if retry {
             self.schedule_rib_sync();
@@ -1908,6 +1912,7 @@ impl Rib {
             false,
         )
         .await;
+        forget_drained(&mut self.table, prefix);
         if retry {
             self.schedule_rib_sync();
         }
@@ -1931,9 +1936,22 @@ impl Rib {
             table_id,
         )
         .await;
+        forget_drained(&mut self.table_v6, prefix);
         if retry {
             self.schedule_rib_sync();
         }
+    }
+}
+
+/// Take `prefix` out of `table` when its last route is gone. An empty slot
+/// left behind would be the longest match of the addresses in it, and a next
+/// hop there would not resolve by the shorter route that covers it.
+pub(super) fn forget_drained<P: prefix_trie::Prefix>(
+    table: &mut PrefixMap<P, RibEntries>,
+    prefix: &P,
+) {
+    if table.get(prefix).is_some_and(|entries| entries.is_empty()) {
+        table.remove(prefix);
     }
 }
 
