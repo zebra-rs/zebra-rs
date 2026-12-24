@@ -2492,10 +2492,11 @@ fn resolve_nexthop_uni(
 /// Only a next hop BGP tracks (`rib::nht`) is touched, and by the
 /// resolution BGP was last told: when that changes BGP sends the route
 /// again (`nht_reinstall_transport`), which is when it is attached
-/// anew, and when it is gone BGP withdraws the route. A next hop nobody
-/// tracks — one a `table-map` set, any next hop of a VRF's BGP task —
-/// goes on as it came: with the nexthop group that resolves its
-/// interface and is looked at again on every sync.
+/// anew, and when it is gone BGP withdraws the route (or, for a next hop
+/// a `table-map` set, sends it again to stay out of the kernel). A next
+/// hop nobody tracks — any of a VRF's BGP task — goes on as it came: with
+/// the nexthop group that resolves its interface and is looked at again
+/// on every sync.
 ///
 /// A route at the `prefix` its next hop resolves through is attached to
 /// the egress of the IGP route there, if there is one, and not to the
@@ -5622,8 +5623,7 @@ mod tests {
             // It resolves, and off the link. But nobody would hear of it
             // when that changes, so it stays with the nexthop group that
             // resolves its interface and is looked at again on every
-            // sync — what a `table-map` next hop and every next hop of a
-            // VRF's BGP task get.
+            // sync — what every next hop of a VRF's BGP task gets.
             let mut nmap = NexthopMap::default();
             let table = table();
             let mut entry = bgp(Nexthop::Uni(via(GATEWAY)));

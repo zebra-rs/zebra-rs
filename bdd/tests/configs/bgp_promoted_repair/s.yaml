@@ -1,7 +1,7 @@
 # s: the router under test. Its shortest path to d is through n. The
 # TI-LFA repair of it leaves through b and pushes the Adjacency-SID of b
 # for the link to d. Policy TM is for the table-map a scenario binds: it
-# moves 10.98.0.0/24 to a next hop that BGP does not track.
+# moves 10.98.0.0/24 to a next hop that no route came with.
 prefix-set:
 - name: MOVED
   prefixes:
