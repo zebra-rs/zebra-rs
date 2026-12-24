@@ -1,0 +1,34 @@
+# ce1 takes every path vrf-blue has (ADD-PATH), but not the prefixes it
+# announces itself. Had it z1's route to one of them, the withdrawal of that
+# route would make ce1 send its own again, and z1 would install it for that.
+prefix-set:
+- name: OWN
+  prefixes:
+  - prefix: 10.73.4.0/24
+  - prefix: "2001:db8:73:4::/64"
+policy:
+- name: NOT-OWN
+  entry:
+  - number: 10
+    action: deny
+    match:
+      prefix-set: OWN
+  - number: 20
+    action: permit
+interface:
+- {if-name: pe1, ipv4: {address: 10.1.1.2/24}, ipv6: {address: "2001:db8:1::2/64"}}
+router:
+  bgp:
+    global:
+      as: 65101
+      router-id: 10.1.1.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.1.1.1
+      afi-safi:
+      - {name: ipv4, enabled: true, add-path: receive, policy: {in: NOT-OWN}}
+      - {name: ipv6, enabled: true, add-path: receive, policy: {in: NOT-OWN}}
+      enabled: true
+      remote-as: 65001
