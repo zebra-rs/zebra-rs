@@ -9,7 +9,8 @@ Feature: A CE of a VRF that is not on a link
   The next hop of what the CE announces is its loopback, two hops away. On
   the link to r nobody answers for that address, so the kernel has to be
   given r, and has to be given the other link when the route to the
-  loopback moves.
+  loopback moves. Without a route to the loopback the routes behind it are
+  withdrawn, while the session is still up.
 
   Test Topology:
   ```
@@ -49,6 +50,8 @@ Feature: A CE of a VRF that is not on a link
     Then command "ip route show vrf cust 10.99.0.0/24" in namespace "pe" should eventually contain "via 10.1.1.2 dev to-r1 proto bgp"
     And command "ip -6 route show vrf cust 2001:db8:99::/48" in namespace "pe" should eventually contain "via 2001:db8:1::2 dev to-r1 proto bgp"
     And show command "show ip route vrf cust" in namespace "pe" should eventually contain "via 10.0.0.3 (recursive)"
+    And show command "show bgp vpnv4" in namespace "pe" should eventually contain "10.99.0.0/24"
+    And show command "show bgp vpnv6" in namespace "pe" should eventually contain "2001:db8:99::/48"
     And command "ping -c 2 -W 1 -I cust 10.99.0.1" in namespace "pe" should eventually contain " 0% packet loss"
     And command "ping -c 2 -W 1 -I cust 2001:db8:99::1" in namespace "pe" should eventually contain " 0% packet loss"
 
@@ -60,6 +63,29 @@ Feature: A CE of a VRF that is not on a link
     And I apply command "delete router static vrf cust ipv6 route 2001:db8::3/128 nexthop 2001:db8:1::2" in namespace "pe"
     Then command "ip route show vrf cust 10.99.0.0/24" in namespace "pe" should eventually contain "via 10.1.2.2 dev to-r2 proto bgp"
     And command "ip -6 route show vrf cust 2001:db8:99::/48" in namespace "pe" should eventually contain "via 2001:db8:2::2 dev to-r2 proto bgp"
+    And command "ping -c 2 -W 1 -I cust 10.99.0.1" in namespace "pe" should eventually contain " 0% packet loss"
+    And command "ping -c 2 -W 1 -I cust 2001:db8:99::1" in namespace "pe" should eventually contain " 0% packet loss"
+
+  Scenario: Without a route to the CE they are withdrawn
+    Given the test topology exists
+    When I apply command "delete router static vrf cust ipv4 route 10.0.0.3/32 nexthop 10.1.2.2" in namespace "pe"
+    And I apply command "delete router static vrf cust ipv6 route 2001:db8::3/128 nexthop 2001:db8:2::2" in namespace "pe"
+    And I wait 5 seconds
+    Then BGP session in "ce" to "10.1.1.1" should eventually be "Established"
+    And BGP session in "ce" to "2001:db8:1::1" should eventually be "Established"
+    And command "ip route show vrf cust" in namespace "pe" should not contain "10.99.0.0/24"
+    And command "ip -6 route show vrf cust" in namespace "pe" should not contain "2001:db8:99::/48"
+    And show command "show bgp vpnv4" in namespace "pe" should not contain "10.99.0.0/24"
+    And show command "show bgp vpnv6" in namespace "pe" should not contain "2001:db8:99::/48"
+
+  Scenario: They come back with it
+    Given the test topology exists
+    When I apply command "set router static vrf cust ipv4 route 10.0.0.3/32 nexthop 10.1.1.2" in namespace "pe"
+    And I apply command "set router static vrf cust ipv6 route 2001:db8::3/128 nexthop 2001:db8:1::2" in namespace "pe"
+    Then command "ip route show vrf cust 10.99.0.0/24" in namespace "pe" should eventually contain "via 10.1.1.2 dev to-r1 proto bgp"
+    And command "ip -6 route show vrf cust 2001:db8:99::/48" in namespace "pe" should eventually contain "via 2001:db8:1::2 dev to-r1 proto bgp"
+    And show command "show bgp vpnv4" in namespace "pe" should eventually contain "10.99.0.0/24"
+    And show command "show bgp vpnv6" in namespace "pe" should eventually contain "2001:db8:99::/48"
     And command "ping -c 2 -W 1 -I cust 10.99.0.1" in namespace "pe" should eventually contain " 0% packet loss"
     And command "ping -c 2 -W 1 -I cust 2001:db8:99::1" in namespace "pe" should eventually contain " 0% packet loss"
 

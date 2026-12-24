@@ -83,7 +83,9 @@ impl Vrf {
 
     /// A VRF's task that was given no handle.
     pub(super) fn unattached(name: &str) -> Self {
-        Self::unattached_in(name, ProtoContext::default_table)
+        let mut vrf = Self::unattached_in(name, ProtoContext::default_table);
+        vrf.vrf.assume_nexthops_resolve();
+        vrf
     }
 
     /// [`Self::unattached`], in the context `ctx` makes.

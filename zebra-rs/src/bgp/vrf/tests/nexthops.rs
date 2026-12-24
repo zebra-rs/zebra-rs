@@ -9,6 +9,7 @@ use crate::rib::api::RibRx;
 use crate::rib::inst::nht_install_tests as rib_tests;
 use crate::rib::nexthop::{NexthopMulti, NexthopUni, VxlanL3Encap};
 use crate::rib::{Label, Nexthop, Rib, RibType, entry::RibEntry};
+use tokio::time::{Duration, Instant};
 
 const TABLE: u32 = 100;
 const PROTO: &str = "bgp:vrf:cust";
@@ -28,7 +29,7 @@ struct Lab {
     rib: Rib,
     rx: mpsc::UnboundedReceiver<RibRx>,
     ce: usize,
-    /// How many routes the task sent to the RIB.
+    /// How many routes the task installed.
     sent: usize,
 }
 
@@ -55,10 +56,7 @@ impl Lab {
             self.vrf.vrf.settle_unsettled_paths();
             if let Ok(env) = self.vrf.rib.try_recv() {
                 use crate::rib::Message::*;
-                if matches!(
-                    env.msg,
-                    Ipv4Add { .. } | Ipv4Del { .. } | Ipv6Add { .. } | Ipv6Del { .. }
-                ) {
+                if matches!(env.msg, Ipv4Add { .. } | Ipv6Add { .. }) {
                     self.sent += 1;
                 }
                 rib_tests::inbound(&mut self.rib, env).await;
@@ -71,6 +69,17 @@ impl Lab {
             }
         }
         panic!("BGP and the RIB do not settle");
+    }
+
+    /// Let the next path that waits for its next hop to stay go on.
+    /// Returns how long that took, `None` when no path waits.
+    async fn end_wait(&mut self) -> Option<Duration> {
+        let nexthops = self.vrf.vrf.local_rib.vrf_nexthops.as_ref().unwrap();
+        let wait = nexthops.next_wait()?.duration_since(Instant::now());
+        tokio::time::advance(wait).await;
+        self.vrf.vrf.end_nexthop_wait();
+        self.converge().await;
+        Some(wait)
     }
 
     async fn route(&mut self, prefix: &str, entry: RibEntry) {
@@ -128,8 +137,8 @@ fn attached(gw: &str, ifindex: u32, nh: &str) -> Option<Vec<Leg>> {
 }
 
 /// A CE peering from its loopback, two hops away: what it announces goes
-/// to the first hop and follows the route to the loopback. The best path
-/// stays, and nothing is exported again.
+/// to the first hop and follows the route to the loopback. Nothing is
+/// exported again as long as there is one.
 #[tokio::test]
 async fn a_far_next_hop_is_attached_and_follows_the_route_to_it() {
     for [prefix, ce, eth1, eth2] in [V4, V6] {
@@ -142,7 +151,7 @@ async fn a_far_next_hop_is_attached_and_follows_the_route_to_it() {
             }
             l.announce(prefix, ce).await;
             if !first {
-                assert_eq!(l.legs(prefix).unwrap()[0].2, None);
+                assert_eq!(l.legs(prefix), None);
                 l.route(&host(ce), fixed(eth1)).await;
             }
             assert_eq!(l.legs(prefix), attached(eth1, 7, ce), "first {first}");
@@ -153,12 +162,6 @@ async fn a_far_next_hop_is_attached_and_follows_the_route_to_it() {
                 l.route(&host(ce), fixed(gw)).await;
                 assert_eq!(l.legs(prefix), attached(gw, ifindex, ce));
             }
-            l.no_route(&host(ce), fixed(eth1)).await;
-            assert_eq!(l.legs(prefix).unwrap()[0].2, None, "{prefix}");
-            assert_eq!(l.legs(prefix).unwrap()[0].0.to_string(), ce);
-            l.route(&host(ce), fixed(eth2)).await;
-            assert_eq!(l.legs(prefix), attached(eth2, 8, ce));
-
             assert!(l.vrf.exported(prefix));
             assert_eq!(l.vrf.export_msgs, exports, "{prefix}");
         }
@@ -395,16 +398,19 @@ async fn another_path_to_the_loopback_is_taken() {
     }
 }
 
-/// A default route holds every next hop but none resolves by it: the one of
-/// a CE is taken as it comes.
+/// A default route holds every next hop but none resolves by it, so the one
+/// of a CE is never what its own next hop goes by. It needs a route to that
+/// as any other does.
 #[tokio::test]
-async fn a_default_route_waits_for_nothing() {
-    for ([_, ce, ..], default) in [(V4, "0.0.0.0/0"), (V6, "::/0")] {
+async fn a_default_route_from_a_ce() {
+    for ([_, ce, eth1, _], default) in [(V4, "0.0.0.0/0"), (V6, "::/0")] {
         let mut l = Lab::new();
-        l.vrf.announce(l.ce, default, "65002", ce);
-        assert!(l.vrf.exported(default));
-        l.converge().await;
+        l.announce(default, ce).await;
+        assert!(!l.vrf.exported(default) && l.legs(default).is_none());
+        l.route(&host(ce), fixed(eth1)).await;
         assert!(l.vrf.exported(default) && l.legs(default).is_some());
+        l.no_route(&host(ce), fixed(eth1)).await;
+        assert!(!l.vrf.exported(default) && l.legs(default).is_none());
     }
 }
 
@@ -511,6 +517,143 @@ async fn a_path_that_a_gateway_on_the_way_would_resolve_through() {
             assert_eq!(l.legs(wide), None, "bgp {bgp}");
         }
     }
+}
+
+/// The next hop of a path does not resolve: the path is no candidate. It
+/// is installed, exported and advertised while there is a route to its next
+/// hop, a default route not being one, and another path is taken instead.
+#[tokio::test]
+async fn a_path_whose_next_hop_does_not_resolve_is_left_out() {
+    for ([prefix, ce, eth1, eth2], default) in [(V4, "0.0.0.0/0"), (V6, "::/0")] {
+        let lo = &host(ce);
+        let mut l = Lab::new();
+        let other = l.vrf.peer("10.1.2.1", 65003, |_| {});
+        l.route(default, fixed(eth1)).await;
+        l.announce(prefix, ce).await;
+        let out = |l: &mut Lab| {
+            assert_eq!(l.legs(prefix), None);
+            assert!(!l.vrf.exported(prefix) && !l.vrf.advertised(prefix, other));
+        };
+        out(&mut l);
+        l.route(lo, fixed(eth1)).await;
+        assert_eq!(l.legs(prefix), attached(eth1, 7, ce));
+        assert!(l.vrf.exported(prefix) && l.vrf.advertised(prefix, other));
+        l.no_route(lo, fixed(eth1)).await;
+        out(&mut l);
+
+        // A longer AS path, by a next hop on a link.
+        l.vrf.announce(other, prefix, "65003 65010", eth2);
+        l.converge().await;
+        assert_eq!(l.legs(prefix).unwrap()[0].0.to_string(), eth2);
+        assert!(l.vrf.exported(prefix));
+        l.route(lo, fixed(eth1)).await;
+        assert_eq!(l.legs(prefix), attached(eth1, 7, ce));
+        l.no_route(lo, fixed(eth1)).await;
+        assert_eq!(l.legs(prefix).unwrap()[0].0.to_string(), eth2);
+    }
+}
+
+/// Routes of a CE that would resolve through each other, over a shorter
+/// route that resolves them all. Those that come in together are all let in
+/// first, and none resolves then. They do not come and go for ever, and
+/// those that stay resolve.
+#[tokio::test(start_paused = true)]
+async fn paths_that_resolve_through_each_other_settle() {
+    let v4 = |i: usize| (format!("10.{i}.0.0/16"), format!("10.{i}.99.9"));
+    let v6 = |i: usize| (format!("2001:db8:a{i}::/48"), format!("2001:db8:a{i}::9"));
+    type Path = fn(usize) -> (String, String);
+    for (path, shorter, gw) in [
+        (v4 as Path, "10.0.0.0/8", "10.1.1.1"),
+        (v6 as Path, "2001:db8::/32", "2001:db8:1::1"),
+    ] {
+        for n in 2..=3 {
+            for together in [true, false] {
+                let mut l = Lab::new();
+                l.route(shorter, fixed(gw)).await;
+                for i in 0..n {
+                    let nh = path(11 + (i + 1) % n).1;
+                    l.vrf.announce(l.ce, &path(11 + i).0, "65002", &nh);
+                    if !together {
+                        l.converge().await;
+                    }
+                }
+                l.converge().await;
+                let mut waits = 0;
+                while l.end_wait().await.is_some() {
+                    waits += 1;
+                    assert!(waits < 20, "{shorter} {n} {together}");
+                }
+                let mut left = 0;
+                for i in 0..n {
+                    let nh = path(11 + (i + 1) % n).1.parse().unwrap();
+                    if l.legs(&path(11 + i).0).is_some() {
+                        assert!(l.rib.nht.entries[&(TABLE, nh)].resolution.reachable);
+                        left += 1;
+                    }
+                }
+                assert_eq!(left, n - 1, "{shorter} {n} {together}");
+            }
+        }
+    }
+}
+
+/// A path that keeps losing its next hop waits before it is a candidate
+/// again, longer each time, if other next hops go by its prefix. One no next
+/// hop goes by does not.
+#[tokio::test(start_paused = true)]
+async fn a_path_others_depend_on_waits_when_it_keeps_losing_its_next_hop() {
+    for ([leaf, ce, eth1, _], own, behind, other) in [
+        (V4, "10.16.1.0/24", "10.16.1.9", "10.98.0.0/24"),
+        (V6, "2001:db8:a1::/48", "2001:db8:a1::9", "2001:db8:98::/48"),
+    ] {
+        let lo = &host(ce);
+        let mut l = Lab::new();
+        l.announce(own, ce).await;
+        l.announce(leaf, ce).await;
+        l.announce(other, behind).await;
+        let mut waits = Vec::new();
+        for _ in 0..12 {
+            l.route(lo, fixed(eth1)).await;
+            assert!(l.legs(leaf).is_some(), "{leaf}");
+            if l.legs(own).is_none() {
+                assert!(!l.vrf.exported(own));
+                waits.push(l.end_wait().await.expect("it waits").as_secs());
+            }
+            assert!(l.legs(own).is_some() && l.vrf.exported(own));
+            l.no_route(lo, fixed(eth1)).await;
+            assert!(l.legs(leaf).is_none() && l.legs(own).is_none());
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+
+        // Nothing for a while: all is forgotten.
+        while l.end_wait().await.is_some() {}
+        tokio::time::advance(Duration::from_secs(180)).await;
+        for _ in 0..3 {
+            l.route(lo, fixed(eth1)).await;
+            assert!(l.legs(own).is_some());
+            l.no_route(lo, fixed(eth1)).await;
+        }
+    }
+}
+
+/// The event loop ends the wait. With the route of the CE in the table, a
+/// static route to its next hop goes through that route in place of another
+/// way: it is withdrawn, the static route goes the other way, and so on.
+#[tokio::test(start_paused = true)]
+async fn the_event_loop_ends_a_wait() {
+    let mut l = Lab::new();
+    l.route("10.17.0.0/16", rib_tests::ospf("10.1.1.1", 20))
+        .await;
+    l.announce("10.16.1.0/24", "10.17.2.9").await;
+    l.route("10.17.0.0/16", rib_tests::recursive(1, "10.16.1.9"))
+        .await;
+    let waits = |l: &Lab| {
+        let nexthops = l.vrf.vrf.local_rib.vrf_nexthops.as_ref().unwrap();
+        nexthops.next_wait().is_some()
+    };
+    assert!(waits(&l) && !l.vrf.exported("10.16.1.0/24"));
+    let _ = tokio::time::timeout(Duration::from_secs(3), l.vrf.vrf.event_loop()).await;
+    assert!(!waits(&l) && l.vrf.exported("10.16.1.0/24"));
 }
 
 /// Every leg of an ECMP route is tracked, and only gateways to resolve are.

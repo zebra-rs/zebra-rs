@@ -2462,11 +2462,19 @@ impl BgpVrf {
             }
             self.settle_unsettled_paths();
             self.bmp_upkeep();
+            let nexthops = self.local_rib.vrf_nexthops.as_ref();
+            let next_wait = nexthops.and_then(|n| n.next_wait());
             tokio::select! {
                 Some(msg) = self.prx.recv() => {
                     self.process_msg(msg);
                 }
                 () = crate::bgp::snmp::vrf_tick(&mut self.snmp) => self.sample_snmp_context(),
+                () = async {
+                    match next_wait {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.end_nexthop_wait(),
                 Some(()) = self.bmp.tick_rx.recv() => {
                     // One chunk of the initial dump of every BMP
                     // session this VRF has one running on; it re-arms
@@ -3601,13 +3609,28 @@ impl BgpVrf {
         }
     }
 
-    /// Look at the prefixes with a path that may be what its own next hop
-    /// resolves by ([`super::nht`]), where their paths changed since the
-    /// last time.
+    /// Take every next hop as resolved, where no RIB answers.
+    #[cfg(test)]
+    fn assume_nexthops_resolve(&mut self) {
+        if let Some(nexthops) = &mut self.local_rib.vrf_nexthops {
+            nexthops.all_resolve = true;
+        }
+    }
+
+    /// Follow the next hops of the paths that changed since the last time,
+    /// and select anew where one is no longer, or now is, a candidate
+    /// ([`super::nht`]).
     fn settle_unsettled_paths(&mut self) {
         let nexthops = self.local_rib.vrf_nexthops.as_mut();
         for prefix in nexthops.map(|n| n.take_unsettled()).unwrap_or_default() {
             self.settle_paths(prefix);
+        }
+    }
+
+    /// The wait of a path that kept losing its next hop is over.
+    fn end_nexthop_wait(&mut self) {
+        if let Some(nexthops) = &mut self.local_rib.vrf_nexthops {
+            nexthops.end_wait();
         }
     }
 
@@ -8920,6 +8943,7 @@ mod tests {
         let (mut vrf, bfd_rx) = vrf_for_bfd(table_id, name);
         Box::leak(Box::new(bfd_rx));
         vrf.bmp = Bmp::of_a_vrf("vrf-a", Some(BmpScope::Rd(BMP_RD)));
+        vrf.assume_nexthops_resolve();
         let ce = add_bfd_ce(&mut vrf, "10.255.0.2");
         (vrf, ce)
     }
@@ -9529,6 +9553,7 @@ mod tests {
         let (bfd_tx, _bfd_rx) = mpsc::unbounded_channel();
         vrf.set_bfd_client(Some(bfd_tx));
         vrf.bmp = Bmp::of_a_vrf("vrf-a", Some(BmpScope::Rd(BMP_RD)));
+        vrf.assume_nexthops_resolve();
         let ce = add_bfd_ce(&mut vrf, "10.255.0.2");
         let _far = vrf_dial_completes(&mut vrf, ce, "127.0.0.1").await;
         let (ident, _conn, _) = vrf_ce_establishes(&mut vrf, ce);
