@@ -3686,12 +3686,8 @@ impl BgpVrf {
     /// resolves by ([`super::nht`]), where their paths changed since the
     /// last time.
     fn settle_unsettled_paths(&mut self) {
-        while let Some(prefix) = self
-            .local_rib
-            .vrf_nexthops
-            .as_mut()
-            .and_then(|n| n.take_unsettled())
-        {
+        let nexthops = self.local_rib.vrf_nexthops.as_mut();
+        for prefix in nexthops.map(|n| n.take_unsettled()).unwrap_or_default() {
             self.settle_paths(prefix);
         }
     }
@@ -3700,7 +3696,6 @@ impl BgpVrf {
     /// say, and pass on the best path that is left: to the FIB, the VPN and
     /// the CEs.
     fn settle_paths(&mut self, prefix: ipnet::IpNet) {
-        use super::super::nht::NexthopState;
         use super::super::route;
 
         let Some(nexthops) = &mut self.local_rib.vrf_nexthops else {
@@ -3710,36 +3705,28 @@ impl BgpVrf {
             ipnet::IpNet::V4(p) => self.shard.v4.candidates(p),
             ipnet::IpNet::V6(p) => self.shard.v6.candidates(p),
         };
-        let verdicts = nexthops.verdicts(&self.ctx.rib, prefix, paths);
-        if verdicts.is_empty() {
+        nexthops.follow(&self.ctx.rib, prefix, paths);
+        let candidate = |path: &route::BgpRib| nexthops.is_candidate(prefix, path);
+        let changed = match prefix {
+            ipnet::IpNet::V4(p) => self.shard.v4.set_reachable(p, candidate),
+            ipnet::IpNet::V6(p) => self.shard.v6.set_reachable(p, candidate),
+        };
+        if changed.is_empty() {
             return;
         }
-        let state = |reachable| NexthopState {
-            reachable,
-            ..NexthopState::UNTRACKED
-        };
         let exporter = self.exporter();
         match prefix {
             ipnet::IpNet::V4(p) => {
-                for (&nh, &reachable) in &verdicts {
-                    self.shard.v4.set_nexthop_state(p, nh, state(reachable));
-                }
                 let selected = self.shard.select_best_path(p);
                 vrf_export_best_v4(&exporter, p, &selected, self.shard.v4.candidates(p));
                 self.fib_reconcile_v4(p, &selected);
                 let (mut top, peers) = self.ce_advertise_top();
                 route::route_advertise_to_peers(None, p, &selected, 0, &mut top, peers);
-                for &nh in verdicts.keys() {
+                for nh in changed {
                     route::route_addpath_nexthop_flip(None, p, nh, &mut top, peers);
                 }
             }
             ipnet::IpNet::V6(p) => {
-                for (&nh, &reachable) in &verdicts {
-                    self.shard.v6.set_nexthop_state(p, nh, state(reachable));
-                    // The path by an SRv6 SID is one whatever holds it.
-                    let sid = NexthopState::UNTRACKED;
-                    self.shard.v6.set_sid_nexthop_state(p, nh, sid);
-                }
                 let selected = self.shard.select_best_path_v6(p);
                 vrf_export_best_v6(&exporter, p, &selected, self.shard.v6.candidates(p));
                 self.fib_reconcile_v6(p, &selected);

@@ -443,6 +443,76 @@ async fn the_next_hop_an_inbound_policy_sets_decides() {
     }
 }
 
+/// A CE names the router ID of the PE as its next hop, which is that of a
+/// route from the VPN too. The path of the CE is left out, the one from the
+/// VPN is not, and neither is looked at for ever.
+#[tokio::test]
+async fn an_imported_route_with_the_next_hop_of_a_path_left_out_stays() {
+    let mut l = Lab::new();
+    let own = l.vrf.vrf.router_id.to_string();
+    let prefix = host(&own);
+    let IpNet::V4(p) = prefix.parse().unwrap() else {
+        unreachable!()
+    };
+    let rd = "65000:9".parse().unwrap();
+    let attr = bgp_packet::BgpAttr::new();
+    l.vrf
+        .vrf
+        .handle_import_v4(rd, ImportSource::Vpn, p, attr, 100, &[]);
+    l.announce(&prefix, &own).await;
+    let states = |l: &Lab| {
+        let rows = l.vrf.vrf.shard.v4.candidates(p).iter();
+        rows.map(|r| (r.vrf_imported, r.nexthop_reachable))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(states(&l), [(true, true), (false, false)]);
+    l.route(&prefix, fixed("10.1.1.1")).await;
+    assert_eq!(states(&l), [(true, true), (false, true)]);
+    l.no_route(&prefix, fixed("10.1.1.1")).await;
+    assert_eq!(states(&l), [(true, true), (false, false)]);
+}
+
+/// The next hop resolves by a more specific route than the one the CE
+/// announces, but the gateway of that one would be reached by the CE's.
+/// It is left out as well, and does not come and go.
+#[tokio::test]
+async fn a_path_that_a_gateway_on_the_way_would_resolve_through() {
+    for ([_, ce, eth1, _], near, gw, far, wide) in [
+        (V4, "10.0.0.0/24", "10.0.9.9", "10.0.0.0/8", "10.0.0.0/16"),
+        (
+            V6,
+            "2001:db8::/64",
+            "2001:db8:0:9::9",
+            "2001:db8::/32",
+            "2001:db8::/48",
+        ),
+    ] {
+        for bgp in [true, false] {
+            let mut l = Lab::new();
+            l.route(far, fixed(eth1)).await;
+            if bgp {
+                l.announce(near, gw).await;
+            } else {
+                l.route(near, rib_tests::recursive(1, gw)).await;
+            }
+            l.announce(wide, ce).await;
+            let nh = ce.parse().unwrap();
+            let reachable = |l: &Lab| l.rib.nht.entries[&(TABLE, nh)].resolution.reachable;
+            assert!(reachable(&l), "bgp {bgp}");
+            assert_eq!(l.legs(wide), None, "bgp {bgp}");
+            assert!(!l.vrf.exported(wide));
+            // The PE has a route to the gateway that the CE's does not
+            // cover: nothing goes by the CE's now.
+            l.route(&host(gw), fixed(eth1)).await;
+            assert!(reachable(&l) && l.legs(wide).is_some(), "bgp {bgp}");
+            assert!(l.vrf.exported(wide));
+            l.no_route(&host(gw), fixed(eth1)).await;
+            assert!(reachable(&l), "bgp {bgp}");
+            assert_eq!(l.legs(wide), None, "bgp {bgp}");
+        }
+    }
+}
+
 /// Every leg of an ECMP route is tracked, and only gateways to resolve are.
 #[test]
 fn the_gateways_of_an_entry() {

@@ -725,6 +725,7 @@ mod tests {
             covering: None,
             shortest: None,
             vxlan: false,
+            via: Default::default(),
         }
     }
 
@@ -814,6 +815,7 @@ mod tests {
             covering: None,
             shortest: None,
             vxlan: false,
+            via: Default::default(),
         };
         assert_eq!(
             c.update(0, nh, &gone),

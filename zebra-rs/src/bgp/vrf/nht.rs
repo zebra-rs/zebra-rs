@@ -25,13 +25,16 @@ use crate::bgp::nht::{NhtDep, nht_tracked_target, resolves_through_itself};
 use crate::bgp::route::BgpRib;
 use crate::rib::client::RibClient;
 use crate::rib::entry::RibEntry;
-use crate::rib::nht::NexthopResolution;
+use crate::rib::nht::{NexthopResolution, NhtCovering};
 use crate::rib::{Message, Nexthop, NexthopUni};
 
 #[derive(Debug, Default)]
 struct Tracked {
     /// What the RIB last said, `None` until it answers the registration.
     told: Option<NexthopResolution>,
+    /// The gateways on the way, of the same answer
+    /// ([`NexthopResolution::via`]): no installed route depends on them.
+    via: BTreeMap<IpAddr, NhtCovering>,
     /// The installed routes through it.
     prefixes: BTreeSet<IpNet>,
     /// The prefixes that hold it and have a path through it, installed or
@@ -40,17 +43,21 @@ struct Tracked {
 }
 
 impl Tracked {
-    /// Whether the next hop, `nh`, resolves by a route other than one for
-    /// `prefix`, which holds it. Not while the RIB has yet to answer, and
-    /// not while it does not resolve: that may be the doing of `prefix`.
+    /// Whether the next hop, `nh`, resolves without a route to `prefix`,
+    /// which holds it: neither it nor a gateway on the way would go by that
+    /// route. Not while the RIB has yet to answer, and not while it does
+    /// not resolve: that may be the doing of `prefix`.
     fn resolves_without(&self, prefix: IpNet, nh: IpAddr) -> bool {
         let dep = match prefix {
             IpNet::V4(p) => NhtDep::V4(p),
             IpNet::V6(p) => NhtDep::V6(p),
         };
-        self.told
-            .as_ref()
-            .is_some_and(|r| r.reachable && !resolves_through_itself(&dep, nh, r.covering.as_ref()))
+        let through = |target, covering| resolves_through_itself(&dep, target, covering);
+        self.told.as_ref().is_some_and(|r| {
+            r.reachable
+                && !through(nh, r.covering.as_ref())
+                && !self.via.iter().any(|(&gw, c)| through(gw, Some(c)))
+        })
     }
 }
 
@@ -61,7 +68,7 @@ pub struct Moved {
     /// The best path stays: install it again.
     pub reinstall: Vec<IpNet>,
     /// A path became, or no longer is, a candidate
-    /// ([`VrfNexthops::verdicts`]).
+    /// ([`VrfNexthops::is_candidate`]).
     pub reselect: Vec<IpNet>,
 }
 
@@ -148,20 +155,13 @@ impl VrfNexthops {
         }
     }
 
-    /// One of the prefixes [`Self::paths_changed`] remembered.
-    pub fn take_unsettled(&mut self) -> Option<IpNet> {
-        self.unsettled.pop_first()
+    /// The prefixes [`Self::paths_changed`] remembered.
+    pub fn take_unsettled(&mut self) -> BTreeSet<IpNet> {
+        std::mem::take(&mut self.unsettled)
     }
 
-    /// Follow the next hops `prefix` holds itself, of its `paths`, and
-    /// return those next hops of `paths` whose state is not as it has to
-    /// be, with the state: whether a path through it is a candidate.
-    pub fn verdicts(
-        &mut self,
-        rib: &RibClient,
-        prefix: IpNet,
-        paths: &[BgpRib],
-    ) -> BTreeMap<IpAddr, bool> {
+    /// Follow the next hops `prefix` holds itself, of its `paths`.
+    pub fn follow(&mut self, rib: &RibClient, prefix: IpNet, paths: &[BgpRib]) {
         let new: BTreeSet<IpAddr> = paths
             .iter()
             .filter_map(|p| held_nexthop(prefix, p))
@@ -181,19 +181,17 @@ impl VrfNexthops {
             }
             self.release(rib, nh);
         }
-        paths
-            .iter()
-            .filter_map(|p| {
-                let candidate = held_nexthop(prefix, p).is_none_or(|nh| {
-                    self.nexthops
-                        .get(&nh)
-                        .is_some_and(|t| t.resolves_without(prefix, nh))
-                });
-                (p.nexthop_reachable != candidate)
-                    .then(|| nht_tracked_target(p).map(|nh| (nh, candidate)))
-                    .flatten()
-            })
-            .collect()
+    }
+
+    /// Whether `path`, a path to `prefix`, may be selected. That is of the
+    /// path and not of its next hop: a route from the VPN has the router ID
+    /// for one, which a CE may name too.
+    pub fn is_candidate(&self, prefix: IpNet, path: &BgpRib) -> bool {
+        held_nexthop(prefix, path).is_none_or(|nh| {
+            self.nexthops
+                .get(&nh)
+                .is_some_and(|t| t.resolves_without(prefix, nh))
+        })
     }
 
     /// `prefix` is about to be installed as `entry`, or withdrawn (`None`):
@@ -242,6 +240,7 @@ impl VrfNexthops {
         };
         let before = candidates(tracked);
         resolution.metric = 0;
+        tracked.via = std::mem::take(&mut resolution.via);
         let old = tracked.told.replace(resolution);
         let after = candidates(tracked);
         let reselect: Vec<IpNet> = before.symmetric_difference(&after).copied().collect();

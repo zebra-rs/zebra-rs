@@ -317,6 +317,7 @@ impl Lab {
             covering: None,
             shortest: None,
             vxlan: false,
+            via: Default::default(),
         };
         self.bgp
             .nht_handle_update(0, nh.parse().unwrap(), &resolution);

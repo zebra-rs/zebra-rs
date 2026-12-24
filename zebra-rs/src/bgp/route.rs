@@ -3073,6 +3073,25 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         flipped
     }
 
+    /// Set `nexthop_reachable` of each path to `prefix` to what `reachable`
+    /// says of it, and return the next hops of those it changed for: a VRF
+    /// decides it by the path ([`super::vrf::nht`]).
+    pub fn set_reachable(
+        &mut self,
+        prefix: P,
+        reachable: impl Fn(&BgpRib) -> bool,
+    ) -> BTreeSet<std::net::IpAddr> {
+        let mut changed = BTreeSet::new();
+        for c in self.0.get_mut(&prefix).into_iter().flatten() {
+            let now = reachable(c);
+            if c.nexthop_reachable != now {
+                c.nexthop_reachable = now;
+                changed.extend(super::nht::nht_tracked_target(c));
+            }
+        }
+        changed
+    }
+
     /// [`Self::set_nexthop_state`] for the candidates that track `nh` as
     /// an SRv6 SID.
     pub fn set_sid_nexthop_state(
