@@ -1,0 +1,72 @@
+# r1: the router under test. One shorter static route in each family
+# resolves every next hop. Policy CROSS gives each of two subnets of r2 a
+# next hop that is in the other one.
+prefix-set:
+- name: FIRST
+  prefixes:
+  - prefix: 10.11.0.0/16
+- name: SECOND
+  prefixes:
+  - prefix: 10.12.0.0/16
+policy:
+- name: CROSS
+  entry:
+  - number: 10
+    action: permit
+    match:
+      prefix-set: FIRST
+    set:
+      next-hop:
+        address: 10.12.99.9
+  - number: 20
+    action: permit
+    match:
+      prefix-set: SECOND
+    set:
+      next-hop:
+        address: 10.11.99.9
+  - number: 30
+    action: permit
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.0.0.0/8
+        nexthop:
+        - address: 192.168.66.2
+    ipv6:
+      route:
+      - prefix: 2001:db8::/32
+        nexthop:
+        - address: 2001:db8:66::3
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.66.1
+    neighbor:
+    - remote-address: 192.168.66.2
+      remote-as: 65002
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          in: CROSS
+    # The scripted speakers never listen on 179: passive keeps these peers
+    # in Active so the connect of the script is accepted.
+    - remote-address: 192.168.66.3
+      remote-as: 65003
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+      transport:
+        passive-mode: true
+    - remote-address: 192.168.66.4
+      remote-as: 65004
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+      transport:
+        passive-mode: true
