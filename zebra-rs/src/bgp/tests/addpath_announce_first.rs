@@ -8,7 +8,9 @@
 use super::addpath_nht_review_tests::{Rx, add_peer, fresh_bgp, resolve, split};
 use super::*;
 use crate::bgp::peer::PeerType;
-use crate::bgp::route::{EnheNextHop, route_from_peer, route_soft_out_peer};
+use crate::bgp::route::{BgpRib, EnheNextHop, route_from_peer, route_soft_out_peer};
+use crate::bgp::shard::ShardOut;
+use crate::bgp::shard::pool::{ShardPool, ShardResult};
 use crate::bgp::update_group::resend_ipv4_enhe;
 use crate::bgp::update_group::{UpdateGroup, UpdateGroupCounters, attach, build_flush_job_ipv4};
 use crate::bgp::update_group::{build_flush_job_ipv6, detach, flush_done_ipv4, flush_done_ipv6};
@@ -511,33 +513,237 @@ async fn new_paths_of_a_soft_reconfiguration_count_as_unsent() {
     }
 }
 
-/// Two ways past the queue that IPv4 alone has. A path that main queues
-/// while the shards dump the table may have been sent by them, and a new
-/// extended next hop has the whole Adj-RIB-Out sent again.
+/// A new extended next hop has the whole IPv4 Adj-RIB-Out sent again, past
+/// the queue.
 #[tokio::test]
-async fn a_path_that_a_dump_or_an_enhe_resend_sent_counts_as_sent() {
-    for dump in [true, false] {
-        let mut lab = Lab::new(V4, &[(9, 65001)]);
-        let ident = lab.peers[&9];
-        if dump {
-            lab.bgp.peers.get_mut_by_idx(ident).unwrap().dump_v4_req = Some(1);
-        }
-        lab.announce(2, 1);
-        if !dump {
-            let peer = lab.bgp.peers.get_mut_by_idx(ident).unwrap();
-            let nexthop = Ipv4MpReachNextHop::LinkLocal("fe80::99".parse().unwrap());
-            let before = std::mem::replace(&mut peer.enhe_next_hop, EnheNextHop::Ready(nexthop));
-            resend_ipv4_enhe(peer, "10.0.0.1".parse().unwrap(), false);
-            peer.enhe_next_hop = before;
-            assert!(lab.rx.get_mut(&9).unwrap().try_recv().is_ok());
-        }
-        lab.announce(3, 1);
-        lab.withdraw(2, 1);
+async fn a_path_that_an_enhe_resend_sent_counts_as_sent() {
+    let mut lab = Lab::new(V4, &[(9, 65001)]);
+    lab.announce(2, 1);
+    let peer = lab.bgp.peers.get_mut_by_idx(lab.peers[&9]).unwrap();
+    let nexthop = Ipv4MpReachNextHop::LinkLocal("fe80::99".parse().unwrap());
+    let before = std::mem::replace(&mut peer.enhe_next_hop, EnheNextHop::Ready(nexthop));
+    resend_ipv4_enhe(peer, "10.0.0.1".parse().unwrap(), false);
+    peer.enhe_next_hop = before;
+    assert!(lab.rx.get_mut(&9).unwrap().try_recv().is_ok());
+    lab.announce(3, 1);
+    lab.withdraw(2, 1);
+    let sent = lab.sent(9);
+    assert!(matches!(sent[..], [Add(1, _), Del(1, _)]), "{sent:?}");
+}
+
+/// Two shards dump the IPv4 table to neighbor 9. Returns their reports, not
+/// handed to main yet: first that of the shard of prefix 1.
+async fn dump_starts(lab: &mut Lab) -> [ShardResult; 2] {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let pool = ShardPool::spawn(vec![Default::default(), Default::default()], tx);
+    let own = pool.shard_of("10.61.1.0".parse().unwrap());
+    lab.bgp.shards = Some(pool);
+    lab.bgp.broadcast_dump_v4(lab.peers[&9]).unwrap();
+    let mut reports = [rx.recv().await.unwrap(), rx.recv().await.unwrap()];
+    reports.sort_by_key(|r| r.shard != own);
+    // Main holds the routes itself here, and so resolves them itself.
+    lab.bgp.shards = None;
+    reports
+}
+
+/// The shard of the prefix has not reported: it may have sent the path.
+#[tokio::test]
+async fn a_path_that_a_dump_may_have_sent_counts_as_sent() {
+    let mut lab = Lab::new(V4, &[(9, 65001)]);
+    let [_own, other] = dump_starts(&mut lab).await;
+    lab.bgp.process_shard_result(other);
+    lab.announce(2, 1);
+    lab.announce(3, 1);
+    lab.withdraw(2, 1);
+    let sent = lab.sent(9);
+    assert!(matches!(sent[..], [Add(1, _), Del(1, _)]), "{sent:?}");
+}
+
+/// The shard of the prefix reports the path, which main had queued.
+#[tokio::test]
+async fn a_path_that_a_dump_sent_counts_as_sent() {
+    let mut lab = Lab::new(V4, &[(9, 65001)]);
+    let [mut own, _other] = dump_starts(&mut lab).await;
+    lab.announce(2, 1);
+    let peer = lab.bgp.peers.get_by_idx(lab.peers[&9]).unwrap();
+    let prefix = "10.61.1.0/24".parse().unwrap();
+    let row = peer.adj_out.v4.0.get(&prefix).unwrap()[0].clone();
+    let id = row.local_id;
+    let [ShardOut::DumpDoneV4 { advertised, .. }] = &mut own.out[..] else {
+        panic!("{:?}", own.out);
+    };
+    advertised.push((Ipv4Nlri { id, prefix }, row));
+    lab.bgp.process_shard_result(own);
+    lab.announce(3, 1);
+    lab.withdraw(2, 1);
+    let sent = lab.sent(9);
+    assert!(
+        matches!(sent[..], [Add(1, _), Del(1, gone)] if gone == id),
+        "{sent:?}"
+    );
+}
+
+/// The shard of the prefix has reported, the other one has not: what is new
+/// after that was not in the dump.
+#[tokio::test]
+async fn a_new_path_waits_once_the_dump_has_passed_its_prefix() {
+    let mut lab = Lab::new(V4, &[(9, 65001)]);
+    let [own, _other] = dump_starts(&mut lab).await;
+    lab.bgp.process_shard_result(own);
+    let peer = lab.bgp.peers.get_by_idx(lab.peers[&9]).unwrap();
+    assert!(peer.dump_v4_req.is_some(), "the dump goes on");
+    lab.announce(2, 1);
+    lab.announce(3, 1);
+    lab.withdraw(2, 1);
+    let sent = lab.sent(9);
+    assert!(matches!(sent[..], [Del(1, _)]), "{sent:?}");
+    lab.interval_ends();
+    let sent = lab.sent(9);
+    assert!(matches!(sent[..], [Add(1, _)]), "{sent:?}");
+}
+
+/// An UPDATE of neighbor 9 about its RTC membership (RFC 4684): the Route
+/// Targets, each that of the paths of one source, that it selects from now on
+/// and the ones it does not any more.
+fn membership(lab: &mut Lab, select: &[u8], drop: &[u8]) {
+    let v4 = |ns: &[u8]| ns.iter().map(|n| Rtcv4::new(65001, rt(*n))).collect();
+    let v6 = |ns: &[u8]| ns.iter().map(|n| Rtcv6::new(65001, rt(*n))).collect();
+    let nhop = "10.0.0.9".parse().unwrap();
+    let snpa = 0;
+    let mut packet = UpdatePacket::new();
+    if !select.is_empty() {
+        packet.bgp_attr = Some(BgpAttr::default());
+        packet.mp_update = Some(if lab.fam == Vpnv4 {
+            let updates = v4(select);
+            MpReachAttr::Rtcv4(Rtcv4Reach {
+                snpa,
+                nhop,
+                updates,
+            })
+        } else {
+            let updates = v6(select);
+            MpReachAttr::Rtcv6(Rtcv6Reach {
+                snpa,
+                nhop,
+                updates,
+            })
+        });
+    }
+    if !drop.is_empty() {
+        packet.mp_withdraw = Some(if lab.fam == Vpnv4 {
+            MpUnreachAttr::Rtcv4(v4(drop))
+        } else {
+            MpUnreachAttr::Rtcv6(v6(drop))
+        });
+    }
+    let (mut top, peers) = split(&mut lab.bgp);
+    route_from_peer(lab.peers[&9], packet, &mut top, peers, None);
+}
+
+fn rt(source: u8) -> ExtCommunityValue {
+    let rd = RouteDistinguisher::from_str(&format!("65002:{source}")).unwrap();
+    let mut rt: ExtCommunityValue = rd.into();
+    rt.low_type = 0x02;
+    rt
+}
+
+/// Neighbor 9 selects the Route Targets `selects` and has the path of
+/// 10.0.0.2 to prefix 1, whose identifier is returned. Then 10.0.0.3
+/// announces one, each with its own Route Target.
+fn two_vpn_paths(fam: Fam, selects: &[u8]) -> (Lab, u32) {
+    let mut lab = Lab::new(fam, &[(9, 65001)]);
+    let peer = lab.bgp.peers.get_mut_by_idx(lab.peers[&9]).unwrap();
+    let rtc = CapMultiProtocol::new(&fam.afi_safi().afi, &Safi::Rtc);
+    let entry = peer.cap_map.entries.entry(rtc).or_default();
+    entry.send = true;
+    entry.recv = true;
+    membership(&mut lab, selects, &[]);
+    let announce = |lab: &mut Lab, from: u8| {
+        let mut packet = fam.packet(from, 1, Some(from));
+        packet.bgp_attr.as_mut().unwrap().ecom = Some(ExtCommunity([rt(from)].into()));
+        let (mut top, peers) = split(&mut lab.bgp);
+        route_from_peer(lab.peers[&from], packet, &mut top, peers, None);
+        resolve(&mut lab.bgp, &fam.nexthop(from), true);
+    };
+    announce(&mut lab, 2);
+    lab.interval_ends();
+    let sent = lab.sent(9);
+    let [Add(1, old)] = sent[..] else {
+        panic!("{fam:?}: {sent:?}");
+    };
+    announce(&mut lab, 3);
+    assert_eq!(lab.sent(9), [], "{fam:?}");
+    (lab, old)
+}
+
+/// The membership drops the path that the neighbor has, and the one it
+/// keeps is queued.
+#[tokio::test]
+async fn a_queued_path_goes_out_before_the_one_that_a_membership_drops() {
+    for fam in [Vpnv4, Vpnv6] {
+        let (mut lab, old) = two_vpn_paths(fam, &[2, 3]);
+        membership(&mut lab, &[], &[2]);
         let sent = lab.sent(9);
         assert!(
-            matches!(sent[..], [Add(1, _), Del(1, _)]),
-            "dump {dump}: {sent:?}"
+            matches!(sent[..], [Add(1, new), Del(1, id)] if id == old && new != old),
+            "{fam:?}: {sent:?}"
         );
+        // With nothing left the last one is withdrawn alone.
+        membership(&mut lab, &[], &[3]);
+        let sent = lab.sent(9);
+        assert!(
+            matches!(sent[..], [Del(1, id)] if id != old),
+            "{fam:?}: {sent:?}"
+        );
+    }
+}
+
+/// The membership moves from the Route Target of one path to that of the
+/// other.
+#[tokio::test]
+async fn a_path_that_a_membership_selects_goes_out_before_the_one_it_drops() {
+    for fam in [Vpnv4, Vpnv6] {
+        let (mut lab, old) = two_vpn_paths(fam, &[2]);
+        membership(&mut lab, &[3], &[2]);
+        let sent = lab.sent(9);
+        assert!(
+            matches!(sent[..], [Add(1, new), Del(1, id)] if id == old && new != old),
+            "{fam:?}: {sent:?}"
+        );
+    }
+}
+
+/// The path was sent with a Route Target that the membership drops, and has
+/// one that it selects by now: an outbound policy changed. It is sent again,
+/// and not withdrawn after that.
+#[tokio::test]
+async fn a_path_that_is_sent_again_under_its_identifier_is_not_withdrawn() {
+    for fam in [Vpnv4, Vpnv6] {
+        let (mut lab, old) = two_vpn_paths(fam, &[2, 3, 4]);
+        lab.interval_ends();
+        lab.sent(9);
+        let peer = lab.bgp.peers.get_mut_by_idx(lab.peers[&9]).unwrap();
+        let rd = RouteDistinguisher::from_str("65002:1").unwrap();
+        let earlier = |rows: &Vec<BgpRib>| {
+            let mut row = rows.iter().find(|r| r.local_id == old).unwrap().clone();
+            let mut attr = (*row.attr).clone();
+            attr.ecom = Some(ExtCommunity([rt(4)].into()));
+            row.attr = attr.into();
+            row
+        };
+        if fam == Vpnv4 {
+            let table = peer.adj_out.v4vpn.table(rd);
+            let (prefix, rows) = table.0.iter().next().unwrap();
+            let (prefix, row) = (*prefix, earlier(rows));
+            table.record_out(prefix, row, true);
+        } else {
+            let table = peer.adj_out.v6vpn.table(rd);
+            let (prefix, rows) = table.0.iter().next().unwrap();
+            let (prefix, row) = (*prefix, earlier(rows));
+            table.record_out(prefix, row, true);
+        }
+        membership(&mut lab, &[], &[4]);
+        assert_eq!(lab.sent(9), [Add(1, old)], "{fam:?}");
     }
 }
 

@@ -7459,9 +7459,7 @@ impl BatchAfi for V4Batch {
     fn unsent(peer: &Peer, rd: Option<RouteDistinguisher>, prefix: Ipv4Net, id: u32) -> bool {
         match rd {
             Some(rd) => peer.unsent.vpnv4.contains(&(rd, prefix, id)),
-            // The shards may have sent it while they dump the table: main
-            // hears of that when the dump ends.
-            None => peer.dump_v4_req.is_none() && peer.unsent.v4.contains(&(prefix, id)),
+            None => !peer.dump_v4_may_send(prefix) && peer.unsent.v4.contains(&(prefix, id)),
         }
     }
     fn forget_path(
@@ -11837,9 +11835,11 @@ pub fn route_rtcv6_sync(peer_id: usize, bgp: &mut BgpTop, peers: &mut PeerMap) {
 /// Review finding #19: `peer_idx`'s IPv4 RTC membership changed. Bring its
 /// VPNv4 Adj-RIB-Out in line with the new membership: withdraw each held
 /// route the membership no longer selects, then send each selected route it
-/// does not hold (the session-up dump, for the missing rows). While the
-/// session-up dump still waits for the peer's RTC End-of-RIB nothing is
-/// sent: that dump applies the membership.
+/// does not hold (the session-up dump, for the missing rows). An ADD-PATH
+/// peer is sent the selected ones first: they can be other paths of a prefix
+/// it loses one of, as in [`withdraw_addpath`]. While the session-up dump
+/// still waits for the peer's RTC End-of-RIB nothing is sent: that dump
+/// applies the membership.
 fn route_rtc_reconcile_vpnv4(peer_idx: usize, bgp: &mut BgpTop, peers: &mut PeerMap) {
     let Some(peer) = peers.get_mut_by_idx(peer_idx) else {
         return;
@@ -11859,16 +11859,23 @@ fn route_rtc_reconcile_vpnv4(peer_idx: usize, bgp: &mut BgpTop, peers: &mut Peer
         .filter(|(_, _, row)| rtc_blocks_v4(peer, &row.attr.ecom))
         .map(|(rd, prefix, row)| (rd, prefix, row.local_id))
         .collect();
-    for (rd, prefix, id) in unselected {
+    for &(rd, prefix, id) in &unselected {
         if add_path {
             V4Batch::forget_path(peer, Some(rd), prefix, id, bgp);
-            V4Batch::send_withdraw(peer, Some(rd), prefix, id, true, bgp);
         } else {
             V4Batch::withdraw(peer, Some(rd), prefix, None, bgp);
         }
     }
     vpnv4_dump(peer, bgp, true);
     peer.flush_vpnv4();
+    if add_path {
+        for (rd, prefix, id) in unselected {
+            // Not a path that was sent again: that replaced the one it had.
+            if !V4Batch::addpath_held(peer, Some(rd), prefix, id) {
+                V4Batch::send_withdraw(peer, Some(rd), prefix, id, true, bgp);
+            }
+        }
+    }
 }
 
 /// VPNv6 twin of [`route_rtc_reconcile_vpnv4`].
@@ -11891,16 +11898,23 @@ fn route_rtc_reconcile_vpnv6(peer_idx: usize, bgp: &mut BgpTop, peers: &mut Peer
         .filter(|(_, _, row)| rtc_blocks_v6(peer, &row.attr.ecom))
         .map(|(rd, prefix, row)| (rd, prefix, row.local_id))
         .collect();
-    for (rd, prefix, id) in unselected {
+    for &(rd, prefix, id) in &unselected {
         if add_path {
             V6Batch::forget_path(peer, Some(rd), prefix, id, bgp);
-            V6Batch::send_withdraw(peer, Some(rd), prefix, id, true, bgp);
         } else {
             V6Batch::withdraw(peer, Some(rd), prefix, None, bgp);
         }
     }
     vpnv6_dump(peer, bgp, true);
     peer.flush_vpnv6();
+    if add_path {
+        for (rd, prefix, id) in unselected {
+            // Not a path that was sent again: that replaced the one it had.
+            if !V6Batch::addpath_held(peer, Some(rd), prefix, id) {
+                V6Batch::send_withdraw(peer, Some(rd), prefix, id, true, bgp);
+            }
+        }
+    }
 }
 
 /// Extract VNI from Route Distinguisher
@@ -17791,6 +17805,7 @@ fn route_clean_sweep(
     // A session-up dump still in the pool is this session's: its
     // completion must find no session to complete.
     peer.dump_v4_req = None;
+    peer.dump_v4_shards.clear();
     peer.ignored_family_logged.clear();
     peer.cap_recv = BgpCap::default();
     peer.opt.clear();

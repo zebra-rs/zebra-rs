@@ -8908,6 +8908,11 @@ impl Bgp {
                             peer.adj_out.record_out(None, nlri.prefix, rib, add_path);
                         }
                     }
+                    if let Some(peer) = self.peers.get_mut_by_idx(ident)
+                        && let Some(dumps) = peer.dump_v4_shards.get_mut(worker)
+                    {
+                        *dumps = false;
+                    }
                     if let Some(done) = self.pending_dumps_v4.ack(req_id, sent) {
                         // The peer's extended next-hop changed while the dump
                         // was in flight: the shards sent its routes with the
@@ -8923,6 +8928,7 @@ impl Bgp {
                         }
                         if let Some(peer) = self.peers.get_mut_by_idx(done.ident) {
                             peer.dump_v4_req = None;
+                            peer.dump_v4_shards.clear();
                             super::route::send_eor_ipv4_unicast(peer);
                         }
                         tracing::debug!(
@@ -9136,6 +9142,7 @@ impl Bgp {
         let req_id = self.pending_dumps_v4.start(ident, n, params.enhe);
         if let Some(peer) = self.peers.get_mut_by_idx(ident) {
             peer.dump_v4_req = Some(req_id);
+            peer.dump_v4_shards = vec![true; n];
         }
         self.shards
             .as_ref()

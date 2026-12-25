@@ -1493,6 +1493,9 @@ pub struct Peer {
     /// so the completion of a dump whose session is gone matches nothing
     /// and is dropped.
     pub dump_v4_req: Option<u64>,
+    /// For each shard of the pool, whether its part of that dump is still to
+    /// be reported. Empty when no dump runs.
+    pub dump_v4_shards: Vec<bool>,
     /// Per-peer egress task (A2 ⑥ / (a′)). `Some` only at gate-on
     /// (`ZEBRA_BGP_PEER_TASK`) while Established: it owns the v4-unicast
     /// egress off the main loop. `None` at gate-off (egress on main via
@@ -1752,6 +1755,7 @@ impl Peer {
             max_prefix: Default::default(),
             sync_v4: None,
             dump_v4_req: None,
+            dump_v4_shards: Vec::new(),
             pet: None,
             bmp_sent: None,
             enhe_next_hop: super::route::EnheNextHop::Off,
@@ -1805,6 +1809,15 @@ impl Peer {
         peer.config.route_refresh = true;
         // peer.config.graceful_restart = Some(65535);
         peer
+    }
+
+    /// Whether the session-up dump of the shards may have sent this peer a
+    /// path of `prefix` that main has not heard of. A shard reports what it
+    /// sent behind all it had for main before, so what main learns from it
+    /// after that is not in the dump.
+    pub fn dump_v4_may_send(&self, prefix: Ipv4Net) -> bool {
+        let n = self.dump_v4_shards.len();
+        n > 0 && self.dump_v4_shards[super::shard::pool::shard_of(prefix.addr().into(), n)]
     }
 
     pub fn event(&self, ident: usize, event: Event) {
