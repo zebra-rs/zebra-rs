@@ -290,6 +290,10 @@ impl UpdateGroupCounters {
     }
 }
 
+/// The members that were sent a queued path ahead of the others
+/// ([`send_queued_ipv4`]): the flush leaves them out.
+type SentEarly<N> = HashMap<N, BTreeSet<usize>>;
+
 /// One update-group: a signature and the peers currently sharing it.
 #[derive(Debug)]
 pub struct UpdateGroup {
@@ -311,6 +315,7 @@ pub struct UpdateGroup {
     pub cache_ipv4: HashMap<Arc<BgpAttr>, HashMap<Ipv4Nlri, usize>>,
     /// Reverse map for O(1) cache_remove. NLRI → bucket key.
     pub cache_ipv4_rev: HashMap<Ipv4Nlri, Arc<BgpAttr>>,
+    early_ipv4: SentEarly<Ipv4Nlri>,
     /// Adv-debounce timer. Started on first send; on fire,
     /// `Bgp::serve` drains the cache and ships UPDATEs to members.
     /// With `adv_interval` 0 this is a ~1 ms next-tick timer (see
@@ -324,6 +329,7 @@ pub struct UpdateGroup {
     // next-hop rides in the bucket key attr (`BgpNexthop::Ipv6`).
     pub cache_ipv6: HashMap<Arc<BgpAttr>, HashMap<Ipv6Nlri, usize>>,
     pub cache_ipv6_rev: HashMap<Ipv6Nlri, Arc<BgpAttr>>,
+    early_ipv6: SentEarly<Ipv6Nlri>,
     pub cache_ipv6_timer: Option<Timer>,
 
     /// Snapshot of `Bgp::adv_interval` captured at group creation
@@ -346,12 +352,13 @@ pub struct UpdateGroup {
     pub flush_inflight_ipv4: bool,
     /// The IPv4 debounce timer fired while a job was in flight.
     pub flush_pending_ipv4: bool,
-    /// `(ident, nlri)` withdraws parked during an IPv4 flight.
-    pub deferred_withdraw_ipv4: Vec<(usize, Ipv4Nlri)>,
+    /// `(ident, nlri, sent)` withdraws parked during an IPv4 flight.
+    /// `sent`: the peer was sent the path.
+    pub deferred_withdraw_ipv4: Vec<(usize, Ipv4Nlri, bool)>,
     /// IPv6 twins of the three fields above.
     pub flush_inflight_ipv6: bool,
     pub flush_pending_ipv6: bool,
-    pub deferred_withdraw_ipv6: Vec<(usize, Ipv6Nlri)>,
+    pub deferred_withdraw_ipv6: Vec<(usize, Ipv6Nlri, bool)>,
     /// Extended-next-hop members whose next-hop changed during an IPv4
     /// flight (review finding #29; the extended next-hop is IPv4's alone):
     /// the job announces its routes with the next-hop it was built with, so
@@ -681,9 +688,11 @@ fn attach_family(
             counters: UpdateGroupCounters::default(),
             cache_ipv4: HashMap::new(),
             cache_ipv4_rev: HashMap::new(),
+            early_ipv4: HashMap::new(),
             cache_ipv4_timer: None,
             cache_ipv6: HashMap::new(),
             cache_ipv6_rev: HashMap::new(),
+            early_ipv6: HashMap::new(),
             cache_ipv6_timer: None,
             adv_interval,
             flush_inflight_ipv4: false,
@@ -764,6 +773,13 @@ fn detach_family(
         let drop_group = {
             let group = af.groups.get_mut(&key).expect("just located");
             group.members.remove(&peer_idx);
+            // A new session of it starts from nothing.
+            for to in group.early_ipv4.values_mut() {
+                to.remove(&peer_idx);
+            }
+            for to in group.early_ipv6.values_mut() {
+                to.remove(&peer_idx);
+            }
             group.regroup_pending.remove(&peer_idx);
             // Mirror the removal into the group's egress task (the task
             // itself is dropped + aborted below if the group empties).
@@ -977,6 +993,8 @@ pub fn send_ipv4(
         if bucket.is_empty() {
             group.cache_ipv4.remove(&old);
         }
+        // It is another version of the path, which every member needs.
+        group.early_ipv4.remove(&nlri);
     }
     group
         .cache_ipv4
@@ -1004,6 +1022,7 @@ pub fn cache_remove_ipv4(
     id: u32,
 ) -> Option<(Arc<BgpAttr>, usize)> {
     let nlri = Ipv4Nlri { id, prefix };
+    group.early_ipv4.remove(&nlri);
     let attr = group.cache_ipv4_rev.remove(&nlri)?;
     let bucket = group.cache_ipv4.get_mut(&attr)?;
     let source = bucket.remove(&nlri);
@@ -1059,7 +1078,7 @@ pub(super) struct FlushMember {
 /// RFC 8950 per-member next-hop and is meaningful only for IPv4;
 /// the IPv6 impl ignores it (v6 unicast next-hops are native and
 /// ride on the bucket-key attr).
-pub(super) trait FlushNlri: Clone {
+pub(super) trait FlushNlri: Clone + Eq + std::hash::Hash {
     fn encode(
         attr: &Arc<BgpAttr>,
         nlris: &[Self],
@@ -1103,6 +1122,8 @@ pub(super) struct FlushJob<N> {
     /// Bucket shape is `(attr, [(nlri, source_ident)])`.
     pub buckets: Vec<(Arc<BgpAttr>, Vec<(N, usize)>)>,
     pub members: Vec<FlushMember>,
+    /// Members that have an entry already.
+    pub early: SentEarly<N>,
     pub max_packet_size: usize,
     /// Group negotiated 4-octet AS encoding (RFC 6793) — sig field, so
     /// it is uniform across members by construction.
@@ -1128,18 +1149,30 @@ impl<N: FlushNlri> FlushJob<N> {
     /// `bytes_formatted` accumulates the encoded byte counts.
     pub fn run(self) -> UpdateGroupCounters {
         let mut counters = UpdateGroupCounters::default();
+        // Whether an entry goes to a member: not back to its source, and
+        // not again to one that was sent it early.
+        let goes = |(nlri, src): &(N, usize), ident: usize| {
+            let had = |to: &BTreeSet<usize>| to.contains(&ident);
+            *src != ident && !self.early.get(nlri).is_some_and(had)
+        };
         for (attr, entries) in self.buckets {
-            // Members that need split-horizon pruning: any whose
-            // ident appears as a source-ident in this bucket. Common
-            // case is empty (group has no source-members for this
-            // bucket), in which case every member shares the
-            // canonical UPDATE.
+            // Members that need pruning: any whose ident appears as
+            // a source-ident in this bucket (split-horizon), or that
+            // has one of its entries. Common case is empty (group
+            // has no such members for this bucket), in which case
+            // every member shares the canonical UPDATE.
             let source_idents: BTreeSet<usize> = entries.iter().map(|(_, src)| *src).collect();
+            let early_idents: BTreeSet<usize> = entries
+                .iter()
+                .filter_map(|(nlri, _)| self.early.get(nlri))
+                .flatten()
+                .copied()
+                .collect();
             let pruned_members: Vec<usize> = self
                 .members
                 .iter()
                 .map(|m| m.ident)
-                .filter(|m| source_idents.contains(m))
+                .filter(|m| source_idents.contains(m) || early_idents.contains(m))
                 .collect();
 
             // RFC 9494 §4.3: an LLGR_STALE-tagged bucket reaches only
@@ -1172,11 +1205,11 @@ impl<N: FlushNlri> FlushJob<N> {
                     };
                     let nlris: Vec<N> = entries
                         .iter()
-                        .filter(|(_, src)| *src != ctx.ident)
+                        .filter(|entry| goes(entry, ctx.ident))
                         .map(|(n, _)| n.clone())
                         .collect();
                     if nlris.is_empty() {
-                        if pruned_members.contains(&ctx.ident) {
+                        if source_idents.contains(&ctx.ident) {
                             counters.split_horizon_excluded += 1;
                         }
                         continue;
@@ -1190,7 +1223,7 @@ impl<N: FlushNlri> FlushJob<N> {
                     counters.messages_formatted += bytes_list.len() as u64;
                     counters.messages_replicated += bytes_list.len() as u64;
                     counters.bytes_formatted += byte_total as u64;
-                    if pruned_members.contains(&ctx.ident) {
+                    if source_idents.contains(&ctx.ident) {
                         counters.split_horizon_excluded += 1;
                     }
                 }
@@ -1240,18 +1273,19 @@ impl<N: FlushNlri> FlushJob<N> {
                 }
                 let nlris: Vec<N> = entries
                     .iter()
-                    .filter(|(_, src)| *src != prune_ident)
+                    .filter(|entry| goes(entry, prune_ident))
                     .map(|(n, _)| n.clone())
                     .collect();
-                if nlris.is_empty() {
+                if source_idents.contains(&prune_ident) {
                     counters.split_horizon_excluded += 1;
+                }
+                if nlris.is_empty() {
                     continue;
                 }
                 let pruned_bytes = N::encode(&attr, &nlris, self.max_packet_size, self.as4, None);
                 let pruned_byte_total: usize = pruned_bytes.iter().map(|b| b.len()).sum();
                 counters.messages_formatted += pruned_bytes.len() as u64;
                 counters.bytes_formatted += pruned_byte_total as u64;
-                counters.split_horizon_excluded += 1;
                 if let Some(tx) = self
                     .members
                     .iter()
@@ -1277,7 +1311,7 @@ impl<N: FlushNlri> FlushJob<N> {
 /// flush.
 pub(super) fn build_flush_job_ipv4(
     group: &mut UpdateGroup,
-    peers: &PeerMap,
+    peers: &mut PeerMap,
     interface_addrs: &super::interface_addrs::InterfaceAddrs,
 ) -> Option<FlushJob<Ipv4Nlri>> {
     group.cache_ipv4_timer = None;
@@ -1287,18 +1321,28 @@ pub(super) fn build_flush_job_ipv4(
         .map(|(attr, set)| (attr, set.into_iter().collect()))
         .collect();
     group.cache_ipv4_rev.clear();
+    let early = std::mem::take(&mut group.early_ipv4);
+    for ident in &group.members {
+        if let Some(peer) = peers.get_mut_by_idx(*ident) {
+            peer.unsent.v4.clear();
+        }
+    }
     if buckets.is_empty() {
         return None;
     }
-    Some(flush_job_ipv4(group, peers, interface_addrs, buckets))
+    let mut job = flush_job_ipv4(group, peers, interface_addrs, buckets, None);
+    job.early = early;
+    Some(job)
 }
 
-/// The [`FlushJob`] that sends `buckets` to the group's members.
+/// The [`FlushJob`] that sends `buckets` to the group's members, or to
+/// `only` one of them.
 fn flush_job_ipv4(
     group: &UpdateGroup,
     peers: &PeerMap,
     interface_addrs: &super::interface_addrs::InterfaceAddrs,
     buckets: Vec<(Arc<BgpAttr>, Vec<(Ipv4Nlri, usize)>)>,
+    only: Option<usize>,
 ) -> FlushJob<Ipv4Nlri> {
     let afi_safi = AfiSafi::new(Afi::Ip, Safi::Unicast);
     let max_packet_size = if group.sig.extended_message {
@@ -1314,6 +1358,7 @@ fn flush_job_ipv4(
         // group: it moves as soon as the job that was in flight when it
         // froze completes, and is re-synced then.
         .filter(|ident| !group.regroup_pending.contains(ident))
+        .filter(|ident| only.is_none_or(|only| only == **ident))
         .map(|ident| {
             let peer = peers.get_by_idx(*ident);
             FlushMember {
@@ -1331,6 +1376,7 @@ fn flush_job_ipv4(
     FlushJob {
         buckets,
         members,
+        early: HashMap::new(),
         max_packet_size,
         as4: group.sig.as4_negotiated,
         enhe,
@@ -1338,8 +1384,8 @@ fn flush_job_ipv4(
 }
 
 /// The path-ids of `rows`, one neighbor's Adj-RIB-Out for a prefix, when
-/// every one of them is still queued; none when the neighbor was sent one
-/// already, or has no row.
+/// every one of them is still `queued` for the first time; none when the
+/// neighbor was sent one already, be it another version, or has no row.
 pub(super) fn all_queued(rows: Option<&Vec<BgpRib>>, queued: impl Fn(u32) -> bool) -> Vec<u32> {
     let ids: Vec<u32> = rows.into_iter().flatten().map(|r| r.local_id).collect();
     if ids.iter().all(|id| queued(*id)) {
@@ -1351,15 +1397,16 @@ pub(super) fn all_queued(rows: Option<&Vec<BgpRib>>, queued: impl Fn(u32) -> boo
 
 /// An ADD-PATH neighbor is about to be sent the withdrawal of a path of
 /// `prefix`, which its Adj-RIB-Out no longer has. If all it has left for the
-/// prefix is still queued, send that to the group now: a withdrawal does not
-/// wait for the advertisement interval, so it would leave the neighbor
-/// without a route until the interval ends. The rest of the queue waits.
+/// prefix is still queued, send that to it now: a withdrawal does not wait
+/// for the advertisement interval, so it would leave the neighbor without a
+/// route until the interval ends. The rest of the queue waits, and so do the
+/// other members: the path stays queued for those that were not sent it.
 ///
 /// With a flush in flight it does nothing: the withdrawal is deferred too,
 /// and `flush_done_ipv4` comes here before it sends it.
 pub(super) fn send_queued_ipv4(
     update_groups: &mut UpdateGroupMap,
-    peers: &PeerMap,
+    peers: &mut PeerMap,
     ident: usize,
     prefix: ipnet::Ipv4Net,
     interface_addrs: &super::interface_addrs::InterfaceAddrs,
@@ -1372,18 +1419,38 @@ pub(super) fn send_queued_ipv4(
         && !group.flush_inflight_ipv4
     {
         let ids = all_queued(peer.adj_out.v4.0.get(&prefix), |id| {
-            group.cache_ipv4_rev.contains_key(&Ipv4Nlri { id, prefix })
+            let nlri = Ipv4Nlri { id, prefix };
+            peer.unsent.v4.contains(&(prefix, id)) && group.cache_ipv4_rev.contains_key(&nlri)
         });
         let buckets: Vec<_> = ids
             .into_iter()
             .filter_map(|id| {
-                let (attr, source) = cache_remove_ipv4(group, prefix, id)?;
-                Some((attr, vec![(Ipv4Nlri { id, prefix }, source)]))
+                let nlri = Ipv4Nlri { id, prefix };
+                let attr = group.cache_ipv4_rev.get(&nlri)?;
+                let source = *group.cache_ipv4.get(attr)?.get(&nlri)?;
+                Some((attr.clone(), vec![(nlri, source)]))
             })
             .collect();
-        if !buckets.is_empty() {
-            let sent = flush_job_ipv4(group, peers, interface_addrs, buckets).run();
-            group.counters.merge(&sent);
+        if buckets.is_empty() {
+            return;
+        }
+        let sent: Vec<_> = buckets.iter().flat_map(|(_, b)| b.clone()).collect();
+        let job = flush_job_ipv4(group, peers, interface_addrs, buckets, Some(ident));
+        if job.members.is_empty() {
+            return;
+        }
+        group.counters.merge(&job.run());
+        for (nlri, source) in sent {
+            if let Some(peer) = peers.get_mut_by_idx(ident) {
+                peer.unsent.v4.remove(&(prefix, nlri.id));
+            }
+            let to = group.early_ipv4.entry(nlri.clone()).or_default();
+            to.insert(ident);
+            // The source is not sent its own path.
+            let source = usize::from(group.members.contains(&source));
+            if to.len() + source >= group.members.len() {
+                cache_remove_ipv4(group, nlri.prefix, nlri.id);
+            }
         }
     }
 }
@@ -1470,7 +1537,7 @@ pub fn flush_done_ipv4(
     let enhe_resend = std::mem::take(&mut group.enhe_resend_pending);
     let rerun = std::mem::take(&mut group.flush_pending_ipv4);
     let members = group.members.clone();
-    for (ident, nlri) in deferred {
+    for (ident, nlri, sent) in deferred {
         // Skip members that left the group during the flight (a
         // session bounce re-syncs the table from scratch) and peers
         // whose Adj-RIB-Out re-acquired the prefix — under this path-id
@@ -1487,9 +1554,15 @@ pub fn flush_done_ipv4(
             continue;
         }
         if holds_again(peer.adj_out.v4.0.get(&nlri.prefix), nlri.id) {
+            if sent {
+                // It was queued again as a new path, but never taken away.
+                peer.unsent.v4.remove(&(nlri.prefix, nlri.id));
+            }
             continue;
         }
-        send_queued_ipv4(update_groups, peers, ident, nlri.prefix, interface_addrs);
+        if sent {
+            send_queued_ipv4(update_groups, peers, ident, nlri.prefix, interface_addrs);
+        }
         if let Some(peer) = peers.get_mut_by_idx(ident) {
             super::route::route_withdraw_ipv4(peer, None, nlri.prefix, nlri.id);
         }
@@ -1498,7 +1571,7 @@ pub fn flush_done_ipv4(
     // byte it built with the old one is enqueued, so their catch-up goes out
     // now. One that left meanwhile has an empty Adj-RIB-Out (`route_clean`).
     for ident in enhe_resend {
-        if let Some(peer) = peers.get_by_idx(ident) {
+        if let Some(peer) = peers.get_mut_by_idx(ident) {
             resend_ipv4_enhe(peer, router_id, as_sets_withdraw);
         }
     }
@@ -1548,10 +1621,11 @@ pub fn flush_done_ipv4(
 /// send it its whole IPv4-unicast Adj-RIB-Out again with its current
 /// next-hop — the routes held back while no link-local was known, or sent
 /// with the old one. Nothing while it has none.
-pub(super) fn resend_ipv4_enhe(peer: &Peer, router_id: Ipv4Addr, as_sets_withdraw: bool) {
+pub(super) fn resend_ipv4_enhe(peer: &mut Peer, router_id: Ipv4Addr, as_sets_withdraw: bool) {
     let super::route::EnheNextHop::Ready(nh) = peer.enhe_next_hop else {
         return;
     };
+    peer.unsent.v4.clear();
     let add_path = peer.opt.is_add_path_send(Afi::Ip, Safi::Unicast);
     let entries: Vec<(Arc<BgpAttr>, Ipv4Nlri)> = peer
         .adj_out
@@ -1683,6 +1757,8 @@ pub fn send_ipv6(
         if bucket.is_empty() {
             group.cache_ipv6.remove(&old);
         }
+        // It is another version of the path, which every member needs.
+        group.early_ipv6.remove(&nlri);
     }
     group
         .cache_ipv6
@@ -1705,6 +1781,7 @@ pub fn cache_remove_ipv6(
     id: u32,
 ) -> Option<(Arc<BgpAttr>, usize)> {
     let nlri = Ipv6Nlri { id, prefix };
+    group.early_ipv6.remove(&nlri);
     let attr = group.cache_ipv6_rev.remove(&nlri)?;
     let bucket = group.cache_ipv6.get_mut(&attr)?;
     let source = bucket.remove(&nlri);
@@ -1737,7 +1814,7 @@ fn start_adv_timer_ipv6(tx: &mpsc::Sender<Message>, id: &UpdateGroupId, secs: u6
 /// `enhe` is always false and members carry no per-member next-hop.
 pub(super) fn build_flush_job_ipv6(
     group: &mut UpdateGroup,
-    peers: &PeerMap,
+    peers: &mut PeerMap,
 ) -> Option<FlushJob<Ipv6Nlri>> {
     group.cache_ipv6_timer = None;
     let buckets: Vec<(Arc<BgpAttr>, Vec<(Ipv6Nlri, usize)>)> = group
@@ -1746,17 +1823,27 @@ pub(super) fn build_flush_job_ipv6(
         .map(|(attr, set)| (attr, set.into_iter().collect()))
         .collect();
     group.cache_ipv6_rev.clear();
+    let early = std::mem::take(&mut group.early_ipv6);
+    for ident in &group.members {
+        if let Some(peer) = peers.get_mut_by_idx(*ident) {
+            peer.unsent.v6.clear();
+        }
+    }
     if buckets.is_empty() {
         return None;
     }
-    Some(flush_job_ipv6(group, peers, buckets))
+    let mut job = flush_job_ipv6(group, peers, buckets, None);
+    job.early = early;
+    Some(job)
 }
 
-/// The [`FlushJob`] that sends `buckets` to the group's members.
+/// The [`FlushJob`] that sends `buckets` to the group's members, or to
+/// `only` one of them.
 fn flush_job_ipv6(
     group: &UpdateGroup,
     peers: &PeerMap,
     buckets: Vec<(Arc<BgpAttr>, Vec<(Ipv6Nlri, usize)>)>,
+    only: Option<usize>,
 ) -> FlushJob<Ipv6Nlri> {
     let afi_safi = AfiSafi::new(Afi::Ip6, Safi::Unicast);
     let max_packet_size = if group.sig.extended_message {
@@ -1771,6 +1858,7 @@ fn flush_job_ipv6(
         // group: it moves as soon as the job that was in flight when it
         // froze completes, and is re-synced then.
         .filter(|ident| !group.regroup_pending.contains(ident))
+        .filter(|ident| only.is_none_or(|only| only == **ident))
         .map(|ident| {
             let peer = peers.get_by_idx(*ident);
             FlushMember {
@@ -1784,6 +1872,7 @@ fn flush_job_ipv6(
     FlushJob {
         buckets,
         members,
+        early: HashMap::new(),
         max_packet_size,
         as4: group.sig.as4_negotiated,
         enhe: false,
@@ -1793,7 +1882,7 @@ fn flush_job_ipv6(
 /// IPv6 twin of [`send_queued_ipv4`].
 pub(super) fn send_queued_ipv6(
     update_groups: &mut UpdateGroupMap,
-    peers: &PeerMap,
+    peers: &mut PeerMap,
     ident: usize,
     prefix: ipnet::Ipv6Net,
 ) {
@@ -1805,18 +1894,38 @@ pub(super) fn send_queued_ipv6(
         && !group.flush_inflight_ipv6
     {
         let ids = all_queued(peer.adj_out.v6.0.get(&prefix), |id| {
-            group.cache_ipv6_rev.contains_key(&Ipv6Nlri { id, prefix })
+            let nlri = Ipv6Nlri { id, prefix };
+            peer.unsent.v6.contains(&(prefix, id)) && group.cache_ipv6_rev.contains_key(&nlri)
         });
         let buckets: Vec<_> = ids
             .into_iter()
             .filter_map(|id| {
-                let (attr, source) = cache_remove_ipv6(group, prefix, id)?;
-                Some((attr, vec![(Ipv6Nlri { id, prefix }, source)]))
+                let nlri = Ipv6Nlri { id, prefix };
+                let attr = group.cache_ipv6_rev.get(&nlri)?;
+                let source = *group.cache_ipv6.get(attr)?.get(&nlri)?;
+                Some((attr.clone(), vec![(nlri, source)]))
             })
             .collect();
-        if !buckets.is_empty() {
-            let sent = flush_job_ipv6(group, peers, buckets).run();
-            group.counters.merge(&sent);
+        if buckets.is_empty() {
+            return;
+        }
+        let sent: Vec<_> = buckets.iter().flat_map(|(_, b)| b.clone()).collect();
+        let job = flush_job_ipv6(group, peers, buckets, Some(ident));
+        if job.members.is_empty() {
+            return;
+        }
+        group.counters.merge(&job.run());
+        for (nlri, source) in sent {
+            if let Some(peer) = peers.get_mut_by_idx(ident) {
+                peer.unsent.v6.remove(&(prefix, nlri.id));
+            }
+            let to = group.early_ipv6.entry(nlri.clone()).or_default();
+            to.insert(ident);
+            // The source is not sent its own path.
+            let source = usize::from(group.members.contains(&source));
+            if to.len() + source >= group.members.len() {
+                cache_remove_ipv6(group, nlri.prefix, nlri.id);
+            }
         }
     }
 }
@@ -1875,7 +1984,7 @@ pub fn flush_done_ipv6(
     let deferred = std::mem::take(&mut group.deferred_withdraw_ipv6);
     let rerun = std::mem::take(&mut group.flush_pending_ipv6);
     let members = group.members.clone();
-    for (ident, nlri) in deferred {
+    for (ident, nlri, sent) in deferred {
         if !members.contains(&ident) {
             continue;
         }
@@ -1886,9 +1995,15 @@ pub fn flush_done_ipv6(
             continue;
         }
         if holds_again(peer.adj_out.v6.0.get(&nlri.prefix), nlri.id) {
+            if sent {
+                // It was queued again as a new path, but never taken away.
+                peer.unsent.v6.remove(&(nlri.prefix, nlri.id));
+            }
             continue;
         }
-        send_queued_ipv6(update_groups, peers, ident, nlri.prefix);
+        if sent {
+            send_queued_ipv6(update_groups, peers, ident, nlri.prefix);
+        }
         if let Some(peer) = peers.get_mut_by_idx(ident) {
             super::route::route_withdraw_ipv6(peer, nlri.prefix, nlri.id);
         }
@@ -2600,7 +2715,7 @@ mod tests {
                 .group_by_id_mut(&shared)
                 .unwrap();
             g.flush_inflight_ipv4 = true;
-            g.deferred_withdraw_ipv4.push((0, nlri));
+            g.deferred_withdraw_ipv4.push((0, nlri, true));
         }
         peers
             .get_mut_by_idx(0)
@@ -2650,7 +2765,7 @@ mod tests {
                 .insert(queued.clone(), 7);
             g.cache_ipv4_rev.insert(queued.clone(), attr);
             let addrs = super::super::interface_addrs::InterfaceAddrs::default();
-            let job = build_flush_job_ipv4(g, &peers, &addrs).expect("one bucket");
+            let job = build_flush_job_ipv4(g, &mut peers, &addrs).expect("one bucket");
             let recipients: Vec<usize> = job.members.iter().map(|m| m.ident).collect();
             assert_eq!(recipients, vec![1], "the frozen member is not a recipient");
         }
@@ -2951,9 +3066,11 @@ mod tests {
                 counters: UpdateGroupCounters::default(),
                 cache_ipv4: HashMap::new(),
                 cache_ipv4_rev: HashMap::new(),
+                early_ipv4: HashMap::new(),
                 cache_ipv4_timer: None,
                 cache_ipv6: HashMap::new(),
                 cache_ipv6_rev: HashMap::new(),
+                early_ipv6: HashMap::new(),
                 cache_ipv6_timer: None,
                 adv_interval: AdvInterval::default(),
                 flush_inflight_ipv4: false,
@@ -3139,6 +3256,7 @@ mod tests {
         let job = FlushJob {
             buckets: vec![(attr.clone(), entries.clone())],
             members: vec![m1, m2],
+            early: HashMap::new(),
             as4: true,
             max_packet_size: bgp_packet::BGP_PACKET_LEN,
             enhe: false,
@@ -3173,6 +3291,7 @@ mod tests {
         let job = FlushJob {
             buckets: vec![(attr.clone(), entries)],
             members: vec![m1, m2],
+            early: HashMap::new(),
             as4: true,
             max_packet_size: bgp_packet::BGP_PACKET_LEN,
             enhe: false,
@@ -3223,6 +3342,7 @@ mod tests {
         let job = FlushJob {
             buckets: vec![(attr.clone(), vec![(nlri("10.0.0.1/32"), 99)])],
             members: vec![capable, incapable],
+            early: HashMap::new(),
             as4: true,
             max_packet_size: bgp_packet::BGP_PACKET_LEN,
             enhe: false,
@@ -3256,6 +3376,7 @@ mod tests {
         let job = FlushJob {
             buckets: vec![(attr.clone(), entries.clone())],
             members: vec![m1, m2, m3],
+            early: HashMap::new(),
             as4: true,
             max_packet_size: bgp_packet::BGP_PACKET_LEN,
             enhe: true,
@@ -3298,6 +3419,7 @@ mod tests {
         let job = FlushJob {
             buckets: vec![(attr.clone(), entries.clone())],
             members: vec![m1],
+            early: HashMap::new(),
             as4: true,
             max_packet_size: bgp_packet::BGP_PACKET_LEN,
             enhe: false,
@@ -3323,9 +3445,11 @@ mod tests {
             counters: UpdateGroupCounters::default(),
             cache_ipv4: HashMap::new(),
             cache_ipv4_rev: HashMap::new(),
+            early_ipv4: HashMap::new(),
             cache_ipv4_timer: None,
             cache_ipv6: HashMap::new(),
             cache_ipv6_rev: HashMap::new(),
+            early_ipv6: HashMap::new(),
             cache_ipv6_timer: None,
             adv_interval: AdvInterval::default(),
             flush_inflight_ipv4: false,
@@ -3396,9 +3520,9 @@ mod tests {
         assert_eq!(g.cache_ipv4_rev.get(&p), Some(&test_attr(2)));
 
         // The flush therefore announces it once, under the latest attr.
-        let peers = PeerMap::new();
+        let mut peers = PeerMap::new();
         let addrs = super::super::interface_addrs::InterfaceAddrs::default();
-        let job = build_flush_job_ipv4(&mut g, &peers, &addrs).expect("one bucket");
+        let job = build_flush_job_ipv4(&mut g, &mut peers, &addrs).expect("one bucket");
         assert_eq!(job.buckets.len(), 1);
         assert_eq!(job.buckets[0].0, test_attr(2));
         assert_eq!(job.buckets[0].1, vec![(p, 7)]);
@@ -3418,10 +3542,10 @@ mod tests {
         );
         assert!(g.cache_ipv4.is_empty());
         assert!(g.cache_ipv4_rev.is_empty());
-        let peers = PeerMap::new();
+        let mut peers = PeerMap::new();
         let addrs = super::super::interface_addrs::InterfaceAddrs::default();
         assert!(
-            build_flush_job_ipv4(&mut g, &peers, &addrs).is_none(),
+            build_flush_job_ipv4(&mut g, &mut peers, &addrs).is_none(),
             "the flush must not re-announce a prefix withdrawn after an attr change"
         );
     }
@@ -3448,9 +3572,9 @@ mod tests {
         cache_remove_ipv6(&mut g, p.prefix, 0);
         assert!(buckets_holding_v6(&g, &p).is_empty());
         assert!(g.cache_ipv6.is_empty());
-        let peers = PeerMap::new();
+        let mut peers = PeerMap::new();
         assert!(
-            build_flush_job_ipv6(&mut g, &peers).is_none(),
+            build_flush_job_ipv6(&mut g, &mut peers).is_none(),
             "the flush must not re-announce a prefix withdrawn after an attr change"
         );
     }
@@ -3508,7 +3632,9 @@ mod tests {
         group.flush_pending_ipv4 = true;
         // ident 7 is NOT a member: its parked withdraw must be dropped
         // (a session bounce re-syncs the table from scratch).
-        group.deferred_withdraw_ipv4.push((7, nlri("10.0.0.1/32")));
+        group
+            .deferred_withdraw_ipv4
+            .push((7, nlri("10.0.0.1/32"), true));
         let mut groups = groups_with(group);
         let mut peers = PeerMap::new();
         let (tx, _rx) = mpsc::channel(8);

@@ -1,0 +1,21 @@
+# r2: announces its lan0 subnets. 10.12.0.0/16 is added by a scenario.
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.66.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.66.1
+      remote-as: 65001
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.11.0.0/16
+      - prefix: 10.99.0.0/24

@@ -8,6 +8,16 @@
 //! and the cached IGP `metric` the lowest-IGP-cost step via
 //! `BgpRib.igp_metric`.
 //!
+//! Unicast paths can resolve through each other. Installed, one takes the
+//! next hop of another away, or its own by way of the other; withdrawn, it
+//! gives it back. Where the RIB's answer shows it, the path is left out
+//! ([`resolves_through_itself`], for the next hop and for the gateways on
+//! the way to it). It does not always show, so a path that keeps losing its
+//! next hop also waits before it is a candidate again ([`super::damping`]).
+//! Only a prefix that holds an address another path resolves by can have a
+//! part in that ([`NexthopCache::supports`]); all others follow their next
+//! hops at once.
+//!
 //! Scope: the global `Bgp` instance (it owns the `rib_rx` stream);
 //! per-VRF tasks pass `None`. They follow the next-hops of what they
 //! install, and gate only a path that its own next-hop would resolve
@@ -15,12 +25,15 @@
 //! (untrack) is a follow-up — registrations persist for the life of the process,
 //! bounded by the number of distinct next-hops seen.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use bgp_packet::{BgpAttr, BgpNexthop, EvpnPrefix, RouteDistinguisher};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 
+use tokio::time::Instant;
+
+use super::damping::Damping;
 use crate::rib::nht::{NexthopResolution, NhtCovering, ResolvedNexthop};
 
 /// A route that depends on a tracked next-hop — enough to locate its
@@ -134,6 +147,10 @@ pub struct NhtCacheEntry {
     pub shortest: Option<ResolvedNexthop>,
     /// The route the next-hop resolved through, from the last update.
     pub covering: Option<NhtCovering>,
+    /// The gateways on the way ([`NexthopResolution::via`]), from the last
+    /// update by which it resolved: while it does not, they still tell
+    /// which prefixes may have a part in that.
+    pub via: Via,
     pub deps: BTreeSet<NhtDep>,
 }
 
@@ -159,6 +176,9 @@ pub fn resolves_through_itself(dep: &NhtDep, nh: IpAddr, covering: Option<&NhtCo
     })
 }
 
+/// The gateways on the way to a next hop, with the route that covers each.
+type Via = BTreeMap<IpAddr, NhtCovering>;
+
 /// The unicast deps of `deps` whose prefix holds `nh`: the only ones
 /// [`resolves_through_itself`] can be true for, or that [`own_igp`] has an
 /// egress for. Two lookups per prefix length, whatever the size of `deps`.
@@ -182,6 +202,20 @@ fn deps_holding(deps: &BTreeSet<NhtDep>, nh: IpAddr) -> impl Iterator<Item = Nht
         .filter(move |dep| deps.contains(dep))
 }
 
+/// The deps of `deps` [`gated`] can be true for: those that hold `nh` or a
+/// gateway of one of `vias`.
+fn deps_gateable<const N: usize>(
+    deps: &BTreeSet<NhtDep>,
+    nh: IpAddr,
+    vias: [&Via; N],
+) -> BTreeSet<NhtDep> {
+    let gateways = vias.into_iter().flat_map(|via| via.keys().copied());
+    let held: BTreeSet<IpAddr> = gateways.chain([nh]).collect();
+    held.into_iter()
+        .flat_map(|addr| deps_holding(deps, addr))
+        .collect()
+}
+
 /// The egress the RIB attaches a path of `dep` to in place of the
 /// resolution ([`NhtCovering::igp_for`]).
 fn own_igp(dep: &NhtDep, covering: Option<&NhtCovering>) -> Option<(IpAddr, u32)> {
@@ -195,9 +229,23 @@ fn own_igp(dep: &NhtDep, covering: Option<&NhtCovering>) -> Option<(IpAddr, u32)
 }
 
 /// Whether the self-resolution gate holds `dep` off `nh` under
-/// `covering`. `gate` is false while BGP installs nothing.
-fn gated(gate: bool, nh: IpAddr, dep: &NhtDep, covering: Option<&NhtCovering>) -> bool {
-    gate && resolves_through_itself(dep, nh, covering)
+/// `covering`: neither `nh` nor a gateway on the way (`via`) may go by the
+/// path of `dep`. `gate` is false while BGP installs nothing.
+fn gated(gate: bool, nh: IpAddr, dep: &NhtDep, covering: Option<&NhtCovering>, via: &Via) -> bool {
+    gate && (resolves_through_itself(dep, nh, covering)
+        || via
+            .iter()
+            .any(|(gw, c)| resolves_through_itself(dep, *gw, Some(c))))
+}
+
+/// The prefix a plain route of `dep` is installed at in the global table,
+/// where it can resolve next hops.
+fn unicast(dep: &NhtDep) -> Option<IpNet> {
+    match dep {
+        NhtDep::V4(p) => Some(IpNet::V4(*p)),
+        NhtDep::V6(p) => Some(IpNet::V6(*p)),
+        _ => None,
+    }
 }
 
 impl NhtCacheEntry {
@@ -205,7 +253,7 @@ impl NhtCacheEntry {
     /// not through `dep` itself, at the cached IGP cost.
     fn state_for(&self, gate: bool, nh: IpAddr, dep: &NhtDep) -> NexthopState {
         NexthopState {
-            reachable: self.reachable && !gated(gate, nh, dep, self.covering.as_ref()),
+            reachable: self.reachable && !gated(gate, nh, dep, self.covering.as_ref(), &self.via),
             metric: self.metric,
         }
     }
@@ -219,7 +267,7 @@ impl NhtCacheEntry {
 /// the MUP ST1 endpoint path resolves a table (`mup_endpoint_table`).
 #[derive(Debug, Default)]
 pub struct NexthopCache {
-    pub entries: HashMap<(u32, IpAddr), NhtCacheEntry>,
+    pub entries: BTreeMap<(u32, IpAddr), NhtCacheEntry>,
     /// Interwork-segment prefixes → kernel table, mirrored from the MUP
     /// segment catalog by `Bgp::push_mup_segment_catalog`. Consulted by
     /// [`Self::mup_endpoint_table`] to pick the registration table for
@@ -239,6 +287,12 @@ pub struct NexthopCache {
     /// installs, so no path can take its next hop's resolution away; the
     /// self-resolution gate is off, the reachability check still applies.
     install_suppressed: bool,
+    /// The gateways in [`NhtCacheEntry::via`] of the global table, with how
+    /// many next hops that a path uses go by each.
+    gateways: BTreeMap<IpAddr, usize>,
+    /// The paths, by prefix and next hop, that lost their next hop lately
+    /// and whose prefix [`Self::supports`] others.
+    damping: Damping<(IpNet, IpAddr)>,
 }
 
 impl NexthopCache {
@@ -249,15 +303,22 @@ impl NexthopCache {
     /// `dep` ([`Self::state_for`]; `false` while a fresh registration is
     /// pending — register-then-gate).
     pub fn track(&mut self, vrf_id: u32, nh: IpAddr, dep: NhtDep) -> (bool, bool) {
-        use std::collections::hash_map::Entry;
+        use std::collections::btree_map::Entry;
+        let waits = self.waits(vrf_id, nh, &dep);
         match self.entries.entry((vrf_id, nh)) {
             Entry::Occupied(mut e) => {
                 let reachable = e
                     .get()
                     .state_for(!self.install_suppressed, nh, &dep)
                     .reachable;
+                // Kept by `release_dep` until now.
+                let unused = e.get().deps.is_empty();
                 e.get_mut().deps.insert(dep);
-                (false, reachable)
+                if unused && vrf_id == 0 {
+                    let via = e.get().via.clone();
+                    self.hold_gateways(&via);
+                }
+                (false, reachable && !waits)
             }
             Entry::Vacant(v) => {
                 let mut deps = BTreeSet::new();
@@ -268,6 +329,7 @@ impl NexthopCache {
                     nexthops: Vec::new(),
                     shortest: None,
                     covering: None,
+                    via: Via::new(),
                     deps,
                 });
                 (true, false)
@@ -294,6 +356,33 @@ impl NexthopCache {
         nh: IpAddr,
         resolution: &NexthopResolution,
     ) -> CacheChange {
+        let Some(e) = self.entries.get(&(vrf_id, nh)) else {
+            return CacheChange::Unchanged;
+        };
+        let (reachable, covering) = (e.reachable, e.covering);
+        // Kept while `nh` does not resolve.
+        let moved = resolution.reachable && e.via != resolution.via;
+        let via = if moved {
+            resolution.via.clone()
+        } else {
+            e.via.clone()
+        };
+        let old_via = self.replace_via(vrf_id, nh, via);
+        let change = self.apply(vrf_id, nh, resolution, &old_via);
+        if reachable {
+            self.note_losses(vrf_id, nh, covering, &old_via);
+        }
+        change
+    }
+
+    /// [`Self::update`], but for the gateways, which were `old_via`.
+    fn apply(
+        &mut self,
+        vrf_id: u32,
+        nh: IpAddr,
+        resolution: &NexthopResolution,
+        old_via: &Via,
+    ) -> CacheChange {
         match self.entries.get_mut(&(vrf_id, nh)) {
             Some(e) => {
                 let gate = !self.install_suppressed;
@@ -310,15 +399,16 @@ impl NexthopCache {
                 if reachability_flipped || metric_changed {
                     return CacheChange::Selection(e.deps.iter().cloned().collect());
                 }
-                // What a covering route says is for the deps that hold `nh`:
-                // the gate, and the IGP egress the path of the covering
-                // prefix is installed on, which moves under an unchanged
-                // resolution.
+                // What a covering route says is for the deps that hold `nh`,
+                // or a gateway on the way: the gate, and the IGP egress the
+                // path of the covering prefix is installed on, which moves
+                // under an unchanged resolution.
                 let (mut moved, mut rest) = (Vec::new(), Vec::new());
-                if covering != e.covering {
-                    for dep in deps_holding(&e.deps, nh) {
+                if covering != e.covering || *old_via != e.via {
+                    for dep in deps_gateable(&e.deps, nh, [old_via, &e.via]) {
                         let (old, new) = (covering.as_ref(), e.covering.as_ref());
-                        if gated(gate, nh, &dep, old) != gated(gate, nh, &dep, new) {
+                        if gated(gate, nh, &dep, old, old_via) != gated(gate, nh, &dep, new, &e.via)
+                        {
                             moved.push(dep);
                         } else if own_igp(&dep, old) != own_igp(&dep, new) {
                             rest.push(dep);
@@ -342,6 +432,118 @@ impl NexthopCache {
                 }
             }
             None => CacheChange::Unchanged,
+        }
+    }
+
+    /// Set the gateways on the way to `nh`, and return the old ones.
+    fn replace_via(&mut self, vrf_id: u32, nh: IpAddr, via: Via) -> Via {
+        let Some(e) = self.entries.get_mut(&(vrf_id, nh)) else {
+            return via;
+        };
+        let old = std::mem::replace(&mut e.via, via);
+        if vrf_id == 0 && !e.deps.is_empty() && old != e.via {
+            let new = e.via.clone();
+            self.hold_gateways(&new);
+            self.release_gateways(&old);
+        }
+        old
+    }
+
+    fn hold_gateways(&mut self, via: &Via) {
+        for &gw in via.keys() {
+            *self.gateways.entry(gw).or_default() += 1;
+        }
+    }
+
+    fn release_gateways(&mut self, via: &Via) {
+        for gw in via.keys() {
+            if let Some(count) = self.gateways.get_mut(gw) {
+                *count -= 1;
+                if *count == 0 {
+                    self.gateways.remove(gw);
+                }
+            }
+        }
+    }
+
+    /// Whether `prefix` holds an address that a path resolves by, a next
+    /// hop or a gateway on the way to one: only then does it matter to a
+    /// next hop whether `prefix` is installed. A next hop no path uses any
+    /// more ([`Self::release_dep`]) does not count.
+    fn supports(&self, prefix: IpNet) -> bool {
+        let (first, last) = (prefix.network(), prefix.broadcast());
+        // A default route resolves no next hop.
+        prefix.prefix_len() != 0
+            && (self
+                .entries
+                .range((0, first)..=(0, last))
+                .any(|(_, e)| !e.deps.is_empty())
+                || self.gateways.range(first..=last).next().is_some())
+    }
+
+    /// `nh` resolved, by `covering` and `via`, and was updated: count it for
+    /// the paths that were candidates and are none any more.
+    fn note_losses(&mut self, vrf_id: u32, nh: IpAddr, covering: Option<NhtCovering>, via: &Via) {
+        // Only what BGP installs in the global table can be in a loop.
+        if vrf_id != 0 || self.install_suppressed {
+            return;
+        }
+        let Some(e) = self.entries.get(&(vrf_id, nh)) else {
+            return;
+        };
+        let was_in = |dep: &NhtDep| !gated(true, nh, dep, covering.as_ref(), via);
+        let out: Vec<NhtDep> = if e.reachable {
+            let gateable = deps_gateable(&e.deps, nh, [&e.via]).into_iter();
+            gateable
+                .filter(|dep| gated(true, nh, dep, e.covering.as_ref(), &e.via) && was_in(dep))
+                .collect()
+        } else {
+            e.deps.iter().filter(|dep| was_in(dep)).cloned().collect()
+        };
+        for prefix in out.iter().filter_map(unicast) {
+            // An IPv4 path with an IPv6 next hop here tracks an SRv6 SID,
+            // which is not gated ([`Self::state_for_attr`]).
+            let same_family = prefix.addr().is_ipv4() == nh.is_ipv4();
+            if same_family && self.supports(prefix) {
+                self.damping.lost((prefix, nh));
+            }
+        }
+    }
+
+    /// Whether the path of `dep` through `nh` has to wait before it is a
+    /// candidate again.
+    fn waits(&self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) -> bool {
+        vrf_id == 0 && unicast(dep).is_some_and(|prefix| self.damping.waits(&(prefix, nh)))
+    }
+
+    /// When to call [`Self::end_waits`], if a path waits.
+    pub fn next_wait(&self) -> Option<Instant> {
+        self.damping.next_turn()
+    }
+
+    /// End the wait of paths whose time has come. They are queued for a
+    /// re-evaluation ([`Self::take_restated`]).
+    pub fn end_waits(&mut self) {
+        let ended = self.damping.end_waits();
+        self.restate(ended);
+    }
+
+    fn restate(&mut self, paths: Vec<(IpNet, IpAddr)>) {
+        self.restated.extend(paths.into_iter().map(|(prefix, nh)| {
+            let dep = match prefix {
+                IpNet::V4(p) => NhtDep::V4(p),
+                IpNet::V6(p) => NhtDep::V6(p),
+            };
+            (nh, dep)
+        }));
+    }
+
+    /// `dep` has no path through `nh` any more.
+    fn forget_losses(&mut self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) {
+        if vrf_id == 0
+            && let Some(prefix) = unicast(dep)
+        {
+            self.damping.forget(&(prefix, nh));
         }
     }
 
@@ -370,12 +572,16 @@ impl NexthopCache {
 
     /// What best-path reads off `nh` in table `vrf_id` for the path of
     /// `dep`: [`Self::state`], unreachable when the path would resolve
-    /// `nh` through its own prefix ([`resolves_through_itself`]).
+    /// `nh` through its own prefix ([`resolves_through_itself`]), and while
+    /// it has to wait.
     pub fn state_for(&self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) -> NexthopState {
-        self.entries
+        let mut state = self
+            .entries
             .get(&(vrf_id, nh))
             .map(|e| e.state_for(!self.install_suppressed, nh, dep))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        state.reachable = state.reachable && !self.waits(vrf_id, nh, dep);
+        state
     }
 
     /// [`Self::state_for`] for a path with `attr`. A path that tracks an
@@ -396,18 +602,22 @@ impl NexthopCache {
     }
 
     /// Follow `no-fib-install`. Returns, per next hop, the deps whose
-    /// state the change moves: they need a re-evaluation.
+    /// state the change moves: they need a re-evaluation. Those that waited
+    /// are queued for one: with nothing installed there is no loop.
     pub fn set_install_suppressed(&mut self, on: bool) -> Vec<(u32, IpAddr, Vec<NhtDep>)> {
         if self.install_suppressed == on {
             return Vec::new();
         }
         self.install_suppressed = on;
+        let waited = self.damping.clear();
+        self.restate(waited);
         self.entries
             .iter()
             .filter(|(_, e)| e.reachable)
             .filter_map(|(&(vrf_id, nh), e)| {
-                let deps: Vec<NhtDep> = deps_holding(&e.deps, nh)
-                    .filter(|d| gated(true, nh, d, e.covering.as_ref()))
+                let deps: Vec<NhtDep> = deps_gateable(&e.deps, nh, [&e.via])
+                    .into_iter()
+                    .filter(|d| gated(true, nh, d, e.covering.as_ref(), &e.via))
                     .collect();
                 (!deps.is_empty()).then_some((vrf_id, nh, deps))
             })
@@ -475,8 +685,14 @@ impl NexthopCache {
     /// The entry goes with the next [`Self::untrack`] that leaves it
     /// without deps.
     pub fn release_dep(&mut self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) {
-        if let Some(e) = self.entries.get_mut(&(vrf_id, nh)) {
-            e.deps.remove(dep);
+        self.forget_losses(vrf_id, nh, dep);
+        if let Some(e) = self.entries.get_mut(&(vrf_id, nh))
+            && e.deps.remove(dep)
+            && e.deps.is_empty()
+            && vrf_id == 0
+        {
+            let via = e.via.clone();
+            self.release_gateways(&via);
         }
     }
 
@@ -487,14 +703,15 @@ impl NexthopCache {
     /// route still uses (a `NhtDep` can be tracked under several
     /// next-hops via multiple paths). A no-op for an untracked `nh`.
     pub fn untrack(&mut self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) -> bool {
-        if let Some(e) = self.entries.get_mut(&(vrf_id, nh)) {
-            e.deps.remove(dep);
-            if e.deps.is_empty() {
-                self.entries.remove(&(vrf_id, nh));
-                return true;
-            }
+        self.release_dep(vrf_id, nh, dep);
+        let unused = self
+            .entries
+            .get(&(vrf_id, nh))
+            .is_some_and(|e| e.deps.is_empty());
+        if unused {
+            self.entries.remove(&(vrf_id, nh));
         }
-        false
+        unused
     }
 
     /// Follow the next hop a `table-map` sets for the FIB entry of
