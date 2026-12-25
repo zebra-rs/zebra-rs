@@ -27057,6 +27057,14 @@ impl Bgp {
         self.evpn_originate_ethernet_ad_es(esi, vtep_local, single_active);
     }
 
+    /// `evpn_originate_es_routes` for every configured segment.
+    pub(super) fn evpn_originate_es_routes_all(&mut self) {
+        let vtep = self.evpn_local_source();
+        for (esi, single_active) in self.evpn_segments() {
+            self.evpn_originate_es_routes(esi, vtep, single_active);
+        }
+    }
+
     /// True while the segment carrying `esi` is held out of the election:
     /// inside its startup hold (`ethernet-segment <name> df-election
     /// startup-delay`), or with its access port down (`links_down`). Both

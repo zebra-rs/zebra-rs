@@ -4164,3 +4164,66 @@ async fn the_per_evi_ad_follows_the_encapsulation() {
     bgp.peers.get_mut_by_idx(ident).unwrap().flush_evpn();
     assert!(rx.try_recv().is_err(), "an equal route is not sent");
 }
+
+/// The Type-4 and the per-ES A-Ds we originate for `ESI`: RD and next hop.
+fn es_and_per_es(bgp: &Bgp) -> [Vec<(RouteDistinguisher, IpAddr)>; 2] {
+    let mut out = [vec![], vec![]];
+    for (rd, table) in &bgp.local_rib.evpn {
+        for (prefix, rib) in &table.selected {
+            let Some(BgpNexthop::Evpn(nexthop)) = rib.attr.nexthop else {
+                continue;
+            };
+            match prefix {
+                EvpnPrefix::EthernetSeg { esi, orig } if *esi == ESI => {
+                    assert_eq!(*orig, nexthop);
+                    out[0].push((*rd, nexthop))
+                }
+                EvpnPrefix::EthernetAd { esi, eth_tag } if *esi == ESI && *eth_tag == MAX_ET => {
+                    out[1].push((*rd, nexthop))
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// `show` knows this PE by its `vtep-source`, as the election does.
+#[tokio::test]
+async fn show_marks_this_pe_by_its_vtep_source() {
+    let mut bgp = bgp_with_segment();
+    let set = crate::config::ConfigOp::Set;
+    evpn_config(&mut bgp, "vtep-source", &["192.0.2.7"], set);
+    let show = |json| {
+        let args = crate::config::Args(std::collections::VecDeque::new());
+        super::super::show::show_bgp_evpn_ethernet_segment(&bgp, args, json).unwrap()
+    };
+    let shown = show(false);
+    assert!(shown.contains("[0] 192.0.2.7 (local)"), "{shown}");
+    assert!(shown.contains("192.0.2.7 (this node)"), "{shown}");
+    let shown: serde_json::Value = serde_json::from_str(&show(true)).unwrap();
+    assert_eq!(shown[0]["member_vteps"][0]["local"], true, "{shown}");
+}
+
+/// A new router-id moves a segment's Type-4 and per-ES A-D to another RD.
+/// With a `vtep-source` their originator and next hop stay.
+#[tokio::test]
+async fn a_router_id_change_keeps_the_vtep_source_of_the_es_routes() {
+    let mut bgp = bgp_with_segment();
+    let vtep = "192.0.2.7";
+    evpn_config(
+        &mut bgp,
+        "vtep-source",
+        &[vtep],
+        crate::config::ConfigOp::Set,
+    );
+    let at = |id| {
+        let route = (rd_from_router_id_vni(id, 0).unwrap(), vtep.parse().unwrap());
+        [vec![route], vec![route]]
+    };
+    assert_eq!(es_and_per_es(&bgp), at(RID));
+    let id = Ipv4Addr::new(192, 0, 2, 9);
+    bgp.set_router_id(id);
+    bgp.event_upkeep();
+    assert_eq!(es_and_per_es(&bgp), at(id));
+}

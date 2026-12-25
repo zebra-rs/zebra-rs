@@ -2789,18 +2789,14 @@ impl Bgp {
             }
         }
 
-        // RFC 7432 Type-4 ES routes are keyed by the <router-id>:0 RD and the
-        // router-id Originator; a router-id change rebinds both. Withdraw the
-        // old-keyed Type-4 for every configured ES — independent of
+        // The ES routes are keyed by an RD with the router-id in it, and the
+        // Type-4 also by the VTEP: the old router-id, unless `vtep-source` is
+        // set. Withdraw the old ones of every configured ES — independent of
         // advertise-all-vni (ES origination gates only on the router-id).
         if !old_router_id.is_unspecified() {
-            let esis: Vec<[u8; 10]> = self
-                .ethernet_segments
-                .values()
-                .filter_map(|es| es.esi)
-                .collect();
-            for esi in esis {
-                self.evpn_withdraw_es_routes(esi, std::net::IpAddr::V4(old_router_id));
+            let old_source = self.evpn_local_source();
+            for (esi, _) in self.evpn_segments() {
+                self.evpn_withdraw_es_routes(esi, old_source);
             }
             // VPWS Type-1s are keyed by the <router-id>:<evi> RD — same
             // rebind story; withdraw under the old id before it changes.
@@ -2863,14 +2859,7 @@ impl Bgp {
         // router-id (the inverse of the withdraw above; gated only on a valid
         // router-id), carrying each ES's redundancy mode.
         if !router_id.is_unspecified() {
-            let es_list: Vec<([u8; 10], bool)> = self
-                .ethernet_segments
-                .values()
-                .filter_map(|es| es.esi.map(|esi| (esi, es.redundancy_mode.single_active())))
-                .collect();
-            for (esi, single_active) in es_list {
-                self.evpn_originate_es_routes(esi, std::net::IpAddr::V4(router_id), single_active);
-            }
+            self.evpn_originate_es_routes_all();
             // The election's "me" moved with the router-id (absent a
             // `vtep-source`): re-derive the DF roles teed to cradle.
             self.evpn_es_df_sync();

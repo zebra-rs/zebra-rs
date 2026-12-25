@@ -2310,10 +2310,7 @@ fn config_evpn_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
     // §4.2.1).
     bgp.es_label_reconcile();
     // The ES routes name the encapsulation, label or not.
-    let vtep = bgp.evpn_local_source();
-    for (esi, single_active) in bgp.evpn_segments() {
-        bgp.evpn_originate_es_routes(esi, vtep, single_active);
-    }
+    bgp.evpn_originate_es_routes_all();
     bgp.etree_label_reconcile();
     // Re-originate under the new encapsulation (the config-load gate replay
     // covers cold boot, where this leaf lands before the FdbAdds arrive).
@@ -2762,14 +2759,8 @@ fn config_es_startup_delay(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Optio
 /// change to the algorithm or preference has to reach peers *and* re-run the
 /// local election — our own Type-4 is one of the election's candidates.
 fn es_df_election_changed(bgp: &mut Bgp) {
-    let vtep = bgp.evpn_local_source();
-    let segments: Vec<([u8; 10], bool)> = bgp
-        .ethernet_segments
-        .values()
-        .filter_map(|es| Some((es.esi?, es.redundancy_mode.single_active())))
-        .collect();
-    for (esi, single_active) in segments {
-        bgp.evpn_originate_es_routes(esi, vtep, single_active);
+    bgp.evpn_originate_es_routes_all();
+    for (esi, _) in bgp.evpn_segments() {
         // The candidate set did not change, but its contents did: mark the
         // services on this ESI so the drain re-elects against the new
         // preference / algorithm.

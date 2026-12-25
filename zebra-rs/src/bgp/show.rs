@@ -3419,7 +3419,7 @@ struct EsAdRoleJson {
     role: String,
 }
 
-fn show_bgp_evpn_ethernet_segment(
+pub(super) fn show_bgp_evpn_ethernet_segment(
     bgp: &Bgp,
     _args: Args,
     json: bool,
@@ -3427,7 +3427,7 @@ fn show_bgp_evpn_ethernet_segment(
     use std::fmt::Write;
 
     if json {
-        let local = std::net::IpAddr::V4(bgp.router_id);
+        let local = bgp.evpn_local_source();
         let mut list = Vec::new();
         for (name, es) in bgp.ethernet_segments.iter() {
             let mut member_vteps = Vec::new();
@@ -3517,7 +3517,7 @@ fn show_bgp_evpn_ethernet_segment(
         write_es_nhg_groups(&mut buf, bgp)?;
         return Ok(buf);
     }
-    let local = std::net::IpAddr::V4(bgp.router_id);
+    let local = bgp.evpn_local_source();
     for (name, es) in bgp.ethernet_segments.iter() {
         writeln!(buf, "Ethernet Segment: {name}")?;
         match es.esi {
