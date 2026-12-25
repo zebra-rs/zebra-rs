@@ -8,7 +8,8 @@
 use super::addpath_nht_review_tests::{Rx, add_peer, fresh_bgp, resolve, split};
 use super::*;
 use crate::bgp::peer::PeerType;
-use crate::bgp::route::route_from_peer;
+use crate::bgp::route::{EnheNextHop, route_from_peer, route_soft_out_peer};
+use crate::bgp::update_group::resend_ipv4_enhe;
 use crate::bgp::update_group::{UpdateGroup, UpdateGroupCounters, attach, build_flush_job_ipv4};
 use crate::bgp::update_group::{build_flush_job_ipv6, detach, flush_done_ipv4, flush_done_ipv6};
 use bgp_packet::*;
@@ -255,6 +256,14 @@ impl Lab {
         }
     }
 
+    /// Another version of the path of `from` to prefix `n`.
+    fn change(&mut self, from: u8, n: u8) {
+        let mut packet = self.fam.packet(from, n, Some(from));
+        packet.bgp_attr.as_mut().unwrap().origin = Some(Origin::Egp);
+        let (mut top, peers) = split(&mut self.bgp);
+        route_from_peer(self.peers[&from], packet, &mut top, peers, None);
+    }
+
     fn announce(&mut self, from: u8, n: u8) {
         self.update(from, n, Some(from));
     }
@@ -389,6 +398,168 @@ async fn a_queued_path_waits_when_the_neighbor_never_had_the_one_that_goes() {
         lab.interval_ends();
         let sent = lab.sent(9);
         assert!(matches!(sent[..], [Add(1, _)]), "{fam:?}: {sent:?}");
+    }
+}
+
+/// Two new paths are queued, and one goes before the neighbor is sent
+/// either: it had none to lose. For the unicast families neighbor 8 shares
+/// the queue.
+#[tokio::test]
+async fn a_new_path_waits_when_the_other_new_one_goes() {
+    for fam in FAMS {
+        let mut lab = Lab::new(fam, &[(8, 65001), (9, 65001)]);
+        lab.announce(2, 1);
+        lab.announce(3, 1);
+        lab.withdraw(2, 1);
+        for n in [8, 9] {
+            let sent = lab.sent(n);
+            assert!(
+                sent.iter().all(|s| matches!(s, Del(..))),
+                "{fam:?}, neighbor {n}: {sent:?}"
+            );
+        }
+        lab.interval_ends();
+        for n in [8, 9] {
+            let sent = lab.sent(n);
+            assert!(
+                matches!(sent[..], [Add(1, _)]),
+                "{fam:?}, neighbor {n}: {sent:?}"
+            );
+        }
+    }
+}
+
+/// The path that goes was queued again as another version: the neighbor has
+/// the one before.
+#[tokio::test]
+async fn a_queued_path_goes_out_when_a_new_version_of_the_only_other_one_goes() {
+    for fam in FAMS {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        lab.change(2, 1);
+        lab.announce(3, 1);
+        lab.withdraw(2, 1);
+        let sent = lab.sent(9);
+        assert!(
+            matches!(sent[..], [Add(1, _), Del(1, id)] if id == old),
+            "{fam:?}: {sent:?}"
+        );
+    }
+}
+
+/// What is queued is a new version of a path that the neighbor has: it is
+/// not without a route.
+#[tokio::test]
+async fn a_new_version_waits_when_the_neighbor_has_the_one_before() {
+    for fam in FAMS {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        let kept = lab.settled(3, 1, 9);
+        lab.change(3, 1);
+        lab.withdraw(2, 1);
+        assert_eq!(lab.sent(9), [Del(1, old)], "{fam:?}");
+        lab.interval_ends();
+        assert_eq!(lab.sent(9), [Add(1, kept)], "{fam:?}");
+    }
+}
+
+/// An outbound soft reconfiguration sends the unicast families at once, past
+/// the queue: the neighbor has the path from then on.
+#[tokio::test]
+async fn a_path_sent_by_a_soft_reconfiguration_counts_as_sent() {
+    for fam in [V4, V6] {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        lab.announce(2, 1);
+        let ident = lab.peers[&9];
+        let (mut top, peers) = split(&mut lab.bgp);
+        route_soft_out_peer(ident, &mut top, peers);
+        let sent = lab.sent(9);
+        let [Add(1, old)] = sent[..] else {
+            panic!("{fam:?}: {sent:?}");
+        };
+        lab.announce(3, 1);
+        lab.withdraw(2, 1);
+        let sent = lab.sent(9);
+        assert!(
+            matches!(sent[..], [Add(1, _), Del(1, id)] if id == old),
+            "{fam:?}: {sent:?}"
+        );
+    }
+}
+
+/// The VPN families go through the queue there. Both paths are new to the
+/// neighbor, as after a policy that denied them.
+#[tokio::test]
+async fn new_paths_of_a_soft_reconfiguration_count_as_unsent() {
+    for fam in [Vpnv4, Vpnv6, Evpn] {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        lab.settled(2, 1, 9);
+        lab.settled(3, 1, 9);
+        let ident = lab.peers[&9];
+        let (mut top, peers) = split(&mut lab.bgp);
+        let out = &mut peers.get_mut_by_idx(ident).unwrap().adj_out;
+        out.v4vpn.clear();
+        out.v6vpn.clear();
+        out.evpn.clear();
+        route_soft_out_peer(ident, &mut top, peers);
+        lab.withdraw(2, 1);
+        let sent = lab.sent(9);
+        assert!(matches!(sent[..], [Del(1, _)]), "{fam:?}: {sent:?}");
+        lab.interval_ends();
+        let sent = lab.sent(9);
+        assert!(matches!(sent[..], [Add(1, _)]), "{fam:?}: {sent:?}");
+    }
+}
+
+/// Two ways past the queue that IPv4 alone has. A path that main queues
+/// while the shards dump the table may have been sent by them, and a new
+/// extended next hop has the whole Adj-RIB-Out sent again.
+#[tokio::test]
+async fn a_path_that_a_dump_or_an_enhe_resend_sent_counts_as_sent() {
+    for dump in [true, false] {
+        let mut lab = Lab::new(V4, &[(9, 65001)]);
+        let ident = lab.peers[&9];
+        if dump {
+            lab.bgp.peers.get_mut_by_idx(ident).unwrap().dump_v4_req = Some(1);
+        }
+        lab.announce(2, 1);
+        if !dump {
+            let peer = lab.bgp.peers.get_mut_by_idx(ident).unwrap();
+            let nexthop = Ipv4MpReachNextHop::LinkLocal("fe80::99".parse().unwrap());
+            let before = std::mem::replace(&mut peer.enhe_next_hop, EnheNextHop::Ready(nexthop));
+            resend_ipv4_enhe(peer, "10.0.0.1".parse().unwrap(), false);
+            peer.enhe_next_hop = before;
+            assert!(lab.rx.get_mut(&9).unwrap().try_recv().is_ok());
+        }
+        lab.announce(3, 1);
+        lab.withdraw(2, 1);
+        let sent = lab.sent(9);
+        assert!(
+            matches!(sent[..], [Add(1, _), Del(1, _)]),
+            "dump {dump}: {sent:?}"
+        );
+    }
+}
+
+/// The path went and came back while a flush was in flight: the withdrawal
+/// was dropped, so the neighbor has the path all the time.
+#[tokio::test]
+async fn a_path_whose_withdrawal_was_dropped_counts_as_sent() {
+    for fam in [V4, V6] {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        let old = lab.settled(2, 1, 9);
+        flush_starts(&mut lab);
+        resolve(&mut lab.bgp, &fam.nexthop(2), false);
+        resolve(&mut lab.bgp, &fam.nexthop(2), true);
+        flush_done(&mut lab);
+        lab.announce(3, 1);
+        assert_eq!(lab.sent(9), [], "{fam:?}");
+        lab.withdraw(2, 1);
+        let sent = lab.sent(9);
+        assert!(
+            matches!(sent[..], [Add(1, _), Del(1, id)] if id == old),
+            "{fam:?}: {sent:?}"
+        );
     }
 }
 
@@ -563,10 +734,7 @@ async fn members_that_keep_another_path_wait_for_the_queued_one() {
 async fn a_new_version_of_the_queued_path_goes_to_all_members() {
     for fam in [V4, V6] {
         let (mut lab, new) = one_member_is_sent_the_queued_path(fam);
-        let mut packet = fam.packet(2, 1, Some(2));
-        packet.bgp_attr.as_mut().unwrap().origin = Some(Origin::Egp);
-        let (mut top, peers) = split(&mut lab.bgp);
-        route_from_peer(lab.peers[&2], packet, &mut top, peers, None);
+        lab.change(2, 1);
         lab.interval_ends();
         for n in [3, 9] {
             assert_eq!(lab.sent(n), [Add(1, new)], "{fam:?}, neighbor {n}");

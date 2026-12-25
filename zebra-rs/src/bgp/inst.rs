@@ -4886,7 +4886,7 @@ impl Bgp {
         if let Some(peer) = self.peers.get_mut_by_idx(ident) {
             self.bmp.sent_again_v4(peer, &self.update_groups);
         }
-        let Some(peer) = self.peers.get_by_idx(ident) else {
+        let Some(peer) = self.peers.get_mut_by_idx(ident) else {
             return;
         };
         let ctx = peer.sync_ctx(self.router_id, self.as_sets_withdraw);
@@ -8904,6 +8904,7 @@ impl Bgp {
                     } else if let Some(peer) = self.peers.get_mut_by_idx(ident) {
                         let add_path = peer.opt.is_add_path_send(v4.afi, v4.safi);
                         for (nlri, rib) in advertised {
+                            peer.unsent.v4.remove(&(nlri.prefix, nlri.id));
                             peer.adj_out.record_out(None, nlri.prefix, rib, add_path);
                         }
                     }
