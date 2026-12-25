@@ -12334,8 +12334,8 @@ fn vpws_remote_endpoint(rib: &BgpRib) -> Option<VpwsEndpoint> {
 /// The aliasing-group member a peer's per-EVI Ethernet A-D route names
 /// (RFC 7432 §8.4): its `End.DT2U` SID under SRv6, its EVI service label
 /// on the PE under MPLS (no Encapsulation EC, or an explicit MPLS one, and a
-/// non-zero label), else its VTEP — our own per-EVI A-D under VXLAN carries
-/// label 0, and the VNI is the bridge domain's.
+/// non-zero label), else its VTEP — under VXLAN the label is a VNI, and the
+/// bridge domain's is used.
 fn elan_es_member(rib: &BgpRib, originator: IpAddr) -> crate::rib::EsNhgMember {
     if let Some(sid) = evpn_srv6_sid(rib, bgp_packet::SRV6_BEHAVIOR_END_DT2U) {
         return crate::rib::EsNhgMember::Srv6(sid);
@@ -25446,8 +25446,8 @@ impl Bgp {
     /// Originate the per-EVI Ethernet Auto-Discovery route (Type-1, RFC
     /// 7432 §8.4) for `esi` in `vni`: RD = `<router-id>:<vni>`, Ethernet
     /// Tag 0 (one bridge domain per VNI, matching Type-2), the EVI RT, and
-    /// this PE's service binding for the EVI — the End.DT2U SID under
-    /// SRv6, the EVI service label under MPLS.
+    /// this PE's service binding for the EVI — the VNI under VXLAN, the
+    /// End.DT2U SID under SRv6, the EVI service label under MPLS.
     ///
     /// **This is what makes aliasing possible.** A remote PE that has a
     /// Type-2 for a MAC on this segment from *another* PE learns from this
@@ -25486,12 +25486,13 @@ impl Bgp {
             attach_evpn_srv6(&mut attr, ps);
             srv6_label = Some(label.unwrap_or(EVPN_SRV6_IMPLICIT_NULL));
         }
-        let evi_label = self
-            .evpn_encap
-            .is_mpls()
-            .then(|| self.evpn_evis.get(&vni).and_then(|cfg| cfg.label))
-            .flatten()
-            .or(srv6_label);
+        // Without a SID the route names VXLAN, and the field is the VNI
+        // (RFC 8365 §5.1.3), as in the Type-2.
+        let evi_label = if self.evpn_encap.is_mpls() {
+            self.evpn_evis.get(&vni).and_then(|cfg| cfg.label)
+        } else {
+            srv6_label.or(Some(vni))
+        };
         let mut rib = BgpRib::new(
             ORIGINATED_PEER,
             Ipv4Addr::UNSPECIFIED,
@@ -25508,6 +25509,15 @@ impl Bgp {
             false,
         );
         rib.esi = Some(esi);
+        // One EVI's label re-originates them all: an equal route is not sent
+        // again.
+        let table = self.local_rib.evpn.get(&rd);
+        if table
+            .and_then(|table| table.selected.get(&prefix))
+            .is_some_and(|row| row.typ == rib.typ && row.attr == rib.attr && row.label == rib.label)
+        {
+            return;
+        }
         self.evpn_originate_synch(rd, prefix, rib);
     }
 
@@ -25595,24 +25605,8 @@ impl Bgp {
             .map(|a| (a.primary, a.backup))
     }
 
-    /// Re-originate the per-EVI A-Ds whose advertised role has changed —
-    /// including the transitions into and out of signalling it at all.
-    ///
-    /// The role moves when the segment's membership, the negotiated
-    /// algorithm, a preference, an AC-DF narrowing or the startup hold
-    /// moves it — every one of which already funnels through
-    /// `evpn_es_df_sync` — and the bits appear or vanish when
-    /// `role-signaling` or `redundancy-mode` is edited. This is the whole
-    /// point of the signal: the route stays where it is and only its
-    /// attributes change, so a remote PE re-points its forwarding without a
-    /// withdraw, an announce and a re-selection.
-    ///
-    /// Comparing what we *want* against what the Loc-RIB already carries
-    /// means a drain that changes nothing advertises nothing — this runs on
-    /// every ES event, and re-advertising an identical route on each of them
-    /// is how an update loop starts.
-    /// Re-originate every per-EVI A-D this PE originates, so a change of
-    /// `segment-routing srv6 transposition` reaches its SID and label.
+    /// Re-originate every per-EVI A-D this PE originates, so a change of the
+    /// encapsulation, or of the label or SID it carries, reaches it.
     pub(super) fn evpn_reoriginate_ad_evi_all(&mut self) {
         let mut again: Vec<([u8; 10], u32)> = Vec::new();
         for es in self.ethernet_segments.values() {
@@ -25633,6 +25627,22 @@ impl Bgp {
         }
     }
 
+    /// Re-originate the per-EVI A-Ds whose advertised role has changed —
+    /// including the transitions into and out of signalling it at all.
+    ///
+    /// The role moves when the segment's membership, the negotiated
+    /// algorithm, a preference, an AC-DF narrowing or the startup hold
+    /// moves it — every one of which already funnels through
+    /// `evpn_es_df_sync` — and the bits appear or vanish when
+    /// `role-signaling` or `redundancy-mode` is edited. This is the whole
+    /// point of the signal: the route stays where it is and only its
+    /// attributes change, so a remote PE re-points its forwarding without a
+    /// withdraw, an announce and a re-selection.
+    ///
+    /// Comparing what we *want* against what the Loc-RIB already carries
+    /// means a drain that changes nothing advertises nothing — this runs on
+    /// every ES event, and re-advertising an identical route on each of them
+    /// is how an update loop starts.
     pub fn evpn_reconcile_ad_evi_roles(&mut self) {
         let mut restate: Vec<([u8; 10], u32)> = Vec::new();
         for es in self.ethernet_segments.values() {

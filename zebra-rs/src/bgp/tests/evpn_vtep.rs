@@ -4097,3 +4097,70 @@ async fn the_es_routes_name_the_vxlan_encapsulation() {
     set(&mut bgp, "srv6");
     assert_eq!(on_wire(&mut bgp), BTreeMap::new(), "the port is down");
 }
+
+/// The per-EVI A-D follows a change of encapsulation too, with its label or
+/// SID, also when the label or the SID's locator comes after the change.
+#[tokio::test]
+async fn the_per_evi_ad_follows_the_encapsulation() {
+    let mut bgp = bgp_with_segment();
+    let config = |bgp: &mut Bgp, leaf: &str, args: &[&str]| {
+        evpn_config(bgp, leaf, args, crate::config::ConfigOp::Set);
+    };
+    config(&mut bgp, "evi/bridge", &["500", "br5"]);
+    // Whether it names VXLAN and has an SRv6 SID, and the label it is sent with.
+    let route = |bgp: &Bgp| {
+        let rd = rd_from_router_id_vni(RID, 500).unwrap();
+        let prefix = EvpnPrefix::EthernetAd {
+            esi: ESI,
+            eth_tag: 0,
+        };
+        let rib = &bgp.local_rib.evpn[&rd].selected[&prefix];
+        let EvpnRoute::EthernetAd(EvpnEthernetAd { label, .. }) =
+            evpn_route_from_row(&rd, &prefix, rib, 0)
+        else {
+            unreachable!()
+        };
+        (
+            attr_has_encap_ec(&rib.attr),
+            evpn_has_srv6_l2_sid(&rib.attr),
+            label,
+        )
+    };
+    assert_eq!(route(&bgp), (true, false, 500));
+
+    // The label range is full, and then has room.
+    let space = crate::rib::label_space::SharedLabelSpace::default();
+    space.lock().set_dynamic(2000, 2127);
+    space.lock().alloc("isis", 128).expect("the whole range");
+    bgp.service_labels =
+        crate::bgp::label_chunks::LabelChunks::new(space.clone(), "bgp", bgp.ctx.rib.proto_id());
+    config(&mut bgp, "encapsulation", &["mpls"]);
+    assert_eq!(route(&bgp), (false, false, 0));
+    space.lock().release("isis", 2000, 128);
+    bgp.process_rib_msg(RibRx::LocalLabelsFreed);
+    let label = bgp.evpn_evis[&500].label.expect("a service label");
+    assert_eq!(route(&bgp), (false, false, label));
+
+    config(&mut bgp, "encapsulation", &["vxlan"]);
+    assert_eq!(route(&bgp), (true, false, 500));
+
+    config(&mut bgp, "encapsulation", &["srv6"]);
+    assert_eq!(route(&bgp), (true, false, 500), "no locator yet");
+    bgp.srv6_locator_name = Some("LOC1".to_string());
+    bgp.process_sr_rx(crate::rib::RibSrRx::Locator {
+        name: "LOC1".to_string(),
+        locator: Some(crate::rib::Locator {
+            prefix: Some("fd00:1::/48".parse().unwrap()),
+            behavior: Some(crate::rib::LocatorBehavior::Usid),
+            ..Default::default()
+        }),
+    });
+    let (vxlan, sid, label) = route(&bgp);
+    assert_eq!((vxlan, sid), (false, true));
+    assert_ne!(label, 500, "the SID's, not the VNI");
+
+    let (ident, mut rx) = peer(&mut bgp, "10.0.0.11", true);
+    bgp.evpn_reoriginate_l2();
+    bgp.peers.get_mut_by_idx(ident).unwrap().flush_evpn();
+    assert!(rx.try_recv().is_err(), "an equal route is not sent");
+}

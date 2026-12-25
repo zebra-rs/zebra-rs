@@ -115,7 +115,8 @@ Route key = **ESI + Ethernet Tag**. Two uses (distinguished by the tag):
   an RD each (`<router-id>:i`) past 256 RTs. An RT stays on its route while
   others come and go. Under VXLAN also the Encapsulation EC (RFC 8365
   §5.1.3). Fast convergence + split-horizon. *Required.*
-- **Per-EVI A-D** (§8.4): Ethernet Tag = the EVI's tag. **Aliasing** /
+- **Per-EVI A-D** (§8.4): Ethernet Tag = the EVI's tag; the label is the VNI
+  under VXLAN and the EVI's service label under MPLS. **Aliasing** /
   backup — a remote PE load-balances a MAC to *every* PE that advertised
   both a per-ES A-D (all-active) **and** a per-EVI A-D for that EVI. *Optional.*
 

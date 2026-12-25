@@ -2148,7 +2148,7 @@ impl Bgp {
     /// the usable *prefix* changes (resolved / withdrawn / moved),
     /// re-seeds the SID pool and re-allocates every `encapsulation
     /// srv6` VRF's End.DT46 service SID so it tracks the new locator.
-    fn process_sr_rx(&mut self, msg: crate::rib::RibSrRx) {
+    pub(super) fn process_sr_rx(&mut self, msg: crate::rib::RibSrRx) {
         match msg {
             crate::rib::RibSrRx::Locator { name, locator } => {
                 // Ignore stale updates for a locator we no longer watch.
@@ -2184,19 +2184,13 @@ impl Bgp {
                 // Re-stamp originated IPv6 routes now the SID exists (the
                 // route delivery may have raced ahead of locator resolution).
                 self.reoriginate_srv6_ipv6();
-                // EVPN: Type-2s / IMETs originated before the locator
-                // resolved went out without their DT2U/DT2M SIDs (or carry
-                // stale ones after a prefix move) — re-originate them so
-                // the SIDs are (re)attached. The per-VNI allocators
+                // EVPN: per-EVI A-Ds / Type-2s / IMETs originated before the
+                // locator resolved went out without their DT2U/DT2M SIDs (or
+                // carry stale ones after a prefix move) — re-originate them
+                // so the SIDs are (re)attached. The per-VNI allocators
                 // re-allocate lazily inside the origination path
                 // (`reconcile_srv6_vrfs` above just cleared them).
-                if self.advertise_all_vni {
-                    let entries: Vec<FdbEntry> = self.local_fdb.values().cloned().collect();
-                    for entry in entries {
-                        self.evpn_originate_macip(&entry);
-                    }
-                }
-                super::config::reoriginate_all_imet(self);
+                self.evpn_reoriginate_l2();
                 // VPWS Type-1s carry a per-service End.DX2 SID from the
                 // same pool — re-originate so each re-allocates under the
                 // new prefix (the reconcile above cleared them).
@@ -2575,7 +2569,6 @@ impl Bgp {
         }
         // The EVPN L2 routes carry their SIDs the same way (RFC 9252 §6).
         self.evpn_reoriginate_l2();
-        self.evpn_reoriginate_ad_evi_all();
         let vpws: Vec<String> = self.local_rib.evpn_vpws.services.keys().cloned().collect();
         for name in vpws {
             self.evpn_originate_vpws(&name);
@@ -6448,11 +6441,12 @@ impl Bgp {
         }
     }
 
-    /// Re-originate every locally-originated EVPN L2 route (Type-2 from the
-    /// local FDB, Type-3 per service) so they pick up the current
-    /// encapsulation's service identifier. No-op while `advertise-all-vni`
-    /// is off — nothing was originated to refresh.
+    /// Re-originate every locally-originated EVPN L2 route (the per-EVI A-Ds,
+    /// Type-2 from the local FDB, Type-3 per service) so they pick up the
+    /// current encapsulation and its service identifier. While
+    /// `advertise-all-vni` is off there are only per-EVI A-Ds to refresh.
     pub(super) fn evpn_reoriginate_l2(&mut self) {
+        self.evpn_reoriginate_ad_evi_all();
         if !self.advertise_all_vni {
             return;
         }

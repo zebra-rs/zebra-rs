@@ -2282,9 +2282,10 @@ fn config_evpn_vtep_source(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Optio
 /// Type-3 IMETs an End.DT2M SID (SRv6 L2 Service TLVs), both carved from
 /// the BGP SRv6 locator; received MACs install against the peer's SIDs.
 /// With `mpls` (RFC 7432) they carry a per-EVI MPLS service label instead.
-/// Toggling re-originates the local FDB, the IMETs and the Ethernet
-/// Segments' Type-4 and per-ES A-D routes, so the SIDs, the labels and the
-/// Encapsulation EC are attached/dropped in place.
+/// Toggling re-originates the local FDB, the IMETs, the VPWS Type-1s and the
+/// Ethernet Segments' Type-4 and Ethernet A-D routes, per ES and per EVI, so
+/// the SIDs, the labels and the Encapsulation EC are attached/dropped in
+/// place.
 fn config_evpn_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     let afi_safi: AfiSafi = args.afi_safi()?;
     if afi_safi.afi != Afi::L2vpn || afi_safi.safi != Safi::Evpn {
@@ -2314,16 +2315,9 @@ fn config_evpn_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
         bgp.evpn_originate_es_routes(esi, vtep, single_active);
     }
     bgp.etree_label_reconcile();
-    // Re-originate under the new encapsulation (no-op when
-    // advertise-all-vni is off; the config-load gate replay covers
-    // cold boot, where this leaf lands before the FdbAdds arrive).
-    if bgp.advertise_all_vni {
-        let entries: Vec<FdbEntry> = bgp.local_fdb.values().cloned().collect();
-        for entry in entries {
-            bgp.evpn_originate_macip(&entry);
-        }
-    }
-    reoriginate_all_imet(bgp);
+    // Re-originate under the new encapsulation (the config-load gate replay
+    // covers cold boot, where this leaf lands before the FdbAdds arrive).
+    bgp.evpn_reoriginate_l2();
     // VPWS Type-1s carry the encapsulation too (End.DX2 SID vs VNI+EC) —
     // unbind under the old flavor and re-originate under the new one.
     bgp.vpws_reencap();
