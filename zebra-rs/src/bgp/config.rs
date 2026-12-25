@@ -2282,8 +2282,9 @@ fn config_evpn_vtep_source(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Optio
 /// Type-3 IMETs an End.DT2M SID (SRv6 L2 Service TLVs), both carved from
 /// the BGP SRv6 locator; received MACs install against the peer's SIDs.
 /// With `mpls` (RFC 7432) they carry a per-EVI MPLS service label instead.
-/// Toggling re-originates the local FDB and IMETs so the SIDs / labels are
-/// attached/dropped in place.
+/// Toggling re-originates the local FDB, the IMETs and the Ethernet
+/// Segments' Type-4 and per-ES A-D routes, so the SIDs, the labels and the
+/// Encapsulation EC are attached/dropped in place.
 fn config_evpn_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     let afi_safi: AfiSafi = args.afi_safi()?;
     if afi_safi.afi != Afi::L2vpn || afi_safi.safi != Safi::Evpn {
@@ -2307,6 +2308,11 @@ fn config_evpn_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
     // handed back on the way out, and the E-Tree leaf label (RFC 8317
     // §4.2.1).
     bgp.es_label_reconcile();
+    // The ES routes name the encapsulation, label or not.
+    let vtep = bgp.evpn_local_source();
+    for (esi, single_active) in bgp.evpn_segments() {
+        bgp.evpn_originate_es_routes(esi, vtep, single_active);
+    }
     bgp.etree_label_reconcile();
     // Re-originate under the new encapsulation (no-op when
     // advertise-all-vni is off; the config-load gate replay covers

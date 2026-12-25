@@ -4036,3 +4036,64 @@ async fn per_es_ad_carries_the_route_target_of_a_vpws_service() {
     bgp.event_upkeep();
     assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![100])]));
 }
+
+/// RFC 8365 §5.1.3: under VXLAN the Type-4 and the per-ES A-D name the
+/// encapsulation, as the other routes do; under MPLS and SRv6 they do not. A
+/// change of encapsulation reaches a peer, but does not bring back the routes
+/// of a segment whose port is down.
+#[tokio::test]
+async fn the_es_routes_name_the_vxlan_encapsulation() {
+    let mut bgp = bgp_with_segment();
+    let (ident, mut rx) = peer(&mut bgp, "10.0.0.11", true);
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    // Whether each ES route sent names VXLAN: the per-ES A-D, the Type-4.
+    let mut on_wire = |bgp: &mut Bgp| {
+        bgp.event_upkeep();
+        bgp.peers.get_mut_by_idx(ident).unwrap().flush_evpn();
+        let mut out = BTreeMap::new();
+        while let Ok(bytes) = rx.try_recv() {
+            let (_, packet) =
+                bgp_packet::BgpPacket::parse_packet(&bytes, true, Some(Default::default()))
+                    .expect("a well-formed UPDATE");
+            let bgp_packet::BgpPacket::Update(update) = packet else {
+                continue;
+            };
+            let Some(MpReachAttr::Evpn { updates, .. }) = &update.mp_update else {
+                continue;
+            };
+            let attr = update.bgp_attr.as_ref().unwrap();
+            let named = attr.ecom.as_ref().unwrap().0.contains(&evpn_encap_vxlan());
+            assert_eq!(attr_has_encap_ec(attr), named, "no other encapsulation");
+            for route in updates {
+                match route {
+                    EvpnRoute::EthernetAd(ad) if ad.ether_tag == MAX_ET => {
+                        out.insert("A-D", named);
+                    }
+                    EvpnRoute::EthernetSeg(_) => {
+                        out.insert("ES", named);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    };
+    let both = |named| BTreeMap::from([("A-D", named), ("ES", named)]);
+    let set = |bgp: &mut Bgp, encap: &str| {
+        evpn_config(bgp, "encapsulation", &[encap], crate::config::ConfigOp::Set);
+    };
+    assert_eq!(on_wire(&mut bgp), both(true));
+    for (encap, named) in [
+        ("srv6", false),
+        ("vxlan", true),
+        ("mpls", false),
+        ("vxlan", true),
+    ] {
+        set(&mut bgp, encap);
+        assert_eq!(on_wire(&mut bgp), both(named), "{encap}");
+    }
+
+    bgp.process_rib_msg(RibRx::LinkDown(7));
+    set(&mut bgp, "srv6");
+    assert_eq!(on_wire(&mut bgp), BTreeMap::new(), "the port is down");
+}

@@ -24593,7 +24593,8 @@ impl Bgp {
     /// Originate a Type-4 Ethernet Segment route (RFC 7432 §7.4) for a
     /// locally-configured ES, so the PEs on the same segment discover one
     /// another. Carries the auto-derived **ES-Import RT** (scopes distribution
-    /// to that ES) and a default-algorithm **DF Election EC** (RFC 8584).
+    /// to that ES), a default-algorithm **DF Election EC** (RFC 8584) and,
+    /// under VXLAN, the **Encapsulation EC** (RFC 8365 §5.1.3).
     /// Gated on a set router-id (the originating VTEP); RD is `<router-id>:0`,
     /// the Originator is `vtep_local`. DF election itself is a later phase.
     pub fn evpn_originate_ethernet_seg(&mut self, esi: [u8; 10], vtep_local: IpAddr) {
@@ -24623,6 +24624,9 @@ impl Bgp {
                 pref: 0,
             });
         let mut ecom = ExtCommunity::from([ExtCommunityValue::es_import_rt(&esi), df.into()]);
+        if self.evpn_encap.is_vxlan() {
+            ecom.0.insert(evpn_encap_vxlan());
+        }
         // RFC 9722 §2.1: while this PE is waiting on an instant it announced
         // itself, that instant rides the Type-4 so the segment's other PEs
         // carve with it. A carve we are only *honouring* (a peer announced it)
@@ -25225,7 +25229,8 @@ impl Bgp {
     /// §8.2.1) for a configured ES: Ethernet Tag = `MAX-ET`, NLRI label 0, with
     /// the **ESI Label EC** carrying the redundancy mode (and, for VXLAN, a
     /// zero label — local-bias does the split-horizon, RFC 8365 §8.3.1), the
-    /// ES-Import RT, and the RT of every EVI on the segment (§8.2.1.1).
+    /// ES-Import RT, the RT of every EVI on the segment (§8.2.1.1) and, under
+    /// VXLAN, the Encapsulation EC (RFC 8365 §5.1.3).
     /// Required for fast convergence and split-horizon.
     ///
     /// The RTs are split over as many routes as it takes, [`PER_ES_AD_RTS`]
@@ -25291,6 +25296,11 @@ impl Bgp {
             // where the outer source does the split horizon (RFC 8365 §8.3.1).
             ExtCommunityValue::esi_label(single_active, self.es_esi_label(&esi)),
         ]);
+        // RFC 8365 §5.1.3: without it a receiver assumes MPLS, or what it is
+        // configured with.
+        if self.evpn_encap.is_vxlan() {
+            ecom.0.insert(evpn_encap_vxlan());
+        }
         ecom.0.extend(rts.iter().cloned());
         attr.ecom = Some(ecom);
         attr.nexthop = Some(BgpNexthop::Evpn(vtep_local));

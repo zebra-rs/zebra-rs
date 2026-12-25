@@ -113,7 +113,8 @@ Route key = **ESI + Ethernet Tag**. Two uses (distinguished by the tag):
   0, carries the **ESI Label EC** (single-active flag + ESI label) and the
   RT of every EVI on the segment (§8.2.1.1), split over several routes with
   an RD each (`<router-id>:i`) past 256 RTs. An RT stays on its route while
-  others come and go. Fast convergence + split-horizon. *Required.*
+  others come and go. Under VXLAN also the Encapsulation EC (RFC 8365
+  §5.1.3). Fast convergence + split-horizon. *Required.*
 - **Per-EVI A-D** (§8.4): Ethernet Tag = the EVI's tag. **Aliasing** /
   backup — a remote PE load-balances a MAC to *every* PE that advertised
   both a per-ES A-D (all-active) **and** a per-EVI A-D for that EVI. *Optional.*
@@ -127,8 +128,9 @@ Route key = **ESI + Ethernet Tag**. Two uses (distinguished by the tag):
 | IP Address Length | 1 | bits: 32 / 128 |
 | Originating Router's IP | 4 / 16 | route key |
 
-Carries the **ES-Import RT** (scopes distribution to PEs on the ES) and the
-**DF Election EC**. Drives ES discovery + DF election (§8.5).
+Carries the **ES-Import RT** (scopes distribution to PEs on the ES), the
+**DF Election EC** and, under VXLAN, the Encapsulation EC (RFC 8365 §5.1.3).
+Drives ES discovery + DF election (§8.5).
 
 ### ESI (§5) — 10 octets: `[Type(1)][Value(9)]`
 
