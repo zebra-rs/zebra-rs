@@ -297,6 +297,15 @@ pub const SRV6_TRANSPOSITION_LABEL_BITS: u8 = 20;
 /// route may transpose (RFC 9252 §6).
 pub const SRV6_TRANSPOSITION_EVPN_BITS: u8 = 24;
 
+/// The bits of the label field a route has for the SIDs of each SRv6
+/// Service TLV, 0 where it has none (RFC 9252 §5, §6). A label field is of
+/// one service: a SID of the other cannot be transposed into it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Srv6LabelBits {
+    pub l2: u8,
+    pub l3: u8,
+}
+
 /// The bits of a `len`-bit run at bit `off` of a 128-bit value, `None`
 /// when the run is empty or does not fit.
 fn sid_run_mask(off: u8, len: u8) -> Option<(u32, u128)> {
@@ -375,10 +384,23 @@ impl PrefixSid {
     /// a non-transposing sender would have used. A SID whose bits cannot
     /// be put back, or that is ignored, is left as it came.
     pub fn untransposed(&self, field: u32, field_bits: u8) -> PrefixSid {
+        self.untransposed_by_service(field, field, field_bits)
+    }
+
+    /// [`Self::untransposed`] for a route with a label field for each
+    /// service: an EVPN Type-2, whose Label1 is of the L2 Service SID and
+    /// Label2 of the L3 one (RFC 9252 §6.2).
+    pub fn untransposed_by_service(
+        &self,
+        l2_field: u32,
+        l3_field: u32,
+        field_bits: u8,
+    ) -> PrefixSid {
         let mut out = self.clone();
         for tlv in out.tlvs.iter_mut() {
-            let svc = match tlv {
-                PrefixSidTlv::Srv6L3Service(svc) | PrefixSidTlv::Srv6L2Service(svc) => svc,
+            let (svc, field) = match tlv {
+                PrefixSidTlv::Srv6L2Service(svc) => (svc, l2_field),
+                PrefixSidTlv::Srv6L3Service(svc) => (svc, l3_field),
                 _ => continue,
             };
             for info in svc.sids.iter_mut() {
@@ -401,26 +423,37 @@ impl PrefixSid {
     /// Whether the attribute has SRv6 Service SIDs and not one of them is
     /// valid ([`Srv6SidInfo::is_valid`]): the path is then not eligible for
     /// best path (RFC 9252 §7).
-    pub fn has_no_valid_srv6_sid(&self, field_bits: u8) -> bool {
-        let mut sids = self
-            .srv6_service_tlvs()
-            .flat_map(|svc| svc.sids.iter())
-            .peekable();
-        sids.peek().is_some() && !sids.any(|info| info.is_valid(field_bits))
+    pub fn has_no_valid_srv6_sid(&self, bits: Srv6LabelBits) -> bool {
+        let mut valid = self.srv6_sid_validity(bits).peekable();
+        valid.peek().is_some() && !valid.any(|valid| valid)
     }
 
     /// Whether an SRv6 Service SID here is not valid.
-    pub fn has_invalid_srv6_sid(&self, field_bits: u8) -> bool {
-        self.srv6_service_tlvs()
-            .flat_map(|svc| svc.sids.iter())
-            .any(|info| !info.is_valid(field_bits))
+    pub fn has_invalid_srv6_sid(&self, bits: Srv6LabelBits) -> bool {
+        self.srv6_sid_validity(bits).any(|valid| !valid)
+    }
+
+    fn srv6_sid_validity(&self, bits: Srv6LabelBits) -> impl Iterator<Item = bool> + '_ {
+        self.tlvs
+            .iter()
+            .filter_map(move |t| match t {
+                PrefixSidTlv::Srv6L2Service(svc) => Some((svc, bits.l2)),
+                PrefixSidTlv::Srv6L3Service(svc) => Some((svc, bits.l3)),
+                _ => None,
+            })
+            .flat_map(|(svc, bits)| svc.sids.iter().map(move |info| info.is_valid(bits)))
     }
 
     /// Mark the SRv6 Service SIDs that are not valid as ignored.
-    pub fn ignore_invalid_srv6_sids(&mut self, field_bits: u8) {
-        for svc in self.srv6_service_tlvs_mut() {
+    pub fn ignore_invalid_srv6_sids(&mut self, bits: Srv6LabelBits) {
+        for tlv in self.tlvs.iter_mut() {
+            let (svc, bits) = match tlv {
+                PrefixSidTlv::Srv6L2Service(svc) => (svc, bits.l2),
+                PrefixSidTlv::Srv6L3Service(svc) => (svc, bits.l3),
+                _ => continue,
+            };
             for info in svc.sids.iter_mut() {
-                info.ignored = !info.is_valid(field_bits);
+                info.ignored = !info.is_valid(bits);
             }
         }
     }
@@ -428,16 +461,11 @@ impl PrefixSid {
     /// Take the ignored SRv6 Service SIDs out, for a copy of the attribute
     /// that is not passed on the way it came.
     pub fn drop_ignored_srv6_sids(&mut self) {
-        for svc in self.srv6_service_tlvs_mut() {
-            svc.sids.retain(|info| !info.ignored);
+        for tlv in self.tlvs.iter_mut() {
+            if let PrefixSidTlv::Srv6L3Service(svc) | PrefixSidTlv::Srv6L2Service(svc) = tlv {
+                svc.sids.retain(|info| !info.ignored);
+            }
         }
-    }
-
-    fn srv6_service_tlvs_mut(&mut self) -> impl Iterator<Item = &mut Srv6ServiceTlv> {
-        self.tlvs.iter_mut().filter_map(|t| match t {
-            PrefixSidTlv::Srv6L3Service(svc) | PrefixSidTlv::Srv6L2Service(svc) => Some(svc),
-            _ => None,
-        })
     }
 
     fn srv6_service_tlvs(&self) -> impl Iterator<Item = &Srv6ServiceTlv> {
@@ -1211,10 +1239,12 @@ mod tests {
                 ..Default::default()
             })],
         };
-        assert!(came.has_invalid_srv6_sid(0) && !came.has_no_valid_srv6_sid(0));
-        assert!(!came.has_invalid_srv6_sid(SRV6_TRANSPOSITION_LABEL_BITS));
+        // The label field of the other service does not count.
+        let none = Srv6LabelBits { l2: 20, l3: 0 };
+        assert!(came.has_invalid_srv6_sid(none) && !came.has_no_valid_srv6_sid(none));
+        assert!(!came.has_invalid_srv6_sid(Srv6LabelBits { l2: 0, l3: 20 }));
         let mut used = came.clone();
-        used.ignore_invalid_srv6_sids(0);
+        used.ignore_invalid_srv6_sids(none);
         assert_ne!(used, came);
         // Not read as a transposed one, nor put back together.
         assert!(!used.has_transposed_sid());

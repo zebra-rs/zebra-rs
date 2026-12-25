@@ -134,7 +134,8 @@ calls for comes first. A route with SRv6 SIDs and no valid one is treated as
 withdrawn ([SID transposition](ch-02-05-bgp-l3vpn-srv6.md#sid-transposition)).
 That includes a transposed SID on a route without a label field for it: a
 Type-3 whose tunnel is not ingress replication, or a per-ES Type-1 without the
-ESI Label (or E-Tree) extended community.
+ESI Label (or E-Tree) extended community. On a Type-2, Label1 is for the L2
+SID and Label2 for the L3 SID: without Label2 a transposed L3 SID is not valid.
 
 `show bgp evpn` prints a transposed SID whole, marked `transposed`, and the
 PMSI field as `label`:

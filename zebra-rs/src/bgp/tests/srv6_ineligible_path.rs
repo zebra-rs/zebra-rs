@@ -174,8 +174,12 @@ fn evpn(updates: Vec<EvpnRoute>) -> MpReachAttr {
 }
 
 fn mac(label: u32) -> EvpnRoute {
+    mac_labels(label, None)
+}
+
+fn mac_labels(label: u32, label2: Option<u32>) -> EvpnRoute {
     EvpnRoute::Mac(bgp_packet::EvpnMac {
-        label2: None,
+        label2,
         ip: None,
         id: 0,
         rd: RD.parse().unwrap(),
@@ -560,6 +564,82 @@ async fn a_route_without_a_valid_l2_sid_does_not_become_an_mpls_one() {
     assert_eq!(evpn_srv6_sid(&rib, SRV6_BEHAVIOR_END_DT2U), None);
     assert_eq!(evpn_mpls_label(&rib), None);
     assert!(!evpn_label_names_service(&rib.attr, 0xe00000));
+}
+
+/// Label1 of a Type-2 is of its L2 SID and Label2 of its L3 SID (RFC 9252
+/// §6.2). Without Label2 a transposed L3 SID is not valid, whatever Label1
+/// has. With it, each SID is put together from its own label.
+#[tokio::test]
+async fn an_l3_sid_of_a_type2_is_transposed_into_label2() {
+    const L3: &str = "fccc:ccc1:c1::";
+    let function = Some(st(0, 16, 48));
+    let mixed = |l2_st| {
+        let mut ps = l2(vec![info(BAD, SRV6_BEHAVIOR_END_DT2U, l2_st)]);
+        ps.tlvs
+            .extend(l3(vec![info(L3, SRV6_BEHAVIOR_END_DT46, function)]).tlvs);
+        ps
+    };
+    let usable = |rib: &BgpRib| {
+        let ps = evpn_srv6_prefix_sid(rib).unwrap().into_owned();
+        let l3 = with_sids(ps).srv6_l3_sids().next();
+        (
+            evpn_srv6_sid(rib, SRV6_BEHAVIOR_END_DT2U).map(|s| s.to_string()),
+            l3.map(|(s, _)| s.to_string()),
+        )
+    };
+    let whole = |s: &str| Some(s.to_string());
+    let (e000, e001) = (0xe00000, 0xe00100);
+    let one = |label2, ps| received(evpn(vec![mac_labels(e000, label2)]), with_sids(ps));
+
+    // Neither SID is valid: no path. The L3 one is, with Label2.
+    let (mut bgp, _rib) = bgp_with_rib();
+    let (id, _rx) = peer(&mut bgp, PE, false);
+    negotiate(&mut bgp, id);
+    receive(&mut bgp, id, evpn_mac(), l2(vec![info(BAD, OPAQUE, None)]));
+    let mp = || evpn(vec![mac(e000)]);
+    receive(&mut bgp, id, mp(), mixed(oversized()));
+    assert_eq!(rows(&bgp), 0);
+    let rib = one(Some(e001), mixed(oversized()));
+    assert_eq!(usable(&rib), (None, whole("fccc:ccc1:c1:e001::")));
+
+    // A valid L2 SID keeps the path, and not the L3 SID.
+    let rib = one(None, mixed(function));
+    assert_eq!(usable(&rib), (whole("fccc:ccc1:b1:e000::"), None));
+    assert_eq!(target(&rib), Some(PE.parse().unwrap()));
+    let rib = one(Some(e001), mixed(function));
+    assert_eq!(
+        usable(&rib),
+        (whole("fccc:ccc1:b1:e000::"), whole("fccc:ccc1:c1:e001::"))
+    );
+}
+
+/// The label of a VPN route or of a Type-5 is of its L3 SID, that of a
+/// Type-1 of its L2 SID. A SID of the other service has no field.
+#[tokio::test]
+async fn a_label_field_is_of_one_service() {
+    let prefix = || {
+        evpn(vec![EvpnRoute::Prefix(bgp_packet::EvpnIpPrefix {
+            id: 0,
+            rd: RD.parse().unwrap(),
+            esi: ZERO_ESI,
+            ether_tag: 0,
+            prefix: PREFIX.parse().unwrap(),
+            gw: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            label: 0xe00000,
+        })])
+    };
+    let transposed = |behavior| vec![info(BAD, behavior, Some(st(0, 16, 48)))];
+    let l2_sid = || l2(transposed(SRV6_BEHAVIOR_END_DT2U));
+    let l3_sid = || l3(transposed(SRV6_BEHAVIOR_END_DT46));
+    let ad = || evpn(vec![ethernet_ad(0, 0xe00000)]);
+    for (mp, valid, other) in [
+        (vpnv4 as fn() -> MpReachAttr, l3_sid(), l2_sid()),
+        (prefix, l3_sid(), l2_sid()),
+        (ad, l2_sid(), l3_sid()),
+    ] {
+        assert_eq!(left_after(mp, valid.clone(), valid.clone()), 1);
+        assert_eq!(left_after(mp, valid, other), 0);
+    }
 }
 
 fn dt2m(structure: Option<Srv6SidStructure>) -> PrefixSid {

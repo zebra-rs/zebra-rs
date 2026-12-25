@@ -11852,9 +11852,9 @@ fn evpn_srv6_sid(rib: &BgpRib, behavior: u16) -> Option<std::net::Ipv6Addr> {
     evpn_srv6_sid_info(rib, behavior).map(|(sid, _)| sid)
 }
 
-/// The 24-bit label field an EVPN route's SRv6 L2 Service SID is
-/// transposed into (RFC 9252 §6): Label1 of a Type-1 or a Type-2, the
-/// PMSI Tunnel label of an ingress-replication Type-3.
+/// The 24-bit label field an EVPN route's SRv6 Service SID is transposed
+/// into (RFC 9252 §6): the label of a Type-1 or a Type-5, Label1 of a
+/// Type-2, the PMSI Tunnel label of an ingress-replication Type-3.
 fn evpn_srv6_label_field(rib: &BgpRib) -> u32 {
     if let Some(label) = rib.label {
         return label.label;
@@ -11878,8 +11878,12 @@ pub(super) fn evpn_srv6_prefix_sid(
     if !ps.has_transposed_sid() {
         return Some(std::borrow::Cow::Borrowed(ps));
     }
-    Some(std::borrow::Cow::Owned(ps.untransposed(
-        evpn_srv6_label_field(rib),
+    // Label2 of a Type-2 is of its L3 SID. One without it has no transposed
+    // L3 SID to put together: that was ignored on receipt.
+    let field = evpn_srv6_label_field(rib);
+    Some(std::borrow::Cow::Owned(ps.untransposed_by_service(
+        field,
+        rib.evpn_label2.unwrap_or(field),
         bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS,
     )))
 }
@@ -16448,11 +16452,11 @@ pub fn route_from_peer(
     let mut evpn_sid_reject = Vec::new();
     if let Some((attr, ps)) = sids {
         let mut any_invalid = false;
-        let mut rejected = |bits: Option<u8>| {
+        let mut rejected = |bits: Option<Srv6LabelBits>| {
             any_invalid |= bits.is_some_and(|bits| ps.has_invalid_srv6_sid(bits));
             bits.is_some_and(|bits| ps.has_no_valid_srv6_sid(bits))
         };
-        v4_sid_reject = !packet.ipv4_update.is_empty() && rejected(Some(0));
+        v4_sid_reject = !packet.ipv4_update.is_empty() && rejected(Some(Srv6LabelBits::default()));
         match packet.mp_update.as_mut() {
             Some(MpReachAttr::Evpn { updates, .. }) => {
                 evpn_sid_reject = updates
@@ -16519,7 +16523,7 @@ pub fn route_from_peer(
         route_ipv4_update_batch(
             peer_id,
             &packet.ipv4_update,
-            &ignore_invalid_srv6_sids(bgp_attr, Some(0)),
+            &ignore_invalid_srv6_sids(bgp_attr, Some(Srv6LabelBits::default())),
             None,
             bgp,
             peers,
@@ -18009,16 +18013,16 @@ fn community_suppresses_advertisement(attr: &BgpAttr, peer_type: PeerType) -> bo
             || com.contains(&CommunityValue::NO_EXPORT_SUBCONFED.value()))
 }
 
-/// `attr` for routes whose label field has `field_bits` bits, with the SRv6
-/// SIDs that are not valid on them marked as ignored (RFC 9252 §7). This is
-/// the one place where a route's SIDs are judged: only here is it known what
+/// `attr` for routes whose label fields have `bits`, with the SRv6 SIDs
+/// that are not valid on them marked as ignored (RFC 9252 §7). This is the
+/// one place where a route's SIDs are judged: only here is it known what
 /// route they came on. `None`: the RFC does not judge the route's SIDs.
 fn ignore_invalid_srv6_sids(
     attr: &BgpAttr,
-    field_bits: Option<u8>,
+    bits: Option<Srv6LabelBits>,
 ) -> std::borrow::Cow<'_, BgpAttr> {
     use std::borrow::Cow;
-    let (Some(bits), Some(ps)) = (field_bits, attr.prefix_sid.as_ref()) else {
+    let (Some(bits), Some(ps)) = (bits, attr.prefix_sid.as_ref()) else {
         return Cow::Borrowed(attr);
     };
     if !ps.has_invalid_srv6_sid(bits) {
@@ -18031,34 +18035,45 @@ fn ignore_invalid_srv6_sids(
     Cow::Owned(judged)
 }
 
-/// [`srv6_service_label_bits`] of an EVPN route with `attr` (RFC 9252 §6):
-/// 0 for a per-ES A-D without the extended community whose label field it
-/// transposes into, and for a multicast route whose tunnel is not ingress
-/// replication. `None` for the types without an SRv6 service.
-fn evpn_srv6_label_bits(route: &EvpnRoute, attr: &BgpAttr) -> Option<u8> {
-    let has_field = match route {
+/// [`srv6_service_label_bits`] of an EVPN route with `attr` (RFC 9252 §6).
+/// `None` for the types without an SRv6 service.
+fn evpn_srv6_label_bits(route: &EvpnRoute, attr: &BgpAttr) -> Option<Srv6LabelBits> {
+    let (l2, l3) = match route {
         // The ESI Label EC (§6.1.1), or the E-Tree EC of a leaf-label route.
-        EvpnRoute::EthernetAd(e) if e.ether_tag == MAX_ET => attr.ecom.as_ref().is_some_and(|ec| {
-            ec.0.iter()
-                .any(|v| v.as_esi_label().is_some() || v.as_etree().is_some())
-        }),
-        EvpnRoute::EthernetAd(_) | EvpnRoute::Mac(_) | EvpnRoute::Prefix(_) => true,
+        EvpnRoute::EthernetAd(e) if e.ether_tag == MAX_ET => {
+            let field = attr.ecom.as_ref().is_some_and(|ec| {
+                ec.0.iter()
+                    .any(|v| v.as_esi_label().is_some() || v.as_etree().is_some())
+            });
+            (field, false)
+        }
+        EvpnRoute::EthernetAd(_) => (true, false),
+        // Label1, and Label2 when the route has one (§6.2).
+        EvpnRoute::Mac(m) => (true, m.label2.is_some()),
+        // The PMSI Tunnel label of ingress replication alone (§6.3).
         EvpnRoute::Multicast(_)
         | EvpnRoute::PerRegionImet(_)
         | EvpnRoute::SPmsi(_)
-        | EvpnRoute::LeafAd(_) => attr
-            .pmsi_tunnel
-            .as_ref()
-            .is_some_and(|p| p.is_ingress_replication()),
+        | EvpnRoute::LeafAd(_) => {
+            let pmsi = attr.pmsi_tunnel.as_ref();
+            (pmsi.is_some_and(|p| p.is_ingress_replication()), false)
+        }
+        EvpnRoute::Prefix(_) => (false, true),
         EvpnRoute::EthernetSeg(_)
         | EvpnRoute::Smet(_)
         | EvpnRoute::IgmpJoinSync(_)
         | EvpnRoute::IgmpLeaveSync(_) => return None,
     };
-    Some(if has_field {
-        bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS
-    } else {
-        0
+    let bits = |field| {
+        if field {
+            bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS
+        } else {
+            0
+        }
+    };
+    Some(Srv6LabelBits {
+        l2: bits(l2),
+        l3: bits(l3),
     })
 }
 
@@ -18067,12 +18082,13 @@ fn evpn_srv6_label_bits(route: &EvpnRoute, attr: &BgpAttr) -> Option<u8> {
 /// for a family RFC 9252 defines no SRv6 service for, MUP among them: its
 /// SIDs are not judged by that RFC's rules. And for EVPN, where it depends
 /// on the route ([`evpn_srv6_label_bits`]).
-fn srv6_service_label_bits(mp: &MpReachAttr) -> Option<u8> {
+fn srv6_service_label_bits(mp: &MpReachAttr) -> Option<Srv6LabelBits> {
     match mp {
-        MpReachAttr::Vpnv4(_) | MpReachAttr::Vpnv6(_) => {
-            Some(bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS)
-        }
-        MpReachAttr::Ipv4 { .. } | MpReachAttr::Ipv6 { .. } => Some(0),
+        MpReachAttr::Vpnv4(_) | MpReachAttr::Vpnv6(_) => Some(Srv6LabelBits {
+            l2: 0,
+            l3: bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS,
+        }),
+        MpReachAttr::Ipv4 { .. } | MpReachAttr::Ipv6 { .. } => Some(Srv6LabelBits::default()),
         MpReachAttr::Evpn { .. }
         | MpReachAttr::Labelv4 { .. }
         | MpReachAttr::Labelv6 { .. }
