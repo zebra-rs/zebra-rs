@@ -722,6 +722,38 @@ async fn a_per_es_ad_transposes_into_its_esi_label() {
     assert_eq!(count(0, None), 1);
 }
 
+/// The SID of a per-ES A-D is put together from all 24 bits of that
+/// community, not from the label of the route, and an ESI Label comes before
+/// an E-Tree one. That of a per-EVI A-D is put together from its label.
+#[tokio::test]
+async fn the_sid_of_a_per_es_ad_has_the_argument_of_its_community() {
+    let esi_label = |field: u32| {
+        let mut ec = ExtCommunityValue::esi_label(false, 0);
+        ec.val[3..6].copy_from_slice(&field.to_be_bytes()[1..]);
+        ec
+    };
+    let etree = |field| ExtCommunityValue::from(bgp_packet::EtreeEc { flags: 0, field });
+    let shown = |tag, ecom: Vec<ExtCommunityValue>| {
+        let attr = BgpAttr {
+            ecom: Some(ExtCommunity::from_iter(ecom)),
+            ..with_sids(dt2m(Some(st(24, 24, 64))))
+        };
+        let rib = received(evpn(vec![ethernet_ad(tag, 0x123456)]), attr);
+        let prefix = EvpnPrefix::EthernetAd {
+            esi: [1; 10],
+            eth_tag: tag,
+        };
+        let shown = crate::bgp::show::evpn_attr_shown(&prefix, &rib);
+        shown.srv6_l2_sid().unwrap().0.to_string()
+    };
+    let (own, community) = ("fccc:ccc1:a1:0:1234:5600::", "fccc:ccc1:a1:0:abcd:ef00::");
+    assert_eq!(shown(MAX_ET, vec![esi_label(0xabcdef)]), community);
+    assert_eq!(shown(MAX_ET, vec![etree(0xabcdef)]), community);
+    let both = vec![etree(0x111111), esi_label(0xabcdef)];
+    assert_eq!(shown(MAX_ET, both), community);
+    assert_eq!(shown(0, vec![esi_label(0xabcdef)]), own);
+}
+
 /// NLRI of the UPDATE itself, not of an MP_REACH_NLRI, are replaced and
 /// withdrawn the same way.
 #[tokio::test]

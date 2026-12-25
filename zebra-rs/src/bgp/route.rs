@@ -12168,8 +12168,9 @@ fn evpn_srv6_sid(rib: &BgpRib, behavior: u16) -> Option<std::net::Ipv6Addr> {
 }
 
 /// The 24-bit label field an EVPN route's SRv6 Service SID is transposed
-/// into (RFC 9252 §6): the label of a Type-1 or a Type-5, Label1 of a
-/// Type-2, the PMSI Tunnel label of an ingress-replication Type-3.
+/// into (RFC 9252 §6): the label of a per-EVI Type-1 or a Type-5, Label1 of
+/// a Type-2, the PMSI Tunnel label of an ingress-replication Type-3. A
+/// per-ES Type-1 has [`per_es_srv6_label_field`].
 fn evpn_srv6_label_field(rib: &BgpRib) -> u32 {
     if let Some(label) = rib.label {
         return label.label;
@@ -12182,12 +12183,48 @@ fn evpn_srv6_label_field(rib: &BgpRib) -> u32 {
         .unwrap_or(0)
 }
 
+/// The 24-bit field a per-ES Type-1 has for the transposed Argument of its
+/// SRv6 SID, which is not the label of the route: that of its ESI Label EC
+/// (RFC 9252 §6.1.1), or of the E-Tree EC of a leaf-label route.
+fn per_es_srv6_label_field(attr: &BgpAttr) -> Option<u32> {
+    let ecs = &attr.ecom.as_ref()?.0;
+    ecs.iter()
+        .find_map(|ec| ec.esi_label_field())
+        .or_else(|| ecs.iter().find_map(|ec| ec.as_etree()).map(|e| e.field))
+}
+
+/// [`evpn_srv6_prefix_sid`] of the route `prefix`, of any type: a per-ES
+/// Type-1 has its label field elsewhere, and `rib` alone does not say it is
+/// one.
+pub(super) fn evpn_route_srv6_prefix_sid<'a>(
+    prefix: &EvpnPrefix,
+    rib: &'a BgpRib,
+) -> Option<std::borrow::Cow<'a, bgp_packet::PrefixSid>> {
+    if let EvpnPrefix::EthernetAd { eth_tag, .. } = prefix
+        && *eth_tag == MAX_ET
+    {
+        let field = per_es_srv6_label_field(&rib.attr).unwrap_or(0);
+        return evpn_srv6_prefix_sid_from(rib, field);
+    }
+    evpn_srv6_prefix_sid(rib)
+}
+
 /// An EVPN route's Prefix-SID with every transposed SRv6 Service SID
 /// put back together from the route's label field (RFC 9252 §4). The
 /// route itself keeps the attribute as it arrived, so a route reflector
-/// passes it on unchanged.
+/// passes it on unchanged. Not for a per-ES Type-1
+/// ([`evpn_route_srv6_prefix_sid`]).
 pub(super) fn evpn_srv6_prefix_sid(
     rib: &BgpRib,
+) -> Option<std::borrow::Cow<'_, bgp_packet::PrefixSid>> {
+    evpn_srv6_prefix_sid_from(rib, evpn_srv6_label_field(rib))
+}
+
+/// `field` is what the L2 SID is put together from, and the L3 SID of a
+/// route without a Label2.
+fn evpn_srv6_prefix_sid_from(
+    rib: &BgpRib,
+    field: u32,
 ) -> Option<std::borrow::Cow<'_, bgp_packet::PrefixSid>> {
     let ps = rib.attr.prefix_sid.as_ref()?;
     if !ps.has_transposed_sid() {
@@ -12195,7 +12232,6 @@ pub(super) fn evpn_srv6_prefix_sid(
     }
     // Label2 of a Type-2 is of its L3 SID. One without it has no transposed
     // L3 SID to put together: that was ignored on receipt.
-    let field = evpn_srv6_label_field(rib);
     Some(std::borrow::Cow::Owned(ps.untransposed_by_service(
         field,
         rib.evpn_label2.unwrap_or(field),
@@ -18356,13 +18392,8 @@ fn ignore_invalid_srv6_sids(
 /// `None` for the types without an SRv6 service.
 fn evpn_srv6_label_bits(route: &EvpnRoute, attr: &BgpAttr) -> Option<Srv6LabelBits> {
     let (l2, l3) = match route {
-        // The ESI Label EC (§6.1.1), or the E-Tree EC of a leaf-label route.
         EvpnRoute::EthernetAd(e) if e.ether_tag == MAX_ET => {
-            let field = attr.ecom.as_ref().is_some_and(|ec| {
-                ec.0.iter()
-                    .any(|v| v.as_esi_label().is_some() || v.as_etree().is_some())
-            });
-            (field, false)
+            (per_es_srv6_label_field(attr).is_some(), false)
         }
         EvpnRoute::EthernetAd(_) => (true, false),
         // Label1, and Label2 when the route has one (§6.2).
