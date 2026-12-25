@@ -1398,15 +1398,6 @@ fn make_bgp_srv6_encap_entry_v6(
     Some(entry)
 }
 
-/// The SRv6 L3 Service SID, with its behavior, that traffic to a received
-/// plain IPv6 unicast route is encapsulated toward: a valid one that serves
-/// IPv6. The route has no label field, so a transposed SID is not valid on
-/// it (RFC 9252 §7).
-fn srv6_ipv6_unicast_sid(attr: &BgpAttr) -> Option<(Ipv6Addr, u16)> {
-    let sids: Vec<_> = attr.valid_srv6_l3_sids(0).collect();
-    bgp_packet::srv6_l3_sid_for_dest(&sids, false)
-}
-
 /// IPv6 counterpart of [`select_fib_entry_v4`].
 fn select_fib_entry_v6(
     best: &BgpRib,
@@ -1428,7 +1419,10 @@ fn select_fib_entry_v6(
                 .and_then(|t| build_srv6_vpn_fib_entry(sid, t))
         });
     }
-    let received_sid = srv6_ipv6_unicast_sid(&best.attr);
+    let received_sid = {
+        let sids: Vec<_> = best.attr.srv6_l3_sids().collect();
+        bgp_packet::srv6_l3_sid_for_dest(&sids, false)
+    };
     if is_vpn_fib_winner(best, transport) {
         build_vpn_fib_entry(best.label.map(|l| l.label).unwrap_or(0), transport.unwrap())
     } else if let Some((sid, _behavior)) = received_sid {
@@ -10630,7 +10624,10 @@ fn v6_link_local_egress(attr: &BgpAttr, ifindex: Option<u32>) -> Option<(Ipv6Add
     // The SID test is the installer's (`select_fib_entry_v6`): a route
     // whose SIDs cannot serve an IPv6 destination, an End.DT4 alone, is
     // installed as a plain route via this link-local and is pinned too.
-    if !nh.is_unicast_link_local() || srv6_ipv6_unicast_sid(attr).is_some() {
+    if !nh.is_unicast_link_local()
+        || bgp_packet::srv6_l3_sid_for_dest(&attr.srv6_l3_sids().collect::<Vec<_>>(), false)
+            .is_some()
+    {
         return None;
     }
     Some((*nh, ifindex?))
@@ -11887,19 +11884,6 @@ pub(super) fn evpn_srv6_prefix_sid(
     )))
 }
 
-/// [`evpn_srv6_prefix_sid`] with the SIDs that are not valid (RFC 9252 §7)
-/// left out: what the route's service picks its SID from. They are judged
-/// as they arrived, because a SID put back together no longer says what was
-/// transposed.
-fn evpn_srv6_valid_prefix_sid(rib: &BgpRib) -> Option<bgp_packet::PrefixSid> {
-    let mut ps = rib.attr.prefix_sid.clone()?;
-    ps.retain_valid_srv6_sids(bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS);
-    Some(ps.untransposed(
-        evpn_srv6_label_field(rib),
-        bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS,
-    ))
-}
-
 /// The 24-bit label field of an EVPN route whose SRv6 L2 Service SID goes
 /// whole: Implicit NULL in the high-order 20 bits (RFC 9252 §6).
 const EVPN_SRV6_IMPLICIT_NULL: u32 = 0x000030;
@@ -11915,11 +11899,16 @@ fn attach_evpn_srv6(attr: &mut BgpAttr, ps: bgp_packet::PrefixSid) {
 /// Whether an EVPN route's label field names its service — a VNI or an
 /// MPLS label — rather than an SRv6 SID's Function. A route with an SRv6
 /// L2 Service SID uses the field for the SID (RFC 9252 §6): the transposed
-/// Function, or Implicit NULL. Keep reading the VNI from older senders.
+/// Function, or Implicit NULL. Keep reading the VNI from older senders. A
+/// SID ignored on receipt says nothing about the field, and with no other L2
+/// SID nothing does.
 fn evpn_label_names_service(attr: &BgpAttr, label: u32) -> bool {
     let Some(ps) = attr.prefix_sid.as_ref() else {
         return true;
     };
+    if !evpn_has_srv6_l2_sid(attr) {
+        return true;
+    }
     let mut any = false;
     for info in l2_sids(ps) {
         any = true;
@@ -11927,13 +11916,19 @@ fn evpn_label_names_service(attr: &BgpAttr, label: u32) -> bool {
             return false;
         }
     }
-    !(any && label == EVPN_SRV6_IMPLICIT_NULL)
+    any && label != EVPN_SRV6_IMPLICIT_NULL
 }
 
 /// Whether an EVPN route carries an SRv6 L2 Service SID, which makes it an
-/// SRv6 route whatever its Encapsulation EC says (RFC 9252 §6).
+/// SRv6 route whatever its Encapsulation EC says (RFC 9252 §6). A SID ignored
+/// on receipt counts: without it a route that a valid L3 SID keeps would
+/// read as an MPLS one, with the SID's Function for a label.
 fn evpn_has_srv6_l2_sid(attr: &BgpAttr) -> bool {
-    attr.srv6_l2_sid().is_some()
+    attr.prefix_sid.as_ref().is_some_and(|ps| {
+        ps.tlvs.iter().any(
+            |t| matches!(t, bgp_packet::PrefixSidTlv::Srv6L2Service(svc) if !svc.sids.is_empty()),
+        )
+    })
 }
 
 /// The remote VPWS service SID on a Type-1 (RFC 9252 §6.3): `End.DX2`, or
@@ -11941,7 +11936,7 @@ fn evpn_has_srv6_l2_sid(attr: &BgpAttr) -> bool {
 /// one with a behavior unknown here. The ingress encapsulation treats the
 /// SID as opaque either way.
 fn evpn_vpws_sid(rib: &BgpRib) -> Option<std::net::Ipv6Addr> {
-    let ps = evpn_srv6_valid_prefix_sid(rib)?;
+    let ps = evpn_srv6_prefix_sid(rib)?;
     l2_sid_info(&ps, bgp_packet::SRV6_BEHAVIOR_END_DX2)
         .or_else(|| l2_sid_info(&ps, bgp_packet::SRV6_BEHAVIOR_END_DX2V))
         .or_else(|| l2_unrecognized_sid_info(&ps))
@@ -12152,7 +12147,7 @@ fn evpn_srv6_sid_info(
     rib: &BgpRib,
     behavior: u16,
 ) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
-    let ps = evpn_srv6_valid_prefix_sid(rib)?;
+    let ps = evpn_srv6_prefix_sid(rib)?;
     l2_sid_info(&ps, behavior).or_else(|| l2_unrecognized_sid_info(&ps))
 }
 
@@ -12167,12 +12162,13 @@ fn l2_unrecognized_sid_info(
     l2_sids(ps)
         .find(|info| {
             !bgp_packet::srv6_behavior_recognized(info.behavior)
-                && info.is_valid(bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS)
+                && info.structure.is_none_or(|st| st.argument_len == 0)
         })
         .map(|info| (info.sid, info.structure))
 }
 
-/// Every SRv6 L2 Service SID in `ps`, in wire order.
+/// Every SRv6 L2 Service SID in `ps`, in wire order, that was not ignored
+/// on receipt (RFC 9252 §7).
 fn l2_sids(ps: &bgp_packet::PrefixSid) -> impl Iterator<Item = &bgp_packet::Srv6SidInfo> {
     ps.tlvs
         .iter()
@@ -12181,19 +12177,17 @@ fn l2_sids(ps: &bgp_packet::PrefixSid) -> impl Iterator<Item = &bgp_packet::Srv6
             _ => None,
         })
         .flat_map(|svc| svc.sids.iter())
+        .filter(|info| !info.ignored)
 }
 
-/// The valid SRv6 L2 Service SID with endpoint `behavior`, or its NEXT-CSID
+/// The SRv6 L2 Service SID with endpoint `behavior`, or its NEXT-CSID
 /// (micro-SID) flavor, in `ps`, as it is carried, with its SID structure.
 fn l2_sid_info(
     ps: &bgp_packet::PrefixSid,
     behavior: u16,
 ) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
     l2_sids(ps)
-        .find(|info| {
-            bgp_packet::srv6_behavior_base(info.behavior) == behavior
-                && info.is_valid(bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS)
-        })
+        .find(|info| bgp_packet::srv6_behavior_base(info.behavior) == behavior)
         .map(|info| (info.sid, info.structure))
 }
 
@@ -16441,29 +16435,42 @@ pub fn route_from_peer(
     }
     // RFC 9252 §7: a path with SRv6 SIDs and no valid one among them is not
     // eligible for best path. Never selected, it is not kept either; the
-    // path it replaces goes, as for a loop.
-    let no_valid_sid = |bits: u8| {
-        packet
-            .bgp_attr
-            .as_ref()
-            .and_then(|attr| attr.prefix_sid.as_ref())
-            .is_some_and(|ps| ps.has_no_valid_srv6_sid(bits))
-    };
-    let v4_sid_reject = !packet.ipv4_update.is_empty() && no_valid_sid(0);
-    let mp_sid_reject = packet
-        .mp_update
+    // path it replaces goes, as for a loop. The routes of one UPDATE share
+    // the attribute and not the verdict: that depends on the label field a
+    // SID may be transposed into, which for EVPN differs by route.
+    let sids = packet
+        .bgp_attr
         .as_ref()
-        .and_then(srv6_service_label_bits)
-        .is_some_and(no_valid_sid);
-    if (v4_sid_reject || mp_sid_reject)
-        && let Some(peer) = peers.get_by_idx(peer_id)
-    {
-        tracing::warn!(
-            peer = %peer.display_name(),
-            prefix_sid = ?packet.bgp_attr.as_ref().and_then(|attr| attr.prefix_sid.as_ref()),
-            "bgp: no valid SRv6 SID in the Prefix-SID attribute (RFC 9252 §7); \
-             treating the UPDATE's routes as withdrawn",
-        );
+        .filter(|_| !treat_as_withdraw && !loop_reject)
+        .and_then(|attr| Some((attr, attr.prefix_sid.as_ref()?)));
+    let mut v4_sid_reject = false;
+    let mut mp_sid_reject = false;
+    let mut evpn_sid_reject = Vec::new();
+    if let Some((attr, ps)) = sids {
+        let mut any_invalid = false;
+        let mut rejected = |bits: Option<u8>| {
+            any_invalid |= bits.is_some_and(|bits| ps.has_invalid_srv6_sid(bits));
+            bits.is_some_and(|bits| ps.has_no_valid_srv6_sid(bits))
+        };
+        v4_sid_reject = !packet.ipv4_update.is_empty() && rejected(Some(0));
+        match packet.mp_update.as_mut() {
+            Some(MpReachAttr::Evpn { updates, .. }) => {
+                evpn_sid_reject = updates
+                    .extract_if(.., |route| rejected(evpn_srv6_label_bits(route, attr)))
+                    .collect();
+            }
+            Some(mp) => mp_sid_reject = rejected(srv6_service_label_bits(mp)),
+            None => {}
+        }
+        if any_invalid && let Some(peer) = peers.get_by_idx(peer_id) {
+            tracing::warn!(
+                peer = %peer.display_name(),
+                prefix_sid = ?ps,
+                withdrawn = v4_sid_reject || mp_sid_reject || !evpn_sid_reject.is_empty(),
+                "bgp: ignoring an SRv6 SID that is not valid (RFC 9252 §7); \
+                 a route without a valid one is treated as withdrawn",
+            );
+        }
     }
     // RTC membership carries no loop checks, so a looped UPDATE for it is
     // processed as before; every other family withdraws.
@@ -16490,7 +16497,8 @@ pub fn route_from_peer(
         } else {
             0
         };
-        (v4 + if mp_sid_reject { in_mp } else { 0 }, None)
+        let mp = if mp_sid_reject { in_mp } else { 0 };
+        (v4 + mp + evpn_sid_reject.len(), None)
     };
     if refused > 0
         && let Some(peer) = peers.get_mut_by_idx(peer_id)
@@ -16511,7 +16519,7 @@ pub fn route_from_peer(
         route_ipv4_update_batch(
             peer_id,
             &packet.ipv4_update,
-            bgp_attr,
+            &ignore_invalid_srv6_sids(bgp_attr, Some(0)),
             None,
             bgp,
             peers,
@@ -16523,10 +16531,15 @@ pub fn route_from_peer(
     for withdraw in packet.ipv4_withdraw.iter() {
         route_ipv4_withdraw(peer_id, withdraw, None, None, bgp, peers, shards, true);
     }
+    for route in evpn_sid_reject.iter() {
+        route_evpn_withdraw(peer_id, route, bgp, peers);
+    }
     if let Some(mp_updates) = packet.mp_update {
         if mp_withdraw {
             withdraw_mp_reach(peer_id, mp_updates, bgp, peers, shards);
         } else if let Some(bgp_attr) = &packet.bgp_attr {
+            let judged = ignore_invalid_srv6_sids(bgp_attr, srv6_service_label_bits(&mp_updates));
+            let bgp_attr = judged.as_ref();
             match mp_updates {
                 MpReachAttr::Vpnv4(nlri) => {
                     for update in nlri.updates.iter() {
@@ -16568,7 +16581,9 @@ pub fn route_from_peer(
                     updates,
                 } => {
                     for route in updates.iter() {
-                        route_evpn_update(peer_id, route, nhop, bgp_attr, bgp, peers, false);
+                        let bits = evpn_srv6_label_bits(route, bgp_attr);
+                        let attr = ignore_invalid_srv6_sids(bgp_attr, bits);
+                        route_evpn_update(peer_id, route, nhop, &attr, bgp, peers, false);
                     }
                 }
                 MpReachAttr::Mup {
@@ -17994,18 +18009,72 @@ fn community_suppresses_advertisement(attr: &BgpAttr, peer_type: PeerType) -> bo
             || com.contains(&CommunityValue::NO_EXPORT_SUBCONFED.value()))
 }
 
+/// `attr` for routes whose label field has `field_bits` bits, with the SRv6
+/// SIDs that are not valid on them marked as ignored (RFC 9252 §7). This is
+/// the one place where a route's SIDs are judged: only here is it known what
+/// route they came on. `None`: the RFC does not judge the route's SIDs.
+fn ignore_invalid_srv6_sids(
+    attr: &BgpAttr,
+    field_bits: Option<u8>,
+) -> std::borrow::Cow<'_, BgpAttr> {
+    use std::borrow::Cow;
+    let (Some(bits), Some(ps)) = (field_bits, attr.prefix_sid.as_ref()) else {
+        return Cow::Borrowed(attr);
+    };
+    if !ps.has_invalid_srv6_sid(bits) {
+        return Cow::Borrowed(attr);
+    }
+    let mut judged = attr.clone();
+    if let Some(ps) = judged.prefix_sid.as_mut() {
+        ps.ignore_invalid_srv6_sids(bits);
+    }
+    Cow::Owned(judged)
+}
+
+/// [`srv6_service_label_bits`] of an EVPN route with `attr` (RFC 9252 §6):
+/// 0 for a per-ES A-D without the extended community whose label field it
+/// transposes into, and for a multicast route whose tunnel is not ingress
+/// replication. `None` for the types without an SRv6 service.
+fn evpn_srv6_label_bits(route: &EvpnRoute, attr: &BgpAttr) -> Option<u8> {
+    let has_field = match route {
+        // The ESI Label EC (§6.1.1), or the E-Tree EC of a leaf-label route.
+        EvpnRoute::EthernetAd(e) if e.ether_tag == MAX_ET => attr.ecom.as_ref().is_some_and(|ec| {
+            ec.0.iter()
+                .any(|v| v.as_esi_label().is_some() || v.as_etree().is_some())
+        }),
+        EvpnRoute::EthernetAd(_) | EvpnRoute::Mac(_) | EvpnRoute::Prefix(_) => true,
+        EvpnRoute::Multicast(_)
+        | EvpnRoute::PerRegionImet(_)
+        | EvpnRoute::SPmsi(_)
+        | EvpnRoute::LeafAd(_) => attr
+            .pmsi_tunnel
+            .as_ref()
+            .is_some_and(|p| p.is_ingress_replication()),
+        EvpnRoute::EthernetSeg(_)
+        | EvpnRoute::Smet(_)
+        | EvpnRoute::IgmpJoinSync(_)
+        | EvpnRoute::IgmpLeaveSync(_) => return None,
+    };
+    Some(if has_field {
+        bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS
+    } else {
+        0
+    })
+}
+
 /// The bits of the label field an SRv6 Service SID on these routes may be
-/// transposed into (RFC 9252 §5, §6), 0 where the route has no label.
-/// `None` for a family RFC 9252 defines no SRv6 service for, MUP among
-/// them: its SIDs are not judged by that RFC's rules.
+/// transposed into (RFC 9252 §5), 0 where the route has no label. `None`
+/// for a family RFC 9252 defines no SRv6 service for, MUP among them: its
+/// SIDs are not judged by that RFC's rules. And for EVPN, where it depends
+/// on the route ([`evpn_srv6_label_bits`]).
 fn srv6_service_label_bits(mp: &MpReachAttr) -> Option<u8> {
     match mp {
         MpReachAttr::Vpnv4(_) | MpReachAttr::Vpnv6(_) => {
             Some(bgp_packet::SRV6_TRANSPOSITION_LABEL_BITS)
         }
-        MpReachAttr::Evpn { .. } => Some(bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS),
         MpReachAttr::Ipv4 { .. } | MpReachAttr::Ipv6 { .. } => Some(0),
-        MpReachAttr::Labelv4 { .. }
+        MpReachAttr::Evpn { .. }
+        | MpReachAttr::Labelv4 { .. }
         | MpReachAttr::Labelv6 { .. }
         | MpReachAttr::Mup { .. }
         | MpReachAttr::Rtcv4(_)

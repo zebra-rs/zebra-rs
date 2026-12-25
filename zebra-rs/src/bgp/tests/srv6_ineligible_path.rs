@@ -80,14 +80,46 @@ fn negotiate(bgp: &mut Bgp, id: usize) {
 }
 
 fn receive(bgp: &mut Bgp, id: usize, mp: MpReachAttr, ps: PrefixSid) {
+    receive_update(bgp, id, Vec::new(), Some(mp), with_sids(ps));
+}
+
+fn with_sids(ps: PrefixSid) -> BgpAttr {
+    BgpAttr {
+        prefix_sid: Some(ps),
+        ..Default::default()
+    }
+}
+
+fn v4_nlri() -> Ipv4Nlri {
+    Ipv4Nlri {
+        id: 0,
+        prefix: PREFIX.parse().unwrap(),
+    }
+}
+
+/// Receive an UPDATE with `classic` NLRI and `mp`, both with `attr`.
+fn receive_update(
+    bgp: &mut Bgp,
+    id: usize,
+    classic: Vec<Ipv4Nlri>,
+    mp: Option<MpReachAttr>,
+    attr: BgpAttr,
+) {
     let mut packet = UpdatePacket::new();
+    // The next hop the decoder leaves in the attributes.
+    let nexthop = match &mp {
+        Some(MpReachAttr::Vpnv4(r)) => Some(BgpNexthop::Vpnv4(r.nhop.clone())),
+        Some(MpReachAttr::Evpn { nhop, .. }) => Some(BgpNexthop::Evpn(*nhop)),
+        _ => Some(BgpNexthop::Ipv4(PE.parse().unwrap())),
+    };
     packet.bgp_attr = Some(BgpAttr {
         origin: Some(Origin::Igp),
         aspath: Some(As4Path::new()),
-        prefix_sid: Some(ps),
-        ..Default::default()
+        nexthop,
+        ..attr
     });
-    packet.mp_update = Some(mp);
+    packet.ipv4_update = classic;
+    packet.mp_update = mp;
     let mut top = BgpTop {
         router_id: &bgp.router_id,
         srv6_ipv6_export: None,
@@ -133,21 +165,48 @@ fn vpnv4() -> MpReachAttr {
     })
 }
 
-fn evpn_mac() -> MpReachAttr {
+fn evpn(updates: Vec<EvpnRoute>) -> MpReachAttr {
     MpReachAttr::Evpn {
         snpa: 0,
         nhop: PE.parse().unwrap(),
-        updates: vec![EvpnRoute::Mac(bgp_packet::EvpnMac {
-            label2: None,
-            ip: None,
-            id: 0,
-            rd: RD.parse().unwrap(),
-            esi: ZERO_ESI,
-            ether_tag: 0,
-            mac: [2, 0, 0, 0, 1, 1],
-            vni: EVPN_SRV6_IMPLICIT_NULL,
-        })],
+        updates,
     }
+}
+
+fn mac(label: u32) -> EvpnRoute {
+    EvpnRoute::Mac(bgp_packet::EvpnMac {
+        label2: None,
+        ip: None,
+        id: 0,
+        rd: RD.parse().unwrap(),
+        esi: ZERO_ESI,
+        ether_tag: 0,
+        mac: [2, 0, 0, 0, 1, 1],
+        vni: label,
+    })
+}
+
+fn evpn_mac() -> MpReachAttr {
+    evpn(vec![mac(EVPN_SRV6_IMPLICIT_NULL)])
+}
+
+fn imet() -> EvpnRoute {
+    EvpnRoute::Multicast(bgp_packet::EvpnMulticast {
+        id: 0,
+        rd: RD.parse().unwrap(),
+        ether_tag: 0,
+        addr: PE.parse().unwrap(),
+    })
+}
+
+fn ethernet_ad(ether_tag: u32, label: u32) -> EvpnRoute {
+    EvpnRoute::EthernetAd(bgp_packet::EvpnEthernetAd {
+        id: 0,
+        rd: RD.parse().unwrap(),
+        esi: [1; 10],
+        ether_tag,
+        label,
+    })
 }
 
 fn ipv6() -> MpReachAttr {
@@ -202,7 +261,8 @@ fn rows(bgp: &Bgp) -> usize {
         .flat_map(|t| t.cands.values())
         .map(Vec::len)
         .sum();
-    vpn + v6 + evpn + mup
+    let v4 = bgp.shard.v4.candidates(PREFIX.parse().unwrap()).len();
+    vpn + v4 + v6 + evpn + mup
 }
 
 /// Paths left after a valid SID, then the same route with `ps`.
@@ -294,156 +354,329 @@ async fn a_mup_path_is_not_judged() {
     assert_eq!(left_after(mup, dt46(None), ps), 1);
 }
 
-/// Of a valid SID and an invalid one the services use the valid one: on the
-/// VRF's copy of a VPN route, and for a MAC.
-#[test]
-fn an_invalid_sid_beside_a_valid_one_is_not_used() {
-    const BAD: &str = "fccc:ccc1:a1:e00f::";
-    const OWN: &str = "fccc:ccc1:a1:e000::";
-    let mut attr = BgpAttr {
-        prefix_sid: Some(l3(vec![
-            info(BAD, SRV6_BEHAVIOR_END_DT46, oversized()),
-            info(OWN, SRV6_BEHAVIOR_END_DT46, None),
-        ])),
-        ..Default::default()
-    };
-    crate::bgp::vrf::inst::untranspose_import_sid(&mut attr, crate::bgp::vrf::ImportSource::Vpn, 0);
-    assert_eq!(
-        attr.srv6_l3_sids().collect::<Vec<_>>(),
-        [(OWN.parse().unwrap(), SRV6_BEHAVIOR_END_DT46)]
-    );
-    let ps = l2(vec![
-        info(BAD, SRV6_BEHAVIOR_END_DT2U, oversized()),
-        info(OWN, SRV6_BEHAVIOR_END_DT2U, None),
-    ]);
-    assert_eq!(
-        l2_sid_info(&ps, SRV6_BEHAVIOR_END_DT2U).map(|(sid, _)| sid),
-        Some(OWN.parse().unwrap())
-    );
+const BAD: &str = "fccc:ccc1:b1::";
+const OWN: &str = "fccc:ccc1:a1:e000::";
+
+fn own() -> std::net::Ipv6Addr {
+    OWN.parse().unwrap()
 }
 
-/// A received path with `ps`.
-fn path(ps: PrefixSid, nexthop: BgpNexthop, label: u32) -> BgpRib {
-    let attr = BgpAttr {
-        prefix_sid: Some(ps),
-        nexthop: Some(nexthop),
-        ..Default::default()
+/// The one path a neighbor's UPDATE leaves in the Loc-RIB.
+fn received(mp: MpReachAttr, attr: BgpAttr) -> BgpRib {
+    let (mut bgp, _rib) = bgp_with_rib();
+    let (id, _rx) = peer(&mut bgp, PE, false);
+    negotiate(&mut bgp, id);
+    receive_update(&mut bgp, id, Vec::new(), Some(mp), attr);
+    assert_eq!(rows(&bgp), 1);
+    only_row(&bgp)
+}
+
+fn only_row(bgp: &Bgp) -> BgpRib {
+    let v4: Ipv4Net = PREFIX.parse().unwrap();
+    let vpn = bgp.shard.v4vpn.values().flat_map(|t| t.candidates(v4));
+    let v6 = "2001:db8:1::/48".parse().unwrap();
+    let evpn = bgp.local_rib.evpn.values().flat_map(|t| t.cands.values());
+    let mup = bgp.local_rib.mup.values().flat_map(|t| t.cands.values());
+    vpn.chain(bgp.shard.v4.candidates(v4))
+        .chain(bgp.shard.v6.candidates(v6))
+        .chain(evpn.flatten())
+        .chain(mup.flatten())
+        .next()
+        .expect("a path")
+        .clone()
+}
+
+fn target(rib: &BgpRib) -> Option<IpAddr> {
+    crate::bgp::nht::nht_target(&rib.attr)
+}
+
+/// The invalid SID is passed on, and taken out of the copy a VRF imports.
+#[tokio::test]
+async fn a_vrf_import_drops_the_invalid_sid_beside_a_valid_one() {
+    let ps = l3(vec![
+        info(BAD, SRV6_BEHAVIOR_END_DT46, oversized()),
+        info(OWN, SRV6_BEHAVIOR_END_DT46, None),
+    ]);
+    let rib = received(vpnv4(), with_sids(ps));
+    let count = |attr: &BgpAttr| match &attr.prefix_sid.as_ref().unwrap().tlvs[0] {
+        PrefixSidTlv::Srv6L3Service(svc) => svc.sids.len(),
+        _ => 0,
     };
-    let label = Label {
-        label,
-        exp: 0,
-        bos: true,
-    };
-    BgpRib::new(
-        1,
-        Ipv4Addr::new(10, 0, 0, 1),
-        BgpRibType::IBGP,
-        0,
-        0,
-        &attr,
-        Some(label),
-        None,
-        false,
-    )
+    let mut attr = (*rib.attr).clone();
+    assert_eq!(count(&attr), 2);
+    crate::bgp::vrf::inst::untranspose_import_sid(&mut attr, crate::bgp::vrf::ImportSource::Vpn, 0);
+    assert_eq!(count(&attr), 1);
+    assert_eq!(
+        attr.srv6_l3_sids().collect::<Vec<_>>(),
+        [(own(), SRV6_BEHAVIOR_END_DT46)]
+    );
 }
 
 /// An EVPN SID is judged as it arrived. Put back together from the label
 /// first, its structure no longer says that the transposed part was out of
 /// place, and the wrong SID passes for a whole one.
-#[test]
-fn an_evpn_sid_is_judged_before_it_is_put_back_together() {
-    const BAD: &str = "fccc:ccc1:a1:e00f::";
-    const OWN: &str = "fccc:ccc1:a1:e000::";
-    for behavior in [
-        SRV6_BEHAVIOR_END_DT2U,
-        bgp_packet::SRV6_BEHAVIOR_END_DX2,
-        OPAQUE,
-    ] {
-        let ps = l2(vec![
-            info(BAD, behavior, Some(st(0, 16, 56))),
-            info(OWN, behavior, None),
-        ]);
-        let rib = path(ps, BgpNexthop::Evpn(PE.parse().unwrap()), 0xe00000);
-        let got = if behavior == bgp_packet::SRV6_BEHAVIOR_END_DX2 {
-            evpn_vpws_sid(&rib)
-        } else {
-            evpn_srv6_sid(&rib, SRV6_BEHAVIOR_END_DT2U)
-        };
-        assert_eq!(got, Some(OWN.parse().unwrap()), "{behavior}");
+#[tokio::test]
+async fn an_evpn_route_uses_its_valid_sid() {
+    use bgp_packet::SRV6_BEHAVIOR_END_DX2;
+    for behavior in [SRV6_BEHAVIOR_END_DT2U, SRV6_BEHAVIOR_END_DX2, OPAQUE] {
+        for bad in [oversized(), Some(st(0, 16, 56)), Some(st(0, 25, 39))] {
+            let ps = l2(vec![info(BAD, behavior, bad), info(OWN, behavior, None)]);
+            let rib = received(evpn(vec![ethernet_ad(0, 0xe00000)]), with_sids(ps));
+            let got = if behavior == SRV6_BEHAVIOR_END_DX2 {
+                evpn_vpws_sid(&rib)
+            } else {
+                evpn_srv6_sid(&rib, SRV6_BEHAVIOR_END_DT2U)
+            };
+            assert_eq!(got, Some(own()), "{behavior} {bad:?}");
+        }
     }
 }
 
 /// An IPv6 unicast path is encapsulated toward its valid SID, and follows
 /// the reachability of that one. A transposed SID is not valid there.
-#[test]
-fn an_ipv6_path_uses_and_tracks_its_valid_sid() {
-    const BAD: &str = "fccc:ccc1:b1::";
-    const OWN: &str = "fccc:ccc1:a1:e000::";
+#[tokio::test]
+async fn an_ipv6_path_uses_and_tracks_its_valid_sid() {
     for bad in [oversized(), Some(st(0, 16, 48))] {
         let ps = l3(vec![
             info(BAD, SRV6_BEHAVIOR_END_DT46, bad),
             info(OWN, SRV6_BEHAVIOR_END_DT46, None),
         ]);
-        let nh = BgpNexthop::Ipv6("2001:db8::11".parse().unwrap());
-        let rib = path(ps, nh, 0);
+        let rib = received(ipv6(), with_sids(ps));
         let entry = select_fib_entry_v6(&rib, None, None).expect("an entry");
         let rib::Nexthop::Uni(uni) = entry.nexthop else {
             panic!("one next hop");
         };
-        assert_eq!(uni.segs, [OWN.parse::<Ipv6Addr>().unwrap()], "{bad:?}");
-        assert_eq!(
-            crate::bgp::nht::nht_target(&rib.attr),
-            Some(OWN.parse().unwrap()),
-            "{bad:?}"
-        );
+        assert_eq!(uni.segs, [own()], "{bad:?}");
+        assert_eq!(target(&rib), Some(own().into()), "{bad:?}");
     }
 }
 
-/// So does a link-local path stay plain, pinned to its interface, when the
-/// only SID that could serve IPv6 is not valid.
-#[test]
-fn a_link_local_ipv6_path_is_pinned_when_its_ipv6_sid_is_not_valid() {
+/// A link-local path stays plain, pinned to its interface, when the only SID
+/// that could serve IPv6 is not valid.
+#[tokio::test]
+async fn a_link_local_ipv6_path_is_pinned_when_its_ipv6_sid_is_not_valid() {
     let ps = l3(vec![
-        info("fccc:ccc1:b1::", SRV6_BEHAVIOR_END_DT46, oversized()),
-        info(
-            "fccc:ccc1:a1:e000::",
-            bgp_packet::SRV6_BEHAVIOR_END_DT4,
-            None,
-        ),
+        info(BAD, SRV6_BEHAVIOR_END_DT46, oversized()),
+        info(OWN, bgp_packet::SRV6_BEHAVIOR_END_DT4, None),
     ]);
+    let mut attr = (*received(ipv6(), with_sids(ps)).attr).clone();
     let nh: Ipv6Addr = "fe80::11".parse().unwrap();
-    let rib = path(ps, BgpNexthop::Ipv6(nh), 0);
-    assert_eq!(v6_link_local_egress(&rib.attr, Some(7)), Some((nh, 7)));
+    attr.nexthop = Some(BgpNexthop::Ipv6(nh));
+    assert_eq!(v6_link_local_egress(&attr, Some(7)), Some((nh, 7)));
 }
 
-/// A VPN path tracks the SID its VRF copy uses. A transposed SID is valid
-/// there, and a path without a valid SID (MUP) tracks its first one.
-#[test]
-fn a_vpn_path_tracks_its_valid_sid() {
-    const FIRST: &str = "fccc:ccc1:b1::";
-    const OWN: &str = "fccc:ccc1:a1::";
-    let vpn = BgpNexthop::Vpnv4(bgp_packet::Vpnv4Nexthop {
-        rd: Default::default(),
-        nhop: PE.parse().unwrap(),
-    });
-    let target = |first: Srv6SidInfo, nh: &BgpNexthop| {
-        let own = info(OWN, SRV6_BEHAVIOR_END_DT46, Some(st(0, 16, 48)));
-        let rib = path(l3(vec![first, own]), nh.clone(), 0xe000);
-        crate::bgp::nht::nht_target(&rib.attr).unwrap().to_string()
+/// A VPN path tracks the SID its VRF copy uses. The label has 20 bits, and
+/// that holds after an inbound `set next-hop`, which leaves the path with
+/// the next hop of a plain route.
+#[tokio::test]
+async fn a_vpn_path_tracks_its_valid_sid() {
+    let after = |first| {
+        let ps = l3(vec![
+            info(BAD, SRV6_BEHAVIOR_END_DT46, first),
+            info(OWN, SRV6_BEHAVIOR_END_DT46, None),
+        ]);
+        let mut rib = received(vpnv4(), with_sids(ps));
+        let first = target(&rib);
+        let mut attr = (*rib.attr).clone();
+        attr.nexthop = Some(BgpNexthop::Ipv4(Ipv4Addr::new(192, 0, 2, 1)));
+        rib.attr = Arc::new(attr);
+        assert_eq!(target(&rib), first);
+        first.unwrap()
     };
-    let bad = info(FIRST, SRV6_BEHAVIOR_END_DT46, oversized());
-    let good = info(FIRST, SRV6_BEHAVIOR_END_DT46, Some(st(0, 16, 48)));
-    assert_eq!(target(bad.clone(), &vpn), OWN);
-    assert_eq!(target(good, &vpn), FIRST);
-    let mup = path(
-        l3(vec![bad]),
-        BgpNexthop::Ipv6("2001:db8::11".parse().unwrap()),
-        0,
-    );
+    for len in 21..=24 {
+        assert_eq!(after(Some(st(0, len, 40))), IpAddr::V6(own()), "{len}");
+    }
+    assert_eq!(after(oversized()), IpAddr::V6(own()));
+    // A Function in the label is a valid SID on a VPN route.
+    assert_eq!(after(Some(st(0, 16, 48))), BAD.parse::<IpAddr>().unwrap());
+}
+
+/// An IPv4 unicast path has no label either, however its NLRI came.
+#[tokio::test]
+async fn an_ipv4_path_tracks_its_valid_sid() {
+    let ps = l3(vec![
+        info(BAD, SRV6_BEHAVIOR_END_DT46, Some(st(0, 16, 48))),
+        info(OWN, SRV6_BEHAVIOR_END_DT46, None),
+    ]);
+    let mp = MpReachAttr::Ipv4 {
+        snpa: 0,
+        nhop: PE.parse().unwrap(),
+        updates: vec![v4_nlri()],
+    };
     assert_eq!(
-        crate::bgp::nht::nht_target(&mup.attr).unwrap().to_string(),
-        FIRST
+        target(&received(mp, with_sids(ps.clone()))),
+        Some(own().into())
     );
+    let (mut bgp, _rib) = bgp_with_rib();
+    let (id, _rx) = peer(&mut bgp, PE, false);
+    negotiate(&mut bgp, id);
+    receive_update(&mut bgp, id, vec![v4_nlri()], None, with_sids(ps));
+    assert_eq!(target(&only_row(&bgp)), Some(own().into()));
+}
+
+/// The SIDs of a MUP path are not judged: it tracks its first one.
+#[tokio::test]
+async fn a_mup_path_tracks_its_first_sid() {
+    let ps = l3(vec![
+        info(BAD, 72, Some(st(40, 0, 0))),
+        info(OWN, SRV6_BEHAVIOR_END_DT46, None),
+    ]);
+    let rib = received(mup(), with_sids(ps));
+    assert_eq!(target(&rib), Some(BAD.parse().unwrap()));
+}
+
+/// A label field is not read as a Function for a SID that is not valid.
+/// Label1 of a sender that puts the VNI there names the bridge domain, not
+/// the route target.
+#[tokio::test]
+async fn an_invalid_sid_does_not_hide_the_vni_in_the_label() {
+    const VNI: u32 = 500;
+    let attr = |first| BgpAttr {
+        ecom: Some(ExtCommunity::from([
+            evpn_route_target(65000, 100),
+            evpn_encap_vxlan(),
+        ])),
+        ..with_sids(l2(vec![
+            info(BAD, SRV6_BEHAVIOR_END_DT2U, first),
+            info(OWN, SRV6_BEHAVIOR_END_DT2U, None),
+        ]))
+    };
+    let bad = received(evpn(vec![mac(VNI)]), attr(Some(st(0, 16, 56))));
+    assert!(evpn_label_names_service(&bad.attr, VNI));
+    assert_eq!(evpn_vni_of(&mac(VNI), &bad.attr), Some(VNI));
+    assert_eq!(macip_kernel_vni(&bad), Some(VNI));
+    let good = received(evpn(vec![mac(VNI)]), attr(Some(st(0, 16, 48))));
+    assert_eq!(macip_kernel_vni(&good), Some(100));
+}
+
+/// A route that only its L3 SID keeps eligible is still an SRv6 one: its
+/// label field, a Function, is no MPLS label and no VNI.
+#[tokio::test]
+async fn a_route_without_a_valid_l2_sid_does_not_become_an_mpls_one() {
+    let mut ps = l2(vec![info(BAD, SRV6_BEHAVIOR_END_DT2U, Some(st(0, 16, 56)))]);
+    ps.tlvs
+        .extend(l3(vec![info(OWN, SRV6_BEHAVIOR_END_DT46, None)]).tlvs);
+    let rib = received(evpn(vec![mac(0xe00000)]), with_sids(ps));
+    assert_eq!(evpn_srv6_sid(&rib, SRV6_BEHAVIOR_END_DT2U), None);
+    assert_eq!(evpn_mpls_label(&rib), None);
+    assert!(!evpn_label_names_service(&rib.attr, 0xe00000));
+}
+
+fn dt2m(structure: Option<Srv6SidStructure>) -> PrefixSid {
+    l2(vec![info(
+        "fccc:ccc1:a1::",
+        bgp_packet::SRV6_BEHAVIOR_END_DT2M,
+        structure,
+    )])
+}
+
+fn pmsi(tunnel_type: u8) -> PmsiTunnel {
+    PmsiTunnel {
+        flags: 0,
+        tunnel_type,
+        vni: 0xe00000,
+        endpoint: PE.parse().unwrap(),
+        tree_id: None,
+    }
+}
+
+/// The label of an IMET is that of an ingress-replication tunnel. Without
+/// one there is no field for a transposed Function, and the locator alone
+/// is not the SID. Another route of the same UPDATE has its own label.
+#[tokio::test]
+async fn an_imet_without_a_label_field_cannot_have_a_transposed_sid() {
+    let transposed = || dt2m(Some(st(0, 16, 48)));
+    for (tunnel, imets) in [
+        (Some(PmsiTunnel::TUNNEL_INGRESS_REPLICATION), 1),
+        (Some(PmsiTunnel::TUNNEL_ASSISTED_REPLICATION), 0),
+        (Some(PmsiTunnel::TUNNEL_SRV6_P2MP), 0),
+        (None, 0),
+    ] {
+        let (mut bgp, _rib) = bgp_with_rib();
+        let (id, _rx) = peer(&mut bgp, PE, false);
+        negotiate(&mut bgp, id);
+        let attr = |ps| BgpAttr {
+            pmsi_tunnel: tunnel.map(pmsi),
+            ..with_sids(ps)
+        };
+        let send = |bgp: &mut Bgp, routes, ps| {
+            receive_update(bgp, id, Vec::new(), Some(evpn(routes)), attr(ps));
+        };
+        send(&mut bgp, vec![imet()], dt2m(None));
+        assert_eq!(rows(&bgp), 1, "a whole SID, {tunnel:?}");
+        send(&mut bgp, vec![imet(), mac(0xe00000)], transposed());
+        assert_eq!(rows(&bgp), imets + 1, "{tunnel:?}");
+        let faults = &bgp.peers.get_by_idx(id).unwrap().update_faults;
+        assert_eq!(faults.treat_as_withdraw_prefixes, 1 - imets as u32);
+        if imets == 1 {
+            send(&mut bgp, vec![imet()], transposed());
+            let imet = EvpnPrefix::from_route(&imet()).1;
+            let table = bgp.local_rib.evpn.values().next().unwrap();
+            assert_eq!(
+                evpn_srv6_sid(&table.cands[&imet][0], bgp_packet::SRV6_BEHAVIOR_END_DT2M),
+                Some(own())
+            );
+        }
+    }
+}
+
+/// A per-ES A-D transposes its argument into the label of an extended
+/// community, not into its own, so it needs one. A per-EVI A-D does not.
+#[tokio::test]
+async fn a_per_es_ad_transposes_into_its_esi_label() {
+    let count = |tag, ecom: Option<ExtCommunityValue>| {
+        let (mut bgp, _rib) = bgp_with_rib();
+        let (id, _rx) = peer(&mut bgp, PE, false);
+        negotiate(&mut bgp, id);
+        let attr = BgpAttr {
+            ecom: ecom.map(|v| ExtCommunity::from([v])),
+            ..with_sids(dt2m(Some(st(16, 16, 64))))
+        };
+        let mp = evpn(vec![ethernet_ad(tag, 0)]);
+        receive_update(&mut bgp, id, Vec::new(), Some(mp), attr);
+        rows(&bgp)
+    };
+    let esi_label = ExtCommunityValue::esi_label(false, 0x100);
+    assert_eq!(count(MAX_ET, Some(esi_label)), 1);
+    assert_eq!(count(MAX_ET, None), 0);
+    assert_eq!(count(0, None), 1);
+}
+
+/// NLRI of the UPDATE itself, not of an MP_REACH_NLRI, are replaced and
+/// withdrawn the same way.
+#[tokio::test]
+async fn a_classic_ipv4_path_with_no_valid_sid_is_withdrawn() {
+    let (mut bgp, _rib) = bgp_with_rib();
+    let (id, _rx) = peer(&mut bgp, PE, false);
+    negotiate(&mut bgp, id);
+    receive_update(&mut bgp, id, vec![v4_nlri()], None, with_sids(dt46(None)));
+    assert_eq!(rows(&bgp), 1);
+    let bad = with_sids(dt46(oversized()));
+    receive_update(&mut bgp, id, vec![v4_nlri()], None, bad);
+    assert_eq!(rows(&bgp), 0);
+    let faults = &bgp.peers.get_by_idx(id).unwrap().update_faults;
+    assert_eq!(faults.treat_as_withdraw_prefixes, 1);
+}
+
+/// One attribute for a plain IPv4 route and a VPNv4 one: a transposed SID is
+/// valid on the VPN route alone, which stays.
+#[tokio::test]
+async fn a_shared_sid_is_judged_for_each_family() {
+    let (mut bgp, _rib) = bgp_with_rib();
+    let (id, _rx) = peer(&mut bgp, PE, false);
+    negotiate(&mut bgp, id);
+    let both = |bgp: &mut Bgp, ps| {
+        receive_update(bgp, id, vec![v4_nlri()], Some(vpnv4()), with_sids(ps));
+    };
+    let prefix: Ipv4Net = PREFIX.parse().unwrap();
+    both(&mut bgp, dt46(None));
+    assert_eq!(rows(&bgp), 2);
+    both(&mut bgp, dt46(Some(st(0, 16, 48))));
+    assert_eq!(rows(&bgp), 1);
+    assert!(bgp.shard.v4.candidates(prefix).is_empty());
+    let faults = &bgp.peers.get_by_idx(id).unwrap().update_faults;
+    assert_eq!(faults.treat_as_withdraw_updates, 1);
+    assert_eq!(faults.treat_as_withdraw_prefixes, 1);
 }
 
 /// `srv6_behavior_recognized` lists the codepoints the IS-IS codec names
