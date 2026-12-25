@@ -245,7 +245,10 @@ impl Srv6SidInfo {
     /// The RFC's text wants the parts to be longer than Transposition
     /// Offset plus Length. Its example, and every sender that transposes the
     /// last part, has them equal, which is taken. So is an offset with
-    /// nothing transposed: it says nothing about the SID.
+    /// nothing transposed: it says nothing about the SID. And so is an
+    /// argument on a recognized behavior that takes none, which the RFC
+    /// wants checked: a zebra-rs PE with a REPLACE-CSID locator sends its
+    /// `End.DT46` SID with the locator's argument length.
     pub fn is_valid(&self, field_bits: u8) -> bool {
         let Some(st) = self.structure else {
             return true;

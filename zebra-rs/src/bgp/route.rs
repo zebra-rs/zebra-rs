@@ -1398,6 +1398,15 @@ fn make_bgp_srv6_encap_entry_v6(
     Some(entry)
 }
 
+/// The SRv6 L3 Service SID, with its behavior, that traffic to a received
+/// plain IPv6 unicast route is encapsulated toward: a valid one that serves
+/// IPv6. The route has no label field, so a transposed SID is not valid on
+/// it (RFC 9252 §7).
+fn srv6_ipv6_unicast_sid(attr: &BgpAttr) -> Option<(Ipv6Addr, u16)> {
+    let sids: Vec<_> = attr.valid_srv6_l3_sids(0).collect();
+    bgp_packet::srv6_l3_sid_for_dest(&sids, false)
+}
+
 /// IPv6 counterpart of [`select_fib_entry_v4`].
 fn select_fib_entry_v6(
     best: &BgpRib,
@@ -1419,10 +1428,7 @@ fn select_fib_entry_v6(
                 .and_then(|t| build_srv6_vpn_fib_entry(sid, t))
         });
     }
-    let received_sid = {
-        let sids: Vec<_> = best.attr.srv6_l3_sids().collect();
-        bgp_packet::srv6_l3_sid_for_dest(&sids, false)
-    };
+    let received_sid = srv6_ipv6_unicast_sid(&best.attr);
     if is_vpn_fib_winner(best, transport) {
         build_vpn_fib_entry(best.label.map(|l| l.label).unwrap_or(0), transport.unwrap())
     } else if let Some((sid, _behavior)) = received_sid {
@@ -10624,10 +10630,7 @@ fn v6_link_local_egress(attr: &BgpAttr, ifindex: Option<u32>) -> Option<(Ipv6Add
     // The SID test is the installer's (`select_fib_entry_v6`): a route
     // whose SIDs cannot serve an IPv6 destination, an End.DT4 alone, is
     // installed as a plain route via this link-local and is pinned too.
-    if !nh.is_unicast_link_local()
-        || bgp_packet::srv6_l3_sid_for_dest(&attr.srv6_l3_sids().collect::<Vec<_>>(), false)
-            .is_some()
-    {
+    if !nh.is_unicast_link_local() || srv6_ipv6_unicast_sid(attr).is_some() {
         return None;
     }
     Some((*nh, ifindex?))
@@ -11884,6 +11887,19 @@ pub(super) fn evpn_srv6_prefix_sid(
     )))
 }
 
+/// [`evpn_srv6_prefix_sid`] with the SIDs that are not valid (RFC 9252 §7)
+/// left out: what the route's service picks its SID from. They are judged
+/// as they arrived, because a SID put back together no longer says what was
+/// transposed.
+fn evpn_srv6_valid_prefix_sid(rib: &BgpRib) -> Option<bgp_packet::PrefixSid> {
+    let mut ps = rib.attr.prefix_sid.clone()?;
+    ps.retain_valid_srv6_sids(bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS);
+    Some(ps.untransposed(
+        evpn_srv6_label_field(rib),
+        bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS,
+    ))
+}
+
 /// The 24-bit label field of an EVPN route whose SRv6 L2 Service SID goes
 /// whole: Implicit NULL in the high-order 20 bits (RFC 9252 §6).
 const EVPN_SRV6_IMPLICIT_NULL: u32 = 0x000030;
@@ -11925,7 +11941,7 @@ fn evpn_has_srv6_l2_sid(attr: &BgpAttr) -> bool {
 /// one with a behavior unknown here. The ingress encapsulation treats the
 /// SID as opaque either way.
 fn evpn_vpws_sid(rib: &BgpRib) -> Option<std::net::Ipv6Addr> {
-    let ps = evpn_srv6_prefix_sid(rib)?;
+    let ps = evpn_srv6_valid_prefix_sid(rib)?;
     l2_sid_info(&ps, bgp_packet::SRV6_BEHAVIOR_END_DX2)
         .or_else(|| l2_sid_info(&ps, bgp_packet::SRV6_BEHAVIOR_END_DX2V))
         .or_else(|| l2_unrecognized_sid_info(&ps))
@@ -12136,7 +12152,7 @@ fn evpn_srv6_sid_info(
     rib: &BgpRib,
     behavior: u16,
 ) -> Option<(std::net::Ipv6Addr, Option<bgp_packet::Srv6SidStructure>)> {
-    let ps = evpn_srv6_prefix_sid(rib)?;
+    let ps = evpn_srv6_valid_prefix_sid(rib)?;
     l2_sid_info(&ps, behavior).or_else(|| l2_unrecognized_sid_info(&ps))
 }
 

@@ -214,6 +214,22 @@ impl BgpAttr {
     /// Service TLVs and their SID Information sub-TLVs. Empty when the
     /// attribute is absent or carries no SRv6 L3 Service TLV.
     pub fn srv6_l3_sids(&self) -> impl Iterator<Item = (std::net::Ipv6Addr, u16)> + '_ {
+        self.srv6_l3_sid_infos().map(|s| (s.sid, s.behavior))
+    }
+
+    /// [`Self::srv6_l3_sids`] without the ones that are not valid on a
+    /// route whose label field has `field_bits` bits, 0 for a route
+    /// without one ([`crate::Srv6SidInfo::is_valid`]).
+    pub fn valid_srv6_l3_sids(
+        &self,
+        field_bits: u8,
+    ) -> impl Iterator<Item = (std::net::Ipv6Addr, u16)> + '_ {
+        self.srv6_l3_sid_infos()
+            .filter(move |s| s.is_valid(field_bits))
+            .map(|s| (s.sid, s.behavior))
+    }
+
+    fn srv6_l3_sid_infos(&self) -> impl Iterator<Item = &crate::Srv6SidInfo> + '_ {
         self.prefix_sid
             .iter()
             .flat_map(|ps| ps.tlvs.iter())
@@ -221,7 +237,7 @@ impl BgpAttr {
                 PrefixSidTlv::Srv6L3Service(svc) => Some(svc),
                 _ => None,
             })
-            .flat_map(|svc| svc.sids.iter().map(|s| (s.sid, s.behavior)))
+            .flat_map(|svc| svc.sids.iter())
     }
 
     /// The first SRv6 L2 Service SID (value + endpoint behavior) carried

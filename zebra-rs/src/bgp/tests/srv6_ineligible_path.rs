@@ -322,6 +322,130 @@ fn an_invalid_sid_beside_a_valid_one_is_not_used() {
     );
 }
 
+/// A received path with `ps`.
+fn path(ps: PrefixSid, nexthop: BgpNexthop, label: u32) -> BgpRib {
+    let attr = BgpAttr {
+        prefix_sid: Some(ps),
+        nexthop: Some(nexthop),
+        ..Default::default()
+    };
+    let label = Label {
+        label,
+        exp: 0,
+        bos: true,
+    };
+    BgpRib::new(
+        1,
+        Ipv4Addr::new(10, 0, 0, 1),
+        BgpRibType::IBGP,
+        0,
+        0,
+        &attr,
+        Some(label),
+        None,
+        false,
+    )
+}
+
+/// An EVPN SID is judged as it arrived. Put back together from the label
+/// first, its structure no longer says that the transposed part was out of
+/// place, and the wrong SID passes for a whole one.
+#[test]
+fn an_evpn_sid_is_judged_before_it_is_put_back_together() {
+    const BAD: &str = "fccc:ccc1:a1:e00f::";
+    const OWN: &str = "fccc:ccc1:a1:e000::";
+    for behavior in [
+        SRV6_BEHAVIOR_END_DT2U,
+        bgp_packet::SRV6_BEHAVIOR_END_DX2,
+        OPAQUE,
+    ] {
+        let ps = l2(vec![
+            info(BAD, behavior, Some(st(0, 16, 56))),
+            info(OWN, behavior, None),
+        ]);
+        let rib = path(ps, BgpNexthop::Evpn(PE.parse().unwrap()), 0xe00000);
+        let got = if behavior == bgp_packet::SRV6_BEHAVIOR_END_DX2 {
+            evpn_vpws_sid(&rib)
+        } else {
+            evpn_srv6_sid(&rib, SRV6_BEHAVIOR_END_DT2U)
+        };
+        assert_eq!(got, Some(OWN.parse().unwrap()), "{behavior}");
+    }
+}
+
+/// An IPv6 unicast path is encapsulated toward its valid SID, and follows
+/// the reachability of that one. A transposed SID is not valid there.
+#[test]
+fn an_ipv6_path_uses_and_tracks_its_valid_sid() {
+    const BAD: &str = "fccc:ccc1:b1::";
+    const OWN: &str = "fccc:ccc1:a1:e000::";
+    for bad in [oversized(), Some(st(0, 16, 48))] {
+        let ps = l3(vec![
+            info(BAD, SRV6_BEHAVIOR_END_DT46, bad),
+            info(OWN, SRV6_BEHAVIOR_END_DT46, None),
+        ]);
+        let nh = BgpNexthop::Ipv6("2001:db8::11".parse().unwrap());
+        let rib = path(ps, nh, 0);
+        let entry = select_fib_entry_v6(&rib, None, None).expect("an entry");
+        let rib::Nexthop::Uni(uni) = entry.nexthop else {
+            panic!("one next hop");
+        };
+        assert_eq!(uni.segs, [OWN.parse::<Ipv6Addr>().unwrap()], "{bad:?}");
+        assert_eq!(
+            crate::bgp::nht::nht_target(&rib.attr),
+            Some(OWN.parse().unwrap()),
+            "{bad:?}"
+        );
+    }
+}
+
+/// So does a link-local path stay plain, pinned to its interface, when the
+/// only SID that could serve IPv6 is not valid.
+#[test]
+fn a_link_local_ipv6_path_is_pinned_when_its_ipv6_sid_is_not_valid() {
+    let ps = l3(vec![
+        info("fccc:ccc1:b1::", SRV6_BEHAVIOR_END_DT46, oversized()),
+        info(
+            "fccc:ccc1:a1:e000::",
+            bgp_packet::SRV6_BEHAVIOR_END_DT4,
+            None,
+        ),
+    ]);
+    let nh: Ipv6Addr = "fe80::11".parse().unwrap();
+    let rib = path(ps, BgpNexthop::Ipv6(nh), 0);
+    assert_eq!(v6_link_local_egress(&rib.attr, Some(7)), Some((nh, 7)));
+}
+
+/// A VPN path tracks the SID its VRF copy uses. A transposed SID is valid
+/// there, and a path without a valid SID (MUP) tracks its first one.
+#[test]
+fn a_vpn_path_tracks_its_valid_sid() {
+    const FIRST: &str = "fccc:ccc1:b1::";
+    const OWN: &str = "fccc:ccc1:a1::";
+    let vpn = BgpNexthop::Vpnv4(bgp_packet::Vpnv4Nexthop {
+        rd: Default::default(),
+        nhop: PE.parse().unwrap(),
+    });
+    let target = |first: Srv6SidInfo, nh: &BgpNexthop| {
+        let own = info(OWN, SRV6_BEHAVIOR_END_DT46, Some(st(0, 16, 48)));
+        let rib = path(l3(vec![first, own]), nh.clone(), 0xe000);
+        crate::bgp::nht::nht_target(&rib.attr).unwrap().to_string()
+    };
+    let bad = info(FIRST, SRV6_BEHAVIOR_END_DT46, oversized());
+    let good = info(FIRST, SRV6_BEHAVIOR_END_DT46, Some(st(0, 16, 48)));
+    assert_eq!(target(bad.clone(), &vpn), OWN);
+    assert_eq!(target(good, &vpn), FIRST);
+    let mup = path(
+        l3(vec![bad]),
+        BgpNexthop::Ipv6("2001:db8::11".parse().unwrap()),
+        0,
+    );
+    assert_eq!(
+        crate::bgp::nht::nht_target(&mup.attr).unwrap().to_string(),
+        FIRST
+    );
+}
+
 /// `srv6_behavior_recognized` lists the codepoints the IS-IS codec names
 /// and the NEXT-CSID service ones.
 #[test]

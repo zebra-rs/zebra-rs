@@ -599,15 +599,26 @@ pub fn bgp_nexthop_ip(attr: &BgpAttr) -> Option<IpAddr> {
 /// the BGP next-hop. All of a route's NHT sites — register, transport
 /// lookup, re-eval, untrack — must agree, so they all call this.
 ///
+/// Of several SIDs it is the first valid one (RFC 9252 §7), which is one the
+/// FIB may use. A SID is judged here with the widest label field there is,
+/// except on a plain IPv6 next hop, which no VPN or EVPN route has.
+/// A path with no valid SID at all is a MUP one, not judged by that RFC: its
+/// first SID.
+///
 /// Known limitation: for a split End.DT4 + End.DT6 pair this tracks the
-/// FIRST SID regardless of the destination family the FIB steers into
+/// first valid SID regardless of the destination family the FIB steers into
 /// (`srv6_l3_sid_for_dest` there). Both SIDs of one route come from the
 /// same PE's locator in practice, so reachability is equivalent; making
 /// this family-aware would require threading the family through every
 /// register/untrack site in lockstep (a mismatch desyncs the NHT
 /// refcounts), which is not worth it for a same-locator distinction.
 pub fn nht_target(attr: &BgpAttr) -> Option<IpAddr> {
-    if let Some((sid, _behavior)) = attr.srv6_l3_sid() {
+    if let Some(first) = attr.srv6_l3_sid() {
+        let field_bits = match attr.nexthop {
+            Some(BgpNexthop::Ipv6(_)) => 0,
+            _ => bgp_packet::SRV6_TRANSPOSITION_EVPN_BITS,
+        };
+        let (sid, _behavior) = attr.valid_srv6_l3_sids(field_bits).next().unwrap_or(first);
         return Some(IpAddr::V6(sid));
     }
     bgp_nexthop_ip(attr)
