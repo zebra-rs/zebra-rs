@@ -1103,6 +1103,7 @@ mod tests {
                         reserved2: 0,
                         structure: None,
                         unknown_sub_sub_tlvs: Vec::new(),
+                        ignored: false,
                     }],
                     unknown_sub_tlvs: Vec::new(),
                 })],

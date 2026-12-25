@@ -816,6 +816,9 @@ pub fn bgp_nexthop_ip(attr: &BgpAttr) -> Option<IpAddr> {
 /// the BGP next-hop. All of a route's NHT sites — register, transport
 /// lookup, re-eval, untrack — must agree, so they all call this.
 ///
+/// A SID ignored on receipt (RFC 9252 §7) is not tracked: the FIB does not
+/// use it either.
+///
 /// Known limitation: for a split End.DT4 + End.DT6 pair this tracks the
 /// FIRST SID regardless of the destination family the FIB steers into
 /// (`srv6_l3_sid_for_dest` there). Both SIDs of one route come from the
