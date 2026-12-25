@@ -303,6 +303,14 @@ impl ExtCommunityValue {
         })
     }
 
+    /// All 24 bits of an ESI Label EC's label field, which over SRv6 has
+    /// the transposed Argument of the route's SID (RFC 9252 §6.1.1). `None`
+    /// for any non-matching EC.
+    pub fn esi_label_field(&self) -> Option<u32> {
+        self.is_esi_label()
+            .then(|| u32::from_be_bytes([0, self.val[3], self.val[4], self.val[5]]))
+    }
+
     /// Build the E-Tree Extended Community a MAC/IP Advertisement (Type-2)
     /// route carries for a MAC learned on a leaf AC (RFC 8317 §4.1, §6.1):
     /// Leaf-Indication set, Leaf Label zero.

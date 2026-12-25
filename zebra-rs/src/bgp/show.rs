@@ -866,10 +866,13 @@ struct Srv6ServiceSidJson {
 /// An EVPN row's attribute the way the show commands print it: a route
 /// whose originator transposed its SRv6 Service SID (RFC 9252 §4, §6)
 /// shows the whole SID, put back together from the route's 24-bit label
-/// field (Label1, or the PMSI Tunnel label of a Type-3). Every other row
-/// shows its attribute as it is.
-fn evpn_attr_shown(rib: &BgpRib) -> std::borrow::Cow<'_, BgpAttr> {
-    match super::route::evpn_srv6_prefix_sid(rib) {
+/// field (Label1, the PMSI Tunnel label of a Type-3, or the ESI Label EC of
+/// a per-ES Type-1). Every other row shows its attribute as it is.
+pub(super) fn evpn_attr_shown<'a>(
+    prefix: &EvpnPrefix,
+    rib: &'a BgpRib,
+) -> std::borrow::Cow<'a, BgpAttr> {
+    match super::route::evpn_route_srv6_prefix_sid(prefix, rib) {
         Some(std::borrow::Cow::Owned(ps)) => {
             let mut attr = (*rib.attr).clone();
             attr.prefix_sid = Some(ps);
@@ -905,7 +908,7 @@ fn evpn_route_json(rd: &RouteDistinguisher, prefix: &EvpnPrefix, rib: &BgpRib) -
         attrs: common_route_attrs(rib),
         extended_communities: (!ecom.is_empty()).then_some(ecom),
         srv6_sids: {
-            let shown = evpn_attr_shown(rib);
+            let shown = evpn_attr_shown(prefix, rib);
             shown
                 .srv6_l2_sids()
                 .map(sid_json("l2"))
@@ -1750,7 +1753,7 @@ fn show_adj_rib_routes_evpn<D: RibDirection>(
 
                 write_evpn_path_attrs(
                     &mut buf,
-                    &evpn_attr_shown(rib),
+                    &evpn_attr_shown(prefix, rib),
                     rib.is_originated(),
                     path_level_esi(prefix, rib.esi),
                     rib.evpn_gw_ip,
@@ -5945,7 +5948,7 @@ fn show_bgp_evpn(
             // only when the attribute is present.
             write_evpn_path_attrs(
                 &mut buf,
-                &evpn_attr_shown(rib),
+                &evpn_attr_shown(prefix, rib),
                 rib.is_originated(),
                 path_level_esi(prefix, rib.esi),
                 rib.evpn_gw_ip,

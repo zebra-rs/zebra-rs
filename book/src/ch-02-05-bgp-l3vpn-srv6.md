@@ -198,6 +198,16 @@ router bgp {
 * **Turning it off** re-advertises every srv6 VRF's routes with the
   whole SID. No SID changes and no CE session resets.
 
+A route whose SRv6 SIDs are all invalid (RFC 9252 §7) is not used: it is
+logged and handled as a withdrawal, on a route reflector too, so it is not
+passed on. That is a SID Structure of more than 128 bits, a transposed part
+that is wider than the label field or lies outside the SID's parts, or an
+argument on an endpoint behavior zebra-rs does not recognize. The rule holds
+for VPNv4, VPNv6, EVPN and IPv4 / IPv6 unicast, and not for MUP. IPv4 / IPv6
+unicast routes have no label field, so any transposed SID is invalid there. Of
+a valid and an invalid SID on one route, the invalid one is not used: it is
+logged, and passed on as it came.
+
 A PE that does not understand transposition reads the bare locator as
 the SID and drops the traffic into the wrong place. While such PEs (a
 zebra-rs older than this feature among them) are in the network, set

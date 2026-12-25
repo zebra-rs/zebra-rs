@@ -212,7 +212,8 @@ impl BgpAttr {
     /// Every SRv6 L3 Service SID (value + endpoint behavior) carried in
     /// the Prefix-SID attribute, in wire order across all SRv6 L3
     /// Service TLVs and their SID Information sub-TLVs. Empty when the
-    /// attribute is absent or carries no SRv6 L3 Service TLV.
+    /// attribute is absent or carries no SRv6 L3 Service TLV. A SID the
+    /// receiver ignores (RFC 9252 §7) is not among them.
     pub fn srv6_l3_sids(&self) -> impl Iterator<Item = (std::net::Ipv6Addr, u16)> + '_ {
         self.prefix_sid
             .iter()
@@ -221,7 +222,9 @@ impl BgpAttr {
                 PrefixSidTlv::Srv6L3Service(svc) => Some(svc),
                 _ => None,
             })
-            .flat_map(|svc| svc.sids.iter().map(|s| (s.sid, s.behavior)))
+            .flat_map(|svc| svc.sids.iter())
+            .filter(|s| !s.ignored)
+            .map(|s| (s.sid, s.behavior))
     }
 
     /// The first SRv6 L2 Service SID (value + endpoint behavior) carried
@@ -246,7 +249,9 @@ impl BgpAttr {
                 PrefixSidTlv::Srv6L2Service(svc) => Some(svc),
                 _ => None,
             })
-            .flat_map(|svc| svc.sids.iter().map(|s| (s.sid, s.behavior)))
+            .flat_map(|svc| svc.sids.iter())
+            .filter(|s| !s.ignored)
+            .map(|s| (s.sid, s.behavior))
     }
 
     /// Iterate every Color extended community (RFC 9012 §4.3, type
