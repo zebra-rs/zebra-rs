@@ -6494,13 +6494,15 @@ fn route_advertise_batch_addpath<A: BatchAfi>(
         // Withdrawn together, so that none of them is announced for the
         // sake of another ([`withdraw_addpath`]).
         let mut refused = Vec::new();
+        let mut llgr_refused = Vec::new();
         for rib in ribs {
             // RFC 4271 §9.1.2.1: a path whose next-hop does not resolve is
             // not eligible — plain peers never see it, since the selection
             // leaves it out (review finding #23). RFC 9494 §4.3: stale routes
             // only go to LLGR peers.
+            let llgr_blocked = llgr_blocks_advertisement(rib.stale, &peer.cap_recv, afi, safi);
             let sent = rib.nexthop_reachable
-                && !llgr_blocks_advertisement(rib.stale, &peer.cap_recv, afi, safi)
+                && !llgr_blocked
                 && A::advertise_addpath(peer, rd, prefix, rib, bgp);
             // Review finding #17: `rib` replaces the path this peer holds
             // under the same path-id. When the replacement may not go out —
@@ -6510,9 +6512,12 @@ fn route_advertise_batch_addpath<A: BatchAfi>(
             // must be withdrawn, not left standing.
             if !sent && A::addpath_held(peer, rd, prefix, rib.local_id) {
                 refused.push(rib.local_id);
+                if llgr_blocked {
+                    llgr_refused.push(rib.local_id);
+                }
             }
         }
-        withdraw_addpath::<A>(ident, rd, prefix, &refused, bgp, peers);
+        refuse_addpath::<A>(ident, rd, prefix, &refused, &llgr_refused, bgp, peers);
     }
 }
 
@@ -7214,12 +7219,15 @@ trait BatchAfi {
         Self::addpath_held(peer, rd, prefix, id) && !Self::unsent(peer, rd, prefix, id)
     }
     /// Forget `(prefix, id)` toward one peer: drop any queued advertisement
-    /// of it and its Adj-RIB-Out row.
+    /// of it and its Adj-RIB-Out row. `llgr_blocked`: the path is there, but
+    /// LLGR-stale and the peer did not negotiate LLGR; a unicast peer then
+    /// leaves the stale path queued for the rest of its update-group.
     fn forget_path(
         peer: &mut Peer,
         rd: Option<RouteDistinguisher>,
         prefix: Self::Prefix,
         id: u32,
+        llgr_blocked: bool,
         bgp: &mut BgpTop,
     );
     /// Send one peer the withdraw of `(prefix, id)`. `sent`: it was sent the
@@ -7259,6 +7267,20 @@ fn withdraw_addpath<A: BatchAfi>(
     bgp: &mut BgpTop,
     peers: &mut PeerMap,
 ) {
+    refuse_addpath::<A>(ident, rd, prefix, ids, &[], bgp, peers);
+}
+
+/// [`withdraw_addpath`], where the paths `llgr_refused` among `ids` are
+/// LLGR-stale and refused to this peer for not having negotiated LLGR.
+fn refuse_addpath<A: BatchAfi>(
+    ident: usize,
+    rd: Option<RouteDistinguisher>,
+    prefix: A::Prefix,
+    ids: &[u32],
+    llgr_refused: &[u32],
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+) {
     if ids.is_empty() {
         return;
     }
@@ -7268,7 +7290,7 @@ fn withdraw_addpath<A: BatchAfi>(
         .map(|&id| (id, A::addpath_sent(peer, rd, prefix, id)))
         .collect();
     for &(id, _) in &ids {
-        A::forget_path(peer, rd, prefix, id, bgp);
+        A::forget_path(peer, rd, prefix, id, llgr_refused.contains(&id), bgp);
     }
     if ids.iter().any(|&(_, sent)| sent) {
         A::send_queued(ident, rd, prefix, bgp, peers);
@@ -7339,13 +7361,19 @@ impl BatchAfi for V4Batch {
             };
             peer.send_vpnv4(vpnv4_nlri, attr, true);
         } else {
-            let source_ident = new_best.map(|b| b.ident).unwrap_or(peer.ident);
+            let queued = new_best.map_or(
+                super::update_group::Queued {
+                    source_ident: peer.ident,
+                    llgr_stale: false,
+                },
+                super::update_group::Queued::path,
+            );
             let group_id = peer.update_group_id.get(&afi_safi).cloned();
             if let Some(gid) = group_id
                 && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                 && let Some(group) = af.group_by_id_mut(&gid)
             {
-                super::update_group::send_ipv4(group, nlri, attr, source_ident, bgp.tx, true);
+                super::update_group::send_ipv4(group, nlri, attr, queued, bgp.tx, true);
             } else {
                 tracing::warn!(
                     peer = %peer.address,
@@ -7438,7 +7466,14 @@ impl BatchAfi for V4Batch {
                 && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                 && let Some(group) = af.group_by_id_mut(&gid)
             {
-                super::update_group::send_ipv4(group, nlri, attr, rib.ident, bgp.tx, true);
+                super::update_group::send_ipv4(
+                    group,
+                    nlri,
+                    attr,
+                    super::update_group::Queued::path(rib),
+                    bgp.tx,
+                    true,
+                );
             } else {
                 tracing::warn!(
                     peer = %peer.address,
@@ -7467,6 +7502,7 @@ impl BatchAfi for V4Batch {
         rd: Option<RouteDistinguisher>,
         prefix: Ipv4Net,
         id: u32,
+        llgr_blocked: bool,
         bgp: &mut BgpTop,
     ) {
         if let Some(rd) = rd {
@@ -7475,13 +7511,21 @@ impl BatchAfi for V4Batch {
         } else {
             peer.unsent.v4.remove(&(prefix, id));
             // Group cache cleanup. Idempotent across a peer loop: the
-            // first member cleans the bucket, later ones find it gone.
+            // first member cleans the bucket, later ones find it gone. The
+            // queue is the group's: an LLGR refusal, which is this peer's
+            // alone, must not take the path from the other members.
             let afi_safi = AfiSafi::new(Afi::Ip, Safi::Unicast);
             if let Some(gid) = peer.update_group_id.get(&afi_safi).cloned()
                 && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                 && let Some(group) = af.group_by_id_mut(&gid)
             {
-                super::update_group::cache_remove_ipv4(group, prefix, id);
+                super::update_group::cache_remove_refused_ipv4(
+                    group,
+                    peer.ident,
+                    prefix,
+                    id,
+                    llgr_blocked,
+                );
             }
         }
         peer.adj_out.remove(rd, prefix, id);
@@ -7625,13 +7669,19 @@ impl BatchAfi for V6Batch {
                 let add_path = peer.opt.is_add_path_send(afi, safi);
                 peer.adj_out.v6.record_out(prefix, rib, add_path);
             }
-            let source_ident = new_best.map(|b| b.ident).unwrap_or(peer.ident);
+            let queued = new_best.map_or(
+                super::update_group::Queued {
+                    source_ident: peer.ident,
+                    llgr_stale: false,
+                },
+                super::update_group::Queued::path,
+            );
             let group_id = peer.update_group_id.get(&afi_safi).cloned();
             if let Some(gid) = group_id
                 && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                 && let Some(group) = af.group_by_id_mut(&gid)
             {
-                super::update_group::send_ipv6(group, nlri, attr, source_ident, bgp.tx, true);
+                super::update_group::send_ipv6(group, nlri, attr, queued, bgp.tx, true);
             } else {
                 tracing::warn!(
                     peer = %peer.address,
@@ -7740,7 +7790,14 @@ impl BatchAfi for V6Batch {
                 && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                 && let Some(group) = af.group_by_id_mut(&gid)
             {
-                super::update_group::send_ipv6(group, nlri, attr.clone(), rib.ident, bgp.tx, true);
+                super::update_group::send_ipv6(
+                    group,
+                    nlri,
+                    attr.clone(),
+                    super::update_group::Queued::path(rib),
+                    bgp.tx,
+                    true,
+                );
                 // Record the advertised (post-policy) form, as the VPNv6
                 // arm above and the candidate loop of
                 // `route_advertise_to_peers_v6` do — not the Loc-RIB's
@@ -7779,6 +7836,7 @@ impl BatchAfi for V6Batch {
         rd: Option<RouteDistinguisher>,
         prefix: Ipv6Net,
         id: u32,
+        llgr_blocked: bool,
         bgp: &mut BgpTop,
     ) {
         match rd {
@@ -7795,7 +7853,13 @@ impl BatchAfi for V6Batch {
                     && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                     && let Some(group) = af.group_by_id_mut(&gid)
                 {
-                    super::update_group::cache_remove_ipv6(group, prefix, id);
+                    super::update_group::cache_remove_refused_ipv6(
+                        group,
+                        peer.ident,
+                        prefix,
+                        id,
+                        llgr_blocked,
+                    );
                 }
                 peer.unsent.v6.remove(&(prefix, id));
                 peer.adj_out.v6.remove(prefix, id);
@@ -9766,7 +9830,7 @@ fn route_soft_out_peer_table(
             let peer = peers.get_mut_by_idx(peer_idx).expect("peer exists");
             for id in ids {
                 let sent = V4Batch::addpath_sent(peer, rd, prefix, id);
-                V4Batch::forget_path(peer, rd, prefix, id, bgp);
+                V4Batch::forget_path(peer, rd, prefix, id, false, bgp);
                 V4Batch::send_withdraw(peer, rd, prefix, id, sent, bgp);
             }
         }
@@ -11861,7 +11925,7 @@ fn route_rtc_reconcile_vpnv4(peer_idx: usize, bgp: &mut BgpTop, peers: &mut Peer
         .collect();
     for &(rd, prefix, id) in &unselected {
         if add_path {
-            V4Batch::forget_path(peer, Some(rd), prefix, id, bgp);
+            V4Batch::forget_path(peer, Some(rd), prefix, id, false, bgp);
         } else {
             V4Batch::withdraw(peer, Some(rd), prefix, None, bgp);
         }
@@ -11900,7 +11964,7 @@ fn route_rtc_reconcile_vpnv6(peer_idx: usize, bgp: &mut BgpTop, peers: &mut Peer
         .collect();
     for &(rd, prefix, id) in &unselected {
         if add_path {
-            V6Batch::forget_path(peer, Some(rd), prefix, id, bgp);
+            V6Batch::forget_path(peer, Some(rd), prefix, id, false, bgp);
         } else {
             V6Batch::withdraw(peer, Some(rd), prefix, None, bgp);
         }
@@ -18921,11 +18985,14 @@ pub(super) fn route_advertise_to_peers_v6(
             .map(|c| c.iter().map(|r| r.local_id).collect())
             .unwrap_or_default();
         let mut newly: BTreeSet<u32> = BTreeSet::new();
+        // Refused to this peer alone, not to its update-group.
+        let mut llgr_refused = Vec::new();
         for cand in &all_cands {
             if cand.ident == peer.ident {
                 continue; // split-horizon
             }
             if llgr_blocks_advertisement(cand.stale, &peer.cap_recv, afi, safi) {
+                llgr_refused.push(cand.local_id);
                 continue;
             }
             let Some((nlri, attr)) = route_update_ipv6(peer, &prefix, cand, bgp, true) else {
@@ -18954,16 +19021,13 @@ pub(super) fn route_advertise_to_peers_v6(
             let mut sent = cand.clone();
             sent.attr = attr.clone();
             // The peer has this path as it is, or will when the queue is
-            // flushed: another path of the prefix changed. A stale one is
-            // sent again, for a member without LLGR takes it out of the
-            // queue the group shares.
+            // flushed: another path of the prefix changed. One that turned
+            // stale is queued again even if the policy hides that: who of
+            // the group may be sent it has changed.
             let rows = peer.adj_out.v6.0.get(&prefix);
-            if !cand.stale
-                && rows
-                    .into_iter()
-                    .flatten()
-                    .any(|row| row.local_id == cand.local_id && same_sent(row, &sent))
-            {
+            if rows.into_iter().flatten().any(|row| {
+                row.local_id == cand.local_id && row.stale == cand.stale && same_sent(row, &sent)
+            }) {
                 peer.adj_out.v6.record_out(prefix, sent, true);
                 newly.insert(cand.local_id);
                 continue;
@@ -18972,7 +19036,14 @@ pub(super) fn route_advertise_to_peers_v6(
                 && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                 && let Some(group) = af.group_by_id_mut(gid)
             {
-                super::update_group::send_ipv6(group, nlri, attr, cand.ident, bgp.tx, true);
+                super::update_group::send_ipv6(
+                    group,
+                    nlri,
+                    attr,
+                    super::update_group::Queued::path(cand),
+                    bgp.tx,
+                    true,
+                );
             } else {
                 tracing::warn!(
                     peer = %peer.address,
@@ -18987,7 +19058,7 @@ pub(super) fn route_advertise_to_peers_v6(
             newly.insert(cand.local_id);
         }
         let gone: Vec<u32> = was.into_iter().filter(|id| !newly.contains(id)).collect();
-        withdraw_addpath::<V6Batch>(ident, None, prefix, &gone, bgp, peers);
+        refuse_addpath::<V6Batch>(ident, None, prefix, &gone, &llgr_refused, bgp, peers);
     }
 }
 

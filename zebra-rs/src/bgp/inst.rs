@@ -10620,6 +10620,10 @@ mod tests {
 mod addpath_announce_first_tests;
 
 #[cfg(test)]
+#[path = "tests/addpath_llgr_shared_queue.rs"]
+mod addpath_llgr_shared_queue_tests;
+
+#[cfg(test)]
 #[path = "tests/addpath_local_routes.rs"]
 mod addpath_local_routes_tests;
 
