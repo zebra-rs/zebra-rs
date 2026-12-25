@@ -81,6 +81,8 @@ Feature: BGP routes that hold each other's next hops do not come and go for ever
     When I wait 5 seconds
     Then command "python3 tests/scripts/route_churn_count.py 5 10.11.0.0/16" in namespace "r1" should not contain "CHURN"
     And command "python3 tests/scripts/route_churn_count.py 5 10.12.0.0/16" in namespace "r1" should not contain "CHURN"
+    # The pings below pass over the static route as well.
+    And command "python3 tests/scripts/installed_count.py bgp 10.11.0.0/16 10.12.0.0/16" in namespace "r1" should eventually contain "installed 1 of 2"
     And ping from "r1" to "10.11.0.1" should eventually succeed
     And ping from "r1" to "10.12.0.1" should eventually succeed
     And ping from "r1" to "10.99.0.1" should eventually succeed
