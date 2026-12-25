@@ -1,0 +1,33 @@
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.8/32
+  ipv6:
+    address: 2001:db8::8/128
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:8::/48
+    behavior: usid
+router:
+  isis:
+    net: 49.0000.0000.0000.0008.00
+    is-type: level-2
+    hostname: a8
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: lo
+      circuit-type: level-2
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true
+    - if-name: va8ns
+      circuit-type: level-2
+      metric: 10
+      ipv4:
+        enabled: true
+      ipv6:
+        enabled: true

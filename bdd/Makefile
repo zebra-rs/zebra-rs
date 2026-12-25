@@ -474,6 +474,10 @@ isis_srv6_base:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@isis_srv6_base"
 
+isis_srv6_large_lan:
+	mkdir -p allure-results
+	$(CUCUMBER) -- --concurrency=1 --tags "@isis_srv6_large_lan"
+
 isis_fragmentation_ipv6:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@isis_fragmentation_ipv6"

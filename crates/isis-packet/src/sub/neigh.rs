@@ -44,7 +44,7 @@ impl IsisTlvExtIsReach {
     /// saturates at 255 by design; this is the packer's source of
     /// truth for probing a not-yet-split TLV without serializing it.
     pub fn value_wire_len(&self) -> usize {
-        self.entries.iter().map(|e| e.len() as usize).sum()
+        self.entries.iter().map(|e| e.wire_len()).sum()
     }
 }
 
@@ -94,7 +94,7 @@ impl ParseBe<IsisTlvMtIsReach> for IsisTlvMtIsReach {
 impl IsisTlvMtIsReach {
     /// See `IsisTlvExtIsReach::value_wire_len` — plus the 2-byte MT ID.
     pub fn value_wire_len(&self) -> usize {
-        2 + self.entries.iter().map(|e| e.len() as usize).sum::<usize>()
+        2 + self.entries.iter().map(|e| e.wire_len()).sum::<usize>()
     }
 }
 
@@ -220,10 +220,12 @@ impl IsisTlvExtIsReachEntry {
     }
 
     fn len(&self) -> u8 {
-        // 11 is the entry length without sub-TLVs. usize + min keeps the
-        // packer's wire_len() probe of an over-full entry debug-safe
-        // (see `IsisTlvExtIsReach::len`).
-        (11 + self.sub_len()).min(255) as u8
+        self.wire_len().min(255) as u8
+    }
+
+    /// The entry's true length in bytes, unsaturated: 11 without sub-TLVs.
+    fn wire_len(&self) -> usize {
+        11 + self.sub_len()
     }
 
     fn sub_len(&self) -> usize {

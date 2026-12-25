@@ -791,6 +791,12 @@ impl TlvEmitter for IsisTlvIpv6Reach {
     }
 }
 
+impl From<IsisTlvSrv6> for IsisTlv {
+    fn from(tlv: IsisTlvSrv6) -> Self {
+        IsisTlv::Srv6(tlv)
+    }
+}
+
 impl From<IsisTlvIpv6Reach> for IsisTlv {
     fn from(tlv: IsisTlvIpv6Reach) -> Self {
         IsisTlv::Ipv6Reach(tlv)
@@ -1378,10 +1384,11 @@ pub struct Srv6Locator {
 }
 
 impl Srv6Locator {
-    fn len(&self) -> u8 {
+    /// The entry's true length in bytes, unsaturated.
+    fn wire_len(&self) -> usize {
         // Metric(4)+Flags(1)+Algo(1)+PrefixLen(1)+Locator+SubLen(1)+Subs
         let sub_len: usize = self.subs.iter().map(|sub| sub.len() as usize + 2).sum();
-        (4 + 1 + 1 + 1 + psize(self.locator.prefix_len()) + 1 + sub_len).min(255) as u8
+        4 + 1 + 1 + 1 + psize(self.locator.prefix_len()) + 1 + sub_len
     }
 
     fn emit(&self, buf: &mut BytesMut) {
@@ -1457,11 +1464,7 @@ impl IsisTlvSrv6 {
     /// See `IsisTlvExtIpReach::value_wire_len` — plus the 2-byte MT
     /// header.
     pub fn value_wire_len(&self) -> usize {
-        2 + self
-            .locators
-            .iter()
-            .map(|l| l.len() as usize)
-            .sum::<usize>()
+        2 + self.locators.iter().map(|l| l.wire_len()).sum::<usize>()
     }
 }
 
@@ -1473,12 +1476,7 @@ impl TlvEmitter for IsisTlvSrv6 {
     fn len(&self) -> u8 {
         // See note on `IsisTlvExtIsReach::len` — saturate so the packer's
         // wire_len() probe of a not-yet-split TLV stays debug-safe.
-        let len: usize = self
-            .locators
-            .iter()
-            .map(|locator| locator.len() as usize)
-            .sum();
-        (len + 2).min(255) as u8
+        self.value_wire_len().min(255) as u8
     }
 
     fn emit(&self, buf: &mut BytesMut) {
