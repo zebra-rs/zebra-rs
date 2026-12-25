@@ -88,7 +88,7 @@ EVPN row in `bgp-evpn-support-status.md` is claimed.
 | Algorithm negotiation (unanimity, else fall back to Alg 0) | `ethernet_segment.rs:217` |
 | AC-DF (RFC 8584 §4): unanimity gate + per-(EVI,tag) candidate narrowing | `ethernet_segment.rs:502`; `route.rs:19562,19604` |
 | E-LAN DF verdict per `(ESI, VNI)`, teed to cradle as `EsRole{df, single_active}` | `ethernet_segment.rs:453`; `route.rs:19216`; `rib/inst.rs:514` |
-| Startup hold (`df-election startup-delay`): withholds Type-4 + per-ES A-D, re-originates on expiry | `ethernet_segment.rs:169`; `route.rs:19432,19683` |
+| Startup hold (`df-election startup-delay`): withholds Type-4 + per-ES and per-EVI A-D, re-originates on expiry | `ethernet_segment.rs:169`; `route.rs:19432,19683` |
 | ES nexthop group per `(ESI, bd)`, single-active ⇒ ordered DF-first, rest = pre-installed backup path | `route.rs:19061`; `ethernet_segment.rs:472`; `rib/inst.rs:535` |
 | Single-active primary **inferred** from selected Type-2 counts | `route.rs:19170` |
 | Split horizon (local bias / ESI label), LAG-as-port, MPLS ESI labels | merged; see the dataplane doc |
@@ -439,8 +439,8 @@ state; each becomes an assertion or a test in phase 3.
 
 ### 5.1 The window we are closing
 
-Today: `startup-delay` makes a joining PE **withhold** its Type-4 and per-ES
-A-D (`evpn_originate_es_routes()`, `route.rs:19410`) for N seconds, then
+Today: `startup-delay` makes a joining PE **withhold** its Type-4, per-ES and
+per-EVI A-D (`evpn_originate_es_routes()`, `route.rs:19410`) for N seconds, then
 originate. The peers re-elect the moment the routes land. So the transition
 instant is "whenever BGP happened to deliver", and the incumbent DF and the
 new DF change roles independently — under single-active that is either a

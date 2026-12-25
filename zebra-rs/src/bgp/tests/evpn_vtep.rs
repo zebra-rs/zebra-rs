@@ -2129,6 +2129,15 @@ fn rib_link(index: u32, name: &str, vni: Option<u32>) -> crate::rib::Link {
     }
 }
 
+/// A bridge, in the default VRF.
+fn rib_bridge(index: u32, name: &str) -> crate::rib::Link {
+    crate::rib::Link {
+        bridge: true,
+        master: None,
+        ..rib_link(index, name, None)
+    }
+}
+
 /// A PE with EVPN over VXLAN advertising VNI 100 from VTEP `RID`, whose
 /// bridge holds `vxlan100` (ifindex 9), the E-Tree leaf AC `ce1` (7) and
 /// the root AC `ce2` (8).
@@ -3701,7 +3710,7 @@ fn bgp_with_segment() -> Bgp {
             ..Default::default()
         },
     );
-    bgp.process_rib_msg(RibRx::LinkAdd(rib_link(5, "br5", None)));
+    bgp.process_rib_msg(RibRx::LinkAdd(rib_bridge(5, "br5")));
     use netlink_packet_route::link::LinkFlags;
     let mut link = rib_link(7, "ce1", None);
     link.flags = LinkFlags::Up | LinkFlags::LowerUp;
@@ -3734,12 +3743,12 @@ async fn per_es_ad_carries_the_route_targets_of_the_segment_evis() {
     let both = routes_with(&bgp, [(0, vec![100, 200])]);
     assert_eq!(per_es_ad(&bgp), both);
 
-    bgp.evpn_withdraw_es_routes(ESI, IpAddr::V4(RID));
+    bgp.process_rib_msg(RibRx::LinkDown(7));
     assert!(per_es_ad(&bgp).is_empty());
     bgp.local_rib.ad_es_dirty = true;
     bgp.event_upkeep();
     assert!(per_es_ad(&bgp).is_empty(), "a withheld route stays so");
-    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    bgp.process_rib_msg(RibRx::LinkUp(7));
     assert_eq!(per_es_ad(&bgp), both);
 
     port_evis(&mut bgp, [100]);
@@ -3878,13 +3887,16 @@ async fn an_evi_change_moves_no_other_route_target_to_another_per_es_ad() {
     assert!(view.routes.is_empty());
 }
 
-/// A commit that moves the segment to another port withdraws no per-ES A-D,
+/// A commit that moves the segment to another port withdraws no A-D route,
 /// though it deletes the old port first. Its end takes off what is gone.
 #[tokio::test]
-async fn a_port_change_in_one_commit_withdraws_no_per_es_ad() {
+async fn a_port_change_in_one_commit_withdraws_no_a_d_route() {
     use crate::config::ConfigOp;
     let mut bgp = bgp_with_segment();
-    bgp.process_rib_msg(RibRx::LinkAdd(rib_link(8, "ce2", None)));
+    use netlink_packet_route::link::LinkFlags;
+    let mut link = rib_link(8, "ce2", None);
+    link.flags = LinkFlags::Up | LinkFlags::LowerUp;
+    bgp.process_rib_msg(RibRx::LinkAdd(link));
     bgp.process_rib_msg(RibRx::L2PortEvis {
         ifindex: 8,
         vnis: (300..=600).collect(),
@@ -3894,6 +3906,7 @@ async fn a_port_change_in_one_commit_withdraws_no_per_es_ad() {
     port_evis(&mut bgp, 1..=600);
     view.read(&mut bgp, true);
     assert_eq!(view.routes.len(), 3);
+    assert_eq!(segment_route_counts(&bgp), [1, 3, 600]);
 
     let interface = "ethernet-segment/interface";
     bgp.commit_open = true;
@@ -3903,6 +3916,7 @@ async fn a_port_change_in_one_commit_withdraws_no_per_es_ad() {
     evpn_config(&mut bgp, mode, &["es1", "single-active"], ConfigOp::Set);
     evpn_config(&mut bgp, interface, &["es1", "ce2"], ConfigOp::Set);
     assert_eq!(view.read(&mut bgp, false), 0, "a withdrawal in the commit");
+    assert_eq!(segment_route_counts(&bgp), [1, 3, 600]);
     bgp.commit_open = false;
     bgp.event_upkeep();
     view.read(&mut bgp, true);
@@ -3911,6 +3925,7 @@ async fn a_port_change_in_one_commit_withdraws_no_per_es_ad() {
         [(1, (300..=512).collect()), (2, (513..=600).collect())],
     );
     assert_eq!(view.routes, left);
+    assert_eq!(segment_route_counts(&bgp), [1, 2, 301]);
 }
 
 /// Inside a commit an EVI does not change the per-ES A-Ds, and its end
@@ -3950,6 +3965,7 @@ async fn the_end_of_a_commit_settles_the_per_es_ads() {
 async fn an_evi_change_keeps_the_mode_and_next_hop_of_the_per_es_ad() {
     let mut bgp = bgp_with_segment();
     let vtep: IpAddr = "10.0.0.99".parse().unwrap();
+    bgp.evpn_vtep_source = Some(vtep);
     bgp.ethernet_segments
         .get_mut("es1")
         .unwrap()
@@ -4165,27 +4181,34 @@ async fn the_per_evi_ad_follows_the_encapsulation() {
     assert!(rx.try_recv().is_err(), "an equal route is not sent");
 }
 
-/// The Type-4 and the per-ES A-Ds we originate for `ESI`: RD and next hop.
-fn es_and_per_es(bgp: &Bgp) -> [Vec<(RouteDistinguisher, IpAddr)>; 2] {
-    let mut out = [vec![], vec![]];
+/// The Type-4, the per-ES A-Ds and the per-EVI A-Ds, a VPWS service's
+/// too, we originate for `ESI`: RD and next hop.
+fn segment_routes(bgp: &Bgp) -> [Vec<(RouteDistinguisher, IpAddr)>; 3] {
+    let mut out = [vec![], vec![], vec![]];
     for (rd, table) in &bgp.local_rib.evpn {
         for (prefix, rib) in &table.selected {
             let Some(BgpNexthop::Evpn(nexthop)) = rib.attr.nexthop else {
                 continue;
             };
-            match prefix {
+            let kind = match prefix {
                 EvpnPrefix::EthernetSeg { esi, orig } if *esi == ESI => {
                     assert_eq!(*orig, nexthop);
-                    out[0].push((*rd, nexthop))
+                    0
                 }
-                EvpnPrefix::EthernetAd { esi, eth_tag } if *esi == ESI && *eth_tag == MAX_ET => {
-                    out[1].push((*rd, nexthop))
+                EvpnPrefix::EthernetAd { esi, eth_tag } if *esi == ESI => {
+                    1 + usize::from(*eth_tag != MAX_ET)
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            out[kind].push((*rd, nexthop));
         }
     }
     out
+}
+
+/// How many of each `segment_routes` there are.
+fn segment_route_counts(bgp: &Bgp) -> [usize; 3] {
+    segment_routes(bgp).map(|routes| routes.len())
 }
 
 /// `show` knows this PE by its `vtep-source`, as the election does.
@@ -4219,13 +4242,13 @@ async fn a_router_id_change_keeps_the_vtep_source_of_the_es_routes() {
     );
     let at = |id| {
         let route = (rd_from_router_id_vni(id, 0).unwrap(), vtep.parse().unwrap());
-        [vec![route], vec![route]]
+        [vec![route], vec![route], vec![]]
     };
-    assert_eq!(es_and_per_es(&bgp), at(RID));
+    assert_eq!(segment_routes(&bgp), at(RID));
     let id = Ipv4Addr::new(192, 0, 2, 9);
     bgp.set_router_id(id);
     bgp.event_upkeep();
-    assert_eq!(es_and_per_es(&bgp), at(id));
+    assert_eq!(segment_routes(&bgp), at(id));
 }
 
 /// What takes a segment's routes back takes the per-EVI A-Ds along, and what
@@ -4266,4 +4289,295 @@ async fn the_per_evi_ad_comes_back_with_the_es_routes() {
     bgp.set_router_id(id);
     bgp.event_upkeep();
     assert_eq!(rds(&bgp), vec![rd_from_router_id_vni(id, 100).unwrap()]);
+}
+
+/// A segment moved to a port that is down has lost its routes, and has them
+/// again on a port that is up.
+#[tokio::test]
+async fn the_es_routes_follow_the_state_of_a_new_port() {
+    use crate::config::ConfigOp;
+    let mut bgp = bgp_with_segment();
+    bgp.process_rib_msg(RibRx::LinkAdd(rib_link(8, "ce2", None)));
+    bgp.process_rib_msg(RibRx::LinkDown(8));
+    port_evis(&mut bgp, [100]);
+    // Whether the datapath was last told that this PE is the DF in EVI 100.
+    let df = |bgp: &Bgp| {
+        bgp.es_df_sent[&ESI]
+            .roles
+            .get(&100)
+            .is_some_and(|(df, _)| *df)
+    };
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 1]);
+    let interface = "ethernet-segment/interface";
+    evpn_config(&mut bgp, interface, &["es1", "ce2"], ConfigOp::Set);
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0], "ce2 is down");
+    assert!(!df(&bgp));
+    // Without a port the segment is not held, but the commit gives it one.
+    bgp.commit_open = true;
+    evpn_config(&mut bgp, interface, &["es1"], ConfigOp::Delete);
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0], "in the commit");
+    evpn_config(&mut bgp, interface, &["es1", "ce2"], ConfigOp::Set);
+    bgp.commit_open = false;
+    bgp.event_upkeep();
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0], "ce2 is still down");
+    evpn_config(&mut bgp, interface, &["es1", "ce1"], ConfigOp::Set);
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 1]);
+    assert!(df(&bgp));
+    evpn_config(&mut bgp, interface, &["es1"], ConfigOp::Delete);
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 0], "no port, so no EVI");
+}
+
+/// A segment that lost its routes with its port does not get them back by
+/// losing the `interface` too, or by naming a link that does not exist yet:
+/// this PE could be elected DF and has nowhere to forward to.
+#[tokio::test]
+async fn a_segment_without_a_port_gets_no_routes_back() {
+    use crate::config::ConfigOp::{Delete, Set};
+    use netlink_packet_route::link::LinkFlags;
+    let interface = "ethernet-segment/interface";
+    let mut bgp = bgp_with_segment();
+    port_evis(&mut bgp, [100]);
+    bgp.process_rib_msg(RibRx::LinkDown(7));
+    bgp.event_upkeep();
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0]);
+    evpn_config(&mut bgp, interface, &["es1"], Delete);
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0], "no port");
+    evpn_config(&mut bgp, interface, &["es1", "ce9"], Set);
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0], "no such port yet");
+    // It appears, in no bridge: a VPWS service may use it.
+    let mut link = rib_link(9, "ce9", None);
+    link.master = None;
+    link.flags = LinkFlags::Up | LinkFlags::LowerUp;
+    bgp.process_rib_msg(RibRx::LinkAdd(link));
+    bgp.event_upkeep();
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 0]);
+
+    // One that is without a port all along has them, for a VPWS service that
+    // names it, and keeps them over a startup hold.
+    evpn_config(&mut bgp, interface, &["es1"], Delete);
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 0]);
+    let delay = "ethernet-segment/df-election/startup-delay";
+    evpn_config(&mut bgp, delay, &["es1", "60"], Set);
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0]);
+    let until = bgp.ethernet_segments["es1"].hold_until.unwrap();
+    bgp.es_hold_expired("es1", until);
+    bgp.event_upkeep();
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 0]);
+}
+
+/// RFC 7432 §8.4: a per-EVI A-D is of no use without the per-ES one, so the
+/// startup hold withholds it as well, whatever the port joins meanwhile.
+#[tokio::test]
+async fn a_startup_hold_withholds_the_per_evi_ads() {
+    use crate::config::ConfigOp;
+    let mut bgp = bgp_with_segment();
+    let delay = "ethernet-segment/df-election/startup-delay";
+    evpn_config(&mut bgp, delay, &["es1", "60"], ConfigOp::Set);
+    port_evis(&mut bgp, [100, 200]);
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0]);
+    let until = bgp.ethernet_segments["es1"].hold_until.unwrap();
+    bgp.es_hold_expired("es1", until);
+    bgp.event_upkeep();
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 2]);
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![100, 200])]));
+}
+
+/// The routes of a segment move together to a new router-id or
+/// `vtep-source`, those of an EVI without a VXLAN device too, and a deleted
+/// EVI leaves none behind. Nor does a deleted segment.
+#[tokio::test]
+async fn no_segment_route_keeps_an_old_source() {
+    use crate::config::ConfigOp;
+    let mut bgp = bgp_with_segment();
+    evpn_config(&mut bgp, "evi/bridge", &["500", "br5"], ConfigOp::Set);
+    evpn_config(&mut bgp, "vpws/evi", &["e1", "300"], ConfigOp::Set);
+    evpn_config(&mut bgp, "vpws/interface", &["e1", "ce1"], ConfigOp::Set);
+    evpn_config(
+        &mut bgp,
+        "vpws/local-service-id",
+        &["e1", "1"],
+        ConfigOp::Set,
+    );
+    evpn_config(
+        &mut bgp,
+        "vpws/remote-service-id",
+        &["e1", "2"],
+        ConfigOp::Set,
+    );
+    let check = |bgp: &Bgp, evis: &[u32], source: &str| {
+        let source: IpAddr = source.parse().unwrap();
+        let at = |evi: &u32| (rd_from_router_id_vni(bgp.router_id, *evi).unwrap(), source);
+        let expected = [vec![at(&0)], vec![at(&0)], evis.iter().map(at).collect()];
+        assert_eq!(segment_routes(bgp), expected);
+    };
+    let rid = RID.to_string();
+    check(&bgp, &[300, 500], &rid);
+    bgp.set_router_id(Ipv4Addr::new(192, 0, 2, 9));
+    bgp.event_upkeep();
+    check(&bgp, &[300, 500], "192.0.2.9");
+    evpn_config(&mut bgp, "vtep-source", &["192.0.2.7"], ConfigOp::Set);
+    check(&bgp, &[300, 500], "192.0.2.7");
+    bgp.set_router_id(RID);
+    bgp.event_upkeep();
+    check(&bgp, &[300, 500], "192.0.2.7");
+    evpn_config(&mut bgp, "evi", &["500"], ConfigOp::Delete);
+    check(&bgp, &[300], "192.0.2.7");
+    evpn_config(&mut bgp, "evi/bridge", &["500", "br5"], ConfigOp::Set);
+    check(&bgp, &[300, 500], "192.0.2.7");
+    // The VXLAN device of an EVI is gone before the port's EVIs change.
+    bgp.process_rib_msg(RibRx::VxlanAdd {
+        vni: 100,
+        vtep_local: "192.0.2.7".parse().unwrap(),
+    });
+    port_evis(&mut bgp, [100]);
+    check(&bgp, &[100, 300, 500], "192.0.2.7");
+    bgp.process_rib_msg(RibRx::VxlanDel { vni: 100 });
+    port_evis(&mut bgp, []);
+    check(&bgp, &[300, 500], "192.0.2.7");
+    evpn_config(&mut bgp, "vpws", &["e1"], ConfigOp::Delete);
+    evpn_config(&mut bgp, "ethernet-segment", &["es1"], ConfigOp::Delete);
+    assert_eq!(segment_route_counts(&bgp), [0, 0, 0]);
+}
+
+/// Two segments may have the same ESI: deleting one leaves the routes of the
+/// other.
+#[tokio::test]
+async fn a_segment_keeps_its_routes_when_its_twin_is_deleted() {
+    use crate::config::ConfigOp::{Delete, Set};
+    let mut bgp = bgp_with_segment();
+    let twin = bgp.ethernet_segments["es1"].clone();
+    bgp.ethernet_segments.insert("es2".to_string(), twin);
+    evpn_config(&mut bgp, "evi/bridge", &["500", "br5"], Set);
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 1]);
+    evpn_config(&mut bgp, "ethernet-segment", &["es2"], Delete);
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 1]);
+}
+
+/// An EVI deleted in a commit takes its per-EVI A-D off at the end of it.
+#[tokio::test]
+async fn an_evi_deleted_in_a_commit_is_gone_at_its_end() {
+    use crate::config::ConfigOp::{Delete, Set};
+    let mut bgp = bgp_with_segment();
+    evpn_config(&mut bgp, "evi/bridge", &["500", "br5"], Set);
+    evpn_config(&mut bgp, "evi/bridge", &["501", "br5"], Set);
+    bgp.commit_open = true;
+    evpn_config(&mut bgp, "evi", &["500"], Delete);
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 2]);
+    bgp.commit_open = false;
+    bgp.event_upkeep();
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 1]);
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![501])]));
+}
+
+/// A segment that moves off a down port joins the election again, and one that
+/// moves to a down port leaves it: a VPWS service on the segment follows.
+#[tokio::test]
+async fn a_port_change_re_elects_the_services_of_the_segment() {
+    use super::super::ethernet_segment::VpwsRole;
+    use crate::config::ConfigOp::Set;
+    let mut bgp = bgp_with_segment();
+    bgp.process_rib_msg(RibRx::LinkAdd(rib_link(8, "ce2", None)));
+    bgp.process_rib_msg(RibRx::LinkDown(8));
+    // The other PE's Type-4: with the even service id it is the DF.
+    let pe: IpAddr = "10.0.0.1".parse().unwrap();
+    let mut attr = BgpAttr::new();
+    attr.nexthop = Some(BgpNexthop::Evpn(pe));
+    let id = Ipv4Addr::new(10, 0, 0, 1);
+    let typ = BgpRibType::EBGP;
+    let rib = BgpRib::new(1, id, typ, 0, 0, &attr, None, None, false);
+    let rd: RouteDistinguisher = "65001:0".parse().unwrap();
+    let prefix = EvpnPrefix::EthernetSeg { esi: ESI, orig: pe };
+    bgp.local_rib.update_evpn(rd, prefix, rib);
+    let mode = "ethernet-segment/redundancy-mode";
+    evpn_config(&mut bgp, mode, &["es1", "single-active"], Set);
+    evpn_config(&mut bgp, "vpws/evi", &["e1", "300"], Set);
+    evpn_config(&mut bgp, "vpws/interface", &["e1", "ce9"], Set);
+    evpn_config(&mut bgp, "vpws/ethernet-segment", &["e1", "es1"], Set);
+    evpn_config(&mut bgp, "vpws/local-service-id", &["e1", "2"], Set);
+    evpn_config(&mut bgp, "vpws/remote-service-id", &["e1", "1"], Set);
+    let role = |bgp: &Bgp| bgp.local_rib.evpn_vpws.services["e1"].role;
+    let interface = "ethernet-segment/interface";
+    for (port, expected) in [
+        ("ce2", VpwsRole::NonDesignated),
+        ("ce1", VpwsRole::Backup),
+        ("ce2", VpwsRole::NonDesignated),
+    ] {
+        evpn_config(&mut bgp, interface, &["es1", port], Set);
+        assert_eq!(role(&bgp), expected, "{port}");
+    }
+}
+
+/// A bridge that joins a VRF is no longer among the links BGP is told of. Its
+/// ports are still in the EVI of `evi <id> bridge`.
+#[tokio::test]
+async fn an_evi_keeps_its_bridge_in_a_vrf() {
+    use crate::config::ConfigOp::Set;
+    use netlink_packet_route::link::LinkFlags;
+    let mut bgp = bgp_with_segment();
+    evpn_config(&mut bgp, "evi/bridge", &["500", "br5"], Set);
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 1]);
+    bgp.process_rib_msg(RibRx::LinkDel(5));
+    evpn_config(&mut bgp, "evi/bridge", &["600", "br6"], Set);
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 1]);
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![500])]));
+    // A port may join the bridge in the VRF, also when it has no other.
+    for (master, per_evi) in [(None, 0), (Some(5), 1)] {
+        let mut link = rib_link(7, "ce1", None);
+        link.master = master;
+        link.flags = LinkFlags::Up | LinkFlags::LowerUp;
+        bgp.process_rib_msg(RibRx::LinkAdd(link));
+        bgp.event_upkeep();
+        assert_eq!(segment_route_counts(&bgp), [1, 1, per_evi]);
+    }
+    // Another bridge has the ifindex now.
+    bgp.process_rib_msg(RibRx::LinkAdd(rib_bridge(5, "br6")));
+    bgp.event_upkeep();
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![600])]));
+    let mut df_roles = bgp.es_df_sent[&ESI].roles.keys();
+    assert_eq!((df_roles.next(), df_roles.next()), (Some(&600), None));
+    evpn_config(&mut bgp, "evi/bridge", &["601", "br6"], Set);
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![600, 601])]));
+    // It joins a VRF too: the port is not back in the first one's EVI.
+    bgp.process_rib_msg(RibRx::LinkDel(5));
+    evpn_config(&mut bgp, "evi/bridge", &["602", "br6"], Set);
+    let evis = vec![600, 601, 602];
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, evis)]));
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 3]);
+    // The ifindex is no bridge's any more: the old name goes.
+    bgp.process_rib_msg(RibRx::LinkAdd(rib_link(5, "eth9", None)));
+    bgp.process_rib_msg(RibRx::LinkDel(5));
+    assert!(bgp.port_evis(7).is_empty());
+}
+
+/// BGP learns of a bridge after its port when the bridge leaves a VRF it was
+/// in since before BGP started: the port is in the EVI of `evi <id> bridge`
+/// from then on, as a leaf AC too.
+#[tokio::test]
+async fn an_evi_bridge_may_appear_after_its_ports() {
+    use crate::config::ConfigOp::Set;
+    use netlink_packet_route::link::LinkFlags;
+    let mut bgp = bgp_with_segment();
+    bgp.evpn_encap = super::super::inst::EvpnEncap::Mpls;
+    bgp.service_labels = super::super::label_chunks::LabelChunks::new(
+        crate::rib::label_space::SharedLabelSpace::default(),
+        "bgp",
+        crate::rib::client::ProtoId::from_raw(0),
+    );
+    bgp.etree_leaf_ifs.insert("ce1".to_string());
+    evpn_config(&mut bgp, "evi/bridge", &["600", "br6"], Set);
+    let mut link = rib_link(7, "ce1", None);
+    link.master = Some(6);
+    link.flags = LinkFlags::Up | LinkFlags::LowerUp;
+    bgp.process_rib_msg(RibRx::LinkAdd(link));
+    bgp.event_upkeep();
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 0]);
+    assert!(local_leaf_ad(&bgp).is_none());
+
+    bgp.process_rib_msg(RibRx::LinkAdd(rib_bridge(6, "br6")));
+    bgp.event_upkeep();
+    assert_eq!(segment_route_counts(&bgp), [1, 1, 1]);
+    assert_eq!(per_es_ad(&bgp), routes_with(&bgp, [(0, vec![600])]));
+    let leaf = local_leaf_ad(&bgp).expect("the leaf-label route");
+    let evi = evpn_route_target(bgp.asn, 600);
+    assert!(leaf.ecom.expect("communities").0.contains(&evi));
 }

@@ -589,13 +589,13 @@ module zebra-bgp-evpn {
              first.
 
              While the hold runs the PE suppresses this segment's ES routes
-             (the Type-4 and the per-ES A-D) and advertises P=0/B=0 in the
-             Layer-2 Attributes extended community of every VPWS service on
-             the segment. Suppressing the advertisement is what makes the
-             hold safe: deferring only the local election would leave the
-             other PEs still seeing our Type-4 and still running the same
-             deterministic election, free to hand the DF role to a PE that is
-             refusing to forward.
+             (the Type-4, the per-ES A-D and the per-EVI A-Ds) and advertises
+             P=0/B=0 in the Layer-2 Attributes extended community of every
+             VPWS service on the segment. Suppressing the advertisement is
+             what makes the hold safe: deferring only the local election
+             would leave the other PEs still seeing our Type-4 and still
+             running the same deterministic election, free to hand the DF
+             role to a PE that is refusing to forward.
 
              The corollary is that a segment with no other PE on it — a
              single-homed segment, or one whose peer is down — is down for
