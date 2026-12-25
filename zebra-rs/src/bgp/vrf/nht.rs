@@ -18,14 +18,16 @@
 //! holds an address another path resolves by can have a part in that
 //! ([`VrfNexthops::supports`]). When a path to one has lost its next hop a
 //! few times in a row, it waits before it is a candidate again, longer each
-//! time ([`Damped`]). Other paths follow their next hops at once.
+//! time ([`crate::bgp::damping`]). Other paths follow their next hops at
+//! once.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use tokio::time::{Duration, Instant};
+use tokio::time::Instant;
 
+use crate::bgp::damping::Damping;
 use crate::bgp::nht::{NhtDep, nht_tracked_target, resolves_through_itself};
 use crate::bgp::route::BgpRib;
 use crate::rib::client::RibClient;
@@ -44,26 +46,6 @@ struct Tracked {
     prefixes: BTreeSet<IpNet>,
     /// The prefixes with a path of a CE through it, installed or not.
     users: BTreeSet<IpNet>,
-}
-
-/// How often a path may lose its next hop before it has to wait.
-const FREE_LOSSES: u32 = 3;
-/// The first wait; it doubles with each loss, up to the last.
-const FIRST_WAIT: Duration = Duration::from_secs(1);
-const LAST_WAIT: Duration = Duration::from_secs(60);
-/// The losses are forgotten when there was none for this long.
-const FORGET: Duration = Duration::from_secs(180);
-/// Between two paths that waited, for the RIB to say what the first one
-/// did: let in together, they could go on as before.
-const APART: Duration = Duration::from_millis(100);
-
-/// The losses of a path to a prefix that supports others.
-#[derive(Debug)]
-struct Damped {
-    losses: u32,
-    last: Instant,
-    /// It is no candidate until then.
-    until: Option<Instant>,
 }
 
 impl Tracked {
@@ -110,8 +92,9 @@ pub struct VrfNexthops {
     /// The prefixes whose paths may have changed under `followed`, for the
     /// event loop to look at ([`Self::take_unsettled`]).
     unsettled: BTreeSet<IpNet>,
-    /// The paths, by prefix and next hop, that lost their next hop lately.
-    damped: BTreeMap<(IpNet, IpAddr), Damped>,
+    /// The paths, by prefix and next hop, that lost their next hop lately
+    /// and whose prefix [`Self::supports`] others.
+    damping: Damping<(IpNet, IpAddr)>,
     /// For a test without a RIB: every next hop resolves.
     #[cfg(test)]
     pub all_resolve: bool,
@@ -127,7 +110,7 @@ impl VrfNexthops {
             followed: BTreeMap::new(),
             gateways: BTreeMap::new(),
             unsettled: BTreeSet::new(),
-            damped: BTreeMap::new(),
+            damping: Damping::default(),
             #[cfg(test)]
             all_resolve: false,
         }
@@ -201,56 +184,20 @@ impl VrfNexthops {
     }
 
     fn waits(&self, prefix: IpNet, nh: IpAddr) -> bool {
-        let damped = self.damped.get(&(prefix, nh));
-        damped.is_some_and(|d| d.until.is_some())
+        self.damping.waits(&(prefix, nh))
     }
 
-    /// The path to `prefix` through `nh`, a candidate until now, lost its
-    /// next hop.
-    fn lost(&mut self, prefix: IpNet, nh: IpAddr) {
-        if !self.supports(prefix) {
-            return;
-        }
-        let now = Instant::now();
-        let damped = self.damped.entry((prefix, nh)).or_insert(Damped {
-            losses: 0,
-            last: now,
-            until: None,
-        });
-        if now.duration_since(damped.last) >= FORGET {
-            damped.losses = 0;
-        }
-        damped.losses += 1;
-        damped.last = now;
-        if let Some(doublings) = damped.losses.checked_sub(FREE_LOSSES + 1) {
-            let wait = FIRST_WAIT * 2u32.pow(doublings.min(6));
-            damped.until = Some(now + wait.min(LAST_WAIT));
-        }
-    }
-
-    /// When the next path has waited long enough, if one waits.
+    /// When to call [`Self::end_waits`], if a path waits.
     pub fn next_wait(&self) -> Option<Instant> {
-        self.damped.values().filter_map(|d| d.until).min()
+        self.damping.next_turn()
     }
 
-    /// End the wait of the path whose time has come, for the event loop to
-    /// look at its prefix. One at a time ([`APART`]).
-    pub fn end_wait(&mut self) {
-        let now = Instant::now();
-        let due = self.damped.iter().filter_map(|(k, d)| Some((d.until?, *k)));
-        let Some((_, first)) = due.min().filter(|(until, _)| *until <= now) else {
-            return;
-        };
-        for (key, damped) in &mut self.damped {
-            if *key == first {
-                damped.until = None;
-            } else {
-                damped.until = damped.until.map(|until| until.max(now + APART));
-            }
-        }
-        self.unsettled.insert(first.0);
-        self.damped
-            .retain(|_, d| d.until.is_some() || now.duration_since(d.last) < FORGET);
+    /// End the wait of paths whose time has come, for the event loop to look
+    /// at their prefixes.
+    pub fn end_waits(&mut self) {
+        let ended = self.damping.end_waits();
+        self.unsettled
+            .extend(ended.into_iter().map(|(prefix, _)| prefix));
     }
 
     /// A path to `prefix` through `nh` was received: whether it is a
@@ -300,7 +247,7 @@ impl VrfNexthops {
             if let Some(tracked) = self.nexthops.get_mut(&nh) {
                 tracked.users.remove(&prefix);
             }
-            self.damped.remove(&(prefix, nh));
+            self.damping.forget(&(prefix, nh));
             self.release(rib, nh);
         }
         let lost: BTreeSet<IpAddr> = paths
@@ -309,7 +256,9 @@ impl VrfNexthops {
             .filter_map(followed_nexthop)
             .collect();
         for nh in lost {
-            self.lost(prefix, nh);
+            if self.supports(prefix) {
+                self.damping.lost((prefix, nh));
+            }
         }
     }
 

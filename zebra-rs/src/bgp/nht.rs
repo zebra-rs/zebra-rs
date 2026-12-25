@@ -20,9 +20,9 @@
 //!
 //! Scope: the global `Bgp` instance (it owns the `rib_rx` stream);
 //! per-VRF tasks pass `None` and follow next-hops, and gate their paths,
-//! by a state of their own ([`super::vrf::nht`]). Cache cleanup on route withdrawal
-//! (untrack) is a follow-up — registrations persist for the life of the process,
-//! bounded by the number of distinct next-hops seen.
+//! by a state of their own ([`super::vrf::nht`]). Cache cleanup on route
+//! withdrawal (untrack) is a follow-up — registrations persist for the life
+//! of the process, bounded by the number of distinct next-hops seen.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;

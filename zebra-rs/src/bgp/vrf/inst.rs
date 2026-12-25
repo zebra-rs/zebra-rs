@@ -2474,7 +2474,7 @@ impl BgpVrf {
                         Some(at) => tokio::time::sleep_until(at).await,
                         None => std::future::pending().await,
                     }
-                } => self.end_nexthop_wait(),
+                } => self.end_nexthop_waits(),
                 Some(()) = self.bmp.tick_rx.recv() => {
                     // One chunk of the initial dump of every BMP
                     // session this VRF has one running on; it re-arms
@@ -3627,10 +3627,10 @@ impl BgpVrf {
         }
     }
 
-    /// The wait of a path that kept losing its next hop is over.
-    fn end_nexthop_wait(&mut self) {
+    /// Paths that kept losing their next hop have waited long enough.
+    fn end_nexthop_waits(&mut self) {
         if let Some(nexthops) = &mut self.local_rib.vrf_nexthops {
-            nexthops.end_wait();
+            nexthops.end_waits();
         }
     }
 

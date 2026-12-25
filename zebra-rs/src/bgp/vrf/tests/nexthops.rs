@@ -77,7 +77,7 @@ impl Lab {
         let nexthops = self.vrf.vrf.local_rib.vrf_nexthops.as_ref().unwrap();
         let wait = nexthops.next_wait()?.duration_since(Instant::now());
         tokio::time::advance(wait).await;
-        self.vrf.vrf.end_nexthop_wait();
+        self.vrf.vrf.end_nexthop_waits();
         self.converge().await;
         Some(wait)
     }
