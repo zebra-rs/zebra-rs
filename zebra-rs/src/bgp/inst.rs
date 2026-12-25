@@ -10620,6 +10620,10 @@ mod tests {
 mod addpath_announce_first_tests;
 
 #[cfg(test)]
+#[path = "tests/addpath_llgr_shared_queue.rs"]
+mod addpath_llgr_shared_queue_tests;
+
+#[cfg(test)]
 #[path = "tests/addpath_local_routes.rs"]
 mod addpath_local_routes_tests;
 
@@ -10634,6 +10638,10 @@ mod nht_self_resolve_tests;
 #[cfg(test)]
 #[path = "tests/igp_metric.rs"]
 mod igp_metric_tests;
+
+#[cfg(test)]
+#[path = "tests/plain_shared_queue.rs"]
+mod plain_shared_queue_tests;
 
 #[cfg(test)]
 #[path = "tests/vrf_rt_change_review.rs"]
