@@ -6940,7 +6940,8 @@ impl Bgp {
 
     /// Re-evaluate the routes that went into the Loc-RIB pending on a
     /// next hop the cache had resolved already (the next hop an inbound
-    /// policy set; [`NexthopCache::track_restated`]), with its state:
+    /// policy set; [`NexthopCache::track_restated`]), and those that waited
+    /// long enough after they kept losing their next hop, with its state:
     /// no RIB answer is coming for them. Runs after every event.
     ///
     /// [`NexthopCache::track_restated`]: super::nht::NexthopCache::track_restated
@@ -8681,7 +8682,16 @@ impl Bgp {
                 self.process_msg(msg);
             }
             self.event_upkeep();
+            let next_wait = self.nexthop_cache.next_wait();
             tokio::select! {
+                // Paths that kept losing their next hop have waited long
+                // enough: the upkeep before the next event looks at them.
+                () = async {
+                    match next_wait {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.nexthop_cache.end_waits(),
                 // `suppress-fib-pending` expiry. A prefix whose ack was
                 // lost must be advertised eventually, and the next
                 // best-path event on a stable prefix may never come — so

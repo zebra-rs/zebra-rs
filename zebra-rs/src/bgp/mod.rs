@@ -9,6 +9,7 @@ pub mod auth;
 pub mod bmp;
 pub mod config;
 pub mod connected;
+mod damping;
 pub mod dynamic_neighbors;
 pub mod ethernet_segment;
 pub mod evpn_dad;
