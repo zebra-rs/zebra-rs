@@ -346,12 +346,13 @@ pub struct UpdateGroup {
     pub flush_inflight_ipv4: bool,
     /// The IPv4 debounce timer fired while a job was in flight.
     pub flush_pending_ipv4: bool,
-    /// `(ident, nlri)` withdraws parked during an IPv4 flight.
-    pub deferred_withdraw_ipv4: Vec<(usize, Ipv4Nlri)>,
+    /// `(ident, nlri, held)` withdraws parked during an IPv4 flight.
+    /// `held`: the peer's Adj-RIB-Out had the path.
+    pub deferred_withdraw_ipv4: Vec<(usize, Ipv4Nlri, bool)>,
     /// IPv6 twins of the three fields above.
     pub flush_inflight_ipv6: bool,
     pub flush_pending_ipv6: bool,
-    pub deferred_withdraw_ipv6: Vec<(usize, Ipv6Nlri)>,
+    pub deferred_withdraw_ipv6: Vec<(usize, Ipv6Nlri, bool)>,
     /// Extended-next-hop members whose next-hop changed during an IPv4
     /// flight (review finding #29; the extended next-hop is IPv4's alone):
     /// the job announces its routes with the next-hop it was built with, so
@@ -1470,7 +1471,7 @@ pub fn flush_done_ipv4(
     let enhe_resend = std::mem::take(&mut group.enhe_resend_pending);
     let rerun = std::mem::take(&mut group.flush_pending_ipv4);
     let members = group.members.clone();
-    for (ident, nlri) in deferred {
+    for (ident, nlri, held) in deferred {
         // Skip members that left the group during the flight (a
         // session bounce re-syncs the table from scratch) and peers
         // whose Adj-RIB-Out re-acquired the prefix — under this path-id
@@ -1489,7 +1490,9 @@ pub fn flush_done_ipv4(
         if holds_again(peer.adj_out.v4.0.get(&nlri.prefix), nlri.id) {
             continue;
         }
-        send_queued_ipv4(update_groups, peers, ident, nlri.prefix, interface_addrs);
+        if held {
+            send_queued_ipv4(update_groups, peers, ident, nlri.prefix, interface_addrs);
+        }
         if let Some(peer) = peers.get_mut_by_idx(ident) {
             super::route::route_withdraw_ipv4(peer, None, nlri.prefix, nlri.id);
         }
@@ -1875,7 +1878,7 @@ pub fn flush_done_ipv6(
     let deferred = std::mem::take(&mut group.deferred_withdraw_ipv6);
     let rerun = std::mem::take(&mut group.flush_pending_ipv6);
     let members = group.members.clone();
-    for (ident, nlri) in deferred {
+    for (ident, nlri, held) in deferred {
         if !members.contains(&ident) {
             continue;
         }
@@ -1888,7 +1891,9 @@ pub fn flush_done_ipv6(
         if holds_again(peer.adj_out.v6.0.get(&nlri.prefix), nlri.id) {
             continue;
         }
-        send_queued_ipv6(update_groups, peers, ident, nlri.prefix);
+        if held {
+            send_queued_ipv6(update_groups, peers, ident, nlri.prefix);
+        }
         if let Some(peer) = peers.get_mut_by_idx(ident) {
             super::route::route_withdraw_ipv6(peer, nlri.prefix, nlri.id);
         }
@@ -2600,7 +2605,7 @@ mod tests {
                 .group_by_id_mut(&shared)
                 .unwrap();
             g.flush_inflight_ipv4 = true;
-            g.deferred_withdraw_ipv4.push((0, nlri));
+            g.deferred_withdraw_ipv4.push((0, nlri, true));
         }
         peers
             .get_mut_by_idx(0)
@@ -3508,7 +3513,9 @@ mod tests {
         group.flush_pending_ipv4 = true;
         // ident 7 is NOT a member: its parked withdraw must be dropped
         // (a session bounce re-syncs the table from scratch).
-        group.deferred_withdraw_ipv4.push((7, nlri("10.0.0.1/32")));
+        group
+            .deferred_withdraw_ipv4
+            .push((7, nlri("10.0.0.1/32"), true));
         let mut groups = groups_with(group);
         let mut peers = PeerMap::new();
         let (tx, _rx) = mpsc::channel(8);

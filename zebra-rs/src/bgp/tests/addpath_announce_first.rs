@@ -360,6 +360,51 @@ async fn an_unchanged_path_is_not_sent_again() {
     }
 }
 
+/// The path that goes is the neighbor's own, which it was never sent: it
+/// loses nothing, and what is queued for it goes on waiting.
+#[tokio::test]
+async fn a_queued_path_waits_when_the_neighbor_never_had_the_one_that_goes() {
+    for fam in FAMS {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        lab.announce(9, 1);
+        lab.interval_ends();
+        assert_eq!(lab.sent(9), [], "{fam:?}: its own path");
+        lab.announce(3, 1);
+        lab.withdraw(9, 1);
+        let sent = lab.sent(9);
+        assert!(
+            sent.iter().all(|s| matches!(s, Del(..))),
+            "{fam:?}: {sent:?}"
+        );
+        lab.interval_ends();
+        let sent = lab.sent(9);
+        assert!(matches!(sent[..], [Add(1, _)]), "{fam:?}: {sent:?}");
+    }
+}
+
+/// The same when a flush in flight defers the withdrawal.
+#[tokio::test]
+async fn a_queued_path_waits_after_a_deferred_withdrawal_of_one_never_had() {
+    for fam in [V4, V6] {
+        let mut lab = Lab::new(fam, &[(9, 65001)]);
+        lab.announce(9, 1);
+        lab.interval_ends();
+        flush_starts(&mut lab);
+        lab.announce(3, 1);
+        lab.withdraw(9, 1);
+        assert_eq!(lab.sent(9), [], "{fam:?}: deferred");
+        flush_done(&mut lab);
+        let sent = lab.sent(9);
+        assert!(
+            sent.iter().all(|s| matches!(s, Del(..))),
+            "{fam:?}: {sent:?}"
+        );
+        lab.interval_ends();
+        let sent = lab.sent(9);
+        assert!(matches!(sent[..], [Add(1, _)]), "{fam:?}: {sent:?}");
+    }
+}
+
 /// The one path goes: nothing is queued, and nothing is announced. Nor is a
 /// path that was never sent and goes itself.
 #[tokio::test]

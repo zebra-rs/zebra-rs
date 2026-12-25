@@ -7210,12 +7210,13 @@ trait BatchAfi {
         id: u32,
         bgp: &mut BgpTop,
     );
-    /// Send one peer the withdraw of `(prefix, id)`.
+    /// Send one peer the withdraw of `(prefix, id)`, which it `held`.
     fn send_withdraw(
         peer: &mut Peer,
         rd: Option<RouteDistinguisher>,
         prefix: Self::Prefix,
         id: u32,
+        held: bool,
         bgp: &mut BgpTop,
     );
     /// Send what the peer has left for `prefix` if all of it is queued
@@ -7232,6 +7233,10 @@ trait BatchAfi {
 /// Withdraw the paths `ids` of `prefix` from one AddPath-Send peer. When all
 /// it has left for the prefix is still queued, that goes out first: the peer
 /// would have no route to the prefix until the advertisement interval ends.
+/// Not for an id the peer does not hold, such as that of its own path: it
+/// loses nothing, and what is queued keeps the interval. The withdrawal goes
+/// out all the same: a session-up dump of the shards records its rows after
+/// it sent them, and an egress engine has its own record.
 fn withdraw_addpath<A: BatchAfi>(
     ident: usize,
     rd: Option<RouteDistinguisher>,
@@ -7244,13 +7249,19 @@ fn withdraw_addpath<A: BatchAfi>(
         return;
     }
     let peer = peers.get_mut_by_idx(ident).expect("peer exists");
-    for &id in ids {
+    let ids: Vec<(u32, bool)> = ids
+        .iter()
+        .map(|&id| (id, A::addpath_held(peer, rd, prefix, id)))
+        .collect();
+    for &(id, _) in &ids {
         A::forget_path(peer, rd, prefix, id, bgp);
     }
-    A::send_queued(ident, rd, prefix, bgp, peers);
+    if ids.iter().any(|&(_, held)| held) {
+        A::send_queued(ident, rd, prefix, bgp, peers);
+    }
     let peer = peers.get_mut_by_idx(ident).expect("peer exists");
-    for &id in ids {
-        A::send_withdraw(peer, rd, prefix, id, bgp);
+    for (id, held) in ids {
+        A::send_withdraw(peer, rd, prefix, id, held, bgp);
     }
 }
 
@@ -7359,7 +7370,7 @@ impl BatchAfi for V4Batch {
             }
         }
         if peer.adj_out.contains_key(rd, &prefix) {
-            withdraw_ipv4_deferrable(bgp.update_groups, peer, rd, prefix, 0);
+            withdraw_ipv4_deferrable(bgp.update_groups, peer, rd, prefix, 0, true);
             peer.adj_out.remove(rd, prefix, 0);
         }
     }
@@ -7452,9 +7463,10 @@ impl BatchAfi for V4Batch {
         rd: Option<RouteDistinguisher>,
         prefix: Ipv4Net,
         id: u32,
+        held: bool,
         bgp: &mut BgpTop,
     ) {
-        withdraw_ipv4_deferrable(bgp.update_groups, peer, rd, prefix, id);
+        withdraw_ipv4_deferrable(bgp.update_groups, peer, rd, prefix, id, held);
     }
     fn send_queued(
         ident: usize,
@@ -7645,7 +7657,7 @@ impl BatchAfi for V6Batch {
                 {
                     super::update_group::cache_remove_ipv6(group, prefix, 0);
                 }
-                withdraw_ipv6_deferrable(bgp.update_groups, peer, prefix, 0);
+                withdraw_ipv6_deferrable(bgp.update_groups, peer, prefix, 0, true);
                 peer.adj_out.v6.remove(prefix, 0);
             }
         }
@@ -7754,11 +7766,12 @@ impl BatchAfi for V6Batch {
         rd: Option<RouteDistinguisher>,
         prefix: Ipv6Net,
         id: u32,
+        held: bool,
         bgp: &mut BgpTop,
     ) {
         match rd {
             Some(rd) => route_withdraw_vpnv6(peer, rd, prefix, id),
-            None => withdraw_ipv6_deferrable(bgp.update_groups, peer, prefix, id),
+            None => withdraw_ipv6_deferrable(bgp.update_groups, peer, prefix, id, held),
         }
     }
     fn send_queued(
@@ -9092,13 +9105,15 @@ pub(super) fn route_withdraw_ipv4(
 /// unlike announce/announce inversions, nothing later corrects it.
 /// Parked withdraws are replayed by `flush_done_ipv4` after every job
 /// byte is enqueued. VPN withdraws (`rd = Some`) never ride the group
-/// cache and always send immediately.
+/// cache and always send immediately. `held`: the peer's Adj-RIB-Out had
+/// the path until now ([`withdraw_addpath`]).
 pub(super) fn withdraw_ipv4_deferrable(
     update_groups: &mut super::update_group::UpdateGroupMap,
     peer: &mut Peer,
     rd: Option<RouteDistinguisher>,
     prefix: Ipv4Net,
     id: u32,
+    held: bool,
 ) {
     if rd.is_none() {
         let afi_safi = AfiSafi::new(Afi::Ip, Safi::Unicast);
@@ -9109,7 +9124,7 @@ pub(super) fn withdraw_ipv4_deferrable(
         {
             group
                 .deferred_withdraw_ipv4
-                .push((peer.ident, Ipv4Nlri { id, prefix }));
+                .push((peer.ident, Ipv4Nlri { id, prefix }, held));
             return;
         }
     }
@@ -9688,7 +9703,7 @@ fn route_soft_out_peer_table(
             let peer = peers.get_mut_by_idx(peer_idx).expect("peer exists");
             for id in ids {
                 V4Batch::forget_path(peer, rd, prefix, id, bgp);
-                V4Batch::send_withdraw(peer, rd, prefix, id, bgp);
+                V4Batch::send_withdraw(peer, rd, prefix, id, true, bgp);
             }
         }
     }
@@ -9794,7 +9809,7 @@ fn route_soft_out_peer_table_v6(
         {
             super::update_group::cache_remove_ipv6(group, prefix, id);
         }
-        withdraw_ipv6_deferrable(bgp.update_groups, peer, prefix, id);
+        withdraw_ipv6_deferrable(bgp.update_groups, peer, prefix, id, true);
         peer.adj_out.v6.remove(prefix, id);
     }
 }
@@ -11779,7 +11794,7 @@ fn route_rtc_reconcile_vpnv4(peer_idx: usize, bgp: &mut BgpTop, peers: &mut Peer
     for (rd, prefix, id) in unselected {
         if add_path {
             V4Batch::forget_path(peer, Some(rd), prefix, id, bgp);
-            V4Batch::send_withdraw(peer, Some(rd), prefix, id, bgp);
+            V4Batch::send_withdraw(peer, Some(rd), prefix, id, true, bgp);
         } else {
             V4Batch::withdraw(peer, Some(rd), prefix, None, bgp);
         }
@@ -11811,7 +11826,7 @@ fn route_rtc_reconcile_vpnv6(peer_idx: usize, bgp: &mut BgpTop, peers: &mut Peer
     for (rd, prefix, id) in unselected {
         if add_path {
             V6Batch::forget_path(peer, Some(rd), prefix, id, bgp);
-            V6Batch::send_withdraw(peer, Some(rd), prefix, id, bgp);
+            V6Batch::send_withdraw(peer, Some(rd), prefix, id, true, bgp);
         } else {
             V6Batch::withdraw(peer, Some(rd), prefix, None, bgp);
         }
@@ -18723,6 +18738,7 @@ fn withdraw_ipv6_deferrable(
     peer: &mut Peer,
     prefix: Ipv6Net,
     id: u32,
+    held: bool,
 ) {
     let afi_safi = AfiSafi::new(Afi::Ip6, Safi::Unicast);
     if let Some(gid) = peer.update_group_id.get(&afi_safi)
@@ -18732,7 +18748,7 @@ fn withdraw_ipv6_deferrable(
     {
         group
             .deferred_withdraw_ipv6
-            .push((peer.ident, Ipv6Nlri { id, prefix }));
+            .push((peer.ident, Ipv6Nlri { id, prefix }, held));
         return;
     }
     route_withdraw_ipv6(peer, prefix, id);
