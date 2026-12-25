@@ -86,6 +86,7 @@ impl Vrf {
             fib: BTreeMap::new(),
             ce: 0,
         };
+        red.vrf.assume_nexthops_resolve();
         red.ce = red.peer(CE, 65002);
         red
     }

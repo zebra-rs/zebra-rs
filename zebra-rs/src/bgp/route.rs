@@ -1116,9 +1116,8 @@ fn vrf_track_nexthops(
 }
 
 /// In a per-VRF task, what best path reads off the next hop of a unicast
-/// path just received with `attr`: only one that the prefix of the path
-/// holds itself can keep the path out ([`super::vrf::nht`]).
-/// [`NexthopState::UNTRACKED`] for any other path, and outside a VRF.
+/// path just received with `attr` ([`super::vrf::nht`]).
+/// [`NexthopState::UNTRACKED`] for one with an SRv6 SID, and outside a VRF.
 ///
 /// [`NexthopState::UNTRACKED`]: super::nht::NexthopState::UNTRACKED
 fn vrf_received_nexthop(
