@@ -288,7 +288,7 @@ pub struct NexthopCache {
     /// self-resolution gate is off, the reachability check still applies.
     install_suppressed: bool,
     /// The gateways in [`NhtCacheEntry::via`] of the global table, with how
-    /// many next hops go by each.
+    /// many next hops that a path uses go by each.
     gateways: BTreeMap<IpAddr, usize>,
     /// The paths, by prefix and next hop, that lost their next hop lately
     /// and whose prefix [`Self::supports`] others.
@@ -311,7 +311,13 @@ impl NexthopCache {
                     .get()
                     .state_for(!self.install_suppressed, nh, &dep)
                     .reachable;
+                // Kept by `release_dep` until now.
+                let unused = e.get().deps.is_empty();
                 e.get_mut().deps.insert(dep);
+                if unused && vrf_id == 0 {
+                    let via = e.get().via.clone();
+                    self.hold_gateways(&via);
+                }
                 (false, reachable && !waits)
             }
             Entry::Vacant(v) => {
@@ -435,13 +441,18 @@ impl NexthopCache {
             return via;
         };
         let old = std::mem::replace(&mut e.via, via);
-        if vrf_id == 0 && old != e.via {
-            for &gw in e.via.keys() {
-                *self.gateways.entry(gw).or_default() += 1;
-            }
+        if vrf_id == 0 && !e.deps.is_empty() && old != e.via {
+            let new = e.via.clone();
+            self.hold_gateways(&new);
             self.release_gateways(&old);
         }
         old
+    }
+
+    fn hold_gateways(&mut self, via: &Via) {
+        for &gw in via.keys() {
+            *self.gateways.entry(gw).or_default() += 1;
+        }
     }
 
     fn release_gateways(&mut self, via: &Via) {
@@ -457,12 +468,16 @@ impl NexthopCache {
 
     /// Whether `prefix` holds an address that a path resolves by, a next
     /// hop or a gateway on the way to one: only then does it matter to a
-    /// next hop whether `prefix` is installed.
+    /// next hop whether `prefix` is installed. A next hop no path uses any
+    /// more ([`Self::release_dep`]) does not count.
     fn supports(&self, prefix: IpNet) -> bool {
         let (first, last) = (prefix.network(), prefix.broadcast());
         // A default route resolves no next hop.
         prefix.prefix_len() != 0
-            && (self.entries.range((0, first)..=(0, last)).next().is_some()
+            && (self
+                .entries
+                .range((0, first)..=(0, last))
+                .any(|(_, e)| !e.deps.is_empty())
                 || self.gateways.range(first..=last).next().is_some())
     }
 
@@ -671,8 +686,13 @@ impl NexthopCache {
     /// without deps.
     pub fn release_dep(&mut self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) {
         self.forget_losses(vrf_id, nh, dep);
-        if let Some(e) = self.entries.get_mut(&(vrf_id, nh)) {
-            e.deps.remove(dep);
+        if let Some(e) = self.entries.get_mut(&(vrf_id, nh))
+            && e.deps.remove(dep)
+            && e.deps.is_empty()
+            && vrf_id == 0
+        {
+            let via = e.via.clone();
+            self.release_gateways(&via);
         }
     }
 
@@ -683,16 +703,15 @@ impl NexthopCache {
     /// route still uses (a `NhtDep` can be tracked under several
     /// next-hops via multiple paths). A no-op for an untracked `nh`.
     pub fn untrack(&mut self, vrf_id: u32, nh: IpAddr, dep: &NhtDep) -> bool {
-        self.forget_losses(vrf_id, nh, dep);
-        if let Some(e) = self.entries.get_mut(&(vrf_id, nh)) {
-            e.deps.remove(dep);
-            if e.deps.is_empty() {
-                self.replace_via(vrf_id, nh, Via::new());
-                self.entries.remove(&(vrf_id, nh));
-                return true;
-            }
+        self.release_dep(vrf_id, nh, dep);
+        let unused = self
+            .entries
+            .get(&(vrf_id, nh))
+            .is_some_and(|e| e.deps.is_empty());
+        if unused {
+            self.entries.remove(&(vrf_id, nh));
         }
-        false
+        unused
     }
 
     /// Follow the next hop a `table-map` sets for the FIB entry of

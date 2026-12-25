@@ -2191,3 +2191,65 @@ fn announce_with(
     });
     receive(bgp, from, packet);
 }
+
+/// An address that no path uses any more, which `release_dep` leaves in the
+/// cache, does not make the prefix that holds it wait: neither a next hop
+/// nor a gateway on the way to one. It does again once a path uses it.
+#[tokio::test(start_paused = true)]
+async fn a_next_hop_without_a_path_holds_no_prefix_back() {
+    use crate::bgp::nht::NexthopCache;
+    let dep = NhtDep::V4("10.16.1.0/24".parse().unwrap());
+    let user = NhtDep::V4("192.0.2.0/24".parse().unwrap());
+    let nh = addr("10.17.0.9");
+    let cover = ("10.17.0.0/16", true);
+    let up = by_way_of(cover, &[]);
+    let flap = |c: &mut NexthopCache| {
+        for _ in 0..4 {
+            c.update(0, nh, &up);
+            c.update(0, nh, &NexthopResolution::default());
+        }
+        c.update(0, nh, &up);
+    };
+    let gw = |a: &'static str| by_way_of(cover, &[(a, cover.0, true)]);
+    // The other next hop, and how it resolves: the first one is in the
+    // prefix itself, the second one has its gateway there.
+    for (other, how) in [("10.16.1.9", up.clone()), ("10.18.0.9", gw("10.16.1.7"))] {
+        let other = addr(other);
+        let waits = |released: bool, again: bool| {
+            let mut c = NexthopCache::default();
+            c.track(0, other, user.clone());
+            c.update(0, other, &how);
+            if released {
+                c.release_dep(0, other, &user);
+                // The registration stays, and so do its updates.
+                c.update(0, other, &NexthopResolution::default());
+                c.update(0, other, &gw("10.16.1.8"));
+                c.update(0, other, &how);
+            }
+            if again {
+                c.track(0, other, user.clone());
+            }
+            c.track(0, nh, dep.clone());
+            flap(&mut c);
+            !c.state_for(0, nh, &dep).reachable
+        };
+        assert!(waits(false, false), "{other}: used");
+        assert!(!waits(true, false), "{other}: released");
+        assert!(waits(true, true), "{other}: used again");
+
+        // Released twice, and then withdrawn: the count is not taken twice.
+        let mut c = NexthopCache::default();
+        let second = addr("10.18.0.10");
+        for nh in [other, second] {
+            c.track(0, nh, user.clone());
+            c.update(0, nh, &how);
+        }
+        c.release_dep(0, other, &user);
+        c.release_dep(0, other, &user);
+        assert!(c.untrack(0, other, &user));
+        c.track(0, nh, dep.clone());
+        flap(&mut c);
+        let held = how.via.contains_key(&addr("10.16.1.7"));
+        assert_eq!(!c.state_for(0, nh, &dep).reachable, held, "{other}");
+    }
+}
