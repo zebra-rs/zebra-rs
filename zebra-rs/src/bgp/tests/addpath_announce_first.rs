@@ -9,8 +9,8 @@ use super::addpath_nht_review_tests::{Rx, add_peer, fresh_bgp, resolve, split};
 use super::*;
 use crate::bgp::peer::PeerType;
 use crate::bgp::route::route_from_peer;
-use crate::bgp::update_group::{UpdateGroup, UpdateGroupCounters, build_flush_job_ipv4};
-use crate::bgp::update_group::{build_flush_job_ipv6, flush_done_ipv4, flush_done_ipv6};
+use crate::bgp::update_group::{UpdateGroup, UpdateGroupCounters, attach, build_flush_job_ipv4};
+use crate::bgp::update_group::{build_flush_job_ipv6, detach, flush_done_ipv4, flush_done_ipv6};
 use bgp_packet::*;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -225,6 +225,16 @@ impl Lab {
                 peer.param.local_addr = Some("[2001:db8::99]:179".parse().unwrap());
             }
             peer.as4 = true;
+            // What was set here can be part of what makes a group.
+            let (top, all) = split(&mut bgp);
+            detach(top.update_groups, all, ident);
+            attach(
+                top.update_groups,
+                all,
+                ident,
+                *top.router_id,
+                top.as_sets_withdraw,
+            );
             peers.insert(*n, ident);
             rx.insert(*n, prx);
         }
@@ -466,6 +476,126 @@ async fn the_members_of_a_group_each_get_the_queued_path_once() {
             );
         }
         assert_eq!(lab.sent(3), [Del(1, old)], "{fam:?}: its own path");
+    }
+}
+
+/// Neighbors 3 and 9 share a queue. The path of neighbor 3, the only one that
+/// neighbor 9 has, goes while the one of neighbor 2 is queued: neighbor 9
+/// needs that now, and neighbor 3, which lost nothing, has it wait. Returns
+/// the identifier of the queued path.
+fn one_member_is_sent_the_queued_path(fam: Fam) -> (Lab, u32) {
+    let mut lab = Lab::new(fam, &[(3, 65003), (9, 65003)]);
+    let old = lab.settled(3, 1, 9);
+    assert_eq!(lab.sent(3), [], "{fam:?}: its own path");
+    let members = lab.group(9).members.clone();
+    assert!([3, 9].iter().all(|n| members.contains(&lab.peers[n])));
+    lab.announce(2, 1);
+    lab.withdraw(3, 1);
+    let sent = lab.sent(9);
+    let [Add(1, new), Del(1, gone)] = sent[..] else {
+        panic!("{fam:?}: {sent:?}");
+    };
+    assert_eq!(gone, old, "{fam:?}");
+    let sent = lab.sent(3);
+    assert!(
+        sent.iter().all(|s| matches!(s, Del(..))),
+        "{fam:?}: {sent:?}"
+    );
+    (lab, new)
+}
+
+#[tokio::test]
+async fn a_member_that_lost_nothing_waits_for_the_queued_path() {
+    for fam in [V4, V6] {
+        let (mut lab, new) = one_member_is_sent_the_queued_path(fam);
+        // Another path in the same UPDATE does not bring this one back.
+        lab.announce(2, 2);
+        lab.interval_ends();
+        let mut sent = lab.sent(3);
+        sent.sort_by_key(|s| matches!(s, Add(2, _)));
+        assert!(
+            matches!(sent[..], [Add(1, id), Add(2, _)] if id == new),
+            "{fam:?}: {sent:?}"
+        );
+        let sent = lab.sent(9);
+        assert!(matches!(sent[..], [Add(2, _)]), "{fam:?}: {sent:?}");
+        lab.interval_ends();
+        assert_eq!((lab.sent(3), lab.sent(9)), (vec![], vec![]), "{fam:?}");
+    }
+}
+
+/// The other way round: neighbor 3 has the path that goes and no other one,
+/// neighbors 8 and 9 have that of neighbor 3 as well.
+#[tokio::test]
+async fn members_that_keep_another_path_wait_for_the_queued_one() {
+    for fam in [V4, V6] {
+        let mut lab = Lab::new(fam, &[(3, 65003), (8, 65003), (9, 65003)]);
+        lab.settled(3, 1, 9);
+        let old = lab.settled(2, 1, 9);
+        for n in [3, 8] {
+            let _ = lab.sent(n);
+        }
+        lab.announce(4, 1);
+        lab.withdraw(2, 1);
+        for n in [8, 9] {
+            assert_eq!(lab.sent(n), [Del(1, old)], "{fam:?}, neighbor {n}");
+        }
+        let sent = lab.sent(3);
+        assert!(
+            matches!(sent[..], [Add(1, _), Del(1, id)] if id == old),
+            "{fam:?}: {sent:?}"
+        );
+        lab.interval_ends();
+        for n in [8, 9] {
+            let sent = lab.sent(n);
+            assert!(
+                matches!(sent[..], [Add(1, _)]),
+                "{fam:?}, neighbor {n}: {sent:?}"
+            );
+        }
+        assert_eq!(lab.sent(3), [], "{fam:?}: not again");
+    }
+}
+
+/// The queued path changes after one member was sent it: that one needs the
+/// new version as well.
+#[tokio::test]
+async fn a_new_version_of_the_queued_path_goes_to_all_members() {
+    for fam in [V4, V6] {
+        let (mut lab, new) = one_member_is_sent_the_queued_path(fam);
+        let mut packet = fam.packet(2, 1, Some(2));
+        packet.bgp_attr.as_mut().unwrap().origin = Some(Origin::Egp);
+        let (mut top, peers) = split(&mut lab.bgp);
+        route_from_peer(lab.peers[&2], packet, &mut top, peers, None);
+        lab.interval_ends();
+        for n in [3, 9] {
+            assert_eq!(lab.sent(n), [Add(1, new)], "{fam:?}, neighbor {n}");
+        }
+    }
+}
+
+/// The member that was sent the path leaves the group and is back before the
+/// interval ends: a new session of it starts from nothing.
+#[tokio::test]
+async fn a_member_that_comes_back_is_sent_the_queued_path() {
+    for fam in [V4, V6] {
+        let (mut lab, new) = one_member_is_sent_the_queued_path(fam);
+        let ident = lab.peers[&9];
+        let (top, peers) = split(&mut lab.bgp);
+        detach(top.update_groups, peers, ident);
+        attach(
+            top.update_groups,
+            peers,
+            ident,
+            *top.router_id,
+            top.as_sets_withdraw,
+        );
+        let with = lab.peers[&3];
+        assert!(lab.group(9).members.contains(&with), "{fam:?}: same group");
+        lab.interval_ends();
+        for n in [3, 9] {
+            assert_eq!(lab.sent(n), [Add(1, new)], "{fam:?}, neighbor {n}");
+        }
     }
 }
 
