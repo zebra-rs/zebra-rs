@@ -27024,8 +27024,9 @@ impl Bgp {
     }
 
     /// Originate the full set of routes for a locally-configured ES: the Type-4
-    /// Ethernet Segment route (discovery + DF) and the per-ES Type-1 A-D routes
-    /// (fast convergence + split-horizon). Called whenever the ESI is set or
+    /// Ethernet Segment route (discovery + DF), the per-ES Type-1 A-D routes
+    /// (fast convergence + split-horizon), and the per-EVI A-Ds that
+    /// `evpn_withdraw_es_routes` took back. Called whenever the ESI is set or
     /// replayed (router-id change).
     pub fn evpn_originate_es_routes(
         &mut self,
@@ -27055,6 +27056,15 @@ impl Bgp {
         }
         self.evpn_originate_ethernet_seg(esi, vtep_local);
         self.evpn_originate_ethernet_ad_es(esi, vtep_local, single_active);
+        let port = self
+            .ethernet_segments
+            .values()
+            .find(|es| es.esi == Some(esi))
+            .and_then(|es| es.interface.as_ref())
+            .and_then(|port| self.link_index_by_name.get(port).copied());
+        if let Some(ifindex) = port {
+            self.evpn_reconcile_ad_evi_for_port(ifindex);
+        }
     }
 
     /// `evpn_originate_es_routes` for every configured segment.
@@ -27149,9 +27159,6 @@ impl Bgp {
                 // `evpn_originate_es_routes` still defers to a running
                 // startup hold; `es_hold_leave` originates then.
                 self.evpn_originate_es_routes(*esi, me, *single_active);
-                if let Some(ifindex) = self.link_index_by_name.get(name).copied() {
-                    self.evpn_reconcile_ad_evi_for_port(ifindex);
-                }
             } else {
                 self.evpn_withdraw_es_routes(*esi, me);
             }

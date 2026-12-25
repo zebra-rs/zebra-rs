@@ -2855,9 +2855,9 @@ impl Bgp {
             }
         }
 
-        // Re-originate the ES routes (Type-4 + per-ES A-D) under the new
-        // router-id (the inverse of the withdraw above; gated only on a valid
-        // router-id), carrying each ES's redundancy mode.
+        // Re-originate the ES routes (Type-4, per-ES and per-EVI A-D) under
+        // the new router-id (the inverse of the withdraw above; gated only
+        // on a valid router-id), carrying each ES's redundancy mode.
         if !router_id.is_unspecified() {
             self.evpn_originate_es_routes_all();
             // The election's "me" moved with the router-id (absent a

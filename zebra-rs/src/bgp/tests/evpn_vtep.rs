@@ -4227,3 +4227,43 @@ async fn a_router_id_change_keeps_the_vtep_source_of_the_es_routes() {
     bgp.event_upkeep();
     assert_eq!(es_and_per_es(&bgp), at(id));
 }
+
+/// What takes a segment's routes back takes the per-EVI A-Ds along, and what
+/// brings the segment's routes back brings them too.
+#[tokio::test]
+async fn the_per_evi_ad_comes_back_with_the_es_routes() {
+    use crate::config::ConfigOp;
+    let mut bgp = bgp_with_segment();
+    bgp.local_vxlans.insert(100, IpAddr::V4(RID));
+    bgp.evpn_originate_es_routes(ESI, IpAddr::V4(RID), false);
+    port_evis(&mut bgp, [100]);
+    // The RDs the per-EVI A-D is advertised under.
+    let rds = |bgp: &Bgp| -> Vec<RouteDistinguisher> {
+        let prefix = EvpnPrefix::EthernetAd {
+            esi: ESI,
+            eth_tag: 0,
+        };
+        let evpn = bgp.local_rib.evpn.iter();
+        evpn.filter(|(_, table)| table.selected.contains_key(&prefix))
+            .map(|(rd, _)| *rd)
+            .collect()
+    };
+    let old = vec![rd_from_router_id_vni(RID, 100).unwrap()];
+    assert_eq!(rds(&bgp), old);
+
+    evpn_config(&mut bgp, "vtep-source", &["192.0.2.7"], ConfigOp::Set);
+    assert_eq!(rds(&bgp), old, "vtep-source set");
+    evpn_config(&mut bgp, "vtep-source", &[], ConfigOp::Delete);
+    assert_eq!(rds(&bgp), old, "vtep-source deleted");
+
+    let delay = "ethernet-segment/df-election/startup-delay";
+    evpn_config(&mut bgp, delay, &["es1", "60"], ConfigOp::Set);
+    assert_eq!(rds(&bgp), vec![], "held");
+    evpn_config(&mut bgp, delay, &["es1"], ConfigOp::Delete);
+    assert_eq!(rds(&bgp), old, "the hold is over");
+
+    let id = Ipv4Addr::new(192, 0, 2, 9);
+    bgp.set_router_id(id);
+    bgp.event_upkeep();
+    assert_eq!(rds(&bgp), vec![rd_from_router_id_vni(id, 100).unwrap()]);
+}
