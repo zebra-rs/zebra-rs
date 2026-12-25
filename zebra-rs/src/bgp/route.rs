@@ -7396,19 +7396,22 @@ impl BatchAfi for V4Batch {
             peer.cache_remove_vpnv4(rd, prefix, 0);
         } else {
             // Per-peer Withdraws (split-horizon / LLGR gate) must not clobber
-            // the group's pending entry, which other members may still want.
-            let per_peer_suppress = new_best
-                .map(|b| {
-                    b.ident == peer.ident
-                        || llgr_blocks_advertisement(b.stale, &peer.cap_recv, afi, safi)
-                })
-                .unwrap_or(false);
-            if !per_peer_suppress
-                && let Some(gid) = peer.update_group_id.get(&afi_safi).cloned()
+            // the group's pending entry if it is the new best path, which
+            // other members may still want; one from before goes.
+            let llgr = !llgr_blocks_advertisement(true, &peer.cap_recv, afi, safi);
+            let per_peer_suppress =
+                new_best.is_some_and(|b| b.ident == peer.ident || (b.stale && !llgr));
+            if let Some(gid) = peer.update_group_id.get(&afi_safi).cloned()
                 && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                 && let Some(group) = af.group_by_id_mut(&gid)
             {
-                super::update_group::cache_remove_ipv4(group, prefix, 0);
+                if per_peer_suppress {
+                    super::update_group::cache_remove_superseded_ipv4(
+                        group, peer.ident, prefix, llgr,
+                    );
+                } else {
+                    super::update_group::cache_remove_ipv4(group, prefix, 0);
+                }
             }
         }
         if peer.adj_out.contains_key(rd, &prefix) {
@@ -7717,23 +7720,26 @@ impl BatchAfi for V6Batch {
         } else {
             // A per-peer Withdraw (the member the new best was learned from,
             // split-horizon; or an LLGR-blocked member) must not clobber the
-            // group's pending entry — the entry it would remove is the one
-            // just queued for the other members. Mirror `V4Batch::withdraw`;
-            // a `new_best == None` withdraw still clears the stale entry.
-            let per_peer_suppress = new_best
-                .map(|b| {
-                    b.ident == peer.ident
-                        || llgr_blocks_advertisement(b.stale, &peer.cap_recv, afi, safi)
-                })
-                .unwrap_or(false);
+            // group's pending entry if it is the one just queued for the
+            // other members; one from before goes. Mirror
+            // `V4Batch::withdraw`; a `new_best == None` withdraw clears
+            // whatever is queued.
+            let llgr = !llgr_blocks_advertisement(true, &peer.cap_recv, afi, safi);
+            let per_peer_suppress =
+                new_best.is_some_and(|b| b.ident == peer.ident || (b.stale && !llgr));
             // v6-unicast: withdraw only from peers whose v6 Adj-RIB-Out holds it.
             if peer.adj_out.v6.0.contains_key(&prefix) {
-                if !per_peer_suppress
-                    && let Some(gid) = peer.update_group_id.get(&afi_safi).cloned()
+                if let Some(gid) = peer.update_group_id.get(&afi_safi).cloned()
                     && let Some(af) = bgp.update_groups.get_mut(&afi_safi)
                     && let Some(group) = af.group_by_id_mut(&gid)
                 {
-                    super::update_group::cache_remove_ipv6(group, prefix, 0);
+                    if per_peer_suppress {
+                        super::update_group::cache_remove_superseded_ipv6(
+                            group, peer.ident, prefix, llgr,
+                        );
+                    } else {
+                        super::update_group::cache_remove_ipv6(group, prefix, 0);
+                    }
                 }
                 withdraw_ipv6_deferrable(bgp.update_groups, peer, prefix, 0, true);
                 peer.adj_out.v6.remove(prefix, 0);

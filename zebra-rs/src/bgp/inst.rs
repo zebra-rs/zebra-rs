@@ -10640,6 +10640,10 @@ mod nht_self_resolve_tests;
 mod igp_metric_tests;
 
 #[cfg(test)]
+#[path = "tests/plain_shared_queue.rs"]
+mod plain_shared_queue_tests;
+
+#[cfg(test)]
 #[path = "tests/vrf_rt_change_review.rs"]
 mod vrf_rt_change_review_tests;
 

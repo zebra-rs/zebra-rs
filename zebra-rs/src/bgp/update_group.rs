@@ -1082,6 +1082,30 @@ pub fn cache_remove_refused_ipv4(
     }
 }
 
+/// [`cache_remove_ipv4`] for a member without ADD-PATH that may not have the
+/// new best path of `prefix`: it is the member's own, or LLGR-stale and the
+/// member did not send the LLGR capability (`llgr` is false). What is queued
+/// can be that path, for the other members, or the one from before, which no
+/// other member has replaced yet and maybe none will. [`FlushJob::run`]
+/// withholds the first from `ident`. It would send it the second, after the
+/// withdrawal: that goes.
+pub fn cache_remove_superseded_ipv4(
+    group: &mut UpdateGroup,
+    ident: usize,
+    prefix: ipnet::Ipv4Net,
+    llgr: bool,
+) {
+    let nlri = Ipv4Nlri { id: 0, prefix };
+    let superseded = group
+        .cache_ipv4_rev
+        .get(&nlri)
+        .and_then(|attr| group.cache_ipv4.get(attr)?.get(&nlri))
+        .is_some_and(|queued| queued.source_ident != ident && (llgr || !queued.llgr_stale));
+    if superseded {
+        cache_remove_ipv4(group, prefix, 0);
+    }
+}
+
 fn start_adv_timer_ipv4(tx: &mpsc::Sender<Message>, id: &UpdateGroupId, secs: u64) -> Timer {
     let tx = tx.clone();
     let id = id.clone();
@@ -1894,6 +1918,24 @@ pub fn cache_remove_refused_ipv6(
         cache_remove_ipv6(group, prefix, id);
     } else if let Some(to) = group.early_ipv6.get_mut(&nlri) {
         to.remove(&ident);
+    }
+}
+
+/// IPv6 twin of [`cache_remove_superseded_ipv4`].
+pub fn cache_remove_superseded_ipv6(
+    group: &mut UpdateGroup,
+    ident: usize,
+    prefix: ipnet::Ipv6Net,
+    llgr: bool,
+) {
+    let nlri = Ipv6Nlri { id: 0, prefix };
+    let superseded = group
+        .cache_ipv6_rev
+        .get(&nlri)
+        .and_then(|attr| group.cache_ipv6.get(attr)?.get(&nlri))
+        .is_some_and(|queued| queued.source_ident != ident && (llgr || !queued.llgr_stale));
+    if superseded {
+        cache_remove_ipv6(group, prefix, 0);
     }
 }
 
