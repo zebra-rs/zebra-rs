@@ -13,6 +13,7 @@ use std::net::IpAddr;
 
 use crate::bgp::ethernet_segment::check_es_esi;
 use crate::bgp::max_prefix::SUPPORTED_FAMILY_NAMES;
+use crate::bgp::vpws::check_service_id;
 use crate::flex_algo::check_max_link_loss;
 use crate::stamp::session::{check_loss_interval, check_loss_percent};
 
@@ -481,6 +482,10 @@ pub fn value_check(path: &str) -> Option<ValueCheck> {
 pub fn startup_tolerant_check(path: &str) -> Option<ValueCheck> {
     match path {
         "/router/bgp/afi-safi/ethernet-segment/esi" => Some(|v| check_es_esi(v).map(drop)),
+        "/router/bgp/afi-safi/vpws/local-service-id"
+        | "/router/bgp/afi-safi/vpws/remote-service-id" => {
+            Some(|v| check_service_id(v.parse().map_err(|_| "not a number")?))
+        }
         // With `--feature insomnia` the name becomes the system's, and the
         // kernel takes 64 characters at most; the schema's pattern cannot
         // count, nor tell `r1..x` and `r1-` from a name. Without the feature
@@ -1623,6 +1628,26 @@ mod tests {
             "zz:11:22:33:44:55:66:77:88:99",
         ] {
             assert!(check(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// A VPWS service id is not the Ethernet Tag of another Type-1 (RFC 8214
+    /// §1, RFC 7432 §8.2.1). Only the startup config tolerates one: an
+    /// earlier release took any.
+    #[test]
+    fn vpws_service_id_is_checked() {
+        for leaf in ["local-service-id", "remote-service-id"] {
+            let path = format!("/router/bgp/afi-safi/vpws/{leaf}");
+            assert!(value_check(&path).is_none());
+            let check = startup_tolerant_check(&path).expect("checked");
+            for (id, ok) in [
+                ("0", false),
+                ("1", true),
+                ("4294967294", true),
+                ("4294967295", false),
+            ] {
+                assert_eq!(check(id).is_ok(), ok, "{leaf} {id}");
+            }
         }
     }
 

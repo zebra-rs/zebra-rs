@@ -59,7 +59,10 @@ set router bgp afi-safi evpn vpws eline1 interface ce1
 * `evi` scopes the auto-derived RD and RT; both ends must share it.
 * `local-service-id` is advertised as our Type-1's Ethernet Tag; the
   remote end configures the same value as its `remote-service-id`
-  (and vice versa — the ids cross).
+  (and vice versa — the ids cross). Both are 1 to 4294967294: 0 and
+  4294967295 are the Ethernet Tags of other Type-1 routes. A startup
+  configuration with one of these loads with a warning, and the service
+  stays down.
 * `interface` names the attachment circuit (the CE-facing port).
 * The service's End.DX2 SID is carved dynamically from the BGP SRv6
   locator; no manual SID configuration.

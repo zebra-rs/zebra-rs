@@ -27799,7 +27799,7 @@ const IGMP_DEBUG_MAX_RESP_TIME: u8 = 100;
 
 /// `MAX-ET` — the reserved Ethernet Tag (all-ones) of a **per-ES** Ethernet
 /// A-D route (RFC 7432 §8.2.1), distinguishing it from a per-EVI A-D.
-const MAX_ET: u32 = 0xffff_ffff;
+pub(super) const MAX_ET: u32 = 0xffff_ffff;
 
 /// Parse the `vni,esi,group[,source]` spec of the `clear bgp debug
 /// igmp-*-sync-*` test commands into the origination-helper arguments.

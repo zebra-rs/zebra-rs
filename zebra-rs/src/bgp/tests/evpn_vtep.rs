@@ -3552,3 +3552,42 @@ async fn an_srv6_mac_counts_in_its_route_targets_vni() {
     let macs = super::super::show::evpn_remote_macs(&bgp);
     assert_eq!(macs, BTreeSet::from([(100, [2, 0, 0, 0, 1, 1])]));
 }
+
+/// `/router/bgp/afi-safi/<leaf>`, and the upkeep that follows each message.
+fn evpn_config(bgp: &mut Bgp, leaf: &str, args: &[&str], op: crate::config::ConfigOp) {
+    let args = ["evpn"].iter().chain(args).map(|s| s.to_string()).collect();
+    let path = format!("/router/bgp/afi-safi/{leaf}");
+    bgp.callbacks[path.as_str()](bgp, crate::config::Args(args), op).unwrap();
+    bgp.event_upkeep();
+}
+
+/// A service id that is the Ethernet Tag of another Type-1 reaches the setter
+/// from a startup config only. The service then has no id, and what it
+/// advertised before is withdrawn.
+#[tokio::test]
+async fn a_vpws_service_ignores_the_tag_of_another_type_1() {
+    use crate::config::ConfigOp::Set;
+    let (mut bgp, _rib) = bgp_with_rib();
+    bgp.asn = 65000;
+    evpn_config(&mut bgp, "vpws/evi", &["e1", "300"], Set);
+    evpn_config(&mut bgp, "vpws/interface", &["e1", "ce1"], Set);
+    evpn_config(&mut bgp, "vpws/remote-service-id", &["e1", "2"], Set);
+    let rd = rd_from_router_id_vni(RID, 300).unwrap();
+    let advertised = |bgp: &Bgp| {
+        let table = bgp.local_rib.evpn.get(&rd);
+        table.is_some_and(|table| !table.selected.is_empty())
+    };
+    for leaf in ["vpws/local-service-id", "vpws/remote-service-id"] {
+        for (id, up) in [
+            ("1", true),
+            ("0", false),
+            ("1", true),
+            ("4294967295", false),
+        ] {
+            evpn_config(&mut bgp, "vpws/local-service-id", &["e1", "1"], Set);
+            evpn_config(&mut bgp, leaf, &["e1", id], Set);
+            assert_eq!(advertised(&bgp), up, "{leaf} {id}");
+        }
+        evpn_config(&mut bgp, leaf, &["e1", "2"], Set);
+    }
+}

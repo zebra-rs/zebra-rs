@@ -2990,15 +2990,30 @@ fn config_vpws_evi(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
 }
 
 /// `router bgp afi-safi evpn vpws <name> local-service-id <id>` — the
-/// Ethernet Tag of our Type-1.
+/// Ethernet Tag of our Type-1. A commit refuses an id that is another
+/// Type-1's tag (`check_service_id`); one only the startup config can still
+/// bring in leaves the service without an id, so it advertises nothing.
 fn config_vpws_local_service_id(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
-    config_vpws_leaf(bgp, args, op, |svc, v| svc.local_service_id = v, true)
+    config_vpws_leaf(
+        bgp,
+        args,
+        op,
+        |svc, v| svc.local_service_id = v.filter(|id| super::vpws::check_service_id(*id).is_ok()),
+        true,
+    )
 }
 
 /// `router bgp afi-safi evpn vpws <name> remote-service-id <id>` — the
-/// Ethernet Tag expected on the remote PE's Type-1.
+/// Ethernet Tag expected on the remote PE's Type-1; checked as the local
+/// one.
 fn config_vpws_remote_service_id(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
-    config_vpws_leaf(bgp, args, op, |svc, v| svc.remote_service_id = v, true)
+    config_vpws_leaf(
+        bgp,
+        args,
+        op,
+        |svc, v| svc.remote_service_id = v.filter(|id| super::vpws::check_service_id(*id).is_ok()),
+        true,
+    )
 }
 
 /// `router bgp afi-safi evpn vpws <name> mtu <0..65535>` — the L2 MTU

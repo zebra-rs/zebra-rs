@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 
 use super::ethernet_segment::{EthernetSegment, VpwsRole};
+use super::route::MAX_ET;
 
 /// The dataplane endpoint a remote PE's Type-1 advertises for a VPWS
 /// service instance — what our AC's frames are encapsulated toward. Each
@@ -335,6 +336,20 @@ pub fn bind_es(
         0 => EsBinding::None,
         1 => EsBinding::Derived(claims.into_iter().next().expect("len 1")),
         _ => EsBinding::Ambiguous(claims),
+    }
+}
+
+/// `vpws <name> local-service-id` / `remote-service-id`: the Ethernet Tag of
+/// a VPWS service's Type-1, and so not that of another Type-1. The config
+/// manager runs this at commit (`config::check`); the setters apply the same
+/// rule.
+pub fn check_service_id(id: u32) -> Result<(), String> {
+    match id {
+        0 => Err("a VPWS service id is not 0 (RFC 8214 §1)".into()),
+        MAX_ET => Err(format!(
+            "{MAX_ET} is MAX-ET, the Ethernet Tag of a per-ES A-D route (RFC 7432 §8.2.1)"
+        )),
+        _ => Ok(()),
     }
 }
 
