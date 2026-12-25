@@ -3995,9 +3995,7 @@ impl Bgp {
         );
         // The plain fan-out leaves the ADD-PATH neighbors out: withdraw the
         // removed path from them by its path-id.
-        for gone in &removed {
-            super::route::route_withdraw_vpnv6_addpath(rd, prefix, gone, &mut self.peers);
-        }
+        super::route::route_withdraw_vpnv6_addpath(rd, prefix, &removed, &mut top, &mut self.peers);
 
         bgp_vpn_trace!(
             self.tracing,
@@ -4888,7 +4886,7 @@ impl Bgp {
         if let Some(peer) = self.peers.get_mut_by_idx(ident) {
             self.bmp.sent_again_v4(peer, &self.update_groups);
         }
-        let Some(peer) = self.peers.get_by_idx(ident) else {
+        let Some(peer) = self.peers.get_mut_by_idx(ident) else {
             return;
         };
         let ctx = peer.sync_ctx(self.router_id, self.as_sets_withdraw);
@@ -6942,7 +6940,8 @@ impl Bgp {
 
     /// Re-evaluate the routes that went into the Loc-RIB pending on a
     /// next hop the cache had resolved already (the next hop an inbound
-    /// policy set; [`NexthopCache::track_restated`]), with its state:
+    /// policy set; [`NexthopCache::track_restated`]), and those that waited
+    /// long enough after they kept losing their next hop, with its state:
     /// no RIB answer is coming for them. Runs after every event.
     ///
     /// [`NexthopCache::track_restated`]: super::nht::NexthopCache::track_restated
@@ -8683,7 +8682,16 @@ impl Bgp {
                 self.process_msg(msg);
             }
             self.event_upkeep();
+            let next_wait = self.nexthop_cache.next_wait();
             tokio::select! {
+                // Paths that kept losing their next hop have waited long
+                // enough: the upkeep before the next event looks at them.
+                () = async {
+                    match next_wait {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => self.nexthop_cache.end_waits(),
                 // `suppress-fib-pending` expiry. A prefix whose ack was
                 // lost must be advertised eventually, and the next
                 // best-path event on a stable prefix may never come — so
@@ -8896,8 +8904,14 @@ impl Bgp {
                     } else if let Some(peer) = self.peers.get_mut_by_idx(ident) {
                         let add_path = peer.opt.is_add_path_send(v4.afi, v4.safi);
                         for (nlri, rib) in advertised {
+                            peer.unsent.v4.remove(&(nlri.prefix, nlri.id));
                             peer.adj_out.record_out(None, nlri.prefix, rib, add_path);
                         }
+                    }
+                    if let Some(peer) = self.peers.get_mut_by_idx(ident)
+                        && let Some(dumps) = peer.dump_v4_shards.get_mut(worker)
+                    {
+                        *dumps = false;
                     }
                     if let Some(done) = self.pending_dumps_v4.ack(req_id, sent) {
                         // The peer's extended next-hop changed while the dump
@@ -8914,6 +8928,7 @@ impl Bgp {
                         }
                         if let Some(peer) = self.peers.get_mut_by_idx(done.ident) {
                             peer.dump_v4_req = None;
+                            peer.dump_v4_shards.clear();
                             super::route::send_eor_ipv4_unicast(peer);
                         }
                         tracing::debug!(
@@ -9127,6 +9142,7 @@ impl Bgp {
         let req_id = self.pending_dumps_v4.start(ident, n, params.enhe);
         if let Some(peer) = self.peers.get_mut_by_idx(ident) {
             peer.dump_v4_req = Some(req_id);
+            peer.dump_v4_shards = vec![true; n];
         }
         self.shards
             .as_ref()
@@ -10600,6 +10616,14 @@ mod tests {
 }
 
 #[cfg(test)]
+#[path = "tests/addpath_announce_first.rs"]
+mod addpath_announce_first_tests;
+
+#[cfg(test)]
+#[path = "tests/addpath_llgr_shared_queue.rs"]
+mod addpath_llgr_shared_queue_tests;
+
+#[cfg(test)]
 #[path = "tests/addpath_local_routes.rs"]
 mod addpath_local_routes_tests;
 
@@ -10614,6 +10638,10 @@ mod nht_self_resolve_tests;
 #[cfg(test)]
 #[path = "tests/igp_metric.rs"]
 mod igp_metric_tests;
+
+#[cfg(test)]
+#[path = "tests/plain_shared_queue.rs"]
+mod plain_shared_queue_tests;
 
 #[cfg(test)]
 #[path = "tests/vrf_rt_change_review.rs"]

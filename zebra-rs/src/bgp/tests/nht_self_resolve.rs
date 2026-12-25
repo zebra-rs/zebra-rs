@@ -1374,6 +1374,7 @@ impl Loop {
     /// does not come.
     async fn converge(&mut self) {
         for _ in 0..200 {
+            self.bgp.nht_restated_drain();
             settle(&mut self.bgp).await;
             if let Ok(m) = self.rx.try_recv() {
                 match m.msg {
@@ -1404,6 +1405,24 @@ impl Loop {
             }
         }
         panic!("BGP and the RIB do not settle");
+    }
+
+    /// [`Self::converge`], and again after each wait of a path that kept
+    /// losing its next hop, without the time that takes. Returns how often it waited;
+    /// panics when there is always another wait.
+    async fn converge_after_waits(&mut self) -> usize {
+        for waits in 0..100 {
+            self.converge().await;
+            let Some(at) = self.bgp.nexthop_cache.next_wait() else {
+                return waits;
+            };
+            // Not paused while the shard pool works.
+            tokio::time::pause();
+            tokio::time::advance(at.saturating_duration_since(tokio::time::Instant::now())).await;
+            self.bgp.nexthop_cache.end_waits();
+            tokio::time::resume();
+        }
+        panic!("a path always waits");
     }
 
     async fn ospf(&mut self, prefix: &str, gateway: &str, cost: u32) {
@@ -1527,6 +1546,263 @@ async fn paths_through_each_other_s_prefix_settle() {
     ] {
         announce_with(&mut l.bgp, from, prefix, nh, asn, med, None);
         l.converge().await;
+    }
+}
+
+/// Routes of one peer that hold each other's next hops, over a shorter
+/// route that resolves them all. Those that come in together are all let
+/// in first, and none resolves then. They do not come and go for ever, one
+/// is left out, and the others stay on the link.
+#[tokio::test]
+async fn routes_that_hold_each_other_s_next_hops_settle() {
+    let prefix = |i: usize| format!("10.{}.0.0/16", 11 + i);
+    let nexthop = |i: usize| format!("10.{}.99.9", 11 + i);
+    for shards in [1, 2] {
+        for n in 2..=3 {
+            for together in [true, false] {
+                let case = format!("N={shards}, {n} routes, together {together}");
+                let mut l = Loop::new(shards);
+                let (peer, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+                l.ospf("10.0.0.0/8", SPINE_LINK, 20).await;
+                for i in 0..n {
+                    announce(&mut l.bgp, peer, &[&prefix(i)], &nexthop((i + 1) % n));
+                    if !together {
+                        l.converge().await;
+                    }
+                }
+                let waits = l.converge_after_waits().await;
+                assert_eq!(waits > 0, together, "{case}: {waits} waits");
+                let installed = |l: &Loop| -> Vec<usize> {
+                    (0..n)
+                        .filter(|i| !rib_tests::rows(&l.rib, &prefix(*i)).is_empty())
+                        .collect()
+                };
+                let left = installed(&l);
+                assert_eq!(left.len(), n - 1, "{case}: {left:?}");
+                for i in &left {
+                    assert_eq!(l.egress(&prefix(*i)), [7], "{case}");
+                }
+
+                // One of them goes, and nothing keeps the one left out off.
+                withdraw(&mut l.bgp, peer, &[&prefix(left[0])]);
+                l.converge_after_waits().await;
+                let rest: Vec<usize> = (0..n).filter(|i| *i != left[0]).collect();
+                assert_eq!(installed(&l), rest, "{case}");
+            }
+        }
+    }
+}
+
+/// A static route through an address BGP has a route for, whose next hop is
+/// in the static route. The BGP route is there while an IGP route resolves
+/// the address without it. Without that the two do not hold each other up.
+#[tokio::test]
+async fn a_route_does_not_hold_itself_up_through_a_static_route() {
+    const PREFIX: &str = "10.19.0.0/16";
+    for shards in [1, 2] {
+        let mut l = Loop::new(shards);
+        let (peer, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+        l.ospf("10.19.0.9/32", SPINE_LINK, 20).await;
+        l.add("10.17.0.0/16", rib_tests::recursive(1, "10.19.0.9"))
+            .await;
+        announce(&mut l.bgp, peer, &[PREFIX], "10.17.0.9");
+        assert_eq!(l.converge_after_waits().await, 0, "N={shards}");
+        assert_eq!(l.egress(PREFIX), [7], "N={shards}");
+
+        l.del("10.19.0.9/32", rib_tests::ospf(SPINE_LINK, 20)).await;
+        l.converge_after_waits().await;
+        assert_eq!(rib_tests::rows(&l.rib, PREFIX), [], "N={shards}");
+
+        l.ospf("10.19.0.9/32", SPINE_LINK, 20).await;
+        l.converge_after_waits().await;
+        // The static route resolves in the deferred resolve. NHT is computed
+        // with the next route, whichever that is.
+        l.ospf("10.98.0.0/16", SPINE_LINK, 20).await;
+        l.converge_after_waits().await;
+        assert_eq!(l.egress(PREFIX), [7], "N={shards}: back");
+    }
+}
+
+/// The event loop ends the wait. With the BGP route in the table a static
+/// route to its next hop goes through that route in place of the IGP: it is
+/// withdrawn, the IGP route is back in use, and so on.
+#[tokio::test(start_paused = true)]
+async fn the_event_loop_ends_a_wait() {
+    const PREFIX: &str = "10.16.1.0/24";
+    let mut l = Loop::new(1);
+    let (peer, _) = add_peer(&mut l.bgp, SPINE_LO, 65000, false);
+    l.ospf("10.17.0.0/16", SPINE_LINK, 20).await;
+    announce(&mut l.bgp, peer, &[PREFIX], "10.17.2.9");
+    l.converge().await;
+    l.add("10.17.0.0/16", rib_tests::recursive(1, "10.16.1.9"))
+        .await;
+    l.converge().await;
+    let candidate = |l: &Loop| {
+        let rows = l.bgp.shard.v4.candidates(PREFIX.parse().unwrap());
+        rows[0].nexthop_reachable
+    };
+    assert!(l.bgp.nexthop_cache.next_wait().is_some() && !candidate(&l));
+    let _ = tokio::time::timeout(Duration::from_secs(3), l.bgp.event_loop()).await;
+    assert!(l.bgp.nexthop_cache.next_wait().is_none() && candidate(&l));
+}
+
+/// A resolution through `covering` by way of `via`, each a prefix and
+/// whether another protocol has a route there.
+fn by_way_of(covering: (&str, bool), via: &[(&str, &str, bool)]) -> NexthopResolution {
+    let cover = |prefix: &str, underlay| NhtCovering {
+        prefix: prefix.parse().unwrap(),
+        underlay,
+        igp: None,
+    };
+    NexthopResolution {
+        reachable: true,
+        covering: Some(cover(covering.0, covering.1)),
+        via: via
+            .iter()
+            .map(|(gw, prefix, underlay)| (addr(gw), cover(prefix, *underlay)))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// The gate looks at the gateways on the way too, and a move of them alone
+/// re-evaluates the prefixes whose gate it flips, and only those.
+#[test]
+fn the_cache_gates_a_prefix_that_holds_a_gateway() {
+    use crate::bgp::nht::{CacheChange, NexthopCache};
+    let v4 = |p: &str| NhtDep::V4(p.parse().unwrap());
+    let v6 = |p: &str| NhtDep::V6(p.parse().unwrap());
+    for (nh, cover, gw, shorter, longer, holds, other) in [
+        (
+            "10.17.0.9",
+            "10.17.0.0/16",
+            "10.16.1.9",
+            "10.0.0.0/8",
+            "10.16.1.9/32",
+            v4("10.16.1.0/24"),
+            v4("10.40.0.0/24"),
+        ),
+        (
+            "2001:db8:17::9",
+            "2001:db8:17::/48",
+            "2001:db8:16::9",
+            "2001:db8::/32",
+            "2001:db8:16::9/128",
+            v6("2001:db8:16::/48"),
+            v6("2001:db8:40::/48"),
+        ),
+    ] {
+        let nh = addr(nh);
+        let mut c = NexthopCache::default();
+        c.track(0, nh, holds.clone());
+        c.track(0, nh, other.clone());
+        c.update(0, nh, &by_way_of((cover, true), &[(gw, shorter, true)]));
+        assert!(!c.state_for(0, nh, &holds).reachable, "{gw}");
+        assert!(c.state_for(0, nh, &other).reachable, "{gw}");
+        let gate = |dep: &NhtDep| CacheChange::Gate {
+            moved: vec![dep.clone()],
+            rest: vec![],
+        };
+        // A route to the gateway itself; no gateway; the shorter one again.
+        let own = by_way_of((cover, true), &[(gw, longer, true)]);
+        assert_eq!(c.update(0, nh, &own), gate(&holds));
+        assert!(c.state_for(0, nh, &holds).reachable);
+        let none = by_way_of((cover, true), &[]);
+        assert_eq!(c.update(0, nh, &none), CacheChange::Unchanged);
+        let again = by_way_of((cover, true), &[(gw, shorter, true)]);
+        assert_eq!(c.update(0, nh, &again), gate(&holds));
+        assert!(!c.state_for(0, nh, &holds).reachable);
+
+        // Nothing is installed: no gate, for this prefix as for others.
+        assert_eq!(
+            c.set_install_suppressed(true),
+            vec![(0, nh, vec![holds.clone()])]
+        );
+        assert!(c.state_for(0, nh, &holds).reachable);
+    }
+}
+
+/// A path that keeps losing its next hop waits, if its prefix holds an
+/// address another path resolves by, a next hop or a gateway. One that
+/// holds none follows its next hop at once, however often that goes.
+#[tokio::test(start_paused = true)]
+async fn only_a_prefix_others_resolve_by_waits() {
+    use crate::bgp::nht::NexthopCache;
+    let v4 = |p: &str| NhtDep::V4(p.parse().unwrap());
+    let v6 = |p: &str| NhtDep::V6(p.parse().unwrap());
+    let rd = bgp_packet::RouteDistinguisher::from_str("65000:1").unwrap();
+    let vpn = NhtDep::V4vpn(rd, "10.16.1.0/24".parse().unwrap());
+    let sid = NhtDep::V4("10.16.1.0/24".parse().unwrap());
+    // The next hop, what covers it, another next hop, and its gateway.
+    let n4 = ("10.17.0.9", "10.17.0.0/16", "10.16.1.9", "10.16.2.9");
+    let n6 = (
+        "2001:db8:17::9",
+        "2001:db8:17::/48",
+        "2001:db8:16:1::9",
+        "2001:db8:16:2::9",
+    );
+    for ((nh, cover, held, gw), dep, waits) in [
+        (n4, v4("10.16.1.0/24"), true),
+        (n4, v4("10.16.2.0/24"), true),
+        (n4, v4("10.16.3.0/24"), false),
+        (n4, v4("0.0.0.0/0"), false),
+        (n4, vpn, false),
+        // IPv4 with an SRv6 SID, which is not gated.
+        (n6, sid, false),
+        (n6, v6("2001:db8:16:1::/64"), true),
+        (n6, v6("2001:db8:16:2::/64"), true),
+        (n6, v6("2001:db8:16:3::/64"), false),
+    ] {
+        let nh = addr(nh);
+        let mut c = NexthopCache::default();
+        for held in [held, "10.16.1.9"] {
+            c.track(0, addr(held), v4("192.0.2.0/24"));
+        }
+        c.update(
+            0,
+            addr(held),
+            &by_way_of((cover, true), &[(gw, cover, true)]),
+        );
+        c.track(0, nh, dep.clone());
+        let up = by_way_of((cover, true), &[]);
+        let flap = |c: &mut NexthopCache, times: usize| {
+            for _ in 0..times {
+                c.update(0, nh, &up);
+                c.update(0, nh, &NexthopResolution::default());
+            }
+            c.update(0, nh, &up);
+        };
+        flap(&mut c, 3);
+        assert!(c.state_for(0, nh, &dep).reachable, "{dep:?}: three times");
+        flap(&mut c, 1);
+        assert_eq!(c.state_for(0, nh, &dep).reachable, !waits, "{dep:?}");
+        assert_eq!(c.track(0, nh, dep.clone()), (false, !waits), "{dep:?}");
+        assert_eq!(c.next_wait().is_some(), waits, "{dep:?}");
+        if !waits {
+            continue;
+        }
+        // Over: it is a candidate, and queued to be looked at.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        c.end_waits();
+        assert!(c.state_for(0, nh, &dep).reachable, "{dep:?}");
+        let queued = |c: &mut NexthopCache| c.take_restated().remove(&nh);
+        assert_eq!(queued(&mut c), Some(vec![dep.clone()]));
+
+        // `no-fib-install` ends it too.
+        flap(&mut c, 1);
+        assert!(!c.state_for(0, nh, &dep).reachable, "{dep:?}");
+        c.set_install_suppressed(true);
+        assert!(c.state_for(0, nh, &dep).reachable, "{dep:?}");
+        assert_eq!(queued(&mut c), Some(vec![dep.clone()]));
+        flap(&mut c, 9);
+        assert!(c.state_for(0, nh, &dep).reachable, "{dep:?}: no installs");
+        c.set_install_suppressed(false);
+
+        // And a withdrawal.
+        flap(&mut c, 4);
+        assert!(!c.state_for(0, nh, &dep).reachable, "{dep:?}");
+        assert!(c.untrack(0, nh, &dep));
+        assert_eq!(c.next_wait(), None);
     }
 }
 
@@ -1914,4 +2190,66 @@ fn announce_with(
         prefix: prefix.parse().unwrap(),
     });
     receive(bgp, from, packet);
+}
+
+/// An address that no path uses any more, which `release_dep` leaves in the
+/// cache, does not make the prefix that holds it wait: neither a next hop
+/// nor a gateway on the way to one. It does again once a path uses it.
+#[tokio::test(start_paused = true)]
+async fn a_next_hop_without_a_path_holds_no_prefix_back() {
+    use crate::bgp::nht::NexthopCache;
+    let dep = NhtDep::V4("10.16.1.0/24".parse().unwrap());
+    let user = NhtDep::V4("192.0.2.0/24".parse().unwrap());
+    let nh = addr("10.17.0.9");
+    let cover = ("10.17.0.0/16", true);
+    let up = by_way_of(cover, &[]);
+    let flap = |c: &mut NexthopCache| {
+        for _ in 0..4 {
+            c.update(0, nh, &up);
+            c.update(0, nh, &NexthopResolution::default());
+        }
+        c.update(0, nh, &up);
+    };
+    let gw = |a: &'static str| by_way_of(cover, &[(a, cover.0, true)]);
+    // The other next hop, and how it resolves: the first one is in the
+    // prefix itself, the second one has its gateway there.
+    for (other, how) in [("10.16.1.9", up.clone()), ("10.18.0.9", gw("10.16.1.7"))] {
+        let other = addr(other);
+        let waits = |released: bool, again: bool| {
+            let mut c = NexthopCache::default();
+            c.track(0, other, user.clone());
+            c.update(0, other, &how);
+            if released {
+                c.release_dep(0, other, &user);
+                // The registration stays, and so do its updates.
+                c.update(0, other, &NexthopResolution::default());
+                c.update(0, other, &gw("10.16.1.8"));
+                c.update(0, other, &how);
+            }
+            if again {
+                c.track(0, other, user.clone());
+            }
+            c.track(0, nh, dep.clone());
+            flap(&mut c);
+            !c.state_for(0, nh, &dep).reachable
+        };
+        assert!(waits(false, false), "{other}: used");
+        assert!(!waits(true, false), "{other}: released");
+        assert!(waits(true, true), "{other}: used again");
+
+        // Released twice, and then withdrawn: the count is not taken twice.
+        let mut c = NexthopCache::default();
+        let second = addr("10.18.0.10");
+        for nh in [other, second] {
+            c.track(0, nh, user.clone());
+            c.update(0, nh, &how);
+        }
+        c.release_dep(0, other, &user);
+        c.release_dep(0, other, &user);
+        assert!(c.untrack(0, other, &user));
+        c.track(0, nh, dep.clone());
+        flap(&mut c);
+        let held = how.via.contains_key(&addr("10.16.1.7"));
+        assert_eq!(!c.state_for(0, nh, &dep).reachable, held, "{other}");
+    }
 }

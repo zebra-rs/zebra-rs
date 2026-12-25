@@ -279,7 +279,7 @@ fn fib_ack(bgp: &mut Bgp, c: usize) {
         .group_by_id_mut(&gid)
         .unwrap();
     if let Some(job) =
-        crate::bgp::update_group::build_flush_job_ipv4(group, &bgp.peers, &bgp.interface_addrs)
+        crate::bgp::update_group::build_flush_job_ipv4(group, &mut bgp.peers, &bgp.interface_addrs)
     {
         job.run();
     }

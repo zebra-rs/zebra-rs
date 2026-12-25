@@ -222,7 +222,7 @@ fn advertise_and_flush(bgp: &mut Bgp, c: usize) {
         .group_by_id_mut(&gid)
         .unwrap();
     if let Some(job) =
-        crate::bgp::update_group::build_flush_job_ipv4(group, &bgp.peers, &bgp.interface_addrs)
+        crate::bgp::update_group::build_flush_job_ipv4(group, &mut bgp.peers, &bgp.interface_addrs)
     {
         job.run();
     }
@@ -670,7 +670,7 @@ fn advertise_with_flush_in_flight(
         .group_by_id_mut(&gid)
         .unwrap();
     let job =
-        crate::bgp::update_group::build_flush_job_ipv4(group, &bgp.peers, &bgp.interface_addrs)
+        crate::bgp::update_group::build_flush_job_ipv4(group, &mut bgp.peers, &bgp.interface_addrs)
             .expect("a job carrying P");
     group.flush_inflight_ipv4 = true;
     (gid, job)

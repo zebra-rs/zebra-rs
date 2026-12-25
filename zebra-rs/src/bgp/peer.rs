@@ -13,6 +13,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use bgp_packet::*;
+use ipnet::{Ipv4Net, Ipv6Net};
 
 use super::peer_key::{PeerKey, PeerOrigin};
 use super::peer_map::PeerMap;
@@ -1257,6 +1258,23 @@ impl PeerStat {
 /// gateway IP) that the NLRI also carries.
 pub type EvpnCacheKey = (RouteDistinguisher, EvpnPrefix, u32);
 
+/// The paths in the Adj-RIB-Out of an ADD-PATH neighbor that it was never
+/// sent: queued for the first time, by prefix and path-id. The Adj-RIB-Out has
+/// a path from when it is queued, and a queued path can also be a new version
+/// of one the neighbor has.
+///
+/// A withdrawal has what is queued go out ahead of it when the neighbor was
+/// sent the path that goes, and none of those that stay
+/// ([`super::route::withdraw_addpath`]).
+#[derive(Debug, Default)]
+pub struct Unsent {
+    pub v4: HashSet<(Ipv4Net, u32)>,
+    pub v6: HashSet<(Ipv6Net, u32)>,
+    pub vpnv4: HashSet<(RouteDistinguisher, Ipv4Net, u32)>,
+    pub vpnv6: HashSet<(RouteDistinguisher, Ipv6Net, u32)>,
+    pub evpn: HashSet<EvpnCacheKey>,
+}
+
 #[derive(Debug)]
 pub struct Peer {
     pub ident: usize,
@@ -1475,6 +1493,9 @@ pub struct Peer {
     /// so the completion of a dump whose session is gone matches nothing
     /// and is dropped.
     pub dump_v4_req: Option<u64>,
+    /// For each shard of the pool, whether its part of that dump is still to
+    /// be reported. Empty when no dump runs.
+    pub dump_v4_shards: Vec<bool>,
     /// Per-peer egress task (A2 ⑥ / (a′)). `Some` only at gate-on
     /// (`ZEBRA_BGP_PEER_TASK`) while Established: it owns the v4-unicast
     /// egress off the main loop. `None` at gate-off (egress on main via
@@ -1553,6 +1574,7 @@ pub struct Peer {
     pub reflector_client: bool,
     pub instant: Option<Instant>,
     pub first_start: bool,
+    pub unsent: Unsent,
     pub cache_vpnv4: HashMap<Arc<BgpAttr>, HashSet<Vpnv4Nlri>>,
     pub cache_vpnv4_rev: HashMap<Vpnv4Nlri, Arc<BgpAttr>>,
     /// VPNv6 advertise cache — same per-attribute batching shape as
@@ -1733,6 +1755,7 @@ impl Peer {
             max_prefix: Default::default(),
             sync_v4: None,
             dump_v4_req: None,
+            dump_v4_shards: Vec::new(),
             pet: None,
             bmp_sent: None,
             enhe_next_hop: super::route::EnheNextHop::Off,
@@ -1756,6 +1779,7 @@ impl Peer {
             reflector_client: false,
             instant: None,
             first_start: true,
+            unsent: Unsent::default(),
             cache_vpnv4: HashMap::default(),
             cache_vpnv4_rev: HashMap::default(),
             cache_vpnv6: HashMap::default(),
@@ -1785,6 +1809,15 @@ impl Peer {
         peer.config.route_refresh = true;
         // peer.config.graceful_restart = Some(65535);
         peer
+    }
+
+    /// Whether the session-up dump of the shards may have sent this peer a
+    /// path of `prefix` that main has not heard of. A shard reports what it
+    /// sent behind all it had for main before, so what main learns from it
+    /// after that is not in the dump.
+    pub fn dump_v4_may_send(&self, prefix: Ipv4Net) -> bool {
+        let n = self.dump_v4_shards.len();
+        n > 0 && self.dump_v4_shards[super::shard::pool::shard_of(prefix.addr().into(), n)]
     }
 
     pub fn event(&self, ident: usize, event: Event) {
