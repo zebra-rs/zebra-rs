@@ -1238,8 +1238,11 @@ struct OwnEntry {
 /// unused interface adjacent to its neighbour, preferring the one whose
 /// metric and current attributes are what the entry advertises; parallel
 /// links that differ therefore pair exactly, and identical ones still get
-/// one interface each. `link_metric` is the metric this router advertises
-/// for a link in the topology, `None` for a link that is not in it.
+/// one interface each. The exact pairs are made first: a link whose SIDs
+/// take more than one entry has more entries than interfaces, and what is
+/// left of them must not take the interface of another link. `link_metric`
+/// is the metric this router advertises for a link in the topology, `None`
+/// for a link that is not in it.
 ///
 /// An entry no interface takes is one whose adjacency is gone since the
 /// LSP was built, and the graphs leave it out: the first hops of SPF are
@@ -1259,7 +1262,15 @@ fn own_entry_interfaces(
 ) -> BTreeMap<(IsisLspId, usize), u32> {
     let mut used = BTreeSet::new();
     let mut out = BTreeMap::new();
-    for entry in own {
+    let own: Vec<OwnEntry> = own.collect();
+    for (exact, entry) in own
+        .iter()
+        .map(|entry| (true, entry))
+        .chain(own.iter().map(|entry| (false, entry)))
+    {
+        if out.contains_key(&entry.key) {
+            continue;
+        }
         let candidates: Vec<(u32, &IsisLink)> = links
             .iter()
             .filter(|(ifindex, link)| {
@@ -1283,7 +1294,7 @@ fn own_entry_interfaces(
                         .as_ref()
                         .is_none_or(|advertised| own_link_attrs(link, am) == *advertised)
             })
-            .or(candidates.first())
+            .or(candidates.first().filter(|_| !exact))
             .map(|(ifindex, _)| *ifindex);
         if let Some(ifindex) = chosen {
             used.insert(ifindex);
