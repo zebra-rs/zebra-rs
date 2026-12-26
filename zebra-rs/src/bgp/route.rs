@@ -4478,6 +4478,10 @@ pub struct LocalRib {
     /// so the role-conflict check re-runs once the borrow ends
     /// (`Bgp::etree_role_drain`).
     pub etree_role_dirty: bool,
+    /// The EVIs on an Ethernet Segment may have changed (a port's EVIs, a
+    /// segment's port, a VPWS service's Type-1), so the route targets on the
+    /// per-ES A-D routes must be re-derived (`Bgp::evpn_ad_es_drain`).
+    pub ad_es_dirty: bool,
     /// The leaf-only remote PEs teed (`SetEtreeRemote`): `(bd, VTEP)`. Both
     /// the receive path (a new leaf-only IMET) and the sync add to it.
     pub etree_remotes_sent: BTreeSet<(u32, IpAddr)>,
@@ -12330,8 +12334,8 @@ fn vpws_remote_endpoint(rib: &BgpRib) -> Option<VpwsEndpoint> {
 /// The aliasing-group member a peer's per-EVI Ethernet A-D route names
 /// (RFC 7432 §8.4): its `End.DT2U` SID under SRv6, its EVI service label
 /// on the PE under MPLS (no Encapsulation EC, or an explicit MPLS one, and a
-/// non-zero label), else its VTEP — our own per-EVI A-D under VXLAN carries
-/// label 0, and the VNI is the bridge domain's.
+/// non-zero label), else its VTEP — under VXLAN the label is a VNI, and the
+/// bridge domain's is used.
 fn elan_es_member(rib: &BgpRib, originator: IpAddr) -> crate::rib::EsNhgMember {
     if let Some(sid) = evpn_srv6_sid(rib, bgp_packet::SRV6_BEHAVIOR_END_DT2U) {
         return crate::rib::EsNhgMember::Srv6(sid);
@@ -12352,7 +12356,8 @@ fn elan_es_member(rib: &BgpRib, originator: IpAddr) -> crate::rib::EsNhgMember {
 /// (`[1]:[esi]:[MAX-ET]`) for `esi` — the RFC 7432 §8.2 liveness signal a
 /// multihomed PE keeps up for as long as its segment is usable.
 ///
-/// Withdrawing that one route is the **mass withdraw**: it invalidates every
+/// Withdrawing it (every one, if the PE splits its RTs over several per-ES
+/// A-D routes) is the **mass withdraw**: it invalidates every
 /// per-EVI Type-1 that PE advertised on the segment at once, without waiting
 /// for each to be withdrawn individually. Because selection re-derives this
 /// set from the Loc-RIB on every pass, honouring the mass withdraw needs no
@@ -12374,12 +12379,13 @@ fn vpws_es_live_pes(local_rib: &LocalRib, esi: &[u8; 10]) -> BTreeSet<IpAddr> {
     live
 }
 
-/// The most route targets one E-Tree leaf-label route carries. A BGP
-/// UPDATE is at most 4096 bytes without the Extended Message capability
-/// (RFC 4271 §4, RFC 8654), and each RT is an 8-byte extended community:
+/// The most route targets one per-ES Ethernet A-D route carries, whether an
+/// Ethernet Segment's or the E-Tree leaf-label one. A BGP UPDATE is at most
+/// 4096 bytes without the Extended Message capability (RFC 4271 §4,
+/// RFC 8654), and each RT is an 8-byte extended community:
 /// 256 of them (2 KiB) leave ample room for the NLRI, the next hop, the
-/// E-Tree EC and what a route reflector or policy adds.
-pub(super) const ETREE_LEAF_AD_RTS: usize = 256;
+/// other ECs and what a route reflector or policy adds.
+pub(super) const PER_ES_AD_RTS: usize = 256;
 
 /// EVPN E-Tree over SRv6 (plan §8.6, decision D6): this PE's leaf argument
 /// (Arg.FE2, RFC 8986 §4.12), one per PE (rfc8317bis §5.4). Values are
@@ -24587,7 +24593,8 @@ impl Bgp {
     /// Originate a Type-4 Ethernet Segment route (RFC 7432 §7.4) for a
     /// locally-configured ES, so the PEs on the same segment discover one
     /// another. Carries the auto-derived **ES-Import RT** (scopes distribution
-    /// to that ES) and a default-algorithm **DF Election EC** (RFC 8584).
+    /// to that ES), a default-algorithm **DF Election EC** (RFC 8584) and,
+    /// under VXLAN, the **Encapsulation EC** (RFC 8365 §5.1.3).
     /// Gated on a set router-id (the originating VTEP); RD is `<router-id>:0`,
     /// the Originator is `vtep_local`. DF election itself is a later phase.
     pub fn evpn_originate_ethernet_seg(&mut self, esi: [u8; 10], vtep_local: IpAddr) {
@@ -24617,6 +24624,9 @@ impl Bgp {
                 pref: 0,
             });
         let mut ecom = ExtCommunity::from([ExtCommunityValue::es_import_rt(&esi), df.into()]);
+        if self.evpn_encap.is_vxlan() {
+            ecom.0.insert(evpn_encap_vxlan());
+        }
         // RFC 9722 §2.1: while this PE is waiting on an instant it announced
         // itself, that instant rides the Type-4 so the segment's other PEs
         // carve with it. A carve we are only *honouring* (a peer announced it)
@@ -24680,7 +24690,7 @@ impl Bgp {
     /// Present while the PE has a leaf label and a leaf AC.
     ///
     /// The RTs are split over as many routes as it takes,
-    /// [`ETREE_LEAF_AD_RTS`] each, so every route fits a 4096-byte UPDATE:
+    /// [`PER_ES_AD_RTS`] each, so every route fits a 4096-byte UPDATE:
     /// several per-ES A-D routes, each with its own RD and a subset of the
     /// RTs (RFC 7432 §8.2.1, RFC 8317 §4.2.1). Route `i` has RD
     /// `<router-id>:i`: an EVI's own routes share that RD but never the
@@ -24747,7 +24757,7 @@ impl Bgp {
     }
 
     /// The leaf-label routes this PE should advertise: the EVIs with a leaf
-    /// AC in chunks of [`ETREE_LEAF_AD_RTS`], route `i` under RD
+    /// AC in chunks of [`PER_ES_AD_RTS`], route `i` under RD
     /// `<router-id>:i`. None without a leaf label, a router-id or a leaf
     /// AC.
     fn etree_leaf_ad_routes(&self) -> Vec<EtreeLeafAd> {
@@ -24783,7 +24793,7 @@ impl Bgp {
         } else {
             self.evpn_local_source()
         };
-        evis.chunks(ETREE_LEAF_AD_RTS)
+        evis.chunks(PER_ES_AD_RTS)
             .enumerate()
             .filter_map(|(i, chunk)| {
                 Some(EtreeLeafAd {
@@ -25215,21 +25225,64 @@ impl Bgp {
         out
     }
 
-    /// Originate the per-ES Ethernet Auto-Discovery route (Type-1, RFC 7432
+    /// Originate the per-ES Ethernet Auto-Discovery routes (Type-1, RFC 7432
     /// §8.2.1) for a configured ES: Ethernet Tag = `MAX-ET`, NLRI label 0, with
     /// the **ESI Label EC** carrying the redundancy mode (and, for VXLAN, a
-    /// zero label — local-bias does the split-horizon, RFC 8365 §8.3.1) plus
-    /// the ES-Import RT. Required for fast convergence and split-horizon.
+    /// zero label — local-bias does the split-horizon, RFC 8365 §8.3.1), the
+    /// ES-Import RT, the RT of every EVI on the segment (§8.2.1.1) and, under
+    /// VXLAN, the Encapsulation EC (RFC 8365 §5.1.3).
+    /// Required for fast convergence and split-horizon.
+    ///
+    /// The RTs are split over as many routes as it takes, [`PER_ES_AD_RTS`]
+    /// each; route `i` has RD `<router-id>:i`. A segment in no EVI still has
+    /// route 0: it says the segment is up.
     pub fn evpn_originate_ethernet_ad_es(
         &mut self,
         esi: [u8; 10],
         vtep_local: IpAddr,
         single_active: bool,
     ) {
+        self.evpn_update_ad_es_routes(esi, vtep_local, single_active, true);
+    }
+
+    /// Originate the per-ES A-D routes `esi` should have, only those whose
+    /// RTs changed unless `force`, and withdraw the ones it no longer needs.
+    fn evpn_update_ad_es_routes(
+        &mut self,
+        esi: [u8; 10],
+        vtep_local: IpAddr,
+        single_active: bool,
+        force: bool,
+    ) {
+        // What `ad_es_wanted` keeps on until then goes at the commit's end.
+        if self.commit_open {
+            self.local_rib.ad_es_dirty = true;
+        }
+        let current = self.ad_es_originated(&esi);
+        let routes = self.ad_es_wanted(&esi, &current);
+        for (index, rts) in &routes {
+            if force || current.get(index) != Some(rts) {
+                self.evpn_originate_ad_es_route(esi, vtep_local, single_active, *index, rts);
+            }
+        }
+        for index in current.keys().filter(|index| !routes.contains_key(index)) {
+            self.evpn_withdraw_ad_es_route(esi, *index);
+        }
+    }
+
+    /// Originate the per-ES A-D route number `index` of `esi`, with `rts`.
+    fn evpn_originate_ad_es_route(
+        &mut self,
+        esi: [u8; 10],
+        vtep_local: IpAddr,
+        single_active: bool,
+        index: u16,
+        rts: &BTreeSet<ExtCommunityValue>,
+    ) {
         if self.router_id.is_unspecified() {
             return;
         }
-        let Some(rd) = rd_from_router_id_vni(self.router_id, 0) else {
+        let Some(rd) = rd_from_router_id_vni(self.router_id, index.into()) else {
             return;
         };
         let prefix = EvpnPrefix::EthernetAd {
@@ -25237,12 +25290,19 @@ impl Bgp {
             eth_tag: MAX_ET,
         };
         let mut attr = BgpAttr::new();
-        attr.ecom = Some(ExtCommunity::from([
+        let mut ecom = ExtCommunity::from([
             ExtCommunityValue::es_import_rt(&esi),
             // RFC 7432 §8.3: the ESI label under MPLS; 0 under VXLAN / SRv6,
             // where the outer source does the split horizon (RFC 8365 §8.3.1).
             ExtCommunityValue::esi_label(single_active, self.es_esi_label(&esi)),
-        ]));
+        ]);
+        // RFC 8365 §5.1.3: without it a receiver assumes MPLS, or what it is
+        // configured with.
+        if self.evpn_encap.is_vxlan() {
+            ecom.0.insert(evpn_encap_vxlan());
+        }
+        ecom.0.extend(rts.iter().cloned());
+        attr.ecom = Some(ecom);
         attr.nexthop = Some(BgpNexthop::Evpn(vtep_local));
         let mut rib = BgpRib::new(
             ORIGINATED_PEER,
@@ -25259,11 +25319,135 @@ impl Bgp {
         self.evpn_originate_synch(rd, prefix, rib);
     }
 
+    /// The per-ES A-D routes we originate for `esi`: the number of each, with
+    /// gaps where one has gone, and its path.
+    fn ad_es_paths(&self, esi: &[u8; 10]) -> impl Iterator<Item = (u16, &BgpRib)> {
+        let rd = |index: u16| rd_from_router_id_vni(self.router_id, index.into());
+        let prefix = EvpnPrefix::EthernetAd {
+            esi: *esi,
+            eth_tag: MAX_ET,
+        };
+        rd(0)
+            .zip(rd(u16::MAX))
+            .into_iter()
+            .flat_map(|(first, last)| self.local_rib.evpn.range(first..=last))
+            .filter_map(move |(rd, table)| {
+                let rib = table.selected.get(&prefix)?;
+                (rib.typ == BgpRibType::Originated)
+                    .then_some((u16::from_be_bytes([rd.val[4], rd.val[5]]), rib))
+            })
+    }
+
+    /// The EVI RTs on each per-ES A-D route we originate for `esi`.
+    fn ad_es_originated(&self, esi: &[u8; 10]) -> BTreeMap<u16, BTreeSet<ExtCommunityValue>> {
+        self.ad_es_paths(esi)
+            .map(|(index, rib)| {
+                let rts = rib.attr.ecom.iter().flat_map(|ecom| ecom.0.iter());
+                let rts = rts.filter(|v| v.high_type == 0x00 && v.low_type == 0x02);
+                (index, rts.cloned().collect())
+            })
+            .collect()
+    }
+
+    /// The next hop on the per-ES A-D routes we originate for `esi`; `None`
+    /// if there are none.
+    fn ad_es_next_hop(&self, esi: &[u8; 10]) -> Option<IpAddr> {
+        let (_, rib) = self.ad_es_paths(esi).next()?;
+        match rib.attr.nexthop {
+            Some(BgpNexthop::Evpn(vtep)) => Some(vtep),
+            _ => None,
+        }
+    }
+
+    /// The per-ES A-D routes `esi` should have, given the `current` ones. An
+    /// RT stays on the route it is on, and a new one goes to the lowest number
+    /// with room, one without a route included. Moving an RT would lose it for
+    /// a while: the withdrawal of its old route is sent at once, but the
+    /// update of its new one waits for the advertisement interval. For the
+    /// same reason nothing is taken off while a commit is open. A segment in
+    /// no EVI has one route, with no RT.
+    fn ad_es_wanted(
+        &self,
+        esi: &[u8; 10],
+        current: &BTreeMap<u16, BTreeSet<ExtCommunityValue>>,
+    ) -> BTreeMap<u16, BTreeSet<ExtCommunityValue>> {
+        let mut unplaced = self.es_route_targets(esi);
+        let mut routes = current.clone();
+        for rts in routes.values_mut() {
+            rts.retain(|rt| unplaced.remove(rt) || self.commit_open);
+        }
+        for index in 0..=u16::MAX {
+            if unplaced.is_empty() {
+                break;
+            }
+            let rts = routes.entry(index).or_default();
+            while rts.len() < PER_ES_AD_RTS
+                && let Some(rt) = unplaced.pop_first()
+            {
+                rts.insert(rt);
+            }
+        }
+        routes.retain(|_, rts| !rts.is_empty());
+        if routes.is_empty() {
+            routes.entry(0).or_default();
+        }
+        routes
+    }
+
+    /// The route targets of the EVIs on segment `esi`: the bridge domains its
+    /// access port is in, and the VPWS services advertised on it.
+    fn es_route_targets(&self, esi: &[u8; 10]) -> BTreeSet<ExtCommunityValue> {
+        let bridged = self
+            .ethernet_segments
+            .values()
+            .filter(|es| es.esi.as_ref() == Some(esi))
+            .filter_map(|es| self.live_link_index(es.interface.as_ref()?))
+            .flat_map(|ifindex| self.port_evis(ifindex));
+        let vpws = self
+            .local_rib
+            .evpn_vpws
+            .services
+            .values()
+            .filter_map(|svc| svc.originated)
+            .filter(|(_, _, on)| on == esi)
+            .map(|(evi, _, _)| evi);
+        bridged
+            .chain(vpws)
+            .map(|evi| evpn_route_target(self.asn, evi))
+            .collect()
+    }
+
+    /// Every configured segment with an ESI, and whether it is single-active.
+    pub(super) fn evpn_segments(&self) -> Vec<([u8; 10], bool)> {
+        self.ethernet_segments
+            .values()
+            .filter_map(|es| Some((es.esi?, es.redundancy_mode.single_active())))
+            .collect()
+    }
+
+    /// Bring the route targets on the per-ES A-D routes in line with the EVIs
+    /// now on each segment, if those may have changed
+    /// (`LocalRib::ad_es_dirty`); after every event (`event_upkeep`), but not
+    /// inside a commit. A commit that moves a segment to another port first
+    /// takes the old one away, and only its end tells which EVIs the segment
+    /// has lost. A segment whose routes are withheld (startup hold, port
+    /// down) stays so.
+    pub(super) fn evpn_ad_es_drain(&mut self) {
+        if self.commit_open || !std::mem::take(&mut self.local_rib.ad_es_dirty) {
+            return;
+        }
+        for (esi, single_active) in self.evpn_segments() {
+            if let Some(vtep_local) = self.ad_es_next_hop(&esi) {
+                self.evpn_update_ad_es_routes(esi, vtep_local, single_active, false);
+            }
+        }
+    }
+
     /// Originate the per-EVI Ethernet Auto-Discovery route (Type-1, RFC
     /// 7432 §8.4) for `esi` in `vni`: RD = `<router-id>:<vni>`, Ethernet
     /// Tag 0 (one bridge domain per VNI, matching Type-2), the EVI RT, and
-    /// this PE's service binding for the EVI — the End.DT2U SID under
-    /// SRv6, the EVI service label under MPLS.
+    /// this PE's service binding for the EVI — the VNI under VXLAN, the
+    /// End.DT2U SID under SRv6, the EVI service label under MPLS.
     ///
     /// **This is what makes aliasing possible.** A remote PE that has a
     /// Type-2 for a MAC on this segment from *another* PE learns from this
@@ -25302,12 +25486,13 @@ impl Bgp {
             attach_evpn_srv6(&mut attr, ps);
             srv6_label = Some(label.unwrap_or(EVPN_SRV6_IMPLICIT_NULL));
         }
-        let evi_label = self
-            .evpn_encap
-            .is_mpls()
-            .then(|| self.evpn_evis.get(&vni).and_then(|cfg| cfg.label))
-            .flatten()
-            .or(srv6_label);
+        // Without a SID the route names VXLAN, and the field is the VNI
+        // (RFC 8365 §5.1.3), as in the Type-2.
+        let evi_label = if self.evpn_encap.is_mpls() {
+            self.evpn_evis.get(&vni).and_then(|cfg| cfg.label)
+        } else {
+            srv6_label.or(Some(vni))
+        };
         let mut rib = BgpRib::new(
             ORIGINATED_PEER,
             Ipv4Addr::UNSPECIFIED,
@@ -25324,6 +25509,15 @@ impl Bgp {
             false,
         );
         rib.esi = Some(esi);
+        // One EVI's label re-originates them all: an equal route is not sent
+        // again.
+        let table = self.local_rib.evpn.get(&rd);
+        if table
+            .and_then(|table| table.selected.get(&prefix))
+            .is_some_and(|row| row.typ == rib.typ && row.attr == rib.attr && row.label == rib.label)
+        {
+            return;
+        }
         self.evpn_originate_synch(rd, prefix, rib);
     }
 
@@ -25411,24 +25605,8 @@ impl Bgp {
             .map(|a| (a.primary, a.backup))
     }
 
-    /// Re-originate the per-EVI A-Ds whose advertised role has changed —
-    /// including the transitions into and out of signalling it at all.
-    ///
-    /// The role moves when the segment's membership, the negotiated
-    /// algorithm, a preference, an AC-DF narrowing or the startup hold
-    /// moves it — every one of which already funnels through
-    /// `evpn_es_df_sync` — and the bits appear or vanish when
-    /// `role-signaling` or `redundancy-mode` is edited. This is the whole
-    /// point of the signal: the route stays where it is and only its
-    /// attributes change, so a remote PE re-points its forwarding without a
-    /// withdraw, an announce and a re-selection.
-    ///
-    /// Comparing what we *want* against what the Loc-RIB already carries
-    /// means a drain that changes nothing advertises nothing — this runs on
-    /// every ES event, and re-advertising an identical route on each of them
-    /// is how an update loop starts.
-    /// Re-originate every per-EVI A-D this PE originates, so a change of
-    /// `segment-routing srv6 transposition` reaches its SID and label.
+    /// Re-originate every per-EVI A-D this PE originates, so a change of the
+    /// encapsulation, or of the label or SID it carries, reaches it.
     pub(super) fn evpn_reoriginate_ad_evi_all(&mut self) {
         let mut again: Vec<([u8; 10], u32)> = Vec::new();
         for es in self.ethernet_segments.values() {
@@ -25449,6 +25627,22 @@ impl Bgp {
         }
     }
 
+    /// Re-originate the per-EVI A-Ds whose advertised role has changed —
+    /// including the transitions into and out of signalling it at all.
+    ///
+    /// The role moves when the segment's membership, the negotiated
+    /// algorithm, a preference, an AC-DF narrowing or the startup hold
+    /// moves it — every one of which already funnels through
+    /// `evpn_es_df_sync` — and the bits appear or vanish when
+    /// `role-signaling` or `redundancy-mode` is edited. This is the whole
+    /// point of the signal: the route stays where it is and only its
+    /// attributes change, so a remote PE re-points its forwarding without a
+    /// withdraw, an announce and a re-selection.
+    ///
+    /// Comparing what we *want* against what the Loc-RIB already carries
+    /// means a drain that changes nothing advertises nothing — this runs on
+    /// every ES event, and re-advertising an identical route on each of them
+    /// is how an update loop starts.
     pub fn evpn_reconcile_ad_evi_roles(&mut self) {
         let mut restate: Vec<([u8; 10], u32)> = Vec::new();
         for es in self.ethernet_segments.values() {
@@ -25596,6 +25790,8 @@ impl Bgp {
         for ifindex in ports {
             self.evpn_reconcile_ad_evi_for_port(ifindex);
         }
+        // A segment that lost its port is not among `ports`.
+        self.local_rib.ad_es_dirty = true;
     }
 
     /// Bring the per-EVI A-D routes for every Ethernet Segment bound to
@@ -25645,6 +25841,7 @@ impl Bgp {
                     _ => {}
                 }
             }
+            self.local_rib.ad_es_dirty = true;
         }
     }
 
@@ -25668,7 +25865,14 @@ impl Bgp {
 
     /// Inverse of `evpn_originate_ethernet_ad_es`.
     pub fn evpn_withdraw_ethernet_ad_es(&mut self, esi: [u8; 10]) {
-        let Some(rd) = rd_from_router_id_vni(self.router_id, 0) else {
+        for index in self.ad_es_originated(&esi).into_keys() {
+            self.evpn_withdraw_ad_es_route(esi, index);
+        }
+    }
+
+    /// Withdraw the per-ES A-D route number `index` of `esi`.
+    fn evpn_withdraw_ad_es_route(&mut self, esi: [u8; 10], index: u16) {
+        let Some(rd) = rd_from_router_id_vni(self.router_id, index.into()) else {
             return;
         };
         let prefix = EvpnPrefix::EthernetAd {
@@ -25812,6 +26016,7 @@ impl Bgp {
         );
         if let Some(svc) = self.local_rib.evpn_vpws.services.get_mut(name) {
             svc.originated = Some((evi, local_id, esi));
+            self.local_rib.ad_es_dirty = true;
             svc.local_vni = local_vni;
             // The advertised next hop is what the remote encapsulates
             // toward — the tee programs it as the VXLAN decap source.
@@ -25885,6 +26090,7 @@ impl Bgp {
         let Some((evi, eth_tag, esi)) = svc.originated.take() else {
             return;
         };
+        self.local_rib.ad_es_dirty = true;
         let Some(rd) = rd_from_router_id_vni(self.router_id, evi) else {
             return;
         };
@@ -26818,7 +27024,7 @@ impl Bgp {
     }
 
     /// Originate the full set of routes for a locally-configured ES: the Type-4
-    /// Ethernet Segment route (discovery + DF) and the per-ES Type-1 A-D route
+    /// Ethernet Segment route (discovery + DF) and the per-ES Type-1 A-D routes
     /// (fast convergence + split-horizon). Called whenever the ESI is set or
     /// replayed (router-id change).
     pub fn evpn_originate_es_routes(
@@ -27347,7 +27553,7 @@ impl Bgp {
     }
 
     /// Withdraw the full set of ES routes (the inverse of
-    /// `evpn_originate_es_routes`). A single per-ES A-D withdrawal is the RFC
+    /// `evpn_originate_es_routes`). Withdrawing the per-ES A-D routes is the RFC
     /// 7432 mass-withdraw that lets remote PEs reroute the whole segment at
     /// once.
     pub fn evpn_withdraw_es_routes(&mut self, esi: [u8; 10], vtep_local: IpAddr) {
@@ -27799,7 +28005,7 @@ const IGMP_DEBUG_MAX_RESP_TIME: u8 = 100;
 
 /// `MAX-ET` — the reserved Ethernet Tag (all-ones) of a **per-ES** Ethernet
 /// A-D route (RFC 7432 §8.2.1), distinguishing it from a per-EVI A-D.
-const MAX_ET: u32 = 0xffff_ffff;
+pub(super) const MAX_ET: u32 = 0xffff_ffff;
 
 /// Parse the `vni,esi,group[,source]` spec of the `clear bgp debug
 /// igmp-*-sync-*` test commands into the origination-helper arguments.

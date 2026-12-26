@@ -647,7 +647,10 @@ module zebra-bgp-evpn {
         description
           "VPWS service instance id advertised as the Ethernet Tag of the
            local Type-1 route; the remote end configures this value as its
-           remote-service-id.";
+           remote-service-id. A commit refuses 0 (RFC 8214 section 1), the
+           Ethernet Tag of a bridge domain's per-EVI A-D route, and
+           4294967295, MAX-ET, that of a per-ES A-D route (RFC 7432
+           section 8.2.1). In a startup config either is ignored.";
       }
       leaf remote-service-id {
         ext:help "Remote VPWS service id to match on Type-1";
@@ -655,7 +658,8 @@ module zebra-bgp-evpn {
         mandatory true;
         description
           "Ethernet Tag expected on the remote PE's Type-1 route; a match
-           binds the remote End.DX2 SID as this AC's cross-connect target.";
+           binds the remote End.DX2 SID as this AC's cross-connect target.
+           The same values are refused as for local-service-id.";
       }
       leaf interface {
         ext:help "Attachment circuit (CE-facing port) of the E-Line";

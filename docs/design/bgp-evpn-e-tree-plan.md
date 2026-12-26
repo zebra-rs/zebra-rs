@@ -745,7 +745,7 @@ choices:
 - **Leaf-label route.** `evpn_originate_etree_leaf_ad` originates the
   per-ES A-D with ESI 0, carrying the E-Tree EC and the RT of every EVI
   with a leaf AC. The RTs are split over as many routes as it takes, 256
-  each (`ETREE_LEAF_AD_RTS`), route `i` under RD `<router-id>:i` (RFC 7432
+  each (`PER_ES_AD_RTS`), route `i` under RD `<router-id>:i` (RFC 7432
   §8.2.1). An extended-length attribute could hold thousands, but an
   UPDATE without the Extended Message capability (RFC 8654) is at most
   4096 bytes, so about 500 RTs would not fit one route; the first cut put
