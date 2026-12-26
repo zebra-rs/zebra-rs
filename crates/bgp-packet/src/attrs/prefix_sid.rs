@@ -57,6 +57,25 @@ pub const fn srv6_behavior_recognized(behavior: u16) -> bool {
     )
 }
 
+/// Whether a SID of `behavior` may have an argument, of the behaviors
+/// recognized here ([`srv6_behavior_recognized`]): `End.DT2M` has Arg.FE2
+/// (RFC 8986 §4.12), and a SID with the NEXT-CSID or REPLACE-CSID flavor has
+/// all bits after its Function (RFC 9800 §4.1, §4.2). On any other the
+/// Argument Length is 0 (RFC 9252 §3.2.1).
+pub const fn srv6_behavior_takes_argument(behavior: u16) -> bool {
+    matches!(
+        behavior,
+        SRV6_BEHAVIOR_END_DT2M
+            // NEXT-CSID.
+            | 43..=50
+            | 52..=68
+            | 85..=97
+            // REPLACE-CSID.
+            | 101..=108
+            | 128..=135
+    )
+}
+
 /// Pick the SRv6 L3 Service SID a destination of the given address
 /// family should be steered into, from a route's `(SID, behavior)`
 /// pairs in wire order (`BgpAttr::srv6_l3_sids`). An originator may
@@ -242,16 +261,14 @@ impl Srv6SidInfo {
     /// Whether the SID is valid on a route whose label field has
     /// `field_bits` bits, 0 for a route without one (RFC 9252 §3.2.1, §7):
     /// its parts fit 128 bits, what is transposed fits the label field and
-    /// lies within the parts, and an argument comes only with a behavior
-    /// recognized here. A SID without a structure is valid.
+    /// lies within the parts, and it has an argument only when its behavior
+    /// takes one ([`srv6_behavior_takes_argument`]; whether an unrecognized
+    /// one does is not known). A SID without a structure is valid.
     ///
     /// The RFC's text wants the parts to be longer than Transposition
     /// Offset plus Length. Its example, and every sender that transposes the
     /// last part, has them equal, which is taken. So is an offset with
-    /// nothing transposed: it says nothing about the SID. And so is an
-    /// argument on a recognized behavior that takes none, which the RFC
-    /// wants checked: a zebra-rs PE with a REPLACE-CSID locator sends its
-    /// `End.DT46` SID with the locator's argument length.
+    /// nothing transposed: it says nothing about the SID.
     pub fn is_valid(&self, field_bits: u8) -> bool {
         let Some(st) = self.structure else {
             return true;
@@ -264,7 +281,7 @@ impl Srv6SidInfo {
         parts <= 128
             && (!st.is_transposed()
                 || (st.transposition_len <= field_bits && transposed_end <= parts))
-            && (st.argument_len == 0 || srv6_behavior_recognized(self.behavior))
+            && (st.argument_len == 0 || srv6_behavior_takes_argument(self.behavior))
     }
 }
 

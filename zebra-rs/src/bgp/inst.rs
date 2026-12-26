@@ -2365,7 +2365,10 @@ impl Bgp {
         vni: u32,
     ) -> Option<(bgp_packet::PrefixSid, Option<u32>)> {
         let sid = self.alloc_vni_dt2u_sid(vni)?;
-        let structure = self.srv6_locator.as_ref().and_then(|l| l.sid_structure());
+        let structure = self
+            .srv6_locator
+            .as_ref()
+            .and_then(|l| l.service_sid_structure());
         Some(srv6_l2_evpn_service(
             sid,
             structure,
@@ -2392,7 +2395,9 @@ impl Bgp {
         let structure = if self.etree_dt2m_arg_vnis.contains(&vni) {
             self.etree_arg_structure()
         } else {
-            self.srv6_locator.as_ref().and_then(|l| l.sid_structure())
+            self.srv6_locator
+                .as_ref()
+                .and_then(|l| l.service_sid_structure())
         };
         Some(srv6_l2_evpn_service(
             sid,
@@ -2481,7 +2486,10 @@ impl Bgp {
             .services
             .get(name)
             .is_some_and(|s| s.vid_table().0 != 0);
-        let structure = self.srv6_locator.as_ref().and_then(|l| l.sid_structure());
+        let structure = self
+            .srv6_locator
+            .as_ref()
+            .and_then(|l| l.service_sid_structure());
         Some(srv6_l2_evpn_service(
             sid,
             structure,
@@ -2622,7 +2630,7 @@ impl Bgp {
             (
                 prefix,
                 nexthop,
-                locator.sid_structure(),
+                locator.service_sid_structure(),
                 self.srv6_locator_name.clone().unwrap_or_default(),
             )
         };
@@ -9173,7 +9181,7 @@ impl Bgp {
         let nexthop = locator.node_sid_addr()?;
         let (prefix_sid, label) = srv6_l3_vpn_service(
             sid,
-            locator.sid_structure(),
+            locator.service_sid_structure(),
             bgp_packet::SRV6_BEHAVIOR_END_DT46,
             self.srv6_transposition,
         );
@@ -10642,6 +10650,10 @@ mod igp_metric_tests;
 #[cfg(test)]
 #[path = "tests/plain_shared_queue.rs"]
 mod plain_shared_queue_tests;
+
+#[cfg(test)]
+#[path = "tests/srv6_service_argument.rs"]
+mod srv6_service_argument_tests;
 
 #[cfg(test)]
 #[path = "tests/vrf_rt_change_review.rs"]
