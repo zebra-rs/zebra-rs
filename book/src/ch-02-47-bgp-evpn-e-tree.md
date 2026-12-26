@@ -147,9 +147,11 @@ route, with ESI 0 and the MAX-ET Ethernet tag, under RD `<router-id>:0`. One
 route carries at most 256 route targets, because an UPDATE without the
 Extended Message capability (RFC 8654) is limited to 4096 bytes; more leaf
 EVIs spread over further routes under RDs `<router-id>:1`, `<router-id>:2` and
-so on. An Ethernet Segment cannot be configured with ESI 0 (or MAX-ESI): RFC
-7432 reserves both, and the commit is refused. A startup configuration with
-either only produces a warning, and the segment is left without an ESI.
+so on. The per-ES A-D routes of an Ethernet Segment carry the route targets of
+the segment's EVIs, with the same limit and the same RDs. An Ethernet Segment
+cannot be configured with ESI 0 (or MAX-ESI): RFC 7432 reserves both, and the
+commit is refused. A startup configuration with either only produces a warning,
+and the segment is left without an ESI.
 
 ## Who drops what
 
