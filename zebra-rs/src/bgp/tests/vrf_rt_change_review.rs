@@ -49,10 +49,10 @@ fn fresh_bgp() -> Bgp {
 }
 
 /// What a BGP instance asks of the RIB.
-type RibAsked = mpsc::UnboundedReceiver<crate::rib::Message>;
+pub(super) type RibAsked = mpsc::UnboundedReceiver<crate::rib::Message>;
 
 /// A BGP instance, and what it asks of the RIB.
-fn fresh_bgp_and_rib() -> (Bgp, RibAsked) {
+pub(super) fn fresh_bgp_and_rib() -> (Bgp, RibAsked) {
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
     let (_rib_rx_tx, rib_rx) = mpsc::unbounded_channel();
     let client =
@@ -1224,7 +1224,7 @@ fn locator(bgp: &mut Bgp, prefix: &str) {
 
 /// `router bgp vrf <name>` with `rd`, in MPLS mode or in SRv6 mode,
 /// committed.
-fn instance(bgp: &mut Bgp, name: &str, rd: &str, srv6: bool) {
+pub(super) fn instance(bgp: &mut Bgp, name: &str, rd: &str, srv6: bool) {
     let cfg = BgpVrfConfig {
         rd: Some(rt(rd)),
         encapsulation: if srv6 {
@@ -1239,7 +1239,7 @@ fn instance(bgp: &mut Bgp, name: &str, rd: &str, srv6: bool) {
 }
 
 /// The kernel VRF `name` is created.
-fn vrf_created(bgp: &mut Bgp, name: &str, table_id: u32, ifindex: u32) {
+pub(super) fn vrf_created(bgp: &mut Bgp, name: &str, table_id: u32, ifindex: u32) {
     bgp.process_rib_msg(RibRx::VrfAdd {
         name: name.to_string(),
         table_id,

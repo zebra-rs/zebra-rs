@@ -12,6 +12,8 @@ const PE: &str = "10.0.0.11";
 const RD: &str = "65001:1";
 const PREFIX: &str = "10.1.0.0/24";
 const OPAQUE: u16 = 0xffff;
+/// End.DT46 with NEXT-CSID.
+const UDT46: u16 = 64;
 
 /// A 32+16+16 structure with an argument length and a transposition.
 fn st(argument_len: u8, transposition_len: u8, transposition_offset: u8) -> Srv6SidStructure {
@@ -281,13 +283,16 @@ fn left_after(mp: fn() -> MpReachAttr, valid: PrefixSid, ps: PrefixSid) -> usize
 }
 
 /// An L3VPN path: over 128 bits, a transposition past the SID's own parts or
-/// wider than the label, an argument on an unrecognized behavior.
+/// wider than the label, an argument on an unrecognized behavior or on one
+/// that takes none.
 #[tokio::test]
 async fn an_l3vpn_path_with_no_valid_sid_is_withdrawn() {
     let bad = [
         dt46(oversized()),
         dt46(Some(st(0, 16, 56))),
         dt46(Some(st(0, 24, 40))),
+        dt46(Some(st(48, 0, 0))),
+        dt46(Some(st(48, 16, 48))),
         l3(vec![info(
             "fccc:ccc1:a1:e000::",
             OPAQUE,
@@ -301,7 +306,7 @@ async fn an_l3vpn_path_with_no_valid_sid_is_withdrawn() {
 
 /// What a valid sender sends stays: a transposed Function that ends where
 /// the SID's parts end, as in the RFC's own example, no structure, an
-/// unrecognized behavior without an argument.
+/// unrecognized behavior without an argument, a micro-SID with one.
 #[tokio::test]
 async fn an_l3vpn_path_with_a_valid_sid_stays() {
     let good = [
@@ -309,6 +314,8 @@ async fn an_l3vpn_path_with_a_valid_sid_stays() {
         dt46(Some(st(0, 0, 0))),
         l3(vec![info("fccc:ccc1:a1:e000::", OPAQUE, Some(st(0, 0, 0)))]),
         l3(vec![info("fccc:ccc1:a1:e000::", OPAQUE, None)]),
+        l3(vec![info("fccc:ccc1:a1:e000::", UDT46, Some(st(64, 0, 0)))]),
+        l3(vec![info("fccc:ccc1:a1:e000::", UDT46, Some(st(0, 0, 0)))]),
         // One valid SID is enough.
         l3(vec![
             info("fccc:ccc1:a1:e001::", OPAQUE, Some(st(16, 0, 0))),
@@ -801,5 +808,25 @@ fn recognized_behaviors_are_the_ones_with_a_name() {
             isis_packet::srv6::Behavior::Resv(_)
         );
         assert_eq!(bgp_packet::srv6_behavior_recognized(b), named, "{b}");
+    }
+}
+
+/// An argument is for End.DT2M and the compressed-SID flavors, by the names
+/// of the IS-IS codec.
+#[test]
+fn behaviors_that_take_an_argument() {
+    for b in 0..=u16::MAX {
+        let base = bgp_packet::srv6_behavior_base(b);
+        let name = format!("{:?}", isis_packet::srv6::Behavior::from(base));
+        let takes = b == bgp_packet::SRV6_BEHAVIOR_END_DT2M
+            || b != base
+            || name.contains("CSID")
+            || name.starts_with("EndRep")
+            || name.starts_with("EndXRep");
+        assert_eq!(
+            bgp_packet::srv6_behavior_takes_argument(b),
+            takes,
+            "{b} {name}"
+        );
     }
 }

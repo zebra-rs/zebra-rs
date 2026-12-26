@@ -22277,7 +22277,7 @@ impl Bgp {
                     attr.nexthop = Some(BgpNexthop::Ipv6(node));
                     attr.prefix_sid = Some(super::inst::srv6_l3_service_prefix_sid(
                         sid,
-                        locator.sid_structure(),
+                        locator.service_sid_structure(),
                         bgp_packet::SRV6_BEHAVIOR_END_DT46,
                     ));
                 } else {
@@ -24949,7 +24949,7 @@ impl Bgp {
     /// function. `None` without a locator, or when the argument would not
     /// fit the address.
     pub(super) fn etree_arg_structure(&self) -> Option<crate::rib::SidStructure> {
-        let mut st = self.srv6_locator.as_ref()?.sid_structure()?;
+        let mut st = self.srv6_locator.as_ref()?.service_sid_structure()?;
         let used = u32::from(st.lb_bits) + u32::from(st.ln_bits) + u32::from(st.fun_bits);
         if used + u32::from(ETREE_ARG_BITS) > 128 {
             return None;

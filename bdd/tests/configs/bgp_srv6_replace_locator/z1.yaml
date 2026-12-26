@@ -1,0 +1,143 @@
+# z1 — BGP services over a `behavior replace` locator (RFC 9800
+# REPLACE-C-SID): L3VPN (End.DT46), IPv6 unicast (End.DT6), EVPN VNI 10
+# (End.DT2U / End.DT2M), VPWS (End.DX2) and a MUP Direct segment (End.DT46).
+# The structure of the locator is 48/16/16/48: the argument of 48 is for the
+# End and End.X SIDs of IS-IS and for no service SID. p1 is the scripted
+# peer that reads the structures; its SIDs are under fcbb:bbbb:3::/64.
+vrf:
+- name: vrf-cust
+  mup:
+    route-target:
+      export:
+      - 65001:900
+  ipv4:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+  ipv6:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+interface:
+- if-name: lo
+  ipv6:
+    address: 2001:db8::1/128
+- if-name: z1-z2
+  ipv6:
+    address: 2001:db8:0:12::1/64
+- if-name: z1-p1
+  ipv6:
+    address: 2001:db8:0:13::1/64
+- if-name: ce1
+  vrf: vrf-cust
+  ipv4:
+    address: 10.1.1.1/24
+  ipv6:
+    address: 2001:db8:a::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1:1::/64
+    behavior: replace
+vxlan:
+- name: vxlan10
+  vni: 10
+  local-address: 2001:db8::1
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:3::/64
+        nexthop:
+        - address: 2001:db8:0:13::3
+  isis:
+    net: 49.0000.0000.0000.0001.00
+    hostname: z1
+    is-type: level-2-only
+    segment-routing:
+      srv6:
+        locator: LOC1
+    interface:
+    - if-name: lo
+      ipv6:
+        enabled: true
+    - if-name: z1-z2
+      network-type: point-to-point
+      metric: 1
+      ipv6:
+        enabled: true
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.0.1
+    timer:
+      adv-interval:
+        ibgp: 1
+    segment-routing:
+      srv6:
+        locator: LOC1
+        ipv6-unicast: {}
+    afi-safi:
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:ff:1::/64
+    - name: evpn
+      advertise-all-vni: true
+      encapsulation: srv6
+      vpws:
+      - name: eline1
+        evi: 100
+        local-service-id: 101
+        remote-service-id: 102
+        interface: ac1
+    neighbor:
+    - remote-address: 2001:db8::2
+      remote-as: 65001
+      update-source: 2001:db8::1
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+        encapsulation-type: srv6
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+      - name: evpn
+        enabled: true
+    - remote-address: 2001:db8:0:13::3
+      remote-as: 65001
+      enabled: true
+      transport:
+        passive-mode: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+        encapsulation-type: srv6
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+      - name: evpn
+        enabled: true
+      - name: mup
+        enabled: true
+    vrf:
+    - name: vrf-cust
+      rd: 65001:100
+      encapsulation: srv6
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.1.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:a::/64
+        mup:
+          segment:
+          - type: direct
+            mup-ext-comm: "1:2"

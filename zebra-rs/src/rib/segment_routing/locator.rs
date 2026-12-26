@@ -146,6 +146,15 @@ impl Locator {
         })
     }
 
+    /// `sid_structure()` for a BGP service SID (End.DT46, End.DT2U, ...)
+    /// under this locator, which has no argument: RFC 9252 §3.2.1 wants an
+    /// Argument Length of 0 then. The argument of a REPLACE-C-SID locator is
+    /// that of its End and End.X SIDs, whose behaviors have the flavor.
+    pub fn service_sid_structure(&self) -> Option<crate::rib::SidStructure> {
+        self.sid_structure()
+            .map(|s| crate::rib::SidStructure { arg_bits: 0, ..s })
+    }
+
     /// `sid_structure()` as an IGP may advertise it. The four sizes MUST
     /// NOT add up to more than 128 bits, and a receiver ignores the whole
     /// SID when they do (RFC 9352 §9, RFC 9513 §10). A locator longer than

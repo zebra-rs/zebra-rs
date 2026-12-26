@@ -202,7 +202,8 @@ A route whose SRv6 SIDs are all invalid (RFC 9252 §7) is not used: it is
 logged and handled as a withdrawal, on a route reflector too, so it is not
 passed on. That is a SID Structure of more than 128 bits, a transposed part
 that is wider than the label field or lies outside the SID's parts, or an
-argument on an endpoint behavior zebra-rs does not recognize. The rule holds
+argument on an endpoint behavior that takes none (End.DT46 for example) or that
+zebra-rs does not recognize. The rule holds
 for VPNv4, VPNv6, EVPN and IPv4 / IPv6 unicast, and not for MUP. IPv4 / IPv6
 unicast routes have no label field, so any transposed SID is invalid there. Of
 a valid and an invalid SID on one route, the invalid one is not used: it is
