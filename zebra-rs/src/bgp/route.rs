@@ -482,9 +482,20 @@ impl SyncCtx {
     }
 }
 
-/// Apply the egress AS_PATH transformation for an eBGP announcement.
-/// Three stages run in FRR's order, all *before* the local-AS prepend
-/// (iBGP peers and routes without an AS_PATH are left untouched):
+/// Apply the whole egress AS_PATH transformation for an eBGP
+/// announcement: [`ebgp_egress_aspath_rewrite`], then
+/// [`ebgp_egress_prepend`]. For the egress paths that run no outbound
+/// policy (MUP, flowspec, SR Policy reflection, originated BGP-LS); the
+/// unicast, labeled, VPN and EVPN builders run the two halves either
+/// side of the outbound policy instead, as FRR does.
+fn ebgp_egress_aspath(eas: &EgressAs, attrs: &mut BgpAttr) {
+    ebgp_egress_aspath_rewrite(eas, attrs);
+    ebgp_egress_prepend(eas, attrs);
+}
+
+/// The egress AS_PATH rewrites that run *before* the outbound policy
+/// (iBGP peers, route-server clients and routes without an AS_PATH are
+/// left untouched), in FRR's order:
 ///
 /// 1. `remove-private-as`: strip (or, with `replace-as`, rewrite to the
 ///    local AS) private ASNs. The bare form only fires when the whole
@@ -494,23 +505,14 @@ impl SyncCtx {
 /// 2. `as-override`: replace the peer's own AS with the local AS so its
 ///    RFC 4271 loop check accepts a route that transited its AS. Mirrors
 ///    FRR's `bgp_peer_as_override`, which runs after remove-private-as.
-/// 3. the mandatory local-AS prepend. With a `local-as` substitute
-///    active on the session, the real AS is prepended first and the
-///    substitute on top of it (the receiver sees `substitute, real, …`);
-///    `replace-as` skips the real AS so only the substitute appears.
-///    Mirrors FRR's `bgp_packet_attribute` (bgp_attr.c).
 ///
-/// Call this at every eBGP egress site instead of prepending inline, so
-/// the transforms apply uniformly across address families.
-fn ebgp_egress_aspath(eas: &EgressAs, attrs: &mut BgpAttr) {
-    if !eas.is_ebgp {
-        return;
-    }
+/// FRR runs both in `subgroup_announce_check`, ahead of the outbound
+/// route-map, so a policy sees their result.
+fn ebgp_egress_aspath_rewrite(eas: &EgressAs, attrs: &mut BgpAttr) {
     // RFC 7947 §2.2.2: a route server is transparent — the client must
-    // see the originating member's AS_PATH untouched. No local-AS
-    // prepend, and none of the rewrites that only exist to shape a
-    // prepended path (remove-private-as, as-override, local-as).
-    if eas.route_server_client {
+    // see the originating member's AS_PATH untouched. None of the
+    // rewrites that only exist to shape a prepended path apply.
+    if !eas.is_ebgp || eas.route_server_client {
         return;
     }
     let Some(aspath) = attrs.aspath.as_mut() else {
@@ -529,6 +531,28 @@ fn ebgp_egress_aspath(eas: &EgressAs, attrs: &mut BgpAttr) {
     if eas.as_override {
         aspath.replace_as_mut(eas.remote_as, eas.local_as);
     }
+}
+
+/// The mandatory local-AS prepend of an eBGP announcement, run *after*
+/// the outbound policy. With a `local-as` substitute active on the
+/// session, the real AS is prepended first and the substitute on top of
+/// it (the receiver sees `substitute, real, …`); `replace-as` skips the
+/// real AS so only the substitute appears. iBGP peers, route-server
+/// clients (RFC 7947 §2.2.2) and routes without an AS_PATH are left
+/// untouched.
+///
+/// FRR prepends in `bgp_packet_attribute` (bgp_attr.c), when the UPDATE
+/// is encoded — after the outbound route-map. So an outbound policy
+/// matches the path without this router's AS (`^$` is "originated
+/// here"), and its `set as-path-prepend` goes behind this router's AS,
+/// which stays the first AS the neighbor sees.
+pub(super) fn ebgp_egress_prepend(eas: &EgressAs, attrs: &mut BgpAttr) {
+    if !eas.is_ebgp || eas.route_server_client {
+        return;
+    }
+    let Some(aspath) = attrs.aspath.as_mut() else {
+        return;
+    };
     match eas.local_as_substitute {
         Some(substitute) => {
             if !eas.local_as_replace {
@@ -538,6 +562,16 @@ fn ebgp_egress_aspath(eas: &EgressAs, attrs: &mut BgpAttr) {
         }
         None => aspath.prepend_mut(As4Path::from(vec![eas.local_as])),
     }
+}
+
+/// `attr` as the neighbor is sent it, AS_PATH-wise: with
+/// [`ebgp_egress_prepend`] applied. For the RFC 8893 / RFC 8097 states,
+/// which are of the route's origin AS as sent, computed before the
+/// outbound policy and so before the prepend.
+fn as_sent(eas: &EgressAs, attr: &BgpAttr) -> BgpAttr {
+    let mut attr = attr.clone();
+    ebgp_egress_prepend(eas, &mut attr);
+    attr
 }
 
 /// Outcome of the RFC 9234 §5 ingress procedures for one received
@@ -5012,6 +5046,12 @@ pub fn route_apply_policy_out_evpn(
             })
         }
     };
+    // This router's AS goes on after the policy, as FRR does.
+    let eas = peer.egress_as();
+    let decision = decision.map(|mut decision| {
+        ebgp_egress_prepend(&eas, &mut decision.attr);
+        decision
+    });
     // EVPN egress (Adj-RIB-Out) Lua hook after native out-policy. EVPN
     // advertise has a full `&Peer`, so the hook runs with the complete
     // peer table. Failure suppresses the advertisement; MatchAndChange
@@ -5056,18 +5096,27 @@ pub fn route_apply_policy_out(
     rpki: Validity,
 ) -> Option<PolicyDecision> {
     let prefix = IpNet::V4(nlri.prefix);
+    // `bgp_attr` does not carry this router's AS yet (it goes on after
+    // the policy), but the RPKI states are of the origin AS as sent.
     let send = ctx
         .rpki_send_state_community
-        .then(|| super::rpki::sent_state(&ctx.rpki, prefix, &bgp_attr, rpki))
+        .then(|| {
+            let sent = as_sent(&ctx.egress_as, &bgp_attr);
+            super::rpki::sent_state(&ctx.rpki, prefix, &sent, rpki)
+        })
         .flatten();
-    let rpki = super::rpki::egress_validity(
-        &ctx.rpki,
-        &ctx.egress_as,
-        ctx.out_policy.policy_list.policy_list.as_ref(),
-        prefix,
-        &bgp_attr,
-        rpki,
-    );
+    let rpki = if ctx.egress_as.may_change_origin() {
+        super::rpki::egress_validity(
+            &ctx.rpki,
+            &ctx.egress_as,
+            ctx.out_policy.policy_list.policy_list.as_ref(),
+            prefix,
+            &as_sent(&ctx.egress_as, &bgp_attr),
+            rpki,
+        )
+    } else {
+        rpki
+    };
     let decision = apply_policy_net(
         &ctx.out_policy.prefix_set,
         &ctx.out_policy.policy_list,
@@ -5079,6 +5128,8 @@ pub fn route_apply_policy_out(
         rpki,
     )
     .map(|mut decision| {
+        // This router's AS goes on after the policy, as FRR does.
+        ebgp_egress_prepend(&ctx.egress_as, &mut decision.attr);
         if let Some(state) = send {
             super::rpki::attach_state_community(state, &mut decision.attr);
         }
@@ -5118,6 +5169,11 @@ pub fn route_apply_policy_out_at(
         tag,
         rpki,
     )
+    .map(|mut decision| {
+        // This router's AS goes on after the policy, as FRR does.
+        ebgp_egress_prepend(&peer.egress_as(), &mut decision.attr);
+        decision
+    })
 }
 
 /// Inbound-policy evaluation for an IPv6 NLRI: the v6 / Input projection
@@ -5159,18 +5215,24 @@ pub fn route_apply_policy_out_v6(
     rpki: Validity,
 ) -> Option<PolicyDecision> {
     let unicast = afi_safi == AfiSafi::new(Afi::Ip6, Safi::Unicast);
+    let eas = peer.egress_as();
+    // `bgp_attr` does not carry this router's AS yet (it goes on after
+    // the policy), but the RPKI states are of the origin AS as sent.
     let send = (unicast && peer.config.rpki_send_state_community)
-        .then(|| super::rpki::sent_state(&peer.rpki, IpNet::V6(nlri.prefix), &bgp_attr, rpki))
+        .then(|| {
+            let sent = as_sent(&eas, &bgp_attr);
+            super::rpki::sent_state(&peer.rpki, IpNet::V6(nlri.prefix), &sent, rpki)
+        })
         .flatten();
-    let rpki = if unicast {
+    let rpki = if unicast && eas.may_change_origin() {
         super::rpki::egress_validity(
             &peer.rpki,
-            &peer.egress_as(),
+            &eas,
             peer.policy_list_at(afi_safi, InOut::Output)
                 .policy_list
                 .as_ref(),
             IpNet::V6(nlri.prefix),
-            &bgp_attr,
+            &as_sent(&eas, &bgp_attr),
             rpki,
         )
     } else {
@@ -5187,6 +5249,8 @@ pub fn route_apply_policy_out_v6(
         rpki,
     )
     .map(|mut decision| {
+        // This router's AS goes on after the policy, as FRR does.
+        ebgp_egress_prepend(&eas, &mut decision.attr);
         if let Some(state) = send {
             super::rpki::attach_state_community(state, &mut decision.attr);
         }
@@ -8271,7 +8335,7 @@ pub fn route_update_evpn(
 
     let mut attrs = (*rib.attr).clone();
 
-    ebgp_egress_aspath(&peer.egress_as(), &mut attrs);
+    ebgp_egress_aspath_rewrite(&peer.egress_as(), &mut attrs);
     if as_sets_withdraw_suppresses_egress(bgp.as_sets_withdraw, &attrs) {
         return None;
     }
@@ -18688,7 +18752,7 @@ pub fn route_update_ipv4(
     // 1. Origin.  Pass through
 
     // 2. AS_PATH
-    ebgp_egress_aspath(&ctx.egress_as, &mut attrs);
+    ebgp_egress_aspath_rewrite(&ctx.egress_as, &mut attrs);
     if as_sets_withdraw_suppresses_egress(ctx.as_sets_withdraw, &attrs) {
         return None;
     }
@@ -18893,7 +18957,7 @@ pub fn route_update_ipv6(
     let mut attrs = (*rib.attr).clone();
 
     // AS_PATH prepend for eBGP.
-    ebgp_egress_aspath(&peer.egress_as(), &mut attrs);
+    ebgp_egress_aspath_rewrite(&peer.egress_as(), &mut attrs);
     if as_sets_withdraw_suppresses_egress(bgp.as_sets_withdraw, &attrs) {
         return None;
     }
@@ -19444,7 +19508,7 @@ fn route_update_labelv4(
     };
     let mut attrs = (*rib.attr).clone();
 
-    ebgp_egress_aspath(&peer.egress_as(), &mut attrs);
+    ebgp_egress_aspath_rewrite(&peer.egress_as(), &mut attrs);
     if as_sets_withdraw_suppresses_egress(bgp.as_sets_withdraw, &attrs) {
         return None;
     }
@@ -19531,7 +19595,7 @@ fn route_update_labelv6(
     };
     let mut attrs = (*rib.attr).clone();
 
-    ebgp_egress_aspath(&peer.egress_as(), &mut attrs);
+    ebgp_egress_aspath_rewrite(&peer.egress_as(), &mut attrs);
     if as_sets_withdraw_suppresses_egress(bgp.as_sets_withdraw, &attrs) {
         return None;
     }
@@ -44217,3 +44281,7 @@ mod srv6_ineligible_path_tests;
 #[cfg(test)]
 #[path = "tests/ce_service_sid.rs"]
 mod ce_service_sid;
+
+#[cfg(test)]
+#[path = "tests/policy_out_order.rs"]
+mod policy_out_order;
