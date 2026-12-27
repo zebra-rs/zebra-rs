@@ -1522,6 +1522,13 @@ pub struct Peer {
     /// dump can't outrun the peer and grow memory unboundedly. Shared
     /// (the writer holds a clone).
     pub egress_depth: Arc<AtomicUsize>,
+    /// UPDATE messages written to this neighbor's socket, the `sent`
+    /// half of `counter[BgpType::Update]`. UPDATEs are built where there
+    /// is no `&mut Peer` (update groups, shard workers) and reach the
+    /// socket only through the writer task, so that task counts them,
+    /// here (the writer holds a clone). Read through
+    /// [`Peer::message_counts`].
+    pub updates_sent: Arc<AtomicU64>,
     pub opt: ParseOption,
     /// Per-AFI/SAFI inbound/outbound route-policy + prefix-set, bound via
     /// `neighbor X afi-safi <name> {policy,prefix-set} {in,out} <ref>`.
@@ -1760,6 +1767,7 @@ impl Peer {
             bmp_sent: None,
             enhe_next_hop: super::route::EnheNextHop::Off,
             egress_depth: Arc::new(AtomicUsize::new(0)),
+            updates_sent: Arc::new(AtomicU64::new(0)),
             opt: ParseOption::default(),
             policy_list: BTreeMap::new(),
             prefix_set: BTreeMap::new(),
@@ -2009,6 +2017,15 @@ impl Peer {
             count.sent = 0;
             count.rcvd = 0;
         }
+        self.updates_sent.store(0, Ordering::Relaxed);
+    }
+
+    /// The messages sent to and received from this neighbor, by type:
+    /// `counter`, with the UPDATEs the writer task counted as sent.
+    pub fn message_counts(&self) -> [PeerCounter; BgpType::Max as usize] {
+        let mut counts = self.counter;
+        counts[BgpType::Update as usize].sent = self.updates_sent.load(Ordering::Relaxed);
+        counts
     }
 
     pub fn is_ebgp(&self) -> bool {
@@ -3751,6 +3768,7 @@ pub fn fsm_connected(peer: &mut Peer, role: Role, stream: TcpStream) -> State {
         packet_rx,
         peer.egress_depth.clone(),
         peer.snmp.connection.outgoing.clone(),
+        peer.updates_sent.clone(),
     ));
     peer_send_open(peer);
     // RFC 4271 §8.2.2: bound the wait for the remote's OPEN. Armed here
@@ -4306,6 +4324,7 @@ pub fn peer_start_writer(
     mut rx: UnboundedReceiver<BytesMut>,
     egress_depth: Arc<AtomicUsize>,
     traffic: Arc<super::snmp::Traffic>,
+    updates_sent: Arc<AtomicU64>,
 ) -> Task<()> {
     // Fresh connection ⇒ fresh queue: reset the in-flight gauge
     // synchronously (before any `send_packet` on the new channel) so it
@@ -4316,6 +4335,10 @@ pub fn peer_start_writer(
         while let Some(msg) = rx.recv().await {
             if write_half.write_all(&msg).await.is_ok() {
                 traffic.record(&msg, None);
+                // One message per frame: byte 18 is the BGP type.
+                if msg.get(18) == Some(&(BgpType::Update as u8)) {
+                    updates_sent.fetch_add(1, Ordering::Relaxed);
+                }
             }
             // Tier 1b: decrement the in-flight gauge that `send_packet`
             // incremented on queue. Saturating because control frames
@@ -4844,6 +4867,7 @@ fn start_collision_conn(peer: &mut Peer, role: Role, stream: TcpStream) {
         packet_rx,
         peer.egress_depth.clone(),
         snmp.outgoing.clone(),
+        peer.updates_sent.clone(),
     );
     // RFC 4271 §8.2.2: this conn is in OpenSent once our OPEN is out,
     // and the wait for the remote's is bounded like the primary's
@@ -5492,6 +5516,10 @@ mod vpnv4_enhe;
 mod update_error_notification;
 
 #[cfg(test)]
+#[path = "tests/updates_sent.rs"]
+mod updates_sent_tests;
+
+#[cfg(test)]
 mod fsm_start_passive_tests {
     use super::*;
 
@@ -6003,6 +6031,7 @@ mod fsm_idle_hold_tests {
             write_half,
             rx,
             Arc::new(AtomicUsize::new(0)),
+            Default::default(),
             Default::default(),
         );
 
