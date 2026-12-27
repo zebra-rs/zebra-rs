@@ -378,6 +378,11 @@ impl As4Segment {
     /// CONFED segments in their delimiter characters. Matching against this
     /// exact form keeps zebra-rs byte-compatible with FRR AS-path regexes,
     /// including patterns that reference the internal `,` separator.
+    ///
+    /// AS numbers are in asplain (RFC 5396), FRR's default `asnotation`:
+    /// `4210000411`, not the asdot `64239.33307` that `show` output uses.
+    /// A regex written for FRR against a 4-octet AS would otherwise never
+    /// match.
     fn format_frr(&self) -> String {
         let separator = match self.typ {
             AS_SET | AS_CONFED_SET => ",",
@@ -386,7 +391,7 @@ impl As4Segment {
         let v = self
             .asn
             .iter()
-            .map(|x| asn_to_string(*x))
+            .map(|x| x.to_string())
             .collect::<Vec<String>>()
             .join(separator);
         match self.typ {
@@ -1217,6 +1222,19 @@ mod tests {
         // A plain AS_SEQUENCE is identical in both renderings.
         let aspath: As4Path = As4Path::from_str("65001 65002 65003").unwrap();
         assert_eq!(aspath.as_path_frr_string(), "65001 65002 65003");
+    }
+
+    #[test]
+    fn frr_string_renders_four_octet_as_in_asplain() {
+        // FRR's default asnotation is asplain, so 4-octet ASes stay plain
+        // decimal in the string its AS-path regexes run against, while our
+        // `show` output keeps asdot.
+        let aspath: As4Path = As4Path::from_str("4210000411 65001 4200087001").unwrap();
+        assert_eq!(aspath.as_path_display(), "64239.33307 65001 64088.15833");
+        assert_eq!(aspath.as_path_frr_string(), "4210000411 65001 4200087001");
+
+        let aspath: As4Path = As4Path::from_str("65001 {4210000411 65002}").unwrap();
+        assert_eq!(aspath.as_path_frr_string(), "65001 {4210000411,65002}");
     }
 
     #[test]
