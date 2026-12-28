@@ -1,24 +1,33 @@
 # z2 — an EVPN neighbor without a segment or a VNI: it shows what z1 sends.
 # `show bgp evpn` does not print the label of an Ethernet A-D route, so the
 # policy marks the one whose label is VNI 10 with local preference 310. It
-# leaves the IMET alone, whose VNI is 10 too.
+# marks the Type-4 with 320, and denies the MAC/IP routes, which are neither.
 policy:
-- name: LABEL-IS-VNI-10
+- name: ES-ROUTES
   entry:
   - number: 10
-    action: permit
+    action: deny
     match:
       evpn:
-        route-type: multicast
+        route-type: macip
   - number: 20
     action: permit
     match:
       evpn:
+        route-type: ead
         vni: 10
     set:
       local-preference:
         set: 310
   - number: 30
+    action: permit
+    match:
+      evpn:
+        route-type: es
+    set:
+      local-preference:
+        set: 320
+  - number: 40
     action: permit
 router:
   bgp:
@@ -33,4 +42,4 @@ router:
       - name: evpn
         enabled: true
         policy:
-          in: LABEL-IS-VNI-10
+          in: ES-ROUTES

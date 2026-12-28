@@ -53,10 +53,22 @@ Feature: A per-ES Ethernet A-D route carries the route targets of its EVIs
     # The policy of z2 gives local preference 310 to the route with the VNI.
     And show command "show bgp evpn" in namespace "z2" should eventually contain " 310 "
 
+  Scenario: A policy tells the Ethernet Segment routes from the MAC/IP ones
+    Given the test topology exists
+    # A dummy port learns nothing: a static MAC gives z1 a MAC/IP route.
+    When I execute "bridge fdb add aa:bb:cc:dd:ee:01 dev host1 master static" in namespace "z1"
+    Then show command "show bgp evpn" in namespace "z1" should eventually contain "aa:bb:cc:dd:ee:01"
+    # `route-type es` is the Type-4, and `ead` the Type-1 above. The policy of
+    # z2 denies `macip`, which is neither (the next scenario looks for it).
+    And show command "show bgp evpn" in namespace "z2" should eventually contain " 320 "
+    And show command "show bgp evpn" in namespace "z2" should contain "esi-label:all-active:0"
+
   Scenario: The route targets follow the EVIs of the bridge
     Given the test topology exists
     When I apply command "set router bgp afi-safi evpn evi 500 bridge br10" in namespace "z1"
     Then show command "show bgp evpn" in namespace "z2" should eventually contain "Extended community: RT:65001:10 RT:65001:500 ET:8 esi-label:all-active:0"
+    # Sent after the MAC, so that would be here had z2 taken it.
+    And show command "show bgp evpn" in namespace "z2" should not contain "aa:bb:cc:dd:ee:01"
 
   Scenario: An EVI that goes takes its route target along
     Given the test topology exists

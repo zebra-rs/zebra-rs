@@ -38,6 +38,7 @@ the label of the per-EVI A-D is the VNI (RFC 8365 §5.1.3).
 | Build the topology with a bridged and a VPWS segment | |
 | Each per-ES A-D has the route target of its segment's EVI | |
 | The Type-4 names VXLAN, and the per-EVI A-D has the VNI | |
+| A policy tells the Ethernet Segment routes from the MAC/IP ones | |
 | The route targets follow the EVIs of the bridge | |
 | An EVI that goes takes its route target along | |
 | The route target follows the EVI of the VPWS service | |
