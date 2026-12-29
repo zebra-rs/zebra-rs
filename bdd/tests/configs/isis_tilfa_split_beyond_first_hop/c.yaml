@@ -1,0 +1,34 @@
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.5/32
+- if-name: c-s
+  ipv4:
+    address: 192.168.5.2/30
+- if-name: c-d
+  ipv4:
+    address: 192.168.6.1/30
+router:
+  isis:
+    net: 49.0000.0000.0000.0005.00
+    hostname: c
+    is-type: level-2-only
+    segment-routing: mpls
+    fast-reroute: ti-lfa
+    te-router-id: 10.0.0.5
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 500
+    - if-name: c-s
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 25
+    - if-name: c-d
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 100

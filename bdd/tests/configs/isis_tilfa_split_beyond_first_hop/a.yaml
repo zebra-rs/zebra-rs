@@ -1,0 +1,42 @@
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.2/32
+- if-name: a-s
+  ipv4:
+    address: 192.168.0.2/30
+- if-name: a-b1
+  ipv4:
+    address: 192.168.1.1/30
+- if-name: a-b2
+  ipv4:
+    address: 192.168.2.1/30
+router:
+  isis:
+    net: 49.0000.0000.0000.0002.00
+    hostname: a
+    is-type: level-2-only
+    segment-routing: mpls
+    fast-reroute: ti-lfa
+    te-router-id: 10.0.0.2
+    interface:
+    - if-name: lo
+      ipv4:
+        enabled: true
+        prefix-sid:
+          index: 200
+    - if-name: a-s
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 10
+    - if-name: a-b1
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 10
+    - if-name: a-b2
+      network-type: point-to-point
+      ipv4:
+        enabled: true
+      metric: 10
