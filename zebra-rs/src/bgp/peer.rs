@@ -2772,7 +2772,7 @@ fn fsm_effect(
             stale_route_withdraw(id, afi_safi, bgp, peers);
         }
         FsmEffect::RouteRefreshRecv { afi: _, safi: _ } => {
-            super::route::route_soft_out_peer(id, bgp, peers);
+            super::route::route_refresh_peer(id, bgp, peers);
         }
         // Judged by `fsm` right after the effect, like a received UPDATE.
         FsmEffect::MaxPrefixCheck => {}
@@ -5250,6 +5250,14 @@ pub fn apply_soft_out_peer(bgp: &mut Bgp, peer_idx: usize) {
     super::route::route_soft_out_peer(peer_idx, &mut bgp_ref, peers);
 }
 
+/// `clear bgp … soft out`: [`apply_soft_out_peer`], and what an egress task
+/// holds is sent again though it did not change, as main sends it.
+fn clear_soft_out_peer(bgp: &mut Bgp, peer_idx: usize) {
+    apply_soft_out_peer(bgp, peer_idx);
+    let (bgp_ref, peers) = advertise_top(bgp);
+    super::route::resend_v4_from_task(peer_idx, &bgp_ref, peers);
+}
+
 /// The [`BgpTop`] view an advertise-only path needs (no NHT cache, no VRF
 /// export/import), split from the peer map so both can be borrowed at
 /// once. Shared by [`apply_soft_out_peer`] and the transit-label
@@ -5364,10 +5372,10 @@ pub fn clear_bgp_action(
             }
             BgpClearOp::SoftBoth => {
                 apply_soft_in_peer(bgp, peer_idx);
-                apply_soft_out_peer(bgp, peer_idx);
+                clear_soft_out_peer(bgp, peer_idx);
             }
             BgpClearOp::SoftIn => apply_soft_in_peer(bgp, peer_idx),
-            BgpClearOp::SoftOut => apply_soft_out_peer(bgp, peer_idx),
+            BgpClearOp::SoftOut => clear_soft_out_peer(bgp, peer_idx),
         }
     }
     Ok(format!(
