@@ -12036,14 +12036,13 @@ fn extract_vni_from_attr(attr: &BgpAttr) -> Option<u32> {
 }
 
 /// Map a parsed `EvpnRoute` to the policy-side `EvpnRouteType`
-/// discriminator. The policy enum predates Type-1/4/7-11; routes without a
-/// dedicated discriminator map to the closest existing one.
+/// discriminator. The policy has none for Type-7 to 11, which map to the
+/// closest one.
 fn evpn_route_type_of(route: &EvpnRoute) -> crate::policy::EvpnRouteType {
     use crate::policy::EvpnRouteType;
     match route {
-        // RFC 7432 Type-1 (Ethernet A-D) and Type-4 (Ethernet Segment) are
-        // MAC-segment / multihoming routes; the closest discriminator is MacIp.
-        EvpnRoute::EthernetAd(_) | EvpnRoute::EthernetSeg(_) => EvpnRouteType::MacIp,
+        EvpnRoute::EthernetAd(_) => EvpnRouteType::Ead,
+        EvpnRoute::EthernetSeg(_) => EvpnRouteType::EthernetSegment,
         EvpnRoute::Mac(_) => EvpnRouteType::MacIp,
         EvpnRoute::Multicast(_) => EvpnRouteType::Multicast,
         EvpnRoute::Prefix(_) => EvpnRouteType::Prefix,
@@ -31822,17 +31821,45 @@ mod policy_apply_tests {
         assert!(evpn_apply(&list, &evpn_mac(100), attr_with("1", None, None)).is_none());
     }
 
+    /// Each `route-type` of a type of its own matches that type alone. A
+    /// Type-1 and a Type-4 matched `macip`, and `ead` and `es` nothing.
     #[test]
-    fn match_evpn_route_type_unmatched_yields_default_deny() {
+    fn match_evpn_route_type_matches_its_own_type_alone() {
         use crate::policy::EvpnRouteType;
-        // Looking for Ead — the parser never produces this variant
-        // today, so no `EvpnRoute` will satisfy it. Default-deny
-        // applies when the only entry fails to match.
-        let mut list = PolicyList::default();
-        list.entry(10).match_evpn_route_type = Some(EvpnRouteType::Ead);
-
-        assert!(evpn_apply(&list, &evpn_mac(100), attr_with("1", None, None)).is_none());
-        assert!(evpn_apply(&list, &evpn_multicast(), attr_with("1", None, None)).is_none());
+        let rd = RouteDistinguisher::new(RouteDistinguisherType::IP);
+        let esi = [1; 10];
+        let ead = |ether_tag| {
+            EvpnRoute::EthernetAd(EvpnEthernetAd {
+                id: 0,
+                rd,
+                esi,
+                ether_tag,
+                label: 0,
+            })
+        };
+        let routes = [
+            (EvpnRouteType::Ead, ead(0)),
+            (EvpnRouteType::Ead, ead(MAX_ET)),
+            (EvpnRouteType::MacIp, evpn_mac(100)),
+            (EvpnRouteType::Multicast, evpn_multicast()),
+            (
+                EvpnRouteType::EthernetSegment,
+                EvpnRoute::EthernetSeg(EvpnEthernetSeg {
+                    id: 0,
+                    rd,
+                    esi,
+                    orig: std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+                }),
+            ),
+        ];
+        for (want, _) in &routes {
+            let mut list = PolicyList::default();
+            list.entry(10).match_evpn_route_type = Some(*want);
+            for (have, route) in &routes {
+                let matched = evpn_apply(&list, route, attr_with("1", None, None)).is_some();
+                assert_eq!(matched, want == have, "{want} on {route:?}");
+            }
+        }
     }
 
     #[test]

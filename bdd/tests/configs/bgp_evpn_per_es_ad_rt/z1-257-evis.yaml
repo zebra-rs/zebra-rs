@@ -1,0 +1,303 @@
+# z1 — z1.yaml with 256 more EVIs on the bridge of es1. Its 257 route targets
+# are one more than a per-ES A-D route carries.
+interface:
+- if-name: host1
+  bridge: br10
+bridge:
+- name: br10
+vxlan:
+- name: vxlan10
+  vni: 10
+  bridge: br10
+  local-address: 192.168.0.1
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    timer:
+      adv-interval:
+        ibgp: 1
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      encapsulation: vxlan
+      ethernet-segment:
+      - name: es1
+        esi: "00:11:22:33:44:55:66:77:88:01"
+        redundancy-mode: all-active
+        interface: host1
+      - name: es2
+        esi: "00:22:22:33:44:55:66:77:88:02"
+        redundancy-mode: single-active
+        interface: ce2
+      vpws:
+      - name: eline1
+        evi: 100
+        local-service-id: 101
+        remote-service-id: 102
+        interface: ce2
+      evi:
+      - {id: 1001, bridge: br10}
+      - {id: 1002, bridge: br10}
+      - {id: 1003, bridge: br10}
+      - {id: 1004, bridge: br10}
+      - {id: 1005, bridge: br10}
+      - {id: 1006, bridge: br10}
+      - {id: 1007, bridge: br10}
+      - {id: 1008, bridge: br10}
+      - {id: 1009, bridge: br10}
+      - {id: 1010, bridge: br10}
+      - {id: 1011, bridge: br10}
+      - {id: 1012, bridge: br10}
+      - {id: 1013, bridge: br10}
+      - {id: 1014, bridge: br10}
+      - {id: 1015, bridge: br10}
+      - {id: 1016, bridge: br10}
+      - {id: 1017, bridge: br10}
+      - {id: 1018, bridge: br10}
+      - {id: 1019, bridge: br10}
+      - {id: 1020, bridge: br10}
+      - {id: 1021, bridge: br10}
+      - {id: 1022, bridge: br10}
+      - {id: 1023, bridge: br10}
+      - {id: 1024, bridge: br10}
+      - {id: 1025, bridge: br10}
+      - {id: 1026, bridge: br10}
+      - {id: 1027, bridge: br10}
+      - {id: 1028, bridge: br10}
+      - {id: 1029, bridge: br10}
+      - {id: 1030, bridge: br10}
+      - {id: 1031, bridge: br10}
+      - {id: 1032, bridge: br10}
+      - {id: 1033, bridge: br10}
+      - {id: 1034, bridge: br10}
+      - {id: 1035, bridge: br10}
+      - {id: 1036, bridge: br10}
+      - {id: 1037, bridge: br10}
+      - {id: 1038, bridge: br10}
+      - {id: 1039, bridge: br10}
+      - {id: 1040, bridge: br10}
+      - {id: 1041, bridge: br10}
+      - {id: 1042, bridge: br10}
+      - {id: 1043, bridge: br10}
+      - {id: 1044, bridge: br10}
+      - {id: 1045, bridge: br10}
+      - {id: 1046, bridge: br10}
+      - {id: 1047, bridge: br10}
+      - {id: 1048, bridge: br10}
+      - {id: 1049, bridge: br10}
+      - {id: 1050, bridge: br10}
+      - {id: 1051, bridge: br10}
+      - {id: 1052, bridge: br10}
+      - {id: 1053, bridge: br10}
+      - {id: 1054, bridge: br10}
+      - {id: 1055, bridge: br10}
+      - {id: 1056, bridge: br10}
+      - {id: 1057, bridge: br10}
+      - {id: 1058, bridge: br10}
+      - {id: 1059, bridge: br10}
+      - {id: 1060, bridge: br10}
+      - {id: 1061, bridge: br10}
+      - {id: 1062, bridge: br10}
+      - {id: 1063, bridge: br10}
+      - {id: 1064, bridge: br10}
+      - {id: 1065, bridge: br10}
+      - {id: 1066, bridge: br10}
+      - {id: 1067, bridge: br10}
+      - {id: 1068, bridge: br10}
+      - {id: 1069, bridge: br10}
+      - {id: 1070, bridge: br10}
+      - {id: 1071, bridge: br10}
+      - {id: 1072, bridge: br10}
+      - {id: 1073, bridge: br10}
+      - {id: 1074, bridge: br10}
+      - {id: 1075, bridge: br10}
+      - {id: 1076, bridge: br10}
+      - {id: 1077, bridge: br10}
+      - {id: 1078, bridge: br10}
+      - {id: 1079, bridge: br10}
+      - {id: 1080, bridge: br10}
+      - {id: 1081, bridge: br10}
+      - {id: 1082, bridge: br10}
+      - {id: 1083, bridge: br10}
+      - {id: 1084, bridge: br10}
+      - {id: 1085, bridge: br10}
+      - {id: 1086, bridge: br10}
+      - {id: 1087, bridge: br10}
+      - {id: 1088, bridge: br10}
+      - {id: 1089, bridge: br10}
+      - {id: 1090, bridge: br10}
+      - {id: 1091, bridge: br10}
+      - {id: 1092, bridge: br10}
+      - {id: 1093, bridge: br10}
+      - {id: 1094, bridge: br10}
+      - {id: 1095, bridge: br10}
+      - {id: 1096, bridge: br10}
+      - {id: 1097, bridge: br10}
+      - {id: 1098, bridge: br10}
+      - {id: 1099, bridge: br10}
+      - {id: 1100, bridge: br10}
+      - {id: 1101, bridge: br10}
+      - {id: 1102, bridge: br10}
+      - {id: 1103, bridge: br10}
+      - {id: 1104, bridge: br10}
+      - {id: 1105, bridge: br10}
+      - {id: 1106, bridge: br10}
+      - {id: 1107, bridge: br10}
+      - {id: 1108, bridge: br10}
+      - {id: 1109, bridge: br10}
+      - {id: 1110, bridge: br10}
+      - {id: 1111, bridge: br10}
+      - {id: 1112, bridge: br10}
+      - {id: 1113, bridge: br10}
+      - {id: 1114, bridge: br10}
+      - {id: 1115, bridge: br10}
+      - {id: 1116, bridge: br10}
+      - {id: 1117, bridge: br10}
+      - {id: 1118, bridge: br10}
+      - {id: 1119, bridge: br10}
+      - {id: 1120, bridge: br10}
+      - {id: 1121, bridge: br10}
+      - {id: 1122, bridge: br10}
+      - {id: 1123, bridge: br10}
+      - {id: 1124, bridge: br10}
+      - {id: 1125, bridge: br10}
+      - {id: 1126, bridge: br10}
+      - {id: 1127, bridge: br10}
+      - {id: 1128, bridge: br10}
+      - {id: 1129, bridge: br10}
+      - {id: 1130, bridge: br10}
+      - {id: 1131, bridge: br10}
+      - {id: 1132, bridge: br10}
+      - {id: 1133, bridge: br10}
+      - {id: 1134, bridge: br10}
+      - {id: 1135, bridge: br10}
+      - {id: 1136, bridge: br10}
+      - {id: 1137, bridge: br10}
+      - {id: 1138, bridge: br10}
+      - {id: 1139, bridge: br10}
+      - {id: 1140, bridge: br10}
+      - {id: 1141, bridge: br10}
+      - {id: 1142, bridge: br10}
+      - {id: 1143, bridge: br10}
+      - {id: 1144, bridge: br10}
+      - {id: 1145, bridge: br10}
+      - {id: 1146, bridge: br10}
+      - {id: 1147, bridge: br10}
+      - {id: 1148, bridge: br10}
+      - {id: 1149, bridge: br10}
+      - {id: 1150, bridge: br10}
+      - {id: 1151, bridge: br10}
+      - {id: 1152, bridge: br10}
+      - {id: 1153, bridge: br10}
+      - {id: 1154, bridge: br10}
+      - {id: 1155, bridge: br10}
+      - {id: 1156, bridge: br10}
+      - {id: 1157, bridge: br10}
+      - {id: 1158, bridge: br10}
+      - {id: 1159, bridge: br10}
+      - {id: 1160, bridge: br10}
+      - {id: 1161, bridge: br10}
+      - {id: 1162, bridge: br10}
+      - {id: 1163, bridge: br10}
+      - {id: 1164, bridge: br10}
+      - {id: 1165, bridge: br10}
+      - {id: 1166, bridge: br10}
+      - {id: 1167, bridge: br10}
+      - {id: 1168, bridge: br10}
+      - {id: 1169, bridge: br10}
+      - {id: 1170, bridge: br10}
+      - {id: 1171, bridge: br10}
+      - {id: 1172, bridge: br10}
+      - {id: 1173, bridge: br10}
+      - {id: 1174, bridge: br10}
+      - {id: 1175, bridge: br10}
+      - {id: 1176, bridge: br10}
+      - {id: 1177, bridge: br10}
+      - {id: 1178, bridge: br10}
+      - {id: 1179, bridge: br10}
+      - {id: 1180, bridge: br10}
+      - {id: 1181, bridge: br10}
+      - {id: 1182, bridge: br10}
+      - {id: 1183, bridge: br10}
+      - {id: 1184, bridge: br10}
+      - {id: 1185, bridge: br10}
+      - {id: 1186, bridge: br10}
+      - {id: 1187, bridge: br10}
+      - {id: 1188, bridge: br10}
+      - {id: 1189, bridge: br10}
+      - {id: 1190, bridge: br10}
+      - {id: 1191, bridge: br10}
+      - {id: 1192, bridge: br10}
+      - {id: 1193, bridge: br10}
+      - {id: 1194, bridge: br10}
+      - {id: 1195, bridge: br10}
+      - {id: 1196, bridge: br10}
+      - {id: 1197, bridge: br10}
+      - {id: 1198, bridge: br10}
+      - {id: 1199, bridge: br10}
+      - {id: 1200, bridge: br10}
+      - {id: 1201, bridge: br10}
+      - {id: 1202, bridge: br10}
+      - {id: 1203, bridge: br10}
+      - {id: 1204, bridge: br10}
+      - {id: 1205, bridge: br10}
+      - {id: 1206, bridge: br10}
+      - {id: 1207, bridge: br10}
+      - {id: 1208, bridge: br10}
+      - {id: 1209, bridge: br10}
+      - {id: 1210, bridge: br10}
+      - {id: 1211, bridge: br10}
+      - {id: 1212, bridge: br10}
+      - {id: 1213, bridge: br10}
+      - {id: 1214, bridge: br10}
+      - {id: 1215, bridge: br10}
+      - {id: 1216, bridge: br10}
+      - {id: 1217, bridge: br10}
+      - {id: 1218, bridge: br10}
+      - {id: 1219, bridge: br10}
+      - {id: 1220, bridge: br10}
+      - {id: 1221, bridge: br10}
+      - {id: 1222, bridge: br10}
+      - {id: 1223, bridge: br10}
+      - {id: 1224, bridge: br10}
+      - {id: 1225, bridge: br10}
+      - {id: 1226, bridge: br10}
+      - {id: 1227, bridge: br10}
+      - {id: 1228, bridge: br10}
+      - {id: 1229, bridge: br10}
+      - {id: 1230, bridge: br10}
+      - {id: 1231, bridge: br10}
+      - {id: 1232, bridge: br10}
+      - {id: 1233, bridge: br10}
+      - {id: 1234, bridge: br10}
+      - {id: 1235, bridge: br10}
+      - {id: 1236, bridge: br10}
+      - {id: 1237, bridge: br10}
+      - {id: 1238, bridge: br10}
+      - {id: 1239, bridge: br10}
+      - {id: 1240, bridge: br10}
+      - {id: 1241, bridge: br10}
+      - {id: 1242, bridge: br10}
+      - {id: 1243, bridge: br10}
+      - {id: 1244, bridge: br10}
+      - {id: 1245, bridge: br10}
+      - {id: 1246, bridge: br10}
+      - {id: 1247, bridge: br10}
+      - {id: 1248, bridge: br10}
+      - {id: 1249, bridge: br10}
+      - {id: 1250, bridge: br10}
+      - {id: 1251, bridge: br10}
+      - {id: 1252, bridge: br10}
+      - {id: 1253, bridge: br10}
+      - {id: 1254, bridge: br10}
+      - {id: 1255, bridge: br10}
+      - {id: 1256, bridge: br10}
+    neighbor:
+    - remote-address: 192.168.0.2
+      enabled: true
+      remote-as: 65001
+      afi-safi:
+      - name: evpn
+        enabled: true
