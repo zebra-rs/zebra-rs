@@ -14,14 +14,16 @@ If your distribution is not packaged, or you want to build from source, see
 ## Quick Install
 
 Prebuilt `.deb` packages are currently provided only for the following Ubuntu
-releases. Other distributions or releases are not packaged yet and should
+and Debian releases. Other distributions or releases are not packaged yet and
+should
 [build from source](ch-00-07-building.md).
 
-| Ubuntu release | Code name | Architectures |
+| Release | Code name | Architectures |
 |---|---|---|
-| 22.04 | jammy | x86_64, ARM64 |
-| 24.04 | noble | x86_64, ARM64 |
-| 26.04 | resolute | x86_64, ARM64 |
+| Ubuntu 22.04 | jammy | x86_64, ARM64 |
+| Ubuntu 24.04 | noble | x86_64, ARM64 |
+| Ubuntu 26.04 | resolute | x86_64, ARM64 |
+| Debian 13 | trixie | x86_64, ARM64 |
 
 The install script detects your distribution and CPU architecture, fetches the
 matching prebuilt `.deb` package, and installs it:
@@ -41,9 +43,9 @@ review before running.
 
 The nightly CI workflow publishes ready-to-install `.deb` packages to the
 [nightly release page](https://github.com/zebra-rs/zebra-rs/releases/tag/nightly)
-for Ubuntu 22.04 (jammy), 24.04 (noble), and 26.04 (resolute), on both
-x86_64 and ARM64. Download the package matching your distribution and
-architecture from that page, then install it:
+for Ubuntu 22.04 (jammy), 24.04 (noble), 26.04 (resolute), and Debian 13
+(trixie), on both x86_64 and ARM64. Download the package matching your
+distribution and architecture from that page, then install it:
 
 ``` shell
 sudo apt install ./<filename>.deb

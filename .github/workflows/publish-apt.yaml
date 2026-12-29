@@ -1,6 +1,6 @@
 name: Publish APT repo (reusable)
 
-# Reusable: build a signed flat APT repository per Ubuntu codename from the
+# Reusable: build a signed flat APT repository per Ubuntu/Debian codename from the
 # `deb-<codename>-*` artifacts produced by build-debs.yaml, and upload it --
 # debs plus signed Packages/Release/InRelease -- as the asset set of a
 # `<channel>-<codename>` release (e.g. apt-jammy, nightly-noble).
@@ -30,7 +30,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        codename: [jammy, noble, resolute]
+        codename: [jammy, noble, resolute, trixie]
     env:
       # The apt repo is published to a SEPARATE repo so the main repo's /releases
       # page stays clean (only v* and nightly). That needs a PAT with contents:write
@@ -142,7 +142,7 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || \
           gh release create "$TAG" $PRERELEASE_FLAG \
             --title "APT repo — $CODENAME ($CHANNEL)" \
-            --notes "Flat APT repository for Ubuntu $CODENAME. Infrastructure release — do not delete."
+            --notes "Flat APT repository for $CODENAME. Infrastructure release — do not delete."
 
       - name: Upload .debs + signed metadata (clobber in place)
         env:

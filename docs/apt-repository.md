@@ -1,6 +1,6 @@
 # zebra-rs APT repository — maintainer notes
 
-How users `apt install zebra-rs` on Ubuntu. Two pieces:
+How users `apt install zebra-rs` on Ubuntu and Debian. Two pieces:
 
 - **Binaries + signed metadata** live as assets on per-codename GitHub Releases
   in the **`zebra-rs/zebra-rs.github.io`** repo (deliberately *not* the main repo,
@@ -42,7 +42,7 @@ How users `apt install zebra-rs` on Ubuntu. Two pieces:
 
 | File | Trigger | Role |
 |------|---------|------|
-| `build-debs.yaml`  | `workflow_call` | Builds all six `.deb`s (jammy/noble/resolute × amd64/arm64). `nightly: true` stamps the `~nightly` version. |
+| `build-debs.yaml`  | `workflow_call` | Builds all eight `.deb`s (jammy/noble/resolute/trixie × amd64/arm64). `nightly: true` stamps the `~nightly` version. |
 | `publish-apt.yaml` | `workflow_call` | Per codename: signs a flat repo and uploads it to a `<channel>-<codename>` release. |
 | `nightly.yaml`     | cron / dispatch | Calls build (`nightly: true`) → `nightly` direct-download release + `nightly-<codename>` apt repos. |
 | `release.yaml`     | push tag `v*`   | Verifies tag == `version` file → build → `v<X.Y.Z>` release + `apt-<codename>` apt repos. |
@@ -105,7 +105,7 @@ matching the URLs in `apt/index.html`.
 ### Step 4 — Run it
 
 Trigger `nightly.yaml` (`workflow_dispatch`, or wait for the cron). This creates
-`nightly-jammy` / `nightly-noble` / `nightly-resolute` releases carrying the
+`nightly-jammy` / `nightly-noble` / `nightly-resolute` / `nightly-trixie` releases carrying the
 signed flat repo. Test from a clean Ubuntu box using the nightly instructions at
 `https://zebra.rs/apt/`.
 
@@ -137,7 +137,7 @@ signed flat repo. Test from a clean Ubuntu box using the nightly instructions at
    ```bash
    git tag "v$(cat version)" && git push origin "v$(cat version)"
    ```
-3. `release.yaml` verifies the tag matches the `version` file, builds all six
+3. `release.yaml` verifies the tag matches the `version` file, builds all eight
    `.deb`s (clean version, no `~nightly`), publishes a `v<X.Y.Z>` GitHub release
    for direct download, and — when `APT_PUBLISH_ENABLED` is set — the
    `apt-<codename>` flat repos. A tag that doesn't match the `version` file fails
@@ -176,4 +176,4 @@ pinned **stable** cradle release.
 - Old-version `.deb` assets accumulate across version bumps (storage is free);
   add a prune step if you want to cap history.
 - The install line uses `${VERSION_CODENAME}`; an unsupported release (or a
-  non-Ubuntu derivative) gets a clean 404 rather than an untested package.
+  derivative of a packaged distribution) gets a clean 404 rather than an untested package.

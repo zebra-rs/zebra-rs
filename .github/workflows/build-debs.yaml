@@ -1,6 +1,7 @@
 name: Build .deb (reusable)
 
-# Reusable build of all six .deb variants (jammy/noble/resolute x amd64/arm64).
+# Reusable build of all eight .deb variants (Ubuntu jammy/noble/resolute and
+# Debian trixie, x amd64/arm64).
 # Called by nightly.yaml (nightly: true) and release.yaml (nightly: false).
 # Each matrix leg uploads an artifact named `deb-<dist>-<arch>`.
 
@@ -98,21 +99,25 @@ jobs:
           path: ./packaging/*.deb
 
   # =====================================================================
-  # Container-based: Ubuntu 26.04 (until native runners are available)
-  # https://github.com/actions/runner-images/issues/13964
+  # Container-based: Ubuntu 26.04 (until native runners are available,
+  # https://github.com/actions/runner-images/issues/13964) and Debian 13
+  # (no hosted Debian runners exist). Built inside the target release so
+  # cargo-deb's `$auto` depends match that release's library versions.
   # =====================================================================
   build-container:
-    name: Build resolute-${{ matrix.arch }}
+    name: Build ${{ matrix.dist }}-${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+          - { dist: resolute, image: "ubuntu:26.04", arch: amd64, runner: ubuntu-24.04 }
+          - { dist: resolute, image: "ubuntu:26.04", arch: arm64, runner: ubuntu-24.04-arm }
+          - { dist: trixie,   image: "debian:13",    arch: amd64, runner: ubuntu-24.04 }
+          - { dist: trixie,   image: "debian:13",    arch: arm64, runner: ubuntu-24.04-arm }
 
     runs-on: ${{ matrix.runner }}
     container:
-      image: ubuntu:26.04
+      image: ${{ matrix.image }}
 
     steps:
       - name: Install container base tools
@@ -127,6 +132,8 @@ jobs:
 
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          cache-key: ${{ matrix.dist }}
 
       - name: Install build dependencies
         run: |
@@ -153,7 +160,7 @@ jobs:
         run: |
           cd packaging
           for f in *.deb; do
-            new=$(echo "$f" | sed -E "s/_([^_]+)_([^_]+)\.deb$/_\1-resolute_\2.deb/")
+            new=$(echo "$f" | sed -E "s/_([^_]+)_([^_]+)\.deb$/_\1-${{ matrix.dist }}_\2.deb/")
             mv "$f" "$new"
           done
           ls -la *.deb
@@ -161,5 +168,5 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: deb-resolute-${{ matrix.arch }}
+          name: deb-${{ matrix.dist }}-${{ matrix.arch }}
           path: ./packaging/*.deb

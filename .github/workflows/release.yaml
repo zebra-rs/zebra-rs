@@ -1,6 +1,6 @@
 name: Stable Release
 
-# Push a tag `v<X.Y.Z>` matching the `version` file to build all six .debs and
+# Push a tag `v<X.Y.Z>` matching the `version` file to build all eight .debs and
 # publish them: a `v<X.Y.Z>` GitHub release for direct download, plus the
 # per-codename `apt-<codename>` flat APT repositories (when APT_PUBLISH_ENABLED).
 #
@@ -56,7 +56,7 @@ jobs:
       nightly: false
 
   # =====================================================================
-  # GitHub release v<X.Y.Z>: all six .debs for direct download
+  # GitHub release v<X.Y.Z>: all eight .debs for direct download
   # =====================================================================
   release:
     name: Publish Stable Release
@@ -91,13 +91,14 @@ jobs:
 
           ## Downloads
 
-          Choose the file matching your Ubuntu version and architecture:
+          Choose the file matching your distribution release and architecture:
 
-          | Ubuntu             | x86_64                   | ARM64                    |
-          |--------------------|--------------------------|--------------------------|
-          | 22.04 (jammy)      | `*-jammy_amd64.deb`      | `*-jammy_arm64.deb`      |
-          | 24.04 (noble)      | `*-noble_amd64.deb`      | `*-noble_arm64.deb`      |
-          | 26.04 (resolute)   | `*-resolute_amd64.deb`   | `*-resolute_arm64.deb`   |
+          | Release                   | x86_64                   | ARM64                    |
+          |---------------------------|--------------------------|--------------------------|
+          | Ubuntu 22.04 (jammy)      | `*-jammy_amd64.deb`      | `*-jammy_arm64.deb`      |
+          | Ubuntu 24.04 (noble)      | `*-noble_amd64.deb`      | `*-noble_arm64.deb`      |
+          | Ubuntu 26.04 (resolute)   | `*-resolute_amd64.deb`   | `*-resolute_arm64.deb`   |
+          | Debian 13 (trixie)        | `*-trixie_amd64.deb`     | `*-trixie_arm64.deb`     |
 
           Or install via apt: https://zebra.rs/apt/
           EOF
