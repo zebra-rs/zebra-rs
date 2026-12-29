@@ -340,8 +340,21 @@ impl UpdatePacket {
         buf.put_u16(0u16);
         let attr_pos: std::ops::Range<usize> = attr_len_pos..attr_len_pos + 2;
 
+        // No IPv4 NEXT_HOP beside the MP_REACH: every NLRI travels in
+        // MP_REACH, whose next-hop is the only one (RFC 4760 §3, RFC 8950
+        // §4). It is not harmless to add one: FRR takes an IPv4 route as
+        // having an IPv6 next-hop only when NEXT_HOP is absent
+        // (`BGP_ATTR_NEXTHOP_AFI_IP6`), and otherwise resolves the IPv4
+        // one — our router-id, which an unnumbered neighbor cannot reach,
+        // so it never installs the route.
         if let Some(bgp_attr) = &self.bgp_attr {
-            bgp_attr.attr_emit_opt(&mut buf, self.as4);
+            if matches!(bgp_attr.nexthop, Some(crate::BgpNexthop::Ipv4(_))) {
+                let mut attr = bgp_attr.clone();
+                attr.nexthop = None;
+                attr.attr_emit_opt(&mut buf, self.as4);
+            } else {
+                bgp_attr.attr_emit_opt(&mut buf, self.as4);
+            }
         }
 
         // MP_REACH attribute header — Optional + Extended Length.
@@ -1010,6 +1023,38 @@ mod tests {
         let (_, parsed) =
             UpdatePacket::parse_packet(&packets[0], true, None).expect("must round-trip");
         (parsed, packets)
+    }
+
+    /// The IPv4 NEXT_HOP the egress builder set (our router-id) must not
+    /// ride beside the MP_REACH: FRR would resolve it instead of the
+    /// link-local and never install the route.
+    #[test]
+    fn mp_reach_update_carries_no_ipv4_next_hop() {
+        let ll: Ipv6Addr = "fe80::ae1f:6bff:fe7b:ed30".parse().unwrap();
+        let mut attr = BgpAttr::new();
+        attr.nexthop = Some(crate::BgpNexthop::Ipv4("10.132.32.1".parse().unwrap()));
+        let mut update = UpdatePacket::with_max_packet_size(BGP_PACKET_LEN);
+        update.bgp_attr = Some(attr);
+        update.ipv4_update = vec![nlri("10.132.32.1/32")];
+        let bytes = update
+            .pop_ipv4_mp_reach(Ipv4MpReachNextHop::LinkLocal(ll))
+            .expect("one packet");
+
+        let (_, parsed) = UpdatePacket::parse_packet(&bytes, true, None).expect("must round-trip");
+        let parsed_attr = parsed.bgp_attr.expect("attributes");
+        assert!(
+            !matches!(parsed_attr.nexthop, Some(crate::BgpNexthop::Ipv4(_))),
+            "IPv4 NEXT_HOP emitted beside MP_REACH: {:?}",
+            parsed_attr.nexthop
+        );
+        match parsed.mp_update {
+            Some(MpReachAttr::Ipv4 { nhop, updates, .. }) => {
+                assert_eq!(nhop, IpAddr::V6(ll));
+                assert_eq!(updates.len(), 1);
+                assert_eq!(updates[0].prefix.to_string(), "10.132.32.1/32");
+            }
+            other => panic!("expected an IPv4 MP_REACH, got {other:?}"),
+        }
     }
 
     #[test]
