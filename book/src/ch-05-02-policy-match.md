@@ -172,6 +172,18 @@ exactly as FRR does: `65001 {65010,65011} 65003`. Confederation
 segments render as `(65001 65002)` (sequence) and `[65001,65002]`
 (set). Members are matched against this string.
 
+AS numbers are written as plain decimal numbers (asplain, RFC 5396) in
+this string, which is FRR's default too. `show bgp` prints an AS number
+above 65535 in the dotted form (asdot), so do not copy it from there:
+
+| `show bgp` prints | Write in the pattern | Not |
+|-------------------|----------------------|-----|
+| `64239.33307` | `_4210000411_` | `_64239\.33307_` |
+
+The plain number is the part before the dot times 65536, plus the part
+after it: 64239 × 65536 + 33307 = 4210000411. A pattern in the dotted
+form is accepted, but matches no route.
+
 The **`_` magic character** is the key to FRR compatibility. It
 expands to `(^|[,{}() ]|$)` — the start of the string, the end of the
 string, or any one of the separators `, { } ( ) <space>`. This is the
@@ -197,7 +209,9 @@ both sides matches a transit AS. Because `_` requires a boundary,
 > **Porting from FRR.** FRR expresses the same idea with
 > `bgp as-path access-list NAME permit REGEX`. Copy the regex verbatim
 > into an `as-path-set` member — `^65002_`, `_65001$`, `_65002_`, and
-> exact `^65002 65001$` all behave identically. zebra-rs additionally
+> exact `^65002 65001$` all behave identically. The exception is an FRR
+> router with `as-notation dot` or `dot+`, whose patterns have the dotted
+> form: write the plain numbers instead. zebra-rs additionally
 > accepts the richer Rust `regex` syntax (e.g. `\b`, `\d`) as a
 > superset, but stick to the FRR-portable subset if you need both
 > routers to agree.
