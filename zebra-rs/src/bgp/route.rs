@@ -4479,8 +4479,8 @@ pub struct LocalRib {
     /// (`Bgp::etree_role_drain`).
     pub etree_role_dirty: bool,
     /// The EVIs on an Ethernet Segment may have changed (a port's EVIs, a
-    /// segment's port, a VPWS service's Type-1), so the route targets on the
-    /// per-ES A-D routes must be re-derived (`Bgp::evpn_ad_es_drain`).
+    /// segment's port, a VPWS service's Type-1), so its A-D routes and the
+    /// route targets on them must be re-derived (`Bgp::evpn_ad_es_drain`).
     pub ad_es_dirty: bool,
     /// The leaf-only remote PEs teed (`SetEtreeRemote`): `(bd, VTEP)`. Both
     /// the receive path (a new leaf-only IMET) and the sync add to it.
@@ -25319,14 +25319,15 @@ impl Bgp {
         self.evpn_originate_synch(rd, prefix, rib);
     }
 
-    /// The per-ES A-D routes we originate for `esi`: the number of each, with
-    /// gaps where one has gone, and its path.
-    fn ad_es_paths(&self, esi: &[u8; 10]) -> impl Iterator<Item = (u16, &BgpRib)> {
-        let rd = |index: u16| rd_from_router_id_vni(self.router_id, index.into());
-        let prefix = EvpnPrefix::EthernetAd {
-            esi: *esi,
-            eth_tag: MAX_ET,
-        };
+    /// The Ethernet A-D routes we originate for `esi` with this Ethernet Tag:
+    /// the number in the RD `<router-id>:<number>`, and the path.
+    fn ethernet_ad_originated(
+        &self,
+        esi: &[u8; 10],
+        eth_tag: u32,
+    ) -> impl Iterator<Item = (u16, &BgpRib)> {
+        let rd = |number: u16| rd_from_router_id_vni(self.router_id, number.into());
+        let prefix = EvpnPrefix::EthernetAd { esi: *esi, eth_tag };
         rd(0)
             .zip(rd(u16::MAX))
             .into_iter()
@@ -25338,25 +25339,16 @@ impl Bgp {
             })
     }
 
-    /// The EVI RTs on each per-ES A-D route we originate for `esi`.
+    /// The per-ES A-D routes we originate for `esi`: the number of each, with
+    /// gaps where one has gone, and the EVI RTs on it.
     fn ad_es_originated(&self, esi: &[u8; 10]) -> BTreeMap<u16, BTreeSet<ExtCommunityValue>> {
-        self.ad_es_paths(esi)
+        self.ethernet_ad_originated(esi, MAX_ET)
             .map(|(index, rib)| {
                 let rts = rib.attr.ecom.iter().flat_map(|ecom| ecom.0.iter());
                 let rts = rts.filter(|v| v.high_type == 0x00 && v.low_type == 0x02);
                 (index, rts.cloned().collect())
             })
             .collect()
-    }
-
-    /// The next hop on the per-ES A-D routes we originate for `esi`; `None`
-    /// if there are none.
-    fn ad_es_next_hop(&self, esi: &[u8; 10]) -> Option<IpAddr> {
-        let (_, rib) = self.ad_es_paths(esi).next()?;
-        match rib.attr.nexthop {
-            Some(BgpNexthop::Evpn(vtep)) => Some(vtep),
-            _ => None,
-        }
     }
 
     /// The per-ES A-D routes `esi` should have, given the `current` ones. An
@@ -25397,12 +25389,6 @@ impl Bgp {
     /// The route targets of the EVIs on segment `esi`: the bridge domains its
     /// access port is in, and the VPWS services advertised on it.
     fn es_route_targets(&self, esi: &[u8; 10]) -> BTreeSet<ExtCommunityValue> {
-        let bridged = self
-            .ethernet_segments
-            .values()
-            .filter(|es| es.esi.as_ref() == Some(esi))
-            .filter_map(|es| self.live_link_index(es.interface.as_ref()?))
-            .flat_map(|ifindex| self.port_evis(ifindex));
         let vpws = self
             .local_rib
             .evpn_vpws
@@ -25411,10 +25397,30 @@ impl Bgp {
             .filter_map(|svc| svc.originated)
             .filter(|(_, _, on)| on == esi)
             .map(|(evi, _, _)| evi);
-        bridged
+        self.es_port_evis(esi)
+            .into_iter()
             .chain(vpws)
             .map(|evi| evpn_route_target(self.asn, evi))
             .collect()
+    }
+
+    /// The EVIs the access port of segment `esi` is in.
+    fn es_port_evis(&self, esi: &[u8; 10]) -> BTreeSet<u32> {
+        self.ethernet_segments
+            .values()
+            .filter(|es| es.esi.as_ref() == Some(esi))
+            .filter_map(|es| self.live_link_index(es.interface.as_ref()?))
+            .flat_map(|ifindex| self.port_evis(ifindex))
+            .collect()
+    }
+
+    /// Whether segment `esi` names an access port that exists.
+    fn es_has_port(&self, esi: &[u8; 10]) -> bool {
+        self.ethernet_segments
+            .values()
+            .filter(|es| es.esi.as_ref() == Some(esi))
+            .filter_map(|es| es.interface.as_ref())
+            .any(|port| self.live_link_index(port).is_some())
     }
 
     /// Every configured segment with an ESI, and whether it is single-active.
@@ -25425,22 +25431,40 @@ impl Bgp {
             .collect()
     }
 
-    /// Bring the route targets on the per-ES A-D routes in line with the EVIs
-    /// now on each segment, if those may have changed
-    /// (`LocalRib::ad_es_dirty`); after every event (`event_upkeep`), but not
-    /// inside a commit. A commit that moves a segment to another port first
-    /// takes the old one away, and only its end tells which EVIs the segment
-    /// has lost. A segment whose routes are withheld (startup hold, port
-    /// down) stays so.
+    /// Bring the A-D routes of every segment in line with its port and the
+    /// EVIs on it, if those may have changed (`LocalRib::ad_es_dirty`); after
+    /// every event (`event_upkeep`), but not inside a commit. A commit that
+    /// moves a segment to another port first takes the old one away, and only
+    /// its end tells what the segment has lost.
     pub(super) fn evpn_ad_es_drain(&mut self) {
         if self.commit_open || !std::mem::take(&mut self.local_rib.ad_es_dirty) {
             return;
         }
-        for (esi, single_active) in self.evpn_segments() {
-            if let Some(vtep_local) = self.ad_es_next_hop(&esi) {
-                self.evpn_update_ad_es_routes(esi, vtep_local, single_active, false);
-            }
+        if self.router_id.is_unspecified() {
+            return;
         }
+        let vtep = self.evpn_local_source();
+        for (esi, single_active) in self.evpn_segments() {
+            let advertised = self.ethernet_ad_originated(&esi, MAX_ET).next().is_some();
+            match (advertised, self.es_holding(&esi)) {
+                (true, false) => {
+                    self.evpn_reconcile_ad_evi(esi);
+                    self.evpn_update_ad_es_routes(esi, vtep, single_active, false);
+                    continue;
+                }
+                // The segment moved to a port that is down.
+                (true, true) => self.evpn_withdraw_es_routes(esi, vtep),
+                // It moved off one, or a twin with its ESI took the routes along.
+                (false, false) if self.es_has_port(&esi) => {
+                    self.evpn_originate_es_routes(esi, vtep, single_active)
+                }
+                // Held, or without a port: a DF that cannot forward would
+                // take the segment's traffic from a PE that can.
+                (false, _) => continue,
+            }
+            vpws_mark_df_dirty(&mut self.local_rib, &esi);
+        }
+        self.vpws_df_drain();
     }
 
     /// Originate the per-EVI Ethernet Auto-Discovery route (Type-1, RFC
@@ -25583,7 +25607,7 @@ impl Bgp {
     /// such route, or it carries no Layer-2 Attributes EC.
     ///
     /// The route is the state — the same reasoning as
-    /// `evpn_ad_evi_originated` — so a role change needs no shadow copy to
+    /// `ad_evi_originated` — so a role change needs no shadow copy to
     /// diff against, and a re-origination that would change nothing is
     /// skipped rather than re-advertised on every drain.
     fn evpn_ad_evi_role_originated(&self, esi: &[u8; 10], vni: u32) -> Option<(bool, bool)> {
@@ -25608,22 +25632,10 @@ impl Bgp {
     /// Re-originate every per-EVI A-D this PE originates, so a change of the
     /// encapsulation, or of the label or SID it carries, reaches it.
     pub(super) fn evpn_reoriginate_ad_evi_all(&mut self) {
-        let mut again: Vec<([u8; 10], u32)> = Vec::new();
-        for es in self.ethernet_segments.values() {
-            let (Some(esi), Some(port)) = (es.esi, es.interface.clone()) else {
-                continue;
-            };
-            let Some(ifindex) = self.link_index_by_name.get(&port).copied() else {
-                continue;
-            };
-            for vni in self.port_evis(ifindex) {
-                if self.evpn_ad_evi_originated(&esi, vni) {
-                    again.push((esi, vni));
-                }
+        for (esi, _) in self.evpn_segments() {
+            for vni in self.ad_evi_originated(&esi) {
+                self.evpn_originate_ethernet_ad_evi(esi, vni);
             }
-        }
-        for (esi, vni) in again {
-            self.evpn_originate_ethernet_ad_evi(esi, vni);
         }
     }
 
@@ -25645,19 +25657,10 @@ impl Bgp {
     /// is how an update loop starts.
     pub fn evpn_reconcile_ad_evi_roles(&mut self) {
         let mut restate: Vec<([u8; 10], u32)> = Vec::new();
-        for es in self.ethernet_segments.values() {
-            let (Some(esi), Some(port)) = (es.esi, es.interface.clone()) else {
-                continue;
-            };
-            let Some(ifindex) = self.link_index_by_name.get(&port).copied() else {
-                continue;
-            };
-            for vni in self.port_evis(ifindex) {
-                // Only a route we actually originate can carry a role; the
-                // port reconciler owns creating and withdrawing them.
-                if !self.evpn_ad_evi_originated(&esi, vni) {
-                    continue;
-                }
+        for (esi, _) in self.evpn_segments() {
+            // Only a route we actually originate can carry a role; the
+            // reconciler owns creating and withdrawing them.
+            for vni in self.ad_evi_originated(&esi) {
                 let want = self.elan_ad_evi_role(&esi, vni).map(|role| role.bits());
                 if self.evpn_ad_evi_role_originated(&esi, vni) != want {
                     restate.push((esi, vni));
@@ -25773,94 +25776,55 @@ impl Bgp {
         }
     }
 
-    /// Re-reconcile per-EVI A-D for every configured Ethernet Segment's
-    /// access port. Called after an ES config edit, which is the other
-    /// direction the binding can change: `RibRx::L2PortEvis` covers the
-    /// port moving under a fixed config, this covers the config moving
-    /// under a fixed port. Cheap — segments are operator-configured and
-    /// few, and each reconcile is a Loc-RIB lookup per candidate EVI.
+    /// Have the A-D routes of every Ethernet Segment compared after this
+    /// event (`evpn_ad_es_drain`). Called after an ES or EVI config edit,
+    /// which is the other direction the binding can change:
+    /// `RibRx::L2PortEvis` covers the port moving under a fixed config, this
+    /// covers the config moving under a fixed port.
     pub fn evpn_resync_ad_evi(&mut self) {
-        let ports: Vec<u32> = self
-            .ethernet_segments
-            .values()
-            .filter(|es| es.esi.is_some())
-            .filter_map(|es| es.interface.as_ref())
-            .filter_map(|name| self.link_index_by_name.get(name).copied())
-            .collect();
-        for ifindex in ports {
-            self.evpn_reconcile_ad_evi_for_port(ifindex);
-        }
-        // A segment that lost its port is not among `ports`.
         self.local_rib.ad_es_dirty = true;
     }
 
-    /// Bring the per-EVI A-D routes for every Ethernet Segment bound to
-    /// `ifindex` in line with that port's current EVI membership: one
-    /// route per EVI it is in, and none for an EVI it has left.
-    ///
-    /// Driven by `RibRx::L2PortEvis` and by ES config edits, so a segment
-    /// declared before its port was enslaved — or enslaved before the
-    /// segment was declared — converges either way round.
-    pub fn evpn_reconcile_ad_evi_for_port(&mut self, ifindex: u32) {
-        let Some(port) =
-            super::ethernet_segment::ac_name_for_ifindex(ifindex, &self.link_index_by_name)
-        else {
-            return;
-        };
-        // A down port has no usable attachment circuit in any EVI: every
-        // per-EVI A-D comes off (RFC 8584 §4.1.2), its bridge membership
-        // notwithstanding, and goes back with the link.
-        let wanted: std::collections::BTreeSet<u32> = if self.links_down.contains(&port) {
-            Default::default()
-        } else {
-            self.port_evis(ifindex)
-        };
-        let segments: Vec<[u8; 10]> = self
-            .ethernet_segments
-            .values()
-            .filter(|es| es.interface.as_deref() == Some(port.as_str()))
-            .filter_map(|es| es.esi)
-            .collect();
-        // Every EVI we could conceivably have advertised for: the ones the
-        // port is in now, plus every local VNI — an EVI the port has left
-        // is no longer in `wanted`, so the withdraw has to come from
-        // somewhere that still remembers it exists.
-        let candidates: std::collections::BTreeSet<u32> = wanted
-            .iter()
-            .copied()
-            .chain(self.local_vxlans.keys().copied())
-            .collect();
-        for esi in segments {
-            for &vni in &candidates {
-                match (
-                    wanted.contains(&vni),
-                    self.evpn_ad_evi_originated(&esi, vni),
-                ) {
-                    (true, false) => self.evpn_originate_ethernet_ad_evi(esi, vni),
-                    (false, true) => self.evpn_withdraw_ethernet_ad_evi(esi, vni),
-                    _ => {}
-                }
-            }
-            self.local_rib.ad_es_dirty = true;
+    /// `evpn_resync_ad_evi`, if an Ethernet Segment is bound to `ifindex`.
+    /// Driven by the port's EVI membership (`RibRx::L2PortEvis`, its bridge),
+    /// so a segment declared before its port was enslaved — or enslaved
+    /// before the segment was declared — converges either way round.
+    pub fn evpn_resync_ad_evi_for_port(&mut self, ifindex: u32) {
+        let port = super::ethernet_segment::ac_name_for_ifindex(ifindex, &self.link_index_by_name);
+        let mut segments = self.ethernet_segments.values();
+        if port.is_some() && segments.any(|es| es.esi.is_some() && es.interface == port) {
+            self.evpn_resync_ad_evi();
         }
     }
 
-    /// Whether we already originate a per-EVI A-D for `esi` in `vni`, read
-    /// back from the Loc-RIB rather than tracked separately — the routes
-    /// are the state, so there is nothing to keep in sync with them.
-    fn evpn_ad_evi_originated(&self, esi: &[u8; 10], vni: u32) -> bool {
-        let Some(rd) = rd_from_router_id_vni(self.router_id, vni) else {
-            return false;
-        };
-        let prefix = EvpnPrefix::EthernetAd {
-            esi: *esi,
-            eth_tag: 0,
-        };
-        self.local_rib
-            .evpn
-            .get(&rd)
-            .and_then(|table| table.selected.get(&prefix))
-            .is_some_and(|rib| rib.typ == BgpRibType::Originated)
+    /// Bring the per-EVI A-D routes of segment `esi` in line with its port's
+    /// current EVI membership: one route per EVI it is in, and none for an
+    /// EVI it has left. Not to be called while the ES routes are withheld
+    /// (`es_holding`): a down port has no usable attachment circuit in any
+    /// EVI (RFC 8584 §4), and a receiver may not use a per-EVI A-D
+    /// without the per-ES one (RFC 7432 §8.4). Inside a commit nothing is
+    /// withdrawn; `evpn_ad_es_drain` does that at its end.
+    fn evpn_reconcile_ad_evi(&mut self, esi: [u8; 10]) {
+        let wanted = self.es_port_evis(&esi);
+        let current = self.ad_evi_originated(&esi);
+        for &vni in wanted.difference(&current) {
+            self.evpn_originate_ethernet_ad_evi(esi, vni);
+        }
+        if self.commit_open {
+            return;
+        }
+        for &vni in current.difference(&wanted) {
+            self.evpn_withdraw_ethernet_ad_evi(esi, vni);
+        }
+    }
+
+    /// The EVIs we originate a per-EVI A-D for `esi` in, read back from the
+    /// Loc-RIB rather than tracked separately — the routes are the state, so
+    /// there is nothing to keep in sync with them.
+    fn ad_evi_originated(&self, esi: &[u8; 10]) -> BTreeSet<u32> {
+        self.ethernet_ad_originated(esi, 0)
+            .map(|(evi, _)| u32::from(evi))
+            .collect()
     }
 
     /// Inverse of `evpn_originate_ethernet_ad_es`.
@@ -27024,9 +26988,11 @@ impl Bgp {
     }
 
     /// Originate the full set of routes for a locally-configured ES: the Type-4
-    /// Ethernet Segment route (discovery + DF) and the per-ES Type-1 A-D routes
-    /// (fast convergence + split-horizon). Called whenever the ESI is set or
-    /// replayed (router-id change).
+    /// Ethernet Segment route (discovery + DF), the per-ES Type-1 A-D routes
+    /// (fast convergence + split-horizon), and the per-EVI A-Ds that
+    /// `evpn_withdraw_es_routes` took back. Called when the segment is set or
+    /// comes back (its port, the end of its startup hold), and when what its
+    /// routes say changes (router-id, `vtep-source`, encapsulation).
     pub fn evpn_originate_es_routes(
         &mut self,
         esi: [u8; 10],
@@ -27055,6 +27021,15 @@ impl Bgp {
         }
         self.evpn_originate_ethernet_seg(esi, vtep_local);
         self.evpn_originate_ethernet_ad_es(esi, vtep_local, single_active);
+        self.evpn_reconcile_ad_evi(esi);
+    }
+
+    /// `evpn_originate_es_routes` for every configured segment.
+    pub(super) fn evpn_originate_es_routes_all(&mut self) {
+        let vtep = self.evpn_local_source();
+        for (esi, single_active) in self.evpn_segments() {
+            self.evpn_originate_es_routes(esi, vtep, single_active);
+        }
     }
 
     /// True while the segment carrying `esi` is held out of the election:
@@ -27141,9 +27116,6 @@ impl Bgp {
                 // `evpn_originate_es_routes` still defers to a running
                 // startup hold; `es_hold_leave` originates then.
                 self.evpn_originate_es_routes(*esi, me, *single_active);
-                if let Some(ifindex) = self.link_index_by_name.get(name).copied() {
-                    self.evpn_reconcile_ad_evi_for_port(ifindex);
-                }
             } else {
                 self.evpn_withdraw_es_routes(*esi, me);
             }
@@ -27562,14 +27534,9 @@ impl Bgp {
         // The per-EVI A-Ds go too. They must be withdrawn from here rather
         // than from the port reconciler: by the time the segment is gone
         // nothing still associates it with a port, so the reconciler can no
-        // longer tell these routes were ever ours. Every local VNI is
-        // swept because that is the set the routes could have been
-        // originated for.
-        let vnis: Vec<u32> = self.local_vxlans.keys().copied().collect();
-        for vni in vnis {
-            if self.evpn_ad_evi_originated(&esi, vni) {
-                self.evpn_withdraw_ethernet_ad_evi(esi, vni);
-            }
+        // longer tell these routes were ever ours.
+        for vni in self.ad_evi_originated(&esi) {
+            self.evpn_withdraw_ethernet_ad_evi(esi, vni);
         }
     }
 

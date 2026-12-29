@@ -1584,6 +1584,9 @@ pub struct Bgp {
     /// is attributed to the port (`Bgp::port_evis`).
     pub link_name_by_index: BTreeMap<u32, String>,
     pub link_master: BTreeMap<u32, u32>,
+    /// The last name of every bridge, kept when it is gone: one that joins
+    /// a VRF looks deleted to BGP (`Bgp::port_evis`).
+    pub bridge_last_name: BTreeMap<u32, String>,
     /// The links that are VXLAN devices (`Link.vni` set), from
     /// `RibRx::LinkAdd`. A VXLAN device is a port of its bridge, so it is
     /// in `l2_port_evis` with its VNI, but it is not an attachment circuit
@@ -1887,6 +1890,7 @@ impl Bgp {
             vrf_global_rx: vrf_global_rx_init,
             link_index_by_name: BTreeMap::new(),
             link_name_by_index: BTreeMap::new(),
+            bridge_last_name: BTreeMap::new(),
             link_master: BTreeMap::new(),
             vxlan_links: BTreeSet::new(),
             interface_addrs: super::interface_addrs::InterfaceAddrs::new(),
@@ -2789,18 +2793,14 @@ impl Bgp {
             }
         }
 
-        // RFC 7432 Type-4 ES routes are keyed by the <router-id>:0 RD and the
-        // router-id Originator; a router-id change rebinds both. Withdraw the
-        // old-keyed Type-4 for every configured ES — independent of
+        // The ES routes are keyed by an RD with the router-id in it, and the
+        // Type-4 also by the VTEP: the old router-id, unless `vtep-source` is
+        // set. Withdraw the old ones of every configured ES — independent of
         // advertise-all-vni (ES origination gates only on the router-id).
         if !old_router_id.is_unspecified() {
-            let esis: Vec<[u8; 10]> = self
-                .ethernet_segments
-                .values()
-                .filter_map(|es| es.esi)
-                .collect();
-            for esi in esis {
-                self.evpn_withdraw_es_routes(esi, std::net::IpAddr::V4(old_router_id));
+            let old_source = self.evpn_local_source();
+            for (esi, _) in self.evpn_segments() {
+                self.evpn_withdraw_es_routes(esi, old_source);
             }
             // VPWS Type-1s are keyed by the <router-id>:<evi> RD — same
             // rebind story; withdraw under the old id before it changes.
@@ -2859,18 +2859,11 @@ impl Bgp {
             }
         }
 
-        // Re-originate the ES routes (Type-4 + per-ES A-D) under the new
-        // router-id (the inverse of the withdraw above; gated only on a valid
-        // router-id), carrying each ES's redundancy mode.
+        // Re-originate the ES routes (Type-4, per-ES and per-EVI A-D) under
+        // the new router-id (the inverse of the withdraw above; gated only
+        // on a valid router-id), carrying each ES's redundancy mode.
         if !router_id.is_unspecified() {
-            let es_list: Vec<([u8; 10], bool)> = self
-                .ethernet_segments
-                .values()
-                .filter_map(|es| es.esi.map(|esi| (esi, es.redundancy_mode.single_active())))
-                .collect();
-            for (esi, single_active) in es_list {
-                self.evpn_originate_es_routes(esi, std::net::IpAddr::V4(router_id), single_active);
-            }
+            self.evpn_originate_es_routes_all();
             // The election's "me" moved with the router-id (absent a
             // `vtep-source`): re-derive the DF roles teed to cradle.
             self.evpn_es_df_sync();
@@ -5459,8 +5452,22 @@ impl Bgp {
                     None => self.link_master.remove(&link.index),
                 };
                 if old_master != link.master {
-                    self.evpn_reconcile_ad_evi_for_port(link.index);
+                    self.evpn_resync_ad_evi_for_port(link.index);
                     self.evpn_es_df_sync();
+                }
+                // Another bridge has the ifindex, or BGP learns of one after
+                // its ports (it was in a VRF): they may be in other EVIs now.
+                if !link.bridge {
+                    self.bridge_last_name.remove(&link.index);
+                } else if self
+                    .bridge_last_name
+                    .insert(link.index, link.name.clone())
+                    .as_ref()
+                    != Some(&link.name)
+                {
+                    self.evpn_resync_ad_evi();
+                    self.evpn_es_df_sync();
+                    self.etree_label_reconcile();
                 }
                 // Whether the link is a VXLAN device decides whether it
                 // counts as an AC of its VNI, so which VNIs have leaf ACs
@@ -5529,6 +5536,9 @@ impl Bgp {
                     self.etree_label_reconcile();
                 }
                 if !esis_on_link.is_empty() {
+                    if index_changed {
+                        self.evpn_resync_ad_evi();
+                    }
                     self.evpn_resync_macip_esi();
                     // The cradle tee names the port; a `SetEthernetSegment`
                     // sent before cradle attached it was refused, so force
@@ -5744,7 +5754,7 @@ impl Bgp {
                     self.l2_port_evis.insert(ifindex, vnis.clone())
                 };
                 if previous.unwrap_or_default() != vnis {
-                    self.evpn_reconcile_ad_evi_for_port(ifindex);
+                    self.evpn_resync_ad_evi_for_port(ifindex);
                     // The EVI set is the bridge-domain set the DF-role tee
                     // carves over (one role per (ESI, bd)).
                     self.evpn_es_df_sync();
@@ -6624,15 +6634,18 @@ impl Bgp {
 
     pub fn port_evis(&self, ifindex: u32) -> std::collections::BTreeSet<u32> {
         let mut out = self.l2_port_evis.get(&ifindex).cloned().unwrap_or_default();
-        if let Some(bridge) = self
-            .link_master
-            .get(&ifindex)
-            .and_then(|m| self.link_name_by_index.get(m))
-        {
+        // A bridge that joins a VRF (IRB) is gone from the links BGP is told
+        // of, but its ports still name it as their master: go by its last
+        // name, if BGP knew it before.
+        let name_of = |master| {
+            let name = self.link_name_by_index.get(master);
+            name.or_else(|| self.bridge_last_name.get(master))
+        };
+        if let Some(bridge) = self.link_master.get(&ifindex).and_then(name_of) {
             out.extend(
                 self.evpn_evis
                     .iter()
-                    .filter(|(_, cfg)| cfg.bridge.as_deref() == Some(bridge.as_str()))
+                    .filter(|(_, cfg)| cfg.bridge.as_ref() == Some(bridge))
                     .map(|(evi, _)| *evi),
             );
         }

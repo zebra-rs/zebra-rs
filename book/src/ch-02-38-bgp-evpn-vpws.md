@@ -418,13 +418,13 @@ when the startup configuration is applied):
 ```
 
 While the hold runs the PE **withholds this segment's ES routes** — the
-Type-4 and the per-ES A-D — and forces every VPWS service on the segment to
-`P=0 B=0`. Suppressing the advertisement is what makes the hold safe:
-deferring only the local election would leave the other PEs still seeing our
-Type-4, still running the same deterministic election, and free to hand the
-DF role to a PE that is refusing to forward. Withholding the routes keeps us
-out of their candidate sets entirely, so the incumbent simply keeps
-forwarding until we join.
+Type-4, the per-ES A-D and the per-EVI A-Ds of the bridge domains its port is
+in — and forces every VPWS service on the segment to `P=0 B=0`. Suppressing
+the advertisement is what makes the hold safe: deferring only the local
+election would leave the other PEs still seeing our Type-4, still running the
+same deterministic election, and free to hand the DF role to a PE that is
+refusing to forward. Withholding the routes keeps us out of their candidate
+sets entirely, so the incumbent simply keeps forwarding until we join.
 
 The corollary is that a segment with no other PE on it — single-homed, or
 one whose peer is down — is out of service for the whole delay, since there
