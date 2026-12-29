@@ -155,6 +155,10 @@ impl PartialOrd for Path {
 pub struct Path {
     pub id: usize,
     pub cost: u32,
+    /// Every equal-cost path from the root, as the vertices on it, in
+    /// `full_path` mode. Each is here once, however many links there are
+    /// between two vertices on it: which of its own links the root takes
+    /// is in `first_hop_links`.
     pub paths: Vec<Vec<usize>>,
     pub nexthops: HashSet<Vec<usize>>,
     /// Set of (first_hop_vertex_id, link_id) pairs that reach this
@@ -209,6 +213,12 @@ pub fn spf_calc(
             continue;
         }
 
+        // The vertices this one has reached. A second link to one of them
+        // at the same cost is no other path: a path is the vertices on it.
+        // Parallel links are such links, and so are the entries of an
+        // IS-IS router whose SIDs for a LAN are more than one entry holds.
+        let mut reached = HashSet::new();
+
         for link in edge.links(direct).iter() {
             // Skip links that connect to an excluded vertex.
             if x.contains(&link.id(direct)) {
@@ -233,7 +243,10 @@ pub fn spf_calc(
                 // Fall through for ECMP.
             }
 
-            if c.cost == 0 || c.cost > v.cost + link.cost {
+            let better = c.cost == 0 || c.cost > v.cost + link.cost;
+            let new_path = reached.insert(c.id) || better;
+
+            if better {
                 c.cost = v.cost.saturating_add(link.cost);
                 c.paths.clear();
                 // Strictly better path replaces everything; old
@@ -249,7 +262,7 @@ pub fn spf_calc(
             if v.id == root {
                 let path = vec![c.id];
 
-                if opt.full_path {
+                if opt.full_path && new_path {
                     c.paths.push(path.clone());
                 }
                 // `nexthops` is populated in BOTH modes: full-path
@@ -264,7 +277,7 @@ pub fn spf_calc(
                 // a specific local interface.
                 c.first_hop_links.insert((c.id, link.link_id));
             } else if opt.full_path {
-                for path in &v.paths {
+                for path in v.paths.iter().filter(|_| new_path) {
                     if opt.path_max.is_none_or(|max| c.paths.len() < max) {
                         let mut newpath = path.clone();
                         newpath.push(c.id);
@@ -1821,6 +1834,10 @@ mod tests {
         assert_eq!(elsewhere.srv6_segments(s), &elsewhere.segs[..]);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/repeated_links.rs"]
+mod repeated_links_tests;
 
 #[cfg(test)]
 #[path = "tests/tilfa_release_point.rs"]
