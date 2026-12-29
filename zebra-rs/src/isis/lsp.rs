@@ -240,15 +240,129 @@ impl SplittableTlv for IsisTlvMtIpv6Reach {
     }
 }
 
+impl SplittableTlv for IsisTlvSrv6 {
+    type Entry = Srv6Locator;
+    fn fresh(&self) -> Self {
+        Self {
+            flags: self.flags,
+            locators: Vec::new(),
+        }
+    }
+    fn entries_mut(&mut self) -> &mut Vec<Self::Entry> {
+        &mut self.locators
+    }
+    fn into_entries(self) -> Vec<Self::Entry> {
+        self.locators
+    }
+    fn value_wire_len(&self) -> usize {
+        IsisTlvSrv6::value_wire_len(self)
+    }
+}
+
+impl SplittableTlv for IsisTlvExtIsReach {
+    type Entry = IsisTlvExtIsReachEntry;
+    fn fresh(&self) -> Self {
+        Self::default()
+    }
+    fn entries_mut(&mut self) -> &mut Vec<Self::Entry> {
+        &mut self.entries
+    }
+    fn into_entries(self) -> Vec<Self::Entry> {
+        self.entries
+    }
+    fn value_wire_len(&self) -> usize {
+        IsisTlvExtIsReach::value_wire_len(self)
+    }
+}
+
+/// `entry` with `subs` after its own sub-TLVs, as more entries like it when
+/// one does not `fits` in a TLV: each has the sub-TLVs of `entry` and, in
+/// order, a share of `subs`.
+fn split_entry<E: Clone, S>(
+    entry: E,
+    subs: Vec<S>,
+    subs_of: fn(&mut E) -> &mut Vec<S>,
+    fits: impl Fn(&E) -> bool,
+) -> Vec<E> {
+    let mut out = Vec::new();
+    let mut current = entry.clone();
+    let mut shared = 0;
+    for sub in subs {
+        subs_of(&mut current).push(sub);
+        shared += 1;
+        if shared > 1 && !fits(&current) {
+            let latest = subs_of(&mut current).pop();
+            out.push(std::mem::replace(&mut current, entry.clone()));
+            subs_of(&mut current).extend(latest);
+            shared = 1;
+        }
+    }
+    out.push(current);
+    out
+}
+
+/// Split an IS Reach entry whose SIDs do not fit in one TLV: on a LAN it
+/// has a SID, and one more for each Flexible Algorithm, for every router
+/// there. RFC 9352 §8.2: "multiple TLVs for the same DIS neighbor may be
+/// required in order to advertise all the SRv6 SIDs associated with that
+/// neighbor." Each entry is the link to a router that reads it, so each has
+/// the link's attributes: one without them would be a link that a Flexible
+/// Algorithm excluding the affinity still takes.
+fn split_is_reach_entry(mut entry: IsisTlvExtIsReachEntry) -> Vec<IsisTlvExtIsReachEntry> {
+    use neigh::IsisSubTlv::*;
+    let (sids, link) = std::mem::take(&mut entry.subs)
+        .into_iter()
+        .partition(|sub| {
+            matches!(
+                sub,
+                AdjSid(_) | LanAdjSid(_) | Srv6EndXSid(_) | Srv6LanEndXSid(_)
+            )
+        });
+    entry.subs = link;
+    split_entry(
+        entry,
+        sids,
+        |entry| &mut entry.subs,
+        |entry| {
+            let alone = IsisTlvMtIsReach {
+                mt: MultiTopologyId::from(0),
+                entries: vec![entry.clone()],
+            };
+            2 + alone.value_wire_len() <= TLV_WIRE_MAX
+        },
+    )
+}
+
+/// Split a locator entry whose SIDs do not fit in one TLV. RFC 9352 §7.2:
+/// "In cases where the number of SRv6 End SID sub-TLVs exceeds the capacity
+/// of a single TLV, multiple Locator TLVs for the same locator MAY be
+/// advertised."
+fn split_srv6_locator(mut locator: Srv6Locator) -> Vec<Srv6Locator> {
+    let sids = std::mem::take(&mut locator.subs);
+    split_entry(
+        locator,
+        sids,
+        |locator| &mut locator.subs,
+        |locator| {
+            let alone = IsisTlvSrv6 {
+                locators: vec![locator.clone()],
+                ..Default::default()
+            };
+            2 + alone.value_wire_len() <= TLV_WIRE_MAX
+        },
+    )
+}
+
 /// Split a TLV whose serialized value would overflow the 8-bit
 /// Length field into multiple TLV instances of the same type, each
 /// ≤ 255 value-bytes. Entries are distributed left-to-right;
-/// placement is stable per entry order. Covers TLV 135 (Extended IP
-/// Reachability), 236 (IPv6 Reachability), 222 (MT IS Reachability)
-/// and 237 (MT IPv6 Reachability); the MT variants keep their MT ID
-/// prefix on every output instance. Covers the old-style TLVs 2, 128
-/// and 130 too, whose fixed-size entries make that 23 neighbours or 21
-/// prefixes an instance; TLV 2 keeps its Virtual Flag on each.
+/// placement is stable per entry order. Covers TLV 22 (Extended IS
+/// Reachability), 27 (SRv6 Locator), 135 (Extended IP Reachability), 236
+/// (IPv6 Reachability), 222 (MT IS Reachability) and 237 (MT IPv6
+/// Reachability); the MT variants and TLV 27 keep their MT ID prefix on
+/// every output instance. Covers the old-style TLVs 2, 128 and 130 too,
+/// whose fixed-size entries make that 23 neighbours or 21 prefixes an
+/// instance; TLV 2 keeps its Virtual Flag on each.
 fn split_tlv_entries<T: SplittableTlv>(t: T) -> Vec<IsisTlv> {
     let template = t.fresh();
     let mut out: Vec<IsisTlv> = Vec::new();
@@ -277,10 +391,7 @@ fn split_tlv_entries<T: SplittableTlv>(t: T) -> Vec<IsisTlv> {
 /// Shard any distributable TLV whose on-wire size exceeds the
 /// 257-byte TLV-instance ceiling into multiple instances of the
 /// same TLV type. TLVs already within budget pass through
-/// unchanged. Variants without an entry-list (e.g. `IsisTlv::Srv6`
-/// carrying a single locator) cannot be split below the TLV level
-/// without changing protocol semantics and so pass through; the
-/// caller must keep those locator sub-TLVs small enough on its own.
+/// unchanged, and so do variants without an entry list.
 fn split_distributable_at_255(tlv: IsisTlv) -> Vec<IsisTlv> {
     if tlv.wire_len() <= TLV_WIRE_MAX {
         return vec![tlv];
@@ -288,11 +399,34 @@ fn split_distributable_at_255(tlv: IsisTlv) -> Vec<IsisTlv> {
     match tlv {
         IsisTlv::ExtIpReach(t) => split_tlv_entries(t),
         IsisTlv::Ipv6Reach(t) => split_tlv_entries(t),
-        IsisTlv::MtIsReach(t) => split_tlv_entries(t),
+        IsisTlv::ExtIsReach(mut t) => {
+            t.entries = t
+                .entries
+                .into_iter()
+                .flat_map(split_is_reach_entry)
+                .collect();
+            split_tlv_entries(t)
+        }
+        IsisTlv::MtIsReach(mut t) => {
+            t.entries = t
+                .entries
+                .into_iter()
+                .flat_map(split_is_reach_entry)
+                .collect();
+            split_tlv_entries(t)
+        }
         IsisTlv::MtIpv6Reach(t) => split_tlv_entries(t),
         IsisTlv::IsReach(t) => split_tlv_entries(t),
         IsisTlv::IpIntReach(t) => split_tlv_entries(t),
         IsisTlv::IpExtReach(t) => split_tlv_entries(t),
+        IsisTlv::Srv6(mut t) => {
+            t.locators = t
+                .locators
+                .into_iter()
+                .flat_map(split_srv6_locator)
+                .collect();
+            split_tlv_entries(t)
+        }
         other => vec![other],
     }
 }
@@ -2482,6 +2616,10 @@ where
     }
     out
 }
+
+#[cfg(test)]
+#[path = "tests/tlv_length.rs"]
+mod tlv_length_tests;
 
 #[cfg(test)]
 mod tests {

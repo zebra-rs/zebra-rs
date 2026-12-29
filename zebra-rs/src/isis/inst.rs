@@ -5502,6 +5502,27 @@ mod parallel_link_graph_tests {
             assert_eq!(first_hops, BTreeSet::from([7, 8]), "{name}: ECMP");
         }
     }
+
+    /// A link whose SIDs do not fit in one entry has more than one, and
+    /// the second is no other link: the dear link beside it keeps its own
+    /// interface and metric, wherever its entry is among them.
+    #[tokio::test]
+    async fn a_second_entry_of_a_link_does_not_take_a_parallel_links_interface() {
+        for order in [[7, 7, 8], [7, 8, 7], [8, 7, 7]] {
+            let mut isis = topology(&[(7, 10), (8, 100)], &order);
+            let base = graph(&mut isis.top(), Level::L2);
+            let mt2 = graph_mt2(&mut isis.top(), Level::L2);
+            for (name, g) in [("base", base), ("mt2", mt2)] {
+                let (edges, first_hops) = edges_and_first_hops(g);
+                assert_eq!(
+                    edges,
+                    BTreeSet::from([(10, 7), (100, 8)]),
+                    "{name} {order:?}"
+                );
+                assert_eq!(first_hops, BTreeSet::from([7]), "{name} {order:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
