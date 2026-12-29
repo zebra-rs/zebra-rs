@@ -651,8 +651,9 @@ pub(super) fn tilfa_targets(
         if *d == source {
             continue;
         }
-        // ECMP is skipped.
-        if path.paths.len() > 1 {
+        // ECMP is skipped: over several paths, or over several links of
+        // ours to the first vertex of the one path.
+        if path.paths.len() > 1 || path.first_hop_links.len() > 1 {
             continue;
         }
         // Pseudonode is skipped — no destination prefix to install.
@@ -1039,3 +1040,7 @@ mod rfc9352_endx_in_locator_tests;
 #[cfg(test)]
 #[path = "tests/tilfa_lan_first_hop.rs"]
 mod tilfa_lan_first_hop_tests;
+
+#[cfg(test)]
+#[path = "tests/tilfa_repeated_links.rs"]
+mod tilfa_repeated_links_tests;

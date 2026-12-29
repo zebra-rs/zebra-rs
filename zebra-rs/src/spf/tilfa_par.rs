@@ -515,7 +515,7 @@ mod tests {
     ) -> Vec<TilfaTarget> {
         let mut targets = Vec::new();
         for (d, path) in primary {
-            if *d == source || path.paths.len() > 1 {
+            if *d == source || path.paths.len() > 1 || path.first_hop_links.len() > 1 {
                 continue;
             }
             let Some(first) = path.paths.first() else {

@@ -617,6 +617,10 @@ isis_tilfa:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@isis_tilfa"
 
+isis_tilfa_remote_parallel_links:
+	mkdir -p allure-results
+	$(CUCUMBER) -- --concurrency=1 --tags "@isis_tilfa_remote_parallel_links"
+
 isis_srmpls:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@isis_srmpls"
