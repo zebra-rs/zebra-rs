@@ -310,7 +310,7 @@ fn write_summary_peer_row(
 ) -> std::fmt::Result {
     let mut msg_sent: u64 = 0;
     let mut msg_rcvd: u64 = 0;
-    for counter in peer.counter.iter() {
+    for counter in peer.message_counts().iter() {
         msg_sent += counter.sent;
         msg_rcvd += counter.rcvd;
     }
@@ -2785,7 +2785,7 @@ fn summary_peer_row_json(
 ) -> BgpPeerSummaryJson {
     let mut msg_sent: u64 = 0;
     let mut msg_rcvd: u64 = 0;
-    for counter in peer.counter.iter() {
+    for counter in peer.message_counts().iter() {
         msg_sent += counter.sent;
         msg_rcvd += counter.rcvd;
     }
@@ -4703,17 +4703,17 @@ fn fetch<'a>(peer: &'a Peer, shard: &super::shard::BgpShard) -> Neighbor<'a> {
     };
 
     // Timers.
-    n.count.insert("open", peer.counter[BgpType::Open as usize]);
+    let counter = peer.message_counts();
+    n.count.insert("open", counter[BgpType::Open as usize]);
     n.count
-        .insert("notification", peer.counter[BgpType::Notification as usize]);
+        .insert("notification", counter[BgpType::Notification as usize]);
+    n.count.insert("update", counter[BgpType::Update as usize]);
     n.count
-        .insert("update", peer.counter[BgpType::Update as usize]);
+        .insert("keepalive", counter[BgpType::Keepalive as usize]);
     n.count
-        .insert("keepalive", peer.counter[BgpType::Keepalive as usize]);
+        .insert("routerefresh", counter[BgpType::RouteRefresh as usize]);
     n.count
-        .insert("routerefresh", peer.counter[BgpType::RouteRefresh as usize]);
-    n.count
-        .insert("capability", peer.counter[BgpType::Capability as usize]);
+        .insert("capability", counter[BgpType::Capability as usize]);
     let total = PeerCounter {
         sent: n.count.values().map(|count| count.sent).sum(),
         rcvd: n.count.values().map(|count| count.rcvd).sum(),
