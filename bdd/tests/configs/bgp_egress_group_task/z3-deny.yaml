@@ -1,0 +1,22 @@
+policy:
+- name: DENY-ALL
+  entry:
+  - number: 10
+    action: deny
+router:
+  bgp:
+    global:
+      as: 65003
+      router-id: 10.0.0.3
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.0.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          in: DENY-ALL
+      enabled: true
+      remote-as: 65002

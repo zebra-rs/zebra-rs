@@ -7153,6 +7153,38 @@ fn soft_out_v4_to_group(peer_idx: usize, bgp: &BgpTop, peers: &PeerMap) {
     }
 }
 
+/// A peer asked for its routes (RFC 2918 ROUTE-REFRESH), or the operator
+/// did for it: evaluate them again, and send them whether they changed or
+/// not. The caller ensures the peer is established.
+pub fn route_refresh_peer(peer_idx: usize, bgp: &mut BgpTop, peers: &mut PeerMap) {
+    route_soft_out_peer(peer_idx, bgp, peers);
+    resend_v4_from_task(peer_idx, bgp, peers);
+}
+
+/// The IPv4-unicast half of [`route_refresh_peer`] that an egress task owes:
+/// it does not send again what [`soft_out_v4_to_group`] or
+/// [`soft_out_v4_to_pet`] left unchanged. Nothing without a task: main has
+/// sent it all.
+pub fn resend_v4_from_task(peer_idx: usize, bgp: &BgpTop, peers: &PeerMap) {
+    let v4 = AfiSafi::new(Afi::Ip, Safi::Unicast);
+    let Some(peer) = peers.get_by_idx(peer_idx) else {
+        return;
+    };
+    if !peer.state.is_established() || !peer.is_afi_safi(v4.afi, v4.safi) {
+        return;
+    }
+    let group_task = peer
+        .update_group_id
+        .get(&v4)
+        .and_then(|gid| bgp.update_groups.get(&v4)?.group_by_id(gid))
+        .and_then(|group| group.task.as_ref());
+    if let Some(task) = group_task {
+        task.send(super::group_egress::GroupEgressDeltaV4::Resend { ident: peer_idx });
+    } else if let Some(pet) = peer.pet.as_ref() {
+        let _ = pet.delta_tx.send(super::peer_egress::EgressDeltaV4::Resend);
+    }
+}
+
 /// Per-AF hooks for the generic update-group/memo advertise path
 /// ([`route_advertise_batch`]). Part of the Adj-RIB-Out unification:
 /// v4-unicast/VPNv4 (`V4Batch`) and v6-unicast/VPNv6 (`V6Batch`) share the

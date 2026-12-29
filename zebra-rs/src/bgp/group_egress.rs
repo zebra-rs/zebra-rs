@@ -79,12 +79,14 @@ pub enum GroupEgressDeltaV4 {
         prefix: Ipv4Net,
         rib: BgpRib,
     },
-    /// Send member `ident` the group's Adj-RIB-Out again with its extended
-    /// next-hop, now ready: the routes it was held back while it had none,
-    /// or was sent with an old one. Main asks after the member's next-hop
-    /// changed — on the address event (after an `AddMember` carrying it), or
-    /// when a sharded session-up dump built with the old one completes
-    /// (review finding #29).
+    /// Send member `ident` the group's Adj-RIB-Out again. An `Advertise`
+    /// does not send what the group was sent already, so main asks for it
+    /// when the member asked (ROUTE-REFRESH) or the operator did (`clear …
+    /// soft out`). It asks too after the member's extended next-hop
+    /// changed, for the routes it was held back while it had none, or was
+    /// sent with an old one: on the address event (after an `AddMember`
+    /// carrying it), or when a sharded session-up dump built with the old
+    /// one completes (review finding #29).
     Resend {
         ident: usize,
     },
@@ -417,14 +419,12 @@ impl Engine {
     }
 
     /// Send member `ident` every route of the group's Adj-RIB-Out but its
-    /// own paths (split horizon), with its extended next-hop — when it has
-    /// one: the routes it was held back while it had none, or was sent with
-    /// an old one.
+    /// own paths (split horizon), unless it waits for its extended next-hop.
     fn resend_to(&self, ident: usize) {
         let Some(member) = self.members.get(&ident) else {
             return;
         };
-        let EnheNextHop::Ready(nh) = member.enhe else {
+        let Some(enhe) = member.enhe.for_send() else {
             return;
         };
         let entries: Vec<(Arc<BgpAttr>, Ipv4Nlri)> = self
@@ -446,7 +446,7 @@ impl Engine {
                     })
             })
             .collect();
-        super::update_group::send_ipv4_direct(member, entries, Some(nh));
+        super::update_group::send_ipv4_direct(member, entries, enhe);
     }
 
     /// Record a session-up-sync row in `adj_out` **without** sending — sync
@@ -629,6 +629,30 @@ mod tests {
             prefix: prefix.parse().unwrap(),
             rib: rib(src, "192.0.2.1"),
         });
+    }
+
+    /// A ROUTE-REFRESH is answered: the member that asked is sent again
+    /// what it was sent, not its own path, and the others are sent nothing.
+    #[test]
+    fn resend_sends_one_member_what_it_was_sent() {
+        let mut engine = Engine::default();
+        let mut asks = member(&mut engine, 1);
+        let mut other = member(&mut engine, 2);
+        advertise(&mut engine, "10.10.10.0/24", 99);
+        advertise(&mut engine, "10.10.20.0/24", 1);
+        advertise(&mut engine, "10.10.30.0/24", 2);
+        while asks.try_recv().is_ok() {}
+        while other.try_recv().is_ok() {}
+
+        engine.handle(GroupEgressDeltaV4::Resend { ident: 1 });
+        let mut sent = Vec::new();
+        while let Ok(bytes) = asks.try_recv() {
+            let update = UpdatePacket::parse_packet(&bytes, true, None).unwrap().1;
+            sent.extend(update.ipv4_update.iter().map(|n| n.prefix.to_string()));
+        }
+        sent.sort();
+        assert_eq!(sent, ["10.10.10.0/24", "10.10.30.0/24"]);
+        assert!(other.try_recv().is_err());
     }
 
     /// An outbound policy that denies what is `invalid` and permits the

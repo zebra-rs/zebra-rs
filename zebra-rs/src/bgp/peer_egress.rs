@@ -116,11 +116,13 @@ pub enum EgressDeltaV4 {
     /// re-fanning the Loc-RIB on soft-out, so the re-evaluation uses the new
     /// policy. `Box`ed to keep the enum small.
     Refresh { ctx: Box<SyncCtx>, add_path: bool },
-    /// Send the Adj-RIB-Out again with the extended next-hop, now ready: the
-    /// routes held back while there was none, or sent with an old one. Main
-    /// asks after the next-hop changed — on the address event (after a
-    /// `Refresh` carrying it), or when a sharded session-up dump built with
-    /// the old one completes (review finding #29).
+    /// Send the Adj-RIB-Out again. An `Advertise` does not send what the
+    /// peer was sent already, so main asks for it when the peer asked
+    /// (ROUTE-REFRESH) or the operator did (`clear … soft out`). It asks
+    /// too after the extended next-hop changed, for the routes held back
+    /// while there was none, or sent with an old one: on the address event
+    /// (after a `Refresh` carrying it), or when a sharded session-up dump
+    /// built with the old one completes (review finding #29).
     Resend,
     /// A `show … advertised-routes` request at gate-on: reply with the PET's
     /// v4 Adj-RIB-Out (one `(prefix, paths)` per prefix) on the oneshot,
@@ -296,10 +298,10 @@ impl Engine {
         }
     }
 
-    /// Send every route of the Adj-RIB-Out with the extended next-hop, when
-    /// there is one.
+    /// Send every route of the Adj-RIB-Out, unless it waits for the extended
+    /// next-hop.
     fn resend(&self) {
-        let super::route::EnheNextHop::Ready(nh) = self.ctx.enhe else {
+        let Some(enhe) = self.ctx.enhe.for_send() else {
             return;
         };
         let entries: Vec<(Arc<bgp_packet::BgpAttr>, Ipv4Nlri)> = self
@@ -319,7 +321,7 @@ impl Engine {
                 })
             })
             .collect();
-        super::update_group::send_ipv4_direct(&self.ctx, entries, Some(nh));
+        super::update_group::send_ipv4_direct(&self.ctx, entries, enhe);
     }
 
     /// Record a DumpV4 ③ row in `adj_out` **without rebuilding** — `rib.attr`
@@ -443,6 +445,43 @@ mod tests {
             rx.try_recv().is_err(),
             "a re-advertise of the same attr is deduped (no resend)"
         );
+    }
+
+    /// A ROUTE-REFRESH is answered: the peer is sent again what it was sent,
+    /// and not what was withdrawn or what waits for a next-hop.
+    #[test]
+    fn engine_resend_sends_the_adj_rib_out_again() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut ctx = SyncCtx::for_test();
+        ctx.packet_tx = Some(tx);
+        let mut engine = Engine {
+            ctx,
+            add_path: false,
+            adj_out: AdjRibTable::new(),
+            attr_store: BgpAttrStore::new(),
+            bmp: SentReport::default(),
+        };
+        let [kept, gone]: [Ipv4Net; 2] =
+            ["10.10.10.0/24", "10.10.20.0/24"].map(|p| p.parse().unwrap());
+        engine.advertise(kept, rib(5, "192.0.2.1"));
+        engine.advertise(gone, rib(5, "192.0.2.1"));
+        engine.handle(EgressDeltaV4::Withdraw {
+            prefix: gone,
+            id: 0,
+        });
+        while rx.try_recv().is_ok() {}
+
+        engine.handle(EgressDeltaV4::Resend);
+        let bytes = rx.try_recv().expect("the route is sent again");
+        let update = UpdatePacket::parse_packet(&bytes, true, None).unwrap().1;
+        let sent: Vec<Ipv4Net> = update.ipv4_update.iter().map(|n| n.prefix).collect();
+        assert_eq!(sent, [kept]);
+        assert!(update.bgp_attr.unwrap().nexthop.is_some());
+        assert!(rx.try_recv().is_err(), "and nothing else");
+
+        engine.ctx.enhe = super::super::route::EnheNextHop::Missing;
+        engine.handle(EgressDeltaV4::Resend);
+        assert!(rx.try_recv().is_err(), "held back without a next-hop");
     }
 
     /// An outbound policy that denies what is `invalid` and permits the

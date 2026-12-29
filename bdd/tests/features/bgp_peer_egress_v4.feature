@@ -114,6 +114,18 @@ Feature: BGP IPv4-unicast read paths at N>1 (show / session-up sync read the emp
     Then show command "show bgp neighbor 10.0.0.1 received-routes" in namespace "z2" should contain "10.10.10.0/24"
     And show command "show bgp neighbor 10.0.0.1 received-routes" in namespace "z2" should contain "10.10.11.0/24"
 
+  Scenario: a neighbor that asks for its routes again gets them (ROUTE-REFRESH)
+    Given the test topology exists
+    # z3 denies every route inbound, and then takes the policy off. It did
+    # not keep what it denied, so it asks z2 for the routes. They did not
+    # change on z2, and the egress task does not send what it sent already:
+    # it has to be told to.
+    When I apply config "z3-deny.yaml" to namespace "z3"
+    Then show command "show bgp ipv4" in namespace "z3" should eventually not contain "10.10.10.0/24"
+    When I apply config "z3.yaml" to namespace "z3"
+    Then show command "show bgp ipv4" in namespace "z3" should eventually contain "10.10.10.0/24"
+    And show command "show bgp ipv4" in namespace "z3" should eventually contain "10.10.11.0/24"
+
   Scenario: z2's `show bgp ipv4 summary` per-neighbor counts come from the off-main owners
     Given the test topology exists
     # The FOURTH N>1 read path: the summary's PfxRcd/Snt column. At N>1 +
