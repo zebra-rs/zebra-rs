@@ -760,11 +760,12 @@ impl BgpShard {
 
     /// Originate / withdraw one locally-configured `network` prefix in this
     /// shard — the pool half of `Bgp::route_add` / `route_del` at N>1. Builds
-    /// the canonical originated row (typ `Originated`, weight 32768, empty
-    /// attr, always reachable) and runs best-path off the Loc-RIB ONLY — no
-    /// Adj-RIB-In, since the route is not received from a peer — replying with
-    /// the best-path delta for the reduce to FIB-install, advertise, and mirror
-    /// into main's shard. The store tail mirrors `handle_update_v4`.
+    /// the canonical originated row (typ `Originated`, weight 32768,
+    /// `BgpAttr::new()`, always reachable) and runs best-path off the Loc-RIB
+    /// ONLY — no Adj-RIB-In, since the route is not received from a peer —
+    /// replying with the best-path delta for the reduce to FIB-install,
+    /// advertise, and mirror into main's shard. The store tail mirrors
+    /// `handle_update_v4`.
     fn handle_originate_v4(
         &mut self,
         prefix: Ipv4Net,
@@ -787,13 +788,10 @@ impl BgpShard {
         }
         // Identical row to the synchronous `route_add` /
         // `route_redist_inject`, interned for dedup.
-        // `network`'s: the attribute of an originated route, no MED.
         let attr = match attr {
             Some(attr) => attr,
-            None => bgp_packet::BgpAttr {
-                med: None,
-                ..bgp_packet::BgpAttr::new()
-            },
+            // Not `BgpAttr::default()`, which has no ORIGIN, AS_PATH or MED.
+            None => bgp_packet::BgpAttr::new(),
         };
         let mut rib = BgpRib::new(
             orig,
@@ -2352,8 +2350,9 @@ mod tests {
         assert_eq!(out.len(), 1, "one delta, got {out:?}");
     }
 
-    /// `network` is originated with no MED; a redistributed route with
-    /// the attribute and the weight its `redistribute` row gave it.
+    /// `network` is originated with the attribute it has without shards,
+    /// so with a MED of 0; a redistributed route with the attribute and
+    /// the weight its `redistribute` row gave it.
     #[test]
     fn originate_takes_the_attribute_and_weight_it_is_given() {
         let mut shard = BgpShard::default();
@@ -2366,7 +2365,8 @@ mod tests {
             withdraw: false,
         });
         let row = shard.v4.candidates(net)[0].clone();
-        assert_eq!(row.attr.med, None);
+        assert_eq!(*row.attr, bgp_packet::BgpAttr::new());
+        assert_eq!(row.attr.med.as_ref().map(|m| m.med), Some(0));
         assert_eq!(row.weight, 32768);
 
         let redist: ipnet::Ipv4Net = "10.1.0.0/24".parse().unwrap();

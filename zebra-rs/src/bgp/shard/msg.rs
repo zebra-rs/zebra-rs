@@ -86,9 +86,9 @@ pub enum ShardMsg {
     /// Originate (or, with `withdraw`, retract) a locally-originated
     /// IPv4-unicast prefix at N>1: a `network` statement, or a route
     /// redistributed from `remote_id`'s source. The shard builds the
-    /// canonical originated row (typ `Originated`, weight 32768, attr empty
-    /// but for `med`) and runs best-path WITHOUT touching Adj-RIB-In — an
-    /// originated route is not "received" — replying with
+    /// canonical originated row (typ `Originated`, with `attr` and `weight`)
+    /// and runs best-path WITHOUT touching Adj-RIB-In — an originated
+    /// route is not "received" — replying with
     /// [`ShardOut::BestPathV4`] so the reduce installs the FIB, advertises
     /// it, and mirrors it into main's shard, exactly like a peer route.
     /// (`route_add` and `route_redist_inject` wrote straight to main's shard,
@@ -100,7 +100,7 @@ pub enum ShardMsg {
         /// so the origins of one prefix coexist.
         remote_id: u32,
         /// The attribute the route is originated with: `None` for
-        /// `network`'s empty one; a redistributed route's, after its
+        /// `network`'s, `BgpAttr::new()`; a redistributed route's, after its
         /// `redistribute … policy`, with the metric as MED.
         attr: Option<bgp_packet::BgpAttr>,
         /// Its weight: 32768, unless a `redistribute … policy` set one.

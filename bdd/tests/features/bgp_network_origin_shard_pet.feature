@@ -59,6 +59,8 @@ Feature: BGP IPv4 network origination is advertised under shards + peer-task
     # fails under shards + peer-task.
     Then show command "show bgp ipv4" in namespace "z2" should eventually contain "5.5.5.0/24"
     And show command "show bgp ipv4" in namespace "z2" should contain "0.0.0.0/0"
+    # With the MED it has without shards.
+    And show command "show bgp ipv4 5.5.5.0/24" in namespace "z2" should contain "metric 0"
 
   Scenario: dropping a network statement withdraws it from the neighbor (route_del at N>1)
     Given the test topology exists
