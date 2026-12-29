@@ -71,6 +71,8 @@ Feature: BGP IPv6 unnumbered neighbor discovered via Router Advertisements
     And I wait 5 seconds
     And BGP route in "z2" has "10.0.0.1/32"
     And BGP route in "z1" has "10.0.0.2/32"
+    # The next hop shown is the neighbor's link-local, the one it sent.
+    And show command "show bgp" in namespace "z1" should eventually contain "10.0.0.2/32        fe80::"
 
   Scenario: BFD comes up over the unnumbered link and transmits both ways
     Given the test topology exists

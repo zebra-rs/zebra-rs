@@ -318,11 +318,8 @@ impl UpdatePacket {
     /// pagination almost always produces values that need 2-octet
     /// lengths.
     ///
-    /// `bgp_attr`, if set, is emitted verbatim (including any v4
-    /// NEXT_HOP attribute). RFC 8950 §4 says the receiver MUST ignore
-    /// NEXT_HOP when MP_REACH carries an IPv6 next-hop, so passing
-    /// the attribute through is harmless and matches what FRR /
-    /// IOS-XR emit.
+    /// `bgp_attr`, if set, is emitted without its IPv4 NEXT_HOP, which
+    /// has no place beside the MP_REACH next-hop (RFC 4760 §3).
     pub fn pop_ipv4_mp_reach(&mut self, next_hop: Ipv4MpReachNextHop) -> Option<BytesMut> {
         if self.ipv4_update.is_empty() {
             return None;

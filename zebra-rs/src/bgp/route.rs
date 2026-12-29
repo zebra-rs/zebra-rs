@@ -18678,10 +18678,10 @@ pub fn route_update_ipv4(
     // unconditionally: the inbound NEXT_HOP for such a route is
     // 0.0.0.0 (RFC 8950 §4) — preserving it for iBGP-iBGP, the way
     // RFC 4271 normally prescribes, would forward a black-hole. The
-    // rewrite is harmless for ENHE-aware peers (they ignore the v4
-    // NEXT_HOP attribute and read the LL from MP_REACH per RFC 8950
-    // §4) and necessary for non-ENHE peers (they're the ones who
-    // can't decode an MP_REACH with a v6 next-hop in the first place).
+    // rewrite is not seen by ENHE-aware peers (`pop_ipv4_mp_reach`
+    // sends our IPv6 next-hop and no NEXT_HOP attribute) and necessary
+    // for non-ENHE peers (they're the ones who can't decode an
+    // MP_REACH with a v6 next-hop in the first place).
     // VPN rows (`rib.nexthop.is_some()`) additionally honor a per-neighbor
     // `afi-safi vpnv4 next-hop-self` — an Inter-AS Option B ASBR sets it on
     // the iBGP session to its PE so a re-advertised eBGP-VPNv4 route carries

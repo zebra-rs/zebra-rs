@@ -4282,9 +4282,12 @@ impl Bgp {
         let Some(addr) = args.addr() else {
             return "% No neighbor address specified".to_string();
         };
-        let delta_tx = match self.peers.get(&addr) {
+        let (delta_tx, enhe) = match self.peers.get(&addr) {
             None => return format!("% No such neighbor: {}", addr),
-            Some(peer) => peer.pet.as_ref().map(|pet| pet.delta_tx.clone()),
+            Some(peer) => (
+                peer.pet.as_ref().map(|pet| pet.delta_tx.clone()),
+                peer.enhe_next_hop,
+            ),
         };
         let table: std::collections::BTreeMap<ipnet::Ipv4Net, Vec<super::route::BgpRib>> =
             match delta_tx {
@@ -4296,8 +4299,10 @@ impl Bgp {
                 }
                 None => std::collections::BTreeMap::new(),
             };
-        super::show::show_adj_rib_routes(&table, self.router_id, json, false)
-            .unwrap_or_else(|e| format!("Error formatting output: {}", e))
+        super::show::show_adj_rib_routes(&table, self.router_id, json, false, |rib| {
+            super::show::show_nexthop_sent_v4(rib, enhe)
+        })
+        .unwrap_or_else(|e| format!("Error formatting output: {}", e))
     }
 
     /// Group-task — `show … advertised-routes` at gate-on: the peer's v4
@@ -4314,9 +4319,13 @@ impl Bgp {
             return "% No neighbor address specified".to_string();
         };
         let v4 = bgp_packet::AfiSafi::new(bgp_packet::Afi::Ip, bgp_packet::Safi::Unicast);
-        let (peer_ident, gid) = match self.peers.get(&addr) {
+        let (peer_ident, gid, enhe) = match self.peers.get(&addr) {
             None => return format!("% No such neighbor: {}", addr),
-            Some(peer) => (peer.ident, peer.update_group_id.get(&v4).cloned()),
+            Some(peer) => (
+                peer.ident,
+                peer.update_group_id.get(&v4).cloned(),
+                peer.enhe_next_hop,
+            ),
         };
         // Request the group adj-out; drop the task borrow before awaiting.
         let rx = gid
@@ -4341,8 +4350,10 @@ impl Bgp {
                 .collect(),
             None => std::collections::BTreeMap::new(),
         };
-        super::show::show_adj_rib_routes(&table, self.router_id, json, false)
-            .unwrap_or_else(|e| format!("Error formatting output: {}", e))
+        super::show::show_adj_rib_routes(&table, self.router_id, json, false, |rib| {
+            super::show::show_nexthop_sent_v4(rib, enhe)
+        })
+        .unwrap_or_else(|e| format!("Error formatting output: {}", e))
     }
 
     /// A2 ⑤ — `show … received-routes` at N>1: gather the peer's
@@ -4366,6 +4377,7 @@ impl Bgp {
             self.router_id,
             json,
             super::show::BgpShowView::rpki_shown(self),
+            super::show::show_nexthop_learned,
         )
         .unwrap_or_else(|e| format!("Error formatting output: {}", e))
     }
@@ -10690,6 +10702,10 @@ mod fs_srp_egress_review_tests;
 #[cfg(test)]
 #[path = "tests/enhe_link_local_review.rs"]
 mod enhe_link_local_review_tests;
+
+#[cfg(test)]
+#[path = "tests/show_nexthop.rs"]
+mod show_nexthop_tests;
 
 #[cfg(test)]
 #[path = "tests/fib_pending_dump_review.rs"]

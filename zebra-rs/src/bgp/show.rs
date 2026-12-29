@@ -16,7 +16,7 @@ use super::peer::{
     RemovePrivateAs, State,
 };
 use super::peer_map::PeerMap;
-use super::route::LocalRib;
+use super::route::{EnheNextHop, LocalRib};
 use super::vrf::inst::BgpVrf;
 use crate::bgp::{AdjRibEvpnTable, AdjRibTable, BgpRib, BgpRibType, RibDirection};
 use crate::config::{Args, Builder};
@@ -508,6 +508,29 @@ fn show_nexthop(attr: &BgpAttr) -> String {
     }
 }
 
+/// The next hop of a unicast route a neighbor sent, in the Loc-RIB or in an
+/// Adj-RIB-In. An IPv4 route with an IPv6 next hop (RFC 8950) has none in
+/// its attributes, or one that is ignored: it goes to `enhe_egress`.
+pub(super) fn show_nexthop_learned(rib: &BgpRib) -> String {
+    match (rib.enhe_egress, &rib.attr.nexthop) {
+        (_, Some(BgpNexthop::Ipv6(_))) | (None, _) => show_nexthop(&rib.attr),
+        (Some((nexthop, _)), _) => nexthop.to_string(),
+    }
+}
+
+/// The next hop of the IPv4 unicast route `rib` in the Adj-RIB-Out of a
+/// neighbor that is sent IPv4 routes with `enhe`. The row's `enhe_egress` is
+/// not it: that one is of the neighbor the route is from.
+pub(super) fn show_nexthop_sent_v4(rib: &BgpRib, enhe: EnheNextHop) -> String {
+    match enhe {
+        EnheNextHop::Ready(Ipv4MpReachNextHop::LinkLocal(nexthop))
+        | EnheNextHop::Ready(Ipv4MpReachNextHop::Dual {
+            global: nexthop, ..
+        }) => nexthop.to_string(),
+        EnheNextHop::Off | EnheNextHop::Missing => show_nexthop(&rib.attr),
+    }
+}
+
 fn show_nexthop_vpn(nexthop: &Option<super::route::VpnNexthop>) -> String {
     use super::route::VpnNexthop;
     match nexthop {
@@ -776,7 +799,7 @@ fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool) -> BgpRouteJson {
         } else {
             "eBGP".to_string()
         },
-        next_hop: show_nexthop(&rib.attr),
+        next_hop: show_nexthop_learned(rib),
         metric: show_med2(&rib.attr),
         local_pref: show_local_pref2(&rib.attr),
         weight: rib.weight,
@@ -1114,7 +1137,7 @@ fn write_bgp_route_line(
     } else {
         " "
     };
-    let nexthop = show_nexthop(&rib.attr);
+    let nexthop = show_nexthop_learned(rib);
     let med = show_med(&rib.attr);
     let local_pref = show_local_pref(&rib.attr);
     let weight = rib.weight;
@@ -1158,7 +1181,7 @@ where
                     } else {
                         "eBGP".to_string()
                     },
-                    next_hop: show_nexthop(&rib.attr),
+                    next_hop: show_nexthop_learned(rib),
                     metric: show_med2(&rib.attr),
                     local_pref: show_local_pref2(&rib.attr),
                     weight: rib.weight,
@@ -2057,7 +2080,7 @@ fn write_bgp_entry_detail<V: BgpShowView>(
         writeln!(
             out,
             "  {} ({}), ({}{}) from {}",
-            show_nexthop(&rib.attr),
+            show_nexthop_learned(rib),
             rib.router_id,
             internal_marker,
             best_marker,
@@ -2537,11 +2560,14 @@ fn show_bgp_aspa_ipv6<V: BgpShowView>(
 // Common helper function for displaying Adj-RIB routes. `rpki`: show
 // each route's RPKI validation state — for an Adj-RIB-In, while `rpki`
 // is in use. An advertised route has none to show.
+// `nexthop`: the next hop of a route, `show_nexthop_learned` for an
+// Adj-RIB-In.
 pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
     routes: &std::collections::BTreeMap<P, Vec<crate::bgp::route::BgpRib>>,
     router_id: Ipv4Addr,
     json: bool,
     rpki: bool,
+    nexthop: impl Fn(&BgpRib) -> String,
 ) -> std::result::Result<String, std::fmt::Error> {
     if json {
         let mut route_list: Vec<BgpRouteJson> = Vec::new();
@@ -2562,7 +2588,7 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
                     } else {
                         "eBGP".to_string()
                     },
-                    next_hop: show_nexthop(&rib.attr),
+                    next_hop: nexthop(rib),
                     metric: show_med2(&rib.attr),
                     local_pref: show_local_pref2(&rib.attr),
                     weight: rib.weight,
@@ -2632,7 +2658,7 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
             } else {
                 " "
             };
-            let nexthop = show_nexthop(&rib.attr);
+            let nexthop = nexthop(rib);
             let med = show_med(&rib.attr);
             let local_pref = show_local_pref(&rib.attr);
             let weight = rib.weight;
@@ -2678,7 +2704,9 @@ fn show_bgp_advertised(
     };
 
     // Display Adj-RIB-Out routes (routes to be advertised after policy application)
-    show_adj_rib_routes(&peer.adj_out.v4.0, bgp.router_id, json, false)
+    show_adj_rib_routes(&peer.adj_out.v4.0, bgp.router_id, json, false, |rib| {
+        show_nexthop_sent_v4(rib, peer.enhe_next_hop)
+    })
 }
 
 fn show_bgp_received(
@@ -2704,7 +2732,13 @@ fn show_bgp_received(
         .adj_in(peer.ident)
         .map(|a| &a.v4.0)
         .unwrap_or(&empty);
-    show_adj_rib_routes(table, bgp.router_id, json, bgp.rpki_shown())
+    show_adj_rib_routes(
+        table,
+        bgp.router_id,
+        json,
+        bgp.rpki_shown(),
+        show_nexthop_learned,
+    )
 }
 
 /// `show bgp neighbor <X> advertised-routes ipv6` — the v6-unicast twin
@@ -2727,7 +2761,9 @@ fn show_bgp_advertised_ipv6(
         None => return Ok(format!("% No such neighbor: {}", addr)),
     };
 
-    show_adj_rib_routes(&peer.adj_out.v6.0, bgp.router_id, json, false)
+    show_adj_rib_routes(&peer.adj_out.v6.0, bgp.router_id, json, false, |rib| {
+        show_nexthop(&rib.attr)
+    })
 }
 
 /// `show bgp neighbor <X> received-routes ipv6` — the v6-unicast twin of
@@ -2755,7 +2791,13 @@ fn show_bgp_received_ipv6(
         .adj_in(peer.ident)
         .map(|a| &a.v6.0)
         .unwrap_or(&empty);
-    show_adj_rib_routes(table, bgp.router_id, json, bgp.rpki_shown())
+    show_adj_rib_routes(
+        table,
+        bgp.router_id,
+        json,
+        bgp.rpki_shown(),
+        show_nexthop_learned,
+    )
 }
 
 /// The "BGP router identifier" field of the summary headers.
@@ -8365,8 +8407,10 @@ mod rpki_show_tests {
         })
         .collect();
         let router_id = Ipv4Addr::new(10, 0, 0, 1);
-        let plain = show_adj_rib_routes(&routes, router_id, false, false).unwrap();
-        let coded = show_adj_rib_routes(&routes, router_id, false, true).unwrap();
+        let plain =
+            show_adj_rib_routes(&routes, router_id, false, false, show_nexthop_learned).unwrap();
+        let coded =
+            show_adj_rib_routes(&routes, router_id, false, true, show_nexthop_learned).unwrap();
         assert!(!plain.contains("RPKI"), "{plain}");
         assert_eq!(
             title(&plain),
@@ -8385,11 +8429,13 @@ mod rpki_show_tests {
         // Nothing else of the listing differs.
         assert_eq!(rows(&coded)[2..], rows(&plain)[2..]);
 
-        let json = show_adj_rib_routes(&routes, router_id, true, true).unwrap();
+        let json =
+            show_adj_rib_routes(&routes, router_id, true, true, show_nexthop_learned).unwrap();
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(json[0]["rpki_validation_state"], "valid");
         assert_eq!(json[1]["rpki_validation_state"], "invalid");
-        let json = show_adj_rib_routes(&routes, router_id, true, false).unwrap();
+        let json =
+            show_adj_rib_routes(&routes, router_id, true, false, show_nexthop_learned).unwrap();
         assert!(!json.contains("rpki"), "{json}");
     }
 }
