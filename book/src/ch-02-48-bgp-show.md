@@ -362,14 +362,17 @@ JSON: a single neighbor object, or an array of them.
 
 ### Per-neighbor Adj-RIB views
 
-- `show bgp neighbor <addr> advertised-routes [ipv6|vpnv4|evpn]` — the
+`<name>` is the neighbor's address, or the interface of an IPv6
+unnumbered neighbor (`show bgp neighbor i1 received-routes`).
+
+- `show bgp neighbor <name> advertised-routes [ipv6|vpnv4|evpn]` — the
   Adj-RIB-Out (what this peer is being sent, after outbound policy).
-- `show bgp neighbor <addr> received-routes [ipv6|vpnv4|evpn]` — the
+- `show bgp neighbor <name> received-routes [ipv6|vpnv4|evpn]` — the
   Adj-RIB-In (what this peer sent, before inbound policy). With `rpki`
   configured the IPv4 and IPv6 unicast views have the validation state
   in front, as `show bgp` has: this is where the state of a route that
   inbound policy dropped can be read.
-- `show bgp neighbor <addr> rtcv4` — the IPv4/IPv6 Route Target
+- `show bgp neighbor <name> rtcv4` — the IPv4/IPv6 Route Target
   Constraints (RFC 4684) exchanged with the peer. See
   [Route Target Constraint](ch-02-07-bgp-rtc.md).
 

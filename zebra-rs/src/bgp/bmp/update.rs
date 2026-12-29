@@ -316,15 +316,20 @@ pub fn route(route: &BmpRoute) -> Option<BgpPdu> {
             // RFC 8950: the prefix and its IPv6 next hop travel in
             // MP_REACH_NLRI, as they did when the route was learned —
             // or as they do when it is sent, which may be with the
-            // link-local address too. The NEXT_HOP beside it, if the row
-            // has one, is what the neighbor sent, or what the router
-            // sends beside it, and a receiver ignores it.
+            // link-local address too. A NEXT_HOP beside it is reported
+            // if the neighbor sent one. The router sends none, though
+            // the row of its Adj-RIB-Out has an address there.
             Some(IpAddr::V6(nexthop)) => {
                 let nexthop = match route.link_local {
                     Some(link_local) => Nexthop::V6Both(nexthop, link_local),
                     None => Nexthop::V6(nexthop),
                 };
-                reach(family, attr, nexthop, &nlri)
+                let attr = if route.out {
+                    beside_mp_reach(attr)
+                } else {
+                    Cow::Borrowed(&**attr)
+                };
+                reach(family, &attr, nexthop, &nlri)
             }
             _ => {
                 // NEXT_HOP is mandatory beside an IPv4 prefix. A route
@@ -666,6 +671,21 @@ pub(super) mod tests {
         };
         assert_eq!(nhop, "fe80::1".parse::<IpAddr>().unwrap());
         assert_eq!(updates[0].prefix.to_string(), "10.3.0.0/16");
+    }
+
+    /// The router sends no NEXT_HOP beside the IPv6 next hop, though the
+    /// row of its Adj-RIB-Out has one. A neighbor may, and it is reported.
+    #[test]
+    fn a_next_hop_beside_an_ipv6_one_is_reported_if_the_neighbor_sent_it() {
+        let nexthop = BgpNexthop::Ipv4("192.0.2.1".parse().unwrap());
+        let attr = attr("65001", Some(nexthop));
+        let mut route = bmp_route("10.3.0.0/16", Some(attr), Some("fe80::1"));
+        for (out, expected) in [(false, vec![1, 2, 3, 14]), (true, vec![1, 2, 14])] {
+            route.out = out;
+            let pdu = super::route(&route).unwrap();
+            let types: Vec<u8> = attributes(&pdu).into_iter().map(|(typ, _)| typ).collect();
+            assert_eq!(types, expected, "out: {out}");
+        }
     }
 
     #[test]

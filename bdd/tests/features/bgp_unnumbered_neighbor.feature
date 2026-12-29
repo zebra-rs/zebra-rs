@@ -71,6 +71,8 @@ Feature: BGP IPv6 unnumbered neighbor discovered via Router Advertisements
     And I wait 5 seconds
     And BGP route in "z2" has "10.0.0.1/32"
     And BGP route in "z1" has "10.0.0.2/32"
+    # The next hop shown is the neighbor's link-local, the one it sent.
+    And show command "show bgp" in namespace "z1" should eventually contain "10.0.0.2/32        fe80::"
 
   Scenario: BFD comes up over the unnumbered link and transmits both ways
     Given the test topology exists
@@ -112,6 +114,9 @@ Feature: BGP IPv6 unnumbered neighbor discovered via Router Advertisements
     Then show command "show bgp summary" in namespace "z1" should contain "i1 "
     And show command "show bgp ipv4 summary" in namespace "z1" should contain "i1 "
     And show command "show bgp neighbor i1" in namespace "z1" should contain "BGP neighbor on i1: fe80::"
+    # So do the views of its routes, each with the next hop on the wire.
+    And show command "show bgp neighbor i1 received-routes" in namespace "z1" should contain "10.0.0.2/32        fe80::"
+    And show command "show bgp neighbor i1 advertised-routes" in namespace "z1" should contain "10.0.0.1/32        fe80::"
 
   Scenario: BFD going Down tears the unnumbered session down and withdraws its routes
     Given the test topology exists

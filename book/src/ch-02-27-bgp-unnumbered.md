@@ -137,8 +137,9 @@ BGP neighbor on i1: fe80::8080:9fff:fef9:3fa, remote AS 65001, local AS 65001, i
 ```
 
 Both families negotiated, and both tables carry the neighbor's
-prefixes — `show bgp` holds `10.0.1.2/32` (learned via ENHE with a
-link-local next hop) and `show bgp ipv6` holds `2001:db8:1::2/128`.
+prefixes — `show bgp` holds `10.0.1.2/32` (learned via ENHE, with the
+neighbor's link-local as its next hop) and `show bgp ipv6` holds
+`2001:db8:1::2/128`.
 The unnumbered peer appears as `i1` in `show bgp summary`, and as a
 member in `show bgp neighbor-group dynamic`.
 
