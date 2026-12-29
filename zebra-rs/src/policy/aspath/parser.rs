@@ -112,6 +112,22 @@ mod tests {
     }
 
     #[test]
+    fn four_octet_as_matches_in_asplain() {
+        // FRR matches against asplain, so a pattern copied from an FRR
+        // config for a 4-octet AS must match here too.
+        let m = AsPathMatcher::from_str("^4210000411$").unwrap();
+        assert!(match_as_path_set(&m, &attr_with_path("4210000411")));
+        let m = AsPathMatcher::from_str("_4200087001_").unwrap();
+        assert!(match_as_path_set(
+            &m,
+            &attr_with_path("65001 4200087001 65003")
+        ));
+        // The asdot spelling is not what FRR, or we, match against.
+        let m = AsPathMatcher::from_str("^64239\\.33307$").unwrap();
+        assert!(!match_as_path_set(&m, &attr_with_path("4210000411")));
+    }
+
+    #[test]
     fn passes_through() {
         let m = AsPathMatcher::from_str("\\b777\\b").unwrap();
         assert!(match_as_path_set(&m, &attr_with_path("65001 777 65003")));
