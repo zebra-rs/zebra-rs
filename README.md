@@ -5,14 +5,16 @@ zebra-rs is a BGP, OSPF, and IS‑IS routing stack with SRv6, SR-MPLS, L3VPN, an
 ## Quick Install
 
 Prebuilt `.deb` packages are currently provided only for the following Ubuntu
-releases. Other distributions or releases are not packaged yet and should be
+and Debian releases. Other distributions or releases are not packaged yet and
+should be
 [built from source](https://zebra.rs/docs.html).
 
-| Ubuntu release | Code name | Architectures |
+| Release | Code name | Architectures |
 |---|---|---|
-| 22.04 | jammy | x86_64, ARM64 |
-| 24.04 | noble | x86_64, ARM64 |
-| 26.04 | resolute | x86_64, ARM64 |
+| Ubuntu 22.04 | jammy | x86_64, ARM64 |
+| Ubuntu 24.04 | noble | x86_64, ARM64 |
+| Ubuntu 26.04 | resolute | x86_64, ARM64 |
+| Debian 13 | trixie | x86_64, ARM64 |
 
 The fastest way to get zebra-rs is the install script, which detects your
 distribution and CPU architecture, fetches the matching prebuilt `.deb`

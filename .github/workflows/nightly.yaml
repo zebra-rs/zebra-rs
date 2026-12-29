@@ -15,7 +15,7 @@ jobs:
       nightly: true
 
   # =====================================================================
-  # Single 'nightly' release: all six .debs for direct download
+  # Single 'nightly' release: all eight .debs for direct download
   # =====================================================================
   release:
     name: Publish Nightly Release
@@ -44,10 +44,10 @@ jobs:
           git tag -f nightly
           git push -f origin nightly
 
-      # The nightly release accumulates one dated set of six .debs per run: the
+      # The nightly release accumulates one dated set of eight .debs per run: the
       # build date is baked into each filename (zebra-rs_26.6.2~nightlyYYYYMMDD-...),
       # so old names are never overwritten by the publish step below and pile up
-      # 6-per-day. Delete every existing asset first so only the freshly-built six
+      # 8-per-day. Delete every existing asset first so only the freshly-built eight
       # remain. Tolerate the first run, when no nightly release exists yet.
       - name: Remove stale .deb assets from nightly release
         env:
@@ -73,13 +73,14 @@ jobs:
 
           ## Downloads
 
-          Choose the file matching your Ubuntu version and architecture:
+          Choose the file matching your distribution release and architecture:
 
-          | Ubuntu             | x86_64                   | ARM64                    |
-          |--------------------|--------------------------|--------------------------|
-          | 22.04 (jammy)      | `*-jammy_amd64.deb`      | `*-jammy_arm64.deb`      |
-          | 24.04 (noble)      | `*-noble_amd64.deb`      | `*-noble_arm64.deb`      |
-          | 26.04 (resolute)   | `*-resolute_amd64.deb`   | `*-resolute_arm64.deb`   |
+          | Release                   | x86_64                   | ARM64                    |
+          |---------------------------|--------------------------|--------------------------|
+          | Ubuntu 22.04 (jammy)      | `*-jammy_amd64.deb`      | `*-jammy_arm64.deb`      |
+          | Ubuntu 24.04 (noble)      | `*-noble_amd64.deb`      | `*-noble_arm64.deb`      |
+          | Ubuntu 26.04 (resolute)   | `*-resolute_amd64.deb`   | `*-resolute_arm64.deb`   |
+          | Debian 13 (trixie)        | `*-trixie_amd64.deb`     | `*-trixie_arm64.deb`     |
 
           Or install via apt (nightly channel): https://zebra.rs/apt/
           EOF
