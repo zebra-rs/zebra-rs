@@ -101,8 +101,8 @@ wall-clock is ~63 SPF-times vs ~3 000 today — roughly **45×**.
 
 A *target* is what the per-destination loop in
 `isis/tilfa.rs:468 tilfa_repair_path` derives today (skip source, skip
-SPF-level ECMP, skip pseudonodes, advance `x` past a leading LAN
-pseudonode):
+ECMP over several first hops, skip pseudonodes, advance `x` past a
+leading LAN pseudonode):
 
 ```rust
 pub struct TilfaTarget { pub d: usize, pub x: usize }

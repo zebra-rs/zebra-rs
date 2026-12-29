@@ -25,7 +25,7 @@ fn protected(entries: usize, links: usize) -> Vec<u8> {
     let source = source.expect("this router's vertex");
     let tree = spf::spf(&graph, source, &spf::SpfOpt::full_path());
     let map = isis.lsp_map.get(&Level::L2);
-    tilfa_targets(&graph, map, source, &tree)
+    tilfa_targets(map, source, &tree)
         .iter()
         .map(|target| map.resolve(target.d).unwrap().id[5])
         .collect()

@@ -295,7 +295,10 @@ recovering BFD session doesn't flap traffic back prematurely.
 ## ECMP destinations: leg eviction
 
 TI-LFA deliberately computes **no repair for ECMP destinations** — the
-surviving legs *are* the protection. Kernel nexthop groups can't nest,
+surviving legs *are* the protection. ECMP here means that this router
+itself has several next hops for the destination. When it has one, and the
+traffic splits only at a router further on, there is no surviving leg, and
+the destination gets a repair. Kernel nexthop groups can't nest,
 so the ECMP group itself becomes the switch point: on BFD-down the same
 fast path **evicts the dead leg** from every kernel ECMP group that
 contains it, in one atomic replace per group, before SPF. Without this,

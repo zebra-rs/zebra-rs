@@ -633,13 +633,13 @@ fn repair_segments_to_mpls_labels(
 }
 
 /// Plan the TI-LFA targets from the primary SPF result: every
-/// destination that isn't `source`, has a single primary first-hop
-/// (ECMP at the SPF level is skipped by design), and isn't a
-/// pseudonode, paired with the protected
-/// vertex X. Pure planning — the SPF work happens in
-/// `spf::tilfa_compute`.
+/// destination that isn't `source` or a pseudonode and that this router
+/// sends to over one link and to one router, paired with that router, the
+/// protected vertex X. A destination with more (ECMP) is left out: when
+/// one of them fails the others are there. Paths that part only beyond
+/// that router are no ECMP of ours: they all fail with it. Pure
+/// planning — the SPF work happens in `spf::tilfa_compute`.
 pub(super) fn tilfa_targets(
-    graph: &spf::Graph,
     lsp_map: &LspMap,
     source: usize,
     spf_result: &BTreeMap<usize, spf::Path>,
@@ -651,41 +651,37 @@ pub(super) fn tilfa_targets(
         if *d == source {
             continue;
         }
-        // ECMP is skipped: over several paths, or over several links of
-        // ours to the first vertex of the one path.
-        if path.paths.len() > 1 || path.first_hop_links.len() > 1 {
-            continue;
-        }
         // Pseudonode is skipped — no destination prefix to install.
         if lsp_map.is_pseudo(*d) {
             continue;
         }
-
-        // X — the protected element. For a P2P first-hop this is the
-        // physical neighbor router. For a LAN first-hop the primary
-        // path is `[PN, N, ...]`; the pseudonode is just a modeling
-        // artifact for the LAN segment, and excluding it alone gives
-        // (LAN-)link-protection (N keeps every physical edge to R1/R2/
-        // etc., so P-space and Q-space collapse and the repair list
-        // ends up shorter than P2P's). Advance past the pseudonode to
-        // `first[1]` so LAN matches P2P's node-protection model, and
-        // so that a destination equal to the physical neighbor is
-        // skipped via the empty-modified-SPF path (same as P2P, where
-        // `d == x` yields no PC path and an empty repair list).
-        let Some(first) = path.paths.first() else {
-            continue;
-        };
-        if first.is_empty() {
+        // Several links of ours are ECMP, to one neighbor too.
+        if path.first_hop_links.len() > 1 {
             continue;
         }
-        let x = if graph.get(&first[0]).is_some_and(|v| v.is_pseudo_node()) {
-            // `[PN]` alone (destination is the pseudonode itself)
-            // shouldn't happen for a real destination, but fall back
-            // to the pseudonode so we don't index past the end.
-            first.get(1).copied().unwrap_or(first[0])
-        } else {
-            first[0]
+
+        // X — the protected element. For a P2P first-hop this is the
+        // physical neighbor router. For a LAN first-hop a path is
+        // `[PN, N, ...]`; the pseudonode is just a modeling artifact for
+        // the LAN segment, and excluding it alone gives
+        // (LAN-)link-protection (N keeps every physical edge to R1/R2/
+        // etc., so P-space and Q-space collapse and the repair list
+        // ends up shorter than P2P's). Take N, so that LAN matches P2P's
+        // node-protection model, and so that a destination equal to the
+        // physical neighbor is skipped via the empty-modified-SPF path
+        // (same as P2P, where `d == x` yields no PC path and an empty
+        // repair list).
+        let mut routers = path
+            .paths
+            .iter()
+            .filter_map(|p| first_router_hop_id(lsp_map, p));
+        let Some(x) = routers.next() else {
+            continue;
         };
+        // Two members of one LAN are ECMP over the one link.
+        if routers.any(|router| router != x) {
+            continue;
+        }
 
         targets.push(spf::TilfaTarget { d: *d, x });
     }
@@ -704,7 +700,7 @@ pub(super) fn tilfa_repair_path(
     spf_result: &BTreeMap<usize, spf::Path>,
     mode: spf::TilfaComputeMode,
 ) -> (BTreeMap<usize, Vec<spf::RepairPath>>, spf::TilfaStats) {
-    let targets = tilfa_targets(graph, lsp_map, source, spf_result);
+    let targets = tilfa_targets(lsp_map, source, spf_result);
     spf::tilfa_compute(graph, source, spf_result, &targets, mode)
 }
 
@@ -1044,3 +1040,7 @@ mod tilfa_lan_first_hop_tests;
 #[cfg(test)]
 #[path = "tests/tilfa_repeated_links.rs"]
 mod tilfa_repeated_links_tests;
+
+#[cfg(test)]
+#[path = "tests/tilfa_targets.rs"]
+mod tilfa_targets_tests;

@@ -515,21 +515,20 @@ mod tests {
     ) -> Vec<TilfaTarget> {
         let mut targets = Vec::new();
         for (d, path) in primary {
-            if *d == source || path.paths.len() > 1 || path.first_hop_links.len() > 1 {
+            if *d == source || path.first_hop_links.len() > 1 {
                 continue;
             }
-            let Some(first) = path.paths.first() else {
+            let mut routers = path.paths.iter().filter_map(|p| {
+                p.iter()
+                    .copied()
+                    .find(|id| !graph.get(id).is_some_and(|v| v.is_pseudo_node()))
+            });
+            let Some(x) = routers.next() else {
                 continue;
             };
-            if first.is_empty() {
-                continue;
+            if routers.all(|router| router == x) {
+                targets.push(TilfaTarget { d: *d, x });
             }
-            let x = if graph.get(&first[0]).is_some_and(|v| v.is_pseudo_node()) {
-                first.get(1).copied().unwrap_or(first[0])
-            } else {
-                first[0]
-            };
-            targets.push(TilfaTarget { d: *d, x });
         }
         targets
     }
