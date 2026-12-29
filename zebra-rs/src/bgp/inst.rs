@@ -4279,12 +4279,9 @@ impl Bgp {
         args: &mut crate::config::Args,
         json: bool,
     ) -> String {
-        let Some(addr) = args.addr() else {
-            return "% No neighbor address specified".to_string();
-        };
-        let (delta_tx, enhe) = match self.peers.get(&addr) {
-            None => return format!("% No such neighbor: {}", addr),
-            Some(peer) => (
+        let (delta_tx, enhe) = match super::show::neighbor_arg(self, args) {
+            Err(error) => return error,
+            Ok(peer) => (
                 peer.pet.as_ref().map(|pet| pet.delta_tx.clone()),
                 peer.enhe_next_hop,
             ),
@@ -4315,13 +4312,10 @@ impl Bgp {
         args: &mut crate::config::Args,
         json: bool,
     ) -> String {
-        let Some(addr) = args.addr() else {
-            return "% No neighbor address specified".to_string();
-        };
         let v4 = bgp_packet::AfiSafi::new(bgp_packet::Afi::Ip, bgp_packet::Safi::Unicast);
-        let (peer_ident, gid, enhe) = match self.peers.get(&addr) {
-            None => return format!("% No such neighbor: {}", addr),
-            Some(peer) => (
+        let (peer_ident, gid, enhe) = match super::show::neighbor_arg(self, args) {
+            Err(error) => return error,
+            Ok(peer) => (
                 peer.ident,
                 peer.update_group_id.get(&v4).cloned(),
                 peer.enhe_next_hop,
@@ -4365,11 +4359,9 @@ impl Bgp {
         args: &mut crate::config::Args,
         json: bool,
     ) -> String {
-        let Some(addr) = args.addr() else {
-            return "% No neighbor address specified".to_string();
-        };
-        let Some(ident) = self.peers.get(&addr).map(|p| p.ident) else {
-            return format!("% No such neighbor: {}", addr);
+        let ident = match super::show::neighbor_arg(self, args) {
+            Err(error) => return error,
+            Ok(peer) => peer.ident,
         };
         let table = self.gather_adj_in_v4(ident).await;
         super::show::show_adj_rib_routes(

@@ -1789,19 +1789,25 @@ fn show_adj_rib_routes_evpn<D: RibDirection>(
     Ok(buf)
 }
 
+/// The neighbor `show bgp neighbor <name> …` is about, or what to say
+/// instead. `name` is its address, or its interface if it is unnumbered.
+pub(super) fn neighbor_arg<'a>(bgp: &'a Bgp, args: &mut Args) -> Result<&'a Peer, String> {
+    let name = args
+        .string()
+        .ok_or_else(|| "% No neighbor specified".to_string())?;
+    bgp.peers
+        .get_by_name(&name)
+        .ok_or_else(|| format!("% No such neighbor: {name}"))
+}
+
 fn show_bgp_advertised_evpn(
     bgp: &Bgp,
     mut args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => return Ok(String::from("% No neighbor address specified")),
-    };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => return Ok(format!("% No such neighbor: {}", addr)),
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) => return Ok(error),
     };
 
     show_adj_rib_routes_evpn(&peer.adj_out.evpn, json)
@@ -1812,14 +1818,9 @@ fn show_bgp_received_evpn(
     mut args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => return Ok(String::from("% No neighbor address specified")),
-    };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => return Ok(format!("% No such neighbor: {}", addr)),
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) => return Ok(error),
     };
 
     show_adj_rib_routes_evpn(&peer.adj_in.evpn, json)
@@ -1830,15 +1831,9 @@ fn show_bgp_advertised_vpnv4(
     mut args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
-    // Lookup peer from args
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => return Ok(String::from("% No neighbor address specified")),
-    };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => return Ok(format!("% No such neighbor: {}", addr)),
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) => return Ok(error),
     };
 
     // Display Adj-RIB-Out routes (routes to be advertised after policy application)
@@ -1850,15 +1845,9 @@ fn show_bgp_received_vpnv4(
     mut args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
-    // Lookup peer from args
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => return Ok(String::from("% No neighbor address specified")),
-    };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => return Ok(format!("% No such neighbor: {}", addr)),
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) => return Ok(error),
     };
 
     // Display Adj-RIB-In routes (received routes before policy application)
@@ -2692,15 +2681,9 @@ fn show_bgp_advertised(
     mut args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
-    // Lookup peer from args
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => return Ok(String::from("% No neighbor address specified")),
-    };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => return Ok(format!("% No such neighbor: {}", addr)),
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) => return Ok(error),
     };
 
     // Display Adj-RIB-Out routes (routes to be advertised after policy application)
@@ -2714,15 +2697,9 @@ fn show_bgp_received(
     mut args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
-    // Lookup peer from args
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => return Ok(String::from("% No neighbor address specified")),
-    };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => return Ok(format!("% No such neighbor: {}", addr)),
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) => return Ok(error),
     };
 
     // Display Adj-RIB-In routes (received routes before policy application)
@@ -2751,14 +2728,9 @@ fn show_bgp_advertised_ipv6(
     mut args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => return Ok(String::from("% No neighbor address specified")),
-    };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => return Ok(format!("% No such neighbor: {}", addr)),
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) => return Ok(error),
     };
 
     show_adj_rib_routes(&peer.adj_out.v6.0, bgp.router_id, json, false, |rib| {
@@ -2775,14 +2747,9 @@ fn show_bgp_received_ipv6(
     mut args: Args,
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => return Ok(String::from("% No neighbor address specified")),
-    };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => return Ok(format!("% No such neighbor: {}", addr)),
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) => return Ok(error),
     };
 
     let empty = BTreeMap::new();
@@ -5542,19 +5509,7 @@ fn show_bgp_neighbor<V: BgpShowView>(
             writeln!(out, "% Invalid address specified")?;
             return Ok(out);
         };
-        // An address selects an address-keyed peer; anything else is
-        // taken as an `interface-neighbor` name (IPv6 unnumbered) —
-        // those peers are keyed by ifindex and their link-local isn't
-        // an identity the operator can type.
-        let peer = match target.parse::<IpAddr>() {
-            Ok(addr) => bgp.peers().get(&addr),
-            Err(_) => bgp
-                .peers()
-                .iter_all()
-                .map(|(_, peer)| peer)
-                .find(|peer| peer.ifname.as_deref() == Some(target.as_str())),
-        };
-        if let Some(peer) = peer {
+        if let Some(peer) = bgp.peers().get_by_name(&target) {
             let neighbor = fetch(peer, bgp.shard());
             if json {
                 return Ok(serde_json::to_string_pretty(&neighbor)
@@ -9562,29 +9517,19 @@ fn show_bgp_rtcv4(
 ) -> std::result::Result<String, std::fmt::Error> {
     let mut buf = String::new();
 
-    let addr = match args.addr() {
-        Some(addr) => addr,
-        None => {
-            if json {
-                return Ok("{\"error\": \"no neighbor address specified\"}".to_string());
-            }
-            return Ok(String::from("% No neighbor address specified"));
+    let peer = match neighbor_arg(bgp, &mut args) {
+        Ok(peer) => peer,
+        Err(error) if json => {
+            let error = error.trim_start_matches("% ");
+            return Ok(serde_json::json!({ "error": error }).to_string());
         }
+        Err(error) => return Ok(error),
     };
-
-    let peer = match bgp.peers.get(&addr) {
-        Some(peer) => peer,
-        None => {
-            if json {
-                return Ok(format!("{{\"error\": \"no such neighbor: {}\"}}", addr));
-            }
-            return Ok(format!("% No such neighbor: {}", addr));
-        }
-    };
+    let name = peer.display_name();
 
     if json {
         let view = RtcJson {
-            neighbor: addr.to_string(),
+            neighbor: name,
             ipv4: peer.rtcv4.iter().map(|rt| rt.to_string()).collect(),
             ipv6: peer.rtcv6.iter().map(|rt| rt.to_string()).collect(),
         };
@@ -9593,13 +9538,13 @@ fn show_bgp_rtcv4(
     }
 
     if !peer.rtcv4.is_empty() {
-        writeln!(buf, "IPv4 Route Target Constraints for {}", addr)?;
+        writeln!(buf, "IPv4 Route Target Constraints for {}", name)?;
         for rt in peer.rtcv4.iter() {
             writeln!(buf, " {}", rt)?;
         }
     }
     if !peer.rtcv6.is_empty() {
-        writeln!(buf, "IPv6 Route Target Constraints for {}", addr)?;
+        writeln!(buf, "IPv6 Route Target Constraints for {}", name)?;
         for rt in peer.rtcv6.iter() {
             writeln!(buf, " {}", rt)?;
         }

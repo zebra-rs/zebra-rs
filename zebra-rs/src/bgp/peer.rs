@@ -5312,16 +5312,8 @@ pub fn clear_bgp_action(
             })
             .collect()
     } else {
-        match target.parse::<IpAddr>() {
-            Ok(addr) => bgp.peers.get(&addr).map(|p| p.ident).into_iter().collect(),
-            Err(_) => bgp
-                .peers
-                .iter_all()
-                .filter_map(|(_, p)| {
-                    (p.ifname.as_deref() == Some(target.as_str())).then_some(p.ident)
-                })
-                .collect(),
-        }
+        let peer = bgp.peers.get_by_name(&target);
+        peer.map(|p| p.ident).into_iter().collect()
     };
 
     if targets.is_empty() {

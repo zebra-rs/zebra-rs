@@ -101,3 +101,48 @@ async fn a_sent_route_is_shown_with_the_next_hop_it_is_sent_with() {
         assert_eq!(json_next_hop(&json), expected);
     }
 }
+
+/// An unnumbered neighbor is named by its interface in every view of its
+/// routes, as it is in `show bgp neighbor <name>`.
+#[tokio::test]
+async fn the_routes_of_an_unnumbered_neighbor_are_shown_by_its_interface() {
+    let (mut bgp, _rib) = fresh_bgp();
+    let c = add_peer(&mut bgp, "10.0.0.2", V4U);
+    let mut peer = bgp.peers.remove(&"10.0.0.2".parse().unwrap()).unwrap();
+    assert_eq!(peer.ident, c);
+    peer.ifname = Some("i1".to_string());
+    peer.address = THEIRS.parse().unwrap();
+    let key = crate::bgp::peer_key::PeerKey::Interface(7);
+    bgp.peers.insert_with_key(key, peer);
+    let peer = bgp.peers.get_mut_by_key(&key).unwrap();
+    let ident = peer.ident;
+    let ours = Ipv4MpReachNextHop::LinkLocal(OURS.parse().unwrap());
+    peer.enhe_next_hop = EnheNextHop::Ready(ours);
+    let prefix: Ipv4Net = PREFIX.parse().unwrap();
+    peer.adj_out.v4.record_out(prefix, learned(None), false);
+    bgp.shard.adj_in_mut(ident).v4.add(prefix, learned(None));
+
+    let base = "/show/bgp/neighbor";
+    for (view, next_hop) in [("received-routes", THEIRS), ("advertised-routes", OURS)] {
+        let shown = show(&bgp, &format!("{base}/{view}"), &["i1"], false);
+        assert_eq!(line(&shown).split_whitespace().nth(2), Some(next_hop));
+    }
+    let views = ["received-routes", "advertised-routes"]
+        .iter()
+        .flat_map(|view| ["", "/ipv6", "/vpnv4", "/evpn"].map(|family| format!("{view}{family}")))
+        .chain(["rtcv4".to_string()]);
+    for view in views {
+        let path = format!("{base}/{view}");
+        let shown = show(&bgp, &path, &["i1"], false);
+        assert!(!shown.starts_with('%'), "{view}: {shown}");
+        // Its link-local address is no name: it may be on several links.
+        for name in ["i2", THEIRS] {
+            let shown = show(&bgp, &path, &[name], false);
+            assert_eq!(shown, format!("% No such neighbor: {name}"), "{view}");
+        }
+    }
+    let json = show(&bgp, "/show/bgp/neighbor/rtcv4", &["i1"], true);
+    assert!(json.contains(r#""neighbor": "i1""#), "{json}");
+    let json = show(&bgp, "/show/bgp/neighbor/rtcv4", &["i2"], true);
+    assert_eq!(json, r#"{"error":"No such neighbor: i2"}"#);
+}

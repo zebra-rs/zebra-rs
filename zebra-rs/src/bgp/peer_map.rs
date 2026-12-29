@@ -51,6 +51,19 @@ impl PeerMap {
         self.get_by_key(&PeerKey::Addr(*addr))
     }
 
+    /// The peer an operator names: by its address, or by its interface if
+    /// it is an `interface-neighbor` (IPv6 unnumbered). The link-local
+    /// address of the latter names no peer: it may be on several links.
+    pub fn get_by_name(&self, name: &str) -> Option<&Peer> {
+        match name.parse::<IpAddr>() {
+            Ok(addr) => self.get(&addr),
+            Err(_) => self
+                .iter_all()
+                .map(|(_, peer)| peer)
+                .find(|peer| peer.ifname.as_deref() == Some(name)),
+        }
+    }
+
     pub fn get_mut(&mut self, addr: &IpAddr) -> Option<&mut Peer> {
         self.get_mut_by_key(&PeerKey::Addr(*addr))
     }

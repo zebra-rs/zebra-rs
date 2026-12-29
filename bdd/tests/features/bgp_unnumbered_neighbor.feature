@@ -114,6 +114,9 @@ Feature: BGP IPv6 unnumbered neighbor discovered via Router Advertisements
     Then show command "show bgp summary" in namespace "z1" should contain "i1 "
     And show command "show bgp ipv4 summary" in namespace "z1" should contain "i1 "
     And show command "show bgp neighbor i1" in namespace "z1" should contain "BGP neighbor on i1: fe80::"
+    # So do the views of its routes, each with the next hop on the wire.
+    And show command "show bgp neighbor i1 received-routes" in namespace "z1" should contain "10.0.0.2/32        fe80::"
+    And show command "show bgp neighbor i1 advertised-routes" in namespace "z1" should contain "10.0.0.1/32        fe80::"
 
   Scenario: BFD going Down tears the unnumbered session down and withdraws its routes
     Given the test topology exists
