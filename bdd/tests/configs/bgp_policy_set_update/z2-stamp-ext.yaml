@@ -1,0 +1,38 @@
+# z2-stamp.yaml, with another member in the ext-community-set.
+ext-community-set:
+- name: EXT
+  members:
+  - "rt:65002:200"
+large-community-set:
+- name: LARGE
+  members:
+  - "65002:1:100"
+policy:
+- name: STAMP
+  entry:
+  - number: 10
+    action: permit
+    set:
+      ext-community:
+        name: EXT
+      large-community:
+        name: LARGE
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.0.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          in: STAMP
+      enabled: true
+      remote-as: 65001
+      timers:
+        connect-retry-time: 3
