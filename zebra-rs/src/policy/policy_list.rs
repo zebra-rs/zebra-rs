@@ -572,33 +572,20 @@ pub fn policy_entry_sync(
     as_path_set: &AsPathSetConfig,
 ) {
     for policy in policy_list.entry.values_mut() {
-        if let Some(name) = &policy.prefix_set_name {
-            if let Some(prefix_set) = prefix_set.config.get(name) {
-                policy.prefix_set = Some(prefix_set.clone());
-            } else {
-                policy.prefix_set = None;
-            }
-        }
-        if let Some(name) = &policy.community_set_name {
-            if let Some(community_set) = community_set.config.get(name) {
-                policy.community_set = Some(community_set.clone());
-            } else {
-                policy.community_set = None;
-            }
-        }
-        if let Some(name) = &policy.ext_community_set_name {
-            policy.ext_community_set = ext_community_set.config.get(name).cloned();
-        }
-        if let Some(name) = &policy.large_community_set_name {
-            policy.large_community_set = large_community_set.config.get(name).cloned();
-        }
-        if let Some(name) = &policy.as_path_set_name {
-            if let Some(as_path_set) = as_path_set.config.get(name) {
-                policy.as_path_set = Some(as_path_set.clone());
-            } else {
-                policy.as_path_set = None;
-            }
-        }
+        // By name alone: a `match` taken out of the entry has none, and
+        // the set it was resolved to goes with it.
+        let name = policy.prefix_set_name.as_ref();
+        policy.prefix_set = name.and_then(|n| prefix_set.config.get(n)).cloned();
+        let name = policy.community_set_name.as_ref();
+        policy.community_set = name.and_then(|n| community_set.config.get(n)).cloned();
+        let name = policy.ext_community_set_name.as_ref();
+        policy.ext_community_set = name.and_then(|n| ext_community_set.config.get(n)).cloned();
+        let name = policy.large_community_set_name.as_ref();
+        policy.large_community_set = name
+            .and_then(|n| large_community_set.config.get(n))
+            .cloned();
+        let name = policy.as_path_set_name.as_ref();
+        policy.as_path_set = name.and_then(|n| as_path_set.config.get(n)).cloned();
         if let Some(cfg) = policy.set_community.as_mut() {
             cfg.resolved = community_set.config.get(&cfg.name).cloned();
         }

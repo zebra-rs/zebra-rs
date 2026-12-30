@@ -703,6 +703,10 @@ pub fn serve(mut policy: Policy) {
 }
 
 #[cfg(test)]
+#[path = "tests/removed_match.rs"]
+mod removed_match_tests;
+
+#[cfg(test)]
 mod unregister_reply_tests {
     use super::*;
 
