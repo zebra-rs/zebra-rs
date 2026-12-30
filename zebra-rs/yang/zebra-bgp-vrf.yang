@@ -1036,6 +1036,22 @@ module zebra-bgp-vrf {
            the import fan-out and by eBGP AS-path. Default false leaves an
            ordinary intra-AS L3VPN VRF unchanged.";
       }
+      leaf gateway-pe {
+        ext:help "Gateway between an EVPN VXLAN fabric and a VPN core";
+        type boolean;
+        default "false";
+        description
+          "This VRF joins an EVPN VXLAN fabric and a VPNv4 / VPNv6 core
+           (a gateway PE, RFC 10039). When true, the VRF re-exports the
+           routes it imports, as `inter-as-hybrid` does, and its EVPN
+           Type-5 routes use VXLAN (symmetric IRB, RFC 9135) while its
+           VPNv4 / VPNv6 routes use `encapsulation`, which is then
+           `srv6` or `mpls`. The Type-5 routes need `evpn l3vni`, `evpn
+           router-mac`, the local VXLAN device of that VNI, and `evpn
+           advertise-ipv4` / `advertise-ipv6`. Without the first three
+           the VRF advertises no Type-5 route, since the fabric cannot
+           use the encapsulation of the core.";
+      }
       container bmp {
         ext:help "BGP Monitoring Protocol (BMP, RFC 7854) for this VRF";
         description
@@ -1108,9 +1124,9 @@ module zebra-bgp-vrf {
           }
           description
             "L3VNI carried in the EVPN Type-5 NLRI label field when
-             `encapsulation vxlan` is set. Identifies the tenant VRF
-             on the egress PE for symmetric IRB (RFC 8365). Must match
-             an `l3vni` on a local `vxlan` device bound to this VRF.";
+             `encapsulation vxlan` or `gateway-pe` is set. Identifies the
+             tenant VRF on the egress PE for symmetric IRB (RFC 8365).
+             Must match an `l3vni` on a local `vxlan` device bound to this VRF.";
         }
         leaf router-mac {
           ext:help "Router-MAC advertised in EVPN Type-5 (VXLAN IRB)";

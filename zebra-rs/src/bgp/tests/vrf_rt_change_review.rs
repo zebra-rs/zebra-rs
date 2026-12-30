@@ -1210,7 +1210,7 @@ fn asked(rib: &mut RibAsked) -> Vec<String> {
 
 /// The locator the SRv6 VRFs take their SIDs from, as the RIB resolves
 /// it to `prefix`.
-fn locator(bgp: &mut Bgp, prefix: &str) {
+pub(super) fn locator(bgp: &mut Bgp, prefix: &str) {
     bgp.srv6_locator_name = Some("LOC1".to_string());
     bgp.process_sr_rx(crate::rib::RibSrRx::Locator {
         name: "LOC1".to_string(),
@@ -1265,7 +1265,7 @@ fn vrf_deleted(bgp: &mut Bgp, name: &str) {
 }
 
 /// The instance of VRF `vrf` exports `prefix`, with the label it holds.
-fn export(bgp: &mut Bgp, vrf: &str, prefix: &str) {
+pub(super) fn export(bgp: &mut Bgp, vrf: &str, prefix: &str) {
     let label = bgp.vrf_registry[vrf].label;
     let vrf = vrf.to_string();
     let attr = BgpAttr::default();

@@ -1,0 +1,93 @@
+# gw (AS 65000, the DUT): VRF red joins the fabric of leaf (RT 65000:4000,
+# L3VNI 4000) and the SRv6 core of pe (RT 65000:1). `encapsulation srv6` is
+# for its VPNv4 / VPNv6 routes, `gateway-pe` re-exports what it imports and
+# sends its Type-5 routes over VXLAN.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:4000
+      - 65000:1
+      export:
+      - 65000:4000
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:4000
+      - 65000:1
+      export:
+      - 65000:4000
+      - 65000:1
+bridge:
+- name: br4000
+vxlan:
+- name: vni4000
+  vni: 4000
+  local-address: 192.168.12.1
+  bridge: br4000
+interface:
+- if-name: leaf
+  ipv4:
+    address: 192.168.12.1/24
+- if-name: pe
+  ipv6:
+    address: 2001:db8:23::1/64
+- if-name: br4000
+  vrf: red
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:3::/48
+        nexthop:
+        - address: 2001:db8:23::3
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.12.1
+    timer:
+      adv-interval:
+        ebgp: 0
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 192.168.12.2
+      remote-as: 65011
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    - remote-address: 2001:db8:23::3
+      remote-as: 65020
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      kernel-route-exchange: true
+      encapsulation: vxlan
+      vtep-source: 192.168.12.1
+    vrf:
+    - name: red
+      rd: 65000:4000
+      encapsulation: srv6
+      gateway-pe: true
+      evpn:
+        advertise-ipv4: true
+        advertise-ipv6: true
+        l3vni: 4000
+        router-mac: 02:00:00:40:00:01

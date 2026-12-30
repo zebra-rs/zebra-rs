@@ -6112,6 +6112,10 @@ impl Bgp {
             super::vrf_config::config_vrf_inter_as_hybrid,
         );
         self.callback_add(
+            "/router/bgp/vrf/gateway-pe",
+            super::vrf_config::config_vrf_gateway_pe,
+        );
+        self.callback_add(
             "/router/bgp/vrf/bmp/target",
             super::vrf_config::config_vrf_bmp_target,
         );

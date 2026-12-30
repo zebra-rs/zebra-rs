@@ -400,6 +400,11 @@ pub struct BgpVrfConfig {
     /// its own PEs over a single MP-eBGP VPNv4 session while still
     /// forwarding per-VRF. Default `false` (ordinary L3VPN VRF).
     pub inter_as_hybrid: bool,
+    /// Gateway PE (RFC 10039) between an EVPN VXLAN fabric and a VPNv4 /
+    /// VPNv6 core. Mirrors `gateway-pe` in zebra-bgp-vrf.yang. The VRF
+    /// re-exports what it imports, and its Type-5 routes are VXLAN ones
+    /// (`l3vni`, `router_mac`) whatever `encapsulation` its VPN routes use.
+    pub gateway_pe: bool,
     /// `bmp target <name>`: the BMP targets, of those configured under
     /// `router bgp bmp`, that are told of this VRF's BGP. A name no
     /// target has is kept and means nothing until one does. The task is
@@ -413,13 +418,27 @@ pub struct BgpVrfConfig {
     pub mobile_uplane: BgpVrfMobileUplane,
 }
 
+impl BgpVrfConfig {
+    /// Does the VRF export the routes it imports, and not its own alone?
+    pub fn reexports_imports(&self) -> bool {
+        self.inter_as_hybrid || self.gateway_pe
+    }
+
+    /// Do the VRF's Type-5 routes use VXLAN (symmetric IRB, RFC 9135)?
+    /// `encapsulation vxlan` says so for the whole VRF, `gateway-pe` for
+    /// the Type-5 routes alone.
+    pub fn type5_vxlan(&self) -> bool {
+        self.encapsulation == BgpVrfEncapsulation::Vxlan || self.gateway_pe
+    }
+}
+
 /// Whether two candidate configs materialize the same long-lived VRF task.
 ///
 /// "Task-global" inputs only — the things a per-VRF [`super::vrf::BgpVrf`]
 /// task captures at spawn and cannot change without a rebuild (rd,
 /// router-id, label-mode, encapsulation, the EVPN knobs, l3vni, router-mac,
-/// inter-as-hybrid, MUP dataplane). A difference in any of these forces a
-/// respawn via [`super::vrf::compute_vrf_respawn`].
+/// inter-as-hybrid, gateway-pe, MUP dataplane). A difference in any of
+/// these forces a respawn via [`super::vrf::compute_vrf_respawn`].
 ///
 /// Neighbor add / remove / edit is deliberately NOT part of this
 /// signature: those are applied incrementally to the running task by
@@ -443,6 +462,7 @@ pub(crate) fn runtime_structure_eq(
         && before.l3vni == after.l3vni
         && before.router_mac == after.router_mac
         && before.inter_as_hybrid == after.inter_as_hybrid
+        && before.gateway_pe == after.gateway_pe
         && before.mobile_uplane.dataplane == after.mobile_uplane.dataplane
 }
 
@@ -565,6 +585,20 @@ pub fn config_vrf_inter_as_hybrid(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -
     match op {
         ConfigOp::Set => cfg.inter_as_hybrid = args.boolean()?,
         ConfigOp::Delete => cfg.inter_as_hybrid = false,
+        _ => {}
+    }
+    Some(())
+}
+
+/// `set router bgp vrf <NAME> gateway-pe <BOOL>` — RFC 10039 gateway PE
+/// between an EVPN VXLAN fabric and a VPN core (see
+/// [`BgpVrfConfig::gateway_pe`]).
+pub fn config_vrf_gateway_pe(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+    let name = args.string()?;
+    let cfg = vrf_entry(bgp, name, op)?;
+    match op {
+        ConfigOp::Set => cfg.gateway_pe = args.boolean()?,
+        ConfigOp::Delete => cfg.gateway_pe = false,
         _ => {}
     }
     Some(())

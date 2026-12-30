@@ -364,9 +364,9 @@ pub fn spawn_bgp_vrf(
         vrf.rpki_attach(rpki);
     }
     vrf.set_bfd_client(bfd_client_tx);
-    // Inter-AS Option AB: re-export imported VPNv4 routes (see the field
-    // doc on `BgpVrf`). Carried from the staged VRF config.
-    vrf.inter_as_hybrid = cfg.inter_as_hybrid;
+    // Inter-AS Option AB or a gateway PE: re-export imported routes (see
+    // the field doc on `BgpVrf`). Carried from the staged VRF config.
+    vrf.reexport_imports = cfg.reexports_imports();
     // BMP: how a per-peer header names this VRF's neighbors — by its RD,
     // or by its kernel table when it has none — and its Loc-RIB, which
     // goes under the VRF's name besides. With neither (no RD, and a

@@ -9280,7 +9280,7 @@ fn evpn_vni_all_view(bgp: &Bgp) -> EvpnVniAllJson {
     let l3vnis: BTreeMap<u32, &str> = bgp
         .vrfs
         .iter()
-        .filter(|(_, c)| c.encapsulation == super::vrf_config::BgpVrfEncapsulation::Vxlan)
+        .filter(|(_, c)| c.type5_vxlan())
         .filter_map(|(name, c)| c.l3vni.map(|vni| (vni, name.as_str())))
         .collect();
 

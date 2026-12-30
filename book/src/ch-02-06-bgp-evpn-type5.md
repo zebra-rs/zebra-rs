@@ -80,6 +80,40 @@ negotiated — a `vpnv4` peer gets VPNv4, an `evpn` peer gets Type-5. This
 makes Type-5 additive and lets a route reflector or PE speak both during
 a migration.
 
+### Gateway between a VXLAN fabric and a VPN core
+
+`encapsulation` is one setting for the whole VRF: with `srv6`, the VRF's
+Type-5 routes carry its End.DT46 SID, as its VPNv4 / VPNv6 routes do, and
+the leaves of a VXLAN fabric cannot use them. `gateway-pe` is for a PE that
+joins such a fabric to an SRv6 or MPLS L3VPN core in one VRF (a *gateway
+PE*, RFC 10039):
+
+```
+set router bgp vrf red rd 65000:4000
+set router bgp vrf red encapsulation srv6
+set router bgp vrf red gateway-pe true
+set router bgp vrf red evpn advertise-ipv4 true
+set router bgp vrf red evpn l3vni 4000
+set router bgp vrf red evpn router-mac 02:00:00:40:00:01
+```
+
+* The VPNv4 / VPNv6 routes use `encapsulation`, which is `srv6` or `mpls`
+  here. The Type-5 routes use VXLAN: the L3VNI, this PE's VTEP and its
+  router MAC.
+* The VRF re-exports what it imports: a route from the fabric goes to the
+  core with this PE's SID or label, and a route from the core goes to the
+  fabric with its VTEP. Traffic between the two is routed in the VRF.
+* The Type-5 routes need `l3vni`, `router-mac` and the local vxlan device of
+  that VNI. Without them the VRF advertises no Type-5 route. `router-mac`
+  must be the MAC address of the bridge the vxlan device is a port of.
+
+The VRF has one set of route targets per address family for both sides, so
+it needs the import and export route targets of the fabric and of the core,
+and a route is also re-exported into the side it came from. Where several
+gateways join the same two domains, set a Site of Origin on what each sends
+and refuse it on what it receives, with a neighbor policy. D-PATH is not
+implemented.
+
 ## Data plane
 
 | Underlay | NLRI label | BGP next-hop | Ingress install | Egress decap |

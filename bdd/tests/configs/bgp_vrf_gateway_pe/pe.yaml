@@ -1,0 +1,68 @@
+# pe (AS 65020): a PE of the SRv6 core. VRF red has the host network
+# 10.2.0.0/24 and 2001:db8:2::/64, and knows nothing of EVPN.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+interface:
+- if-name: gw
+  ipv6:
+    address: 2001:db8:23::3/64
+- if-name: host
+  vrf: red
+  ipv4:
+    address: 10.2.0.1/24
+  ipv6:
+    address: 2001:db8:2::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:3::/48
+    behavior: usid
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:1::/48
+        nexthop:
+        - address: 2001:db8:23::1
+  bgp:
+    global:
+      as: 65020
+      router-id: 10.0.0.3
+    timer:
+      adv-interval:
+        ebgp: 0
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 2001:db8:23::1
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: red
+      rd: 65020:1
+      encapsulation: srv6
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.2.0.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:2::/64

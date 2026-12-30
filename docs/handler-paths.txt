@@ -303,6 +303,7 @@
 /router/bgp/vrf/evpn/advertise-ipv6
 /router/bgp/vrf/evpn/l3vni
 /router/bgp/vrf/evpn/router-mac
+/router/bgp/vrf/gateway-pe
 /router/bgp/vrf/inter-as-hybrid
 /router/bgp/vrf/label-mode
 /router/bgp/vrf/neighbor
