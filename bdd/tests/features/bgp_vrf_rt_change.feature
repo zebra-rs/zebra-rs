@@ -55,6 +55,15 @@ Feature: A route-target change takes effect on the routes already held (IPv4)
     Then show command "show bgp vrf green" in namespace "pe1" should eventually contain "10.24.9.0/24"
     And show command "show bgp vrf blue" in namespace "pe1" should eventually not contain "10.24.9.0/24"
 
+  # A change of the VRF's `router-id` starts its BGP task again. The new
+  # task held no imported route until the session a route came from was
+  # reset.
+  Scenario: A VRF whose task is started again keeps the routes it imported
+    Given the test topology exists
+    When I apply command "set router bgp vrf green router-id 2.2.2.2" in namespace "pe1"
+    And I wait 3 seconds
+    Then show command "show bgp vrf green" in namespace "pe1" should eventually contain "10.24.9.0/24"
+
   Scenario: Teardown topology
     Given the test topology exists
     When I stop zebra-rs in namespace "pe1"

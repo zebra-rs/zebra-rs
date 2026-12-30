@@ -3628,7 +3628,8 @@ impl Bgp {
             let handle = self.spawn_vrf_task(&name, &cfg, label, kernel, srv6);
             self.seed_mup_segment_catalog(&handle);
             self.register_vrf_show(&name, &handle);
-            self.vrf_registry.insert(name, handle);
+            self.vrf_registry.insert(name.clone(), handle);
+            self.reimport_vrf(&name);
         }
         // Seed every (including newly-spawned) VRF with the current
         // colour-steering snapshot so SRv6 L3VPN routes steer from the
@@ -4098,6 +4099,7 @@ impl Bgp {
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
+        self.reimport_vrf(name);
         bgp_vrf_trace!(
             self.tracing,
             vrf = %name,
@@ -4650,6 +4652,16 @@ impl Bgp {
         for ident in kicks {
             let _ = self.tx.try_send(Message::Event(ident, Event::Start));
         }
+    }
+
+    /// Import into `vrf`, whose task has just started, the VPN and EVPN
+    /// routes already held: a route is otherwise imported when it arrives,
+    /// and those did before the task was there. A commit that changes what
+    /// the task is started with replaces it, with the routes it imported.
+    fn reimport_vrf(&self, vrf: &str) {
+        let none = std::collections::BTreeSet::new();
+        self.reimport_vrf_v4(vrf, &none);
+        self.reimport_vrf_v6(vrf, &none);
     }
 
     /// Review finding #24: VRF `vrf`'s IPv4 import RTs changed from `old`.
@@ -10670,6 +10682,10 @@ mod srv6_service_argument_tests;
 #[cfg(test)]
 #[path = "tests/vrf_rt_change_review.rs"]
 mod vrf_rt_change_review_tests;
+
+#[cfg(test)]
+#[path = "tests/vrf_task_restart.rs"]
+mod vrf_task_restart_tests;
 
 #[cfg(test)]
 #[path = "tests/rtc_mid_session_review.rs"]
