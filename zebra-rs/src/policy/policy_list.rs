@@ -224,17 +224,27 @@ pub enum SetCommunityMode {
     Delete,
 }
 
-/// Set-action config for `set community NAME {|additive|delete}`.
-/// `name` references a community-set; `resolved` is populated by
-/// `policy_entry_sync` from the community-set registry.
+/// Set-action config for `set {community|ext-community|large-community}
+/// NAME {|additive|delete}`. `name` references a set of that kind, `S`;
+/// `resolved` is populated by `policy_entry_sync` from its registry.
+///
+/// A commit brings `name` and the mode as separate leaves in either order
+/// (`additive` and `delete` sort before `name`), and another name as a
+/// delete and a set of `name` alone. So each leaf is kept as it comes, and
+/// `name` is empty while only the mode is there: within a commit only, as
+/// the schema makes `name` mandatory.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SetCommunityConfig {
+pub struct SetCommunityAction<S> {
     pub name: String,
     pub mode: SetCommunityMode,
-    pub resolved: Option<CommunitySet>,
+    pub resolved: Option<S>,
 }
 
-impl SetCommunityConfig {
+pub type SetCommunityConfig = SetCommunityAction<CommunitySet>;
+pub type SetExtCommunityConfig = SetCommunityAction<ExtCommunitySet>;
+pub type SetLargeCommunityConfig = SetCommunityAction<LargeCommunitySet>;
+
+impl<S> SetCommunityAction<S> {
     pub fn new(name: String) -> Self {
         Self {
             name,
@@ -242,48 +252,31 @@ impl SetCommunityConfig {
             resolved: None,
         }
     }
-}
 
-/// Set-action config for `set ext-community NAME {|additive|delete}`.
-/// `name` references an ext-community-set; `resolved` is populated by
-/// `policy_entry_sync` from the ext-community-set registry. Reuses
-/// [`SetCommunityMode`]: replace overwrites the EXT_COMMUNITIES
-/// attribute with the set's members, additive merges, delete removes.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SetExtCommunityConfig {
-    pub name: String,
-    pub mode: SetCommunityMode,
-    pub resolved: Option<ExtCommunitySet>,
-}
-
-impl SetExtCommunityConfig {
-    pub fn new(name: String) -> Self {
-        Self {
-            name,
-            mode: SetCommunityMode::Replace,
-            resolved: None,
-        }
+    /// Set or, with an empty `name`, delete the `name` leaf of `action`.
+    fn set_name(action: &mut Option<Self>, name: String) {
+        action.get_or_insert_with(|| Self::new(String::new())).name = name;
+        Self::drop_if_unset(action);
     }
-}
 
-/// Set-action config for `set large-community NAME {|additive|delete}`.
-/// `name` references a large-community-set; `resolved` is populated by
-/// `policy_entry_sync` from the large-community-set registry. Reuses
-/// [`SetCommunityMode`] over the LARGE_COMMUNITIES attribute.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SetLargeCommunityConfig {
-    pub name: String,
-    pub mode: SetCommunityMode,
-    pub resolved: Option<LargeCommunitySet>,
-}
+    /// Set the `additive` or `delete` leaf of `action`.
+    fn set_mode(action: &mut Option<Self>, mode: SetCommunityMode) {
+        action.get_or_insert_with(|| Self::new(String::new())).mode = mode;
+    }
 
-impl SetLargeCommunityConfig {
-    pub fn new(name: String) -> Self {
-        Self {
-            name,
-            mode: SetCommunityMode::Replace,
-            resolved: None,
+    /// Delete the leaf of `mode`, unless the other one has replaced it.
+    fn clear_mode(action: &mut Option<Self>, mode: SetCommunityMode) {
+        if let Some(cfg) = action.as_mut()
+            && cfg.mode == mode
+        {
+            cfg.mode = SetCommunityMode::Replace;
         }
+        Self::drop_if_unset(action);
+    }
+
+    /// With none of its leaves left there is no action.
+    fn drop_if_unset(action: &mut Option<Self>) {
+        action.take_if(|cfg| cfg.name.is_empty() && cfg.mode == SetCommunityMode::Replace);
     }
 }
 
@@ -1408,60 +1401,43 @@ impl ConfigBuilder {
             .set(|policy, cache, name, seq, args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                let community_name = args.string().context(ARG_ERR)?;
-                match entry.set_community.as_mut() {
-                    Some(cfg) => cfg.name = community_name,
-                    None => entry.set_community = Some(SetCommunityConfig::new(community_name)),
-                }
+                let set_name = args.string().context(ARG_ERR)?;
+                SetCommunityConfig::set_name(&mut entry.set_community, set_name);
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                // `name` is mandatory; deleting it invalidates the
-                // whole config.
-                entry.set_community = None;
+                SetCommunityConfig::set_name(&mut entry.set_community, String::new());
                 Ok(())
             })
             .path("/entry/set/community/additive")
             .set(|policy, cache, name, seq, _args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                if let Some(cfg) = entry.set_community.as_mut() {
-                    cfg.mode = SetCommunityMode::Additive;
-                }
-                // No-op if name not yet set; the YANG choice ensures
-                // additive and delete are mutually exclusive at the
-                // schema level.
+                SetCommunityConfig::set_mode(&mut entry.set_community, SetCommunityMode::Additive);
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                if let Some(cfg) = entry.set_community.as_mut()
-                    && cfg.mode == SetCommunityMode::Additive
-                {
-                    cfg.mode = SetCommunityMode::Replace;
-                }
+                SetCommunityConfig::clear_mode(
+                    &mut entry.set_community,
+                    SetCommunityMode::Additive,
+                );
                 Ok(())
             })
             .path("/entry/set/community/delete")
             .set(|policy, cache, name, seq, _args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                if let Some(cfg) = entry.set_community.as_mut() {
-                    cfg.mode = SetCommunityMode::Delete;
-                }
+                SetCommunityConfig::set_mode(&mut entry.set_community, SetCommunityMode::Delete);
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                if let Some(cfg) = entry.set_community.as_mut()
-                    && cfg.mode == SetCommunityMode::Delete
-                {
-                    cfg.mode = SetCommunityMode::Replace;
-                }
+                SetCommunityConfig::clear_mode(&mut entry.set_community, SetCommunityMode::Delete);
                 Ok(())
             })
             .path("/entry/set/community")
@@ -1479,55 +1455,52 @@ impl ConfigBuilder {
             .set(|policy, cache, name, seq, args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                let ext_name = args.string().context(ARG_ERR)?;
-                match entry.set_ext_community.as_mut() {
-                    Some(cfg) => cfg.name = ext_name,
-                    None => entry.set_ext_community = Some(SetExtCommunityConfig::new(ext_name)),
-                }
+                let set_name = args.string().context(ARG_ERR)?;
+                SetExtCommunityConfig::set_name(&mut entry.set_ext_community, set_name);
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                entry.set_ext_community = None;
+                SetExtCommunityConfig::set_name(&mut entry.set_ext_community, String::new());
                 Ok(())
             })
             .path("/entry/set/ext-community/additive")
             .set(|policy, cache, name, seq, _args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                if let Some(cfg) = entry.set_ext_community.as_mut() {
-                    cfg.mode = SetCommunityMode::Additive;
-                }
+                SetExtCommunityConfig::set_mode(
+                    &mut entry.set_ext_community,
+                    SetCommunityMode::Additive,
+                );
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                if let Some(cfg) = entry.set_ext_community.as_mut()
-                    && cfg.mode == SetCommunityMode::Additive
-                {
-                    cfg.mode = SetCommunityMode::Replace;
-                }
+                SetExtCommunityConfig::clear_mode(
+                    &mut entry.set_ext_community,
+                    SetCommunityMode::Additive,
+                );
                 Ok(())
             })
             .path("/entry/set/ext-community/delete")
             .set(|policy, cache, name, seq, _args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                if let Some(cfg) = entry.set_ext_community.as_mut() {
-                    cfg.mode = SetCommunityMode::Delete;
-                }
+                SetExtCommunityConfig::set_mode(
+                    &mut entry.set_ext_community,
+                    SetCommunityMode::Delete,
+                );
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                if let Some(cfg) = entry.set_ext_community.as_mut()
-                    && cfg.mode == SetCommunityMode::Delete
-                {
-                    cfg.mode = SetCommunityMode::Replace;
-                }
+                SetExtCommunityConfig::clear_mode(
+                    &mut entry.set_ext_community,
+                    SetCommunityMode::Delete,
+                );
                 Ok(())
             })
             .path("/entry/set/ext-community")
@@ -1543,55 +1516,52 @@ impl ConfigBuilder {
             .set(|policy, cache, name, seq, args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                let lc_name = args.string().context(ARG_ERR)?;
-                match entry.set_large_community.as_mut() {
-                    Some(cfg) => cfg.name = lc_name,
-                    None => entry.set_large_community = Some(SetLargeCommunityConfig::new(lc_name)),
-                }
+                let set_name = args.string().context(ARG_ERR)?;
+                SetLargeCommunityConfig::set_name(&mut entry.set_large_community, set_name);
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                entry.set_large_community = None;
+                SetLargeCommunityConfig::set_name(&mut entry.set_large_community, String::new());
                 Ok(())
             })
             .path("/entry/set/large-community/additive")
             .set(|policy, cache, name, seq, _args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                if let Some(cfg) = entry.set_large_community.as_mut() {
-                    cfg.mode = SetCommunityMode::Additive;
-                }
+                SetLargeCommunityConfig::set_mode(
+                    &mut entry.set_large_community,
+                    SetCommunityMode::Additive,
+                );
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                if let Some(cfg) = entry.set_large_community.as_mut()
-                    && cfg.mode == SetCommunityMode::Additive
-                {
-                    cfg.mode = SetCommunityMode::Replace;
-                }
+                SetLargeCommunityConfig::clear_mode(
+                    &mut entry.set_large_community,
+                    SetCommunityMode::Additive,
+                );
                 Ok(())
             })
             .path("/entry/set/large-community/delete")
             .set(|policy, cache, name, seq, _args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
-                if let Some(cfg) = entry.set_large_community.as_mut() {
-                    cfg.mode = SetCommunityMode::Delete;
-                }
+                SetLargeCommunityConfig::set_mode(
+                    &mut entry.set_large_community,
+                    SetCommunityMode::Delete,
+                );
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                if let Some(cfg) = entry.set_large_community.as_mut()
-                    && cfg.mode == SetCommunityMode::Delete
-                {
-                    cfg.mode = SetCommunityMode::Replace;
-                }
+                SetLargeCommunityConfig::clear_mode(
+                    &mut entry.set_large_community,
+                    SetCommunityMode::Delete,
+                );
                 Ok(())
             })
             .path("/entry/set/large-community")
@@ -2433,6 +2403,10 @@ mod tests {
         assert!(!dangling.uses_aspa());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/set_community_mode.rs"]
+mod set_community_mode_tests;
 
 #[cfg(test)]
 mod call_tests {
