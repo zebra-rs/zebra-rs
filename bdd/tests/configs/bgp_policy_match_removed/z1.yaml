@@ -1,0 +1,60 @@
+# z1 originates two prefixes, and tags the first one in every way that z2
+# can match on.
+prefix-set:
+- name: FIRST
+  prefixes:
+  - prefix: 10.0.0.1/32
+community-set:
+- name: C
+  members:
+  - "65001:100"
+ext-community-set:
+- name: E
+  members:
+  - "rt:65001:100"
+large-community-set:
+- name: L
+  members:
+  - "65001:100:200"
+policy:
+- name: TO-Z2
+  entry:
+  - number: 10
+    action: permit
+    match:
+      prefix-set: FIRST
+    set:
+      community:
+        name: C
+      ext-community:
+        name: E
+      large-community:
+        name: L
+      as-path-prepend:
+        asn: 65099
+  - number: 20
+    action: permit
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.0.1
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          out: TO-Z2
+      enabled: true
+      remote-as: 65002
+      timers:
+        connect-retry-time: 3
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.0.0.1/32
+      - prefix: 10.0.0.2/32
