@@ -1,0 +1,62 @@
+# Entry 10 gives the route one community of each kind, and entry 20 adds
+# another with `additive`. Both leaves of a `set`, the name and the mode,
+# come in one commit.
+community-set:
+- name: BASE
+  members: [ "65001:1" ]
+- name: ADD-A
+  members: [ "65002:100" ]
+- name: ADD-B
+  members: [ "65002:200" ]
+ext-community-set:
+- name: BASE
+  members: [ "rt:65001:1" ]
+- name: ADD-A
+  members: [ "rt:65002:100" ]
+- name: ADD-B
+  members: [ "rt:65002:200" ]
+large-community-set:
+- name: BASE
+  members: [ "65001:1:1" ]
+- name: ADD-A
+  members: [ "65002:100:1" ]
+- name: ADD-B
+  members: [ "65002:200:1" ]
+policy:
+- name: STAMP-ADD
+  entry:
+  - number: 10
+    action: next
+    set:
+      community:
+        name: BASE
+      ext-community:
+        name: BASE
+      large-community:
+        name: BASE
+  - number: 20
+    action: permit
+    set:
+      community:
+        name: ADD-A
+        additive:
+      ext-community:
+        name: ADD-A
+        additive:
+      large-community:
+        name: ADD-A
+        additive:
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.0.2
+    neighbor:
+    - remote-address: 192.168.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          in: STAMP-ADD
+      enabled: true
+      remote-as: 65001

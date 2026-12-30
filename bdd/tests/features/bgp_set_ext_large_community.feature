@@ -43,6 +43,9 @@ Feature: BGP policy set ext-community and set large-community
   - z2-set-ext.yaml: `set ext-community RT-SET` (rt:65001:100).
   - z2-set-large.yaml: `set large-community LC-SET` (65001:100:200).
   - z2-set-both.yaml: one entry sets both rt:65002:300 and 65002:400:500.
+  - z2-additive.yaml: one entry sets a community of each kind, the next adds
+    one with `additive`.
+  - z2-additive-rename.yaml: the same, with other sets in the second entry.
 
   Scenario: Setup topology and establish BGP session
     Given a clean test environment
@@ -79,6 +82,27 @@ Feature: BGP policy set ext-community and set large-community
     And I wait 5 seconds for BGP to operate
     Then BGP route in "z2" has "10.0.0.1/32" with "ext_community" value "rt:65002:300"
     And BGP route in "z2" has "10.0.0.1/32" with "large_community" value "65002:400:500"
+
+  # A commit has `additive` before `name`. The mode was dropped then, and the
+  # second entry replaced what the first one had set.
+  Scenario: additive in the same commit as the name adds to the attributes
+    Given the test topology exists
+    When I apply config "z2-additive.yaml" to namespace "z2"
+    Then show command "show policy" in namespace "z2" should eventually contain "set: ext-community ADD-A additive"
+    When I wait 5 seconds for BGP to operate
+    Then BGP route in "z2" has "10.0.0.1/32" with "community" value "65001:1 65002:100"
+    And BGP route in "z2" has "10.0.0.1/32" with "ext_community" value "rt:65001:1 rt:65002:100"
+    And BGP route in "z2" has "10.0.0.1/32" with "large_community" value "65001:1:1 65002:100:1"
+
+  # Another name is a delete and a set of `name`, which dropped the mode too.
+  Scenario: another set under additive still adds to the attributes
+    Given the test topology exists
+    When I apply config "z2-additive-rename.yaml" to namespace "z2"
+    Then show command "show policy" in namespace "z2" should eventually contain "set: ext-community ADD-B additive"
+    When I wait 5 seconds for BGP to operate
+    Then BGP route in "z2" has "10.0.0.1/32" with "community" value "65001:1 65002:200"
+    And BGP route in "z2" has "10.0.0.1/32" with "ext_community" value "rt:65001:1 rt:65002:200"
+    And BGP route in "z2" has "10.0.0.1/32" with "large_community" value "65001:1:1 65002:200:1"
 
   Scenario: Teardown topology
     Given the test topology exists
