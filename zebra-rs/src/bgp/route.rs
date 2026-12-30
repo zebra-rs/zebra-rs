@@ -15705,6 +15705,7 @@ fn entry_matches_bgpls(
         set_ext_community: _,
         set_large_community: _,
         set_as_path_prepend: _,
+        as_path_prepend_repeat: _,
         set_next_hop: _,
         set_origin: _,
         set_color: _,

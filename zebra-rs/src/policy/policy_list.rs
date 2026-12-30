@@ -348,6 +348,10 @@ pub struct PolicyEntry {
     pub set_ext_community: Option<SetExtCommunityConfig>,
     pub set_large_community: Option<SetLargeCommunityConfig>,
     pub set_as_path_prepend: Option<AsPathPrependConfig>,
+    /// The `repeat` leaf of `set as-path-prepend`, kept while its `asn` is
+    /// not there: a commit that changes the ASN deletes it and sets it
+    /// again, and does not send a `repeat` that stays as it is.
+    pub as_path_prepend_repeat: Option<u8>,
     pub set_next_hop: Option<SetNextHop>,
     pub set_origin: Option<Origin>,
     /// `set color N` — append a Color extended community (RFC 9012
@@ -1603,25 +1607,24 @@ impl ConfigBuilder {
             })
             // `set as-path-prepend ASN [repeat NUM]` is modeled as
             // a presence container with two leaves. YANG fires
-            // callbacks per leaf, so we patch the partial config
-            // incrementally; a missing `repeat` defaults to 1
-            // (matches the YANG default).
+            // callbacks per leaf, in either order; a missing `repeat`
+            // defaults to 1 (matches the YANG default).
             .path("/entry/set/as-path-prepend/asn")
             .set(|policy, cache, name, seq, args| {
                 let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.entry(seq);
                 let asn = args.u32().context("as-path-prepend asn: parse")?;
-                match entry.set_as_path_prepend.as_mut() {
-                    Some(cfg) => cfg.asn = asn,
-                    None => entry.set_as_path_prepend = Some(AsPathPrependConfig::new(asn)),
+                let mut cfg = AsPathPrependConfig::new(asn);
+                if let Some(repeat) = entry.as_path_prepend_repeat {
+                    cfg.repeat = repeat;
                 }
+                entry.set_as_path_prepend = Some(cfg);
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
-                // `asn` is mandatory; deleting it invalidates the
-                // whole config.
+                // `asn` is mandatory: without it there is no action.
                 entry.set_as_path_prepend = None;
                 Ok(())
             })
@@ -1633,18 +1636,16 @@ impl ConfigBuilder {
                 if repeat == 0 {
                     anyhow::bail!("as-path-prepend repeat: must be >= 1");
                 }
+                entry.as_path_prepend_repeat = Some(repeat);
                 if let Some(cfg) = entry.set_as_path_prepend.as_mut() {
                     cfg.repeat = repeat;
                 }
-                // If asn isn't set yet the leaf order is unusual but
-                // valid (commit will fire the asn callback next);
-                // silently no-op rather than synthesizing an invalid
-                // config.
                 Ok(())
             })
             .del(|policy, cache, name, seq, _args| {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
+                entry.as_path_prepend_repeat = None;
                 if let Some(cfg) = entry.set_as_path_prepend.as_mut() {
                     cfg.repeat = 1;
                 }
@@ -1656,6 +1657,7 @@ impl ConfigBuilder {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
                 entry.set_as_path_prepend = None;
+                entry.as_path_prepend_repeat = None;
                 Ok(())
             })
             // `set next-hop {ADDR|self}` — choice between a literal
@@ -2098,6 +2100,10 @@ fn write_entry(buf: &mut String, seq: u32, entry: &PolicyEntry) {
         let _ = writeln!(buf, "  set: prefix-sid label-index {}", index);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/as_path_prepend_leaves.rs"]
+mod as_path_prepend_leaves_tests;
 
 #[cfg(test)]
 mod tests {
