@@ -15,11 +15,10 @@ Feature: BGP enforce-first-as drops inbound updates whose AS_PATH does not start
    originates 10.0.0.1/32
   ```
 
-  z1 originates 10.0.0.1/32. It also runs an outbound route-map toward z2
-  that prepends a *foreign* AS (65099). zebra-rs applies the mandatory
-  eBGP local-AS prepend first ("65001"), then the route-map prepend lands
-  65099 left-most, so z2 receives AS_PATH "65099 65001". The left-most AS
-  is 65099, not z1's own AS 65001.
+  z1 originates 10.0.0.1/32. It treats z2 as a route-server client, so it
+  does not put its own AS in the AS_PATH it sends, and it runs an outbound
+  route-map toward z2 that prepends a *foreign* AS (65099): z2 receives
+  AS_PATH "65099". The left-most AS is 65099, not z1's own AS 65001.
 
   Normally z2 accepts that route (AS 65002 is not in the path, so there is
   no loop). With `enforce-first-as` on z2's session toward z1, z2 instead
@@ -46,7 +45,7 @@ Feature: BGP enforce-first-as drops inbound updates whose AS_PATH does not start
 
   Scenario: Without enforce-first-as z2 accepts the foreign-first-AS route
     Given the test topology exists
-    # z2 receives 10.0.0.1/32 with AS_PATH "65099 65001". The left-most AS
+    # z2 receives 10.0.0.1/32 with AS_PATH "65099". The left-most AS
     # is 65099 (not z1's 65001), but the strict check is off, so z2 keeps it.
     Then BGP route in "z2" has "10.0.0.1/32"
 

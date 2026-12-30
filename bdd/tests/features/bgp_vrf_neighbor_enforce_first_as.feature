@@ -7,12 +7,14 @@ Feature: Per-VRF BGP neighbor enforce-first-as
   So that the RFC 4271 first-AS check runs on the per-VRF CE receive path,
   exactly as on a global eBGP neighbor — not silently skipped.
 
-  CE1 advertises two routes over one eBGP session:
-   * 10.0.1.1/32 — an outbound route-map prepends a FOREIGN AS (65099), so
-     it arrives as "65099 65001"; the left-most AS (65099) is not CE1's
-     remote-as (65001), so enforce-first-as must drop it.
-   * 10.0.1.2/32 — advertised normally ("65001"), left-most AS matches, so
-     it is accepted. The control that proves enforce-first-as isn't just
+  CE1 advertises two routes over one eBGP session. It treats PE1 as a
+  route-server client, so it does not put its own AS in the AS_PATH, and
+  its outbound route-map decides which AS is first:
+   * 10.0.1.1/32 — a FOREIGN AS (65099), so it arrives as "65099"; the
+     left-most AS is not CE1's remote-as (65001), so enforce-first-as must
+     drop it.
+   * 10.0.1.2/32 — CE1's own AS ("65001"), left-most AS matches, so it is
+     accepted. The control that proves enforce-first-as isn't just
      dropping everything.
 
   Test Topology (2 namespaces):
@@ -38,7 +40,9 @@ Feature: Per-VRF BGP neighbor enforce-first-as
 
   Scenario: enforce-first-as drops the foreign-first-AS route
     Given the test topology exists
-    Then show command "show bgp vrf vrf-cust" in namespace "pe1" should not contain "10.0.1.1/32"
+    # CE1 has sent it.
+    Then show command "show bgp neighbor 10.1.0.1 advertised-routes" in namespace "ce1" should eventually contain "10.0.1.1/32"
+    And show command "show bgp vrf vrf-cust" in namespace "pe1" should not contain "10.0.1.1/32"
 
   Scenario: Teardown topology
     Given the test topology exists

@@ -45,6 +45,18 @@ egress transform changes to **strip, then prepend**:
 
 `z3` receives `100`, with no trace of the customer's private AS.
 
+Both steps come after the outbound policy, as in FRR. The policy still
+sees `65001` and can match on it, and `match as-path ^$` does not take
+the customer's route for one that `z2` originates. A private AS that the
+policy itself prepends is removed as well.
+
+> **A public AS prepended by the policy turns the bare form off.** The
+> bare form acts only on a path of private ASes alone, and it looks at
+> the path that the policy leaves. If the outbound policy prepends the
+> public AS `100` to the path `65001`, the path is mixed, nothing is
+> removed, and the neighbor sees `65001`. FRR does the same. Use
+> `remove-private-as all` on a neighbor whose outbound policy prepends.
+
 ### The neighbor's own AS is always kept
 
 If the AS being stripped happens to be the **neighbor's own** AS, it is

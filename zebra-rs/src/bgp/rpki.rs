@@ -263,8 +263,8 @@ pub fn signalled_state(attr: &BgpAttr) -> Option<RpkiState> {
 }
 
 /// RFC 8097 §2, `rpki send-state-community`: the state to send a
-/// neighbor `prefix` with, `attr` being the route as built for it (before
-/// outbound policy). While this router has VRPs, the state of the route
+/// neighbor `prefix` with, `attr` being the route as it is sent, after
+/// outbound policy. While this router has VRPs, the state of the route
 /// as the neighbor gets it — looked up now, from the AS_PATH it is sent
 /// (RFC 8893, as [`egress_validity`]), not read from the row: after a
 /// change of VRPs the routes are sent again before the shards have

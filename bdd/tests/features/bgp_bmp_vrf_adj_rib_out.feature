@@ -35,10 +35,11 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out of the neighbors of a VRF
                      h1   the station, 192.168.50.3, TCP 5000
   ```
   vrf-a originates 10.21.1.0/24, 10.21.2.0/24 and 10.21.3.0/24. pe1's
-  outbound policy toward ce1 denies the second and puts AS 65099 in
-  front of the path of the third. vrf-b originates 10.21.1.0/24 too, and
-  10.22.1.0/24, and sends ce2 both as they are. Each CE announces a
-  prefix of its own, which is not sent back to it.
+  outbound policy toward ce1 denies the second and prepends AS 65099
+  to the path of the third (pe1's own AS goes in front of that).
+  vrf-b originates 10.21.1.0/24 too, and 10.22.1.0/24, and sends ce2 both
+  as they are. Each CE announces a prefix of its own, which is not sent
+  back to it.
 
   # The station starts after the routers have converged, so everything it
   # is told at first comes from the dump.
@@ -65,7 +66,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out of the neighbors of a VRF
     # What each CE holds of pe1, as its own command says it: ce1 has the
     # path policy changed and not the route policy denied; ce2 has both
     # of its VRF's routes.
-    And show command "show bgp neighbor 10.1.0.1 received-routes" in namespace "ce1" should eventually contain "65099 65000"
+    And show command "show bgp neighbor 10.1.0.1 received-routes" in namespace "ce1" should eventually contain "65000 65099"
     And show command "show bgp neighbor 10.1.0.1 received-routes" in namespace "ce1" should eventually contain "10.21.1.0/24"
     And show command "show bgp neighbor 10.1.0.1 received-routes" in namespace "ce2" should eventually contain "10.22.1.0/24"
     And show command "show bgp neighbor 10.1.0.1 received-routes" in namespace "ce2" should eventually contain "10.21.1.0/24"
@@ -81,7 +82,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out of the neighbors of a VRF
     # O flag: as it leaves, with pe1's AS in front and pe1 as the next
     # hop, and the path policy changed.
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=10.1.0.2 peer_type=1 as=65001 bgp_id=10.0.1.1 time=zero rd=0000fde800000001 view=out announce=10.21.1.0/24 as_path=65000 next_hop=10.1.0.1"
-    And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should eventually contain "rd=0000fde800000001 view=out announce=10.21.3.0/24 as_path=65099_65000 next_hop=10.1.0.1"
+    And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should eventually contain "rd=0000fde800000001 view=out announce=10.21.3.0/24 as_path=65000_65099 next_hop=10.1.0.1"
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=10.1.0.2 peer_type=2 as=65002 bgp_id=10.0.2.1 time=zero rd=0000000000000002 view=out announce=10.22.1.0/24 as_path=65000 next_hop=10.1.0.1"
     # Each table is closed with its End-of-RIB.
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should eventually contain "rd=0000fde800000001 view=out eor=ipv4"
@@ -91,7 +92,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out of the neighbors of a VRF
     # VRFs originate is in each table.
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=10.1.0.2@0000fde800000001/out routes=2 eor=ipv4 prefixes=10.21.1.0/24,10.21.3.0/24"
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=10.1.0.2@0000000000000002/out routes=2 eor=ipv4 prefixes=10.21.1.0/24,10.22.1.0/24"
-    And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=10.1.0.2@0000fde800000001/out route=10.21.3.0/24 as_path=65099_65000 next_hop=10.1.0.1"
+    And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=10.1.0.2@0000fde800000001/out route=10.21.3.0/24 as_path=65000_65099 next_hop=10.1.0.1"
     # Two tables, both of neighbors of a VRF: the default instance has
     # no neighbor, nothing is told under peer type 0, and nothing of the
     # Adj-RIBs-In, which the target is not shown.
@@ -161,8 +162,8 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out of the neighbors of a VRF
     When I apply command "set router bgp neighbor 10.1.0.1 enabled true" in namespace "ce1"
     Then BGP session in "ce1" to "10.1.0.1" should eventually be "Established"
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=10.1.0.2@0000fde800000001/out routes=2 eor=none prefixes=10.21.2.0/24,10.21.3.0/24"
-    And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should eventually contain "time=set rd=0000fde800000001 view=out announce=10.21.3.0/24 as_path=65099_65000 next_hop=10.1.0.1"
-    And show command "show bgp neighbor 10.1.0.1 received-routes" in namespace "ce1" should eventually contain "65099 65000"
+    And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should eventually contain "time=set rd=0000fde800000001 view=out announce=10.21.3.0/24 as_path=65000_65099 next_hop=10.1.0.1"
+    And show command "show bgp neighbor 10.1.0.1 received-routes" in namespace "ce1" should eventually contain "65000 65099"
     # The table was emptied and filled again without one withdrawal.
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should not contain "withdraw=10.21.3.0/24"
     And command "cat /tmp/bgp_bmp_vrf_adj_rib_out.log" in namespace "h1" should not contain "withdraw=10.21.2.0/24"

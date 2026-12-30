@@ -19,11 +19,10 @@ So a peer that forwards routes without prepending its own AS first is not truste
 
 ## Notes
 
-z1 originates 10.0.0.1/32. It also runs an outbound route-map toward z2
-that prepends a *foreign* AS (65099). zebra-rs applies the mandatory
-eBGP local-AS prepend first ("65001"), then the route-map prepend lands
-65099 left-most, so z2 receives AS_PATH "65099 65001". The left-most AS
-is 65099, not z1's own AS 65001.
+z1 originates 10.0.0.1/32. It treats z2 as a route-server client, so it
+does not put its own AS in the AS_PATH it sends, and it runs an outbound
+route-map toward z2 that prepends a *foreign* AS (65099): z2 receives
+AS_PATH "65099". The left-most AS is 65099, not z1's own AS 65001.
 
 Normally z2 accepts that route (AS 65002 is not in the path, so there is
 no loop). With `enforce-first-as` on z2's session toward z1, z2 instead

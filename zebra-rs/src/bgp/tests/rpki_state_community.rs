@@ -532,6 +532,38 @@ async fn an_originated_route_is_sent_with_its_state() {
     }
 }
 
+/// The state is that of the path as it is sent, after the outbound
+/// policy: an AS prepended to a route this router originates goes behind
+/// this router's AS, and is the origin AS the neighbor sees.
+#[tokio::test]
+async fn an_as_the_policy_prepends_is_the_origin_the_state_is_of() {
+    use crate::policy::{AsPathPrependConfig, PolicyAction, PolicyList};
+    let mut prepend = PolicyList::default();
+    prepend.entry(10).action = PolicyAction::Permit;
+    prepend.entry(10).set_as_path_prepend = Some(AsPathPrependConfig {
+        asn: 65099,
+        repeat: 1,
+    });
+    for n in SHARDS {
+        let mut lab = Lab::with_addresses(n);
+        lab.vrps(&[("192.0.2.0/24", 24, 65000), ("2001:db8:1::/48", 48, 65000)])
+            .await;
+        let plain = lab.peer("10.0.0.4", 65004, send);
+        let prepended = lab.peer("10.0.0.5", 65005, |peer| {
+            send(peer);
+            bind(peer, V4U, InOut::Output, prepend.clone());
+            bind(peer, V6U, InOut::Output, prepend.clone());
+        });
+        for prefix in [P4, P6] {
+            lab.network(prefix).await;
+            let state = |to| sent_states(&lab, prefix, to);
+            assert_eq!(state(plain), ["rpki-state:valid"], "{prefix} at N={n}");
+            let got = state(prepended);
+            assert_eq!(got, ["rpki-state:invalid"], "{prefix} at N={n}");
+        }
+    }
+}
+
 /// Only IPv4 and IPv6 unicast routes have a state: a VPNv6 route goes to
 /// a neighbor with the setting without the community, where an IPv6
 /// unicast route to the same prefix gets it.

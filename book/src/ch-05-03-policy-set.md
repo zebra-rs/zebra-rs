@@ -381,6 +381,17 @@ when omitted. The ASN to prepend is independent of the local
 ASN — typically an operator prepends their own ASN, but the
 schema doesn't enforce that.
 
+In an outbound policy toward an eBGP neighbor, the prepended ASNs go
+**behind** this router's own AS, which it adds after the policy, as FRR
+does. The policy above on AS 65001 sends `65001 65001 65001 65001` for a
+route that the router originates. The neighbor therefore always sees this
+router's AS first, which its first-AS check
+([`enforce-first-as`](ch-02-15-bgp-enforce-first-as.md)) needs.
+
+Take care with an ASN that is not your own: on a route that this router
+originates it becomes the last AS of the path, which is the origin AS
+that RPKI origin validation checks.
+
 ## Apply order within a single entry
 
 When an entry has several `set` clauses, they apply in this

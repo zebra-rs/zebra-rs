@@ -44,7 +44,8 @@ the egress transform changes to **replace, then prepend**:
 `ce2` receives `65002 65002`, finds no occurrence of its own AS 65001,
 and installs the route. The replacement happens **before** the prepend;
 doing it the other way around would leave the neighbor's AS in the path
-and re-introduce the loop.
+and re-introduce the loop. Both come after the outbound policy, which
+sees the path with `65001` in it.
 
 This is the send-side counterpart to
 [`allowas-in`](ch-02-13-bgp-allowas-in.md), which relaxes the same loop

@@ -1,0 +1,36 @@
+# n checks that the first AS of each path is the one of r, in AS 65001.
+interface:
+- if-name: i1
+  ipv4:
+    address: 10.2.0.2/24
+  ipv6:
+    address: 2001:db8:a2::2/64
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 3.3.3.3
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.2.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      timers:
+        connect-retry-time: 3
+      enforce-first-as: {}
+    - remote-address: 2001:db8:a2::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 65001
+      timers:
+        connect-retry-time: 3
+      enforce-first-as: {}

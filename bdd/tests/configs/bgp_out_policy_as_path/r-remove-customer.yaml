@@ -1,0 +1,84 @@
+# Only the routes that AS 64512 originates go to n, and private ASes are
+# taken out of the paths sent to n.
+as-path-set:
+- name: PATH
+  members:
+  - "_64512$"
+policy:
+- name: TO-N
+  entry:
+  - number: 10
+    action: permit
+    match:
+      as-path: PATH
+interface:
+- if-name: i1
+  ipv4:
+    address: 10.1.0.2/24
+  ipv6:
+    address: 2001:db8:a1::2/64
+- if-name: i2
+  ipv4:
+    address: 10.2.0.1/24
+  ipv6:
+    address: 2001:db8:a2::1/64
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 2.2.2.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 10.1.0.1
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      enabled: true
+      remote-as: 64512
+      timers:
+        connect-retry-time: 3
+    - remote-address: 2001:db8:a1::1
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+      enabled: true
+      remote-as: 64512
+      timers:
+        connect-retry-time: 3
+    - remote-address: 10.2.0.2
+      afi-safi:
+      - name: ipv4
+        enabled: true
+        policy:
+          out: TO-N
+      enabled: true
+      remote-as: 65002
+      timers:
+        connect-retry-time: 3
+      remove-private-as:
+        all: null
+    - remote-address: 2001:db8:a2::2
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: ipv6
+        enabled: true
+        policy:
+          out: TO-N
+      enabled: true
+      remote-as: 65002
+      timers:
+        connect-retry-time: 3
+      remove-private-as:
+        all: null
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.65.0.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:65::/48

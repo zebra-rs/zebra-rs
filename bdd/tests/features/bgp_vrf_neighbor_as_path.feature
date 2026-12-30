@@ -50,7 +50,7 @@ Feature: Per-VRF BGP neighbor AS-path knobs (allowas-in, as-override, remove-pri
 
   Scenario: allowas-in accepts a CE route carrying the PE's own AS
     # CE1 prepends 65000 (PE1's AS) onto 10.0.1.9/32, so it arrives as
-    # "65000 65001". The RFC 4271 loop check would drop it; allowas-in on
+    # "65001 65000". The RFC 4271 loop check would drop it; allowas-in on
     # the CE1 neighbor permits it into the VRF Loc-RIB. (The un-prepended
     # 10.0.1.1/32 lands regardless — it is the sanity control.)
     Given the test topology exists
