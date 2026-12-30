@@ -79,6 +79,17 @@ Feature: An outbound policy sees the AS_PATH before this router changes it
     And BGP route in "n" has "10.64.0.0/24" with "as_path" value "65001 65099 64512"
     And BGP route in "n" has "2001:db8:64::/48" with "as_path" value "65001 65099 64512"
 
+  # Only the AS changes in the second commit. The count went back to 1.
+  Scenario: Another AS is prepended as many times as the one before it
+    Given the test topology exists
+    When I apply command "set policy TO-N-PREPEND entry 10 set as-path-prepend repeat 2" in namespace "r"
+    Then show command "show bgp ipv4" in namespace "n" should eventually contain "65001 65099 65099 64512"
+    When I apply command "set policy TO-N-PREPEND entry 10 set as-path-prepend asn 65098" in namespace "r"
+    Then show command "show bgp ipv4" in namespace "n" should eventually contain "65001 65098"
+    When I wait 3 seconds for BGP to operate
+    Then BGP route in "n" has "10.65.0.0/24" with "as_path" value "65001 65098 65098"
+    And BGP route in "n" has "10.64.0.0/24" with "as_path" value "65001 65098 65098 64512"
+
   # With AS 64512 taken out, the path of c's route is empty too. The policy
   # has seen it before that. The two scenarios are each other's control:
   # each lets in the route the other keeps back.
