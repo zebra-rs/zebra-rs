@@ -7242,7 +7242,9 @@ module config {
                is prepended `repeat` times — equivalent to IOS-XR's
                `prepend as-path NUM repeats N` and the typical
                BGP traffic-engineering knob for biasing best-path
-               selection on the receiver.";
+               selection on the receiver. In an outbound policy toward
+               an eBGP neighbor the router's own AS goes in front of
+               it: it is added after the policy.";
             leaf "asn" {
               ext:help "AS number to prepend";
               type inet:as-number;

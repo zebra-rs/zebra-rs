@@ -29,11 +29,12 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
 
   z1 originates 10.1.1.0/24, 10.1.2.0/24, 10.1.3.0/24 and
   2001:db8:1::/48. Its outbound policy toward z2 denies 10.1.2.0/24 and
-  puts AS 65099 in front of the path of 10.1.3.0/24. z3 has no policy
-  and is sent path identifiers (RFC 7911): the station reads the UPDATEs
-  of each neighbor as the OPENs of its Peer Up say, so a route sent to z3
-  has a `path_id`, and one sent to z2 has none. z2 announces 10.2.1.0/24
-  and z3 10.3.1.0/24, which z1 sends on to the other.
+  prepends AS 65099 to the path of 10.1.3.0/24 (z1's own AS goes in
+  front of that). z3 has no policy and is sent path identifiers (RFC
+  7911): the station reads the UPDATEs of each neighbor as the OPENs of
+  its Peer Up say, so a route sent to z3 has a `path_id`, and one sent to
+  z2 has none. z2 announces 10.2.1.0/24 and z3 10.3.1.0/24, which z1
+  sends on to the other.
 
   Test Topology:
   ```
@@ -73,7 +74,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
     # What the neighbors hold of z1, as their own commands say it: z2 has
     # the path policy changed and not the route policy denied; z3 has
     # that one.
-    And show command "show bgp neighbor 192.168.50.1 received-routes" in namespace "z2" should eventually contain "65099 65001"
+    And show command "show bgp neighbor 192.168.50.1 received-routes" in namespace "z2" should eventually contain "65001 65099"
     And show command "show bgp neighbor 192.168.50.1 received-routes" in namespace "z2" should eventually contain "10.3.1.0/24"
     And show command "show bgp neighbor 192.168.50.1 received-routes ipv6" in namespace "z2" should eventually contain "2001:db8:1::/48"
     And show command "show bgp neighbor 192.168.50.1 received-routes" in namespace "z3" should eventually contain "10.1.2.0/24"
@@ -93,7 +94,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
     # and z1 as the next hop; the path policy changed; z3's route, sent
     # on; and each family closed.
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "conn=1 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=zero view=out announce=10.1.1.0/24 as_path=65001 next_hop=192.168.50.1"
-    And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=zero view=out announce=10.1.3.0/24 as_path=65099_65001 next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=zero view=out announce=10.1.3.0/24 as_path=65001_65099 next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=zero view=out announce=10.3.1.0/24 as_path=65001_65003 next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=zero view=out announce=2001:db8:1::/48 as_path=65001 next_hop=2001:db8:50::1"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=zero view=out eor=ipv4"
@@ -109,7 +110,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
     # carry.
     And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out routes=4 eor=ipv4,ipv6 prefixes=10.1.1.0/24,10.1.3.0/24,10.3.1.0/24,2001:db8:1::/48"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out routes=4 eor=ipv4 prefixes=10.1.1.0/24#1,10.1.2.0/24#1,10.1.3.0/24#1,10.2.1.0/24#1"
-    And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out route=10.1.3.0/24 as_path=65099_65001 next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out route=10.1.3.0/24 as_path=65001_65099 next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out route=10.1.3.0/24 path_id=1 as_path=65001 next_hop=192.168.50.1"
     # Nothing was asked of the Adj-RIBs-In, and nothing of them is sent.
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should not contain "view=pre"
@@ -168,8 +169,8 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
     Then command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=out announce=10.1.2.0/24 as_path=65001 next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out routes=4 eor=ipv4,ipv6 prefixes=10.1.2.0/24,10.1.3.0/24,10.3.1.0/24,2001:db8:1::/48"
     When I apply command "set prefix-set Z2-PREPENDED prefixes 10.1.2.0/24" in namespace "z1"
-    Then command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=out announce=10.1.2.0/24 as_path=65099_65001 next_hop=192.168.50.1"
-    And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out route=10.1.2.0/24 as_path=65099_65001 next_hop=192.168.50.1"
+    Then command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=out announce=10.1.2.0/24 as_path=65001_65099 next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out route=10.1.2.0/24 as_path=65001_65099 next_hop=192.168.50.1"
     When I run "clear bgp ipv4 neighbor 192.168.50.2 soft out" in namespace "z1"
     And I apply command "delete prefix-set Z2-DENIED prefixes 10.1.1.0/24" in namespace "z1"
     Then command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=out announce=10.1.1.0/24 as_path=65001 next_hop=192.168.50.1"
@@ -201,7 +202,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
     When I apply command "set router bgp neighbor 192.168.50.1 enabled true" in namespace "z2"
     Then BGP session in "z1" to "192.168.50.2" should eventually be "Established"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.2/out routes=5 eor=none prefixes=10.1.1.0/24,10.1.2.0/24,10.1.3.0/24,10.3.1.0/24,2001:db8:1::/48"
-    And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=out announce=10.1.3.0/24 as_path=65099_65001 next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "bgp_id=2.2.2.2 time=set view=out announce=10.1.3.0/24 as_path=65001_65099 next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=1 table=192.168.50.4/out routes=4 eor=ipv4 prefixes=10.1.1.0/24#1,10.1.2.0/24#1,10.1.3.0/24#1,10.2.1.0/24#1"
     And show command "show bgp neighbor 192.168.50.1 received-routes" in namespace "z2" should eventually contain "10.3.1.0/24"
     # The table was emptied and filled again without one withdrawal.
@@ -217,7 +218,7 @@ Feature: BGP Monitoring Protocol — the Adj-RIBs-Out, after policy (RFC 8671)
     When I execute "touch /tmp/bgp_bmp_adj_rib_out.log.close" in namespace "h1"
     Then command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "conn=1 type=closed"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "conn=2 type=initiation"
-    And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=zero view=out announce=10.1.2.0/24 as_path=65099_65001 next_hop=192.168.50.1"
+    And command "cat /tmp/bgp_bmp_adj_rib_out.log" in namespace "h1" should eventually contain "conn=2 type=route_monitoring peer=192.168.50.2 peer_type=0 as=65002 bgp_id=2.2.2.2 time=zero view=out announce=10.1.2.0/24 as_path=65001_65099 next_hop=192.168.50.1"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.2/out routes=5 eor=ipv4,ipv6 prefixes=10.1.1.0/24,10.1.2.0/24,10.1.3.0/24,10.3.1.0/24,2001:db8:1::/48"
     And command "cat /tmp/bgp_bmp_adj_rib_out.log.rib" in namespace "h1" should eventually contain "conn=2 table=192.168.50.4/out routes=4 eor=ipv4 prefixes=10.1.1.0/24#1,10.1.2.0/24#1,10.1.3.0/24#1,10.2.1.0/24#1"
     And show command "show bgp bmp" in namespace "z1" should eventually contain "Adj-RIB-Out: initial dump complete, 9 routes"

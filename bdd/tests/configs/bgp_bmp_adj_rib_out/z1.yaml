@@ -1,5 +1,5 @@
 # What z1 holds is not what it sends z2: one prefix is denied, one has an
-# AS put in front of its path, the rest go as they are. The Adj-RIB-Out a
+# AS prepended to its path, the rest go as they are. The Adj-RIB-Out a
 # station is shown of z2 is what is left.
 prefix-set:
 - name: Z2-DENIED

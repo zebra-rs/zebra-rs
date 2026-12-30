@@ -1,5 +1,5 @@
-# PE1 (AS 65000) — CE1 neighbor has `enforce-first-as`. CE1 prepends a
-# FOREIGN AS (65099) in front of its own on 10.0.1.1/32, so that route
+# PE1 (AS 65000) — CE1 neighbor has `enforce-first-as`. CE1 sends
+# 10.0.1.1/32 with a FOREIGN AS (65099) and not its own, so that route
 # arrives with a left-most AS that is NOT the peer's remote-as (65001) and
 # must be dropped; 10.0.1.2/32 arrives normally (left-most 65001) and is
 # accepted. Regression target: enforce-first-as is an INBOUND eBGP check —

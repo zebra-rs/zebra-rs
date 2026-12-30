@@ -8,7 +8,9 @@ CE UPDATE whose left-most AS is not the CE's own AS
 So that the RFC 4271 first-AS check runs on the per-VRF CE receive path,
 exactly as on a global eBGP neighbor — not silently skipped.
 
-CE1 advertises two routes over one eBGP session:
+CE1 advertises two routes over one eBGP session. It treats PE1 as a
+route-server client, so it does not put its own AS in the AS_PATH, and
+its outbound route-map decides which AS is first:
 
 ## Test Topology
 

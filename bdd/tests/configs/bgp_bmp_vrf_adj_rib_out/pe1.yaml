@@ -9,8 +9,8 @@
 # distinguisher is there for.
 #
 # Each VRF originates its own routes. Outbound policy toward vrf-a's CE
-# denies 10.21.2.0/24 and puts AS 65099 in front of the path of
-# 10.21.3.0/24.
+# denies 10.21.2.0/24 and prepends AS 65099 to the path of 10.21.3.0/24;
+# pe1's own AS goes in front of that.
 vrf:
 - name: vrf-a
 - name: vrf-b

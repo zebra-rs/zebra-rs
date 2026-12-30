@@ -163,6 +163,39 @@ policy DROP-65003-TRANSIT {
 `_65003_` matches AS 65003 anywhere in the path without also matching
 `650030` or `165003` — see below for why.
 
+An **outbound** policy sees the AS_PATH that this router holds, before
+the router changes it for the neighbor. As in FRR, the changes come after
+the policy: `remove-private-as`, `as-override`, and last the router's own
+AS in front (with the `local-as` substitute). So toward an eBGP neighbor:
+
+- `^$` matches the routes that this router originates, and no other. This
+  is the usual filter of a network that must not pass on what it has
+  learned:
+
+  ```console
+  as-path-set ORIGINATED-HERE {
+      members {
+          ^$;
+      }
+  }
+
+  policy TO-UPSTREAM {
+      entry 10 {
+          action permit;
+          match {
+              as-path ORIGINATED-HERE;
+          }
+      }
+  }
+  ```
+
+- A pattern with this router's own AS, such as `^65001_` on AS 65001,
+  does not match the routes it originates.
+- A private AS that `remove-private-as` takes out is there to be matched.
+
+`match as-path-len` and `match as-path-len-uniq` count the same path,
+without the AS that this router adds.
+
 #### AS-path regex syntax
 
 The AS_PATH is rendered as a space-separated list of ASNs — for

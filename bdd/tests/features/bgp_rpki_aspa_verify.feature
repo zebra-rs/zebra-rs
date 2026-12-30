@@ -70,10 +70,11 @@ Feature: BGP AS_PATH verification against the ASPA records
   10.4.0.0/24       z4    65004              not verified: no role toward z4
   ```
 
-  z1 puts AS 65009 in front of its own AS on the two prefixes with a 9,
-  as if AS 65009 had passed them on. A record of AS 65009 that does not
-  name AS 65002 then makes their path invalid for a route that comes
-  from a customer: AS 65009 did not send it up to AS 65002.
+  z2 puts AS 65009 in front of z1's AS on the two prefixes with a 9, as
+  it takes them in, as if AS 65009 had passed them on. A record of
+  AS 65009 that does not name AS 65002 then makes their path invalid for
+  a route that comes from a customer: AS 65009 did not send it up to AS
+  65002.
 
   Config files:
   - z1.yaml: AS 65001, originates the four prefixes.

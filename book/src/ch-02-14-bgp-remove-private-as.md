@@ -45,6 +45,11 @@ egress transform changes to **strip, then prepend**:
 
 `z3` receives `100`, with no trace of the customer's private AS.
 
+Both steps come after the outbound policy, as in FRR. The policy still
+sees `65001` and can match on it, and `match as-path ^$` does not take
+the customer's route for one that `z2` originates. A private AS that the
+policy itself prepends is removed as well.
+
 ### The neighbor's own AS is always kept
 
 If the AS being stripped happens to be the **neighbor's own** AS, it is
