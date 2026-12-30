@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::{Error, Result};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -9,7 +9,7 @@ use crate::config::{
 
 use super::{
     AsPathSetConfig, CommunitySetConfig, ExtCommunitySetConfig, KeyChain, KeyChainScope,
-    KeyChainSetConfig, LargeCommunitySetConfig, PolicyConfig, PolicyList, PrefixSet,
+    KeyChainSetConfig, LargeCommunitySetConfig, PolicyConfig, PolicyEntry, PolicyList, PrefixSet,
     PrefixSetConfig, policy_entry_sync,
 };
 
@@ -489,25 +489,16 @@ impl Policy {
                 }
             }
             ConfigOp::CommitEnd => {
-                // Capture which names are about to be touched directly,
-                // before any of the per-set commits drain their caches.
-                // Used after the direct syncs to find policies that
-                // reference these sets indirectly (via `match prefix-set
-                // X` etc.) and re-fire their watchers — without this
-                // step, BGP peers attached to such policies wouldn't
-                // see updates that flow through indirection.
-                let changed_prefix_sets: std::collections::BTreeSet<String> =
-                    self.prefix_config.cache.keys().cloned().collect();
-                let changed_community_sets: std::collections::BTreeSet<String> =
-                    self.community_config.cache.keys().cloned().collect();
-                let changed_ext_community_sets: std::collections::BTreeSet<String> =
-                    self.ext_community_config.cache.keys().cloned().collect();
-                let changed_large_community_sets: std::collections::BTreeSet<String> =
-                    self.large_community_config.cache.keys().cloned().collect();
-                let changed_as_path_sets: std::collections::BTreeSet<String> =
-                    self.as_path_config.cache.keys().cloned().collect();
-                let changed_policies: std::collections::BTreeSet<String> =
-                    self.policy_config.cache.keys().cloned().collect();
+                // Capture which sets are about to change, before the
+                // per-set commits drain their caches: a policy that uses
+                // one of them has to be resolved anew, edited or not.
+                let changed = ChangedSets {
+                    prefix: self.prefix_config.cache.keys().cloned().collect(),
+                    community: self.community_config.cache.keys().cloned().collect(),
+                    ext_community: self.ext_community_config.cache.keys().cloned().collect(),
+                    large_community: self.large_community_config.cache.keys().cloned().collect(),
+                    as_path: self.as_path_config.cache.keys().cloned().collect(),
+                };
 
                 // Sync prefix-set.
                 let syncer = PolicySyncer {
@@ -540,7 +531,11 @@ impl Policy {
                 // Sync as-path-set.
                 self.as_path_config.commit();
 
-                // Sync policy-list.
+                // Sync policy-list. The policies that use a changed set
+                // are resolved against it first and go through the same
+                // commit as the edited ones, which brings in the callers
+                // of both and sends each policy once.
+                let resynced = self.resync_users_of(&changed);
                 let syncer = PolicySyncer {
                     watch_map: &self.watch_policy,
                     clients: &self.clients,
@@ -548,34 +543,13 @@ impl Policy {
                 PolicyConfig::commit(
                     &mut self.policy_config.config,
                     &mut self.policy_config.cache,
+                    resynced,
                     &self.prefix_config,
                     &self.community_config,
                     &self.ext_community_config,
                     &self.large_community_config,
                     &self.as_path_config,
                     syncer,
-                );
-
-                // Cascade: a policy that wasn't itself edited may still
-                // be stale if any of the prefix/community/as-path sets
-                // it references were updated. Re-resolve those policies
-                // against the freshly-committed sets and notify their
-                // watchers so attached peers re-evaluate Adj-RIB-In.
-                cascade_indirect_policy_updates(
-                    &mut self.policy_config.config,
-                    &self.prefix_config,
-                    &self.community_config,
-                    &self.ext_community_config,
-                    &self.large_community_config,
-                    &self.as_path_config,
-                    &self.watch_policy,
-                    &self.clients,
-                    &changed_prefix_sets,
-                    &changed_community_sets,
-                    &changed_ext_community_sets,
-                    &changed_large_community_sets,
-                    &changed_as_path_sets,
-                    &changed_policies,
                 );
             }
             _ => {}
@@ -610,89 +584,65 @@ impl Policy {
     }
 }
 
-/// Re-resolve and re-fire policies that *indirectly* reference any
-/// of the changed sets, skipping policies that were already directly
-/// committed in this same batch. This is what makes
-///
-///     set prefix-set hoge prefixes 2.2.2.2/32
-///
-/// reach a peer attached via `policy in <policy that matches
-/// prefix-set hoge>` — the prefix-set edit alone wouldn't fire
-/// `policy_list_update` for that policy without this cascade.
-#[allow(clippy::too_many_arguments)]
-fn cascade_indirect_policy_updates(
-    policy_config: &mut BTreeMap<String, PolicyList>,
-    prefix_config: &PrefixSetConfig,
-    community_config: &CommunitySetConfig,
-    ext_community_config: &ExtCommunitySetConfig,
-    large_community_config: &LargeCommunitySetConfig,
-    as_path_config: &AsPathSetConfig,
-    watch_policy: &BTreeMap<String, Vec<PolicyWatch>>,
-    clients: &BTreeMap<String, UnboundedSender<PolicyRx>>,
-    changed_prefix_sets: &std::collections::BTreeSet<String>,
-    changed_community_sets: &std::collections::BTreeSet<String>,
-    changed_ext_community_sets: &std::collections::BTreeSet<String>,
-    changed_large_community_sets: &std::collections::BTreeSet<String>,
-    changed_as_path_sets: &std::collections::BTreeSet<String>,
-    changed_policies: &std::collections::BTreeSet<String>,
-) {
-    if changed_prefix_sets.is_empty()
-        && changed_community_sets.is_empty()
-        && changed_ext_community_sets.is_empty()
-        && changed_large_community_sets.is_empty()
-        && changed_as_path_sets.is_empty()
-    {
-        return;
+/// The names of the sets that a commit changes, by kind.
+struct ChangedSets {
+    prefix: BTreeSet<String>,
+    community: BTreeSet<String>,
+    ext_community: BTreeSet<String>,
+    large_community: BTreeSet<String>,
+    as_path: BTreeSet<String>,
+}
+
+impl ChangedSets {
+    /// Does `entry` use one of them, in a `match` or in a `set`?
+    fn used_by(&self, entry: &PolicyEntry) -> bool {
+        let has = |sets: &BTreeSet<String>, name: Option<&String>| {
+            name.is_some_and(|name| sets.contains(name))
+        };
+        let set_community = entry.set_community.as_ref().map(|c| &c.name);
+        let set_ext_community = entry.set_ext_community.as_ref().map(|c| &c.name);
+        let set_large_community = entry.set_large_community.as_ref().map(|c| &c.name);
+        has(&self.prefix, entry.prefix_set_name.as_ref())
+            || has(&self.community, entry.community_set_name.as_ref())
+            || has(&self.community, set_community)
+            || has(&self.ext_community, entry.ext_community_set_name.as_ref())
+            || has(&self.ext_community, set_ext_community)
+            || has(
+                &self.large_community,
+                entry.large_community_set_name.as_ref(),
+            )
+            || has(&self.large_community, set_large_community)
+            || has(&self.as_path, entry.as_path_set_name.as_ref())
     }
-    for (name, policy_list) in policy_config.iter_mut() {
-        // Already fired by PolicyConfig::commit; the cache version
-        // already saw the updated sets via `policy_entry_sync`.
-        if changed_policies.contains(name) {
-            continue;
-        }
-        let needs_resync = policy_list.entry.values().any(|e| {
-            e.prefix_set_name
-                .as_ref()
-                .is_some_and(|n| changed_prefix_sets.contains(n))
-                || e.community_set_name
-                    .as_ref()
-                    .is_some_and(|n| changed_community_sets.contains(n))
-                || e.set_community
-                    .as_ref()
-                    .is_some_and(|c| changed_community_sets.contains(&c.name))
-                || e.ext_community_set_name
-                    .as_ref()
-                    .is_some_and(|n| changed_ext_community_sets.contains(n))
-                || e.large_community_set_name
-                    .as_ref()
-                    .is_some_and(|n| changed_large_community_sets.contains(n))
-                || e.as_path_set_name
-                    .as_ref()
-                    .is_some_and(|n| changed_as_path_sets.contains(n))
-        });
-        if !needs_resync {
-            continue;
-        }
-        policy_entry_sync(
-            policy_list,
-            prefix_config,
-            community_config,
-            ext_community_config,
-            large_community_config,
-            as_path_config,
-        );
-        if let Some(watches) = watch_policy.get(name) {
-            for watch in watches {
-                if let Some(tx) = clients.get(&watch.proto) {
-                    let _ = tx.send(PolicyRx::PolicyList {
-                        name: name.clone(),
-                        ident: watch.ident,
-                        policy_type: watch.policy_type,
-                        policy_list: Some(policy_list.clone()),
-                    });
-                }
+}
+
+impl Policy {
+    /// Resolve the policies that use one of the changed sets against the
+    /// sets as they are now, and return their names. This is what makes
+    ///
+    ///     set prefix-set hoge prefixes 2.2.2.2/32
+    ///
+    /// reach a peer whose policy matches prefix-set hoge. A policy that is
+    /// edited in the same commit is left to `PolicyConfig::commit`, which
+    /// resolves its new version.
+    fn resync_users_of(&mut self, changed: &ChangedSets) -> BTreeSet<String> {
+        let edited = &self.policy_config.cache;
+        let mut resynced = BTreeSet::new();
+        for (name, list) in self.policy_config.config.iter_mut() {
+            if edited.contains_key(name) || !list.entry.values().any(|e| changed.used_by(e)) {
+                continue;
             }
+            policy_entry_sync(
+                list,
+                &self.prefix_config,
+                &self.community_config,
+                &self.ext_community_config,
+                &self.large_community_config,
+                &self.as_path_config,
+            );
+            resynced.insert(name.clone());
         }
+        resynced
     }
 }
 
@@ -705,6 +655,10 @@ pub fn serve(mut policy: Policy) {
 #[cfg(test)]
 #[path = "tests/removed_match.rs"]
 mod removed_match_tests;
+
+#[cfg(test)]
+#[path = "tests/set_change.rs"]
+mod set_change_tests;
 
 #[cfg(test)]
 mod unregister_reply_tests {

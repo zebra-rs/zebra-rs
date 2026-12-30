@@ -633,10 +633,15 @@ impl PolicyConfig {
         }
     }
 
+    /// Take the edited policies of `cache` into `config` and send what
+    /// has changed. `resynced` names the policies that were not edited,
+    /// and have been resolved anew because a set they use has changed:
+    /// they, and whatever calls them, are sent as well.
     #[allow(clippy::too_many_arguments)]
     pub fn commit<S: crate::policy::Syncer>(
         config: &mut BTreeMap<String, PolicyList>,
         cache: &mut BTreeMap<String, PolicyList>,
+        resynced: std::collections::BTreeSet<String>,
         prefix_config: &PrefixSetConfig,
         community_config: &CommunitySetConfig,
         ext_community_config: &ExtCommunitySetConfig,
@@ -650,7 +655,7 @@ impl PolicyConfig {
         // batch had been resolved, so the caller would go out with
         // `call_policy: None` — denying — until something unrelated
         // touched it again.
-        let mut changed: std::collections::BTreeSet<String> = Default::default();
+        let mut changed = resynced;
         let mut removed: Vec<String> = Vec::new();
         while let Some((name, mut s)) = cache.pop_first() {
             if s.delete {
