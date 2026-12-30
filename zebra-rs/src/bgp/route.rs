@@ -24239,7 +24239,9 @@ impl Bgp {
     /// service `label` carried on the `BgpRib` (MPLS mode), or the
     /// SRv6 L3 Service TLV already attached to `attr` by
     /// `srv6_export_nexthop` (SRv6 mode, `srv6` names the next-hop and
-    /// the label the SID needs; `label` is unused). The route is
+    /// the label the SID needs; `label` is unused). With `vxlan` it is a
+    /// symmetric-IRB route to that VTEP and router MAC instead, `label` is
+    /// the L3VNI, and `srv6` and its SID have no part in it. The route is
     /// inserted into `local_rib.evpn` and advertised to peers that
     /// negotiated the (L2vpn, Evpn) AFI/SAFI — so this composes with,
     /// rather than replaces, the VPNv4/VPNv6 advertisement of the same
@@ -24266,6 +24268,8 @@ impl Bgp {
         // NLRI. Otherwise SRv6 (v6 SID nexthop) or MPLS/VXLAN-L2 (router-id).
         let nexthop = match (vxlan, srv6.map(|e| e.nexthop)) {
             (Some((vtep, rmac)), _) => {
+                // A gateway PE's VPN route beside this one has a SID.
+                attr.prefix_sid = None;
                 // RFC 8365 §5.1.2.4: the VXLAN Encapsulation EC, so a
                 // receiver selects the VXLAN data plane.
                 attr_add_ecom(&mut attr, evpn_encap_vxlan());
@@ -24338,13 +24342,17 @@ impl Bgp {
 
     /// Inverse of `evpn_originate_type5`: withdraw the EVPN Type-5
     /// advertisement for `(rd, net)` from `local_rib.evpn` and every
-    /// EVPN peer. Called from the VRF withdraw-export handlers.
+    /// EVPN peer, if there is one. Called from the VRF withdraw-export
+    /// handlers, and for a gateway PE's route that has no VTEP.
     pub fn evpn_withdraw_type5(&mut self, rd: RouteDistinguisher, net: IpNet) {
         let prefix = EvpnPrefix::IpPrefix {
             eth_tag: 0,
             prefix: net,
         };
-        let _ = self.local_rib.remove_evpn(rd, &prefix, 0, ORIGINATED_PEER);
+        let removed = self.local_rib.remove_evpn(rd, &prefix, 0, ORIGINATED_PEER);
+        if removed.is_empty() {
+            return;
+        }
         let _ = self.local_rib.select_best_path_evpn(&rd, &prefix);
         route_withdraw_evpn_to_peers(rd, prefix, &mut self.peers);
     }

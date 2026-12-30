@@ -182,7 +182,8 @@ pub struct BgpVrf {
     /// VRF; the matching AF_MPLS ILM pops this label and routes
     /// the inner packet into `vrf_tables[table_id]`.
     pub label: u32,
-    /// Inter-AS MPLS/VPN Option AB (`inter-as-hybrid`). When set, this
+    /// Inter-AS MPLS/VPN Option AB (`inter-as-hybrid`), or a gateway PE
+    /// between an EVPN fabric and a VPN core (`gateway-pe`). When set, this
     /// VRF re-exports the VPNv4 routes it *imports* (not just `network`/
     /// CE-learned routes) back into the global VPNv4 table, so an ASBR
     /// can relay a remote AS's VPN routes to its own PEs (and the other
@@ -191,7 +192,7 @@ pub struct BgpVrf {
     /// re-import loop is broken by `dispatch_import_v4`'s `skip_vrf` (the
     /// originating VRF is excluded) and by eBGP AS-path. Off by default,
     /// so non-hybrid VRF behaviour is unchanged.
-    pub inter_as_hybrid: bool,
+    pub reexport_imports: bool,
     /// Dedup pool for `BgpAttr` instances seen by this VRF's
     /// peers. Every per-VRF runtime gets its own pool (cheaper
     /// than threading a shared lock across the `!Send` boundary,
@@ -427,8 +428,8 @@ pub struct VrfExporter {
     /// this label so data-plane forwarding pops the label and
     /// looks the inner packet up in the matching VRF table.
     pub label: u32,
-    /// The VRF is `inter-as-hybrid` (Inter-AS Option AB) and re-exports
-    /// the routes it imports. An ordinary VRF never does (see
+    /// The VRF is `inter-as-hybrid` (Inter-AS Option AB) or `gateway-pe`
+    /// and re-exports the routes it imports. An ordinary VRF never does (see
     /// [`vrf_export_best_v4`]).
     pub reexport_imports: bool,
 }
@@ -506,7 +507,7 @@ pub fn vrf_emit_withdraw_v6(exporter: &VrfExporter, prefix: ipnet::Ipv6Net) {
 /// that PE withdraws (an import does not touch the export), and two PEs
 /// importing each other's copies would keep the prefix alive after both
 /// origins are gone. It exports its best own candidate instead, or
-/// nothing. An `inter-as-hybrid` VRF re-exports imports on purpose,
+/// nothing. An `inter-as-hybrid` or `gateway-pe` VRF does so on purpose,
 /// without their route targets, as its import path does.
 fn vrf_export_attr<'a, P: prefix_trie::Prefix + Copy>(
     exporter: &VrfExporter,
@@ -995,7 +996,7 @@ impl BgpVrf {
             asn,
             label,
             // Default off; `spawn_bgp_vrf` sets it from the VRF config.
-            inter_as_hybrid: false,
+            reexport_imports: false,
             attr_store: BgpAttrStore::new(),
             update_groups: super::super::update_group::empty_map(),
             interface_addrs: InterfaceAddrs::new(),
@@ -2587,7 +2588,7 @@ impl BgpVrf {
                     name: self.name.clone(),
                     tx: self.global_tx.clone(),
                     label: self.label,
-                    reexport_imports: self.inter_as_hybrid,
+                    reexport_imports: self.reexport_imports,
                 };
                 let mut top = BgpTop {
                     router_id: &self.router_id,
@@ -2918,13 +2919,13 @@ impl BgpVrf {
 
         // Inter-AS Option AB: relay this imported route back into the
         // global VPNv4 table (toward our PEs and the peer ASBR over the
-        // single MP-eBGP session). Ordinary VRFs leave `inter_as_hybrid`
+        // single MP-eBGP session). Ordinary VRFs leave `reexport_imports`
         // off and never re-export an import — the explicit hook here is
         // needed because the import path bypasses `route_update_ipv4`,
         // where the normal VRF→global export fires. The re-import loop is
         // broken by `dispatch_import_v4`'s `skip_vrf` (this VRF is
         // excluded from its own export's fan-out) and by eBGP AS-path.
-        if self.inter_as_hybrid {
+        if self.reexport_imports {
             let exporter = VrfExporter {
                 name: self.name.clone(),
                 tx: self.global_tx.clone(),
@@ -3026,7 +3027,7 @@ impl BgpVrf {
         // Inter-AS Option AB: mirror `handle_import_v4` — re-export the
         // replacement winner, or withdraw the global VPNv4 row when the
         // last candidate is gone.
-        if self.inter_as_hybrid {
+        if self.reexport_imports {
             let exporter = VrfExporter {
                 name: self.name.clone(),
                 tx: self.global_tx.clone(),
@@ -3180,7 +3181,7 @@ impl BgpVrf {
 
         // Inter-AS Option AB (VPNv6): re-export the imported route — see
         // `handle_import_v4`.
-        if self.inter_as_hybrid {
+        if self.reexport_imports {
             let exporter = VrfExporter {
                 name: self.name.clone(),
                 tx: self.global_tx.clone(),
@@ -3266,7 +3267,7 @@ impl BgpVrf {
 
         // Inter-AS Option AB (VPNv6): re-export the replacement winner or
         // withdraw the global row — see `handle_withdraw_import`.
-        if self.inter_as_hybrid {
+        if self.reexport_imports {
             let exporter = VrfExporter {
                 name: self.name.clone(),
                 tx: self.global_tx.clone(),
@@ -3826,7 +3827,7 @@ impl BgpVrf {
             name: self.name.clone(),
             tx: self.global_tx.clone(),
             label: self.label,
-            reexport_imports: self.inter_as_hybrid,
+            reexport_imports: self.reexport_imports,
         }
     }
 
@@ -8202,7 +8203,7 @@ mod tests {
         let prefix: ipnet::Ipv4Net = "10.5.0.0/24".parse().unwrap();
         let p = prefix.to_string();
         let (mut vrf, mut rx) = export_test_vrf("vrf-export-hybrid", 57);
-        vrf.inter_as_hybrid = true;
+        vrf.reexport_imports = true;
         vrf.originate_self_network_v4(prefix);
         let t = transport("192.0.2.1", 1001);
         vrf.handle_import_v4(rd, ImportSource::Vpn, prefix, imported_attr(), 100, &t);

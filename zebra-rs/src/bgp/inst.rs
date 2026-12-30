@@ -673,9 +673,9 @@ pub(crate) fn import_targets_v6(
 }
 
 /// Inter-AS Option AB: does the route's RT fall in the import set of any
-/// `inter-as-hybrid` VRF? Such a received route is propagated only by
-/// that VRF's re-export (an `Originated` row with next-hop-self), so the
-/// receive path marks it [`super::route::BgpRib::vrf_transit_only`] and
+/// `inter-as-hybrid` or `gateway-pe` VRF? Such a received route is
+/// propagated only by that VRF's re-export (an `Originated` row with
+/// next-hop-self), so the receive path marks it [`super::route::BgpRib::vrf_transit_only`] and
 /// the advertise path suppresses the transparent relay — otherwise the
 /// same prefix would reach a peer under several RDs and thrash the
 /// prefix-keyed VRF import.
@@ -687,7 +687,7 @@ pub(crate) fn rt_imported_by_hybrid_vrf_v4(
     !route_rts.is_empty()
         && vrf_index
             .values()
-            .any(|info| info.inter_as_hybrid && !info.import_rts_v4.is_disjoint(&route_rts))
+            .any(|info| info.reexport_imports && !info.import_rts_v4.is_disjoint(&route_rts))
 }
 
 /// VPNv6 counterpart of [`rt_imported_by_hybrid_vrf_v4`].
@@ -699,7 +699,7 @@ pub(crate) fn rt_imported_by_hybrid_vrf_v6(
     !route_rts.is_empty()
         && vrf_index
             .values()
-            .any(|info| info.inter_as_hybrid && !info.import_rts_v6.is_disjoint(&route_rts))
+            .any(|info| info.reexport_imports && !info.import_rts_v6.is_disjoint(&route_rts))
 }
 
 /// Kernel VRF master info as observed by `Bgp` via
@@ -724,13 +724,13 @@ pub struct RibKnownVrf {
     /// set is reserved for the MUP import dispatch follow-up.
     pub mup_import_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
     pub mup_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
-    /// Inter-AS Option AB: copied from the VRF's BGP config
-    /// (`inter_as_hybrid`). Lets the shared VPNv4/VPNv6 receive path
+    /// Inter-AS Option AB or a gateway PE: copied from the VRF's BGP
+    /// config (`reexports_imports`). Lets the shared VPNv4/VPNv6 receive path
     /// (which only borrows `rib_known_vrfs`, not the config map) tell
     /// whether a route's RT is imported by a hybrid VRF — and therefore
     /// must be propagated only via that VRF's re-export, not transparently
     /// relayed. See [`super::route::BgpRib::vrf_transit_only`].
-    pub inter_as_hybrid: bool,
+    pub reexport_imports: bool,
     /// The RIB has announced the VRF's deletion (`RibRx::VrfGoing`) and
     /// the deletion itself (`RibRx::VrfDel`, which takes the row away)
     /// has not followed yet. The row stays for what reads the route
@@ -5200,11 +5200,7 @@ impl Bgp {
         // Re-originate the Type-5 rows now that the VPNv4 borrow is released.
         for (prefix, mut attr, label) in type5_work {
             let srv6 = self.srv6_export_nexthop(vrf, &mut attr);
-            let (t5_label, vxlan) = match self.vxlan_type5(vrf) {
-                Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
-                None => (label, None),
-            };
-            self.evpn_originate_type5(rd, ipnet::IpNet::V4(prefix), attr, t5_label, srv6, vxlan);
+            self.export_type5(vrf, rd, ipnet::IpNet::V4(prefix), attr, label, srv6);
         }
     }
 
@@ -5317,11 +5313,7 @@ impl Bgp {
         // Re-originate the Type-5 (v6 inner) rows now that the borrow ended.
         for (prefix, mut attr, label) in type5_work {
             let srv6 = self.srv6_export_nexthop(vrf, &mut attr);
-            let (t5_label, vxlan) = match self.vxlan_type5(vrf) {
-                Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
-                None => (label, None),
-            };
-            self.evpn_originate_type5(rd, ipnet::IpNet::V6(prefix), attr, t5_label, srv6, vxlan);
+            self.export_type5(vrf, rd, ipnet::IpNet::V6(prefix), attr, label, srv6);
         }
     }
 
@@ -5700,10 +5692,7 @@ impl Bgp {
                 let vxlan_vrfs: Vec<String> = self
                     .vrfs
                     .iter()
-                    .filter(|(_, c)| {
-                        c.encapsulation == super::vrf_config::BgpVrfEncapsulation::Vxlan
-                            && c.l3vni == Some(vni)
-                    })
+                    .filter(|(_, c)| c.type5_vxlan() && c.l3vni == Some(vni))
                     .map(|(n, _)| n.clone())
                     .collect();
                 for vrf in vxlan_vrfs {
@@ -5733,6 +5722,18 @@ impl Bgp {
             RibRx::VxlanDel { vni } => {
                 if let Some(vtep_local) = self.local_vxlans.remove(&vni) {
                     self.evpn_withdraw_imet(vni, vtep_local);
+                }
+                // A gateway PE's Type-5 routes go with the device: there is
+                // no VTEP to send them to.
+                let gateways: Vec<String> = self
+                    .vrfs
+                    .iter()
+                    .filter(|(_, c)| c.gateway_pe && c.l3vni == Some(vni))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                for vrf in gateways {
+                    self.retag_vrf_exports_v4(&vrf);
+                    self.retag_vrf_exports_v6(&vrf);
                 }
                 self.evpn_vteps_sync();
                 // The removed L2VNI may have been the owner a parked VPWS
@@ -5850,10 +5851,10 @@ impl Bgp {
                         .as_ref()
                         .map(|p| p.mup_export_rts.clone())
                         .unwrap_or_default(),
-                    inter_as_hybrid: self
+                    reexport_imports: self
                         .vrfs
                         .get(&name)
-                        .map(|c| c.inter_as_hybrid)
+                        .map(|c| c.reexports_imports())
                         .unwrap_or(false),
                     going: false,
                 };
@@ -5929,10 +5930,10 @@ impl Bgp {
                 // them as separate messages and a slow
                 // `tokio::select!` could draw the RT message ahead
                 // of the VrfAdd).
-                let hybrid = self
+                let reexport_imports = self
                     .vrfs
                     .get(&name)
-                    .map(|c| c.inter_as_hybrid)
+                    .map(|c| c.reexports_imports())
                     .unwrap_or(false);
                 let membership = self.local_rtc_membership();
                 let entry = self.rib_known_vrfs.entry(name.clone()).or_default();
@@ -5949,7 +5950,7 @@ impl Bgp {
                 entry.export_rts_v6 = ipv6_export_rts;
                 entry.mup_import_rts = mup_import_rts;
                 entry.mup_export_rts = mup_export_rts;
-                entry.inter_as_hybrid = hybrid;
+                entry.reexport_imports = reexport_imports;
                 // Close the export / RT-learning race: a per-VRF route can
                 // be exported into `v4vpn`/`v6vpn` before this RT policy
                 // lands (the export reads `rib_known_vrfs` at emit time),
@@ -9213,13 +9214,41 @@ impl Bgp {
         Some(Srv6VpnExport { nexthop, label })
     }
 
+    /// Advertise a VRF's export of `net` as an EVPN Type-5 as well: over
+    /// VXLAN when the VRF's Type-5 routes use it ([`Self::vxlan_type5`]),
+    /// or else as its VPN route goes, with the service `label` or the SID
+    /// of `srv6`.
+    ///
+    /// The fabric of a gateway PE cannot use the core's encapsulation, so
+    /// without its L3VNI, router MAC or VTEP it has no Type-5: one that was
+    /// there is withdrawn. The VXLAN device's arrival brings it back.
+    fn export_type5(
+        &mut self,
+        vrf: &str,
+        rd: bgp_packet::RouteDistinguisher,
+        net: ipnet::IpNet,
+        attr: bgp_packet::BgpAttr,
+        label: u32,
+        srv6: Option<Srv6VpnExport>,
+    ) {
+        let (label, vxlan) = match self.vxlan_type5(vrf) {
+            Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
+            None if self.vrfs.get(vrf).is_some_and(|c| c.gateway_pe) => {
+                self.evpn_withdraw_type5(rd, net);
+                return;
+            }
+            None => (label, None),
+        };
+        self.evpn_originate_type5(rd, net, attr, label, srv6, vxlan);
+    }
+
     /// The `(l3vni, vtep, rmac)` for an EVPN symmetric-IRB (`encapsulation
-    /// vxlan`) VRF export, or `None` for a non-VXLAN VRF or one missing its
-    /// L3VNI / router-MAC / VTEP. The VTEP is the L3VNI vxlan device's local
+    /// vxlan` or `gateway-pe`) VRF export, or `None` for another VRF or one
+    /// missing its L3VNI / router-MAC / VTEP. The VTEP is the L3VNI vxlan device's local
     /// address, registered in `local_vxlans` by `api_vxlan_add`.
     fn vxlan_type5(&self, vrf: &str) -> Option<(u32, std::net::IpAddr, [u8; 6])> {
         let cfg = self.vrfs.get(vrf)?;
-        if cfg.encapsulation != super::vrf_config::BgpVrfEncapsulation::Vxlan {
+        if !cfg.type5_vxlan() {
             return None;
         }
         let l3vni = cfg.l3vni?;
@@ -9440,18 +9469,7 @@ impl Bgp {
                 // service label and (SRv6) Prefix-SID. Peer-gated by the
                 // L2VPN/EVPN AFI/SAFI, so it composes with the VPNv4 above.
                 if let Some(attr) = evpn_attr {
-                    let (t5_label, vxlan) = match self.vxlan_type5(&vrf) {
-                        Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
-                        None => (label, None),
-                    };
-                    self.evpn_originate_type5(
-                        rd,
-                        ipnet::IpNet::V4(prefix),
-                        attr,
-                        t5_label,
-                        srv6,
-                        vxlan,
-                    );
+                    self.export_type5(&vrf, rd, ipnet::IpNet::V4(prefix), attr, label, srv6);
                 }
             }
             super::vrf::BgpGlobalMsg::WithdrawExport { vrf, prefix } => {
@@ -9658,18 +9676,7 @@ impl Bgp {
 
                 // EVPN Type-5 (IPv6 prefix) — composes with VPNv6 above.
                 if let Some(attr) = evpn_attr {
-                    let (t5_label, vxlan) = match self.vxlan_type5(&vrf) {
-                        Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
-                        None => (label, None),
-                    };
-                    self.evpn_originate_type5(
-                        rd,
-                        ipnet::IpNet::V6(prefix),
-                        attr,
-                        t5_label,
-                        srv6,
-                        vxlan,
-                    );
+                    self.export_type5(&vrf, rd, ipnet::IpNet::V6(prefix), attr, label, srv6);
                 }
             }
             super::vrf::BgpGlobalMsg::WithdrawExportV6 { vrf, prefix } => {
@@ -10244,7 +10251,7 @@ mod tests {
                 export_rts_v6: BTreeSet::new(),
                 mup_import_rts: BTreeSet::new(),
                 mup_export_rts: BTreeSet::new(),
-                inter_as_hybrid: false,
+                reexport_imports: false,
                 going: false,
             }
         }
@@ -10263,7 +10270,7 @@ mod tests {
                 export_rts_v6: BTreeSet::new(),
                 mup_import_rts: BTreeSet::new(),
                 mup_export_rts: BTreeSet::new(),
-                inter_as_hybrid: false,
+                reexport_imports: false,
                 going: false,
             }
         }
@@ -10357,7 +10364,7 @@ mod tests {
                 export_rts_v6: BTreeSet::new(),
                 mup_import_rts,
                 mup_export_rts: BTreeSet::new(),
-                inter_as_hybrid: false,
+                reexport_imports: false,
                 going: false,
             }
         }
@@ -10678,6 +10685,10 @@ mod plain_shared_queue_tests;
 #[cfg(test)]
 #[path = "tests/srv6_service_argument.rs"]
 mod srv6_service_argument_tests;
+
+#[cfg(test)]
+#[path = "tests/gateway_pe.rs"]
+mod gateway_pe_tests;
 
 #[cfg(test)]
 #[path = "tests/vrf_rt_change_review.rs"]

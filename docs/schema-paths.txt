@@ -408,6 +408,7 @@
 /router/bgp/vrf/evpn/advertise-ipv6	leaf
 /router/bgp/vrf/evpn/l3vni	leaf
 /router/bgp/vrf/evpn/router-mac	leaf
+/router/bgp/vrf/gateway-pe	leaf
 /router/bgp/vrf/inter-as-hybrid	leaf
 /router/bgp/vrf/label-mode	leaf
 /router/bgp/vrf/neighbor	list keys=remote-address
