@@ -18539,14 +18539,17 @@ fn as_sets_withdraw_suppresses_egress(as_sets_withdraw: bool, attrs: &BgpAttr) -
 
 /// [`as_sets_withdraw_suppresses_egress`] for a route that an outbound
 /// policy is still to see, and [`ebgp_egress_aspath`] to change after
-/// it: `remove-private-as` can take a set out of the path.
+/// it: `remove-private-as all` can take a set out of the path. The bare
+/// form does so only while the whole path is private, which a public AS
+/// that the policy prepends ends, so nothing is counted on there.
 fn as_sets_withdraw_suppresses_built(
     as_sets_withdraw: bool,
     eas: &EgressAs,
     attrs: &BgpAttr,
 ) -> bool {
+    let removes = eas.remove_private_as.is_some_and(|rpa| rpa.all);
     as_sets_withdraw_suppresses_egress(as_sets_withdraw, attrs)
-        && as_sets_withdraw_suppresses_egress(true, &as_sent(eas, attrs))
+        && (!removes || as_sets_withdraw_suppresses_egress(true, &as_sent(eas, attrs)))
 }
 
 /// RFC 9494 §4.3/§4.4 ingest side: a route received with the

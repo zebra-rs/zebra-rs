@@ -234,6 +234,21 @@ async fn a_policy_sees_the_private_as_that_is_removed_after_it() {
     check(prepend(64600, 1), remove, &want);
 }
 
+/// The bare form acts on a path of private ASes alone, and the path is
+/// the one the policy leaves: a public AS prepended to it keeps the
+/// private one there, as on FRR.
+#[tokio::test]
+async fn the_bare_form_judges_the_path_the_policy_leaves() {
+    let bare = |peer: &mut Peer| {
+        peer.config.remove_private_as = Some(RemovePrivateAs::default());
+    };
+    check(None, bare, &[("64512", Some("65001"))]);
+    let want = [("64512", Some("65001 100 100 64512"))];
+    check(prepend(100, 2), bare, &want);
+    let all = |peer: &mut Peer| peer.config.remove_private_as = REMOVE_ALL;
+    check(prepend(100, 2), all, &[("64512", Some("65001 100 100"))]);
+}
+
 #[tokio::test]
 async fn a_policy_sees_the_as_that_is_overridden_after_it() {
     let over = |peer: &mut Peer| peer.config.as_override = true;
@@ -285,5 +300,17 @@ async fn an_as_set_that_is_removed_does_not_hold_the_route_back() {
         peer.config.remove_private_as = REMOVE_ALL;
         let sent = sent_as(family, &mut peer, set, true);
         assert_eq!(sent.as_deref(), Some("65001 100"), "{family:?}");
+    }
+}
+
+/// With the bare form it is the policy that decides whether the set goes:
+/// the route is held back.
+#[tokio::test]
+async fn an_as_set_that_the_policy_can_keep_holds_the_route_back() {
+    for family in FAMILIES {
+        let mut peer = peer(prepend(100, 1));
+        peer.config.remove_private_as = Some(RemovePrivateAs::default());
+        let sent = sent_as(family, &mut peer, "{64512 64513}", true);
+        assert_eq!(sent, None, "{family:?}");
     }
 }
