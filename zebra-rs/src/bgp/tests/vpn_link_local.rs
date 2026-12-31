@@ -9,13 +9,15 @@ use super::vrf_rt_change_review_tests::{Rts, add_vrf};
 use super::*;
 use crate::bgp::peer::PeerType;
 use crate::bgp::route::{
-    BgpRib, BgpRibType, VpnNexthop, pinned_vpn_transport, route_update_ipv6, vpnv6_service_label,
+    BgpRib, BgpRibType, VpnNexthop, pinned_vpn_transport, route_soft_in_peer, route_update_ipv6,
+    vpnv6_service_label,
 };
 use crate::bgp::vrf::msg::BgpVrfMsg;
+use crate::policy::{PolicyAction, PolicyList};
 use bgp_packet::{
-    As4Path, BgpAttr, BgpNexthop, Ipv4Nlri, Ipv6Nlri, Label, MpReachAttr, Origin,
-    RouteDistinguisher, UpdatePacket, Vpnv4Nexthop, Vpnv4Nlri, Vpnv4Reach, Vpnv6Nexthop, Vpnv6Nlri,
-    Vpnv6Reach,
+    Afi, AfiSafi, As4Path, BgpAttr, BgpNexthop, Ipv4Nlri, Ipv6Nlri, Label, MpReachAttr, Origin,
+    RouteDistinguisher, Safi, UpdatePacket, Vpnv4Nexthop, Vpnv4Nlri, Vpnv4Reach, Vpnv6Nexthop,
+    Vpnv6Nlri, Vpnv6Reach,
 };
 use std::net::{IpAddr, Ipv6Addr};
 use std::str::FromStr;
@@ -153,6 +155,55 @@ async fn a_route_with_a_sid_is_tracked_by_the_sid() {
         assert_eq!(pinned_vpn_transport(&row), None);
         assert!(!row.nexthop_reachable, "waits for the locator");
     }
+}
+
+/// The stored routes of a neighbor are run through a changed inbound
+/// policy: one that was denied comes in with its pin, one that is given
+/// another next-hop is tracked by that, and pinned again without it.
+#[tokio::test]
+async fn soft_in_pins_a_route_as_its_receipt_does() {
+    let (mut bgp, mut rx) = bgp();
+    let id = add_unnumbered_on(&mut bgp, LL, IFINDEX);
+    let policy = |bgp: &mut Bgp, action, next_hop: Option<&str>| {
+        let mut list = PolicyList::default();
+        list.entry(10).action = action;
+        list.entry(10).set_next_hop =
+            next_hop.map(|nh| crate::policy::SetNextHop::Address(nh.parse().unwrap()));
+        let peer = bgp.peers.get_mut_by_idx(id).unwrap();
+        for safi in [Safi::Unicast, Safi::MplsVpn] {
+            let slot = peer.policy_list_slot(AfiSafi::new(Afi::Ip, safi), InOut::Input);
+            slot.name = Some("IN".to_string());
+            slot.policy_list = Some(list.clone());
+        }
+    };
+    let soft_in = |bgp: &mut Bgp| {
+        with_top(bgp, |top, peers, shards| {
+            route_soft_in_peer(id, top, peers, shards)
+        });
+        bgp.shard.v4vpn[&rd()].candidates("10.1.0.0/24".parse().unwrap())[0].clone()
+    };
+
+    policy(&mut bgp, PolicyAction::Deny, None);
+    announce(&mut bgp, id, None);
+    assert!(bgp.shard.v4vpn.get(&rd()).is_none_or(|t| t.0.is_empty()));
+    rib_msgs(&mut rx);
+
+    policy(&mut bgp, PolicyAction::Permit, None);
+    let row = soft_in(&mut bgp);
+    assert_eq!(row.enhe_egress, Some((LL, IFINDEX)));
+    assert!(row.nexthop_reachable);
+    assert_eq!(rib_msgs(&mut rx).0, [] as [IpAddr; 0], "not tracked");
+
+    policy(&mut bgp, PolicyAction::Permit, Some("10.9.9.9"));
+    let row = soft_in(&mut bgp);
+    assert_eq!(row.enhe_egress, None);
+    assert!(!row.nexthop_reachable, "waits for the RIB");
+    assert_eq!(rib_msgs(&mut rx).0, ["10.9.9.9".parse::<IpAddr>().unwrap()]);
+
+    policy(&mut bgp, PolicyAction::Permit, None);
+    let row = soft_in(&mut bgp);
+    assert_eq!(row.enhe_egress, Some((LL, IFINDEX)));
+    assert!(row.nexthop_reachable);
 }
 
 /// A route pinned to its link does not depend on the next-hop of another

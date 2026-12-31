@@ -10261,8 +10261,22 @@ fn route_soft_in_peer_table(
                         Some(rd) => super::nht::NhtDep::V4vpn(rd, prefix),
                         None => super::nht::NhtDep::V4(prefix),
                     };
+                    // Nor does it hold the pin of a VPN route the old policy
+                    // denied, and the pin goes with the next hop.
+                    if rd.is_some() {
+                        new_rib.enhe_egress = vpn_link_local_egress(
+                            &new_rib.attr,
+                            peers
+                                .get_by_idx(peer_idx)
+                                .and_then(|peer| peer.link_local_ifindex()),
+                        );
+                    }
                     if new_rib.enhe_egress.is_none() {
                         nht_track_received(bgp, &mut new_rib, dep.clone());
+                    } else if rd.is_some() {
+                        let state = super::nht::NexthopState::UNTRACKED;
+                        new_rib.nexthop_reachable = state.reachable;
+                        new_rib.igp_metric = state.metric;
                     }
                     let (replaced, selected, next_id) =
                         bgp.shard.update(rd, prefix, new_rib.clone());
