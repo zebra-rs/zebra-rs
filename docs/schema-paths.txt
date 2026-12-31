@@ -375,6 +375,9 @@
 /router/bgp/vrf/afi-safi	container
 /router/bgp/vrf/afi-safi/ipv4	p-container
 /router/bgp/vrf/afi-safi/ipv4/network	list keys=prefix
+/router/bgp/vrf/afi-safi/ipv4/policy	container
+/router/bgp/vrf/afi-safi/ipv4/policy/export	leaf
+/router/bgp/vrf/afi-safi/ipv4/policy/import	leaf
 /router/bgp/vrf/afi-safi/ipv4/redistribute	p-container
 /router/bgp/vrf/afi-safi/ipv4/redistribute/connected	p-container
 /router/bgp/vrf/afi-safi/ipv4/redistribute/dhcp	p-container
@@ -384,6 +387,9 @@
 /router/bgp/vrf/afi-safi/ipv4/redistribute/static	p-container
 /router/bgp/vrf/afi-safi/ipv6	p-container
 /router/bgp/vrf/afi-safi/ipv6/network	list keys=prefix
+/router/bgp/vrf/afi-safi/ipv6/policy	container
+/router/bgp/vrf/afi-safi/ipv6/policy/export	leaf
+/router/bgp/vrf/afi-safi/ipv6/policy/import	leaf
 /router/bgp/vrf/afi-safi/ipv6/redistribute	p-container
 /router/bgp/vrf/afi-safi/ipv6/redistribute/connected	p-container
 /router/bgp/vrf/afi-safi/ipv6/redistribute/dhcp	p-container
@@ -407,6 +413,9 @@
 /router/bgp/vrf/evpn/advertise-ipv4	leaf
 /router/bgp/vrf/evpn/advertise-ipv6	leaf
 /router/bgp/vrf/evpn/l3vni	leaf
+/router/bgp/vrf/evpn/policy	container
+/router/bgp/vrf/evpn/policy/export	leaf
+/router/bgp/vrf/evpn/policy/import	leaf
 /router/bgp/vrf/evpn/router-mac	leaf
 /router/bgp/vrf/gateway-pe	leaf
 /router/bgp/vrf/inter-as-hybrid	leaf

@@ -273,6 +273,8 @@
 /router/bgp/vrf
 /router/bgp/vrf/afi-safi/ipv4
 /router/bgp/vrf/afi-safi/ipv4/network
+/router/bgp/vrf/afi-safi/ipv4/policy/export
+/router/bgp/vrf/afi-safi/ipv4/policy/import
 /router/bgp/vrf/afi-safi/ipv4/redistribute
 /router/bgp/vrf/afi-safi/ipv4/redistribute/connected
 /router/bgp/vrf/afi-safi/ipv4/redistribute/dhcp
@@ -282,6 +284,8 @@
 /router/bgp/vrf/afi-safi/ipv4/redistribute/static
 /router/bgp/vrf/afi-safi/ipv6
 /router/bgp/vrf/afi-safi/ipv6/network
+/router/bgp/vrf/afi-safi/ipv6/policy/export
+/router/bgp/vrf/afi-safi/ipv6/policy/import
 /router/bgp/vrf/afi-safi/ipv6/redistribute
 /router/bgp/vrf/afi-safi/ipv6/redistribute/connected
 /router/bgp/vrf/afi-safi/ipv6/redistribute/dhcp
@@ -302,6 +306,8 @@
 /router/bgp/vrf/evpn/advertise-ipv4
 /router/bgp/vrf/evpn/advertise-ipv6
 /router/bgp/vrf/evpn/l3vni
+/router/bgp/vrf/evpn/policy/export
+/router/bgp/vrf/evpn/policy/import
 /router/bgp/vrf/evpn/router-mac
 /router/bgp/vrf/gateway-pe
 /router/bgp/vrf/inter-as-hybrid

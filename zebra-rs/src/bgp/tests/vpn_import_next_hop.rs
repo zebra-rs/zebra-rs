@@ -527,3 +527,127 @@ async fn a_mup_route_goes_with_the_next_hop_of_the_best_path() {
     lab.down(a);
     assert_eq!(via(&mut lab), [vec![], vec![]] as [Vec<IpAddr>; 2]);
 }
+
+/// A VRF with another import policy for the routes of one table asks for
+/// those, and is sent no other ones. A sibling is told nothing.
+#[tokio::test]
+async fn a_vrf_is_sent_the_routes_of_one_table_once_more() {
+    use crate::bgp::vrf::VrfPolicyTable;
+    let mut lab = Lab::new();
+    lab.announce(a, "65000:1");
+    lab.up(a);
+    let [red, blue] = lab.held();
+    assert_eq!((red.len(), blue.len()), (4, 4));
+    for (table, expected) in [
+        (VrfPolicyTable::Ipv4, vec![(ImportSource::Vpn, V4)]),
+        (VrfPolicyTable::Ipv6, vec![(ImportSource::Vpn, V6)]),
+        (
+            VrfPolicyTable::Evpn,
+            vec![(ImportSource::Evpn, V4), (ImportSource::Evpn, V6)],
+        ),
+    ] {
+        (lab.red_has, lab.blue_has) = (Held::new(), Held::new());
+        lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+            vrf: "blue".to_string(),
+            table,
+        });
+        let [red, sent] = lab.held();
+        assert!(red.is_empty(), "{table:?}");
+        let expected: Held = expected
+            .into_iter()
+            .map(|(source, prefix)| (source, prefix.to_string()))
+            .map(|key| (key.clone(), blue[&key]))
+            .collect();
+        assert_eq!(sent, expected, "{table:?}");
+    }
+}
+
+/// While the VRF's own route is the best one under the RD it shares with
+/// the other PE, it has that PE's path beside it. That path is sent once
+/// more as well when the VRF has another import policy, which may deny it,
+/// and it goes when the VRF does not import its route-target any more.
+#[tokio::test]
+async fn the_path_beside_the_vrfs_own_is_sent_once_more() {
+    use crate::bgp::vrf::VrfPolicyTable;
+    let mut lab = Lab::new();
+    let own = attr("", "65000:1");
+    lab.export("red", Some(own.clone()));
+    // Its Type-5 routes are the best ones too.
+    for prefix in [V4, V6] {
+        let prefix = bgp_packet::EvpnPrefix::IpPrefix {
+            eth_tag: 0,
+            prefix: prefix.parse().unwrap(),
+        };
+        let mut own = own.clone();
+        own.nexthop = Some(BgpNexthop::Evpn("2001:db8::ff".parse().unwrap()));
+        let rib = BgpRib::new(
+            crate::bgp::route::ORIGINATED_PEER,
+            Ipv4Addr::UNSPECIFIED,
+            BgpRibType::Originated,
+            0,
+            32768,
+            &own,
+            None,
+            None,
+            false,
+        );
+        lab.bgp.local_rib.update_evpn(rd(), prefix, rib);
+    }
+    lab.announce(b, "65000:1");
+    lab.up(b);
+    let to_b = Some((lab.b.label, Some(lab.b.via)));
+    let [red, _] = lab.held();
+    assert_eq!(red, all(to_b));
+
+    for (table, source, prefixes) in [
+        (VrfPolicyTable::Ipv4, ImportSource::Vpn, vec![V4]),
+        (VrfPolicyTable::Ipv6, ImportSource::Vpn, vec![V6]),
+        (VrfPolicyTable::Evpn, ImportSource::Evpn, vec![V4, V6]),
+    ] {
+        lab.red_has = Held::new();
+        lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+            vrf: "red".to_string(),
+            table,
+        });
+        let [sent, _] = lab.held();
+        let mut expected = of(source, to_b);
+        expected.retain(|(_, prefix), _| prefixes.contains(&prefix.as_str()));
+        assert_eq!(sent, expected, "{table:?}");
+    }
+
+    lab.red_has = all(to_b);
+    let export: std::collections::BTreeSet<_> = ["65000:1".parse().unwrap()].into();
+    lab.bgp
+        .process_rib_msg(crate::rib::api::RibRx::VrfRouteTargets {
+            name: "red".to_string(),
+            ipv4_import_rts: Default::default(),
+            ipv4_export_rts: export.clone(),
+            ipv6_import_rts: Default::default(),
+            ipv6_export_rts: export,
+            mup_import_rts: Default::default(),
+            mup_export_rts: Default::default(),
+            evpn_import_rts: Default::default(),
+            evpn_export_rts: Default::default(),
+        });
+    let [red, _] = lab.held();
+    assert_eq!(red, Held::new());
+}
+
+/// A Type-5 route is imported as it is received, before its next hop
+/// resolves. It is sent once more with the others all the same: the VRF has
+/// it, and its import policy may deny it now.
+#[tokio::test]
+async fn a_type5_without_a_next_hop_is_sent_once_more_too() {
+    use crate::bgp::vrf::VrfPolicyTable;
+    let mut lab = Lab::new();
+    lab.announce(a, "65000:1");
+    let [_, blue] = lab.held();
+    assert_eq!(blue, of(ImportSource::Evpn, Some((lab.a.label, None))));
+    lab.blue_has = Held::new();
+    lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+        vrf: "blue".to_string(),
+        table: VrfPolicyTable::Evpn,
+    });
+    let [_, sent] = lab.held();
+    assert_eq!(sent, blue);
+}

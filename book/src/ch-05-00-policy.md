@@ -132,5 +132,58 @@ at the end of the commit.
 
 `router bgp vrf` has no `policy` or `metric` under `redistribute`.
 
+## The routes a VRF imports and exports
+
+A VRF has a policy for the VPN routes it imports and one for those it
+exports, per address family, and the same for its EVPN Type-5 routes:
+
+```console
+router bgp {
+    vrf red {
+        afi-safi {
+            ipv4 {
+                policy {
+                    import FROM-CORE;
+                    export TO-CORE;
+                }
+            }
+        }
+        evpn {
+            policy {
+                import FROM-FABRIC;
+                export TO-FABRIC;
+            }
+        }
+    }
+}
+```
+
+- `afi-safi ipv4` is for the VPNv4 routes and `afi-safi ipv6` for the
+  VPNv6 ones. `evpn` is for the Type-5 routes, IPv4 and IPv6 alike.
+  None stands in for another: without an `evpn` policy the Type-5 routes
+  are neither filtered nor changed, whatever the other two are.
+- **Import**: a route with one of the VRF's import route targets goes
+  through the policy before it is a route of the VRF. One that is denied
+  stays in the VPN or EVPN table. `match` reads the route as it was
+  received, with its route targets and its Site of Origin.
+- **Export**: a route the VRF would export goes through the policy first.
+  The export route targets are added after it, so `set ext-community`
+  does not take them away, and route targets it adds are sent besides.
+- The policy does not change what a route is forwarded by. `set next-hop`
+  and `set prefix-sid` have no effect, and the encapsulation and router
+  MAC of a Type-5 route stay when `set ext-community` replaces its
+  communities.
+- `match evpn route-type prefix` matches a Type-5 route and no VPNv4 /
+  VPNv6 route. `match evpn vni` matches none of them.
+- A name that no `policy` defines denies every route, as a neighbor's
+  policy does.
+
+When a policy or a set it uses changes, or another one is bound, the
+routes already there go through it again. No session is reset.
+
+[Gateway between a VXLAN fabric and a VPN
+core](ch-02-06-bgp-evpn-type5.md#gateway-between-a-vxlan-fabric-and-a-vpn-core)
+has an example that marks routes with a Site of Origin.
+
 The next three sections cover control flow, match, and set in
 detail, with worked examples for every clause.

@@ -751,10 +751,13 @@ pub(super) fn apply_peer_policy_ref(
         }
         // Key-chain subscriptions ride a different registry, and
         // table-map subscriptions are AFI-scoped rather than
-        // peer-scoped; neither reaches this helper.
+        // peer-scoped, as those of a VRF are the VRF's; none reaches
+        // this helper.
         policy::PolicyType::KeyChain(_)
         | policy::PolicyType::TableMap
-        | policy::PolicyType::Redistribute => return,
+        | policy::PolicyType::Redistribute
+        | policy::PolicyType::VrfImport
+        | policy::PolicyType::VrfExport => return,
     };
     let prior = match &want {
         Some(n) => slot.replace(n.clone()),
@@ -785,7 +788,9 @@ pub(super) fn apply_peer_afi_policy_ref(
         policy::PolicyType::PrefixSetOut => &mut peer.prefix_set_slot(afi_safi, InOut::Output).name,
         policy::PolicyType::KeyChain(_)
         | policy::PolicyType::TableMap
-        | policy::PolicyType::Redistribute => return,
+        | policy::PolicyType::Redistribute
+        | policy::PolicyType::VrfImport
+        | policy::PolicyType::VrfExport => return,
     };
     let prior = match &want {
         Some(n) => slot.replace(n.clone()),
@@ -6393,6 +6398,30 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/vrf/afi-safi/ipv6/redistribute/isis",
             super::vrf_config::config_vrf_afi_ipv6_redistribute_isis,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/afi-safi/ipv4/policy/import",
+            super::vrf_config::config_vrf_ipv4_policy_import,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/afi-safi/ipv4/policy/export",
+            super::vrf_config::config_vrf_ipv4_policy_export,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/afi-safi/ipv6/policy/import",
+            super::vrf_config::config_vrf_ipv6_policy_import,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/afi-safi/ipv6/policy/export",
+            super::vrf_config::config_vrf_ipv6_policy_export,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/evpn/policy/import",
+            super::vrf_config::config_vrf_evpn_policy_import,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/evpn/policy/export",
+            super::vrf_config::config_vrf_evpn_policy_export,
         );
         self.callback_add(
             "/router/bgp/vrf/evpn/advertise-ipv4",

@@ -1,0 +1,136 @@
+# gw1 (AS 65101, the DUT): a gateway between the fabric of leaf and the SRv6
+# core of pe, as in bgp_vrf_gateway_pe. It starts without policies.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  evpn:
+    route-target:
+      import:
+      - 65000:4000
+      export:
+      - 65000:4000
+bridge:
+- name: br4000
+vxlan:
+- name: vni4000
+  vni: 4000
+  local-address: 192.168.12.1
+  bridge: br4000
+interface:
+- if-name: leaf
+  ipv4:
+    address: 192.168.12.1/24
+- if-name: pe
+  ipv6:
+    address: 2001:db8:23::1/64
+- if-name: br4000
+  vrf: red
+ext-community-set:
+- name: SITE
+  members:
+  - "soo:65000:11"
+- name: RT77
+  members:
+  - "rt:65000:77"
+prefix-set:
+- name: REFUSED
+  prefixes:
+  - prefix: 10.2.0.0/24
+policy:
+# To the fabric: the Site of Origin of its gateways.
+- name: TO-FABRIC
+  entry:
+  - number: 10
+    action: permit
+    set:
+      ext-community:
+        name: SITE
+- name: ADD-RT
+  entry:
+  - number: 10
+    action: permit
+    set:
+      ext-community:
+        name: RT77
+        additive:
+- name: FROM-FABRIC
+  entry:
+  - number: 10
+    action: permit
+    set:
+      med:
+        set: 4242
+- name: FROM-CORE
+  entry:
+  - number: 5
+    action: deny
+    match:
+      prefix-set: REFUSED
+  - number: 10
+    action: permit
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:3::/48
+        nexthop:
+        - address: 2001:db8:23::3
+  bgp:
+    global:
+      as: 65101
+      router-id: 192.168.12.1
+    timer:
+      adv-interval:
+        ebgp: 0
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 192.168.12.2
+      remote-as: 65011
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    - remote-address: 2001:db8:23::3
+      remote-as: 65020
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      kernel-route-exchange: true
+      encapsulation: vxlan
+      vtep-source: 192.168.12.1
+    vrf:
+    - name: red
+      rd: 65101:4000
+      encapsulation: srv6
+      gateway-pe: true
+      evpn:
+        advertise-ipv4: true
+        advertise-ipv6: true
+        l3vni: 4000
+        router-mac: 02:00:00:40:00:01

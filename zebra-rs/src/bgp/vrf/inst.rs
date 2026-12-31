@@ -7,7 +7,9 @@
 //! import), and the identity (`name`, `rd`, `router_id`) the
 //! global task supplies at spawn time.
 
+use std::borrow::Cow;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -21,12 +23,15 @@ use super::super::interface_addrs::InterfaceAddrs;
 use super::super::neighbor_group::InheritableKnobs;
 use super::super::peer::PeerConfig;
 use super::super::peer_map::PeerMap;
-use super::super::route::{LocalRib, ORIGINATED_PEER};
+use super::super::route::{BgpRib, LocalRib, ORIGINATED_PEER, PolicyDecision};
 use super::super::shard::BgpShard;
 use super::super::store::BgpAttrStore;
 use super::super::update_group::UpdateGroupMap;
 use super::super::vrf_config::Reexport;
 use super::msg::{BgpGlobalMsg, BgpVrfMsg, ExportTo, ImportSource};
+use super::policy::{
+    PolicyRoute, VrfPolicies, VrfPolicyDir, VrfPolicyNames, VrfPolicyTable, VrfPolicyUse,
+};
 
 /// RFC 9252 §4: a PE that transposes sends its service SID's Function in
 /// the route's label, and the SID value carries the locator alone. Put
@@ -194,6 +199,8 @@ pub struct BgpVrf {
     /// originating VRF is excluded) and by eBGP AS-path. None by default,
     /// so an ordinary VRF's behaviour is unchanged.
     pub reexport: Reexport,
+    /// The import and export policies of the VRF ([`BgpVrfMsg::Policies`]).
+    pub policies: Arc<VrfPolicies>,
     /// Dedup pool for `BgpAttr` instances seen by this VRF's
     /// peers. Every per-VRF runtime gets its own pool (cheaper
     /// than threading a shared lock across the `!Send` boundary,
@@ -432,6 +439,9 @@ pub struct VrfExporter {
     /// Which of the routes it imports the VRF exports. An ordinary VRF
     /// exports none (see [`vrf_export_best_v4`]).
     pub reexport: Reexport,
+    /// The VRF's policies, of which the export ones say what goes to each
+    /// table, and as what.
+    pub policies: Arc<VrfPolicies>,
 }
 
 /// Send a `BgpGlobalMsg::Export` for `prefix` carrying the
@@ -509,8 +519,28 @@ pub fn vrf_emit_withdraw_v6(exporter: &VrfExporter, prefix: ipnet::Ipv6Net, to: 
     });
 }
 
+/// A path a VRF exports: the attributes, and what else of the path the
+/// export policy can match.
+struct Exported<'a> {
+    attr: Cow<'a, bgp_packet::BgpAttr>,
+    weight: u32,
+    tag: u32,
+    rpki: crate::rpki::Validity,
+}
+
+impl<'a> Exported<'a> {
+    fn new(path: &BgpRib, attr: Cow<'a, bgp_packet::BgpAttr>) -> Self {
+        Self {
+            attr,
+            weight: path.weight,
+            tag: path.tag,
+            rpki: path.rpki,
+        }
+    }
+}
+
 /// What a VRF exports for a prefix whose candidates changed: for each
-/// table, the attributes, or `None` to withdraw. That is the best path,
+/// table, the path, or `None` to withdraw. That is the best path,
 /// unless it was imported. An ordinary VRF never re-originates an imported
 /// route under its own RD: the copy would carry another PE's route with this
 /// PE as the next hop, nothing would take it back when that PE withdraws (an
@@ -521,22 +551,23 @@ pub fn vrf_emit_withdraw_v6(exporter: &VrfExporter, prefix: ipnet::Ipv6Net, to: 
 /// for where the route came from, and without its route targets.
 fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
     exporter: &VrfExporter,
-    selected: &'a [super::super::route::BgpRib],
-    candidates: &[super::super::route::BgpRib],
-) -> Vec<(ExportTo, Option<std::borrow::Cow<'a, bgp_packet::BgpAttr>>)> {
-    use std::borrow::Cow;
+    selected: &'a [BgpRib],
+    candidates: &[BgpRib],
+) -> Vec<(ExportTo, Option<Exported<'a>>)> {
     let Some(winner) = selected.first() else {
         return vec![(ExportTo::Both, None)];
     };
     if !winner.vrf_imported {
-        return vec![(ExportTo::Both, Some(Cow::Borrowed(&winner.attr)))];
+        let own = Exported::new(winner, Cow::Borrowed(&winner.attr));
+        return vec![(ExportTo::Both, Some(own))];
     }
     let from = import_source_of(winner.remote_id);
     let export = |reexported: bool| {
         if reexported {
-            return Some(Cow::Owned(attr_without_route_targets(&winner.attr)));
+            let attr = attr_without_route_targets(&winner.attr);
+            return Some(Exported::new(winner, Cow::Owned(attr)));
         }
-        let own: Vec<super::super::route::BgpRib> = candidates
+        let own: Vec<BgpRib> = candidates
             .iter()
             .filter(|c| !c.vrf_imported && c.nexthop_reachable)
             .cloned()
@@ -545,7 +576,8 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
             return None;
         }
         let (best, _) = super::super::route::LocalRibTable::<P>::best_candidate(&own);
-        Some(Cow::Owned((*own[best].attr).clone()))
+        let attr = Cow::Owned((*own[best].attr).clone());
+        Some(Exported::new(&own[best], attr))
     };
     let (vpn, evpn) = (
         exporter.reexport.to_vpn(from),
@@ -557,6 +589,53 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
     vec![(ExportTo::Vpn, export(vpn)), (ExportTo::Evpn, export(evpn))]
 }
 
+/// [`vrf_exports`] to the tables of `only`, through the export policies of
+/// the VRF: the attributes each table gets, or `None` to withdraw, which is
+/// also what a route the policy denies comes to.
+fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
+    exporter: &VrfExporter,
+    only: ExportTo,
+    prefix: P,
+    selected: &'a [BgpRib],
+    candidates: &[BgpRib],
+) -> Vec<(ExportTo, Option<Cow<'a, bgp_packet::BgpAttr>>)> {
+    let exports = vrf_exports::<P>(exporter, selected, candidates);
+    if !exporter.policies.any_export() {
+        return exports
+            .into_iter()
+            .filter_map(|(to, path)| Some((to.and(only)?, path.map(|p| p.attr))))
+            .collect();
+    }
+    let prefix = prefix.into();
+    let mut out = Vec::new();
+    for (to, path) in &exports {
+        for (side, source) in [
+            (ExportTo::Vpn, ImportSource::Vpn),
+            (ExportTo::Evpn, ImportSource::Evpn),
+        ] {
+            if to.and(only).and_then(|to| to.and(side)).is_none() {
+                continue;
+            }
+            let at = VrfPolicyUse::new(VrfPolicyTable::of(prefix, source), VrfPolicyDir::Export);
+            let attr = path.as_ref().and_then(|path| {
+                if !exporter.policies.is_bound(at) {
+                    return Some(path.attr.clone());
+                }
+                let route = PolicyRoute {
+                    attr: path.attr.clone().into_owned(),
+                    weight: path.weight,
+                    tag: path.tag,
+                    rpki: path.rpki,
+                };
+                let permitted = exporter.policies.apply(at, prefix, route)?;
+                Some(Cow::Owned(permitted.attr))
+            });
+            out.push((side, attr));
+        }
+    }
+    out
+}
+
 /// Export `prefix` into the VPN and EVPN tables, or withdraw it, after this
 /// VRF's candidates for it changed: `selected` is the new best-path result
 /// and `candidates` every row, imported ones included. See [`vrf_exports`]
@@ -564,10 +643,31 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
 pub fn vrf_export_best_v4(
     exporter: &VrfExporter,
     prefix: ipnet::Ipv4Net,
-    selected: &[super::super::route::BgpRib],
-    candidates: &[super::super::route::BgpRib],
+    selected: &[BgpRib],
+    candidates: &[BgpRib],
 ) {
-    for (to, attr) in vrf_exports::<ipnet::Ipv4Net>(exporter, selected, candidates) {
+    vrf_export_to_v4(exporter, ExportTo::Both, prefix, selected, candidates);
+}
+
+/// IPv6 twin of [`vrf_export_best_v4`].
+pub fn vrf_export_best_v6(
+    exporter: &VrfExporter,
+    prefix: ipnet::Ipv6Net,
+    selected: &[BgpRib],
+    candidates: &[BgpRib],
+) {
+    vrf_export_to_v6(exporter, ExportTo::Both, prefix, selected, candidates);
+}
+
+/// [`vrf_export_best_v4`] to the tables of `only`.
+fn vrf_export_to_v4(
+    exporter: &VrfExporter,
+    only: ExportTo,
+    prefix: ipnet::Ipv4Net,
+    selected: &[BgpRib],
+    candidates: &[BgpRib],
+) {
+    for (to, attr) in vrf_exports_policed(exporter, only, prefix, selected, candidates) {
         match attr {
             Some(attr) => vrf_emit_export(exporter, prefix, &attr, to),
             None => vrf_emit_withdraw(exporter, prefix, to),
@@ -575,14 +675,15 @@ pub fn vrf_export_best_v4(
     }
 }
 
-/// IPv6 twin of [`vrf_export_best_v4`].
-pub fn vrf_export_best_v6(
+/// IPv6 twin of [`vrf_export_to_v4`].
+fn vrf_export_to_v6(
     exporter: &VrfExporter,
+    only: ExportTo,
     prefix: ipnet::Ipv6Net,
-    selected: &[super::super::route::BgpRib],
-    candidates: &[super::super::route::BgpRib],
+    selected: &[BgpRib],
+    candidates: &[BgpRib],
 ) {
-    for (to, attr) in vrf_exports::<ipnet::Ipv6Net>(exporter, selected, candidates) {
+    for (to, attr) in vrf_exports_policed(exporter, only, prefix, selected, candidates) {
         match attr {
             Some(attr) => vrf_emit_export_v6(exporter, prefix, &attr, to),
             None => vrf_emit_withdraw_v6(exporter, prefix, to),
@@ -916,6 +1017,7 @@ impl BgpVrf {
             label,
             // Default none; `spawn_bgp_vrf` sets it from the VRF config.
             reexport: Reexport::default(),
+            policies: Default::default(),
             attr_store: BgpAttrStore::new(),
             update_groups: super::super::update_group::empty_map(),
             interface_addrs: InterfaceAddrs::new(),
@@ -1610,11 +1712,18 @@ impl BgpVrf {
                 self.soft_reapply_peer(peer_idx, direction);
             }
             PolicyRx::PolicyList {
-                name: _,
+                name,
                 ident,
                 policy_type,
                 policy_list,
             } => {
+                // A policy of the VRF itself: `ident` is no neighbor's.
+                if let Some(at) = VrfPolicyUse::of_watch(ident, policy_type) {
+                    if Arc::make_mut(&mut self.policies).resolve(at, &name, policy_list) {
+                        self.policy_changed(at);
+                    }
+                    return;
+                }
                 let (peer_idx, afi_opt) = super::super::config::peer_policy_ident_decode(ident);
                 let Some(afi) = afi_opt else {
                     return;
@@ -1646,6 +1755,99 @@ impl BgpVrf {
                 self.resolve_ao_keys();
             }
         }
+    }
+
+    /// Bind `names` as the VRF's import and export policies, in place of
+    /// those bound. The answers of the policy actor follow, and have the
+    /// routes run through the new policies.
+    pub fn set_policies(&mut self, names: &VrfPolicyNames) {
+        let (gone, new) = Arc::make_mut(&mut self.policies).bind(names);
+        let watches = |names: &VrfPolicyNames| -> Vec<_> {
+            names
+                .iter()
+                .map(|(at, name)| {
+                    let (ident, policy_type) = at.watch();
+                    (name.clone(), ident, policy_type)
+                })
+                .collect()
+        };
+        self.unregister_policy_watches(&watches(&gone));
+        if let Some(policy_tx) = &self.policy_tx {
+            for (name, ident, policy_type) in watches(&new) {
+                let _ = policy_tx.send(crate::policy::Message::Register {
+                    proto: self.policy_proto(),
+                    name,
+                    ident,
+                    policy_type,
+                });
+            }
+        }
+        for at in gone.into_keys().filter(|at| !names.contains_key(at)) {
+            self.policy_changed(at);
+        }
+    }
+
+    /// The policy at `at` is another one, or none: run the routes it is for
+    /// through it. Those the VRF exports are its own; those it imports the
+    /// default instance sends once more.
+    fn policy_changed(&mut self, at: VrfPolicyUse) {
+        if at.dir == VrfPolicyDir::Import {
+            let _ = self.global_tx.send(BgpGlobalMsg::Reimport {
+                vrf: self.name.clone(),
+                table: at.table,
+            });
+            return;
+        }
+        self.reexport_table(at.table, |_| true);
+    }
+
+    /// Export the routes to the prefixes `within` holds for once more, to
+    /// `table` alone.
+    fn reexport_table(&self, table: VrfPolicyTable, within: impl Fn(&ipnet::IpNet) -> bool) {
+        let only = match table {
+            VrfPolicyTable::Evpn => ExportTo::Evpn,
+            _ => ExportTo::Vpn,
+        };
+        let exporter = self.exporter();
+        if table != VrfPolicyTable::Ipv6 {
+            for (prefix, winner) in self.shard.v4.1.iter() {
+                if !within(&prefix.into()) {
+                    continue;
+                }
+                let candidates = self.shard.v4.candidates(prefix);
+                let selected = std::slice::from_ref(winner);
+                vrf_export_to_v4(&exporter, only, prefix, selected, candidates);
+            }
+        }
+        if table != VrfPolicyTable::Ipv4 {
+            for (prefix, winner) in self.shard.v6.1.iter() {
+                if !within(&prefix.into()) {
+                    continue;
+                }
+                let candidates = self.shard.v6.candidates(prefix);
+                let selected = std::slice::from_ref(winner);
+                vrf_export_to_v6(&exporter, only, prefix, selected, candidates);
+            }
+        }
+    }
+
+    /// An imported route through the import policy for its table. `None`
+    /// when it is denied.
+    fn import_policy(
+        &self,
+        source: ImportSource,
+        prefix: ipnet::IpNet,
+        attr: bgp_packet::BgpAttr,
+    ) -> Option<super::super::route::PolicyDecision> {
+        let at = VrfPolicyUse::new(VrfPolicyTable::of(prefix, source), VrfPolicyDir::Import);
+        let route = PolicyRoute {
+            attr,
+            weight: 0,
+            tag: 0,
+            // An imported route is not validated.
+            rpki: crate::rpki::Validity::default(),
+        };
+        self.policies.apply(at, prefix, route)
     }
 
     /// Re-resolve `resolved_ao_key` for every CE peer from the current
@@ -2083,7 +2285,32 @@ impl BgpVrf {
             as_sets_withdraw: true,
         };
         // A VRF's tables are its own task's: no pool.
-        super::super::route::route_rpki_changed(&mut top, &mut self.peers, None, msg);
+        super::super::route::route_rpki_changed(&mut top, &mut self.peers, None, msg.clone());
+        self.export_policies_rpki_changed(&msg);
+    }
+
+    /// The routes that an export policy may take otherwise now, for their
+    /// validation state is another one, are exported once more. What the
+    /// VRF imports is not validated.
+    fn export_policies_rpki_changed(&self, msg: &crate::rpki::RpkiRx) {
+        use crate::rpki::RpkiRx;
+        let reads = match msg {
+            RpkiRx::Changed { .. } | RpkiRx::ChangedAll => crate::policy::PolicyList::uses_rpki,
+            RpkiRx::AspaChanged { .. } | RpkiRx::AspaChangedAll => {
+                crate::policy::PolicyList::uses_aspa
+            }
+        };
+        for table in self.policies.exports_reading(reads) {
+            self.reexport_table(table, |prefix| match (msg, prefix) {
+                (RpkiRx::Changed { v4, .. }, ipnet::IpNet::V4(p)) => {
+                    v4.iter().any(|within| within.contains(p))
+                }
+                (RpkiRx::Changed { v6, .. }, ipnet::IpNet::V6(p)) => {
+                    v6.iter().any(|within| within.contains(p))
+                }
+                _ => true,
+            });
+        }
     }
 
     /// global task sends [`BgpVrfMsg::Shutdown`] or when the
@@ -2508,6 +2735,7 @@ impl BgpVrf {
                     tx: self.global_tx.clone(),
                     label: self.label,
                     reexport: self.reexport,
+                    policies: self.policies.clone(),
                 };
                 let mut top = BgpTop {
                     router_id: &self.router_id,
@@ -2703,10 +2931,21 @@ impl BgpVrf {
         rd: bgp_packet::RouteDistinguisher,
         source: ImportSource,
         prefix: ipnet::Ipv4Net,
-        mut attr: bgp_packet::BgpAttr,
+        attr: bgp_packet::BgpAttr,
         label: u32,
         transport: &[crate::rib::nht::ResolvedNexthop],
     ) {
+        // A route the import policy denies is not a path of the VRF, and
+        // takes the place of one that was.
+        let Some(PolicyDecision {
+            mut attr,
+            weight,
+            tag,
+        }) = self.import_policy(source, prefix.into(), attr)
+        else {
+            self.handle_withdraw_import(rd, source, prefix);
+            return;
+        };
         // Capture an EVPN symmetric-IRB (VXLAN) route's remote VTEP from its
         // EVPN next-hop BEFORE the rewrite below drops it — the FIB install
         // (`vxlan_vpn_entry`) reads it back to build the VXLAN L3 encap. The
@@ -2752,8 +2991,8 @@ impl BgpVrf {
             ident: super::super::route::ORIGINATED_PEER,
             router_id: self.router_id,
             peer_addr: None,
-            weight: 0,
-            tag: 0,
+            weight,
+            tag,
             typ: super::super::route::BgpRibType::Originated,
             from_client: false,
             best_path: false,
@@ -2890,6 +3129,10 @@ impl BgpVrf {
             import_id,
             super::super::route::ORIGINATED_PEER,
         );
+        // The import policy denied it, or it is withdrawn twice.
+        if removed.is_empty() {
+            return;
+        }
         let selected = self.shard.select_best_path(prefix);
         let removed_n = removed.len();
         let winners = selected.len();
@@ -2967,10 +3210,21 @@ impl BgpVrf {
         rd: bgp_packet::RouteDistinguisher,
         source: ImportSource,
         prefix: ipnet::Ipv6Net,
-        mut attr: bgp_packet::BgpAttr,
+        attr: bgp_packet::BgpAttr,
         label: u32,
         transport: &[crate::rib::nht::ResolvedNexthop],
     ) {
+        // A route the import policy denies is not a path of the VRF, and
+        // takes the place of one that was.
+        let Some(PolicyDecision {
+            mut attr,
+            weight,
+            tag,
+        }) = self.import_policy(source, prefix.into(), attr)
+        else {
+            self.handle_withdraw_import_v6(rd, source, prefix);
+            return;
+        };
         // Capture an EVPN symmetric-IRB (VXLAN) route's remote VTEP (always
         // IPv4, even for a v6 inner prefix) before clearing the next-hop; the
         // FIB install reads it back to build the VXLAN L3 encap.
@@ -3010,8 +3264,8 @@ impl BgpVrf {
             ident: super::super::route::ORIGINATED_PEER,
             router_id: self.router_id,
             peer_addr: None,
-            weight: 0,
-            tag: 0,
+            weight,
+            tag,
             typ: super::super::route::BgpRibType::Originated,
             from_client: false,
             best_path: false,
@@ -3119,6 +3373,10 @@ impl BgpVrf {
         let removed = self
             .shard
             .remove_v6(prefix, import_id, super::super::route::ORIGINATED_PEER);
+        // See `handle_withdraw_import`.
+        if removed.is_empty() {
+            return;
+        }
         let selected = self.shard.select_best_path_v6(prefix);
         let removed_n = removed.len();
         let winners = selected.len();
@@ -3708,6 +3966,7 @@ impl BgpVrf {
             tx: self.global_tx.clone(),
             label: self.label,
             reexport: self.reexport,
+            policies: self.policies.clone(),
         }
     }
 
@@ -4301,6 +4560,8 @@ impl BgpVrf {
                 self.flex_algo_srv6_routes = srv6_shadow;
             }
             BgpVrfMsg::Snmp(path) => self.set_snmp_context(path),
+            BgpVrfMsg::Policies(names) => self.set_policies(&names),
+            BgpVrfMsg::Reexport(table) => self.reexport_table(table, |_| true),
             BgpVrfMsg::Tracing(tracing) => {
                 // Instance-wide tracing config changed. Purely a
                 // logging switch — nothing to re-run.
@@ -4655,6 +4916,10 @@ mod ce_import_fallback_tests;
 #[cfg(test)]
 #[path = "tests/gateway_pe.rs"]
 mod gateway_pe_tests;
+
+#[cfg(test)]
+#[path = "tests/policy.rs"]
+mod policy_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6879,6 +7144,7 @@ mod tests {
             tx,
             label: 42,
             reexport: Reexport::default(),
+            policies: Default::default(),
         };
         let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
         let attr = bgp_packet::BgpAttr::default();
@@ -6912,6 +7178,7 @@ mod tests {
             tx,
             label: 17,
             reexport: Reexport::default(),
+            policies: Default::default(),
         };
         let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
 
