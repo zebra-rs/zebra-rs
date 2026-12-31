@@ -64,6 +64,9 @@ pub use aigp::*;
 pub mod otc;
 pub use otc::*;
 
+pub mod d_path;
+pub use d_path::*;
+
 pub mod emitter;
 pub use emitter::*;
 

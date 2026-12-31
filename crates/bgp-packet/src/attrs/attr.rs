@@ -46,6 +46,8 @@ pub enum AttrType {
     LargeCom = 32,
     /// RFC 9234 Only-to-Customer.
     Otc = 35,
+    /// RFC 10039 Domain Path.
+    DPath = 36,
     PrefixSid = 40,
     TunnelEncap = 23,
     BgpLsAttr = 29,
@@ -75,6 +77,7 @@ impl From<u8> for AttrType {
             26 => Aigp,
             32 => LargeCom,
             35 => Otc,
+            36 => DPath,
             40 => PrefixSid,
             23 => TunnelEncap,
             29 => BgpLsAttr,
@@ -106,6 +109,7 @@ impl From<AttrType> for u8 {
             Aigp => 26,
             LargeCom => 32,
             Otc => 35,
+            DPath => 36,
             PrefixSid => 40,
             TunnelEncap => 23,
             BgpLsAttr => 29,
@@ -161,6 +165,8 @@ pub enum Attr {
     LargeCom(LargeCommunity),
     #[nom(Selector = "AttrSelector(AttrType::Otc, None)")]
     Otc(Otc),
+    #[nom(Selector = "AttrSelector(AttrType::DPath, None)")]
+    DPath(DPath),
     #[nom(Selector = "AttrSelector(AttrType::PrefixSid, None)")]
     PrefixSid(PrefixSid),
     #[nom(Selector = "AttrSelector(AttrType::TunnelEncap, None)")]
@@ -191,6 +197,7 @@ impl Attr {
             Attr::LargeCom(v) => v.attr_emit(buf),
             Attr::Aigp(v) => v.attr_emit(buf),
             Attr::Otc(v) => v.attr_emit(buf),
+            Attr::DPath(v) => v.attr_emit(buf),
             Attr::PrefixSid(v) => v.attr_emit(buf),
             Attr::TunnelEncap(v) => v.attr_emit(buf),
             Attr::BgpLs(v) => v.attr_emit(buf),
@@ -224,6 +231,7 @@ impl fmt::Display for Attr {
             Attr::LargeCom(v) => write!(f, "{}", v),
             Attr::Aigp(v) => write!(f, "{}", v),
             Attr::Otc(v) => write!(f, "{}", v),
+            Attr::DPath(v) => write!(f, "{}", v),
             Attr::PrefixSid(v) => write!(f, "{}", v),
             Attr::TunnelEncap(v) => write!(f, "{}", v),
             Attr::BgpLs(v) => write!(f, "{}", v),
@@ -255,6 +263,7 @@ impl fmt::Debug for Attr {
             Attr::LargeCom(v) => write!(f, "{:?}", v),
             Attr::Aigp(v) => write!(f, "{:?}", v),
             Attr::Otc(v) => write!(f, "{:?}", v),
+            Attr::DPath(v) => write!(f, "{:?}", v),
             Attr::PrefixSid(v) => write!(f, "{:?}", v),
             Attr::TunnelEncap(v) => write!(f, "{:?}", v),
             Attr::BgpLs(v) => write!(f, "{:?}", v),
@@ -382,6 +391,8 @@ fn attr_malformation_is_withdraw(attr_type: AttrType) -> bool {
             // RFC 9234 §5: an OTC attribute whose length is not 4 "SHALL be
             // handled using the approach of 'treat-as-withdraw'".
             | AttrType::Otc
+            // RFC 10039 §4 says the same of a malformed D-PATH.
+            | AttrType::DPath
             // RFC 7606 §7.9 / §7.10: from an internal neighbor, an
             // ORIGINATOR_ID whose length is not 4 or a CLUSTER_LIST whose
             // length is not a non-zero multiple of 4 is malformed and
@@ -436,6 +447,7 @@ pub fn parse_bgp_update_attribute(
     let mut mp_update: Option<MpReachAttr> = None;
     let mut mp_withdraw: Option<MpUnreachAttr> = None;
     let mut treat_as_withdraw = false;
+    let mut d_path_seen = false;
     // RFC 6793 transitional attributes, parked until every attribute is
     // in (wire order is arbitrary) and reconciled after the loop.
     let mut as4_path: Option<As4Path> = None;
@@ -490,6 +502,13 @@ pub fn parse_bgp_update_attribute(
             AttrType::LocalPref | AttrType::OriginatorId | AttrType::ClusterList
         ) && opt.as_ref().is_some_and(|o| o.is_ebgp())
         {
+            remaining = new_remaining;
+            continue;
+        }
+
+        // RFC 10039 §4: only the first D-PATH counts; another one is
+        // discarded, malformed or not.
+        if attr_type == AttrType::DPath && std::mem::replace(&mut d_path_seen, true) {
             remaining = new_remaining;
             continue;
         }
@@ -645,6 +664,9 @@ pub fn parse_bgp_update_attribute(
             }
             Attr::Otc(v) => {
                 bgp_attr.otc = Some(v);
+            }
+            Attr::DPath(v) => {
+                bgp_attr.d_path = Some(v);
             }
             Attr::LargeCom(v) => {
                 bgp_attr.lcom = Some(v);

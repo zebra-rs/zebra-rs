@@ -4,7 +4,7 @@ use bytes::BytesMut;
 
 use crate::{
     Aggregator, Aggregator2, Aigp, As2Path, As4Aggregator, As4Path, As4PathAttr, AtomicAggregate,
-    AttrEmitter, BgpLsAttr, BgpNexthop, ClusterList, Color, Community, ExtCommunity,
+    AttrEmitter, BgpLsAttr, BgpNexthop, ClusterList, Color, Community, DPath, ExtCommunity,
     LargeCommunity, LocalPref, Med, NexthopAttr, Origin, OriginatorId, Otc, PmsiTunnel, PrefixSid,
     PrefixSidTlv, TunnelEncap, UnknownAttr,
 };
@@ -43,6 +43,9 @@ pub struct BgpAttr {
     /// to be propagated beyond customers. Preserved unchanged once set;
     /// stamped / checked by the role-aware ingress and egress paths.
     pub otc: Option<Otc>,
+    /// Domain Path (RFC 10039): the domains a VPN or EVPN route has
+    /// crossed. No other route is sent with it.
+    pub d_path: Option<DPath>,
     /// Large Community
     pub lcom: Option<LargeCommunity>,
     /// BGP Prefix-SID (RFC 8669) — Label-Index, Originator-SRGB, and
@@ -149,6 +152,9 @@ impl BgpAttr {
             v.attr_emit(buf);
         }
         if let Some(v) = &self.otc {
+            v.attr_emit(buf);
+        }
+        if let Some(v) = &self.d_path {
             v.attr_emit(buf);
         }
         // Likewise RFC 8092 §3: a non-zero multiple of 12.
@@ -310,6 +316,9 @@ impl fmt::Display for BgpAttr {
         }
         if let Some(v) = &self.otc {
             writeln!(f, " OTC: {}", v)?;
+        }
+        if let Some(v) = &self.d_path {
+            writeln!(f, " D-PATH: {}", v)?;
         }
         if let Some(v) = &self.lcom {
             writeln!(f, " LargeCommunity: {}", v)?;

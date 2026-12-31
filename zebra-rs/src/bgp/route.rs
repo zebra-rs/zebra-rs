@@ -18720,6 +18720,13 @@ pub fn route_update_ipv4(
         return None;
     }
 
+    // RFC 10039 §4: a D-PATH is sent with VPN and EVPN routes alone. A
+    // route a VRF imported has the one it came with, and a CE that knows
+    // the attribute would take its UPDATE for a withdrawal.
+    if rib.nexthop.is_none() {
+        attrs.d_path = None;
+    }
+
     // 3. NEXT_HOP
     //
     // eBGP and self-originated routes always get a v4 rewrite. ENHE-
@@ -19009,6 +19016,12 @@ pub fn route_update_ipv6(
     // are exempt per §6); see `route_update_ipv4`.
     if rib.nexthop.is_none() && otc_egress(&peer.egress_as(), &mut attrs) {
         return None;
+    }
+
+    // RFC 10039 §4: no D-PATH on an IPv6 unicast route; see
+    // `route_update_ipv4`.
+    if rib.nexthop.is_none() {
+        attrs.d_path = None;
     }
 
     // NEXT_HOP: next-hop-self for eBGP / locally-originated routes.
@@ -44382,6 +44395,10 @@ mod srv6_ineligible_path_tests;
 #[cfg(test)]
 #[path = "tests/ce_service_sid.rs"]
 mod ce_service_sid;
+
+#[cfg(test)]
+#[path = "tests/d_path.rs"]
+mod d_path_tests;
 
 #[cfg(test)]
 #[path = "tests/policy_out_order.rs"]

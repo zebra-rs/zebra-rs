@@ -28,6 +28,7 @@ route, as a remote PE's symmetric-IRB or SRv6 Type-5 carries them:
   --vxlan-encap     a BGP Encapsulation extended community, VXLAN (RFC 9012)
   --srv6-sid SID    a Prefix-SID attribute with an SRv6 L3 Service TLV
                     carrying SID as End.DT46 (RFC 9252 §2)
+  --d-path HEX      a D-PATH attribute (RFC 10039) with this value
   --imet VNI        also announce, in an UPDATE of its own, a Type-3 (IMET)
                     route whose PMSI Tunnel attribute (ingress replication)
                     has VNI in its 3-octet field. Then no ROUTE is needed.
@@ -47,6 +48,7 @@ MSG_OPEN, MSG_UPDATE, MSG_NOTIFICATION, MSG_KEEPALIVE = 1, 2, 3, 4
 CAP_MP, CAP_AS4 = 1, 65
 ATTR_MP_REACH = 14
 ATTR_PMSI_TUNNEL = 22
+ATTR_D_PATH = 36
 ATTR_PREFIX_SID = 40
 SRV6_BEHAVIOR_END_DT46 = 0x0014
 TUNNEL_TYPE_VXLAN = 8
@@ -148,6 +150,8 @@ def update_evpn(local_as, nexthop, nlri, opts, extra):
     attrs += attr(0xC0, 16, ecom)
     if opts.get("srv6_sid"):
         attrs += attr(0xC0, ATTR_PREFIX_SID, prefix_sid_srv6_l3(opts["srv6_sid"]))
+    if opts.get("d_path"):
+        attrs += attr(0xC0, ATTR_D_PATH, bytes.fromhex(opts["d_path"]))
     value = (struct.pack("!HBB", AFI_L2VPN, SAFI_EVPN, 4)
              + socket.inet_aton(nexthop) + b"\x00" + nlri)
     attrs += attr(0x80, ATTR_MP_REACH, value) + extra
@@ -227,7 +231,7 @@ def main():
             opts["vxlan_encap"] = True
         elif flag == "--imet":
             opts["imet"] = int(args.pop(0))
-        elif flag in ("--rmac", "--srv6-sid"):
+        elif flag in ("--rmac", "--srv6-sid", "--d-path"):
             opts[flag[2:].replace("-", "_")] = args.pop(0)
         else:
             sys.exit(f"unknown option {flag}")

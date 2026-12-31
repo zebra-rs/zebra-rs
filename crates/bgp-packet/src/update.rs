@@ -894,6 +894,19 @@ impl fmt::Display for UpdatePacket {
 }
 
 impl UpdatePacket {
+    /// Does the UPDATE have a D-PATH on routes other than VPN and EVPN
+    /// ones? RFC 10039 §4: those are treated as withdrawn.
+    fn d_path_misplaced(&self) -> bool {
+        let has_d_path = self.bgp_attr.as_ref().is_some_and(|a| a.d_path.is_some());
+        let other_mp = self.mp_update.as_ref().is_some_and(|mp| {
+            !matches!(
+                mp,
+                MpReachAttr::Vpnv4(_) | MpReachAttr::Vpnv6(_) | MpReachAttr::Evpn { .. }
+            )
+        });
+        has_d_path && (other_mp || !self.ipv4_update.is_empty())
+    }
+
     pub fn parse_packet(
         input: &[u8],
         as4: bool,
@@ -934,6 +947,9 @@ impl UpdatePacket {
             .saturating_sub(attr_len);
         let (input, mut updates) = parse_bgp_nlri_ipv4(input, nlri_len, add_path)?;
         packet.ipv4_update.append(&mut updates);
+        if packet.d_path_misplaced() {
+            packet.treat_as_withdraw = true;
+        }
         Ok((input, packet))
     }
 }
