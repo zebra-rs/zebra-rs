@@ -2127,50 +2127,6 @@ fn config_afi_safi(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     Some(())
 }
 
-fn config_network(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
-    let afi_safi: AfiSafi = args.afi_safi()?;
-    // The `network` key is a union of ipv4-prefix / ipv6-prefix; parse it
-    // as the address family the afi-safi selects. An ipv6-prefix under a
-    // v4 family (or vice versa) fails to parse and the command is
-    // rejected, which is the desired behavior.
-    match (afi_safi.afi, afi_safi.safi) {
-        (Afi::Ip, Safi::Unicast) => {
-            let network = args.v4net()?;
-            if op.is_set() {
-                bgp.route_add(network);
-            } else {
-                bgp.route_del(network);
-            }
-        }
-        (Afi::Ip6, Safi::Unicast) => {
-            let network = args.v6net()?;
-            if op.is_set() {
-                bgp.route_add_v6(network);
-            } else {
-                bgp.route_del_v6(network);
-            }
-        }
-        (Afi::Ip, Safi::MplsLabel) => {
-            let network = args.v4net()?;
-            if op.is_set() {
-                bgp.route_add_label_v4(network);
-            } else {
-                bgp.route_del_label_v4(network);
-            }
-        }
-        (Afi::Ip6, Safi::MplsLabel) => {
-            let network = args.v6net()?;
-            if op.is_set() {
-                bgp.route_add_label_v6(network);
-            } else {
-                bgp.route_del_label_v6(network);
-            }
-        }
-        _ => return None,
-    }
-    Some(())
-}
-
 fn config_kernel_route_exchange(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     let afi_safi: AfiSafi = args.afi_safi()?;
     if afi_safi.afi != Afi::L2vpn || afi_safi.safi != Safi::Evpn {
@@ -6640,7 +6596,14 @@ impl Bgp {
         self.pcallback_add("/community-list/seq/action", config_com_list_action);
 
         // Network configuration
-        self.callback_add("/router/bgp/afi-safi/network", config_network);
+        self.callback_add(
+            "/router/bgp/afi-safi/network",
+            super::network_wait::config_network,
+        );
+        self.callback_add(
+            "/router/bgp/afi-safi/network/wait-for",
+            super::network_wait::config_network_wait_for,
+        );
 
         // EVPN: FRR-style `advertise-all-vni` under
         // `router bgp afi-safi evpn`. Augmented in by

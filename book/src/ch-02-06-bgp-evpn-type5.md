@@ -151,6 +151,21 @@ one over the fabric. For the other direction, mark with `TO-FABRIC` on
 export to the core and refuse on export to the fabric, under another value.
 D-PATH is not implemented.
 
+A gateway that comes back has its sessions up before it has the routes of
+the fabric. Where several gateways share an SRv6 locator, hold it back until
+then, so that the others carry the traffic:
+
+```
+set router bgp afi-safi ipv6 network fcbb:bbbb:1::/48 wait-for evpn
+```
+
+* The prefix is announced while at least one session has delivered its EVPN
+  routes, which its End-of-RIB marks. A session that sends none counts after
+  30 seconds. The prefix is withdrawn when no such session is left.
+* `wait-for` takes `evpn`, `vpnv4` and `vpnv6`, on any `network` of the
+  instance. The prefix must not be one those sessions need to come up.
+* `show bgp network` lists the networks and says why one is withheld.
+
 ## Data plane
 
 | Underlay | NLRI label | BGP next-hop | Ingress install | Egress decap |

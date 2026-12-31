@@ -20,6 +20,7 @@ pub mod local_fdb;
 pub mod max_prefix;
 pub mod membership;
 pub mod neighbor_group;
+pub mod network_wait;
 pub mod peer;
 pub mod peer_egress;
 pub mod peer_key;

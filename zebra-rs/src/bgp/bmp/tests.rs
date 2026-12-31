@@ -777,6 +777,8 @@ mod instance {
         let callback = *bgp.callbacks.get(path).unwrap_or_else(|| panic!("{path}"));
         let args = Args(args.iter().map(|s| s.to_string()).collect::<VecDeque<_>>());
         assert!(callback(bgp, args, op).is_some(), "{path} {op:?}");
+        // A `network` takes effect at the end of the commit.
+        bgp.networks_reconcile();
     }
 
     pub(super) fn set(bgp: &mut Bgp, path: &str, args: &[&str]) {

@@ -18204,6 +18204,7 @@ pub(crate) fn evpn_route_from_row(
 fn eor_stale_expire(peer_id: usize, afi_safi: AfiSafi, bgp: &mut BgpTop, peers: &mut PeerMap) {
     if let Some(peer) = peers.get_mut_by_idx(peer_id) {
         peer.timer.stale_timer.remove(&afi_safi);
+        peer.eor_received.insert(afi_safi);
     }
     stale_route_withdraw(peer_id, afi_safi, bgp, peers);
 }
