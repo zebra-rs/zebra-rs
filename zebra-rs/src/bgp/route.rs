@@ -2291,6 +2291,7 @@ pub enum Reason {
     Origin,
     AsPath,
     LocalPref,
+    DPath,
     Med,
     PeerType,
     IgpMetric,
@@ -2312,6 +2313,7 @@ impl std::fmt::Display for Reason {
             Reason::Origin => write!(f, "origin attribute"),
             Reason::AsPath => write!(f, "AS Path length"),
             Reason::LocalPref => write!(f, "Local preference"),
+            Reason::DPath => write!(f, "D-PATH length"),
             Reason::Med => write!(f, "MED attribute"),
             Reason::PeerType => write!(f, "eBGP over iBGP"),
             Reason::IgpMetric => write!(f, "lowest IGP cost to the next hop"),
@@ -3382,6 +3384,14 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             return (cand_lp > incb_lp, Reason::LocalPref);
         }
 
+        // RFC 10039 §6.1, rule 1: in a VRF, right after LOCAL_PREF, the
+        // route that crossed the fewest domains.
+        let cand_domains = Self::d_path_len(cand);
+        let incb_domains = Self::d_path_len(incb);
+        if cand_domains != incb_domains {
+            return (cand_domains < incb_domains, Reason::DPath);
+        }
+
         // Genuine local originations only: a VRF row imported from the VPN
         // table carries `typ: Originated` for FIB-install purposes but is
         // semantically iBGP-learned (`vrf_imported`) — it must not beat a
@@ -3509,6 +3519,10 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         {
             return false;
         }
+        // 4b: the domains crossed, in a VRF.
+        if Self::d_path_len(cand) != Self::d_path_len(best) {
+            return false;
+        }
         // 5: locally originated.
         let cand_local = matches!(cand.typ, BgpRibType::Originated) && !cand.vrf_imported;
         let best_local = matches!(best.typ, BgpRibType::Originated) && !best.vrf_imported;
@@ -3598,6 +3612,17 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             attr.local_pref
         } else {
             LocalPref::DEFAULT
+        }
+    }
+
+    /// How many domains the D-PATH of a path a VRF imported lists. 0 for one
+    /// without a D-PATH, and for every other path: the VRF's own and its
+    /// CEs' have none, and RFC 10039 §6.1 leaves the routes that are not in
+    /// a VRF, those of the VPN and EVPN tables, out of the comparison.
+    fn d_path_len(rib: &BgpRib) -> usize {
+        match &rib.attr.d_path {
+            Some(d_path) if rib.vrf_imported => d_path.domains().count(),
+            _ => 0,
         }
     }
 
@@ -44399,6 +44424,10 @@ mod ce_service_sid;
 #[cfg(test)]
 #[path = "tests/d_path.rs"]
 mod d_path_tests;
+
+#[cfg(test)]
+#[path = "tests/d_path_best_path.rs"]
+mod d_path_best_path_tests;
 
 #[cfg(test)]
 #[path = "tests/policy_out_order.rs"]

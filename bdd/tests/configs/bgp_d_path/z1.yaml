@@ -1,7 +1,7 @@
-# z1 (AS 65000), a PE. It has the EVPN session of h1, reflects its routes to
-# z2, imports them into vrf-blue and announces them to the CE ce. h2 is a plain
-# IPv4 neighbor. The scripted speakers never listen on 179, so their
-# neighbors are passive.
+# z1 (AS 65000), a PE. It has the EVPN sessions of h1 and h3, reflects their
+# routes to z2, imports them into vrf-blue and announces them to the CE ce. h2
+# is a plain IPv4 neighbor. The scripted speakers never listen on 179, so
+# their neighbors are passive.
 vrf:
 - name: vrf-blue
   ipv4:
@@ -25,6 +25,14 @@ router:
         ebgp: 0
     neighbor:
     - remote-address: 192.168.62.2
+      afi-safi:
+      - name: evpn
+        enabled: true
+      enabled: true
+      remote-as: 65000
+      transport:
+        passive-mode: true
+    - remote-address: 192.168.62.5
       afi-safi:
       - name: evpn
         enabled: true
