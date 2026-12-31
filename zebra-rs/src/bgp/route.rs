@@ -5553,6 +5553,89 @@ fn nht_untrack_withdrawn(
     }
 }
 
+/// The VRFs follow a change of a VPNv4 route: those that import the best
+/// path `selected` are sent it, and those that had it by a route-target of
+/// a path that is gone (`gone`) or no longer the best lose it. Nothing to
+/// do outside the global instance.
+fn vrf_import_follow_v4(
+    bgp: &BgpTop,
+    rd: RouteDistinguisher,
+    prefix: Ipv4Net,
+    selected: &[BgpRib],
+    gone: &[BgpRib],
+) {
+    let Some(dispatcher) = bgp.vrf_import else {
+        return;
+    };
+    let winner = selected.first();
+    let candidates = bgp
+        .shard
+        .v4vpn
+        .get(&rd)
+        .map(|table| table.candidates(prefix))
+        .unwrap_or_default();
+    super::vrf::dispatch_leave_v4(
+        dispatcher,
+        rd,
+        prefix,
+        winner,
+        gone.iter().chain(candidates),
+    );
+    if let Some(winner) = winner {
+        let (label, transport) = vpn_import_transport(bgp, winner);
+        super::vrf::dispatch_import_v4(
+            dispatcher,
+            rd,
+            super::vrf::ImportSource::Vpn,
+            prefix,
+            &winner.attr,
+            label,
+            &transport,
+            None,
+        );
+    }
+}
+
+/// VPNv6 counterpart of [`vrf_import_follow_v4`].
+fn vrf_import_follow_v6(
+    bgp: &BgpTop,
+    rd: RouteDistinguisher,
+    prefix: Ipv6Net,
+    selected: &[BgpRib],
+    gone: &[BgpRib],
+) {
+    let Some(dispatcher) = bgp.vrf_import else {
+        return;
+    };
+    let winner = selected.first();
+    let candidates = bgp
+        .shard
+        .v6vpn
+        .get(&rd)
+        .map(|table| table.candidates(prefix))
+        .unwrap_or_default();
+    super::vrf::dispatch_leave_v6(
+        dispatcher,
+        rd,
+        prefix,
+        winner,
+        gone.iter().chain(candidates),
+    );
+    if let Some(winner) = winner {
+        let (label, transport) = vpn_import_transport(bgp, winner);
+        super::vrf::dispatch_import_v6(
+            dispatcher,
+            rd,
+            super::vrf::ImportSource::Vpn,
+            prefix,
+            &winner.attr,
+            label,
+            &transport,
+            None,
+        );
+    }
+}
+
 /// The VPN service label + resolved transport for a winning VPNv4
 /// route, for the per-VRF dataplane install. The service label rides
 /// on `winner.label` (the received NLRI label); the transport egress(es)
@@ -6084,8 +6167,7 @@ fn route_ipv4_update_decided(
 
     // N=1: main resolves NHT + the Inter-AS Option AB transit flag on the
     // (already-computed) decision, then the synchronous shard applies it.
-    // `import_attr` feeds the VPNv4 import-withdraw dispatch.
-    let (nexthop_state, vrf_transit_only, import_attr) = match &decision {
+    let (nexthop_state, vrf_transit_only) = match &decision {
         Some(d) => {
             let reachable = if enhe_egress.is_none() {
                 nht_track_received_attr(bgp, &d.attr, dep.clone())
@@ -6097,9 +6179,9 @@ fn route_ipv4_update_decided(
                 && bgp.vrf_import.is_some_and(|disp| {
                     super::inst::rt_imported_by_hybrid_vrf_v4(disp.rib_known_vrfs, &d.attr.ecom)
                 });
-            (reachable, transit, d.attr.clone())
+            (reachable, transit)
         }
-        None => (super::nht::NexthopState::UNTRACKED, false, attr.clone()),
+        None => (super::nht::NexthopState::UNTRACKED, false),
     };
     let msg = ShardMsg::UpdateV4(ShardUpdateV4 {
         ident: peer_ident,
@@ -6154,31 +6236,8 @@ fn route_ipv4_update_decided(
             );
         }
         // Global v4vpn best-path → per-VRF import (rd == Some, global).
-        if let Some(rd) = rd
-            && let Some(dispatcher) = bgp.vrf_import
-        {
-            if let Some(winner) = selected.first() {
-                let (label, transport) = vpn_import_transport(bgp, winner);
-                super::vrf::dispatch_import_v4(
-                    dispatcher,
-                    rd,
-                    super::vrf::ImportSource::Vpn,
-                    prefix.prefix,
-                    &winner.attr,
-                    label,
-                    &transport,
-                    None,
-                );
-            } else {
-                super::vrf::dispatch_withdraw_import_v4(
-                    dispatcher,
-                    rd,
-                    super::vrf::ImportSource::Vpn,
-                    prefix.prefix,
-                    &import_attr,
-                    None,
-                );
-            }
+        if let Some(rd) = rd {
+            vrf_import_follow_v4(bgp, rd, prefix.prefix, &selected, &replaced);
         }
         // Kernel FIB (unicast) / swap-ILM reconcile (VPNv4).
         if rd.is_none() {
@@ -10121,45 +10180,89 @@ fn route_soft_out_peer_table_evpn(
 // withdraw from Loc-RIB only — the Adj-RIB-In entry stays so the next
 // replay (e.g., after another policy edit) still has it.
 //
-// Covers IPv4 unicast and IPv4 MPLS-VPN. EVPN soft-in is left
-// for a follow-up, mirroring the EVPN soft-out gap.
+// Covers IPv4 and IPv6 unicast, and VPNv4 and VPNv6. The other families are
+// left for a follow-up, mirroring the EVPN soft-out gap.
 pub fn route_soft_in_peer(
     peer_idx: usize,
     bgp: &mut BgpTop,
     peers: &mut PeerMap,
     shards: Option<&super::shard::pool::ShardPool>,
 ) {
-    let (do_v4, vpn_rds) = {
-        let Some(peer) = peers.get_by_idx(peer_idx) else {
-            return;
-        };
-        if !peer.state.is_established() {
-            return;
-        }
-        let do_v4 = peer.is_afi_safi(Afi::Ip, Safi::Unicast);
-        let do_vpn = peer.is_afi_safi(Afi::Ip, Safi::MplsVpn);
-        let rds: Vec<RouteDistinguisher> = if do_vpn {
-            bgp.shard
-                .adj_in(peer.ident)
-                .map(|a| a.v4vpn.keys().copied().collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        (do_v4, rds)
+    let Some(peer) = peers.get_by_idx(peer_idx) else {
+        return;
     };
+    if !peer.state.is_established() {
+        return;
+    }
+    let has = |afi, safi| peer.is_afi_safi(afi, safi);
+    let do_v4 = has(Afi::Ip, Safi::Unicast);
+    let do_v6 = has(Afi::Ip6, Safi::Unicast);
+    let do_vpnv4 = has(Afi::Ip, Safi::MplsVpn);
+    let do_vpnv6 = has(Afi::Ip6, Safi::MplsVpn);
 
     if do_v4 {
-        route_soft_in_peer_table(peer_idx, None, bgp, peers, shards);
+        route_soft_in_peer_v4(peer_idx, bgp, peers, shards);
     }
-    for rd in vpn_rds {
-        route_soft_in_peer_table(peer_idx, Some(rd), bgp, peers, shards);
+
+    // The other families are main's at every shard count. Their stored
+    // rows are received again, which runs the inbound policy of the family
+    // and all that follows from its verdict: next-hop tracking, transit
+    // label, VRF import, FIB, advertisement. The row stored is the same.
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+    if let Some(adj_in) = bgp.shard.adj_in(peer_idx) {
+        if do_vpnv4 {
+            for (rd, table) in &adj_in.v4vpn {
+                for (prefix, rows) in &table.0 {
+                    v4.extend(rows.iter().map(|row| (*rd, *prefix, row.clone())));
+                }
+            }
+        }
+        if do_v6 {
+            for (prefix, rows) in &adj_in.v6.0 {
+                v6.extend(rows.iter().map(|row| (None, *prefix, row.clone())));
+            }
+        }
+        if do_vpnv6 {
+            for (rd, table) in &adj_in.v6vpn {
+                for (prefix, rows) in &table.0 {
+                    v6.extend(rows.iter().map(|row| (Some(*rd), *prefix, row.clone())));
+                }
+            }
+        }
+    }
+    for (rd, prefix, row) in v4 {
+        let id = row.remote_id;
+        route_ipv4_update(
+            peer_idx,
+            &Ipv4Nlri { id, prefix },
+            Some(rd),
+            row.label,
+            &row.attr,
+            row.nexthop,
+            None,
+            bgp,
+            peers,
+            row.stale,
+        );
+    }
+    for (rd, prefix, row) in v6 {
+        let id = row.remote_id;
+        route_ipv6_update(
+            peer_idx,
+            &Ipv6Nlri { id, prefix },
+            rd,
+            row.label,
+            &row.attr,
+            row.nexthop,
+            bgp,
+            peers,
+            row.stale,
+        );
     }
 }
 
-fn route_soft_in_peer_table(
+fn route_soft_in_peer_v4(
     peer_idx: usize,
-    rd: Option<RouteDistinguisher>,
     bgp: &mut BgpTop,
     peers: &mut PeerMap,
     shards: Option<&super::shard::pool::ShardPool>,
@@ -10169,7 +10272,6 @@ fn route_soft_in_peer_table(
     // to replay locally against the replicated policy snapshot; the async
     // reduce drives FIB + advertise. `process_policy_msg` sends the
     // matching `PolicyReplace` first, so the replay sees the new policy.
-    // VPNv4 (`rd = Some`) is not pooled and replays synchronously below.
     // The replay re-derives everything the ingest derives from the peer,
     // not only the policy verdict: the stored row's `from_client` is the
     // role at learn time, and a `route-reflector-client` change since
@@ -10180,9 +10282,7 @@ fn route_soft_in_peer_table(
         };
         (peer.ident, peer.is_ibgp() && peer.is_reflector_client())
     };
-    if rd.is_none()
-        && let Some(pool) = shards
-    {
+    if let Some(pool) = shards {
         for idx in 0..pool.n() {
             pool.dispatch(idx, ShardMsg::SoftInV4 { ident, from_client });
         }
@@ -10197,19 +10297,12 @@ fn route_soft_in_peer_table(
         let Some(adj_in) = bgp.shard.adj_in(peer.ident) else {
             return;
         };
-        match rd {
-            Some(rd) => adj_in
-                .v4vpn
-                .get(&rd)
-                .map(|t| t.0.iter().map(|(p, ribs)| (*p, ribs.clone())).collect())
-                .unwrap_or_default(),
-            None => adj_in
-                .v4
-                .0
-                .iter()
-                .map(|(p, ribs)| (*p, ribs.clone()))
-                .collect(),
-        }
+        adj_in
+            .v4
+            .0
+            .iter()
+            .map(|(p, ribs)| (*p, ribs.clone()))
+            .collect()
     };
 
     for (prefix, ribs) in entries {
@@ -10233,7 +10326,7 @@ fn route_soft_in_peer_table(
                     pre_attr,
                     pre_weight,
                     // The state the stored row holds, which a change of
-                    // the VRPs keeps current; a VPNv4 row's is NotFound.
+                    // the VRPs keeps current.
                     stored.rpki,
                 )
             };
@@ -10243,7 +10336,7 @@ fn route_soft_in_peer_table(
                     // Policy denies this route under the new rules.
                     // rib_in=false leaves the Adj-RIB-In entry in
                     // place so subsequent replays still see it.
-                    route_ipv4_withdraw(peer_idx, &nlri, rd, None, bgp, peers, None, false);
+                    route_ipv4_withdraw(peer_idx, &nlri, None, None, bgp, peers, None, false);
                 }
                 Some(decision) => {
                     let mut new_rib = stored.clone();
@@ -10257,48 +10350,39 @@ fn route_soft_in_peer_table(
                     // denied, whose next hop nothing tracks yet. A next hop
                     // seen for the first time reads unreachable until the
                     // RIB resolves it, as a received one does.
-                    let dep = match rd {
-                        Some(rd) => super::nht::NhtDep::V4vpn(rd, prefix),
-                        None => super::nht::NhtDep::V4(prefix),
-                    };
-                    // Nor does it hold the pin of a VPN route the old policy
-                    // denied, and the pin goes with the next hop.
-                    if rd.is_some() {
-                        new_rib.enhe_egress = vpn_link_local_egress(
-                            &new_rib.attr,
-                            peers
-                                .get_by_idx(peer_idx)
-                                .and_then(|peer| peer.link_local_ifindex()),
-                        );
-                    }
+                    let dep = super::nht::NhtDep::V4(prefix);
                     if new_rib.enhe_egress.is_none() {
                         nht_track_received(bgp, &mut new_rib, dep.clone());
-                    } else if rd.is_some() {
-                        let state = super::nht::NexthopState::UNTRACKED;
-                        new_rib.nexthop_reachable = state.reachable;
-                        new_rib.igp_metric = state.metric;
                     }
                     let (replaced, selected, next_id) =
-                        bgp.shard.update(rd, prefix, new_rib.clone());
+                        bgp.shard.update(None, prefix, new_rib.clone());
                     // The row replaced may have tracked a next hop the
                     // replay moved away from.
                     if bgp.nexthop_cache.is_some() && !replaced.is_empty() {
-                        let survivors = bgp.shard.candidate_nexthops_v4(rd, prefix);
+                        let survivors = bgp.shard.candidate_nexthops_v4(None, prefix);
                         nht_untrack_withdrawn(bgp, &replaced, &survivors, dep);
                     }
 
                     // Policy-in change may have shifted the best path
                     // for this prefix; reconcile the FIB so the kernel
                     // tracks whatever Loc-RIB now considers best.
-                    if rd.is_none() {
-                        fib_install_v4(bgp, prefix, &selected);
+                    fib_install_v4(bgp, prefix, &selected);
+                    // In a VRF the route is exported with what the policy
+                    // made of it, as it is on receipt.
+                    if let Some(exporter) = bgp.vrf_export {
+                        super::vrf::vrf_export_best_v4(
+                            exporter,
+                            prefix,
+                            &selected,
+                            bgp.shard.v4.candidates(prefix),
+                        );
                     }
 
                     if !selected.is_empty() {
-                        route_advertise_to_peers(rd, prefix, &selected, peer_idx, bgp, peers);
+                        route_advertise_to_peers(None, prefix, &selected, peer_idx, bgp, peers);
                     }
                     new_rib.local_id = next_id;
-                    route_advertise_to_addpath(rd, prefix, &new_rib, peer_idx, bgp, peers);
+                    route_advertise_to_addpath(None, prefix, &new_rib, peer_idx, bgp, peers);
                 }
             }
         }
@@ -10972,37 +11056,9 @@ pub fn route_ipv4_withdraw(
         );
     }
 
-    // Global v4vpn withdraw → per-VRF import dispatch. If a
-    // replacement winner survives best-path, that VPNv4 row now
-    // carries a different attr; re-import with the new attr. If
-    // `selected` is empty, the route truly went away — flood a
-    // WithdrawImport using the *removed* row's attr to resolve the
-    // matching-VRF set (we no longer have the new attr).
-    if let Some(rd) = rd
-        && let Some(dispatcher) = bgp.vrf_import
-    {
-        if let Some(winner) = selected.first() {
-            let (label, transport) = vpn_import_transport(bgp, winner);
-            super::vrf::dispatch_import_v4(
-                dispatcher,
-                rd,
-                super::vrf::ImportSource::Vpn,
-                nlri.prefix,
-                &winner.attr,
-                label,
-                &transport,
-                None,
-            );
-        } else if let Some(gone) = removed.first() {
-            super::vrf::dispatch_withdraw_import_v4(
-                dispatcher,
-                rd,
-                super::vrf::ImportSource::Vpn,
-                nlri.prefix,
-                &gone.attr,
-                None,
-            );
-        }
+    // Global v4vpn withdraw → per-VRF import.
+    if let Some(rd) = rd {
+        vrf_import_follow_v4(bgp, rd, nlri.prefix, &selected, &removed);
     }
     route_advertise_to_peers(rd, nlri.prefix, &selected, ident, bgp, peers);
     route_withdraw_from_addpath::<V4Batch>(rd, nlri.prefix, &removed, bgp, peers);
@@ -11205,10 +11261,9 @@ pub fn route_ipv6_update(
     // reachability on the POST-policy next-hop (policy may rewrite it),
     // and compute the Inter-AS Option AB (VPNv6) transit flag against the
     // post-policy communities; a denied route resolves nothing.
-    // `import_attr` feeds the VPNv6 import-withdraw dispatch below.
     // A pinned link-local is not tracked, like an ENHE path:
     // `nht_tracked_target` skips rows carrying `enhe_egress`.
-    let (nexthop_state, vrf_transit_only, import_attr) = match &decision {
+    let (nexthop_state, vrf_transit_only) = match &decision {
         Some(d) => {
             let reachable = if enhe_egress.is_none() {
                 nht_track_received_attr(bgp, &d.attr, dep.clone())
@@ -11220,9 +11275,9 @@ pub fn route_ipv6_update(
                 && bgp.vrf_import.is_some_and(|disp| {
                     super::inst::rt_imported_by_hybrid_vrf_v6(disp.rib_known_vrfs, &d.attr.ecom)
                 });
-            (reachable, transit, d.attr.clone())
+            (reachable, transit)
         }
-        None => (super::nht::NexthopState::UNTRACKED, false, attr.clone()),
+        None => (super::nht::NexthopState::UNTRACKED, false),
     };
 
     // Hand the table op (Adj-RIB-In + policy decision → intern + Loc-RIB
@@ -11289,30 +11344,7 @@ pub fn route_ipv6_update(
             }
             // VPNv6 → per-VRF import + PE-peer advertisement (no kernel FIB).
             Some(rd) => {
-                if let Some(dispatcher) = bgp.vrf_import {
-                    if let Some(winner) = selected.first() {
-                        let (label, transport) = vpn_import_transport(bgp, winner);
-                        super::vrf::dispatch_import_v6(
-                            dispatcher,
-                            rd,
-                            super::vrf::ImportSource::Vpn,
-                            prefix.prefix,
-                            &winner.attr,
-                            label,
-                            &transport,
-                            None,
-                        );
-                    } else {
-                        super::vrf::dispatch_withdraw_import_v6(
-                            dispatcher,
-                            rd,
-                            super::vrf::ImportSource::Vpn,
-                            prefix.prefix,
-                            &import_attr,
-                            None,
-                        );
-                    }
-                }
+                vrf_import_follow_v6(bgp, rd, prefix.prefix, &selected, &replaced);
                 // Inter-AS Option B transit (review finding #8): the swap-ILM
                 // reconcile the VPNv4 arm runs for our local label, or the
                 // release of label and ILM once the prefix is gone.
@@ -11428,34 +11460,8 @@ pub fn route_ipv6_withdraw(
                 || labels.free_vpn_v6(rd, nlri.prefix),
             );
 
-            // Remote VPNv6 withdraw → per-VRF import update/withdraw
-            // (global task only). A surviving winner re-imports with
-            // the new attr; otherwise flood a withdraw resolved from
-            // the removed row's RTs.
-            if let Some(dispatcher) = bgp.vrf_import {
-                if let Some(winner) = selected.first() {
-                    let (label, transport) = vpn_import_transport(bgp, winner);
-                    super::vrf::dispatch_import_v6(
-                        dispatcher,
-                        rd,
-                        super::vrf::ImportSource::Vpn,
-                        nlri.prefix,
-                        &winner.attr,
-                        label,
-                        &transport,
-                        None,
-                    );
-                } else if let Some(gone) = removed.first() {
-                    super::vrf::dispatch_withdraw_import_v6(
-                        dispatcher,
-                        rd,
-                        super::vrf::ImportSource::Vpn,
-                        nlri.prefix,
-                        &gone.attr,
-                        None,
-                    );
-                }
-            }
+            // Remote VPNv6 withdraw → per-VRF import.
+            vrf_import_follow_v6(bgp, rd, nlri.prefix, &selected, &removed);
 
             // Empty `selected` → MP_UNREACH to PE peers; a replacement
             // winner → re-advertise. Both handled by the helper.

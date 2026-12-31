@@ -1,0 +1,73 @@
+# pe1 (AS 65000): the VRF red exports what ce sends with 65000:1. The
+# inbound policies of the two CE sessions permit everything at first.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      export:
+      - 65000:1
+policy:
+- name: CE4
+  entry:
+  - number: 10
+    action: permit
+- name: CE6
+  entry:
+  - number: 10
+    action: permit
+interface:
+- if-name: ce
+  vrf: red
+  ipv4:
+    address: 10.0.1.1/24
+  ipv6:
+    address: 2001:db8:1::1/64
+- if-name: pe2
+  ipv4:
+    address: 10.0.12.1/24
+  ipv6:
+    address: 2001:db8:12::1/64
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 10.0.0.1
+    timer:
+      adv-interval:
+        ibgp: 0
+        ebgp: 0
+    neighbor:
+    - remote-address: 10.0.12.2
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 2001:db8:12::2
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: red
+      rd: 65000:1
+      neighbor:
+      - remote-address: 10.0.1.2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv4
+          enabled: true
+          policy:
+            in: CE4
+      - remote-address: 2001:db8:1::2
+        remote-as: 65001
+        afi-safi:
+        - name: ipv6
+          enabled: true
+          policy:
+            in: CE6

@@ -29,7 +29,7 @@ none of the four PRs reach it:
 
 Pre-existing. *Read.*
 Start: where `inst.rs` builds the VRF instance's `BgpTop`, and
-`route_soft_in_peer_table`, which replays there (the VRF instance replays
+`route_soft_in_peer_v4`, which replays there (the VRF instance replays
 on a policy change, while the global instance sends a Route Refresh).
 
 ### 1.2 A shard pool keeps the received next hop's dependency
@@ -85,7 +85,7 @@ Cleanup: drop `TrackNexthopV4` once the soft-in replay
 The `soft-reconfiguration inbound` node was removed from the YANG model in
 8d261f5c9, on purpose. In the global instance, a policy change and
 `clear … soft in` therefore send a Route Refresh. `apply_soft_in_peer`,
-`route_soft_in_peer_table` and `ShardMsg::SoftInV4` are reached there only
+`route_soft_in_peer_v4` and `ShardMsg::SoftInV4` are reached there only
 from tests. #2884 still made them track next hops the way ingest does.
 *Read.*
 Decide: remove the global path, or bring the knob back.

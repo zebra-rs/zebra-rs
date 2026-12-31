@@ -161,7 +161,7 @@ fn set_rts(bgp: &mut Bgp, name: &str, rts_: Rts) {
 }
 
 /// What a VRF task was told: `("import" | "withdraw", rd, prefix)`.
-fn told(rx: &mut VrfRx) -> Vec<(&'static str, String, String)> {
+pub(super) fn told(rx: &mut VrfRx) -> Vec<(&'static str, String, String)> {
     let mut out = Vec::new();
     while let Ok(msg) = rx.try_recv() {
         match msg {
