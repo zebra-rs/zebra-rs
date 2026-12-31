@@ -11,6 +11,28 @@
 # Fields "distribution" and "urgency" are optional per-entry; if you omit them,
 # changelog-gen.sh defaults to distribution "unstable" and urgency "medium".
 
+- semver: 26.9.1+p1
+  date: 2026-12-30T18:00:00+09:00
+  distribution: unstable
+  urgency: medium
+  packager: Kunihiro Ishiguro <kunihiro@zebra.rs>
+  changes:
+    - note: |
+        Patch build of 26.9.1: the two fixes below and nothing else.
+
+        ### Config: a replaced config tree is freed
+        * Every commit leaked the config tree it replaced, and an apply
+          of a whole config leaked two, even when nothing in it had
+          changed. Memory grew with the size of the config and the
+          number of commits, about 17 MB per apply for a config of
+          32,000 lines, and was given back only by a restart.
+
+        ### vtyctl: a closed pipe is not a crash
+        * `vtyctl show ... | head -1`, or a pager left early, ended in a
+          panic (`failed printing to stdout: Broken pipe`) when the
+          output was long. vtyctl now ends quietly with status 141, as
+          `cat` does.
+
 - semver: 26.9.1
   date: 2026-09-05T18:00:00+09:00
   distribution: unstable
