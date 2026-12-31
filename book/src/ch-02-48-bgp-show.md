@@ -414,7 +414,9 @@ JSON: `{ groups: [ … ] }`.
 The shared path-attribute store: total / active entry counts (split
 across the main table and the sharded table), and each interned
 attribute set with its refcount. A diagnostic for memory and attribute
-sharing. See [RIB Sharding](ch-02-31-bgp-rib-sharding.md).
+sharing. An entry no route uses any more is counted in the total until
+the store next drops such entries, which it does as it grows. See
+[RIB Sharding](ch-02-31-bgp-rib-sharding.md).
 
 JSON: `{ total_entries, active_entries, main_entries, shard_entries,
 attributes: [ { refcnt, store, attr } ] }`.

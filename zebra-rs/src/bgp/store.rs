@@ -10,9 +10,20 @@ use bgp_packet::BgpAttr;
 /// fast non-cryptographic hasher (ahash) is the right trade here.
 type AttrHasher = ahash::RandomState;
 
+/// The store is not swept while it holds fewer entries than this.
+const SWEEP_MIN: usize = 1024;
+
+/// Hands out one shared `Arc<BgpAttr>` per distinct attribute set.
+///
+/// The store does not keep an attribute alive: it holds a `Weak`, and the
+/// routes hold the `Arc`s. An entry nobody holds any more is dead, but its
+/// key and the `Weak`'s allocation still take memory, so [`Self::intern`]
+/// sweeps the dead entries out as the store grows.
 #[derive(Debug)]
 pub struct BgpAttrStore {
     store: HashMap<BgpAttr, Weak<BgpAttr>, AttrHasher>,
+    /// Sweep before an insert that finds this many entries.
+    sweep_at: usize,
 }
 
 impl Default for BgpAttrStore {
@@ -25,6 +36,7 @@ impl BgpAttrStore {
     pub fn new() -> Self {
         Self {
             store: HashMap::with_hasher(AttrHasher::default()),
+            sweep_at: SWEEP_MIN,
         }
     }
 
@@ -34,9 +46,24 @@ impl BgpAttrStore {
         {
             return rc;
         }
+        if self.store.len() >= self.sweep_at {
+            self.sweep();
+        }
         let rc = Arc::new(attr.clone());
         self.store.insert(attr, Arc::downgrade(&rc));
         rc
+    }
+
+    /// Drop the entries whose attribute no route holds any more.
+    ///
+    /// The next sweep waits until the store is twice what is left, so the
+    /// walk is paid for by at least as many inserts as it leaves entries,
+    /// and the store never holds more than twice the most attributes that
+    /// were live at a sweep (or [`SWEEP_MIN`]).
+    fn sweep(&mut self) {
+        self.store.retain(|_, weak| weak.strong_count() > 0);
+        self.sweep_at = (self.store.len() * 2).max(SWEEP_MIN);
+        self.store.shrink_to(self.sweep_at);
     }
 
     pub fn len(&self) -> usize {
@@ -51,3 +78,7 @@ impl BgpAttrStore {
         self.store.iter()
     }
 }
+
+#[cfg(test)]
+#[path = "tests/attr_store.rs"]
+mod attr_store_tests;
