@@ -115,8 +115,16 @@ impl BgpCap {
                     CapabilityPacket::ExtendedMessage(v) => {
                         bgp_cap.extended = Some(v);
                     }
+                    // RFC 5492 section 4: a capability MAY be there more than
+                    // once with different values. FRR sends one of these for
+                    // each address family, so the tuples are put together.
                     CapabilityPacket::ExtendedNextHop(v) => {
-                        bgp_cap.extended_nexthop = Some(v);
+                        let have = bgp_cap.extended_nexthop.get_or_insert_default();
+                        for value in v.values {
+                            if !have.values.contains(&value) {
+                                have.values.push(value);
+                            }
+                        }
                     }
                     CapabilityPacket::GracefulRestart(v) => {
                         bgp_cap.restart = Some(v);
