@@ -41,6 +41,13 @@ impl Lab {
         self.bgp.vrf_commit_baseline.clear();
     }
 
+    /// The functions released so far are over their hold.
+    fn hold_over(&mut self) {
+        let now = std::time::Instant::now();
+        self.bgp
+            .srv6_sid_hold_tick(now + crate::bgp::vrf::BGP_SID_HOLD);
+    }
+
     /// The SID of VRF `name`, or an empty string.
     fn sid(&self, name: &str) -> String {
         self.bgp.vrf_registry[name]
@@ -155,37 +162,108 @@ async fn the_function_a_vrf_has_already_can_be_fixed() {
     assert_eq!(lab.asked(), [], "once");
 }
 
-/// Two VRFs exchange their functions in one commit. Both SIDs go before
-/// either comes, or the second delete would take a new one away.
+/// Two VRFs exchange their functions in one commit. Remote PEs still send
+/// to the old SIDs, so neither gets the other's until the hold is over: it
+/// has an allocated one meanwhile. Both SIDs go before either comes, or the
+/// second delete would take a new one away.
 #[tokio::test]
 async fn two_vrfs_exchange_their_functions() {
     let mut lab = Lab::new(&["blue", "red"]);
     lab.commit(&[("blue", Some(1)), ("red", Some(2))]);
     lab.asked();
+    let ops = |lab: &mut Lab| -> String { lab.asked().iter().map(|(op, ..)| *op).collect() };
     lab.commit(&[("blue", Some(2)), ("red", Some(1))]);
+    assert_eq!(lab.sid("blue"), "fd00:1:0:40::");
+    assert_eq!(lab.sid("red"), "fd00:1:0:41::");
+    assert_eq!(ops(&mut lab), "--++");
+    lab.commit(&[]);
+    lab.bgp.srv6_sid_hold_tick(std::time::Instant::now());
+    assert_eq!(ops(&mut lab), "", "held");
+
+    lab.hold_over();
     assert_eq!(lab.sid("blue"), "fd00:1:0:2::");
     assert_eq!(lab.sid("red"), "fd00:1:0:1::");
-    let ops: String = lab.asked().iter().map(|(op, ..)| *op).collect();
-    assert_eq!(ops, "--++");
+    assert_eq!(ops(&mut lab), "--++");
 }
 
 /// The function a VRF is configured with is one that another VRF was
-/// allocated: that one moves, and its routes with it.
+/// allocated: that one moves, and its routes with it. The first stays on
+/// the SID it has until the hold is over, and moves with its routes then.
 #[tokio::test]
 async fn an_allocated_function_is_given_up_for_a_configured_one() {
     let mut lab = Lab::new(&["blue", "red"]);
     for prefix in PREFIXES {
         export(&mut lab.bgp, "blue", prefix);
     }
-    let task = lab.task("blue");
+    for prefix in PREFIXES {
+        export(&mut lab.bgp, "red", prefix);
+    }
+    let tasks = ["blue", "red"].map(|name| lab.task(name));
     assert_eq!(lab.sid("blue"), "fd00:1:0:40::");
     assert_eq!(lab.sid("red"), "fd00:1:0:41::");
 
+    lab.asked();
     lab.commit(&[("red", Some(0x40))]);
+    assert_eq!(lab.sid("blue"), "fd00:1:0:42::");
+    assert_eq!(lab.exported_functions("65000:1"), [0x42, 0x42]);
+    assert_eq!(lab.sid("red"), "fd00:1:0:41::");
+    assert_eq!(lab.exported_functions("65000:2"), [0x41, 0x41]);
+    lab.asked();
+
+    lab.hold_over();
+    assert_eq!(
+        lab.asked(),
+        [
+            ('-', "fd00:1:0:41::".to_string(), None),
+            ('+', "fd00:1:0:40::".to_string(), Some(Explicit)),
+        ]
+    );
+    assert_eq!(lab.exported_functions("65000:2"), [0x40, 0x40]);
+    assert_eq!(lab.sid("blue"), "fd00:1:0:42::", "and stays there");
+    for (name, task) in ["blue", "red"].iter().zip(&tasks) {
+        assert!(lab.task(name).same_channel(task), "the same task");
+    }
+}
+
+/// A commit is being applied: a hold that is over waits for the end of it.
+#[tokio::test]
+async fn a_hold_does_not_end_in_the_middle_of_a_commit() {
+    let mut lab = Lab::new(&["blue", "red"]);
+    lab.commit(&[("red", Some(0x40))]);
+    lab.bgp.commit_open = true;
+    lab.hold_over();
+    assert_eq!(lab.sid("red"), "fd00:1:0:41::");
+    lab.bgp.commit_open = false;
+    lab.hold_over();
     assert_eq!(lab.sid("red"), "fd00:1:0:40::");
-    assert_eq!(lab.sid("blue"), "fd00:1:0:41::");
-    assert_eq!(lab.exported_functions("65000:1"), [0x41, 0x41]);
-    assert!(lab.task("blue").same_channel(&task), "the same task");
+}
+
+/// The VRF is gone, and another comes that wants its function: that one
+/// has another SID until the hold is over. A VRF of the same name has the
+/// function back at once.
+#[tokio::test]
+async fn the_function_of_a_deleted_vrf_is_held() {
+    let mut lab = Lab::new(&["blue", "red"]);
+    lab.commit(&[("blue", Some(9))]);
+    let blue = lab.bgp.vrfs["blue"].clone();
+    let without_blue = |lab: &mut Lab, red: Option<u16>| {
+        lab.bgp.vrf_commit_baseline = lab.bgp.vrfs.clone();
+        lab.bgp.vrfs.remove("blue");
+        lab.bgp.vrfs.get_mut("red").unwrap().srv6_function = red;
+        lab.bgp.apply_vrf_commit_diff();
+        lab.bgp.vrf_commit_baseline.clear();
+    };
+    without_blue(&mut lab, None);
+    lab.bgp.vrf_commit_baseline = lab.bgp.vrfs.clone();
+    lab.bgp.vrfs.insert("blue".to_string(), blue);
+    lab.bgp.apply_vrf_commit_diff();
+    lab.bgp.vrf_commit_baseline.clear();
+    assert_eq!(lab.sid("blue"), "fd00:1:0:9::");
+
+    without_blue(&mut lab, Some(9));
+    assert_eq!(lab.sid("red"), "fd00:1:0:41::");
+    lab.hold_over();
+    assert_eq!(lab.sid("red"), "fd00:1:0:9::");
 }
 
 /// So does a SID that is not a VRF's: the End.DT2U and End.DT2M of a VNI,
@@ -202,38 +280,47 @@ async fn the_other_service_sids_give_up_a_configured_function_too() {
     lab.asked();
 
     lab.commit(&[("red", Some(0x41))]);
-    assert_eq!(lab.sid("red"), "fd00:1:0:41::");
-    assert_eq!(lab.bgp.srv6_ipv6_sid.unwrap().1, 0x40);
+    assert_eq!(lab.sid("red"), "fd00:1:0:40::");
+    assert_eq!(lab.bgp.srv6_ipv6_sid.unwrap().1, 0x44);
     assert!(lab.bgp.srv6_ipv6_export.is_some());
+    lab.hold_over();
+    assert_eq!(lab.sid("red"), "fd00:1:0:41::");
 
     // A VNI is allocated a SID again when its routes are originated, which
     // here it has none of.
     lab.commit(&[("red", Some(0x42))]);
-    assert_eq!(lab.sid("red"), "fd00:1:0:42::");
     assert!(lab.bgp.evpn_dt2u_sids.is_empty());
+    lab.hold_over();
+    assert_eq!(lab.sid("red"), "fd00:1:0:42::");
     lab.commit(&[("red", Some(0x43))]);
-    assert_eq!(lab.sid("red"), "fd00:1:0:43::");
     assert!(lab.bgp.evpn_dt2m_sids.is_empty());
+    lab.hold_over();
+    assert_eq!(lab.sid("red"), "fd00:1:0:43::");
     lab.bgp.vni_dt2u_prefix_sid(100).unwrap();
-    assert_eq!(lab.bgp.evpn_dt2u_sids[&100].1, 0x41);
+    assert_eq!(lab.bgp.evpn_dt2u_sids[&100].1, 0x40);
 }
 
 /// Two VRFs with one function, which a commit refuses and a startup config
-/// is only warned about: one has the SID, the other none. It gets it when
-/// the first gives the function up, and not before.
+/// is only warned about: one has the SID, the other an allocated one. It
+/// gets it when the first gives the function up and the hold is over.
 #[tokio::test]
 async fn a_function_two_vrfs_have_is_given_to_one() {
     let mut lab = Lab::new(&["blue", "red"]);
     lab.commit(&[("blue", Some(9)), ("red", Some(9))]);
     assert_eq!(lab.sid("blue"), "fd00:1:0:9::");
-    assert_eq!(lab.sid("red"), "");
-    let without = lab.task("red");
+    assert_eq!(lab.sid("red"), "fd00:1:0:41::");
+    let task = lab.task("red");
+    lab.asked();
     lab.commit(&[]);
-    assert!(lab.task("red").same_channel(&without), "left alone");
+    lab.hold_over();
+    assert_eq!(lab.asked(), [], "left alone");
 
     lab.commit(&[("blue", None)]);
     assert_eq!(lab.sid("blue"), "fd00:1:0:40::");
+    assert_eq!(lab.sid("red"), "fd00:1:0:41::");
+    lab.hold_over();
     assert_eq!(lab.sid("red"), "fd00:1:0:9::");
+    assert!(lab.task("red").same_channel(&task), "the same task");
 }
 
 /// A VRF that is not in SRv6 mode has no SID, and its function is kept for
@@ -251,6 +338,8 @@ async fn an_mpls_vrf_keeps_its_function_reserved() {
     lab.bgp.vrfs.get_mut("red").unwrap().encapsulation =
         crate::bgp::vrf_config::BgpVrfEncapsulation::Srv6;
     lab.bgp.apply_vrf_commit_diff();
+    assert_eq!(lab.sid("red"), "fd00:1:0:42::", "it was blue's just now");
+    lab.hold_over();
     assert_eq!(lab.sid("red"), "fd00:1:0:40::");
 }
 

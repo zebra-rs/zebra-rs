@@ -2323,12 +2323,15 @@ impl Bgp {
     /// Allocate a per-VRF End.DT46 service SID from the resolved
     /// locator, with the function the VRF is configured with or else a
     /// free one. `None` when the VRF isn't srv6-mode, the locator hasn't
-    /// resolved, the function space is exhausted, or the configured
-    /// function is in use — the VRF then spawns SID-less and is
-    /// reconciled on the next locator update, or at the end of a commit
-    /// that has its function free.
+    /// resolved, or the function space is exhausted — the VRF then spawns
+    /// SID-less and is reconciled on the next locator update.
+    ///
+    /// While the configured function is in use, or held for the one that
+    /// had it, the VRF has an allocated one. It gets its own when that is
+    /// free ([`Self::srv6_sid_hold_tick`]).
     fn alloc_vrf_sid(
         &mut self,
+        name: &str,
         cfg: &super::vrf_config::BgpVrfConfig,
     ) -> Option<super::vrf::Srv6VrfSid> {
         if cfg.encapsulation != super::vrf_config::BgpVrfEncapsulation::Srv6 {
@@ -2336,21 +2339,22 @@ impl Bgp {
         }
         let loc_name = self.srv6_locator_name.clone()?;
         let prefix = self.srv6_locator.as_ref().and_then(|l| l.prefix)?;
+        let user = super::vrf::SidUser::Vrf(name.to_string());
         let function = match cfg.srv6_function {
-            Some(function) => self.srv6_sid_pool.claim(function).then_some(function)?,
-            None => self.srv6_sid_pool.allocate()?,
+            Some(function) if self.srv6_sid_pool.claim(function, user.clone()) => function,
+            _ => self.srv6_sid_pool.allocate(user)?,
         };
         match crate::isis::srv6::function_addr(prefix, function) {
             Some(addr) => Some(super::vrf::Srv6VrfSid {
                 addr,
                 function,
                 locator: loc_name,
-                fixed: cfg.srv6_function.is_some(),
+                fixed: cfg.srv6_function == Some(function),
             }),
             None => {
                 // Prefix too long to carry a 16-bit function — give the
                 // function back so it isn't leaked.
-                self.srv6_sid_pool.release(function);
+                self.srv6_sid_pool.cancel(function);
                 None
             }
         }
@@ -2397,7 +2401,9 @@ impl Bgp {
             return Some(*addr);
         }
         let prefix = self.srv6_locator.as_ref().and_then(|l| l.prefix)?;
-        let function = self.srv6_sid_pool.allocate()?;
+        let function = self
+            .srv6_sid_pool
+            .allocate(super::vrf::SidUser::Dt2m(vni))?;
         match crate::isis::srv6::function_addr(prefix, function) {
             Some(addr) => {
                 self.evpn_dt2m_sids.insert(vni, (addr, function));
@@ -2408,7 +2414,7 @@ impl Bgp {
                 Some(addr)
             }
             None => {
-                self.srv6_sid_pool.release(function);
+                self.srv6_sid_pool.cancel(function);
                 None
             }
         }
@@ -2431,7 +2437,9 @@ impl Bgp {
             return Some(*addr);
         }
         let prefix = self.srv6_locator.as_ref().and_then(|l| l.prefix)?;
-        let function = self.srv6_sid_pool.allocate()?;
+        let function = self
+            .srv6_sid_pool
+            .allocate(super::vrf::SidUser::Dt2u(vni))?;
         match crate::isis::srv6::function_addr(prefix, function) {
             Some(addr) => {
                 self.evpn_dt2u_sids.insert(vni, (addr, function));
@@ -2439,7 +2447,7 @@ impl Bgp {
                 Some(addr)
             }
             None => {
-                self.srv6_sid_pool.release(function);
+                self.srv6_sid_pool.cancel(function);
                 None
             }
         }
@@ -2524,7 +2532,9 @@ impl Bgp {
             .map(|s| s.vid_table())
             .unwrap_or((0, 0));
         let prefix = self.srv6_locator.as_ref().and_then(|l| l.prefix)?;
-        let function = self.srv6_sid_pool.allocate()?;
+        let function = self
+            .srv6_sid_pool
+            .allocate(super::vrf::SidUser::Vpws(name.to_string()))?;
         match crate::isis::srv6::function_addr(prefix, function) {
             Some(addr) => {
                 self.local_rib
@@ -2553,7 +2563,7 @@ impl Bgp {
                 Some(addr)
             }
             None => {
-                self.srv6_sid_pool.release(function);
+                self.srv6_sid_pool.cancel(function);
                 None
             }
         }
@@ -2620,9 +2630,9 @@ impl Bgp {
     /// of a commit: reserve the configured functions, and take the SID
     /// from everything that cannot keep it. That is a VRF whose function
     /// is another one now, and whoever was allocated a function that a VRF
-    /// is configured with. Before [`Self::replace_vrf_tasks`], so a VRF
-    /// that commit starts finds its function free. The VRFs in `replaced`
-    /// get their SIDs there.
+    /// is configured with. The function is held then, and the VRF gets it
+    /// from [`Self::srv6_sid_hold_tick`]. The VRFs in `replaced` get their
+    /// SIDs from [`Self::replace_vrf_tasks`].
     ///
     /// [`Self::vrf_sids_assign`] gives what is returned here new SIDs.
     fn vrf_sids_release(&mut self, replaced: &[String]) -> MovedSids {
@@ -2651,15 +2661,21 @@ impl Bgp {
                 .vrf_commit_baseline
                 .get(&name)
                 .is_some_and(|c| c.srv6_function == Some(function));
+            let user = super::vrf::SidUser::Vrf(name.clone());
             let keeps = match cfg.srv6_function {
-                Some(fixed) => fixed == function,
+                Some(fixed) if fixed == function => true,
+                // It stays on the SID it has until it can have its own.
+                Some(fixed) => {
+                    !self.srv6_sid_pool.is_free_for(fixed, &user)
+                        && !self.srv6_sid_pool.is_reserved(function)
+                }
                 None => !was_fixed && !self.srv6_sid_pool.is_reserved(function),
             };
             if keeps {
                 // The function it was allocated is the one it is
-                // configured with now: only the registry says so anew.
-                if cfg.srv6_function.is_some()
-                    && !was_fixed
+                // configured with now, or no longer: only the registry
+                // says so anew.
+                if was_fixed != (cfg.srv6_function == Some(function))
                     && let Some(sid) = self.preserved_srv6(cfg, Some((addr, function)))
                 {
                     self.rib_subscriber
@@ -2667,11 +2683,7 @@ impl Bgp {
                 }
                 continue;
             }
-            if let Some(handle) = self.vrf_registry.get_mut(&name) {
-                handle.srv6_sid = None;
-            }
-            self.rib_subscriber.send_sid_del(addr);
-            self.srv6_sid_pool.release(function);
+            self.release_vrf_sid(&name);
             moved.vrfs.push(name);
         }
 
@@ -2711,6 +2723,55 @@ impl Bgp {
         moved
     }
 
+    /// Take its SID from the running VRF `name`.
+    fn release_vrf_sid(&mut self, name: &str) {
+        if let Some((addr, function)) = self
+            .vrf_registry
+            .get_mut(name)
+            .and_then(|handle| handle.srv6_sid.take())
+        {
+            self.rib_subscriber.send_sid_del(addr);
+            self.srv6_sid_pool.release(function);
+        }
+    }
+
+    /// Functions that were released can be given to others when their hold
+    /// is over. Move the VRFs that wait for one they are configured with.
+    /// Not in the middle of a commit, whose end looks at all of them.
+    fn srv6_sid_hold_tick(&mut self, now: std::time::Instant) {
+        if self.commit_open || !self.srv6_sid_pool.has_hold_over(now) {
+            return;
+        }
+        self.srv6_sid_pool.end_holds(now);
+        let waiting: Vec<String> = self
+            .vrf_registry
+            .iter()
+            .filter(|(name, handle)| {
+                let has = handle.srv6_sid.map(|(_, function)| function);
+                let wants = self.vrfs.get(*name).and_then(|c| c.srv6_function);
+                has.is_some()
+                    && has != wants
+                    && wants.is_some_and(|function| {
+                        let user = super::vrf::SidUser::Vrf(name.to_string());
+                        self.srv6_sid_pool.is_free_for(function, &user)
+                    })
+                    && self.is_srv6_vrf(name)
+                    && self.vrf_there(name).is_some()
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if waiting.is_empty() {
+            return;
+        }
+        for name in &waiting {
+            self.release_vrf_sid(name);
+        }
+        self.vrf_sids_assign(MovedSids {
+            vrfs: waiting,
+            ..Default::default()
+        });
+    }
+
     /// Second half: new SIDs for what [`Self::vrf_sids_release`] took them
     /// from, and the routes that carry them advertised again. The VRF
     /// tasks keep running, so no CE session is reset.
@@ -2721,7 +2782,7 @@ impl Bgp {
                 continue;
             };
             // Left without one, it is started again below.
-            let Some(sid) = self.alloc_vrf_sid(&cfg) else {
+            let Some(sid) = self.alloc_vrf_sid(name, &cfg) else {
                 continue;
             };
             self.rib_subscriber
@@ -2735,29 +2796,18 @@ impl Bgp {
             self.reoriginate_vrf_type5(name);
         }
 
-        // A VRF that has no SID exports its routes another way, so the
-        // step to or from none is a new start: for one that lost its SID
-        // just now, and one whose function was in use and is free.
-        let prefix = self.srv6_locator.as_ref().and_then(|l| l.prefix);
-        let to_be_had = |function: u16| {
-            !self.srv6_sid_pool.is_used(function)
-                && prefix.is_some_and(|p| crate::isis::srv6::function_addr(p, function).is_some())
-        };
-        let restart: Vec<String> = self
-            .vrf_registry
+        // A VRF that has no SID exports its routes another way: one that
+        // got none in place of its old one is started again.
+        let restart: Vec<String> = moved
+            .vrfs
             .iter()
-            .filter(|(name, handle)| {
-                handle.srv6_sid.is_none()
-                    && self.is_srv6_vrf(name)
+            .filter(|name| {
+                self.vrf_registry
+                    .get(*name)
+                    .is_some_and(|handle| handle.srv6_sid.is_none())
                     && self.vrf_there(name).is_some()
-                    && (moved.vrfs.contains(name)
-                        || self
-                            .vrfs
-                            .get(*name)
-                            .and_then(|c| c.srv6_function)
-                            .is_some_and(to_be_had))
             })
-            .map(|(name, _)| name.clone())
+            .cloned()
             .collect();
         if !restart.is_empty() {
             self.replace_vrf_tasks(restart.clone(), restart);
@@ -2895,11 +2945,14 @@ impl Bgp {
                 self.srv6_locator_name.clone().unwrap_or_default(),
             )
         };
-        let Some(function) = self.srv6_sid_pool.allocate() else {
+        let Some(function) = self
+            .srv6_sid_pool
+            .allocate(super::vrf::SidUser::Ipv6Unicast)
+        else {
             return;
         };
         let Some(addr) = crate::isis::srv6::function_addr(prefix, function) else {
-            self.srv6_sid_pool.release(function);
+            self.srv6_sid_pool.cancel(function);
             return;
         };
         self.rib_subscriber.send_sid_add(crate::rib::Sid {
@@ -2992,7 +3045,7 @@ impl Bgp {
             return;
         };
         let kernel = self.vrf_there(name);
-        let srv6 = self.alloc_vrf_sid(&cfg);
+        let srv6 = self.alloc_vrf_sid(name, &cfg);
         let new_handle = self.spawn_vrf_task(name, &cfg, preserved_label, kernel, srv6);
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
@@ -3887,7 +3940,7 @@ impl Bgp {
                 // Allocate the per-VRF End.DT46 service SID for srv6-mode
                 // VRFs (None for MPLS-mode, or srv6 before the locator
                 // resolves — reconciled on the next locator update).
-                (label, self.alloc_vrf_sid(&cfg))
+                (label, self.alloc_vrf_sid(&name, &cfg))
             } else {
                 (0, None)
             };
@@ -4351,7 +4404,7 @@ impl Bgp {
         };
         let srv6 = match self.preserved_srv6(&cfg, preserved_sid) {
             Some(srv6) => Some(srv6),
-            None => self.alloc_vrf_sid(&cfg),
+            None => self.alloc_vrf_sid(name, &cfg),
         };
         let table_id = kernel.table_id;
         let new_handle = self.spawn_vrf_task(name, &cfg, label, Some(kernel), srv6);
@@ -8973,6 +9026,7 @@ impl Bgp {
                 // event.
                 _ = fib_pending_tick.tick() => {
                     self.fib_pending_sweep();
+                    self.srv6_sid_hold_tick(std::time::Instant::now());
                     if !self.commit_open { self.snmp_tick(); }
                 }
                 Some(msg) = self.prx.recv() => {

@@ -12,9 +12,15 @@
 //! segment-routing srv6 function <n>`), to anything from
 //! [`BGP_SID_FIXED_FIRST`] up to the end of the band. The configured ones
 //! are reserved: the pool gives them to nobody who does not ask by number.
+//!
+//! A function that is released is held for [`BGP_SID_HOLD`]: remote PEs
+//! still send to the SID until they have the new routes, and what they send
+//! must be dropped, not decapsulated for somebody else. Only the one that
+//! had it can have it back before.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::Ipv6Addr;
+use std::time::{Duration, Instant};
 
 pub const BGP_SID_FIRST: u16 = 0x0040;
 pub const BGP_SID_LAST: u16 = 0xDFFF;
@@ -31,14 +37,43 @@ pub const BGP_SID_FIXED_FIRST: u16 = 1;
 #[allow(clippy::assertions_on_constants)]
 const _: () = assert!(BGP_SID_FIRST > 0 && BGP_SID_LAST < crate::isis::srv6::ELIB_FIRST);
 
+/// How long a released function is given to nobody else. The routes with the
+/// new SID can take an advertisement interval (30 seconds by default toward
+/// an eBGP neighbor) at each router on the way to the remote PE: this is
+/// four of them.
+pub const BGP_SID_HOLD: Duration = Duration::from_secs(120);
+
+/// Whom a function is for, i.e. where the traffic for the SID ends up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidUser {
+    /// End.DT46 of a VRF.
+    Vrf(String),
+    /// End.DT2U of a VNI.
+    Dt2u(u32),
+    /// End.DT2M of a VNI.
+    Dt2m(u32),
+    /// End.DX2 or End.DX2V of a VPWS service.
+    Vpws(String),
+    /// End.DT6 of the global IPv6 unicast table.
+    Ipv6Unicast,
+}
+
+#[derive(Debug)]
+struct Held {
+    user: SidUser,
+    until: Instant,
+}
+
 /// First-fit allocator over the BGP service-SID function band. Stable
-/// across individual allocs / frees (a freed function is reused,
-/// keeping `show` output steady) but reset wholesale when the
+/// across individual allocs / frees (a freed function is reused once its
+/// hold is over, keeping `show` output steady) but reset wholesale when the
 /// underlying locator prefix changes — every prior SID address is then
 /// invalid.
 #[derive(Debug, Default)]
 pub struct BgpSidPool {
-    used: BTreeSet<u16>,
+    used: BTreeMap<u16, SidUser>,
+    /// Released, and not over their hold.
+    held: BTreeMap<u16, Held>,
     /// The functions the configuration gives to VRFs. Kept over a reset.
     reserved: BTreeSet<u16>,
 }
@@ -48,19 +83,34 @@ impl BgpSidPool {
         Self::default()
     }
 
-    /// Take the lowest free function that is not reserved. `None` when the
-    /// band is exhausted (`0xDFFF - 0x0040` entries — far past any
-    /// realistic VRF count).
-    pub fn allocate(&mut self) -> Option<u16> {
+    /// Take the lowest free function that is not reserved, for `user`.
+    /// `None` when the band is exhausted (`0xDFFF - 0x0040` entries — far
+    /// past any realistic VRF count).
+    pub fn allocate(&mut self, user: SidUser) -> Option<u16> {
         let function = (BGP_SID_FIRST..=BGP_SID_LAST)
-            .find(|f| !self.used.contains(f) && !self.reserved.contains(f))?;
-        self.used.insert(function);
+            .find(|f| !self.reserved.contains(f) && self.is_free_for(*f, &user))?;
+        self.take(function, user);
         Some(function)
     }
 
-    /// Take `function` itself. `false` when it is in use.
-    pub fn claim(&mut self, function: u16) -> bool {
-        self.used.insert(function)
+    /// Take `function` itself, for `user`. `false` when it is in use, or
+    /// held for another.
+    pub fn claim(&mut self, function: u16, user: SidUser) -> bool {
+        let free = self.is_free_for(function, &user);
+        if free {
+            self.take(function, user);
+        }
+        free
+    }
+
+    fn take(&mut self, function: u16, user: SidUser) {
+        self.held.remove(&function);
+        self.used.insert(function, user);
+    }
+
+    pub fn is_free_for(&self, function: u16, user: &SidUser) -> bool {
+        !self.used.contains_key(&function)
+            && self.held.get(&function).is_none_or(|h| h.user == *user)
     }
 
     /// The functions the configuration gives to VRFs. One that is in use
@@ -73,19 +123,47 @@ impl BgpSidPool {
         self.reserved.contains(&function)
     }
 
+    /// The SID is gone: hold its function.
     pub fn release(&mut self, function: u16) {
+        if let Some(user) = self.used.remove(&function) {
+            self.hold(function, user);
+        }
+    }
+
+    /// Give back a function that no SID came of.
+    pub fn cancel(&mut self, function: u16) {
         self.used.remove(&function);
     }
 
-    /// Drop every allocation. Used when the locator prefix changes —
-    /// every previously-issued End.DT46 address is invalidated, so the
-    /// pool starts fresh and each VRF re-allocates under the new prefix.
-    pub fn reset(&mut self) {
-        self.used.clear();
+    fn hold(&mut self, function: u16, user: SidUser) {
+        let until = Instant::now() + BGP_SID_HOLD;
+        self.held.insert(function, Held { user, until });
     }
 
+    /// Release every function. Used when the locator prefix changes —
+    /// every previously-issued End.DT46 address is invalidated, so the
+    /// pool starts fresh and each VRF re-allocates under the new prefix.
+    /// They are held like any other: the old prefix can come back, when
+    /// the locator was only away for a moment.
+    pub fn reset(&mut self) {
+        for (function, user) in std::mem::take(&mut self.used) {
+            self.hold(function, user);
+        }
+    }
+
+    /// Whether a hold is over at `now`.
+    pub fn has_hold_over(&self, now: Instant) -> bool {
+        self.held.values().any(|h| h.until <= now)
+    }
+
+    /// End the holds that are over at `now`.
+    pub fn end_holds(&mut self, now: Instant) {
+        self.held.retain(|_, h| h.until > now);
+    }
+
+    #[cfg(test)]
     pub fn is_used(&self, function: u16) -> bool {
-        self.used.contains(&function)
+        self.used.contains_key(&function)
     }
 }
 
@@ -137,32 +215,78 @@ impl Srv6VrfSid {
 mod tests {
     use super::*;
 
+    fn vrf(name: &str) -> SidUser {
+        SidUser::Vrf(name.to_string())
+    }
+
     #[test]
     fn allocate_starts_at_first_and_is_stable() {
         let mut pool = BgpSidPool::new();
-        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST));
-        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST + 1));
-        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST + 2));
+        assert_eq!(pool.allocate(vrf("a")), Some(BGP_SID_FIRST));
+        assert_eq!(pool.allocate(vrf("b")), Some(BGP_SID_FIRST + 1));
+        assert_eq!(pool.allocate(vrf("c")), Some(BGP_SID_FIRST + 2));
     }
 
+    /// Traffic for the SID of `a` still comes in: nobody else gets its
+    /// function, by allocation or by number, until the hold is over.
     #[test]
-    fn release_lets_the_function_be_reused() {
+    fn a_released_function_is_held_for_its_last_user() {
         let mut pool = BgpSidPool::new();
-        let a = pool.allocate().unwrap();
-        let b = pool.allocate().unwrap();
+        let a = pool.allocate(vrf("a")).unwrap();
+        let b = pool.allocate(vrf("b")).unwrap();
         pool.release(a);
-        // Lowest-free returns the just-freed `a`, not a third value.
-        assert_eq!(pool.allocate(), Some(a));
+        assert!(!pool.is_used(a));
+        assert!(!pool.claim(a, vrf("c")));
+        assert_eq!(pool.allocate(vrf("c")), Some(b + 1));
+
+        assert_eq!(pool.allocate(vrf("a")), Some(a), "it can have it back");
+        pool.release(a);
+        assert!(pool.claim(a, vrf("a")));
+        pool.release(a);
+
+        let now = Instant::now();
+        assert!(!pool.has_hold_over(now));
+        pool.end_holds(now);
+        assert!(!pool.is_free_for(a, &vrf("d")));
+        let later = now + BGP_SID_HOLD;
+        assert!(pool.has_hold_over(later));
+        pool.end_holds(later);
+        assert!(!pool.has_hold_over(later));
+        assert_eq!(pool.allocate(vrf("d")), Some(a));
         assert!(pool.is_used(b));
     }
 
+    /// The same number for a VRF and for two kinds of a VNI's SIDs is not
+    /// the same user.
     #[test]
-    fn reset_clears_all_allocations() {
+    fn users_of_another_kind_are_others() {
+        for user in [SidUser::Dt2m(7), SidUser::Vpws("7".into()), vrf("7")] {
+            let mut pool = BgpSidPool::new();
+            let function = pool.allocate(SidUser::Dt2u(7)).unwrap();
+            pool.release(function);
+            assert!(!pool.claim(function, user));
+        }
+    }
+
+    #[test]
+    fn a_function_that_became_no_sid_is_not_held() {
         let mut pool = BgpSidPool::new();
-        let _ = pool.allocate();
-        let _ = pool.allocate();
+        let a = pool.allocate(vrf("a")).unwrap();
+        pool.cancel(a);
+        assert_eq!(pool.allocate(vrf("b")), Some(a));
+    }
+
+    /// Whatever the order they ask in after a reset, each gets its own.
+    #[test]
+    fn a_reset_releases_all_and_mixes_nothing_up() {
+        let mut pool = BgpSidPool::new();
+        let a = pool.allocate(vrf("a")).unwrap();
+        let b = pool.allocate(vrf("b")).unwrap();
         pool.reset();
-        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST));
+        assert!(!pool.is_used(a) && !pool.is_used(b));
+        assert_eq!(pool.allocate(vrf("c")), Some(b + 1));
+        assert_eq!(pool.allocate(vrf("b")), Some(b));
+        assert_eq!(pool.allocate(vrf("a")), Some(a));
     }
 
     /// A reserved function is taken by number alone, below the band of the
@@ -171,14 +295,14 @@ mod tests {
     fn a_reserved_function_is_taken_by_number_alone() {
         let mut pool = BgpSidPool::new();
         pool.set_reserved([BGP_SID_FIXED_FIRST, BGP_SID_FIRST + 1].into());
-        assert!(pool.claim(BGP_SID_FIXED_FIRST));
-        assert!(!pool.claim(BGP_SID_FIXED_FIRST), "it is in use");
-        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST));
-        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST + 2));
-        assert!(pool.claim(BGP_SID_FIRST + 1));
+        assert!(pool.claim(BGP_SID_FIXED_FIRST, vrf("a")));
+        assert!(!pool.claim(BGP_SID_FIXED_FIRST, vrf("a")), "it is in use");
+        assert_eq!(pool.allocate(vrf("a")), Some(BGP_SID_FIRST));
+        assert_eq!(pool.allocate(vrf("a")), Some(BGP_SID_FIRST + 2));
+        assert!(pool.claim(BGP_SID_FIRST + 1, vrf("a")));
 
         pool.reset();
-        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST));
-        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST + 2));
+        assert_eq!(pool.allocate(vrf("a")), Some(BGP_SID_FIRST));
+        assert_eq!(pool.allocate(vrf("a")), Some(BGP_SID_FIRST + 2));
     }
 }

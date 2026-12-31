@@ -104,10 +104,19 @@ Feature: The End.DT46 SID of a VRF has a configured function
   Scenario: A VRF is given the function another was allocated
     Given the test topology exists
     When I apply command "set router bgp vrf red segment-routing srv6 function 64" in namespace "gw1"
+    # blue makes room at once. Traffic for its old SID can still come in, so
+    # red does not get the function yet, and keeps the SID it has.
+    Then show command "show segment-routing srv6 sid" in namespace "gw1" should eventually contain "fcbb:bbbb:1:41::"
+    And command "ip -6 route show" in namespace "gw1" should eventually not contain "fcbb:bbbb:1:40::"
+    And command "ip -6 route show fcbb:bbbb:1:fab::" in namespace "gw1" should eventually contain "End.DT46"
+    When I wait 60 seconds
+    Then command "ip -6 route show" in namespace "gw1" should eventually not contain "fcbb:bbbb:1:40::"
+    # The hold is 120 seconds.
+    When I wait 62 seconds
     Then show command "show bgp vpnv4 10.1.0.0/24" in namespace "pe" should eventually contain "Remote SID: fcbb:bbbb:1:40:: (End.DT46, transposed)"
     And command "ip route show vrf red 10.1.0.0/24" in namespace "pe" should eventually contain "fcbb:bbbb:1:40::"
     And command "ip -6 route show vrf red 2001:db8:1::/64" in namespace "pe" should eventually contain "fcbb:bbbb:1:40::"
-    # blue made room, and the SID red had is gone.
+    # The SID red had is gone.
     And show command "show segment-routing srv6 sid" in namespace "gw1" should eventually contain "fcbb:bbbb:1:41::"
     And command "ip -6 route show" in namespace "gw1" should eventually not contain "fcbb:bbbb:1:fab::"
 

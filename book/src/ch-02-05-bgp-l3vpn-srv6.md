@@ -162,6 +162,12 @@ numbers.
 * A configured function is allocated to nothing else. When it is already in
   use, by another VRF or an EVPN service of this PE, that one moves to a free
   function.
+* A function that was given up is held for two minutes, in which only the VRF
+  or service that had it can have it again. Remote PEs send to the old SID
+  until they have the new routes, and those packets must not come out in
+  another VRF. A VRF that is configured with a held function stays on the SID
+  it has, or starts with an allocated one, and moves when the hold is over.
+  Until then `show segment-routing srv6 sid` marks its SID `dynamic`.
 * A change takes effect on the running VRF: its routes are advertised again
   with the new SID, and no CE session resets. Traffic for the old SID is
   dropped until the remote PEs have the new routes.
