@@ -1525,3 +1525,51 @@ async fn a_locator_that_moves_gives_no_sid_to_an_instance_without_its_vrf() {
         "{asked_now:?}"
     );
 }
+
+/// The routes a VRF exports through a policy can have route targets of the
+/// policy's: with other export route targets the VRF is asked for them once
+/// more, for the tables that have a policy, and those here are left alone.
+#[tokio::test]
+async fn a_vrf_with_an_export_policy_exports_again() {
+    use crate::bgp::vrf::{BgpGlobalMsg, ExportTo, VrfPolicyDir, VrfPolicyTable, VrfPolicyUse};
+    for table in [VrfPolicyTable::Ipv4, VrfPolicyTable::Ipv6] {
+        let mut bgp = fresh_bgp();
+        let old = Rts {
+            export_v4: &["65000:1"],
+            export_v6: &["65000:1"],
+            ..Default::default()
+        };
+        let mut red = add_vrf(&mut bgp, "red", "65000:10", old);
+        let at = VrfPolicyUse::new(table, VrfPolicyDir::Export);
+        let cfg = bgp.vrfs.get_mut("red").unwrap();
+        cfg.policies.insert(at, "P".to_string());
+        bgp.process_vrf_global_msg(BgpGlobalMsg::Export {
+            vrf: "red".to_string(),
+            prefix: "10.1.0.0/24".parse().unwrap(),
+            attr: BgpAttr::default(),
+            label: 100,
+            to: ExportTo::Vpn,
+        });
+        set_rts(
+            &mut bgp,
+            "red",
+            Rts {
+                export_v4: &["65000:2"],
+                export_v6: &["65000:2"],
+                ..Default::default()
+            },
+        );
+        let mut asked = Vec::new();
+        while let Ok(msg) = red.try_recv() {
+            if let BgpVrfMsg::Reexport(table) = msg {
+                asked.push(table);
+            }
+        }
+        assert_eq!(asked, [table]);
+        let (_, row) = bgp.shard.v4vpn[&rt("65000:10")].1.iter().next().unwrap();
+        let has = row.attr.ecom.as_ref().unwrap().to_string();
+        let left = table == VrfPolicyTable::Ipv4;
+        let expected = if left { "rt:65000:1" } else { "rt:65000:2" };
+        assert_eq!(has, expected, "{table:?}");
+    }
+}

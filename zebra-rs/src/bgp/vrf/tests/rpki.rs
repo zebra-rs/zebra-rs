@@ -1016,3 +1016,73 @@ async fn a_vrf_neighbor_sent_the_state_community() {
         assert!(states(&red, prefix, t).is_empty(), "{prefix}");
     }
 }
+
+/// `match rpki` in an export policy of the VRF: a route of a neighbor and
+/// one of the VRF's own are exported, or withdrawn, as their state changes,
+/// and stay in the VRF's table. A route whose state no VRP changed is not
+/// exported again.
+#[tokio::test]
+async fn an_export_policy_follows_a_change_of_state() {
+    use crate::bgp::vrf::{VrfPolicyDir, VrfPolicyTable, VrfPolicyUse};
+    let mut rpki = Rpki::for_test();
+    let mut red = Vrf::new("red", &mut rpki);
+    let places = [VrfPolicyTable::Ipv4, VrfPolicyTable::Ipv6]
+        .map(|table| VrfPolicyUse::new(table, VrfPolicyDir::Export));
+    let names = places.map(|at| (at, "P".to_string())).into();
+    red.vrf.process_global_msg(BgpVrfMsg::Policies(names));
+    for (ident, policy_type) in places.map(VrfPolicyUse::watch) {
+        red.vrf
+            .process_policy_msg(crate::policy::PolicyRx::PolicyList {
+                name: "P".to_string(),
+                ident,
+                policy_type,
+                policy_list: Some(deny(Invalid)),
+            });
+    }
+    // The export is to the VPN tables: the EVPN one has no policy here.
+    let vpn = |red: &mut Vrf| {
+        let mut told = BTreeMap::new();
+        while let Ok(msg) = red.global.try_recv() {
+            let (to, prefix, on) = match msg {
+                BgpGlobalMsg::Export { to, prefix, .. } => (to, prefix.to_string(), true),
+                BgpGlobalMsg::WithdrawExport { to, prefix, .. } => (to, prefix.to_string(), false),
+                BgpGlobalMsg::ExportV6 { to, prefix, .. } => (to, prefix.to_string(), true),
+                BgpGlobalMsg::WithdrawExportV6 { to, prefix, .. } => {
+                    (to, prefix.to_string(), false)
+                }
+                _ => continue,
+            };
+            if to.vpn() {
+                told.insert(prefix, on);
+            }
+        }
+        told
+    };
+    let all = |on: bool, prefixes: &[&str]| -> BTreeMap<String, bool> {
+        prefixes.iter().map(|p| (p.to_string(), on)).collect()
+    };
+    let (own4, own6, other) = ("198.51.100.0/24", "2001:db8:2::/48", "203.0.113.0/24");
+    let ce = red.peer(NH4, 65002, |_| {});
+    red.announce(ce, P4, "65002 65001", NH4);
+    red.announce(ce, P6, "65002 65001", NH6);
+    red.vrf.originate_self_network_v4(own4.parse().unwrap());
+    red.vrf.originate_self_network_v6(own6.parse().unwrap());
+    red.vrf.originate_self_network_v4(other.parse().unwrap());
+    assert_eq!(vpn(&mut red), all(true, &[P4, P6, own4, own6, other]));
+
+    let covered = [P4, P6, own4, own6];
+    vrps(
+        &mut rpki,
+        &[
+            (P4, 24, 65009),
+            (P6, 48, 65009),
+            (own4, 24, 65009),
+            (own6, 48, 65009),
+        ],
+        &mut [&mut red],
+    );
+    assert_eq!(vpn(&mut red), all(false, &covered));
+    assert_eq!(red.state(P4, ce), Some(Invalid), "it stays in the VRF");
+    vrps(&mut rpki, &[], &mut [&mut red]);
+    assert_eq!(vpn(&mut red), all(true, &covered));
+}

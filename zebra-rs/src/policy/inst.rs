@@ -38,6 +38,13 @@ pub enum PolicyType {
     /// is deny-all, and the subscriber re-runs its redistributed routes
     /// on the answer.
     Redistribute,
+    /// The import policy of a BGP VRF (`router bgp vrf <name> … policy
+    /// import`). `ident` says for which routes
+    /// (`bgp::vrf::VrfPolicyUse::watch`). `Register` always answers, as
+    /// for the others: an unresolved name is deny-all.
+    VrfImport,
+    /// The export policy of a BGP VRF, as [`Self::VrfImport`].
+    VrfExport,
     /// Subscription to a named `/key-chains/key-chain <name>`. The
     /// inner `KeyChainScope` lets the subscribed protocol
     /// demultiplex updates back to the right per-link / per-neighbor
@@ -342,7 +349,9 @@ impl Policy {
                     PolicyType::PolicyListIn
                     | PolicyType::PolicyListOut
                     | PolicyType::TableMap
-                    | PolicyType::Redistribute => {
+                    | PolicyType::Redistribute
+                    | PolicyType::VrfImport
+                    | PolicyType::VrfExport => {
                         // Always answer, even when the named list is
                         // absent (`policy_list: None`). For a peer
                         // policy a bound-but-unresolved name is
@@ -404,7 +413,9 @@ impl Policy {
                     PolicyType::PolicyListIn
                     | PolicyType::PolicyListOut
                     | PolicyType::TableMap
-                    | PolicyType::Redistribute => &mut self.watch_policy,
+                    | PolicyType::Redistribute
+                    | PolicyType::VrfImport
+                    | PolicyType::VrfExport => &mut self.watch_policy,
                     PolicyType::KeyChain(_) => &mut self.watch_keychain,
                 };
                 if let Some(watches) = map.get_mut(&name) {
@@ -439,7 +450,9 @@ impl Policy {
                     PolicyType::PolicyListIn
                     | PolicyType::PolicyListOut
                     | PolicyType::TableMap
-                    | PolicyType::Redistribute => Some(PolicyRx::PolicyList {
+                    | PolicyType::Redistribute
+                    | PolicyType::VrfImport
+                    | PolicyType::VrfExport => Some(PolicyRx::PolicyList {
                         name,
                         ident,
                         policy_type,

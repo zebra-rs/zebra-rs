@@ -3861,6 +3861,7 @@ impl Bgp {
         // below so a respawned VRF (which re-materializes every neighbor at
         // spawn) is correctly skipped.
         self.apply_vrf_neighbor_diffs(&to_respawn);
+        self.apply_vrf_policies(&to_respawn);
 
         // Reuse the full teardown/spawn path: it unregisters the old show
         // client, purges exports before label reuse, clears peer_index, then
@@ -4065,6 +4066,23 @@ impl Bgp {
                     let _ = handle.inbox.send(BgpVrfMsg::RemovePeer { addr });
                 }
                 peer_index_unregister(&mut self.peer_index, &name, addr);
+            }
+        }
+    }
+
+    /// Tell each running VRF whose import or export policies this commit
+    /// changed the ones it has now. A VRF of `to_respawn` starts with them.
+    fn apply_vrf_policies(&self, to_respawn: &[String]) {
+        for (name, handle) in &self.vrf_registry {
+            let (Some(before), Some(after)) =
+                (self.vrf_commit_baseline.get(name), self.vrfs.get(name))
+            else {
+                continue;
+            };
+            if before.policies != after.policies && !to_respawn.contains(name) {
+                let _ = handle
+                    .inbox
+                    .send(super::vrf::msg::BgpVrfMsg::Policies(after.policies.clone()));
             }
         }
     }
@@ -4915,8 +4933,23 @@ impl Bgp {
     /// the task is started with replaces it, with the routes it imported.
     fn reimport_vrf(&self, vrf: &str) {
         let none = RibKnownVrf::default();
-        self.reimport_vrf_v4(vrf, &none);
-        self.reimport_vrf_v6(vrf, &none);
+        self.reimport_vrf_v4(vrf, &none, None);
+        self.reimport_vrf_v6(vrf, &none, None);
+    }
+
+    /// Import into `vrf` once more the routes it imports from `table`, for
+    /// an import policy that changed.
+    fn reimport_vrf_table(&self, vrf: &str, table: super::vrf::VrfPolicyTable) {
+        use super::vrf::{ImportSource, VrfPolicyTable};
+        let none = RibKnownVrf::default();
+        match table {
+            VrfPolicyTable::Ipv4 => self.reimport_vrf_v4(vrf, &none, Some(ImportSource::Vpn)),
+            VrfPolicyTable::Ipv6 => self.reimport_vrf_v6(vrf, &none, Some(ImportSource::Vpn)),
+            VrfPolicyTable::Evpn => {
+                self.reimport_vrf_v4(vrf, &none, Some(ImportSource::Evpn));
+                self.reimport_vrf_v6(vrf, &none, Some(ImportSource::Evpn));
+            }
+        }
     }
 
     /// Review finding #24: VRF `vrf`'s IPv4 import RTs changed from those
@@ -4932,8 +4965,14 @@ impl Bgp {
     /// nothing matches any more — a withdraw for one table's route must not
     /// erase the other table's that still matches. A VPNv4 route
     /// `vrf` originated itself is skipped, as the local leak skips it; so is
-    /// our own Type-5, left to the local leak as on the ingest path.
-    fn reimport_vrf_v4(&self, vrf: &str, old: &RibKnownVrf) {
+    /// our own Type-5, left to the local leak as on the ingest path. With
+    /// `only`, the routes of that table alone.
+    fn reimport_vrf_v4(
+        &self,
+        vrf: &str,
+        old: &RibKnownVrf,
+        only: Option<super::vrf::ImportSource>,
+    ) {
         let (Some(known), Some(handle)) =
             (self.rib_known_vrfs.get(vrf), self.vrf_registry.get(vrf))
         else {
@@ -4975,6 +5014,7 @@ impl Bgp {
                 }
             }
         }
+        by_key.retain(|(_, source, _), _| only.is_none_or(|only| *source == only));
         for ((rd, source, prefix), winners) in by_key {
             let (mut newly, mut still) = (Vec::new(), Vec::new());
             let (mut before, mut lost) = (false, false);
@@ -5027,7 +5067,12 @@ impl Bgp {
     }
 
     /// VPNv6 / EVPN Type-5 IPv6 twin of [`Self::reimport_vrf_v4`].
-    fn reimport_vrf_v6(&self, vrf: &str, old: &RibKnownVrf) {
+    fn reimport_vrf_v6(
+        &self,
+        vrf: &str,
+        old: &RibKnownVrf,
+        only: Option<super::vrf::ImportSource>,
+    ) {
         let (Some(known), Some(handle)) =
             (self.rib_known_vrfs.get(vrf), self.vrf_registry.get(vrf))
         else {
@@ -5069,6 +5114,7 @@ impl Bgp {
                 }
             }
         }
+        by_key.retain(|(_, source, _), _| only.is_none_or(|only| *source == only));
         for ((rd, source, prefix), winners) in by_key {
             let (mut newly, mut still) = (Vec::new(), Vec::new());
             let (mut before, mut lost) = (false, false);
@@ -5425,6 +5471,24 @@ impl Bgp {
         }
     }
 
+    /// Have `vrf` export its routes for `table` once more, if it has an
+    /// export policy for them. Such a route can have route targets the
+    /// policy gave it, which are not told apart from the VRF's own here.
+    /// Without a policy the caller tags the routes it holds.
+    fn vrf_policy_exports_again(&self, vrf: &str, table: super::vrf::VrfPolicyTable) -> bool {
+        use super::vrf::{VrfPolicyDir, VrfPolicyUse};
+        let at = VrfPolicyUse::new(table, VrfPolicyDir::Export);
+        let has_policy = self
+            .vrfs
+            .get(vrf)
+            .is_some_and(|cfg| cfg.policies.contains_key(&at));
+        let Some(handle) = self.vrf_registry.get(vrf).filter(|_| has_policy) else {
+            return false;
+        };
+        let msg = super::vrf::msg::BgpVrfMsg::Reexport(table);
+        handle.inbox.send(msg).is_ok()
+    }
+
     /// Re-tag and re-advertise a VRF's locally-originated VPNv4 routes
     /// with the current export route-targets. Called when a VRF's RT
     /// policy is (re-)learned: the per-VRF route export can race ahead of
@@ -5437,6 +5501,9 @@ impl Bgp {
     /// rather than accumulates. IPv4 only today (VPNv6 re-tag is a
     /// follow-up, consistent with the existing VPNv6-event-driven gaps).
     fn retag_vrf_exports_v4(&mut self, vrf: &str) {
+        if self.vrf_policy_exports_again(vrf, super::vrf::VrfPolicyTable::Ipv4) {
+            return;
+        }
         let Some(rd) = self.vrfs.get(vrf).and_then(|c| c.rd) else {
             return;
         };
@@ -5534,6 +5601,9 @@ impl Bgp {
     /// VPNv6-over-SRv6 imports were intermittently lost). Re-tag + re-
     /// advertise this VRF's originated v6 rows with the current export RTs.
     fn retag_vrf_exports_v6(&mut self, vrf: &str) {
+        if self.vrf_policy_exports_again(vrf, super::vrf::VrfPolicyTable::Ipv6) {
+            return;
+        }
         let Some(rd) = self.vrfs.get(vrf).and_then(|c| c.rd) else {
             return;
         };
@@ -6249,10 +6319,10 @@ impl Bgp {
                 // also re-run the import over the routes already held
                 // (review finding #24).
                 if imports(Afi::Ip) {
-                    self.reimport_vrf_v4(&name, &old);
+                    self.reimport_vrf_v4(&name, &old, None);
                 }
                 if imports(Afi::Ip6) {
-                    self.reimport_vrf_v6(&name, &old);
+                    self.reimport_vrf_v6(&name, &old, None);
                 }
                 // Our RTC membership is the union of the import RTs.
                 self.rtc_membership_changed(membership);
@@ -9809,6 +9879,9 @@ impl Bgp {
                 if to.evpn() {
                     self.withdraw_vrf_type5(&vrf, rd, ipnet::IpNet::V6(prefix));
                 }
+            }
+            super::vrf::BgpGlobalMsg::Reimport { vrf, table } => {
+                self.reimport_vrf_table(&vrf, table);
             }
             super::vrf::BgpGlobalMsg::RegisterPeer { vrf, addr } => {
                 peer_index_register(&mut self.peer_index, vrf, addr);

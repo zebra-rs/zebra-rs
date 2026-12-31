@@ -119,11 +119,32 @@ set router bgp vrf red evpn router-mac 02:00:00:40:00:01
   must be the MAC address of the bridge the vxlan device is a port of.
 
 Where a prefix is held from both sides, the best path decides, and the
-route goes to the side that path did not come from. Where several gateways
-join the same two domains, a route one of them took to the core can come
-back to the fabric through another: set a Site of Origin on what each sends
-and refuse it on what it receives, with a neighbor policy. D-PATH is not
-implemented.
+route goes to the side that path did not come from.
+
+Where several gateways join the same two domains, a route one of them took
+from the core to the fabric can go back to the core through another. Have
+each gateway mark what it sends to the fabric with a Site of Origin, and
+not send to the core what has it, with the VRF's
+[policies](ch-05-00-policy.md#the-routes-a-vrf-imports-and-exports):
+
+```
+set ext-community-set SITE members soo:65000:11
+set policy TO-FABRIC entry 10 action permit
+set policy TO-FABRIC entry 10 set ext-community name SITE
+set policy TO-FABRIC entry 10 set ext-community additive
+set policy TO-CORE entry 5 action deny
+set policy TO-CORE entry 5 match ext-community SITE
+set policy TO-CORE entry 10 action permit
+set router bgp vrf red evpn policy export TO-FABRIC
+set router bgp vrf red afi-safi ipv4 policy export TO-CORE
+set router bgp vrf red afi-safi ipv6 policy export TO-CORE
+```
+
+The gateways of one fabric use the same Site of Origin. The VRF still has
+the routes, so a gateway that loses the core reaches it through another
+one over the fabric. For the other direction, mark with `TO-FABRIC` on
+export to the core and refuse on export to the fabric, under another value.
+D-PATH is not implemented.
 
 ## Data plane
 

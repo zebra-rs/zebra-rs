@@ -20591,6 +20591,32 @@ pub fn policy_list_apply_net(
     rpki: Validity,
     local_addr: Ipv4Addr,
 ) -> Option<PolicyDecision> {
+    policy_list_apply_where(
+        policy_list,
+        prefix,
+        bgp_attr,
+        weight,
+        tag,
+        rpki,
+        local_addr,
+        &|_| true,
+    )
+}
+
+/// [`policy_list_apply_net`] for a route of which more is known than that
+/// evaluator takes: an entry, of this policy or one it calls, is the route's
+/// when `also` says so too.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn policy_list_apply_where(
+    policy_list: &PolicyList,
+    prefix: IpNet,
+    bgp_attr: BgpAttr,
+    weight: u32,
+    tag: u32,
+    rpki: Validity,
+    local_addr: Ipv4Addr,
+    also: &dyn Fn(&crate::policy::PolicyEntry) -> bool,
+) -> Option<PolicyDecision> {
     use crate::policy::{PolicyAction, SetNextHop};
     let mut decision = PolicyDecision {
         attr: bgp_attr,
@@ -20598,14 +20624,16 @@ pub fn policy_list_apply_net(
         tag,
     };
     for entry in policy_list.entry.values() {
-        if !entry_matches(
-            entry,
-            prefix,
-            &decision.attr,
-            decision.weight,
-            decision.tag,
-            rpki,
-        ) {
+        if !also(entry)
+            || !entry_matches(
+                entry,
+                prefix,
+                &decision.attr,
+                decision.weight,
+                decision.tag,
+                rpki,
+            )
+        {
             continue;
         }
         // `call <policy>`: run the callee after this entry's match
@@ -20633,7 +20661,7 @@ pub fn policy_list_apply_net(
             // this thin. `deep_call_chain_has_no_depth_limit` exercises a
             // 256-deep chain; revisit if a real configuration ever
             // approaches a depth where the stack is a concern.
-            decision = policy_list_apply_net(
+            decision = policy_list_apply_where(
                 callee,
                 prefix,
                 decision.attr,
@@ -20641,6 +20669,7 @@ pub fn policy_list_apply_net(
                 decision.tag,
                 rpki,
                 local_addr,
+                also,
             )?;
         }
         match entry.action {

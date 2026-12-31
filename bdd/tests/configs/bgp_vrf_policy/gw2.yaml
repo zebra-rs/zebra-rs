@@ -1,0 +1,90 @@
+# gw2 (AS 65102): the other gateway of the fabric. Its core has no PE here, so
+# what it would send there is what `show bgp vpnv4` has under its RD.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  evpn:
+    route-target:
+      import:
+      - 65000:4000
+      export:
+      - 65000:4000
+bridge:
+- name: br4000
+vxlan:
+- name: vni4000
+  vni: 4000
+  local-address: 192.168.13.1
+  bridge: br4000
+interface:
+- if-name: leaf
+  ipv4:
+    address: 192.168.13.1/24
+- if-name: br4000
+  vrf: red
+ext-community-set:
+- name: SITE
+  members:
+  - "soo:65000:11"
+policy:
+# To the core: not what another gateway of the fabric took out of it.
+- name: TO-CORE
+  entry:
+  - number: 5
+    action: deny
+    match:
+      ext-community: SITE
+  - number: 10
+    action: permit
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:2::/48
+    behavior: usid
+router:
+  bgp:
+    global:
+      as: 65102
+      router-id: 192.168.13.1
+    timer:
+      adv-interval:
+        ebgp: 0
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 192.168.13.2
+      remote-as: 65011
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      kernel-route-exchange: true
+      encapsulation: vxlan
+      vtep-source: 192.168.13.1
+    vrf:
+    - name: red
+      rd: 65102:4000
+      encapsulation: srv6
+      gateway-pe: true
+      evpn:
+        advertise-ipv4: true
+        advertise-ipv6: true
+        l3vni: 4000
+        router-mac: 02:00:00:40:00:03

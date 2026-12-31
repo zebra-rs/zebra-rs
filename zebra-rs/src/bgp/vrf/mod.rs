@@ -15,6 +15,7 @@ pub mod follow;
 pub mod inst;
 pub mod msg;
 pub mod nht;
+pub mod policy;
 pub mod sid;
 pub mod spawn;
 
@@ -34,6 +35,7 @@ pub use inst::{
 #[cfg(test)]
 pub use msg::ExportTo;
 pub use msg::{BgpGlobalMsg, ImportSource};
+pub use policy::{VrfPolicyDir, VrfPolicyNames, VrfPolicyTable, VrfPolicyUse};
 pub use spawn::{
     BgpVrfHandle, VrfNeighborDiff, compute_vrf_diff, compute_vrf_neighbor_diff,
     compute_vrf_respawn, despawn_bgp_vrf, spawn_bgp_vrf,

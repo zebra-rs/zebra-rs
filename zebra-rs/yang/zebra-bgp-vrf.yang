@@ -50,9 +50,9 @@ module zebra-bgp-vrf {
     "Per-VRF BGP configuration for zebra-rs, modelled after Cisco
      IOS-XR. The Route Distinguisher lives in the BGP context
      (`router bgp { vrf X { rd ...; } }`) — keeping it close to the
-     protocol that actually emits VPNv4 / VPNv6 NLRIs — while RT
-     import/export policy continues to live on the top-level
-     /vrf/<name>/{ipv4,ipv6}/route-target leaves added previously.
+     protocol that actually emits VPNv4 / VPNv6 NLRIs — while the
+     import and export route targets live on the top-level
+     /vrf/<name>/{ipv4,ipv6,evpn}/route-target leaves.
 
      Resulting CLI / config shape:
 
@@ -707,6 +707,33 @@ module zebra-bgp-vrf {
     }
   }
 
+  grouping bgp-vrf-policy {
+    description
+      "The import and export policy of a VRF for the routes of one table:
+       VPNv4, VPNv6 or EVPN Type-5. A name with no `policy` of that name
+       denies every route, as in the policy of a neighbor. A change of the
+       binding, of the policy or of a set it uses applies to the routes
+       already there. The next hop, the SRv6 SID or label, and the
+       encapsulation of a route are not changed by the policy.";
+    container policy {
+      ext:help "Policies for the routes this VRF imports and exports";
+      leaf import {
+        ext:help "Policy applied to the routes imported into this VRF";
+        type string;
+        description
+          "Name of the policy a route with one of the VRF's import route
+           targets goes through before it is a route of the VRF.";
+      }
+      leaf export {
+        ext:help "Policy applied to the routes exported from this VRF";
+        type string;
+        description
+          "Name of the policy a route of the VRF goes through before it is
+           exported. The export route targets are added after it.";
+      }
+    }
+  }
+
   grouping bgp-vrf-afi-safi {
     description
       "Per-VRF address-family configuration. Only the IPv4 and IPv6
@@ -737,6 +764,8 @@ module zebra-bgp-vrf {
           }
         }
         uses bgp-vrf-redistribute;
+        // The VPNv4 / VPNv6 routes; `evpn policy` is for the Type-5 ones.
+        uses bgp-vrf-policy;
       }
       container ipv6 {
         ext:help "Enable the IPv6 unicast family for this VRF";
@@ -750,6 +779,8 @@ module zebra-bgp-vrf {
           }
         }
         uses bgp-vrf-redistribute;
+        // The VPNv4 / VPNv6 routes; `evpn policy` is for the Type-5 ones.
+        uses bgp-vrf-policy;
       }
       container mup {
         ext:help "Per-VRF MUP (Mobile User Plane) service";
@@ -1168,6 +1199,9 @@ module zebra-bgp-vrf {
              egress PE's router-MAC before VXLAN encapsulation. Defaults
              to the VRF master device MAC when unset.";
         }
+        // For the Type-5 routes of both families. The policies of
+        // `afi-safi {ipv4|ipv6}` do not apply to them.
+        uses bgp-vrf-policy;
       }
       uses bgp-vrf-neighbor;
       uses bgp-vrf-afi-safi;

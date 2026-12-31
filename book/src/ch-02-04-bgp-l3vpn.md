@@ -60,6 +60,7 @@ router bgp {
 | `router bgp vrf <name> label-mode per-vrf` | One MPLS label per VRF (the default) |
 | `router bgp vrf <name> neighbor <addr> remote-as <asn>` | A CE peer in the VRF |
 | `router bgp vrf <name> afi-safi ipv4 network <prefix>` | Originate a local route into the VRF |
+| `router bgp vrf <name> afi-safi {ipv4,ipv6} policy {import,export} <policy>` | Filter or change the VPN routes the VRF imports or exports ([Policy](ch-05-00-policy.md#the-routes-a-vrf-imports-and-exports)) |
 
 `label-mode` defaults to `per-vrf`: a single label is bound to the
 whole VRF, and the egress lookup that follows the label pop happens in

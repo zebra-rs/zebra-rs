@@ -20,7 +20,7 @@
 //!   typed enum; bad input fails the callback and is rejected by the
 //!   config commit (same shape every other `enum`-typed leaf uses).
 
-use super::vrf::ImportSource;
+use super::vrf::{ImportSource, VrfPolicyDir, VrfPolicyNames, VrfPolicyTable, VrfPolicyUse};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -420,6 +420,11 @@ pub struct BgpVrfConfig {
     ///
     /// [`BgpVrfMsg::Bmp`]: super::vrf::msg::BgpVrfMsg::Bmp
     pub bmp_targets: BTreeSet<String>,
+    /// The import and export policies (`afi-safi {ipv4|ipv6} policy
+    /// {import|export}` and `evpn policy {import|export}`), by name. The
+    /// task is told of a change while it runs (`BgpVrfMsg::Policies`): it
+    /// does not start again.
+    pub policies: VrfPolicyNames,
     /// Per-VRF BGP MUP (draft-ietf-bess-mup-safi) service config. Mirrors the
     /// `mup` container in zebra-bgp-vrf.yang.
     pub mobile_uplane: BgpVrfMobileUplane,
@@ -2046,6 +2051,60 @@ pub fn config_vrf_evpn_advertise_ipv6(bgp: &mut Bgp, mut args: Args, op: ConfigO
         _ => {}
     }
     Some(())
+}
+
+/// Bind the policy `args` names, or unbind the one there, for the routes of
+/// `table` that the VRF imports or exports.
+fn config_vrf_policy(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+    table: VrfPolicyTable,
+    dir: VrfPolicyDir,
+) -> Option<()> {
+    let name = args.string()?;
+    let cfg = vrf_entry(bgp, name, op)?;
+    let at = VrfPolicyUse::new(table, dir);
+    match op {
+        ConfigOp::Set => {
+            cfg.policies.insert(at, args.string()?);
+        }
+        ConfigOp::Delete => {
+            cfg.policies.remove(&at);
+        }
+        _ => {}
+    }
+    Some(())
+}
+
+/// `set router bgp vrf <NAME> afi-safi ipv4 policy import <POLICY>`.
+pub fn config_vrf_ipv4_policy_import(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_policy(bgp, args, op, VrfPolicyTable::Ipv4, VrfPolicyDir::Import)
+}
+
+/// `set router bgp vrf <NAME> afi-safi ipv4 policy export <POLICY>`.
+pub fn config_vrf_ipv4_policy_export(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_policy(bgp, args, op, VrfPolicyTable::Ipv4, VrfPolicyDir::Export)
+}
+
+/// `set router bgp vrf <NAME> afi-safi ipv6 policy import <POLICY>`.
+pub fn config_vrf_ipv6_policy_import(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_policy(bgp, args, op, VrfPolicyTable::Ipv6, VrfPolicyDir::Import)
+}
+
+/// `set router bgp vrf <NAME> afi-safi ipv6 policy export <POLICY>`.
+pub fn config_vrf_ipv6_policy_export(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_policy(bgp, args, op, VrfPolicyTable::Ipv6, VrfPolicyDir::Export)
+}
+
+/// `set router bgp vrf <NAME> evpn policy import <POLICY>`.
+pub fn config_vrf_evpn_policy_import(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_policy(bgp, args, op, VrfPolicyTable::Evpn, VrfPolicyDir::Import)
+}
+
+/// `set router bgp vrf <NAME> evpn policy export <POLICY>`.
+pub fn config_vrf_evpn_policy_export(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_policy(bgp, args, op, VrfPolicyTable::Evpn, VrfPolicyDir::Export)
 }
 
 /// `set router bgp vrf <NAME> evpn l3vni <VNI>`.

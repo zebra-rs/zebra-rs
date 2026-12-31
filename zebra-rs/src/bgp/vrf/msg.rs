@@ -52,6 +52,14 @@ pub enum ExportTo {
 }
 
 impl ExportTo {
+    /// The tables both name, or `None` when there is none.
+    pub fn and(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Both, to) | (to, Self::Both) => Some(to),
+            (a, b) => (a == b).then_some(a),
+        }
+    }
+
     pub fn vpn(self) -> bool {
         self != Self::Evpn
     }
@@ -339,6 +347,15 @@ pub enum BgpVrfMsg {
     /// instance-wide and never reaches this task by config dispatch.
     Bmp(crate::bgp::bmp::BmpVrfMsg),
 
+    /// The import and export policies bound in the VRF's configuration, all
+    /// of them. A change does not start the task again.
+    Policies(super::policy::VrfPolicyNames),
+
+    /// Export the routes for this table once more. The default instance has
+    /// others to tag them with, and does not know which of the route targets
+    /// they have the export policy gave them.
+    Reexport(super::policy::VrfPolicyTable),
+
     /// Start or stop read-only BGP polling in this VRF’s SNMP context.
     Snmp(Option<(String, Option<u32>, bool)>),
 
@@ -429,6 +446,14 @@ pub enum BgpGlobalMsg {
     WithdrawMupExport {
         vrf: String,
         prefix: bgp_packet::MupPrefix,
+    },
+
+    /// Send the VRF the routes it imports from `table` once more: its
+    /// import policy for them is another one, and the VRF does not keep
+    /// what the policy denied or changed.
+    Reimport {
+        vrf: String,
+        table: super::policy::VrfPolicyTable,
     },
 
     /// Register a peer IP with the global accept dispatcher so an

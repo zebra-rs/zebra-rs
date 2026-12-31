@@ -527,3 +527,37 @@ async fn a_mup_route_goes_with_the_next_hop_of_the_best_path() {
     lab.down(a);
     assert_eq!(via(&mut lab), [vec![], vec![]] as [Vec<IpAddr>; 2]);
 }
+
+/// A VRF with another import policy for the routes of one table asks for
+/// those, and is sent no other ones. A sibling is told nothing.
+#[tokio::test]
+async fn a_vrf_is_sent_the_routes_of_one_table_once_more() {
+    use crate::bgp::vrf::VrfPolicyTable;
+    let mut lab = Lab::new();
+    lab.announce(a, "65000:1");
+    lab.up(a);
+    let [red, blue] = lab.held();
+    assert_eq!((red.len(), blue.len()), (4, 4));
+    for (table, expected) in [
+        (VrfPolicyTable::Ipv4, vec![(ImportSource::Vpn, V4)]),
+        (VrfPolicyTable::Ipv6, vec![(ImportSource::Vpn, V6)]),
+        (
+            VrfPolicyTable::Evpn,
+            vec![(ImportSource::Evpn, V4), (ImportSource::Evpn, V6)],
+        ),
+    ] {
+        (lab.red_has, lab.blue_has) = (Held::new(), Held::new());
+        lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+            vrf: "blue".to_string(),
+            table,
+        });
+        let [red, sent] = lab.held();
+        assert!(red.is_empty(), "{table:?}");
+        let expected: Held = expected
+            .into_iter()
+            .map(|(source, prefix)| (source, prefix.to_string()))
+            .map(|key| (key.clone(), blue[&key]))
+            .collect();
+        assert_eq!(sent, expected, "{table:?}");
+    }
+}
