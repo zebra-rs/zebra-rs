@@ -1,8 +1,9 @@
 # D-PATH: loop prevention between EVPN and IPVPN domains (RFC 10039)
 
-Status: step 1 (the attribute) is implemented, steps 2 and 3 are not. It
-follows the gateway PE of discussion #2976 (`gateway-pe`), which prevents
-loops with a Site of Origin and policies today.
+Status: steps 1 (the attribute) and 2 (best path) are implemented, step 3
+(the gateway) is not. It follows the gateway PE of discussion #2976
+(`gateway-pe`), which prevents loops with a Site of Origin and policies
+today.
 
 ## 1. What it is for
 
@@ -136,5 +137,8 @@ Turning it on is therefore: configure it on every gateway, check `looped` in
   between VRFs (section 4.6), and matching D-PATH in a policy.
 - BMP: the Loc-RIB of a VRF is reported with the D-PATH the routes have
   there, as IPv4 and IPv6 unicast routes.
+- EVPN before VPN when all else ties (section 6.1, rule 4). It holds for two
+  imports with one route distinguisher. With two, the one whose route
+  distinguisher the VRF saw first wins.
 - The MAC/IP before IP Prefix rule (section 6.1, rule 3). To be looked at
   separately.
