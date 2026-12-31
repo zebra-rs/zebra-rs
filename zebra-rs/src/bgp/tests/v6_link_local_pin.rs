@@ -35,10 +35,10 @@ const V6: AfiSafi = AfiSafi {
 };
 const PREFIX: &str = "2001:db8:99::/64";
 
-type RibRx = mpsc::UnboundedReceiver<crate::rib::client::RibInbound>;
+pub(super) type RibRx = mpsc::UnboundedReceiver<crate::rib::client::RibInbound>;
 
 /// A `Bgp` whose RIB messages the test reads.
-fn bgp() -> (Bgp, RibRx) {
+pub(super) fn bgp() -> (Bgp, RibRx) {
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
     let (_rib_rx_tx, rib_rx) = mpsc::unbounded_channel();
     let client =
@@ -71,12 +71,12 @@ fn bgp() -> (Bgp, RibRx) {
 
 /// An Established unnumbered eBGP neighbor on interface [`IFINDEX`] with
 /// IPv6 unicast negotiated.
-fn add_unnumbered(bgp: &mut Bgp) -> usize {
+pub(super) fn add_unnumbered(bgp: &mut Bgp) -> usize {
     add_unnumbered_on(bgp, LL, IFINDEX)
 }
 
 /// The same neighbor with link-local `ll` on interface `ifindex`.
-fn add_unnumbered_on(bgp: &mut Bgp, ll: Ipv6Addr, ifindex: u32) -> usize {
+pub(super) fn add_unnumbered_on(bgp: &mut Bgp, ll: Ipv6Addr, ifindex: u32) -> usize {
     add_neighbor(bgp, ll, |peer| {
         peer.origin = PeerOrigin::Interface { ifindex };
         peer.scope_id = Some(ifindex);
@@ -107,13 +107,19 @@ fn add_neighbor(bgp: &mut Bgp, ll: Ipv6Addr, setup: impl FnOnce(&mut Peer)) -> u
     peer.state = State::Established;
     peer.peer_type = PeerType::EBGP;
     setup(&mut peer);
-    let entry = peer
-        .cap_map
-        .entries
-        .entry(CapMultiProtocol::new(&V6.afi, &V6.safi))
-        .or_default();
-    entry.send = true;
-    entry.recv = true;
+    for (afi, safi) in [
+        (V6.afi, V6.safi),
+        (Afi::Ip, Safi::MplsVpn),
+        (Afi::Ip6, Safi::MplsVpn),
+    ] {
+        let entry = peer
+            .cap_map
+            .entries
+            .entry(CapMultiProtocol::new(&afi, &safi))
+            .or_default();
+        entry.send = true;
+        entry.recv = true;
+    }
     let (ptx, prx) = mpsc::unbounded_channel();
     Box::leak(Box::new(prx));
     peer.packet_tx = Some(ptx);
@@ -123,7 +129,21 @@ fn add_neighbor(bgp: &mut Bgp, ll: Ipv6Addr, setup: impl FnOnce(&mut Peer)) -> u
 
 /// Run one UPDATE through the ingest, as the peer's FSM does, with
 /// next-hop tracking on.
-fn ingest(bgp: &mut Bgp, id: usize, packet: UpdatePacket) {
+pub(super) fn ingest(bgp: &mut Bgp, id: usize, packet: UpdatePacket) {
+    with_top(bgp, |top, peers, shards| {
+        route_from_peer(id, packet, top, peers, shards)
+    });
+}
+
+/// Call `run` with the global instance's `BgpTop`, next-hop tracking on.
+pub(super) fn with_top<R>(
+    bgp: &mut Bgp,
+    run: impl FnOnce(
+        &mut BgpTop,
+        &mut crate::bgp::peer_map::PeerMap,
+        Option<&crate::bgp::shard::pool::ShardPool>,
+    ) -> R,
+) -> R {
     let mut top = BgpTop {
         router_id: &bgp.router_id,
         srv6_ipv6_export: None,
@@ -144,7 +164,7 @@ fn ingest(bgp: &mut Bgp, id: usize, packet: UpdatePacket) {
         vrf_transport_v6: None,
         as_sets_withdraw: bgp.as_sets_withdraw,
     };
-    route_from_peer(id, packet, &mut top, &mut bgp.peers, bgp.shards.as_ref());
+    run(&mut top, &mut bgp.peers, bgp.shards.as_ref())
 }
 
 fn prefix() -> Ipv6Net {

@@ -1,0 +1,44 @@
+# exit1 (AS 65101): has no VRF. It relays the VPN routes between its
+# gateway, on an unnumbered link, and the other exit, on a numbered one.
+interface:
+- if-name: gw
+  ipv6:
+    router-advertisements:
+      send-advertisements: true
+- if-name: core
+  ipv6:
+    address: 2001:db8:ffff::1/64
+router:
+  bgp:
+    global:
+      as: 65101
+      router-id: 10.0.0.101
+    timer:
+      adv-interval:
+        ebgp: 0
+    neighbor-group:
+    - name: fabric
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    interface-neighbor:
+    - interface: gw
+      neighbor-group: fabric
+      remote-as: 65001
+    neighbor:
+    - remote-address: 2001:db8:ffff::2
+      remote-as: 65102
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true

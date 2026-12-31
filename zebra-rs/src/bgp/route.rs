@@ -265,6 +265,10 @@ pub struct SyncCtx {
     pub remote_id: Ipv4Addr,
     #[cfg_attr(not(feature = "lua"), allow(dead_code))]
     pub remote_address: IpAddr,
+    /// Our end of a session over IPv6; `None` when it is over IPv4. It is
+    /// a link-local for an unnumbered neighbor, and in the update-group
+    /// signature (`UpdateGroupSig::local_addr`).
+    pub local_addr_v6: Option<Ipv6Addr>,
     pub vpnv4_next_hop_self: bool,
     /// `afi-safi vpnv4 next-hop-unchanged` — keep the received next-hop
     /// (and VPN label) when advertising forwarded VPN routes to this
@@ -448,6 +452,7 @@ impl SyncCtx {
             peer_type: super::peer::PeerType::EBGP,
             reflector_client: false,
             local_addr_v4: None,
+            local_addr_v6: None,
             router_id: Ipv4Addr::UNSPECIFIED,
             remote_id: Ipv4Addr::UNSPECIFIED,
             remote_address: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -1683,7 +1688,11 @@ pub(super) fn reconcile_swap_ilm(
     if best.typ == BgpRibType::Originated {
         return;
     }
+    let pinned = pinned_vpn_transport(best);
     let transport = match (cache, super::nht::bgp_nexthop_ip(&best.attr)) {
+        // An SRv6 route is not sent with our label.
+        _ if best.nexthop.is_some() && best.attr.srv6_l3_sid().is_some() => &[][..],
+        _ if pinned.is_some() => pinned.as_slice(),
         (Some(c), Some(nh)) => c.transport_for(0, nh),
         _ => &[][..],
     };
@@ -5553,8 +5562,11 @@ fn nht_untrack_withdrawn(
 fn vpn_import_transport<'a>(
     bgp: &'a BgpTop,
     winner: &BgpRib,
-) -> (u32, &'a [rib::nht::ResolvedNexthop]) {
+) -> (u32, std::borrow::Cow<'a, [rib::nht::ResolvedNexthop]>) {
     let label = winner.label.map(|l| l.label).unwrap_or(0);
+    if let Some(pinned) = pinned_vpn_transport(winner) {
+        return (label, std::borrow::Cow::Owned(vec![pinned]));
+    }
     let transport = match (
         bgp.nexthop_cache.as_deref(),
         super::nht::nht_target(&winner.attr),
@@ -5562,7 +5574,7 @@ fn vpn_import_transport<'a>(
         (Some(cache), Some(nh)) => cache.transport_for(0, nh),
         _ => &[][..],
     };
-    (label, transport)
+    (label, std::borrow::Cow::Borrowed(transport))
 }
 
 pub fn route_ipv4_update(
@@ -5604,6 +5616,13 @@ pub fn route_ipv4_update(
         let peer = peers.get_mut_by_idx(ident).expect("peer must exist");
         // VPNv4 only comes this way, and is not validated.
         route_apply_policy_in(peer, afi_safi, nlri, attr.clone(), 0, Validity::default())
+    };
+    let enhe_egress = if rd.is_some() {
+        decision.as_ref().and_then(|d| {
+            vpn_link_local_egress(&d.attr, peers.get_by_idx(ident)?.link_local_ifindex())
+        })
+    } else {
+        enhe_egress
     };
     let jobs = route_ipv4_update_decided(
         peer_ident,
@@ -6147,7 +6166,7 @@ fn route_ipv4_update_decided(
                     prefix.prefix,
                     &winner.attr,
                     label,
-                    transport,
+                    &transport,
                     None,
                 );
             } else {
@@ -10957,7 +10976,7 @@ pub fn route_ipv4_withdraw(
                 nlri.prefix,
                 &winner.attr,
                 label,
-                transport,
+                &transport,
                 None,
             );
         } else if let Some(gone) = removed.first() {
@@ -11160,13 +11179,14 @@ pub fn route_ipv6_update(
     // cannot resolve it by table walk. Pin it to the receiving interface,
     // as the RFC 8950 path does for IPv4. This reads the post-policy
     // attribute, the one the FIB installs.
-    let enhe_egress = if rd.is_none() {
-        decision.as_ref().and_then(|d| {
-            v6_link_local_egress(&d.attr, peers.get_by_idx(ident)?.link_local_ifindex())
-        })
-    } else {
-        None
-    };
+    let enhe_egress = decision.as_ref().and_then(|d| {
+        let ifindex = peers.get_by_idx(ident)?.link_local_ifindex();
+        if rd.is_none() {
+            v6_link_local_egress(&d.attr, ifindex)
+        } else {
+            vpn_link_local_egress(&d.attr, ifindex)
+        }
+    });
     // Main owns NHT (the shard has no `nexthop_cache`): resolve
     // reachability on the POST-policy next-hop (policy may rewrite it),
     // and compute the Inter-AS Option AB (VPNv6) transit flag against the
@@ -11265,7 +11285,7 @@ pub fn route_ipv6_update(
                             prefix.prefix,
                             &winner.attr,
                             label,
-                            transport,
+                            &transport,
                             None,
                         );
                     } else {
@@ -11408,7 +11428,7 @@ pub fn route_ipv6_withdraw(
                         nlri.prefix,
                         &winner.attr,
                         label,
-                        transport,
+                        &transport,
                         None,
                     );
                 } else if let Some(gone) = removed.first() {
@@ -13539,7 +13559,7 @@ fn route_evpn_export_selected(
                         *p,
                         &best.attr,
                         label,
-                        transport,
+                        &transport,
                         None,
                     ),
                     IpNet::V6(p) => super::vrf::dispatch_import_v6(
@@ -13549,7 +13569,7 @@ fn route_evpn_export_selected(
                         *p,
                         &best.attr,
                         label,
-                        transport,
+                        &transport,
                         None,
                     ),
                 }
@@ -18366,13 +18386,21 @@ impl Vpnv4LabelRule {
     }
 
     pub(crate) fn label(self, rib: &BgpRib) -> Label {
+        // The label of an SRv6 route holds part of its SID (RFC 9252 §4,
+        // the transposition), or nothing: it goes with the SID, not with
+        // the next-hop.
+        if rib.attr.srv6_l3_sid().is_some() {
+            return rib.label.unwrap_or_default();
+        }
         // `next-hop-unchanged` keeps the received label with the received
         // next-hop: the label was allocated by (and only means anything to)
         // the next-hop router, so rewriting one without the other would
         // black-hole. Locally-originated rows are exempt — the originator's
         // own local label belongs with its own address.
         let unchanged = !rib.is_originated() && self.next_hop_unchanged;
-        let rewrites_nh = (self.ebgp && !unchanged) || self.next_hop_self;
+        let rewrites_nh = (self.ebgp && !unchanged)
+            || self.next_hop_self
+            || vpn_received_link_local(rib).is_some();
         match (rewrites_nh, rib.local_label) {
             (true, Some(l)) => Label::new(l, 0, true),
             _ => rib.label.unwrap_or_default(),
@@ -18391,6 +18419,9 @@ impl Vpnv4LabelRule {
 /// we rewrite always carries a transit label — the builder withholds it
 /// otherwise. Originated rows advertise their own VRF label.
 pub(crate) fn vpnv6_service_label(rib: &BgpRib, attrs: &BgpAttr) -> Label {
+    if rib.attr.srv6_l3_sid().is_some() {
+        return rib.label.unwrap_or_default();
+    }
     let received = match &rib.nexthop {
         Some(VpnNexthop::V6(v6nh)) => Some(v6nh.nhop),
         _ => None,
@@ -18783,13 +18814,21 @@ pub fn route_update_ipv4(
     let unicast_nh_unchanged =
         rib.nexthop.is_none() && !rib.is_originated() && ctx.unicast_next_hop_unchanged;
     let unicast_nh_self = rib.nexthop.is_none() && ctx.unicast_next_hop_self;
+    let received_link_local = vpn_received_link_local(rib);
     let needs_v4_rewrite = (ctx.peer_type.is_ebgp() && !vpn_nh_unchanged && !unicast_nh_unchanged)
         || rib.is_originated()
+        || received_link_local.is_some()
         || rib.enhe_egress.is_some()
         || (rib.nexthop.is_some() && ctx.vpnv4_next_hop_self)
         || (unicast_nh_self && !unicast_nh_unchanged);
     if needs_v4_rewrite {
         let nexthop = ctx.local_addr_v4.unwrap_or(ctx.router_id);
+        let srv6 = attrs.srv6_l3_sid().is_some();
+        // Our address needs our label behind it, and only a transit has
+        // one: without it the route is not sent, as in `route_update_ipv6`.
+        if received_link_local.is_some() && !srv6 && rib.local_label.is_none() {
+            return None;
+        }
         // VPNv4 rows carry the `Vpnv4Nexthop` slot (it holds the
         // route's RD); emit an MP_REACH-shaped next-hop so
         // `flush_vpnv4` picks it up — writing a bare `BgpNexthop::Ipv4`
@@ -18806,12 +18845,22 @@ pub fn route_update_ipv4(
                 // SRv6 L3VPN (RFC 9252): a VPNv4 route advertised with an
                 // SRv6 L3 Service SID carries the PE's locator (an IPv6
                 // address stored on the row) as its next-hop — keep it
-                // rather than next-hop-self. MPLS-mode rows next-hop-self
+                // rather than next-hop-self, but for the sessions of
+                // `srv6_vpn_next_hop_self`. MPLS-mode rows next-hop-self
                 // with the local IPv4.
-                nhop: if attrs.srv6_l3_sid().is_some() {
-                    v4nh.nhop
-                } else {
-                    std::net::IpAddr::V4(nexthop)
+                nhop: match ctx.local_addr_v6 {
+                    _ if !srv6 => IpAddr::V4(nexthop),
+                    local
+                        if srv6_vpn_next_hop_self(
+                            ctx.peer_type,
+                            local,
+                            vpn_nh_unchanged,
+                            received_link_local,
+                        ) =>
+                    {
+                        local.map_or(IpAddr::V4(nexthop), IpAddr::V6)
+                    }
+                    _ => v4nh.nhop,
                 },
             })),
             // A V6 VPN next-hop never reaches the v4 advertise path
@@ -18886,6 +18935,79 @@ pub fn route_update_ipv4(
     }
 
     Some((nlri, attrs))
+}
+
+/// The link-local next-hop a VPN row was received with. It names a router
+/// on the link the row came in on and nowhere else, so it is never passed
+/// along, whatever the next-hop knobs say. FRR sends its VPN routes with
+/// one over an unnumbered session.
+fn vpn_received_link_local(rib: &BgpRib) -> Option<Ipv6Addr> {
+    if rib.is_originated() {
+        return None;
+    }
+    let nhop = match &rib.nexthop {
+        Some(VpnNexthop::V4(nh)) => match nh.nhop {
+            IpAddr::V6(nhop) => nhop,
+            IpAddr::V4(_) => return None,
+        },
+        Some(VpnNexthop::V6(nh)) => nh.nhop,
+        None => return None,
+    };
+    nhop.is_unicast_link_local().then_some(nhop)
+}
+
+/// Whether an SRv6 VPN route is sent with our end of the session, `local`,
+/// as its next-hop and not with the locator it has.
+///
+/// The receiver forwards on the SID, so the next-hop only has to be one it
+/// accepts. Over a single-hop eBGP session FRR takes no next-hop that is
+/// not on the link (it does not look up the locator), so between two
+/// link-locals the next-hop is ours, which is what FRR itself sends. And
+/// it is ours in place of another router's link-local.
+fn srv6_vpn_next_hop_self(
+    peer_type: PeerType,
+    local: Option<Ipv6Addr>,
+    unchanged: bool,
+    received_link_local: Option<Ipv6Addr>,
+) -> bool {
+    received_link_local.is_some()
+        || (peer_type.is_ebgp()
+            && !unchanged
+            && local.is_some_and(|local| local.is_unicast_link_local()))
+}
+
+/// The interface a VPN route is pinned to: that of a link-local next-hop,
+/// which no table walk can resolve, since every interface has fe80::/64.
+/// `None` for a route with an SRv6 service SID, which is forwarded, and
+/// tracked, by the SID (`nht_target`). `ifindex` is the interface of the
+/// session ([`Peer::link_local_ifindex`]).
+fn vpn_link_local_egress(attr: &BgpAttr, ifindex: Option<u32>) -> Option<(Ipv6Addr, u32)> {
+    let nhop = match attr.nexthop.as_ref()? {
+        BgpNexthop::Vpnv4(nh) => match nh.nhop {
+            IpAddr::V6(nhop) => nhop,
+            IpAddr::V4(_) => return None,
+        },
+        BgpNexthop::Vpnv6(nh) => nh.nhop,
+        _ => return None,
+    };
+    if !nhop.is_unicast_link_local() || attr.srv6_l3_sid().is_some() {
+        return None;
+    }
+    Some((nhop, ifindex?))
+}
+
+/// What a VPN route pinned to an interface is forwarded through: its
+/// link-local neighbor, with no transport on top.
+pub(super) fn pinned_vpn_transport(rib: &BgpRib) -> Option<rib::nht::ResolvedNexthop> {
+    rib.nexthop.as_ref()?;
+    let (nhop, ifindex) = rib.enhe_egress?;
+    Some(rib::nht::ResolvedNexthop {
+        addr: IpAddr::V6(nhop),
+        ifindex,
+        labels: Vec::new(),
+        segs: Vec::new(),
+        seg_encap: None,
+    })
 }
 
 /// IPv6 unicast outbound builder — the v6 counterpart of
@@ -18987,8 +19109,10 @@ pub fn route_update_ipv6(
     // v6 twin of the RFC 8950 rule in `route_update_ipv4`, and what FRR
     // does (`subgroup_announce_check` resets a link-local next-hop
     // whatever the knobs say).
-    let link_local_nh = plain_unicast
-        && matches!(attrs.nexthop, Some(BgpNexthop::Ipv6(nh)) if nh.is_unicast_link_local());
+    let received_link_local = vpn_received_link_local(rib);
+    let link_local_nh = received_link_local.is_some()
+        || (plain_unicast
+            && matches!(attrs.nexthop, Some(BgpNexthop::Ipv6(nh)) if nh.is_unicast_link_local()));
     let needs_self = rib.is_originated()
         || link_local_nh
         || (peer.is_ebgp() && !nh_unchanged)
@@ -19030,8 +19154,16 @@ pub fn route_update_ipv6(
                     rd: v6nh.rd,
                     // SRv6 L3VPN: a VPNv6 route with an SRv6 L3 Service SID
                     // advertises the PE's locator (stored on the row) as the
-                    // next-hop; MPLS-mode rows next-hop-self with local_v6.
-                    nhop: if attrs.srv6_l3_sid().is_some() {
+                    // next-hop, but for the sessions of
+                    // `srv6_vpn_next_hop_self`; MPLS-mode rows next-hop-self
+                    // with local_v6.
+                    nhop: if attrs.srv6_l3_sid().is_some()
+                        && !srv6_vpn_next_hop_self(
+                            peer.peer_type,
+                            Some(local_v6),
+                            nh_unchanged,
+                            received_link_local,
+                        ) {
                         v6nh.nhop
                     } else {
                         local_v6
@@ -39308,6 +39440,7 @@ mod as_sets_withdraw_tests {
             peer_type: PeerType::EBGP,
             reflector_client: false,
             local_addr_v4: None,
+            local_addr_v6: None,
             router_id: Ipv4Addr::new(1, 1, 1, 1),
             remote_id: Ipv4Addr::new(2, 2, 2, 2),
             remote_address: "10.0.0.2".parse().unwrap(),
@@ -39372,6 +39505,7 @@ mod as_sets_withdraw_tests {
             peer_type: PeerType::EBGP,
             reflector_client: false,
             local_addr_v4: Some(Ipv4Addr::new(9, 9, 9, 1)),
+            local_addr_v6: None,
             router_id: Ipv4Addr::new(9, 9, 9, 1),
             remote_id: Ipv4Addr::new(9, 9, 9, 2),
             remote_address: "9.9.9.2".parse().unwrap(),
@@ -39469,6 +39603,7 @@ mod as_sets_withdraw_tests {
             peer_type: PeerType::IBGP,
             reflector_client: false,
             local_addr_v4: Some(Ipv4Addr::new(9, 9, 9, 1)),
+            local_addr_v6: None,
             router_id: Ipv4Addr::new(9, 9, 9, 1),
             remote_id: Ipv4Addr::new(9, 9, 9, 2),
             remote_address: "9.9.9.2".parse().unwrap(),
@@ -39544,6 +39679,7 @@ mod as_sets_withdraw_tests {
             peer_type: PeerType::EBGP,
             reflector_client: false,
             local_addr_v4: Some(Ipv4Addr::new(9, 9, 9, 1)),
+            local_addr_v6: None,
             router_id: Ipv4Addr::new(9, 9, 9, 1),
             remote_id: Ipv4Addr::new(9, 9, 9, 2),
             remote_address: "9.9.9.2".parse().unwrap(),

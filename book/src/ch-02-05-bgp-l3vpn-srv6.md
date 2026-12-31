@@ -195,7 +195,42 @@ A remote PE resolves the IPv6 next-hop through its IGP to reach the
 advertising PE, and reads the End.DT46 SID from the Prefix-SID
 attribute to build the encapsulation. The next-hop is preserved
 end-to-end (not rewritten next-hop-self) so the locator stays
-resolvable.
+resolvable. An eBGP session between link-local addresses is the
+exception, see [Over unnumbered sessions](#over-unnumbered-sessions).
+
+### Over unnumbered sessions
+
+A PE can send its VPN routes over an
+[unnumbered session](ch-02-27-bgp-unnumbered.md), to a router that only
+relays them or straight to another PE. Enable `vpnv4` and `vpnv6` in the
+neighbor-group the `interface-neighbor` refers to:
+
+```
+set router bgp neighbor-group fabric afi-safi ipv6 enabled true
+set router bgp neighbor-group fabric afi-safi vpnv4 enabled true
+set router bgp neighbor-group fabric afi-safi vpnv6 enabled true
+set router bgp interface-neighbor eth1 neighbor-group fabric
+set router bgp interface-neighbor eth1 remote-as external
+set router bgp afi-safi ipv6 network fcbb:bbbb:1::/48
+```
+
+* **The next-hop** of an SRv6 VPN route to an eBGP neighbor is the
+  link-local address of the sender, as in FRR. FRR does not look up a
+  next-hop of a directly connected eBGP neighbor that is not on the link,
+  so it would not install a route with the locator there. An iBGP neighbor
+  is sent the locator.
+* **The receiver** forwards by the SID. It needs a route to the locator,
+  not to the next-hop, so the locator is announced as an IPv6 unicast route
+  (the last line above) or by an IGP.
+* **A router that relays the routes** needs no VRF and no locator. It puts
+  its own end of the session in place of a link-local next-hop it received,
+  for every neighbor, also with `next-hop-unchanged`: that address means
+  nothing outside of the link it came from. It passes on the SID and the
+  label as they are.
+* **The PE needs a global IPv6 address** outside of its VRFs, on the
+  loopback for example. The kernel takes the source of the SRv6 packets from
+  the interface they leave on, or from the loopback. With link-local
+  addresses only, it uses one, and the next router drops the packet.
 
 ### SID transposition
 
@@ -308,7 +343,7 @@ token:
 | | MPLS (RFC 4364) | SRv6 (RFC 9252) |
 |---|---|---|
 | Per-VRF token | Dynamic MPLS label | End.DT46 SID from a locator |
-| Advertised next-hop | Next-hop-self (IPv4/IPv6) | PE locator (IPv6) |
+| Advertised next-hop | Next-hop-self (IPv4/IPv6) | PE locator (IPv6), or our link-local ([unnumbered](#over-unnumbered-sessions)) |
 | Service signalling | NLRI label field | Prefix-SID SRv6 L3 Service TLV (+ the Function in the label, transposed) |
 | Egress decap | AF_MPLS pop → VRF device | `seg6local End.DT46 vrftable` |
 | Ingress encap | `encap mpls <transport>/<service>` | `encap seg6 segs <SID>` |

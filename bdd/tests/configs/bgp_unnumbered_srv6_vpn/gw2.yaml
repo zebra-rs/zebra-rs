@@ -1,0 +1,104 @@
+# gw2 (AS 65002): VRF red over SRv6 and VRF blue over MPLS, with the
+# unnumbered interface `exit` as the only link to the outside.
+vrf:
+- name: blue
+  ipv4:
+    route-target:
+      import:
+      - 65000:2
+      export:
+      - 65000:2
+  ipv6:
+    route-target:
+      import:
+      - 65000:2
+      export:
+      - 65000:2
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+interface:
+# The source of the SRv6 packets: with link-locals only, the kernel takes
+# one, and no router passes on a packet from it.
+- if-name: lo
+  ipv6:
+    address: 2001:db8:ffff:2::1/128
+- if-name: exit
+  ipv6:
+    router-advertisements:
+      send-advertisements: true
+- if-name: red0
+  vrf: red
+  ipv4:
+    address: 10.2.0.1/24
+  ipv6:
+    address: 2001:db8:2::1/64
+- if-name: blue0
+  vrf: blue
+  ipv6:
+    address: 2001:db8:20::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:2::/48
+    behavior: usid
+router:
+  bgp:
+    global:
+      as: 65002
+      router-id: 10.0.0.2
+    timer:
+      adv-interval:
+        ebgp: 0
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor-group:
+    - name: fabric
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    interface-neighbor:
+    - interface: exit
+      neighbor-group: fabric
+      remote-as: 65102
+    afi-safi:
+    - name: ipv6
+      network:
+      - prefix: fcbb:bbbb:2::/48
+    vrf:
+    - name: blue
+      rd: 65000:22
+      afi-safi:
+        ipv6:
+          redistribute:
+            connected: {}
+    - name: red
+      rd: 65000:12
+      encapsulation: srv6
+      segment-routing:
+        srv6:
+          function: 4011
+      afi-safi:
+        ipv4:
+          redistribute:
+            connected: {}
+        ipv6:
+          redistribute:
+            connected: {}

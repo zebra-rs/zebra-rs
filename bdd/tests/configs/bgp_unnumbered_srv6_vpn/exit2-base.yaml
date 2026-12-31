@@ -1,0 +1,7 @@
+# Spawns ND before Router Advertisements are enabled on an interface, as in
+# bgp_unnumbered_neighbor.
+router:
+  bgp:
+    global:
+      as: 65102
+      router-id: 10.0.0.102
