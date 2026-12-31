@@ -703,6 +703,10 @@ struct BgpRouteJson {
     /// as not to be propagated beyond customers. Absent when unmarked.
     #[serde(skip_serializing_if = "Option::is_none")]
     otc_as: Option<u32>,
+    /// Domain Path (RFC 10039), as `6500:2:IPVPN 6500:1:EVPN`; absent when
+    /// the route carries none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    d_path: Option<String>,
     /// The route's RPKI origin validation state (RFC 6811): `valid`,
     /// `invalid` or `not-found`. Absent while `rpki` is not in use, and
     /// on an advertised route.
@@ -713,6 +717,11 @@ struct BgpRouteJson {
     /// `unknown` or `invalid`. Absent on a route that was not verified.
     #[serde(skip_serializing_if = "Option::is_none")]
     aspa_verification_state: Option<&'static str>,
+}
+
+/// The Domain Path of a route (RFC 10039), when it has one.
+pub(super) fn show_d_path(attr: &BgpAttr) -> Option<String> {
+    attr.d_path.as_ref().map(ToString::to_string)
 }
 
 /// The value of [`BgpRouteJson::aspa_verification_state`] for `rib`.
@@ -810,6 +819,7 @@ fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool) -> BgpRouteJson {
         large_community,
         unknown_attributes: show_unknown_attrs(&rib.attr),
         otc_as: rib.attr.otc.map(|o| o.asn),
+        d_path: show_d_path(&rib.attr),
         rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
         aspa_verification_state: aspa_json(rib),
     }
@@ -832,6 +842,10 @@ struct CommonRouteAttrs {
     as_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
+    /// Domain Path (RFC 10039), as `6500:2:IPVPN 6500:1:EVPN`; absent when
+    /// the route carries none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    d_path: Option<String>,
 }
 
 fn common_route_attrs(rib: &BgpRib) -> CommonRouteAttrs {
@@ -846,6 +860,7 @@ fn common_route_attrs(rib: &BgpRib) -> CommonRouteAttrs {
         weight: rib.weight,
         as_path: (!aspath.is_empty()).then_some(aspath),
         origin: (!origin.is_empty()).then_some(origin),
+        d_path: show_d_path(&rib.attr),
     }
 }
 
@@ -1111,6 +1126,10 @@ struct BgpVpnv4RouteJson {
     origin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     extended_community: Option<String>,
+    /// Domain Path (RFC 10039), as `6500:2:IPVPN 6500:1:EVPN`; absent when
+    /// the route carries none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    d_path: Option<String>,
     path_id: u32,
     local_path_id: u32,
     label: u32,
@@ -1200,6 +1219,7 @@ where
                     large_community,
                     unknown_attributes: show_unknown_attrs(&rib.attr),
                     otc_as: rib.attr.otc.map(|o| o.asn),
+                    d_path: show_d_path(&rib.attr),
                     rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
                     aspa_verification_state: aspa_json(rib),
                 });
@@ -1378,6 +1398,7 @@ fn show_bgp_vpnv4_table(bgp: &Bgp, json: bool) -> std::result::Result<String, st
                         } else {
                             Some(ecom_str)
                         },
+                        d_path: show_d_path(&rib.attr),
                         path_id: rib.remote_id,
                         local_path_id: rib.local_id,
                         label: rib.label.map(|l| l.label).unwrap_or(0),
@@ -1499,6 +1520,7 @@ fn show_bgp_vpnv6_table(bgp: &Bgp, json: bool) -> std::result::Result<String, st
                         } else {
                             Some(ecom_str)
                         },
+                        d_path: show_d_path(&rib.attr),
                         path_id: rib.remote_id,
                         local_path_id: rib.local_id,
                         label: rib.label.map(|l| l.label).unwrap_or(0),
@@ -1631,6 +1653,7 @@ fn show_adj_rib_routes_vpnv4<D: RibDirection>(
                         } else {
                             Some(ecom_str)
                         },
+                        d_path: show_d_path(&rib.attr),
                         path_id: rib.remote_id,
                         local_path_id: rib.local_id,
                         label: rib.label.map(|l| l.label).unwrap_or(0),
@@ -1980,6 +2003,10 @@ fn write_vpnv4_entry_detail(
             writeln!(out, "{}", cluster_ids.join(" "))?;
         }
 
+        if let Some(d_path) = &rib.attr.d_path {
+            writeln!(out, "    D-PATH: {d_path}")?;
+        }
+
         // SRv6 L3VPN (RFC 9252): the service SID the route carries, whole
         // even when its originator transposed it into the label.
         if let Some(label) = rib.label {
@@ -2187,6 +2214,9 @@ fn write_bgp_entry_detail<V: BgpShowView>(
         // RFC 9234 Only-to-Customer (IOS XR spelling).
         if let Some(otc) = &rib.attr.otc {
             writeln!(out, "    OTC-AS: {}", otc.asn)?;
+        }
+        if let Some(d_path) = &rib.attr.d_path {
+            writeln!(out, "    D-PATH: {d_path}")?;
         }
 
         // Surface BGP Color extended communities (RFC 9012 §4.3). The
@@ -2596,6 +2626,7 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
                     large_community,
                     unknown_attributes: show_unknown_attrs(&rib.attr),
                     otc_as: rib.attr.otc.map(|o| o.asn),
+                    d_path: show_d_path(&rib.attr),
                     rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
                     aspa_verification_state: aspa_json(rib),
                 });
@@ -5811,6 +5842,9 @@ fn write_evpn_path_attrs(
     }
     if let Some(otc) = &attr.otc {
         writeln!(buf, "{PAD}OTC-AS: {}", otc.asn)?;
+    }
+    if let Some(d_path) = &attr.d_path {
+        writeln!(buf, "{PAD}D-PATH: {d_path}")?;
     }
 
     Ok(())

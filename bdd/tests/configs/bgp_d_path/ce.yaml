@@ -1,0 +1,18 @@
+# ce (AS 65101), a customer router of z1's vrf-blue.
+interface:
+- if-name: pe
+  ipv4:
+    address: 10.62.0.2/24
+router:
+  bgp:
+    global:
+      as: 65101
+      router-id: 10.62.0.2
+    neighbor:
+    - remote-address: 10.62.0.1
+      remote-as: 65000
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true

@@ -149,7 +149,20 @@ The gateways of one fabric use the same Site of Origin. The VRF still has
 the routes, so a gateway that loses the core reaches it through another
 one over the fabric. For the other direction, mark with `TO-FABRIC` on
 export to the core and refuse on export to the fabric, under another value.
-D-PATH is not implemented.
+
+D-PATH (RFC 10039, path attribute 36) is the list of the domains a route has
+crossed, with which gateways find such a route without policies. A gateway
+does not add its domain or look for it yet, so the policies are needed. A
+route that comes with a D-PATH is passed on with it to VPNv4, VPNv6 and EVPN
+neighbors, and without it to a CE, for which RFC 10039 makes a route with one
+a withdrawn route. An IPv4 or IPv6 route received with a D-PATH is taken as
+withdrawn for the same reason. It is in the detail of a route:
+
+```
+    D-PATH: 6500:2:IPVPN 6500:1:EVPN
+```
+
+The last domain the route crossed comes first.
 
 A gateway that comes back has its sessions up before it has the routes of
 the fabric. Where several gateways share an SRv6 locator, hold it back until
