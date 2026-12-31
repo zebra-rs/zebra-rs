@@ -20582,6 +20582,11 @@ pub fn policy_list_apply(
 /// as an `IpNet` so the same entry walk serves IPv4 and IPv6 routes
 /// (`PrefixSet::matches` is already dual-stack). The v6 table-map is
 /// the first v6 consumer; per-peer v6 policy can join later.
+///
+/// No `match evpn` clause holds here: the route is not an EVPN route. An
+/// entry with one was taken as if the clause were not there, and a neighbor
+/// has one policy for all its families, so an entry meant for the EVPN
+/// routes was the entry of every IPv4, IPv6 and VPN route too.
 pub fn policy_list_apply_net(
     policy_list: &PolicyList,
     prefix: IpNet,
@@ -20599,7 +20604,7 @@ pub fn policy_list_apply_net(
         tag,
         rpki,
         local_addr,
-        &|_| true,
+        &|entry| entry.match_evpn_route_type.is_none() && entry.match_evpn_vni.is_none(),
     )
 }
 
@@ -44364,6 +44369,10 @@ mod srv6_usid_behavior_tests;
 #[cfg(test)]
 #[path = "tests/srv6_unrecognized_behavior.rs"]
 mod srv6_unrecognized_behavior_tests;
+
+#[cfg(test)]
+#[path = "tests/policy_evpn_clause.rs"]
+mod policy_evpn_clause_tests;
 
 #[cfg(test)]
 #[path = "tests/srv6_ineligible_path.rs"]
