@@ -1,0 +1,191 @@
+//! The task of a `gateway-pe` VRF sends what it imported from one side to
+//! the other side alone (RFC 10039): an EVPN route to the VPN table, a VPN
+//! route to the EVPN table. A route of its own goes to both.
+use bgp_packet::{BgpAttr, Med, RouteDistinguisher};
+use ipnet::IpNet;
+use tokio::sync::mpsc;
+
+use super::ImportSource::{Evpn, Vpn};
+use super::*;
+use crate::rib::client::{ProtoId, RibClient};
+
+const PREFIXES: [&str; 2] = ["10.2.0.0/24", "2001:db8:2::/64"];
+
+struct Vrf {
+    vrf: BgpVrf,
+    _inbox: BgpVrfInbox,
+    global: mpsc::UnboundedReceiver<BgpGlobalMsg>,
+}
+
+/// What the VPN and the EVPN table have of the VRF: a route by its MED, or
+/// none.
+type Tables = (Option<u32>, Option<u32>);
+
+impl Vrf {
+    fn new(reexport: Reexport) -> Self {
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        Box::leak(Box::new(inbound_rx));
+        let ctx = ProtoContext::default_table(RibClient::new(inbound_tx, ProtoId::from_raw(0)));
+        let (global_tx, global) = mpsc::unbounded_channel();
+        let (_rib_tx, rib_rx) = mpsc::unbounded_channel();
+        let router_id = Ipv4Addr::new(10, 0, 0, 9);
+        let (mut vrf, _inbox) = BgpVrf::new(
+            "red".to_string(),
+            ctx,
+            router_id,
+            65000,
+            16,
+            global_tx,
+            rib_rx,
+        );
+        vrf.reexport = reexport;
+        Self {
+            vrf,
+            _inbox,
+            global,
+        }
+    }
+
+    fn import(&mut self, rd: &str, source: ImportSource, prefix: &str, med: u32) {
+        let rd: RouteDistinguisher = rd.parse().unwrap();
+        let attr = BgpAttr {
+            med: Some(Med::new(med)),
+            ..Default::default()
+        };
+        let transport = [crate::rib::nht::ResolvedNexthop {
+            addr: "192.0.2.1".parse().unwrap(),
+            ifindex: 2,
+            labels: vec![1001],
+            segs: Vec::new(),
+            seg_encap: None,
+        }];
+        match prefix.parse().unwrap() {
+            IpNet::V4(p) => self
+                .vrf
+                .handle_import_v4(rd, source, p, attr, 100, &transport),
+            IpNet::V6(p) => self
+                .vrf
+                .handle_import_v6(rd, source, p, attr, 100, &transport),
+        }
+    }
+
+    fn withdraw_import(&mut self, rd: &str, source: ImportSource, prefix: &str) {
+        let rd: RouteDistinguisher = rd.parse().unwrap();
+        match prefix.parse().unwrap() {
+            IpNet::V4(p) => self.vrf.handle_withdraw_import(rd, source, p),
+            IpNet::V6(p) => self.vrf.handle_withdraw_import_v6(rd, source, p),
+        }
+    }
+
+    fn network(&mut self, prefix: &str, there: bool) {
+        match (prefix.parse().unwrap(), there) {
+            (IpNet::V4(p), true) => self.vrf.originate_self_network_v4(p),
+            (IpNet::V6(p), true) => self.vrf.originate_self_network_v6(p),
+            (IpNet::V4(p), false) => self.vrf.withdraw_self_network_v4(p),
+            (IpNet::V6(p), false) => self.vrf.withdraw_self_network_v6(p),
+        }
+    }
+
+    /// `tables` after what the VRF has told the default instance since. A
+    /// route without a MED is 0.
+    fn apply(&mut self, tables: &mut Tables) {
+        while let Ok(msg) = self.global.try_recv() {
+            let (to, route) = match msg {
+                BgpGlobalMsg::Export { to, attr, .. } | BgpGlobalMsg::ExportV6 { to, attr, .. } => {
+                    (to, Some(attr.med.map_or(0, |m| m.med)))
+                }
+                BgpGlobalMsg::WithdrawExport { to, .. }
+                | BgpGlobalMsg::WithdrawExportV6 { to, .. } => (to, None),
+                _ => continue,
+            };
+            if to.vpn() {
+                tables.0 = route;
+            }
+            if to.evpn() {
+                tables.1 = route;
+            }
+        }
+    }
+}
+
+fn gateway() -> Reexport {
+    Reexport {
+        gateway_pe: true,
+        ..Default::default()
+    }
+}
+
+/// One prefix from both sides under one RD: the winner's source decides the
+/// table, and a change of winner takes the route out of the other.
+#[tokio::test]
+async fn a_gateway_exports_an_import_to_the_other_side_alone() {
+    for prefix in PREFIXES {
+        let mut red = Vrf::new(gateway());
+        let mut tables = (None, None);
+
+        red.import("65011:1", Vpn, prefix, 70);
+        red.apply(&mut tables);
+        assert_eq!(tables, (None, Some(70)), "{prefix}: from the core");
+
+        // Of two equal imports the EVPN one wins.
+        red.import("65011:1", Evpn, prefix, 70);
+        red.apply(&mut tables);
+        assert_eq!(tables, (Some(70), None), "{prefix}: from the fabric");
+
+        red.withdraw_import("65011:1", Evpn, prefix);
+        red.apply(&mut tables);
+        assert_eq!(tables, (None, Some(70)), "{prefix}: the core's again");
+
+        red.withdraw_import("65011:1", Vpn, prefix);
+        red.apply(&mut tables);
+        assert_eq!(tables, (None, None), "{prefix}: none is left");
+    }
+}
+
+/// A route of the VRF's own goes to both sides, beside an import too.
+#[tokio::test]
+async fn a_gateway_exports_its_own_route_to_both_sides() {
+    for prefix in PREFIXES {
+        let mut red = Vrf::new(gateway());
+        let mut tables = (None, None);
+        red.import("65011:1", Evpn, prefix, 70);
+        red.network(prefix, true);
+        red.apply(&mut tables);
+        assert_eq!(tables, (Some(0), Some(0)), "{prefix}");
+
+        red.network(prefix, false);
+        red.apply(&mut tables);
+        assert_eq!(tables, (Some(70), None), "{prefix}: the import again");
+    }
+}
+
+/// `inter-as-hybrid` relays between VPN domains: an import goes to both
+/// tables, whichever it came from. With `gateway-pe` as well, only the
+/// Type-5 routes are kept from going back.
+#[tokio::test]
+async fn an_inter_as_hybrid_vrf_exports_every_import() {
+    let both = Reexport {
+        inter_as_hybrid: true,
+        gateway_pe: true,
+    };
+    let hybrid = Reexport {
+        inter_as_hybrid: true,
+        gateway_pe: false,
+    };
+    for (reexport, source, want) in [
+        (hybrid, Vpn, (Some(70), Some(70))),
+        (hybrid, Evpn, (Some(70), Some(70))),
+        (both, Vpn, (Some(70), Some(70))),
+        (both, Evpn, (Some(70), None)),
+        (Reexport::default(), Vpn, (None, None)),
+        (Reexport::default(), Evpn, (None, None)),
+    ] {
+        for prefix in PREFIXES {
+            let mut red = Vrf::new(reexport);
+            let mut tables = (None, None);
+            red.import("65011:1", source, prefix, 70);
+            red.apply(&mut tables);
+            assert_eq!(tables, want, "{prefix} {reexport:?} {source:?}");
+        }
+    }
+}

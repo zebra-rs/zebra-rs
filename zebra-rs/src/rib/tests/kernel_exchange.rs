@@ -1746,6 +1746,8 @@ async fn a_withdrawn_vrf_binding_is_not_replayed() {
             ipv6_export_rts: Default::default(),
             mup_import_rts: Default::default(),
             mup_export_rts: Default::default(),
+            evpn_import_rts: Default::default(),
+            evpn_export_rts: Default::default(),
         },
     );
 

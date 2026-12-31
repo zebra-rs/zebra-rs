@@ -3624,6 +3624,8 @@ mod tests {
                     ipv6_export_rts: Default::default(),
                     mup_import_rts: Default::default(),
                     mup_export_rts: Default::default(),
+                    evpn_import_rts: Default::default(),
+                    evpn_export_rts: Default::default(),
                 },
             );
             let mut tables = VrfRibTables::new();

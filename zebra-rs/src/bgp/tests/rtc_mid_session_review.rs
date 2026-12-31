@@ -721,6 +721,8 @@ fn set_imports(bgp: &mut Bgp, name: &str, import_v4: &[&str], import_v6: &[&str]
         ipv6_export_rts: BTreeSet::new(),
         mup_import_rts: BTreeSet::new(),
         mup_export_rts: BTreeSet::new(),
+        evpn_import_rts: BTreeSet::new(),
+        evpn_export_rts: BTreeSet::new(),
     });
 }
 

@@ -1042,15 +1042,19 @@ module zebra-bgp-vrf {
         default "false";
         description
           "This VRF joins an EVPN VXLAN fabric and a VPNv4 / VPNv6 core
-           (a gateway PE, RFC 10039). When true, the VRF re-exports the
-           routes it imports, as `inter-as-hybrid` does, and its EVPN
-           Type-5 routes use VXLAN (symmetric IRB, RFC 9135) while its
-           VPNv4 / VPNv6 routes use `encapsulation`, which is then
+           (a gateway PE, RFC 10039). When true, the VRF exports the
+           routes it imports from one side to the other: an EVPN Type-5
+           route as a VPNv4 / VPNv6 route, and a VPNv4 / VPNv6 route as a
+           Type-5 route. A route does not go back to the side it came
+           from, except to the VPN core with `inter-as-hybrid` as well.
+           The Type-5 routes use VXLAN (symmetric IRB, RFC 9135) while
+           the VPNv4 / VPNv6 routes use `encapsulation`, which is then
            `srv6` or `mpls`. The Type-5 routes need `evpn l3vni`, `evpn
            router-mac`, the local VXLAN device of that VNI, and `evpn
            advertise-ipv4` / `advertise-ipv6`. Without the first three
            the VRF advertises no Type-5 route, since the fabric cannot
-           use the encapsulation of the core.";
+           use the encapsulation of the core. `vrf <name> evpn
+           route-target` gives the fabric route targets of its own.";
       }
       container bmp {
         ext:help "BGP Monitoring Protocol (BMP, RFC 7854) for this VRF";

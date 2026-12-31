@@ -29,6 +29,8 @@ pub use inst::{
     dispatch_withdraw_import_v6, vrf_export_best_v4, vrf_export_best_v6, withdraw_mup_segment,
     withdraw_mup_session,
 };
+#[cfg(test)]
+pub use msg::ExportTo;
 pub use msg::{BgpGlobalMsg, ImportSource};
 pub use spawn::{
     BgpVrfHandle, VrfNeighborDiff, compute_vrf_diff, compute_vrf_neighbor_diff,

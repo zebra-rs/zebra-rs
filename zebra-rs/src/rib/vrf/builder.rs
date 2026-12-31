@@ -61,6 +61,8 @@ impl VrfBuilder {
                 let ipv6_export_rts = config.ipv6_export_rts.clone();
                 let mup_import_rts = config.mup_import_rts.clone();
                 let mup_export_rts = config.mup_export_rts.clone();
+                let evpn_import_rts = config.evpn_import_rts.clone();
+                let evpn_export_rts = config.evpn_export_rts.clone();
                 let router_id = config.router_id;
                 let mpls_ttl_propagate = config.mpls_ttl_propagate;
                 self.config.insert(name.clone(), config);
@@ -73,6 +75,8 @@ impl VrfBuilder {
                     ipv6_export_rts,
                     mup_import_rts,
                     mup_export_rts,
+                    evpn_import_rts,
+                    evpn_export_rts,
                 });
                 // Router-id snapshot follows the same VrfAdd-first
                 // ordering contract as the RT message; `None` (leaf
@@ -333,6 +337,50 @@ impl ConfigBuilder {
                     .remove(&rt);
                 Ok(())
             })
+            // /vrf/<name>/evpn/route-target/{import,export} —
+            // EVPN RT policy, same shape as ipv4 / ipv6.
+            .path("/evpn/route-target/import")
+            .set(|config, cache, name, args| {
+                let raw = args.string().context(RT_ERR)?;
+                let rt = bgp_packet::RouteDistinguisher::from_str(&raw)
+                    .map_err(|_| anyhow::anyhow!(RT_PARSE_ERR))?;
+                cache_get(config, cache, name)
+                    .context(CONFIG_ERR)?
+                    .evpn_import_rts
+                    .insert(rt);
+                Ok(())
+            })
+            .del(|config, cache, name, args| {
+                let raw = args.string().context(RT_ERR)?;
+                let rt = bgp_packet::RouteDistinguisher::from_str(&raw)
+                    .map_err(|_| anyhow::anyhow!(RT_PARSE_ERR))?;
+                cache_get(config, cache, name)
+                    .context(CONFIG_ERR)?
+                    .evpn_import_rts
+                    .remove(&rt);
+                Ok(())
+            })
+            .path("/evpn/route-target/export")
+            .set(|config, cache, name, args| {
+                let raw = args.string().context(RT_ERR)?;
+                let rt = bgp_packet::RouteDistinguisher::from_str(&raw)
+                    .map_err(|_| anyhow::anyhow!(RT_PARSE_ERR))?;
+                cache_get(config, cache, name)
+                    .context(CONFIG_ERR)?
+                    .evpn_export_rts
+                    .insert(rt);
+                Ok(())
+            })
+            .del(|config, cache, name, args| {
+                let raw = args.string().context(RT_ERR)?;
+                let rt = bgp_packet::RouteDistinguisher::from_str(&raw)
+                    .map_err(|_| anyhow::anyhow!(RT_PARSE_ERR))?;
+                cache_get(config, cache, name)
+                    .context(CONFIG_ERR)?
+                    .evpn_export_rts
+                    .remove(&rt);
+                Ok(())
+            })
     }
 
     pub fn path(mut self, path: &str) -> Self {
@@ -411,6 +459,8 @@ mod tests {
             ipv6_export_rts,
             mup_import_rts,
             mup_export_rts,
+            evpn_import_rts,
+            evpn_export_rts,
         } = second
         else {
             panic!("second message is not VrfRouteTargets");
@@ -424,6 +474,8 @@ mod tests {
         assert!(ipv6_export_rts.is_empty());
         assert!(mup_import_rts.is_empty());
         assert!(mup_export_rts.is_empty());
+        assert!(evpn_import_rts.is_empty());
+        assert!(evpn_export_rts.is_empty());
 
         // The router-id snapshot always trails the RT message — `None`
         // here because the operator never set `vrf v1 router-id`.
@@ -443,6 +495,48 @@ mod tests {
         assert_eq!(name, "v1");
         assert_eq!(model, None);
         assert!(rx.try_recv().is_err(), "no fifth message expected");
+    }
+
+    /// `vrf v1 evpn route-target` reaches the message in its own sets, and
+    /// a deleted entry leaves them.
+    #[test]
+    fn commit_carries_the_evpn_route_targets() {
+        let mut builder = VrfBuilder::new();
+        let mut commit = |edits: &[(&str, &str, ConfigOp)]| {
+            for (direction, rt, op) in edits {
+                let path = format!("/vrf/evpn/route-target/{direction}");
+                builder.exec(path, args(&["v1", rt]), *op).unwrap();
+            }
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            builder.commit(tx);
+            while let Ok(msg) = rx.try_recv() {
+                if let Message::VrfRouteTargets {
+                    evpn_import_rts,
+                    evpn_export_rts,
+                    ipv4_import_rts,
+                    ..
+                } = msg
+                {
+                    assert!(ipv4_import_rts.is_empty());
+                    let list = |rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>| {
+                        rts.iter().map(|rt| rt.to_string()).collect::<Vec<_>>()
+                    };
+                    return (list(evpn_import_rts), list(evpn_export_rts));
+                }
+            }
+            panic!("no VrfRouteTargets");
+        };
+        let set = [
+            ("import", "65000:1", ConfigOp::Set),
+            ("export", "65000:2", ConfigOp::Set),
+        ];
+        let want = (vec!["65000:1".to_string()], vec!["65000:2".to_string()]);
+        assert_eq!(commit(&set), want);
+        let del = [
+            ("import", "65000:1", ConfigOp::Delete),
+            ("export", "65000:2", ConfigOp::Delete),
+        ];
+        assert_eq!(commit(&del), (vec![], vec![]));
     }
 
     #[test]

@@ -6599,6 +6599,18 @@ module config {
           "IPv6 unicast (VPNv6 / RFC 4659) route policy for this VRF.";
         uses vrf-route-target-policy;
       }
+      container evpn {
+        ext:help "EVPN IP Prefix (Type-5) route policy";
+        description
+          "EVPN IP Prefix (Type-5 / RFC 9136) route policy for this VRF,
+           IPv4 and IPv6 prefixes alike. Without an import set here the
+           VRF's EVPN routes are imported by those of ipv4 and ipv6, and
+           without an export set they are tagged with those. With one, it
+           is used instead, and those of ipv4 and ipv6 are for VPNv4 and
+           VPNv6 routes alone: a gateway between an EVPN fabric and a VPN
+           core (RFC 10039) keeps the route targets of the two apart so.";
+        uses vrf-route-target-policy;
+      }
       container mup {
         ext:help "BGP MUP route policy";
         description

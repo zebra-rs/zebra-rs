@@ -9760,6 +9760,8 @@ struct BgpVrfDetailJson {
     router_id: Option<String>,
     ipv4_import_rts: Vec<String>,
     ipv4_export_rts: Vec<String>,
+    evpn_import_rts: Vec<String>,
+    evpn_export_rts: Vec<String>,
     neighbors: Vec<String>,
     running: bool,
 }
@@ -9788,6 +9790,12 @@ fn show_bgp_vrf_detail(
                 .unwrap_or_default(),
             ipv4_export_rts: kernel
                 .map(|k| k.export_rts_v4.iter().map(|r| r.to_string()).collect())
+                .unwrap_or_default(),
+            evpn_import_rts: kernel
+                .map(|k| k.evpn_import_rts.iter().map(|r| r.to_string()).collect())
+                .unwrap_or_default(),
+            evpn_export_rts: kernel
+                .map(|k| k.evpn_export_rts.iter().map(|r| r.to_string()).collect())
                 .unwrap_or_default(),
             neighbors: cfg.neighbors.keys().map(|a| a.to_string()).collect(),
             running: handle.is_some(),
@@ -9846,6 +9854,17 @@ fn show_bgp_vrf_detail(
             writeln!(buf, "  Export RTs (IPv4):")?;
             for rt in &k.export_rts_v4 {
                 writeln!(buf, "    {rt}")?;
+            }
+        }
+        for (direction, rts) in [
+            ("Import", &k.evpn_import_rts),
+            ("Export", &k.evpn_export_rts),
+        ] {
+            if !rts.is_empty() {
+                writeln!(buf, "  {direction} RTs (EVPN):")?;
+                for rt in rts {
+                    writeln!(buf, "    {rt}")?;
+                }
             }
         }
     }

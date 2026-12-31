@@ -39,6 +39,28 @@ pub enum ImportSource {
     Vpn,
 }
 
+/// The global tables a VRF's export goes to: both, as a rule, or one of
+/// them for a gateway PE, which sends what it imported from one side to
+/// the other alone. The table it does not name is left as it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportTo {
+    Both,
+    /// The VPNv4 or VPNv6 table.
+    Vpn,
+    /// The EVPN table, as a Type-5, when the VRF advertises them.
+    Evpn,
+}
+
+impl ExportTo {
+    pub fn vpn(self) -> bool {
+        self != Self::Evpn
+    }
+
+    pub fn evpn(self) -> bool {
+        self != Self::Vpn
+    }
+}
+
 /// Message from the global `Bgp` task to a per-VRF [`BgpVrf`]
 /// task. The receiver lives on `BgpVrf::global_rx`.
 #[derive(Debug)]
@@ -353,12 +375,17 @@ pub enum BgpGlobalMsg {
         prefix: Ipv4Net,
         attr: BgpAttr,
         label: u32,
+        to: ExportTo,
     },
 
     /// Inverse of [`Self::Export`]. The global instance withdraws
     /// the VPNv4 advertisement matching this VRF's RD and the
     /// given prefix.
-    WithdrawExport { vrf: String, prefix: Ipv4Net },
+    WithdrawExport {
+        vrf: String,
+        prefix: Ipv4Net,
+        to: ExportTo,
+    },
 
     /// VPNv6 counterpart of [`Self::Export`] — an IPv6 unicast
     /// best-path winner in this VRF that the global task re-emits as
@@ -368,10 +395,15 @@ pub enum BgpGlobalMsg {
         prefix: Ipv6Net,
         attr: BgpAttr,
         label: u32,
+        to: ExportTo,
     },
 
     /// Inverse of [`Self::ExportV6`].
-    WithdrawExportV6 { vrf: String, prefix: Ipv6Net },
+    WithdrawExportV6 {
+        vrf: String,
+        prefix: Ipv6Net,
+        to: ExportTo,
+    },
 
     /// A controller ST route this VRF originated (VRF-first MUP), for the
     /// global task to promote into the SAFI-85 Loc-RIB and advertise. The

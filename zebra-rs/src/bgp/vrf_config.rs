@@ -20,6 +20,7 @@
 //!   typed enum; bad input fails the callback and is rejected by the
 //!   config commit (same shape every other `enum`-typed leaf uses).
 
+use super::vrf::ImportSource;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -402,7 +403,8 @@ pub struct BgpVrfConfig {
     pub inter_as_hybrid: bool,
     /// Gateway PE (RFC 10039) between an EVPN VXLAN fabric and a VPNv4 /
     /// VPNv6 core. Mirrors `gateway-pe` in zebra-bgp-vrf.yang. The VRF
-    /// re-exports what it imports, and its Type-5 routes are VXLAN ones
+    /// re-exports what it imports from one side to the other
+    /// ([`Reexport`]), and its Type-5 routes are VXLAN ones
     /// (`l3vni`, `router_mac`) whatever `encapsulation` its VPN routes use.
     pub gateway_pe: bool,
     /// `bmp target <name>`: the BMP targets, of those configured under
@@ -418,10 +420,44 @@ pub struct BgpVrfConfig {
     pub mobile_uplane: BgpVrfMobileUplane,
 }
 
-impl BgpVrfConfig {
-    /// Does the VRF export the routes it imports, and not its own alone?
-    pub fn reexports_imports(&self) -> bool {
+/// Which of the routes it imports a VRF exports, from its configuration.
+/// An ordinary VRF exports none of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Reexport {
+    pub inter_as_hybrid: bool,
+    pub gateway_pe: bool,
+}
+
+impl Reexport {
+    pub fn any(self) -> bool {
         self.inter_as_hybrid || self.gateway_pe
+    }
+
+    /// Does a route imported from `from` go into the VPN table?
+    /// `gateway-pe` takes it there from the fabric alone, `inter-as-hybrid`
+    /// from the VPN itself as well.
+    pub fn to_vpn(self, from: ImportSource) -> bool {
+        self.inter_as_hybrid || (self.gateway_pe && from == ImportSource::Evpn)
+    }
+
+    /// Does a route imported from `from` go into the EVPN table? One from
+    /// the fabric does not go back to it from a gateway PE.
+    pub fn to_evpn(self, from: ImportSource) -> bool {
+        if self.gateway_pe {
+            from == ImportSource::Vpn
+        } else {
+            self.inter_as_hybrid
+        }
+    }
+}
+
+impl BgpVrfConfig {
+    /// Which of the routes it imports the VRF exports.
+    pub fn reexport(&self) -> Reexport {
+        Reexport {
+            inter_as_hybrid: self.inter_as_hybrid,
+            gateway_pe: self.gateway_pe,
+        }
     }
 
     /// Do the VRF's Type-5 routes use VXLAN (symmetric IRB, RFC 9135)?

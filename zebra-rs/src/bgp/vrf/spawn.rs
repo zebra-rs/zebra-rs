@@ -83,12 +83,6 @@ pub struct BgpVrfHandle {
     /// already gone — despawn is exactly the "removed from intent"
     /// case.
     pub rd: Option<bgp_packet::RouteDistinguisher>,
-    /// Snapshots of `evpn advertise-ipv4` / `advertise-ipv6` for the
-    /// same reason: the despawn purge mirrors each withdrawn export's
-    /// EVPN Type-5 withdrawal exactly when the live withdraw would
-    /// have.
-    pub evpn_advertise_v4: bool,
-    pub evpn_advertise_v6: bool,
     /// BMP: how the task's neighbors are named to a monitoring station,
     /// or `None` when the task can report to none (no RD and no kernel
     /// table: `BmpScope::of_vrf`). The default instance tells a task the
@@ -366,7 +360,7 @@ pub fn spawn_bgp_vrf(
     vrf.set_bfd_client(bfd_client_tx);
     // Inter-AS Option AB or a gateway PE: re-export imported routes (see
     // the field doc on `BgpVrf`). Carried from the staged VRF config.
-    vrf.reexport_imports = cfg.reexports_imports();
+    vrf.reexport = cfg.reexport();
     // BMP: how a per-peer header names this VRF's neighbors — by its RD,
     // or by its kernel table when it has none — and its Loc-RIB, which
     // goes under the VRF's name besides. With neither (no RD, and a
@@ -526,8 +520,6 @@ pub fn spawn_bgp_vrf(
         ilm_decap_ifindex,
         srv6_sid,
         rd: cfg.rd,
-        evpn_advertise_v4: cfg.evpn_advertise_v4,
-        evpn_advertise_v6: cfg.evpn_advertise_v6,
         bmp_scope,
         bmp_peers_up,
     }

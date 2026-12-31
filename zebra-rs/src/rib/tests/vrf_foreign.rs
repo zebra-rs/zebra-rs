@@ -52,6 +52,8 @@ fn vrf(name: &str, table_id: u32, ifindex: u32) -> Vrf {
         ipv6_export_rts: Default::default(),
         mup_import_rts: Default::default(),
         mup_export_rts: Default::default(),
+        evpn_import_rts: Default::default(),
+        evpn_export_rts: Default::default(),
     }
 }
 

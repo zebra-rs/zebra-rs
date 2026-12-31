@@ -321,6 +321,8 @@ pub enum RibRx {
         ipv6_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
         mup_import_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
         mup_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
+        evpn_import_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
+        evpn_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
     },
     EoR,
     /// The cradle eBPF tee just came up (`system cradle enabled` at config
@@ -784,6 +786,8 @@ impl Rib {
                 ipv6_export_rts: vrf.ipv6_export_rts.clone(),
                 mup_import_rts: vrf.mup_import_rts.clone(),
                 mup_export_rts: vrf.mup_export_rts.clone(),
+                evpn_import_rts: vrf.evpn_import_rts.clone(),
+                evpn_export_rts: vrf.evpn_export_rts.clone(),
             });
         }
     }

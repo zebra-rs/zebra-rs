@@ -11,6 +11,10 @@ Feature: One VRF joins an EVPN VXLAN fabric and an SRv6 L3VPN core
   `gateway-pe`, `encapsulation` is for the VPNv4 / VPNv6 routes and the
   Type-5 routes have the L3VNI, the VTEP and the router MAC.
 
+  The gateway keeps the two sides apart: each has its own route targets, and
+  a route goes to the other side alone, not back to the one it came from
+  (RFC 10039 section 8.2).
+
   Test Topology:
   ```
    h1 ──── leaf ═══════════ gw ═══════════ pe ──── h2
@@ -88,6 +92,57 @@ Feature: One VRF joins an EVPN VXLAN fabric and an SRv6 L3VPN core
     Then ping from "h1" to "10.2.0.2" should eventually succeed
     And ping from "h2" to "10.1.0.2" should eventually succeed
     And ping from "h1" to "2001:db8:2::2" should eventually succeed
+    And ping from "h2" to "2001:db8:1::2" should eventually succeed
+
+  Scenario: Each side is sent its own route target alone
+    Given the test topology exists
+    Then show command "show bgp evpn" in namespace "leaf" should contain "RT:65000:4000 "
+    And show command "show bgp evpn" in namespace "leaf" should not contain "RT:65000:1 "
+    And show command "show bgp vpnv4" in namespace "pe" should contain "rt:65000:1 "
+    And show command "show bgp vpnv4" in namespace "pe" should not contain "rt:65000:4000 "
+    And show command "show bgp vpnv6" in namespace "pe" should contain "rt:65000:1 "
+    And show command "show bgp vpnv6" in namespace "pe" should not contain "rt:65000:4000 "
+
+  # A route of the gateway's own is under its RD, 65000:4000, and has the
+  # weight 32768 in the EVPN table. The leaf and the PE would refuse their
+  # own routes by the AS path, so this reads the gateway's tables.
+  Scenario: No route goes back to the side it came from
+    Given the test topology exists
+    Then show command "show bgp vpnv4 10.1.0.0/24" in namespace "gw" should contain "65000:4000"
+    And show command "show bgp vpnv4 10.2.0.0/24" in namespace "gw" should contain "65020:1"
+    And show command "show bgp vpnv4 10.2.0.0/24" in namespace "gw" should not contain "65000:4000"
+    And show command "show bgp vpnv6 2001:db8:2::/64" in namespace "gw" should contain "65020:1"
+    And show command "show bgp vpnv6 2001:db8:2::/64" in namespace "gw" should not contain "65000:4000"
+    And show command "show bgp evpn" in namespace "gw" should contain "32768 65020 i"
+    And show command "show bgp evpn" in namespace "gw" should not contain "32768 65011 i"
+
+  # `inter-as-hybrid` relays between VPN domains, and does send the core's
+  # routes to the core.
+  Scenario: An Option AB gateway sends the core's routes to the core as well
+    Given the test topology exists
+    When I apply command "set router bgp vrf red inter-as-hybrid true" in namespace "gw"
+    Then show command "show bgp vpnv4 10.2.0.0/24" in namespace "gw" should eventually contain "65000:4000"
+    And show command "show bgp vpnv6 2001:db8:2::/64" in namespace "gw" should eventually contain "65000:4000"
+    When I apply command "delete router bgp vrf red inter-as-hybrid" in namespace "gw"
+    Then show command "show bgp vpnv4 10.2.0.0/24" in namespace "gw" should eventually not contain "65000:4000"
+    And show command "show bgp vpnv6 2001:db8:2::/64" in namespace "gw" should eventually not contain "65000:4000"
+    And ping from "h1" to "10.2.0.2" should eventually succeed
+
+  # The Type-5 routes are held under the EVPN route targets, so a change of
+  # those takes the fabric's routes out of the VRF and the core, and in again.
+  Scenario: A change of the EVPN route targets reaches the routes held
+    Given the test topology exists
+    When I apply command "set vrf red evpn route-target import 65000:9" in namespace "gw"
+    And I apply command "delete vrf red evpn route-target import 65000:4000" in namespace "gw"
+    Then show command "show bgp vrf red" in namespace "gw" should eventually not contain "10.1.0.0/24"
+    And show command "show bgp vpnv4" in namespace "pe" should eventually not contain "10.1.0.0/24"
+    And show command "show bgp vrf red" in namespace "gw" should contain "10.2.0.0/24"
+    When I apply command "set vrf red evpn route-target import 65000:4000" in namespace "gw"
+    And I apply command "set vrf red evpn route-target export 65000:9" in namespace "gw"
+    Then show command "show bgp vpnv4" in namespace "pe" should eventually contain "10.1.0.0/24"
+    And show command "show bgp evpn" in namespace "leaf" should eventually contain "RT:65000:9 "
+    And show command "show bgp vpnv4" in namespace "pe" should not contain "rt:65000:9 "
+    And ping from "h1" to "10.2.0.2" should eventually succeed
     And ping from "h2" to "2001:db8:1::2" should eventually succeed
 
   Scenario: Without the setting the gateway re-exports nothing
