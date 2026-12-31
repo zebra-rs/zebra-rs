@@ -260,33 +260,10 @@ fn check_type5_import(prefix: ipnet::IpNet, matching: Rts, not: Rts, remove: boo
         bgp_packet::EvpnPrefix::IpPrefix { eth_tag: 0, prefix },
         rib,
     );
-    // Match the dispatch performed for a received Type-5 best path.
-    let dispatcher = super::super::vrf::VrfImportDispatcher {
-        rib_known_vrfs: &bgp.rib_known_vrfs,
-        vrf_registry: &bgp.vrf_registry,
-    };
-    match prefix {
-        ipnet::IpNet::V4(p) => super::super::vrf::dispatch_import_v4(
-            &dispatcher,
-            rd,
-            super::super::vrf::ImportSource::Evpn,
-            p,
-            &attr,
-            100,
-            &[],
-            None,
-        ),
-        ipnet::IpNet::V6(p) => super::super::vrf::dispatch_import_v6(
-            &dispatcher,
-            rd,
-            super::super::vrf::ImportSource::Evpn,
-            p,
-            &attr,
-            100,
-            &[],
-            None,
-        ),
-    }
+    // As for a received Type-5 best path.
+    let key = bgp_packet::EvpnPrefix::IpPrefix { eth_tag: 0, prefix };
+    let selected = bgp.local_rib.select_best_path_evpn(&rd, &key);
+    bgp.vrfs_follow_type5(rd, &key, &selected);
     let before = told(&mut blue);
     assert_eq!(
         before.len(),

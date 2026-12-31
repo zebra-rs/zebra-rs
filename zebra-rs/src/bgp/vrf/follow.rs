@@ -1,0 +1,200 @@
+//! The VRFs follow the VPN routes of the global instance: what each VRF
+//! is told when one changes, whatever changed it — a path received,
+//! withdrawn or exported by a VRF, or the next hop of one.
+
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::net::IpAddr;
+
+use bgp_packet::RouteDistinguisher;
+use ipnet::{IpNet, Ipv4Net};
+
+use super::inst::VrfImportDispatcher;
+use super::msg::{BgpVrfMsg, ImportSource};
+use crate::bgp::inst::{import_targets, import_targets_v6, local_leak_label};
+use crate::bgp::nht::{NexthopCache, nht_target, nht_tracked_target};
+use crate::bgp::route::{BgpRib, LocalRibTable, pinned_vpn_transport};
+use crate::rib::nht::ResolvedNexthop;
+
+/// A change of the VPN route `(rd, prefix)`, as it is after it.
+pub struct VpnRouteChange<'a> {
+    pub rd: RouteDistinguisher,
+    pub source: ImportSource,
+    pub prefix: IpNet,
+    /// The best path, if there is one to use.
+    pub winner: Option<&'a BgpRib>,
+    /// All paths there are, the best one too.
+    pub candidates: &'a [BgpRib],
+    /// The paths replaced or removed.
+    pub gone: &'a [BgpRib],
+    /// The VRF whose export this is. It is told nothing: it has the route
+    /// itself, and an Inter-AS Option AB one would export it again.
+    pub exporter: Option<&'a str>,
+}
+
+/// The service label and the resolved transport a VRF forwards by when it
+/// imports `path`: those of that path, whichever path or next hop changed.
+///
+/// A route a local VRF exported has no transport, and no label but the one
+/// its transposed SID needs ([`local_leak_label`]). A path pinned to its
+/// link has its neighbor there, and any other what its next hop resolves
+/// to: nothing while it does not, or without a `cache`.
+pub fn vpn_import_transport<'a>(
+    cache: Option<&'a NexthopCache>,
+    path: &BgpRib,
+) -> (u32, Cow<'a, [ResolvedNexthop]>) {
+    if path.is_originated() {
+        return (local_leak_label(&path.attr, path.label), Cow::Borrowed(&[]));
+    }
+    let label = path.label.map(|l| l.label).unwrap_or(0);
+    if let Some(pinned) = pinned_vpn_transport(path) {
+        return (label, Cow::Owned(vec![pinned]));
+    }
+    let transport = match (cache, nht_target(&path.attr)) {
+        (Some(cache), Some(nh)) => cache.transport_for(0, nh),
+        _ => &[],
+    };
+    (label, Cow::Borrowed(transport))
+}
+
+/// Whether what `nh` resolves to can matter to a VRF while the best path
+/// stays the same: it is the next hop of that path, or the best path is a
+/// VRF's own, and the VRF has another one to fall back to.
+pub fn vpn_import_uses(winner: Option<&BgpRib>, nh: IpAddr) -> bool {
+    winner.is_some_and(|path| path.is_originated() || nht_tracked_target(path) == Some(nh))
+}
+
+/// The best of the paths that were received and can be used.
+fn best_received(candidates: &[BgpRib]) -> Option<BgpRib> {
+    let mut paths: Vec<BgpRib> = candidates
+        .iter()
+        .filter(|path| !path.is_originated() && path.nexthop_reachable)
+        .cloned()
+        .collect();
+    if paths.is_empty() {
+        return None;
+    }
+    // The comparison does not look at the prefix.
+    let (best, _) = LocalRibTable::<Ipv4Net>::best_candidate(&paths);
+    Some(paths.swap_remove(best))
+}
+
+impl VrfImportDispatcher<'_> {
+    /// Tell the VRFs of `change`. Those that import the best path are sent
+    /// it, with its own label and transport. Those that match only another
+    /// path, which may have been the best one before, are told to drop the
+    /// route; a VRF that does not have it ignores that.
+    ///
+    /// A VRF never imports its own route. When that is the best path, the
+    /// VRF is sent the best one received under its RD, which it falls back
+    /// to when its own goes. EVPN Type-5 routes of a local VRF are imported
+    /// by none: the VPNv4 or VPNv6 route is.
+    pub fn follow(&self, cache: Option<&NexthopCache>, change: &VpnRouteChange) {
+        let received;
+        let mut winner = change.winner;
+        let mut owner = None;
+        if winner.is_some_and(|path| path.is_originated()) {
+            if change.source == ImportSource::Evpn {
+                received = best_received(change.candidates);
+                winner = received.as_ref();
+            } else {
+                owner = self
+                    .vrf_registry
+                    .iter()
+                    .find(|(_, handle)| handle.rd == Some(change.rd))
+                    .map(|(name, _)| name.as_str())
+                    .filter(|name| Some(*name) != change.exporter);
+            }
+        }
+
+        let mut left = BTreeSet::new();
+        for path in change.gone.iter().chain(change.candidates) {
+            // The usual case, which costs no look-up: the route-targets of
+            // the best path. Only the owner may lose the route by them.
+            if winner.is_none_or(|winner| winner.attr.ecom != path.attr.ecom) {
+                left.extend(self.targets(change, path));
+            } else if let Some(owner) = owner
+                && !path.is_originated()
+            {
+                left.insert(owner.to_string());
+            }
+        }
+        if let Some(winner) = winner {
+            for name in self.targets(change, winner) {
+                if Some(name.as_str()) != owner {
+                    left.remove(&name);
+                    self.send_import(cache, change, &name, winner);
+                }
+            }
+        }
+        if let Some(owner) = owner
+            && let Some(path) = best_received(change.candidates)
+            && self.targets(change, &path).iter().any(|name| name == owner)
+        {
+            left.remove(owner);
+            self.send_import(cache, change, owner, &path);
+        }
+        for name in left {
+            self.send_withdraw(change, &name);
+        }
+    }
+
+    /// The VRFs that import `path` by its route-targets.
+    fn targets(&self, change: &VpnRouteChange, path: &BgpRib) -> Vec<String> {
+        let matching = match change.prefix {
+            IpNet::V4(_) => import_targets,
+            IpNet::V6(_) => import_targets_v6,
+        };
+        matching(
+            self.rib_known_vrfs,
+            change.source,
+            &path.attr.ecom,
+            change.exporter,
+        )
+    }
+
+    fn send_import(
+        &self,
+        cache: Option<&NexthopCache>,
+        change: &VpnRouteChange,
+        name: &str,
+        path: &BgpRib,
+    ) {
+        let Some(handle) = self.vrf_registry.get(name) else {
+            return;
+        };
+        let (rd, source) = (change.rd, change.source);
+        let attr = (*path.attr).clone();
+        let (label, transport) = vpn_import_transport(cache, path);
+        let transport = transport.into_owned();
+        let _ = handle.inbox.send(match change.prefix {
+            IpNet::V4(prefix) => BgpVrfMsg::ImportV4 {
+                rd,
+                source,
+                prefix,
+                attr,
+                label,
+                transport,
+            },
+            IpNet::V6(prefix) => BgpVrfMsg::ImportV6 {
+                rd,
+                source,
+                prefix,
+                attr,
+                label,
+                transport,
+            },
+        });
+    }
+
+    fn send_withdraw(&self, change: &VpnRouteChange, name: &str) {
+        let Some(handle) = self.vrf_registry.get(name) else {
+            return;
+        };
+        let (rd, source) = (change.rd, change.source);
+        let _ = handle.inbox.send(match change.prefix {
+            IpNet::V4(prefix) => BgpVrfMsg::WithdrawImport { rd, source, prefix },
+            IpNet::V6(prefix) => BgpVrfMsg::WithdrawImportV6 { rd, source, prefix },
+        });
+    }
+}

@@ -279,7 +279,10 @@ pub struct Srv6Ipv6Export {
 /// the one its transposed SRv6 SID needs to be put back together (RFC
 /// 9252 §4), else 0 — a local leak carries no MPLS transport, so it has
 /// no use for an MPLS service label.
-fn local_leak_label(attr: &bgp_packet::BgpAttr, label: Option<bgp_packet::Label>) -> u32 {
+pub(super) fn local_leak_label(
+    attr: &bgp_packet::BgpAttr,
+    label: Option<bgp_packet::Label>,
+) -> u32 {
     if attr
         .prefix_sid
         .as_ref()
@@ -4157,40 +4160,9 @@ impl Bgp {
         // emit).
         let selected = self.shard.select_best_path_vpn(&rd, prefix);
 
-        // Local intra-router leak, symmetric with the Export handler.
-        // If a replacement candidate survives at (rd, prefix),
-        // re-import it into sibling VRFs with the new attr; otherwise
-        // flood a withdraw using the removed row's attr to resolve the
-        // matching-VRF set. Skip the originating VRF (self-import
-        // guard).
-        {
-            let dispatcher = super::vrf::VrfImportDispatcher {
-                rib_known_vrfs: &self.rib_known_vrfs,
-                vrf_registry: &self.vrf_registry,
-            };
-            if let Some(winner) = selected.first() {
-                let (label, transport) = self.import_label_transport(winner);
-                super::vrf::dispatch_import_v4(
-                    &dispatcher,
-                    rd,
-                    super::vrf::ImportSource::Vpn,
-                    prefix,
-                    &winner.attr,
-                    label,
-                    &transport,
-                    Some(vrf),
-                );
-            } else if let Some(gone) = removed.first() {
-                super::vrf::dispatch_withdraw_import_v4(
-                    &dispatcher,
-                    rd,
-                    super::vrf::ImportSource::Vpn,
-                    prefix,
-                    &gone.attr,
-                    Some(vrf),
-                );
-            }
-        }
+        // Local intra-router leak, symmetric with the Export handler:
+        // the sibling VRFs get the path that is left, or lose the route.
+        self.vrfs_follow_v4(rd, prefix, &selected, &removed, Some(vrf));
 
         let mut top = super::peer::BgpTop {
             router_id: &self.router_id,
@@ -4246,37 +4218,8 @@ impl Bgp {
         let selected = self.shard.select_best_path_vpn_v6(&rd, prefix);
 
         // Local intra-router leak, symmetric with the ExportV6 handler:
-        // a surviving winner re-imports into sibling VRFs; otherwise
-        // flood a withdraw from the removed row's RTs. Skip the
-        // originating VRF.
-        {
-            let dispatcher = super::vrf::VrfImportDispatcher {
-                rib_known_vrfs: &self.rib_known_vrfs,
-                vrf_registry: &self.vrf_registry,
-            };
-            if let Some(winner) = selected.first() {
-                let (label, transport) = self.import_label_transport(winner);
-                super::vrf::dispatch_import_v6(
-                    &dispatcher,
-                    rd,
-                    super::vrf::ImportSource::Vpn,
-                    prefix,
-                    &winner.attr,
-                    label,
-                    &transport,
-                    Some(vrf),
-                );
-            } else if let Some(gone) = removed.first() {
-                super::vrf::dispatch_withdraw_import_v6(
-                    &dispatcher,
-                    rd,
-                    super::vrf::ImportSource::Vpn,
-                    prefix,
-                    &gone.attr,
-                    Some(vrf),
-                );
-            }
-        }
+        // the sibling VRFs get the path that is left, or lose the route.
+        self.vrfs_follow_v6(rd, prefix, &selected, &removed, Some(vrf));
 
         let mut top = super::peer::BgpTop {
             router_id: &self.router_id,
@@ -5296,27 +5239,92 @@ impl Bgp {
         }
     }
 
-    /// The service label and resolved transport a VRF import of `winner`
-    /// carries: a route a local VRF originated leaks with no transport,
-    /// and no label but the one its transposed SID needs
-    /// ([`local_leak_label`]), as the Export path sends it; a received
-    /// one carries its label and its next-hop's transport, as the ingest
-    /// import does.
+    /// The service label and the resolved transport a VRF imports `path`
+    /// with ([`super::vrf::vpn_import_transport`]).
     fn import_label_transport(
         &self,
-        winner: &super::route::BgpRib,
+        path: &super::route::BgpRib,
     ) -> (u32, Vec<crate::rib::nht::ResolvedNexthop>) {
-        if winner.ident == super::route::ORIGINATED_PEER {
-            return (local_leak_label(&winner.attr, winner.label), Vec::new());
+        let (label, transport) = super::vrf::vpn_import_transport(Some(&self.nexthop_cache), path);
+        (label, transport.into_owned())
+    }
+
+    /// The VRFs follow a change of a VPN route
+    /// ([`super::vrf::VrfImportDispatcher::follow`]).
+    fn vrfs_follow(&self, change: super::vrf::VpnRouteChange) {
+        super::vrf::VrfImportDispatcher {
+            rib_known_vrfs: &self.rib_known_vrfs,
+            vrf_registry: &self.vrf_registry,
         }
-        let label = winner.label.map(|l| l.label).unwrap_or(0);
-        if let Some(pinned) = super::route::pinned_vpn_transport(winner) {
-            return (label, vec![pinned]);
-        }
-        let transport = super::nht::nht_target(&winner.attr)
-            .map(|nh| self.nexthop_cache.transport_for(0, nh).to_vec())
-            .unwrap_or_default();
-        (label, transport)
+        .follow(Some(&self.nexthop_cache), &change);
+    }
+
+    /// The VRFs follow a change of the VPNv4 route `(rd, prefix)`, whose
+    /// best path is `selected` now. `gone` are the paths replaced or
+    /// removed, and `exporter` is the VRF that did it, if one did.
+    fn vrfs_follow_v4(
+        &self,
+        rd: bgp_packet::RouteDistinguisher,
+        prefix: ipnet::Ipv4Net,
+        selected: &[super::route::BgpRib],
+        gone: &[super::route::BgpRib],
+        exporter: Option<&str>,
+    ) {
+        let table = self.shard.v4vpn.get(&rd);
+        self.vrfs_follow(super::vrf::VpnRouteChange {
+            rd,
+            source: super::vrf::ImportSource::Vpn,
+            prefix: prefix.into(),
+            winner: selected.first(),
+            candidates: table.map(|t| t.candidates(prefix)).unwrap_or_default(),
+            gone,
+            exporter,
+        });
+    }
+
+    /// VPNv6 twin of [`Self::vrfs_follow_v4`].
+    fn vrfs_follow_v6(
+        &self,
+        rd: bgp_packet::RouteDistinguisher,
+        prefix: ipnet::Ipv6Net,
+        selected: &[super::route::BgpRib],
+        gone: &[super::route::BgpRib],
+        exporter: Option<&str>,
+    ) {
+        let table = self.shard.v6vpn.get(&rd);
+        self.vrfs_follow(super::vrf::VpnRouteChange {
+            rd,
+            source: super::vrf::ImportSource::Vpn,
+            prefix: prefix.into(),
+            winner: selected.first(),
+            candidates: table.map(|t| t.candidates(prefix)).unwrap_or_default(),
+            gone,
+            exporter,
+        });
+    }
+
+    /// The VRFs follow the next hop of a path to an EVPN Type-5 route. Its
+    /// best path is `selected`, which can be one that is not to be used:
+    /// a Type-5 route is selected and advertised without a next hop too.
+    fn vrfs_follow_type5(
+        &self,
+        rd: bgp_packet::RouteDistinguisher,
+        prefix: &bgp_packet::EvpnPrefix,
+        selected: &[super::route::BgpRib],
+    ) {
+        let bgp_packet::EvpnPrefix::IpPrefix { prefix: net, .. } = prefix else {
+            return;
+        };
+        let table = self.local_rib.evpn.get(&rd);
+        self.vrfs_follow(super::vrf::VpnRouteChange {
+            rd,
+            source: super::vrf::ImportSource::Evpn,
+            prefix: *net,
+            winner: selected.first().filter(|path| path.nexthop_reachable),
+            candidates: table.map(|t| t.candidates(prefix)).unwrap_or_default(),
+            gone: &[],
+            exporter: None,
+        });
     }
 
     /// Review finding #24: VRF `vrf`'s own row `(rd, prefix)` was re-tagged
@@ -7275,8 +7283,7 @@ impl Bgp {
     ) {
         use super::nht::NhtDep;
         // Unicast arms first — they need a `BgpTop` carrying the NHT
-        // cache, which conflicts with the shared `transport` borrow
-        // the VPN arms use below.
+        // cache.
         match dep {
             NhtDep::V4(p) | NhtDep::TableMap(ipnet::IpNet::V4(p)) => {
                 let selected = self.shard.v4.select_best_path(p);
@@ -7292,28 +7299,11 @@ impl Bgp {
             }
             _ => {}
         }
-        let dispatcher = super::vrf::VrfImportDispatcher {
-            rib_known_vrfs: &self.rib_known_vrfs,
-            vrf_registry: &self.vrf_registry,
-        };
-        let transport = self.nexthop_cache.transport_for(vrf_id, nh);
         match dep {
             NhtDep::V4vpn(rd, p) => {
                 let selected = self.shard.select_best_path_vpn(&rd, p);
-                if let Some(winner) = selected.first() {
-                    let label = winner.label.map(|l| l.label).unwrap_or(0);
-                    let pinned = super::route::pinned_vpn_transport(winner);
-                    let transport = pinned.as_ref().map_or(transport, std::slice::from_ref);
-                    super::vrf::dispatch_import_v4(
-                        &dispatcher,
-                        rd,
-                        super::vrf::ImportSource::Vpn,
-                        p,
-                        &winner.attr,
-                        label,
-                        transport,
-                        None,
-                    );
+                if super::vrf::vpn_import_uses(selected.first(), nh) {
+                    self.vrfs_follow_v4(rd, p, &selected, &[], None);
                 }
                 // Inter-AS Option B transit: re-program the swap ILM for our
                 // advertised local label toward the rerouted transport, or
@@ -7333,20 +7323,8 @@ impl Bgp {
             }
             NhtDep::V6vpn(rd, p) => {
                 let selected = self.shard.select_best_path_vpn_v6(&rd, p);
-                if let Some(winner) = selected.first() {
-                    let label = winner.label.map(|l| l.label).unwrap_or(0);
-                    let pinned = super::route::pinned_vpn_transport(winner);
-                    let transport = pinned.as_ref().map_or(transport, std::slice::from_ref);
-                    super::vrf::dispatch_import_v6(
-                        &dispatcher,
-                        rd,
-                        super::vrf::ImportSource::Vpn,
-                        p,
-                        &winner.attr,
-                        label,
-                        transport,
-                        None,
-                    );
+                if super::vrf::vpn_import_uses(selected.first(), nh) {
+                    self.vrfs_follow_v6(rd, p, &selected, &[], None);
                 }
                 // Inter-AS Option B transit (VPNv6, review finding #8): the
                 // VPNv4 arm's swap-ILM re-program / tear-down.
@@ -7364,36 +7342,11 @@ impl Bgp {
                 );
             }
             NhtDep::Evpn(rd, prefix) => {
-                // EVPN Type-5: the imported IP prefix's underlay
-                // rerouted; re-dispatch the VRF import with the fresh
-                // transport. Reuses the VPNv4/v6 dispatch.
+                // EVPN Type-5: the underlay of the imported IP prefix
+                // rerouted. Imported as a VPNv4/v6 route is.
                 let selected = self.local_rib.select_best_path_evpn(&rd, &prefix);
-                if let Some(winner) = selected.first()
-                    && let bgp_packet::EvpnPrefix::IpPrefix { prefix: net, .. } = &prefix
-                {
-                    let label = winner.label.map(|l| l.label).unwrap_or(0);
-                    match net {
-                        ipnet::IpNet::V4(p) => super::vrf::dispatch_import_v4(
-                            &dispatcher,
-                            rd,
-                            super::vrf::ImportSource::Evpn,
-                            *p,
-                            &winner.attr,
-                            label,
-                            transport,
-                            None,
-                        ),
-                        ipnet::IpNet::V6(p) => super::vrf::dispatch_import_v6(
-                            &dispatcher,
-                            rd,
-                            super::vrf::ImportSource::Evpn,
-                            *p,
-                            &winner.attr,
-                            label,
-                            transport,
-                            None,
-                        ),
-                    }
+                if super::vrf::vpn_import_uses(selected.first(), nh) {
+                    self.vrfs_follow_type5(rd, &prefix, &selected);
                 }
             }
             // Labeled-Unicast: the next-hop's transport rerouted but it's
@@ -7497,7 +7450,11 @@ impl Bgp {
         reachable: bool,
     ) {
         let selected = self.local_rib.select_best_path_mup(&rd, &prefix);
-        let Some(winner) = selected.first() else {
+        // `nh` can be the next hop of a path that is not the best any more.
+        let Some(winner) = selected
+            .first()
+            .filter(|path| super::nht::nht_target(&path.attr) == Some(nh))
+        else {
             return;
         };
         let transport = if reachable {
@@ -7537,7 +7494,11 @@ impl Bgp {
         reachable: bool,
     ) {
         let selected = self.local_rib.select_best_path_mup(&rd, &prefix);
-        let Some(winner) = selected.first() else {
+        // `nh` can be the endpoint of a path that is not the best any more.
+        let Some(winner) = selected
+            .first()
+            .filter(|path| path.mup_st1.is_some_and(|st1| st1.endpoint == nh))
+        else {
             return;
         };
         // A locally-originated ST1 reaches its origin VRF by RD (not RT), so
@@ -7834,10 +7795,15 @@ impl Bgp {
                 flipped = self.shard.vpn6(*rd).set_nexthop_state(*p, nh, state);
                 self.shard.select_best_path_vpn_v6(rd, *p)
             }
-            // EVPN Type-5 best-path isn't gated on next-hop reachability
-            // (the VRF FIB install is gated by transport availability in
-            // the dispatch below), so just re-select.
-            NhtDep::Evpn(rd, prefix) => self.local_rib.select_best_path_evpn(rd, prefix),
+            // An EVPN Type-5 route is not withdrawn for want of a next hop
+            // (its VRF import is, below), but a path that has one is
+            // preferred.
+            NhtDep::Evpn(rd, prefix) => {
+                if let Some(table) = self.local_rib.evpn.get_mut(rd) {
+                    table.set_nexthop_state(prefix, nh, state);
+                }
+                self.local_rib.select_best_path_evpn(rd, prefix)
+            }
             // SR Policy has no BGP best-path / advertise step; its ILM is
             // reconciled in the dispatch below, not via `selected`.
             NhtDep::SrPolicy { .. } => Vec::new(),
@@ -7958,57 +7924,15 @@ impl Bgp {
                 }
                 // Register-then-gate: an imported VPNv4 route only
                 // becomes (or stops being) best-path here, after the PE
-                // next-hop resolves asynchronously. (Re-)dispatch the
-                // VRF import with the now-resolved transport, or flood a
-                // withdraw if the PE went unreachable. `top`'s borrows
-                // are released after the advertise above.
-                let dispatcher = super::vrf::VrfImportDispatcher {
-                    rib_known_vrfs: &self.rib_known_vrfs,
-                    vrf_registry: &self.vrf_registry,
-                };
-                // The winner can be a route pinned to its link, which is not
-                // tracked: `nh` and its state are another candidate's then.
-                let pinned = selected
-                    .first()
-                    .and_then(super::route::pinned_vpn_transport);
-                if (state.reachable || pinned.is_some())
-                    && let Some(winner) = selected.first()
-                {
-                    let label = winner.label.map(|l| l.label).unwrap_or(0);
-                    let transport = match &pinned {
-                        Some(pinned) => std::slice::from_ref(pinned),
-                        None => top
-                            .nexthop_cache
-                            .as_deref()
-                            .map_or(&[][..], |c| c.transport_for(vrf_id, nh)),
-                    };
-                    super::vrf::dispatch_import_v4(
-                        &dispatcher,
-                        *rd,
-                        super::vrf::ImportSource::Vpn,
-                        *p,
-                        &winner.attr,
-                        label,
-                        transport,
-                        None,
-                    );
-                } else if let Some(attr) =
-                    top.shard.v4vpn.get(rd).and_then(|t| t.candidate_attr(*p))
-                {
-                    super::vrf::dispatch_withdraw_import_v4(
-                        &dispatcher,
-                        *rd,
-                        super::vrf::ImportSource::Vpn,
-                        *p,
-                        &attr,
-                        None,
-                    );
-                }
+                // next-hop resolves asynchronously. Whichever path is the
+                // best now, the VRFs get it with its own next hop, which
+                // need not be `nh`; without one, they lose the route.
+                self.vrfs_follow_v4(*rd, *p, &selected, &[], None);
                 // Inter-AS Option B transit: (re-)install the swap ILM for
                 // our advertised local label now that the next-hop's
                 // transport resolved, or tear it down if it went away —
                 // including when the loss emptied the selection.
-                let survivor_label = top
+                let survivor_label = self
                     .shard
                     .v4vpn
                     .get(rd)
@@ -8016,7 +7940,7 @@ impl Bgp {
                     .and_then(|c| c.iter().find_map(|r| r.local_label));
                 super::route::reconcile_vpn_swap_ilm(
                     &self.ctx.rib,
-                    top.nexthop_cache.as_deref(),
+                    Some(&self.nexthop_cache),
                     &selected,
                     survivor_label,
                 );
@@ -8038,54 +7962,11 @@ impl Bgp {
                         &mut self.peers,
                     );
                 }
-                // VPNv6 counterpart of the V4vpn arm: (re-)dispatch the
-                // VRF import with the resolved transport once the PE
-                // next-hop resolves, or withdraw on PE failure.
-                let dispatcher = super::vrf::VrfImportDispatcher {
-                    rib_known_vrfs: &self.rib_known_vrfs,
-                    vrf_registry: &self.vrf_registry,
-                };
-                // The winner can be a route pinned to its link, which is not
-                // tracked: `nh` and its state are another candidate's then.
-                let pinned = selected
-                    .first()
-                    .and_then(super::route::pinned_vpn_transport);
-                if (state.reachable || pinned.is_some())
-                    && let Some(winner) = selected.first()
-                {
-                    let label = winner.label.map(|l| l.label).unwrap_or(0);
-                    let transport = match &pinned {
-                        Some(pinned) => std::slice::from_ref(pinned),
-                        None => top
-                            .nexthop_cache
-                            .as_deref()
-                            .map_or(&[][..], |c| c.transport_for(vrf_id, nh)),
-                    };
-                    super::vrf::dispatch_import_v6(
-                        &dispatcher,
-                        *rd,
-                        super::vrf::ImportSource::Vpn,
-                        *p,
-                        &winner.attr,
-                        label,
-                        transport,
-                        None,
-                    );
-                } else if let Some(attr) =
-                    top.shard.v6vpn.get(rd).and_then(|t| t.candidate_attr(*p))
-                {
-                    super::vrf::dispatch_withdraw_import_v6(
-                        &dispatcher,
-                        *rd,
-                        super::vrf::ImportSource::Vpn,
-                        *p,
-                        &attr,
-                        None,
-                    );
-                }
+                // VPNv6 counterpart of the V4vpn arm.
+                self.vrfs_follow_v6(*rd, *p, &selected, &[], None);
                 // Inter-AS Option B transit (VPNv6, review finding #8): the
                 // VPNv4 arm's swap-ILM re-program / tear-down.
-                let survivor_label = top
+                let survivor_label = self
                     .shard
                     .v6vpn
                     .get(rd)
@@ -8093,15 +7974,14 @@ impl Bgp {
                     .and_then(|c| c.iter().find_map(|r| r.local_label));
                 super::route::reconcile_vpn_swap_ilm(
                     &self.ctx.rib,
-                    top.nexthop_cache.as_deref(),
+                    Some(&self.nexthop_cache),
                     &selected,
                     survivor_label,
                 );
             }
             NhtDep::Evpn(rd, prefix) => {
                 // EVPN Type-5 analog: advertise the re-selected best-path
-                // to peers, then (re-)dispatch the VRF import with the
-                // resolved transport, or withdraw if the PE went away.
+                // to peers, then have the VRFs follow.
                 if !selected.is_empty() {
                     super::route::route_advertise_evpn_to_peers(
                         *rd,
@@ -8111,67 +7991,7 @@ impl Bgp {
                         &mut self.peers,
                     );
                 }
-                let dispatcher = super::vrf::VrfImportDispatcher {
-                    rib_known_vrfs: &self.rib_known_vrfs,
-                    vrf_registry: &self.vrf_registry,
-                };
-                if let bgp_packet::EvpnPrefix::IpPrefix { prefix: net, .. } = prefix
-                    && let Some(winner) = selected.first()
-                {
-                    let label = winner.label.map(|l| l.label).unwrap_or(0);
-                    let transport = top
-                        .nexthop_cache
-                        .as_deref()
-                        .map_or(&[][..], |c| c.transport_for(vrf_id, nh));
-                    match net {
-                        ipnet::IpNet::V4(p) => {
-                            if state.reachable {
-                                super::vrf::dispatch_import_v4(
-                                    &dispatcher,
-                                    *rd,
-                                    super::vrf::ImportSource::Evpn,
-                                    *p,
-                                    &winner.attr,
-                                    label,
-                                    transport,
-                                    None,
-                                );
-                            } else {
-                                super::vrf::dispatch_withdraw_import_v4(
-                                    &dispatcher,
-                                    *rd,
-                                    super::vrf::ImportSource::Evpn,
-                                    *p,
-                                    &winner.attr,
-                                    None,
-                                );
-                            }
-                        }
-                        ipnet::IpNet::V6(p) => {
-                            if state.reachable {
-                                super::vrf::dispatch_import_v6(
-                                    &dispatcher,
-                                    *rd,
-                                    super::vrf::ImportSource::Evpn,
-                                    *p,
-                                    &winner.attr,
-                                    label,
-                                    transport,
-                                    None,
-                                );
-                            } else {
-                                super::vrf::dispatch_withdraw_import_v6(
-                                    &dispatcher,
-                                    *rd,
-                                    super::vrf::ImportSource::Evpn,
-                                    *p,
-                                    &winner.attr,
-                                    None,
-                                );
-                            }
-                        }
-                    }
-                }
+                self.vrfs_follow_type5(*rd, prefix, &selected);
             }
             // SR Policy reachability flip: (re)install or tear down the
             // Binding-SID ILM via the endpoint's NHT resolution.
@@ -8198,7 +8018,11 @@ impl Bgp {
             // `mup_redispatch_segment` because `top` already borrows local_rib.
             NhtDep::Mup(rd, prefix) => {
                 let selected = top.local_rib.select_best_path_mup(rd, prefix);
-                if let Some(winner) = selected.first() {
+                // `nh` can be that of a path that is not the best any more.
+                if let Some(winner) = selected
+                    .first()
+                    .filter(|path| super::nht::nht_target(&path.attr) == Some(nh))
+                {
                     let transport = if state.reachable {
                         top.nexthop_cache
                             .as_deref()
@@ -8227,7 +8051,10 @@ impl Bgp {
             // endpoint rides `endpoint_transport`; segment transport stays empty.
             NhtDep::MupEndpoint(rd, prefix) => {
                 let selected = top.local_rib.select_best_path_mup(rd, prefix);
-                if let Some(winner) = selected.first() {
+                if let Some(winner) = selected
+                    .first()
+                    .filter(|path| path.mup_st1.is_some_and(|st1| st1.endpoint == nh))
+                {
                     // Same RD-origin dispatch as `mup_redispatch_endpoint`: a
                     // locally-originated ST1 with no export RT reaches its
                     // origin VRF only by RD, so the first endpoint resolution
@@ -9684,10 +9511,6 @@ impl Bgp {
                     }),
                     None => None,
                 };
-                // What a sibling VRF importing this route locally needs to
-                // put a transposed SID back together.
-                let leak_label = local_leak_label(&interned, label_obj);
-
                 let nexthop = bgp_packet::Vpnv4Nexthop {
                     rd,
                     nhop: match srv6 {
@@ -9740,36 +9563,14 @@ impl Bgp {
                     vxlan_vtep: None,
                 };
 
-                let (_, selected, local_id) = self.shard.update(Some(rd), prefix, rib);
+                let (replaced, selected, local_id) = self.shard.update(Some(rd), prefix, rib);
                 let selected_len = selected.len();
 
-                // Local intra-router leak. The remote-VPNv4 ingress
-                // path (`route_ipv4_update`) fans an accepted VPNv4
-                // winner out to every importing VRF; the direct
-                // `shard.update` above bypasses that hook, so a
-                // route exported by one local VRF would never reach a
-                // sibling VRF on the same box. Replicate the fan-out
-                // here, skipping the originating VRF so a `rt both`
-                // config doesn't re-import what it just exported.
-                if let Some(winner) = selected.first() {
-                    let dispatcher = super::vrf::VrfImportDispatcher {
-                        rib_known_vrfs: &self.rib_known_vrfs,
-                        vrf_registry: &self.vrf_registry,
-                    };
-                    super::vrf::dispatch_import_v4(
-                        &dispatcher,
-                        rd,
-                        super::vrf::ImportSource::Vpn,
-                        prefix,
-                        &winner.attr,
-                        leak_label,
-                        // Local VRF-to-VRF leak carries no SR-MPLS
-                        // transport; FIB install for local-leak is out
-                        // of scope (remote-PE import is the gated path).
-                        &[],
-                        Some(vrf.as_str()),
-                    );
-                }
+                // Local intra-router leak: the sibling VRFs follow, as they
+                // do a route that was received. Not the originating VRF, so
+                // that a `rt both` config doesn't re-import what it just
+                // exported.
+                self.vrfs_follow_v4(rd, prefix, &selected, &replaced, Some(&vrf));
 
                 // Fan out the new VPNv4 winner to PE peers via the
                 // `route_advertise_local_path` helper. The
@@ -9888,8 +9689,6 @@ impl Bgp {
                     }),
                     None => None,
                 };
-                let leak_label = local_leak_label(&interned, label_obj);
-
                 // The on-wire next-hop is rewritten per-peer in
                 // `route_update_ipv6` (next-hop-self), except SRv6
                 // service routes, which carry the PE's locator address;
@@ -9946,33 +9745,12 @@ impl Bgp {
                 };
 
                 let mut addpath_rib = rib.clone();
-                let (_, selected, local_id) = self.shard.update_v6vpn(rd, prefix, rib);
+                let (replaced, selected, local_id) = self.shard.update_v6vpn(rd, prefix, rib);
                 addpath_rib.local_id = local_id;
                 let winners = selected.len();
 
-                // Local intra-router leak — the v6 analog of the VPNv4
-                // Export handler. The direct `update_v6vpn` above
-                // bypasses the `route_ipv6_update` import hook, so fan
-                // the winner into every sibling VRF whose import_rts_v6
-                // match, skipping the originating VRF (so `rt both`
-                // doesn't re-import what it just exported).
-                if let Some(winner) = selected.first() {
-                    let dispatcher = super::vrf::VrfImportDispatcher {
-                        rib_known_vrfs: &self.rib_known_vrfs,
-                        vrf_registry: &self.vrf_registry,
-                    };
-                    super::vrf::dispatch_import_v6(
-                        &dispatcher,
-                        rd,
-                        super::vrf::ImportSource::Vpn,
-                        prefix,
-                        &winner.attr,
-                        leak_label,
-                        // Local VRF-to-VRF leak: no SR-MPLS transport.
-                        &[],
-                        Some(vrf.as_str()),
-                    );
-                }
+                // Local intra-router leak, as in the VPNv4 arm.
+                self.vrfs_follow_v6(rd, prefix, &selected, &replaced, Some(&vrf));
 
                 let mut top = super::peer::BgpTop {
                     router_id: &self.router_id,
@@ -11124,6 +10902,9 @@ mod v6_link_local_pin_tests;
 #[cfg(test)]
 #[path = "tests/soft_in_vpn.rs"]
 mod soft_in_vpn_tests;
+#[cfg(test)]
+#[path = "tests/vpn_import_next_hop.rs"]
+mod vpn_import_next_hop_tests;
 
 #[cfg(test)]
 #[path = "tests/vpn_link_local.rs"]

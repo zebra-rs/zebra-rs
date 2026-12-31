@@ -1,0 +1,529 @@
+//! What a VRF forwards an imported route by is the label and the next hop
+//! of the path that is the best one, when several PEs send the prefix with
+//! the same RD: a change of another path's next hop does not count, and
+//! the loss of one leaves the VRF the paths it still has.
+
+use super::v6_link_local_pin_tests::{RibRx, add_unnumbered_on, bgp};
+use super::vrf_rt_change_review_tests::{Rts, VrfRx, add_vrf};
+use super::*;
+use crate::bgp::nht::NhtDep;
+use crate::bgp::route::{BgpRib, BgpRibType};
+use crate::bgp::vrf::msg::{BgpVrfMsg, ImportSource};
+use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
+use crate::rib::nht::{NexthopResolution, ResolvedNexthop};
+use bgp_packet::{
+    Afi, As4Path, BgpAttr, BgpNexthop, CapMultiProtocol, EvpnIpPrefix, EvpnRoute, Ipv4Nlri,
+    Ipv6Nlri, Label, MpReachAttr, MupPrefix, MupSt1Fields, Origin, RouteDistinguisher, Safi,
+    UpdatePacket, Vpnv4Nexthop, Vpnv4Nlri, Vpnv4Reach, Vpnv6Nexthop, Vpnv6Nlri, Vpnv6Reach,
+};
+use ipnet::IpNet;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::str::FromStr;
+
+const V4: &str = "10.1.0.0/24";
+const V6: &str = "2001:db8:1::/64";
+/// The label a VRF of this PE exports with.
+const OWN: u32 = 100;
+
+/// What a VRF has of the RD 65000:1: the label and the neighbor it
+/// forwards to, if any, of each route it imported.
+type Held = BTreeMap<(ImportSource, String), (u32, Option<IpAddr>)>;
+
+struct Pe {
+    peer: usize,
+    next_hop: Ipv6Addr,
+    /// The neighbor its next hop resolves to.
+    via: IpAddr,
+    label: u32,
+    path: &'static str,
+}
+
+struct Lab {
+    bgp: Bgp,
+    _rib: RibRx,
+    /// Has the RD 65000:1 itself, as the PEs.
+    red: VrfRx,
+    /// Has another one.
+    blue: VrfRx,
+    red_has: Held,
+    blue_has: Held,
+    /// `a` is the better one.
+    a: Pe,
+    b: Pe,
+}
+
+impl Lab {
+    fn new() -> Self {
+        let (mut bgp, rib) = bgp();
+        let rts = Rts {
+            import_v4: &["65000:1"],
+            import_v6: &["65000:1"],
+            export_v4: &["65000:1"],
+            export_v6: &["65000:1"],
+            ..Default::default()
+        };
+        let red = add_vrf(&mut bgp, "red", "65000:1", rts);
+        let blue = add_vrf(&mut bgp, "blue", "65000:20", rts);
+        let [a, b] = [(0xau16, "65002"), (0xb, "65003 65004")].map(|(n, path)| {
+            let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n);
+            let peer = add_unnumbered_on(&mut bgp, link_local, n.into());
+            let evpn = CapMultiProtocol::new(&Afi::L2vpn, &Safi::Evpn);
+            let neighbor = bgp.peers.get_mut_by_idx(peer).unwrap();
+            let entry = neighbor.cap_map.entries.entry(evpn).or_default();
+            (entry.send, entry.recv) = (true, true);
+            Pe {
+                peer,
+                next_hop: Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, n),
+                via: link_local.into(),
+                label: u32::from(n) + 20,
+                path,
+            }
+        });
+        Lab {
+            bgp,
+            _rib: rib,
+            red,
+            blue,
+            red_has: Held::new(),
+            blue_has: Held::new(),
+            a,
+            b,
+        }
+    }
+
+    /// The PE announces both prefixes as VPN routes and as Type-5 routes,
+    /// with this route-target.
+    fn announce(&mut self, pe: fn(&Lab) -> &Pe, target: &str) {
+        let pe = pe(self);
+        let (peer, next_hop) = (pe.peer, pe.next_hop);
+        let label = Label::new(pe.label, 0, true);
+        let rd = rd();
+        let attr = attr(pe.path, target);
+        let v4 = Vpnv4Reach {
+            snpa: 0,
+            nhop: Vpnv4Nexthop {
+                rd: RouteDistinguisher::default(),
+                nhop: next_hop.into(),
+            },
+            updates: vec![Vpnv4Nlri {
+                label,
+                rd,
+                nlri: Ipv4Nlri {
+                    id: 0,
+                    prefix: V4.parse().unwrap(),
+                },
+            }],
+        };
+        let v6 = Vpnv6Reach {
+            snpa: 0,
+            nhop: Vpnv6Nexthop {
+                rd: RouteDistinguisher::default(),
+                nhop: next_hop,
+            },
+            updates: vec![Vpnv6Nlri {
+                label,
+                rd,
+                nlri: Ipv6Nlri {
+                    id: 0,
+                    prefix: V6.parse().unwrap(),
+                },
+            }],
+        };
+        let type5 = MpReachAttr::Evpn {
+            snpa: 0,
+            nhop: next_hop.into(),
+            updates: [V4, V6]
+                .map(|prefix| {
+                    EvpnRoute::Prefix(EvpnIpPrefix {
+                        id: 0,
+                        rd,
+                        esi: [0; 10],
+                        ether_tag: 0,
+                        prefix: prefix.parse().unwrap(),
+                        gw: match prefix {
+                            V4 => Ipv4Addr::UNSPECIFIED.into(),
+                            _ => Ipv6Addr::UNSPECIFIED.into(),
+                        },
+                        label: pe.label,
+                    })
+                })
+                .to_vec(),
+        };
+        // The next hops are in the attribute as the parser puts them there.
+        let vpnv4 = BgpNexthop::Vpnv4(v4.nhop.clone());
+        for (nexthop, reach) in [
+            (Some(vpnv4), MpReachAttr::Vpnv4(v4)),
+            (None, MpReachAttr::Vpnv6(v6)),
+            (Some(BgpNexthop::Evpn(next_hop.into())), type5),
+        ] {
+            let mut packet = UpdatePacket::new();
+            packet.bgp_attr = Some(BgpAttr {
+                nexthop,
+                ..attr.clone()
+            });
+            packet.mp_update = Some(reach);
+            self.bgp
+                .process_msg(Message::Event(peer, Event::UpdateMsg(packet)));
+        }
+    }
+
+    /// The next hop of the PE resolves to this neighbor, or to none.
+    fn resolve(&mut self, pe: fn(&Lab) -> &Pe, via: Option<IpAddr>) {
+        let nh = pe(self).next_hop.into();
+        let resolution = NexthopResolution {
+            reachable: via.is_some(),
+            nexthops: via
+                .into_iter()
+                .map(|addr| ResolvedNexthop {
+                    addr,
+                    ifindex: 9,
+                    labels: vec![],
+                    segs: vec![],
+                    seg_encap: None,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        self.bgp
+            .process_rib_msg(crate::rib::api::RibRx::NexthopUpdate {
+                vrf_id: 0,
+                nh,
+                resolution,
+            });
+    }
+
+    fn up(&mut self, pe: fn(&Lab) -> &Pe) {
+        let via = pe(self).via;
+        self.resolve(pe, Some(via));
+    }
+
+    fn down(&mut self, pe: fn(&Lab) -> &Pe) {
+        self.resolve(pe, None);
+    }
+
+    /// The VRF exports both prefixes, or withdraws them.
+    fn export(&mut self, vrf: &str, attr: Option<BgpAttr>) {
+        let (vrf, to) = (|| vrf.to_string(), ExportTo::Vpn);
+        let (v4, v6) = (V4.parse().unwrap(), V6.parse().unwrap());
+        let msgs = match attr {
+            Some(attr) => [
+                BgpGlobalMsg::Export {
+                    vrf: vrf(),
+                    prefix: v4,
+                    attr: attr.clone(),
+                    label: OWN,
+                    to,
+                },
+                BgpGlobalMsg::ExportV6 {
+                    vrf: vrf(),
+                    prefix: v6,
+                    attr,
+                    label: OWN,
+                    to,
+                },
+            ],
+            None => [
+                BgpGlobalMsg::WithdrawExport {
+                    vrf: vrf(),
+                    prefix: v4,
+                    to,
+                },
+                BgpGlobalMsg::WithdrawExportV6 {
+                    vrf: vrf(),
+                    prefix: v6,
+                    to,
+                },
+            ],
+        };
+        for msg in msgs {
+            self.bgp.process_vrf_global_msg(msg);
+        }
+    }
+
+    /// What red and blue have, after what they were told since.
+    fn held(&mut self) -> [Held; 2] {
+        follow(&mut self.red, &mut self.red_has);
+        follow(&mut self.blue, &mut self.blue_has);
+        [self.red_has.clone(), self.blue_has.clone()]
+    }
+
+    #[track_caller]
+    fn blue_forwards_to(&mut self, pe: Option<fn(&Lab) -> &Pe>) {
+        let expected = pe.map(|pe| pe(self)).map(|pe| (pe.label, Some(pe.via)));
+        let [_, blue] = self.held();
+        assert_eq!(blue, all(expected));
+    }
+}
+
+fn a(lab: &Lab) -> &Pe {
+    &lab.a
+}
+
+fn b(lab: &Lab) -> &Pe {
+    &lab.b
+}
+
+fn rd() -> RouteDistinguisher {
+    "65000:1".parse().unwrap()
+}
+
+fn attr(path: &str, target: &str) -> BgpAttr {
+    tag_attr_with_export_rts(
+        BgpAttr {
+            origin: Some(Origin::Igp),
+            aspath: Some(As4Path::from_str(path).unwrap()),
+            ..Default::default()
+        },
+        &[target.parse().unwrap()].into(),
+    )
+}
+
+/// As the VRF does it: one route for a prefix, by the kind it came by.
+fn follow(rx: &mut VrfRx, held: &mut Held) {
+    while let Ok(msg) = rx.try_recv() {
+        let mut import = |source, prefix: IpNet, label, transport: Vec<ResolvedNexthop>| {
+            let via = transport.first().map(|nexthop| nexthop.addr);
+            held.insert((source, prefix.to_string()), (label, via));
+        };
+        match msg {
+            BgpVrfMsg::ImportV4 {
+                source,
+                prefix,
+                label,
+                transport,
+                ..
+            } => import(source, prefix.into(), label, transport),
+            BgpVrfMsg::ImportV6 {
+                source,
+                prefix,
+                label,
+                transport,
+                ..
+            } => import(source, prefix.into(), label, transport),
+            BgpVrfMsg::WithdrawImport { source, prefix, .. } => {
+                held.remove(&(source, prefix.to_string()));
+            }
+            BgpVrfMsg::WithdrawImportV6 { source, prefix, .. } => {
+                held.remove(&(source, prefix.to_string()));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn of(source: ImportSource, entry: Option<(u32, Option<IpAddr>)>) -> Held {
+    let entry = entry.into_iter();
+    entry
+        .flat_map(|entry| [V4, V6].map(|prefix| ((source, prefix.to_string()), entry)))
+        .collect()
+}
+
+/// The same for the VPN routes and the Type-5 routes.
+fn all(entry: Option<(u32, Option<IpAddr>)>) -> Held {
+    let mut held = of(ImportSource::Vpn, entry);
+    held.extend(of(ImportSource::Evpn, entry));
+    held
+}
+
+/// Two PEs. Whatever happens to the next hop of either, the VRF forwards
+/// to the best path that has one, with the label and the neighbor of it.
+#[tokio::test]
+async fn a_vrf_forwards_to_the_next_hop_of_the_best_path() {
+    for a_first in [true, false] {
+        let mut lab = Lab::new();
+        lab.announce(a, "65000:1");
+        lab.announce(b, "65000:1");
+        if a_first {
+            lab.up(a);
+            lab.blue_forwards_to(Some(a));
+            lab.up(b);
+        } else {
+            lab.up(b);
+            lab.blue_forwards_to(Some(b));
+            lab.up(a);
+        }
+        lab.blue_forwards_to(Some(a));
+
+        // The backup's way moves, is lost, and is back.
+        lab.resolve(b, Some("fe80::bb".parse().unwrap()));
+        lab.blue_forwards_to(Some(a));
+        lab.down(b);
+        lab.blue_forwards_to(Some(a));
+        lab.up(b);
+        lab.blue_forwards_to(Some(a));
+
+        // The best one's way moves, and is lost: the backup takes over.
+        lab.a.via = "fe80::aa".parse().unwrap();
+        lab.up(a);
+        lab.blue_forwards_to(Some(a));
+        lab.down(a);
+        lab.blue_forwards_to(Some(b));
+        lab.down(b);
+        lab.blue_forwards_to(None);
+        lab.up(a);
+        lab.blue_forwards_to(Some(a));
+    }
+}
+
+/// The two paths have different route-targets: the VRF that only the lost
+/// one is for loses the route, and has it again with the path.
+#[tokio::test]
+async fn a_vrf_loses_the_route_with_the_path_it_matches() {
+    let mut lab = Lab::new();
+    lab.announce(a, "65000:1");
+    lab.announce(b, "65000:2");
+    lab.up(a);
+    lab.up(b);
+    lab.blue_forwards_to(Some(a));
+    lab.down(a);
+    lab.blue_forwards_to(None);
+    lab.up(a);
+    lab.blue_forwards_to(Some(a));
+}
+
+/// A VPN route and a Type-5 route that come with another route-target
+/// leave the VRF.
+#[tokio::test]
+async fn a_route_that_changes_its_route_target_leaves_the_vrf() {
+    let mut lab = Lab::new();
+    lab.announce(a, "65000:1");
+    lab.up(a);
+    lab.blue_forwards_to(Some(a));
+    lab.announce(a, "65000:2");
+    lab.blue_forwards_to(None);
+}
+
+/// A VRF of this PE has the prefix too, under the same RD. While its own
+/// route is the best one it has the path of the other PE to fall back to,
+/// never its own; another VRF has the exported route.
+#[tokio::test]
+async fn a_vrf_keeps_the_path_of_the_other_pe_beside_its_own() {
+    for own_first in [true, false] {
+        let mut lab = Lab::new();
+        let own = attr("", "65000:1");
+        if own_first {
+            lab.export("red", Some(own.clone()));
+        }
+        lab.announce(b, "65000:1");
+        lab.up(b);
+        if !own_first {
+            lab.export("red", Some(own.clone()));
+        }
+        // Received again, with nothing new about its next hop.
+        lab.announce(b, "65000:1");
+        let to_b = (lab.b.label, Some(lab.b.via));
+        let vpn = |held: Held| -> Held {
+            let vpn = held.into_iter();
+            vpn.filter(|((source, _), _)| *source == ImportSource::Vpn)
+                .collect()
+        };
+        let [red, blue] = lab.held().map(vpn);
+        assert_eq!(red, of(ImportSource::Vpn, Some(to_b)), "{own_first}");
+        // A route leaked in the PE has no next hop to push a label for.
+        assert_eq!(blue, of(ImportSource::Vpn, Some((0, None))));
+
+        lab.down(b);
+        let [red, blue] = lab.held().map(vpn);
+        assert_eq!(red, Held::new());
+        assert_eq!(blue, of(ImportSource::Vpn, Some((0, None))));
+
+        lab.up(b);
+        let [red, blue] = lab.held().map(vpn);
+        assert_eq!(red, of(ImportSource::Vpn, Some(to_b)));
+        assert_eq!(blue, of(ImportSource::Vpn, Some((0, None))));
+
+        // Its own route goes: both VRFs forward to the other PE.
+        lab.export("red", None);
+        let held = lab.held().map(vpn);
+        assert_eq!(held, [(); 2].map(|_| of(ImportSource::Vpn, Some(to_b))));
+    }
+}
+
+/// A VRF exports a route again with another route-target, which its policy
+/// or its CE gave it: a sibling VRF that imported it by the old one loses
+/// it.
+#[tokio::test]
+async fn an_exported_route_that_changes_its_route_target_leaves_the_sibling() {
+    let mut lab = Lab::new();
+    add_vrf(&mut lab.bgp, "green", "65000:30", Rts::default());
+    let leaked = of(ImportSource::Vpn, Some((0, None)));
+    lab.export("green", Some(attr("", "65000:1")));
+    let [_, blue] = lab.held();
+    assert_eq!(blue, leaked);
+    lab.export("green", Some(attr("", "65000:2")));
+    let [_, blue] = lab.held();
+    assert_eq!(blue, Held::new());
+    lab.export("green", Some(attr("", "65000:1")));
+    let [_, blue] = lab.held();
+    assert_eq!(blue, leaked);
+}
+
+/// Two PEs send the same MUP segment route, or session route, and both
+/// next hops are tracked. What the next hop of the one that is not the
+/// best resolves to is not what the VRF forwards the best one by.
+#[tokio::test]
+async fn a_mup_route_goes_with_the_next_hop_of_the_best_path() {
+    let segment = MupPrefix::Dsd {
+        address: "10.9.0.1".parse().unwrap(),
+    };
+    let session = MupPrefix::T1st {
+        prefix: "10.8.0.1/32".parse().unwrap(),
+    };
+    let mut lab = Lab::new();
+    let red = lab.bgp.rib_known_vrfs.get_mut("red").unwrap();
+    red.mup_import_rts.insert(rd());
+    let deps: [fn(RouteDistinguisher, MupPrefix) -> NhtDep; 2] = [NhtDep::Mup, NhtDep::MupEndpoint];
+    for (prefix, dep) in [segment, session].into_iter().zip(deps) {
+        for pe in [&lab.a, &lab.b] {
+            let attr = BgpAttr {
+                nexthop: Some(BgpNexthop::Ipv6(pe.next_hop)),
+                ..attr(pe.path, "65000:1")
+            };
+            let mut rib = BgpRib::new(
+                pe.peer,
+                Ipv4Addr::new(10, 0, 0, 2),
+                BgpRibType::EBGP,
+                0,
+                0,
+                &attr,
+                None,
+                None,
+                false,
+            );
+            rib.mup_st1 = Some(MupSt1Fields {
+                teid: 1,
+                qfi: 0,
+                endpoint: pe.next_hop.into(),
+                source: None,
+            });
+            lab.bgp.local_rib.update_mup(rd(), prefix.clone(), rib);
+            let dep = dep(rd(), prefix.clone());
+            lab.bgp.nexthop_cache.track(0, pe.next_hop.into(), dep);
+        }
+    }
+    let via = |lab: &mut Lab| {
+        let mut via = Vec::new();
+        while let Ok(msg) = lab.red.try_recv() {
+            if let BgpVrfMsg::MupUpdate {
+                transport,
+                endpoint_transport,
+                ..
+            } = msg
+            {
+                let both = transport.iter().chain(&endpoint_transport);
+                via.push(both.map(|nexthop| nexthop.addr).collect::<Vec<_>>());
+            }
+        }
+        via
+    };
+    let to_a = vec![vec![lab.a.via]; 2];
+    lab.up(a);
+    assert_eq!(via(&mut lab), to_a);
+    lab.up(b);
+    lab.resolve(b, Some("fe80::bb".parse().unwrap()));
+    lab.down(b);
+    assert_eq!(via(&mut lab), [] as [Vec<IpAddr>; 0]);
+    lab.down(a);
+    assert_eq!(via(&mut lab), [vec![], vec![]] as [Vec<IpAddr>; 2]);
+}

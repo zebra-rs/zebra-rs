@@ -1,0 +1,103 @@
+# pe1 (AS 65000): imports into the VRF red by VPNv4 and VPNv6, and into the
+# VRF green by EVPN Type-5. It reaches the loopbacks of pe2 and pe3, which
+# are the next hops, by a static route each. pe3 is on two links.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+- name: green
+  evpn:
+    route-target:
+      import:
+      - 65000:2
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.1/32
+  ipv6:
+    address: 2001:db8:ff::1/128
+- if-name: pe2
+  ipv4:
+    address: 10.0.12.1/24
+  ipv6:
+    address: 2001:db8:12::1/64
+- if-name: pe3
+  ipv4:
+    address: 10.0.13.1/24
+  ipv6:
+    address: 2001:db8:13::1/64
+- if-name: pe3b
+  ipv4:
+    address: 10.0.23.1/24
+  ipv6:
+    address: 2001:db8:23::1/64
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.255.0.2/32
+        nexthop:
+        - address: 10.0.12.2
+      - prefix: 10.255.0.3/32
+        nexthop:
+        - address: 10.0.13.3
+    ipv6:
+      route:
+      - prefix: 2001:db8:ff::2/128
+        nexthop:
+        - address: 2001:db8:12::2
+      - prefix: 2001:db8:ff::3/128
+        nexthop:
+        - address: 2001:db8:13::3
+  bgp:
+    global:
+      as: 65000
+      router-id: 10.255.0.1
+    neighbor:
+    - remote-address: 10.255.0.2
+      remote-as: 65000
+      update-source: 10.255.0.1
+      enabled: true
+      timers: {connect-retry-time: 3}
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 2001:db8:ff::2
+      remote-as: 65000
+      update-source: 2001:db8:ff::1
+      enabled: true
+      timers: {connect-retry-time: 3}
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+      - name: evpn
+        enabled: true
+    - remote-address: 10.255.0.3
+      remote-as: 65000
+      update-source: 10.255.0.1
+      enabled: true
+      timers: {connect-retry-time: 3}
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 2001:db8:ff::3
+      remote-as: 65000
+      update-source: 2001:db8:ff::1
+      enabled: true
+      timers: {connect-retry-time: 3}
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+      - name: evpn
+        enabled: true
+    vrf:
+    - name: red
+      rd: 65000:11
+    - name: green
+      rd: 65000:12

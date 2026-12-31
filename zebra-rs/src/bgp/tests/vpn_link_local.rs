@@ -246,7 +246,9 @@ async fn a_pinned_winner_outlives_the_next_hop_of_another_candidate() {
             .collect(),
         ..Default::default()
     };
-    for via in [&["fe80::a"][..], &["fe80::b"], &[]] {
+    // The VRF is told again when a path becomes usable or stops being it.
+    // The other next-hop just moving is nothing to it.
+    for (via, told) in [(&["fe80::a"][..], 2), (&["fe80::b"], 0), (&[], 2)] {
         bgp.process_rib_msg(crate::rib::api::RibRx::NexthopUpdate {
             vrf_id: 0,
             nh: remote.into(),
@@ -267,7 +269,7 @@ async fn a_pinned_winner_outlives_the_next_hop_of_another_candidate() {
             assert_eq!(transport[0].addr, IpAddr::V6(LL), "via {via:?}");
             assert_eq!(transport[0].ifindex, IFINDEX);
         }
-        assert_eq!(imports, 2, "via {via:?}");
+        assert_eq!(imports, told, "via {via:?}");
     }
 }
 
