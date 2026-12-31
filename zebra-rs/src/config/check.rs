@@ -350,6 +350,42 @@ pub fn maximum_prefix(leaves: &[(String, Vec<String>)]) -> Vec<String> {
     errors
 }
 
+/// Whether a config line can carry a leaf [`vrf_srv6_function`] reads.
+pub fn vrf_srv6_function_line(line: &str) -> bool {
+    line.starts_with("router bgp vrf ") && line.contains(" segment-routing srv6 function ")
+}
+
+/// `router bgp vrf <name> segment-routing srv6 function <n>`: the End.DT46
+/// SIDs of the VRFs are under one locator, so two VRFs with one function
+/// would have one SID, and it decapsulates into one table. `leaves` are a
+/// whole config's [`vrf_srv6_function_line`]s as (callback path,
+/// arguments); the result is one error per function that several VRFs have.
+pub fn vrf_srv6_function(leaves: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut functions: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+    for (path, args) in leaves {
+        if path != "/router/bgp/vrf/segment-routing/srv6/function" {
+            continue;
+        }
+        let [vrf, function] = args.as_slice() else {
+            continue;
+        };
+        if let Ok(function) = function.parse() {
+            functions.entry(function).or_default().push(vrf);
+        }
+    }
+    functions
+        .into_iter()
+        .filter(|(_, vrfs)| vrfs.len() > 1)
+        .map(|(function, vrfs)| {
+            format!(
+                "router bgp: segment-routing srv6 function {function} is set for the VRFs {}; \
+                 each VRF needs its own",
+                vrfs.join(", ")
+            )
+        })
+        .collect()
+}
+
 /// A leaf value check: `Err` holds the reason, shown after the line.
 pub type ValueCheck = fn(&str) -> Result<(), String>;
 
@@ -742,6 +778,43 @@ pub fn rpki_cache(leaves: &[(String, Vec<String>)]) -> Vec<String> {
         }
     }
     errors
+}
+
+#[cfg(test)]
+mod vrf_srv6_function_tests {
+    use super::{vrf_srv6_function, vrf_srv6_function_line};
+
+    #[test]
+    fn a_function_is_one_vrfs() {
+        let leaf = |vrf: &str, function: &str| {
+            (
+                "/router/bgp/vrf/segment-routing/srv6/function".to_string(),
+                vec![vrf.to_string(), function.to_string()],
+            )
+        };
+        let own = [leaf("blue", "4011"), leaf("red", "4012")];
+        assert!(vrf_srv6_function(&own).is_empty());
+
+        // As numbers: 04011 is 4011.
+        let shared = [
+            leaf("blue", "4011"),
+            leaf("green", "1"),
+            leaf("red", "04011"),
+        ];
+        assert_eq!(
+            vrf_srv6_function(&shared),
+            [
+                "router bgp: segment-routing srv6 function 4011 is set for the VRFs blue, red; \
+                 each VRF needs its own"
+            ]
+        );
+        assert!(vrf_srv6_function_line(
+            "router bgp vrf red segment-routing srv6 function 4011"
+        ));
+        assert!(!vrf_srv6_function_line(
+            "router bgp segment-routing srv6 locator LOC1"
+        ));
+    }
 }
 
 #[cfg(test)]

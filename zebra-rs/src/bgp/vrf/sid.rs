@@ -6,13 +6,22 @@
 //! End.DT46 function can then never collide with an IS-IS End.X
 //! adjacency function (those start at `0xE000`). Function 0 is the
 //! locator's node-SID address, so we start at `0x0040` and leave
-//! `0x0001..0x003F` for static / operator-reserved service SIDs.
+//! `0x0001..0x003F` for operators.
+//!
+//! An operator can fix a VRF's function (`router bgp vrf <name>
+//! segment-routing srv6 function <n>`), to anything from
+//! [`BGP_SID_FIXED_FIRST`] up to the end of the band. The configured ones
+//! are reserved: the pool gives them to nobody who does not ask by number.
 
 use std::collections::BTreeSet;
 use std::net::Ipv6Addr;
 
 pub const BGP_SID_FIRST: u16 = 0x0040;
 pub const BGP_SID_LAST: u16 = 0xDFFF;
+
+/// The lowest function a VRF can be configured with: 0 is the node SID.
+/// The highest is [`BGP_SID_LAST`], as in the YANG range of the leaf.
+pub const BGP_SID_FIXED_FIRST: u16 = 1;
 
 // Compile-time invariant: the BGP service-SID band must stay below the
 // IS-IS ELIB range (and above function 0, the node SID) so a shared
@@ -30,31 +39,38 @@ const _: () = assert!(BGP_SID_FIRST > 0 && BGP_SID_LAST < crate::isis::srv6::ELI
 #[derive(Debug, Default)]
 pub struct BgpSidPool {
     used: BTreeSet<u16>,
+    /// The functions the configuration gives to VRFs. Kept over a reset.
+    reserved: BTreeSet<u16>,
 }
 
 impl BgpSidPool {
     pub fn new() -> Self {
-        Self {
-            used: BTreeSet::new(),
-        }
+        Self::default()
     }
 
-    /// Take the lowest free function. `None` when the band is exhausted
-    /// (`0xDFFF - 0x0040` entries — far past any realistic VRF count,
-    /// but bounded so allocation never spins forever).
+    /// Take the lowest free function that is not reserved. `None` when the
+    /// band is exhausted (`0xDFFF - 0x0040` entries — far past any
+    /// realistic VRF count).
     pub fn allocate(&mut self) -> Option<u16> {
-        let mut candidate = BGP_SID_FIRST;
-        for &used in self.used.iter() {
-            if used != candidate {
-                break;
-            }
-            if candidate == BGP_SID_LAST {
-                return None;
-            }
-            candidate += 1;
-        }
-        self.used.insert(candidate);
-        Some(candidate)
+        let function = (BGP_SID_FIRST..=BGP_SID_LAST)
+            .find(|f| !self.used.contains(f) && !self.reserved.contains(f))?;
+        self.used.insert(function);
+        Some(function)
+    }
+
+    /// Take `function` itself. `false` when it is in use.
+    pub fn claim(&mut self, function: u16) -> bool {
+        self.used.insert(function)
+    }
+
+    /// The functions the configuration gives to VRFs. One that is in use
+    /// stays so: its holder has to be moved off it.
+    pub fn set_reserved(&mut self, reserved: BTreeSet<u16>) {
+        self.reserved = reserved;
+    }
+
+    pub fn is_reserved(&self, function: u16) -> bool {
+        self.reserved.contains(&function)
     }
 
     pub fn release(&mut self, function: u16) {
@@ -68,7 +84,6 @@ impl BgpSidPool {
         self.used.clear();
     }
 
-    #[cfg(test)]
     pub fn is_used(&self, function: u16) -> bool {
         self.used.contains(&function)
     }
@@ -86,6 +101,36 @@ pub struct Srv6VrfSid {
     pub addr: Ipv6Addr,
     pub function: u16,
     pub locator: String,
+    /// The function is the one the VRF is configured with.
+    pub fixed: bool,
+}
+
+impl Srv6VrfSid {
+    /// The SID as the RIB installs it: a seg6local `End.DT46 vrftable`
+    /// that looks the inner packet up in the VRF's table. The 16-byte SID
+    /// is the full address (no transposition); `ifindex: 0` lets the RIB
+    /// resolve a loopback oif, the same as IS-IS End / uN.
+    pub fn rib_sid(&self, table_id: u32) -> crate::rib::Sid {
+        use crate::rib::{SidAllocationType, SidBehavior, SidContext, SidOwner};
+        crate::rib::Sid {
+            addr: self.addr,
+            behavior: SidBehavior::EndDT46,
+            context: SidContext::None,
+            owner: SidOwner::new("bgp", 0),
+            locator: self.locator.clone(),
+            allocation_type: if self.fixed {
+                SidAllocationType::Explicit
+            } else {
+                SidAllocationType::Dynamic
+            },
+            ifindex: 0,
+            nh6: None,
+            structure: None,
+            table_id,
+            segs: Vec::new(),
+            flavors: 0,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -118,5 +163,22 @@ mod tests {
         let _ = pool.allocate();
         pool.reset();
         assert_eq!(pool.allocate(), Some(BGP_SID_FIRST));
+    }
+
+    /// A reserved function is taken by number alone, below the band of the
+    /// others too, and stays reserved over a reset.
+    #[test]
+    fn a_reserved_function_is_taken_by_number_alone() {
+        let mut pool = BgpSidPool::new();
+        pool.set_reserved([BGP_SID_FIXED_FIRST, BGP_SID_FIRST + 1].into());
+        assert!(pool.claim(BGP_SID_FIXED_FIRST));
+        assert!(!pool.claim(BGP_SID_FIXED_FIRST), "it is in use");
+        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST));
+        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST + 2));
+        assert!(pool.claim(BGP_SID_FIRST + 1));
+
+        pool.reset();
+        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST));
+        assert_eq!(pool.allocate(), Some(BGP_SID_FIRST + 2));
     }
 }

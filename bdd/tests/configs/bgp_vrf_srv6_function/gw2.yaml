@@ -1,0 +1,83 @@
+# gw2 (AS 65000): one of two PEs with the locator fcbb:bbbb:1::/48.
+# It has no VRF blue: a function allocated for red would not be gw1's.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+interface:
+- if-name: pe
+  ipv6:
+    address: 2001:db8:23::1/64
+- if-name: ce
+  vrf: red
+  ipv4:
+    address: 10.1.2.1/24
+  ipv6:
+    address: 2001:db8:1:2::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:3::/48
+        nexthop:
+        - address: 2001:db8:23::3
+    vrf:
+    - name: red
+      ipv4:
+        route:
+        - prefix: 10.1.0.0/24
+          nexthop:
+          - address: 10.1.2.2
+      ipv6:
+        route:
+        - prefix: 2001:db8:1::/64
+          nexthop:
+          - address: 2001:db8:1:2::2
+  bgp:
+    global:
+      as: 65000
+      router-id: 10.0.0.2
+    timer:
+      adv-interval:
+        ebgp: 0
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 2001:db8:23::3
+      remote-as: 65020
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: red
+      rd: 65000:12
+      encapsulation: srv6
+      segment-routing:
+        srv6:
+          function: 4011
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.0.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:1::/64

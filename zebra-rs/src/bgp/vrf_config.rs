@@ -380,6 +380,11 @@ pub struct BgpVrfConfig {
     pub router_id: Option<Ipv4Addr>,
     pub label_mode: BgpVrfLabelMode,
     pub encapsulation: BgpVrfEncapsulation,
+    /// The function of the VRF's End.DT46 SID under the locator. Mirrors
+    /// `segment-routing srv6 function` in zebra-bgp-vrf.yang. `None` has
+    /// one allocated. Applied to the running VRF (`Bgp::vrf_sids_release`,
+    /// `Bgp::vrf_sids_assign`): a change does not start the task again.
+    pub srv6_function: Option<u16>,
     pub neighbors: BTreeMap<IpAddr, BgpVrfNeighborConfig>,
     pub ipv4_unicast: Option<BgpVrfAfConfig<Ipv4Net>>,
     pub ipv6_unicast: Option<BgpVrfAfConfig<Ipv6Net>>,
@@ -586,6 +591,27 @@ pub fn config_vrf_encapsulation(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> 
             cfg.encapsulation = BgpVrfEncapsulation::parse(&raw)?;
         }
         ConfigOp::Delete => cfg.encapsulation = BgpVrfEncapsulation::default(),
+        _ => {}
+    }
+    Some(())
+}
+
+/// `set router bgp vrf <NAME> segment-routing srv6 function <N>` — the
+/// function of the VRF's End.DT46 SID (see
+/// [`BgpVrfConfig::srv6_function`]). Applied at `CommitEnd`.
+pub fn config_vrf_srv6_function(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
+    use super::vrf::{BGP_SID_FIXED_FIRST, BGP_SID_LAST};
+    let name = args.string()?;
+    let cfg = vrf_entry(bgp, name, op)?;
+    match op {
+        ConfigOp::Set => {
+            let function = args.u16()?;
+            if !(BGP_SID_FIXED_FIRST..=BGP_SID_LAST).contains(&function) {
+                return None;
+            }
+            cfg.srv6_function = Some(function);
+        }
+        ConfigOp::Delete => cfg.srv6_function = None,
         _ => {}
     }
     Some(())

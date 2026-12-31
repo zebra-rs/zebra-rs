@@ -357,3 +357,4 @@
 /router/bgp/vrf/neighbor/update-source
 /router/bgp/vrf/rd
 /router/bgp/vrf/router-id
+/router/bgp/vrf/segment-routing/srv6/function

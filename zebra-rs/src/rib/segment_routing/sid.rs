@@ -232,17 +232,19 @@ impl fmt::Display for SidContext {
     }
 }
 
-/// How the SID's function bits were chosen. Only `Dynamic` is used
-/// today (allocator picks the next free function).
+/// How the SID's function bits were chosen: by an allocator, or by the
+/// configuration (a BGP VRF's `segment-routing srv6 function`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidAllocationType {
     Dynamic,
+    Explicit,
 }
 
 impl fmt::Display for SidAllocationType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Dynamic => write!(f, "dynamic"),
+            Self::Explicit => write!(f, "explicit"),
         }
     }
 }
@@ -494,5 +496,6 @@ mod tests {
         // Lower-case matches the FRR-style table in the design doc and
         // keeps the column narrow.
         assert_eq!(SidAllocationType::Dynamic.to_string(), "dynamic");
+        assert_eq!(SidAllocationType::Explicit.to_string(), "explicit");
     }
 }

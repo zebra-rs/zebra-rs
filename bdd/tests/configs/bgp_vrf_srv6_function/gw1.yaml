@@ -1,0 +1,99 @@
+# gw1 (AS 65000): one of two PEs with the locator fcbb:bbbb:1::/48.
+# Its VRF blue takes the first function there is to allocate, 0x40.
+vrf:
+- name: blue
+  ipv4:
+    route-target:
+      import:
+      - 65000:2
+      export:
+      - 65000:2
+  ipv6:
+    route-target:
+      import:
+      - 65000:2
+      export:
+      - 65000:2
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+interface:
+- if-name: pe
+  ipv6:
+    address: 2001:db8:13::1/64
+- if-name: ce
+  vrf: red
+  ipv4:
+    address: 10.1.1.1/24
+  ipv6:
+    address: 2001:db8:1:1::1/64
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:1::/48
+    behavior: usid
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:3::/48
+        nexthop:
+        - address: 2001:db8:13::3
+    vrf:
+    - name: red
+      ipv4:
+        route:
+        - prefix: 10.1.0.0/24
+          nexthop:
+          - address: 10.1.1.2
+      ipv6:
+        route:
+        - prefix: 2001:db8:1::/64
+          nexthop:
+          - address: 2001:db8:1:1::2
+  bgp:
+    global:
+      as: 65000
+      router-id: 10.0.0.1
+    timer:
+      adv-interval:
+        ebgp: 0
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 2001:db8:13::3
+      remote-as: 65020
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: blue
+      rd: 65000:20
+      encapsulation: srv6
+    - name: red
+      rd: 65000:11
+      encapsulation: srv6
+      segment-routing:
+        srv6:
+          function: 4011
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.0.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:1::/64

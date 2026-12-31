@@ -458,25 +458,9 @@ pub fn spawn_bgp_vrf(
     // the MPLS ILM this is gated on kernel info (the decap needs the
     // VRF table id); a spawn without the VRF is given no SID, and
     // `maybe_respawn_vrf_with_kernel_ctx` allocates one once the
-    // kernel VRF appears. The 16-byte SID is the
-    // full address (no transposition); `ifindex: 0` lets the RIB
-    // resolve a loopback oif, the same as IS-IS End / uN.
+    // kernel VRF appears.
     if let (Some(s), Some(table_id)) = (srv6.as_ref(), kernel_table_id) {
-        let sid = crate::rib::Sid {
-            addr: s.addr,
-            behavior: crate::rib::SidBehavior::EndDT46,
-            context: crate::rib::SidContext::None,
-            owner: crate::rib::SidOwner::new("bgp", 0),
-            locator: s.locator.clone(),
-            allocation_type: crate::rib::SidAllocationType::Dynamic,
-            ifindex: 0,
-            nh6: None,
-            structure: None,
-            table_id,
-            segs: Vec::new(),
-            flavors: 0,
-        };
-        rib_subscriber.send_sid_add(sid);
+        rib_subscriber.send_sid_add(s.rib_sid(table_id));
     }
     // Keep the SID `(addr, function)` on the handle whether or not it
     // was installed this spawn — the function must be freed at despawn
