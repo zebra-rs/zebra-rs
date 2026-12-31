@@ -142,6 +142,11 @@ pub enum Message {
         name: String,
         until: std::time::Instant,
     },
+    /// A session without End-of-RIB may count by now as one that has
+    /// delivered its routes (`network … wait-for`).
+    NetworksWake {
+        due: std::time::Instant,
+    },
     /// A timed EVPN duplicate-address freeze elapsed (`dup-addr-detection
     /// freeze <secs>`): release the address and re-run its routes. Sent by
     /// the timer [`super::evpn_dad::EvpnDad::arm`] keeps; `until` is the
@@ -1634,6 +1639,8 @@ pub struct Bgp {
     /// resolves after the `network` was configured. Redistributed
     /// prefixes are tracked separately in `redist_v6`.
     pub networks_v6: std::collections::BTreeSet<ipnet::Ipv6Net>,
+    /// The `network` statements, and which of them are originated.
+    pub networks: super::network_wait::Networks,
     /// Inbound `:179` dispatch index — peer source IP to VRF name.
     /// Populated by [`super::vrf::BgpGlobalMsg::RegisterPeer`]
     /// each per-VRF task emits at spawn / materialise time, and
@@ -1979,6 +1986,7 @@ impl Bgp {
             evpn_evis: BTreeMap::new(),
             srv6_ipv6_export: None,
             networks_v6: std::collections::BTreeSet::new(),
+            networks: Default::default(),
             peer_index: BTreeMap::new(),
             vrf_global_tx: vrf_global_tx_init,
             vrf_global_rx: vrf_global_rx_init,
@@ -3390,6 +3398,7 @@ impl Bgp {
                 // can detect the "session just ended" transition for
                 // dynamic-peer GC below.
                 let prev_state = self.peers.get_by_idx(ident).map(|p| p.state);
+                let prev_eor = self.peers.get_by_idx(ident).map(|p| p.eor_received.len());
                 // BMP: should this event end the session, a Peer Down
                 // carries the NOTIFICATION it brought.
                 let bmp_notification = match &event {
@@ -3535,6 +3544,17 @@ impl Bgp {
 
                 self.gc_dynamic_peer_if_session_ended(ident, prev_state);
                 super::max_prefix::reap_released(self, ident);
+
+                // A session came up, ended or brought an End-of-RIB: a
+                // network may be waiting for it.
+                let peer = self.peers.get_by_idx(ident);
+                if (peer.map(|p| p.state) != prev_state
+                    || peer.map(|p| p.eor_received.len()) != prev_eor)
+                    && self.networks.any_waits()
+                    && !self.commit_open
+                {
+                    self.networks_reconcile();
+                }
             }
             Message::Accept(socket, sockaddr) => {
                 // If the source IP is claimed by a per-VRF task,
@@ -3720,6 +3740,7 @@ impl Bgp {
             Message::EsHoldExpired { name, until } => {
                 self.es_hold_expired(&name, until);
             }
+            Message::NetworksWake { due } => self.networks_wake(due),
             Message::EvpnDadRecover { key, until } => {
                 self.evpn_dad_recover(key, until);
             }
@@ -4449,6 +4470,7 @@ impl Bgp {
                 // own callback; this is for a path that did not.
                 super::config::update_source_resolve_all(self);
                 self.redist_commit_end();
+                self.networks_reconcile();
             }
             ConfigOp::Completion => {
                 // `comps_dynamic` carries the dynamic handler name
@@ -10883,6 +10905,10 @@ mod addpath_local_routes_tests;
 #[cfg(test)]
 #[path = "tests/addpath_nht_review.rs"]
 mod addpath_nht_review_tests;
+
+#[cfg(test)]
+#[path = "tests/network_wait.rs"]
+mod network_wait_tests;
 
 #[cfg(test)]
 #[path = "tests/nht_self_resolve.rs"]

@@ -2871,6 +2871,7 @@ impl BgpVrf {
                 // Per-VRF tasks keep their default-port listeners.
             }
             Message::EsHoldExpired { .. }
+            | Message::NetworksWake { .. }
             | Message::EsCarveDue { .. }
             | Message::EvpnDadRecover { .. } => {
                 // Ethernet Segments, their startup holds and their RFC 9722

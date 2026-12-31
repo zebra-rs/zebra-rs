@@ -10405,6 +10405,8 @@ impl Bgp {
             .set(show_bgp_mup_summary)
             .path("/show/bgp/snmp")
             .set(super::snmp::show)
+            .path("/show/bgp/network")
+            .set(super::network_wait::show_bgp_network)
             .path("/show/bgp/bmp")
             .set(super::bmp::show::show_bgp_bmp)
             .path("/show/bgp/mup-c")

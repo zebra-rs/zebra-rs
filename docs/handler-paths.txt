@@ -35,6 +35,7 @@
 /router/bgp/afi-safi/maximum-paths
 /router/bgp/afi-safi/maximum-paths-ibgp
 /router/bgp/afi-safi/network
+/router/bgp/afi-safi/network/wait-for
 /router/bgp/afi-safi/pruned-flood-list/broadcast-multicast
 /router/bgp/afi-safi/pruned-flood-list/unknown-unicast
 /router/bgp/afi-safi/redistribute/connected

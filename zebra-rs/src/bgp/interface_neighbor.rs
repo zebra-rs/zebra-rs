@@ -374,6 +374,9 @@ fn teardown_peer(bgp: &mut Bgp, ifindex: u32) {
         bgp.bmp_peer_removed(peer_idx);
     }
     bgp.peers.remove_by_key(&PeerKey::Interface(ifindex));
+    if bgp.networks.any_waits() && !bgp.commit_open {
+        bgp.networks_reconcile();
+    }
 }
 
 /// `RibRx::LinkAdd` moved `name` off ifindex `old`: the link was deleted

@@ -1578,6 +1578,8 @@ pub struct Peer {
     pub rtcv4_seen: bool,
     pub rtcv6_seen: bool,
     pub eor: BTreeMap<AfiSafi, bool>,
+    /// The families whose End-of-RIB this session has brought.
+    pub eor_received: BTreeSet<AfiSafi>,
     pub reflector_client: bool,
     pub instant: Option<Instant>,
     pub first_start: bool,
@@ -1784,6 +1786,7 @@ impl Peer {
             rtcv4_seen: false,
             rtcv6_seen: false,
             eor: BTreeMap::default(),
+            eor_received: BTreeSet::new(),
             reflector_client: false,
             instant: None,
             first_start: true,
@@ -2880,6 +2883,7 @@ pub fn fsm(
         }
         if !prev_state.is_established() && peer.state.is_established() {
             peer.instant = Some(Instant::now());
+            peer.eor_received.clear();
             // A parked cause that never fired (its Stop lost a race
             // with the session coming up) must not mislabel the next
             // reset.

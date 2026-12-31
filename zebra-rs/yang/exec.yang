@@ -975,6 +975,10 @@ module exec {
         ext:help "BGP SNMP subagent status";
         type empty;
       }
+      leaf network {
+        ext:help "Networks originated into BGP and whether they are announced";
+        type empty;
+      }
       leaf bmp {
         ext:help "BGP Monitoring Protocol (BMP) targets";
         type empty;

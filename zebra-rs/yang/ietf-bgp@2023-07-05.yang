@@ -286,6 +286,25 @@ module ietf-bgp {
               type inet:ipv6-prefix;
             }
           }
+          leaf wait-for {
+            ext:help "Announce only while the routes of this family are here";
+            type enumeration {
+              enum evpn { description "EVPN."; }
+              enum vpnv4 { description "VPNv4 unicast."; }
+              enum vpnv6 { description "VPNv6 unicast."; }
+            }
+            description
+              "Announce the prefix only while at least one session has
+               delivered its initial routes of this family, marked by
+               End-of-RIB, or has been up for 30 seconds without one.
+               The prefix is withdrawn when no such session is left.
+
+               For a prefix whose traffic needs those routes to be
+               forwarded: the SRv6 locator of a gateway waits for `evpn`,
+               so that a gateway that comes back attracts no traffic
+               before it has the routes of its fabric. The prefix itself
+               must not be needed to bring those sessions up.";
+          }
         }
       }
       container global {
