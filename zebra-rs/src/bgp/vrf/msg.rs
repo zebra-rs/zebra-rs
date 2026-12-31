@@ -351,6 +351,10 @@ pub enum BgpVrfMsg {
     /// of them. A change does not start the task again.
     Policies(super::policy::VrfPolicyNames),
 
+    /// The domains the VRF uses D-PATH with, or `None` when it no longer
+    /// does. A change does not start the task again.
+    Domains(Option<super::domains::Domains>),
+
     /// Export the routes for this table once more. The default instance has
     /// others to tag them with, and does not know which of the route targets
     /// they have the export policy gave them.

@@ -1,9 +1,8 @@
 # D-PATH: loop prevention between EVPN and IPVPN domains (RFC 10039)
 
-Status: steps 1 (the attribute) and 2 (best path) are implemented, step 3
-(the gateway) is not. It follows the gateway PE of discussion #2976
-(`gateway-pe`), which prevents loops with a Site of Origin and policies
-today.
+Status: implemented, in the three steps of section 7. It follows the gateway
+PE of discussion #2976 (`gateway-pe`), which prevented loops with a Site of
+Origin and policies before.
 
 ## 1. What it is for
 
@@ -45,7 +44,7 @@ is preferred to one that went around.
 - For a PE it was not. The attribute stayed on the route in the VRF, so an
   IPv4 CE was sent it, and a receiver that follows RFC 10039 treats that
   UPDATE as a withdrawal. PR 1 fixes this and needs no configuration.
-- A gateway re-exports it without its own domain, until PR 3.
+- A gateway re-exported it without its own domain, until PR 3.
 - FRR 10.4.1 has no trace of D-PATH in its `bgpd`. It can relay the attribute
   but not act on it. There is no other implementation to test with here: the
   wire format is tested against the RFC's own examples.
@@ -61,7 +60,8 @@ set router bgp vrf red domain-id local 6500:100
 
 - `evpn` and `vpn` name the two domains of the VRF. **Both together turn
   D-PATH on**; there is no other switch. One alone, or two that are equal, is
-  logged as a warning and D-PATH stays off.
+  logged as a warning and D-PATH stays off. It stays off without
+  `gateway-pe` too.
 - All gateways of a domain use the same value for it.
 - `local` is optional: the VRF's own routes are then sent with
   `<local:0>`. Gateways that announce the same routes of their own, such as

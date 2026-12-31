@@ -1,0 +1,79 @@
+# leaf1 (AS 65011): the first fabric, domain 6500:1, with the host network
+# 10.1.0.0/24. It has a link to each of the gateways gw1 and gw2, so its VTEP
+# is a loopback address.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:4000
+      export:
+      - 65000:4000
+bridge:
+- name: br4000
+vxlan:
+- name: vni4000
+  vni: 4000
+  local-address: 10.255.0.11
+  bridge: br4000
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.255.0.11/32
+- if-name: gw1
+  ipv4:
+    address: 192.168.1.11/24
+- if-name: gw2
+  ipv4:
+    address: 192.168.2.11/24
+- if-name: br4000
+  vrf: red
+- if-name: host
+  vrf: red
+  ipv4:
+    address: 10.1.0.1/24
+router:
+  bgp:
+    global:
+      as: 65011
+      router-id: 10.255.0.11
+    timer:
+      adv-interval:
+        ebgp: 0
+    neighbor:
+    - remote-address: 192.168.1.1
+      remote-as: 65001
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    - remote-address: 192.168.2.2
+      remote-as: 65002
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      kernel-route-exchange: true
+      encapsulation: vxlan
+      vtep-source: 10.255.0.11
+    vrf:
+    - name: red
+      rd: 65011:4000
+      encapsulation: vxlan
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.0.0/24
+        evpn:
+          advertise-ipv4: true
+          l3vni: 4000
+          router-mac: 02:00:00:40:00:11

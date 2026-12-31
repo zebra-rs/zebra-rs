@@ -20,7 +20,10 @@
 //!   typed enum; bad input fails the callback and is rejected by the
 //!   config commit (same shape every other `enum`-typed leaf uses).
 
-use super::vrf::{ImportSource, VrfPolicyDir, VrfPolicyNames, VrfPolicyTable, VrfPolicyUse};
+use super::vrf::{
+    DomainId, DomainIds, Domains, ImportSource, VrfPolicyDir, VrfPolicyNames, VrfPolicyTable,
+    VrfPolicyUse,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::str::FromStr;
@@ -412,6 +415,10 @@ pub struct BgpVrfConfig {
     /// ([`Reexport`]), and its Type-5 routes are VXLAN ones
     /// (`l3vni`, `router_mac`) whatever `encapsulation` its VPN routes use.
     pub gateway_pe: bool,
+    /// The domains a gateway PE joins, for D-PATH. Mirrors `domain-id` in
+    /// zebra-bgp-vrf.yang. The task is told of a change while it runs
+    /// (`BgpVrfMsg::Domains`): it does not start again.
+    pub domain_ids: DomainIds,
     /// `bmp target <name>`: the BMP targets, of those configured under
     /// `router bgp bmp`, that are told of this VRF's BGP. A name no
     /// target has is kept and means nothing until one does. The task is
@@ -467,6 +474,16 @@ impl BgpVrfConfig {
             inter_as_hybrid: self.inter_as_hybrid,
             gateway_pe: self.gateway_pe,
         }
+    }
+
+    /// The domains the VRF uses D-PATH with (RFC 10039), or `None` when it
+    /// does not. An `inter-as-hybrid` VRF joins two VPN domains, which one
+    /// `domain-id vpn` cannot name.
+    pub fn domains(&self) -> Option<Domains> {
+        if !self.gateway_pe || self.inter_as_hybrid {
+            return None;
+        }
+        self.domain_ids.domains()
     }
 
     /// Do the VRF's Type-5 routes use VXLAN (symmetric IRB, RFC 9135)?
@@ -665,6 +682,38 @@ pub fn config_vrf_gateway_pe(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
     match op {
         ConfigOp::Set => cfg.gateway_pe = args.boolean()?,
         ConfigOp::Delete => cfg.gateway_pe = false,
+        _ => {}
+    }
+    Some(())
+}
+
+/// `set router bgp vrf <NAME> domain-id evpn <G:L>`.
+pub fn config_vrf_domain_id_evpn(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_domain_id(bgp, args, op, |ids| &mut ids.evpn)
+}
+
+/// `set router bgp vrf <NAME> domain-id vpn <G:L>`.
+pub fn config_vrf_domain_id_vpn(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_domain_id(bgp, args, op, |ids| &mut ids.vpn)
+}
+
+/// `set router bgp vrf <NAME> domain-id local <G:L>`.
+pub fn config_vrf_domain_id_local(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_vrf_domain_id(bgp, args, op, |ids| &mut ids.local)
+}
+
+/// One of [`BgpVrfConfig::domain_ids`]. Applied at `CommitEnd`.
+fn config_vrf_domain_id(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+    of: fn(&mut DomainIds) -> &mut Option<DomainId>,
+) -> Option<()> {
+    let name = args.string()?;
+    let cfg = vrf_entry(bgp, name, op)?;
+    match op {
+        ConfigOp::Set => *of(&mut cfg.domain_ids) = Some(args.string()?.parse().ok()?),
+        ConfigOp::Delete => *of(&mut cfg.domain_ids) = None,
         _ => {}
     }
     Some(())

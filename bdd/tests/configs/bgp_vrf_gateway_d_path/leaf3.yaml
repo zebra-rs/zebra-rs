@@ -1,0 +1,63 @@
+# leaf3 (AS 65013): the second fabric, domain 6500:3, with the host network
+# 10.3.0.0/24.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:4003
+      export:
+      - 65000:4003
+bridge:
+- name: br4000
+vxlan:
+- name: vni4000
+  vni: 4003
+  local-address: 192.168.3.13
+  bridge: br4000
+interface:
+- if-name: gw3
+  ipv4:
+    address: 192.168.3.13/24
+- if-name: br4000
+  vrf: red
+- if-name: host
+  vrf: red
+  ipv4:
+    address: 10.3.0.1/24
+router:
+  bgp:
+    global:
+      as: 65013
+      router-id: 192.168.3.13
+    timer:
+      adv-interval:
+        ebgp: 0
+    neighbor:
+    - remote-address: 192.168.3.3
+      remote-as: 65003
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      kernel-route-exchange: true
+      encapsulation: vxlan
+      vtep-source: 192.168.3.13
+    vrf:
+    - name: red
+      rd: 65013:4000
+      encapsulation: vxlan
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.3.0.0/24
+        evpn:
+          advertise-ipv4: true
+          l3vni: 4003
+          router-mac: 02:00:00:40:00:13

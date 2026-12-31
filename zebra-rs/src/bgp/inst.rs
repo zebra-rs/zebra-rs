@@ -3883,6 +3883,7 @@ impl Bgp {
         // spawn) is correctly skipped.
         self.apply_vrf_neighbor_diffs(&to_respawn);
         self.apply_vrf_policies(&to_respawn);
+        self.apply_vrf_domains(&to_respawn);
 
         // Reuse the full teardown/spawn path: it unregisters the old show
         // client, purges exports before label reuse, clears peer_index, then
@@ -4104,6 +4105,34 @@ impl Bgp {
                 let _ = handle
                     .inbox
                     .send(super::vrf::msg::BgpVrfMsg::Policies(after.policies.clone()));
+            }
+        }
+    }
+
+    /// Tell each running VRF the domains it uses D-PATH with now, where this
+    /// commit changed them. A VRF of `to_respawn` starts with them. A VRF
+    /// that has a `domain-id` and still does not use D-PATH is logged.
+    fn apply_vrf_domains(&self, to_respawn: &[String]) {
+        for (name, after) in &self.vrfs {
+            let before = self.vrf_commit_baseline.get(name);
+            let unused = |cfg: &super::vrf_config::BgpVrfConfig| {
+                cfg.domain_ids != Default::default() && cfg.domains().is_none()
+            };
+            if unused(after)
+                && before.is_none_or(|b| !unused(b) || b.domain_ids != after.domain_ids)
+            {
+                tracing::warn!(
+                    "BGP VRF {name}: D-PATH is not used: it needs `gateway-pe true`, no \
+                     `inter-as-hybrid`, and a `domain-id evpn` and a `domain-id vpn` that differ"
+                );
+            }
+            if before.is_some_and(|b| b.domains() != after.domains())
+                && !to_respawn.contains(name)
+                && let Some(handle) = self.vrf_registry.get(name)
+            {
+                let _ = handle
+                    .inbox
+                    .send(super::vrf::msg::BgpVrfMsg::Domains(after.domains()));
             }
         }
     }

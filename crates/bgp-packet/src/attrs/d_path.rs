@@ -50,6 +50,22 @@ pub struct DPath {
 }
 
 impl DPath {
+    /// The D-PATH of a route that crossed `domain` alone.
+    pub fn new(domain: DPathDomain) -> Self {
+        Self {
+            segments: vec![vec![domain]],
+        }
+    }
+
+    /// Put `domain` in front, in a segment of its own when the first one has
+    /// no room (its length is one octet).
+    pub fn prepend(&mut self, domain: DPathDomain) {
+        match self.segments.first_mut() {
+            Some(first) if first.len() < usize::from(u8::MAX) => first.insert(0, domain),
+            _ => self.segments.insert(0, vec![domain]),
+        }
+    }
+
     /// Every domain, the last one the route crossed first.
     pub fn domains(&self) -> impl Iterator<Item = &DPathDomain> {
         self.segments.iter().flatten()

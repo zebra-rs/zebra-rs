@@ -9,12 +9,12 @@ use super::ImportSource::{Evpn, Vpn};
 use super::*;
 use crate::rib::client::{ProtoId, RibClient};
 
-const PREFIXES: [&str; 2] = ["10.2.0.0/24", "2001:db8:2::/64"];
+pub(super) const PREFIXES: [&str; 2] = ["10.2.0.0/24", "2001:db8:2::/64"];
 
-struct Vrf {
-    vrf: BgpVrf,
+pub(super) struct Vrf {
+    pub vrf: BgpVrf,
     _inbox: BgpVrfInbox,
-    global: mpsc::UnboundedReceiver<BgpGlobalMsg>,
+    pub global: mpsc::UnboundedReceiver<BgpGlobalMsg>,
 }
 
 /// What the VPN and the EVPN table have of the VRF: a route by its MED, or
@@ -22,7 +22,7 @@ struct Vrf {
 type Tables = (Option<u32>, Option<u32>);
 
 impl Vrf {
-    fn new(reexport: Reexport) -> Self {
+    pub fn new(reexport: Reexport) -> Self {
         let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
         Box::leak(Box::new(inbound_rx));
         let ctx = ProtoContext::default_table(RibClient::new(inbound_tx, ProtoId::from_raw(0)));
@@ -47,11 +47,15 @@ impl Vrf {
     }
 
     fn import(&mut self, rd: &str, source: ImportSource, prefix: &str, med: u32) {
-        let rd: RouteDistinguisher = rd.parse().unwrap();
         let attr = BgpAttr {
             med: Some(Med::new(med)),
             ..Default::default()
         };
+        self.import_attr(rd, source, prefix, attr);
+    }
+
+    pub fn import_attr(&mut self, rd: &str, source: ImportSource, prefix: &str, attr: BgpAttr) {
+        let rd: RouteDistinguisher = rd.parse().unwrap();
         let transport = [crate::rib::nht::ResolvedNexthop {
             addr: "192.0.2.1".parse().unwrap(),
             ifindex: 2,
@@ -69,7 +73,7 @@ impl Vrf {
         }
     }
 
-    fn withdraw_import(&mut self, rd: &str, source: ImportSource, prefix: &str) {
+    pub fn withdraw_import(&mut self, rd: &str, source: ImportSource, prefix: &str) {
         let rd: RouteDistinguisher = rd.parse().unwrap();
         match prefix.parse().unwrap() {
             IpNet::V4(p) => self.vrf.handle_withdraw_import(rd, source, p),
@@ -77,7 +81,7 @@ impl Vrf {
         }
     }
 
-    fn network(&mut self, prefix: &str, there: bool) {
+    pub fn network(&mut self, prefix: &str, there: bool) {
         match (prefix.parse().unwrap(), there) {
             (IpNet::V4(p), true) => self.vrf.originate_self_network_v4(p),
             (IpNet::V6(p), true) => self.vrf.originate_self_network_v6(p),
@@ -108,7 +112,7 @@ impl Vrf {
     }
 }
 
-fn gateway() -> Reexport {
+pub(super) fn gateway() -> Reexport {
     Reexport {
         gateway_pe: true,
         ..Default::default()

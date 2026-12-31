@@ -32,6 +32,12 @@ pub trait BgpShowView {
     fn router_id(&self) -> Ipv4Addr;
     fn asn(&self) -> u32;
 
+    /// The domains the instance uses D-PATH with (RFC 10039): a gateway PE's
+    /// VRF does.
+    fn domains(&self) -> Option<super::vrf::Domains> {
+        None
+    }
+
     /// Whether routes are shown with their origin validation state:
     /// while the instance has VRPs (`rpki` in use), or while one of its
     /// neighbors has `rpki accept-state-community`, whose routes can
@@ -78,6 +84,9 @@ impl BgpShowView for BgpVrf {
     }
     fn asn(&self) -> u32 {
         self.asn
+    }
+    fn domains(&self) -> Option<super::vrf::Domains> {
+        self.domains
     }
 }
 
@@ -707,6 +716,10 @@ struct BgpRouteJson {
     /// the route carries none.
     #[serde(skip_serializing_if = "Option::is_none")]
     d_path: Option<String>,
+    /// The route has crossed a domain of this gateway PE's VRF already, which
+    /// does not export it (RFC 10039). Absent when it has not.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    looped: bool,
     /// The route's RPKI origin validation state (RFC 6811): `valid`,
     /// `invalid` or `not-found`. Absent while `rpki` is not in use, and
     /// on an advertised route.
@@ -717,6 +730,11 @@ struct BgpRouteJson {
     /// `unknown` or `invalid`. Absent on a route that was not verified.
     #[serde(skip_serializing_if = "Option::is_none")]
     aspa_verification_state: Option<&'static str>,
+}
+
+/// Has the route crossed one of `domains` already (RFC 10039 §4, point 4)?
+fn d_path_looped(domains: Option<super::vrf::Domains>, attr: &BgpAttr) -> bool {
+    domains.is_some_and(|domains| domains.looped(attr))
 }
 
 /// The Domain Path of a route (RFC 10039), when it has one.
@@ -794,7 +812,8 @@ fn path_marker(rib: &BgpRib) -> &'static str {
 /// `render_unicast_table` but reports the entry's real `best_path`.
 /// `rpki`: whether `rpki` is in use, and the route's validation state
 /// is therefore shown.
-fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool) -> BgpRouteJson {
+/// `looped`: whether D-PATH says so of the route ([`d_path_looped`]).
+fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool, looped: bool) -> BgpRouteJson {
     let aspath_str = show_aspath(&rib.attr);
     let origin_str = show_origin(&rib.attr);
     let (community, ext_community, large_community) = show_communities(&rib.attr);
@@ -820,6 +839,7 @@ fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool) -> BgpRouteJson {
         unknown_attributes: show_unknown_attrs(&rib.attr),
         otc_as: rib.attr.otc.map(|o| o.asn),
         d_path: show_d_path(&rib.attr),
+        looped,
         rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
         aspa_verification_state: aspa_json(rib),
     }
@@ -1179,6 +1199,7 @@ fn render_unicast_table<P>(
     table: &PrefixMap<P, Vec<BgpRib>>,
     json: bool,
     rpki: bool,
+    domains: Option<super::vrf::Domains>,
 ) -> std::result::Result<String, std::fmt::Error>
 where
     P: Prefix + std::fmt::Display,
@@ -1220,6 +1241,7 @@ where
                     unknown_attributes: show_unknown_attrs(&rib.attr),
                     otc_as: rib.attr.otc.map(|o| o.asn),
                     d_path: show_d_path(&rib.attr),
+                    looped: d_path_looped(domains, &rib.attr),
                     rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
                     aspa_verification_state: aspa_json(rib),
                 });
@@ -2216,7 +2238,12 @@ fn write_bgp_entry_detail<V: BgpShowView>(
             writeln!(out, "    OTC-AS: {}", otc.asn)?;
         }
         if let Some(d_path) = &rib.attr.d_path {
-            writeln!(out, "    D-PATH: {d_path}")?;
+            let looped = if d_path_looped(bgp.domains(), &rib.attr) {
+                ", looped"
+            } else {
+                ""
+            };
+            writeln!(out, "    D-PATH: {d_path}{looped}")?;
         }
 
         // Surface BGP Color extended communities (RFC 9012 §4.3). The
@@ -2289,7 +2316,7 @@ fn show_bgp_ipv4<V: BgpShowView>(
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     let Some(tok) = args.string() else {
-        return render_unicast_table(&bgp.shard().v4.0, json, bgp.rpki_shown());
+        return render_unicast_table(&bgp.shard().v4.0, json, bgp.rpki_shown(), bgp.domains());
     };
     // `summary` arrives as the list-key value (an enum arm of the key
     // union — see exec.yang), not as a separate path element.
@@ -2350,7 +2377,8 @@ fn show_bgp_ipv4_longer<V: BgpShowView>(
         let mut routes: Vec<BgpRouteJson> = Vec::new();
         for (prefix, ribs) in bgp.shard().v4.0.children(&net) {
             for rib in ribs.iter() {
-                routes.push(bgp_route_json(prefix.to_string(), rib, rpki));
+                let looped = d_path_looped(bgp.domains(), &rib.attr);
+                routes.push(bgp_route_json(prefix.to_string(), rib, rpki, looped));
             }
         }
         return Ok(serde_json::to_string_pretty(&routes)
@@ -2373,7 +2401,7 @@ fn show_bgp_ipv6<V: BgpShowView>(
     json: bool,
 ) -> std::result::Result<String, std::fmt::Error> {
     let Some(tok) = args.string() else {
-        return render_unicast_table(&bgp.shard().v6.0, json, bgp.rpki_shown());
+        return render_unicast_table(&bgp.shard().v6.0, json, bgp.rpki_shown(), bgp.domains());
     };
     if tok == "summary" {
         return show_bgp_summary_one(bgp, AfiSafi::new(Afi::Ip6, Safi::Unicast), json);
@@ -2432,7 +2460,8 @@ fn show_bgp_ipv6_longer<V: BgpShowView>(
         let mut routes: Vec<BgpRouteJson> = Vec::new();
         for (prefix, ribs) in bgp.shard().v6.0.children(&net) {
             for rib in ribs.iter() {
-                routes.push(bgp_route_json(prefix.to_string(), rib, rpki));
+                let looped = d_path_looped(bgp.domains(), &rib.attr);
+                routes.push(bgp_route_json(prefix.to_string(), rib, rpki, looped));
             }
         }
         return Ok(serde_json::to_string_pretty(&routes)
@@ -2454,6 +2483,7 @@ fn render_rpki_state<P>(
     keep: impl Fn(crate::rpki::Validity) -> bool + Copy,
     json: bool,
     rpki: bool,
+    domains: Option<super::vrf::Domains>,
 ) -> std::result::Result<String, std::fmt::Error>
 where
     P: Prefix + std::fmt::Display,
@@ -2466,7 +2496,9 @@ where
     });
     if json {
         let routes: Vec<BgpRouteJson> = rows
-            .map(|(prefix, rib)| bgp_route_json(prefix, rib, rpki))
+            .map(|(prefix, rib)| {
+                bgp_route_json(prefix, rib, rpki, d_path_looped(domains, &rib.attr))
+            })
             .collect();
         return Ok(serde_json::to_string_pretty(&routes)
             .unwrap_or_else(|e| format!("{{\"error\": \"Failed to serialize routes: {}\"}}", e)));
@@ -2504,6 +2536,7 @@ fn show_bgp_rpki_ipv4<V: BgpShowView>(
             |rpki| rpki.origin == state,
             json,
             bgp.rpki_shown(),
+            bgp.domains(),
         ),
         Err(e) => Ok(e),
     }
@@ -2522,6 +2555,7 @@ fn show_bgp_rpki_ipv6<V: BgpShowView>(
             |rpki| rpki.origin == state,
             json,
             bgp.rpki_shown(),
+            bgp.domains(),
         ),
         Err(e) => Ok(e),
     }
@@ -2553,6 +2587,7 @@ fn show_bgp_aspa_ipv4<V: BgpShowView>(
             |rpki| rpki.aspa == state,
             json,
             bgp.rpki_shown(),
+            bgp.domains(),
         ),
         Err(e) => Ok(e),
     }
@@ -2571,6 +2606,7 @@ fn show_bgp_aspa_ipv6<V: BgpShowView>(
             |rpki| rpki.aspa == state,
             json,
             bgp.rpki_shown(),
+            bgp.domains(),
         ),
         Err(e) => Ok(e),
     }
@@ -2627,6 +2663,7 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
                     unknown_attributes: show_unknown_attrs(&rib.attr),
                     otc_as: rib.attr.otc.map(|o| o.asn),
                     d_path: show_d_path(&rib.attr),
+                    looped: false,
                     rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
                     aspa_verification_state: aspa_json(rib),
                 });

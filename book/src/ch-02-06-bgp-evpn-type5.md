@@ -127,8 +127,49 @@ Where a prefix is held from both sides, the best path decides, and the
 route goes to the side that path did not come from.
 
 Where several gateways join the same two domains, a route one of them took
-from the core to the fabric can go back to the core through another. Have
-each gateway mark what it sends to the fabric with a Site of Origin, and
+from the fabric to the core can come back to the fabric through another.
+D-PATH (RFC 10039, path attribute 36), the list of the domains a route has
+crossed, prevents it. Give each domain a DOMAIN-ID, the same on all its
+gateways:
+
+```
+set router bgp vrf red domain-id evpn 6500:1
+set router bgp vrf red domain-id vpn 6500:2
+set router bgp vrf red domain-id local 6500:101
+```
+
+* `evpn` and `vpn` together turn it on. With one of them alone, or two that
+  are the same, the VRF does not use D-PATH and a warning is logged. The same
+  goes for a VRF without `gateway-pe`, or with `inter-as-hybrid`.
+* A route the VRF takes to the other side gets the domain it came from in
+  front of its D-PATH: a route of the fabric goes to the core with
+  `6500:1:EVPN`.
+* A route with a domain of the VRF in its D-PATH has been here before. It is
+  *looped*: the VRF does not export it. It is a route of the VRF all the
+  same, so a gateway that loses the fabric reaches it over the core, through
+  another gateway.
+* In the VRF the route that crossed fewer domains is preferred, right after
+  LOCAL_PREF ([best path](ch-02-44-bgp-bestpath-med.md)), so the fabric's own
+  route is used while there is one.
+* `local` is optional: the VRF's own routes and those of its CEs are then
+  sent with it, as `6500:101:LOCAL`. Gateways that announce the same routes
+  can use one value, and do not export each other's then.
+* A change reaches the routes held. No session is reset.
+
+`show bgp vrf red <prefix>` has the D-PATH of a route, the last domain it
+crossed first, and says when it is looped:
+
+```
+    D-PATH: 6500:1:EVPN, looped
+```
+
+A route is passed on with its D-PATH to VPNv4, VPNv6 and EVPN neighbors, and
+without it to a CE, for which RFC 10039 makes a route with one a withdrawn
+route. An IPv4 or IPv6 route received with a D-PATH is taken as withdrawn for
+the same reason.
+
+All gateways of a domain have to use D-PATH. Where one does not know it, mark
+what each gateway sends to the fabric with a Site of Origin instead, and do
 not send to the core what has it, with the VRF's
 [policies](ch-05-00-policy.md#the-routes-a-vrf-imports-and-exports):
 
@@ -148,21 +189,8 @@ set router bgp vrf red afi-safi ipv6 policy export TO-CORE
 The gateways of one fabric use the same Site of Origin. The VRF still has
 the routes, so a gateway that loses the core reaches it through another
 one over the fabric. For the other direction, mark with `TO-FABRIC` on
-export to the core and refuse on export to the fabric, under another value.
-
-D-PATH (RFC 10039, path attribute 36) is the list of the domains a route has
-crossed, with which gateways find such a route without policies. A gateway
-does not add its domain or look for it yet, so the policies are needed. A
-route that comes with a D-PATH is passed on with it to VPNv4, VPNv6 and EVPN
-neighbors, and without it to a CE, for which RFC 10039 makes a route with one
-a withdrawn route. An IPv4 or IPv6 route received with a D-PATH is taken as
-withdrawn for the same reason. It is in the detail of a route:
-
-```
-    D-PATH: 6500:2:IPVPN 6500:1:EVPN
-```
-
-The last domain the route crossed comes first.
+export to the core and refuse on export to the fabric, under another value. The two
+do not conflict, so the policies can go once every gateway uses D-PATH.
 
 A gateway that comes back has its sessions up before it has the routes of
 the fabric. Where several gateways share an SRv6 locator, hold it back until

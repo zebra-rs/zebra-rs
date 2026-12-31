@@ -361,6 +361,7 @@ pub fn spawn_bgp_vrf(
     // Inter-AS Option AB or a gateway PE: re-export imported routes (see
     // the field doc on `BgpVrf`). Carried from the staged VRF config.
     vrf.reexport = cfg.reexport();
+    vrf.domains = cfg.domains();
     // Before any route: the policies deny until the policy actor answers,
     // and what they permit is then exported and imported.
     vrf.set_policies(&cfg.policies);

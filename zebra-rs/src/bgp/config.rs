@@ -6081,6 +6081,18 @@ impl Bgp {
             super::vrf_config::config_vrf_gateway_pe,
         );
         self.callback_add(
+            "/router/bgp/vrf/domain-id/evpn",
+            super::vrf_config::config_vrf_domain_id_evpn,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/domain-id/vpn",
+            super::vrf_config::config_vrf_domain_id_vpn,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/domain-id/local",
+            super::vrf_config::config_vrf_domain_id_local,
+        );
+        self.callback_add(
             "/router/bgp/vrf/bmp/target",
             super::vrf_config::config_vrf_bmp_target,
         );

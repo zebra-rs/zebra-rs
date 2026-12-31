@@ -1,0 +1,110 @@
+# gw2 (AS 65002): the other gateway of the first fabric. It has a network of
+# its own, 10.2.0.0/24, which is sent with the `local` domain.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  evpn:
+    route-target:
+      import:
+      - 65000:4000
+      export:
+      - 65000:4000
+bridge:
+- name: br4000
+vxlan:
+- name: vni4000
+  vni: 4000
+  local-address: 192.168.2.2
+  bridge: br4000
+interface:
+- if-name: leaf1
+  ipv4:
+    address: 192.168.2.2/24
+- if-name: br4000
+  vrf: red
+- if-name: host
+  vrf: red
+  ipv4:
+    address: 10.2.0.1/24
+segment-routing:
+  locator:
+  - name: LOC1
+    prefix: fcbb:bbbb:2::/48
+    behavior: usid
+router:
+  static:
+    ipv4:
+      route:
+      - prefix: 10.255.0.11/32
+        nexthop:
+        - address: 192.168.2.11
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:1::/48
+        nexthop:
+        - address: 2001:db8:23::1
+      - prefix: fcbb:bbbb:3::/48
+        nexthop:
+        - address: 2001:db8:23::3
+  bgp:
+    global:
+      as: 65002
+      router-id: 192.168.2.2
+    timer:
+      adv-interval:
+        ebgp: 0
+    segment-routing:
+      srv6:
+        locator: LOC1
+    neighbor:
+    - remote-address: 192.168.2.11
+      remote-as: 65011
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    - remote-address: 2001:db8:23::1
+      remote-as: 65001
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 2001:db8:23::3
+      remote-as: 65003
+      timers: {connect-retry-time: 3}
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      kernel-route-exchange: true
+      encapsulation: vxlan
+      vtep-source: 192.168.2.2
+    vrf:
+    - name: red
+      rd: 65002:4000
+      encapsulation: srv6
+      gateway-pe: true
+      domain-id:
+        evpn: 6500:1
+        vpn: 6500:2
+        local: 6500:102
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.2.0.0/24
+        evpn:
+          advertise-ipv4: true
+          l3vni: 4000
+          router-mac: 02:00:00:40:00:02
