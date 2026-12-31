@@ -79,6 +79,25 @@ fn best_received(candidates: &[BgpRib]) -> Option<BgpRib> {
     Some(paths.swap_remove(best))
 }
 
+/// The path a VRF imports of a VPN route, before its route-targets are
+/// looked at. It is the best one, `winner`, or for one the VRF does not
+/// import (`own`: a route of its own, or a Type-5 this PE originated) the
+/// best one received, which [`VrfImportDispatcher::follow`] sends it too.
+///
+/// Any route the VRF can have is among these, one whose next hop does not
+/// resolve included: a Type-5 is imported with one when it is received. A
+/// route left out here would stay in the VRF when its policy denies it.
+pub fn vpn_import_path<'a>(
+    winner: &'a BgpRib,
+    own: bool,
+    candidates: &[BgpRib],
+) -> Option<Cow<'a, BgpRib>> {
+    if own {
+        return best_received(candidates).map(Cow::Owned);
+    }
+    Some(Cow::Borrowed(winner))
+}
+
 impl VrfImportDispatcher<'_> {
     /// Tell the VRFs of `change`. Those that import the best path are sent
     /// it, with its own label and transport. Those that match only another

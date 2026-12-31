@@ -4963,10 +4963,10 @@ impl Bgp {
     /// path stopped matching, re-import one that still matches, since the
     /// one that stopped may be the one held; withdraw the key only when
     /// nothing matches any more — a withdraw for one table's route must not
-    /// erase the other table's that still matches. A VPNv4 route
-    /// `vrf` originated itself is skipped, as the local leak skips it; so is
-    /// our own Type-5, left to the local leak as on the ingest path. With
-    /// `only`, the routes of that table alone.
+    /// erase the other table's that still matches. Where the selected route
+    /// is `vrf`'s own, or our own Type-5, the VRF has the best one received
+    /// beside it ([`super::vrf::vpn_import_path`]), and it is that one that
+    /// is looked at. With `only`, the routes of that table alone.
     fn reimport_vrf_v4(
         &self,
         vrf: &str,
@@ -4986,31 +4986,37 @@ impl Bgp {
                 super::vrf::ImportSource,
                 ipnet::Ipv4Net,
             ),
-            Vec<&super::route::BgpRib>,
+            Vec<std::borrow::Cow<'_, super::route::BgpRib>>,
         > = BTreeMap::new();
         for (rd, table) in &self.shard.v4vpn {
             for (prefix, winner) in table.1.iter() {
-                if winner.ident == super::route::ORIGINATED_PEER && Some(*rd) == own_rd {
+                let own = winner.is_originated() && Some(*rd) == own_rd;
+                let candidates = table.candidates(prefix);
+                let Some(path) = super::vrf::vpn_import_path(winner, own, candidates) else {
                     continue;
-                }
+                };
                 by_key
                     .entry((*rd, super::vrf::ImportSource::Vpn, prefix))
                     .or_default()
-                    .push(winner);
+                    .push(path);
             }
         }
         for (rd, table) in &self.local_rib.evpn {
-            for (prefix, winner) in &table.selected {
+            for (route, winner) in &table.selected {
                 if let bgp_packet::EvpnPrefix::IpPrefix {
                     prefix: ipnet::IpNet::V4(p),
                     ..
-                } = prefix
-                    && winner.typ != super::route::BgpRibType::Originated
+                } = route
+                    && let Some(path) = super::vrf::vpn_import_path(
+                        winner,
+                        winner.is_originated(),
+                        table.candidates(route),
+                    )
                 {
                     by_key
                         .entry((*rd, super::vrf::ImportSource::Evpn, *p))
                         .or_default()
-                        .push(winner);
+                        .push(path);
                 }
             }
         }
@@ -5053,7 +5059,7 @@ impl Bgp {
                 Vec::new()
             };
             for winner in sends {
-                let (label, transport) = self.import_label_transport(winner);
+                let (label, transport) = self.import_label_transport(&winner);
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV4 {
                     rd,
                     source,
@@ -5086,31 +5092,37 @@ impl Bgp {
                 super::vrf::ImportSource,
                 ipnet::Ipv6Net,
             ),
-            Vec<&super::route::BgpRib>,
+            Vec<std::borrow::Cow<'_, super::route::BgpRib>>,
         > = BTreeMap::new();
         for (rd, table) in &self.shard.v6vpn {
             for (prefix, winner) in table.1.iter() {
-                if winner.ident == super::route::ORIGINATED_PEER && Some(*rd) == own_rd {
+                let own = winner.is_originated() && Some(*rd) == own_rd;
+                let candidates = table.candidates(prefix);
+                let Some(path) = super::vrf::vpn_import_path(winner, own, candidates) else {
                     continue;
-                }
+                };
                 by_key
                     .entry((*rd, super::vrf::ImportSource::Vpn, prefix))
                     .or_default()
-                    .push(winner);
+                    .push(path);
             }
         }
         for (rd, table) in &self.local_rib.evpn {
-            for (prefix, winner) in &table.selected {
+            for (route, winner) in &table.selected {
                 if let bgp_packet::EvpnPrefix::IpPrefix {
                     prefix: ipnet::IpNet::V6(p),
                     ..
-                } = prefix
-                    && winner.typ != super::route::BgpRibType::Originated
+                } = route
+                    && let Some(path) = super::vrf::vpn_import_path(
+                        winner,
+                        winner.is_originated(),
+                        table.candidates(route),
+                    )
                 {
                     by_key
                         .entry((*rd, super::vrf::ImportSource::Evpn, *p))
                         .or_default()
-                        .push(winner);
+                        .push(path);
                 }
             }
         }
@@ -5153,7 +5165,7 @@ impl Bgp {
                 Vec::new()
             };
             for winner in sends {
-                let (label, transport) = self.import_label_transport(winner);
+                let (label, transport) = self.import_label_transport(&winner);
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV6 {
                     rd,
                     source,

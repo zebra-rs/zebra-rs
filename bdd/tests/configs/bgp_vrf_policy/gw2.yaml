@@ -53,6 +53,13 @@ segment-routing:
     prefix: fcbb:bbbb:2::/48
     behavior: usid
 router:
+  static:
+    ipv4:
+      route:
+      # The tunnel address of the leaf.
+      - prefix: 192.168.12.0/24
+        nexthop:
+        - address: 192.168.13.2
   bgp:
     global:
       as: 65102
