@@ -1494,8 +1494,7 @@ async fn room_for_a_label_gives_none_to_an_instance_without_its_vrf() {
 /// the new prefix, and none to the instance whose VRF does not exist.
 /// The instance whose VRF is being deleted loses the SID it had, which
 /// was of the old prefix, and gets none; the deletion that follows does
-/// not free its function a second time, which another instance holds by
-/// then.
+/// not free its function a second time. The others keep their functions.
 #[tokio::test]
 async fn a_locator_that_moves_gives_no_sid_to_an_instance_without_its_vrf() {
     let (mut bgp, mut rib) = fresh_bgp_and_rib();
@@ -1510,7 +1509,7 @@ async fn a_locator_that_moves_gives_no_sid_to_an_instance_without_its_vrf() {
     let (red_sid, red_function) = bgp.vrf_registry["red"].srv6_sid.expect("in the VRF");
     vrf_created(&mut bgp, "gold", 11, 8);
     instance(&mut bgp, "gold", "65000:3", true);
-    assert!(bgp.vrf_registry["gold"].srv6_sid.is_some());
+    let gold_was = bgp.vrf_registry["gold"].srv6_sid.unwrap().1;
     asked(&mut rib);
 
     vrf_going(&mut bgp, "red");
@@ -1523,7 +1522,8 @@ async fn a_locator_that_moves_gives_no_sid_to_an_instance_without_its_vrf() {
             .unwrap()
             .contains(&gold_sid)
     );
-    assert_eq!(gold_function, red_function, "the pool starts over");
+    assert_eq!(gold_function, gold_was);
+    assert!(!bgp.srv6_sid_pool.is_used(red_function));
     let asked_now = asked(&mut rib);
     assert!(
         asked_now.contains(&format!("sid-{red_sid}")),
