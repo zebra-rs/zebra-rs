@@ -21,7 +21,8 @@ pub struct VpnRouteChange<'a> {
     pub rd: RouteDistinguisher,
     pub source: ImportSource,
     pub prefix: IpNet,
-    /// The best path, if there is one to use.
+    /// The best path, if there is one. A Type-5 route has one without a next
+    /// hop that resolves too, for the peers.
     pub winner: Option<&'a BgpRib>,
     /// All paths there are, the best one too.
     pub candidates: &'a [BgpRib],
@@ -84,9 +85,8 @@ fn best_received(candidates: &[BgpRib]) -> Option<BgpRib> {
 /// import (`own`: a route of its own, or a Type-5 this PE originated) the
 /// best one received, which [`VrfImportDispatcher::follow`] sends it too.
 ///
-/// Any route the VRF can have is among these, one whose next hop does not
-/// resolve included: a Type-5 is imported with one when it is received. A
-/// route left out here would stay in the VRF when its policy denies it.
+/// This and `follow` have to agree: a route the VRF was sent, and that is
+/// left out here, would stay in the VRF when its policy denies it.
 pub fn vpn_import_path<'a>(
     winner: &'a BgpRib,
     own: bool,
@@ -95,7 +95,7 @@ pub fn vpn_import_path<'a>(
     if own {
         return best_received(candidates).map(Cow::Owned);
     }
-    Some(Cow::Borrowed(winner))
+    winner.nexthop_reachable.then_some(Cow::Borrowed(winner))
 }
 
 impl VrfImportDispatcher<'_> {
@@ -104,13 +104,15 @@ impl VrfImportDispatcher<'_> {
     /// path, which may have been the best one before, are told to drop the
     /// route; a VRF that does not have it ignores that.
     ///
+    /// A path whose next hop does not resolve is imported by none.
+    ///
     /// A VRF never imports its own route. When that is the best path, the
     /// VRF is sent the best one received under its RD, which it falls back
     /// to when its own goes. EVPN Type-5 routes of a local VRF are imported
     /// by none: the VPNv4 or VPNv6 route is.
     pub fn follow(&self, cache: Option<&NexthopCache>, change: &VpnRouteChange) {
         let received;
-        let mut winner = change.winner;
+        let mut winner = change.winner.filter(|path| path.nexthop_reachable);
         let mut owner = None;
         if winner.is_some_and(|path| path.is_originated()) {
             if change.source == ImportSource::Evpn {
