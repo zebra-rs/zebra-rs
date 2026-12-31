@@ -2,7 +2,7 @@
 # The EVPN-encoded twin of mirror_sid_vpnsrv6_base's z1: identical VRF,
 # locator, IS-IS underlay and End.DT46 service SID, but the customer
 # prefixes leave as EVPN Type-5 NLRI (AFI 25 / SAFI 70) instead of
-# VPNv4 / VPNv6. `evpn advertise-ipv4` + `advertise-ipv6` under the VRF
+# VPNv4 / VPNv6. `afi-safi evpn advertise-ipv4` + `advertise-ipv6` under the VRF
 # select that encoding; `encapsulation srv6` makes the carried service
 # SID the per-VRF End.DT46 carved from LOC1 (dual-family, so one SID
 # serves both AFIs). The neighbor negotiates ONLY the EVPN AFI/SAFI, so
@@ -78,9 +78,6 @@ router:
     - name: vrf-cust
       rd: 65001:100
       encapsulation: srv6
-      evpn:
-        advertise-ipv4: true
-        advertise-ipv6: true
       afi-safi:
         ipv4:
           network:
@@ -88,3 +85,6 @@ router:
         ipv6:
           network:
           - prefix: 2001:db8:a::/64
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true

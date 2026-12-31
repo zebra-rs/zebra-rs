@@ -3,7 +3,7 @@
 #   L2 — `advertise-all-vni` + `encapsulation srv6` bridges VNI 10, so a
 #        local MAC leaves as a Type-2 carrying a per-VNI End.DT2U and the
 #        IMET carries an End.DT2M.
-#   L3 — vrf-cust (`encapsulation srv6` + `evpn advertise-ipv4/ipv6`)
+#   L3 — vrf-cust (`encapsulation srv6` + `afi-safi evpn advertise-ipv4/ipv6`)
 #        routes between subnets, so its prefixes leave as Type-5 carrying
 #        the per-VRF End.DT46.
 # All three SIDs are carved from the SAME locator LOC2 and the same SID
@@ -88,9 +88,6 @@ router:
     - name: vrf-cust
       rd: 65001:200
       encapsulation: srv6
-      evpn:
-        advertise-ipv4: true
-        advertise-ipv6: true
       afi-safi:
         ipv4:
           network:
@@ -98,3 +95,6 @@ router:
         ipv6:
           network:
           - prefix: 2001:db8:b::/64
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true

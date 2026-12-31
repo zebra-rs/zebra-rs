@@ -389,15 +389,15 @@ pub struct BgpVrfConfig {
     pub ipv4_unicast: Option<BgpVrfAfConfig<Ipv4Net>>,
     pub ipv6_unicast: Option<BgpVrfAfConfig<Ipv6Net>>,
     /// Advertise this VRF's IPv4 routes as EVPN Type-5 (RFC 9136).
-    /// Mirrors `evpn advertise-ipv4` in zebra-bgp-vrf.yang.
+    /// Mirrors `afi-safi evpn advertise-ipv4` in zebra-bgp-vrf.yang.
     pub evpn_advertise_v4: bool,
     /// Advertise this VRF's IPv6 routes as EVPN Type-5 (RFC 9136).
     pub evpn_advertise_v6: bool,
     /// EVPN symmetric-IRB L3VNI for this VRF (RFC 9135): stamped as the
-    /// Type-5 NLRI label. Mirrors `evpn l3vni` in zebra-bgp-vrf.yang.
+    /// Type-5 NLRI label. Mirrors `afi-safi evpn l3vni` in zebra-bgp-vrf.yang.
     pub l3vni: Option<u32>,
     /// This PE's router MAC for the L3VNI — attached to originated Type-5
-    /// routes as a Router's-MAC EC. Mirrors `evpn router-mac`.
+    /// routes as a Router's-MAC EC. Mirrors `afi-safi evpn router-mac`.
     pub router_mac: Option<[u8; 6]>,
     /// Inter-AS MPLS/VPN Option AB (RFC 4364 hybrid of §10a/§10b).
     /// Mirrors `inter-as-hybrid` in zebra-bgp-vrf.yang. When set, the
@@ -420,9 +420,8 @@ pub struct BgpVrfConfig {
     ///
     /// [`BgpVrfMsg::Bmp`]: super::vrf::msg::BgpVrfMsg::Bmp
     pub bmp_targets: BTreeSet<String>,
-    /// The import and export policies (`afi-safi {ipv4|ipv6} policy
-    /// {import|export}` and `evpn policy {import|export}`), by name. The
-    /// task is told of a change while it runs (`BgpVrfMsg::Policies`): it
+    /// The import and export policies (`afi-safi {ipv4|ipv6|evpn} policy
+    /// {import|export}`), by name. The task is told of a change while it runs (`BgpVrfMsg::Policies`): it
     /// does not start again.
     pub policies: VrfPolicyNames,
     /// Per-VRF BGP MUP (draft-ietf-bess-mup-safi) service config. Mirrors the
@@ -2029,7 +2028,7 @@ pub fn config_vrf_afi_ipv6_redistribute_isis(
     vrf_redist_set(bgp, name, RedistAfi::Ipv6, BgpRedistSource::Isis, op)
 }
 
-/// `set router bgp vrf <NAME> evpn advertise-ipv4 <bool>`.
+/// `set router bgp vrf <NAME> afi-safi evpn advertise-ipv4 <bool>`.
 pub fn config_vrf_evpn_advertise_ipv4(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     let name = args.string()?;
     let cfg = vrf_entry(bgp, name, op)?;
@@ -2041,7 +2040,7 @@ pub fn config_vrf_evpn_advertise_ipv4(bgp: &mut Bgp, mut args: Args, op: ConfigO
     Some(())
 }
 
-/// `set router bgp vrf <NAME> evpn advertise-ipv6 <bool>`.
+/// `set router bgp vrf <NAME> afi-safi evpn advertise-ipv6 <bool>`.
 pub fn config_vrf_evpn_advertise_ipv6(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     let name = args.string()?;
     let cfg = vrf_entry(bgp, name, op)?;
@@ -2097,17 +2096,17 @@ pub fn config_vrf_ipv6_policy_export(bgp: &mut Bgp, args: Args, op: ConfigOp) ->
     config_vrf_policy(bgp, args, op, VrfPolicyTable::Ipv6, VrfPolicyDir::Export)
 }
 
-/// `set router bgp vrf <NAME> evpn policy import <POLICY>`.
+/// `set router bgp vrf <NAME> afi-safi evpn policy import <POLICY>`.
 pub fn config_vrf_evpn_policy_import(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
     config_vrf_policy(bgp, args, op, VrfPolicyTable::Evpn, VrfPolicyDir::Import)
 }
 
-/// `set router bgp vrf <NAME> evpn policy export <POLICY>`.
+/// `set router bgp vrf <NAME> afi-safi evpn policy export <POLICY>`.
 pub fn config_vrf_evpn_policy_export(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
     config_vrf_policy(bgp, args, op, VrfPolicyTable::Evpn, VrfPolicyDir::Export)
 }
 
-/// `set router bgp vrf <NAME> evpn l3vni <VNI>`.
+/// `set router bgp vrf <NAME> afi-safi evpn l3vni <VNI>`.
 pub fn config_vrf_evpn_l3vni(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     let name = args.string()?;
     let cfg = vrf_entry(bgp, name, op)?;
@@ -2143,7 +2142,7 @@ pub fn config_vrf_evpn_l3vni(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Opt
     Some(())
 }
 
-/// `set router bgp vrf <NAME> evpn router-mac <MAC>` (symmetric IRB).
+/// `set router bgp vrf <NAME> afi-safi evpn router-mac <MAC>` (symmetric IRB).
 pub fn config_vrf_evpn_router_mac(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> Option<()> {
     let name = args.string()?;
     let cfg = vrf_entry(bgp, name, op)?;

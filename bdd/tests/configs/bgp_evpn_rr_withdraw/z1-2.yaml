@@ -21,5 +21,6 @@ router:
     vrf:
     - name: vrf-blue
       rd: 65001:100
-      evpn:
-        advertise-ipv4: true
+      afi-safi:
+        evpn:
+          advertise-ipv4: true

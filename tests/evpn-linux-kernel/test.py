@@ -170,12 +170,12 @@ def main():
                          f'set router bgp neighbor 192.0.2.{3-i} afi-safi evpn enabled true',
                          f'set router bgp vrf tenant100 rd 65000:{2000+i}',
                          'set router bgp vrf tenant100 encapsulation vxlan',
-                         'set router bgp vrf tenant100 evpn l3vni 2000',
-                         f'set router bgp vrf tenant100 evpn router-mac 02:00:00:00:02:{i:02x}']
+                         'set router bgp vrf tenant100 afi-safi evpn l3vni 2000',
+                         f'set router bgp vrf tenant100 afi-safi evpn router-mac 02:00:00:00:02:{i:02x}']
                 for af in ['ipv4', 'ipv6']:
                     lines += [f'set vrf tenant100 {af} route-target import 65000:2000',
                               f'set vrf tenant100 {af} route-target export 65000:2000',
-                              f'set router bgp vrf tenant100 evpn advertise-{af} true',
+                              f'set router bgp vrf tenant100 afi-safi evpn advertise-{af} true',
                               f'set router bgp vrf tenant100 afi-safi {af} redistribute kernel']
                 lines += [f'set router bgp vrf tenant100 afi-safi ipv4 network 10.20.{i}.0/24',
                           f'set router bgp vrf tenant100 afi-safi ipv6 network 2001:db8:20:{i}::/64']

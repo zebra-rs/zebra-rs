@@ -3,7 +3,7 @@
 Feature: BGP per-VRF EVPN Type-5 (IP Prefix) advertise to a remote PE
   As a network operator
   I want a network configured under `router bgp vrf X afi-safi ipv4`
-  with `evpn advertise-ipv4` to be advertised as an EVPN Type-5
+  with `afi-safi evpn advertise-ipv4` to be advertised as an EVPN Type-5
   (RFC 9136 IP Prefix) route toward a remote PE
   Using a two-namespace topology where z1 originates the prefix inside
   vrf-blue and z2 peers with z1 over the L2VPN/EVPN address family,
@@ -34,7 +34,7 @@ Feature: BGP per-VRF EVPN Type-5 (IP Prefix) advertise to a remote PE
 
   Config files:
   - z1-1.yaml: AS 65001, vrf-blue with RD 65001:100, RT 65001:100, a
-    self-originated network 10.1.0.0/24, and `evpn advertise-ipv4 true`.
+    self-originated network 10.1.0.0/24, and `afi-safi evpn advertise-ipv4 true`.
     EVPN iBGP to z2.
   - z2-1.yaml: AS 65001, vrf-blue with RD 65001:200, RT 65001:100
     (matching import). EVPN iBGP to z1.

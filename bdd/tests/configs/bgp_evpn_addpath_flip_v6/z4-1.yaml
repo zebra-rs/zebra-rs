@@ -24,9 +24,9 @@ router:
     vrf:
     - name: vrf-blue
       rd: 65001:100
-      evpn:
-        advertise-ipv6: true
       afi-safi:
         ipv6:
           network:
           - prefix: 2001:db8:1::/64
+        evpn:
+          advertise-ipv6: true

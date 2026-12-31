@@ -77,9 +77,6 @@ router:
           - prefix: 2001:db8:a::/64
     - name: green
       rd: 65000:2
-      evpn:
-        advertise-ipv4: true
-        advertise-ipv6: true
       afi-safi:
         ipv4:
           network:
@@ -87,3 +84,6 @@ router:
         ipv6:
           network:
           - prefix: 2001:db8:b::/64
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true

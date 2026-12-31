@@ -1,8 +1,8 @@
 //! The import and export policies of a VRF.
 //!
 //! `router bgp vrf <name> afi-safi {ipv4|ipv6} policy {import|export}` is
-//! for the VPNv4 / VPNv6 routes and `evpn policy {import|export}` for the
-//! EVPN Type-5 ones, IPv4 and IPv6 alike. Neither stands in for the other.
+//! for the VPNv4 / VPNv6 routes and `afi-safi evpn policy {import|export}`
+//! for the EVPN Type-5 ones, IPv4 and IPv6 alike. Neither stands in for the other.
 //!
 //! The VRF's task holds the policies and applies them: to a route as it is
 //! imported, before it is a path of the VRF, and to a route as it is

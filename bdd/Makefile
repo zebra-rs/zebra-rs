@@ -950,8 +950,8 @@ bgp_vrf_gateway_pe:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@bgp_vrf_gateway_pe"
 
-# `router bgp vrf X afi-safi {ipv4|ipv6} policy` and `evpn policy`: what a VRF
-# imports and exports. Two gateways of a VXLAN fabric. Kernel dataplane only.
+# `router bgp vrf X afi-safi {ipv4|ipv6|evpn} policy`: what a VRF imports and
+# exports. Two gateways of a VXLAN fabric. Kernel dataplane only.
 bgp_vrf_policy:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@bgp_vrf_policy"

@@ -7,8 +7,8 @@ I want a VRF that imports the same prefix from one PE both as a VPNv4
 route and as an EVPN Type-5 route, under the same route distinguisher,
 to keep the prefix while either copy is still advertised.
 
-zebra-rs exports a VRF's routes as VPNv4 and, with `evpn
-advertise-ipv4`, also as Type-5, both under the VRF's own RD, so a PE
+zebra-rs exports a VRF's routes as VPNv4 and, with `afi-safi
+evpn advertise-ipv4`, also as Type-5, both under the VRF's own RD, so a PE
 that negotiates both families receives two copies of each route. The
 importing VRF used to key an imported row by its origin RD alone: the
 two copies were one row, the copy imported last overwrote the other,

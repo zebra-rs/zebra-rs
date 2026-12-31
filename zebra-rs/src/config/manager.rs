@@ -14,6 +14,7 @@ use super::history::CommitHistory;
 use super::isis::{despawn_isis, spawn_isis};
 use super::json::{DocError, json_read};
 use super::label_check;
+use super::moved;
 use super::nd::spawn_nd;
 use super::ospf::{despawn_ospf, despawn_ospfv3, spawn_ospf, spawn_ospfv3};
 use super::parse::State;
@@ -2274,7 +2275,7 @@ impl ConfigManager {
     fn execute_edit(&self, mode: &Mode, input: &str) -> Option<ExecCode> {
         let candidate = self.store.candidate.borrow().clone();
         let (code, _comps, state) = parse(
-            input,
+            &moved::delete_command(input),
             mode.entry.clone(),
             Some(candidate.clone()),
             State::new(),
@@ -2293,8 +2294,12 @@ impl ConfigManager {
         let state = State::new();
 
         let candidate = self.store.candidate.borrow().clone();
-        let (code, _comps, state) =
-            parse(input, mode.entry.clone(), Some(candidate.clone()), state);
+        let (code, _comps, state) = parse(
+            &moved::delete_command(input),
+            mode.entry.clone(),
+            Some(candidate.clone()),
+            state,
+        );
 
         if code != ExecCode::Success {
             return (code, String::new(), state.paths);
@@ -3640,7 +3645,7 @@ fn render_rejected_commands(config_path: &Path, cmds: &[String]) -> String {
 fn edit_candidate(state: &State, candidate: Rc<Config>) -> Option<ExecCode> {
     if state.set {
         let paths = path_try_trim("set", state.paths.clone());
-        set(paths, candidate);
+        set(moved::set_paths(paths), candidate);
         return Some(ExecCode::Show);
     }
     // The parser took every token as at least the start of something

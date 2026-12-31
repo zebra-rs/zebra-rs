@@ -89,8 +89,9 @@ router:
       rd: 65000:4000
       encapsulation: srv6
       gateway-pe: true
-      evpn:
-        advertise-ipv4: true
-        advertise-ipv6: true
-        l3vni: 4000
-        router-mac: 02:00:00:40:00:01
+      afi-safi:
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true
+          l3vni: 4000
+          router-mac: 02:00:00:40:00:01

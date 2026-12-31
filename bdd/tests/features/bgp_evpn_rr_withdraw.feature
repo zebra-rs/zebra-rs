@@ -18,7 +18,7 @@ Feature: EVPN route reflector propagates a client's withdraw
    192.168.0.1          192.168.0.2          192.168.0.3
   ```
 
-  z1 originates an EVPN Type-5 for 10.1.0.0/24 (`evpn advertise-ipv4`);
+  z1 originates an EVPN Type-5 for 10.1.0.0/24 (`afi-safi evpn advertise-ipv4`);
   z2 reflects it to z3. Review finding #5: a received EVPN withdraw
   removed the route from the reflector's Loc-RIB but was never fanned
   to other peers — z3 kept the stale route (and its VTEP forwarding

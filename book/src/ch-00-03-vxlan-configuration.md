@@ -139,9 +139,9 @@ vxlan vni4000 {
 community and matched on egress; unset, it is the VRF master device's
 MAC. The binding is control-plane state — the device is not enslaved to
 the VRF in the kernel — and takes effect together with the BGP side:
-`router bgp vrf <name> evpn advertise-ipv4/ipv6` with
-`encapsulation vxlan` (the device's `vni` is what `evpn l3vni` must
-match).
+`router bgp vrf <name> afi-safi evpn advertise-ipv4/ipv6` with
+`encapsulation vxlan` (the device's `vni` is what
+`afi-safi evpn l3vni` must match).
 
 ## The full sequence
 

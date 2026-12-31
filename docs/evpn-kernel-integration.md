@@ -33,10 +33,10 @@ set vrf tenant100 ipv4 route-target export 65000:2000
 set vrf tenant100 ipv6 route-target import 65000:2000
 set vrf tenant100 ipv6 route-target export 65000:2000
 set router bgp vrf tenant100 encapsulation vxlan
-set router bgp vrf tenant100 evpn l3vni 2000
-set router bgp vrf tenant100 evpn router-mac 02:00:00:00:20:01
-set router bgp vrf tenant100 evpn advertise-ipv4 true
-set router bgp vrf tenant100 evpn advertise-ipv6 true
+set router bgp vrf tenant100 afi-safi evpn l3vni 2000
+set router bgp vrf tenant100 afi-safi evpn router-mac 02:00:00:00:20:01
+set router bgp vrf tenant100 afi-safi evpn advertise-ipv4 true
+set router bgp vrf tenant100 afi-safi evpn advertise-ipv6 true
 set router bgp vrf tenant100 afi-safi ipv4 redistribute kernel
 set router bgp vrf tenant100 afi-safi ipv6 redistribute kernel
 ```
