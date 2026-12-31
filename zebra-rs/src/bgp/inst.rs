@@ -768,6 +768,19 @@ impl RibKnownVrf {
     }
 }
 
+/// What lost its SRv6 SID to the function a VRF is configured with
+/// ([`Bgp::vrf_sids_release`]), and is to get another.
+#[derive(Debug, Default)]
+struct MovedSids {
+    vrfs: Vec<String>,
+    /// An EVPN VNI's End.DT2U or End.DT2M.
+    l2: bool,
+    /// The VPWS services.
+    vpws: Vec<String>,
+    /// The End.DT6 of the global IPv6 unicast table.
+    ipv6_unicast: bool,
+}
+
 /// Kernel VRF master info as observed by `Bgp` via
 /// `RibRx::VrfAdd` and the matching RT sets observed via
 /// `RibRx::VrfRouteTargets`. Used by
@@ -2308,9 +2321,12 @@ impl Bgp {
     }
 
     /// Allocate a per-VRF End.DT46 service SID from the resolved
-    /// locator. `None` when the VRF isn't srv6-mode, the locator hasn't
-    /// resolved, or the function space is exhausted — the VRF then
-    /// spawns SID-less and is reconciled on the next locator update.
+    /// locator, with the function the VRF is configured with or else a
+    /// free one. `None` when the VRF isn't srv6-mode, the locator hasn't
+    /// resolved, the function space is exhausted, or the configured
+    /// function is in use — the VRF then spawns SID-less and is
+    /// reconciled on the next locator update, or at the end of a commit
+    /// that has its function free.
     fn alloc_vrf_sid(
         &mut self,
         cfg: &super::vrf_config::BgpVrfConfig,
@@ -2320,12 +2336,16 @@ impl Bgp {
         }
         let loc_name = self.srv6_locator_name.clone()?;
         let prefix = self.srv6_locator.as_ref().and_then(|l| l.prefix)?;
-        let function = self.srv6_sid_pool.allocate()?;
+        let function = match cfg.srv6_function {
+            Some(function) => self.srv6_sid_pool.claim(function).then_some(function)?,
+            None => self.srv6_sid_pool.allocate()?,
+        };
         match crate::isis::srv6::function_addr(prefix, function) {
             Some(addr) => Some(super::vrf::Srv6VrfSid {
                 addr,
                 function,
                 locator: loc_name,
+                fixed: cfg.srv6_function.is_some(),
             }),
             None => {
                 // Prefix too long to carry a 16-bit function — give the
@@ -2584,6 +2604,7 @@ impl Bgp {
     /// the *same* SID rather than churning the address.
     fn preserved_srv6(
         &self,
+        cfg: &super::vrf_config::BgpVrfConfig,
         sid: Option<(std::net::Ipv6Addr, u16)>,
     ) -> Option<super::vrf::Srv6VrfSid> {
         let loc = self.srv6_locator_name.clone().unwrap_or_default();
@@ -2591,7 +2612,170 @@ impl Bgp {
             addr,
             function,
             locator: loc.clone(),
+            fixed: cfg.srv6_function == Some(function),
         })
+    }
+
+    /// First half of applying `segment-routing srv6 function` at the end
+    /// of a commit: reserve the configured functions, and take the SID
+    /// from everything that cannot keep it. That is a VRF whose function
+    /// is another one now, and whoever was allocated a function that a VRF
+    /// is configured with. Before [`Self::replace_vrf_tasks`], so a VRF
+    /// that commit starts finds its function free. The VRFs in `replaced`
+    /// get their SIDs there.
+    ///
+    /// [`Self::vrf_sids_assign`] gives what is returned here new SIDs.
+    fn vrf_sids_release(&mut self, replaced: &[String]) -> MovedSids {
+        self.srv6_sid_pool
+            .set_reserved(self.vrfs.values().filter_map(|c| c.srv6_function).collect());
+        let mut moved = MovedSids::default();
+
+        let names: Vec<String> = self
+            .vrf_registry
+            .keys()
+            .filter(|name| self.is_srv6_vrf(name) && !replaced.contains(name))
+            .cloned()
+            .collect();
+        for name in names {
+            let Some(kernel) = self.vrf_there(&name) else {
+                continue;
+            };
+            let Some((addr, function)) = self.vrf_registry.get(&name).and_then(|h| h.srv6_sid)
+            else {
+                continue;
+            };
+            let Some(cfg) = self.vrfs.get(&name) else {
+                continue;
+            };
+            let was_fixed = self
+                .vrf_commit_baseline
+                .get(&name)
+                .is_some_and(|c| c.srv6_function == Some(function));
+            let keeps = match cfg.srv6_function {
+                Some(fixed) => fixed == function,
+                None => !was_fixed && !self.srv6_sid_pool.is_reserved(function),
+            };
+            if keeps {
+                // The function it was allocated is the one it is
+                // configured with now: only the registry says so anew.
+                if cfg.srv6_function.is_some()
+                    && !was_fixed
+                    && let Some(sid) = self.preserved_srv6(cfg, Some((addr, function)))
+                {
+                    self.rib_subscriber
+                        .send_sid_add(sid.rib_sid(kernel.table_id));
+                }
+                continue;
+            }
+            if let Some(handle) = self.vrf_registry.get_mut(&name) {
+                handle.srv6_sid = None;
+            }
+            self.rib_subscriber.send_sid_del(addr);
+            self.srv6_sid_pool.release(function);
+            moved.vrfs.push(name);
+        }
+
+        let pool = &self.srv6_sid_pool;
+        let vnis = |sids: &BTreeMap<u32, (std::net::Ipv6Addr, u16)>| -> Vec<u32> {
+            sids.iter()
+                .filter(|(_, (_, function))| pool.is_reserved(*function))
+                .map(|(vni, _)| *vni)
+                .collect()
+        };
+        let dt2m = vnis(&self.evpn_dt2m_sids);
+        let dt2u = vnis(&self.evpn_dt2u_sids);
+        moved.vpws = self
+            .local_rib
+            .evpn_vpws
+            .sids
+            .iter()
+            .filter(|(_, (_, function))| pool.is_reserved(*function))
+            .map(|(name, _)| name.clone())
+            .collect();
+        moved.ipv6_unicast = self
+            .srv6_ipv6_sid
+            .is_some_and(|(_, function)| pool.is_reserved(function));
+        moved.l2 = !dt2m.is_empty() || !dt2u.is_empty();
+        for vni in dt2m {
+            self.free_vni_dt2m_sid(vni);
+        }
+        for vni in dt2u {
+            self.free_vni_dt2u_sid(vni);
+        }
+        for name in &moved.vpws {
+            self.free_vpws_dx2_sid(name);
+        }
+        if moved.ipv6_unicast {
+            self.withdraw_srv6_ipv6_sid(true);
+        }
+        moved
+    }
+
+    /// Second half: new SIDs for what [`Self::vrf_sids_release`] took them
+    /// from, and the routes that carry them advertised again. The VRF
+    /// tasks keep running, so no CE session is reset.
+    fn vrf_sids_assign(&mut self, moved: MovedSids) {
+        for name in &moved.vrfs {
+            let (Some(cfg), Some(kernel)) = (self.vrfs.get(name).cloned(), self.vrf_there(name))
+            else {
+                continue;
+            };
+            // Left without one, it is started again below.
+            let Some(sid) = self.alloc_vrf_sid(&cfg) else {
+                continue;
+            };
+            self.rib_subscriber
+                .send_sid_add(sid.rib_sid(kernel.table_id));
+            if let Some(handle) = self.vrf_registry.get_mut(name) {
+                handle.srv6_sid = Some((sid.addr, sid.function));
+            }
+            bgp_srv6_trace!(self.tracing, vrf = %name, sid = %sid.addr, "bgp: SRv6 service SID of VRF moved");
+            self.retag_vrf_exports_v4(name);
+            self.retag_vrf_exports_v6(name);
+            self.reoriginate_vrf_type5(name);
+        }
+
+        // A VRF that has no SID exports its routes another way, so the
+        // step to or from none is a new start: for one that lost its SID
+        // just now, and one whose function was in use and is free.
+        let prefix = self.srv6_locator.as_ref().and_then(|l| l.prefix);
+        let to_be_had = |function: u16| {
+            !self.srv6_sid_pool.is_used(function)
+                && prefix.is_some_and(|p| crate::isis::srv6::function_addr(p, function).is_some())
+        };
+        let restart: Vec<String> = self
+            .vrf_registry
+            .iter()
+            .filter(|(name, handle)| {
+                handle.srv6_sid.is_none()
+                    && self.is_srv6_vrf(name)
+                    && self.vrf_there(name).is_some()
+                    && (moved.vrfs.contains(name)
+                        || self
+                            .vrfs
+                            .get(*name)
+                            .and_then(|c| c.srv6_function)
+                            .is_some_and(to_be_had))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        if !restart.is_empty() {
+            self.replace_vrf_tasks(restart.clone(), restart);
+        }
+
+        if moved.ipv6_unicast {
+            self.install_srv6_ipv6_sid();
+            self.reoriginate_srv6_ipv6();
+        }
+        if moved.l2 {
+            self.evpn_reoriginate_l2();
+        }
+        for name in &moved.vpws {
+            self.vpws_reconcile(name);
+        }
+        if !moved.vrfs.is_empty() {
+            self.reconcile_mup_segment();
+        }
     }
 
     /// Re-seed the SID pool and re-allocate every running srv6 VRF's
@@ -3627,7 +3811,9 @@ impl Bgp {
         // registers fresh peers/show routing from final config.
         to_despawn.extend(to_respawn.iter().cloned());
         to_spawn.extend(to_respawn);
+        let moved = self.vrf_sids_release(&to_despawn);
         self.replace_vrf_tasks(to_despawn, to_spawn);
+        self.vrf_sids_assign(moved);
     }
 
     /// Tear down the VRF tasks `to_despawn` names, then spawn the ones
@@ -4163,7 +4349,7 @@ impl Bgp {
             0 => self.alloc_vrf_label(),
             label => label,
         };
-        let srv6 = match self.preserved_srv6(preserved_sid) {
+        let srv6 = match self.preserved_srv6(&cfg, preserved_sid) {
             Some(srv6) => Some(srv6),
             None => self.alloc_vrf_sid(&cfg),
         };
@@ -6957,7 +7143,7 @@ impl Bgp {
         };
         // A relabel swaps only the MPLS label; the End.DT46 SID (for an
         // srv6-mode VRF) is preserved and re-installed unchanged.
-        let srv6 = self.preserved_srv6(preserved_sid);
+        let srv6 = self.preserved_srv6(&cfg, preserved_sid);
         let new_handle = self.spawn_vrf_task(name, &cfg, label, kernel, srv6);
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
@@ -10778,6 +10964,9 @@ mod srv6_service_argument_tests;
 #[cfg(test)]
 #[path = "tests/gateway_pe.rs"]
 mod gateway_pe_tests;
+#[cfg(test)]
+#[path = "tests/vrf_srv6_function.rs"]
+mod vrf_srv6_function_tests;
 
 #[cfg(test)]
 #[path = "tests/vrf_rt_change_review.rs"]

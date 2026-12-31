@@ -102,6 +102,7 @@ needs; the SRv6 forwarding token is shared.
 | `router bgp segment-routing srv6 locator <name>` | The locator BGP carves per-VRF End.DT46 SIDs from |
 | `router bgp segment-routing srv6 transposition <true\|false>` | Send the SID's Function in the VPN label (default `true`, see [SID transposition](#sid-transposition)) |
 | `router bgp vrf <name> encapsulation srv6` | Use the SRv6 data plane for this VRF (default `mpls`) |
+| `router bgp vrf <name> segment-routing srv6 function <1-57343>` | The function of this VRF's End.DT46 SID (default: allocated, see [A fixed SID](#a-fixed-sid)) |
 | `router bgp vrf <name> rd <RD>` | Route Distinguisher for this VRF's VPN NLRI |
 | `vrf <name> {ipv4,ipv6} route-target import/export <RT>` | Which VPN routes land in / leave the VRF |
 
@@ -124,13 +125,49 @@ appended:
   SID-less and is reconciled — given a SID and re-advertised — the
   moment the locator resolves. A locator prefix change re-seeds every
   srv6 VRF's SID.
-* The function is drawn from a BGP-specific band (`0x0040`–`0xDFFF`),
-  kept **below** the IS-IS adjacency-SID (End.X) range so that BGP and
-  IS-IS can safely draw service SIDs from the *same* locator without
-  colliding.
+* Unless it is [configured](#a-fixed-sid), the function is drawn from a
+  BGP-specific band (`0x0040`–`0xDFFF`), kept **below** the IS-IS
+  adjacency-SID (End.X) range so that BGP and IS-IS can safely draw
+  service SIDs from the *same* locator without colliding.
 * The resulting SID — e.g. `2001:db8:1:40::` for function `0x40` under
   `2001:db8:1::/48` — is what the egress PE programs as a decap and what
   it advertises to remote PEs.
+
+### A fixed SID
+
+The function a VRF is allocated is the first free one. It depends on the
+other VRFs and EVPN services of the PE and the order they came in, so it
+can be another one on the next PE, or on this one after a restart. A VRF
+can be given its function instead:
+
+```
+set router bgp vrf vrf1 segment-routing srv6 function 4011
+```
+
+The function is the 16 bits after the locator prefix. 4011 is `0xfab`, so
+under `2001:db8:1::/48` the SID is `2001:db8:1:fab::`. The setting names
+the function, not the address: when the locator changes, the SID follows
+it. It is what FRR calls `sid vpn per-vrf export <index>`, with the same
+numbers.
+
+* Two PEs that serve the same VRF can form an **anycast pair**: they are
+  given the same locator prefix and the same function for the VRF, and so
+  advertise one SID. The core sends a packet for it to whichever of the two
+  is nearest, and to the other one when that is gone. Give the two different
+  RDs, so that the remote PEs keep both routes. Both must hold the same
+  routes in the VRF.
+* The range is 1 to 57343 (`0xdfff`). Function 0 is the node SID, and the
+  functions from `0xe000` are for the adjacency SIDs of the IGPs.
+* A commit that gives two VRFs the same function is refused.
+* A configured function is allocated to nothing else. When it is already in
+  use, by another VRF or an EVPN service of this PE, that one moves to a free
+  function.
+* A change takes effect on the running VRF: its routes are advertised again
+  with the new SID, and no CE session resets. Traffic for the old SID is
+  dropped until the remote PEs have the new routes.
+
+`show segment-routing srv6 sid` marks such a SID `explicit`, and an
+allocated one `dynamic`.
 
 Because the SID carries the forwarding semantics, an `encapsulation
 srv6` VRF installs no AF_MPLS decap, and the label field of its VPN NLRI

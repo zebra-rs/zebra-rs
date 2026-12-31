@@ -1163,6 +1163,13 @@ impl ConfigManager {
         self.checked_lines(text, check::maximum_prefix_line)
     }
 
+    /// The configured SRv6 functions of the BGP VRFs among config
+    /// `text`'s lines (`check::vrf_srv6_function`), as callback paths and
+    /// arguments.
+    fn vrf_srv6_function_entries(&self, text: &str) -> Vec<(String, Vec<String>)> {
+        self.checked_lines(text, check::vrf_srv6_function_line)
+    }
+
     /// The discard keywords of the static routes among config `text`'s
     /// lines (`check::static_discard_exclusive`), as callback paths and
     /// arguments.
@@ -1348,6 +1355,18 @@ impl ConfigManager {
                 return Err(anyhow::anyhow!(max_prefix.join("\n")));
             }
             for error in &max_prefix {
+                tracing::warn!("startup config: {error}");
+            }
+        }
+
+        // Two BGP VRFs with one SRv6 function would share a SID. Warned
+        // about at startup, as above: one of them then has no SID.
+        let functions = check::vrf_srv6_function(&self.vrf_srv6_function_entries(&candidate));
+        if !functions.is_empty() {
+            if !startup {
+                return Err(anyhow::anyhow!(functions.join("\n")));
+            }
+            for error in &functions {
                 tracing::warn!("startup config: {error}");
             }
         }
@@ -4363,6 +4382,38 @@ mod save_config_tests {
             "{replaced}"
         );
         assert!(!replaced.contains("nexthop blackhole"), "{replaced}");
+    }
+
+    /// Two BGP VRFs with one SRv6 function are refused at commit
+    /// (`check::vrf_srv6_function`), and so is a function the schema has no
+    /// room for. Two VRFs exchange theirs in a single commit.
+    #[tokio::test]
+    async fn two_bgp_vrfs_with_one_srv6_function_fail_the_commit() {
+        let cm = manager_with_config(&temp_path("vrf-srv6-function"));
+        let mode = cm.modes.get("configure").expect("configure mode");
+        let set = |vrf: &str, function: u32| {
+            cm.execute(
+                mode,
+                &format!("set router bgp vrf {vrf} segment-routing srv6 function {function}"),
+            )
+        };
+        assert_eq!(set("blue", 1).0, ExecCode::Show);
+        assert_eq!(set("red", 57343).0, ExecCode::Show);
+        cm.commit_config().expect("one function a VRF commits");
+
+        assert_eq!(set("red", 1).0, ExecCode::Show);
+        let err = cm.commit_config().expect_err("both have function 1");
+        assert!(
+            err.to_string()
+                .contains("function 1 is set for the VRFs blue, red"),
+            "{err}"
+        );
+        assert_eq!(set("blue", 57343).0, ExecCode::Show);
+        cm.commit_config().expect("exchanged");
+
+        for function in [0, 57344] {
+            assert_ne!(set("red", function).0, ExecCode::Show, "{function}");
+        }
     }
 
     /// `interface <name> ipv4 address dhcp` and a static address on the

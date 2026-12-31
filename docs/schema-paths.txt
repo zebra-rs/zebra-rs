@@ -473,3 +473,6 @@
 /router/bgp/vrf/neighbor/update-source	leaf
 /router/bgp/vrf/rd	leaf
 /router/bgp/vrf/router-id	leaf
+/router/bgp/vrf/segment-routing	container
+/router/bgp/vrf/segment-routing/srv6	container
+/router/bgp/vrf/segment-routing/srv6/function	leaf

@@ -2507,6 +2507,16 @@ impl Rib {
     /// seg6local action, and record the entry in `self.sids` so the
     /// show table reflects it.
     async fn sid_install(&mut self, mut sid: Sid) {
+        // Its owner fixed in the configuration the function it had
+        // allocated: nothing to install.
+        if let Some(held) = self.sids.get_mut(&sid.addr)
+            && held.allocation_type != sid.allocation_type
+            && (held.behavior, held.table_id) == (sid.behavior, sid.table_id)
+            && (&held.owner, &held.locator) == (&sid.owner, &sid.locator)
+        {
+            held.allocation_type = sid.allocation_type;
+            return;
+        }
         let original_ifindex = sid.ifindex;
         if sid.ifindex == 0
             && let Some(ifindex) = self.resolve_sid_ifindex(sid.behavior, sid_next_hop(&sid))

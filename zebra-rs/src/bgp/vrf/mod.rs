@@ -17,7 +17,7 @@ pub mod nht;
 pub mod sid;
 pub mod spawn;
 
-pub use sid::{BgpSidPool, Srv6VrfSid};
+pub use sid::{BGP_SID_FIXED_FIRST, BGP_SID_LAST, BgpSidPool, Srv6VrfSid};
 
 // External consumers (`Bgp` field types, `process_vrf_global_msg`)
 // only reach for the names below. `inst::{BgpVrf, serve_vrf}` and

@@ -6108,6 +6108,10 @@ impl Bgp {
             super::vrf_config::config_vrf_encapsulation,
         );
         self.callback_add(
+            "/router/bgp/vrf/segment-routing/srv6/function",
+            super::vrf_config::config_vrf_srv6_function,
+        );
+        self.callback_add(
             "/router/bgp/vrf/inter-as-hybrid",
             super::vrf_config::config_vrf_inter_as_hybrid,
         );

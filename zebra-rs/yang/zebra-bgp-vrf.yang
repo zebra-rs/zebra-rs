@@ -1019,6 +1019,32 @@ module zebra-bgp-vrf {
           "VPN data-plane encapsulation for routes originated from /
            imported into this VRF.";
       }
+      container segment-routing {
+        ext:help "Segment Routing of this VRF";
+        description
+          "Segment Routing settings of this VRF.";
+        container srv6 {
+          ext:help "SRv6 service SID of this VRF";
+          description
+            "The End.DT46 service SID of a VRF with `encapsulation srv6`.";
+          leaf function {
+            ext:help "Function of the VRF's End.DT46 SID";
+            type uint16 {
+              range "1..57343";
+            }
+            description
+              "The function of the VRF's End.DT46 SID: the 16 bits after
+               the prefix of the `router bgp segment-routing srv6 locator`.
+               With the locator 2001:db8:a::/48, function 4011 (0xfab) is
+               the SID 2001:db8:a:fab::. Without it a free function is
+               allocated, which another PE, or this one after a restart,
+               can come out with differently. PEs that share a locator as
+               an anycast pair are given the same function for a VRF. Two
+               VRFs cannot have the same one. The functions from 57344
+               (0xe000) are for the adjacency SIDs of the IGPs.";
+          }
+        }
+      }
       leaf inter-as-hybrid {
         ext:help "RFC 4364 Inter-AS VPN Option AB re-export";
         type boolean;
