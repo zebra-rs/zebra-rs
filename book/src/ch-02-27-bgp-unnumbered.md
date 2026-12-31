@@ -143,6 +143,20 @@ neighbor's link-local as its next hop) and `show bgp ipv6` holds
 The unnumbered peer appears as `i1` in `show bgp summary`, and as a
 member in `show bgp neighbor-group dynamic`.
 
+## VPN routes
+
+With `vpnv4` or `vpnv6` enabled in the group, the session carries VPN
+routes too. For VPNv4 the Extended Next Hop capability is sent for that
+family as well, since the next hop is an IPv6 address.
+
+* SRv6 VPN routes: see [Over unnumbered
+  sessions](ch-02-05-bgp-l3vpn-srv6.md#over-unnumbered-sessions).
+* MPLS VPN routes that come with a link-local next hop are forwarded to that
+  neighbor on the link of the session. A route like that is passed on with
+  this router's own address and label, so an iBGP neighbor is sent it only
+  where this router has a label for it: set `next-hop-self` for the family,
+  as on any [Option B](ch-02-21-bgp-interas-option-b.md) border router.
+
 ## Changing the family set at runtime
 
 Capability changes apply at the next OPEN exchange, so reshaping a

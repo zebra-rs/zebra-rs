@@ -90,21 +90,21 @@ fn rts(list: &[&str]) -> BTreeSet<RouteDistinguisher> {
     list.iter().map(|s| rt(s)).collect()
 }
 
-type VrfRx = mpsc::UnboundedReceiver<BgpVrfMsg>;
+pub(super) type VrfRx = mpsc::UnboundedReceiver<BgpVrfMsg>;
 
 /// The route-targets of one VRF, per family.
 #[derive(Default, Clone, Copy)]
-struct Rts<'a> {
-    import_v4: &'a [&'a str],
-    export_v4: &'a [&'a str],
-    import_v6: &'a [&'a str],
-    export_v6: &'a [&'a str],
-    import_evpn: &'a [&'a str],
+pub(super) struct Rts<'a> {
+    pub(super) import_v4: &'a [&'a str],
+    pub(super) export_v4: &'a [&'a str],
+    pub(super) import_v6: &'a [&'a str],
+    pub(super) export_v6: &'a [&'a str],
+    pub(super) import_evpn: &'a [&'a str],
 }
 
 /// Register VRF `name` (RD `rd`) with the instance — its task handle, its
 /// RT sets, its config — and return the receiving end of its inbox.
-fn add_vrf(bgp: &mut Bgp, name: &str, rd: &str, rts_: Rts) -> VrfRx {
+pub(super) fn add_vrf(bgp: &mut Bgp, name: &str, rd: &str, rts_: Rts) -> VrfRx {
     let (inbox, rx) = mpsc::unbounded_channel();
     let (show_tx, show_rx) = mpsc::unbounded_channel();
     Box::leak(Box::new(show_rx));

@@ -5257,6 +5257,9 @@ impl Bgp {
             return (local_leak_label(&winner.attr, winner.label), Vec::new());
         }
         let label = winner.label.map(|l| l.label).unwrap_or(0);
+        if let Some(pinned) = super::route::pinned_vpn_transport(winner) {
+            return (label, vec![pinned]);
+        }
         let transport = super::nht::nht_target(&winner.attr)
             .map(|nh| self.nexthop_cache.transport_for(0, nh).to_vec())
             .unwrap_or_default();
@@ -7246,6 +7249,8 @@ impl Bgp {
                 let selected = self.shard.select_best_path_vpn(&rd, p);
                 if let Some(winner) = selected.first() {
                     let label = winner.label.map(|l| l.label).unwrap_or(0);
+                    let pinned = super::route::pinned_vpn_transport(winner);
+                    let transport = pinned.as_ref().map_or(transport, std::slice::from_ref);
                     super::vrf::dispatch_import_v4(
                         &dispatcher,
                         rd,
@@ -7277,6 +7282,8 @@ impl Bgp {
                 let selected = self.shard.select_best_path_vpn_v6(&rd, p);
                 if let Some(winner) = selected.first() {
                     let label = winner.label.map(|l| l.label).unwrap_or(0);
+                    let pinned = super::route::pinned_vpn_transport(winner);
+                    let transport = pinned.as_ref().map_or(transport, std::slice::from_ref);
                     super::vrf::dispatch_import_v6(
                         &dispatcher,
                         rd,
@@ -7906,14 +7913,22 @@ impl Bgp {
                     rib_known_vrfs: &self.rib_known_vrfs,
                     vrf_registry: &self.vrf_registry,
                 };
-                if state.reachable
+                // The winner can be a route pinned to its link, which is not
+                // tracked: `nh` and its state are another candidate's then.
+                let pinned = selected
+                    .first()
+                    .and_then(super::route::pinned_vpn_transport);
+                if (state.reachable || pinned.is_some())
                     && let Some(winner) = selected.first()
                 {
                     let label = winner.label.map(|l| l.label).unwrap_or(0);
-                    let transport = top
-                        .nexthop_cache
-                        .as_deref()
-                        .map_or(&[][..], |c| c.transport_for(vrf_id, nh));
+                    let transport = match &pinned {
+                        Some(pinned) => std::slice::from_ref(pinned),
+                        None => top
+                            .nexthop_cache
+                            .as_deref()
+                            .map_or(&[][..], |c| c.transport_for(vrf_id, nh)),
+                    };
                     super::vrf::dispatch_import_v4(
                         &dispatcher,
                         *rd,
@@ -7977,14 +7992,22 @@ impl Bgp {
                     rib_known_vrfs: &self.rib_known_vrfs,
                     vrf_registry: &self.vrf_registry,
                 };
-                if state.reachable
+                // The winner can be a route pinned to its link, which is not
+                // tracked: `nh` and its state are another candidate's then.
+                let pinned = selected
+                    .first()
+                    .and_then(super::route::pinned_vpn_transport);
+                if (state.reachable || pinned.is_some())
                     && let Some(winner) = selected.first()
                 {
                     let label = winner.label.map(|l| l.label).unwrap_or(0);
-                    let transport = top
-                        .nexthop_cache
-                        .as_deref()
-                        .map_or(&[][..], |c| c.transport_for(vrf_id, nh));
+                    let transport = match &pinned {
+                        Some(pinned) => std::slice::from_ref(pinned),
+                        None => top
+                            .nexthop_cache
+                            .as_deref()
+                            .map_or(&[][..], |c| c.transport_for(vrf_id, nh)),
+                    };
                     super::vrf::dispatch_import_v6(
                         &dispatcher,
                         *rd,
@@ -11043,6 +11066,10 @@ mod enhe_pool_tests;
 #[cfg(test)]
 #[path = "tests/v6_link_local_pin.rs"]
 mod v6_link_local_pin_tests;
+
+#[cfg(test)]
+#[path = "tests/vpn_link_local.rs"]
+mod vpn_link_local_tests;
 
 #[cfg(test)]
 #[path = "tests/replica_flags.rs"]

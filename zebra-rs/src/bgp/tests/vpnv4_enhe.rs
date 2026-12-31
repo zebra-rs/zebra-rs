@@ -1,6 +1,7 @@
 use super::*;
 use crate::bgp::route::{BgpRib, BgpRibType, SyncCtx, VpnNexthop, route_update_ipv4};
 use bgp_packet::{BgpNexthop, Label, RouteDistinguisher, Vpnv4Nexthop};
+use std::net::Ipv6Addr;
 
 fn advertised(peer: &mut Peer) -> Option<CapExtendedNextHop> {
     let bytes = build_open_packet(peer);
@@ -49,24 +50,24 @@ async fn vpnv4_on_an_ipv4_peer_advertises_the_vpn_tuple() {
     );
 }
 
-/// An unnumbered peer is not offered the VPNv4 tuple: its next-hop
-/// would be a link-local address, which a VPNv4 next-hop cannot carry
-/// with its interface.
+/// An unnumbered peer is offered the VPNv4 tuple next to the IPv4 one.
 #[tokio::test]
-async fn unnumbered_peer_advertises_only_the_unicast_tuple() {
+async fn an_unnumbered_peer_advertises_the_tuples_of_the_families_it_has() {
+    let unicast = ExtendedNextHopValue::new(Afi::Ip, Safi::Unicast, Afi::Ip6);
+    let vpn = ExtendedNextHopValue::new(Afi::Ip, Safi::MplsVpn, Afi::Ip6);
     let mut peer = test_peer(false);
     peer.address = "fe80::1".parse().unwrap();
     peer.origin = PeerOrigin::Interface { ifindex: 1 };
     peer.config
         .mp
         .set(AfiSafi::new(Afi::Ip, Safi::Unicast), true);
+    assert_eq!(advertised(&mut peer).unwrap().values, [unicast]);
     peer.config
         .mp
         .set(AfiSafi::new(Afi::Ip, Safi::MplsVpn), true);
-    assert_eq!(
-        advertised(&mut peer).unwrap().values,
-        [ExtendedNextHopValue::new(Afi::Ip, Safi::Unicast, Afi::Ip6)]
-    );
+    assert_eq!(advertised(&mut peer).unwrap().values, [unicast, vpn]);
+    peer.config.mp.remove(&AfiSafi::new(Afi::Ip, Safi::Unicast));
+    assert_eq!(advertised(&mut peer).unwrap().values, [vpn]);
 }
 
 #[tokio::test]
@@ -181,4 +182,116 @@ fn rewritten_next_hop_is_sent_without_enhe() {
     let rib = vpnv4_row(BgpRibType::IBGP, &BgpAttr::default(), pe);
     let local = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 1));
     assert_eq!(sent_nexthop(&ctx(false), &rib), Some(local));
+}
+
+fn v6(addr: &str) -> Ipv6Addr {
+    addr.parse().unwrap()
+}
+
+/// An SRv6 route with the service SID of a remote PE.
+fn srv6_attr() -> BgpAttr {
+    BgpAttr {
+        prefix_sid: Some(crate::bgp::inst::srv6_l3_service_prefix_sid(
+            v6("2001:db8:1:40::"),
+            None,
+            19, // End.DT4
+        )),
+        ..Default::default()
+    }
+}
+
+/// Over a session between link-locals an eBGP neighbor is sent our
+/// link-local, not the locator: FRR looks up no next-hop of a single-hop
+/// eBGP session that is not on the link.
+#[test]
+fn srv6_vpnv4_over_link_locals_is_sent_with_our_link_local() {
+    let locator = IpAddr::V6(v6("2001:db8:1::"));
+    let ours = v6("fe80::9");
+    let own = vpnv4_row(BgpRibType::Originated, &srv6_attr(), locator);
+    let relayed = vpnv4_row(BgpRibType::EBGP, &srv6_attr(), locator);
+
+    let mut ebgp = ctx(true);
+    ebgp.local_addr_v4 = None;
+    ebgp.local_addr_v6 = Some(ours);
+    assert_eq!(sent_nexthop(&ebgp, &own), Some(ours.into()));
+    assert_eq!(sent_nexthop(&ebgp, &relayed), Some(ours.into()));
+
+    // The knob keeps the next-hop of a route that is passed on.
+    ebgp.vpnv4_next_hop_unchanged = true;
+    assert_eq!(sent_nexthop(&ebgp, &own), Some(ours.into()));
+    assert_eq!(sent_nexthop(&ebgp, &relayed), Some(locator));
+
+    // An iBGP neighbor looks the locator up in the IGP.
+    let mut ibgp = rr_client_ctx(true);
+    ibgp.local_addr_v4 = None;
+    ibgp.local_addr_v6 = Some(ours);
+    assert_eq!(sent_nexthop(&ibgp, &own), Some(locator));
+
+    // So does a neighbor on a session between global addresses.
+    let mut numbered = ctx(true);
+    numbered.local_addr_v4 = None;
+    numbered.local_addr_v6 = Some(v6("2001:db8::9"));
+    assert_eq!(sent_nexthop(&numbered, &own), Some(locator));
+}
+
+/// The link-local of another router is not passed on, whatever the
+/// neighbor and the knobs: it gets our end of its session.
+#[test]
+fn a_received_link_local_next_hop_is_never_passed_on() {
+    let rib = vpnv4_row(BgpRibType::EBGP, &srv6_attr(), v6("fe80::1").into());
+    let local_v4 = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 1));
+    for ours in ["fe80::9", "2001:db8::9"].map(v6) {
+        for mut to in [ctx(true), rr_client_ctx(true)] {
+            // Over IPv4 the session has no other address, and an IPv4
+            // next-hop needs no extended next-hop.
+            to.vpnv4_enhe = false;
+            assert_eq!(sent_nexthop(&to, &rib), Some(local_v4));
+            to.vpnv4_enhe = true;
+            to.local_addr_v4 = None;
+            to.local_addr_v6 = Some(ours);
+            for unchanged in [false, true] {
+                to.vpnv4_next_hop_unchanged = unchanged;
+                assert_eq!(sent_nexthop(&to, &rib), Some(ours.into()));
+            }
+        }
+    }
+}
+
+/// Without a SID the label has to be ours too, so a router that has given
+/// the route none does not send it.
+#[test]
+fn an_mpls_route_with_a_link_local_next_hop_needs_our_label() {
+    let mut rib = vpnv4_row(BgpRibType::EBGP, &BgpAttr::default(), v6("fe80::1").into());
+    assert_eq!(sent_nexthop(&rr_client_ctx(true), &rib), None);
+    assert_eq!(sent_nexthop(&ctx(true), &rib), None);
+    rib.local_label = Some(1000);
+    let local = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 1));
+    assert_eq!(sent_nexthop(&rr_client_ctx(true), &rib), Some(local));
+    assert_eq!(sent_nexthop(&ctx(true), &rib), Some(local));
+
+    let mut client = test_peer(false);
+    client.peer_type = PeerType::IBGP;
+    assert_eq!(label_sent(&client, &rib), 1000);
+}
+
+fn label_sent(peer: &Peer, rib: &BgpRib) -> u32 {
+    crate::bgp::route::Vpnv4LabelRule::of(peer).label(rib).label
+}
+
+/// The label of an SRv6 route is a part of the SID. A router that passes
+/// the route on, with its own address as the next-hop or not, keeps it.
+#[tokio::test]
+async fn an_srv6_route_keeps_its_label_through_a_transit_router() {
+    let mut ebgp = test_peer(false);
+    ebgp.peer_type = PeerType::EBGP;
+    let pe = IpAddr::V6(v6("2001:db8::3"));
+    let mut mpls = vpnv4_row(BgpRibType::EBGP, &BgpAttr::default(), pe);
+    mpls.local_label = Some(1000);
+    assert_eq!(label_sent(&ebgp, &mpls), 1000);
+
+    for nhop in [pe, v6("fe80::1").into()] {
+        let mut srv6 = vpnv4_row(BgpRibType::EBGP, &srv6_attr(), nhop);
+        srv6.local_label = Some(1000);
+        assert_eq!(label_sent(&ebgp, &srv6), 16);
+    }
 }

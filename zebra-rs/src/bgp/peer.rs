@@ -2340,6 +2340,10 @@ impl Peer {
                 IpAddr::V4(v4) => Some(v4),
                 _ => None,
             }),
+            local_addr_v6: self.param.local_addr.and_then(|sa| match sa.ip() {
+                IpAddr::V6(v6) => Some(v6),
+                _ => None,
+            }),
             router_id,
             remote_id: self.remote_id,
             remote_address: self.address,
@@ -4598,19 +4602,19 @@ fn build_open_packet(peer: &mut Peer) -> BytesMut {
     // Skipped when IPv4 unicast is disabled on the peer (e.g. via the
     // neighbor-group's `afi-safi ipv4 enabled false`).
     //
-    // VPNv4 over an IPv6 next-hop (an SRv6 L3VPN, RFC 9252): every
-    // numbered peer with VPNv4 enabled, whatever its transport, since
-    // without the tuple a peer may not send such a route (RFC 8950 §4),
-    // and zebra-rs sends one only to a peer that advertised it
-    // (`SyncCtx::vpnv4_enhe`). Not on an unnumbered peer: its next-hop
-    // would be a link-local address, which the VPNv4 next-hop cannot
-    // carry with its interface.
+    // VPNv4 over an IPv6 next-hop (an SRv6 L3VPN, RFC 9252): every peer
+    // with VPNv4 enabled, whatever its transport, since without the tuple
+    // a peer may not send such a route (RFC 8950 §4), and zebra-rs sends
+    // one only to a peer that advertised it (`SyncCtx::vpnv4_enhe`). An
+    // unnumbered peer may send its link-local as the next-hop: a route
+    // with an SRv6 service SID is forwarded by the SID, and one without is
+    // pinned to the interface of the session (`vpn_link_local_egress`).
     let unnumbered = matches!(peer.origin, PeerOrigin::Interface { .. });
     let mut next_hops = Vec::new();
     if unnumbered && peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::Unicast)) {
         next_hops.push(ExtendedNextHopValue::new(Afi::Ip, Safi::Unicast, Afi::Ip6));
     }
-    if !unnumbered && peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::MplsVpn)) {
+    if peer.config.mp.has(&AfiSafi::new(Afi::Ip, Safi::MplsVpn)) {
         next_hops.push(ExtendedNextHopValue::new(Afi::Ip, Safi::MplsVpn, Afi::Ip6));
     }
     if !next_hops.is_empty() {
