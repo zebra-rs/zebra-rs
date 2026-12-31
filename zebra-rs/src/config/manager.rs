@@ -5759,6 +5759,36 @@ mod yang_load_tests {
         }
     }
 
+    /// `router bgp vrf X domain-id`: a DOMAIN-ID is a 4-octet and a 2-octet
+    /// number (RFC 10039), and another value is refused where it is typed.
+    #[test]
+    fn bgp_vrf_domain_id_takes_two_numbers() {
+        use crate::config::ExecCode;
+        use crate::config::parse::{State, parse};
+        use libyang::to_entry;
+
+        let mut yang = YangStore::new();
+        yang.add_path(concat!(env!("CARGO_MANIFEST_DIR"), "/yang"));
+        yang.read_with_resolve("configure").unwrap();
+        yang.identity_resolve();
+        let entry = to_entry(&yang, yang.find_module("configure").unwrap());
+        for (value, taken) in [
+            ("6500:1", true),
+            ("0:0", true),
+            ("4294967295:65535", true),
+            ("4294967296:1", false),
+            ("6500:65536", false),
+            ("6500", false),
+            ("192.0.2.1:1", false),
+        ] {
+            for side in ["evpn", "vpn", "local"] {
+                let cmd = format!("set router bgp vrf red domain-id {side} {value}");
+                let (code, _, _) = parse(&cmd, entry.clone(), None, State::new());
+                assert_eq!(code == ExecCode::Success, taken, "{cmd}");
+            }
+        }
+    }
+
     /// `update-source` (and its IETF spelling `transport local-address`)
     /// takes an interface name beside an address, on a neighbor, on a
     /// neighbor-group and on a per-VRF neighbor. The name arm has a

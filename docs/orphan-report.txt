@@ -26,8 +26,8 @@ in src/bgp/config.rs (an empty relative path, easy to miss when
 grepping for registrations), and it creates/tears down the peer when
 the list entry itself is set/deleted.
 
-Total settable schema nodes: 427
-Handled: 409
+Total settable schema nodes: 430
+Handled: 412
 Orphans: 6
 
 Note: these orphans have no config callback but are kept intentionally.

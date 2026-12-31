@@ -309,6 +309,9 @@
 /router/bgp/vrf/afi-safi/mup/segment/mup-ext-comm
 /router/bgp/vrf/afi-safi/mup/segment/prefix
 /router/bgp/vrf/bmp/target
+/router/bgp/vrf/domain-id/evpn
+/router/bgp/vrf/domain-id/local
+/router/bgp/vrf/domain-id/vpn
 /router/bgp/vrf/encapsulation
 /router/bgp/vrf/gateway-pe
 /router/bgp/vrf/inter-as-hybrid

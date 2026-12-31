@@ -1,6 +1,6 @@
 //! D-PATH (RFC 10039 §4, type 36): the wire format, and what an UPDATE that
 //! carries it wrongly comes to.
-use bgp_packet::{AttrEmitter, BgpAttr, DPath, ParseBe, UpdatePacket};
+use bgp_packet::{AttrEmitter, BgpAttr, DPath, DPathDomain, ParseBe, UpdatePacket};
 use bytes::BytesMut;
 
 /// `{length=2, <6500:2:IPVPN>, <6500:1:EVPN>}`, the example of RFC 10039 §4.
@@ -176,4 +176,37 @@ fn a_route_of_another_family_is_treat_as_withdraw() {
     assert!(parse(&d_path_tlv(&TWO), &classic).treat_as_withdraw);
     let both = [d_path_tlv(&TWO), mp_reach(VPNV4)].concat();
     assert!(parse(&both, &classic).treat_as_withdraw);
+}
+
+/// §4, point 1: a domain goes in front, and in a new segment when the first
+/// one has 255.
+#[test]
+fn a_domain_is_put_in_front() {
+    let domain = |local, safi_type| DPathDomain {
+        global: 6500,
+        local,
+        safi_type,
+    };
+    let value = |d_path: &DPath| {
+        let mut buf = BytesMut::new();
+        d_path.emit(&mut buf);
+        assert_eq!(d_path.len(), Some(buf.len()));
+        buf.to_vec()
+    };
+    let mut path = DPath::new(domain(1, 70));
+    path.prepend(domain(2, 128));
+    assert_eq!(value(&path), TWO);
+
+    let mut path = DPath::new(domain(1, 70));
+    for _ in 1..255 {
+        path.prepend(domain(1, 70));
+    }
+    assert_eq!(value(&path).len(), 1 + 255 * 7);
+    path.prepend(domain(2, 128));
+    path.prepend(domain(3, 0));
+    let bytes = value(&path);
+    assert_eq!(bytes[..8], [2, 0, 0, 0x19, 0x64, 0, 3, 0]);
+    assert_eq!(bytes[15], 255);
+    assert_eq!(bytes.len(), 1 + 2 * 7 + 1 + 255 * 7);
+    assert_eq!(d_path(&bytes), path);
 }

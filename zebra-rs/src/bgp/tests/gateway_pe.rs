@@ -311,3 +311,71 @@ fn each_table_is_imported_by_its_own_route_targets() {
         assert_eq!(asked, rts(&["65000:1", "65000:4000"]));
     }
 }
+
+/// The task is told of a `domain-id` while it runs: it does not start again,
+/// and the routes go out with the domain. With one of the two sides alone,
+/// or `inter-as-hybrid`, D-PATH is not used.
+#[tokio::test]
+async fn a_change_of_the_domains_reaches_the_running_task() {
+    use crate::bgp::vrf::{BgpGlobalMsg, DomainIds, ImportSource};
+    let mut cfg = gateway(BgpVrfEncapsulation::Srv6);
+    let groups = Default::default();
+    let ids = DomainIds {
+        evpn: Some("6500:1".parse().unwrap()),
+        vpn: Some("6500:2".parse().unwrap()),
+        local: Some("6500:100".parse().unwrap()),
+    };
+    let off = cfg.clone();
+    cfg.domain_ids = ids;
+    assert!(cfg.domains().is_some());
+    assert!(runtime_structure_eq(&off, &groups, &cfg, &groups));
+    for unused in [
+        BgpVrfConfig {
+            inter_as_hybrid: true,
+            ..cfg.clone()
+        },
+        BgpVrfConfig {
+            gateway_pe: false,
+            ..cfg.clone()
+        },
+    ] {
+        assert_eq!(unused.domains(), None);
+    }
+
+    let mut bgp = exporting(off.clone(), true);
+    let known = bgp.rib_known_vrfs.get_mut("red").unwrap();
+    known.import_rts_v4 = rts(&["65000:1"]);
+    let label = bgp.vrf_registry["red"].label;
+    // A route the task holds, which it exports on a change.
+    let held = crate::bgp::vrf::msg::BgpVrfMsg::ImportV4 {
+        rd: rd(),
+        source: ImportSource::Evpn,
+        prefix: "10.9.0.0/24".parse().unwrap(),
+        attr: Default::default(),
+        label: 0,
+        transport: vec![crate::rib::nht::ResolvedNexthop {
+            addr: "192.0.2.1".parse().unwrap(),
+            ifindex: 2,
+            labels: Vec::new(),
+            segs: Vec::new(),
+            seg_encap: None,
+        }],
+    };
+    bgp.vrf_registry["red"].inbox.send(held).unwrap();
+    for (after, want) in [(cfg, Some("6500:1:EVPN")), (off, None)] {
+        bgp.vrf_commit_baseline.clone_from(&bgp.vrfs);
+        bgp.vrfs.insert("red".to_string(), after);
+        bgp.apply_vrf_commit_diff();
+        loop {
+            let wait = std::time::Duration::from_secs(5);
+            let msg = tokio::time::timeout(wait, bgp.vrf_global_rx.recv()).await;
+            if let BgpGlobalMsg::Export { attr, .. } = msg.expect("an export").unwrap() {
+                let d_path = attr.d_path.map(|d| d.to_string());
+                if d_path.as_deref() == want {
+                    break;
+                }
+            }
+        }
+        assert_eq!(bgp.vrf_registry["red"].label, label, "the same task");
+    }
+}

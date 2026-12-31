@@ -417,6 +417,10 @@
 /router/bgp/vrf/afi-safi/mup/segment/prefix	leaf
 /router/bgp/vrf/bmp	container
 /router/bgp/vrf/bmp/target	list keys=name
+/router/bgp/vrf/domain-id	container
+/router/bgp/vrf/domain-id/evpn	leaf
+/router/bgp/vrf/domain-id/local	leaf
+/router/bgp/vrf/domain-id/vpn	leaf
 /router/bgp/vrf/encapsulation	leaf
 /router/bgp/vrf/evpn	container
 /router/bgp/vrf/evpn/advertise-ipv4	leaf

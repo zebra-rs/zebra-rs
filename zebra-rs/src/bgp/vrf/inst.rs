@@ -28,6 +28,7 @@ use super::super::shard::BgpShard;
 use super::super::store::BgpAttrStore;
 use super::super::update_group::UpdateGroupMap;
 use super::super::vrf_config::Reexport;
+use super::domains::Domains;
 use super::msg::{BgpGlobalMsg, BgpVrfMsg, ExportTo, ImportSource};
 use super::policy::{
     PolicyRoute, VrfPolicies, VrfPolicyDir, VrfPolicyNames, VrfPolicyTable, VrfPolicyUse,
@@ -199,6 +200,8 @@ pub struct BgpVrf {
     /// originating VRF is excluded) and by eBGP AS-path. None by default,
     /// so an ordinary VRF's behaviour is unchanged.
     pub reexport: Reexport,
+    /// The domains the VRF uses D-PATH with ([`BgpVrfMsg::Domains`]).
+    pub domains: Option<Domains>,
     /// The import and export policies of the VRF ([`BgpVrfMsg::Policies`]).
     pub policies: Arc<VrfPolicies>,
     /// Dedup pool for `BgpAttr` instances seen by this VRF's
@@ -439,6 +442,8 @@ pub struct VrfExporter {
     /// Which of the routes it imports the VRF exports. An ordinary VRF
     /// exports none (see [`vrf_export_best_v4`]).
     pub reexport: Reexport,
+    /// The domains the VRF uses D-PATH with, if it does.
+    pub domains: Option<Domains>,
     /// The VRF's policies, of which the export ones say what goes to each
     /// table, and as what.
     pub policies: Arc<VrfPolicies>,
@@ -549,6 +554,10 @@ impl<'a> Exported<'a> {
 /// exports its best own candidate instead, or nothing. An `inter-as-hybrid`
 /// or `gateway-pe` VRF does so on purpose, to the tables [`Reexport`] names
 /// for where the route came from, and without its route targets.
+///
+/// With D-PATH (`VrfExporter::domains`), a route gets the domain it leaves,
+/// and an import that has crossed one of the VRF's already is exported to
+/// neither table (RFC 10039 §4, point 4).
 fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
     exporter: &VrfExporter,
     selected: &'a [BgpRib],
@@ -557,15 +566,21 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
     let Some(winner) = selected.first() else {
         return vec![(ExportTo::Both, None)];
     };
+    let leave = |mut attr: Cow<'a, bgp_packet::BgpAttr>, from| {
+        if let Some(domains) = &exporter.domains {
+            domains.leave(attr.to_mut(), from);
+        }
+        attr
+    };
     if !winner.vrf_imported {
-        let own = Exported::new(winner, Cow::Borrowed(&winner.attr));
+        let own = Exported::new(winner, leave(Cow::Borrowed(&winner.attr), None));
         return vec![(ExportTo::Both, Some(own))];
     }
     let from = import_source_of(winner.remote_id);
     let export = |reexported: bool| {
         if reexported {
-            let attr = attr_without_route_targets(&winner.attr);
-            return Some(Exported::new(winner, Cow::Owned(attr)));
+            let attr = Cow::Owned(attr_without_route_targets(&winner.attr));
+            return Some(Exported::new(winner, leave(attr, Some(from))));
         }
         let own: Vec<BgpRib> = candidates
             .iter()
@@ -577,11 +592,12 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
         }
         let (best, _) = super::super::route::LocalRibTable::<P>::best_candidate(&own);
         let attr = Cow::Owned((*own[best].attr).clone());
-        Some(Exported::new(&own[best], attr))
+        Some(Exported::new(&own[best], leave(attr, None)))
     };
+    let looped = exporter.domains.is_some_and(|d| d.looped(&winner.attr));
     let (vpn, evpn) = (
-        exporter.reexport.to_vpn(from),
-        exporter.reexport.to_evpn(from),
+        !looped && exporter.reexport.to_vpn(from),
+        !looped && exporter.reexport.to_evpn(from),
     );
     if vpn == evpn {
         return vec![(ExportTo::Both, export(vpn))];
@@ -1017,6 +1033,7 @@ impl BgpVrf {
             label,
             // Default none; `spawn_bgp_vrf` sets it from the VRF config.
             reexport: Reexport::default(),
+            domains: None,
             policies: Default::default(),
             attr_store: BgpAttrStore::new(),
             update_groups: super::super::update_group::empty_map(),
@@ -1784,6 +1801,19 @@ impl BgpVrf {
         }
         for at in gone.into_keys().filter(|at| !names.contains_key(at)) {
             self.policy_changed(at);
+        }
+    }
+
+    /// The VRF joins `domains` now: the routes it exports are sent once
+    /// more, with another D-PATH, and those that are looped now are not.
+    pub fn set_domains(&mut self, domains: Option<Domains>) {
+        self.domains = domains;
+        for table in [
+            VrfPolicyTable::Ipv4,
+            VrfPolicyTable::Ipv6,
+            VrfPolicyTable::Evpn,
+        ] {
+            self.reexport_table(table, |_| true);
         }
     }
 
@@ -2730,13 +2760,7 @@ impl BgpVrf {
                 // `global_tx` the per-VRF runtime already holds;
                 // we wrap it with the VRF name so the receiver
                 // can resolve RD/RT.
-                let exporter = VrfExporter {
-                    name: self.name.clone(),
-                    tx: self.global_tx.clone(),
-                    label: self.label,
-                    reexport: self.reexport,
-                    policies: self.policies.clone(),
-                };
+                let exporter = self.exporter();
                 let mut top = BgpTop {
                     router_id: &self.router_id,
                     srv6_ipv6_export: None,
@@ -3967,6 +3991,7 @@ impl BgpVrf {
             tx: self.global_tx.clone(),
             label: self.label,
             reexport: self.reexport,
+            domains: self.domains,
             policies: self.policies.clone(),
         }
     }
@@ -4562,6 +4587,7 @@ impl BgpVrf {
             }
             BgpVrfMsg::Snmp(path) => self.set_snmp_context(path),
             BgpVrfMsg::Policies(names) => self.set_policies(&names),
+            BgpVrfMsg::Domains(domains) => self.set_domains(domains),
             BgpVrfMsg::Reexport(table) => self.reexport_table(table, |_| true),
             BgpVrfMsg::Tracing(tracing) => {
                 // Instance-wide tracing config changed. Purely a
@@ -4917,6 +4943,10 @@ mod ce_import_fallback_tests;
 #[cfg(test)]
 #[path = "tests/gateway_pe.rs"]
 mod gateway_pe_tests;
+
+#[cfg(test)]
+#[path = "tests/domains.rs"]
+mod domains_tests;
 
 #[cfg(test)]
 #[path = "tests/policy.rs"]
@@ -7145,6 +7175,7 @@ mod tests {
             tx,
             label: 42,
             reexport: Reexport::default(),
+            domains: None,
             policies: Default::default(),
         };
         let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
@@ -7179,6 +7210,7 @@ mod tests {
             tx,
             label: 17,
             reexport: Reexport::default(),
+            domains: None,
             policies: Default::default(),
         };
         let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
