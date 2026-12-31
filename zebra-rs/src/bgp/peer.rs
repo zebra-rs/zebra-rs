@@ -5186,6 +5186,10 @@ pub fn apply_soft_in_peer(bgp: &mut Bgp, peer_idx: usize) {
         .map(|af| (u16::from(af.afi), u8::from(af.safi)))
         .collect();
     if soft_in {
+        let import_dispatcher = super::vrf::VrfImportDispatcher {
+            rib_known_vrfs: &bgp.rib_known_vrfs,
+            vrf_registry: &bgp.vrf_registry,
+        };
         let mut bgp_ref = BgpTop {
             router_id: &bgp.router_id,
             srv6_ipv6_export: bgp.srv6_ipv6_export.as_ref(),
@@ -5200,7 +5204,8 @@ pub fn apply_soft_in_peer(bgp: &mut Bgp, peer_idx: usize) {
             color_policy: Some(&bgp.color_policy),
             flex_algo_routes: Some(&bgp.flex_algo_routes),
             flex_algo_srv6_routes: Some(&bgp.flex_algo_srv6_routes),
-            vrf_import: None,
+            // The VRFs follow what the policy makes of a VPN route.
+            vrf_import: Some(&import_dispatcher),
             // The replay tracks next hops as ingest does: a route the old
             // policy denied, or a next hop the new one sets.
             nexthop_cache: Some(&mut bgp.nexthop_cache),

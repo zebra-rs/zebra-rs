@@ -1,0 +1,35 @@
+# ce (AS 65001): sends one prefix of each family to pe1's VRF red.
+interface:
+- if-name: pe1
+  ipv4:
+    address: 10.0.1.2/24
+  ipv6:
+    address: 2001:db8:1::2/64
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.1.2
+    timer:
+      adv-interval:
+        ebgp: 0
+    neighbor:
+    - remote-address: 10.0.1.1
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+    - remote-address: 2001:db8:1::1
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: ipv6
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      network:
+      - prefix: 10.1.0.0/24
+    - name: ipv6
+      network:
+      - prefix: 2001:db8:a::/64

@@ -1326,7 +1326,7 @@ impl BgpShard {
         out
     }
 
-    /// Shard half of `route_soft_in_peer_table` (v4-unicast soft-reconfig):
+    /// Shard half of `route_soft_in_peer_v4` (v4-unicast soft-reconfig):
     /// re-apply the peer's current inbound policy — the replicated
     /// `in_policy` snapshot, identical to what `compute_policy` consults —
     /// to every stored v4-unicast Adj-RIB-In row, and report the best-path

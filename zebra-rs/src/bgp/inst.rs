@@ -11122,6 +11122,10 @@ mod enhe_pool_tests;
 mod v6_link_local_pin_tests;
 
 #[cfg(test)]
+#[path = "tests/soft_in_vpn.rs"]
+mod soft_in_vpn_tests;
+
+#[cfg(test)]
 #[path = "tests/vpn_link_local.rs"]
 mod vpn_link_local_tests;
 

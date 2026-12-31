@@ -670,6 +670,90 @@ pub fn dispatch_withdraw_import_v4(
     }
 }
 
+/// Withdraw `(rd, prefix)` from the VRFs that may have imported it by a
+/// route-target it no longer has. `winner` is the best path as it is now,
+/// if any, and `others` are the paths it could have been before: the ones
+/// replaced or removed, and the candidates. The VRFs that import `winner`
+/// are left alone, and one that has nothing of the route ignores this.
+pub fn dispatch_leave_v4<'r>(
+    dispatcher: &VrfImportDispatcher<'_>,
+    rd: bgp_packet::RouteDistinguisher,
+    prefix: ipnet::Ipv4Net,
+    winner: Option<&super::super::route::BgpRib>,
+    others: impl Iterator<Item = &'r super::super::route::BgpRib>,
+) {
+    let targets = |rib: &super::super::route::BgpRib| {
+        super::super::inst::import_targets(
+            dispatcher.rib_known_vrfs,
+            ImportSource::Vpn,
+            &rib.attr.ecom,
+            None,
+        )
+    };
+    let mut left = std::collections::BTreeSet::new();
+    for rib in others {
+        // The usual case, which costs no look-up: the same route-targets.
+        if winner.is_none_or(|winner| winner.attr.ecom != rib.attr.ecom) {
+            left.extend(targets(rib));
+        }
+    }
+    if left.is_empty() {
+        return;
+    }
+    for name in winner.map(targets).unwrap_or_default() {
+        left.remove(&name);
+    }
+    for name in left {
+        if let Some(handle) = dispatcher.vrf_registry.get(&name) {
+            let _ = handle.inbox.send(BgpVrfMsg::WithdrawImport {
+                rd,
+                source: ImportSource::Vpn,
+                prefix,
+            });
+        }
+    }
+}
+
+/// VPNv6 counterpart of [`dispatch_leave_v4`].
+pub fn dispatch_leave_v6<'r>(
+    dispatcher: &VrfImportDispatcher<'_>,
+    rd: bgp_packet::RouteDistinguisher,
+    prefix: ipnet::Ipv6Net,
+    winner: Option<&super::super::route::BgpRib>,
+    others: impl Iterator<Item = &'r super::super::route::BgpRib>,
+) {
+    let targets = |rib: &super::super::route::BgpRib| {
+        super::super::inst::import_targets_v6(
+            dispatcher.rib_known_vrfs,
+            ImportSource::Vpn,
+            &rib.attr.ecom,
+            None,
+        )
+    };
+    let mut left = std::collections::BTreeSet::new();
+    for rib in others {
+        // The usual case, which costs no look-up: the same route-targets.
+        if winner.is_none_or(|winner| winner.attr.ecom != rib.attr.ecom) {
+            left.extend(targets(rib));
+        }
+    }
+    if left.is_empty() {
+        return;
+    }
+    for name in winner.map(targets).unwrap_or_default() {
+        left.remove(&name);
+    }
+    for name in left {
+        if let Some(handle) = dispatcher.vrf_registry.get(&name) {
+            let _ = handle.inbox.send(BgpVrfMsg::WithdrawImportV6 {
+                rd,
+                source: ImportSource::Vpn,
+                prefix,
+            });
+        }
+    }
+}
+
 /// VPNv6 counterpart of [`dispatch_import_v4`] — fan a VPNv6 route out
 /// to every VRF whose `import_rts_v6` intersects the route's RTs
 /// (minus `skip_vrf`).
@@ -1862,7 +1946,7 @@ impl BgpVrf {
             return;
         }
         // Soft-in replays CE-learned routes, which must re-export to VPNv4:
-        // `route_soft_in_peer_table`'s deny branch calls `route_ipv4_withdraw`,
+        // `route_soft_in_peer_v4`'s deny branch calls `route_ipv4_withdraw`,
         // whose `vrf_emit_withdraw` fires only when `vrf_export` is `Some`.
         // Mirror the FSM `process_msg` path (a real `VrfExporter`) rather than
         // the import fan-out's `None`. Soft-out only re-advertises to CE peers
@@ -7551,6 +7635,23 @@ mod tests {
             saw_withdraw,
             "deny-on-edit emitted a VPNv4 WithdrawExport for the dropped route"
         );
+
+        // Permitted again, it is exported again.
+        // (Its next hop is on no subnet here, so do not ask for it.)
+        vrf.local_rib.vrf_nexthops = None;
+        let mut permit = PrefixSet::default();
+        permit.insert(prefix.into(), PrefixSetEntry::default());
+        vrf.process_policy_msg(PolicyRx::PrefixSet {
+            name: "ce-in".to_string(),
+            ident: peer_policy_ident(peer_idx, Some(v4u)),
+            policy_type: PolicyType::PrefixSetIn,
+            prefix_set: Some(permit),
+        });
+        let mut saw_export = false;
+        while let Ok(msg) = global_rx.try_recv() {
+            saw_export |= matches!(msg, BgpGlobalMsg::Export { prefix: p, .. } if p == prefix);
+        }
+        assert!(saw_export, "permit-on-edit exports the route");
         assert!(
             vrf.peers
                 .get(&addr)
