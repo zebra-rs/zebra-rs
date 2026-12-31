@@ -11,6 +11,7 @@
 //! import from the global VPNv4 Loc-RIB across the
 //! `BgpGlobalMsg` / `BgpVrfMsg` channels.
 
+pub mod follow;
 pub mod inst;
 pub mod msg;
 pub mod nht;
@@ -25,11 +26,10 @@ pub use sid::{BGP_SID_FIXED_FIRST, BGP_SID_LAST, BgpSidPool, SidUser, Srv6VrfSid
 // only reach for the names below. `inst::{BgpVrf, serve_vrf}` and
 // `msg::BgpVrfMsg` stay internal — they're constructed / consumed
 // inside `vrf::spawn` only.
+pub use follow::{VpnRouteChange, vpn_import_transport, vpn_import_uses};
 pub use inst::{
-    VrfExporter, VrfImportDispatcher, dispatch_import_v4, dispatch_import_v6, dispatch_leave_v4,
-    dispatch_leave_v6, dispatch_mup, dispatch_mup_segment, dispatch_mup_session,
-    dispatch_withdraw_import_v4, dispatch_withdraw_import_v6, vrf_export_best_v4,
-    vrf_export_best_v6, withdraw_mup_segment, withdraw_mup_session,
+    VrfExporter, VrfImportDispatcher, dispatch_mup, dispatch_mup_segment, dispatch_mup_session,
+    vrf_export_best_v4, vrf_export_best_v6, withdraw_mup_segment, withdraw_mup_session,
 };
 #[cfg(test)]
 pub use msg::ExportTo;

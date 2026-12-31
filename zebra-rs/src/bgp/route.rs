@@ -3168,17 +3168,6 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         true
     }
 
-    /// A representative candidate's attr for `prefix`. Used by the NHT
-    /// re-eval to resolve the importing-VRF set for a VPN withdraw when
-    /// the prefix has no winner left (the gate withdrew it), so the RT
-    /// extcomms are still available.
-    pub fn candidate_attr(&self, prefix: P) -> Option<Arc<BgpAttr>> {
-        self.0
-            .get(&prefix)
-            .and_then(|c| c.first())
-            .map(|r| r.attr.clone())
-    }
-
     /// The surviving candidates for `prefix` (after a removal). Used by
     /// NHT untrack to tell whether another path still keeps a withdrawn
     /// path's next-hop alive.
@@ -3657,6 +3646,26 @@ pub struct LocalRibEvpnTable {
 }
 
 impl LocalRibEvpnTable {
+    /// The paths to `prefix`.
+    pub fn candidates(&self, prefix: &EvpnPrefix) -> &[BgpRib] {
+        self.cands.get(prefix).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// [`LocalRibTable::set_nexthop_state`] for the paths to `prefix`.
+    pub fn set_nexthop_state(
+        &mut self,
+        prefix: &EvpnPrefix,
+        nh: IpAddr,
+        state: super::nht::NexthopState,
+    ) {
+        for path in self.cands.get_mut(prefix).into_iter().flatten() {
+            if super::nht::nht_tracked_target(path) == Some(nh) {
+                path.nexthop_reachable = state.reachable;
+                path.igp_metric = state.metric;
+            }
+        }
+    }
+
     pub fn update(&mut self, prefix: EvpnPrefix, rib: BgpRib) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
         let cands = self.cands.entry(prefix.clone()).or_default();
 
@@ -5553,10 +5562,36 @@ fn nht_untrack_withdrawn(
     }
 }
 
-/// The VRFs follow a change of a VPNv4 route: those that import the best
-/// path `selected` are sent it, and those that had it by a route-target of
-/// a path that is gone (`gone`) or no longer the best lose it. Nothing to
-/// do outside the global instance.
+/// The VRFs follow a change of the VPNv4 or VPNv6 route `(rd, prefix)`,
+/// whose best path is `selected` now, and whose paths are `candidates`;
+/// `gone` were replaced or removed ([`super::vrf::VrfImportDispatcher::follow`]).
+/// Nothing to do outside the global instance.
+fn vrfs_follow(
+    bgp: &BgpTop,
+    source: super::vrf::ImportSource,
+    rd: RouteDistinguisher,
+    prefix: IpNet,
+    selected: &[BgpRib],
+    candidates: &[BgpRib],
+    gone: &[BgpRib],
+) {
+    if let Some(dispatcher) = bgp.vrf_import {
+        dispatcher.follow(
+            bgp.nexthop_cache.as_deref(),
+            &super::vrf::VpnRouteChange {
+                rd,
+                source,
+                prefix,
+                winner: selected.first(),
+                candidates,
+                gone,
+                exporter: None,
+            },
+        );
+    }
+}
+
+/// [`vrfs_follow`] for a VPNv4 route.
 fn vrf_import_follow_v4(
     bgp: &BgpTop,
     rd: RouteDistinguisher,
@@ -5564,39 +5599,13 @@ fn vrf_import_follow_v4(
     selected: &[BgpRib],
     gone: &[BgpRib],
 ) {
-    let Some(dispatcher) = bgp.vrf_import else {
-        return;
-    };
-    let winner = selected.first();
-    let candidates = bgp
-        .shard
-        .v4vpn
-        .get(&rd)
-        .map(|table| table.candidates(prefix))
-        .unwrap_or_default();
-    super::vrf::dispatch_leave_v4(
-        dispatcher,
-        rd,
-        prefix,
-        winner,
-        gone.iter().chain(candidates),
-    );
-    if let Some(winner) = winner {
-        let (label, transport) = vpn_import_transport(bgp, winner);
-        super::vrf::dispatch_import_v4(
-            dispatcher,
-            rd,
-            super::vrf::ImportSource::Vpn,
-            prefix,
-            &winner.attr,
-            label,
-            &transport,
-            None,
-        );
-    }
+    let table = bgp.shard.v4vpn.get(&rd);
+    let candidates = table.map(|t| t.candidates(prefix)).unwrap_or_default();
+    let source = super::vrf::ImportSource::Vpn;
+    vrfs_follow(bgp, source, rd, prefix.into(), selected, candidates, gone);
 }
 
-/// VPNv6 counterpart of [`vrf_import_follow_v4`].
+/// [`vrfs_follow`] for a VPNv6 route.
 fn vrf_import_follow_v6(
     bgp: &BgpTop,
     rd: RouteDistinguisher,
@@ -5604,60 +5613,10 @@ fn vrf_import_follow_v6(
     selected: &[BgpRib],
     gone: &[BgpRib],
 ) {
-    let Some(dispatcher) = bgp.vrf_import else {
-        return;
-    };
-    let winner = selected.first();
-    let candidates = bgp
-        .shard
-        .v6vpn
-        .get(&rd)
-        .map(|table| table.candidates(prefix))
-        .unwrap_or_default();
-    super::vrf::dispatch_leave_v6(
-        dispatcher,
-        rd,
-        prefix,
-        winner,
-        gone.iter().chain(candidates),
-    );
-    if let Some(winner) = winner {
-        let (label, transport) = vpn_import_transport(bgp, winner);
-        super::vrf::dispatch_import_v6(
-            dispatcher,
-            rd,
-            super::vrf::ImportSource::Vpn,
-            prefix,
-            &winner.attr,
-            label,
-            &transport,
-            None,
-        );
-    }
-}
-
-/// The VPN service label + resolved transport for a winning VPNv4
-/// route, for the per-VRF dataplane install. The service label rides
-/// on `winner.label` (the received NLRI label); the transport egress(es)
-/// come from the global NHT cache keyed by the remote-PE next-hop.
-/// Returns `(0, &[])` outside the global instance (no `nexthop_cache`)
-/// or when the PE next-hop hasn't resolved — yielding no FIB install.
-fn vpn_import_transport<'a>(
-    bgp: &'a BgpTop,
-    winner: &BgpRib,
-) -> (u32, std::borrow::Cow<'a, [rib::nht::ResolvedNexthop]>) {
-    let label = winner.label.map(|l| l.label).unwrap_or(0);
-    if let Some(pinned) = pinned_vpn_transport(winner) {
-        return (label, std::borrow::Cow::Owned(vec![pinned]));
-    }
-    let transport = match (
-        bgp.nexthop_cache.as_deref(),
-        super::nht::nht_target(&winner.attr),
-    ) {
-        (Some(cache), Some(nh)) => cache.transport_for(0, nh),
-        _ => &[][..],
-    };
-    (label, std::borrow::Cow::Borrowed(transport))
+    let table = bgp.shard.v6vpn.get(&rd);
+    let candidates = table.map(|t| t.candidates(prefix)).unwrap_or_default();
+    let source = super::vrf::ImportSource::Vpn;
+    vrfs_follow(bgp, source, rd, prefix.into(), selected, candidates, gone);
 }
 
 pub fn route_ipv4_update(
@@ -13156,6 +13115,20 @@ fn route_evpn_export_selected(
     withdrawn: Option<&BgpRib>,
     bgp: &mut BgpTop,
 ) {
+    // The VRFs import a Type-5 route as they do a VPNv4/v6 one.
+    if let EvpnPrefix::IpPrefix { prefix: net, .. } = prefix {
+        let table = bgp.local_rib.evpn.get(rd);
+        vrfs_follow(
+            bgp,
+            super::vrf::ImportSource::Evpn,
+            *rd,
+            *net,
+            selected,
+            table.map(|t| t.candidates(prefix)).unwrap_or_default(),
+            withdrawn.map(std::slice::from_ref).unwrap_or_default(),
+        );
+    }
+
     // If no selected path exists, send delete using the withdrawn
     // path's attr as the RT/VNI source.
     if selected.is_empty() {
@@ -13223,30 +13196,8 @@ fn route_evpn_export_selected(
                     );
                 }
             }
-            EvpnPrefix::IpPrefix { prefix, .. } => {
-                // Type-5 withdrawal un-imports the IP prefix from matching
-                // VRFs, reusing the VPNv4/v6 withdraw dispatch.
-                if let Some(dispatcher) = bgp.vrf_import {
-                    match prefix {
-                        IpNet::V4(p) => super::vrf::dispatch_withdraw_import_v4(
-                            dispatcher,
-                            *rd,
-                            super::vrf::ImportSource::Evpn,
-                            *p,
-                            &wd.attr,
-                            None,
-                        ),
-                        IpNet::V6(p) => super::vrf::dispatch_withdraw_import_v6(
-                            dispatcher,
-                            *rd,
-                            super::vrf::ImportSource::Evpn,
-                            *p,
-                            &wd.attr,
-                            None,
-                        ),
-                    }
-                }
-            }
+            // The VRFs followed at the top.
+            EvpnPrefix::IpPrefix { .. } => {}
             EvpnPrefix::Smet { src, grp, orig, .. } => {
                 // Remove the selective kernel MDB entry toward the
                 // originator's VTEP (the SMET `orig`). VNI comes from the
@@ -13562,39 +13513,8 @@ fn route_evpn_export_selected(
                 );
             }
         }
-        EvpnPrefix::IpPrefix { prefix, .. } => {
-            // A received Type-5 best-path imports into matching VRFs
-            // exactly like a VPNv4/v6 route — reuse the same dispatch +
-            // transport + FIB machinery. Our own originated Type-5
-            // (typ Originated) is left to the VRF Export local-leak path.
-            if best.typ != BgpRibType::Originated
-                && let Some(dispatcher) = bgp.vrf_import
-            {
-                let (label, transport) = vpn_import_transport(bgp, best);
-                match prefix {
-                    IpNet::V4(p) => super::vrf::dispatch_import_v4(
-                        dispatcher,
-                        *rd,
-                        super::vrf::ImportSource::Evpn,
-                        *p,
-                        &best.attr,
-                        label,
-                        &transport,
-                        None,
-                    ),
-                    IpNet::V6(p) => super::vrf::dispatch_import_v6(
-                        dispatcher,
-                        *rd,
-                        super::vrf::ImportSource::Evpn,
-                        *p,
-                        &best.attr,
-                        label,
-                        &transport,
-                        None,
-                    ),
-                }
-            }
-        }
+        // The VRFs followed at the top.
+        EvpnPrefix::IpPrefix { .. } => {}
         EvpnPrefix::Smet { src, grp, orig, .. } => {
             // Install a selective kernel MDB entry toward the originator's
             // VTEP (the SMET `orig`) so this PE delivers (x,G) only to the
@@ -14154,13 +14074,12 @@ pub fn route_evpn_update(
         nht_track_received(bgp, &mut rib, dep);
     }
 
-    let _ = bgp.local_rib.update_evpn(rd, prefix.clone(), rib);
+    let (replaced, _, _) = bgp.local_rib.update_evpn(rd, prefix.clone(), rib);
 
     // After updating Loc-RIB, re-run best path selection and export to RIB.
-    // No `withdrawn` source on the announce path — selected is non-empty by
-    // construction (we just inserted the path).
+    // `selected` is non-empty by construction (we just inserted the path).
     let selected = bgp.local_rib.select_best_path_evpn(&rd, &prefix);
-    route_evpn_export_selected(&rd, &prefix, &selected, None, bgp);
+    route_evpn_export_selected(&rd, &prefix, &selected, replaced.first(), bgp);
     if !selected.is_empty() {
         route_advertise_evpn_to_peers(rd, prefix, &selected, bgp, peers);
     }
