@@ -72,9 +72,6 @@ router:
     - name: vrf-cust
       rd: 65001:200
       encapsulation: srv6
-      evpn:
-        advertise-ipv4: true
-        advertise-ipv6: true
       afi-safi:
         ipv4:
           network:
@@ -82,3 +79,6 @@ router:
         ipv6:
           network:
           - prefix: 2001:db8:b::/64
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true

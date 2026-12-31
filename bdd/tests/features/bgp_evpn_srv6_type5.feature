@@ -25,7 +25,7 @@ Feature: EVPN Type-5 (IP Prefix) over SRv6 — End.DT46 dataplane forwarding
 
   Config files (in `bdd/tests/configs/bgp_evpn_srv6_type5/`):
   - z1.yaml, z2.yaml — dual-stack vrf-cust, `encapsulation srv6`, and
-    `evpn advertise-ipv4` + `advertise-ipv6`; neighbor carries the EVPN
+    `afi-safi evpn advertise-ipv4` + `advertise-ipv6`; neighbor carries the EVPN
     AFI/SAFI only.
 
   Scenario: Build the topology and bring up the EVPN session

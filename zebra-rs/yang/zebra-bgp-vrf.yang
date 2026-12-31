@@ -734,17 +734,59 @@ module zebra-bgp-vrf {
     }
   }
 
+  grouping bgp-vrf-evpn {
+    description
+      "The EVPN Type-5 service of a VRF.";
+    leaf advertise-ipv4 {
+      ext:help "Advertise IPv4 routes as EVPN Type-5";
+      type boolean;
+      default false;
+      description
+        "Advertise this VRF's IPv4 unicast routes as EVPN Type-5
+         (IP Prefix) routes. Requires `rd` to be set.";
+    }
+    leaf advertise-ipv6 {
+      ext:help "Advertise IPv6 routes as EVPN Type-5";
+      type boolean;
+      default false;
+      description
+        "Advertise this VRF's IPv6 unicast routes as EVPN Type-5
+         (IP Prefix) routes. Requires `rd` to be set.";
+    }
+    leaf l3vni {
+      ext:help "Tenant L3VNI for VXLAN symmetric-IRB Type-5";
+      type uint32 {
+        range "1..16777215";
+      }
+      description
+        "L3VNI carried in the EVPN Type-5 NLRI label field when
+         `encapsulation vxlan` or `gateway-pe` is set. Identifies the
+         tenant VRF on the egress PE for symmetric IRB (RFC 8365).
+         Must match an `l3vni` on a local `vxlan` device bound to this VRF.";
+    }
+    leaf router-mac {
+      ext:help "Router-MAC advertised in EVPN Type-5 (VXLAN IRB)";
+      type yang:mac-address;
+      description
+        "This PE's router-MAC, advertised in the Router's-MAC
+         extended community (RFC 9135) on VXLAN Type-5 routes. The
+         ingress PE rewrites the inner Ethernet destination with the
+         egress PE's router-MAC before VXLAN encapsulation. Defaults
+         to the VRF master device MAC when unset.";
+    }
+  }
+
   grouping bgp-vrf-afi-safi {
     description
-      "Per-VRF address-family configuration. Only the IPv4 and IPv6
-       unicast families are exposed here — VPNv4 / VPNv6 / EVPN
-       advertisements remain anchored on the top-level `router bgp`
-       block and are driven by the cross-VRF import/export pipeline.
+      "Per-VRF address-family configuration: `ipv4` and `ipv6` for the
+       unicast routes of the VRF, `evpn` for its Type-5 routes and `mup`
+       for its MUP service. The sessions that carry VPNv4, VPNv6, EVPN
+       and MUP routes are those of the top-level `router bgp` block.
 
        The family names match the IS-IS afi-safi convention (`ipv4`,
-       `ipv6`) so a VRF reads the same as `router isis`; modeled as a
-       container of two presence containers (one per family) for
-       path-based config ergonomics (`set ... afi-safi ipv4 ...`).";
+       `ipv6`) and zebra-afi-safi.yang; modeled as a container with one
+       container per family for path-based config ergonomics (`set ...
+       afi-safi ipv4 ...`).";
     container afi-safi {
       ext:help "Per-VRF address-family configuration";
       container ipv4 {
@@ -764,7 +806,7 @@ module zebra-bgp-vrf {
           }
         }
         uses bgp-vrf-redistribute;
-        // The VPNv4 / VPNv6 routes; `evpn policy` is for the Type-5 ones.
+        // The VPNv4 / VPNv6 routes; `evpn` has one for the Type-5 ones.
         uses bgp-vrf-policy;
       }
       container ipv6 {
@@ -779,7 +821,25 @@ module zebra-bgp-vrf {
           }
         }
         uses bgp-vrf-redistribute;
-        // The VPNv4 / VPNv6 routes; `evpn policy` is for the Type-5 ones.
+        // The VPNv4 / VPNv6 routes; `evpn` has one for the Type-5 ones.
+        uses bgp-vrf-policy;
+      }
+      container evpn {
+        ext:help "EVPN Type-5 (IP Prefix) service for this VRF";
+        description
+          "EVPN (RFC 9136 Type-5 / IP Prefix) service for this VRF.
+           When advertise-ipv4 / advertise-ipv6 is enabled, the VRF's
+           IPv4 / IPv6 unicast routes are additionally advertised as
+           EVPN Type-5 (IP Prefix) routes carrying the per-VRF RD,
+           export route-targets and encapsulation (MPLS service label
+           or SRv6 End.DT46 SID) — the same per-VRF state already used
+           for VPNv4 / VPNv6. A peer receives Type-5 only if it
+           negotiated the L2VPN/EVPN AFI/SAFI, so this composes with
+           VPNv4/VPNv6 rather than replacing it. Named to match the
+           `evpn` family in zebra-afi-safi.yang.";
+        uses bgp-vrf-evpn;
+        // For the Type-5 routes of both families. The policies of `ipv4`
+        // and `ipv6` do not apply to them.
         uses bgp-vrf-policy;
       }
       container mup {
@@ -1042,7 +1102,7 @@ module zebra-bgp-vrf {
                extended community; the ingress PE VXLAN-encapsulates the
                inner IP toward the egress VTEP and rewrites the inner
                Ethernet with the remote router-MAC. Requires the VRF's
-               `evpn l3vni` and `evpn router-mac` to be set.";
+               `afi-safi evpn l3vni` and `afi-safi evpn router-mac` to be set.";
           }
         }
         default "mpls";
@@ -1106,12 +1166,13 @@ module zebra-bgp-vrf {
            from, except to the VPN core with `inter-as-hybrid` as well.
            The Type-5 routes use VXLAN (symmetric IRB, RFC 9135) while
            the VPNv4 / VPNv6 routes use `encapsulation`, which is then
-           `srv6` or `mpls`. The Type-5 routes need `evpn l3vni`, `evpn
-           router-mac`, the local VXLAN device of that VNI, and `evpn
-           advertise-ipv4` / `advertise-ipv6`. Without the first three
-           the VRF advertises no Type-5 route, since the fabric cannot
-           use the encapsulation of the core. `vrf <name> evpn
-           route-target` gives the fabric route targets of its own.";
+           `srv6` or `mpls`. The Type-5 routes need the `l3vni`,
+           `router-mac` and `advertise-ipv4` / `advertise-ipv6` of
+           `afi-safi evpn`, and the local VXLAN device of that VNI. Without
+           `l3vni`, `router-mac` and the device the VRF advertises no Type-5
+           route, since the fabric cannot use the encapsulation of the
+           core. `vrf <name> evpn route-target` gives the fabric route
+           targets of its own.";
       }
       container bmp {
         ext:help "BGP Monitoring Protocol (BMP, RFC 7854) for this VRF";
@@ -1150,58 +1211,12 @@ module zebra-bgp-vrf {
         }
       }
       container evpn {
-        ext:help "EVPN Type-5 (IP Prefix) service for this VRF";
+        ext:help "Deprecated: use `afi-safi evpn`";
         description
-          "EVPN (RFC 9136 Type-5 / IP Prefix) service for this VRF.
-           When advertise-ipv4 / advertise-ipv6 is enabled, the VRF's
-           IPv4 / IPv6 unicast routes are additionally advertised as
-           EVPN Type-5 (IP Prefix) routes carrying the per-VRF RD,
-           export route-targets and encapsulation (MPLS service label
-           or SRv6 End.DT46 SID) — the same per-VRF state already used
-           for VPNv4 / VPNv6. A peer receives Type-5 only if it
-           negotiated the L2VPN/EVPN AFI/SAFI, so this composes with
-           VPNv4/VPNv6 rather than replacing it. Named to match the
-           `evpn` family in zebra-afi-safi.yang.";
-        leaf advertise-ipv4 {
-          ext:help "Advertise IPv4 routes as EVPN Type-5";
-          type boolean;
-          default false;
-          description
-            "Advertise this VRF's IPv4 unicast routes as EVPN Type-5
-             (IP Prefix) routes. Requires `rd` to be set.";
-        }
-        leaf advertise-ipv6 {
-          ext:help "Advertise IPv6 routes as EVPN Type-5";
-          type boolean;
-          default false;
-          description
-            "Advertise this VRF's IPv6 unicast routes as EVPN Type-5
-             (IP Prefix) routes. Requires `rd` to be set.";
-        }
-        leaf l3vni {
-          ext:help "Tenant L3VNI for VXLAN symmetric-IRB Type-5";
-          type uint32 {
-            range "1..16777215";
-          }
-          description
-            "L3VNI carried in the EVPN Type-5 NLRI label field when
-             `encapsulation vxlan` or `gateway-pe` is set. Identifies the
-             tenant VRF on the egress PE for symmetric IRB (RFC 8365).
-             Must match an `l3vni` on a local `vxlan` device bound to this VRF.";
-        }
-        leaf router-mac {
-          ext:help "Router-MAC advertised in EVPN Type-5 (VXLAN IRB)";
-          type yang:mac-address;
-          description
-            "This PE's router-MAC, advertised in the Router's-MAC
-             extended community (RFC 9135) on VXLAN Type-5 routes. The
-             ingress PE rewrites the inner Ethernet destination with the
-             egress PE's router-MAC before VXLAN encapsulation. Defaults
-             to the VRF master device MAC when unset.";
-        }
-        // For the Type-5 routes of both families. The policies of
-        // `afi-safi {ipv4|ipv6}` do not apply to them.
-        uses bgp-vrf-policy;
+          "The place `afi-safi evpn` had in an earlier release. What is set
+           here is set there (config/moved.rs), so the configuration never
+           has anything here.";
+        uses bgp-vrf-evpn;
       }
       uses bgp-vrf-neighbor;
       uses bgp-vrf-afi-safi;

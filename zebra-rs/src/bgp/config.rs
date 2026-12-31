@@ -6416,27 +6416,27 @@ impl Bgp {
             super::vrf_config::config_vrf_ipv6_policy_export,
         );
         self.callback_add(
-            "/router/bgp/vrf/evpn/policy/import",
+            "/router/bgp/vrf/afi-safi/evpn/policy/import",
             super::vrf_config::config_vrf_evpn_policy_import,
         );
         self.callback_add(
-            "/router/bgp/vrf/evpn/policy/export",
+            "/router/bgp/vrf/afi-safi/evpn/policy/export",
             super::vrf_config::config_vrf_evpn_policy_export,
         );
         self.callback_add(
-            "/router/bgp/vrf/evpn/advertise-ipv4",
+            "/router/bgp/vrf/afi-safi/evpn/advertise-ipv4",
             super::vrf_config::config_vrf_evpn_advertise_ipv4,
         );
         self.callback_add(
-            "/router/bgp/vrf/evpn/advertise-ipv6",
+            "/router/bgp/vrf/afi-safi/evpn/advertise-ipv6",
             super::vrf_config::config_vrf_evpn_advertise_ipv6,
         );
         self.callback_add(
-            "/router/bgp/vrf/evpn/l3vni",
+            "/router/bgp/vrf/afi-safi/evpn/l3vni",
             super::vrf_config::config_vrf_evpn_l3vni,
         );
         self.callback_add(
-            "/router/bgp/vrf/evpn/router-mac",
+            "/router/bgp/vrf/afi-safi/evpn/router-mac",
             super::vrf_config::config_vrf_evpn_router_mac,
         );
         self.callback_add(

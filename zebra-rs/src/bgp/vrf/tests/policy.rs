@@ -1,5 +1,5 @@
 //! The import and export policies of a VRF: `afi-safi {ipv4|ipv6} policy`
-//! for its VPN routes and `evpn policy` for its Type-5 ones.
+//! for its VPN routes and `afi-safi evpn policy` for its Type-5 ones.
 use std::collections::BTreeMap;
 use std::str::FromStr;
 

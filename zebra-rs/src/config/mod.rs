@@ -13,6 +13,7 @@ pub use manager::feature_enabled;
 pub use resolver::resume_resolver;
 
 mod monitor;
+mod moved;
 mod serve;
 pub use serve::Cli;
 pub use serve::VtyAddr;

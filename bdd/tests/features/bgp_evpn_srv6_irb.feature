@@ -4,7 +4,7 @@ Feature: L2 and L3 EVPN-over-SRv6 coexist on one PE, sharing a SID pool
   As an operator building an IRB fabric, where the same PE bridges within
   a subnet and routes between them
   I want `advertise-all-vni` + `encapsulation srv6` (L2) and a VRF with
-  `encapsulation srv6` + `evpn advertise-ipv4/ipv6` (L3) to run together
+  `encapsulation srv6` + `afi-safi evpn advertise-ipv4/ipv6` (L3) to run together
   on one box, each carving its own SIDs from the one locator, so that the
   bridged and routed halves of a tenant are not mutually exclusive.
 

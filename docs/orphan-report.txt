@@ -1,6 +1,10 @@
 == Collapsed orphan report ==
 ORPHAN leaf         /router/bgp/sharding/rib-sharding
 ORPHAN leaf         /router/bgp/sharding/peer-sharding
+ORPHAN leaf         /router/bgp/vrf/evpn/advertise-ipv4
+ORPHAN leaf         /router/bgp/vrf/evpn/advertise-ipv6
+ORPHAN leaf         /router/bgp/vrf/evpn/l3vni
+ORPHAN leaf         /router/bgp/vrf/evpn/router-mac
 
 == Bare list/presence-container path unhandled (children handled) ==
   /router/bgp/afi-safi  [list]
@@ -22,11 +26,14 @@ in src/bgp/config.rs (an empty relative path, easy to miss when
 grepping for registrations), and it creates/tears down the peer when
 the list entry itself is set/deleted.
 
-Total settable schema nodes: 422
+Total settable schema nodes: 426
 Handled: 408
-Orphans: 2
+Orphans: 6
 
 Note: these orphans have no config callback but are kept intentionally.
+The four of /router/bgp/vrf/evpn are where /router/bgp/vrf/afi-safi/evpn was
+in earlier releases. They are still taken, and src/config/moved.rs puts them
+at the new place as they enter the candidate, so no commit has one of them.
 sharding/rib-sharding and sharding/peer-sharding are consumed at BGP task
 spawn by the flattened-config text scan in src/config/bgp.rs
 (configured_shards / configured_peer_task). neighbor/enabled was a third

@@ -72,11 +72,6 @@ router:
     - name: red
       rd: 65011:4000
       encapsulation: vxlan
-      evpn:
-        advertise-ipv4: true
-        advertise-ipv6: true
-        l3vni: 4000
-        router-mac: 02:00:00:40:00:02
       afi-safi:
         ipv4:
           network:
@@ -84,3 +79,8 @@ router:
         ipv6:
           network:
           - prefix: 2001:db8:1::/64
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true
+          l3vni: 4000
+          router-mac: 02:00:00:40:00:02

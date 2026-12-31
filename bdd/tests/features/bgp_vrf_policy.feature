@@ -7,7 +7,7 @@ Feature: A VRF has import and export policies
   as it enters a domain and refuse it where it would leave it again.
 
   `router bgp vrf <name> afi-safi {ipv4|ipv6} policy {import|export}` is for
-  the VPNv4 / VPNv6 routes, `evpn policy {import|export}` for the Type-5
+  the VPNv4 / VPNv6 routes, `afi-safi evpn policy {import|export}` for the Type-5
   routes of both families.
 
   Test Topology:
@@ -76,7 +76,7 @@ Feature: A VRF has import and export policies
   # gw1 marks what it sends to the fabric, gw2 does not take that to the core.
   Scenario: A Site of Origin set on export to the fabric is refused on export to the core
     Given the test topology exists
-    When I apply command "set router bgp vrf red evpn policy export TO-FABRIC" in namespace "gw1"
+    When I apply command "set router bgp vrf red afi-safi evpn policy export TO-FABRIC" in namespace "gw1"
     And I apply command "set router bgp vrf red afi-safi ipv4 policy export TO-CORE" in namespace "gw2"
     And I apply command "set router bgp vrf red afi-safi ipv6 policy export TO-CORE" in namespace "gw2"
     Then show command "show bgp vpnv4 10.2.0.0/24" in namespace "gw2" should eventually not contain "65102:4000"
@@ -135,7 +135,7 @@ Feature: A VRF has import and export policies
 
   Scenario: An EVPN import policy sets a MED on the Type-5 routes
     Given the test topology exists
-    When I apply command "set router bgp vrf red evpn policy import FROM-FABRIC" in namespace "gw1"
+    When I apply command "set router bgp vrf red afi-safi evpn policy import FROM-FABRIC" in namespace "gw1"
     Then show command "show bgp vrf red 10.1.0.0/24" in namespace "gw1" should eventually contain "4242"
     And show command "show bgp vrf red ipv6" in namespace "gw1" should eventually contain "4242"
     And show command "show bgp vrf red 10.2.0.0/24" in namespace "gw1" should not contain "4242"
@@ -176,8 +176,8 @@ Feature: A VRF has import and export policies
 
   Scenario: Without the policies the routes are as before
     Given the test topology exists
-    When I apply command "delete router bgp vrf red evpn policy import" in namespace "gw1"
-    And I apply command "delete router bgp vrf red evpn policy export" in namespace "gw1"
+    When I apply command "delete router bgp vrf red afi-safi evpn policy import" in namespace "gw1"
+    And I apply command "delete router bgp vrf red afi-safi evpn policy export" in namespace "gw1"
     And I apply command "delete router bgp vrf red afi-safi ipv4 policy export" in namespace "gw1"
     And I apply command "delete router bgp vrf red afi-safi ipv6 policy export" in namespace "gw1"
     And I apply command "delete router bgp vrf red afi-safi ipv4 policy export" in namespace "gw2"

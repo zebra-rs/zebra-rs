@@ -53,10 +53,11 @@ router:
     - name: red
       rd: 65012:4000
       encapsulation: vxlan
-      evpn:
-        advertise-ipv4: true
-        l3vni: 4000
-        router-mac: 02:00:00:40:00:02
+      afi-safi:
+        evpn:
+          advertise-ipv4: true
+          l3vni: 4000
+          router-mac: 02:00:00:40:00:02
       neighbor:
       - remote-address: 10.1.2.1
         remote-as: 65102

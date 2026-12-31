@@ -40,8 +40,8 @@ takes them from `vrf <name> evpn route-target {import|export}`:
 set router bgp vrf red rd 65000:100
 set router bgp vrf red encapsulation mpls
 set router bgp vrf red afi-safi ipv4 network 10.0.0.0/24
-set router bgp vrf red evpn advertise-ipv4 true
-set router bgp vrf red evpn advertise-ipv6 true
+set router bgp vrf red afi-safi evpn advertise-ipv4 true
+set router bgp vrf red afi-safi evpn advertise-ipv6 true
 ```
 
 * `advertise-ipv4` / `advertise-ipv6` advertise the VRF's IPv4 / IPv6
@@ -50,19 +50,24 @@ set router bgp vrf red evpn advertise-ipv6 true
 * `encapsulation {mpls|srv6|vxlan}` selects the data plane — `mpls` uses
   the per-VRF service label and `srv6` the VRF's End.DT46 SID carved
   from the global `segment-routing` locator, exactly as for VPNv4 /
-  VPNv6. `vxlan` is the **symmetric-IRB** mode (RFC 8365): set `evpn
-  l3vni <vni>` to the tenant L3VNI carried in the NLRI's label field —
+  VPNv6. `vxlan` is the **symmetric-IRB** mode (RFC 8365): set
+  `afi-safi evpn l3vni <vni>` to the tenant L3VNI in the NLRI's label field —
   it must match an `l3vni` on a local vxlan device bound to this VRF —
   and the route carries this PE's router-MAC in the Router's-MAC
-  extended community (RFC 9135; `evpn router-mac` overrides it,
+  extended community (RFC 9135; `afi-safi evpn router-mac` overrides it,
   defaulting to the VRF master device's MAC):
 
   ```
   set router bgp vrf blue rd 65000:200
   set router bgp vrf blue encapsulation vxlan
-  set router bgp vrf blue evpn advertise-ipv4 true
-  set router bgp vrf blue evpn l3vni 4000
+  set router bgp vrf blue afi-safi evpn advertise-ipv4 true
+  set router bgp vrf blue afi-safi evpn l3vni 4000
   ```
+
+Earlier releases had these settings at `router bgp vrf <name> evpn`. That
+path is deprecated and still accepted, in a configuration file of any format
+and as a command: what it sets is at `afi-safi evpn`, where
+`show running-config` has it and `save` writes it.
 
 A neighbor must negotiate the L2VPN/EVPN address family to exchange
 Type-5 routes:
@@ -75,8 +80,8 @@ set router bgp neighbor 10.0.0.1 afi-safi evpn enabled true
 ### Composition with VPNv4 / VPNv6
 
 Enabling the `evpn` block does **not** disable VPNv4 / VPNv6. A VRF with
-both an RD (for VPNv4/v6) and `evpn advertise-*` set populates both the
-VPNv4/v6 and the EVPN Loc-RIB; each peer receives only the encoding it
+both an RD (for VPNv4/v6) and `afi-safi evpn advertise-*` set populates
+both the VPNv4/v6 and the EVPN Loc-RIB; each peer receives only the encoding it
 negotiated — a `vpnv4` peer gets VPNv4, an `evpn` peer gets Type-5. This
 makes Type-5 additive and lets a route reflector or PE speak both during
 a migration.
@@ -97,9 +102,9 @@ set vrf red evpn route-target export 65000:4000
 set router bgp vrf red rd 65000:4000
 set router bgp vrf red encapsulation srv6
 set router bgp vrf red gateway-pe true
-set router bgp vrf red evpn advertise-ipv4 true
-set router bgp vrf red evpn l3vni 4000
-set router bgp vrf red evpn router-mac 02:00:00:40:00:01
+set router bgp vrf red afi-safi evpn advertise-ipv4 true
+set router bgp vrf red afi-safi evpn l3vni 4000
+set router bgp vrf red afi-safi evpn router-mac 02:00:00:40:00:01
 ```
 
 * The VPNv4 / VPNv6 routes use `encapsulation`, which is `srv6` or `mpls`
@@ -135,7 +140,7 @@ set policy TO-FABRIC entry 10 set ext-community additive
 set policy TO-CORE entry 5 action deny
 set policy TO-CORE entry 5 match ext-community SITE
 set policy TO-CORE entry 10 action permit
-set router bgp vrf red evpn policy export TO-FABRIC
+set router bgp vrf red afi-safi evpn policy export TO-FABRIC
 set router bgp vrf red afi-safi ipv4 policy export TO-CORE
 set router bgp vrf red afi-safi ipv6 policy export TO-CORE
 ```

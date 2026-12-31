@@ -373,6 +373,14 @@
 /router/bgp/tracing/vrf	leaf
 /router/bgp/vrf	list keys=name
 /router/bgp/vrf/afi-safi	container
+/router/bgp/vrf/afi-safi/evpn	container
+/router/bgp/vrf/afi-safi/evpn/advertise-ipv4	leaf
+/router/bgp/vrf/afi-safi/evpn/advertise-ipv6	leaf
+/router/bgp/vrf/afi-safi/evpn/l3vni	leaf
+/router/bgp/vrf/afi-safi/evpn/policy	container
+/router/bgp/vrf/afi-safi/evpn/policy/export	leaf
+/router/bgp/vrf/afi-safi/evpn/policy/import	leaf
+/router/bgp/vrf/afi-safi/evpn/router-mac	leaf
 /router/bgp/vrf/afi-safi/ipv4	p-container
 /router/bgp/vrf/afi-safi/ipv4/network	list keys=prefix
 /router/bgp/vrf/afi-safi/ipv4/policy	container
@@ -413,9 +421,6 @@
 /router/bgp/vrf/evpn/advertise-ipv4	leaf
 /router/bgp/vrf/evpn/advertise-ipv6	leaf
 /router/bgp/vrf/evpn/l3vni	leaf
-/router/bgp/vrf/evpn/policy	container
-/router/bgp/vrf/evpn/policy/export	leaf
-/router/bgp/vrf/evpn/policy/import	leaf
 /router/bgp/vrf/evpn/router-mac	leaf
 /router/bgp/vrf/gateway-pe	leaf
 /router/bgp/vrf/inter-as-hybrid	leaf
