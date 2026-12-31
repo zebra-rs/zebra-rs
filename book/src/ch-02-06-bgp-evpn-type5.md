@@ -158,7 +158,10 @@ The MPLS and SRv6 rows are the *same* mechanisms VPNv4 / VPNv6 already
 use — Type-5 simply arrives in a different NLRI. Recursive next-hop
 resolution (NHT) gates every install: a Type-5 route only programs the
 VRF FIB once its PE next-hop resolves over the underlay, and re-installs
-if that underlay reroutes.
+if that underlay reroutes. Until then it is not a route of the VRF
+either, so neither a CE nor, from a gateway PE, the core hears of it.
+`show bgp evpn` has it all the same, and it is passed on to the EVPN
+neighbors.
 
 Two address-family notes:
 

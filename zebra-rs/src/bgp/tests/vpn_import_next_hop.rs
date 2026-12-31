@@ -633,21 +633,33 @@ async fn the_path_beside_the_vrfs_own_is_sent_once_more() {
     assert_eq!(red, Held::new());
 }
 
-/// A Type-5 route is imported as it is received, before its next hop
-/// resolves. It is sent once more with the others all the same: the VRF has
-/// it, and its import policy may deny it now.
+/// A Type-5 route is no route of the VRF while its next hop does not
+/// resolve, as a VPN route is not: not when it is received, received again,
+/// or sent once more for an import policy, route target or VRF that is new.
 #[tokio::test]
-async fn a_type5_without_a_next_hop_is_sent_once_more_too() {
+async fn a_type5_without_a_next_hop_is_not_imported() {
     use crate::bgp::vrf::VrfPolicyTable;
+    let again = |lab: &mut Lab| {
+        lab.announce(a, "65000:1");
+        lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+            vrf: "blue".to_string(),
+            table: VrfPolicyTable::Evpn,
+        });
+        lab.bgp.reimport_vrf("blue");
+    };
     let mut lab = Lab::new();
     lab.announce(a, "65000:1");
-    let [_, blue] = lab.held();
-    assert_eq!(blue, of(ImportSource::Evpn, Some((lab.a.label, None))));
-    lab.blue_has = Held::new();
-    lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
-        vrf: "blue".to_string(),
-        table: VrfPolicyTable::Evpn,
-    });
-    let [_, sent] = lab.held();
-    assert_eq!(sent, blue);
+    lab.blue_forwards_to(None);
+    again(&mut lab);
+    lab.blue_forwards_to(None);
+    lab.up(a);
+    lab.blue_forwards_to(Some(a));
+    again(&mut lab);
+    lab.blue_forwards_to(Some(a));
+    lab.down(a);
+    lab.blue_forwards_to(None);
+    again(&mut lab);
+    lab.blue_forwards_to(None);
+    lab.up(a);
+    lab.blue_forwards_to(Some(a));
 }

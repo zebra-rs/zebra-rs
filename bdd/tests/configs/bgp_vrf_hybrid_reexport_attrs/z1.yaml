@@ -1,7 +1,8 @@
 # z1 (DUT, AS 65000): vrf-blue is an `inter-as-hybrid` MPLS VRF. It imports
 # h1's Type-5 (RT 65000:100) and re-exports it as VPNv4 under its own RD
 # 65000:1 to z2. The scripted speaker on h1 never listens on 179, so the
-# neighbor is passive.
+# neighbor is passive. The SID of the Type-5 is what z1 has to reach, by the
+# route to h1's locator fc00:0:2::/48.
 vrf:
 - name: vrf-blue
   ipv4:
@@ -10,7 +11,17 @@ vrf:
       - 65000:100
       export:
       - 65000:100
+interface:
+- if-name: vz1ns
+  ipv6:
+    address: 2001:db8:32::1/64
 router:
+  static:
+    ipv6:
+      route:
+      - prefix: fc00:0:2::/48
+        nexthop:
+        - address: 2001:db8:32::2
   bgp:
     global:
       as: 65000

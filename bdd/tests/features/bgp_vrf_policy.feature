@@ -192,6 +192,31 @@ Feature: A VRF has import and export policies
     And ping from "h1" to "10.2.0.2" should eventually succeed
     And ping from "h2" to "2001:db8:1::2" should eventually succeed
 
+  # gw2 cannot forward to the leaf, so it must not draw the core's traffic.
+  Scenario: A Type-5 route goes with the way to its next hop
+    Given the test topology exists
+    Then show command "show bgp vpnv4" in namespace "gw2" should eventually contain "10.1.0.0/24"
+    And show command "show bgp vpnv6" in namespace "gw2" should eventually contain "2001:db8:1::/64"
+    When I apply command "delete router static ipv4 route 192.168.12.0/24" in namespace "gw2"
+    Then show command "show bgp vpnv4" in namespace "gw2" should eventually not contain "10.1.0.0/24"
+    And show command "show bgp vpnv6" in namespace "gw2" should eventually not contain "2001:db8:1::/64"
+
+  # The task starts again and is sent the routes: the core's one is there.
+  Scenario: A VRF that starts again does not have it either
+    Given the test topology exists
+    When I apply command "set router bgp vrf red router-id 10.0.0.23" in namespace "gw2"
+    Then show command "show bgp vrf red" in namespace "gw2" should eventually contain "10.0.0.23"
+    And show command "show bgp vrf red" in namespace "gw2" should eventually contain "10.2.0.0/24"
+    And show command "show bgp vrf red" in namespace "gw2" should not contain "10.1.0.0/24"
+    And show command "show bgp vpnv4" in namespace "gw2" should not contain "10.1.0.0/24"
+    And show command "show bgp vpnv6" in namespace "gw2" should not contain "2001:db8:1::/64"
+
+  Scenario: It is back with the way to its next hop
+    Given the test topology exists
+    When I apply command "set router static ipv4 route 192.168.12.0/24 nexthop 192.168.13.2" in namespace "gw2"
+    Then show command "show bgp vpnv4" in namespace "gw2" should eventually contain "10.1.0.0/24"
+    And show command "show bgp vpnv6" in namespace "gw2" should eventually contain "2001:db8:1::/64"
+
   Scenario: Teardown topology
     Given the test topology exists
     When I stop zebra-rs in namespace "leaf"

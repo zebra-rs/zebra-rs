@@ -5361,9 +5361,8 @@ impl Bgp {
         });
     }
 
-    /// The VRFs follow the next hop of a path to an EVPN Type-5 route. Its
-    /// best path is `selected`, which can be one that is not to be used:
-    /// a Type-5 route is selected and advertised without a next hop too.
+    /// The VRFs follow the next hop of a path to an EVPN Type-5 route, whose
+    /// best path is `selected`.
     fn vrfs_follow_type5(
         &self,
         rd: bgp_packet::RouteDistinguisher,
@@ -5378,7 +5377,7 @@ impl Bgp {
             rd,
             source: super::vrf::ImportSource::Evpn,
             prefix: *net,
-            winner: selected.first().filter(|path| path.nexthop_reachable),
+            winner: selected.first(),
             candidates: table.map(|t| t.candidates(prefix)).unwrap_or_default(),
             gone: &[],
             exporter: None,
