@@ -21784,7 +21784,7 @@ fn send_rtcv4_membership(peer: &mut Peer, bgp: &BgpTop) {
         // several VRFs is advertised once.
         let mut rts: BTreeSet<RouteDistinguisher> = BTreeSet::new();
         for vrf in dispatcher.rib_known_vrfs.values() {
-            rts.extend(vrf.import_rts_v4.iter().copied());
+            rts.extend(vrf.rtc_rts(Afi::Ip));
         }
         for rt in rts {
             // RTs are stored as RouteDistinguisher; the `From` impl sets
@@ -21921,7 +21921,7 @@ fn send_rtcv6_membership(peer: &mut Peer, bgp: &BgpTop) {
     if let Some(dispatcher) = bgp.vrf_import {
         let mut rts: BTreeSet<RouteDistinguisher> = BTreeSet::new();
         for vrf in dispatcher.rib_known_vrfs.values() {
-            rts.extend(vrf.import_rts_v6.iter().copied());
+            rts.extend(vrf.rtc_rts(Afi::Ip6));
         }
         for rt in rts {
             let mut val: ExtCommunityValue = rt.into();

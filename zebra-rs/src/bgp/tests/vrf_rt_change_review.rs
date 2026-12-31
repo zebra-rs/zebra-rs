@@ -99,6 +99,7 @@ struct Rts<'a> {
     export_v4: &'a [&'a str],
     import_v6: &'a [&'a str],
     export_v6: &'a [&'a str],
+    import_evpn: &'a [&'a str],
 }
 
 /// Register VRF `name` (RD `rd`) with the instance — its task handle, its
@@ -121,8 +122,6 @@ fn add_vrf(bgp: &mut Bgp, name: &str, rd: &str, rts_: Rts) -> VrfRx {
             ilm_decap_ifindex: None,
             srv6_sid: None,
             rd: Some(rt(rd)),
-            evpn_advertise_v4: false,
-            evpn_advertise_v6: false,
             bmp_scope: None,
             bmp_peers_up: Default::default(),
         },
@@ -134,6 +133,7 @@ fn add_vrf(bgp: &mut Bgp, name: &str, rd: &str, rts_: Rts) -> VrfRx {
             export_rts_v4: rts(rts_.export_v4),
             import_rts_v6: rts(rts_.import_v6),
             export_rts_v6: rts(rts_.export_v6),
+            evpn_import_rts: rts(rts_.import_evpn),
             ..Default::default()
         },
     );
@@ -155,6 +155,8 @@ fn set_rts(bgp: &mut Bgp, name: &str, rts_: Rts) {
         ipv6_export_rts: rts(rts_.export_v6),
         mup_import_rts: BTreeSet::new(),
         mup_export_rts: BTreeSet::new(),
+        evpn_import_rts: rts(rts_.import_evpn),
+        evpn_export_rts: BTreeSet::new(),
     });
 }
 
@@ -201,8 +203,7 @@ fn vpn_attr(nexthop: BgpNexthop, rts_: &[&str]) -> BgpAttr {
 /// RTs, then change blue's import RTs — adding 65000:200 must import the
 /// route, removing it must withdraw it.
 fn check_type5_import_rt_change(prefix: ipnet::IpNet, remove: bool) {
-    let mut bgp = fresh_bgp();
-    let matching = match prefix {
+    let shared = match prefix {
         ipnet::IpNet::V4(_) => Rts {
             import_v4: &["65000:200"],
             ..Default::default()
@@ -212,11 +213,31 @@ fn check_type5_import_rt_change(prefix: ipnet::IpNet, remove: bool) {
             ..Default::default()
         },
     };
+    // The EVPN import RTs, where there are any, are read in their place.
+    let evpn = Rts {
+        import_evpn: &["65000:200"],
+        ..Default::default()
+    };
+    let other = Rts {
+        import_evpn: &["65000:300"],
+        ..shared
+    };
+    for (matching, not) in [
+        (shared, Rts::default()),
+        (evpn, Rts::default()),
+        (evpn, other),
+    ] {
+        check_type5_import(prefix, matching, not, remove);
+    }
+}
+
+fn check_type5_import(prefix: ipnet::IpNet, matching: Rts, not: Rts, remove: bool) {
+    let mut bgp = fresh_bgp();
     let mut blue = add_vrf(
         &mut bgp,
         "blue",
         "65000:2",
-        if remove { matching } else { Rts::default() },
+        if remove { matching } else { not },
     );
     let rd = rt("65000:9");
     let attr = vpn_attr(
@@ -272,11 +293,7 @@ fn check_type5_import_rt_change(prefix: ipnet::IpNet, remove: bool) {
         usize::from(remove),
         "initial import follows the old RTs"
     );
-    set_rts(
-        &mut bgp,
-        "blue",
-        if remove { Rts::default() } else { matching },
-    );
+    set_rts(&mut bgp, "blue", if remove { not } else { matching });
     assert_eq!(
         told(&mut blue),
         vec![(
@@ -1271,12 +1288,14 @@ pub(super) fn export(bgp: &mut Bgp, vrf: &str, prefix: &str) {
     let attr = BgpAttr::default();
     let msg = match prefix.parse().unwrap() {
         ipnet::IpNet::V4(prefix) => crate::bgp::vrf::BgpGlobalMsg::Export {
+            to: crate::bgp::vrf::ExportTo::Both,
             vrf,
             prefix,
             attr,
             label,
         },
         ipnet::IpNet::V6(prefix) => crate::bgp::vrf::BgpGlobalMsg::ExportV6 {
+            to: crate::bgp::vrf::ExportTo::Both,
             vrf,
             prefix,
             attr,
@@ -1432,10 +1451,12 @@ async fn what_an_instance_without_its_vrf_exports_is_not_taken() {
         "the VRF is going"
     );
     bgp.process_vrf_global_msg(crate::bgp::vrf::BgpGlobalMsg::WithdrawExport {
+        to: crate::bgp::vrf::ExportTo::Both,
         vrf: "blue".to_string(),
         prefix: "10.1.0.0/24".parse().unwrap(),
     });
     bgp.process_vrf_global_msg(crate::bgp::vrf::BgpGlobalMsg::WithdrawExportV6 {
+        to: crate::bgp::vrf::ExportTo::Both,
         vrf: "blue".to_string(),
         prefix: "2001:db8:1::/64".parse().unwrap(),
     });

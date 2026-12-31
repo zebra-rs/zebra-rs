@@ -33,7 +33,8 @@ same attributes the VPNv4 / VPNv6 paths use.
 Type-5 advertisement is opt-in per VRF via the **`evpn`** block, named
 to match the `evpn` address family. It reuses the VRF's existing `rd`,
 route-targets, and `encapsulation`; no separate RD / RT / VNI is
-introduced:
+needed. A VRF whose Type-5 routes should have route targets of their own
+takes them from `vrf <name> evpn route-target {import|export}`:
 
 ```
 set router bgp vrf red rd 65000:100
@@ -89,6 +90,10 @@ joins such a fabric to an SRv6 or MPLS L3VPN core in one VRF (a *gateway
 PE*, RFC 10039):
 
 ```
+set vrf red ipv4 route-target import 65000:1
+set vrf red ipv4 route-target export 65000:1
+set vrf red evpn route-target import 65000:4000
+set vrf red evpn route-target export 65000:4000
 set router bgp vrf red rd 65000:4000
 set router bgp vrf red encapsulation srv6
 set router bgp vrf red gateway-pe true
@@ -100,17 +105,23 @@ set router bgp vrf red evpn router-mac 02:00:00:40:00:01
 * The VPNv4 / VPNv6 routes use `encapsulation`, which is `srv6` or `mpls`
   here. The Type-5 routes use VXLAN: the L3VNI, this PE's VTEP and its
   router MAC.
-* The VRF re-exports what it imports: a route from the fabric goes to the
-  core with this PE's SID or label, and a route from the core goes to the
-  fabric with its VTEP. Traffic between the two is routed in the VRF.
+* The VRF exports what it imports to the other side: a route from the
+  fabric goes to the core with this PE's SID or label, and a route from the
+  core goes to the fabric with its VTEP. It does not go back to the side it
+  came from. A route of the VRF's own goes to both. Traffic between the two
+  is routed in the VRF.
+* `vrf red evpn route-target` is for the Type-5 routes, IPv4 and IPv6 alike:
+  the route targets of the fabric. Those of `ipv4` and `ipv6` are then for
+  the VPNv4 and VPNv6 routes alone, the core's. Without an `evpn` import or
+  export set, the Type-5 routes use that of `ipv4` / `ipv6`, as in any VRF.
 * The Type-5 routes need `l3vni`, `router-mac` and the local vxlan device of
   that VNI. Without them the VRF advertises no Type-5 route. `router-mac`
   must be the MAC address of the bridge the vxlan device is a port of.
 
-The VRF has one set of route targets per address family for both sides, so
-it needs the import and export route targets of the fabric and of the core,
-and a route is also re-exported into the side it came from. Where several
-gateways join the same two domains, set a Site of Origin on what each sends
+Where a prefix is held from both sides, the best path decides, and the
+route goes to the side that path did not come from. Where several gateways
+join the same two domains, a route one of them took to the core can come
+back to the fabric through another: set a Site of Origin on what each sends
 and refuse it on what it receives, with a neighbor policy. D-PATH is not
 implemented.
 

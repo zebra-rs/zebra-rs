@@ -1810,8 +1810,6 @@ mod default_instance {
                 ilm_decap_ifindex: None,
                 srv6_sid: None,
                 rd: None,
-                evpn_advertise_v4: false,
-                evpn_advertise_v6: false,
                 bmp_scope: scope,
                 bmp_peers_up: Default::default(),
             },

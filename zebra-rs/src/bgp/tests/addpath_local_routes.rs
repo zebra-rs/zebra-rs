@@ -181,12 +181,14 @@ async fn a_vrf_export_reaches_an_addpath_neighbor_and_leaves_it() {
                     prefix,
                     attr,
                     label,
+                    to: crate::bgp::vrf::ExportTo::Both,
                 },
                 IpNet::V6(prefix) => BgpGlobalMsg::ExportV6 {
                     vrf,
                     prefix,
                     attr,
                     label,
+                    to: crate::bgp::vrf::ExportTo::Both,
                 },
             });
         };
@@ -202,8 +204,16 @@ async fn a_vrf_export_reaches_an_addpath_neighbor_and_leaves_it() {
         assert_eq!(held(&bgp, addpath, fam, prefix), [(id, Some(60))]);
 
         bgp.process_vrf_global_msg(match prefix.parse().unwrap() {
-            IpNet::V4(prefix) => BgpGlobalMsg::WithdrawExport { vrf: vrf(), prefix },
-            IpNet::V6(prefix) => BgpGlobalMsg::WithdrawExportV6 { vrf: vrf(), prefix },
+            IpNet::V4(prefix) => BgpGlobalMsg::WithdrawExport {
+                vrf: vrf(),
+                prefix,
+                to: crate::bgp::vrf::ExportTo::Both,
+            },
+            IpNet::V6(prefix) => BgpGlobalMsg::WithdrawExportV6 {
+                vrf: vrf(),
+                prefix,
+                to: crate::bgp::vrf::ExportTo::Both,
+            },
         });
         assert!(
             ids(&bgp, plain, fam, prefix).is_empty(),

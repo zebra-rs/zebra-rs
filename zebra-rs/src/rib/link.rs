@@ -3880,6 +3880,8 @@ mod bridge_port_tests {
                 ipv6_export_rts: Default::default(),
                 mup_import_rts: Default::default(),
                 mup_export_rts: Default::default(),
+                evpn_import_rts: Default::default(),
+                evpn_export_rts: Default::default(),
             },
         );
         let mut default = subscribe(&mut rib, 0, 0);

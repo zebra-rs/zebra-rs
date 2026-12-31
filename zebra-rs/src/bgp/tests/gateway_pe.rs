@@ -157,9 +157,157 @@ fn the_setting_re_exports_and_restarts_the_task() {
     let on = gateway(BgpVrfEncapsulation::Srv6);
     let mut off = on.clone();
     off.gateway_pe = false;
-    assert!(on.reexports_imports());
-    assert!(!off.reexports_imports());
+    assert!(on.reexport().any());
+    assert!(!off.reexport().any());
     let groups = Default::default();
     assert!(runtime_structure_eq(&on, &groups, &on, &groups));
     assert!(!runtime_structure_eq(&off, &groups, &on, &groups));
+}
+
+fn rts(list: &[&str]) -> std::collections::BTreeSet<RouteDistinguisher> {
+    list.iter().map(|rt| rt.parse().unwrap()).collect()
+}
+
+/// The VRF's route targets, as the RIB delivers a commit: the import and
+/// export set of VPNv4 / VPNv6, and of EVPN.
+fn set_rts(bgp: &mut Bgp, vpn: [&[&str]; 2], evpn: [&[&str]; 2]) {
+    bgp.process_rib_msg(RibRx::VrfRouteTargets {
+        name: "red".to_string(),
+        ipv4_import_rts: rts(vpn[0]),
+        ipv4_export_rts: rts(vpn[1]),
+        ipv6_import_rts: rts(vpn[0]),
+        ipv6_export_rts: rts(vpn[1]),
+        mup_import_rts: Default::default(),
+        mup_export_rts: Default::default(),
+        evpn_import_rts: rts(evpn[0]),
+        evpn_export_rts: rts(evpn[1]),
+    });
+}
+
+fn route_targets(route: &BgpRib) -> Vec<String> {
+    let rts = route_rts_from_ecom(&route.attr.ecom);
+    rts.iter().map(|rt| rt.to_string()).collect()
+}
+
+/// `vrf red evpn route-target export` is for the Type-5 routes, and
+/// without it they have those of the address family. A change reaches the
+/// routes that are there.
+#[tokio::test]
+async fn type5_routes_have_the_evpn_route_targets() {
+    let mut bgp = exporting(gateway(BgpVrfEncapsulation::Srv6), true);
+    let tagged = |bgp: &Bgp, vpn_rt: &str, evpn_rt: &str| {
+        for prefix in PREFIXES {
+            assert_eq!(route_targets(&vpn(bgp, prefix)), [vpn_rt], "{prefix}");
+            let route = type5(bgp, prefix).unwrap();
+            assert_eq!(route_targets(&route), [evpn_rt], "{prefix}");
+            assert_vxlan(bgp, prefix);
+        }
+    };
+    set_rts(&mut bgp, [&[], &["65000:1"]], [&[], &[]]);
+    tagged(&bgp, "65000:1", "65000:1");
+    set_rts(&mut bgp, [&[], &["65000:1"]], [&[], &["65000:4000"]]);
+    tagged(&bgp, "65000:1", "65000:4000");
+    set_rts(&mut bgp, [&[], &["65000:2"]], [&[], &["65000:4000"]]);
+    tagged(&bgp, "65000:2", "65000:4000");
+    for prefix in PREFIXES {
+        export(&mut bgp, "red", prefix);
+    }
+    tagged(&bgp, "65000:2", "65000:4000");
+    set_rts(&mut bgp, [&[], &["65000:2"]], [&[], &[]]);
+    tagged(&bgp, "65000:2", "65000:2");
+}
+
+/// The Type-5 of a route that came from the core has no VPN route beside
+/// it. It is made again all the same when the device or the route targets
+/// change, and goes with its own withdraw.
+#[tokio::test]
+async fn a_type5_needs_no_vpn_route_beside_it() {
+    use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
+    let mut bgp = exporting(gateway(BgpVrfEncapsulation::Srv6), true);
+    let withdraw = |bgp: &mut Bgp, to: ExportTo| {
+        for prefix in PREFIXES {
+            let vrf = "red".to_string();
+            bgp.process_vrf_global_msg(match prefix.parse().unwrap() {
+                ipnet::IpNet::V4(prefix) => BgpGlobalMsg::WithdrawExport { vrf, prefix, to },
+                ipnet::IpNet::V6(prefix) => BgpGlobalMsg::WithdrawExportV6 { vrf, prefix, to },
+            });
+        }
+    };
+    let vpn_routes = |bgp: &Bgp| {
+        let v4 = bgp.shard.v4vpn.get(&rd()).map_or(0, |t| t.0.len());
+        let v6 = bgp.shard.v6vpn.get(&rd()).map_or(0, |t| t.0.len());
+        v4 + v6
+    };
+    assert_eq!(vpn_routes(&bgp), 2);
+    withdraw(&mut bgp, ExportTo::Vpn);
+    assert_eq!(vpn_routes(&bgp), 0);
+    for prefix in PREFIXES {
+        assert_vxlan(&bgp, prefix);
+    }
+
+    set_rts(&mut bgp, [&[], &[]], [&[], &["65000:4000"]]);
+    bgp.process_rib_msg(RibRx::VxlanDel { vni: L3VNI });
+    assert!(PREFIXES.iter().all(|p| type5(&bgp, p).is_none()));
+    device_added(&mut bgp);
+    for prefix in PREFIXES {
+        assert_vxlan(&bgp, prefix);
+        let route = type5(&bgp, prefix).unwrap();
+        assert_eq!(route_targets(&route), ["65000:4000"], "{prefix}");
+    }
+    assert_eq!(vpn_routes(&bgp), 0);
+
+    withdraw(&mut bgp, ExportTo::Evpn);
+    assert!(PREFIXES.iter().all(|p| type5(&bgp, p).is_none()));
+    // Nothing is left to bring back.
+    device_added(&mut bgp);
+    assert!(PREFIXES.iter().all(|p| type5(&bgp, p).is_none()));
+}
+
+/// The VRF deleted, a Type-5 without a VPN route beside it goes too.
+#[tokio::test]
+async fn a_type5_goes_with_its_vrf() {
+    use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
+    let mut bgp = exporting(gateway(BgpVrfEncapsulation::Srv6), true);
+    bgp.process_vrf_global_msg(BgpGlobalMsg::WithdrawExport {
+        vrf: "red".to_string(),
+        prefix: PREFIXES[0].parse().unwrap(),
+        to: ExportTo::Vpn,
+    });
+    assert!(type5(&bgp, PREFIXES[0]).is_some());
+    bgp.vrfs.remove("red");
+    bgp.apply_vrf_commit_diff();
+    assert!(PREFIXES.iter().all(|p| type5(&bgp, p).is_none()));
+}
+
+/// An EVPN route is imported by the EVPN route targets where the VRF has
+/// them, a VPN route by those of the address family, and a neighbor is
+/// asked for both.
+#[test]
+fn each_table_is_imported_by_its_own_route_targets() {
+    use crate::bgp::vrf::ImportSource::{Evpn, Vpn};
+    let mut known = RibKnownVrf {
+        import_rts_v4: rts(&["65000:1"]),
+        import_rts_v6: rts(&["65000:1"]),
+        ..Default::default()
+    };
+    let imported = |known: &RibKnownVrf, rt: &str, source| {
+        let index = BTreeMap::from([("red".to_string(), known.clone())]);
+        let ecom = tag_attr_with_export_rts(Default::default(), &rts(&[rt])).ecom;
+        let v4 = !import_targets(&index, source, &ecom, None).is_empty();
+        let v6 = !import_targets_v6(&index, source, &ecom, None).is_empty();
+        assert_eq!(v4, v6);
+        v4
+    };
+    assert!(imported(&known, "65000:1", Vpn));
+    assert!(imported(&known, "65000:1", Evpn));
+
+    known.evpn_import_rts = rts(&["65000:4000"]);
+    assert!(imported(&known, "65000:1", Vpn));
+    assert!(!imported(&known, "65000:1", Evpn));
+    assert!(!imported(&known, "65000:4000", Vpn));
+    assert!(imported(&known, "65000:4000", Evpn));
+    for afi in [bgp_packet::Afi::Ip, bgp_packet::Afi::Ip6] {
+        let asked: std::collections::BTreeSet<_> = known.rtc_rts(afi).collect();
+        assert_eq!(asked, rts(&["65000:1", "65000:4000"]));
+    }
 }

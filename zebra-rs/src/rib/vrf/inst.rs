@@ -50,6 +50,10 @@ pub struct Vrf {
     /// `set vrf X mup route-target {import,export} …`.
     pub mup_import_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
     pub mup_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
+    /// EVPN RT sets — `set vrf X evpn route-target {import,export} …`.
+    /// Empty: the VRF's EVPN routes use the ipv4 / ipv6 sets.
+    pub evpn_import_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
+    pub evpn_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
 }
 
 /// Per-VRF routing-table set. Mirrors the `table` / `table_v6` /

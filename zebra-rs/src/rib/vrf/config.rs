@@ -44,6 +44,10 @@ pub struct VrfConfig {
     /// Session-Transformed routes the MUP controller originates from this
     /// VRF.
     pub mup_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
+    /// EVPN RT sets — `set vrf X evpn route-target {import,export} …`.
+    /// Empty: the VRF's EVPN routes use the ipv4 / ipv6 sets.
+    pub evpn_import_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
+    pub evpn_export_rts: std::collections::BTreeSet<bgp_packet::RouteDistinguisher>,
 }
 
 #[cfg(test)]

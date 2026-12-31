@@ -1,25 +1,28 @@
 # gw (AS 65000, the DUT): VRF red joins the fabric of leaf (RT 65000:4000,
 # L3VNI 4000) and the SRv6 core of pe (RT 65000:1). `encapsulation srv6` is
-# for its VPNv4 / VPNv6 routes, `gateway-pe` re-exports what it imports and
-# sends its Type-5 routes over VXLAN.
+# for its VPNv4 / VPNv6 routes, `gateway-pe` sends what it imports from one
+# side to the other and its Type-5 routes over VXLAN. The route targets of
+# the fabric are those of `evpn`, those of the core `ipv4` / `ipv6`.
 vrf:
 - name: red
   ipv4:
     route-target:
       import:
-      - 65000:4000
       - 65000:1
       export:
-      - 65000:4000
       - 65000:1
   ipv6:
     route-target:
       import:
-      - 65000:4000
       - 65000:1
       export:
-      - 65000:4000
       - 65000:1
+  evpn:
+    route-target:
+      import:
+      - 65000:4000
+      export:
+      - 65000:4000
 bridge:
 - name: br4000
 vxlan:
