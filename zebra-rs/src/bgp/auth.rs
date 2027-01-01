@@ -578,12 +578,10 @@ struct TcpAoGet {
 
 #[cfg(target_os = "linux")]
 impl TcpAoGet {
-    fn is(&self, key: &ResolvedAoKey) -> bool {
-        let alg = self.alg_name.split(|b| *b == 0).next().unwrap_or_default();
-        alg == key.alg_name.as_bytes()
-            && self.key[..usize::from(self.keylen).min(TCP_AO_MAXKEYLEN)] == key.key_material[..]
-            && (self.sndid, self.rcvid) == (key.send_id, key.recv_id)
-            && (self.keyflags & TCP_AO_KEYF_EXCLUDE_OPT == 0) == key.include_tcp_options
+    /// Whether the two are one key, wherever each is put.
+    fn is(&self, other: &Self) -> bool {
+        let of = |k: &Self| (k.sndid, k.rcvid, k.keyflags, k.maclen, k.keylen);
+        self.alg_name == other.alg_name && self.key == other.key && of(self) == of(other)
     }
 }
 
@@ -619,6 +617,34 @@ fn ao_keys(fd: RawFd) -> io::Result<Vec<TcpAoGet>> {
     }
 }
 
+/// `key` as the kernel tells of it, which is not as it was given: an
+/// algorithm can have another name there (`cmac(aes128)` is `cmac(aes)`),
+/// and a key for AES-CMAC that is not of 16 octets is the one derived from
+/// it (RFC 5926 §3.1.1.2). So give it to a socket that is not used for
+/// anything else, and read it back.
+#[cfg(target_os = "linux")]
+fn as_held(key: &ResolvedAoKey) -> io::Result<TcpAoGet> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_tcp_ao_key(
+        socket.as_raw_fd(),
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        key.alg_name,
+        &key.key_material,
+        key.send_id,
+        key.recv_id,
+        key.include_tcp_options,
+    )?;
+    let held = ao_keys(socket.as_raw_fd())?;
+    held.into_iter()
+        .next()
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
 /// Hold the accepted connection `fd` to `key`: an error unless it was made
 /// under that key, and no other can be used on it from here on.
 ///
@@ -629,21 +655,26 @@ fn ao_keys(fd: RawFd) -> io::Result<Vec<TcpAoGet>> {
 /// all of them.
 #[cfg(target_os = "linux")]
 pub fn hold_to_key(fd: RawFd, key: &ResolvedAoKey) -> io::Result<()> {
-    let keys = ao_keys(fd)?;
+    let key = as_held(key)?;
+    let (own, others): (Vec<_>, Vec<_>) = ao_keys(fd)?.into_iter().partition(|held| held.is(&key));
     // RNext_key is the one the SYN was signed with, and Current_key the
     // one it asked to be answered with.
-    let used = |flag| {
-        keys.iter()
-            .any(|held| held.flags & flag != 0 && held.is(key))
-    };
-    if !used(TCP_AO_GET_RNEXT) || !used(TCP_AO_GET_CURRENT) {
-        return Err(io::Error::new(
+    let used = |flag| own.iter().any(|held| held.flags & flag != 0);
+    let another = || {
+        io::Error::new(
             io::ErrorKind::PermissionDenied,
             "the connection is under another TCP-AO key",
-        ));
+        )
+    };
+    if !used(TCP_AO_GET_RNEXT) || !used(TCP_AO_GET_CURRENT) {
+        return Err(another());
     }
-    for other in keys.iter().filter(|held| !held.is(key)) {
+    for other in &others {
         del_ao_of(fd, other.addr, other.prefix, other.sndid, other.rcvid)?;
+    }
+    // What came in under one of them before it was taken off.
+    if others.iter().any(|other| other.pkt_good != 0) {
+        return Err(another());
     }
     Ok(())
 }

@@ -186,6 +186,12 @@ there is none:
   TCP-AO: key-chain BGP-AO (no usable key; neighbor has no session)
 ```
 
+A connection is taken under the neighbor's own key only, also when its
+address is in a listen range that has another one. Give such a range and
+the neighbor the same key, or keep the neighbor's address out of the
+range: the kernel has both keys for that address until the connection is
+made.
+
 A change of the key resets the session, which comes back under the new
 one.
 

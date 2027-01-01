@@ -408,3 +408,71 @@ async fn a_connection_under_another_key_is_refused() {
         }
     }
 }
+
+/// The kernel has an algorithm under another name than it is given by, and
+/// derives the key of AES-CMAC from one that is not of 16 octets. A
+/// connection under such a key is taken.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_key_of_every_algorithm_is_known_again() {
+    use std::os::fd::AsRawFd;
+    for alg_name in ["hmac(sha1)", "hmac(sha256)", "cmac(aes128)"] {
+        for material in ["sixteen-octets-k", "short", "longer-than-sixteen-octets"] {
+            let key = ResolvedAoKey {
+                alg_name,
+                ..resolved(material)
+            };
+            let Some((_client, server)) = connection_with(&[("127.0.0.1/32", &key)], &key).await
+            else {
+                return;
+            };
+            let held = hold_to_key(server.as_raw_fd(), &key);
+            assert!(held.is_ok(), "{alg_name} {material}: {held:?}");
+            let other = ResolvedAoKey {
+                key_material: b"another".to_vec(),
+                ..key
+            };
+            hold_to_key(server.as_raw_fd(), &other).expect_err("another key");
+        }
+    }
+}
+
+/// A connection made under the neighbor's key on which something came in
+/// under the key of the range is refused as well.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_segment_under_another_key_is_refused() {
+    use std::os::fd::AsRawFd;
+    use tokio::io::AsyncWriteExt;
+    let own = resolved("secret");
+    let range = ResolvedAoKey {
+        send_id: 7,
+        recv_id: 8,
+        ..resolved("range")
+    };
+    let held = [("127.0.0.1/32", &own), ("127.0.0.0/8", &range)];
+    let Some((mut client, server)) = connection_with(&held, &own).await else {
+        return;
+    };
+    // The other end goes over to the key of the range.
+    let mut add: TcpAoAdd = unsafe { mem::zeroed() };
+    fill_sockaddr(&mut add.addr, "127.0.0.1".parse().unwrap());
+    add.alg_name[..range.alg_name.len()].copy_from_slice(range.alg_name.as_bytes());
+    (add.prefix, add.sndid, add.rcvid, add.maclen) = (32, 8, 7, 12);
+    add.keylen = range.key_material.len() as u8;
+    add.key[..range.key_material.len()].copy_from_slice(&range.key_material);
+    add.flags = 1; // set_current
+    let ret = unsafe {
+        libc::setsockopt(
+            client.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            TCP_AO_ADD_KEY,
+            &add as *const TcpAoAdd as *const libc::c_void,
+            mem::size_of::<TcpAoAdd>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(ret, 0, "{}", io::Error::last_os_error());
+    client.write_all(b"not the neighbor").await.unwrap();
+    server.readable().await.unwrap();
+    hold_to_key(server.as_raw_fd(), &own).expect_err("under the key of the range");
+}
