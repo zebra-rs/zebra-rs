@@ -76,7 +76,7 @@ defaults 104009 2
 f nft add table inet probe
 f nft 'add chain inet probe forward { type filter hook forward priority filter; policy accept; }'
 f nft 'add rule inet probe forward meta l4proto { icmp, ipv6-icmp } counter'
-f tcpdump -lnnei any 'icmp or icmp6 or udp port 4789' >&2 &
+ip netns exec "$fw" tcpdump -lnnei any 'icmp or icmp6 or udp port 4789' >&2 &
 capture=$!
 sleep 0.5
 probe() {

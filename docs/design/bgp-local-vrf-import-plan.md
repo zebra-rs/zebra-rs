@@ -14,14 +14,17 @@ The firewall must stop advertising a path when it loses forwarding.
 
 | Source → destination | Destination import policy | Expected Type-5 at the eBGP leaves |
 | --- | --- | --- |
-| vrf104009 → vrf54 | Permit exactly 0.0.0.0/0 and ::/0 | Tenant defaults via the firewall |
+| vrf104009 → vrf54 | Permit 0.0.0.0/0 and ::/0 (exact prefix lengths) | Tenant defaults via the firewall |
 | vrf104009 → vrf54 | Deny 203.0.113.25/32 and 2001:db8:2f:ff00::8/128 before permitting the public ranges below | Neither excluded host route from this import |
+| vrf104009 → vrf54 | Permit 203.0.113.0/27 and 2001:db8:2f:ff00::/56 and more specifics after the host exclusions | Tenant public routes via the firewall |
 | vrf54 → vrf104009 | Permit 203.0.113.0/27 and 2001:db8:2f:ff00::/56 and more specifics | Internet VRF public routes via the firewall |
 | vrf54 → vrf104009 | Permit 10.132.32.0/22 and more specifics, add NO_EXPORT | Private routes usable on the firewall, absent on both eBGP leaves in the internet VRF |
 | Any other source or prefix | Deny in the example policies | No leaked route |
 
 The host exclusions filter individual routes. A covering route can still
-forward traffic to those addresses. Assert absence of the exact paths.
+forward traffic to those addresses. Assert absence of the exact paths
+and presence of permitted neighbors such as 203.0.113.26/32 and
+2001:db8:2f:ff00::9/128 from the same source.
 
 ## 1. Prove forwarding and fabric acceptance first
 
