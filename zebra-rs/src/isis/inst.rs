@@ -5795,7 +5795,7 @@ mod metric_style_tests {
     }
 
     /// The LAN whose DIS we are, with one neighbour up on it.
-    fn lan(style: MetricStyle) -> (Isis, IsisNeighborId) {
+    pub(super) fn lan(style: MetricStyle) -> (Isis, IsisNeighborId) {
         let mut isis = fresh_isis();
         isis.config.metric_style = Some(style);
         let pseudonode = IsisNeighborId::from_sys_id(&isis.config.net.sys_id(), 1);
@@ -8741,3 +8741,7 @@ mod stamp_wiring_tests {
         assert_eq!(subscribed(&mut stamp), Some((LOCAL.into(), REMOTE.into())));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/pseudonode_overload.rs"]
+mod pseudonode_overload;
