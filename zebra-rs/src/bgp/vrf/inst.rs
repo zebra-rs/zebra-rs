@@ -1069,31 +1069,42 @@ fn med_change<P: prefix_trie::Prefix + Copy>(
     let key = |r: &BgpRib| (r.ident, r.remote_id);
     let old = key(winner);
     let paths = table.candidates(prefix);
-    let export =
-        if winner.vrf_imported && best_own::<P>(paths, previous) != best_own::<P>(paths, current) {
-            match relay_sides(exporter, winner) {
-                (false, false) => Some(ExportTo::Both),
-                (false, true) => Some(ExportTo::Vpn),
-                (true, false) => Some(ExportTo::Evpn),
-                (true, true) => None,
-            }
-        } else {
-            None
-        };
+    // An import or FIB reinstall queued ahead of ReselectMed may have
+    // selected under the new process-wide policy without refreshing
+    // VPN or CE advertisements. Compare the same paths under the old
+    // policy too, even if the recorded winner is already up to date.
+    let already_moved = previous != current && {
+        let (index, _) = LocalRibTable::<P>::best_candidate_with(paths, previous);
+        key(&paths[index]) != old
+    };
+    let export = if already_moved {
+        Some(ExportTo::Both)
+    } else if winner.vrf_imported && best_own::<P>(paths, previous) != best_own::<P>(paths, current)
+    {
+        match relay_sides(exporter, winner) {
+            (false, false) => Some(ExportTo::Both),
+            (false, true) => Some(ExportTo::Vpn),
+            (true, false) => Some(ExportTo::Evpn),
+            (true, true) => None,
+        }
+    } else {
+        None
+    };
     if !table.winner_would_change(prefix, current) {
         return export.map(|to| MedChange {
             selected: vec![winner.clone()],
             export: Some(to),
             fib: false,
-            ce: false,
+            ce: already_moved,
         });
     }
     // With multipath enabled winner_would_change is conservative.
     let legs: std::collections::BTreeSet<_> =
         paths.iter().filter(|r| r.multipath).map(key).collect();
     let selected = table.select_best_path(prefix);
-    let ce = selected.first().map(key) != Some(old);
-    let fib = ce
+    let winner_changed = selected.first().map(key) != Some(old);
+    let ce = winner_changed || already_moved;
+    let fib = winner_changed
         || selected
             .iter()
             .skip(1)

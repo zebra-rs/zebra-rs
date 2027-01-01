@@ -489,3 +489,43 @@ async fn local_subscribers_follow_ce_to_fabric_failover() {
     red.withdraw_import(P4, "65001:1");
     assert!(publication(&mut red).is_none());
 }
+
+#[tokio::test]
+async fn reinstall_before_med_reselection_still_refreshes_ce_and_vpn() {
+    let mut red = Vrf::new();
+    let vrf = &mut red.vrf;
+    let prefix = P6.parse().unwrap();
+    for (id, path, med) in [(1, "65001", 100), (2, "65002", 50)] {
+        let mut attrs = attr(path);
+        attrs.med = Some(bgp_packet::Med::new(med));
+        let rib = BgpRib::new(
+            id,
+            format!("192.0.2.{id}").parse().unwrap(),
+            crate::bgp::route::BgpRibType::EBGP,
+            0,
+            0,
+            &attrs,
+            None,
+            None,
+            false,
+        );
+        vrf.shard.v6.update(prefix, rib);
+    }
+    // The old policy compared across ASes. Reinstall has already
+    // recorded the winner under the default policy in the FIB.
+    let previous = MedPolicy {
+        always_compare: true,
+        ..Default::default()
+    };
+    let exporter = vrf.exporter();
+    for max_paths in [1, 2] {
+        vrf.shard.v6.2.max_paths = max_paths;
+        vrf.reinstall(&[IpNet::V6(prefix)]);
+        let change = med_change(&mut vrf.shard.v6, prefix, previous, &exporter).unwrap();
+        assert_eq!(change.selected[0].ident, 1);
+        assert!(change.ce);
+        assert!(matches!(change.export, Some(ExportTo::Both)));
+        assert!(!change.fib);
+        assert!(med_change(&mut vrf.shard.v6, prefix, MedPolicy::current(), &exporter).is_none());
+    }
+}
