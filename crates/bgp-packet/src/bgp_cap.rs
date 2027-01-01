@@ -38,62 +38,70 @@ pub struct BgpCap {
 
 impl BgpCap {
     pub fn emit(&self, buf: &mut BytesMut) {
+        self.emit_caps(buf, false);
+    }
+
+    pub(crate) fn emit_grouped(&self, buf: &mut BytesMut) {
+        self.emit_caps(buf, true);
+    }
+
+    fn emit_caps(&self, buf: &mut BytesMut, grouped: bool) {
         for v in self.mp.values() {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.refresh {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.refresh_cisco {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.enhanced_refresh {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.extended {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.extended_nexthop {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.restart {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.as4 {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.dynamic {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if !self.addpath.is_empty() {
             let mut v = CapAddPath::default();
             for val in self.addpath.values() {
                 v.values.push(val.clone());
             }
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if !self.llgr.is_empty() {
             let mut v = CapLlgr::default();
             for val in self.llgr.values() {
                 v.values.push(val.clone());
             }
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.fqdn {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.version {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if !self.path_limit.is_empty() {
             let mut v = CapPathLimit::default();
             for val in self.path_limit.values() {
                 v.values.push(val.clone());
             }
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
         if let Some(v) = &self.role {
-            v.emit(buf, false);
+            v.emit(buf, grouped);
         }
     }
 

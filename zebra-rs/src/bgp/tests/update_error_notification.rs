@@ -112,3 +112,17 @@ fn update_error_on_another_connection_leaves_the_primary_alone() {
     assert!(packets.try_recv().is_err());
     assert_eq!(peer.counter[BgpType::Notification as usize].sent, 0);
 }
+
+#[tokio::test]
+async fn unknown_open_parameter_is_answered_on_its_connection() {
+    let mut wire = vec![0xff; 16];
+    wire.extend_from_slice(&[0, 33, 1, 4, 0xfd, 0xe8, 0, 90, 192, 0, 2, 1, 4, 99, 2, 2, 0]);
+    let (mut events, result) = parse(&wire).await;
+    assert!(result.is_err());
+    assert_eq!(events.len(), 1);
+    let (mut peer, mut packets) = established(42);
+    peer.state = State::OpenSent;
+    let (state, _) = fsm_next_state(&mut peer, events.pop().unwrap());
+    assert_eq!(state, State::Idle);
+    assert_eq!(&packets.try_recv().unwrap()[18..], &[3, 2, 4]);
+}

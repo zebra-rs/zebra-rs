@@ -6,7 +6,7 @@ use nom::IResult;
 use nom::error::{ErrorKind, make_error};
 use nom_derive::*;
 
-use crate::{BgpCap, BgpHeader, CapabilityHeader, CapabilityPacket, many0_complete};
+use crate::{BgpCap, BgpHeader, BgpParseError, CapabilityPacket, many0_complete};
 
 pub const BGP_VERSION: u8 = 4;
 
@@ -48,39 +48,49 @@ impl OpenPacket {
     }
 
     pub fn parse_packet(input: &[u8]) -> IResult<&[u8], OpenPacket> {
+        Self::parse_wire(input)
+            .map_err(|_| nom::Err::Error(make_error(input, ErrorKind::LengthValue)))
+    }
+
+    // Preserve unsupported parameter types for the session's NOTIFICATION.
+    pub(crate) fn parse_wire(input: &[u8]) -> Result<(&[u8], Self), BgpParseError> {
         let (input, mut packet) = OpenPacket::parse_be(input)?;
-        let (input, len) = if packet.opt_param_len == 255 {
+        // RFC 9072 §2: the first parameter type selects the encoding.
+        // A classic length of 255 is valid, as is a shorter extended OPEN.
+        let extended = packet.opt_param_len != 0 && input.first() == Some(&255);
+        let (input, len) = if extended {
             let (input, ext) = OpenExtended::parse_be(input)?;
-            if ext.non_ext_op_type != 255 {
-                return Err(nom::Err::Error(make_error(input, ErrorKind::Tag)));
-            }
             (input, ext.ext_opt_parm_len)
         } else {
-            (input, packet.opt_param_len as u16)
+            (input, u16::from(packet.opt_param_len))
         };
-        if input.len() != len as usize {
-            return Err(nom::Err::Error(make_error(input, ErrorKind::LengthValue)));
+        if input.len() != usize::from(len) {
+            return Err(nom::Err::Error(make_error(input, ErrorKind::LengthValue)).into());
         }
-        let (input, opts) = packet_utils::safe_split_at(input, len as usize)?;
-        let (remaining, caps) = many0_complete(parse_caps).parse(opts)?;
-        if !remaining.is_empty() {
-            return Err(nom::Err::Error(make_error(input, ErrorKind::LengthValue)));
+        let mut params = input;
+        let mut groups = Vec::new();
+        while !params.is_empty() {
+            let (rest, typ) = u8::parse_be(params)?;
+            if typ != 2 {
+                return Err(BgpParseError::UnsupportedOpenParameter(typ));
+            }
+            let (rest, len) = if extended {
+                u16::parse_be(rest)?
+            } else {
+                let (rest, len) = u8::parse_be(rest)?;
+                (rest, u16::from(len))
+            };
+            let (next, value) = packet_utils::safe_split_at(rest, usize::from(len))?;
+            let (remaining, caps) = many0_complete(CapabilityPacket::parse_cap).parse(value)?;
+            if !remaining.is_empty() {
+                return Err(nom::Err::Error(make_error(remaining, ErrorKind::LengthValue)).into());
+            }
+            groups.push(caps);
+            params = next;
         }
-        let bgp_cap = BgpCap::from(caps);
-        packet.bgp_cap = bgp_cap;
-        Ok((input, packet))
+        packet.bgp_cap = BgpCap::from(groups);
+        Ok((params, packet))
     }
-}
-
-fn parse_caps(input: &[u8]) -> IResult<&[u8], Vec<CapabilityPacket>> {
-    let (input, header) = CapabilityHeader::parse_be(input)?;
-    let len = header.length as usize;
-    let (input, opts) = packet_utils::safe_split_at(input, len)?;
-    let (remaining, caps) = many0_complete(CapabilityPacket::parse_cap).parse(opts)?;
-    if !remaining.is_empty() {
-        return Err(nom::Err::Error(make_error(input, ErrorKind::LengthValue)));
-    }
-    Ok((input, caps))
 }
 
 impl From<OpenPacket> for BytesMut {
@@ -97,14 +107,26 @@ impl From<OpenPacket> for BytesMut {
         let mut opt_buf = BytesMut::new();
         open.bgp_cap.emit(&mut opt_buf);
 
-        // Extended opt param length as defined in RFC9072.
-        let opt_param_len = opt_buf.len();
-        if opt_param_len < 255 {
-            buf.put_u8(opt_param_len as u8);
+        if opt_buf.len() < 255 {
+            buf.put_u8(opt_buf.len() as u8);
         } else {
-            buf.put_u8(255u8);
-            buf.put_u8(255u8);
-            buf.put_u16(opt_param_len as u16);
+            // Keep the classic form when grouping capabilities (RFC 5492
+            // §4) saves enough space. Older zebra-rs decoders treat even
+            // 255 as an extended marker, so favor lengths below that.
+            opt_buf.clear();
+            open.bgp_cap.emit_grouped(&mut opt_buf);
+            if opt_buf.len() + 2 <= 255 {
+                buf.put_u8((opt_buf.len() + 2) as u8);
+                buf.put_u8(2);
+                buf.put_u8(opt_buf.len() as u8);
+            } else {
+                // RFC 9072 §2 widens parameter lengths, never capability lengths.
+                buf.put_u8(255);
+                buf.put_u8(255);
+                buf.put_u16((3 + opt_buf.len()) as u16);
+                buf.put_u8(2);
+                buf.put_u16(opt_buf.len() as u16);
+            }
         }
         buf.put(&opt_buf[..]);
 

@@ -174,6 +174,7 @@ pub enum Event {
     /// parsed from. They are kept for a BMP Peer Up
     /// ([`super::bmp::open_log::OpenLog`]) and mean nothing to the FSM.
     BGPOpenRaw(ConnId, Bytes),
+    OpenParameterError(ConnId),
     NotifMsg(ConnId, NotificationPacket), // 25
     KeepAliveMsg(ConnId),                 // 26
     UpdateMsg(UpdatePacket),              // 27
@@ -2766,6 +2767,13 @@ pub fn fsm_next_state(peer: &mut Peer, event: Event) -> (State, FsmEffect) {
                 (peer.state, FsmEffect::None)
             }
         }
+        Event::OpenParameterError(id) => {
+            let state = match resolve_conn(peer, id) {
+                Some(conn) => reject_open(peer, conn, OpenError::UnsupportedOptionalParameter),
+                None => peer.state,
+            };
+            (state, FsmEffect::None)
+        }
         Event::UpdateError(id, code, sub_code, data) => match resolve_conn(peer, id) {
             Some(ConnTag::Primary) => (
                 fsm_update_error(peer, code, sub_code, data),
@@ -4175,7 +4183,11 @@ pub async fn peer_packet_parse(
             // drops. The reader has no `&mut Peer`, so hand the FSM the
             // code/subcode/Data via an event; the subsequent ConnFail is a
             // no-op once the FSM has gone Idle.
-            if typ == Some(BgpType::Update as u8) {
+            if matches!(e, BgpParseError::UnsupportedOpenParameter(_)) {
+                let _ = tx
+                    .send(Message::Event(ident, Event::OpenParameterError(conn)))
+                    .await;
+            } else if typ == Some(BgpType::Update as u8) {
                 let (sub_code, data) = e.update_error();
                 let _ = tx
                     .send(Message::Event(

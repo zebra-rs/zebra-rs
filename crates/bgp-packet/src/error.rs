@@ -4,6 +4,9 @@ use crate::{AttrType, UpdateError};
 
 #[derive(Error, Debug)]
 pub enum BgpParseError {
+    #[error("Unsupported OPEN optional parameter type {0}")]
+    UnsupportedOpenParameter(u8),
+
     #[error("Failed to parse BGP attribute {attr_type:?}: {source}")]
     AttributeParseError {
         attr_type: AttrType,
