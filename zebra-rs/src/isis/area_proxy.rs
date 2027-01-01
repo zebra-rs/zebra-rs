@@ -530,6 +530,18 @@ fn learned_proxy_ids(
     (from_leader.or(any), distinct)
 }
 
+/// Learn the Proxy System ID during a graceful restart, which runs no
+/// SPF and so no `refresh`. Without the ID an edge sends no Hellos on its
+/// Outside Circuits (RFC 9666 §5.1), and the neighbours there time out.
+/// Nothing else is taken from the LSDB before the restart is over: the
+/// rest of `refresh` can originate LSPs.
+pub fn learn_proxy_id(isis: &mut Isis) {
+    if isis.config.area_proxy && isis.area_proxy.proxy_sys_id.is_none() {
+        let (learned, _) = learned_proxy_ids(isis.lsdb.get(&Level::L2), None);
+        isis.area_proxy.proxy_sys_id = learned;
+    }
+}
+
 /// Recompute election, readiness, and the learned Proxy System ID from
 /// the LSDBs. Re-originates our L2 LSP when the outcome changes what we
 /// advertise (the Proxy System Identifier sub-TLV appears or goes).

@@ -122,6 +122,10 @@ pub struct RestartingState {
     /// success path never fires. Operator restarts always end via
     /// `abort` or `commit`+exit, not the success path.
     pub pending_neighbors: std::collections::BTreeSet<IsisSysId>,
+    /// LSDB timers that fired during the restart. Each fires once, so
+    /// dropping the event would leave an LSP without a refresh or an
+    /// end of life for good: `gr_restart_end` sends them again.
+    pub deferred_lsdb: Vec<(LsdbEvent, Level, IsisLspId)>,
     /// RFC 5306 §3.1 T1 retransmit timer — repeats every 3s while
     /// restarting, fires `Message::GrT1Tick` which kicks
     /// `HelloOriginate` on every link. Speeds up the
@@ -1571,6 +1575,7 @@ impl Isis {
             grace_period_secs: cp.grace_period_secs,
             abort_timer: Some(abort_timer),
             pending_neighbors,
+            deferred_lsdb: Vec::new(),
             t1_timer: Some(t1_timer),
         });
 
@@ -1617,6 +1622,7 @@ impl Isis {
             // set. Exit-success never fires here; operator ends
             // the restart via `abort` or `commit`+exit.
             pending_neighbors: std::collections::BTreeSet::new(),
+            deferred_lsdb: Vec::new(),
             t1_timer: Some(t1_timer),
         });
         tracing::info!(
@@ -1740,20 +1746,32 @@ impl Isis {
         }
     }
 
+    /// Leave the restart, whichever way it ends, and take up the work
+    /// that was held back in it. An SPF request skipped meanwhile is not
+    /// repeated by anything else when the LSDB is quiet. `None` when no
+    /// restart was in progress.
+    pub(super) fn gr_restart_end(&mut self) -> Option<RestartingState> {
+        let mut state = self.restarting.take()?;
+        for (ev, level, key) in std::mem::take(&mut state.deferred_lsdb) {
+            let _ = self.tx.send(Message::Lsdb(ev, level, key));
+        }
+        for level in [Level::L1, Level::L2] {
+            let _ = self.tx.send(Message::SpfCalc(level));
+        }
+        Some(state)
+    }
+
     /// Every checkpointed neighbor is back to Up.
     /// Clear the restart state (drops `abort_timer` via Drop so
     /// the auto-abort safety net is cancelled), re-originate self
     /// LSPs at `seq+1` so helpers see fresh content with the new
-    /// process's view, log success. SPF runs naturally on the
-    /// next LSDB event now that the dispatch-side gate has lifted.
+    /// process's view, log success.
     fn gr_restart_exit_success(&mut self) {
         let elapsed = self
-            .restarting
-            .as_ref()
+            .gr_restart_end()
             .and_then(|s| s.started_at.elapsed().ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        self.restarting = None;
         tracing::info!(
             "[GR Restart] exit-success: all checkpointed neighbors re-converged in ~{}s; re-originating self-LSPs at seq+1",
             elapsed,
@@ -1787,7 +1805,7 @@ impl Isis {
         // Clear restart state first so the SPF gate lifts and the
         // re-originate below produces fresh content (instead of
         // being suppressed).
-        self.restarting = None;
+        self.gr_restart_end();
         self.overloaded = true;
 
         tracing::warn!(
@@ -1832,11 +1850,11 @@ impl Isis {
     }
 
     /// `clear isis graceful-restart abort` — walk back a staged
-    /// restart. Clears `self.restarting`, re-allows LSP refresh,
+    /// restart. Ends it, which re-allows LSP refresh and SPF,
     /// and kicks an IIH on every link so peers see RR=0 and exit
     /// helper mode. No-op when no restart is staged.
     fn gr_restart_abort(&mut self) {
-        if self.restarting.take().is_none() {
+        if self.gr_restart_end().is_none() {
             tracing::warn!("[GR Restart] abort: no restart staged");
             return;
         }
@@ -2190,10 +2208,14 @@ impl Isis {
                 // ProtoQuiesce, not ProtoCleanup); recomputing and
                 // installing new routes mid-restart would partially
                 // overwrite that set with output from a
-                // possibly-stale LSDB. The exit-success path
-                // (re-originate at seq+1 + next LSDB event) drives
-                // an authoritative SPF after restart clears.
+                // possibly-stale LSDB. `gr_restart_end` asks for the
+                // authoritative SPF once the restart is over.
                 if self.restarting.is_some() {
+                    // The timer that sent this has fired. Left in its
+                    // slot, it would keep every later SPF from being
+                    // scheduled, after the restart too.
+                    *self.spf_timer.get_mut(&level) = None;
+                    super::area_proxy::learn_proxy_id(self);
                     return;
                 }
                 // Offloaded SPF: build the graph snapshot on the main
@@ -3153,9 +3175,10 @@ impl Isis {
         // MaxSeqAdvance recovery, tearing the restart down. Skip
         // both expiry arms: refresh would bump seq, and removal
         // would age out the restored LSPs that 5e-i parked here.
-        // Timers keep ticking; the post-restart `restarting=None`
-        // path picks up normal cadence on the next expiry.
-        if self.restarting.is_some() {
+        // The timers fire once, so keep the event for the end of the
+        // restart.
+        if let Some(state) = self.restarting.as_mut() {
+            state.deferred_lsdb.push((ev, level, key));
             return;
         }
         let mut top = self.top();
@@ -8745,3 +8768,7 @@ mod stamp_wiring_tests {
 #[cfg(test)]
 #[path = "tests/pseudonode_overload.rs"]
 mod pseudonode_overload;
+
+#[cfg(test)]
+#[path = "tests/graceful_restart.rs"]
+mod graceful_restart_tests;
