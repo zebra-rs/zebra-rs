@@ -727,7 +727,7 @@ pub fn proxy_generate(
     let Some(contributors) = super::area_proxy::contributors(top, proxy_id, &inside) else {
         return Vec::new();
     };
-    let usable = |sys: &IsisSysId| contributors.contains(sys);
+    let usable = |sys: &IsisSysId| contributors.routers.contains(sys);
     let level = Level::L2;
     let neighbor_id = IsisNeighborId::from_sys_id(&proxy_id, 0);
     let frag0_id = IsisLspId::from_neighbor_id(neighbor_id, 0);
@@ -853,7 +853,7 @@ pub fn proxy_generate(
 
     let mut outside: BTreeMap<IsisNeighborId, (u32, Vec<neigh::IsisSubTlv>)> = BTreeMap::new();
     for (_, lsa) in top.lsdb.get(&Level::L2).iter() {
-        if lsa.lsp.hold_time == 0 || !usable(&lsa.lsp.lsp_id.sys_id()) {
+        if lsa.lsp.hold_time == 0 || !contributors.exits.contains(&lsa.lsp.lsp_id.sys_id()) {
             continue;
         }
         for entry in ReachTopology::Base.entries(&lsa.lsp) {

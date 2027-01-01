@@ -275,11 +275,15 @@ The SR behaviour has its own BDD feature,
   distinct Proxy System IDs in the area, and mismatched SRGB starting
   values, each produce a warning in the log while the feature holds
   back the affected advertisement.
-- **Split areas.** If overload splits the forwarding paths between
-  healthy edge routers, a single Proxy LSP cannot represent both sides.
-  The leader advertises the component reachable from the healthy edge
-  with the lowest System ID. If all edges are overloaded, each keeps
-  its own prefixes and advertises its exits at metric 16777215.
+- **Split areas and one-way drains.** A single Proxy LSP cannot describe
+  different forwarding paths for each ingress. The leader chooses the
+  healthy edge that reaches the most healthy edges, then the most routers,
+  then the lowest System ID. It advertises prefixes reachable from that
+  edge. A healthy edge with a more limited view keeps its reachable
+  prefixes but loses its outside adjacency, so neighbours with no other
+  path can lose access to the area. Overloaded edges retain their reverse
+  adjacencies at metric 16777215. If all edges are overloaded, only their
+  own prefixes are advertised.
 - **Metric precedence bounds.** The §3.2 intra-before-inter rule is
   implemented by packing both metric domains into the SPF cost;
   ordering is exact while each domain's *path total* stays below

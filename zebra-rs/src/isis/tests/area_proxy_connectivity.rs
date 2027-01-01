@@ -274,3 +274,76 @@ async fn deferred_proxy_reclaims_the_highest_reflected_sequence() {
     process_originate(&mut db, None);
     assert_eq!(db.lsdb.l2.live_get(&key).unwrap().lsp.seq_number, 91);
 }
+
+fn star() -> Isis {
+    let mut db = isis(
+        MetricStyle::Wide,
+        vec![
+            ((0, 0), 0, vec![wide(&[(1, 0), (2, 0), (3, 0)])]),
+            ((1, 0), 0, vec![wide(&[(0, 0)])]),
+            ((2, 0), 0, vec![wide(&[(0, 0)])]),
+            ((3, 0), 0, vec![wide(&[(0, 0)])]),
+        ],
+        &[],
+    );
+    db.lsdb.l1 = std::mem::take(&mut db.lsdb.l2);
+    for link in db.links.map.values_mut() {
+        link.state.adj.l1 = link.state.adj.l2.take();
+    }
+    for n in 1..=3 {
+        insert(&mut db.lsdb.l2, n, 0, &[n + 6], 10, false);
+    }
+    for n in 0..=3 {
+        add_prefix(&mut db, n);
+    }
+    db
+}
+
+fn check_proxy(db: &mut Isis, expected: &[u8], exits: &[u8]) {
+    let proxy = proxy_generate(&mut db.top(), sys(10), None, None);
+    let prefixes: Vec<_> = (0..=3).filter(|&n| advertised(&proxy, n)).collect();
+    assert_eq!(prefixes, expected);
+    let actual: BTreeSet<_> = proxy
+        .iter()
+        .flat_map(|l| crate::isis::graph::ReachTopology::Base.entries(l))
+        .map(|e| e.neighbor_id.sys_id())
+        .collect();
+    assert_eq!(actual, exits.iter().copied().map(sys).collect());
+}
+
+#[tokio::test]
+async fn drained_edge_keeps_its_prefix_without_attracting_ingress() {
+    let mut db = star();
+    insert(&mut db.lsdb.l1, 1, 0, &[0], 0xffffff, false);
+    add_prefix(&mut db, 1);
+    run_l1(&mut db);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[8, 9]);
+}
+
+#[tokio::test]
+async fn restored_edge_contributes_before_next_l1_spf() {
+    let mut db = star();
+    insert(&mut db.lsdb.l1, 1, 0, &[], 10, false);
+    run_l1(&mut db);
+    check_proxy(&mut db, &[0, 2, 3], &[8, 9]);
+    insert(&mut db.lsdb.l1, 1, 0, &[0], 10, false);
+    add_prefix(&mut db, 1);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[7, 8, 9]);
+}
+
+#[tokio::test]
+async fn split_area_prefers_more_edges_then_more_routers() {
+    let mut db = star();
+    db.overloaded = true;
+    insert(&mut db.lsdb.l1, 2, 0, &[0, 3], 10, false);
+    insert(&mut db.lsdb.l1, 3, 0, &[0, 2], 10, false);
+    for n in [2, 3] {
+        add_prefix(&mut db, n);
+    }
+    run_l1(&mut db);
+    check_proxy(&mut db, &[0, 2, 3], &[8, 9]);
+    db.lsdb.l2.map.remove(&IsisLspId::new(sys(3), 0, 0));
+    check_proxy(&mut db, &[0, 2, 3], &[8]);
+    db.lsdb.l2.map.clear();
+    check_proxy(&mut db, &[0, 1, 2, 3], &[]);
+}

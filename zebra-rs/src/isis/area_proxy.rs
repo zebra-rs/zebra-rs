@@ -286,22 +286,25 @@ pub(super) fn edge_overloaded(top: &super::inst::IsisTop, sys: IsisSysId) -> boo
         })
 }
 
+pub(super) struct Contributors {
+    pub routers: BTreeSet<IsisSysId>,
+    pub exits: BTreeSet<IsisSysId>,
+}
+
 /// Election follows flooding. Outside traffic enters through an edge
 /// which the leader's own forwarding tree may be unable to reach.
 pub(super) fn contributors(
-    top: &super::inst::IsisTop,
+    top: &mut super::inst::IsisTop,
     proxy: IsisSysId,
     inside: &BTreeSet<IsisSysId>,
-) -> Option<BTreeSet<IsisSysId>> {
+) -> Option<Contributors> {
     use super::graph::ReachTopology;
 
-    let tree = top.spf_result.l1.as_ref()?;
+    // Keep the startup gate, but never pair current edge advertisements
+    // with a graph cached before the last L1 change.
+    top.spf_result.l1.as_ref()?;
     let local = top.config.net.sys_id();
     let connected = l1_reachable(&top.lsdb.l1, local);
-    let router = |id: usize| {
-        let n = top.lsp_map.l1.resolve_neighbor(id)?;
-        (n.pseudo_id() == 0 && connected.contains(&n.sys_id())).then(|| n.sys_id())
-    };
     let edges: BTreeSet<_> = top
         .lsdb
         .l2
@@ -323,46 +326,86 @@ pub(super) fn contributors(
                 .then_some(sys)
         })
         .collect();
-    if edges.is_empty() {
-        return Some(tree.keys().copied().filter_map(router).collect());
-    }
-    // One proxy cannot describe different forwarding components to
-    // different ingress routers. Pick the lowest healthy edge consistently.
-    let Some(ingress) = edges
+    let healthy: BTreeSet<_> = edges
         .iter()
         .copied()
-        .find(|&sys| !edge_overloaded(top, sys))
-    else {
-        // Each overloaded edge can still deliver its own prefixes.
-        return Some(edges);
+        .filter(|&sys| !edge_overloaded(top, sys))
+        .collect();
+    if !edges.is_empty() && healthy.is_empty() {
+        // All edges are leaves. Preserve their reverse adjacencies.
+        return Some(Contributors {
+            routers: edges.clone(),
+            exits: edges,
+        });
+    }
+
+    let (graph, _, _) = super::graph::graph(top, Level::L1);
+    let router = |id: usize| {
+        let n = top.lsp_map.l1.resolve_neighbor(id)?;
+        (n.pseudo_id() == 0 && connected.contains(&n.sys_id())).then(|| n.sys_id())
     };
-    let graph = top.graph.l1.as_ref()?;
-    let root = graph
+    let vertices: BTreeMap<_, _> = graph
         .keys()
-        .copied()
-        .find(|&id| router(id) == Some(ingress))?;
-    // The cached graph exempts the local SPF root from L1 overload.
+        .filter_map(|&id| Some((router(id)?, id)))
+        .collect();
+    // Normal SPF exempts its own root. When walking from an ingress,
+    // the leader is an ordinary transit router and must honor L1 OL.
     let stop_local = top.overloaded
         || top
             .lsdb
             .l1
             .live_get(&IsisLspId::new(local, 0, 0))
             .is_some_and(|lsa| lsa.lsp.types.ol_bits());
-    let mut seen = BTreeSet::from([root]);
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        if stop_local && router(id) == Some(local) {
-            continue;
-        }
-        if let Some(vertex) = graph.get(&id) {
-            for edge in &vertex.olinks {
-                if seen.insert(edge.to) {
-                    pending.push(edge.to);
+    let walk = |root: usize| -> BTreeSet<IsisSysId> {
+        let mut seen = BTreeSet::from([root]);
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            if id != root && stop_local && router(id) == Some(local) {
+                continue;
+            }
+            if let Some(vertex) = graph.get(&id) {
+                for edge in &vertex.olinks {
+                    if seen.insert(edge.to) {
+                        pending.push(edge.to);
+                    }
                 }
             }
         }
+        seen.into_iter().filter_map(router).collect()
+    };
+    if edges.is_empty() {
+        return Some(Contributors {
+            routers: walk(*vertices.get(&local)?),
+            exits: edges,
+        });
     }
-    Some(seen.into_iter().filter_map(router).collect())
+
+    // A maximum metric can drain just one direction. Rank each ingress
+    // by healthy edges, then routers. Sorted iteration breaks ties by ID.
+    let mut routers = BTreeSet::new();
+    let mut exits = BTreeSet::new();
+    let mut best = (0, 0);
+    for ingress in &healthy {
+        let reached = walk(*vertices.get(ingress)?);
+        let score = (reached.intersection(&healthy).count(), reached.len());
+        if score > best {
+            best = score;
+            routers = reached;
+            exits = BTreeSet::from([*ingress]);
+        } else if reached == routers {
+            exits.insert(*ingress);
+        }
+    }
+    // A one-way edge can contribute prefixes but must not attract
+    // traffic for destinations it cannot reach. Overloaded edges retain
+    // the reverse adjacency with a reserved exit metric.
+    exits.extend(
+        edges
+            .difference(&healthy)
+            .filter(|sys| routers.contains(*sys))
+            .copied(),
+    );
+    Some(Contributors { routers, exits })
 }
 
 /// L2-LSDB scan for advertised Proxy System IDs: the leader's copy (if
