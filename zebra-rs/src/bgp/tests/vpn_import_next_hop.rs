@@ -663,3 +663,68 @@ async fn a_type5_without_a_next_hop_is_not_imported() {
     lab.up(a);
     lab.blue_forwards_to(Some(a));
 }
+
+/// A sibling's export remains the ordinary VPN import, but the best
+/// received path under the same RD is eligible for a local subscriber.
+#[tokio::test]
+async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
+    use crate::bgp::vrf::{VrfPolicyTable, inst::tests::export_test_vrf, local::Family};
+    let mut lab = Lab::new();
+    // Exclude the lab’s separate EVPN copy to isolate the VPN RD collision.
+    lab.bgp
+        .rib_known_vrfs
+        .get_mut("blue")
+        .unwrap()
+        .evpn_import_rts
+        .insert("65000:99".parse().unwrap());
+    let (mut blue, mut rx) = export_test_vrf("blue", 20);
+    for family in [Family::V4, Family::V6] {
+        blue.process_global_msg(BgpVrfMsg::LocalWatch {
+            family,
+            generation: Some(1),
+        });
+    }
+    let mut check = |lab: &mut Lab, expected: Option<IpAddr>| {
+        while let Ok(msg) = lab.blue.try_recv() {
+            blue.process_global_msg(msg);
+        }
+        blue.publish_local_changes();
+        let mut count = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if let BgpGlobalMsg::Local(update) = msg {
+                assert_eq!(update.path.map(|path| path.transport[0].addr), expected);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+        for paths in [
+            blue.shard.v4.candidates(V4.parse().unwrap()),
+            blue.shard.v6.candidates(V6.parse().unwrap()),
+        ] {
+            assert_eq!(
+                paths.len(),
+                1,
+                "only the sibling enters the ordinary VRF table"
+            );
+            assert!(paths[0].label.is_none());
+        }
+    };
+    let via = lab.b.via;
+    lab.announce(b, "65000:1");
+    lab.up(b);
+    lab.export("red", Some(attr("", "65000:1")));
+    check(&mut lab, Some(via));
+    for table in [VrfPolicyTable::Ipv4, VrfPolicyTable::Ipv6] {
+        lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+            vrf: "blue".into(),
+            table,
+        });
+    }
+    check(&mut lab, Some(via));
+    lab.down(b);
+    check(&mut lab, None);
+    lab.up(b);
+    check(&mut lab, Some(via));
+    lab.announce(b, "65000:9");
+    check(&mut lab, None);
+}

@@ -71,7 +71,7 @@ pub struct Publication {
     generation: u64,
     revision: u64,
     prefix: IpNet,
-    pub(super) path: Option<Arc<LocalPath>>,
+    pub(in crate::bgp) path: Option<Arc<LocalPath>>,
 }
 
 struct Feed {
@@ -147,7 +147,11 @@ impl Bgp {
             let keep = wanted.contains_key(key)
                 && active(&key.0).is_some_and(|tx| tx.same_channel(&feed.publisher));
             for (name, dest) in &feed.subscribers {
-                if !keep || !wanted[key].contains_key(name) {
+                // A departing or replaced task drops its entire table.
+                // Never put per-prefix withdrawals in its shutdown queue.
+                if (!keep || !wanted[key].contains_key(name))
+                    && active(name).is_some_and(|current| current.same_channel(dest))
+                {
                     feed.clear(dest);
                 }
             }
@@ -247,6 +251,8 @@ impl LocalImports {
     }
 }
 
+type ReceivedAlternates = BTreeMap<u32, (BgpRib, Vec<ResolvedNexthop>)>;
+
 #[derive(Default)]
 pub struct LocalState {
     watches: BTreeMap<Family, u64>,
@@ -254,29 +260,45 @@ pub struct LocalState {
     // A locally originated VPN row uses the same RD slot as a received
     // replacement. Track provenance per prefix, never infer it from the RD.
     pub(super) siblings: BTreeSet<(IpNet, u32)>,
+    /// Received VPN paths hidden by a sibling with the same RD. Only
+    /// publication sees these rows, never the FIB or peer export paths.
+    pub(super) alternates: BTreeMap<IpNet, ReceivedAlternates>,
     pub(super) sources: BTreeMap<String, u32>,
 }
 
 impl LocalState {
     /// Rank independently of the installed winner. A VRF preferring a
     /// sibling or explicit import must keep publishing its own alternatives.
-    fn publication<'a, P: prefix_trie::Prefix + Copy + Into<IpNet>>(
+    fn publication<P: prefix_trie::Prefix + Copy + Into<IpNet>>(
         &self,
-        table: &'a LocalRibTable<P>,
+        table: &LocalRibTable<P>,
         prefix: P,
-    ) -> Option<&'a BgpRib> {
+    ) -> Option<BgpRib> {
         let cands = table.candidates(prefix);
         let eligible = |row: &BgpRib| {
             row.nexthop_reachable
                 && row.local_import.is_none()
                 && !(row.vrf_imported && self.siblings.contains(&(prefix.into(), row.remote_id)))
         };
+        if let Some(alternates) = self.alternates.get(&prefix.into()) {
+            // A received copy occupies a separate publication slot. Keep
+            // the sibling itself out of the MED comparison.
+            let mut rows: Vec<_> = cands
+                .iter()
+                .filter(|r| eligible(r))
+                .chain(alternates.values().map(|(row, _)| row))
+                .cloned()
+                .collect();
+            let (index, _) = LocalRibTable::<P>::best_candidate(&rows);
+            return Some(rows.swap_remove(index));
+        }
         match cands {
             [] => None,
             [only] => eligible(only).then_some(only),
             _ => LocalRibTable::<P>::best_matching(cands, MedPolicy::current(), eligible)
                 .map(|(index, _)| &cands[index]),
         }
+        .cloned()
     }
 }
 
@@ -292,6 +314,13 @@ impl BgpVrf {
             return;
         };
         self.local.watches.insert(family, generation);
+        for &prefix in self.local.alternates.keys() {
+            match (family, prefix) {
+                (Family::V4, IpNet::V4(p)) => self.shard.v4.6.record(p),
+                (Family::V6, IpNet::V6(p)) => self.shard.v6.6.record(p),
+                _ => {}
+            }
+        }
         match family {
             Family::V4 => {
                 for (p, _) in self.shard.v4.0.iter() {
@@ -306,7 +335,7 @@ impl BgpVrf {
         }
     }
 
-    pub(super) fn publish_local_changes(&mut self) {
+    pub(in crate::bgp) fn publish_local_changes(&mut self) {
         if self.local.watches.is_empty() {
             return;
         }
@@ -329,10 +358,15 @@ impl BgpVrf {
             };
             let path = winner.map(|winner| {
                 let transport = if winner.vrf_imported {
-                    match prefix {
-                        IpNet::V4(p) => self.import_transport_v4.get(&(p, winner.remote_id)),
-                        IpNet::V6(p) => self.import_transport_v6.get(&(p, winner.remote_id)),
-                    }
+                    self.local
+                        .alternates
+                        .get(&prefix)
+                        .and_then(|rows| rows.get(&winner.remote_id))
+                        .map(|(_, transport)| transport)
+                        .or_else(|| match prefix {
+                            IpNet::V4(p) => self.import_transport_v4.get(&(p, winner.remote_id)),
+                            IpNet::V6(p) => self.import_transport_v6.get(&(p, winner.remote_id)),
+                        })
                 } else {
                     None
                 };
@@ -341,7 +375,7 @@ impl BgpVrf {
                     generation,
                     revision,
                     table_id: self.ctx.vrf_id(),
-                    winner: winner.clone(),
+                    winner,
                     transport: transport.cloned().unwrap_or_default(),
                 })
             });

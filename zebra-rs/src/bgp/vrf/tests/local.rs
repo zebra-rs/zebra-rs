@@ -11,7 +11,11 @@ fn import(source: ImportSource, sibling: bool, label: u32) -> BgpVrfMsg {
     BgpVrfMsg::ImportV4 {
         rd: "65001:1".parse().unwrap(),
         source,
-        sibling,
+        origin: if sibling {
+            crate::bgp::vrf::msg::ImportOrigin::Sibling(None)
+        } else {
+            crate::bgp::vrf::msg::ImportOrigin::Received
+        },
         prefix: PREFIX.parse().unwrap(),
         attr: Default::default(),
         label: 100,

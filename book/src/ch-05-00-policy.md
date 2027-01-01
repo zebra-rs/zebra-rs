@@ -193,6 +193,13 @@ another local VRF. The source excludes explicit local imports and routes
 leaked from sibling VRFs by route target before ranking paths. If one of
 those routes wins in the source, subscribers still receive the best
 remaining eligible path and its validation state.
+
+If a sibling wins the global VPN route over a remote PE with the same
+route distinguisher and prefix, the source also evaluates the best
+received VPN path for local subscribers. That path must match the
+source's import route targets and pass its import policy. It does not
+replace the sibling in the source's forwarding table.
+
 Use `show bgp vrf <name>` or `show bgp vrf <name> ipv6` to see each
 candidate's source and ranking. JSON includes a `local_import` object
 with the source table, generation, revision and forwarding status.

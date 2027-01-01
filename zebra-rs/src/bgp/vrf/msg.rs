@@ -69,10 +69,27 @@ impl ExportTo {
     }
 }
 
+/// A locally exported VPN winner can hide a received path under the
+/// same RD. Carry both atomically, so a replacement clears an old backup.
+#[derive(Debug)]
+pub enum ImportOrigin {
+    Received,
+    Sibling(Option<Box<ReceivedVpn>>),
+}
+
+#[derive(Debug)]
+pub struct ReceivedVpn {
+    pub attr: BgpAttr,
+    pub label: u32,
+    pub transport: Vec<ResolvedNexthop>,
+}
+
 /// Message from the global `Bgp` task to a per-VRF [`BgpVrf`]
 /// task. The receiver lives on `BgpVrf::global_rx`.
 #[derive(Debug)]
 pub enum BgpVrfMsg {
+    /// Re-evaluate unicast selection after a global MED policy edit.
+    ReselectMed,
     LocalWatch {
         family: super::local::Family,
         generation: Option<u64>,
@@ -146,7 +163,7 @@ pub enum BgpVrfMsg {
     /// without locking; `label` is the per-VRF MPLS label the
     /// originator advertised.
     ImportV4 {
-        sibling: bool,
+        origin: ImportOrigin,
         rd: RouteDistinguisher,
         source: ImportSource,
         prefix: ipnet::Ipv4Net,
@@ -260,7 +277,7 @@ pub enum BgpVrfMsg {
     /// RT list intersects this VRF's `import_rts_v6`; inserted into
     /// the VRF's IPv6 unicast Loc-RIB and advertised to CE peers.
     ImportV6 {
-        sibling: bool,
+        origin: ImportOrigin,
         rd: RouteDistinguisher,
         source: ImportSource,
         prefix: ipnet::Ipv6Net,
