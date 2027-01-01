@@ -3193,7 +3193,16 @@ fn open_collision_winner(
 /// conn (its reader/writer tasks exit when the stream closes). Used to
 /// tear down the loser of §6.8 resolution.
 fn close_collision(collision: CollisionConn, code: NotifyCode, sub_code: u8) {
-    let notif = NotificationPacket::new(code, sub_code, Vec::new());
+    close_collision_with_data(collision, code, sub_code, Vec::new());
+}
+
+fn close_collision_with_data(
+    collision: CollisionConn,
+    code: NotifyCode,
+    sub_code: u8,
+    data: Vec<u8>,
+) {
+    let notif = NotificationPacket::new(code, sub_code, data);
     let bytes: BytesMut = notif.into();
     let _ = collision.packet_tx.send(bytes);
     // Drop packet_tx to close the writer's channel, cancel the
@@ -3344,9 +3353,30 @@ pub fn fsm_bgp_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State
     process_open(peer, conn, packet)
 }
 
+/// Reject only the connection that sent the OPEN. In particular a failed
+/// simultaneous dial must not tear down the primary connection.
+fn reject_open(peer: &mut Peer, conn: ConnTag, error: OpenError) -> State {
+    let data = match error {
+        OpenError::UnsupportedVersionNumber => u16::from(BGP_VERSION).to_be_bytes().to_vec(),
+        _ => Vec::new(),
+    };
+    if conn == ConnTag::Collision {
+        if let Some(collision) = peer.collision.take() {
+            close_collision_with_data(collision, NotifyCode::OpenMsgError, error.into(), data);
+            return collision_closed(peer);
+        }
+        return peer.state;
+    }
+    peer_send_notification(peer, NotifyCode::OpenMsgError, error.into(), data);
+    State::Idle
+}
+
 /// [`fsm_bgp_open`] without the count: also processes an OPEN received
 /// earlier and held (`CollisionConn::open`).
 fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
+    if packet.version != BGP_VERSION {
+        return reject_open(peer, conn, OpenError::UnsupportedVersionNumber);
+    }
     // Peer ASN — from the 4-octet AS capability when present, else the
     // 2-octet My-AS field (RFC 6793 §4.1).
     let asn = open_asn(&packet);
@@ -3374,36 +3404,10 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
     } else {
         peer.remote_as == asn
     };
-    if !asn_ok || !open_consistent {
-        // The OPEN that fails this check came on `conn`. For Primary
-        // this matches today's behaviour. For Collision we just tear
-        // the collision conn down and stay in our current state — the
-        // primary conn is unaffected.
-        if conn == ConnTag::Collision
-            && let Some(collision) = peer.collision.take()
-        {
-            close_collision(
-                collision,
-                NotifyCode::OpenMsgError,
-                OpenError::BadPeerAS.into(),
-            );
-            return collision_closed(peer);
-        }
-        peer_send_notification(
-            peer,
-            NotifyCode::OpenMsgError,
-            OpenError::BadPeerAS.into(),
-            Vec::new(),
-        );
-        return State::Idle;
+    // RFC 7607 §2 applies even when the neighbor's AS is learned.
+    if asn == 0 || !asn_ok || !open_consistent {
+        return reject_open(peer, conn, OpenError::BadPeerAS);
     }
-    // `remote-as external` learns the AS here, on every session: the
-    // checks below and the session itself (enforce-first-as, show) read
-    // the neighbor's actual AS.
-    if peer.config.remote_as_external {
-        peer.remote_as = asn;
-    }
-
     // RFC 9234 §4.2 role correctness. Same connection-tag split as the
     // AS check above: a failing collision conn is torn down alone, a
     // failing primary conn takes the session to Idle.
@@ -3415,23 +3419,7 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
             "bgp: OTC role mismatch — {mismatch}; sending Role Mismatch NOTIFICATION",
         );
         peer.otc_role_mismatch = Some(mismatch);
-        if conn == ConnTag::Collision
-            && let Some(collision) = peer.collision.take()
-        {
-            close_collision(
-                collision,
-                NotifyCode::OpenMsgError,
-                OpenError::RoleMismatch.into(),
-            );
-            return collision_closed(peer);
-        }
-        peer_send_notification(
-            peer,
-            NotifyCode::OpenMsgError,
-            OpenError::RoleMismatch.into(),
-            Vec::new(),
-        );
-        return State::Idle;
+        return reject_open(peer, conn, OpenError::RoleMismatch);
     }
     peer.otc_role_mismatch = None;
 
@@ -3439,45 +3427,15 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
         // OPEN in an unexpected state — discard.
         return peer.state;
     }
-    if packet.hold_time > 0 && packet.hold_time < 3 {
-        return State::Idle;
+    if matches!(packet.hold_time, 1 | 2) {
+        return reject_open(peer, conn, OpenError::UnacceptableHoldTime);
     }
-    let remote_id = Ipv4Addr::new(
-        packet.bgp_id[0],
-        packet.bgp_id[1],
-        packet.bgp_id[2],
-        packet.bgp_id[3],
-    );
-
-    // RFC 6286 §2.2 (updating RFC 4271 §6.2): a zero BGP Identifier is
-    // a Bad BGP Identifier. It has to be refused before collision
-    // resolution below, which would otherwise compare it as if it were a
-    // real identifier; accepted, it also became the router-id every
-    // lowest-identifier tie-break prefers. Same connection-tag split as
-    // the AS check above: a collision conn is closed alone, a primary
-    // conn takes the session to Idle.
-    if remote_id.is_unspecified() {
-        tracing::warn!(
-            peer = %peer.display_name(),
-            "bgp: OPEN carries BGP Identifier 0.0.0.0; sending Bad BGP Identifier NOTIFICATION",
-        );
-        if conn == ConnTag::Collision
-            && let Some(collision) = peer.collision.take()
-        {
-            close_collision(
-                collision,
-                NotifyCode::OpenMsgError,
-                OpenError::BadBgpIdentifier.into(),
-            );
-            return collision_closed(peer);
-        }
-        peer_send_notification(
-            peer,
-            NotifyCode::OpenMsgError,
-            OpenError::BadBgpIdentifier.into(),
-            Vec::new(),
-        );
-        return State::Idle;
+    let remote_id = Ipv4Addr::from(packet.bgp_id);
+    // RFC 6286 §2.2: only external peers may share an identifier.
+    if remote_id.is_unspecified()
+        || (peer.is_ibgp() && remote_id == peer.local_identifier.unwrap_or(peer.router_id))
+    {
+        return reject_open(peer, conn, OpenError::BadBgpIdentifier);
     }
 
     // RFC 4271 §6.8 collision resolution. If we have both a primary
@@ -3590,6 +3548,10 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
         return peer.state;
     }
 
+    // Learn only from the validated OPEN on the surviving connection.
+    if peer.config.remote_as_external {
+        peer.remote_as = asn;
+    }
     peer.snmp.connection.version = packet.version;
     peer.snmp.connection.remote_as = Some(packet.asn);
     peer.snmp.connection.resolved_as = Some(asn);
@@ -8261,6 +8223,10 @@ mod as4_negotiation_tests {
         assert!(peer.opt.as4.send);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/open_validation.rs"]
+mod open_validation;
 
 #[cfg(test)]
 mod bad_bgp_identifier_tests {
