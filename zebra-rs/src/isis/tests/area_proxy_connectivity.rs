@@ -205,8 +205,9 @@ async fn overloaded_leader_is_a_leaf_from_the_ingress_edge() {
     for link in db.links.map.values_mut() {
         link.state.adj.l1 = link.state.adj.l2.take();
     }
+    // The edges have a direct L2 path independent of the L1 leader.
     for n in [1, 2] {
-        insert(&mut db.lsdb.l2, n, 0, &[n + 6], 10, false);
+        insert(&mut db.lsdb.l2, n, 0, &[n + 6, 3 - n], 10, false);
         let router = &mut db
             .lsdb
             .l1
@@ -290,8 +291,11 @@ fn star() -> Isis {
     for link in db.links.map.values_mut() {
         link.state.adj.l1 = link.state.adj.l2.take();
     }
+    // Keep L2 transit intact while tests vary L1 and outside metrics.
     for n in 1..=3 {
         insert(&mut db.lsdb.l2, n, 0, &[n + 6], 10, false);
+        let peers: Vec<_> = (1..=3).filter(|&peer| peer != n).collect();
+        insert(&mut db.lsdb.l2, n, 1, &peers, 10, false);
     }
     for n in 0..=3 {
         add_prefix(&mut db, n);
@@ -438,4 +442,67 @@ async fn edge_without_usable_exit_is_listed_only_when_it_reaches_the_area() {
     insert(&mut db.lsdb.l1, 1, 0, &[0], 0xffffff, false);
     add_prefix(&mut db, 1);
     check_proxy(&mut db, &[0, 1, 2, 3], &[8, 9]);
+}
+
+/// E1 (0, this router) - M (1) - E2 (2), M overloaded in L2 only.
+#[tokio::test]
+async fn proxy_exits_must_be_connected_in_l2() {
+    for overloaded in [false, true] {
+        let mut db = line();
+        for link in db.links.map.values_mut() {
+            link.state.adj.l2 = link.state.adj.l1;
+        }
+        db.config.area_proxy = true;
+        db.area_proxy.proxy_sys_id = Some(sys(10));
+        insert(&mut db.lsdb.l2, 0, 0, &[1, 7], 10, false);
+        db.lsdb
+            .l2
+            .map
+            .get_mut(&IsisLspId::new(sys(0), 0, 0))
+            .unwrap()
+            .originated = true;
+        insert(&mut db.lsdb.l2, 1, 0, &[0, 2], 10, overloaded);
+        insert(&mut db.lsdb.l2, 2, 0, &[1, 8], 10, false);
+        insert(&mut db.lsdb.l2, 7, 0, &[10], 10, false);
+        insert(&mut db.lsdb.l2, 8, 0, &[10], 10, false);
+        for n in 0..=2 {
+            add_prefix(&mut db, n);
+        }
+        run_l1(&mut db);
+
+        let (graph, root, _) = crate::isis::graph::graph(&mut db.top(), Level::L2);
+        let tree = crate::spf::spf(&graph, root.unwrap(), &crate::spf::SpfOpt::default());
+        let forwards = tree
+            .keys()
+            .any(|&id| db.lsp_map.l2.resolve_neighbor(id).map(|n| n.sys_id()) == Some(sys(8)));
+        let proxy = proxy_generate(&mut db.top(), sys(10), None, None);
+        assert!((0..=2).all(|n| advertised(&proxy, n)));
+        let exits: BTreeMap<_, _> = proxy
+            .iter()
+            .flat_map(|l| crate::isis::graph::ReachTopology::Base.entries(l))
+            .map(|e| (e.neighbor_id.sys_id(), e.metric))
+            .collect();
+        assert_eq!(forwards, !overloaded);
+        assert_eq!(exits.get(&sys(7)), Some(&10));
+        assert_eq!(exits.get(&sys(8)), forwards.then_some(&10));
+    }
+}
+
+#[tokio::test]
+async fn outside_shortcut_cannot_restore_inside_l2_transit() {
+    let mut db = star();
+    db.config.area_proxy = true;
+    db.area_proxy.proxy_sys_id = Some(sys(10));
+    run_l1(&mut db);
+    // Edge 1 can reach the other edges only via the outside 7--8
+    // link. Outside routers advertise their return links to the proxy.
+    insert(&mut db.lsdb.l2, 1, 1, &[], 10, false);
+    insert(&mut db.lsdb.l2, 7, 0, &[10, 8], 10, false);
+    insert(&mut db.lsdb.l2, 8, 0, &[10, 7], 10, false);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[8, 9]);
+    // A one-way internal drain still prevents transit.
+    insert(&mut db.lsdb.l2, 1, 1, &[2], 0xffffff, false);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[8, 9]);
+    insert(&mut db.lsdb.l2, 1, 1, &[2], 10, false);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[7, 8, 9]);
 }

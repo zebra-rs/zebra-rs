@@ -289,6 +289,11 @@ The SR behaviour has its own BDD feature,
   access to the area. Reachable overloaded edges retain their reverse
   adjacencies at metric 16777215. If all edges are overloaded, only
   their own prefixes are advertised.
+- **Level 2 transit.** Level 1 determines the prefixes the proxy advertises.
+  If the selected edges cannot reach each other over inside Level 2 paths,
+  the leader applies the same ranking to those edges at Level 2. Only the
+  winning group supplies transit exits. An outside neighbour whose adjacency
+  is omitted needs another path to the proxy.
 - **Metric precedence bounds.** The §3.2 intra-before-inter rule is
   implemented by packing both metric domains into the SPF cost;
   ordering is exact while each domain's *path total* stays below

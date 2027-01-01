@@ -343,21 +343,50 @@ pub(super) fn contributors(
         });
     }
 
-    let (graph, _, _) = super::graph::graph(top, Level::L1);
+    let Contributors { routers, mut exits } =
+        select_group(top, Level::L1, &connected, &healthy, &active)?;
+    // Prefixes follow L1. Transit between outside neighbours must also
+    // work across the inside L2 topology, which can have different
+    // overload bits and link metrics. Keep only mutually reachable exits.
+    if exits.len() > 1 {
+        exits = select_group(top, Level::L2, inside, &exits, &active)?.exits;
+    }
+    // A one-way edge can contribute prefixes but must not attract
+    // traffic for destinations it cannot reach. Overloaded edges retain
+    // the reverse adjacency with a reserved exit metric.
+    exits.extend(
+        edges
+            .difference(&healthy)
+            .filter(|sys| routers.contains(*sys))
+            .copied(),
+    );
+    Some(Contributors { routers, exits })
+}
+
+fn select_group(
+    top: &mut super::inst::IsisTop,
+    level: Level,
+    allowed: &BTreeSet<IsisSysId>,
+    healthy: &BTreeSet<IsisSysId>,
+    active: &BTreeSet<IsisSysId>,
+) -> Option<Contributors> {
+    let local = top.config.net.sys_id();
+    let (graph, _, _) = super::graph::graph(top, level);
+    let map = top.lsp_map.get(&level);
     let router = |id: usize| {
-        let n = top.lsp_map.l1.resolve_neighbor(id)?;
-        (n.pseudo_id() == 0 && connected.contains(&n.sys_id())).then(|| n.sys_id())
+        let n = map.resolve_neighbor(id)?;
+        (n.pseudo_id() == 0 && allowed.contains(&n.sys_id())).then(|| n.sys_id())
     };
     let vertices: BTreeMap<_, _> = graph
         .keys()
         .filter_map(|&id| Some((router(id)?, id)))
         .collect();
     // Normal SPF exempts its own root. When walking from an ingress,
-    // the leader is an ordinary transit router and must honor L1 OL.
+    // the leader is an ordinary transit router and must honor overload at this level.
     let stop_local = top.overloaded
         || top
             .lsdb
-            .l1
+            .get(&level)
             .live_get(&IsisLspId::new(local, 0, 0))
             .is_some_and(|lsa| lsa.lsp.types.ol_bits());
     let walk = |root: usize, reverse: bool| -> BTreeSet<IsisSysId> {
@@ -379,6 +408,12 @@ pub(super) fn contributors(
                     continue;
                 }
                 let next = if reverse { edge.from } else { edge.to };
+                // A path through an outside router cannot carry transit
+                // across the inside area. Keep inside LAN pseudonodes.
+                if level == Level::L2 && !map.resolve(next).is_some_and(|sys| allowed.contains(sys))
+                {
+                    continue;
+                }
                 if seen.insert(next) {
                     pending.push(next);
                 }
@@ -386,10 +421,10 @@ pub(super) fn contributors(
         }
         seen.into_iter().filter_map(router).collect()
     };
-    if edges.is_empty() {
+    if healthy.is_empty() {
         return Some(Contributors {
             routers: walk(*vertices.get(&local)?, false),
-            exits: edges,
+            exits: BTreeSet::new(),
         });
     }
 
@@ -406,12 +441,12 @@ pub(super) fn contributors(
         let reached = walk(root, false);
         let back = walk(root, true);
         let group: BTreeSet<_> = reached.intersection(&back).copied().collect();
-        let members: BTreeSet<_> = group.intersection(&healthy).copied().collect();
+        let members: BTreeSet<_> = group.intersection(healthy).copied().collect();
         for sys in &members {
             remaining.remove(sys);
         }
         let score = (
-            members.intersection(&active).count(),
+            members.intersection(active).count(),
             members.len(),
             group.len(),
             reached.len(),
@@ -422,15 +457,6 @@ pub(super) fn contributors(
             exits = members;
         }
     }
-    // A one-way edge can contribute prefixes but must not attract
-    // traffic for destinations it cannot reach. Overloaded edges retain
-    // the reverse adjacency with a reserved exit metric.
-    exits.extend(
-        edges
-            .difference(&healthy)
-            .filter(|sys| routers.contains(*sys))
-            .copied(),
-    );
     Some(Contributors { routers, exits })
 }
 
