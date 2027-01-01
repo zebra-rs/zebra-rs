@@ -592,10 +592,9 @@ pub fn dis_generate(
     };
 
     let frag0_id = IsisLspId::from_neighbor_id(neighbor_id, 0);
-    // Pseudonode LSPs ride the same overload posture as the DIS's
-    // own router LSP — when we're flagged overloaded post-restart
-    // (RFC 5306 §3.1 exit-failure), the LAN's pseudonode is too.
-    let types = IsisLspTypes::from(level.digit()).with_ol_bits(top.overloaded);
+    // RFC 3787 §4: the DIS can be overloaded while the LAN still
+    // connects the other routers. Keep OL clear on every LAN fragment.
+    let types = IsisLspTypes::from(level.digit());
 
     // List the DIS itself plus every Up neighbor on this LAN, each at
     // metric 0, then defer to the same splitter/packer used by router

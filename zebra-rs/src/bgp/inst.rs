@@ -10957,6 +10957,10 @@ mod plain_shared_queue_tests;
 mod srv6_service_argument_tests;
 
 #[cfg(test)]
+#[path = "tests/local_vrf.rs"]
+mod local_vrf_tests;
+
+#[cfg(test)]
 #[path = "tests/gateway_pe.rs"]
 mod gateway_pe_tests;
 #[cfg(test)]

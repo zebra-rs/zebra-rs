@@ -6218,6 +6218,10 @@ impl Bgp {
             super::vrf_config::config_vrf_afi_ipv4,
         );
         self.callback_add(
+            "/router/bgp/vrf/afi-safi/ipv4/import-vrf",
+            super::vrf_config::config_vrf_ipv4_import_vrf,
+        );
+        self.callback_add(
             "/router/bgp/vrf/afi-safi/ipv4/network",
             super::vrf_config::config_vrf_afi_ipv4_network,
         );
@@ -6252,6 +6256,10 @@ impl Bgp {
         self.callback_add(
             "/router/bgp/vrf/afi-safi/ipv6",
             super::vrf_config::config_vrf_afi_ipv6,
+        );
+        self.callback_add(
+            "/router/bgp/vrf/afi-safi/ipv6/import-vrf",
+            super::vrf_config::config_vrf_ipv6_import_vrf,
         );
         self.callback_add(
             "/router/bgp/vrf/afi-safi/ipv6/network",

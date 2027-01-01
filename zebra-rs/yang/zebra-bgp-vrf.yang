@@ -727,6 +727,21 @@ module zebra-bgp-vrf {
     }
   }
 
+  grouping bgp-vrf-local-import {
+    list import-vrf {
+      ext:help "Local source VRF for this unicast family";
+      key "name";
+      description
+        "A local BGP VRF whose selected routes are subject to this
+         family's import policy. A source may be configured before
+         it exists. A VRF cannot import itself.";
+      leaf name {
+        ext:help "Source VRF name";
+        type string;
+      }
+    }
+  }
+
   grouping bgp-vrf-policy {
     description
       "The import and export policy of a VRF for the routes of one table:
@@ -741,8 +756,8 @@ module zebra-bgp-vrf {
         ext:help "Policy applied to the routes imported into this VRF";
         type string;
         description
-          "Name of the policy a route with one of the VRF's import route
-           targets goes through before it is a route of the VRF.";
+          "Policy for routes selected by import route targets and, for
+           IPv4 and IPv6, routes from configured local source VRFs.";
       }
       leaf export {
         ext:help "Policy applied to the routes exported from this VRF";
@@ -826,6 +841,7 @@ module zebra-bgp-vrf {
           }
         }
         uses bgp-vrf-redistribute;
+        uses bgp-vrf-local-import;
         // The VPNv4 / VPNv6 routes; `evpn` has one for the Type-5 ones.
         uses bgp-vrf-policy;
       }
@@ -841,6 +857,7 @@ module zebra-bgp-vrf {
           }
         }
         uses bgp-vrf-redistribute;
+        uses bgp-vrf-local-import;
         // The VPNv4 / VPNv6 routes; `evpn` has one for the Type-5 ones.
         uses bgp-vrf-policy;
       }

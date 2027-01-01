@@ -715,7 +715,11 @@ impl LinkConfig {
     }
 
     pub fn metric(&self) -> u32 {
-        self.metric.unwrap_or(Self::DEFAULT_METRIC)
+        // Keep the local LSDB consistent with the 24-bit wire field
+        // even for a configuration loaded before the YANG range check.
+        self.metric
+            .unwrap_or(Self::DEFAULT_METRIC)
+            .min(super::graph::MAX_LINK_METRIC)
     }
 
     /// Metric for this link within a given Multi-Topology (RFC 5120).
@@ -730,6 +734,7 @@ impl LinkConfig {
             .get(&mt)
             .copied()
             .unwrap_or_else(|| self.metric())
+            .min(super::graph::MAX_LINK_METRIC)
     }
 
     pub fn priority(&self) -> u8 {

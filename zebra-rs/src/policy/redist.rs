@@ -39,6 +39,7 @@ fn eval(list: &PolicyList, prefix: IpNet, mut metric: u32, mut tag: u32) -> Opti
             || entry.match_local_pref.is_some()
             || entry.match_weight.is_some()
             || entry.match_origin.is_some()
+            || entry.match_source_vrf.is_some()
             || entry.match_evpn_route_type.is_some()
             || entry.match_evpn_vni.is_some()
             || entry.match_color.is_some()

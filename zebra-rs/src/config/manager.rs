@@ -1043,7 +1043,7 @@ impl ConfigManager {
                 && let Err(e) = check(value)
             {
                 if startup {
-                    tracing::warn!("startup config: '{line}': {e}; ignored");
+                    tracing::warn!("startup config: '{line}': {e}");
                 } else {
                     errors.push(format!("'{line}': {e}"));
                 }
@@ -1055,6 +1055,15 @@ impl ConfigManager {
                 } else {
                     errors.push(format!("'{line}': {e}"));
                 }
+            }
+            if matches!(
+                path.as_str(),
+                "/router/bgp/vrf/afi-safi/ipv4/import-vrf"
+                    | "/router/bgp/vrf/afi-safi/ipv6/import-vrf"
+            ) && let [destination, source] = keys.as_slice()
+                && destination == source
+            {
+                errors.push(format!("'{line}': a VRF cannot import itself"));
             }
             if let Err(e) = check::rpki_static(&path, &keys) {
                 errors.push(format!("'{line}': {e}"));
@@ -11917,3 +11926,7 @@ fn bgp_snmp_grammar() {
     assert_eq!(code, ExecCode::Success);
     assert_eq!(show_proto(&state.paths), "bgp");
 }
+
+#[cfg(test)]
+#[path = "tests/isis_metric.rs"]
+mod isis_metric_tests;
