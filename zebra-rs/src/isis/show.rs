@@ -1735,7 +1735,15 @@ fn show_isis_topology(
         // IPv4 SPF tree. No blank line between `Area:` and the first
         // tree (FRR shape); a blank line follows each tree instead.
         writeln!(buf, "IS-IS paths to {} routers that speak IP", level_long)?;
-        write_spf_tree::<V4>(&mut buf, isis, level, &local_sys_id, spf_result, false)?;
+        write_spf_tree::<V4>(
+            &mut buf,
+            isis,
+            level,
+            &local_sys_id,
+            spf_result,
+            false,
+            TreeMetric::Normal,
+        )?;
         writeln!(buf)?;
 
         // IPv6 SPF tree. When MT 2 is enabled, render from the MT 2
@@ -1750,13 +1758,29 @@ fn show_isis_topology(
                 level_long
             )?;
             if let Some(mt2_spf) = isis.mt2_spf_result.get(level).as_ref() {
-                write_spf_tree::<V6>(&mut buf, isis, level, &local_sys_id, mt2_spf, true)?;
+                write_spf_tree::<V6>(
+                    &mut buf,
+                    isis,
+                    level,
+                    &local_sys_id,
+                    mt2_spf,
+                    true,
+                    TreeMetric::Normal,
+                )?;
             } else {
                 writeln!(buf, "  (MT 2 SPF not computed yet)")?;
             }
         } else {
             writeln!(buf, "IS-IS paths to {} routers that speak IPv6", level_long)?;
-            write_spf_tree::<V6>(&mut buf, isis, level, &local_sys_id, spf_result, false)?;
+            write_spf_tree::<V6>(
+                &mut buf,
+                isis,
+                level,
+                &local_sys_id,
+                spf_result,
+                false,
+                TreeMetric::Normal,
+            )?;
         }
         writeln!(buf)?;
     }
@@ -1828,18 +1852,39 @@ fn show_isis_topology_json(isis: &Isis) -> String {
             continue;
         }
 
-        let ipv4 = spf_tree_json::<V4>(isis, level, &local_sys_id, spf_result, false);
+        let ipv4 = spf_tree_json::<V4>(
+            isis,
+            level,
+            &local_sys_id,
+            spf_result,
+            false,
+            TreeMetric::Normal,
+        );
 
         // Match the text path: in MT 2 mode the IPv6 tree comes from
         // the MT 2 SPF result; otherwise the legacy NLPID-gated tree.
         let mt2 = mt2_v6_active(isis);
         let ipv6 = if mt2 {
             match isis.mt2_spf_result.get(level).as_ref() {
-                Some(mt2_spf) => spf_tree_json::<V6>(isis, level, &local_sys_id, mt2_spf, true),
+                Some(mt2_spf) => spf_tree_json::<V6>(
+                    isis,
+                    level,
+                    &local_sys_id,
+                    mt2_spf,
+                    true,
+                    TreeMetric::Normal,
+                ),
                 None => Vec::new(),
             }
         } else {
-            spf_tree_json::<V6>(isis, level, &local_sys_id, spf_result, false)
+            spf_tree_json::<V6>(
+                isis,
+                level,
+                &local_sys_id,
+                spf_result,
+                false,
+                TreeMetric::Normal,
+            )
         };
 
         levels.push(TopologyLevelJson {
@@ -1895,8 +1940,22 @@ fn show_isis_flex_algo_topology_json(isis: &Isis, algo: u8) -> String {
                 Level::L1 => 1,
                 Level::L2 => 2,
             },
-            ipv4: spf_tree_json::<V4>(isis, level, &local_sys_id, spf_result, false),
-            ipv6: spf_tree_json::<V6>(isis, level, &local_sys_id, spf_v6, mt2),
+            ipv4: spf_tree_json::<V4>(
+                isis,
+                level,
+                &local_sys_id,
+                spf_result,
+                false,
+                TreeMetric::FlexAlgo,
+            ),
+            ipv6: spf_tree_json::<V6>(
+                isis,
+                level,
+                &local_sys_id,
+                spf_v6,
+                mt2,
+                TreeMetric::FlexAlgo,
+            ),
             ipv6_mt2: mt2,
         });
     }
@@ -1906,6 +1965,30 @@ fn show_isis_flex_algo_topology_json(isis: &Isis, algo: u8) -> String {
         levels,
     };
     serde_json::to_string_pretty(&view).unwrap_or_else(|e| format!("{{\"error\": \"{e}\"}}"))
+}
+
+#[derive(Clone, Copy)]
+enum TreeMetric {
+    Normal,
+    FlexAlgo,
+}
+
+impl TreeMetric {
+    fn vertex(self, isis: &Isis, level: &Level, mt2: bool, cost: u32) -> u32 {
+        match self {
+            Self::Normal if !mt2 => super::area_proxy::display_metric(isis, level, cost),
+            _ => cost,
+        }
+    }
+
+    fn prefix(self, cost: u32, advertised: u32) -> Option<u32> {
+        match self {
+            Self::Normal => {
+                super::rib::prefix_metric(u64::from(cost), advertised).map(|(metric, _)| metric)
+            }
+            Self::FlexAlgo => Some(cost.saturating_add(advertised)),
+        }
+    }
 }
 
 /// Structured sibling of `write_spf_tree`. Walks the same SPF result
@@ -1918,6 +2001,7 @@ fn spf_tree_json<F>(
     local_sys_id: &IsisSysId,
     spf_result: &std::collections::BTreeMap<usize, spf::Path>,
     mt2_mode: bool,
+    metrics: TreeMetric,
 ) -> Vec<TopoVertexJson>
 where
     F: IsisRibFamilyShow,
@@ -1936,6 +2020,7 @@ where
 
     let mut vertices = Vec::new();
     for (node_id, path) in &nodes {
+        let cost = metrics.vertex(isis, level, mt2_mode, path.cost);
         let Some(node_sys_id) = isis.lsp_map.get(level).resolve(*node_id) else {
             continue;
         };
@@ -1984,11 +2069,13 @@ where
         let mut prefixes = Vec::new();
         if let Some(entries) = F::reach_entries_show(isis, level, &node_sys_id, mt2_mode) {
             for entry in entries.iter() {
+                let Some(metric) = metrics.prefix(cost, F::entry_metric(entry)) else {
+                    continue;
+                };
                 prefixes.push(TopoPrefixJson {
                     prefix: F::trunc_prefix(F::entry_prefix(entry)).to_string(),
                     prefix_type: F::spf_prefix_type(entry, is_self, narrow).to_string(),
-                    metric: super::area_proxy::display_metric(isis, level, path.cost)
-                        + F::entry_metric(entry),
+                    metric,
                     nexthop: nexthop_str.clone(),
                     interface: iface_str.clone(),
                 });
@@ -1999,7 +2086,7 @@ where
             vertex: node_hostname,
             system_id: node_sys_id.to_string(),
             is_self,
-            metric: super::area_proxy::display_metric(isis, level, path.cost),
+            metric: cost,
             nexthop: nexthop_str,
             interface: iface_str,
             parent: parent_str,
@@ -2036,7 +2123,15 @@ fn write_show_isis_route_text(isis: &Isis) -> std::result::Result<String, std::f
         // IPv4 SPF tree
         writeln!(buf)?;
         writeln!(buf, "IS-IS paths to {} routers that speak IP", level_long)?;
-        write_spf_tree::<V4>(&mut buf, isis, level, &local_sys_id, spf_result, false)?;
+        write_spf_tree::<V4>(
+            &mut buf,
+            isis,
+            level,
+            &local_sys_id,
+            spf_result,
+            false,
+            TreeMetric::Normal,
+        )?;
 
         // IPv4 RIB
         writeln!(buf)?;
@@ -2054,13 +2149,29 @@ fn write_show_isis_route_text(isis: &Isis) -> std::result::Result<String, std::f
                 level_long
             )?;
             if let Some(mt2_spf) = isis.mt2_spf_result.get(level).as_ref() {
-                write_spf_tree::<V6>(&mut buf, isis, level, &local_sys_id, mt2_spf, true)?;
+                write_spf_tree::<V6>(
+                    &mut buf,
+                    isis,
+                    level,
+                    &local_sys_id,
+                    mt2_spf,
+                    true,
+                    TreeMetric::Normal,
+                )?;
             } else {
                 writeln!(buf, "  (MT 2 SPF not computed yet)")?;
             }
         } else {
             writeln!(buf, "IS-IS paths to {} routers that speak IPv6", level_long)?;
-            write_spf_tree::<V6>(&mut buf, isis, level, &local_sys_id, spf_result, false)?;
+            write_spf_tree::<V6>(
+                &mut buf,
+                isis,
+                level,
+                &local_sys_id,
+                spf_result,
+                false,
+                TreeMetric::Normal,
+            )?;
         }
 
         // IPv6 RIB
@@ -2281,6 +2392,7 @@ fn write_spf_tree<F>(
     local_sys_id: &IsisSysId,
     spf_result: &std::collections::BTreeMap<usize, spf::Path>,
     mt2_mode: bool,
+    metrics: TreeMetric,
 ) -> std::fmt::Result
 where
     F: IsisRibFamilyShow,
@@ -2355,6 +2467,7 @@ where
 
     let mut rows: Vec<TreeRow> = Vec::new();
     for (node_id, path) in &nodes {
+        let cost = metrics.vertex(isis, level, mt2_mode, path.cost);
         let Some(node_sys_id) = isis.lsp_map.get(level).resolve(*node_id) else {
             continue;
         };
@@ -2389,6 +2502,9 @@ where
             // from the self LSP. FRR lists them "IP internal", metric 0,
             // parent = root, no next-hop.
             for entry in F::self_reach_entries(isis, level, &node_sys_id, mt2_mode) {
+                if metrics.prefix(0, F::entry_metric(&entry)).is_none() {
+                    continue;
+                }
                 rows.push(TreeRow {
                     metric: 0,
                     kind: 3,
@@ -2440,7 +2556,7 @@ where
             (false, true) => ("IS", 2u8),
         };
         rows.push(TreeRow {
-            metric: super::area_proxy::display_metric(isis, level, path.cost),
+            metric: cost,
             kind,
             vertex: node_hostname.clone(),
             typ,
@@ -2467,9 +2583,11 @@ where
                 })
                 .unwrap_or_default();
             for entry in entries.iter() {
+                let Some(metric) = metrics.prefix(cost, F::entry_metric(entry)) else {
+                    continue;
+                };
                 rows.push(TreeRow {
-                    metric: super::area_proxy::display_metric(isis, level, path.cost)
-                        + F::entry_metric(entry),
+                    metric,
                     kind: 3,
                     vertex: F::trunc_prefix(F::entry_prefix(entry)).to_string(),
                     typ: F::spf_prefix_type(entry, false, narrow),
@@ -5044,7 +5162,15 @@ fn show_isis_flex_algo_topology(
             "IS-IS paths to {} routers that speak IP (algorithm {})",
             level_long, algo
         )?;
-        write_spf_tree::<V4>(&mut buf, isis, level, &local_sys_id, spf_result, false)?;
+        write_spf_tree::<V4>(
+            &mut buf,
+            isis,
+            level,
+            &local_sys_id,
+            spf_result,
+            false,
+            TreeMetric::FlexAlgo,
+        )?;
         writeln!(buf)?;
         writeln!(
             buf,
@@ -5052,7 +5178,15 @@ fn show_isis_flex_algo_topology(
             level_long, algo
         )?;
         let (spf_v6, mt2) = flex_algo_spf_v6(isis, level, algo, spf_result);
-        write_spf_tree::<V6>(&mut buf, isis, level, &local_sys_id, spf_v6, mt2)?;
+        write_spf_tree::<V6>(
+            &mut buf,
+            isis,
+            level,
+            &local_sys_id,
+            spf_v6,
+            mt2,
+            TreeMetric::FlexAlgo,
+        )?;
         writeln!(buf)?;
     }
     if !wrote_any {
@@ -5991,6 +6125,7 @@ mod tests {
             },
         );
         SpfRoute::<V4> {
+            metric_excess: 0,
             metric: 20,
             nhops,
             sid,
@@ -6193,6 +6328,7 @@ mod tests {
 
         fn route<F: IsisRibFamily>(metric: u32, down: bool) -> SpfRoute<F> {
             SpfRoute::<F> {
+                metric_excess: 0,
                 metric,
                 external: false,
                 down,
@@ -6263,3 +6399,7 @@ mod tests {
         assert_eq!(down("10.9.9.10/32"), None);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/show_path_metric.rs"]
+mod show_path_metric;

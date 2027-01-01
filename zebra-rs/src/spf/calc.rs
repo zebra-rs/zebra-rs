@@ -146,7 +146,7 @@ impl Link {
 
 impl Ord for Path {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.cost.cmp(&self.cost)
+        other.total_cost().cmp(&self.total_cost())
     }
 }
 
@@ -160,6 +160,8 @@ impl PartialOrd for Path {
 pub struct Path {
     pub id: usize,
     pub cost: u32,
+    // Keep the part above the protocol ceiling for ordering and ECMP.
+    cost_excess: u64,
     /// Every equal-cost path from the root, as the vertices on it, in
     /// `full_path` mode. Each is here once, however many links there are
     /// between two vertices on it: which of its own links the root takes
@@ -178,10 +180,15 @@ pub struct Path {
 }
 
 impl Path {
+    pub fn total_cost(&self) -> u64 {
+        u64::from(self.cost) + self.cost_excess
+    }
+
     pub fn new(id: usize) -> Self {
         Self {
             id,
             cost: 0,
+            cost_excess: 0,
             paths: Vec::new(),
             nexthops: HashSet::new(),
             first_hop_links: HashSet::new(),
@@ -198,14 +205,14 @@ pub fn spf_calc(
     direct: &SpfDirect,
 ) -> BTreeMap<usize, Path> {
     let mut paths = HashMap::<usize, Path>::new();
-    let mut bt = BTreeMap::<(u32, usize), Path>::new();
+    let mut bt = BTreeMap::<(u64, usize), Path>::new();
 
     let mut c = Path::new(root);
     c.paths.push(vec![]);
     c.nexthops.insert(vec![]);
 
     paths.insert(root, c.clone());
-    bt.insert((c.cost, root), c);
+    bt.insert((c.total_cost(), root), c);
 
     while let Some((_, v)) = bt.pop_first() {
         let Some(edge) = graph.get(&v.id) else {
@@ -234,28 +241,26 @@ pub fn spf_calc(
                 .entry(link.id(direct))
                 .or_insert_with(|| Path::new(link.id(direct)));
 
-            let ocost = c.cost;
+            let ocost = c.total_cost();
 
             if c.id == root {
                 continue;
             }
 
             let limit = edge.max_path_metric.unwrap_or(u32::MAX);
-            let candidate = v.cost.saturating_add(link.cost).min(limit);
-            if c.cost != 0 && c.cost < candidate {
-                continue;
-            }
-            // Once the cost saturates, even a positive return edge looks
-            // equal-cost. Don't feed such a path back into a settled node.
-            if v.cost == limit && c.registered && !bt.contains_key(&(c.cost, c.id)) {
+            // Compare exact distances. Two paths at the advertised
+            // ceiling may have different costs and cannot share traffic.
+            let candidate = v.total_cost().saturating_add(u64::from(link.cost));
+            if c.registered && ocost < candidate {
                 continue;
             }
 
-            let better = c.cost == 0 || c.cost > candidate;
+            let better = !c.registered || ocost > candidate;
             let new_path = reached.insert(c.id) || better;
 
             if better {
-                c.cost = candidate;
+                c.cost = candidate.min(u64::from(limit)) as u32;
+                c.cost_excess = candidate - u64::from(c.cost);
                 c.paths.clear();
                 // Strictly better path replaces everything; old
                 // first-hop / nexthop sets were from a worse-cost
@@ -317,9 +322,9 @@ pub fn spf_calc(
 
             if !c.registered {
                 c.registered = true;
-                bt.insert((c.cost, c.id), c.clone());
-            } else if ocost == c.cost {
-                if let Some(v) = bt.get_mut(&(c.cost, c.id)) {
+                bt.insert((c.total_cost(), c.id), c.clone());
+            } else if ocost == c.total_cost() {
+                if let Some(v) = bt.get_mut(&(c.total_cost(), c.id)) {
                     if opt.full_path {
                         v.paths = c.paths.clone();
                     }
@@ -330,7 +335,7 @@ pub fn spf_calc(
                 }
             } else {
                 bt.remove(&(ocost, c.id));
-                bt.insert((c.cost, c.id), c.clone());
+                bt.insert((c.total_cost(), c.id), c.clone());
             }
         }
     }

@@ -746,6 +746,7 @@ mod tests {
             },
         );
         SpfRoute {
+            metric_excess: 0,
             metric: 10,
             nhops,
             sid: None,

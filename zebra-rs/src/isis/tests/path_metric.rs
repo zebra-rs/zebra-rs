@@ -74,3 +74,72 @@ async fn long_spf_paths_saturate_in_both_directions() {
     let reverse = spf::spf_reverse(&g, 260, &SpfOpt::default());
     assert_eq!(reverse[&0].cost, 0xfe000000);
 }
+
+#[test]
+fn saturated_vertices_do_not_merge_a_longer_path_while_queued() {
+    let mut g = spf::Graph::new();
+    for id in 0..3 {
+        let mut v = spf::Vertex::new_node("router", id);
+        v.max_path_metric = Some(10);
+        g.insert(id, v);
+    }
+    for (src, dst, cost) in [(0, 1, 10), (0, 2, 10), (1, 2, 1), (2, 1, 1)] {
+        g.get_mut(&src)
+            .unwrap()
+            .olinks
+            .push(spf::Link::with_id(src, dst, cost, 1));
+    }
+    let paths = spf::spf(&g, 0, &spf::SpfOpt::full_path());
+    for id in [1, 2] {
+        assert_eq!(paths[&id].paths, vec![vec![id]]);
+    }
+}
+
+#[tokio::test]
+async fn only_true_equal_cost_anycast_origins_share_traffic() {
+    use super::metric_style_tests::sys;
+    for (a, b, expected) in [(10, 20, vec![1]), (20, 10, vec![2]), (10, 10, vec![1, 2])] {
+        for flex in [false, true] {
+            let limit = if flex { u32::MAX } else { 0xfe000000 };
+            let lsps = (1..=2)
+                .map(|n| {
+                    (
+                        n,
+                        vec![
+                            wide_neighbours(&[(0, 10)]),
+                            wide_prefixes(&[(LOCAL, limit)]),
+                        ],
+                    )
+                })
+                .collect();
+            let mut isis = domain(MetricStyle::Wide, &[(1, 1, a), (2, 2, b)], lsps);
+            if !flex {
+                assert_eq!(routes(&mut isis)[LOCAL], (limit, false, expected.clone()));
+                continue;
+            }
+            let prefix: Ipv4Net = LOCAL.parse().unwrap();
+            for n in 1..=2 {
+                isis.peer_algo_sid.get_mut(&Level::L2).insert(
+                    sys(n),
+                    BTreeMap::from([((128, prefix), SidLabelValue::Label(16001))]),
+                );
+            }
+            let mut top = isis.top();
+            let (g, root, _) = graph(&mut top, Level::L2);
+            let root = root.unwrap();
+            let tree = spf::spf(&g, root, &spf::SpfOpt::full_path());
+            let rib =
+                build_rib_from_flex_algo(&mut top, Level::L2, 128, root, &tree, &BTreeMap::new());
+            let route = rib.get(&prefix).unwrap();
+            assert_eq!(route.metric, limit);
+            assert_eq!(
+                route
+                    .nhops
+                    .values()
+                    .map(|nh| nh.ifindex)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+}

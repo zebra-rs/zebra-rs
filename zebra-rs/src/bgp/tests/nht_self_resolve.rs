@@ -1885,6 +1885,7 @@ fn isis_by(gateway: &str, promoted: bool) -> crate::rib::entry::RibEntry {
         }),
     };
     let route = SpfRoute::<V4> {
+        metric_excess: 0,
         metric: 20,
         nhops: BTreeMap::from([(gateway.parse().unwrap(), primary)]),
         sid: Some(16101),

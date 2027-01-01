@@ -234,7 +234,11 @@ fn reachable_in_mt2(top: &IsisTop, level: Level, sys: &IsisSysId, sid: Ipv6Addr)
     top.mt2_reach_map_v6
         .get(&level)
         .get(sys)
-        .is_some_and(|entries| entries.iter().any(|e| e.prefix.contains(&sid)))
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.metric <= super::graph::MAX_PATH_METRIC && e.prefix.contains(&sid))
+        })
 }
 
 /// SRv6 End.X SID as advertised in an IS-reach sub-TLV: the SID plus
@@ -414,7 +418,12 @@ fn srv6_locators(
             if t.flags.mtid() != topology.mtid() {
                 continue;
             }
-            locators.extend(t.locators.iter().map(|l| (l.algo, l.locator)));
+            locators.extend(
+                t.locators
+                    .iter()
+                    .filter(|l| l.algo != Algo::Spf || l.metric <= super::graph::MAX_PATH_METRIC)
+                    .map(|l| (l.algo, l.locator)),
+            );
         }
     }
     locators
@@ -486,6 +495,7 @@ fn node_sid_label_for_vertex(
     let mut saw_prefix_sid = false;
     for entry in entries.iter() {
         let sid = match algo {
+            None if entry.metric > super::graph::MAX_PATH_METRIC => continue,
             None => entry.prefix_sid().map(|ps| ps.sid.clone()),
             Some(n) => top
                 .peer_algo_sid
@@ -1044,3 +1054,7 @@ mod tilfa_repeated_links_tests;
 #[cfg(test)]
 #[path = "tests/tilfa_targets.rs"]
 mod tilfa_targets_tests;
+
+#[cfg(test)]
+#[path = "tests/repair_metric.rs"]
+mod repair_metric;

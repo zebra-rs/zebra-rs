@@ -284,6 +284,7 @@ const SRV6_LOCATOR_D_FLAG: u8 = 0x80;
 /// locator of any other MTID is left out.
 fn add_locator_reach(
     locators: Vec<(u16, &Srv6Locator)>,
+    end_sids: &mut super::srv6::Srv6EndSids,
     v6: &mut Vec<IsisTlvIpv6ReachEntry>,
     mt2_v6: &mut Vec<IsisTlvIpv6ReachEntry>,
 ) {
@@ -294,7 +295,13 @@ fn add_locator_reach(
             _ => continue,
         };
         let prefix = locator.locator.trunc();
-        if entries.iter().any(|e| e.prefix.trunc() == prefix) {
+        // A matching IPv6 reach advertisement takes precedence over
+        // TLV 27. Only learn a repair SID for a usable locator.
+        let existing = entries.iter().find(|e| e.prefix.trunc() == prefix);
+        if existing.map_or(locator.metric, |e| e.metric) <= super::graph::MAX_PATH_METRIC {
+            end_sids.learn(mtid, locator_end_sid(locator));
+        }
+        if existing.is_some() {
             continue;
         }
         entries.push(IsisTlvIpv6ReachEntry {
@@ -591,7 +598,6 @@ pub(super) fn rebuild_sys_state(
                         let mtid = t.flags.mtid();
                         match locator.algo {
                             Algo::Spf => {
-                                end_sids.learn(mtid, locator_end_sid(locator));
                                 algo0_locators.push((mtid, locator));
                             }
                             Algo::FlexAlgo(n) => {
@@ -612,7 +618,12 @@ pub(super) fn rebuild_sys_state(
         }
     }
 
-    add_locator_reach(algo0_locators, &mut v6_entries, &mut mt2_v6_entries);
+    add_locator_reach(
+        algo0_locators,
+        &mut end_sids,
+        &mut v6_entries,
+        &mut mt2_v6_entries,
+    );
 
     if v4_entries.is_empty() {
         s.reach_v4.remove(sys_id);

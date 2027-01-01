@@ -394,3 +394,27 @@ fn rfc9350_14_2_a_flex_algo_locator_is_of_the_topology_of_its_tlv() {
     let other = learn(vec![in_topology(3, "2001:db8:a3::/48", "2001:db8:a3::")]);
     assert!(other.peer_algo_srv6.is_empty());
 }
+
+#[test]
+fn excluded_locator_cannot_supply_a_repair_end_sid() {
+    let loc = |metric| {
+        srv6(
+            0,
+            vec![locator(
+                Algo::Spf,
+                metric,
+                "2001:db8:1::/48",
+                vec![end_sid("2001:db8:1::")],
+            )],
+        )
+    };
+    assert!(node_end_sid(&learn(vec![loc(0xfe000001)])).is_none());
+    assert!(
+        node_end_sid(&learn(vec![
+            loc(10),
+            ipv6_reach(u32::MAX, "2001:db8:1::/48")
+        ]))
+        .is_none()
+    );
+    assert!(node_end_sid(&learn(vec![loc(0xfe000000)])).is_some());
+}
