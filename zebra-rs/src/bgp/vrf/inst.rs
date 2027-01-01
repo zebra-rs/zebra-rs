@@ -638,6 +638,7 @@ fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
                     return Some(path.attr.clone());
                 }
                 let route = PolicyRoute {
+                    source_vrf: None,
                     attr: path.attr.clone().into_owned(),
                     weight: path.weight,
                     tag: path.tag,
@@ -1871,6 +1872,7 @@ impl BgpVrf {
     ) -> Option<super::super::route::PolicyDecision> {
         let at = VrfPolicyUse::new(VrfPolicyTable::of(prefix, source), VrfPolicyDir::Import);
         let route = PolicyRoute {
+            source_vrf: None,
             attr,
             weight: 0,
             tag: 0,

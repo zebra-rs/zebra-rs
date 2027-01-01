@@ -300,6 +300,7 @@ pub struct PolicyEntry {
     pub match_local_pref: Option<NumericMatch>,
     pub match_weight: Option<NumericMatch>,
     pub match_origin: Option<Origin>,
+    pub match_source_vrf: Option<String>,
     pub match_evpn_route_type: Option<EvpnRouteType>,
     pub match_evpn_vni: Option<u32>,
     /// `match color N` — true when the route's EXT_COMMUNITIES list
@@ -885,6 +886,19 @@ impl ConfigBuilder {
                 let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
                 let entry = list.lookup(&seq).context(ARG_ERR)?;
                 entry.community_set_name = None;
+                Ok(())
+            })
+            .path("/entry/match/source-vrf")
+            .set(|policy, cache, name, seq, args| {
+                let list = cache_get(policy, cache, &name).context(ARG_ERR)?;
+                let entry = list.entry(seq);
+                entry.match_source_vrf = Some(args.string().context(ARG_ERR)?);
+                Ok(())
+            })
+            .del(|policy, cache, name, seq, _args| {
+                let list = cache_lookup(policy, cache, &name).context(ARG_ERR)?;
+                let entry = list.lookup(&seq).context(ARG_ERR)?;
+                entry.match_source_vrf = None;
                 Ok(())
             })
             .path("/entry/match/ext-community")
@@ -1773,6 +1787,9 @@ fn entry_to_json(seq: u32, entry: &PolicyEntry) -> serde_json::Value {
         // drops everything should see why here rather than in the log.
         m.insert("call_resolved".into(), json!(entry.call_policy.is_some()));
     }
+    if let Some(name) = &entry.match_source_vrf {
+        m.insert("source_vrf".into(), json!(name));
+    }
     if let Some(x) = &entry.prefix_set_name {
         m.insert("prefix_set".into(), json!(x));
     }
@@ -1949,6 +1966,9 @@ fn write_entry(buf: &mut String, seq: u32, entry: &PolicyEntry) {
             let _ = writeln!(buf, "  call: {} [unresolved: denies]", callee);
         }
     }
+    if let Some(name) = &entry.match_source_vrf {
+        let _ = writeln!(buf, "  match: source-vrf {}", name);
+    }
     if let Some(prefix_set) = &entry.prefix_set_name {
         let _ = writeln!(buf, "  match: prefix-set {}", prefix_set);
     }
@@ -2070,6 +2090,10 @@ fn write_entry(buf: &mut String, seq: u32, entry: &PolicyEntry) {
         let _ = writeln!(buf, "  set: prefix-sid label-index {}", index);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/source_vrf.rs"]
+mod source_vrf_tests;
 
 #[cfg(test)]
 #[path = "tests/as_path_prepend_leaves.rs"]

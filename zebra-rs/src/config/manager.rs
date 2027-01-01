@@ -1056,6 +1056,15 @@ impl ConfigManager {
                     errors.push(format!("'{line}': {e}"));
                 }
             }
+            if matches!(
+                path.as_str(),
+                "/router/bgp/vrf/afi-safi/ipv4/import-vrf"
+                    | "/router/bgp/vrf/afi-safi/ipv6/import-vrf"
+            ) && let [destination, source] = keys.as_slice()
+                && destination == source
+            {
+                errors.push(format!("'{line}': a VRF cannot import itself"));
+            }
             if let Err(e) = check::rpki_static(&path, &keys) {
                 errors.push(format!("'{line}': {e}"));
             }

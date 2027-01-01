@@ -491,3 +491,119 @@ fn a_watch_names_its_place() {
         }
     }
 }
+
+fn local_vrf_decision(
+    policies: &VrfPolicies,
+    source: Option<&str>,
+    prefix: &str,
+) -> Option<PolicyDecision> {
+    let prefix: IpNet = prefix.parse().unwrap();
+    let at = VrfPolicyUse::new(VrfPolicyTable::of(prefix, Vpn), Import);
+    policies.apply(
+        at,
+        prefix,
+        PolicyRoute {
+            source_vrf: source,
+            attr: BgpAttr {
+                com: Some(bgp_packet::Community::from([123u32])),
+                ..Default::default()
+            },
+            weight: 0,
+            tag: 0,
+            rpki: Default::default(),
+        },
+    )
+}
+
+#[test]
+fn local_vrf_source_and_prefix_must_both_match_even_in_a_called_policy() {
+    use crate::policy::{CommunitySet, PrefixSet, SetCommunityConfig};
+    let mut policies = VrfPolicies::default();
+    let mut defaults = PrefixSet::default();
+    for prefix in ["0.0.0.0/0", "::/0"] {
+        defaults.entry(prefix.parse().unwrap()).eq = Some(0);
+    }
+    let mut communities = CommunitySet::default();
+    communities.vals.insert("no-export".parse().unwrap());
+    let mut filter = permit();
+    let entry = filter.entry(10);
+    entry.match_source_vrf = Some("internet".into());
+    entry.prefix_set_name = Some("DEFAULTS".into());
+    entry.prefix_set = Some(defaults);
+    entry.set_community = Some(SetCommunityConfig {
+        name: "LOCAL".into(),
+        mode: SetCommunityMode::Additive,
+        resolved: Some(communities),
+    });
+    let mut caller = permit();
+    caller.entry(10).call_name = Some("filter".into());
+    caller.entry(10).call_policy = Some(Arc::new(filter));
+    let names: VrfPolicyNames = [Ipv4, Ipv6]
+        .into_iter()
+        .map(|t| (VrfPolicyUse::new(t, Import), "P".into()))
+        .collect();
+    assert!(local_vrf_decision(&policies, Some("internet"), V4).is_some());
+    policies.bind(&names);
+    for (at, name) in names {
+        let (default, other) = if at.table == Ipv4 {
+            ("0.0.0.0/0", V4)
+        } else {
+            ("::/0", V6)
+        };
+        assert!(local_vrf_decision(&policies, Some("internet"), default).is_none());
+        assert!(policies.resolve(at, &name, Some(caller.clone())));
+        let result = local_vrf_decision(&policies, Some("internet"), default).unwrap();
+        let com = result.attr.com.unwrap();
+        assert!(com.contains(&123));
+        assert!(com.contains(&bgp_packet::CommunityValue::NO_EXPORT.value()));
+        assert!(local_vrf_decision(&policies, None, default).is_none());
+        assert!(local_vrf_decision(&policies, Some("tenant"), default).is_none());
+        assert!(local_vrf_decision(&policies, Some("internet"), other).is_none());
+        assert!(policies.resolve(at, &name, None));
+        assert!(local_vrf_decision(&policies, Some("internet"), default).is_none());
+    }
+}
+
+#[test]
+fn local_vrf_host_exclusions_follow_policy_and_set_changes() {
+    use crate::policy::PrefixSet;
+    for (table, range, host, other) in [
+        (Ipv4, "203.0.113.0/27", "203.0.113.25/32", "203.0.113.26/32"),
+        (
+            Ipv6,
+            "2001:db8:2f:ff00::/56",
+            "2001:db8:2f:ff00::8/128",
+            "2001:db8:2f:ff00::9/128",
+        ),
+    ] {
+        let mut policies = VrfPolicies::default();
+        let at = VrfPolicyUse::new(table, Import);
+        policies.bind(&[(at, "P".into())].into());
+        let mut list = PolicyList::default();
+        let deny = list.entry(10);
+        deny.action = PolicyAction::Deny;
+        deny.match_source_vrf = Some("internet".into());
+        deny.prefix_set_name = Some("EXCLUDED".into());
+        let allow = list.entry(20);
+        allow.action = PolicyAction::Permit;
+        allow.match_source_vrf = Some("internet".into());
+        allow.prefix_set_name = Some("PUBLIC".into());
+        let mut public = PrefixSet::default();
+        public.entry(range.parse().unwrap());
+        allow.prefix_set = Some(public);
+        list.entry(30).action = PolicyAction::Deny;
+        let allowed = |p: &VrfPolicies, net| local_vrf_decision(p, Some("internet"), net).is_some();
+        for (excluded, admitted) in [(host, other), (other, host)] {
+            let mut set = PrefixSet::default();
+            set.entry(excluded.parse().unwrap());
+            list.entry(10).prefix_set = Some(set);
+            assert!(policies.resolve(at, "P", Some(list.clone())));
+            assert!(!allowed(&policies, excluded));
+            assert!(allowed(&policies, admitted));
+            assert!(local_vrf_decision(&policies, Some("other"), admitted).is_none());
+        }
+        list.entry(20).prefix_set = None;
+        assert!(policies.resolve(at, "P", Some(list)));
+        assert!(!allowed(&policies, host));
+    }
+}

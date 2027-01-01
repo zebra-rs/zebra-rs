@@ -6658,6 +6658,13 @@ module config {
             description
               "Reference to a `community-set` by name.";
           }
+          leaf "source-vrf" {
+            ext:help "Match the local source VRF of a unicast import";
+            type string;
+            description
+              "Exact local VRF name. Without a local import source
+               this condition does not match.";
+          }
           leaf "ext-community" {
             ext:help "Match an ext-community-set by name";
             type string;
