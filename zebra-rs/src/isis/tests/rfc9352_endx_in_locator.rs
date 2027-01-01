@@ -281,6 +281,7 @@ fn node_sid(
         crate::isis::srv6::Srv6EndSids {
             base: base.map(end),
             mt2: mt2.map(end),
+            ..Default::default()
         },
     );
     let vertex = isis.lsp_map.get_mut(&Level::L2).get_sys(&sys(9));
@@ -401,8 +402,79 @@ async fn endx_follows_the_effective_locator_metric_in_each_topology() {
                     })
                     .collect(),
             );
-            let selected = srv6_locators(&db.top(), Level::L2, &sys(9), topology);
+            let selected = srv6_locators(&db.top(), Level::L2, &sys(9), topology, topology);
             assert_eq!(!selected.is_empty(), usable, "{topology:?} metric {metric}");
         }
     }
+}
+
+#[tokio::test]
+async fn mt2_end_uses_its_own_covering_metric_when_base_is_excluded() {
+    use isis_packet::{IsisSubSrv6EndSid, IsisTlvMtIpv6Reach};
+    let sid = "2001:db8:9::1".parse::<Ipv6Addr>().unwrap();
+    let prefix = "2001:db8:9::/48";
+    for metric in [10, u32::MAX] {
+        let mut db = fresh_isis();
+        let mut tlv = locators(0, &[(Algo::Spf, prefix)]);
+        let IsisTlv::Srv6(t) = &mut tlv else {
+            unreachable!()
+        };
+        t.locators[0].metric = u32::MAX;
+        t.locators[0]
+            .subs
+            .push(isis_packet::prefix::IsisSubTlv::Srv6EndSid(
+                IsisSubSrv6EndSid {
+                    flags: 0,
+                    behavior: Behavior::End,
+                    sid,
+                    sub2s: vec![],
+                },
+            ));
+        let key = IsisLspId::new(sys(9), 0, 0);
+        let lsp = IsisLsp {
+            lsp_id: key,
+            hold_time: 1200,
+            tlvs: vec![
+                tlv,
+                IsisTlv::MtIpv6Reach(IsisTlvMtIpv6Reach {
+                    mt: MultiTopologyId::from(2),
+                    entries: vec![IsisTlvIpv6ReachEntry {
+                        metric,
+                        prefix: prefix.parse().unwrap(),
+                        flags: Default::default(),
+                        subs: vec![],
+                    }],
+                }),
+            ],
+            ..Default::default()
+        };
+        db.lsdb.l2.map.insert(key, Lsa::new(lsp));
+        crate::isis::lsdb::reread_sys_state(&mut db.top(), Level::L2, &sys(9));
+        let vertex = db.lsp_map.l2.get_sys(&sys(9));
+        let top = db.top();
+        let pick =
+            |topology| node_sid_info(&top, Level::L2, vertex, topology, None).map(|end| end.sid);
+        assert_eq!(pick(ReachTopology::Base), None);
+        assert_eq!(pick(ReachTopology::Mt2), (metric == 10).then_some(sid));
+    }
+}
+
+#[tokio::test]
+async fn mt2_endx_uses_its_own_covering_metric_when_base_is_excluded() {
+    let prefix = "2001:db8:9::/48";
+    let sid = "2001:db8:9:e000::";
+    let mut tlvs = links(sid, "2001:db8:9:e001::");
+    let mut tlv = locators(0, &[(Algo::Spf, prefix)]);
+    let IsisTlv::Srv6(t) = &mut tlv else {
+        unreachable!()
+    };
+    t.locators[0].metric = u32::MAX;
+    tlvs.push(tlv);
+    let pick = |topology, p| picked_with_mt2_prefix(topology, tlvs.clone(), None, p);
+    assert_eq!(pick(ReachTopology::Base, Some(prefix)), None);
+    assert_eq!(pick(ReachTopology::Mt2, None), None);
+    assert_eq!(
+        pick(ReachTopology::Mt2, Some(prefix)),
+        Some(sid.parse().unwrap())
+    );
 }

@@ -75,7 +75,7 @@ fn network() -> Isis {
         release,
         Srv6EndSids {
             base: Some(end),
-            mt2: None,
+            ..Default::default()
         },
     );
     isis

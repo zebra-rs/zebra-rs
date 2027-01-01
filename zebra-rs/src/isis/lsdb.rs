@@ -311,11 +311,14 @@ fn add_locator_reach(
         };
         let prefix = locator.locator.trunc();
         // A matching IPv6 reach advertisement takes precedence over
-        // TLV 27. Only learn a repair SID for a usable locator.
+        // TLV 27 in the same topology.
         let existing = locator_prefix_metric(entries, locator);
         // Never synthesize an excluded prefix. It would override a
         // usable copy of this locator in a later LSP fragment.
         if existing.unwrap_or(locator.metric) > super::graph::MAX_PATH_METRIC {
+            if mtid == 0 {
+                end_sids.excluded_base.extend(locator_end_sid(locator));
+            }
             continue;
         }
         end_sids.learn(mtid, locator_end_sid(locator));
@@ -1004,7 +1007,7 @@ pub fn remove_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
 /// When the LSP was fragment 0 this clears scalar attributes (hostname,
 /// SR cap, MT capability); when it was a higher fragment the union'd
 /// reach maps shrink accordingly.
-fn reread_sys_state(top: &mut IsisTop, level: Level, sys_id: &IsisSysId) {
+pub(super) fn reread_sys_state(top: &mut IsisTop, level: Level, sys_id: &IsisSysId) {
     let self_sys_id = top.config.net.sys_id();
     let fads_before = top.peer_fad.get(&level).get(sys_id).cloned();
     rebuild_sys_state(
