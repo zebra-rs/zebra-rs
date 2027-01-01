@@ -463,9 +463,9 @@ pub async fn spawn_in_netns_env(
     let is_zebra = cmd == "zebra-rs";
     let mut assignments: Vec<String> = Vec::new();
 
-    // Give each zebra-rs daemon a per-namespace OSPF graceful-restart
-    // checkpoint dir. The daemon otherwise reads/writes the fixed
-    // host-global /var/lib/zebra-rs/checkpoint/<proto>.cbor, but a netns
+    // Give each zebra-rs daemon per-namespace OSPF and IS-IS
+    // graceful-restart checkpoint dirs. The daemon otherwise reads/writes
+    // the fixed host-global /var/lib/zebra-rs/checkpoint/<proto>.cbor, but a netns
     // isolates the network, NOT the filesystem — so under concurrency an
     // OSPF daemon can restore a checkpoint written by a DIFFERENT
     // namespace's daemon on startup (e.g. ospfv2_auth's node inheriting
@@ -479,6 +479,9 @@ pub async fn spawn_in_netns_env(
     if is_zebra {
         assignments.push(format!(
             "ZEBRA_OSPF_CHECKPOINT_DIR=/tmp/zebra-rs-ckpt/{netns}"
+        ));
+        assignments.push(format!(
+            "ZEBRA_ISIS_CHECKPOINT_DIR=/tmp/zebra-rs-ckpt/{netns}"
         ));
         // The DHCP client's state, for the same reason (`dhcp_state_dir`).
         assignments.push(format!("ZEBRA_DHCP_STATE_DIR={}", dhcp_state_dir(netns)));
