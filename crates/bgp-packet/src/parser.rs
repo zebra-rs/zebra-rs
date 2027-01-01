@@ -129,7 +129,7 @@ impl BgpPacket {
         let (_, header) = peek(BgpHeader::parse_be).parse(input)?;
         match header.typ {
             BgpType::Open => {
-                let (input, packet) = OpenPacket::parse_packet(input)?;
+                let (input, packet) = OpenPacket::parse_wire(input)?;
                 Ok((input, BgpPacket::Open(Box::new(packet))))
             }
             BgpType::Update => {
