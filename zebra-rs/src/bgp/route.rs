@@ -2881,6 +2881,32 @@ impl<P: Prefix> std::fmt::Debug for LocalRibTable<P> {
 
 impl<P: Prefix + Copy> LocalRibTable<P> {
     pub fn update(&mut self, prefix: P, rib: BgpRib) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
+        let (replaced, id) = self.upsert_candidate(prefix, rib);
+        (replaced, self.select_best_path(prefix), id)
+    }
+
+    /// A pending local import is for display and policy replay only. Do
+    /// not reselect installed paths here: that would also require FIB,
+    /// export and peer reconciliation, even if only a MED knob changed.
+    pub(super) fn set_pending_import(&mut self, prefix: P, id: u32, candidate: Option<BgpRib>) {
+        if let Some(rib) = candidate {
+            debug_assert!(rib.local_import.is_some() && !rib.nexthop_reachable);
+            debug_assert_eq!((rib.ident, rib.remote_id), (ORIGINATED_PEER, id));
+            self.upsert_candidate(prefix, rib);
+        } else if self.remove(prefix, id, ORIGINATED_PEER).is_empty() {
+            return;
+        }
+
+        // Preserve the best-candidate marker for all-unreachable prefixes
+        // and prune the empty entry on the last withdrawal.
+        if self.1.get(&prefix).is_none()
+            && self.candidates(prefix).iter().all(|r| !r.nexthop_reachable)
+        {
+            self.select_best_path(prefix);
+        }
+    }
+
+    fn upsert_candidate(&mut self, prefix: P, rib: BgpRib) -> (Vec<BgpRib>, u32) {
         let cands = self.0.entry(prefix).or_default();
 
         // Find if we're replacing an existing route (same peer ident and path ID)
@@ -2924,9 +2950,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
 
         cands.push(new_rib);
 
-        let selected = self.select_best_path(prefix);
-
-        (replaced, selected, next_id)
+        (replaced, next_id)
     }
 
     /// Write the selected path of `prefix` — `None`: it has none — and
@@ -2937,7 +2961,8 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
     /// ([`Self::set_local_label`] restamps the label of the path that is
     /// there, which is no part of what the journal's reader reports.)
     pub fn set_selected(&mut self, prefix: P, best: Option<BgpRib>) {
-        // Unlike BMP, forwarding can change even with identical attributes.
+        // Record every selection for local subscribers. An eligible path
+        // behind a winning sibling can change, even just its transport.
         match best {
             Some(best) => {
                 self.6.record(prefix);
@@ -3325,6 +3350,16 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
     /// `always-compare-med` MED applies between any two paths, so the
     /// ladder is a total order over all of them and they form one group.
     pub(crate) fn best_candidate_with(cands: &[BgpRib], med: MedPolicy) -> (usize, Reason) {
+        Self::best_matching(cands, med, |_| true).expect("nonempty candidates")
+    }
+
+    /// Filter before MED grouping so excluded paths cannot eliminate an
+    /// eligible path from the same neighboring AS.
+    pub(super) fn best_matching(
+        cands: &[BgpRib],
+        med: MedPolicy,
+        eligible: impl Fn(&BgpRib) -> bool,
+    ) -> Option<(usize, Reason)> {
         let scan = |indices: &[usize]| -> usize {
             let mut best = indices[0];
             for &index in &indices[1..] {
@@ -3336,6 +3371,9 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         };
         let mut groups: Vec<(Option<u32>, Vec<usize>)> = Vec::new();
         for (index, rib) in cands.iter().enumerate() {
+            if !eligible(rib) {
+                continue;
+            }
             let neighbor_as = if med.always_compare {
                 None
             } else {
@@ -3345,6 +3383,9 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
                 Some((_, members)) => members.push(index),
                 None => groups.push((neighbor_as, vec![index])),
             }
+        }
+        if groups.is_empty() {
+            return None;
         }
         let winners: Vec<usize> = groups.iter().map(|(_, members)| scan(members)).collect();
         let best = scan(&winners);
@@ -3361,7 +3402,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         } else {
             Self::is_better_with(&cands[best], &cands[scan(&rest)], med).1
         };
-        (best, reason)
+        Some((best, reason))
     }
 
     /// [`Self::is_better_with`] under the configured MED policy.

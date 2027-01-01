@@ -10,7 +10,9 @@ use super::inst::{BgpVrf, BgpVrfInbox};
 use super::msg::{BgpGlobalMsg, BgpVrfMsg};
 use super::policy::{PolicyRoute, VrfPolicyDir, VrfPolicyTable, VrfPolicyUse};
 use crate::bgp::inst::Bgp;
-use crate::bgp::route::{BgpRib, BgpRibType, ORIGINATED_PEER, same_candidate};
+use crate::bgp::route::{
+    BgpRib, BgpRibType, LocalRibTable, MedPolicy, ORIGINATED_PEER, same_candidate,
+};
 use crate::rib::nht::ResolvedNexthop;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -255,6 +257,29 @@ pub struct LocalState {
     pub(super) sources: BTreeMap<String, u32>,
 }
 
+impl LocalState {
+    /// Rank independently of the installed winner. A VRF preferring a
+    /// sibling or explicit import must keep publishing its own alternatives.
+    fn publication<'a, P: prefix_trie::Prefix + Copy + Into<IpNet>>(
+        &self,
+        table: &'a LocalRibTable<P>,
+        prefix: P,
+    ) -> Option<&'a BgpRib> {
+        let cands = table.candidates(prefix);
+        let eligible = |row: &BgpRib| {
+            row.nexthop_reachable
+                && row.local_import.is_none()
+                && !(row.vrf_imported && self.siblings.contains(&(prefix.into(), row.remote_id)))
+        };
+        match cands {
+            [] => None,
+            [only] => eligible(only).then_some(only),
+            _ => LocalRibTable::<P>::best_matching(cands, MedPolicy::current(), eligible)
+                .map(|(index, _)| &cands[index]),
+        }
+    }
+}
+
 impl BgpVrf {
     pub(super) fn local_watch(&mut self, family: Family, generation: Option<u64>) {
         let on = generation.is_some();
@@ -269,12 +294,12 @@ impl BgpVrf {
         self.local.watches.insert(family, generation);
         match family {
             Family::V4 => {
-                for (p, _) in self.shard.v4.1.iter() {
+                for (p, _) in self.shard.v4.0.iter() {
                     self.shard.v4.6.record(p);
                 }
             }
             Family::V6 => {
-                for (p, _) in self.shard.v6.1.iter() {
+                for (p, _) in self.shard.v6.0.iter() {
                     self.shard.v6.6.record(p);
                 }
             }
@@ -299,32 +324,27 @@ impl BgpVrf {
             self.local.revision += 1;
             let revision = self.local.revision;
             let winner = match prefix {
-                IpNet::V4(p) => self.shard.v4.1.get(&p),
-                IpNet::V6(p) => self.shard.v6.1.get(&p),
+                IpNet::V4(p) => self.local.publication(&self.shard.v4, p),
+                IpNet::V6(p) => self.local.publication(&self.shard.v6, p),
             };
-            let path = winner
-                .filter(|w| {
-                    w.local_import.is_none()
-                        && !(w.vrf_imported && self.local.siblings.contains(&(prefix, w.remote_id)))
+            let path = winner.map(|winner| {
+                let transport = if winner.vrf_imported {
+                    match prefix {
+                        IpNet::V4(p) => self.import_transport_v4.get(&(p, winner.remote_id)),
+                        IpNet::V6(p) => self.import_transport_v6.get(&(p, winner.remote_id)),
+                    }
+                } else {
+                    None
+                };
+                Arc::new(LocalPath {
+                    source: self.name.clone(),
+                    generation,
+                    revision,
+                    table_id: self.ctx.vrf_id(),
+                    winner: winner.clone(),
+                    transport: transport.cloned().unwrap_or_default(),
                 })
-                .map(|winner| {
-                    let transport = if winner.vrf_imported {
-                        match prefix {
-                            IpNet::V4(p) => self.import_transport_v4.get(&(p, winner.remote_id)),
-                            IpNet::V6(p) => self.import_transport_v6.get(&(p, winner.remote_id)),
-                        }
-                    } else {
-                        None
-                    };
-                    Arc::new(LocalPath {
-                        source: self.name.clone(),
-                        generation,
-                        revision,
-                        table_id: self.ctx.vrf_id(),
-                        winner: winner.clone(),
-                        transport: transport.cloned().unwrap_or_default(),
-                    })
-                });
+            });
             let _ = self.global_tx.send(BgpGlobalMsg::Local(Publication {
                 source: self.name.clone(),
                 generation,
@@ -389,23 +409,9 @@ impl BgpVrf {
         let Some(&id) = self.local.sources.get(&source) else {
             return;
         };
-        match (prefix, candidate) {
-            (IpNet::V4(p), Some(rib)) => {
-                self.shard.update(None, p, rib);
-            }
-            (IpNet::V6(p), Some(rib)) => {
-                self.shard.update_v6(p, rib);
-            }
-            (IpNet::V4(p), None) => {
-                if !self.shard.remove(None, p, id, ORIGINATED_PEER).is_empty() {
-                    self.shard.select_best_path(p);
-                }
-            }
-            (IpNet::V6(p), None) => {
-                if !self.shard.remove_v6(p, id, ORIGINATED_PEER).is_empty() {
-                    self.shard.select_best_path_v6(p);
-                }
-            }
+        match prefix {
+            IpNet::V4(p) => self.shard.v4.set_pending_import(p, id, candidate),
+            IpNet::V6(p) => self.shard.v6.set_pending_import(p, id, candidate),
         }
     }
 }

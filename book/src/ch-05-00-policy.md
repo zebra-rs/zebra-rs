@@ -188,7 +188,11 @@ has an example that marks routes with a Site of Origin.
 
 ### Local source VRFs
 
-`import-vrf` follows the selected unicast routes of another local VRF.
+`import-vrf` follows the best eligible unicast path for each prefix in
+another local VRF. The source excludes explicit local imports and routes
+leaked from sibling VRFs by route target before ranking paths. If one of
+those routes wins in the source, subscribers still receive the best
+remaining eligible path and its validation state.
 Use `show bgp vrf <name>` or `show bgp vrf <name> ipv6` to see each
 candidate's source and ranking. JSON includes a `local_import` object
 with the source table, generation, revision and forwarding status.
