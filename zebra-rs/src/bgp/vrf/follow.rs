@@ -77,8 +77,8 @@ pub(in crate::bgp) fn best_received(candidates: &[BgpRib]) -> Option<&BgpRib> {
 }
 
 impl ImportOrigin {
-    /// The sibling and the received path must each pass the importing
-    /// VRF's RT check. The latter is only for one-hop publication.
+    /// Match the received path independently of the sibling's RTs.
+    /// Only one-hop publication may use this alternative.
     pub(in crate::bgp) fn sibling(
         cache: Option<&NexthopCache>,
         known: &crate::bgp::inst::RibKnownVrf,
@@ -181,7 +181,24 @@ impl VrfImportDispatcher<'_> {
             self.send_import(cache, change, owner, path, None);
         }
         for name in left {
-            self.send_withdraw(change, &name);
+            // A received path with different RTs can match even when the
+            // winning sibling does not. The owner was handled above.
+            if winner.is_some_and(BgpRib::is_originated)
+                && Some(name.as_str()) != owner
+                && let Some(known) = self.rib_known_vrfs.get(&name)
+                && let ImportOrigin::Sibling(Some(received)) =
+                    ImportOrigin::sibling(cache, known, change.prefix, received)
+            {
+                if let Some(handle) = self.vrf_registry.get(&name) {
+                    let _ = handle.inbox.send(BgpVrfMsg::PublicationOnly {
+                        rd: change.rd,
+                        prefix: change.prefix,
+                        received,
+                    });
+                }
+            } else {
+                self.send_withdraw(change, &name);
+            }
         }
     }
 

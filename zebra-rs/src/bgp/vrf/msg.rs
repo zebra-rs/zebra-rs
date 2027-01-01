@@ -90,6 +90,13 @@ pub struct ReceivedVpn {
 pub enum BgpVrfMsg {
     /// Re-evaluate unicast selection after a global MED policy edit.
     ReselectMed,
+    /// The VPN winner is a sibling whose RTs do not match. Withdraw
+    /// any ordinary import and retain only the matching received path.
+    PublicationOnly {
+        rd: RouteDistinguisher,
+        prefix: ipnet::IpNet,
+        received: Box<ReceivedVpn>,
+    },
     LocalWatch {
         family: super::local::Family,
         generation: Option<u64>,

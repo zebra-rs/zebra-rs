@@ -684,7 +684,7 @@ async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
             generation: Some(1),
         });
     }
-    let mut check = |lab: &mut Lab, expected: Option<IpAddr>| {
+    let mut check = |lab: &mut Lab, expected: Option<IpAddr>, sibling: bool| {
         while let Ok(msg) = lab.blue.try_recv() {
             blue.process_global_msg(msg);
         }
@@ -701,6 +701,10 @@ async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
             blue.shard.v4.candidates(V4.parse().unwrap()),
             blue.shard.v6.candidates(V6.parse().unwrap()),
         ] {
+            if !sibling {
+                assert!(paths.is_empty());
+                continue;
+            }
             assert_eq!(
                 paths.len(),
                 1,
@@ -713,18 +717,60 @@ async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
     lab.announce(b, "65000:1");
     lab.up(b);
     lab.export("red", Some(attr("", "65000:1")));
-    check(&mut lab, Some(via));
+    check(&mut lab, Some(via), true);
     for table in [VrfPolicyTable::Ipv4, VrfPolicyTable::Ipv6] {
         lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
             vrf: "blue".into(),
             table,
         });
     }
-    check(&mut lab, Some(via));
+    check(&mut lab, Some(via), true);
     lab.down(b);
-    check(&mut lab, None);
+    check(&mut lab, None, true);
     lab.up(b);
-    check(&mut lab, Some(via));
+    check(&mut lab, Some(via), true);
     lab.announce(b, "65000:9");
-    check(&mut lab, None);
+    check(&mut lab, None, true);
+
+    let targets = |rts| Rts {
+        import_v4: rts,
+        import_v6: rts,
+        export_v4: &["65000:1"],
+        export_v6: &["65000:1"],
+        import_evpn: &["65000:99"],
+    };
+    use super::vrf_rt_change_review_tests::set_rts;
+    // Only the remote route matches. It is eligible for publication,
+    // but must never appear as an ordinary import while red wins.
+    set_rts(&mut lab.bgp, "blue", targets(&["65000:9"]));
+    check(&mut lab, Some(via), false);
+    for table in [VrfPolicyTable::Ipv4, VrfPolicyTable::Ipv6] {
+        lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+            vrf: "blue".into(),
+            table,
+        });
+    }
+    check(&mut lab, Some(via), false);
+    lab.down(b);
+    check(&mut lab, None, false);
+    lab.up(b);
+    check(&mut lab, Some(via), false);
+    // Retagging the sibling adds and removes only the ordinary row.
+    for (rt, sibling) in [("65000:9", true), ("65000:1", false)] {
+        let export = [rt];
+        set_rts(
+            &mut lab.bgp,
+            "red",
+            Rts {
+                import_v4: &["65000:1"],
+                import_v6: &["65000:1"],
+                export_v4: &export,
+                export_v6: &export,
+                ..Default::default()
+            },
+        );
+        check(&mut lab, Some(via), sibling);
+    }
+    set_rts(&mut lab.bgp, "blue", targets(&[]));
+    check(&mut lab, None, false);
 }

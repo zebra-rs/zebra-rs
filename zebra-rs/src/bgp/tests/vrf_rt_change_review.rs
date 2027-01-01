@@ -146,7 +146,7 @@ pub(super) fn add_vrf(bgp: &mut Bgp, name: &str, rd: &str, rts_: Rts) -> VrfRx {
 }
 
 /// A committed RT change for VRF `name`, as the RIB delivers it.
-fn set_rts(bgp: &mut Bgp, name: &str, rts_: Rts) {
+pub(super) fn set_rts(bgp: &mut Bgp, name: &str, rts_: Rts) {
     bgp.process_rib_msg(RibRx::VrfRouteTargets {
         name: name.to_string(),
         ipv4_import_rts: rts(rts_.import_v4),

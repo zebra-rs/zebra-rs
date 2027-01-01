@@ -199,6 +199,9 @@ route distinguisher and prefix, the source also evaluates the best
 received VPN path for local subscribers. That path must match the
 source's import route targets and pass its import policy. It does not
 replace the sibling in the source's forwarding table.
+Subscribers can receive the remote path even when the source does
+not import the sibling's route target. In that case neither path enters
+the source's unicast table through this route distinguisher.
 
 Use `show bgp vrf <name>` or `show bgp vrf <name> ipv6` to see each
 candidate's source and ranking. JSON includes a `local_import` object

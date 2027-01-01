@@ -5080,6 +5080,7 @@ impl Bgp {
         by_key.retain(|(_, source, _), _| only.is_none_or(|only| *source == only));
         for ((rd, source, prefix), winners) in by_key {
             let (mut newly, mut still) = (Vec::new(), Vec::new());
+            let mut publication_only = false;
             let (mut before, mut lost) = (false, false);
             for winner in winners {
                 let (was, now) = import_rt_matches(
@@ -5087,9 +5088,10 @@ impl Bgp {
                     known.import_rts(afi, source),
                     &winner.attr,
                 );
-                if was
-                    && now
-                    && winner.is_originated()
+                // VPN has one winner per RD and prefix. A still-matching
+                // sibling may gain or lose its received alternative, or
+                // the alternative may be the only path matching this VRF.
+                if winner.is_originated()
                     && let Some(received) = self
                         .shard
                         .v4vpn
@@ -5101,7 +5103,14 @@ impl Bgp {
                         known.import_rts(afi, source),
                         &received.attr,
                     );
+                    before |= was_remote;
                     lost |= was_remote != now_remote;
+                    publication_only = !now && now_remote;
+                    if publication_only && (was || !was_remote) {
+                        let _ = handle
+                            .inbox
+                            .send(self.sibling_withdrawal(vrf, rd, prefix.into()));
+                    }
                 }
                 before |= was;
                 lost |= was && !now;
@@ -5112,7 +5121,7 @@ impl Bgp {
                 }
             }
             if newly.is_empty() && still.is_empty() {
-                if before {
+                if before && !publication_only {
                     let _ = handle
                         .inbox
                         .send(super::vrf::msg::BgpVrfMsg::WithdrawImport { rd, source, prefix });
@@ -5207,6 +5216,7 @@ impl Bgp {
         by_key.retain(|(_, source, _), _| only.is_none_or(|only| *source == only));
         for ((rd, source, prefix), winners) in by_key {
             let (mut newly, mut still) = (Vec::new(), Vec::new());
+            let mut publication_only = false;
             let (mut before, mut lost) = (false, false);
             for winner in winners {
                 let (was, now) = import_rt_matches(
@@ -5214,9 +5224,10 @@ impl Bgp {
                     known.import_rts(afi, source),
                     &winner.attr,
                 );
-                if was
-                    && now
-                    && winner.is_originated()
+                // VPN has one winner per RD and prefix. A still-matching
+                // sibling may gain or lose its received alternative, or
+                // the alternative may be the only path matching this VRF.
+                if winner.is_originated()
                     && let Some(received) = self
                         .shard
                         .v6vpn
@@ -5228,7 +5239,14 @@ impl Bgp {
                         known.import_rts(afi, source),
                         &received.attr,
                     );
+                    before |= was_remote;
                     lost |= was_remote != now_remote;
+                    publication_only = !now && now_remote;
+                    if publication_only && (was || !was_remote) {
+                        let _ = handle
+                            .inbox
+                            .send(self.sibling_withdrawal(vrf, rd, prefix.into()));
+                    }
                 }
                 before |= was;
                 lost |= was && !now;
@@ -5239,7 +5257,7 @@ impl Bgp {
                 }
             }
             if newly.is_empty() && still.is_empty() {
-                if before {
+                if before && !publication_only {
                     let _ = handle
                         .inbox
                         .send(super::vrf::msg::BgpVrfMsg::WithdrawImportV6 { rd, source, prefix });
@@ -5416,6 +5434,28 @@ impl Bgp {
         )
     }
 
+    /// Loss of the sibling RT need not mean loss of the received RT.
+    fn sibling_withdrawal(
+        &self,
+        name: &str,
+        rd: bgp_packet::RouteDistinguisher,
+        prefix: ipnet::IpNet,
+    ) -> super::vrf::msg::BgpVrfMsg {
+        use super::vrf::msg::{BgpVrfMsg, ImportOrigin, ImportSource};
+        if let ImportOrigin::Sibling(Some(received)) = self.sibling_origin(name, rd, prefix) {
+            return BgpVrfMsg::PublicationOnly {
+                rd,
+                prefix,
+                received,
+            };
+        }
+        let source = ImportSource::Vpn;
+        match prefix {
+            ipnet::IpNet::V4(prefix) => BgpVrfMsg::WithdrawImport { rd, source, prefix },
+            ipnet::IpNet::V6(prefix) => BgpVrfMsg::WithdrawImportV6 { rd, source, prefix },
+        }
+    }
+
     /// The service label and the resolved transport a VRF imports `path`
     /// with ([`super::vrf::vpn_import_transport`]).
     fn import_label_transport(
@@ -5533,11 +5573,7 @@ impl Bgp {
             if let Some(handle) = self.vrf_registry.get(name) {
                 let _ = handle
                     .inbox
-                    .send(super::vrf::msg::BgpVrfMsg::WithdrawImport {
-                        rd,
-                        source: super::vrf::ImportSource::Vpn,
-                        prefix,
-                    });
+                    .send(self.sibling_withdrawal(name, rd, prefix.into()));
             }
         }
         for name in &after {
@@ -5581,11 +5617,7 @@ impl Bgp {
             if let Some(handle) = self.vrf_registry.get(name) {
                 let _ = handle
                     .inbox
-                    .send(super::vrf::msg::BgpVrfMsg::WithdrawImportV6 {
-                        rd,
-                        source: super::vrf::ImportSource::Vpn,
-                        prefix,
-                    });
+                    .send(self.sibling_withdrawal(name, rd, prefix.into()));
             }
         }
         for name in &after {

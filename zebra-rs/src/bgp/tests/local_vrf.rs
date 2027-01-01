@@ -180,4 +180,37 @@ async fn med_change_reselects_vrf_paths_and_notifies_subscribers() {
         }
     }
     assert_eq!((exports, publications), (2, 2));
+
+    // Both paths have a MED. Changing how a missing MED is handled
+    // must not replay the VPN exports or CE updates.
+    MedPolicy {
+        always_compare: true,
+        missing_as_worst: true,
+    }
+    .install();
+    bgp.bestpath_recompute_all();
+    while let Ok(msg) = red.try_recv() {
+        src.process_global_msg(msg);
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "unchanged VRF selections were exported again"
+    );
+    // A hidden own path can change while a higher-weight import wins.
+    let mut imported = src.shard.v4.candidates(p)[0].clone();
+    imported.ident = crate::bgp::route::ORIGINATED_PEER;
+    imported.remote_id = crate::bgp::vrf::inst::IMPORT_ID_BASE;
+    imported.vrf_imported = true;
+    imported.weight = 100;
+    src.shard.v4.update(p, imported);
+    MedPolicy::default().install();
+    bgp.bestpath_recompute_all();
+    while let Ok(msg) = red.try_recv() {
+        src.process_global_msg(msg);
+    }
+    assert!(src.shard.v4.1.get(&p).unwrap().vrf_imported);
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).any(|msg| matches!(msg,
+        BgpGlobalMsg::Export{attr,..} if attr.med==Some(Med::new(100))))
+    );
 }

@@ -23,7 +23,9 @@ use super::super::interface_addrs::InterfaceAddrs;
 use super::super::neighbor_group::InheritableKnobs;
 use super::super::peer::PeerConfig;
 use super::super::peer_map::PeerMap;
-use super::super::route::{BgpRib, LocalRib, ORIGINATED_PEER, PolicyDecision};
+use super::super::route::{
+    BgpRib, LocalRib, LocalRibTable, MedPolicy, ORIGINATED_PEER, PolicyDecision,
+};
 use super::super::shard::BgpShard;
 use super::super::store::BgpAttrStore;
 use super::super::update_group::UpdateGroupMap;
@@ -64,6 +66,7 @@ pub(in crate::bgp) fn untranspose_import_sid(
 /// Per-VRF BGP runtime. One task per `router bgp vrf X` block.
 pub struct BgpVrf {
     pub(super) local: super::local::LocalState,
+    last_med: MedPolicy,
     /// VRF name (matches the YANG list key under
     /// `/router/bgp/vrf/<name>`). Used in log lines, `show bgp vrf
     /// <name> ...` dispatch, and as the `BgpGlobalMsg::Export` /
@@ -545,6 +548,22 @@ impl<'a> Exported<'a> {
     }
 }
 
+/// Tables that use the imported winner instead of falling back to an
+/// independent own path.
+fn relay_sides(exporter: &VrfExporter, winner: &BgpRib) -> (bool, bool) {
+    let from = import_source_of(winner.remote_id);
+    let looped = exporter.domains.is_some_and(|d| d.looped(&winner.attr));
+    (
+        !looped && from.is_some_and(|src| exporter.reexport.to_vpn(src)),
+        !looped && from.is_some_and(|src| exporter.reexport.to_evpn(src)),
+    )
+}
+
+fn best_own<P: prefix_trie::Prefix + Copy>(candidates: &[BgpRib], med: MedPolicy) -> Option<usize> {
+    LocalRibTable::<P>::best_matching(candidates, med, |r| !r.vrf_imported && r.nexthop_reachable)
+        .map(|(i, _)| i)
+}
+
 /// What a VRF exports for a prefix whose candidates changed: for each
 /// table, the path, or `None` to withdraw. That is the best path,
 /// unless it was imported. An ordinary VRF never re-originates an imported
@@ -585,23 +604,12 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
             let attr = Cow::Owned(attr_without_route_targets(&winner.attr));
             return Some(Exported::new(winner, leave(attr, from)));
         }
-        let own: Vec<BgpRib> = candidates
-            .iter()
-            .filter(|c| !c.vrf_imported && c.nexthop_reachable)
-            .cloned()
-            .collect();
-        if own.is_empty() {
-            return None;
-        }
-        let (best, _) = super::super::route::LocalRibTable::<P>::best_candidate(&own);
-        let attr = Cow::Owned((*own[best].attr).clone());
-        Some(Exported::new(&own[best], leave(attr, None)))
+        let best = best_own::<P>(candidates, MedPolicy::current())?;
+        let own = &candidates[best];
+        let attr = Cow::Owned((*own.attr).clone());
+        Some(Exported::new(own, leave(attr, None)))
     };
-    let looped = exporter.domains.is_some_and(|d| d.looped(&winner.attr));
-    let (vpn, evpn) = (
-        !looped && from.is_some_and(|src| exporter.reexport.to_vpn(src)),
-        !looped && from.is_some_and(|src| exporter.reexport.to_evpn(src)),
-    );
+    let (vpn, evpn) = relay_sides(exporter, winner);
     if vpn == evpn {
         return vec![(ExportTo::Both, export(vpn))];
     }
@@ -978,6 +986,68 @@ pub(super) fn redist_source_rtype(source: BgpRedistSource) -> crate::rib::RibTyp
     }
 }
 
+/// A MED edit has separate effects on the installed paths, the paths
+/// sent to CEs and the own path exported behind an imported winner.
+struct MedChange {
+    selected: Vec<BgpRib>,
+    export: Option<ExportTo>,
+    fib: bool,
+    ce: bool,
+}
+
+fn med_change<P: prefix_trie::Prefix + Copy>(
+    table: &mut LocalRibTable<P>,
+    prefix: P,
+    previous: MedPolicy,
+    exporter: &VrfExporter,
+) -> Option<MedChange> {
+    let current = MedPolicy::current();
+    // The publication excludes siblings and may move independently.
+    table.6.record(prefix);
+    let winner = table.1.get(&prefix)?;
+    let key = |r: &BgpRib| (r.ident, r.remote_id);
+    let old = key(winner);
+    let paths = table.candidates(prefix);
+    let export =
+        if winner.vrf_imported && best_own::<P>(paths, previous) != best_own::<P>(paths, current) {
+            match relay_sides(exporter, winner) {
+                (false, false) => Some(ExportTo::Both),
+                (false, true) => Some(ExportTo::Vpn),
+                (true, false) => Some(ExportTo::Evpn),
+                (true, true) => None,
+            }
+        } else {
+            None
+        };
+    if !table.winner_would_change(prefix, current) {
+        return export.map(|to| MedChange {
+            selected: vec![winner.clone()],
+            export: Some(to),
+            fib: false,
+            ce: false,
+        });
+    }
+    // With multipath enabled winner_would_change is conservative.
+    let legs: std::collections::BTreeSet<_> =
+        paths.iter().filter(|r| r.multipath).map(key).collect();
+    let selected = table.select_best_path(prefix);
+    let ce = selected.first().map(key) != Some(old);
+    let fib = ce
+        || selected
+            .iter()
+            .skip(1)
+            .map(key)
+            .collect::<std::collections::BTreeSet<_>>()
+            != legs;
+    let export = if ce { Some(ExportTo::Both) } else { export };
+    (fib || export.is_some()).then_some(MedChange {
+        selected,
+        export,
+        fib,
+        ce,
+    })
+}
+
 impl BgpVrf {
     /// Build a `BgpVrf` and the matching inbound sender. The
     /// caller (`spawn_bgp_vrf`) keeps the `BgpVrfInbox`, hands the
@@ -1050,6 +1120,7 @@ impl BgpVrf {
             interface_addrs: InterfaceAddrs::new(),
             source_interfaces: Default::default(),
             local: Default::default(),
+            last_med: MedPolicy::current(),
             import_slots: std::collections::BTreeMap::new(),
             import_transport_v4: std::collections::BTreeMap::new(),
             import_transport_v6: std::collections::BTreeMap::new(),
@@ -3787,8 +3858,61 @@ impl BgpVrf {
                     .filter_map(|(p, paths)| competing(paths).then_some(ipnet::IpNet::V6(p))),
             )
             .collect();
+        let previous = std::mem::replace(&mut self.last_med, MedPolicy::current());
+        let exporter = self.exporter();
         for prefix in prefixes {
-            self.reselect_unicast(prefix, Default::default());
+            match prefix {
+                ipnet::IpNet::V4(p) => {
+                    let Some(change) = med_change(&mut self.shard.v4, p, previous, &exporter)
+                    else {
+                        continue;
+                    };
+                    if let Some(to) = change.export {
+                        vrf_export_to_v4(
+                            &exporter,
+                            to,
+                            p,
+                            &change.selected,
+                            self.shard.v4.candidates(p),
+                        );
+                    }
+                    if change.fib {
+                        self.fib_reconcile_v4(p, &change.selected);
+                    }
+                    if change.ce {
+                        let (mut top, peers) = self.ce_advertise_top();
+                        super::super::route::route_advertise_to_peers(
+                            None,
+                            p,
+                            &change.selected,
+                            0,
+                            &mut top,
+                            peers,
+                        );
+                    }
+                }
+                ipnet::IpNet::V6(p) => {
+                    let Some(change) = med_change(&mut self.shard.v6, p, previous, &exporter)
+                    else {
+                        continue;
+                    };
+                    if let Some(to) = change.export {
+                        vrf_export_to_v6(
+                            &exporter,
+                            to,
+                            p,
+                            &change.selected,
+                            self.shard.v6.candidates(p),
+                        );
+                    }
+                    if change.fib {
+                        self.fib_reconcile_v6(p, &change.selected);
+                    }
+                    if change.ce {
+                        self.advertise_to_ce_v6(p, &change.selected);
+                    }
+                }
+            }
         }
     }
 
@@ -4559,6 +4683,22 @@ impl BgpVrf {
     pub(in crate::bgp) fn process_global_msg(&mut self, msg: BgpVrfMsg) {
         match msg {
             BgpVrfMsg::ReselectMed => self.reselect_med(),
+            BgpVrfMsg::PublicationOnly {
+                rd,
+                prefix,
+                received,
+            } => {
+                match prefix {
+                    ipnet::IpNet::V4(p) => self.handle_withdraw_import(rd, ImportSource::Vpn, p),
+                    ipnet::IpNet::V6(p) => self.handle_withdraw_import_v6(rd, ImportSource::Vpn, p),
+                }
+                self.note_import_origin(
+                    rd,
+                    ImportSource::Vpn,
+                    prefix,
+                    super::msg::ImportOrigin::Sibling(Some(received)),
+                );
+            }
             BgpVrfMsg::LocalWatch { family, generation } => self.local_watch(family, generation),
             BgpVrfMsg::LocalImport {
                 source,
