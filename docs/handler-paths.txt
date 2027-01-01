@@ -279,6 +279,7 @@
 /router/bgp/vrf/afi-safi/evpn/policy/import
 /router/bgp/vrf/afi-safi/evpn/router-mac
 /router/bgp/vrf/afi-safi/ipv4
+/router/bgp/vrf/afi-safi/ipv4/import-vrf
 /router/bgp/vrf/afi-safi/ipv4/network
 /router/bgp/vrf/afi-safi/ipv4/policy/export
 /router/bgp/vrf/afi-safi/ipv4/policy/import
@@ -290,6 +291,7 @@
 /router/bgp/vrf/afi-safi/ipv4/redistribute/ospf
 /router/bgp/vrf/afi-safi/ipv4/redistribute/static
 /router/bgp/vrf/afi-safi/ipv6
+/router/bgp/vrf/afi-safi/ipv6/import-vrf
 /router/bgp/vrf/afi-safi/ipv6/network
 /router/bgp/vrf/afi-safi/ipv6/policy/export
 /router/bgp/vrf/afi-safi/ipv6/policy/import

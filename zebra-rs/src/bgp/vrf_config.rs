@@ -164,6 +164,8 @@ impl BgpVrfNeighborConfig {
 /// v6 networks.
 #[derive(Debug, Clone)]
 pub struct BgpVrfAfConfig<N: Ord> {
+    /// Explicit sources, independent of VPN and EVPN route targets.
+    pub import_vrfs: BTreeSet<String>,
     pub networks: BTreeSet<N>,
     /// Redistribution sources enabled for this VRF/AFI
     /// (`afi-safi {ipv4,ipv6} redistribute {connected,static}`). Each
@@ -176,6 +178,7 @@ pub struct BgpVrfAfConfig<N: Ord> {
 impl<N: Ord> Default for BgpVrfAfConfig<N> {
     fn default() -> Self {
         Self {
+            import_vrfs: BTreeSet::new(),
             networks: BTreeSet::new(),
             redistribute: BTreeSet::new(),
         }
@@ -1715,6 +1718,40 @@ vrf_afi_knob! {
     /// which already holds the group map — the global neighbor does the
     /// same resolution in its own callback against `Bgp::neighbor_groups`.
     config_vrf_neighbor_afi_safi_next_hop_self => set_next_hop_self_explicit
+}
+
+fn config_import_vrf<N: Ord>(
+    bgp: &mut Bgp,
+    mut args: Args,
+    op: ConfigOp,
+    family: fn(&mut BgpVrfConfig) -> &mut Option<BgpVrfAfConfig<N>>,
+) -> Option<()> {
+    let name = args.string()?;
+    let source = args.string()?;
+    if source == name {
+        return None;
+    }
+    let af = family(vrf_entry(bgp, name, op)?);
+    match op {
+        ConfigOp::Set => {
+            af.get_or_insert_with(Default::default)
+                .import_vrfs
+                .insert(source);
+        }
+        ConfigOp::Delete => {
+            af.as_mut()?.import_vrfs.remove(&source);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
+pub fn config_vrf_ipv4_import_vrf(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_import_vrf(bgp, args, op, |cfg| &mut cfg.ipv4_unicast)
+}
+
+pub fn config_vrf_ipv6_import_vrf(bgp: &mut Bgp, args: Args, op: ConfigOp) -> Option<()> {
+    config_import_vrf(bgp, args, op, |cfg| &mut cfg.ipv6_unicast)
 }
 
 /// `set router bgp vrf <NAME> afi-safi ipv4` — presence container.

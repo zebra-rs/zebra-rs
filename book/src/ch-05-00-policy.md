@@ -186,5 +186,68 @@ routes already there go through it again. No session is reset.
 core](ch-02-06-bgp-evpn-type5.md#gateway-between-a-vxlan-fabric-and-a-vpn-core)
 has an example that marks routes with a Site of Origin.
 
+### Local source VRFs
+
+**Configuration preview for #3018.** This build accepts and stores
+`import-vrf` bindings. Route distribution, forwarding and Type-5
+re-advertisement are still pending. The family import policy already
+applies to VPN routes, so review its effect on those routes before
+committing it.
+
+Each IPv4 or IPv6 family can name several source VRFs. The source may be
+configured later. Reciprocal bindings are allowed and a VRF cannot name
+itself. Once local distribution is enabled, an unfiltered binding admits
+all eligible source winners. Configure the filters in the same commit.
+
+`match source-vrf` compares the exact local source name with the one
+provided to the destination's unicast import policy. A VPN or EVPN
+route target cannot supply that name. A policy entry with this match
+is skipped for ordinary RT imports, exports and neighbor policies.
+A missing bound policy denies all routes.
+
+In this example, `eq 0` limits each default to the exact prefix. The
+host exclusions precede the covering public ranges. They exclude host
+routes only. The private range keeps its communities and gains
+`no-export`, which suppresses eBGP advertisement but allows iBGP.
+
+```text
+set prefix-set DEFAULTS prefixes 0.0.0.0/0 eq 0
+set prefix-set DEFAULTS prefixes ::/0 eq 0
+set prefix-set EXCLUDED prefixes 203.0.113.25/32
+set prefix-set EXCLUDED prefixes 2001:db8:2f:ff00::8/128
+set prefix-set PUBLIC prefixes 203.0.113.0/27 le 32
+set prefix-set PUBLIC prefixes 2001:db8:2f:ff00::/56 le 128
+set prefix-set PRIVATE prefixes 10.132.32.0/22 le 32
+set community-set LOCAL members no-export
+set policy tenant-in entry 10 match source-vrf vrf104009
+set policy tenant-in entry 10 match prefix-set EXCLUDED
+set policy tenant-in entry 10 action deny
+set policy tenant-in entry 20 match source-vrf vrf104009
+set policy tenant-in entry 20 match prefix-set DEFAULTS
+set policy tenant-in entry 20 action permit
+set policy tenant-in entry 30 match source-vrf vrf104009
+set policy tenant-in entry 30 match prefix-set PUBLIC
+set policy tenant-in entry 30 action permit
+set policy tenant-in entry 40 action deny
+set policy internet-in entry 10 match source-vrf vrf54
+set policy internet-in entry 10 match prefix-set PRIVATE
+set policy internet-in entry 10 set community name LOCAL
+set policy internet-in entry 10 set community additive
+set policy internet-in entry 10 action permit
+set policy internet-in entry 20 match source-vrf vrf54
+set policy internet-in entry 20 match prefix-set PUBLIC
+set policy internet-in entry 20 action permit
+set policy internet-in entry 30 action deny
+set router bgp vrf vrf54 afi-safi ipv4 import-vrf vrf104009
+set router bgp vrf vrf54 afi-safi ipv6 import-vrf vrf104009
+set router bgp vrf vrf54 afi-safi ipv4 policy import tenant-in
+set router bgp vrf vrf54 afi-safi ipv6 policy import tenant-in
+set router bgp vrf vrf104009 afi-safi ipv4 import-vrf vrf54
+set router bgp vrf vrf104009 afi-safi ipv6 import-vrf vrf54
+set router bgp vrf vrf104009 afi-safi ipv4 policy import internet-in
+set router bgp vrf vrf104009 afi-safi ipv6 policy import internet-in
+commit
+```
+
 The next three sections cover control flow, match, and set in
 detail, with worked examples for every clause.

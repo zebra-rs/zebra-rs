@@ -579,3 +579,39 @@ async fn an_originated_object_is_sent_with_no_empty_as_path_segment() {
         }
     }
 }
+
+#[test]
+fn source_vrf_is_absent_on_peer_and_redistributed_routes() {
+    use bgp_packet::{EvpnIpPrefix, EvpnRoute};
+    let mut permit = entry(PolicyAction::Permit);
+    permit.match_source_vrf = Some("red".into());
+    let list = policy(vec![permit]);
+    let prefix = "10.0.0.0/24".parse().unwrap();
+    let route = EvpnRoute::Prefix(EvpnIpPrefix {
+        id: 0,
+        rd: "65000:54".parse().unwrap(),
+        esi: [0; 10],
+        ether_tag: 0,
+        prefix,
+        gw: Ipv4Addr::UNSPECIFIED.into(),
+        label: 54,
+    });
+    assert!(evaluate(&list).is_none());
+    assert!(
+        policy_list_apply_net(
+            &list,
+            prefix,
+            BgpAttr::default(),
+            0,
+            0,
+            Default::default(),
+            Ipv4Addr::UNSPECIFIED
+        )
+        .is_none()
+    );
+    assert!(
+        policy_list_apply_evpn(&list, &route, BgpAttr::default(), 0, Ipv4Addr::UNSPECIFIED)
+            .is_none()
+    );
+    assert!(crate::policy::redist_policy_eval(&list, prefix, 10).is_none());
+}

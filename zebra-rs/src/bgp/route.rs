@@ -15548,7 +15548,7 @@ fn policy_list_apply_bgpls_inner(
         // evaluator states for an unresolved `call`: dropping the
         // clause instead would turn a conditional entry into an
         // unconditional one.
-        if bgpls_entry_unresolved(entry) {
+        if policy_entry_unresolved(entry) {
             return None;
         }
         // `call <policy>`: run the callee once this entry's match
@@ -15649,7 +15649,7 @@ fn policy_list_apply_bgpls_inner(
 /// failure as ignoring a clause outright, one level further in: the
 /// clause is read, its subject is missing, and the condition silently
 /// evaporates.
-fn bgpls_entry_unresolved(entry: &crate::policy::PolicyEntry) -> bool {
+fn policy_entry_unresolved(entry: &crate::policy::PolicyEntry) -> bool {
     (entry.prefix_set_name.is_some() && entry.prefix_set.is_none())
         || (entry.community_set_name.is_some() && entry.community_set.is_none())
         || (entry.ext_community_set_name.is_some() && entry.ext_community_set.is_none())
@@ -15700,6 +15700,7 @@ fn entry_matches_bgpls(
         match_weight,
         match_origin,
         // Other families' discriminators.
+        match_source_vrf,
         match_evpn_route_type,
         match_evpn_vni,
         match_color,
@@ -15733,7 +15734,11 @@ fn entry_matches_bgpls(
         action: _,
     } = entry;
 
-    if prefix_set_name.is_some() || match_evpn_route_type.is_some() || match_evpn_vni.is_some() {
+    if match_source_vrf.is_some()
+        || prefix_set_name.is_some()
+        || match_evpn_route_type.is_some()
+        || match_evpn_vni.is_some()
+    {
         return false;
     }
     // The next hop a `set next-hop` earlier in this policy (or one it
@@ -20673,6 +20678,7 @@ pub fn policy_list_apply_net(
         tag,
         rpki,
         local_addr,
+        None,
         &|entry| entry.match_evpn_route_type.is_none() && entry.match_evpn_vni.is_none(),
     )
 }
@@ -20689,6 +20695,7 @@ pub(super) fn policy_list_apply_where(
     tag: u32,
     rpki: Validity,
     local_addr: Ipv4Addr,
+    source_vrf: Option<&str>,
     also: &dyn Fn(&crate::policy::PolicyEntry) -> bool,
 ) -> Option<PolicyDecision> {
     use crate::policy::{PolicyAction, SetNextHop};
@@ -20698,7 +20705,11 @@ pub(super) fn policy_list_apply_where(
         tag,
     };
     for entry in policy_list.entry.values() {
-        if !also(entry)
+        if entry
+            .match_source_vrf
+            .as_deref()
+            .is_some_and(|want| source_vrf != Some(want))
+            || !also(entry)
             || !entry_matches(
                 entry,
                 prefix,
@@ -20709,6 +20720,25 @@ pub(super) fn policy_list_apply_where(
             )
         {
             continue;
+        }
+        // A local import must not gain access when a referenced filter
+        // disappears, or lose NO_EXPORT when its community set disappears.
+        if source_vrf.is_some()
+            && (policy_entry_unresolved(entry)
+                || entry
+                    .set_community
+                    .as_ref()
+                    .is_some_and(|set| set.resolved.is_none())
+                || entry
+                    .set_ext_community
+                    .as_ref()
+                    .is_some_and(|set| set.resolved.is_none())
+                || entry
+                    .set_large_community
+                    .as_ref()
+                    .is_some_and(|set| set.resolved.is_none()))
+        {
+            return None;
         }
         // `call <policy>`: run the callee after this entry's match
         // clauses have matched and before its terminal action. A callee
@@ -20743,6 +20773,7 @@ pub(super) fn policy_list_apply_where(
                 decision.tag,
                 rpki,
                 local_addr,
+                source_vrf,
                 also,
             )?;
         }
@@ -21068,6 +21099,9 @@ fn entry_matches_evpn(
     bgp_attr: &BgpAttr,
     weight: u32,
 ) -> bool {
+    if entry.match_source_vrf.is_some() {
+        return false;
+    }
     // EVPN routes carry no tag (see policy_list_apply_evpn), so a
     // `match tag` clause compares against 0: `match tag 0` matches,
     // anything else matches nothing. Silently skipping the clause —

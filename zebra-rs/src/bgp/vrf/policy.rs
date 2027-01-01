@@ -100,7 +100,9 @@ struct Bound {
 }
 
 /// A route as a policy sees it.
-pub struct PolicyRoute {
+pub struct PolicyRoute<'a> {
+    /// Present only for an explicit local unicast import. Never derived from RTs.
+    pub source_vrf: Option<&'a str>,
     pub attr: BgpAttr,
     pub weight: u32,
     pub tag: u32,
@@ -180,9 +182,10 @@ impl VrfPolicies {
         &self,
         at: VrfPolicyUse,
         prefix: IpNet,
-        route: PolicyRoute,
+        route: PolicyRoute<'_>,
     ) -> Option<PolicyDecision> {
         let PolicyRoute {
+            source_vrf,
             attr,
             weight,
             tag,
@@ -202,9 +205,14 @@ impl VrfPolicies {
             .cloned()
             .collect();
         let clause = |entry: &PolicyEntry| evpn_clauses_match(entry, at.table);
+        let source_vrf = match (at.dir, at.table) {
+            (VrfPolicyDir::Import, VrfPolicyTable::Ipv4 | VrfPolicyTable::Ipv6) => source_vrf,
+            _ => None,
+        };
         let local_addr = Ipv4Addr::UNSPECIFIED;
-        let mut decision =
-            policy_list_apply_where(list, prefix, attr, weight, tag, rpki, local_addr, &clause)?;
+        let mut decision = policy_list_apply_where(
+            list, prefix, attr, weight, tag, rpki, local_addr, source_vrf, &clause,
+        )?;
         decision.attr.nexthop = nexthop;
         decision.attr.prefix_sid = prefix_sid;
         if !signalling.is_empty() {
