@@ -47,6 +47,14 @@ pub struct LocalPath {
     pub transport: Vec<ResolvedNexthop>,
 }
 
+/// Installation belongs to one destination and one immutable publication.
+/// Replacing the publication always starts with a fresh pending candidate.
+#[derive(Debug)]
+pub struct LocalCandidate {
+    pub path: Arc<LocalPath>,
+    pub installed: bool,
+}
+
 impl LocalPath {
     fn unchanged(&self, next: &Self) -> bool {
         let (a, b) = (&self.winner, &next.winner);
@@ -435,7 +443,10 @@ impl BgpVrf {
             // A local import has no usable forwarding action until the
             // destination can install the source's resolved next hop.
             rib.nexthop_reachable = false;
-            rib.local_import = Some(path);
+            rib.local_import = Some(Arc::new(LocalCandidate {
+                path,
+                installed: false,
+            }));
             Some(rib)
         });
         let Some(&id) = self.local.sources.get(&source) else {

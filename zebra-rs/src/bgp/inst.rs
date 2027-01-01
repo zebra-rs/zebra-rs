@@ -1090,6 +1090,12 @@ pub struct EviConfig {
 /// its tag and its subtype (`Bgp::redist_origination`).
 type RedistCost = (u32, u32, crate::rib::RibSubType);
 
+struct VrfType5 {
+    attr: std::sync::Arc<bgp_packet::BgpAttr>,
+    label: u32,
+    local_import: bool,
+}
+
 pub struct Bgp {
     pub asn: u32,
     /// Effective BGP Identifier — what OPENs, EVPN RDs and the show
@@ -1671,7 +1677,7 @@ pub struct Bgp {
     /// Type-5 routes are made from it again when those change. A gateway
     /// PE's export may be in the EVPN table and not in the VPN one, or
     /// wait here for the VXLAN device.
-    vrf_type5: BTreeMap<String, BTreeMap<ipnet::IpNet, (std::sync::Arc<bgp_packet::BgpAttr>, u32)>>,
+    vrf_type5: BTreeMap<String, BTreeMap<ipnet::IpNet, VrfType5>>,
     /// `if-name` → `ifindex` mirror fed by `RibRx::LinkAdd`. Needed
     /// because the YANG callback receives a name but
     /// `PeerKey::Interface` keys on ifindex. Lookups that miss
@@ -6256,16 +6262,24 @@ impl Bgp {
                 if let Some(vtep_local) = self.local_vxlans.remove(&vni) {
                     self.evpn_withdraw_imet(vni, vtep_local);
                 }
-                // A gateway PE's Type-5 routes go with the device: there is
-                // no VTEP to send them to.
-                let gateways: Vec<String> = self
+                // Local imports and gateway exports require a live VTEP.
+                let vxlan_vrfs = self
                     .vrfs
                     .iter()
-                    .filter(|(_, c)| c.gateway_pe && c.l3vni == Some(vni))
-                    .map(|(n, _)| n.clone())
-                    .collect();
-                for vrf in gateways {
-                    self.reoriginate_vrf_type5(&vrf);
+                    .filter(|(_, c)| c.type5_vxlan() && c.l3vni == Some(vni))
+                    .map(|(n, c)| (n.clone(), c.gateway_pe))
+                    .collect::<Vec<_>>();
+                for (vrf, gateway) in vxlan_vrfs {
+                    let Some(routes) = self.vrf_type5.get(&vrf) else {
+                        continue;
+                    };
+                    let affected = routes
+                        .iter()
+                        .filter_map(|(&net, r)| (gateway || r.local_import).then_some(net))
+                        .collect::<Vec<_>>();
+                    for net in affected {
+                        self.originate_vrf_type5(&vrf, net);
+                    }
                 }
                 self.evpn_vteps_sync();
                 // The removed L2VNI may have been the owner a parked VPWS
@@ -9606,6 +9620,7 @@ impl Bgp {
         net: ipnet::IpNet,
         attr: &bgp_packet::BgpAttr,
         label: u32,
+        local_import: bool,
     ) {
         let advertise = self.vrfs.get(vrf).is_some_and(|c| match net {
             ipnet::IpNet::V4(_) => c.evpn_advertise_v4,
@@ -9615,10 +9630,14 @@ impl Bgp {
             return;
         }
         let attr = self.shard.intern(attr.clone());
-        self.vrf_type5
-            .entry(vrf.to_string())
-            .or_default()
-            .insert(net, (attr, label));
+        self.vrf_type5.entry(vrf.to_string()).or_default().insert(
+            net,
+            VrfType5 {
+                attr,
+                label,
+                local_import,
+            },
+        );
         self.originate_vrf_type5(vrf, net);
     }
 
@@ -9657,7 +9676,7 @@ impl Bgp {
     /// there is withdrawn. The VXLAN device's arrival brings it back.
     fn originate_vrf_type5(&mut self, vrf: &str, net: ipnet::IpNet) {
         let held = self.vrf_type5.get(vrf).and_then(|t| t.get(&net));
-        let (Some((attr, label)), Some(cfg)) = (held.cloned(), self.vrfs.get(vrf)) else {
+        let (Some(route), Some(cfg)) = (held, self.vrfs.get(vrf)) else {
             return;
         };
         let Some(rd) = cfg.rd else {
@@ -9665,13 +9684,13 @@ impl Bgp {
         };
         let (label, vxlan) = match self.vxlan_type5(vrf) {
             Some((l3vni, vtep, rmac)) => (l3vni, Some((vtep, rmac))),
-            None if cfg.gateway_pe => {
+            None if cfg.gateway_pe || route.local_import => {
                 self.evpn_withdraw_type5(rd, net);
                 return;
             }
-            None => (label, None),
+            None => (route.label, None),
         };
-        let mut attr = (*attr).clone();
+        let mut attr = (*route.attr).clone();
         let srv6 = self.srv6_export_nexthop(vrf, &mut attr);
         let afi = match net {
             ipnet::IpNet::V4(_) => bgp_packet::Afi::Ip,
@@ -9740,7 +9759,13 @@ impl Bgp {
                 let mut attr = attr;
                 clear_learned_forwarding_attrs(&mut attr);
                 if to.evpn() {
-                    self.export_vrf_type5(&vrf, ipnet::IpNet::V4(prefix), &attr, label);
+                    self.export_vrf_type5(
+                        &vrf,
+                        ipnet::IpNet::V4(prefix),
+                        &attr,
+                        label,
+                        to == super::vrf::ExportTo::LocalEvpn,
+                    );
                 }
                 if !to.vpn() {
                     return;
@@ -9930,7 +9955,13 @@ impl Bgp {
                 let mut attr = attr;
                 clear_learned_forwarding_attrs(&mut attr);
                 if to.evpn() {
-                    self.export_vrf_type5(&vrf, ipnet::IpNet::V6(prefix), &attr, label);
+                    self.export_vrf_type5(
+                        &vrf,
+                        ipnet::IpNet::V6(prefix),
+                        &attr,
+                        label,
+                        to == super::vrf::ExportTo::LocalEvpn,
+                    );
                 }
                 if !to.vpn() {
                     return;

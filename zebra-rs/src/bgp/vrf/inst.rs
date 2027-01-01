@@ -657,8 +657,6 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
         let own = Exported::new(winner, leave(Cow::Borrowed(&winner.attr), None));
         return vec![(ExportTo::Both, Some(own))];
     }
-    // A pending local import cannot be re-exported. Keep advertising
-    // independent own paths exactly as for a non-relayed fabric import.
     let from = import_source_of(winner.remote_id);
     let export = |reexported: bool| {
         if reexported {
@@ -670,6 +668,14 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
         let attr = Cow::Owned((*own.attr).clone());
         Some(Exported::new(own, leave(attr, None)))
     };
+    if winner.local_import.is_some() {
+        // Never relay a local import into VPN, even on a hybrid gateway.
+        // Preserve the independent own path on that side.
+        let ready = !winner.local_import_pending()
+            && !exporter.domains.is_some_and(|d| d.looped(&winner.attr));
+        let evpn = if ready { export(true) } else { None };
+        return vec![(ExportTo::Vpn, export(false)), (ExportTo::LocalEvpn, evpn)];
+    }
     let (vpn, evpn) = relay_sides(exporter, winner);
     if vpn == evpn {
         return vec![(ExportTo::Both, export(vpn))];
@@ -701,9 +707,9 @@ fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
             (ExportTo::Vpn, ImportSource::Vpn),
             (ExportTo::Evpn, ImportSource::Evpn),
         ] {
-            if to.and(only).and_then(|to| to.and(side)).is_none() {
+            let Some(side) = to.and(only).and_then(|to| to.and(side)) else {
                 continue;
-            }
+            };
             let at = VrfPolicyUse::new(VrfPolicyTable::of(prefix, source), VrfPolicyDir::Export);
             let attr = path.as_ref().and_then(|path| {
                 if !exporter.policies.is_bound(at) {

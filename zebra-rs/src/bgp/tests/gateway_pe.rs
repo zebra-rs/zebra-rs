@@ -380,3 +380,110 @@ async fn a_change_of_the_domains_reaches_the_running_task() {
         assert_eq!(bgp.vrf_registry["red"].label, label, "the same task");
     }
 }
+
+#[tokio::test]
+async fn local_import_type5_never_falls_back_to_the_router_id() {
+    use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
+    let mut cfg = gateway(BgpVrfEncapsulation::Vxlan);
+    cfg.gateway_pe = false;
+    let mut bgp = exporting(cfg, false);
+    for prefix in PREFIXES {
+        let vrf = "red".to_owned();
+        let to = ExportTo::LocalEvpn;
+        let label = 99;
+        let attr = bgp_packet::BgpAttr {
+            med: Some(bgp_packet::Med::new(123)),
+            ..Default::default()
+        };
+        bgp.process_vrf_global_msg(match prefix.parse().unwrap() {
+            ipnet::IpNet::V4(prefix) => BgpGlobalMsg::Export {
+                vrf,
+                prefix,
+                attr,
+                label,
+                to,
+            },
+            ipnet::IpNet::V6(prefix) => BgpGlobalMsg::ExportV6 {
+                vrf,
+                prefix,
+                attr,
+                label,
+                to,
+            },
+        });
+        assert!(type5(&bgp, prefix).is_none());
+    }
+    for _ in 0..2 {
+        device_added(&mut bgp);
+        set_rts(&mut bgp, [&[], &[]], [&[], &["65000:4000"]]);
+        for prefix in PREFIXES {
+            assert_vxlan(&bgp, prefix);
+            let route = type5(&bgp, prefix).unwrap();
+            assert_eq!(route_targets(&route), ["65000:4000"]);
+            assert_eq!(route.attr.med.as_ref().unwrap().med, 123);
+            assert_ne!(
+                vpn(&bgp, prefix).attr.med.as_ref().map(|m| m.med),
+                Some(123)
+            );
+        }
+        bgp.process_rib_msg(RibRx::VxlanDel { vni: L3VNI });
+        assert!(PREFIXES.iter().all(|p| type5(&bgp, p).is_none()));
+    }
+}
+
+#[tokio::test]
+async fn local_import_no_export_withdraws_only_from_ebgp_and_survives_sync() {
+    use crate::bgp::route::{evpn_vtep_tests::peer, route_sync_evpn};
+    use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
+    use bgp_packet::CommunityValue;
+
+    let mut bgp = exporting(gateway(BgpVrfEncapsulation::Vxlan), true);
+    let (external, _external_rx) = peer(&mut bgp, "10.1.1.1", true);
+    let (internal, _internal_rx) = peer(&mut bgp, "10.1.1.2", false);
+    let key = EvpnPrefix::IpPrefix {
+        eth_tag: 0,
+        prefix: PREFIXES[0].parse().unwrap(),
+    };
+    let advertised = |bgp: &Bgp, id| {
+        bgp.peers
+            .get_by_idx(id)
+            .unwrap()
+            .adj_out
+            .evpn
+            .get(&rd())
+            .is_some_and(|t| t.0.contains_key(&key))
+    };
+    let update = |bgp: &mut Bgp, suppress: bool| {
+        let mut communities = vec![65000 << 16 | 1];
+        if suppress {
+            communities.push(CommunityValue::NO_EXPORT.value());
+        }
+        bgp.process_vrf_global_msg(BgpGlobalMsg::Export {
+            vrf: "red".into(),
+            prefix: PREFIXES[0].parse().unwrap(),
+            attr: bgp_packet::BgpAttr {
+                com: Some(communities.into_iter().collect()),
+                ..Default::default()
+            },
+            label: 0,
+            to: ExportTo::LocalEvpn,
+        });
+    };
+    update(&mut bgp, false);
+    assert!(advertised(&bgp, external));
+    update(&mut bgp, true);
+    assert!(!advertised(&bgp, external));
+    assert!(advertised(&bgp, internal));
+
+    let (mut joining, _rib) = fresh_bgp_and_rib();
+    for (addr, ebgp) in [("10.1.1.3", true), ("10.1.1.4", false)] {
+        let (id, _rx) = peer(&mut joining, addr, ebgp);
+        route_sync_evpn(
+            joining.peers.get_mut_by_idx(id).unwrap(),
+            &mut bgp.nht_install_top(),
+        );
+        assert_eq!(advertised(&joining, id), !ebgp);
+    }
+    update(&mut bgp, false);
+    assert!(advertised(&bgp, external));
+}

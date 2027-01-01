@@ -49,6 +49,8 @@ pub enum ExportTo {
     Vpn,
     /// The EVPN table, as a Type-5, when the VRF advertises them.
     Evpn,
+    /// A selected local import requires VXLAN even on device replay.
+    LocalEvpn,
 }
 
 impl ExportTo {
@@ -56,12 +58,13 @@ impl ExportTo {
     pub fn and(self, other: Self) -> Option<Self> {
         match (self, other) {
             (Self::Both, to) | (to, Self::Both) => Some(to),
+            (Self::LocalEvpn, Self::Evpn) | (Self::Evpn, Self::LocalEvpn) => Some(Self::LocalEvpn),
             (a, b) => (a == b).then_some(a),
         }
     }
 
     pub fn vpn(self) -> bool {
-        self != Self::Evpn
+        matches!(self, Self::Both | Self::Vpn)
     }
 
     pub fn evpn(self) -> bool {

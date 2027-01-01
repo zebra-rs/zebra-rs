@@ -2223,7 +2223,7 @@ pub struct BgpRib {
     /// Option AB hybrid ASBR re-originates back at it. Default `false`.
     pub vrf_imported: bool,
     /// Explicit local unicast import. Kept separate from RD-based imports.
-    pub local_import: Option<Arc<super::vrf::local::LocalPath>>,
+    pub local_import: Option<Arc<super::vrf::local::LocalCandidate>>,
     /// EVPN RFC 9251 §9.1 Flags octet (IGMP/MLD version + include/exclude
     /// mode). The Flags field is NOT part of the SMET (Type-6) or Join/Leave
     /// Synch (Type-7/8) route key, so it rides here on the path; the
@@ -2329,6 +2329,12 @@ impl std::fmt::Display for Reason {
 }
 
 impl BgpRib {
+    pub(super) fn local_import_pending(&self) -> bool {
+        self.local_import
+            .as_ref()
+            .is_some_and(|c| !c.installed || !self.nexthop_reachable)
+    }
+
     pub fn new(
         ident: usize,
         router_id: Ipv4Addr,
@@ -32940,7 +32946,7 @@ mod es_carve_tests;
 
 #[cfg(test)]
 #[path = "tests/evpn_vtep.rs"]
-mod evpn_vtep_tests;
+pub(super) mod evpn_vtep_tests;
 
 #[cfg(test)]
 mod tests {
