@@ -496,6 +496,13 @@ pub fn value_check(path: &str) -> Option<ValueCheck> {
     if path == "/interface/ipv6/dhcpv6-options/duid" {
         return Some(check_duid);
     }
+    if let Some(leaf) = path.strip_prefix(KEY_LIFETIME) {
+        return matches!(leaf, "/start-date-time" | "/end-date-time").then_some(|value| {
+            crate::policy::keychain::config::parse_date_time(value)
+                .map(drop)
+                .map_err(|e| e.to_string())
+        });
+    }
     // `te-metric measurement loss`, in IS-IS, OSPFv2 and OSPFv3 alike.
     let (_, leaf) = path
         .strip_prefix("/router/")?
@@ -647,6 +654,59 @@ pub fn rpki_aspa(leaves: &[(String, Vec<String>)]) -> Vec<String> {
             crate::rpki::check_aspa_record(customer, &providers)
                 .err()
                 .map(|why| format!("rpki aspa customer {customer}: {why}"))
+        })
+        .collect()
+}
+
+/// The callback path of a key's lifetime.
+const KEY_LIFETIME: &str = "/key-chains/key-chain/key/lifetime/send-accept-lifetime";
+
+/// Whether a config line can carry a node [`key_lifetime`] reads.
+pub fn key_lifetime_line(line: &str) -> bool {
+    line.starts_with("key-chains ") && line.contains(" send-accept-lifetime ")
+}
+
+/// The lifetime of a key of a key chain: what the schema cannot say. An
+/// end, or a duration, needs a start, and the end is after it. `leaves`
+/// are a whole config's [`key_lifetime_line`]s as (callback path,
+/// arguments); the result is one error per key.
+pub fn key_lifetime(leaves: &[(String, Vec<String>)]) -> Vec<String> {
+    use crate::policy::keychain::config::parse_date_time;
+    #[derive(Default)]
+    struct Found<'a> {
+        start: Option<&'a str>,
+        duration: bool,
+        end: Option<&'a str>,
+    }
+    let mut keys: BTreeMap<(&str, &str), Found> = BTreeMap::new();
+    for (path, args) in leaves {
+        let (Some(leaf), [chain, key, value]) = (path.strip_prefix(KEY_LIFETIME), &args[..]) else {
+            continue;
+        };
+        let found = keys.entry((chain, key)).or_default();
+        match leaf {
+            "/start-date-time" => found.start = Some(value),
+            "/duration" => found.duration = true,
+            "/end-date-time" => found.end = Some(value),
+            _ => {}
+        }
+    }
+    keys.into_iter()
+        .filter_map(|((chain, key), found)| {
+            let why = match (found.start, found.end) {
+                (None, Some(_)) => "end-date-time needs a start-date-time",
+                (None, None) if found.duration => "duration needs a start-date-time",
+                // Words that are no date are refused by themselves.
+                (Some(start), Some(end))
+                    if let (Ok(start), Ok(end)) =
+                        (parse_date_time(start), parse_date_time(end))
+                        && end <= start =>
+                {
+                    "end-date-time is not after start-date-time"
+                }
+                _ => return None,
+            };
+            Some(format!("key-chains key-chain {chain} key {key}: {why}"))
         })
         .collect()
 }

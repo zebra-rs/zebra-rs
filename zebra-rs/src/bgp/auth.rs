@@ -519,23 +519,23 @@ pub struct ResolvedAoKey {
 
 impl AoConfig {
     /// Resolve `(key-chain name, include-tcp-options)` against the
-    /// policy-driven snapshot. Picks the lowest key-id (lifetime-
-    /// based selection + in-band rollover via RNextKeyID are
-    /// follow-ups). Returns `None` if the chain is missing, has no
+    /// policy-driven snapshot, at `now`. Picks the lowest key-id of the
+    /// keys `now` is in the lifetime of. The policy actor sends the
+    /// chain again when that changes, and a connection made under
+    /// another key is then reset: in-band rollover via RNextKeyID is a
+    /// follow-up. Returns `None` if the chain is missing, has no
     /// key, or the chosen key lacks an algorithm BGP can speak,
-    /// SendID, RecvID, or has a zero-length material.
+    /// SendID or RecvID.
     pub fn resolve(
         &self,
         key_chains: &std::collections::BTreeMap<String, crate::policy::KeyChain>,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Option<ResolvedAoKey> {
         let chain = key_chains.get(&self.key_chain)?;
-        let (_, key) = chain.keys.iter().next()?;
+        let (_, key) = *chain.send_keys(now).first()?;
         let alg_name = tcp_ao_alg_from_policy(key.algo?)?;
         let send_id = key.send_id?;
         let recv_id = key.recv_id?;
-        if key.key_material.is_empty() {
-            return None;
-        }
         Some(ResolvedAoKey {
             alg_name,
             key_material: key.key_material.clone(),

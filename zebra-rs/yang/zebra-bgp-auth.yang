@@ -90,7 +90,8 @@ module zebra-bgp-auth {
 
   grouping key-chains-group {
     description
-      "Zebra-rs shaped key-chains container for TCP-AO. Reuses
+      "Zebra-rs shaped key-chains container, for OSPF, IS-IS, BGP
+       TCP-AO and RPKI TCP-AO. Reuses
        ietf-key-chain's crypto-algorithm identities. A subset of RFC
        8177 functionality is modeled — accept-tolerance, aes-key-wrap,
        and the independent-send-accept-lifetime case are omitted
@@ -98,7 +99,7 @@ module zebra-bgp-auth {
     reference "RFC 8177, RFC 5925";
 
     container key-chains {
-      ext:help "Key chains for TCP-AO authentication";
+      ext:help "Key chains for authentication";
       description
         "All configured key-chains on this system.";
 
@@ -199,6 +200,59 @@ module zebra-bgp-auth {
                headers for this MKT. Typically equals the peer's
                SendID for the same key.";
             reference "RFC 5925 §3.1";
+          }
+
+          container lifetime {
+            ext:help "When the key is used";
+            description
+              "When the key is used. A key with no lifetime is used at
+               all times.";
+            reference "RFC 8177";
+
+            container send-accept-lifetime {
+              ext:help "Lifetime for sending and accepting";
+              description
+                "The one lifetime of the key for sending and accepting.
+                 `always` and `no-end-time` of RFC 8177 are what the
+                 absence of start-date-time and of an end stand for
+                 here.";
+
+              leaf start-date-time {
+                ext:help "Start, as 2027-01-31T00:00:00Z";
+                type string;
+                description
+                  "When the key begins to be used: a date and time of
+                   RFC 3339, with Z or an offset from UTC. Checked at
+                   commit.";
+              }
+
+              choice end-time {
+                description
+                  "When the key ceases to be used. Needs a
+                   start-date-time. Without one of these it does not
+                   cease.";
+                case duration {
+                  leaf duration {
+                    ext:help "Seconds from the start";
+                    type uint32 {
+                      range "1..2147483646";
+                    }
+                    units "seconds";
+                    description
+                      "How long the key is used, from its start.";
+                  }
+                }
+                case end-date-time {
+                  leaf end-date-time {
+                    ext:help "End, as 2027-02-28T00:00:00+09:00";
+                    type string;
+                    description
+                      "When the key ceases to be used, written as
+                       start-date-time is. After it.";
+                  }
+                }
+              }
+            }
           }
         }
       }

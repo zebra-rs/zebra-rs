@@ -1045,8 +1045,9 @@ bytes, enforce the fixed length of each type, and never panic on input.
   the last one no longer does. The key is the one a BGP neighbor would
   take (`AoConfig::resolve`): the key of the lowest key ID, if it has
   an algorithm TCP-AO has, a send-id, a recv-id and a key string.
-  Lifetimes are not looked at, and a key is not rolled over inside a
-  connection: a changed key makes a new connection. What the policy
+  It is the lowest of the keys in their lifetime, and a key is not
+  rolled over inside a connection: a changed key, or the next one
+  taking over, makes a new connection. What the policy
   task says of a chain no cache names any more is dropped.
 * **A connection that could not be attempted** (`ConnEvent::Undialed`,
   `Session::undialed`). The socket could not be made as configured (the
@@ -1155,8 +1156,8 @@ bytes, enforce the fixed length of each type, and never panic on input.
   takes `tcp-ao=PREFIX,SEND,RECV,KEY` and logs where a connection came
   from.
 * Not here: a `source-interface`; TCP-MD5, SSH or TLS for a cache
-  (RFC 8210 §9 lists them); key lifetimes and rollover inside a
-  connection, which BGP's TCP-AO has not either; a log line when a
+  (RFC 8210 §9 lists them); key rollover inside a connection, which
+  BGP's TCP-AO has not either; a log line when a
   cache has waited long.
 
 ### PR 7 — documentation

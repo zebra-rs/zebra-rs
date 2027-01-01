@@ -195,6 +195,15 @@ made.
 A change of the key resets the session, which comes back under the new
 one.
 
+#### Key rollover
+
+The keys of the chain can have a
+[lifetime](ch-08-16-ospf-authentication.md#key-lifetimes). A session is
+under one key: of those in their lifetime the one with the lowest key ID.
+When that changes, the session is reset and made again under the next
+key, on both ends at the time the lifetimes say. TCP-AO's own way of
+changing keys inside a connection (RFC 5925 RNextKeyID) is not used.
+
 ## Troubleshooting
 
 A mismatched MD5 password matches RFC 2385 behavior: the kernel

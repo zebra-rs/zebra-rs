@@ -525,7 +525,7 @@ impl Rpki {
         let ao = match &entry.ao {
             Some(ao) if ao.key_chain.is_empty() => return Err(Waiting::KeyChain),
             Some(ao) => Some(
-                ao.resolve(&self.key_chains)
+                ao.resolve(&self.key_chains, chrono::Utc::now())
                     .ok_or_else(|| Waiting::Key(ao.key_chain.clone()))?,
             ),
             None => None,

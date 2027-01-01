@@ -45,14 +45,10 @@ impl CryptoAlgorithm {
     }
 }
 
-/// End of a lifetime window — IETF `choice end-time` collapsed to the
-/// cases we actually parse from YANG (`infinite` / `duration` /
-/// `end-date-time`). `NoEnd` is the default while a key is being
-/// incrementally configured; the YANG layer makes `end-time`
-/// mandatory once `start-date-time` is set.
+/// When a lifetime that has a start ends.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum LifetimeEnd {
-    /// `no-end-time` — key stays active forever after start.
+    /// Never.
     #[default]
     NoEnd,
     /// `duration` (seconds from start).
@@ -61,17 +57,12 @@ pub enum LifetimeEnd {
     EndAt(DateTime<Utc>),
 }
 
-/// Send-lifetime / accept-lifetime window. IETF YANG models this as
-/// an outer `choice lifetime { case always | case start-end-time }`.
-/// `Always` is the natural default when neither `always` nor
-/// `start-date-time` has been configured.
+/// Send-lifetime / accept-lifetime of a key.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum Lifetime {
-    /// `case always { leaf always { type empty; } }` — matches any
-    /// time, the RFC 8177 "no time bounds" shorthand.
+    /// No lifetime is configured: the key is valid at all times.
     #[default]
     Always,
-    /// `case start-end-time { leaf start-date-time; choice end-time; }`.
     Window {
         start: DateTime<Utc>,
         end: LifetimeEnd,
@@ -83,20 +74,61 @@ impl Lifetime {
     pub fn is_active(&self, now: DateTime<Utc>) -> bool {
         match self {
             Self::Always => true,
-            Self::Window { start, end } => {
-                if now < *start {
-                    return false;
-                }
-                match end {
-                    LifetimeEnd::NoEnd => true,
-                    LifetimeEnd::EndAt(t) => now < *t,
-                    LifetimeEnd::Duration(secs) => {
-                        let limit = *start + Duration::seconds(i64::from(*secs));
-                        now < limit
-                    }
-                }
-            }
+            Self::Window { start, .. } => *start <= now && self.end().is_none_or(|end| now < end),
         }
+    }
+
+    /// The time it ends at, if it does.
+    pub fn end(&self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Always => None,
+            Self::Window { start, end } => match end {
+                LifetimeEnd::NoEnd => None,
+                LifetimeEnd::EndAt(end) => Some(*end),
+                LifetimeEnd::Duration(secs) => {
+                    start.checked_add_signed(Duration::seconds(i64::from(*secs)))
+                }
+            },
+        }
+    }
+
+    /// The next time after `now` it begins or ends.
+    fn next_change(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        let start = match self {
+            Self::Always => None,
+            Self::Window { start, .. } => Some(*start),
+        };
+        [start, self.end()]
+            .into_iter()
+            .flatten()
+            .filter(|at| *at > now)
+            .min()
+    }
+}
+
+/// The leaves of `lifetime send-accept-lifetime`, each as configured. A
+/// commit sets and deletes them one by one and in any order, so the
+/// lifetime is made from all of them each time one changes.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LifetimeLeaves {
+    pub start: Option<DateTime<Utc>>,
+    pub duration: Option<u32>,
+    pub end: Option<DateTime<Utc>>,
+}
+
+impl LifetimeLeaves {
+    /// The commit check refuses an end without a start; a startup config
+    /// that has one is warned about, and such a key has no lifetime.
+    fn lifetime(&self) -> Lifetime {
+        let Some(start) = self.start else {
+            return Lifetime::Always;
+        };
+        let end = match (self.end, self.duration) {
+            (Some(end), _) => LifetimeEnd::EndAt(end),
+            (None, Some(secs)) => LifetimeEnd::Duration(secs),
+            (None, None) => LifetimeEnd::NoEnd,
+        };
+        Lifetime::Window { start, end }
     }
 }
 
@@ -121,6 +153,22 @@ pub struct Key {
     pub recv_id: Option<u8>,
     pub send_lifetime: Lifetime,
     pub accept_lifetime: Lifetime,
+    pub lifetime_leaves: LifetimeLeaves,
+}
+
+impl Key {
+    /// RFC 8177: a key with no algorithm or no material is in the middle
+    /// of being configured, and is not used.
+    pub fn is_complete(&self) -> bool {
+        self.algo.is_some() && !self.key_material.is_empty()
+    }
+
+    /// Change a leaf of the lifetime, and the lifetimes with it.
+    pub fn set_lifetime(&mut self, change: impl FnOnce(&mut LifetimeLeaves)) {
+        change(&mut self.lifetime_leaves);
+        self.send_lifetime = self.lifetime_leaves.lifetime();
+        self.accept_lifetime = self.send_lifetime.clone();
+    }
 }
 
 /// Named RFC 8177 key chain. Keys are ordered by key-id (YANG-typed
@@ -136,3 +184,85 @@ pub struct KeyChain {
     pub keys: BTreeMap<u64, Key>,
     pub delete: bool,
 }
+
+impl KeyChain {
+    /// The keys that can be sent with at `now`, lowest key-id first. The
+    /// first one is the one a protocol sends with.
+    pub fn send_keys(&self, now: DateTime<Utc>) -> Vec<(u64, &Key)> {
+        self.in_use(now, |key| &key.send_lifetime)
+    }
+
+    /// The keys to accept at `now`, lowest key-id first.
+    pub fn accept_keys(&self, now: DateTime<Utc>) -> Vec<(u64, &Key)> {
+        self.in_use(now, |key| &key.accept_lifetime)
+    }
+
+    /// The key `id`, if it is one to accept at `now`.
+    pub fn accept_key(&self, id: u64, now: DateTime<Utc>) -> Option<&Key> {
+        self.accept_keys(now)
+            .into_iter()
+            .find_map(|(key_id, key)| (key_id == id).then_some(key))
+    }
+
+    /// The complete keys that `now` is in the lifetime of. When there is
+    /// none, the one that ran out last goes on being used: RFC 5709 §3.2
+    /// has it that when the last key expires "it is unacceptable to
+    /// revert to an unauthenticated condition, and not advisable to
+    /// disrupt routing". A key whose time has not come is never used.
+    fn in_use(&self, now: DateTime<Utc>, lifetime: impl Fn(&Key) -> &Lifetime) -> Vec<(u64, &Key)> {
+        let complete = || {
+            self.keys
+                .iter()
+                .filter(|(_, key)| key.is_complete())
+                .map(|(id, key)| (*id, key))
+        };
+        let active: Vec<_> = complete()
+            .filter(|(_, key)| lifetime(key).is_active(now))
+            .collect();
+        if !active.is_empty() {
+            return active;
+        }
+        let ended = |key: &Key| lifetime(key).end().filter(|end| *end <= now);
+        let last = complete().filter_map(|(_, key)| ended(key)).max();
+        complete()
+            .filter(|(_, key)| last.is_some() && ended(key) == last)
+            .take(1)
+            .collect()
+    }
+
+    /// The next time after `now` a key of it begins or ends.
+    pub fn next_change(&self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        self.keys
+            .values()
+            .flat_map(|key| [&key.send_lifetime, &key.accept_lifetime])
+            .filter_map(|lifetime| lifetime.next_change(now))
+            .min()
+    }
+
+    /// Which keys are used at `now`, to compare with another time.
+    pub fn used(&self, now: DateTime<Utc>) -> KeysUsed {
+        let ids = |keys: Vec<(u64, &Key)>| keys.into_iter().map(|(id, _)| id).collect();
+        let send = self.send_keys(now);
+        let ran_out = send
+            .first()
+            .is_some_and(|(_, key)| !key.send_lifetime.is_active(now));
+        KeysUsed {
+            send: ids(send),
+            accept: ids(self.accept_keys(now)),
+            ran_out,
+        }
+    }
+}
+
+/// The keys of a chain that are used at some time ([`KeyChain::used`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct KeysUsed {
+    pub send: Vec<u64>,
+    pub accept: Vec<u64>,
+    /// The last key has run out and is used for want of another.
+    pub ran_out: bool,
+}
+
+#[cfg(test)]
+#[path = "tests/lifetime.rs"]
+mod lifetime_tests;

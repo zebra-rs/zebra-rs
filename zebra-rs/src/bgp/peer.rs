@@ -5121,7 +5121,7 @@ pub(super) fn try_dynamic_accept(
     {
         Some(ao) => {
             use std::os::fd::AsRawFd;
-            let key = ao.resolve(&bgp.key_chains);
+            let key = ao.resolve(&bgp.key_chains, chrono::Utc::now());
             if key
                 .as_ref()
                 .is_none_or(|key| super::auth::hold_to_key(stream.as_raw_fd(), key).is_err())

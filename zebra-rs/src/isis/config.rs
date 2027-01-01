@@ -1293,18 +1293,24 @@ fn config_metric_style(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<
         if !has_level(isis.config.is_type(), level) {
             continue;
         }
-        let _ = isis.tx.send(Message::LspOriginate(level, None));
-        for (_, link) in isis.links.iter() {
-            if *link.state.dis_status.get(&level) == link::DisStatus::Myself
-                && let Some((neighbor_id, _)) = link.state.adj.get(&level)
-            {
-                let _ = isis
-                    .tx
-                    .send(Message::DisOriginate(level, *neighbor_id, None));
-            }
-        }
+        originate_own_lsps(isis, level);
     }
     Some(())
+}
+
+/// Have the router LSP of `level` built again, and the pseudonode LSPs of
+/// the LANs this router is the DIS of.
+pub(super) fn originate_own_lsps(isis: &Isis, level: Level) {
+    let _ = isis.tx.send(Message::LspOriginate(level, None));
+    for (_, link) in isis.links.iter() {
+        if *link.state.dis_status.get(&level) == link::DisStatus::Myself
+            && let Some((neighbor_id, _)) = link.state.adj.get(&level)
+        {
+            let _ = isis
+                .tx
+                .send(Message::DisOriginate(level, *neighbor_id, None));
+        }
+    }
 }
 
 fn config_is_type(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {

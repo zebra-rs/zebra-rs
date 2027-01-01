@@ -10,6 +10,8 @@ pub use manager::ConfigManager;
 pub use manager::RibSubscriber;
 pub use manager::event_loop;
 pub use manager::feature_enabled;
+#[cfg(test)]
+pub(crate) use manager::test_support;
 pub use resolver::resume_resolver;
 
 mod monitor;

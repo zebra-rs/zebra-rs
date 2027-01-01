@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 
 use crate::config::{Args, ConfigOp};
 
-use super::{CryptoAlgorithm, Key, KeyChain, Lifetime, LifetimeEnd};
+use super::{CryptoAlgorithm, KeyChain};
 
 #[derive(Default)]
 pub struct KeyChainSetConfig {
@@ -108,29 +108,11 @@ fn cache_lookup<'a>(
     if entry.delete { None } else { Some(entry) }
 }
 
-fn parse_yang_datetime(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+/// A `yang:date-and-time`: RFC 3339, with its offset from UTC.
+pub fn parse_date_time(s: &str) -> Result<chrono::DateTime<chrono::Utc>> {
     chrono::DateTime::parse_from_rfc3339(s)
-        .ok()
         .map(|t| t.with_timezone(&chrono::Utc))
-}
-
-/// Replace the end-time half of both send + accept lifetime with
-/// `new_end`. Mirrors the OSPF helper this PR will eventually
-/// supersede: the YANG `case start-end-time` lets `start-date-time`
-/// and one of `no-end-time` / `duration` / `end-date-time` arrive in
-/// any order; if `Always` is still in place we default the start to
-/// UNIX_EPOCH so the bound is well-defined.
-fn set_send_accept_end(key: &mut Key, new_end: LifetimeEnd) {
-    let start = match key.send_lifetime {
-        Lifetime::Window { start, .. } => start,
-        Lifetime::Always => chrono::DateTime::UNIX_EPOCH,
-    };
-    let lt = Lifetime::Window {
-        start,
-        end: new_end,
-    };
-    key.send_lifetime = lt.clone();
-    key.accept_lifetime = lt;
+        .context("not a date and time as 2027-01-31T00:00:00Z or 2027-01-31T00:00:00+09:00")
 }
 
 impl ConfigBuilder {
@@ -284,68 +266,21 @@ impl ConfigBuilder {
                 }
                 Ok(())
             })
-            // /key-chains/key-chain {name}/key {key-id}/lifetime/send-accept-lifetime/always
-            .path("/key-chain/key/lifetime/send-accept-lifetime/always")
-            .set(|config, cache, name, args| {
-                let key_id = args.u64().context(KEY_ID_ERR)?;
-                let kc = cache_get(config, cache, name).context(CONFIG_ERR)?;
-                let key = kc.keys.entry(key_id).or_default();
-                key.send_lifetime = Lifetime::Always;
-                key.accept_lifetime = Lifetime::Always;
-                Ok(())
-            })
-            .del(|config, cache, name, args| {
-                let key_id = args.u64().context(KEY_ID_ERR)?;
-                let kc = cache_lookup(config, cache, name).context(CONFIG_ERR)?;
-                if let Some(k) = kc.keys.get_mut(&key_id) {
-                    k.send_lifetime = Lifetime::Always;
-                    k.accept_lifetime = Lifetime::Always;
-                }
-                Ok(())
-            })
             // /key-chains/key-chain {name}/key {key-id}/lifetime/send-accept-lifetime/start-date-time
             .path("/key-chain/key/lifetime/send-accept-lifetime/start-date-time")
             .set(|config, cache, name, args| {
                 let key_id = args.u64().context(KEY_ID_ERR)?;
-                let ts = args.string().context(VALUE_ERR)?;
-                let start = parse_yang_datetime(&ts).context(VALUE_ERR)?;
+                let value = parse_date_time(&args.string().context(VALUE_ERR)?)?;
                 let kc = cache_get(config, cache, name).context(CONFIG_ERR)?;
                 let key = kc.keys.entry(key_id).or_default();
-                let preserved_end = match &key.send_lifetime {
-                    Lifetime::Window { end, .. } => end.clone(),
-                    Lifetime::Always => LifetimeEnd::NoEnd,
-                };
-                let lt = Lifetime::Window {
-                    start,
-                    end: preserved_end,
-                };
-                key.send_lifetime = lt.clone();
-                key.accept_lifetime = lt;
+                key.set_lifetime(|leaves| leaves.start = Some(value));
                 Ok(())
             })
             .del(|config, cache, name, args| {
                 let key_id = args.u64().context(KEY_ID_ERR)?;
                 let kc = cache_lookup(config, cache, name).context(CONFIG_ERR)?;
                 if let Some(k) = kc.keys.get_mut(&key_id) {
-                    k.send_lifetime = Lifetime::Always;
-                    k.accept_lifetime = Lifetime::Always;
-                }
-                Ok(())
-            })
-            // /key-chains/key-chain {name}/key {key-id}/lifetime/send-accept-lifetime/no-end-time
-            .path("/key-chain/key/lifetime/send-accept-lifetime/no-end-time")
-            .set(|config, cache, name, args| {
-                let key_id = args.u64().context(KEY_ID_ERR)?;
-                let kc = cache_get(config, cache, name).context(CONFIG_ERR)?;
-                let key = kc.keys.entry(key_id).or_default();
-                set_send_accept_end(key, LifetimeEnd::NoEnd);
-                Ok(())
-            })
-            .del(|config, cache, name, args| {
-                let key_id = args.u64().context(KEY_ID_ERR)?;
-                let kc = cache_lookup(config, cache, name).context(CONFIG_ERR)?;
-                if let Some(k) = kc.keys.get_mut(&key_id) {
-                    set_send_accept_end(k, LifetimeEnd::NoEnd);
+                    k.set_lifetime(|leaves| leaves.start = None);
                 }
                 Ok(())
             })
@@ -353,18 +288,17 @@ impl ConfigBuilder {
             .path("/key-chain/key/lifetime/send-accept-lifetime/end-date-time")
             .set(|config, cache, name, args| {
                 let key_id = args.u64().context(KEY_ID_ERR)?;
-                let ts = args.string().context(VALUE_ERR)?;
-                let end = parse_yang_datetime(&ts).context(VALUE_ERR)?;
+                let value = parse_date_time(&args.string().context(VALUE_ERR)?)?;
                 let kc = cache_get(config, cache, name).context(CONFIG_ERR)?;
                 let key = kc.keys.entry(key_id).or_default();
-                set_send_accept_end(key, LifetimeEnd::EndAt(end));
+                key.set_lifetime(|leaves| leaves.end = Some(value));
                 Ok(())
             })
             .del(|config, cache, name, args| {
                 let key_id = args.u64().context(KEY_ID_ERR)?;
                 let kc = cache_lookup(config, cache, name).context(CONFIG_ERR)?;
                 if let Some(k) = kc.keys.get_mut(&key_id) {
-                    set_send_accept_end(k, LifetimeEnd::NoEnd);
+                    k.set_lifetime(|leaves| leaves.end = None);
                 }
                 Ok(())
             })
@@ -372,17 +306,17 @@ impl ConfigBuilder {
             .path("/key-chain/key/lifetime/send-accept-lifetime/duration")
             .set(|config, cache, name, args| {
                 let key_id = args.u64().context(KEY_ID_ERR)?;
-                let secs = args.u32().context(VALUE_ERR)?;
+                let value = args.u32().context(VALUE_ERR)?;
                 let kc = cache_get(config, cache, name).context(CONFIG_ERR)?;
                 let key = kc.keys.entry(key_id).or_default();
-                set_send_accept_end(key, LifetimeEnd::Duration(secs));
+                key.set_lifetime(|leaves| leaves.duration = Some(value));
                 Ok(())
             })
             .del(|config, cache, name, args| {
                 let key_id = args.u64().context(KEY_ID_ERR)?;
                 let kc = cache_lookup(config, cache, name).context(CONFIG_ERR)?;
                 if let Some(k) = kc.keys.get_mut(&key_id) {
-                    set_send_accept_end(k, LifetimeEnd::NoEnd);
+                    k.set_lifetime(|leaves| leaves.duration = None);
                 }
                 Ok(())
             })
@@ -411,6 +345,7 @@ mod tests {
     use std::collections::VecDeque;
 
     use super::*;
+    use crate::policy::keychain::{Lifetime, LifetimeEnd};
     use crate::policy::{KeyChain, PolicyList, PrefixSet, Syncer};
 
     fn args(parts: &[&str]) -> Args {
@@ -549,8 +484,7 @@ mod tests {
 
     /// start-date-time + duration arriving in two separate handler
     /// calls (the YANG callbacks fire independently) compose into a
-    /// single Window lifetime — the `set_send_accept_end` helper
-    /// must preserve the prior start when only the end changes.
+    /// single Window lifetime.
     #[test]
     fn start_then_duration_compose_into_window() {
         let mut cfg = KeyChainSetConfig::new();
@@ -587,7 +521,7 @@ mod tests {
             other => panic!("expected Window+Duration, got {other:?}"),
         }
         // send and accept lifetimes are kept in lockstep by the
-        // send-accept-lifetime YANG choice.
+        // `send-accept-lifetime` container.
         assert_eq!(key.send_lifetime, key.accept_lifetime);
     }
 }

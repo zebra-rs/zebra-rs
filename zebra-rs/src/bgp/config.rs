@@ -5556,7 +5556,7 @@ pub(super) fn apply_ao_refresh_all(bgp: &mut Bgp) {
             .transport
             .ao_config
             .as_ref()
-            .and_then(|ao| ao.resolve(&key_chains));
+            .and_then(|ao| ao.resolve(&key_chains, chrono::Utc::now()));
         adopted.push((ident, adopt_key(peer, resolved.clone())));
         if let Some(fd) = fd {
             sync_listener_ao(fd, addr, &mut peer.last_ao_installed, resolved.as_ref());

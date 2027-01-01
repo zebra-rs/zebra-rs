@@ -1386,6 +1386,19 @@ impl ConfigManager {
             }
         }
 
+        // The lifetime of a key: an end needs a start, and is after it. A
+        // startup config is only warned about, as above.
+        let lifetimes =
+            check::key_lifetime(&self.checked_lines(&candidate, check::key_lifetime_line));
+        if !lifetimes.is_empty() {
+            if !startup {
+                return Err(anyhow::anyhow!(lifetimes.join("\n")));
+            }
+            for error in &lifetimes {
+                tracing::warn!("startup config: {error}");
+            }
+        }
+
         // ASPA records: a customer AS that is AS 0, has no provider, is
         // its own provider, or has provider 0 beside another. A startup
         // config is only warned about, as above: the task leaves such a

@@ -190,10 +190,7 @@ impl<'a> KeySource<'a> {
         match self {
             Self::PerIface(m) => m.get(&key_id).cloned(),
             Self::Chain { chain, now } => {
-                let key = chain.keys.get(&u64::from(key_id))?;
-                if !super::link::chain_key_is_accept_active(key, *now) {
-                    return None;
-                }
+                let key = chain.accept_key(u64::from(key_id), *now)?;
                 let algo = super::link::policy_algo_to_ospf(key.algo?)?;
                 Some(super::link::AuthKey {
                     algo,
@@ -1761,6 +1758,7 @@ mod auth_tests {
                     start: Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap(),
                     end: LifetimeEnd::EndAt(Utc.with_ymd_and_hms(2026, 2, 1, 0, 0, 0).unwrap()),
                 },
+                ..Default::default()
             },
         );
 
@@ -1778,7 +1776,27 @@ mod auth_tests {
             },
             0
         ));
-        // Reject when the accept-lifetime has elapsed.
+        // The last key is accepted after its end for want of another
+        // (RFC 5709 §3.2).
+        assert!(verify_link_auth(
+            &parsed,
+            OspfAuthMode::MessageDigest,
+            None,
+            &KeySource::Chain {
+                chain: &chain,
+                now: outside,
+            },
+            0
+        ));
+        // Reject it once there is another key to use.
+        chain.keys.insert(
+            u64::from(key_id) + 1,
+            Key {
+                algo: Some(CryptoAlgorithm::HmacSha256),
+                key_material: b"next-secret".to_vec(),
+                ..Default::default()
+            },
+        );
         assert!(!verify_link_auth(
             &parsed,
             OspfAuthMode::MessageDigest,

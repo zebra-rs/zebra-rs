@@ -1,12 +1,13 @@
 use std::fmt::Write;
 
 use anyhow::{Context, Error};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
 
 use crate::config::Args;
 use crate::policy::Policy;
 
-use super::{CryptoAlgorithm, Lifetime, LifetimeEnd};
+use super::{CryptoAlgorithm, Key, KeyChain, Lifetime};
 
 #[derive(Serialize)]
 struct KeyJson {
@@ -19,6 +20,7 @@ struct KeyJson {
     recv_id: Option<u8>,
     send_lifetime: String,
     accept_lifetime: String,
+    state: &'static str,
 }
 
 #[derive(Serialize)]
@@ -28,7 +30,20 @@ struct KeyChainJson {
     keys: Vec<KeyJson>,
 }
 
-fn to_json(name: &str, kc: &super::KeyChain) -> KeyChainJson {
+/// What is made of a key at `now`.
+fn state(kc: &KeyChain, id: u64, key: &Key, now: DateTime<Utc>) -> &'static str {
+    let used = kc.send_keys(now).iter().any(|(used, _)| *used == id);
+    match &key.send_lifetime {
+        _ if !key.is_complete() => "incomplete",
+        lifetime if lifetime.is_active(now) => "active",
+        _ if used => "expired, used for want of another",
+        Lifetime::Window { start, .. } if now < *start => "not started",
+        _ => "expired",
+    }
+}
+
+fn to_json(name: &str, kc: &KeyChain) -> KeyChainJson {
+    let now = Utc::now();
     KeyChainJson {
         name: name.to_string(),
         description: kc.description.clone(),
@@ -43,6 +58,7 @@ fn to_json(name: &str, kc: &super::KeyChain) -> KeyChainJson {
                 recv_id: key.recv_id,
                 send_lifetime: fmt_lifetime(&key.send_lifetime),
                 accept_lifetime: fmt_lifetime(&key.accept_lifetime),
+                state: state(kc, *id, key, now),
             })
             .collect(),
     }
@@ -80,7 +96,8 @@ pub fn key_chain_name(policy: &Policy, mut args: Args, json: bool) -> Result<Str
     Ok(buf)
 }
 
-fn write_chain(buf: &mut String, name: &str, kc: &super::KeyChain) -> Result<(), std::fmt::Error> {
+fn write_chain(buf: &mut String, name: &str, kc: &KeyChain) -> Result<(), std::fmt::Error> {
+    let now = Utc::now();
     writeln!(buf, "key-chain: {}", name)?;
     if let Some(desc) = &kc.description {
         writeln!(buf, "  description: {}", desc)?;
@@ -107,6 +124,7 @@ fn write_chain(buf: &mut String, name: &str, kc: &super::KeyChain) -> Result<(),
             "    accept-lifetime: {}",
             fmt_lifetime(&key.accept_lifetime)
         )?;
+        writeln!(buf, "    state: {}", state(kc, *id, key, now))?;
     }
     Ok(())
 }
@@ -123,12 +141,12 @@ fn algo_name(a: CryptoAlgorithm) -> &'static str {
 }
 
 fn fmt_lifetime(lt: &Lifetime) -> String {
+    let fmt = |at: &DateTime<Utc>| at.to_rfc3339_opts(SecondsFormat::AutoSi, true);
     match lt {
         Lifetime::Always => "always".to_string(),
-        Lifetime::Window { start, end } => match end {
-            LifetimeEnd::NoEnd => format!("{} → no-end", start),
-            LifetimeEnd::Duration(s) => format!("{} +{}s", start, s),
-            LifetimeEnd::EndAt(t) => format!("{} → {}", start, t),
+        Lifetime::Window { start, .. } => match lt.end() {
+            None => format!("from {}", fmt(start)),
+            Some(end) => format!("{} to {}", fmt(start), fmt(&end)),
         },
     }
 }

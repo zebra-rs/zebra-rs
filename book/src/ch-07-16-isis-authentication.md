@@ -56,6 +56,10 @@ router:
         key-chain: ISIS-HELLO
 ```
 
+The keys of a key-chain can have a
+[lifetime](ch-08-16-ospf-authentication.md#key-lifetimes). When another
+key takes over, this router's LSPs are sent again under it.
+
 A change of the key-chain is used without a restart. A name no key-chain
 has is not an error: the PDUs go out without authentication, and those
 that arrive are refused.

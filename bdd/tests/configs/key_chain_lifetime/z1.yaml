@@ -1,0 +1,71 @@
+# z1: one key chain for the three protocols on the link to z2:
+# OSPFv2, IS-IS (Hellos and LSPs) and BGP (TCP-AO). No key has a lifetime
+# here; the feature gives them one from the time it runs at.
+key-chains:
+  key-chain:
+  - name: KEYS
+    key:
+    - key-id: 1
+      crypto-algorithm: hmac-sha-1
+      send-id: 101
+      recv-id: 101
+      key-string:
+        keystring: "first-secret"
+    - key-id: 2
+      crypto-algorithm: hmac-sha-1
+      send-id: 102
+      recv-id: 102
+      key-string:
+        keystring: "second-secret"
+
+interface:
+- if-name: lo
+  ipv4:
+    address: 10.0.0.1/32
+- if-name: eth0
+  ipv4:
+    address: 10.0.12.1/30
+
+router:
+  ospf:
+    router-id: 10.0.0.1
+    area:
+    - area-id: 0.0.0.0
+      interface:
+      - if-name: eth0
+        enabled: true
+        network-type: point-to-point
+        authentication: message-digest
+        key-chain: KEYS
+  isis:
+    net: 49.0001.0000.0000.0001.00
+    is-type: level-1
+    hostname: z1
+    area-password:
+      key-chain: KEYS
+    interface:
+    - if-name: lo
+      circuit-type: level-1
+      ipv4:
+        enabled: true
+    - if-name: eth0
+      circuit-type: level-1
+      ipv4:
+        enabled: true
+      hello-authentication:
+        key-chain: KEYS
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.0.1
+    neighbor:
+    - remote-address: 10.0.12.2
+      remote-as: 65002
+      enabled: true
+      timers:
+        connect-retry-time: 3
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      tcp-ao:
+        key-chain: KEYS
