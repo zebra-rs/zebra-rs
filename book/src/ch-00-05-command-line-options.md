@@ -17,6 +17,9 @@ this chapter explains what each option does and how they interact.
 | `--log-format` | | `terminal \| json \| elasticsearch` | `terminal` | Log record serialization |
 | `--no-nhid` | | — | off | Embed nexthops in routes instead of using nexthop IDs (kernels < 5.3) |
 | `--pid-file` | | `PATH` | `/var/run/zebra-rs.pid` (daemon mode) | Write the process ID to this file |
+| `--check-config` | | `FILENAME` | — | Check a configuration file and exit; nothing is started |
+| `--check-format` | | `text \| json` | `text` | Report format of `--check-config` |
+| `--dump-schema` | | — | off | Print the configuration schema as JSON and exit; nothing is started |
 | `--vty-socket` | | `unix:NAME \| unix:/PATH \| tcp:HOST:PORT` | `unix:zebra-rs/vty` | Management (VTY gRPC) listen address |
 
 ## `-c`, `--config-file FILENAME`
@@ -195,6 +198,58 @@ this reason; without it, add the new name to `/etc/hosts`.
 A host name is at most 64 characters, in labels of letters, digits and
 hyphens separated by single dots. A commit refuses anything else, with or
 without the feature.
+
+## `--check-config FILENAME`
+
+Checks a configuration file as a commit would, and exits. No protocol is
+started, no socket is opened and nothing in the kernel is touched, so it
+runs without privileges, beside a running daemon or on another machine
+such as a CI runner. The file is in any of the formats `--config-file`
+takes, and `-` reads standard input:
+
+```sh
+zebra-rs --check-config zebra-rs.conf
+generate-config | zebra-rs --check-config -
+```
+
+The exit status is the answer:
+
+| Status | Meaning |
+|---|---|
+| 0 | The file is valid |
+| 1 | The file has problems, which are printed |
+| 2 | Nothing was checked: the file cannot be read, `--yang-path` is no directory, or the schema does not have a `--feature` that was given |
+
+```
+$ zebra-rs --check-config r1.yaml
+r1.yaml:5: router bgp global: unknown key `asn`
+```
+
+`--check-format json` prints the same for a program:
+
+```json
+{"file":"r1.yaml","valid":false,"problems":[{"line":5,"command":null,"message":"router bgp global: unknown key `asn`"}]}
+```
+
+The schema is the one `--yang-path` and `--feature` select. Give the check
+the features the daemon runs with, or what they add is reported as unknown.
+
+In a file in the block format, the check also reports what the daemon skips
+without an error when it loads the file: a statement without its `;`, a
+block that is not closed, and characters the format cannot hold.
+
+## `--dump-schema`
+
+Prints the configuration schema as JSON, and exits: every container, list,
+leaf, key, type, range, pattern, enumeration and choice, as the daemon
+resolves them, with the `--feature` flags that were given. It is for
+programs that generate configuration or typed models of it. The document has
+the `zebra_rs_version` it came from, and its exit status is 2 when the
+schema is not the one asked for, as above.
+
+```sh
+zebra-rs --dump-schema > schema.json
+```
 
 ## `-d`, `--daemon`
 

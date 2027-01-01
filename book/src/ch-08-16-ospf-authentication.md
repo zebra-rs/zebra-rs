@@ -82,14 +82,14 @@ both lists is a configuration error.
 
 Several keys may coexist on one interface. The **send** side always
 uses the lowest configured key-id; the **receive** side accepts any
-packet whose key-id is known (and, for chains, within its
-accept-lifetime), regardless of which key we currently send with.
+packet whose key-id is known, regardless of which key we currently
+send with.
 Rolling a key over is therefore hitless: add the new key on all
 routers first (it is accepted immediately), then remove the old one
 (sending switches to the survivor).
 
-For time-driven rollover, reference an RFC 8177 key-chain instead
-of inline keys:
+To keep the keys in one place for every protocol, reference an RFC 8177
+key-chain instead of inline keys:
 
 ```
 key-chains {
@@ -98,11 +98,6 @@ key-chains {
       crypto-algorithm hmac-sha-256;
       key-string {
         keystring SECRET;
-      }
-      lifetime {
-        send-accept-lifetime {
-          always;
-        }
       }
     }
   }
@@ -120,9 +115,9 @@ router ospf {
 
 When `key-chain` is set (with `authentication message-digest`), the
 chain supersedes any per-interface `message-digest-key` /
-`crypto-key` entries: sending uses the chain's currently active key
-(lowest key-id whose send-lifetime contains now) and receiving
-validates the sender's key-id against its accept-lifetime window.
+`crypto-key` entries: sending uses the key with the lowest key-id, and
+receiving takes the key with the sender's key-id. The lifetimes of RFC
+8177 cannot be configured: every key of a chain is active at all times.
 Key chains are shared infrastructure — the same `/key-chains` tree
 also serves IS-IS and BGP.
 

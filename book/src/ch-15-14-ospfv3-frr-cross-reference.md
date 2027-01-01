@@ -23,7 +23,7 @@ interface to an area with a per-interface command.
 | `area/<id>/area-type nssa` | `area <id> nssa` |
 | `area/<id>/no-summary true` | `area <id> stub no-summary` / `area <id> nssa no-summary` |
 | `area/<id>/range <prefix> { not-advertise; cost; }` | `area <id> range <prefix> [not-advertise \| cost <c>]` |
-| `redistribute <connected\|static\|kernel\|isis\|bgp> { metric; metric-type; }` | `redistribute <source> metric <m> metric-type <1\|2>` |
+| `redistribute <connected\|static\|kernel\|dhcp\|isis\|bgp> { metric; metric-type; }` | `redistribute <source> metric <m> metric-type <1\|2>` (FRR has no `dhcp`: those routes are in its `kernel`) |
 | `default-information originate { always; metric; metric-type; }` | `default-information originate [always] [metric <m>] [metric-type <1\|2>]` |
 | `clear ospfv3 neighbor` | `clear ipv6 ospf6 interface [IFNAME]` |
 | `graceful-restart helper-enabled` | `graceful-restart helper enable` |

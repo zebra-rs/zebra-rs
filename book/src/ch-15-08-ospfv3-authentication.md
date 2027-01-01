@@ -40,7 +40,7 @@ router ospfv3 {
 |---|---|---|
 | `authentication` | `null` \| `message-digest` | Trailer on/off. RFC 7166 defines only HMAC-SHA algorithms, so unlike OSPFv2 there is no `simple` mode and no keyed-MD5 list. |
 | `crypto-key/<key-id>/hmac-sha-1` … `hmac-sha-512` | key-id 1..255 | The key-id is carried as the trailer's Security Association ID; the secret is capped at the digest length (20/32/48/64). |
-| `key-chain` | string | An RFC 8177 `/key-chains/key-chain` reference — supersedes inline `crypto-key` entries, with send/accept-lifetime driven rollover. |
+| `key-chain` | string | An RFC 8177 `/key-chains/key-chain` reference — supersedes inline `crypto-key` entries. Its keys have no lifetime setting: all of them are active. |
 
 Key rollover, chain semantics, silent-drop behavior on verification
 failure, and the send-lowest / accept-any key-id model are identical

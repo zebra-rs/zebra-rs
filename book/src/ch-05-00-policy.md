@@ -97,8 +97,9 @@ router bgp {
 ```
 
 The families are `ipv4`, `ipv6`, `label-v4` and `label-v6`. The sources
-are `connected`, `static`, `isis` and `ospf`. Each family has its own
-binding: one static route can be originated in IPv4 unicast with one
+are `connected`, `static`, `kernel`, `dhcp`, `isis` and `ospf` (see
+[Route Redistribution](ch-02-53-bgp-redistribution.md)). Each family has
+its own binding: one static route can be originated in IPv4 unicast with one
 policy and in labeled unicast with another.
 
 The rows of the families of one AFI are independent of each other.
@@ -147,11 +148,11 @@ router bgp {
                     export TO-CORE;
                 }
             }
-        }
-        evpn {
-            policy {
-                import FROM-FABRIC;
-                export TO-FABRIC;
+            evpn {
+                policy {
+                    import FROM-FABRIC;
+                    export TO-FABRIC;
+                }
             }
         }
     }
@@ -159,9 +160,9 @@ router bgp {
 ```
 
 - `afi-safi ipv4` is for the VPNv4 routes and `afi-safi ipv6` for the
-  VPNv6 ones. `evpn` is for the Type-5 routes, IPv4 and IPv6 alike.
-  None stands in for another: without an `evpn` policy the Type-5 routes
-  are neither filtered nor changed, whatever the other two are.
+  VPNv6 ones. `afi-safi evpn` is for the Type-5 routes, IPv4 and IPv6
+  alike. None stands in for another: without an `evpn` policy the Type-5
+  routes are neither filtered nor changed, whatever the other two are.
 - **Import**: a route with one of the VRF's import route targets goes
   through the policy before it is a route of the VRF. One that is denied
   stays in the VPN or EVPN table. `match` reads the route as it was

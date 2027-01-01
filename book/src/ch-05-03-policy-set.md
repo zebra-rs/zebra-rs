@@ -44,9 +44,7 @@ policy BUMP-LP {
     entry 10 {
         action permit;
         match {
-            community {
-                name PREFERRED;
-            }
+            community PREFERRED;
         }
         set {
             local-preference {
@@ -57,9 +55,7 @@ policy BUMP-LP {
     entry 20 {
         action permit;
         match {
-            community {
-                name DEPRIORITIZE;
-            }
+            community DEPRIORITIZE;
         }
         set {
             local-preference {
@@ -190,8 +186,11 @@ policy IBGP-NH-SELF {
 
 router bgp {
     neighbor 10.0.0.2 {
-        policy {
-            out IBGP-NH-SELF;
+        afi-safi ipv4 {
+            enabled true;
+            policy {
+                out IBGP-NH-SELF;
+            }
         }
     }
 }

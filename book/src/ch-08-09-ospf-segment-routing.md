@@ -10,7 +10,7 @@ router ospf {
     interface enp0s6 {
       enabled true;
       prefix-sid {
-        index 16001;
+        index 1;
       }
     }
   }

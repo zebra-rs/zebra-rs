@@ -227,9 +227,7 @@ policy ORDER-DEMO {
     entry 30 {
         action next;
         match {
-            community {
-                name HAS-NO-EXPORT;
-            }
+            community HAS-NO-EXPORT;
         }
         set {
             community {

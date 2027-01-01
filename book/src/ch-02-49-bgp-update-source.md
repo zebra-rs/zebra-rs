@@ -144,12 +144,15 @@ $ ip route show 10.99.3.0/24
 that is on a link, as on a single-hop eBGP session, is installed as it
 is.
 
+The same is done for the next hop a
+[`table-map`](ch-02-28-bgp-table-map.md) sets, and for the routes of a VRF,
+whose next hops are looked up in the table of the VRF.
+
 Two things are not done for these routes:
 
-- In a VRF, and for a next hop set by a `table-map`, a route whose next
-  hop is not on a link is installed with that next hop and the interface
-  it resolves to, which forwards only when the neighbor on that
-  interface answers for the address.
+- In a VRF, a next hop that is reached through an imported VPN route is not
+  replaced by the attached one. That one is in the core, where the packets
+  would go without their labels or encapsulation.
 - The MPLS labels of the IGP route to the loopback are not pushed. A
   recursive static route does inherit them.
 

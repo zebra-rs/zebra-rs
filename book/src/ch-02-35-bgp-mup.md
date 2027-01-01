@@ -287,8 +287,7 @@ the recommended shape. The complete, validated configuration (the
 # GLOBAL table here — the default GTP-U match context, and the simplest
 # shape since it also carries PFCP/N4. N3 may instead live in its own
 # VRF: see "The faithful interwork/direct split" below.
-vrf mobile {
-}
+vrf mobile;
 interface mun3 {
   ipv4 {
     address 10.0.12.2/24;      # N3 + N4 (also the PFCP listen address)
