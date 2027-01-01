@@ -4682,7 +4682,7 @@ mod sid_move_hold_tests {
         let mut link = IsisLink {
             ifindex: 1,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: LinkFlags::Loopback,
             circuit_id: 0,
             config: LinkConfig::default(),
@@ -5412,7 +5412,7 @@ mod parallel_link_graph_tests {
             let mut link = IsisLink {
                 ifindex,
                 ptx,
-                read_task: tokio::spawn(async {}),
+                _read_task: crate::context::Task::spawn(async {}),
                 flags: netlink_packet_route::link::LinkFlags::empty(),
                 circuit_id: 0,
                 config: LinkConfig::default(),
@@ -5566,7 +5566,7 @@ mod metric_style_tests {
         let mut link = IsisLink {
             ifindex,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 0,
             config: LinkConfig::default(),
@@ -6027,7 +6027,7 @@ mod flex_algo_graph_tests {
             let mut link = IsisLink {
                 ifindex,
                 ptx,
-                read_task: tokio::spawn(async {}),
+                _read_task: crate::context::Task::spawn(async {}),
                 flags: netlink_packet_route::link::LinkFlags::empty(),
                 circuit_id: 0,
                 config: LinkConfig::default(),
@@ -6136,7 +6136,7 @@ mod flex_algo_graph_tests {
         let mut link = IsisLink {
             ifindex: 7,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 0,
             config: LinkConfig::default(),
@@ -6258,7 +6258,7 @@ mod link_mac_tests {
         let mut link = IsisLink {
             ifindex,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: LinkFlags::empty(),
             circuit_id: 0,
             config: LinkConfig::default(),
@@ -6376,7 +6376,7 @@ mod interface_leave_tests {
         let mut link = IsisLink {
             ifindex: IFINDEX,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: LinkFlags::Up | LinkFlags::LowerUp,
             circuit_id: 1,
             config: LinkConfig::default(),
@@ -7694,7 +7694,7 @@ mod interface_leave_tests {
         let mut other = IsisLink {
             ifindex: OTHER,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: LinkFlags::Up | LinkFlags::LowerUp,
             circuit_id: 2,
             config: LinkConfig::default(),
@@ -8371,7 +8371,7 @@ mod label_revoke_tests {
         let mut link = IsisLink {
             ifindex: 7,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 0,
             config: LinkConfig::default(),
@@ -8446,7 +8446,7 @@ mod local_label_tests {
         let mut link = IsisLink {
             ifindex: 7,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 0,
             config: LinkConfig::default(),
@@ -8620,7 +8620,7 @@ mod stamp_wiring_tests {
         let mut link = IsisLink {
             ifindex: 7,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 1,
             config: LinkConfig::default(),

@@ -26,7 +26,7 @@ async fn an_instance_asks_for_key_chains_in_its_own_name() {
         let mut link = IsisLink {
             ifindex: 7,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 1,
             config: LinkConfig::default(),

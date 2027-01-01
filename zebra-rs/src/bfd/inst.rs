@@ -77,6 +77,10 @@ pub struct Bfd {
     /// Reference-counted by the single-hop echo sessions on each ifindex
     /// ([`Self::add_session`] / [`Self::remove_session`]).
     reflectors: super::reflector::EchoReflectors,
+    /// The read loops of the listening sockets, held so that dropping
+    /// the instance aborts them: each holds its socket, and would keep
+    /// it open. The write loops end by themselves, with the senders above.
+    _read_tasks: Vec<Task<()>>,
 }
 
 /// Sender/receiver pair for the inbound client-request channel.
@@ -252,14 +256,15 @@ impl Bfd {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<WriteRequest>();
         let (write_tx_v6, write_rx_v6) = mpsc::unbounded_channel::<WriteRequest>();
 
+        let mut read_tasks = Vec::new();
         let read_sock = sock.clone();
         let read_tx = main_tx.clone();
-        tokio::spawn(async move {
+        read_tasks.push(Task::spawn(async move {
             // Primary socket: single-hop port (3784) in production; an
             // ephemeral port in tests, which only carry single-hop
             // sessions. Either way these are single-hop reads.
             read_packet(read_sock, read_tx, false).await;
-        });
+        }));
 
         let write_sock = sock.clone();
         tokio::spawn(async move {
@@ -283,9 +288,9 @@ impl Bfd {
                 Ok(mh_sock) => {
                     let mh_sock = Arc::new(mh_sock);
                     let mh_tx = main_tx.clone();
-                    tokio::spawn(async move {
+                    read_tasks.push(Task::spawn(async move {
                         read_packet(mh_sock, mh_tx, true).await;
-                    });
+                    }));
                 }
                 Err(e) => bfd_warn!(
                     "bfd: multihop listener on {BFD_MULTI_HOP_PORT} unavailable, \
@@ -311,9 +316,9 @@ impl Bfd {
                     let sock6 = Arc::new(sock6);
                     let read_sock = sock6.clone();
                     let read_tx = main_tx.clone();
-                    tokio::spawn(async move {
+                    read_tasks.push(Task::spawn(async move {
                         read_packet_v6(read_sock, read_tx, false).await;
-                    });
+                    }));
                     tokio::spawn(async move {
                         write_packet_v6(sock6, write_rx_v6).await;
                     });
@@ -332,9 +337,9 @@ impl Bfd {
                 Ok(mh6) => {
                     let mh6 = Arc::new(mh6);
                     let mh_tx = main_tx.clone();
-                    tokio::spawn(async move {
+                    read_tasks.push(Task::spawn(async move {
                         read_packet_v6(mh6, mh_tx, true).await;
-                    });
+                    }));
                 }
                 Err(e) => bfd_warn!(
                     "bfd: IPv6 multihop listener on {BFD_MULTI_HOP_PORT} unavailable: {e}"
@@ -356,6 +361,7 @@ impl Bfd {
             write_tx_v6,
             timer_handles: HashMap::new(),
             reflectors: super::reflector::EchoReflectors::new(main_tx),
+            _read_tasks: read_tasks,
         };
         bfd.show_build();
         Ok(bfd)
@@ -2338,3 +2344,7 @@ mod tests {
         assert_eq!(bfd.reflectors.refcount(ECHO_TEST_IFINDEX), 1);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/read_tasks.rs"]
+mod read_tasks_tests;

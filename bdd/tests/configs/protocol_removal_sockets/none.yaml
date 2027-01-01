@@ -1,0 +1,6 @@
+interface:
+- if-name: d1
+  ipv4:
+    address: 192.168.90.1/24
+  ipv6:
+    address: 2001:db8:90::1/64

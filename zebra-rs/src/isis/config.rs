@@ -3003,7 +3003,7 @@ mod metric_style_tests {
         let mut link = IsisLink {
             ifindex: 7,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 1,
             config: LinkConfig::default(),
@@ -3080,7 +3080,7 @@ mod is_type_tests {
         let mut link = IsisLink {
             ifindex,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id,
             config: LinkConfig::default(),

@@ -2106,7 +2106,7 @@ mod lsp_recv_adjacency_tests {
         let mut link = IsisLink {
             ifindex: IFINDEX,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 0,
             config: LinkConfig {
@@ -2242,7 +2242,7 @@ mod snp_recv_tests {
         let mut link = IsisLink {
             ifindex: IFINDEX,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 0,
             config: LinkConfig {
@@ -2868,7 +2868,7 @@ mod lsp_recv_arrival_limit_tests {
             let mut link = IsisLink {
                 ifindex,
                 ptx: ptx.clone(),
-                read_task: tokio::spawn(async {}),
+                _read_task: crate::context::Task::spawn(async {}),
                 flags: netlink_packet_route::link::LinkFlags::empty(),
                 circuit_id: 0,
                 config: LinkConfig {
@@ -3060,7 +3060,7 @@ mod lsp_recv_purge_tests {
             let mut link = IsisLink {
                 ifindex,
                 ptx: ptx.clone(),
-                read_task: tokio::spawn(async {}),
+                _read_task: crate::context::Task::spawn(async {}),
                 flags: netlink_packet_route::link::LinkFlags::empty(),
                 circuit_id: 0,
                 config: LinkConfig {

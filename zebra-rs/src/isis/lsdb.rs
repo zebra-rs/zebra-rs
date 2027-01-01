@@ -1885,7 +1885,7 @@ mod metric_style_tests {
                 IsisLink {
                     ifindex: 7,
                     ptx,
-                    read_task: tokio::spawn(async {}),
+                    _read_task: crate::context::Task::spawn(async {}),
                     flags: netlink_packet_route::link::LinkFlags::empty(),
                     circuit_id: 0,
                     config: LinkConfig::default(),
@@ -1940,7 +1940,7 @@ mod min_lsp_arrival_time_tests {
             IsisLink {
                 ifindex: IFINDEX,
                 ptx,
-                read_task: tokio::spawn(async {}),
+                _read_task: crate::context::Task::spawn(async {}),
                 flags: netlink_packet_route::link::LinkFlags::empty(),
                 circuit_id: 0,
                 config: LinkConfig::default(),
@@ -2179,7 +2179,7 @@ mod lsp_expiry_tests {
                 IsisLink {
                     ifindex,
                     ptx: ptx.clone(),
-                    read_task: tokio::spawn(async {}),
+                    _read_task: crate::context::Task::spawn(async {}),
                     flags: netlink_packet_route::link::LinkFlags::empty(),
                     circuit_id: 0,
                     config: LinkConfig::default(),
