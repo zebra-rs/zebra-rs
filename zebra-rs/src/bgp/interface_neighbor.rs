@@ -138,6 +138,19 @@ fn own_peer_ifindex(bgp: &Bgp, name: &str) -> Option<u32> {
     is_peer_of(bgp, ifindex, name).then_some(ifindex)
 }
 
+/// Give a neighbor that has just been given its address the key of its
+/// `tcp-ao`: a key is resolved for, and put on the listener under, an
+/// address. Until then the neighbor waits (`Peer::ao_key_pending`).
+fn resolve_ao_key(bgp: &mut Bgp, ident: usize) {
+    if bgp
+        .peers
+        .get_by_idx(ident)
+        .is_some_and(|peer| peer.ao_key_pending())
+    {
+        super::config::apply_ao_refresh_all(bgp);
+    }
+}
+
 fn materialize(
     bgp: &mut Bgp,
     name: &str,
@@ -188,6 +201,7 @@ fn materialize(
         // an RA upgrade (a dormant→dormant refresh changes nothing).
         if link_local.is_some() {
             let _ = super::config::bfd_apply_ident(bgp, ident);
+            resolve_ao_key(bgp, ident);
         }
         return Some(ident);
     }
@@ -273,6 +287,7 @@ fn materialize(
     // session — pinned to this interface's ifindex — when the peer was
     // created straight from an RA (`materialize_peer`).
     let _ = super::config::bfd_apply_ident(bgp, ident);
+    resolve_ao_key(bgp, ident);
     Some(ident)
 }
 

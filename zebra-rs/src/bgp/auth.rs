@@ -532,6 +532,95 @@ impl AoConfig {
     }
 }
 
+/// Have the listener `fd` hold `want` for the SYNs of `addr`, and no key
+/// that was there before. `installed` is what it holds.
+///
+/// The kernel knows a key by (address, SendID, RecvID) and refuses a
+/// second one (EEXIST), so the old one goes first, also where only its
+/// material changed.
+pub fn sync_listener_ao(
+    fd: RawFd,
+    addr: IpAddr,
+    installed: &mut Option<ResolvedAoKey>,
+    want: Option<&ResolvedAoKey>,
+) {
+    if installed.as_ref() == want {
+        return;
+    }
+    if let Some(old) = installed.take()
+        && let Err(e) = del_tcp_ao_key(fd, addr, old.send_id, old.recv_id)
+    {
+        tracing::warn!(
+            peer = %addr,
+            send_id = old.send_id,
+            recv_id = old.recv_id,
+            error = %e,
+            "TCP-AO del on listener failed; entry may be stale",
+        );
+    }
+    let Some(key) = want else {
+        return;
+    };
+    match set_tcp_ao_key(
+        fd,
+        addr,
+        key.alg_name,
+        &key.key_material,
+        key.send_id,
+        key.recv_id,
+        key.include_tcp_options,
+    ) {
+        Ok(()) => *installed = Some(key.clone()),
+        Err(e) => tracing::warn!(
+            peer = %addr,
+            error = %e,
+            "TCP-AO setsockopt on listener failed; incoming SYNs from this peer will be dropped"
+        ),
+    }
+}
+
+/// What a new TCP-AO key, or the loss of one, asks of a neighbor's
+/// session ([`adopt_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AoAdopted {
+    /// Nothing: the key is the same, or the next connection takes it.
+    Nothing,
+    /// `Event::Start`: the neighbor waited for a key and now has one.
+    Start,
+    /// A reset: what connection there is has another key, or none.
+    Reset,
+}
+
+/// Make `key` the one the connections of `peer` are made under.
+pub fn adopt_key(peer: &mut super::peer::Peer, key: Option<ResolvedAoKey>) -> AoAdopted {
+    use super::peer::State;
+    let waited = peer.ao_key_pending() && peer.state == State::Active;
+    let changed = peer.config.transport.resolved_ao_key != key;
+    peer.config.transport.resolved_ao_key = key;
+    let pending = peer.ao_key_pending();
+    if changed && pending {
+        tracing::warn!(
+            peer = %peer.display_name(),
+            "bgp: the tcp-ao key-chain has no usable key any more; the neighbor has no session until it has one",
+        );
+    }
+    match peer.state {
+        State::Idle => AoAdopted::Nothing,
+        // Parked in Active, with no connection.
+        State::Active if waited && pending => AoAdopted::Nothing,
+        State::Active if waited && peer.active && !peer.is_passive() => AoAdopted::Start,
+        State::Active if waited => AoAdopted::Nothing,
+        // `tcp-ao` that came to a neighbor with a connection: the key has
+        // not changed, there was none and there is none.
+        _ if changed || pending => AoAdopted::Reset,
+        _ => AoAdopted::Nothing,
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/tcp_ao_key.rs"]
+mod tcp_ao_key_tests;
+
 #[cfg(all(test, target_os = "linux"))]
 mod md5_tests {
     use super::*;

@@ -1,0 +1,272 @@
+//! A neighbor with `tcp-ao` has no connection without a key of its key
+//! chain: none is made, and none is taken.
+
+use super::*;
+use crate::bgp::Bgp;
+use crate::bgp::config::apply_ao_refresh_all;
+use crate::bgp::neighbor_group::{
+    config_neighbor_group_remote_as, config_neighbor_group_tcp_ao_key_chain,
+};
+use crate::bgp::peer::{Peer, State, fsm_start, handle_peer_connection, try_dynamic_accept};
+use crate::config::{Args, ConfigOp};
+use crate::policy::{CryptoAlgorithm, Key, KeyChain};
+use std::collections::VecDeque;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+
+const PEER: &str = "192.0.2.1";
+
+fn bgp() -> Bgp {
+    let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+    Box::leak(Box::new(inbound_rx));
+    let (rib_rx_tx, rib_rx) = mpsc::unbounded_channel();
+    Box::leak(Box::new(rib_rx_tx));
+    let client =
+        crate::rib::client::RibClient::new(inbound_tx, crate::rib::client::ProtoId::from_raw(0));
+    let ctx = crate::context::ProtoContext::default_table(client);
+    let (rib_tx, rib_out_rx) = mpsc::unbounded_channel();
+    let (rib_inbound_tx, sub_inbound_rx) = mpsc::unbounded_channel();
+    Box::leak(Box::new((rib_out_rx, sub_inbound_rx)));
+    let subscriber = crate::config::RibSubscriber::for_test(
+        rib_tx,
+        rib_inbound_tx,
+        std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1)),
+    );
+    let (policy_tx, policy_rx) = mpsc::unbounded_channel();
+    Box::leak(Box::new(policy_rx));
+    let mut bgp = Bgp::new(
+        ctx,
+        rib_rx,
+        subscriber,
+        policy_tx,
+        None,
+        None,
+        mpsc::channel(1).0,
+    );
+    bgp.asn = 65001;
+    bgp
+}
+
+/// A chain with one key, complete but for its material when that is "".
+fn chain(material: &str) -> KeyChain {
+    let mut chain = KeyChain::default();
+    chain.keys.insert(
+        1,
+        Key {
+            algo: Some(CryptoAlgorithm::HmacSha1),
+            key_material: material.as_bytes().to_vec(),
+            send_id: Some(1),
+            recv_id: Some(2),
+            ..Default::default()
+        },
+    );
+    chain
+}
+
+fn ao() -> AoConfig {
+    AoConfig {
+        key_chain: "K".to_string(),
+        ..Default::default()
+    }
+}
+
+fn args(words: &[&str]) -> Args {
+    Args(words.iter().map(|w| w.to_string()).collect::<VecDeque<_>>())
+}
+
+/// An iBGP neighbor with `tcp-ao key-chain K`, in `state`.
+fn add_peer(bgp: &mut Bgp, state: State) -> IpAddr {
+    let addr: IpAddr = PEER.parse().unwrap();
+    let mut peer = Peer::new(
+        0,
+        bgp.asn,
+        bgp.router_id,
+        bgp.asn,
+        addr,
+        None,
+        bgp.tx.clone(),
+        bgp.ctx.clone(),
+    );
+    peer.active = true;
+    peer.state = state;
+    peer.config.transport.ao_config = Some(ao());
+    bgp.peers.insert(addr, peer);
+    addr
+}
+
+async fn connection() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    (client, listener.accept().await.unwrap().0)
+}
+
+#[tokio::test]
+async fn a_neighbor_without_a_key_is_neither_dialed_nor_answered() {
+    let mut bgp = bgp();
+    let addr = add_peer(&mut bgp, State::Active);
+    // No such chain, and one whose key has no material.
+    for key_chain in [None, Some(chain(""))] {
+        if let Some(key_chain) = key_chain {
+            bgp.key_chains.insert("K".to_string(), key_chain);
+        }
+        apply_ao_refresh_all(&mut bgp);
+        let peer = bgp.peers.get_mut(&addr).unwrap();
+        assert!(peer.ao_key_pending());
+        assert_eq!(fsm_start(peer), State::Active);
+        assert!(peer.task.connect.is_none(), "not dialed");
+        let (_client, server) = connection().await;
+        assert!(handle_peer_connection(&mut bgp.peers, addr, None, server).is_none());
+        assert_eq!(bgp.peers.get(&addr).unwrap().state, State::Active);
+    }
+
+    bgp.key_chains.insert("K".to_string(), chain("secret"));
+    apply_ao_refresh_all(&mut bgp);
+    let peer = bgp.peers.get_mut(&addr).unwrap();
+    assert!(!peer.ao_key_pending());
+    assert_eq!(fsm_start(peer), State::Connect);
+    assert!(peer.task.connect.is_some(), "dialed under the key");
+}
+
+/// `tcp-ao` with no key chain named is no `tcp-ao`: the schema wants the
+/// name, so this is a neighbor on the way from or to one without it.
+#[tokio::test]
+async fn a_neighbor_with_no_chain_named_does_not_wait() {
+    let mut bgp = bgp();
+    let addr = add_peer(&mut bgp, State::Active);
+    let peer = bgp.peers.get_mut(&addr).unwrap();
+    assert!(peer.ao_key_pending());
+    peer.config.transport.ao_config = Some(AoConfig::default());
+    assert!(!peer.ao_key_pending());
+    peer.config.transport.ao_config = None;
+    assert!(!peer.ao_key_pending());
+}
+
+#[tokio::test]
+async fn what_a_key_asks_of_a_session() {
+    use AoAdopted::*;
+    let key = |material| ao().resolve(&[("K".to_string(), chain(material))].into());
+    let had = |state, had: Option<ResolvedAoKey>, now: Option<ResolvedAoKey>| {
+        let mut bgp = bgp();
+        let addr = add_peer(&mut bgp, state);
+        let peer = bgp.peers.get_mut(&addr).unwrap();
+        peer.config.transport.resolved_ao_key = had;
+        let asked = adopt_key(peer, now.clone());
+        assert_eq!(peer.config.transport.resolved_ao_key, now);
+        asked
+    };
+    // A neighbor that waited starts; with no key it goes on waiting.
+    assert_eq!(had(State::Active, None, key("a")), Start);
+    assert_eq!(had(State::Active, None, None), Nothing);
+    assert_eq!(had(State::Idle, None, key("a")), Nothing);
+    // A session does not outlive its key,
+    assert_eq!(had(State::Established, key("a"), key("b")), Reset);
+    assert_eq!(had(State::Established, key("a"), None), Reset);
+    assert_eq!(had(State::Connect, key("a"), None), Reset);
+    // nor does one without a key go on once `tcp-ao` is there.
+    assert_eq!(had(State::Established, None, None), Reset);
+    assert_eq!(had(State::Established, None, key("a")), Reset);
+    // The same key leaves it alone.
+    assert_eq!(had(State::Established, key("a"), key("a")), Nothing);
+}
+
+/// A passive neighbor with a key waits for the connection; it is not told
+/// to start.
+#[tokio::test]
+async fn a_passive_neighbor_is_not_started() {
+    let mut bgp = bgp();
+    let addr = add_peer(&mut bgp, State::Active);
+    let peer = bgp.peers.get_mut(&addr).unwrap();
+    peer.config.transport.passive = true;
+    let key = ao().resolve(&[("K".to_string(), chain("a"))].into());
+    assert_eq!(adopt_key(peer, key), AoAdopted::Nothing);
+}
+
+/// The same for a `listen-range`: a connection no key covers makes no
+/// neighbor, and one that is taken has the key it was taken under.
+#[tokio::test]
+async fn a_listen_range_without_a_key_takes_no_connection() {
+    let mut bgp = bgp();
+    config_neighbor_group_remote_as(&mut bgp, args(&["G", "65002"]), ConfigOp::Set).unwrap();
+    config_neighbor_group_tcp_ao_key_chain(&mut bgp, args(&["G", "K"]), ConfigOp::Set).unwrap();
+    bgp.dynamic_neighbors.ranges.insert(
+        "192.0.2.0/24".parse().unwrap(),
+        crate::bgp::dynamic_neighbors::ListenRange {
+            neighbor_group: Some("G".to_string()),
+        },
+    );
+    let addr: IpAddr = PEER.parse().unwrap();
+    let (_client, server) = connection().await;
+    assert!(try_dynamic_accept(&mut bgp, addr, server).is_some());
+    assert!(bgp.peers.get(&addr).is_none());
+    assert_eq!(bgp.dynamic_peer_count, 0);
+
+    bgp.key_chains.insert("K".to_string(), chain("secret"));
+    let (_client, server) = connection().await;
+    assert!(try_dynamic_accept(&mut bgp, addr, server).is_none());
+    let peer = bgp.peers.get(&addr).unwrap();
+    assert!(peer.config.transport.resolved_ao_key.is_some());
+    // The next word of the key chain, with the same key, leaves it alone.
+    let state = peer.state;
+    assert_ne!(state, State::Active);
+    let peer = bgp.peers.get_mut(&addr).unwrap();
+    let key = ao().resolve(&bgp.key_chains);
+    assert_eq!(adopt_key(peer, key), AoAdopted::Nothing);
+}
+
+/// The key on the listener is the one asked for, with the same IDs or
+/// with others. What is on it is read back by removing it: the kernel has
+/// ENOENT for a key that is not there.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_listener_has_the_key_asked_for() {
+    use std::os::fd::AsRawFd;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let fd = listener.as_raw_fd();
+    let addr: IpAddr = PEER.parse().unwrap();
+    let key = |material, send_id| ResolvedAoKey {
+        send_id,
+        ..ao()
+            .resolve(&[("K".to_string(), chain(material))].into())
+            .unwrap()
+    };
+    let mut installed = None;
+    for want in [key("a", 1), key("b", 1), key("b", 1), key("b", 3)] {
+        sync_listener_ao(fd, addr, &mut installed, Some(&want));
+        assert_eq!(installed.as_ref(), Some(&want));
+    }
+    del_tcp_ao_key(fd, addr, 1, 2).expect_err("the key with the old IDs is gone");
+    sync_listener_ao(fd, addr, &mut installed, None);
+    assert_eq!(installed, None);
+    del_tcp_ao_key(fd, addr, 3, 2).expect_err("so is the last one");
+}
+
+/// An unnumbered neighbor takes `tcp-ao` from its group, and its key when
+/// it is given an address: by a router advertisement that finds it
+/// configured, or later than that.
+#[tokio::test]
+async fn an_unnumbered_neighbor_has_its_key_once_it_has_an_address() {
+    use crate::bgp::interface_neighbor::{
+        config_interface_neighbor, config_interface_neighbor_neighbor_group, materialize_peer,
+    };
+    for listed_before in [true, false] {
+        let mut bgp = bgp();
+        bgp.key_chains.insert("K".to_string(), chain("secret"));
+        config_neighbor_group_remote_as(&mut bgp, args(&["G", "65002"]), ConfigOp::Set).unwrap();
+        config_neighbor_group_tcp_ao_key_chain(&mut bgp, args(&["G", "K"]), ConfigOp::Set).unwrap();
+        if listed_before {
+            bgp.link_index_by_name.insert("i1".to_string(), 7);
+            bgp.link_name_by_index.insert(7, "i1".to_string());
+        }
+        config_interface_neighbor(&mut bgp, args(&["i1"]), ConfigOp::Set).unwrap();
+        config_interface_neighbor_neighbor_group(&mut bgp, args(&["i1", "G"]), ConfigOp::Set)
+            .unwrap();
+        assert_eq!(bgp.peers.idents().len(), usize::from(listed_before));
+
+        let ident = materialize_peer(&mut bgp, "i1", 7, "fe80::2".parse().unwrap()).unwrap();
+        let peer = bgp.peers.get_by_idx(ident).unwrap();
+        assert!(peer.config.transport.ao_config.is_some());
+        assert!(!peer.ao_key_pending());
+    }
+}

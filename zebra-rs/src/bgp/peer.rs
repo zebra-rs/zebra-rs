@@ -1607,13 +1607,13 @@ pub struct Peer {
     pub cache_evpn_rev: HashMap<EvpnCacheKey, (Arc<BgpAttr>, EvpnRoute)>,
     pub cache_vpnv4_timer: Option<Timer>,
     pub cache_evpn_timer: Option<Timer>,
-    // Runtime bookkeeping for TCP-AO listener state: the (send_id,
-    // recv_id) pair most recently installed via TCP_AO_ADD_KEY for
-    // this peer. Needed because TCP_AO_DEL_KEY requires the exact
-    // IDs — we can't "wildcard-delete" by address. Cleared after a
-    // successful removal or when no AO key is present for this
-    // peer.
-    pub last_ao_installed: Option<(u8, u8)>,
+    // Runtime bookkeeping for TCP-AO listener state: the key most
+    // recently installed via TCP_AO_ADD_KEY for this peer. Needed
+    // because TCP_AO_DEL_KEY requires the exact IDs — we can't
+    // "wildcard-delete" by address — and because the kernel does not
+    // replace the material of a key with the same IDs. `None` when the
+    // listener has no key of this peer.
+    pub last_ao_installed: Option<super::auth::ResolvedAoKey>,
     /// Back-reference into `Bgp::update_groups`. One entry per AFI/SAFI
     /// the peer is in; written by `update_group::attach` on entering
     /// Established and cleared by `detach` on leaving. Empty otherwise.
@@ -2128,6 +2128,21 @@ impl Peer {
     pub fn update_source_pending(&self) -> bool {
         self.config.transport.update_source_if.is_some()
             && self.config.transport.update_source.is_none()
+    }
+
+    /// `tcp-ao` is configured and its key chain has no key to use: it
+    /// does not exist, or no key of it is complete. Such a neighbor has
+    /// no session. It is not dialed ([`fsm_start`],
+    /// [`peer_start_connection`]) and its connections are not taken
+    /// ([`handle_peer_connection`]): without a key on the socket the
+    /// kernel would make them unauthenticated.
+    pub fn ao_key_pending(&self) -> bool {
+        let transport = &self.config.transport;
+        transport.resolved_ao_key.is_none()
+            && transport
+                .ao_config
+                .as_ref()
+                .is_some_and(|ao| !ao.key_chain.is_empty())
     }
 
     /// Whether an `update-source <interface>` applies to this neighbor.
@@ -3077,6 +3092,16 @@ pub fn fsm_start(peer: &mut Peer) -> State {
         bgp_fsm_trace!(
             peer,
             "bgp: holding session — the update-source interface has no usable address for this neighbor",
+        );
+        peer.timer.connect_retry = Some(timer::start_connect_retry_timer(peer));
+        return State::Active;
+    }
+    // `tcp-ao` with no key to use: held the same way. The instance sends
+    // Event::Start when the key chain has one (`auth::adopt_key`).
+    if peer.ao_key_pending() {
+        bgp_fsm_trace!(
+            peer,
+            "bgp: holding session — the tcp-ao key-chain has no usable key",
         );
         peer.timer.connect_retry = Some(timer::start_connect_retry_timer(peer));
         return State::Active;
@@ -4370,8 +4395,9 @@ pub fn peer_start_connection(peer: &mut Peer) -> Task<()> {
     // Never dial without the source `update-source <interface>` asks
     // for: fail the dial, as FRR's `bgp_update_source()` does when the
     // interface or its address is missing. `fsm_start` holds such a
-    // neighbor before it gets here; this is for the other ways in.
-    if peer.update_source_pending() {
+    // neighbor before it gets here; this is for the other ways in. Nor
+    // without the key `tcp-ao` asks for.
+    if peer.update_source_pending() || peer.ao_key_pending() {
         return Task::spawn(async move {
             let _ = tx.try_send(Message::Event(ident, Event::DialFail));
         });
@@ -4958,6 +4984,16 @@ pub(super) fn handle_peer_connection(
                 peer.session_ttl(),
             );
         }
+        // The listener has no key for this neighbor, so the kernel let an
+        // unauthenticated connection in.
+        if peer.ao_key_pending() {
+            bgp_fsm_trace!(
+                peer,
+                "bgp: refusing connection — the tcp-ao key-chain has no usable key",
+            );
+            drop(stream);
+            return None;
+        }
         match peer.state {
             State::Idle => {
                 // No session established yet - just drop (sends TCP RST/FIN)
@@ -5062,6 +5098,21 @@ pub(super) fn try_dynamic_accept(
     let (range_prefix, range) = bgp.dynamic_neighbors.lpm_match(&peer_addr)?;
     let group_name = range.neighbor_group.as_ref()?.clone();
     let remote_as = super::neighbor_group::group_remote_as(bgp, &group_name)?;
+    // The key the listener took this connection under. With `tcp-ao` and
+    // no key to use it was under none, and is refused as that of a
+    // configured neighbor is (`Peer::ao_key_pending`).
+    let ao_key = match bgp
+        .neighbor_groups
+        .get(&group_name)
+        .and_then(|group| group.knobs.ao_config.as_ref())
+        .filter(|ao| !ao.key_chain.is_empty())
+    {
+        Some(ao) => match ao.resolve(&bgp.key_chains) {
+            None => return Some(stream),
+            key => key,
+        },
+        None => None,
+    };
 
     let mut peer = Peer::new(
         0,
@@ -5112,6 +5163,7 @@ pub(super) fn try_dynamic_accept(
     // above); the bounce flag is irrelevant for a fresh Idle peer.
     if let Some(peer) = bgp.peers.get_mut(&peer_addr) {
         let _ = super::neighbor_group::apply_inherited(&bgp.neighbor_groups, &bgp.policy_tx, peer);
+        peer.config.transport.resolved_ao_key = ao_key;
         // Start the FSM the way a config commit does for a static
         // passive peer: `update_timers` flips a passive Idle peer to
         // Active, so the re-run of `handle_peer_connection` below

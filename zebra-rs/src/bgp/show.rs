@@ -4290,6 +4290,31 @@ fn show_bgp_mup_summary(
     Ok(buf)
 }
 
+/// The TCP-AO state of a neighbor, as `show bgp neighbor` has it.
+#[derive(Serialize, Debug)]
+struct TcpAoView {
+    key_chain: String,
+    /// The IDs the key in use has on the wire. Not there while the key
+    /// chain has no key to use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    send_id: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recv_id: Option<u8>,
+}
+
+impl TcpAoView {
+    fn of(peer: &Peer) -> Option<Self> {
+        let transport = &peer.config.transport;
+        let ao = transport.ao_config.as_ref()?;
+        let key = transport.resolved_ao_key.as_ref();
+        Some(Self {
+            key_chain: ao.key_chain.clone(),
+            send_id: key.map(|key| key.send_id),
+            recv_id: key.map(|key| key.recv_id),
+        })
+    }
+}
+
 #[derive(Serialize, Debug)]
 struct Neighbor<'a> {
     address: IpAddr,
@@ -4442,6 +4467,10 @@ struct Neighbor<'a> {
     /// for one and is not dialed (`Peer::update_source_pending`).
     #[serde(skip_serializing_if = "Option::is_none")]
     update_source_interface: Option<String>,
+    /// `tcp-ao`: the key chain, and the key its connections are made
+    /// under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tcp_ao: Option<TcpAoView>,
     /// Name of the IOS-XR-style `neighbor-group` this peer inherits
     /// from, if any. `remote_as_inherited` says whether the peer's
     /// `remote_as` actually came off the group (vs. an explicit
@@ -4762,6 +4791,7 @@ fn fetch<'a>(peer: &'a Peer, shard: &super::shard::BgpShard) -> Neighbor<'a> {
         ip_transparent: peer.config.transport.ip_transparent,
         update_source: peer.config.transport.update_source,
         update_source_interface: peer.config.transport.update_source_if.clone(),
+        tcp_ao: TcpAoView::of(peer),
         neighbor_group: peer.config.neighbor_group.clone(),
         remote_as_inherited: peer.config.remote_as_inherited,
         nd_discovered_secs_ago,
@@ -5114,6 +5144,23 @@ fn render(out: &mut String, neighbor: &Neighbor) -> std::fmt::Result {
         }
         (None, Some(source)) => writeln!(out, "  Update source is {source}")?,
         (None, None) => {}
+    }
+
+    // `tcp-ao`: the key by the IDs it has on the wire, or that there is
+    // none, which is why such a neighbor stays down.
+    if let Some(ao) = &neighbor.tcp_ao {
+        match (ao.send_id, ao.recv_id) {
+            (Some(send_id), Some(recv_id)) => writeln!(
+                out,
+                "  TCP-AO: key-chain {}, send-id {send_id}, recv-id {recv_id}",
+                ao.key_chain
+            )?,
+            _ => writeln!(
+                out,
+                "  TCP-AO: key-chain {} (no usable key; neighbor has no session)",
+                ao.key_chain
+            )?,
+        }
     }
 
     if let Some(ref group) = neighbor.neighbor_group {
@@ -8027,6 +8074,43 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
         assert_eq!(v["update_source_interface"], "Loopback4096");
     }
 
+    /// `show bgp neighbor` names the key chain of a neighbor with
+    /// `tcp-ao` and the key in use, or says that there is none. Never
+    /// the key itself.
+    #[test]
+    fn tcp_ao_line_names_the_key_or_says_there_is_none() {
+        let line = |n: &Neighbor| {
+            let mut out = String::new();
+            render(&mut out, n).unwrap();
+            out.lines()
+                .find(|l| l.contains("TCP-AO"))
+                .map(str::to_string)
+        };
+        let mut n = minimal_neighbor(None);
+        assert_eq!(line(&n), None, "no statement, no line");
+
+        n.tcp_ao = Some(TcpAoView {
+            key_chain: "K".to_string(),
+            send_id: Some(1),
+            recv_id: Some(2),
+        });
+        assert_eq!(
+            line(&n).as_deref(),
+            Some("  TCP-AO: key-chain K, send-id 1, recv-id 2")
+        );
+        n.tcp_ao = Some(TcpAoView {
+            key_chain: "K".to_string(),
+            send_id: None,
+            recv_id: None,
+        });
+        assert_eq!(
+            line(&n).as_deref(),
+            Some("  TCP-AO: key-chain K (no usable key; neighbor has no session)")
+        );
+        let v: serde_json::Value = serde_json::to_value(&n).unwrap();
+        assert_eq!(v["tcp_ao"], serde_json::json!({ "key_chain": "K" }));
+    }
+
     /// JSON output for an interface-keyed peer carries the three ND
     /// fields; an address-keyed peer must not carry them.
     #[test]
@@ -8112,6 +8196,7 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
             ip_transparent: false,
             update_source: None,
             update_source_interface: None,
+            tcp_ao: None,
             neighbor_group: None,
             remote_as_inherited: false,
             nd_discovered_secs_ago: None,

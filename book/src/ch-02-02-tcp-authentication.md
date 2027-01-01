@@ -169,6 +169,26 @@ per-key `send-id` / `recv-id` (RFC 5925 SendID / RecvID, uint8).
 Keys may alternatively be specified in hex via a `hexadecimal-string`
 leaf instead of `keystring`.
 
+**A neighbor with `tcp-ao` has no session without a key.** While its key
+chain does not exist, or has no key that TCP-AO can use (one with an
+algorithm, a key string, a `send-id` and a `recv-id`), the neighbor is not
+dialed and a connection it opens is closed; it comes up as soon as there
+is a key. The same goes for the neighbors of a
+[listen range](ch-02-01-dynamic-neighbors.md) whose group has
+`tcp-ao`. `show bgp neighbor` names the key by its two IDs, or says that
+there is none:
+
+```
+  TCP-AO: key-chain BGP-AO, send-id 100, recv-id 100
+```
+
+```
+  TCP-AO: key-chain BGP-AO (no usable key; neighbor has no session)
+```
+
+A change of the key resets the session, which comes back under the new
+one.
+
 ## Troubleshooting
 
 A mismatched MD5 password matches RFC 2385 behavior: the kernel

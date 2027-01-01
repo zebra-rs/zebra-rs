@@ -12,7 +12,7 @@ use crate::policy;
 use crate::policy::com_list::*;
 use crate::rib::api::FdbEntry;
 
-use super::auth::AoConfig;
+use super::auth::{AoAdopted, AoConfig, adopt_key, sync_listener_ao};
 use super::peer::BgpTop;
 use super::route_clean;
 use super::update_source::UpdateSource;
@@ -509,13 +509,13 @@ fn clear_peer_listener_auth(bgp: &mut Bgp, addr: &IpAddr) {
     // TCP-AO: needs the exact (send_id, recv_id) used at install
     // time, remembered on the peer.
     if let Some(peer) = bgp.peers.get_mut(addr)
-        && let Some((send_id, recv_id)) = peer.last_ao_installed.take()
-        && let Err(e) = super::auth::del_tcp_ao_key(fd, *addr, send_id, recv_id)
+        && let Some(key) = peer.last_ao_installed.take()
+        && let Err(e) = super::auth::del_tcp_ao_key(fd, *addr, key.send_id, key.recv_id)
     {
         tracing::warn!(
             peer = %addr,
-            send_id,
-            recv_id,
+            send_id = key.send_id,
+            recv_id = key.recv_id,
             error = %e,
             "TCP-AO del on listener failed during peer cleanup"
         );
@@ -5527,9 +5527,9 @@ pub(super) fn apply_ao_refresh_all(bgp: &mut Bgp) {
     // iterating peers mutably.
     let key_chains = bgp.key_chains.clone();
 
-    // Peers whose resolved key changed under a live session; bounced
-    // after the loop so `bgp.tx` is borrowed clear of the peer iteration.
-    let mut bounce: Vec<usize> = Vec::new();
+    // What the new keys ask of the sessions, asked after the loop so
+    // `bgp.tx` is borrowed clear of the peer iteration.
+    let mut adopted: Vec<(usize, AoAdopted)> = Vec::new();
 
     // Every peer regardless of key variant. The listener entry is
     // keyed by the peer's source address read from `peer.address`, so
@@ -5557,80 +5557,22 @@ pub(super) fn apply_ao_refresh_all(bgp: &mut Bgp) {
             .ao_config
             .as_ref()
             .and_then(|ao| ao.resolve(&key_chains));
-
-        // Did the resolved key materially change from what we last
-        // cached? Drives both the live-session bounce and the
-        // del-before-set below. Captured before we overwrite the cache.
-        let changed = peer.config.transport.resolved_ao_key != resolved;
-
-        // Queue a bounce if a session is live under a key that just
-        // changed. An Idle peer just adopts the new key on its next
-        // connect.
-        if changed && !matches!(peer.state, super::peer::State::Idle) {
-            bounce.push(ident);
-        }
-        peer.config.transport.resolved_ao_key = resolved.clone();
-
-        let new_ids = resolved.as_ref().map(|r| (r.send_id, r.recv_id));
-
-        // Remove the stale listener entry when the resolved key
-        // disappears, switches SendID/RecvID, OR rotates its material
-        // under the *same* SendID/RecvID. The kernel keys MKTs by
-        // (address, send_id, recv_id) and `TCP_AO_ADD_KEY` returns
-        // EEXIST on a duplicate, so a same-id rotation must del before it
-        // can re-add — otherwise the listener keeps serving the old key.
-        if let (Some(prev_ids), Some(fd)) = (peer.last_ao_installed, fd)
-            && (new_ids != Some(prev_ids) || changed)
-        {
-            if let Err(e) = super::auth::del_tcp_ao_key(fd, addr, prev_ids.0, prev_ids.1) {
-                tracing::warn!(
-                    peer = %addr,
-                    send_id = prev_ids.0,
-                    recv_id = prev_ids.1,
-                    error = %e,
-                    "TCP-AO del on listener failed; entry may be stale",
-                );
-            }
-            peer.last_ao_installed = None;
-        }
-
-        let Some(r) = resolved else {
-            continue;
-        };
-        let Some(fd) = fd else {
-            continue;
-        };
-        // Already installed and unchanged: skip the redundant
-        // `TCP_AO_ADD_KEY`, which would only return EEXIST. Any real
-        // change cleared `last_ao_installed` in the del step above.
-        if peer.last_ao_installed == Some((r.send_id, r.recv_id)) {
-            continue;
-        }
-        match super::auth::set_tcp_ao_key(
-            fd,
-            addr,
-            r.alg_name,
-            &r.key_material,
-            r.send_id,
-            r.recv_id,
-            r.include_tcp_options,
-        ) {
-            Ok(()) => peer.last_ao_installed = Some((r.send_id, r.recv_id)),
-            Err(e) => {
-                tracing::warn!(
-                    peer = %addr,
-                    error = %e,
-                    "TCP-AO setsockopt on listener failed; incoming SYNs from this peer will be dropped"
-                );
-            }
+        adopted.push((ident, adopt_key(peer, resolved.clone())));
+        if let Some(fd) = fd {
+            sync_listener_ao(fd, addr, &mut peer.last_ao_installed, resolved.as_ref());
         }
     }
 
-    // Bounce the sessions whose key changed. `Event::Stop` is the
-    // `clear … hard` teardown; the peer re-handshakes from Idle under
-    // the new key.
-    for ident in bounce {
-        bgp.stop_peer(ident);
+    // `Event::Stop` is the `clear … hard` teardown; the peer
+    // re-handshakes from Idle under the new key.
+    for (ident, adopted) in adopted {
+        match adopted {
+            AoAdopted::Nothing => {}
+            AoAdopted::Start => {
+                let _ = bgp.tx.try_send(Message::Event(ident, Event::Start));
+            }
+            AoAdopted::Reset => bgp.stop_peer(ident),
+        }
     }
 }
 
