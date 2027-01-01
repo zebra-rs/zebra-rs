@@ -10,9 +10,10 @@ found". `stub-vtyhelper` keeps the daemon's admin rule on a clock of a
 few seconds, and stands in for a daemon that is down.
 
 The vty.sh side runs under stock bash, as in CI. When the patched vty
-has been built (`make -C vty`), one more case checks what the patch
+has been built (`make -C vty`), two more cases check what the patch
 adds: the notice and the exec-mode prompt appear while the operator is
-still at the prompt, without pressing Enter.
+still at the prompt, without pressing Enter; and the vty has its CLI as
+a login shell too. VTY_BINARY names another vty to run them on.
 
 Usage: vty/tests/admin-timeout/run.py [-v]
 """
@@ -33,7 +34,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 VTY_SH = HERE.parents[1] / "additions" / "vty.sh"
-VTY = HERE.parents[1] / "build" / "vty"
+VTY = Path(os.environ.get("VTY_BINARY") or HERE.parents[1] / "build" / "vty")
 
 NOTICE = "% Configuration session timed out; back to exec mode."
 UNREACHABLE = "% Cannot connect to zebra-rs at unix:zebra-rs/vty"
@@ -103,7 +104,9 @@ def run(steps, ttl=3, timer=True, group=True, down=False, vty=False, old=False, 
     line; ("sleep", s) waits; ("raw", s) types without Enter;
     ("down",) makes the daemon unreachable; ("droprole",) takes the
     admin role away (a daemon restart); ("hostname", name) renames the
-    host; ("mark", name) remembers where the output stands."""
+    host; ("forget",) drops the daemon's sessions, as its restart does;
+    ("mark", name) remembers where the output stands. `vty` runs the
+    patched vty; a list is its argv, so ["-vty"] is what login(1) runs."""
     state = Path(tempfile.mkdtemp(prefix="vty-admin-state-"))
     if down:
         (state / "down").touch()
@@ -126,6 +129,8 @@ def run(steps, ttl=3, timer=True, group=True, down=False, vty=False, old=False, 
     if noisy:
         env["STUB_NOISY"] = "1"
     env.update(env_extra or {})
+    # Read by a login shell after /etc/profile, which may reset PATH.
+    (home / ".bash_profile").write_text(f"PATH='{env['PATH']}'\necho profile-was-read\n")
     env["CLI_PAGER"] = "cat"
     env["CLI_EXIT_PROMPT_TIMEOUT"] = "2"
     env["TERM"] = "dumb"
@@ -136,8 +141,12 @@ def run(steps, ttl=3, timer=True, group=True, down=False, vty=False, old=False, 
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    argv = [str(VTY), "-i"] if vty else ["bash", "--rcfile", str(VTY_SH), "-i"]
-    proc = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=slave,
+    if isinstance(vty, list):
+        argv = vty
+    else:
+        argv = ["vty", "-i"] if vty else ["bash", "--rcfile", str(VTY_SH), "-i"]
+    proc = subprocess.Popen(argv, executable=str(VTY) if vty else None,
+                            stdin=slave, stdout=slave, stderr=slave,
                             env=env, preexec_fn=preexec, close_fds=True)
     os.close(slave)
 
@@ -175,6 +184,9 @@ def run(steps, ttl=3, timer=True, group=True, down=False, vty=False, old=False, 
                 (state / "down").touch()
             elif step[0] == "droprole":
                 (state / "deadline").unlink(missing_ok=True)
+            elif step[0] == "forget":
+                for session in state.glob("session.*"):
+                    shutil.rmtree(session)
             elif step[0] == "hostname":
                 (state / "hostname").write_text(step[1] + "\n")
             elif step[0] == "mark":
@@ -486,6 +498,19 @@ def case_configure_unreachable():
     check("configure while down: no access-denied", "access denied" not in after, r.output)
 
 
+def case_role_is_the_shells_own():
+    # Under `su -` and a console login, bash runs every `$(vtyhelper ...)`
+    # in a process of its own. The daemon must have heard from the shell
+    # itself by then, or the role goes to that short-lived process and
+    # `configure` is refused. As a function, the helper always runs that
+    # way in a `$(...)`, and still from the shell itself outside one.
+    r = run(['sub() { vtyhelper "$@"; return; }; cli_command=sub', ("forget",), "configure", "set interface", ("mark", "set"), "exit", "exit"],
+            env_extra={"STUB_SESSIONS": "1"})
+    check("role is the shell's own: configure mode", "RECEIVED:set interface" in r.output, r.output)
+    check("role is the shell's own: not denied", "access denied" not in r.output, r.output)
+    check("role is the shell's own: exit leaves", not r.timed_out)
+
+
 def case_vty_redraws_at_once():
     # The patched vty prints the notice while readline waits, and
     # redraws the half-typed line after the exec-mode prompt.
@@ -502,6 +527,30 @@ def case_vty_redraws_at_once():
     # vty in exec mode.
     check("vty: fresh exec-mode line", tail.rstrip().endswith("teststub>"), repr(tail))
     check("vty: exit leaves", not r.timed_out)
+
+
+def case_vty_login_shell():
+    # As the shell in a passwd entry, the vty is a login shell: it reads
+    # the profile files instead of .bashrc, and needs its CLI all the same.
+    if not VTY.exists():
+        print(f"SKIP vty login shell: {VTY} not built (run `make -C vty` first)")
+        return
+    for argv in (["-vty"], ["vty", "--login"]):
+        name = " ".join(argv)
+        r = run(["configure", "set interface", ("mark", "set"), "exit", "exit"], vty=argv)
+        check(f"{name}: profile read", "profile-was-read" in r.output, r.output)
+        check(f"{name}: configure mode", "teststub#set interface" in r.output, r.output)
+        check(f"{name}: no bash error", "command not found" not in r.output, r.output)
+        check(f"{name}: back to exec mode", "teststub>" in r.since("set"), r.output)
+        check(f"{name}: exit leaves", not r.timed_out)
+    r = run(["configure", ("sleep", 3.0), ("mark", "lapsed"), "exit"], ttl=2, vty=["-vty"])
+    check("-vty: the role lapses", NOTICE in r.output[:r.marks["lapsed"]], r.output)
+    # Without the CLI on request, and for a command run by `su - user -c`.
+    r = run(["exit"], vty=["vty", "--login", "--norc"])
+    check("vty --login --norc: no CLI", "profile-was-read" in r.output and not r.calls, r.output)
+    r = run([], vty=["-su", "-c", "echo ran-it"])
+    check("-su -c: runs the command", "ran-it" in r.output and not r.timed_out, r.output)
+    check("-su -c: no CLI", not r.calls, str(r.calls))
 
 
 def main():
@@ -531,7 +580,9 @@ def main():
     case_unreachable_later()
     case_unreachable_completion_quiet()
     case_configure_unreachable()
+    case_role_is_the_shells_own()
     case_vty_redraws_at_once()
+    case_vty_login_shell()
     if FAILURES:
         print(f"\n{len(FAILURES)} failure(s)")
         sys.exit(1)
