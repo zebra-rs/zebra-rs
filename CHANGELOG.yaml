@@ -11,8 +11,8 @@
 # Fields "distribution" and "urgency" are optional per-entry; if you omit them,
 # changelog-gen.sh defaults to distribution "unstable" and urgency "medium".
 
-- semver: 26.12.5
-  date: 2026-12-31T18:00:00+09:00
+- semver: 27.1.1
+  date: 2027-01-01T18:00:00+09:00
   distribution: unstable
   urgency: medium
   packager: Kunihiro Ishiguro <kunihiro@zebra.rs>
