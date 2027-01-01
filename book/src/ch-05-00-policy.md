@@ -188,15 +188,34 @@ has an example that marks routes with a Site of Origin.
 
 ### Local source VRFs
 
-**Configuration preview for #3018.** This build accepts and stores
-`import-vrf` bindings. Route distribution, forwarding and Type-5
-re-advertisement are still pending. The family import policy already
-applies to VPN routes, so review its effect on those routes before
-committing it.
+`import-vrf` follows the best eligible unicast path for each prefix in
+another local VRF. The source excludes explicit local imports and routes
+leaked from sibling VRFs by route target before ranking paths. If one of
+those routes wins in the source, subscribers still receive the best
+remaining eligible path and its validation state.
+
+If a sibling wins the global VPN route over a remote PE with the same
+route distinguisher and prefix, the source also evaluates the best
+received VPN path for local subscribers. That path must match the
+source's import route targets and pass its import policy. It does not
+replace the sibling in the source's forwarding table.
+Subscribers can receive the remote path even when the source does
+not import the sibling's route target. In that case neither path enters
+the source's unicast table through this route distinguisher.
+
+Use `show bgp vrf <name>` or `show bgp vrf <name> ipv6` to see each
+candidate's source and ranking. JSON includes a `local_import` object
+with the source table, generation, revision and forwarding status.
+
+**Phase 3 limitation** — candidates marked `forwarding pending` cannot
+replace usable paths, enter the forwarding table or be advertised to
+neighbors. A local import or a route leaked from a sibling by route
+target cannot be imported again through another local binding.
+The family import policy also applies to ordinary VPN imports.
 
 Each IPv4 or IPv6 family can name several source VRFs. The source may be
 configured later. Reciprocal bindings are allowed and a VRF cannot name
-itself. Once local distribution is enabled, an unfiltered binding admits
+itself. An unfiltered binding admits
 all eligible source winners. Configure the filters in the same commit.
 
 `match source-vrf` compares the exact local source name with the one

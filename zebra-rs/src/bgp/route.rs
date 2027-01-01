@@ -2222,6 +2222,8 @@ pub struct BgpRib {
     /// same prefix — e.g. the echo of a PE's own export that an Inter-AS
     /// Option AB hybrid ASBR re-originates back at it. Default `false`.
     pub vrf_imported: bool,
+    /// Explicit local unicast import. Kept separate from RD-based imports.
+    pub local_import: Option<Arc<super::vrf::local::LocalPath>>,
     /// EVPN RFC 9251 §9.1 Flags octet (IGMP/MLD version + include/exclude
     /// mode). The Flags field is NOT part of the SMET (Type-6) or Join/Leave
     /// Synch (Type-7/8) route key, so it rides here on the path; the
@@ -2395,6 +2397,7 @@ impl BgpRib {
             esi: None,
             vrf_transit_only: false,
             vrf_imported: false,
+            local_import: None,
             smet_flags: 0,
             igmp_max_resp_time: 0,
             ingress_region: None,
@@ -2428,6 +2431,10 @@ pub struct LocalRibTable<P>(
     pub super::max_prefix::PeerPathCounts, // Candidate rows per source peer.
     pub BestJournal<P>,                    // Prefixes whose selected path changed.
     pub PathJournal<P>,                    // Candidate paths that came, went or changed.
+    pub BestJournal<P>, // Local VRF subscribers also follow transport-only changes.
+    // VRF unicast tables apply MED edits in inbox order. Other tables
+    // take the process-wide snapshot at selection time.
+    Option<MedPolicy>,
 );
 
 impl<P> Default for LocalRibTable<P> {
@@ -2439,6 +2446,8 @@ impl<P> Default for LocalRibTable<P> {
             Default::default(),
             BestJournal::default(),
             PathJournal::default(),
+            BestJournal::default(),
+            None,
         )
     }
 }
@@ -2638,8 +2647,8 @@ pub(crate) fn same_mup_candidate(old: &BgpRib, new: &BgpRib) -> bool {
 /// dozen call sites with no config in hand, in every family's table, in
 /// the RIB-shard worker threads and in the per-VRF instances, and the
 /// knobs are global `router bgp` settings. The config handler installs
-/// the values; selection reads a snapshot once per run
-/// ([`MedPolicy::current`]).
+/// the values and sends each snapshot to the VRF tasks. Their unicast
+/// tables apply it when they process the corresponding message.
 static ALWAYS_COMPARE_MED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static MED_MISSING_AS_WORST: std::sync::atomic::AtomicBool =
@@ -2875,7 +2884,41 @@ impl<P: Prefix> std::fmt::Debug for LocalRibTable<P> {
 }
 
 impl<P: Prefix + Copy> LocalRibTable<P> {
+    pub(super) fn med_policy(&self) -> MedPolicy {
+        self.7.unwrap_or_else(MedPolicy::current)
+    }
+
+    pub(super) fn set_vrf_med(&mut self, policy: MedPolicy) {
+        self.7 = Some(policy);
+    }
+
     pub fn update(&mut self, prefix: P, rib: BgpRib) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
+        let (replaced, id) = self.upsert_candidate(prefix, rib);
+        (replaced, self.select_best_path(prefix), id)
+    }
+
+    /// A pending local import is for display and policy replay only. Do
+    /// not reselect installed paths here: that would also require FIB,
+    /// export and peer reconciliation, even if only a MED knob changed.
+    pub(super) fn set_pending_import(&mut self, prefix: P, id: u32, candidate: Option<BgpRib>) {
+        if let Some(rib) = candidate {
+            debug_assert!(rib.local_import.is_some() && !rib.nexthop_reachable);
+            debug_assert_eq!((rib.ident, rib.remote_id), (ORIGINATED_PEER, id));
+            self.upsert_candidate(prefix, rib);
+        } else if self.remove(prefix, id, ORIGINATED_PEER).is_empty() {
+            return;
+        }
+
+        // Preserve the best-candidate marker for all-unreachable prefixes
+        // and prune the empty entry on the last withdrawal.
+        if self.1.get(&prefix).is_none()
+            && self.candidates(prefix).iter().all(|r| !r.nexthop_reachable)
+        {
+            self.select_best_path(prefix);
+        }
+    }
+
+    fn upsert_candidate(&mut self, prefix: P, rib: BgpRib) -> (Vec<BgpRib>, u32) {
         let cands = self.0.entry(prefix).or_default();
 
         // Find if we're replacing an existing route (same peer ident and path ID)
@@ -2919,9 +2962,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
 
         cands.push(new_rib);
 
-        let selected = self.select_best_path(prefix);
-
-        (replaced, selected, next_id)
+        (replaced, next_id)
     }
 
     /// Write the selected path of `prefix` — `None`: it has none — and
@@ -2932,8 +2973,11 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
     /// ([`Self::set_local_label`] restamps the label of the path that is
     /// there, which is no part of what the journal's reader reports.)
     pub fn set_selected(&mut self, prefix: P, best: Option<BgpRib>) {
+        // Record every selection for local subscribers. An eligible path
+        // behind a winning sibling can change, even just its transport.
         match best {
             Some(best) => {
+                self.6.record(prefix);
                 let changed = self.4.is_enabled()
                     && !self
                         .1
@@ -2946,6 +2990,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             }
             None => {
                 if self.1.remove(&prefix).is_some() {
+                    self.6.record(prefix);
                     self.4.record(prefix);
                 }
             }
@@ -2991,7 +3036,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
 
         // One snapshot of the MED knobs for the whole run, so the winner
         // and the multipath set are judged by the same rule.
-        let med = MedPolicy::current();
+        let med = self.med_policy();
         let best = {
             let cands = self.0.get_mut(&prefix).expect("prefix checked above");
 
@@ -3317,6 +3362,16 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
     /// `always-compare-med` MED applies between any two paths, so the
     /// ladder is a total order over all of them and they form one group.
     pub(crate) fn best_candidate_with(cands: &[BgpRib], med: MedPolicy) -> (usize, Reason) {
+        Self::best_matching(cands, med, |_| true).expect("nonempty candidates")
+    }
+
+    /// Filter before MED grouping so excluded paths cannot eliminate an
+    /// eligible path from the same neighboring AS.
+    pub(super) fn best_matching(
+        cands: &[BgpRib],
+        med: MedPolicy,
+        eligible: impl Fn(&BgpRib) -> bool,
+    ) -> Option<(usize, Reason)> {
         let scan = |indices: &[usize]| -> usize {
             let mut best = indices[0];
             for &index in &indices[1..] {
@@ -3328,6 +3383,9 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         };
         let mut groups: Vec<(Option<u32>, Vec<usize>)> = Vec::new();
         for (index, rib) in cands.iter().enumerate() {
+            if !eligible(rib) {
+                continue;
+            }
             let neighbor_as = if med.always_compare {
                 None
             } else {
@@ -3337,6 +3395,9 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
                 Some((_, members)) => members.push(index),
                 None => groups.push((neighbor_as, vec![index])),
             }
+        }
+        if groups.is_empty() {
+            return None;
         }
         let winners: Vec<usize> = groups.iter().map(|(_, members)| scan(members)).collect();
         let best = scan(&winners);
@@ -3353,7 +3414,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         } else {
             Self::is_better_with(&cands[best], &cands[scan(&rest)], med).1
         };
-        (best, reason)
+        Some((best, reason))
     }
 
     /// [`Self::is_better_with`] under the configured MED policy.
@@ -18709,6 +18770,9 @@ pub fn route_update_ipv4(
     rib: &BgpRib,
     add_path: bool,
 ) -> Option<(Ipv4Nlri, BgpAttr)> {
+    if rib.local_import.is_some() {
+        return None;
+    }
     // Split-horizon: Don't send route back to the peer that sent it
     if rib.ident == ctx.ident {
         return None;
@@ -19032,6 +19096,9 @@ pub fn route_update_ipv6(
     bgp: &mut BgpTop,
     add_path: bool,
 ) -> Option<(Ipv6Nlri, BgpAttr)> {
+    if rib.local_import.is_some() {
+        return None;
+    }
     // Split-horizon: never send a route back to its source peer.
     if rib.ident == peer.ident {
         return None;
@@ -40917,6 +40984,8 @@ mod multipath_tests {
             Default::default(),
             Default::default(),
             Default::default(),
+            Default::default(),
+            None,
         )
     }
 

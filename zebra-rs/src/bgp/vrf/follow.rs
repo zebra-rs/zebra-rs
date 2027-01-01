@@ -10,10 +10,10 @@ use bgp_packet::RouteDistinguisher;
 use ipnet::{IpNet, Ipv4Net};
 
 use super::inst::VrfImportDispatcher;
-use super::msg::{BgpVrfMsg, ImportSource};
+use super::msg::{BgpVrfMsg, ImportOrigin, ImportSource, ReceivedVpn};
 use crate::bgp::inst::{import_targets, import_targets_v6, local_leak_label};
 use crate::bgp::nht::{NexthopCache, nht_target, nht_tracked_target};
-use crate::bgp::route::{BgpRib, LocalRibTable, pinned_vpn_transport};
+use crate::bgp::route::{BgpRib, LocalRibTable, MedPolicy, pinned_vpn_transport};
 use crate::rib::nht::ResolvedNexthop;
 
 /// A change of the VPN route `(rd, prefix)`, as it is after it.
@@ -66,18 +66,62 @@ pub fn vpn_import_uses(winner: Option<&BgpRib>, nh: IpAddr) -> bool {
 }
 
 /// The best of the paths that were received and can be used.
-fn best_received(candidates: &[BgpRib]) -> Option<BgpRib> {
-    let mut paths: Vec<BgpRib> = candidates
-        .iter()
-        .filter(|path| !path.is_originated() && path.nexthop_reachable)
-        .cloned()
-        .collect();
-    if paths.is_empty() {
-        return None;
-    }
+pub(in crate::bgp) fn best_received(candidates: &[BgpRib]) -> Option<&BgpRib> {
+    received_index(candidates, MedPolicy::current()).map(|index| &candidates[index])
+}
+
+fn received_index(candidates: &[BgpRib], med: MedPolicy) -> Option<usize> {
     // The comparison does not look at the prefix.
-    let (best, _) = LocalRibTable::<Ipv4Net>::best_candidate(&paths);
-    Some(paths.swap_remove(best))
+    LocalRibTable::<Ipv4Net>::best_matching(candidates, med, |path| {
+        !path.is_originated() && path.nexthop_reachable
+    })
+    .map(|(index, _)| index)
+}
+
+/// Return the unchanged local winner for VRF dispatch only when the
+/// received path behind it moved. VPN peers still have the same route.
+pub(in crate::bgp) fn changed_alternate<P: prefix_trie::Prefix + Copy>(
+    table: &LocalRibTable<P>,
+    prefix: P,
+    previous: MedPolicy,
+    current: MedPolicy,
+) -> Option<&BgpRib> {
+    let winner = table.1.get(&prefix)?;
+    let paths = table.candidates(prefix);
+    (winner.is_originated()
+        && paths.len() > 2
+        && previous != current
+        && received_index(paths, previous) != received_index(paths, current))
+    .then_some(winner)
+}
+
+impl ImportOrigin {
+    /// Match the received path independently of the sibling's RTs.
+    /// Only one-hop publication may use this alternative.
+    pub(in crate::bgp) fn sibling(
+        cache: Option<&NexthopCache>,
+        known: &crate::bgp::inst::RibKnownVrf,
+        prefix: IpNet,
+        received: Option<&BgpRib>,
+    ) -> Self {
+        let afi = match prefix {
+            IpNet::V4(_) => bgp_packet::Afi::Ip,
+            IpNet::V6(_) => bgp_packet::Afi::Ip6,
+        };
+        let received = received.filter(|path| {
+            !known
+                .import_rts(afi, ImportSource::Vpn)
+                .is_disjoint(&crate::bgp::inst::route_rts_from_ecom(&path.attr.ecom))
+        });
+        Self::Sibling(received.map(|path| {
+            let (label, transport) = vpn_import_transport(cache, path);
+            Box::new(ReceivedVpn {
+                attr: (*path.attr).clone(),
+                label,
+                transport: transport.into_owned(),
+            })
+        }))
+    }
 }
 
 /// The path a VRF imports of a VPN route, before its route-targets are
@@ -93,7 +137,7 @@ pub fn vpn_import_path<'a>(
     candidates: &[BgpRib],
 ) -> Option<Cow<'a, BgpRib>> {
     if own {
-        return best_received(candidates).map(Cow::Owned);
+        return best_received(candidates).cloned().map(Cow::Owned);
     }
     winner.nexthop_reachable.then_some(Cow::Borrowed(winner))
 }
@@ -111,13 +155,13 @@ impl VrfImportDispatcher<'_> {
     /// to when its own goes. EVPN Type-5 routes of a local VRF are imported
     /// by none: the VPNv4 or VPNv6 route is.
     pub fn follow(&self, cache: Option<&NexthopCache>, change: &VpnRouteChange) {
-        let received;
+        let mut received = None;
         let mut winner = change.winner.filter(|path| path.nexthop_reachable);
         let mut owner = None;
         if winner.is_some_and(|path| path.is_originated()) {
+            received = best_received(change.candidates);
             if change.source == ImportSource::Evpn {
-                received = best_received(change.candidates);
-                winner = received.as_ref();
+                winner = received;
             } else {
                 owner = self
                     .vrf_registry
@@ -144,19 +188,36 @@ impl VrfImportDispatcher<'_> {
             for name in self.targets(change, winner) {
                 if Some(name.as_str()) != owner {
                     left.remove(&name);
-                    self.send_import(cache, change, &name, winner);
+                    self.send_import(cache, change, &name, winner, received);
                 }
             }
         }
         if let Some(owner) = owner
-            && let Some(path) = best_received(change.candidates)
-            && self.targets(change, &path).iter().any(|name| name == owner)
+            && let Some(path) = received
+            && self.targets(change, path).iter().any(|name| name == owner)
         {
             left.remove(owner);
-            self.send_import(cache, change, owner, &path);
+            self.send_import(cache, change, owner, path, None);
         }
         for name in left {
-            self.send_withdraw(change, &name);
+            // A received path with different RTs can match even when the
+            // winning sibling does not. The owner was handled above.
+            if winner.is_some_and(BgpRib::is_originated)
+                && Some(name.as_str()) != owner
+                && let Some(known) = self.rib_known_vrfs.get(&name)
+                && let ImportOrigin::Sibling(Some(received)) =
+                    ImportOrigin::sibling(cache, known, change.prefix, received)
+            {
+                if let Some(handle) = self.vrf_registry.get(&name) {
+                    let _ = handle.inbox.send(BgpVrfMsg::PublicationOnly {
+                        rd: change.rd,
+                        prefix: change.prefix,
+                        received,
+                    });
+                }
+            } else {
+                self.send_withdraw(change, &name);
+            }
         }
     }
 
@@ -180,16 +241,23 @@ impl VrfImportDispatcher<'_> {
         change: &VpnRouteChange,
         name: &str,
         path: &BgpRib,
+        received: Option<&BgpRib>,
     ) {
         let Some(handle) = self.vrf_registry.get(name) else {
             return;
         };
         let (rd, source) = (change.rd, change.source);
+        let origin = if path.is_originated() {
+            ImportOrigin::sibling(cache, &self.rib_known_vrfs[name], change.prefix, received)
+        } else {
+            ImportOrigin::Received
+        };
         let attr = (*path.attr).clone();
         let (label, transport) = vpn_import_transport(cache, path);
         let transport = transport.into_owned();
         let _ = handle.inbox.send(match change.prefix {
             IpNet::V4(prefix) => BgpVrfMsg::ImportV4 {
+                origin,
                 rd,
                 source,
                 prefix,
@@ -198,6 +266,7 @@ impl VrfImportDispatcher<'_> {
                 transport,
             },
             IpNet::V6(prefix) => BgpVrfMsg::ImportV6 {
+                origin,
                 rd,
                 source,
                 prefix,

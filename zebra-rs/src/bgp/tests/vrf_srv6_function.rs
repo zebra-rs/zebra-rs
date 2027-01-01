@@ -5,7 +5,7 @@ use super::vrf_rt_change_review_tests::{
     export, fresh_bgp_and_rib, instance, locator, vrf_created,
 };
 use super::*;
-use crate::bgp::vrf::msg::BgpVrfMsg;
+use crate::bgp::vrf::inst::BgpVrfInbox;
 use crate::rib::SidAllocationType::{self, Dynamic, Explicit};
 use tokio::sync::mpsc::UnboundedReceiver;
 
@@ -86,7 +86,7 @@ impl Lab {
             .collect()
     }
 
-    fn task(&self, name: &str) -> tokio::sync::mpsc::UnboundedSender<BgpVrfMsg> {
+    fn task(&self, name: &str) -> BgpVrfInbox {
         self.bgp.vrf_registry[name].inbox.clone()
     }
 }
