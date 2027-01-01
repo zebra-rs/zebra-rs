@@ -623,7 +623,7 @@ struct CacheJson {
 fn cache_json(rpki: &Rpki, cache: &Cache, now: Instant) -> CacheJson {
     let session = &cache.session;
     let tcp_ao = cache.entry.ao.as_ref().map(|ao| {
-        let key = ao.resolve(&rpki.key_chains);
+        let key = ao.resolve(&rpki.key_chains, chrono::Utc::now());
         TcpAoJson {
             key_chain: ao.key_chain.clone(),
             include_tcp_options: ao.include_tcp_options,

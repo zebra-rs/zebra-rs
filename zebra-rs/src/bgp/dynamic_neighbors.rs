@@ -337,7 +337,7 @@ fn desired_listener_ao(bgp: &Bgp) -> BTreeMap<IpNet, super::auth::ResolvedAoKey>
         .filter_map(|(prefix, range)| {
             let group = range.neighbor_group.as_ref()?;
             let ao = bgp.neighbor_groups.get(group)?.knobs.ao_config.as_ref()?;
-            Some((*prefix, ao.resolve(&bgp.key_chains)?))
+            Some((*prefix, ao.resolve(&bgp.key_chains, chrono::Utc::now())?))
         })
         .collect()
 }

@@ -27,7 +27,9 @@ pub mod aspath;
 pub use aspath::*;
 
 pub mod keychain;
-pub use keychain::{CryptoAlgorithm, Key, KeyChain, KeyChainScope, KeyChainSetConfig};
+#[cfg(test)]
+pub use keychain::Key;
+pub use keychain::{CryptoAlgorithm, KeyChain, KeyChainScope, KeyChainSetConfig};
 
 pub mod redist;
 pub use redist::redist_policy_eval;

@@ -138,8 +138,11 @@ async fn connection_with(
 }
 
 fn resolved(material: &str) -> ResolvedAoKey {
-    ao().resolve(&[("K".to_string(), chain(material))].into())
-        .unwrap()
+    ao().resolve(
+        &[("K".to_string(), chain(material))].into(),
+        chrono::Utc::now(),
+    )
+    .unwrap()
 }
 
 async fn connection() -> (TcpStream, TcpStream) {
@@ -216,7 +219,12 @@ async fn a_neighbor_with_no_chain_named_does_not_wait() {
 #[tokio::test]
 async fn what_a_key_asks_of_a_session() {
     use AoAdopted::*;
-    let key = |material| ao().resolve(&[("K".to_string(), chain(material))].into());
+    let key = |material| {
+        ao().resolve(
+            &[("K".to_string(), chain(material))].into(),
+            chrono::Utc::now(),
+        )
+    };
     let had = |state, had: Option<ResolvedAoKey>, now: Option<ResolvedAoKey>| {
         let mut bgp = bgp();
         let addr = add_peer(&mut bgp, state);
@@ -249,7 +257,7 @@ async fn a_passive_neighbor_is_not_started() {
     let addr = add_peer(&mut bgp, State::Active);
     let peer = bgp.peers.get_mut(&addr).unwrap();
     peer.config.transport.passive = true;
-    let key = ao().resolve(&[("K".to_string(), chain("a"))].into());
+    let key = ao().resolve(&[("K".to_string(), chain("a"))].into(), chrono::Utc::now());
     assert_eq!(adopt_key(peer, key), AoAdopted::Nothing);
 }
 
@@ -288,7 +296,7 @@ async fn a_listen_range_without_a_key_takes_no_connection() {
     let state = peer.state;
     assert_ne!(state, State::Active);
     let peer = bgp.peers.get_mut(&addr).unwrap();
-    let key = ao().resolve(&bgp.key_chains);
+    let key = ao().resolve(&bgp.key_chains, chrono::Utc::now());
     assert_eq!(adopt_key(peer, key), AoAdopted::Nothing);
 }
 
@@ -305,7 +313,10 @@ fn the_listener_has_the_key_asked_for() {
     let key = |material, send_id| ResolvedAoKey {
         send_id,
         ..ao()
-            .resolve(&[("K".to_string(), chain(material))].into())
+            .resolve(
+                &[("K".to_string(), chain(material))].into(),
+                chrono::Utc::now(),
+            )
             .unwrap()
     };
     let mut installed = None;

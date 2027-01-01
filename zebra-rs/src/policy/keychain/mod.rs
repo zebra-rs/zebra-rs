@@ -12,7 +12,9 @@
 //! `CryptoAlgorithm` enum down to its own supported subset.
 
 pub mod set;
-pub use set::{CryptoAlgorithm, Key, KeyChain, Lifetime, LifetimeEnd};
+#[cfg(test)]
+pub use set::LifetimeEnd;
+pub use set::{CryptoAlgorithm, Key, KeyChain, KeysUsed, Lifetime};
 
 pub mod config;
 pub use config::KeyChainSetConfig;

@@ -3266,11 +3266,13 @@ impl Isis {
                 if let crate::policy::PolicyType::KeyChain(scope) = policy_type {
                     use crate::policy::KeyChainScope;
                     match scope {
+                        // All of this router's LSPs are signed with the
+                        // key in use, which may have changed.
                         KeyChainScope::IsisAreaPw => {
-                            let _ = self.tx.send(Message::LspOriginate(Level::L1, None));
+                            super::config::originate_own_lsps(self, Level::L1);
                         }
                         KeyChainScope::IsisDomainPw => {
-                            let _ = self.tx.send(Message::LspOriginate(Level::L2, None));
+                            super::config::originate_own_lsps(self, Level::L2);
                         }
                         // IIH / non-IS-IS scopes: next hello-timer fire
                         // (or remote subsystem) picks up the new key

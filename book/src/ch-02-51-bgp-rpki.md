@@ -825,9 +825,11 @@ chain, which the cache must have too. **A cache with `tcp-ao` is never
 spoken to without the key.** While its key chain does not exist or has
 no key TCP-AO can use, the cache is
 `idle (key-chain RTR has no usable key)`, and it is dialed as soon as
-there is one. The key in use is the usable key with the lowest ID, as
-for a BGP neighbor. A changed key closes the connection and makes it
-again under the new one; keys are not rolled over inside a connection.
+there is one. The key in use is the one with the lowest ID of those in
+their [lifetime](ch-08-16-ospf-authentication.md#key-lifetimes), as for a
+BGP neighbor. A changed key, and one that takes over from another, closes
+the connection and makes it again under the new one; keys are not rolled
+over inside a connection.
 
 `show rpki cache` names the key chain and the key's two IDs. The key
 itself is not shown, logged or traced.

@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use anyhow::{Error, Result};
+use chrono::{DateTime, Utc};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 use crate::config::{
     Args, ConfigChannel, ConfigOp, ConfigRequest, DisplayRequest, ShowChannel, path_from_command,
 };
 
+use super::keychain::{KeysUsed, Lifetime};
 use super::{
     AsPathSetConfig, CommunitySetConfig, ExtCommunitySetConfig, KeyChain, KeyChainScope,
     KeyChainSetConfig, LargeCommunitySetConfig, PolicyConfig, PolicyEntry, PolicyList, PrefixSet,
@@ -271,11 +274,18 @@ pub struct Policy {
     /// (OSPF, IS-IS, BGP) subscribe to it via the policy actor
     /// rather than maintaining their own copy.
     pub key_chain_config: KeyChainSetConfig,
+    /// The keys of each chain that were used when its subscribers were
+    /// last sent it ([`Self::key_chain_tick`]).
+    key_chain_used: BTreeMap<String, KeysUsed>,
     pub clients: BTreeMap<String, UnboundedSender<PolicyRx>>,
     pub watch_prefix: BTreeMap<String, Vec<PolicyWatch>>,
     pub watch_policy: BTreeMap<String, Vec<PolicyWatch>>,
     pub watch_keychain: BTreeMap<String, Vec<PolicyWatch>>,
 }
+
+/// The longest the key chains are left unlooked at while a key of one has
+/// a lifetime.
+const KEY_CHAIN_TICK_MAX: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct PolicyWatch {
@@ -300,6 +310,7 @@ impl Policy {
             large_community_config: LargeCommunitySetConfig::new(),
             as_path_config: AsPathSetConfig::new(),
             key_chain_config: KeyChainSetConfig::new(),
+            key_chain_used: BTreeMap::new(),
             clients: BTreeMap::new(),
             watch_prefix: BTreeMap::new(),
             watch_policy: BTreeMap::new(),
@@ -526,6 +537,8 @@ impl Policy {
                 // Sync key-chain. No cascade: key-chains aren't
                 // referenced from any other policy entity, so a chain
                 // edit only fans out to its direct subscribers.
+                let changed_chains: Vec<String> =
+                    self.key_chain_config.cache.keys().cloned().collect();
                 let kc_syncer = KeyChainSyncer {
                     watch_map: &self.watch_keychain,
                     clients: &self.clients,
@@ -535,6 +548,9 @@ impl Policy {
                     &mut self.key_chain_config.cache,
                     kc_syncer,
                 );
+                for name in changed_chains {
+                    self.key_chain_note_used(&name, Utc::now());
+                }
                 // Sync community-set.
                 self.community_config.commit();
                 // Sync ext-community-set.
@@ -580,9 +596,86 @@ impl Policy {
         }
     }
 
+    /// Note which keys of chain `name` are used at `now`, and log when the
+    /// last one has run out. Returns whether other keys are used than
+    /// those noted before.
+    fn key_chain_note_used(&mut self, name: &str, now: DateTime<Utc>) -> bool {
+        let Some(chain) = self.key_chain_config.config.get(name) else {
+            self.key_chain_used.remove(name);
+            return false;
+        };
+        let used = chain.used(now);
+        let before = self
+            .key_chain_used
+            .insert(name.to_string(), used.clone())
+            .unwrap_or_default();
+        if used.ran_out && !before.ran_out {
+            tracing::warn!(
+                key_chain = %name,
+                key_id = ?used.send,
+                "the last key of the key-chain has run out; it is used until its lifetime is extended, it is deleted, or there is another",
+            );
+        }
+        (&used.send, &used.accept) != (&before.send, &before.accept)
+    }
+
+    /// Send a key chain to its subscribers again when other keys of it
+    /// are used at `now` than when they were last sent it. Some of them
+    /// take a key once and use it until they hear of the chain again: a
+    /// BGP session is under the key it was opened with, and an IS-IS LSP
+    /// is signed when it is built.
+    fn key_chain_tick(&mut self, now: DateTime<Utc>) {
+        let names: Vec<String> = self.key_chain_config.config.keys().cloned().collect();
+        for name in names {
+            if !self.key_chain_note_used(&name, now) {
+                continue;
+            }
+            let chain = &self.key_chain_config.config[&name];
+            tracing::info!(
+                key_chain = %name,
+                send = ?chain.used(now).send,
+                accept = ?chain.used(now).accept,
+                "other keys of the key-chain are used now",
+            );
+            KeyChainSyncer {
+                watch_map: &self.watch_keychain,
+                clients: &self.clients,
+            }
+            .key_chain_update(&name, chain);
+        }
+    }
+
+    /// How long until [`Self::key_chain_tick`] may have something to do:
+    /// until the next key begins or ends, but no longer than
+    /// [`KEY_CHAIN_TICK_MAX`], since the clock of the system can be set.
+    /// `None` when no key has a lifetime.
+    fn key_chain_wait(&self, now: DateTime<Utc>) -> Option<Duration> {
+        let chains = self.key_chain_config.config.values();
+        if !chains
+            .clone()
+            .flat_map(|chain| chain.keys.values())
+            .any(|key| key.send_lifetime != Lifetime::Always)
+        {
+            return None;
+        }
+        let next = chains.filter_map(|chain| chain.next_change(now)).min();
+        // A millisecond past it: the time is over the edge then.
+        let wait = next
+            .and_then(|at| (at - now).to_std().ok())
+            .map(|wait| wait + Duration::from_millis(1));
+        Some(wait.map_or(KEY_CHAIN_TICK_MAX, |wait| wait.min(KEY_CHAIN_TICK_MAX)))
+    }
+
     pub async fn event_loop(&mut self) {
         loop {
+            // Each time round, and not only when the wait is over: one that a
+            // message cuts short is counted anew, and a key that begins or
+            // ends meanwhile would be missed.
+            let now = Utc::now();
+            self.key_chain_tick(now);
+            let wait = self.key_chain_wait(now);
             tokio::select! {
+                _ = tokio::time::sleep(wait.unwrap_or_default()), if wait.is_some() => {}
                 Some(msg) = self.rx.recv() => {
                     self.process_msg(msg).await;
                 }
@@ -668,6 +761,10 @@ pub fn serve(mut policy: Policy) {
 #[cfg(test)]
 #[path = "tests/removed_match.rs"]
 mod removed_match_tests;
+
+#[cfg(test)]
+#[path = "tests/key_lifetime.rs"]
+mod key_lifetime_tests;
 
 #[cfg(test)]
 #[path = "tests/set_change.rs"]

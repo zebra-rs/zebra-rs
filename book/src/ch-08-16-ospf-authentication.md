@@ -116,10 +116,81 @@ router ospf {
 When `key-chain` is set (with `authentication message-digest`), the
 chain supersedes any per-interface `message-digest-key` /
 `crypto-key` entries: sending uses the key with the lowest key-id, and
-receiving takes the key with the sender's key-id. The lifetimes of RFC
-8177 cannot be configured: every key of a chain is active at all times.
+receiving takes the key with the sender's key-id.
 Key chains are shared infrastructure — the same `/key-chains` tree
-also serves IS-IS and BGP.
+also serves IS-IS, BGP TCP-AO and RPKI TCP-AO.
+
+## Key lifetimes
+
+A key of a key chain can have a lifetime, and is used in it only. With
+two keys whose lifetimes follow one another, all routers change from the
+first to the second at the same time and with nobody there:
+
+```
+key-chains {
+  key-chain OSPF-KC {
+    key 1 {
+      crypto-algorithm hmac-sha-256;
+      key-string {
+        keystring JANUARY;
+      }
+      lifetime {
+        send-accept-lifetime {
+          start-date-time 2027-01-01T00:00:00Z;
+          end-date-time 2027-02-01T00:10:00Z;
+        }
+      }
+    }
+    key 2 {
+      crypto-algorithm hmac-sha-256;
+      key-string {
+        keystring FEBRUARY;
+      }
+      lifetime {
+        send-accept-lifetime {
+          start-date-time 2027-02-01T00:00:00Z;
+        }
+      }
+    }
+  }
+}
+```
+
+| Leaf | Meaning |
+|---|---|
+| `start-date-time` | When the key begins to be used: an RFC 3339 date and time, with `Z` or an offset from UTC such as `+09:00`. |
+| `end-date-time` | When it ceases to be used. After the start. |
+| `duration` | In place of `end-date-time`: how many seconds it is used for, from its start. |
+
+A key with a start and no end is used from then on, and a key with no
+`lifetime` at all times. An end or a duration without a start is refused
+at commit.
+
+- **Let the lifetimes overlap**, by more than the clocks of the routers
+  differ, and keep the clocks in step with NTP. While they overlap every
+  key in its lifetime is accepted, and the one with the lowest key-id is
+  sent with. In the example that is key 1 until ten past midnight, when
+  all routers have been accepting key 2 for ten minutes.
+- **The last key does not run out.** When no key is in its lifetime, the
+  one that ended last is still used, as RFC 5709 §3.2 asks for: neither
+  does the network go without authentication, nor does it go down. The
+  log has a warning, and `show key-chains` says `expired, used for want
+  of another`. This is so until the lifetime is extended, the key is
+  deleted, or another one is in its lifetime.
+- **A key that has not begun is never used early.** Until the first key
+  of a chain begins there is none: no adjacency and no BGP or RPKI
+  session comes up under that chain.
+
+The lifetime is the same for sending and accepting
+(`send-accept-lifetime`). The `independent-send-accept-lifetime` of RFC
+8177 is not supported. `show key-chains` has the lifetime and the state of
+each key ([Policy Show Commands](ch-05-05-policy-show.md)).
+
+OSPF and IS-IS change keys without losing an adjacency. BGP and RPKI
+sessions under TCP-AO are
+[reset and made again under the new key](ch-02-02-tcp-authentication.md#key-rollover).
+
+Releases up to v26.12.4 do not have `lifetime`.
 
 ## Wire format and verification behavior
 

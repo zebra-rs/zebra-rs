@@ -152,8 +152,8 @@ JSON: a list of `{ name, members: [ … ] }`.
 
 Authentication key-chains and their keys, as used by IS-IS, OSPF and BGP
 TCP-AO authentication: the description, if any, and for each key its
-algorithm, key length, send and receive IDs, if set, and send and accept
-lifetimes. The key itself is never printed.
+algorithm, key length, send and receive IDs, if set, send and accept
+lifetimes, and state. The key itself is never printed.
 
 ```
 r1> show key-chains
@@ -161,9 +161,28 @@ key-chain: OSPF-KEYS
   key 1:
     algo: hmac-sha-256
     key-bytes: 6
-    send-lifetime: always
-    accept-lifetime: always
+    send-lifetime: 2027-01-01T00:00:00Z to 2027-02-01T00:10:00Z
+    accept-lifetime: 2027-01-01T00:00:00Z to 2027-02-01T00:10:00Z
+    state: active
+  key 2:
+    algo: hmac-sha-256
+    key-bytes: 8
+    send-lifetime: from 2027-02-01T00:00:00Z
+    accept-lifetime: from 2027-02-01T00:00:00Z
+    state: not started
 ```
 
+The times are in UTC, and a key with no
+[lifetime](ch-08-16-ospf-authentication.md#key-lifetimes) has `always`.
+The states are:
+
+| State | |
+|---|---|
+| `active` | It is in its lifetime. Of several, the one with the lowest ID is sent with, and all are accepted. |
+| `not started` | Its lifetime has not begun. |
+| `expired` | Its lifetime is over. |
+| `expired, used for want of another` | Its lifetime is over, but no other key is in its own: this one is used until one is. |
+| `incomplete` | It has no algorithm or no key string, and is not used. |
+
 JSON: a list of `{ name, description, keys: [ { id, algo, key_bytes,
-send_id, recv_id, send_lifetime, accept_lifetime } ] }`.
+send_id, recv_id, send_lifetime, accept_lifetime, state } ] }`.

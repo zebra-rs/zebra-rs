@@ -1261,6 +1261,45 @@ async fn apply_config_command(world: &mut World, command: String, namespace: Str
     );
 }
 
+/// Give a key of a key chain a start or an end that is some seconds away,
+/// the same point in time in both namespaces. One with an end is given a
+/// start in the past too, which an end needs.
+#[when(
+    expr = "key {int} of key-chain {string} is used {word} {int} seconds from now in namespaces {string} and {string}"
+)]
+async fn key_lifetime_from_now(
+    world: &mut World,
+    key: u64,
+    chain: String,
+    which: String,
+    seconds: u64,
+    first: String,
+    second: String,
+) {
+    let date = async |when: String| {
+        let out = tokio::process::Command::new("date")
+            .args(["-u", "+%Y-%m-%dT%H:%M:%SZ", "-d", &when])
+            .output()
+            .await
+            .expect("Failed to run date");
+        assert!(out.status.success(), "date -d {when:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let path = format!("set key-chains key-chain {chain} key {key} lifetime send-accept-lifetime");
+    let at = date(format!("now + {seconds} seconds")).await;
+    let command = match which.as_str() {
+        "from" => format!("{path} start-date-time {at}"),
+        "until" => format!(
+            "{path} start-date-time {}\n{path} end-date-time {at}",
+            date("now - 1 hour".to_string()).await
+        ),
+        other => panic!("a key is used `from` or `until` a time, not {other:?}"),
+    };
+    for namespace in [first, second] {
+        apply_config_command(world, command.clone(), namespace).await;
+    }
+}
+
 /// The daemon must refuse a config line: `vtyctl apply -c` echoes the
 /// line, then prints `error reply: <why>` (and still exits 0), and the
 /// reply must carry `reason`. A refused line is discarded, so it never reaches the

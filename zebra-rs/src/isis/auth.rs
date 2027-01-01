@@ -53,20 +53,6 @@ fn isis_algo_from_policy(a: crate::policy::CryptoAlgorithm) -> Option<IsisAuthTy
     }
 }
 
-/// Is this policy key usable for sending right now? RFC 8177 says a
-/// key with no algorithm or no material is mid-configuration and
-/// inactive; we also require its send-lifetime to bracket `now`.
-fn chain_key_is_send_active(k: &crate::policy::Key, now: chrono::DateTime<chrono::Utc>) -> bool {
-    k.algo.is_some() && !k.key_material.is_empty() && k.send_lifetime.is_active(now)
-}
-
-/// Same as `chain_key_is_send_active` but against accept-lifetime —
-/// gates whether a received PDU stamped with this key-id is allowed
-/// to verify.
-fn chain_key_is_accept_active(k: &crate::policy::Key, now: chrono::DateTime<chrono::Utc>) -> bool {
-    k.algo.is_some() && !k.key_material.is_empty() && k.accept_lifetime.is_active(now)
-}
-
 /// Resolve the send-side `(auth_type, key, key_id)` to use for this
 /// scope. Inline `password` always wins when set — operators of the
 /// historical simple-password setup keep their behavior, and the
@@ -88,14 +74,11 @@ pub fn resolve_send(
     }
     let chain_name = cfg.key_chain.as_deref()?;
     let chain = chains.get(chain_name)?;
-    let (id, key) = chain
-        .keys
-        .iter()
-        .find(|(_, k)| chain_key_is_send_active(k, now))?;
+    let (id, key) = *chain.send_keys(now).first()?;
     let auth_type = isis_algo_from_policy(key.algo?)?;
     // YANG key-id is uint64; the wire stamps a u16. Reject IDs that
     // wouldn't fit so the send path doesn't silently truncate.
-    let key_id_u16: u16 = (*id).try_into().ok()?;
+    let key_id_u16: u16 = id.try_into().ok()?;
     Some(ResolvedAuth {
         auth_type,
         key: key.key_material.clone(),
@@ -147,10 +130,7 @@ pub fn resolve_recv(
                 return None;
             }
             let wire_key_id = u16::from_be_bytes([auth_tlv.value[0], auth_tlv.value[1]]);
-            let key = chain.keys.get(&u64::from(wire_key_id))?;
-            if !chain_key_is_accept_active(key, now) {
-                return None;
-            }
+            let key = chain.accept_key(u64::from(wire_key_id), now)?;
             let algo = isis_algo_from_policy(key.algo?)?;
             // A key bound to md5/cleartext can't verify a generic-crypto
             // PDU — the digest lengths wouldn't even match.
@@ -162,10 +142,10 @@ pub fn resolve_recv(
         ISIS_AUTH_TYPE_HMAC_MD5 => {
             // RFC 5304 MD5 carries no Key ID — pick the lowest
             // accept-active key whose algorithm is md5.
-            let key = chain.keys.values().find(|k| {
-                chain_key_is_accept_active(k, now)
-                    && k.algo.and_then(isis_algo_from_policy) == Some(IsisAuthType::Md5)
-            })?;
+            let (_, key) = chain
+                .accept_keys(now)
+                .into_iter()
+                .find(|(_, k)| k.algo.and_then(isis_algo_from_policy) == Some(IsisAuthType::Md5))?;
             Some((IsisAuthType::Md5, key.key_material.clone()))
         }
         // Cleartext (Auth-Type 1) can't be carried by a chain key, and

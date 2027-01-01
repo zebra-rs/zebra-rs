@@ -878,15 +878,12 @@ impl<V: OspfVersion> OspfLink<V> {
     ) -> Option<(u8, AuthKey)> {
         if let Some(name) = &self.config.key_chain {
             let chain = chains.get(name)?;
-            let (id, key) = chain
-                .keys
-                .iter()
-                .find(|(_, k)| chain_key_is_send_active(k, now))?;
+            let (id, key) = *chain.send_keys(now).first()?;
             let algo = policy_algo_to_ospf(key.algo?)?;
             // YANG key-id is uint64; OSPFv2 carries 8 bits on the
             // wire. Reject anything that wouldn't fit so we don't
             // silently truncate.
-            let id_u8: u8 = (*id).try_into().ok()?;
+            let id_u8: u8 = id.try_into().ok()?;
             return Some((
                 id_u8,
                 AuthKey {
@@ -922,25 +919,6 @@ impl<V: OspfVersion> OspfLink<V> {
             md5_seq: self.next_md5_seq(),
         }
     }
-}
-
-/// Is this policy-side key usable for *sending* right now? RFC 8177
-/// says a key with no algorithm or no material is mid-configuration
-/// and inactive; we also require its send-lifetime to bracket `now`.
-pub(super) fn chain_key_is_send_active(
-    k: &crate::policy::Key,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    k.algo.is_some() && !k.key_material.is_empty() && k.send_lifetime.is_active(now)
-}
-
-/// Is this policy-side key usable for *accepting* a received PDU
-/// right now? Same filter as send, against accept-lifetime.
-pub(super) fn chain_key_is_accept_active(
-    k: &crate::policy::Key,
-    now: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    k.algo.is_some() && !k.key_material.is_empty() && k.accept_lifetime.is_active(now)
 }
 
 /// Project the shared policy algorithm enum onto the OSPFv2-supported

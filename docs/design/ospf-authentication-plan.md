@@ -82,10 +82,10 @@ none of them are required for the locked plan to be "complete."
 - **64-bit `auth_md5_last_seq`.** v3 has a 64-bit seq on the wire;
   `Neighbor::auth_md5_last_seq` is `u32`. Acceptable until the
   counter exceeds 2^32 (decades at realistic packet rates).
-- **`independent-send-accept-lifetime`.** Phase 4 wired only
-  `send-accept-lifetime` (one window shared by both directions).
-  YANG dispatch rejects the independent paths since no callback is
-  registered.
+- **`independent-send-accept-lifetime`.** Only `send-accept-lifetime`
+  (one window shared by both directions) is in the schema,
+  `zebra-bgp-auth.yang`. It was not until after v26.12.4: the
+  handlers of Phase 4 were there, and no configuration reached them.
 - **`accept-tolerance`.** RFC 8177 §4.4 clock-skew window not yet
   honored.
 - **`hexadecimal-string` key form.** Only `keystring` (plain text)
@@ -97,10 +97,13 @@ none of them are required for the locked plan to be "complete."
   The canonical `/key-chains/...` data model lives in
   `policy::keychain`; the policy actor parses each commit once and
   pushes per-name snapshots to OSPF / BGP / IS-IS via
-  `PolicyRx::KeyChain`. Each protocol still owns its selection
-  helpers (lowest active by lifetime, key-id-matched receive, …)
-  and projects the shared `CryptoAlgorithm` enum onto its own
-  supported subset.
+  `PolicyRx::KeyChain`. Which keys are used at a time is the chain's
+  to say, the same for every protocol (`KeyChain::send_keys`,
+  `accept_keys`): those in their lifetime, or the one that ended last
+  when there is none (RFC 5709 §3.2). The policy actor pushes the
+  chain again when that changes, for what takes a key once: a BGP
+  session, an RPKI connection, an IS-IS LSP. Each protocol projects
+  the shared `CryptoAlgorithm` enum onto its own supported subset.
 - **OSPFv3 IPsec (RFC 4552).** Out-of-process key management,
   large surface; skip until a customer asks.
 - **Live interop testing against FRR.** Every PR's test plan
@@ -200,7 +203,7 @@ zebra-rs/src/policy/keychain/
   mod.rs                        KeyChainScope (OspfInterface / BgpNeighbor / IsisIih / …)
 zebra-rs/src/ospf/
   link.rs                       OspfAuthMode, AuthKey, OspfCryptoAlgo, LinkConfig auth fields,
-                                chain_key_is_send_active, policy_algo_to_ospf,
+                                policy_algo_to_ospf,
                                 resolve_active_send_key (consumes policy::KeyChain snapshot)
   packet.rs                     AuthSendCtx, apply_link_auth, verify_link_auth, KeySource,
                                 compute_crypto_trailer, constant_time_eq
