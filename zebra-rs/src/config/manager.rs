@@ -1043,7 +1043,7 @@ impl ConfigManager {
                 && let Err(e) = check(value)
             {
                 if startup {
-                    tracing::warn!("startup config: '{line}': {e}; ignored");
+                    tracing::warn!("startup config: '{line}': {e}");
                 } else {
                     errors.push(format!("'{line}': {e}"));
                 }
@@ -11917,3 +11917,7 @@ fn bgp_snmp_grammar() {
     assert_eq!(code, ExecCode::Success);
     assert_eq!(show_proto(&state.paths), "bgp");
 }
+
+#[cfg(test)]
+#[path = "tests/isis_metric.rs"]
+mod isis_metric_tests;

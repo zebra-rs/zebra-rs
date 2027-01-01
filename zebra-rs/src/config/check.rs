@@ -521,9 +521,23 @@ pub fn value_check(path: &str) -> Option<ValueCheck> {
 /// refused like any other, but the startup config is only warned about,
 /// as for the MPLS label checks (`config::label_check`): a file an earlier
 /// release loaded must not leave the router unconfigured. The protocol's
-/// setter ignores the value instead.
+/// setter ignores or bounds the legacy value instead.
 pub fn startup_tolerant_check(path: &str) -> Option<ValueCheck> {
     match path {
+        // Keep the uint32 schema so startup loads the old value. The
+        // interface getters clamp it to the reserved 24-bit metric.
+        "/router/isis/interface/metric"
+        | "/router/isis/interface/multi-topology/metric"
+        | "/router/isis/vrf/interface/metric" => Some(|value| {
+            let max = crate::isis::graph::MAX_LINK_METRIC;
+            if value.parse::<u32>().is_ok_and(|metric| metric <= max) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "IS-IS link metric must be in 0..{max} (larger startup values are capped at {max})"
+                ))
+            }
+        }),
         "/router/bgp/afi-safi/ethernet-segment/esi" => Some(|v| check_es_esi(v).map(drop)),
         "/router/bgp/afi-safi/vpws/local-service-id"
         | "/router/bgp/afi-safi/vpws/remote-service-id" => {
