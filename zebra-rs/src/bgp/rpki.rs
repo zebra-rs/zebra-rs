@@ -452,7 +452,7 @@ pub fn reverify<P: Copy + Ord>(
 /// neighbor `ident` under path-id `id`: the candidate, and the selected
 /// row when it is that path. Nothing else of the rows changes, so the
 /// selection stands. Returns whether a row was there.
-pub(super) fn set_state<P: Prefix>(
+pub(super) fn set_state<P: Prefix + Copy>(
     table: &mut LocalRibTable<P>,
     prefix: &P,
     ident: usize,
@@ -465,7 +465,12 @@ pub(super) fn set_state<P: Prefix>(
             .iter_mut()
             .filter(|row| row.ident == ident && row.remote_id == id)
         {
-            row.rpki = state;
+            // A subscriber may filter on validation even when the source
+            // does not. Its publication can be a non-selected candidate.
+            if row.rpki != state {
+                table.6.record(*prefix);
+                row.rpki = state;
+            }
             found = true;
         }
     }
