@@ -182,8 +182,7 @@ async fn med_change_reselects_vrf_paths_and_notifies_subscribers() {
         ..Default::default()
     }
     .install();
-    // An import queued ahead of ReselectMed already selects with the
-    // new policy. Ordinary imports do not refresh the VPN export.
+    // An import queued ahead of ReselectMed still uses the old policy.
     src.process_global_msg(BgpVrfMsg::ImportV4 {
         origin: crate::bgp::vrf::msg::ImportOrigin::Received,
         rd: "65000:9".parse().unwrap(),
@@ -196,7 +195,7 @@ async fn med_change_reselects_vrf_paths_and_notifies_subscribers() {
         label: 42,
         transport: vec![],
     });
-    assert_eq!(src.shard.v4.1.get(&p).unwrap().ident, 2);
+    assert_eq!(src.shard.v4.1.get(&p).unwrap().ident, 1);
     assert!(rx.try_recv().is_err());
     bgp.bestpath_recompute_all();
     while let Ok(msg) = red.try_recv() {

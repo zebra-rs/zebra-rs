@@ -818,7 +818,7 @@ async fn med_change_reselects_only_changed_received_vpn_paths() {
     .install();
     lab.bgp.bestpath_recompute_all();
     for rx in [&mut lab.red, &mut lab.blue] {
-        assert!(matches!(rx.try_recv(), Ok(BgpVrfMsg::ReselectMed)));
+        assert!(matches!(rx.try_recv(), Ok(BgpVrfMsg::ReselectMed(_))));
         assert!(rx.try_recv().is_err(), "unchanged VPN selection replayed");
     }
 }

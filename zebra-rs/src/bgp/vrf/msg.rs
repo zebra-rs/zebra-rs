@@ -89,7 +89,7 @@ pub struct ReceivedVpn {
 #[derive(Debug)]
 pub enum BgpVrfMsg {
     /// Re-evaluate unicast selection after a global MED policy edit.
-    ReselectMed,
+    ReselectMed(crate::bgp::route::MedPolicy),
     /// The VPN winner is a sibling whose RTs do not match. Withdraw
     /// any ordinary import and retain only the matching received path.
     PublicationOnly {

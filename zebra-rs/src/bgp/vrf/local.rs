@@ -10,9 +10,7 @@ use super::inst::{BgpVrf, BgpVrfInbox};
 use super::msg::{BgpGlobalMsg, BgpVrfMsg};
 use super::policy::{PolicyRoute, VrfPolicyDir, VrfPolicyTable, VrfPolicyUse};
 use crate::bgp::inst::Bgp;
-use crate::bgp::route::{
-    BgpRib, BgpRibType, LocalRibTable, MedPolicy, ORIGINATED_PEER, same_candidate,
-};
+use crate::bgp::route::{BgpRib, BgpRibType, LocalRibTable, ORIGINATED_PEER, same_candidate};
 use crate::rib::nht::ResolvedNexthop;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -289,13 +287,13 @@ impl LocalState {
                 .chain(alternates.values().map(|(row, _)| row))
                 .cloned()
                 .collect();
-            let (index, _) = LocalRibTable::<P>::best_candidate(&rows);
+            let (index, _) = LocalRibTable::<P>::best_candidate_with(&rows, table.med_policy());
             return Some(rows.swap_remove(index));
         }
         match cands {
             [] => None,
             [only] => eligible(only).then_some(only),
-            _ => LocalRibTable::<P>::best_matching(cands, MedPolicy::current(), eligible)
+            _ => LocalRibTable::<P>::best_matching(cands, table.med_policy(), eligible)
                 .map(|(index, _)| &cands[index]),
         }
         .cloned()

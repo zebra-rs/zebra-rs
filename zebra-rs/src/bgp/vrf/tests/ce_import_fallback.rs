@@ -511,8 +511,7 @@ async fn reinstall_before_med_reselection_still_refreshes_ce_and_vpn() {
         );
         vrf.shard.v6.update(prefix, rib);
     }
-    // The old policy compared across ASes. Reinstall has already
-    // recorded the winner under the default policy in the FIB.
+    // A reinstall before the edit must still use the old policy.
     let previous = MedPolicy {
         always_compare: true,
         ..Default::default()
@@ -520,12 +519,91 @@ async fn reinstall_before_med_reselection_still_refreshes_ce_and_vpn() {
     let exporter = vrf.exporter();
     for max_paths in [1, 2] {
         vrf.shard.v6.2.max_paths = max_paths;
+        vrf.shard.v6.set_vrf_med(previous);
         vrf.reinstall(&[IpNet::V6(prefix)]);
+        assert_eq!(vrf.shard.v6.1.get(&prefix).unwrap().ident, 2);
+        vrf.shard.v6.set_vrf_med(MedPolicy::default());
         let change = med_change(&mut vrf.shard.v6, prefix, previous, &exporter).unwrap();
         assert_eq!(change.selected[0].ident, 1);
         assert!(change.ce);
         assert!(matches!(change.export, Some(ExportTo::Both)));
-        assert!(!change.fib);
+        assert!(change.fib);
         assert!(med_change(&mut vrf.shard.v6, prefix, MedPolicy::current(), &exporter).is_none());
     }
+}
+
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn med_change_reselects_own_path_across_two_queued_edits() {
+    use crate::bgp::route::BgpRibType;
+    struct Restore(MedPolicy);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.install();
+        }
+    }
+    let _restore = Restore(MedPolicy::current());
+    MedPolicy::default().install();
+    let (mut vrf, mut rx) = super::tests::export_test_vrf("red", 10);
+    let prefix = P4.parse().unwrap();
+    let first = MedPolicy {
+        always_compare: true,
+        missing_as_worst: false,
+    };
+    let last = MedPolicy {
+        missing_as_worst: true,
+        ..first
+    };
+    let mut imported = BgpRib::new(
+        ORIGINATED_PEER,
+        ROUTER_ID,
+        BgpRibType::Originated,
+        IMPORT_ID_BASE,
+        100,
+        &attr("65003"),
+        None,
+        None,
+        false,
+    );
+    imported.vrf_imported = true;
+    vrf.shard.v4.update(prefix, imported);
+    let mut announce = |id, path: &str, med: Option<u32>| {
+        let mut attrs = attr(path);
+        attrs.med = med.map(bgp_packet::Med::new);
+        let rib = BgpRib::new(
+            id,
+            format!("192.0.2.{id}").parse().unwrap(),
+            BgpRibType::EBGP,
+            0,
+            0,
+            &attrs,
+            None,
+            None,
+            false,
+        );
+        let (_, selected, _) = vrf.shard.v4.update(prefix, rib);
+        assert!(selected[0].vrf_imported);
+        vrf_export_best_v4(
+            &vrf.exporter(),
+            prefix,
+            &selected,
+            vrf.shard.v4.candidates(prefix),
+        );
+    };
+    announce(1, "65001", Some(100));
+    announce(2, "65002", None);
+    while rx.try_recv().is_ok() {}
+    first.install();
+    // A CE update runs before the VRF has handled either edit.
+    announce(2, "65002", None);
+    last.install();
+    vrf.process_global_msg(BgpVrfMsg::ReselectMed(first));
+    vrf.process_global_msg(BgpVrfMsg::ReselectMed(last));
+    let mut exports = vec![];
+    while let Ok(msg) = rx.try_recv() {
+        if let BgpGlobalMsg::Export { attr, .. } = msg {
+            exports.push(attr.med.map(|m| m.med));
+        }
+    }
+    assert_eq!(exports, [Some(100), None, Some(100)]);
 }

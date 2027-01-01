@@ -66,7 +66,6 @@ pub(in crate::bgp) fn untranspose_import_sid(
 /// Per-VRF BGP runtime. One task per `router bgp vrf X` block.
 pub struct BgpVrf {
     pub(super) local: super::local::LocalState,
-    last_med: MedPolicy,
     /// VRF name (matches the YANG list key under
     /// `/router/bgp/vrf/<name>`). Used in log lines, `show bgp vrf
     /// <name> ...` dispatch, and as the `BgpGlobalMsg::Export` /
@@ -496,6 +495,7 @@ impl BgpVrfReceiver {
 /// a `BgpTop` with `Some(VrfExporter { ... })` and the same
 /// code path emits exports as a side-effect.
 pub struct VrfExporter {
+    med: MedPolicy,
     pub name: String,
     pub tx: UnboundedSender<BgpGlobalMsg>,
     /// Per-VRF MPLS label, allocated from `Bgp::service_labels`.
@@ -665,7 +665,7 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
             let attr = Cow::Owned(attr_without_route_targets(&winner.attr));
             return Some(Exported::new(winner, leave(attr, from)));
         }
-        let best = best_own::<P>(candidates, MedPolicy::current())?;
+        let best = best_own::<P>(candidates, exporter.med)?;
         let own = &candidates[best];
         let attr = Cow::Owned((*own.attr).clone());
         Some(Exported::new(own, leave(attr, None)))
@@ -1062,49 +1062,38 @@ fn med_change<P: prefix_trie::Prefix + Copy>(
     previous: MedPolicy,
     exporter: &VrfExporter,
 ) -> Option<MedChange> {
-    let current = MedPolicy::current();
+    let current = table.med_policy();
     // The publication excludes siblings and may move independently.
     table.6.record(prefix);
     let winner = table.1.get(&prefix)?;
     let key = |r: &BgpRib| (r.ident, r.remote_id);
     let old = key(winner);
     let paths = table.candidates(prefix);
-    // An import or FIB reinstall queued ahead of ReselectMed may have
-    // selected under the new process-wide policy without refreshing
-    // VPN or CE advertisements. Compare the same paths under the old
-    // policy too, even if the recorded winner is already up to date.
-    let already_moved = previous != current && {
-        let (index, _) = LocalRibTable::<P>::best_candidate_with(paths, previous);
-        key(&paths[index]) != old
-    };
-    let export = if already_moved {
-        Some(ExportTo::Both)
-    } else if winner.vrf_imported && best_own::<P>(paths, previous) != best_own::<P>(paths, current)
-    {
-        match relay_sides(exporter, winner) {
-            (false, false) => Some(ExportTo::Both),
-            (false, true) => Some(ExportTo::Vpn),
-            (true, false) => Some(ExportTo::Evpn),
-            (true, true) => None,
-        }
-    } else {
-        None
-    };
+    let export =
+        if winner.vrf_imported && best_own::<P>(paths, previous) != best_own::<P>(paths, current) {
+            match relay_sides(exporter, winner) {
+                (false, false) => Some(ExportTo::Both),
+                (false, true) => Some(ExportTo::Vpn),
+                (true, false) => Some(ExportTo::Evpn),
+                (true, true) => None,
+            }
+        } else {
+            None
+        };
     if !table.winner_would_change(prefix, current) {
         return export.map(|to| MedChange {
             selected: vec![winner.clone()],
             export: Some(to),
             fib: false,
-            ce: already_moved,
+            ce: false,
         });
     }
     // With multipath enabled winner_would_change is conservative.
     let legs: std::collections::BTreeSet<_> =
         paths.iter().filter(|r| r.multipath).map(key).collect();
     let selected = table.select_best_path(prefix);
-    let winner_changed = selected.first().map(key) != Some(old);
-    let ce = winner_changed || already_moved;
-    let fib = winner_changed
+    let ce = selected.first().map(key) != Some(old);
+    let fib = ce
         || selected
             .iter()
             .skip(1)
@@ -1153,12 +1142,16 @@ impl BgpVrf {
             )),
             ..Default::default()
         };
+        let mut shard = BgpShard::default();
+        let med = MedPolicy::current();
+        shard.v4.set_vrf_med(med);
+        shard.v6.set_vrf_med(med);
         let vrf = Self {
             name,
             ctx,
             peers: PeerMap::new(),
             local_rib,
-            shard: BgpShard::default(),
+            shard,
             // Default all-off; `spawn_bgp_vrf` seeds it from the
             // instance config and `BgpVrfMsg::Tracing` refreshes it.
             tracing: Default::default(),
@@ -1192,7 +1185,6 @@ impl BgpVrf {
             interface_addrs: InterfaceAddrs::new(),
             source_interfaces: Default::default(),
             local: Default::default(),
-            last_med: MedPolicy::current(),
             import_slots: std::collections::BTreeMap::new(),
             import_transport_v4: std::collections::BTreeMap::new(),
             import_transport_v6: std::collections::BTreeMap::new(),
@@ -3900,7 +3892,13 @@ impl BgpVrf {
     /// A new MED rule can move the VRF winner, its multipath set, or
     /// just the best publishable path behind a sibling. Reconcile every
     /// prefix with a choice of reachable paths, including untracked CEs.
-    fn reselect_med(&mut self) {
+    fn reselect_med(&mut self, med: MedPolicy) {
+        // Apply each edit in order, even when the global task has already
+        // installed a later one. Selection, exports and local publication
+        // must all see the same policy until the next message.
+        let previous = self.shard.v4.med_policy();
+        self.shard.v4.set_vrf_med(med);
+        self.shard.v6.set_vrf_med(med);
         // A policy may have denied the sibling. Its received alternative
         // can still compete for publication outside the ordinary table.
         for &prefix in self.local.alternates.keys() {
@@ -3930,7 +3928,6 @@ impl BgpVrf {
                     .filter_map(|(p, paths)| competing(paths).then_some(ipnet::IpNet::V6(p))),
             )
             .collect();
-        let previous = std::mem::replace(&mut self.last_med, MedPolicy::current());
         let exporter = self.exporter();
         for prefix in prefixes {
             match prefix {
@@ -4160,6 +4157,7 @@ impl BgpVrf {
     /// Build a fresh [`VrfExporter`] pointing at the global task.
     fn exporter(&self) -> VrfExporter {
         VrfExporter {
+            med: self.shard.v4.med_policy(),
             name: self.name.clone(),
             tx: self.global_tx.clone(),
             label: self.label,
@@ -4754,7 +4752,7 @@ impl BgpVrf {
     /// `Shutdown`.
     pub(in crate::bgp) fn process_global_msg(&mut self, msg: BgpVrfMsg) {
         match msg {
-            BgpVrfMsg::ReselectMed => self.reselect_med(),
+            BgpVrfMsg::ReselectMed(med) => self.reselect_med(med),
             BgpVrfMsg::PublicationOnly {
                 rd,
                 prefix,
@@ -7379,6 +7377,7 @@ pub(in crate::bgp) mod tests {
         // prefix + attr + label.
         let (tx, mut rx) = unbounded_channel::<BgpGlobalMsg>();
         let exporter = VrfExporter {
+            med: MedPolicy::default(),
             name: "vrf-hook".to_string(),
             tx,
             label: 42,
@@ -7414,6 +7413,7 @@ pub(in crate::bgp) mod tests {
     async fn vrf_emit_withdraw_sends_withdraw_export_msg() {
         let (tx, mut rx) = unbounded_channel::<BgpGlobalMsg>();
         let exporter = VrfExporter {
+            med: MedPolicy::default(),
             name: "vrf-hook2".to_string(),
             tx,
             label: 17,

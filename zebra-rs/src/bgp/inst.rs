@@ -7878,10 +7878,12 @@ impl Bgp {
         use super::nht::NhtDep;
         // VRF unicast tables belong to their tasks, outside the global
         // next-hop cache. Their selections use the same process-wide MED knobs.
-        for handle in self.vrf_registry.values() {
-            let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ReselectMed);
-        }
         let med = super::route::MedPolicy::current();
+        for handle in self.vrf_registry.values() {
+            let _ = handle
+                .inbox
+                .send(super::vrf::msg::BgpVrfMsg::ReselectMed(med));
+        }
         let previous = std::mem::replace(&mut self.bestpath_med, med);
         let mut keys_of: std::collections::BTreeMap<
             NhtDep,

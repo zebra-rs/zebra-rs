@@ -2432,6 +2432,9 @@ pub struct LocalRibTable<P>(
     pub BestJournal<P>,                    // Prefixes whose selected path changed.
     pub PathJournal<P>,                    // Candidate paths that came, went or changed.
     pub BestJournal<P>, // Local VRF subscribers also follow transport-only changes.
+    // VRF unicast tables apply MED edits in inbox order. Other tables
+    // take the process-wide snapshot at selection time.
+    Option<MedPolicy>,
 );
 
 impl<P> Default for LocalRibTable<P> {
@@ -2444,6 +2447,7 @@ impl<P> Default for LocalRibTable<P> {
             BestJournal::default(),
             PathJournal::default(),
             BestJournal::default(),
+            None,
         )
     }
 }
@@ -2643,8 +2647,8 @@ pub(crate) fn same_mup_candidate(old: &BgpRib, new: &BgpRib) -> bool {
 /// dozen call sites with no config in hand, in every family's table, in
 /// the RIB-shard worker threads and in the per-VRF instances, and the
 /// knobs are global `router bgp` settings. The config handler installs
-/// the values; selection reads a snapshot once per run
-/// ([`MedPolicy::current`]).
+/// the values and sends each snapshot to the VRF tasks. Their unicast
+/// tables apply it when they process the corresponding message.
 static ALWAYS_COMPARE_MED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static MED_MISSING_AS_WORST: std::sync::atomic::AtomicBool =
@@ -2880,6 +2884,14 @@ impl<P: Prefix> std::fmt::Debug for LocalRibTable<P> {
 }
 
 impl<P: Prefix + Copy> LocalRibTable<P> {
+    pub(super) fn med_policy(&self) -> MedPolicy {
+        self.7.unwrap_or_else(MedPolicy::current)
+    }
+
+    pub(super) fn set_vrf_med(&mut self, policy: MedPolicy) {
+        self.7 = Some(policy);
+    }
+
     pub fn update(&mut self, prefix: P, rib: BgpRib) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
         let (replaced, id) = self.upsert_candidate(prefix, rib);
         (replaced, self.select_best_path(prefix), id)
@@ -3024,7 +3036,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
 
         // One snapshot of the MED knobs for the whole run, so the winner
         // and the multipath set are judged by the same rule.
-        let med = MedPolicy::current();
+        let med = self.med_policy();
         let best = {
             let cands = self.0.get_mut(&prefix).expect("prefix checked above");
 
@@ -40973,6 +40985,7 @@ mod multipath_tests {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
         )
     }
 
