@@ -438,7 +438,7 @@ mod tests {
         local_rib.remove_mup(red, &ue, 0, 2);
         local_rib.select_best_path_mup(&red, &ue);
         assert_eq!(noted(&mut local_rib, V4), (vec![2], 1));
-        assert!(!local_rib.mup[&red].selected.contains_key(&ue));
+        assert!(!local_rib.mup.contains_key(&red));
 
         // Withdrawn once more: the route had no selected path and has
         // none, and there is nothing to tell.

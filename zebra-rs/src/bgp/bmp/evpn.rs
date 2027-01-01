@@ -357,7 +357,7 @@ mod tests {
         local_rib.remove_evpn(red, &host, 0, 2);
         local_rib.select_best_path_evpn(&red, &host);
         assert_eq!(noted(&mut local_rib), (vec![2], 1));
-        assert!(!local_rib.evpn[&red].selected.contains_key(&host));
+        assert!(!local_rib.evpn.contains_key(&red));
 
         // Withdrawn once more: the route had no selected path and has
         // none, and there is nothing to tell.

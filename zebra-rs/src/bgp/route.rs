@@ -3729,7 +3729,9 @@ impl LocalRibEvpnTable {
     }
 
     pub fn remove(&mut self, prefix: &EvpnPrefix, id: u32, ident: usize) -> Vec<BgpRib> {
-        let cands = self.cands.entry(prefix.clone()).or_default();
+        let Some(cands) = self.cands.get_mut(prefix) else {
+            return Vec::new();
+        };
         cands
             .extract_if(.., |r| r.ident == ident && r.remote_id == id)
             .collect()
@@ -3829,7 +3831,9 @@ impl LocalRibMupTable {
     }
 
     pub fn remove(&mut self, prefix: &MupPrefix, id: u32, ident: usize) -> Vec<BgpRib> {
-        let cands = self.cands.entry(prefix.clone()).or_default();
+        let Some(cands) = self.cands.get_mut(prefix) else {
+            return Vec::new();
+        };
         cands
             .extract_if(.., |r| r.ident == ident && r.remote_id == id)
             .collect()
@@ -4664,7 +4668,10 @@ impl LocalRib {
         id: u32,
         ident: usize,
     ) -> Vec<BgpRib> {
-        let removed = self.evpn.entry(rd).or_default().remove(prefix, id, ident);
+        let Some(table) = self.evpn.get_mut(&rd) else {
+            return Vec::new();
+        };
+        let removed = table.remove(prefix, id, ident);
         if !removed.is_empty() {
             let key = super::bmp::evpn::EvpnKey::new(rd, prefix.clone());
             self.bmp_evpn.candidates.record(key, ident, id);
@@ -4679,7 +4686,13 @@ impl LocalRib {
     ) -> Vec<BgpRib> {
         let before = self.evpn_segment_winner(rd, prefix);
         let was = self.bmp_evpn_selected(rd, prefix);
-        let selected = self.evpn.entry(*rd).or_default().select_best_path(prefix);
+        let Some(table) = self.evpn.get_mut(rd) else {
+            return Vec::new();
+        };
+        let selected = table.select_best_path(prefix);
+        if table.cands.is_empty() && table.selected.is_empty() {
+            self.evpn.remove(rd);
+        }
         self.bmp_evpn_selected_now(rd, prefix, was);
         self.etree_role_mark(rd, prefix, before);
         selected
@@ -4771,7 +4784,10 @@ impl LocalRib {
         id: u32,
         ident: usize,
     ) -> Vec<BgpRib> {
-        let removed = self.mup.entry(rd).or_default().remove(prefix, id, ident);
+        let Some(table) = self.mup.get_mut(&rd) else {
+            return Vec::new();
+        };
+        let removed = table.remove(prefix, id, ident);
         if !removed.is_empty() {
             let key = super::bmp::mup::MupKey::new(rd, prefix.clone());
             self.bmp_mup
@@ -4788,7 +4804,13 @@ impl LocalRib {
         prefix: &MupPrefix,
     ) -> Vec<BgpRib> {
         let was = self.bmp_mup_selected(rd, prefix);
-        let selected = self.mup.entry(*rd).or_default().select_best_path(prefix);
+        let Some(table) = self.mup.get_mut(rd) else {
+            return Vec::new();
+        };
+        let selected = table.select_best_path(prefix);
+        if table.cands.is_empty() && table.selected.is_empty() {
+            self.mup.remove(rd);
+        }
         self.bmp_mup_selected_now(rd, prefix, was);
         selected
     }
@@ -29959,15 +29981,7 @@ mod vpnv6_transit_label_tests {
             &mut peers,
             false,
         );
-        assert!(
-            top.shard
-                .v6vpn
-                .get(&rd())
-                .unwrap()
-                .0
-                .get(&prefix())
-                .is_none()
-        );
+        assert!(!top.shard.v6vpn.contains_key(&rd()));
         let other: Ipv6Net = "2001:db8:99::/64".parse().unwrap();
         let recycled = top.shard.labels.label_vpn_v6(rd(), other);
         assert_eq!(

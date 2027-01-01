@@ -1059,11 +1059,8 @@ mod instance {
         assert_eq!(noted(&bgp), [false; 6]);
     }
 
-    /// Next-hop tracking comes to a VPN table the way a route does: a
-    /// table it is the first to ask for notes what the family is watched
-    /// for, as the routes that come to it later are to be told.
     #[tokio::test]
-    async fn a_vpn_table_that_next_hop_tracking_makes_notes_too() {
+    async fn next_hop_tracking_does_not_create_missing_vpn_tables() {
         use crate::bgp::nht::NhtDep;
 
         let mut bgp = fresh_bgp();
@@ -1085,9 +1082,9 @@ mod instance {
             crate::bgp::nht::NexthopState::UNTRACKED,
             NhtDep::V6vpn(rd(RED), prefix6),
         );
-        let (table, table6) = (&bgp.shard.v4vpn[&rd(RED)], &bgp.shard.v6vpn[&rd(RED)]);
-        assert!(table.4.is_enabled() && table.5.is_recording());
-        assert!(table6.4.is_enabled() && table6.5.is_recording());
+        assert!(bgp.shard.v4vpn.is_empty() && bgp.shard.v6vpn.is_empty());
+        assert!(crate::bgp::bmp::tables::no_selected_changed(&bgp.shard));
+        assert!(crate::bgp::bmp::tables::no_candidate_changed(&bgp.shard));
     }
 
     /// The whole way: a VPN-IPv4 route off a real connection is reported
@@ -1185,7 +1182,8 @@ mod instance {
             "the sweep was noted"
         );
         bgp.event_upkeep();
-        assert!(bgp.shard.v4vpn[&rd(RED)].5.is_recording());
+        assert!(!bgp.shard.v4vpn.contains_key(&rd(RED)));
+        assert!(bgp.shard.bmp_vpn4.watching().1);
 
         // Something the Loc-RIB has to say, to see the end of what the
         // session's end said.

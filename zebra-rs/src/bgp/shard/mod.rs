@@ -582,7 +582,11 @@ impl BgpShard {
         ident: usize,
     ) -> Vec<BgpRib> {
         match rd {
-            Some(rd) => self.vpn4(rd).remove(prefix, id, ident),
+            Some(rd) => self
+                .bmp_vpn4
+                .existing(&mut self.v4vpn, &rd)
+                .map(|table| table.remove(prefix, id, ident))
+                .unwrap_or_default(),
             None => self.v4.remove(prefix, id, ident),
         }
     }
@@ -598,7 +602,7 @@ impl BgpShard {
         rd: &RouteDistinguisher,
         prefix: Ipv4Net,
     ) -> Vec<BgpRib> {
-        self.vpn4(*rd).select_best_path(prefix)
+        self.bmp_vpn4.select(&mut self.v4vpn, rd, prefix)
     }
 
     // IPv6 unicast accessors. VPNv6 (`v6vpn`) lands with layer 2c, so
@@ -659,7 +663,10 @@ impl BgpShard {
         id: u32,
         ident: usize,
     ) -> Vec<BgpRib> {
-        self.vpn6(rd).remove(prefix, id, ident)
+        self.bmp_vpn6
+            .existing(&mut self.v6vpn, &rd)
+            .map(|table| table.remove(prefix, id, ident))
+            .unwrap_or_default()
     }
 
     pub fn select_best_path_vpn_v6(
@@ -667,7 +674,7 @@ impl BgpShard {
         rd: &RouteDistinguisher,
         prefix: Ipv6Net,
     ) -> Vec<BgpRib> {
-        self.vpn6(*rd).select_best_path(prefix)
+        self.bmp_vpn6.select(&mut self.v6vpn, rd, prefix)
     }
 
     /// Distinct BGP next-hops still in use by surviving candidates for a

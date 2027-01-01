@@ -464,6 +464,22 @@ pub struct ShardAdjIn {
     pub v6vpn: BTreeMap<RouteDistinguisher, AdjRibTable<In, Ipv6Net>>,
 }
 
+/// Withdraw without creating a table for an unknown RD. Drop the table
+/// only when the last path of its last prefix is gone.
+fn withdraw_in<P: Ord + Clone>(
+    tables: &mut BTreeMap<RouteDistinguisher, AdjRibTable<In, P>>,
+    rd: RouteDistinguisher,
+    prefix: impl Borrow<P>,
+    id: u32,
+) -> Option<BgpRib> {
+    let table = tables.get_mut(&rd)?;
+    let removed = table.remove(prefix, id);
+    if table.0.is_empty() {
+        tables.remove(&rd);
+    }
+    removed
+}
+
 impl ShardAdjIn {
     // Add a route to Adj-RIB-In
     pub fn add(
@@ -478,7 +494,6 @@ impl ShardAdjIn {
         }
     }
 
-    // Add a route to Adj-RIB-In
     pub fn remove(
         &mut self,
         rd: Option<RouteDistinguisher>,
@@ -486,7 +501,7 @@ impl ShardAdjIn {
         id: u32,
     ) -> Option<BgpRib> {
         match rd {
-            Some(rd) => self.v4vpn.entry(rd).or_default().remove(prefix, id),
+            Some(rd) => withdraw_in(&mut self.v4vpn, rd, prefix, id),
             None => self.v4.remove(prefix, id),
         }
     }
@@ -534,7 +549,7 @@ impl ShardAdjIn {
         prefix: Ipv6Net,
         id: u32,
     ) -> Option<BgpRib> {
-        self.v6vpn.entry(rd).or_default().remove(prefix, id)
+        withdraw_in(&mut self.v6vpn, rd, prefix, id)
     }
 
     /// Received-prefix count for a sharded AFI/SAFI; 0 for families
@@ -593,7 +608,7 @@ impl MainAdjIn {
         prefix: &EvpnPrefix,
         id: u32,
     ) -> Option<BgpRib> {
-        self.evpn.entry(rd).or_default().remove(prefix, id)
+        withdraw_in(&mut self.evpn, rd, prefix, id)
     }
 
     // MUP add/remove ---------------------------------------------------------
@@ -613,7 +628,7 @@ impl MainAdjIn {
         prefix: &MupPrefix,
         id: u32,
     ) -> Option<BgpRib> {
-        self.mup.entry(rd).or_default().remove(prefix, id)
+        withdraw_in(&mut self.mup, rd, prefix, id)
     }
 
     // Flow Specification add/remove ------------------------------------------
@@ -964,3 +979,7 @@ mod tests {
         assert!(tables.take_noted().is_empty());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/rd_withdraw.rs"]
+mod rd_withdraw;

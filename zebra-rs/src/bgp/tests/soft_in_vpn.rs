@@ -215,8 +215,16 @@ async fn a_changed_policy_reaches_the_vpn_routes_and_the_vrf() {
         assert!(red.contains(&("withdraw", prefix.to_string())), "{red:?}");
         assert_eq!(blue, []);
         let held = |bgp: &Bgp| match family.afi {
-            Afi::Ip => !bgp.shard.v4vpn[&rd()].0.is_empty(),
-            _ => !bgp.shard.v6vpn[&rd()].0.is_empty(),
+            Afi::Ip => bgp
+                .shard
+                .v4vpn
+                .get(&rd())
+                .is_some_and(|table| !table.0.is_empty()),
+            _ => bgp
+                .shard
+                .v6vpn
+                .get(&rd())
+                .is_some_and(|table| !table.0.is_empty()),
         };
         assert!(!held(&lab.bgp));
 
@@ -252,8 +260,8 @@ async fn the_unicast_policy_does_not_decide_on_vpn_routes() {
             .await;
     }
     assert_eq!(lab.told(), [vec![], vec![]]);
-    assert!(lab.bgp.shard.v4vpn[&rd()].0.is_empty());
-    assert!(lab.bgp.shard.v6vpn[&rd()].0.is_empty());
+    assert!(!lab.bgp.shard.v4vpn.contains_key(&rd()));
+    assert!(!lab.bgp.shard.v6vpn.contains_key(&rd()));
 }
 
 /// A policy moves the routes from one VRF to the other by their
