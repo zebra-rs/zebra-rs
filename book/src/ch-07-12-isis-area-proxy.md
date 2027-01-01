@@ -275,6 +275,25 @@ The SR behaviour has its own BDD feature,
   distinct Proxy System IDs in the area, and mismatched SRGB starting
   values, each produce a warning in the log while the feature holds
   back the affected advertisement.
+- **Split areas and one-way drains.** The leader groups routers that
+  can reach each other in both directions. It selects the group with
+  the most non-overloaded edge routers with at least one outside link
+  below metric 16777215. Ties are broken by the number of non-overloaded
+  edges, including drained edges, then group size, then the total
+  number of routers reachable from the group, then the lowest healthy
+  edge System ID. The proxy advertises prefixes reachable from that
+  group. If the core can reach an edge but the edge cannot reach the
+  core, the proxy keeps its prefixes and omits its outside adjacency.
+  If only the edge can reach the core, the proxy omits both when the
+  core group wins. Outside neighbours with no alternative path can lose
+  access to the area. Reachable overloaded edges retain their reverse
+  adjacencies at metric 16777215. If all edges are overloaded, only
+  their own prefixes are advertised.
+- **Level 2 transit.** Level 1 determines the prefixes the proxy advertises.
+  If the selected edges cannot reach each other over inside Level 2 paths,
+  the leader applies the same ranking to those edges at Level 2. Only the
+  winning group supplies transit exits. An outside neighbour whose adjacency
+  is omitted needs another path to the proxy.
 - **Metric precedence bounds.** The §3.2 intra-before-inter rule is
   implemented by packing both metric domains into the SPF cost;
   ordering is exact while each domain's *path total* stays below

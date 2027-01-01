@@ -37,11 +37,10 @@ use serde::Serialize;
 
 use crate::config::Args;
 use crate::isis::{Isis, Level, Message};
-use crate::spf;
 
-use super::graph::LspMap;
 use super::lsdb::{Lsdb, insert_self_originate};
 use super::lsp::{lsp_emit, proxy_generate};
+use isis_packet::IsisNeighborId;
 
 #[derive(Default)]
 pub struct AreaProxy {
@@ -80,6 +79,8 @@ pub struct AreaProxy {
     /// Proxy System IDs are a misconfiguration) instead of on every
     /// recompute.
     seen_proxy_ids: BTreeSet<IsisSysId>,
+    /// Highest reflected sequence awaiting the first L1 tree.
+    pending_reclaim: Option<(IsisSysId, u32)>,
 }
 
 /// RFC 9667 §4.1 winner selection over (priority, system-id) pairs:
@@ -241,21 +242,222 @@ pub(super) fn inside_routers(lsdb: &Lsdb) -> BTreeSet<IsisSysId> {
         .collect()
 }
 
-/// System IDs reached by the last L1 SPF run, or None when no run has
-/// completed yet (treat as "no filter" — better transiently permissive
-/// at startup than an area with no eligible leader). Callers should
-/// union in their own sys-id: the SPF result may omit its source
-/// vertex.
-pub(super) fn l1_reachable(
-    spf_result: &Option<BTreeMap<usize, spf::Path>>,
-    lsp_map: &LspMap,
-) -> Option<BTreeSet<IsisSysId>> {
-    spf_result.as_ref().map(|result| {
-        result
-            .keys()
-            .filter_map(|id| lsp_map.resolve(*id).copied())
-            .collect()
-    })
+/// RFC 9667 §§6.1–6.3: election follows the connected flooding
+/// graph, independent of SPF metrics, overload and metric style.
+/// Pseudonodes connect LAN members but never stand in for their DIS.
+pub(super) fn l1_reachable(db: &Lsdb, local: IsisSysId) -> BTreeSet<IsisSysId> {
+    let mut reports: BTreeMap<IsisNeighborId, BTreeSet<IsisNeighborId>> = BTreeMap::new();
+    for (id, lsa) in db.live() {
+        let from = id.neighbor_id();
+        if id.is_fragment() && db.live_get(&IsisLspId::from_neighbor_id(from, 0)).is_none() {
+            continue;
+        }
+        let neighbors = reports.entry(from).or_default();
+        for tlv in &lsa.lsp.tlvs {
+            match tlv {
+                IsisTlv::IsReach(t) => neighbors.extend(t.entries.iter().map(|e| e.neighbor_id)),
+                IsisTlv::ExtIsReach(t) => neighbors.extend(t.entries.iter().map(|e| e.neighbor_id)),
+                _ => {}
+            }
+        }
+    }
+    let root = IsisNeighborId::from_sys_id(&local, 0);
+    let mut seen = BTreeSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(from) = pending.pop() {
+        for &to in reports.get(&from).into_iter().flatten() {
+            if reports.get(&to).is_some_and(|rev| rev.contains(&from)) && seen.insert(to) {
+                pending.push(to);
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|n| n.pseudo_id() == 0)
+        .map(|n| n.sys_id())
+        .collect()
+}
+
+pub(super) fn edge_overloaded(top: &super::inst::IsisTop, sys: IsisSysId) -> bool {
+    let zero = IsisLspId::new(sys, 0, 0);
+    (sys == top.config.net.sys_id() && top.overloaded)
+        || [&top.lsdb.l1, &top.lsdb.l2].iter().any(|db| {
+            db.live_get(&zero)
+                .is_some_and(|lsa| lsa.lsp.types.ol_bits())
+        })
+}
+
+pub(super) struct Contributors {
+    pub routers: BTreeSet<IsisSysId>,
+    pub exits: BTreeSet<IsisSysId>,
+}
+
+/// Election follows flooding. Outside traffic enters through an edge
+/// which the leader's own forwarding tree may be unable to reach.
+pub(super) fn contributors(
+    top: &mut super::inst::IsisTop,
+    proxy: IsisSysId,
+    inside: &BTreeSet<IsisSysId>,
+) -> Option<Contributors> {
+    use super::graph::ReachTopology;
+
+    // Keep the startup gate, but never pair current edge advertisements
+    // with a graph cached before the last L1 change.
+    top.spf_result.l1.as_ref()?;
+    let local = top.config.net.sys_id();
+    let connected = l1_reachable(&top.lsdb.l1, local);
+    // Collect all fragments in one pass. A drained edge may still
+    // accept inbound traffic, but has no usable exit for ranking.
+    let mut edges = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    for (id, lsa) in top.lsdb.l2.live() {
+        let sys = id.sys_id();
+        let zero = IsisLspId::new(sys, 0, 0);
+        if id.is_pseudo()
+            || !connected.contains(&sys)
+            || !inside.contains(&sys)
+            || top.lsdb.l2.live_get(&zero).is_none()
+        {
+            continue;
+        }
+        for entry in ReachTopology::Base.entries(&lsa.lsp) {
+            let neighbor = entry.neighbor_id.sys_id();
+            if neighbor == proxy || inside.contains(&neighbor) {
+                continue;
+            }
+            edges.insert(sys);
+            if entry.metric < super::graph::MAX_LINK_METRIC {
+                active.insert(sys);
+            }
+        }
+    }
+    let healthy: BTreeSet<_> = edges
+        .iter()
+        .copied()
+        .filter(|&sys| !edge_overloaded(top, sys))
+        .collect();
+    if !edges.is_empty() && healthy.is_empty() {
+        // All edges are leaves. Preserve their reverse adjacencies.
+        return Some(Contributors {
+            routers: edges.clone(),
+            exits: edges,
+        });
+    }
+
+    let Contributors { routers, mut exits } =
+        select_group(top, Level::L1, &connected, &healthy, &active)?;
+    // Prefixes follow L1. Transit between outside neighbours must also
+    // work across the inside L2 topology, which can have different
+    // overload bits and link metrics. Keep only mutually reachable exits.
+    if exits.len() > 1 {
+        exits = select_group(top, Level::L2, inside, &exits, &active)?.exits;
+    }
+    // A one-way edge can contribute prefixes but must not attract
+    // traffic for destinations it cannot reach. Overloaded edges retain
+    // the reverse adjacency with a reserved exit metric.
+    exits.extend(
+        edges
+            .difference(&healthy)
+            .filter(|sys| routers.contains(*sys))
+            .copied(),
+    );
+    Some(Contributors { routers, exits })
+}
+
+fn select_group(
+    top: &mut super::inst::IsisTop,
+    level: Level,
+    allowed: &BTreeSet<IsisSysId>,
+    healthy: &BTreeSet<IsisSysId>,
+    active: &BTreeSet<IsisSysId>,
+) -> Option<Contributors> {
+    let local = top.config.net.sys_id();
+    let (graph, _, _) = super::graph::graph(top, level);
+    let map = top.lsp_map.get(&level);
+    let router = |id: usize| {
+        let n = map.resolve_neighbor(id)?;
+        (n.pseudo_id() == 0 && allowed.contains(&n.sys_id())).then(|| n.sys_id())
+    };
+    let vertices: BTreeMap<_, _> = graph
+        .keys()
+        .filter_map(|&id| Some((router(id)?, id)))
+        .collect();
+    // Normal SPF exempts its own root. When walking from an ingress,
+    // the leader is an ordinary transit router and must honor overload at this level.
+    let stop_local = top.overloaded
+        || top
+            .lsdb
+            .get(&level)
+            .live_get(&IsisLspId::new(local, 0, 0))
+            .is_some_and(|lsa| lsa.lsp.types.ol_bits());
+    let walk = |root: usize, reverse: bool| -> BTreeSet<IsisSysId> {
+        let mut seen = BTreeSet::from([root]);
+        let mut pending = vec![root];
+        while let Some(id) = pending.pop() {
+            let Some(vertex) = graph.get(&id) else {
+                continue;
+            };
+            let links = if reverse {
+                &vertex.ilinks
+            } else {
+                &vertex.olinks
+            };
+            for edge in links {
+                // In either direction exclude links originating at an
+                // overloaded leader, except when it is the only root.
+                if stop_local && edge.from != root && router(edge.from) == Some(local) {
+                    continue;
+                }
+                let next = if reverse { edge.from } else { edge.to };
+                // A path through an outside router cannot carry transit
+                // across the inside area. Keep inside LAN pseudonodes.
+                if level == Level::L2 && !map.resolve(next).is_some_and(|sys| allowed.contains(sys))
+                {
+                    continue;
+                }
+                if seen.insert(next) {
+                    pending.push(next);
+                }
+            }
+        }
+        seen.into_iter().filter_map(router).collect()
+    };
+    if healthy.is_empty() {
+        return Some(Contributors {
+            routers: walk(*vertices.get(&local)?, false),
+            exits: BTreeSet::new(),
+        });
+    }
+
+    // A one-way drain can leave a single edge able to reach every
+    // router even though none can reach it. Rank strongly connected
+    // components first, then use total reach and lowest ID as tie breaks.
+    // Walk once in each direction per component containing healthy edges.
+    let mut remaining = healthy.clone();
+    let mut routers = BTreeSet::new();
+    let mut exits = BTreeSet::new();
+    let mut best = (0, 0, 0, 0);
+    while let Some(ingress) = remaining.pop_first() {
+        let root = *vertices.get(&ingress)?;
+        let reached = walk(root, false);
+        let back = walk(root, true);
+        let group: BTreeSet<_> = reached.intersection(&back).copied().collect();
+        let members: BTreeSet<_> = group.intersection(healthy).copied().collect();
+        for sys in &members {
+            remaining.remove(sys);
+        }
+        let score = (
+            members.intersection(active).count(),
+            members.len(),
+            group.len(),
+            reached.len(),
+        );
+        if score > best {
+            best = score;
+            routers = reached;
+            exits = members;
+        }
+    }
+    Some(Contributors { routers, exits })
 }
 
 /// L2-LSDB scan for advertised Proxy System IDs: the leader's copy (if
@@ -303,16 +505,7 @@ pub fn refresh(isis: &mut Isis) {
     }
     let self_sys_id = isis.config.net.sys_id();
 
-    // RFC 9667: unreachable nodes are not eligible. Gate candidacy on
-    // the last L1 SPF run so a silently dead leader is displaced as
-    // soon as SPF sees the partition, not when its LSP ages out.
-    let mut reachable = l1_reachable(
-        isis.spf_result.get(&Level::L1),
-        isis.lsp_map.get(&Level::L1),
-    );
-    if let Some(r) = reachable.as_mut() {
-        r.insert(self_sys_id);
-    }
+    let reachable = l1_reachable(isis.lsdb.get(&Level::L1), self_sys_id);
 
     // Area Leader election over the L1 LSDB (our own LSP included —
     // it sits in the LSDB like any other).
@@ -321,9 +514,7 @@ pub fn refresh(isis: &mut Isis) {
         if !live_frag0(&id, lsa.lsp.hold_time) {
             return None;
         }
-        if let Some(r) = reachable.as_ref()
-            && !r.contains(&id.sys_id())
-        {
+        if !reachable.contains(&id.sys_id()) {
             return None;
         }
         area_leader_priority(&lsa.lsp.tlvs).map(|priority| (priority, id.sys_id()))
@@ -511,11 +702,21 @@ pub fn process_originate(isis: &mut Isis, base: Option<u32>) {
     let Some(proxy_id) = isis.config.area_proxy_sys_id else {
         return;
     };
+    // A reflected sequence is not installed in the LSDB. Keep its
+    // floor across deferred origination, scoped to this proxy identity.
+    let base = base.max(
+        isis.area_proxy
+            .pending_reclaim
+            .take()
+            .filter(|(id, _)| *id == proxy_id)
+            .map(|(_, seq)| seq),
+    );
     let hostname = isis.config.area_proxy_hostname.clone();
 
     let mut top = isis.top();
     let fragments = proxy_generate(&mut top, proxy_id, hostname, base);
     if fragments.is_empty() {
+        isis.area_proxy.pending_reclaim = base.map(|seq| (proxy_id, seq));
         return;
     }
 
@@ -918,23 +1119,6 @@ mod tests {
         assert!(!boundary_filtered(&l1, &l2, &plain.0));
     }
 
-    /// The L1 reachability gate maps SPF vertex ids back to system
-    /// ids, and reports None (no filter) before the first SPF run.
-    #[test]
-    fn l1_reachable_maps_spf_vertices_to_sys_ids() {
-        let mut map = LspMap::default();
-        let a = map.get_sys(&sys(1));
-        let _b = map.get_sys(&sys(2));
-
-        assert_eq!(l1_reachable(&None, &map), None);
-
-        let mut result: BTreeMap<usize, spf::Path> = BTreeMap::new();
-        result.insert(a, spf::Path::new(a));
-        let reachable = l1_reachable(&Some(result), &map).expect("filter");
-        assert!(reachable.contains(&sys(1)));
-        assert!(!reachable.contains(&sys(2)));
-    }
-
     /// Purged LSPs (hold_time 0), pseudonode LSPs, and higher
     /// fragments are all outside the candidacy/readiness walks.
     #[test]
@@ -948,3 +1132,7 @@ mod tests {
         assert!(!live_frag0(&frag1, 1200));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/area_proxy_connectivity.rs"]
+mod connectivity_tests;

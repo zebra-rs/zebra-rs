@@ -721,6 +721,13 @@ pub fn proxy_generate(
     hostname: Option<String>,
     base: Option<u32>,
 ) -> Vec<IsisLsp> {
+    // L2 may settle first at startup. Keep the previous Proxy LSP
+    // intact until L1 SpfDone triggers refresh with a forwarding tree.
+    let inside = super::area_proxy::inside_routers(&top.lsdb.l1);
+    let Some(contributors) = super::area_proxy::contributors(top, proxy_id, &inside) else {
+        return Vec::new();
+    };
+    let usable = |sys: &IsisSysId| contributors.routers.contains(sys);
     let level = Level::L2;
     let neighbor_id = IsisNeighborId::from_sys_id(&proxy_id, 0);
     let frag0_id = IsisLspId::from_neighbor_id(neighbor_id, 0);
@@ -757,21 +764,6 @@ pub fn proxy_generate(
         anchors.push(IsisTlvHostname { hostname }.into());
     }
 
-    // The inside-router set is the L1 LSDB; the L1-unreachable are
-    // excluded from every walk below (self counts as reachable — the
-    // SPF result may omit its own source vertex).
-    let inside = super::area_proxy::inside_routers(top.lsdb.get(&Level::L1));
-    let mut reachable = super::area_proxy::l1_reachable(
-        top.spf_result.get(&Level::L1),
-        top.lsp_map.get(&Level::L1),
-    );
-    if let Some(r) = reachable.as_mut() {
-        r.insert(top.config.net.sys_id());
-    }
-    let usable = |sys: &IsisSysId| -> bool {
-        inside.contains(sys) && reachable.as_ref().is_none_or(|r| r.contains(sys))
-    };
-
     // SR-MPLS capability merge (§5.3.2): the Proxy LSP advertises an
     // SRGB only when every usable inside router advertises one with an
     // identical starting value; the merged range is the minimum.
@@ -780,6 +772,7 @@ pub fn proxy_generate(
     // SR-free area advertises no capability).
     let mut srgbs: Vec<(u32, u32)> = Vec::new();
     let mut usable_count = 0usize;
+    let mut overloaded = BTreeSet::new();
     for (_, lsa) in top.lsdb.get(&Level::L2).iter() {
         let id = lsa.lsp.lsp_id;
         if id.pseudo_id() != 0
@@ -790,6 +783,9 @@ pub fn proxy_generate(
             continue;
         }
         usable_count += 1;
+        if super::area_proxy::edge_overloaded(top, id.sys_id()) {
+            overloaded.insert(id.sys_id());
+        }
         let mut found: Option<(u32, u32)> = None;
         for tlv in &lsa.lsp.tlvs {
             let IsisTlv::RouterCap(cap) = tlv else {
@@ -854,9 +850,10 @@ pub fn proxy_generate(
     // ride along only when their L-Flag is unset (§5.3.5) — a
     // locally-significant SID is meaningless once the adjacency is
     // re-attributed to the proxy node. TE sub-TLVs are not copied.
+
     let mut outside: BTreeMap<IsisNeighborId, (u32, Vec<neigh::IsisSubTlv>)> = BTreeMap::new();
     for (_, lsa) in top.lsdb.get(&Level::L2).iter() {
-        if lsa.lsp.hold_time == 0 || !usable(&lsa.lsp.lsp_id.sys_id()) {
+        if lsa.lsp.hold_time == 0 || !contributors.exits.contains(&lsa.lsp.lsp_id.sys_id()) {
             continue;
         }
         for entry in ReachTopology::Base.entries(&lsa.lsp) {
@@ -864,9 +861,17 @@ pub fn proxy_generate(
             if inside.contains(&nsys) || nsys == proxy_id {
                 continue;
             }
+            // Keep the adjacency for the reverse check, but never
+            // offer an overloaded edge as a transit exit. A healthy
+            // parallel exit wins even when its normal metric is higher.
+            let metric = if overloaded.contains(&lsa.lsp.lsp_id.sys_id()) {
+                super::graph::MAX_LINK_METRIC
+            } else {
+                entry.metric
+            };
             if outside
                 .get(&entry.neighbor_id)
-                .is_none_or(|(m, _)| entry.metric < *m)
+                .is_none_or(|(m, _)| metric < *m)
             {
                 let subs: Vec<neigh::IsisSubTlv> = entry
                     .subs
@@ -874,7 +879,7 @@ pub fn proxy_generate(
                     .filter(|s| matches!(s, neigh::IsisSubTlv::AdjSid(a) if !a.flags.l_flag()))
                     .cloned()
                     .collect();
-                outside.insert(entry.neighbor_id, (entry.metric, subs));
+                outside.insert(entry.neighbor_id, (metric, subs));
             }
         }
     }
