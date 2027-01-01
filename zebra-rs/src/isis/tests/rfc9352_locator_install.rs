@@ -418,3 +418,17 @@ fn excluded_locator_cannot_supply_a_repair_end_sid() {
     );
     assert!(node_end_sid(&learn(vec![loc(0xfe000000)])).is_some());
 }
+
+#[test]
+fn duplicate_ipv6_reach_keeps_an_end_sid_if_any_entry_is_usable() {
+    let prefix = "2001:db8:1::/48";
+    let sid = "2001:db8:1::";
+    for (a, b) in [(u32::MAX, 10), (10, u32::MAX), (u32::MAX, u32::MAX)] {
+        let learned = learn(vec![
+            srv6(0, vec![locator(Algo::Spf, 10, prefix, vec![end_sid(sid)])]),
+            ipv6_reach(a, prefix),
+            ipv6_reach(b, prefix),
+        ]);
+        assert_eq!(node_end_sid(&learned).is_some(), a == 10 || b == 10);
+    }
+}

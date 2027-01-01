@@ -361,3 +361,48 @@ async fn a_flex_algo_repair_takes_the_end_sid_routed_in_its_topology() {
 
     assert_eq!(picked(true, mt2, &[(base, a)]), None);
 }
+
+#[tokio::test]
+async fn endx_follows_the_effective_locator_metric_in_each_topology() {
+    for topology in [ReachTopology::Base, ReachTopology::Mt2] {
+        for (metric, advertised, usable) in [
+            (10, vec![u32::MAX], false),
+            (u32::MAX, vec![10], true),
+            (u32::MAX, vec![u32::MAX, 10], true),
+            (u32::MAX, vec![], false),
+        ] {
+            let mut db = fresh_isis();
+            let key = IsisLspId::new(sys(9), 0, 0);
+            let mut tlv = locators(topology.mtid(), &[(Algo::Spf, "2001:db8:9::/48")]);
+            let IsisTlv::Srv6(t) = &mut tlv else {
+                unreachable!()
+            };
+            t.locators[0].metric = metric;
+            let lsp = IsisLsp {
+                lsp_id: key,
+                hold_time: 1200,
+                tlvs: vec![tlv],
+                ..Default::default()
+            };
+            db.lsdb.l2.map.insert(key, Lsa::new(lsp));
+            let reach = match topology {
+                ReachTopology::Base => &mut db.reach_map_v6.l2,
+                ReachTopology::Mt2 => &mut db.mt2_reach_map_v6.l2,
+            };
+            reach.insert(
+                sys(9),
+                advertised
+                    .into_iter()
+                    .map(|metric| IsisTlvIpv6ReachEntry {
+                        metric,
+                        flags: Default::default(),
+                        prefix: "2001:db8:9::/48".parse().unwrap(),
+                        subs: vec![],
+                    })
+                    .collect(),
+            );
+            let selected = srv6_locators(&db.top(), Level::L2, &sys(9), topology);
+            assert_eq!(!selected.is_empty(), usable, "{topology:?} metric {metric}");
+        }
+    }
+}

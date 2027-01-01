@@ -276,6 +276,21 @@ pub struct LspCapView<'a> {
 /// §4.1 (RFC 9352 §7.1).
 const SRV6_LOCATOR_D_FLAG: u8 = 0x80;
 
+/// RFC 9352 §5: exact IPv6 prefix reachability takes precedence
+/// over the locator TLV. An excluded copy cannot mask a usable copy
+/// from another fragment. None means to use the locator's own metric.
+pub(super) fn locator_prefix_metric(
+    entries: &[IsisTlvIpv6ReachEntry],
+    locator: &Srv6Locator,
+) -> Option<u32> {
+    let prefix = locator.locator.trunc();
+    entries
+        .iter()
+        .filter(|e| e.prefix.trunc() == prefix)
+        .map(|e| e.metric)
+        .min()
+}
+
 /// Adds the algorithm-0 locators of a peer's SRv6 Locator TLVs, each
 /// paired with its TLV's MTID, to the peer's IPv6 prefixes of that
 /// topology: `v6` (TLV 236, MTID 0) or `mt2_v6` (TLV 237, MTID 2), with
@@ -297,8 +312,8 @@ fn add_locator_reach(
         let prefix = locator.locator.trunc();
         // A matching IPv6 reach advertisement takes precedence over
         // TLV 27. Only learn a repair SID for a usable locator.
-        let existing = entries.iter().find(|e| e.prefix.trunc() == prefix);
-        if existing.map_or(locator.metric, |e| e.metric) <= super::graph::MAX_PATH_METRIC {
+        let existing = locator_prefix_metric(entries, locator);
+        if existing.unwrap_or(locator.metric) <= super::graph::MAX_PATH_METRIC {
             end_sids.learn(mtid, locator_end_sid(locator));
         }
         if existing.is_some() {

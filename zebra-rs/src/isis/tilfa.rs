@@ -406,6 +406,11 @@ fn srv6_locators(
     sys: &IsisSysId,
     topology: ReachTopology,
 ) -> Vec<(Algo, Ipv6Net)> {
+    let reach = match topology {
+        ReachTopology::Base => top.reach_map_v6.get(&level),
+        ReachTopology::Mt2 => top.mt2_reach_map_v6.get(&level),
+    };
+    let entries = reach.get(sys).map(Vec::as_slice).unwrap_or_default();
     let mut locators = Vec::new();
     for (lsp_id, lsa) in top.lsdb.get(&level).live() {
         if lsp_id.sys_id() != *sys || lsp_id.is_pseudo() {
@@ -421,7 +426,11 @@ fn srv6_locators(
             locators.extend(
                 t.locators
                     .iter()
-                    .filter(|l| l.algo != Algo::Spf || l.metric <= super::graph::MAX_PATH_METRIC)
+                    .filter(|l| {
+                        l.algo != Algo::Spf
+                            || super::lsdb::locator_prefix_metric(entries, l).unwrap_or(l.metric)
+                                <= super::graph::MAX_PATH_METRIC
+                    })
                     .map(|l| (l.algo, l.locator)),
             );
         }

@@ -304,3 +304,24 @@ async fn a_vrf_that_goes_takes_its_watches_along() {
         Ok(PolicyMsg::UnregisterProto { proto: gone }) if gone == proto
     ));
 }
+
+#[tokio::test]
+async fn maximum_bgp_med_stays_routable_when_redistributed() {
+    let mut lab = lab();
+    for afi in ["ipv4", "ipv6"] {
+        lab.config(config_redistribute_bgp, ConfigOp::Set, &[afi]);
+    }
+    for ((_, prefix), mut route) in std::mem::take(&mut lab.isis.redist_v4) {
+        route.metric = u32::MAX;
+        lab.isis.redist_v4.insert((RibType::Bgp, prefix), route);
+    }
+    for ((_, prefix), mut route) in std::mem::take(&mut lab.isis.redist_v6) {
+        route.metric = u32::MAX;
+        lab.isis.redist_v6.insert((RibType::Bgp, prefix), route);
+    }
+    let entries = lab.listed();
+    assert_eq!(entries.len(), 4);
+    for (prefix, metric) in entries {
+        assert_eq!(metric, 0xfe000000, "{prefix}");
+    }
+}
