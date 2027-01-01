@@ -795,13 +795,9 @@ pub fn adopt_key(peer: &mut super::peer::Peer, keys: Option<AoKeys>) -> AoAdopte
         && let (Some(had), Some(keys)) = (&had, &keys)
         && can_follow(had, &keys.key)
     {
-        peer.ao_keys.send_if_modified(|sent| {
-            let news = sent.as_ref() != Some(keys);
-            if news {
-                *sent = Some(keys.clone());
-            }
-            news
-        });
+        // Also when they are what was sent last: that may have been to an
+        // earlier connection.
+        peer.ao_keys.send_replace(Some(keys.clone()));
         return AoAdopted::Nothing;
     }
     if changed && pending {

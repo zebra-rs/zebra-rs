@@ -573,3 +573,52 @@ async fn a_session_goes_over_to_the_next_key() {
         .await
         .expect("the connection is given up");
 }
+
+/// Nor does it matter that an earlier session of the neighbor went over to
+/// the same key: this one is under the first again, and is told.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_later_session_goes_over_to_the_same_key() {
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+    let next = ResolvedAoKey {
+        send_id: 7,
+        recv_id: 8,
+        ..resolved("next")
+    };
+    let only = |key: &ResolvedAoKey| {
+        Some(AoKeys {
+            key: key.clone(),
+            accept: vec![key.clone()],
+        })
+    };
+    let first = resolved("secret");
+    let mut bgp = bgp();
+    bgp.key_chains.insert("K".to_string(), chain("secret"));
+    let addr = add_peer(&mut bgp, State::Active);
+    for session in 1..=2 {
+        let peer = bgp.peers.get_mut(&addr).unwrap();
+        peer.state = State::Active;
+        peer.address = "127.0.0.1".parse().unwrap();
+        adopt_key(peer, only(&first));
+        let Some((client, server)) = connection_under_ao("secret").await else {
+            return;
+        };
+        assert!(handle_peer_connection(&mut bgp.peers, addr, None, server).is_none());
+        let peer = bgp.peers.get_mut(&addr).unwrap();
+        assert_eq!(peer.state, State::OpenSent);
+        peer.state = State::Established;
+        assert_eq!(peer.ao_still_under.get(), None);
+        assert_eq!(adopt_key(peer, only(&next)), AoAdopted::Nothing);
+        // The reader has asked the socket for it.
+        let asked = async {
+            while peer.ao_still_under.get() != Some((1, 2)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), asked)
+            .await
+            .unwrap_or_else(|_| panic!("session {session} is not told"));
+        assert!(ao_keys(client.as_raw_fd()).is_ok());
+    }
+}
