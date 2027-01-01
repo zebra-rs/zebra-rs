@@ -462,3 +462,30 @@ async fn an_import_under_a_ce_route_is_installed_when_a_policy_denies_the_ce() {
     red.ce_denied_by_policy();
     assert_eq!(red.fib(P4), tunnel("172.16.0.1", 16001));
 }
+
+#[tokio::test]
+async fn local_subscribers_follow_ce_to_fabric_failover() {
+    use crate::bgp::vrf::local::Family;
+    let mut red = Vrf::new();
+    let publication = |red: &mut Vrf| {
+        red.vrf.publish_local_changes();
+        loop {
+            if let BgpGlobalMsg::Local(update) = red._global.try_recv().unwrap() {
+                break update.path;
+            }
+        }
+    };
+    red.ce_announce(P4);
+    red.import(P4, "65001:1", "172.16.0.1", 16001);
+    red.vrf.local_watch(Family::V4, Some(1));
+    let first = publication(&mut red).unwrap();
+    assert_eq!(first.winner.ident, red.ce);
+    assert!(first.transport.is_empty());
+    red.ce_withdraw(P4);
+    let next = publication(&mut red).unwrap();
+    assert!(next.winner.vrf_imported);
+    assert_eq!(next.transport, transport("172.16.0.1", 16001));
+    assert!(next.revision > first.revision);
+    red.withdraw_import(P4, "65001:1");
+    assert!(publication(&mut red).is_none());
+}

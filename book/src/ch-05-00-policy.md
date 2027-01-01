@@ -188,15 +188,20 @@ has an example that marks routes with a Site of Origin.
 
 ### Local source VRFs
 
-**Configuration preview for #3018.** This build accepts and stores
-`import-vrf` bindings. Route distribution, forwarding and Type-5
-re-advertisement are still pending. The family import policy already
-applies to VPN routes, so review its effect on those routes before
-committing it.
+`import-vrf` follows the selected unicast routes of another local VRF.
+Use `show bgp vrf <name>` or `show bgp vrf <name> ipv6` to see each
+candidate's source and ranking. JSON includes a `local_import` object
+with the source table, generation, revision and forwarding status.
+
+**Phase 3 limitation** — candidates marked `forwarding pending` cannot
+replace usable paths, enter the forwarding table or be advertised to
+neighbors. A local import or a route leaked from a sibling by route
+target cannot be imported again through another local binding.
+The family import policy also applies to ordinary VPN imports.
 
 Each IPv4 or IPv6 family can name several source VRFs. The source may be
 configured later. Reciprocal bindings are allowed and a VRF cannot name
-itself. Once local distribution is enabled, an unfiltered binding admits
+itself. An unfiltered binding admits
 all eligible source winners. Configure the filters in the same commit.
 
 `match source-vrf` compares the exact local source name with the one

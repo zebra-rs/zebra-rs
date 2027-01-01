@@ -1544,6 +1544,7 @@ pub struct Bgp {
     /// [`Self::rib_known_vrfs`] gains the matching kernel info via
     /// `RibRx::VrfAdd`.
     pub vrf_registry: BTreeMap<String, super::vrf::BgpVrfHandle>,
+    pub(super) local_imports: super::vrf::local::LocalImports,
     /// Kernel VRF master devices RIB has told us about, keyed by
     /// VRF name. Populated by `RibRx::VrfAdd` (and replayed from
     /// `Rib::subscribe`). The per-VRF spawn site consults this to
@@ -1969,6 +1970,7 @@ impl Bgp {
             vrf_commit_baseline: BTreeMap::new(),
             vrf_neighbor_group_commit_baseline: BTreeMap::new(),
             vrf_registry: BTreeMap::new(),
+            local_imports: Default::default(),
             rib_known_vrfs: BTreeMap::new(),
             rib_subscriber,
             service_labels,
@@ -3061,6 +3063,7 @@ impl Bgp {
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
+        self.reconcile_local_imports();
         // Re-seed the respawned VRF with the colour-steering snapshot.
         self.broadcast_colour_steering();
         bgp_srv6_trace!(self.tracing, vrf = %name, "bgp: reconciled SRv6 service SID for VRF");
@@ -3976,6 +3979,7 @@ impl Bgp {
             self.vrf_registry.insert(name.clone(), handle);
             self.reimport_vrf(&name);
         }
+        self.reconcile_local_imports();
         // Seed every (including newly-spawned) VRF with the current
         // colour-steering snapshot so SRv6 L3VPN routes steer from the
         // first install, not only after the next shadow change.
@@ -4422,6 +4426,7 @@ impl Bgp {
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
+        self.reconcile_local_imports();
         self.reimport_vrf(name);
         bgp_vrf_trace!(
             self.tracing,
@@ -5115,6 +5120,7 @@ impl Bgp {
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV4 {
                     rd,
                     source,
+                    sibling: winner.is_originated(),
                     prefix,
                     attr: (*winner.attr).clone(),
                     label,
@@ -5221,6 +5227,7 @@ impl Bgp {
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV6 {
                     rd,
                     source,
+                    sibling: winner.is_originated(),
                     prefix,
                     attr: (*winner.attr).clone(),
                     label,
@@ -5478,6 +5485,7 @@ impl Bgp {
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV4 {
                     rd,
                     source: super::vrf::ImportSource::Vpn,
+                    sibling: true,
                     prefix,
                     attr: new.clone(),
                     label,
@@ -5525,6 +5533,7 @@ impl Bgp {
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV6 {
                     rd,
                     source: super::vrf::ImportSource::Vpn,
+                    sibling: true,
                     prefix,
                     attr: new.clone(),
                     label,
@@ -6285,6 +6294,7 @@ impl Bgp {
                 if let Some(known) = self.rib_known_vrfs.get_mut(&name) {
                     known.going = true;
                 }
+                self.reconcile_local_imports();
                 if let Some(handle) = self.vrf_registry.get(&name) {
                     let _ = handle
                         .inbox
@@ -7345,6 +7355,7 @@ impl Bgp {
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
+        self.reconcile_local_imports();
         bgp_label_trace!(self.tracing, vrf = %name, label, "bgp: assigned dynamic label to VRF");
     }
 
@@ -9577,6 +9588,7 @@ impl Bgp {
 
     fn process_vrf_global_msg(&mut self, msg: super::vrf::BgpGlobalMsg) {
         match msg {
+            super::vrf::BgpGlobalMsg::Local(update) => self.local_imports.publish(update),
             super::vrf::BgpGlobalMsg::Export {
                 vrf,
                 prefix,
@@ -9689,6 +9701,7 @@ impl Bgp {
                     esi: None,
                     vrf_transit_only: false,
                     vrf_imported: false,
+                    local_import: None,
                     smet_flags: 0,
                     igmp_max_resp_time: 0,
                     ingress_region: None,
@@ -9870,6 +9883,7 @@ impl Bgp {
                     esi: None,
                     vrf_transit_only: false,
                     vrf_imported: false,
+                    local_import: None,
                     smet_flags: 0,
                     igmp_max_resp_time: 0,
                     ingress_region: None,
@@ -9945,6 +9959,7 @@ impl Bgp {
             }
             super::vrf::BgpGlobalMsg::Reimport { vrf, table } => {
                 self.reimport_vrf_table(&vrf, table);
+                self.local_imports.replay(&vrf, table);
             }
             super::vrf::BgpGlobalMsg::RegisterPeer { vrf, addr } => {
                 peer_index_register(&mut self.peer_index, vrf, addr);

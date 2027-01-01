@@ -2222,6 +2222,8 @@ pub struct BgpRib {
     /// same prefix — e.g. the echo of a PE's own export that an Inter-AS
     /// Option AB hybrid ASBR re-originates back at it. Default `false`.
     pub vrf_imported: bool,
+    /// Explicit local unicast import. Kept separate from RD-based imports.
+    pub local_import: Option<Arc<super::vrf::local::LocalPath>>,
     /// EVPN RFC 9251 §9.1 Flags octet (IGMP/MLD version + include/exclude
     /// mode). The Flags field is NOT part of the SMET (Type-6) or Join/Leave
     /// Synch (Type-7/8) route key, so it rides here on the path; the
@@ -2395,6 +2397,7 @@ impl BgpRib {
             esi: None,
             vrf_transit_only: false,
             vrf_imported: false,
+            local_import: None,
             smet_flags: 0,
             igmp_max_resp_time: 0,
             ingress_region: None,
@@ -2428,6 +2431,7 @@ pub struct LocalRibTable<P>(
     pub super::max_prefix::PeerPathCounts, // Candidate rows per source peer.
     pub BestJournal<P>,                    // Prefixes whose selected path changed.
     pub PathJournal<P>,                    // Candidate paths that came, went or changed.
+    pub BestJournal<P>, // Local VRF subscribers also follow transport-only changes.
 );
 
 impl<P> Default for LocalRibTable<P> {
@@ -2439,6 +2443,7 @@ impl<P> Default for LocalRibTable<P> {
             Default::default(),
             BestJournal::default(),
             PathJournal::default(),
+            BestJournal::default(),
         )
     }
 }
@@ -2932,8 +2937,10 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
     /// ([`Self::set_local_label`] restamps the label of the path that is
     /// there, which is no part of what the journal's reader reports.)
     pub fn set_selected(&mut self, prefix: P, best: Option<BgpRib>) {
+        // Unlike BMP, forwarding can change even with identical attributes.
         match best {
             Some(best) => {
+                self.6.record(prefix);
                 let changed = self.4.is_enabled()
                     && !self
                         .1
@@ -2946,6 +2953,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
             }
             None => {
                 if self.1.remove(&prefix).is_some() {
+                    self.6.record(prefix);
                     self.4.record(prefix);
                 }
             }
@@ -18709,6 +18717,9 @@ pub fn route_update_ipv4(
     rib: &BgpRib,
     add_path: bool,
 ) -> Option<(Ipv4Nlri, BgpAttr)> {
+    if rib.local_import.is_some() {
+        return None;
+    }
     // Split-horizon: Don't send route back to the peer that sent it
     if rib.ident == ctx.ident {
         return None;
@@ -19032,6 +19043,9 @@ pub fn route_update_ipv6(
     bgp: &mut BgpTop,
     add_path: bool,
 ) -> Option<(Ipv6Nlri, BgpAttr)> {
+    if rib.local_import.is_some() {
+        return None;
+    }
     // Split-horizon: never send a route back to its source peer.
     if rib.ident == peer.ident {
         return None;
@@ -40914,6 +40928,7 @@ mod multipath_tests {
                 max_paths_ibgp: None,
                 relax,
             },
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),

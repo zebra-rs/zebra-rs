@@ -63,6 +63,7 @@ pub(in crate::bgp) fn untranspose_import_sid(
 
 /// Per-VRF BGP runtime. One task per `router bgp vrf X` block.
 pub struct BgpVrf {
+    pub(super) local: super::local::LocalState,
     /// VRF name (matches the YANG list key under
     /// `/router/bgp/vrf/<name>`). Used in log lines, `show bgp vrf
     /// <name> ...` dispatch, and as the `BgpGlobalMsg::Export` /
@@ -576,11 +577,13 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
         let own = Exported::new(winner, leave(Cow::Borrowed(&winner.attr), None));
         return vec![(ExportTo::Both, Some(own))];
     }
+    // A pending local import cannot be re-exported. Keep advertising
+    // independent own paths exactly as for a non-relayed fabric import.
     let from = import_source_of(winner.remote_id);
     let export = |reexported: bool| {
         if reexported {
             let attr = Cow::Owned(attr_without_route_targets(&winner.attr));
-            return Some(Exported::new(winner, leave(attr, Some(from))));
+            return Some(Exported::new(winner, leave(attr, from)));
         }
         let own: Vec<BgpRib> = candidates
             .iter()
@@ -596,8 +599,8 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
     };
     let looped = exporter.domains.is_some_and(|d| d.looped(&winner.attr));
     let (vpn, evpn) = (
-        !looped && exporter.reexport.to_vpn(from),
-        !looped && exporter.reexport.to_evpn(from),
+        !looped && from.is_some_and(|src| exporter.reexport.to_vpn(src)),
+        !looped && from.is_some_and(|src| exporter.reexport.to_evpn(src)),
     );
     if vpn == evpn {
         return vec![(ExportTo::Both, export(vpn))];
@@ -924,6 +927,9 @@ pub fn withdraw_mup_segment(
 /// `ORIGINATED_PEER` ident.
 pub(in crate::bgp) const IMPORT_ID_BASE: u32 = 16;
 
+/// Synthetic IDs with the high bit set belong to explicit local imports.
+pub(super) const LOCAL_ID_BASE: u32 = 1 << 31;
+
 /// The candidate id of origin-RD slot `slot`'s `source` import: two ids per
 /// slot, EVPN then VPN (see [`BgpVrf::import_id`]).
 fn import_id_of(slot: u32, source: ImportSource) -> u32 {
@@ -931,16 +937,19 @@ fn import_id_of(slot: u32, source: ImportSource) -> u32 {
         ImportSource::Evpn => 0,
         ImportSource::Vpn => 1,
     };
+    assert!(slot < (LOCAL_ID_BASE - IMPORT_ID_BASE) / 2);
     IMPORT_ID_BASE + slot * 2 + offset
 }
 
 /// The table the import with candidate id `id` came from: the inverse of
 /// [`import_id_of`].
-fn import_source_of(id: u32) -> ImportSource {
-    if (id - IMPORT_ID_BASE).is_multiple_of(2) {
-        ImportSource::Evpn
+fn import_source_of(id: u32) -> Option<ImportSource> {
+    if id >= LOCAL_ID_BASE {
+        None
+    } else if (id - IMPORT_ID_BASE).is_multiple_of(2) {
+        Some(ImportSource::Evpn)
     } else {
-        ImportSource::Vpn
+        Some(ImportSource::Vpn)
     }
 }
 
@@ -1040,6 +1049,7 @@ impl BgpVrf {
             update_groups: super::super::update_group::empty_map(),
             interface_addrs: InterfaceAddrs::new(),
             source_interfaces: Default::default(),
+            local: Default::default(),
             import_slots: std::collections::BTreeMap::new(),
             import_transport_v4: std::collections::BTreeMap::new(),
             import_transport_v6: std::collections::BTreeMap::new(),
@@ -2621,6 +2631,7 @@ impl BgpVrf {
             }
             self.settle_unsettled_paths();
             self.bmp_upkeep();
+            self.publish_local_changes();
             let nexthops = self.local_rib.vrf_nexthops.as_ref();
             let next_wait = nexthops.and_then(|n| n.next_wait());
             tokio::select! {
@@ -2920,6 +2931,21 @@ impl BgpVrf {
         import_id_of(slot, source)
     }
 
+    fn note_import_origin(
+        &mut self,
+        rd: bgp_packet::RouteDistinguisher,
+        source: ImportSource,
+        prefix: ipnet::IpNet,
+        sibling: bool,
+    ) {
+        if sibling {
+            let id = self.import_id(rd, source);
+            self.local.siblings.insert((prefix, id));
+        } else if let Some(id) = self.existing_import_id(rd, source) {
+            self.local.siblings.remove(&(prefix, id));
+        }
+    }
+
     /// The candidate id of an import [`Self::import_id`] already
     /// allocated, or `None` when this VRF never imported from `rd`.
     fn existing_import_id(
@@ -3021,6 +3047,7 @@ impl BgpVrf {
             // genuine local origination (a direct CE eBGP route must win
             // over a reflected copy of the same prefix).
             vrf_imported: true,
+            local_import: None,
             smet_flags: 0,
             igmp_max_resp_time: 0,
             ingress_region: None,
@@ -3135,6 +3162,7 @@ impl BgpVrf {
             import_id,
             super::super::route::ORIGINATED_PEER,
         );
+        self.local.siblings.remove(&(prefix.into(), import_id));
         // The import policy denied it, or it is withdrawn twice.
         if removed.is_empty() {
             return;
@@ -3291,6 +3319,7 @@ impl BgpVrf {
             // genuine local origination (a direct CE eBGP route must win
             // over a reflected copy of the same prefix).
             vrf_imported: true,
+            local_import: None,
             smet_flags: 0,
             igmp_max_resp_time: 0,
             ingress_region: None,
@@ -3379,6 +3408,7 @@ impl BgpVrf {
         let removed = self
             .shard
             .remove_v6(prefix, import_id, super::super::route::ORIGINATED_PEER);
+        self.local.siblings.remove(&(prefix.into(), import_id));
         // See `handle_withdraw_import`.
         if removed.is_empty() {
             return;
@@ -4025,6 +4055,7 @@ impl BgpVrf {
             esi: None,
             vrf_transit_only: false,
             vrf_imported: false,
+            local_import: None,
             smet_flags: 0,
             igmp_max_resp_time: 0,
             ingress_region: None,
@@ -4559,8 +4590,14 @@ impl BgpVrf {
 
     /// Per-task handling of cross-task messages that aren't
     /// `Shutdown`.
-    fn process_global_msg(&mut self, msg: BgpVrfMsg) {
+    pub(super) fn process_global_msg(&mut self, msg: BgpVrfMsg) {
         match msg {
+            BgpVrfMsg::LocalWatch { family, generation } => self.local_watch(family, generation),
+            BgpVrfMsg::LocalImport {
+                source,
+                prefix,
+                path,
+            } => self.local_import(source, prefix, path),
             BgpVrfMsg::ColourSteering {
                 color_policy,
                 srv6_shadow,
@@ -4642,6 +4679,7 @@ impl BgpVrf {
                 self.reconfigure_peer(addr, remote_as, *config, &knobs, &policy_refs);
             }
             BgpVrfMsg::ImportV4 {
+                sibling,
                 rd,
                 source,
                 prefix,
@@ -4649,12 +4687,14 @@ impl BgpVrf {
                 label,
                 transport,
             } => {
+                self.note_import_origin(rd, source, prefix.into(), sibling);
                 self.handle_import_v4(rd, source, prefix, attr, label, &transport);
             }
             BgpVrfMsg::WithdrawImport { rd, source, prefix } => {
                 self.handle_withdraw_import(rd, source, prefix);
             }
             BgpVrfMsg::ImportV6 {
+                sibling,
                 rd,
                 source,
                 prefix,
@@ -4662,6 +4702,7 @@ impl BgpVrf {
                 label,
                 transport,
             } => {
+                self.note_import_origin(rd, source, prefix.into(), sibling);
                 self.handle_import_v6(rd, source, prefix, attr, label, &transport);
             }
             BgpVrfMsg::WithdrawImportV6 { rd, source, prefix } => {
@@ -4941,7 +4982,7 @@ mod domains_tests;
 mod policy_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::time::Duration;
 
     use tokio::sync::mpsc::unbounded_channel;
@@ -8102,7 +8143,10 @@ mod tests {
         .map(|t| t.to_vec())
     }
 
-    fn transport(gw: &str, label: u32) -> Vec<crate::rib::nht::ResolvedNexthop> {
+    pub(in crate::bgp::vrf) fn transport(
+        gw: &str,
+        label: u32,
+    ) -> Vec<crate::rib::nht::ResolvedNexthop> {
         vec![crate::rib::nht::ResolvedNexthop {
             addr: gw.parse().unwrap(),
             ifindex: 2,
@@ -8239,7 +8283,10 @@ mod tests {
 
     /// A VRF for the export tests, with the receiver of its messages to
     /// the global task.
-    fn export_test_vrf(name: &str, table_id: u32) -> (BgpVrf, UnboundedReceiver<BgpGlobalMsg>) {
+    pub(in crate::bgp::vrf) fn export_test_vrf(
+        name: &str,
+        table_id: u32,
+    ) -> (BgpVrf, UnboundedReceiver<BgpGlobalMsg>) {
         let (global_tx, global_rx) = unbounded_channel::<BgpGlobalMsg>();
         let (_rib_tx, rib_rx) = mpsc::unbounded_channel();
         let (vrf, _inbox) = BgpVrf::new(

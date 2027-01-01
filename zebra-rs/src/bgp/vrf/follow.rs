@@ -190,6 +190,7 @@ impl VrfImportDispatcher<'_> {
         let transport = transport.into_owned();
         let _ = handle.inbox.send(match change.prefix {
             IpNet::V4(prefix) => BgpVrfMsg::ImportV4 {
+                sibling: path.is_originated(),
                 rd,
                 source,
                 prefix,
@@ -198,6 +199,7 @@ impl VrfImportDispatcher<'_> {
                 transport,
             },
             IpNet::V6(prefix) => BgpVrfMsg::ImportV6 {
+                sibling: path.is_originated(),
                 rd,
                 source,
                 prefix,

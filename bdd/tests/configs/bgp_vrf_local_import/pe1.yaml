@@ -1,0 +1,23 @@
+vrf:
+- name: red
+- name: blue
+- name: green
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 1.1.1.1
+    vrf:
+    - name: red
+      rd: 65000:1
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.0.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:1::/64
+    - name: blue
+      rd: 65000:2
+    - name: green
+      rd: 65000:3

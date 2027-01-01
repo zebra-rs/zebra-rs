@@ -266,6 +266,9 @@ impl VrfNexthops {
     /// path and not of its next hop: a route from the VPN has the router ID
     /// for one, which a CE may name too.
     pub fn is_candidate(&self, prefix: IpNet, path: &BgpRib) -> bool {
+        if path.local_import.is_some() {
+            return false;
+        }
         followed_nexthop(path).is_none_or(|nh| {
             let tracked = self.nexthops.get(&nh);
             tracked.is_some_and(|t| t.resolves_without(prefix, nh))

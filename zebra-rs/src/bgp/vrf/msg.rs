@@ -73,6 +73,15 @@ impl ExportTo {
 /// task. The receiver lives on `BgpVrf::global_rx`.
 #[derive(Debug)]
 pub enum BgpVrfMsg {
+    LocalWatch {
+        family: super::local::Family,
+        generation: Option<u64>,
+    },
+    LocalImport {
+        source: String,
+        prefix: ipnet::IpNet,
+        path: Option<std::sync::Arc<super::local::LocalPath>>,
+    },
     /// Inbound TCP connection accepted on `:179` whose source IP
     /// matches a peer configured in this VRF. The global accept
     /// dispatcher hands the stream off here; `process_global_msg`
@@ -137,6 +146,7 @@ pub enum BgpVrfMsg {
     /// without locking; `label` is the per-VRF MPLS label the
     /// originator advertised.
     ImportV4 {
+        sibling: bool,
         rd: RouteDistinguisher,
         source: ImportSource,
         prefix: ipnet::Ipv4Net,
@@ -250,6 +260,7 @@ pub enum BgpVrfMsg {
     /// RT list intersects this VRF's `import_rts_v6`; inserted into
     /// the VRF's IPv6 unicast Loc-RIB and advertised to CE peers.
     ImportV6 {
+        sibling: bool,
         rd: RouteDistinguisher,
         source: ImportSource,
         prefix: ipnet::Ipv6Net,
@@ -382,6 +393,7 @@ pub enum BgpVrfMsg {
 /// `UnboundedSender<BgpGlobalMsg>` in `BgpVrf::global_tx`.
 #[derive(Debug)]
 pub enum BgpGlobalMsg {
+    Local(super::local::Publication),
     /// A best-path winner inside this VRF that the global task
     /// should re-emit as VPNv4. The VRF name lets the global side
     /// look up the matching RD (from `Bgp::vrfs`) and the export
@@ -464,12 +476,18 @@ pub enum BgpGlobalMsg {
     /// inbound `:179` connect from that IP is handed to this VRF
     /// via [`BgpVrfMsg::Accept`]. Emitted by the per-VRF spawn
     /// site for every materialised peer.
-    RegisterPeer { vrf: String, addr: std::net::IpAddr },
+    RegisterPeer {
+        vrf: String,
+        addr: std::net::IpAddr,
+    },
 
     /// Inverse of [`Self::RegisterPeer`]: drop the `Bgp::peer_index`
     /// entry claiming `addr` for `vrf` so an inbound `:179` connect from
     /// that IP is no longer handed to this VRF. Emitted by the global
     /// runtime-diff dispatch when a CE peer is removed from a running VRF
     /// (paired with [`BgpVrfMsg::RemovePeer`]).
-    UnregisterPeer { vrf: String, addr: std::net::IpAddr },
+    UnregisterPeer {
+        vrf: String,
+        addr: std::net::IpAddr,
+    },
 }

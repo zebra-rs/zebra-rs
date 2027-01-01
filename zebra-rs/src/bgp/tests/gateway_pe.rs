@@ -348,6 +348,7 @@ async fn a_change_of_the_domains_reaches_the_running_task() {
     let label = bgp.vrf_registry["red"].label;
     // A route the task holds, which it exports on a change.
     let held = crate::bgp::vrf::msg::BgpVrfMsg::ImportV4 {
+        sibling: false,
         rd: rd(),
         source: ImportSource::Evpn,
         prefix: "10.9.0.0/24".parse().unwrap(),

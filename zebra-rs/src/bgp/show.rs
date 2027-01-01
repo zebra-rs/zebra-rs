@@ -678,7 +678,31 @@ struct BgpPeerSummaryJson {
 }
 
 #[derive(Serialize)]
+struct LocalImportJson {
+    source_vrf: String,
+    source_table: u32,
+    generation: u64,
+    revision: u64,
+    forwarding_ready: bool,
+    suppression_reason: &'static str,
+}
+
+fn local_import_json(rib: &BgpRib) -> Option<LocalImportJson> {
+    let path = rib.local_import.as_ref()?;
+    Some(LocalImportJson {
+        source_vrf: path.source.clone(),
+        source_table: path.table_id,
+        generation: path.generation,
+        revision: path.revision,
+        forwarding_ready: false,
+        suppression_reason: "source forwarding pending",
+    })
+}
+
+#[derive(Serialize)]
 struct BgpRouteJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    local_import: Option<LocalImportJson>,
     prefix: String,
     valid: bool,
     best: bool,
@@ -819,10 +843,13 @@ fn bgp_route_json(prefix: String, rib: &BgpRib, rpki: bool, looped: bool) -> Bgp
     let (community, ext_community, large_community) = show_communities(&rib.attr);
     BgpRouteJson {
         prefix,
-        valid: true,
+        local_import: local_import_json(rib),
+        valid: rib.local_import.is_none(),
         best: rib.best_path,
         internal: rib.typ == BgpRibType::IBGP,
-        route_type: if rib.typ == BgpRibType::IBGP {
+        route_type: if rib.local_import.is_some() {
+            "local import".to_string()
+        } else if rib.typ == BgpRibType::IBGP {
             "iBGP".to_string()
         } else {
             "eBGP".to_string()
@@ -1169,7 +1196,7 @@ fn write_bgp_route_line(
         buf.push(rib.rpki.origin.code());
     }
     let stale = if rib.stale { "S" } else { " " };
-    let valid = "*";
+    let valid = if rib.local_import.is_some() { " " } else { "*" };
     let best = path_marker(rib);
     let internal = if rib.typ == BgpRibType::IBGP {
         "i"
@@ -1189,7 +1216,25 @@ fn write_bgp_route_line(
         buf,
         "{stale}{valid}{best}{internal} {:18} {:18} {:>7} {:>6} {:>6} {}{}",
         prefix, nexthop, med, local_pref, weight, aspath, origin,
-    )
+    )?;
+    write_local_import(buf, rib)
+}
+
+fn write_local_import(buf: &mut String, rib: &BgpRib) -> std::fmt::Result {
+    if let Some(path) = &rib.local_import {
+        writeln!(
+            buf,
+            "     Local import from {} (table {}, {}), forwarding pending",
+            path.source,
+            path.table_id,
+            if rib.best_path {
+                "best candidate"
+            } else {
+                "alternate"
+            }
+        )?;
+    }
+    Ok(())
 }
 
 /// Render a unicast Loc-RIB (IPv4 or IPv6) in `show bgp` table format,
@@ -1208,43 +1253,12 @@ where
         let mut routes: Vec<BgpRouteJson> = Vec::new();
         for (key, value) in table.iter() {
             for rib in value.iter() {
-                let aspath_str = show_aspath(&rib.attr);
-                let origin_str = show_origin(&rib.attr);
-                let (community, ext_community, large_community) = show_communities(&rib.attr);
-                routes.push(BgpRouteJson {
-                    prefix: key.to_string(),
-                    valid: true,
-                    best: true,
-                    internal: rib.typ == BgpRibType::IBGP,
-                    route_type: if rib.typ == BgpRibType::IBGP {
-                        "iBGP".to_string()
-                    } else {
-                        "eBGP".to_string()
-                    },
-                    next_hop: show_nexthop_learned(rib),
-                    metric: show_med2(&rib.attr),
-                    local_pref: show_local_pref2(&rib.attr),
-                    weight: rib.weight,
-                    as_path: if aspath_str.is_empty() {
-                        None
-                    } else {
-                        Some(aspath_str)
-                    },
-                    origin: if origin_str.is_empty() {
-                        None
-                    } else {
-                        Some(origin_str)
-                    },
-                    community,
-                    ext_community,
-                    large_community,
-                    unknown_attributes: show_unknown_attrs(&rib.attr),
-                    otc_as: rib.attr.otc.map(|o| o.asn),
-                    d_path: show_d_path(&rib.attr),
-                    looped: d_path_looped(domains, &rib.attr),
-                    rpki_validation_state: rpki.then(|| rib.rpki.origin.as_str()),
-                    aspa_verification_state: aspa_json(rib),
-                });
+                routes.push(bgp_route_json(
+                    key.to_string(),
+                    rib,
+                    rpki,
+                    d_path_looped(domains, &rib.attr),
+                ));
             }
         }
 
@@ -2102,18 +2116,22 @@ fn write_bgp_entry_detail<V: BgpShowView>(
     writeln!(out, "BGP routing table entry for {}", prefix)?;
     writeln!(out, "Paths: ({} available)", ribs.len())?;
     for rib in ribs.iter() {
+        write_local_import(out, rib)?;
         // Display path identifier and router ID
         let best_marker = if rib.best_path { " best" } else { "" };
-        let internal_marker = if rib.typ == BgpRibType::IBGP {
+        let internal_marker = if rib.local_import.is_some() {
+            "local import"
+        } else if rib.typ == BgpRibType::IBGP {
             "internal"
         } else {
             "external"
         };
 
-        let from_addr = bgp
-            .peers()
-            .addr_of(rib.ident)
-            .map(|a| a.to_string())
+        let from_addr = rib
+            .local_import
+            .as_ref()
+            .map(|path| path.source.clone())
+            .or_else(|| bgp.peers().addr_of(rib.ident).map(|a| a.to_string()))
             .unwrap_or_else(|| "self".to_string());
         writeln!(
             out,
@@ -2635,7 +2653,8 @@ pub(super) fn show_adj_rib_routes<P: std::fmt::Display>(
 
                 route_list.push(BgpRouteJson {
                     prefix: key.to_string(),
-                    valid: true,
+                    local_import: local_import_json(rib),
+                    valid: rib.local_import.is_none(),
                     best: rib.best_path,
                     internal: rib.typ == BgpRibType::IBGP,
                     route_type: if rib.typ == BgpRibType::IBGP {
