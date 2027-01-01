@@ -13,10 +13,13 @@ sudo tests/local-vrf-import/fabric.sh >fabric.log
 
 - `forwarding.sh` needs iproute2, VRF, bridge, VXLAN, nftables, tcpdump,
   sysctl and iputils ping. It programs the routes, FDB and neighbors by
-  hand. Each probe checks IPv4 and IPv6 in both directions. In the logs
-  `h` is the connected host and `e` the remote exit. Inspect the table
-  dumps on stdout and decoded packets on stderr. The main-table and
-  stale-copy cases deliberately check that the unprotected path leaks.
+  hand. Both families are tested between the connected host (`h`) and
+  remote exit (`e`) in both directions. The exit also pings the firewall's
+  own tenant addresses with and without explicit host routes. Inspect
+  route lookups and table dumps on stdout and decoded packets on stderr.
+  The main-table, stale-copy and unguarded device-removal cases deliberately
+  check that traffic escapes. The removal test uses a separate veth pair
+  (`up2` and `backup`) that survives deletion of the internet VRF.
 - `fabric.sh` uses the staged zebra-rs and schema, tcpdump, tshark and two
   Docker containers with NET_ADMIN and SYS_ADMIN for FRR. It requires
   the local image `quay.io/frrouting/frr:10.4.1` and disables image pulls.

@@ -57,7 +57,9 @@ table 104009
   default via ::ffff:192.0.2.2 dev br104 onlink
 ```
 
-The 64 checks covered 16 conditions in both directions for both families.
+The 78 ping checks covered 18 conditions between the host and the exit
+in both directions for both families, plus three dual-stack probes from
+the exit to the firewall's tenant addresses.
 A forward-chain drop stopped
 both families. Moving only the source defaults and adjacency to VTEP 192.0.2.3
 and router MAC 02:00:00:00:00:03 kept the tenant routes unchanged.
@@ -74,14 +76,21 @@ vrf54 Out       198.51.100.1 > 10.0.0.2 echo reply
 | Experiment | VRF device | Copy of the resolved action |
 | --- | --- | --- |
 | Connected return and VXLAN default | Both families forward | Both families forward using LAN output and on-link bridge gateways directly |
+| Exit to the firewall’s own 10.0.0.1 and 2001:db8:1::1 | Both reachable | Both fail with only `dev lan`. Adding `10.0.0.1/32 dev vrf54` and `2001:db8:1::1/128 dev vrf54` in table 104009 restores delivery and preserves host connectivity |
 | Add a host blackhole only in the source VRF | Both families stop at the second lookup | Both continue via the selected default |
 | Remove source defaults, main unusable | Both stop | A stale copy can still reach the exit |
 | Firewall drop | Both stop | Both stop |
 
 With the device route still installed, adding usable defaults to main
 after source withdrawal restored connectivity. High-metric unreachable
-defaults in the source prevented this escape. Device removal also stopped
-the probes. The [existing guard](../../zebra-rs/src/fib/netlink/handle.rs#L268-L295)
+defaults in the source prevented this escape.
+
+Deleting `vrf104009` also removes the tenant's device default. With the
+table 54 guards removed, lookups from `lan` switched from `dev vrf104009`
+in table 54 to independent main-table defaults on `up2`. With a return
+path through this backup link, traffic passed in both directions for
+IPv4 and IPv6. Restoring only the unreachable defaults in **table 54**
+blocked both families. The [existing guard](../../zebra-rs/src/fib/netlink/handle.rs#L268-L295)
 covers IPv4 only. Global IPv6 guards would break current SRv6 resolution.
 
 **Decision for phase 4.** Implement a reference to the selected source
@@ -200,6 +209,18 @@ Keep this path independent of the RD-keyed VPN table.
   Require usable source forwarding for the same prefix. A BGP-only
   network with no underlying route must not attract traffic. Handle
   connected routes owned by the RIB independently of BGP installation.
+- For imported connected prefixes, distinguish attached hosts from
+  addresses owned by the firewall. Copy interface output for attached
+  hosts. For each permitted local address, install a more-specific
+  /32 or /128 through the owning VRF device so its local route delivers
+  the packet. Track address additions and removals, respect competing
+  destination routes, and remove exceptions when the import disappears.
+  Keep these exceptions local to forwarding. Do not originate extra
+  Type-5 routes for them.
+- Establish scoped fallback protection in the importing table for each
+  participating family before activating the leak. Keep it in place
+  across source withdrawal and device deletion. Test with an independent
+  main-table default and verify SRv6 reachability where supported.
 - Tie destination installation results to the candidate revision.
   Suppress advertisement until the selected leak has usable forwarding
   and installation succeeds. Ignore late acknowledgments. On failure,
@@ -231,7 +252,7 @@ group with its implementation change.
 | Config and policy | Round-trip multiple sources, self rejection, missing source, family isolation, same prefix from allowed and denied sources, exact defaults, host exclusions, additive community preservation, missing policy and live set edits |
 | Distribution | Both startup orders, late subscription, snapshot racing withdrawal, duplicate update, same RD across distinct sources, two sources with failover, source deletion and recreation, no stale replay |
 | Selection and loops | Connected, CE and remote Type-5 winners, local winner replacing a published path, reciprocal and three-node cycles, duplicate RT and explicit imports, final origin loss leaves no copies |
-| Forwarding | IPv4 and IPv6 connected and VXLAN paths, unresolved source, failed install, stale acknowledgment, next-hop replacement, device removal and recovery, no wrong-table fallback |
+| Forwarding | IPv4 and IPv6 attached hosts and firewall addresses, address changes, VXLAN paths, unresolved source, failed install, stale acknowledgment, next-hop replacement, device removal and recovery, no wrong-table fallback |
 | Export | Destination RD, RTs, VNI, VTEP and MAC, no source forwarding attributes, no VPN copy, per-family disable, export deny, missing device, NO_EXPORT to eBGP versus iBGP, initial dump and refresh |
 
 ### Namespace and interoperability tests

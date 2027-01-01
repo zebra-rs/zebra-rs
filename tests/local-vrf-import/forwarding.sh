@@ -79,24 +79,27 @@ f nft 'add rule inet probe forward meta l4proto { icmp, ipv6-icmp } counter'
 ip netns exec "$fw" tcpdump -lnnei any 'icmp or icmp6 or udp port 4789' >&2 &
 capture=$!
 sleep 0.5
+check_ping() {
+    local label=$1 expected=$2 family=$3 node=$4 result
+    shift 4
+    if "$node" ping "-$family" -c1 -W1 "$@" >/dev/null; then
+        result=reachable
+    else
+        [[ $? -eq 1 ]] || return 1
+        result=blocked
+    fi
+    echo "$label IPv$family from=$node $result"
+    [[ $result = "$expected" ]]
+}
 probe() {
-    local label=$1 expected=$2 result
-    for family in 4 6; do
-        local dst=198.51.100.1 src=10.0.0.2
-        if [[ $family = 6 ]]; then dst=2001:db8:2::1; src=2001:db8:1::2; fi
-        for node in h e; do
-            local args=("$dst")
-            if [[ $node = e ]]; then args=(-I "$dst" "$src"); fi
-            if "$node" ping "-$family" -c1 -W1 "${args[@]}" >/dev/null; then
-                result=reachable
-            else
-                [[ $? -eq 1 ]] || return 1
-                result=blocked
-            fi
-            echo "$label IPv$family from=$node $result"
-            [[ $result = "$expected" ]]
-        done
-    done
+    check_ping "$1" "$2" 4 h 198.51.100.1
+    check_ping "$1" "$2" 4 e -I 198.51.100.1 10.0.0.2
+    check_ping "$1" "$2" 6 h 2001:db8:2::1
+    check_ping "$1" "$2" 6 e -I 2001:db8:2::1 2001:db8:1::2
+}
+probe_firewall() {
+    check_ping "$1" "$2" 4 e -I 198.51.100.1 10.0.0.1
+    check_ping "$1" "$2" 6 e -I 2001:db8:2::1 2001:db8:1::1
 }
 dump() {
     for af in -4 -6; do
@@ -113,6 +116,7 @@ f ip route add table 104009 10.0.0.0/24 dev vrf54
 f ip -6 route add table 104009 2001:db8:1::/64 dev vrf54
 dump
 probe device reachable
+probe_firewall device-local reachable
 # Does importing a default also follow more-specific source-table decisions?
 shadow() {
     f ip route "$1" table 104009 blackhole 198.51.100.1/32
@@ -155,6 +159,15 @@ f ip route replace table 104009 10.0.0.0/24 dev lan
 f ip -6 route replace table 104009 2001:db8:1::/64 dev lan
 dump
 probe resolved reachable
+probe_firewall resolved-local blocked
+# The connected prefix covers hosts on lan. Only the owning VRF has
+# local routes for the firewall addresses on that interface.
+f ip route add table 104009 10.0.0.1/32 dev vrf54
+f ip -6 route add table 104009 2001:db8:1::1/128 dev vrf54
+probe_firewall resolved-local-host-route reachable
+probe resolved-with-host-routes reachable
+f ip route del table 104009 10.0.0.1/32
+f ip -6 route del table 104009 2001:db8:1::1/128
 shadow add
 probe resolved-shadow reachable
 shadow del
@@ -178,10 +191,41 @@ f ip route replace table 54 default dev vrf104009
 f ip -6 route replace table 54 default dev vrf104009
 f ip route replace table 104009 10.0.0.0/24 dev vrf54
 f ip -6 route replace table 104009 2001:db8:1::/64 dev vrf54
+# Give main an independent exit. Deleting the VRF cannot remove this
+# link or its gateways. Remove the guards from the copy-withdrawal test.
+f ip link add up2 type veth peer name backup netns "$exitns"
+f ip link set up2 up
+e ip link set backup up
+f ip addr add 203.0.113.1/24 dev up2
+e ip addr add 203.0.113.2/24 dev backup
+f ip addr add 2001:db8:3::1/64 dev up2
+e ip addr add 2001:db8:3::2/64 dev backup
+f ip route replace default via 203.0.113.2 dev up2
+f ip -6 route replace default via 2001:db8:3::2 dev up2
+f ip route del table 54 unreachable default metric 4278198272
+f ip -6 route del table 54 unreachable default metric 4278198272
+check_tenant_egress() {
+    local expected=$1 v4 v6
+    v4=$(f ip route get 198.51.100.1 from 10.0.0.2 iif lan)
+    v6=$(f ip -6 route get 2001:db8:2::1 from 2001:db8:1::2 iif lan)
+    printf '%s\n' "$v4" "$v6"
+    [[ " $v4 " = *" dev $expected "* && " $v6 " = *" dev $expected "* ]]
+}
+check_tenant_egress vrf104009
 probe before-removal reachable
 f ip link del vrf104009
+check_tenant_egress up2
+# Give the backup link a return path for the end-to-end probes. Keep
+# this path unchanged while testing the effect of the table 54 guards.
+e ip route replace 10.0.0.0/24 via 203.0.113.1 dev backup
+e ip -6 route replace 2001:db8:1::/64 via 2001:db8:3::1 dev backup
+f ip route add table main 10.0.0.0/24 dev vrf54
+f ip -6 route add table main 2001:db8:1::/64 dev vrf54
 dump
-probe removed blocked
+probe removed-unguarded reachable
+f ip route add table 54 unreachable default metric 4278198272
+f ip -6 route add table 54 unreachable default metric 4278198272
+probe removed-guarded blocked
 sleep 0.3
 kill -0 "$capture"
 echo "PASS: forwarding observations matched"
