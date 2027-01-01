@@ -378,9 +378,23 @@ fn del_ao(
     send_id: u8,
     recv_id: u8,
 ) -> io::Result<()> {
+    let mut addr: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    fill_sockaddr(&mut addr, peer_ip);
+    let prefix = prefixlen.unwrap_or(if peer_ip.is_ipv4() { 32 } else { 128 });
+    del_ao_of(fd, addr, prefix, send_id, recv_id)
+}
+
+#[cfg(target_os = "linux")]
+fn del_ao_of(
+    fd: RawFd,
+    addr: libc::sockaddr_storage,
+    prefix: u8,
+    send_id: u8,
+    recv_id: u8,
+) -> io::Result<()> {
     let mut del: TcpAoDel = unsafe { mem::zeroed() };
-    fill_sockaddr(&mut del.addr, peer_ip);
-    del.prefix = prefixlen.unwrap_or(if peer_ip.is_ipv4() { 32 } else { 128 });
+    del.addr = addr;
+    del.prefix = prefix;
     del.sndid = send_id;
     del.rcvid = recv_id;
 
@@ -533,42 +547,110 @@ impl AoConfig {
 }
 
 #[cfg(target_os = "linux")]
-const TCP_AO_INFO: libc::c_int = 40;
+const TCP_AO_GET_KEYS: libc::c_int = 41;
+#[cfg(target_os = "linux")]
+const TCP_AO_GET_CURRENT: u16 = 1 << 0;
+#[cfg(target_os = "linux")]
+const TCP_AO_GET_RNEXT: u16 = 1 << 1;
+#[cfg(target_os = "linux")]
+const TCP_AO_GET_ALL: u16 = 1 << 2;
 
-// struct tcp_ao_info_opt from <linux/tcp.h>.
+// struct tcp_ao_getsockopt from <linux/tcp.h>.
 #[cfg(target_os = "linux")]
 #[repr(C, align(8))]
-struct TcpAoInfo {
-    flags: u32,
-    reserved2: u16,
-    current_key: u8,
-    rnext: u8,
-    counters: [u64; 5],
+#[derive(Clone, Copy)]
+struct TcpAoGet {
+    addr: libc::sockaddr_storage,
+    alg_name: [u8; TCP_AO_ALG_NAME_MAX],
+    key: [u8; TCP_AO_MAXKEYLEN],
+    nkeys: u32,
+    flags: u16,
+    sndid: u8,
+    rcvid: u8,
+    prefix: u8,
+    maclen: u8,
+    keyflags: u8,
+    keylen: u8,
+    ifindex: i32,
+    pkt_good: u64,
+    pkt_bad: u64,
 }
 
-/// Whether the connection `fd` is under TCP-AO: an accepted one is when
-/// its SYN was signed with a key the listener had. The listener takes a
-/// SYN that is not when it has no key for the address it is from, and the
-/// kernel has ENOENT for the accepted socket then.
 #[cfg(target_os = "linux")]
-pub fn is_under_ao(fd: RawFd) -> bool {
-    let mut info: TcpAoInfo = unsafe { mem::zeroed() };
-    let mut len = mem::size_of::<TcpAoInfo>() as libc::socklen_t;
-    let ret = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            TCP_AO_INFO,
-            &mut info as *mut TcpAoInfo as *mut libc::c_void,
-            &mut len,
-        )
+impl TcpAoGet {
+    fn is(&self, key: &ResolvedAoKey) -> bool {
+        let alg = self.alg_name.split(|b| *b == 0).next().unwrap_or_default();
+        alg == key.alg_name.as_bytes()
+            && self.key[..usize::from(self.keylen).min(TCP_AO_MAXKEYLEN)] == key.key_material[..]
+            && (self.sndid, self.rcvid) == (key.send_id, key.recv_id)
+            && (self.keyflags & TCP_AO_KEYF_EXCLUDE_OPT == 0) == key.include_tcp_options
+    }
+}
+
+/// The TCP-AO keys of the socket `fd`. `ENOENT` when it is not under
+/// TCP-AO.
+#[cfg(target_os = "linux")]
+fn ao_keys(fd: RawFd) -> io::Result<Vec<TcpAoGet>> {
+    let mut room = 8;
+    loop {
+        let mut keys: Vec<TcpAoGet> = vec![unsafe { mem::zeroed() }; room];
+        keys[0].nkeys = room as u32;
+        keys[0].flags = TCP_AO_GET_ALL;
+        // The length is that of one entry; `nkeys` has how many there are.
+        let mut len = mem::size_of::<TcpAoGet>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                TCP_AO_GET_KEYS,
+                keys.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let found = keys[0].nkeys as usize;
+        if found <= room {
+            keys.truncate(found);
+            return Ok(keys);
+        }
+        room = found;
+    }
+}
+
+/// Hold the accepted connection `fd` to `key`: an error unless it was made
+/// under that key, and no other can be used on it from here on.
+///
+/// The kernel takes a SYN that is not signed when the listener has no key
+/// for the address it is from, and one signed with any of the keys that
+/// it has for it. With a listen range around a neighbor that is the key
+/// of the range too, which others have; and the accepted socket is given
+/// all of them.
+#[cfg(target_os = "linux")]
+pub fn hold_to_key(fd: RawFd, key: &ResolvedAoKey) -> io::Result<()> {
+    let keys = ao_keys(fd)?;
+    // RNext_key is the one the SYN was signed with, and Current_key the
+    // one it asked to be answered with.
+    let used = |flag| {
+        keys.iter()
+            .any(|held| held.flags & flag != 0 && held.is(key))
     };
-    ret == 0
+    if !used(TCP_AO_GET_RNEXT) || !used(TCP_AO_GET_CURRENT) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the connection is under another TCP-AO key",
+        ));
+    }
+    for other in keys.iter().filter(|held| !held.is(key)) {
+        del_ao_of(fd, other.addr, other.prefix, other.sndid, other.rcvid)?;
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn is_under_ao(_fd: i32) -> bool {
-    false
+pub fn hold_to_key(_fd: i32, _key: &ResolvedAoKey) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Have the listener `fd` hold `want` for the SYNs of `addr`, and no key

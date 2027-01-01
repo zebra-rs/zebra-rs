@@ -2146,15 +2146,17 @@ impl Peer {
     }
 
     /// Whether `stream`, a connection this neighbor opened, is not taken:
-    /// with `tcp-ao`, one that is not under it. The listener lets such a
-    /// connection in whenever it has no key for the address it is from:
-    /// there is none to use, it could not be put on the listener, or the
+    /// with `tcp-ao`, one that is not under the key to use. The listener
+    /// lets such a connection in when it has no key for the address it is
+    /// from (there is none to use, it could not be put there, or the
     /// neighbor of an interface has another link-local address than the
-    /// one it is known by.
+    /// one it is known by), and when it has another one for it too, as
+    /// that of a listen range.
     fn refuses(&self, stream: &TcpStream) -> bool {
         use std::os::fd::AsRawFd;
+        let key = self.config.transport.resolved_ao_key.as_ref();
         self.has_tcp_ao()
-            && (self.ao_key_pending() || !super::auth::is_under_ao(stream.as_raw_fd()))
+            && key.is_none_or(|key| super::auth::hold_to_key(stream.as_raw_fd(), key).is_err())
     }
 
     /// Whether an `update-source <interface>` applies to this neighbor.
@@ -4999,7 +5001,7 @@ pub(super) fn handle_peer_connection(
         if peer.refuses(&stream) {
             bgp_fsm_trace!(
                 peer,
-                "bgp: refusing connection — tcp-ao is configured and it is not under a key",
+                "bgp: refusing connection — tcp-ao is configured and it is not under the key to use",
             );
             drop(stream);
             return None;
@@ -5108,7 +5110,7 @@ pub(super) fn try_dynamic_accept(
     let (range_prefix, range) = bgp.dynamic_neighbors.lpm_match(&peer_addr)?;
     let group_name = range.neighbor_group.as_ref()?.clone();
     let remote_as = super::neighbor_group::group_remote_as(bgp, &group_name)?;
-    // With `tcp-ao`, a connection that is not under a key is refused as
+    // With `tcp-ao`, a connection that is not under the key is refused as
     // that of a configured neighbor is (`Peer::refuses`): before there is
     // a neighbor for it, which would take one of the slots.
     let ao_key = match bgp
@@ -5120,7 +5122,10 @@ pub(super) fn try_dynamic_accept(
         Some(ao) => {
             use std::os::fd::AsRawFd;
             let key = ao.resolve(&bgp.key_chains);
-            if key.is_none() || !super::auth::is_under_ao(stream.as_raw_fd()) {
+            if key
+                .as_ref()
+                .is_none_or(|key| super::auth::hold_to_key(stream.as_raw_fd(), key).is_err())
+            {
                 return Some(stream);
             }
             key

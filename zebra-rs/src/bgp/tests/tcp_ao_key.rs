@@ -97,13 +97,21 @@ fn add_peer(bgp: &mut Bgp, state: State) -> IpAddr {
 /// A connection with both ends under the one key of [`chain`], or `None`
 /// on a kernel that has no TCP-AO.
 async fn connection_under_ao(material: &str) -> Option<(TcpStream, TcpStream)> {
-    use std::os::fd::AsRawFd;
-    let local: IpAddr = "127.0.0.1".parse().unwrap();
     let key = resolved(material);
-    let put = |fd, send_id, recv_id| {
-        set_tcp_ao_key(
+    connection_with(&[("127.0.0.1/32", &key)], &key).await
+}
+
+/// A connection to a listener with the keys `held`, each for a prefix,
+/// that is dialed under `key`.
+async fn connection_with(
+    held: &[(&str, &ResolvedAoKey)],
+    key: &ResolvedAoKey,
+) -> Option<(TcpStream, TcpStream)> {
+    use std::os::fd::AsRawFd;
+    let put = |fd, prefix: &str, key: &ResolvedAoKey, send_id, recv_id| {
+        set_tcp_ao_key_prefix(
             fd,
-            local,
+            prefix.parse().unwrap(),
             key.alg_name,
             &key.key_material,
             send_id,
@@ -112,12 +120,16 @@ async fn connection_under_ao(material: &str) -> Option<(TcpStream, TcpStream)> {
         )
     };
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    if let Err(e) = put(listener.as_raw_fd(), key.send_id, key.recv_id) {
-        assert_eq!(e.raw_os_error(), Some(libc::ENOPROTOOPT), "{e}");
-        return None;
+    for (prefix, key) in held {
+        let put = put(listener.as_raw_fd(), prefix, key, key.send_id, key.recv_id);
+        if let Err(e) = put {
+            assert_eq!(e.raw_os_error(), Some(libc::ENOPROTOOPT), "{e}");
+            return None;
+        }
     }
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
-    put(socket.as_raw_fd(), key.recv_id, key.send_id).unwrap();
+    let fd = socket.as_raw_fd();
+    put(fd, "127.0.0.1/32", key, key.recv_id, key.send_id).unwrap();
     let client = socket
         .connect(listener.local_addr().unwrap())
         .await
@@ -359,4 +371,40 @@ async fn the_key_of_an_unnumbered_neighbor_follows_its_address() {
     }
     del_tcp_ao_key(fd, "fe80::2".parse().unwrap(), 1, 2).expect_err("not the old one");
     del_tcp_ao_key(fd, "fe80::3".parse().unwrap(), 1, 2).expect("the new one");
+}
+
+/// The listener also takes a connection under the key of a listen range
+/// the neighbor's address is in. That is not the neighbor's key, and who
+/// has it is not the neighbor.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_connection_under_another_key_is_refused() {
+    use std::os::fd::AsRawFd;
+    let own = resolved("secret");
+    // With IDs of its own, and with those of the neighbor's key, which
+    // the listener can only have one of.
+    let range = ResolvedAoKey {
+        send_id: 7,
+        recv_id: 8,
+        ..resolved("range")
+    };
+    let same_ids = resolved("range");
+    let net = "127.0.0.0/8";
+    let both = [("127.0.0.1/32", &own), (net, &range)];
+    for (held, key, taken) in [
+        (&both[..], &range, false),
+        (&[(net, &same_ids)][..], &same_ids, false),
+        (&both[..], &own, true),
+    ] {
+        let Some((_client, server)) = connection_with(held, key).await else {
+            return;
+        };
+        let fd = server.as_raw_fd();
+        assert_eq!(hold_to_key(fd, &own).is_ok(), taken, "{key:?}");
+        if taken {
+            // The key of the range cannot be used on it later either.
+            let range = net.parse().unwrap();
+            del_tcp_ao_key_prefix(fd, range, 7, 8).expect_err("not there");
+        }
+    }
 }
