@@ -98,6 +98,18 @@
         * `router bgp vrf <name> evpn` moved to `router bgp vrf <name>
           afi-safi evpn`. The old path is still accepted, with a
           warning, and `save` writes the new one
+        * A neighbor with `tcp-ao` has no session without a key.
+          Before, one whose key-chain did not exist or had no usable
+          key came up without authentication, and such a session goes
+          down with this release. `show bgp neighbor` says so: `no
+          usable key`
+        * A connection is taken under the neighbor's own TCP-AO key
+          only, no longer under that of a listen range around its
+          address
+        * A key of a key-chain that has no algorithm or no key string
+          is skipped, and the next one is used to send
+        * A build with the `sonic` feature reads a value in double
+          quotes without the quotes, as other builds do
         * A configuration saved in the block format can have values in
           double quotes, which an older release does not read
           correctly. Keep a copy of the file if you may go back
@@ -243,6 +255,13 @@
           `redistribute kernel` went on announcing a container that
           was gone
     - note: |
+        ### BGP: TCP-AO
+        * `show bgp neighbor` names the key-chain and the IDs of the
+          key in use, or says that there is none
+        * The key of an unnumbered neighbor is used, and follows a
+          change of its address. A neighbor in a VRF and a listener
+          that is opened again have their keys
+    - note: |
         ### OSPF
         * Other implementations see zebra-rs as an ABR and an ASBR,
           and use its summary and external routes (OSPFv2). Checked
@@ -292,6 +311,14 @@
           `65002_`. A value with a `;`, `{` or `}` is now in double
           quotes. In JSON and YAML a `\` or a `"` in a value made the
           file unreadable
+        * Key-chains: a key can have a lifetime (`lifetime
+          send-accept-lifetime` with `start-date-time`, and
+          `end-date-time` or `duration`), for OSPFv2, OSPFv3, IS-IS,
+          BGP TCP-AO and RPKI. All routers then change keys at the
+          same time. OSPF and IS-IS keep their adjacencies, and a BGP
+          or RPKI session is made again under the next key. The last
+          key is used after its end, with a warning. `show key-chains`
+          has the state of each key
         * Debian 13 (trixie) packages for amd64 and arm64 (contributed
           by @majst01)
         * Book: every configuration example was checked against the
