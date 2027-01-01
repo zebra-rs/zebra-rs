@@ -39,6 +39,7 @@ use rtr_packet::{Packet, RTR_PORT, Version};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::bgp::auth::AoConfig;
+use crate::bgp::auth::rollover::{AoKeys, can_follow};
 use crate::config::{Args, ConfigOp};
 use crate::policy::{self, KeyChainScope, PolicyRx, PolicyType};
 use crate::rib::api::RibRx;
@@ -268,6 +269,8 @@ impl CacheConfig {
 /// An open connection, or one being opened.
 struct Conn {
     id: u64,
+    /// It has reported itself open.
+    open: bool,
     tx: UnboundedSender<ConnCmd>,
 }
 
@@ -342,6 +345,22 @@ impl Cache {
             aspas: self.aspas,
             providers: self.providers,
         }
+    }
+
+    /// Have the open connection go over to the keys `keys`, when it was
+    /// opened as `now` says but for the key, and can. Whether it does.
+    fn follow(&self, now: &Dial, keys: Option<AoKeys>) -> bool {
+        let (Some(was), Some(conn), Some(keys)) = (&self.dial, &self.conn, keys) else {
+            return false;
+        };
+        let but_for_the_key = Dial {
+            ao: was.ao.clone(),
+            ..now.clone()
+        };
+        conn.open
+            && *was == but_for_the_key
+            && was.ao.as_ref().is_some_and(|ao| can_follow(ao, &keys.key))
+            && conn.tx.send(ConnCmd::Keys(keys)).is_ok()
     }
 
     fn conn_is(&self, id: u64) -> bool {
@@ -544,7 +563,9 @@ impl Rpki {
     /// With nothing to wait for it has a session. One that is to start
     /// anew asks for everything; one whose way to the same cache changed
     /// (the source address, the key, the VRF's device) opens a new
-    /// connection and asks for what changed since the serial it holds.
+    /// connection and asks for what changed since the serial it holds. An
+    /// open connection goes over to another key as it is, if the key has
+    /// IDs of its own ([`crate::bgp::auth::rollover`]).
     /// A cache that waits has none, and what it sent stays in use until
     /// Expire.
     fn settle(&mut self, cache: &mut Cache, now: Instant) {
@@ -556,11 +577,18 @@ impl Rpki {
             }
             Ok(dial) => {
                 cache.waiting = None;
+                let anew = std::mem::take(&mut cache.anew);
+                let keys = cache
+                    .entry
+                    .ao
+                    .as_ref()
+                    .and_then(|ao| ao.keys(&self.key_chains, chrono::Utc::now()));
                 let same = cache.dial.as_ref() == Some(&dial);
+                let follows = !anew && cache.follow(&dial, keys);
                 cache.dial = Some(dial);
-                if std::mem::take(&mut cache.anew) {
+                if anew {
                     cache.session.restart(now)
-                } else if same {
+                } else if same || follows {
                     Vec::new()
                 } else {
                     let mut actions = cache.session.stop();
@@ -638,8 +666,7 @@ impl Rpki {
     }
 
     /// One message of the policy task, at `now`: a key chain a cache
-    /// names was made, changed or deleted. A session under a key that is
-    /// no longer the chain's is made again under the one that is.
+    /// names was made, changed or deleted.
     pub fn policy_msg(&mut self, now: Instant, msg: PolicyRx) {
         let PolicyRx::KeyChain {
             name, key_chain, ..
@@ -816,6 +843,9 @@ impl Rpki {
         };
         self.with_cache(&name, now, |rpki, cache| match event {
             ConnEvent::Open => {
+                if let Some(conn) = &mut cache.conn {
+                    conn.open = true;
+                }
                 let actions = cache.session.connected(now);
                 rpki.act(cache, actions, now);
             }
@@ -864,7 +894,11 @@ impl Rpki {
                     let id = self.next_conn;
                     self.next_conn += 1;
                     let tx = (self.connector)(id, dial, self.conn_tx.clone());
-                    cache.conn = Some(Conn { id, tx });
+                    cache.conn = Some(Conn {
+                        id,
+                        open: false,
+                        tx,
+                    });
                 }
                 Action::Send(packet) => {
                     self.trace_packet(cache, "send", &packet);

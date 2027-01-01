@@ -11,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::watch;
 
 use bgp_packet::*;
 use ipnet::{Ipv4Net, Ipv6Net};
@@ -1469,6 +1470,11 @@ pub struct Peer {
     /// normal lane, so [`fsm_holdtimer_expires`] must judge liveness
     /// by receive time, not by processing time.
     pub last_rx_ms: Arc<AtomicU64>,
+    /// The TCP-AO keys the key chain has for the session, for the reader
+    /// of its connection to follow (`auth::rollover`).
+    pub ao_keys: watch::Sender<Option<super::auth::rollover::AoKeys>>,
+    /// What the reader tells of a key the connection is to leave.
+    pub ao_still_under: super::auth::rollover::StillUnder,
     pub config: PeerConfig,
     pub cap_send: BgpCap,
     pub cap_recv: BgpCap,
@@ -1736,6 +1742,8 @@ impl Peer {
             counter: [PeerCounter::default(); BgpType::Max as usize],
             ptx: tx.clone(),
             last_rx_ms: Arc::new(AtomicU64::new(0)),
+            ao_keys: watch::Sender::new(None),
+            ao_still_under: Default::default(),
             tx,
             remote_id: Ipv4Addr::UNSPECIFIED,
             local_identifier: None,
@@ -4234,14 +4242,24 @@ pub async fn peer_read(
     last_rx: Arc<AtomicU64>,
     traffic: Arc<super::snmp::Traffic>,
     name: String,
+    mut ao: Option<super::auth::rollover::Follow>,
 ) {
+    let fd = std::os::fd::AsRawFd::as_raw_fd(read_half.as_ref());
     let event_conn_fail = async |ident, conn| {
         let _ = tx.send(Message::Event(ident, Event::ConnFail(conn))).await;
     };
 
     let mut buf = BytesMut::with_capacity(BGP_EXTENDED_PACKET_LEN * 3);
     loop {
-        match read_half.read_buf(&mut buf).await {
+        let read = tokio::select! {
+            read = read_half.read_buf(&mut buf) => read,
+            why = async { ao.as_mut().unwrap().run(fd).await }, if ao.is_some() => {
+                tracing::warn!(peer = name, "bgp: {why}, the session is reset");
+                event_conn_fail(ident, conn).await;
+                return;
+            }
+        };
+        match read {
             Ok(read_len) => {
                 if read_len == 0 {
                     event_conn_fail(ident, conn).await;
@@ -4333,6 +4351,22 @@ pub fn peer_start_reader(
     let last_rx = peer.last_rx_ms.clone();
     last_rx.store(monotonic_ms(), Ordering::Relaxed);
     let name = peer.display_name();
+    // A connection of a neighbor with `tcp-ao` is under its key: it was
+    // dialed or taken under it, and is reset when that changes before the
+    // session is up.
+    let key = peer.config.transport.resolved_ao_key.clone();
+    let ao = key.filter(|_| peer.has_tcp_ao()).map(|key| {
+        let still_under = peer.ao_still_under.clone();
+        super::auth::rollover::Follow {
+            rollover: super::auth::rollover::Rollover::new(
+                name.clone(),
+                peer.address,
+                key,
+                still_under,
+            ),
+            keys: peer.ao_keys.subscribe(),
+        }
+    });
     Task::spawn(async move {
         peer_read(
             ident,
@@ -4344,6 +4378,7 @@ pub fn peer_start_reader(
             last_rx,
             traffic,
             name,
+            ao,
         )
         .await;
     })

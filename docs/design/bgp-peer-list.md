@@ -527,11 +527,9 @@ un-reconfigured side reflects it asynchronously, which races a fixed
 wait. Note `@bgp_tcp_md5_auth` is CI-excluded (BDD is), so run the
 transport-auth features locally when touching auth/transport.
 
-**Deferred (TCP-AO, not blocking).** The bounce is a *hard* rekey.
-`AoConfig::resolve()` picks the lowest key-id of the keys in their
-lifetime, and the policy actor sends the chain again when that changes
-(time-scheduled rollover within a chain). One follow-up remains: RFC 5925
-graceful in-session rekey via `RNextKeyID` MKT rollover — swap the
-active key without dropping the session. It is a refinement; the
-listener-based model with a bounce is correct and complete for the
-single-key chains that are the common case.
+**Key change (TCP-AO).** `AoConfig::keys()` picks the lowest key-id of the
+keys in their lifetime, and the policy actor sends the chain again when
+that changes. An Established session goes over to the new key through
+`RNextKeyID` (`bgp/auth/rollover.rs`, run by the reader task, which owns
+the socket); it is bounced when the new key shares an ID with the old one,
+and a connection that is not Established yet always is.

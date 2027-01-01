@@ -153,6 +153,9 @@ fn sent(dial: &mut Dial) -> Vec<String> {
             // The hold is the connection's from here, and is dropped
             // with this: what the task itself kept is still held.
             Ok(ConnCmd::Hold(_)) => out.push("hold".to_string()),
+            Ok(ConnCmd::Keys(keys)) => {
+                out.push(format!("key {} of {}", keys.key.send_id, keys.accept.len()))
+            }
             Err(TryRecvError::Empty) => return out,
             Err(TryRecvError::Disconnected) => {
                 out.push("closed".to_string());
@@ -1606,7 +1609,7 @@ fn a_cache_with_tcp_ao_is_never_dialed_without_its_key() {
     // Told of the chain again as it is: the session goes on.
     lab.key_chain(3, "RTR", Some(chain(1, "secret")));
     assert!(lab.dials().is_empty());
-    assert_eq!(sent(&mut dial), NONE);
+    assert_eq!(sent(&mut dial), ["key 5 of 1"]);
     // A chain it did not ask about is not looked at.
     lab.key_chain(3, "OTHER", Some(chain(1, "other")));
     assert!(lab.rpki.key_chains.keys().eq(["RTR"]));
@@ -1687,6 +1690,52 @@ fn a_cache_with_tcp_ao_is_never_dialed_without_its_key() {
     assert_eq!(dial.how.ao, None);
     lab.open(12, &dial);
     assert_eq!(sent(&mut dial), ["send v2 Serial Query session 7 serial 1"]);
+}
+
+/// An open connection goes over to a key with other IDs, and the session
+/// does not notice. One that is not open yet is given up for another.
+#[test]
+fn an_open_connection_changes_its_key() {
+    // A key whose SendID and RecvID are its key ID.
+    let chain = |id: u8, secret: &str| {
+        let mut chain = chain(id.into(), secret);
+        let key = chain.keys.get_mut(&id.into()).unwrap();
+        (key.send_id, key.recv_id) = (Some(id), Some(id));
+        chain
+    };
+    let mut lab = Lab::new();
+    lab.set("c1 address 192.0.2.1");
+    lab.set("c1 tcp-ao/key-chain RTR");
+    lab.commit(0);
+    lab.key_chain(1, "RTR", Some(chain(5, "five")));
+    let mut dial = lab.dial();
+    lab.key_chain(2, "RTR", Some(chain(4, "four")));
+    assert_eq!(sent(&mut dial), ["closed"]);
+    let mut dial = lab.dial();
+    assert_eq!(
+        dial.how.ao,
+        Some(ResolvedAoKey {
+            send_id: 4,
+            recv_id: 4,
+            ..key("four")
+        })
+    );
+    lab.first_answer(2, &mut dial, &[a()]);
+
+    let mut both = chain(4, "four");
+    both.keys.extend(chain(3, "three").keys);
+    lab.key_chain(3, "RTR", Some(both));
+    assert_eq!(sent(&mut dial), ["key 3 of 2"]);
+    lab.key_chain(4, "RTR", Some(chain(3, "three")));
+    assert_eq!(sent(&mut dial), ["key 3 of 1"]);
+    assert!(lab.dials().is_empty());
+    assert_eq!(lab.table(), [format!("{A} c1")]);
+
+    // Something else than the key with it: a new connection.
+    lab.set("c1 source-address 192.0.2.9");
+    lab.commit(5);
+    assert_eq!(sent(&mut dial), ["closed"]);
+    assert_eq!(lab.dials().len(), 1);
 }
 
 /// The key of a chain is its lowest key that TCP-AO can use... as a BGP

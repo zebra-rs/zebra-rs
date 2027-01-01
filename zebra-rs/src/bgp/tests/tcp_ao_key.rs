@@ -230,7 +230,11 @@ async fn what_a_key_asks_of_a_session() {
         let addr = add_peer(&mut bgp, state);
         let peer = bgp.peers.get_mut(&addr).unwrap();
         peer.config.transport.resolved_ao_key = had;
-        let asked = adopt_key(peer, now.clone());
+        let keys = now.clone().map(|key| AoKeys {
+            accept: vec![key.clone()],
+            key,
+        });
+        let asked = adopt_key(peer, keys);
         assert_eq!(peer.config.transport.resolved_ao_key, now);
         asked
     };
@@ -238,8 +242,20 @@ async fn what_a_key_asks_of_a_session() {
     assert_eq!(had(State::Active, None, key("a")), Start);
     assert_eq!(had(State::Active, None, None), Nothing);
     assert_eq!(had(State::Idle, None, key("a")), Nothing);
-    // A session does not outlive its key,
+    // A session goes over to a key with IDs of its own. One that is not up
+    // yet does not, and none does to a key with an ID of the old one,
+    let other = key("b").map(|key| ResolvedAoKey {
+        send_id: 7,
+        recv_id: 8,
+        ..key
+    });
+    assert_eq!(had(State::Established, key("a"), other.clone()), Nothing);
+    assert_eq!(had(State::OpenConfirm, key("a"), other.clone()), Reset);
+    assert_eq!(had(State::Connect, key("a"), other.clone()), Reset);
+    let half = other.map(|key| ResolvedAoKey { recv_id: 2, ..key });
+    assert_eq!(had(State::Established, key("a"), half), Reset);
     assert_eq!(had(State::Established, key("a"), key("b")), Reset);
+    // nor outlives its last one,
     assert_eq!(had(State::Established, key("a"), None), Reset);
     assert_eq!(had(State::Connect, key("a"), None), Reset);
     // nor does one without a key go on once `tcp-ao` is there.
@@ -257,8 +273,8 @@ async fn a_passive_neighbor_is_not_started() {
     let addr = add_peer(&mut bgp, State::Active);
     let peer = bgp.peers.get_mut(&addr).unwrap();
     peer.config.transport.passive = true;
-    let key = ao().resolve(&[("K".to_string(), chain("a"))].into(), chrono::Utc::now());
-    assert_eq!(adopt_key(peer, key), AoAdopted::Nothing);
+    let keys = ao().keys(&[("K".to_string(), chain("a"))].into(), chrono::Utc::now());
+    assert_eq!(adopt_key(peer, keys), AoAdopted::Nothing);
 }
 
 /// The same for a `listen-range`: a connection no key covers makes no
@@ -296,8 +312,8 @@ async fn a_listen_range_without_a_key_takes_no_connection() {
     let state = peer.state;
     assert_ne!(state, State::Active);
     let peer = bgp.peers.get_mut(&addr).unwrap();
-    let key = ao().resolve(&bgp.key_chains, chrono::Utc::now());
-    assert_eq!(adopt_key(peer, key), AoAdopted::Nothing);
+    let keys = ao().keys(&bgp.key_chains, chrono::Utc::now());
+    assert_eq!(adopt_key(peer, keys), AoAdopted::Nothing);
 }
 
 /// The key on the listener is the one asked for, with the same IDs or
@@ -489,4 +505,71 @@ async fn a_segment_under_another_key_is_refused() {
     client.write_all(b"not the neighbor").await.unwrap();
     server.readable().await.unwrap();
     hold_to_key(server.as_raw_fd(), &own).expect_err("under the key of the range");
+}
+
+/// An established session asks for the new key of its chain in what it
+/// sends. Told of one it cannot go over to, it ends.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_session_goes_over_to_the_next_key() {
+    use crate::bgp::{Message, peer::Event};
+    use std::os::fd::AsRawFd;
+    use std::time::Duration;
+    let mut bgp = bgp();
+    bgp.key_chains.insert("K".to_string(), chain("secret"));
+    let addr = add_peer(&mut bgp, State::Active);
+    apply_ao_refresh_all(&mut bgp);
+    // The neighbor is at the address its connection is from.
+    let Some((client, server)) = connection_under_ao("secret").await else {
+        return;
+    };
+    bgp.peers.get_mut(&addr).unwrap().address = "127.0.0.1".parse().unwrap();
+    assert!(handle_peer_connection(&mut bgp.peers, addr, None, server).is_none());
+    let peer = bgp.peers.get_mut(&addr).unwrap();
+    assert_eq!(peer.state, State::OpenSent);
+    peer.state = State::Established;
+
+    let next = ResolvedAoKey {
+        send_id: 7,
+        recv_id: 8,
+        ..resolved("next")
+    };
+    // The other end has it with the IDs the other way round.
+    let fd = client.as_raw_fd();
+    let local = "127.0.0.1".parse().unwrap();
+    set_tcp_ao_key(fd, local, next.alg_name, b"next", 8, 7, true).unwrap();
+    let only = |key: &ResolvedAoKey| AoKeys {
+        key: key.clone(),
+        accept: vec![key.clone()],
+    };
+    assert_eq!(adopt_key(peer, Some(only(&next))), AoAdopted::Nothing);
+    let mut signs_with = 0;
+    for _ in 0..50 {
+        let keys = ao_keys(fd).unwrap();
+        let current = keys.iter().find(|key| key.flags & TCP_AO_GET_CURRENT != 0);
+        signs_with = current.unwrap().sndid;
+        if signs_with == 8 {
+            break;
+        }
+        // Rather than wait for a probe.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        crate::bgp::peer::peer_send_keepalive(peer);
+    }
+    assert_eq!(signs_with, 8);
+
+    let same_ids = ResolvedAoKey {
+        key_material: b"other".to_vec(),
+        ..next
+    };
+    peer.ao_keys.send_replace(Some(only(&same_ids)));
+    let failed = async {
+        loop {
+            if let Some(Message::Event(_, Event::ConnFail(_))) = bgp.rx.recv().await {
+                break;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), failed)
+        .await
+        .expect("the connection is given up");
 }

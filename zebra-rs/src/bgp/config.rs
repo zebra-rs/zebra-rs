@@ -5496,13 +5496,12 @@ fn config_peer_tcp_md5_encoding(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> 
 /// Called from every TCP-AO callback (peer-side and key-chain-side)
 /// after the change has been absorbed into `Bgp`.
 ///
-/// A live (non-Idle) session whose *resolved* key materially changes —
-/// new algorithm, key material, SendID/RecvID, or include-tcp-options —
-/// is bounced with `Event::Stop`. The MKT is installed on the listener
-/// and inherited by the established child socket, so re-installing a
-/// rotated key here does not reset the connection by itself; without the
-/// bounce the session would keep authenticating with the old key until
-/// the hold timer expired. This single, delta-gated check covers every
+/// An Established session whose *resolved* key changes to one with other
+/// IDs goes over to it (`auth::rollover`). Any other live (non-Idle)
+/// session whose key materially changes — new algorithm, key material,
+/// SendID/RecvID, or include-tcp-options — is bounced with `Event::Stop`:
+/// a key re-installed on the listener does not reach the connection, which
+/// would go on under the old one. This single, delta-gated check covers every
 /// caller: a per-neighbor key-chain *name* change, a key-chain *content*
 /// rotation pushed through the policy actor, and an include-tcp-options
 /// edit all funnel through here, and repeated calls are idempotent (the
@@ -5535,7 +5534,7 @@ pub(super) fn apply_ao_refresh_all(bgp: &mut Bgp) {
             .transport
             .ao_config
             .as_ref()
-            .and_then(|ao| ao.resolve(&key_chains, chrono::Utc::now()));
+            .and_then(|ao| ao.keys(&key_chains, chrono::Utc::now()));
         adopted.push((ident, adopt_key(peer, resolved)));
     }
     super::dynamic_neighbors::reconcile_listener_ao(bgp);

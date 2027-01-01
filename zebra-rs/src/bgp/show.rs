@@ -4300,6 +4300,15 @@ struct TcpAoView {
     send_id: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recv_id: Option<u8>,
+    /// The key the session is still under while it changes to that one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    still_under: Option<TcpAoIds>,
+}
+
+#[derive(Serialize, Debug)]
+struct TcpAoIds {
+    send_id: u8,
+    recv_id: u8,
 }
 
 impl TcpAoView {
@@ -4311,6 +4320,10 @@ impl TcpAoView {
             key_chain: ao.key_chain.clone(),
             send_id: key.map(|key| key.send_id),
             recv_id: key.map(|key| key.recv_id),
+            still_under: (peer.state == State::Established)
+                .then(|| peer.ao_still_under.get())
+                .flatten()
+                .map(|(send_id, recv_id)| TcpAoIds { send_id, recv_id }),
         })
     }
 }
@@ -5160,6 +5173,12 @@ fn render(out: &mut String, neighbor: &Neighbor) -> std::fmt::Result {
                 "  TCP-AO: key-chain {} (no usable key; neighbor has no session)",
                 ao.key_chain
             )?,
+        }
+        if let Some(TcpAoIds { send_id, recv_id }) = ao.still_under {
+            writeln!(
+                out,
+                "  TCP-AO key change: still under send-id {send_id}, recv-id {recv_id} until the neighbor changes"
+            )?;
         }
     }
 
@@ -8093,6 +8112,7 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
             key_chain: "K".to_string(),
             send_id: Some(1),
             recv_id: Some(2),
+            still_under: None,
         });
         assert_eq!(
             line(&n).as_deref(),
@@ -8102,6 +8122,7 @@ Neighbor        V         AS   MsgRcvd   MsgSent   TblVer  InQ OutQ  Up/Down Sta
             key_chain: "K".to_string(),
             send_id: None,
             recv_id: None,
+            still_under: None,
         });
         assert_eq!(
             line(&n).as_deref(),

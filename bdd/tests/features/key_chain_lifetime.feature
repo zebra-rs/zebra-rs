@@ -50,9 +50,14 @@ Feature: Lifetimes of the keys of a key chain (RFC 8177)
     And show command "show bgp neighbor 10.0.12.1" in namespace "z2" should eventually contain "send-id 102"
     And BGP session in "z1" to "10.0.12.2" should eventually be "Established"
     And show command "show key-chains" in namespace "z1" should not contain "want of another"
+    And show command "show bgp neighbor 10.0.12.2" in namespace "z1" should eventually not contain "TCP-AO key change"
+    And show command "show bgp neighbor 10.0.12.1" in namespace "z2" should eventually not contain "TCP-AO key change"
     # Past the dead interval of OSPF and the holding time of IS-IS: both
-    # have gone on under the second key.
+    # have gone on under the second key. So has the BGP session.
     When I wait 45 seconds
+    Then show command "show bgp neighbor 10.0.12.2" in namespace "z1" should not contain "Last reset"
+    And show command "show bgp neighbor 10.0.12.1" in namespace "z2" should not contain "Last reset"
+    And BGP session in "z1" to "10.0.12.2" should be "Established"
     Then show command "show ospf neighbor" in namespace "z1" should contain "Full"
     And show command "show ospf neighbor" in namespace "z2" should contain "Full"
     And show command "show isis neighbor" in namespace "z1" should contain "Up"

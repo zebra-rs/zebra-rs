@@ -1895,7 +1895,7 @@ impl BgpVrf {
                 .transport
                 .ao_config
                 .as_ref()
-                .and_then(|ao| ao.resolve(&self.key_chains, chrono::Utc::now()));
+                .and_then(|ao| ao.keys(&self.key_chains, chrono::Utc::now()));
             match adopt_key(peer, resolved) {
                 AoAdopted::Nothing => {}
                 AoAdopted::Start => {

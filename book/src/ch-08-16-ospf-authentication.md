@@ -186,11 +186,13 @@ The lifetime is the same for sending and accepting
 8177 is not supported. `show key-chains` has the lifetime and the state of
 each key ([Policy Show Commands](ch-05-05-policy-show.md)).
 
-OSPF and IS-IS change keys without losing an adjacency. BGP and RPKI
-sessions under TCP-AO are
-[reset and made again under the new key](ch-02-02-tcp-authentication.md#key-rollover).
+OSPF and IS-IS change keys without losing an adjacency, and BGP and RPKI
+under TCP-AO [without a reset of the
+session](ch-02-02-tcp-authentication.md#key-rollover) when the two keys
+have different IDs.
 
-Releases up to v26.12.4 do not have `lifetime`.
+Releases up to v26.12.4 do not have `lifetime`, and v26.12.5 resets BGP and
+RPKI sessions when the key changes.
 
 ## Wire format and verification behavior
 
