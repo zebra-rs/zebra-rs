@@ -480,8 +480,9 @@ pub async fn spawn_in_netns_env(
         assignments.push(format!(
             "ZEBRA_OSPF_CHECKPOINT_DIR=/tmp/zebra-rs-ckpt/{netns}"
         ));
+        // Under `/run`, as `hostname_stub_dir` is and for its reason.
         assignments.push(format!(
-            "ZEBRA_ISIS_CHECKPOINT_DIR=/tmp/zebra-rs-ckpt/{netns}"
+            "ZEBRA_ISIS_CHECKPOINT_DIR=/run/zebra-rs-bdd/ckpt/{netns}"
         ));
         // The DHCP client's state, for the same reason (`dhcp_state_dir`).
         assignments.push(format!("ZEBRA_DHCP_STATE_DIR={}", dhcp_state_dir(netns)));

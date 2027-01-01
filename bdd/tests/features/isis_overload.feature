@@ -34,7 +34,7 @@ Feature: IS-IS keeps an overloaded router reachable but routes transit around it
     And I create namespace "r4"
     And I create namespace "r5"
     And I create namespace "r6"
-    And I execute "rm -f /tmp/zebra-rs-ckpt/isis_overload_r2/isis.cbor" in namespace "r2"
+    And I execute "rm -f /run/zebra-rs-bdd/ckpt/isis_overload_r2/isis.cbor" in namespace "r2"
     And I connect namespace "r1" interface "i2" to namespace "r2" interface "i1"
     And I connect namespace "r2" interface "i3" to namespace "r3" interface "i2"
     And I connect namespace "r1" interface "i4" to namespace "r4" interface "i1"
@@ -67,7 +67,7 @@ Feature: IS-IS keeps an overloaded router reachable but routes transit around it
     # start before the old one is gone.
     And I wait 3 seconds
     # 1.5 times 30 seconds from the commit to the overload bit, not 180.
-    And I execute "tests/scripts/isis_checkpoint_grace.py /tmp/zebra-rs-ckpt/isis_overload_r2/isis.cbor 30" in namespace "r2"
+    And I execute "tests/scripts/isis_checkpoint_grace.py /run/zebra-rs-bdd/ckpt/isis_overload_r2/isis.cbor 30" in namespace "r2"
     And I stop zebra-rs in namespace "r5"
     And I start zebra-rs in namespace "r2"
     And I apply config "r2.yaml" to namespace "r2"
