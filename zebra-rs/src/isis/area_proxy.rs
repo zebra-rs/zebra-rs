@@ -305,27 +305,31 @@ pub(super) fn contributors(
     top.spf_result.l1.as_ref()?;
     let local = top.config.net.sys_id();
     let connected = l1_reachable(&top.lsdb.l1, local);
-    let edges: BTreeSet<_> = top
-        .lsdb
-        .l2
-        .live()
-        .filter_map(|(id, lsa)| {
-            let sys = id.sys_id();
-            if id.is_pseudo() || !connected.contains(&sys) {
-                return None;
+    // Collect all fragments in one pass. A drained edge may still
+    // accept inbound traffic, but has no usable exit for ranking.
+    let mut edges = BTreeSet::new();
+    let mut active = BTreeSet::new();
+    for (id, lsa) in top.lsdb.l2.live() {
+        let sys = id.sys_id();
+        let zero = IsisLspId::new(sys, 0, 0);
+        if id.is_pseudo()
+            || !connected.contains(&sys)
+            || !inside.contains(&sys)
+            || top.lsdb.l2.live_get(&zero).is_none()
+        {
+            continue;
+        }
+        for entry in ReachTopology::Base.entries(&lsa.lsp) {
+            let neighbor = entry.neighbor_id.sys_id();
+            if neighbor == proxy || inside.contains(&neighbor) {
+                continue;
             }
-            let zero = IsisLspId::new(sys, 0, 0);
-            top.lsdb.l1.live_get(&zero)?;
-            top.lsdb.l2.live_get(&zero)?;
-            ReachTopology::Base
-                .entries(&lsa.lsp)
-                .any(|entry| {
-                    let neighbor = entry.neighbor_id.sys_id();
-                    neighbor != proxy && !inside.contains(&neighbor)
-                })
-                .then_some(sys)
-        })
-        .collect();
+            edges.insert(sys);
+            if entry.metric < super::graph::MAX_LINK_METRIC {
+                active.insert(sys);
+            }
+        }
+    }
     let healthy: BTreeSet<_> = edges
         .iter()
         .copied()
@@ -396,7 +400,7 @@ pub(super) fn contributors(
     let mut remaining = healthy.clone();
     let mut routers = BTreeSet::new();
     let mut exits = BTreeSet::new();
-    let mut best = (0, 0, 0);
+    let mut best = (0, 0, 0, 0);
     while let Some(ingress) = remaining.pop_first() {
         let root = *vertices.get(&ingress)?;
         let reached = walk(root, false);
@@ -406,7 +410,12 @@ pub(super) fn contributors(
         for sys in &members {
             remaining.remove(sys);
         }
-        let score = (members.len(), group.len(), reached.len());
+        let score = (
+            members.intersection(&active).count(),
+            members.len(),
+            group.len(),
+            reached.len(),
+        );
         if score > best {
             best = score;
             routers = reached;

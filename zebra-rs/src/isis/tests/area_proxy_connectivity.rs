@@ -381,3 +381,61 @@ async fn outbound_drained_edge_does_not_displace_a_single_healthy_edge() {
     db.lsdb.l2.map.remove(&IsisLspId::new(sys(3), 0, 0));
     check_proxy(&mut db, &[0, 1, 2, 3], &[8]);
 }
+
+/// Two edges joined by one inside link, with nothing else inside. Edge 0
+/// is drained on both ends of that link and on its outside link.
+#[tokio::test]
+async fn fully_drained_edge_does_not_displace_a_working_edge() {
+    let mut db = isis(
+        MetricStyle::Wide,
+        vec![
+            ((0, 0), 0, vec![wide(&[(1, 0)])]),
+            ((1, 0), 0, vec![wide(&[(0, 0)])]),
+        ],
+        &[],
+    );
+    db.lsdb.l1 = std::mem::take(&mut db.lsdb.l2);
+    for link in db.links.map.values_mut() {
+        link.state.adj.l1 = link.state.adj.l2.take();
+    }
+    run_l1(&mut db);
+    insert(&mut db.lsdb.l1, 0, 0, &[1], 0xffffff, false);
+    insert(&mut db.lsdb.l1, 1, 0, &[0], 0xffffff, false);
+    insert(&mut db.lsdb.l2, 0, 0, &[7], 0xffffff, false);
+    insert(&mut db.lsdb.l2, 1, 0, &[8], 10, false);
+    add_prefix(&mut db, 0);
+    add_prefix(&mut db, 1);
+    check_proxy(&mut db, &[1], &[8]);
+}
+
+/// Edges 1 and 2 have no usable exit and are split from edge 3.
+#[tokio::test]
+async fn drained_group_does_not_outrank_a_single_working_edge() {
+    let mut db = star();
+    run_l1(&mut db);
+    insert(&mut db.lsdb.l1, 0, 0, &[3], 10, false);
+    insert(&mut db.lsdb.l1, 0, 1, &[1], 0xffffff, false);
+    insert(&mut db.lsdb.l1, 1, 0, &[2], 10, false);
+    insert(&mut db.lsdb.l1, 1, 1, &[0], 0xffffff, false);
+    insert(&mut db.lsdb.l1, 2, 0, &[1], 10, false);
+    for n in 0..=2 {
+        add_prefix(&mut db, n);
+    }
+    for n in [1, 2] {
+        insert(&mut db.lsdb.l2, n, 0, &[n + 6], 0xffffff, false);
+    }
+    check_proxy(&mut db, &[0, 3], &[9]);
+}
+
+/// Edge 1 has no usable exit. Its outside adjacency stays only while it
+/// can forward into the area.
+#[tokio::test]
+async fn edge_without_usable_exit_is_listed_only_when_it_reaches_the_area() {
+    let mut db = star();
+    run_l1(&mut db);
+    insert(&mut db.lsdb.l2, 1, 0, &[7], 0xffffff, false);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[7, 8, 9]);
+    insert(&mut db.lsdb.l1, 1, 0, &[0], 0xffffff, false);
+    add_prefix(&mut db, 1);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[8, 9]);
+}

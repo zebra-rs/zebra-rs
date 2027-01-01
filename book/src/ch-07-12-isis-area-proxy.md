@@ -277,7 +277,9 @@ The SR behaviour has its own BDD feature,
   back the affected advertisement.
 - **Split areas and one-way drains.** The leader groups routers that
   can reach each other in both directions. It selects the group with
-  the most healthy edges, breaking ties by group size, then the total
+  the most non-overloaded edge routers with at least one outside link
+  below metric 16777215. Ties are broken by the number of non-overloaded
+  edges, including drained edges, then group size, then the total
   number of routers reachable from the group, then the lowest healthy
   edge System ID. The proxy advertises prefixes reachable from that
   group. If the core can reach an edge but the edge cannot reach the
