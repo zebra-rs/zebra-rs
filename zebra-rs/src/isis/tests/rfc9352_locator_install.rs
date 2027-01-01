@@ -444,29 +444,32 @@ fn duplicate_locator_fragments_keep_the_usable_copy_in_either_order() {
     let prefix = "2001:db8:1::/48";
     let sid = "2001:db8:1::1";
     for mtid in [0, 2] {
-        for metrics in [[u32::MAX, 10], [10, u32::MAX]] {
-            let fragments = metrics
-                .into_iter()
-                .map(|metric| {
-                    let subs = if metric == 10 {
-                        vec![end_sid(sid)]
-                    } else {
-                        vec![]
-                    };
-                    vec![srv6(mtid, vec![locator(Algo::Spf, metric, prefix, subs)])]
-                })
-                .collect();
-            let learned = learn_fragments(fragments);
-            let (map, topology) = if mtid == 0 {
-                (&learned.reach_v6, ReachTopology::Base)
-            } else {
-                (&learned.mt2_reach_v6, ReachTopology::Mt2)
-            };
-            assert_eq!(reach(map), vec![(net(prefix), 10, false)]);
-            assert_eq!(
-                learned.srv6_end_map[&peer()].get(topology).unwrap().sid,
-                sid.parse::<std::net::Ipv6Addr>().unwrap()
-            );
+        for sid_metric in [10, u32::MAX, 20] {
+            let other = if sid_metric == 10 { u32::MAX } else { 10 };
+            for metrics in [[sid_metric, other], [other, sid_metric]] {
+                let fragments = metrics
+                    .into_iter()
+                    .map(|metric| {
+                        let subs = if metric == sid_metric {
+                            vec![end_sid(sid)]
+                        } else {
+                            vec![]
+                        };
+                        vec![srv6(mtid, vec![locator(Algo::Spf, metric, prefix, subs)])]
+                    })
+                    .collect();
+                let learned = learn_fragments(fragments);
+                let (map, topology) = if mtid == 0 {
+                    (&learned.reach_v6, ReachTopology::Base)
+                } else {
+                    (&learned.mt2_reach_v6, ReachTopology::Mt2)
+                };
+                assert_eq!(reach(map), vec![(net(prefix), 10, false)]);
+                assert_eq!(
+                    learned.srv6_end_map[&peer()].get(topology).unwrap().sid,
+                    sid.parse::<std::net::Ipv6Addr>().unwrap()
+                );
+            }
         }
     }
 }

@@ -303,26 +303,30 @@ fn add_locator_reach(
     v6: &mut Vec<IsisTlvIpv6ReachEntry>,
     mt2_v6: &mut Vec<IsisTlvIpv6ReachEntry>,
 ) {
-    for (mtid, locator) in locators {
-        let entries = match mtid {
-            0 => &mut *v6,
-            2 => &mut *mt2_v6,
-            _ => continue,
-        };
-        let prefix = locator.locator.trunc();
-        // A matching IPv6 reach advertisement takes precedence over
-        // TLV 27 in the same topology.
-        let existing = locator_prefix_metric(entries, locator);
-        // Never synthesize an excluded prefix. It would override a
-        // usable copy of this locator in a later LSP fragment.
-        if existing.unwrap_or(locator.metric) > super::graph::MAX_PATH_METRIC {
-            if mtid == 0 {
-                end_sids.excluded_base.extend(locator_end_sid(locator));
+    // Choose the best TLV 27 copy across all fragments before learning
+    // any SIDs. A different copy may carry the End SID for that prefix.
+    let mut best = BTreeMap::new();
+    for &(mtid, locator) in &locators {
+        if matches!(mtid, 0 | 2) {
+            let winner = best
+                .entry((mtid, locator.locator.trunc()))
+                .or_insert(locator);
+            if locator.metric < winner.metric {
+                *winner = locator;
             }
+        }
+    }
+    let mut usable = BTreeSet::new();
+    for ((mtid, prefix), locator) in best {
+        let entries = if mtid == 0 { &mut *v6 } else { &mut *mt2_v6 };
+        // Explicit TLV 236/237 reachability always takes precedence,
+        // including when every explicit copy is excluded.
+        let explicit = locator_prefix_metric(entries, locator);
+        if explicit.unwrap_or(locator.metric) > super::graph::MAX_PATH_METRIC {
             continue;
         }
-        end_sids.learn(mtid, locator_end_sid(locator));
-        if existing.is_some() {
+        usable.insert((mtid, prefix));
+        if explicit.is_some() {
             continue;
         }
         entries.push(IsisTlvIpv6ReachEntry {
@@ -332,6 +336,13 @@ fn add_locator_reach(
             prefix,
             subs: Vec::new(),
         });
+    }
+    for (mtid, locator) in locators {
+        if usable.contains(&(mtid, locator.locator.trunc())) {
+            end_sids.learn(mtid, locator_end_sid(locator));
+        } else if mtid == 0 {
+            end_sids.excluded_base.extend(locator_end_sid(locator));
+        }
     }
 }
 
