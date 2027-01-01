@@ -11,12 +11,21 @@ fn config_path(name: &str) -> std::path::PathBuf {
     ))
 }
 
+fn manager(path: &std::path::Path, features: &[&str]) -> ConfigManager {
+    let features = features.iter().map(|f| f.to_string()).collect();
+    test_support::manager(path, features, Default::default())
+}
+
 /// The running config, one line for each thing set, of a daemon that
 /// starts with `file` as its config file.
 fn started_with(name: &str, file: &str) -> String {
+    started_with_features(name, file, &[])
+}
+
+fn started_with_features(name: &str, file: &str, features: &[&str]) -> String {
     let path = config_path(name);
     std::fs::write(&path, file).unwrap();
-    let cm = test_support::manager(&path, Vec::new(), Default::default());
+    let cm = manager(&path, features);
     cm.load_config();
     let _ = std::fs::remove_file(&path);
     running(&cm)
@@ -41,11 +50,19 @@ const PATTERNS: &[&str] = &[
     "65004",
 ];
 
-/// Save the values in `format`, start with the file, and compare.
+/// Save the values in `format`, start with the file, and compare: with
+/// `--feature sonic`, which reads the block format and the values in its
+/// own way, as well as without.
 fn survives(format: ConfigFormat) {
-    let name = format.keyword();
+    survives_with(&[], format);
+    survives_with(&["sonic"], format);
+}
+
+fn survives_with(features: &[&str], format: ConfigFormat) {
+    let name = format!("{}{}", format.keyword(), features.concat());
     let path = config_path(&format!("source-{name}"));
-    let cm = test_support::manager(&path, Vec::new(), Default::default());
+    let cm = manager(&path, features);
+    assert_eq!(crate::config::sonic::enabled(), !features.is_empty());
     let mut lines: Vec<String> = PATTERNS
         .iter()
         .map(|p| format!("set as-path-set PATHS members {p}"))
@@ -65,7 +82,7 @@ fn survives(format: ConfigFormat) {
     }
 
     let file = cm.serialize_running(format);
-    assert_eq!(started_with(name, &file), set, "{file}");
+    assert_eq!(started_with_features(&name, &file, features), set, "{file}");
     assert_eq!(cm.check_document(&file), [], "{file}");
 }
 

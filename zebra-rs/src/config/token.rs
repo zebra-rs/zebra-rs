@@ -13,20 +13,6 @@ pub enum Token {
     UnclosedQuote,
 }
 
-/// Split the block format into its tokens, each with the byte of `input`
-/// it begins at.
-///
-/// With `--feature sonic` the values are SONiC's, and a word is written
-/// and read as it is (`tokenizer_whole`). Without it a value that would
-/// not come back that way is in quotes (`tokenizer_quoted`).
-pub fn tokens_at(input: &str) -> Vec<(usize, Token)> {
-    if super::sonic::enabled() {
-        tokenizer_whole(input)
-    } else {
-        tokenizer_quoted(input)
-    }
-}
-
 #[cfg(test)]
 fn tokenizer(input: String) -> Vec<Token> {
     tokens_at(&input)
@@ -36,14 +22,11 @@ fn tokenizer(input: String) -> Vec<Token> {
 }
 
 /// A name or a value as the writer of the block format puts it down: as
-/// it is, or in quotes where [`tokenizer_quoted`] would not read it back.
+/// it is, or in quotes where [`tokens_at`] would not read it back.
 /// That is one with a character that ends a statement or a block, one of
 /// whose words begins with a quote or as a comment does, and one whose
 /// words are not a single space apart.
 pub fn block_word(value: &str) -> Cow<'_, str> {
-    if super::sonic::enabled() {
-        return Cow::Borrowed(value);
-    }
     let words: Vec<&str> = value.split_whitespace().collect();
     let plain = !value.contains([';', '{', '}'])
         && !words.iter().any(|word| word.starts_with(['"', '#']))
@@ -55,6 +38,9 @@ pub fn block_word(value: &str) -> Cow<'_, str> {
     Cow::Owned(format!("\"{escaped}\""))
 }
 
+/// Split the block format into its tokens, each with the byte of `input`
+/// it begins at.
+///
 /// A word is everything up to whitespace or the `;`, `{` or `}` that ends
 /// a statement: the `^` and `$` of an AS-path pattern, the `@` of a
 /// password, the leading `::` of an IPv6 prefix and the leading `/` of a
@@ -65,7 +51,12 @@ pub fn block_word(value: &str) -> Cow<'_, str> {
 /// a file saved before there were quotes can hold such a word. A `#` is a
 /// comment where a word would begin, and a character like any other
 /// inside one.
-fn tokenizer_quoted(input: &str) -> Vec<(usize, Token)> {
+///
+/// With `--feature sonic` a `#` is a comment only where a statement would
+/// begin: there were no quotes with it once, and a file saved then has
+/// `description port #3;`.
+pub fn tokens_at(input: &str) -> Vec<(usize, Token)> {
+    let sonic = super::sonic::enabled();
     let mut tokens = Vec::<(usize, Token)>::new();
     let mut chars = input.char_indices().peekable();
 
@@ -83,13 +74,15 @@ fn tokenizer_quoted(input: &str) -> Vec<(usize, Token)> {
             '{' => Token::LeftBrace,
             '}' => Token::RightBrace,
             ';' => Token::SemiColon,
-            '#' => Token::Comment(
-                chars
-                    .by_ref()
-                    .map(|(_, c)| c)
-                    .take_while(|c| c != &'\n')
-                    .collect(),
-            ),
+            '#' if !sonic || !matches!(tokens.last(), Some((_, Token::String(_)))) => {
+                Token::Comment(
+                    chars
+                        .by_ref()
+                        .map(|(_, c)| c)
+                        .take_while(|c| c != &'\n')
+                        .collect(),
+                )
+            }
             _ => Token::String(
                 iter::once(ch)
                     .chain(from_fn(|| {
@@ -125,71 +118,6 @@ fn quoted(input: &str) -> Option<(String, usize)> {
     None
 }
 
-fn tokenizer_whole(input: &str) -> Vec<(usize, Token)> {
-    let mut tokens = Vec::<(usize, Token)>::new();
-    let mut chars = input.char_indices().peekable();
-    // Whether a statement has begun and not ended: a word has been read
-    // since the last `;`, `{` or `}`. A `#` there is the start of a
-    // value (`description port #3`), which the writer put down as it
-    // is; only where a statement would begin is `#` a comment.
-    //
-    // A statement can begin with a value: the members of a leaf-list
-    // are written one to a statement, in a block. One that begins with
-    // a quote or a bracket is a word like any other. Those two used to
-    // be read as punctuation there (and then skipped, or dropped with
-    // the letters after them), which nothing ever wrote. One that
-    // begins with `#` cannot be told from a comment, so the writer does
-    // not begin a statement with it (`Config::write`).
-    let mut in_statement = false;
-
-    while let Some((at, ch)) = chars.next() {
-        match ch {
-            ch if ch.is_whitespace() => {
-                continue;
-            }
-            '{' | '}' | ';' => {
-                in_statement = false;
-                let token = match ch {
-                    '{' => Token::LeftBrace,
-                    '}' => Token::RightBrace,
-                    _ => Token::SemiColon,
-                };
-                tokens.push((at, token));
-            }
-            '#' if !in_statement => {
-                let s: String = chars
-                    .by_ref()
-                    .map(|(_, c)| c)
-                    .take_while(|c| c != &'\n')
-                    .collect();
-                tokens.push((at, Token::Comment(s)));
-            }
-            _ => {
-                // A word: everything up to whitespace or the `;`, `{` or
-                // `}` that ends a statement. The writer puts a name or a
-                // value down as it is, so whatever a value may hold is
-                // part of the word: the commas of `lanes 1,2,3,4`, the
-                // sign of `-10`, the `@` of an address, as well as the
-                // leading `::` of an IPv6 prefix and the leading `/` of a
-                // path. A word used to be letters, digits and `_.-/:`
-                // only, and any other character was dropped without a
-                // word: `1,2,3,4` loaded as four values.
-                let s: String = iter::once(ch)
-                    .chain(from_fn(|| {
-                        chars
-                            .by_ref()
-                            .next_if(|(_, c)| !c.is_whitespace() && !matches!(c, ';' | '{' | '}'))
-                            .map(|(_, c)| c)
-                    }))
-                    .collect();
-                tokens.push((at, Token::String(s)));
-                in_statement = true;
-            }
-        }
-    }
-    tokens
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,10 +132,10 @@ mod tests {
             .collect()
     }
 
-    /// Without `--feature sonic` a word is whole too, but for a `#` that
-    /// begins one, and a quoted one is what is between the quotes.
+    /// A word is whole, but for a `#` that begins one, and a quoted one is
+    /// what is between the quotes.
     #[test]
-    fn a_word_is_whole_without_the_feature() {
+    fn a_word_is_whole() {
         assert!(!crate::config::sonic::enabled());
         assert_eq!(words("members ^65002_;"), ["members", "^65002_"]);
         assert_eq!(words("lanes 1,2,3,4;"), ["lanes", "1,2,3,4"]);
@@ -239,6 +167,12 @@ mod tests {
     /// every one is read back.
     #[test]
     fn a_value_is_written_in_quotes_only_where_it_has_to_be() {
+        quotes_only_where_needed();
+        crate::config::sonic::set_enabled(true);
+        quotes_only_where_needed();
+    }
+
+    fn quotes_only_where_needed() {
         for plain in [
             "^65002_",
             "^65002 65001$",
@@ -266,7 +200,7 @@ mod tests {
 
     #[test]
     fn test_tokenizer_keeps_a_value_whole() {
-        // The behaviour of `--feature sonic`; without it, see below.
+        // With `--feature sonic`; without it, see above.
         crate::config::sonic::set_enabled(true);
         assert_eq!(words("lanes 1,2,3,4;"), ["lanes", "1,2,3,4"]);
         assert_eq!(words("offset -10;"), ["offset", "-10"]);
@@ -280,22 +214,14 @@ mod tests {
         // A `#` inside a statement is part of a value. One where a
         // statement would begin is a comment, to the end of its line.
         assert_eq!(
-            words("description port #3 [spare] \"x\";\n# a comment; here\nmtu 9100;"),
-            [
-                "description",
-                "port",
-                "#3",
-                "[spare]",
-                "\"x\"",
-                "mtu",
-                "9100"
-            ]
+            words("description port #3 [spare] \"x;y\";\n# a comment; here\nmtu 9100;"),
+            ["description", "port", "#3", "[spare]", "x;y", "mtu", "9100"]
         );
         // A statement that begins with a quote or a bracket is a value
         // too: a member of a leaf-list, in its block.
         assert_eq!(
-            words("member {\n  [0-9]+:100;\n  ]x;\n  \"quoted\";\n  plain;\n}"),
-            ["member", "[0-9]+:100", "]x", "\"quoted\"", "plain"]
+            words("member {\n  [0-9]+:100;\n  ]x;\n  \"#3\";\n  plain;\n}"),
+            ["member", "[0-9]+:100", "]x", "#3", "plain"]
         );
         assert_eq!(
             tokenizer("x 1,2;".to_string()),

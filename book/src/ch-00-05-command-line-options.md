@@ -155,9 +155,9 @@ zebra-rs makes, removes and sweeps none of them: see
 
 The flag also changes how the whole configuration is read and written,
 because SONiC's models need it: a list is addressed by all its keys, a
-`pattern` is matched against the whole of a value, and the block format
-has no quotes: a `"` is a character of the value it is in. Without the
-flag all of that is unchanged, and the daemon does not serve the
+`pattern` is matched against the whole of a value, and in the block
+format a `#` inside a statement is part of a value, not the start of a
+comment. Without the flag all of that is unchanged, and the daemon does not serve the
 interface a writer of CONFIG_DB uses.
 `docs/design/sonic-junos-style-config.md` has the design.
 
