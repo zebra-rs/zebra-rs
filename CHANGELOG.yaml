@@ -11,6 +11,292 @@
 # Fields "distribution" and "urgency" are optional per-entry; if you omit them,
 # changelog-gen.sh defaults to distribution "unstable" and urgency "medium".
 
+- semver: 26.12.5
+  date: 2026-12-31T18:00:00+09:00
+  distribution: unstable
+  urgency: medium
+  packager: Kunihiro Ishiguro <kunihiro@zebra.rs>
+  changes:
+    - note: |
+        ### Upgrade notes
+        * EVPN over MPLS: the service labels and the ESI label are in
+          the high 20 bits of their field, where RFC 7432 and other
+          vendors have them. v26.12.4 and earlier reads another label.
+          Upgrade the PEs and route reflectors of such a fabric
+          together. VXLAN and SRv6 are not affected
+        * OSPFv2: the ABR and ASBR flags of the Router-LSA are in the
+          octet RFC 2328 gives them. Older releases and this one do
+          not read each other's flags: until every router of an area
+          is upgraded, external routes of an ASBR in another area can
+          be missing, and two NSSA border routers may both translate
+        * Toward an eBGP neighbor the outbound policy runs before the
+          router changes the AS_PATH, as in FRR. `^65001_` for "our
+          own routes" (65001 being this router's AS) matches nothing
+          now: use `^$`. `match as-path-len` no longer counts our own
+          AS. `set as-path-prepend` goes behind it, so a foreign AS
+          prepended to a route of our own becomes its origin AS. The
+          bare `remove-private-as` looks at the path the policy
+          leaves; `remove-private-as all` removes private ASes
+          wherever they are
+        * `as-path-set` patterns match a 4-octet AS in asplain, as in
+          FRR: `^4210000411$`, not `^64239\.33307$`. `show bgp` still
+          prints asdot. A pattern can have spaces in it, so `set
+          as-path-set X members A B` adds the one pattern `A B`, not
+          two: write a line for each
+        * A VRF uses a path from a CE, or an EVPN Type-5 route, only
+          while its next hop resolves, and a default route does not
+          resolve one. A PE that reaches a multihop CE by a default
+          route alone needs a more specific route to it. A CE's route
+          to its own loopback is used only if the PE has another route
+          to that loopback
+        * An IPv4 route that another program adds out of an interface
+          without a gateway (`ip route add 10.244.0.12 dev lxc0`) is a
+          kernel route, not a connected one. Where `redistribute
+          connected` announced it, add `redistribute kernel`. Kernel
+          routes under `proto bgp` are no longer redistributed by any
+          protocol, OSPF's `redistribute kernel` included
+        * IS-IS `redistribute <source> policy <name>` is applied. It
+          was stored and never read. A name that does not resolve
+          keeps every route of the source out. In an OSPF `route-map`,
+          `match tag`, `set tag` and `call` now work, which can change
+          what is redistributed
+        * A policy entry with a `match evpn` clause no longer applies
+          to IPv4, IPv6, labeled and VPN routes; give those an entry
+          of their own. `match evpn route-type macip` matches Type-2
+          alone: name `ead` for Type-1 and `es` for Type-4
+        * Policies that did not do what they say now do. `additive`
+          and `delete` of `set community`, `set ext-community` and
+          `set large-community` were lost when committed together with
+          the name. A deleted `match` on a set, and an edited set used
+          through `call`, went on with the old set. Check what such a
+          policy will now let through
+        * SRv6 service routes: one whose SIDs are all invalid (RFC
+          9252) is treated as withdrawn. An older PE with a `behavior
+          replace` locator sends such SIDs: upgrade those PEs first.
+          With `transposition false`, EVPN routes no longer carry a
+          VNI and the VXLAN encapsulation community beside the SID; a
+          peer that relied on them may not import the routes
+        * IS-IS SRv6: an End SID whose SID Structure exceeds 128 bits
+          is ignored. v26.12.4 and earlier sends one for a locator
+          longer than /112, and that node gets no SID in a TI-LFA
+          repair until it is upgraded. With `multi-topology
+          ipv6-unicast`, a Flex-Algo locator is routed in MT 2. If the
+          two topologies differ, old and new routers can disagree on
+          the path until all are upgraded
+        * An MPLS VPN route received with a link-local next hop is
+          sent to an iBGP neighbor only with `next-hop-self` for the
+          family
+        * D-PATH (RFC 10039) is removed from routes to a CE, and a CE
+          treats an IPv4 or IPv6 route with one as withdrawn. Where a
+          gateway already sends D-PATH, upgrade the PEs before the CEs
+        * An EVPN VPWS service id of 0 or 4294967295 is refused at a
+          commit. In a startup configuration it is warned about
+        * With the Linux data plane and an all-active Ethernet Segment
+          on two zebra-rs PEs, FRR now sends each flow to one of them.
+          Flows to the PE that has not learned the host's MAC are
+          lost; forwarding on a multihomed segment needs cradle
+        * `router bgp vrf <name> evpn` moved to `router bgp vrf <name>
+          afi-safi evpn`. The old path is still accepted, with a
+          warning, and `save` writes the new one
+        * A configuration saved in the block format can have values in
+          double quotes, which an older release does not read
+          correctly. Keep a copy of the file if you may go back
+    - note: |
+        ### BGP: a gateway between an EVPN fabric and a VPN core
+        * `router bgp vrf <name> gateway-pe true` joins an EVPN VXLAN
+          fabric (Type-5) and a VPNv4 / VPNv6 core over SRv6 or MPLS
+          in one VRF. A route from one side goes to the other and not
+          back to its own. `vrf <name> evpn route-target` gives the
+          fabric route targets of its own
+        * `domain-id evpn|vpn|local` turns on D-PATH (RFC 10039), by
+          which several gateways find a route that comes back. Inside
+          a VRF the route that crossed the fewest domains wins, after
+          LOCAL_PREF. Without D-PATH, mark routes with a Site of
+          Origin and a VRF policy. D-PATH was tested between zebra-rs
+          routers only
+        * `afi-safi ipv4|ipv6|evpn policy import|export` of a VRF:
+          policies for the routes it takes from the VPN or EVPN
+          tables, and for those it gives to them
+        * `segment-routing srv6 function <1-57343>` fixes the End.DT46
+          SID of a VRF, so that two gateways can share it as an
+          anycast pair. A released function is held for 120 seconds
+          before another VRF or service gets it: traffic to the old
+          SID was decapsulated in the wrong VRF
+        * SRv6 VPNv4 and VPNv6 routes over unnumbered sessions,
+          checked against FRR 10.3.1. An unnumbered neighbor with
+          `vpnv4` is offered Extended Next Hop Encoding for it
+        * `network <prefix> wait-for evpn|vpnv4|vpnv6` holds a prefix
+          back until a neighbor has sent its routes of that family, so
+          a gateway that returns does not draw traffic it cannot
+          forward yet. `show bgp network` says why one is withheld
+        * A router that relayed an SRv6 VPNv4 route over eBGP replaced
+          the label, which holds part of a transposed SID, and the far
+          PE sent to a wrong SID
+    - note: |
+        ### BGP: VRFs
+        * A CE that peers from a loopback two or more hops away gets
+          its traffic. The routes were installed with the far address
+          on the first link, where nobody answers for it
+        * When a next hop is lost, the routes behind it leave the VRF,
+          the VPN and the other CEs, and another path is taken
+        * With the same prefix and RD from two PEs, a VRF could
+          forward with the label of one PE to the other, or drop the
+          route while one path was good
+        * A VRF falls back to the route imported from another PE when
+          its CE's route goes (contributed by @kurokiyokiyo)
+        * A VRF drops an imported route whose route targets change to
+          ones it does not import. A changed policy reaches its IPv6
+          routes from a CE, and the VPN routes made of its IPv4 ones
+        * A change of `rd`, `router-id`, `label-mode` or
+          `encapsulation` no longer loses the imported routes until
+          the next session reset
+        * A CE is told of routes redistributed into the VRF after its
+          session came up, and of their removal
+        * In a VRF configured in one commit, a second neighbor with
+          `ebgp-multihop`, `ttl-security`, `port`,
+          `disable-connected-check` or `ip-transparent` never started
+        * The service SID of a provider PE is not sent to an IPv4 CE
+          (contributed by @m-asama)
+    - note: |
+        ### BGP: EVPN
+        * Service labels over MPLS in the high 20 bits, and the right
+          fields for a whole SRv6 SID (contributed by @m-asama; see
+          the upgrade notes)
+        * `afi-safi evpn default-encapsulation vxlan`, on a neighbor
+          or a neighbor-group, reads a route without the Encapsulation
+          community as VXLAN. Its VNI was taken for an MPLS label
+        * The micro-SID behaviors of other vendors (uDT2U, uDT2M,
+          uDX2, uDT46 and so on) are used, and an unknown behavior
+          without an argument is no longer a reason to ignore an L2
+          SID
+        * Per-ES Ethernet A-D routes carry the route targets of their
+          EVIs, so FRR takes a zebra-rs PE as a VTEP of its Ethernet
+          Segment. The routes of a segment are withdrawn and sent
+          again as its port and configuration change (contributed by
+          @kurokiyokiyo)
+        * `set ext-community` in replace mode keeps the communities an
+          EVPN route is read by, such as Encapsulation and Router's
+          MAC
+    - note: |
+        ### BGP: next hops, sessions and ADD-PATH
+        * With eBGP between loopbacks that the IGP carries too, a BGP
+          route follows the IGP back after a link flap (contributed by
+          @kurokiyokiyo). It stayed on the detour, where two routers
+          could send to each other
+        * While a TI-LFA repair is promoted (`fast-reroute
+          backup-as-primary`), plain BGP routes stay on the shortest
+          path. They were sent along the repair without its labels
+        * A next hop set by a `table-map` is tracked, so one that is
+          more than a hop away forwards
+        * Routes that resolve through each other no longer come and go
+          without end. One that keeps losing its next hop waits up to
+          60 seconds before it is used again
+        * IPv4 routes on an unnumbered session no longer carry an IPv4
+          NEXT_HOP, with which FRR did not install them (contributed
+          by @majst01). Every Extended Next Hop capability of an OPEN
+          counts: FRR sends one for each family, and only the last was
+          read
+        * An ADD-PATH neighbor is told of a change to a `network`, a
+          redistributed or a VRF-exported route. When one path
+          replaces another, the new one is sent before the withdrawal,
+          so the neighbor is not without a route in between
+        * Graceful restart: a neighbor with the long-lived capability
+          could miss a stale path, and a neighbor without ADD-PATH
+          could keep an old one
+        * `show bgp neighbor` and the summary count the UPDATEs sent
+          (contributed by @majst01). `show bgp` has the next hop of an
+          unnumbered neighbor's IPv4 routes, and `show bgp neighbor
+          <interface> received-routes` and `advertised-routes` work
+        * Memory: the store of attribute sets drops the entries no
+          route uses any more. Every change of a MED, an AS_PATH or a
+          community left one of 1 to 2 KB behind for the life of the
+          daemon
+        * With an egress task a route refresh and `clear bgp ... soft
+          out` send the routes again. With RIB sharding an IPv4
+          `network` has its MED of 0 again
+    - note: |
+        ### Policy
+        * The outbound policy sees the AS_PATH before our own AS is
+          added and before `remove-private-as` and `as-override`, as
+          in FRR (started by @majst01)
+        * AS-path patterns match 4-octet ASes in asplain (contributed
+          by @majst01)
+        * Changing the ASN of `set as-path-prepend` keeps its `repeat`
+          count
+        * Fixes to `match evpn`, to deleted matches, to edited sets
+          and to `additive` / `delete`: see the upgrade notes
+    - note: |
+        ### Redistribution
+        * `redistribute kernel` in the default BGP instance (asked for
+          by @majst01), and `redistribute dhcp` in BGP, IS-IS, OSPFv2
+          and OSPFv3. The second takes the routes of zebra-rs's own
+          DHCP client and those of another program's
+        * Two routers that both redistribute a leased default can
+          prefer each other's for a while in OSPF and IS-IS. The book
+          has the setting that avoids it
+        * A redistributed route that gets another metric, next hop or
+          source is no longer withdrawn first. A BGP neighbor was
+          without it for the advertisement interval, 30 seconds for
+          eBGP
+        * Routes of other programs that Linux drops with an interface
+          or a next-hop object, without saying so, leave the RIB.
+          `redistribute kernel` went on announcing a container that
+          was gone
+    - note: |
+        ### OSPF
+        * Other implementations see zebra-rs as an ABR and an ASBR,
+          and use its summary and external routes (OSPFv2). Checked
+          against FRR 10.3.1
+        * OSPFv2 prefixes with one network address and different
+          lengths, such as 10.0.0.0/8 and 10.0.0.0/16, each have an
+          LSA (RFC 2328 Appendix E). Only one of them was announced
+        * An NSSA border router translates every prefix. Behind two
+          FRR routers in an OSPFv3 NSSA some were lost, and FRR used
+          none of the translated routes, in OSPFv2 and OSPFv3
+        * The external LSA of a prefix stays when its route moves from
+          one redistributed source to another
+    - note: |
+        ### IS-IS and TI-LFA
+        * A repair no longer leads back to the protected router where
+          the P-node and the Q-node are neighbors or have several
+          equal paths. This applies to OSPF as well. Over a LAN, a
+          repair goes to the router on its path
+        * IS-IS plans a repair where traffic splits only beyond the
+          first hop, and for a router behind parallel links between
+          two others. Both were taken for ECMP
+        * Large LSPs: a LAN with eight or more SRv6 routers, and seven
+          or more SRv6 locators, are split over several TLVs. What did
+          not fit in 255 octets was lost, with the link (contributed
+          by @ryskn)
+        * IPv6 in MT 2: repairs use the SIDs and locators of that
+          topology and are no longer than they need be, and the SRv6
+          locator is advertised in it. A change of `multi-topology` or
+          of its link metric is advertised at once (contributed in
+          part by @ryskn)
+        * A change of `metric-style` or `multi-topology` on a running
+          router no longer withdraws the IS-IS routes for a moment
+        * An SRv6 End or End.X SID outside its locator is ignored (RFC
+          9352; contributed by @ryskn), and so is one whose SID
+          Structure is too long or there twice, in OSPFv3 too
+        * `router isis vrf <name>` takes `area-password`,
+          `domain-password` and `hello-authentication`, with
+          key-chains. Book: a page on IS-IS authentication
+    - note: |
+        ### Configuration files and tools
+        * `zebra-rs --check-config FILE` checks a configuration
+          without starting the daemon, and `--dump-schema` prints the
+          configuration schema as JSON (contributed by @majst01)
+        * A value is the same after a save and a restart. In the block
+          format, characters such as `^`, `$`, `[` or a leading `_`
+          were dropped without an error, and `^65002_` came back as
+          `65002_`. A value with a `;`, `{` or `}` is now in double
+          quotes. In JSON and YAML a `\` or a `"` in a value made the
+          file unreadable
+        * Debian 13 (trixie) packages for amd64 and arm64 (contributed
+          by @majst01)
+        * Book: every configuration example was checked against the
+          schema, and the wrong ones corrected
+
 - semver: 26.12.4
   date: 2026-12-21T18:00:00+09:00
   distribution: unstable
