@@ -238,6 +238,8 @@ impl Default for UpdatePacket {
 }
 
 impl UpdatePacket {
+    /// Every emitted page consumes at least one NLRI. If the next NLRI
+    /// cannot fit even on a fresh page, leave it queued and return None.
     pub fn pop_ipv4(&mut self) -> Option<BytesMut> {
         if self.ipv4_update.is_empty() {
             return None;
@@ -265,33 +267,17 @@ impl UpdatePacket {
         let attr_len: u16 = (buf.len() - attr_len_pos - 2) as u16;
         buf[attr_pos].copy_from_slice(&attr_len.to_be_bytes());
 
-        // Consume self.ipv4_update with checking buffer size.
+        let start = buf.len();
         while let Some(ip) = self.ipv4_update.pop() {
-            // Calculate NLRI len. When it exceed remaing size, push back the ip
-            // then return current buf.
-            let mut nlri_len: usize = 0;
-            if ip.id != 0 {
-                nlri_len = 4;
-            }
-            nlri_len += 1;
-            nlri_len += nlri_psize(ip.prefix.prefix_len());
-
-            if buf.len() + nlri_len > self.max_packet_size {
+            let len = if ip.id == 0 { 1 } else { 5 } + nlri_psize(ip.prefix.prefix_len());
+            if buf.len() + len > self.max_packet_size {
                 self.ipv4_update.push(ip);
-
-                const LENGTH_POS: std::ops::Range<usize> = 16..18;
-                let length: u16 = buf.len() as u16;
-                buf[LENGTH_POS].copy_from_slice(&length.to_be_bytes());
-
-                return Some(buf);
+                break;
             }
-
-            if ip.id != 0 {
-                buf.put_u32(ip.id);
-            }
-            buf.put_u8(ip.prefix.prefix_len());
-            let plen = nlri_psize(ip.prefix.prefix_len());
-            buf.put(&ip.prefix.addr().octets()[0..plen]);
+            ip.nlri_emit(&mut buf);
+        }
+        if buf.len() == start {
+            return None;
         }
 
         const LENGTH_POS: std::ops::Range<usize> = 16..18;

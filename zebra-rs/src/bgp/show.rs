@@ -235,7 +235,7 @@ fn mup_rib_count(
 
 /// Has this peer negotiated a given AFI/SAFI? True iff we advertised the
 /// capability AND the peer advertised it back, or sent no Multiprotocol
-/// capability and is taken to support it.
+/// capability and this is classic IPv4 unicast.
 fn peer_has_negotiated(peer: &Peer, afi: Afi, safi: Safi) -> bool {
     let mp = CapMultiProtocol::new(&afi, &safi);
     peer.cap_map
