@@ -8,31 +8,31 @@ upstream computations (TI-LFA, RSVP-TE path placement, controller-driven
 path computation) can use that information to choose paths that don't
 fate-share with the protected primary.
 
-zebra-rs models SRLG as a small per-protocol table owned by the
-IS-IS instance and consumed per-interface.
+zebra-rs models SRLG as a small top-level table of named groups, which
+the IS-IS interfaces refer to.
 
 ## Configuration
 
-SRLG configuration has two parts, both under `router isis`:
+SRLG configuration has two parts:
 
-- An IS-IS-owned `srlg` table mapping operator-friendly names to the
+- A top-level `srlg` table mapping operator-friendly names to the
   32-bit value carried on the wire.
 - A per-interface `srlg` leaf-list under each IS-IS interface, naming
   the groups the link belongs to.
 
 ```text
-router isis {
-  srlg {
-    group transit-fiber-a {
-      value 100;
-    }
-    group transit-fiber-b {
-      value 200;
-    }
-    group ducted-trunk {
-      value 300;
-    }
+srlg {
+  group transit-fiber-a {
+    value 100;
   }
+  group transit-fiber-b {
+    value 200;
+  }
+  group ducted-trunk {
+    value 300;
+  }
+}
+router isis {
   interface eth1 {
     srlg {
       transit-fiber-a;
@@ -97,9 +97,9 @@ they are sent under every
 
 ## Architecture
 
-The SRLG table lives inside the IS-IS instance and is staged through
-the same libyang commit cycle as the rest of `router isis`. Updates
-to any `/router/isis/srlg/group/*` leaf are absorbed by an in-memory
+The SRLG table is at the top level, and the IS-IS instance keeps a copy
+that is staged through the same commit cycle as the rest of `router
+isis`. Updates to any `/srlg/group/*` leaf are absorbed by an in-memory
 builder and applied at `CommitEnd`; if the applied snapshot actually
 moved, both LSP levels are re-originated so the new name→value
 mapping reaches peers without waiting for the refresh timer.

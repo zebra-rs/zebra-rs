@@ -383,6 +383,23 @@ render. JSON mirrors the corresponding Loc-RIB family shape
 
 ## Configuration and internals
 
+### `show bgp network`
+
+The `network` statements of the default instance, and whether each prefix is
+announced. One with [`wait-for`](ch-02-06-bgp-evpn-type5.md#gateway-between-a-vxlan-fabric-and-a-vpn-core)
+is withheld until the routes of that family are here, and the line says what
+it waits for.
+
+```
+r1> show bgp network
+Family    Network                                     Wait for  State
+ipv4      10.0.0.1/32                                 -         announced
+ipv6      fcbb:bbbb:1::/48                            evpn      withheld: waiting for the evpn routes (End-of-RIB)
+```
+
+JSON: an array of `{ afi_safi, prefix, announced, wait_for, reason }`.
+`wait_for` and `reason` are omitted when absent.
+
 ### `show bgp neighbor-group [<name>]`
 
 Neighbor-group inheritance state — with no argument, a table of every

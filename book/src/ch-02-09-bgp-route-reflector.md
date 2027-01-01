@@ -10,15 +10,14 @@ in the forwarding path.
 
 ## Reflection (per neighbor)
 
-A neighbor is marked as a client, and the cluster is identified, under
-the IETF `route-reflector` container:
+A neighbor is marked as a client under the IETF `route-reflector`
+container:
 
 ```
 router bgp {
   neighbor 10.0.0.1 {
     route-reflector {
       client true;
-      cluster-id 1.1.1.1;
     }
   }
 }
@@ -27,7 +26,9 @@ router bgp {
 | YANG leaf | Default | Meaning |
 |---|---|---|
 | `…/neighbor/route-reflector/client` | `false` | Treat this neighbor as a reflector client. |
-| `…/neighbor/route-reflector/cluster-id` | router-id | Cluster identifier used for loop detection. |
+
+The cluster identifier, used for loop detection, is the router ID. There is
+no setting for another one.
 
 The reflection rule zebra-rs enforces is the standard one: an
 iBGP-learned route is re-advertised to a peer only when that peer is a
@@ -54,15 +55,13 @@ speaker:
 
 ```
 router bgp {
-  global {
-    no-fib-install true;
-  }
+  no-fib-install true;
 }
 ```
 
 | YANG leaf | Default | Meaning |
 |---|---|---|
-| `/router/bgp/global/no-fib-install` | `false` | Suppress installation of selected routes into the FIB. |
+| `/router/bgp/no-fib-install` | `false` | Suppress installation of selected routes into the FIB. |
 
 When enabled:
 

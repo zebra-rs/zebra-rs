@@ -46,8 +46,9 @@ that resolves the next hop in the RIB — the IS-IS or OSPF distance to it,
 and `show bgp <prefix>` prints as `IGP metric` on each path that has one.
 When the IGP moves, the best path moves with it, without the next hop
 becoming unreachable. A path whose next hop is not tracked (a locally
-originated route, an RFC 8950 or link-local next hop, a route of a
-per-VRF instance) has cost 0.
+originated route, an RFC 8950 or link-local next hop) has cost 0. So has
+every path of a per-VRF instance: a VRF leaves out a path whose next hop
+does not resolve, and does not compare the costs.
 
 Steps 12 to 14 are RFC 4271 §9.1.2.2 (f) and (g), with RFC 4456 §9's
 CLUSTER_LIST rule between them. Two reflected copies of one route, from

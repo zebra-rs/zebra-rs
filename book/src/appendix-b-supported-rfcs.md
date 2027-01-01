@@ -18,6 +18,7 @@ implementation; the corresponding features track the referenced draft revision.
 | RFC 4760 | Multiprotocol Extensions for BGP-4 (MP-BGP) — the MP_REACH / MP_UNREACH carriers for every AFI/SAFI. |
 | RFC 2545 | Use of BGP-4 Multiprotocol Extensions for IPv6 inter-domain routing. |
 | RFC 6793 | BGP support for four-octet (32-bit) Autonomous System numbers. |
+| RFC 5396 | Textual Representation of Autonomous System (AS) Numbers — AS-path patterns are matched against asplain; `show bgp` prints a four-octet AS number as asdot. |
 | RFC 5492 | Capabilities Advertisement with BGP-4 — OPEN-message capability negotiation. |
 | RFC 2918 | Route Refresh Capability for BGP-4. |
 | RFC 7313 | Enhanced Route Refresh (Begin/End-of-RIB markers for graceful soft-reconfiguration). |
@@ -209,6 +210,8 @@ implementation; the corresponding features track the referenced draft revision.
 | RFC 7432 | BGP MPLS-Based Ethernet VPN (EVPN) — the base control plane, and MPLS-encapsulated L2 forwarding (Type-2 / Type-3) over the cradle eBPF data plane. |
 | RFC 8365 | A Network Virtualization Overlay Solution Using EVPN (EVPN over VXLAN). |
 | RFC 9136 | IP Prefix Advertisement in EVPN (Type-5 routes). |
+| RFC 9135 | Integrated Routing and Bridging in EVPN — the symmetric IRB of Type-5 routes over VXLAN, with the Router's MAC extended community. |
+| RFC 10039 | EVPN Interworking with IPVPN — a gateway PE that joins an EVPN VXLAN fabric and a VPNv4 / VPNv6 core in one VRF (`gateway-pe`), and the D-PATH attribute for loop prevention and best path (`domain-id`). See [Gateway between a VXLAN fabric and a VPN core](ch-02-06-bgp-evpn-type5.md#gateway-between-a-vxlan-fabric-and-a-vpn-core). |
 | RFC 8584 | Framework for EVPN Designated Forwarder (DF) Election Extensibility. |
 | RFC 9785 | Preference-Based EVPN DF Election (Alg 2 / Alg 3, the Don't-Preempt capability) — `df-election algorithm preference`. Non-revertive operation (§4.3) is not implemented. |
 | RFC 9722 | Fast Recovery for EVPN DF Election — the Service Carving Time extended community and the T capability, so a whole segment carves at one announced instant: `df-election fast-recovery`. |

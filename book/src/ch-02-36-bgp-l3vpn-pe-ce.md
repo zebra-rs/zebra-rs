@@ -49,6 +49,7 @@ VRF but never be told to the customer.
 |---|---|---|---|
 | **BGP** (eBGP in the VRF) | session import | session advertise | `router bgp vrf <name> neighbor` |
 | **Static** | `redistribute static` | n/a (host points default at PE) | per-VRF static routes |
+| **Kernel** | `redistribute kernel` | n/a | routes another program put in the VRF's table |
 | **DHCP** | `redistribute dhcp` | n/a | the routes of a lease in the VRF, [its default route included](ch-02-53-bgp-redistribution.md#dhcp-routes) |
 | **OSPFv2** (IPv4) | `redistribute ospf` | `redistribute bgp` → Type-5 | `router ospf vrf <name>` |
 | **OSPFv3** (IPv6) | `redistribute ospf` | `redistribute bgp` → Type-5 | `router ospfv3 vrf <name>` |
@@ -80,6 +81,20 @@ router bgp {
 
 A v6 PE-CE neighbor activates `afi-safi ipv6` on the per-VRF neighbor;
 a v4 neighbor activates `afi-safi ipv4`.
+
+### Next hops of a CE's routes
+
+A route of a CE is used only while its next hop resolves in the table of
+the VRF. Until then it is not selected, not exported to the VPN and not
+advertised to the other CEs, and another path to the prefix is taken if
+there is one.
+
+The next hop need not be on a link: a CE can peer from its loopback, over
+`ebgp-multihop`, and the route is installed through the attached next hop
+that reaches the loopback
+([Routes of a session between loopbacks](ch-02-49-bgp-update-source.md#routes-of-a-session-between-loopbacks)).
+The PE needs a route to that loopback that does not come from the CE's own
+announcement of it.
 
 ### Without the VRF
 
@@ -175,7 +190,7 @@ router isis {
     afi-safi ipv4 {
       redistribute bgp;          # down: VPN routes → IS-IS toward CE
     }
-    interface ce1 { ipv4 { enable; } }
+    interface ce1 { ipv4 { enabled true; } }
   }
 }
 
@@ -214,7 +229,7 @@ redistributes in both directions:
 ```
 router ospf {
   redistribute bgp { metric 20; }   # down: eBGP routes → OSPF toward C
-  area 0.0.0.0 { interface c1 { enable; network-type point-to-point; } }
+  area 0.0.0.0 { interface c1 { enabled true; network-type point-to-point; } }
 }
 
 router bgp {

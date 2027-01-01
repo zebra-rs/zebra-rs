@@ -59,7 +59,7 @@ free and instant for the link-flap case; BFD covers everything else.
 
 ## Configuration
 
-The knob is a global boolean, on by default. To disable (the IOS-XR
+The knob is a boolean of the instance, on by default. To disable (the IOS-XR
 `bgp fast-external-fallover disable` equivalent):
 
 ```yaml
@@ -68,13 +68,13 @@ router:
     global:
       as: 65001
       router-id: 10.255.0.1
-      fast-external-failover: false
+    fast-external-failover: false
 ```
 
 CLI form:
 
 ```
-set router bgp global fast-external-failover false
+set router bgp fast-external-failover false
 ```
 
 Deleting the line restores the default (enabled). Flipping the knob
@@ -83,7 +83,7 @@ link-down is handled.
 
 | Path | Default | Meaning |
 |------|---------|---------|
-| `/router/bgp/global/fast-external-failover` | `true` | Reset directly connected eBGP sessions immediately on interface down. |
+| `/router/bgp/fast-external-failover` | `true` | Reset directly connected eBGP sessions immediately on interface down. |
 
 ## When to disable it
 

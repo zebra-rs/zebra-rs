@@ -208,7 +208,7 @@ Bash-death detection uses a three-tier strategy:
    any case the above miss.
 
 On session termination, the daemon aborts any streaming RPCs bound
-to the session (see [Streaming RPCs](#streaming-rpcs-phase-7)) and
+to the session (see [Streaming RPCs](#streaming-rpcs)) and
 releases per-session resources.
 
 ## Authentication

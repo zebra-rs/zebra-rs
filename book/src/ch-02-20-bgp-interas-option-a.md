@@ -114,7 +114,6 @@ router:
       neighbor:
       - remote-address: 172.16.0.2    # ASBR2, PE-CE eBGP inside the VRF
         remote-as: 65001              # the other AS
-        enabled: true
 ```
 
 A per-VRF neighbor needs no `afi-safi` block — it defaults to IPv4

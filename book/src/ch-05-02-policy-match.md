@@ -16,7 +16,8 @@ This chapter covers all match clauses grouped by shape:
    `eq` / `le` / `ge` operator.
 4. **Enum** — `origin` — one of `igp` / `egp` / `incomplete`; `rpki` —
    one of `valid` / `invalid` / `not-found`; `aspa` — one of `valid` /
-   `invalid` / `unknown`.
+   `invalid` / `unknown`; `evpn` — the route type of an EVPN route, and
+   its VNI.
 
 ## Set references
 
@@ -216,6 +217,13 @@ above 65535 in the dotted form (asdot), so do not copy it from there:
 The plain number is the part before the dot times 65536, plus the part
 after it: 64239 × 65536 + 33307 = 4210000411. A pattern in the dotted
 form is accepted, but matches no route.
+
+> **In a configuration file**, write an `as-path-set` in YAML, JSON or `set`
+> lines. The block format cannot hold `^`, `$`, or a `_` in front of a word,
+> among others: a file in it is loaded without them, so the pattern is
+> another one or is gone.
+> [`--check-config`](ch-00-05-command-line-options.md#--check-config-filename)
+> reports it.
 
 The **`_` magic character** is the key to FRR compatibility. It
 expands to `(^|[,{}() ]|$)` — the start of the string, the end of the
@@ -526,6 +534,51 @@ When an ASPA record changes, the routes with its customer AS on their
 AS_PATH are verified again, and those whose outcome changed are run
 through the inbound policy again: an entry with `match aspa` follows
 the records without a `clear` and without a Route Refresh.
+
+### `match evpn`
+
+Two clauses read what only an EVPN route has:
+
+- **`route-type`** is the type of the route:
+
+  | Value | EVPN route |
+  |---|---|
+  | `ead` | Type-1, Ethernet Auto-Discovery |
+  | `macip` | Type-2, MAC/IP Advertisement |
+  | `multicast` | Type-3, Inclusive Multicast |
+  | `es` | Type-4, Ethernet Segment |
+  | `prefix` | Type-5, IP Prefix |
+  | `smet` | Type-6, Selective Multicast |
+
+- **`vni`** is its VNI, 1 to 16777215. Type-4 and Type-5 routes have none to
+  match.
+
+This policy keeps the MAC addresses of one VNI from a neighbor, and sends it
+everything else:
+
+```console
+policy NO-MACS-100 {
+    entry 10 {
+        action deny;
+        match {
+            evpn {
+                route-type macip;
+                vni 100;
+            }
+        }
+    }
+    entry 20 {
+        action permit;
+    }
+}
+```
+
+Neither clause holds for a route of another family. The policies of a VRF
+have [rules of their own](ch-05-00-policy.md#the-routes-a-vrf-imports-and-exports).
+
+Releases up to v26.12.4 matched Type-1 and Type-4 routes as `macip`, and
+nothing as `ead` or `es`. A policy that is to apply to all three has to name
+each of them now, in an entry of its own.
 
 ## All clauses are AND'd
 
