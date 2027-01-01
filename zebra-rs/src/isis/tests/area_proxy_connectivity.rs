@@ -620,3 +620,32 @@ async fn overloaded_edge_can_fit_in_more_than_one_group() {
         check_proxy(&mut db, &[1, 2, 3], &[7, 8, 9]);
     }
 }
+
+/// Edge 1 serves the area while edge 3 has its outside link drained. Edge
+/// 2 is behind edge 1. Edges 1 and 2 are overloaded. Together they would
+/// advertise only themselves, and the area would lose router 0.
+#[tokio::test]
+async fn overloaded_edges_do_not_hide_an_area_one_of_them_serves() {
+    let mut db = star();
+    run_l1(&mut db);
+    insert(&mut db.lsdb.l1, 0, 0, &[1, 3], 10, false);
+    insert(&mut db.lsdb.l1, 1, 0, &[0, 2], 10, true);
+    insert(&mut db.lsdb.l1, 2, 0, &[1], 10, true);
+    for n in 0..=2 {
+        add_prefix(&mut db, n);
+    }
+    insert(&mut db.lsdb.l2, 1, 0, &[7], 10, true);
+    insert(&mut db.lsdb.l2, 2, 0, &[8], 10, true);
+    insert(&mut db.lsdb.l2, 3, 0, &[9], 0xffffff, false);
+    check_proxy(&mut db, &[0, 1, 3], &[7, 9]);
+}
+
+#[tokio::test]
+async fn working_overloaded_edge_beats_a_larger_fully_drained_group() {
+    let mut db = two_edges(true);
+    // Edge 1 could advertise 0, 1 and 3, but only edge 2 still has
+    // an outside link below the reserved metric.
+    insert(&mut db.lsdb.l2, 1, 0, &[7], 0xffffff, false);
+    set_overload(&mut db, 2);
+    check_proxy(&mut db, &[2], &[8]);
+}

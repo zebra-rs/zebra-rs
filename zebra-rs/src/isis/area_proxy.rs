@@ -421,7 +421,7 @@ fn select_group(
     let mut remaining_healthy = healthy.clone();
     let mut routers = BTreeSet::new();
     let mut exits = BTreeSet::new();
-    let mut best = (0, 0, 0, 0, 0);
+    let mut best = (0, (0, 0), 0, 0, 0);
     // Visit active leaves first so a fully drained leaf cannot split
     // a mutually reachable set of working leaves.
     let leaves_by_priority = overloaded
@@ -469,9 +469,23 @@ fn select_group(
             .intersection(&overloaded)
             .filter(|sys| active.contains(*sys))
             .count();
+        // With no working healthy exit, first require a usable ingress
+        // if one exists. Then prefer the most advertised routers. A
+        // leaf-only group advertises only its members, even when its
+        // root can reach additional routers.
+        let fallback_rank = if working == 0 {
+            let advertised = if leaf_root {
+                members.len()
+            } else {
+                reached.len()
+            };
+            (fallback.min(1), advertised)
+        } else {
+            (fallback, 0)
+        };
         let score = (
             working,
-            fallback,
+            fallback_rank,
             members.intersection(&healthy).count(),
             group.len(),
             reached.len(),

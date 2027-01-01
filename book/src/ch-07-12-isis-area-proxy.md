@@ -278,9 +278,12 @@ The SR behaviour has its own BDD feature,
 - **Split areas and one-way drains.** The leader groups routers that
   can reach each other in both directions. It selects the group with
   the most non-overloaded edge routers with at least one outside link
-  below metric 16777215. It next counts overloaded edges with such a
-  link, so a working edge in graceful restart takes precedence over a
-  fully drained edge. Further ties favour more non-overloaded edges,
+  below metric 16777215. When that count is positive, more overloaded
+  edges with such a link break a tie. When the count is zero, the leader
+  prefers groups with at least one such overloaded edge, then the group
+  that can advertise prefixes for the most routers. This keeps the core
+  reachable when several overloaded edges could otherwise advertise
+  only themselves. Further ties favour more non-overloaded edges,
   then larger groups, more reachable routers and the lowest edge
   System ID. The proxy advertises prefixes reachable from that
   group. If the core can reach an edge but the edge cannot reach the
