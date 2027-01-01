@@ -156,6 +156,11 @@ pub fn set_tcp_md5_key_prefix(_fd: i32, _prefix: ipnet::IpNet, _key: &[u8]) -> i
 const TCP_AO_ADD_KEY: libc::c_int = 38;
 #[cfg(target_os = "linux")]
 const TCP_AO_DEL_KEY: libc::c_int = 39;
+/// For a listener only: the key cannot be found any more when the call
+/// returns, which does not wait for it to be freed. That takes some 7 ms a
+/// key, and a listen-range can have many.
+#[cfg(target_os = "linux")]
+const TCP_AO_DEL_ASYNC: u32 = 1 << 2;
 #[cfg(target_os = "linux")]
 const TCP_AO_MAXKEYLEN: usize = 80;
 #[cfg(target_os = "linux")]
@@ -344,13 +349,13 @@ fn set_ao(
     Ok(())
 }
 
-/// Remove the TCP-AO MKT for `peer_ip` from `fd`.
+/// Remove the TCP-AO MKT for `peer_ip` from the listener `fd`.
 #[cfg(target_os = "linux")]
 pub fn del_tcp_ao_key(fd: RawFd, peer_ip: IpAddr, send_id: u8, recv_id: u8) -> io::Result<()> {
     del_ao(fd, peer_ip, None, send_id, recv_id)
 }
 
-/// Remove a prefix-scoped MKT. The kernel keys MKTs by
+/// Remove a prefix-scoped MKT from the listener `fd`. The kernel keys MKTs by
 /// (address, prefixlen, send_id, recv_id), so a prefix entry must be
 /// deleted with the same prefix length it was added under — deleting
 /// it as a host route silently leaves it installed.
@@ -381,7 +386,7 @@ fn del_ao(
     let mut addr: libc::sockaddr_storage = unsafe { mem::zeroed() };
     fill_sockaddr(&mut addr, peer_ip);
     let prefix = prefixlen.unwrap_or(if peer_ip.is_ipv4() { 32 } else { 128 });
-    del_ao_of(fd, addr, prefix, send_id, recv_id)
+    del_ao_of(fd, addr, prefix, send_id, recv_id, true)
 }
 
 #[cfg(target_os = "linux")]
@@ -391,8 +396,12 @@ fn del_ao_of(
     prefix: u8,
     send_id: u8,
     recv_id: u8,
+    of_listener: bool,
 ) -> io::Result<()> {
     let mut del: TcpAoDel = unsafe { mem::zeroed() };
+    if of_listener {
+        del.flags = TCP_AO_DEL_ASYNC;
+    }
     del.addr = addr;
     del.prefix = prefix;
     del.sndid = send_id;
@@ -650,9 +659,10 @@ fn as_held(key: &ResolvedAoKey) -> io::Result<TcpAoGet> {
 ///
 /// The kernel takes a SYN that is not signed when the listener has no key
 /// for the address it is from, and one signed with any of the keys that
-/// it has for it. With a listen range around a neighbor that is the key
-/// of the range too, which others have; and the accepted socket is given
-/// all of them.
+/// it has for it, all of which the accepted socket is given. The global
+/// listener has one key for an address, that of a neighbor or of the listen
+/// range (`reconcile_listener_ao`), but for two neighbors with one
+/// link-local address; this does not rely on it.
 #[cfg(target_os = "linux")]
 pub fn hold_to_key(fd: RawFd, key: &ResolvedAoKey) -> io::Result<()> {
     let key = as_held(key)?;
@@ -670,7 +680,14 @@ pub fn hold_to_key(fd: RawFd, key: &ResolvedAoKey) -> io::Result<()> {
         return Err(another());
     }
     for other in &others {
-        del_ao_of(fd, other.addr, other.prefix, other.sndid, other.rcvid)?;
+        del_ao_of(
+            fd,
+            other.addr,
+            other.prefix,
+            other.sndid,
+            other.rcvid,
+            false,
+        )?;
     }
     // What came in under one of them before it was taken off.
     if others.iter().any(|other| other.pkt_good != 0) {
@@ -685,7 +702,8 @@ pub fn hold_to_key(_fd: i32, _key: &ResolvedAoKey) -> io::Result<()> {
 }
 
 /// Have the listener `fd` hold `want` for the SYNs of `addr`, and no key
-/// that was there before. `installed` is what it holds.
+/// that was there before. `installed` is what it holds. For the listener
+/// of a VRF: the global one has `reconcile_listener_ao`.
 ///
 /// The kernel knows a key by (address, SendID, RecvID) and refuses a
 /// second one (EEXIST), so the old one goes first, also where only its

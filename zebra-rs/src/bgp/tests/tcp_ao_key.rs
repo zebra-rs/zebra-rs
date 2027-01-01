@@ -359,8 +359,8 @@ async fn an_unnumbered_neighbor_has_its_key_once_it_has_an_address() {
     }
 }
 
-/// Its key is on the listener under the address it has now, and not under
-/// the one it had.
+/// Its key is on the listener under the address it has now, not under the
+/// one it had, and goes with the neighbor.
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn the_key_of_an_unnumbered_neighbor_follows_its_address() {
@@ -372,6 +372,8 @@ async fn the_key_of_an_unnumbered_neighbor_follows_its_address() {
     let fd = listener.as_raw_fd();
     let mut bgp = bgp();
     bgp.listen_fd_v6 = Some(fd);
+    bgp.link_index_by_name.insert("i1".to_string(), 7);
+    bgp.link_name_by_index.insert(7, "i1".to_string());
     bgp.key_chains.insert("K".to_string(), chain("secret"));
     config_neighbor_group_remote_as(&mut bgp, args(&["G", "65002"]), ConfigOp::Set).unwrap();
     config_neighbor_group_tcp_ao_key_chain(&mut bgp, args(&["G", "K"]), ConfigOp::Set).unwrap();
@@ -381,7 +383,9 @@ async fn the_key_of_an_unnumbered_neighbor_follows_its_address() {
         materialize_peer(&mut bgp, "i1", 7, address.parse().unwrap()).unwrap();
     }
     del_tcp_ao_key(fd, "fe80::2".parse().unwrap(), 1, 2).expect_err("not the old one");
-    del_tcp_ao_key(fd, "fe80::3".parse().unwrap(), 1, 2).expect("the new one");
+    assert_eq!(ao_keys(fd).unwrap().len(), 1, "the new one");
+    config_interface_neighbor(&mut bgp, args(&["i1"]), ConfigOp::Delete).unwrap();
+    del_tcp_ao_key(fd, "fe80::3".parse().unwrap(), 1, 2).expect_err("nor that one");
 }
 
 /// The listener also takes a connection under the key of a listen range
@@ -414,8 +418,7 @@ async fn a_connection_under_another_key_is_refused() {
         assert_eq!(hold_to_key(fd, &own).is_ok(), taken, "{key:?}");
         if taken {
             // The key of the range cannot be used on it later either.
-            let range = net.parse().unwrap();
-            del_tcp_ao_key_prefix(fd, range, 7, 8).expect_err("not there");
+            assert_eq!(ao_keys(fd).unwrap().len(), 1);
         }
     }
 }

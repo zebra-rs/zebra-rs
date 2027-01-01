@@ -12,7 +12,7 @@ use crate::policy;
 use crate::policy::com_list::*;
 use crate::rib::api::FdbEntry;
 
-use super::auth::{AoAdopted, AoConfig, adopt_key, sync_listener_ao};
+use super::auth::{AoAdopted, AoConfig, adopt_key};
 use super::peer::BgpTop;
 use super::route_clean;
 use super::update_source::UpdateSource;
@@ -468,10 +468,13 @@ pub(super) fn remove_peer_full(bgp: &mut Bgp, addr: IpAddr) -> Option<()> {
     policy_release_ident(bgp, peer_idx);
     bgp.bmp_peer_removed(peer_idx);
     bgp.peers.remove(&addr);
+    // Its TCP-AO key goes from the listener, and its address back to the
+    // listen-range around it.
+    super::dynamic_neighbors::reconcile_listener_ao(bgp);
     // Keep the shared listener's TCP MSS minimum in step with the peer
     // set: a whole-neighbor delete may drop the peer that owned the
     // current minimum without the per-leaf `/tcp-mss` delete firing (the
-    // same gap `clear_peer_listener_auth` covers for MD5/AO).
+    // same gap `clear_peer_listener_auth` covers for MD5).
     apply_tcp_mss_refresh_all(bgp);
     // Same reconciliation for the listener IP_TRANSPARENT union — the
     // deleted peer may have been the last one holding the flag.
@@ -479,10 +482,9 @@ pub(super) fn remove_peer_full(bgp: &mut Bgp, addr: IpAddr) -> Option<()> {
     Some(())
 }
 
-/// Remove any TCP MD5 / TCP-AO entries for `addr` from the
-/// appropriate listening socket. Best-effort: logs warnings on
-/// failure but does not propagate them, since the peer is being
-/// torn down either way.
+/// Remove any TCP MD5 entry for `addr` from the appropriate listening
+/// socket. Best-effort: logs warnings on failure but does not propagate
+/// them, since the peer is being torn down either way.
 fn clear_peer_listener_auth(bgp: &mut Bgp, addr: &IpAddr) {
     let fd = match addr {
         IpAddr::V4(_) => bgp.listen_fd_v4,
@@ -503,21 +505,6 @@ fn clear_peer_listener_auth(bgp: &mut Bgp, addr: &IpAddr) {
             peer = %addr,
             error = %e,
             "TCP MD5 del on listener failed during peer cleanup"
-        );
-    }
-
-    // TCP-AO: needs the exact (send_id, recv_id) used at install
-    // time, remembered on the peer.
-    if let Some(peer) = bgp.peers.get_mut(addr)
-        && let Some(key) = peer.last_ao_installed.take()
-        && let Err(e) = super::auth::del_tcp_ao_key(fd, *addr, key.send_id, key.recv_id)
-    {
-        tracing::warn!(
-            peer = %addr,
-            send_id = key.send_id,
-            recv_id = key.recv_id,
-            error = %e,
-            "TCP-AO del on listener failed during peer cleanup"
         );
     }
 }
@@ -5521,8 +5508,6 @@ fn config_peer_tcp_md5_encoding(bgp: &mut Bgp, mut args: Args, op: ConfigOp) -> 
 /// edit all funnel through here, and repeated calls are idempotent (the
 /// second sees `resolved_ao_key` already updated, so no delta).
 pub(super) fn apply_ao_refresh_all(bgp: &mut Bgp) {
-    let fd_v4 = bgp.listen_fd_v4;
-    let fd_v6 = bgp.listen_fd_v6;
     // Snapshot key_chains to release the immutable borrow before
     // iterating peers mutably.
     let key_chains = bgp.key_chains.clone();
@@ -5541,15 +5526,9 @@ pub(super) fn apply_ao_refresh_all(bgp: &mut Bgp) {
         let Some(peer) = bgp.peers.get_mut_by_idx(ident) else {
             continue;
         };
-        let addr = peer.address;
-        if addr.is_unspecified() {
+        if peer.address.is_unspecified() {
             continue;
         }
-
-        let fd = match addr {
-            IpAddr::V4(_) => fd_v4,
-            IpAddr::V6(_) => fd_v6,
-        };
 
         let resolved = peer
             .config
@@ -5557,11 +5536,9 @@ pub(super) fn apply_ao_refresh_all(bgp: &mut Bgp) {
             .ao_config
             .as_ref()
             .and_then(|ao| ao.resolve(&key_chains, chrono::Utc::now()));
-        adopted.push((ident, adopt_key(peer, resolved.clone())));
-        if let Some(fd) = fd {
-            sync_listener_ao(fd, addr, &mut peer.last_ao_installed, resolved.as_ref());
-        }
+        adopted.push((ident, adopt_key(peer, resolved)));
     }
+    super::dynamic_neighbors::reconcile_listener_ao(bgp);
 
     // `Event::Stop` is the `clear … hard` teardown; the peer
     // re-handshakes from Idle under the new key.
