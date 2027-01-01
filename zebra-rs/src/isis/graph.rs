@@ -240,13 +240,13 @@ impl LspMap {
 type ReportedLinks = BTreeSet<(usize, usize)>;
 
 /// RFC 5305 §3 reserves this wide link metric for links outside normal SPF.
-const MAX_LINK_METRIC: u32 = 0x00ff_ffff;
+pub(super) const MAX_LINK_METRIC: u32 = 0x00ff_ffff;
 
 /// Preserve the reserved value until the two-way check. Packing
 /// truncates costs to 16 bits and would turn it into a usable link.
 fn proxy_metric(metric: u32, intra: bool) -> u32 {
-    if metric == MAX_LINK_METRIC {
-        metric
+    if metric >= MAX_LINK_METRIC {
+        MAX_LINK_METRIC
     } else if intra {
         super::area_proxy::encode_intra_metric(metric)
     } else {
@@ -439,7 +439,7 @@ pub fn graph(
 
             // RFC 9666 §3.2: classify the edge and resolve
             // proxy-pointing adjacencies.
-            let mut metric = entry.metric;
+            let mut metric = entry.metric.min(MAX_LINK_METRIC);
             if let Some((inside, proxy_id)) = proxy_ctx.as_ref() {
                 if entry.neighbor_id.sys_id() == *proxy_id {
                     // An outside router's adjacency toward the
@@ -767,7 +767,7 @@ fn process_outgoing_links_mt2(
             links.push(spf::Link {
                 from: from_id,
                 to: to_id,
-                cost: entry.metric,
+                cost: entry.metric.min(MAX_LINK_METRIC),
                 link_id: 0,
             });
         }
@@ -827,7 +827,7 @@ fn process_neighbor_link_mt2(
     links.push(spf::Link {
         from: from_id,
         to: to_id,
-        cost: entry.metric,
+        cost: entry.metric.min(MAX_LINK_METRIC),
         link_id,
     });
 }
@@ -984,7 +984,7 @@ pub fn graph_flex_algo(
                     None => continue,
                 }
             } else {
-                entry_reach.metric
+                entry_reach.metric.min(MAX_LINK_METRIC)
             };
 
             let link_id = own_ifx.unwrap_or(0);
@@ -1194,7 +1194,11 @@ impl BaseTopology {
                     entries.sort_by_key(|(metric, _)| *metric);
                     for ((nth, position), (metric, _)) in places.iter().zip(entries) {
                         let entry = &mut lists[*nth][*position];
-                        entry.metric = entry.metric.min(metric);
+                        // A reserved TLV 22 cost withdraws this direction
+                        // from SPF even when TLV 2 still names it.
+                        if entry.metric < MAX_LINK_METRIC {
+                            entry.metric = entry.metric.min(metric);
+                        }
                     }
                 }
                 None => {
