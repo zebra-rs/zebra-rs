@@ -27,7 +27,7 @@ use std::time::Instant;
 
 use bgp_packet::{
     Afi, AfiSafi, BgpAttr, BgpNexthop, CapExtendedNextHop, Ipv4MpReachNextHop, Ipv4Nlri, Ipv6Nlri,
-    MpReachAttr, Safi, UnknownAttr, UpdatePacket,
+    MpReachAttr, MpUnreachAttr, Safi, UnknownAttr, UpdatePacket,
 };
 use tokio::sync::mpsc;
 
@@ -1824,14 +1824,21 @@ pub(super) fn encode_ipv4_update(
     update.bgp_attr = Some((**attr).clone());
     update.ipv4_update = nlris.to_vec();
     let mut out = Vec::new();
-    match extended_next_hop_v6 {
-        Some(nh) => {
-            while let Some(bytes) = update.pop_ipv4_mp_reach(nh) {
-                out.push(bytes);
-            }
-        }
-        None => {
-            while let Some(bytes) = update.pop_ipv4() {
+    while !update.ipv4_update.is_empty() {
+        let page = match extended_next_hop_v6 {
+            Some(nh) => update.pop_ipv4_mp_reach(nh),
+            None => update.pop_ipv4(),
+        };
+        if let Some(bytes) = page {
+            out.push(bytes);
+        } else if let Some(nlri) = update.ipv4_update.pop() {
+            // RFC 8654 §4: replace a previous advertisement with a withdrawal
+            // if this path cannot fit. A shorter prefix may still fit.
+            let mut withdraw = UpdatePacket::with_max_packet_size(max_packet_size);
+            withdraw.ipv4_withdraw.push(nlri);
+            if let Ok(bytes) = withdraw.try_emit()
+                && bytes.len() <= max_packet_size
+            {
                 out.push(bytes);
             }
         }
@@ -2217,31 +2224,43 @@ fn encode_ipv6_update(
         _ => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
     };
 
-    // Chunk by a conservative per-NLRI worst case (4 AddPath + 1 plen
-    // + 16 prefix = 21 octets) against the packet budget minus a fixed
-    // reserve for the BGP header, path attributes, and MP_REACH fixed
-    // fields. Errs toward smaller PDUs rather than risking overflow.
-    let per_nlri_max = 21usize;
-    let reserve = 256usize;
-    let budget = max_packet_size.saturating_sub(reserve).max(per_nlri_max);
-    let chunk = (budget / per_nlri_max).max(1);
-
+    // Measure the attributes in the neighbor's AS width. The fixed
+    // part of MP_REACH is AFI, SAFI, next-hop length, IPv6 address and
+    // SNPA. Its header grows by one octet when the value exceeds 255.
+    let mut attrs = bytes::BytesMut::new();
+    attr.attr_emit_opt(&mut attrs, as4);
+    let base = usize::from(bgp_packet::BGP_HEADER_LEN) + 4 + attrs.len();
     let mut out = Vec::new();
-    for nlri_chunk in nlris.chunks(chunk) {
+    let mut remaining = nlris;
+    while !remaining.is_empty() {
+        let mut value_len = 21;
+        let mut count = 0;
+        for nlri in remaining {
+            let path_id = if nlri.id == 0 { 0 } else { 4 };
+            value_len += path_id + 1 + bgp_packet::nlri_psize(nlri.prefix.prefix_len());
+            let header = if value_len > 255 { 4 } else { 3 };
+            if base + header + value_len > max_packet_size {
+                break;
+            }
+            count += 1;
+        }
         let mut update = UpdatePacket::with_max_packet_size(max_packet_size);
         update.as4 = as4;
-        update.bgp_attr = Some((**attr).clone());
-        update.mp_update = Some(MpReachAttr::Ipv6 {
-            snpa: 0,
-            nhop,
-            updates: nlri_chunk.to_vec(),
-        });
-        // The chunking above keeps each PDU inside the budget, so a length
-        // overflow here would mean the reserve no longer covers the attributes.
-        // Drop that chunk rather than emit a frame whose header contradicts its
-        // body.
+        if count == 0 {
+            update.mp_withdraw = Some(MpUnreachAttr::Ipv6Nlri(vec![remaining[0].clone()]));
+            remaining = &remaining[1..];
+        } else {
+            update.bgp_attr = Some((**attr).clone());
+            update.mp_update = Some(MpReachAttr::Ipv6 {
+                snpa: 0,
+                nhop,
+                updates: remaining[..count].to_vec(),
+            });
+            remaining = &remaining[count..];
+        }
         match update.try_emit() {
-            Ok(bytes) => out.push(bytes),
+            Ok(bytes) if bytes.len() <= max_packet_size => out.push(bytes),
+            Ok(_) => tracing::warn!("IPv6 UPDATE exceeds the negotiated message size"),
             Err(e) => tracing::warn!("dropping IPv6 UPDATE chunk: {}", e),
         }
     }
@@ -4224,3 +4243,7 @@ mod tests {
         assert_eq!(base.last_format_us, Some(10));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/update_size.rs"]
+mod update_size_tests;
