@@ -758,9 +758,20 @@ pub fn proxy_generate(
         anchors.push(IsisTlvHostname { hostname }.into());
     }
 
-    let reachable =
-        super::area_proxy::l1_reachable(top.lsdb.get(&Level::L1), top.config.net.sys_id());
-    let usable = |sys: &IsisSysId| reachable.contains(sys);
+    // Election follows flooding, but a proxy must only advertise what
+    // its area can forward to. Intersect the live connected component
+    // with the last completed L1 tree. Before SPF only self is known.
+    // A reachable LAN pseudonode does not imply its DIS is reachable.
+    let local = top.config.net.sys_id();
+    let connected = super::area_proxy::l1_reachable(&top.lsdb.l1, local);
+    let mut forwarding = BTreeSet::from([local]);
+    if let Some(tree) = &top.spf_result.l1 {
+        forwarding.extend(tree.keys().filter_map(|&id| {
+            let neighbor = top.lsp_map.l1.resolve_neighbor(id)?;
+            (neighbor.pseudo_id() == 0).then(|| neighbor.sys_id())
+        }));
+    }
+    let usable = |sys: &IsisSysId| connected.contains(sys) && forwarding.contains(sys);
 
     // SR-MPLS capability merge (§5.3.2): the Proxy LSP advertises an
     // SRGB only when every usable inside router advertises one with an

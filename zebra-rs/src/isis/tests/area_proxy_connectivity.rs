@@ -1,6 +1,7 @@
 use super::*;
+use crate::isis::config::MetricStyle;
+use crate::isis::graph::two_way_tests::isis;
 use crate::isis::graph::two_way_tests::{id, wide};
-use crate::isis::inst::commit_and_microloop_gate_tests::fresh_isis;
 use crate::isis::lsdb::Lsa;
 use isis_packet::IsisLsp;
 
@@ -48,12 +49,36 @@ fn both_candidates_see_the_same_component_during_a_drain() {
     assert_eq!(l1_reachable(&db, sys(2)), BTreeSet::from([sys(2)]));
 }
 
+fn line() -> Isis {
+    let mut db = isis(
+        MetricStyle::Wide,
+        vec![
+            ((0, 0), 0, vec![wide(&[(1, 0)])]),
+            ((1, 0), 0, vec![wide(&[(0, 0), (2, 0)])]),
+            ((2, 0), 0, vec![wide(&[(1, 0)])]),
+        ],
+        &[],
+    );
+    db.lsdb.l1 = std::mem::take(&mut db.lsdb.l2);
+    for link in db.links.map.values_mut() {
+        link.state.adj.l1 = link.state.adj.l2.take();
+    }
+    db
+}
+
+fn run_l1(db: &mut Isis) {
+    let (graph, root, _) = crate::isis::graph::graph(&mut db.top(), Level::L1);
+    db.spf_result.l1 = Some(crate::spf::spf(
+        &graph,
+        root.unwrap(),
+        &crate::spf::SpfOpt::default(),
+    ));
+}
+
 #[tokio::test]
 async fn proxy_drains_only_exits_without_a_healthy_alternative() {
-    let mut isis = fresh_isis();
-    let l1 = isis.lsdb.get_mut(&Level::L1);
-    insert(l1, 0, 0, &[1], 10, false);
-    insert(l1, 1, 0, &[0], 10, false);
+    let mut isis = line();
+    run_l1(&mut isis);
     let l2 = isis.lsdb.get_mut(&Level::L2);
     insert(l2, 0, 0, &[8], 100, false);
     insert(l2, 1, 0, &[], 10, true);
@@ -65,4 +90,45 @@ async fn proxy_drains_only_exits_without_a_healthy_alternative() {
         .map(|e| (e.neighbor_id.sys_id(), e.metric))
         .collect();
     assert_eq!(costs, BTreeMap::from([(sys(8), 100), (sys(9), 0xffffff)]));
+}
+
+#[tokio::test]
+async fn proxy_contributions_follow_forwarding_while_election_follows_flooding() {
+    use isis_packet::{IsisTlvExtIpReach, IsisTlvExtIpReachEntry};
+    let mut db = line();
+    insert(&mut db.lsdb.l2, 2, 0, &[9], 10, false);
+    let prefix = "192.0.2.2/32".parse().unwrap();
+    db.lsdb
+        .l1
+        .map
+        .get_mut(&IsisLspId::new(sys(2), 0, 0))
+        .unwrap()
+        .lsp
+        .tlvs
+        .push(IsisTlv::ExtIpReach(IsisTlvExtIpReach {
+            entries: vec![IsisTlvExtIpReachEntry {
+                prefix,
+                metric: 10,
+                flags: isis_packet::prefix::Ipv4ControlInfo::new(),
+                subs: vec![],
+            }],
+        }));
+    for overloaded in [false, true, false] {
+        let b = &mut db
+            .lsdb
+            .l1
+            .map
+            .get_mut(&IsisLspId::new(sys(1), 0, 0))
+            .unwrap()
+            .lsp;
+        b.types = b.types.with_ol_bits(overloaded);
+        run_l1(&mut db);
+        assert!(l1_reachable(&db.lsdb.l1, sys(0)).contains(&sys(2)));
+        let proxy = proxy_generate(&mut db.top(), sys(10), None, None);
+        let exit=proxy.iter().flat_map(|l|&l.tlvs).any(|t|matches!(t,IsisTlv::ExtIsReach(t) if t.entries.iter().any(|e|e.neighbor_id.sys_id()==sys(9))));
+        let advertised = proxy.iter().flat_map(|l| &l.tlvs).any(
+            |t| matches!(t,IsisTlv::ExtIpReach(t) if t.entries.iter().any(|e|e.prefix==prefix)),
+        );
+        assert_eq!((exit, advertised), (!overloaded, !overloaded));
+    }
 }
