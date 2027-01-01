@@ -93,16 +93,13 @@ async fn proxy_drains_only_exits_without_a_healthy_alternative() {
     assert_eq!(costs, BTreeMap::from([(sys(8), 100), (sys(9), 0xffffff)]));
 }
 
-#[tokio::test]
-async fn proxy_contributions_follow_forwarding_while_election_follows_flooding() {
+fn add_prefix(db: &mut Isis, n: u8) {
     use isis_packet::{IsisTlvExtIpReach, IsisTlvExtIpReachEntry};
-    let mut db = line();
-    insert(&mut db.lsdb.l2, 2, 0, &[9], 10, false);
-    let prefix = "192.0.2.2/32".parse().unwrap();
+    let prefix = format!("192.0.2.{n}/32").parse().unwrap();
     db.lsdb
         .l1
         .map
-        .get_mut(&IsisLspId::new(sys(2), 0, 0))
+        .get_mut(&IsisLspId::new(sys(n), 0, 0))
         .unwrap()
         .lsp
         .tlvs
@@ -114,6 +111,23 @@ async fn proxy_contributions_follow_forwarding_while_election_follows_flooding()
                 subs: vec![],
             }],
         }));
+}
+
+fn advertised(proxy: &[IsisLsp], n: u8) -> bool {
+    let prefix = format!("192.0.2.{n}/32").parse::<ipnet::Ipv4Net>().unwrap();
+    proxy
+        .iter()
+        .flat_map(|l| &l.tlvs)
+        .any(|t| matches!(t,IsisTlv::ExtIpReach(t) if t.entries.iter().any(|e|e.prefix==prefix)))
+}
+
+#[tokio::test]
+async fn proxy_follows_ingress_even_when_transit_overload_hides_it_from_leader() {
+    let mut db = line();
+    insert(&mut db.lsdb.l2, 2, 0, &[9], 10, false);
+    for n in 0..=2 {
+        add_prefix(&mut db, n);
+    }
     for overloaded in [false, true, false] {
         let b = &mut db
             .lsdb
@@ -126,12 +140,44 @@ async fn proxy_contributions_follow_forwarding_while_election_follows_flooding()
         run_l1(&mut db);
         assert!(l1_reachable(&db.lsdb.l1, sys(0)).contains(&sys(2)));
         let proxy = proxy_generate(&mut db.top(), sys(10), None, None);
-        let exit=proxy.iter().flat_map(|l|&l.tlvs).any(|t|matches!(t,IsisTlv::ExtIsReach(t) if t.entries.iter().any(|e|e.neighbor_id.sys_id()==sys(9))));
-        let advertised = proxy.iter().flat_map(|l| &l.tlvs).any(
-            |t| matches!(t,IsisTlv::ExtIpReach(t) if t.entries.iter().any(|e|e.prefix==prefix)),
+        assert!(
+            proxy
+                .iter()
+                .flat_map(|l| crate::isis::graph::ReachTopology::Base.entries(l))
+                .any(|e| e.neighbor_id.sys_id() == sys(9))
         );
-        assert_eq!((exit, advertised), (!overloaded, !overloaded));
+        assert!(advertised(&proxy, 2) && advertised(&proxy, 1));
+        assert_eq!(advertised(&proxy, 0), !overloaded);
     }
+}
+
+#[tokio::test]
+async fn all_edges_overloaded_keep_only_edge_leaves() {
+    let mut db = line();
+    db.overloaded = true;
+    let leader = &mut db
+        .lsdb
+        .l1
+        .map
+        .get_mut(&IsisLspId::new(sys(0), 0, 0))
+        .unwrap()
+        .lsp;
+    leader.types = leader.types.with_ol_bits(true);
+    insert(&mut db.lsdb.l1, 2, 0, &[1], 10, true);
+    insert(&mut db.lsdb.l2, 2, 0, &[9], 10, true);
+    for n in 0..=2 {
+        add_prefix(&mut db, n);
+    }
+    run_l1(&mut db);
+    let proxy = proxy_generate(&mut db.top(), sys(10), None, None);
+    assert!(advertised(&proxy, 2));
+    assert!(!advertised(&proxy, 0) && !advertised(&proxy, 1));
+    assert!(
+        proxy
+            .iter()
+            .flat_map(|l| crate::isis::graph::ReachTopology::Base.entries(l))
+            .any(|e| e.neighbor_id.sys_id() == sys(9) && e.metric == 0xffffff)
+    );
 }
 
 #[tokio::test]

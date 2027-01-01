@@ -277,8 +277,17 @@ pub(super) fn l1_reachable(db: &Lsdb, local: IsisSysId) -> BTreeSet<IsisSysId> {
         .collect()
 }
 
-/// Use the installed L1 tree for forwarding, independently of the
-/// connected component used for election. A LAN is not its DIS.
+pub(super) fn edge_overloaded(top: &super::inst::IsisTop, sys: IsisSysId) -> bool {
+    let zero = IsisLspId::new(sys, 0, 0);
+    (sys == top.config.net.sys_id() && top.overloaded)
+        || [&top.lsdb.l1, &top.lsdb.l2].iter().any(|db| {
+            db.live_get(&zero)
+                .is_some_and(|lsa| lsa.lsp.types.ol_bits())
+        })
+}
+
+/// Election follows flooding. Outside traffic enters through an edge
+/// which the leader's own forwarding tree may be unable to reach.
 pub(super) fn contributors(
     top: &super::inst::IsisTop,
     proxy: IsisSysId,
@@ -289,44 +298,22 @@ pub(super) fn contributors(
     let tree = top.spf_result.l1.as_ref()?;
     let local = top.config.net.sys_id();
     let connected = l1_reachable(&top.lsdb.l1, local);
-    let routers: BTreeMap<_, _> = tree
-        .keys()
-        .filter_map(|&id| {
-            let n = top.lsp_map.l1.resolve_neighbor(id)?;
-            (n.pseudo_id() == 0 && connected.contains(&n.sys_id())).then(|| (n.sys_id(), id))
-        })
-        .collect();
-    let mut usable = BTreeSet::from([local]);
-    let local_id = IsisLspId::new(local, 0, 0);
-    if !top.overloaded
-        && !top
-            .lsdb
-            .l1
-            .live_get(&local_id)
-            .is_some_and(|lsa| lsa.lsp.types.ol_bits())
-    {
-        usable.extend(routers.keys().copied());
-        return Some(usable);
-    }
-
-    // SPF exempts its own root from overload. During a local overload
-    // select a stable ingress (lowest healthy edge system ID) and walk
-    // the filtered L1 graph from there without transiting the leader.
-    let ingress = top
+    let router = |id: usize| {
+        let n = top.lsp_map.l1.resolve_neighbor(id)?;
+        (n.pseudo_id() == 0 && connected.contains(&n.sys_id())).then(|| n.sys_id())
+    };
+    let edges: BTreeSet<_> = top
         .lsdb
         .l2
         .live()
         .filter_map(|(id, lsa)| {
             let sys = id.sys_id();
-            if id.is_pseudo() || sys == local || !routers.contains_key(&sys) {
+            if id.is_pseudo() || !connected.contains(&sys) {
                 return None;
             }
             let zero = IsisLspId::new(sys, 0, 0);
-            if top.lsdb.l1.live_get(&zero)?.lsp.types.ol_bits()
-                || top.lsdb.l2.live_get(&zero)?.lsp.types.ol_bits()
-            {
-                return None;
-            }
+            top.lsdb.l1.live_get(&zero)?;
+            top.lsdb.l2.live_get(&zero)?;
             ReachTopology::Base
                 .entries(&lsa.lsp)
                 .any(|entry| {
@@ -335,16 +322,36 @@ pub(super) fn contributors(
                 })
                 .then_some(sys)
         })
-        .min();
-    let Some(ingress) = ingress else {
-        return Some(usable);
+        .collect();
+    if edges.is_empty() {
+        return Some(tree.keys().copied().filter_map(router).collect());
+    }
+    // One proxy cannot describe different forwarding components to
+    // different ingress routers. Pick the lowest healthy edge consistently.
+    let Some(ingress) = edges
+        .iter()
+        .copied()
+        .find(|&sys| !edge_overloaded(top, sys))
+    else {
+        // Each overloaded edge can still deliver its own prefixes.
+        return Some(edges);
     };
     let graph = top.graph.l1.as_ref()?;
-    let root = routers[&ingress];
+    let root = graph
+        .keys()
+        .copied()
+        .find(|&id| router(id) == Some(ingress))?;
+    // The cached graph exempts the local SPF root from L1 overload.
+    let stop_local = top.overloaded
+        || top
+            .lsdb
+            .l1
+            .live_get(&IsisLspId::new(local, 0, 0))
+            .is_some_and(|lsa| lsa.lsp.types.ol_bits());
     let mut seen = BTreeSet::from([root]);
     let mut pending = vec![root];
     while let Some(id) = pending.pop() {
-        if routers.get(&local) == Some(&id) {
+        if stop_local && router(id) == Some(local) {
             continue;
         }
         if let Some(vertex) = graph.get(&id) {
@@ -355,12 +362,7 @@ pub(super) fn contributors(
             }
         }
     }
-    usable.extend(
-        routers
-            .into_iter()
-            .filter_map(|(sys, id)| seen.contains(&id).then_some(sys)),
-    );
-    Some(usable)
+    Some(seen.into_iter().filter_map(router).collect())
 }
 
 /// L2-LSDB scan for advertised Proxy System IDs: the leader's copy (if

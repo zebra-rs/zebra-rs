@@ -783,7 +783,7 @@ pub fn proxy_generate(
             continue;
         }
         usable_count += 1;
-        if lsa.lsp.types.ol_bits() {
+        if super::area_proxy::edge_overloaded(top, id.sys_id()) {
             overloaded.insert(id.sys_id());
         }
         let mut found: Option<(u32, u32)> = None;
@@ -865,7 +865,7 @@ pub fn proxy_generate(
             // offer an overloaded edge as a transit exit. A healthy
             // parallel exit wins even when its normal metric is higher.
             let metric = if overloaded.contains(&lsa.lsp.lsp_id.sys_id()) {
-                0x00ff_ffff
+                super::graph::MAX_LINK_METRIC
             } else {
                 entry.metric
             };
