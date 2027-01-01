@@ -2768,19 +2768,8 @@ pub fn fsm_next_state(peer: &mut Peer, event: Event) -> (State, FsmEffect) {
             }
         }
         Event::OpenParameterError(id) => {
-            let code = NotifyCode::OpenMsgError;
-            let sub = OpenError::UnsupportedOptionalParameter.into();
             let state = match resolve_conn(peer, id) {
-                Some(ConnTag::Primary) => {
-                    peer_send_notification(peer, code, sub, Vec::new());
-                    State::Idle
-                }
-                Some(ConnTag::Collision) => {
-                    if let Some(collision) = peer.collision.take() {
-                        close_collision(collision, code, sub);
-                    }
-                    collision_closed(peer)
-                }
+                Some(conn) => reject_open(peer, conn, OpenError::UnsupportedOptionalParameter),
                 None => peer.state,
             };
             (state, FsmEffect::None)
@@ -3185,7 +3174,16 @@ pub fn collision_winner(local_id: Ipv4Addr, remote_id: Ipv4Addr) -> Role {
 /// conn (its reader/writer tasks exit when the stream closes). Used to
 /// tear down the loser of §6.8 resolution.
 fn close_collision(collision: CollisionConn, code: NotifyCode, sub_code: u8) {
-    let notif = NotificationPacket::new(code, sub_code, Vec::new());
+    close_collision_with_data(collision, code, sub_code, Vec::new());
+}
+
+fn close_collision_with_data(
+    collision: CollisionConn,
+    code: NotifyCode,
+    sub_code: u8,
+    data: Vec<u8>,
+) {
+    let notif = NotificationPacket::new(code, sub_code, data);
     let bytes: BytesMut = notif.into();
     let _ = collision.packet_tx.send(bytes);
     // Drop packet_tx to close the writer's channel, cancel the
@@ -3334,6 +3332,24 @@ fn promote_collision_to_primary(peer: &mut Peer, collision: CollisionConn) {
 pub fn fsm_bgp_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
     peer.counter[BgpType::Open as usize].rcvd += 1;
     process_open(peer, conn, packet)
+}
+
+/// Reject only the connection that sent the OPEN. In particular a failed
+/// simultaneous dial must not tear down the primary connection.
+fn reject_open(peer: &mut Peer, conn: ConnTag, error: OpenError) -> State {
+    let data = match error {
+        OpenError::UnsupportedVersionNumber => u16::from(BGP_VERSION).to_be_bytes().to_vec(),
+        _ => Vec::new(),
+    };
+    if conn == ConnTag::Collision {
+        if let Some(collision) = peer.collision.take() {
+            close_collision_with_data(collision, NotifyCode::OpenMsgError, error.into(), data);
+            return collision_closed(peer);
+        }
+        return peer.state;
+    }
+    peer_send_notification(peer, NotifyCode::OpenMsgError, error.into(), data);
+    State::Idle
 }
 
 /// [`fsm_bgp_open`] without the count: also processes an OPEN received

@@ -76,3 +76,22 @@ fn unknown_parameter_is_an_error_but_unknown_capability_is_ignored() {
             .is_some()
     );
 }
+
+#[test]
+fn grouping_keeps_boundary_opens_readable_by_legacy_decoders() {
+    for len in [241, 242] {
+        let caps = BgpCap {
+            fqdn: Some(CapFqdn::new(&"x".repeat(len), "")),
+            as4: Some(CapAs4::new(65001)),
+            ..Default::default()
+        };
+        let mut separate = BytesMut::new();
+        caps.emit(&mut separate);
+        assert_eq!(separate.len(), len + 14);
+        // Both 255 and 256 shrink below the ambiguous 255 marker.
+        let wire = open(caps.clone());
+        assert_eq!(usize::from(wire[28]), separate.len() - 2);
+        assert_eq!(wire[29], 2);
+        assert_eq!(OpenPacket::parse_packet(&wire).unwrap().1.bgp_cap, caps);
+    }
+}

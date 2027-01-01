@@ -107,20 +107,26 @@ impl From<OpenPacket> for BytesMut {
         let mut opt_buf = BytesMut::new();
         open.bgp_cap.emit(&mut opt_buf);
 
-        // Extended opt param length as defined in RFC9072.
-        let opt_param_len = opt_buf.len();
-        if opt_param_len <= 255 {
-            buf.put_u8(opt_param_len as u8);
+        if opt_buf.len() < 255 {
+            buf.put_u8(opt_buf.len() as u8);
         } else {
-            // In extended mode group all capability TLVs in one parameter.
-            // Only the outer parameter lengths widen, never capability lengths.
+            // Keep the classic form when grouping capabilities (RFC 5492
+            // §4) saves enough space. Older zebra-rs decoders treat even
+            // 255 as an extended marker, so favor lengths below that.
             opt_buf.clear();
             open.bgp_cap.emit_grouped(&mut opt_buf);
-            buf.put_u8(255);
-            buf.put_u8(255);
-            buf.put_u16((3 + opt_buf.len()) as u16);
-            buf.put_u8(2);
-            buf.put_u16(opt_buf.len() as u16);
+            if opt_buf.len() + 2 <= 255 {
+                buf.put_u8((opt_buf.len() + 2) as u8);
+                buf.put_u8(2);
+                buf.put_u8(opt_buf.len() as u8);
+            } else {
+                // RFC 9072 §2 widens parameter lengths, never capability lengths.
+                buf.put_u8(255);
+                buf.put_u8(255);
+                buf.put_u16((3 + opt_buf.len()) as u16);
+                buf.put_u8(2);
+                buf.put_u16(opt_buf.len() as u16);
+            }
         }
         buf.put(&opt_buf[..]);
 
