@@ -37,6 +37,9 @@ pub struct Vertex {
     pub name: String,
     pub sys_id: String,
     pub vtype: VertexType,
+    /// Protocol-specific ceiling for accumulated cost. Carried by the
+    /// graph so reverse and repair runs use the same arithmetic.
+    pub max_path_metric: Option<u32>,
     pub olinks: Vec<Link>,
     pub ilinks: Vec<Link>,
 }
@@ -60,6 +63,7 @@ impl Vertex {
             name: name.into(),
             sys_id: name.into(),
             vtype: VertexType::Node,
+            max_path_metric: None,
             olinks: Vec::new(),
             ilinks: Vec::new(),
         }
@@ -74,6 +78,7 @@ impl Vertex {
             name: name.into(),
             sys_id: name.into(),
             vtype: VertexType::PseudoNode,
+            max_path_metric: None,
             olinks: Vec::new(),
             ilinks: Vec::new(),
         }
@@ -235,19 +240,22 @@ pub fn spf_calc(
                 continue;
             }
 
-            if c.cost != 0 && c.cost < v.cost + link.cost {
+            let limit = edge.max_path_metric.unwrap_or(u32::MAX);
+            let candidate = v.cost.saturating_add(link.cost).min(limit);
+            if c.cost != 0 && c.cost < candidate {
+                continue;
+            }
+            // Once the cost saturates, even a positive return edge looks
+            // equal-cost. Don't feed such a path back into a settled node.
+            if v.cost == limit && c.registered && !bt.contains_key(&(c.cost, c.id)) {
                 continue;
             }
 
-            if c.cost != 0 && c.cost == v.cost + link.cost {
-                // Fall through for ECMP.
-            }
-
-            let better = c.cost == 0 || c.cost > v.cost + link.cost;
+            let better = c.cost == 0 || c.cost > candidate;
             let new_path = reached.insert(c.id) || better;
 
             if better {
-                c.cost = v.cost.saturating_add(link.cost);
+                c.cost = candidate;
                 c.paths.clear();
                 // Strictly better path replaces everything; old
                 // first-hop / nexthop sets were from a worse-cost

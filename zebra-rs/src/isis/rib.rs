@@ -1308,10 +1308,19 @@ fn build_rib_from_spf<F: IsisRibFamily>(
         // so it sees the stabilised equal-metric merge.
         if let Some(entries) = F::reach_entries(top, &level, &dest_sys_id, mt2_mode) {
             for entry in entries.iter() {
+                // RFC 5305 §4 and RFC 5308 §2: a larger advertised
+                // metric excludes the prefix, while a valid metric
+                // whose sum exceeds the ceiling stays reachable.
+                let advertised = F::entry_metric(entry);
+                if advertised > super::graph::MAX_PATH_METRIC {
+                    continue;
+                }
                 let prefix = F::entry_prefix(entry);
                 let (sid, prefix_sid, no_php) = F::resolve_sid(top, &level, &dest_sys_id, entry);
                 let route = SpfRoute::<F> {
-                    metric: vertex_metric + F::entry_metric(entry),
+                    metric: vertex_metric
+                        .saturating_add(advertised)
+                        .min(super::graph::MAX_PATH_METRIC),
                     external: F::entry_external(entry),
                     down: F::entry_down(level, entry),
                     nhops: spf_nhops.clone(),
@@ -3072,7 +3081,8 @@ fn build_rib_from_flex_algo(
             }
 
             let route = SpfRoute {
-                metric: nhops.cost + entry.metric,
+                // RFC 9350 uses the full unsigned 32-bit range.
+                metric: nhops.cost.saturating_add(entry.metric),
                 nhops: nhops_for_route,
                 sid,
                 prefix_sid,
@@ -4142,6 +4152,10 @@ mod tests {
         assert_eq!(ilm_uni_labels(16800, false, true), vec![16800]);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/path_metric.rs"]
+mod path_metric_tests;
 
 #[cfg(test)]
 mod metric_style_tests {
