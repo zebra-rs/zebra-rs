@@ -239,6 +239,21 @@ impl LspMap {
 /// The links the systems of a graph report: (from, to), by vertex.
 type ReportedLinks = BTreeSet<(usize, usize)>;
 
+/// RFC 5305 §3 reserves this wide link metric for links outside normal SPF.
+const MAX_LINK_METRIC: u32 = 0x00ff_ffff;
+
+/// Preserve the reserved value until the two-way check. Packing
+/// truncates costs to 16 bits and would turn it into a usable link.
+fn proxy_metric(metric: u32, intra: bool) -> u32 {
+    if metric == MAX_LINK_METRIC {
+        metric
+    } else if intra {
+        super::area_proxy::encode_intra_metric(metric)
+    } else {
+        super::area_proxy::encode_inter_metric(metric)
+    }
+}
+
 /// Every link of `graph`, as reported: what the two-way connectivity
 /// check asks of a graph whose links are all that its systems list.
 fn reported_links(graph: &spf::Graph) -> ReportedLinks {
@@ -267,8 +282,14 @@ fn reported_links(graph: &spf::Graph) -> ReportedLinks {
 /// It was not made at all. A route was installed over a link as soon as
 /// one end listed it, and through a router for as long as a stale
 /// neighbour of it did.
-fn retain_two_way(graph: &mut spf::Graph, reported: &ReportedLinks) {
-    let two_way = |link: &spf::Link| reported.contains(&(link.to, link.from));
+fn retain_two_way(graph: &mut spf::Graph, reported: &ReportedLinks, metric_type: FadMetricType) {
+    // A maximum-metric advertisement still reports the adjacency in
+    // the reverse connectivity check. Exclude only this direction and
+    // only when using the advertised IGP cost (not a delay value).
+    let two_way = |link: &spf::Link| {
+        reported.contains(&(link.to, link.from))
+            && (metric_type == FadMetricType::MinUnidirLinkDelay || link.cost != MAX_LINK_METRIC)
+    };
     for vertex in graph.values_mut() {
         vertex.olinks.retain(two_way);
         vertex.ilinks.retain(two_way);
@@ -426,7 +447,7 @@ pub fn graph(
                     // every Inside Edge Router advertising this
                     // outside router, restoring two-way
                     // connectivity for the inside SPF.
-                    let cost = super::area_proxy::encode_inter_metric(entry.metric);
+                    let cost = proxy_metric(entry.metric, false);
                     for &edge_id in boundary_rev.get(neighbor_id).into_iter().flatten() {
                         let link = spf::Link::with_id(node_id, edge_id, cost, 0);
                         if let Some(from) = graph.get_mut(&node_id) {
@@ -440,11 +461,7 @@ pub fn graph(
                 }
                 let from_inside = inside.contains(&neighbor_id.sys_id());
                 let to_inside = inside.contains(&entry.neighbor_id.sys_id());
-                metric = if from_inside && to_inside {
-                    super::area_proxy::encode_intra_metric(metric)
-                } else {
-                    super::area_proxy::encode_inter_metric(metric)
-                };
+                metric = proxy_metric(metric, from_inside && to_inside);
             }
 
             if top.lsdb.get(&level).live_get(&neighbor_lsp_id).is_none() {
@@ -480,7 +497,7 @@ pub fn graph(
     // links to the Inside Edge Routers that list it, so the boundary is
     // checked like any other link.
     let reported = reported_links(&graph);
-    retain_two_way(&mut graph, &reported);
+    retain_two_way(&mut graph, &reported, FadMetricType::Igp);
 
     (graph, source_node, adjacency_sids)
 }
@@ -663,7 +680,7 @@ pub fn graph_mt2(
     // the ones it lists in MT 2, a LAN's are to the members that are in
     // MT 2, so a member is on the LAN here when it lists the LAN in MT 2.
     let reported = reported_links(&graph);
-    retain_two_way(&mut graph, &reported);
+    retain_two_way(&mut graph, &reported, FadMetricType::Igp);
     add_incoming_links(&mut graph);
 
     (graph, source_node, adjacency_sids)
@@ -982,7 +999,7 @@ pub fn graph_flex_algo(
         }
     }
 
-    retain_two_way(&mut graph, &reported);
+    retain_two_way(&mut graph, &reported, constraints.metric_type);
 
     (graph, source_node, adjacency_sids)
 }
@@ -2347,6 +2364,10 @@ pub(in crate::isis) mod two_way_tests {
         incoming_mirror_outgoing(&graph);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/reserved_link_metric.rs"]
+mod reserved_link_metric;
 
 #[cfg(test)]
 mod lifetime_tests {
