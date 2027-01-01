@@ -311,27 +311,7 @@ impl Config {
                 out.push_str(&format!(" {}", block_word(&self.value.borrow())));
             }
 
-            // A member that begins with `#` would be read back as a
-            // comment where a statement begins, which is where the block
-            // below puts it. Such a leaf-list is written one statement
-            // to a member, each after the name: the same lines to the
-            // loader, in the same order.
-            //
-            // With `--feature sonic` only: without it such a member is
-            // in quotes (`block_word`).
-            let hash =
-                super::sonic::enabled() && self.list.borrow().iter().any(|v| v.starts_with('#'));
-            if hash && !brace {
-                let indent = " ".repeat(depth * INDENT_LEVEL);
-                for (at, value) in self.list.borrow().iter().enumerate() {
-                    if at != 0 {
-                        out.push_str(&indent);
-                        self.prefix_write(out);
-                        out.push_str(&self.name);
-                    }
-                    out.push_str(&format!(" {value};\n"));
-                }
-            } else if !self.list.borrow().is_empty() {
+            if !self.list.borrow().is_empty() {
                 out.push_str(" {\n");
                 for value in self.list.borrow().iter() {
                     out.push_str(&" ".repeat((depth + 1) * INDENT_LEVEL));
@@ -1312,16 +1292,18 @@ mod tests {
         assert_eq!(args.afi_safi(), Some(AfiSafi::new(Afi::Ip, Safi::Mup)));
     }
 
-    /// A member of a leaf-list is written where a statement begins, and
-    /// one that begins with a bracket or a quote is read back as it was
-    /// written. One that begins with `#` would be read as a comment
-    /// there, so a leaf-list that has one is written a statement to a
-    /// member, after the name. Either way the file loads into the lines
-    /// the tree lists, in their order.
+    /// A member of a leaf-list is written where a statement begins. One
+    /// that begins with a bracket is read back there as it is; one that
+    /// begins with a quote, or with the `#` of a comment, is in quotes.
+    /// The file loads into the lines the tree lists, in their order.
     #[test]
     fn a_leaf_list_member_is_read_back_whatever_it_begins_with() {
-        // The behaviour of `--feature sonic`; without it, see below.
+        leaf_list_members_are_read_back();
         crate::config::sonic::set_enabled(true);
+        leaf_list_members_are_read_back();
+    }
+
+    fn leaf_list_members_are_read_back() {
         let member = |root: &Rc<Config>, list: &str, value: &str| {
             let paths = vec![
                 CommandPath {
@@ -1358,13 +1340,15 @@ mod tests {
              \x20 member {\n\
              \x20   [0-9]+:100;\n\
              \x20   ]x;\n\
-             \x20   \"quoted\";\n\
+             \x20   \"\\\"quoted\\\"\";\n\
              \x20   plain;\n\
              \x20 }\n\
-             \x20 tag first;\n\
-             \x20 tag #3;\n\
-             \x20 tag [spare];\n\
-             \x20 tag last;\n\
+             \x20 tag {\n\
+             \x20   first;\n\
+             \x20   \"#3\";\n\
+             \x20   [spare];\n\
+             \x20   last;\n\
+             \x20 }\n\
              }\n"
         );
         let mut formal = String::new();

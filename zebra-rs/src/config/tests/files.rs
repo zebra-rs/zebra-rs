@@ -91,19 +91,23 @@ fn a_quote_without_its_end() {
 }
 
 /// Whatever characters a value holds, they are part of it. Quotes around
-/// one are not, but with `--feature sonic`.
+/// one are not. A `#` inside a statement is, with `--feature sonic`.
 #[test]
 fn a_value_is_whole() {
-    let input = "a {\n  b x+*y;\n  c \"r1\";\n  d [e];\n}\n";
+    let input = "a {\n  b x+*y;\n  c \"r1\";\n  d [e];\n  f \"#3\";\n}\n";
+    let cmds = ["set a b x+*y", "set a c r1", "set a d [e]", "set a f #3"];
     let file = read_config_file(input);
     assert!(file.errors.is_empty(), "{:?}", file.errors);
-    assert_eq!(file.cmds, ["set a b x+*y", "set a c r1", "set a d [e]"]);
+    assert_eq!(file.cmds, cmds);
 
     crate::config::sonic::set_enabled(true);
     let file = read_config_file(input);
+    let unquoted = read_config_file("a {\n  b port #3;\n  # c\n}\n");
     crate::config::sonic::set_enabled(false);
     assert!(file.errors.is_empty(), "{:?}", file.errors);
-    assert_eq!(file.cmds, ["set a b x+*y", "set a c \"r1\"", "set a d [e]"]);
+    assert_eq!(file.cmds, cmds);
+    assert!(unquoted.errors.is_empty(), "{:?}", unquoted.errors);
+    assert_eq!(unquoted.cmds, ["set a b port #3"]);
 }
 
 /// A block is empty when nothing is in it: not its parent, which has it,
