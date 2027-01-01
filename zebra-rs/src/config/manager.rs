@@ -11869,6 +11869,10 @@ mod monitor_tests;
 mod isis_auth_tests;
 
 #[cfg(test)]
+#[path = "tests/save_values.rs"]
+mod save_values_tests;
+
+#[cfg(test)]
 #[test]
 fn bgp_snmp_grammar() {
     let cm = test_support::manager(

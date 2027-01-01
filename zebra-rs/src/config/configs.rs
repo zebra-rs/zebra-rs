@@ -3,6 +3,7 @@ use bgp_packet::{Afi, AfiSafi, Safi};
 use super::Completion;
 use super::parse::match_keyword;
 use super::parse::{Match, MatchType};
+use super::token::block_word;
 use super::vty::{CommandPath, YangMatch};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
@@ -21,13 +22,7 @@ const INDENT_LEVEL: usize = 2;
 /// value made the whole document unreadable. Anything else is a string,
 /// with what a string has to escape escaped: a value is free text where
 /// its leaf is (a description, a banner).
-///
-/// With `--feature sonic`, whose tables hold such values. Without it a
-/// value is written as it was (`format_json_value_classic`).
 fn format_json_value(value: &str) -> String {
-    if !super::sonic::enabled() {
-        return format_json_value_classic(value);
-    }
     if value == "true" || value == "false" {
         return value.to_string();
     }
@@ -35,28 +30,6 @@ fn format_json_value(value: &str) -> String {
         return value.to_string();
     }
     serde_json::Value::String(value.to_string()).to_string()
-}
-
-/// A value for JSON output as it was written before `--feature sonic`:
-/// a number where Rust's parsers take it for one, and a string as it is.
-fn format_json_value_classic(value: &str) -> String {
-    // Check if it's a boolean
-    if value == "true" || value == "false" {
-        return value.to_string();
-    }
-
-    // Check if it's an integer (positive or negative)
-    if value.parse::<i64>().is_ok() {
-        return value.to_string();
-    }
-
-    // Check if it's a floating point number
-    if value.parse::<f64>().is_ok() {
-        return value.to_string();
-    }
-
-    // Default case: treat as string and add quotes
-    format!("\"{}\"", value)
 }
 
 /// Whether `text` is a JSON number: `-`, an integer with no leading
@@ -314,21 +287,12 @@ impl Config {
             if !parent.prefix.is_empty() {
                 parent.prefix_write(out);
             }
-            out.push_str(&format!("{} ", parent.name));
+            out.push_str(&format!("{} ", block_word(&parent.name)));
         }
     }
 
     pub fn display_entry(&self) -> bool {
         self.keys.borrow().is_empty()
-    }
-
-    pub fn quote(&self) -> bool {
-        // if c.Entry.Type.Kind == yang.Ystring {
-        //     if len(c.Entry.Type.Pattern) == 0 {
-        //         return true
-        //     }
-        // }
-        false
     }
 
     pub fn write(&self, depth: usize, out: &mut String) {
@@ -341,14 +305,10 @@ impl Config {
             }
             self.prefix_write(out);
 
-            out.push_str(&self.name.to_string());
+            out.push_str(&block_word(&self.name));
 
             if !self.value.borrow().is_empty() {
-                if self.quote() {
-                    out.push_str(&format!(" \"{}\"", self.value.borrow()));
-                } else {
-                    out.push_str(&format!(" {}", self.value.borrow()));
-                }
+                out.push_str(&format!(" {}", block_word(&self.value.borrow())));
             }
 
             // A member that begins with `#` would be read back as a
@@ -357,8 +317,8 @@ impl Config {
             // to a member, each after the name: the same lines to the
             // loader, in the same order.
             //
-            // With `--feature sonic` only: without it the block format
-            // is read and written as it was.
+            // With `--feature sonic` only: without it such a member is
+            // in quotes (`block_word`).
             let hash =
                 super::sonic::enabled() && self.list.borrow().iter().any(|v| v.starts_with('#'));
             if hash && !brace {
@@ -375,11 +335,7 @@ impl Config {
                 out.push_str(" {\n");
                 for value in self.list.borrow().iter() {
                     out.push_str(&" ".repeat((depth + 1) * INDENT_LEVEL));
-                    if self.quote() {
-                        out.push_str(&format!("\"{}\";\n", value));
-                    } else {
-                        out.push_str(&format!("{};\n", value));
-                    }
+                    out.push_str(&format!("{};\n", block_word(value)));
                 }
                 out.push_str(&" ".repeat(depth * INDENT_LEVEL));
                 out.push('}');
@@ -1982,24 +1938,12 @@ mod tests {
         assert_eq!(members(&root), None);
     }
 
-    /// Without `--feature sonic` a value is written for JSON as it was.
-    #[test]
-    fn without_the_feature_a_value_is_written_as_it_was() {
-        assert!(!crate::config::sonic::enabled());
-        assert_eq!(format_json_value("9100"), "9100");
-        assert_eq!(format_json_value("uplink"), "\"uplink\"");
-        assert_eq!(format_json_value("007"), "007");
-        assert_eq!(format_json_value("a\"b"), "\"a\"b\"");
-    }
-
     /// A value is written as a JSON number only where it is one, and as
     /// a string with its quotes, backslashes and control characters
     /// escaped: whatever the value, what is written is JSON, and reads
     /// back as the value.
     #[test]
     fn a_value_is_written_as_json() {
-        // The behaviour of `--feature sonic`; without it, see below.
-        crate::config::sonic::set_enabled(true);
         for (value, written) in [
             ("9100", "9100"),
             ("0", "0"),

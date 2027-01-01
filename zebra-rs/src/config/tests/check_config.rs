@@ -156,7 +156,8 @@ fn a_block_file_is_checked_for_its_structure() {
         problems[1].message.contains("`system` is not closed"),
         "{problems:?}"
     );
-    let problems = check("system {\n  hostname \"r1\";\n}\n");
+    assert!(check("system {\n  hostname \"r1\";\n}\n").is_empty());
+    let problems = check("system {\n  hostname \"r1;\n}\n");
     assert_eq!(problems[0].line, Some(2), "{problems:?}");
 }
 

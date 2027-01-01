@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::iter::{self, from_fn};
 
 #[derive(Debug, PartialEq)]
@@ -6,123 +7,122 @@ pub enum Token {
     Comment(String),
     LeftBrace,
     RightBrace,
-    LeftBracket,
-    RightBracket,
     SemiColon,
-    /// Characters that are no part of the format, and are skipped. Kept
-    /// for `--check-config` to say so ([`tokens_at`]).
-    Dropped(String),
+    /// A `"` that begins a word and has no other on its line to end it.
+    /// The word follows, with the `"` a character of it.
+    UnclosedQuote,
 }
 
-/// Split the block format into its tokens.
+/// Split the block format into its tokens, each with the byte of `input`
+/// it begins at.
 ///
-/// With `--feature sonic` a word is everything up to the end of its
-/// statement (`tokenizer_whole`). Without it the tokenizer is the one it
-/// was (`tokenizer_classic`), with its narrower idea of a word.
-///
-/// Each token is given with the byte of `input` it begins at, and what
-/// was skipped between the words is a token too ([`Token::Dropped`]).
+/// With `--feature sonic` the values are SONiC's, and a word is written
+/// and read as it is (`tokenizer_whole`). Without it a value that would
+/// not come back that way is in quotes (`tokenizer_quoted`).
 pub fn tokens_at(input: &str) -> Vec<(usize, Token)> {
     if super::sonic::enabled() {
         tokenizer_whole(input)
     } else {
-        tokenizer_classic(input)
+        tokenizer_quoted(input)
     }
 }
 
-/// The tokens of `input` without what was skipped.
 #[cfg(test)]
 fn tokenizer(input: String) -> Vec<Token> {
     tokens_at(&input)
         .into_iter()
         .map(|(_, token)| token)
-        .filter(|token| !matches!(token, Token::Dropped(_)))
         .collect()
 }
 
-/// Note `text`, skipped at byte `at`: with what was skipped right before
-/// it, when there is such.
-fn dropped(tokens: &mut Vec<(usize, Token)>, at: usize, text: &str) {
-    if let Some((start, Token::Dropped(before))) = tokens.last_mut()
-        && *start + before.len() == at
-    {
-        before.push_str(text);
-        return;
+/// A name or a value as the writer of the block format puts it down: as
+/// it is, or in quotes where [`tokenizer_quoted`] would not read it back.
+/// That is one with a character that ends a statement or a block, one of
+/// whose words begins with a quote or as a comment does, and one whose
+/// words are not a single space apart.
+pub fn block_word(value: &str) -> Cow<'_, str> {
+    if super::sonic::enabled() {
+        return Cow::Borrowed(value);
     }
-    tokens.push((at, Token::Dropped(text.to_string())));
+    let words: Vec<&str> = value.split_whitespace().collect();
+    let plain = !value.contains([';', '{', '}'])
+        && !words.iter().any(|word| word.starts_with(['"', '#']))
+        && words.join(" ") == value;
+    if plain {
+        return Cow::Borrowed(value);
+    }
+    let escaped = value.replace('\\', r"\\").replace('"', "\\\"");
+    Cow::Owned(format!("\"{escaped}\""))
 }
 
-fn tokenizer_classic(input: &str) -> Vec<(usize, Token)> {
+/// A word is everything up to whitespace or the `;`, `{` or `}` that ends
+/// a statement: the `^` and `$` of an AS-path pattern, the `@` of a
+/// password, the leading `::` of an IPv6 prefix and the leading `/` of a
+/// path are part of it. One that begins with `"` goes to the next `"`,
+/// whatever is between them; `\"` and `\\` in it are a quote and a
+/// backslash, and any other backslash is itself. With no other `"` on the
+/// line it is a word like any other: no value has a line break in it, and
+/// a file saved before there were quotes can hold such a word. A `#` is a
+/// comment where a word would begin, and a character like any other
+/// inside one.
+fn tokenizer_quoted(input: &str) -> Vec<(usize, Token)> {
     let mut tokens = Vec::<(usize, Token)>::new();
     let mut chars = input.char_indices().peekable();
 
     while let Some((at, ch)) = chars.next() {
-        match ch {
-            ch if ch.is_whitespace() => {
+        if ch == '"' {
+            if let Some((value, len)) = quoted(&input[at + 1..]) {
+                while chars.next_if(|(pos, _)| *pos <= at + len).is_some() {}
+                tokens.push((at, Token::String(value)));
                 continue;
             }
-            'a'..='z' | 'A'..='Z' | '0'..='9' | ':' | '/' => {
-                // ':' as a leader covers IPv6 prefixes that start with the
-                // double-colon shorthand: `::/0`, `::1/128`, etc. Without
-                // it the tokenizer dropped the leading `:` characters and
-                // mis-tokenized `::/0` as `0`, so the file loader emitted
-                // `set ... route 0 nexthop ...`. libyang then rejected
-                // the line as not-a-valid-IPv6-prefix and the default
-                // route silently disappeared. CLI input arrives already
-                // split by the shell, so the bug only surfaced on
-                // startup-config / saved-config loads.
-                //
-                // '/' as a leader covers absolute filesystem paths used as
-                // leaf values (e.g. `source-path /etc/zebra-rs/lua/sgt.json`
-                // for `lua-map` / `lua-script`). '/' was already a valid
-                // continuation char, so without it as a leader the loader
-                // dropped the leading slash and emitted a relative path,
-                // which then failed to open at the wrong cwd.
-                let s: String = iter::once(ch)
-                    .chain(from_fn(|| {
-                        let word = chars.by_ref().next_if(|(_, c)| {
-                            c.is_alphabetic()
-                                || c.is_ascii_digit()
-                                || c == &'_'
-                                || c == &'.'
-                                || c == &'-'
-                                || c == &'/'
-                                || c == &':'
-                        });
-                        word.map(|(_, c)| c)
-                    }))
-                    .collect();
-                tokens.push((at, Token::String(s)));
-            }
-            '"' => {
-                // Skipped with the letters after it, and with the one
-                // character that ends them, whichever it is.
-                let mut text = String::from(ch);
-                for (_, c) in chars.by_ref() {
-                    text.push(c);
-                    if !(c.is_alphabetic() || c.is_ascii_digit() || c == '.') {
-                        break;
-                    }
-                }
-                dropped(&mut tokens, at, &text);
-            }
-            '#' => {
-                let s: String = chars
+            tokens.push((at, Token::UnclosedQuote));
+        }
+        let token = match ch {
+            ch if ch.is_whitespace() => continue,
+            '{' => Token::LeftBrace,
+            '}' => Token::RightBrace,
+            ';' => Token::SemiColon,
+            '#' => Token::Comment(
+                chars
                     .by_ref()
                     .map(|(_, c)| c)
                     .take_while(|c| c != &'\n')
-                    .collect();
-                tokens.push((at, Token::Comment(s)));
-            }
-            '{' => tokens.push((at, Token::LeftBrace)),
-            '}' => tokens.push((at, Token::RightBrace)),
-            '[' => tokens.push((at, Token::LeftBracket)),
-            ']' => tokens.push((at, Token::RightBracket)),
-            ';' => tokens.push((at, Token::SemiColon)),
-            _ => dropped(&mut tokens, at, ch.encode_utf8(&mut [0; 4])),
-        }
+                    .collect(),
+            ),
+            _ => Token::String(
+                iter::once(ch)
+                    .chain(from_fn(|| {
+                        chars
+                            .next_if(|(_, c)| !c.is_whitespace() && !matches!(c, ';' | '{' | '}'))
+                            .map(|(_, c)| c)
+                    }))
+                    .collect(),
+            ),
+        };
+        tokens.push((at, token));
     }
     tokens
+}
+
+/// The value of a quoted word, from what follows its first `"`, and the
+/// bytes it takes with its last. `None` with no other `"` on the line.
+fn quoted(input: &str) -> Option<(String, usize)> {
+    let mut value = String::new();
+    let mut chars = input.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '"' => return Some((value, at + 1)),
+            '\n' => return None,
+            '\\' => value.push(
+                chars
+                    .next_if(|(_, c)| matches!(c, '"' | '\\'))
+                    .map_or('\\', |(_, c)| c),
+            ),
+            _ => value.push(ch),
+        }
+    }
+    None
 }
 
 fn tokenizer_whole(input: &str) -> Vec<(usize, Token)> {
@@ -204,30 +204,64 @@ mod tests {
             .collect()
     }
 
-    /// A value is one word whatever characters it holds, up to the end
-    /// of its statement.
-    /// Without `--feature sonic` a word is what it was: letters, digits
-    /// and `_.-/:`, with anything else dropped between words, a `#` a
-    /// comment wherever it is, and brackets tokens of their own.
+    /// Without `--feature sonic` a word is whole too, but for a `#` that
+    /// begins one, and a quoted one is what is between the quotes.
     #[test]
-    fn without_the_feature_a_word_is_what_it_was() {
+    fn a_word_is_whole_without_the_feature() {
         assert!(!crate::config::sonic::enabled());
-        assert_eq!(words("lanes 1,2,3,4;"), ["lanes", "1", "2", "3", "4"]);
+        assert_eq!(words("members ^65002_;"), ["members", "^65002_"]);
+        assert_eq!(words("lanes 1,2,3,4;"), ["lanes", "1,2,3,4"]);
+        assert_eq!(words("member [a];"), ["member", "[a]"]);
         assert_eq!(words("route ::/0 {"), ["route", "::/0"]);
+        assert_eq!(words("key a#b;"), ["key", "a#b"]);
         assert_eq!(
             words("description port #3;\nmtu 9100;"),
             ["description", "port", "mtu", "9100"]
         );
+        assert_eq!(words(r#"x "a  {b}; #c" y;"#), ["x", "a  {b}; #c", "y"]);
+        assert_eq!(words(r#"x "\"\\\d\b";"#), ["x", r#""\\d\b"#]);
         assert_eq!(
-            tokenizer("member [a];".to_string()),
+            tokenizer("x \"a;\ny \"é\"z;".to_string()),
             [
-                Token::String("member".into()),
-                Token::LeftBracket,
-                Token::String("a".into()),
-                Token::RightBracket,
-                Token::SemiColon
+                Token::String("x".into()),
+                Token::UnclosedQuote,
+                Token::String("\"a".into()),
+                Token::SemiColon,
+                Token::String("y".into()),
+                Token::String("é".into()),
+                Token::String("z".into()),
+                Token::SemiColon,
             ]
         );
+    }
+
+    /// Only a value that would not be read back as it is gets quotes, and
+    /// every one is read back.
+    #[test]
+    fn a_value_is_written_in_quotes_only_where_it_has_to_be() {
+        for plain in [
+            "^65002_",
+            "^65002 65001$",
+            r"\b65001\b",
+            "a#b",
+            "a\"b",
+            "[0-9]+:100",
+            "10.0.0.0/8",
+        ] {
+            assert_eq!(block_word(plain), plain);
+        }
+        for (value, written) in [
+            ("^[0-9]{5}$", r#""^[0-9]{5}$""#),
+            (r"_\{1,2\}_", r#""_\\{1,2\\}_""#),
+            ("a;b", r#""a;b""#),
+            ("a #b", r##""a #b""##),
+            ("\"a\"", r#""\"a\"""#),
+            ("a  b", r#""a  b""#),
+            (" a", r#"" a""#),
+        ] {
+            assert_eq!(block_word(value), written);
+            assert_eq!(words(&format!("{written};")), [value]);
+        }
     }
 
     #[test]

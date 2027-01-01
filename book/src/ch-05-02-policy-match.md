@@ -218,12 +218,8 @@ The plain number is the part before the dot times 65536, plus the part
 after it: 64239 × 65536 + 33307 = 4210000411. A pattern in the dotted
 form is accepted, but matches no route.
 
-> **In a configuration file**, write an `as-path-set` in YAML, JSON or `set`
-> lines. The block format cannot hold `^`, `$`, or a `_` in front of a word,
-> among others: a file in it is loaded without them, so the pattern is
-> another one or is gone.
-> [`--check-config`](ch-00-05-command-line-options.md#--check-config-filename)
-> reports it.
+A pattern can have spaces in it: `set as-path-set EXACT members ^65002
+65001$` is one pattern, and each pattern is a `set` line of its own.
 
 The **`_` magic character** is the key to FRR compatibility. It
 expands to `(^|[,{}() ]|$)` — the start of the string, the end of the
