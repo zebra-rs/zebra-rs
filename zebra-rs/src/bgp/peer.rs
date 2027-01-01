@@ -2134,15 +2134,27 @@ impl Peer {
     /// does not exist, or no key of it is complete. Such a neighbor has
     /// no session. It is not dialed ([`fsm_start`],
     /// [`peer_start_connection`]) and its connections are not taken
-    /// ([`handle_peer_connection`]): without a key on the socket the
-    /// kernel would make them unauthenticated.
+    /// ([`Self::refuses`]): without a key on the socket the kernel would
+    /// make them unauthenticated.
     pub fn ao_key_pending(&self) -> bool {
-        let transport = &self.config.transport;
-        transport.resolved_ao_key.is_none()
-            && transport
-                .ao_config
-                .as_ref()
-                .is_some_and(|ao| !ao.key_chain.is_empty())
+        self.config.transport.resolved_ao_key.is_none() && self.has_tcp_ao()
+    }
+
+    fn has_tcp_ao(&self) -> bool {
+        let ao = self.config.transport.ao_config.as_ref();
+        ao.is_some_and(|ao| !ao.key_chain.is_empty())
+    }
+
+    /// Whether `stream`, a connection this neighbor opened, is not taken:
+    /// with `tcp-ao`, one that is not under it. The listener lets such a
+    /// connection in whenever it has no key for the address it is from:
+    /// there is none to use, it could not be put on the listener, or the
+    /// neighbor of an interface has another link-local address than the
+    /// one it is known by.
+    fn refuses(&self, stream: &TcpStream) -> bool {
+        use std::os::fd::AsRawFd;
+        self.has_tcp_ao()
+            && (self.ao_key_pending() || !super::auth::is_under_ao(stream.as_raw_fd()))
     }
 
     /// Whether an `update-source <interface>` applies to this neighbor.
@@ -4984,12 +4996,10 @@ pub(super) fn handle_peer_connection(
                 peer.session_ttl(),
             );
         }
-        // The listener has no key for this neighbor, so the kernel let an
-        // unauthenticated connection in.
-        if peer.ao_key_pending() {
+        if peer.refuses(&stream) {
             bgp_fsm_trace!(
                 peer,
-                "bgp: refusing connection — the tcp-ao key-chain has no usable key",
+                "bgp: refusing connection — tcp-ao is configured and it is not under a key",
             );
             drop(stream);
             return None;
@@ -5098,19 +5108,23 @@ pub(super) fn try_dynamic_accept(
     let (range_prefix, range) = bgp.dynamic_neighbors.lpm_match(&peer_addr)?;
     let group_name = range.neighbor_group.as_ref()?.clone();
     let remote_as = super::neighbor_group::group_remote_as(bgp, &group_name)?;
-    // The key the listener took this connection under. With `tcp-ao` and
-    // no key to use it was under none, and is refused as that of a
-    // configured neighbor is (`Peer::ao_key_pending`).
+    // With `tcp-ao`, a connection that is not under a key is refused as
+    // that of a configured neighbor is (`Peer::refuses`): before there is
+    // a neighbor for it, which would take one of the slots.
     let ao_key = match bgp
         .neighbor_groups
         .get(&group_name)
         .and_then(|group| group.knobs.ao_config.as_ref())
         .filter(|ao| !ao.key_chain.is_empty())
     {
-        Some(ao) => match ao.resolve(&bgp.key_chains) {
-            None => return Some(stream),
-            key => key,
-        },
+        Some(ao) => {
+            use std::os::fd::AsRawFd;
+            let key = ao.resolve(&bgp.key_chains);
+            if key.is_none() || !super::auth::is_under_ao(stream.as_raw_fd()) {
+                return Some(stream);
+            }
+            key
+        }
         None => None,
     };
 

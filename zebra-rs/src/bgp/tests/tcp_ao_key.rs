@@ -94,6 +94,42 @@ fn add_peer(bgp: &mut Bgp, state: State) -> IpAddr {
     addr
 }
 
+/// A connection with both ends under the one key of [`chain`], or `None`
+/// on a kernel that has no TCP-AO.
+async fn connection_under_ao(material: &str) -> Option<(TcpStream, TcpStream)> {
+    use std::os::fd::AsRawFd;
+    let local: IpAddr = "127.0.0.1".parse().unwrap();
+    let key = resolved(material);
+    let put = |fd, send_id, recv_id| {
+        set_tcp_ao_key(
+            fd,
+            local,
+            key.alg_name,
+            &key.key_material,
+            send_id,
+            recv_id,
+            true,
+        )
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    if let Err(e) = put(listener.as_raw_fd(), key.send_id, key.recv_id) {
+        assert_eq!(e.raw_os_error(), Some(libc::ENOPROTOOPT), "{e}");
+        return None;
+    }
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    put(socket.as_raw_fd(), key.recv_id, key.send_id).unwrap();
+    let client = socket
+        .connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    Some((client, listener.accept().await.unwrap().0))
+}
+
+fn resolved(material: &str) -> ResolvedAoKey {
+    ao().resolve(&[("K".to_string(), chain(material))].into())
+        .unwrap()
+}
+
 async fn connection() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = TcpStream::connect(listener.local_addr().unwrap())
@@ -127,6 +163,28 @@ async fn a_neighbor_without_a_key_is_neither_dialed_nor_answered() {
     assert!(!peer.ao_key_pending());
     assert_eq!(fsm_start(peer), State::Connect);
     assert!(peer.task.connect.is_some(), "dialed under the key");
+}
+
+/// With a key to use as well, what counts is whether the connection is
+/// under it: the listener may not have it for the address the neighbor
+/// dials from.
+#[tokio::test]
+async fn a_connection_not_under_a_key_is_refused() {
+    let mut bgp = bgp();
+    bgp.key_chains.insert("K".to_string(), chain("secret"));
+    let addr = add_peer(&mut bgp, State::Active);
+    apply_ao_refresh_all(&mut bgp);
+    assert!(!bgp.peers.get(&addr).unwrap().ao_key_pending());
+
+    let (_client, server) = connection().await;
+    assert!(handle_peer_connection(&mut bgp.peers, addr, None, server).is_none());
+    assert_eq!(bgp.peers.get(&addr).unwrap().state, State::Active);
+
+    let Some((_client, server)) = connection_under_ao("secret").await else {
+        return;
+    };
+    assert!(handle_peer_connection(&mut bgp.peers, addr, None, server).is_none());
+    assert_eq!(bgp.peers.get(&addr).unwrap().state, State::OpenSent);
 }
 
 /// `tcp-ao` with no key chain named is no `tcp-ao`: the schema wants the
@@ -202,8 +260,15 @@ async fn a_listen_range_without_a_key_takes_no_connection() {
     assert!(bgp.peers.get(&addr).is_none());
     assert_eq!(bgp.dynamic_peer_count, 0);
 
+    // With a key, one that is not under it.
     bgp.key_chains.insert("K".to_string(), chain("secret"));
     let (_client, server) = connection().await;
+    assert!(try_dynamic_accept(&mut bgp, addr, server).is_some());
+    assert!(bgp.peers.get(&addr).is_none());
+
+    let Some((_client, server)) = connection_under_ao("secret").await else {
+        return;
+    };
     assert!(try_dynamic_accept(&mut bgp, addr, server).is_none());
     let peer = bgp.peers.get(&addr).unwrap();
     assert!(peer.config.transport.resolved_ao_key.is_some());
@@ -269,4 +334,29 @@ async fn an_unnumbered_neighbor_has_its_key_once_it_has_an_address() {
         assert!(peer.config.transport.ao_config.is_some());
         assert!(!peer.ao_key_pending());
     }
+}
+
+/// Its key is on the listener under the address it has now, and not under
+/// the one it had.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_key_of_an_unnumbered_neighbor_follows_its_address() {
+    use crate::bgp::interface_neighbor::{
+        config_interface_neighbor, config_interface_neighbor_neighbor_group, materialize_peer,
+    };
+    use std::os::fd::AsRawFd;
+    let listener = std::net::TcpListener::bind("[::1]:0").unwrap();
+    let fd = listener.as_raw_fd();
+    let mut bgp = bgp();
+    bgp.listen_fd_v6 = Some(fd);
+    bgp.key_chains.insert("K".to_string(), chain("secret"));
+    config_neighbor_group_remote_as(&mut bgp, args(&["G", "65002"]), ConfigOp::Set).unwrap();
+    config_neighbor_group_tcp_ao_key_chain(&mut bgp, args(&["G", "K"]), ConfigOp::Set).unwrap();
+    config_interface_neighbor(&mut bgp, args(&["i1"]), ConfigOp::Set).unwrap();
+    config_interface_neighbor_neighbor_group(&mut bgp, args(&["i1", "G"]), ConfigOp::Set).unwrap();
+    for address in ["fe80::2", "fe80::3"] {
+        materialize_peer(&mut bgp, "i1", 7, address.parse().unwrap()).unwrap();
+    }
+    del_tcp_ao_key(fd, "fe80::2".parse().unwrap(), 1, 2).expect_err("not the old one");
+    del_tcp_ao_key(fd, "fe80::3".parse().unwrap(), 1, 2).expect("the new one");
 }

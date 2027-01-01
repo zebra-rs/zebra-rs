@@ -532,6 +532,45 @@ impl AoConfig {
     }
 }
 
+#[cfg(target_os = "linux")]
+const TCP_AO_INFO: libc::c_int = 40;
+
+// struct tcp_ao_info_opt from <linux/tcp.h>.
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+struct TcpAoInfo {
+    flags: u32,
+    reserved2: u16,
+    current_key: u8,
+    rnext: u8,
+    counters: [u64; 5],
+}
+
+/// Whether the connection `fd` is under TCP-AO: an accepted one is when
+/// its SYN was signed with a key the listener had. The listener takes a
+/// SYN that is not when it has no key for the address it is from, and the
+/// kernel has ENOENT for the accepted socket then.
+#[cfg(target_os = "linux")]
+pub fn is_under_ao(fd: RawFd) -> bool {
+    let mut info: TcpAoInfo = unsafe { mem::zeroed() };
+    let mut len = mem::size_of::<TcpAoInfo>() as libc::socklen_t;
+    let ret = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            TCP_AO_INFO,
+            &mut info as *mut TcpAoInfo as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    ret == 0
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn is_under_ao(_fd: i32) -> bool {
+    false
+}
+
 /// Have the listener `fd` hold `want` for the SYNs of `addr`, and no key
 /// that was there before. `installed` is what it holds.
 ///
@@ -539,7 +578,7 @@ impl AoConfig {
 /// second one (EEXIST), so the old one goes first, also where only its
 /// material changed.
 pub fn sync_listener_ao(
-    fd: RawFd,
+    fd: i32,
     addr: IpAddr,
     installed: &mut Option<ResolvedAoKey>,
     want: Option<&ResolvedAoKey>,
@@ -574,7 +613,7 @@ pub fn sync_listener_ao(
         Err(e) => tracing::warn!(
             peer = %addr,
             error = %e,
-            "TCP-AO setsockopt on listener failed; incoming SYNs from this peer will be dropped"
+            "TCP-AO setsockopt on listener failed; no connection this peer opens is taken"
         ),
     }
 }
