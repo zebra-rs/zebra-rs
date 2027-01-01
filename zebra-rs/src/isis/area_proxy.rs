@@ -356,18 +356,27 @@ pub(super) fn contributors(
             .l1
             .live_get(&IsisLspId::new(local, 0, 0))
             .is_some_and(|lsa| lsa.lsp.types.ol_bits());
-    let walk = |root: usize| -> BTreeSet<IsisSysId> {
+    let walk = |root: usize, reverse: bool| -> BTreeSet<IsisSysId> {
         let mut seen = BTreeSet::from([root]);
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
-            if id != root && stop_local && router(id) == Some(local) {
+            let Some(vertex) = graph.get(&id) else {
                 continue;
-            }
-            if let Some(vertex) = graph.get(&id) {
-                for edge in &vertex.olinks {
-                    if seen.insert(edge.to) {
-                        pending.push(edge.to);
-                    }
+            };
+            let links = if reverse {
+                &vertex.ilinks
+            } else {
+                &vertex.olinks
+            };
+            for edge in links {
+                // In either direction exclude links originating at an
+                // overloaded leader, except when it is the only root.
+                if stop_local && edge.from != root && router(edge.from) == Some(local) {
+                    continue;
+                }
+                let next = if reverse { edge.from } else { edge.to };
+                if seen.insert(next) {
+                    pending.push(next);
                 }
             }
         }
@@ -375,25 +384,33 @@ pub(super) fn contributors(
     };
     if edges.is_empty() {
         return Some(Contributors {
-            routers: walk(*vertices.get(&local)?),
+            routers: walk(*vertices.get(&local)?, false),
             exits: edges,
         });
     }
 
-    // A maximum metric can drain just one direction. Rank each ingress
-    // by healthy edges, then routers. Sorted iteration breaks ties by ID.
+    // A one-way drain can leave a single edge able to reach every
+    // router even though none can reach it. Rank strongly connected
+    // components first, then use total reach and lowest ID as tie breaks.
+    // Walk once in each direction per component containing healthy edges.
+    let mut remaining = healthy.clone();
     let mut routers = BTreeSet::new();
     let mut exits = BTreeSet::new();
-    let mut best = (0, 0);
-    for ingress in &healthy {
-        let reached = walk(*vertices.get(ingress)?);
-        let score = (reached.intersection(&healthy).count(), reached.len());
+    let mut best = (0, 0, 0);
+    while let Some(ingress) = remaining.pop_first() {
+        let root = *vertices.get(&ingress)?;
+        let reached = walk(root, false);
+        let back = walk(root, true);
+        let group: BTreeSet<_> = reached.intersection(&back).copied().collect();
+        let members: BTreeSet<_> = group.intersection(&healthy).copied().collect();
+        for sys in &members {
+            remaining.remove(sys);
+        }
+        let score = (members.len(), group.len(), reached.len());
         if score > best {
             best = score;
             routers = reached;
-            exits = BTreeSet::from([*ingress]);
-        } else if reached == routers {
-            exits.insert(*ingress);
+            exits = members;
         }
     }
     // A one-way edge can contribute prefixes but must not attract

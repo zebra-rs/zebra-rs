@@ -347,3 +347,37 @@ async fn split_area_prefers_more_edges_then_more_routers() {
     db.lsdb.l2.map.clear();
     check_proxy(&mut db, &[0, 1, 2, 3], &[]);
 }
+
+/// Drain edge 1 towards itself: the hub lists it at the reserved
+/// metric, edge 1 still lists the hub at 10.
+fn drain_inbound(db: &mut Isis) {
+    run_l1(db);
+    insert(&mut db.lsdb.l1, 0, 0, &[2, 3], 10, false);
+    insert(&mut db.lsdb.l1, 0, 1, &[1], 0xffffff, false);
+    add_prefix(db, 0);
+}
+
+#[tokio::test]
+async fn inbound_drained_edge_does_not_displace_the_connected_majority() {
+    let mut db = star();
+    drain_inbound(&mut db);
+    check_proxy(&mut db, &[0, 2, 3], &[8, 9]);
+}
+
+#[tokio::test]
+async fn inbound_drained_edge_does_not_displace_a_single_healthy_edge() {
+    let mut db = star();
+    drain_inbound(&mut db);
+    db.lsdb.l2.map.remove(&IsisLspId::new(sys(3), 0, 0));
+    check_proxy(&mut db, &[0, 2, 3], &[8]);
+}
+
+#[tokio::test]
+async fn outbound_drained_edge_does_not_displace_a_single_healthy_edge() {
+    let mut db = star();
+    run_l1(&mut db);
+    insert(&mut db.lsdb.l1, 1, 0, &[0], 0xffffff, false);
+    add_prefix(&mut db, 1);
+    db.lsdb.l2.map.remove(&IsisLspId::new(sys(3), 0, 0));
+    check_proxy(&mut db, &[0, 1, 2, 3], &[8]);
+}
