@@ -74,25 +74,33 @@ fn a_brace_that_matches_nothing() {
     );
 }
 
+/// A quote that nothing closes is said, and costs no more than itself: a
+/// file saved before there were quotes can hold one, and what comes after
+/// it is loaded.
 #[test]
-fn what_is_skipped_is_said_with_its_line() {
+fn a_quote_without_its_end() {
+    let input = "a {\n  b 1;\n  c \"r1;\n  d 2;\n}\n";
     assert_eq!(
-        problems("a {\n  b x+*y;\n  c \"r1\";\n  d [e];\n}\n"),
-        [
-            "2: \"+*\" cannot be read in this format",
-            "3: \"\\\"r1\\\"\" cannot be read in this format",
-            "4: \"[\" cannot be read in this format",
-            "4: \"]\" cannot be read in this format"
-        ]
+        problems(input),
+        ["3: a `\"` that no other on the line closes"]
+    );
+    assert_eq!(
+        read_config_file(input).cmds,
+        ["set a b 1", "set a c \"r1", "set a d 2"]
     );
 }
 
-/// With `--feature sonic` those characters are part of the word they are
-/// in, and nothing is skipped.
+/// Whatever characters a value holds, they are part of it. Quotes around
+/// one are not, but with `--feature sonic`.
 #[test]
-fn a_value_is_whole_with_the_sonic_feature() {
+fn a_value_is_whole() {
+    let input = "a {\n  b x+*y;\n  c \"r1\";\n  d [e];\n}\n";
+    let file = read_config_file(input);
+    assert!(file.errors.is_empty(), "{:?}", file.errors);
+    assert_eq!(file.cmds, ["set a b x+*y", "set a c r1", "set a d [e]"]);
+
     crate::config::sonic::set_enabled(true);
-    let file = read_config_file("a {\n  b x+*y;\n  c \"r1\";\n  d [e];\n}\n");
+    let file = read_config_file(input);
     crate::config::sonic::set_enabled(false);
     assert!(file.errors.is_empty(), "{:?}", file.errors);
     assert_eq!(file.cmds, ["set a b x+*y", "set a c \"r1\"", "set a d [e]"]);

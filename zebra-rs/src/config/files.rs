@@ -27,8 +27,8 @@ pub fn load_config_file(input: String) -> Vec<String> {
 pub struct ConfigFile {
     /// Its statements, as `set` lines.
     pub cmds: Vec<String>,
-    /// What the loader does not take as it is written: a block or a
-    /// statement without its end, characters that are skipped.
+    /// What does not read as the format: a block, a statement or a
+    /// quoted word without its end.
     pub errors: Vec<DocError>,
     /// The blocks with nothing in them: the line each begins on, and its
     /// path as a `set` line. They come to no statement, so nothing else
@@ -105,11 +105,9 @@ pub fn read_config_file(input: &str) -> ConfigFile {
                 file.cmds.push(flatten(&stack));
                 stack.pop();
             }
-            // Nothing is written in brackets: one in a file is a
-            // character of a value, which is loaded without it.
-            Token::LeftBracket => file.skipped(line, "["),
-            Token::RightBracket => file.skipped(line, "]"),
-            Token::Dropped(text) => file.skipped(line, &text),
+            Token::UnclosedQuote => {
+                file.error(line, "a `\"` that no other on the line closes".to_string());
+            }
             Token::Comment(_) => {}
         }
     }
@@ -134,10 +132,6 @@ impl ConfigFile {
     fn unended(&mut self, line: usize, words: &[String]) {
         let words = words.join(" ");
         self.error(line, format!("statement `{words}` is not ended by a `;`"));
-    }
-
-    fn skipped(&mut self, line: usize, text: &str) {
-        self.error(line, format!("{text:?} cannot be read in this format"));
     }
 }
 

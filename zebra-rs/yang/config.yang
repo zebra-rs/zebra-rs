@@ -5849,7 +5849,11 @@ module config {
       }
       leaf-list members {
         ext:help "AS-path regex matchers";
-        type string;
+        // A pattern can have spaces in it, `^65002 65001$`: with a YANG
+        // `pattern` the value is the rest of the line, and not a word.
+        type string {
+          pattern '.*';
+        }
         description
           "Regular expression members matched against the route's
            AS_PATH attribute, rendered as a space-separated list of

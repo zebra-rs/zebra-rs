@@ -46,6 +46,20 @@ configuration representations is accepted:
 - **set/delete** — a flat list of `set …` / `delete …` statements
   (exactly what `show running-config formal` prints).
 
+In the CLI format a value is written as it is, `^65002_` or `a,b`, unless
+it holds a `;`, `{` or `}`, or one of its words begins with `"` or `#`.
+Such a value goes in double quotes, with `\"` for a quote and `\\` for a
+backslash inside them:
+
+```
+as-path-set PATHS {
+  members {
+    ^65002_;
+    "^[0-9]{5}$";
+  }
+}
+```
+
 `save` writes the file back in the format it was loaded in, so the round
 trip preserves your choice. A file that carried no configuration at
 startup — missing, empty, or comment-only like the shipped
@@ -141,11 +155,10 @@ zebra-rs makes, removes and sweeps none of them: see
 
 The flag also changes how the whole configuration is read and written,
 because SONiC's models need it: a list is addressed by all its keys, a
-`pattern` is matched against the whole of a value, the block format
-keeps a value whole whatever characters it holds (`lanes 1,2,3,4`), and
-JSON output escapes strings and writes a number only where JSON has one.
-Without the flag all of that is unchanged, and the daemon does not serve
-the interface a writer of CONFIG_DB uses.
+`pattern` is matched against the whole of a value, and the block format
+has no quotes: a `"` is a character of the value it is in. Without the
+flag all of that is unchanged, and the daemon does not serve the
+interface a writer of CONFIG_DB uses.
 `docs/design/sonic-junos-style-config.md` has the design.
 
 `--feature sdplane` is for a router whose data plane is sdplane, which
@@ -234,9 +247,9 @@ r1.yaml:5: router bgp global: unknown key `asn`
 The schema is the one `--yang-path` and `--feature` select. Give the check
 the features the daemon runs with, or what they add is reported as unknown.
 
-In a file in the block format, the check also reports what the daemon skips
-without an error when it loads the file: a statement without its `;`, a
-block that is not closed, and characters the format cannot hold.
+In a file in the block format, the check also reports what the daemon loads
+without an error: a statement without its `;`, a block that is not closed,
+and a `"` that no other on the line closes.
 
 ## `--dump-schema`
 
