@@ -277,13 +277,17 @@ pub(super) fn l1_reachable(db: &Lsdb, local: IsisSysId) -> BTreeSet<IsisSysId> {
         .collect()
 }
 
-pub(super) fn edge_overloaded(top: &super::inst::IsisTop, sys: IsisSysId) -> bool {
-    let zero = IsisLspId::new(sys, 0, 0);
+fn overloaded_at(top: &super::inst::IsisTop, level: Level, sys: IsisSysId) -> bool {
     (sys == top.config.net.sys_id() && top.overloaded)
-        || [&top.lsdb.l1, &top.lsdb.l2].iter().any(|db| {
-            db.live_get(&zero)
-                .is_some_and(|lsa| lsa.lsp.types.ol_bits())
-        })
+        || top
+            .lsdb
+            .get(&level)
+            .live_get(&IsisLspId::new(sys, 0, 0))
+            .is_some_and(|lsa| lsa.lsp.types.ol_bits())
+}
+
+pub(super) fn edge_overloaded(top: &super::inst::IsisTop, sys: IsisSysId) -> bool {
+    overloaded_at(top, Level::L1, sys) || overloaded_at(top, Level::L2, sys)
 }
 
 pub(super) struct Contributors {
@@ -330,36 +334,17 @@ pub(super) fn contributors(
             }
         }
     }
-    let healthy: BTreeSet<_> = edges
-        .iter()
-        .copied()
-        .filter(|&sys| !edge_overloaded(top, sys))
-        .collect();
-    if !edges.is_empty() && healthy.is_empty() {
-        // All edges are leaves. Preserve their reverse adjacencies.
-        return Some(Contributors {
-            routers: edges.clone(),
-            exits: edges,
-        });
-    }
-
     let Contributors { routers, mut exits } =
-        select_group(top, Level::L1, &connected, &healthy, &active)?;
-    // Prefixes follow L1. Transit between outside neighbours must also
-    // work across the inside L2 topology, which can have different
-    // overload bits and link metrics. Keep only mutually reachable exits.
-    if exits.len() > 1 {
+        select_group(top, Level::L1, &connected, &edges, &active)?;
+    // Prefixes follow L1. When transit is possible the ingress edges
+    // also need an inside L2 path to the advertised exits.
+    if exits.len() > 1
+        && exits
+            .iter()
+            .any(|&sys| !edge_overloaded(top, sys) && active.contains(&sys))
+    {
         exits = select_group(top, Level::L2, inside, &exits, &active)?.exits;
     }
-    // A one-way edge can contribute prefixes but must not attract
-    // traffic for destinations it cannot reach. Overloaded edges retain
-    // the reverse adjacency with a reserved exit metric.
-    exits.extend(
-        edges
-            .difference(&healthy)
-            .filter(|sys| routers.contains(*sys))
-            .copied(),
-    );
     Some(Contributors { routers, exits })
 }
 
@@ -367,11 +352,11 @@ fn select_group(
     top: &mut super::inst::IsisTop,
     level: Level,
     allowed: &BTreeSet<IsisSysId>,
-    healthy: &BTreeSet<IsisSysId>,
+    edges: &BTreeSet<IsisSysId>,
     active: &BTreeSet<IsisSysId>,
 ) -> Option<Contributors> {
     let local = top.config.net.sys_id();
-    let (graph, _, _) = super::graph::graph(top, level);
+    let (graph, _, _) = super::graph::base_graph(top, level);
     let map = top.lsp_map.get(&level);
     let router = |id: usize| {
         let n = map.resolve_neighbor(id)?;
@@ -381,18 +366,19 @@ fn select_group(
         .keys()
         .filter_map(|&id| Some((router(id)?, id)))
         .collect();
-    // Normal SPF exempts its own root. When walking from an ingress,
-    // the leader is an ordinary transit router and must honor overload at this level.
-    let stop_local = top.overloaded
-        || top
-            .lsdb
-            .get(&level)
-            .live_get(&IsisLspId::new(local, 0, 0))
-            .is_some_and(|lsa| lsa.lsp.types.ol_bits());
+    // Overload is level-specific for transit. A walk may start or end
+    // on an overloaded router, but cannot continue through one.
+    let leaves: BTreeSet<_> = vertices
+        .iter()
+        .filter_map(|(&sys, &id)| overloaded_at(top, level, sys).then_some(id))
+        .collect();
     let walk = |root: usize, reverse: bool| -> BTreeSet<IsisSysId> {
         let mut seen = BTreeSet::from([root]);
         let mut pending = vec![root];
         while let Some(id) = pending.pop() {
+            if id != root && leaves.contains(&id) {
+                continue;
+            }
             let Some(vertex) = graph.get(&id) else {
                 continue;
             };
@@ -402,11 +388,6 @@ fn select_group(
                 &vertex.olinks
             };
             for edge in links {
-                // In either direction exclude links originating at an
-                // overloaded leader, except when it is the only root.
-                if stop_local && edge.from != root && router(edge.from) == Some(local) {
-                    continue;
-                }
                 let next = if reverse { edge.from } else { edge.to };
                 // A path through an outside router cannot carry transit
                 // across the inside area. Keep inside LAN pseudonodes.
@@ -421,39 +402,82 @@ fn select_group(
         }
         seen.into_iter().filter_map(router).collect()
     };
-    if healthy.is_empty() {
+    if edges.is_empty() {
         return Some(Contributors {
             routers: walk(*vertices.get(&local)?, false),
             exits: BTreeSet::new(),
         });
     }
 
-    // A one-way drain can leave a single edge able to reach every
-    // router even though none can reach it. Rank strongly connected
-    // components first, then use total reach and lowest ID as tie breaks.
-    // Walk once in each direction per component containing healthy edges.
-    let mut remaining = healthy.clone();
+    let overloaded: BTreeSet<_> = edges
+        .iter()
+        .copied()
+        .filter(|&sys| edge_overloaded(top, sys))
+        .collect();
+    let healthy: BTreeSet<_> = edges.difference(&overloaded).copied().collect();
+    // Evaluate ordinary components once. Overloaded edges can share
+    // a component when they can reach its healthy root in both directions.
+    let mut remaining = edges.clone();
     let mut routers = BTreeSet::new();
     let mut exits = BTreeSet::new();
-    let mut best = (0, 0, 0, 0);
-    while let Some(ingress) = remaining.pop_first() {
-        let root = *vertices.get(&ingress)?;
+    let mut best = (0, 0, 0, 0, 0);
+    // Visit active leaves first so a fully drained leaf cannot split
+    // a mutually reachable set of working leaves.
+    let leaves_by_priority = overloaded
+        .intersection(active)
+        .chain(overloaded.difference(active));
+    for ingress in healthy.iter().chain(leaves_by_priority) {
+        if !remaining.contains(ingress) {
+            continue;
+        }
+        // An overloaded-only group cannot beat an active healthy exit.
+        let leaf_root = overloaded.contains(ingress);
+        if leaf_root && best.0 > 0 {
+            break;
+        }
+        let root = *vertices.get(ingress)?;
         let reached = walk(root, false);
         let back = walk(root, true);
         let group: BTreeSet<_> = reached.intersection(&back).copied().collect();
-        let members: BTreeSet<_> = group.intersection(healthy).copied().collect();
+        let mut members: BTreeSet<_> = group.intersection(edges).copied().collect();
+        if leaf_root {
+            // Mutual reachability through an overloaded root is not
+            // transitive. Admit only leaves that can reach every peer.
+            members.retain(|sys| remaining.contains(sys));
+            let peers = members.clone();
+            for peer in peers.intersection(active).chain(peers.difference(active)) {
+                if peer == ingress || !members.contains(peer) {
+                    continue;
+                }
+                let id = *vertices.get(peer)?;
+                let forward = walk(id, false);
+                let reverse = walk(id, true);
+                members.retain(|sys| forward.contains(sys) && reverse.contains(sys));
+            }
+        }
         for sys in &members {
             remaining.remove(sys);
         }
+        let working = members
+            .intersection(&healthy)
+            .filter(|sys| active.contains(*sys))
+            .count();
+        let fallback = members
+            .intersection(&overloaded)
+            .filter(|sys| active.contains(*sys))
+            .count();
         let score = (
-            members.intersection(active).count(),
-            members.len(),
+            working,
+            fallback,
+            members.intersection(&healthy).count(),
             group.len(),
             reached.len(),
         );
         if score > best {
             best = score;
-            routers = reached;
+            // A group with only overloaded edges represents its own
+            // leaf prefixes. Its adjacencies retain the reserved metric.
+            routers = if leaf_root { members.clone() } else { reached };
             exits = members;
         }
     }
