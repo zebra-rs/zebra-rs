@@ -22,19 +22,18 @@ Feature: OSPFv2 graceful restart keeps forwarding through a daemon restart
     loopbacks: a .1  b .2  (10.0.0.X/32).
   ```
 
-  The restarter's checkpoint lands at the fixed path
-  /var/lib/zebra-rs/checkpoint/ospf.cbor, which is shared by every
-  namespace (netns does not isolate the filesystem). The restarted
-  daemon deletes it after a successful load, but each scenario also
-  removes it defensively so an aborted run can never poison a later
-  zebra-rs start (any OSPF instance started within 1.5x the grace
-  period would replay it).
+  The restarter's checkpoint is ospf.cbor in the directory the harness
+  gives the daemon of each namespace, under /run/zebra-rs-bdd/ckpt. The
+  restarted daemon deletes it after a successful load, but each scenario
+  also removes it defensively so an aborted run can never poison a later
+  start of b (an OSPF instance started within 1.5x the grace period would
+  replay it).
 
   Scenario: Grace-LSA from a staged restart drives helper entry; abort recovers
     Given a clean test environment
     When I create namespace "a"
     And I create namespace "b"
-    And I execute "rm -f /var/lib/zebra-rs/checkpoint/ospf.cbor" in namespace "a"
+    And I execute "rm -f /run/zebra-rs-bdd/ckpt/ospfv2_graceful_restart_b/ospf.cbor" in namespace "a"
     And I connect namespace "a" interface "ethb" to namespace "b" interface "etha"
     And I start zebra-rs in namespace "a"
     And I start zebra-rs in namespace "b"
@@ -71,7 +70,7 @@ Feature: OSPFv2 graceful restart keeps forwarding through a daemon restart
     And ping from "a" to "10.0.0.2" should eventually succeed
 
     # Teardown.
-    When I execute "rm -f /var/lib/zebra-rs/checkpoint/ospf.cbor" in namespace "a"
+    When I execute "rm -f /run/zebra-rs-bdd/ckpt/ospfv2_graceful_restart_b/ospf.cbor" in namespace "a"
     And I stop zebra-rs in namespace "a"
     And I stop zebra-rs in namespace "b"
     And I delete namespace "a"
@@ -82,7 +81,7 @@ Feature: OSPFv2 graceful restart keeps forwarding through a daemon restart
     Given a clean test environment
     When I create namespace "a"
     And I create namespace "b"
-    And I execute "rm -f /var/lib/zebra-rs/checkpoint/ospf.cbor" in namespace "a"
+    And I execute "rm -f /run/zebra-rs-bdd/ckpt/ospfv2_graceful_restart_b/ospf.cbor" in namespace "a"
     And I connect namespace "a" interface "ethb" to namespace "b" interface "etha"
     And I start zebra-rs in namespace "a"
     And I start zebra-rs in namespace "b"
@@ -142,7 +141,7 @@ Feature: OSPFv2 graceful restart keeps forwarding through a daemon restart
     Given a clean test environment
     When I create namespace "a"
     And I create namespace "b"
-    And I execute "rm -f /var/lib/zebra-rs/checkpoint/ospf.cbor" in namespace "a"
+    And I execute "rm -f /run/zebra-rs-bdd/ckpt/ospfv2_graceful_restart_b/ospf.cbor" in namespace "a"
     And I connect namespace "a" interface "ethb" to namespace "b" interface "etha"
     And I start zebra-rs in namespace "a"
     And I start zebra-rs in namespace "b"
@@ -176,7 +175,7 @@ Feature: OSPFv2 graceful restart keeps forwarding through a daemon restart
     Given a clean test environment
     When I create namespace "a"
     And I create namespace "b"
-    And I execute "rm -f /var/lib/zebra-rs/checkpoint/ospf.cbor" in namespace "a"
+    And I execute "rm -f /run/zebra-rs-bdd/ckpt/ospfv2_graceful_restart_b/ospf.cbor" in namespace "a"
     And I connect namespace "a" interface "ethb" to namespace "b" interface "etha"
     And I start zebra-rs in namespace "a"
     And I start zebra-rs in namespace "b"
@@ -201,7 +200,7 @@ Feature: OSPFv2 graceful restart keeps forwarding through a daemon restart
     # (a failed step skips the rest of its own scenario only). The
     # checkpoint removal belongs here too: a leftover ospf.cbor is exactly
     # what a failed GR scenario would strand.
-    When I execute "rm -f /var/lib/zebra-rs/checkpoint/ospf.cbor" in namespace "a"
+    When I execute "rm -f /run/zebra-rs-bdd/ckpt/ospfv2_graceful_restart_b/ospf.cbor" in namespace "a"
     And I stop zebra-rs in namespace "a"
     And I stop zebra-rs in namespace "b"
     And I delete namespace "a"

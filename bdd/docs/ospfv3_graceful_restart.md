@@ -17,10 +17,10 @@ ospfv2_graceful_restart over the v3 Grace-LSA (0x000B).
 
 ## Notes
 
-The restarter's checkpoint lands at the fixed path
-/var/lib/zebra-rs/checkpoint/ospfv3.cbor, shared by every namespace
-(netns does not isolate the filesystem); each scenario removes it
-defensively so an aborted run can never poison a later start.
+The restarter's checkpoint is ospfv3.cbor in the directory the harness
+gives the daemon of each namespace, under /run/zebra-rs-bdd/ckpt; each
+scenario removes it defensively so an aborted run can never poison a
+later start.
 
 ## Test Scenarios
 

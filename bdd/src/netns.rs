@@ -128,6 +128,13 @@ pub fn dhcp_state_dir(netns: &str) -> String {
     format!("/run/zebra-rs-bdd/dhcp/{netns}")
 }
 
+/// Where a namespace's zebra-rs keeps its graceful-restart checkpoints,
+/// `ospf.cbor`, `ospfv3.cbor` and `isis.cbor`. Under `/run` for the reason
+/// `dhcp_state_dir` is.
+pub fn checkpoint_dir(netns: &str) -> String {
+    format!("/run/zebra-rs-bdd/ckpt/{netns}")
+}
+
 /// Where the stand-in for `resolvectl` keeps what a namespace's
 /// zebra-rs told it (tests/scripts/resolvectl_stub.sh, which has the
 /// same path).
@@ -433,7 +440,7 @@ pub async fn delete_veth(veth_host: &str) -> Result<()> {
 /// namespace, so a restarted daemon finds what the last one left — and so
 /// does the next run: a feature that asserts on it empties it first.
 ///
-/// Under `/run`, not `/tmp` like the directories above: the daemon writes
+/// Under `/run` like the directories above, not `/tmp`: the daemon writes
 /// here as root at a name anybody can predict, and in a world-writable
 /// directory another user could put a symbolic link there first. Only
 /// root creates entries in `/run`. The daemon makes the directory itself.
@@ -477,13 +484,9 @@ pub async fn spawn_in_netns_env(
     // restart, so graceful-restart resume still works; the daemon
     // create_dir_all's it on write.
     if is_zebra {
-        assignments.push(format!(
-            "ZEBRA_OSPF_CHECKPOINT_DIR=/tmp/zebra-rs-ckpt/{netns}"
-        ));
-        // Under `/run`, as `hostname_stub_dir` is and for its reason.
-        assignments.push(format!(
-            "ZEBRA_ISIS_CHECKPOINT_DIR=/run/zebra-rs-bdd/ckpt/{netns}"
-        ));
+        let ckpt = checkpoint_dir(netns);
+        assignments.push(format!("ZEBRA_OSPF_CHECKPOINT_DIR={ckpt}"));
+        assignments.push(format!("ZEBRA_ISIS_CHECKPOINT_DIR={ckpt}"));
         // The DHCP client's state, for the same reason (`dhcp_state_dir`).
         assignments.push(format!("ZEBRA_DHCP_STATE_DIR={}", dhcp_state_dir(netns)));
         // `system hostname` with `--feature insomnia` is made the system's

@@ -26,13 +26,12 @@ well past the 40s dead interval, and b resumes from its checkpoint.
 
 ## Notes
 
-The restarter's checkpoint lands at the fixed path
-/var/lib/zebra-rs/checkpoint/ospf.cbor, which is shared by every
-namespace (netns does not isolate the filesystem). The restarted
-daemon deletes it after a successful load, but each scenario also
-removes it defensively so an aborted run can never poison a later
-zebra-rs start (any OSPF instance started within 1.5x the grace
-period would replay it).
+The restarter's checkpoint is ospf.cbor in the directory the harness
+gives the daemon of each namespace, under /run/zebra-rs-bdd/ckpt. The
+restarted daemon deletes it after a successful load, but each scenario
+also removes it defensively so an aborted run can never poison a later
+start of b (an OSPF instance started within 1.5x the grace period would
+replay it).
 
 ## Test Scenarios
 
