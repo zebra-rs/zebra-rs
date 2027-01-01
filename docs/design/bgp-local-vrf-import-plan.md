@@ -22,9 +22,11 @@ The firewall must stop advertising a path when it loses forwarding.
 | Any other source or prefix | Deny in the example policies | No leaked route |
 
 The host exclusions filter individual routes. A covering route can still
-forward traffic to those addresses. Assert absence of the exact paths
-and presence of permitted neighbors such as 203.0.113.26/32 and
-2001:db8:2f:ff00::9/128 from the same source.
+forward traffic to those addresses, including addresses owned by the
+firewall. Assert absence of the excluded paths in the destination BGP
+RIB and Type-5 advertisements, and presence of permitted neighbors such
+as 203.0.113.26/32 and 2001:db8:2f:ff00::9/128 from the same source.
+A forwarding-only host route for local delivery may appear in the kernel.
 
 ## 1. Prove forwarding and fabric acceptance first
 
@@ -93,16 +95,17 @@ IPv4 and IPv6. Restoring only the unreachable defaults in **table 54**
 blocked both families. The [existing guard](../../zebra-rs/src/fib/netlink/handle.rs#L268-L295)
 covers IPv4 only. Global IPv6 guards would break current SRv6 resolution.
 
-**Decision for phase 4.** Implement a reference to the selected source
-path's resolved action. A second lookup can choose a different prefix,
-including a reciprocal leak, even when BGP filtered that path. For this
-scope, support connected interface output and VXLAN gateway, bridge,
-VNI and RMAC dependencies. Share adjacency ownership and track revisions
-so a VTEP change replaces every dependent route. Invalidate copies on
-source loss, including device and table deletion. The stale-copy test
-makes this a release requirement. Prevent main-table fall-through in
-participating destination tables before advertising. Validate scoped
-guards with mixed SRv6 configurations or reject unsupported combinations.
+**Decision for phase 4.** Reference the published candidate's own
+resolved action, even when another path wins in the source VRF. A second
+lookup can choose a different prefix, including a reciprocal leak,
+even when BGP filtered that path. Support connected interface output
+and VXLAN gateway, bridge, VNI and RMAC dependencies. Share adjacency
+ownership and track revisions so a VTEP change replaces every dependent
+route. Invalidate copies on source loss, including device and table
+deletion. The stale-copy test makes this a release requirement.
+Prevent main-table fall-through in participating destination tables
+before advertising. Validate scoped guards with mixed SRv6
+configurations or reject unsupported combinations.
 Retest overlapping defaults and reciprocal more-specific routes in BDD.
 
 #### Fabric acceptance
@@ -157,26 +160,29 @@ No synthetic local RT, VPN session or `gateway-pe` setting is required.
   from a peer. Without that metadata the match fails. Combine it with
   prefix sets using the existing match and ordered action rules.
 - Apply the destination's family import policy once to a fresh copy of
-  the source winner. An unbound policy permits configured sources. A
+  the published path. An unbound policy permits configured sources. A
   referenced but missing policy denies. Preserve existing behavior for
   other imports sharing that binding. Re-evaluate on policy, binding
   and referenced set changes, including previously denied routes.
-- Document that enabling an unfiltered binding imports all eligible
-  winners. Show a single commit with both bindings and filters, separate
+- Document that enabling an unfiltered binding imports all published
+  paths. Show a single commit with both bindings and filters, separate
   prefix sets for host denials, additive NO_EXPORT and a final deny.
 
-## 3. Follow source winners and keep imports distinct
+## 3. Select publications independently of local imports
 
 Use the global BGP instance to track subscribers by source and family.
 Use the existing VRF task channels in `bgp/vrf/msg.rs` and `bgp/inst.rs`.
 Keep this path independent of the RD-keyed VPN table.
 
-1. Publish the current selected unicast path from `bgp/vrf/inst.rs` on
-   subscription, then replacements and withdrawals. Include originated,
-   redistributed, CE and fabric-learned winners. Cover best-path changes
-   after withdrawal, reachability changes and forwarding-only changes.
-   Start with one selected BGP path per prefix and retain the source's
-   resolved multipath forwarding where supported.
+1. For each prefix, run normal BGP best-path selection over eligible
+   source candidates only. Include reachable originated, redistributed,
+   CE and remote fabric paths. Exclude explicit local imports and sibling
+   RT leaks before ranking. Retain provenance so a remote fabric path
+   remains eligible even though it too is marked `vrf_imported`.
+   Publish one path on subscription and retain its resolved multipath
+   forwarding where supported. Use the same selection for live updates.
+   Recompute on candidate changes, including loss of reachability or a
+   transport change while the installed winner stays the same.
 2. Carry source instance identity, family, prefix, revision, original
    attributes and a forwarding reference. Serialize snapshot and live
    updates through the source task. Reject stale generations after
@@ -189,13 +195,17 @@ Keep this path independent of the RD-keyed VPN table.
    Keep equal prefixes from different sources, VPN RDs and EVPN RDs
    independent. Use normal destination best-path selection and treat
    local imports as imported candidates.
-4. Limit the first version to one local hop. Never publish a local
-   import as a source winner. Withdraw the previous publication when
-   such a path wins. Exclude sibling RT leaks from further local
-   distribution by retaining their local origin. Detect recursive
-   forwarding dependencies and test reciprocal and three-VRF cycles.
-   Preserve normal BGP AS-loop protection on return from the fabric.
-   Local metadata alone cannot detect a path that traversed a peer.
+4. Limit distribution to one local hop. Keep publishing the best
+   eligible candidate when a local import wins the source VRF's own
+   selection. Replace the publication when its eligible path changes
+   and withdraw only when no eligible path remains. Suppress duplicate
+   updates. Withdrawing on an import win would make a ring of three
+   VRFs unstable when each prefers the import over its own path. Each
+   VRF would publish exactly when its source does not, a condition
+   that cannot hold at all three nodes.
+   Reject recursive forwarding dependencies. Preserve normal BGP AS-loop
+   protection on return from the fabric. Local metadata alone cannot
+   detect a path that traversed a peer.
 5. Keep one source snapshot per active source/family for replay, or
    request a fresh snapshot on policy edits. Avoid scanning all VRFs
    per update. Expose source, selected status, forwarding readiness and
@@ -206,17 +216,24 @@ Keep this path independent of the RD-keyed VPN table.
 - Implement the forwarding reference proven in step 1 across
   `bgp/route.rs`, `rib/entry.rs`, `rib/resolve.rs` and
   `fib/netlink/handle.rs`. Track source table and device lifetime.
-  Require usable source forwarding for the same prefix. A BGP-only
-  network with no underlying route must not attract traffic. Handle
+  Resolve the published candidate independently of the source table's
+  installed winner. Key the forwarding reference by source instance,
+  prefix, candidate identity and revision. Never substitute a same-prefix
+  winner or resolve through another local import. If the candidate lacks
+  an independent usable action, suppress installation and advertisement.
+  A BGP-only network with no underlying route must not attract traffic. Handle
   connected routes owned by the RIB independently of BGP installation.
 - For imported connected prefixes, distinguish attached hosts from
   addresses owned by the firewall. Copy interface output for attached
-  hosts. For each permitted local address, install a more-specific
-  /32 or /128 through the owning VRF device so its local route delivers
-  the packet. Track address additions and removals, respect competing
-  destination routes, and remove exceptions when the import disappears.
-  Keep these exceptions local to forwarding. Do not originate extra
-  Type-5 routes for them.
+  hosts. For every address owned by the source VRF inside the selected
+  connected prefix, install a forwarding-only /32 or /128 through the
+  owning VRF device for local delivery. Derive this exception from the
+  covering route and address ownership even if policy denies the exact
+  host route. Never create a BGP candidate or Type-5 route for the
+  exception. Respect independent destination routes. Reconcile exceptions
+  on address changes and covering-route replacement or withdrawal.
+  Remove the exception before the owning VRF loses local delivery so
+  its lookup cannot recurse through a covering route.
 - Establish scoped fallback protection in the importing table for each
   participating family before activating the leak. Keep it in place
   across source withdrawal and device deletion. Test with an independent
@@ -251,9 +268,30 @@ group with its implementation change.
 | --- | --- |
 | Config and policy | Round-trip multiple sources, self rejection, missing source, family isolation, same prefix from allowed and denied sources, exact defaults, host exclusions, additive community preservation, missing policy and live set edits |
 | Distribution | Both startup orders, late subscription, snapshot racing withdrawal, duplicate update, same RD across distinct sources, two sources with failover, source deletion and recreation, no stale replay |
-| Selection and loops | Connected, CE and remote Type-5 winners, local winner replacing a published path, reciprocal and three-node cycles, duplicate RT and explicit imports, final origin loss leaves no copies |
+| Selection and loops | Connected, CE and remote Type-5 winners, stable publications under preferred imports, reciprocal and three-node cycles, duplicate RT and explicit imports, final origin loss leaves no copies |
 | Forwarding | IPv4 and IPv6 attached hosts and firewall addresses, address changes, VXLAN paths, unresolved source, failed install, stale acknowledgment, next-hop replacement, device removal and recovery, no wrong-table fallback |
 | Export | Destination RD, RTs, VNI, VTEP and MAC, no source forwarding attributes, no VPN copy, per-family disable, export deny, missing device, NO_EXPORT to eBGP versus iBGP, initial dump and refresh |
+
+### Publication and local delivery regressions
+
+- Give A, B and C independent paths to the same prefix. A imports B,
+  B imports C and C imports A. Raise local preference on every import
+  above the VRF's own path. Repeat with A and B importing each other.
+  Exercise crossed updates and staggered startup. With usable forwarding,
+  each VRF must select its import and still publish its own path. Drain
+  the queues within a bounded number of events and assert no further
+  publication, FIB or Type-5 changes. Change A's own next hop, then
+  withdraw A's own path while its import still wins. Only subscribers
+  to A should receive the replacement and withdrawal. Check that the
+  subscriber uses A's original forwarding action, then its replacement,
+  and falls back to its own path after withdrawal.
+- Assign 203.0.113.25 and 2001:db8:2f:ff00::8 to the internet VRF.
+  Permit the connected /27 and /56 and deny the exact /32 and /128.
+  From the tenant, ping both firewall addresses and adjacent hosts.
+  Verify local delivery through the forwarding exceptions and absence
+  of the denied host paths from destination BGP and outbound Type-5.
+  Remove and restore the addresses, then withdraw the covering routes.
+  Check exception removal and recreation without stale host routes.
 
 ### Namespace and interoperability tests
 
