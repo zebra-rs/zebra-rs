@@ -313,9 +313,12 @@ fn add_locator_reach(
         // A matching IPv6 reach advertisement takes precedence over
         // TLV 27. Only learn a repair SID for a usable locator.
         let existing = locator_prefix_metric(entries, locator);
-        if existing.unwrap_or(locator.metric) <= super::graph::MAX_PATH_METRIC {
-            end_sids.learn(mtid, locator_end_sid(locator));
+        // Never synthesize an excluded prefix. It would override a
+        // usable copy of this locator in a later LSP fragment.
+        if existing.unwrap_or(locator.metric) > super::graph::MAX_PATH_METRIC {
+            continue;
         }
+        end_sids.learn(mtid, locator_end_sid(locator));
         if existing.is_some() {
             continue;
         }

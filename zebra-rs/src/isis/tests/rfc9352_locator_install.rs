@@ -20,14 +20,20 @@ fn peer() -> IsisSysId {
 }
 
 fn learn(tlvs: Vec<IsisTlv>) -> Learned {
+    learn_fragments(vec![tlvs])
+}
+
+fn learn_fragments(fragments: Vec<Vec<IsisTlv>>) -> Learned {
     let mut lsdb = Lsdb::default();
-    let mut f0 = IsisLsp {
-        lsp_id: IsisLspId::new(peer(), 0, 0),
-        hold_time: 1200,
-        ..Default::default()
-    };
-    f0.tlvs = tlvs;
-    lsdb.map.insert(f0.lsp_id, Lsa::new(f0));
+    for (fragment, tlvs) in (0u8..).zip(fragments) {
+        let lsp = IsisLsp {
+            lsp_id: IsisLspId::new(peer(), 0, fragment),
+            hold_time: 1200,
+            tlvs,
+            ..Default::default()
+        };
+        lsdb.map.insert(lsp.lsp_id, Lsa::new(lsp));
+    }
 
     let mut hostname = Hostname::default();
     let mut label_map = IsisLabelMap::default();
@@ -430,5 +436,37 @@ fn duplicate_ipv6_reach_keeps_an_end_sid_if_any_entry_is_usable() {
             ipv6_reach(b, prefix),
         ]);
         assert_eq!(node_end_sid(&learned).is_some(), a == 10 || b == 10);
+    }
+}
+
+#[test]
+fn duplicate_locator_fragments_keep_the_usable_copy_in_either_order() {
+    let prefix = "2001:db8:1::/48";
+    let sid = "2001:db8:1::1";
+    for mtid in [0, 2] {
+        for metrics in [[u32::MAX, 10], [10, u32::MAX]] {
+            let fragments = metrics
+                .into_iter()
+                .map(|metric| {
+                    let subs = if metric == 10 {
+                        vec![end_sid(sid)]
+                    } else {
+                        vec![]
+                    };
+                    vec![srv6(mtid, vec![locator(Algo::Spf, metric, prefix, subs)])]
+                })
+                .collect();
+            let learned = learn_fragments(fragments);
+            let (map, topology) = if mtid == 0 {
+                (&learned.reach_v6, ReachTopology::Base)
+            } else {
+                (&learned.mt2_reach_v6, ReachTopology::Mt2)
+            };
+            assert_eq!(reach(map), vec![(net(prefix), 10, false)]);
+            assert_eq!(
+                learned.srv6_end_map[&peer()].get(topology).unwrap().sid,
+                sid.parse::<std::net::Ipv6Addr>().unwrap()
+            );
+        }
     }
 }
