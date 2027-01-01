@@ -4284,9 +4284,7 @@ module config {
 
           leaf metric {
             ext:help "IS-IS metric for this interface";
-            type uint32 {
-              range "0..16777215";
-            }
+            type uint32;
           }
 
           container ipv4 {
@@ -4361,9 +4359,7 @@ module config {
             }
             leaf metric {
               ext:help "Per-topology metric for this link";
-              type uint32 {
-                range "0..16777215";
-              }
+              type uint32;
             }
           }
 
@@ -5056,9 +5052,7 @@ module config {
             }
             leaf metric {
               ext:help "IS-IS metric for this interface";
-              type uint32 {
-                range "0..16777215";
-              }
+              type uint32;
             }
             container hello-authentication {
               ext:help "Hello authentication";

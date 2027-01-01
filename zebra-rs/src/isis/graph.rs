@@ -240,7 +240,7 @@ impl LspMap {
 type ReportedLinks = BTreeSet<(usize, usize)>;
 
 /// RFC 5305 §3 reserves this wide link metric for links outside normal SPF.
-pub(super) const MAX_LINK_METRIC: u32 = 0x00ff_ffff;
+pub(crate) const MAX_LINK_METRIC: u32 = 0x00ff_ffff;
 
 /// Preserve the reserved value until the two-way check. Packing
 /// truncates costs to 16 bits and would turn it into a usable link.
