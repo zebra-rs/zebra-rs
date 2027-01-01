@@ -90,7 +90,7 @@ fn rts(list: &[&str]) -> BTreeSet<RouteDistinguisher> {
     list.iter().map(|s| rt(s)).collect()
 }
 
-pub(super) type VrfRx = mpsc::UnboundedReceiver<BgpVrfMsg>;
+pub(super) type VrfRx = crate::bgp::vrf::inst::BgpVrfReceiver;
 
 /// The route-targets of one VRF, per family.
 #[derive(Default, Clone, Copy)]
@@ -105,7 +105,7 @@ pub(super) struct Rts<'a> {
 /// Register VRF `name` (RD `rd`) with the instance — its task handle, its
 /// RT sets, its config — and return the receiving end of its inbox.
 pub(super) fn add_vrf(bgp: &mut Bgp, name: &str, rd: &str, rts_: Rts) -> VrfRx {
-    let (inbox, rx) = mpsc::unbounded_channel();
+    let (inbox, rx) = crate::bgp::vrf::inst::BgpVrfInbox::channel();
     let (show_tx, show_rx) = mpsc::unbounded_channel();
     Box::leak(Box::new(show_rx));
     bgp.vrf_registry.insert(

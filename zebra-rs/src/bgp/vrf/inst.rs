@@ -130,7 +130,7 @@ pub struct BgpVrf {
     /// Inbound channel from the global `Bgp` task. The accept
     /// dispatcher and the import pipeline push here. `Shutdown`
     /// from `despawn_bgp_vrf` also arrives on this channel.
-    pub global_rx: UnboundedReceiver<BgpVrfMsg>,
+    pub global_rx: BgpVrfReceiver,
     /// RIB redistribute stream. The receive half of the per-VRF RIB
     /// subscription (`subscribe_for_vrf("bgp:vrf:<name>", table_id)`):
     /// after the task sends `Message::RedistAdd`, the RIB walks
@@ -421,7 +421,68 @@ pub type MupGtpEncapKey = (
 /// the global task at spawn time so `despawn_bgp_vrf` can send
 /// `BgpVrfMsg::Shutdown`, and so the accept / import dispatchers
 /// can locate the matching VRF's queue.
-pub type BgpVrfInbox = UnboundedSender<BgpVrfMsg>;
+#[derive(Clone)]
+pub struct BgpVrfInbox {
+    normal: UnboundedSender<BgpVrfMsg>,
+    going: UnboundedSender<crate::rib::api::VrfHold>,
+}
+
+pub struct BgpVrfReceiver {
+    normal: UnboundedReceiver<BgpVrfMsg>,
+    going: UnboundedReceiver<crate::rib::api::VrfHold>,
+}
+
+impl BgpVrfInbox {
+    pub(in crate::bgp) fn channel() -> (Self, BgpVrfReceiver) {
+        let (normal, normal_rx) = mpsc::unbounded_channel();
+        let (going, going_rx) = mpsc::unbounded_channel();
+        (
+            Self { normal, going },
+            BgpVrfReceiver {
+                normal: normal_rx,
+                going: going_rx,
+            },
+        )
+    }
+
+    pub fn same_channel(&self, other: &Self) -> bool {
+        self.normal.same_channel(&other.normal)
+    }
+
+    pub(in crate::bgp) fn send(&self, msg: BgpVrfMsg) -> Result<(), mpsc::error::SendError<()>> {
+        match msg {
+            BgpVrfMsg::VrfGoing { hold } => self
+                .going
+                .send(hold)
+                .map_err(|_| mpsc::error::SendError(())),
+            _ => self
+                .normal
+                .send(msg)
+                .map_err(|_| mpsc::error::SendError(())),
+        }
+    }
+}
+
+impl BgpVrfReceiver {
+    /// A source deleted first can already have queued its entire table
+    /// for withdrawal. Close sockets before draining that backlog while
+    /// keeping all ordinary messages (including Shutdown) in FIFO order.
+    pub(in crate::bgp) async fn recv(&mut self) -> Option<BgpVrfMsg> {
+        tokio::select! {
+            biased;
+            Some(hold) = self.going.recv() => Some(BgpVrfMsg::VrfGoing { hold }),
+            msg = self.normal.recv() => msg,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::bgp) fn try_recv(&mut self) -> Result<BgpVrfMsg, mpsc::error::TryRecvError> {
+        self.going
+            .try_recv()
+            .map(|hold| BgpVrfMsg::VrfGoing { hold })
+            .or_else(|_| self.normal.try_recv())
+    }
+}
 
 /// Hook handed to the shared `route_update_ipv4` path so a
 /// per-VRF best-path winner gets pushed up to the global Bgp
@@ -1063,7 +1124,7 @@ impl BgpVrf {
         global_tx: UnboundedSender<BgpGlobalMsg>,
         rib_rx: UnboundedReceiver<super::super::super::rib::api::RibRx>,
     ) -> (Self, BgpVrfInbox) {
-        let (inbox_tx, global_rx) = mpsc::unbounded_channel();
+        let (inbox_tx, global_rx) = BgpVrfInbox::channel();
         let (tx, rx) = mpsc::channel(8192);
         // Liveness-timer traffic is tiny (a few events per peer per
         // keepalive interval); 1024 absorbs any realistic burst.

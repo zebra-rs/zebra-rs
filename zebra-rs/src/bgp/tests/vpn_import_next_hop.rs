@@ -95,11 +95,16 @@ impl Lab {
     /// The PE announces both prefixes as VPN routes and as Type-5 routes,
     /// with this route-target.
     fn announce(&mut self, pe: fn(&Lab) -> &Pe, target: &str) {
+        self.announce_med(pe, target, None);
+    }
+
+    fn announce_med(&mut self, pe: fn(&Lab) -> &Pe, target: &str, med: Option<u32>) {
         let pe = pe(self);
         let (peer, next_hop) = (pe.peer, pe.next_hop);
         let label = Label::new(pe.label, 0, true);
         let rd = rd();
-        let attr = attr(pe.path, target);
+        let mut attr = attr(pe.path, target);
+        attr.med = med.map(bgp_packet::Med::new);
         let v4 = Vpnv4Reach {
             snpa: 0,
             nhop: Vpnv4Nexthop {
@@ -773,4 +778,47 @@ async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
     }
     set_rts(&mut lab.bgp, "blue", targets(&[]));
     check(&mut lab, None, false);
+}
+
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn med_change_reselects_only_changed_received_vpn_paths() {
+    use crate::bgp::route::MedPolicy;
+    struct Restore(MedPolicy);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.install();
+        }
+    }
+    let _restore = Restore(MedPolicy::current());
+    MedPolicy::default().install();
+    let mut lab = Lab::new();
+    for known in lab.bgp.rib_known_vrfs.values_mut() {
+        known.evpn_import_rts.insert("65000:99".parse().unwrap());
+    }
+    lab.b.path = "65003";
+    lab.announce_med(a, "65000:1", Some(100));
+    lab.announce_med(b, "65000:1", Some(10));
+    lab.up(a);
+    lab.up(b);
+    lab.export("red", Some(attr("", "65000:1")));
+    let vpn = |pe: &Pe| of(ImportSource::Vpn, Some((pe.label, Some(pe.via))));
+    assert_eq!(lab.held()[0], vpn(&lab.a));
+    MedPolicy {
+        always_compare: true,
+        missing_as_worst: false,
+    }
+    .install();
+    lab.bgp.bestpath_recompute_all();
+    assert_eq!(lab.held()[0], vpn(&lab.b));
+    MedPolicy {
+        always_compare: true,
+        missing_as_worst: true,
+    }
+    .install();
+    lab.bgp.bestpath_recompute_all();
+    for rx in [&mut lab.red, &mut lab.blue] {
+        assert!(matches!(rx.try_recv(), Ok(BgpVrfMsg::ReselectMed)));
+        assert!(rx.try_recv().is_err(), "unchanged VPN selection replayed");
+    }
 }

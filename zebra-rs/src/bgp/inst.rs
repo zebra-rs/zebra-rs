@@ -7882,6 +7882,7 @@ impl Bgp {
             let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ReselectMed);
         }
         let med = super::route::MedPolicy::current();
+        let previous = std::mem::replace(&mut self.bestpath_med, med);
         let mut keys_of: std::collections::BTreeMap<
             NhtDep,
             Vec<(u32, std::net::IpAddr, super::nht::NexthopState)>,
@@ -7915,14 +7916,26 @@ impl Bgp {
                 // A local winner can stay put while the best received
                 // path beside it changes for the owner and subscribers.
                 NhtDep::V4vpn(rd, p) => self.shard.v4vpn.get(rd).is_some_and(|t| {
-                    t.winner_would_change(*p, med)
-                        || (t.1.get(p).is_some_and(|w| w.is_originated())
-                            && t.candidates(*p).len() > 2)
+                    if t.winner_would_change(*p, med) {
+                        return true;
+                    }
+                    if let Some(winner) =
+                        super::vrf::follow::changed_alternate(t, *p, previous, med)
+                    {
+                        self.vrfs_follow_v4(*rd, *p, std::slice::from_ref(winner), &[], None);
+                    }
+                    false
                 }),
                 NhtDep::V6vpn(rd, p) => self.shard.v6vpn.get(rd).is_some_and(|t| {
-                    t.winner_would_change(*p, med)
-                        || (t.1.get(p).is_some_and(|w| w.is_originated())
-                            && t.candidates(*p).len() > 2)
+                    if t.winner_would_change(*p, med) {
+                        return true;
+                    }
+                    if let Some(winner) =
+                        super::vrf::follow::changed_alternate(t, *p, previous, med)
+                    {
+                        self.vrfs_follow_v6(*rd, *p, std::slice::from_ref(winner), &[], None);
+                    }
+                    false
                 }),
                 // EVPN is re-run by the direct walk below (every route
                 // type, Type-5 included); MUP and SR-Policy likewise or

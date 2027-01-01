@@ -3,7 +3,7 @@ use crate::bgp::vrf::{
     ImportSource,
     inst::tests::{export_test_vrf, transport},
 };
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 
 const PREFIX: &str = "10.1.0.0/24";
 
@@ -38,14 +38,14 @@ async fn replaced_source_and_older_snapshot_cannot_revive_a_withdrawal() {
     src.local_watch(Family::V4, Some(2));
     src.publish_local_changes();
     let snapshot = next(&mut rx);
-    let (tx, mut dest) = unbounded_channel();
+    let (tx, mut dest) = BgpVrfInbox::channel();
     let mut cache = LocalImports::default();
     cache.feeds.insert(
         ("red".into(), Family::V4),
         Feed {
             generation: 2,
             revision: 0,
-            publisher: unbounded_channel().0,
+            publisher: BgpVrfInbox::channel().0,
             subscribers: BTreeMap::from([("blue".into(), tx)]),
             paths: Default::default(),
         },

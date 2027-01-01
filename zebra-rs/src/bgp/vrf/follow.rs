@@ -13,7 +13,7 @@ use super::inst::VrfImportDispatcher;
 use super::msg::{BgpVrfMsg, ImportOrigin, ImportSource, ReceivedVpn};
 use crate::bgp::inst::{import_targets, import_targets_v6, local_leak_label};
 use crate::bgp::nht::{NexthopCache, nht_target, nht_tracked_target};
-use crate::bgp::route::{BgpRib, LocalRibTable, pinned_vpn_transport};
+use crate::bgp::route::{BgpRib, LocalRibTable, MedPolicy, pinned_vpn_transport};
 use crate::rib::nht::ResolvedNexthop;
 
 /// A change of the VPN route `(rd, prefix)`, as it is after it.
@@ -67,13 +67,32 @@ pub fn vpn_import_uses(winner: Option<&BgpRib>, nh: IpAddr) -> bool {
 
 /// The best of the paths that were received and can be used.
 pub(in crate::bgp) fn best_received(candidates: &[BgpRib]) -> Option<&BgpRib> {
+    received_index(candidates, MedPolicy::current()).map(|index| &candidates[index])
+}
+
+fn received_index(candidates: &[BgpRib], med: MedPolicy) -> Option<usize> {
     // The comparison does not look at the prefix.
-    LocalRibTable::<Ipv4Net>::best_matching(
-        candidates,
-        crate::bgp::route::MedPolicy::current(),
-        |path| !path.is_originated() && path.nexthop_reachable,
-    )
-    .map(|(index, _)| &candidates[index])
+    LocalRibTable::<Ipv4Net>::best_matching(candidates, med, |path| {
+        !path.is_originated() && path.nexthop_reachable
+    })
+    .map(|(index, _)| index)
+}
+
+/// Return the unchanged local winner for VRF dispatch only when the
+/// received path behind it moved. VPN peers still have the same route.
+pub(in crate::bgp) fn changed_alternate<P: prefix_trie::Prefix + Copy>(
+    table: &LocalRibTable<P>,
+    prefix: P,
+    previous: MedPolicy,
+    current: MedPolicy,
+) -> Option<&BgpRib> {
+    let winner = table.1.get(&prefix)?;
+    let paths = table.candidates(prefix);
+    (winner.is_originated()
+        && paths.len() > 2
+        && previous != current
+        && received_index(paths, previous) != received_index(paths, current))
+    .then_some(winner)
 }
 
 impl ImportOrigin {

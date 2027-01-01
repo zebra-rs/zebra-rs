@@ -68,6 +68,11 @@ use crate::bgp::vrf::{BgpGlobalMsg, inst::tests::export_test_vrf, msg::BgpVrfMsg
 
 #[tokio::test]
 async fn deleting_a_subscriber_prioritizes_closing_sessions() {
+    deletion_order(false).await;
+    deletion_order(true).await;
+}
+
+async fn deletion_order(source_first: bool) {
     let (mut bgp, _rib) = fresh_bgp_and_rib();
     let mut red = add_vrf(&mut bgp, "red", "65000:1", Default::default());
     let mut blue = add_vrf(&mut bgp, "blue", "65000:2", Default::default());
@@ -92,12 +97,28 @@ async fn deleting_a_subscriber_prioritizes_closing_sessions() {
         blue.try_recv(),
         Ok(BgpVrfMsg::LocalImport { path: Some(_), .. })
     ));
+    if source_first {
+        let (hold, _released) = crate::rib::api::vrf_hold();
+        bgp.process_rib_msg(crate::rib::api::RibRx::VrfGoing {
+            name: "red".into(),
+            hold,
+        });
+    }
     let (hold, _released) = crate::rib::api::vrf_hold();
     bgp.process_rib_msg(crate::rib::api::RibRx::VrfGoing {
         name: "blue".into(),
         hold,
     });
-    assert!(matches!(blue.try_recv(), Ok(BgpVrfMsg::VrfGoing { .. })));
+    assert!(matches!(
+        blue.recv().await,
+        Some(BgpVrfMsg::VrfGoing { .. })
+    ));
+    if source_first {
+        assert!(matches!(
+            blue.try_recv(),
+            Ok(BgpVrfMsg::LocalImport { path: None, .. })
+        ));
+    }
     assert!(
         blue.try_recv().is_err(),
         "no per-prefix cleanup for a departing subscriber"
