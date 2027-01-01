@@ -37,11 +37,10 @@ use serde::Serialize;
 
 use crate::config::Args;
 use crate::isis::{Isis, Level, Message};
-use crate::spf;
 
-use super::graph::LspMap;
 use super::lsdb::{Lsdb, insert_self_originate};
 use super::lsp::{lsp_emit, proxy_generate};
+use isis_packet::IsisNeighborId;
 
 #[derive(Default)]
 pub struct AreaProxy {
@@ -241,21 +240,39 @@ pub(super) fn inside_routers(lsdb: &Lsdb) -> BTreeSet<IsisSysId> {
         .collect()
 }
 
-/// System IDs reached by the last L1 SPF run, or None when no run has
-/// completed yet (treat as "no filter" — better transiently permissive
-/// at startup than an area with no eligible leader). Callers should
-/// union in their own sys-id: the SPF result may omit its source
-/// vertex.
-pub(super) fn l1_reachable(
-    spf_result: &Option<BTreeMap<usize, spf::Path>>,
-    lsp_map: &LspMap,
-) -> Option<BTreeSet<IsisSysId>> {
-    spf_result.as_ref().map(|result| {
-        result
-            .keys()
-            .filter_map(|id| lsp_map.resolve(*id).copied())
-            .collect()
-    })
+/// RFC 9667 §§6.1–6.3: election follows the connected flooding
+/// graph, independent of SPF metrics, overload and metric style.
+/// Pseudonodes connect LAN members but never stand in for their DIS.
+pub(super) fn l1_reachable(db: &Lsdb, local: IsisSysId) -> BTreeSet<IsisSysId> {
+    let mut reports: BTreeMap<IsisNeighborId, BTreeSet<IsisNeighborId>> = BTreeMap::new();
+    for (id, lsa) in db.live() {
+        let from = id.neighbor_id();
+        if id.is_fragment() && db.live_get(&IsisLspId::from_neighbor_id(from, 0)).is_none() {
+            continue;
+        }
+        let neighbors = reports.entry(from).or_default();
+        for tlv in &lsa.lsp.tlvs {
+            match tlv {
+                IsisTlv::IsReach(t) => neighbors.extend(t.entries.iter().map(|e| e.neighbor_id)),
+                IsisTlv::ExtIsReach(t) => neighbors.extend(t.entries.iter().map(|e| e.neighbor_id)),
+                _ => {}
+            }
+        }
+    }
+    let root = IsisNeighborId::from_sys_id(&local, 0);
+    let mut seen = BTreeSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(from) = pending.pop() {
+        for &to in reports.get(&from).into_iter().flatten() {
+            if reports.get(&to).is_some_and(|rev| rev.contains(&from)) && seen.insert(to) {
+                pending.push(to);
+            }
+        }
+    }
+    seen.into_iter()
+        .filter(|n| n.pseudo_id() == 0)
+        .map(|n| n.sys_id())
+        .collect()
 }
 
 /// L2-LSDB scan for advertised Proxy System IDs: the leader's copy (if
@@ -303,16 +320,7 @@ pub fn refresh(isis: &mut Isis) {
     }
     let self_sys_id = isis.config.net.sys_id();
 
-    // RFC 9667: unreachable nodes are not eligible. Gate candidacy on
-    // the last L1 SPF run so a silently dead leader is displaced as
-    // soon as SPF sees the partition, not when its LSP ages out.
-    let mut reachable = l1_reachable(
-        isis.spf_result.get(&Level::L1),
-        isis.lsp_map.get(&Level::L1),
-    );
-    if let Some(r) = reachable.as_mut() {
-        r.insert(self_sys_id);
-    }
+    let reachable = l1_reachable(isis.lsdb.get(&Level::L1), self_sys_id);
 
     // Area Leader election over the L1 LSDB (our own LSP included —
     // it sits in the LSDB like any other).
@@ -321,9 +329,7 @@ pub fn refresh(isis: &mut Isis) {
         if !live_frag0(&id, lsa.lsp.hold_time) {
             return None;
         }
-        if let Some(r) = reachable.as_ref()
-            && !r.contains(&id.sys_id())
-        {
+        if !reachable.contains(&id.sys_id()) {
             return None;
         }
         area_leader_priority(&lsa.lsp.tlvs).map(|priority| (priority, id.sys_id()))
@@ -918,23 +924,6 @@ mod tests {
         assert!(!boundary_filtered(&l1, &l2, &plain.0));
     }
 
-    /// The L1 reachability gate maps SPF vertex ids back to system
-    /// ids, and reports None (no filter) before the first SPF run.
-    #[test]
-    fn l1_reachable_maps_spf_vertices_to_sys_ids() {
-        let mut map = LspMap::default();
-        let a = map.get_sys(&sys(1));
-        let _b = map.get_sys(&sys(2));
-
-        assert_eq!(l1_reachable(&None, &map), None);
-
-        let mut result: BTreeMap<usize, spf::Path> = BTreeMap::new();
-        result.insert(a, spf::Path::new(a));
-        let reachable = l1_reachable(&Some(result), &map).expect("filter");
-        assert!(reachable.contains(&sys(1)));
-        assert!(!reachable.contains(&sys(2)));
-    }
-
     /// Purged LSPs (hold_time 0), pseudonode LSPs, and higher
     /// fragments are all outside the candidacy/readiness walks.
     #[test]
@@ -948,3 +937,7 @@ mod tests {
         assert!(!live_frag0(&frag1, 1200));
     }
 }
+
+#[cfg(test)]
+#[path = "tests/area_proxy_connectivity.rs"]
+mod connectivity_tests;
