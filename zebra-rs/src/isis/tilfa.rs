@@ -210,8 +210,13 @@ fn node_sid_info(
             let ends = top.srv6_end_map.get(&level).get(sys_id)?;
             ends.get(topology)
                 .or_else(|| {
-                    ends.get(ReachTopology::Base)
-                        .filter(|end| reachable_in_mt2(top, level, sys_id, end.sid))
+                    if topology != ReachTopology::Mt2 {
+                        return None;
+                    }
+                    ends.base
+                        .iter()
+                        .chain(&ends.excluded_base)
+                        .find(|end| reachable_in_mt2(top, level, sys_id, end.sid))
                 })
                 .cloned()
         }
@@ -234,7 +239,11 @@ fn reachable_in_mt2(top: &IsisTop, level: Level, sys: &IsisSysId, sid: Ipv6Addr)
     top.mt2_reach_map_v6
         .get(&level)
         .get(sys)
-        .is_some_and(|entries| entries.iter().any(|e| e.prefix.contains(&sid)))
+        .is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|e| e.metric <= super::graph::MAX_PATH_METRIC && e.prefix.contains(&sid))
+        })
 }
 
 /// SRv6 End.X SID as advertised in an IS-reach sub-TLV: the SID plus
@@ -284,23 +293,20 @@ fn srv6_endx_sid_for_link(
     topology: ReachTopology,
     want: Option<u8>,
 ) -> Option<Srv6EndXInfo> {
-    let find = |topology| {
+    let find = |advertised| {
         srv6_endx_sid_in_topology(
             top,
             level,
             from_vertex,
             to_vertex,
             via_pseudonode,
-            topology,
+            (advertised, topology),
             want,
         )
     };
     match topology {
         ReachTopology::Base => find(ReachTopology::Base),
-        ReachTopology::Mt2 => find(ReachTopology::Mt2).or_else(|| {
-            let from = top.lsp_map.get(&level).resolve(from_vertex)?;
-            find(ReachTopology::Base).filter(|endx| reachable_in_mt2(top, level, from, endx.sid))
-        }),
+        ReachTopology::Mt2 => find(ReachTopology::Mt2).or_else(|| find(ReachTopology::Base)),
     }
 }
 
@@ -319,7 +325,7 @@ fn srv6_endx_sid_in_topology(
     from_vertex: usize,
     to_vertex: usize,
     via_pseudonode: Option<usize>,
-    topology: ReachTopology,
+    (topology, repair): (ReachTopology, ReachTopology),
     want: Option<u8>,
 ) -> Option<Srv6EndXInfo> {
     let from_sys = *top.lsp_map.get(&level).resolve(from_vertex)?;
@@ -330,7 +336,7 @@ fn srv6_endx_sid_in_topology(
         IsisNeighborId::from_sys_id(&to_sys, 0)
     };
     let to_sys = top.lsp_map.get(&level).resolve(to_vertex).copied();
-    let locators = srv6_locators(top, level, &from_sys, topology);
+    let locators = srv6_locators(top, level, &from_sys, topology, repair);
 
     // Preferred (algo-N) and fallback (algo-0) matches, collected over
     // the whole walk so the order of End.X sub-TLVs doesn't matter.
@@ -382,6 +388,11 @@ fn srv6_endx_sid_in_topology(
                 {
                     continue;
                 }
+                // Check each fallback before selecting one. An unreachable
+                // SID must not hide another candidate on the same link.
+                if topology != repair && !reachable_in_mt2(top, level, &from_sys, info.sid) {
+                    continue;
+                }
                 if Some(algo) == want && algo_n.is_none() {
                     algo_n = Some(info);
                 } else if algo == Algo::Spf && algo_0.is_none() {
@@ -401,7 +412,13 @@ fn srv6_locators(
     level: Level,
     sys: &IsisSysId,
     topology: ReachTopology,
+    repair: ReachTopology,
 ) -> Vec<(Algo, Ipv6Net)> {
+    let reach = match topology {
+        ReachTopology::Base => top.reach_map_v6.get(&level),
+        ReachTopology::Mt2 => top.mt2_reach_map_v6.get(&level),
+    };
+    let entries = reach.get(sys).map(Vec::as_slice).unwrap_or_default();
     let mut locators = Vec::new();
     for (lsp_id, lsa) in top.lsdb.get(&level).live() {
         if lsp_id.sys_id() != *sys || lsp_id.is_pseudo() {
@@ -414,7 +431,19 @@ fn srv6_locators(
             if t.flags.mtid() != topology.mtid() {
                 continue;
             }
-            locators.extend(t.locators.iter().map(|l| (l.algo, l.locator)));
+            locators.extend(
+                t.locators
+                    .iter()
+                    .filter(|l| {
+                        // For a base End.X used in MT 2 the caller checks
+                        // MT 2 coverage of the SID instead of base cost.
+                        topology != repair
+                            || l.algo != Algo::Spf
+                            || super::lsdb::locator_prefix_metric(entries, l).unwrap_or(l.metric)
+                                <= super::graph::MAX_PATH_METRIC
+                    })
+                    .map(|l| (l.algo, l.locator)),
+            );
         }
     }
     locators
@@ -486,6 +515,7 @@ fn node_sid_label_for_vertex(
     let mut saw_prefix_sid = false;
     for entry in entries.iter() {
         let sid = match algo {
+            None if entry.metric > super::graph::MAX_PATH_METRIC => continue,
             None => entry.prefix_sid().map(|ps| ps.sid.clone()),
             Some(n) => top
                 .peer_algo_sid
@@ -1044,3 +1074,7 @@ mod tilfa_repeated_links_tests;
 #[cfg(test)]
 #[path = "tests/tilfa_targets.rs"]
 mod tilfa_targets_tests;
+
+#[cfg(test)]
+#[path = "tests/repair_metric.rs"]
+mod repair_metric;

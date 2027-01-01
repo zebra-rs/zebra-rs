@@ -20,14 +20,20 @@ fn peer() -> IsisSysId {
 }
 
 fn learn(tlvs: Vec<IsisTlv>) -> Learned {
+    learn_fragments(vec![tlvs])
+}
+
+fn learn_fragments(fragments: Vec<Vec<IsisTlv>>) -> Learned {
     let mut lsdb = Lsdb::default();
-    let mut f0 = IsisLsp {
-        lsp_id: IsisLspId::new(peer(), 0, 0),
-        hold_time: 1200,
-        ..Default::default()
-    };
-    f0.tlvs = tlvs;
-    lsdb.map.insert(f0.lsp_id, Lsa::new(f0));
+    for (fragment, tlvs) in (0u8..).zip(fragments) {
+        let lsp = IsisLsp {
+            lsp_id: IsisLspId::new(peer(), 0, fragment),
+            hold_time: 1200,
+            tlvs,
+            ..Default::default()
+        };
+        lsdb.map.insert(lsp.lsp_id, Lsa::new(lsp));
+    }
 
     let mut hostname = Hostname::default();
     let mut label_map = IsisLabelMap::default();
@@ -393,4 +399,77 @@ fn rfc9350_14_2_a_flex_algo_locator_is_of_the_topology_of_its_tlv() {
 
     let other = learn(vec![in_topology(3, "2001:db8:a3::/48", "2001:db8:a3::")]);
     assert!(other.peer_algo_srv6.is_empty());
+}
+
+#[test]
+fn excluded_locator_cannot_supply_a_repair_end_sid() {
+    let loc = |metric| {
+        srv6(
+            0,
+            vec![locator(
+                Algo::Spf,
+                metric,
+                "2001:db8:1::/48",
+                vec![end_sid("2001:db8:1::")],
+            )],
+        )
+    };
+    assert!(node_end_sid(&learn(vec![loc(0xfe000001)])).is_none());
+    assert!(
+        node_end_sid(&learn(vec![
+            loc(10),
+            ipv6_reach(u32::MAX, "2001:db8:1::/48")
+        ]))
+        .is_none()
+    );
+    assert!(node_end_sid(&learn(vec![loc(0xfe000000)])).is_some());
+}
+
+#[test]
+fn duplicate_ipv6_reach_keeps_an_end_sid_if_any_entry_is_usable() {
+    let prefix = "2001:db8:1::/48";
+    let sid = "2001:db8:1::";
+    for (a, b) in [(u32::MAX, 10), (10, u32::MAX), (u32::MAX, u32::MAX)] {
+        let learned = learn(vec![
+            srv6(0, vec![locator(Algo::Spf, 10, prefix, vec![end_sid(sid)])]),
+            ipv6_reach(a, prefix),
+            ipv6_reach(b, prefix),
+        ]);
+        assert_eq!(node_end_sid(&learned).is_some(), a == 10 || b == 10);
+    }
+}
+
+#[test]
+fn duplicate_locator_fragments_keep_the_usable_copy_in_either_order() {
+    let prefix = "2001:db8:1::/48";
+    let sid = "2001:db8:1::1";
+    for mtid in [0, 2] {
+        for sid_metric in [10, u32::MAX, 20] {
+            let other = if sid_metric == 10 { u32::MAX } else { 10 };
+            for metrics in [[sid_metric, other], [other, sid_metric]] {
+                let fragments = metrics
+                    .into_iter()
+                    .map(|metric| {
+                        let subs = if metric == sid_metric {
+                            vec![end_sid(sid)]
+                        } else {
+                            vec![]
+                        };
+                        vec![srv6(mtid, vec![locator(Algo::Spf, metric, prefix, subs)])]
+                    })
+                    .collect();
+                let learned = learn_fragments(fragments);
+                let (map, topology) = if mtid == 0 {
+                    (&learned.reach_v6, ReachTopology::Base)
+                } else {
+                    (&learned.mt2_reach_v6, ReachTopology::Mt2)
+                };
+                assert_eq!(reach(map), vec![(net(prefix), 10, false)]);
+                assert_eq!(
+                    learned.srv6_end_map[&peer()].get(topology).unwrap().sid,
+                    sid.parse::<std::net::Ipv6Addr>().unwrap()
+                );
+            }
+        }
+    }
 }

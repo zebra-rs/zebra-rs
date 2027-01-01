@@ -276,6 +276,21 @@ pub struct LspCapView<'a> {
 /// §4.1 (RFC 9352 §7.1).
 const SRV6_LOCATOR_D_FLAG: u8 = 0x80;
 
+/// RFC 9352 §5: exact IPv6 prefix reachability takes precedence
+/// over the locator TLV. An excluded copy cannot mask a usable copy
+/// from another fragment. None means to use the locator's own metric.
+pub(super) fn locator_prefix_metric(
+    entries: &[IsisTlvIpv6ReachEntry],
+    locator: &Srv6Locator,
+) -> Option<u32> {
+    let prefix = locator.locator.trunc();
+    entries
+        .iter()
+        .filter(|e| e.prefix.trunc() == prefix)
+        .map(|e| e.metric)
+        .min()
+}
+
 /// Adds the algorithm-0 locators of a peer's SRv6 Locator TLVs, each
 /// paired with its TLV's MTID, to the peer's IPv6 prefixes of that
 /// topology: `v6` (TLV 236, MTID 0) or `mt2_v6` (TLV 237, MTID 2), with
@@ -284,17 +299,34 @@ const SRV6_LOCATOR_D_FLAG: u8 = 0x80;
 /// locator of any other MTID is left out.
 fn add_locator_reach(
     locators: Vec<(u16, &Srv6Locator)>,
+    end_sids: &mut super::srv6::Srv6EndSids,
     v6: &mut Vec<IsisTlvIpv6ReachEntry>,
     mt2_v6: &mut Vec<IsisTlvIpv6ReachEntry>,
 ) {
-    for (mtid, locator) in locators {
-        let entries = match mtid {
-            0 => &mut *v6,
-            2 => &mut *mt2_v6,
-            _ => continue,
-        };
-        let prefix = locator.locator.trunc();
-        if entries.iter().any(|e| e.prefix.trunc() == prefix) {
+    // Choose the best TLV 27 copy across all fragments before learning
+    // any SIDs. A different copy may carry the End SID for that prefix.
+    let mut best = BTreeMap::new();
+    for &(mtid, locator) in &locators {
+        if matches!(mtid, 0 | 2) {
+            let winner = best
+                .entry((mtid, locator.locator.trunc()))
+                .or_insert(locator);
+            if locator.metric < winner.metric {
+                *winner = locator;
+            }
+        }
+    }
+    let mut usable = BTreeSet::new();
+    for ((mtid, prefix), locator) in best {
+        let entries = if mtid == 0 { &mut *v6 } else { &mut *mt2_v6 };
+        // Explicit TLV 236/237 reachability always takes precedence,
+        // including when every explicit copy is excluded.
+        let explicit = locator_prefix_metric(entries, locator);
+        if explicit.unwrap_or(locator.metric) > super::graph::MAX_PATH_METRIC {
+            continue;
+        }
+        usable.insert((mtid, prefix));
+        if explicit.is_some() {
             continue;
         }
         entries.push(IsisTlvIpv6ReachEntry {
@@ -304,6 +336,13 @@ fn add_locator_reach(
             prefix,
             subs: Vec::new(),
         });
+    }
+    for (mtid, locator) in locators {
+        if usable.contains(&(mtid, locator.locator.trunc())) {
+            end_sids.learn(mtid, locator_end_sid(locator));
+        } else if mtid == 0 {
+            end_sids.excluded_base.extend(locator_end_sid(locator));
+        }
     }
 }
 
@@ -591,7 +630,6 @@ pub(super) fn rebuild_sys_state(
                         let mtid = t.flags.mtid();
                         match locator.algo {
                             Algo::Spf => {
-                                end_sids.learn(mtid, locator_end_sid(locator));
                                 algo0_locators.push((mtid, locator));
                             }
                             Algo::FlexAlgo(n) => {
@@ -612,7 +650,12 @@ pub(super) fn rebuild_sys_state(
         }
     }
 
-    add_locator_reach(algo0_locators, &mut v6_entries, &mut mt2_v6_entries);
+    add_locator_reach(
+        algo0_locators,
+        &mut end_sids,
+        &mut v6_entries,
+        &mut mt2_v6_entries,
+    );
 
     if v4_entries.is_empty() {
         s.reach_v4.remove(sys_id);
@@ -975,7 +1018,7 @@ pub fn remove_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
 /// When the LSP was fragment 0 this clears scalar attributes (hostname,
 /// SR cap, MT capability); when it was a higher fragment the union'd
 /// reach maps shrink accordingly.
-fn reread_sys_state(top: &mut IsisTop, level: Level, sys_id: &IsisSysId) {
+pub(super) fn reread_sys_state(top: &mut IsisTop, level: Level, sys_id: &IsisSysId) {
     let self_sys_id = top.config.net.sys_id();
     let fads_before = top.peer_fad.get(&level).get(sys_id).cloned();
     rebuild_sys_state(

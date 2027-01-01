@@ -21,6 +21,9 @@ use super::level::Level;
 use super::link::{IsisLink, IsisLinks};
 use super::lsdb::{Lsa, Lsdb};
 
+/// RFC 5305 §3 and RFC 5308 §5, for normal IPv4 and IPv6 SPF.
+pub(super) const MAX_PATH_METRIC: u32 = 0xfe00_0000;
+
 pub struct ReachMap<E> {
     map: BTreeMap<IsisSysId, Vec<E>>,
 }
@@ -350,7 +353,12 @@ pub fn graph(
         }
 
         // Create graph vertex
-        let vertex = create_graph_vertex(top, level, node_id, neighbor_id, lsp);
+        let mut vertex = create_graph_vertex(top, level, node_id, neighbor_id, lsp);
+        // RFC 9666 packs two cost fields into one word. Only ordinary
+        // scalar path costs use the RFC 5305 ceiling.
+        if !(level == Level::L2 && top.config.area_proxy && top.area_proxy.proxy_sys_id.is_some()) {
+            vertex.max_path_metric = Some(MAX_PATH_METRIC);
+        }
         graph.insert(node_id, vertex);
     }
 
@@ -719,6 +727,7 @@ fn create_graph_vertex_mt2(
     let mut vertex = spf::Vertex {
         id: node_id,
         name: vertex_name,
+        max_path_metric: Some(MAX_PATH_METRIC),
         sys_id: sys_id.to_string(),
         vtype: if is_pseudo {
             spf::VertexType::PseudoNode

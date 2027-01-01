@@ -2611,7 +2611,13 @@ where
         let Some(metric) = cfg.policy_metric((*prefix).into(), metric) else {
             continue;
         };
-        out.push(make(*prefix, metric, cfg.metric_type));
+        // Bound the final metric after policy so an imported MED or
+        // policy result cannot inadvertently exclude this prefix from SPF.
+        out.push(make(
+            *prefix,
+            metric.min(super::graph::MAX_PATH_METRIC),
+            cfg.metric_type,
+        ));
     }
     out
 }

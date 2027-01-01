@@ -385,11 +385,27 @@ pub fn spf_schedule_top(top: &mut IsisTop, level: Level) {
     spf_schedule_inner(top.spf_timer, top.spf_throttle, top.tx, top.config, level);
 }
 
+/// Split the metric used by the RIB from its excess for path selection.
+fn bounded_metric(cost: u64, advertised: u32, limit: u32) -> (u32, u64) {
+    let total = cost.saturating_add(u64::from(advertised));
+    let metric = total.min(u64::from(limit)) as u32;
+    (metric, total - u64::from(metric))
+}
+
+/// RFC 5305 §4 and RFC 5308 §2 exclude an oversized advertisement,
+/// but cap the sum of a valid prefix and the path to its originator.
+pub(super) fn prefix_metric(cost: u64, advertised: u32) -> Option<(u32, u64)> {
+    let limit = super::graph::MAX_PATH_METRIC;
+    (advertised <= limit).then(|| bounded_metric(cost, advertised, limit))
+}
+
 /// Per-destination IS-IS route produced by SPF. Generic over the address
 /// family via `F: IsisRibFamily`. `SpfRoute<V4>` uses `Ipv4Addr` nexthop
 /// keys and MPLS TI-LFA backups; `SpfRoute<V6>` uses `Ipv6Addr` keys and
 /// SRv6 TI-LFA backups. All other fields are address-family-independent.
 pub struct SpfRoute<F: IsisRibFamily> {
+    /// Cost above the installed metric ceiling, for breaking ties.
+    pub metric_excess: u64,
     pub metric: u32,
     /// The metric is of the external type: the prefix was taken from an
     /// old-style TLV 130 entry with the I/E bit set. Such a route loses
@@ -432,6 +448,7 @@ impl<F: IsisRibFamily> Clone for SpfRoute<F> {
     fn clone(&self) -> Self {
         Self {
             metric: self.metric,
+            metric_excess: self.metric_excess,
             external: self.external,
             down: self.down,
             nhops: self.nhops.clone(),
@@ -448,6 +465,7 @@ impl<F: IsisRibFamily> std::fmt::Debug for SpfRoute<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpfRoute")
             .field("metric", &self.metric)
+            .field("metric_excess", &self.metric_excess)
             .field("external", &self.external)
             .field("down", &self.down)
             .field("nhops", &self.nhops)
@@ -463,6 +481,7 @@ impl<F: IsisRibFamily> std::fmt::Debug for SpfRoute<F> {
 impl<F: IsisRibFamily> PartialEq for SpfRoute<F> {
     fn eq(&self, other: &Self) -> bool {
         self.metric == other.metric
+            && self.metric_excess == other.metric_excess
             && self.external == other.external
             && self.down == other.down
             && self.nhops == other.nhops
@@ -475,6 +494,10 @@ impl<F: IsisRibFamily> PartialEq for SpfRoute<F> {
 }
 
 impl<F: IsisRibFamily> SpfRoute<F> {
+    fn total_metric(&self) -> u64 {
+        u64::from(self.metric) + self.metric_excess
+    }
+
     /// Where this route of `level` stands among the routes to its prefix.
     /// The lower value is the route to use; two routes of one value are
     /// used together.
@@ -486,8 +509,12 @@ impl<F: IsisRibFamily> SpfRoute<F> {
     /// That is the list of RFC 5302 section 3.2 for IPv4, where a level-2
     /// route never counts as one that came down, and the list of RFC 5308
     /// section 5 for IPv6, where no route is of the external type.
-    pub(super) fn preference(&self, level: Level) -> (bool, u8, u32) {
-        (self.external, learned_class(level, self.down), self.metric)
+    pub(super) fn preference(&self, level: Level) -> (bool, u8, u64) {
+        (
+            self.external,
+            learned_class(level, self.down),
+            self.total_metric(),
+        )
     }
 }
 
@@ -1308,10 +1335,20 @@ fn build_rib_from_spf<F: IsisRibFamily>(
         // so it sees the stabilised equal-metric merge.
         if let Some(entries) = F::reach_entries(top, &level, &dest_sys_id, mt2_mode) {
             for entry in entries.iter() {
+                let cost = if packed_cost {
+                    u64::from(vertex_metric)
+                } else {
+                    nhops.total_cost()
+                };
+                let Some((metric, metric_excess)) = prefix_metric(cost, F::entry_metric(entry))
+                else {
+                    continue;
+                };
                 let prefix = F::entry_prefix(entry);
                 let (sid, prefix_sid, no_php) = F::resolve_sid(top, &level, &dest_sys_id, entry);
                 let route = SpfRoute::<F> {
-                    metric: vertex_metric + F::entry_metric(entry),
+                    metric,
+                    metric_excess,
                     external: F::entry_external(entry),
                     down: F::entry_down(level, entry),
                     nhops: spf_nhops.clone(),
@@ -2806,6 +2843,7 @@ fn build_rib6_from_flex_algo(
         }
 
         let mut route = SpfRoute::<V6> {
+            metric_excess: 0,
             metric: nhops.cost,
             nhops: spf_nhops,
             sid: None,
@@ -3071,8 +3109,12 @@ fn build_rib_from_flex_algo(
                 }
             }
 
+            // RFC 9350 uses the full unsigned 32-bit range.
+            let (metric, metric_excess) =
+                bounded_metric(nhops.total_cost(), entry.metric, u32::MAX);
             let route = SpfRoute {
-                metric: nhops.cost + entry.metric,
+                metric,
+                metric_excess,
                 nhops: nhops_for_route,
                 sid,
                 prefix_sid,
@@ -3086,9 +3128,9 @@ fn build_rib_from_flex_algo(
             };
 
             if let Some(curr) = rib.get_mut(&entry.prefix.trunc()) {
-                if curr.metric > route.metric {
+                if curr.total_metric() > route.total_metric() {
                     *curr = route;
-                } else if curr.metric == route.metric {
+                } else if curr.total_metric() == route.total_metric() {
                     // Same anycast / sibling merge as the legacy
                     // builder. Metadata first-wins; new primaries
                     // merge in.
@@ -3446,6 +3488,7 @@ mod tests {
             );
         }
         SpfRoute::<V4> {
+            metric_excess: 0,
             metric,
             nhops: nh,
             sid,
@@ -3712,6 +3755,7 @@ mod tests {
             },
         );
         let route = SpfRoute::<V4> {
+            metric_excess: 0,
             metric: 20,
             nhops,
             sid: None,
@@ -3815,6 +3859,7 @@ mod tests {
             },
         );
         let route = SpfRoute::<V4> {
+            metric_excess: 0,
             metric: 20,
             nhops,
             sid: None,
@@ -3869,6 +3914,7 @@ mod tests {
             },
         );
         let route = SpfRoute::<V4> {
+            metric_excess: 0,
             metric: 20,
             nhops,
             sid: None,
@@ -3963,6 +4009,7 @@ mod tests {
             },
         );
         let route = SpfRoute::<V6> {
+            metric_excess: 0,
             metric: 20,
             nhops,
             sid: None,
@@ -4004,6 +4051,7 @@ mod tests {
                 },
             );
             SpfRoute::<V6> {
+                metric_excess: 0,
                 metric: 10,
                 nhops,
                 sid: None,
@@ -4085,6 +4133,7 @@ mod tests {
             },
         );
         let route = SpfRoute::<V6> {
+            metric_excess: 0,
             metric: 20,
             nhops,
             sid: None,
@@ -4144,7 +4193,11 @@ mod tests {
 }
 
 #[cfg(test)]
-mod metric_style_tests {
+#[path = "tests/path_metric.rs"]
+mod path_metric_tests;
+
+#[cfg(test)]
+pub(super) mod metric_style_tests {
     //! Routes from the old-style reachability TLVs, from the LSDB to the
     //! route table: what the metric style reads, how an external metric
     //! ranks, and MaxPathMetric.
@@ -4159,7 +4212,7 @@ mod metric_style_tests {
     use crate::isis::packet::NeighborAddr4;
     use crate::spf::SpfOpt;
 
-    pub(super) fn sys(n: u8) -> IsisSysId {
+    pub(in crate::isis) fn sys(n: u8) -> IsisSysId {
         IsisSysId {
             id: [0, 0, 0, 0, 0, n],
         }
@@ -4186,7 +4239,7 @@ mod metric_style_tests {
         })
     }
 
-    pub(super) fn wide_neighbours(entries: &[(u8, u32)]) -> IsisTlv {
+    pub(in crate::isis) fn wide_neighbours(entries: &[(u8, u32)]) -> IsisTlv {
         IsisTlv::ExtIsReach(IsisTlvExtIsReach {
             entries: entries
                 .iter()
@@ -4199,7 +4252,7 @@ mod metric_style_tests {
         })
     }
 
-    pub(super) fn wide_prefixes(entries: &[(&str, u32)]) -> IsisTlv {
+    pub(in crate::isis) fn wide_prefixes(entries: &[(&str, u32)]) -> IsisTlv {
         IsisTlv::ExtIpReach(IsisTlvExtIpReach {
             entries: entries
                 .iter()
@@ -4229,7 +4282,7 @@ mod metric_style_tests {
     /// Our router (system 0), with a point-to-point link to each of
     /// `links`' routers — (interface, neighbour, metric) — and an LSDB of
     /// `lsps`. Our own LSP lists the links in the TLVs `style` sends.
-    pub(super) fn domain(
+    pub(in crate::isis) fn domain(
         style: MetricStyle,
         links: &[(u32, u8, u8)],
         lsps: Vec<(u8, Vec<IsisTlv>)>,
@@ -4846,6 +4899,7 @@ mod retained_backup_levels_tests {
         isis.rib_v6.l2.insert(
             loc(),
             SpfRoute::<V6> {
+                metric_excess: 0,
                 metric: 10,
                 external: false,
                 down: false,
@@ -4942,6 +4996,7 @@ mod distribute_rib_tests {
 
     fn route(metric: u32, ifindex: u32, sid: Option<u32>) -> SpfRoute<V4> {
         SpfRoute::<V4> {
+            metric_excess: 0,
             metric,
             external: false,
             down: false,
@@ -4959,6 +5014,7 @@ mod distribute_rib_tests {
 
     fn route6(metric: u32, ifindex: u32) -> SpfRoute<V6> {
         SpfRoute::<V6> {
+            metric_excess: 0,
             metric,
             external: false,
             down: false,
@@ -5541,6 +5597,7 @@ mod level_flex_algo_tests {
             backup: None,
         };
         SpfRoute::<V4> {
+            metric_excess: 0,
             metric,
             external: false,
             down: false,
@@ -5561,6 +5618,7 @@ mod level_flex_algo_tests {
             backup: None,
         };
         SpfRoute::<V6> {
+            metric_excess: 0,
             metric,
             external: false,
             down: false,
@@ -6049,6 +6107,7 @@ mod level_preference_tests {
             backup: None,
         };
         SpfRoute::<V4> {
+            metric_excess: 0,
             metric,
             external: false,
             down: false,
@@ -6069,6 +6128,7 @@ mod level_preference_tests {
             backup: None,
         };
         SpfRoute::<V6> {
+            metric_excess: 0,
             metric,
             external: false,
             down: false,
@@ -6882,6 +6942,7 @@ mod level_label_tests {
             rib.insert(
                 prefix.parse().unwrap(),
                 SpfRoute::<V4> {
+                    metric_excess: 0,
                     metric: 40,
                     nhops: nexthops(2),
                     sid: Some(sid),

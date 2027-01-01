@@ -132,6 +132,9 @@ pub struct Srv6EndSids {
     pub base: Option<Srv6EndSidInfo>,
     /// From the TLVs with MTID 2 (IPv6 unicast).
     pub mt2: Option<Srv6EndSidInfo>,
+    /// Base locators excluded from base SPF may still have a covering
+    /// MT 2 prefix. Keep these candidates separate from usable base SIDs.
+    pub excluded_base: Vec<Srv6EndSidInfo>,
 }
 
 impl Srv6EndSids {
@@ -156,7 +159,7 @@ impl Srv6EndSids {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.base.is_none() && self.mt2.is_none()
+        self.base.is_none() && self.mt2.is_none() && self.excluded_base.is_empty()
     }
 }
 
