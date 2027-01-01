@@ -1,0 +1,15 @@
+interface:
+- if-name: d1
+  ipv4:
+    address: 192.168.90.1/24
+  ipv6:
+    address: 2001:db8:90::1/64
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.0.1
+    neighbor:
+    - remote-address: 192.168.90.2
+      remote-as: 65002
+      enabled: true

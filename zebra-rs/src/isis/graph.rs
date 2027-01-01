@@ -2016,7 +2016,7 @@ pub(in crate::isis) mod two_way_tests {
         let mut link = IsisLink {
             ifindex,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: netlink_packet_route::link::LinkFlags::empty(),
             circuit_id: 0,
             config: crate::isis::link::LinkConfig::default(),

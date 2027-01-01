@@ -83,7 +83,7 @@ async fn a_change_of_a_links_mt_metric_is_said_at_once() {
     let mut link = IsisLink {
         ifindex: 7,
         ptx,
-        read_task: tokio::spawn(async {}),
+        _read_task: crate::context::Task::spawn(async {}),
         flags: netlink_packet_route::link::LinkFlags::empty(),
         circuit_id: 1,
         config: LinkConfig::default(),

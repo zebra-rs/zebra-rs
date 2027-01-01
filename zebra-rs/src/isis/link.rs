@@ -15,7 +15,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 
 use crate::bfd::session::{EchoMode, SessionKey};
 use crate::config::{Args, ConfigOp};
-use crate::context::Timer;
+use crate::context::{Task, Timer};
 use crate::isis_event_trace;
 use crate::rib::link::LinkAddr;
 use crate::rib::{Link, LinkFlagsExt, MacAddr};
@@ -182,15 +182,15 @@ impl IsisLinks {
 pub struct IsisLink {
     pub ifindex: u32,
     pub ptx: UnboundedSender<PacketMessage>,
-    /// Handle of the spawned `read_packet` task, aborted on link
-    /// deletion. Once the kernel device is gone the socket never
-    /// becomes readable again, so an un-aborted reader parks forever
-    /// holding its `Arc` to the fd — a quiet task + fd leak per
-    /// deleted interface. The socket itself lives in the read/write
+    /// The spawned `read_packet` task, aborted when this record is
+    /// dropped: on link deletion, and with the instance. An un-aborted
+    /// reader goes on holding its `Arc` to the fd — a quiet task + fd
+    /// leak per interface, and one more reader of every frame the
+    /// interface receives. The socket itself lives in the read/write
     /// tasks' `Arc`s (this record holds no copy): the fd closes when
     /// the aborted reader and the `ptx`-drop-terminated writer are
     /// both gone.
-    pub read_task: tokio::task::JoinHandle<()>,
+    pub _read_task: Task<()>,
     pub flags: LinkFlags,
     /// Cached copy of this interface's [`CircuitIdMap`] reservation, so
     /// readers don't query the map on every access. 0 = no reservation.
@@ -1137,12 +1137,12 @@ impl IsisLink {
         let sock = Arc::new(crate::async_fd::register(raw)?);
         let (ptx, prx) = mpsc::unbounded_channel();
         // Socket for read/write per interface.
-        let read_task = tokio::spawn(read_packet(sock.clone(), tx.clone()));
+        let read_task = Task::spawn(read_packet(sock.clone(), tx.clone()));
         tokio::spawn(write_packet(sock, prx, Framing::of(link.flags)));
         let mut is_link = Self {
             ifindex: link.index,
             ptx,
-            read_task,
+            _read_task: read_task,
             flags: link.flags,
             circuit_id: 0,
             config: LinkConfig::default(),
@@ -1246,7 +1246,6 @@ impl Isis {
         }
         self.link_state_down(ifindex);
         if let Some(link) = self.links.remove(&ifindex) {
-            link.read_task.abort();
             if let Some(id) = self.circuit_ids.release(&link.state.name) {
                 tracing::debug!(
                     "isis: circuit id 0x{id:02X} released from {} (link deleted)",
@@ -4037,7 +4036,7 @@ mod active_neighbor_tests {
         IsisLink {
             ifindex: 3,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags: LinkFlags::empty(),
             circuit_id: 0,
             config: LinkConfig::default(),
@@ -4098,7 +4097,7 @@ mod network_type_tests {
         IsisLink {
             ifindex: 3,
             ptx,
-            read_task: tokio::spawn(async {}),
+            _read_task: crate::context::Task::spawn(async {}),
             flags,
             circuit_id: 0,
             config: LinkConfig::default(),

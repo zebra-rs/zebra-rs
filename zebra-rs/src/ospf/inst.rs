@@ -170,6 +170,10 @@ pub struct Ospf<V: OspfVersion = Ospfv2> {
     pub show: ShowChannel,
     pub show_cb: HashMap<String, ShowCallback<V>>,
     pub sock: Arc<AsyncFd<Socket>>,
+    /// The read loop on `sock`, held so that dropping the instance
+    /// aborts it: it holds the socket, and would keep it open. The write
+    /// loop ends by itself, with the senders of its queue.
+    _read_task: Task<()>,
     /// Effective Router ID — what packets, LSAs and every link
     /// `ident` carry. Derived: configured `router-id` wins, then the
     /// RIB-derived value, then [`DEFAULT_ROUTER_ID`]. Mutate via
@@ -3092,6 +3096,7 @@ impl Ospf<Ospfv2> {
             proto: proto_label.clone(),
             tx: sr_tx,
         });
+        let read_task = Task::spawn(read_packet(sock.clone(), tx.clone()));
         let mut ospf = Self {
             tx,
             rx,
@@ -3196,6 +3201,7 @@ impl Ospf<Ospfv2> {
             srlg_config: crate::flex_algo::SrlgGroupBuilder::new(),
             srlg_groups: BTreeMap::new(),
             sock,
+            _read_task: read_task,
             v3_send_tx: None,
             v3_recv_rx: None,
             proto_label,
@@ -3230,11 +3236,6 @@ impl Ospf<Ospfv2> {
 
         ospf.tracing.proto = Ospfv2::PROTO;
 
-        let tx = ospf.tx.clone();
-        let sock = ospf.sock.clone();
-        tokio::spawn(async move {
-            read_packet(sock, tx).await;
-        });
         let sock = ospf.sock.clone();
         tokio::spawn(async move {
             write_packet(sock, prx).await;
@@ -9122,12 +9123,12 @@ impl Ospf<Ospfv3> {
         // link-local source.
         let (v3_send_tx, v3_send_rx) = mpsc::unbounded_channel();
         let (v3_recv_tx, v3_recv_rx) = mpsc::unbounded_channel();
-        {
+        let read_task = {
             let sock = sock.clone();
-            tokio::spawn(async move {
+            Task::spawn(async move {
                 super::network_v6::read_packet_v6(sock, v3_recv_tx).await;
-            });
-        }
+            })
+        };
         {
             let sock = sock.clone();
             tokio::spawn(async move {
@@ -9239,6 +9240,7 @@ impl Ospf<Ospfv3> {
             srlg_config: crate::flex_algo::SrlgGroupBuilder::new(),
             srlg_groups: BTreeMap::new(),
             sock,
+            _read_task: read_task,
             v3_send_tx: Some(v3_send_tx),
             v3_recv_rx: Some(v3_recv_rx),
             proto_label,
@@ -20307,6 +20309,7 @@ mod test_support {
             srlg_config: crate::flex_algo::SrlgGroupBuilder::new(),
             srlg_groups: BTreeMap::new(),
             sock,
+            _read_task: Task::spawn(async {}),
             v3_send_tx: None,
             v3_recv_rx: None,
             proto_label,

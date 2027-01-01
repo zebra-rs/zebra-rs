@@ -176,6 +176,10 @@ pub struct Stamp {
     /// while nothing is parked.
     retry_timer: Option<Task<()>>,
     pub reflector_stats: ReflectorStats,
+    /// The read loops of the reflector sockets, held so that dropping
+    /// the instance aborts them: each holds its socket, and would keep
+    /// it open. The write loops end by themselves, with the senders above.
+    _read_tasks: Vec<Task<()>>,
 }
 
 impl Stamp {
@@ -217,9 +221,9 @@ impl Stamp {
 
         let read_sock = sock.clone();
         let read_tx = main_tx.clone();
-        tokio::spawn(async move {
+        let mut read_tasks = vec![Task::spawn(async move {
             reflector_read(read_sock, read_tx).await;
-        });
+        })];
         tokio::spawn(async move {
             reflector_write(sock, reflect_rx).await;
         });
@@ -229,7 +233,10 @@ impl Stamp {
         // stays `None` and v4 keeps working.
         let (reflect_tx_v6, local_addr_v6) = match bind_v6 {
             Some(b6) => match Self::spawn_v6_reflector(&ctx, b6, &main_tx) {
-                Ok((tx6, addr6)) => (Some(tx6), Some(addr6)),
+                Ok((tx6, addr6, read_task)) => {
+                    read_tasks.push(read_task);
+                    (Some(tx6), Some(addr6))
+                }
                 Err(e) => {
                     tracing::warn!(bind = %b6, error = %e, "stamp: IPv6 reflector unavailable; v6 sessions disabled");
                     (None, None)
@@ -256,20 +263,22 @@ impl Stamp {
             pending: BTreeMap::new(),
             retry_timer: None,
             reflector_stats: ReflectorStats::default(),
+            _read_tasks: read_tasks,
         };
         stamp.show_build();
         Ok(stamp)
     }
 
     /// Build the IPv6 reflector socket, spawn its read/write loops, and
-    /// return the reply queue plus the bound address. Split out so the
+    /// return the reply queue, the bound address and the read loop,
+    /// which the instance has to hold. Split out so the
     /// whole v6 setup is one fallible unit `new_with` can treat as
     /// non-fatal.
     fn spawn_v6_reflector(
         ctx: &ProtoContext,
         bind: SocketAddrV6,
         main_tx: &UnboundedSender<Message>,
-    ) -> std::io::Result<(UnboundedSender<ReflectRequest>, SocketAddrV6)> {
+    ) -> std::io::Result<(UnboundedSender<ReflectRequest>, SocketAddrV6, Task<()>)> {
         let sock = stamp_reflector_socket_v6(ctx, bind)?;
         let local_addr = sock
             .local_addr()?
@@ -280,13 +289,13 @@ impl Stamp {
         let (reflect_tx, reflect_rx) = mpsc::unbounded_channel::<ReflectRequest>();
         let read_sock = sock.clone();
         let read_tx = main_tx.clone();
-        tokio::spawn(async move {
+        let read_task = Task::spawn(async move {
             reflector_read_v6(read_sock, read_tx).await;
         });
         tokio::spawn(async move {
             reflector_write_v6(sock, reflect_rx).await;
         });
-        Ok((reflect_tx, local_addr))
+        Ok((reflect_tx, local_addr, read_task))
     }
 
     /// Clone the inbound client-request sender for distribution to the
@@ -2278,3 +2287,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/read_tasks.rs"]
+mod read_tasks_tests;
