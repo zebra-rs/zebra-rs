@@ -28,6 +28,8 @@ Feature: A dynamic (listen-range) peer authenticates with TCP-AO (RFC 5925)
   - z1-rotated.yaml: DUT whose BGP-AO chain holds a rotated key-string (same IDs)
   - z2.yaml:        client, matching key-chain
   - z2-wrong.yaml:  client, mismatched key-string
+  - z1-neighbor.yaml: DUT with z2 as a configured neighbor inside the range, with a key of its own
+  - z2-own.yaml:    client, with that key
 
   Scenario: Establish a TCP-AO authenticated dynamic session
     Given a clean test environment
@@ -92,6 +94,27 @@ Feature: A dynamic (listen-range) peer authenticates with TCP-AO (RFC 5925)
     Then BGP session in "z1" to "192.168.0.2" should eventually be "Established"
     And BGP session in "z2" to "192.168.0.1" should be "Established"
     And BGP route in "z1" has "10.0.2.2/32"
+
+  Scenario: The key of the range does not open a session of a neighbor in it
+    Given the test topology exists
+    When I apply config "z1-neighbor.yaml" to namespace "z1"
+    Then BGP session in "z1" to "192.168.0.2" should eventually not be "Established"
+    And show command "show bgp neighbor 192.168.0.2" in namespace "z1" should contain "TCP-AO: key-chain BGP-OWN, send-id 100, recv-id 100"
+    When I wait 15 seconds for BGP to operate
+    Then BGP session in "z1" to "192.168.0.2" should not be "Established"
+
+  Scenario: A neighbor in the range has a session under its own key
+    Given the test topology exists
+    When I apply config "z2-own.yaml" to namespace "z2"
+    Then BGP session in "z1" to "192.168.0.2" should eventually be "Established"
+    And BGP session in "z2" to "192.168.0.1" should eventually be "Established"
+
+  Scenario: The key of the range is for its address again when it is deleted
+    Given the test topology exists
+    When I apply config "z2.yaml" to namespace "z2"
+    And I apply config "z1.yaml" to namespace "z1"
+    Then BGP session in "z1" to "192.168.0.2" should eventually be "Established"
+    And show command "show bgp neighbor 192.168.0.2" in namespace "z1" should contain "TCP-AO: key-chain BGP-AO, send-id 100, recv-id 100"
 
   # Pure P2P topology (no bridge): deleting each namespace destroys the
   # veth pair ends it holds, so only daemons and namespaces need teardown.

@@ -34,14 +34,16 @@ pub struct DynamicNeighbors {
     /// put there: the desired set is recomputed from config, but the
     /// *removal* set can only be known from what was installed before.
     installed_md5: BTreeMap<IpNet, String>,
-    /// Same shadow for prefix-scoped TCP-AO MKTs. The stored value is
-    /// the full resolved key, because the kernel identifies an MKT by
-    /// `(address, prefixlen, send_id, recv_id)` — a rotation that
-    /// keeps both IDs but changes the material still has to be
-    /// deleted before it can be re-added (`TCP_AO_ADD_KEY` answers
-    /// EEXIST otherwise), so the IDs alone are not enough state.
-    installed_ao: BTreeMap<IpNet, super::auth::ResolvedAoKey>,
+    /// The TCP-AO keys on the listening sockets, those of the neighbors
+    /// and those of the ranges, each with the prefix and the IDs the
+    /// kernel knows it by ([`reconcile_listener_ao`]).
+    installed_ao: ListenerAoKeys,
 }
+
+/// TCP-AO keys of a listener by (prefix, SendID, RecvID). The whole key is
+/// kept: one of which only the material changes has to be deleted before it
+/// is added again, as the kernel refuses a second one (EEXIST).
+type ListenerAoKeys = BTreeMap<(IpNet, u8, u8), super::auth::ResolvedAoKey>;
 
 /// RFC-style operator default — IOS-XR ships 100, FRR ships 100,
 /// Arista ships 256. Picking 100 keeps us aligned with the more
@@ -285,61 +287,137 @@ fn md5_prefix_apply(bgp: &Bgp, prefix: &IpNet, key: &[u8]) -> bool {
     }
 }
 
-/// TCP-AO twin of [`reconcile_listener_md5`]: keep the listener's
-/// prefix-scoped MKTs in step with `listen-range × neighbor-group
-/// tcp-ao`, resolved against the current key-chain table.
+/// TCP-AO twin of [`reconcile_listener_md5`], for the keys of the
+/// neighbors as well as of the ranges: have the listeners hold those of
+/// [`desired_listener_ao`] and no other.
 ///
-/// Same rationale — a listen-range peer is materialized only after its
-/// SYN is accepted, but the kernel verifies the AO MAC during the
-/// handshake — and the same diff-gating. The extra wrinkle is that the
-/// kernel identifies an MKT by `(address, prefixlen, send_id,
-/// recv_id)` and refuses a duplicate with EEXIST, so any change to a
-/// range's key must delete the *previously installed* IDs before
-/// adding, including a rotation that keeps both IDs.
+/// Diff-gated like it. What goes is deleted before anything is added: the
+/// kernel refuses a key that has an ID in common with one of an overlapping
+/// prefix, and an address can go from a range to a neighbor and back.
 pub(super) fn reconcile_listener_ao(bgp: &mut Bgp) {
     let desired = desired_listener_ao(bgp);
-
     if desired == bgp.dynamic_neighbors.installed_ao {
         return;
     }
+    let mut installed = std::mem::take(&mut bgp.dynamic_neighbors.installed_ao);
+    installed.retain(|id, key| desired.get(id) == Some(key) || !ao_prefix_del(bgp, id));
 
-    let stale: Vec<(IpNet, super::auth::ResolvedAoKey)> = bgp
-        .dynamic_neighbors
-        .installed_ao
-        .iter()
-        .filter(|(prefix, installed)| desired.get(*prefix) != Some(*installed))
-        .map(|(prefix, installed)| (*prefix, installed.clone()))
-        .collect();
-    for (prefix, installed) in stale {
-        if ao_prefix_del(bgp, &prefix, installed.send_id, installed.recv_id) {
-            bgp.dynamic_neighbors.installed_ao.remove(&prefix);
-        }
-    }
-
-    for (prefix, key) in desired {
-        if bgp.dynamic_neighbors.installed_ao.get(&prefix) == Some(&key) {
+    // One line for all of them: the pieces of a range fail together.
+    let mut failed = Vec::new();
+    for (id, key) in desired {
+        if installed.contains_key(&id) {
             continue;
         }
-        if ao_prefix_add(bgp, &prefix, &key) {
-            bgp.dynamic_neighbors.installed_ao.insert(prefix, key);
+        let Some(fd) = listen_fd_for(bgp, &id.0) else {
+            continue;
+        };
+        match super::auth::set_tcp_ao_key_prefix(
+            fd,
+            id.0,
+            key.alg_name,
+            &key.key_material,
+            key.send_id,
+            key.recv_id,
+            key.include_tcp_options,
+        ) {
+            Ok(()) => {
+                installed.insert(id, key);
+            }
+            Err(e) => failed.push((id.0, e)),
         }
+    }
+    bgp.dynamic_neighbors.installed_ao = installed;
+    if let Some((prefix, error)) = failed.first() {
+        tracing::warn!(
+            %prefix,
+            %error,
+            prefixes = failed.len(),
+            "TCP-AO setsockopt on listener failed; no connection from these prefixes is taken",
+        );
     }
 }
 
-/// The MKTs the listener *should* be carrying: every listen-range
-/// bound to a group whose `tcp-ao` resolves against the current
-/// key-chain table. An unresolvable chain (missing, no usable key)
-/// contributes nothing, exactly as for a static peer.
-fn desired_listener_ao(bgp: &Bgp) -> BTreeMap<IpNet, super::auth::ResolvedAoKey> {
-    bgp.dynamic_neighbors
+/// The TCP-AO keys the listeners should hold, such that each is for the
+/// addresses it is to be used from and no others:
+///
+/// - that of each configured neighbor, for its address;
+/// - that of each listen-range whose group has `tcp-ao`, for the range
+///   without the neighbors that have `tcp-ao` and without the narrower
+///   ranges that have it.
+///
+/// The kernel takes any key that matches the address, not the one of the
+/// longest prefix. With the key of a range on the whole of it, whoever has
+/// it could open a connection in the place of a neighbor.
+///
+/// A neighbor or a narrower range whose key chain has no usable key is left
+/// out of the range too. A connection from there has no authentication then
+/// and is refused when it is accepted.
+fn desired_listener_ao(bgp: &Bgp) -> ListenerAoKeys {
+    let now = chrono::Utc::now();
+    let mut desired = ListenerAoKeys::new();
+    let mut add = |prefix: IpNet, key: &super::auth::ResolvedAoKey| {
+        desired.insert((prefix, key.send_id, key.recv_id), key.clone());
+    };
+
+    // A dynamic peer uses the key of its range.
+    let mut taken: Vec<IpNet> = Vec::new();
+    for peer in bgp
+        .peers
+        .idents()
+        .into_iter()
+        .filter_map(|ident| bgp.peers.get_by_idx(ident))
+        .filter(|peer| !matches!(peer.origin, super::peer_key::PeerOrigin::Dynamic { .. }))
+        .filter(|peer| peer.has_tcp_ao() && !peer.address.is_unspecified())
+    {
+        let prefix = IpNet::from(peer.address);
+        taken.push(prefix);
+        if let Some(key) = &peer.config.transport.resolved_ao_key {
+            add(prefix, key);
+        }
+    }
+
+    let ranges: Vec<_> = bgp
+        .dynamic_neighbors
         .ranges
         .iter()
         .filter_map(|(prefix, range)| {
-            let group = range.neighbor_group.as_ref()?;
-            let ao = bgp.neighbor_groups.get(group)?.knobs.ao_config.as_ref()?;
-            Some((*prefix, ao.resolve(&bgp.key_chains, chrono::Utc::now())?))
+            let group = bgp.neighbor_groups.get(range.neighbor_group.as_ref()?)?;
+            let ao = group.knobs.ao_config.as_ref()?;
+            (!ao.key_chain.is_empty()).then(|| (prefix.trunc(), ao))
         })
-        .collect()
+        .collect();
+    for (range, ao) in &ranges {
+        let Some(key) = ao.resolve(&bgp.key_chains, now) else {
+            continue;
+        };
+        let narrower = ranges.iter().map(|(other, _)| *other);
+        let holes: Vec<IpNet> = narrower
+            .filter(|other| other != range && range.contains(other))
+            .chain(taken.iter().copied())
+            .collect();
+        without(*range, &holes, &mut |piece| add(piece, &key));
+    }
+    desired
+}
+
+/// The fewest prefixes that have every address of `net` that is in none of
+/// `holes`, each given to `piece`.
+fn without(net: IpNet, holes: &[IpNet], piece: &mut impl FnMut(IpNet)) {
+    let inside: Vec<IpNet> = holes
+        .iter()
+        .copied()
+        .filter(|hole| net.contains(hole) || hole.contains(&net))
+        .collect();
+    if inside.is_empty() {
+        return piece(net);
+    }
+    if inside.iter().any(|hole| hole.contains(&net)) {
+        return;
+    }
+    // A hole is inside and is not the whole of it: there are two halves.
+    for half in net.subnets(net.prefix_len() + 1).into_iter().flatten() {
+        without(half, &inside, piece);
+    }
 }
 
 fn listen_fd_for(bgp: &Bgp, prefix: &IpNet) -> Option<std::os::fd::RawFd> {
@@ -349,45 +427,11 @@ fn listen_fd_for(bgp: &Bgp, prefix: &IpNet) -> Option<std::os::fd::RawFd> {
     }
 }
 
-fn ao_prefix_add(bgp: &Bgp, prefix: &IpNet, key: &super::auth::ResolvedAoKey) -> bool {
+fn ao_prefix_del(bgp: &Bgp, (prefix, send_id, recv_id): &(IpNet, u8, u8)) -> bool {
     let Some(fd) = listen_fd_for(bgp, prefix) else {
         return false;
     };
-    match super::auth::set_tcp_ao_key_prefix(
-        fd,
-        *prefix,
-        key.alg_name,
-        &key.key_material,
-        key.send_id,
-        key.recv_id,
-        key.include_tcp_options,
-    ) {
-        Ok(()) => {
-            tracing::debug!(
-                range = %prefix,
-                send_id = key.send_id,
-                recv_id = key.recv_id,
-                "bgp: TCP-AO prefix MKT installed on listener for listen-range",
-            );
-            true
-        }
-        Err(e) => {
-            tracing::warn!(
-                range = %prefix,
-                error = %e,
-                "TCP-AO prefix setsockopt on listener failed; \
-                 authenticated SYNs from this range will be dropped"
-            );
-            false
-        }
-    }
-}
-
-fn ao_prefix_del(bgp: &Bgp, prefix: &IpNet, send_id: u8, recv_id: u8) -> bool {
-    let Some(fd) = listen_fd_for(bgp, prefix) else {
-        return false;
-    };
-    match super::auth::del_tcp_ao_key_prefix(fd, *prefix, send_id, recv_id) {
+    match super::auth::del_tcp_ao_key_prefix(fd, *prefix, *send_id, *recv_id) {
         Ok(()) => true,
         // Already absent is the desired end state, not a failure.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
@@ -596,7 +640,7 @@ mod sweep_tests {
         crate::config::RibSubscriber::for_test(rib_tx, rib_inbound_tx, next_proto_id)
     }
 
-    fn fresh_bgp() -> Bgp {
+    pub(super) fn fresh_bgp() -> Bgp {
         let (ctx, rib_rx) = test_ctx();
         let (policy_tx, _policy_rx) = mpsc::unbounded_channel();
         Box::leak(Box::new(_policy_rx));
@@ -1200,6 +1244,12 @@ mod sweep_tests {
         );
     }
 
+    fn installed_ao<'a>(bgp: &'a Bgp, prefix: &str) -> Option<&'a crate::bgp::auth::ResolvedAoKey> {
+        let installed = &bgp.dynamic_neighbors.installed_ao;
+        let mut of = installed.iter().filter(|(id, _)| id.0 == net(prefix));
+        of.next().map(|(_, key)| key)
+    }
+
     fn set_group_ao(bgp: &mut Bgp, group: &str, chain: &str) {
         crate::bgp::neighbor_group::config_neighbor_group_tcp_ao_key_chain(
             bgp,
@@ -1222,7 +1272,7 @@ mod sweep_tests {
         configure_range(&mut bgp, "10.1.0.0/24", "SECURE");
         set_group_ao(&mut bgp, "SECURE", "BGP-AO");
 
-        let installed = bgp.dynamic_neighbors.installed_ao.get(&net("10.1.0.0/24"));
+        let installed = installed_ao(&bgp, "10.1.0.0/24");
         assert!(
             installed.is_some(),
             "a range whose group carries tcp-ao must get a prefix MKT"
@@ -1255,9 +1305,7 @@ mod sweep_tests {
         reconcile_listener_ao(&mut bgp);
 
         assert!(
-            bgp.dynamic_neighbors
-                .installed_ao
-                .contains_key(&net("10.1.0.0/24")),
+            installed_ao(&bgp, "10.1.0.0/24").is_some(),
             "a late key-chain must still reach the listener"
         );
     }
@@ -1280,10 +1328,7 @@ mod sweep_tests {
         reconcile_listener_ao(&mut bgp);
 
         assert_eq!(
-            bgp.dynamic_neighbors
-                .installed_ao
-                .get(&net("10.1.0.0/24"))
-                .map(|k| k.key_material.clone()),
+            installed_ao(&bgp, "10.1.0.0/24").map(|k| k.key_material.clone()),
             Some(b"rotated-ao-secret".to_vec()),
             "the rotated material must replace the old MKT"
         );
@@ -1314,3 +1359,7 @@ mod sweep_tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tests/listener_ao.rs"]
+mod listener_ao_tests;

@@ -4825,12 +4825,9 @@ impl Bgp {
         // this sweep a passive peer with MD5/AO never sees a SYN-ACK
         // because the kernel drops the incoming SYN.
         super::config::apply_md5_refresh_all(self);
-        // A key recorded as installed was on a previous listener.
-        for ident in self.peers.idents() {
-            if let Some(peer) = self.peers.get_mut_by_idx(ident) {
-                peer.last_ao_installed = None;
-            }
-        }
+        // The keys recorded as installed were on a previous listener. The
+        // refresh puts those of the listen-ranges there too.
+        self.dynamic_neighbors.forget_installed_ao();
         super::config::apply_ao_refresh_all(self);
         // Same gap for dynamic-neighbors: a listen-range whose group
         // carries a password needs its prefix key on the fresh fd, or
@@ -4841,9 +4838,7 @@ impl Bgp {
         // has none, and a diff against stale state would install
         // nothing.
         self.dynamic_neighbors.forget_installed_md5();
-        self.dynamic_neighbors.forget_installed_ao();
         super::dynamic_neighbors::reconcile_listener_md5(self);
-        super::dynamic_neighbors::reconcile_listener_ao(self);
         // Reconcile the listener TCP MSS too: a `tcp-mss` callback that
         // ran before the bind observed `listen_fd_v4/v6 = None` and could
         // not clamp the listener, so a passively-accepted peer would
@@ -8657,10 +8652,6 @@ impl Bgp {
                     self.key_chains.remove(&name);
                 }
                 super::config::apply_ao_refresh_all(self);
-                // A listen-range's MKT is resolved from the same chain
-                // but keyed on the prefix, so it needs its own
-                // reconcile — no peer exists yet to carry it.
-                super::dynamic_neighbors::reconcile_listener_ao(self);
             }
         }
     }

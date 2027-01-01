@@ -1607,8 +1607,8 @@ pub struct Peer {
     pub cache_evpn_rev: HashMap<EvpnCacheKey, (Arc<BgpAttr>, EvpnRoute)>,
     pub cache_vpnv4_timer: Option<Timer>,
     pub cache_evpn_timer: Option<Timer>,
-    // Runtime bookkeeping for TCP-AO listener state: the key most
-    // recently installed via TCP_AO_ADD_KEY for this peer. Needed
+    // For a neighbor in a VRF, the TCP-AO key its VRF's listener has for
+    // it (`reconcile_listener_ao` keeps those of the global one). Needed
     // because TCP_AO_DEL_KEY requires the exact IDs — we can't
     // "wildcard-delete" by address — and because the kernel does not
     // replace the material of a key with the same IDs. `None` when the
@@ -2140,7 +2140,7 @@ impl Peer {
         self.config.transport.resolved_ao_key.is_none() && self.has_tcp_ao()
     }
 
-    fn has_tcp_ao(&self) -> bool {
+    pub(super) fn has_tcp_ao(&self) -> bool {
         let ao = self.config.transport.ao_config.as_ref();
         ao.is_some_and(|ao| !ao.key_chain.is_empty())
     }
@@ -2148,10 +2148,9 @@ impl Peer {
     /// Whether `stream`, a connection this neighbor opened, is not taken:
     /// with `tcp-ao`, one that is not under the key to use. The listener
     /// lets such a connection in when it has no key for the address it is
-    /// from (there is none to use, it could not be put there, or the
+    /// from: there is none to use, it could not be put there, or the
     /// neighbor of an interface has another link-local address than the
-    /// one it is known by), and when it has another one for it too, as
-    /// that of a listen range.
+    /// one it is known by.
     fn refuses(&self, stream: &TcpStream) -> bool {
         use std::os::fd::AsRawFd;
         let key = self.config.transport.resolved_ao_key.as_ref();

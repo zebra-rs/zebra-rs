@@ -187,10 +187,18 @@ there is none:
 ```
 
 A connection is taken under the neighbor's own key only, also when its
-address is in a listen range that has another one. Give such a range and
-the neighbor the same key, or keep the neighbor's address out of the
-range: the kernel has both keys for that address until the connection is
-made.
+address is in a listen range that has another one. The kernel holds the
+key of a range for the range without the addresses of the neighbors that
+have `tcp-ao`, and without the narrower ranges that have it. The two keys
+can have the same IDs.
+
+That takes one kernel key for each bit between the length of the range and
+that of an address: 8 for one neighbor in an IPv4 `/24`, 64 for one in an
+IPv6 `/64`. Neighbors with addresses side by side share most of them. The
+kernel limits the memory for the keys of a socket (`net.core.optmem_max`;
+128 KB, the default of Linux 6.8 and later, is some 600 keys). When there
+is no room for a key, the log has `TCP-AO setsockopt on listener failed`,
+and no connection from those addresses is taken.
 
 A change of the key resets the session, which comes back under the new
 one.

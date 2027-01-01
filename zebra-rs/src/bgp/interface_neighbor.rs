@@ -161,7 +161,6 @@ fn materialize(
     // Already materialized? Possibly refresh the address, but leave
     // the FSM alone — except a dormant peer (materialized at config
     // time, address still unspecified), which gets its first kick here.
-    let listen_fd_v6 = bgp.listen_fd_v6;
     if let Some(existing) = bgp.peers.get_mut_by_key(&PeerKey::Interface(ifindex)) {
         let ident = existing.ident;
         if let Some(link_local) = link_local {
@@ -181,17 +180,6 @@ fn materialize(
                 || (existing.address != incoming
                     && existing.state != super::peer::State::Established)
             {
-                // The listener has the TCP-AO key under the old address.
-                if existing.address != incoming
-                    && let Some(fd) = listen_fd_v6
-                {
-                    super::auth::sync_listener_ao(
-                        fd,
-                        existing.address,
-                        &mut existing.last_ao_installed,
-                        None,
-                    );
-                }
                 existing.address = incoming;
             }
             nd_mark_refreshed(existing, Instant::now());
@@ -399,6 +387,7 @@ fn teardown_peer(bgp: &mut Bgp, ifindex: u32) {
         bgp.bmp_peer_removed(peer_idx);
     }
     bgp.peers.remove_by_key(&PeerKey::Interface(ifindex));
+    super::dynamic_neighbors::reconcile_listener_ao(bgp);
     if bgp.networks.any_waits() && !bgp.commit_open {
         bgp.networks_reconcile();
     }
