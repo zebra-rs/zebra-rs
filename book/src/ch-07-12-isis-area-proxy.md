@@ -278,17 +278,24 @@ The SR behaviour has its own BDD feature,
 - **Split areas and one-way drains.** The leader groups routers that
   can reach each other in both directions. It selects the group with
   the most non-overloaded edge routers with at least one outside link
-  below metric 16777215. Ties are broken by the number of non-overloaded
-  edges, including drained edges, then group size, then the total
-  number of routers reachable from the group, then the lowest healthy
-  edge System ID. The proxy advertises prefixes reachable from that
+  below metric 16777215. When that count is positive, more overloaded
+  edges with such a link break a tie. When the count is zero, the leader
+  prefers groups with at least one such overloaded edge, then the group
+  that can advertise prefixes for the most routers. This keeps the core
+  reachable when several overloaded edges could otherwise advertise
+  only themselves. Further ties favour more non-overloaded edges,
+  then larger groups, more reachable routers and the lowest edge
+  System ID. The proxy advertises prefixes reachable from that
   group. If the core can reach an edge but the edge cannot reach the
   core, the proxy keeps its prefixes and omits its outside adjacency.
   If only the edge can reach the core, the proxy omits both when the
   core group wins. Outside neighbours with no alternative path can lose
-  access to the area. Reachable overloaded edges retain their reverse
-  adjacencies at metric 16777215. If all edges are overloaded, only
-  their own prefixes are advertised.
+  access to the area.
+- **Overloaded edges.** An overloaded edge can originate or receive
+  traffic but cannot connect two other routers. Its outside adjacencies
+  retain metric 16777215. When only overloaded edges represent the area,
+  the proxy advertises just their own prefixes. Each selected edge must
+  be able to reach every other selected edge in both directions.
 - **Level 2 transit.** Level 1 determines the prefixes the proxy advertises.
   If the selected edges cannot reach each other over inside Level 2 paths,
   the leader applies the same ranking to those edges at Level 2. Only the

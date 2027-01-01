@@ -81,8 +81,8 @@ async fn proxy_drains_only_exits_without_a_healthy_alternative() {
     let mut isis = line();
     run_l1(&mut isis);
     let l2 = isis.lsdb.get_mut(&Level::L2);
-    insert(l2, 0, 0, &[8], 100, false);
-    insert(l2, 1, 0, &[], 10, true);
+    insert(l2, 0, 0, &[1, 8], 100, false);
+    insert(l2, 1, 0, &[0], 10, true);
     insert(l2, 1, 1, &[8, 9], 10, false);
     let proxy = proxy_generate(&mut isis.top(), sys(10), None, None);
     let costs: BTreeMap<_, _> = proxy
@@ -505,4 +505,147 @@ async fn outside_shortcut_cannot_restore_inside_l2_transit() {
     check_proxy(&mut db, &[0, 1, 2, 3], &[8, 9]);
     insert(&mut db.lsdb.l2, 1, 1, &[2], 10, false);
     check_proxy(&mut db, &[0, 1, 2, 3], &[7, 8, 9]);
+}
+
+fn set_overload(db: &mut Isis, n: u8) {
+    for lsdb in [&mut db.lsdb.l1, &mut db.lsdb.l2] {
+        let lsp = &mut lsdb.map.get_mut(&IsisLspId::new(sys(n), 0, 0)).unwrap().lsp;
+        lsp.types = lsp.types.with_ol_bits(true);
+    }
+}
+
+/// Edges 1 and 2 meet at router 0. With `drained`, the link between 0 and
+/// 2 has the reserved metric on both ends. Router 3 is not an edge.
+fn two_edges(drained: bool) -> Isis {
+    let mut db = star();
+    run_l1(&mut db);
+    db.lsdb.l2.map.remove(&IsisLspId::new(sys(3), 0, 0));
+    if drained {
+        insert(&mut db.lsdb.l1, 0, 0, &[1, 3], 10, false);
+        insert(&mut db.lsdb.l1, 0, 1, &[2], 0xffffff, false);
+        insert(&mut db.lsdb.l1, 2, 0, &[0], 0xffffff, false);
+        add_prefix(&mut db, 0);
+        add_prefix(&mut db, 2);
+    }
+    db
+}
+
+#[tokio::test]
+async fn overloaded_edges_must_reach_each_other_to_share_the_proxy() {
+    for drained in [false, true] {
+        let mut db = two_edges(drained);
+        set_overload(&mut db, 1);
+        set_overload(&mut db, 2);
+        if drained {
+            check_proxy(&mut db, &[1], &[7]);
+        } else {
+            check_proxy(&mut db, &[1, 2], &[7, 8]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn drained_edge_does_not_displace_an_overloaded_working_edge() {
+    for overloaded in [false, true] {
+        let mut db = two_edges(true);
+        insert(&mut db.lsdb.l2, 2, 0, &[8], 0xffffff, false);
+        if overloaded {
+            set_overload(&mut db, 1);
+        }
+        let proxy = proxy_generate(&mut db.top(), sys(10), None, None);
+        let prefixes: Vec<_> = (0..=3).filter(|&n| advertised(&proxy, n)).collect();
+        let exits: Vec<_> = proxy
+            .iter()
+            .flat_map(|l| crate::isis::graph::ReachTopology::Base.entries(l))
+            .map(|e| (e.neighbor_id.sys_id().id[5], e.metric))
+            .collect();
+        if overloaded {
+            assert_eq!(prefixes, [1]);
+            assert_eq!(exits, [(7, 0xffffff)]);
+        } else {
+            assert_eq!(prefixes, [0, 1, 3]);
+            assert_eq!(exits, [(7, 10)]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn overloaded_middle_edge_cannot_join_two_isolated_leaves() {
+    let mut db = line();
+    for n in 0..=2 {
+        insert(&mut db.lsdb.l2, n, 0, &[n + 7], 10, false);
+        add_prefix(&mut db, n);
+        set_overload(&mut db, n);
+    }
+    db.overloaded = true;
+    run_l1(&mut db);
+    check_proxy(&mut db, &[0, 1], &[7, 8]);
+}
+
+#[tokio::test]
+async fn healthy_active_edge_wins_over_an_overloaded_edge() {
+    let mut db = two_edges(true);
+    set_overload(&mut db, 1);
+    check_proxy(&mut db, &[2], &[8]);
+}
+
+#[tokio::test]
+async fn overloaded_edge_needs_a_return_path_to_the_working_edge() {
+    let mut db = two_edges(false);
+    set_overload(&mut db, 2);
+    // L1 still delivers both prefixes. In L2 the only link from 2
+    // towards 1 is drained, so 2 cannot serve as a second ingress.
+    insert(&mut db.lsdb.l2, 2, 1, &[1], 0xffffff, false);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[7]);
+    insert(&mut db.lsdb.l2, 2, 1, &[1], 10, false);
+    check_proxy(&mut db, &[0, 1, 2, 3], &[7, 8]);
+}
+
+/// Edge 1 fits both {0, 1} and {1, 2, 3}. Trying the smaller group
+/// first must leave it available to the larger group.
+#[tokio::test]
+async fn overloaded_edge_can_fit_in_more_than_one_group() {
+    for zero_overloaded in [true, false] {
+        let mut db = star();
+        run_l1(&mut db);
+        for (n, to) in [(0, &[1][..]), (1, &[0, 2, 3]), (2, &[1, 3]), (3, &[1, 2])] {
+            let overloaded = n != 0 || zero_overloaded;
+            // Also try a non-overloaded root with a drained outside link.
+            let metric = if overloaded { 10 } else { 0xffffff };
+            insert(&mut db.lsdb.l1, n, 0, to, 10, overloaded);
+            insert(&mut db.lsdb.l2, n, 0, &[n + 6], metric, overloaded);
+            add_prefix(&mut db, n);
+        }
+        db.overloaded = zero_overloaded;
+        check_proxy(&mut db, &[1, 2, 3], &[7, 8, 9]);
+    }
+}
+
+/// Edge 1 serves the area while edge 3 has its outside link drained. Edge
+/// 2 is behind edge 1. Edges 1 and 2 are overloaded. Together they would
+/// advertise only themselves, and the area would lose router 0.
+#[tokio::test]
+async fn overloaded_edges_do_not_hide_an_area_one_of_them_serves() {
+    let mut db = star();
+    run_l1(&mut db);
+    insert(&mut db.lsdb.l1, 0, 0, &[1, 3], 10, false);
+    insert(&mut db.lsdb.l1, 1, 0, &[0, 2], 10, true);
+    insert(&mut db.lsdb.l1, 2, 0, &[1], 10, true);
+    for n in 0..=2 {
+        add_prefix(&mut db, n);
+    }
+    insert(&mut db.lsdb.l2, 1, 0, &[7], 10, true);
+    insert(&mut db.lsdb.l2, 2, 0, &[8], 10, true);
+    insert(&mut db.lsdb.l2, 3, 0, &[9], 0xffffff, false);
+    check_proxy(&mut db, &[0, 1, 3], &[7, 9]);
+}
+
+#[tokio::test]
+async fn working_overloaded_edge_beats_a_larger_fully_drained_group() {
+    let mut db = two_edges(true);
+    // Edge 1 could advertise 0, 1 and 3, but only edge 2 still has
+    // an outside link below the reserved metric.
+    insert(&mut db.lsdb.l2, 1, 0, &[7], 0xffffff, false);
+    set_overload(&mut db, 2);
+    check_proxy(&mut db, &[2], &[8]);
 }

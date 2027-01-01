@@ -364,6 +364,17 @@ pub fn graph(
     top: &mut IsisTop,
     level: Level,
 ) -> (spf::Graph, Option<usize>, BTreeMap<u32, IsisSysId>) {
+    let (mut graph, source_node, adjacency_sids) = base_graph(top, level);
+    restrict_overloaded_routers(&mut graph, top, level, ReachTopology::Base, source_node);
+    (graph, source_node, adjacency_sids)
+}
+
+/// The two-way, metric-filtered graph before applying the SPF root's
+/// overload exemption. Area Proxy runs walks from several different roots.
+pub(super) fn base_graph(
+    top: &mut IsisTop,
+    level: Level,
+) -> (spf::Graph, Option<usize>, BTreeMap<u32, IsisSysId>) {
     let mut graph = spf::Graph::new();
     let mut source_node = None;
     let mut adjacency_sids = BTreeMap::new();
@@ -552,7 +563,6 @@ pub fn graph(
     let reported = reported_links(&graph);
     retain_two_way(&mut graph, &reported, FadMetricType::Igp);
 
-    restrict_overloaded_routers(&mut graph, top, level, ReachTopology::Base, source_node);
     (graph, source_node, adjacency_sids)
 }
 
