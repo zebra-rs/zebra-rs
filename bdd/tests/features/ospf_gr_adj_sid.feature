@@ -22,7 +22,7 @@ Feature: OSPF graceful restart keeps its Adjacency-SID labels held
   Scenario: Before the restart OSPFv2 holds 15000 and OSPFv3 15001
     Given a clean test environment
     When I create namespace "r1"
-    And I execute "rm -f /tmp/zebra-rs-ckpt/ospf_gr_adj_sid_r2/ospf.cbor" in namespace "r1"
+    And I execute "rm -f /run/zebra-rs-bdd/ckpt/ospf_gr_adj_sid_r2/ospf.cbor" in namespace "r1"
     And I create namespace "r2"
     And I connect namespace "r1" interface "r1-r2" to namespace "r2" interface "r2-r1"
     And I start zebra-rs in namespace "r1"
@@ -55,6 +55,6 @@ Feature: OSPF graceful restart keeps its Adjacency-SID labels held
     Given the test topology exists
     When I stop zebra-rs in namespace "r1"
     And I stop zebra-rs in namespace "r2"
-    And I execute "rm -f /tmp/zebra-rs-ckpt/ospf_gr_adj_sid_r2/ospf.cbor" in namespace "r1"
+    And I execute "rm -f /run/zebra-rs-bdd/ckpt/ospf_gr_adj_sid_r2/ospf.cbor" in namespace "r1"
     And I delete namespace "r1"
     And I delete namespace "r2"
