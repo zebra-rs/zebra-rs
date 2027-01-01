@@ -20,6 +20,9 @@
 #   STUB_DENY      when set, `configure` is refused even with the role
 #   STUB_NOISY     when set, `-f` also writes to stderr when it succeeds
 #   STUB_NO_S      when set, a helper from before `-S`: refuses it (2)
+#   STUB_SESSIONS  when set, the role belongs to a session, as with the
+#                  daemon: the nearest ancestor that has called before,
+#                  else the process that started this one
 #   STUB_A_FAIL_ONCE  when set, the first `-a` fails (exit 1)
 #
 # The host name is STUB_STATE/hostname's, "teststub" without it. A
@@ -80,6 +83,17 @@ case ${1:-} in
 esac
 
 [[ -e ${state}/down ]] && down
+
+if [[ -n ${STUB_SESSIONS:-} ]]; then
+  session=${PPID}
+  pid=${PPID}
+  while [[ -n ${pid} ]] && (( pid > 1 )); do
+    [[ -d ${state}/session.${pid} ]] && { session=${pid}; break; }
+    pid=$(awk '/^PPid:/ {print $2}' "/proc/${pid}/status" 2>/dev/null)
+  done
+  state=${state}/session.${session}
+  mkdir -p "${state}"
+fi
 
 mode="exec"
 first=0

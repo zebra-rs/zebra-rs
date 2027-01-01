@@ -296,7 +296,15 @@ diff -ruN '--exclude=vty' '--exclude=vty.c' '--exclude=vty.sh' '--exclude=vtysh.
    /* Find full word arguments first. */
    arg_index = parse_long_options (argv, arg_index, argc);
    
-@@ -1233,7 +1237,10 @@
+@@ -1150,6 +1154,7 @@
+   int old_job_control;
+ #endif
+   int sourced_login, run_by_ssh;
++  int norc_option = no_rc;	/* vty: --norc; a login shell sets no_rc too */
+ 
+   /* TAG:bash-5.3 andrew.gregory.8@gmail.com 2/21/2022 */
+   /* get the rshd/sshd case out of the way first. */
+@@ -1233,7 +1238,16 @@
  
        /* bash */
        if (act_like_sh == 0 && no_rc == 0)
@@ -305,6 +313,12 @@ diff -ruN '--exclude=vty' '--exclude=vty.c' '--exclude=vty.sh' '--exclude=vtysh.
 +	  execute_bashrc_file ();
 +	  cli_execute_startup_string ();
 +	}
++      /* vty: a login shell reads the profile files instead of .bashrc, and
++	 needs the CLI all the same.  Not for `su - user -c cmd', which gets
++	 here without being interactive. */
++      else if (act_like_sh == 0 && login_shell && interactive_shell
++	       && norc_option == 0)
++	cli_execute_startup_string ();
        /* sh */
        else if (act_like_sh && privileged_mode == 0 && sourced_env++ == 0)
  	execute_env_file (get_string_value ("ENV"));

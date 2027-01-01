@@ -779,6 +779,12 @@ _cli_enable_rpc ()
   # A timer going off in the middle of the password prompt would cut it
   # short; the callers watch the role again afterwards.
   _cli_admin_timer_cancel
+  # The daemon gives the role to the process that started the helper, or
+  # to an ancestor it has already heard from. In a `$(...)` that process
+  # may be a subshell, gone right after: started by `su -` or a console
+  # login, the vty had been heard through nothing else, and lost the role
+  # as it got it. So first be heard from directly.
+  ${cli_command} -H >/dev/null 2>&1
   if [[ ${EUID} -eq 0 ]] || _cli_in_config_group; then
     out=$(${cli_command} -e -m ${CLI_MODE})
     rc=$?
