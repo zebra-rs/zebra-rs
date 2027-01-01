@@ -4825,6 +4825,12 @@ impl Bgp {
         // this sweep a passive peer with MD5/AO never sees a SYN-ACK
         // because the kernel drops the incoming SYN.
         super::config::apply_md5_refresh_all(self);
+        // A key recorded as installed was on a previous listener.
+        for ident in self.peers.idents() {
+            if let Some(peer) = self.peers.get_mut_by_idx(ident) {
+                peer.last_ao_installed = None;
+            }
+        }
         super::config::apply_ao_refresh_all(self);
         // Same gap for dynamic-neighbors: a listen-range whose group
         // carries a password needs its prefix key on the fresh fd, or

@@ -378,9 +378,23 @@ fn del_ao(
     send_id: u8,
     recv_id: u8,
 ) -> io::Result<()> {
+    let mut addr: libc::sockaddr_storage = unsafe { mem::zeroed() };
+    fill_sockaddr(&mut addr, peer_ip);
+    let prefix = prefixlen.unwrap_or(if peer_ip.is_ipv4() { 32 } else { 128 });
+    del_ao_of(fd, addr, prefix, send_id, recv_id)
+}
+
+#[cfg(target_os = "linux")]
+fn del_ao_of(
+    fd: RawFd,
+    addr: libc::sockaddr_storage,
+    prefix: u8,
+    send_id: u8,
+    recv_id: u8,
+) -> io::Result<()> {
     let mut del: TcpAoDel = unsafe { mem::zeroed() };
-    fill_sockaddr(&mut del.addr, peer_ip);
-    del.prefix = prefixlen.unwrap_or(if peer_ip.is_ipv4() { 32 } else { 128 });
+    del.addr = addr;
+    del.prefix = prefix;
     del.sndid = send_id;
     del.rcvid = recv_id;
 
@@ -531,6 +545,233 @@ impl AoConfig {
         })
     }
 }
+
+#[cfg(target_os = "linux")]
+const TCP_AO_GET_KEYS: libc::c_int = 41;
+#[cfg(target_os = "linux")]
+const TCP_AO_GET_CURRENT: u16 = 1 << 0;
+#[cfg(target_os = "linux")]
+const TCP_AO_GET_RNEXT: u16 = 1 << 1;
+#[cfg(target_os = "linux")]
+const TCP_AO_GET_ALL: u16 = 1 << 2;
+
+// struct tcp_ao_getsockopt from <linux/tcp.h>.
+#[cfg(target_os = "linux")]
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct TcpAoGet {
+    addr: libc::sockaddr_storage,
+    alg_name: [u8; TCP_AO_ALG_NAME_MAX],
+    key: [u8; TCP_AO_MAXKEYLEN],
+    nkeys: u32,
+    flags: u16,
+    sndid: u8,
+    rcvid: u8,
+    prefix: u8,
+    maclen: u8,
+    keyflags: u8,
+    keylen: u8,
+    ifindex: i32,
+    pkt_good: u64,
+    pkt_bad: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl TcpAoGet {
+    /// Whether the two are one key, wherever each is put.
+    fn is(&self, other: &Self) -> bool {
+        let of = |k: &Self| (k.sndid, k.rcvid, k.keyflags, k.maclen, k.keylen);
+        self.alg_name == other.alg_name && self.key == other.key && of(self) == of(other)
+    }
+}
+
+/// The TCP-AO keys of the socket `fd`. `ENOENT` when it is not under
+/// TCP-AO.
+#[cfg(target_os = "linux")]
+fn ao_keys(fd: RawFd) -> io::Result<Vec<TcpAoGet>> {
+    let mut room = 8;
+    loop {
+        let mut keys: Vec<TcpAoGet> = vec![unsafe { mem::zeroed() }; room];
+        keys[0].nkeys = room as u32;
+        keys[0].flags = TCP_AO_GET_ALL;
+        // The length is that of one entry; `nkeys` has how many there are.
+        let mut len = mem::size_of::<TcpAoGet>() as libc::socklen_t;
+        let ret = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                TCP_AO_GET_KEYS,
+                keys.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        if ret != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let found = keys[0].nkeys as usize;
+        if found <= room {
+            keys.truncate(found);
+            return Ok(keys);
+        }
+        room = found;
+    }
+}
+
+/// `key` as the kernel tells of it, which is not as it was given: an
+/// algorithm can have another name there (`cmac(aes128)` is `cmac(aes)`),
+/// and a key for AES-CMAC that is not of 16 octets is the one derived from
+/// it (RFC 5926 §3.1.1.2). So give it to a socket that is not used for
+/// anything else, and read it back.
+#[cfg(target_os = "linux")]
+fn as_held(key: &ResolvedAoKey) -> io::Result<TcpAoGet> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let socket = unsafe { OwnedFd::from_raw_fd(fd) };
+    set_tcp_ao_key(
+        socket.as_raw_fd(),
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        key.alg_name,
+        &key.key_material,
+        key.send_id,
+        key.recv_id,
+        key.include_tcp_options,
+    )?;
+    let held = ao_keys(socket.as_raw_fd())?;
+    held.into_iter()
+        .next()
+        .ok_or_else(|| io::ErrorKind::NotFound.into())
+}
+
+/// Hold the accepted connection `fd` to `key`: an error unless it was made
+/// under that key, and no other can be used on it from here on.
+///
+/// The kernel takes a SYN that is not signed when the listener has no key
+/// for the address it is from, and one signed with any of the keys that
+/// it has for it. With a listen range around a neighbor that is the key
+/// of the range too, which others have; and the accepted socket is given
+/// all of them.
+#[cfg(target_os = "linux")]
+pub fn hold_to_key(fd: RawFd, key: &ResolvedAoKey) -> io::Result<()> {
+    let key = as_held(key)?;
+    let (own, others): (Vec<_>, Vec<_>) = ao_keys(fd)?.into_iter().partition(|held| held.is(&key));
+    // RNext_key is the one the SYN was signed with, and Current_key the
+    // one it asked to be answered with.
+    let used = |flag| own.iter().any(|held| held.flags & flag != 0);
+    let another = || {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the connection is under another TCP-AO key",
+        )
+    };
+    if !used(TCP_AO_GET_RNEXT) || !used(TCP_AO_GET_CURRENT) {
+        return Err(another());
+    }
+    for other in &others {
+        del_ao_of(fd, other.addr, other.prefix, other.sndid, other.rcvid)?;
+    }
+    // What came in under one of them before it was taken off.
+    if others.iter().any(|other| other.pkt_good != 0) {
+        return Err(another());
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn hold_to_key(_fd: i32, _key: &ResolvedAoKey) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+/// Have the listener `fd` hold `want` for the SYNs of `addr`, and no key
+/// that was there before. `installed` is what it holds.
+///
+/// The kernel knows a key by (address, SendID, RecvID) and refuses a
+/// second one (EEXIST), so the old one goes first, also where only its
+/// material changed.
+pub fn sync_listener_ao(
+    fd: i32,
+    addr: IpAddr,
+    installed: &mut Option<ResolvedAoKey>,
+    want: Option<&ResolvedAoKey>,
+) {
+    if installed.as_ref() == want {
+        return;
+    }
+    if let Some(old) = installed.take()
+        && let Err(e) = del_tcp_ao_key(fd, addr, old.send_id, old.recv_id)
+    {
+        tracing::warn!(
+            peer = %addr,
+            send_id = old.send_id,
+            recv_id = old.recv_id,
+            error = %e,
+            "TCP-AO del on listener failed; entry may be stale",
+        );
+    }
+    let Some(key) = want else {
+        return;
+    };
+    match set_tcp_ao_key(
+        fd,
+        addr,
+        key.alg_name,
+        &key.key_material,
+        key.send_id,
+        key.recv_id,
+        key.include_tcp_options,
+    ) {
+        Ok(()) => *installed = Some(key.clone()),
+        Err(e) => tracing::warn!(
+            peer = %addr,
+            error = %e,
+            "TCP-AO setsockopt on listener failed; no connection this peer opens is taken"
+        ),
+    }
+}
+
+/// What a new TCP-AO key, or the loss of one, asks of a neighbor's
+/// session ([`adopt_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AoAdopted {
+    /// Nothing: the key is the same, or the next connection takes it.
+    Nothing,
+    /// `Event::Start`: the neighbor waited for a key and now has one.
+    Start,
+    /// A reset: what connection there is has another key, or none.
+    Reset,
+}
+
+/// Make `key` the one the connections of `peer` are made under.
+pub fn adopt_key(peer: &mut super::peer::Peer, key: Option<ResolvedAoKey>) -> AoAdopted {
+    use super::peer::State;
+    let waited = peer.ao_key_pending() && peer.state == State::Active;
+    let changed = peer.config.transport.resolved_ao_key != key;
+    peer.config.transport.resolved_ao_key = key;
+    let pending = peer.ao_key_pending();
+    if changed && pending {
+        tracing::warn!(
+            peer = %peer.display_name(),
+            "bgp: the tcp-ao key-chain has no usable key any more; the neighbor has no session until it has one",
+        );
+    }
+    match peer.state {
+        State::Idle => AoAdopted::Nothing,
+        // Parked in Active, with no connection.
+        State::Active if waited && pending => AoAdopted::Nothing,
+        State::Active if waited && peer.active && !peer.is_passive() => AoAdopted::Start,
+        State::Active if waited => AoAdopted::Nothing,
+        // `tcp-ao` that came to a neighbor with a connection: the key has
+        // not changed, there was none and there is none.
+        _ if changed || pending => AoAdopted::Reset,
+        _ => AoAdopted::Nothing,
+    }
+}
+
+#[cfg(test)]
+#[path = "tests/tcp_ao_key.rs"]
+mod tcp_ao_key_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 mod md5_tests {

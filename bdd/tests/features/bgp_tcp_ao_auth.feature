@@ -26,6 +26,10 @@ Feature: BGP TCP Authentication Option (RFC 5925 / RFC 5926)
   - z1-1.yaml: AS 65001, tcp-ao key-chain BGP-AO (hmac-sha-1,
     send-id=100, recv-id=100, key "shared-ao-secret").
   - z2-1.yaml: AS 65002, mirror configuration.
+  - z2-2.yaml, z2-3.yaml: z2 with another chain, and with another
+    key-string in the same one.
+  - z1-4.yaml: z1 with a key that has no key-string.
+  - z2-4.yaml: z2 without tcp-ao.
 
   Scenario: Establish a TCP-AO authenticated BGP session
     Given a clean test environment
@@ -77,6 +81,27 @@ Feature: BGP TCP Authentication Option (RFC 5925 / RFC 5926)
     When I apply config "z2-1.yaml" to namespace "z2"
     Then BGP session in "z1" to "192.168.0.2" should eventually be "Established"
     And BGP session in "z2" to "192.168.0.1" should eventually be "Established"
+
+  Scenario: With no usable key there is no session, rather than one without authentication
+    Given the test topology exists
+    # z1 keeps tcp-ao, but the key of its chain has no key-string. z2 has
+    # no tcp-ao at all, so nothing but z1 stands in the way of a session
+    # without authentication: z1 must neither dial it nor take the
+    # connection z2 opens.
+    When I apply config "z2-4.yaml" to namespace "z2"
+    And I apply config "z1-4.yaml" to namespace "z1"
+    Then show command "show bgp neighbor 192.168.0.2" in namespace "z1" should eventually contain "key-chain BGP-AO (no usable key; neighbor has no session)"
+    And I wait 20 seconds
+    And BGP session in "z1" to "192.168.0.2" should not be "Established"
+    And BGP session in "z2" to "192.168.0.1" should not be "Established"
+
+  Scenario: The session comes up when the key does
+    Given the test topology exists
+    When I apply config "z2-1.yaml" to namespace "z2"
+    And I apply config "z1-1.yaml" to namespace "z1"
+    Then BGP session in "z1" to "192.168.0.2" should eventually be "Established"
+    And BGP session in "z2" to "192.168.0.1" should eventually be "Established"
+    And show command "show bgp neighbor 192.168.0.2" in namespace "z1" should contain "key-chain BGP-AO, send-id 100, recv-id 100"
 
   Scenario: Teardown topology
     Given the test topology exists

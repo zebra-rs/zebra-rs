@@ -1881,16 +1881,11 @@ impl BgpVrf {
     }
 
     /// Re-resolve `resolved_ao_key` for every CE peer from the current
-    /// key-chain snapshot, and bounce a live session whose key materially
-    /// changed so its next dial carries the new key. The per-VRF twin of
-    /// the global `apply_ao_refresh_all`, minus the listener install
-    /// (active/outbound only — the connect socket reads
-    /// `resolved_ao_key`). An Idle peer just adopts the new key on its
-    /// next connect, so it is not bounced.
+    /// key-chain snapshot, and do what the change asks of its session
+    /// (`auth::adopt_key`): the per-VRF twin of the global
+    /// `apply_ao_refresh_all`.
     fn resolve_ao_keys(&mut self) {
-        use super::super::peer::State;
-        let key_chains = self.key_chains.clone();
-        let mut bounce: Vec<usize> = Vec::new();
+        use super::super::auth::{AoAdopted, adopt_key};
         for ident in self.peers.idents() {
             let Some(peer) = self.peers.get_mut_by_idx(ident) else {
                 continue;
@@ -1900,16 +1895,16 @@ impl BgpVrf {
                 .transport
                 .ao_config
                 .as_ref()
-                .and_then(|ao| ao.resolve(&key_chains));
-            if peer.config.transport.resolved_ao_key != resolved {
-                if !matches!(peer.state, State::Idle) {
-                    bounce.push(ident);
+                .and_then(|ao| ao.resolve(&self.key_chains));
+            match adopt_key(peer, resolved) {
+                AoAdopted::Nothing => {}
+                AoAdopted::Start => {
+                    let _ = self
+                        .tx
+                        .try_send(Message::Event(ident, super::super::peer::Event::Start));
                 }
-                peer.config.transport.resolved_ao_key = resolved;
+                AoAdopted::Reset => self.stop_peer(ident),
             }
-        }
-        for ident in bounce {
-            self.stop_peer(ident);
         }
         // Push the newly-resolved keys onto the VRF listener so a
         // CE-initiated SYN authenticates passively too.
@@ -2397,6 +2392,12 @@ impl BgpVrf {
         // listener existed (the common case: materialize_peers runs at
         // spawn, this runs at event-loop start).
         self.refresh_listener_md5();
+        // A key recorded as installed was on a previous listener.
+        for ident in self.peers.idents() {
+            if let Some(peer) = self.peers.get_mut_by_idx(ident) {
+                peer.last_ao_installed = None;
+            }
+        }
         self.refresh_listener_ao();
     }
 
@@ -2440,13 +2441,10 @@ impl BgpVrf {
     }
 
     /// Reconcile the passive-side TCP-AO MKT on this VRF's listener for
-    /// every peer from `config.transport.resolved_ao_key`, deleting a
-    /// stale entry before a re-add (the kernel keys MKTs by
-    /// `(addr, send_id, recv_id)` and rejects a duplicate).
+    /// every peer from `config.transport.resolved_ao_key`.
     pub fn refresh_listener_ao(&mut self) {
-        let idents = self.peers.idents();
-        for ident in idents {
-            let Some(peer) = self.peers.get_by_idx(ident) else {
+        for ident in self.peers.idents() {
+            let Some(peer) = self.peers.get_mut_by_idx(ident) else {
                 continue;
             };
             let addr = peer.address;
@@ -2458,32 +2456,13 @@ impl BgpVrf {
                 std::net::IpAddr::V6(_) => self.listen_fd_v6,
             };
             let Some(fd) = fd else { continue };
-            let resolved = peer.config.transport.resolved_ao_key.clone();
-            let new_ids = resolved.as_ref().map(|r| (r.send_id, r.recv_id));
-            let prev_ids = peer.last_ao_installed;
-            // Delete a stale MKT when the key disappears or its ids change.
-            if let Some((s, r)) = prev_ids
-                && new_ids != Some((s, r))
-                && let Err(e) = super::super::auth::del_tcp_ao_key(fd, addr, s, r)
-            {
-                tracing::warn!(vrf = %self.name, peer = %addr, error = %e, "bgp vrf: listener AO del failed");
-            }
-            if let Some(r) = &resolved
-                && let Err(e) = super::super::auth::set_tcp_ao_key(
-                    fd,
-                    addr,
-                    r.alg_name,
-                    &r.key_material,
-                    r.send_id,
-                    r.recv_id,
-                    r.include_tcp_options,
-                )
-            {
-                tracing::warn!(vrf = %self.name, peer = %addr, error = %e, "bgp vrf: listener AO set failed");
-            }
-            if let Some(peer) = self.peers.get_mut_by_idx(ident) {
-                peer.last_ao_installed = new_ids;
-            }
+            let want = peer.config.transport.resolved_ao_key.clone();
+            super::super::auth::sync_listener_ao(
+                fd,
+                addr,
+                &mut peer.last_ao_installed,
+                want.as_ref(),
+            );
         }
     }
 
@@ -4266,7 +4245,10 @@ impl BgpVrf {
         // address, breaking a later no-auth peer re-added at the same IP.
         // `last_ao_installed` is maintained by `refresh_listener_ao`.
         if let Some(peer) = self.peers.get(&addr) {
-            let ao_ids = peer.last_ao_installed;
+            let ao_ids = peer
+                .last_ao_installed
+                .as_ref()
+                .map(|key| (key.send_id, key.recv_id));
             let fd = match addr {
                 std::net::IpAddr::V4(_) => self.listen_fd_v4,
                 std::net::IpAddr::V6(_) => self.listen_fd_v6,
@@ -4398,7 +4380,11 @@ impl BgpVrf {
         // top: knob-applied `Peer` fields (e.g. `reflector_client`, a
         // `Peer` field NOT in `PeerConfig`) must win over a blob-swap that
         // would otherwise drop them.
+        // The TCP-AO key is this task's own, and not in the config it is
+        // sent: kept, for `resolve_ao_keys` below to compare with.
+        let ao_key = peer.config.transport.resolved_ao_key.take();
         peer.config = config;
+        peer.config.transport.resolved_ao_key = ao_key;
         let mut bounce = super::super::neighbor_group::apply_resolved_session_knobs(peer, knobs);
         let after_mp: std::collections::BTreeSet<bgp_packet::AfiSafi> =
             peer.config.mp.0.keys().copied().collect();
@@ -4439,8 +4425,8 @@ impl BgpVrf {
         // side); the active dial already picked it up from `peer.config`.
         self.refresh_listener_md5();
         // TCP-AO: if the key-chain binding changed, re-subscribe the watch
-        // (Unregister the old chain, Register the new) and re-resolve the
-        // key. `resolve_ao_keys` recomputes `resolved_ao_key` from the
+        // (Unregister the old chain, Register the new). Re-resolve the key
+        // either way: `resolve_ao_keys` recomputes `resolved_ao_key` from the
         // current key-chain snapshot NOW — clearing a removed / undefined
         // chain and adopting an already-known one, refreshing the listener,
         // and bouncing a live session whose key changed. A not-yet-known
@@ -4452,8 +4438,8 @@ impl BgpVrf {
             if let Some(new) = &new_ao_chain {
                 self.ao_keychain_watch(new, ident, true);
             }
-            self.resolve_ao_keys();
         }
+        self.resolve_ao_keys();
         // The config swap above put the statement back as written: an
         // `update-source <interface>` is a name again, so find what it
         // gives before BFD (keyed by it) is reconciled.

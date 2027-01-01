@@ -138,6 +138,17 @@ fn own_peer_ifindex(bgp: &Bgp, name: &str) -> Option<u32> {
     is_peer_of(bgp, ifindex, name).then_some(ifindex)
 }
 
+/// Give a neighbor that has just been given its address, or another one,
+/// the key of its `tcp-ao`: a key is resolved for, and put on the
+/// listener under, an address. Until then the neighbor waits
+/// (`Peer::ao_key_pending`).
+fn resolve_ao_key(bgp: &mut Bgp, ident: usize) {
+    let has_ao = |peer: &Peer| peer.config.transport.ao_config.is_some();
+    if bgp.peers.get_by_idx(ident).is_some_and(has_ao) {
+        super::config::apply_ao_refresh_all(bgp);
+    }
+}
+
 fn materialize(
     bgp: &mut Bgp,
     name: &str,
@@ -150,6 +161,7 @@ fn materialize(
     // Already materialized? Possibly refresh the address, but leave
     // the FSM alone — except a dormant peer (materialized at config
     // time, address still unspecified), which gets its first kick here.
+    let listen_fd_v6 = bgp.listen_fd_v6;
     if let Some(existing) = bgp.peers.get_mut_by_key(&PeerKey::Interface(ifindex)) {
         let ident = existing.ident;
         if let Some(link_local) = link_local {
@@ -169,6 +181,17 @@ fn materialize(
                 || (existing.address != incoming
                     && existing.state != super::peer::State::Established)
             {
+                // The listener has the TCP-AO key under the old address.
+                if existing.address != incoming
+                    && let Some(fd) = listen_fd_v6
+                {
+                    super::auth::sync_listener_ao(
+                        fd,
+                        existing.address,
+                        &mut existing.last_ao_installed,
+                        None,
+                    );
+                }
                 existing.address = incoming;
             }
             nd_mark_refreshed(existing, Instant::now());
@@ -188,6 +211,7 @@ fn materialize(
         // an RA upgrade (a dormant→dormant refresh changes nothing).
         if link_local.is_some() {
             let _ = super::config::bfd_apply_ident(bgp, ident);
+            resolve_ao_key(bgp, ident);
         }
         return Some(ident);
     }
@@ -273,6 +297,7 @@ fn materialize(
     // session — pinned to this interface's ifindex — when the peer was
     // created straight from an RA (`materialize_peer`).
     let _ = super::config::bfd_apply_ident(bgp, ident);
+    resolve_ao_key(bgp, ident);
     Some(ident)
 }
 
