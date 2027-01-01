@@ -79,6 +79,8 @@ pub struct AreaProxy {
     /// Proxy System IDs are a misconfiguration) instead of on every
     /// recompute.
     seen_proxy_ids: BTreeSet<IsisSysId>,
+    /// Highest reflected sequence awaiting the first L1 tree.
+    pending_reclaim: Option<(IsisSysId, u32)>,
 }
 
 /// RFC 9667 §4.1 winner selection over (priority, system-id) pairs:
@@ -273,6 +275,92 @@ pub(super) fn l1_reachable(db: &Lsdb, local: IsisSysId) -> BTreeSet<IsisSysId> {
         .filter(|n| n.pseudo_id() == 0)
         .map(|n| n.sys_id())
         .collect()
+}
+
+/// Use the installed L1 tree for forwarding, independently of the
+/// connected component used for election. A LAN is not its DIS.
+pub(super) fn contributors(
+    top: &super::inst::IsisTop,
+    proxy: IsisSysId,
+    inside: &BTreeSet<IsisSysId>,
+) -> Option<BTreeSet<IsisSysId>> {
+    use super::graph::ReachTopology;
+
+    let tree = top.spf_result.l1.as_ref()?;
+    let local = top.config.net.sys_id();
+    let connected = l1_reachable(&top.lsdb.l1, local);
+    let routers: BTreeMap<_, _> = tree
+        .keys()
+        .filter_map(|&id| {
+            let n = top.lsp_map.l1.resolve_neighbor(id)?;
+            (n.pseudo_id() == 0 && connected.contains(&n.sys_id())).then(|| (n.sys_id(), id))
+        })
+        .collect();
+    let mut usable = BTreeSet::from([local]);
+    let local_id = IsisLspId::new(local, 0, 0);
+    if !top.overloaded
+        && !top
+            .lsdb
+            .l1
+            .live_get(&local_id)
+            .is_some_and(|lsa| lsa.lsp.types.ol_bits())
+    {
+        usable.extend(routers.keys().copied());
+        return Some(usable);
+    }
+
+    // SPF exempts its own root from overload. During a local overload
+    // select a stable ingress (lowest healthy edge system ID) and walk
+    // the filtered L1 graph from there without transiting the leader.
+    let ingress = top
+        .lsdb
+        .l2
+        .live()
+        .filter_map(|(id, lsa)| {
+            let sys = id.sys_id();
+            if id.is_pseudo() || sys == local || !routers.contains_key(&sys) {
+                return None;
+            }
+            let zero = IsisLspId::new(sys, 0, 0);
+            if top.lsdb.l1.live_get(&zero)?.lsp.types.ol_bits()
+                || top.lsdb.l2.live_get(&zero)?.lsp.types.ol_bits()
+            {
+                return None;
+            }
+            ReachTopology::Base
+                .entries(&lsa.lsp)
+                .any(|entry| {
+                    let neighbor = entry.neighbor_id.sys_id();
+                    neighbor != proxy && !inside.contains(&neighbor)
+                })
+                .then_some(sys)
+        })
+        .min();
+    let Some(ingress) = ingress else {
+        return Some(usable);
+    };
+    let graph = top.graph.l1.as_ref()?;
+    let root = routers[&ingress];
+    let mut seen = BTreeSet::from([root]);
+    let mut pending = vec![root];
+    while let Some(id) = pending.pop() {
+        if routers.get(&local) == Some(&id) {
+            continue;
+        }
+        if let Some(vertex) = graph.get(&id) {
+            for edge in &vertex.olinks {
+                if seen.insert(edge.to) {
+                    pending.push(edge.to);
+                }
+            }
+        }
+    }
+    usable.extend(
+        routers
+            .into_iter()
+            .filter_map(|(sys, id)| seen.contains(&id).then_some(sys)),
+    );
+    Some(usable)
 }
 
 /// L2-LSDB scan for advertised Proxy System IDs: the leader's copy (if
@@ -517,11 +605,21 @@ pub fn process_originate(isis: &mut Isis, base: Option<u32>) {
     let Some(proxy_id) = isis.config.area_proxy_sys_id else {
         return;
     };
+    // A reflected sequence is not installed in the LSDB. Keep its
+    // floor across deferred origination, scoped to this proxy identity.
+    let base = base.max(
+        isis.area_proxy
+            .pending_reclaim
+            .take()
+            .filter(|(id, _)| *id == proxy_id)
+            .map(|(_, seq)| seq),
+    );
     let hostname = isis.config.area_proxy_hostname.clone();
 
     let mut top = isis.top();
     let fragments = proxy_generate(&mut top, proxy_id, hostname, base);
     if fragments.is_empty() {
+        isis.area_proxy.pending_reclaim = base.map(|seq| (proxy_id, seq));
         return;
     }
 

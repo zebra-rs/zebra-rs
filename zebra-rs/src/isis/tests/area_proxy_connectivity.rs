@@ -73,6 +73,7 @@ fn run_l1(db: &mut Isis) {
         root.unwrap(),
         &crate::spf::SpfOpt::default(),
     ));
+    db.graph.l1 = Some(graph);
 }
 
 #[tokio::test]
@@ -131,4 +132,99 @@ async fn proxy_contributions_follow_forwarding_while_election_follows_flooding()
         );
         assert_eq!((exit, advertised), (!overloaded, !overloaded));
     }
+}
+
+#[tokio::test]
+async fn proxy_waits_for_the_first_l1_tree() {
+    let mut db = line();
+    let proxy = sys(10);
+    assert!(proxy_generate(&mut db.top(), proxy, None, None).is_empty());
+    run_l1(&mut db);
+    assert!(!proxy_generate(&mut db.top(), proxy, None, None).is_empty());
+}
+
+#[tokio::test]
+async fn overloaded_leader_is_a_leaf_from_the_ingress_edge() {
+    use isis_packet::{IsisTlvExtIpReach, IsisTlvExtIpReachEntry};
+    let mut db = isis(
+        MetricStyle::Wide,
+        vec![
+            ((0, 0), 0, vec![wide(&[(1, 0), (2, 0)])]),
+            ((1, 0), 0, vec![wide(&[(0, 0)])]),
+            ((2, 0), 0, vec![wide(&[(0, 0)])]),
+        ],
+        &[],
+    );
+    db.lsdb.l1 = std::mem::take(&mut db.lsdb.l2);
+    for link in db.links.map.values_mut() {
+        link.state.adj.l1 = link.state.adj.l2.take();
+    }
+    for n in [1, 2] {
+        insert(&mut db.lsdb.l2, n, 0, &[n + 6], 10, false);
+        let router = &mut db
+            .lsdb
+            .l1
+            .map
+            .get_mut(&IsisLspId::new(sys(n), 0, 0))
+            .unwrap()
+            .lsp;
+        router.tlvs.push(IsisTlv::ExtIpReach(IsisTlvExtIpReach {
+            entries: vec![IsisTlvExtIpReachEntry {
+                prefix: format!("192.0.2.{n}/32").parse().unwrap(),
+                metric: 10,
+                flags: isis_packet::prefix::Ipv4ControlInfo::new(),
+                subs: vec![],
+            }],
+        }));
+    }
+    for (overload, bypass) in [(false, false), (true, false), (true, true)] {
+        db.overloaded = overload;
+        let leader = &mut db
+            .lsdb
+            .l1
+            .map
+            .get_mut(&IsisLspId::new(sys(0), 0, 0))
+            .unwrap()
+            .lsp;
+        leader.types = leader.types.with_ol_bits(overload);
+        if bypass {
+            insert(&mut db.lsdb.l1, 1, 1, &[2], 10, false);
+            insert(&mut db.lsdb.l1, 2, 1, &[1], 10, false);
+        }
+        run_l1(&mut db);
+        assert_eq!(db.spf_result.l1.as_ref().unwrap().len(), 3);
+        let proxy = proxy_generate(&mut db.top(), sys(10), None, None);
+        let mut exits = BTreeSet::new();
+        let mut prefixes = BTreeSet::new();
+        for tlv in proxy.iter().flat_map(|frag| &frag.tlvs) {
+            match tlv {
+                IsisTlv::ExtIsReach(t) => {
+                    exits.extend(t.entries.iter().map(|e| e.neighbor_id.sys_id()))
+                }
+                IsisTlv::ExtIpReach(t) => {
+                    prefixes.extend(t.entries.iter().map(|e| e.prefix.to_string()))
+                }
+                _ => {}
+            }
+        }
+        let far = !overload || bypass;
+        assert!(exits.contains(&sys(7)) && prefixes.contains("192.0.2.1/32"));
+        assert_eq!(exits.contains(&sys(8)), far);
+        assert_eq!(prefixes.contains("192.0.2.2/32"), far);
+    }
+}
+
+#[tokio::test]
+async fn deferred_proxy_reclaims_the_highest_reflected_sequence() {
+    let mut db = line();
+    db.in_commit = false;
+    db.config.area_proxy_sys_id = Some(sys(10));
+    db.area_proxy.advertise_proxy_id = true;
+    process_originate(&mut db, Some(90));
+    process_originate(&mut db, Some(60));
+    let key = IsisLspId::new(sys(10), 0, 0);
+    assert!(db.lsdb.l2.live_get(&key).is_none());
+    run_l1(&mut db);
+    process_originate(&mut db, None);
+    assert_eq!(db.lsdb.l2.live_get(&key).unwrap().lsp.seq_number, 91);
 }

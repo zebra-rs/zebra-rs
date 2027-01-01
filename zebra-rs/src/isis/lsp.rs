@@ -722,6 +722,13 @@ pub fn proxy_generate(
     hostname: Option<String>,
     base: Option<u32>,
 ) -> Vec<IsisLsp> {
+    // L2 may settle first at startup. Keep the previous Proxy LSP
+    // intact until L1 SpfDone triggers refresh with a forwarding tree.
+    let inside = super::area_proxy::inside_routers(&top.lsdb.l1);
+    let Some(contributors) = super::area_proxy::contributors(top, proxy_id, &inside) else {
+        return Vec::new();
+    };
+    let usable = |sys: &IsisSysId| contributors.contains(sys);
     let level = Level::L2;
     let neighbor_id = IsisNeighborId::from_sys_id(&proxy_id, 0);
     let frag0_id = IsisLspId::from_neighbor_id(neighbor_id, 0);
@@ -757,21 +764,6 @@ pub fn proxy_generate(
             .insert(proxy_id, hostname.clone());
         anchors.push(IsisTlvHostname { hostname }.into());
     }
-
-    // Election follows flooding, but a proxy must only advertise what
-    // its area can forward to. Intersect the live connected component
-    // with the last completed L1 tree. Before SPF only self is known.
-    // A reachable LAN pseudonode does not imply its DIS is reachable.
-    let local = top.config.net.sys_id();
-    let connected = super::area_proxy::l1_reachable(&top.lsdb.l1, local);
-    let mut forwarding = BTreeSet::from([local]);
-    if let Some(tree) = &top.spf_result.l1 {
-        forwarding.extend(tree.keys().filter_map(|&id| {
-            let neighbor = top.lsp_map.l1.resolve_neighbor(id)?;
-            (neighbor.pseudo_id() == 0).then(|| neighbor.sys_id())
-        }));
-    }
-    let usable = |sys: &IsisSysId| connected.contains(sys) && forwarding.contains(sys);
 
     // SR-MPLS capability merge (§5.3.2): the Proxy LSP advertises an
     // SRGB only when every usable inside router advertises one with an
@@ -859,7 +851,7 @@ pub fn proxy_generate(
     // ride along only when their L-Flag is unset (§5.3.5) — a
     // locally-significant SID is meaningless once the adjacency is
     // re-attributed to the proxy node. TE sub-TLVs are not copied.
-    let inside = super::area_proxy::inside_routers(top.lsdb.get(&Level::L1));
+
     let mut outside: BTreeMap<IsisNeighborId, (u32, Vec<neigh::IsisSubTlv>)> = BTreeMap::new();
     for (_, lsa) in top.lsdb.get(&Level::L2).iter() {
         if lsa.lsp.hold_time == 0 || !usable(&lsa.lsp.lsp_id.sys_id()) {
