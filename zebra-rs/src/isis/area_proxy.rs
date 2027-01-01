@@ -415,9 +415,10 @@ fn select_group(
         .filter(|&sys| edge_overloaded(top, sys))
         .collect();
     let healthy: BTreeSet<_> = edges.difference(&overloaded).copied().collect();
-    // Evaluate ordinary components once. Overloaded edges can share
-    // a component when they can reach its healthy root in both directions.
-    let mut remaining = edges.clone();
+    // Healthy roots in the same component have identical reachability.
+    // An overloaded endpoint can belong to several overlapping groups,
+    // so only deduplicate healthy roots.
+    let mut remaining_healthy = healthy.clone();
     let mut routers = BTreeSet::new();
     let mut exits = BTreeSet::new();
     let mut best = (0, 0, 0, 0, 0);
@@ -427,12 +428,13 @@ fn select_group(
         .intersection(active)
         .chain(overloaded.difference(active));
     for ingress in healthy.iter().chain(leaves_by_priority) {
-        if !remaining.contains(ingress) {
+        let leaf_root = overloaded.contains(ingress);
+        if !leaf_root && !remaining_healthy.contains(ingress) {
             continue;
         }
-        // An overloaded-only group cannot beat an active healthy exit.
-        let leaf_root = overloaded.contains(ingress);
-        if leaf_root && best.0 > 0 {
+        // No leaf group can improve on an active healthy exit or a
+        // group that already contains every overloaded edge.
+        if leaf_root && (best.0 > 0 || exits.is_superset(&overloaded)) {
             break;
         }
         let root = *vertices.get(ingress)?;
@@ -443,7 +445,7 @@ fn select_group(
         if leaf_root {
             // Mutual reachability through an overloaded root is not
             // transitive. Admit only leaves that can reach every peer.
-            members.retain(|sys| remaining.contains(sys));
+            members.retain(|sys| overloaded.contains(sys));
             let peers = members.clone();
             for peer in peers.intersection(active).chain(peers.difference(active)) {
                 if peer == ingress || !members.contains(peer) {
@@ -454,9 +456,10 @@ fn select_group(
                 let reverse = walk(id, true);
                 members.retain(|sys| forward.contains(sys) && reverse.contains(sys));
             }
-        }
-        for sys in &members {
-            remaining.remove(sys);
+        } else {
+            for sys in &members {
+                remaining_healthy.remove(sys);
+            }
         }
         let working = members
             .intersection(&healthy)

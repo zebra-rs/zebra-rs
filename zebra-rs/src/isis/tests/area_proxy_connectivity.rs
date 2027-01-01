@@ -600,3 +600,23 @@ async fn overloaded_edge_needs_a_return_path_to_the_working_edge() {
     insert(&mut db.lsdb.l2, 2, 1, &[1], 10, false);
     check_proxy(&mut db, &[0, 1, 2, 3], &[7, 8]);
 }
+
+/// Edge 1 fits both {0, 1} and {1, 2, 3}. Trying the smaller group
+/// first must leave it available to the larger group.
+#[tokio::test]
+async fn overloaded_edge_can_fit_in_more_than_one_group() {
+    for zero_overloaded in [true, false] {
+        let mut db = star();
+        run_l1(&mut db);
+        for (n, to) in [(0, &[1][..]), (1, &[0, 2, 3]), (2, &[1, 3]), (3, &[1, 2])] {
+            let overloaded = n != 0 || zero_overloaded;
+            // Also try a non-overloaded root with a drained outside link.
+            let metric = if overloaded { 10 } else { 0xffffff };
+            insert(&mut db.lsdb.l1, n, 0, to, 10, overloaded);
+            insert(&mut db.lsdb.l2, n, 0, &[n + 6], metric, overloaded);
+            add_prefix(&mut db, n);
+        }
+        db.overloaded = zero_overloaded;
+        check_proxy(&mut db, &[1, 2, 3], &[7, 8, 9]);
+    }
+}
