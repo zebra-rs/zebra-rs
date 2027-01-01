@@ -410,18 +410,18 @@ pub fn selected_changes(
         BmpFamily::LabelV4 => of(None, &mut shard.v4lu, wanted, &mut tell),
         BmpFamily::LabelV6 => of(None, &mut shard.v6lu, wanted, &mut tell),
         BmpFamily::VpnV4 => {
-            for rd in std::mem::take(&mut shard.bmp_vpn4.touched_selected) {
-                if let Some(table) = shard.v4vpn.get_mut(&rd) {
-                    of(Some(rd), table, wanted, &mut tell);
-                }
-            }
+            drain_touched(
+                &mut shard.bmp_vpn4.touched_selected,
+                &mut shard.v4vpn,
+                |rd, table| of(Some(rd), table, wanted, &mut tell),
+            );
         }
         BmpFamily::VpnV6 => {
-            for rd in std::mem::take(&mut shard.bmp_vpn6.touched_selected) {
-                if let Some(table) = shard.v6vpn.get_mut(&rd) {
-                    of(Some(rd), table, wanted, &mut tell);
-                }
-            }
+            drain_touched(
+                &mut shard.bmp_vpn6.touched_selected,
+                &mut shard.v6vpn,
+                |rd, table| of(Some(rd), table, wanted, &mut tell),
+            );
         }
         // Not the shard's ([`held`](super::held)).
         BmpFamily::Evpn
@@ -470,18 +470,18 @@ pub fn candidate_changes(
         BmpFamily::LabelV4 => of(None, &mut shard.v4lu, wanted, &mut tell),
         BmpFamily::LabelV6 => of(None, &mut shard.v6lu, wanted, &mut tell),
         BmpFamily::VpnV4 => {
-            for rd in std::mem::take(&mut shard.bmp_vpn4.touched_candidates) {
-                if let Some(table) = shard.v4vpn.get_mut(&rd) {
-                    of(Some(rd), table, wanted, &mut tell);
-                }
-            }
+            drain_touched(
+                &mut shard.bmp_vpn4.touched_candidates,
+                &mut shard.v4vpn,
+                |rd, table| of(Some(rd), table, wanted, &mut tell),
+            );
         }
         BmpFamily::VpnV6 => {
-            for rd in std::mem::take(&mut shard.bmp_vpn6.touched_candidates) {
-                if let Some(table) = shard.v6vpn.get_mut(&rd) {
-                    of(Some(rd), table, wanted, &mut tell);
-                }
-            }
+            drain_touched(
+                &mut shard.bmp_vpn6.touched_candidates,
+                &mut shard.v6vpn,
+                |rd, table| of(Some(rd), table, wanted, &mut tell),
+            );
         }
         BmpFamily::Evpn
         | BmpFamily::MupV4
@@ -540,6 +540,27 @@ pub struct VpnWatch {
     pub touched_candidates: BTreeSet<RouteDistinguisher>,
 }
 
+// A final withdrawal can still be pending in either BMP journal.
+fn disposable<P: Prefix>(table: &LocalRibTable<P>) -> bool {
+    table.0.is_empty() && table.1.is_empty() && table.4.is_empty() && table.5.is_empty()
+}
+
+/// Read one journal, keeping the table until both have been drained.
+fn drain_touched<P: Prefix>(
+    touched: &mut BTreeSet<RouteDistinguisher>,
+    tables: &mut BTreeMap<RouteDistinguisher, LocalRibTable<P>>,
+    mut read: impl FnMut(RouteDistinguisher, &mut LocalRibTable<P>),
+) {
+    for rd in std::mem::take(touched) {
+        if let Some(table) = tables.get_mut(&rd) {
+            read(rd, table);
+            if disposable(table) {
+                tables.remove(&rd);
+            }
+        }
+    }
+}
+
 impl VpnWatch {
     /// The table of `rd` among `tables`, to write it: made when it is
     /// not there, and then noting what the others note.
@@ -548,12 +569,7 @@ impl VpnWatch {
         tables: &'a mut BTreeMap<RouteDistinguisher, LocalRibTable<P>>,
         rd: RouteDistinguisher,
     ) -> &'a mut LocalRibTable<P> {
-        if self.selected {
-            self.touched_selected.insert(rd);
-        }
-        if self.candidates && !self.paused {
-            self.touched_candidates.insert(rd);
-        }
+        self.touch(rd);
         tables.entry(rd).or_insert_with(|| {
             let mut table = LocalRibTable::default();
             table.4.set_enabled(self.selected);
@@ -561,6 +577,42 @@ impl VpnWatch {
             table.5.pause(self.paused);
             table
         })
+    }
+
+    fn touch(&mut self, rd: RouteDistinguisher) {
+        if self.selected {
+            self.touched_selected.insert(rd);
+        }
+        if self.candidates && !self.paused {
+            self.touched_candidates.insert(rd);
+        }
+    }
+
+    /// A withdrawal or a recheck can only change an existing table.
+    pub fn existing<'a, P>(
+        &mut self,
+        tables: &'a mut BTreeMap<RouteDistinguisher, LocalRibTable<P>>,
+        rd: &RouteDistinguisher,
+    ) -> Option<&'a mut LocalRibTable<P>> {
+        let table = tables.get_mut(rd)?;
+        self.touch(*rd);
+        Some(table)
+    }
+
+    pub fn select<P: Prefix + Copy>(
+        &mut self,
+        tables: &mut BTreeMap<RouteDistinguisher, LocalRibTable<P>>,
+        rd: &RouteDistinguisher,
+        prefix: P,
+    ) -> Vec<BgpRib> {
+        let Some(table) = self.existing(tables, rd) else {
+            return Vec::new();
+        };
+        let selected = table.select_best_path(prefix);
+        if disposable(table) {
+            tables.remove(rd);
+        }
+        selected
     }
 
     /// What the tables note: the selected paths, the candidate paths.
@@ -572,7 +624,7 @@ impl VpnWatch {
     /// Have `tables` note what [`watch`] says. Nothing when that is what
     /// they note already: the tables are many, and this is asked at
     /// every commit.
-    fn set<P>(
+    fn set<P: Prefix>(
         &mut self,
         tables: &mut BTreeMap<RouteDistinguisher, LocalRibTable<P>>,
         selected: bool,
@@ -583,11 +635,12 @@ impl VpnWatch {
         }
         self.selected = selected;
         self.candidates = candidates;
-        for table in tables.values_mut() {
+        tables.retain(|_, table| {
             table.4.set_enabled(selected);
             table.5.set_enabled(candidates);
             table.5.pause(self.paused);
-        }
+            !disposable(table)
+        });
         if !selected {
             self.touched_selected.clear();
         }
@@ -912,7 +965,8 @@ mod tests {
         watch.set(&mut tables, false, false);
         watch.pause(&mut tables, true);
         watch.set(&mut tables, false, true);
-        assert!(!tables[&red].5.is_recording());
+        assert!(!tables.contains_key(&red));
+        assert!(!tables[&blue].5.is_recording());
         watch
             .table(&mut tables, green)
             .update(net("10.0.0.0/24"), path(0));
@@ -996,8 +1050,7 @@ mod tests {
 
     /// Each way the shard has into a VPN table says by itself that the
     /// table was written: a path taken out and a selection run again
-    /// are not always behind a path put in. And each makes the table
-    /// that is not there yet one that notes.
+    /// are not always behind a path put in.
     #[test]
     fn every_way_into_a_vpn_table_says_it_was_written() {
         let mut shard = BgpShard::default();
@@ -1035,15 +1088,14 @@ mod tests {
         assert_eq!(shard.bmp_vpn6.touched_selected, BTreeSet::from([red]));
         forget(&mut shard);
 
-        // A table that either is the first to ask for.
+        assert!(shard.v4vpn.is_empty() && shard.v6vpn.is_empty());
+
+        // Neither operation should create or journal a missing table.
         shard.remove(Some(blue), prefix, 0, 1);
         shard.select_best_path_vpn(&green, prefix);
         shard.remove_v6vpn(blue, prefix6, 0, 1);
         shard.select_best_path_vpn_v6(&green, prefix6);
-        for made in [blue, green] {
-            let (table, table6) = (&shard.v4vpn[&made], &shard.v6vpn[&made]);
-            assert!(table.4.is_enabled() && table.5.is_recording(), "{made}");
-            assert!(table6.4.is_enabled() && table6.5.is_recording(), "{made}");
-        }
+        assert!(shard.v4vpn.is_empty() && shard.v6vpn.is_empty());
+        assert!(no_selected_changed(&shard) && no_candidate_changed(&shard));
     }
 }

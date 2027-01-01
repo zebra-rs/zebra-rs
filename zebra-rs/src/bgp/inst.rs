@@ -7921,11 +7921,15 @@ impl Bgp {
                 self.shard.v6lu.select_best_path(*p)
             }
             NhtDep::V4vpn(rd, p) => {
-                flipped = self.shard.vpn4(*rd).set_nexthop_state(*p, nh, state);
+                if let Some(table) = self.shard.bmp_vpn4.existing(&mut self.shard.v4vpn, rd) {
+                    flipped = table.set_nexthop_state(*p, nh, state);
+                }
                 self.shard.select_best_path_vpn(rd, *p)
             }
             NhtDep::V6vpn(rd, p) => {
-                flipped = self.shard.vpn6(*rd).set_nexthop_state(*p, nh, state);
+                if let Some(table) = self.shard.bmp_vpn6.existing(&mut self.shard.v6vpn, rd) {
+                    flipped = table.set_nexthop_state(*p, nh, state);
+                }
                 self.shard.select_best_path_vpn_v6(rd, *p)
             }
             // An EVPN Type-5 route is not withdrawn for want of a next hop

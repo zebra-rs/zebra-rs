@@ -4759,7 +4759,7 @@ impl BgpVrf {
                 let empty = if let Some(table) = self.local_rib.mup.get_mut(&rd) {
                     table.cands.remove(&prefix);
                     table.selected.remove(&prefix);
-                    table.cands.is_empty() && table.selected.is_empty()
+                    table.is_empty()
                 } else {
                     false
                 };
