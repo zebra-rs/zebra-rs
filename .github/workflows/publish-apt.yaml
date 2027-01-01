@@ -149,5 +149,17 @@ jobs:
           TAG: ${{ steps.repo.outputs.tag }}
         run: |
           cd repo
-          gh release upload "$TAG" \
-            Packages Packages.gz Release Release.gpg InRelease *.deb --clobber
+          # A single HTTP 500 from GitHub failed the whole nightly run on
+          # 2026-12-30. --clobber replaces what an earlier attempt uploaded,
+          # so the same upload can simply run again.
+          n=1
+          until gh release upload "$TAG" \
+            Packages Packages.gz Release Release.gpg InRelease *.deb --clobber; do
+            if [ "$n" -ge 4 ]; then
+              echo "::error::upload to $TAG failed after $n attempts"
+              exit 1
+            fi
+            echo "upload attempt $n failed; retrying in $((n * 15))s..."
+            sleep $((n * 15))
+            n=$((n + 1))
+          done
