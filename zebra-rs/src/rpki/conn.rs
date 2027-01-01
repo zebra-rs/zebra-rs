@@ -24,6 +24,7 @@ use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
+use crate::bgp::auth::rollover::{AoKeys, Rollover};
 use crate::bgp::auth::{self, ResolvedAoKey};
 use crate::context::ProtoContext;
 use crate::rib::api::VrfHold;
@@ -106,6 +107,9 @@ pub enum ConnCmd {
     Send(Packet),
     /// Send this, then close.
     Close(Packet),
+    /// The TCP-AO keys the key chain has now, for an open connection that
+    /// was made under one of it.
+    Keys(AoKeys),
     /// Keep this until the socket is closed, and drop it then. The
     /// connection's VRF is about to be deleted, and its device stays
     /// while this is held: the close that follows still reaches the
@@ -393,6 +397,11 @@ async fn serve(
     }
 
     let (mut rd, mut wr) = stream.into_split();
+    let fd = rd.as_ref().as_raw_fd();
+    let mut ao = dial.ao.map(|key| {
+        let name = dial.remote.to_string();
+        Rollover::new(name, dial.remote.ip(), key, Default::default())
+    });
     let mut buf = BytesMut::with_capacity(READ_CHUNK);
     let mut reading = true;
     let lost = loop {
@@ -405,6 +414,13 @@ async fn serve(
                     }
                 }
                 Some(ConnCmd::Hold(hold)) => held.push(hold),
+                Some(ConnCmd::Keys(keys)) => {
+                    if let Some(ao) = &mut ao
+                        && let Err(why) = ao.want(fd, keys)
+                    {
+                        break why;
+                    }
+                }
                 Some(ConnCmd::Close(packet)) => {
                     // Best effort: the session is over either way. The
                     // read side is drained for a moment, so that the
@@ -445,6 +461,13 @@ async fn serve(
                     }
                 }
                 Err(e) => break format!("read failed: {e}"),
+            },
+            polled = async {
+                let ao = ao.as_mut().unwrap();
+                ao.due().await;
+                ao.poll(fd)
+            }, if ao.is_some() => if let Err(why) = polled {
+                break why;
             },
         }
     };
@@ -925,6 +948,69 @@ mod tests {
             send_id: 5,
             recv_id: 6,
             include_tcp_options: true,
+        }
+    }
+
+    /// It goes over to another key with the cache, and PDUs pass as before.
+    /// One it cannot go over to ends it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn an_open_connection_changes_its_tcp_ao_key() {
+        let Some(listener) = keyed_listener("secret", true) else {
+            return;
+        };
+        let (events, mut rx) = mpsc::channel(EVENT_QUEUE);
+        let dial = Dial {
+            ao: Some(key("secret")),
+            ..to(listener.local_addr().unwrap())
+        };
+        let tx = tcp(parked_rib())(7, dial, events);
+        let (mut cache, _) = in_time(listener.accept()).await.unwrap();
+        assert!(matches!(next(&mut rx).await, (7, ConnEvent::Open)));
+
+        let next_key = ResolvedAoKey {
+            send_id: 7,
+            recv_id: 8,
+            ..key("next")
+        };
+        let only = |key: &ResolvedAoKey| AoKeys {
+            key: key.clone(),
+            accept: vec![key.clone()],
+        };
+        // The cache has each key with the IDs the other way round.
+        let of_cache = |key: &ResolvedAoKey| ResolvedAoKey {
+            send_id: key.recv_id,
+            recv_id: key.send_id,
+            ..key.clone()
+        };
+        let fd = cache.as_raw_fd();
+        let local = "127.0.0.1".parse().unwrap();
+        let was = of_cache(&key("secret"));
+        let mut rollover = Rollover::new("cache".into(), local, was, Default::default());
+        tx.send(ConnCmd::Keys(only(&next_key))).unwrap();
+        rollover.want(fd, only(&of_cache(&next_key))).unwrap();
+        for _ in 0..30 {
+            tx.send(ConnCmd::Send(v1(Pdu::ResetQuery))).unwrap();
+            let mut query = [0u8; 8];
+            in_time(cache.read_exact(&mut query)).await.unwrap();
+            cache.write_all(&bytes(&v1(Pdu::CacheReset))).await.unwrap();
+            assert!(matches!(next(&mut rx).await, (7, ConnEvent::Pdus(_))));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        rollover.poll(fd).unwrap();
+        // The cache has only the new key now, and is understood.
+        auth::del_tcp_ao_key(fd, local, 6, 5).expect_err("the old key is off");
+        tx.send(ConnCmd::Send(v1(Pdu::ResetQuery))).unwrap();
+        in_time(cache.read_exact(&mut [0u8; 8])).await.unwrap();
+
+        let same_ids = ResolvedAoKey {
+            key_material: b"other".to_vec(),
+            ..next_key
+        };
+        tx.send(ConnCmd::Keys(only(&same_ids))).unwrap();
+        match next(&mut rx).await {
+            (7, ConnEvent::Lost(why)) => assert!(why.contains("cannot be used"), "{why}"),
+            other => panic!("{other:?}"),
         }
     }
 

@@ -751,7 +751,8 @@ passed over.
 | Change | What happens |
 | --- | --- |
 | `address`, `port` or `vrf` | It is another cache now. The session starts over and asks for everything. The VRPs the old one sent stay in use until the new answer is complete. |
-| `source-address`, `tcp-ao`, a key in the key chain | Another way to the same cache. The connection is closed and made again, and asks only for what changed. |
+| another key in the key chain, with IDs of its own | The connection [goes over to it](#tcp-ao) and stays open. |
+| `source-address`, `tcp-ao`, a key that keeps an ID of the old one | Another way to the same cache. The connection is closed and made again, and asks only for what changed. |
 | an interval | In use from the commit on (above). The session is not touched. |
 | the cache is deleted | Its VRPs go at once, except those another cache or the static configuration also has. |
 
@@ -827,9 +828,13 @@ no key TCP-AO can use, the cache is
 `idle (key-chain RTR has no usable key)`, and it is dialed as soon as
 there is one. The key in use is the one with the lowest ID of those in
 their [lifetime](ch-08-16-ospf-authentication.md#key-lifetimes), as for a
-BGP neighbor. A changed key, and one that takes over from another, closes
-the connection and makes it again under the new one; keys are not rolled
-over inside a connection.
+BGP neighbor. When another one takes over, an open connection goes over to
+it as a BGP session does ([Key
+rollover](ch-02-02-tcp-authentication.md#key-rollover)), if the cache can
+do the same and the key has a `send-id` and a `recv-id` of its own.
+Otherwise the connection is closed and made again under the new key: at
+once when an ID is the same, and after three minutes when the cache has not
+changed.
 
 `show rpki cache` names the key chain and the key's two IDs. The key
 itself is not shown, logged or traced.

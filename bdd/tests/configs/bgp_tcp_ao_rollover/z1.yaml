@@ -1,0 +1,51 @@
+key-chains:
+  key-chain:
+  - name: KEYS
+    key:
+    - key-id: 1
+      crypto-algorithm: hmac-sha-1
+      send-id: 101
+      recv-id: 101
+      key-string:
+        keystring: "first-secret"
+    - key-id: 2
+      crypto-algorithm: hmac-sha-256
+      send-id: 102
+      recv-id: 102
+      key-string:
+        keystring: "second-secret"
+vrf:
+- name: red
+interface:
+- if-name: eth2
+  ipv4:
+    address: 10.0.12.1/30
+- if-name: eth3
+  vrf: red
+  ipv4:
+    address: 10.0.13.1/30
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 1.1.1.1
+    neighbor:
+    - remote-address: 10.0.12.2
+      remote-as: 65002
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      tcp-ao:
+        key-chain: KEYS
+    vrf:
+    - name: red
+      rd: 65001:1
+      neighbor:
+      - remote-address: 10.0.13.2
+        remote-as: 65003
+        tcp-ao:
+          key-chain: KEYS
+        afi-safi:
+        - name: ipv4
+          enabled: true

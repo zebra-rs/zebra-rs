@@ -9,6 +9,9 @@
 use std::io;
 use std::net::IpAddr;
 
+pub mod rollover;
+use rollover::{AoKeys, can_follow};
+
 #[cfg(target_os = "linux")]
 use std::{mem, os::fd::RawFd};
 
@@ -529,12 +532,9 @@ pub struct ResolvedAoKey {
 impl AoConfig {
     /// Resolve `(key-chain name, include-tcp-options)` against the
     /// policy-driven snapshot, at `now`. Picks the lowest key-id of the
-    /// keys `now` is in the lifetime of. The policy actor sends the
-    /// chain again when that changes, and a connection made under
-    /// another key is then reset: in-band rollover via RNextKeyID is a
-    /// follow-up. Returns `None` if the chain is missing, has no
-    /// key, or the chosen key lacks an algorithm BGP can speak,
-    /// SendID or RecvID.
+    /// keys `now` is in the lifetime of. Returns `None` if the chain is
+    /// missing, has no key, or the chosen key lacks an algorithm BGP can
+    /// speak, SendID or RecvID.
     pub fn resolve(
         &self,
         key_chains: &std::collections::BTreeMap<String, crate::policy::KeyChain>,
@@ -542,14 +542,32 @@ impl AoConfig {
     ) -> Option<ResolvedAoKey> {
         let chain = key_chains.get(&self.key_chain)?;
         let (_, key) = *chain.send_keys(now).first()?;
-        let alg_name = tcp_ao_alg_from_policy(key.algo?)?;
-        let send_id = key.send_id?;
-        let recv_id = key.recv_id?;
+        self.of(key)
+    }
+
+    /// [`Self::resolve`], with the keys to accept. The policy actor sends
+    /// the chain again when either changes, and an open connection then
+    /// follows ([`rollover`]).
+    pub fn keys(
+        &self,
+        key_chains: &std::collections::BTreeMap<String, crate::policy::KeyChain>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Option<AoKeys> {
+        let key = self.resolve(key_chains, now)?;
+        let accept = key_chains.get(&self.key_chain)?.accept_keys(now);
+        Some(AoKeys {
+            key,
+            accept: accept.iter().filter_map(|(_, key)| self.of(key)).collect(),
+        })
+    }
+
+    /// `key` as TCP-AO uses it.
+    fn of(&self, key: &crate::policy::Key) -> Option<ResolvedAoKey> {
         Some(ResolvedAoKey {
-            alg_name,
+            alg_name: tcp_ao_alg_from_policy(key.algo?)?,
             key_material: key.key_material.clone(),
-            send_id,
-            recv_id,
+            send_id: key.send_id?,
+            recv_id: key.recv_id?,
             include_tcp_options: self.include_tcp_options,
         })
     }
@@ -753,21 +771,35 @@ pub fn sync_listener_ao(
 /// session ([`adopt_key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AoAdopted {
-    /// Nothing: the key is the same, or the next connection takes it.
+    /// Nothing: the key is the same, the session goes over to it, or the
+    /// next connection takes it.
     Nothing,
     /// `Event::Start`: the neighbor waited for a key and now has one.
     Start,
-    /// A reset: what connection there is has another key, or none.
+    /// A reset: what connection there is has another key, or none, and
+    /// cannot go over to this one.
     Reset,
 }
 
-/// Make `key` the one the connections of `peer` are made under.
-pub fn adopt_key(peer: &mut super::peer::Peer, key: Option<ResolvedAoKey>) -> AoAdopted {
+/// Have the connections of `peer` made under the key of `keys`, and the
+/// session that is there go over to it. One that is still being set up is
+/// made again instead.
+pub fn adopt_key(peer: &mut super::peer::Peer, keys: Option<AoKeys>) -> AoAdopted {
     use super::peer::State;
     let waited = peer.ao_key_pending() && peer.state == State::Active;
+    let key = keys.as_ref().map(|keys| keys.key.clone());
     let changed = peer.config.transport.resolved_ao_key != key;
-    peer.config.transport.resolved_ao_key = key;
+    let had = std::mem::replace(&mut peer.config.transport.resolved_ao_key, key);
     let pending = peer.ao_key_pending();
+    if peer.state == State::Established
+        && let (Some(had), Some(keys)) = (&had, &keys)
+        && can_follow(had, &keys.key)
+    {
+        // Also when they are what was sent last: that may have been to an
+        // earlier connection.
+        peer.ao_keys.send_replace(Some(keys.clone()));
+        return AoAdopted::Nothing;
+    }
     if changed && pending {
         tracing::warn!(
             peer = %peer.display_name(),

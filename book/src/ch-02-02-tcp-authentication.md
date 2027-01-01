@@ -200,17 +200,40 @@ kernel limits the memory for the keys of a socket (`net.core.optmem_max`;
 is no room for a key, the log has `TCP-AO setsockopt on listener failed`,
 and no connection from those addresses is taken.
 
-A change of the key resets the session, which comes back under the new
-one.
-
 #### Key rollover
 
 The keys of the chain can have a
-[lifetime](ch-08-16-ospf-authentication.md#key-lifetimes). A session is
-under one key: of those in their lifetime the one with the lowest key ID.
-When that changes, the session is reset and made again under the next
-key, on both ends at the time the lifetimes say. TCP-AO's own way of
-changing keys inside a connection (RFC 5925 RNextKeyID) is not used.
+[lifetime](ch-08-16-ospf-authentication.md#key-lifetimes). A session uses
+one key: of those in their lifetime the one with the lowest key ID. When
+that changes, by a lifetime or by a commit, an established session goes
+over to the other key without a reset (RFC 5925 RNextKeyID). Each end asks
+for its new key in what it sends, and the other one signs with it from
+then on, if it has it. The two ends need not change at the same time:
+until both have, the session goes on under the old key.
+
+```
+  TCP-AO: key-chain BGP-AO, send-id 102, recv-id 102
+  TCP-AO key change: still under send-id 101, recv-id 101 until the neighbor changes
+```
+
+To change a key by hand, add the new one with a higher key ID on both
+routers, then delete the old one on each.
+
+- **Give the new key a `send-id` and a `recv-id` of its own.** A connection
+  cannot have two keys with the same one. With the IDs of the old key, as
+  when only the key string is changed, the session is reset and comes back
+  under the new key.
+- **The old key is not kept for good.** While the key chain accepts it, a
+  session may stay under it. When its lifetime has ended or it is deleted,
+  the neighbor has three minutes more to change. Then the session is reset,
+  and comes back when the neighbor has the new key.
+- **A new connection is under the key in use, and no other.** A session
+  that goes down for another reason in the middle of a change comes back
+  when both ends use the same key.
+- A session that is not established yet is made again under the new key,
+  and so is one whose `tcp-ao` names another key chain.
+
+Releases up to v26.12.5 reset the session at each change of key.
 
 ## Troubleshooting
 
