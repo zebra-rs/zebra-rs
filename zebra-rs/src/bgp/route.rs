@@ -3671,6 +3671,10 @@ pub struct LocalRibEvpnTable {
 }
 
 impl LocalRibEvpnTable {
+    pub fn is_empty(&self) -> bool {
+        self.cands.is_empty() && self.selected.is_empty()
+    }
+
     /// The paths to `prefix`.
     pub fn candidates(&self, prefix: &EvpnPrefix) -> &[BgpRib] {
         self.cands.get(prefix).map(Vec::as_slice).unwrap_or(&[])
@@ -3796,6 +3800,10 @@ pub struct LocalRibMupTable {
 }
 
 impl LocalRibMupTable {
+    pub fn is_empty(&self) -> bool {
+        self.cands.is_empty() && self.selected.is_empty()
+    }
+
     pub fn update(&mut self, prefix: MupPrefix, rib: BgpRib) -> (Vec<BgpRib>, Vec<BgpRib>, u32) {
         let cands = self.cands.entry(prefix.clone()).or_default();
 
@@ -4690,7 +4698,7 @@ impl LocalRib {
             return Vec::new();
         };
         let selected = table.select_best_path(prefix);
-        if table.cands.is_empty() && table.selected.is_empty() {
+        if table.is_empty() {
             self.evpn.remove(rd);
         }
         self.bmp_evpn_selected_now(rd, prefix, was);
@@ -4808,7 +4816,7 @@ impl LocalRib {
             return Vec::new();
         };
         let selected = table.select_best_path(prefix);
-        if table.cands.is_empty() && table.selected.is_empty() {
+        if table.is_empty() {
             self.mup.remove(rd);
         }
         self.bmp_mup_selected_now(rd, prefix, was);
@@ -33913,7 +33921,7 @@ mod tests {
         let empty = if let Some(table) = tables.get_mut(&rd) {
             table.cands.remove(&prefix);
             table.selected.remove(&prefix);
-            table.cands.is_empty() && table.selected.is_empty()
+            table.is_empty()
         } else {
             false
         };
