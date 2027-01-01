@@ -3148,18 +3148,45 @@ pub fn open_asn(packet: &OpenPacket) -> u32 {
     }
 }
 
-/// RFC 4271 §6.8 — which side's connection survives. The connection
-/// initiated by the higher-BGP-Identifier endpoint wins. On a tie
-/// (misconfig — duplicate BGP IDs) we deterministically keep the
-/// passive side so both ends converge on the same choice.
-pub fn collision_winner(local_id: Ipv4Addr, remote_id: Ipv4Addr) -> Role {
-    let local = u32::from(local_id);
-    let remote = u32::from(remote_id);
-    if local > remote {
+/// RFC 4271 §6.8 and RFC 6286 §2.3: keep the connection initiated
+/// by the speaker with the greater identifier, breaking an eBGP tie
+/// with the AS numbers visible to both speakers.
+fn collision_winner(
+    local_id: Ipv4Addr,
+    remote_id: Ipv4Addr,
+    local_as: u32,
+    remote_as: u32,
+) -> Role {
+    if (local_id, local_as) > (remote_id, remote_as) {
         Role::Active
     } else {
         Role::Passive
     }
+}
+
+/// Compare at the same width on both ends. With a two-octet peer,
+/// an unmappable ASN appears in My AS as AS_TRANS (RFC 6793 §3).
+/// Use the arriving OPEN here, before we have recorded its capabilities.
+fn open_collision_winner(
+    peer: &Peer,
+    remote_id: Ipv4Addr,
+    remote_as: u32,
+    remote_cap: &BgpCap,
+) -> Role {
+    let as4 = peer.cap_send.as4.is_some() && remote_cap.as4.is_some();
+    let visible = |asn: u32| {
+        if as4 {
+            asn
+        } else {
+            u32::from(u16::try_from(asn).unwrap_or(AS_TRANS))
+        }
+    };
+    collision_winner(
+        peer.local_identifier.unwrap_or(peer.router_id),
+        remote_id,
+        visible(peer.open_local_as()),
+        visible(remote_as),
+    )
 }
 
 /// Send a NOTIFICATION on the collision conn's packet_tx and drop the
@@ -3458,8 +3485,7 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
     // peer's BGP Identifier (just learned) tells us which side's
     // connection should survive.
     if let Some(mut collision) = peer.collision.take() {
-        let local_id = peer.local_identifier.unwrap_or(peer.router_id);
-        let winner_role = collision_winner(local_id, remote_id);
+        let winner_role = open_collision_winner(peer, remote_id, asn, &packet.bgp_cap);
         let arriving_role = match conn {
             ConnTag::Primary => peer.primary_role.unwrap_or(Role::Active),
             ConnTag::Collision => collision.role,
@@ -3698,10 +3724,7 @@ pub fn fsm_bgp_keepalive(peer: &mut Peer, conn: ConnTag) -> State {
         State::OpenConfirm
             if peer.collision.as_ref().is_some_and(|collision| {
                 collision.role
-                    == collision_winner(
-                        peer.local_identifier.unwrap_or(peer.router_id),
-                        peer.remote_id,
-                    )
+                    == open_collision_winner(peer, peer.remote_id, peer.remote_as, &peer.cap_recv)
             }) =>
         {
             peer.held_keepalive = peer.primary_conn_id;
@@ -5511,30 +5534,50 @@ mod collision_tests {
     #[test]
     fn higher_local_id_keeps_active_connection() {
         // local 10.0.0.2 > remote 10.0.0.1 → our active connect wins.
-        let winner = collision_winner(Ipv4Addr::new(10, 0, 0, 2), Ipv4Addr::new(10, 0, 0, 1));
+        let winner = collision_winner(
+            Ipv4Addr::new(10, 0, 0, 2),
+            Ipv4Addr::new(10, 0, 0, 1),
+            65001,
+            65002,
+        );
         assert_eq!(winner, Role::Active);
     }
 
     #[test]
     fn lower_local_id_keeps_passive_connection() {
         // local 10.0.0.1 < remote 10.0.0.2 → peer-initiated wins.
-        let winner = collision_winner(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let winner = collision_winner(
+            Ipv4Addr::new(10, 0, 0, 1),
+            Ipv4Addr::new(10, 0, 0, 2),
+            65002,
+            65001,
+        );
         assert_eq!(winner, Role::Passive);
     }
 
     #[test]
-    fn tie_breaks_to_passive_deterministically() {
-        // Equal IDs is misconfig; both ends pick `Passive` so they
-        // agree on which connection to drop.
-        let winner = collision_winner(Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 1));
-        assert_eq!(winner, Role::Passive);
+    fn equal_identifiers_keep_the_higher_asns_dial_at_both_ends() {
+        let id = Ipv4Addr::new(10, 0, 0, 1);
+        assert_eq!(
+            collision_winner(id, id, 4_200_000_001, 4_200_000_000),
+            Role::Active
+        );
+        assert_eq!(
+            collision_winner(id, id, 4_200_000_000, 4_200_000_001),
+            Role::Passive
+        );
     }
 
     #[test]
     fn comparison_is_unsigned_big_endian() {
         // 192.0.2.1 (u32=0xC0_00_02_01) > 1.2.3.4 (u32=0x01_02_03_04)
         // — guard against accidental signed compare flipping the sign.
-        let winner = collision_winner(Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(1, 2, 3, 4));
+        let winner = collision_winner(
+            Ipv4Addr::new(192, 0, 2, 1),
+            Ipv4Addr::new(1, 2, 3, 4),
+            65001,
+            65002,
+        );
         assert_eq!(winner, Role::Active);
     }
 }
@@ -6413,6 +6456,53 @@ mod fsm_idle_hold_tests {
         );
         assert!(peer.collision.is_some(), "parked conn stays parked");
         assert_eq!(sent_notifications(&peer), 0, "no Cease on a deferral");
+    }
+
+    #[tokio::test]
+    async fn equal_ids_use_the_open_asn_for_both_open_and_keepalive() {
+        // A two-octet neighbor sees our AS as 23456. Exercise both
+        // sides of that boundary and the mirror case with AS4 off here.
+        for (local_as, local_as4, remote_as, remote_as4, remote_wins) in [
+            (4_200_000_001, true, 4_200_000_000, true, false),
+            (4_200_000_001, true, 4_200_000_002, true, true),
+            (4_200_000_001, true, 65002, false, true),
+            (4_200_000_001, true, 100, false, false),
+            (65002, false, 4_200_000_001, true, false),
+            (65002, true, 4_200_000_001, true, true),
+        ] {
+            let (mut peer, primary, parked) = peer_with_collision();
+            peer.peer_type = PeerType::EBGP;
+            peer.local_as = local_as;
+            peer.config.four_octet = local_as4;
+            peer.config.remote_as_external = true;
+            let _ = build_open_packet(&mut peer);
+            let id = peer.router_id;
+            let open = || {
+                let mut packet = open_with_id(id);
+                packet.asn = u16::try_from(remote_as).unwrap_or(AS_TRANS);
+                packet.bgp_cap.as4 = remote_as4.then(|| CapAs4::new(remote_as));
+                packet
+            };
+            peer.state = fsm_bgp_open(&mut peer, ConnTag::Primary, open());
+            assert_eq!(peer.state, State::OpenConfirm);
+            if remote_wins {
+                assert!(peer.collision.is_some());
+                assert_eq!(
+                    fsm_bgp_keepalive(&mut peer, ConnTag::Primary),
+                    State::OpenConfirm
+                );
+                assert_eq!(peer.held_keepalive, Some(primary));
+                peer.state = fsm_bgp_open(&mut peer, ConnTag::Collision, open());
+                assert_eq!(peer.primary_conn_id, Some(parked));
+            } else {
+                assert_eq!(peer.primary_conn_id, Some(primary));
+            }
+            assert!(peer.collision.is_none());
+            assert_eq!(
+                fsm_bgp_keepalive(&mut peer, ConnTag::Primary),
+                State::Established
+            );
+        }
     }
 
     /// The parked conn's OPEN arrives after a deferral: now both conns
