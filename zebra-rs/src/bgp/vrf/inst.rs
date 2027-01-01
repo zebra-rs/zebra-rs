@@ -514,6 +514,27 @@ pub struct VrfExporter {
     pub policies: Arc<VrfPolicies>,
 }
 
+/// The attributes an imported route starts from when this VRF originates it
+/// again (`inter-as-hybrid`, `gateway-pe`): those of `attr` that do not
+/// belong to the route it was imported from.
+///
+/// - Route Targets (RFC 4360 sub-type 0x02): the ones it was imported by.
+///   The global Export handler tags the route with this VRF's export RTs;
+///   without the strip one copy would accumulate per hop.
+/// - ORIGINATOR_ID and CLUSTER_LIST (RFC 4456 §8): the reflection path of
+///   the imported route. The new one, under this VRF's RD, was reflected by
+///   nobody yet. With them, a route reflector that serves both sides finds
+///   its own cluster in the list and drops the route.
+fn attr_for_reexport(attr: &bgp_packet::BgpAttr) -> bgp_packet::BgpAttr {
+    let mut a = attr.clone();
+    if let Some(ref mut ecom) = a.ecom {
+        ecom.0.retain(|v| v.low_type != 0x02);
+    }
+    a.originator_id = None;
+    a.cluster_list = None;
+    a
+}
+
 /// Send a `BgpGlobalMsg::Export` for `prefix` carrying the
 /// winner's `BgpAttr` (cloned out of the `Arc` so the global
 /// task can re-intern). Called from `route_update_ipv4` after
@@ -521,20 +542,6 @@ pub struct VrfExporter {
 /// "no per-VRF label allocated" — the global handler treats it as
 /// "skip the per-route install" rather than emit an
 /// explicit-null label.
-/// Drop every Route-Target extended community (RFC 4360 sub-type 0x02)
-/// from a clone of `attr`. Used on the Inter-AS Option AB re-export path:
-/// a route imported into a hybrid VRF carries the RTs it matched on, but
-/// the re-originated route must carry only *this* VRF's export RTs (the
-/// global Export handler re-tags). Without the strip the same RT would
-/// accumulate one copy per inter-AS hop.
-fn attr_without_route_targets(attr: &bgp_packet::BgpAttr) -> bgp_packet::BgpAttr {
-    let mut a = attr.clone();
-    if let Some(ref mut ecom) = a.ecom {
-        ecom.0.retain(|v| v.low_type != 0x02);
-    }
-    a
-}
-
 pub fn vrf_emit_export(
     exporter: &VrfExporter,
     prefix: ipnet::Ipv4Net,
@@ -634,7 +641,8 @@ fn best_own<P: prefix_trie::Prefix + Copy>(candidates: &[BgpRib], med: MedPolicy
 /// copies would keep the prefix alive after both origins are gone. It
 /// exports its best own candidate instead, or nothing. An `inter-as-hybrid`
 /// or `gateway-pe` VRF does so on purpose, to the tables [`Reexport`] names
-/// for where the route came from, and without its route targets.
+/// for where the route came from, and without its route targets and
+/// reflection path ([`attr_for_reexport`]).
 ///
 /// With D-PATH (`VrfExporter::domains`), a route gets the domain it leaves,
 /// and an import that has crossed one of the VRF's already is exported to
@@ -662,7 +670,7 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
     let from = import_source_of(winner.remote_id);
     let export = |reexported: bool| {
         if reexported {
-            let attr = Cow::Owned(attr_without_route_targets(&winner.attr));
+            let attr = Cow::Owned(attr_for_reexport(&winner.attr));
             return Some(Exported::new(winner, leave(attr, from)));
         }
         let best = best_own::<P>(candidates, exporter.med)?;
