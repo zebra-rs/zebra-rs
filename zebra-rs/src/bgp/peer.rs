@@ -3585,9 +3585,8 @@ fn process_open(peer: &mut Peer, conn: ConnTag, packet: OpenPacket) -> State {
     peer.opt.as4.recv = packet.bgp_cap.as4.is_some();
     peer.as4 = peer.opt.is_as4();
 
-    // Extended message negotiation (RFC 8654), for this OPEN: assigned,
-    // not only set, so that an earlier attempt which negotiated it and
-    // ended before Established does not leave it on.
+    // Transmit limit (RFC 8654 §4): respect the local enable switch and
+    // the remote receive capability. The reader has its own receive limit.
     peer.opt.extended_message =
         peer.cap_send.extended.is_some() && packet.bgp_cap.extended.is_some();
 
@@ -4132,9 +4131,9 @@ pub async fn peer_packet_parse(
             match p {
                 BgpPacket::Open(p) => {
                     cap_addpath_recv(&p.bgp_cap, opt, &config.addpath);
-                    if config.extended_message && p.bgp_cap.extended.is_some() {
-                        opt.extended_message = true;
-                    }
+                    // RFC 8654 §4: our OPEN promises we can receive extended
+                    // messages even if the neighbor did not make that promise.
+                    opt.extended_message = config.extended_message;
                     // RFC 6793: every UPDATE after this OPEN decodes
                     // AS_PATH / AGGREGATOR at the negotiated width —
                     // 4-octet iff both sides advertised the capability.
@@ -4232,6 +4231,17 @@ fn parse_error_reason(e: &BgpParseError) -> String {
     reason
 }
 
+/// RFC 8654 §4 excludes OPEN and KEEPALIVE from the extended limit.
+fn receive_limit(opt: &ParseOption, typ: u8) -> usize {
+    if typ == BgpType::Open as u8 {
+        BGP_PACKET_LEN
+    } else if typ == BgpType::Keepalive as u8 {
+        BGP_HEADER_LEN as usize
+    } else {
+        opt.max_message_len()
+    }
+}
+
 pub async fn peer_read(
     ident: usize,
     conn: ConnId,
@@ -4267,11 +4277,11 @@ pub async fn peer_read(
                 }
 
                 while let Some(length) = peek_bgp_length(&buf) {
-                    if length < BGP_HEADER_LEN.into() || length > opt.max_message_len() {
+                    let limit = receive_limit(&opt, buf[18]);
+                    if length < BGP_HEADER_LEN.into() || length > limit {
                         tracing::warn!(
                             peer = name,
-                            "bgp: a message from the neighbor has a bad length {length} (at most {}), the session is reset",
-                            opt.max_message_len(),
+                            "bgp: a message from the neighbor has a bad length {length} (at most {limit}), the session is reset",
                         );
                         event_conn_fail(ident, conn).await;
                         return;
@@ -7731,6 +7741,10 @@ mod fsm_removed_slot_tests {
 }
 
 #[cfg(test)]
+#[path = "tests/extended_message.rs"]
+mod extended_message_tests;
+
+#[cfg(test)]
 mod cap_map_open_tests {
     use super::*;
 
@@ -7805,24 +7819,26 @@ mod cap_map_open_tests {
         assert!(peer.is_afi_safi(Afi::L2vpn, Safi::Evpn));
     }
 
-    /// A neighbor whose OPEN carries no Multiprotocol capability is taken
-    /// to support the families FRR assumes, so the ones we enabled are
-    /// carried in both directions. VPNv4 is not on that list.
     #[tokio::test]
-    async fn an_open_without_multiprotocol_capability_carries_the_enabled_families() {
-        let vpnv4 = AfiSafi::new(Afi::Ip, Safi::MplsVpn);
-        let mut peer = opensent_peer(&[V4, EVPN, vpnv4]);
+    async fn no_multiprotocol_capability_carries_only_classic_ipv4() {
+        let families = [
+            V4,
+            EVPN,
+            AfiSafi::new(Afi::Ip6, Safi::Unicast),
+            AfiSafi::new(Afi::Ip, Safi::MplsLabel),
+            AfiSafi::new(Afi::Ip6, Safi::MplsLabel),
+            AfiSafi::new(Afi::Ip, Safi::Flowspec),
+            AfiSafi::new(Afi::Ip6, Safi::Flowspec),
+            AfiSafi::new(Afi::Ip, Safi::MplsVpn),
+        ];
+        let mut peer = opensent_peer(&families);
         let _ = build_open_packet(&mut peer);
         let next = fsm_bgp_open(&mut peer, ConnTag::Primary, open_packet(&[]));
         assert_eq!(next, State::OpenConfirm);
-
-        assert!(peer.is_afi_safi(Afi::Ip, Safi::Unicast));
-        assert!(peer.is_afi_safi(Afi::L2vpn, Safi::Evpn));
-        assert!(!peer.is_afi_safi(Afi::Ip, Safi::MplsVpn), "not assumed");
-        assert!(
-            !peer.is_afi_safi(Afi::Ip6, Safi::Unicast),
-            "assumed, but not enabled on our side"
-        );
+        for f in families {
+            assert!(peer.cap_send.mp.contains_key(&f));
+            assert_eq!(peer.is_afi_safi(f.afi, f.safi), f == V4, "{f:?}");
+        }
         let v4 = peer
             .cap_map
             .get(&CapMultiProtocol::new(&Afi::Ip, &Safi::Unicast))

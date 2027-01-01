@@ -16,8 +16,7 @@ pub struct SendRecv {
 
 impl SendRecv {
     /// Whether the session carries the family: we advertised it, and the
-    /// neighbor advertised it or is taken to support it. FRR's
-    /// `peer->afc_nego`.
+    /// neighbor advertised it or supports classic IPv4 unicast.
     pub fn negotiated(&self) -> bool {
         self.send && (self.recv || self.assumed)
     }
@@ -101,27 +100,9 @@ pub fn cap_register_send(bgp_cap: &BgpCap, cap_map: &mut CapAfiMap) {
     }
 }
 
-/// The families a neighbor is taken to support when its OPEN carries no
-/// Multiprotocol capability at all: the list in FRR's `bgp_open_receive()`,
-/// less multicast, which zebra-rs does not have.
-const MP_ASSUMED: [(Afi, Safi); 7] = [
-    (Afi::Ip, Safi::Unicast),
-    (Afi::Ip, Safi::MplsLabel),
-    (Afi::Ip, Safi::Flowspec),
-    (Afi::Ip6, Safi::Unicast),
-    (Afi::Ip6, Safi::MplsLabel),
-    (Afi::Ip6, Safi::Flowspec),
-    (Afi::L2vpn, Safi::Evpn),
-];
-
-/// Record the families the neighbor's current OPEN carries, clearing
-/// those of an earlier OPEN as `cap_register_send` does.
-///
-/// A neighbor that sent no Multiprotocol capability, for any family, did
-/// not negotiate: it is taken to support the [`MP_ASSUMED`] families, so
-/// each of those we enabled is carried, as FRR does. Without this such a
-/// neighbor's IPv4 unicast would be taken while it was sent none. `recv`
-/// stays what was on the wire.
+/// Record the current OPEN. Only classic IPv4 unicast can be carried
+/// without MP capabilities. RFC 4760 §8 requires both speakers to
+/// advertise each MP family they exchange. Keep recv faithful to the wire.
 pub fn cap_register_recv(bgp_cap: &BgpCap, cap_map: &mut CapAfiMap) {
     for entry in cap_map.entries.values_mut() {
         entry.recv = false;
@@ -132,12 +113,10 @@ pub fn cap_register_recv(bgp_cap: &BgpCap, cap_map: &mut CapAfiMap) {
             entry.recv = true;
         }
     }
-    if bgp_cap.mp.is_empty() {
-        for (afi, safi) in MP_ASSUMED {
-            if let Some(entry) = cap_map.get_mut(&CapMultiProtocol::new(&afi, &safi)) {
-                entry.assumed = true;
-            }
-        }
+    if bgp_cap.mp.is_empty()
+        && let Some(v4) = cap_map.get_mut(&CapMultiProtocol::new(&Afi::Ip, &Safi::Unicast))
+    {
+        v4.assumed = true;
     }
 }
 

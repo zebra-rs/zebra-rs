@@ -16717,8 +16717,8 @@ pub fn route_from_peer(
     // A family the session did not negotiate is not ours to take,
     // whichever family it is: the rule the send side follows, so a family
     // is carried in both directions or in neither. That needs our OPEN to
-    // have carried the family and the neighbor's too, or the neighbor to
-    // have sent no Multiprotocol capability at all (`cap_register_recv`).
+    // have carried the family and the neighbor's too. Classic IPv4 unicast
+    // also works without a neighbor MP capability (`cap_register_recv`).
     // FRR's `bgp_update_receive()` tests our side alone (`peer->afc`), so
     // this is stricter: a neighbor whose OPEN left the family out and that
     // sends it all the same is ignored.
