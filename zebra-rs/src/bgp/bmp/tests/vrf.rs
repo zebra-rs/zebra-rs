@@ -1775,7 +1775,6 @@ fn the_scope_of_a_vrf_is_its_rd_or_else_its_table() {
 
 /// The default instance's part: which VRF is told what, and when.
 mod default_instance {
-    use tokio::sync::mpsc::UnboundedReceiver;
 
     use super::super::instance::{config, fresh_bgp, run_until, set, target_to};
     use super::*;
@@ -1786,13 +1785,13 @@ mod default_instance {
     use crate::config::ConfigOp;
     use crate::context::Task;
 
-    type Inbox = UnboundedReceiver<BgpVrfMsg>;
+    type Inbox = crate::bgp::vrf::inst::BgpVrfReceiver;
 
     /// Register the VRF `name` with the instance as if its task ran,
     /// its neighbors named to a station as `scope` says. Returns the
     /// receiving end of the task's inbox.
     fn add_vrf(bgp: &mut Bgp, name: &str, scope: Option<BmpScope>) -> Inbox {
-        let (inbox, rx) = mpsc::unbounded_channel();
+        let (inbox, rx) = crate::bgp::vrf::inst::BgpVrfInbox::channel();
         let (show_tx, show_rx) = mpsc::unbounded_channel();
         Box::leak(Box::new(show_rx));
         bgp.vrfs.entry(name.to_string()).or_default();

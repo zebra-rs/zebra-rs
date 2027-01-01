@@ -618,7 +618,7 @@ pub(crate) fn mup_segment_catalog_from(
 /// Extract the route-target set a route carries: every extended
 /// community with RT sub-type (`low_type == 0x02`), reinterpreted as a
 /// `RouteDistinguisher` (RT and RD share the on-wire 6-octet shape).
-fn route_rts_from_ecom(
+pub(super) fn route_rts_from_ecom(
     ecom: &Option<bgp_packet::ExtCommunity>,
 ) -> std::collections::BTreeSet<bgp_packet::RouteDistinguisher> {
     let Some(ecom) = ecom else {
@@ -1544,6 +1544,7 @@ pub struct Bgp {
     /// [`Self::rib_known_vrfs`] gains the matching kernel info via
     /// `RibRx::VrfAdd`.
     pub vrf_registry: BTreeMap<String, super::vrf::BgpVrfHandle>,
+    pub(super) local_imports: super::vrf::local::LocalImports,
     /// Kernel VRF master devices RIB has told us about, keyed by
     /// VRF name. Populated by `RibRx::VrfAdd` (and replayed from
     /// `Rib::subscribe`). The per-VRF spawn site consults this to
@@ -1969,6 +1970,7 @@ impl Bgp {
             vrf_commit_baseline: BTreeMap::new(),
             vrf_neighbor_group_commit_baseline: BTreeMap::new(),
             vrf_registry: BTreeMap::new(),
+            local_imports: Default::default(),
             rib_known_vrfs: BTreeMap::new(),
             rib_subscriber,
             service_labels,
@@ -3061,6 +3063,7 @@ impl Bgp {
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
+        self.reconcile_local_imports();
         // Re-seed the respawned VRF with the colour-steering snapshot.
         self.broadcast_colour_steering();
         bgp_srv6_trace!(self.tracing, vrf = %name, "bgp: reconciled SRv6 service SID for VRF");
@@ -3976,6 +3979,7 @@ impl Bgp {
             self.vrf_registry.insert(name.clone(), handle);
             self.reimport_vrf(&name);
         }
+        self.reconcile_local_imports();
         // Seed every (including newly-spawned) VRF with the current
         // colour-steering snapshot so SRv6 L3VPN routes steer from the
         // first install, not only after the next shadow change.
@@ -4422,6 +4426,7 @@ impl Bgp {
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
+        self.reconcile_local_imports();
         self.reimport_vrf(name);
         bgp_vrf_trace!(
             self.tracing,
@@ -5075,6 +5080,7 @@ impl Bgp {
         by_key.retain(|(_, source, _), _| only.is_none_or(|only| *source == only));
         for ((rd, source, prefix), winners) in by_key {
             let (mut newly, mut still) = (Vec::new(), Vec::new());
+            let mut publication_only = false;
             let (mut before, mut lost) = (false, false);
             for winner in winners {
                 let (was, now) = import_rt_matches(
@@ -5082,6 +5088,30 @@ impl Bgp {
                     known.import_rts(afi, source),
                     &winner.attr,
                 );
+                // VPN has one winner per RD and prefix. A still-matching
+                // sibling may gain or lose its received alternative, or
+                // the alternative may be the only path matching this VRF.
+                if winner.is_originated()
+                    && let Some(received) = self
+                        .shard
+                        .v4vpn
+                        .get(&rd)
+                        .and_then(|t| super::vrf::follow::best_received(t.candidates(prefix)))
+                {
+                    let (was_remote, now_remote) = import_rt_matches(
+                        old.import_rts(afi, source),
+                        known.import_rts(afi, source),
+                        &received.attr,
+                    );
+                    before |= was_remote;
+                    lost |= was_remote != now_remote;
+                    publication_only = !now && now_remote;
+                    if publication_only && (was || !was_remote) {
+                        let _ = handle
+                            .inbox
+                            .send(self.sibling_withdrawal(vrf, rd, prefix.into()));
+                    }
+                }
                 before |= was;
                 lost |= was && !now;
                 match (was, now) {
@@ -5091,7 +5121,7 @@ impl Bgp {
                 }
             }
             if newly.is_empty() && still.is_empty() {
-                if before {
+                if before && !publication_only {
                     let _ = handle
                         .inbox
                         .send(super::vrf::msg::BgpVrfMsg::WithdrawImport { rd, source, prefix });
@@ -5115,6 +5145,11 @@ impl Bgp {
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV4 {
                     rd,
                     source,
+                    origin: if winner.is_originated() {
+                        self.sibling_origin(vrf, rd, prefix.into())
+                    } else {
+                        super::vrf::msg::ImportOrigin::Received
+                    },
                     prefix,
                     attr: (*winner.attr).clone(),
                     label,
@@ -5181,6 +5216,7 @@ impl Bgp {
         by_key.retain(|(_, source, _), _| only.is_none_or(|only| *source == only));
         for ((rd, source, prefix), winners) in by_key {
             let (mut newly, mut still) = (Vec::new(), Vec::new());
+            let mut publication_only = false;
             let (mut before, mut lost) = (false, false);
             for winner in winners {
                 let (was, now) = import_rt_matches(
@@ -5188,6 +5224,30 @@ impl Bgp {
                     known.import_rts(afi, source),
                     &winner.attr,
                 );
+                // VPN has one winner per RD and prefix. A still-matching
+                // sibling may gain or lose its received alternative, or
+                // the alternative may be the only path matching this VRF.
+                if winner.is_originated()
+                    && let Some(received) = self
+                        .shard
+                        .v6vpn
+                        .get(&rd)
+                        .and_then(|t| super::vrf::follow::best_received(t.candidates(prefix)))
+                {
+                    let (was_remote, now_remote) = import_rt_matches(
+                        old.import_rts(afi, source),
+                        known.import_rts(afi, source),
+                        &received.attr,
+                    );
+                    before |= was_remote;
+                    lost |= was_remote != now_remote;
+                    publication_only = !now && now_remote;
+                    if publication_only && (was || !was_remote) {
+                        let _ = handle
+                            .inbox
+                            .send(self.sibling_withdrawal(vrf, rd, prefix.into()));
+                    }
+                }
                 before |= was;
                 lost |= was && !now;
                 match (was, now) {
@@ -5197,7 +5257,7 @@ impl Bgp {
                 }
             }
             if newly.is_empty() && still.is_empty() {
-                if before {
+                if before && !publication_only {
                     let _ = handle
                         .inbox
                         .send(super::vrf::msg::BgpVrfMsg::WithdrawImportV6 { rd, source, prefix });
@@ -5221,6 +5281,11 @@ impl Bgp {
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV6 {
                     rd,
                     source,
+                    origin: if winner.is_originated() {
+                        self.sibling_origin(vrf, rd, prefix.into())
+                    } else {
+                        super::vrf::msg::ImportOrigin::Received
+                    },
                     prefix,
                     attr: (*winner.attr).clone(),
                     label,
@@ -5349,6 +5414,48 @@ impl Bgp {
         }
     }
 
+    /// Use the same received alternative for snapshots, import policy
+    /// replay and export RT edits as for live VPN changes.
+    fn sibling_origin(
+        &self,
+        name: &str,
+        rd: bgp_packet::RouteDistinguisher,
+        prefix: ipnet::IpNet,
+    ) -> super::vrf::msg::ImportOrigin {
+        let candidates = match prefix {
+            ipnet::IpNet::V4(p) => self.shard.v4vpn.get(&rd).map(|t| t.candidates(p)),
+            ipnet::IpNet::V6(p) => self.shard.v6vpn.get(&rd).map(|t| t.candidates(p)),
+        };
+        super::vrf::msg::ImportOrigin::sibling(
+            Some(&self.nexthop_cache),
+            &self.rib_known_vrfs[name],
+            prefix,
+            super::vrf::follow::best_received(candidates.unwrap_or_default()),
+        )
+    }
+
+    /// Loss of the sibling RT need not mean loss of the received RT.
+    fn sibling_withdrawal(
+        &self,
+        name: &str,
+        rd: bgp_packet::RouteDistinguisher,
+        prefix: ipnet::IpNet,
+    ) -> super::vrf::msg::BgpVrfMsg {
+        use super::vrf::msg::{BgpVrfMsg, ImportOrigin, ImportSource};
+        if let ImportOrigin::Sibling(Some(received)) = self.sibling_origin(name, rd, prefix) {
+            return BgpVrfMsg::PublicationOnly {
+                rd,
+                prefix,
+                received,
+            };
+        }
+        let source = ImportSource::Vpn;
+        match prefix {
+            ipnet::IpNet::V4(prefix) => BgpVrfMsg::WithdrawImport { rd, source, prefix },
+            ipnet::IpNet::V6(prefix) => BgpVrfMsg::WithdrawImportV6 { rd, source, prefix },
+        }
+    }
+
     /// The service label and the resolved transport a VRF imports `path`
     /// with ([`super::vrf::vpn_import_transport`]).
     fn import_label_transport(
@@ -5466,11 +5573,7 @@ impl Bgp {
             if let Some(handle) = self.vrf_registry.get(name) {
                 let _ = handle
                     .inbox
-                    .send(super::vrf::msg::BgpVrfMsg::WithdrawImport {
-                        rd,
-                        source: super::vrf::ImportSource::Vpn,
-                        prefix,
-                    });
+                    .send(self.sibling_withdrawal(name, rd, prefix.into()));
             }
         }
         for name in &after {
@@ -5478,6 +5581,7 @@ impl Bgp {
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV4 {
                     rd,
                     source: super::vrf::ImportSource::Vpn,
+                    origin: self.sibling_origin(name, rd, prefix.into()),
                     prefix,
                     attr: new.clone(),
                     label,
@@ -5513,11 +5617,7 @@ impl Bgp {
             if let Some(handle) = self.vrf_registry.get(name) {
                 let _ = handle
                     .inbox
-                    .send(super::vrf::msg::BgpVrfMsg::WithdrawImportV6 {
-                        rd,
-                        source: super::vrf::ImportSource::Vpn,
-                        prefix,
-                    });
+                    .send(self.sibling_withdrawal(name, rd, prefix.into()));
             }
         }
         for name in &after {
@@ -5525,6 +5625,7 @@ impl Bgp {
                 let _ = handle.inbox.send(super::vrf::msg::BgpVrfMsg::ImportV6 {
                     rd,
                     source: super::vrf::ImportSource::Vpn,
+                    origin: self.sibling_origin(name, rd, prefix.into()),
                     prefix,
                     attr: new.clone(),
                     label,
@@ -6290,6 +6391,9 @@ impl Bgp {
                         .inbox
                         .send(super::vrf::msg::BgpVrfMsg::VrfGoing { hold });
                 }
+                // Queue the time-sensitive session close before doing
+                // any work proportional to the number of leaked routes.
+                self.reconcile_local_imports();
             }
             RibRx::VrfDel { name } => {
                 let membership = self.local_rtc_membership();
@@ -7345,6 +7449,7 @@ impl Bgp {
         self.seed_mup_segment_catalog(&new_handle);
         self.register_vrf_show(name, &new_handle);
         self.vrf_registry.insert(name.to_string(), new_handle);
+        self.reconcile_local_imports();
         bgp_label_trace!(self.tracing, vrf = %name, label, "bgp: assigned dynamic label to VRF");
     }
 
@@ -7771,7 +7876,15 @@ impl Bgp {
     /// only such paths has no MED choice to revisit.
     pub(super) fn bestpath_recompute_all(&mut self) {
         use super::nht::NhtDep;
+        // VRF unicast tables belong to their tasks, outside the global
+        // next-hop cache. Their selections use the same process-wide MED knobs.
         let med = super::route::MedPolicy::current();
+        for handle in self.vrf_registry.values() {
+            let _ = handle
+                .inbox
+                .send(super::vrf::msg::BgpVrfMsg::ReselectMed(med));
+        }
+        let previous = std::mem::replace(&mut self.bestpath_med, med);
         let mut keys_of: std::collections::BTreeMap<
             NhtDep,
             Vec<(u32, std::net::IpAddr, super::nht::NexthopState)>,
@@ -7802,16 +7915,30 @@ impl Bgp {
                 NhtDep::V6(p) => self.shard.v6.winner_would_change(*p, med),
                 NhtDep::V4lu(p) => self.shard.v4lu.winner_would_change(*p, med),
                 NhtDep::V6lu(p) => self.shard.v6lu.winner_would_change(*p, med),
-                NhtDep::V4vpn(rd, p) => self
-                    .shard
-                    .v4vpn
-                    .get(rd)
-                    .is_some_and(|t| t.winner_would_change(*p, med)),
-                NhtDep::V6vpn(rd, p) => self
-                    .shard
-                    .v6vpn
-                    .get(rd)
-                    .is_some_and(|t| t.winner_would_change(*p, med)),
+                // A local winner can stay put while the best received
+                // path beside it changes for the owner and subscribers.
+                NhtDep::V4vpn(rd, p) => self.shard.v4vpn.get(rd).is_some_and(|t| {
+                    if t.winner_would_change(*p, med) {
+                        return true;
+                    }
+                    if let Some(winner) =
+                        super::vrf::follow::changed_alternate(t, *p, previous, med)
+                    {
+                        self.vrfs_follow_v4(*rd, *p, std::slice::from_ref(winner), &[], None);
+                    }
+                    false
+                }),
+                NhtDep::V6vpn(rd, p) => self.shard.v6vpn.get(rd).is_some_and(|t| {
+                    if t.winner_would_change(*p, med) {
+                        return true;
+                    }
+                    if let Some(winner) =
+                        super::vrf::follow::changed_alternate(t, *p, previous, med)
+                    {
+                        self.vrfs_follow_v6(*rd, *p, std::slice::from_ref(winner), &[], None);
+                    }
+                    false
+                }),
                 // EVPN is re-run by the direct walk below (every route
                 // type, Type-5 included); MUP and SR-Policy likewise or
                 // not at all.
@@ -9577,6 +9704,7 @@ impl Bgp {
 
     fn process_vrf_global_msg(&mut self, msg: super::vrf::BgpGlobalMsg) {
         match msg {
+            super::vrf::BgpGlobalMsg::Local(update) => self.local_imports.publish(update),
             super::vrf::BgpGlobalMsg::Export {
                 vrf,
                 prefix,
@@ -9689,6 +9817,7 @@ impl Bgp {
                     esi: None,
                     vrf_transit_only: false,
                     vrf_imported: false,
+                    local_import: None,
                     smet_flags: 0,
                     igmp_max_resp_time: 0,
                     ingress_region: None,
@@ -9870,6 +9999,7 @@ impl Bgp {
                     esi: None,
                     vrf_transit_only: false,
                     vrf_imported: false,
+                    local_import: None,
                     smet_flags: 0,
                     igmp_max_resp_time: 0,
                     ingress_region: None,
@@ -9945,6 +10075,7 @@ impl Bgp {
             }
             super::vrf::BgpGlobalMsg::Reimport { vrf, table } => {
                 self.reimport_vrf_table(&vrf, table);
+                self.local_imports.replay(&vrf, table);
             }
             super::vrf::BgpGlobalMsg::RegisterPeer { vrf, addr } => {
                 peer_index_register(&mut self.peer_index, vrf, addr);

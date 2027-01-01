@@ -14,6 +14,7 @@
 pub mod domains;
 pub mod follow;
 pub mod inst;
+pub mod local;
 pub mod msg;
 pub mod nht;
 pub mod policy;

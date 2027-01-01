@@ -4204,7 +4204,6 @@ fn bestpath_med_apply(bgp: &mut Bgp, policy: super::route::MedPolicy) {
     if bgp.bestpath_med == policy {
         return;
     }
-    bgp.bestpath_med = policy;
     policy.install();
     bgp.bestpath_recompute_all();
 }

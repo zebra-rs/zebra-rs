@@ -95,11 +95,16 @@ impl Lab {
     /// The PE announces both prefixes as VPN routes and as Type-5 routes,
     /// with this route-target.
     fn announce(&mut self, pe: fn(&Lab) -> &Pe, target: &str) {
+        self.announce_med(pe, target, None);
+    }
+
+    fn announce_med(&mut self, pe: fn(&Lab) -> &Pe, target: &str, med: Option<u32>) {
         let pe = pe(self);
         let (peer, next_hop) = (pe.peer, pe.next_hop);
         let label = Label::new(pe.label, 0, true);
         let rd = rd();
-        let attr = attr(pe.path, target);
+        let mut attr = attr(pe.path, target);
+        attr.med = med.map(bgp_packet::Med::new);
         let v4 = Vpnv4Reach {
             snpa: 0,
             nhop: Vpnv4Nexthop {
@@ -662,4 +667,158 @@ async fn a_type5_without_a_next_hop_is_not_imported() {
     lab.blue_forwards_to(None);
     lab.up(a);
     lab.blue_forwards_to(Some(a));
+}
+
+/// A sibling's export remains the ordinary VPN import, but the best
+/// received path under the same RD is eligible for a local subscriber.
+#[tokio::test]
+async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
+    use crate::bgp::vrf::{VrfPolicyTable, inst::tests::export_test_vrf, local::Family};
+    let mut lab = Lab::new();
+    // Exclude the lab’s separate EVPN copy to isolate the VPN RD collision.
+    lab.bgp
+        .rib_known_vrfs
+        .get_mut("blue")
+        .unwrap()
+        .evpn_import_rts
+        .insert("65000:99".parse().unwrap());
+    let (mut blue, mut rx) = export_test_vrf("blue", 20);
+    for family in [Family::V4, Family::V6] {
+        blue.process_global_msg(BgpVrfMsg::LocalWatch {
+            family,
+            generation: Some(1),
+        });
+    }
+    let mut check = |lab: &mut Lab, expected: Option<IpAddr>, sibling: bool| {
+        while let Ok(msg) = lab.blue.try_recv() {
+            blue.process_global_msg(msg);
+        }
+        blue.publish_local_changes();
+        let mut count = 0;
+        while let Ok(msg) = rx.try_recv() {
+            if let BgpGlobalMsg::Local(update) = msg {
+                assert_eq!(update.path.map(|path| path.transport[0].addr), expected);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2);
+        for paths in [
+            blue.shard.v4.candidates(V4.parse().unwrap()),
+            blue.shard.v6.candidates(V6.parse().unwrap()),
+        ] {
+            if !sibling {
+                assert!(paths.is_empty());
+                continue;
+            }
+            assert_eq!(
+                paths.len(),
+                1,
+                "only the sibling enters the ordinary VRF table"
+            );
+            assert!(paths[0].label.is_none());
+        }
+    };
+    let via = lab.b.via;
+    lab.announce(b, "65000:1");
+    lab.up(b);
+    lab.export("red", Some(attr("", "65000:1")));
+    check(&mut lab, Some(via), true);
+    for table in [VrfPolicyTable::Ipv4, VrfPolicyTable::Ipv6] {
+        lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+            vrf: "blue".into(),
+            table,
+        });
+    }
+    check(&mut lab, Some(via), true);
+    lab.down(b);
+    check(&mut lab, None, true);
+    lab.up(b);
+    check(&mut lab, Some(via), true);
+    lab.announce(b, "65000:9");
+    check(&mut lab, None, true);
+
+    let targets = |rts| Rts {
+        import_v4: rts,
+        import_v6: rts,
+        export_v4: &["65000:1"],
+        export_v6: &["65000:1"],
+        import_evpn: &["65000:99"],
+    };
+    use super::vrf_rt_change_review_tests::set_rts;
+    // Only the remote route matches. It is eligible for publication,
+    // but must never appear as an ordinary import while red wins.
+    set_rts(&mut lab.bgp, "blue", targets(&["65000:9"]));
+    check(&mut lab, Some(via), false);
+    for table in [VrfPolicyTable::Ipv4, VrfPolicyTable::Ipv6] {
+        lab.bgp.process_vrf_global_msg(BgpGlobalMsg::Reimport {
+            vrf: "blue".into(),
+            table,
+        });
+    }
+    check(&mut lab, Some(via), false);
+    lab.down(b);
+    check(&mut lab, None, false);
+    lab.up(b);
+    check(&mut lab, Some(via), false);
+    // Retagging the sibling adds and removes only the ordinary row.
+    for (rt, sibling) in [("65000:9", true), ("65000:1", false)] {
+        let export = [rt];
+        set_rts(
+            &mut lab.bgp,
+            "red",
+            Rts {
+                import_v4: &["65000:1"],
+                import_v6: &["65000:1"],
+                export_v4: &export,
+                export_v6: &export,
+                ..Default::default()
+            },
+        );
+        check(&mut lab, Some(via), sibling);
+    }
+    set_rts(&mut lab.bgp, "blue", targets(&[]));
+    check(&mut lab, None, false);
+}
+
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn med_change_reselects_only_changed_received_vpn_paths() {
+    use crate::bgp::route::MedPolicy;
+    struct Restore(MedPolicy);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            self.0.install();
+        }
+    }
+    let _restore = Restore(MedPolicy::current());
+    MedPolicy::default().install();
+    let mut lab = Lab::new();
+    for known in lab.bgp.rib_known_vrfs.values_mut() {
+        known.evpn_import_rts.insert("65000:99".parse().unwrap());
+    }
+    lab.b.path = "65003";
+    lab.announce_med(a, "65000:1", Some(100));
+    lab.announce_med(b, "65000:1", Some(10));
+    lab.up(a);
+    lab.up(b);
+    lab.export("red", Some(attr("", "65000:1")));
+    let vpn = |pe: &Pe| of(ImportSource::Vpn, Some((pe.label, Some(pe.via))));
+    assert_eq!(lab.held()[0], vpn(&lab.a));
+    MedPolicy {
+        always_compare: true,
+        missing_as_worst: false,
+    }
+    .install();
+    lab.bgp.bestpath_recompute_all();
+    assert_eq!(lab.held()[0], vpn(&lab.b));
+    MedPolicy {
+        always_compare: true,
+        missing_as_worst: true,
+    }
+    .install();
+    lab.bgp.bestpath_recompute_all();
+    for rx in [&mut lab.red, &mut lab.blue] {
+        assert!(matches!(rx.try_recv(), Ok(BgpVrfMsg::ReselectMed(_))));
+        assert!(rx.try_recv().is_err(), "unchanged VPN selection replayed");
+    }
 }
