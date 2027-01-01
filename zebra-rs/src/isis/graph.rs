@@ -275,6 +275,51 @@ fn retain_two_way(graph: &mut spf::Graph, reported: &ReportedLinks) {
     }
 }
 
+/// RFC 3787 §4: keep the paths *to* an overloaded router and its
+/// prefixes. Only remove transit edges after checking the original
+/// two-way reports, including those in later fragments.
+fn restrict_overloaded_routers(
+    graph: &mut spf::Graph,
+    top: &IsisTop,
+    level: Level,
+    topology: ReachTopology,
+    source: Option<usize>,
+) {
+    let map = top.lsp_map.get(&level);
+    let db = top.lsdb.get(&level);
+    let mut leaves = BTreeSet::new();
+    for (&id, vertex) in graph.iter_mut() {
+        if Some(id) == source || vertex.vtype == spf::VertexType::PseudoNode {
+            continue;
+        }
+        let Some(neighbor) = map.resolve_neighbor(id) else {
+            continue;
+        };
+        let key = IsisLspId::from_neighbor_id(*neighbor, 0);
+        let Some(lsa) = db.live_get(&key) else {
+            continue;
+        };
+        // RFC 5120 §§4,7.1: only the default topology uses the header.
+        // TLV 229's high bit is the per-MT overload bit in fragment zero.
+        let overloaded = match topology {
+            ReachTopology::Base => lsa.lsp.types.ol_bits(),
+            ReachTopology::Mt2 => lsa.lsp.tlvs.iter().any(|tlv| {
+                matches!(tlv, IsisTlv::MultiTopology(mt) if mt.entries.iter()
+                    .any(|entry| entry.id() == topology.mtid() && entry.resvd() & 0x8 != 0))
+            }),
+        };
+        if overloaded {
+            vertex.olinks.clear();
+            leaves.insert(id);
+        }
+    }
+    if !leaves.is_empty() {
+        for vertex in graph.values_mut() {
+            vertex.ilinks.retain(|link| !leaves.contains(&link.from));
+        }
+    }
+}
+
 /// Give every vertex of `graph`, whose links are outgoing ones alone, the
 /// same links as incoming ones. The reverse SPF walks those, and TI-LFA's
 /// Q space is made of it: with none every Q space is empty, and a repair
@@ -482,6 +527,7 @@ pub fn graph(
     let reported = reported_links(&graph);
     retain_two_way(&mut graph, &reported);
 
+    restrict_overloaded_routers(&mut graph, top, level, ReachTopology::Base, source_node);
     (graph, source_node, adjacency_sids)
 }
 
@@ -666,6 +712,7 @@ pub fn graph_mt2(
     retain_two_way(&mut graph, &reported);
     add_incoming_links(&mut graph);
 
+    restrict_overloaded_routers(&mut graph, top, level, ReachTopology::Mt2, source_node);
     (graph, source_node, adjacency_sids)
 }
 
@@ -984,6 +1031,7 @@ pub fn graph_flex_algo(
 
     retain_two_way(&mut graph, &reported);
 
+    restrict_overloaded_routers(&mut graph, top, level, topology, source_node);
     (graph, source_node, adjacency_sids)
 }
 
@@ -2592,3 +2640,7 @@ mod own_adjacency_tests {
 #[cfg(test)]
 #[path = "tests/mt2_repair.rs"]
 mod mt2_repair_tests;
+
+#[cfg(test)]
+#[path = "tests/overload.rs"]
+mod overload_tests;

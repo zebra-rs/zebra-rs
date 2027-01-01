@@ -7057,6 +7057,10 @@ mod level_label_tests {
 }
 
 #[cfg(test)]
+#[path = "tests/overload_routes.rs"]
+mod overload_routes;
+
+#[cfg(test)]
 mod adjacency_ilm_tests {
     //! The Adjacency-SID labels, from the router's own LSP to the label
     //! table: each label leaves by its own adjacency.
