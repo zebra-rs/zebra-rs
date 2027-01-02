@@ -79,7 +79,8 @@ fn received_index(candidates: &[BgpRib], med: MedPolicy) -> Option<usize> {
 }
 
 /// Return the unchanged local winner for VRF dispatch only when the
-/// received path behind it moved. VPN peers still have the same route.
+/// received path behind it moved. VPN peers still have the same route, but
+/// those that are not sent the winner ([`LocalRibTable::beside_changes`]).
 pub(in crate::bgp) fn changed_alternate<P: prefix_trie::Prefix + Copy>(
     table: &LocalRibTable<P>,
     prefix: P,
