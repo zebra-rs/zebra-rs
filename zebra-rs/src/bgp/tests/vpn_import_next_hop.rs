@@ -8,14 +8,15 @@ use super::vrf_rt_change_review_tests::{Rts, VrfRx, add_vrf};
 use super::*;
 use crate::bgp::nht::NhtDep;
 use crate::bgp::peer::PeerType;
-use crate::bgp::route::{BgpRib, BgpRibType};
+use crate::bgp::route::{BgpRib, BgpRibType, MedPolicy};
 use crate::bgp::vrf::msg::{BgpVrfMsg, ImportSource};
 use crate::bgp::vrf::{BgpGlobalMsg, ExportTo};
 use crate::rib::nht::{NexthopResolution, ResolvedNexthop};
 use bgp_packet::{
-    Afi, As4Path, BgpAttr, BgpNexthop, CapMultiProtocol, EvpnIpPrefix, EvpnRoute, Ipv4Nlri,
-    Ipv6Nlri, Label, MpReachAttr, MupPrefix, MupSt1Fields, Origin, RouteDistinguisher, Safi,
-    UpdatePacket, Vpnv4Nexthop, Vpnv4Nlri, Vpnv4Reach, Vpnv6Nexthop, Vpnv6Nlri, Vpnv6Reach,
+    Afi, AfiSafi, As4Path, BgpAttr, BgpNexthop, CapMultiProtocol, EvpnIpPrefix, EvpnRoute,
+    Ipv4Nlri, Ipv6Nlri, Label, MpReachAttr, MpUnreachAttr, MupPrefix, MupSt1Fields, Origin,
+    RouteDistinguisher, Safi, UpdatePacket, Vpnv4Nexthop, Vpnv4Nlri, Vpnv4Reach, Vpnv6Nexthop,
+    Vpnv6Nlri, Vpnv6Reach,
 };
 use ipnet::IpNet;
 use std::collections::BTreeMap;
@@ -42,7 +43,7 @@ struct Pe {
 
 struct Lab {
     bgp: Bgp,
-    _rib: RibRx,
+    rib: RibRx,
     /// Has the RD 65000:1 itself, as the PEs.
     red: VrfRx,
     /// Has another one.
@@ -83,7 +84,7 @@ impl Lab {
         });
         Lab {
             bgp,
-            _rib: rib,
+            rib,
             red,
             blue,
             red_has: Held::new(),
@@ -786,13 +787,6 @@ async fn sibling_and_remote_sharing_an_rd_keep_independent_forwarding() {
 #[tokio::test]
 #[ignore = "changes process-wide MED policy, run alone"]
 async fn med_change_reselects_only_changed_received_vpn_paths() {
-    use crate::bgp::route::MedPolicy;
-    struct Restore(MedPolicy);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            self.0.install();
-        }
-    }
     let _restore = Restore(MedPolicy::current());
     MedPolicy::default().install();
     let mut lab = Lab::new();
@@ -1052,5 +1046,324 @@ async fn a_route_is_reflected_from_under_the_hybrid_vrfs_own() {
 
         lab.announce_med(a, "65000:1", Some(80));
         assert_eq!(sent(&lab, b_peer, "65000:1"), row(80), "{what}: change");
+    }
+}
+
+/// A lab whose router hands out transit labels, from 1000, and has the RD of
+/// the PE in VRF red.
+fn transit_lab() -> Lab {
+    let mut lab = Lab::new();
+    lab.bgp.shard.labels = crate::bgp::shard::ShardLabelPool::with_test_space(1000);
+    let peer = lab.bgp.peers.get_mut_by_idx(lab.b.peer).unwrap();
+    for afi in [Afi::Ip, Afi::Ip6] {
+        peer.config.mp.set(AfiSafi::new(afi, Safi::MplsVpn), true);
+    }
+    lab
+}
+
+/// The PE takes both VPN routes back.
+fn withdraw(lab: &mut Lab, pe: fn(&Lab) -> &Pe) {
+    let (peer, label, rd) = (pe(lab).peer, Label::default(), rd());
+    let v4 = MpUnreachAttr::Vpnv4(vec![Vpnv4Nlri {
+        label,
+        rd,
+        nlri: Ipv4Nlri {
+            id: 0,
+            prefix: V4.parse().unwrap(),
+        },
+    }]);
+    let v6 = MpUnreachAttr::Vpnv6(vec![Vpnv6Nlri {
+        label,
+        rd,
+        nlri: Ipv6Nlri {
+            id: 0,
+            prefix: V6.parse().unwrap(),
+        },
+    }]);
+    for unreach in [v4, v6] {
+        let mut packet = UpdatePacket::new();
+        packet.mp_withdraw = Some(unreach);
+        lab.bgp
+            .process_msg(Message::Event(peer, Event::UpdateMsg(packet)));
+    }
+}
+
+/// The swap entries there are after what the RIB was told: by our label, the
+/// label they swap to and the neighbor.
+#[derive(Default)]
+struct Swaps(BTreeMap<u32, (Vec<u32>, IpAddr)>);
+
+impl Swaps {
+    /// Both prefixes' entries lead to what `pe` announced, or none is there.
+    #[track_caller]
+    fn lead_to(&mut self, lab: &mut Lab, pe: Option<fn(&Lab) -> &Pe>, what: &str) {
+        while let Ok(inbound) = lab.rib.try_recv() {
+            match inbound.msg {
+                crate::rib::Message::IlmAdd { label, ilm } => {
+                    let crate::rib::Nexthop::Uni(uni) = ilm.nexthop else {
+                        panic!("{what}: one next hop expected");
+                    };
+                    self.0.insert(label, (uni.mpls_label, uni.addr));
+                }
+                crate::rib::Message::IlmDel { label, .. } => {
+                    self.0.remove(&label);
+                }
+                _ => {}
+            }
+        }
+        let entry = pe.map(|pe| pe(lab)).map(|pe| (vec![pe.label], pe.via));
+        let have: Vec<_> = self.0.values().cloned().collect();
+        let expected: Vec<_> = entry.into_iter().flat_map(|e| [e.clone(), e]).collect();
+        assert_eq!(have, expected, "{what}");
+    }
+}
+
+/// The route of a VRF with the RD of the PE is selected over the PE's. The
+/// swap entry of our transit label follows the PE's all the same, as a
+/// neighbor can have that one from us.
+#[tokio::test]
+async fn a_swap_entry_follows_a_received_path_under_our_own() {
+    for own_first in [false, true] {
+        let mut lab = transit_lab();
+        lab.bgp.reconcile_transit_labels(false);
+        let mut swaps = Swaps::default();
+        let own = || Some(attr("65009", "65000:1"));
+        if own_first {
+            lab.export("red", own());
+        }
+        lab.announce(a, "65000:1");
+        lab.up(a);
+        lab.export("red", own());
+        swaps.lead_to(&mut lab, Some(a), "announced");
+
+        lab.a.label = 77;
+        lab.announce(a, "65000:1");
+        swaps.lead_to(&mut lab, Some(a), "the PE's label changes");
+
+        lab.a.via = "fe80::77".parse().unwrap();
+        lab.up(a);
+        swaps.lead_to(&mut lab, Some(a), "the path to the PE changes");
+
+        lab.down(a);
+        swaps.lead_to(&mut lab, None, "the PE is unreachable");
+        lab.up(a);
+        swaps.lead_to(&mut lab, Some(a), "the PE is reachable again");
+
+        // The other PE's path takes over, and is the last to go.
+        lab.announce(b, "65000:1");
+        lab.up(b);
+        swaps.lead_to(&mut lab, Some(a), "a second PE");
+        withdraw(&mut lab, a);
+        swaps.lead_to(&mut lab, Some(b), "the first PE withdraws");
+        withdraw(&mut lab, b);
+        swaps.lead_to(&mut lab, None, "the second PE withdraws");
+        let labels = &mut lab.bgp.shard.labels;
+        assert_eq!(labels.free_vpn_v4(rd(), V4.parse().unwrap()), None);
+        assert_eq!(labels.free_vpn_v6(rd(), V6.parse().unwrap()), None);
+    }
+}
+
+/// The router becomes a transit once the routes are there: the received path
+/// under our own gets its label together with the swap entry.
+#[tokio::test]
+async fn a_received_path_under_our_own_gets_label_and_swap_entry() {
+    let mut lab = transit_lab();
+    let mut swaps = Swaps::default();
+    lab.announce(a, "65000:1");
+    lab.up(a);
+    lab.export("red", Some(attr("65009", "65000:1")));
+    swaps.lead_to(&mut lab, None, "no transit");
+    lab.bgp.reconcile_transit_labels(false);
+    swaps.lead_to(&mut lab, Some(a), "transit");
+}
+
+/// Two PEs, `a` and `b`, and the `inter-as-hybrid` VRF red have one RD. The
+/// route of red is the best one. Returns an iBGP and an eBGP peer as well.
+fn two_pes_under_the_hybrid_vrfs_own(
+    path_b: &'static str,
+    meds: [Option<u32>; 2],
+) -> (Lab, [usize; 2]) {
+    let mut lab = lab_between(PeerType::IBGP, true, PeerType::IBGP);
+    lab.b.path = path_b;
+    lab.bgp
+        .rib_known_vrfs
+        .get_mut("red")
+        .unwrap()
+        .inter_as_hybrid = true;
+    let like = lab.b.peer;
+    lab.bgp.peers.get_mut_by_idx(like).unwrap().reflector_client = true;
+    let others = [(0xc, PeerType::IBGP), (0xd, PeerType::EBGP)].map(|(n, peer_type)| {
+        let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n);
+        let ident = add_unnumbered_on(&mut lab.bgp, link_local, n.into());
+        let like = lab.bgp.peers.get_by_idx(like).unwrap();
+        let enhe = like.cap_send.extended_nexthop.clone();
+        let peer = lab.bgp.peers.get_mut_by_idx(ident).unwrap();
+        peer.peer_type = peer_type;
+        peer.cap_send.extended_nexthop = enhe.clone();
+        peer.cap_recv.extended_nexthop = enhe;
+        // The VRF's VPNv6 route leaves with our IPv6 address as next hop.
+        peer.param.local_addr = Some("[2001:db8::9]:179".parse().unwrap());
+        lab.bgp.peers.membership_enroll(ident);
+        let router_id = lab.bgp.router_id;
+        let bgp = &mut lab.bgp;
+        crate::bgp::update_group::attach(
+            &mut bgp.update_groups,
+            &mut bgp.peers,
+            ident,
+            router_id,
+            false,
+        );
+        ident
+    });
+    lab.announce_med(a, "65000:1", meds[0]);
+    lab.announce_med(b, "65000:1", meds[1]);
+    lab.up(a);
+    lab.up(b);
+    let mut own = attr("65002", "65000:1");
+    own.med = Some(bgp_packet::Med::new(5));
+    for prefix in [V4, V6] {
+        let (vrf, label, to, via_ibgp) = ("red".to_string(), OWN, ExportTo::Vpn, true);
+        let attr = own.clone();
+        lab.bgp
+            .process_vrf_global_msg(match prefix.parse().unwrap() {
+                IpNet::V4(prefix) => BgpGlobalMsg::Export {
+                    vrf,
+                    prefix,
+                    attr,
+                    label,
+                    to,
+                    via_ibgp,
+                },
+                IpNet::V6(prefix) => BgpGlobalMsg::ExportV6 {
+                    vrf,
+                    prefix,
+                    attr,
+                    label,
+                    to,
+                    via_ibgp,
+                },
+            });
+    }
+    (lab, others)
+}
+
+/// Sets the process-wide MED policy back in the end.
+struct Restore(MedPolicy);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        self.0.install();
+    }
+}
+
+const ALWAYS_COMPARE: MedPolicy = MedPolicy {
+    always_compare: true,
+    missing_as_worst: false,
+};
+const MISSING_AS_WORST: MedPolicy = MedPolicy {
+    always_compare: false,
+    missing_as_worst: true,
+};
+
+/// A MED policy can move the path behind a route that stays the best one:
+/// that is for the iBGP peers, which are not sent the best one.
+#[tokio::test]
+async fn a_med_policy_moves_the_path_beside_the_hybrid_vrfs_own() {
+    let default = MedPolicy::default();
+    for (path_b, meds, moved_by, not_by) in [
+        (
+            "65003",
+            [Some(80), Some(70)],
+            ALWAYS_COMPARE,
+            MISSING_AS_WORST,
+        ),
+        ("65002", [None, Some(70)], MISSING_AS_WORST, ALWAYS_COMPARE),
+    ] {
+        let (lab, _) = two_pes_under_the_hybrid_vrfs_own(path_b, meds);
+        let changes = |med| {
+            let shard = &lab.bgp.shard;
+            let v4 = shard.v4vpn[&rd()].beside_changes(V4.parse().unwrap(), default, med);
+            let v6 = shard.v6vpn[&rd()].beside_changes(V6.parse().unwrap(), default, med);
+            assert_eq!(v4, v6);
+            v4
+        };
+        assert_eq!(changes(moved_by), [PeerType::IBGP]);
+        assert_eq!(changes(not_by), []);
+        assert_eq!(changes(default), []);
+    }
+}
+
+/// The iBGP peers are sent the path that a new MED policy puts behind the
+/// VRF's route. The eBGP peers have that route already and are sent nothing.
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn med_change_sends_ibgp_peers_the_path_beside_the_hybrid_vrfs_own() {
+    let _restore = Restore(MedPolicy::current());
+    for (policy, path_b, meds) in [
+        (ALWAYS_COMPARE, "65003", [Some(80), Some(70)]),
+        (MISSING_AS_WORST, "65002", [None, Some(70)]),
+    ] {
+        MedPolicy::default().install();
+        let (mut lab, [ibgp, ebgp]) = two_pes_under_the_hybrid_vrfs_own(path_b, meds);
+        let have = |lab: &Lab, med| {
+            assert_eq!(sent(lab, ibgp, "65000:1"), [Some(med); 2], "{policy:?}");
+            assert_eq!(sent(lab, ebgp, "65000:1"), [Some(5); 2], "{policy:?}");
+        };
+        let first = meds[0].unwrap_or(0);
+        have(&lab, first);
+        // What is to be sent still: nothing from before.
+        for (policy, med) in [(policy, 70), (policy, 70), (MedPolicy::default(), first)] {
+            for ident in [ibgp, ebgp] {
+                let peer = lab.bgp.peers.get_mut_by_idx(ident).unwrap();
+                peer.cache_vpnv4.clear();
+                peer.cache_vpnv4_rev.clear();
+                peer.cache_vpnv6.clear();
+                peer.cache_vpnv6_rev.clear();
+            }
+            let moved = MedPolicy::current() != policy;
+            policy.install();
+            lab.bgp.bestpath_recompute_all();
+            have(&lab, med);
+            for (ident, sent) in [(ibgp, moved), (ebgp, false)] {
+                let peer = lab.bgp.peers.get_by_idx(ident).unwrap();
+                let queued = [!peer.cache_vpnv4.is_empty(), !peer.cache_vpnv6.is_empty()];
+                assert_eq!(queued, [sent; 2], "{policy:?}");
+            }
+        }
+    }
+}
+
+/// The swap entry follows the PE whose path a new MED policy prefers, where
+/// that is the selected path, and where the route of the VRF is.
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn med_change_moves_the_swap_entry_of_a_received_path() {
+    let _restore = Restore(MedPolicy::current());
+    for (policy, path_b, meds) in [
+        (ALWAYS_COMPARE, "65003", [Some(80), Some(70)]),
+        (MISSING_AS_WORST, "65002", [None, Some(70)]),
+    ] {
+        for own in [false, true] {
+            MedPolicy::default().install();
+            let mut lab = transit_lab();
+            lab.b.path = path_b;
+            lab.bgp.reconcile_transit_labels(false);
+            lab.announce_med(a, "65000:1", meds[0]);
+            lab.announce_med(b, "65000:1", meds[1]);
+            lab.up(a);
+            lab.up(b);
+            if own {
+                lab.export("red", Some(attr("65009", "65000:1")));
+            }
+            let mut swaps = Swaps::default();
+            let what = format!("{policy:?}, own: {own}");
+            swaps.lead_to(&mut lab, Some(a), &format!("before {what}"));
+            policy.install();
+            lab.bgp.bestpath_recompute_all();
+            swaps.lead_to(&mut lab, Some(b), &format!("with {what}"));
+            MedPolicy::default().install();
+            lab.bgp.bestpath_recompute_all();
+            swaps.lead_to(&mut lab, Some(a), &format!("after {what}"));
+        }
     }
 }
