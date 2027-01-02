@@ -20,6 +20,14 @@ fn hybrid() -> Reexport {
     }
 }
 
+/// Joins a fabric and a core, and relays between VPN domains.
+fn hybrid_gateway() -> Reexport {
+    Reexport {
+        gateway_pe: true,
+        ..hybrid()
+    }
+}
+
 fn med(med: u32) -> BgpAttr {
     BgpAttr {
         med: Some(Med::new(med)),
@@ -109,7 +117,12 @@ async fn an_own_route_and_one_from_the_fabric_go_before_the_copy() {
         red.network(prefix, false);
         assert_eq!(vpn(&mut red), Some((60, true)), "{prefix}");
 
-        // An iBGP peer sends these too, but not as a VPN route.
+        // From an iBGP peer only a gateway takes it to the core.
+        red.import_via("65000:110", Evpn, prefix, med(75), false);
+        assert_eq!(vpn(&mut red), Some((75, false)), "{prefix}");
+        let mut red = Vrf::new(hybrid_gateway());
+        red.import_via(COPY, Vpn, prefix, preferred.clone(), true);
+        assert_eq!(vpn(&mut red), Some((60, true)), "{prefix}");
         red.import_via("65000:110", Evpn, prefix, med(75), true);
         assert_eq!(vpn(&mut red), Some((75, false)), "{prefix}");
     }
@@ -162,17 +175,50 @@ async fn a_med_policy_change_reaches_the_path_behind_the_copy() {
     }
 }
 
-/// From one table to the other, a route an iBGP peer sent goes to all peers,
-/// whatever becomes of it in its own table.
+/// A route an iBGP peer sent goes to both tables for eBGP peers alone. A
+/// gateway takes it from one to the other for all peers.
 #[tokio::test]
-async fn a_route_goes_to_all_peers_of_the_other_table() {
+async fn a_route_goes_to_the_other_table_for_ibgp_peers_from_a_gateway_alone() {
+    let gone = None;
+    let kept = Some((60, true));
+    let all = Some((60, false));
+    for (reexport, from, to_vpn, to_evpn) in [
+        (hybrid(), Vpn, kept, kept),
+        (hybrid(), Evpn, kept, kept),
+        (hybrid_gateway(), Vpn, kept, all),
+        (hybrid_gateway(), Evpn, all, gone),
+        (gateway(), Vpn, gone, all),
+        (gateway(), Evpn, all, gone),
+    ] {
+        for prefix in PREFIXES {
+            for (table, expected) in [(Vpn, to_vpn), (Evpn, to_evpn)] {
+                let what = format!("{prefix} {reexport:?} {from:?} to {table:?}");
+                let mut red = Vrf::new(reexport);
+                red.import_via(COPY, from, prefix, med(60), true);
+                assert_eq!(exported(&mut red, table), expected, "{what}");
+            }
+        }
+    }
+}
+
+/// The path of the other AS came by one table, and the other ASBR's copy,
+/// the better path, by the other: what goes to either table is the first.
+#[tokio::test]
+async fn a_copy_from_the_other_table_does_not_take_the_place() {
     for prefix in PREFIXES {
         for (from, other) in [(Vpn, Evpn), (Evpn, Vpn)] {
-            let what = format!("{prefix} from {from:?}");
-            for (table, kept) in [(from, true), (other, false)] {
+            for table in [Vpn, Evpn] {
+                let what = format!("{prefix} {from:?} to {table:?}");
+                let preferred = BgpAttr {
+                    local_pref: Some(LocalPref::new(200)),
+                    ..med(60)
+                };
                 let mut red = Vrf::new(hybrid());
-                red.import_via(COPY, from, prefix, med(60), true);
-                assert_eq!(exported(&mut red, table), Some((60, kept)), "{what}");
+                red.import_via(REMOTE, from, prefix, med(70), false);
+                red.import_via(COPY, other, prefix, preferred, true);
+                assert_eq!(exported(&mut red, table), Some((70, false)), "{what}");
+                red.withdraw_import(REMOTE, from, prefix);
+                assert_eq!(exported(&mut red, table), Some((60, true)), "{what}");
             }
         }
     }

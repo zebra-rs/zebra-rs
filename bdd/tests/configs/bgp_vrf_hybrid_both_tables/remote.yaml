@@ -1,0 +1,66 @@
+# remote (AS 65001): the other AS, with 10.2.0.0/24 and 2001:db8:2::/64 in
+# VRF cust. It has sessions with each ASBR of AS 65000.
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+router:
+  bgp:
+    global:
+      as: 65001
+      router-id: 192.168.26.4
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.26.1
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: evpn
+        enabled: true
+    - remote-address: 192.168.26.2
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: evpn
+        enabled: true
+    - remote-address: 2001:db8:26::1
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    - remote-address: 2001:db8:26::2
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: cust
+      rd: 65001:104
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.2.0.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:2::/64
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true

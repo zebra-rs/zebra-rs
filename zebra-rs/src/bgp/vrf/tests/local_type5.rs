@@ -549,48 +549,32 @@ async fn g3_the_own_type5_stays_beside_a_leak_from_ibgp() {
     }
 }
 
-/// A fabric route still goes to the core when a leak is the best path.
+/// With a leak as the best path, a route that an iBGP peer sent still goes to
+/// the VPN side as it does without the leak: to all peers from the fabric in a
+/// gateway, and to eBGP peers alone in an `inter-as-hybrid` VRF.
 #[tokio::test]
-async fn g7_a_fabric_route_is_relayed_beside_a_leak() {
+async fn g7_a_route_from_ibgp_is_relayed_beside_a_leak() {
     let hybrid = Reexport {
         inter_as_hybrid: true,
         ..Default::default()
     };
-    let mut failed = Vec::new();
     for prefix in PREFIXES {
-        for (what, reexport) in [("gateway", gateway()), ("hybrid", hybrid)] {
+        for (reexport, from, kept) in [
+            (gateway(), Evpn, false),
+            (hybrid, Evpn, true),
+            (hybrid, Vpn, true),
+        ] {
+            let what = format!("{prefix} {reexport:?} {from:?}");
+            let expected = Some((OTHER, kept));
             let mut task = Task::new("tenant", 20, reexport);
-            task.import("65012:1", Evpn, prefix, attr(OTHER, None));
-            assert_eq!(last(&mut task, false), Some((OTHER, false)), "control");
+            task.import("65012:1", from, prefix, attr(OTHER, None));
+            assert_eq!(last(&mut task, false), expected, "control {what}");
             let path = published(Evpn, prefix, attr(LOCAL, None));
             task.local_import("core", prefix, Some(path));
             task.install(prefix, 65000);
-            let got = last(&mut task, false);
-            if got != Some((OTHER, false)) {
-                failed.push((prefix, what, got));
-            }
+            assert!(task.local_row(prefix).is_some(), "control {what}");
+            assert_eq!(last(&mut task, false), expected, "{what}");
         }
-    }
-    assert!(failed.is_empty(), "{failed:?}");
-}
-
-/// With a leak as the best path, a VPN route from an iBGP peer still goes to
-/// the VPN's eBGP peers, and to them alone.
-#[tokio::test]
-async fn g7_a_vpn_route_from_ibgp_stays_restricted_beside_a_leak() {
-    for prefix in PREFIXES {
-        let hybrid = Reexport {
-            inter_as_hybrid: true,
-            ..Default::default()
-        };
-        let mut task = Task::new("tenant", 20, hybrid);
-        task.import("65012:1", Vpn, prefix, attr(OTHER, None));
-        assert_eq!(last(&mut task, false), Some((OTHER, true)), "control");
-        let path = published(Evpn, prefix, attr(LOCAL, None));
-        task.local_import("core", prefix, Some(path));
-        task.install(prefix, 65000);
-        assert!(task.local_row(prefix).is_some(), "control");
-        assert_eq!(last(&mut task, false), Some((OTHER, true)), "{prefix}");
     }
 }
 

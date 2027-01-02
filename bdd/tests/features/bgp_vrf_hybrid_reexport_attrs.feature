@@ -23,7 +23,7 @@ Feature: A re-exported VRF route carries this PE's forwarding attributes, not th
   └───────┬────────────────────┬────────────────────┬───────┘
      ┌────┴────┐          ┌────┴────┐          ┌────┴────┐
      │   h1    │  EVPN    │   z1    │  VPNv4   │   z2    │
-     │ scripted│─iBGP────▶│  (DUT)  │─iBGP────▶│ zebra-rs│
+     │ scripted│─iBGP────▶│  (DUT)  │─eBGP────▶│ zebra-rs│
      │ Type-5  │          │vrf-blue │          │vrf-blue │
      │ .32.2/24│          │ hybrid  │          │ .32.3/24│
      └─────────┘          │ .32.1/24│          └─────────┘
@@ -34,8 +34,8 @@ Feature: A re-exported VRF route carries this PE's forwarding attributes, not th
   10.20.0.0/24 as a Type-5 with RT 65000:100, the SRv6 SID
   fc00:0:2:e000:: (End.DT46), Router's MAC 02:aa:bb:cc:dd:ee and the
   VXLAN Encapsulation extended community. z1's vrf-blue (MPLS,
-  `inter-as-hybrid`) imports it and re-exports it to z2 as VPNv4 under
-  RD 65000:1, and z2 imports that into its own vrf-blue.
+  `inter-as-hybrid`) imports it and re-exports it to z2, in AS 65001, as
+  VPNv4 under RD 65000:1, and z2 imports that into its own vrf-blue.
 
   Scenario: Setup topology and establish sessions
     Given a clean test environment

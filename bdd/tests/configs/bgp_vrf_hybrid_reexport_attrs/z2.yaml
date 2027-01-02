@@ -1,4 +1,4 @@
-# z2 (AS 65000) receives z1's VPNv4 re-export of h1's route and imports it
+# z2 (AS 65001) receives z1's VPNv4 re-export of h1's route and imports it
 # into its own vrf-blue (RT 65000:100), whose detail view shows the
 # imported attributes, the Prefix-SID among them.
 vrf:
@@ -12,7 +12,7 @@ vrf:
 router:
   bgp:
     global:
-      as: 65000
+      as: 65001
       router-id: 192.168.32.3
     neighbor:
     - remote-address: 192.168.32.1
