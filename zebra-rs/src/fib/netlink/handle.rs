@@ -39,6 +39,7 @@ use crate::fib::fpm::{FpmFib, RouteOp, encode_route};
 use crate::fib::{FibAddr, FibLink, FibMdbEntry, FibMessage, FibNeighbor, FibNexthop, FibRoute};
 use crate::rib::entry::RibEntry;
 use crate::rib::inst::{IlmEntry, IlmType};
+use crate::rib::route::VRF_UNREACHABLE_METRIC;
 use crate::rib::{
     AddrGenMode, Bridge, Group, GroupTrait, MacAddr, Nexthop, NexthopMulti, NexthopUni, RibSubType,
     RibType, Vxlan, link,
@@ -260,13 +261,6 @@ pub(super) fn set_route_table(msg: &mut RouteMessage, table_id: u32) {
         msg.attributes.push(RouteAttribute::Table(table_id));
     }
 }
-
-/// The metric of the route a VRF's tables end in
-/// ([`vrf_unreachable_default`]). The number is the one the kernel's
-/// `vrf.rst` gives; read as a routing daemon reads a kernel metric it is
-/// distance 255 and metric 8192, below anything that is installed as a
-/// route to somewhere.
-pub const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272;
 
 /// The route a VRF's table of each family ends in: `unreachable default`
 /// at [`VRF_UNREACHABLE_METRIC`].
@@ -1884,9 +1878,12 @@ impl FibHandle {
         {
             return false;
         }
+        // Not always the metrics, in the table of a VRF.
+        let priorities = crate::rib::route::kernel_priorities(entry, false, table_id);
         match &entry.nexthop {
             Nexthop::Uni(_) | Nexthop::Multi(_) => {
-                self.route_ipv4_add_uni(prefix, entry, &entry.nexthop, table_id)
+                let nexthop = at_priority(entry.nexthop.clone(), priorities[0]);
+                self.route_ipv4_add_uni(prefix, entry, &nexthop, table_id)
                     .await
             }
             Nexthop::List(pro) => {
@@ -1899,10 +1896,14 @@ impl FibHandle {
                 // the entry again when the member comes back.
                 let mut ok = true;
                 let mut any = false;
-                for member in pro.nexthops.iter().filter(|m| m.is_valid()) {
+                for (member, priority) in pro.nexthops.iter().zip(priorities) {
+                    if !member.is_valid() {
+                        continue;
+                    }
                     any = true;
+                    let nexthop = at_priority(member.as_nexthop(), priority);
                     ok &= self
-                        .route_ipv4_add_uni(prefix, entry, &member.as_nexthop(), table_id)
+                        .route_ipv4_add_uni(prefix, entry, &nexthop, table_id)
                         .await;
                 }
                 ok && any
@@ -1913,17 +1914,19 @@ impl FibHandle {
                 // protection indirection group (when allocated) so a
                 // future membership swap rewires every protected
                 // prefix at once; the backup keeps its member gid.
+                let primary = at_priority(protect_primary_nexthop(pro), priorities[0]);
+                let backup = at_priority(pro.backup.as_nexthop(), priorities[1]);
                 let mut ok = true;
                 ok &= self
-                    .route_ipv4_add_uni(prefix, entry, &protect_primary_nexthop(pro), table_id)
+                    .route_ipv4_add_uni(prefix, entry, &primary, table_id)
                     .await;
                 ok &= self
-                    .route_ipv4_add_uni(prefix, entry, &pro.backup.as_nexthop(), table_id)
+                    .route_ipv4_add_uni(prefix, entry, &backup, table_id)
                     .await;
                 ok
             }
             Nexthop::Blackhole(bh) => {
-                self.route_ipv4_blackhole(prefix, entry, bh.metric, bh.kind, table_id, true)
+                self.route_ipv4_blackhole(prefix, entry, priorities[0], bh.kind, table_id, true)
                     .await
             }
             _ => true,
@@ -2032,7 +2035,12 @@ impl FibHandle {
         let attr = RouteAttribute::Destination(RouteAddress::Inet(prefix.addr()));
         msg.attributes.push(attr);
 
-        let attr = RouteAttribute::Priority(entry.metric);
+        // The next hop's, which the add path installed it with.
+        let attr = RouteAttribute::Priority(match nexthop {
+            Nexthop::Uni(uni) => uni.metric,
+            Nexthop::Multi(multi) => multi.metric,
+            _ => entry.metric,
+        });
         msg.attributes.push(attr);
 
         if let Nexthop::Uni(uni) = &nexthop
@@ -2231,41 +2239,53 @@ impl FibHandle {
         if !entry.is_protocol() {
             return;
         }
-        let del = |metric: u32| only.is_none_or(|only| only.contains(&metric));
+        // One per path, at the priority the add path installed it with.
+        let priorities = crate::rib::route::kernel_priorities(entry, false, table_id);
+        let del = |priority: u32| only.is_none_or(|only| only.contains(&priority));
 
         match &entry.nexthop {
             Nexthop::Link(_) => {}
-            Nexthop::Uni(uni) if del(uni.metric) => {
-                self.route_ipv4_del_uni(prefix, entry, &entry.nexthop, table_id)
-                    .await;
-            }
-            Nexthop::Multi(multi) if del(multi.metric) => {
-                self.route_ipv4_del_uni(prefix, entry, &entry.nexthop, table_id)
-                    .await;
-            }
-            Nexthop::Uni(_) | Nexthop::Multi(_) => {}
-            Nexthop::List(list) => {
-                for member in list.nexthops.iter().filter(|m| del(m.metric())) {
-                    self.route_ipv4_del_uni(prefix, entry, &member.as_nexthop(), table_id)
+            Nexthop::Uni(_) | Nexthop::Multi(_) => {
+                if del(priorities[0]) {
+                    let nexthop = at_priority(entry.nexthop.clone(), priorities[0]);
+                    self.route_ipv4_del_uni(prefix, entry, &nexthop, table_id)
                         .await;
+                }
+            }
+            Nexthop::List(list) => {
+                for (member, priority) in list.nexthops.iter().zip(priorities) {
+                    if del(priority) {
+                        let nexthop = at_priority(member.as_nexthop(), priority);
+                        self.route_ipv4_del_uni(prefix, entry, &nexthop, table_id)
+                            .await;
+                    }
                 }
             }
             Nexthop::Protect(pro) => {
                 // Mirror the add path: the primary route was keyed to
                 // the indirection gid, so the delete must name it too.
-                if del(pro.primary.metric()) {
-                    self.route_ipv4_del_uni(prefix, entry, &protect_primary_nexthop(pro), table_id)
+                if del(priorities[0]) {
+                    let primary = at_priority(protect_primary_nexthop(pro), priorities[0]);
+                    self.route_ipv4_del_uni(prefix, entry, &primary, table_id)
                         .await;
                 }
-                if del(pro.backup.metric()) {
-                    self.route_ipv4_del_uni(prefix, entry, &pro.backup.as_nexthop(), table_id)
+                if del(priorities[1]) {
+                    let backup = at_priority(pro.backup.as_nexthop(), priorities[1]);
+                    self.route_ipv4_del_uni(prefix, entry, &backup, table_id)
                         .await;
                 }
             }
             Nexthop::Blackhole(bh) => {
-                if del(bh.metric) {
-                    self.route_ipv4_blackhole(prefix, entry, bh.metric, bh.kind, table_id, false)
-                        .await;
+                if del(priorities[0]) {
+                    self.route_ipv4_blackhole(
+                        prefix,
+                        entry,
+                        priorities[0],
+                        bh.kind,
+                        table_id,
+                        false,
+                    )
+                    .await;
                 }
             }
         }

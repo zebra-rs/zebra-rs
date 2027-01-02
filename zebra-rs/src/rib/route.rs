@@ -1,6 +1,7 @@
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use prefix_trie::PrefixMap;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::RangeInclusive;
 use std::time::{Duration, Instant};
 
 use crate::fib::FibHandle;
@@ -1630,6 +1631,8 @@ fn static_reresolve_entry_v4(
         return lost;
     }
     let installed = entry.is_selected() && entry.is_fib();
+    // Not always the members' metrics, in the table of a VRF.
+    let priorities = kernel_priorities(entry, false, table_id);
     let mut changed = false;
     match &mut entry.nexthop {
         Nexthop::Uni(uni) => changed |= static_reresolve_uni_v4(uni, nmap, table, table_id),
@@ -1639,7 +1642,7 @@ fn static_reresolve_entry_v4(
             }
         }
         Nexthop::List(list) => {
-            for member in list.nexthops.iter_mut() {
+            for (member, priority) in list.nexthops.iter_mut().zip(priorities) {
                 if let NexthopMember::Uni(uni) = member {
                     let was = (installed && uni.valid).then_some(uni.gid);
                     changed |= static_reresolve_uni_v4(uni, nmap, table, table_id);
@@ -1648,7 +1651,11 @@ fn static_reresolve_entry_v4(
                     {
                         // A failed resolve leaves the nexthop as it was
                         // but for the id it gave up.
-                        lost.push(NexthopUni { gid, ..uni.clone() });
+                        lost.push(NexthopUni {
+                            gid,
+                            metric: priority,
+                            ..uni.clone()
+                        });
                     }
                 }
             }
@@ -2845,15 +2852,29 @@ fn rib_add(table: &mut PrefixMap<Ipv4Net, RibEntries>, prefix: &Ipv4Net, entry: 
     entries.push(entry);
 }
 
+/// The metric of the route a VRF's tables end in
+/// (`vrf_unreachable_default` in `fib/netlink/handle.rs`). The number is the one the kernel's
+/// `vrf.rst` gives; read as a routing daemon reads a kernel metric it is
+/// distance 255 and metric 8192, below anything that is installed as a
+/// route to somewhere.
+pub const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272;
+
 /// The kernel priorities `entry` is installed with, one for each of its
 /// paths in order (a floating route's members; a protected route's
 /// primary, then its backup): what each install path sets `RTA_PRIORITY`
 /// to, and what the kernel reports back. See [`path_priorities`].
 ///
-/// Priority 1 in the IPv6 table of a VRF is kept for the throw routes of
-/// its SIDs (`fib/netlink/sid_throw.rs`): a route of the VRF to the same
-/// address, which a customer can announce with the metric it likes, would
-/// replace one there. An earlier run's route is where it is.
+/// In the tables of a VRF some priorities are zebra-rs's own. A route at
+/// one of them would replace what is there, and a customer can announce a
+/// route with the metric it likes (the MED):
+///
+/// - [`VRF_UNREACHABLE_METRIC`], where the table ends in an unreachable
+///   default. A route of the VRF is installed below it, whatever its
+///   metric: behind it, it would never be used.
+/// - 1 in the IPv6 table, for the throw routes of the VRF's SIDs
+///   (`fib/netlink/sid_throw.rs`).
+///
+/// An earlier run's route is where it is.
 pub(crate) fn kernel_priorities(entry: &RibEntry, v6: bool, table_id: u32) -> Vec<u32> {
     let metrics = match &entry.nexthop {
         Nexthop::Uni(uni) => vec![uni.metric],
@@ -2863,51 +2884,65 @@ pub(crate) fn kernel_priorities(entry: &RibEntry, v6: bool, table_id: u32) -> Ve
         Nexthop::Blackhole(bh) => vec![bh.metric],
         Nexthop::Link(_) => vec![entry.metric],
     };
-    let first = if table_id == RT_TABLE_MAIN || entry.stale {
-        1
-    } else {
-        2
+    let own = table_id != RT_TABLE_MAIN && !entry.stale;
+    let first = match (v6, own) {
+        (false, _) => 0,
+        (true, false) => 1,
+        (true, true) => 2,
     };
-    path_priorities(&metrics, v6, first)
+    let last = if own {
+        VRF_UNREACHABLE_METRIC - 1
+    } else {
+        u32::MAX
+    };
+    path_priorities(&metrics, v6, first..=last)
 }
 
 /// The kernel priority of each path of one route, from the paths' metrics.
 ///
-/// IPv4 takes a metric as it is. IPv6 has no priority 0: Linux reads it as
-/// "none given" and installs the route at 1024.
+/// A metric in `range` is a priority as it is, but for 0 in IPv6, which
+/// has no such priority: Linux reads it as "none given" and installs the
+/// route at 1024.
 ///
 /// - For a route with one priority that is only another number, and is
-///   left to the kernel.
+///   left to the kernel. A metric outside of `range` becomes the nearest
+///   in it.
 /// - Between the paths of a floating or protected route it is a different
 ///   order: the path at metric 0, the preferred one, would sit behind
-///   every other path below 1024. There it is installed at 1, the lowest
-///   priority IPv6 has, and a path whose own metric that takes moves up by
-///   one, and so on. The priorities stay distinct and in the metrics'
-///   order, and a route with no path at metric 0 keeps its metrics.
-///
-/// `first` is the lowest priority IPv6 routes may have, when it is not 1:
-/// the paths below it move up in the same way.
-fn path_priorities(metrics: &[u32], v6: bool, first: u32) -> Vec<u32> {
-    if !v6 {
-        return metrics.to_vec();
-    }
+///   every other path below 1024. There it is installed at the lowest
+///   priority of `range`, and a path whose own metric that takes moves up
+///   by one, and so on; down in the same way from the highest. The
+///   priorities stay distinct and in the metrics' order, and a route with
+///   all its metrics in `range` keeps them.
+fn path_priorities(metrics: &[u32], v6: bool, range: RangeInclusive<u32>) -> Vec<u32> {
+    let (first, last) = range.into_inner();
     let mut tiers = metrics.to_vec();
     tiers.sort_unstable();
     tiers.dedup();
     if tiers.len() < 2 {
         return metrics
             .iter()
-            .map(|&metric| if metric == 0 { 1024 } else { metric.max(first) })
+            .map(|&metric| {
+                if v6 && metric == 0 {
+                    1024
+                } else {
+                    metric.clamp(first, last)
+                }
+            })
             .collect();
     }
-    let mut last = first - 1;
-    let priorities: Vec<(u32, u32)> = tiers
-        .into_iter()
-        .map(|metric| {
-            last = metric.max(last.saturating_add(1));
-            (metric, last)
-        })
-        .collect();
+    let mut priorities = Vec::with_capacity(tiers.len());
+    let mut lowest = first;
+    for metric in tiers {
+        let priority = metric.max(lowest);
+        lowest = priority.saturating_add(1);
+        priorities.push((metric, priority));
+    }
+    let mut highest = last;
+    for (_, priority) in priorities.iter_mut().rev() {
+        *priority = (*priority).min(highest);
+        highest = priority.saturating_sub(1);
+    }
     metrics
         .iter()
         .map(|metric| {
@@ -5370,26 +5405,29 @@ mod tests {
     fn an_ipv6_routes_paths_keep_their_metrics_order_in_the_kernel() {
         use super::path_priorities;
         // IPv4 takes the metrics as they are.
-        assert_eq!(path_priorities(&[0, 10], false, 1), [0, 10]);
+        assert_eq!(path_priorities(&[0, 10], false, 0..=u32::MAX), [0, 10]);
         // One priority: left to the kernel.
-        assert_eq!(path_priorities(&[0], true, 1), [1024]);
-        assert_eq!(path_priorities(&[20], true, 1), [20]);
-        assert_eq!(path_priorities(&[0, 0], true, 1), [1024, 1024]);
+        assert_eq!(path_priorities(&[0], true, 1..=u32::MAX), [1024]);
+        assert_eq!(path_priorities(&[20], true, 1..=u32::MAX), [20]);
+        assert_eq!(path_priorities(&[0, 0], true, 1..=u32::MAX), [1024, 1024]);
         // Several: the path at 0 first, as configured.
-        assert_eq!(path_priorities(&[0, 10], true, 1), [1, 10]);
-        assert_eq!(path_priorities(&[0, 2000], true, 1), [1, 2000]);
+        assert_eq!(path_priorities(&[0, 10], true, 1..=u32::MAX), [1, 10]);
+        assert_eq!(path_priorities(&[0, 2000], true, 1..=u32::MAX), [1, 2000]);
         // A path whose metric that takes moves up by one, and so on.
-        assert_eq!(path_priorities(&[0, 1, 10], true, 1), [1, 2, 10]);
-        assert_eq!(path_priorities(&[0, 1, 2, 5], true, 1), [1, 2, 3, 5]);
+        assert_eq!(path_priorities(&[0, 1, 10], true, 1..=u32::MAX), [1, 2, 10]);
         assert_eq!(
-            path_priorities(&[0, u32::MAX - 1, u32::MAX], true, 1),
+            path_priorities(&[0, 1, 2, 5], true, 1..=u32::MAX),
+            [1, 2, 3, 5]
+        );
+        assert_eq!(
+            path_priorities(&[0, u32::MAX - 1, u32::MAX], true, 1..=u32::MAX),
             [1, u32::MAX - 1, u32::MAX]
         );
         // Nothing at 0: the metrics, whatever their order.
-        assert_eq!(path_priorities(&[5, 10], true, 1), [5, 10]);
-        assert_eq!(path_priorities(&[13, 12], true, 1), [13, 12]);
+        assert_eq!(path_priorities(&[5, 10], true, 1..=u32::MAX), [5, 10]);
+        assert_eq!(path_priorities(&[13, 12], true, 1..=u32::MAX), [13, 12]);
         // By path, not by rank.
-        assert_eq!(path_priorities(&[10, 0], true, 1), [10, 1]);
+        assert_eq!(path_priorities(&[10, 0], true, 1..=u32::MAX), [10, 1]);
     }
 
     /// A VRF's IPv6 table keeps priority 1 for the throw routes of its
@@ -5445,6 +5483,62 @@ mod tests {
         assert_eq!(uncovered_priorities(&left, &single(1), true, VRF), [1]);
         // Metrics 1 and 2 are one kernel route.
         assert!(uncovered_priorities(&single(1), &single(2), true, VRF).is_empty());
+    }
+
+    /// Nor is one where the table ends, of either family: a customer's
+    /// default route with the MED of the unreachable default would replace
+    /// it, and leave the table open when it goes.
+    #[test]
+    fn no_route_of_a_vrf_is_at_the_unreachable_defaults_priority() {
+        use super::super::entry::RibEntry;
+        use super::super::nexthop::{NexthopProtect, NexthopUni};
+        use super::super::{Nexthop, NexthopMember, RibType};
+        use super::VRF_UNREACHABLE_METRIC as END;
+        use super::kernel_priorities;
+
+        const VRF: u32 = 1001;
+        let uni = |metric| NexthopUni {
+            metric,
+            ..Default::default()
+        };
+        let single = |metric| {
+            let mut e = RibEntry::new(RibType::Bgp);
+            e.nexthop = Nexthop::Uni(uni(metric));
+            e
+        };
+        let protected = |primary, backup| {
+            let mut e = RibEntry::new(RibType::Bgp);
+            e.nexthop = Nexthop::Protect(NexthopProtect {
+                primary: NexthopMember::Uni(uni(primary)),
+                backup: NexthopMember::Uni(uni(backup)),
+                gid: 0,
+                promoted: false,
+            });
+            e
+        };
+        for v6 in [false, true] {
+            for metric in [END, END + 1, u32::MAX] {
+                assert_eq!(kernel_priorities(&single(metric), v6, VRF), [END - 1]);
+                assert_eq!(
+                    kernel_priorities(&single(metric), v6, RT_TABLE_MAIN),
+                    [metric]
+                );
+            }
+            assert_eq!(kernel_priorities(&single(END - 1), v6, VRF), [END - 1]);
+            // The paths of one route stay apart and in order.
+            for (primary, backup) in [(END, END + 1), (END - 1, END), (u32::MAX - 1, u32::MAX)] {
+                assert_eq!(
+                    kernel_priorities(&protected(primary, backup), v6, VRF),
+                    [END - 2, END - 1]
+                );
+            }
+            // What an earlier version put there is removed from there.
+            let mut left = single(END);
+            left.stale = true;
+            assert_eq!(kernel_priorities(&left, v6, VRF), [END]);
+        }
+        // IPv4 has a priority 0, and nothing of ours at 1.
+        assert_eq!(kernel_priorities(&protected(0, 1), false, VRF), [0, 1]);
     }
 
     /// What the mapping means for a route that changes shape: the routes

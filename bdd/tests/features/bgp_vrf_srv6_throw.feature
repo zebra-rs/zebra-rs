@@ -28,6 +28,8 @@ Feature: A VRF's SRv6 routes forward though its IPv6 table ends in an unreachabl
   - z1.yaml, z2.yaml: the two PEs, one SID for each VRF.
   - z1-ce.yaml: z1 with a BGP session to ceA in the VRF.
   - ceA.yaml: ceA announces the address of z2's SID with MED 1.
+  - ceA-default.yaml: ceA announces default routes with the metric of the
+    VRF's unreachable default.
   - z1-steer.yaml: z1 with a static SRv6 route in the global table.
   - z1-nobgp.yaml: z1 without BGP.
   - z1-novrf.yaml: z1 without BGP and without the VRF.
@@ -142,11 +144,23 @@ Feature: A VRF's SRv6 routes forward though its IPv6 table ends in an unreachabl
     And command "ip -6 route show vrf vrf-cust" in namespace "z1" should eventually contain "throw fcbb:bbbb:2:40:: dev lo proto zebra metric 1 "
     And ping from "ceA" to "10.2.2.2" should eventually succeed
 
-  Scenario: The customer's session goes again
+  # The same of the route the table ends in, which has a metric of its own.
+  Scenario: A customer's default route does not replace the unreachable default
+    Given the test topology exists
+    When I apply config "ceA-default.yaml" to namespace "ceA"
+    Then command "ip -6 route show vrf vrf-cust default" in namespace "z1" should eventually contain "dev ce1 "
+    And command "ip route show vrf vrf-cust default" in namespace "z1" should eventually contain "dev ce1 "
+    And command "ip -6 route show vrf vrf-cust" in namespace "z1" should eventually contain "unreachable default dev lo metric 4278198272"
+    And command "ip route show vrf vrf-cust" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
+
+  Scenario: The customer goes, and the VRF's tables still end
     Given the test topology exists
     When I stop zebra-rs in namespace "ceA"
     And I apply config "z1.yaml" to namespace "z1"
-    Then show command "show bgp vrf vrf-cust summary" in namespace "z1" should eventually not contain "2001:db8:a::2"
+    Then command "ip -6 route show vrf vrf-cust default" in namespace "z1" should eventually not contain "dev ce1 "
+    And command "ip route show vrf vrf-cust default" in namespace "z1" should eventually not contain "dev ce1 "
+    And command "ip -6 route show vrf vrf-cust" in namespace "z1" should eventually contain "unreachable default dev lo metric 4278198272"
+    And command "ip route show vrf vrf-cust" in namespace "z1" should eventually contain "unreachable default metric 4278198272"
     And ping from "ceA" to "2001:db8:b::2" should eventually succeed
 
   # The kernel drops the routes of a link that goes down itself. The

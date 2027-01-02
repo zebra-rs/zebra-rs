@@ -87,5 +87,7 @@ router:
         remote-as: 65010
         timers: {connect-retry-time: 3}
         afi-safi:
+        - name: ipv4
+          enabled: true
         - name: ipv6
           enabled: true

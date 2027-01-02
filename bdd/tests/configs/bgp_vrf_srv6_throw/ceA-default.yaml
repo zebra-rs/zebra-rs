@@ -1,0 +1,35 @@
+# ceA - a customer that announces default routes with the metric the VRF's
+# own unreachable default has: the ones it was given by hand.
+interface:
+- if-name: eth0
+  ipv6:
+    address: 2001:db8:a::2/64
+  ipv4:
+    address: 10.1.1.2/24
+router:
+  bgp:
+    global:
+      as: 65010
+      router-id: 10.1.1.2
+    timer:
+      adv-interval:
+        ebgp: 1
+    neighbor:
+    - remote-address: 2001:db8:a::1
+      remote-as: 65001
+      enabled: true
+      timers: {connect-retry-time: 3}
+      afi-safi:
+      - name: ipv4
+        enabled: true
+      - name: ipv6
+        enabled: true
+    afi-safi:
+    - name: ipv4
+      redistribute:
+        kernel:
+          metric: 4278198272
+    - name: ipv6
+      redistribute:
+        kernel:
+          metric: 4278198272
