@@ -1,7 +1,7 @@
 //! The task of a `gateway-pe` VRF sends what it imported from one side to
 //! the other side alone (RFC 10039): an EVPN route to the VPN table, a VPN
 //! route to the EVPN table. A route of its own goes to both.
-use bgp_packet::{BgpAttr, Med, RouteDistinguisher};
+use bgp_packet::{BgpAttr, ClusterList, Med, OriginatorId, RouteDistinguisher};
 use ipnet::IpNet;
 use tokio::sync::mpsc;
 
@@ -190,6 +190,47 @@ async fn an_inter_as_hybrid_vrf_exports_every_import() {
             red.import("65011:1", source, prefix, 70);
             red.apply(&mut tables);
             assert_eq!(tables, want, "{prefix} {reexport:?} {source:?}");
+        }
+    }
+}
+
+/// An import that came through a route reflector goes out as a new route of
+/// this VRF: without the reflection path (RFC 4456), by which the reflector
+/// would drop it, and with its other attributes.
+#[tokio::test]
+async fn a_re_exported_import_has_no_reflection_path() {
+    let hybrid = Reexport {
+        inter_as_hybrid: true,
+        gateway_pe: false,
+    };
+    let reflected = BgpAttr {
+        med: Some(Med::new(70)),
+        originator_id: Some(OriginatorId::new(Ipv4Addr::new(10, 0, 0, 2))),
+        cluster_list: Some(ClusterList {
+            list: vec![Ipv4Addr::new(10, 0, 0, 8)],
+        }),
+        ..Default::default()
+    };
+    for reexport in [gateway(), hybrid] {
+        for source in [Vpn, Evpn] {
+            for prefix in PREFIXES {
+                let what = format!("{prefix} {reexport:?} {source:?}");
+                let mut red = Vrf::new(reexport);
+                red.import_attr("65011:1", source, prefix, reflected.clone());
+                let mut exports = 0;
+                while let Ok(msg) = red.global.try_recv() {
+                    let (BgpGlobalMsg::Export { attr, .. } | BgpGlobalMsg::ExportV6 { attr, .. }) =
+                        msg
+                    else {
+                        continue;
+                    };
+                    exports += 1;
+                    assert_eq!(attr.originator_id, None, "{what}");
+                    assert_eq!(attr.cluster_list, None, "{what}");
+                    assert_eq!(attr.med, Some(Med::new(70)), "{what}");
+                }
+                assert_eq!(exports, 1, "{what}");
+            }
         }
     }
 }

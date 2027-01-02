@@ -1,0 +1,68 @@
+# leaf (AS 65000): the EVPN VXLAN fabric. VRF red is L3VNI 4000, with the
+# host network 10.1.0.0/24 and 2001:db8:1::/64.
+vrf:
+- name: red
+  ipv4:
+    route-target:
+      import:
+      - 65000:4000
+      export:
+      - 65000:4000
+  ipv6:
+    route-target:
+      import:
+      - 65000:4000
+      export:
+      - 65000:4000
+bridge:
+- name: br4000
+vxlan:
+- name: vni4000
+  vni: 4000
+  local-address: 192.168.23.2
+  bridge: br4000
+interface:
+- if-name: br4000
+  vrf: red
+- if-name: host
+  vrf: red
+  ipv4:
+    address: 10.1.0.1/24
+  ipv6:
+    address: 2001:db8:1::1/64
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.23.2
+    neighbor:
+    - remote-address: 192.168.23.9
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    afi-safi:
+    - name: evpn
+      advertise-all-vni: true
+      kernel-route-exchange: true
+      encapsulation: vxlan
+      vtep-source: 192.168.23.2
+    vrf:
+    - name: red
+      rd: 65000:102
+      encapsulation: vxlan
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.0.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:1::/64
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true
+          l3vni: 4000
+          router-mac: 02:00:00:40:00:02
