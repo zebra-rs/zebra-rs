@@ -11,6 +11,8 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
+use bgp_packet::RouteDistinguisher;
+
 use crate::bgp::ethernet_segment::check_es_esi;
 use crate::bgp::max_prefix::SUPPORTED_FAMILY_NAMES;
 use crate::bgp::vpws::check_service_id;
@@ -380,6 +382,40 @@ pub fn vrf_srv6_function(leaves: &[(String, Vec<String>)]) -> Vec<String> {
             format!(
                 "router bgp: segment-routing srv6 function {function} is set for the VRFs {}; \
                  each VRF needs its own",
+                vrfs.join(", ")
+            )
+        })
+        .collect()
+}
+
+/// Whether a config line can carry a leaf [`vrf_rd`] reads.
+pub fn vrf_rd_line(line: &str) -> bool {
+    line.starts_with("router bgp vrf ") && line.contains(" rd ")
+}
+
+/// `router bgp vrf <name> rd <rd>`: the VPN and EVPN tables hold what a VRF
+/// exports by its RD and the prefix, so two VRFs with one RD would replace
+/// and withdraw each other's routes. `leaves` are a whole config's
+/// [`vrf_rd_line`]s as (callback path, arguments); the result is one error
+/// per RD that several VRFs have.
+pub fn vrf_rd(leaves: &[(String, Vec<String>)]) -> Vec<String> {
+    let mut rds: BTreeMap<RouteDistinguisher, Vec<&str>> = BTreeMap::new();
+    for (path, args) in leaves {
+        if path != "/router/bgp/vrf/rd" {
+            continue;
+        }
+        let [vrf, rd] = args.as_slice() else {
+            continue;
+        };
+        if let Ok(rd) = rd.parse() {
+            rds.entry(rd).or_default().push(vrf);
+        }
+    }
+    rds.into_iter()
+        .filter(|(_, vrfs)| vrfs.len() > 1)
+        .map(|(rd, vrfs)| {
+            format!(
+                "router bgp: rd {rd} is set for the VRFs {}; each VRF needs its own",
                 vrfs.join(", ")
             )
         })

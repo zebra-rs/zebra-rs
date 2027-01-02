@@ -56,7 +56,7 @@ router bgp {
 | `vrf <name>` | Create the VRF master device + kernel table |
 | `vrf <name> {ipv4,ipv6} route-target import <RT>` | Pull matching VPN routes into the VRF |
 | `vrf <name> {ipv4,ipv6} route-target export <RT>` | Tag this VRF's exported routes with `<RT>` |
-| `router bgp vrf <name> rd <RD>` | Route Distinguisher for this VRF's VPN NLRI |
+| `router bgp vrf <name> rd <RD>` | Route Distinguisher for this VRF's VPN NLRI. Two VRFs of a router cannot have the same one |
 | `router bgp vrf <name> label-mode per-vrf` | One MPLS label per VRF (the default) |
 | `router bgp vrf <name> neighbor <addr> remote-as <asn>` | A CE peer in the VRF |
 | `router bgp vrf <name> afi-safi ipv4 network <prefix>` | Originate a local route into the VRF |

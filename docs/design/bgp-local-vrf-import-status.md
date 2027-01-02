@@ -4,7 +4,7 @@
 
 Status as of 2027-01-02 on [main at 97f61b821](https://github.com/zebra-rs/zebra-rs/tree/97f61b821).
 
-**Next task — reject duplicate RDs, then Phase 4E and 4B.** See the
+**Next task — Phase 4E and 4B.** See the
 [proposed PR order](#proposed-pr-order).
 
 The BGP control plane distributes local imports and can export a selected,
@@ -88,10 +88,11 @@ and destination then advertise the same prefix.
 **Decision (2027-01-02).** Reject duplicate RDs. Ownership tracking for a
 shared RD is not planned.
 
-- [ ] Refuse a commit that gives two BGP VRFs the same RD. Name both VRFs in the error.
-- [ ] Compare RDs by value, so that two spellings of one RD are duplicates.
-- [ ] Check the resulting configuration, so that one commit can swap or move RDs.
-- [ ] Only log a warning for a startup configuration, as for other checks of this kind. Keep local imports pending for the VRFs concerned.
+- [x] Refuse a commit that gives two BGP VRFs the same RD. Name both VRFs in the error.
+- [x] Compare RDs by value. The schema accepts one spelling for each.
+- [x] Check the resulting configuration, so that one commit can swap or move RDs.
+- [x] Only log a warning for a startup configuration, as for other checks of this kind.
+- [ ] Keep local imports pending for the VRFs of such a startup configuration, once 4F can install them.
 - [ ] Add an upgrade note: a router with a shared RD still starts, but refuses commits until each VRF has its own.
 
 No BDD configuration in the repository uses one RD for two VRFs of a router.
@@ -257,7 +258,7 @@ The tenant is `vrf54` and the internet VRF is `vrf104009`.
 
 | Order | Work | Depends on |
 | --- | --- | --- |
-| 1 | Reject duplicate RDs | — |
+| 1 | Reject duplicate RDs (done) | — |
 | 2 | 4E — Fallback protection | — |
 | 3 | 4B — Forwarding infrastructure | Merged #3031 |
 | 4 | 4C — Connected forwarding and local delivery | 4B |

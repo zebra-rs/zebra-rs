@@ -1381,6 +1381,18 @@ impl ConfigManager {
             }
         }
 
+        // Two BGP VRFs with one RD would replace each other's routes. A
+        // startup config is only warned about, as above.
+        let duplicates = check::vrf_rd(&self.checked_lines(&candidate, check::vrf_rd_line));
+        if !duplicates.is_empty() {
+            if !startup {
+                return Err(anyhow::anyhow!(duplicates.join("\n")));
+            }
+            for error in &duplicates {
+                tracing::warn!("startup config: {error}");
+            }
+        }
+
         // RPKI caches: a name the list cannot take, more caches than
         // there is room for, an Expire interval that is not above the
         // other two. A startup config is only warned about, as above:
@@ -11930,3 +11942,7 @@ fn bgp_snmp_grammar() {
 #[cfg(test)]
 #[path = "tests/isis_metric.rs"]
 mod isis_metric_tests;
+
+#[cfg(test)]
+#[path = "tests/vrf_rd.rs"]
+mod vrf_rd_tests;
