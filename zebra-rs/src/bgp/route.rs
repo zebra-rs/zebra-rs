@@ -17266,6 +17266,20 @@ pub fn route_from_peer(
             );
         }
     }
+    // The SRv6 SID of a VRF's neighbor, before anything reads it or the
+    // route goes to the Adj-RIB-In.
+    if let Some(peer) = peers.get_by_idx(peer_id)
+        && bgp.local_rib.vrf_nexthops.is_some()
+        && peer.ipv6_srv6_encap().is_none()
+        && let Some(attr) = packet.bgp_attr.as_mut()
+        && remove_srv6_service_sids(attr)
+    {
+        bgp_adj_in_trace!(
+            peer,
+            "SRv6 service SIDs from a neighbor of a VRF without \
+             encapsulation-type; ignored"
+        );
+    }
     // Inbound loop checks: our AS in the AS_PATH (`aspath_own_as_loop`,
     // whose budget counts the prepend above), ORIGINATOR_ID equal to our
     // router-id or our router-id in CLUSTER_LIST (RFC 4456 §8). A route
@@ -19122,6 +19136,35 @@ pub(super) fn origin_validation_state_ingress(ebgp: bool, attr: &mut BgpAttr) ->
             .insert(ExtCommunityValue::origin_validation_state(keep));
     }
     states.into_iter().filter(|state| *state > 2).collect()
+}
+
+/// Remove the SRv6 service SIDs (RFC 9252) `attr` carries. True when it
+/// had any.
+///
+/// For a route from a neighbor of a VRF. A SID tells this router where to
+/// send the encapsulated packet, across its own SR domain, and a customer
+/// is outside of that: with the SID of another VPN it would have its
+/// traffic delivered there. SRv6 and its SIDs are for one trusted domain
+/// (RFC 9252, sections 9.2 and 9.3). A neighbor with `afi-safi ipv6
+/// encapsulation-type` is inside by configuration, and keeps its SIDs; the
+/// send side goes by the same rule.
+fn remove_srv6_service_sids(attr: &mut BgpAttr) -> bool {
+    use bgp_packet::PrefixSidTlv;
+    let Some(ps) = attr.prefix_sid.as_mut() else {
+        return false;
+    };
+    let before = ps.tlvs.len();
+    ps.tlvs.retain(|tlv| {
+        !matches!(
+            tlv,
+            PrefixSidTlv::Srv6L3Service(_) | PrefixSidTlv::Srv6L2Service(_)
+        )
+    });
+    let removed = ps.tlvs.len() != before;
+    if ps.tlvs.is_empty() {
+        attr.prefix_sid = None;
+    }
+    removed
 }
 
 pub fn route_update_ipv4(

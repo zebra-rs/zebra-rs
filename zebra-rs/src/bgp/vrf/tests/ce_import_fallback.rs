@@ -41,7 +41,7 @@ const RMAC: [u8; 6] = [0x02, 0, 0, 0x40, 0, 0x02];
 
 /// How a prefix stands in the VRF's table, as far as the RIB was told.
 #[derive(Debug, Clone, PartialEq)]
-enum Fib {
+pub(super) enum Fib {
     /// Not installed (never added, or deleted).
     Absent,
     /// Installed through this gateway with this MPLS label stack.
@@ -49,21 +49,23 @@ enum Fib {
     /// Installed through this gateway, VXLAN-encapsulated toward this
     /// VTEP with this VNI.
     Vxlan(IpAddr, IpAddr, u32),
+    /// Installed SRv6-encapsulated toward these segments.
+    Srv6(Vec<std::net::Ipv6Addr>),
 }
 
 /// The task of VRF `red` in AS 65000 with one CE neighbor, and what it
 /// asked the RIB to install.
-struct Vrf {
-    vrf: BgpVrf,
+pub(super) struct Vrf {
+    pub(super) vrf: BgpVrf,
     _inbox: BgpVrfInbox,
     rib: mpsc::UnboundedReceiver<RibInbound>,
     _global: mpsc::UnboundedReceiver<BgpGlobalMsg>,
     fib: BTreeMap<IpNet, Fib>,
-    ce: usize,
+    pub(super) ce: usize,
 }
 
 impl Vrf {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (inbound_tx, rib) = mpsc::unbounded_channel();
         let client = RibClient::new(inbound_tx, ProtoId::from_raw(0));
         let ctx = ProtoContext::default_table(client);
@@ -144,7 +146,7 @@ impl Vrf {
 
     /// Run `packet` from the CE through `route_from_peer()`, as the CE's
     /// FSM runs it in the VRF's task.
-    fn receive_from_ce(&mut self, packet: UpdatePacket) {
+    pub(super) fn receive_from_ce(&mut self, packet: UpdatePacket) {
         let ce = self.ce;
         with_top(&mut self.vrf, |top, peers| {
             route_from_peer(ce, packet, top, peers, None)
@@ -267,7 +269,7 @@ impl Vrf {
 
     /// How `prefix` stands in the VRF's table, after everything sent to
     /// the RIB.
-    fn fib(&mut self, prefix: &str) -> Fib {
+    pub(super) fn fib(&mut self, prefix: &str) -> Fib {
         while let Ok(m) = self.rib.try_recv() {
             let (prefix, entry) = match m.msg {
                 crate::rib::Message::Ipv4Add { prefix, rib } => (IpNet::V4(prefix), Some(rib)),
@@ -279,6 +281,7 @@ impl Vrf {
             let fib = match entry.map(|e| e.nexthop) {
                 Some(crate::rib::Nexthop::Uni(uni)) => match uni.vxlan {
                     Some(v) => Fib::Vxlan(uni.addr, v.remote_vtep, v.l3vni),
+                    None if !uni.segs.is_empty() => Fib::Srv6(uni.segs),
                     None => Fib::Via(uni.addr, uni.mpls_label),
                 },
                 Some(other) => panic!("{prefix}: expected one next hop, got {other:?}"),
@@ -320,7 +323,7 @@ fn with_top(vrf: &mut BgpVrf, f: impl FnOnce(&mut BgpTop, &mut crate::bgp::peer_
     f(&mut top, &mut vrf.peers);
 }
 
-fn attr(path: &str) -> BgpAttr {
+pub(super) fn attr(path: &str) -> BgpAttr {
     BgpAttr {
         origin: Some(Origin::Igp),
         aspath: Some(As4Path::from_str(path).unwrap()),

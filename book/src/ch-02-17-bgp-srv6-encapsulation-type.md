@@ -42,7 +42,8 @@ no SID-based filtering is applied in either direction.
 `srv6-relax` differs from the unset default in *intent*: it marks the
 session as SRv6-aware (so SID-bearing routes are treated as first-class)
 while explicitly tolerating SID-less routes, whereas the unset default is
-simply SRv6-agnostic.
+simply SRv6-agnostic. For a neighbor in a VRF the unset default is
+different: see [Neighbors in a VRF](#neighbors-in-a-vrf).
 
 ## Configuration
 
@@ -102,6 +103,26 @@ The filter is applied symmetrically on a `srv6` session:
 A route's SID rides in the BGP Prefix-SID attribute, so a route learned
 *with* a SID propagates through unchanged and passes the filter at the
 next `srv6` hop. `srv6-relax` and the unset default apply no filtering.
+
+## Neighbors in a VRF
+
+A neighbor in a VRF is a customer, outside of the SRv6 network. zebra-rs
+does not take an SRv6 service SID from it: the route is used, by its next
+hop, and the SID is removed when the route arrives. Otherwise the
+customer could name the SID of another VPN and have its traffic delivered
+there. In the other direction a route is advertised to it without the
+SID.
+
+A neighbor of a VRF that is part of the SRv6 network has to be configured
+as such, with either mode:
+
+```
+set router bgp vrf cust neighbor 2001:db8:a::2 afi-safi ipv6 encapsulation-type srv6-relax
+```
+
+A change of the setting resets the session of such a neighbor, so that it
+applies to the routes received before as well: when it is removed, the
+neighbor's SIDs are no longer used.
 
 ## Originating SRv6 SIDs for the global IPv6 table
 

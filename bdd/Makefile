@@ -353,6 +353,10 @@ bgp_srv6_redistribute:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@bgp_srv6_redistribute"
 
+bgp_vrf_ce_srv6_sid:
+	mkdir -p allure-results
+	$(CUCUMBER) -- --concurrency=1 --tags "@bgp_vrf_ce_srv6_sid"
+
 bgp_srv6_vpn_transposition:
 	mkdir -p allure-results
 	$(CUCUMBER) -- --concurrency=1 --tags "@bgp_srv6_vpn_transposition"

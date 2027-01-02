@@ -1,0 +1,40 @@
+# z1 - a PE with ce as a BGP neighbor in VRF cust.
+#
+# The static route makes ce's next hop, its own locator, resolve in the
+# VRF: a customer can have that from a route it announces.
+vrf:
+- name: cust
+  ipv6:
+    route-target:
+      import:
+      - 65001:100
+      export:
+      - 65001:100
+interface:
+- if-name: z1-ce
+  vrf: cust
+  ipv6:
+    address: 2001:db8:a::1/64
+router:
+  static:
+    vrf:
+    - name: cust
+      ipv6:
+        route:
+        - prefix: fcbb:bbbb:77::/48
+          nexthop:
+          - address: 2001:db8:a::2
+  bgp:
+    global:
+      as: 65001
+      router-id: 10.0.0.1
+    vrf:
+    - name: cust
+      rd: 65001:100
+      neighbor:
+      - remote-address: 2001:db8:a::2
+        remote-as: 65010
+        timers: {connect-retry-time: 3}
+        afi-safi:
+        - name: ipv6
+          enabled: true
