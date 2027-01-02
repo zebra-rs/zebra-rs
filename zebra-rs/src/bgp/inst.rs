@@ -7551,17 +7551,13 @@ impl Bgp {
                 // Inter-AS Option B transit: re-program the swap ILM for our
                 // advertised local label toward the rerouted transport, or
                 // tear it down when no winner is left.
-                let survivor_label = self
-                    .shard
-                    .v4vpn
-                    .get(&rd)
-                    .and_then(|t| t.0.get(&p))
-                    .and_then(|c| c.iter().find_map(|r| r.local_label));
+                let labels = &mut self.shard.labels;
                 super::route::reconcile_vpn_swap_ilm(
                     &self.ctx.rib,
                     Some(&self.nexthop_cache),
-                    &selected,
-                    survivor_label,
+                    self.shard.v4vpn.get(&rd),
+                    p,
+                    || labels.free_vpn_v4(rd, p),
                 );
             }
             NhtDep::V6vpn(rd, p) => {
@@ -7571,17 +7567,13 @@ impl Bgp {
                 }
                 // Inter-AS Option B transit (VPNv6, review finding #8): the
                 // VPNv4 arm's swap-ILM re-program / tear-down.
-                let survivor_label = self
-                    .shard
-                    .v6vpn
-                    .get(&rd)
-                    .and_then(|t| t.0.get(&p))
-                    .and_then(|c| c.iter().find_map(|r| r.local_label));
+                let labels = &mut self.shard.labels;
                 super::route::reconcile_vpn_swap_ilm(
                     &self.ctx.rib,
                     Some(&self.nexthop_cache),
-                    &selected,
-                    survivor_label,
+                    self.shard.v6vpn.get(&rd),
+                    p,
+                    || labels.free_vpn_v6(rd, p),
                 );
             }
             NhtDep::Evpn(rd, prefix) => {
@@ -8201,17 +8193,13 @@ impl Bgp {
                 // our advertised local label now that the next-hop's
                 // transport resolved, or tear it down if it went away —
                 // including when the loss emptied the selection.
-                let survivor_label = self
-                    .shard
-                    .v4vpn
-                    .get(rd)
-                    .and_then(|t| t.0.get(p))
-                    .and_then(|c| c.iter().find_map(|r| r.local_label));
+                let labels = &mut self.shard.labels;
                 super::route::reconcile_vpn_swap_ilm(
                     &self.ctx.rib,
                     Some(&self.nexthop_cache),
-                    &selected,
-                    survivor_label,
+                    self.shard.v4vpn.get(rd),
+                    *p,
+                    || labels.free_vpn_v4(*rd, *p),
                 );
             }
             NhtDep::V6vpn(rd, p) => {
@@ -8235,17 +8223,13 @@ impl Bgp {
                 self.vrfs_follow_v6(*rd, *p, &selected, &[], None);
                 // Inter-AS Option B transit (VPNv6, review finding #8): the
                 // VPNv4 arm's swap-ILM re-program / tear-down.
-                let survivor_label = self
-                    .shard
-                    .v6vpn
-                    .get(rd)
-                    .and_then(|t| t.0.get(p))
-                    .and_then(|c| c.iter().find_map(|r| r.local_label));
+                let labels = &mut self.shard.labels;
                 super::route::reconcile_vpn_swap_ilm(
                     &self.ctx.rib,
                     Some(&self.nexthop_cache),
-                    &selected,
-                    survivor_label,
+                    self.shard.v6vpn.get(rd),
+                    *p,
+                    || labels.free_vpn_v6(*rd, *p),
                 );
             }
             NhtDep::Evpn(rd, prefix) => {

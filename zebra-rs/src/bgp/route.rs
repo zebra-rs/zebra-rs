@@ -1710,51 +1710,27 @@ pub(super) fn reconcile_swap_ilm(
     ilm_swap_install(rib_client, local, service_label, transport);
 }
 
-/// [`reconcile_swap_ilm`] for a VPN prefix after a (re)selection: a winner
-/// (re)programs the swap ILM; no winner — every candidate's next-hop
-/// unreachable, or none left — tears it down, since traffic arriving with
-/// our label has nowhere to go. `survivor_label` is the transit label the
-/// prefix's candidates still hold (`None` when nothing references one).
-/// `reconcile_swap_ilm(None)` alone returns without touching the entry, so
-/// an ILM used to survive its next-hop's loss (review follow-up on #8).
-pub(super) fn reconcile_vpn_swap_ilm(
+/// Bring the swap ILM of a VPN prefix in step with its paths, after any
+/// change to them, to what is selected, or to their next hops. The ILM leads
+/// to what [`LocalRibTable::transit_path`] gives. Without such a path, every
+/// received one's next hop being unreachable, it is torn down: traffic that
+/// arrives with our label has nowhere to go. With no received path left, a
+/// withdraw or an inbound-policy denial having taken the last, the label is
+/// released too (`free`).
+pub(super) fn reconcile_vpn_swap_ilm<P: Prefix + Copy>(
     rib_client: &crate::rib::client::RibClient,
     cache: Option<&super::nht::NexthopCache>,
-    selected: &[BgpRib],
-    survivor_label: Option<u32>,
-) {
-    match selected.first() {
-        Some(best) => reconcile_swap_ilm(rib_client, cache, Some(best)),
-        None => {
-            if let Some(local) = survivor_label {
-                ilm_swap_remove(rib_client, local);
-            }
-        }
-    }
-}
-
-/// The VPN transit bookkeeping after any change to a `(RD, prefix)`'s
-/// candidate set — an ingest (a replace, or an inbound-policy denial that
-/// drops the row) or a withdraw. With no candidate left the prefix's
-/// transit label is released (`free`) and its swap ILM torn down; with
-/// candidates left, [`reconcile_vpn_swap_ilm`]. Reading the label off the
-/// survivors alone missed the last-candidate denial: the shard had already
-/// removed the row, so nothing was found and both the label and the ILM
-/// leaked (review follow-up on #8).
-pub(super) fn vpn_transit_after_change(
-    rib_client: &crate::rib::client::RibClient,
-    cache: Option<&super::nht::NexthopCache>,
-    selected: &[BgpRib],
-    survivor_label: Option<Option<u32>>,
+    table: Option<&LocalRibTable<P>>,
+    prefix: P,
     free: impl FnOnce() -> Option<u32>,
 ) {
-    match survivor_label {
-        None => {
-            if let Some(local) = free() {
-                ilm_swap_remove(rib_client, local);
-            }
-        }
-        Some(label) => reconcile_vpn_swap_ilm(rib_client, cache, selected, label),
+    let unused = match table.and_then(|table| table.transit_path(prefix)) {
+        Some((_, Some(path))) => return reconcile_swap_ilm(rib_client, cache, Some(path)),
+        Some((label, None)) => label,
+        None => free(),
+    };
+    if let Some(local) = unused {
+        ilm_swap_remove(rib_client, local);
     }
 }
 
@@ -1855,7 +1831,7 @@ where
                 break;
             };
             if table.set_local_label(prefix, Some(label)) {
-                reconcile_swap_ilm(rib_client, Some(cache), table.1.get(&prefix));
+                reconcile_vpn_swap_ilm(rib_client, Some(cache), Some(table), prefix, || None);
                 changed.push(prefix);
             }
         } else {
@@ -3288,6 +3264,27 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
 
     pub fn candidates(&self, prefix: P) -> &[BgpRib] {
         self.0.get(&prefix).map(|c| c.as_slice()).unwrap_or(&[])
+    }
+
+    /// The transit label of the received paths to `prefix`, and the path its
+    /// swap ILM leads to: the selected one, or the best received one while a
+    /// route of our own is selected. That one hides the others here, but a
+    /// neighbor can have one of them, with the label
+    /// ([`Self::beside_withheld`], ADD-PATH). `None`: no path was received.
+    fn transit_path(&self, prefix: P) -> Option<(Option<u32>, Option<&BgpRib>)> {
+        let received = |rib: &BgpRib| rib.typ != BgpRibType::Originated;
+        let cands = self.candidates(prefix);
+        if !cands.iter().any(received) {
+            return None;
+        }
+        let label = cands.iter().find_map(|rib| rib.local_label);
+        let selected = self.1.get(&prefix).filter(|rib| received(rib));
+        let path = selected.or_else(|| {
+            let eligible = |rib: &BgpRib| rib.nexthop_reachable && received(rib);
+            let (index, _) = Self::best_matching(cands, self.med_policy(), eligible)?;
+            Some(&cands[index])
+        });
+        Some((label, path))
     }
 
     /// The path that plain neighbors of `peer_type` are sent for `prefix`
@@ -6372,20 +6369,13 @@ fn route_ipv4_update_decided(
         if rd.is_none() {
             fib_install_v4(bgp, prefix.prefix, &selected);
         } else if let Some(rd) = rd {
-            // `Some(label)` while candidates remain, `None` once the prefix
-            // is gone (an inbound-policy denial of the last candidate too).
-            let survivor_label = bgp
-                .shard
-                .v4vpn
-                .get(&rd)
-                .and_then(|t| t.0.get(&prefix.prefix))
-                .map(|c| c.iter().find_map(|r| r.local_label));
+            // An inbound-policy denial can have taken the last path.
             let labels = &mut bgp.shard.labels;
-            vpn_transit_after_change(
+            reconcile_vpn_swap_ilm(
                 bgp.rib_client,
                 bgp.nexthop_cache.as_deref(),
-                &selected,
-                survivor_label,
+                bgp.shard.v4vpn.get(&rd),
+                prefix.prefix,
                 || labels.free_vpn_v4(rd, prefix.prefix),
             );
         }
@@ -11190,25 +11180,19 @@ pub fn route_ipv4_withdraw(
     // the kernel; non-empty means a replacement path is now best
     // and a fresh Ipv4Add carries the new attrs.
     if let Some(rd) = rd {
-        // VPNv4 transit (Option B): the prefix is fully gone → release
-        // its local label and tear down the swap ILM; a surviving winner
+        // VPNv4 transit (Option B): no received path left → release the
+        // prefix's local label and tear down the swap ILM; a surviving one
         // keeps the same per-(RD,prefix) label, whose ILM is reconciled
-        // for the (possibly new) winner's received label / transport. An
+        // for the (possibly new) path's received label / transport. An
         // empty selection with candidates left (every survivor's next-hop
         // unreachable) keeps the label the survivors reference and only
         // drops the ILM — see the VPNv6 arm (review follow-up on #8).
-        let survivor_label = bgp
-            .shard
-            .v4vpn
-            .get(&rd)
-            .and_then(|t| t.0.get(&nlri.prefix))
-            .map(|c| c.iter().find_map(|r| r.local_label));
         let labels = &mut bgp.shard.labels;
-        vpn_transit_after_change(
+        reconcile_vpn_swap_ilm(
             bgp.rib_client,
             bgp.nexthop_cache.as_deref(),
-            &selected,
-            survivor_label,
+            bgp.shard.v4vpn.get(&rd),
+            nlri.prefix,
             || labels.free_vpn_v4(rd, nlri.prefix),
         );
     } else {
@@ -11522,19 +11506,13 @@ pub fn route_ipv6_update(
                 vrf_import_follow_v6(bgp, rd, prefix.prefix, &selected, &replaced);
                 // Inter-AS Option B transit (review finding #8): the swap-ILM
                 // reconcile the VPNv4 arm runs for our local label, or the
-                // release of label and ILM once the prefix is gone.
-                let survivor_label = bgp
-                    .shard
-                    .v6vpn
-                    .get(&rd)
-                    .and_then(|t| t.0.get(&prefix.prefix))
-                    .map(|c| c.iter().find_map(|r| r.local_label));
+                // release of label and ILM once no received path is left.
                 let labels = &mut bgp.shard.labels;
-                vpn_transit_after_change(
+                reconcile_vpn_swap_ilm(
                     bgp.rib_client,
                     bgp.nexthop_cache.as_deref(),
-                    &selected,
-                    survivor_label,
+                    bgp.shard.v6vpn.get(&rd),
+                    prefix.prefix,
                     || labels.free_vpn_v6(rd, prefix.prefix),
                 );
                 // Unconditional — see the unicast arm above (finding #6).
@@ -11612,26 +11590,20 @@ pub fn route_ipv6_withdraw(
             let selected = bgp.shard.select_best_path_vpn_v6(&rd, nlri.prefix);
 
             // VPNv6 transit (Option B, review finding #8), as the VPNv4 arm:
-            // the prefix fully gone → release its local label and tear down
-            // the swap ILM; a surviving winner keeps the per-(RD,prefix)
-            // label, whose ILM is reconciled for the new winner. An empty
+            // no received path left → release the local label and tear down
+            // the swap ILM; a surviving one keeps the per-(RD,prefix)
+            // label, whose ILM is reconciled for the new path. An empty
             // selection with candidates left (every survivor's next-hop
             // unreachable) keeps the label — the survivors still reference
             // it, and freeing it would hand the same label to another prefix
             // (review follow-up) — and only drops the ILM, which the NHT
             // re-evaluation re-installs when a next-hop resolves.
-            let survivor_label = bgp
-                .shard
-                .v6vpn
-                .get(&rd)
-                .and_then(|t| t.0.get(&nlri.prefix))
-                .map(|c| c.iter().find_map(|r| r.local_label));
             let labels = &mut bgp.shard.labels;
-            vpn_transit_after_change(
+            reconcile_vpn_swap_ilm(
                 bgp.rib_client,
                 bgp.nexthop_cache.as_deref(),
-                &selected,
-                survivor_label,
+                bgp.shard.v6vpn.get(&rd),
+                nlri.prefix,
                 || labels.free_vpn_v6(rd, nlri.prefix),
             );
 
