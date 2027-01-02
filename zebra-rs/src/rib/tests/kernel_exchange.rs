@@ -599,21 +599,49 @@ async fn legacy_proto_static_route_is_adopted_only_by_the_same_static() {
         let mut config = RibEntry::new(RibType::Static);
         config.nexthop = Nexthop::blackhole(0);
         // Another table, or another priority, is a different route.
-        rib.adopt_legacy_static(100, prefix, &config);
+        let _ = rib.adopt_legacy_static(100, prefix, &config);
         let mut other = config.clone();
         other.nexthop = Nexthop::blackhole(20);
-        rib.adopt_legacy_static(RT_TABLE_MAIN, prefix, &other);
+        let _ = rib.adopt_legacy_static(RT_TABLE_MAIN, prefix, &other);
         assert_eq!(entries(&rib, prefix, RT_TABLE_MAIN).len(), 1);
         // Not a static: never adopts.
         let mut ospf = config.clone();
         ospf.rtype = RibType::Ospf;
-        rib.adopt_legacy_static(RT_TABLE_MAIN, prefix, &ospf);
+        let _ = rib.adopt_legacy_static(RT_TABLE_MAIN, prefix, &ospf);
         assert_eq!(entries(&rib, prefix, RT_TABLE_MAIN).len(), 1);
 
-        rib.adopt_legacy_static(RT_TABLE_MAIN, prefix, &config);
+        let moved = rib.adopt_legacy_static(RT_TABLE_MAIN, prefix, &config);
+        assert!(moved.is_empty(), "replaced in place");
         assert!(entries(&rib, prefix, RT_TABLE_MAIN).is_empty());
         assert!(rib.legacy_statics.is_empty());
     }
+}
+
+/// In a VRF's IPv6 table a static of metric 1 is installed at 2, where it
+/// does not replace the one an earlier run put at 1: that one is handed
+/// back, to be deleted. One at the priority of the install is replaced.
+#[tokio::test]
+async fn a_legacy_static_the_install_does_not_replace_is_handed_back() {
+    const VRF: u32 = 1001;
+    let prefix: IpNet = "2001:db8:abcd::/64".parse().unwrap();
+    let mut rib = Rib::new(false).unwrap();
+    for metric in [1, 2, 3] {
+        let mut legacy = RibEntry::new(RibType::Kernel);
+        legacy.metric = metric;
+        legacy.nexthop = Nexthop::blackhole(metric);
+        let IpNet::V6(p) = prefix else { unreachable!() };
+        let table = &mut rib.vrf_tables.entry(VRF).or_default().table_v6;
+        table.entry(p).or_default().push(legacy);
+        rib.legacy_statics.insert((VRF, prefix, metric));
+    }
+    let mut config = RibEntry::new(RibType::Static);
+    config.nexthop = Nexthop::blackhole(1);
+    let moved = rib.adopt_legacy_static(VRF, prefix, &config);
+    assert_eq!(moved.iter().map(|e| e.metric).collect::<Vec<_>>(), [1]);
+    // Another static's stays.
+    let rows = entries(&rib, prefix, VRF);
+    assert_eq!(rows.iter().map(|e| e.metric).collect::<Vec<_>>(), [3]);
+    assert!(rib.legacy_statics.contains(&(VRF, prefix, 3)));
 }
 
 /// The two routes of each leftover case, at priorities 100 and 200. The

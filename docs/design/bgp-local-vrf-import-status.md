@@ -4,7 +4,7 @@
 
 Status as of 2027-01-02 on [main at 3ada8a6ff](https://github.com/zebra-rs/zebra-rs/tree/3ada8a6ff).
 
-**Next task — Phase 4E and 4B.** See the
+**Next task — Phase 4B.** See the
 [proposed PR order](#proposed-pr-order).
 
 The BGP control plane distributes local imports and can export a selected,
@@ -141,17 +141,14 @@ type or explicit ordering with the cleanup. See the [implementation notes](https
 
 This phase does not depend on 4B.
 
-**IPv4.** Every VRF table zebra-rs manages already ends in an unreachable
-default (`vrf_unreachable_default`).
+Every VRF table zebra-rs manages ends in an unreachable default, for IPv4
+and IPv6 (`vrf_unreachable_default`).
 
-- [ ] Keep the guard of the destination table across source withdrawal and deletion of the source VRF device.
-- [ ] Decide what to do for VRF devices owned by another program, which get no guard. Keep imports pending there, or require the owner to provide one.
-
-**IPv6.** There is no guard. An unreachable default also stops SRv6, whose
-outer lookup starts in the VRF table and has to reach the main table.
-
-- [ ] Add a guard that leaves SRv6 working: a route to each remote SID in the VRF table, or a rule that lets encapsulated packets through.
-- [ ] Keep IPv6 imports pending in a table without a guard.
+- [x] Add the IPv6 guard and leave SRv6 working. The outer lookup of an encapsulated packet starts in the VRF table and has to reach the main table: each SID of the table's SRv6 routes gets a `throw` route there (`fib/netlink/sid_throw.rs`), unless the VRF has the way to it itself. So does each one the main table's SRv6 routes (TI-LFA repairs, Mirror SIDs) and this router's Binding SIDs send to, because every further encapsulation is looked up from the VRF table again. Copied SID routes do not follow the underlay, and a rule by source address can be spoofed: see the [comparison](../../tests/local-vrf-import/ipv6-guard.sh).
+- [x] Keep the guard across source withdrawal and deletion of the source VRF device. It belongs to the destination table and goes with that VRF only.
+- [x] Decide what to do for VRF devices owned by another program (`--feature sonic`), which get no guard: imports stay pending there.
+- [ ] Enforce that decision when imports are activated (4F).
+- [ ] Drop packets from a VRF's interfaces that are addressed to a SID (RFC 8754, section 5.1). Not specific to local imports: the gap is older, and the `throw` routes narrow it to those SIDs. Until then the manual asks operators to filter.
 
 **Both families.**
 
@@ -259,7 +256,7 @@ The tenant is `vrf54` and the internet VRF is `vrf104009`.
 | Order | Work | Depends on |
 | --- | --- | --- |
 | 1 | Reject duplicate RDs (done) | — |
-| 2 | 4E — Fallback protection | — |
+| 2 | 4E — Fallback protection (guards done, tests with leaks follow 4F) | — |
 | 3 | 4B — Forwarding infrastructure | Merged #3031 |
 | 4 | 4C — Connected forwarding and local delivery | 4B |
 | 5 | 4D — VXLAN forwarding | 4B |
