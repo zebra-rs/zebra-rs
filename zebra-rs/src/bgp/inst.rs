@@ -694,8 +694,9 @@ pub(crate) fn import_targets_v6(
 }
 
 /// Inter-AS Option AB: does the route's RT fall in the import set of any
-/// `inter-as-hybrid` VRF? Such a received route is propagated only by
-/// that VRF's re-export (an `Originated` row with next-hop-self), so the
+/// `inter-as-hybrid` VRF? Such a received route is propagated by that
+/// VRF's re-export (an `Originated` row with next-hop-self), and itself
+/// only reflected from iBGP to iBGP peers, so the
 /// receive path marks it [`super::route::BgpRib::vrf_transit_only`] and
 /// the advertise path suppresses the transparent relay — otherwise the
 /// same prefix would reach a peer under several RDs and thrash the
@@ -5154,6 +5155,7 @@ impl Bgp {
                     attr: (*winner.attr).clone(),
                     label,
                     transport,
+                    via_ibgp: winner.learned_from_ibgp(),
                 });
             }
         }
@@ -5290,6 +5292,7 @@ impl Bgp {
                     attr: (*winner.attr).clone(),
                     label,
                     transport,
+                    via_ibgp: winner.learned_from_ibgp(),
                 });
             }
         }
@@ -5554,7 +5557,7 @@ impl Bgp {
         rd: bgp_packet::RouteDistinguisher,
         prefix: ipnet::Ipv4Net,
         old: &bgp_packet::BgpAttr,
-        new: &bgp_packet::BgpAttr,
+        new: &super::route::BgpRib,
         label: u32,
     ) {
         let before = import_targets(
@@ -5566,7 +5569,7 @@ impl Bgp {
         let after = import_targets(
             &self.rib_known_vrfs,
             super::vrf::ImportSource::Vpn,
-            &new.ecom,
+            &new.attr.ecom,
             Some(vrf),
         );
         for name in before.iter().filter(|n| !after.contains(n)) {
@@ -5583,9 +5586,10 @@ impl Bgp {
                     source: super::vrf::ImportSource::Vpn,
                     origin: self.sibling_origin(name, rd, prefix.into()),
                     prefix,
-                    attr: new.clone(),
+                    attr: (*new.attr).clone(),
                     label,
                     transport: Vec::new(),
+                    via_ibgp: new.learned_from_ibgp(),
                 });
             }
         }
@@ -5598,7 +5602,7 @@ impl Bgp {
         rd: bgp_packet::RouteDistinguisher,
         prefix: ipnet::Ipv6Net,
         old: &bgp_packet::BgpAttr,
-        new: &bgp_packet::BgpAttr,
+        new: &super::route::BgpRib,
         label: u32,
     ) {
         let before = import_targets_v6(
@@ -5610,7 +5614,7 @@ impl Bgp {
         let after = import_targets_v6(
             &self.rib_known_vrfs,
             super::vrf::ImportSource::Vpn,
-            &new.ecom,
+            &new.attr.ecom,
             Some(vrf),
         );
         for name in before.iter().filter(|n| !after.contains(n)) {
@@ -5627,9 +5631,10 @@ impl Bgp {
                     source: super::vrf::ImportSource::Vpn,
                     origin: self.sibling_origin(name, rd, prefix.into()),
                     prefix,
-                    attr: new.clone(),
+                    attr: (*new.attr).clone(),
                     label,
                     transport: Vec::new(),
+                    via_ibgp: new.learned_from_ibgp(),
                 });
             }
         }
@@ -5711,7 +5716,7 @@ impl Bgp {
             let tagged = tag_attr_with_export_rts(attr, &export_rts);
             rib.attr = self.shard.intern(tagged);
             let leak_label = local_leak_label(&rib.attr, rib.label);
-            self.releak_retagged_v4(vrf, rd, prefix, &old_attr, &rib.attr, leak_label);
+            self.releak_retagged_v4(vrf, rd, prefix, &old_attr, &rib, leak_label);
             let mut addpath_rib = rib.clone();
             let (_, selected, local_id) = self.shard.update(Some(rd), prefix, rib);
             addpath_rib.local_id = local_id;
@@ -5809,7 +5814,7 @@ impl Bgp {
             let tagged = tag_attr_with_export_rts(attr, &export_rts);
             rib.attr = self.shard.intern(tagged);
             let leak_label = local_leak_label(&rib.attr, rib.label);
-            self.releak_retagged_v6(vrf, rd, prefix, &old_attr, &rib.attr, leak_label);
+            self.releak_retagged_v6(vrf, rd, prefix, &old_attr, &rib, leak_label);
             let mut addpath_rib = rib.clone();
             let (_, selected, local_id) = self.shard.update_v6vpn(rd, prefix, rib);
             addpath_rib.local_id = local_id;
@@ -9711,6 +9716,7 @@ impl Bgp {
                 attr,
                 label,
                 to,
+                via_ibgp,
             } => {
                 let Some(rd) = self.vrfs.get(&vrf).and_then(|cfg| cfg.rd) else {
                     tracing::warn!(
@@ -9817,6 +9823,7 @@ impl Bgp {
                     esi: None,
                     vrf_transit_only: false,
                     vrf_imported: false,
+                    via_ibgp,
                     local_import: None,
                     smet_flags: 0,
                     igmp_max_resp_time: 0,
@@ -9905,6 +9912,7 @@ impl Bgp {
                 attr,
                 label,
                 to,
+                via_ibgp,
             } => {
                 let Some(rd) = self.vrfs.get(&vrf).and_then(|cfg| cfg.rd) else {
                     tracing::warn!(
@@ -9999,6 +10007,7 @@ impl Bgp {
                     esi: None,
                     vrf_transit_only: false,
                     vrf_imported: false,
+                    via_ibgp,
                     local_import: None,
                     smet_flags: 0,
                     igmp_max_resp_time: 0,
@@ -11062,6 +11071,10 @@ mod addpath_llgr_shared_queue_tests;
 #[cfg(test)]
 #[path = "tests/addpath_local_routes.rs"]
 mod addpath_local_routes_tests;
+
+#[cfg(test)]
+#[path = "tests/hybrid_ibgp.rs"]
+mod hybrid_ibgp_tests;
 
 #[cfg(test)]
 #[path = "tests/addpath_nht_review.rs"]

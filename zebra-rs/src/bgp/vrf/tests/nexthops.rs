@@ -464,7 +464,7 @@ async fn an_imported_route_with_the_next_hop_of_a_path_left_out_stays() {
     let attr = bgp_packet::BgpAttr::new();
     l.vrf
         .vrf
-        .handle_import_v4(rd, ImportSource::Vpn, p, attr, 100, &[]);
+        .handle_import_v4(rd, ImportSource::Vpn, p, attr, 100, &[], false);
     l.announce(&prefix, &own).await;
     let states = |l: &Lab| {
         let rows = l.vrf.vrf.shard.v4.candidates(p).iter();

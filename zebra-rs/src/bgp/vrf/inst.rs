@@ -547,6 +547,7 @@ pub fn vrf_emit_export(
     prefix: ipnet::Ipv4Net,
     attr: &bgp_packet::BgpAttr,
     to: ExportTo,
+    via_ibgp: bool,
 ) {
     let _ = exporter.tx.send(BgpGlobalMsg::Export {
         vrf: exporter.name.clone(),
@@ -554,6 +555,7 @@ pub fn vrf_emit_export(
         attr: attr.clone(),
         label: exporter.label,
         to,
+        via_ibgp,
     });
 }
 
@@ -577,6 +579,7 @@ pub fn vrf_emit_export_v6(
     prefix: ipnet::Ipv6Net,
     attr: &bgp_packet::BgpAttr,
     to: ExportTo,
+    via_ibgp: bool,
 ) {
     let _ = exporter.tx.send(BgpGlobalMsg::ExportV6 {
         vrf: exporter.name.clone(),
@@ -584,6 +587,7 @@ pub fn vrf_emit_export_v6(
         attr: attr.clone(),
         label: exporter.label,
         to,
+        via_ibgp,
     });
 }
 
@@ -603,7 +607,12 @@ struct Exported<'a> {
     weight: u32,
     tag: u32,
     rpki: crate::rpki::Validity,
+    /// Not for iBGP peers: see [`BgpRib::via_ibgp`].
+    via_ibgp: bool,
 }
+
+/// What a VRF exports to a table: the attributes and [`BgpRib::via_ibgp`].
+type Sent<'a> = (Cow<'a, bgp_packet::BgpAttr>, bool);
 
 impl<'a> Exported<'a> {
     fn new(path: &BgpRib, attr: Cow<'a, bgp_packet::BgpAttr>) -> Self {
@@ -612,6 +621,7 @@ impl<'a> Exported<'a> {
             weight: path.weight,
             tag: path.tag,
             rpki: path.rpki,
+            via_ibgp: false,
         }
     }
 }
@@ -632,6 +642,21 @@ fn best_own<P: prefix_trie::Prefix + Copy>(candidates: &[BgpRib], med: MedPolicy
         .map(|(i, _)| i)
 }
 
+/// The best of the paths an `inter-as-hybrid` VRF can export to the VPN
+/// table for all peers: its own, and the imports no iBGP peer sent.
+fn best_beside_ibgp<P: prefix_trie::Prefix + Copy>(
+    exporter: &VrfExporter,
+    candidates: &[BgpRib],
+    med: MedPolicy,
+) -> Option<usize> {
+    LocalRibTable::<P>::best_matching(candidates, med, |r| {
+        let exported = !r.vrf_imported
+            || import_source_of(r.remote_id).is_some_and(|src| exporter.reexport.to_vpn(src));
+        exported && !r.via_ibgp && r.nexthop_reachable
+    })
+    .map(|(i, _)| i)
+}
+
 /// What a VRF exports for a prefix whose candidates changed: for each
 /// table, the path, or `None` to withdraw. That is the best path,
 /// unless it was imported. An ordinary VRF never re-originates an imported
@@ -643,6 +668,13 @@ fn best_own<P: prefix_trie::Prefix + Copy>(candidates: &[BgpRib], med: MedPolicy
 /// or `gateway-pe` VRF does so on purpose, to the tables [`Reexport`] names
 /// for where the route came from, and without its route targets and
 /// reflection path ([`attr_for_reexport`]).
+///
+/// A VPN route that an iBGP peer sent goes from an `inter-as-hybrid` VRF to
+/// eBGP peers alone ([`BgpRib::via_ibgp`]), and only if the VRF has no other
+/// path for the prefix ([`best_beside_ibgp`]), even where the other one is
+/// not the best. Two ASBRs of one AS can each find the other's copy better
+/// than what the other AS sent them. With the best path alone, both would
+/// take their own copy back, and send it again once the other's is gone.
 ///
 /// With D-PATH (`VrfExporter::domains`), a route gets the domain it leaves,
 /// and an import that has crossed one of the VRF's already is exported to
@@ -679,6 +711,26 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
         Some(Exported::new(own, leave(attr, None)))
     };
     let (vpn, evpn) = relay_sides(exporter, winner);
+    if vpn && winner.via_ibgp {
+        let other = best_beside_ibgp::<P>(exporter, candidates, exporter.med);
+        let to_vpn = match other.map(|i| &candidates[i]) {
+            Some(path) if path.vrf_imported => {
+                let attr = Cow::Owned(attr_for_reexport(&path.attr));
+                Exported::new(path, leave(attr, import_source_of(path.remote_id)))
+            }
+            Some(own) => Exported::new(own, leave(Cow::Owned((*own.attr).clone()), None)),
+            None => {
+                let attr = Cow::Owned(attr_for_reexport(&winner.attr));
+                let mut path = Exported::new(winner, leave(attr, from));
+                path.via_ibgp = true;
+                path
+            }
+        };
+        return vec![
+            (ExportTo::Vpn, Some(to_vpn)),
+            (ExportTo::Evpn, export(evpn)),
+        ];
+    }
     if vpn == evpn {
         return vec![(ExportTo::Both, export(vpn))];
     }
@@ -694,12 +746,12 @@ fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
     prefix: P,
     selected: &'a [BgpRib],
     candidates: &[BgpRib],
-) -> Vec<(ExportTo, Option<Cow<'a, bgp_packet::BgpAttr>>)> {
+) -> Vec<(ExportTo, Option<Sent<'a>>)> {
     let exports = vrf_exports::<P>(exporter, selected, candidates);
     if !exporter.policies.any_export() {
         return exports
             .into_iter()
-            .filter_map(|(to, path)| Some((to.and(only)?, path.map(|p| p.attr))))
+            .filter_map(|(to, path)| Some((to.and(only)?, path.map(|p| (p.attr, p.via_ibgp)))))
             .collect();
     }
     let prefix = prefix.into();
@@ -715,7 +767,7 @@ fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
             let at = VrfPolicyUse::new(VrfPolicyTable::of(prefix, source), VrfPolicyDir::Export);
             let attr = path.as_ref().and_then(|path| {
                 if !exporter.policies.is_bound(at) {
-                    return Some(path.attr.clone());
+                    return Some((path.attr.clone(), path.via_ibgp));
                 }
                 let route = PolicyRoute {
                     source_vrf: None,
@@ -725,7 +777,7 @@ fn vrf_exports_policed<'a, P: prefix_trie::Prefix + Copy + Into<ipnet::IpNet>>(
                     rpki: path.rpki,
                 };
                 let permitted = exporter.policies.apply(at, prefix, route)?;
-                Some(Cow::Owned(permitted.attr))
+                Some((Cow::Owned(permitted.attr), path.via_ibgp))
             });
             out.push((side, attr));
         }
@@ -764,9 +816,9 @@ fn vrf_export_to_v4(
     selected: &[BgpRib],
     candidates: &[BgpRib],
 ) {
-    for (to, attr) in vrf_exports_policed(exporter, only, prefix, selected, candidates) {
-        match attr {
-            Some(attr) => vrf_emit_export(exporter, prefix, &attr, to),
+    for (to, sent) in vrf_exports_policed(exporter, only, prefix, selected, candidates) {
+        match sent {
+            Some((attr, via_ibgp)) => vrf_emit_export(exporter, prefix, &attr, to, via_ibgp),
             None => vrf_emit_withdraw(exporter, prefix, to),
         }
     }
@@ -780,9 +832,9 @@ fn vrf_export_to_v6(
     selected: &[BgpRib],
     candidates: &[BgpRib],
 ) {
-    for (to, attr) in vrf_exports_policed(exporter, only, prefix, selected, candidates) {
-        match attr {
-            Some(attr) => vrf_emit_export_v6(exporter, prefix, &attr, to),
+    for (to, sent) in vrf_exports_policed(exporter, only, prefix, selected, candidates) {
+        match sent {
+            Some((attr, via_ibgp)) => vrf_emit_export_v6(exporter, prefix, &attr, to, via_ibgp),
             None => vrf_emit_withdraw_v6(exporter, prefix, to),
         }
     }
@@ -1077,17 +1129,24 @@ fn med_change<P: prefix_trie::Prefix + Copy>(
     let key = |r: &BgpRib| (r.ident, r.remote_id);
     let old = key(winner);
     let paths = table.candidates(prefix);
-    let export =
-        if winner.vrf_imported && best_own::<P>(paths, previous) != best_own::<P>(paths, current) {
-            match relay_sides(exporter, winner) {
-                (false, false) => Some(ExportTo::Both),
-                (false, true) => Some(ExportTo::Vpn),
-                (true, false) => Some(ExportTo::Evpn),
-                (true, true) => None,
-            }
+    let export = if winner.vrf_imported {
+        let (vpn, evpn) = relay_sides(exporter, winner);
+        let own = best_own::<P>(paths, previous) != best_own::<P>(paths, current);
+        let beside = |med| best_beside_ibgp::<P>(exporter, paths, med);
+        let vpn = if vpn {
+            winner.via_ibgp && beside(previous) != beside(current)
         } else {
-            None
+            own
         };
+        match (vpn, !evpn && own) {
+            (true, true) => Some(ExportTo::Both),
+            (true, false) => Some(ExportTo::Vpn),
+            (false, true) => Some(ExportTo::Evpn),
+            (false, false) => None,
+        }
+    } else {
+        None
+    };
     if !table.winner_would_change(prefix, current) {
         return export.map(|to| MedChange {
             selected: vec![winner.clone()],
@@ -3083,6 +3142,7 @@ impl BgpVrf {
         prefix: ipnet::IpNet,
         attr: bgp_packet::BgpAttr,
         label: u32,
+        via_ibgp: bool,
     ) -> Option<super::super::route::BgpRib> {
         use super::super::route::{BgpRib, BgpRibType};
         let PolicyDecision {
@@ -3111,6 +3171,8 @@ impl BgpVrf {
             false,
         );
         row.vrf_imported = true;
+        // A Type-5 route crosses from one kind of route to the other.
+        row.via_ibgp = via_ibgp && source == ImportSource::Vpn;
         row.vxlan_vtep = vxlan_vtep;
         row.tag = tag;
         Some(row)
@@ -3133,7 +3195,7 @@ impl BgpVrf {
         self.clear_sibling(prefix, id);
         self.local.siblings.insert((prefix, id));
         if let Some(path) = received
-            && let Some(row) = self.import_row(rd, source, prefix, path.attr, path.label)
+            && let Some(row) = self.import_row(rd, source, prefix, path.attr, path.label, false)
         {
             self.local
                 .alternates
@@ -3185,8 +3247,9 @@ impl BgpVrf {
         attr: bgp_packet::BgpAttr,
         label: u32,
         transport: &[crate::rib::nht::ResolvedNexthop],
+        via_ibgp: bool,
     ) {
-        let Some(rib) = self.import_row(rd, source, prefix.into(), attr, label) else {
+        let Some(rib) = self.import_row(rd, source, prefix.into(), attr, label, via_ibgp) else {
             self.handle_withdraw_import(rd, source, prefix);
             return;
         };
@@ -3383,8 +3446,9 @@ impl BgpVrf {
         attr: bgp_packet::BgpAttr,
         label: u32,
         transport: &[crate::rib::nht::ResolvedNexthop],
+        via_ibgp: bool,
     ) {
-        let Some(rib) = self.import_row(rd, source, prefix.into(), attr, label) else {
+        let Some(rib) = self.import_row(rd, source, prefix.into(), attr, label, via_ibgp) else {
             self.handle_withdraw_import_v6(rd, source, prefix);
             return;
         };
@@ -4223,6 +4287,7 @@ impl BgpVrf {
             esi: None,
             vrf_transit_only: false,
             vrf_imported: false,
+            via_ibgp: false,
             local_import: None,
             smet_flags: 0,
             igmp_max_resp_time: 0,
@@ -4871,8 +4936,9 @@ impl BgpVrf {
                 attr,
                 label,
                 transport,
+                via_ibgp,
             } => {
-                self.handle_import_v4(rd, source, prefix, attr, label, &transport);
+                self.handle_import_v4(rd, source, prefix, attr, label, &transport, via_ibgp);
                 self.note_import_origin(rd, source, prefix.into(), origin);
             }
             BgpVrfMsg::WithdrawImport { rd, source, prefix } => {
@@ -4886,8 +4952,9 @@ impl BgpVrf {
                 attr,
                 label,
                 transport,
+                via_ibgp,
             } => {
-                self.handle_import_v6(rd, source, prefix, attr, label, &transport);
+                self.handle_import_v6(rd, source, prefix, attr, label, &transport, via_ibgp);
                 self.note_import_origin(rd, source, prefix.into(), origin);
             }
             BgpVrfMsg::WithdrawImportV6 { rd, source, prefix } => {
@@ -5157,6 +5224,10 @@ mod ce_import_fallback_tests;
 #[cfg(test)]
 #[path = "tests/gateway_pe.rs"]
 mod gateway_pe_tests;
+
+#[cfg(test)]
+#[path = "tests/hybrid_ibgp.rs"]
+mod hybrid_ibgp_tests;
 
 #[cfg(test)]
 #[path = "tests/domains.rs"]
@@ -7396,7 +7467,7 @@ pub(in crate::bgp) mod tests {
         let prefix: ipnet::Ipv4Net = "10.0.0.0/24".parse().unwrap();
         let attr = bgp_packet::BgpAttr::default();
 
-        vrf_emit_export(&exporter, prefix, &attr, ExportTo::Both);
+        vrf_emit_export(&exporter, prefix, &attr, ExportTo::Both, true);
 
         let msg = rx.try_recv().expect("Export pushed");
         match msg {
@@ -7406,7 +7477,9 @@ pub(in crate::bgp) mod tests {
                 attr: a,
                 label,
                 to,
+                via_ibgp,
             } => {
+                assert!(via_ibgp);
                 assert_eq!(to, ExportTo::Both);
                 assert_eq!(vrf, "vrf-hook");
                 assert_eq!(p, prefix);
@@ -8368,7 +8441,15 @@ pub(in crate::bgp) mod tests {
                 [(ImportSource::Vpn, &vpn), (ImportSource::Evpn, &evpn)]
             };
             for (source, t) in order {
-                vrf.handle_import_v4(rd, source, prefix, bgp_packet::BgpAttr::new(), 100, t);
+                vrf.handle_import_v4(
+                    rd,
+                    source,
+                    prefix,
+                    bgp_packet::BgpAttr::new(),
+                    100,
+                    t,
+                    false,
+                );
             }
             assert_eq!(vrf.shard.v4.candidates(prefix).len(), 2, "{case}");
             assert_eq!(
@@ -8407,6 +8488,7 @@ pub(in crate::bgp) mod tests {
             bgp_packet::BgpAttr::new(),
             100,
             &vpn,
+            false,
         );
         vrf.handle_import_v6(
             rd,
@@ -8415,6 +8497,7 @@ pub(in crate::bgp) mod tests {
             bgp_packet::BgpAttr::new(),
             100,
             &evpn,
+            false,
         );
         assert_eq!(vrf.shard.v6.candidates(prefix).len(), 2);
         assert_eq!(winner_transport_v6(&mut vrf, prefix), Some(evpn));
@@ -8571,7 +8654,15 @@ pub(in crate::bgp) mod tests {
             );
 
             let t = transport("192.0.2.1", 1001);
-            vrf.handle_import_v4(rd, ImportSource::Vpn, prefix, imported_attr(), 100, &t);
+            vrf.handle_import_v4(
+                rd,
+                ImportSource::Vpn,
+                prefix,
+                imported_attr(),
+                100,
+                &t,
+                false,
+            );
             assert_eq!(
                 exports(&mut rx),
                 vec![],
@@ -8609,7 +8700,15 @@ pub(in crate::bgp) mod tests {
         );
 
         let t = transport("192.0.2.1", 1001);
-        vrf.handle_import_v6(rd, ImportSource::Vpn, prefix, imported_attr(), 100, &t);
+        vrf.handle_import_v6(
+            rd,
+            ImportSource::Vpn,
+            prefix,
+            imported_attr(),
+            100,
+            &t,
+            false,
+        );
         assert_eq!(exports(&mut rx), vec![]);
 
         vrf.withdraw_self_network_v6(prefix);
@@ -8632,7 +8731,15 @@ pub(in crate::bgp) mod tests {
         vrf.reexport.inter_as_hybrid = true;
         vrf.originate_self_network_v4(prefix);
         let t = transport("192.0.2.1", 1001);
-        vrf.handle_import_v4(rd, ImportSource::Vpn, prefix, imported_attr(), 100, &t);
+        vrf.handle_import_v4(
+            rd,
+            ImportSource::Vpn,
+            prefix,
+            imported_attr(),
+            100,
+            &t,
+            false,
+        );
         exports(&mut rx);
 
         vrf.withdraw_self_network_v4(prefix);
@@ -10098,6 +10205,7 @@ pub(in crate::bgp) mod tests {
             bgp_packet::BgpAttr::new(),
             100,
             &[],
+            false,
         );
         assert!(rx.try_recv().is_err(), "told at the end of the turn");
         vrf.bmp_upkeep();

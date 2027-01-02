@@ -155,8 +155,12 @@ async fn the_route_that_is_left_is_installed() {
             let vpn = ImportSource::Vpn;
             add(&mut vrf);
             match net {
-                IpNet::V4(p) => vrf.vrf.handle_import_v4(rd, vpn, p, attr, 100, &transport),
-                IpNet::V6(p) => vrf.vrf.handle_import_v6(rd, vpn, p, attr, 100, &transport),
+                IpNet::V4(p) => vrf
+                    .vrf
+                    .handle_import_v4(rd, vpn, p, attr, 100, &transport, false),
+                IpNet::V6(p) => vrf
+                    .vrf
+                    .handle_import_v6(rd, vpn, p, attr, 100, &transport, false),
             }
             installed(&mut vrf, net);
             del(&mut vrf);

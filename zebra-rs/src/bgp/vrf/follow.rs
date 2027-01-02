@@ -255,6 +255,7 @@ impl VrfImportDispatcher<'_> {
         let attr = (*path.attr).clone();
         let (label, transport) = vpn_import_transport(cache, path);
         let transport = transport.into_owned();
+        let via_ibgp = path.learned_from_ibgp();
         let _ = handle.inbox.send(match change.prefix {
             IpNet::V4(prefix) => BgpVrfMsg::ImportV4 {
                 origin,
@@ -264,6 +265,7 @@ impl VrfImportDispatcher<'_> {
                 attr,
                 label,
                 transport,
+                via_ibgp,
             },
             IpNet::V6(prefix) => BgpVrfMsg::ImportV6 {
                 origin,
@@ -273,6 +275,7 @@ impl VrfImportDispatcher<'_> {
                 attr,
                 label,
                 transport,
+                via_ibgp,
             },
         });
     }

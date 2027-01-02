@@ -194,6 +194,7 @@ async fn med_change_reselects_vrf_paths_and_notifies_subscribers() {
         },
         label: 42,
         transport: vec![],
+        via_ibgp: false,
     });
     assert_eq!(src.shard.v4.1.get(&p).unwrap().ident, 1);
     assert!(rx.try_recv().is_err());

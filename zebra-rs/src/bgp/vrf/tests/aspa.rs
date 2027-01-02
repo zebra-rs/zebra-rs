@@ -319,6 +319,7 @@ async fn a_route_imported_into_a_vrf_is_not_verified() {
         attr,
         /* label */ 100,
         &[],
+        false,
     );
     let outcome = |red: &Vrf| {
         let rows = red

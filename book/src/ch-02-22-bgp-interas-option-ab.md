@@ -101,7 +101,7 @@ Crucially, the ASBR **re-originates** each route from the VRF (a new RD,
 the VRF's export RTs, next-hop-self) rather than *also* transparently
 relaying the one it received: a received VPNv4 route an `inter-as-hybrid`
 VRF imports is marked transit-only and is **not** advertised directly to
-peers. Otherwise the same prefix would reach the next node under two RDs
+peers (but see [route reflection](#an-asbr-that-is-a-route-reflector)). Otherwise the same prefix would reach the next node under two RDs
 (the relayed one and the re-originated one), and because a VRF's IP table
 is keyed by prefix, the two would collide and the import would thrash.
 Each node therefore sees the prefix under exactly one RD.
@@ -114,6 +114,34 @@ re-imported into the same VRF — is already handled:
   loops back into the VRF it came from; and
 - the inter-AS leg is **eBGP**, so the AS-path loop check drops a route
   that returns to the AS that emitted it.
+
+### Two ASBRs in one AS
+
+For redundancy an AS can have two `inter-as-hybrid` ASBRs, connected by a
+route reflector or by a direct iBGP session. Each imports the other's
+re-exports. So that neither keeps a route alive on the other's copy after
+the origin has withdrawn it, an ASBR follows the usual iBGP rule:
+
+- a VPN route it imported from an **iBGP** peer is re-exported to **eBGP**
+  peers only, never to iBGP peers;
+- a route from the other AS is re-exported to all peers, also while the
+  copy of the other ASBR is the better path in the VRF.
+
+This covers VPNv4 and VPNv6. It does not cover EVPN Type-5: two
+`inter-as-hybrid` ASBRs that also exchange Type-5 routes of the same VRF
+can still keep a withdrawn route alive between them.
+
+### An ASBR that is a route reflector
+
+An ASBR can also be the route reflector of its PEs. A VPN route that one PE
+sends, and that an `inter-as-hybrid` VRF imports, then goes
+
+- to the other iBGP peers as the PE sent it, by the usual rules for
+  reflection: with the RD, the labels and the next hop of the PE;
+- to eBGP peers as the route of the VRF.
+
+The traffic between the PEs does not go through the VRF of the ASBR, so each
+PE needs a transport path to the next hop of the other.
 
 ## Forwarding
 
