@@ -147,7 +147,7 @@ impl Task {
 }
 
 /// What VRF core publishes of a route it imported from `source`.
-fn published(source: ImportSource, prefix: &str, attr: BgpAttr) -> Arc<LocalPath> {
+pub(super) fn published(source: ImportSource, prefix: &str, attr: BgpAttr) -> Arc<LocalPath> {
     let mut core = Task::new("core", 10, Reexport::default());
     core.import("65011:1", source, prefix, attr);
     core.vrf.publish_local_changes();
@@ -437,5 +437,28 @@ async fn f4_the_fabric_loses_a_route_its_origin_withdrew() {
             settled.is_some() && rows.iter().all(|n| *n == 0)
         };
         assert!(ghosts.iter().all(gone), "{prefix}: {ghosts:?}");
+    }
+}
+
+#[tokio::test]
+async fn replacement_needs_its_own_installation() {
+    for prefix in PREFIXES {
+        for restart in [false, true] {
+            let mut task = with_local(Reexport::default(), prefix);
+            task.install(prefix, 0);
+            assert_eq!(task.told(), (None, Some(LOCAL)));
+            let mut next = published(Evpn, prefix, attr(OTHER, None));
+            let path = Arc::get_mut(&mut next).unwrap();
+            if restart {
+                path.generation += 1;
+            } else {
+                path.revision += 1;
+            }
+            task.local_import("core", prefix, Some(next));
+            assert!(task.local_row(prefix).unwrap().local_import_pending());
+            assert_eq!(task.told(), (None, None));
+            task.install(prefix, 0);
+            assert_eq!(task.told(), (None, Some(OTHER)));
+        }
     }
 }

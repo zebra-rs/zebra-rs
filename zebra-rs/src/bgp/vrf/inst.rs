@@ -720,12 +720,28 @@ fn vrf_exports<'a, P: prefix_trie::Prefix + Copy>(
         let attr = Cow::Owned((*own.attr).clone());
         Some(Exported::new(own, leave(attr, None)))
     };
-    if winner.local_import.is_some() {
-        // Never relay a local import into VPN, even on a hybrid gateway.
-        // Preserve the independent own path on that side.
-        let ready = !winner.local_import_pending()
-            && !exporter.domains.is_some_and(|d| d.looped(&winner.attr));
-        let evpn = if ready { export(true) } else { None };
+    if let Some(local) = &winner.local_import {
+        // As with a looped fabric import, keep the independent own path
+        // in both tables. It has no local-import VXLAN requirement.
+        if exporter.domains.is_some_and(|d| d.looped(&winner.attr)) {
+            return vec![(ExportTo::Both, export(false))];
+        }
+        let evpn = if winner.local_import_pending() {
+            None
+        } else {
+            // The local candidate ID names a VRF, not the original SAFI.
+            // Keep the source domain and iBGP restriction across the leak.
+            let source = &local.path.winner;
+            let from = if source.vrf_imported {
+                import_source_of(source.remote_id)
+            } else {
+                None
+            };
+            let attr = Cow::Owned(attr_for_reexport(&winner.attr));
+            let mut path = Exported::new(winner, leave(attr, from));
+            path.via_ibgp = source.learned_from_ibgp();
+            Some(path)
+        };
         return vec![(ExportTo::Vpn, export(false)), (ExportTo::LocalEvpn, evpn)];
     }
     let beside_ibgp = |table| {
@@ -3226,7 +3242,8 @@ impl BgpVrf {
         self.clear_sibling(prefix, id);
         self.local.siblings.insert((prefix, id));
         if let Some(path) = received
-            && let Some(row) = self.import_row(rd, source, prefix, path.attr, path.label, false)
+            && let Some(row) =
+                self.import_row(rd, source, prefix, path.attr, path.label, path.via_ibgp)
         {
             self.local
                 .alternates
@@ -3338,17 +3355,10 @@ impl BgpVrf {
         // a placeholder (no-kernel) context's parked client no-ops.
         super::super::route::fib_install_v4(&mut top, prefix, &selected);
 
-        // Inter-AS Option AB: relay this imported route back into the
-        // global VPNv4 table (toward our PEs and the peer ASBR over the
-        // single MP-eBGP session). A gateway PE: relay it to the other
-        // side. Ordinary VRFs have no `reexport`
-        // and never re-export an import — the explicit hook here is
-        // needed because the import path bypasses `route_update_ipv4`,
-        // where the normal VRF→global export fires. The re-import loop is
-        // broken by `VpnRouteChange::exporter` (this VRF is
-        // excluded from its own export's fan-out) and by eBGP AS-path.
-        if self.reexport.any() {
-            let candidates = self.shard.v4.candidates(prefix);
+        // Fabric changes can displace or restore a local Type-5 even
+        // when this VRF does not relay fabric imports.
+        let candidates = self.shard.v4.candidates(prefix);
+        if self.reexport.any() || candidates.iter().any(|r| r.local_import.is_some()) {
             vrf_export_best_v4(&self.exporter(), prefix, &selected, candidates);
         }
 
@@ -3444,8 +3454,8 @@ impl BgpVrf {
         // Inter-AS Option AB: mirror `handle_import_v4` — re-export the
         // replacement winner, or withdraw the global VPNv4 row when the
         // last candidate is gone.
-        if self.reexport.any() {
-            let candidates = self.shard.v4.candidates(prefix);
+        let candidates = self.shard.v4.candidates(prefix);
+        if self.reexport.any() || candidates.iter().any(|r| r.local_import.is_some()) {
             vrf_export_best_v4(&self.exporter(), prefix, &selected, candidates);
         }
 
@@ -3527,8 +3537,8 @@ impl BgpVrf {
 
         // Inter-AS Option AB (VPNv6): re-export the imported route — see
         // `handle_import_v4`.
-        if self.reexport.any() {
-            let candidates = self.shard.v6.candidates(prefix);
+        let candidates = self.shard.v6.candidates(prefix);
+        if self.reexport.any() || candidates.iter().any(|r| r.local_import.is_some()) {
             vrf_export_best_v6(&self.exporter(), prefix, &selected, candidates);
         }
 
@@ -3608,8 +3618,8 @@ impl BgpVrf {
 
         // Inter-AS Option AB (VPNv6): re-export the replacement winner or
         // withdraw the global row — see `handle_withdraw_import`.
-        if self.reexport.any() {
-            let candidates = self.shard.v6.candidates(prefix);
+        let candidates = self.shard.v6.candidates(prefix);
+        if self.reexport.any() || candidates.iter().any(|r| r.local_import.is_some()) {
             vrf_export_best_v6(&self.exporter(), prefix, &selected, candidates);
         }
 
@@ -4088,7 +4098,7 @@ impl BgpVrf {
         }
     }
 
-    fn reselect_unicast(
+    pub(super) fn reselect_unicast(
         &mut self,
         prefix: ipnet::IpNet,
         changed: std::collections::BTreeSet<std::net::IpAddr>,

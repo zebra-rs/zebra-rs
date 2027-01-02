@@ -59,6 +59,7 @@ impl LocalPath {
     fn unchanged(&self, next: &Self) -> bool {
         let (a, b) = (&self.winner, &next.winner);
         same_candidate(a, b)
+            && a.learned_from_ibgp() == b.learned_from_ibgp()
             && a.vxlan_vtep == b.vxlan_vtep
             && a.tag == b.tag
             && a.rpki == b.rpki
@@ -452,9 +453,12 @@ impl BgpVrf {
         let Some(&id) = self.local.sources.get(&source) else {
             return;
         };
-        match prefix {
-            IpNet::V4(p) => self.shard.v4.set_pending_import(p, id, candidate),
-            IpNet::V6(p) => self.shard.v6.set_pending_import(p, id, candidate),
+        let reselect = match prefix {
+            IpNet::V4(p) => self.shard.v4.set_local_import(p, id, candidate),
+            IpNet::V6(p) => self.shard.v6.set_local_import(p, id, candidate),
+        };
+        if reselect {
+            self.reselect_unicast(prefix, BTreeSet::new());
         }
     }
 }

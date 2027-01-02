@@ -609,3 +609,54 @@ async fn med_change_reselects_own_path_across_two_queued_edits() {
     }
     assert_eq!(exports, [Some(100), None, Some(100)]);
 }
+
+/// Losing the installed leak must restore the backup in both the RIB and
+/// the CE's Adj-RIB-Out, even when nothing changes on the backup path.
+#[tokio::test]
+async fn local_withdrawal_restores_the_vpn_route_and_ce_advertisement() {
+    use super::super::local::LocalCandidate;
+    for prefix in [P4, P6] {
+        let mut red = Vrf::new();
+        // The IPv4 session needs an IPv6 next hop on its interface
+        // before the backup VPNv6 path can be sent to the CE.
+        for addr in ["10.0.0.99/24", "2001:db8:ffff::99/64"] {
+            red.vrf.interface_addrs.record(&crate::rib::link::LinkAddr {
+                addr: addr.parse().unwrap(),
+                ifindex: 1,
+                fib: true,
+                ..Default::default()
+            });
+        }
+        let net = prefix.parse().unwrap();
+        let path = super::local_type5_tests::published(ImportSource::Evpn, prefix, attr("65009"));
+        red.vrf.local_import("core".into(), net, Some(path.clone()));
+        let mut row = match net {
+            IpNet::V4(p) => red.vrf.shard.v4.candidates(p),
+            IpNet::V6(p) => red.vrf.shard.v6.candidates(p),
+        }[0]
+        .clone();
+        row.local_import = Some(Arc::new(LocalCandidate {
+            path,
+            installed: true,
+        }));
+        row.nexthop_reachable = true;
+        row.weight = 65000;
+        match net {
+            IpNet::V4(p) => drop(red.vrf.shard.v4.update(p, row)),
+            IpNet::V6(p) => drop(red.vrf.shard.v6.update(p, row)),
+        }
+        let sent = |red: &Vrf| {
+            let out = &red.vrf.peers.get_by_idx(red.ce).unwrap().adj_out;
+            match net {
+                IpNet::V4(p) => out.v4.0.contains_key(&p),
+                IpNet::V6(p) => out.v6.0.contains_key(&p),
+            }
+        };
+        red.import(prefix, "65001:1", "172.16.0.1", 16001);
+        assert!(!sent(&red));
+        assert_eq!(red.fib(prefix), Fib::Absent);
+        red.vrf.local_import("core".into(), net, None);
+        assert_eq!(red.fib(prefix), tunnel("172.16.0.1", 16001));
+        assert!(sent(&red), "{prefix}");
+    }
+}

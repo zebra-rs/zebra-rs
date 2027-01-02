@@ -82,6 +82,7 @@ pub enum ImportOrigin {
 
 #[derive(Debug)]
 pub struct ReceivedVpn {
+    pub via_ibgp: bool,
     pub attr: BgpAttr,
     pub label: u32,
     pub transport: Vec<ResolvedNexthop>,

@@ -1271,6 +1271,14 @@ pub(crate) fn vrf_winner_transport_v6<'a>(
 /// is `None`, so this is plain IPv4 unicast install (VPNv4 / EVPN take
 /// other paths).
 pub(super) fn fib_install_v4(bgp: &mut super::peer::BgpTop, prefix: Ipv4Net, selected: &[BgpRib]) {
+    // The selected leak already has its own installed forwarding action.
+    // It has no ordinary BGP next hop, which would turn this into a delete.
+    if selected
+        .first()
+        .is_some_and(|r| r.local_import.is_some() && !r.local_import_pending())
+    {
+        return;
+    }
     let best = table_map_apply(
         &bgp.local_rib.table_map,
         *bgp.router_id,
@@ -1563,6 +1571,14 @@ pub(super) fn fib_installable_v6(
 /// `rd == None` v6 winners in a VRF (imported VPNv6 labelled entry vs
 /// CE plain entry), and plain v6 unicast install on the global instance.
 pub(super) fn fib_install_v6(bgp: &mut super::peer::BgpTop, prefix: Ipv6Net, selected: &[BgpRib]) {
+    // The selected leak already has its own installed forwarding action.
+    // It has no ordinary BGP next hop, which would turn this into a delete.
+    if selected
+        .first()
+        .is_some_and(|r| r.local_import.is_some() && !r.local_import_pending())
+    {
+        return;
+    }
     let best = table_map_apply(
         &bgp.local_rib.table_map,
         *bgp.router_id,
@@ -2930,16 +2946,48 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         (replaced, self.select_best_path(prefix), id)
     }
 
-    /// A pending local import is for display and policy replay only. Do
-    /// not reselect installed paths here: that would also require FIB,
-    /// export and peer reconciliation, even if only a MED knob changed.
-    pub(super) fn set_pending_import(&mut self, prefix: P, id: u32, candidate: Option<BgpRib>) {
-        if let Some(rib) = candidate {
-            debug_assert!(rib.local_import.is_some() && !rib.nexthop_reachable);
+    /// Return whether the VRF must reconcile forwarding, exports and CE
+    /// peers. Pending-only edits must leave the installed selection intact.
+    pub(super) fn set_local_import(
+        &mut self,
+        prefix: P,
+        id: u32,
+        mut candidate: Option<BgpRib>,
+    ) -> bool {
+        let old = self
+            .candidates(prefix)
+            .iter()
+            .find(|r| r.ident == ORIGINATED_PEER && r.remote_id == id);
+        let installed = old
+            .and_then(|r| r.local_import.as_ref())
+            .filter(|c| c.installed);
+        let reselect = installed.is_some();
+        if let Some(rib) = candidate.as_mut() {
             debug_assert_eq!((rib.ident, rib.remote_id), (ORIGINATED_PEER, id));
+            // Policy replay reuses the publication. A new revision or
+            // source generation must earn its own installation result.
+            if let (Some(old), Some(active), Some(next)) = (old, installed, &rib.local_import)
+                && active.path.generation == next.path.generation
+                && active.path.revision == next.path.revision
+            {
+                if same_candidate(old, rib)
+                    && old.weight == rib.weight
+                    && old.tag == rib.tag
+                    && old.rpki == rib.rpki
+                {
+                    return false;
+                }
+                rib.local_import = Some(active.clone());
+                rib.nexthop_reachable = old.nexthop_reachable;
+            }
+        }
+        if let Some(rib) = candidate {
             self.upsert_candidate(prefix, rib);
         } else if self.remove(prefix, id, ORIGINATED_PEER).is_empty() {
-            return;
+            return false;
+        }
+        if reselect {
+            return true;
         }
 
         // Preserve the best-candidate marker for all-unreachable prefixes
@@ -2949,6 +2997,7 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         {
             self.select_best_path(prefix);
         }
+        false
     }
 
     fn upsert_candidate(&mut self, prefix: P, rib: BgpRib) -> (Vec<BgpRib>, u32) {

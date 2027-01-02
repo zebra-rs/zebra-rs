@@ -175,3 +175,29 @@ async fn a_type5_made_again_still_goes_to_ebgp_peers_alone() {
         lab.have(prefix, None, Some(70));
     }
 }
+
+#[tokio::test]
+async fn local_type5_preserves_ibgp_restriction_across_device_replay() {
+    for prefix in PREFIXES {
+        let mut lab = Lab::new(ExportTo::LocalEvpn);
+        let cfg = lab.bgp.vrfs.get_mut("red").unwrap();
+        cfg.encapsulation = crate::bgp::vrf_config::BgpVrfEncapsulation::Vxlan;
+        cfg.l3vni = Some(4000);
+        cfg.router_mac = Some([2, 0, 0, 0, 0, 1]);
+        lab.export(prefix, 70, true);
+        lab.have(prefix, None, None);
+        for _ in 0..2 {
+            lab.bgp.process_rib_msg(RibRx::VxlanAdd {
+                vni: 4000,
+                vtep_local: "192.0.2.1".parse().unwrap(),
+            });
+            lab.have(prefix, None, Some(70));
+            lab.export(prefix, 70, false);
+            lab.have(prefix, Some(70), Some(70));
+            lab.export(prefix, 70, true);
+            lab.have(prefix, None, Some(70));
+            lab.bgp.process_rib_msg(RibRx::VxlanDel { vni: 4000 });
+            lab.have(prefix, None, None);
+        }
+    }
+}

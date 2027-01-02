@@ -116,6 +116,7 @@ impl ImportOrigin {
         Self::Sibling(received.map(|path| {
             let (label, transport) = vpn_import_transport(cache, path);
             Box::new(ReceivedVpn {
+                via_ibgp: path.learned_from_ibgp(),
                 attr: (*path.attr).clone(),
                 label,
                 transport: transport.into_owned(),

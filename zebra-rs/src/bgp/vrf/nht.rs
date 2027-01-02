@@ -267,7 +267,8 @@ impl VrfNexthops {
     /// for one, which a CE may name too.
     pub fn is_candidate(&self, prefix: IpNet, path: &BgpRib) -> bool {
         if path.local_import.is_some() {
-            return false;
+            // Only the source forwarding action determines reachability.
+            return !path.local_import_pending();
         }
         followed_nexthop(path).is_none_or(|nh| {
             let tracked = self.nexthops.get(&nh);
