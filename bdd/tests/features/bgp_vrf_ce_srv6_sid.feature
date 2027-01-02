@@ -40,11 +40,16 @@ Feature: A customer does not choose the SRv6 SID a PE sends to
   # The same route, with its SID this time: ce did send one.
   Scenario: A neighbor configured for SRv6 is sent to by its SID
     Given the test topology exists
-    When I stop zebra-rs in namespace "ce"
-    And I apply config "z1-srv6.yaml" to namespace "z1"
-    And I start zebra-rs in namespace "ce"
-    And I apply config "ce.yaml" to namespace "ce"
+    When I apply config "z1-srv6.yaml" to namespace "z1"
     Then command "ip -6 route show vrf cust" in namespace "z1" should eventually contain "encap seg6 mode encap segs 1 [ fcbb:bbbb:77:"
+
+  # The SID was received while it was wanted: it goes with the setting.
+  Scenario: The neighbor is no longer configured for SRv6
+    Given the test topology exists
+    When I apply config "z1.yaml" to namespace "z1"
+    Then command "ip -6 route show vrf cust" in namespace "z1" should eventually not contain "encap seg6"
+    And command "ip -6 route show vrf cust" in namespace "z1" should eventually contain "2001:db8:ce::1 "
+    And command "ip -6 route show vrf cust" in namespace "z1" should not contain "encap seg6"
 
   Scenario: Teardown topology
     Given the test topology exists

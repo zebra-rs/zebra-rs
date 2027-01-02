@@ -11,7 +11,9 @@ use bgp_packet::{
 };
 
 use super::ce_import_fallback_tests::{Fib, Vrf, attr};
-use crate::bgp::peer::AfiSafiEncapType;
+use crate::bgp::Message;
+use crate::bgp::peer::{AfiSafiEncapType, Event, State};
+use crate::bgp::vrf::msg::BgpVrfMsg;
 
 const CE: &str = "10.0.0.2";
 const CE6: &str = "2001:db8:ffff::2";
@@ -94,4 +96,48 @@ fn a_neighbor_configured_for_srv6_is_sent_to_by_its_sid() {
         announce(&mut vrf, None);
         assert_eq!(vrf.fib(P6), Fib::Srv6(vec![sid()]), "{encap:?}");
     }
+}
+
+/// Whether the CE's session is reset by a commit that gives it `encap`.
+fn resets(vrf: &mut Vrf, encap: Option<AfiSafiEncapType>) -> bool {
+    let addr = CE.parse().unwrap();
+    let neighbor = crate::bgp::vrf_config::BgpVrfNeighborConfig {
+        remote_as: Some(65002),
+        ..Default::default()
+    };
+    let (remote_as, mut config, knobs) = crate::bgp::vrf::spawn::resolve_vrf_peer_config(
+        &addr,
+        &neighbor,
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap();
+    let v6 = AfiSafi::new(Afi::Ip6, Safi::Unicast);
+    config.mp.set(v6, true);
+    config.sub.entry(v6).or_default().encapsulation_type = encap;
+    vrf.vrf.peers.get_mut_by_idx(vrf.ce).unwrap().state = State::Established;
+    while vrf.vrf.rx.try_recv().is_ok() {}
+    vrf.vrf.process_global_msg(BgpVrfMsg::ReconfigurePeer {
+        addr,
+        remote_as,
+        config: Box::new(config),
+        knobs: Box::new(knobs),
+        policy_refs: Default::default(),
+    });
+    let mut stopped = false;
+    while let Ok(msg) = vrf.vrf.rx.try_recv() {
+        stopped |= matches!(msg, Message::Event(i, Event::Stop) if i == vrf.ce);
+    }
+    stopped
+}
+
+/// The SIDs received so far were kept, or removed, by the setting of that
+/// time: the neighbor has to send its routes again.
+#[tokio::test]
+async fn a_change_of_the_setting_resets_the_session() {
+    let mut vrf = Vrf::new();
+    resets(&mut vrf, None);
+    assert!(!resets(&mut vrf, None));
+    assert!(resets(&mut vrf, Some(AfiSafiEncapType::Srv6Relax)));
+    assert!(!resets(&mut vrf, Some(AfiSafiEncapType::Srv6Relax)));
+    assert!(resets(&mut vrf, None), "no longer configured for SRv6");
 }

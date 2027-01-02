@@ -4759,6 +4759,10 @@ impl BgpVrf {
         // So do the per-family graceful-restart settings (RFC 4724 §3,
         // RFC 9494 §3).
         let before_restart = peer.config.effective_graceful_restart();
+        // And `encapsulation-type`, which is in no OPEN: whether the
+        // neighbor's SRv6 SIDs are taken is decided when a route arrives,
+        // so the ones it sent before have to be sent again.
+        let before_srv6_encap = peer.ipv6_srv6_encap();
         peer.remote_as = remote_as;
         peer.peer_type = if remote_as == self.asn {
             PeerType::IBGP
@@ -4779,7 +4783,8 @@ impl BgpVrf {
             peer.config.mp.0.keys().copied().collect();
         bounce |= (before_mp != after_mp
             || before_add_path != peer.config.effective_add_path()
-            || before_restart != peer.config.effective_graceful_restart())
+            || before_restart != peer.config.effective_graceful_restart()
+            || before_srv6_encap != peer.ipv6_srv6_encap())
             && peer.open_sent();
         // The TCP-AO key-chain binding after the config swap (set by
         // `apply_resolved_session_knobs`'s `apply_ao_config`).

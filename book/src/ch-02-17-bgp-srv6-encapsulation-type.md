@@ -120,8 +120,9 @@ as such, with either mode:
 set router bgp vrf cust neighbor 2001:db8:a::2 afi-safi ipv6 encapsulation-type srv6-relax
 ```
 
-The SIDs are kept for the routes that arrive after this is set. Clear the
-session to receive the earlier ones again.
+A change of the setting resets the session of such a neighbor, so that it
+applies to the routes received before as well: when it is removed, the
+neighbor's SIDs are no longer used.
 
 ## Originating SRv6 SIDs for the global IPv6 table
 
