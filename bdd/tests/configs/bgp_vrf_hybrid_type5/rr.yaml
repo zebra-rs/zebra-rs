@@ -1,0 +1,35 @@
+# rr (AS 65000): the EVPN route reflector of pe, asbr1 and asbr2.
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.25.9
+    timer:
+      adv-interval:
+        ibgp: 1
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.25.1
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: evpn
+        enabled: true
+    - remote-address: 192.168.25.2
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: evpn
+        enabled: true
+    - remote-address: 192.168.25.3
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: evpn
+        enabled: true

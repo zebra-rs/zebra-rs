@@ -1,5 +1,5 @@
-//! What an `inter-as-hybrid` VRF (Inter-AS Option AB) exports of the VPN
-//! routes that iBGP peers sent. A second ASBR of the AS makes a route of its
+//! What an `inter-as-hybrid` VRF (Inter-AS Option AB) exports of the VPN and
+//! Type-5 routes that iBGP peers sent. A second ASBR of the AS makes a route of its
 //! own from the one the other AS sent, and each ASBR imports the other's.
 //! Neither may send iBGP peers a route that stands on the other's copy.
 use bgp_packet::{As4Path, BgpAttr, LocalPref, Med};
@@ -27,9 +27,18 @@ fn med(med: u32) -> BgpAttr {
     }
 }
 
-/// The export to the VPN table since: its MED and whether it is kept from
-/// iBGP peers, or `None` for a withdrawal. The last one counts.
+/// The export to the VPN table since: see [`exported`].
 fn vpn(red: &mut Vrf) -> Option<(u32, bool)> {
+    exported(red, Vpn)
+}
+
+/// The export to `table` since: its MED and whether it is kept from iBGP
+/// peers, or `None` for a withdrawal. The last one counts.
+fn exported(red: &mut Vrf, table: ImportSource) -> Option<(u32, bool)> {
+    let of = |to: ExportTo| match table {
+        Vpn => to.vpn(),
+        Evpn => to.evpn(),
+    };
     let mut last = Err("nothing exported");
     while let Ok(msg) = red.global.try_recv() {
         match msg {
@@ -38,9 +47,9 @@ fn vpn(red: &mut Vrf) -> Option<(u32, bool)> {
             }
             | BgpGlobalMsg::ExportV6 {
                 to, attr, via_ibgp, ..
-            } if to.vpn() => last = Ok(Some((attr.med.map_or(0, |m| m.med), via_ibgp))),
+            } if of(to) => last = Ok(Some((attr.med.map_or(0, |m| m.med), via_ibgp))),
             BgpGlobalMsg::WithdrawExport { to, .. } | BgpGlobalMsg::WithdrawExportV6 { to, .. }
-                if to.vpn() =>
+                if of(to) =>
             {
                 last = Ok(None)
             }
@@ -55,25 +64,29 @@ fn vpn(red: &mut Vrf) -> Option<(u32, bool)> {
 /// eBGP peers alone.
 #[tokio::test]
 async fn the_path_of_the_other_as_goes_before_the_other_asbrs_copy() {
-    for prefix in PREFIXES {
+    for (table, prefix) in [Vpn, Evpn]
+        .into_iter()
+        .flat_map(|t| PREFIXES.map(|p| (t, p)))
+    {
+        let vpn = |red: &mut Vrf| exported(red, table);
         // The MED of the copy: better than the other, the same, and worse.
         for copy in [60, 70, 80] {
             for copy_first in [false, true] {
-                let what = format!("{prefix} {copy} {copy_first}");
+                let what = format!("{table:?} {prefix} {copy} {copy_first}");
                 let mut red = Vrf::new(hybrid());
                 if copy_first {
-                    red.import_via(COPY, Vpn, prefix, med(copy), true);
+                    red.import_via(COPY, table, prefix, med(copy), true);
                     assert_eq!(vpn(&mut red), Some((copy, true)), "{what}");
                 }
-                red.import_via(REMOTE, Vpn, prefix, med(70), false);
+                red.import_via(REMOTE, table, prefix, med(70), false);
                 assert_eq!(vpn(&mut red), Some((70, false)), "{what}");
                 if !copy_first {
-                    red.import_via(COPY, Vpn, prefix, med(copy), true);
+                    red.import_via(COPY, table, prefix, med(copy), true);
                     assert_eq!(vpn(&mut red), Some((70, false)), "{what}");
                 }
-                red.withdraw_import(REMOTE, Vpn, prefix);
+                red.withdraw_import(REMOTE, table, prefix);
                 assert_eq!(vpn(&mut red), Some((copy, true)), "{what}");
-                red.withdraw_import(COPY, Vpn, prefix);
+                red.withdraw_import(COPY, table, prefix);
                 assert_eq!(vpn(&mut red), None, "{what}");
             }
         }
@@ -127,11 +140,15 @@ async fn a_med_policy_change_reaches_the_path_behind_the_copy() {
         local_pref: Some(LocalPref::new(local_pref)),
         ..med(med_value)
     };
-    for prefix in PREFIXES {
+    for (table, prefix) in [Vpn, Evpn]
+        .into_iter()
+        .flat_map(|t| PREFIXES.map(|p| (t, p)))
+    {
+        let vpn = |red: &mut Vrf| exported(red, table);
         let mut red = Vrf::new(hybrid());
-        red.import_via(REMOTE, Vpn, prefix, path("65001", 80, 100), false);
-        red.import_via("65002:1", Vpn, prefix, path("65002", 70, 100), false);
-        red.import_via(COPY, Vpn, prefix, path("65001", 90, 200), true);
+        red.import_via(REMOTE, table, prefix, path("65001", 80, 100), false);
+        red.import_via("65002:1", table, prefix, path("65002", 70, 100), false);
+        red.import_via(COPY, table, prefix, path("65001", 90, 200), true);
         let (first, _) = vpn(&mut red).unwrap();
         assert_eq!(first, 80, "{prefix}: the first one, without the MED");
 
@@ -142,5 +159,21 @@ async fn a_med_policy_change_reaches_the_path_behind_the_copy() {
         red.vrf
             .process_global_msg(super::super::msg::BgpVrfMsg::ReselectMed(always));
         assert_eq!(vpn(&mut red), Some((70, false)), "{prefix}");
+    }
+}
+
+/// From one table to the other, a route an iBGP peer sent goes to all peers,
+/// whatever becomes of it in its own table.
+#[tokio::test]
+async fn a_route_goes_to_all_peers_of_the_other_table() {
+    for prefix in PREFIXES {
+        for (from, other) in [(Vpn, Evpn), (Evpn, Vpn)] {
+            let what = format!("{prefix} from {from:?}");
+            for (table, kept) in [(from, true), (other, false)] {
+                let mut red = Vrf::new(hybrid());
+                red.import_via(COPY, from, prefix, med(60), true);
+                assert_eq!(exported(&mut red, table), Some((60, kept)), "{what}");
+            }
+        }
     }
 }

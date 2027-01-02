@@ -88,12 +88,21 @@ pub(in crate::bgp) fn changed_alternate<P: prefix_trie::Prefix + Copy>(
     current: MedPolicy,
 ) -> Option<&BgpRib> {
     let winner = table.1.get(&prefix)?;
-    let paths = table.candidates(prefix);
-    (winner.is_originated()
+    received_changes(winner, table.candidates(prefix), previous, current).then_some(winner)
+}
+
+/// Whether the local route `winner` is the best one, and the MED policy moves
+/// the best received one of `paths`.
+pub(in crate::bgp) fn received_changes(
+    winner: &BgpRib,
+    paths: &[BgpRib],
+    previous: MedPolicy,
+    current: MedPolicy,
+) -> bool {
+    winner.is_originated()
         && paths.len() > 2
         && previous != current
-        && received_index(paths, previous) != received_index(paths, current))
-    .then_some(winner)
+        && received_index(paths, previous) != received_index(paths, current)
 }
 
 impl ImportOrigin {
