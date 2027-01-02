@@ -328,7 +328,10 @@ $ ip route show table 10
   `encap seg6 mode encap segs 1 2001:db8:2:40::` H.Encaps to the remote
   PE's End.DT46 SID, forwarded via the resolved IPv6 underlay next-hop
   `fe80::5 dev enp0s6`. The kernel routes the encapped packet by its
-  outer destination (the SID's locator, learned from the IGP).
+  outer destination (the SID's locator, learned from the IGP). That
+  lookup starts in the VRF's IPv6 table, which has a `throw` route for
+  the SID so that it goes on to the global table
+  ([The SIDs a VRF sends to](ch-00-02-interface-configuration.md#the-sids-a-vrf-sends-to)).
 * `1.2.3.4` is **CE-learned** inside the VRF — a plain next-hop entry,
   no encap — installed alongside the imported routes by the per-VRF FIB
   arbitration (whichever path wins best-path in the VRF's Loc-RIB is the

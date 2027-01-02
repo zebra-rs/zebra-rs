@@ -2195,11 +2195,38 @@ fn ipv4_entry_resolve(entries: &mut RibEntries, nmap: &NexthopMap, ifdown: bool)
     }
 }
 
+/// The selection for `prefix` is done, and the routes it replaced are out
+/// of the kernel: let go the throw routes to the SIDs only those sent to.
+/// Here and not where a route is deleted, because the kernel drops a
+/// route itself when its link goes down, and the RIB then deletes none.
+async fn sid_throws_settle(prefix: IpNet, entries: &RibEntries, fib: &FibHandle, table_id: u32) {
+    let nexthop = entries
+        .iter()
+        .find(|e| e.is_selected() && e.is_protocol())
+        .map(|e| &e.nexthop);
+    fib.sid_throws_settle(table_id, prefix, nexthop).await;
+}
+
 /// Returns `true` when a route install came back from the kernel as a
 /// failure and we forced a nexthop recreation — the caller should
 /// schedule another resolve pass so the recreated nexthop and the
 /// pending route both land.
 async fn ipv4_entry_selection(
+    prefix: &Ipv4Net,
+    entries: &mut RibEntries,
+    replace: Vec<RibEntry>,
+    nmap: &mut NexthopMap,
+    fib: &FibHandle,
+    table_id: u32,
+    ifdown: bool,
+) -> bool {
+    let retry = ipv4_entry_select(prefix, entries, replace, nmap, fib, table_id, ifdown).await;
+    sid_throws_settle((*prefix).into(), entries, fib, table_id).await;
+    retry
+}
+
+/// [`ipv4_entry_selection`] but for the throw routes.
+async fn ipv4_entry_select(
     prefix: &Ipv4Net,
     entries: &mut RibEntries,
     replace: Vec<RibEntry>,
@@ -3205,6 +3232,20 @@ fn ilm_next(entries: &[IlmEntry]) -> Option<usize> {
 // IPv6 helper functions
 
 async fn ipv6_entry_selection(
+    prefix: &Ipv6Net,
+    entries: &mut RibEntries,
+    replace: Vec<RibEntry>,
+    nmap: &mut NexthopMap,
+    fib: &FibHandle,
+    table_id: u32,
+) -> bool {
+    let retry = ipv6_entry_select(prefix, entries, replace, nmap, fib, table_id).await;
+    sid_throws_settle((*prefix).into(), entries, fib, table_id).await;
+    retry
+}
+
+/// [`ipv6_entry_selection`] but for the throw routes.
+async fn ipv6_entry_select(
     prefix: &Ipv6Net,
     entries: &mut RibEntries,
     replace: Vec<RibEntry>,

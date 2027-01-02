@@ -1,7 +1,7 @@
-# Phase 1 probes for local VRF imports
+# Probes for local VRF imports
 
 Run these independent experiments from the repository root on a Linux
-development host. Both use sudo, create temporary network namespaces and
+development host. They use sudo, create temporary network namespaces and
 remove them on exit. Read the [results and limitations](../../docs/design/bgp-local-vrf-import-plan.md#phase-1-results)
 before interpreting a pass. The tests reproduce undesirable behavior too.
 
@@ -9,6 +9,7 @@ before interpreting a pass. The tests reproduce undesirable behavior too.
 sudo tests/local-vrf-import/forwarding.sh >forwarding.log 2>packets.log
 PROFILE=debug make -C bdd stage
 sudo tests/local-vrf-import/fabric.sh >fabric.log
+sudo tests/local-vrf-import/ipv6-guard.sh
 ```
 
 - `forwarding.sh` needs iproute2, VRF, bridge, VXLAN, nftables, tcpdump,
@@ -29,5 +30,14 @@ sudo tests/local-vrf-import/fabric.sh >fabric.log
   FRR EVPN tables, without relaxing AS-loop checks. The capture is
   decoded into the log and the temporary pcap is deleted on exit.
 
-Neither experiment uses the proposed `import-vrf` command. They test
+- `ipv6-guard.sh` needs iproute2, VRF, nftables and a kernel with SRv6
+  (`seg6`, `seg6local`). It compares ways to close the IPv6 table of a
+  VRF and keep its SRv6 routes forwarding: none, an unreachable default
+  alone, and that with a copy of the SID's route, a throw route to the
+  SID or a routing rule. One line per variant says whether SRv6 works,
+  how many packets leaked to the main table, whether the variant follows
+  a change of the underlay, and whether a host can send to the SID
+  itself. zebra-rs uses the throw route.
+
+None of these experiments uses the proposed `import-vrf` command. They test
 Linux forwarding and the current gateway export behavior separately.

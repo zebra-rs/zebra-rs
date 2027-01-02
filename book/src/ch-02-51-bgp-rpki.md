@@ -779,15 +779,10 @@ is.
 The cache has a session while the VRF exists. Until it does the cache is
 `idle (vrf mgmt not ready)`, and it is dialed the moment the VRF is
 there. A session is only ever made inside the VRF: the connection's
-socket is bound to the VRF's device. While the VRF has no route to a
-cache at an IPv4 address, the attempt fails at once and is made again
-every 5 seconds, because zebra-rs ends every VRF's IPv4 table in an
+socket is bound to the VRF's device. While the VRF has no route to the
+cache, the attempt fails at once and is made again every 5 seconds,
+because zebra-rs ends every VRF's tables in an
 [unreachable default](ch-00-02-interface-configuration.md#what-a-vrfs-table-ends-in).
-A VRF's IPv6 table is not closed that way: for a cache at an IPv6
-address the kernel then goes on to the global table, and if that has a
-route the attempt is sent there, gets no answer the VRF's socket can
-take, and is given up after 30 seconds, with the Retry interval to
-follow.
 
 When the VRF is deleted its connections are closed, and the cache sees
 them closed; what it sent stays in use until Expire, or until the VRF is

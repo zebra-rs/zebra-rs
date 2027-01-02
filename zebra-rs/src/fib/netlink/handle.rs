@@ -33,6 +33,7 @@ use rtnetlink::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
+use super::sid_throw::{SidThrows, first_sids, is_sid_throw, sid_throw};
 use crate::fib::cradle::CradleFib;
 use crate::fib::fpm::{FpmFib, RouteOp, encode_route};
 use crate::fib::{FibAddr, FibLink, FibMdbEntry, FibMessage, FibNeighbor, FibNexthop, FibRoute};
@@ -251,7 +252,7 @@ fn mask_v6(addr: std::net::Ipv6Addr, prefix_len: u8) -> std::net::Ipv6Addr {
 /// 1000+-range ids — must travel in the `RTA_TABLE` netlink
 /// attribute instead, with `rtm_table` set to `RT_TABLE_UNSPEC`
 /// (0) so the kernel knows to consult the attribute.
-fn set_route_table(msg: &mut RouteMessage, table_id: u32) {
+pub(super) fn set_route_table(msg: &mut RouteMessage, table_id: u32) {
     if table_id <= u8::MAX as u32 {
         msg.header.table = table_id as u8;
     } else {
@@ -260,15 +261,15 @@ fn set_route_table(msg: &mut RouteMessage, table_id: u32) {
     }
 }
 
-/// The metric of the route a VRF's IPv4 table ends in
+/// The metric of the route a VRF's tables end in
 /// ([`vrf_unreachable_default`]). The number is the one the kernel's
 /// `vrf.rst` gives; read as a routing daemon reads a kernel metric it is
 /// distance 255 and metric 8192, below anything that is installed as a
 /// route to somewhere.
 pub const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272;
 
-/// The route a VRF's IPv4 table ends in: `unreachable default` at
-/// [`VRF_UNREACHABLE_METRIC`].
+/// The route a VRF's table of each family ends in: `unreachable default`
+/// at [`VRF_UNREACHABLE_METRIC`].
 ///
 /// The kernel looks a VRF's packet up by its rules, of which the VRF's
 /// table is one and the main table a later one. A destination the VRF's
@@ -278,28 +279,30 @@ pub const VRF_UNREACHABLE_METRIC: u32 = 4_278_198_272;
 /// route the lookup ends in the VRF's table, and the sender is told the
 /// destination is unreachable.
 ///
-/// **IPv4 alone.** A VRF's IPv6 table is left open, because SRv6 needs
-/// it open as its routes are installed today. A packet of the VRF that
-/// a route encapsulates (`encap seg6`, for an IPv4 or an IPv6 packet
-/// inside) is looked up a second time, by its outer IPv6 destination,
-/// the remote SID, and that lookup is the VRF's as well: the packet came
-/// in on the VRF's device. The SID's route is in the main table, where
-/// the lookup arrives because the VRF's table has nothing for it. An
-/// IPv6 `unreachable default` ends it there, and every SRv6 L3VPN, EVPN
-/// and MUP route of the VRF stops forwarding (seen in BDD: twelve
-/// features, 2026-12-07). The kernel's own SRv6 selftests, which have
-/// the route, put a route to each remote SID into the VRF's table;
-/// closing the IPv6 table here needs that, or a rule that lets the
-/// encapsulated packet through, first.
+/// In the IPv6 table it also ends the second lookup of a packet an SRv6
+/// route of the VRF encapsulates, by the outer destination, which has to
+/// reach the main table. That is what the throw routes of
+/// [`super::sid_throw`] are for.
 ///
 /// `add` makes the message one to install with, under `RTPROT_BOOT` as
 /// `ip route add` would: the route is then the same one an operator's
 /// script puts there, and [`discard_kind`] keeps it out of the RIB. The
 /// message to delete with names no protocol, so it takes the route
 /// whoever installed it.
-fn vrf_unreachable_default(table_id: u32, add: bool) -> RouteMessage {
+fn vrf_unreachable_default(table_id: u32, v6: bool, add: bool) -> RouteMessage {
+    let (family, any) = if v6 {
+        (
+            AddressFamily::Inet6,
+            RouteAddress::Inet6(Ipv6Addr::UNSPECIFIED),
+        )
+    } else {
+        (
+            AddressFamily::Inet,
+            RouteAddress::Inet(Ipv4Addr::UNSPECIFIED),
+        )
+    };
     let mut msg = RouteMessage::default();
-    msg.header.address_family = AddressFamily::Inet;
+    msg.header.address_family = family;
     msg.header.destination_prefix_length = 0;
     set_route_table(&mut msg, table_id);
     msg.header.protocol = if add {
@@ -310,10 +313,7 @@ fn vrf_unreachable_default(table_id: u32, add: bool) -> RouteMessage {
     msg.header.scope = RouteScope::Universe;
     // IPv4 deletes a route only under its own type.
     msg.header.kind = RouteType::Unreachable;
-    msg.attributes
-        .push(RouteAttribute::Destination(RouteAddress::Inet(
-            Ipv4Addr::UNSPECIFIED,
-        )));
+    msg.attributes.push(RouteAttribute::Destination(any));
     msg.attributes
         .push(RouteAttribute::Priority(VRF_UNREACHABLE_METRIC));
     msg
@@ -698,6 +698,9 @@ pub struct FibHandle {
     /// uninstall on purpose: a change is what gets logged, so an
     /// adjacency SID that comes back the same way is not reported again.
     srv6_flavor_left_out: std::sync::Mutex<BTreeMap<Ipv6Addr, u8>>,
+    /// The throw routes that let the packets the SRv6 routes of a VRF
+    /// encapsulate out of the VRF's IPv6 table.
+    sid_throws: std::sync::Mutex<SidThrows>,
     /// The ids of the next-hop objects an earlier run left (`RTPROT_ZEBRA`),
     /// found by the startup dump. The RIB reserves them, so nothing of this
     /// run uses one; the leftover sweep deletes those nothing names any
@@ -1044,6 +1047,7 @@ impl FibHandle {
             srv6_leftovers: std::sync::Mutex::new(BTreeMap::new()),
             srv6_installed: std::sync::Mutex::new(BTreeSet::new()),
             srv6_flavor_left_out: std::sync::Mutex::new(BTreeMap::new()),
+            sid_throws: std::sync::Mutex::new(SidThrows::default()),
             nexthop_leftovers: std::sync::Mutex::new(BTreeSet::new()),
             vni_ifindex_map: BTreeMap::new(),
             vni_bridge_map: BTreeMap::new(),
@@ -1872,6 +1876,14 @@ impl FibHandle {
         if !entry.is_protocol() {
             return true;
         }
+        // Before the route: without the throw route to its SID, what it
+        // encapsulates goes nowhere.
+        if !self
+            .sid_throws_hold(table_id, (*prefix).into(), &entry.nexthop)
+            .await
+        {
+            return false;
+        }
         match &entry.nexthop {
             Nexthop::Uni(_) | Nexthop::Multi(_) => {
                 self.route_ipv4_add_uni(prefix, entry, &entry.nexthop, table_id)
@@ -2551,6 +2563,14 @@ impl FibHandle {
             .await;
         if !entry.is_protocol() {
             return true;
+        }
+        // Before the route: without the throw route to its SID, what it
+        // encapsulates goes nowhere.
+        if !self
+            .sid_throws_hold(table_id, (*prefix).into(), &entry.nexthop)
+            .await
+        {
+            return false;
         }
         match &entry.nexthop {
             Nexthop::Uni(_) | Nexthop::Multi(_) => {
@@ -4265,15 +4285,45 @@ impl FibHandle {
         }
     }
 
-    /// Put the route a VRF's IPv4 table ends in
-    /// ([`vrf_unreachable_default`]) into `table_id`, or take it out.
+    /// Put the route a VRF's tables end in ([`vrf_unreachable_default`])
+    /// into the IPv4 and the IPv6 table `table_id`, or take both out.
     /// `name` is the VRF's, for the log.
     ///
     /// Installing replaces a route of the same metric that is already
     /// there, such as an earlier run's or an operator's own. Taking out
     /// a route that is not there is not an error.
+    ///
+    /// The throw routes to the SIDs of the table's SRv6 routes
+    /// ([`super::sid_throw`]) come and go with the unreachable default:
+    /// they are kept from when it is installed, and what is left of them,
+    /// and of an earlier run's SRv6 routes, is removed with it. Nothing
+    /// else would, as none of them goes through an interface of the VRF.
     pub async fn vrf_unreachable_default_set(&self, name: &str, table_id: u32, add: bool) {
-        let msg = vrf_unreachable_default(table_id, add);
+        if add {
+            self.sid_throws.lock().unwrap().open(table_id);
+        } else {
+            let left = self.sid_throws.lock().unwrap().close(table_id);
+            for sid in left {
+                self.sid_throw_set(table_id, sid, false).await;
+            }
+            self.remove_srv6_leftovers(Some(table_id)).await;
+        }
+        for v6 in [false, true] {
+            let msg = vrf_unreachable_default(table_id, v6, add);
+            if let Err(e) = self.route_set(msg, add).await {
+                tracing::warn!(
+                    "vrf {name}: {} unreachable default (table {table_id}) not {}: {e}",
+                    if v6 { "IPv6" } else { "IPv4" },
+                    if add { "installed" } else { "removed" },
+                );
+            }
+        }
+    }
+
+    /// Install a route that has no next hop, in place of one of the same
+    /// prefix and metric, or remove it. One that is gone already is
+    /// removed.
+    async fn route_set(&self, msg: RouteMessage, add: bool) -> Result<(), rtnetlink::Error> {
         let mut req = NetlinkMessage::from(if add {
             RouteNetlinkMessage::NewRoute(msg)
         } else {
@@ -4284,13 +4334,8 @@ impl FibHandle {
         } else {
             NLM_F_REQUEST | NLM_F_ACK
         };
-        let mut response = match self.handle.clone().request(req) {
-            Ok(response) => response,
-            Err(e) => {
-                tracing::warn!("vrf {name}: unreachable default (table {table_id}): {e}");
-                return;
-            }
-        };
+        let mut response = self.handle.clone().request(req)?;
+        let mut result = Ok(());
         while let Some(msg) = response.next().await {
             let NetlinkPayload::Error(e) = msg.payload else {
                 continue;
@@ -4298,11 +4343,68 @@ impl FibHandle {
             let errno = e.to_io().raw_os_error();
             let gone_already = !add && matches!(errno, Some(libc::ESRCH) | Some(libc::ENOENT));
             if e.code.is_some() && !gone_already {
+                result = Err(rtnetlink::Error::NetlinkError(e));
+            }
+        }
+        result
+    }
+
+    /// Install the throw route of `sid` in `table_id`, or remove it.
+    async fn sid_throw_set(&self, table_id: u32, sid: Ipv6Addr, add: bool) -> bool {
+        let msg = sid_throw(table_id, sid);
+        let replaced = if add { self.leftover_key(&msg) } else { None };
+        match self.route_set(msg, add).await {
+            Ok(()) => {
+                self.note_installed(replaced);
+                true
+            }
+            Err(e) => {
                 tracing::warn!(
-                    "vrf {name}: unreachable default (table {table_id}) not {}: {e}",
+                    "throw route to SID {sid} (table {table_id}) not {}: {e}",
                     if add { "installed" } else { "removed" },
                 );
+                false
             }
+        }
+    }
+
+    /// The route to `prefix` through `nexthop` is about to be installed
+    /// in `table_id`: see that the SIDs it sends to have their throw
+    /// routes, in `table_id` when it ends in an unreachable default, and
+    /// for a route of the main table in every such table with SRv6
+    /// routes. False when the route would forward nothing because the
+    /// kernel refused one of its own.
+    async fn sid_throws_hold(&self, table_id: u32, prefix: IpNet, nexthop: &Nexthop) -> bool {
+        let sids = first_sids(nexthop);
+        let missing = self
+            .sid_throws
+            .lock()
+            .unwrap()
+            .hold(table_id, prefix, &sids);
+        let mut ok = true;
+        for (table, sid) in missing {
+            if self.sid_throw_set(table, sid, true).await {
+                self.sid_throws.lock().unwrap().installed((table, sid));
+            } else if table == table_id && sids.contains(&sid) {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    /// The route to `prefix` in `table_id` goes through `nexthop` now, or
+    /// there is none: remove the throw routes to the SIDs nothing sends to
+    /// any more. To be called when the routes it replaced
+    /// have left the kernel.
+    pub async fn sid_throws_settle(&self, table_id: u32, prefix: IpNet, nexthop: Option<&Nexthop>) {
+        let sids = nexthop.map(first_sids).unwrap_or_default();
+        let unused = self
+            .sid_throws
+            .lock()
+            .unwrap()
+            .settle(table_id, prefix, &sids);
+        for (table, sid) in unused {
+            self.sid_throw_set(table, sid, false).await;
         }
     }
 
@@ -5078,7 +5180,20 @@ impl FibHandle {
     /// Remove the SRv6 routes an earlier run left that this run has not
     /// reinstalled by now. Returns how many were removed.
     pub async fn sweep_srv6_leftovers(&self) -> usize {
-        let leftovers = std::mem::take(&mut *self.srv6_leftovers.lock().unwrap());
+        self.remove_srv6_leftovers(None).await
+    }
+
+    /// [`Self::sweep_srv6_leftovers`] for one table, which goes before the
+    /// sweep, or for all of them.
+    async fn remove_srv6_leftovers(&self, only: Option<u32>) -> usize {
+        let leftovers: BTreeMap<_, _> = self
+            .srv6_leftovers
+            .lock()
+            .unwrap()
+            .extract_if(.., |(table_id, _, _), _| {
+                only.is_none_or(|only| only == *table_id)
+            })
+            .collect();
         let stale: Vec<_> = {
             let installed = self.srv6_installed.lock().unwrap();
             leftovers
@@ -6384,8 +6499,9 @@ impl RouteBuilder {
 }
 
 /// `(table, prefix, priority)` and protocol of an SRv6 route (`seg6` or
-/// `seg6local` encapsulation) under one of zebra-rs's protocol numbers: the
-/// routes `route_from_msg_with` never mirrors.
+/// `seg6local` encapsulation, or a throw route to a SID) under one of
+/// zebra-rs's protocol numbers: the routes `route_from_msg_with` never
+/// mirrors.
 fn srv6_route_key(msg: &RouteMessage) -> Option<((u32, IpNet, u32), RouteProtocol)> {
     route_key(msg)
         .filter(|(_, _, srv6)| *srv6)
@@ -6407,7 +6523,7 @@ fn route_key(msg: &RouteMessage) -> Option<((u32, IpNet, u32), RouteProtocol, bo
     let mut table_id = msg.header.table as u32;
     let mut metric = 0;
     let mut dst = None;
-    let mut srv6 = false;
+    let mut srv6 = is_sid_throw(msg);
     for attr in &msg.attributes {
         match attr {
             RouteAttribute::Table(t) => table_id = *t,
@@ -8066,7 +8182,7 @@ mod tests {
         assert_eq!(mdb_nla_bytes(MDBE_ATTR_SOURCE, &[0u8; 16]).len(), 20);
     }
 
-    /// The route a VRF's IPv4 table ends in is the one the kernel's
+    /// The route a VRF's tables end in is the one the kernel's
     /// `vrf.rst` asks for: `unreachable default metric 4278198272`, in
     /// the VRF's table.
     #[test]
@@ -8076,9 +8192,7 @@ mod tests {
         assert_eq!(VRF_UNREACHABLE_METRIC >> 24, 255);
         assert_eq!(VRF_UNREACHABLE_METRIC & 0x00ff_ffff, 8192);
 
-        let add = vrf_unreachable_default(1001, true);
-        // IPv4, and IPv4 alone: an IPv6 one would end the second lookup
-        // of a packet the VRF encapsulates for SRv6.
+        let add = vrf_unreachable_default(1001, false, true);
         assert_eq!(add.header.address_family, AddressFamily::Inet);
         assert_eq!(add.header.destination_prefix_length, 0);
         assert_eq!(add.header.kind, RouteType::Unreachable);
@@ -8099,15 +8213,28 @@ mod tests {
         // It is taken out whoever put it there: the delete names no
         // protocol, and is the same route otherwise. Its type is named,
         // without which IPv4 does not find it.
-        let del = vrf_unreachable_default(1001, false);
+        let del = vrf_unreachable_default(1001, false, false);
         assert_eq!(del.header.protocol, RouteProtocol::Unspec);
         assert_eq!(del.header.kind, RouteType::Unreachable);
         let mut del_as_add = del.clone();
         del_as_add.header.protocol = RouteProtocol::Boot;
         assert_eq!(del_as_add, add);
 
+        // The IPv6 one is the same but for its family.
+        let mut v6 = vrf_unreachable_default(1001, true, true);
+        assert_eq!(v6.header.address_family, AddressFamily::Inet6);
+        v6.header.address_family = AddressFamily::Inet;
+        assert_eq!(
+            std::mem::replace(
+                &mut v6.attributes[1],
+                RouteAttribute::Destination(RouteAddress::Inet(Ipv4Addr::UNSPECIFIED)),
+            ),
+            RouteAttribute::Destination(RouteAddress::Inet6(Ipv6Addr::UNSPECIFIED))
+        );
+        assert_eq!(v6, add);
+
         // A table id of one octet is in the header.
-        let low = vrf_unreachable_default(100, true);
+        let low = vrf_unreachable_default(100, false, true);
         assert_eq!(low.header.table, 100);
         assert!(
             !low.attributes
@@ -8124,11 +8251,13 @@ mod tests {
     fn the_unreachable_default_of_a_vrf_table_stays_out_of_the_rib() {
         let nexthops = BTreeMap::new();
         for dump in [true, false] {
-            let msg = vrf_unreachable_default(1001, true);
-            assert!(
-                route_from_msg_with(msg, &nexthops, dump).is_none(),
-                "dump={dump}"
-            );
+            for v6 in [true, false] {
+                let msg = vrf_unreachable_default(1001, v6, true);
+                assert!(
+                    route_from_msg_with(msg, &nexthops, dump).is_none(),
+                    "dump={dump} v6={v6}"
+                );
+            }
         }
     }
 

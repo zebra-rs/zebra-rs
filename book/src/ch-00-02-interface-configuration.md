@@ -159,32 +159,61 @@ no interface enp0s6 bridge br0
 
 ### What a VRF's table ends in
 
-A VRF is its own routing table, and zebra-rs closes the IPv4 one at the
-bottom: the IPv4 table of every VRF ends in
+A VRF is its own routing table, and zebra-rs closes it at the bottom:
+the IPv4 and the IPv6 table of every VRF end in
 
 ```
 unreachable default metric 4278198272
 ```
 
-(`ip route show vrf CUST-A`). Without it the kernel, which finds a
-VRF's table by a routing rule, goes on to the next rule when the table
-has no route for a destination, and that is the main table: a packet of
-the VRF would be forwarded by the global table, and a BGP or RTR session
-bound to the VRF would be attempted through it. With it the sender is
-told the destination is unreachable. The metric is the highest a route
-is given, so every route of the VRF is taken first, a default route of
-its own included. The route is the kernel's only: `show ip route vrf`
-does not list it. zebra-rs removes it when it deletes the VRF.
+(`ip route show vrf CUST-A`, `ip -6 route show vrf CUST-A`). Without it
+the kernel, which finds a VRF's table by a routing rule, goes on to the
+next rule when the table has no route for a destination, and that is the
+main table: a packet of the VRF would be forwarded by the global table,
+and a BGP or RTR session bound to the VRF would be attempted through it.
+With it the sender is told the destination is unreachable. The metric is
+the highest a route is given, so every route of the VRF is taken first,
+a default route of its own included. The route is the kernel's only:
+`show ip route vrf` does not list it. zebra-rs removes it when it
+deletes the VRF.
 
-> **IPv6 is not closed.** An IPv6 destination a VRF has no route for is
-> still looked up in the main table. SRv6 depends on that today: a
-> packet a VRF's route encapsulates is looked up again by its outer
-> destination, the remote SID, as a packet of the same VRF, and the
-> SID's route is in the main table. An IPv6 `unreachable default` in the
-> VRF's table would end that lookup and stop every SRv6 L3VPN, EVPN and
-> MUP route of the VRF. Until zebra-rs installs the way to the SIDs
-> into the VRF, keep what must not leak out of an IPv6 VRF out of the
-> global table, or filter it at the VRF's interfaces.
+A destination of the global table that hosts of a VRF are to reach needs
+a route in the VRF.
+
+#### The SIDs a VRF sends to
+
+A packet that an SRv6 route of the VRF encapsulates is looked up again
+by its outer destination, the first SID, and that lookup starts in the
+VRF's IPv6 table too. The way to the SID is in the global table. For
+each SID the routes of the VRF send to, zebra-rs therefore adds
+
+```
+throw fcbb:bbbb:2:40:: proto zebra metric 1
+```
+
+which tells the kernel to go on to the global table for that one
+address. The route is added before the first route that needs it and
+removed after the last. It is the kernel's only as well.
+
+The way to a SID can encapsulate once more, as a TI-LFA repair or a
+Mirror SID does, and the lookup by that SID starts in the VRF's table
+again. A VRF with SRv6 routes therefore has a throw route for each SID
+the SRv6 routes of the global table send to as well.
+
+> **A host of the VRF can send to these SIDs itself**, since the throw
+> route does not tell its packets from the encapsulated ones. RFC 8754
+> (section 5.1) asks that a packet from outside the SR domain to a SID is
+> dropped where it enters. zebra-rs does not do that: filter the
+> locators' prefixes at the VRF's interfaces, for example
+>
+> ```
+> nft add table inet edge
+> nft 'add chain inet edge in { type filter hook prerouting priority -300; }'
+> nft 'add rule inet edge in iifname "enp0s7" ip6 daddr fcbb:bbbb::/32 drop'
+> ```
+>
+> The encapsulated packets do not pass this hook again and are not
+> affected.
 
 ## MTU
 

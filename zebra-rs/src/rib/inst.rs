@@ -4429,11 +4429,10 @@ impl Rib {
                     };
                     made
                 };
-                // The VRF's IPv4 table ends in an unreachable default, so
-                // that a destination it has no route for is not looked up
-                // in the main table next. A VRF whose device was found in
-                // the kernel gets it like one made here. The IPv6 table is
-                // left open (`vrf_unreachable_default` has why).
+                // The VRF's IPv4 and IPv6 tables end in an unreachable
+                // default, so that a destination they have no route for is
+                // not looked up in the main table next. A VRF whose device
+                // was found in the kernel gets it like one made here.
                 //
                 // Not where the device is another program's: how its
                 // table ends is its owner's to say.
@@ -4652,8 +4651,8 @@ impl Rib {
                 // with the device only the routes through the VRF's own
                 // interfaces, and the table id is handed out again.
                 self.vrf_table_withdraw(vrf.table_id).await;
-                // So does the unreachable default its IPv4 table ends in:
-                // it goes through no interface of the VRF.
+                // So does the unreachable default its tables end in: it
+                // goes through no interface of the VRF.
                 if !self.vrf_devices_foreign {
                     self.fib_handle
                         .vrf_unreachable_default_set(&name, vrf.table_id, false)
