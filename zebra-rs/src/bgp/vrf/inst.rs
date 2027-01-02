@@ -5232,6 +5232,10 @@ mod ce_import_fallback_tests;
 mod gateway_pe_tests;
 
 #[cfg(test)]
+#[path = "tests/local_type5.rs"]
+mod local_type5_tests;
+
+#[cfg(test)]
 #[path = "tests/hybrid_ibgp.rs"]
 mod hybrid_ibgp_tests;
 
