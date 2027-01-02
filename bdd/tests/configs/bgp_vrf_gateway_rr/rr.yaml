@@ -1,0 +1,57 @@
+# rr (AS 65000): the one route reflector of the fabric and the core. leaf
+# and pe are its clients, and gw is twice: for EVPN and for VPNv4 / VPNv6.
+router:
+  static:
+    ipv6:
+      route:
+      - prefix: fcbb:bbbb:1::/48
+        nexthop:
+        - address: 2001:db8:23::1
+      - prefix: fcbb:bbbb:3::/48
+        nexthop:
+        - address: 2001:db8:23::3
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.23.9
+    neighbor:
+    - remote-address: 192.168.23.2
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    - remote-address: 192.168.23.1
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: ipv4
+        enabled: false
+      - name: evpn
+        enabled: true
+    - remote-address: 2001:db8:23::1
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
+    - remote-address: 2001:db8:23::3
+      remote-as: 65000
+      enabled: true
+      route-reflector:
+        client: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+      - name: vpnv6
+        enabled: true
