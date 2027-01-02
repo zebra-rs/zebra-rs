@@ -155,6 +155,12 @@ No synthetic local RT, VPN session or `gateway-pe` setting is required.
   `bgp/config.rs` and store sets in `bgp/vrf_config.rs` under
   `zebra-rs/src/`. Reject self-import. Allow reciprocal configuration.
   A missing source stays inactive until its instance appears.
+- Require a distinct RD for each BGP VRF. The VPN and EVPN tables hold a
+  VRF's exports by RD and prefix, so two VRFs with one RD replace and
+  withdraw each other's routes. A leak makes that likely, because source
+  and destination advertise the same prefix. A commit with a duplicate
+  is refused ([#3043](https://github.com/zebra-rs/zebra-rs/pull/3043)).
+  A startup configuration with one is loaded with a warning.
 - Add `match source-vrf` in `zebra-rs/yang/config.yang` and the policy
   evaluator. Pass the source name as local metadata through
   `bgp/vrf/policy.rs`. It must never be inferred from an RT or accepted
@@ -245,6 +251,9 @@ Keep this path independent of the RD-keyed VPN table.
   loss of resolution or withdrawal, reconcile the route and advertisement
   with the surviving winner. Never fall back to self or the main table.
   Explicitly report unsupported forwarding backends.
+- Keep local imports pending in VRFs that share an RD. Only a startup
+  configuration can still contain them. Their Type-5 routes would replace
+  each other. Resume when a commit gives each VRF its own RD.
 - In `vrf_exports`, handle a selected local import separately. Allow
   only Type-5 export of that copy, gated by the family advertise flag,
   usable VXLAN device, RD, VTEP, L3VNI, router MAC and EVPN export
@@ -267,8 +276,8 @@ group with its implementation change.
 
 | Area | Cases and assertions |
 | --- | --- |
-| Config and policy | Round-trip multiple sources, self rejection, missing source, family isolation, same prefix from allowed and denied sources, exact defaults, host exclusions, additive community preservation, missing policy and live set edits |
-| Distribution | Both startup orders, late subscription, snapshot racing withdrawal, duplicate update, same RD across distinct sources, two sources with failover, source deletion and recreation, no stale replay |
+| Config and policy | Round-trip multiple sources, self rejection, duplicate RD refused at commit and loaded at startup, missing source, family isolation, same prefix from allowed and denied sources, exact defaults, host exclusions, additive community preservation, missing policy and live set edits |
+| Distribution | Both startup orders, late subscription, snapshot racing withdrawal, duplicate update, one remote route (same RD) through distinct sources, two sources with failover, source deletion and recreation, no stale replay |
 | Selection and loops | Connected, CE and remote Type-5 winners, stable publications under preferred imports, reciprocal and three-node cycles, duplicate RT and explicit imports, final origin loss leaves no copies |
 | Forwarding | IPv4 and IPv6 attached hosts and firewall addresses, address changes, VXLAN paths, unresolved source, failed install, stale acknowledgment, next-hop replacement, device removal and recovery, no wrong-table fallback |
 | Export | Destination RD, RTs, VNI, VTEP and MAC, no source forwarding attributes, no VPN copy, per-family disable, export deny, missing device, NO_EXPORT to eBGP versus iBGP, initial dump and refresh |
@@ -333,7 +342,7 @@ cargo fmt --all
 cargo test -p zebra-rs
 cargo test --workspace --exclude bdd
 make -C bdd bgp_vrf_local_import
-make -C bdd stage && (cd bdd && cargo test --test cucumber -- --concurrency=1 --tags "@bgp_vrf_policy or @bgp_vrf_import_no_reexport or @bgp_vrf_rt_change or @bgp_vrf_rt_change_v6 or @bgp_vrf_gateway_pe or @bgp_vrf_gateway_d_path or @bgp_vrf_gateway_rr or @bgp_vrf_hybrid_rr or @bgp_vrf_hybrid_type5 or @bgp_vrf_evpn_type5")
+make -C bdd stage && (cd bdd && cargo test --test cucumber -- --concurrency=1 --tags "@bgp_vrf_policy or @bgp_vrf_import_no_reexport or @bgp_vrf_rt_change or @bgp_vrf_rt_change_v6 or @bgp_vrf_gateway_pe or @bgp_vrf_gateway_d_path or @bgp_vrf_gateway_rr or @bgp_vrf_hybrid_rr or @bgp_vrf_hybrid_type5 or @bgp_vrf_hybrid_both_tables or @bgp_vrf_evpn_type5")
 ```
 
 Use the staged toolchain. Publish the example and verified limitations in

@@ -2,7 +2,7 @@
 
 [GitHub issue](https://github.com/zebra-rs/zebra-rs/issues/3018) · [Design and Phase 1 results](bgp-local-vrf-import-plan.md)
 
-Status as of 2027-01-02 on [main at 97f61b821](https://github.com/zebra-rs/zebra-rs/tree/97f61b821).
+Status as of 2027-01-02 on [main at 3ada8a6ff](https://github.com/zebra-rs/zebra-rs/tree/3ada8a6ff).
 
 **Next task — Phase 4E and 4B.** See the
 [proposed PR order](#proposed-pr-order).
@@ -18,7 +18,7 @@ installation. Production imports still show `forwarding pending`.
 | 1 | Forwarding investigation and design | Complete | [#3023](https://github.com/zebra-rs/zebra-rs/pull/3023) |
 | 2 | Configuration and policy | Complete | [#3025](https://github.com/zebra-rs/zebra-rs/pull/3025) |
 | 3 | Local VRF route distribution | Complete | [#3026](https://github.com/zebra-rs/zebra-rs/pull/3026) |
-| 4 | Forwarding and Type-5 origination | Partial | [#3031](https://github.com/zebra-rs/zebra-rs/pull/3031). Prerequisite: [#3039](https://github.com/zebra-rs/zebra-rs/pull/3039), iBGP Type-5 loops between `inter-as-hybrid` VRFs |
+| 4 | Forwarding and Type-5 origination | Partial | [#3031](https://github.com/zebra-rs/zebra-rs/pull/3031). Prerequisites: [#3039](https://github.com/zebra-rs/zebra-rs/pull/3039), iBGP Type-5 loops between `inter-as-hybrid` VRFs, and [#3043](https://github.com/zebra-rs/zebra-rs/pull/3043), one RD for each VRF |
 | 5 | Integration testing and interoperability | Partial | Control-plane coverage in phases 2–4 |
 
 The numbered phases follow the design document. The lettered subdivisions
