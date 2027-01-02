@@ -2222,9 +2222,9 @@ pub struct BgpRib {
     /// same prefix — e.g. the echo of a PE's own export that an Inter-AS
     /// Option AB hybrid ASBR re-originates back at it. Default `false`.
     pub vrf_imported: bool,
-    /// Stands for a VPN route that an iBGP peer sent: a VRF's import of it,
-    /// or what an `inter-as-hybrid` VRF makes of that import in the VPN
-    /// table. Both are `Originated`, so `typ` does not say it. The second
+    /// Stands for a VPN or Type-5 route that an iBGP peer sent: a VRF's
+    /// import of it, or what an `inter-as-hybrid` VRF makes of that import in
+    /// the same table. Both are `Originated`, so `typ` does not say it. The second
     /// is not for iBGP peers, as the route itself is not. Otherwise two
     /// ASBRs of one AS would each stand on the other's copy, and keep the
     /// route after its origin withdrew it.
@@ -3799,6 +3799,35 @@ impl LocalRibEvpnTable {
     /// The paths to `prefix`.
     pub fn candidates(&self, prefix: &EvpnPrefix) -> &[BgpRib] {
         self.cands.get(prefix).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// [`LocalRibTable::beside_withheld`] for a Type-5 route.
+    fn beside_withheld(
+        &self,
+        prefix: &EvpnPrefix,
+        best: &BgpRib,
+        peer_type: PeerType,
+    ) -> Option<BgpRib> {
+        if !best.withheld_from(peer_type) {
+            return None;
+        }
+        let cands = self.candidates(prefix);
+        let (index, _) =
+            LocalRibTable::<Ipv4Net>::best_matching(cands, MedPolicy::default(), |rib| {
+                !rib.withheld_from(peer_type)
+            })?;
+        Some(cands[index].clone())
+    }
+
+    /// The selected paths, as plain neighbors of `peer_type` are sent them.
+    fn selected_for(&self, peer_type: PeerType) -> Vec<(EvpnPrefix, BgpRib)> {
+        self.selected
+            .iter()
+            .map(|(prefix, best)| {
+                let beside = self.beside_withheld(prefix, best, peer_type);
+                (prefix.clone(), beside.unwrap_or_else(|| best.clone()))
+            })
+            .collect()
     }
 
     /// [`LocalRibTable::set_nexthop_state`] for the paths to `prefix`.
@@ -8386,6 +8415,10 @@ pub fn route_update_evpn(
     {
         return None;
     }
+    // The Type-5 route an `inter-as-hybrid` VRF made from an iBGP peer's.
+    if rib.withheld_from(peer.peer_type) {
+        return None;
+    }
 
     // RFC 1997 well-known communities: NO_ADVERTISE / NO_EXPORT.
     if community_suppresses_advertisement(&rib.attr, peer.peer_type) {
@@ -9440,9 +9473,21 @@ pub fn route_advertise_evpn_to_peers(
         return;
     };
 
-    // Non-AddPath members: the best path only.
+    // Non-AddPath members: the best path only, or the best one that may go
+    // to them.
+    let beside = |peer_type| {
+        let table = bgp.local_rib.evpn.get(&rd)?;
+        table.beside_withheld(&prefix, new_best, peer_type)
+    };
+    let (ibgp, ebgp) = (beside(PeerType::IBGP), beside(PeerType::EBGP));
     for ident in peers.established_plain_idents(Afi::L2vpn, Safi::Evpn) {
         let peer = peers.get_mut_by_idx(ident).expect("peer exists");
+        let beside = if peer.peer_type.is_ibgp() {
+            &ibgp
+        } else {
+            &ebgp
+        };
+        let new_best = beside.as_ref().unwrap_or(new_best);
         if !evpn_advertise_one(peer, &rd, &prefix, new_best, bgp, false, true)
             && peer
                 .adj_out
@@ -10284,10 +10329,12 @@ fn route_soft_out_peer_table_evpn(
     // AddPath member: re-evaluate every candidate path and diff the
     // Adj-RIB-Out at (prefix, path-id) granularity. A plain member
     // keeps the best-path-per-prefix shape, with the sentinel path-id 0.
-    let add_path = peers
-        .get_by_idx(peer_idx)
-        .map(|p| p.opt.is_add_path_send(Afi::L2vpn, Safi::Evpn))
-        .unwrap_or(false);
+    let Some((add_path, peer_type)) = peers.get_by_idx(peer_idx).map(|peer| {
+        let add_path = peer.opt.is_add_path_send(Afi::L2vpn, Safi::Evpn);
+        (add_path, peer.peer_type)
+    }) else {
+        return;
+    };
 
     // Snapshot the (prefix, rib) set to (re)advertise so iteration
     // outlives later mutable borrows of `bgp` (attr_store.intern, send
@@ -10304,10 +10351,7 @@ fn route_soft_out_peer_table_evpn(
                     .flat_map(|(p, v)| v.iter().map(move |r| (p.clone(), r.clone())))
                     .collect()
             } else {
-                t.selected
-                    .iter()
-                    .map(|(p, r)| (p.clone(), r.clone()))
-                    .collect()
+                t.selected_for(peer_type)
             }
         })
         .unwrap_or_default();
@@ -22364,9 +22408,9 @@ pub fn route_sync_evpn(peer: &mut Peer, bgp: &mut BgpTop) {
                     .collect::<Vec<_>>()
             } else {
                 table
-                    .selected
-                    .iter()
-                    .map(|(prefix, rib)| (*rd, prefix.clone(), rib.clone()))
+                    .selected_for(peer.peer_type)
+                    .into_iter()
+                    .map(|(prefix, rib)| (*rd, prefix, rib))
                     .collect::<Vec<_>>()
             }
         })
@@ -24625,6 +24669,7 @@ impl Bgp {
         label: u32,
         srv6: Option<super::inst::Srv6VpnExport>,
         vxlan: Option<(IpAddr, [u8; 6])>,
+        via_ibgp: bool,
     ) {
         let prefix = EvpnPrefix::IpPrefix {
             eth_tag: 0,
@@ -24677,6 +24722,7 @@ impl Bgp {
             None,
             false,
         );
+        rib.via_ibgp = via_ibgp;
         let (_replaced, selected, next_id) =
             self.local_rib.update_evpn(rd, prefix.clone(), rib.clone());
         rib.local_id = next_id;

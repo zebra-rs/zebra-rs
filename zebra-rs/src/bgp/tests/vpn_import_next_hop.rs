@@ -896,14 +896,27 @@ async fn a_vrf_knows_the_routes_an_ibgp_peer_sent() {
     }
 }
 
-/// The MED of the routes of `rd` that `peer` has been sent, IPv4 and IPv6.
+/// The MED of the VPN routes of `rd` that `peer` has been sent, IPv4 and IPv6.
 fn sent(lab: &Lab, peer: usize, rd: &str) -> [Option<u32>; 2] {
+    sent_in(lab, ExportTo::Vpn, peer, rd)
+}
+
+/// [`sent`], in the VPN tables or the EVPN table.
+fn sent_in(lab: &Lab, table: ExportTo, peer: usize, rd: &str) -> [Option<u32>; 2] {
     let rd = rd.parse().unwrap();
     let out = &lab.bgp.peers.get_by_idx(peer).unwrap().adj_out;
     let med = |rows: Option<&Vec<BgpRib>>| {
         let row = rows?.first()?;
         Some(row.attr.med.as_ref().map_or(0, |med| med.med))
     };
+    if table.evpn() {
+        let rows = out.evpn.get(&rd);
+        return [V4, V6].map(|prefix| {
+            let prefix = prefix.parse().unwrap();
+            let type5 = bgp_packet::EvpnPrefix::IpPrefix { eth_tag: 0, prefix };
+            med(rows.and_then(|t| t.0.get(&type5)))
+        });
+    }
     [
         med(out
             .v4vpn
@@ -980,7 +993,10 @@ async fn a_route_a_hybrid_vrf_imports_is_reflected() {
 #[tokio::test]
 async fn a_route_is_reflected_from_under_the_hybrid_vrfs_own() {
     use PeerType::{EBGP, IBGP};
-    for to in [IBGP, EBGP] {
+    let tables = [ExportTo::Vpn, ExportTo::Evpn];
+    for (table, to) in tables.into_iter().flat_map(|t| [(t, IBGP), (t, EBGP)]) {
+        let sent = |lab: &Lab, peer, rd| sent_in(lab, table, peer, rd);
+        let what = format!("{table:?} {to:?}");
         let ibgp = to == IBGP;
         let mut lab = lab_between(IBGP, true, to);
         let b_peer = lab.b.peer;
@@ -989,12 +1005,15 @@ async fn a_route_is_reflected_from_under_the_hybrid_vrfs_own() {
         peer.param.local_addr = Some("[2001:db8::9]:179".parse().unwrap());
         let red = lab.bgp.rib_known_vrfs.get_mut("red").unwrap();
         red.inter_as_hybrid = true;
+        let red = lab.bgp.vrfs.entry("red".to_string()).or_default();
+        red.rd = Some(rd());
+        (red.evpn_advertise_v4, red.evpn_advertise_v6) = (true, true);
         lab.announce_med(a, "65000:1", Some(70));
         lab.up(a);
         for prefix in [V4, V6] {
             let mut attr = attr("65002", "65000:1");
             attr.med = Some(bgp_packet::Med::new(5));
-            let (vrf, label, to, via_ibgp) = ("red".to_string(), OWN, ExportTo::Vpn, true);
+            let (vrf, label, to, via_ibgp) = ("red".to_string(), OWN, table, true);
             lab.bgp
                 .process_vrf_global_msg(match prefix.parse().unwrap() {
                     IpNet::V4(prefix) => BgpGlobalMsg::Export {
@@ -1016,10 +1035,10 @@ async fn a_route_is_reflected_from_under_the_hybrid_vrfs_own() {
                 });
         }
         let row = |med| [Some(if ibgp { med } else { 5 }); 2];
-        assert_eq!(sent(&lab, b_peer, "65000:1"), row(70), "{to:?}: export");
+        assert_eq!(sent(&lab, b_peer, "65000:1"), row(70), "{what}: export");
 
         crate::bgp::peer::apply_soft_out_peer(&mut lab.bgp, b_peer);
-        assert_eq!(sent(&lab, b_peer, "65000:1"), row(70), "{to:?}: soft out");
+        assert_eq!(sent(&lab, b_peer, "65000:1"), row(70), "{what}: soft out");
 
         lab.bgp.peers.get_mut_by_idx(b_peer).unwrap().adj_out = crate::bgp::adj_rib::AdjRib::new();
         assert_eq!(sent(&lab, b_peer, "65000:1"), [None; 2]);
@@ -1027,10 +1046,11 @@ async fn a_route_is_reflected_from_under_the_hybrid_vrfs_own() {
             let peer = peers.get_mut_by_idx(b_peer).unwrap();
             crate::bgp::route::route_sync_vpnv4(peer, top);
             crate::bgp::route::route_sync_vpnv6(peer, top);
+            crate::bgp::route::route_sync_evpn(peer, top);
         });
-        assert_eq!(sent(&lab, b_peer, "65000:1"), row(70), "{to:?}: session");
+        assert_eq!(sent(&lab, b_peer, "65000:1"), row(70), "{what}: session");
 
         lab.announce_med(a, "65000:1", Some(80));
-        assert_eq!(sent(&lab, b_peer, "65000:1"), row(80), "{to:?}: change");
+        assert_eq!(sent(&lab, b_peer, "65000:1"), row(80), "{what}: change");
     }
 }

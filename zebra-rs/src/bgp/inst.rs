@@ -1091,10 +1091,12 @@ pub struct EviConfig {
 /// its tag and its subtype (`Bgp::redist_origination`).
 type RedistCost = (u32, u32, crate::rib::RibSubType);
 
+/// A held export retains both its VXLAN requirement and its iBGP restriction.
 struct VrfType5 {
     attr: std::sync::Arc<bgp_packet::BgpAttr>,
     label: u32,
     local_import: bool,
+    via_ibgp: bool,
 }
 
 pub struct Bgp {
@@ -9626,6 +9628,7 @@ impl Bgp {
         attr: &bgp_packet::BgpAttr,
         label: u32,
         local_import: bool,
+        via_ibgp: bool,
     ) {
         let advertise = self.vrfs.get(vrf).is_some_and(|c| match net {
             ipnet::IpNet::V4(_) => c.evpn_advertise_v4,
@@ -9641,6 +9644,7 @@ impl Bgp {
                 attr,
                 label,
                 local_import,
+                via_ibgp,
             },
         );
         self.originate_vrf_type5(vrf, net);
@@ -9695,6 +9699,7 @@ impl Bgp {
             }
             None => (route.label, None),
         };
+        let via_ibgp = route.via_ibgp;
         let mut attr = (*route.attr).clone();
         let srv6 = self.srv6_export_nexthop(vrf, &mut attr);
         let afi = match net {
@@ -9708,7 +9713,7 @@ impl Bgp {
             ),
             None => attr,
         };
-        self.evpn_originate_type5(rd, net, tagged, label, srv6, vxlan);
+        self.evpn_originate_type5(rd, net, tagged, label, srv6, vxlan, via_ibgp);
     }
 
     /// The `(l3vni, vtep, rmac)` for an EVPN symmetric-IRB (`encapsulation
@@ -9771,6 +9776,7 @@ impl Bgp {
                         &attr,
                         label,
                         to == super::vrf::ExportTo::LocalEvpn,
+                        via_ibgp,
                     );
                 }
                 if !to.vpn() {
@@ -9969,6 +9975,7 @@ impl Bgp {
                         &attr,
                         label,
                         to == super::vrf::ExportTo::LocalEvpn,
+                        via_ibgp,
                     );
                 }
                 if !to.vpn() {

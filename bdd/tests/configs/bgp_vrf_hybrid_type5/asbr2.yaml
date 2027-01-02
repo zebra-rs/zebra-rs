@@ -1,0 +1,47 @@
+# asbr2 (AS 65000, a DUT): one of two ASBRs to AS 65001. Its VRF cust
+# originates the Type-5 routes it imports again (`inter-as-hybrid`), under
+# RD 65000:102.
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.25.2
+    timer:
+      adv-interval:
+        ibgp: 1
+        ebgp: 1
+    neighbor:
+    - remote-address: 192.168.25.9
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true
+    - remote-address: 192.168.25.4
+      remote-as: 65001
+      enabled: true
+      afi-safi:
+      - name: evpn
+        enabled: true
+    vrf:
+    - name: cust
+      rd: 65000:102
+      inter-as-hybrid: true
+      afi-safi:
+        evpn:
+          advertise-ipv4: true
+          advertise-ipv6: true

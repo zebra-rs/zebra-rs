@@ -442,8 +442,8 @@ pub enum BgpGlobalMsg {
         attr: BgpAttr,
         label: u32,
         to: ExportTo,
-        /// The route is made from one an iBGP peer sent, and not for iBGP
-        /// peers ([`BgpRib::via_ibgp`]). Of the VPN table alone.
+        /// The route is made from one an iBGP peer sent in the table `to`
+        /// names, and not for iBGP peers ([`BgpRib::via_ibgp`]).
         ///
         /// [`BgpRib::via_ibgp`]: crate::bgp::route::BgpRib::via_ibgp
         via_ibgp: bool,
