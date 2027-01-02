@@ -8047,7 +8047,7 @@ impl Bgp {
         for (rd, prefix, to) in beside {
             super::route::route_advertise_vpn_beside(rd, prefix, to, &mut top, &mut self.peers);
         }
-        super::route::bestpath_recompute_untracked(&mut top, &mut self.peers, v4_in_pool);
+        super::route::bestpath_recompute_untracked(&mut top, &mut self.peers, previous, v4_in_pool);
     }
 
     pub(super) fn nht_reeval_dep(

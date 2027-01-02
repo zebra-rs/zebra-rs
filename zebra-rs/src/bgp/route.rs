@@ -2713,6 +2713,59 @@ fn winner_changes(cands: &[BgpRib], current: Option<&BgpRib>, med: MedPolicy) ->
     current.map(|best| (best.ident, best.remote_id)) != Some(new)
 }
 
+/// The types of peers for which `index`, asked for the previous and for the
+/// new MED policy, gives another path.
+fn peer_types_where_differs(
+    index: impl Fn(PeerType, /* previously */ bool) -> Option<usize>,
+) -> Vec<PeerType> {
+    [PeerType::IBGP, PeerType::EBGP]
+        .into_iter()
+        .filter(|&to| index(to, true) != index(to, false))
+        .collect()
+}
+
+/// A Type-5 route whose selected path `best` a new MED policy leaves alone,
+/// but not the path behind it.
+struct EvpnBeside {
+    rd: RouteDistinguisher,
+    prefix: EvpnPrefix,
+    best: BgpRib,
+    /// The VRFs import another path.
+    vrfs: bool,
+    /// The peers that are sent another path.
+    peer_types: Vec<PeerType>,
+}
+
+fn evpn_beside_changes(
+    tables: &BTreeMap<RouteDistinguisher, LocalRibEvpnTable>,
+    previous: MedPolicy,
+    med: MedPolicy,
+) -> Vec<EvpnBeside> {
+    let mut changes = Vec::new();
+    for (rd, table) in tables {
+        for (prefix, best) in &table.selected {
+            let cands = table.candidates(prefix);
+            if !matches!(prefix, EvpnPrefix::IpPrefix { .. })
+                || winner_changes(cands, Some(best), med)
+            {
+                continue;
+            }
+            let vrfs = super::vrf::follow::received_changes(best, cands, previous, med);
+            let peer_types = table.beside_changes(prefix, previous, med);
+            if vrfs || !peer_types.is_empty() {
+                changes.push(EvpnBeside {
+                    rd: *rd,
+                    prefix: prefix.clone(),
+                    best: best.clone(),
+                    vrfs,
+                    peer_types,
+                });
+            }
+        }
+    }
+    changes
+}
+
 /// After a MED knob change, re-run best-path selection for the families
 /// whose rows carry no tracked next-hop — so the NHT replay in
 /// `Bgp::bestpath_recompute_all` never reaches them — and propagate every
@@ -2733,12 +2786,19 @@ fn winner_changes(cands: &[BgpRib], current: Option<&BgpRib>, med: MedPolicy) ->
 ///   carry `BgpRib::enhe_egress` (an RFC 8950 path, or an IPv6 link-local
 ///   pinned to its receiving interface) and register nothing.
 ///
-/// Prefixes whose winner the new policy does not move are left alone.
+/// Prefixes whose winner the new policy does not move are left alone, but
+/// for a Type-5 route the VRFs and peers that have the path behind the winner
+/// get the one that `med` puts there in the place of `previous`'s.
 ///
 /// `v4_in_pool`: a shard pool owns IPv4-unicast selection (N>1) and this
 /// table is its read replica, so the caller hands that walk to the shards
 /// ([`ShardMsg::ReselectUntrackedV4`]).
-pub fn bestpath_recompute_untracked(bgp: &mut BgpTop, peers: &mut PeerMap, v4_in_pool: bool) {
+pub fn bestpath_recompute_untracked(
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+    previous: MedPolicy,
+    v4_in_pool: bool,
+) {
     let med = MedPolicy::current();
 
     for (prefix, selected) in bgp.shard.v6.reselect_untracked(med) {
@@ -2764,11 +2824,29 @@ pub fn bestpath_recompute_untracked(bgp: &mut BgpTop, peers: &mut PeerMap, v4_in
                 .map(move |(prefix, _)| (*rd, prefix.clone()))
         })
         .collect();
+    // Before the selections below: after them, the prefixes whose selected path
+    // they move would count too.
+    let beside = evpn_beside_changes(&bgp.local_rib.evpn, previous, med);
     for (rd, prefix) in evpn {
         let selected = bgp.local_rib.select_best_path_evpn(&rd, &prefix);
         route_evpn_export_selected(&rd, &prefix, &selected, None, bgp);
         if !selected.is_empty() {
             route_advertise_evpn_to_peers(rd, prefix, &selected, bgp, peers);
+        }
+    }
+    for EvpnBeside {
+        rd,
+        prefix,
+        best,
+        vrfs,
+        peer_types,
+    } in beside
+    {
+        if vrfs {
+            route_evpn_export_selected(&rd, &prefix, std::slice::from_ref(&best), None, bgp);
+        }
+        for to in peer_types {
+            route_advertise_evpn_to_plain(rd, &prefix, &best, Some(to), bgp, peers);
         }
     }
 
@@ -3325,11 +3403,10 @@ impl<P: Prefix + Copy> LocalRibTable<P> {
         let Some(best) = self.1.get(&prefix) else {
             return Vec::new();
         };
-        let index = |peer_type, med| self.beside_index(prefix, best, peer_type, med);
-        [PeerType::IBGP, PeerType::EBGP]
-            .into_iter()
-            .filter(|&to| index(to, previous) != index(to, med))
-            .collect()
+        peer_types_where_differs(|peer_type, previously| {
+            let med = if previously { previous } else { med };
+            self.beside_index(prefix, best, peer_type, med)
+        })
     }
 
     /// The selected paths, as plain neighbors of `peer_type` are sent them.
@@ -3828,15 +3905,42 @@ impl LocalRibEvpnTable {
         best: &BgpRib,
         peer_type: PeerType,
     ) -> Option<BgpRib> {
+        let index = self.beside_index(prefix, best, peer_type, MedPolicy::current())?;
+        Some(self.candidates(prefix)[index].clone())
+    }
+
+    /// A Type-5 route goes to the peers without a next hop that resolves
+    /// too; a path that has one is preferred.
+    fn beside_index(
+        &self,
+        prefix: &EvpnPrefix,
+        best: &BgpRib,
+        peer_type: PeerType,
+        med: MedPolicy,
+    ) -> Option<usize> {
         if !best.withheld_from(peer_type) {
             return None;
         }
-        let cands = self.candidates(prefix);
-        let (index, _) =
-            LocalRibTable::<Ipv4Net>::best_matching(cands, MedPolicy::default(), |rib| {
-                !rib.withheld_from(peer_type)
-            })?;
-        Some(cands[index].clone())
+        LocalRibTable::<Ipv4Net>::best_matching(self.candidates(prefix), med, |rib| {
+            !rib.withheld_from(peer_type)
+        })
+        .map(|(index, _)| index)
+    }
+
+    /// [`LocalRibTable::beside_changes`] for a Type-5 route.
+    pub(super) fn beside_changes(
+        &self,
+        prefix: &EvpnPrefix,
+        previous: MedPolicy,
+        med: MedPolicy,
+    ) -> Vec<PeerType> {
+        let Some(best) = self.selected.get(prefix) else {
+            return Vec::new();
+        };
+        peer_types_where_differs(|peer_type, previously| {
+            let med = if previously { previous } else { med };
+            self.beside_index(prefix, best, peer_type, med)
+        })
     }
 
     /// The selected paths, as plain neighbors of `peer_type` are sent them.
@@ -9528,31 +9632,8 @@ pub fn route_advertise_evpn_to_peers(
         return;
     };
 
-    // Non-AddPath members: the best path only, or the best one that may go
-    // to them.
-    let beside = |peer_type| {
-        let table = bgp.local_rib.evpn.get(&rd)?;
-        table.beside_withheld(&prefix, new_best, peer_type)
-    };
-    let (ibgp, ebgp) = (beside(PeerType::IBGP), beside(PeerType::EBGP));
-    for ident in peers.established_plain_idents(Afi::L2vpn, Safi::Evpn) {
-        let peer = peers.get_mut_by_idx(ident).expect("peer exists");
-        let beside = if peer.peer_type.is_ibgp() {
-            &ibgp
-        } else {
-            &ebgp
-        };
-        let new_best = beside.as_ref().unwrap_or(new_best);
-        if !evpn_advertise_one(peer, &rd, &prefix, new_best, bgp, false, true)
-            && peer
-                .adj_out
-                .evpn
-                .get(&rd)
-                .is_some_and(|t| t.0.contains_key(&prefix))
-        {
-            evpn_withdraw_one(peer, &rd, &prefix, 0);
-        }
-    }
+    // Non-AddPath members.
+    route_advertise_evpn_to_plain(rd, &prefix, new_best, None, bgp, peers);
 
     // AddPath members: every candidate path, each under its own path-id,
     // then a withdraw for every path-id previously advertised that is no
@@ -9598,6 +9679,45 @@ pub fn route_advertise_evpn_to_peers(
         }
         let gone: Vec<u32> = was.into_iter().filter(|id| !newly.contains(id)).collect();
         evpn_withdraw_paths(peer, &rd, &prefix, &gone);
+    }
+}
+
+/// The non-AddPath members of [`route_advertise_evpn_to_peers`], or those of
+/// type `only`: they are sent the best path, or the best one that may go to
+/// them.
+fn route_advertise_evpn_to_plain(
+    rd: RouteDistinguisher,
+    prefix: &EvpnPrefix,
+    new_best: &BgpRib,
+    only: Option<PeerType>,
+    bgp: &mut BgpTop,
+    peers: &mut PeerMap,
+) {
+    let beside = |peer_type| {
+        let table = bgp.local_rib.evpn.get(&rd)?;
+        table.beside_withheld(prefix, new_best, peer_type)
+    };
+    let (ibgp, ebgp) = (beside(PeerType::IBGP), beside(PeerType::EBGP));
+    for ident in peers.established_plain_idents(Afi::L2vpn, Safi::Evpn) {
+        let peer = peers.get_mut_by_idx(ident).expect("peer exists");
+        if only.is_some_and(|only| only != peer.peer_type) {
+            continue;
+        }
+        let beside = if peer.peer_type.is_ibgp() {
+            &ibgp
+        } else {
+            &ebgp
+        };
+        let new_best = beside.as_ref().unwrap_or(new_best);
+        if !evpn_advertise_one(peer, &rd, prefix, new_best, bgp, false, true)
+            && peer
+                .adj_out
+                .evpn
+                .get(&rd)
+                .is_some_and(|t| t.0.contains_key(prefix))
+        {
+            evpn_withdraw_one(peer, &rd, prefix, 0);
+        }
     }
 }
 
@@ -24793,7 +24913,8 @@ impl Bgp {
     /// Inverse of `evpn_originate_type5`: withdraw the EVPN Type-5
     /// advertisement for `(rd, net)` from `local_rib.evpn` and every
     /// EVPN peer, if there is one. Called from the VRF withdraw-export
-    /// handlers, and for a gateway PE's route that has no VTEP.
+    /// handlers, and for a gateway PE's route that has no VTEP. If a PE with
+    /// the same RD has sent a route too, the peers have that one then.
     pub fn evpn_withdraw_type5(&mut self, rd: RouteDistinguisher, net: IpNet) {
         let prefix = EvpnPrefix::IpPrefix {
             eth_tag: 0,
@@ -24803,8 +24924,32 @@ impl Bgp {
         if removed.is_empty() {
             return;
         }
-        let _ = self.local_rib.select_best_path_evpn(&rd, &prefix);
-        route_withdraw_evpn_to_peers(rd, prefix, &mut self.peers);
+        let selected = self.local_rib.select_best_path_evpn(&rd, &prefix);
+        if selected.is_empty() {
+            route_withdraw_evpn_to_peers(rd, prefix, &mut self.peers);
+            return;
+        }
+        let mut bgp_ref = BgpTop {
+            router_id: &self.router_id,
+            srv6_ipv6_export: self.srv6_ipv6_export.as_ref(),
+            local_rib: &mut self.local_rib,
+            shard: &mut self.shard,
+            tx: &self.tx,
+            rib_client: &self.ctx.rib,
+            attr_store: &mut self.attr_store,
+            update_groups: &mut self.update_groups,
+            interface_addrs: &self.interface_addrs,
+            vrf_export: None,
+            color_policy: Some(&self.color_policy),
+            flex_algo_routes: Some(&self.flex_algo_routes),
+            flex_algo_srv6_routes: Some(&self.flex_algo_srv6_routes),
+            vrf_import: None,
+            nexthop_cache: None,
+            vrf_transport_v4: None,
+            vrf_transport_v6: None,
+            as_sets_withdraw: self.as_sets_withdraw,
+        };
+        route_advertise_evpn_to_peers(rd, prefix, &selected, &mut bgp_ref, &mut self.peers);
     }
 
     /// Originate a Type-3 (Inclusive Multicast Ethernet Tag) route

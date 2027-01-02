@@ -1177,9 +1177,53 @@ async fn a_received_path_under_our_own_gets_label_and_swap_entry() {
     swaps.lead_to(&mut lab, Some(a), "transit");
 }
 
+/// Red exports both prefixes to `to` with MED 5, or withdraws them (`None`).
+fn red_exports(lab: &mut Lab, to: ExportTo, via_ibgp: Option<bool>) {
+    let (v4, v6) = (V4.parse().unwrap(), V6.parse().unwrap());
+    let (vrf, label) = (|| "red".to_string(), OWN);
+    let mut attr = attr("65002", "65000:1");
+    attr.med = Some(bgp_packet::Med::new(5));
+    let msgs = match via_ibgp {
+        Some(via_ibgp) => [
+            BgpGlobalMsg::Export {
+                vrf: vrf(),
+                prefix: v4,
+                attr: attr.clone(),
+                label,
+                to,
+                via_ibgp,
+            },
+            BgpGlobalMsg::ExportV6 {
+                vrf: vrf(),
+                prefix: v6,
+                attr,
+                label,
+                to,
+                via_ibgp,
+            },
+        ],
+        None => [
+            BgpGlobalMsg::WithdrawExport {
+                vrf: vrf(),
+                prefix: v4,
+                to,
+            },
+            BgpGlobalMsg::WithdrawExportV6 {
+                vrf: vrf(),
+                prefix: v6,
+                to,
+            },
+        ],
+    };
+    for msg in msgs {
+        lab.bgp.process_vrf_global_msg(msg);
+    }
+}
+
 /// Two PEs, `a` and `b`, and the `inter-as-hybrid` VRF red have one RD. The
 /// route of red is the best one. Returns an iBGP and an eBGP peer as well.
 fn two_pes_under_the_hybrid_vrfs_own(
+    table: ExportTo,
     path_b: &'static str,
     meds: [Option<u32>; 2],
 ) -> (Lab, [usize; 2]) {
@@ -1190,15 +1234,19 @@ fn two_pes_under_the_hybrid_vrfs_own(
         .get_mut("red")
         .unwrap()
         .inter_as_hybrid = true;
+    let red = lab.bgp.vrfs.entry("red".to_string()).or_default();
+    red.rd = Some(rd());
+    (red.evpn_advertise_v4, red.evpn_advertise_v6) = (true, true);
     let like = lab.b.peer;
     lab.bgp.peers.get_mut_by_idx(like).unwrap().reflector_client = true;
     let others = [(0xc, PeerType::IBGP), (0xd, PeerType::EBGP)].map(|(n, peer_type)| {
         let link_local = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, n);
         let ident = add_unnumbered_on(&mut lab.bgp, link_local, n.into());
         let like = lab.bgp.peers.get_by_idx(like).unwrap();
-        let enhe = like.cap_send.extended_nexthop.clone();
+        let (caps, enhe) = (like.cap_map.clone(), like.cap_send.extended_nexthop.clone());
         let peer = lab.bgp.peers.get_mut_by_idx(ident).unwrap();
         peer.peer_type = peer_type;
+        peer.cap_map = caps;
         peer.cap_send.extended_nexthop = enhe.clone();
         peer.cap_recv.extended_nexthop = enhe;
         // The VRF's VPNv6 route leaves with our IPv6 address as next hop.
@@ -1219,31 +1267,7 @@ fn two_pes_under_the_hybrid_vrfs_own(
     lab.announce_med(b, "65000:1", meds[1]);
     lab.up(a);
     lab.up(b);
-    let mut own = attr("65002", "65000:1");
-    own.med = Some(bgp_packet::Med::new(5));
-    for prefix in [V4, V6] {
-        let (vrf, label, to, via_ibgp) = ("red".to_string(), OWN, ExportTo::Vpn, true);
-        let attr = own.clone();
-        lab.bgp
-            .process_vrf_global_msg(match prefix.parse().unwrap() {
-                IpNet::V4(prefix) => BgpGlobalMsg::Export {
-                    vrf,
-                    prefix,
-                    attr,
-                    label,
-                    to,
-                    via_ibgp,
-                },
-                IpNet::V6(prefix) => BgpGlobalMsg::ExportV6 {
-                    vrf,
-                    prefix,
-                    attr,
-                    label,
-                    to,
-                    via_ibgp,
-                },
-            });
-    }
+    red_exports(&mut lab, table, Some(true));
     (lab, others)
 }
 
@@ -1279,12 +1303,18 @@ async fn a_med_policy_moves_the_path_beside_the_hybrid_vrfs_own() {
         ),
         ("65002", [None, Some(70)], MISSING_AS_WORST, ALWAYS_COMPARE),
     ] {
-        let (lab, _) = two_pes_under_the_hybrid_vrfs_own(path_b, meds);
+        let (lab, _) = two_pes_under_the_hybrid_vrfs_own(ExportTo::Both, path_b, meds);
         let changes = |med| {
             let shard = &lab.bgp.shard;
             let v4 = shard.v4vpn[&rd()].beside_changes(V4.parse().unwrap(), default, med);
             let v6 = shard.v6vpn[&rd()].beside_changes(V6.parse().unwrap(), default, med);
             assert_eq!(v4, v6);
+            for prefix in [V4, V6] {
+                let prefix = prefix.parse().unwrap();
+                let type5 = bgp_packet::EvpnPrefix::IpPrefix { eth_tag: 0, prefix };
+                let table = &lab.bgp.local_rib.evpn[&rd()];
+                assert_eq!(v4, table.beside_changes(&type5, default, med));
+            }
             v4
         };
         assert_eq!(changes(moved_by), [PeerType::IBGP]);
@@ -1299,15 +1329,28 @@ async fn a_med_policy_moves_the_path_beside_the_hybrid_vrfs_own() {
 #[ignore = "changes process-wide MED policy, run alone"]
 async fn med_change_sends_ibgp_peers_the_path_beside_the_hybrid_vrfs_own() {
     let _restore = Restore(MedPolicy::current());
-    for (policy, path_b, meds) in [
+    let cases = [
         (ALWAYS_COMPARE, "65003", [Some(80), Some(70)]),
         (MISSING_AS_WORST, "65002", [None, Some(70)]),
-    ] {
+    ];
+    let tables = [ExportTo::Vpn, ExportTo::Evpn];
+    for (table, (policy, path_b, meds)) in tables
+        .into_iter()
+        .flat_map(|table| cases.map(|case| (table, case)))
+    {
         MedPolicy::default().install();
-        let (mut lab, [ibgp, ebgp]) = two_pes_under_the_hybrid_vrfs_own(path_b, meds);
+        let (mut lab, [ibgp, ebgp]) = two_pes_under_the_hybrid_vrfs_own(table, path_b, meds);
         let have = |lab: &Lab, med| {
-            assert_eq!(sent(lab, ibgp, "65000:1"), [Some(med); 2], "{policy:?}");
-            assert_eq!(sent(lab, ebgp, "65000:1"), [Some(5); 2], "{policy:?}");
+            assert_eq!(
+                sent_in(lab, table, ibgp, "65000:1"),
+                [Some(med); 2],
+                "{table:?} {policy:?}"
+            );
+            assert_eq!(
+                sent_in(lab, table, ebgp, "65000:1"),
+                [Some(5); 2],
+                "{table:?} {policy:?}"
+            );
         };
         let first = meds[0].unwrap_or(0);
         have(&lab, first);
@@ -1319,6 +1362,8 @@ async fn med_change_sends_ibgp_peers_the_path_beside_the_hybrid_vrfs_own() {
                 peer.cache_vpnv4_rev.clear();
                 peer.cache_vpnv6.clear();
                 peer.cache_vpnv6_rev.clear();
+                peer.cache_evpn.clear();
+                peer.cache_evpn_rev.clear();
             }
             let moved = MedPolicy::current() != policy;
             policy.install();
@@ -1326,8 +1371,11 @@ async fn med_change_sends_ibgp_peers_the_path_beside_the_hybrid_vrfs_own() {
             have(&lab, med);
             for (ident, sent) in [(ibgp, moved), (ebgp, false)] {
                 let peer = lab.bgp.peers.get_by_idx(ident).unwrap();
-                let queued = [!peer.cache_vpnv4.is_empty(), !peer.cache_vpnv6.is_empty()];
-                assert_eq!(queued, [sent; 2], "{policy:?}");
+                let queued = match table {
+                    ExportTo::Evpn => [!peer.cache_evpn.is_empty(); 2],
+                    _ => [!peer.cache_vpnv4.is_empty(), !peer.cache_vpnv6.is_empty()],
+                };
+                assert_eq!(queued, [sent; 2], "{table:?} {policy:?}");
             }
         }
     }
@@ -1365,5 +1413,92 @@ async fn med_change_moves_the_swap_entry_of_a_received_path() {
             lab.bgp.bestpath_recompute_all();
             swaps.lead_to(&mut lab, Some(a), &format!("after {what}"));
         }
+    }
+}
+
+/// The MED policy is there before the routes: the path beside the VRF's own
+/// is chosen with it, in both tables.
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn the_path_beside_the_hybrid_vrfs_own_is_chosen_with_the_med_policy() {
+    let _restore = Restore(MedPolicy::current());
+    for (policy, path_b, meds) in [
+        (ALWAYS_COMPARE, "65003", [Some(80), Some(70)]),
+        (MISSING_AS_WORST, "65002", [None, Some(70)]),
+    ] {
+        policy.install();
+        for table in [ExportTo::Vpn, ExportTo::Evpn] {
+            let (mut lab, [ibgp, _]) = two_pes_under_the_hybrid_vrfs_own(table, path_b, meds);
+            let what = format!("{table:?} {policy:?}");
+            assert_eq!(
+                sent_in(&lab, table, ibgp, "65000:1"),
+                [Some(70); 2],
+                "{what}"
+            );
+            crate::bgp::peer::apply_soft_out_peer(&mut lab.bgp, ibgp);
+            assert_eq!(
+                sent_in(&lab, table, ibgp, "65000:1"),
+                [Some(70); 2],
+                "{what}"
+            );
+        }
+    }
+}
+
+/// The PEs still have their routes when the VRF's own under the same RD goes.
+/// An iBGP peer has the best of them before (`via_ibgp`), or gets it then.
+#[tokio::test]
+async fn the_route_of_a_pe_stays_when_the_hybrid_vrfs_own_goes() {
+    // To eBGP peers a received Type-5 route goes, and a VPN route does not.
+    for (table, other, alone) in [
+        (ExportTo::Vpn, ExportTo::Evpn, None),
+        (ExportTo::Evpn, ExportTo::Vpn, Some(70)),
+    ] {
+        for via_ibgp in [true, false] {
+            let what = format!("{table:?}, via iBGP: {via_ibgp}");
+            let meds = [Some(70), Some(80)];
+            let (mut lab, [ibgp, ebgp]) = two_pes_under_the_hybrid_vrfs_own(table, "65002", meds);
+            let have = |lab: &Lab, peer, med| {
+                assert_eq!(sent_in(lab, table, peer, "65000:1"), [med; 2], "{what}");
+            };
+            red_exports(&mut lab, table, Some(via_ibgp));
+            have(&lab, ibgp, Some(if via_ibgp { 70 } else { 5 }));
+            have(&lab, ebgp, Some(5));
+            red_exports(&mut lab, table, None);
+            have(&lab, ibgp, Some(70));
+            have(&lab, ebgp, alone);
+            // As without the VRF's route from the start.
+            let (mut lab, [ibgp, ebgp]) = two_pes_under_the_hybrid_vrfs_own(other, "65002", meds);
+            lab.announce_med(a, "65000:1", Some(70));
+            have(&lab, ibgp, Some(70));
+            have(&lab, ebgp, alone);
+        }
+    }
+}
+
+/// A VRF with another RD imports the Type-5 route of the PE whose path a new
+/// MED policy prefers, also while the route of the VRF with that RD is best.
+#[tokio::test]
+#[ignore = "changes process-wide MED policy, run alone"]
+async fn med_change_moves_the_type5_a_vrf_imports_beside_anothers_own() {
+    let _restore = Restore(MedPolicy::current());
+    for (policy, path_b, meds) in [
+        (ALWAYS_COMPARE, "65003", [Some(80), Some(70)]),
+        (MISSING_AS_WORST, "65002", [None, Some(70)]),
+    ] {
+        MedPolicy::default().install();
+        let (mut lab, _) = two_pes_under_the_hybrid_vrfs_own(ExportTo::Evpn, path_b, meds);
+        let blue = |lab: &mut Lab| {
+            let [_, blue] = lab.held();
+            blue.into_iter()
+                .filter(|((source, _), _)| *source == ImportSource::Evpn)
+                .map(|(_, entry)| entry)
+                .collect::<Vec<_>>()
+        };
+        let of = |pe: &Pe| vec![(pe.label, Some(pe.via)); 2];
+        assert_eq!(blue(&mut lab), of(&lab.a), "{policy:?}: before");
+        policy.install();
+        lab.bgp.bestpath_recompute_all();
+        assert_eq!(blue(&mut lab), of(&lab.b), "{policy:?}");
     }
 }
