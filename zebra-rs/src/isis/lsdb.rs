@@ -1083,6 +1083,18 @@ pub fn refresh_lsp(top: &mut IsisTop, level: Level, key: IsisLspId) {
         if lsa.lsp.hold_time == 0 {
             return;
         }
+        // The timer of a version replaced while its message was on its
+        // way, or held back in a graceful restart. The version held now
+        // has a timer of its own with time left on it, or is another
+        // router's: the Proxy LSP of an area passes from one Area Leader
+        // to the next under the same ID (RFC 9666).
+        let due = lsa
+            .refresh_timer
+            .as_ref()
+            .is_some_and(|timer| timer.remaining().is_zero());
+        if !lsa.originated || !due {
+            return;
+        }
         let mut lsp = lsp_clone_with_seqno_inc(&lsa.lsp);
         let auth_cfg = crate::isis::lsp::level_auth_cfg(top.config, level).clone();
         let resolved =

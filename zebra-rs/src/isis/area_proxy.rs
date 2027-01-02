@@ -530,6 +530,39 @@ fn learned_proxy_ids(
     (from_leader.or(any), distinct)
 }
 
+/// Area Leader election over the L1 LSDB (our own LSP included — it sits
+/// in the LSDB like any other): the winner's priority and system ID.
+fn elected_leader(isis: &Isis) -> Option<(u8, IsisSysId)> {
+    let lsdb = isis.lsdb.get(&Level::L1);
+    let reachable = l1_reachable(lsdb, isis.config.net.sys_id());
+    elect(lsdb.iter().filter_map(|(_, lsa)| {
+        let id = lsa.lsp.lsp_id;
+        if !live_frag0(&id, lsa.lsp.hold_time) {
+            return None;
+        }
+        if !reachable.contains(&id.sys_id()) {
+            return None;
+        }
+        area_leader_priority(&lsa.lsp.tlvs).map(|priority| (priority, id.sys_id()))
+    }))
+}
+
+/// Keep the learned Proxy System ID up to date during a graceful restart,
+/// which runs no SPF and so no `refresh`. Without the ID an edge sends no
+/// Hellos on its Outside Circuits (RFC 9666 §5.1), and the neighbours there
+/// time out. It is learned as `refresh` does, and is gone when nothing
+/// advertises it. The rest of `refresh` can originate LSPs, and waits for
+/// the end of the restart.
+pub fn learn_proxy_id(isis: &mut Isis) {
+    // The advertising leader goes by its configured ID.
+    if !isis.config.area_proxy || isis.area_proxy.advertise_proxy_id {
+        return;
+    }
+    let leader = elected_leader(isis).map(|(_, id)| id);
+    let (learned, _) = learned_proxy_ids(isis.lsdb.get(&Level::L2), leader);
+    isis.area_proxy.proxy_sys_id = learned;
+}
+
 /// Recompute election, readiness, and the learned Proxy System ID from
 /// the LSDBs. Re-originates our L2 LSP when the outcome changes what we
 /// advertise (the Proxy System Identifier sub-TLV appears or goes).
@@ -546,20 +579,7 @@ pub fn refresh(isis: &mut Isis) {
     }
     let self_sys_id = isis.config.net.sys_id();
 
-    let reachable = l1_reachable(isis.lsdb.get(&Level::L1), self_sys_id);
-
-    // Area Leader election over the L1 LSDB (our own LSP included —
-    // it sits in the LSDB like any other).
-    let leader = elect(isis.lsdb.get(&Level::L1).iter().filter_map(|(_, lsa)| {
-        let id = lsa.lsp.lsp_id;
-        if !live_frag0(&id, lsa.lsp.hold_time) {
-            return None;
-        }
-        if !reachable.contains(&id.sys_id()) {
-            return None;
-        }
-        area_leader_priority(&lsa.lsp.tlvs).map(|priority| (priority, id.sys_id()))
-    }));
+    let leader = elected_leader(isis);
 
     // Readiness (RFC 9666 §4.2): the inside-router set is the L1 LSDB;
     // each member must advertise the Area Proxy TLV in its live L2

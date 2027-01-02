@@ -2081,9 +2081,9 @@ fn config_gr_helper_enabled(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Op
 /// `clear isis graceful-restart abort`).
 fn config_gr_restarter_enabled(isis: &mut Isis, mut args: Args, op: ConfigOp) -> Option<()> {
     let value = if op.is_set() { args.boolean()? } else { false };
-    if !value && isis.restarting.is_some() {
+    if !value {
         // Toggling the knob off mid-restart unwinds the staging.
-        isis.restarting = None;
+        isis.gr_restart_end();
     }
     isis.config.gr_restarter_enabled = value;
     Some(())
