@@ -2,8 +2,9 @@
 
 Proposal for [#3018](https://github.com/zebra-rs/zebra-rs/issues/3018) following
 the [source review](https://github.com/zebra-rs/zebra-rs/issues/3018#issuecomment-8280819795).
-The baseline is `40142259e`. Phase 1 has local results. The new configuration
-and implementation in phases 2–5 are proposed.
+The baseline is `40142259e`. Phases 1–3 and the Type-5 export logic of
+phase 4 are merged. Forwarding is not. See the
+[implementation status](bgp-local-vrf-import-status.md) for the remaining work.
 
 ## Outcome
 
@@ -332,7 +333,7 @@ cargo fmt --all
 cargo test -p zebra-rs
 cargo test --workspace --exclude bdd
 make -C bdd bgp_vrf_local_import
-make -C bdd stage && (cd bdd && cargo test --test cucumber -- --concurrency=1 --tags "@bgp_vrf_policy or @bgp_vrf_import_no_reexport or @bgp_vrf_rt_change or @bgp_vrf_rt_change_v6 or @bgp_vrf_gateway_pe or @bgp_vrf_gateway_d_path or @bgp_vrf_evpn_type5")
+make -C bdd stage && (cd bdd && cargo test --test cucumber -- --concurrency=1 --tags "@bgp_vrf_policy or @bgp_vrf_import_no_reexport or @bgp_vrf_rt_change or @bgp_vrf_rt_change_v6 or @bgp_vrf_gateway_pe or @bgp_vrf_gateway_d_path or @bgp_vrf_gateway_rr or @bgp_vrf_hybrid_rr or @bgp_vrf_hybrid_type5 or @bgp_vrf_evpn_type5")
 ```
 
 Use the staged toolchain. Publish the example and verified limitations in
