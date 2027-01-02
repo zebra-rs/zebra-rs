@@ -361,6 +361,7 @@ async fn a_change_of_the_domains_reaches_the_running_task() {
             segs: Vec::new(),
             seg_encap: None,
         }],
+        via_ibgp: false,
     };
     bgp.vrf_registry["red"].inbox.send(held).unwrap();
     for (after, want) in [(cfg, Some("6500:1:EVPN")), (off, None)] {
@@ -402,6 +403,7 @@ async fn local_import_type5_never_falls_back_to_the_router_id() {
                 attr,
                 label,
                 to,
+                via_ibgp: false,
             },
             ipnet::IpNet::V6(prefix) => BgpGlobalMsg::ExportV6 {
                 vrf,
@@ -409,6 +411,7 @@ async fn local_import_type5_never_falls_back_to_the_router_id() {
                 attr,
                 label,
                 to,
+                via_ibgp: false,
             },
         });
         assert!(type5(&bgp, prefix).is_none());
@@ -467,6 +470,7 @@ async fn local_import_no_export_withdraws_only_from_ebgp_and_survives_sync() {
             },
             label: 0,
             to: ExportTo::LocalEvpn,
+            via_ibgp: false,
         });
     };
     update(&mut bgp, false);

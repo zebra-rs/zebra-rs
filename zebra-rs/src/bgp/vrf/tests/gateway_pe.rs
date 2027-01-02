@@ -1,7 +1,7 @@
 //! The task of a `gateway-pe` VRF sends what it imported from one side to
 //! the other side alone (RFC 10039): an EVPN route to the VPN table, a VPN
 //! route to the EVPN table. A route of its own goes to both.
-use bgp_packet::{BgpAttr, Med, RouteDistinguisher};
+use bgp_packet::{BgpAttr, ClusterList, Med, OriginatorId, RouteDistinguisher};
 use ipnet::IpNet;
 use tokio::sync::mpsc;
 
@@ -55,6 +55,18 @@ impl Vrf {
     }
 
     pub fn import_attr(&mut self, rd: &str, source: ImportSource, prefix: &str, attr: BgpAttr) {
+        self.import_via(rd, source, prefix, attr, false);
+    }
+
+    /// `via_ibgp`: an iBGP peer sent the route.
+    pub fn import_via(
+        &mut self,
+        rd: &str,
+        source: ImportSource,
+        prefix: &str,
+        attr: BgpAttr,
+        via_ibgp: bool,
+    ) {
         let rd: RouteDistinguisher = rd.parse().unwrap();
         let transport = [crate::rib::nht::ResolvedNexthop {
             addr: "192.0.2.1".parse().unwrap(),
@@ -66,10 +78,10 @@ impl Vrf {
         match prefix.parse().unwrap() {
             IpNet::V4(p) => self
                 .vrf
-                .handle_import_v4(rd, source, p, attr, 100, &transport),
+                .handle_import_v4(rd, source, p, attr, 100, &transport, via_ibgp),
             IpNet::V6(p) => self
                 .vrf
-                .handle_import_v6(rd, source, p, attr, 100, &transport),
+                .handle_import_v6(rd, source, p, attr, 100, &transport, via_ibgp),
         }
     }
 
@@ -229,16 +241,57 @@ async fn local_import_requires_installation_and_keeps_the_own_vpn_path() {
         let routes = vrf_exports_policed(&exporter, ExportTo::Both, p, selected, candidates);
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].0, ExportTo::Vpn);
-        assert!(routes[0].1.as_ref().unwrap().med.is_none());
+        assert!(routes[0].1.as_ref().unwrap().0.med.is_none());
         assert_eq!(routes[1].0, ExportTo::LocalEvpn);
         assert!(!routes[1].0.vpn());
         assert_eq!(routes[1].1.is_some(), installed && reachable);
-        if let Some(attr) = &routes[1].1 {
+        if let Some((attr, _)) = &routes[1].1 {
             assert_eq!(attr.med.as_ref().unwrap().med, 42);
             assert!(attr.ecom.as_ref().is_none_or(|e| e.0.is_empty()));
         }
         let replay = vrf_exports_policed(&exporter, ExportTo::Evpn, p, selected, &[]);
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].0, ExportTo::LocalEvpn);
+    }
+}
+
+/// An import that came through a route reflector goes out as a new route of
+/// this VRF: without the reflection path (RFC 4456), by which the reflector
+/// would drop it, and with its other attributes.
+#[tokio::test]
+async fn a_re_exported_import_has_no_reflection_path() {
+    let hybrid = Reexport {
+        inter_as_hybrid: true,
+        gateway_pe: false,
+    };
+    let reflected = BgpAttr {
+        med: Some(Med::new(70)),
+        originator_id: Some(OriginatorId::new(Ipv4Addr::new(10, 0, 0, 2))),
+        cluster_list: Some(ClusterList {
+            list: vec![Ipv4Addr::new(10, 0, 0, 8)],
+        }),
+        ..Default::default()
+    };
+    for reexport in [gateway(), hybrid] {
+        for source in [Vpn, Evpn] {
+            for prefix in PREFIXES {
+                let what = format!("{prefix} {reexport:?} {source:?}");
+                let mut red = Vrf::new(reexport);
+                red.import_attr("65011:1", source, prefix, reflected.clone());
+                let mut exports = 0;
+                while let Ok(msg) = red.global.try_recv() {
+                    let (BgpGlobalMsg::Export { attr, .. } | BgpGlobalMsg::ExportV6 { attr, .. }) =
+                        msg
+                    else {
+                        continue;
+                    };
+                    exports += 1;
+                    assert_eq!(attr.originator_id, None, "{what}");
+                    assert_eq!(attr.cluster_list, None, "{what}");
+                    assert_eq!(attr.med, Some(Med::new(70)), "{what}");
+                }
+                assert_eq!(exports, 1, "{what}");
+            }
+        }
     }
 }

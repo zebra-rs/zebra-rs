@@ -207,6 +207,7 @@ impl Vrf {
                 attr("65001 65003"),
                 SERVICE,
                 &t,
+                false,
             ),
             IpNet::V6(p) => self.vrf.handle_import_v6(
                 rd,
@@ -215,6 +216,7 @@ impl Vrf {
                 attr("65001 65003"),
                 SERVICE,
                 &t,
+                false,
             ),
         }
     }
@@ -238,7 +240,7 @@ impl Vrf {
             unreachable!("IPv4 prefixes only");
         };
         self.vrf
-            .handle_import_v4(rd, ImportSource::Evpn, p, attr, L3VNI, &t);
+            .handle_import_v4(rd, ImportSource::Evpn, p, attr, L3VNI, &t, false);
     }
 
     /// The CE's inbound IPv4 unicast policy is changed to deny every

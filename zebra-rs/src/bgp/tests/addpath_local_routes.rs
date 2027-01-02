@@ -182,6 +182,7 @@ async fn a_vrf_export_reaches_an_addpath_neighbor_and_leaves_it() {
                     attr,
                     label,
                     to: crate::bgp::vrf::ExportTo::Both,
+                    via_ibgp: false,
                 },
                 IpNet::V6(prefix) => BgpGlobalMsg::ExportV6 {
                     vrf,
@@ -189,6 +190,7 @@ async fn a_vrf_export_reaches_an_addpath_neighbor_and_leaves_it() {
                     attr,
                     label,
                     to: crate::bgp::vrf::ExportTo::Both,
+                    via_ibgp: false,
                 },
             });
         };

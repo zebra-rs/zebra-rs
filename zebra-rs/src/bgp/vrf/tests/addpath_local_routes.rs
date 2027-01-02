@@ -42,7 +42,7 @@ async fn an_addpath_ce_is_told_of_every_local_path() {
     let import = |vrf: &mut Vrf, rd| {
         let attr = BgpAttr::new();
         vrf.vrf
-            .handle_import_v4(rd, ImportSource::Vpn, prefix, attr, 100, &[]);
+            .handle_import_v4(rd, ImportSource::Vpn, prefix, attr, 100, &[], false);
     };
     import(&mut vrf, rds[0]);
     assert_eq!(held(&vrf, ce, prefix).len(), 2);

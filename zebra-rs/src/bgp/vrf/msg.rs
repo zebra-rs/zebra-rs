@@ -185,6 +185,10 @@ pub enum BgpVrfMsg {
         /// (outer) and installs the result into the VRF FIB. Empty for
         /// a label-less / unresolved transport (no FIB install).
         transport: Vec<ResolvedNexthop>,
+        /// An iBGP peer sent the route ([`BgpRib::learned_from_ibgp`]).
+        ///
+        /// [`BgpRib::learned_from_ibgp`]: crate::bgp::route::BgpRib::learned_from_ibgp
+        via_ibgp: bool,
     },
 
     /// Withdraw a previously-imported route. RD and source identify
@@ -296,6 +300,8 @@ pub enum BgpVrfMsg {
         /// Resolved transport egress(es) for the remote PE next-hop —
         /// VPNv6 counterpart of [`Self::ImportV4`]'s `transport`.
         transport: Vec<ResolvedNexthop>,
+        /// As in [`Self::ImportV4`].
+        via_ibgp: bool,
     },
 
     /// VPNv6 counterpart of [`Self::WithdrawImport`].
@@ -436,6 +442,11 @@ pub enum BgpGlobalMsg {
         attr: BgpAttr,
         label: u32,
         to: ExportTo,
+        /// The route is made from one an iBGP peer sent, and not for iBGP
+        /// peers ([`BgpRib::via_ibgp`]). Of the VPN table alone.
+        ///
+        /// [`BgpRib::via_ibgp`]: crate::bgp::route::BgpRib::via_ibgp
+        via_ibgp: bool,
     },
 
     /// Inverse of [`Self::Export`]. The global instance withdraws
@@ -456,6 +467,8 @@ pub enum BgpGlobalMsg {
         attr: BgpAttr,
         label: u32,
         to: ExportTo,
+        /// As in [`Self::Export`].
+        via_ibgp: bool,
     },
 
     /// Inverse of [`Self::ExportV6`].

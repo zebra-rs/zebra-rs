@@ -20,6 +20,7 @@ fn import(source: ImportSource, sibling: bool, label: u32) -> BgpVrfMsg {
         attr: Default::default(),
         label: 100,
         transport: transport("192.0.2.1", label),
+        via_ibgp: false,
     }
 }
 

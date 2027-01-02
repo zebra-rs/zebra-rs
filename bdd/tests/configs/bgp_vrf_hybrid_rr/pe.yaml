@@ -1,0 +1,47 @@
+# pe (AS 65000): an ordinary PE, with 10.1.0.0/24 and
+# 2001:db8:1::/64 in VRF cust.
+vrf:
+- name: cust
+  ipv4:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+  ipv6:
+    route-target:
+      import:
+      - 65000:1
+      export:
+      - 65000:1
+router:
+  bgp:
+    global:
+      as: 65000
+      router-id: 192.168.24.3
+    timer:
+      adv-interval:
+        ibgp: 1
+    neighbor:
+    - remote-address: 192.168.24.9
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv4
+        enabled: true
+    - remote-address: 2001:db8:24::9
+      remote-as: 65000
+      enabled: true
+      afi-safi:
+      - name: vpnv6
+        enabled: true
+    vrf:
+    - name: cust
+      rd: 65000:103
+      afi-safi:
+        ipv4:
+          network:
+          - prefix: 10.1.0.0/24
+        ipv6:
+          network:
+          - prefix: 2001:db8:1::/64
